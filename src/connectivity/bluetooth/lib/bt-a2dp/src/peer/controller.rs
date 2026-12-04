@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use anyhow::format_err;
 use bt_avdtp::{Error, MediaCodecType, MediaType, ServiceCapability, StreamEndpointId};
 use fidl::endpoints::RequestStream;
 use fidl_fuchsia_bluetooth_avdtp_test::{
@@ -13,12 +12,13 @@ use fuchsia_async as fasync;
 use fuchsia_bluetooth::detachable_map::DetachableWeak;
 use fuchsia_bluetooth::types::PeerId;
 use fuchsia_sync::Mutex;
-use futures::{TryFutureExt, TryStreamExt};
+use futures::{FutureExt, TryFutureExt, TryStreamExt, select_biased};
 use log::{error, info};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
-use crate::peer::Peer;
+use crate::peer::{ClosedPeer, Peer};
 
 /// ID for the SBC stream endpoint. This is the same SEID that is chosen
 /// in A2DP Sink and Source.
@@ -31,17 +31,15 @@ impl Controller {
     /// Handle one request from the PeerController and respond with the results from sending the
     /// command(s) to the peer
     async fn handle_controller_request(
-        a2dp: Arc<Peer>,
+        avdtp: bt_avdtp::Peer,
+        peer: &DetachableWeak<PeerId, Peer>,
         request: PeerControllerRequest,
         endpoint_id: &StreamEndpointId,
     ) -> Result<(), fidl::Error> {
         match request {
             PeerControllerRequest::SetConfiguration { responder } => {
                 let generic_capabilities = vec![ServiceCapability::MediaTransport];
-                match a2dp
-                    .avdtp()
-                    .set_configuration(endpoint_id, endpoint_id, &generic_capabilities)
-                    .await
+                match avdtp.set_configuration(endpoint_id, endpoint_id, &generic_capabilities).await
                 {
                     Ok(resp) => {
                         info!("SetConfiguration successful: {:?}", resp);
@@ -54,7 +52,7 @@ impl Controller {
                 }
             }
             PeerControllerRequest::GetConfiguration { responder } => {
-                match a2dp.avdtp().get_configuration(endpoint_id).await {
+                match avdtp.get_configuration(endpoint_id).await {
                     Ok(service_capabilities) => {
                         info!(
                             "Service capabilities from GetConfiguration: {:?}",
@@ -69,7 +67,7 @@ impl Controller {
                 }
             }
             PeerControllerRequest::GetCapabilities { responder } => {
-                match a2dp.avdtp().get_capabilities(endpoint_id).await {
+                match avdtp.get_capabilities(endpoint_id).await {
                     Ok(service_capabilities) => {
                         info!(
                             "Service capabilities from GetCapabilities {:?}",
@@ -84,7 +82,7 @@ impl Controller {
                 }
             }
             PeerControllerRequest::GetAllCapabilities { responder } => {
-                match a2dp.avdtp().get_all_capabilities(endpoint_id).await {
+                match avdtp.get_all_capabilities(endpoint_id).await {
                     Ok(service_capabilities) => {
                         info!(
                             "Service capabilities from GetAllCapabilities: {:?}",
@@ -100,7 +98,10 @@ impl Controller {
             }
             PeerControllerRequest::SuspendStream { responder } => {
                 let local_id: StreamEndpointId = SBC_SEID.try_into().expect("should work");
-                match a2dp.stream_suspend(local_id).await {
+                let Some(suspend_fut) = peer.upgrade().map(|p| p.stream_suspend(local_id)) else {
+                    return Ok(());
+                };
+                match suspend_fut.await {
                     Ok(_) => {
                         info!("SuspendStream was successful");
                         responder.send(Ok(()))?;
@@ -119,7 +120,7 @@ impl Controller {
                     codec_type: MediaCodecType::AUDIO_SBC,
                     codec_extra: vec![0x11, 0x15, 2, 250],
                 }];
-                match a2dp.avdtp().reconfigure(endpoint_id, &generic_capabilities[..]).await {
+                match avdtp.reconfigure(endpoint_id, &generic_capabilities[..]).await {
                     Ok(resp) => {
                         info!("ReconfigureStream was successful {:?}", resp);
                         responder.send(Ok(()))?;
@@ -134,7 +135,7 @@ impl Controller {
                 }
             }
             PeerControllerRequest::ReleaseStream { responder } => {
-                match a2dp.avdtp().close(endpoint_id).await {
+                match avdtp.close(endpoint_id).await {
                     Ok(resp) => {
                         info!("ReleaseStream was successful: {:?}", resp);
                         responder.send(Ok(()))?;
@@ -146,7 +147,7 @@ impl Controller {
                 }
             }
             PeerControllerRequest::StartStream { responder } => {
-                match a2dp.avdtp().start(&std::slice::from_ref(endpoint_id)).await {
+                match avdtp.start(&std::slice::from_ref(endpoint_id)).await {
                     Ok(resp) => {
                         info!("StartStream was successful: {:?}", resp);
                         responder.send(Ok(()))?;
@@ -158,7 +159,7 @@ impl Controller {
                 }
             }
             PeerControllerRequest::AbortStream { responder } => {
-                match a2dp.avdtp().abort(endpoint_id).await {
+                match avdtp.abort(endpoint_id).await {
                     Ok(resp) => {
                         info!("AbortStream was successful: {:?}", resp);
                         responder.send(Ok(()))?;
@@ -170,7 +171,7 @@ impl Controller {
                 }
             }
             PeerControllerRequest::EstablishStream { responder } => {
-                match a2dp.avdtp().open(endpoint_id).await {
+                match avdtp.open(endpoint_id).await {
                     Ok(resp) => {
                         info!("EstablishStream was successful: {:?}", resp);
                         responder.send(Ok(()))?;
@@ -183,7 +184,10 @@ impl Controller {
             }
             PeerControllerRequest::SuspendAndReconfigure { responder } => {
                 let local_id: StreamEndpointId = SBC_SEID.try_into().expect("should work");
-                match a2dp.stream_suspend(local_id).await {
+                let Some(suspend_fut) = peer.upgrade().map(|p| p.stream_suspend(local_id)) else {
+                    return Ok(());
+                };
+                match suspend_fut.await {
                     Ok(_) => {
                         info!("SuspendStream was successful");
                         // Only one frequency, channel mode, block length, subband,
@@ -193,8 +197,7 @@ impl Controller {
                             codec_type: MediaCodecType::AUDIO_SBC,
                             codec_extra: vec![0x11, 0x15, 2, 250],
                         }];
-                        match a2dp.avdtp().reconfigure(endpoint_id, &generic_capabilities[..]).await
-                        {
+                        match avdtp.reconfigure(endpoint_id, &generic_capabilities[..]).await {
                             Ok(resp) => {
                                 info!("ReconfigureStream was successful {:?}", resp);
                                 responder.send(Ok(()))?;
@@ -216,40 +219,57 @@ impl Controller {
     }
 
     /// Process all the requests from a peer controller.
-    /// Finishes when an error occurs on the stream or the stream is closed (the controller
-    /// disconnects).  Errors that happen within each specific request are logged but do not close
-    /// the stream.
+    /// Finishes when the peer disconnects, an error occurs on the stream, or the stream is closed
+    /// (the controller disconnects). Errors that happen within each specific request are logged
+    /// but do not close the stream.
     async fn process_requests(
         mut stream: PeerControllerRequestStream,
         peer: DetachableWeak<PeerId, Peer>,
+        mut closed: ClosedPeer,
         peer_id: PeerId,
     ) -> Result<(), anyhow::Error> {
-        while let Some(req) = stream.try_next().await? {
-            let peer = { peer.upgrade().ok_or_else(|| format_err!("Peer disconnected"))? };
-            // Find the first discovered stream by the A2DP peer.
-            let infos = match peer.collect_capabilities().await {
-                Ok(endpoints) => endpoints,
-                Err(e) => {
-                    info!("Error collecting capabilities from peer: {:?}", e);
-                    continue;
-                }
-            };
-            let remote_id = match infos.first() {
-                Some(stream_info) => stream_info.local_id().clone(),
-                None => {
-                    info!("Can't execute {:?} - no streams exist on the peer.", req);
-                    continue;
-                }
-            };
+        let serve_requests = async {
+            while let Some(req) = stream.try_next().await? {
+                let Some((collect_fut, avdtp)) =
+                    peer.upgrade().map(|p| (p.collect_capabilities(), p.avdtp()))
+                else {
+                    info!("Peer {peer_id} disconnected");
+                    break;
+                };
+                // Find the first discovered stream by the A2DP peer.
+                let infos = match collect_fut.await {
+                    Ok(endpoints) => endpoints,
+                    Err(e) => {
+                        info!("Error collecting capabilities from peer: {:?}", e);
+                        continue;
+                    }
+                };
+                let remote_id = match infos.first() {
+                    Some(stream_info) => stream_info.local_id().clone(),
+                    None => {
+                        info!("Can't execute {:?} - no streams exist on the peer.", req);
+                        continue;
+                    }
+                };
 
-            let fut = Self::handle_controller_request(peer.clone(), req, &remote_id);
-            if let Err(e) = fut.await {
-                error!("{} error handling request: {:?}", peer_id, e);
+                let fut = Self::handle_controller_request(avdtp, &peer, req, &remote_id);
+                if let Err(e) = fut.await {
+                    error!("{} error handling request: {:?}", peer_id, e);
+                }
             }
-        }
+            Ok::<(), anyhow::Error>(())
+        };
+        let mut serve_requests = std::pin::pin!(serve_requests.fuse());
+        let result = select_biased! {
+            () = closed => {
+                info!("Peer {peer_id} disconnected, closing controller");
+                Ok(())
+            }
+            res = serve_requests => res,
+        };
 
         info!("Controller finished for id: {}", peer_id);
-        Ok(())
+        result
     }
 }
 
@@ -258,6 +278,7 @@ impl Controller {
 async fn start_control_service(
     mut stream: PeerManagerRequestStream,
     controller_pool: Arc<Mutex<ControllerPoolInner>>,
+    scope: fasync::ScopeHandle,
 ) -> Result<(), anyhow::Error> {
     while let Some(req) = stream.try_next().await? {
         match req {
@@ -272,14 +293,17 @@ async fn start_control_service(
                     }
                     Some(peer) => peer.clone(),
                 };
+                let Some(closed) = peer.upgrade().map(|p| p.closed()) else {
+                    info!("GetPeer: peer {peer_id} already disconnected, closing.");
+                    continue;
+                };
                 info!("GetPeer: Creating peer controller for peer with id {}.", peer_id);
                 let client_stream = handle_to_client.into_stream();
-                fasync::Task::local(async move {
-                    Controller::process_requests(client_stream, peer, peer_id)
+                let _ = scope.spawn(async move {
+                    Controller::process_requests(client_stream, peer, closed, peer_id)
                         .await
                         .unwrap_or_else(|e| error!("Requests failed: {:?}", e))
-                })
-                .detach();
+                });
             }
             PeerManagerRequest::ConnectedPeers { responder } => {
                 let connected_peers: Vec<fidl_fuchsia_bluetooth::PeerId> =
@@ -292,16 +316,22 @@ async fn start_control_service(
     Ok(())
 }
 
+struct PeerEntry {
+    generation: u64,
+    peer: DetachableWeak<PeerId, Peer>,
+}
+
 /// A pool of peers which can be potentially controlled by a connected PeerManager protocol.
-/// Each peer will persist in `peers` until both the peer is disconnected and a command fails.
+/// Peers are removed when they disconnect.
 struct ControllerPoolInner {
-    peers: HashMap<PeerId, DetachableWeak<PeerId, Peer>>,
+    peers: HashMap<PeerId, PeerEntry>,
+    next_generation: u64,
     control_handle: Option<PeerManagerControlHandle>,
 }
 
 impl ControllerPoolInner {
     pub fn new() -> Self {
-        Self { control_handle: None, peers: HashMap::new() }
+        Self { peers: HashMap::new(), next_generation: 0, control_handle: None }
     }
 
     #[cfg(test)]
@@ -316,7 +346,7 @@ impl ControllerPoolInner {
 
     /// Returns a DetachableWeak reference to the A2DP peer, should it exist.
     fn get_peer(&self, id: &PeerId) -> Option<&DetachableWeak<PeerId, Peer>> {
-        self.peers.get(id)
+        self.peers.get(id).map(|entry| &entry.peer)
     }
 
     /// Sets the control_handle. Returns true if set, false otherwise.
@@ -329,13 +359,25 @@ impl ControllerPoolInner {
     }
 
     /// Inserts a weak reference to the A2DP peer and notifies the control handle of
-    /// the connection.
-    fn peer_connected(&mut self, peer: DetachableWeak<PeerId, Peer>) {
-        let peer_id = peer.key().clone();
-        drop(self.peers.insert(peer_id, peer));
+    /// the connection. Returns the generation assigned to this peer entry.
+    fn peer_connected(&mut self, peer: DetachableWeak<PeerId, Peer>) -> u64 {
+        let peer_id = *peer.key();
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let _ = self.peers.insert(peer_id, PeerEntry { generation, peer });
         if let Some(handle) = self.control_handle.as_ref() {
             if let Err(e) = handle.send_on_peer_connected(&peer_id.into()) {
                 info!("Peer connected callback failed: {:?}", e);
+            }
+        }
+        generation
+    }
+
+    /// Removes `peer_id` if the stored entry matches `generation`.
+    fn peer_disconnected(&mut self, peer_id: &PeerId, generation: u64) {
+        if let Entry::Occupied(entry) = self.peers.entry(*peer_id) {
+            if entry.get().generation == generation {
+                let _ = entry.remove();
             }
         }
     }
@@ -343,11 +385,20 @@ impl ControllerPoolInner {
 
 pub struct ControllerPool {
     inner: Arc<Mutex<ControllerPoolInner>>,
+    scope: fasync::Scope,
 }
 
 impl ControllerPool {
+    /// Creates an empty controller pool with its own task scope.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside an active `fuchsia_async` executor context.
     pub fn new() -> Self {
-        Self { inner: Arc::new(Mutex::new(ControllerPoolInner::new())) }
+        Self {
+            inner: Arc::new(Mutex::new(ControllerPoolInner::new())),
+            scope: fasync::Scope::new_with_name("controller_pool"),
+        }
     }
 
     /// Returns the control_handle associated with this controller, if set.
@@ -356,7 +407,7 @@ impl ControllerPool {
         self.inner.lock().control_handle()
     }
 
-    /// Returns a cloned copy of of the A2DP peer, if it exists.
+    /// Returns a cloned copy of the A2DP peer, if it exists.
     #[cfg(test)]
     fn get_peer(&self, id: &PeerId) -> Option<DetachableWeak<PeerId, Peer>> {
         self.inner.lock().get_peer(id).cloned()
@@ -371,18 +422,27 @@ impl ControllerPool {
         if self.inner.lock().set_control_handle(stream.control_handle()) {
             // Spawns the control service task if the control handle hasn't been set.
             let inner = self.inner.clone();
-            fasync::Task::local(
-                start_control_service(stream, inner)
+            let scope = self.scope.to_handle();
+            let _ = self.scope.spawn(
+                start_control_service(stream, inner, scope)
                     .unwrap_or_else(|e| error!("Error handling requests {:?}", e)),
-            )
-            .detach()
+            );
         }
     }
 
     /// Stores the weak reference to the A2DP peer and notifies the control handle of the connection.
     /// This should be called once for every connected remote peer.
     pub fn peer_connected(&self, peer: DetachableWeak<PeerId, Peer>) {
-        self.inner.lock().peer_connected(peer);
+        let Some(closed) = peer.upgrade().map(|p| p.closed()) else {
+            return;
+        };
+        let peer_id = *peer.key();
+        let generation = self.inner.lock().peer_connected(peer);
+        let inner = self.inner.clone();
+        let _ = self.scope.spawn(async move {
+            closed.await;
+            inner.lock().peer_disconnected(&peer_id, generation);
+        });
     }
 }
 
@@ -391,13 +451,14 @@ mod tests {
     use super::*;
     use bt_avdtp::{EndpointType, ErrorCode, Peer as AvdtpPeer, Request, StreamInformation};
     use bt_channel_test_support::{Transport, create_test_channels};
-    use fidl::endpoints::{create_endpoints, create_proxy_and_stream};
+    use fidl::endpoints::{Proxy, create_endpoints, create_proxy_and_stream};
     use fidl_fuchsia_bluetooth_avdtp_test::*;
-    use fidl_fuchsia_bluetooth_bredr::ProfileMarker;
+    use fidl_fuchsia_bluetooth_bredr::{ProfileMarker, ProfileRequestStream};
     use fuchsia_async as fasync;
     use fuchsia_bluetooth::detachable_map::DetachableMap;
     use fuchsia_bluetooth::types::Channel;
     use futures::StreamExt;
+    use std::task::Poll;
     use test_case::test_case;
 
     use crate::media_task::tests::TestMediaTaskBuilder;
@@ -543,5 +604,259 @@ mod tests {
         // See `listen_for_avdtp_requests`.
         let res = client_proxy.abort_stream().await.expect("Command should succeed");
         assert_eq!(Err("ProtocolError".to_string()), res.map_err(|e| format!("{:?}", e)));
+    }
+
+    fn make_peer(peer_id: PeerId, transport: Transport) -> (Peer, Channel, ProfileRequestStream) {
+        let (profile_proxy, profile_requests) = create_proxy_and_stream::<ProfileMarker>();
+        let (signaling, remote) = create_test_channels(transport);
+        let avdtp_peer = AvdtpPeer::new(signaling);
+        let mut streams = Streams::default();
+        let test_builder = TestMediaTaskBuilder::new();
+        streams.insert(Stream::build(
+            make_sbc_endpoint(1, EndpointType::Source),
+            test_builder.builder(),
+        ));
+        let peer = Peer::create(
+            peer_id,
+            avdtp_peer,
+            streams,
+            None,
+            profile_proxy,
+            None,
+            bt_metrics::MetricsLogger::default(),
+        );
+        (peer, remote, profile_requests)
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn peer_disconnect_removes_from_connected_peers(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (pm_proxy, pm_stream) = create_proxy_and_stream::<PeerManagerMarker>();
+        let controller_pool = ControllerPool::new();
+        let mut peer_map = DetachableMap::new();
+
+        controller_pool.connected(pm_stream);
+
+        let peer_id = PeerId(42);
+        let (peer, remote, _profile_requests) = make_peer(peer_id, transport);
+        let _ = peer_map.insert(peer_id, peer);
+        let weak_peer = peer_map.get(&peer_id).expect("just inserted");
+        controller_pool.peer_connected(weak_peer);
+
+        let connected = exec
+            .run_singlethreaded(pm_proxy.connected_peers())
+            .expect("connected_peers should succeed");
+        assert_eq!(connected, vec![peer_id.into()]);
+
+        // Closing the signaling channel disconnects the peer and removes it from the pool.
+        drop(remote);
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        let connected = exec
+            .run_singlethreaded(pm_proxy.connected_peers())
+            .expect("connected_peers should succeed");
+        assert!(connected.is_empty());
+        assert!(controller_pool.get_peer(&peer_id).is_none());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn peer_disconnect_closes_peer_controller_immediately(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (pm_proxy, pm_stream) = create_proxy_and_stream::<PeerManagerMarker>();
+        let controller_pool = ControllerPool::new();
+        let mut peer_map = DetachableMap::new();
+
+        controller_pool.connected(pm_stream);
+
+        let peer_id = PeerId(43);
+        let (peer, remote, _profile_requests) = make_peer(peer_id, transport);
+        let _ = peer_map.insert(peer_id, peer);
+        let weak_peer = peer_map.get(&peer_id).expect("just inserted");
+        controller_pool.peer_connected(weak_peer);
+
+        let (client, server) = create_endpoints::<PeerControllerMarker>();
+        let client_proxy = client.into_proxy();
+        pm_proxy.get_peer(&peer_id.into(), server).expect("get_peer should succeed");
+
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!client_proxy.is_closed());
+
+        // Disconnect the peer without sending any further PeerController requests.
+        drop(remote);
+        let mut on_closed = std::pin::pin!(client_proxy.on_closed());
+        let closed = exec.run_until_stalled(&mut on_closed);
+        assert!(matches!(closed, Poll::Ready(Ok(_))));
+        assert!(client_proxy.is_closed());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn rapid_reconnect_preserves_new_peer_and_closes_old_controller(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (pm_proxy, pm_stream) = create_proxy_and_stream::<PeerManagerMarker>();
+        let controller_pool = ControllerPool::new();
+        let mut peer_map_1 = DetachableMap::new();
+        let mut peer_map_2 = DetachableMap::new();
+
+        controller_pool.connected(pm_stream);
+
+        let peer_id = PeerId(44);
+        let (peer_1, remote_1, _profile_requests_1) = make_peer(peer_id, transport);
+        let _ = peer_map_1.insert(peer_id, peer_1);
+        let weak_1 = peer_map_1.get(&peer_id).expect("just inserted");
+        controller_pool.peer_connected(weak_1);
+
+        let (client_1, server_1) = create_endpoints::<PeerControllerMarker>();
+        let client_proxy_1 = client_1.into_proxy();
+        pm_proxy.get_peer(&peer_id.into(), server_1).expect("get_peer 1 should succeed");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!client_proxy_1.is_closed());
+
+        // Disconnect peer 1 and immediately reconnect the same PeerId before polling the executor
+        // so peer 1's disconnect watcher runs after peer 2 has already been registered.
+        drop(remote_1);
+        let (peer_2, remote_2, _profile_requests_2) = make_peer(peer_id, transport);
+        let _ = peer_map_2.insert(peer_id, peer_2);
+        let weak_2 = peer_map_2.get(&peer_id).expect("just inserted");
+        controller_pool.peer_connected(weak_2);
+
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        // Old controller closes, while the newly connected peer remains in the pool.
+        assert!(client_proxy_1.is_closed());
+        let connected = exec
+            .run_singlethreaded(pm_proxy.connected_peers())
+            .expect("connected_peers should succeed");
+        assert_eq!(connected, vec![peer_id.into()]);
+
+        // GetPeer connects to the new peer and serves requests on it.
+        let (client_2, server_2) = create_endpoints::<PeerControllerMarker>();
+        let client_proxy_2 = client_2.into_proxy();
+        pm_proxy.get_peer(&peer_id.into(), server_2).expect("get_peer 2 should succeed");
+        let _remote_task = fasync::Task::local(listen_for_avdtp_requests(remote_2));
+
+        let res = exec
+            .run_singlethreaded(client_proxy_2.set_configuration())
+            .expect("set_configuration FIDL call should succeed");
+        assert_eq!(res, Ok(()));
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn local_detach_removes_peer_and_closes_controller(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (pm_proxy, pm_stream) = create_proxy_and_stream::<PeerManagerMarker>();
+        let controller_pool = ControllerPool::new();
+        let mut peer_map = DetachableMap::new();
+
+        controller_pool.connected(pm_stream);
+
+        let peer_id = PeerId(45);
+        let (peer, _remote, _profile_requests) = make_peer(peer_id, transport);
+        let _ = peer_map.insert(peer_id, peer);
+        let weak_peer = peer_map.get(&peer_id).expect("just inserted");
+        controller_pool.peer_connected(weak_peer.clone());
+
+        let (client, server) = create_endpoints::<PeerControllerMarker>();
+        let client_proxy = client.into_proxy();
+        pm_proxy.get_peer(&peer_id.into(), server).expect("get_peer should succeed");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert!(!client_proxy.is_closed());
+
+        // Detach the peer locally while `_remote` remains open.
+        weak_peer.detach();
+        let mut on_closed = std::pin::pin!(client_proxy.on_closed());
+        let closed = exec.run_until_stalled(&mut on_closed);
+        assert!(matches!(closed, Poll::Ready(Ok(_))));
+        assert!(client_proxy.is_closed());
+
+        let connected = exec
+            .run_singlethreaded(pm_proxy.connected_peers())
+            .expect("connected_peers should succeed");
+        assert!(connected.is_empty());
+        assert!(controller_pool.get_peer(&peer_id).is_none());
+    }
+
+    #[test_case(Transport::Socket, true ; "socket_remote_close")]
+    #[test_case(Transport::Fidl, true ; "fidl_remote_close")]
+    #[test_case(Transport::Socket, false ; "socket_local_detach")]
+    #[test_case(Transport::Fidl, false ; "fidl_local_detach")]
+    #[fuchsia::test]
+    fn disconnect_during_inflight_request_closes_controller(
+        transport: Transport,
+        close_remote: bool,
+    ) {
+        let mut exec = fasync::TestExecutor::new();
+        let (pm_proxy, pm_stream) = create_proxy_and_stream::<PeerManagerMarker>();
+        let controller_pool = ControllerPool::new();
+        let mut peer_map = DetachableMap::new();
+
+        controller_pool.connected(pm_stream);
+
+        let peer_id = PeerId(46);
+        let (peer, remote, _profile_requests) = make_peer(peer_id, transport);
+        let _ = peer_map.insert(peer_id, peer);
+        let weak_peer = peer_map.get(&peer_id).expect("just inserted");
+        controller_pool.peer_connected(weak_peer.clone());
+
+        let (client, server) = create_endpoints::<PeerControllerMarker>();
+        let client_proxy = client.into_proxy();
+        pm_proxy.get_peer(&peer_id.into(), server).expect("get_peer should succeed");
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+        // Start a request with no remote AVDTP responder so it stays in flight.
+        let mut req_fut = client_proxy.set_configuration();
+        assert!(exec.run_until_stalled(&mut req_fut).is_pending());
+
+        let _keep_remote = if close_remote {
+            drop(remote);
+            None
+        } else {
+            weak_peer.detach();
+            Some(remote)
+        };
+
+        let res = exec.run_until_stalled(&mut req_fut);
+        assert!(matches!(res, Poll::Ready(Err(fidl::Error::ClientChannelClosed { .. }))));
+        assert!(client_proxy.is_closed());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn detached_peer_ignored_and_get_peer_missing_closes_channel(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (pm_proxy, pm_stream) = create_proxy_and_stream::<PeerManagerMarker>();
+        let controller_pool = ControllerPool::new();
+        let mut peer_map = DetachableMap::new();
+
+        controller_pool.connected(pm_stream);
+
+        let peer_id = PeerId(47);
+        let (peer, _remote, _profile_requests) = make_peer(peer_id, transport);
+        let _ = peer_map.insert(peer_id, peer);
+        let weak_peer = peer_map.get(&peer_id).expect("just inserted");
+        weak_peer.clone().detach();
+
+        controller_pool.peer_connected(weak_peer);
+        let connected = exec
+            .run_singlethreaded(pm_proxy.connected_peers())
+            .expect("connected_peers should succeed");
+        assert!(connected.is_empty());
+        assert!(controller_pool.get_peer(&peer_id).is_none());
+
+        let (client, server) = create_endpoints::<PeerControllerMarker>();
+        let client_proxy = client.into_proxy();
+        pm_proxy.get_peer(&peer_id.into(), server).expect("get_peer should succeed");
+        let mut on_closed = std::pin::pin!(client_proxy.on_closed());
+        let closed = exec.run_until_stalled(&mut on_closed);
+        assert!(matches!(closed, Poll::Ready(Ok(_))));
+        assert!(client_proxy.is_closed());
     }
 }

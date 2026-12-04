@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use anyhow::Context as _;
+use async_utils::event::{Event, EventWait};
 use bt_avdtp::{
     self as avdtp, MediaCodecType, ServiceCapability, ServiceCategory, StreamEndpoint,
     StreamEndpointId,
@@ -21,11 +22,10 @@ use fuchsia_sync::Mutex;
 use futures::channel::mpsc;
 use futures::future::{BoxFuture, Either};
 use futures::stream::FuturesUnordered;
-use futures::task::{Context, Poll, Waker};
+use futures::task::{Context, Poll};
 use futures::{Future, FutureExt, StreamExt, select};
 use log::{debug, info, trace, warn};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
 /// For sending out-of-band commands over the A2DP peer.
@@ -52,10 +52,8 @@ pub struct Peer {
     profile: ProfileProxy,
     /// The profile descriptor for this peer, if it has been discovered.
     descriptor: Mutex<Option<ProfileDescriptor>>,
-    /// Wakers that are to be woken when the peer disconnects.  If None, the peers have been woken
-    /// and this peer is disconnected.  Shared weakly with ClosedPeer future objects that complete
-    /// when the peer disconnects.
-    closed_wakers: Arc<Mutex<Option<Vec<Waker>>>>,
+    /// Signaled when the peer disconnects or is dropped.
+    closed: Event,
     /// Used to report peer metrics to Cobalt.
     metrics: bt_metrics::MetricsLogger,
 }
@@ -234,7 +232,7 @@ impl Peer {
             inner,
             profile,
             descriptor: Mutex::new(None),
-            closed_wakers: Arc::new(Mutex::new(Some(Vec::new()))),
+            closed: Event::new(),
             metrics,
         };
         res.start_requests_task(reservations_receiver);
@@ -469,7 +467,7 @@ impl Peer {
     pub fn stream_suspend(
         &self,
         local_id: StreamEndpointId,
-    ) -> impl Future<Output = avdtp::Result<()>> {
+    ) -> impl Future<Output = avdtp::Result<()>> + use<> {
         let peer = Arc::downgrade(&self.inner);
         PeerInner::suspend(peer, local_id)
     }
@@ -485,7 +483,7 @@ impl Peer {
         let id = self.id.clone();
         let peer = Arc::downgrade(&self.inner);
         let mut stream_reservations = FuturesUnordered::new();
-        let disconnect_wakers = Arc::downgrade(&self.closed_wakers);
+        let closed = self.closed.clone();
         fuchsia_async::Task::local(async move {
             loop {
                 select! {
@@ -521,44 +519,26 @@ impl Peer {
                 }
             }
             info!(peer_id:% = id; "disconnected");
-            if let Some(wakers) = disconnect_wakers.upgrade() {
-                for waker in wakers.lock().take().unwrap_or_else(Vec::new) {
-                    waker.wake();
-                }
-            }
+            let _ = closed.signal();
         })
         .detach();
     }
 
     /// Returns a future that will complete when the peer disconnects.
     pub fn closed(&self) -> ClosedPeer {
-        ClosedPeer { inner: Arc::downgrade(&self.closed_wakers) }
+        self.closed.wait()
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        let _ = self.closed.signal();
     }
 }
 
 /// Future which completes when the A2DP peer has closed the control connection.
 /// See `Peer::closed`
-#[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct ClosedPeer {
-    inner: Weak<Mutex<Option<Vec<Waker>>>>,
-}
-
-impl Future for ClosedPeer {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.inner.upgrade() {
-            None => Poll::Ready(()),
-            Some(inner) => match inner.lock().as_mut() {
-                None => Poll::Ready(()),
-                Some(wakers) => {
-                    wakers.push(cx.waker().clone());
-                    Poll::Pending
-                }
-            },
-        }
-    }
-}
+pub type ClosedPeer = EventWait;
 
 /// Determines if Peer profile version is newer (>= 1.3) or older (< 1.3)
 fn a2dp_version_check(profile: ProfileDescriptor) -> bool {
@@ -1537,6 +1517,71 @@ mod tests {
         drop(remote);
 
         assert!(exec.run_until_stalled(&mut closed_fut).is_ready());
+
+        // Waiters created after disconnect complete immediately.
+        let mut already_closed = pin!(peer.closed());
+        assert!(exec.run_until_stalled(&mut already_closed).is_ready());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    fn disconnected_on_peer_drop(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (proxy, _stream) = TestProfileServer::create_endpoints();
+        let (signaling, _remote) = create_test_channels(transport);
+
+        let avdtp = avdtp::Peer::new(signaling);
+        let peer = Peer::create(
+            PeerId(1),
+            avdtp,
+            Streams::default(),
+            None,
+            proxy,
+            None,
+            bt_metrics::MetricsLogger::default(),
+        );
+
+        let mut closed_fut = pin!(peer.closed());
+        assert!(exec.run_until_stalled(&mut closed_fut).is_pending());
+
+        // Dropping Peer while `_remote` remains open still wakes and completes ClosedPeer.
+        drop(peer);
+        assert!(exec.run_until_stalled(&mut closed_fut).is_ready());
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    fn closed_peer_multiple_waiters_and_drop_cleanup(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (proxy, _stream) = TestProfileServer::create_endpoints();
+        let (signaling, _remote) = create_test_channels(transport);
+
+        let avdtp = avdtp::Peer::new(signaling);
+        let peer = Peer::create(
+            PeerId(1),
+            avdtp,
+            Streams::default(),
+            None,
+            proxy,
+            None,
+            bt_metrics::MetricsLogger::default(),
+        );
+
+        let mut closed_1 = pin!(peer.closed());
+        assert!(exec.run_until_stalled(&mut closed_1).is_pending());
+        assert!(exec.run_until_stalled(&mut closed_1).is_pending());
+
+        {
+            let mut closed_2 = pin!(peer.closed());
+            assert!(exec.run_until_stalled(&mut closed_2).is_pending());
+        }
+
+        let mut closed_3 = pin!(peer.closed());
+        assert!(exec.run_until_stalled(&mut closed_3).is_pending());
+
+        drop(peer);
+        assert!(exec.run_until_stalled(&mut closed_1).is_ready());
+        assert!(exec.run_until_stalled(&mut closed_3).is_ready());
     }
 
     #[test_case(Transport::Socket ; "socket")]
