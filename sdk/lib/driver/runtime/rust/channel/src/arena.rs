@@ -854,7 +854,7 @@ mod tests {
         drop(val);
         assert_eq!(rx.try_recv().unwrap(), 2);
 
-        let val = arena.insert_slice(&[DropSender::new(3, tx.clone())]);
+        let val = arena.insert_slice(&[DropSender::new(3, tx)]);
         drop(val);
         assert_eq!(rx.try_recv().unwrap(), 3);
 
@@ -872,7 +872,7 @@ mod tests {
         drop(inner);
         assert_eq!(rx.try_recv().unwrap(), 1);
 
-        let val = arena.insert_slice(&[DropSender::new(2, tx.clone())]);
+        let val = arena.insert_slice(&[DropSender::new(2, tx)]);
         let inner = ArenaBox::take_boxed_slice(val);
         rx.try_recv().expect_err("shouldn't have dropped when taken");
         drop(inner);

@@ -397,7 +397,7 @@ mod tests {
         assert_eq!(second.try_read_bytes().unwrap_err(), Status::SHOULD_WAIT);
         drop(second);
         assert_eq!(
-            first.write_with_data(arena.clone(), |arena| arena.insert_slice(&[9, 10, 11, 12])),
+            first.write_with_data(arena, |arena| arena.insert_slice(&[9, 10, 11, 12])),
             Err(Status::PEER_CLOSED)
         );
     }
@@ -422,9 +422,7 @@ mod tests {
         let arena = Arena::new();
         let (first, second) = Channel::create();
         let (tx, rx) = mpsc::channel();
-        first
-            .write_with_data(arena.clone(), |arena| arena.insert(DropSender::new(1, tx.clone())))
-            .unwrap();
+        first.write_with_data(arena, |arena| arena.insert(DropSender::new(1, tx.clone()))).unwrap();
         rx.try_recv().expect_err("should not drop the object when sent");
         let message = second.try_read().unwrap().unwrap();
         assert_eq!(message.data().unwrap().0, 1);

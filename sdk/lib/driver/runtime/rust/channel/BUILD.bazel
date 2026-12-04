@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -34,4 +36,25 @@ rustc_library(
         "//sdk/rust/zx",
         "//src/lib/fuchsia-sync",
     ],
+)
+
+rustc_test(
+    name = "channel_test",
+    crate = ":channel",
+    # Keeps the GN test binary name.
+    crate_name = "fdf_channel_lib_test",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/driver/runtime/rust/env",
+        "//src/lib/fuchsia-async",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+fx_unittest_package(
+    name = "fdf_rust_channel_tests",
+    unit_tests = [":channel_test"],
 )
