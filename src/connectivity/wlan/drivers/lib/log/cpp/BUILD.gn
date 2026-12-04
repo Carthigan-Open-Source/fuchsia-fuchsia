@@ -64,7 +64,6 @@ source_set("cpp") {
     ":*",
     "//src/connectivity/wlan/drivers/lib/fidl-bridge/cpp:*",
     "//src/connectivity/wlan/drivers/lib/fuzzing/cpp/test:*",
-    "//src/connectivity/wlan/drivers/lib/log/c:*",
     "//src/connectivity/wlan/drivers/lib/log/cpp/test:*",
   ]
   public_deps = [

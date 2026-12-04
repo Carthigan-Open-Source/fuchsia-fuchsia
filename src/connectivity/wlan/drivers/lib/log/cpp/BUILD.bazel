@@ -37,7 +37,6 @@ fx_cc_library(
     visibility = [
         "//src/connectivity/wlan/drivers/lib/fidl-bridge/cpp:__pkg__",
         "//src/connectivity/wlan/drivers/lib/fuzzing/cpp/test:__pkg__",
-        "//src/connectivity/wlan/drivers/lib/log/c:__pkg__",
         "//src/connectivity/wlan/drivers/lib/log/cpp/test:__pkg__",
     ],
     deps = [
