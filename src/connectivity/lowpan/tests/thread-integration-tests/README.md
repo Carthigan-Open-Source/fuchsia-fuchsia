@@ -33,6 +33,5 @@ manifest automatically). See `baseline/BUILD.gn`. List it in `BUILD.gn`.
 * Some capabilities lowpan-ot-driver uses are left unrouted; see `DRIVER_PROTOCOLS_FROM_NETSTACK`
   in `common/src/node.rs`.
 * `lowpan-ot-driver` does not install the network data's off-mesh routes in the netstack, so the
-  fixture routes the unique local addresses (`fc00::/7`) to the LoWPAN interface of every
-  Thread-only node ([fxbug.dev/581061782](https://fxbug.dev/581061782)): see
-  `ThreadNodeKind::ThreadOnly`.
+  fixture gives every Thread-only node a default route through its LoWPAN interface
+  ([fxbug.dev/581061782](https://fxbug.dev/581061782)): see `ThreadNodeKind::ThreadOnly`.

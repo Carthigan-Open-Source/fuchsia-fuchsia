@@ -98,9 +98,8 @@ async fn wifi_node_reaches_thread_node() {
     // The Thread-only node replies through the Thread network: see `ThreadNodeKind::ThreadOnly`.
     assert!(
         wifi_addr.is_unique_local(),
-        "{:?}'s address {wifi_addr} is not covered by {:?}'s fc00::/7 route",
+        "{:?}'s address {wifi_addr} is not a unique local address",
         wifi_node.name(),
-        joiner.name(),
     );
     wifi_node.realm().ping_until_answered(omr).await;
 

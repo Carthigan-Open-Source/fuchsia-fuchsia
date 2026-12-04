@@ -36,9 +36,9 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 /// Name of the LoWPAN interface `lowpan-ot-driver` registers (its default).
 pub const LOWPAN_INTERFACE_NAME: &str = "lowpan0";
 
-/// The unique local addresses, which every Thread-only node routes to its LoWPAN interface: see
+/// The default route's subnet, which every Thread-only node routes to its LoWPAN interface: see
 /// [`ThreadNodeKind::ThreadOnly`].
-const UNIQUE_LOCAL_SUBNET: Subnet<net_types::ip::Ipv6Addr> = net_subnet_v6!("fc00::/7");
+const DEFAULT_ROUTE: Subnet<net_types::ip::Ipv6Addr> = net_subnet_v6!("::/0");
 
 /// Child names inside a node realm.
 mod child {
@@ -131,9 +131,8 @@ pub enum ThreadNodeKind {
     /// `lowpan-ot-driver` picks as the backbone interface.
     BorderRouter,
     /// Thread-only node: no interface besides the LoWPAN one, so no backbone. Stands for a Thread
-    /// end device. The fixture routes the unique local addresses (`fc00::/7`), which include e.g.
-    /// the on-link and NAT64 prefixes a Thread Border Router publishes, to its LoWPAN interface, so
-    /// that its netstack hands OpenThread the packets to hosts there.
+    /// end device. The fixture gives it a default route through its LoWPAN interface, so that its
+    /// netstack hands OpenThread the packets to off-mesh hosts.
     ThreadOnly,
 }
 
@@ -243,8 +242,7 @@ pub struct Node<'a> {
     node_id: rfsim::NodeId,
     // Dropped first: the interface holds a clone of `realm`.
     wlan_interface: Option<netemul::TestInterface<'a>>,
-    // Held to keep a Thread-only node's route of `fc00::/7` installed: see
-    // `ThreadNodeKind::ThreadOnly`.
+    // Held to keep a Thread-only node's default route installed: see `ThreadNodeKind::ThreadOnly`.
     _off_mesh_route: Option<fnet_routes_admin::RouteSetV6Proxy>,
     realm: netemul::TestRealm<'a>,
     // Dropped after `realm`, so the realm's mock child is served until the realm is shut down.
@@ -623,12 +621,13 @@ impl std::fmt::Display for Nat64Prefix {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OperationalDataset(Vec<u8>);
 
-/// Routes the unique local addresses (`fc00::/7`) to the LoWPAN interface of the netstack of
-/// `realm`, once `lowpan-ot-driver` has installed the interface. Returns the route set holding the
-/// route: the route stays installed while it is held.
+/// Adds a default route through the LoWPAN interface to the netstack of `realm`, once
+/// `lowpan-ot-driver` has installed the interface. Returns the route set holding the route: the
+/// route stays installed while it is held.
 ///
 /// Stands in for the off-mesh routes a Thread Border Router publishes in the network data, which
-/// `lowpan-ot-driver` does not install in the netstack.
+/// `lowpan-ot-driver` does not install in the netstack. A default route covers them whether the
+/// Thread Border Router's prefixes are unique local or global, e.g. an OMR prefix from DHCPv6-PD.
 // TODO(https://fxbug.dev/581061782): remove once lowpan-ot-driver installs network-data routes
 // on Thread-only nodes.
 async fn route_off_mesh_through_thread(
@@ -660,7 +659,7 @@ async fn route_off_mesh_through_thread(
     .context("RouteSetV6.AuthenticateForInterface")?
     .map_err(|e| format_err!("RouteSetV6.AuthenticateForInterface: {e:?}"))?;
     let route = fnet_routes_ext::Route::<Ipv6>::new_forward_with_inherited_metric(
-        UNIQUE_LOCAL_SUBNET,
+        DEFAULT_ROUTE,
         interface_id,
         None,
     );
@@ -669,7 +668,7 @@ async fn route_off_mesh_through_thread(
         .context("RouteSetV6.AddRoute")?
         .map_err(|e| format_err!("RouteSetV6.AddRoute: {e:?}"))?;
     // The route set is new, so the route cannot already be in it.
-    assert!(newly_added, "route of {UNIQUE_LOCAL_SUBNET} already in a new route set");
+    assert!(newly_added, "route of {DEFAULT_ROUTE} already in a new route set");
     Ok(route_set)
 }
 
