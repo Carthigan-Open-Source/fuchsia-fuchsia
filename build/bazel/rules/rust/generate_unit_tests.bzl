@@ -150,7 +150,6 @@ _ALLOWED_PACKAGES = {
     "src/lib/fuchsia-rcu-collections": True,
     "src/lib/fuchsia-rseq": True,
     "src/lib/fuchsia-runtime": True,
-    "src/lib/fuchsia-sync": True,
     "src/lib/fuchsia-url": True,
     "src/lib/gcs": True,
     "src/lib/http-uri-ext": True,

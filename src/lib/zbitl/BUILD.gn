@@ -2,9 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/rust/rustc_library.gni")
-
 if (zircon_toolchain == false) {
   headers_dep = ""
 } else {
@@ -103,68 +100,6 @@ source_set("internal.decompress-zstd") {
 _has_std = toolchain_variant.tags + [ "standalone" ] - [ "standalone" ] ==
            toolchain_variant.tags
 
-rustc_library("zbitl-rs") {
-  name = "zbitl"
-  edition = "2024"
-
-  sources = [
-    "src/crc32.rs",
-    "src/decompress/heap.rs",
-    "src/decompress/mod.rs",
-    "src/items/bootfs.rs",
-    "src/items/mod.rs",
-    "src/lib.rs",
-    "src/storage/mod.rs",
-    "src/storage/slice.rs",
-    "src/storage/std.rs",
-    "src/storage/vmo.rs",
-    "src/view_mut.rs",
-  ]
-
-  deps = [
-    "//sdk/rust/zbi",
-    "//third_party/rust_crates:zerocopy",
-  ]
-  non_rust_deps = [
-    "//third_party/zstd:zstd-decompress-standalone",
-    "//zircon/third_party/ulib/cksum",
-  ]
-
-  features = []
-  if (_has_std) {
-    features += [ "std" ]
-  }
-
-  # TODO(https://fxbug.dev/587457904): zx currently unconditionally depends on
-  # std. Revisit the prospect of enabling this in user.basic.
-  if (is_fuchsia && _has_std) {
-    features += [ "vmo" ]
-    deps += [ "//sdk/rust/zx" ]
-  }
-
-  if (_has_std) {
-    with_unit_tests = true
-    test_vars = {
-      inputs = [
-        "tests/data/bad-crc-item.zbi",
-        "tests/data/bootfs.zbi",
-        "tests/data/compressed-item.zbi",
-        "tests/data/empty.zbi",
-        "tests/data/files/A.txt",
-        "tests/data/files/B.txt",
-        "tests/data/files/C.txt",
-        "tests/data/multiple-small-items.zbi",
-        "tests/data/one-item.zbi",
-        "tests/data/second-item-on-page-boundary.zbi",
-      ]
-    }
-  }
-}
-
-fuchsia_unittest_package("zbitl-rs-tests") {
-  deps = [ ":zbitl-rs_test" ]
-}
-
 group("tests") {
   testonly = true
   deps = [
@@ -249,4 +184,98 @@ library_headers("headers") {
     "//zircon/system/ulib/fbl$headers_dep",
     "//zircon/third_party/ulib/cksum$headers_dep",
   ]
+}
+
+rustc_library("zbitl-rs") {
+  sources = [
+    "src/crc32.rs",
+    "src/decompress/heap.rs",
+    "src/decompress/mod.rs",
+    "src/items/bootfs.rs",
+    "src/items/mod.rs",
+    "src/lib.rs",
+    "src/storage/mod.rs",
+    "src/storage/slice.rs",
+    "src/storage/std.rs",
+    "src/storage/vmo.rs",
+    "src/view_mut.rs",
+  ]
+  features = []
+  features += [ "std" ]
+  if (is_fuchsia) {
+    features += [ "vmo" ]
+  }
+  crate_name = "zbitl"
+  edition = "2024"
+  link_deps = [
+    "//third_party/zstd:zstd-decompress-standalone",
+    "//zircon/third_party/ulib/cksum",
+  ]
+  deps = []
+  deps += [
+    "//sdk/rust/zbi",
+    "//third_party/rust_crates:zerocopy",
+  ]
+  if (is_fuchsia) {
+    deps += [ "//sdk/rust/zx" ]
+  }
+  if (!_has_std) {
+    features -= [ "std" ]
+    if (is_fuchsia) {
+      features -= [ "vmo" ]
+      deps -= [ "//sdk/rust/zx" ]
+    }
+  }
+}
+
+rustc_test("zbitl-rs_test") {
+  sources = [
+    "src/crc32.rs",
+    "src/decompress/heap.rs",
+    "src/decompress/mod.rs",
+    "src/items/bootfs.rs",
+    "src/items/mod.rs",
+    "src/lib.rs",
+    "src/storage/mod.rs",
+    "src/storage/slice.rs",
+    "src/storage/std.rs",
+    "src/storage/vmo.rs",
+    "src/view_mut.rs",
+  ]
+  edition = "2024"
+  link_deps = [
+    "//third_party/zstd:zstd-decompress-standalone",
+    "//zircon/third_party/ulib/cksum",
+  ]
+  deps = []
+  deps += [
+    "//sdk/rust/zbi",
+    "//third_party/rust_crates:zerocopy",
+  ]
+  if (is_fuchsia) {
+    deps += [ "//sdk/rust/zx" ]
+  }
+  inputs = [
+    "tests/data/bad-crc-item.zbi",
+    "tests/data/bootfs.zbi",
+    "tests/data/compressed-item.zbi",
+    "tests/data/empty.zbi",
+    "tests/data/files/A.txt",
+    "tests/data/files/B.txt",
+    "tests/data/files/C.txt",
+    "tests/data/multiple-small-items.zbi",
+    "tests/data/one-item.zbi",
+    "tests/data/second-item-on-page-boundary.zbi",
+  ]
+  features = []
+  features += [ "std" ]
+  if (is_fuchsia) {
+    features += [ "vmo" ]
+  }
+}
+
+fuchsia_unittest_package("zbitl-rs-tests") {
+  package_name = "zbitl-rs-tests-gn"
+  component_name = "zbitl-rs-tests"
+  deps = [ ":zbitl-rs_test" ]
 }

@@ -3,12 +3,11 @@
 # found in the LICENSE file.
 
 load("@fuchsia_build_info//:args.bzl", "fuchsia_sync_detect_lock_cycles")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test", "wrap_host_rust_test")
 load("//build/bazel/rules/rust:defs.bzl", "rustc_library", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
-package(
-    default_applicable_licenses = ["//:license"],
-    default_visibility = ["//visibility:public"],
-)
+package(default_applicable_licenses = ["//:license"])
 
 FUCHSIA_SYNC_SRCS = [
     "src/completion.rs",
@@ -54,9 +53,8 @@ rustc_library(
     edition = "2024",
     link_deps = FUCHSIA_SYNC_LINK_DEPS,
     rustc_flags = DETECT_LOCK_CYCLE_FLAGS if fuchsia_sync_detect_lock_cycles else [],
-    test_deps = FUCHSIA_SYNC_TEST_DEPS,
     version = "0.1.0",
-    with_host_unit_tests = True,
+    visibility = ["//:__subpackages__"],
     deps = FUCHSIA_SYNC_DEPS_COMMON + select({
         "@platforms//os:fuchsia": FUCHSIA_SYNC_DEPS_FUCHSIA,
         "//conditions:default": FUCHSIA_SYNC_DEPS_HOST,
@@ -69,10 +67,22 @@ rustc_test(
     edition = "2024",
     link_deps = FUCHSIA_SYNC_LINK_DEPS,
     rustc_flags = DETECT_LOCK_CYCLE_FLAGS,
+    tags = ["manual"],
     deps = FUCHSIA_SYNC_DEPS_COMMON + FUCHSIA_SYNC_TEST_DEPS + DETECT_LOCK_CYCLE_DEPS + select({
         "@platforms//os:fuchsia": FUCHSIA_SYNC_DEPS_FUCHSIA,
         "//conditions:default": FUCHSIA_SYNC_DEPS_HOST,
     }),
+)
+
+wrap_host_rust_test(
+    name = "fuchsia-sync-tests-detect-cycles_host_test",
+    binary_name = "fuchsia-sync-tests-detect-cycles",
+)
+
+fx_unittest_package(
+    name = "fuchsia-sync-tests-detect-cycles-pkg",
+    package_name = "fuchsia-sync-tests-detect-cycles",
+    unit_tests = [":fuchsia-sync-tests-detect-cycles"],
 )
 
 rustc_test(
@@ -80,8 +90,56 @@ rustc_test(
     srcs = FUCHSIA_SYNC_SRCS,
     edition = "2024",
     link_deps = FUCHSIA_SYNC_LINK_DEPS,
+    tags = ["manual"],
     deps = FUCHSIA_SYNC_DEPS_COMMON + FUCHSIA_SYNC_TEST_DEPS + select({
         "@platforms//os:fuchsia": FUCHSIA_SYNC_DEPS_FUCHSIA,
         "//conditions:default": FUCHSIA_SYNC_DEPS_HOST,
     }),
+)
+
+wrap_host_rust_test(
+    name = "fuchsia-sync-tests-no-detect-cycles_host_test",
+    binary_name = "fuchsia-sync-tests-no-detect-cycles",
+)
+
+fx_unittest_package(
+    name = "fuchsia-sync-tests-no-detect-cycles-pkg",
+    package_name = "fuchsia-sync-tests-no-detect-cycles",
+    unit_tests = [":fuchsia-sync-tests-no-detect-cycles"],
+)
+
+_ONESHOT_SRCS = [
+    "src/oneshot.rs",
+    "src/oneshot_emulation.rs",
+]
+
+host_rustc_test(
+    name = "fuchsia-sync-loom-tests",
+    srcs = _ONESHOT_SRCS,
+    build_flags = ["//build/config:optimize_moderate"],
+    crate_root = "src/oneshot.rs",
+    edition = "2024",
+    rustc_flags = ["--cfg=loom"],
+    deps = ["//third_party/rust_crates/vendor:loom"],
+)
+
+host_rustc_test(
+    name = "fuchsia-sync-loom-host-tests",
+    srcs = _ONESHOT_SRCS,
+    build_flags = ["//build/config:optimize_moderate"],
+    crate_root = "src/oneshot.rs",
+    edition = "2024",
+    rustc_flags = [
+        "--cfg=loom",
+        "--cfg=oneshot_host_sys",
+    ],
+    deps = ["//third_party/rust_crates/vendor:loom"],
+)
+
+host_rustc_test(
+    name = "fuchsia-sync-fuchsia-emulation-tests",
+    srcs = _ONESHOT_SRCS,
+    crate_root = "src/oneshot.rs",
+    edition = "2024",
+    rustc_flags = ["--cfg=oneshot_fuchsia_emulation"],
 )

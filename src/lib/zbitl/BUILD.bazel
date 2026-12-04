@@ -4,6 +4,10 @@
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -167,3 +171,74 @@ fx_cc_library(
     alwayslink = True,
 )
 # LINT.ThenChange(BUILD.gn:internal_decompress_zstd)
+
+# Bazel does not yet support standalone (kernel/phys/user.basic) toolchains;
+# preserve the GN `_has_std` gating via raw_attribute.
+# TODO(https://fxbug.dev/587457904): zx currently unconditionally depends on
+# std. Revisit the prospect of enabling this in user.basic.
+# @bazel2gn:raw_attribute:if (!_has_std) { features -= [ "std" ] if (is_fuchsia) { features -= [ "vmo" ] deps -= [ "//sdk/rust/zx" ] } }
+rustc_library(
+    name = "zbitl-rs",
+    srcs = [
+        "src/crc32.rs",
+        "src/decompress/heap.rs",
+        "src/decompress/mod.rs",
+        "src/items/bootfs.rs",
+        "src/items/mod.rs",
+        "src/lib.rs",
+        "src/storage/mod.rs",
+        "src/storage/slice.rs",
+        "src/storage/std.rs",
+        "src/storage/vmo.rs",
+        "src/view_mut.rs",
+    ],
+    crate_features = ["std"] + select({
+        "@platforms//os:fuchsia": ["vmo"],
+        "//conditions:default": [],
+    }),
+    crate_name = "zbitl",
+    edition = "2024",
+    link_deps = [
+        "//third_party/zstd:zstd-decompress-standalone",
+        "//zircon/third_party/ulib/cksum",
+    ],
+    deps = [
+        "//sdk/rust/zbi",
+        "//third_party/rust_crates/vendor:zerocopy",
+    ] + select({
+        "@platforms//os:fuchsia": ["//sdk/rust/zx"],
+        "//conditions:default": [],
+    }),
+)
+
+rustc_test(
+    name = "zbitl-rs_test",
+    compile_data = [
+        "tests/data/bad-crc-item.zbi",
+        "tests/data/bootfs.zbi",
+        "tests/data/compressed-item.zbi",
+        "tests/data/empty.zbi",
+        "tests/data/files/A.txt",
+        "tests/data/files/B.txt",
+        "tests/data/files/C.txt",
+        "tests/data/multiple-small-items.zbi",
+        "tests/data/one-item.zbi",
+        "tests/data/second-item-on-page-boundary.zbi",
+    ],
+    crate = ":zbitl-rs",
+    crate_features = ["std"] + select({
+        "@platforms//os:fuchsia": ["vmo"],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+)
+
+wrap_host_rust_test(
+    name = "zbitl-rs_host_test",
+    binary_name = "zbitl-rs_test",
+)
+
+fx_unittest_package(
+    name = "zbitl-rs-tests",
+    unit_tests = [":zbitl-rs_test"],
+)
