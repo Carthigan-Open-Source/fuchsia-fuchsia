@@ -183,6 +183,35 @@ impl MountedVolumesGuard<'_> {
         self.volumes_directory.mounted_volumes.lock().is_empty()
     }
 
+    async fn open_or_create_store(
+        &self,
+        name: &str,
+        crypt: Option<Arc<dyn Crypt>>,
+        mode: &Mode,
+    ) -> Result<Arc<ObjectStore>, Error> {
+        match *mode {
+            Mode::Create { guid, low_32_bit_object_ids } => {
+                vfs::name::validate_name(name).map_err(|_| FxfsError::InvalidArgs)?;
+                self.volumes_directory
+                    .root_volume
+                    .new_volume(
+                        name,
+                        NewChildStoreOptions {
+                            options: StoreOptions { crypt },
+                            guid,
+                            low_32_bit_object_ids,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .context("failed to create new volume")
+            }
+            Mode::Mount => {
+                self.volumes_directory.root_volume.volume(name, StoreOptions { crypt }).await
+            }
+        }
+    }
+
     /// Creates or mounts a volume. If |crypt| is set, the volume will be created or mounted as
     /// encrypted. The volume is mounted according to |as_blob|.
     async fn create_or_mount_volume(
@@ -192,25 +221,7 @@ impl MountedVolumesGuard<'_> {
         mode: Mode,
         as_blob: bool,
     ) -> Result<FxVolumeAndRoot, Error> {
-        let store = match mode {
-            Mode::Create { guid, low_32_bit_object_ids } => self
-                .volumes_directory
-                .root_volume
-                .new_volume(
-                    name,
-                    NewChildStoreOptions {
-                        options: StoreOptions { crypt },
-                        guid,
-                        low_32_bit_object_ids,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .context("failed to create new volume")?,
-            Mode::Mount => {
-                self.volumes_directory.root_volume.volume(name, StoreOptions { crypt }).await?
-            }
-        };
+        let store = self.open_or_create_store(name, crypt, &mode).await?;
         ensure!(!self.has_mount(store.store_object_id()), FxfsError::AlreadyBound);
 
         let volume = if as_blob {
@@ -254,16 +265,41 @@ impl MountedVolumesGuard<'_> {
         Ok(volume)
     }
 
-    pub(crate) async fn mount_remote_volume(
+    pub(crate) async fn create_or_mount_remote_volume(
         &mut self,
         name: &str,
         crypt: Option<Arc<dyn Crypt>>,
+        mode: Mode,
         server_end: ServerEnd<ffxfs::RemoteVolumeMarker>,
     ) -> Result<(ffxfs::VolumeInfo, ffxfs::LayerSet, [u8; 16]), Error> {
-        let store = self.volumes_directory.root_volume.volume(name, StoreOptions { crypt }).await?;
-
+        let store = self.open_or_create_store(name, crypt, &mode).await?;
         let store_object_id = store.store_object_id();
+        if let Mode::Create { .. } = mode {
+            // Register the `volumes/<name>` entry as soon as the volume exists in `root_volume` so
+            // directory state stays consistent with on-disk state (including for later
+            // `remove_volume`) even if a subsequent mount step fails.
+            self.volumes_directory.add_directory_entry(name, store_object_id);
+        }
         ensure!(!self.has_mount(store_object_id), FxfsError::AlreadyBound);
+
+        let result = self.finish_remote_mount(name, &store, server_end).await;
+        if result.is_err() && store.is_unlocked() {
+            if store.filesystem().options().read_only {
+                store.lock_read_only();
+            } else {
+                let _ = store.lock().await;
+            }
+        }
+        result
+    }
+
+    async fn finish_remote_mount(
+        &mut self,
+        name: &str,
+        store: &Arc<ObjectStore>,
+        server_end: ServerEnd<ffxfs::RemoteVolumeMarker>,
+    ) -> Result<(ffxfs::VolumeInfo, ffxfs::LayerSet, [u8; 16]), Error> {
+        let store_object_id = store.store_object_id();
 
         // Wait for any initial graveyard reaping queued on volume unlock or filesystem open to
         // finish before flushing the store, so the background reaper task cannot mutate the
@@ -1183,13 +1219,52 @@ impl VolumesDirectory {
         Ok(())
     }
 
+    /// Creates and mounts a new volume for remote in-process serving. If `crypt` is set, the
+    /// volume will be encrypted.
+    pub async fn create_and_mount_remote_volume(
+        self: &Arc<Self>,
+        name: &str,
+        crypt: Option<Arc<dyn Crypt>>,
+        options: CreateOptions,
+        server_end: ServerEnd<ffxfs::RemoteVolumeMarker>,
+    ) -> Result<(ffxfs::VolumeInfo, ffxfs::LayerSet, [u8; 16]), Error> {
+        self.lock()
+            .await
+            .create_or_mount_remote_volume(
+                name,
+                crypt,
+                Mode::Create {
+                    guid: options.guid,
+                    low_32_bit_object_ids: options.restrict_inode_ids_to_32_bit.unwrap_or(false),
+                },
+                server_end,
+            )
+            .await
+    }
+
+    /// Creates and mounts the volume with the given name for remote in-process serving.
+    pub async fn create_and_serve_remote_volume(
+        self: &Arc<Self>,
+        name: &str,
+        mount_options: MountOptions,
+        create_options: CreateOptions,
+        volume: ServerEnd<ffxfs::RemoteVolumeMarker>,
+    ) -> Result<(ffxfs::VolumeInfo, ffxfs::LayerSet, [u8; 16]), Error> {
+        ensure!(!mount_options.as_blob.unwrap_or(false), FxfsError::NotSupported);
+        let device = self.root_volume.filesystem().device();
+        let crypt = mount_options
+            .crypt
+            .map(|crypt| Arc::new(RemoteCrypt::new_with_device(crypt, device)) as Arc<dyn Crypt>);
+        self.create_and_mount_remote_volume(name, crypt, create_options, volume).await
+    }
+
     pub async fn mount_remote_volume(
         self: &Arc<Self>,
         name: &str,
         crypt: Option<Arc<dyn Crypt>>,
         server_end: ServerEnd<ffxfs::RemoteVolumeMarker>,
     ) -> Result<(ffxfs::VolumeInfo, ffxfs::LayerSet, [u8; 16]), Error> {
-        self.lock().await.mount_remote_volume(name, crypt, server_end).await
+        self.lock().await.create_or_mount_remote_volume(name, crypt, Mode::Mount, server_end).await
     }
 
     async fn handle_volume_requests(
@@ -1450,6 +1525,7 @@ impl VolumesDirectory {
         volume: ServerEnd<ffxfs::RemoteVolumeMarker>,
     ) -> Result<(ffxfs::VolumeInfo, ffxfs::LayerSet, [u8; 16]), Error> {
         info!(name:%, store_id:%, options:?; "Received mount remote request");
+        ensure!(!options.as_blob.unwrap_or(false), FxfsError::NotSupported);
         let device = self.root_volume.filesystem().device();
         let crypt = options
             .crypt
@@ -5373,5 +5449,230 @@ mod tests {
         drop(local_vol);
         volumes_directory.terminate().await;
         filesystem.close().await.unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_create_and_mount_remote_volume_unencrypted_and_remount() {
+        let (filesystem, volumes_directory) = test_setup().await;
+
+        let (remote_proxy, remote_server_end) =
+            fidl::endpoints::create_proxy::<ffxfs::RemoteVolumeMarker>();
+        let (info, initial_layers, guid) = volumes_directory
+            .create_and_mount_remote_volume(
+                "create_remote_vol",
+                None,
+                CreateOptions::default(),
+                remote_server_end,
+            )
+            .await
+            .expect("create_and_mount_remote_volume failed");
+
+        assert_ne!(info.root_directory_object_id, 0);
+        assert_eq!(info.block_size, filesystem.block_size().get());
+        assert!(!initial_layers.layers.is_empty());
+        assert!(volumes_directory.directory_node().get_entry("create_remote_vol").is_ok());
+
+        // Creating a volume with the same name must fail with AlreadyExists.
+        let (_dup_proxy, dup_server_end) =
+            fidl::endpoints::create_proxy::<ffxfs::RemoteVolumeMarker>();
+        let err = volumes_directory
+            .create_and_mount_remote_volume(
+                "create_remote_vol",
+                None,
+                CreateOptions::default(),
+                dup_server_end,
+            )
+            .await
+            .expect_err("duplicate create_and_mount_remote_volume must fail");
+        assert!(FxfsError::AlreadyExists.matches(&err));
+
+        let close_res = remote_proxy.close().await.expect("close FIDL failed");
+        assert!(close_res.is_ok());
+
+        // Remount via mount_remote_volume and verify identical metadata.
+        let (remote_proxy2, remote_server_end2) =
+            fidl::endpoints::create_proxy::<ffxfs::RemoteVolumeMarker>();
+        let (info2, _initial_layers2, guid2) = volumes_directory
+            .mount_remote_volume("create_remote_vol", None, remote_server_end2)
+            .await
+            .expect("mount_remote_volume failed");
+        assert_eq!(info2, info);
+        assert_eq!(guid2, guid);
+
+        let close_res = remote_proxy2.close().await.expect("close FIDL failed");
+        assert!(close_res.is_ok());
+
+        volumes_directory.terminate().await;
+        filesystem.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_create_and_mount_remote_volume_encrypted() {
+        let (filesystem, volumes_directory) = test_setup().await;
+        let crypt = Arc::new(new_insecure_crypt());
+
+        let (remote_proxy, remote_server_end) =
+            fidl::endpoints::create_proxy::<ffxfs::RemoteVolumeMarker>();
+        let (info, initial_layers, guid) = volumes_directory
+            .create_and_mount_remote_volume(
+                "enc_create_remote",
+                Some(crypt.clone()),
+                CreateOptions::default(),
+                remote_server_end,
+            )
+            .await
+            .expect("create_and_mount_remote_volume failed");
+
+        assert_ne!(info.root_directory_object_id, 0);
+        assert!(!initial_layers.layers.is_empty());
+        assert!(volumes_directory.directory_node().get_entry("enc_create_remote").is_ok());
+
+        let store = filesystem.object_manager().store(info.store_object_id).unwrap();
+        assert!(store.is_unlocked());
+
+        let close_res = remote_proxy.close().await.expect("close FIDL failed");
+        assert!(close_res.is_ok());
+        assert!(!store.is_unlocked());
+
+        // Remount with the same crypt and verify the volume can be opened again.
+        let (remote_proxy2, remote_server_end2) =
+            fidl::endpoints::create_proxy::<ffxfs::RemoteVolumeMarker>();
+        let (info2, _initial_layers2, guid2) = volumes_directory
+            .mount_remote_volume("enc_create_remote", Some(crypt), remote_server_end2)
+            .await
+            .expect("mount_remote_volume failed");
+        assert_eq!(info2, info);
+        assert_eq!(guid2, guid);
+        assert!(store.is_unlocked());
+
+        let close_res = remote_proxy2.close().await.expect("close FIDL failed");
+        assert!(close_res.is_ok());
+        assert!(!store.is_unlocked());
+
+        volumes_directory.terminate().await;
+        filesystem.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_create_and_mount_remote_volume_options() {
+        let (filesystem, volumes_directory) = test_setup().await;
+        let expected_guid = [0x42u8; 16];
+
+        let (remote_proxy, remote_server_end) =
+            fidl::endpoints::create_proxy::<ffxfs::RemoteVolumeMarker>();
+        let (info, _initial_layers, guid) = volumes_directory
+            .create_and_mount_remote_volume(
+                "opts_remote_vol",
+                None,
+                CreateOptions {
+                    guid: Some(expected_guid),
+                    restrict_inode_ids_to_32_bit: Some(true),
+                    ..Default::default()
+                },
+                remote_server_end,
+            )
+            .await
+            .expect("create_and_mount_remote_volume failed");
+        assert_eq!(guid, expected_guid);
+
+        let store = filesystem.object_manager().store(info.store_object_id).unwrap();
+        let inspector = fuchsia_inspect::Inspector::default();
+        store.record_data(inspector.root());
+        let hierarchy = fuchsia_inspect::reader::read(&inspector).await.unwrap();
+        assert_eq!(
+            hierarchy.get_property("low_32_bit_object_ids"),
+            Some(&fuchsia_inspect::hierarchy::Property::Bool(
+                "low_32_bit_object_ids".to_string(),
+                true,
+            )),
+        );
+
+        let close_res = remote_proxy.close().await.expect("close FIDL failed");
+        assert!(close_res.is_ok());
+
+        volumes_directory.terminate().await;
+        filesystem.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_create_and_serve_remote_volume_rejects_as_blob() {
+        let (filesystem, volumes_directory) = test_setup().await;
+
+        let (_remote_proxy, remote_server_end) =
+            fidl::endpoints::create_proxy::<ffxfs::RemoteVolumeMarker>();
+        let err = volumes_directory
+            .create_and_serve_remote_volume(
+                "blob_remote_vol",
+                MountOptions { as_blob: Some(true), ..Default::default() },
+                CreateOptions::default(),
+                remote_server_end,
+            )
+            .await
+            .expect_err("as_blob must be rejected for remote create");
+        assert!(FxfsError::NotSupported.matches(&err));
+        assert!(volumes_directory.directory_node().get_entry("blob_remote_vol").is_err());
+
+        volumes_directory.terminate().await;
+        filesystem.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_mount_remote_volume_rejects_as_blob() {
+        let (filesystem, volumes_directory) = test_setup().await;
+
+        let (remote_proxy, remote_server_end) =
+            fidl::endpoints::create_proxy::<ffxfs::RemoteVolumeMarker>();
+        volumes_directory
+            .create_and_mount_remote_volume(
+                "blob_mount_remote_vol",
+                None,
+                CreateOptions::default(),
+                remote_server_end,
+            )
+            .await
+            .expect("create_and_mount_remote_volume failed");
+        assert!(remote_proxy.close().await.expect("close FIDL failed").is_ok());
+        assert!(volumes_directory.lock().await.is_empty());
+
+        let (volume_proxy, _scope) =
+            serve_startup_volume_proxy(&volumes_directory, "blob_mount_remote_vol");
+        let (_remote_proxy2, remote_server_end2) =
+            fidl::endpoints::create_proxy::<ffxfs::RemoteVolumeMarker>();
+        let res = volume_proxy
+            .mount_remote(
+                MountOptions { as_blob: Some(true), ..Default::default() },
+                remote_server_end2,
+            )
+            .await
+            .expect("mount_remote FIDL failed");
+        assert_eq!(res, Err(Status::NOT_SUPPORTED.into_raw()));
+        assert!(volumes_directory.lock().await.is_empty());
+
+        drop(volume_proxy);
+        volumes_directory.terminate().await;
+        filesystem.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_create_remote_volume_rejects_invalid_name() {
+        let (filesystem, volumes_directory) = test_setup().await;
+
+        for invalid_name in ["", ".", "..", "bad/name"] {
+            let (_remote_proxy, remote_server_end) =
+                fidl::endpoints::create_proxy::<ffxfs::RemoteVolumeMarker>();
+            let err = volumes_directory
+                .create_and_mount_remote_volume(
+                    invalid_name,
+                    None,
+                    CreateOptions::default(),
+                    remote_server_end,
+                )
+                .await
+                .expect_err("invalid volume name must be rejected");
+            assert!(FxfsError::InvalidArgs.matches(&err));
+        }
+
+        volumes_directory.terminate().await;
+        filesystem.close().await.expect("close failed");
     }
 }

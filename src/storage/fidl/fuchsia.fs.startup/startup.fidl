@@ -225,6 +225,20 @@ closed protocol Volumes {
         mount_options MountOptions;
     }) -> () error zx.Status;
 
+    /// Creates and mounts a new volume identified by `name` for remote in-process serving.
+    /// `mount_options` affects how the resulting volume is mounted. For encrypted volumes,
+    /// `mount_options.crypt` is also used when creating the volume.
+    strict CreateRemote(resource struct {
+        name fuchsia.io.Name;
+        create_options CreateOptions;
+        mount_options MountOptions;
+        volume server_end:fuchsia.fxfs.RemoteVolume;
+    }) -> (resource struct {
+        info fuchsia.fxfs.VolumeInfo;
+        initial_layers fuchsia.fxfs.LayerSet;
+        guid array<uint8, 16>;
+    }) error zx.Status;
+
     /// Permanently deletes a volume identified by `name`.  If the volume is mounted, this call will
     /// fail.
     strict Remove(struct {

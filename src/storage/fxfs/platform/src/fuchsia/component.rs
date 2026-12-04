@@ -618,6 +618,40 @@ impl Component {
                     .trace(trace_future_args!("Volumes::Create"))
                     .await;
                 }
+                VolumesRequest::CreateRemote {
+                    name,
+                    create_options,
+                    mount_options,
+                    volume,
+                    responder,
+                } => {
+                    async {
+                        info!(
+                            name = name.as_str();
+                            "Create remote {}volume",
+                            if mount_options.crypt.is_some() { "encrypted " } else { "" }
+                        );
+                        let result = volumes
+                            .create_and_serve_remote_volume(
+                                &name,
+                                mount_options,
+                                create_options,
+                                volume,
+                            )
+                            .await;
+                        let send_result = match result {
+                            Ok((info, initial_layers, guid)) => {
+                                responder.send(Ok((info, initial_layers, &guid)))
+                            }
+                            Err(error) => responder.send(Err(map_to_raw_status(error))),
+                        };
+                        send_result.unwrap_or_else(|error| {
+                            warn!(error:?; "Failed to send remote volume creation response");
+                        });
+                    }
+                    .trace(trace_future_args!("Volumes::CreateRemote"))
+                    .await;
+                }
                 VolumesRequest::Remove { name, responder } => {
                     async {
                         info!(name = name.as_str(); "Remove volume");

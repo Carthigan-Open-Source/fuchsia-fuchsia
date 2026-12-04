@@ -621,6 +621,24 @@ impl ServingMultiVolumeFilesystem {
         ServingVolume::new(exposed_dir)
     }
 
+    /// Creates and mounts a new volume for remote in-process serving. Fails if the volume already
+    /// exists. If `options.crypt` is set, the volume will be encrypted using the provided Crypt
+    /// instance.
+    pub async fn create_remote_volume(
+        &self,
+        volume: &str,
+        create_options: CreateOptions,
+        options: MountOptions,
+        volume_server_end: ServerEnd<fidl_fuchsia_fxfs::RemoteVolumeMarker>,
+    ) -> Result<(fidl_fuchsia_fxfs::VolumeInfo, fidl_fuchsia_fxfs::LayerSet, [u8; 16]), Error> {
+        let (info, initial_layers, guid) =
+            connect_to_protocol_at_dir_root::<VolumesMarker>(self.exposed_dir())?
+                .create_remote(volume, create_options, options, volume_server_end)
+                .await?
+                .map_err(|e| anyhow!(zx::Status::err_from_raw(e)))?;
+        Ok((info, initial_layers, guid))
+    }
+
     /// Deletes the volume. Fails if the volume is already mounted.
     pub async fn remove_volume(&self, volume: &str) -> Result<(), Error> {
         connect_to_protocol_at_dir_root::<VolumesMarker>(self.exposed_dir())?
@@ -1242,6 +1260,61 @@ mod tests {
         assert_ne!(info.root_directory_object_id, 0);
         assert_eq!(info.block_size, 4096);
         let _ = initial_layers;
+
+        let close_res = remote_proxy2.close().await.expect("close FIDL call failed");
+        assert!(close_res.is_ok());
+    }
+
+    #[fuchsia::test]
+    async fn fxfs_create_remote_volume() {
+        let block_size = 512;
+        let ramdisk = ramdisk(block_size).await;
+        let mut fxfs = new_fs(&ramdisk, Fxfs::default()).await;
+
+        fxfs.format().await.expect("failed to format fxfs");
+
+        let fs = fxfs.serve_multi_volume().await.expect("failed to serve fxfs");
+
+        let (remote_proxy, remote_server_end) =
+            fidl::endpoints::create_proxy::<fidl_fuchsia_fxfs::RemoteVolumeMarker>();
+        let (info, initial_layers, guid) = fs
+            .create_remote_volume(
+                "foo",
+                CreateOptions::default(),
+                MountOptions::default(),
+                remote_server_end,
+            )
+            .await
+            .expect("create_remote_volume should succeed");
+        assert_ne!(info.root_directory_object_id, 0);
+        assert_eq!(info.block_size, 4096);
+        assert!(!initial_layers.layers.is_empty());
+        assert!(fs.has_volume("foo").await.expect("has_volume failed"));
+
+        // Creating the same volume again must fail.
+        let (_dup_proxy, dup_server_end) =
+            fidl::endpoints::create_proxy::<fidl_fuchsia_fxfs::RemoteVolumeMarker>();
+        fs.create_remote_volume(
+            "foo",
+            CreateOptions::default(),
+            MountOptions::default(),
+            dup_server_end,
+        )
+        .await
+        .expect_err("duplicate create_remote_volume should fail");
+
+        let close_res = remote_proxy.close().await.expect("close FIDL call failed");
+        assert!(close_res.is_ok());
+
+        // Remounting the volume after closing should succeed with the same GUID.
+        let (remote_proxy2, remote_server_end2) =
+            fidl::endpoints::create_proxy::<fidl_fuchsia_fxfs::RemoteVolumeMarker>();
+        let (info2, _initial_layers2, guid2) = fs
+            .mount_remote_volume("foo", MountOptions::default(), remote_server_end2)
+            .await
+            .expect("mount_remote_volume after create_remote_volume should succeed");
+        assert_eq!(info2, info);
+        assert_eq!(guid2, guid);
 
         let close_res = remote_proxy2.close().await.expect("close FIDL call failed");
         assert!(close_res.is_ok());

@@ -1365,6 +1365,9 @@ impl Component {
                         }),
                     )?;
                 }
+                VolumesRequest::CreateRemote { responder, .. } => {
+                    responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()))?;
+                }
                 VolumesRequest::Remove { responder, name } => {
                     info!(name:?; "Remove volume");
                     responder.send(self.handle_remove_volume(&name).await.map_err(|error| {
