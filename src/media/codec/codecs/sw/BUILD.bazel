@@ -1,0 +1,80 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "codec_runner_sw",
+    hdrs = [
+        "codec_runner_app.h",
+        "local_single_codec_factory.h",
+    ],
+    visibility = [
+        "//src/media/codec/codecs/sw/aac:__pkg__",
+        "//src/media/codec/codecs/sw/cvsd:__pkg__",
+        "//src/media/codec/codecs/sw/ffmpeg:__pkg__",
+        "//src/media/codec/codecs/sw/lc3:__pkg__",
+        "//src/media/codec/codecs/sw/sbc:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/inspect/component/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/media/lib/codec_impl",
+        "//zircon/system/ulib/closure-queue",
+        "//zircon/system/ulib/trace-provider",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "codec_adapter_sw",
+    srcs = ["buffer_pool.cc"],
+    hdrs = [
+        "buffer_pool.h",
+        "codec_adapter_sw.h",
+    ],
+    includes = ["."],
+    public_configs = [":codec_adapter_sw_include_config"],
+    visibility = [
+        "//src/media/codec/codecs/sw/ffmpeg:__pkg__",
+        "//src/media/codec/codecs/sw/lc3:__pkg__",
+        "//src/media/codec/codecs/sw/sbc:__pkg__",
+        "//src/media/codec/codecs/test:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.media:fuchsia.media_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/lib/fxl",
+        "//src/media/lib/blocking_mpsc_queue",
+        "//src/media/lib/codec_impl",
+        "//zircon/system/ulib/trace",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "codec_adapter_sw_impl",
+    hdrs = ["codec_adapter_sw_impl.h"],
+    visibility = [
+        "//src/media/codec/codecs/sw/cvsd:__pkg__",
+        "//src/media/codec/codecs/sw/lc3:__pkg__",
+    ],
+    deps = [
+        ":codec_adapter_sw",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/lib/fxl",
+        "//src/media/codec/codecs:chunk_input_stream",
+        "//src/media/lib/codec_impl",
+        "//zircon/system/ulib/trace",
+    ],
+    alwayslink = True,
+)
