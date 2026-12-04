@@ -13,7 +13,8 @@
 #include <utility>
 
 #include <rapidjson/document.h>
-#include <src/lib/fsl/vmo/strings.h>
+
+#include "src/lib/fsl/vmo/strings.h"
 
 namespace cobalt::testapp {
 

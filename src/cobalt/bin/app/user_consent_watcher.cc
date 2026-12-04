@@ -11,7 +11,7 @@
 
 #include <utility>
 
-#include <src/lib/fostr/fidl/fuchsia/settings/formatting.h>
+#include "src/lib/fostr/fidl/fuchsia/settings/formatting.h"
 
 namespace cobalt {
 

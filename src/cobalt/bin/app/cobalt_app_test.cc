@@ -10,10 +10,10 @@
 #include <lib/inspect/cpp/inspect.h>
 #include <lib/inspect/testing/cpp/inspect.h>
 #include <lib/sys/cpp/testing/component_context_provider.h>
+#include <lib/sys/cpp/testing/service_directory_provider.h>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include <sdk/lib/sys/cpp/testing/service_directory_provider.h>
 
 #include "src/cobalt/bin/app/diagnostics_impl.h"
 #include "src/cobalt/bin/app/fake_network_reachability.h"
