@@ -54,15 +54,20 @@ sdk_source_set("cpp_base") {
   build_as_static = true
   category = "partner"
   sdk_name = "fidl_cpp_base_v2"
-  deps = [ "//sdk/lib/fidl_base" ]
   public_configs = [ ":cpp_base.headers" ]
   stable = true
   visibility = [ "//*" ]
   public_deps = [
     "//sdk/lib/fidl/cpp/wire",
+    "//sdk/lib/fidl_base",
+    "//sdk/lib/fit",
     "//sdk/lib/stdcompat",
+    "//sdk/lib/zircon-assert",
     "//zircon/system/ulib/zx",
   ]
+  if (!is_fuchsia) {
+    public_deps += [ "//zircon/system/public" ]
+  }
 }
 if (is_fuchsia) {
   sdk_source_set("cpp") {
@@ -92,7 +97,11 @@ if (is_fuchsia) {
     public_deps = [
       ":cpp_base",
       "//sdk/lib/async",
+      "//sdk/lib/fidl/cpp/wire",
       "//sdk/lib/fidl_base",
+      "//sdk/lib/fit",
+      "//sdk/lib/stdcompat",
+      "//zircon/system/ulib/zx",
     ]
   }
 }
@@ -105,7 +114,12 @@ sdk_source_set("hlcpp_conversion") {
   public_configs = [ ":cpp_base.headers" ]
   stable = true
   visibility = [ "//*" ]
-  public_deps = [ ":cpp_base" ]
+  public_deps = [
+    ":cpp_base",
+    "//sdk/lib/fidl/cpp/wire",
+    "//sdk/lib/fidl_base",
+    "//zircon/system/ulib/zx",
+  ]
 }
 
 sdk_source_set("natural_ostream") {
@@ -116,5 +130,12 @@ sdk_source_set("natural_ostream") {
   public_configs = [ ":cpp_base.headers" ]
   stable = true
   visibility = [ "//*" ]
-  public_deps = [ ":cpp_base" ]
+  public_deps = [
+    ":cpp_base",
+    "//sdk/lib/fidl_base",
+    "//zircon/system/ulib/zx",
+  ]
+  if (!is_fuchsia) {
+    public_deps += [ "//zircon/system/public" ]
+  }
 }

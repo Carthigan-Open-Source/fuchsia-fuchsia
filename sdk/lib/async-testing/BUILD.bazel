@@ -26,6 +26,7 @@ idk_cc_source_library_zx(
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-default",
         "//sdk/lib/fdio",
+        "//src/zircon/lib/zircon",
     ],
     stable = True,
     target_compatible_with = ["@platforms//os:fuchsia"],
@@ -44,7 +45,7 @@ idk_cc_source_library_zx(
         "//src/lib/timekeeper:__pkg__",
         "//src/media/audio/lib/simple-codec/tests:__pkg__",
         "//src/media/audio/services/common/testing:__pkg__",
-        "//src/media/audio/services/mixer/fidl:__pkg__",
+        "//src/media/audio/services/mixer/fidl:__subpackages__",
         "//src/memory/thrasher:__pkg__",
         "//src/storage/lib/vfs/cpp:__pkg__",
         "//src/ui/scenic/tests:__pkg__",
@@ -56,5 +57,6 @@ idk_cc_source_library_zx(
         "//sdk/lib/async",
         # <lib/async-testing/dispatcher_stub.h> has #include <lib/zx/time.h>.
         "//zircon/system/ulib/zx",
+        "//sdk/lib/fit",
     ],
 )

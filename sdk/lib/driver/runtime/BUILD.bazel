@@ -30,6 +30,7 @@ idk_cc_source_library(
     public_configs = [":include"],
     stable = True,
     visibility = [
+        "//sdk/lib/driver/outgoing/cpp:__pkg__",
         "//sdk/lib/driver/runtime/rust/fdf_sys:__pkg__",
         "//sdk/lib/driver/symbols:__pkg__",
         "//sdk/lib/fidl_driver:__pkg__",
@@ -44,8 +45,13 @@ idk_cc_source_library(
         # #include <lib/async/dispatcher.h>.
         "//sdk/lib/async",
     ],
+    non_fuchsia_deps = ["//zircon/system/public"],
 )
 
+# Allow GN dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes_strict = false
 idk_cc_source_library(
     name = "driver_runtime_cpp",
     srcs = [
@@ -83,12 +89,16 @@ idk_cc_source_library(
     ],
     deps = [
         ":driver_runtime",
+        "//sdk/lib/async",
         "//sdk/lib/fidl/cpp/wire",
         "//sdk/lib/fit",
+        "//sdk/lib/stdcompat",
+        "//sdk/lib/zircon-assert",
         "//zircon/system/ulib/zx",
     ],
 )
 
+# buildifier: leave-alone - Do not sort `fuchsia_*` and `non_fuchsia_*`.
 idk_cc_source_library(
     name = "driver_runtime_env",
     hdrs = ["include/lib/fdf/env.h"],
@@ -111,6 +121,7 @@ idk_cc_source_library(
         ":driver_runtime",
         "//zircon/system/ulib/zx",
     ],
+    non_fuchsia_deps = ["//zircon/system/public"],
 )
 
 idk_cc_source_library(
@@ -140,6 +151,7 @@ idk_cc_source_library(
     ],
 )
 
+# buildifier: leave-alone - Do not sort `fuchsia_*` and `non_fuchsia_*`.
 idk_cc_source_library(
     name = "driver_runtime_testing",
     hdrs = ["include/lib/fdf/testing.h"],
@@ -159,6 +171,7 @@ idk_cc_source_library(
         ":driver_runtime",
         "//zircon/system/ulib/zx",
     ],
+    non_fuchsia_deps = ["//zircon/system/public"],
 )
 
 fx_cc_library(

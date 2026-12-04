@@ -68,19 +68,27 @@ idk_cc_source_library(
     implementation_deps = [
         "//sdk/lib/fit",
         "//sdk/lib/utf-utils",
-        "//sdk/lib/zircon-assert",
     ],
     stable = True,
     # In Bazel, the library must be visible to the package containing the symbolic macro.
     # In GN, the library must be visible to any path that defines a `fidl()` target.
     visibility = [
         "//build/bazel/rules/fidl:__subpackages__",
+        "//sdk/ctf/tests/pkg/fidl/cpp:__pkg__",
         "//sdk/lib/fidl:__subpackages__",
+        "//sdk/testing/fidl:__pkg__",
+        "//src/devices/testing/driver-unit-test:__pkg__",
+        "//src/devices/testing/driver-unit-test/test:__pkg__",
         "//src/lib/fidl/c/walker_tests:__pkg__",
         "//tools/fidlcat:__subpackages__",
+        "//zircon/system/ulib/runtests-utils:__pkg__",
         "//zircon/system/ulib/trace-provider/test:__pkg__",
     ],  # @bazel2gn:raw_overwrite:[ "//*" ]
-    deps = ["//src/zircon/lib/zircon"],
+    deps = [
+        "//sdk/lib/zircon-assert",
+        "//src/zircon/lib/zircon",
+    ],
+    fuchsia_deps = ["//zircon/system/ulib/zx"],
     non_fuchsia_deps = ["//zircon/system/public"],
     public_configs = [":fidl_base.config"],  # For bazel2gn.
     # As written, this is for bazel2gn.

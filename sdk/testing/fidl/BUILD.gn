@@ -62,7 +62,11 @@ source_set("test") {
     "//sdk/ctf/tests/pkg/fidl/cpp:*",
     "//src/lib/fidl_codec:*",
   ]
-  public_deps = [ ":frobinator_hlcpp" ]
+  public_deps = [
+    ":frobinator_hlcpp",
+    "//sdk/lib/fidl_base",
+    "//sdk/lib/fit",
+  ]
 }
 
 fidl("frobinator") {
@@ -72,6 +76,7 @@ fidl("frobinator") {
   name = "fidl.test.frobinator"
   visibility = [
     ":*",
+    "//sdk/ctf/tests/pkg/fidl/cpp:*",
     "//src/lib/fidl_codec:*",
   ]
   public_deps = [ "//zircon/vdso/zx" ]

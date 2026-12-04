@@ -55,6 +55,10 @@ if (zircon_toolchain == false) {
 # This provides access to additional <lib/ld/...> headers for support code in
 # the `ld` namespace, which isn't itself part of of the passive ABI.
 library_headers("headers") {
+  # Allow dependents to #include transitive public_deps headers without
+  # declaring direct dependencies on them.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
   headers = [
     "lib/ld/bootstrap.h",
     "lib/ld/decoded-module-in-memory.h",
@@ -74,6 +78,7 @@ library_headers("headers") {
     "//sdk/lib/fit",
     "//src/lib/symbolizer-markup",
     "//zircon/kernel/lib/arch:headers",
+    "//zircon/system/public",
   ]
 
   if (is_fuchsia) {
@@ -122,6 +127,7 @@ static_library("ld-log-zircon") {
   public_deps = [ ":ld-log-zircon.headers" ]
   sources = [ "log-zircon.cc" ]
   deps = [
+    "//zircon/system/public",
     "//zircon/system/ulib/zircon-internal",
     "//zircon/system/ulib/zx",
   ]
@@ -187,6 +193,10 @@ generated_ifs_file("ld.ifs") {
 # It gives access to the passive ABI dynamic linkage symbols
 # and to the header files declaring the `ld::abi` namespace.
 ifs_shared_library("ld") {
+  # Allow dependents to #include transitive public_deps headers without
+  # declaring direct dependencies on them.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
   deps = [ ":ld.ifs" ]
   gen_outputs = get_target_outputs(deps[0])
   abi = gen_outputs[0]
@@ -200,7 +210,10 @@ ifs_shared_library("ld") {
 # implementation would be required to also support post-startup modules.
 source_set("static-tls-get-addr") {
   sources = [ "static-tls-get-addr.cc" ]
-  deps = [ "." ]
+  deps = [
+    ".",
+    "//zircon/system/public",
+  ]
 }
 
 # This is the means to depend on ld-stub or ld-startup, which are visibility
@@ -377,7 +390,11 @@ source_set("abi") {
 
   public = [ "mutable-abi.h" ]
   sources = [ "mutable-abi.cc" ]
-  deps = [ ":headers" ]
+  public_deps = [ ":abi-headers" ]
+  deps = [
+    ":headers",
+    "//zircon/system/public",
+  ]
 }
 
 # LINT.ThenChange(BUILD.bazel:ld-stub)
@@ -431,6 +448,7 @@ source_set("posix.headers") {
   public = [ "posix.h" ]
   public_deps = [
     ":ld-log-posix.headers",
+    ":startup-diagnostics.headers",
     ":startup-load",
     "//src/lib/elfldltl",
   ]
@@ -456,6 +474,8 @@ source_set("zircon") {
   deps = [
     ":processargs",
     ":startup-diagnostics",
+    ":startup-diagnostics.headers",
+    "//src/lib/elfldltl:headers",
     "//zircon/system/ulib/ldmsg",
     "//zircon/system/ulib/zircon-internal",
   ]
@@ -476,6 +496,10 @@ source_set("startup-load") {
 }
 
 shared_library("ld-startup") {
+  # Includes headers from visibility-restricted internal targets or transitive
+  # public_deps.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+  check_includes = false
   visibility = [ ":*" ]
 
   configs += [ ":abi-soname" ]
@@ -498,7 +522,10 @@ shared_library("ld-startup") {
       "zircon-startup.cc",
     ]
     deps += [
+      ":allocator",
       ":fuchsia-debugdata",
+      ":startup-bootstrap",
+      ":startup-diagnostics.headers",
       ":zircon",
       "//src/lib/llvm-profdata",
       "//src/zircon/lib/zircon",
@@ -530,6 +557,11 @@ shared_library("ld-startup") {
       },
     ]
   }
+
+  # Allow dependents to #include transitive public_deps headers without
+  # declaring direct dependencies on them.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
 
   if (is_fuchsia) {
     # Check the stack usage of the startup path on every link. A violation
@@ -733,9 +765,12 @@ library_headers("abi-headers") {
   ]
   visibility = [
     ":*",
+    "//sdk/lib/c/dlfcn/dl/*",
     "//sdk/lib/c/ld:*",
+    "//sdk/lib/c/sanitizers:*",
     "//sdk/lib/ld/*",
     "//src/devices/lib/driver-host-passive-abi:*",
   ]
   public_deps = [ "//src/lib/elfldltl:headers" ]
+  check_includes_strict = false
 }

@@ -47,11 +47,13 @@ if (is_fuchsia) {
       "//sdk/lib/async:async-cpp",
       "//sdk/lib/async-default",
       "//sdk/lib/fdio",
+      "//src/zircon/lib/zircon",
     ]
     stable = true
     visibility = [ "//*" ]
     public_deps = [
       "//sdk/lib/async",
+      "//sdk/lib/fit",
       "//zircon/system/ulib/zx",
     ]
     sdk = "source"

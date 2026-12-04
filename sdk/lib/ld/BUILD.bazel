@@ -20,6 +20,11 @@ package(default_applicable_licenses = ["//:license"])
 
 # This provides access to the <lib/ld/...> headers that specify the passive ABI
 # defined in the `ld::abi` C++ namespace.
+#
+# Allow GN dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes_strict = false
 fx_cc_library_headers(
     name = "abi-headers",
     hdrs = [
@@ -28,7 +33,9 @@ fx_cc_library_headers(
         "include/lib/ld/tls.h",
     ],
     visibility = [
+        "//sdk/lib/c/dlfcn/dl:__subpackages__",
         "//sdk/lib/c/ld:__pkg__",
+        "//sdk/lib/c/sanitizers:__pkg__",
         "//sdk/lib/ld:__subpackages__",
         "//src/devices/lib/driver-host-passive-abi:__pkg__",
     ],

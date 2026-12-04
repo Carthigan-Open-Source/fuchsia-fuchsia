@@ -169,6 +169,7 @@ sdk_source_set("wire") {
   public_deps = [
     "//sdk/lib/fidl_base",
     "//sdk/lib/fit",
+    "//sdk/lib/stdcompat",
     "//sdk/lib/utf-utils",
     "//sdk/lib/zircon-assert",
     "//src/zircon/lib/zircon",

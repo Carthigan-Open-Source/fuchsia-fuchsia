@@ -77,11 +77,16 @@ sdk_source_set("fidl_base") {
   deps = [
     "//sdk/lib/fit",
     "//sdk/lib/utf-utils",
-    "//sdk/lib/zircon-assert",
   ]
   stable = true
   visibility = [ "//*" ]
-  public_deps = [ "//src/zircon/lib/zircon" ]
+  public_deps = [
+    "//sdk/lib/zircon-assert",
+    "//src/zircon/lib/zircon",
+  ]
+  if (is_fuchsia) {
+    public_deps += [ "//zircon/system/ulib/zx" ]
+  }
   if (!is_fuchsia) {
     public_deps += [ "//zircon/system/public" ]
   }
