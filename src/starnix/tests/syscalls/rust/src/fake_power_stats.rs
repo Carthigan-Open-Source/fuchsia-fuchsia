@@ -13,149 +13,122 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// Number of `GetStats` calls served so far.
 static GET_STATS_CALLS: AtomicU32 = AtomicU32::new(0);
 
+fn state(id: i32, name: &str) -> fpowerstats::StateResidency {
+    fpowerstats::StateResidency {
+        id,
+        name: name.to_string(),
+        total_time_ms: 0,
+        entry_count: 0,
+        last_entry_timestamp_ms: 0,
+    }
+}
+
+fn stats(
+    entity: &str,
+    state_residency_data: Vec<fpowerstats::StateResidency>,
+) -> fpowerstats::Stats {
+    fpowerstats::Stats { entity: entity.to_string(), state_residency_data }
+}
+
 /// Residency reported for each entity, after `get_stats_calls` `GetStats` calls.
 fn reports(get_stats_calls: u32) -> Vec<fpowerstats::Stats> {
+    use fpowerstats::StateResidency;
     vec![
         // The entry count lets the test tell whether two reads were served by the same
         // `GetStats` reply.
-        fpowerstats::Stats {
-            entity: "lpcm_get_stats_calls".to_string(),
-            state_residency_data: vec![fpowerstats::StateResidency {
-                id: 0,
-                name: "0".to_string(),
-                entry_count: get_stats_calls,
-                total_time_ms: 0,
-                last_entry_timestamp_ms: 0,
-            }],
-        },
-        fpowerstats::Stats {
-            entity: "lpcm_gmc0".to_string(),
-            state_residency_data: vec![
-                fpowerstats::StateResidency {
-                    id: 0,
-                    name: "0".to_string(),
-                    entry_count: 11,
-                    total_time_ms: 2200,
-                    last_entry_timestamp_ms: 0,
-                },
-                fpowerstats::StateResidency {
-                    id: 1,
-                    name: "1".to_string(),
-                    entry_count: 4,
-                    total_time_ms: 7,
-                    last_entry_timestamp_ms: 0,
-                },
+        stats(
+            "lpcm_get_stats_calls",
+            vec![StateResidency { entry_count: get_stats_calls, ..state(0, "0") }],
+        ),
+        stats(
+            "lpcm_gmc0",
+            vec![
+                StateResidency { entry_count: 11, total_time_ms: 2200, ..state(0, "0") },
+                StateResidency { entry_count: 4, total_time_ms: 7, ..state(1, "1") },
             ],
-        },
-        fpowerstats::Stats {
-            entity: "pwrblk_dpu".to_string(),
-            state_residency_data: vec![
-                fpowerstats::StateResidency {
-                    id: 0,
-                    name: "STATE_OFF".to_string(),
+        ),
+        stats(
+            "pwrblk_dpu",
+            vec![
+                StateResidency {
                     entry_count: 3,
                     total_time_ms: 12,
                     last_entry_timestamp_ms: 5,
+                    ..state(0, "STATE_OFF")
                 },
-                fpowerstats::StateResidency {
-                    id: 1,
-                    name: "STATE_ON".to_string(),
+                StateResidency {
                     entry_count: 4,
                     total_time_ms: 7,
                     last_entry_timestamp_ms: 9,
+                    ..state(1, "STATE_ON")
                 },
             ],
-        },
-        fpowerstats::Stats {
-            entity: "soc_power_state".to_string(),
-            state_residency_data: vec![
-                fpowerstats::StateResidency {
-                    id: 0,
-                    name: "ACTIVE".to_string(),
+        ),
+        stats(
+            "soc_power_state",
+            vec![
+                StateResidency {
                     entry_count: 2,
                     total_time_ms: 100,
                     last_entry_timestamp_ms: 1,
+                    ..state(0, "ACTIVE")
                 },
-                fpowerstats::StateResidency {
-                    id: 1,
-                    name: "IDLE".to_string(),
-                    entry_count: 0,
-                    total_time_ms: 0,
-                    last_entry_timestamp_ms: 0,
-                },
+                state(1, "IDLE"),
             ],
-        },
-        fpowerstats::Stats {
-            entity: "blockers_deep_sleep".to_string(),
-            state_residency_data: vec![
-                fpowerstats::StateResidency {
-                    id: 0,
-                    name: "Kernel blocker".to_string(),
+        ),
+        stats(
+            "blockers_deep_sleep",
+            vec![
+                StateResidency {
                     entry_count: 5,
-                    total_time_ms: 0,
                     last_entry_timestamp_ms: 2,
+                    ..state(0, "Kernel blocker")
                 },
-                fpowerstats::StateResidency {
-                    id: 1,
-                    name: "Hardware blocker".to_string(),
+                StateResidency {
                     entry_count: 4,
                     total_time_ms: 120,
                     last_entry_timestamp_ms: 3,
+                    ..state(1, "Hardware blocker")
                 },
             ],
-        },
-        fpowerstats::Stats {
-            entity: "cap_power_state".to_string(),
-            state_residency_data: vec![
-                fpowerstats::StateResidency {
-                    id: 0,
-                    name: "Cluster 0 off".to_string(),
+        ),
+        stats(
+            "cap_power_state",
+            vec![
+                StateResidency {
                     entry_count: 6,
                     total_time_ms: 250,
                     last_entry_timestamp_ms: 2,
+                    ..state(0, "Cluster 0 off")
                 },
-                fpowerstats::StateResidency {
-                    id: 1,
-                    name: "Suspend".to_string(),
-                    entry_count: 1,
-                    total_time_ms: 10,
-                    last_entry_timestamp_ms: 0,
-                },
+                StateResidency { entry_count: 1, total_time_ms: 10, ..state(1, "Suspend") },
             ],
-        },
-        fpowerstats::Stats {
-            entity: "cap_dvfs_clk_lit".to_string(),
-            state_residency_data: vec![
-                fpowerstats::StateResidency {
-                    id: 0,
-                    name: "0".to_string(),
+        ),
+        stats(
+            "cap_dvfs_clk_lit",
+            vec![
+                StateResidency {
                     entry_count: 7,
                     total_time_ms: 120,
                     last_entry_timestamp_ms: 3,
+                    ..state(0, "0")
                 },
-                fpowerstats::StateResidency {
-                    id: 1,
-                    name: "1".to_string(),
-                    entry_count: 0,
-                    total_time_ms: 0,
-                    last_entry_timestamp_ms: 0,
-                },
+                state(1, "1"),
             ],
-        },
-        fpowerstats::Stats {
-            entity: "cap_dvfs_clk_dsu".to_string(),
-            state_residency_data: vec![fpowerstats::StateResidency {
-                id: 3,
-                name: "3".to_string(),
+        ),
+        stats(
+            "cap_dvfs_clk_dsu",
+            vec![StateResidency {
                 entry_count: 2,
                 total_time_ms: 50,
                 last_entry_timestamp_ms: 1,
+                ..state(3, "3")
             }],
-        },
+        ),
         // Neither of these is served: one is not a residency entity, and the other's name is not
         // safe to use as a file name.
-        fpowerstats::Stats { entity: "other".to_string(), state_residency_data: vec![] },
-        fpowerstats::Stats { entity: "lpcm_a-b".to_string(), state_residency_data: vec![] },
+        stats("other", vec![]),
+        stats("lpcm_a-b", vec![]),
     ]
 }
 

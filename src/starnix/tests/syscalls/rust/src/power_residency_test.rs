@@ -31,7 +31,7 @@ const DEVICES: [(&str, &[&str]); 2] = [
     (CAP_SYSFS_DEVICE, &["dvfs_stats_clk_dsu", "dvfs_stats_clk_lit", "power_state_stats"]),
 ];
 
-/// The DSU's devfreq device, which is added along with its DVFS stats file.
+/// DSU's devfreq device, which is added along with its DVFS stats file.
 const DSU_DEVFREQ_DEVICE: &str = "200c0780.dsufreq";
 
 /// Cluster domain idle device added along with the DSU's DVFS stats file.
@@ -51,6 +51,19 @@ fn bus_device_link(device: &str) -> PathBuf {
     Path::new("/sys/bus/platform/devices").join(device)
 }
 
+/// Polls until `path` exists, panicking if [`DEVICE_TIMEOUT`] elapses.
+fn wait_for_path(path: &Path) {
+    let deadline = Instant::now() + DEVICE_TIMEOUT;
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{} was not added within {DEVICE_TIMEOUT:?}; is the power stats provider running?",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Returns the directory for `device`, waiting up to [`DEVICE_TIMEOUT`] for it to be added.
 ///
 /// Each device is only added once the kernel has queried the power stats provider, which happens
@@ -58,15 +71,7 @@ fn bus_device_link(device: &str) -> PathBuf {
 /// directory has been populated, so waiting for it ensures that all of the files are present.
 fn device_dir(device: &str) -> PathBuf {
     let bus_link = bus_device_link(device);
-    let deadline = Instant::now() + DEVICE_TIMEOUT;
-    while !bus_link.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "{} was not added within {DEVICE_TIMEOUT:?}; is the power stats provider running?",
-            bus_link.display()
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_path(&bus_link);
     Path::new("/sys/devices/platform").join(device)
 }
 
@@ -204,13 +209,9 @@ fn dvfs_stats_are_reported() {
 #[test]
 fn dsu_available_frequencies_are_reported() {
     let devfreq_dir = device_dir(DSU_DEVFREQ_DEVICE).join("devfreq").join(DSU_DEVFREQ_DEVICE);
-    let path = devfreq_dir.join("available_frequencies");
-    // The devfreq device is added right after its platform device, so wait for it as well.
-    let deadline = Instant::now() + DEVICE_TIMEOUT;
-    while !path.exists() {
-        assert!(Instant::now() < deadline, "{} was not added", path.display());
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // The devfreq device is added right after its platform device; its class symlink is added
+    // after the device directory has been populated, so waiting on it ensures both exist.
+    wait_for_path(&Path::new("/sys/class/devfreq").join(DSU_DEVFREQ_DEVICE));
     let subsystem_link = devfreq_dir.join("subsystem");
     assert_eq!(
         std::fs::read_link(&subsystem_link).expect("failed to read devfreq subsystem link"),
@@ -221,14 +222,11 @@ fn dsu_available_frequencies_are_reported() {
         Path::new("/sys/class/devfreq")
     );
     assert_eq!(
-        std::fs::read_to_string(&path).expect("failed to read available_frequencies"),
+        std::fs::read_to_string(devfreq_dir.join("available_frequencies"))
+            .expect("failed to read available_frequencies"),
         "115000000 268000000 400000000 537000000 691000000 768000000 844000000 960000000 \
          1056000000 1132000000 1228000000 1324000000 1420000000 1516000000 1612000000 \
          1728000000 1843000000 1920000000 1996000000 2092000000 2188000000\n"
-    );
-    assert!(
-        Path::new("/sys/class/devfreq").join(DSU_DEVFREQ_DEVICE).exists(),
-        "the DSU's devfreq device is not in its class"
     );
 }
 
