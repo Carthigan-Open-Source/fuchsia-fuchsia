@@ -43,32 +43,14 @@ void ForwardSvc(zx::channel deferred) {
   }
 }
 
-// Let the sanitizer runtime initialize itself before constructors.
-void SanitizerStartup(const zx_startup_arguments_t& args) {
-  StartupSanitizerModuleLoaded();
-
-  const std::span stack = ThreadStorage::ThreadMachineStack(*__pthread_self());
-  __sanitizer_startup_hook(args.argc, args.argv, args.envp, stack.data(), stack.size_bytes());
-}
-
 void BeforeCtors(zx::channel deferred, zx_startup_arguments_t args) {
-#if __has_feature(hwaddress_sanitizer)
-  // This code itself is instrumented and access to any normal global variable
-  // will compare the variable's tag bits to the shadow--which hasn't been set
-  // up yet.  So the hwasan runtime must be initialized before even this code
-  // does any such access.  SanitizerStartup invokes __sanitizer_module_loaded
-  // and __sanitizer_startup_hook, and the latter calls __hwasan_init() via
-  // EarlySanitizerInit().  The runtime's own initialization code will call
-  // back into libc, but not for anything where the pre-ctor initialization not
-  // yet completed here will matter.  Eventually StartupCtors() will indirectly
-  // call __hwasan_init() again (which just harmlessly returns quickly since
-  // it's already been called via __sanitizer_startup_hook).  But that would be
-  // too late.
-  //
-  // In the general case, the __sanitizer_* callbacks should only be made after
-  // libc is fully initialized and entirely safe to use.
-  SanitizerStartup(args);
-#endif
+  // Run `__sanitizer_module_loaded` before accessing normal libc globals below.
+  // This code itself may be instrumented (e.g. under HWASan, accessing tagged
+  // globals compares pointer tags against shadow memory), so loaded module
+  // globals must be registered first.  At this point only the Compiler ABI,
+  // vDSO syscalls, shadow primitives, and stateless libc functions (e.g.
+  // memcpy/memset) are ready; see <zircon/sanitizer.h>.
+  StartupSanitizerModuleLoaded();
 
   __environ = args.envp;
 
@@ -82,9 +64,11 @@ void BeforeCtors(zx::channel deferred, zx_startup_arguments_t args) {
   // haven't run yet.
   __libc_init_gwp_asan();
 
-#if !__has_feature(hwaddress_sanitizer)
-  SanitizerStartup(args);
-#endif
+  // Let the sanitizer runtime initialize itself after core libc internal state
+  // is in place, but before `_zx_startup_preinit` (e.g. fdio,
+  // zx_take_startup_handle, zx_job_default, UTC clock) and static constructors.
+  const std::span stack = ThreadStorage::ThreadMachineStack(*__pthread_self());
+  __sanitizer_startup_hook(args.argc, args.argv, args.envp, stack.data(), stack.size_bytes());
 }
 
 // This does all the work of the final __libc_start_main before calling main.

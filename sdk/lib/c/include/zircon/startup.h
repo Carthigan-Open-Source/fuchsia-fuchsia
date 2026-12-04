@@ -86,14 +86,16 @@ typedef struct {
 zx_startup_handles_t _zx_startup_get_handles(zx_handle_t process_start_handle);
 
 // This is called with the full Fuchsia Compiler ABI in place.  It runs before
-// any C++ constructors.  Basic C library functions can be used normally, but
-// anything using normal memory allocation (malloc et al, C++ non-placement
-// new, etc.) should be avoided because the allocator is not initialized yet
-// and its setup and may be influenced by the return value (e.g. environment
-// variables).  The argument is the `hook` value _zx_startup_get_handles just
-// returned.  The return value provides arguments for `main` and to make
-// `getenv` work, etc.  Empty values will be replaced with valid pointers.
-// Otherwise the invariant `argv[argc] == NULL` most hold.
+// any C++ constructors and before the `<zircon/sanitizer.h>` startup hooks
+// (`__sanitizer_module_loaded` and `__sanitizer_startup_hook`).  Basic C
+// library functions can be used normally, but anything using normal memory
+// allocation (malloc et al, C++ non-placement new, etc.) should be avoided
+// because the allocator is not initialized yet and its setup and may be
+// influenced by the return value (e.g. environment variables).  The argument
+// is the `hook` value _zx_startup_get_handles just returned.  The return value
+// provides arguments for `main` and to make `getenv` work, etc.  Empty values
+// will be replaced with valid pointers.  Otherwise the invariant
+// `argv[argc] == NULL` most hold.
 
 typedef struct {
   int argc;
@@ -103,6 +105,11 @@ typedef struct {
 
 zx_startup_arguments_t _zx_startup_get_arguments(void* hook);
 
+// Between `_zx_startup_get_arguments` and this function, libc calls
+// `__sanitizer_module_loaded` for each initially loaded module, completes core
+// internal initialization (`environ`, thread list, and allocator setup), and
+// then calls `__sanitizer_startup_hook` (see `<zircon/sanitizer.h>`).
+//
 // This is the last thing called before C++ static constructors and the like
 // will be called.  It can use all normal C library functionality, including
 // allocation.  The argument is the same pointer value originally returned by

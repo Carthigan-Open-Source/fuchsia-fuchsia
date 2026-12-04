@@ -149,27 +149,28 @@ size_t __sanitizer_fast_backtrace(uintptr_t* pc_buffer, size_t max_frames);
 // relocation, have been done for the module and its dependencies; but before
 // static constructors or any code from them has run.  At program startup, this
 // is called for the executable and its dependencies in load order, before
-// `__sanitizer_startup_hook` (below) is called.  Note that this is before
-// general C library initialization, but after the Fuchsia Compiler ABI and
-// proper thread stacks are in place.  So while normally-compiled C and C++
-// code can be used here, it must not call into any library functions that
-// might depend on initialization.  For dynamic loading, this will be called
-// before static constructors run and thus before dlopen returns.
+// `__sanitizer_startup_hook` (below) and before general C library
+// initialization, though after the Fuchsia Compiler ABI and proper thread
+// stacks are in place.  So at startup, while normally-compiled C and C++ code
+// can be used here, it may rely only on Zircon vDSO system calls, the shadow
+// primitives above (`__sanitizer_shadow_bounds`, `__sanitizer_fill_shadow`),
+// and stateless libc functions (such as `memcpy` and `memset`).  It must not
+// rely on `environ`, dynamic allocation, thread management APIs, or other
+// library facilities that depend on initialization.  For dynamic loading, this
+// will be called before static constructors run and thus before dlopen returns.
 //
 // The information provided is the same as `dl_iterate_phdr` will report later,
 // except that the `dlpi_adds`, `dlpi_subs`, and `dlpi_tls_data` fields are
 // always zero (and nullptr, respectively) here.
 __EXPORT void __sanitizer_module_loaded(const struct dl_phdr_info* info, size_t size);
 
-// This is called at program startup, with the arguments that will be
-// passed to main.  This is called before any other application code,
-// including both static constructors and initialization of things like
-// fdio and zx_take_startup_handle. It's basically the next thing called
-// after `__sanitizer_module_loaded` (above) is called, after libc's most
-// basic internal global initialization is complete and the initial thread
-// has switched to its real thread stack.  Since not even all of libc's own
-// constructors have run yet, this should not call into libc or other library
-// code.
+// This is called at program startup, with the arguments that will be passed to
+// main.  It runs after the initial `__sanitizer_module_loaded` calls (above)
+// and before any static constructors or preinit extensions (see
+// `<zircon/startup.h>`).  At this point all core libc functionality is
+// available, including allocation and thread creation, but nothing outside
+// libc proper and no other OS interaction facilities (such as clocks, fdio, or
+// `zx_take_startup_handle`).
 __EXPORT void __sanitizer_startup_hook(int argc, char** argv, char** envp, void* stack_base,
                                        size_t stack_size);
 
