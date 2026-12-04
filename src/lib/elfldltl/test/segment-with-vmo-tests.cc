@@ -8,14 +8,40 @@
 #include <lib/elfldltl/loadinfo-mutable-memory.h>
 #include <lib/elfldltl/segment-with-vmo.h>
 #include <lib/elfldltl/testing/diagnostics.h>
+#include <lib/elfldltl/vmar-loader.h>
 #include <lib/elfldltl/zircon.h>
 #include <lib/zx/vmo.h>
 
+#include <array>
+#include <string_view>
 #include <vector>
 
 #include <gtest/gtest.h>
 
 #include "load-tests.h"
+
+namespace {
+
+struct DirectVmoLoadInfo
+    : elfldltl::LoadInfo<elfldltl::Elf<>, elfldltl::StdContainer<std::vector>::Container> {};
+
+}  // namespace
+
+template <>
+class elfldltl::VmarLoader::SegmentVmo<DirectVmoLoadInfo> {
+ public:
+  template <class Segment>
+  SegmentVmo(const Segment& segment, zx::unowned_vmo vmo)
+      : vmo_(vmo->borrow()), offset_(segment.offset()) {}
+
+  zx::unowned_vmo vmo() const { return vmo_->borrow(); }
+  static constexpr std::false_type copy_on_write() { return {}; }
+  uint64_t offset() const { return offset_; }
+
+ private:
+  zx::unowned_vmo vmo_;
+  uint64_t offset_;
+};
 
 namespace {
 
@@ -284,6 +310,44 @@ TEST(ElfldltlSegmentWithVmoTests, MutableMemoryStore) {
         EXPECT_EQ(value, unrelocated_value(kMutable3StoreAddAt) + 0x5678);
         break;
     }
+  }
+}
+
+TEST(ElfldltlSegmentWithVmoTests, VmarLoaderSetVmoName) {
+  const size_type page_size = elfldltl::VmarLoader::page_size();
+  auto diag = elfldltl::testing::ExpectOkDiagnostics();
+
+  // Verify VMO ordinal hex naming across 0..f and multi-digit 10.
+  constexpr std::array<std::string_view, 17> kExpectedNames = {
+      "data0:test.so", "data1:test.so",  "data2:test.so", "data3:test.so", "data4:test.so",
+      "data5:test.so", "data6:test.so",  "data7:test.so", "data8:test.so", "data9:test.so",
+      "dataa:test.so", "datab:test.so",  "datac:test.so", "datad:test.so", "datae:test.so",
+      "dataf:test.so", "data10:test.so",
+  };
+
+  zx::vmo file_vmo;
+  ASSERT_EQ(zx::vmo::create(page_size * kExpectedNames.size(), 0, &file_vmo), ZX_OK);
+  constexpr std::string_view kBaseName = "test.so";
+
+  for (size_t count = 1; count <= kExpectedNames.size(); ++count) {
+    ASSERT_EQ(file_vmo.set_property(ZX_PROP_NAME, kBaseName.data(), kBaseName.size()), ZX_OK);
+    DirectVmoLoadInfo info;
+    for (size_t i = 0; i < count; ++i) {
+      ASSERT_TRUE(info.AddSegment(diag, page_size,
+                                  Phdr{
+                                      .type = elfldltl::ElfPhdrType::kLoad,
+                                      .flags = Phdr::kRead | Phdr::kWrite,
+                                      .offset = static_cast<size_type>(i * page_size),
+                                      .vaddr = static_cast<size_type>(i * page_size * 2),
+                                      .filesz = page_size,
+                                      .memsz = page_size,
+                                  }));
+    }
+    elfldltl::LocalVmarLoader loader;
+    ASSERT_TRUE(loader.Load(diag, info, file_vmo.borrow()));
+    char name_buf[ZX_MAX_NAME_LEN]{};
+    ASSERT_EQ(file_vmo.get_property(ZX_PROP_NAME, name_buf, sizeof(name_buf)), ZX_OK);
+    EXPECT_EQ(std::string_view{name_buf}, kExpectedNames[count - 1]);
   }
 }
 

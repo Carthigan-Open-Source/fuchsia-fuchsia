@@ -8,7 +8,7 @@
 #include <zircon/assert.h>
 #include <zircon/status.h>
 
-#include <bit>
+#include <charconv>
 #include <span>
 
 namespace {
@@ -18,34 +18,28 @@ constexpr std::string_view kVmoNameUnknown = "<unknown ELF file>";
 constexpr std::string_view kVmoNamePrefixData = "data";
 constexpr std::string_view kVmoNamePrefixBss = "bss";
 
-constexpr char kHexDigits[] = "0132456789ABCDEF";
-
 template <const std::string_view& Prefix>
 void SetVmoName(zx::unowned_vmo vmo, std::string_view base_name, size_t n) {
+  // The worst case "dataffffffffffffffff:" (21) fits in ZX_MAX_NAME_LEN (32).
+  static_assert(Prefix.size() + (sizeof(n) * 2) + 1 < ZX_MAX_NAME_LEN);
+
   std::array<char, ZX_MAX_NAME_LEN> buffer{};
   std::span vmo_name(buffer);
 
   // First, "data" or "bss".
-  size_t name_idx = Prefix.copy(vmo_name.data(), vmo_name.size());
+  std::span avail = vmo_name.subspan(Prefix.copy(vmo_name.data(), vmo_name.size()));
 
   // Then the ordinal in hex (almost surely just one digit, but who knows).
-  // Count the bits and divide with round-up to count the nybbles.
-  const size_t hex_chars = (std::bit_width(n | 1) + 3) / 4;
-  std::span hex = std::span(vmo_name).subspan(name_idx, hex_chars);
-  for (auto it = hex.rbegin(); it != hex.rend(); ++it) {
-    *it = kHexDigits[n & 0xf];
-    n >>= 4;
-  }
-  name_idx += hex.size();
+  auto [ptr, ec] = std::to_chars(avail.data(), avail.data() + avail.size(), n, 16);
+  ZX_DEBUG_ASSERT(ec == std::errc{});
+  avail = avail.subspan(static_cast<size_t>(ptr - avail.data()));
 
-  // Then `:`, it's guaranteed that the worst case "dataffffffffffffffff:" (21)
-  // definitely fits in ZX_MAX_NAME_LEN (32).
-  vmo_name[name_idx++] = ':';
+  // Then `:`.
+  avail.front() = ':';
+  avail = avail.subspan(1);
 
   // Finally append the original VMO name, however much fits.
-  std::span avail = vmo_name.subspan(name_idx);
-  name_idx += base_name.copy(avail.data(), avail.size());
-  ZX_DEBUG_ASSERT(name_idx <= vmo_name.size());
+  base_name.copy(avail.data(), avail.size());
 
   vmo->set_property(ZX_PROP_NAME, vmo_name.data(), vmo_name.size());
 }
