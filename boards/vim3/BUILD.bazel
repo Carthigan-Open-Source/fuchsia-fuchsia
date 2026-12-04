@@ -126,7 +126,7 @@ fuchsia_board_configuration(
     },
     partitions_configuration = "//boards/partitions/vim3",
     platform = COMMON_PLATFORM,
-    provided_features = BASE_PROVIDED_FEATURES + MEDIA_PROVIDED_FEATURES,
+    provided_features = BASE_PROVIDED_FEATURES + MEDIA_PROVIDED_FEATURES + ["fuchsia::utc_start_at_startup"],
     # Unoptimized debug (-O0) bootfs binaries push VIM3 main and recovery ZBIs
     # (~38.8 MiB) past its 32 MiB flash partition on build-only debug builders
     # (such as fuchsia.arm64-debug); balanced and release builds enforce it.
@@ -154,7 +154,7 @@ fuchsia_board_configuration(
     },
     partitions_configuration = "//boards/partitions/vim3",
     platform = COMMON_PLATFORM,
-    provided_features = BASE_PROVIDED_FEATURES + MEDIA_PROVIDED_FEATURES,
+    provided_features = BASE_PROVIDED_FEATURES + MEDIA_PROVIDED_FEATURES + ["fuchsia::utc_start_at_startup"],
     release_info_name = "vim3_reduced_perf_variation",
     # Unoptimized debug (-O0) bootfs binaries exceed VIM3's 32 MiB partition on
     # build-only debug builders; balanced and release builds enforce it.

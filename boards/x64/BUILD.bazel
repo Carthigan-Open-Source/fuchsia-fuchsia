@@ -55,6 +55,7 @@ _COMMON_PROVIDED_FEATURES = [
     "fuchsia::ufs_pci",
     "fuchsia::usb_host",
     "fuchsia::usb_peripheral_support",
+    "fuchsia::utc_start_at_startup",
     "fuchsia::vulkan_gpu",
     "fuchsia::wlan_softmac",
     "fuchsia::xhci",

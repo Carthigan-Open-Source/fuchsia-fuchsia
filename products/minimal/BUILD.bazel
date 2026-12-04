@@ -45,6 +45,9 @@ fuchsia_product_configuration(
                     "netstack_tcp_gro_enabled": True,
                 },
             },
+            "timekeeper": {
+                "utc_start_at_startup_when_invalid_rtc": True,
+            },
         },
         "product": {
             "build_info": DEFAULT_PRODUCT_BUILD_INFO | {

@@ -74,6 +74,9 @@ _PRODUCT_CONFIG_BASE_JSON = {
         "storage": {
             "mutable_storage_garbage_collection": True,
         },
+        "timekeeper": {
+            "utc_start_at_startup_when_invalid_rtc": True,
+        },
         "ui": {
             "enabled": True,
             "supported_input_devices": [

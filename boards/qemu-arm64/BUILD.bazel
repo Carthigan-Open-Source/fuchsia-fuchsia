@@ -46,6 +46,7 @@ fuchsia_board_configuration(
         "fuchsia::driver_framework_v2_support",
         "fuchsia::real_time_clock",
         "fuchsia::usb_host",
+        "fuchsia::utc_start_at_startup",
         # keep-sorted end
     ],
     # Virtual QEMU board without physical flash partition size limits.

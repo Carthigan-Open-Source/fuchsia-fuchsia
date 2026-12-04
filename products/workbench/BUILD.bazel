@@ -159,6 +159,7 @@ fuchsia_product_configuration(
                 "first_sampling_delay_sec": 86400,
                 "back_off_time_between_pull_samples_sec": 86400,
                 "serve_fuchsia_time_alarms": True,
+                "utc_start_at_startup_when_invalid_rtc": True,
             },
             "media": {
                 "audio": {

@@ -66,6 +66,9 @@ PLATFORM_BASE = {
     "power": {
         "enable_non_hermetic_testing": True,
     },
+    "timekeeper": {
+        "utc_start_at_startup_when_invalid_rtc": True,
+    },
     "ui": {
         "supported_input_devices": [
             INPUT_DEVICE_TYPE.BUTTON,
