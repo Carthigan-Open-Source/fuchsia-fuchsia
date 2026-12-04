@@ -302,6 +302,10 @@ rustc_library("platform_testing") {
   edition = "2024"
   link_deps = _PLATFORM_LINK_DEPS
   proc_macro_deps = _PLATFORM_PROC_MACRO_DEPS
+  visibility = [
+    ":*",
+    "//src/storage/fxfs/remote_volume:*",
+  ]
   deps = _PLATFORM_DEPS + [
            "//src/storage/crypt/fxfs/common:lib",
            "//src/storage/fxfs/crypto/insecure",

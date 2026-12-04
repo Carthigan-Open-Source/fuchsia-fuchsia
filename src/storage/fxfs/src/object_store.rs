@@ -35,7 +35,8 @@ pub use object_record::{
     ObjectDescriptor, PosixAttributes, Timestamp,
 };
 pub use store_object_handle::{
-    MAX_INLINE_XATTR_SIZE, SetExtendedAttributeMode, StoreObjectHandle, enable_watchdog_backtrace,
+    MAX_INLINE_XATTR_SIZE, MAX_XATTR_VALUE_SIZE, SetExtendedAttributeMode, StoreObjectHandle,
+    enable_watchdog_backtrace,
 };
 
 use crate::errors::FxfsError;
@@ -1130,6 +1131,9 @@ impl ObjectStore {
         self.tree.find_value(&ObjectKey::graveyard_entry(graveyard_id, object_id)).await
     }
 
+    pub fn internal_directory_object_id(&self) -> u64 {
+        self.store_info.lock().as_ref().unwrap().internal_directory_object_id
+    }
     fn set_graveyard_directory_object_id(&self, oid: u64) {
         assert_eq!(
             std::mem::replace(
@@ -1142,11 +1146,6 @@ impl ObjectStore {
 
     pub fn object_count(&self) -> u64 {
         self.store_info.lock().as_ref().unwrap().object_count
-    }
-
-    /// Returns INVALID_OBJECT_ID for algorithms that don't use the last ID.
-    pub(crate) fn unencrypted_last_object_id(&self) -> u64 {
-        self.last_object_id.lock().id()
     }
 
     pub fn key_manager(&self) -> &KeyManager {
@@ -1230,7 +1229,9 @@ impl ObjectStore {
             .ok_or(FxfsError::NotFound)?
     }
 
-    #[cfg(feature = "migration")]
+    /// Returns the last allocated object ID for sequential object ID strategies, or
+    /// `INVALID_OBJECT_ID` for strategies (such as encrypted 64-bit IDs) that do not track a
+    /// sequential last ID.
     pub fn last_object_id(&self) -> u64 {
         self.last_object_id.lock().id()
     }
@@ -1249,7 +1250,7 @@ impl ObjectStore {
     /// Opens an existing data object. Callers must ensure at most one `DataObjectHandle` exists
     /// per `obj_id` at a time (typically by caching a container such as `FxFile`, `FxBlob`, or
     /// `RemoteVmo`) because handles cache mutable object metadata. `KeyManager` key eviction is
-    /// managed by the containing lifecycle layer (`NodeCache`, `RemoteVmoCache`) rather than
+    /// managed by the containing lifecycle layer (`NodeCache`, `RemoteNodeCache`) rather than
     /// `StoreObjectHandle::drop`.
     pub async fn open_object<S: LocalHandleOwner>(
         owner: &Arc<S>,

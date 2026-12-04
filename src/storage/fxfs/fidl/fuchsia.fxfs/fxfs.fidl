@@ -435,6 +435,38 @@ type VolumeInfo = resource struct {
     block_size uint64;
 };
 
+/// Maximum size in bytes of an attribute value transferred via `RemoteVolume.WriteAttribute` or
+/// `RemoteVolume.ReadAttribute`.
+const MAX_ATTRIBUTE_VALUE_SIZE uint32 = 64000;
+
+/// Target for `RemoteVolume.WriteAttribute`.
+type AttributeTarget = strict enum {
+    /// One-shot write of `AttributeId::DATA` on a graveyard-staged `NonInlineSymlink`.
+    DATA = 1;
+    /// Allocates an unused extended attribute ID (`64..512`), writes the payload,
+    /// and stages it in the graveyard (`GraveyardAttributeEntry`).
+    NEW_EXTENDED_ATTRIBUTE = 2;
+};
+
+/// Stateless object-ID protocol for serving a mounted volume to a trusted co-located client
+/// (such as Starnix).
+///
+/// # Concurrency and Caller Responsibilities
+///
+/// Fxfs dispatches `RemoteVolume` requests concurrently and only synchronizes its own internal
+/// metadata and cache structures; it does **not** provide POSIX per-inode locking across
+/// concurrent client operations. The caller is responsible for preventing data and lifecycle
+/// races on each object, including:
+/// - Serializing file-data mutations (`Truncate`, `Allocate`, `EnableVerity`, `Sync`) with
+///   concurrent `GetBackingMemory` calls and direct VMO/`zx.Stream` reads and writes on the
+///   same `object_id` (for example, ensuring `GetBackingMemory` with `WRITE` or VMO/stream
+///   writes never race with `EnableVerity`, and coordinating `Truncate`/`Allocate` with
+///   in-flight VMO/stream I/O).
+/// - Ensuring `GetBackingMemory` (or any other RPC targeting `object_id` or `attribute_id`) is
+///   never called concurrently with or after queuing removal/purge of that object or attribute.
+/// - Completing one-shot staged writes (`WriteAttribute` for `NonInlineSymlink` data or a new
+///   extended attribute) before publishing the object or attribute to concurrent readers
+///   (`ReadAttribute`).
 closed protocol RemoteVolume {
     // TODO(https://fxbug.dev/581829884): Remove OpenFile once remote_volume migrates to the
     // stateless VMO RPCs.
@@ -446,6 +478,71 @@ closed protocol RemoteVolume {
     }) -> (resource struct {
         info fuchsia.io.FileInfo;
     }) error zx.Status;
+
+    /// Returns a pager-backed VMO handle for the primary data attribute (`AttributeId::DATA`)
+    /// of regular file `object_id`.
+    ///
+    /// Returns either a `REFERENCE` child VMO or a `SNAPSHOT_AT_LEAST_ON_WRITE` clone (when
+    /// `PRIVATE_CLONE` is set). Clients may create `zx.Stream` handles directly on a `REFERENCE`
+    /// child VMO for read/write I/O.
+    strict GetBackingMemory(struct {
+        object_id uint64;
+        flags fuchsia.io.VmoFlags;
+    }) -> (resource struct {
+        vmo zx.Handle:VMO;
+    }) error zx.Status;
+
+    /// Writes a small out-of-line attribute payload atomically:
+    /// - `target = new_extended_attribute`: allocates an unused extended attribute ID (`64..512`)
+    ///   on `object_id`, writes `value` (up to `MAX_ATTRIBUTE_VALUE_SIZE`), and stages
+    ///   `GraveyardAttributeEntry` for subsequent adoption via the FIFO or disposal via `Purge`.
+    /// - `target = data`: writes `AttributeId::DATA` once on a graveyard-staged `NonInlineSymlink`
+    ///   (up to `MAX_SYMLINK_LEN` = 4093 bytes, using `FSCRYPT_KEY_ID` raw ciphertext if present
+    ///   else `VOLUME_DATA_KEY_ID`).
+    strict WriteAttribute(struct {
+        object_id uint64;
+        target AttributeTarget;
+        value vector<uint8>:MAX_ATTRIBUTE_VALUE_SIZE;
+    }) -> (struct {
+        attribute_id uint64;
+    }) error zx.Status;
+
+    /// Reads the payload of either an out-of-line extended attribute (`64..512`) on `object_id`,
+    /// or `AttributeId::DATA` on a `NonInlineSymlink` (returning raw ciphertext when
+    /// `FSCRYPT_KEY_ID` is present so the client decrypts or hashes locked symlinks identically
+    /// to inline `EncryptedSymlink`).
+    strict ReadAttribute(struct {
+        object_id uint64;
+        attribute_id uint64;
+    }) -> (struct {
+        value vector<uint8>:MAX_ATTRIBUTE_VALUE_SIZE;
+    }) error zx.Status;
+
+    /// Resizes the primary data attribute of `object_id` to `length` bytes.
+    strict Truncate(struct {
+        object_id uint64;
+        length uint64;
+    }) -> () error zx.Status;
+
+    /// Allocates disk space (e.g. `fallocate`) for the primary data attribute of `object_id`.
+    strict Allocate(struct {
+        object_id uint64;
+        offset uint64;
+        length uint64;
+        mode fuchsia.io.AllocateMode;
+    }) -> () error zx.Status;
+
+    /// Flushes any dirty pager pages for `object_id` (if cached) and syncs the filesystem
+    /// journal.
+    strict Sync(struct {
+        object_id uint64;
+    }) -> () error zx.Status;
+
+    /// Enables fs-verity on the primary data attribute of `object_id`.
+    strict EnableVerity(struct {
+        object_id uint64;
+        options fuchsia.io.VerificationOptions;
+    }) -> () error zx.Status;
 
     /// Shuts down the remote volume server and unmounts the volume in Fxfs
     /// so that it can be safely remounted.

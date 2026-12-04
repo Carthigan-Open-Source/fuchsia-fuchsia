@@ -24,6 +24,27 @@ use vmo_fifo::{Alignment, AsyncSender};
 use vmo_layer::MappedVmo;
 use zx;
 
+fn read_aligned_from_mapped_vmo(
+    mapped: &MappedVmo,
+    block_size: BlockSize,
+    offset: u64,
+    buf: MutableBufferRef<'_>,
+) -> Result<usize, Error> {
+    ensure!(block_size.is_aligned(offset), FxfsError::InvalidArgs);
+    ensure!(block_size.is_aligned(buf.len() as u64), FxfsError::InvalidArgs);
+    let slice = mapped.as_slice();
+    let offset = offset as usize;
+    if offset >= slice.len() {
+        return Ok(0);
+    }
+    let len = std::cmp::min(buf.len(), slice.len() - offset);
+    buf.subslice_mut(0..len).copy_from_slice(&slice[offset..offset + len]);
+    if mapped.has_io_error() {
+        return Err(zx::Status::IO.into());
+    }
+    Ok(len)
+}
+
 struct PagedLayerObject {
     device: Arc<dyn Device>,
     object_id: u64,
@@ -52,19 +73,7 @@ impl ObjectHandle for PagedLayerObject {
 #[async_trait]
 impl ReadObjectHandle for PagedLayerObject {
     async fn read_aligned(&self, offset: u64, buf: MutableBufferRef<'_>) -> Result<usize, Error> {
-        ensure!(self.block_size.is_aligned(offset), FxfsError::InvalidArgs);
-        ensure!(self.block_size.is_aligned(buf.len() as u64), FxfsError::InvalidArgs);
-        let slice = self.mapped.as_slice();
-        let offset = offset as usize;
-        if offset >= slice.len() {
-            return Ok(0);
-        }
-        let len = std::cmp::min(buf.len(), slice.len() - offset);
-        buf.subslice_mut(0..len).copy_from_slice(&slice[offset..offset + len]);
-        if self.mapped.has_io_error() {
-            return Err(zx::Status::IO.into());
-        }
-        Ok(len)
+        read_aligned_from_mapped_vmo(&self.mapped, self.block_size, offset, buf)
     }
 
     fn get_size(&self) -> u64 {
@@ -247,6 +256,132 @@ impl LayerPager for LayerPagerImpl {
         }) as Arc<dyn LayerObject>))
     }
 }
+
+#[cfg(any(test, feature = "testing"))]
+mod test_pager {
+    use super::*;
+    use fxfs_crypto::FxfsCipher;
+
+    struct TestLayerObject {
+        device: Arc<dyn Device>,
+        object_id: u64,
+        block_size: BlockSize,
+        mapped: MappedVmo,
+    }
+
+    impl ObjectHandle for TestLayerObject {
+        fn object_id(&self) -> u64 {
+            self.object_id
+        }
+
+        fn block_size(&self) -> BlockSize {
+            self.block_size
+        }
+
+        fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
+            self.device.allocate_buffer(size)
+        }
+    }
+
+    #[async_trait]
+    impl ReadObjectHandle for TestLayerObject {
+        async fn read_aligned(
+            &self,
+            offset: u64,
+            buf: MutableBufferRef<'_>,
+        ) -> Result<usize, Error> {
+            read_aligned_from_mapped_vmo(&self.mapped, self.block_size, offset, buf)
+        }
+
+        fn get_size(&self) -> u64 {
+            self.mapped.len() as u64
+        }
+    }
+
+    #[async_trait]
+    impl LayerObject for TestLayerObject {
+        fn as_slice(&self) -> Option<&[u8]> {
+            Some(self.mapped.as_slice())
+        }
+
+        fn get_vmo(&self) -> Option<&zx::Vmo> {
+            Some(self.mapped.vmo())
+        }
+
+        fn has_io_error(&self) -> bool {
+            self.mapped.has_io_error()
+        }
+
+        fn purge_cached_data(&self) {
+            self.mapped.purge_cached_data()
+        }
+
+        fn prefetch(&self, range: std::ops::Range<u64>) {
+            self.mapped.prefetch(range)
+        }
+    }
+
+    /// Test-only `LayerPager` backed by copied `zx::Vmo`s for unit tests on non-mapper
+    /// `FakeDevice`s.
+    pub struct TestVmoLayerPager;
+
+    impl TestVmoLayerPager {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self)
+        }
+    }
+
+    #[async_trait]
+    impl LayerPager for TestVmoLayerPager {
+        async fn open_layer(
+            &self,
+            handle: &DataObjectHandle<ObjectStore>,
+            unwrapped_key: Option<&UnwrappedKey>,
+        ) -> Result<Option<Arc<dyn LayerObject>>, Error> {
+            const CHUNK_SIZE: usize = 1024 * 1024;
+            let size = handle.get_size();
+            let vmo = zx::Vmo::create(size)?;
+            vmo.set_content_size(&size)?;
+            if size > 0 {
+                let cipher = unwrapped_key.map(FxfsCipher::new);
+                let block_size = handle.block_size();
+                let aligned_size = block_size.align_up(size).ok_or(FxfsError::Inconsistent)?;
+                let aligned_chunk =
+                    block_size.align_up(CHUNK_SIZE as u64).ok_or(FxfsError::Inconsistent)?;
+                let alloc_len = aligned_size.min(aligned_chunk) as usize;
+                let mut buf = handle.allocate_buffer(alloc_len).await;
+                let mut offset = 0u64;
+                while offset < size {
+                    let to_read = (aligned_size - offset).min(alloc_len as u64) as usize;
+                    let read_len = if let Some(cipher) = &cipher {
+                        handle
+                            .read_aligned_with_cipher(offset, buf.subslice_mut(..to_read), cipher)
+                            .await?
+                    } else {
+                        handle.read_aligned(offset, buf.subslice_mut(..to_read)).await?
+                    };
+                    ensure!(read_len > 0, FxfsError::Inconsistent);
+                    let write_len = read_len.min((size - offset) as usize);
+                    buf.subslice(..write_len).copy_to_vmo(&vmo, offset)?;
+                    offset += write_len as u64;
+                }
+            }
+            // SAFETY: `vmo` was freshly created and populated above, and no other handle mutates
+            // its contents while mapped.
+            let mapped = unsafe { MappedVmo::new(vmo, size as usize) }
+                .context("Failed to map test layer VMO")?;
+            Ok(Some(Arc::new(TestLayerObject {
+                device: handle.store().device().clone(),
+                object_id: handle.object_id(),
+                block_size: handle.block_size(),
+                mapped,
+            }) as Arc<dyn LayerObject>))
+        }
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub use test_pager::TestVmoLayerPager;
 
 #[cfg(test)]
 mod tests {

@@ -190,51 +190,7 @@ open protocol File {
     /// * [`Rights.EXECUTE`] if `flags` includes [`VmoFlags.EXECUTE`].
     @selector("fuchsia.io/File.GetBackingMemory")
     strict GetBackingMemory(struct {
-        flags
-                @generated_name("VmoFlags")
-                @strict_audit(bug="https://fxbug.dev/467128288", state="PENDING_REVIEW")
-                strict bits : uint32 {
-            /// Requests that the VMO be readable.
-            READ = 0x00000001;
-
-            /// Requests that the VMO be writable.
-            WRITE = 0x00000002;
-
-            /// Request that the VMO be executable.
-            EXECUTE = 0x00000004;
-
-            /// Require a copy-on-write clone of the underlying VMO. The request
-            /// should fail if the VMO cannot be cloned. May not be supplied
-            /// with `SHARED_BUFFER`.
-            ///
-            /// A private clone uses at least the guarantees of the
-            /// `ZX_VMO_CHILD_SNAPSHOT_AT_LEAST_ON_WRITE` flag to
-            /// `zx_vmo_create_child()`. This means that the returned VMO will
-            /// be copy-on-write (if `WRITE` is requested) but that it may or
-            /// may not reflect subsequent content changes to the underlying
-            /// file. The returned VMO will not reflect size changes to the
-            /// file. These semantics match those of the POSIX `mmap()`
-            /// `MAP_PRIVATE` flag.
-            ///
-            /// In some cases, clients requiring a guaranteed snapshot of the
-            /// file can use `SHARED_BUFFER` and then use
-            /// `zx_vmo_create_child()` with `ZX_VMO_CHILD_SNAPSHOT`. However,
-            /// in addition to cases where the implementation can't return a
-            /// `SHARED_BUFFER`, creating a full snapshot will fail if the VMO
-            /// is attached to the pager. Since most filesystems will use the
-            /// paging system, the full snapshot approach should only be used in
-            /// specific cases where the client is talking to a known server.
-            PRIVATE_CLONE = 0x00010000;
-
-            /// Require a VMO that provides direct access to the contents of the
-            /// file's underlying VMO. The request should fail if such a VMO
-            /// cannot be provided. May not be supplied with `PRIVATE_CLONE`.
-            ///
-            /// The returned VMO may not be resizable even when `WRITE` access is
-            /// requested. In this case, [`File.Resize`] should be used to resize
-            /// the file.
-            SHARED_BUFFER = 0x00020000;
-        };
+        flags VmoFlags;
     }) -> (resource struct {
         vmo zx.Handle:VMO;
     }) error zx.Status;
@@ -245,19 +201,7 @@ open protocol File {
     flexible Allocate(resource struct {
         offset uint64;
         length uint64;
-
-        /// If an empty bits is passed for mode, the default behavior is used. Otherwise the
-        /// behavior is modified as described for each mode bit. If the backing filesystem doesn't
-        /// support a particular provided mode bit, or combination of mode bits, an error is
-        /// returned.
-        mode @generated_name("AllocateMode") flexible bits : uint32 {
-            KEEP_SIZE = 0x00000001;
-            UNSHARE_RANGE = 0x00000002;
-            PUNCH_HOLE = 0x00000004;
-            COLLAPSE_RANGE = 0x00000008;
-            ZERO_RANGE = 0x00000010;
-            INSERT_RANGE = 0x00000020;
-        };
+        mode AllocateMode;
     }) -> () error zx.Status;
 
     /// Enables verification for the file (permanently) which involves computing a merkle tree for
@@ -363,4 +307,63 @@ type FileSignal = strict bits : uint32 {
 
     /// Indicates the file is ready for writing.
     WRITABLE = 0x02000000; // ZX_USER_SIGNAL_1
+};
+
+/// Flags indicating the desired mode of access for [`File.GetBackingMemory`].
+@strict_audit(bug="https://fxbug.dev/467128288", state="PENDING_REVIEW")
+type VmoFlags = strict bits : uint32 {
+    /// Requests that the VMO be readable.
+    READ = 0x00000001;
+
+    /// Requests that the VMO be writable.
+    WRITE = 0x00000002;
+
+    /// Request that the VMO be executable.
+    EXECUTE = 0x00000004;
+
+    /// Require a copy-on-write clone of the underlying VMO. The request
+    /// should fail if the VMO cannot be cloned. May not be supplied
+    /// with `SHARED_BUFFER`.
+    ///
+    /// A private clone uses at least the guarantees of the
+    /// `ZX_VMO_CHILD_SNAPSHOT_AT_LEAST_ON_WRITE` flag to
+    /// `zx_vmo_create_child()`. This means that the returned VMO will
+    /// be copy-on-write (if `WRITE` is requested) but that it may or
+    /// may not reflect subsequent content changes to the underlying
+    /// file. The returned VMO will not reflect size changes to the
+    /// file. These semantics match those of the POSIX `mmap()`
+    /// `MAP_PRIVATE` flag.
+    ///
+    /// In some cases, clients requiring a guaranteed snapshot of the
+    /// file can use `SHARED_BUFFER` and then use
+    /// `zx_vmo_create_child()` with `ZX_VMO_CHILD_SNAPSHOT`. However,
+    /// in addition to cases where the implementation can't return a
+    /// `SHARED_BUFFER`, creating a full snapshot will fail if the VMO
+    /// is attached to the pager. Since most filesystems will use the
+    /// paging system, the full snapshot approach should only be used in
+    /// specific cases where the client is talking to a known server.
+    PRIVATE_CLONE = 0x00010000;
+
+    /// Require a VMO that provides direct access to the contents of the
+    /// file's underlying VMO. The request should fail if such a VMO
+    /// cannot be provided. May not be supplied with `PRIVATE_CLONE`.
+    ///
+    /// The returned VMO may not be resizable even when `WRITE` access is
+    /// requested. In this case, [`File.Resize`] should be used to resize
+    /// the file.
+    SHARED_BUFFER = 0x00020000;
+};
+
+/// If an empty bits is passed for mode, the default behavior is used. Otherwise the
+/// behavior is modified as described for each mode bit. If the backing filesystem doesn't
+/// support a particular provided mode bit, or combination of mode bits, an error is
+/// returned.
+@available(added=HEAD)
+type AllocateMode = flexible bits : uint32 {
+    KEEP_SIZE = 0x00000001;
+    UNSHARE_RANGE = 0x00000002;
+    PUNCH_HOLE = 0x00000004;
+    COLLAPSE_RANGE = 0x00000008;
+    ZERO_RANGE = 0x00000010;
+    INSERT_RANGE = 0x00000020;
 };

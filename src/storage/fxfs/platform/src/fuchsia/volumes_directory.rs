@@ -316,10 +316,10 @@ impl MountedVolumesGuard<'_> {
             self.volumes_directory.page_fault_counter.clone(),
             Some(unmount_fn),
         )?;
-        let initial_layers = match remote_vol.get_layer_set().await {
+        let initial_layers = match remote_vol.get_layer_set() {
             Ok(layers) => layers,
             Err(e) => {
-                remote_vol.terminate_storage().await;
+                remote_vol.terminate().await;
                 return Err(e);
             }
         };
@@ -333,9 +333,7 @@ impl MountedVolumesGuard<'_> {
             name,
             MountedVolumeKind::Remote(remote_vol.clone()),
         );
-
         remote_vol.serve(server_end.into_stream());
-
         let info = ffxfs::VolumeInfo {
             store_object_id,
             root_directory_object_id: root_dir_id,
@@ -1627,6 +1625,7 @@ mod tests {
     use super::{Mode, serve_startup_volume_proxy};
     use crate::fuchsia::RemoteCrypt;
     use crate::fuchsia::fxblob::testing::new_blob_fixture;
+    use crate::fuchsia::layer_pager::TestVmoLayerPager;
     use crate::fuchsia::memory_pressure::MemoryPressureLevel;
     use crate::fuchsia::testing::{
         self, TestFixture, close_file_checked, open_dir_checked, open_file_checked,
@@ -1655,7 +1654,7 @@ mod tests {
     };
     use fxfs::fsck::{FsckOptions, fsck, fsck_volume_with_options, fsck_with_options};
     use fxfs::lock_keys;
-    use fxfs::object_handle::ObjectHandle;
+    use fxfs::object_handle::{INVALID_OBJECT_ID, ObjectHandle};
     use fxfs::object_store::allocator::Allocator;
     use fxfs::object_store::transaction::{LockKey, Options};
     use fxfs::object_store::volume::root_volume;
@@ -4349,9 +4348,13 @@ mod tests {
         filesystem.close().await.expect("close filesystem failed");
     }
 
-    async fn test_setup() -> (OpenFxFilesystem, Arc<VolumesDirectory>) {
-        let device = DeviceHolder::new(FakeDevice::new(8192, 512));
-        let filesystem = FxFilesystemBuilder::new().format(device).await.unwrap();
+    async fn test_setup_with_blocks(block_count: u64) -> (OpenFxFilesystem, Arc<VolumesDirectory>) {
+        let device = DeviceHolder::new(FakeDevice::new(block_count, 512));
+        let filesystem = FxFilesystemBuilder::new()
+            .layer_pager(Some(TestVmoLayerPager::new()))
+            .format(device)
+            .await
+            .unwrap();
         let page_fault_counter =
             Arc::new(PageFaultCounter::new().expect("Failed to create PageFaultCounter"));
         let volumes_directory = VolumesDirectory::new(
@@ -4364,6 +4367,10 @@ mod tests {
         .await
         .unwrap();
         (filesystem, volumes_directory)
+    }
+
+    async fn test_setup() -> (OpenFxFilesystem, Arc<VolumesDirectory>) {
+        test_setup_with_blocks(8192).await
     }
 
     #[fuchsia::test]
@@ -4697,7 +4704,11 @@ mod tests {
 
         // Reopen the filesystem; "dirty_file" is in the journal and not yet in a persistent layer.
         device.reopen(false);
-        let filesystem = FxFilesystemBuilder::new().open(device).await.expect("open failed");
+        let filesystem = FxFilesystemBuilder::new()
+            .layer_pager(Some(TestVmoLayerPager::new()))
+            .open(device)
+            .await
+            .expect("open failed");
         let blob_resupplied_count =
             Arc::new(PageFaultCounter::new().expect("Failed to create PageFaultCounter"));
         let volumes_directory = VolumesDirectory::new(
@@ -4882,7 +4893,11 @@ mod tests {
         use crate::fuchsia::memory_pressure::MemoryPressureMonitor;
 
         let device = DeviceHolder::new(FakeDevice::new(8192, 512));
-        let filesystem = FxFilesystem::new_empty(device).await.unwrap();
+        let filesystem = FxFilesystemBuilder::new()
+            .layer_pager(Some(TestVmoLayerPager::new()))
+            .format(device)
+            .await
+            .unwrap();
         let (mem_pressure_proxy, watcher_server) = create_proxy();
         let mem_monitor = MemoryPressureMonitor::try_from(watcher_server).unwrap();
         let page_fault_counter =
@@ -5118,7 +5133,11 @@ mod tests {
         use crate::fuchsia::memory_pressure::MemoryPressureMonitor;
 
         let device = DeviceHolder::new(FakeDevice::new(16384, 512));
-        let filesystem = FxFilesystem::new_empty(device).await.unwrap();
+        let filesystem = FxFilesystemBuilder::new()
+            .layer_pager(Some(TestVmoLayerPager::new()))
+            .format(device)
+            .await
+            .unwrap();
         let (mem_pressure_proxy, watcher_server) = create_proxy();
         let mem_monitor = MemoryPressureMonitor::try_from(watcher_server).unwrap();
         let page_fault_counter =
@@ -5292,5 +5311,79 @@ mod tests {
         .await
         .expect("fsck failed");
         filesystem.close().await.expect("close filesystem failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_profile_manager_rejects_and_skips_remotely_mounted_volumes() {
+        let (filesystem, volumes_directory) = test_setup_with_blocks(65536).await;
+
+        let local_vol = volumes_directory
+            .create_and_mount_volume("local_vol", None, false, CreateOptions::default())
+            .await
+            .unwrap();
+        let local_store = local_vol.volume().store().clone();
+
+        let remote_store_1 = volumes_directory
+            .root_volume
+            .new_volume("remote_vol_1", NewChildStoreOptions::default())
+            .await
+            .unwrap();
+        let remote_store_2 = volumes_directory
+            .root_volume
+            .new_volume("remote_vol_2", NewChildStoreOptions::default())
+            .await
+            .unwrap();
+        let (baseline_1, baseline_2) =
+            (remote_store_1.last_object_id(), remote_store_2.last_object_id());
+
+        let (remote_proxy_1, remote_server_1) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+        volumes_directory.mount_remote_volume("remote_vol_1", None, remote_server_1).await.unwrap();
+
+        // 1. Named profile operations targeting a remotely mounted volume fail with NOT_SUPPORTED.
+        assert_eq!(
+            volumes_directory
+                .record_and_replay_profile(Some("remote_vol_1".to_string()), "boot".to_string(), 60)
+                .await,
+            Err(Status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            volumes_directory
+                .record_xor_replay_profile(
+                    "remote_vol_1".to_string(),
+                    ProfileIdentifier::ObjectId(remote_store_1.root_directory_object_id()),
+                    60,
+                )
+                .await,
+            Err(Status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            volumes_directory.delete_profile("remote_vol_1", "boot").await,
+            Err(Status::NOT_SUPPORTED)
+        );
+
+        // 2. Wildcard profiling profiles `local_vol` while skipping both existing and newly
+        // mounted remote volumes.
+        volumes_directory
+            .record_and_replay_profile(None, "boot".to_string(), 60)
+            .await
+            .expect("wildcard record_and_replay_profile failed");
+
+        let (remote_proxy_2, remote_server_2) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+        volumes_directory.mount_remote_volume("remote_vol_2", None, remote_server_2).await.unwrap();
+
+        volumes_directory.stop_profile_tasks().await;
+
+        assert_ne!(local_store.internal_directory_object_id(), INVALID_OBJECT_ID);
+        for (store, baseline) in [(&remote_store_1, baseline_1), (&remote_store_2, baseline_2)] {
+            assert_eq!(store.internal_directory_object_id(), INVALID_OBJECT_ID);
+            assert_eq!(store.last_object_id(), baseline);
+        }
+
+        for proxy in [remote_proxy_1, remote_proxy_2] {
+            proxy.close().await.unwrap().unwrap();
+        }
+        drop(local_vol);
+        volumes_directory.terminate().await;
+        filesystem.close().await.unwrap();
     }
 }

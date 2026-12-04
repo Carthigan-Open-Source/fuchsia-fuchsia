@@ -692,12 +692,20 @@ fn remove_volume(debug_dir: &LazyPseudoDirectory<FxfsDebugInfo>, name: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fuchsia::layer_pager::TestVmoLayerPager;
     use crate::fuchsia::testing::{TestFixture, open_dir_checked};
+    use crate::fuchsia::volume::MemoryPressureConfig;
     use fidl::endpoints::create_proxy;
     use fidl_fuchsia_fs_startup::CreateOptions;
+    use fidl_fuchsia_fxfs as ffxfs;
     use fidl_fuchsia_io as fio;
     use fuchsia_fs::directory::{read_file, readdir};
+    use fxfs::filesystem::FxFilesystemBuilder;
     use fxfs::object_store::transaction::{LockKey, Options, lock_keys};
+    use fxfs::object_store::volume::root_volume;
+    use refaults_vmo::PageFaultCounter;
+    use storage_device::DeviceHolder;
+    use storage_device::fake_device::FakeDevice;
     use vfs::ToObjectRequest;
     use vfs::directory::entry::OpenRequest;
     use vfs::execution_scope::ExecutionScope;
@@ -1137,11 +1145,25 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_debug_directory_remote_volume_entries_lazy_and_live() {
-        use fidl_fuchsia_fxfs as ffxfs;
+        let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+        let fs = FxFilesystemBuilder::new()
+            .layer_pager(Some(TestVmoLayerPager::new()))
+            .format(device)
+            .await
+            .unwrap();
+        let page_fault_counter =
+            Arc::new(PageFaultCounter::new().expect("Failed to create PageFaultCounter"));
+        let volumes = VolumesDirectory::new(
+            root_volume(fs.clone()).await.unwrap(),
+            Weak::new(),
+            None,
+            page_fault_counter,
+            MemoryPressureConfig::default(),
+        )
+        .await
+        .unwrap();
 
-        let fixture = TestFixture::new().await;
         {
-            let volumes = fixture.volumes_directory();
             for name in ["remote_before", "remote_after"] {
                 let vol = volumes
                     .create_and_mount_volume(name, None, false, CreateOptions::default())
@@ -1151,7 +1173,7 @@ mod tests {
                 volumes.lock().await.unmount(store_id).await.expect("unmount failed");
             }
 
-            let debug_dir = create_debug_directory(fixture.fs(), volumes);
+            let debug_dir = create_debug_directory(&fs, &volumes);
 
             // Mount `remote_before` remotely while `debug_dir` is still lazy.
             let (before_proxy, before_server) = create_proxy::<ffxfs::RemoteVolumeMarker>();
@@ -1181,6 +1203,7 @@ mod tests {
             after_proxy.close().await.unwrap().unwrap();
             verify_debug_directory_entries(&debug_dir_proxy, &[]).await;
         }
-        fixture.close().await;
+        volumes.terminate().await;
+        fs.close().await.expect("close failed");
     }
 }
