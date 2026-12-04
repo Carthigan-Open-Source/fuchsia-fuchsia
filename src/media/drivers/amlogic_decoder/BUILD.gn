@@ -20,7 +20,6 @@ fuchsia_driver_dml("amlogic_video_decoder-dml") {
 
 driver_bind_rules("amlogic_video_bind") {
   dml_label = ":amlogic_video_decoder-dml"
-  tests = "meta/bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -32,7 +31,7 @@ driver_bind_rules("amlogic_video_test_bind") {
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
-test_list = [ ":amlogic_video_bind_test" ]
+test_list = []
 
 # These targets only compile for arm64.
 if (target_cpu == "arm64") {

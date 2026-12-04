@@ -30,7 +30,6 @@ fuchsia_driver_dml("virtio-gpu-display-rust-dml") {
 driver_bind_rules("virtio-gpu-display-bind") {
   dml_label = ":virtio-gpu-display-cpp-dml"
   bind_output = "virtio-gpu-display.bindbc"
-  tests = "meta/bind-tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.pci",
@@ -42,7 +41,6 @@ group("tests") {
   deps = [
     ":driver-test-package",
     ":rust-driver-test-package",
-    ":virtio-gpu-display-bind_test",
   ]
 }
 

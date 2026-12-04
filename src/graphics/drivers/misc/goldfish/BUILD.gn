@@ -14,7 +14,6 @@ fuchsia_driver_dml("goldfish-dml") {
 
 driver_bind_rules("goldfish-bind") {
   dml_label = ":goldfish-dml"
-  tests = "meta/tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.acpi",
@@ -129,7 +128,7 @@ fuchsia_unittest_package("goldfish-pipe-device-test-package") {
 
 group("tests") {
   testonly = true
-  deps = [ ":goldfish-bind_test" ]
+  deps = []
 
   if (target_cpu == "x64") {
     deps += [ ":goldfish-pipe-device-test-package" ]

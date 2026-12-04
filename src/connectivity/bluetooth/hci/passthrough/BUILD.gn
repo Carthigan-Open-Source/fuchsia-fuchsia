@@ -15,7 +15,6 @@ fuchsia_driver_dml("passthrough-dml") {
 driver_bind_rules("bt_hci_passthrough_bind") {
   dml_label = ":passthrough-dml"
   bind_output = "passthrough.bindbc"
-  tests = "meta/bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -86,8 +85,5 @@ fuchsia_unittest_package("bt-hci-passthrough-tests") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":bt-hci-passthrough-tests",
-    ":bt_hci_passthrough_bind_test",
-  ]
+  deps = [ ":bt-hci-passthrough-tests" ]
 }

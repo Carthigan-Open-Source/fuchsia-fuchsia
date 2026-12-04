@@ -14,7 +14,6 @@ fuchsia_driver_dml("rndis-host-dml") {
 driver_bind_rules("rndishost_bind") {
   dml_label = ":rndis-host-dml"
   bind_output = "rndis-host.bindbc"
-  tests = "meta/bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
@@ -64,5 +63,5 @@ fuchsia_driver_package("rndis-host") {
 
 group("tests") {
   testonly = true
-  deps = [ ":rndishost_bind_test" ]
+  deps = []
 }

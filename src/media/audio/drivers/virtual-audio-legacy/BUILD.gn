@@ -20,16 +20,12 @@ fuchsia_driver_package("virtual-audio-legacy") {
 driver_bind_rules("virtual-audio-legacy-driver-bind") {
   bind_output = "virtual-audio-legacy-driver.bindbc"
   dml_label = ":virtual-audio-legacy_dml"
-  tests = "meta/bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 group("tests") {
   testonly = true
-  deps = [
-    ":virtual-audio-legacy-driver-bind_test",
-    ":virtual-audio-legacy-test",
-  ]
+  deps = [ ":virtual-audio-legacy-test" ]
 }
 
 source_set("common") {

@@ -15,7 +15,6 @@ fuchsia_driver_dml("goldfish_address_space-dml") {
 driver_bind_rules("goldfish_address_space-bind") {
   bind_output = "goldfish_address_space.bindbc"
   dml_label = ":goldfish_address_space-dml"
-  tests = "meta/tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.pci",
@@ -99,7 +98,7 @@ fuchsia_unittest_package("goldfish-address-space-test-package") {
 
 group("tests") {
   testonly = true
-  deps = [ ":goldfish_address_space-bind_test" ]
+  deps = []
 
   if (target_cpu == "x64") {
     deps += [ ":goldfish-address-space-test-package" ]

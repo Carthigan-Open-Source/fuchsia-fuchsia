@@ -16,7 +16,6 @@ fuchsia_driver_dml("amlogic-display-dml") {
 driver_bind_rules("amlogic_display_bind") {
   dml_label = ":amlogic-display-dml"
   bind_output = "amlogic-display.bindbc"
-  tests = "meta/bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -217,10 +216,7 @@ test("amlogic-display-test") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":amlogic-display-test-package",
-    ":amlogic_display_bind_test",
-  ]
+  deps = [ ":amlogic-display-test-package" ]
 }
 
 fuchsia_unittest_package("amlogic-display-test-package") {

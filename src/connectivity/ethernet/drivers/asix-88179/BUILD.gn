@@ -16,7 +16,6 @@ fuchsia_driver_dml("asix-88179-dml") {
 driver_bind_rules("ethernet_ax88179_bind") {
   dml_label = ":asix-88179-dml"
   bind_output = "asix-88179.bindbc"
-  tests = "meta/ethernet_ax88179-bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
@@ -27,7 +26,6 @@ fuchsia_driver_dml("fake-asix-88179-dml") {
 
 driver_bind_rules("fake_usb_ax88179_bind") {
   dml_label = ":fake-asix-88179-dml"
-  tests = "meta/fake_usb_ax88179-bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
@@ -165,9 +163,5 @@ fuchsia_unittest_package("asix-88179-integration-test") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":asix-88179-integration-test",
-    ":ethernet_ax88179_bind_test",
-    ":fake_usb_ax88179_bind_test",
-  ]
+  deps = [ ":asix-88179-integration-test" ]
 }

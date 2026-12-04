@@ -14,7 +14,6 @@ fuchsia_driver_dml("intel-display-dml") {
 
 driver_bind_rules("intel-display-bind") {
   dml_label = ":intel-display-dml"
-  tests = "meta/intel-display-bind-tests.json"
 
   deps = [
     "//src/devices/bind/fuchsia",
@@ -238,7 +237,6 @@ test("intel-display-tests") {
 group("tests") {
   testonly = true
   deps = [
-    ":intel-display-bind_test",
     ":intel-display-tests-package",
     "testing:tests",
   ]

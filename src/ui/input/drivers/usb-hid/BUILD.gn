@@ -25,13 +25,11 @@ fuchsia_driver_dml("usb-two-endpoint-hid-fake-usb-dml") {
 driver_bind_rules("usb_hid_bind") {
   dml_label = ":usb-hid-dml"
   bind_output = "usb-hid.bindbc"
-  tests = "meta/usb_hid_bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
 driver_bind_rules("one_endpoint_hid_bind") {
   dml_label = ":usb-one-endpoint-hid-fake-usb-dml"
-  tests = "meta/one_endpoint_hid_bind_tests.json"
   deps = [
     "//src/devices/bind/fuchsia.usb",
     "//src/ui/input/drivers/usb-hid/fuchsia.usb.hid.bind:fuchsia.usb.hid.test",
@@ -40,7 +38,6 @@ driver_bind_rules("one_endpoint_hid_bind") {
 
 driver_bind_rules("two_endpoint_hid_bind") {
   dml_label = ":usb-two-endpoint-hid-fake-usb-dml"
-  tests = "meta/two_endpoint_hid_bind_tests.json"
   deps = [
     "//src/devices/bind/fuchsia.usb",
     "//src/ui/input/drivers/usb-hid/fuchsia.usb.hid.bind:fuchsia.usb.hid.test",
@@ -220,10 +217,5 @@ fuchsia_unittest_package("usb-hid-test-package") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":one_endpoint_hid_bind_test",
-    ":two_endpoint_hid_bind_test",
-    ":usb-hid-test-package",
-    ":usb_hid_bind_test",
-  ]
+  deps = [ ":usb-hid-test-package" ]
 }

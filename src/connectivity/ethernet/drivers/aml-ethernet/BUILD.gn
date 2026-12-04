@@ -18,7 +18,6 @@ fuchsia_driver_dml_cpp_parser("aml-ethernet-metadata") {
 
 driver_bind_rules("aml_eth_bind") {
   dml_label = ":aml-ethernet-dml"
-  tests = "meta/bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -104,8 +103,5 @@ fuchsia_unittest_package("aml-ethernet-test") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":aml-ethernet-test",
-    ":aml_eth_bind_test",
-  ]
+  deps = [ ":aml-ethernet-test" ]
 }

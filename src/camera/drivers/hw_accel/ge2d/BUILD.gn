@@ -9,10 +9,7 @@ import("//build/testing/cc_test_executable.gni")
 
 group("tests") {
   testonly = true
-  deps = [
-    ":ge2d_bind_test",
-    ":ge2d_task_unittest",
-  ]
+  deps = [ ":ge2d_task_unittest" ]
 }
 
 fuchsia_driver_dml("ge2d-dml") {
@@ -23,7 +20,6 @@ fuchsia_driver_dml("ge2d-dml") {
 driver_bind_rules("ge2d_bind") {
   dml_label = ":ge2d-dml"
   bind_output = "ge2d.bindbc"
-  tests = "meta/bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 

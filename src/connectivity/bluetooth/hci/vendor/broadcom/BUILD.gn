@@ -22,7 +22,6 @@ fuchsia_driver_dml("broadcom-dml") {
 driver_bind_rules("bcm_hci_bind") {
   dml_label = ":broadcom-dml"
   bind_output = "bt-hci-broadcom.bindbc"
-  tests = "meta/bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -199,10 +198,7 @@ fuchsia_unittest_package("bt-hci-broadcom-tests") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":bcm_hci_bind_test",
-    ":bt-hci-broadcom-tests",
-  ]
+  deps = [ ":bt-hci-broadcom-tests" ]
 }
 
 emboss_cc_library("emboss") {

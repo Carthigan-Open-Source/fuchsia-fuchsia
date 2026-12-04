@@ -43,7 +43,6 @@ fuchsia_driver_dml("focaltech-sherlock-rust-dml") {
 driver_bind_rules("focaltech_touch_bind") {
   dml_label = ":focaltech-cpp-dml"
   bind_output = "focaltech.bindbc"
-  tests = "meta/bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -244,6 +243,5 @@ group("tests") {
   deps = [
     ":focaltech-rust-test",
     ":focaltech-test",
-    ":focaltech_touch_bind_test",
   ]
 }

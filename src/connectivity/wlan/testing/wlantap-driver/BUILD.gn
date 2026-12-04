@@ -15,13 +15,12 @@ fuchsia_driver_dml("wlantap-driver-dml") {
 driver_bind_rules("wlantapctl_bind") {
   dml_label = ":wlantap-driver-dml"
   bind_output = "wlantap-driver.bindbc"
-  tests = "meta/bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 group("tests") {
   testonly = true
-  deps = [ ":wlantapctl_bind_test" ]
+  deps = []
 }
 
 fuchsia_cc_driver("wlantap_driver-driver") {

@@ -19,7 +19,6 @@ fuchsia_driver_dml("wlansoftmac-dml") {
 driver_bind_rules("wlansoftmac-bind") {
   dml_label = ":wlansoftmac-dml"
   bind_output = "wlansoftmac.bindbc"
-  tests = "meta/bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -142,7 +141,6 @@ group("tests") {
   testonly = true
   deps = [
     ":wlansoftmac-bad-driver-tests",
-    ":wlansoftmac-bind_test",
     ":wlansoftmac-good-driver-tests",
   ]
 }

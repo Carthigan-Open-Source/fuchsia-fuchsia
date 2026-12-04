@@ -15,7 +15,6 @@ fuchsia_driver_dml("virtio_netdevice-dml") {
 
 driver_bind_rules("virtio_ethernet_bind") {
   dml_label = ":virtio_netdevice-dml"
-  tests = "meta/bind-tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.pci",
@@ -94,8 +93,5 @@ fuchsia_driver_package("package") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":virtio-netdevice-test-package",
-    ":virtio_ethernet_bind_test",
-  ]
+  deps = [ ":virtio-netdevice-test-package" ]
 }

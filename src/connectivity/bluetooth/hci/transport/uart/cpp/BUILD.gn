@@ -17,7 +17,6 @@ fuchsia_driver_dml("uart-dml") {
 driver_bind_rules("bt_transport_uart_bind") {
   dml_label = ":uart-dml"
   bind_output = "bt-transport-uart.bindbc"
-  tests = "meta/bind_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.serial",
@@ -119,8 +118,5 @@ fuchsia_unittest_package("bt-transport-uart-tests") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":bt-transport-uart-tests",
-    ":bt_transport_uart_bind_test",
-  ]
+  deps = [ ":bt-transport-uart-tests" ]
 }

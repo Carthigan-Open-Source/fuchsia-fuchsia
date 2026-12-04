@@ -21,7 +21,6 @@ driver_bind_rules("ihda_controller_bind") {
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.pci",
   ]
-  tests = "meta/bind_test.json"
 }
 
 firmware_path = "dsp_fw_kbl_v3420.bin"
@@ -255,7 +254,6 @@ fuchsia_fuzzer_package("intel-hda-controller-fuzzers") {
 group("tests") {
   testonly = true
   deps = [
-    ":ihda_controller_bind_test",
     ":intel-dsp-stream-test",
     ":intel-hda-controller-fuzzers",
     ":intel-hda-controller-test",

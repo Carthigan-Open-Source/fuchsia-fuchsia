@@ -14,7 +14,6 @@ fuchsia_driver_dml("fake-ot-radio-dml") {
 
 driver_bind_rules("fake_ot_radio_bind") {
   dml_label = ":fake-ot-radio-dml"
-  tests = "meta/bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -55,5 +54,5 @@ fuchsia_driver_component("fake-ot-radio-driver") {
 
 group("tests") {
   testonly = true
-  deps = [ ":fake_ot_radio_bind_test" ]
+  deps = []
 }

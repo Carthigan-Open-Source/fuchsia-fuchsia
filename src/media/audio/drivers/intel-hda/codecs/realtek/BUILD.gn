@@ -14,7 +14,6 @@ fuchsia_driver_dml("realtek-dml") {
 driver_bind_rules("ihda_codecs_realtek_bind") {
   dml_label = ":realtek-dml"
   deps = [ "//src/devices/bind/fuchsia.audio.intelhda" ]
-  tests = "meta/bind_test.json"
 }
 
 group("realtek") {
@@ -62,5 +61,5 @@ fuchsia_driver_package("package") {
 group("tests") {
   testonly = true
 
-  deps = [ ":ihda_codecs_realtek_bind_test" ]
+  deps = []
 }

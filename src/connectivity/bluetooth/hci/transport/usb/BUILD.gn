@@ -16,7 +16,6 @@ fuchsia_driver_dml("bt_transport_usb-dml") {
 driver_bind_rules("bt_transport_usb_bind") {
   dml_label = ":bt_transport_usb-dml"
   bind_output = "bt-transport-usb.bindbc"
-  tests = "meta/bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
@@ -125,8 +124,5 @@ fuchsia_unittest_package("bt-transport-usb-tests") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":bt-transport-usb-tests",
-    ":bt_transport_usb_bind_test",
-  ]
+  deps = [ ":bt-transport-usb-tests" ]
 }

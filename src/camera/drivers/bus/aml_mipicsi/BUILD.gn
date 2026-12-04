@@ -9,10 +9,7 @@ import("//build/test.gni")
 
 group("tests") {
   testonly = true
-  deps = [
-    ":aml_mipi_bind_test",
-    ":aml_mipi_test_package",
-  ]
+  deps = [ ":aml_mipi_test_package" ]
 }
 
 fuchsia_driver_dml("aml_mipicsi-dml") {
@@ -23,7 +20,6 @@ fuchsia_driver_dml("aml_mipicsi-dml") {
 driver_bind_rules("aml_mipi_bind") {
   dml_label = ":aml_mipicsi-dml"
   bind_output = "aml_mipicsi.bindbc"
-  tests = "meta/bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 

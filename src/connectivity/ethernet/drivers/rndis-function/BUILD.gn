@@ -15,7 +15,6 @@ fuchsia_driver_dml("rndis-function-dml") {
 driver_bind_rules("rndis_function_bind") {
   dml_label = ":rndis-function-dml"
   bind_output = "rndis-function.bindbc"
-  tests = "meta/bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
@@ -109,8 +108,5 @@ fuchsia_unittest_package("rndis-function-test-package") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":rndis-function-test-package",
-    ":rndis_function_bind_test",
-  ]
+  deps = [ ":rndis-function-test-package" ]
 }

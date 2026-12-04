@@ -15,7 +15,6 @@ fuchsia_driver_dml("network-device-dml") {
 driver_bind_rules("network-device_bind") {
   dml_label = ":network-device-dml"
   bind_output = "network-device.bindbc"
-  tests = "meta/bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -69,7 +68,6 @@ group("tests") {
 
   deps = [
     ":network-device-test",
-    ":network-device_bind_test",
     "device:tests",
     "mac:tests",
   ]

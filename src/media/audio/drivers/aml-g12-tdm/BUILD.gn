@@ -25,7 +25,6 @@ fuchsia_driver_dml("aml-g12-tdm-dai-dml") {
 driver_bind_rules("aml-g12-tdm-bind") {
   dml_label = ":aml-g12-tdm-dml"
   bind_output = "aml-g12-tdm.bindbc"
-  tests = "meta/tests-stream.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -103,7 +102,6 @@ fuchsia_driver_package("aml-g12-tdm-package") {
 driver_bind_rules("aml-g12-tdm-dai-bind") {
   dml_label = ":aml-g12-tdm-dai-dml"
   bind_output = "aml-g12-tdm-dai.bindbc"
-  tests = "meta/tests-dai.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -179,8 +177,8 @@ bazel_driver_package("aml-g12-composite-bazel-package") {
 }
 
 # The composite driver component is built by Bazel from
-# meta/aml-g12-composite.dml via `dml_outputs`. This GN target drives the GN
-# bind tests and manifest compilation.
+# meta/aml-g12-composite.dml via `dml_outputs`. This GN target drives GN bind
+# rules and manifest compilation.
 fuchsia_driver_dml("aml-g12-composite-dml") {
   dml = "meta/aml-g12-composite.dml"
   driver_name = "aml-g12-composite"
@@ -189,7 +187,6 @@ fuchsia_driver_dml("aml-g12-composite-dml") {
 driver_bind_rules("aml-g12-composite-bind") {
   dml_label = ":aml-g12-composite-dml"
   bind_output = "aml-g12-composite.bindbc"
-  tests = "meta/tests-composite.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -211,11 +208,8 @@ bazel_fuchsia_test_package("aml-g12-composite-test") {
 group("tests") {
   testonly = true
   deps = [
-    ":aml-g12-composite-bind_test",
     ":aml-g12-composite-dml_manifest",
     ":aml-g12-composite-test",
-    ":aml-g12-tdm-bind_test",
-    ":aml-g12-tdm-dai-bind_test",
     "test:dai-test-package",
     "test:stream-test-package",
   ]

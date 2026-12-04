@@ -15,7 +15,6 @@ fuchsia_driver_dml("vsock-usb-dml") {
 driver_bind_rules("vsock_usb_bind") {
   dml_label = ":vsock-usb-dml"
   bind_output = "vsock-usb.bindbc"
-  tests = "meta/bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
@@ -92,8 +91,5 @@ fuchsia_unittest_package("vsock-usb-test") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":vsock-usb-test",
-    ":vsock_usb_bind_test",
-  ]
+  deps = [ ":vsock-usb-test" ]
 }

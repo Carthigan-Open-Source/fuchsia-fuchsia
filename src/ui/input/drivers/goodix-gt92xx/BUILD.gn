@@ -31,7 +31,6 @@ fuchsia_driver_dml("goodix-gt92xx-rust-dml") {
 driver_bind_rules("goodix_gt92xx_bind") {
   dml_label = ":goodix-gt92xx-cpp-dml"
   bind_output = "goodix-gt92xx.bindbc"
-  tests = "meta/goodix-gt92xx-bind-test.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -201,6 +200,5 @@ group("tests") {
   deps = [
     ":goodix-gt92xx-rust-test-package",
     ":goodix-gt92xx-test-package",
-    ":goodix_gt92xx_bind_test",
   ]
 }

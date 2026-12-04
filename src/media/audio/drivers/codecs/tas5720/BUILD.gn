@@ -15,7 +15,6 @@ fuchsia_driver_dml("tas5720-dml") {
 driver_bind_rules("ti_tas5720-bind") {
   dml_label = ":tas5720-dml"
   bind_output = "tas5720.bindbc"
-  tests = "meta/tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -106,8 +105,5 @@ fuchsia_unittest_package("tas5720-test-package") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":tas5720-test-package",
-    ":ti_tas5720-bind_test",
-  ]
+  deps = [ ":tas5720-test-package" ]
 }

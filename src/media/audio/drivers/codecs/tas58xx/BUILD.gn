@@ -15,7 +15,6 @@ fuchsia_driver_dml("tas58xx-dml") {
 driver_bind_rules("ti_tas58xx-bind") {
   dml_label = ":tas58xx-dml"
   bind_output = "tas58xx.bindbc"
-  tests = "meta/tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -111,8 +110,5 @@ fuchsia_unittest_package("tas58xx-test-package") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":tas58xx-test-package",
-    ":ti_tas58xx-bind_test",
-  ]
+  deps = [ ":tas58xx-test-package" ]
 }

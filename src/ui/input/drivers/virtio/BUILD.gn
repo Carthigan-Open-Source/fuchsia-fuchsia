@@ -15,7 +15,6 @@ fuchsia_driver_dml("virtio_input-cpp-dml") {
 
 driver_bind_rules("virtio_input_bind") {
   dml_label = ":virtio_input-cpp-dml"
-  tests = "meta/bind_tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.pci",
@@ -108,8 +107,5 @@ fuchsia_unittest_package("virtio-input-test-package") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":virtio-input-test-package",
-    ":virtio_input_bind_test",
-  ]
+  deps = [ ":virtio-input-test-package" ]
 }

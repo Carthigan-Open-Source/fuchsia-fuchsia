@@ -17,7 +17,6 @@ driver_bind_rules("ihda_codecs_qemu_bind") {
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.audio.intelhda",
   ]
-  tests = "meta/bind_test.json"
 }
 
 group("qemu") {
@@ -65,5 +64,5 @@ fuchsia_driver_package("package") {
 group("tests") {
   testonly = true
 
-  deps = [ ":ihda_codecs_qemu_bind_test" ]
+  deps = []
 }

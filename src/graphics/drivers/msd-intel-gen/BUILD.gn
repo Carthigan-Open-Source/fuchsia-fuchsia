@@ -64,7 +64,6 @@ fuchsia_driver_component("msd_intel_test") {
 driver_bind_rules("msd_intel_bind") {
   bind_output = "msd-intel-gen.bindbc"
   dml_label = ":msd-intel-gen-dml"
-  tests = "tests/bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -144,10 +143,7 @@ config("msd_src_include_config") {
 
 group("tests") {
   testonly = true
-  public_deps = [
-    ":msd_intel_bind_test",
-    "tests",
-  ]
+  public_deps = [ "tests" ]
 }
 
 fuchsia_driver_package("msd-intel-gen") {

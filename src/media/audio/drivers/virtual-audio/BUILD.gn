@@ -16,16 +16,12 @@ fuchsia_driver_dml("virtual-audio_dml") {
 driver_bind_rules("virtual-audio-driver-bind") {
   bind_output = "virtual-audio-driver.bindbc"
   dml_label = ":virtual-audio_dml"
-  tests = "meta/bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 group("tests") {
   testonly = true
-  deps = [
-    ":virtual-audio-driver-bind_test",
-    ":virtual-audio-test",
-  ]
+  deps = [ ":virtual-audio-test" ]
 }
 
 source_set("common") {

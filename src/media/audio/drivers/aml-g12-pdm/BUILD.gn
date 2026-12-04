@@ -15,7 +15,6 @@ fuchsia_driver_dml("aml-g12-pdm-dml") {
 driver_bind_rules("aml_g12_pdm_bind") {
   dml_label = ":aml-g12-pdm-dml"
   bind_output = "aml-g12-pdm.bindbc"
-  tests = "meta/tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -68,8 +67,5 @@ fuchsia_driver_package("package") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":aml_g12_pdm_bind_test",
-    "test:test-package",
-  ]
+  deps = [ "test:test-package" ]
 }

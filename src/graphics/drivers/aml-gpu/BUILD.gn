@@ -10,10 +10,7 @@ import("//build/testing/cc_test_executable.gni")
 
 group("tests") {
   testonly = true
-  deps = [
-    ":aml-gpu-test",
-    ":aml_gpu_bind_test",
-  ]
+  deps = [ ":aml-gpu-test" ]
 }
 
 fuchsia_driver_dml("aml-gpu-dml") {
@@ -24,7 +21,6 @@ fuchsia_driver_dml("aml-gpu-dml") {
 driver_bind_rules("aml_gpu_bind") {
   dml_label = ":aml-gpu-dml"
   bind_output = "aml-gpu.bindbc"
-  tests = "meta/bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 

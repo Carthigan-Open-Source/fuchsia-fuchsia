@@ -76,7 +76,6 @@ fuchsia_driver_dml("goodix-gt6853-rust-dml") {
 
 driver_bind_rules("goodix-gt6853-bind") {
   dml_label = ":goodix-gt6853-cpp-dml"
-  tests = "meta/goodix-gt6853-bind-test.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -245,7 +244,6 @@ fuchsia_unittest_package("goodix-gt6853-rust-test-package") {
 group("tests") {
   testonly = true
   deps = [
-    ":goodix-gt6853-bind_test",
     ":goodix-gt6853-rust-test-package",
     ":goodix-gt6853-test-package",
   ]

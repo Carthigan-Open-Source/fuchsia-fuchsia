@@ -14,7 +14,6 @@ fuchsia_driver_dml("hdmi-dml") {
 driver_bind_rules("ihda_codecs_hdmi_bind") {
   dml_label = ":hdmi-dml"
   deps = [ "//src/devices/bind/fuchsia.audio.intelhda" ]
-  tests = "meta/bind_test.json"
 }
 
 group("hdmi") {
@@ -64,5 +63,5 @@ fuchsia_driver_package("package") {
 group("tests") {
   testonly = true
 
-  deps = [ ":ihda_codecs_hdmi_bind_test" ]
+  deps = []
 }

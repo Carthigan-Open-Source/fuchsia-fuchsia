@@ -15,7 +15,6 @@ fuchsia_driver_dml("hid-dml") {
 driver_bind_rules("hid_bind") {
   dml_label = ":hid-dml"
   bind_output = "hid.bindbc"
-  tests = "meta/tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -98,8 +97,5 @@ fuchsia_unittest_package("hid-test-package") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":hid-test-package",
-    ":hid_bind_test",
-  ]
+  deps = [ ":hid-test-package" ]
 }

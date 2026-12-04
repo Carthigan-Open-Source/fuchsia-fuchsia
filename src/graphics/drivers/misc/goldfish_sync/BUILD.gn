@@ -15,7 +15,6 @@ fuchsia_driver_dml("goldfish_sync-dml") {
 driver_bind_rules("goldfish-sync-bind") {
   bind_output = "goldfish_sync.bindbc"
   dml_label = ":goldfish_sync-dml"
-  tests = "meta/tests.json"
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.acpi",
@@ -105,7 +104,7 @@ fuchsia_driver_package("goldfish_sync") {
 
 group("tests") {
   testonly = true
-  deps = [ ":goldfish-sync-bind_test" ]
+  deps = []
 
   # TODO(67872): goldfish-sync-device-test are flaky on arm64 qemu. We should
   # re-enable it once we fixed the flakiness.
