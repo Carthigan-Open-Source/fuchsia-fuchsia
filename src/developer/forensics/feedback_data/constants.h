@@ -17,6 +17,7 @@ namespace feedback_data {
 
 // Platform attachments keys.
 constexpr char kAttachmentAnnotations[] = "annotations.json";
+constexpr char kAttachmentAnnotationsPreviousBoot[] = "annotations.previous_boot.json";
 constexpr char kAttachmentInspect[] = "inspect.json";
 constexpr char kAttachmentInspectPreviousBoot[] = "inspect.previous_boot.json";
 constexpr char kAttachmentKernelBootOptions[] = "build.kernel-boot-options.txt";
@@ -29,6 +30,7 @@ constexpr char kAttachmentMetadata[] = "metadata.json";
 constexpr char kAttachmentProcessTree[] = "process_tree.txt";
 
 // Attachment metadata.
+constexpr char kAttachmentMetadataBootIdKey[] = "boot_id";
 constexpr char kAttachmentMetadataSourceKey[] = "source";
 constexpr char kAttachmentMetadataSourceDisk[] = "disk";
 constexpr char kAttachmentMetadataSourceStream[] = "stream";

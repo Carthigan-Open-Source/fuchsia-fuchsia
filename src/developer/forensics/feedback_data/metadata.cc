@@ -159,6 +159,9 @@ void AddAttachments(const feedback::AttachmentKeys& attachment_allowlist,
     if (v.Metadata().utc_boot_difference.has_value()) {
       AddUtcBootDifference(v.Metadata().utc_boot_difference, &file, allocator);
     }
+    if (v.Metadata().boot_id.has_value()) {
+      file.AddMember(kAttachmentMetadataBootIdKey, MakeValue(*v.Metadata().boot_id), allocator);
+    }
 
     (*metadata_json)["files"].AddMember(MakeValue(name), file, allocator);
   }

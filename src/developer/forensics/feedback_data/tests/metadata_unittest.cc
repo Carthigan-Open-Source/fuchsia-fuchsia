@@ -721,6 +721,39 @@ TEST_F(MetadataTest, FormatsPerAttachmentUtcBootDifference) {
   UTC_BOOT_DIFFERENCE_IS(metadata_json, boot_2_key.c_str(), kBoot2UtcDiff);
 }
 
+TEST_F(MetadataTest, FormatsPerAttachmentBootId) {
+  const std::string boot_1_key = kAttachmentLogSystemPrevious;
+  const std::string boot_2_key = "log.system.previous_boot_2.txt";
+  const feedback::AttachmentKeys attachment_allowlist = {
+      boot_1_key,
+      boot_2_key,
+  };
+
+  feedback::Attachments attachments;
+  attachments.insert({boot_1_key, feedback::AttachmentValue(
+                                      "boot 1 logs", zx::msec(15),
+                                      feedback::AttachmentMetadata{.boot_id = "boot-id-1"})});
+  attachments.insert({boot_2_key, feedback::AttachmentValue(
+                                      "boot 2 logs", zx::msec(25),
+                                      feedback::AttachmentMetadata{.boot_id = "boot-id-2"})});
+
+  SetUpMetadata(/*annotation_allowlist=*/{}, attachment_allowlist);
+
+  const rapidjson::Document metadata_json = MakeJsonReport(/*annotations=*/{}, attachments);
+
+  HAS_COMPLETE_ATTACHMENT(metadata_json, boot_1_key.c_str());
+  ASSERT_TRUE(metadata_json["files"][boot_1_key.c_str()].HasMember(kAttachmentMetadataBootIdKey));
+  ASSERT_TRUE(metadata_json["files"][boot_1_key.c_str()][kAttachmentMetadataBootIdKey].IsString());
+  EXPECT_STREQ(metadata_json["files"][boot_1_key.c_str()][kAttachmentMetadataBootIdKey].GetString(),
+               "boot-id-1");
+
+  HAS_COMPLETE_ATTACHMENT(metadata_json, boot_2_key.c_str());
+  ASSERT_TRUE(metadata_json["files"][boot_2_key.c_str()].HasMember(kAttachmentMetadataBootIdKey));
+  ASSERT_TRUE(metadata_json["files"][boot_2_key.c_str()][kAttachmentMetadataBootIdKey].IsString());
+  EXPECT_STREQ(metadata_json["files"][boot_2_key.c_str()][kAttachmentMetadataBootIdKey].GetString(),
+               "boot-id-2");
+}
+
 TEST_F(MetadataTest, PreviousBootLogDoesNotUseStaticPreviousBootUtcBootDifference) {
   const feedback::AttachmentKeys attachment_allowlist = {
       kAttachmentInspectPreviousBoot,

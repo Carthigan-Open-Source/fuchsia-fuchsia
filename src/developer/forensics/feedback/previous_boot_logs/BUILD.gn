@@ -19,25 +19,30 @@ source_set("previous_boot_logs") {
   ]
 
   public_deps = [
+    ":boot_info",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/fit-promise",
     "//src/developer/forensics/feedback:config",
     "//src/developer/forensics/feedback/attachments",
     "//src/developer/forensics/feedback/attachments:file_backed_provider",
     "//src/developer/forensics/utils:errors",
+    "//src/developer/forensics/utils:storage_size",
     "//src/lib/fxl",
     "//src/lib/timekeeper",
     "//zircon/system/ulib/zx",
   ]
 
   deps = [
-    ":boot_info",
+    "//sdk/lib/fit",
     "//sdk/lib/syslog/cpp",
     "//src/developer/forensics/feedback:constants",
     "//src/developer/forensics/feedback:namespace_init",
     "//src/developer/forensics/feedback_data:constants",
     "//src/developer/forensics/feedback_data/system_log_recorder:log_files",
+    "//src/developer/forensics/feedback_data/system_log_recorder:reader",
+    "//src/developer/forensics/feedback_data/system_log_recorder/encoding:production",
     "//src/lib/files",
+    "//third_party/rapidjson",
   ]
 }
 

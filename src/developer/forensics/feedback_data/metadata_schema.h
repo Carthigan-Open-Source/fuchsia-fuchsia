@@ -49,6 +49,9 @@ constexpr const char* kMetadataSchema = R"({
                       "stream"
                    ]
                 },
+                "boot_id":{
+                   "type":"string"
+                },
                 "error":{
                    "type":"string"
                 }

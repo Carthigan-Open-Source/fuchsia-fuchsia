@@ -17,7 +17,9 @@
 
 #include "src/developer/forensics/feedback/attachments/provider.h"
 #include "src/developer/forensics/feedback/attachments/types.h"
+#include "src/developer/forensics/feedback/previous_boot_logs/boot_info.h"
 #include "src/developer/forensics/utils/errors.h"
+#include "src/developer/forensics/utils/storage_size.h"
 #include "src/lib/timekeeper/clock.h"
 
 namespace forensics::feedback {
@@ -27,8 +29,8 @@ namespace forensics::feedback {
 class MultiPreviousBootLogs : public AttachmentProvider {
  public:
   MultiPreviousBootLogs(async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
-                        size_t max_previous_boots, zx::duration max_previous_boot_age_uptime,
-                        std::string previous_logs_dir);
+                        StorageSize persisted_logs_total_size, size_t max_previous_boots,
+                        zx::duration max_previous_boot_age_uptime, std::string previous_logs_dir);
 
   AttachmentKeys GetKeys() const override;
 
@@ -39,6 +41,7 @@ class MultiPreviousBootLogs : public AttachmentProvider {
  private:
   struct RetainedBoot {
     std::string dir;
+    BootInfo info;
     zx::time_boot expires_at;
   };
 
@@ -61,6 +64,7 @@ class MultiPreviousBootLogs : public AttachmentProvider {
 
   async_dispatcher_t* dispatcher_;
   timekeeper::Clock* clock_;
+  const StorageSize persisted_logs_total_size_;
   const size_t max_previous_boots_;
   const zx::duration max_previous_boot_age_uptime_;
   std::string previous_logs_dir_;

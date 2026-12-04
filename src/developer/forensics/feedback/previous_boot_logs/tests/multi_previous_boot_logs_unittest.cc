@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -20,7 +21,13 @@
 #include "src/developer/forensics/feedback/attachments/types.h"
 #include "src/developer/forensics/feedback/constants.h"
 #include "src/developer/forensics/feedback/previous_boot_logs/boot_info.h"
+#include "src/developer/forensics/feedback_data/constants.h"
+#include "src/developer/forensics/feedback_data/system_log_recorder/encoding/production_encoding.h"
+#include "src/developer/forensics/testing/gmatchers.h"
+#include "src/developer/forensics/testing/gpretty_printers.h"  // IWYU pragma: keep
 #include "src/developer/forensics/testing/unit_test_fixture.h"
+#include "src/developer/forensics/utils/errors.h"
+#include "src/developer/forensics/utils/storage_size.h"
 #include "src/lib/files/directory.h"
 #include "src/lib/files/file.h"
 #include "src/lib/files/path.h"
@@ -32,13 +39,19 @@
 namespace forensics::feedback {
 namespace {
 
-using ::testing::IsEmpty;
+using ::testing::Pair;
+using ::testing::TestParamInfo;
+using ::testing::UnorderedElementsAre;
+using ::testing::ValuesIn;
+using ::testing::WithParamInterface;
 
 class MultiPreviousBootLogsTest : public UnitTestFixture {
  public:
   MultiPreviousBootLogsTest() : executor_(dispatcher()), clock_(dispatcher()) {}
 
  protected:
+  async::Executor& GetExecutor() { return executor_; }
+
   timekeeper::Clock* Clock() { return &clock_; }
 
   std::string PreviousLogsDir() {
@@ -53,6 +66,7 @@ class MultiPreviousBootLogsTest : public UnitTestFixture {
                                    const zx::duration max_previous_boot_age_uptime = zx::hour(24),
                                    timekeeper::Clock* clock = nullptr) {
     return MultiPreviousBootLogs(dispatcher(), clock != nullptr ? clock : &clock_,
+                                 /*persisted_logs_total_size=*/StorageSize::Kilobytes(512),
                                  max_previous_boots, max_previous_boot_age_uptime,
                                  PreviousLogsDir());
   }
@@ -88,11 +102,277 @@ class MultiPreviousBootLogsTest : public UnitTestFixture {
     ASSERT_TRUE(files::WriteFile(files::JoinPath(dir, "0"), "compressed_log"));
   }
 
+  void WriteEncodedBoot(const uint64_t seq, const std::optional<std::string>& log_message,
+                        const std::optional<std::string>& annotations_json, const BootInfo& info) {
+    const std::string dir = SeqDir(seq);
+    ASSERT_TRUE(files::CreateDirectory(dir));
+    if (log_message.has_value()) {
+      feedback_data::system_log_recorder::ProductionEncoder encoder;
+      ASSERT_TRUE(files::WriteFile(files::JoinPath(dir, "0"), encoder.Encode(*log_message)));
+    }
+    if (annotations_json.has_value()) {
+      ASSERT_TRUE(files::WriteFile(files::JoinPath(dir, feedback_data::kAttachmentAnnotations),
+                                   *annotations_json));
+    }
+    ASSERT_TRUE(files::WriteFile(files::JoinPath(dir, kBootInfoFilename), info.ToJson()));
+  }
+
  private:
   async::Executor executor_;
   timekeeper::AsyncTestClock clock_;
   files::ScopedTempDir temp_dir_;
 };
+
+TEST_F(MultiPreviousBootLogsTest, GetKeysReturnsLogAndAnnotationKeys) {
+  const MultiPreviousBootLogs previous_boot_logs = CreateLogs(/*max_previous_boots=*/3);
+  EXPECT_THAT(
+      previous_boot_logs.GetKeys(),
+      UnorderedElementsAre(feedback_data::kAttachmentLogSystemPrevious,
+                           "log.system.previous_boot_2.txt", "log.system.previous_boot_3.txt",
+                           feedback_data::kAttachmentAnnotationsPreviousBoot,
+                           "annotations.previous_boot_2.json", "annotations.previous_boot_3.json"));
+}
+
+TEST_F(MultiPreviousBootLogsTest, ReturnsLogsAndAnnotationsNewestFirst) {
+  const std::string kBoot1Annotations = R"({"system.boot-id.current": "boot-1"})";
+  const std::string kBoot2Annotations = R"({"system.boot-id.current": "boot-2"})";
+
+  WriteEncodedBoot(/*seq=*/0, "Log from boot 1", kBoot1Annotations,
+                   BootInfo{.uptime = zx::hour(1)});
+  WriteEncodedBoot(/*seq=*/1, "Log from boot 2", kBoot2Annotations,
+                   BootInfo{.uptime = zx::hour(2)});
+
+  MultiPreviousBootLogs previous_boot_logs = CreateLogs(/*max_previous_boots=*/2);
+
+  // Index 1 is the newest previous boot (boot 2); index 2 is the second newest (boot 1).
+  EXPECT_THAT(
+      Collect(previous_boot_logs),
+      UnorderedElementsAre(
+          Pair(feedback_data::kAttachmentLogSystemPrevious, AttachmentDataIs("Log from boot 2")),
+          Pair("log.system.previous_boot_2.txt", AttachmentDataIs("Log from boot 1")),
+          Pair(feedback_data::kAttachmentAnnotationsPreviousBoot,
+               AttachmentDataIs(kBoot2Annotations)),
+          Pair("annotations.previous_boot_2.json", AttachmentDataIs(kBoot1Annotations))));
+}
+
+TEST_F(MultiPreviousBootLogsTest, ReturnsMissingValueForUnusedBootSlots) {
+  const std::string kBoot1Annotations = R"({"system.boot-id.current": "boot-1"})";
+  WriteEncodedBoot(/*seq=*/0, "Log from boot 1", kBoot1Annotations,
+                   BootInfo{.uptime = zx::hour(1)});
+
+  MultiPreviousBootLogs previous_boot_logs = CreateLogs(/*max_previous_boots=*/2);
+  EXPECT_THAT(
+      Collect(previous_boot_logs),
+      UnorderedElementsAre(
+          Pair(feedback_data::kAttachmentLogSystemPrevious, AttachmentDataIs("Log from boot 1")),
+          Pair("log.system.previous_boot_2.txt", AttachmentDataIs(Error::kMissingValue)),
+          Pair(feedback_data::kAttachmentAnnotationsPreviousBoot,
+               AttachmentDataIs(kBoot1Annotations)),
+          Pair("annotations.previous_boot_2.json", AttachmentDataIs(Error::kMissingValue))));
+}
+
+TEST_F(MultiPreviousBootLogsTest, PopulatesLogMetadataFromBootInfo) {
+  const std::string kBoot1Annotations = R"({"system.boot-id.current": "boot-1"})";
+  WriteEncodedBoot(/*seq=*/0, "Log from boot 1", kBoot1Annotations,
+                   BootInfo{
+                       .boot_id = "boot-1",
+                       .uptime = zx::hour(1),
+                       .utc_boot_difference = zx::sec(100),
+                   });
+
+  MultiPreviousBootLogs previous_boot_logs = CreateLogs(/*max_previous_boots=*/2);
+  const AttachmentDataMap data = Collect(previous_boot_logs);
+  EXPECT_EQ(data.at(feedback_data::kAttachmentLogSystemPrevious).Metadata(),
+            (AttachmentMetadata{
+                .utc_boot_difference = zx::sec(100),
+                .boot_id = "boot-1",
+            }));
+  EXPECT_EQ(data.at("log.system.previous_boot_2.txt").Metadata(), AttachmentMetadata{});
+  EXPECT_EQ(data.at(feedback_data::kAttachmentAnnotationsPreviousBoot).Metadata(),
+            AttachmentMetadata{});
+  EXPECT_EQ(data.at("annotations.previous_boot_2.json").Metadata(), AttachmentMetadata{});
+}
+
+TEST_F(MultiPreviousBootLogsTest, BootWithNoLogFilesInMiddleOfChainReturnsMissingValueForLog) {
+  const std::string kBoot1Annotations = R"({"system.boot-id.current": "boot-1"})";
+  const std::string kBoot2Annotations = R"({"system.boot-id.current": "boot-2"})";
+
+  // Boot 0 (older) has log files.
+  WriteEncodedBoot(/*seq=*/0, "Log from boot 1", kBoot1Annotations,
+                   BootInfo{
+                       .boot_id = "boot-1",
+                       .uptime = zx::hour(1),
+                       .utc_boot_difference = zx::sec(100),
+                   });
+
+  // Boot 1 (newer) has no numeric log files, only annotations.json and boot_info.json.
+  WriteEncodedBoot(/*seq=*/1, /*log_message=*/std::nullopt, kBoot2Annotations,
+                   BootInfo{
+                       .boot_id = "boot-2",
+                       .uptime = zx::hour(1),
+                       .utc_boot_difference = zx::sec(200),
+                   });
+
+  MultiPreviousBootLogs previous_boot_logs = CreateLogs(/*max_previous_boots=*/2);
+  const AttachmentDataMap data = Collect(previous_boot_logs);
+
+  // Boot 1 (index 1) is kept so boot 0's age remains computable, but its log is missing.
+  EXPECT_THAT(
+      data,
+      UnorderedElementsAre(
+          Pair(feedback_data::kAttachmentLogSystemPrevious, AttachmentDataIs(Error::kMissingValue)),
+          Pair("log.system.previous_boot_2.txt", AttachmentDataIs("Log from boot 1")),
+          Pair(feedback_data::kAttachmentAnnotationsPreviousBoot,
+               AttachmentDataIs(kBoot2Annotations)),
+          Pair("annotations.previous_boot_2.json", AttachmentDataIs(kBoot1Annotations))));
+}
+
+TEST_F(MultiPreviousBootLogsTest, EmptyLogFileReturnsFileReadFailure) {
+  const std::string boot_dir = SeqDir(0);
+  ASSERT_TRUE(files::CreateDirectory(boot_dir));
+
+  // A zero-byte log file causes Concatenate() to return ReaderError::kIoError.
+  ASSERT_TRUE(files::WriteFile(files::JoinPath(boot_dir, "0"), ""));
+  ASSERT_TRUE(files::WriteFile(files::JoinPath(boot_dir, kBootInfoFilename),
+                               BootInfo{
+                                   .boot_id = "boot-1",
+                                   .uptime = zx::hour(1),
+                                   .utc_boot_difference = std::nullopt,
+                               }
+                                   .ToJson()));
+
+  MultiPreviousBootLogs previous_boot_logs = CreateLogs(/*max_previous_boots=*/2);
+  const AttachmentDataMap data = Collect(previous_boot_logs);
+  EXPECT_THAT(data.at(feedback_data::kAttachmentLogSystemPrevious),
+              AttachmentDataIs(Error::kFileReadFailure));
+}
+
+TEST_F(MultiPreviousBootLogsTest, CorruptLogFileReturnsFileReadFailure) {
+  const std::string boot_dir = SeqDir(0);
+  ASSERT_TRUE(files::CreateDirectory(boot_dir));
+
+  // A 2-byte zero chunk size (kEncodeSizeError) causes the LZ4 decoder to reset and produce an
+  // empty decoded log, which Concatenate() treats as ReaderError::kDecompressionError.
+  ASSERT_TRUE(files::WriteFile(files::JoinPath(boot_dir, "0"), std::string(2, '\0')));
+  ASSERT_TRUE(files::WriteFile(files::JoinPath(boot_dir, kBootInfoFilename),
+                               BootInfo{
+                                   .boot_id = "boot-1",
+                                   .uptime = zx::hour(1),
+                                   .utc_boot_difference = std::nullopt,
+                               }
+                                   .ToJson()));
+
+  MultiPreviousBootLogs previous_boot_logs = CreateLogs(/*max_previous_boots=*/2);
+  const AttachmentDataMap data = Collect(previous_boot_logs);
+  EXPECT_THAT(data.at(feedback_data::kAttachmentLogSystemPrevious),
+              AttachmentDataIs(Error::kFileReadFailure));
+}
+
+TEST_F(MultiPreviousBootLogsTest, MissingAnnotationsFileReturnsMissingValue) {
+  WriteEncodedBoot(/*seq=*/0, "Log from boot 1", /*annotations_json=*/std::nullopt,
+                   BootInfo{
+                       .boot_id = "boot-1",
+                       .uptime = zx::hour(1),
+                       .utc_boot_difference = std::nullopt,
+                   });
+
+  MultiPreviousBootLogs previous_boot_logs = CreateLogs(/*max_previous_boots=*/2);
+  const AttachmentDataMap data = Collect(previous_boot_logs);
+  EXPECT_THAT(data.at(feedback_data::kAttachmentLogSystemPrevious),
+              AttachmentDataIs("Log from boot 1"));
+  EXPECT_THAT(data.at(feedback_data::kAttachmentAnnotationsPreviousBoot),
+              AttachmentDataIs(Error::kMissingValue));
+}
+
+TEST_F(MultiPreviousBootLogsTest, EmptyAnnotationsFileReturnsMissingValue) {
+  WriteEncodedBoot(/*seq=*/0, "Log from boot 1", /*annotations_json=*/"",
+                   BootInfo{
+                       .boot_id = "boot-1",
+                       .uptime = zx::hour(1),
+                       .utc_boot_difference = std::nullopt,
+                   });
+
+  MultiPreviousBootLogs previous_boot_logs = CreateLogs(/*max_previous_boots=*/2);
+  const AttachmentDataMap data = Collect(previous_boot_logs);
+  EXPECT_THAT(data.at(feedback_data::kAttachmentAnnotationsPreviousBoot),
+              AttachmentDataIs(Error::kMissingValue));
+}
+
+struct InvalidAnnotationsParam {
+  std::string test_name;
+  std::string content;
+};
+
+class MultiPreviousBootLogsInvalidAnnotationsTest
+    : public MultiPreviousBootLogsTest,
+      public WithParamInterface<InvalidAnnotationsParam> {};
+
+INSTANTIATE_TEST_SUITE_P(WithInvalidJson, MultiPreviousBootLogsInvalidAnnotationsTest,
+                         ValuesIn(std::vector<InvalidAnnotationsParam>({
+                             {
+                                 .test_name = "TornWrite",
+                                 .content = R"({"system.boot-id.current": "boot-1")",
+                             },
+                             {
+                                 .test_name = "MalformedSyntax",
+                                 .content = "not json at all",
+                             },
+                             {
+                                 .test_name = "JsonArrayInsteadOfObject",
+                                 .content = R"(["not", "an", "object"])",
+                             },
+                             {
+                                 .test_name = "JsonStringInsteadOfObject",
+                                 .content = R"("just a string")",
+                             },
+                         })),
+                         [](const TestParamInfo<InvalidAnnotationsParam>& info) {
+                           return info.param.test_name;
+                         });
+
+TEST_P(MultiPreviousBootLogsInvalidAnnotationsTest, ReturnsBadValue) {
+  const InvalidAnnotationsParam& params = GetParam();
+  WriteEncodedBoot(/*seq=*/0, "Log from boot 1", params.content,
+                   BootInfo{
+                       .boot_id = "boot-1",
+                       .uptime = zx::hour(1),
+                       .utc_boot_difference = std::nullopt,
+                   });
+
+  MultiPreviousBootLogs previous_boot_logs = CreateLogs(/*max_previous_boots=*/2);
+  const AttachmentDataMap data = Collect(previous_boot_logs);
+  EXPECT_THAT(data.at(feedback_data::kAttachmentAnnotationsPreviousBoot),
+              AttachmentDataIs(Error::kBadValue));
+}
+
+TEST_F(MultiPreviousBootLogsTest, ForceCompletionIsNoOp) {
+  const std::string kBootAnnotations = R"({"system.boot-id.current": "boot-1"})";
+  WriteEncodedBoot(/*seq=*/0, "Log from boot 1", kBootAnnotations,
+                   BootInfo{
+                       .boot_id = "boot-1",
+                       .uptime = zx::hour(1),
+                       .utc_boot_difference = std::nullopt,
+                   });
+
+  MultiPreviousBootLogs previous_boot_logs = CreateLogs(/*max_previous_boots=*/2);
+
+  // Schedule Get() directly so ForceCompletion() runs before the loop polls the promise.
+  constexpr uint64_t kTicket = 21;
+  std::optional<AttachmentDataMap> data;
+  GetExecutor().schedule_task(
+      previous_boot_logs.Get(kTicket)
+          .and_then([&data](AttachmentDataMap& map) { data = std::move(map); })
+          .or_else([] { FX_LOGS(FATAL) << "Logic error"; }));
+
+  previous_boot_logs.ForceCompletion(kTicket, Error::kTimeout);
+  RunLoopUntilIdle();
+
+  ASSERT_TRUE(data.has_value());
+  EXPECT_THAT(data->at(feedback_data::kAttachmentLogSystemPrevious),
+              AttachmentDataIs("Log from boot 1"));
+  EXPECT_THAT(data->at(feedback_data::kAttachmentAnnotationsPreviousBoot),
+              AttachmentDataIs(kBootAnnotations));
+}
 
 TEST_F(MultiPreviousBootLogsTest, BootWithNoLogsKeptInMiddleDeletedWhenOldest) {
   // Boot 0 has logs; Boot 1 has no log files (boot_info.json only, in the middle); Boot 2 has
@@ -262,29 +542,54 @@ TEST_F(MultiPreviousBootLogsTest, ScheduleExpiryTasksAccountsForElapsedUptimeOnC
 TEST_F(MultiPreviousBootLogsTest, ToleratesMissingRootDirectory) {
   ASSERT_FALSE(files::IsDirectory(PreviousLogsDir()));
 
-  MultiPreviousBootLogs previous_boot_logs = CreateLogs();
-  EXPECT_THAT(Collect(previous_boot_logs), IsEmpty());
+  MultiPreviousBootLogs previous_boot_logs = CreateLogs(/*max_previous_boots=*/2);
+  EXPECT_THAT(
+      Collect(previous_boot_logs),
+      UnorderedElementsAre(
+          Pair(feedback_data::kAttachmentLogSystemPrevious, AttachmentDataIs(Error::kMissingValue)),
+          Pair("log.system.previous_boot_2.txt", AttachmentDataIs(Error::kMissingValue)),
+          Pair(feedback_data::kAttachmentAnnotationsPreviousBoot,
+               AttachmentDataIs(Error::kMissingValue)),
+          Pair("annotations.previous_boot_2.json", AttachmentDataIs(Error::kMissingValue))));
 }
 
 TEST_F(MultiPreviousBootLogsTest, GetLazilyPrunesExpiredBoots) {
   timekeeper::TestClock test_clock;
   test_clock.SetBoot(zx::time_boot(0));
 
-  WriteBoot(/*seq=*/0, /*uptime=*/zx::hour(10));
-  WriteBoot(/*seq=*/1, /*uptime=*/zx::hour(10));
+  const std::string kBoot1Annotations = R"({"system.boot-id.current": "boot-1"})";
+  const std::string kBoot2Annotations = R"({"system.boot-id.current": "boot-2"})";
+  WriteEncodedBoot(/*seq=*/0, "Log from boot 1", kBoot1Annotations,
+                   BootInfo{.uptime = zx::hour(10)});
+  WriteEncodedBoot(/*seq=*/1, "Log from boot 2", kBoot2Annotations,
+                   BootInfo{.uptime = zx::hour(10)});
 
   MultiPreviousBootLogs previous_boot_logs = CreateLogs(
-      /*max_previous_boots=*/5, /*max_previous_boot_age_uptime=*/zx::hour(24), &test_clock);
+      /*max_previous_boots=*/2, /*max_previous_boot_age_uptime=*/zx::hour(24), &test_clock);
 
   // At 13h of current boot uptime, Boot 0's age is 13h + 10h = 23h (< 24h).
   test_clock.SetBoot(zx::time_boot(0) + zx::hour(13));
-  Collect(previous_boot_logs);
+  EXPECT_THAT(
+      Collect(previous_boot_logs),
+      UnorderedElementsAre(
+          Pair(feedback_data::kAttachmentLogSystemPrevious, AttachmentDataIs("Log from boot 2")),
+          Pair("log.system.previous_boot_2.txt", AttachmentDataIs("Log from boot 1")),
+          Pair(feedback_data::kAttachmentAnnotationsPreviousBoot,
+               AttachmentDataIs(kBoot2Annotations)),
+          Pair("annotations.previous_boot_2.json", AttachmentDataIs(kBoot1Annotations))));
   EXPECT_TRUE(files::IsDirectory(SeqDir(0)));
   EXPECT_TRUE(files::IsDirectory(SeqDir(1)));
 
   // Advance past Boot 0's 24h expiry without running delayed tasks.
   test_clock.SetBoot(zx::time_boot(0) + zx::hour(15));
-  Collect(previous_boot_logs);
+  EXPECT_THAT(
+      Collect(previous_boot_logs),
+      UnorderedElementsAre(
+          Pair(feedback_data::kAttachmentLogSystemPrevious, AttachmentDataIs("Log from boot 2")),
+          Pair("log.system.previous_boot_2.txt", AttachmentDataIs(Error::kMissingValue)),
+          Pair(feedback_data::kAttachmentAnnotationsPreviousBoot,
+               AttachmentDataIs(kBoot2Annotations)),
+          Pair("annotations.previous_boot_2.json", AttachmentDataIs(Error::kMissingValue))));
   EXPECT_FALSE(files::IsDirectory(SeqDir(0)));
   EXPECT_TRUE(files::IsDirectory(SeqDir(1)));
 }

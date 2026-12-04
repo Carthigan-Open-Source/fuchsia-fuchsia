@@ -5,24 +5,59 @@
 #include "src/developer/forensics/feedback/previous_boot_logs/multi_previous_boot_logs.h"
 
 #include <lib/async/cpp/task.h>
+#include <lib/fit/result.h>
 #include <lib/fpromise/promise.h>
 #include <lib/syslog/cpp/macros.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "src/developer/forensics/feedback/constants.h"
-#include "src/developer/forensics/feedback/previous_boot_logs/boot_info.h"
+#include "src/developer/forensics/feedback_data/constants.h"
+#include "src/developer/forensics/feedback_data/system_log_recorder/encoding/production_encoding.h"
 #include "src/developer/forensics/feedback_data/system_log_recorder/log_files.h"
+#include "src/developer/forensics/feedback_data/system_log_recorder/reader.h"
+#include "src/developer/forensics/utils/storage_size.h"
 #include "src/lib/files/file.h"
 #include "src/lib/files/path.h"
+#include "third_party/rapidjson/include/rapidjson/document.h"
 
 namespace forensics::feedback {
+
+using feedback_data::system_log_recorder::Concatenate;
+using feedback_data::system_log_recorder::ConcatenateResult;
+using feedback_data::system_log_recorder::GetPreviousBootDirs;
+using feedback_data::system_log_recorder::HasLogFiles;
+using feedback_data::system_log_recorder::LogOrder;
+using feedback_data::system_log_recorder::ProductionDecoder;
+using feedback_data::system_log_recorder::ReaderError;
+
 namespace {
+
+// Cobalt previous-boot log compression ratio metrics show >98% of boots decompress to less than 6x
+// their compressed size.
+constexpr uint64_t kPreallocationMultiplier = 6;
+
+std::string PreviousBootLogAttachmentKey(const size_t index) {
+  FX_CHECK(index >= 1);
+  if (index == 1) {
+    return feedback_data::kAttachmentLogSystemPrevious;
+  }
+  return std::format("log.system.previous_boot_{}.txt", index);
+}
+
+std::string PreviousBootAnnotationsAttachmentKey(const size_t index) {
+  FX_CHECK(index >= 1);
+  if (index == 1) {
+    return feedback_data::kAttachmentAnnotationsPreviousBoot;
+  }
+  return std::format("annotations.previous_boot_{}.json", index);
+}
 
 std::optional<BootInfo> ReadBootInfo(const std::string& boot_dir) {
   std::string json;
@@ -44,15 +79,71 @@ bool DeleteBootDir(const std::string& dir) {
   return true;
 }
 
+AttachmentData ReadBootLogs(const std::string& boot_dir, const BootInfo& info,
+                            const StorageSize persisted_logs_total_size) {
+  if (!HasLogFiles(boot_dir)) {
+    return AttachmentData(Error::kMissingValue);
+  }
+
+  const StorageSize preallocation_hint = persisted_logs_total_size * kPreallocationMultiplier;
+
+  // ProductionDecoder decodes one chunk file per Decode() call, so size its per-call output buffer
+  // from the chunk file size limit rather than the full budget.
+  const StorageSize decoder_preallocation_hint = kPersistedLogsFileSize * kPreallocationMultiplier;
+  ProductionDecoder decoder(decoder_preallocation_hint.ToBytes());
+  fit::result<ReaderError, ConcatenateResult> result =
+      Concatenate(boot_dir, preallocation_hint, &decoder);
+  if (result.is_error()) {
+    return AttachmentData(Error::kFileReadFailure);
+  }
+
+  if (result->logs.empty()) {
+    return AttachmentData(Error::kMissingValue);
+  }
+
+  return AttachmentData(std::move(result->logs),
+                        AttachmentMetadata{
+                            .utc_boot_difference = info.utc_boot_difference,
+                            .boot_id = info.boot_id,
+                        });
+}
+
+AttachmentData ReadBootAnnotations(const std::string& boot_dir) {
+  const std::string path = files::JoinPath(boot_dir, feedback_data::kAttachmentAnnotations);
+  if (!files::IsFile(path)) {
+    return AttachmentData(Error::kMissingValue);
+  }
+
+  std::string content;
+  if (!files::ReadFileToString(path, &content)) {
+    FX_LOGS(WARNING) << "Failed to read previous boot annotations file: " << path;
+    return AttachmentData(Error::kFileReadFailure);
+  }
+
+  if (content.empty()) {
+    return AttachmentData(Error::kMissingValue);
+  }
+
+  rapidjson::Document doc;
+  if (doc.Parse(content.data(), content.size()).HasParseError() || !doc.IsObject()) {
+    FX_LOGS(WARNING) << "Previous boot annotations file is not a valid JSON object: " << path;
+    return AttachmentData(Error::kBadValue);
+  }
+
+  return AttachmentData(std::move(content));
+}
+
 }  // namespace
 
 MultiPreviousBootLogs::MultiPreviousBootLogs(async_dispatcher_t* dispatcher,
                                              timekeeper::Clock* clock,
+                                             const StorageSize persisted_logs_total_size,
                                              const size_t max_previous_boots,
                                              const zx::duration max_previous_boot_age_uptime,
                                              std::string previous_logs_dir)
     : dispatcher_(dispatcher),
       clock_(clock),
+      persisted_logs_total_size_(persisted_logs_total_size),
       max_previous_boots_(max_previous_boots),
       max_previous_boot_age_uptime_(max_previous_boot_age_uptime),
       previous_logs_dir_(std::move(previous_logs_dir)) {
@@ -60,24 +151,46 @@ MultiPreviousBootLogs::MultiPreviousBootLogs(async_dispatcher_t* dispatcher,
 }
 
 AttachmentKeys MultiPreviousBootLogs::GetKeys() const {
-  // TODO(https://fxbug.dev/540147629): return keys for the retained boots' logs and annotations.
-  return {};
+  AttachmentKeys keys;
+  for (size_t index = 1; index <= max_previous_boots_; ++index) {
+    keys.insert(PreviousBootLogAttachmentKey(index));
+    keys.insert(PreviousBootAnnotationsAttachmentKey(index));
+  }
+  return keys;
 }
 
 ::fpromise::promise<AttachmentDataMap> MultiPreviousBootLogs::Get(const uint64_t ticket) {
-  Prune(clock_->BootNow());
-  // TODO(https://fxbug.dev/540147629): collect logs and startup annotations for the retained boots.
-  return ::fpromise::make_ok_promise(AttachmentDataMap{});
+  const std::vector<RetainedBoot> boots = Prune(clock_->BootNow());
+  AttachmentDataMap attachments;
+
+  for (size_t i = 0; i < boots.size(); ++i) {
+    const size_t boot_number = i + 1;
+    attachments.emplace(PreviousBootLogAttachmentKey(boot_number),
+                        ReadBootLogs(boots[i].dir, boots[i].info, persisted_logs_total_size_));
+    attachments.emplace(PreviousBootAnnotationsAttachmentKey(boot_number),
+                        ReadBootAnnotations(boots[i].dir));
+  }
+
+  for (size_t i = boots.size(); i < max_previous_boots_; ++i) {
+    const size_t boot_number = i + 1;
+    attachments.emplace(PreviousBootLogAttachmentKey(boot_number),
+                        AttachmentData(Error::kMissingValue));
+    attachments.emplace(PreviousBootAnnotationsAttachmentKey(boot_number),
+                        AttachmentData(Error::kMissingValue));
+  }
+
+  return ::fpromise::make_ok_promise(std::move(attachments));
 }
 
-void MultiPreviousBootLogs::ForceCompletion(const uint64_t ticket, const Error error) {}
+void MultiPreviousBootLogs::ForceCompletion(const uint64_t ticket, const Error error) {
+  // Get() completes synchronously, so there is no pending promise to terminate early.
+}
 
 std::vector<MultiPreviousBootLogs::RetainedBoot> MultiPreviousBootLogs::Prune(
     const zx::time_boot now) {
   // Walk newest-first to keep the most recent boots and accumulate prior-boot uptime as we go.
   const std::vector<std::string> boot_dirs =
-      feedback_data::system_log_recorder::GetPreviousBootDirs(
-          previous_logs_dir_, feedback_data::system_log_recorder::LogOrder::kNewestFirst);
+      GetPreviousBootDirs(previous_logs_dir_, LogOrder::kNewestFirst);
 
   zx::duration prior_uptime_sum = zx::sec(0);
   std::vector<RetainedBoot> boots;
@@ -103,6 +216,7 @@ std::vector<MultiPreviousBootLogs::RetainedBoot> MultiPreviousBootLogs::Prune(
 
     boots.push_back(RetainedBoot{
         .dir = dir,
+        .info = *info,
         .expires_at = expires_at,
     });
 
@@ -128,7 +242,7 @@ std::vector<MultiPreviousBootLogs::RetainedBoot> MultiPreviousBootLogs::Prune(
   // no log files left. A log-less boot in the middle must stay so its boot_info.json uptime keeps
   // the age chain intact for older boots that still have logs.
   if (deleted_all_invalid) {
-    while (!boots.empty() && !feedback_data::system_log_recorder::HasLogFiles(boots.back().dir)) {
+    while (!boots.empty() && !HasLogFiles(boots.back().dir)) {
       if (!DeleteBootDir(boots.back().dir)) {
         break;
       }
