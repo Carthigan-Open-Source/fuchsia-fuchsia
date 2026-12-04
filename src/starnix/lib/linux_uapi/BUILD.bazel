@@ -8,16 +8,10 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-# The KGSL strings and manual UAPI generators parse the arm64 UAPI bindings.
+# The KGSL strings generator parses the arm64 UAPI bindings.
 exports_files(
-    [
-        "src/arm64.rs",
-        "src/arm_manual_kgsl.rs",
-    ],
-    visibility = [
-        "//src/starnix/modules/kgsl/strings:__pkg__",
-        "//src/starnix/modules/kgsl/uapi_manual:__pkg__",
-    ],
+    ["src/arm64.rs"],
+    visibility = ["//src/starnix/modules/kgsl/strings:__pkg__"],
 )
 
 rustc_library(
@@ -28,20 +22,9 @@ rustc_library(
         "src/manual.rs",
         "src/types.rs",
     ] + select({
-        "@platforms//cpu:x86_64": [
-            "src/arch32_stub.rs",
-            "src/x86_64.rs",
-        ],
-        "@platforms//cpu:arm64": [
-            "src/arm.rs",
-            "src/arm64.rs",
-            "src/arm_manual.rs",
-            "src/arm_manual_kgsl.rs",
-        ],
-        "@platforms//cpu:riscv64": [
-            "src/arch32_stub.rs",
-            "src/riscv64.rs",
-        ],
+        "@platforms//cpu:x86_64": ["src/x86_64.rs"],
+        "@platforms//cpu:arm64": ["src/arm64.rs"],
+        "@platforms//cpu:riscv64": ["src/riscv64.rs"],
     }),
     disable_clippy = True,
     edition = "2024",

@@ -16,12 +16,15 @@
 #include <asm/socket.h>
 #include <asm/stat.h>
 #include <asm/statfs.h>
+#include <asm/ucontext.h>
 #include <linux/aio_abi.h>
 #include <linux/android/binder.h>
 #include <linux/android/binderfs.h>
 #include <linux/ashmem.h>
 #include <linux/audit.h>
 #include <linux/auxvec.h>
+#include <linux/bpf.h>
+#include <linux/bpf_perf_event.h>
 #include <linux/capability.h>
 #include <linux/close_range.h>
 #include <linux/dm-ioctl.h>
@@ -114,13 +117,6 @@
 #include <linux/xattr.h>
 #include <linux/xfrm.h>
 
-#ifndef __arm__
-#include <asm/ucontext.h>
-#include <linux/bpf.h>
-#include <linux/bpf_perf_event.h>
-
-#endif  // #ifndef __arm__
-
 #ifndef __KERNEL__
 #define __KERNEL__ 1
 #define __HAS_KERNEL__ 0
@@ -142,17 +138,6 @@
 
 #ifdef __x86_64__
 #include <asm/prctl.h>
-#endif
-
-#ifdef __arm__
-// Hand-crafted file in stub which provides
-//   __NR_arch32_[name]
-// when the implementation of [name] differs
-// between 32-bit and 64-bit.
-#include <arm_arch32_syscalls.h>
-
-// Definition of ucontext
-#include <arm_arch32_ucontext.h>
 #endif
 
 #include <fcntl.h>

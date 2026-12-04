@@ -41,22 +41,11 @@ rustc_library("linux_uapi") {
     "src/types.rs",
   ]
   if (current_cpu == "x64") {
-    sources += [
-      "src/arch32_stub.rs",
-      "src/x86_64.rs",
-    ]
+    sources += [ "src/x86_64.rs" ]
   } else if (current_cpu == "arm64") {
-    sources += [
-      "src/arm.rs",
-      "src/arm64.rs",
-      "src/arm_manual.rs",
-      "src/arm_manual_kgsl.rs",
-    ]
+    sources += [ "src/arm64.rs" ]
   } else if (current_cpu == "riscv64") {
-    sources += [
-      "src/arch32_stub.rs",
-      "src/riscv64.rs",
-    ]
+    sources += [ "src/riscv64.rs" ]
   }
   disable_clippy = true
   edition = "2024"
@@ -88,22 +77,11 @@ rustc_test("linux_uapi_test") {
     "src/types.rs",
   ]
   if (current_cpu == "x64") {
-    sources += [
-      "src/arch32_stub.rs",
-      "src/x86_64.rs",
-    ]
+    sources += [ "src/x86_64.rs" ]
   } else if (current_cpu == "arm64") {
-    sources += [
-      "src/arm.rs",
-      "src/arm64.rs",
-      "src/arm_manual.rs",
-      "src/arm_manual_kgsl.rs",
-    ]
+    sources += [ "src/arm64.rs" ]
   } else if (current_cpu == "riscv64") {
-    sources += [
-      "src/arch32_stub.rs",
-      "src/riscv64.rs",
-    ]
+    sources += [ "src/riscv64.rs" ]
   }
   edition = "2024"
   deps = [

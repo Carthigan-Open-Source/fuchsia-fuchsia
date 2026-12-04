@@ -73,57 +73,6 @@ impl<T> From<uaddr> for uref<T> {
         Self { addr, _phantom: Default::default() }
     }
 }
-
-#[repr(transparent)]
-#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd, IntoBytes, FromBytes, KnownLayout, Immutable)]
-pub struct uaddr32 {
-    pub addr: u32,
-}
-
-impl From<uaddr32> for uaddr {
-    fn from(addr32: uaddr32) -> Self {
-        Self { addr: addr32.addr.into() }
-    }
-}
-
-impl TryFrom<uaddr> for uaddr32 {
-    type Error = ();
-    fn try_from(addr: uaddr) -> Result<Self, ()> {
-        Ok(Self { addr: addr.addr.try_into().map_err(|_| ())? })
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd, IntoBytes, FromBytes, KnownLayout, Immutable)]
-#[repr(transparent)]
-pub struct uref32<T> {
-    pub addr: uaddr32,
-    _phantom: std::marker::PhantomData<T>,
-}
-
-impl<T> From<uaddr32> for uref32<T> {
-    fn from(addr: uaddr32) -> Self {
-        Self { addr, _phantom: Default::default() }
-    }
-}
-
-impl<T> From<uaddr32> for uref<T> {
-    fn from(addr: uaddr32) -> Self {
-        Self { addr: addr.into(), _phantom: Default::default() }
-    }
-}
-
-impl<T> From<uref32<T>> for uref<T> {
-    fn from(ur: uref32<T>) -> Self {
-        Self { addr: ur.addr.into(), _phantom: Default::default() }
-    }
-}
-
-impl<T> TryFrom<uref<T>> for uref32<T> {
-    type Error = ();
-    fn try_from(ur: uref<T>) -> Result<Self, ()> {
-        Ok(Self { addr: ur.addr.try_into().map_err(|_| ())?, _phantom: Default::default() })
-    }
-}
 """
 
 # Tell bindgen not to produce records for these types.
@@ -374,28 +323,6 @@ REPLACEMENTS_PTR = [
     ),
 ]
 
-ARCH32_REPLACEMENTS_PTR = [
-    # Use uaddr/uref in place of pointers for compat with zerocopy traits. Because
-    # the target of the pointer is in userspace anyway, treating it as an opaque
-    # pointer is harmless.
-    # For arch32, we only use 64-bit width when dealing with AsBytes union
-    # padding.
-    (r"\*(const|mut) crate::types::arch32::c_void", "crate::uaddr32"),
-    (
-        r'::std::option::Option<\s*unsafe extern "C" fn\([*a-zA-Z_0-9,:\s]*\),?\s*>',
-        "crate::uaddr32",
-    ),
-    (
-        r"(pub (?:r#)?[a-zA-Z_0-9]+:| =) \*(const|mut) ([a-z_][a-zA-Z_0-9:]*)",
-        "\\1 crate::uref32<\\3>",
-    ),
-    (
-        r"pub _u: __kernel_sigaction__bindgen_ty_1,",
-        "pub sa_handler: __sighandler_t,",
-    ),
-]
-
-
 INPUT_FILE = "src/starnix/lib/linux_uapi/wrapper.h"
 
 NO_DEBUG_TYPES = [
@@ -441,11 +368,6 @@ ARCH_INFO = [
         "third_party/android/platform/bionic/libc/kernel/uapi/asm-arm64",
     ),
     ArchInfo(
-        "arm",
-        "arm-linux-gnueabihf",
-        "third_party/android/platform/bionic/libc/kernel/uapi/asm-arm",
-    ),
-    ArchInfo(
         "riscv64",
         "riscv64-linux-gnu",
         "third_party/android/platform/bionic/libc/kernel/uapi/asm-riscv",
@@ -464,14 +386,9 @@ bindgen.enable_stdlib_include_dirs = False
 bindgen.size_t_is_usize = False
 
 for arch in ARCH_INFO:
-    bindgen.raw_lines = RAW_LINES
-    if arch.name == "arm":
-        bindgen.c_types_prefix = "crate::types::arch32"
-        bindgen.set_replacements(REPLACEMENTS + ARCH32_REPLACEMENTS_PTR)
-    else:
-        bindgen.c_types_prefix = "crate::types"
-        bindgen.set_replacements(REPLACEMENTS + REPLACEMENTS_PTR)
-        bindgen.raw_lines += PTR_TYPES
+    bindgen.raw_lines = RAW_LINES + PTR_TYPES
+    bindgen.c_types_prefix = "crate::types"
+    bindgen.set_replacements(REPLACEMENTS + REPLACEMENTS_PTR)
     bindgen.clang_target = arch.clang_target
     bindgen.include_dirs = INCLUDE_DIRS + [arch.include]
     rust_file = "src/starnix/lib/linux_uapi/src/" + arch.name + ".rs"
