@@ -24,7 +24,7 @@ TEST_F(UserspaceInitialContextTest, InitSidMapped) {
   auto result = ReadFile("/sys/fs/selinux/initial_contexts/init");
   ASSERT_THAT(result, SyscallResultIsOk());
   EXPECT_THAT(RemoveTrailingNul(result.value()),
-              SyscallResultIsOk("system_u:unconfined_r:test_init_t:s0"));
+              SyscallResultIsOk("system_u:unconfined_r:test_userspace_initial_context_init_t:s0"));
 }
 
 }  // namespace

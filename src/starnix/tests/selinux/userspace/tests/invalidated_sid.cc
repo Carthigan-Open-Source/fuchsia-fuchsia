@@ -20,7 +20,7 @@
 
 namespace {
 
-constexpr char kInitialDomainContext[] = "test_u:test_r:test_invalidated_domain_t:s0";
+constexpr char kInitialDomainContext[] = "test_u:test_r:test_invalidated_sid_initial_domain_t:s0";
 constexpr char kUnlabeledContext[] = "unlabeled_u:unlabeled_r:unlabeled_t:s0";
 
 enum class HandshakeMessage : uint8_t {
@@ -100,7 +100,7 @@ class InvalidatedSidTestSuite : public ::testing::Test {
     EXPECT_THAT(GetPeerSec(accepted_socket_.get()), SyscallResultIsOk(kInitialDomainContext));
     EXPECT_THAT(ReadTaskAttr(child_pid_, "current"), SyscallResultIsOk(kInitialDomainContext));
 
-    // 4. Reload policy (which omits test_invalidated_domain_t).
+    // 4. Reload policy (which omits test_invalidated_sid_initial_domain_t).
     ASSERT_NO_FATAL_FAILURE(LoadPolicy("invalidated_sid_reloaded_policy"));
 
     // 5. Signal child that policy has been reloaded and wait for child verification.

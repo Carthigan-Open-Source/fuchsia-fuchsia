@@ -39,7 +39,7 @@ TEST_F(MemFdTest, MemFdTransition) {
 }
 
 TEST_F(MemFdTest, MemFdNoTransitionInheritsTmpFsDomain) {
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_memfd_no_transition_t:s0", []() {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_memfd_transition_no_transition_t:s0", []() {
     fbl::unique_fd fd(test_helper::MemFdCreate("test", 0));
     ASSERT_THAT(fd.get(), SyscallSucceeds());
     EXPECT_THAT(GetLabel(fd.get()), SyscallResultIsOk("test_u:object_r:tmpfs_t:s0"));
@@ -48,7 +48,7 @@ TEST_F(MemFdTest, MemFdNoTransitionInheritsTmpFsDomain) {
 
 TEST_F(MemFdTest, MemFdReadWriteDeniedWithoutPermissions) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_memfd_no_transition_t:s0", []() {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_memfd_transition_no_transition_t:s0", []() {
     fbl::unique_fd fd(test_helper::MemFdCreate("test", 0));
     ASSERT_THAT(fd.get(), SyscallSucceeds());
 

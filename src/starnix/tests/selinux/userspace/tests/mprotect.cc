@@ -34,7 +34,7 @@ extern std::string GetTestPolicyName() { return "mprotect_policy"; }
 
 namespace {
 
-constexpr char kExecmodNoTestLabel[] = "test_u:test_r:mprotect_execmod_no_test_t:s0";
+constexpr char kExecmodNoTestLabel[] = "test_u:test_r:test_mprotect_execmod_no_t:s0";
 
 void *GetCurrentStackPage() {
   const long pagesize = sysconf(_SC_PAGESIZE);
@@ -60,7 +60,7 @@ fbl::unique_fd CreateExecmodTestFile(const test_helper::ScopedTempDir &temp_dir,
 TEST(MProtectTest, ExecMemWorksForMapStack) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   long pagesize = sysconf(_SC_PAGESIZE);
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:mprotect_execmem_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_mprotect_execmem_t:s0", [&] {
     auto mapping = test_helper::ScopedMMap::MMap(nullptr, pagesize, PROT_NONE,
                                                  MAP_STACK | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     ASSERT_TRUE(mapping.is_ok()) << mapping.error_value();
@@ -79,7 +79,7 @@ TEST(MProtectTest, ExecMemWorksForMapStack) {
 /// executable.
 TEST(MProtectTest, ExecStackOfChildThread) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:mprotect_execmem_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_mprotect_execmem_t:s0", [&] {
     std::barrier stack_ready(2);
     std::barrier mprotect_done(2);
     void *child_stack = nullptr;
@@ -108,7 +108,7 @@ TEST(MProtectTest, ExecStackOfChildThread) {
 /// bypassing the `execstack` permission.
 TEST(MProtectTest, ExecStackAfterModifyingStackpointer) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:mprotect_execmem_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_mprotect_execmem_t:s0", [&] {
     std::thread thread([] {
       // Reserve an area of memory that the stack pointer will be made to point to
       const long pagesize = sysconf(_SC_PAGESIZE);
@@ -153,7 +153,7 @@ TEST(MProtectTest, ExecStackInSignal) {
   static int mprotect_signal_stack_result = -2;
   static int mprotect_initial_stack_result = -2;
 
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:mprotect_execmem_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_mprotect_execmem_t:s0", [&] {
     // Create a child thread, because the initial thread of the process is special and doesn't
     // rely on the stack pointer to determine whether execstack is required.
     std::thread thread([] {
@@ -240,7 +240,7 @@ TEST_P(MProtectExecmod, ExecMod) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   const auto param = MProtectExecmod::GetParam();
   auto label =
-      param.has_execmod_perm ? "test_u:test_r:mprotect_execmod_yes_test_t:s0" : kExecmodNoTestLabel;
+      param.has_execmod_perm ? "test_u:test_r:test_mprotect_execmod_yes_t:s0" : kExecmodNoTestLabel;
   ASSERT_TRUE(RunSubprocessAs(label, [&] {
     // Create a temporary file.
     const long pagesize = sysconf(_SC_PAGESIZE);
@@ -599,14 +599,14 @@ TEST_P(MProtectExecstack, MakeInitialStackExecFromOtherThread) {
 }
 
 const auto kExecstackSuccessFailureValues =
-    ::testing::Values(std::make_pair("test_u:test_r:mprotect_execstack_test_t:s0", true),
-                      std::make_pair("test_u:test_r:mprotect_execmem_test_t:s0", false));
+    ::testing::Values(std::make_pair("test_u:test_r:test_mprotect_execstack_t:s0", true),
+                      std::make_pair("test_u:test_r:test_mprotect_execmem_t:s0", false));
 INSTANTIATE_TEST_SUITE_P(MProtectExecstack, MProtectExecstack, kExecstackSuccessFailureValues);
 
 // Checks that making `[heap]` executable requires the `execheap` permission.
 TEST(MProtectTest, ExecHeapDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:mprotect_execmem_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_mprotect_execmem_t:s0", [&] {
     const size_t pagesize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     const uintptr_t cur_brk = static_cast<uintptr_t>(syscall(SYS_brk, 0));
     const uintptr_t heap_page = (cur_brk + pagesize - 1) & ~(pagesize - 1);
@@ -643,7 +643,7 @@ class VmaRename : public testing::TestWithParam<VmaNameParam> {};
 TEST_P(VmaRename, ExecHeapDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   const auto param = GetParam();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:mprotect_execmem_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_mprotect_execmem_t:s0", [&] {
     const size_t pagesize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     const uintptr_t cur_brk = static_cast<uintptr_t>(syscall(SYS_brk, 0));
     const uintptr_t heap_page = (cur_brk + pagesize - 1) & ~(pagesize - 1);
@@ -663,7 +663,7 @@ TEST_P(VmaRename, ExecHeapDenied) {
 TEST_P(VmaRename, ExecStackDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   const auto param = GetParam();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:mprotect_execmem_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_mprotect_execmem_t:s0", [&] {
     const size_t pagesize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     void *stack_page = GetCurrentStackPage();
 

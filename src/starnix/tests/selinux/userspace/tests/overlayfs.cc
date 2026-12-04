@@ -44,8 +44,8 @@ class OverlayFsTest : public IsolatedMountNamespaceTest {
 
     // Create the underlying directories with the appropriate labels.
     {
-      auto resetter =
-          ScopedTaskAttrResetter::SetTaskAttr("fscreate", "test_u:object_r:test_overlay_file_t:s0");
+      auto resetter = ScopedTaskAttrResetter::SetTaskAttr(
+          "fscreate", "test_u:object_r:test_overlayfs_file_t:s0");
       ASSERT_THAT(mkdir(lower_.c_str(), 0700), SyscallSucceeds());
       ASSERT_THAT(mkdir(upper_base_.c_str(), 0700), SyscallSucceeds());
       ASSERT_THAT(mkdir(upper_.c_str(), 0700), SyscallSucceeds());
@@ -105,7 +105,7 @@ TEST_F(OverlayFsTest, RootLabelMatchesUpper) {
 TEST_F(OverlayFsTest, ReadSucceedsWithPermissions) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_NO_FATAL_FAILURE(
-      CreateLabeledLowerFile("lower_data", "test_u:object_r:test_overlay_file_t:s0"));
+      CreateLabeledLowerFile("lower_data", "test_u:object_r:test_overlayfs_file_t:s0"));
   ASSERT_NO_FATAL_FAILURE(Mount());
 
   EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
@@ -119,7 +119,7 @@ TEST_F(OverlayFsTest, ReadSucceedsWithPermissions) {
 TEST_F(OverlayFsTest, CopyUpOnlyAfterAccessCheck) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_NO_FATAL_FAILURE(
-      CreateLabeledLowerFile("lower_data", "test_u:object_r:test_overlay_read_only_file_t:s0"));
+      CreateLabeledLowerFile("lower_data", "test_u:object_r:test_overlayfs_read_only_file_t:s0"));
   ASSERT_NO_FATAL_FAILURE(Mount());
 
   // Attempt to write to the read-only labeled file, which neither mounter nor caller can write.
@@ -136,7 +136,7 @@ TEST_F(OverlayFsTest, CopyUpOnlyAfterAccessCheck) {
 TEST_F(OverlayFsTest, OpenReadDeniedIfMounterCannotRead) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_NO_FATAL_FAILURE(CreateLabeledLowerFile(
-      "lower_data", "test_u:object_r:test_overlay_mounter_no_read_file_t:s0"));
+      "lower_data", "test_u:object_r:test_overlayfs_mounter_no_read_file_t:s0"));
 
   ASSERT_NO_FATAL_FAILURE(Mount());
 
@@ -153,7 +153,7 @@ TEST_F(OverlayFsTest, ClearAppendNotDeniedIfMounterLacksWrite) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_TRUE(files::WriteFile(upper_ + "/file", "upper_data"));
   ASSERT_THAT(
-      SetLabel(upper_ + "/file", "test_u:object_r:test_overlay_mounter_append_only_file_t:s0"),
+      SetLabel(upper_ + "/file", "test_u:object_r:test_overlayfs_mounter_append_only_file_t:s0"),
       SyscallResultIsOk());
 
   ASSERT_NO_FATAL_FAILURE(Mount());
@@ -178,7 +178,7 @@ TEST_F(OverlayFsTest, ClearAppendNotDeniedIfMounterLacksWrite) {
 TEST_F(OverlayFsTest, CopyUpSucceedsWithPermissions) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_NO_FATAL_FAILURE(
-      CreateLabeledLowerFile("lower_data", "test_u:object_r:test_overlay_file_t:s0"));
+      CreateLabeledLowerFile("lower_data", "test_u:object_r:test_overlayfs_file_t:s0"));
   ASSERT_NO_FATAL_FAILURE(Mount());
 
   EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
@@ -194,7 +194,7 @@ TEST_F(OverlayFsTest, CopyUpSucceedsWithPermissions) {
 TEST_F(OverlayFsTest, CopyUpDeniedIfMounterLacksWrite) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_NO_FATAL_FAILURE(CreateLabeledLowerFile(
-      "upper_data", "test_u:object_r:test_overlay_mounter_append_only_file_t:s0"));
+      "upper_data", "test_u:object_r:test_overlayfs_mounter_append_only_file_t:s0"));
 
   ASSERT_NO_FATAL_FAILURE(Mount());
 
@@ -211,7 +211,7 @@ TEST_F(OverlayFsTest, CopyUpDeniedIfMounterLacksWrite) {
 TEST_F(OverlayFsTest, CopyUpDeniedForAppendIfMounterLacksWrite) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   ASSERT_NO_FATAL_FAILURE(CreateLabeledLowerFile(
-      "upper_data", "test_u:object_r:test_overlay_mounter_append_only_file_t:s0"));
+      "upper_data", "test_u:object_r:test_overlayfs_mounter_append_only_file_t:s0"));
 
   ASSERT_NO_FATAL_FAILURE(Mount());
 
@@ -227,7 +227,7 @@ TEST_F(OverlayFsTest, CopyUpDeniedForAppendIfMounterLacksWrite) {
 // running in permissive mode and accessing a file that neither caller nor mounter can access.
 TEST_F(OverlayFsTest, AuditChecksFileOpenAndWrite) {
   ASSERT_NO_FATAL_FAILURE(
-      CreateLabeledLowerFile("upper_data", "test_u:object_r:test_overlay_no_access_file_t:s0"));
+      CreateLabeledLowerFile("upper_data", "test_u:object_r:test_overlayfs_no_access_file_t:s0"));
 
   ASSERT_NO_FATAL_FAILURE(Mount());
 
@@ -244,7 +244,7 @@ TEST_F(OverlayFsTest, AuditChecksFileOpenAndWrite) {
 // can access.
 TEST_F(OverlayFsTest, AuditChecksFileOpenAndRead) {
   ASSERT_NO_FATAL_FAILURE(
-      CreateLabeledLowerFile("upper_data", "test_u:object_r:test_overlay_no_access_file_t:s0"));
+      CreateLabeledLowerFile("upper_data", "test_u:object_r:test_overlayfs_no_access_file_t:s0"));
 
   ASSERT_NO_FATAL_FAILURE(Mount());
 
@@ -299,7 +299,8 @@ TEST_F(OverlayFsTest, MknodSucceedsWithPermissions) {
 // create a whiteout node when the caller removes a file that exists in the lower layer.
 TEST_F(OverlayFsTest, UnlinkLowerDoesNotRequireMounterMknodCapability) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_NO_FATAL_FAILURE(CreateLabeledLowerFile("data", "test_u:object_r:test_overlay_file_t:s0"));
+  ASSERT_NO_FATAL_FAILURE(
+      CreateLabeledLowerFile("data", "test_u:object_r:test_overlayfs_file_t:s0"));
 
   ASSERT_NO_FATAL_FAILURE(MountWith("test_u:test_r:test_overlayfs_mounter_no_mknod_t:s0"));
 
@@ -314,7 +315,7 @@ TEST_F(OverlayFsTest, SecurityLabelAccessDeniedIfMounterGetattrDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_NO_FATAL_FAILURE(CreateLabeledLowerFile(
-      "lower_data", "test_u:object_r:test_overlay_mounter_no_getattr_file_t:s0"));
+      "lower_data", "test_u:object_r:test_overlayfs_mounter_no_getattr_file_t:s0"));
 
   ASSERT_NO_FATAL_FAILURE(Mount());
 
@@ -335,7 +336,7 @@ TEST_F(OverlayFsTest, FileIsInaccessibleIfMounterGetattrDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   ASSERT_NO_FATAL_FAILURE(CreateLabeledLowerFile(
-      "lower_data", "test_u:object_r:test_overlay_mounter_no_getattr_file_t:s0"));
+      "lower_data", "test_u:object_r:test_overlayfs_mounter_no_getattr_file_t:s0"));
 
   ASSERT_NO_FATAL_FAILURE(Mount());
 
@@ -352,7 +353,7 @@ TEST_F(OverlayFsTest, UpperSetattrChecksRespectForce) {
   ASSERT_TRUE(files::WriteFile(upper_ + "/file", "upper_data"));
   ASSERT_THAT(chmod((upper_ + "/file").c_str(), S_ISUID | S_ISGID | 0777), SyscallSucceeds());
   ASSERT_THAT(
-      SetLabel(upper_ + "/file", "test_u:object_r:test_overlay_mounter_no_setattr_file_t:s0"),
+      SetLabel(upper_ + "/file", "test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0"),
       SyscallResultIsOk());
 
   auto enforce = ScopedEnforcement::SetEnforcing();
@@ -395,7 +396,7 @@ TEST_F(OverlayFsTest, AppendClearsPrivilegesWithoutSetattrOrSetfcap) {
   ASSERT_THAT(test_helper::SetFileCapabilitiesV2(upper_ + "/file", 1ULL << CAP_NET_RAW),
               SyscallSucceeds());
   ASSERT_THAT(
-      SetLabel(upper_ + "/file", "test_u:object_r:test_overlay_mounter_append_only_file_t:s0"),
+      SetLabel(upper_ + "/file", "test_u:object_r:test_overlayfs_mounter_append_only_file_t:s0"),
       SyscallResultIsOk());
 
   test_helper::UnsetCapability(CAP_FSETID);
@@ -429,7 +430,7 @@ TEST_F(OverlayFsTest, CopyUpAndModifyClearsPrivilegesWithoutSetfcap) {
   ASSERT_THAT(chmod((lower_ + "/file").c_str(), S_ISUID | S_ISGID | 0777), SyscallSucceeds());
   ASSERT_THAT(test_helper::SetFileCapabilitiesV2(lower_ + "/file", 1ULL << CAP_NET_RAW),
               SyscallSucceeds());
-  ASSERT_THAT(SetLabel(lower_ + "/file", "test_u:object_r:test_overlay_file_t:s0"),
+  ASSERT_THAT(SetLabel(lower_ + "/file", "test_u:object_r:test_overlayfs_file_t:s0"),
               SyscallResultIsOk());
 
   test_helper::UnsetCapability(CAP_FSETID);
@@ -462,7 +463,7 @@ TEST_F(OverlayFsTest, KillprivDeniedIfMounterLacksSetfcap) {
   ASSERT_THAT(chmod((upper_ + "/file").c_str(), 0755), SyscallSucceeds());
   ASSERT_THAT(test_helper::SetFileCapabilitiesV2(upper_ + "/file", 1ULL << CAP_NET_RAW),
               SyscallSucceeds());
-  ASSERT_THAT(SetLabel(upper_ + "/file", "test_u:object_r:test_overlay_file_t:s0"),
+  ASSERT_THAT(SetLabel(upper_ + "/file", "test_u:object_r:test_overlayfs_file_t:s0"),
               SyscallResultIsOk());
 
   auto enforce = ScopedEnforcement::SetEnforcing();
@@ -487,7 +488,7 @@ TEST_F(OverlayFsTest, KillprivDeniedIfMounterLacksSetattr) {
   ASSERT_THAT(test_helper::SetFileCapabilitiesV2(upper_ + "/file", 1ULL << CAP_NET_RAW),
               SyscallSucceeds());
   ASSERT_THAT(
-      SetLabel(upper_ + "/file", "test_u:object_r:test_overlay_mounter_no_setattr_file_t:s0"),
+      SetLabel(upper_ + "/file", "test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0"),
       SyscallResultIsOk());
 
   auto enforce = ScopedEnforcement::SetEnforcing();
@@ -513,7 +514,7 @@ TEST_F(OverlayFsTest, FtruncateDeniedIfMounterLacksWrite) {
   ASSERT_TRUE(files::WriteFile(upper_ + "/file", "upper_data"));
   ASSERT_THAT(chmod((upper_ + "/file").c_str(), S_ISUID | S_ISGID | 0777), SyscallSucceeds());
   ASSERT_THAT(
-      SetLabel(upper_ + "/file", "test_u:object_r:test_overlay_mounter_append_only_file_t:s0"),
+      SetLabel(upper_ + "/file", "test_u:object_r:test_overlayfs_mounter_append_only_file_t:s0"),
       SyscallResultIsOk());
 
   test_helper::UnsetCapability(CAP_FSETID);

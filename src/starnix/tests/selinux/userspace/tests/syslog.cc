@@ -19,10 +19,10 @@ extern std::string GetTestPolicyName() { return "syslog_policy"; }
 namespace {
 
 constexpr char kDevKmsgPath[] = "/dev/kmsg";
-constexpr char kHasSyslogModLabel[] = "test_u:test_r:syslog_test_has_syslog_mod_t:s0";
-constexpr char kHasSyslogReadLabel[] = "test_u:test_r:syslog_test_has_syslog_read_t:s0";
-constexpr char kHasSyslogConsoleLabel[] = "test_u:test_r:syslog_test_has_syslog_console_t:s0";
-constexpr char kNoSyslogPermLabel[] = "test_u:test_r:syslog_test_no_syslog_perm_t:s0";
+constexpr char kHasSyslogModLabel[] = "test_u:test_r:test_syslog_has_syslog_mod_t:s0";
+constexpr char kHasSyslogReadLabel[] = "test_u:test_r:test_syslog_has_syslog_read_t:s0";
+constexpr char kHasSyslogConsoleLabel[] = "test_u:test_r:test_syslog_has_syslog_console_t:s0";
+constexpr char kNoSyslogPermLabel[] = "test_u:test_r:test_syslog_no_syslog_perm_t:s0";
 
 // See "The symbolic names are defined in the kernel source, but are
 // not exported to user space; you will either need to use the numbers,

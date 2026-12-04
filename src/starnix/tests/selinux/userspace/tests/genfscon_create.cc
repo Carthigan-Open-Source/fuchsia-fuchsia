@@ -59,7 +59,7 @@ class GenfsconCreateTest : public ::testing::Test {
     });
 
     auto enforce = ScopedEnforcement::SetEnforcing();
-    EXPECT_TRUE(RunSubprocessAs("test_u:test_r:genfscon_create_t:s0", std::forward<F>(body)));
+    EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_genfscon_create_t:s0", std::forward<F>(body)));
   }
 };
 
@@ -76,7 +76,7 @@ TEST_F(GenfsconCreateTest, Create) {
 TEST_F(GenfsconCreateTest, FsCreateCon) {
   RunWithFuseMemfs([] {
     auto fscreate = ScopedTaskAttrResetter::SetTaskAttr(
-        "fscreate", "test_u:object_r:genfscon_fscreate_file_t:s0");
+        "fscreate", "test_u:object_r:test_genfscon_create_fscreate_file_t:s0");
     fbl::unique_fd fd(open("/fuse/test", O_WRONLY | O_CREAT, 0755));
     ASSERT_THAT(fd.get(), SyscallSucceeds());
     EXPECT_THAT(GetLabel(fd.get()), SyscallResultIsOk("system_u:object_r:fuse_t:s0"));

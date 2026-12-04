@@ -33,27 +33,27 @@ TEST_F(MemFdClassTest, MemFdPrePolicyLoadGetsTmpFsSid) {
 
 TEST_F(MemFdClassTest, MemFdTransition) {
   auto enforcing = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_memfd_transition_t:s0", []() {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_memfd_class_transition_t:s0", []() {
     fbl::unique_fd fd(test_helper::MemFdCreate("test", 0));
     ASSERT_THAT(fd.get(), SyscallSucceeds());
     EXPECT_THAT(GetLabel(fd.get()),
-                SyscallResultIsOk("test_u:object_r:test_memfd_transitioned_t:s0"));
+                SyscallResultIsOk("test_u:object_r:test_memfd_class_transitioned_t:s0"));
   }));
 }
 
 TEST_F(MemFdClassTest, MemFdNoTransition) {
   auto enforcing = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_memfd_no_transition_t:s0", []() {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_memfd_class_no_transition_t:s0", []() {
     fbl::unique_fd fd(test_helper::MemFdCreate("test", 0));
     ASSERT_THAT(fd.get(), SyscallSucceeds());
     EXPECT_THAT(GetLabel(fd.get()),
-                SyscallResultIsOk("test_u:object_r:test_memfd_no_transition_t:s0"));
+                SyscallResultIsOk("test_u:object_r:test_memfd_class_no_transition_t:s0"));
   }));
 }
 
 TEST_F(MemFdClassTest, MemFdNoPermissions) {
   auto enforcing = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_memfd_no_create_permission_t:s0", []() {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_memfd_class_no_create_permission_t:s0", []() {
     fbl::unique_fd fd(test_helper::MemFdCreate("test", 0));
     EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
   }));
@@ -61,7 +61,7 @@ TEST_F(MemFdClassTest, MemFdNoPermissions) {
 
 TEST_F(MemFdClassTest, MemFdReadWriteDeniedWithoutSelfPermissions) {
   auto enforcing = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_memfd_no_transition_t:s0", []() {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_memfd_class_no_transition_t:s0", []() {
     fbl::unique_fd fd(test_helper::MemFdCreate("test", 0));
     ASSERT_THAT(fd.get(), SyscallSucceeds());
 

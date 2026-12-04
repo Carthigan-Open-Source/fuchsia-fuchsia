@@ -21,7 +21,7 @@ extern std::string GetTestPolicyName() { return "open_perms_policy"; }
 
 namespace {
 constexpr char kOpenPermsPolicyCap[] = "open_perms";
-constexpr char kFileLabel[] = "test_u:object_r:test_open_file_t:s0";
+constexpr char kFileLabel[] = "test_u:object_r:test_open_perms_file_t:s0";
 constexpr std::string_view kTestPayload = "0123456789abcdef";
 
 void WriteTestPayload(int fd) {
@@ -44,33 +44,35 @@ void CheckOpenPermission(std::string_view domain, int flags,
 // Verify that open for read succeeds for a context with read and open permissions
 // when the open_perms policy capability is enabled.
 TEST(OpenPermsTest, ReadAllowed) {
-  CheckOpenPermission("test_u:test_r:test_open_allow_read_open_t:s0", O_RDONLY, SyscallSucceeds());
+  CheckOpenPermission("test_u:test_r:test_open_perms_allow_read_open_t:s0", O_RDONLY,
+                      SyscallSucceeds());
 }
 
 // Verify that open for write succeeds for a context with write and open permissions
 // when the open_perms policy capability is enabled.
 TEST(OpenPermsTest, WriteAllowed) {
-  CheckOpenPermission("test_u:test_r:test_open_allow_write_open_t:s0", O_WRONLY, SyscallSucceeds());
+  CheckOpenPermission("test_u:test_r:test_open_perms_allow_write_open_t:s0", O_WRONLY,
+                      SyscallSucceeds());
 }
 
 // Verify that open for read fails for a context with read permission, but without open
 // permission, when the open_perms policy capability is enabled.
 TEST(OpenPermsTest, ReadDenied) {
-  CheckOpenPermission("test_u:test_r:test_open_allow_read_deny_open_t:s0", O_RDONLY,
+  CheckOpenPermission("test_u:test_r:test_open_perms_allow_read_deny_open_t:s0", O_RDONLY,
                       SyscallFailsWithErrno(EACCES));
 }
 
 // Verify that open for write fails for a context with write permission, but without open
 // permission, when the open_perms policy capability is enabled.
 TEST(OpenPermsTest, WriteDenied) {
-  CheckOpenPermission("test_u:test_r:test_open_allow_write_deny_open_t:s0", O_WRONLY,
+  CheckOpenPermission("test_u:test_r:test_open_perms_allow_write_deny_open_t:s0", O_WRONLY,
                       SyscallFailsWithErrno(EACCES));
 }
 
 // Verify that open for read and write fails for a context with neither read nor write permission,
 // and that both permissions are reported as denied.
 TEST(OpenPermsTest, ReadWriteDenied) {
-  CheckOpenPermission("test_u:test_r:test_open_deny_read_write_t:s0", O_RDWR,
+  CheckOpenPermission("test_u:test_r:test_open_perms_deny_read_write_t:s0", O_RDWR,
                       SyscallFailsWithErrno(EACCES));
 }
 
@@ -87,7 +89,7 @@ TEST(OpenPermsTest, OpenTruncDenied) {
   test_helper::UnsetCapability(CAP_FSETID);
   auto restore_cap = fit::defer([]() { test_helper::SetCapabilityEffective(CAP_FSETID); });
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_open_allow_write_deny_open_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_open_perms_allow_write_deny_open_t:s0", [&]() {
     EXPECT_THAT(open(test_file.name().c_str(), O_WRONLY | O_TRUNC), SyscallFailsWithErrno(EACCES));
   }));
 
@@ -112,7 +114,7 @@ TEST(OpenPermsTest, TruncateDenied) {
   test_helper::UnsetCapability(CAP_FSETID);
   auto restore_cap = fit::defer([]() { test_helper::SetCapabilityEffective(CAP_FSETID); });
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_open_allow_write_deny_open_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_open_perms_allow_write_deny_open_t:s0", [&]() {
     EXPECT_THAT(truncate(test_file.name().c_str(), 0), SyscallFailsWithErrno(EACCES));
   }));
 
@@ -132,7 +134,7 @@ TEST(OpenPermsTest, FtruncateAllowedWithoutOpen) {
   ASSERT_TRUE(test_file.is_valid());
   ASSERT_NO_FATAL_FAILURE(WriteTestPayload(test_file.fd()));
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_open_allow_write_deny_open_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_open_perms_allow_write_deny_open_t:s0", [&]() {
     EXPECT_THAT(ftruncate(test_file.fd(), 0), SyscallSucceeds());
   }));
 

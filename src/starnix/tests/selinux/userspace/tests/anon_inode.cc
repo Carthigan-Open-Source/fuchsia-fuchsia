@@ -41,7 +41,7 @@ TEST(AnonInodeTest, PrivateFdIsUnchecked) {
 
   // Create an eventfd within a test domain, then validate whether the FD is usable from a set
   // of test domains with differing levels of access.
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:anon_inode_test_t:s0", [] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_anon_inode_t:s0", [] {
     fbl::unique_fd fd(eventfd(0, 0));
     ASSERT_TRUE(fd.is_valid());
     auto fd_label = GetLabel(fd.get());
@@ -51,15 +51,15 @@ TEST(AnonInodeTest, PrivateFdIsUnchecked) {
 
     uint64_t event_buf = 1;
 
-    ASSERT_TRUE(RunSubprocessAs("test_u:test_r:anon_inode_use_fd_and_perms_t:s0", [&] {
+    ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_anon_inode_use_fd_and_perms_t:s0", [&] {
       EXPECT_THAT(write(fd.get(), &event_buf, sizeof(event_buf)), SyscallSucceeds())
           << "Domain granted FD-use and permissions should have access";
     }));
-    ASSERT_TRUE(RunSubprocessAs("test_u:test_r:anon_inode_use_fd_no_perms_t:s0", [&] {
+    ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_anon_inode_use_fd_no_perms_t:s0", [&] {
       EXPECT_THAT(write(fd.get(), &event_buf, sizeof(event_buf)), SyscallSucceeds())
           << "Domain granted FD-use but no file node permissions should have access";
     }));
-    ASSERT_TRUE(RunSubprocessAs("test_u:test_r:anon_inode_no_use_fd_t:s0", [&] {
+    ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_anon_inode_no_use_fd_t:s0", [&] {
       EXPECT_THAT(write(fd.get(), &event_buf, sizeof(event_buf)), SyscallFailsWithErrno(EACCES))
           << "Domain not granted FD-use should not have access";
     }));
@@ -69,7 +69,7 @@ TEST(AnonInodeTest, PrivateFdIsUnchecked) {
 TEST(AnonInodeTest, TmpFileHasLabel) {
   auto enforce = ScopedEnforcement::SetEnforcing();
 
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:anon_inode_test_t:s0", [] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_anon_inode_t:s0", [] {
     constexpr char kTmpPath[] = "/tmp";
 
     fbl::unique_fd fd(open(kTmpPath, O_RDWR | O_TMPFILE, 0o600));
@@ -82,19 +82,19 @@ TEST(AnonInodeTest, TmpFileHasLabel) {
 TEST(AnonInodeTest, UserfaultFdHasLabel) {
   auto enforce = ScopedEnforcement::SetEnforcing();
 
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:anon_inode_test_t:s0", [] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_anon_inode_t:s0", [] {
     fbl::unique_fd fd(static_cast<int>(syscall(SYS_userfaultfd, O_CLOEXEC)));
     ASSERT_TRUE(fd.is_valid());
 
     EXPECT_THAT(GetLabel(fd.get()),
-                SyscallResultIsOk("test_u:object_r:anon_inode_test_userfaultfd_t:s0"));
+                SyscallResultIsOk("test_u:object_r:test_anon_inode_userfaultfd_t:s0"));
   }));
 }
 
 TEST(AnonInodeTest, UserfaultFdRequiresCreate) {
   auto enforce = ScopedEnforcement::SetEnforcing();
 
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:anon_inode_test_no_create_t:s0", [] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_anon_inode_no_create_t:s0", [] {
     EXPECT_THAT(syscall(SYS_userfaultfd, O_CLOEXEC), SyscallFailsWithErrno(EACCES));
   }));
 }

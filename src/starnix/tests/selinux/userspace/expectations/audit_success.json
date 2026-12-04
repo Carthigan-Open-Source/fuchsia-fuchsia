@@ -3,13 +3,13 @@
         {
             "name": "AnonInodeTest.PrivateFdIsUnchecked",
             "audit_expectations": [
-                "avc:  denied  { use } for path=\"anon_inode:[eventfd]\" dev=\"anon_inodefs\" ino=111 scontext=test_u:test_r:anon_inode_no_use_fd_t:s0 tcontext=test_u:test_r:anon_inode_test_t:s0 tclass=fd permissive=0"
+                "avc:  denied  { use } for path=\"anon_inode:[eventfd]\" dev=\"anon_inodefs\" ino=111 scontext=test_u:test_r:test_anon_inode_no_use_fd_t:s0 tcontext=test_u:test_r:test_anon_inode_t:s0 tclass=fd permissive=0"
             ]
         },
         {
             "name": "AnonInodeTest.UserfaultFdRequiresCreate",
             "audit_expectations": [
-                "avc:  denied  { create } for anonclass=[userfaultfd] scontext=test_u:test_r:anon_inode_test_no_create_t:s0 tcontext=test_u:object_r:anon_inode_test_no_create_t:s0 tclass=anon_inode permissive=0"
+                "avc:  denied  { create } for anonclass=[userfaultfd] scontext=test_u:test_r:test_anon_inode_no_create_t:s0 tcontext=test_u:object_r:test_anon_inode_no_create_t:s0 tclass=anon_inode permissive=0"
             ]
         },
         {
@@ -500,37 +500,37 @@
         {
             "name": "ExecModTest.ForkPreservesCowModifiedInChild",
             "audit_expectations": [
-                "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:mprotect_execmod_no_test_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
+                "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:test_mprotect_execmod_no_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "ExecModTest.ForkPreservesCowModifiedInParent",
             "audit_expectations": [
-                "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:mprotect_execmod_no_test_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
+                "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:test_mprotect_execmod_no_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "ExecModTest.MovePreservesCowModified",
             "audit_expectations": [
-                "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:mprotect_execmod_no_test_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
+                "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:test_mprotect_execmod_no_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "ExecModTest.MovePreservesCowModifiedAcrossFork",
             "audit_expectations": [
-                "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:mprotect_execmod_no_test_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
+                "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:test_mprotect_execmod_no_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "ExecModTest.ShrinkAndRegrowPreservesCowModified",
             "audit_expectations": [
-                "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:mprotect_execmod_no_test_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
+                "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:test_mprotect_execmod_no_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "ExecModTest.ShrinkAndRegrowPreservesCowModifiedAcrossFork",
             "audit_expectations": [
-                "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:mprotect_execmod_no_test_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
+                "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:test_mprotect_execmod_no_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
             ]
         },
         {
@@ -1158,75 +1158,75 @@
         {
             "name": "MProtectExecmod/MProtectExecmod.ExecMod/ExecmodNo_PrivateMapping_Modification_MprotectFailure",
             "audit_expectations": [
-                "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:mprotect_execmod_no_test_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
+                "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:test_mprotect_execmod_no_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "MProtectExecstack/MProtectExecstack.MakeInitialStackExecFromOtherThread/1",
             "audit_expectations": [
-                "avc:  denied  { execstack } for scontext=test_u:test_r:mprotect_execmem_test_t:s0 tcontext=test_u:test_r:mprotect_execmem_test_t:s0 tclass=process permissive=0"
+                "avc:  denied  { execstack } for scontext=test_u:test_r:test_mprotect_execmem_t:s0 tcontext=test_u:test_r:test_mprotect_execmem_t:s0 tclass=process permissive=0"
             ]
         },
         {
             "name": "MProtectTest.ExecHeapDenied",
             "audit_expectations": [
-                "avc:  denied  { execheap } for scontext=test_u:test_r:mprotect_execmem_test_t:s0 tcontext=test_u:test_r:mprotect_execmem_test_t:s0 tclass=process permissive=0"
+                "avc:  denied  { execheap } for scontext=test_u:test_r:test_mprotect_execmem_t:s0 tcontext=test_u:test_r:test_mprotect_execmem_t:s0 tclass=process permissive=0"
             ]
         },
         {
             "name": "MProtectTest.ExecStackInSignal",
             "audit_expectations": [
-                "avc:  denied  { execstack } for scontext=test_u:test_r:mprotect_execmem_test_t:s0 tcontext=test_u:test_r:mprotect_execmem_test_t:s0 tclass=process permissive=0"
+                "avc:  denied  { execstack } for scontext=test_u:test_r:test_mprotect_execmem_t:s0 tcontext=test_u:test_r:test_mprotect_execmem_t:s0 tclass=process permissive=0"
             ]
         },
         {
             "name": "MProtectTest.ExecmodWithConcurrentWrites",
             "audit_expectations": [
-                "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:mprotect_execmod_no_test_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
+                "avc:  denied  { execmod } for path=\"/tmp/testdirgMiphP/test_file\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:test_mprotect_execmod_no_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "MProtectTest/VmaRename.ExecHeapDenied/ClearName",
             "audit_expectations": [
-                "avc:  denied  { execheap } for scontext=test_u:test_r:mprotect_execmem_test_t:s0 tcontext=test_u:test_r:mprotect_execmem_test_t:s0 tclass=process permissive=0"
+                "avc:  denied  { execheap } for scontext=test_u:test_r:test_mprotect_execmem_t:s0 tcontext=test_u:test_r:test_mprotect_execmem_t:s0 tclass=process permissive=0"
             ]
         },
         {
             "name": "MProtectTest/VmaRename.ExecHeapDenied/SetName",
             "audit_expectations": [
-                "avc:  denied  { execheap } for scontext=test_u:test_r:mprotect_execmem_test_t:s0 tcontext=test_u:test_r:mprotect_execmem_test_t:s0 tclass=process permissive=0"
+                "avc:  denied  { execheap } for scontext=test_u:test_r:test_mprotect_execmem_t:s0 tcontext=test_u:test_r:test_mprotect_execmem_t:s0 tclass=process permissive=0"
             ]
         },
         {
             "name": "MProtectTest/VmaRename.ExecStackDenied/ClearName",
             "audit_expectations": [
-                "avc:  denied  { execstack } for scontext=test_u:test_r:mprotect_execmem_test_t:s0 tcontext=test_u:test_r:mprotect_execmem_test_t:s0 tclass=process permissive=0"
+                "avc:  denied  { execstack } for scontext=test_u:test_r:test_mprotect_execmem_t:s0 tcontext=test_u:test_r:test_mprotect_execmem_t:s0 tclass=process permissive=0"
             ]
         },
         {
             "name": "MProtectTest/VmaRename.ExecStackDenied/SetName",
             "audit_expectations": [
-                "avc:  denied  { execstack } for scontext=test_u:test_r:mprotect_execmem_test_t:s0 tcontext=test_u:test_r:mprotect_execmem_test_t:s0 tclass=process permissive=0"
+                "avc:  denied  { execstack } for scontext=test_u:test_r:test_mprotect_execmem_t:s0 tcontext=test_u:test_r:test_mprotect_execmem_t:s0 tclass=process permissive=0"
             ]
         },
         {
             "name": "MemFdClassTest.MemFdNoPermissions",
             "audit_expectations": [
-                "avc:  denied  { create } for anonclass=[memfd] scontext=test_u:test_r:test_memfd_no_create_permission_t:s0 tcontext=test_u:object_r:test_memfd_no_create_permission_t:s0 tclass=memfd_file permissive=0"
+                "avc:  denied  { create } for anonclass=[memfd] scontext=test_u:test_r:test_memfd_class_no_create_permission_t:s0 tcontext=test_u:object_r:test_memfd_class_no_create_permission_t:s0 tclass=memfd_file permissive=0"
             ]
         },
         {
             "name": "MemFdClassTest.MemFdReadWriteDeniedWithoutSelfPermissions",
             "audit_expectations": [
-                "avc:  denied  { write } for path=2F6D656D66643A74657374202864656C6574656429 dev=\"tmpfs\" ino=6 scontext=test_u:test_r:test_memfd_no_transition_t:s0 tcontext=test_u:object_r:test_memfd_no_transition_t:s0 tclass=memfd_file permissive=0",
-                "avc:  denied  { read } for path=2F6D656D66643A74657374202864656C6574656429 dev=\"tmpfs\" ino=6 scontext=test_u:test_r:test_memfd_no_transition_t:s0 tcontext=test_u:object_r:test_memfd_no_transition_t:s0 tclass=memfd_file permissive=0"
+                "avc:  denied  { write } for path=2F6D656D66643A74657374202864656C6574656429 dev=\"tmpfs\" ino=6 scontext=test_u:test_r:test_memfd_class_no_transition_t:s0 tcontext=test_u:object_r:test_memfd_class_no_transition_t:s0 tclass=memfd_file permissive=0",
+                "avc:  denied  { read } for path=2F6D656D66643A74657374202864656C6574656429 dev=\"tmpfs\" ino=6 scontext=test_u:test_r:test_memfd_class_no_transition_t:s0 tcontext=test_u:object_r:test_memfd_class_no_transition_t:s0 tclass=memfd_file permissive=0"
             ]
         },
         {
             "name": "MemFdTest.MemFdReadWriteDeniedWithoutPermissions",
             "audit_expectations": [
-                "avc:  denied  { write } for path=2F6D656D66643A74657374202864656C6574656429 dev=\"tmpfs\" ino=5 scontext=test_u:test_r:test_memfd_no_transition_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0",
-                "avc:  denied  { read } for path=2F6D656D66643A74657374202864656C6574656429 dev=\"tmpfs\" ino=5 scontext=test_u:test_r:test_memfd_no_transition_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
+                "avc:  denied  { write } for path=2F6D656D66643A74657374202864656C6574656429 dev=\"tmpfs\" ino=5 scontext=test_u:test_r:test_memfd_transition_no_transition_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0",
+                "avc:  denied  { read } for path=2F6D656D66643A74657374202864656C6574656429 dev=\"tmpfs\" ino=5 scontext=test_u:test_r:test_memfd_transition_no_transition_t:s0 tcontext=test_u:object_r:tmpfs_t:s0 tclass=file permissive=0"
             ]
         },
         {
@@ -1466,7 +1466,7 @@
         {
             "name": "OpenPermsTest.OpenTruncDenied",
             "audit_expectations": [
-                "avc:  denied  { open } for path=\"/tmp/proc_test_file_D2qBbl\" dev=\"tmpfs\" ino=8 scontext=test_u:test_r:test_open_allow_write_deny_open_t:s0 tcontext=test_u:object_r:test_open_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { open } for path=\"/tmp/proc_test_file_D2qBbl\" dev=\"tmpfs\" ino=8 scontext=test_u:test_r:test_open_perms_allow_write_deny_open_t:s0 tcontext=test_u:object_r:test_open_perms_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
@@ -1476,19 +1476,19 @@
         {
             "name": "OpenPermsTest.ReadDenied",
             "audit_expectations": [
-                "avc:  denied  { open } for path=\"/tmp/proc_test_file_eAl3C4\" dev=\"tmpfs\" ino=4 scontext=test_u:test_r:test_open_allow_read_deny_open_t:s0 tcontext=test_u:object_r:test_open_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { open } for path=\"/tmp/proc_test_file_eAl3C4\" dev=\"tmpfs\" ino=4 scontext=test_u:test_r:test_open_perms_allow_read_deny_open_t:s0 tcontext=test_u:object_r:test_open_perms_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "OpenPermsTest.ReadWriteDenied",
             "audit_expectations": [
-                "avc:  denied  { read write } for name=\"proc_test_file_ndnq0b\" dev=\"tmpfs\" ino=6 scontext=test_u:test_r:test_open_deny_read_write_t:s0 tcontext=test_u:object_r:test_open_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { read write } for name=\"proc_test_file_ndnq0b\" dev=\"tmpfs\" ino=6 scontext=test_u:test_r:test_open_perms_deny_read_write_t:s0 tcontext=test_u:object_r:test_open_perms_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "OpenPermsTest.TruncateDenied",
             "audit_expectations": [
-                "avc:  denied  { open } for name=\"proc_test_file_TAYtpq\" dev=\"tmpfs\" ino=10 scontext=test_u:test_r:test_open_allow_write_deny_open_t:s0 tcontext=test_u:object_r:test_open_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { open } for name=\"proc_test_file_TAYtpq\" dev=\"tmpfs\" ino=10 scontext=test_u:test_r:test_open_perms_allow_write_deny_open_t:s0 tcontext=test_u:object_r:test_open_perms_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
@@ -1498,78 +1498,78 @@
         {
             "name": "OpenPermsTest.WriteDenied",
             "audit_expectations": [
-                "avc:  denied  { open } for path=\"/tmp/proc_test_file_9UJ016\" dev=\"tmpfs\" ino=5 scontext=test_u:test_r:test_open_allow_write_deny_open_t:s0 tcontext=test_u:object_r:test_open_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { open } for path=\"/tmp/proc_test_file_9UJ016\" dev=\"tmpfs\" ino=5 scontext=test_u:test_r:test_open_perms_allow_write_deny_open_t:s0 tcontext=test_u:object_r:test_open_perms_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "OverlayFsTest.AuditChecksFileOpenAndRead",
             "audit_expectations": [
-                "avc:  denied  { read } for name=\"file\" dev=\"overlay\" ino=120 scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:object_r:test_overlay_no_access_file_t:s0 tclass=file permissive=1"
+                "avc:  denied  { read } for name=\"file\" dev=\"overlay\" ino=120 scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:object_r:test_overlayfs_no_access_file_t:s0 tclass=file permissive=1"
             ]
         },
         {
             "name": "OverlayFsTest.AuditChecksFileOpenAndWrite",
             "audit_expectations": [
-                "avc:  denied  { getattr } for name=\"file\" dev=\"tmpfs\" ino=108 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_no_access_file_t:s0 tclass=file permissive=1",
-                "avc:  denied  { read } for name=\"file\" dev=\"tmpfs\" ino=108 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_no_access_file_t:s0 tclass=file permissive=1",
-                "avc:  denied  { write } for name=\"file\" dev=\"overlay\" ino=108 scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:object_r:test_overlay_no_access_file_t:s0 tclass=file permissive=1",
-                "avc:  denied  { write } for path=2F202864656C6574656429 dev=\"tmpfs\" ino=113 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_no_access_file_t:s0 tclass=file permissive=1",
-                "avc:  denied  { setattr } for name=\"#113\" dev=\"tmpfs\" ino=113 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_no_access_file_t:s0 tclass=file permissive=1",
-                "avc:  denied  { link } for name=\"#113\" dev=\"tmpfs\" ino=113 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_no_access_file_t:s0 tclass=file permissive=1"
+                "avc:  denied  { getattr } for name=\"file\" dev=\"tmpfs\" ino=108 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_no_access_file_t:s0 tclass=file permissive=1",
+                "avc:  denied  { read } for name=\"file\" dev=\"tmpfs\" ino=108 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_no_access_file_t:s0 tclass=file permissive=1",
+                "avc:  denied  { write } for name=\"file\" dev=\"overlay\" ino=108 scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:object_r:test_overlayfs_no_access_file_t:s0 tclass=file permissive=1",
+                "avc:  denied  { write } for path=2F202864656C6574656429 dev=\"tmpfs\" ino=113 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_no_access_file_t:s0 tclass=file permissive=1",
+                "avc:  denied  { setattr } for name=\"#113\" dev=\"tmpfs\" ino=113 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_no_access_file_t:s0 tclass=file permissive=1",
+                "avc:  denied  { link } for name=\"#113\" dev=\"tmpfs\" ino=113 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_no_access_file_t:s0 tclass=file permissive=1"
             ]
         },
         {
             "name": "OverlayFsTest.CallerAccessIsCheckedBeforeCopyUp",
             "audit_expectations": [
-                "avc:  denied  { write } for name=\"file\" dev=\"overlay\" ino=39 scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:object_r:test_overlay_read_only_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { write } for name=\"file\" dev=\"overlay\" ino=39 scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:object_r:test_overlayfs_read_only_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "OverlayFsTest.ClearAppendDeniedIfMounterLacksWrite",
             "audit_expectations": [
-                "avc:  denied  { write } for path=2F202864656C6574656429 dev=\"tmpfs\" ino=78 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_mounter_append_only_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { write } for path=2F202864656C6574656429 dev=\"tmpfs\" ino=78 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_append_only_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "OverlayFsTest.CopyUpDeniedForAppendIfMounterLacksWrite",
             "audit_expectations": [
-                "avc:  denied  { write } for path=2F202864656C6574656429 dev=\"tmpfs\" ino=101 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_mounter_append_only_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { write } for path=2F202864656C6574656429 dev=\"tmpfs\" ino=101 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_append_only_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "OverlayFsTest.CopyUpDeniedIfMounterLacksWrite",
             "audit_expectations": [
-                "avc:  denied  { write } for path=2F202864656C6574656429 dev=\"tmpfs\" ino=89 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_mounter_append_only_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { write } for path=2F202864656C6574656429 dev=\"tmpfs\" ino=89 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_append_only_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "OverlayFsTest.CopyUpFailsDeniedWithoutUpperWrite",
             "audit_expectations": [
-                "avc:  denied  { write } for name=\"file\" dev=\"overlay\" ino=39 scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:object_r:test_overlay_read_only_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { write } for name=\"file\" dev=\"overlay\" ino=39 scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:object_r:test_overlayfs_read_only_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "OverlayFsTest.CopyUpOnlyAfterAccessCheck",
             "audit_expectations": [
-                "avc:  denied  { write } for name=\"file\" dev=\"overlay\" ino=39 scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:object_r:test_overlay_read_only_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { write } for name=\"file\" dev=\"overlay\" ino=39 scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:object_r:test_overlayfs_read_only_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "OverlayFsTest.FileIsInaccessibleIfMounterGetattrDenied",
             "audit_expectations": [
-                "avc:  denied  { getattr } for name=\"file\" dev=\"tmpfs\" ino=185 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_mounter_no_getattr_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { getattr } for name=\"file\" dev=\"tmpfs\" ino=185 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_no_getattr_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "OverlayFsTest.FtruncateDeniedIfMounterLacksWrite",
             "audit_expectations": [
-                "avc:  denied  { write } for name=\"file\" dev=\"tmpfs\" ino=252 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_mounter_append_only_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { write } for name=\"file\" dev=\"tmpfs\" ino=252 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_append_only_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "OverlayFsTest.KillprivDeniedIfMounterLacksSetattr",
             "audit_expectations": [
-                "avc:  denied  { setattr } for name=\"file\" dev=\"tmpfs\" ino=230 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_mounter_no_setattr_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { setattr } for name=\"file\" dev=\"tmpfs\" ino=230 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
@@ -1593,26 +1593,26 @@
         {
             "name": "OverlayFsTest.MounterDeniedRead",
             "audit_expectations": [
-                "avc:  denied  { getattr } for name=\"file\" dev=\"tmpfs\" ino=62 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_mounter_no_read_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { getattr } for name=\"file\" dev=\"tmpfs\" ino=62 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_no_read_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "OverlayFsTest.OpenReadDeniedIfMounterCannotRead",
             "audit_expectations": [
-                "avc:  denied  { read } for name=\"file\" dev=\"tmpfs\" ino=50 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_mounter_no_read_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { read } for name=\"file\" dev=\"tmpfs\" ino=50 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_no_read_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "OverlayFsTest.SecurityLabelAccessDeniedIfMounterGetattrDenied",
             "audit_expectations": [
-                "avc:  denied  { getattr } for name=\"file\" dev=\"tmpfs\" ino=174 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_mounter_no_getattr_file_t:s0 tclass=file permissive=0",
-                "avc:  denied  { getattr } for name=\"file\" dev=\"tmpfs\" ino=174 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_mounter_no_getattr_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { getattr } for name=\"file\" dev=\"tmpfs\" ino=174 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_no_getattr_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { getattr } for name=\"file\" dev=\"tmpfs\" ino=174 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_no_getattr_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "OverlayFsTest.UpperSetattrChecksRespectForce",
             "audit_expectations": [
-                "avc:  denied  { setattr } for name=\"file\" dev=\"tmpfs\" ino=196 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlay_mounter_no_setattr_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { setattr } for name=\"file\" dev=\"tmpfs\" ino=196 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
@@ -2615,87 +2615,87 @@
         {
             "name": "SyslogTest.DevKmsgReadDenied",
             "audit_expectations": [
-                "avc:  denied  { syslog_read } for scontext=test_u:test_r:syslog_test_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
+                "avc:  denied  { syslog_read } for scontext=test_u:test_r:test_syslog_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
             ]
         },
         {
             "name": "SyslogTest.ProcKmsgDenied",
             "audit_expectations": [
-                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:syslog_test_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
+                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:test_syslog_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
             ]
         },
         {
             "name": "SyslogTest.ProcKmsgReadDeniedIfDroppedPermission",
             "audit_expectations": [
-                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:syslog_test_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0",
-                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:syslog_test_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0",
-                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:syslog_test_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
+                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:test_syslog_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0",
+                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:test_syslog_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0",
+                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:test_syslog_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
             ]
         },
         {
             "name": "SyslogTest.SyslogActionClearDenied",
             "audit_expectations": [
-                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:syslog_test_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
+                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:test_syslog_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
             ]
         },
         {
             "name": "SyslogTest.SyslogActionCloseDenied",
             "audit_expectations": [
-                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:syslog_test_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
+                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:test_syslog_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
             ]
         },
         {
             "name": "SyslogTest.SyslogActionConsoleLevelDenied",
             "audit_expectations": [
-                "avc:  denied  { syslog_console } for scontext=test_u:test_r:syslog_test_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
+                "avc:  denied  { syslog_console } for scontext=test_u:test_r:test_syslog_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
             ]
         },
         {
             "name": "SyslogTest.SyslogActionConsoleOffDenied",
             "audit_expectations": [
-                "avc:  denied  { syslog_console } for scontext=test_u:test_r:syslog_test_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
+                "avc:  denied  { syslog_console } for scontext=test_u:test_r:test_syslog_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
             ]
         },
         {
             "name": "SyslogTest.SyslogActionConsoleOnDenied",
             "audit_expectations": [
-                "avc:  denied  { syslog_console } for scontext=test_u:test_r:syslog_test_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
+                "avc:  denied  { syslog_console } for scontext=test_u:test_r:test_syslog_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
             ]
         },
         {
             "name": "SyslogTest.SyslogActionOpenDenied",
             "audit_expectations": [
-                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:syslog_test_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
+                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:test_syslog_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
             ]
         },
         {
             "name": "SyslogTest.SyslogActionReadAllDenied",
             "audit_expectations": [
-                "avc:  denied  { syslog_read } for scontext=test_u:test_r:syslog_test_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
+                "avc:  denied  { syslog_read } for scontext=test_u:test_r:test_syslog_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
             ]
         },
         {
             "name": "SyslogTest.SyslogActionReadClearDenied",
             "audit_expectations": [
-                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:syslog_test_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
+                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:test_syslog_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
             ]
         },
         {
             "name": "SyslogTest.SyslogActionReadDenied",
             "audit_expectations": [
-                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:syslog_test_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
+                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:test_syslog_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
             ]
         },
         {
             "name": "SyslogTest.SyslogActionSizeBufferDenied",
             "audit_expectations": [
-                "avc:  denied  { syslog_read } for scontext=test_u:test_r:syslog_test_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
+                "avc:  denied  { syslog_read } for scontext=test_u:test_r:test_syslog_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
             ]
         },
         {
             "name": "SyslogTest.SyslogActionSizeUnreadDenied",
             "audit_expectations": [
-                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:syslog_test_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
+                "avc:  denied  { syslog_mod } for scontext=test_u:test_r:test_syslog_no_syslog_perm_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=system permissive=0"
             ]
         },
         {
