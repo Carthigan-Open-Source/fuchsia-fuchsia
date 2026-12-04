@@ -12,7 +12,8 @@ use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, set_zx_name};
 use starnix_uapi::errno;
 use starnix_uapi::errors::Errno;
 use std::mem::MaybeUninit;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use zerocopy::FromBytes;
 use zx::Koid;
 
@@ -25,7 +26,18 @@ use zx::Koid;
 #[derive(Debug, RcuDroppable)]
 pub struct VmoAndBasicInfo {
     vmo: Arc<zx::Vmo>,
-    info: OnceLock<(Koid, zx::Rights)>,
+    /// Cached kernel object ID (`ZX_KOID_INVALID == 0` when uninitialized).
+    ///
+    /// `koid` is the publication sentinel for both `koid` and `rights` (both values are invariant
+    /// for a given `vmo`, so concurrent `init_info` calls store identical values):
+    /// - Write sequence (`init_info`): store `rights` (`Ordering::Relaxed`), then store `koid`
+    ///   (`Ordering::Release`) so the non-zero `koid` publishes `rights`.
+    /// - Read sequence (`cached_info`): load `koid` (`Ordering::Acquire`); only if it is
+    ///   `!= ZX_KOID_INVALID`, load `rights` (`Ordering::Relaxed`). The `Release`/`Acquire` pair
+    ///   on `koid` guarantees `rights` is visible before a non-zero `koid` is observed.
+    koid: AtomicU64,
+    /// Cached handle rights, valid once `koid` is observed as non-zero.
+    rights: AtomicU32,
 }
 
 impl PartialEq for VmoAndBasicInfo {
@@ -44,16 +56,34 @@ impl From<zx::Vmo> for VmoAndBasicInfo {
 
 impl From<Arc<zx::Vmo>> for VmoAndBasicInfo {
     fn from(vmo: Arc<zx::Vmo>) -> Self {
-        Self { vmo, info: OnceLock::new() }
+        Self { vmo, koid: AtomicU64::new(zx::sys::ZX_KOID_INVALID), rights: AtomicU32::new(0) }
     }
 }
 
 impl VmoAndBasicInfo {
-    fn get_info(&self) -> &(Koid, zx::Rights) {
-        self.info.get_or_init(|| {
-            let info = self.vmo.basic_info().map_err(impossible_error).unwrap();
-            (info.koid, info.rights)
-        })
+    fn cached_info(&self) -> Option<(Koid, zx::Rights)> {
+        // Read sequence: Acquire load of `koid` first, then Relaxed load of `rights` if valid.
+        let raw_koid = self.koid.load(Ordering::Acquire);
+        if raw_koid != zx::sys::ZX_KOID_INVALID {
+            let raw_rights = self.rights.load(Ordering::Relaxed);
+            Some((Koid::from_raw(raw_koid), zx::Rights::from_bits_retain(raw_rights)))
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    fn init_info(&self) -> (Koid, zx::Rights) {
+        let info = self.vmo.basic_info().map_err(impossible_error).unwrap();
+        debug_assert_ne!(info.koid.raw_koid(), zx::sys::ZX_KOID_INVALID);
+        // Write sequence: store `rights` before publishing with a Release store to `koid`.
+        self.rights.store(info.rights.bits(), Ordering::Relaxed);
+        self.koid.store(info.koid.raw_koid(), Ordering::Release);
+        (info.koid, info.rights)
+    }
+
+    fn get_info(&self) -> (Koid, zx::Rights) {
+        self.cached_info().unwrap_or_else(|| self.init_info())
     }
 
     pub fn get_koid(&self) -> Koid {
@@ -69,16 +99,31 @@ impl VmoAndBasicInfo {
     /// If `rights` are the rights this handle already holds, the existing handle is shared rather
     /// than asking the kernel for a new one. Otherwise a rights-reduced duplicate is created.
     fn share_or_duplicate(&self, rights: zx::Rights) -> Result<Self, zx::Status> {
-        if rights == zx::Rights::SAME_RIGHTS || rights == self.get_rights() {
+        if rights == zx::Rights::SAME_RIGHTS {
             // The cached info describes the kernel object and its rights, both of which are
             // unchanged by sharing, so carry the cache over to avoid re-querying it.
-            return Ok(Self { vmo: Arc::clone(&self.vmo), info: self.info.clone() });
+            let (raw_koid, raw_rights) = match self.cached_info() {
+                Some((koid, cached_rights)) => (koid.raw_koid(), cached_rights.bits()),
+                None => (zx::sys::ZX_KOID_INVALID, 0),
+            };
+            return Ok(Self {
+                vmo: Arc::clone(&self.vmo),
+                koid: AtomicU64::new(raw_koid),
+                rights: AtomicU32::new(raw_rights),
+            });
         }
-        // Changing the rights does not change the koid and we know the target rights.
-        let koid = self.get_koid();
-        let vmo = Arc::new(self.vmo.duplicate_handle(rights)?);
-        let info = OnceLock::from((koid, rights));
-        Ok(Self { vmo, info })
+        let (koid, current_rights) = self.get_info();
+        let vmo = if rights == current_rights {
+            Arc::clone(&self.vmo)
+        } else {
+            // Changing the rights does not change the koid and we know the target rights.
+            Arc::new(self.vmo.duplicate_handle(rights)?)
+        };
+        Ok(Self {
+            vmo,
+            koid: AtomicU64::new(koid.raw_koid()),
+            rights: AtomicU32::new(rights.bits()),
+        })
     }
 
     /// Consumes `self` and returns an owned VMO handle with the same rights.
@@ -100,10 +145,10 @@ impl VmoAndBasicInfo {
 
     fn debug_check_cached_info(&self) {
         #[cfg(debug_assertions)]
-        if let Some((koid, rights)) = self.info.get() {
+        if let Some((koid, rights)) = self.cached_info() {
             if let Ok(info) = self.vmo.basic_info() {
-                debug_assert_eq!(*koid, info.koid, "Cached KOID mismatch");
-                debug_assert_eq!(*rights, info.rights, "Cached rights mismatch");
+                debug_assert_eq!(koid, info.koid, "Cached KOID mismatch");
+                debug_assert_eq!(rights, info.rights, "Cached rights mismatch");
             }
         }
     }
@@ -138,6 +183,12 @@ pub enum MemoryObject {
         utc_clock: UtcClock,
     },
 }
+
+// Keep `MemoryObject` at <= 32 B so `ArcInner<MemoryObject>` (48 B) stays in Scudo's 64 B slot.
+#[cfg(target_pointer_width = "64")]
+static_assertions::assert_eq_size!(VmoAndBasicInfo, [u8; 24]);
+#[cfg(target_pointer_width = "64")]
+static_assertions::assert_eq_size!(MemoryObject, [u8; 32]);
 
 impl std::cmp::Eq for MemoryObject {}
 
@@ -969,5 +1020,74 @@ mod tests {
             Err(zx::Status::NOT_SUPPORTED)
         );
         assert_eq!(ringbuf.create_private_child(), Err(zx::Status::NOT_SUPPORTED));
+    }
+
+    #[::fuchsia::test]
+    fn test_vmo_and_basic_info_atomic_cache_and_share() {
+        let vmo = zx::Vmo::create(4096).expect("create VMO");
+        let expected = vmo.basic_info().expect("basic_info");
+        let info = VmoAndBasicInfo::from(vmo);
+        assert!(info.cached_info().is_none());
+
+        // Sharing with SAME_RIGHTS before initialization preserves lazy state without syscall.
+        let uninit_shared = info.share_or_duplicate(zx::Rights::SAME_RIGHTS).expect("share");
+        assert!(uninit_shared.cached_info().is_none());
+        assert_eq!(info, uninit_shared);
+
+        // Sharing with explicit matching rights from an unpopulated cache populates the cache and
+        // shares the underlying handle.
+        let shared_from_uninit =
+            uninit_shared.share_or_duplicate(expected.rights).expect("share explicit from uninit");
+        assert_eq!(uninit_shared.cached_info(), Some((expected.koid, expected.rights)));
+        assert_eq!(shared_from_uninit.cached_info(), Some((expected.koid, expected.rights)));
+        assert_eq!(uninit_shared, shared_from_uninit);
+        assert!(info.cached_info().is_none());
+
+        // First query populates atomic koid + rights; subsequent share carries cached values.
+        assert_eq!(info.get_koid(), expected.koid);
+        assert_eq!(info.get_rights(), expected.rights);
+        assert_eq!(info.cached_info(), Some((expected.koid, expected.rights)));
+
+        let init_shared = info.share_or_duplicate(expected.rights).expect("share same rights");
+        assert_eq!(init_shared.cached_info(), Some((expected.koid, expected.rights)));
+        assert_eq!(info, init_shared);
+
+        // Rights-reduced duplicate preserves koid and pre-seeds reduced rights.
+        let reduced_rights = expected.rights - zx::Rights::WRITE;
+        let reduced = info.share_or_duplicate(reduced_rights).expect("duplicate reduced");
+        assert_ne!(info, reduced);
+        assert_eq!(reduced.cached_info(), Some((expected.koid, reduced_rights)));
+        assert_eq!(reduced.get_koid(), expected.koid);
+        assert_eq!(reduced.get_rights(), reduced_rights);
+    }
+
+    #[::fuchsia::test]
+    fn test_vmo_and_basic_info_concurrent_init() {
+        const THREADS: usize = 8;
+        for _ in 0..16 {
+            let vmo = zx::Vmo::create(4096).expect("create VMO");
+            let expected = vmo.basic_info().expect("basic_info");
+            let info = VmoAndBasicInfo::from(vmo);
+            let barrier = std::sync::Barrier::new(THREADS);
+
+            std::thread::scope(|s| {
+                for i in 0..THREADS {
+                    let info = &info;
+                    let barrier = &barrier;
+                    s.spawn(move || {
+                        barrier.wait();
+                        if i % 2 == 0 {
+                            assert_eq!(info.get_koid(), expected.koid);
+                            assert_eq!(info.get_rights(), expected.rights);
+                        } else {
+                            assert_eq!(info.get_rights(), expected.rights);
+                            assert_eq!(info.get_koid(), expected.koid);
+                        }
+                    });
+                }
+            });
+
+            assert_eq!(info.cached_info(), Some((expected.koid, expected.rights)));
+        }
     }
 }
