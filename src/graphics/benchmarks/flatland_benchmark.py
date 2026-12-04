@@ -95,7 +95,6 @@ class FlatlandBenchmark(fuchsia_base_test.FuchsiaBaseTest):
             expected_trace_filename,
             patterns=cpu_processor.event_patterns,
             categories=cpu_processor.category_names,
-            without_json_conversion=True,
         )
 
         fuchsiaperf_json_path = Path(
