@@ -2573,7 +2573,7 @@ zx::result<> UsbXhci::Start(fdf::DriverContext context) {
       return zx::error(ZX_ERR_NOT_SUPPORTED);
     }
   }
-  zx::result pci_result = incoming_->Connect<fuchsia_hardware_pci::Service::Device>("pdev");
+  zx::result pci_result = incoming_->Connect<fuchsia_hardware_pci::Service::Device>("pci");
   if (pci_result.is_ok()) {
     pci_ = fdf::Pci(std::move(*pci_result));
   }

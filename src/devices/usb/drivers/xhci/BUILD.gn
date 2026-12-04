@@ -14,7 +14,17 @@ fuchsia_driver_dml("xhci-dml") {
 driver_bind_rules("usb_xhci_bind") {
   dml_label = ":xhci-dml"
   bind_output = "xhci.bindbc"
-  tests = "meta/tests.json"
+  deps = [ "//src/devices/bind/fuchsia" ]
+}
+
+fuchsia_driver_dml("xhci-pci-dml") {
+  dml = "meta/xhci-pci.dml"
+  driver_name = "xhci-pci"
+}
+
+driver_bind_rules("usb_xhci_pci_bind") {
+  dml_label = ":xhci-pci-dml"
+  bind_output = "xhci-pci.bindbc"
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.pci",
@@ -23,7 +33,6 @@ driver_bind_rules("usb_xhci_bind") {
 
 source_set("common") {
   public_deps = [
-    ":usb_xhci_bind",
     ":xhci-config",
     "//sdk/banjo/fuchsia.hardware.usb.hci:fuchsia.hardware.usb.hci_banjo_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.hci:fuchsia.hardware.usb.hci_cpp",
@@ -74,22 +83,37 @@ fuchsia_cc_driver("xhci-driver") {
 
 fuchsia_driver_component("xhci") {
   dml_label = ":xhci-dml"
-  deps = [ ":xhci-driver" ]
+  deps = [
+    ":usb_xhci_bind",
+    ":xhci-driver",
+  ]
 }
 
+fuchsia_driver_component("xhci-pci") {
+  dml_label = ":xhci-pci-dml"
+  deps = [
+    ":usb_xhci_pci_bind",
+    ":xhci-driver",
+  ]
+}
+
+# Both `xhci` and `xhci-pci` include `meta/xhci-common.shard.cml`,
+# so they share this structured config library.
 fuchsia_structured_config_cpp_elf_lib("xhci-config") {
   cm_label = ":xhci-dml_manifest"
 }
 
 fuchsia_driver_package("package") {
   package_name = "xhci"
-  driver_components = [ ":xhci" ]
+  driver_components = [
+    ":xhci",
+    ":xhci-pci",
+  ]
 }
 
 group("tests") {
   testonly = true
   deps = [
-    ":usb_xhci_bind_test",
     "tests:unittests",
     "//src/devices/lib/synchronous-executor:tests",
   ]

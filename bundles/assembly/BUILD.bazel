@@ -784,7 +784,10 @@ assembly_input_bundle(
         {
             "set": "bootfs",
             "package_target": "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/xhci:package",
-            "driver_components": ["meta/xhci.cm"],
+            "driver_components": [
+                "meta/xhci.cm",
+                "meta/xhci-pci.cm",
+            ],
         },
     ],
 )
