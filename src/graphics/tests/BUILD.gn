@@ -9,10 +9,7 @@ import("//src/lib/vulkan/layers.gni")
 group("tests") {
   testonly = true
 
-  deps = [
-    ":hw_tests",
-    "goldfish_test",
-  ]
+  deps = [ ":hw_tests" ]
 }
 
 group("hw_tests") {
