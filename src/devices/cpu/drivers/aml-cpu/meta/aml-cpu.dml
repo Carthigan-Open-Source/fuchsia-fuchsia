@@ -19,12 +19,6 @@
             name: "power-01",
             service: "fuchsia.hardware.power.Service",
             primary: true,
-            bind: {
-                one_of: [
-                    { match_name: true },
-                    { id: 0 },
-                ],
-            },
         },
         {
             name: "sys-pll-div16",
@@ -42,12 +36,6 @@
             name: "power-02",
             service: "fuchsia.hardware.power.Service",
             availability: "optional",
-            bind: {
-                one_of: [
-                    { match_name: true },
-                    { id: 1 },
-                ],
-            },
         },
         {
             name: "sys-pllb-div16",

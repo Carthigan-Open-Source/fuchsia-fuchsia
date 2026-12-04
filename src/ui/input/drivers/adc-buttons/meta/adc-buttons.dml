@@ -71,45 +71,21 @@
             name: "adc-0",
             service: "fuchsia.hardware.adc.Service",
             availability: "optional",
-            bind: {
-                one_of: [
-                    { match_name: true },
-                    { id: 0 },
-                ],
-            },
         },
         {
             name: "adc-1",
             service: "fuchsia.hardware.adc.Service",
             availability: "optional",
-            bind: {
-                one_of: [
-                    { match_name: true },
-                    { id: 1 },
-                ],
-            },
         },
         {
             name: "adc-2",
             service: "fuchsia.hardware.adc.Service",
             availability: "optional",
-            bind: {
-                one_of: [
-                    { match_name: true },
-                    { id: 2 },
-                ],
-            },
         },
         {
             name: "adc-3",
             service: "fuchsia.hardware.adc.Service",
             availability: "optional",
-            bind: {
-                one_of: [
-                    { match_name: true },
-                    { id: 3 },
-                ],
-            },
         },
     ],
     expose: [

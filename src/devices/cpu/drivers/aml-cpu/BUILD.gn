@@ -15,7 +15,6 @@ fuchsia_driver_dml("aml-cpu-dml") {
 driver_bind_rules("aml-cpu-bind") {
   dml_label = ":aml-cpu-dml"
   bind_output = "aml-cpu.bindbc"
-  tests = "meta/bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -98,8 +97,5 @@ fuchsia_unittest_package("aml-cpu-test") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":aml-cpu-bind_test",
-    ":aml-cpu-test",
-  ]
+  deps = [ ":aml-cpu-test" ]
 }

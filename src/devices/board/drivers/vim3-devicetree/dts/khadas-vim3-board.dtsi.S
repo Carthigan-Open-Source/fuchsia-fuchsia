@@ -136,7 +136,7 @@
 	function_button: adc-buttons {
 		compatible = "fuchsia,adc-buttons";
 		io-channels = <&saradc 2>;
-		io-channel-names = "VIM3_ADC_BUTTON";
+		io-channel-names = "adc-2";
 	};
 
 	bt_uart: bt-uart@ffd24000 {

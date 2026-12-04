@@ -9,7 +9,7 @@
 
 	adc-buttons {
 		compatible = "fuchsia,adc-buttons";
-		io-channel-names = "VIM3_ADC_BUTTON";
+		io-channel-names = "adc-2";
 		io-channels = <0x32 0x02>;
 	};
 
@@ -340,6 +340,7 @@
 				clock-names = "sys-pll-div16\0sys-cpu-div16\0sys-cpu-big-clk\0sys-pllb-div16\0sys-cpub-div16\0sys-cpu-little-clk";
 				clocks = <0x05 0x10000 0x05 0x10001 0x05 0x100000 0x05 0x10003 0x05 0x10004 0x05 0x100001>;
 				compatible = "amlogic,cpu";
+				power-domain-names = "power-01\0power-02";
 				power-domains = <0x0e 0x00 0x0e 0x01>;
 				reg = <0x00 0x00 0x00 0x1000>;
 

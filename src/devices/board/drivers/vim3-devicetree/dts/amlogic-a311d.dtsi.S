@@ -180,6 +180,7 @@
 		clocks = <&clock 0x10000 &clock 0x10001 &clock 0x100000>, <&clock 0x10003 &clock 0x10004 &clock 0x100001>;
 		clock-names = "sys-pll-div16", "sys-cpu-div16", "sys-cpu-big-clk", "sys-pllb-div16", "sys-cpub-div16", "sys-cpu-little-clk";
 		power-domains = <&pwrc 0 &pwrc 1>;
+		power-domain-names = "power-01", "power-02";
 
 		performance-domains {
 			a311d-arm-a73-domain {

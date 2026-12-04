@@ -189,7 +189,7 @@ zx::result<> AddWifiNode(fdf::WireSyncClient<fpbus::PlatformBus>& pbus) {
 
     auto sdio_properties = {
         fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.sdio.Service"),
-        fdf::MakeProperty2(bind_fuchsia_sdio::FUNCTION, i),
+        fdf::MakeProperty2(bind_fuchsia::NAME, i == 1 ? "sdio-function-1" : "sdio-function-2"),
     };
 
     wifi_parents.push_back(fuchsia_driver_framework::ParentSpec2{

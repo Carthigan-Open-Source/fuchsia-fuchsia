@@ -23,14 +23,6 @@
             name: "sdio-function-1",
             service: "fuchsia.hardware.sdio.Service",
             primary: true,
-            bind: {
-                one_of: [
-                    { match_name: true },
-                    {
-                        sdio: { function: 1 },
-                    },
-                ],
-            },
         },
         { protocol: "fuchsia.scheduler.RoleManager" },
         { service: "fuchsia.boot.metadata.MacAddressMetadata" },
@@ -42,14 +34,6 @@
         {
             name: "sdio-function-2",
             service: "fuchsia.hardware.sdio.Service",
-            bind: {
-                one_of: [
-                    { match_name: true },
-                    {
-                        sdio: { function: 2 },
-                    },
-                ],
-            },
         },
         {
             name: "pdev",
