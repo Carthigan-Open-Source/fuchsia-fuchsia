@@ -309,18 +309,30 @@ therefore the driver specifies `ZX_BTI_PERM_READ`, and vice versa in the block d
 By default, each address returned through `addrs` is one page long.
 Larger chunks may be requested by setting the `ZX_BTI_COMPRESS` option
 in the `options` argument.
-In that case, the length of each entry returned corresponds to the "minimum contiguity" property.
+In that case, each entry returned covers up to `minimum_contiguity` bytes (with the final entry
+covering any trailing remainder, or the entire pin when `minimum_contiguity` is `UINT64_MAX`).
 While you can't set this property, you can read it with
-[**zx_object_get_info()**](/reference/syscalls/object_get_info.md).
+[**zx_object_get_info()**](/reference/syscalls/object_get_info.md) (`ZX_INFO_BTI`).
 Effectively, the minimum contiguity property is a guarantee that
 [**zx_bti_pin()**](/reference/syscalls/bti_pin.md)
 will always be able to return addresses that are contiguous for at least that many bytes.
 
-For example, if the property had the value 1MB, then a call to
-[**zx_bti_pin()**](/reference/syscalls/bti_pin.md)
-with a requested size of 2MB would return at most two physically-contiguous runs.
-If the requested size was 2.5MB, it would return at most three physically-contiguous runs,
-and so on.
+`minimum_contiguity` is either a power-of-two multiple of `PAGE_SIZE`, or `UINT64_MAX` when an
+enforcing IOMMU maps arbitrary physical scatter-gather pages into a single contiguous
+device-virtual (IOVA) run for any pin that fits in the BTI's address space:
+
+*   When `minimum_contiguity` is a power-of-two multiple of `PAGE_SIZE`, all addresses returned
+    with `ZX_BTI_COMPRESS` are `minimum_contiguity`-aligned. For example, if the property had the
+    value 1MB, then a call to [**zx_bti_pin()**](/reference/syscalls/bti_pin.md) with a requested
+    size of 2MB would return at most two contiguous runs; if the requested size was 2.5MB, it
+    would return at most three contiguous runs, and so on.
+*   When `minimum_contiguity` is `UINT64_MAX`, `ZX_BTI_COMPRESS` returns a single `PAGE_SIZE`-aligned
+    address (not `minimum_contiguity`-aligned) for the entire pin. Because `UINT64_MAX` is a
+    non-power-of-two, non-page-multiple sentinel that overflows naive rounding or arithmetic (such
+    as `fbl::round_up`, `ZX_ROUNDUP`, multiplication, or bitmasks), callers computing `addrs_count`
+    for `ZX_BTI_COMPRESS` should either special-case `UINT64_MAX` (`addrs_count == 1`) or use
+    overflow-safe ceiling division (for example, `1 + (size - 1) / minimum_contiguity` for
+    `size > 0`, or `size.div_ceil(minimum_contiguity)` in Rust).
 
 ### Pinned Memory Token (PMT)
 
