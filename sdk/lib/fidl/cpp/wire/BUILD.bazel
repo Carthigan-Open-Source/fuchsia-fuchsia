@@ -192,6 +192,7 @@ idk_cc_source_library(
         "//src/devices/block/bin/ufsutil:__pkg__",
         "//src/devices/lib/acpi/test:__pkg__",
         "//src/devices/power/drivers/fusb302:__pkg__",
+        "//src/devices/pci/drivers/pci:__pkg__",
         "//src/devices/radar/bin/radarutil:__pkg__",
         "//src/devices/radar/lib/vmo-manager:__pkg__",
         "//src/devices/spi/drivers/spi:__pkg__",
