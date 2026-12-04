@@ -22,6 +22,7 @@ constexpr char kAttachmentInspectPreviousBoot[] = "inspect.previous_boot.json";
 constexpr char kAttachmentKernelBootOptions[] = "build.kernel-boot-options.txt";
 constexpr char kAttachmentLogKernel[] = "log.kernel.txt";
 constexpr char kAttachmentLogKernelPrevious[] = "log.kernel.previous_boot.txt";
+constexpr char kAttachmentLogSerialPrevious[] = "log.serial.previous_boot.txt";
 constexpr char kAttachmentLogSystem[] = "log.system.txt";
 constexpr char kAttachmentLogSystemPrevious[] = "log.system.previous_boot.txt";
 constexpr char kAttachmentMetadata[] = "metadata.json";

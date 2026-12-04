@@ -102,6 +102,7 @@ constexpr char kPreviousLogsDir[] = "/cache/previous_system_logs";
 constexpr char kBootInfoFilename[] = "boot_info.json";
 constexpr char kPreviousLogsFilePath[] = "/tmp/log.system.previous_boot.txt";
 constexpr char kPreviousBootKernelLogPath[] = "/tmp/log.kernel.previous_boot.txt";
+constexpr char kPreviousBootSerialLogPath[] = "/tmp/log.serial.previous_boot.txt";
 constexpr char kPreviousBootInspectPath[] = "/tmp/inspect.previous_boot.json";
 constexpr char kPreviousBootIdPath[] = "/tmp/boot_id.txt";
 constexpr char kCurrentBootIdPath[] = "/data/boot_id.txt";

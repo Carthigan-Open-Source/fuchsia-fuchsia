@@ -128,7 +128,7 @@ int main() {
   RebootLog reboot_log = RebootLog::ParseRebootLog(
       "/boot/log/last-panic.txt", kPreviousGracefulShutdownInfoFile,
       kLegacyPreviousGracefulRebootReasonFile, last_log_timestamp, kPreviousBootKernelLogPath,
-      kFinalShutdownInfoPath, TestAndSetNotAFdr(),
+      kPreviousBootSerialLogPath, kFinalShutdownInfoPath, TestAndSetNotAFdr(),
       feedback_config->supports_user_initiated_poweroffs, component.IsFirstInstance(),
       redactor.get());
 

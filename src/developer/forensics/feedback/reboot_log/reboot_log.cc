@@ -32,8 +32,15 @@ namespace {
 // https://osscs.corp.google.com/fuchsia/fuchsia/+/main:zircon/kernel/lib/crashlog/src/crashlog.rs
 constexpr std::string_view kCriticalProcessPrefix =
     "ROOT JOB TERMINATED BY CRITICAL PROCESS DEATH: ";
+// LINT.IfChange
 constexpr std::string_view kBeginDlog = "--- BEGIN DLOG DUMP ---";
 constexpr std::string_view kEndDlog = "--- END DLOG DUMP ---";
+// LINT.ThenChange(//zircon/kernel/lib/crashlog/src/crashlog.rs)
+
+// LINT.IfChange
+constexpr std::string_view kBeginSerialLog = "--- BEGIN SERIAL LOG DUMP ---";
+constexpr std::string_view kEndSerialLog = "--- END SERIAL LOG DUMP ---";
+// LINT.ThenChange(//zircon/kernel/platform/mapped_crashlog.rs)
 
 std::optional<zx::duration> ExtractTime(const std::string_view line) {
   int64_t val;
@@ -201,41 +208,107 @@ void ExtractZirconRebootInfo(const std::string& path, HwShutdownReason* out_hw_r
   }
 }
 
-// Removes the DLOG from |zircon_reboot_log|, if present, replacing it with a note pointing to the
-// snapshot file where the DLOG dump can be found. Returns the removed DLOG, if present.
-std::optional<std::string> ExtractDlog(std::optional<std::string>* zircon_reboot_log) {
+bool IsStandaloneLine(const std::string_view text, const size_t pos, const size_t len) {
+  const bool at_line_start = (pos == 0 || text[pos - 1] == '\n');
+  const size_t end = pos + len;
+  const bool at_line_end = (end == text.size() || text[end] == '\n');
+  return at_line_start && at_line_end;
+}
+
+size_t FindMarkerLine(const std::string_view text, const std::string_view marker) {
+  for (size_t pos = text.find(marker); pos != std::string_view::npos;
+       pos = text.find(marker, pos + 1)) {
+    if (IsStandaloneLine(text, pos, marker.size())) {
+      return pos;
+    }
+  }
+  return std::string_view::npos;
+}
+
+size_t RFindMarkerLine(const std::string_view text, const std::string_view marker,
+                       const size_t min_pos) {
+  for (size_t pos = text.rfind(marker); pos != std::string_view::npos && pos >= min_pos;
+       pos = text.rfind(marker, pos - 1)) {
+    if (IsStandaloneLine(text, pos, marker.size())) {
+      return pos;
+    }
+    if (pos == 0) {
+      break;
+    }
+  }
+  return std::string_view::npos;
+}
+
+// Removes the log section delimited by standalone lines |begin_marker| and |end_marker| from
+// |zircon_reboot_log|, if present, replacing it with a note pointing to |attachment_name|. When
+// |next_section_marker| is non-empty, only searches before the first standalone
+// |next_section_marker| line (treating an unclosed section there as truncated). Always matches the
+// last standalone |end_marker| line so embedded copies inside the payload do not terminate
+// extraction early. Returns the removed log, if present.
+std::optional<std::string> ExtractLogDump(std::optional<std::string>* zircon_reboot_log,
+                                          const std::string_view begin_marker,
+                                          const std::string_view end_marker,
+                                          const std::string_view log_label,
+                                          const std::string_view attachment_name,
+                                          const std::string_view truncated_marker,
+                                          const std::string_view next_section_marker = "") {
   if (!zircon_reboot_log->has_value()) {
     return std::nullopt;
   }
 
-  const size_t begin_header_pos = (*zircon_reboot_log)->find(kBeginDlog);
-  if (begin_header_pos == std::string::npos) {
+  const std::string_view full_log(**zircon_reboot_log);
+  const size_t next_section_pos = next_section_marker.empty()
+                                      ? std::string_view::npos
+                                      : FindMarkerLine(full_log, next_section_marker);
+  const std::string_view search_region = full_log.substr(0, next_section_pos);
+
+  const size_t begin_header_pos = FindMarkerLine(search_region, begin_marker);
+  if (begin_header_pos == std::string_view::npos) {
     return std::nullopt;
   }
 
-  const size_t payload_begin = begin_header_pos + kBeginDlog.size();
-  const size_t payload_end = (*zircon_reboot_log)->find(kEndDlog, payload_begin);
+  const size_t payload_begin = begin_header_pos + begin_marker.size();
+  const size_t payload_end = RFindMarkerLine(search_region, end_marker, payload_begin);
 
-  const std::string raw_dlog =
-      (payload_end == std::string::npos)
-          ? (*zircon_reboot_log)->substr(payload_begin)
-          : (*zircon_reboot_log)->substr(payload_begin, payload_end - payload_begin);
-  const std::string post_dlog = (payload_end == std::string::npos)
-                                    ? "\n"
-                                    : (*zircon_reboot_log)->substr(payload_end + kEndDlog.size());
-
-  *zircon_reboot_log =
-      fxl::StringPrintf("%sDLOG dump can be found in the snapshot file: %s%s",
-                        (*zircon_reboot_log)->substr(0, begin_header_pos).c_str(),
-                        feedback_data::kAttachmentLogKernelPrevious, post_dlog.c_str());
-
-  std::string dlog(fxl::TrimString(raw_dlog, " \f\n\r\t\v"));
-  if (payload_end == std::string::npos) {
-    FX_LOGS(WARNING) << "DLOG dump was truncated";
-    dlog.append("\n--- DLOG DUMP TRUNCATED ---");
+  std::string raw_log;
+  std::string post_log;
+  if (payload_end != std::string_view::npos) {
+    raw_log = std::string(search_region.substr(payload_begin, payload_end - payload_begin));
+    post_log = std::string(full_log.substr(payload_end + end_marker.size()));
+  } else if (next_section_pos != std::string_view::npos) {
+    raw_log = std::string(search_region.substr(payload_begin));
+    post_log = "\n" + std::string(full_log.substr(next_section_pos));
+  } else {
+    raw_log = std::string(search_region.substr(payload_begin));
+    post_log = "\n";
   }
 
-  return dlog;
+  *zircon_reboot_log = fxl::StringPrintf("%s%.*s can be found in the snapshot file: %.*s%s",
+                                         (*zircon_reboot_log)->substr(0, begin_header_pos).c_str(),
+                                         static_cast<int>(log_label.size()), log_label.data(),
+                                         static_cast<int>(attachment_name.size()),
+                                         attachment_name.data(), post_log.c_str());
+
+  std::string log(fxl::TrimString(raw_log, " \f\n\r\t\v"));
+  if (payload_end == std::string_view::npos) {
+    FX_LOGS(WARNING) << log_label << " was truncated";
+    log.append("\n");
+    log.append(truncated_marker);
+  }
+
+  return log;
+}
+
+std::optional<std::string> ExtractDlog(std::optional<std::string>* zircon_reboot_log) {
+  return ExtractLogDump(zircon_reboot_log, kBeginDlog, kEndDlog, "DLOG dump",
+                        feedback_data::kAttachmentLogKernelPrevious, "--- DLOG DUMP TRUNCATED ---",
+                        kBeginSerialLog);
+}
+
+std::optional<std::string> ExtractSerialLog(std::optional<std::string>* zircon_reboot_log) {
+  return ExtractLogDump(zircon_reboot_log, kBeginSerialLog, kEndSerialLog, "Serial log dump",
+                        feedback_data::kAttachmentLogSerialPrevious,
+                        "--- SERIAL LOG DUMP TRUNCATED ---");
 }
 
 std::optional<GracefulShutdownInfo> ExtractLegacyGracefulRebootInfo(
@@ -332,16 +405,16 @@ std::string MakeRebootLog(const std::optional<std::string>& zircon_reboot_log,
   return fxl::JoinStrings(lines, "\n");
 }
 
-void PersistDlog(const std::optional<std::string>& dlog, RedactorBase* redactor,
-                 const std::string& path) {
-  if (!dlog.has_value()) {
+void PersistLog(const std::optional<std::string>& log, RedactorBase* redactor,
+                const std::string& path) {
+  if (!log.has_value()) {
     return;
   }
 
-  std::string redacted_dlog = *dlog;
-  redactor->Redact(redacted_dlog);
-  if (!files::WriteFile(path, redacted_dlog)) {
-    FX_LOGS(ERROR) << "Failed to write dlog to: " << path;
+  std::string redacted_log = *log;
+  redactor->Redact(redacted_log);
+  if (!files::WriteFile(path, redacted_log)) {
+    FX_LOGS(ERROR) << "Failed to write log to: " << path;
   }
 }
 
@@ -353,6 +426,7 @@ RebootLog RebootLog::ParseRebootLog(const std::string& zircon_reboot_log_path,
                                     const std::string& legacy_graceful_reboot_log_path,
                                     const std::optional<zx::time_boot> last_log_timestamp,
                                     const std::string& previous_boot_kernel_log_path,
+                                    const std::string& previous_boot_serial_log_path,
                                     const std::string& final_shutdown_info_path,
                                     const bool not_a_fdr,
                                     const bool supports_user_initiated_poweroffs,
@@ -408,7 +482,9 @@ RebootLog RebootLog::ParseRebootLog(const std::string& zircon_reboot_log_path,
 
   if (first_component_instance) {
     const std::optional<std::string> dlog = ExtractDlog(&zircon_reboot_log);
-    PersistDlog(dlog, redactor, previous_boot_kernel_log_path);
+    PersistLog(dlog, redactor, previous_boot_kernel_log_path);
+    const std::optional<std::string> serial_log = ExtractSerialLog(&zircon_reboot_log);
+    PersistLog(serial_log, redactor, previous_boot_serial_log_path);
     FX_LOGS(INFO) << "Reboot info:\n"
                   << MakeRebootLog(zircon_reboot_log, graceful_info,
                                    final_shutdown_info.ToRebootReasonString(), fallback_uptime,

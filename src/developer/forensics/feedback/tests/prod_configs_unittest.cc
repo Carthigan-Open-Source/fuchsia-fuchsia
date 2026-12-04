@@ -79,6 +79,7 @@ TEST_F(ProdConfigTest, DefaultSnapshot) {
                                                 "inspect.previous_boot.json",
                                                 "log.kernel.previous_boot.txt",
                                                 "log.kernel.txt",
+                                                "log.serial.previous_boot.txt",
                                                 "log.system.previous_boot.txt",
                                                 "log.system.txt",
                                                 "process_tree.txt",

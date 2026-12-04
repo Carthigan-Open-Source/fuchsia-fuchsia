@@ -50,6 +50,7 @@ class AttachmentProviders {
   PreviousBootInspect previous_boot_inspect_;
   std::unique_ptr<AttachmentProvider> previous_boot_logs_;
   FileBackedProvider previous_boot_kernel_log_;
+  FileBackedProvider previous_boot_serial_log_;
   FileBackedProvider kernel_boot_options_;
   ProcessTree process_tree_;
 

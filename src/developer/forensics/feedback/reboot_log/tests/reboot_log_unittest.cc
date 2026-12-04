@@ -96,6 +96,8 @@ class RebootLogTest : public UnitTestFixture {
         InspectRoot().CreateBool("redaction_enabled", true));
     previous_boot_kernel_log_path_ =
         files::JoinPath(tmp_dir_.path(), "log.kernel.previous_boot.txt");
+    previous_boot_serial_log_path_ =
+        files::JoinPath(tmp_dir_.path(), "log.serial.previous_boot.txt");
     final_shutdown_info_path_ = files::JoinPath(tmp_dir_.path(), "final_shutdown_info.json");
   }
 
@@ -136,17 +138,18 @@ class RebootLogTest : public UnitTestFixture {
                            const std::string& graceful_shutdown_info_path,
                            const std::string& legacy_graceful_reboot_log_path, bool not_a_fdr,
                            bool supports_user_initiated_poweroffs) {
-    return RebootLog::ParseRebootLog(zircon_reboot_log_path, graceful_shutdown_info_path,
-                                     legacy_graceful_reboot_log_path, last_log_timestamp_,
-                                     previous_boot_kernel_log_path_, final_shutdown_info_path_,
-                                     not_a_fdr, supports_user_initiated_poweroffs,
-                                     /*first_component_instance=*/true, redactor_.get());
+    return RebootLog::ParseRebootLog(
+        zircon_reboot_log_path, graceful_shutdown_info_path, legacy_graceful_reboot_log_path,
+        last_log_timestamp_, previous_boot_kernel_log_path_, previous_boot_serial_log_path_,
+        final_shutdown_info_path_, not_a_fdr, supports_user_initiated_poweroffs,
+        /*first_component_instance=*/true, redactor_.get());
   }
 
   std::string zircon_reboot_log_path_;
   std::string graceful_shutdown_info_path_;
   std::optional<zx::time_boot> last_log_timestamp_;
   std::string previous_boot_kernel_log_path_;
+  std::string previous_boot_serial_log_path_;
   std::string final_shutdown_info_path_;
   std::unique_ptr<RedactorBase> redactor_;
 
@@ -1309,8 +1312,8 @@ ZIRCON REBOOT REASON (USERSPACE ROOT JOB TERMINATION)
   RUNTIME (ms)
   1098
 
-  --- BEGIN DLOG DUMP ---
-  --- END DLOG DUMP ---
+--- BEGIN DLOG DUMP ---
+--- END DLOG DUMP ---
 
   GRACEFUL SHUTDOWN ACTION: (REBOOT)
   GRACEFUL REBOOT REASONS: (NONE)
@@ -1355,6 +1358,7 @@ ZIRCON REBOOT REASON (USERSPACE ROOT JOB TERMINATION)
                  /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false);
 
   EXPECT_FALSE(files::IsFile(previous_boot_kernel_log_path_));
+  EXPECT_FALSE(files::IsFile(previous_boot_serial_log_path_));
 }
 
 TEST_F(RebootLogStrTest, ParsesDlogOnFirstComponentInstanceOnly) {
@@ -1380,12 +1384,13 @@ ZIRCON REBOOT REASON (USERSPACE ROOT JOB TERMINATION)
   RebootLog::ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
                             /*legacy_graceful_reboot_log_path=*/"",
                             /*last_log_timestamp=*/std::nullopt, previous_boot_kernel_log_path_,
-                            final_shutdown_info_path_,
+                            previous_boot_serial_log_path_, final_shutdown_info_path_,
                             /*not_a_fdr=*/true,
                             /*supports_user_initiated_poweroffs=*/true,
                             /*first_component_instance=*/true, redactor_.get());
 
   EXPECT_FALSE(files::IsFile(previous_boot_kernel_log_path_));
+  EXPECT_FALSE(files::IsFile(previous_boot_serial_log_path_));
 
   constexpr std::string_view kContents =
       R"(HW REBOOT REASON (UNKNOWN)
@@ -1402,6 +1407,10 @@ test dlog dump line1
 test dlog dump line2
 
 --- END DLOG DUMP ---
+--- BEGIN SERIAL LOG DUMP ---
+test serial line1
+test serial line2
+--- END SERIAL LOG DUMP ---
 
 GRACEFUL SHUTDOWN ACTION: (REBOOT)
 GRACEFUL REBOOT REASONS: (NONE)
@@ -1413,12 +1422,13 @@ FINAL REBOOT REASON (ROOT JOB TERMINATION))";
   RebootLog::ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
                             /*legacy_graceful_reboot_log_path=*/"",
                             /*last_log_timestamp=*/std::nullopt, previous_boot_kernel_log_path_,
-                            final_shutdown_info_path_,
+                            previous_boot_serial_log_path_, final_shutdown_info_path_,
                             /*not_a_fdr=*/true,
                             /*supports_user_initiated_poweroffs=*/true,
                             /*first_component_instance=*/false, redactor_.get());
 
   EXPECT_FALSE(files::IsFile(previous_boot_kernel_log_path_));
+  EXPECT_FALSE(files::IsFile(previous_boot_serial_log_path_));
 }
 
 TEST_F(RebootLogStrTest, DlogIsRedacted) {
@@ -1457,6 +1467,296 @@ FINAL REBOOT REASON (ROOT JOB TERMINATION))";
   EXPECT_EQ(dlog, "<REDACTED>");
 }
 
+TEST_F(RebootLogStrTest, Succeed_SetSerialLog) {
+  constexpr std::string_view kContents =
+      R"(HW REBOOT REASON (HW WATCHDOG)
+
+WARNING - Could not recover crashlog from RAM. Only HW reboot reason is available.
+--- BEGIN SERIAL LOG DUMP ---
+test serial dump line1
+test serial dump line2
+--- END SERIAL LOG DUMP ---)";
+
+  WriteZirconRebootLogContents(std::string(kContents));
+
+  const RebootLog reboot_log =
+      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                     /*legacy_graceful_reboot_log_path=*/"",
+                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false);
+
+  EXPECT_FALSE(files::IsFile(previous_boot_kernel_log_path_));
+  std::string serial_log;
+  ASSERT_TRUE(files::ReadFileToString(previous_boot_serial_log_path_, &serial_log));
+  EXPECT_EQ(serial_log, "test serial dump line1\ntest serial dump line2");
+  EXPECT_THAT(reboot_log.RebootLogStr(), HasSubstr(kContents));
+}
+
+TEST_F(RebootLogStrTest, Succeed_SetDlogAndSerialLog) {
+  constexpr std::string_view kContents =
+      R"(HW REBOOT REASON (UNKNOWN)
+
+ZIRCON REBOOT REASON (KERNEL PANIC)
+
+UPTIME (ms)
+1234
+RUNTIME (ms)
+1098
+
+--- BEGIN DLOG DUMP ---
+test dlog dump line1
+test dlog dump line2
+
+--- END DLOG DUMP ---
+--- BEGIN SERIAL LOG DUMP ---
+test serial dump line1
+test serial dump line2
+--- END SERIAL LOG DUMP ---)";
+
+  WriteZirconRebootLogContents(std::string(kContents));
+
+  const RebootLog reboot_log =
+      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                     /*legacy_graceful_reboot_log_path=*/"",
+                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false);
+
+  std::string dlog;
+  ASSERT_TRUE(files::ReadFileToString(previous_boot_kernel_log_path_, &dlog));
+  EXPECT_EQ(dlog, "test dlog dump line1\ntest dlog dump line2");
+
+  std::string serial_log;
+  ASSERT_TRUE(files::ReadFileToString(previous_boot_serial_log_path_, &serial_log));
+  EXPECT_EQ(serial_log, "test serial dump line1\ntest serial dump line2");
+  EXPECT_THAT(reboot_log.RebootLogStr(), HasSubstr(kContents));
+}
+
+TEST_F(RebootLogStrTest, Succeed_SetSerialLogWithoutEnd) {
+  constexpr std::string_view kContents =
+      R"(HW REBOOT REASON (UNKNOWN)
+
+ZIRCON REBOOT REASON (KERNEL PANIC)
+
+UPTIME (ms)
+1234
+RUNTIME (ms)
+1098
+
+--- BEGIN SERIAL LOG DUMP ---
+test serial dump line1
+test serial dump line2
+)";
+
+  WriteZirconRebootLogContents(std::string(kContents));
+
+  const RebootLog reboot_log =
+      ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                     /*legacy_graceful_reboot_log_path=*/"",
+                     /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false);
+
+  std::string serial_log;
+  ASSERT_TRUE(files::ReadFileToString(previous_boot_serial_log_path_, &serial_log));
+  EXPECT_EQ(serial_log,
+            "test serial dump line1\ntest serial dump line2\n--- SERIAL LOG DUMP TRUNCATED ---");
+  EXPECT_THAT(reboot_log.RebootLogStr(), HasSubstr(kContents));
+}
+
+TEST_F(RebootLogStrTest, Succeed_TruncatedDlogPreservesSerialLog) {
+  constexpr std::string_view kContents =
+      R"(HW REBOOT REASON (UNKNOWN)
+
+ZIRCON REBOOT REASON (KERNEL PANIC)
+
+UPTIME (ms)
+1234
+RUNTIME (ms)
+1098
+
+--- BEGIN DLOG DUMP ---
+test dlog dump line1
+--- BEGIN SERIAL LOG DUMP ---
+test serial dump line1
+--- END SERIAL LOG DUMP ---)";
+
+  WriteZirconRebootLogContents(std::string(kContents));
+
+  ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                 /*legacy_graceful_reboot_log_path=*/"",
+                 /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false);
+
+  std::string dlog;
+  ASSERT_TRUE(files::ReadFileToString(previous_boot_kernel_log_path_, &dlog));
+  EXPECT_EQ(dlog, "test dlog dump line1\n--- DLOG DUMP TRUNCATED ---");
+
+  std::string serial_log;
+  ASSERT_TRUE(files::ReadFileToString(previous_boot_serial_log_path_, &serial_log));
+  EXPECT_EQ(serial_log, "test serial dump line1");
+}
+
+TEST_F(RebootLogStrTest, Succeed_DlogWithEmbeddedEndMarker) {
+  constexpr std::string_view kContents =
+      R"(HW REBOOT REASON (UNKNOWN)
+
+ZIRCON REBOOT REASON (KERNEL PANIC)
+
+UPTIME (ms)
+1234
+RUNTIME (ms)
+1098
+
+--- BEGIN DLOG DUMP ---
+dlog before embedded end
+--- END DLOG DUMP ---
+dlog after embedded end
+--- END DLOG DUMP ---
+--- BEGIN SERIAL LOG DUMP ---
+serial line
+--- END SERIAL LOG DUMP ---)";
+
+  WriteZirconRebootLogContents(std::string(kContents));
+
+  ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                 /*legacy_graceful_reboot_log_path=*/"",
+                 /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false);
+
+  std::string dlog;
+  ASSERT_TRUE(files::ReadFileToString(previous_boot_kernel_log_path_, &dlog));
+  EXPECT_EQ(dlog,
+            "dlog before embedded end\n"
+            "--- END DLOG DUMP ---\n"
+            "dlog after embedded end");
+
+  std::string serial_log;
+  ASSERT_TRUE(files::ReadFileToString(previous_boot_serial_log_path_, &serial_log));
+  EXPECT_EQ(serial_log, "serial line");
+}
+
+TEST_F(RebootLogStrTest, Succeed_SerialLogWithEmbeddedMarkers) {
+  constexpr std::string_view kContents =
+      R"(HW REBOOT REASON (HW WATCHDOG)
+
+WARNING - Could not recover crashlog from RAM. Only HW reboot reason is available.
+--- BEGIN SERIAL LOG DUMP ---
+serial before nested dump
+--- BEGIN DLOG DUMP ---
+embedded dlog
+--- END DLOG DUMP ---
+--- BEGIN SERIAL LOG DUMP ---
+embedded serial
+--- END SERIAL LOG DUMP ---
+serial after nested dump
+--- END SERIAL LOG DUMP ---)";
+
+  WriteZirconRebootLogContents(std::string(kContents));
+
+  ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                 /*legacy_graceful_reboot_log_path=*/"",
+                 /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false);
+
+  EXPECT_FALSE(files::IsFile(previous_boot_kernel_log_path_));
+  std::string serial_log;
+  ASSERT_TRUE(files::ReadFileToString(previous_boot_serial_log_path_, &serial_log));
+  EXPECT_EQ(serial_log,
+            "serial before nested dump\n"
+            "--- BEGIN DLOG DUMP ---\n"
+            "embedded dlog\n"
+            "--- END DLOG DUMP ---\n"
+            "--- BEGIN SERIAL LOG DUMP ---\n"
+            "embedded serial\n"
+            "--- END SERIAL LOG DUMP ---\n"
+            "serial after nested dump");
+}
+
+TEST_F(RebootLogStrTest, Succeed_IgnoresInlineSectionMarkers) {
+  constexpr std::string_view kContents =
+      R"(HW REBOOT REASON (UNKNOWN)
+
+ZIRCON REBOOT REASON (KERNEL PANIC)
+
+UPTIME (ms)
+1234
+RUNTIME (ms)
+1098
+
+--- BEGIN DLOG DUMP ---
+[00012.345] --- BEGIN SERIAL LOG DUMP ---
+[00012.346] --- END DLOG DUMP ---
+--- END DLOG DUMP ---
+--- BEGIN SERIAL LOG DUMP ---
+[00012.347] --- END SERIAL LOG DUMP ---
+serial tail
+--- END SERIAL LOG DUMP ---)";
+
+  WriteZirconRebootLogContents(std::string(kContents));
+
+  ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                 /*legacy_graceful_reboot_log_path=*/"",
+                 /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false);
+
+  std::string dlog;
+  ASSERT_TRUE(files::ReadFileToString(previous_boot_kernel_log_path_, &dlog));
+  EXPECT_EQ(dlog,
+            "[00012.345] --- BEGIN SERIAL LOG DUMP ---\n"
+            "[00012.346] --- END DLOG DUMP ---");
+
+  std::string serial_log;
+  ASSERT_TRUE(files::ReadFileToString(previous_boot_serial_log_path_, &serial_log));
+  EXPECT_EQ(serial_log,
+            "[00012.347] --- END SERIAL LOG DUMP ---\n"
+            "serial tail");
+}
+
+TEST_F(RebootLogStrTest, Succeed_EmptySerialLog) {
+  constexpr std::string_view kContents =
+      R"(HW REBOOT REASON (UNKNOWN)
+
+ZIRCON REBOOT REASON (KERNEL PANIC)
+
+UPTIME (ms)
+1234
+RUNTIME (ms)
+1098
+
+--- BEGIN SERIAL LOG DUMP ---
+--- END SERIAL LOG DUMP ---)";
+
+  WriteZirconRebootLogContents(std::string(kContents));
+
+  ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                 /*legacy_graceful_reboot_log_path=*/"",
+                 /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false);
+
+  std::string serial_log;
+  ASSERT_TRUE(files::ReadFileToString(previous_boot_serial_log_path_, &serial_log));
+  EXPECT_EQ(serial_log, "");
+}
+
+TEST_F(RebootLogStrTest, SerialLogIsRedacted) {
+  constexpr std::string_view kContents =
+      R"(HW REBOOT REASON (UNKNOWN)
+
+ZIRCON REBOOT REASON (KERNEL PANIC)
+
+UPTIME (ms)
+1234
+RUNTIME (ms)
+1098
+
+--- BEGIN SERIAL LOG DUMP ---
+test serial dump line1
+test serial dump line2
+--- END SERIAL LOG DUMP ---)";
+
+  WriteZirconRebootLogContents(std::string(kContents));
+
+  redactor_ = std::make_unique<SimpleRedactor>();
+  ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_,
+                 /*legacy_graceful_reboot_log_path=*/"",
+                 /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false);
+
+  std::string serial_log;
+  ASSERT_TRUE(files::ReadFileToString(previous_boot_serial_log_path_, &serial_log));
+  EXPECT_EQ(serial_log, "<REDACTED>");
+}
+
 TEST_F(RebootLogTest, UsesPersistedFinalShutdownInfo) {
   WriteZirconRebootLogContents(
       "HW REBOOT REASON (UNKNOWN)\n\n"
@@ -1465,7 +1765,7 @@ TEST_F(RebootLogTest, UsesPersistedFinalShutdownInfo) {
   RebootLog reboot_log =
       RebootLog::ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_, "",
                                 /*last_log_timestamp=*/std::nullopt, previous_boot_kernel_log_path_,
-                                final_shutdown_info_path_,
+                                previous_boot_serial_log_path_, final_shutdown_info_path_,
                                 /*not_a_fdr=*/false, /*supports_user_initiated_poweroffs=*/false,
                                 /*first_component_instance=*/true, redactor_.get());
 
@@ -1475,7 +1775,7 @@ TEST_F(RebootLogTest, UsesPersistedFinalShutdownInfo) {
   reboot_log =
       RebootLog::ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_, "",
                                 /*last_log_timestamp=*/std::nullopt, previous_boot_kernel_log_path_,
-                                final_shutdown_info_path_,
+                                previous_boot_serial_log_path_, final_shutdown_info_path_,
                                 /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false,
                                 /*first_component_instance=*/false, redactor_.get());
 
@@ -1490,7 +1790,7 @@ TEST_F(RebootLogTest, DoNotReparseIfFinalShutdownInfoIsUnparseable) {
   const RebootLog reboot_log =
       RebootLog::ParseRebootLog(zircon_reboot_log_path_, graceful_shutdown_info_path_, "",
                                 /*last_log_timestamp=*/std::nullopt, previous_boot_kernel_log_path_,
-                                final_shutdown_info_path_,
+                                previous_boot_serial_log_path_, final_shutdown_info_path_,
                                 /*not_a_fdr=*/true, /*supports_user_initiated_poweroffs=*/false,
                                 /*first_component_instance=*/false, redactor_.get());
 

@@ -552,7 +552,7 @@ TEST_F(MetadataTest, Check_UtcBootDifference) {
 
   const feedback::AttachmentKeys attachment_allowlist = {
       kAttachmentInspect,           kAttachmentInspectPreviousBoot, kAttachmentLogKernel,
-      kAttachmentLogKernelPrevious, kAttachmentLogSystem,
+      kAttachmentLogKernelPrevious, kAttachmentLogSerialPrevious,   kAttachmentLogSystem,
   };
 
   const feedback::Annotations annotations = {
@@ -566,6 +566,8 @@ TEST_F(MetadataTest, Check_UtcBootDifference) {
   attachments.insert({kAttachmentLogKernel, feedback::AttachmentValue("", zx::duration(0))});
   attachments.insert(
       {kAttachmentLogKernelPrevious, feedback::AttachmentValue("", zx::duration(0))});
+  attachments.insert(
+      {kAttachmentLogSerialPrevious, feedback::AttachmentValue("", zx::duration(0))});
   attachments.insert({kAttachmentLogSystem, feedback::AttachmentValue("", zx::duration(0))});
 
   SetUpMetadata(annotation_allowlist, attachment_allowlist);
@@ -590,6 +592,8 @@ TEST_F(MetadataTest, Check_UtcBootDifference) {
                          kPreviousBootUtcBootDifference);
   UTC_BOOT_DIFFERENCE_IS(metadata_json, kAttachmentLogKernel, utc_boot_difference);
   UTC_BOOT_DIFFERENCE_IS(metadata_json, kAttachmentLogKernelPrevious,
+                         kPreviousBootUtcBootDifference);
+  UTC_BOOT_DIFFERENCE_IS(metadata_json, kAttachmentLogSerialPrevious,
                          kPreviousBootUtcBootDifference);
   UTC_BOOT_DIFFERENCE_IS(metadata_json, kAttachmentLogSystem, utc_boot_difference);
 

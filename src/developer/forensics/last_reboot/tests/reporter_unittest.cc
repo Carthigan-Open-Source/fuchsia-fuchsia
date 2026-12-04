@@ -112,6 +112,7 @@ class ReporterTest : public UnitTestFixture, public testing::WithParamInterface<
         zircon_reboot_log_path_, graceful_shutdown_info_path_, legacy_graceful_reboot_log_path_,
         /*last_log_timestamp=*/std::nullopt,
         /*previous_boot_kernel_log_path=*/"",
+        /*previous_boot_serial_log_path=*/"",
         /*final_shutdown_info_path=*/"", not_a_fdr_,
         /*supports_user_initiated_poweroffs=*/false, /*first_component_instance=*/true,
         redactor_.get());
