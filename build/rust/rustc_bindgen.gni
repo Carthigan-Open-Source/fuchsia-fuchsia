@@ -7,6 +7,7 @@ import("//build/config/clang/clang_target_toolchain_info.gni")
 import("//build/config/current_target_tuple.gni")
 import("//build/config/fuchsia_cxx_version.gni")
 import("//build/config/sysroot.gni")
+import("//build/prebuilt/cipd_prebuilt.gni")
 import("//build/rust/config.gni")
 import("//build/testing/config.gni")
 import("//build/testing/golden_files.gni")
@@ -215,7 +216,12 @@ template("rustc_bindgen") {
                  "visibility",
                ])
   } else {
-    _bindgen_bin = "${rust_bindgen_prefix}/bindgen"
+    _use_prebuilt_bindgen = rust_bindgen_prefix == default_rust_bindgen_prefix
+    if (_use_prebuilt_bindgen) {
+      _bindgen_bin = "${cipd_prebuilt_root}/prebuilt/third_party/rust_bindgen/${host_platform}/bindgen"
+    } else {
+      _bindgen_bin = "${rust_bindgen_prefix}/bindgen"
+    }
     _rustfmt_bin = "$rustc_prefix/bin/rustfmt"
     _rustfmt_config = "//rustfmt.toml"
 
@@ -230,6 +236,11 @@ template("rustc_bindgen") {
       script = "//build/rust/new-bindgen.py"
 
       deps = default_common_source_deps
+      if (_use_prebuilt_bindgen) {
+        deps += [
+          "//build/prebuilt/third_party/rust_bindgen:bindgen($host_toolchain)",
+        ]
+      }
       if (defined(invoker.deps)) {
         deps += invoker.deps
       }

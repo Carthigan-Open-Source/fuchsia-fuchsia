@@ -84,7 +84,6 @@
     "build/rust/bindgen.py": 3,
     "build/rust/config.gni": 1,
     "build/rust/rust_auxiliary.gni": 1,
-    "build/rust/rustc_bindgen.gni": 1,
     "build/rust/tests/create_rustdoc_tests.py": 2,
     "build/scripts/compare-build-dirs.sh": 1,
     "build/scripts/main_build.py": 1,
