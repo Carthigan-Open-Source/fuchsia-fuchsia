@@ -125,7 +125,6 @@ class MetricProcessorsTest(unittest.TestCase):
     def _load_fxt_model(self, fxt_file: str) -> trace_model.Model:
         return trace_importing.create_model_from_trace_file_path(
             test_utils.runtime_dep_path(fxt_file),
-            without_json_conversion=True,
         )
 
     @parameterized.expand(_METRICS_TEST_PARAMS)

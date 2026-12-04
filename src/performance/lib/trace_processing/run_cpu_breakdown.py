@@ -108,7 +108,6 @@ def _create_model(trace_path: str) -> trace_model.Model:
         trace_path,
         patterns=processor.event_patterns,
         categories=processor.category_names,
-        without_json_conversion=True,
     )
 
 

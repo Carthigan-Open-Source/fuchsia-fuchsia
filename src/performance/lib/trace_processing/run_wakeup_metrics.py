@@ -47,7 +47,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         raise ValueError("trace must be in .fxt or .fxt.zst format")
 
     model = trace_importing.create_model_from_trace_file_path(
-        args.path_to_trace, without_json_conversion=True
+        args.path_to_trace
     )
     trace_results = wakeup.WakeupMetricsProcessor(
         label, event_names

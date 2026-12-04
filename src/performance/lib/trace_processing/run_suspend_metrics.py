@@ -34,7 +34,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.path_to_trace,
         patterns=processor.event_patterns,
         categories=processor.category_names,
-        without_json_conversion=True,
     )
     trace_results = processor.process_metrics(model)
 
