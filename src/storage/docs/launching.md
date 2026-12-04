@@ -4,120 +4,74 @@ Filesystems on Fuchsia are regular programs that run in userspace. They consume 
 a set of options, and produce an export directory with several protocols, first and foremost a
 fuchsia.io.Directory representing the root of the filesystem at `/root`.
 
-There are currently two ways to launch a filesystem. One way, the old way which is being
-deprecated, is to launch the raw filesystem binary, and the other way, which filesystems are moving
-to, is to launch as a component via the component framework. Both of these methods are supported by
-fs_management libraries in C++ and Rust (the Rust implementation is pending - https://fxbug.dev/42178109).
+Platform filesystems are launched as components via the component framework. This is supported by
+`fs_management` libraries in both C++ and Rust.
 
-No matter how the filesystem is launched (the old way or the new way), all our platform filesystems
-have the same structure to the export directory. The basic entries are -
+All platform filesystems share a common export directory structure. For single-volume filesystems,
+the basic entries are:
 
 ```
-/diagnostics
 /fuchsia.fs.Admin
 /root
 ```
 
-`diagnostics` provides the inspect tree implementation, which has a bunch of statistics and
-metrics. `fuchsia.fs.Admin` provides the ability to shut down a filesystem instance. `root` is the
-root of the filesystem. Other platform filesystems may include additional entries. For example,
-blobfs provides `/fuchsia.update.verify.ComponentOtaHealthVerification`.
+`fuchsia.fs.Admin` provides the ability to shut down a filesystem instance, and `root` is the root
+of the filesystem (multi-volume filesystems such as Fxfs expose `volumes` and
+`fuchsia.fs.startup.Volumes` instead of a single `root`). Inspect data is published via
+`fuchsia.inspect.InspectSink`. Other platform filesystems may include additional entries; for
+example, legacy blobfs provides `/fuchsia.update.verify.ComponentOtaHealthCheck`.
 
 ## Launching filesystems with fs_management
 
-Filesystems are launched using the `fs_management::Mount`, which takes a block device file
-descriptor, an optional mount path, the disk format, options, and a launch callback. Mount returns
-an RAII MountedFilesystem object with which you can Unmount and get access to the export directory.
+Filesystems are launched using the `fs_management` libraries in C++ or Rust (see
+`//src/storage/lib/fs_management`), which take a block device handle, component configuration, and
+mount options. Mounting returns an RAII handle to the running filesystem with which you can unmount
+and access the export directory or data root (or individual volumes, for multi-volume filesystems
+such as Fxfs).
 
 The block device should be opened as read-write unless you configure the filesystem to be in
 read-only mode. One option for block device paths to open is in `/block` (or `/debug_block`), which
 is an enumerated list of block devices Fuchsia knows about (starting at `000` and counting up).
-It's populated in the order that the drivers are bound, which is _not_ consistent across boots. The
-other option is to use the topological path, which will depend on the drivers the storage uses (but
-is otherwise consistent). Both of these can be found using `lsblk` on the command line. A couple of
-examples -
-
-```
-/dev/sys/platform/00:00:2d/ramctl/ramdisk-0/block
-/dev/sys/platform/pci/00:1f.2/ahci/sata0/block
-```
+It's populated in the order that the drivers are bound, which is _not_ consistent across boots. You
+can inspect discovered block devices and their source paths using `lsblk` on the command line.
 
 If you are launching a filesystem on a ramdisk, you can use the ramdisk functions to get the
 ramdisk path.
 
-The `mount_path` is expected to be a non-existing path in your namespace. fs_management uses
-fdio_namespace_bind to place the root of the filesystem at that path in your local namespace. Note:
-This path is process local! Only your process sees the namespace, and a new one is created for
-every process. See //docs/concepts/process/namespaces.md for more information.
+To bind the filesystem root into your local namespace, create a namespace binding at a non-existing
+path in your namespace. Note: This path is process local! Only your process sees the namespace, and
+a new one is created for every process. See `//docs/concepts/process/namespaces.md` for more
+information.
 
-The options struct, `fs_management::MountOptions`, contains a union of all possible filesystem
-configuration. That is, not all filesystems support all the options. Make sure that the filesystem
-you are launching supports the option you are using, or else it may fail to launch.
+Mount options contain a union of all possible filesystem configuration. That is, not all filesystems
+support all options, so make sure that the filesystem you are launching supports the options you use
+or it may fail to launch.
 
-If both `component_child_name` and `component_collection_name` are provided, then fs_management
-will assume the component is a dynamic child in the realm. It attempts to connect to it's exposed
-directory via `fuchsia.component.Realm`, and if it fails because it can't find a component with the
-given name, it attempts to launch a new instance, using a component url based on the disk format.
-
-If only `component_child_name` is provided, then fs_management will assume the component is a static
-child in the realm. It attempts to connect to it's exposed directory via
-`fuchsia.component.Realm`.
+Filesystems can be configured as either dynamic children in a collection or static children in the
+realm. For a dynamic child, `fs_management` connects to its exposed directory via
+`fuchsia.component.Realm` and creates a new instance if one with the given name does not exist. For
+a static child, `fs_management` connects directly to its exposed directory.
 
 A shard is provided for cml files to include if they plan to launch filesystems as dynamic children
-at `//src/storage/lib/fs_management/client.shard.cml`. The `component_collection_name` using this
+at `//src/storage/lib/fs_management/client.shard.cml`. The default collection name using this
 shard is `fs-collection`.
 
-Launching a filesystem using regular processes -
+Launching a filesystem using a component collection:
 
 ```cpp
-fbl::unique_fd device_fd(open("/block/001/fuchsia.storage.block.Block", O_RDWR));
-ASSERT_TRUE(device_fd);
+auto block_client = component::Connect<fuchsia_storage_block::Block>(
+    "/block/001/fuchsia.storage.block.Block");
+ASSERT_EQ(block_client.status_value(), ZX_OK);
+auto component = fs_management::FsComponent::FromDiskFormat(fs_management::kDiskFormatMinfs);
 fs_management::MountOptions options;
-auto fs = fs_management::Mount(std::move(device_fd), fs_management::kDiskFormatMinfs, options);
-ASSERT_EQ(fs.status(), ZX_OK);
+auto fs = fs_management::Mount(std::move(*block_client), component, options);
+ASSERT_EQ(fs.status_value(), ZX_OK);
 auto data = fs->DataRoot();
-ASSERT_EQ(data.status(), ZX_OK);
+ASSERT_EQ(data.status_value(), ZX_OK);
 auto binding = fs_management::NamespaceBinding::Create("/fs", std::move(*data));
-ASSERT_EQ(binding.status(), ZX_OK);
+ASSERT_EQ(binding.status_value(), ZX_OK);
 // Now /fs points at the root of the filesystem.
 ```
-
-Launching a filesystem using a component collection -
-
-```cpp
-fbl::unique_fd device_fd(open("/block/001/fuchsia.storage.block.Block", O_RDWR));
-ASSERT_TRUE(device_fd);
-fs_management::MountOptions options {
-  .component_child_name = "minfs",
-  .component_collection_name = "fs-collection",
-};
-auto fs = fs_management::Mount(std::move(device_fd), fs_management::kDiskFormatMinfs, options);
-ASSERT_EQ(fs.status(), ZX_OK);
-auto data = fs->DataRoot();
-ASSERT_EQ(data.status(), ZX_OK);
-auto binding = fs_management::NamespaceBinding::Create("/fs", std::move(*data));
-ASSERT_EQ(binding.status(), ZX_OK);
-// Now /fs points at the root of the filesystem.
-```
-
-## Launching a filesystem as a process
-
-This section has a detailed description of how fs_management launches platform filesystem
-processes. It's intended for filesystem developers - if you just want to mount a filesystem, in
-code, see the previous section.
-
-Platform filesystem processes take 2 startup handles and a handful of command line arguments. The
-two startup handles are the server end of the export directory (`PA_DIRECTORY_REQUEST`), and a
-handle to the block device (`PA_HND(PA_USER0, 1)`).
-
-The export directory should have the structure described at the beginning of this document.
-
-The block device should be a handle to something that speaks `fuchsia.storage.block.Block`.
-
-Filesystems can use protocols from their namespace, but they should fail gracefully if they are not
-there. This is because many test environments don't construct consistent namespaces for the
-filesystems they run. The most common production environment is fshost, which copies all it's
-services to filesystems it launches, so using anything it uses in it's cml is probably fine.
 
 ## Launching a filesystem as a component
 
@@ -125,19 +79,19 @@ This section has a detailed description of how fs_management launches platform f
 components. It's intended for filesystem developers - if you just want to mount a filesystem, in
 code, see the previous section.
 
-There is currently one filesystem that supports being launched as a component, blobfs. The cml file
-for blobfs is in //src/storage/blobfs/bin-component/meta/blobfs.cml.
+Platform filesystems (such as fxfs, f2fs, fatfs, and legacy blobfs, minfs, and fvm) are launched as
+components. For an example component manifest, see `//src/storage/fxfs/meta/fxfs.cml` (or
+`//src/storage/blobfs/bin/meta/blobfs.cml` for a single-volume example).
 
-When a filesystem component is launched, it starts in a partially configured state. They serve one
-protocol - `fuchsia.fs.startup.Startup`. This is served from the path
-`/<fs_component>/svc/fuchsia.fs.startup.Startup`. Filesystems need two things to run - a set of
-options and a block device handle. This protocol provides methods for `Start`, as well as `Format`
-and `Check`, which take the block device and a set of options as arguments.
+When a filesystem component is launched, it starts in a partially configured state and exposes
+`fuchsia.fs.startup.Startup` in its exposed directory. Filesystems need two things to run - a set
+of options and a block device handle. This protocol provides methods for `Start`, as well as
+`Format` and `Check`, which take the block device and a set of options as arguments.
 
 `Start` returns once the filesystem is launched. Before this point, it's expected that filesystems
 queue incoming open requests to be processed once `Start` is called. In blobfs, this is done by
 selectively calling Serve on parts of the export directory at a time. If a `Start` call fails,
-fs_management will attempt to destroy and restart the lifecycle component.
+`fs_management` returns the error to the caller.
 
 Filesystems that are launched as components are also expected to consume an extra startup handle,
 PA_LIFECYCLE. This handle is the server end of a fuchsia.process.lifecycle.Lifecycle protocol,

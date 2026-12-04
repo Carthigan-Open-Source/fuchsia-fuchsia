@@ -5,7 +5,7 @@ filesystem responsiveness, dirty-page backpressure, and page reclamation
 behavior under realistic CPU and Memory load.
 
 Unlike the microbenchmarks in
-[src/storage/benchmarks](file:///usr/local/google/home/bcastell/fuchsia/src/storage/benchmarks)
+[src/storage/benchmarks](/src/storage/benchmarks)
 which test isolated operations, these benchmarks run concurrent, multi-threaded
 workloads to simulate real-world multitasking environments and reveal
 pathological storage edge cases.
@@ -21,12 +21,18 @@ consumer client device storage profiles (e.g., desktop or multimedia patterns):
   * *15 MiB/s Write (Periodic 64 MiB Fsync)*: Emulates continuous video recording
     or multimedia capture, where file buffers and container headers are flushed
     periodically to guarantee crash recoverability.
-  * *10 MiB/s Read*: Maps to active media playback (streaming video or viewing
-    high-resolution photo galleries).
-* **Random Write/Read (Throttled)**: Emulates SQLite WAL database transactions
-  (such as web browser history commits or application state persistence).
-  * *1 MiB/s (4 KB blocks, Fsync Every 16 Ops)*: Emulates active foreground
-    transaction commits and background sync checks competing for controller IOPS.
+* **Transfer (Dual-File Read + Write)**: Emulates file copy (`Copy`) and
+  in-memory transform/compression (`Compress`) operations reading from a source
+  file and writing to a destination file (throttled to 10 MiB/s in Fairness
+  runs, unthrottled in Correctness runs).
+* **Random Write/Read**: Emulates SQLite WAL database transactions (such as web
+  browser history commits or application state persistence) and unthrottled app
+  launches.
+  * *1 MiB/s (4 KB blocks, Fsync Every 16 Ops)* (`Database`): Emulates active
+    foreground transaction commits and background sync checks competing for
+    controller IOPS.
+  * *Unthrottled (4 KB blocks, 50% Read, No Fsync)* (`AppLaunch`): Emulates
+    bursty random application reads and writes.
 
 This concurrency evaluates the "choking" effect where heavy sequential writes
 saturating the device pipeline starve critical, latency-sensitive database I/O.
@@ -34,31 +40,36 @@ saturating the device pipeline starve critical, latency-sensitive database I/O.
 ## Evaluation Tracks & Disaggregated Catapult Metrics
 
 To clearly expose I/O starvation and tail latency degradation on Chromeperf
-dashboards, metrics are emitted using a disaggregated CamelCase
-taxonomy (`<TrackName>/<Role>/<Metric>`), capturing exact `p95` and `p99` tail
-latencies alongside throughput across worker roles (`seq_writer`, `seq_reader`,
-`rand_writer`, `rand_reader`).
+dashboards, metrics are emitted using a disaggregated taxonomy
+(`<track_name>/<Persona>/<metric>` with `snake_case` track/metric names, such as
+`fairness_light/Database/p95_op_latency`), capturing `p95` and `p99` tail
+latencies alongside throughput across worker personas (`AppLaunch`, `Database`,
+`Media`, `Download`, `Compress`, `Copy`), plus run-level `total_throughput` and
+`max_memory_pressure_score`.
 
 The suite evaluates 3 core tracks across Light and Heavy concurrency mixes:
 
 1. **Track 1: Fairness** - Evaluates background client starvation on an unloaded system.
-   * **Run 1.1: Fairness (Light)** - Emulates active SQLite WAL transactions
-     (random R/W) while a large browser download streams in background.
-   * **Run 1.2: Fairness (Heavy)** - Emulates active database commits and media
-     playback running concurrent with continuous video recording (periodic 64 MiB
-     flushes) and a background file download (no mid-stream flushes).
+   * **Run 1.1: Fairness (Light)** (`fairness_light`) - Throttled `Database`
+     workers (random R/W) while a `Download` streams in the background.
+   * **Run 1.2: Fairness (Heavy)** (`fairness_heavy`) - Throttled `Database`
+     workers running concurrent with `Download`, `Media` (periodic 64 MiB
+     flushes), `Compress`, and `Copy` workloads.
 2. **Track 2: Correctness** - Tests whether the system maintains stability under
    unconstrained pathological throughput.
-   * **Run 2.1: Correctness (Light)** - Unconstrained sequential write/read +
-     unthrottled random clients. Evaluates raw physical bandwidth arbitration.
-   * **Run 2.2: Correctness (Heavy)** - Symmetric unconstrained streaming and
-     random access. Checks if the system survives dirty page cache exhaustion
-     without kernel OOM panics.
+   * **Run 2.1: Correctness (Light)** (`correctness_light`) - Unthrottled
+     `AppLaunch` and `Copy` alongside throttled `Database` workers. Evaluates
+     raw physical bandwidth arbitration.
+   * **Run 2.2: Correctness (Heavy)** (`correctness_heavy`) - Heavier
+     unthrottled `AppLaunch`, `Copy`, and `Compress` alongside throttled
+     `Database` workers. Checks if the system survives dirty page cache
+     exhaustion without kernel OOM panics.
 3. **Track 3: Stress** - Evaluates the fairness mixes under extreme contention.
-   * **Run 3.1: Stress (Light)** - Emulates Fairness (Light) under heavy CPU
-     scheduling contention (simulating background trace profiling overhead).
-   * **Run 3.2: Stress (Heavy)** - Emulates Fairness (Heavy) under combined
-     CPU load and kernel memory pressure (`k mem` Warning state).
+   * **Run 3.1: Stress (Light)** (`stress_light`) - Emulates Fairness (Light)
+     under heavy CPU scheduling contention (simulating background trace
+     profiling overhead).
+   * **Run 3.2: Stress (Heavy)** (`stress_heavy`) - Emulates Fairness (Heavy)
+     under combined CPU load and simulated memory pressure (`Warning` level).
 
 ---
 
@@ -95,17 +106,18 @@ The suite evaluates 3 core tracks across Light and Heavy concurrency mixes:
 
 ## Usage
 
-To run the orchestrated test suite across all evaluation tracks:
+To run the orchestrated test suite across all evaluation tracks (note the GN
+package name is `io-stress-test-gn`, while Bazel uses `io-stress-test`):
 ```bash
-fx test fuchsia-pkg://fuchsia.com/io-stress-test#meta/io_stress_suite.cm
+fx test io_stress_suite
 ```
 
 To run a specific evaluation track (e.g. `fairness`, `correctness`, or `stress`):
 ```bash
-fx test fuchsia-pkg://fuchsia.com/io-stress-test#meta/io_stress_suite.cm -- --track fairness
+fx test io_stress_suite -- --track fairness
 ```
 
 For manual one-off experimentation with specific workload combinations, you can invoke the standalone `io_stress` component directly:
 ```bash
-fx test fuchsia-pkg://fuchsia.com/io-stress-test#meta/io_stress.cm -- random --rate-mibs 1 + sequential
+ffx test run --realm /core/testing/system-tests fuchsia-pkg://fuchsia.com/io-stress-test-gn#meta/io_stress.cm -- random --rate-mibs 1 + sequential
 ```

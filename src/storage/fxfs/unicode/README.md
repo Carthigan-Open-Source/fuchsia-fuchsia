@@ -1,11 +1,12 @@
 # Unicode NFD normalization and casefolding
 
-This directory contains two libraries:
+This directory contains a host generator tool and Rust libraries:
 
-`generator` consumes Unicode's official UCD dataset and produces `unicode_gen.rs`.
+`unicode_gen_builder` consumes Unicode's official UCD dataset and produces
+`unicode_gen.rs`.
 As of June 2024, this is around 25kiBi for UCD version 12.1.0.
 
-`unicode` makes use of this data set to provide :
+`fxfs_unicode` makes use of this data set to provide:
   * NFD normalization
   * Case folding
   * Default ignorable character mappings.

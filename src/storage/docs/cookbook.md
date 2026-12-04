@@ -7,7 +7,7 @@ intended audience is members of the Storage team, filesystem developers, et cete
 
 ```shell
 touch /tmp/blk.bin
-truncate /tmp/blk.bin $((1024 * 1024 * 64))
+truncate -s $((1024 * 1024 * 64)) /tmp/blk.bin
 fx qemu -kN -- -drive file=/tmp/blk.bin,index=0,media=disk,cache=directsync
 ```
 
@@ -17,18 +17,20 @@ The above 64M block device will then appear as a block device in Fuchsia (and ca
 ## Reformatting a block device
 
 Note that this is destructive and can only be done on a block device which isn't currently mounted.
+`mkfs` (via `fs_realm`) currently requires a legacy devfs `device_controller` path, which modern
+DFv2 block drivers (including QEMU's AHCI driver) do not expose.
 
 Note: These commands are all run from the Fuchsia shell.
 
 ```shell
-# First, find the path to the block device.
+# First, list known block devices.
 lsblk
 ...
-001  64M                                              /dev/sys/platform/pci/00:1f.2/ahci/sata0/block
+001  64M                                              /svc/fuchsia.hardware.block.volume.Service/001
 ...
 
-# Format it!
-mkfs /dev/sys/platform/pci/00:1f.2/ahci/sata0/block <fs_type>
+# Format a legacy devfs block device:
+mkfs <DEVFS_PARTITION_PATH>/device_controller <fs_type>
 ```
 
 ## Mounting a filesystem
@@ -38,19 +40,20 @@ purposes. The mount command can launch filesystems and place them in the `/mnt` 
 they can be accessed with that path prefix.
 
 Note that this can only be done on a block device which isn't currently mounted, and which is
-formatted appropriately.
+formatted appropriately. Like `mkfs`, `mount` via `fs_realm` currently requires a legacy devfs
+`device_controller` path.
 
 Note: These commands are all run from the Fuchsia shell.
 
 ```shell
-# First, find the block device.
+# First, list known block devices.
 lsblk
 ...
-001  64M                                              /dev/sys/platform/pci/00:1f.2/ahci/sata0/block
+001  64M                                              /svc/fuchsia.hardware.block.volume.Service/001
 ...
 
-# Mount it!
-mount /dev/sys/platform/pci/00:1f.2/ahci/sata0/block /mnt/minfs
+# Mount a legacy devfs block device:
+mount <DEVFS_PARTITION_PATH>/device_controller /mnt/minfs
 
 # Use it!
 echo "hello world!" >> /mnt/minfs/file

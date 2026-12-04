@@ -3,9 +3,13 @@
 Warning: All of the following tests are destructive, and they may not
 ask for confirmation before executing. Run at your own risk.
 
+Note: Make sure the target block device is not mounted or in use by `fshost`
+before running destructive tests against it.
+
 ## Protocol testing
 
-`blktest` is an integration that may be used to check adherence to the block protocol.
+`blktest` is an integration test that may be used to check adherence to the
+block protocol.
 
 ```shell
 $ blktest -d /block/000/fuchsia.storage.block.Block
@@ -13,32 +17,13 @@ $ blktest -d /block/000/fuchsia.storage.block.Block
 
 ## Filesystem testing
 
-`fs-test` is a filesystem integration test suite that can be used to verify
-Fuchsia filesystem correctness on a filesystem.
-
-To avoid racing with the auto-mounter, it is recommended to run this
-test with the assembly override:
-
-```
---assembly-override '//products/core/*=//local:disable_automount'
-```
-
-with a `//local/BUILD.gn` file as follows:
-
-```
-import("//build/assembly/developer_overrides.gni")
-
-assembly_developer_overrides("disable_automount") {
-  platform = {
-    storage = {
-      disable_automount = false
-    }
-  }
-}
-```
+The filesystem integration test suites (`//src/storage/fs_test`) run as
+hermetic component tests against ramdisk/ram-nand devices (for example,
+`fxfs-fs-tests`, `minfs-fs-tests`, and `f2fs-fs-tests`) and can be run with
+`fx test`:
 
 ```shell
-$ /boot/test/fs/fs-test -d /block/000/fuchsia.storage.block.Block -f minfs
+$ fx test fxfs-fs-tests
 ```
 
 ## Correctness testing

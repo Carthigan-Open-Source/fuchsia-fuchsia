@@ -32,7 +32,7 @@ Debian guest based Linux compatibility tests
 >   prebuilt/virtualization/packages/debian_guest/images/x64 x64
 
 * Build configuration
-> $ fx set core.x64 --with //src/storage/f2fs:tests
+> $ fx set core.x64 --with //src/storage/f2fs:tests-involving-guests
 
 * Run the test
-> $ fx test f2fs-compatibility-test
+> $ fx test f2fs-compatibility-test-pkg

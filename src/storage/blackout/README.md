@@ -22,16 +22,17 @@ All blackout tests follow the same pattern:
  - Interrupt that load generation. The tests support the following modes -
    - "None" - no reboot between load gen and verification. In this case, the test should have an
      end condition so it exits.
-   - "Soft-Reboot" - runs `power reboot` on the device.
+   - "Soft-Reboot" - triggers a soft reboot of the device.
    - "Hard-Reboot" - in infra, this will use the DMC to issue a power cycle to the device harness.
-   - "Suspend-Resume" - in progress.
+   - "idle-suspend-timer-resume" - suspends the device and resumes via a timer (requires
+     `resume_timer_duration_sec` in `user_params`).
  - Verify that the filesystem is consistent. This likely runs fsck.
 
-The host-side harness, in `host/blackout.py`, uses the lacewing framework, and can run any blackout
-test. It takes a set of configuration options.
+The host-side harness, in `host/tests/blackout.py`, uses the lacewing framework, and can run any
+blackout test. It takes a set of configuration options.
 
  - `component_name` - the name blackout should create the component with. This likely includes the
-   dynamic component group name, e.g. `//core/ffx-laboratory:blackout-target`
+   dynamic component group name, e.g. `/core/testing/storage-tests:blackout-target`
  - `component_url` - the actual test component to run. This test component should implement the
    `fuchsia.blackout.test.Controller` interface, and something has to include it in the build
    graph.

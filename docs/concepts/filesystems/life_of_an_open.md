@@ -15,7 +15,7 @@ Where does that request go?
 ## Standard Library: Where 'open' is defined
 
 The ‘open’ call is a function, provided by a [standard library](/docs/concepts/kernel/libc.md). For
-C/C++ programs, this will normally be declared in `unistd.h`, which has a
+C/C++ programs, this will normally be declared in `fcntl.h`, which has a
 backing definition in [libfdio](/sdk/lib/fdio/).
 For Go programs, there is an equivalent (but distinct) implementation in the Go
 standard library. For each language and runtime, developers may opt into their
@@ -95,14 +95,12 @@ for exploitation.
 
 The [FIDL IO protocol](https://fuchsia.dev/reference/fidl/fuchsia.io)
 describes the wire-format of what these bytes and handles should actually mean
-when transmitted between two entities. The protocol describes things like
-“expected number of handles”, “enumerated operation”, and “data”. In our case,
-`open("foo")` creates an `Open` message, and sets the “data” field of the FIDL
-message to the string “foo”. Additionally, if any flags are passed to
-open (such as `O_RDONLY, O_RDWR, O_CREAT`, etc) these flags would be placed in
-the “arg” field of the FIDL structure. However, if the operation was changed
-(to, for example, `write`), the interpretation of this message would be
-altered.
+when transmitted between two entities. In our case, `open("foo")` sends a
+`fuchsia.io.Directory.Open` message containing the path `"foo"`, flags
+translated from POSIX flags (such as `O_RDONLY`, `O_RDWR`, and `O_CREAT`), and
+the server end of a newly created channel. Different operations in `fuchsia.io`
+(such as reading or writing a file) use their own FIDL ordinals and message
+layouts.
 
 Exact byte agreement at this layer is critical, as it allows communication
 between drastically different runtimes: **processes that understand FIDL can
@@ -162,29 +160,26 @@ their handles are registered with a server-side Zircon **port** that waits for
 their underlying handles to be **readable** (implying a message has arrived) or
 **closed** (implying they will never receive more messages). This object, which
 dispatches incoming requests to appropriate handles, is known as the dispatcher.
-It is responsible for redirecting incoming messages to a callback function,
-along with some previously-supplied “iostate” representing the open connection.
+It is responsible for redirecting incoming messages to the server connection
+object bound to that channel.
 
-For C++ filesystems using libfs, this callback function is called
-`vfs_handler`, and it receives a couple key pieces of information:
+For C++ filesystems using the [C++ VFS](/src/storage/lib/vfs/cpp), each open
+channel is bound to a FIDL server connection object (for directories or files).
+Rust filesystems using the [Rust VFS](/src/storage/lib/vfs/rust) (such as Fxfs)
+take a similar approach, serving each open channel with an asynchronous task
+driving a connection object over the channel's FIDL request stream. In both
+implementations, the connection object holds the per-connection state:
 
-  * The FIDL message, provided by the client (or artificially constructed
-    by the server to appear like a “close” message, if the handle was closed)
-  * The I/O state representing the current connection to the handle (passed as the
-    “iostate” field, mentioned earlier).
+  * The seek pointer within the file (or directory traversal position, if
+    `ReadDirents` has been used)
+  * The rights granted to this connection
+  * A reference to the underlying node (a Vnode in C++, or an open node in
+    Rust), which may be shared between multiple clients or file descriptors
 
-`vfs_handler` can interpret the I/O state to infer additional information:
-
-  * The seek pointer within the file (or within the directory, if readdir has been used)
-  * The flags used to open the underlying resource
-  * The Vnode, which represents the underlying object (and may be shared between
-    multiple clients, or multiple file descriptors)
-
-This handler function, equipped with this information, acts as a large
-“switch/case” table, redirecting the FIDL message to an appropriate function
-depending on the “operation” field provided by the client. In the open case, the
-`Open` ordinal is noticed as the operation, so (1) a handle is expected, and
-(2) the ‘data’ field (“foo”) is interpreted as the path.
+The generated FIDL bindings inspect the message ordinal and dispatch the
+request to the corresponding handler on the connection object. In the open
+case, the directory connection's `Open` handler is invoked with the requested
+path (`"foo"`), flags, options, and the new channel handle.
 
 ### VFS layer {:#vfs-layer}
 
@@ -236,27 +231,25 @@ vnodes, although they are discussed in a section on [filesystem
 mounting](/docs/concepts/filesystems/filesystems.md#mounting).
 
 Let’s assume `lookup` successfully found the “foo” Vnode. The filesystem server
-will proceed to call the VFS interface “Open”, verifying that the requested
-resource can be accessed with the provided flags, before calling “GetHandles”
-asking the underlying filesystem if there are additional handles required to
-interact with the Vnode. Assuming the client asked for the “foo” object
-synchronously (which is implied with the default POSIX open call), any
-additional handles required to interact with “foo” are packed into a small FIDL
-description object and passed back to the client. Alternatively, if "foo" had
-failed to open, a FIDL description object would still be returned, but with the
-“status” field set to an error code, indicating failure. Let’s assume the “foo”
-open was successful. The server will proceed to create an “iostate” object for
-“foo” and register it with the dispatcher. Doing so, future calls to “foo” can
-be handled by the server. “Foo” has been opened, the client is now ready to send
-additional requests.
+validates that the requested resource can be opened with the provided flags and
+rights, negotiates the node protocol, and binds a new connection object for
+"foo" to the client-provided channel on the dispatcher. If the client requested
+a synchronous open response (via `fuchsia.io.Flags.FLAG_SEND_REPRESENTATION`,
+as used by POSIX `open`), the server sends an `OnRepresentation` event on the
+new channel containing the node's representation (including any
+protocol-specific handles or requested attributes). Conversely, if opening
+"foo" failed, the server closes the new channel with an error epitaph
+indicating the failure status. Once the connection is registered with the
+dispatcher, "foo" has been opened and the client is ready to send additional
+requests.
 
-From the client’s perspective, at the start of the “Open” call, a path and
-handle combination was transmitted over the CWD handle to a remote filesystem
-server. Since the call was synchronous, the client proceeded to wait for a
-response on the handle. Once the server properly found, opened, and initialized
-I/O state for this file, it sent back a “success” FIDL description object. This
-object would be read by the client, identifying that the call completed
-successfully. At this point, the client could create an fdio object
+From the client's perspective, at the start of the `Open` call, a path and
+channel handle were transmitted over the CWD handle to a remote filesystem
+server. Since the call was synchronous, the client proceeded to wait for an
+`OnRepresentation` event (or channel-close epitaph) on the new channel. Once the
+server properly found, opened, and bound a connection for this file, it sent
+back `OnRepresentation`. This event is read by the client, identifying that the
+call completed successfully. At this point, the client creates an fdio object
 representing the handle to “foo”, reference it with an entry in a file
 descriptor table, and return the fd back to whoever called the original “open”
 function. Furthermore, if the client wants to send any additional requests

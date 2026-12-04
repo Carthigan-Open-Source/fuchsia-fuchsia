@@ -3,8 +3,8 @@
 This stressor is designed to be run as a component. It continually stresses the filesystem
 (whatever persistent storage happens to be configured) with various random operations.
 
-There are two variants that are different enough to warrant different binaries.
-By default the 'gentle' stressor will be used.
+There are two runtime modes (`Gentle` and `Aggressive`) within the same binary/component,
+selected via `/data/config.json`. By default the `Gentle` mode is used.
 
 ## Gentle variant
 
@@ -19,11 +19,11 @@ immediately. Pair with a `data` volume byte limit (`data_maximum_bytes`) on shar
 when `/blob` needs guaranteed headroom for OTAs.
 
 To include it, you will need to use a product that includes a session, such as `workbench_eng`.
-Make sure the package is included in the base or cache set, e.g. add the following to your `fx set`
+Make sure the package is included in the package set, e.g. add the following to your `fx set`
 invocation:
 
 ```
---with-base //src/storage/stressor
+--with //src/storage/stressor
 ```
 
 You can then launch it with:
@@ -40,10 +40,10 @@ You can monitor its progress using `fx log`.
 ## Aggressive variant
 
 This is designed to run in the background and induce significant device activity that is not cache
-friendly. This will perform open-read-close, open-write-close and delete operations.
-This version creates 10000 files to stay above `DIRENT_CACHE_LIMIT` (8000) and always reads from
-the oldest file to ensure that reads don't end up hitting cached handles which may have a warm page
-caches.
+friendly. This will perform open-read-close, open-write-close and truncate operations.
+This version creates 4000 files to stay above `DIRENT_CACHE_LIMIT` (2000) and selects randomly from
+the oldest files outside `DIRENT_CACHE_LIMIT` to ensure that reads don't end up hitting cached
+handles which may have warm page caches.
 
 The aim of this variant here is to provide a load source that exacerbates fragmentation of files and
 free space to allow for benchmarking of improvements in this area. It is enabled the same as the
@@ -67,13 +67,13 @@ You can monitor its progress using `fx log`.
 
 Note that this variant is designed to fill up the disk.
 If you don't make the disk large enough, it is unlikely that many files will be large enough to
-write out all 10000 files with a sufficiently large size.
+write out all 4000 files with a sufficiently large size.
 It may be useful to start the emulator with a larger image size. e.g. 800MB-2GiB:
 
 ```
 $ fx build
-$ IMAGE_SIZE=838860800 fx qemu -k -N -a x64 -c -y # 800MiB
-$ IMAGE_SIZE=4294967296 fx qemu -k -N -a x64 -c -y # 4GiB
+$ IMAGE_SIZE=838860800 fx qemu -k -N -a x64 # 800MiB
+$ IMAGE_SIZE=4294967296 fx qemu -k -N -a x64 # 4GiB
 ```
 
 You can inspect the logical and device IO ratios for the data partition via:

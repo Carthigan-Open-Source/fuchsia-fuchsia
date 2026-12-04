@@ -5,14 +5,13 @@ Fxfs has rustdoc style documentation which can be generated and opened with
 commands like:
 
 ```shell
-# Configure the build to generate cargo output.
-$ fx set core.x64 --with //src/storage/fxfs:tests --cargo-toml-gen
-# Rebuild to actually generates cargo .toml files.
-$ fx build
-# Generate rustdoc.
+# Configure the build to include rustdoc targets.
+$ fx set core.x64 --with //src/storage/fxfs:tests --args=include_rustdoc=true
+# Build and link rustdoc.
 $ fx rustdoc-link //src/storage/fxfs:lib
 ```
 
-Note: The last line prints the documentation location, which depends on target.
+Note: Generated documentation is written to `<build_dir>/docs/rust/doc` (for
+example, `out/default/docs/rust/doc`).
 
 [RFC]: /docs/contribute/governance/rfcs/0136_fxfs.md

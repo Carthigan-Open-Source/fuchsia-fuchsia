@@ -102,31 +102,45 @@ the server validates and understands.
 In the case of files, directories, devices, and services, these operations use the
 FIDL protocol.
 
-As an example, to seek within a file, a client would send a `Seek`
-message with the desired position and “whence” within the FIDL message, and the
-new seek position would be returned. To truncate a file, a `Truncate`
-message could be sent with the new desired filesystem, and a status message
-would be returned. To read a directory, a `ReadDirents` message could be
-sent, and a list of direntries would be returned. If these requests were sent to
-a filesystem entity that can’t handle them, an error would be sent, and the
-operation would not be executed (like a `ReadDirents` message sent to a text
-file).
+As an example, to seek within a file, a client would send a `Seek` message with
+the desired position and "whence" within the FIDL message, and the new seek
+position would be returned. To truncate a file, a `Resize` message could be sent
+with the new desired file size, and a status message would be returned. To read
+a directory, a `ReadDirents` message could be sent, and a list of direntries
+would be returned. If these requests were sent to a filesystem entity that can't
+handle them, an error would be sent, and the operation would not be executed
+(like a `ReadDirents` message sent to a text file).
 
 ### Memory Mapping
 
 For filesystems capable of supporting it, memory mapping files is slightly more
-complicated. To actually “mmap” part of a file, a client sends an “GetVmo”
-message, and receives a Virtual Memory Object, or VMO, in response. This object
-is then typically mapped into the client’s address space using a Virtual Memory
-Address Region, or VMAR. Transmitting a limited view of the file’s internal
-“VMO” back to the client requires extra work by the intermediate message
-passing layers, so they can be aware they’re passing back a server-vendored
-object handle.
+complicated. To actually "mmap" part of a file, a client sends a
+`GetBackingMemory` message, and receives a Virtual Memory Object, or VMO, in
+response. This object is then typically mapped into the client's address space
+using a Virtual Memory Address Region, or VMAR. Transmitting a limited view of
+the file's internal "VMO" back to the client requires extra work by the
+intermediate message passing layers, so they can be aware they're passing back a
+server-vendored object handle.
 
 By passing back these virtual memory objects, clients can quickly access the
 internal bytes representing the file without actually undergoing the cost of a
 round-trip IPC message. This feature makes mmap an attractive option for
 clients attempting high-throughput on filesystem interaction.
+
+### Fast I/O via Zircon Streams
+
+For files backed by a pager-backed VMO (such as in Fxfs), filesystems can also
+return an optional Zircon [stream](/docs/reference/kernel_objects/stream.md)
+handle (`zx::Stream`) when opening a file. A stream wraps the file's underlying
+VMO with a kernel-maintained seek offset, allowing clients to perform reads,
+writes, and seeks directly via kernel syscalls without FIDL IPC round-trips to
+the filesystem server.
+
+Client libraries such as `fdio` and `zxio` automatically use the stream handle
+when present to implement POSIX I/O operations with low overhead, while the
+kernel coordinates demand paging and writeback with the filesystem. The client
+must keep the file's FIDL channel open for as long as the stream handle is in
+use.
 
 ### Other Operations acting on paths
 
@@ -141,24 +155,23 @@ location. This complicates their usage: if a call to “rename(‘/foo/bar’,
   * Open the parent directories of both paths
   * Operate on both parent directories and trailing pathnames simultaneously
 
-To satisfy this behavior, the VFS layer takes advantage of a Zircon concept
-called “cookies”. These cookies allow client-side operations to store open
-state on a server, using a handle, and refer to it later using that same
-handles. Fuchsia filesystems use this ability to refer to one Vnode while
-acting on the other.
+To satisfy this behavior, the VFS layer uses opaque Zircon event handles as
+directory tokens. A filesystem server can associate an event handle's kernel
+object ID (koid) with an open directory connection so that a client can pass
+that handle back later to refer to one Vnode while acting on another.
 
 These multi-path operations do the following:
 
   * Open the parent source vnode (for “/foo/bar”, this means opening “/foo”)
   * Open the target parent vnode (for “baz”, this means opening the current
     working directory) and acquire a vnode token using the operation
-    `GetToken`, which is a handle to a filesystem cookie.
+    `GetToken`, which returns an opaque Zircon handle associated with the
+    directory on the server.
   * Send a “rename” request to the source parent vnode, along with the source
     and destination paths (“bar” and “baz”), along with the vnode token acquired
     earlier. This provides a mechanism for the filesystem to safely refer to the
-    destination vnode indirectly -- if the client provides an invalid handle, the
-    kernel will reject the request to access the cookie, and the server can return
-    an error.
+    destination vnode indirectly -- if the client provides an unknown or invalid
+    token handle, the server rejects it and returns an error.
 
 ## Filesystem Lifecycle
 
@@ -167,7 +180,7 @@ These multi-path operations do the following:
 [`fshost`](/docs/concepts/filesystems/fshost.md) discovers block devices and
 manages Fuchsia's componentized storage stack. Partition managers (`gpt2`),
 multi-volume containers (`fxfs` and `fvm2`), and single-volume filesystems
-(`blobfs`, `minfs`, `f2fs`, and `memfs`) run as components controlled via
+(`f2fs`, `memfs`, and legacy `minfs`) run as components controlled via
 [`fuchsia.fs.startup.Startup`](/src/storage/fidl/fuchsia.fs.startup/startup.fidl)
 (and `fuchsia.fs.startup.Volumes` for multi-volume containers). `fshost` exposes
 the mounted filesystem roots to the rest of the system through static capability
@@ -192,7 +205,8 @@ intending to satisfy a variety of distinct needs.
 [Fxfs](/src/storage/fxfs) is Fuchsia's default persistent, log-structured,
 multi-volume filesystem written in Rust. Managed by
 [`fshost`](/docs/concepts/filesystems/fshost.md), a single Fxfs container hosts
-a content-addressed `blob` volume (Fxblob) for software packages, an
+a content-addressed `blob` volume
+([Fxblob](/docs/concepts/filesystems/fxblob.md)) for software packages, an
 `unencrypted` volume for wrapped key metadata, an encrypted `data` volume
 backed by [`fxfs-crypt`](/src/storage/crypt/fxfs), and optional application
 volumes.
@@ -215,23 +229,16 @@ when managed by `fvm2`. For ease of use, MinFS also supplies tools: `mkfs` for
 formatting, `fsck` for verification, as well as `mount` and `umount` for adding
 and removing MinFS filesystems from the command line.
 
-### Blobfs: An immutable, integrity-verifying package storage filesystem
+### Fxblob: An immutable, integrity-verifying package storage volume
 
-[Blobfs](/src/storage/blobfs/bin/)
-is a simple, flat filesystem optimized for “write-once, then read-only” [signed
-data](/docs/concepts/security/merkleroot.md), such as
-[packages](/docs/concepts/packages/package.md).
-Other than two small prerequisites (file names, which are deterministic, content
-addressable hashes of a file’s Merkle Tree root, for integrity-verification)
-and forward knowledge of file size (identified to Blobfs by a call to
-“ftruncate” before writing a blob to storage), Blobfs appears like a
-typical filesystem. It can be mounted and unmounted, it appears to contain a
-single flat directory of hashes, and blobs can be accessed by operations like
-“open”, “read”, “stat” and “mmap”.
-
-On modern configurations, Fxfs's `blob` volume (Fxblob) serves this role;
-standalone BlobFS runs as a component managed by `fvm2` on FVM-based
-configurations.
+[Fxblob](/docs/concepts/filesystems/fxblob.md)
+([`/src/storage/fxfs/platform/src/fuchsia/fxblob`](/src/storage/fxfs/platform/src/fuchsia/fxblob))
+is the `blob` volume inside Fxfs, optimized for "write-once, then read-only"
+[signed data](/docs/concepts/security/merkleroot.md), such as
+[packages](/docs/concepts/packages/package.md). Blobs are stored in a flat
+directory addressed by their SHA-256 Merkle Tree root hash, written as RFC-0207
+delivery blobs, and read via demand paging with cryptographic Merkle
+verification on page-in.
 
 ### FVM {:#fvm}
 
@@ -249,10 +256,11 @@ partition is using the slice, and the virtual address of the slice within
 that partition. Under [`fshost`](/docs/concepts/filesystems/fshost.md), FVM
 runs as the `fvm2` component with integrated
 [zxcrypt](/docs/concepts/filesystems/zxcrypt.md) encryption for mutable data
-volumes, hosting BlobFS and MinFS on FVM-based builds.
+volumes on legacy FVM-based builds.
 
-The on-disk layout of the FVM looks like the following, and is declared
-[here](/src/storage/fvm/format.h#27).
+The on-disk layout of the FVM looks like the following, and is declared in the
+[Rust implementation](/src/storage/fvm/src/main.rs) (and documented in
+[format.h](/src/storage/fvm/format.h)).
 
 ```c
       +---------------------------------+ <- Physical block 0

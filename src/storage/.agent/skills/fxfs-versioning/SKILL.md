@@ -19,13 +19,15 @@ When modifying a versioned structure, follow this standard procedure (the
 "versioning dance"):
 
 1.  **Bump `LATEST_VERSION`**: Update the `LATEST_VERSION` constant in
-    [types.rs](src/storage/fxfs/src/serialized_types/types.rs).
+    [types.rs](/src/storage/fxfs/src/serialized_types/types.rs).
 2.  **Version the Structure**:
     - Copy the existing `FooV(N)` to `FooV(LATEST_VERSION)` (e.g., `FooV53` to
       `FooV55`).
     - **Clean the Legacy Type**: Remove extraneous traits (`Debug`, `Eq`,
-      `PartialEq`, `TypeFingerprint`, `Versioned`) from the older version
-      (`FooV(N)`).
+      `PartialEq`) from the older version (`FooV(N)`), while keeping
+      `TypeFingerprint` (required for both top-level and nested legacy types)
+      and `Versioned` (required for top-level types listed in
+      `versioned_types!`).
     - **Preserve Documentation on the Latest Version**: Ensure that
       `FooV(LATEST_VERSION)` retains all documentation comments (`///`) on the
       struct and its fields/variants.
@@ -42,10 +44,10 @@ When modifying a versioned structure, follow this standard procedure (the
       moved to `legacy` submodules if they are reachable from fuzzed types (like
       `ObjectValueV(N)`), otherwise fuzzer builds (`--cfg=fuzz`) will fail with
       `Arbitrary` trait derivation errors.
-    - **Visibility**: Remove `pub` from the legacy type's fields and from the
-      type itself in almost all cases. Nothing should use them except for the
-      deserialization `into()` chains (which are defined in the same module) and
-      other legacy version structs.
+    - **Visibility**: Keep top-level legacy types referenced by `types.rs` or
+      parent modules visible (`pub` or `pub(crate)`), while removing `pub` from
+      legacy fields or module-internal helper types that are only used within
+      the deserialization `into()` chains.
     - **Methods**: Methods should **always** remain on the unversioned type
       alias (e.g., `impl Foo { ... }`). Do not leave methods on the legacy
       struct (e.g., `impl FooV(N) { ... }`) unless a method is explicitly ONLY
@@ -95,11 +97,9 @@ When modifying a versioned structure, follow this standard procedure (the
       errors.
 5.  **Update Type Mappings**:
     - Add the new version mapping to the `versioned_types!` macro in
-      [types.rs](src/storage/fxfs/src/serialized_types/types.rs).
+      [types.rs](/src/storage/fxfs/src/serialized_types/types.rs).
 6.  **Verify via Type Fingerprints**:
     - Update the `TypeFingerprint` implementation for the latest version.
-    - Create a new type fingerprint test case in `tests.rs` to validate the new
-      version.
     - When bumping the version, you must add a new golden file for type
       fingerprints (`src/serialized_types/golden/NN.json.golden`).
     - Ensure `//src/storage/fxfs:type_fingerprints_golden_test` is in your GN
@@ -113,9 +113,10 @@ When modifying a versioned structure, follow this standard procedure (the
 7.  **Generate Golden Images (.zstd)**:
     - Regenerate the on-disk image test suite by running: `fx fxfs
       create_golden`.
-    - This creates a new `fxfs_golden.NN.0.img.zstd` file in `testdata/`. Ensure
-      you `git add` this new untracked file, along with adding it to
-      `testdata/images.gni`.
+    - This creates a new `fxfs_golden.NN.0.img.zstd` file in `testdata/` and
+      automatically updates `testdata/images.gni` and `testdata/images.bzl`.
+      Ensure you `git add` the new `.img.zstd` file along with both updated
+      files.
     - This ensures backwards compatibility and is required for CQ verification.
 
 ## Pruning Legacy Versions
@@ -127,12 +128,19 @@ with older devices.
 > **Breaking Change**: Deleting older versions prevents Fxfs from mounting filesystems created with those versions. This is an infrequent operation that requires official project coordination.
 
 1.  **Update Support Window**: Raise `EARLIEST_SUPPORTED_VERSION` in
-    [types.rs](src/storage/fxfs/src/serialized_types/types.rs).
+    [types.rs](/src/storage/fxfs/src/serialized_types/types.rs).
 2.  **Clean Codebase**: Remove legacy struct definitions and their associated
-    `From` conversion traits.
+    `From` conversion traits (note: do **not** remove older `BlobMetadata`
+    versions, because blobs are immutable and their metadata attribute is never
+    rewritten during compaction).
 3.  **Refresh Test Assets**:
     - Delete the obsolete `.zstd` golden image in `testdata/`.
     - Delete the obsolete `.json.golden` in `src/serialized_types/golden/`.
-    - Remove the corresponding entry from `images.gni`.
-4.  **Finalize**: Run `fx fxfs create_golden` to update the remaining images and
+    - Remove the corresponding entry from both `testdata/images.gni` and
+      `testdata/images.bzl`.
+4.  **Finalize**: Verify type fingerprints via
+    `//src/storage/fxfs:type_fingerprints_golden_test` (using
+    `update_goldens=true` if needed) and run `fxfs_golden_image_test`. Note that
+    `fx fxfs create_golden` only regenerates the `LATEST_VERSION` image and
+    `testdata/images.{gni,bzl}`; it does not update older golden images or type
     fingerprints.

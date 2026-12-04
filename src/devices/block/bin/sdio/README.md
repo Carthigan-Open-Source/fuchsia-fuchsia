@@ -21,7 +21,7 @@ prefix) or decimal (no prefix).
 
   Reads one byte from the given address and prints it in hexadecimal.
 
-- `sdio <device> write-byte <address>`
+- `sdio <device> write-byte <address> <byte>`
 
   Writes one byte to the given address.
 

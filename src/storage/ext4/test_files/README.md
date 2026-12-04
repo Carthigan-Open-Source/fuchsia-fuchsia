@@ -35,8 +35,9 @@ and multiple nested directories.
 
 * `1 KiB` Block Size
 * 2 block groups
-* largefile (inode 14) has extent tree with depth 2
-* sparsefile (inode 12) has extent tree with depth 2, logical blocks are not contiguous
+* largefile (inode 12) has extent tree with depth 2
+* sparsefile (inode 13) has extent tree with depth 2, logical blocks are not
+  contiguous
 * trailingzeropages has a small amount of data at the head, but is truncated to
   100000 bytes.
 
@@ -130,7 +131,7 @@ Test that we can parse symbolic links from a real ext4 image.
 
 #### Flags
 
-* 32 bit
+* 64 bit
 
 ### Directory Tree
 

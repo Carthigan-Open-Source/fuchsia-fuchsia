@@ -5,22 +5,22 @@ This document describes the storage stack's integration with Fuchsia's
 to investigate performance, interactions, and behaviour in the storage stack.
 
 For general background on how to use tracing, see
-[Recording a trace](/docs/development/tracing/tutorial/recording-a-fuchsia-trace.md).
+[Record and visualize a trace](/docs/development/tracing/tutorial/record-and-visualize-a-trace.md).
 
 ## Quick Start
 
 Run the following command to take a trace for investigating general storage
-issues:
+issues (add `blobfs` or `minfs` on legacy FVM configurations):
 
 ```
-ffx trace start --categories "storage,blobfs,kernel,kernel:sched,minfs,fxfs" --duration 10
+ffx trace start --categories "storage,fxfs,kernel,kernel:sched" --duration 10
 ```
 
 If you want to see detailed flows for page faults and user pager events, add the
 `kernel:vm` category as well:
 
 ```
-ffx trace start --categories "storage,blobfs,kernel,kernel:sched,kernel:vm,minfs,fxfs" --duration 10
+ffx trace start --categories "storage,fxfs,kernel,kernel:sched,kernel:vm" --duration 10
 ```
 
 Once the trace is complete, an `.fxt` file will be generated. Load this file in
@@ -28,33 +28,33 @@ Once the trace is complete, an `.fxt` file will be generated. Load this file in
 
 ## Storage Tracing
 
-Fuchsia's tracing system mainly deals with [durations]{trace-durations} and
-[flows]{trace-flows}. We can see both of these in use in the following example,
-where durations are the blocks of execution and flows are the arrows pointing
-between durations in different threads or processes:
+Fuchsia's tracing system mainly deals with
+[durations](/docs/development/tracing/trace_events.md#duration-event) and
+[flows](/docs/development/tracing/trace_events.md#flow-event). We can see both
+of these in use in the following example, where durations are the blocks of
+execution and flows are the arrows pointing between durations in different
+threads or processes:
 
-![Example trace](example_trace.png)
+![Example trace](trace_example.png)
 
 ### Trace durations
 
 Trace durations are the most common type of instrumentation. They record how
 long a given operation takes (measured both by wall time and CPU time).
 
-Each filesystem (blobfs, minfs, and fxfs) has instrumentation for a variety of common filesystem
-operations. For example, in blobfs, every block transaction is instrumented to
-record the duration (
-[source](https://cs.opensource.google/fuchsia/fuchsia/+/main:src/storage/blobfs/blobfs.h;l=97;drc=f14ae2556f5c35bf9f33f4cd7f1b6fb5a53dd80d)):
+Each filesystem (`fxfs`, as well as legacy `blobfs` and `minfs`) has
+instrumentation for a variety of common filesystem operations. For example, in
+the C++ transaction library, every block transaction is instrumented to record
+the duration
+([source](/src/storage/lib/vfs/cpp/transaction/device_transaction_handler.cc)):
 
-```
-  zx_status_t Transaction(BlockFifoRequest* requests, size_t count) final {
-    TRACE_DURATION("blobfs", "Blobfs::Transaction", "count", count);
-    return block_device_->FifoTransaction(requests, count);
-  }
+```cpp
+  TRACE_DURATION("storage", "DeviceTransactionHandler::RunRequests", "num", operations.size());
 ```
 
 Adding a new trace duration is simple. The `TRACE_DURATION` macro starts a new
 duration which ends when the current scope ends. Durations can take zero or more
-named paramenters, such as `count` in the example above. There is no performance
+named parameters, such as `num` in the example above. There is no performance
 overhead for trace durations when tracing is disabled, so feel free to use these
 liberally.
 
@@ -63,10 +63,10 @@ liberally.
 Flow events allow us to connect durations across threads or processes. This is
 useful for tracking asynchronous work. Currently, the block stack has basic
 support for trace flow events. Block operations which are performed through
-[libtransaction](/zircon/system/ulib/fs/transaction/) will automatically be
+[libtransaction](/src/storage/lib/vfs/cpp/transaction/) will automatically be
 annotated with trace flow IDs. When interacting directly with the block FIFO,
 trace flow IDs must be manually assigned (see
-[trace.h](/zircon/system/ulib/fs/transaction/trace.h) for details about how to
+[trace.h](/src/storage/lib/trace/trace.h) for details about how to
 generate appropriate IDs).
 
 When adding trace flows, all of the flow events must be contained within a
@@ -99,10 +99,9 @@ The following categories are useful for storage work:
 | kernel       | Kernel trace events. You almost always want this, since this provides the metadata for processes/threads. |
 | kernel:sched | Kernel scheduler information. You almost always want this, as it provides thread state. |
 | kernel:vm    | Trace events for page faults, which is useful for investigating fault performance. (This allows you to see the faulting thread.) |
-| blobfs       | Blobfs-specific trace events. |
-| minfs        | Minfs-specific trace events. |
 | fxfs         | Fxfs-specific trace events. |
-| zxcrypt      | zxcrypt-specific trace events. |
+| blobfs       | Legacy Blobfs-specific trace events. |
+| minfs        | Legacy Minfs-specific trace events. |
 | storage      | General storage trace events (block IO flows, for example) |
 
 ## Troubleshooting
@@ -113,5 +112,5 @@ Most likely the trace buffer was too small. You can increase the trace buffer
 size with the `--buffer-size` flag (units are MB):
 
 ```
-ffx trace start --categories "storage,blobfs,kernel,kernel:sched" --duration 5 --buffer-size 64
+ffx trace start --categories "storage,fxfs,kernel,kernel:sched" --duration 5 --buffer-size 64
 ```

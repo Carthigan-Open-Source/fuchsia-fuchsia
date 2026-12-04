@@ -4,11 +4,6 @@ Many filesystems support mtime (modification time) as an attribute on files.  In
 updated when a file's contents change, but intuition is easily beguiled and the actual semantics of
 mtime are much more subtle.  This document describes the semantics of mtime on Fuchsia filesystems.
 
-Warning: The semantics described in this document aren't implemented yet.  This document serves as a
-contract for ongoing implementation work.  If you come across this document and don't work on
-Storage, please ask us about the current state of mtime affairs, rather than assuming this document
-is an accurate description of the current state.
-
 ## Properties of modification time
 
 The following properties are guaranteed for mtime on Fuchsia:
@@ -42,7 +37,7 @@ None of the following are guaranteed properties of mtime on Fuchsia:
 
 * Mtime is not guaranteed to be monotonically increasing.  In practice, Fuchsia-native filesystems
   use the UTC time source, which does not guarantee monotonicity; see
-  <https://fuchsia.dev/fuchsia-src/concepts/time/utc/behavior>.
+  <https://fuchsia.dev/fuchsia-src/concepts/kernel/time/utc/behavior>.
 
 * Mtime has no guaranteed time precision.  In practice, Fuchsia-native filesystems use Zircon
   time objects which are nanosecond granularity, but there is no requirement for filesystems to
@@ -63,6 +58,6 @@ is not possible, the filesystem should ensure (via journalling) that the mtime u
 whenever the write is persisted (i.e. it should not be possible to observe the write without the
 mtime update).
 
-In the future, when we have writeback caching, the VFS will send one or more writes to the
-filesystem as part of the asynchronous flush of cached writes.  The first of these writes for a
-given file (during a given cache flush) should update the file mtime.
+With pager-backed writeback caching (as implemented in Fxfs), dirty writes are buffered in the
+file's pager-backed VMO and flushed asynchronously. The file's mtime is tracked as dirty and
+persisted alongside the flushed pages once per flush.

@@ -4,8 +4,8 @@ This is a bare bones library for read-only access to F2fs metadata and files.
 
 ## Filesystem Architecture
 
-F2fs has two 1kb superblocks at offset 1kb and 2kb. These point at the
-checkpoint segment.
+F2fs has two 3 KiB superblocks in blocks 0 and 1 at byte offsets 1 KiB (1024)
+and 5 KiB (4096 + 1024). These point at the checkpoint segment.
 
 There are two checkpoints. These contain the NAT bitmap which is the primary
 means by which on-disk consistency is preserved. Checkpoints have a
@@ -25,12 +25,13 @@ To avoid excessive flushing of the NAT to disk, there is a small cache of
 number of entries that will fit in a single block (the so-called "summary block").
 
 F2fs divides devices into two regions -- 'node' and 'data'.
-Internally F2fs has 3 write heads for each area named hot, warm and cold.
-Each of these write heads works on a segment at a time and calls them "current"
-segments. Summary blocks exist as the last block in "current" segments. The NAT
-summary block exists only in the "hot node" current segment. Because we are not
-writing to the filesystem, we can avoid but otherwise largely ignore the other
-"current" segments.
+Internally F2fs has 3 write heads for each area named hot, warm and cold, each
+working on an active ("current") segment at a time. Closed segments store their
+summary blocks in the Segment Summary Area (SSA), whereas active data segments'
+summary blocks -- including the "hot data" summary block that embeds the NAT
+journal -- are flushed into the checkpoint pack. Because we are not writing to
+the filesystem, we only need the NAT journal from the checkpoint pack's summary
+block and can largely ignore the other active segments.
 
 Lastly, a filesystem feature called 'compact summaries' allows for the NAT
 and SIT (Segment Information Table) along with per-segment summary information
@@ -60,12 +61,13 @@ derive a 64-byte per-file key.
 ### Filename encryption
 
 When a directory is marked as encrypted, entries in the directory are encrypted
-with aes256cts using an fscrypt HKDF that creates a key derived from the
-first 32 bytes of the per-file key.
+with AES-256-CTS using the first 32 bytes of the HKDF-derived 64-byte per-file
+key (or, when `INO_LBLK_32` is enabled, a 32-byte key derived from the main key
+and filesystem UUID).
 
-Filenames shorter than 16 bytes are padded to 16 bytes with nulls
-before being encrypted. If the filenames are still shorter than 32 bytes (the
-minimum required for cypher-text-stealing), then aes256cbc is used instead.
+Filenames are null-padded to a multiple of 16 bytes before being encrypted.
+For single-block filenames (up to 16 bytes after padding, where ciphertext
+stealing does not apply), plain AES-256-CBC is used.
 
 ### Symlinks
 
@@ -85,7 +87,7 @@ HKDF derived from the main key and nonce.
 
 ## Testing
 
-A custom, compact f2fs image will be submitted alongside this code as a
+A custom, compact f2fs image (`testdata/f2fs.img.zst`) is included for
 preliminary validation. Longer term, we should look at something like
 the code at `src/storage/f2fs/test/compatibility/compatibility.h` for
-end-to-end interoperability testing. See [this](http://b/399726386).
+end-to-end interoperability testing. See [this](https://fxbug.dev/399726386).

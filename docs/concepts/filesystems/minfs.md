@@ -1,13 +1,14 @@
 # MinFS
 
-MinFS is a simple, unix-like filesystem built for Zircon.
+MinFS is a legacy, simple, unix-like filesystem built for Zircon.
 
-It currently supports files up to 4 GB in size.
+It supports files up to 4 GB in size.
 
 Note: Modern Fuchsia products use
-[Fxfs](/docs/concepts/filesystems/filesystems.md#fxfs) by default. MinFS is
-retained for [FVM](/docs/concepts/filesystems/filesystems.md#fvm)-based
-configurations managed by [`fshost`](/docs/concepts/filesystems/fshost.md).
+[Fxfs](/docs/concepts/filesystems/filesystems.md#fxfs) instead. MinFS is
+retained only for legacy
+[FVM](/docs/concepts/filesystems/filesystems.md#fvm)-based configurations
+managed by [`fshost`](/docs/concepts/filesystems/fshost.md).
 
 ## Using MinFS
 

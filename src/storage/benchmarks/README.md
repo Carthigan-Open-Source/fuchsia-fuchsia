@@ -2,25 +2,25 @@
 
 ## Benchmarks
 
-There are 12 benchmarks that get run for every filesystem. The currently supported filesystems are
-Fxfs, F2fs, Memfs, and Minfs.
+The currently supported filesystems are Fxfs, F2fs, Memfs, Minfs, Blobfs, and Fxblob.
 
 ### IO Benchmarks
-The IO benchmarks are all of the combinations of read/write, sequential/random, and warm/cold. Every
-read/write call uses an 8KiB buffer and each operation is performed 1024 times spread across an 8MiB
-file. The benchmarks measure how long each read/write operation takes.
-* **Read**: makes `pread` calls to the file.
+The IO benchmarks cover combinations of read/write, sequential/random/sparse, and warm/cold
+(with sparse reads only having a cold variant). Except for sparse reads (which read across a ~2 GiB
+sparse file), every read/write call uses an 8KiB buffer and each operation is performed 1024 times
+spread across an 8MiB file. The benchmarks measure how long each read/write operation takes.
+* **Read**: makes `read` (for sequential) or `pread` (for random/sparse) calls to the file.
   * **Cold**: the file is written, the filesystem is remounted, then we measure the time to read the
     file.
   * **Warm**: same as cold but without remounting.
-* **Write**: makes `pwrite` call to the file.
+* **Write**: makes `write` (for sequential) or `pwrite` (for random) calls to the file.
   * **Cold**: we create a new file, then measure the time to write to it.
   * **Warm**: we create a new file, write to it (to populate it), then measure the time to write to
     it a second time.
 * **Sequential**: the reads/writes are performed sequentially from the start of the file to the end
   of the file.
-* **Sparse**: the reads/writes are performed linearly but sparsely, with large gaps where no data is
-  read/written between the accessed regions.
+* **Sparse**: reads are performed linearly but sparsely across a ~2 GiB sparse file, with large gaps
+  where no data is read between the accessed regions.
 * **Random**: the reads/writes are performed randomly across the entire file. Every part of the file
   is accessed exactly once.
 * **Fsync**: the fsync is performed for every write.
@@ -77,8 +77,9 @@ get the VMO for a blob within it. Notably, `OpenAndGetVmo` goes through the
 package directory as opposed to directly opening the blob through Blobfs/Fxblob,
 and thus allows us to more accurately measure open times via SWD.
 
-* `OpenAndGetVmoMetaFile` creates and opens a metafile (prefix "meta/" in the resource path).
-* `OpenAndGetVmoContentBlob` creates and opens a content blob (non-"meta" prefix in the
+* `OpenAndGetVmoMetaFile{Cold,Warm}` creates and opens a metafile (prefix "meta/" in the resource
+  path).
+* `OpenAndGetVmoContentBlob{Cold,Warm}` creates and opens a content blob (non-"meta" prefix in the
   resource path i.e. "data/").
 
 ## "Cold" Benchmarks
@@ -127,6 +128,11 @@ ffx emu start --net tap -H --uefi \
     third_party/android/platform/external/avb/test/data/atx_metadata.bin
 ```
 
-The set of benchmarks and filesystems can filtered with the `--filter` flag.
+The set of benchmarks and filesystems can be filtered with the `--filter` flag (passed after `--`),
+for example:
+
+```sh
+fx test fuchsia-pkg://fuchsia.com/storage-benchmarks#meta/storage-benchmarks.cm -- --filter <regex>
+```
 
 [fuchsia-criterion]: https://fuchsia.googlesource.com/fuchsia/+/HEAD/src/developer/fuchsia-criterion

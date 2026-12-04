@@ -1,21 +1,26 @@
-# Random access compression in BlobFS
+# Random access compression in Fxblob
 
-The BlobFS filesystem in Fuchsia transparently compresses files in order to save
-disk space. BlobFS supports a number of different compression strategies, with
-[zstd](https://facebook.github.io/zstd/) being the default.
+[Fxblob](/docs/concepts/filesystems/fxblob.md) (the `blob` volume in
+[Fxfs](/docs/concepts/filesystems/filesystems.md#fxfs), Fuchsia's default blob
+filesystem) transparently compresses blobs in order to save disk space. Fxblob
+supports storing blobs uncompressed or compressed with chunked
+[zstd](https://facebook.github.io/zstd/) or [LZ4](https://lz4.org/) via
+[`delivery_blob`](/src/storage/lib/delivery_blob/src/compression.rs).
 
 One downside of file compression is that it can prevent *random access* into
 files. For most compression algorithms, the entire contents must be read from
 disk and decompressed to access a single byte.
 
-For BlobFS, this is a particular challenge when files are demand paged. Demand
+For Fxblob, this is a particular challenge when files are demand paged. Demand
 paging allows a file to be partially loaded into memory, which saves system
 memory. Full-file compression prevents a file from being partially loaded.
 
-The [chunked-compression](/src/lib/chunked-compression/) format and library in
-Fuchsia breaks compressed files up into frames that can be independently
-decompressed. This allows BlobFS to implement demand paging of compressed files,
-since the file can be partially loaded and decompressed.
+The chunked-compression format (implemented in Rust in
+[`delivery_blob`](/src/storage/lib/delivery_blob/src/compression.rs) and in C++
+in [`chunked-compression`](/src/lib/chunked-compression/)) breaks compressed
+files up into frames that can be independently decompressed. This allows Fxblob
+to implement demand paging of compressed blobs, since a blob can be partially
+loaded and decompressed.
 
 This document describes the design of the chunked-compression format and
 explains its use in Fuchsia.
@@ -31,8 +36,8 @@ format and library:
 *   **Flexible decompression API**. The library was designed to give clients
     control over the seek table, so clients have fine grained control over which
     frames they decompress. This supports use cases like demand paging, where
-    the client (BlobFS) has more information about access patterns and can
-    control read-ahead and prefetch precisely by decompressing specific frames.
+    the blob pager has more information about access patterns and can control
+    read-ahead and prefetch precisely by decompressing specific frames.
 
     This is in contrast to a more managed API that hides the details of which
     frames contain which decompressed bytes.
@@ -49,10 +54,10 @@ format and library:
     or larger frames.
 
 *   **Comparable compression ratio to [zstd](https://facebook.github.io/zstd)**.
-    Since zstd was the current default compression algorithm for BlobFS at the
-    time of this document's writing, zstd's compression ratio is the baseline
-    which the chunked-compression library is benchmarked against. The overhead
-    due to framing and additional metadata must be minimal.
+    Since zstd was the default compression algorithm when this format was
+    originally designed, zstd's compression ratio is the baseline which the
+    chunked-compression library is benchmarked against. The overhead due to
+    framing and additional metadata must be minimal.
 
 *   **Configurable compression aggressiveness**. It must be possible to trade
     off slower compression speed in favor of better compression ratios.
@@ -61,7 +66,7 @@ format and library:
     chunked compression archives must be usable both on Fuchsia and on the
     compilation host (e.g. Linux), to enable the use of the library in the build
     toolchain. This is necessary to compress files at build-time, for example
-    when generating a base BlobFS image.
+    when generating a base blob image.
 
 The following are non-goals:
 
@@ -73,8 +78,9 @@ The following are non-goals:
 
 ### Archive format
 
-A chunked archive consists of a header followed by zero or more
-[zstd](https://facebook.github.io/zstd/) frames.
+A chunked archive consists of a header followed by zero or more chunks
+([zstd](https://facebook.github.io/zstd/) in V2; zstd or
+[LZ4](https://lz4.org/) in V3).
 
 #### Header
 
@@ -105,7 +111,10 @@ maps the compressed frames to decompressed space.
 ```
 
 The "Header CRC32" is computed based on the entire header, including the seek
-table.
+table. In V3 archives (supported by
+[`delivery_blob`](/src/storage/lib/delivery_blob/src/compression.rs)), byte 10
+of the header encodes the compression algorithm (`0` for zstd, `1` for LZ4; in
+V2 this byte is reserved/zero and frames always use zstd).
 
 ##### Seek table
 
@@ -128,10 +137,12 @@ Seek table entries are *contiguous* in decompressed space, but may be
 *discontiguous* in compressed space. This is to support adding alignment and
 padding to output files to improve storage access efficiency.
 
-A seek table can hold up to 1023 entries (which results in a 32KiB header) and
-must contain at least 1 entry (which results in a 64 byte header). Typically,
-compressed frames immediately follow the seek table (but the format supports the
-compressed frames starting at any offset past the end of the seek table).
+In V2, a seek table can hold up to 1023 entries (which results in a 32KiB
+header); V3 raises this limit to `u32::MAX` entries with a fixed 32KiB chunk
+size. An empty archive may contain 0 entries (which results in a 32 byte
+header). Typically, compressed frames immediately follow the seek table (but the
+format supports the compressed frames starting at any offset past the end of the
+seek table).
 
 ##### Seek table invariants
 
@@ -153,8 +164,9 @@ compressed frames starting at any offset past the end of the seek table).
 
 #### Compressed frames
 
-Each compressed frame in the file is a regular zstd compressed frame. A given
-frame will map to some contiguous chunk of bytes in the decompressed file.
+Each chunk in the archive is a regular zstd frame, a raw LZ4 block, or (for
+incompressible LZ4 chunks) raw uncompressed bytes. A given chunk maps to a
+contiguous range of bytes in the decompressed file.
 
 Any ranges of bytes in the file not covered by the seek table are ignored.
 
@@ -224,23 +236,23 @@ Decompressed Space            Compressed Space
 +-------+
 ```
 
-## Use in BlobFS
+## Use in Fxblob
 
-In BlobFS, files are compressed using the chunked compression library to
-facilitate random access and demand paging.
+In Fxblob, blobs arrive as chunked-compression
+[delivery blobs](/src/storage/lib/delivery_blob/) (V2 or V3) to facilitate
+random access and demand paging. When writing a compressed blob, Fxblob
+validates the archive header and seek table, strips the archive header, stores
+the compressed chunks as the blob's data, and persists the seek table metadata
+alongside the blob's Merkle tree leaves. For LZ4 blobs, incompressible chunks
+are stored raw at 4KiB boundaries so reads can bypass decompression.
 
-Currently, random access is only used when demand paging is enabled. With demand
-paging disabled, BlobFS will load and decompress the entire file on first
-access, buffering the file in memory while there are handles to the file.
-
-With demand paging enabled, BlobFS lazily loads in portions of files as they are
-accessed. BlobFS registers itself as the
-[pager](/docs/reference/kernel_objects/pager.md) for the VMO using the
-[zx_pager_create](/reference/syscalls/pager_create.md) syscall. When a
-non-present page is accessed in the VMO, a page fault occurs, which BlobFS
-handles.
-
-BlobFS looks up the decompressed frames containing the target page(s), and
-decompresses each frame. After decompressing each frame, the data is verified,
-and committed to the pager-backed VMO through the
+Blobs are lazily loaded as they are accessed using demand paging with a Zircon
+user [pager](/docs/reference/kernel_objects/pager.md)
+([zx_pager_create](/reference/syscalls/pager_create.md)). When a non-present
+page is accessed in a blob's VMO, a page fault occurs. The block driver reads
+and decompresses the chunk(s) covering the target page(s) using the blob's
+stored extent and seek table metadata, and the
+[blob pager](/src/storage/lib/blob_pager_and_verifier/) verifies the
+decompressed data against the Merkle tree before supplying the pages to the
+pager-backed VMO through the
 [zx_pager_supply_pages](/reference/syscalls/pager_supply_pages.md) syscall.

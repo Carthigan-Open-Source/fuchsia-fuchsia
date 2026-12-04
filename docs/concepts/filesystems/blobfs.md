@@ -1,5 +1,9 @@
 # BlobFS
 
+Note: BlobFS is a legacy filesystem retained only for [FVM][fvm-section]-based
+configurations. Modern Fuchsia products use [Fxblob][fxblob-doc] (the `blob`
+volume in [Fxfs][fxfs-section]) instead.
+
 **BlobFS** is a content-addressable filesystem optimized for write-once,
 read-often files, such as binaries and libraries. On [FVM][fvm-section]-based
 Fuchsia configurations, BlobFS stores software packages (modern configurations
@@ -260,4 +264,5 @@ BlobFS ([`/src/storage/blobfs`](/src/storage/blobfs)) runs as a component in
 
 [fvm-section]: /docs/concepts/filesystems/filesystems.md#fvm
 [fxfs-section]: /docs/concepts/filesystems/filesystems.md#fxfs
+[fxblob-doc]: /docs/concepts/filesystems/fxblob.md
 [fshost-doc]: /docs/concepts/filesystems/fshost.md

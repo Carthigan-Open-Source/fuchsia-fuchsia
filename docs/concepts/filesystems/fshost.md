@@ -87,10 +87,11 @@ In `eng` builds, `fshost` also publishes every discovered block device into
   resets.
 * **Fxfs (`#fxfs`, [`/src/storage/fxfs`][fxfs-src], default)**: Static child
   hosting:
-  * `blob` (Fxblob): Immutable Merkle-verified blobs exposed as `blob`,
-    `blob-exec`, and `fuchsia.fxfs.BlobCreator` (plus `MappingProvider` and
-    `Mapper` when `use_driver_blob_paging` is enabled). On boot, `fshost` also
-    installs any pending `blob-image` volume via `VolumeInstaller`.
+  * `blob` ([Fxblob][fxblob-doc]): Immutable Merkle-verified blobs exposed as
+    `blob`, `blob-exec`, `fuchsia.fxfs.BlobCreator`,
+    `fuchsia.storage.mapping.MappingProvider`, and
+    `fuchsia.storage.block.Mapper`. On boot, `fshost` also installs any pending
+    `blob-image` volume via `VolumeInstaller`.
   * `unencrypted`: Stores wrapped data keys (`keys/keymint.0` for `keymint`, or
     `keys/fxfs-data` for `tee`, `tee-transitional`, `tee-opportunistic`, and
     `null`).
@@ -115,10 +116,10 @@ In `eng` builds, `fshost` also publishes every discovered block device into
     `super_and_userdata` boards to format Fxfs before mounting (panicking to
     reboot on failure).
 * **FVM (`#fvm2`, [`/src/storage/fvm`][fvm-src], `fxfs_blob = false`)**: Static
-  child running [BlobFS][blobfs-doc] in `#blobfs-collection` and `data`
-  ([MinFS][minfs-doc] or F2FS) in `#fs-collection`, with integrated
-  [zxcrypt][zxcrypt-doc] encryption paired with `fshost`'s in-process
-  [`zxcrypt-crypt`][zxcrypt-crypt-src] library.
+  child for legacy FVM-based configurations, running [BlobFS][blobfs-doc] and
+  `data` ([MinFS][minfs-doc] or F2FS) filesystems in `#blobfs-collection` and
+  `#fs-collection`, with integrated [zxcrypt][zxcrypt-doc] encryption paired
+  with `fshost`'s in-process [`zxcrypt-crypt`][zxcrypt-crypt-src] library.
 * **MemFS (`#tmpfs`, [`/src/storage/memfs`][memfs-src])**: Static child backing
   the `tmp` directory capability.
 
@@ -202,6 +203,7 @@ on a non-Fxfs data filesystem.
 [fvm-src]: /src/storage/fvm
 [zxcrypt-crypt-src]: /src/storage/crypt/zxcrypt
 [memfs-src]: /src/storage/memfs
+[fxblob-doc]: /docs/concepts/filesystems/fxblob.md
 [blobfs-doc]: /docs/concepts/filesystems/blobfs.md
 [minfs-doc]: /docs/concepts/filesystems/minfs.md
 [zxcrypt-doc]: /docs/concepts/filesystems/zxcrypt.md

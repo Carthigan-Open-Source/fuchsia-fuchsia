@@ -1,6 +1,6 @@
 # Testing
 
-`test_ext4_server` is a utility component that can be used for testing of the
+`ext4_test_server` is a utility component that can be used for testing of the
 Ext4 library.
 
 Note that this test server exposes an ext4 filesystem with full read
@@ -30,6 +30,8 @@ This template will:
 1.  Include the `my_image.img` as a resource in the package, mapped to
     `data/ext4_image.img`.
 2.  Create a `fuchsia_package` containing the server and the image.
+
+Include `:ext4_test_pkg` in `subpackages` of your `fuchsia_test_package`.
 
 ### Component Manifest Integration
 

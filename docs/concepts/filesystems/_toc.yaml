@@ -14,7 +14,9 @@ toc:
   path: /docs/concepts/filesystems/minfs.md
 - title: "BlobFS"
   path: /docs/concepts/filesystems/blobfs.md
-- title: "Random access compression in BlobFS"
+- title: "Fxblob"
+  path: /docs/concepts/filesystems/fxblob.md
+- title: "Random access compression in Fxblob"
   path: /docs/concepts/filesystems/random-access-compression.md
 - title: "\"dot dot\" (..) considered harmful"
   path: /docs/concepts/filesystems/dotdot.md

@@ -21,17 +21,17 @@ This document describes the low-level implementation details of a writing a page
 Paged [Virtual Memory Objects](/docs/concepts/kernel/concepts.md) (VMOs) can be created and
 transferred in any way the implementation desires. Most mappings are created by filesystems which
 map memory in response to `GetBackingMemory` requests on the
-[fuchsia.io/File](/docs/reference/fidl/fuchsia.io) interface. (Most client programs will make this
-IPC request indirectly through the Posix `mmap` interface.)
+[fuchsia.io/File](https://fuchsia.dev/reference/fidl/fuchsia.io) interface. (Most client programs
+will make this IPC request indirectly through the Posix `mmap` interface.)
 
 ## Creating a pager-backed VMO
 
 For general setup:
 
-  * Create a [pager](/docs/reference/kernel_objects/pager) kernel object with
-    [zx\_pager\_create](/docs/reference/syscalls/pager_create) (or `zx::pager::create` in C++). This
-    object will be used to create individual VMOs. An example of this setup is in the
-    [paged_vfs.cc](/src/storage/lib/vfs/cpp/pager-backed.cc) implementation.
+  * Create a [pager](/docs/reference/kernel_objects/pager.md) kernel object with
+    [zx\_pager\_create](https://fuchsia.dev/reference/syscalls/pager_create) (or `zx::pager::create`
+    in C++). This object will be used to create individual VMOs. An example of this setup is in the
+    [paged_vfs.cc](/src/storage/lib/vfs/cpp/paged_vfs.cc) implementation.
 
   * Create a thread or pool of threads to respond to paging requests. You can use the
     [async loop](/sdk/lib/async/include/lib/async/cpp/paged_vmo.h), but if all your
@@ -40,10 +40,10 @@ For general setup:
     [pager\_thread\_pool.cc](/src/storage/lib/vfs/cpp/pager_thread_pool.cc) implementation.
 
 To create a pager-backed vmo, call
-[zx\_pager\_create\_vmo](/docs/reference/syscalls/pager_create_vmo) and supply the size, the port
-that you will use to wait on page requests, and a unique ID for your code to associate requests with
-(these are not used by the kernel; they will come out as the `key` in the `zx_port_packet_t` that
-you read from the port).
+[zx\_pager\_create\_vmo](https://fuchsia.dev/reference/syscalls/pager_create_vmo) and supply the
+size, the port that you will use to wait on page requests, and a unique ID for your code to
+associate requests with (these are not used by the kernel; they will come out as the `key` in the
+`zx_port_packet_t` that you read from the port).
 
 This pager-backed vmo should never be directly written or read to by the code backing the pager.
 Doing so will cause the kernel to try to page in the data which will re-enter the pager. This
@@ -67,10 +67,10 @@ below).
 
 If the paging data is executable code, it must be marked with the executable permission. Such
 permission is not generally available to user programs. Filesystems that need to vend executable
-pages will be passed a "vmex" [resource](/docs/reference/kernel_objects/resource). The clone is
+pages will be passed a "vmex" [resource](/docs/reference/kernel_objects/resource.md). The clone is
 marked executable by calling
-[zx\_replace\_as\_executable](/docs/reference/syscalls/vmo_replace_as_executable) to replace the
-clone's handle with one that has the executable permission.
+[zx\_vmo\_replace\_as\_executable](https://fuchsia.dev/reference/syscalls/vmo_replace_as_executable)
+to replace the clone's handle with one that has the executable permission.
 
 ## Responding to paging requests
 
@@ -87,8 +87,9 @@ complete.
 
 ### Reporting errors
 
-Pager errors are reported by calling [zx\_pager\_op\_range](/docs/reference/syscalls/pager_op_range)
-with `ZX_PAGER_OP_FAIL`. It is passed the pager-backed VMO handle, the offset and length originally
+Pager errors are reported by calling
+[zx\_pager\_op\_range](https://fuchsia.dev/reference/syscalls/pager_op_range) with
+`ZX_PAGER_OP_FAIL`. It is passed the pager-backed VMO handle, the offset and length originally
 requested by the kernel, and an error value. Importantly, the error value must be one of several
 known values (see the syscall documentation).
 
@@ -97,14 +98,16 @@ known values (see the syscall documentation).
 To supply data, the pager creates an "aux VMO" that holds the data being transmitted to the kernel
 for writing into the pager-backed vmo. This is a normal non-pager-backed VMO that is only used for the
 unique communication of data from a pager to the kernel. The pager then calls
-[zx\_pager\_supply\_pages](/docs/reference/syscalls/pager_supply_pages) with the aux vmo and the
-data range requested by the kernel in the page request.
+[zx\_pager\_supply\_pages](https://fuchsia.dev/reference/syscalls/pager_supply_pages) with the aux
+vmo and the data range requested by the kernel in the page request.
 
-Importantly, [zx\_pager\_supply\_pages](/docs/reference/syscalls/pager_supply_pages) enforces some
-requirements of the aux vmo, including that it must not be mapped during the call. You can populate
-it by mapping, writing to it, and then unmapping, or using `zx_vmo_write`. You can re-use the same
-aux vmo for every page request, or create a new one each time. The unique requirements of the aux
-vmo allow the pages of the aux vmo to be spliced into the pager-backed VMO without copying.
+Importantly, [zx\_pager\_supply\_pages](https://fuchsia.dev/reference/syscalls/pager_supply_pages)
+enforces some requirements on the aux vmo (for example, it cannot be physical, contiguous, or
+pager-backed, and the specified range cannot contain pinned pages; the region is decommitted after
+the call, though existing VMAR mappings remain valid for reuse). You can populate it by mapping and
+writing to it, or using `zx_vmo_write`. You can reuse the same aux vmo for every page request, or
+create a new one each time. The unique requirements of the aux vmo allow the pages of the aux vmo to
+be spliced into the pager-backed VMO without copying.
 
 Attempting to write directly into the pager-backed VMO, or even indirectly with `zx_vmo_write()` will cause
 pager requests and will reenter the pager. The use of the aux vmo and the special
@@ -134,6 +137,8 @@ Although not always necessary, it is also possible to cleanly detach such that t
 that no more pager requests will be forthcoming. To avoid races with already-queued page requests,
 this operation is a two-step process.
 
-  * The pager calls [zx\_pager\_detach\_vmo](/docs/reference/syscalls/pager_detach_vmo).
-  * The kernel will enqueue a port packet with the type `ZX_PAGER_VMO_COMPLETE` for that object.
-    After this message is received, no more messages will be received for that VMO.
+  * The pager calls
+    [zx\_pager\_detach\_vmo](https://fuchsia.dev/reference/syscalls/pager_detach_vmo).
+  * The kernel will enqueue a `ZX_PKT_TYPE_PAGE_REQUEST` port packet with command
+    `ZX_PAGER_VMO_COMPLETE` for that object. After this message is received, no more messages will
+    be received for that VMO.

@@ -97,7 +97,7 @@ containing an opcode, target Logical Unit Number (LUN), logical block address
 | **`REQUEST_SENSE`** | `0x03` | 6B | Retrieves sense key, ASC, and ASCQ after `CHECK_CONDITION`. |
 | **`INQUIRY`** | `0x12` | 6B | Queries vendor ID, product ID, revision, and VPD pages. |
 | **`MODE_SENSE_10`** | `0x5A` | 10B | Reads device mode pages (e.g. Caching Page). |
-| **`START_STOP_UNIT`** | `0x1B` | 6B | Changes LUN power condition (Active, Idle, PowerDown). |
+| **`START_STOP_UNIT`** | `0x1B` | 6B | Changes device power condition (`Active`, `UFS-Sleep`, `UFS-PowerDown`; sent to `UFS_DEVICE` W-LUN `0xD0`). |
 | **`READ_CAPACITY_10 / 16`** | `0x25 / 0x9E` | 10/16B | Queries block count and block size. |
 | **`READ_10 / READ_16`** | `0x28 / 0x88` | 10/16B | Reads logical blocks via PRDT DMA. |
 | **`WRITE_10 / WRITE_16`** | `0x2A / 0x8A` | 10/16B | Writes logical blocks via PRDT DMA. |

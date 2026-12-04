@@ -48,4 +48,4 @@ crox out/qemu/fxfs-0816704.mm_profdata
 ```
 
 A `chrome_profile.json` file will be created in the current working directory which can be viewed in
-[ui.perfetto.dev].
+<https://ui.perfetto.dev>.

@@ -77,25 +77,23 @@ compressor.Compress(input, input_len, output.get(), output.size(),
 There are a number of tunable parameters available to control compression
 behavior.
 
-| Parameter       | Explanation                   | Range                      |
-| --------------- | ----------------------------- | -------------------------- |
-| Level           | Controls how aggressive       | 1-21 (Default = 3)         |
-:                 : compression will              :                            :
-:                 : be.<br><br>Higher values      :                            :
-:                 : result in better compression  :                            :
-:                 : ratios, but result in an      :                            :
-:                 : exponential increase in       :                            :
-:                 : compression time.             :                            :
-| Chunk Size      | Controls the size of input    | 128k - 1M (Default = 128K) |
-:                 : data frames.<br><br>Larger    :                            :
-:                 : frames result in better       :                            :
-:                 : compression ratios, but allow :                            :
-:                 : for less granular access      :                            :
-:                 : during decompression.         :                            :
-| Header Checksum | Enables a checksum for the    | 0/1                        |
-:                 : file header and seek table.   :                            :
-| Frame Checksum  | Enables a per-frame checksum  | 0/1                        |
-:                 : for each frame of data.       :                            :
+| Parameter       | Explanation                   | Range                                         |
+| --------------- | ----------------------------- | --------------------------------------------- |
+| Level           | Controls how aggressive       | `MinCompressionLevel()` to `MaxCompressionLevel()` |
+:                 : compression will              : (Zstd min-max; Default = 3)                   :
+:                 : be.<br><br>Higher values      :                                               :
+:                 : result in better compression  :                                               :
+:                 : ratios, but result in an      :                                               :
+:                 : exponential increase in       :                                               :
+:                 : compression time.             :                                               :
+| Chunk Size      | Controls the size of input    | Multiple of 8 KiB, >= 8 KiB (Default = 8 KiB) |
+:                 : data frames.<br><br>Larger    :                                               :
+:                 : frames result in better       :                                               :
+:                 : compression ratios, but allow :                                               :
+:                 : for less granular access      :                                               :
+:                 : during decompression.         :                                               :
+| Frame Checksum  | Enables a per-frame checksum  | 0/1                                           |
+:                 : for each frame of data.       :                                               :
 
 ### Decompression
 
@@ -129,12 +127,13 @@ const void* header = InputDataHeader();
 size_t compressed_length = InputLength(); // Assume >kHeaderLength
 
 HeaderReader reader;
-SeekTable table = reader.Parse(header, kHeaderLength, compressed_length);
+SeekTable table;
+reader.Parse(header, kHeaderLength, compressed_length, &table);
 
 ChunkedDecompressor decompressor;
 
 size_t target_offset = TargetOffset();
-unsigned table_index = table.EntryForDecompressedOffset(TargetOffset()).get();
+unsigned table_index = table.EntryForDecompressedOffset(target_offset).value();
 const SeekTableEntry& entry = table.Entries()[table_index];
 fbl::Array<uint8_t> output(new uint8_t[entry.decompressed_size],
                                   entry.decompressed_size);
@@ -157,13 +156,14 @@ const void* input = InputData();
 size_t input_len = InputLength();
 
 HeaderReader reader;
-SeekTable table = reader.Parse(input, input_len, input_len);
+SeekTable table;
+reader.Parse(input, input_len, input_len, &table);
 
 size_t output_size = table.DecompressedSize();
 fbl::Array<uint8_t> output(new uint8_t[output_size], output_size);
 
-size_t bytes_witten;
-ChunkedDecompresor decompressor;
+size_t bytes_written;
+ChunkedDecompressor decompressor;
 decompressor.Decompress(table, input, input_len, output.get(), output.size(), &bytes_written);
 ```
 

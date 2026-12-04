@@ -41,17 +41,21 @@ from a previous storage format version to the latest storage format version.
    at the start of the list. For example, if the new major version is 4 then change this:
 
    ```
-   versioned_type! {
-     2.. => FooV2
+   versioned_types! {
+     Foo {
+       2.. => FooV2,
+     }
    }
    ```
 
    to this:
 
    ```
-   versioned_type! {
-     4.. => FooV4, // The new struct used for Fxfs 4.x and above
-     2.. => FooV2  // The old struct used for Fxfs 2.x and 3.x
+   versioned_types! {
+     Foo {
+       4.. => FooV4, // The new struct used for Fxfs 4.x and above
+       2.. => FooV2, // The old struct used for Fxfs 2.x and 3.x
+     }
    }
    ```
 
@@ -86,7 +90,7 @@ indicate an unintended breaking change.
 Since these converters are sometimes deleted from the tree (e.g. deleted after a
 recent breaking change), here are some historical examples of converters:
 
-*  [SuperBlock](https://osscs.corp.google.com/fuchsia/fuchsia/+/a25f54b46ae210a7f78a2809ad744274ba89fd6e:src/storage/fxfs/src/object_store/journal/super_block.rs;dlc=6d3abc59e3a434d717bad94201eeb80dace7266e) converter
+*  [SuperBlock](https://cs.opensource.google/fuchsia/fuchsia/+/a25f54b46ae210a7f78a2809ad744274ba89fd6e:src/storage/fxfs/src/object_store/journal/super_block.rs) converter
 
 *  [JournalRecord](https://fuchsia-review.googlesource.com/c/fuchsia/+/667484/3/src/storage/fxfs/src/object_store/journal.rs#132) converter
 
@@ -97,20 +101,24 @@ the filesystem from a previous storage format to the latest storage format. For 
 switching encryption mechanisms could be a breaking change. These types of changes are
 expected to be rare.
 
-1. Update all `versioned_type!` invocations to drop older versions e.g. change this:
+1. Update the `versioned_types!` invocation to drop older versions e.g. change this:
 
    ```
-   versioned_type! {
-     4.. => FooV4,
-     2.. => FooV2
+   versioned_types! {
+     Foo {
+       4.. => FooV4,
+       2.. => FooV2,
+     }
    }
    ```
 
    to simply this:
 
    ```
-   versioned_type! {
-     4.. => FooV4,
+   versioned_types! {
+     Foo {
+       4.. => FooV4,
+     }
    }
    ```
 
@@ -118,38 +126,47 @@ expected to be rare.
 2. Delete any existing `From<FooV1> for Foo` Fxfs converters in the tree, as we
    won't need them anymore.
 3. Similarly, delete any old structs (like `FooV1`).
-4. Bump the major component of `LATEST_VERSION` and set the minor component to zero.
+4. Bump the major component of `LATEST_VERSION` and set the minor component to zero,
+   and set `EARLIEST_SUPPORTED_VERSION` to the new `LATEST_VERSION`.
 5. For any structs being changed in this breaking change, bump their version to
    match the latest version e.g. if the major component of `LATEST_VERSION` is now 4,
    then change this:
 
    ```
-   versioned_type! {
-     2.. => FooV2,
+   versioned_types! {
+     Foo {
+       2.. => FooV2,
+     }
    }
    ```
 
    to this:
 
    ```
-   versioned_type! {
-     4.. => FooV4,
+   versioned_types! {
+     Foo {
+       4.. => FooV4,
+     }
    }
    ```
-5. Also bump the version of the `SuperBlock` to match the major component of
+6. Also bump the version of `SuperBlockHeader` to match the major component of
    `LATEST_VERSION` e.g. change this:
 
    ```
-   versioned_type! {
-     3.. => SuperBlockV3,
+   versioned_types! {
+     SuperBlockHeader {
+       3.. => SuperBlockHeaderV3,
+     }
    }
    ```
 
    to this:
 
    ```
-   versioned_type! {
-     4.. => SuperBlockV4,
+   versioned_types! {
+     SuperBlockHeader {
+       4.. => SuperBlockHeaderV4,
+     }
    }
    ```
 
@@ -177,15 +194,17 @@ explaining the unsupported version.
 ## Golden Images
 
 Golden images exist under "//src/storage/fxfs/testdata/".
-They are small (<10kB), compressed fxfs images from various versions of the filesystem.
+They are small (~200kB), compressed fxfs images from various versions of the filesystem.
 
 The images are generated via the command `fx fxfs create_golden` (for which code
 lives under `fxfs/tools/src/`).
 
-A host test loads the images and ensures that they can all be read.
+A Fuchsia test (`fxfs_golden_image_test`) loads the images and ensures that they can all be read.
 The test also ensures that there is an image for the current `LATEST_VERSION`.
 This test is part of CQ and will instruct the user to generate a new image if
 the version is bumped without also generating one in the same CL.
 
 Golden images are expected to exist until the versions they use are no longer
-supported at which time they can simply be deleted from the testdata directory.
+supported, at which time they can be deleted from the testdata directory
+(updating `testdata/images.gni` and `testdata/images.bzl` as well, or
+re-running `fx fxfs create_golden`).

@@ -59,11 +59,12 @@ sequence of events:
 5. Wait for the RPMB request to complete.
 6. Re-enable the command queue and resume normal operation.
 
-A second example is a Flush request.  Unlike an RPMB request, a Flush operation
-does not need to stop the submission of other standard queued requests, but it
-does require statefully submitting a sequence of commands.  This type of request
-does not block new I/O requests from being submitted, but it is run
-one-at-a-time in the async task loop to ensure proper sequencing.
+A second example is a Flush request.  Like an RPMB request, a Flush operation
+stops accepting new I/O submissions and drains active transfers while running
+one-at-a-time in the async task loop so that all preceding writes are completed
+before flushing the device cache.  Unlike an RPMB request, it does not need to
+disable and re-enable the command queue because the flush command is issued
+through the direct command (DCMD) slot.
 
 ### Interrupt Handling
 

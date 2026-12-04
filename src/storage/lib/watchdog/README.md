@@ -29,11 +29,11 @@ be used in most cases:
 
 ```C++
   // Following lines can go in some header file in Myfs
-  static const FsOperationType kMyfsAppendOperation(CommonFsOperation::Append,
-                                                      std::chrono::nanoseconds(100));
+  static const FsOperationType kMyfsAppendOperation(
+      FsOperationType::CommonFsOperation::Append, std::chrono::nanoseconds(100));
 
   // This may happen during mount or once per process lifetime.
-  auto watchdog = CreateWatchdog(kDefaultOptions);
+  auto watchdog = CreateWatchdog();
   EXPECT_TRUE(watchdog->Start().is_ok());
 
   // This can be somewhere in operations like read/write/append/...
@@ -42,7 +42,7 @@ be used in most cases:
 ```
 
 For better control or to print detailed operation specific information through
-OnTimeout(), one can have the following.
+OnTimeOut(), one can have the following.
 
 ```C++
   // In some header file in myfs

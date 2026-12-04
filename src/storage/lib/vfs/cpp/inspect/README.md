@@ -71,8 +71,8 @@ void FilesystemInspectData::Attach(inspect::Inspector inspector) {
   fs_inspect::NodeCallbacks callbacks = {
     .info_callback = [this]{ return this->info_data_; },
     .usage_callback = [this]{ return this->usage_data_; },
-    .volume_callback = [this]{ return this->volume_data_; },
-  }
+    .fvm_callback = [this]{ return this->fvm_data_; },
+  };
   // Once CreateTree returns, the above callbacks may be invoked asynchronously.
   inspect_nodes_ = fs_inspect::CreateTree(inspector_.GetRoot(), std::move(callbacks));
 }
