@@ -383,6 +383,116 @@ TEST(ZxdumpCollector, SuspendsAndResumesJobProcesses) {
   EXPECT_TRUE(proc2.Ping());
 }
 
+namespace {
+
+// The shared address space starts above every restricted address space.
+constexpr uint64_t kTestUserBase = 0x200000;
+constexpr uint64_t kTestSharedBase = 0x400000000000;
+constexpr uint64_t kTestSharedSize = 0x100000000;
+
+zx_info_maps_t MakeMapsEntry(zx_info_maps_type_t type, uint64_t base, uint64_t size) {
+  zx_info_maps_t entry = {};
+  entry.type = type;
+  entry.base = base;
+  entry.size = size;
+  return entry;
+}
+
+}  // namespace
+
+TEST(ZxdumpCollector, ClassifiesNormalProcess) {
+  // This is also the layout of a Starnix ShadowProcess helper.
+  const zx_info_maps_t maps[] = {
+      MakeMapsEntry(ZX_INFO_MAPS_TYPE_ASPACE, kTestUserBase, kTestSharedBase - kTestUserBase),
+      MakeMapsEntry(ZX_INFO_MAPS_TYPE_VMAR, kTestUserBase, 0x1000),
+      MakeMapsEntry(ZX_INFO_MAPS_TYPE_MAPPING, kTestUserBase, 0x1000),
+  };
+  EXPECT_EQ(AspaceLayout{}, ClassifyAspaces(maps));
+  EXPECT_EQ(AspaceLayout{}, ClassifyAspaces({}));
+}
+
+TEST(ZxdumpCollector, ClassifiesSharedOwner) {
+  const zx_info_maps_t maps[] = {
+      MakeMapsEntry(ZX_INFO_MAPS_TYPE_ASPACE, kTestSharedBase, kTestSharedSize),
+      MakeMapsEntry(ZX_INFO_MAPS_TYPE_VMAR, kTestSharedBase, 0x1000),
+      MakeMapsEntry(ZX_INFO_MAPS_TYPE_MAPPING, kTestSharedBase, 0x1000),
+  };
+  const AspaceLayout expected = {
+      .kind = AspaceKind::kSharedOwner,
+      .shared_base = kTestSharedBase,
+      .shared_size = kTestSharedSize,
+  };
+  EXPECT_EQ(expected, ClassifyAspaces(maps));
+}
+
+TEST(ZxdumpCollector, ClassifiesSharedChild) {
+  const zx_info_maps_t maps[] = {
+      MakeMapsEntry(ZX_INFO_MAPS_TYPE_ASPACE, kTestUserBase, kTestSharedBase - kTestUserBase),
+      MakeMapsEntry(ZX_INFO_MAPS_TYPE_MAPPING, kTestUserBase, 0x1000),
+      MakeMapsEntry(ZX_INFO_MAPS_TYPE_ASPACE, kTestSharedBase, kTestSharedSize),
+      MakeMapsEntry(ZX_INFO_MAPS_TYPE_MAPPING, kTestSharedBase, 0x1000),
+  };
+  const AspaceLayout expected = {
+      .kind = AspaceKind::kSharedChild,
+      .shared_base = kTestSharedBase,
+      .shared_size = kTestSharedSize,
+  };
+  EXPECT_EQ(expected, ClassifyAspaces(maps));
+}
+
+TEST(ZxdumpCollector, SharedChildLeavesOutSharedAddressSpace) {
+  const AspaceLayout child = {
+      .kind = AspaceKind::kSharedChild,
+      .shared_base = kTestSharedBase,
+      .shared_size = kTestSharedSize,
+  };
+  const AspaceLayout owner = {
+      .kind = AspaceKind::kSharedOwner,
+      .shared_base = kTestSharedBase,
+      .shared_size = kTestSharedSize,
+  };
+  const zx_info_maps_t restricted = MakeMapsEntry(ZX_INFO_MAPS_TYPE_MAPPING, kTestUserBase, 0x4000);
+  const zx_info_maps_t shared_first =
+      MakeMapsEntry(ZX_INFO_MAPS_TYPE_MAPPING, kTestSharedBase, 0x4000);
+  const zx_info_maps_t shared_last =
+      MakeMapsEntry(ZX_INFO_MAPS_TYPE_MAPPING, kTestSharedBase + kTestSharedSize - 0x4000, 0x4000);
+  const zx_info_maps_t after_shared =
+      MakeMapsEntry(ZX_INFO_MAPS_TYPE_MAPPING, kTestSharedBase + kTestSharedSize, 0x4000);
+
+  // A child identifies mappings inside the shared address space so they can be left out.
+  EXPECT_FALSE(IsSharedChildMapping(restricted, child));
+  EXPECT_TRUE(IsSharedChildMapping(shared_first, child));
+  EXPECT_TRUE(IsSharedChildMapping(shared_last, child));
+  EXPECT_FALSE(IsSharedChildMapping(after_shared, child));
+
+  // The owner always keeps the shared address space.
+  EXPECT_FALSE(IsSharedChildMapping(shared_first, owner));
+}
+
+TEST(ZxdumpCollector, FindsSharedOwner) {
+  const AspaceLayout normal;
+  const AspaceLayout owner = {.kind = AspaceKind::kSharedOwner};
+  const AspaceLayout child = {.kind = AspaceKind::kSharedChild};
+
+  // A job without a shared address space has no owner.
+  const AspaceLayout only_normal[] = {normal, normal};
+  auto result = FindSharedOwner(only_normal);
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(std::nullopt, *result);
+
+  // The owner is found wherever it is in the list.
+  const AspaceLayout owner_last[] = {normal, child, child, owner};
+  result = FindSharedOwner(owner_last);
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(std::optional<size_t>(3), *result);
+
+  // A child without the owner fails the dump.
+  const AspaceLayout no_owner[] = {normal, child};
+  result = FindSharedOwner(no_owner);
+  ASSERT_TRUE(result.is_error());
+  EXPECT_EQ(ZX_ERR_NOT_FOUND, result.status_value());
+}
+
 TEST(ZxdumpCollector, PeerClosedSocketReturnsPeerClosed) {
   zx::job child_job;
   ASSERT_EQ(ZX_OK, zx::job::create(*zx::job::default_job(), 0, &child_job));

@@ -6,10 +6,55 @@
 #define SRC_DEVELOPER_DEBUG_DEBUG_AGENT_ZXDUMP_COLLECTOR_H_
 
 #include <lib/zx/handle.h>
+#include <lib/zx/result.h>
 #include <lib/zx/socket.h>
+#include <zircon/syscalls/object.h>
 #include <zircon/types.h>
 
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+
 namespace debug_agent {
+
+// How a process takes part in a shared address space, derived from the
+// ZX_INFO_MAPS_TYPE_ASPACE entries of its ZX_INFO_PROCESS_MAPS.
+enum class AspaceKind : uint8_t {
+  // One address space at the normal user base. This process shares nothing.
+  kNormal,
+  // One address space above the normal user base. This is the prototype process created with
+  // ZX_PROCESS_SHARED (starnix_kernel) and it owns the shared address space.
+  kSharedOwner,
+  // Two address spaces. This process was created with zx_process_create_shared() (a Starnix
+  // Linux process). The first is private and the second is the shared address space.
+  kSharedChild,
+};
+
+struct AspaceLayout {
+  AspaceKind kind = AspaceKind::kNormal;
+
+  // The [shared_base, shared_base + shared_size) range of the shared address space. Zero for
+  // kNormal.
+  uint64_t shared_base = 0;
+  uint64_t shared_size = 0;
+
+  bool operator==(const AspaceLayout&) const = default;
+};
+
+// Classifies a process from its ZX_INFO_PROCESS_MAPS entries.
+AspaceLayout ClassifyAspaces(std::span<const zx_info_maps_t> maps);
+
+// Returns whether |mapping| falls inside the shared address space of a kSharedChild process.
+// A kSharedChild leaves out its shared address space so only the kSharedOwner holds a copy in a
+// job archive.
+bool IsSharedChildMapping(const zx_info_maps_t& mapping, const AspaceLayout& layout);
+
+// Finds the process that owns the shared address space among the processes of one job.
+// Returns std::nullopt when no process in the job takes part in a shared address space.
+// Returns ZX_ERR_NOT_FOUND when a kSharedChild is present without a kSharedOwner, because the
+// job archive would then have no copy of the shared address space.
+zx::result<std::optional<size_t>> FindSharedOwner(std::span<const AspaceLayout> layouts);
 
 // Collects a zstd-compressed Zircon core dump (for a process handle) or job archive (for a
 // job handle) in a single pass and streams it over |destination|.

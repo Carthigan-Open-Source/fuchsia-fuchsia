@@ -11,6 +11,10 @@ namespace zircon {
 
 namespace {
 
+// From USER_ASPACE_BASE in zircon/kernel/arch/<target_arch>/include/arch/kernel_aspace.h
+// Currently this is the same for all target architectures, so we don't need any special casing.
+constexpr uintptr_t kUserAspaceBase = 0x0000000000200000UL;
+
 template <typename ResultObject>
 std::vector<ResultObject> GetChildObjects(const zx::object_base& parent, uint32_t child_kind) {
   auto koids = GetChildKoids(parent, child_kind);
@@ -72,6 +76,30 @@ std::vector<zx::process> GetChildProcesses(const zx::job& job) {
 
 std::vector<zx::job> GetChildJobs(const zx::job& job) {
   return GetChildObjects<zx::job>(job, ZX_INFO_JOB_CHILDREN);
+}
+
+SharedAspaceInfo FindSharedAspace(std::span<const zx_info_maps_t> maps) {
+  std::vector<const zx_info_maps_t*> aspaces;
+  for (const zx_info_maps_t& entry : maps) {
+    if (entry.type == ZX_INFO_MAPS_TYPE_ASPACE) {
+      aspaces.push_back(&entry);
+    }
+  }
+  FX_DCHECK(aspaces.size() <= 2);
+  if (aspaces.size() == 2) {
+    // Having two TYPE_ASPACE entries means this process has a private aspace and a shared aspace
+    // (a restricted-mode child).
+    const zx_info_maps_t* shared = aspaces[0]->base > aspaces[1]->base ? aspaces[0] : aspaces[1];
+    if (shared->base > kUserAspaceBase) {
+      return {.shared_map = shared, .is_owner = false};
+    }
+  }
+  if (aspaces.size() == 1 && aspaces[0]->base > kUserAspaceBase) {
+    // A single TYPE_ASPACE above kUserAspaceBase means this process was created with
+    // ZX_PROCESS_SHARED and owns the shared address space.
+    return {.shared_map = aspaces[0], .is_owner = true};
+  }
+  return {};
 }
 
 }  // namespace zircon

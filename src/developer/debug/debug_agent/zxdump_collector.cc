@@ -27,7 +27,41 @@
 #include "src/developer/debug/debug_agent/zircon_utils.h"
 #include "src/developer/debug/debug_agent/zxdump_suspender.h"
 #include "src/developer/debug/shared/logging/logging.h"
+
 namespace debug_agent {
+
+AspaceLayout ClassifyAspaces(std::span<const zx_info_maps_t> maps) {
+  auto info = zircon::FindSharedAspace(maps);
+  if (!info.shared_map) {
+    return {};
+  }
+  return {
+      .kind = info.is_owner ? AspaceKind::kSharedOwner : AspaceKind::kSharedChild,
+      .shared_base = info.shared_map->base,
+      .shared_size = info.shared_map->size,
+  };
+}
+
+bool IsSharedChildMapping(const zx_info_maps_t& mapping, const AspaceLayout& layout) {
+  return layout.kind == AspaceKind::kSharedChild && mapping.base >= layout.shared_base &&
+         mapping.base - layout.shared_base < layout.shared_size;
+}
+
+zx::result<std::optional<size_t>> FindSharedOwner(std::span<const AspaceLayout> layouts) {
+  bool saw_child = false;
+  std::optional<size_t> owner;
+  for (size_t i = 0; i < layouts.size(); ++i) {
+    if (layouts[i].kind == AspaceKind::kSharedOwner) {
+      owner = i;
+    } else if (layouts[i].kind == AspaceKind::kSharedChild) {
+      saw_child = true;
+    }
+  }
+  if (saw_child && !owner) {
+    return zx::error(ZX_ERR_NOT_FOUND);
+  }
+  return zx::ok(owner);
+}
 
 namespace {
 

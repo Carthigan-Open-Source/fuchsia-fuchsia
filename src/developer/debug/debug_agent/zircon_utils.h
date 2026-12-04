@@ -8,8 +8,10 @@
 #include <lib/zx/job.h>
 #include <lib/zx/process.h>
 #include <lib/zx/thread.h>
+#include <zircon/syscalls/object.h>
 #include <zircon/types.h>
 
+#include <span>
 #include <string>
 #include <vector>
 
@@ -37,6 +39,17 @@ std::vector<zx_koid_t> GetChildKoids(const zx::object_base& parent, uint32_t chi
 std::vector<zx::thread> GetChildThreads(const zx::process& process);
 std::vector<zx::process> GetChildProcesses(const zx::job& job);
 std::vector<zx::job> GetChildJobs(const zx::job& job);
+
+struct SharedAspaceInfo {
+  const zx_info_maps_t* shared_map = nullptr;
+  // True if the process owns the shared address space (single aspace above USER_ASPACE_BASE);
+  // false if it is a restricted-mode child with both a private and a shared aspace.
+  bool is_owner = false;
+};
+
+// Inspects ZX_INFO_MAPS_TYPE_ASPACE entries in |maps| and returns the shared aspace entry (if any)
+// along with whether this process is its owner or a restricted-mode child.
+SharedAspaceInfo FindSharedAspace(std::span<const zx_info_maps_t> maps);
 
 }  // namespace zircon
 }  // namespace debug_agent
