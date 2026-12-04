@@ -691,8 +691,9 @@ impl Mount {
         Ok(())
     }
 
-    /// Create a new mount with the same filesystem, flags, and peer group. Used to implement bind
-    /// mounts.
+    /// Create a new mount with the same filesystem, flags, and peer group (or upstream peer group
+    /// for non-shared downstream mounts). Used for bind mounts, cloned mount namespaces, and
+    /// propagation.
     fn clone_mount(
         self: &MountHandle,
         mounts_guard: &MountsWriteToken,
@@ -727,11 +728,16 @@ impl Mount {
             }
         }
 
-        // Put the clone in the same peer group
-        let peer_group = self.peer_group();
-        if let Some(peer_group) = peer_group {
+        // Share the source's peer group. A non-shared downstream mount has no peer group, so
+        // attach the clone to the same upstream peer group instead. A shared downstream mount
+        // needs no extra link: propagation to any downstream member reaches its whole peer group
+        // (see `collect_propagation_targets`).
+        if let Some(peer_group) = self.peer_group() {
             let peer_group = mounts_guard.defer_drop(peer_group);
             clone.set_peer_group(mounts_guard, Arc::clone(&peer_group));
+        } else if let Some(upstream) = self.upstream() {
+            let upstream = mounts_guard.defer_drop(upstream);
+            clone.set_upstream(mounts_guard, &upstream);
         }
 
         clone

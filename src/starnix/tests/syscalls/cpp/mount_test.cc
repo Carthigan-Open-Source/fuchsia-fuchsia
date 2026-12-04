@@ -2367,4 +2367,84 @@ TEST_F(MountTest, RemotefsMntDetachKeepsLeaseUntilFdClosed) {
   ASSERT_THAT(m_remounted, SyscallResultIsOk());
 }
 
+// Covers recursive bind, unshare(CLONE_NEWNS), unmount + replacement submount propagation, and
+// non-propagation back upstream (beyond gVisor's mountinfo-only BindSlaveToSlave test).
+TEST_F(MountTest, ClonedDownstreamPreservesUpstreamPropagation) {
+  if (!test_helper::IsStarnix() && !test_helper::HasSysAdmin()) {
+    GTEST_SKIP()
+        << "MountTest.ClonedDownstreamPreservesUpstreamPropagation requires CAP_SYS_ADMIN.";
+  }
+
+  ASSERT_SUCCESS(MakeDir("shared"));
+  ASSERT_SUCCESS(MakeDir("downstream"));
+  ASSERT_SUCCESS(MakeDir("downstream_bind"));
+
+  std::string shared = TestPath("shared");
+  ASSERT_THAT(mount(nullptr, shared.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  ASSERT_THAT(Mount(nullptr, "shared", MS_SHARED), SyscallSucceeds());
+  ASSERT_SUCCESS(MakeDir("shared/sub"));
+
+  ASSERT_THAT(Mount("shared", "downstream", MS_BIND), SyscallSucceeds());
+  ASSERT_THAT(Mount(nullptr, "downstream", MS_SLAVE), SyscallSucceeds());
+
+  // Bind-mounting a downstream mount (and unsharing into a child mount namespace) must keep
+  // receiving upstream mount/unmount propagation without propagating back upstream.
+  ASSERT_THAT(Mount("downstream", "downstream_bind", MS_BIND | MS_REC), SyscallSucceeds());
+
+  // Declare pipes after `helper` so write ends close before `~ForkHelper()` waits on failure.
+  test_helper::ForkHelper helper;
+  test_helper::ScopedPipe to_child;
+  test_helper::ScopedPipe to_parent;
+  helper.RunInForkedProcess([&] {
+    to_child.WriteSide().reset();
+    to_parent.ReadSide().reset();
+    ASSERT_THAT(unshare(CLONE_NEWNS), SyscallSucceeds());
+    char token = 'r';
+    ASSERT_EQ(write(to_parent.WriteSide().get(), &token, 1), 1);
+
+    // Phase 1: first submount propagated.
+    ASSERT_EQ(read(to_child.ReadSide().get(), &token, 1), 1);
+    EXPECT_TRUE(FileExists("downstream/sub/v1"));
+    EXPECT_TRUE(FileExists("downstream_bind/sub/v1"));
+    ASSERT_EQ(write(to_parent.WriteSide().get(), &token, 1), 1);
+
+    // Phase 2: unmount and replacement submount propagated.
+    ASSERT_EQ(read(to_child.ReadSide().get(), &token, 1), 1);
+    EXPECT_THAT(access(TestPath("downstream/sub/v1").c_str(), F_OK), SyscallFailsWithErrno(ENOENT));
+    EXPECT_TRUE(FileExists("downstream/sub/v2"));
+    EXPECT_THAT(access(TestPath("downstream_bind/sub/v1").c_str(), F_OK),
+                SyscallFailsWithErrno(ENOENT));
+    EXPECT_TRUE(FileExists("downstream_bind/sub/v2"));
+  });
+  to_child.ReadSide().reset();
+  to_parent.WriteSide().reset();
+
+  char token = 0;
+  ASSERT_EQ(read(to_parent.ReadSide().get(), &token, 1), 1);
+
+  // Phase 1: mount initial submount upstream and verify propagation to bind and child namespace.
+  std::string shared_sub = TestPath("shared/sub");
+  ASSERT_THAT(mount(nullptr, shared_sub.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  ASSERT_TRUE(MakeFile("shared/sub/v1").is_valid()) << strerror(errno);
+  EXPECT_TRUE(FileExists("downstream_bind/sub/v1"));
+  ASSERT_EQ(write(to_child.WriteSide().get(), &token, 1), 1);
+  ASSERT_EQ(read(to_parent.ReadSide().get(), &token, 1), 1);
+
+  // Phase 2: unmount and mount a fresh filesystem at the same mountpoint.
+  ASSERT_THAT(Unmount("shared/sub", MNT_DETACH), SyscallSucceeds());
+  EXPECT_THAT(access(TestPath("downstream_bind/sub/v1").c_str(), F_OK),
+              SyscallFailsWithErrno(ENOENT));
+
+  ASSERT_THAT(mount(nullptr, shared_sub.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  ASSERT_TRUE(MakeFile("shared/sub/v2").is_valid()) << strerror(errno);
+  EXPECT_TRUE(FileExists("downstream_bind/sub/v2"));
+  ASSERT_EQ(write(to_child.WriteSide().get(), &token, 1), 1);
+
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  // Unmounting the cloned downstream's submount must not propagate back upstream.
+  ASSERT_THAT(Unmount("downstream_bind/sub", MNT_DETACH), SyscallSucceeds());
+  EXPECT_TRUE(FileExists("shared/sub/v2"));
+}
+
 }  // namespace

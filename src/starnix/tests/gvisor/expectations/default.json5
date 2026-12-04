@@ -522,7 +522,6 @@
 
                 // mount_test
                 "MountTest.BindSlaveToShared",
-                "MountTest.BindSlaveToSlave",
                 "MountTest.ChangeMountFlagsOfLockedMount",
                 "MountTest.LargeTreePropagationEvent",
                 "MountTest.LockedMountFlagsAreInheritedByBind",
