@@ -23,6 +23,7 @@ group("tests") {
     "hvdcp_opti:tests",
     "inotify:tests",
     "input:tests",
+    "iouring:tests",
     "kgsl:tests",
     "layeredfs:tests",
     "loop:tests",

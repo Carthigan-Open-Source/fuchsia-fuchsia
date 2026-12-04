@@ -59,6 +59,7 @@ bazel_test_suite("bazel_tests") {
       "//src/starnix/modules/hvdcp_opti/...",
       "//src/starnix/modules/inotify/...",
       "//src/starnix/modules/input/...",
+      "//src/starnix/modules/iouring/...",
       "//src/starnix/modules/layeredfs/...",
       "//src/starnix/modules/loop/...",
       "//src/starnix/modules/mmcblk_stub/...",

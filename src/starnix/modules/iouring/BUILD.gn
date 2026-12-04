@@ -2,6 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+group("tests") {
+  testonly = true
+  deps = [ ":starnix-iouring-tests-package" ]
+}
+
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -53,4 +58,52 @@ rustc_library("iouring") {
     "//third_party/rust_crates:static_assertions",
     "//third_party/rust_crates:zerocopy",
   ]
+}
+
+rustc_test("iouring_test") {
+  sources = [
+    "io_uring.rs",
+    "lib.rs",
+    "syscalls.rs",
+  ]
+  source_root = "lib.rs"
+  edition = "2024"
+  deps = [
+           "//sdk/rust/zx",
+           "//src/starnix/kernel/core",
+           "//src/starnix/lib/starnix_logging",
+           "//src/starnix/lib/starnix_sync",
+           "//src/starnix/lib/starnix_syscalls",
+           "//src/starnix/lib/starnix_types",
+           "//src/starnix/lib/starnix_uapi",
+           "//third_party/rust_crates:bitflags",
+           "//third_party/rust_crates:static_assertions",
+           "//third_party/rust_crates:zerocopy",
+         ] + [ "//src/lib/fuchsia" ]
+  output_name = "starnix_modules_iouring_lib_test"
+  lint_config = "//src/starnix/config:starnix_clippy_lints_test"
+  exclude_toolchain_tags = [
+    "asan",
+    "hwasan",
+  ]
+}
+
+fuchsia_component_manifest("starnix-iouring-tests-manifest") {
+  testonly = true
+  component_name = "starnix-iouring-tests"
+  manifest = "meta/starnix_iouring_tests.cml"
+}
+
+fuchsia_test_component("starnix-iouring-tests-component") {
+  cm_label = ":starnix-iouring-tests-manifest"
+  test_type = "starnix"
+  deps = [
+    ":iouring_test",
+    "//src/starnix/kernel/vdso",
+  ]
+}
+
+fuchsia_test_package("starnix-iouring-tests-package") {
+  package_name = "starnix-iouring-tests-gn"
+  test_components = [ ":starnix-iouring-tests-component" ]
 }
