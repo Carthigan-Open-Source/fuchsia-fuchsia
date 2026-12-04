@@ -166,6 +166,16 @@ void FlatlandView::OnError(fidl::Event<fuchsia_ui_composition::Flatland::OnError
   FX_LOGST(ERROR, kTag) << "OnFlatlandError: " << static_cast<uint32_t>(event.error());
 }
 
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+void FlatlandView::handle_unknown_event(
+    fidl::UnknownEventMetadata<fuchsia_ui_composition::Flatland> metadata) {
+  // Only the first is logged: this is used by Vulkan apps built with the SDK, and a newer platform
+  // may send an unknown event every frame.
+  FX_LOGST_FIRST_N(WARNING, 1, kTag)
+      << "Ignoring unknown Flatland event with ordinal " << metadata.event_ordinal;
+}
+#endif
+
 void FlatlandView::Present() {
   if (present_credits_ == 0) {
     pending_present_ = true;

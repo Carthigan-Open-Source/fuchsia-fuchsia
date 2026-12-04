@@ -3489,6 +3489,16 @@ void Flatland::NotifyExpectedPresent(zx::time expected_present_time, zx::duratio
                                              config_.schedule_asap);
 }
 
+void Flatland::handle_unknown_method(
+    fidl::UnknownMethodMetadata<fuchsia_ui_composition::Flatland> metadata,
+    fidl::UnknownMethodCompleter::Sync& completer) {
+  error_reporter_->WARN() << "Unknown "
+                          << (metadata.unknown_method_type == fidl::UnknownMethodType::kOneWay
+                                  ? "one-way"
+                                  : "two-way")
+                          << " method with ordinal " << metadata.method_ordinal;
+}
+
 void Flatland::OnNextFrameBegin(uint32_t additional_present_credits,
                                 FuturePresentationInfos presentation_infos) {
   TRACE_DURATION("gfx", "Flatland::OnNextFrameBegin");

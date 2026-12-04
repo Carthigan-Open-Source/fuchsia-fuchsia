@@ -62,6 +62,9 @@ fn setup_handle_flatland_events(
                             .unbounded_send(MessageInternal::FlatlandOnError(view_key, error))
                             .expect("unbounded_send");
                     }
+                    flatland::FlatlandEvent::_UnknownEvent { ordinal, .. } => {
+                        eprintln!("Ignoring unknown Flatland event with ordinal {ordinal}");
+                    }
                 };
                 future::ok(())
             })

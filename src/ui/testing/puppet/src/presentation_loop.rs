@@ -2,13 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use fidl_fuchsia_ui_composition as ui_comp;
 use flatland_frame_scheduling_lib::*;
+use fuchsia_async as fasync;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures::channel::oneshot;
 use futures::prelude::*;
 use log::warn;
 use std::rc::Weak;
-use {fidl_fuchsia_ui_composition as ui_comp, fuchsia_async as fasync};
 
 /// Unbounded sender used for presentation messages.
 pub type PresentationSender = UnboundedSender<oneshot::Sender<()>>;
@@ -86,7 +87,16 @@ pub fn start_flatland_presentation_loop(
                                 error.into_primitive()
                             );
                         }
-                        _ => {
+                        // CTF builds this component at API levels where `Flatland` may still be
+                        // closed; keep the level in sync with the `open(added=...)` level of
+                        // `Flatland`.
+                        #[cfg(fuchsia_api_level_at_least = "HEAD")]
+                        Some(Ok(ui_comp::FlatlandEvent::_UnknownEvent { ordinal, .. })) => {
+                            warn!("Ignoring unknown Flatland event with ordinal {ordinal}");
+                        }
+                        // Not `_`: an exhaustive match fails to compile when an event, or the
+                        // arm above at the right API level, is missing.
+                        Some(Err(_)) | None => {
                             warn!(
                                 "Flatland event stream closed; exiting. This message may be expected during test teardown");
                                 return;

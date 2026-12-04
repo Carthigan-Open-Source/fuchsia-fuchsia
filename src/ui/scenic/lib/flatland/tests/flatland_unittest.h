@@ -167,6 +167,11 @@ class EventHandler : public fidl::AsyncEventHandler<fuchsia_ui_composition::Flat
     FX_LOGS(INFO) << "Flatland test EventHandler unbound: " << unbind_info;
   }
 
+  void handle_unknown_event(
+      fidl::UnknownEventMetadata<fuchsia_ui_composition::Flatland> metadata) override {
+    ADD_FAILURE() << "Unexpected unknown Flatland event with ordinal " << metadata.event_ordinal;
+  }
+
  private:
   scheduling::SessionId session_id_;
   std::unordered_map<scheduling::SessionId, fuchsia_ui_composition::FlatlandError>&
@@ -283,23 +288,31 @@ class FlatlandTest : public LoggingEventLoop, public ::testing::Test {
   virtual std::shared_ptr<Flatland> CreateFlatland(
       const FlatlandConfig& config = FlatlandConfig{}) {
     auto session_id = scheduling::GetNextSessionId();
-
     auto [client_end, server_end] = fidl::Endpoints<fuchsia_ui_composition::Flatland>::Create();
+    std::shared_ptr<Flatland> flatland =
+        CreateFlatlandServer(std::move(server_end), session_id, config);
 
+    auto event_handler = std::make_unique<EventHandler>(session_id, flatland_errors_);
+    fidl::Client client(std::move(client_end), dispatcher(), event_handler.get());
+    flatlands_.emplace_back(std::move(client), std::move(event_handler));
+    return flatland;
+  }
+
+  // Creates a `Flatland` instance bound to `server_end` without creating a client, so that tests
+  // can write raw messages to the client end.
+  std::shared_ptr<Flatland> CreateFlatlandServer(
+      fidl::ServerEnd<fuchsia_ui_composition::Flatland> server_end,
+      scheduling::SessionId session_id, const FlatlandConfig& config = FlatlandConfig{}) {
     std::shared_ptr<Flatland> flatland = Flatland::New(
         std::make_shared<utils::UnownedDispatcherHolder>(dispatcher()), std::move(server_end),
         session_id,
         /*destroy_instance_functon=*/[this, session_id]() { flatland_errors_.erase(session_id); },
         flatland_presenter_, link_system_, uber_struct_system_->AllocateQueueForSession(session_id),
         mock_image_importer_, [](auto...) {}, [](auto...) {}, [](auto...) {}, [](auto...) {},
-        [](auto...) {}, [](auto...) {}, std::move(config));
+        [](auto...) {}, [](auto...) {}, config);
 
     // Wait for server channel to be bound; see `Flatland::Bind()`.
     RunLoopUntilIdle();
-
-    auto event_handler = std::make_unique<EventHandler>(session_id, flatland_errors_);
-    fidl::Client client(std::move(client_end), dispatcher(), event_handler.get());
-    flatlands_.push_back({std::move(client), std::move(event_handler)});
     return flatland;
   }
 

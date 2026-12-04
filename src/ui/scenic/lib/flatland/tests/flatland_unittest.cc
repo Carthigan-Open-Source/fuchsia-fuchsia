@@ -11,6 +11,7 @@
 #include <lib/async/cpp/executor.h>
 #include <lib/async/default.h>
 #include <lib/async/time.h>
+#include <lib/fidl/cpp/transaction_header.h>
 #include <lib/fpromise/bridge.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/sys/cpp/testing/component_context_provider.h>
@@ -19,8 +20,10 @@
 #include <lib/ui/scenic/cpp/view_creation_tokens.h>
 #include <lib/ui/scenic/cpp/view_identity.h>
 #include <lib/zx/counter.h>
+#include <zircon/fidl.h>
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <unordered_set>
@@ -245,9 +248,144 @@ bool PeerExists(const zx::unowned_channel& channel) {
   return false;
 }
 
+// Not the ordinal of any `fuchsia.ui.composition/Flatland` method.
+constexpr uint64_t kUnknownFlatlandOrdinal = 0x0123456789abcdef;
+
+// Writes a message consisting only of a transaction header to `client_end`, which lets tests send
+// ordinals that the generated client bindings cannot send. A zero `txid` makes it a one-way
+// message; a nonzero one makes it a two-way call.
+void WriteHeaderOnlyMessage(const fidl::ClientEnd<fuchsia_ui_composition::Flatland>& client_end,
+                            uint64_t ordinal, fidl::MessageDynamicFlags dynamic_flags,
+                            zx_txid_t txid = 0) {
+  const fidl_message_header_t header{
+      .txid = txid,
+      .at_rest_flags = {FIDL_MESSAGE_HEADER_AT_REST_FLAGS_0_USE_VERSION_V2, 0},
+      .dynamic_flags = dynamic_flags.value,
+      .magic_number = kFidlWireFormatMagicNumberInitial,
+      .ordinal = ordinal,
+  };
+  ASSERT_EQ(client_end.channel().write(0, &header, sizeof(header), nullptr, 0), ZX_OK);
+}
+
+// Records how the client binding was torn down, in addition to the `OnError` recording done by
+// `flatland::EventHandler`.
+class UnbindRecordingEventHandler : public flatland::EventHandler {
+ public:
+  using flatland::EventHandler::EventHandler;
+
+  void on_fidl_error(fidl::UnbindInfo unbind_info) override { unbind_info_ = unbind_info; }
+
+  const std::optional<fidl::UnbindInfo>& unbind_info() const { return unbind_info_; }
+
+ private:
+  std::optional<fidl::UnbindInfo> unbind_info_;
+};
+
 }  // namespace
 
 namespace flatland::test {
+
+TEST_F(FlatlandTest, UnknownFlexibleOneWayMethodIsLoggedAndSessionKeepsWorking) {
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_ui_composition::Flatland>::Create();
+  const scheduling::SessionId session_id = scheduling::GetNextSessionId();
+  // Declared before `flatland` because the `TestErrorReporter` that `flatland` owns refers to it.
+  std::optional<std::string> error_log;
+  std::shared_ptr<Flatland> flatland = CreateFlatlandServer(std::move(server_end), session_id);
+  flatland->SetErrorReporter(std::make_unique<TestErrorReporter>(error_log));
+
+  WriteHeaderOnlyMessage(client_end, kUnknownFlatlandOrdinal,
+                         fidl::MessageDynamicFlags::kFlexibleMethod);
+  UnbindRecordingEventHandler event_handler(session_id, flatland_errors_);
+  fidl::Client client(std::move(client_end), dispatcher(), &event_handler);
+  RunLoopUntilIdle();
+
+  ASSERT_TRUE(error_log.has_value());
+  EXPECT_EQ(*error_log,
+            "Unknown one-way method with ordinal " + std::to_string(kUnknownFlatlandOrdinal));
+  EXPECT_FALSE(flatland_errors_.contains(session_id));
+  EXPECT_FALSE(event_handler.unbind_info().has_value());
+
+  // An open channel alone does not show that the session still works, so send real calls over the
+  // same channel and check that `Present()` reaches the presenter without an error.
+  EXPECT_CALL(*mock_flatland_presenter_, ScheduleUpdateForSession(_, _, _, _, _, _, _));
+  ASSERT_TRUE(client->CreateTransform(fuchsia_ui_composition::TransformId(1)).is_ok());
+  ASSERT_TRUE(client->Present({}).is_ok());
+  RunLoopUntilIdle();
+
+  EXPECT_TRUE(HasSessionUpdate(session_id));
+  EXPECT_FALSE(flatland_errors_.contains(session_id));
+  EXPECT_FALSE(event_handler.unbind_info().has_value());
+}
+
+TEST_F(FlatlandTest, UnknownFlexibleTwoWayMethodGetsUnknownMethodReplyAndIsLogged) {
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_ui_composition::Flatland>::Create();
+  const scheduling::SessionId session_id = scheduling::GetNextSessionId();
+  // Declared before `flatland` because the `TestErrorReporter` that `flatland` owns refers to it.
+  std::optional<std::string> error_log;
+  std::shared_ptr<Flatland> flatland = CreateFlatlandServer(std::move(server_end), session_id);
+  flatland->SetErrorReporter(std::make_unique<TestErrorReporter>(error_log));
+
+  constexpr zx_txid_t kTxid = 42;
+  WriteHeaderOnlyMessage(client_end, kUnknownFlatlandOrdinal,
+                         fidl::MessageDynamicFlags::kFlexibleMethod, kTxid);
+  RunLoopUntilIdle();
+
+  // Read the reply off the raw channel: a `fidl::Client` would unbind on a reply whose `txid` it
+  // did not send. The bindings reply with the result union set to `framework_err` (union tag 3)
+  // holding `ZX_ERR_NOT_SUPPORTED` inline, which is `fidl.TransportErr.UNKNOWN_METHOD`.
+  struct UnknownMethodReply {
+    fidl_message_header_t header;
+    fidl_union_t result;
+  } reply{};
+  static_assert(sizeof(reply) == 32);
+  uint32_t actual_bytes = 0;
+  uint32_t actual_handles = 0;
+  ASSERT_EQ(client_end.channel().read(0, &reply, nullptr, sizeof(reply), 0, &actual_bytes,
+                                      &actual_handles),
+            ZX_OK);
+  ASSERT_EQ(actual_bytes, sizeof(reply));
+  EXPECT_EQ(actual_handles, 0u);
+  EXPECT_EQ(reply.header.txid, kTxid);
+  EXPECT_EQ(reply.header.ordinal, kUnknownFlatlandOrdinal);
+  constexpr fidl_union_tag_t kFrameworkErrTag = 3;
+  EXPECT_EQ(reply.result.tag, kFrameworkErrTag);
+  EXPECT_EQ(reply.result.envelope.flags, FIDL_ENVELOPE_FLAGS_INLINING_MASK);
+  zx_status_t framework_err = ZX_OK;
+  std::memcpy(&framework_err, reply.result.envelope.inline_value, sizeof(framework_err));
+  EXPECT_EQ(framework_err, ZX_ERR_NOT_SUPPORTED);
+
+  ASSERT_TRUE(error_log.has_value());
+  EXPECT_EQ(*error_log,
+            "Unknown two-way method with ordinal " + std::to_string(kUnknownFlatlandOrdinal));
+
+  UnbindRecordingEventHandler event_handler(session_id, flatland_errors_);
+  fidl::Client client(std::move(client_end), dispatcher(), &event_handler);
+  RunLoopUntilIdle();
+  EXPECT_FALSE(flatland_errors_.contains(session_id));
+  EXPECT_FALSE(event_handler.unbind_info().has_value());
+}
+
+TEST_F(FlatlandTest, UnknownStrictMethodClosesConnectionWithoutError) {
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_ui_composition::Flatland>::Create();
+  const scheduling::SessionId session_id = scheduling::GetNextSessionId();
+  std::shared_ptr<Flatland> flatland = CreateFlatlandServer(std::move(server_end), session_id);
+
+  // `UnknownFlexibleOneWayMethodIsLoggedAndSessionKeepsWorking` sends this same header except for
+  // the strictness bit, and `Flatland` handles and logs it, which shows the header is well formed.
+  // So this test's result comes from the strictness alone.
+  WriteHeaderOnlyMessage(client_end, kUnknownFlatlandOrdinal,
+                         fidl::MessageDynamicFlags::kStrictMethod);
+  UnbindRecordingEventHandler event_handler(session_id, flatland_errors_);
+  fidl::Client client(std::move(client_end), dispatcher(), &event_handler);
+  RunLoopUntilIdle();
+
+  // The bindings reject unknown strict methods without calling into `Flatland`, and close the
+  // channel without an epitaph.
+  EXPECT_FALSE(flatland_errors_.contains(session_id));
+  ASSERT_TRUE(event_handler.unbind_info().has_value());
+  EXPECT_TRUE(event_handler.unbind_info()->is_peer_closed());
+  EXPECT_EQ(event_handler.unbind_info()->status(), ZX_ERR_PEER_CLOSED);
+}
 
 TEST_F(FlatlandTest, PresentShouldReturnSuccess) {
   std::shared_ptr<Flatland> flatland = CreateFlatland();

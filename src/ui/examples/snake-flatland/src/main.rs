@@ -267,6 +267,9 @@ fn setup_handle_flatland_events(
                     fland::FlatlandEvent::OnError { error } => {
                         let _ = sender.unbounded_send(InternalMessage::OnPresentError { error });
                     }
+                    fland::FlatlandEvent::_UnknownEvent { ordinal, .. } => {
+                        warn!("Ignoring unknown Flatland event with ordinal {ordinal}");
+                    }
                 }
                 future::ok(())
             })

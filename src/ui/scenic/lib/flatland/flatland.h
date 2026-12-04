@@ -386,6 +386,13 @@ class Flatland : public fidl::WireServer<fuchsia_ui_composition::Flatland>,
                              NotifyExpectedPresentCompleter::Sync& completer) override;
   void NotifyExpectedPresent(zx::time expected_present_time, zx::duration frame_interval);
 
+  // `fidl::UnknownMethodHandler<fuchsia_ui_composition::Flatland>`
+  // Logs and ignores unknown flexible methods, one-way and two-way, like the other open Scenic
+  // protocols such as `TouchSourceV2`. Two-way callers already received the bindings'
+  // `UNKNOWN_METHOD` reply before this is called, so `completer` is unused.
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_ui_composition::Flatland> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override;
+
   // Called just before the FIDL client receives the event of the same name, indicating that this
   // Flatland instance should allow a |additional_present_credits| calls to Present().
   void OnNextFrameBegin(uint32_t additional_present_credits,

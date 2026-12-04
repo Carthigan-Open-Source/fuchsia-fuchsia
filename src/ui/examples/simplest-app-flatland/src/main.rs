@@ -320,6 +320,9 @@ fn setup_handle_flatland_events(
                             .unbounded_send(InternalMessage::OnPresentError { error })
                             .expect("failed to send InternalMessage.");
                     }
+                    fland::FlatlandEvent::_UnknownEvent { ordinal, .. } => {
+                        warn!("Ignoring unknown Flatland event with ordinal {ordinal}");
+                    }
                 };
                 future::ok(())
             })

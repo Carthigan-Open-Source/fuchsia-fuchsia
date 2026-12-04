@@ -140,6 +140,9 @@ async fn safe_present(
             flatland::FlatlandEvent::OnError { error } => {
                 panic!("error in safe_present: {:?}", error);
             }
+            flatland::FlatlandEvent::_UnknownEvent { ordinal, .. } => {
+                debug!("Ignoring unknown Flatland event with ordinal {ordinal}");
+            }
         };
         if frame_presented && next_frame_begun {
             return;

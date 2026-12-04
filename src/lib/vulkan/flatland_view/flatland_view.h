@@ -11,6 +11,7 @@
 #include <fidl/fuchsia.ui.views/cpp/fidl.h>
 #include <lib/fit/function.h>
 #include <lib/syslog/cpp/macros.h>
+#include <zircon/availability.h>
 
 #include <memory>
 
@@ -48,6 +49,13 @@ class FlatlandView : public fidl::AsyncEventHandler<fuchsia_ui_composition::Flat
   void OnFramePresented(
       fidl::Event<fuchsia_ui_composition::Flatland::OnFramePresented>& event) override;
   void OnError(fidl::Event<fuchsia_ui_composition::Flatland::OnError>& event) override;
+
+  // Guarded because SDK builds may target API levels where `fuchsia.ui.composition/Flatland` is
+  // still closed. Keep the level in sync with the `open(added=...)` level of `Flatland`.
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+  void handle_unknown_event(
+      fidl::UnknownEventMetadata<fuchsia_ui_composition::Flatland> metadata) override;
+#endif
 
   void OnGetLayout(fuchsia_ui_composition::LayoutInfo info);
   void OnFlatlandError(fuchsia_ui_composition::FlatlandError error);

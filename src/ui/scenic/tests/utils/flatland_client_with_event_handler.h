@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 #include <lib/async/default.h>
 #include <lib/syslog/cpp/macros.h>
+#include <zircon/availability.h>
 
 #include "src/ui/scenic/tests/utils/simple_watcher_client.h"
 
@@ -15,6 +16,8 @@ namespace integration_tests {
 
 // Bundles a fidl::Client<Flatland> together with a fidl::AsyncEventHandler<Flatland>.
 // Each of the different event types is handled by a separate, settable closure.
+// Unknown events have no setter: they are always logged and ignored, because CTF runs these tests
+// against platforms that may send events newer than the tests.
 class FlatlandClientWithEventHandler
     : protected fidl::AsyncEventHandler<fuchsia_ui_composition::Flatland> {
  public:
@@ -107,6 +110,16 @@ class FlatlandClientWithEventHandler
       (*on_error_)(event);
     }
   }
+
+  // CTF builds these tests at API levels where `fuchsia.ui.composition/Flatland` may still be
+  // closed. Keep this guard's level in sync with the `open(added=...)` level of `Flatland`.
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+  // fidl::AsyncEventHandler<fuchsia_ui_composition::Flatland>
+  void handle_unknown_event(
+      fidl::UnknownEventMetadata<fuchsia_ui_composition::Flatland> metadata) override {
+    FX_LOGS(WARNING) << "Ignoring unknown Flatland event with ordinal " << metadata.event_ordinal;
+  }
+#endif
 
  private:
   async_dispatcher_t* dispatcher_;

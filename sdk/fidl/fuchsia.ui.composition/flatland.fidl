@@ -464,7 +464,7 @@ type HitRegion = struct {
 /// All functions in this protocol are feed-forward. The operations they represent are not fully
 /// executed until [`Present`] is called.
 @discoverable(server="platform")
-closed protocol Flatland {
+closed(removed=HEAD) open(added=HEAD) protocol Flatland {
     /// Includes privileged methods for trusted Flatland sessions.
     ///
     /// Methods in [`fuchsia.ui.composition/TrustedFlatland`] are only available if the

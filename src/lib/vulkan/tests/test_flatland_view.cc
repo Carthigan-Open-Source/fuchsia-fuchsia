@@ -31,6 +31,10 @@ class FakeFlatland : public fidl::testing::TestBase<fuchsia_ui_composition::Flat
 
   void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {}
 
+  // Required because `fidl::testing::TestBase` does not implement it for open protocols.
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_ui_composition::Flatland> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override {}
+
   fidl::ProtocolHandler<fuchsia_ui_composition::Flatland> GetHandler(
       async_dispatcher_t* dispatcher) {
     return [this, dispatcher](fidl::ServerEnd<fuchsia_ui_composition::Flatland> request) {

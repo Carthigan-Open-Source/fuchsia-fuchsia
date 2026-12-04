@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/fidl/cpp/channel.h>
+#include <zircon/availability.h>
 
 #include <memory>
 #include <queue>
@@ -43,6 +44,14 @@ class FlatlandConnection final : public fidl::AsyncEventHandler<fuchsia_ui_compo
   // fidl::AsyncEventHandler
   void OnFramePresented(
       fidl::Event<fuchsia_ui_composition::Flatland::OnFramePresented>& e) override;
+  // This library is linked into the `vulkan_layers` SDK atom, so it may be built at API levels
+  // where `fuchsia.ui.composition/Flatland` is still closed. Keep this guard's level in sync with
+  // the `open(added=...)` level of `Flatland`.
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+  // fidl::AsyncEventHandler
+  void handle_unknown_event(
+      fidl::UnknownEventMetadata<fuchsia_ui_composition::Flatland> metadata) override;
+#endif
 
   void SetErrorCallback(OnErrorCallback callback);
 

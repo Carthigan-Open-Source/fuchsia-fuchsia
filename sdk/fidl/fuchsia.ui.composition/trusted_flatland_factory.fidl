@@ -80,7 +80,7 @@ closed protocol TrustedFlatlandFactory {
 /// This protocol is composed into the [Flatland] protocol. Methods in this protocol
 /// are only available if the Flatland session was created via [TrustedFlatlandFactory].
 @available(added=HEAD)
-closed protocol TrustedFlatland {
+open protocol TrustedFlatland {
     /// Releases an `Image` immediately, bypassing [`Flatland.Present`] and frame-retirement
     /// gating. This is a privileged memory-eviction path for trusted clients.
     ///

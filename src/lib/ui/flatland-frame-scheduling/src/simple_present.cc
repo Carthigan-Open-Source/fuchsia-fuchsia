@@ -113,6 +113,15 @@ void FlatlandConnection::OnFramePresented(
     presented_callbacks_.pop();
   }
 }
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+void FlatlandConnection::handle_unknown_event(
+    fidl::UnknownEventMetadata<fuchsia_ui_composition::Flatland> metadata) {
+  // Only the first is logged: this runs in every Vulkan app, and a newer platform may send an
+  // unknown event every frame.
+  FX_LOGS_FIRST_N(WARNING, 1) << "Ignoring unknown Flatland event with ordinal "
+                              << metadata.event_ordinal;
+}
+#endif
 
 FlatlandConnection::PendingPresent::PendingPresent(fuchsia_ui_composition::PresentArgs present_args,
                                                    OnFramePresentedCallback callback)

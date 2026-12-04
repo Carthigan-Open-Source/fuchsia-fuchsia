@@ -100,6 +100,11 @@ struct TestEventHandler : public fidl::AsyncEventHandler<fuchsia_ui_composition:
   }
 
   void on_fidl_error(fidl::UnbindInfo info) override { is_unbound = true; }
+
+  void handle_unknown_event(
+      fidl::UnknownEventMetadata<fuchsia_ui_composition::Flatland> metadata) override {
+    ADD_FAILURE() << "Unexpected unknown Flatland event with ordinal " << metadata.event_ordinal;
+  }
 };
 
 struct FlatlandClient {
