@@ -444,13 +444,6 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
-            "path": "tools/integration/fint/proto/BUILD.bazel",
-            "targets": [
-                "proto"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
             "path": "zircon/system/ulib/bitmap/BUILD.bazel",
             "targets": [
                 "bitmap"

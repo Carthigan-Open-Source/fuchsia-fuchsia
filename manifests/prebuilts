@@ -679,8 +679,7 @@
 
     <!-- The package below provides protobuf-py3 as a single pure-Python wheel
          (.whl) file consumed directly via Python's zipimport.
-         See //build/prebuilt/third_party/protobuf-py3/BUILD.gn,
-         //tools/integration/fint/fint_build.py, and
+         See //tools/integration/fint/fint_build.py and
          //build/rbe/python_with_pb_test.sh.
     -->
     <package name="infra/python/wheels/protobuf-py3"

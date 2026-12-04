@@ -90,37 +90,3 @@ if (is_host) {
     enable_mypy = true
   }
 }
-if (is_host) {
-  python_library("pstree") {
-    sources = [ "pstree.py" ]
-    deps = [ "//build/profile:procfs" ]
-    enable_mypy = true
-  }
-}
-if (is_host) {
-  python_library("graceful_timeout") {
-    sources = [ "graceful_timeout.py" ]
-    deps = [
-      ":managed_process",
-      ":signal_utils",
-      "//build/python/modules/serialization",
-    ]
-    enable_mypy = true
-  }
-}
-if (is_host) {
-  python_library("build_timeout") {
-    sources = [ "build_timeout.py" ]
-    visibility = [
-      ":*",
-      "//tools/integration/fint:*",
-    ]
-    deps = [
-      ":graceful_timeout",
-      ":managed_process",
-      ":pstree",
-      "//build/python/modules/serialization",
-    ]
-    enable_mypy = true
-  }
-}

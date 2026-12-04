@@ -19,9 +19,7 @@ exports_files(
     visibility = ["//tools/integration/fint:__pkg__"],
 )
 
-# Host-only Python library: depends on the host-only Python protobuf runtime
-# and is only consumed on host by //tools/integration/fint:fint_build_lib.
-# TODO(https://fxbug.dev/570694755): Verify whether proto should use target_compatible_with (was not gated by if (is_host) in GN).
+# Host-only Python library consumed on host by //tools/integration/fint:fint_build_lib.
 py_library(
     name = "proto",
     srcs = [
@@ -30,14 +28,15 @@ py_library(
         "context_pb2.py",
         "static_pb2.py",
     ],
-    # Skip type-checking protoc-generated *_pb2.py sources.
+    pyi_srcs = [
+        "build_artifacts_pb2.pyi",
+        "context_pb2.pyi",
+        "static_pb2.pyi",
+    ],
+    # Skip type-checking protoc-generated *_pb2.py(i) sources; dependents still
+    # consume pyi_srcs for type checking.
     tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools/integration/fint:__pkg__"],
-    deps = [
-        # GN uses the prebuilt protobuf wheel (loaded via zipimport in
-        # fint_build_test) to avoid compiling unused C++ protobuf sources,
-        # while Bazel uses @com_google_protobuf//:protobuf_python.
-        "@com_google_protobuf//:protobuf_python",  # @bazel2gn:path_overwrite://build/prebuilt/third_party/protobuf-py3:protobuf-py3-wheel
-    ],
+    deps = ["@com_google_protobuf//:protobuf_python"],
 )

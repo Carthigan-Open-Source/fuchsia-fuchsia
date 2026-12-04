@@ -148,13 +148,11 @@ host_go_test(
     visibility = ["//tools:__pkg__"],
 )
 
-# Pyrefly can't check the generated protobuf imports, but GN's mypy still can.
-# @bazel2gn:raw_attribute:enable_mypy = true
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
 py_library(
     name = "fint_build_lib",
     srcs = ["fint_build.py"],
-    # TODO(https://fxbug.dev/575968075): Generated protobuf modules lack .pyi stubs.
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         "//build/scripts:build_timeout",
@@ -166,8 +164,6 @@ py_library(
 host_py_test(
     name = "fint_build_test",
     srcs = ["fint_build_test.py"],
-    # TODO(https://fxbug.dev/575968075): Generated protobuf modules lack .pyi stubs.
-    tags = ["no-pyrefly"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [":fint_build_lib"],
 )

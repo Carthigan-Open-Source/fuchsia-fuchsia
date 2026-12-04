@@ -40,7 +40,7 @@ target-version = "py314"
 # LINT.ThenChange(//build/config/python_interpreter.gni:python_version)
 # A leading "./" anchors a pattern to this directory; bare names match a
 # directory of that name anywhere in the tree.
-extend-exclude = ["./out", "./prebuilt", "third_party", "*_pb2.py"]
+extend-exclude = ["./out", "./prebuilt", "third_party", "*_pb2.py", "*_pb2.pyi"]
 
 [tool.ruff.lint]
 # Ruff's default rule set, listed explicitly so it doesn't change with Ruff

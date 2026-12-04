@@ -16,6 +16,7 @@ if (is_host) {
 
   golden_python_proto("build_artifacts_py") {
     sources = [ "proto/build_artifacts.proto" ]
+    generate_pyi = true
     import_protobuf_full = true
   }
 
@@ -25,6 +26,7 @@ if (is_host) {
 
   golden_python_proto("context_py") {
     sources = [ "proto/context.proto" ]
+    generate_pyi = true
   }
 
   golden_go_proto("set_artifacts") {
@@ -33,6 +35,7 @@ if (is_host) {
 
   golden_python_proto("set_artifacts_py") {
     sources = [ "proto/set_artifacts.proto" ]
+    generate_pyi = true
   }
 
   golden_go_proto("static") {
@@ -42,6 +45,7 @@ if (is_host) {
 
   golden_python_proto("static_py") {
     sources = [ "proto/static.proto" ]
+    generate_pyi = true
   }
 
   bazel_host_tool("fint") {
@@ -52,12 +56,7 @@ if (is_host) {
 
 group("tests") {
   testonly = true
-  deps = [
-    # Type checks fint_build.py with mypy, since Pyrefly can't check its
-    # generated protobuf imports.
-    ":fint_build_lib($host_toolchain)",
-    ":fint_lib_tests($host_toolchain)",
-  ]
+  deps = [ ":fint_lib_tests($host_toolchain)" ]
 }
 
 # Built by `proto/update.sh` to update generated proto files.
@@ -171,16 +170,5 @@ if (is_host) {
       "//third_party/golibs:github.com/google/go-cmp/cmp/cmpopts",
       "//third_party/golibs:google.golang.org/protobuf",
     ]
-  }
-}
-if (is_host) {
-  python_library("fint_build_lib") {
-    sources = [ "fint_build.py" ]
-    deps = [
-      "//build/scripts:build_timeout",
-      "//build/scripts:signal_utils",
-      "//tools/integration/fint/proto",
-    ]
-    enable_mypy = true
   }
 }

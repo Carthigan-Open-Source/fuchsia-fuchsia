@@ -5,13 +5,13 @@
 
 """
 Extracts the copyright header from a .proto file and prepends it to the generated Python
-bindings.
+bindings or .pyi type stubs.
 
 protoc's Python generator does not automatically carry over copyright headers from the
-source .proto file into the generated bindings. This script extracts the header manually
+source .proto file into the generated output. This script extracts the header manually
 (converting `//` comments into `#` comments) and appends a `# type: ignore` directive
-before wrapping the generated bindings, so that checked-in goldens contain the proper
-copyright header and type-checkers skip them.
+for `.py` bindings so type-checkers skip them, while omitting `# type: ignore` for
+`.pyi` stub files so type-checkers read their signatures.
 """
 
 import os
@@ -43,10 +43,14 @@ def main(argv: list[str]) -> None:
             "# found in the LICENSE file."
         )
 
-    # Add a `# type: ignore` directive so that type checkers like mypy skip the
-    # generated bindings, since protoc's generated Python output often fails
-    # strict type checking.
-    header = header.rstrip() + "\n\n# type: ignore\n\n"
+    if output_path.endswith(".pyi"):
+        # Type stubs (.pyi) must be read by type checkers, so omit `# type: ignore`.
+        header = header.rstrip() + "\n\n"
+    else:
+        # Add a `# type: ignore` directive so that type checkers like mypy skip the
+        # generated bindings, since protoc's generated Python output often fails
+        # strict type checking.
+        header = header.rstrip() + "\n\n# type: ignore\n\n"
 
     with open(output_path, "w") as out_f, open(candidate_path, "r") as in_f:
         out_f.write(header)

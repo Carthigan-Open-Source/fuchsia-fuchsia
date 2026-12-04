@@ -68,7 +68,8 @@ py_library(
     deps = [":managed_process"],
 )
 
-# @bazel2gn:raw_attribute:enable_mypy = true
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
 py_library(
     name = "pstree",
     srcs = ["pstree.py"],
@@ -76,7 +77,8 @@ py_library(
     deps = ["//build/profile:procfs"],
 )
 
-# @bazel2gn:raw_attribute:enable_mypy = true
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
 py_library(
     name = "graceful_timeout",
     srcs = ["graceful_timeout.py"],
@@ -88,7 +90,8 @@ py_library(
     ],
 )
 
-# @bazel2gn:raw_attribute:enable_mypy = true
+# Bazel-only: no GN consumers.
+# @bazel2gn:skip
 py_library(
     name = "build_timeout",
     srcs = ["build_timeout.py"],

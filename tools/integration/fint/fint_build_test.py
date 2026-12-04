@@ -682,7 +682,7 @@ class ResolveAffectedTestNamesTest(unittest.TestCase):
                 name="recovery_simulator_boot_test",
             ),
         ]
-        cases = [
+        cases: list[tuple[str, list[str], list[str]]] = [
             (
                 "exact label",
                 ["//src/foo:foo_test(//build/toolchain/fuchsia:x64)"],
@@ -926,7 +926,7 @@ class ExportDebugSymbolsTest(unittest.TestCase):
 
     def test_should_export_breakpad_symbols(self) -> None:
         """Verifies that should_export_breakpad_symbols handles whitespace and formatting robustly."""
-        test_cases = [
+        test_cases: list[tuple[list[str], bool]] = [
             (["output_breakpad_syms=true"], True),
             (["output_breakpad_syms = true"], True),
             (["output_breakpad_syms=True"], True),
@@ -2029,7 +2029,8 @@ class MainExecutionTest(unittest.TestCase):
         mock_run: MagicMock,
     ) -> None:
         """Verifies that omitting --context automatically generates context_spec."""
-        mock_load_json_list.return_value = []
+        empty_json_list: fint_build.JSONArray = []
+        mock_load_json_list.return_value = empty_json_list
         with tempfile.TemporaryDirectory() as tmp_dir, tempfile.TemporaryDirectory() as fake_root_dir:
             mock_cwd.return_value = pathlib.Path(tmp_dir)
             fake_root = pathlib.Path(fake_root_dir)
