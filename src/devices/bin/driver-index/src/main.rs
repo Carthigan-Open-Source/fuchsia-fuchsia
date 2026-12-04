@@ -4174,4 +4174,201 @@ mod tests {
             () = test_task => {},
         }
     }
+
+    #[fuchsia::test]
+    async fn test_load_base_repo_offers_boot_fallback_composite_driver() {
+        let make_composite_driver =
+            |url: &str,
+             device_name: &str,
+             match_key: &str,
+             match_val: &str,
+             fallback: bool,
+             disabled: bool,
+             package_type: DriverPackageType| {
+                let bind_rules = CompositeBindRules {
+                    device_name: device_name.to_string(),
+                    symbol_table: HashMap::new(),
+                    primary_parent: CompositeParent {
+                        name: "primary".to_string(),
+                        instructions: vec![make_abort_ne_symbinst(
+                            Symbol::Key(match_key.to_string(), ValueType::Str),
+                            Symbol::StringValue(match_val.to_string()),
+                        )],
+                    },
+                    additional_parents: vec![],
+                    optional_parents: vec![],
+                    enable_debug: false,
+                };
+                let bytecode =
+                    CompiledBindRules::CompositeBind(bind_rules).encode_to_bytecode().unwrap();
+                ResolvedDriver {
+                    component_url: cm_types::Url::new(url).unwrap(),
+                    bind_rules: DecodedRules::new(bytecode).unwrap(),
+                    bind_bytecode: vec![],
+                    colocate: false,
+                    device_categories: vec![],
+                    fallback,
+                    package_type,
+                    package_hash: None,
+                    is_dfv2: Some(true),
+                    disabled,
+                }
+            };
+
+        let boot_fallback = make_composite_driver(
+            "fuchsia-boot:///#meta/boot_fallback.cm",
+            "boot_fallback",
+            "device",
+            "shared",
+            true,
+            false,
+            DriverPackageType::Boot,
+        );
+        let disabled_boot_fallback = make_composite_driver(
+            "fuchsia-boot:///#meta/disabled_boot_fallback.cm",
+            "disabled_boot_fallback",
+            "device",
+            "disabled_only",
+            true,
+            true,
+            DriverPackageType::Boot,
+        );
+
+        let index = Rc::new(Indexer::new(
+            vec![boot_fallback, disabled_boot_fallback],
+            BaseRepo::NotResolved,
+            true,
+        ));
+
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<fdi::DriverIndexMarker>();
+        let index_task = run_index_server(index.clone(), stream).fuse();
+
+        let test_task = async move {
+            // Spec 1: matches boot_fallback (and later base_fallback), no base non-fallback.
+            assert_eq!(
+                Ok(()),
+                proxy
+                    .add_composite_node_spec(&make_composite_spec(
+                        "spec_fallback_only",
+                        vec![make_parent_spec(
+                            vec![make_accept("node_id", fdf::NodePropertyValue::IntValue(1),)],
+                            vec![make_property(
+                                "device",
+                                fdf::NodePropertyValue::StringValue("shared".to_string()),
+                            )],
+                        )],
+                    ))
+                    .await
+                    .unwrap()
+            );
+
+            // Spec 2: matches boot_fallback, base_non_fallback, and base_fallback.
+            assert_eq!(
+                Ok(()),
+                proxy
+                    .add_composite_node_spec(&make_composite_spec(
+                        "spec_base_wins",
+                        vec![make_parent_spec(
+                            vec![make_accept("node_id", fdf::NodePropertyValue::IntValue(2),)],
+                            vec![
+                                make_property(
+                                    "device",
+                                    fdf::NodePropertyValue::StringValue("shared".to_string()),
+                                ),
+                                make_property(
+                                    "specific",
+                                    fdf::NodePropertyValue::StringValue("yes".to_string()),
+                                ),
+                            ],
+                        )],
+                    ))
+                    .await
+                    .unwrap()
+            );
+
+            // Spec 3: matches only disabled_boot_fallback.
+            assert_eq!(
+                Ok(()),
+                proxy
+                    .add_composite_node_spec(&make_composite_spec(
+                        "spec_disabled_only",
+                        vec![make_parent_spec(
+                            vec![make_accept("node_id", fdf::NodePropertyValue::IntValue(3),)],
+                            vec![make_property(
+                                "device",
+                                fdf::NodePropertyValue::StringValue("disabled_only".to_string()),
+                            )],
+                        )],
+                    ))
+                    .await
+                    .unwrap()
+            );
+
+            async fn matched_composite_name(
+                proxy: &fdi::DriverIndexProxy,
+                node_id: u32,
+            ) -> Option<String> {
+                let match_args = fdi::MatchDriverArgs {
+                    properties: Some(vec![make_property(
+                        "node_id",
+                        fdf::NodePropertyValue::IntValue(node_id),
+                    )]),
+                    ..Default::default()
+                };
+                match proxy.match_driver(&match_args).await.unwrap().unwrap() {
+                    fdi::MatchDriverResult::CompositeParents(info) => {
+                        info[0].composite.as_ref().unwrap().matched_driver.as_ref().map(|d| {
+                            d.composite_driver.as_ref().unwrap().composite_name.clone().unwrap()
+                        })
+                    }
+                    other => panic!("Expected CompositeParents, got {:?}", other),
+                }
+            }
+
+            // Before base drivers load, delayed boot fallback drivers must not have matched.
+            assert_eq!(None, matched_composite_name(&proxy, 1).await);
+            assert_eq!(None, matched_composite_name(&proxy, 2).await);
+            assert_eq!(None, matched_composite_name(&proxy, 3).await);
+
+            // Put base_fallback before base_non_fallback to verify priority ordering.
+            let base_fallback = make_composite_driver(
+                "fuchsia-pkg://fuchsia.com/pkg#meta/base_fallback.cm",
+                "base_fallback",
+                "device",
+                "shared",
+                true,
+                false,
+                DriverPackageType::Base,
+            );
+            let base_non_fallback = make_composite_driver(
+                "fuchsia-pkg://fuchsia.com/pkg#meta/base_non_fallback.cm",
+                "base_non_fallback",
+                "specific",
+                "yes",
+                false,
+                false,
+                DriverPackageType::Base,
+            );
+            index.load_base_repo(vec![base_fallback, base_non_fallback]);
+
+            // Spec 1 matches boot_fallback (preferred over base_fallback).
+            assert_eq!(Some("boot_fallback".to_string()), matched_composite_name(&proxy, 1).await);
+            // Spec 2 matches base_non_fallback (preferred over boot_fallback and base_fallback).
+            assert_eq!(
+                Some("base_non_fallback".to_string()),
+                matched_composite_name(&proxy, 2).await
+            );
+            // Spec 3 remains unmatched because the matching boot fallback driver is disabled.
+            assert_eq!(None, matched_composite_name(&proxy, 3).await);
+        }
+        .fuse();
+
+        futures::pin_mut!(index_task, test_task);
+        futures::select! {
+            result = index_task => {
+                panic!("Index task finished: {:?}", result);
+            },
+            () = test_task => {},
+        }
+    }
 }

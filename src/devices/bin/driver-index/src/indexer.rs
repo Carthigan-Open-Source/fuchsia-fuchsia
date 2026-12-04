@@ -264,10 +264,29 @@ impl Indexer {
     }
 
     pub fn load_base_repo(&self, base_drivers: Vec<ResolvedDriver>) {
-        if let BaseRepo::NotResolved = self.base_repo.borrow_mut().deref_mut() {
+        {
+            // Offer newly available drivers to unmatched composite specs in the same priority
+            // order as `with_drivers` (base non-fallback, boot fallback, base fallback). Boot
+            // fallbacks are only offered here when `delay_fallback_until_base_drivers_indexed` is
+            // set, because the delay withheld them from specs added before base resolved.
+            let mut composite_node_spec_manager = self.composite_node_spec_manager.borrow_mut();
+            for driver in base_drivers.iter().filter(|d| !d.fallback && !d.disabled) {
+                composite_node_spec_manager.new_driver_available(driver);
+            }
+            if self.delay_fallback_until_base_drivers_indexed {
+                for driver in self.boot_repo.borrow().iter().filter(|d| d.fallback && !d.disabled) {
+                    composite_node_spec_manager.new_driver_available(driver);
+                }
+            }
+            for driver in base_drivers.iter().filter(|d| d.fallback && !d.disabled) {
+                composite_node_spec_manager.new_driver_available(driver);
+            }
+        }
+        let was_not_resolved = matches!(*self.base_repo.borrow(), BaseRepo::NotResolved);
+        self.base_repo.replace(BaseRepo::Resolved(base_drivers));
+        if was_not_resolved {
             self.report_driver_load();
         }
-        self.base_repo.replace(BaseRepo::Resolved(base_drivers));
     }
 
     pub fn match_driver(&self, args: fdi::MatchDriverArgs) -> fdi::DriverIndexMatchDriverResult {

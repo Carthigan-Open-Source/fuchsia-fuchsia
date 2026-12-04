@@ -51,12 +51,6 @@ pub async fn load_base_drivers(
     .await
     .context("Error loading base packages")
     .map_err(log_error)?;
-    {
-        let mut composite_node_spec_manager = indexer.composite_node_spec_manager.borrow_mut();
-        for resolved_driver in &resolved_drivers {
-            composite_node_spec_manager.new_driver_available(resolved_driver);
-        }
-    }
     indexer.load_base_repo(resolved_drivers);
     Ok(())
 }
