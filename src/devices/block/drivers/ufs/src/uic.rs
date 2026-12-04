@@ -222,8 +222,8 @@ pub fn check_power_mode_status<M: Mmio>(
             }
         };
     }
-    Err(UfsError::UicError {
+    Err(UfsError::PowerModeError {
         opcode: opcode as u8,
-        code: controller_status.uic_power_mode_change_request_status(),
+        status: controller_status.uic_power_mode_change_request_status(),
     })
 }

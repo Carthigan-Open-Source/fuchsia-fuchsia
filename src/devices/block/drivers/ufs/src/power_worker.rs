@@ -2081,7 +2081,7 @@ pub mod tests {
     #[fuchsia::test]
     #[should_panic(expected = "UFS hardware reset failed during resume from DevicePowerState { \
                     mode: SystemSleep, admission: RequestWake, \
-                    needs_reset: false } after 3 attempt(s): UFS I/O error")]
+                    needs_reset: false } after 3 attempt(s): UFS PHY error: IO")]
     async fn test_failed_demand_wake_panics_on_reset_failure() {
         let (mmio_vmo, processor) = create_test_processor();
         let mut utp = fake_utp(&mmio_vmo, &processor);

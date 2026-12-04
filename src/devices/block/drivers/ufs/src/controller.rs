@@ -42,7 +42,8 @@ pub enum RegisterAccess {
     Reachable,
     /// PHY is in `HibernateSleep` (clocks off while `HCE = 1`); MMIO is forbidden.
     Blocked,
-    /// Host controller is stopped (`HCE = 0` confirmed) and performs no DMA.
+    /// The controller performs no DMA on driver buffers: `HCE = 0` was read back, or the driver
+    /// has not enabled the controller yet.
     Off,
     /// `HCE = 0` was requested but not read back (stop in progress, timed out, or PHY unreachable).
     ///
@@ -821,18 +822,21 @@ impl<M: Mmio> UfsController<M> {
     /// Resets and enables the host controller (`HCE`).
     ///
     /// Clears any powered-off or auto-hibernate state, masks interrupts, pulses `HCE` low first if
-    /// the controller is already enabled, and waits for `HCE` to assert. Not on [`PowerGuard`]
-    /// because bring-up calls it before `PowerControl` exists.
+    /// the controller is already enabled, and waits for `HCE` to assert.
     ///
     /// # Errors
     ///
-    /// Returns `Timeout` if `HCE` does not settle within [`HOST_CONTROLLER_TIMEOUT`].
-    pub async fn reset_and_enable(&self) -> Result<(), UfsError> {
+    /// Returns `Timeout` if `HCE` does not settle within [`HOST_CONTROLLER_TIMEOUT`]. If the
+    /// timeout happens while waiting for `HCE` to read 0, also latches
+    /// [`RegisterAccess::OffUnconfirmed`].
+    async fn reset_and_enable(&self) -> Result<(), UfsError> {
         let was_enabled = {
             let mut state = self.state.lock();
             state.access = RegisterAccess::Reachable;
             state.ah8_timer_raw = 0;
             state.ah8_logged = false;
+            state.last_isr_error_log_ns = None;
+            state.suppressed_isr_errors = 0;
             state.disable_interrupts();
             let enabled = HostControllerEnableReg::read(state.mmio()).host_controller_enable();
             if enabled {
@@ -840,8 +844,9 @@ impl<M: Mmio> UfsController<M> {
             }
             enabled
         };
-        if was_enabled {
-            self.wait_for_hce(false).await?;
+        if was_enabled && let Err(err) = self.wait_for_hce(false).await {
+            self.state.lock().access = RegisterAccess::OffUnconfirmed;
+            return Err(err);
         }
         self.state.lock().write_hce(true);
         self.wait_for_hce(true).await
@@ -849,14 +854,12 @@ impl<M: Mmio> UfsController<M> {
 
     /// Masks interrupts, disables the host controller (`HCE = 0`), and waits for it to stop.
     ///
-    /// Once this returns `Ok`, the controller performs no more DMA. Not on [`PowerGuard`]: callers
-    /// run under `PowerControl`, except the two bring-up failure paths that run before
-    /// `PowerControl` exists.
+    /// Once this returns `Ok`, the controller performs no more DMA.
     ///
     /// # Errors
     ///
     /// Returns `Timeout` if `HCE` does not clear within [`HOST_CONTROLLER_TIMEOUT`].
-    pub async fn disable_host_controller(&self) -> Result<(), UfsError> {
+    async fn disable_host_controller(&self) -> Result<(), UfsError> {
         {
             let mut state = self.state.lock();
             debug_assert_ne!(
@@ -995,7 +998,7 @@ impl<M: Mmio> UfsController<M> {
     /// # Errors
     ///
     /// Returns the last UIC error, or `IoError` if the device never became present.
-    pub async fn link_startup(&self) -> Result<(), UfsError> {
+    async fn link_startup(&self) -> Result<(), UfsError> {
         let mut last_error = UfsError::IoError;
         let command = UicCommand::new(UicCommandOpcode::DmeLinkStartup);
         for attempt in 1..=LINK_STARTUP_ATTEMPTS {
@@ -1107,7 +1110,8 @@ impl<M: Mmio> UfsController<M> {
     ///
     /// # Errors
     ///
-    /// Returns `Timeout`, or `UicError` with the `DME_SET` result code or the `UPMCRS` value.
+    /// Returns `Timeout`, `UicError` with the `DME_SET` result code, or `PowerModeError` with the
+    /// `HCS.UPMCRS` status value.
     pub async fn change_power_mode(
         &self,
         power_mode: u32,
@@ -1151,7 +1155,7 @@ impl<M: Mmio> UfsController<M> {
     ///
     /// # Errors
     ///
-    /// Returns `Timeout`, or `UicError`.
+    /// Returns `Timeout`, `UicError`, or `PowerModeError`.
     pub async fn hibernate_enter(&self, timeout: zx::MonotonicDuration) -> Result<(), UfsError> {
         self.run_hibernate(UicCommandOpcode::DmeHibernateEnter, timeout).await
     }
@@ -1163,7 +1167,7 @@ impl<M: Mmio> UfsController<M> {
     ///
     /// # Errors
     ///
-    /// Returns `Timeout`, or `UicError`.
+    /// Returns `Timeout`, `UicError`, or `PowerModeError`.
     pub async fn hibernate_exit(&self, timeout: zx::MonotonicDuration) -> Result<(), UfsError> {
         self.run_hibernate(UicCommandOpcode::DmeHibernateExit, timeout).await
     }
@@ -1273,7 +1277,7 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
     /// Runs `f` on the register block and marks the host controller powered off under one lock.
     ///
     /// Transitions to [`RegisterAccess::Off`] if `HCE == 0`, or [`RegisterAccess::OffUnconfirmed`]
-    /// until [`UfsController::disable_host_controller`] confirms it has stopped.
+    /// until [`Self::disable_host_controller`] confirms it has stopped.
     pub fn power_off_after(&mut self, f: impl FnOnce(&mut M)) {
         let mut state = self.controller().state.lock();
         debug_assert!(
@@ -1375,11 +1379,61 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
         }
     }
 
+    /// Pauses the interrupt thread before it starts servicing completions during initial bring-up.
+    ///
+    /// Does not touch controller registers so it is safe before PHY clocks are enabled;
+    /// [`Self::enable_interrupts`] unparks the thread once the transfer list is initialized.
+    pub fn pause_interrupts_for_bring_up(&mut self) {
+        self.controller().interrupt_gate.pause();
+    }
+
+    /// Marks the controller stopped without touching MMIO.
+    ///
+    /// Driver start calls this before `bring_up_initial` votes PHY `Active`. No register was
+    /// written and no descriptor address was programmed, so a failed start can unpin the
+    /// descriptor buffers without register access.
+    pub fn mark_off(&mut self) {
+        self.controller().state.lock().access = RegisterAccess::Off;
+    }
+
     /// Enables standard controller interrupts and resumes the interrupt thread.
     pub fn enable_interrupts(&mut self) {
         let controller = self.controller();
         controller.state.lock().enable_interrupts();
         controller.interrupt_gate.resume();
+    }
+
+    /// Resets and enables the host controller (`HCE`).
+    ///
+    /// Clears any powered-off or auto-hibernate state, masks interrupts, pulses `HCE` low first if
+    /// the controller is already enabled, and waits for `HCE` to assert.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Timeout` if `HCE` does not settle within [`HOST_CONTROLLER_TIMEOUT`].
+    pub async fn reset_and_enable(&mut self) -> Result<(), UfsError> {
+        self.controller().reset_and_enable().await
+    }
+
+    /// Masks interrupts, disables the host controller (`HCE = 0`), and waits for it to stop.
+    ///
+    /// Once this returns `Ok`, the controller performs no more DMA.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Timeout` if `HCE` does not clear within [`HOST_CONTROLLER_TIMEOUT`].
+    pub async fn disable_host_controller(&mut self) -> Result<(), UfsError> {
+        self.controller().disable_host_controller().await
+    }
+
+    /// Runs `DME_LINKSTARTUP` up to [`LINK_STARTUP_ATTEMPTS`] times until it succeeds and
+    /// `HCS.DP` reads 1, then clears `UECPA`, `UECDL`, and `IS.UE` left over from link training.
+    ///
+    /// # Errors
+    ///
+    /// Returns the last UIC error, or `IoError` if the device never became present.
+    pub async fn link_startup(&mut self) -> Result<(), UfsError> {
+        self.controller().link_startup().await
     }
 }
 
@@ -1422,14 +1476,16 @@ mod tests {
             complete_uic_command(&mut regs, 0, 0, |_| {});
         });
 
-        let controller = UfsController::new(FakeMmio::new(&vmo, 1024));
-        controller.reset_and_enable().await.unwrap();
+        let controller = Arc::new(UfsController::new(FakeMmio::new(&vmo, 1024)));
+        let power = test_power_for(Arc::clone(&controller)).await;
+        let mut guard = power.lock().await;
+        guard.reset_and_enable().await.unwrap();
         assert!(
             controller
                 .with_mmio(|mmio| HostControllerEnableReg::read(mmio).host_controller_enable())
         );
 
-        controller.link_startup().await.unwrap();
+        guard.link_startup().await.unwrap();
         assert!(controller.device_present());
         hardware.join().unwrap();
     }
@@ -1977,9 +2033,13 @@ mod tests {
             complete_uic_command(&mut regs, 0, 0, |is| is.set_uic_power_mode_status(true));
             regs
         });
+        let upmcrs_err = controller
+            .change_power_mode(0x11, HOST_CONTROLLER_TIMEOUT)
+            .await
+            .expect_err("PowerFatalError must fail power mode change");
         assert_eq!(
-            controller.change_power_mode(0x11, HOST_CONTROLLER_TIMEOUT).await,
-            Err(UfsError::UicError { opcode: UicCommandOpcode::DmeSet as u8, code: 5 })
+            upmcrs_err,
+            UfsError::PowerModeError { opcode: UicCommandOpcode::DmeSet as u8, status: 5 }
         );
         let mut regs = hw2.join().unwrap();
         assert_eq!(controller.with_mmio(|m| m.uic_error_reads()), 10);
@@ -1995,5 +2055,42 @@ mod tests {
         );
         assert_eq!(controller.with_mmio(|m| m.uic_error_reads()), 15);
         assert_eq!(regs.load32(HostUicErrorCodeNetworkLayerReg::OFFSET), 0);
+    }
+
+    #[test]
+    fn test_reset_and_enable_clears_isr_error_log_rate_limit() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_zx(zx::MonotonicInstant::get()));
+        let vmo = zx::Vmo::create(1024).unwrap();
+        let controller = UfsController::new(FakeMmio::new(&vmo, 1024));
+        let mut regs = uic_hardware(&vmo, 0);
+
+        let fire_line_reset = |regs: &mut mmio::region::MmioRegion<mmio::vmo::VmoMemory>| {
+            regs.store32(
+                HostUicErrorCodePhyAdapterLayerReg::OFFSET,
+                (1 << 31) | UIC_PHY_ADAPTER_LAYER_LINE_RESET,
+            );
+            let mut is = InterruptStatusReg::from_raw(0);
+            is.set_uic_error(true);
+            regs.store32(InterruptStatusReg::OFFSET, is.0);
+            controller.fetch_and_clear_interrupts();
+        };
+
+        // Trigger one logged error and one suppressed error inside `ISR_ERROR_LOG_INTERVAL`.
+        fire_line_reset(&mut regs);
+        fire_line_reset(&mut regs);
+        assert_eq!(controller.state.lock().suppressed_isr_errors, 1);
+
+        // Resetting the controller clears the ISR error log rate limit, so the next attempt logs
+        // its first error right away.
+        let mut reset_fut = std::pin::pin!(controller.reset_and_enable());
+        assert_eq!(exec.run_until_stalled(&mut reset_fut), std::task::Poll::Ready(Ok(())));
+        assert_eq!(controller.state.lock().suppressed_isr_errors, 0);
+        assert_eq!(controller.state.lock().last_isr_error_log_ns, None);
+
+        // Without advancing fake time, the first ISR error on the new attempt is not suppressed.
+        fire_line_reset(&mut regs);
+        assert_eq!(controller.state.lock().suppressed_isr_errors, 0);
+        assert!(controller.state.lock().last_isr_error_log_ns.is_some());
     }
 }

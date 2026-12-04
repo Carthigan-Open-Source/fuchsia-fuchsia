@@ -140,9 +140,8 @@ use crate::controller::{RegisterAccess, UfsController};
 use crate::device_manager::{DeviceManager, DiscoveredUnit};
 use crate::power::{PowerControl, PowerGuard, PowerHooks, PowerStep};
 use crate::power_worker::{PowerWorker, PowerWorkerParams};
-use crate::query::{Attribute, Flag};
+use crate::query::Attribute;
 use crate::quirks::HostQuirks;
-use crate::registers::HostControllerIdentificationReg;
 use crate::rpmb::UfsRpmbServer;
 use crate::server::UfsServer;
 use crate::transfer_request_processor::TransferRequestProcessor;
@@ -165,13 +164,13 @@ use fidl_fuchsia_scheduler as fscheduler;
 use fidl_fuchsia_storage_block::BlockRequestStream;
 use fuchsia_async as fasync;
 use fuchsia_component::server::{ServiceFs, ServiceObj};
-use fuchsia_inspect::Inspector;
+use fuchsia_inspect::{Inspector, Node as InspectNode};
 use futures::future::{FusedFuture, join_all};
 use futures::{FutureExt, StreamExt, TryStreamExt, select};
 use log::{debug, error, info, warn};
+use mmio::Mmio;
 use mmio::region::MmioRegion;
 use mmio::vmo::{VmoMapping, VmoMemory};
-use mmio::{Mmio, ReadableRegister};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::pin;
@@ -302,20 +301,36 @@ async fn run_connector(
 fn ufs_error_to_raw_status(err: UfsError) -> i32 {
     match err {
         UfsError::Timeout => zx::Status::TIMED_OUT.into_raw(),
-        UfsError::UicError { .. } => zx::Status::IO.into_raw(),
+        UfsError::UicError { .. } | UfsError::PowerModeError { .. } => zx::Status::IO.into_raw(),
         UfsError::IoError => zx::Status::BAD_STATE.into_raw(),
-        UfsError::InvalidSlot(_) | UfsError::CheckCondition | UfsError::InvalidParameter => {
-            zx::Status::INTERNAL.into_raw()
-        }
+        UfsError::InvalidSlot(_)
+        | UfsError::CheckCondition
+        | UfsError::InvalidParameter
+        | UfsError::PhyError(_) => zx::Status::INTERNAL.into_raw(),
     }
 }
 
-/// Logs a failed bring-up step and converts its error.
-fn check_step<T>(step: &str, result: Result<T, UfsError>) -> Result<T, DriverError> {
-    result.map_err(|e| {
-        error!(step, err:% = e; "UFS bring-up step failed");
-        DriverError::from(zx::Status::from(e))
-    })
+/// Maps a `UfsPhy` FIDL result into [`UfsError::PhyError`].
+///
+/// Channel closure (with or without an epitaph) maps to `PEER_CLOSED` so closed-channel detection
+/// does not depend on epitaph values. `UnsupportedMethod` maps to `NOT_SUPPORTED`, and other FIDL
+/// transport errors map to `IO`.
+pub fn map_phy_result<T>(result: Result<Result<T, i32>, fidl::Error>) -> Result<T, UfsError> {
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(raw)) => Err(UfsError::PhyError(zx::Status::err_from_raw(raw))),
+        Err(e) if e.is_closed() => {
+            warn!(err:% = e; "UFS PHY channel closed");
+            Err(UfsError::PhyError(zx::Status::PEER_CLOSED))
+        }
+        Err(fidl::Error::UnsupportedMethod { .. }) => {
+            Err(UfsError::PhyError(zx::Status::NOT_SUPPORTED))
+        }
+        Err(e) => {
+            warn!(err:% = e; "UFS PHY FIDL transport error");
+            Err(UfsError::PhyError(zx::Status::IO))
+        }
+    }
 }
 
 /// Logs a failed FIDL call returning `error zx.Status` and converts its error.
@@ -590,93 +605,6 @@ impl UfsDriver {
         match Self::try_acquire_pdev_resources(context).await? {
             Some(resources) => Ok(resources),
             None => Self::acquire_pci_resources(context).await,
-        }
-    }
-
-    /// Powers up and enables the host controller, then brings up the link.
-    ///
-    /// 1. Request `Active` power from the PHY driver. It owns the controller's power domain and
-    ///    clocks, so this must come before any register access.
-    /// 2. Reset and enable the host controller. PHY setup uses DME commands, which need an
-    ///    enabled controller.
-    /// 3. Initialize the PHY.
-    /// 4. Start the link (see [`UfsController::link_startup`] for the retry policy).
-    ///
-    /// Disables the controller again if step 3 or 4 fails.
-    async fn init_controller_and_link<M: Mmio + Send + Sync + 'static>(
-        device_manager: &mut DeviceManager,
-        mmio: M,
-        phy_proxy: Option<&fufs_phy::UfsPhyProxy>,
-        scope: &fasync::Scope,
-    ) -> Result<Arc<UfsController<M>>, DriverError> {
-        let _ = device_manager
-            .set_phy_power_state(phy_proxy, fufs_phy::PowerState::Active, PowerStep::PhyActive)
-            .await
-            .map_err(|err| DriverError::Status(zx::Status::from(err)))?;
-        let controller = Arc::new(UfsController::new(mmio));
-        check_step("Host controller enable", controller.reset_and_enable().await)?;
-        if let Err(err) =
-            Self::init_phy_and_link(device_manager, &controller, phy_proxy, scope).await
-        {
-            Self::disable_controller_or_log(&controller).await;
-            return Err(err);
-        }
-        let manufacturer_id = u16::try_from(
-            controller
-                .with_mmio(|mmio| HostControllerIdentificationReg::read(mmio).manufacturer_id()),
-        )
-        .expect("16-bit HCMID manufacturer_id");
-        device_manager.quirks = device_manager.quirks.with_host_manufacturer_id(manufacturer_id);
-        Ok(controller)
-    }
-
-    /// Initializes the attached PHY, if any, and spawns its DME callback server on `scope`.
-    ///
-    /// The callback server outlives `Init`: the PHY keeps the channel for `PrePowerModeChange`
-    /// and closes it only on the next `Init` or on `PowerDown`, which ends the task. All
-    /// remaining tasks are cancelled by [`Driver::stop`].
-    pub async fn init_phy<M: Mmio + Send + Sync + 'static>(
-        controller: &Arc<UfsController<M>>,
-        phy_proxy: Option<&fufs_phy::UfsPhyProxy>,
-        scope: &fasync::ScopeHandle,
-    ) -> Result<(), DriverError> {
-        if let Some(phy) = phy_proxy {
-            info!("UFS PHY detected, performing PHY initialization...");
-            let (client_end, server_end) = create_endpoints::<fufs_phy::UfshciMarker>();
-            let controller_for_phy = Arc::clone(controller);
-            let stream = server_end.into_stream();
-            scope.spawn(async move {
-                if let Err(e) = handle_ufshci_stream(stream, controller_for_phy).await {
-                    warn!(err:? = e; "UFSHCI stream closed");
-                }
-            });
-            check_fidl("UfsPhy.Init", phy.init(client_end).await)?;
-            info!("UFS PHY initialization successful");
-        }
-        Ok(())
-    }
-
-    /// Initializes the attached PHY, if any, and starts the link.
-    async fn init_phy_and_link<M: Mmio + Send + Sync + 'static>(
-        device_manager: &DeviceManager,
-        controller: &Arc<UfsController<M>>,
-        phy_proxy: Option<&fufs_phy::UfsPhyProxy>,
-        scope: &fasync::Scope,
-    ) -> Result<(), DriverError> {
-        device_manager
-            .run_power_step(
-                PowerStep::PhyInit,
-                Self::init_phy(controller, phy_proxy, scope.as_handle()),
-            )
-            .await?;
-        check_step("UFS link startup", controller.link_startup().await)
-    }
-
-    /// [`UfsController::disable_host_controller`] for failure paths, where the error can only be
-    /// logged.
-    async fn disable_controller_or_log<M: Mmio>(controller: &UfsController<M>) {
-        if let Err(e) = controller.disable_host_controller().await {
-            error!(err:% = e; "Failed to disable host controller");
         }
     }
 
@@ -1030,30 +958,16 @@ impl UfsDriver {
         let HardwareResources { mmio, interrupt, bti, phy_proxy, bus, quirks } = resources;
         let scope = fasync::Scope::new();
 
-        let mut device_manager = DeviceManager::new(quirks);
-        let controller = match Self::init_controller_and_link(
-            &mut device_manager,
-            mmio,
-            phy_proxy.as_ref(),
-            &scope,
-        )
-        .await
-        {
-            Ok(controller) => controller,
-            Err(err) => {
-                scope.cancel().await;
-                return Err(err);
-            }
-        };
+        let controller = Arc::new(UfsController::new(mmio));
         let processor = match TransferRequestProcessor::new(&bti, Arc::clone(&controller)) {
             Ok(processor) => Arc::new(processor),
             Err(status) => {
                 error!(status:%; "Failed to create transfer request processor");
                 scope.cancel().await;
-                Self::disable_controller_or_log(&controller).await;
                 return Err(status.into());
             }
         };
+        let mut device_manager = DeviceManager::new(quirks);
         Self::apply_timeout_config(&processor, &mut device_manager, config);
         let power = Arc::new(PowerControl::new(
             device_manager,
@@ -1062,26 +976,60 @@ impl UfsDriver {
             PlatformPower::new(Arc::clone(&controller), bus, phy_proxy.clone(), scope.to_handle()),
         ));
 
-        // From here on the controller may DMA, so every failure must go through the single
-        // cleanup block below.
+        // Publish Inspect before bring-up so `power_step` and `bring_up_retries` are live from the
+        // first PHY vote onward. `controller.record_inspect` reads MMIO, so it runs after
+        // `bring_up_initial`.
         let mut guard = power.lock().await;
+        let inspector = Inspector::default();
+        let ufs_node = inspector.root().create_child("ufs");
+        if let Err(status) =
+            inspect::publish_ufs_inspect(&context.incoming, &inspector, scope.to_handle())
+        {
+            warn!(status:%; "Failed to publish UFS Inspect tree");
+        }
+        ufs_node.record_child("config", |node| config.record_inspect(node));
+        processor.record_inspect(&ufs_node);
+        guard.auto_hibernate_timer_us = 0;
+        guard.init_inspect(&ufs_node);
+
+        // From here on every failure goes through the single cleanup block below.
+        //
+        // No PHY `Active` vote has been made yet, so register access starts `Off` and teardown
+        // before bring-up touches no registers.
+        guard.mark_off();
+        // Pause the interrupt gate so an interrupt that is already pending waits until
+        // `bring_up_initial` initializes the transfer list and unmasks `IE` (see
+        // https://fxbug.dev/588492141).
+        guard.pause_interrupts_for_bring_up();
         let mut interrupt_workers = InterruptWorkers::default();
         let result = async {
-            check_step("Transfer request processor init", processor.init())?;
-            guard.enable_interrupts();
-            // An interrupt can already be pending when the driver starts, so we must spawn the
-            // interrupt thread only after the processor is fully initialized. See
-            // https://fxbug.dev/588492141 for details.
             interrupt_workers = spawn_interrupt_thread(interrupt, Arc::clone(&processor))?;
             let processor_for_timeout = Arc::clone(&processor);
             scope.spawn(async move { processor_for_timeout.run_io_timeout_task().await });
+            if let Some(phy) = phy_proxy.as_ref() {
+                match phy.get_properties().await {
+                    Ok(props) => {
+                        let supports_suspend_resume =
+                            props.supports_suspend_resume.unwrap_or(false);
+                        // UfsPhy.supports_suspend_resume gates full rail/controller PowerDown;
+                        // link-hibernate SystemSleep works without it.
+                        guard.power_down_supported = supports_suspend_resume;
+                    }
+                    Err(e) => {
+                        warn!(
+                            err:% = e;
+                            "Failed to query PHY power capabilities; defaulting to link sleep"
+                        );
+                    }
+                }
+            }
+            let units = guard
+                .bring_up_initial()
+                .await
+                .map_err(|err| DriverError::from(zx::Status::from(err)))?;
+            controller.record_inspect(&ufs_node);
             Self::bring_up_device(
-                context,
-                &mut guard,
-                config,
-                phy_proxy.as_ref(),
-                &processor,
-                &scope,
+                context, &mut guard, units, config, &processor, &scope, inspector, ufs_node,
             )
             .await
         }
@@ -1143,91 +1091,45 @@ impl UfsDriver {
         LINK_IDLE_TIMEOUT.max(ahit_based)
     }
 
-    /// Reads Device and Geometry descriptors, then sets UniPro attributes (skipped on QEMU).
+    /// Runs best-effort post-bring-up admin queries (`bBootLunEn`, feature configuration).
     ///
-    /// Reading descriptors first loads `wManufacturerID` so timing quirks apply before the
-    /// high-speed switch and auto-hibernate.
-    async fn init_descriptors_and_unipro<M: Mmio>(
-        device_manager: &mut DeviceManager,
+    /// # Errors
+    ///
+    /// Returns [`DriverError`] (`TIMED_OUT`) if any query times out and leaves the admin slot
+    /// quarantined, which would block later queries and power transitions.
+    async fn configure_post_bring_up<M: Mmio, H: PowerHooks>(
+        power: &mut PowerGuard<'_, M, H>,
         processor: &TransferRequestProcessor<M>,
+        units: &[DiscoveredUnit],
     ) -> Result<(), DriverError> {
-        check_step("Descriptor read", device_manager.read_descriptors(processor).await)?;
-        if !device_manager.quirks.qemu {
-            check_step(
-                "UniPro attributes",
-                device_manager.init_unipro_attributes(processor).await,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// UTP bring-up, device configuration, and child node registration. QEMU skips the UniPro,
-    /// power mode, and auto-hibernate steps.
-    async fn bring_up_device(
-        context: &mut DriverContext,
-        power: &mut PowerGuard<'_, DriverMmio, PlatformPower<DriverMmio>>,
-        config: &ufs_rust_config::Config,
-        phy_proxy: Option<&fufs_phy::UfsPhyProxy>,
-        processor: &Arc<TransferRequestProcessor<DriverMmio>>,
-        scope: &fasync::Scope,
-    ) -> Result<BoundDevice, DriverError> {
-        let quirks = power.quirks;
-        let inspector = Inspector::default();
-        let ufs_node = inspector.root().create_child("ufs");
-        if let Err(status) =
-            inspect::publish_ufs_inspect(&context.incoming, &inspector, scope.to_handle())
-        {
-            warn!(status:%; "Failed to publish UFS Inspect tree");
-        }
-        ufs_node.record_child("config", |node| config.record_inspect(node));
-        processor.controller().record_inspect(&ufs_node);
-        processor.record_inspect(&ufs_node);
-
-        info!("Sending NOP OUT UPIU...");
-        check_step("NOP OUT", processor.send_nop_out().await)?;
-
-        let ah8_timer_us =
-            if config.enable_auto_hibernate { config.auto_hibernate_timer_us } else { 0 };
-        power.auto_hibernate_timer_us = 0;
-        power.init_inspect(&ufs_node);
-        if let Some(phy) = phy_proxy {
-            match phy.get_properties().await {
-                Ok(props) => {
-                    let supports_suspend_resume = props.supports_suspend_resume.unwrap_or(false);
-                    // UfsPhy.supports_suspend_resume gates full rail/controller PowerDown;
-                    // link-hibernate SystemSleep works without it.
-                    power.power_down_supported = supports_suspend_resume;
-                }
-                Err(e) => {
-                    warn!(
-                        err:% = e;
-                        "Failed to query PHY power capabilities; defaulting to link sleep"
-                    );
-                }
-            }
-        }
-        check_step("fDeviceInit", power.device_init(processor).await)?;
-        // Record `fPowerOnWPEn` so that `restore_config` can set it again after a hardware
-        // reset clears it.
-        // TODO(https://fxbug.dev/586599452): On boards whose PHY resets the device at bring-up,
-        // the flag reads 0 here, so there is nothing to restore later. Decide who sets it after
-        // bring-up.
-        let wp_en =
-            check_step("fPowerOnWPEn", power.read_flag(processor, Flag::PowerOnWpEn).await)?;
-        power.flags.set(fufs::FlagType::PowerOnWpEn, wp_en);
-        power.init_reference_clock(processor).await;
-        Self::init_descriptors_and_unipro(power, processor).await?;
-        if !quirks.qemu {
-            check_step("UIC power mode", power.init_uic_power_mode_or_reset().await)?;
-            check_step("UFS power mode", power.init_ufs_power_mode(processor).await)?;
-        }
         match power.read_attribute(processor, Attribute::BootLunEn, 0).await {
             Ok(boot_lun) => info!(boot_lun; "bBootLunEn read"),
             Err(e) => warn!(err:% = e; "Failed to read bBootLunEn"),
         }
 
-        let units = power.discover_unit_descriptors(processor).await;
-        power.configure_features(processor, &units).await;
+        power.configure_features(processor, units).await;
+        if power.is_admin_slot_timed_out() {
+            error!("Admin slot timed out during post-bring-up queries; aborting driver start");
+            return Err(DriverError::from(zx::Status::TIMED_OUT));
+        }
+        Ok(())
+    }
+
+    /// Post-bring-up feature configuration and child node registration. QEMU skips auto-hibernate.
+    async fn bring_up_device(
+        context: &mut DriverContext,
+        power: &mut PowerGuard<'_, DriverMmio, PlatformPower<DriverMmio>>,
+        units: Vec<DiscoveredUnit>,
+        config: &ufs_rust_config::Config,
+        processor: &Arc<TransferRequestProcessor<DriverMmio>>,
+        scope: &fasync::Scope,
+        inspector: Inspector,
+        ufs_node: InspectNode,
+    ) -> Result<BoundDevice, DriverError> {
+        let quirks = power.quirks;
+        let ah8_timer_us =
+            if config.enable_auto_hibernate { config.auto_hibernate_timer_us } else { 0 };
+        Self::configure_post_bring_up(power, processor, &units).await?;
         if !quirks.qemu {
             let _ = power.configure_auto_hibernate(ah8_timer_us);
         }
@@ -1257,6 +1159,10 @@ impl UfsDriver {
 
         let (rpmb_server, rpmb_node) =
             Self::init_rpmb(&parent_node, &mut service_fs, power, processor).await;
+        if power.is_admin_slot_timed_out() {
+            error!("Admin slot timed out while initializing RPMB; aborting driver start");
+            return Err(DriverError::from(zx::Status::TIMED_OUT));
+        }
         if rpmb_server.is_some() {
             bound_luns.push(RPMB_LUN);
         }
@@ -1507,8 +1413,7 @@ where
     })
 }
 
-/// UFS driver error mapping to `zx::Status` (for `UicError`, `code` is the `UICCMDARG2` result or
-/// `HCS.UPMCRS` status).
+/// UFS driver error mapping to `zx::Status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum UfsError {
     /// Requested transfer slot index is out of bounds.
@@ -1517,14 +1422,25 @@ pub enum UfsError {
     /// Controller, UIC, or UTP operation timed out.
     #[error("UFS operation timed out")]
     Timeout,
-    /// UIC command failed with the given opcode and result code.
+    /// UIC command failed with the given opcode and `UICCMDARG2` result code.
     #[error("UIC command {opcode:#x} failed with code {code:#x}")]
     UicError {
         /// UIC command opcode (`DME_*`).
         opcode: u8,
-        /// Hardware result or power mode status code.
+        /// `UICCMDARG2` configuration result code.
         code: u32,
     },
+    /// UIC power-mode or hibernate transition failed with `HCS.UPMCRS` status.
+    #[error("UIC command {opcode:#x} failed with UPMCRS {status:#x}")]
+    PowerModeError {
+        /// UIC command opcode (`DME_*`).
+        opcode: u8,
+        /// `HCS.UPMCRS` power-mode change request status code.
+        status: u32,
+    },
+    /// `UfsPhy` FIDL call failed with the given status.
+    #[error("UFS PHY error: {0}")]
+    PhyError(zx::Status),
     /// Target device returned SCSI `CHECK CONDITION`.
     #[error("SCSI Check Condition")]
     CheckCondition,
@@ -1541,7 +1457,8 @@ impl From<UfsError> for zx::Status {
         match err {
             UfsError::InvalidSlot(_) => zx::Status::OUT_OF_RANGE,
             UfsError::Timeout => zx::Status::TIMED_OUT,
-            UfsError::UicError { .. } => zx::Status::INTERNAL,
+            UfsError::UicError { .. } | UfsError::PowerModeError { .. } => zx::Status::INTERNAL,
+            UfsError::PhyError(status) => status,
             UfsError::CheckCondition => zx::Status::IO_REFUSED,
             UfsError::IoError => zx::Status::IO,
             UfsError::InvalidParameter => zx::Status::INVALID_ARGS,
@@ -1556,6 +1473,8 @@ pub struct PlatformPower<M: Mmio> {
     pub bus: Bus,
     phy_proxy: Option<fufs_phy::UfsPhyProxy>,
     scope: fasync::ScopeHandle,
+    /// Child scope owning the `Ufshci` callback task spawned for the active `UfsPhy.Init`.
+    ufshci_scope: Option<fasync::Scope>,
 }
 
 impl<M: Mmio> PlatformPower<M> {
@@ -1565,16 +1484,46 @@ impl<M: Mmio> PlatformPower<M> {
         phy_proxy: Option<fufs_phy::UfsPhyProxy>,
         scope: fasync::ScopeHandle,
     ) -> Self {
-        Self { controller, bus, phy_proxy, scope }
+        Self { controller, bus, phy_proxy, scope, ufshci_scope: None }
     }
 }
 
 impl<M: Mmio + Send + Sync + 'static> PowerHooks for PlatformPower<M> {
+    /// Initializes the attached PHY and spawns its DME callback server on a child scope.
+    ///
+    /// The callback server outlives `Init` because the PHY keeps the channel for
+    /// `PrePowerModeChange`. The child scope is cancelled before the next `Init`, on `Init`
+    /// failure, and on [`Driver::stop`].
     fn init_phy(&mut self) -> impl Future<Output = Result<(), UfsError>> + Send {
         async {
-            UfsDriver::init_phy(&self.controller, self.phy_proxy.as_ref(), &self.scope)
-                .await
-                .map_err(|_| UfsError::IoError)
+            if let Some(old) = self.ufshci_scope.take() {
+                old.cancel().await;
+            }
+            let Some(phy) = self.phy_proxy.as_ref() else {
+                return Ok(());
+            };
+            info!("UFS PHY detected, performing PHY initialization...");
+            let child = self.scope.new_child();
+            let (client_end, server_end) = create_endpoints::<fufs_phy::UfshciMarker>();
+            let controller_for_phy = Arc::clone(&self.controller);
+            let stream = server_end.into_stream();
+            child.spawn(async move {
+                if let Err(e) = handle_ufshci_stream(stream, controller_for_phy).await {
+                    warn!(err:? = e; "UFSHCI stream closed");
+                }
+            });
+            match map_phy_result(phy.init(client_end).await) {
+                Ok(()) => {
+                    info!("UFS PHY initialization successful");
+                    self.ufshci_scope = Some(child);
+                    Ok(())
+                }
+                Err(err) => {
+                    error!(err:%; "UfsPhy.Init failed");
+                    child.cancel().await;
+                    Err(err)
+                }
+            }
         }
     }
 
@@ -1595,7 +1544,8 @@ mod tests {
     use super::*;
     use crate::power::{PowerControl, PowerState};
     use crate::registers::{
-        HostControllerEnableReg, InterruptEnableReg, InterruptStatusReg, PowerModeStatus,
+        HostControllerEnableReg, HostControllerIdentificationReg, InterruptEnableReg,
+        InterruptStatusReg, PowerModeStatus,
     };
     use crate::scsi::{ScsiOpcode, StartStopPowerCondition};
     use crate::testing::fake_ufs::{
@@ -1603,8 +1553,9 @@ mod tests {
         uic_hardware, uic_opcode, wait_until,
     };
     use crate::testing::{
-        ADMIN_SLOT, OCS_SUCCESS, PAGE_SIZE, answer_system_suspend, create_test_processor, fake_utp,
-        io_callback, scsi_response, slot_pinned, wait_async, wait_for_any_doorbell,
+        ADMIN_SLOT, OCS_SUCCESS, PAGE_SIZE, answer_system_suspend, create_test_processor,
+        create_unstarted_test_processor, fake_utp, io_callback, scsi_response, slot_pinned,
+        wait_async, wait_for_any_doorbell,
     };
     use crate::transfer_request_processor::DataTransfer;
     use crate::uic::UicCommandOpcode;
@@ -1625,6 +1576,14 @@ mod tests {
             zx::Status::from(UfsError::UicError { opcode: 0x16, code: 1 }),
             zx::Status::INTERNAL
         );
+        assert_eq!(
+            zx::Status::from(UfsError::PowerModeError { opcode: 0x02, status: 5 }),
+            zx::Status::INTERNAL
+        );
+        assert_eq!(
+            zx::Status::from(UfsError::PhyError(zx::Status::PEER_CLOSED)),
+            zx::Status::PEER_CLOSED
+        );
         assert_eq!(zx::Status::from(UfsError::CheckCondition), zx::Status::IO_REFUSED);
         assert_eq!(zx::Status::from(UfsError::IoError), zx::Status::IO);
         assert_eq!(zx::Status::from(UfsError::InvalidParameter), zx::Status::INVALID_ARGS);
@@ -1634,7 +1593,15 @@ mod tests {
             ufs_error_to_raw_status(UfsError::UicError { opcode: 0x01, code: 1 }),
             zx::Status::IO.into_raw()
         );
+        assert_eq!(
+            ufs_error_to_raw_status(UfsError::PowerModeError { opcode: 0x02, status: 5 }),
+            zx::Status::IO.into_raw()
+        );
         assert_eq!(ufs_error_to_raw_status(UfsError::IoError), zx::Status::BAD_STATE.into_raw());
+        assert_eq!(
+            ufs_error_to_raw_status(UfsError::PhyError(zx::Status::IO)),
+            zx::Status::INTERNAL.into_raw()
+        );
         assert_eq!(
             ufs_error_to_raw_status(UfsError::InvalidParameter),
             zx::Status::INTERNAL.into_raw()
@@ -1647,6 +1614,14 @@ mod tests {
         assert_eq!(
             UfsError::UicError { opcode: 0x16, code: 0x1 }.to_string(),
             "UIC command 0x16 failed with code 0x1"
+        );
+        assert_eq!(
+            UfsError::PowerModeError { opcode: 0x02, status: 0x5 }.to_string(),
+            "UIC command 0x2 failed with UPMCRS 0x5"
+        );
+        assert_eq!(
+            UfsError::PhyError(zx::Status::PEER_CLOSED).to_string(),
+            "UFS PHY error: PEER_CLOSED"
         );
     }
 
@@ -2064,13 +2039,20 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_init_controller_and_link_wakes_phy_before_hce_touch() {
-        let mmio_vmo = zx::Vmo::create(PAGE_SIZE).unwrap();
-        let mut uic_regs = uic_hardware(&mmio_vmo, HCS_ACTIVE_LINK);
+    async fn test_initial_bring_up_wakes_phy_before_hce_touch() {
+        use crate::power::tests::{FakeBringUpLink, spawn_bring_up_hardware};
+        use std::sync::atomic::AtomicUsize;
+
         let phy_powered = Arc::new(AtomicBool::new(false));
+        let (mmio_vmo, processor) = create_unstarted_test_processor(Some(Arc::clone(&phy_powered)));
+        let controller = Arc::clone(processor.controller());
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_DEVICE_PRESENT;
+        let uic_regs = uic_hardware(&mmio_vmo, hcs);
         let phy_powered_for_server = Arc::clone(&phy_powered);
         let phy_events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
         let phy_events_for_server = Arc::clone(&phy_events);
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let init_calls_for_server = Arc::clone(&init_calls);
 
         let (phy_proxy, mut phy_stream) = create_proxy_and_stream::<fufs_phy::UfsPhyMarker>();
         let phy_task = fasync::Task::local(async move {
@@ -2083,6 +2065,7 @@ mod tests {
                         responder.send(Ok(())).unwrap();
                     }
                     fufs_phy::UfsPhyRequest::Init { responder, .. } => {
+                        init_calls_for_server.fetch_add(1, Ordering::AcqRel);
                         phy_events_for_server.lock().push("init");
                         if phy_powered_for_server.load(Ordering::Acquire) {
                             responder.send(Ok(())).unwrap();
@@ -2090,136 +2073,467 @@ mod tests {
                             responder.send(Err(zx::Status::BAD_STATE.into_raw())).unwrap();
                         }
                     }
+                    fufs_phy::UfsPhyRequest::PrePowerModeChange { responder, .. } => {
+                        phy_events_for_server.lock().push("pre_power_mode_change");
+                        responder.send(Ok(())).unwrap();
+                    }
                     other => panic!("Unexpected UfsPhy request {other:?}"),
                 }
             }
         });
 
-        let hardware = thread::spawn(move || {
-            assert!(
-                wait_until(|| uic_opcode(&uic_regs) == UicCommandOpcode::DmeLinkStartup as u32),
-                "DME_LINKSTARTUP not issued"
-            );
-            complete_uic_command(&mut uic_regs, 0, 0, |_| {});
-        });
+        let utp = fake_utp(&mmio_vmo, &processor);
+        let done = Arc::new(AtomicBool::new(false));
+        let hw = spawn_bring_up_hardware(
+            utp,
+            uic_regs,
+            [FakeBringUpLink::healthy(); 2],
+            Arc::clone(&init_calls),
+            Arc::clone(&done),
+        );
 
-        let mmio = crate::testing::fake_ufs::FakeMmio::new(&mmio_vmo, PAGE_SIZE as usize)
-            .with_power_domain(Arc::clone(&phy_powered));
         let scope = fasync::Scope::new();
-        let mut device_manager = DeviceManager::new(HostQuirks::default());
-        let controller = UfsDriver::init_controller_and_link(
-            &mut device_manager,
-            mmio,
-            Some(&phy_proxy),
-            &scope,
-        )
-        .await
-        .expect("init_controller_and_link must wake PHY before touching HCE or Init");
+        let power = PowerControl::new(
+            DeviceManager::new(HostQuirks::default()),
+            Arc::clone(&processor),
+            Some(phy_proxy.clone()),
+            PlatformPower::new(
+                Arc::clone(&controller),
+                Bus::Pdev { interconnect_path: None },
+                Some(phy_proxy),
+                scope.to_handle(),
+            ),
+        );
+        let mut guard = power.lock().await;
+        guard.mark_off();
+        let units = guard
+            .bring_up_initial()
+            .await
+            .expect("bring_up_initial must wake PHY before touching HCE or Init");
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].lun, 0);
+        done.store(true, Ordering::Release);
+        let trace = hw.join().unwrap();
         assert_eq!(controller.with_mmio(|m| m.unpowered_accesses()), 0);
-        assert_eq!(&*phy_events.lock(), &["set_active", "init"]);
-        assert!(!device_manager.quirks.increment_host_pa_tactivate);
+        assert_eq!(&*phy_events.lock(), &["set_active", "init", "pre_power_mode_change"]);
+        assert!(!guard.quirks.increment_host_pa_tactivate);
+        assert_eq!(trace.link_startups, 1);
+        assert_eq!(trace.command_attempts, vec![0]);
 
-        hardware.join().unwrap();
+        drop(guard);
+        drop(power);
         scope.cancel().await;
-        drop(phy_proxy);
         phy_task.await;
     }
 
     #[fuchsia::test]
-    async fn test_init_controller_and_link_detects_hcmid_host_quirk() {
-        let mmio_vmo = zx::Vmo::create(PAGE_SIZE).unwrap();
-        let mut uic_regs = uic_hardware(&mmio_vmo, HCS_ACTIVE_LINK);
+    async fn test_initial_bring_up_detects_hcmid_host_quirk() {
+        use crate::power::tests::{FakeBringUpLink, spawn_bring_up_hardware};
+        use std::sync::atomic::AtomicUsize;
+
+        let (mmio_vmo, processor) = create_unstarted_test_processor(None);
+        let controller = Arc::clone(processor.controller());
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_DEVICE_PRESENT;
+        let mut uic_regs = uic_hardware(&mmio_vmo, hcs);
         uic_regs.store32(
             HostControllerIdentificationReg::OFFSET,
             u32::from(crate::constants::GOOGLE_UFSHCI_MANUFACTURER_ID),
         );
-        let hardware = thread::spawn(move || {
-            assert!(
-                wait_until(|| uic_opcode(&uic_regs) == UicCommandOpcode::DmeLinkStartup as u32),
-                "DME_LINKSTARTUP not issued"
-            );
-            complete_uic_command(&mut uic_regs, 0, 0, |_| {});
-        });
+        let utp = fake_utp(&mmio_vmo, &processor);
+        let done = Arc::new(AtomicBool::new(false));
+        let hw = spawn_bring_up_hardware(
+            utp,
+            uic_regs,
+            [FakeBringUpLink::healthy(); 2],
+            Arc::new(AtomicUsize::new(1)),
+            Arc::clone(&done),
+        );
 
-        let mmio = crate::testing::fake_ufs::FakeMmio::new(&mmio_vmo, PAGE_SIZE as usize);
         let scope = fasync::Scope::new();
-        let mut device_manager = DeviceManager::new(HostQuirks::for_pdev());
-        assert!(!device_manager.quirks.increment_host_pa_tactivate);
-        let _controller =
-            UfsDriver::init_controller_and_link(&mut device_manager, mmio, None, &scope)
-                .await
-                .expect("init_controller_and_link should succeed");
-        assert!(device_manager.quirks.increment_host_pa_tactivate);
+        let power = PowerControl::new(
+            DeviceManager::new(HostQuirks::for_pdev()),
+            Arc::clone(&processor),
+            None,
+            PlatformPower::new(
+                Arc::clone(&controller),
+                Bus::Pdev { interconnect_path: None },
+                None,
+                scope.to_handle(),
+            ),
+        );
+        let mut guard = power.lock().await;
+        guard.mark_off();
+        assert!(!guard.quirks.increment_host_pa_tactivate);
+        let units = guard.bring_up_initial().await.expect("bring_up_initial should succeed");
+        assert_eq!(units.len(), 1);
+        done.store(true, Ordering::Release);
+        let _trace = hw.join().unwrap();
+        assert!(guard.quirks.increment_host_pa_tactivate);
 
-        hardware.join().unwrap();
+        drop(guard);
+        drop(power);
         scope.cancel().await;
     }
 
+    /// Spawns a local fake `UfsPhy` server that replies `Ok(())` to `SetPowerState` and
+    /// `PrePowerModeChange` and delegates each `Init` call index (`0, 1, ...`) to `on_init`:
+    /// `Some(res)` sends `res`, while `None` closes the channel without replying.
+    fn fake_phy_with_init(
+        mut on_init: impl FnMut(usize) -> Option<Result<(), zx::Status>> + 'static,
+    ) -> (fufs_phy::UfsPhyProxy, Arc<std::sync::atomic::AtomicUsize>, fasync::Task<()>) {
+        use std::sync::atomic::AtomicUsize;
+
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let init_calls_srv = Arc::clone(&init_calls);
+        let (phy_proxy, mut phy_stream) = create_proxy_and_stream::<fufs_phy::UfsPhyMarker>();
+        let phy_task = fasync::Task::local(async move {
+            while let Some(Ok(request)) = phy_stream.next().await {
+                match request {
+                    fufs_phy::UfsPhyRequest::SetPowerState { responder, .. } => {
+                        let _ = responder.send(Ok(()));
+                    }
+                    fufs_phy::UfsPhyRequest::PrePowerModeChange { responder, .. } => {
+                        let _ = responder.send(Ok(()));
+                    }
+                    fufs_phy::UfsPhyRequest::Init { responder, .. } => {
+                        let call = init_calls_srv.fetch_add(1, Ordering::AcqRel);
+                        match on_init(call) {
+                            Some(res) => {
+                                let _ = responder.send(res.map_err(zx::Status::into_raw));
+                            }
+                            None => {
+                                drop(responder);
+                                break;
+                            }
+                        }
+                    }
+                    other => panic!("Unexpected UfsPhy request {other:?}"),
+                }
+            }
+        });
+        (phy_proxy, init_calls, phy_task)
+    }
+
     #[fuchsia::test]
-    async fn test_init_descriptors_and_unipro_applies_device_quirks_on_boot() {
-        use crate::constants::{
-            MAX_NUMBER_LU_32, PA_GRANULARITY, PA_HIBERN8TIME, PA_TACTIVATE, SAMSUNG_MANUFACTURER_ID,
-        };
-        use crate::descriptors::{DescriptorType, DeviceDescriptor, GeometryDescriptor};
-        use crate::testing::{answer_queries, fake_uic_device};
-        use zerocopy::byteorder::big_endian::U16;
+    async fn test_initial_bring_up_retries_once_on_phy_init_failure() {
+        use crate::power::tests::{FakeBringUpLink, spawn_bring_up_hardware};
+        use diagnostics_assertions::assert_data_tree;
 
-        const GET: u32 = UicCommandOpcode::DmeGet as u32;
-        const PEER_GET: u32 = UicCommandOpcode::DmePeerGet as u32;
-        const SET: u32 = UicCommandOpcode::DmeSet as u32;
-        const PEER_SET: u32 = UicCommandOpcode::DmePeerSet as u32;
+        // `UfsPhy.Init` fails once, resets the host controller, and succeeds on retry.
+        let (mmio_vmo, processor) = create_unstarted_test_processor(None);
+        let controller = Arc::clone(processor.controller());
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_DEVICE_PRESENT;
+        let uic_regs = uic_hardware(&mmio_vmo, hcs);
+        let (phy_proxy, init_calls, phy_task) =
+            fake_phy_with_init(|call| Some(if call == 0 { Err(zx::Status::IO) } else { Ok(()) }));
 
-        let (mmio_vmo, processor) = create_test_processor();
-        let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 2, |response| {
-            let descriptor = if response.idn == DescriptorType::Device as u8 {
-                DeviceDescriptor {
-                    length: std::mem::size_of::<DeviceDescriptor>() as u8,
-                    descriptor_idn: DescriptorType::Device as u8,
-                    manufacturer_id: U16::new(SAMSUNG_MANUFACTURER_ID),
-                    ..Default::default()
-                }
-                .as_bytes()
-                .to_vec()
-            } else {
-                GeometryDescriptor {
-                    length: std::mem::size_of::<GeometryDescriptor>() as u8,
-                    descriptor_idn: DescriptorType::Geometry as u8,
-                    max_number_lu: MAX_NUMBER_LU_32,
-                    ..Default::default()
-                }
-                .as_bytes()
-                .to_vec()
-            };
-            response.command_data[..descriptor.len()].copy_from_slice(&descriptor);
-            response.length = U16::new(descriptor.len() as u16);
-        });
-        // 2 version reads + 4 timing reads + peer PA_TActivate set + PA_Hibern8Time get/set.
-        let uic = fake_uic_device(&mmio_vmo, HCS_ACTIVE_LINK, 9, |op, attr| match (op, attr) {
-            (GET, PA_TACTIVATE) => 2,
-            (PEER_GET, PA_TACTIVATE) => 2,
-            (GET | PEER_GET, PA_GRANULARITY) => 6,
-            (GET, PA_HIBERN8TIME) => 10,
-            _ => 0,
-        });
+        let utp = fake_utp(&mmio_vmo, &processor);
+        let done = Arc::new(AtomicBool::new(false));
+        let hw = spawn_bring_up_hardware(
+            utp,
+            uic_regs,
+            [FakeBringUpLink::healthy(); 2],
+            Arc::clone(&init_calls),
+            Arc::clone(&done),
+        );
 
-        let mut device_manager = DeviceManager::new(HostQuirks::default());
-        UfsDriver::init_descriptors_and_unipro(&mut device_manager, &processor)
+        let inspector = Inspector::default();
+        let ufs_node = inspector.root().create_child("ufs");
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.init_inspect(&ufs_node);
+        inspector.root().record(ufs_node);
+        let scope = fasync::Scope::new();
+        let power = PowerControl::new(
+            mgr,
+            Arc::clone(&processor),
+            Some(phy_proxy.clone()),
+            PlatformPower::new(
+                Arc::clone(&controller),
+                Bus::Pdev { interconnect_path: None },
+                Some(phy_proxy),
+                scope.to_handle(),
+            ),
+        );
+        let mut guard = power.lock().await;
+        guard.mark_off();
+        let units = guard
+            .bring_up_initial()
             .await
-            .expect("boot descriptor + UniPro initialization should succeed");
-        queries.join().unwrap();
-        let records = uic.join().unwrap();
-        assert!(
-            records
-                .iter()
-                .any(|r| r.opcode == PEER_SET && r.attribute == PA_TACTIVATE && r.arg3 == 3),
-            "peer PA_TActivate quirk must run on boot after reading DeviceDescriptor: {records:?}"
+            .expect("second attempt after UfsPhy.Init failure should succeed");
+        assert_eq!(units.len(), 1);
+        done.store(true, Ordering::Release);
+        let trace = hw.join().unwrap();
+        assert_eq!(init_calls.load(Ordering::Acquire), 2);
+        assert_eq!(trace.link_startups, 1);
+        assert_eq!(trace.command_attempts, vec![1]);
+        assert_data_tree!(inspector, root: {
+            ufs: contains {
+                bring_up_retries: 1u64,
+            }
+        });
+        drop(guard);
+        drop(power);
+        scope.cancel().await;
+        phy_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_platform_power_init_phy_cancels_previous_ufshci_stream() {
+        use std::collections::VecDeque;
+
+        let (_mmio_vmo, processor) = create_test_processor();
+        let controller = Arc::clone(processor.controller());
+        // Mark registers unreachable so live `handle_ufshci_stream` tasks reply immediately with
+        // `BAD_STATE` without waiting for UIC hardware completion, while cancelled tasks close the
+        // channel (`ClientChannelClosed`).
+        {
+            let gate = PowerControl::new(
+                DeviceManager::new(HostQuirks::default()),
+                Arc::clone(&processor),
+                None,
+                (),
+            );
+            gate.lock().await.block_register_access();
+        }
+        let retained: Arc<Mutex<Vec<fufs_phy::UfshciProxy>>> = Arc::new(Mutex::new(Vec::new()));
+        let retained_srv = Arc::clone(&retained);
+        let mut results = VecDeque::from([Ok(()), Ok(()), Err(zx::Status::IO.into_raw()), Ok(())]);
+        let (phy_proxy, mut phy_stream) = create_proxy_and_stream::<fufs_phy::UfsPhyMarker>();
+        let phy_task = fasync::Task::local(async move {
+            while let Some(Ok(request)) = phy_stream.next().await {
+                match request {
+                    fufs_phy::UfsPhyRequest::Init { ufs_hci, responder } => {
+                        // Retain every `ClientEnd` without dropping it so only driver-side task
+                        // cancellation closes stale channels.
+                        retained_srv.lock().push(ufs_hci.into_proxy());
+                        let res = results.pop_front().unwrap_or(Ok(()));
+                        responder.send(res).unwrap();
+                    }
+                    other => panic!("Unexpected UfsPhy request {other:?}"),
+                }
+            }
+        });
+
+        let scope = fasync::Scope::new();
+        let mut hooks = PlatformPower::new(
+            Arc::clone(&controller),
+            Bus::Pdev { interconnect_path: None },
+            Some(phy_proxy),
+            scope.to_handle(),
         );
-        assert!(
-            records
-                .iter()
-                .any(|r| r.opcode == SET && r.attribute == PA_HIBERN8TIME && r.arg3 == 11),
-            "Samsung PA_Hibern8Time quirk must run on boot: {records:?}"
+
+        // Call 1: callback stream 0 is live and serves `dme_get` (BAD_STATE while powered off).
+        assert_eq!(hooks.init_phy().await, Ok(()));
+        let p0 = retained.lock()[0].clone();
+        assert_eq!(p0.dme_get(0x1560, 0).await.unwrap(), Err(zx::Status::BAD_STATE.into_raw()));
+
+        // Call 2: cancels stream 0 before serving stream 1.
+        assert_eq!(hooks.init_phy().await, Ok(()));
+        assert!(matches!(
+            p0.dme_get(0x1560, 0).await,
+            Err(fidl::Error::ClientChannelClosed { .. })
+        ));
+        let p1 = retained.lock()[1].clone();
+        assert_eq!(p1.dme_get(0x1560, 0).await.unwrap(), Err(zx::Status::BAD_STATE.into_raw()));
+
+        // Call 3 (Init error): cancels both previous stream 1 and failed stream 2.
+        assert_eq!(hooks.init_phy().await, Err(UfsError::PhyError(zx::Status::IO)));
+        assert!(matches!(
+            p1.dme_get(0x1560, 0).await,
+            Err(fidl::Error::ClientChannelClosed { .. })
+        ));
+        let p2 = retained.lock()[2].clone();
+        assert!(matches!(
+            p2.dme_get(0x1560, 0).await,
+            Err(fidl::Error::ClientChannelClosed { .. })
+        ));
+
+        // Call 4 + driver stop (`scope.cancel()`): cancels the live callback stream on stop.
+        assert_eq!(hooks.init_phy().await, Ok(()));
+        let p3 = retained.lock()[3].clone();
+        assert_eq!(p3.dme_get(0x1560, 0).await.unwrap(), Err(zx::Status::BAD_STATE.into_raw()));
+        scope.cancel().await;
+        assert!(matches!(
+            p3.dme_get(0x1560, 0).await,
+            Err(fidl::Error::ClientChannelClosed { .. })
+        ));
+
+        drop(hooks);
+        phy_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_initial_bring_up_phy_error_classification_and_status() {
+        use crate::registers::{HostControllerStatusReg, PowerModeStatus};
+        use diagnostics_assertions::assert_data_tree;
+
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_DEVICE_PRESENT;
+
+        // (reply_status: None = close channel for transport PEER_CLOSED; Some(s) keeps channel
+        // open so `Active` recovery succeeds and `bring_up_initial` reaches
+        // `is_recoverable_error`, expected_status, expected_retries, expected_init_calls,
+        // expected_access)
+        let cases = [
+            (None, zx::Status::PEER_CLOSED, 0u64, 1usize, RegisterAccess::OffUnconfirmed),
+            (
+                Some(zx::Status::PEER_CLOSED),
+                zx::Status::PEER_CLOSED,
+                0u64,
+                1usize,
+                RegisterAccess::Off,
+            ),
+            (Some(zx::Status::BAD_STATE), zx::Status::BAD_STATE, 1u64, 2usize, RegisterAccess::Off),
+            (Some(zx::Status::IO), zx::Status::IO, 1u64, 2usize, RegisterAccess::Off),
+        ];
+
+        for (
+            reply_status,
+            expected_status,
+            expected_retries,
+            expected_init_calls,
+            expected_access,
+        ) in cases
+        {
+            let (_mmio_vmo, processor) = create_unstarted_test_processor(None);
+            let controller = Arc::clone(processor.controller());
+            controller.with_mmio_unchecked(|mmio| {
+                mmio.store32(HostControllerStatusReg::OFFSET, hcs);
+            });
+            let (phy_proxy, init_calls, phy_task) =
+                fake_phy_with_init(move |_| reply_status.map(Err));
+
+            let inspector = Inspector::default();
+            let ufs_node = inspector.root().create_child("ufs");
+            let mut mgr = DeviceManager::new(HostQuirks::default());
+            mgr.init_inspect(&ufs_node);
+            inspector.root().record(ufs_node);
+            let scope = fasync::Scope::new();
+            let power = PowerControl::new(
+                mgr,
+                Arc::clone(&processor),
+                Some(phy_proxy.clone()),
+                PlatformPower::new(
+                    Arc::clone(&controller),
+                    Bus::Pdev { interconnect_path: None },
+                    Some(phy_proxy),
+                    scope.to_handle(),
+                ),
+            );
+            let mut guard = power.lock().await;
+            guard.mark_off();
+            let err =
+                guard.bring_up_initial().await.expect_err("Init error must fail bring_up_initial");
+            assert_eq!(err, UfsError::PhyError(expected_status));
+            assert_eq!(guard.register_access(), expected_access);
+            assert_eq!(init_calls.load(Ordering::Acquire), expected_init_calls);
+            assert_data_tree!(inspector, root: {
+                ufs: contains {
+                    bring_up_retries: expected_retries,
+                }
+            });
+
+            drop(guard);
+            drop(power);
+            scope.cancel().await;
+            phy_task.await;
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_start_returns_phy_init_error_status() {
+        use fdf_component::testing::harness::TestHarness;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mmio_vmo = Arc::new(zx::Vmo::create(crate::testing::MMIO_SIZE as u64).unwrap());
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let init_calls_srv = Arc::clone(&init_calls);
+        let phy_events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let phy_events_srv = Arc::clone(&phy_events);
+        let scope = fasync::Scope::new();
+        let pdev_scope = scope.to_handle();
+        let phy_scope = scope.to_handle();
+
+        let mut service_fs = ServiceFs::new();
+        service_fs
+            .dir("svc")
+            .add_fidl_service_instance(
+                PDEV_INSTANCE,
+                move |fpdev::ServiceRequest::Device(mut stream)| {
+                    let mmio_vmo = mmio_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                    pdev_scope.spawn(async move {
+                        while let Some(Ok(req)) = stream.next().await {
+                            match req {
+                                fpdev::DeviceRequest::GetMmioById { responder, .. } => {
+                                    let vmo =
+                                        mmio_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                                    let _ = responder.send(Ok(fpdev::Mmio {
+                                        offset: Some(0),
+                                        size: Some(crate::testing::MMIO_SIZE as u64),
+                                        vmo: Some(vmo),
+                                        ..Default::default()
+                                    }));
+                                }
+                                fpdev::DeviceRequest::GetBtiById { responder, .. } => {
+                                    let bti = fake_bti::FakeBti::create().unwrap();
+                                    let handle =
+                                        bti.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+                                    let _ = responder.send(Ok(handle));
+                                }
+                                fpdev::DeviceRequest::GetInterruptById { responder, .. } => {
+                                    let irq = zx::VirtualInterrupt::create_virtual().unwrap();
+                                    let _ = responder.send(Ok(zx::Interrupt::from(
+                                        zx::NullableHandle::from(irq),
+                                    )));
+                                }
+                                other => panic!("Unexpected pdev request: {other:?}"),
+                            }
+                        }
+                    });
+                },
+            )
+            .add_fidl_service_instance(PHY_INSTANCE, move |req: fufs_phy::ServiceRequest| {
+                if let fufs_phy::ServiceRequest::Phy(mut stream) = req {
+                    let init_calls_srv = Arc::clone(&init_calls_srv);
+                    let phy_events_srv = Arc::clone(&phy_events_srv);
+                    phy_scope.spawn(async move {
+                        while let Some(Ok(req)) = stream.next().await {
+                            match req {
+                                fufs_phy::UfsPhyRequest::GetProperties { responder } => {
+                                    phy_events_srv.lock().push("get_properties");
+                                    let _ = responder.send(&Default::default());
+                                }
+                                fufs_phy::UfsPhyRequest::SetPowerState { responder, .. } => {
+                                    phy_events_srv.lock().push("set_power_state");
+                                    let _ = responder.send(Ok(()));
+                                }
+                                fufs_phy::UfsPhyRequest::Init { responder, .. } => {
+                                    phy_events_srv.lock().push("init");
+                                    init_calls_srv.fetch_add(1, Ordering::AcqRel);
+                                    let _ =
+                                        responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()));
+                                }
+                                other => panic!("Unexpected UfsPhy request: {other:?}"),
+                            }
+                        }
+                    });
+                }
+            });
+
+        let mut harness = TestHarness::<UfsDriver>::new().set_driver_incoming(service_fs);
+        let status = harness
+            .start_driver()
+            .await
+            .err()
+            .expect("UfsDriver::start must propagate UfsPhy.Init failure");
+        assert_eq!(status, zx::Status::NOT_SUPPORTED);
+        assert_eq!(init_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            &*phy_events.lock(),
+            &["get_properties", "set_power_state", "init", "set_power_state"]
         );
+
+        drop(harness);
+        scope.cancel().await;
     }
 
     #[fuchsia::test]
@@ -2509,5 +2823,80 @@ mod tests {
 
         config.auto_hibernate_timer_us = 1_000;
         assert_eq!(UfsDriver::link_idle_timeout_for_config(&config), LINK_IDLE_TIMEOUT);
+    }
+
+    #[fuchsia::test]
+    async fn test_configure_post_bring_up_fails_when_admin_slot_times_out() {
+        use crate::query::QueryUpiu;
+        use crate::request_list::SlotState;
+        use crate::testing::{expire_deadline, slot_state};
+        use crate::upiu::{UpiuHeader, UpiuTransactionCode};
+        use futures::poll;
+
+        let ok_query_response = || QueryUpiu {
+            header: UpiuHeader {
+                trans_type: UpiuTransactionCode::QueryResponse as u8,
+                task_tag: ADMIN_SLOT,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Case 1: `bBootLunEn` read times out and quarantines the admin slot.
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let utp = fake_utp(&mmio_vmo, &processor);
+            let power = PowerControl::new(
+                DeviceManager::new(HostQuirks::default()),
+                Arc::clone(&processor),
+                None,
+                (),
+            );
+            let mut guard = power.lock().await;
+            let mut fut = Box::pin(UfsDriver::configure_post_bring_up(&mut guard, &processor, &[]));
+            assert!(poll!(fut.as_mut()).is_pending());
+            assert_ne!(utp.doorbell() & (1 << ADMIN_SLOT), 0);
+
+            expire_deadline(&processor, ADMIN_SLOT);
+            processor.handle_expired_slots().await;
+            assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
+
+            let err = fut
+                .await
+                .expect_err("timed-out bBootLunEn query must fail post-bring-up start path");
+            assert!(matches!(err, DriverError::Status(zx::Status::TIMED_OUT)));
+            assert!(guard.is_admin_slot_timed_out());
+            assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
+        }
+
+        // Case 2: `bBootLunEn` succeeds, then `configure_features` (`fBackgroundOpsEn`) times out.
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let mut utp = fake_utp(&mmio_vmo, &processor);
+            let power = PowerControl::new(
+                DeviceManager::new(HostQuirks::default()),
+                Arc::clone(&processor),
+                None,
+                (),
+            );
+            let mut guard = power.lock().await;
+            let mut fut = Box::pin(UfsDriver::configure_post_bring_up(&mut guard, &processor, &[]));
+            assert!(poll!(fut.as_mut()).is_pending());
+            assert_ne!(utp.doorbell() & (1 << ADMIN_SLOT), 0);
+            utp.complete(ADMIN_SLOT, ok_query_response().as_bytes(), OCS_SUCCESS);
+
+            assert!(poll!(fut.as_mut()).is_pending());
+            assert_ne!(utp.doorbell() & (1 << ADMIN_SLOT), 0);
+            expire_deadline(&processor, ADMIN_SLOT);
+            processor.handle_expired_slots().await;
+            assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
+
+            let err = fut
+                .await
+                .expect_err("timed-out configure_features query must fail post-bring-up start");
+            assert!(matches!(err, DriverError::Status(zx::Status::TIMED_OUT)));
+            assert!(guard.is_admin_slot_timed_out());
+            assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
+        }
     }
 }

@@ -103,27 +103,34 @@ deadlock without extra dispatcher threads.
 
 ### Bring-up sequence {:#bring-up-sequence}
 
-`UfsDriver::start` brings up the controller and device in seven steps:
+`UfsDriver::start` brings up the controller and device in six steps:
 
 1. Acquire MMIO, BTI, and IRQ from `pdev` (plus `phy` and optional
    `ufs-interconnect` bandwidth) or `pci` (BAR 0, MSI-X/MSI/legacy IRQ, bus
    mastering, and PCI ID quirks).
-2. Reset and enable the controller (`HCE`), run `UfsPhy.Init` if attached, and
-   issue `DME_LINKSTARTUP` to bring up the UniPro link in PWM mode.
-3. Program and start the 32-slot UTRL (`UTRLRSR`), enable interrupts (`IE`),
-   and start the `ufs-irq-0` thread and `run_io_timeout_task`.
-4. Publish Inspect, verify transport with `NOP OUT` / `NOP IN`, set
-   `fDeviceInit` and poll until cleared, write `bRefClkFreq`, and read Device
-   and Geometry (`bMaxNumberLU`) descriptors.
-5. Read UniPro capabilities and apply timing quirks (`PA_TActivate`,
-   `PA_Hibern8Time`, `PA_Granularity`, `PA_MaxRxHSGear`), run
+2. Allocate the 32-slot UTRL (`TransferRequestProcessor`), publish Inspect,
+   and start the `ufs-irq-0` thread (paused until the transfer list is ready)
+   and `run_io_timeout_task`.
+3. Run initial bring-up (`PowerGuard::bring_up_initial`): request PHY `Active`
+   power before touching MMIO, reset and enable the controller (`HCE`), run
+   `UfsPhy.Init`, issue `DME_LINKSTARTUP`, program and start the UTRL
+   (`UTRLRSR`) with interrupts enabled (`IE`), verify transport (`NOP OUT` /
+   `NOP IN`), run `fDeviceInit`, and send `START STOP UNIT` (`Active`) outside
+   QEMU.
+4. Detect `HCMID` quirks, capture or restore `fPowerOnWPEn`, write
+   `bRefClkFreq`, and read Device and Geometry (`bMaxNumberLU`) descriptors.
+   Outside QEMU, configure UniPro timing quirks, run
    `UfsPhy.PrePowerModeChange`, switch to high-speed `Fast_Mode` via
-   `PA_PWRMode` (resetting the hardware and retrying once on failure), verify
-   `bCurrentPowerMode` is `Active`, and set `bActiveICCLevel`.
-6. Read `bBootLunEn` and Unit descriptors, enable `fBackgroundOpsEn` and
-   WriteBooster (`fWriteBoosterEn`, `fWBBufferFlushDuringHibernate`), and
-   configure auto-hibernate (`AHIT`).
-7. Send `TEST UNIT READY` to each enabled LUN, add `scsi-block-device-0-<lun>`,
+   `PA_PWRMode`, verify `bCurrentPowerMode` is `Active`, and set
+   `bActiveICCLevel`. Then read Unit descriptors. If step 3 or 4 fails with a
+   recoverable error, or fewer lanes connect than both ends support, the
+   driver resets the hardware and runs both steps again, once. Errors that a
+   reset cannot fix (`InvalidParameter`, or a PHY error such as a closed
+   channel) fail driver start at once.
+5. Read `bBootLunEn`, enable `fBackgroundOpsEn` and WriteBooster
+   (`fWriteBoosterEn`, `fWBBufferFlushDuringHibernate`), and configure
+   auto-hibernate (`AHIT`).
+6. Send `TEST UNIT READY` to each enabled LUN, add `scsi-block-device-0-<lun>`,
    `block`, and `ufs.rpmb` child nodes, and serve
    `fuchsia.hardware.ufs.Service`.
 

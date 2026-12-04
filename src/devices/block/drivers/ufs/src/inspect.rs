@@ -523,9 +523,12 @@ pub struct DeviceInspect {
     pub link_idle_disabled: inspect::BoolProperty,
     pub runtime_sleep_disabled: inspect::BoolProperty,
     pub suspend_failures: inspect::UintProperty,
-    /// Failed hardware resets in [`crate::power::PowerGuard::resume`].
+    /// Failed reset attempts in [`crate::power::PowerGuard::resume`]: `reset_hardware` or
+    /// `finish_resume` returned an error.
     pub reset_failures: inspect::UintProperty,
-    /// Hardware reset retries triggered during initial bring-up.
+    /// Number of times initial bring-up stopped the host controller and started attempt 2.
+    ///
+    /// Counted only after the controller stop before attempt 2 succeeds.
     pub bring_up_retries: inspect::UintProperty,
     pub needs_reset: inspect::BoolProperty,
     pub runtime_sleep_count: inspect::UintProperty,

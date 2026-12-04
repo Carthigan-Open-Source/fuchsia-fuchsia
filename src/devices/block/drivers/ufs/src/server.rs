@@ -831,7 +831,7 @@ mod tests {
         assert!(wait_async(|| processor.requests().blocked_on_admission() == 1).await);
         assert!(!processor.requests().needs_wake());
 
-        assert_eq!(processor.controller().reset_and_enable().await, Ok(()));
+        assert_eq!(guard.reset_and_enable().await, Ok(()));
         assert_eq!(guard.reinit_after_power_down(), Ok(()));
         guard.set_state(PowerState::Active, false);
         pd_fut.await;

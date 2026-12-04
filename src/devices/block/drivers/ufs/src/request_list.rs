@@ -447,16 +447,17 @@ impl RequestList {
         }
     }
 
-    /// Unpins the UTRL and every slot's UCD buffer once the caller has confirmed `HCE == 0`.
+    /// Unpins the UTRL and every slot's UCD buffer once the controller can no longer access them.
     ///
     /// # Safety
     ///
-    /// Host controller DMA must be disabled (`HCE == 0`).
+    /// Host controller DMA must be disabled (`HCE == 0`), or the descriptor addresses must never
+    /// have been programmed into the controller.
     pub unsafe fn unpin_all_descriptors(&mut self, mut on_error: impl FnMut(zx::Status)) {
         for buffer in std::iter::once(&mut self.io_buffer)
             .chain(self.request_slots.iter_mut().map(|s| &mut s.command_descriptor_io))
         {
-            // SAFETY: Guaranteed by the caller (`HCE == 0`).
+            // SAFETY: Guaranteed by the caller.
             if let Err(status) = unsafe { buffer.unpin() } {
                 on_error(status);
             }

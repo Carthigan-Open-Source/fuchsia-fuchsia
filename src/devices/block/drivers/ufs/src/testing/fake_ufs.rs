@@ -190,6 +190,7 @@ pub struct FakeMmio {
     power_domain: Option<Arc<AtomicBool>>,
     unpowered_accesses: AtomicU32,
     hce_stuck: bool,
+    hce_disable_writes: AtomicU32,
     utrlclr_writes: AtomicU32,
     uic_error_reads: AtomicU32,
 }
@@ -205,6 +206,7 @@ impl FakeMmio {
             power_domain: None,
             unpowered_accesses: AtomicU32::new(0),
             hce_stuck: false,
+            hce_disable_writes: AtomicU32::new(0),
             utrlclr_writes: AtomicU32::new(0),
             uic_error_reads: AtomicU32::new(0),
         }
@@ -232,6 +234,12 @@ impl FakeMmio {
     /// When `stuck` is `true`, ignores writes that clear `HCE` (`bit 0 == 0`).
     pub fn set_hce_stuck(&mut self, stuck: bool) {
         self.hce_stuck = stuck;
+    }
+
+    /// Number of driver writes that cleared `HCE` (`bit 0 == 0`).
+    pub fn hce_disable_writes(&self) -> u32 {
+        // ORDERING: Standalone test counter tracking `HCE = 0` writes.
+        self.hce_disable_writes.load(Ordering::Relaxed)
     }
 
     /// Number of driver writes to `UTRLCLR`.
@@ -302,8 +310,19 @@ impl Mmio for FakeMmio {
         self.check_powered();
         ordered_shared_register_access(|| {
             let value = match offset {
-                HostControllerEnableReg::OFFSET if self.hce_stuck && (value & 1) == 0 => {
-                    return Ok(());
+                HostControllerEnableReg::OFFSET if (value & 1) == 0 => {
+                    // ORDERING: Standalone test counter tracking `HCE = 0` writes.
+                    self.hce_disable_writes.fetch_add(1, Ordering::Relaxed);
+                    if self.hce_stuck {
+                        return Ok(());
+                    }
+                    // Model a controller reset. Per UFSHCI 4.0 section 5.3.5 the controller resets
+                    // the host UTP layer when `HCE` is set again, and section 5.4.3 gives
+                    // `UTRLDBR` a reset value of 0. The fake clears `UTRLDBR` already on the
+                    // `HCE = 0` write.
+                    self.inner.try_store32(UtrListDoorBellReg::OFFSET, 0)?;
+                    fake_register_fence();
+                    value
                 }
                 InterruptStatusReg::OFFSET => self.inner.try_load32(offset)? & !value,
                 UtrListDoorBellReg::OFFSET => self.inner.try_load32(offset)? | value,

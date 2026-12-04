@@ -73,7 +73,13 @@ open protocol Ufshci {
 
 @discoverable
 open protocol UfsPhy {
-    /// Perform the UFS PHY specific initialization which happens before link startup.
+    /// Performs UFS PHY initialization after the host controller is enabled (`HCE = 1`) and before
+    /// link startup. The PHY must be in `ACTIVE`.
+    ///
+    /// On failure, the PHY may power itself down and be left in `POWER_DOWN` without the caller
+    /// having stopped the host controller (the `HCE = 0` precondition of `POWER_DOWN` applies
+    /// only to `SetPowerState`). The caller must not access UFSHCI registers or call `Init`
+    /// again until a later `SetPowerState(ACTIVE)` call succeeds.
     flexible Init(resource struct {
         ufs_hci client_end:Ufshci;
     }) -> () error zx.Status;

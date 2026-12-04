@@ -76,19 +76,38 @@ pub fn create_test_processor_with_power_domain(
     create_test_processor_inner(Some(power_domain))
 }
 
+/// Builds an uninitialized fake `TransferRequestProcessor` (without touching MMIO via `init()`)
+/// for bring-up tests that validate PHY power-up before the first register write.
+pub fn create_unstarted_test_processor(
+    power_domain: Option<Arc<AtomicBool>>,
+) -> (zx::Vmo, Arc<TestProcessor>) {
+    create_test_processor_raw(power_domain, false)
+}
+
 fn create_test_processor_inner(
     power_domain: Option<Arc<AtomicBool>>,
 ) -> (zx::Vmo, Arc<TestProcessor>) {
+    create_test_processor_raw(power_domain, true)
+}
+
+fn create_test_processor_raw(
+    power_domain: Option<Arc<AtomicBool>>,
+    init: bool,
+) -> (zx::Vmo, Arc<TestProcessor>) {
     let bti = FakeBti::create().expect("Failed to create fake bti");
     let vmo = zx::Vmo::create(MMIO_SIZE as u64).unwrap();
-    vmo.write(&HCS_ACTIVE_LINK.to_le_bytes(), HostControllerStatusReg::OFFSET as u64).unwrap();
+    if init {
+        vmo.write(&HCS_ACTIVE_LINK.to_le_bytes(), HostControllerStatusReg::OFFSET as u64).unwrap();
+    }
     let mmio = match power_domain {
         Some(power_domain) => FakeMmio::new(&vmo, MMIO_SIZE).with_power_domain(power_domain),
         None => FakeMmio::new(&vmo, MMIO_SIZE),
     };
     let controller = Arc::new(UfsController::new(mmio));
     let processor = Arc::new(TransferRequestProcessor::new(&bti, controller).unwrap());
-    processor.init().unwrap();
+    if init {
+        processor.init().unwrap();
+    }
     (vmo, processor)
 }
 
@@ -268,30 +287,20 @@ pub fn answer_queries(
 /// Fake `UfsPhy` handle: proxy, recorded `SetPowerState` transitions, and server task.
 pub type FakePhy = (fufs_phy::UfsPhyProxy, Arc<Mutex<Vec<fufs_phy::PowerState>>>, fasync::Task<()>);
 
-/// Spawns a fake `UfsPhy` that records every `SetPowerState`, fails the first `fail_active`
-/// requests for `PowerState::Active` with `ZX_ERR_IO`, and runs `on_set_power(state)` before
-/// replying to each succeeding `SetPowerState`. `Init` and `PrePowerModeChange` always succeed.
-pub fn fake_phy_on_set_power(
-    fail_active: usize,
-    mut on_set_power: impl FnMut(fufs_phy::PowerState) + Send + 'static,
+/// Spawns a fake `UfsPhy` that records every `SetPowerState` and delegates each response to
+/// `on_set_power`. `Init` and `PrePowerModeChange` always succeed.
+pub fn fake_phy_with_set_power(
+    mut on_set_power: impl FnMut(fufs_phy::PowerState) -> Result<(), zx::Status> + Send + 'static,
 ) -> FakePhy {
     let (phy_proxy, mut phy_stream) = create_proxy_and_stream::<fufs_phy::UfsPhyMarker>();
     let phy_calls = Arc::new(Mutex::new(Vec::<fufs_phy::PowerState>::new()));
     let phy_calls_clone = Arc::clone(&phy_calls);
     let phy_task = fasync::Task::spawn(async move {
-        let mut active_failures_left = fail_active;
         while let Some(req) = phy_stream.try_next().await.unwrap() {
             match req {
                 fufs_phy::UfsPhyRequest::SetPowerState { state, responder } => {
                     phy_calls_clone.lock().push(state);
-                    let fail = state == fufs_phy::PowerState::Active && active_failures_left > 0;
-                    if fail {
-                        active_failures_left -= 1;
-                    } else {
-                        on_set_power(state);
-                    }
-                    let result = if fail { Err(zx::Status::IO.into_raw()) } else { Ok(()) };
-                    responder.send(result).unwrap();
+                    responder.send(on_set_power(state).map_err(zx::Status::into_raw)).unwrap();
                 }
                 fufs_phy::UfsPhyRequest::Init { responder, .. } => {
                     responder.send(Ok(())).unwrap();
@@ -304,6 +313,25 @@ pub fn fake_phy_on_set_power(
         }
     });
     (phy_proxy, phy_calls, phy_task)
+}
+
+/// Spawns a fake `UfsPhy` that records every `SetPowerState`, fails the first `fail_active`
+/// requests for `PowerState::Active` with `ZX_ERR_IO`, and runs `on_set_power(state)` before
+/// replying to each succeeding `SetPowerState`. `Init` and `PrePowerModeChange` always succeed.
+pub fn fake_phy_on_set_power(
+    fail_active: usize,
+    mut on_set_power: impl FnMut(fufs_phy::PowerState) + Send + 'static,
+) -> FakePhy {
+    let mut active_failures_left = fail_active;
+    fake_phy_with_set_power(move |state| {
+        if state == fufs_phy::PowerState::Active && active_failures_left > 0 {
+            active_failures_left -= 1;
+            Err(zx::Status::IO)
+        } else {
+            on_set_power(state);
+            Ok(())
+        }
+    })
 }
 
 /// Spawns a fake `UfsPhy` that records every `SetPowerState` and fails the first `fail_active`

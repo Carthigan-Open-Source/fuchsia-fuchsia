@@ -833,7 +833,8 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             }
             if mark_stopped {
                 if disable_res.is_ok() {
-                    // SAFETY: `HCE` reads 0, so the controller performs no DMA.
+                    // SAFETY: `HCE` reads 0, or initial bring-up failed before PHY power-up and
+                    // never programmed the descriptor addresses into the controller.
                     unsafe {
                         list.unpin_all_descriptors(|status| {
                             error!(status:%; "Failed to unpin descriptor buffer");
@@ -1530,8 +1531,8 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     }
 
     /// Sweeps a controller-owned slot (`Scheduled` or `Timeout`) back to `Free` after
-    /// `disable_host_controller()`, discarding `read_back` so potentially incomplete DMA buffers
-    /// are never cache-invalidated.
+    /// `PowerGuard::disable_host_controller()`, discarding `read_back` so potentially incomplete
+    /// DMA buffers are never cache-invalidated.
     fn sweep_slot_locked(
         &self,
         list: &mut RequestList,
@@ -2044,7 +2045,7 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
             }
             return res;
         }
-        processor.controller.disable_host_controller().await.inspect_err(|e| {
+        self.disable_host_controller().await.inspect_err(|e| {
             error!(err:? = e; "Failed to disable host controller; quarantining DMA memory");
         })
     }
@@ -3888,7 +3889,7 @@ mod tests {
 
         // Emulate hardware `HCE = 0` clearing `UTRLDBR`, then re-enable and reinitialize.
         utp.clear_doorbell(ADMIN_SLOT);
-        assert_eq!(processor.controller().reset_and_enable().await, Ok(()));
+        assert_eq!(guard.reset_and_enable().await, Ok(()));
         assert_eq!(guard.register_access(), RegisterAccess::Reachable);
         assert_eq!(guard.reinit_after_power_down(), Ok(()));
 
@@ -3940,8 +3941,10 @@ mod tests {
         assert_eq!(fasync::TestExecutor::next_timer(), None);
 
         utp.clear_doorbell(0);
-        let mut reset = pin!(processor.controller().reset_and_enable());
-        assert_eq!(exec.run_until_stalled(&mut reset), Poll::Ready(Ok(())));
+        {
+            let mut reset = pin!(guard.reset_and_enable());
+            assert_eq!(exec.run_until_stalled(&mut reset), Poll::Ready(Ok(())));
+        }
         assert_eq!(guard.reinit_after_power_down(), Ok(()));
 
         let mut rx1 = submit_tur(&processor, 0);
