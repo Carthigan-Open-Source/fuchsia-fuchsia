@@ -5,6 +5,7 @@
 import os
 import random
 import secrets
+import shutil
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -95,6 +96,10 @@ NOUNS = (
 # Pool directory used when `.jiri_root/config` doesn't set `worktrees_dir`,
 # relative to the main checkout's root. Matches jiri's default.
 DEFAULT_WORKTREES_DIR = ".jiri_root/worktrees"
+
+# The Python build forkserver setting that `fx build-forkserver` writes, read
+# by //build/scripts/python_forkserver/setting.py.
+FORKSERVER_CONFIG = Path(".fx/config/python_forkserver")
 
 
 def _read_jiri_config(checkout: Path) -> ET.Element | None:
@@ -219,7 +224,22 @@ class WorktreePool:
         run_jiri(self.jiri_root, ["worktree", "add", str(wt_path)], check=True)
         wt = Worktree(name, wt_path, self.fuchsia_dir)
         wt.meta_dir.mkdir(parents=True, exist_ok=True)
+        self.copy_forkserver_setting(wt)
         return wt
+
+    def copy_forkserver_setting(self, wt: Worktree) -> None:
+        """Copies the main checkout's forkserver setting into `wt`.
+
+        `fx build-forkserver` turns the forkserver on or off for one checkout,
+        and each worktree is its own checkout. A worktree that already has the
+        file keeps it, so `fx build-forkserver` in a worktree sticks.
+        """
+        src = self.fuchsia_dir / FORKSERVER_CONFIG
+        dest = wt.path / FORKSERVER_CONFIG
+        if not src.is_file() or dest.exists():
+            return
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dest)
 
     def remove_worktree(self, name: str, force: bool = False) -> None:
         wt_path = self.worktrees_dir / name

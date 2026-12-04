@@ -28,6 +28,9 @@ from worktree import NoFreeWorktreesError, SyncStatus, Worktree, WorktreeState
 from worktree_pool import ADJECTIVES, NOUNS, WorktreePool
 from worktree_printer import WorktreePrinter, format_time_ago_plain
 
+# The file `fx build-forkserver` writes in each checkout.
+FORKSERVER_CONFIG = Path(".fx/config/python_forkserver")
+
 
 class TestWorktreePool(unittest.TestCase):
     def setUp(self) -> None:
@@ -252,6 +255,46 @@ class TestAddSubcommand(unittest.TestCase):
         )
 
     @patch("subcommands.add.run_jiri")
+    def test_add_copies_forkserver_setting_to_existing_slot(
+        self, mock_run_jiri: MagicMock
+    ) -> None:
+        wt_path = self.jiri_root / "worktrees" / "wt1"
+        wt_path.mkdir(parents=True, exist_ok=True)
+        self.pool.registry_file.write_text(f"{wt_path}\n")
+        main_config = self.fuchsia_dir / FORKSERVER_CONFIG
+        main_config.parent.mkdir(parents=True)
+        main_config.write_text("FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1\n")
+
+        args = argparse.Namespace(name="my-feat", pool_name=None, json=False)
+        with patch("sys.stdout", new_callable=StringIO):
+            add_cmd.run(args, self.pool)
+
+        self.assertEqual(
+            (wt_path / FORKSERVER_CONFIG).read_text(),
+            "FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1\n",
+        )
+
+    @patch("subcommands.add.run_jiri")
+    def test_add_keeps_worktree_forkserver_setting(
+        self, mock_run_jiri: MagicMock
+    ) -> None:
+        wt_path = self.jiri_root / "worktrees" / "wt1"
+        self.pool.registry_file.write_text(f"{wt_path}\n")
+        # `fx build-forkserver disable` in the worktree left an empty file.
+        wt_config = wt_path / FORKSERVER_CONFIG
+        wt_config.parent.mkdir(parents=True)
+        wt_config.write_text("")
+        main_config = self.fuchsia_dir / FORKSERVER_CONFIG
+        main_config.parent.mkdir(parents=True)
+        main_config.write_text("FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1\n")
+
+        args = argparse.Namespace(name="my-feat", pool_name=None, json=False)
+        with patch("sys.stdout", new_callable=StringIO):
+            add_cmd.run(args, self.pool)
+
+        self.assertEqual(wt_config.read_text(), "")
+
+    @patch("subcommands.add.run_jiri")
     def test_add_with_configured_worktrees_dir(
         self, mock_run_jiri: MagicMock
     ) -> None:
@@ -433,6 +476,26 @@ class TestPoolAddSubcommand(unittest.TestCase):
         self.assertFalse(dest_local.is_symlink())
         self.assertTrue((dest_local / "file.txt").exists())
         self.assertEqual((dest_local / "file.txt").read_text(), "hello")
+
+    def test_add_copies_forkserver_setting(self) -> None:
+        main_config = self.fuchsia_dir / FORKSERVER_CONFIG
+        main_config.parent.mkdir(parents=True)
+        main_config.write_text("FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1\n")
+
+        args = argparse.Namespace(name="wt1", set=None)
+        pool_add_cmd.run(args, self.pool)
+
+        wt_config = self.pool.worktrees_dir / "wt1" / FORKSERVER_CONFIG
+        self.assertEqual(
+            wt_config.read_text(), "FX_BUILD_INTERNAL_PYTHON_FORKSERVER=1\n"
+        )
+
+    def test_add_without_forkserver_setting(self) -> None:
+        args = argparse.Namespace(name="wt1", set=None)
+        pool_add_cmd.run(args, self.pool)
+
+        wt_config = self.pool.worktrees_dir / "wt1" / FORKSERVER_CONFIG
+        self.assertFalse(wt_config.exists())
 
     def test_add_local_dir_missing(self) -> None:
         args = argparse.Namespace(

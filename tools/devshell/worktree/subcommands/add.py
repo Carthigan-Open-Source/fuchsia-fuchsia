@@ -67,6 +67,10 @@ def run(args: Any, pool: WorktreePool) -> None:
         wt.release_lease()
         sys.exit(1)
 
+    # Slots provisioned before the main checkout enabled the forkserver
+    # don't have the setting yet.
+    pool.copy_forkserver_setting(wt)
+
     # Name the slot's jj workspaces after the task, so `jj log` shows which
     # task each one belongs to.
     wt.rename_jj_workspaces(task_name)

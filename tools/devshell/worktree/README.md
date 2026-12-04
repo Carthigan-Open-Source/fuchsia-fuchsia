@@ -288,6 +288,12 @@ configuration lifecycle of `out/` directories inside each pooled checkout:
   `build.ninja`. `Worktree.build_dirs()` resolves symlinks and filters out any
   directory literally named `default` so that `out/default` symlinks do not
   appear as duplicate entries alongside the real build directory.
+- **Python Build Forkserver Setting**: `fx worktree add` and `fx worktree pool
+  add` copy the main checkout's `.fx/config/python_forkserver` (written by `fx
+  build-forkserver`) into a worktree that doesn't have one yet, so worktrees
+  build with the same forkserver setting as the main checkout. Run `fx
+  build-forkserver enable|disable` inside a worktree to change only that
+  worktree.
 - **GN Arguments Backup and Restore**: When a task acquires a lease on a
   worktree, `BuildDir.backup_args()` copies `args.gn` to `args.gn.ref` in every
   discovered build directory. If a developer or agent modifies GN arguments
