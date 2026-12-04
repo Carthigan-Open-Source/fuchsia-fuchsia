@@ -21,7 +21,13 @@ enum ExposedProtocols {
     DriverHost(DriverHostRequestStream),
 }
 
-#[fuchsia::main(logging = true, logging_tags = ["driver_host", "driver"])]
+// LINT.IfChange(driver_host_panic)
+#[fuchsia::main(
+    logging = true,
+    logging_tags = ["driver_host", "driver"],
+    logging_panic_prefix = "PANIC"
+)]
+// LINT.ThenChange(//tools/testing/tefmocheck/check-configs.yaml:driver_host_panic)
 async fn main() -> Result<(), anyhow::Error> {
     // Redirect standard out to debuglog.
     if stdout_to_debuglog::init().await.is_err() {

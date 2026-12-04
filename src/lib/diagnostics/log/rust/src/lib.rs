@@ -23,6 +23,7 @@ pub use diagnostics_log_types::Severity;
 pub use implementation::*;
 
 /// Adds a panic hook which will log an `ERROR` log with the panic information.
+// LINT.IfChange(driver_host_panic)
 pub(crate) fn install_panic_hook(prefix: Option<&'static str>) {
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -40,6 +41,7 @@ pub(crate) fn install_panic_hook(prefix: Option<&'static str>) {
         previous_hook(info);
     }));
 }
+// LINT.ThenChange(//tools/testing/tefmocheck/check-configs.yaml:driver_host_panic)
 
 /// A type which has a `Severity`.
 pub trait SeverityExt {

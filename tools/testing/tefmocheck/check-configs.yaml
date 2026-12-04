@@ -314,6 +314,27 @@ failure_mode_checks:
   skip_passed_task: true
   emit_top_level_test: true
 
+# For https://fxbug.dev/592358470.
+# Matches Rust panics emitted by driver_host's panic hook (including worker
+# threads where catch_unwind prevents the driver_host process from exiting
+# and triggering driver_host_crashed_reboot). Placed before
+# driver_host_crashed_reboot so the panic location surfaces as the failure
+# reason even when the driver host subsequently aborts.
+# LINT.IfChange(driver_host_panic)
+- kind: "string_in_log"
+  name: "driver_host_panic"
+  string: '\[driver_host,\s*driver\] ERROR: (?:\[[^\]]+\] )?PANIC\b[^\n]*info='
+  is_regex: true
+  prefilter_prefix: "[driver_host,"
+  log_types: ["serialLogType", "syslogType"]
+  category: "system_or_test"
+  skip_all_passed_tests: true
+  emit_top_level_test: true
+# LINT.ThenChange(
+#   //src/devices/bin/driver-host/src/main.rs:driver_host_panic,
+#   //src/lib/diagnostics/log/rust/src/lib.rs:driver_host_panic
+# )
+
 # For https://fxbug.dev/527997914.
 # Matches driver_manager reboots triggered when a root driver in a critical
 # driver host crashes.

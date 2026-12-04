@@ -1066,3 +1066,126 @@ func TestX86PageTableDestroyPanicCheck(t *testing.T) {
 		})
 	}
 }
+
+func TestDriverHostPanicCheck(t *testing.T) {
+	checks, err := LoadChecksFromYAML(embeddedCheckConfigsYAML)
+	if err != nil {
+		t.Fatalf("LoadChecksFromYAML failed: %s", err)
+	}
+
+	const (
+		serialCheckName = "testing_failure_mode/string_in_log/serial_log.txt/driver_host_panic"
+		syslogCheckName = "testing_failure_mode/string_in_log/syslog.txt/driver_host_panic"
+		serialPanicLine = "[00004.571] 09650:17754> [driver_host, driver] ERROR: PANIC info=panicked at ../../src/storage/lib/mapping/src/protocol.rs:317:13:"
+		syslogPanicLine = "2026-12-01 00:00:00.000000 [00004.571][driver-hosts:driver-host-1][driver_host,driver] ERROR: [src/foo.rs(42)] PANIC info=panicked at src/foo.rs:42:5:"
+	)
+
+	tests := []struct {
+		name               string
+		serialLog          string
+		syslog             string
+		swarmingLog        string
+		failure            bool
+		testSummary        *runtests.TestSummary
+		wantName           string
+		wantFailureMessage string
+	}{
+		{
+			name:               "serial panic takes precedence over driver_host_crashed_reboot and ssh timeout",
+			serialLog:          serialPanicLine + "\n[00004.590] 03431:03433> [driver_manager.cm] ERROR: driver host crashed. Rebooting system.\n",
+			swarmingLog:        "2026-12-01 00:00:00.000000 botanist: run.go:850: botanist ERROR: botanist failed: timed out trying to connect to ssh\n",
+			failure:            true,
+			wantName:           serialCheckName,
+			wantFailureMessage: serialPanicLine,
+		},
+		{
+			name:               "archivist syslog panic matches",
+			syslog:             syslogPanicLine + "\n",
+			failure:            true,
+			wantName:           syslogCheckName,
+			wantFailureMessage: syslogPanicLine,
+		},
+		{
+			name:      "non-panic driver_host errors do not match",
+			serialLog: "[00004.571] 09650:17754> [driver_host, driver] ERROR: Failed to start driver\n[00004.572] 09650:17754> [driver_host, driver] ERROR: PANIC_RECOVERY info=ignored\n[00004.573] 09650:17754> [driver_host, driver] ERROR: PANIC without structured key\n",
+			syslog:    "2026-12-01 00:00:00.000000 [00004.571][driver-hosts:driver-host-1][driver_host,driver] ERROR: Failed to start driver\n",
+			failure:   true,
+			wantName:  "",
+		},
+		{
+			name:      "skips when task completed and all tests passed",
+			serialLog: serialPanicLine + "\n",
+			syslog:    syslogPanicLine + "\n",
+			failure:   false,
+			testSummary: &runtests.TestSummary{
+				Tests: []runtests.TestDetails{
+					{
+						Name:   "fuchsia-pkg://fuchsia.com/driver-host-test#meta/driver-host-test.cm",
+						Status: runtests.TestSuccess,
+					},
+				},
+			},
+			wantName: "",
+		},
+		{
+			name:      "matches on completed task when a test failed",
+			serialLog: serialPanicLine + "\n",
+			failure:   false,
+			testSummary: &runtests.TestSummary{
+				Tests: []runtests.TestDetails{
+					{
+						Name:   "fuchsia-pkg://fuchsia.com/driver-host-test#meta/driver-host-test.cm",
+						Status: runtests.TestFailure,
+					},
+				},
+			},
+			wantName:           serialCheckName,
+			wantFailureMessage: serialPanicLine,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			to := TestingOutputs{
+				SwarmingOutput: []byte(tc.swarmingLog),
+				TestSummary:    tc.testSummary,
+				SwarmingSummary: &SwarmingTaskSummary{
+					Results: &SwarmingRpcsTaskResult{
+						TaskId:  "task-123",
+						State:   "COMPLETED",
+						Failure: tc.failure,
+					},
+				},
+			}
+			if tc.serialLog != "" {
+				to.SerialLogs = [][]byte{[]byte(tc.serialLog)}
+			}
+			if tc.syslog != "" {
+				to.Syslogs = [][]byte{[]byte(tc.syslog)}
+			}
+
+			got, fm, err := RunChecks(checks, &to, "")
+			if err != nil {
+				t.Fatalf("RunChecks failed: %s", err)
+			}
+			if tc.wantName == "" {
+				if len(got) != 0 {
+					t.Errorf("RunChecks returned %d results, want 0: %+v", len(got), got)
+				}
+				return
+			}
+			if len(got) != 1 || got[0].Name != tc.wantName {
+				t.Fatalf("RunChecks = %+v, want single check %q", got, tc.wantName)
+			}
+			if fm.Category != runtests.CategorySystemOrTest {
+				t.Errorf("failure_mode.Category = %q, want %q", fm.Category, runtests.CategorySystemOrTest)
+			}
+			if len(fm.Failures) != 1 || fm.Failures[0].FailureMessage != tc.wantFailureMessage {
+				t.Errorf("failure_mode.Failures = %+v, want single FailureMessage %q", fm.Failures, tc.wantFailureMessage)
+			}
+			if got[0].TestResult.FailureReason == nil || len(got[0].TestResult.FailureReason.Errors) != 1 || got[0].TestResult.FailureReason.Errors[0].Message != tc.wantFailureMessage {
+				t.Errorf("TestDetails.FailureReason = %+v, want %q", got[0].TestResult.FailureReason, tc.wantFailureMessage)
+			}
+		})
+	}
+}
