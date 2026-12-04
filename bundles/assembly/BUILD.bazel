@@ -3190,7 +3190,7 @@ assembly_input_bundle(
         "//src/sys/fuzzing:fuzz-manager",
         "//src/sys/fuzzing:fuzz-registry",
         "//src/sys/fuzzing/fuzzctl",
-        "//bundles/assembly/bazel_inputs/src/sys/run_test_suite:run_test_suite",
+        "//src/sys/run_test_suite:run_test_suite",
         # CPU profiler
         "//bundles/assembly/bazel_inputs/src/performance/cpu_profiler",
     ],

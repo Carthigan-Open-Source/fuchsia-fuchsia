@@ -13,8 +13,3 @@ prebuilt_package(
     name = "package",
     archive = "@gn_targets//bundles/assembly/bazel_inputs/src/sys/run_test_suite:package",
 )
-
-prebuilt_package(
-    name = "run_test_suite",
-    archive = "@gn_targets//bundles/assembly/bazel_inputs/src/sys/run_test_suite:run_test_suite",
-)

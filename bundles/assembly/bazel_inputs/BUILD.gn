@@ -1029,7 +1029,6 @@ group("testing_support") {
   deps = [
     "//bundles/assembly/bazel_inputs/src/lib/fuchsia-component-test/realm_builder_server:pkg",
     "//bundles/assembly/bazel_inputs/src/performance/cpu_profiler",
-    "//bundles/assembly/bazel_inputs/src/sys/run_test_suite",
     "//bundles/assembly/bazel_inputs/src/sys/test_manager:pkg",
     "//bundles/assembly/bazel_inputs/src/sys/test_runners/elf:elf-test-ambient-exec-runner",
     "//bundles/assembly/bazel_inputs/src/sys/test_runners/elf:elf-test-create-raw-processes-ambient-exec-runner",

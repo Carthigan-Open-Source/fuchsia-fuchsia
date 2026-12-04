@@ -153,6 +153,10 @@ rustc_binary(
     srcs = ["src/main.rs"],
     binary_name = "run-test-suite",
     build_flags = ["//build/config/rust:bootfs"],
+    # Match GN's implicit `crate_name` derived from `output_name = "run-test-suite"`;
+    # skipped in bazel2gn because bazel2gn also maps `crate_name` to GN `output_name`.
+    # @bazel2gn:skip
+    crate_name = "run_test_suite",
     edition = "2024",
     deps = [
         ":lib",
@@ -169,6 +173,19 @@ rustc_binary(
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "run-test-suite",
+)
+
+fx_package(
+    name = "run_test_suite",
+    package_repository_name = "fuchsia.com",
+    resources = [":bin_packaged"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(
