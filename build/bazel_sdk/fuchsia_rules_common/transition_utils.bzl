@@ -113,9 +113,23 @@ features_list_transition = transition(
 )
 
 def _apply_features_list_impl(ctx):
-    return [
-        ctx.attr.actual[DefaultInfo],
+    actual = ctx.attr.actual[0]
+    actual_default = actual[DefaultInfo]
+
+    # Reconstruct DefaultInfo without `executable` because apply_features_list
+    # is a non-executable rule and Bazel rejects a DefaultInfo carrying an
+    # executable created by another rule.
+    result = [
+        DefaultInfo(
+            files = actual_default.files,
+            default_runfiles = actual_default.default_runfiles,
+            data_runfiles = actual_default.data_runfiles,
+        ),
     ]
+    for provider in [InstrumentedFilesInfo, OutputGroupInfo]:
+        if provider in actual:
+            result.append(actual[provider])
+    return result
 
 apply_features_list = rule(
     implementation = _apply_features_list_impl,
