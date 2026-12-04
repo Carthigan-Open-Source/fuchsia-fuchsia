@@ -7,6 +7,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -44,7 +45,7 @@ rustc_binary(
         "src/profile_builder.rs",
         "src/sampler_service.rs",
     ],
-    binary_name = "memory_sampler",
+    crate_name = "memory_sampler",
     edition = "2024",
     deps = [
         ":profile_rust_proto",
@@ -98,4 +99,10 @@ fx_component(
     name = "component",
     compiled_manifest = ":memory_sampler_manifest",
     deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "memory_sampler",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
