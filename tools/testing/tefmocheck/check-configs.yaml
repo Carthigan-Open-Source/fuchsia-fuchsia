@@ -567,7 +567,7 @@ failure_mode_checks:
   category: "system_or_test"
   attribute_to_test: true
   emit_top_level_test: true
-# LINT.ThenChange(//zircon/kernel/kernel/scheduler/mod.rs:scheduler_start_finish_time)
+# LINT.ThenChange(//zircon/kernel/kernel/scheduler/run_queue.rs:scheduler_start_finish_time)
 
 # TODO(https://fxbug.dev/465196308): Remove once cause of panic is resolved.
 # LINT.IfChange(x86_pt_destroy)
