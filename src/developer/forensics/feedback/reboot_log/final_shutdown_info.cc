@@ -563,7 +563,6 @@ std::string FinalShutdownInfo::ToCrashProgramName() const {
     case FinalShutdownReason::kPowerLevelTransitionStuck:
       return "system";
     case FinalShutdownReason::kAndroidUnexpectedReason:
-    case FinalShutdownReason::kAndroidNoReason:
     case FinalShutdownReason::kAndroidRescueParty:
     case FinalShutdownReason::kAndroidCriticalProcessFailure:
       return "android";
@@ -574,6 +573,7 @@ std::string FinalShutdownInfo::ToCrashProgramName() const {
     case FinalShutdownReason::kNetstackMigration:
     case FinalShutdownReason::kZbiSwap:
     case FinalShutdownReason::kFdr:
+    case FinalShutdownReason::kAndroidNoReason:
     case FinalShutdownReason::kBatteryDrained:
       FX_LOGS(FATAL) << "Not expecting a program name request for reboot reason: "
                      << ToRebootReasonString();
