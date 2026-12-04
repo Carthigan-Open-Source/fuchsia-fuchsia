@@ -10,7 +10,6 @@ group("tests") {
     "amlogic-display:tests",
     "coordinator:tests",
     "framebuffer-amd-display:tests",
-    "framebuffer-bochs-display:tests",
     "goldfish-display:tests",
     "intel-display:tests",
     "virtio-gpu-display:tests",
