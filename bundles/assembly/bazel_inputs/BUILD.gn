@@ -1376,7 +1376,7 @@ group("session_manager") {
 }
 
 group("element_manager") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/session/bin/element_manager" ]
+  deps = []
 }
 
 group("ui") {

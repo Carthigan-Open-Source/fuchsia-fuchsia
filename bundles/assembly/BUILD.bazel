@@ -4428,7 +4428,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "element_manager",
     flexible_packages = [
-        "//bundles/assembly/bazel_inputs/src/session/bin/element_manager",
+        "//src/session/bin/element_manager",
     ],
 )
 

@@ -99,6 +99,13 @@ fx_component(
     deps = [":element_manager_bin_packaged"],
 )
 
+fx_package(
+    name = "element_manager",
+    components = [":element_manager_comp"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 rustc_test(
     name = "element_manager_bin_test",
     crate = ":element_manager_bin",
