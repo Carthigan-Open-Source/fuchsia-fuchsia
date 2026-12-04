@@ -548,7 +548,7 @@
              platforms="linux-amd64,linux-arm64"/>
     <package name="fuchsia/infra/casfs-tree/${platform}"
              path="prebuilt/tools/casfs-tree"
-             version="git_revision:9b98d971067facebf07b31e38526b2450f0c6683"
+             version="git_revision:784764fca045b9a78e7d45176a943c4d8947e004"
              platforms="linux-amd64,linux-arm64"/>
     <package name="fuchsia/infra/lkg/${platform}"
              path="prebuilt/tools/lkg"
