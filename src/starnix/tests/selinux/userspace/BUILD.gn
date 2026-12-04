@@ -6,6 +6,8 @@ import("//build/components.gni")
 import("//build/config/clang/clang_cpu.gni")
 import("//build/config/sysroot.gni")
 import("//build/python/python_host_test.gni")
+import("//build/test.gni")
+import("//build/testing/host_test.gni")
 import("//build/tools/json_merge/json_merge.gni")
 import("//src/starnix/build/args.gni")
 import("//src/starnix/kernel/starnix.gni")
@@ -63,6 +65,16 @@ if (is_linux) {
     ]
     configs += [ ":rpath_config" ]
   }
+
+  test("audit_checker_unittest_bin") {
+    sources = [ "audit_checker_unittest.cc" ]
+    deps = [
+      ":audit_checker",
+      "//src/lib/fxl/test:gtest_main",
+      "//third_party/googletest:gmock",
+      "//third_party/googletest:gtest",
+    ]
+  }
 }
 
 resource("init_for_linux_resource") {
@@ -92,13 +104,31 @@ config("rpath_config") {
   ldflags = [ "-Wl,-rpath=/container/lib" ]
 }
 
-source_set("userspace_test_main") {
+source_set("audit_checker") {
   testonly = true
   sources = [
     "audit_checker.cc",
     "audit_checker.h",
     "audit_utils.cc",
     "audit_utils.h",
+  ]
+  deps = [
+    "//src/lib/files",
+    "//src/lib/fxl",
+    "//src/lib/json_parser",
+    "//src/starnix/tests/syscalls/cpp:test_utils",
+  ]
+  public_deps = [
+    "//sdk/lib/fit",
+    "//third_party/googletest:gmock",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/fbl",
+  ]
+}
+
+source_set("userspace_test_main") {
+  testonly = true
+  sources = [
     "netlink_util.cc",
     "netlink_util.h",
     "test_main.cc",
@@ -106,16 +136,16 @@ source_set("userspace_test_main") {
     "util.h",
   ]
   deps = [
-    "//sdk/lib/fit",
     "//src/lib/cmdline",
     "//src/lib/files",
-    "//src/lib/json_parser",
     "//src/starnix/tests/syscalls/cpp:test_utils",
-    "//zircon/system/ulib/fbl",
   ]
   public_deps = [
+    ":audit_checker",
+    "//sdk/lib/fit",
     "//third_party/googletest:gmock",
     "//third_party/googletest:gtest",
+    "//zircon/system/ulib/fbl",
   ]
 }
 
@@ -385,6 +415,9 @@ fuchsia_test_package("sestarnix_userspace_tests") {
 group("tests") {
   testonly = true
   deps = [ ":sestarnix_userspace_tests" ]
+  if (host_os == "linux") {
+    deps += [ ":audit_checker_unittest($host_toolchain)" ]
+  }
   if (host_os == "linux" && host_cpu == "x64" &&
       enable_sestarnix_userspace_tests_on_linux) {
     deps += [ ":sestarnix_userspace_tests_on_linux($host_toolchain)" ]
@@ -392,6 +425,16 @@ group("tests") {
 }
 
 if (is_host) {
+  if (is_linux) {
+    host_test("audit_checker_unittest") {
+      binary_path =
+          get_label_info(
+              ":audit_checker_unittest_bin($starnix_host_linux_toolchain)",
+              "root_out_dir") + "/audit_checker_unittest_bin"
+      deps = [ ":audit_checker_unittest_bin($starnix_host_linux_toolchain)" ]
+    }
+  }
+
   host_test_data("qemu") {
     sources = [
       "//prebuilt/third_party/qemu/linux-x64/bin/qemu-system-x86_64",

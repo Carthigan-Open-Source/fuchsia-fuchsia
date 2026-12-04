@@ -4,10 +4,16 @@
 
 #include "src/starnix/tests/selinux/userspace/audit_checker.h"
 
+#include <inttypes.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <charconv>
 #include <cstring>
+#include <optional>
 #include <regex>
 #include <set>
 #include <string>
@@ -42,9 +48,17 @@ constexpr char kTestAuditExpectationsKey[] = "audit_expectations";
 constexpr char kExpectationsFile[] = "data/audit_expectations/audit_expectations.json";
 constexpr char kSentinelStart[] = "SENTINEL_START";
 constexpr char kSentinelEnd[] = "SENTINEL_END";
+constexpr char kSentinelFlush[] = "SENTINEL_FLUSH";
+constexpr char kSentinelDrain[] = "SENTINEL_DRAIN";
 
 const std::regex kAuditLogRegex = std::regex(
     R"(avc:\s+(denied|granted)\s+\{\s*([^}]+)\s*\}.*scontext=([^ ]+)\s+tcontext=([^ ]+)\s+tclass=([^ ]+).*)");
+
+std::string MakeSentinel(const char* prefix, uint64_t id) {
+  // Include PID and trailing `:` so sentinels stay unique across processes sharing a container and
+  // cannot match numeric prefixes (e.g. `:1:` vs `:10:`).
+  return fxl::StringPrintf("%s:%d:%" PRIu64 ":", prefix, getpid(), id);
+}
 
 void EscapeAuditLog(std::string& audit_log) {
   size_t i = 0;
@@ -100,49 +114,243 @@ void ExpectationsToJSON(std::vector<std::string> logs, const std::string& test_n
   printf("}\n");
 }
 
-void SendSentinel(const char* sentinel) {
+bool SendSentinel(const std::string& sentinel) {
   fbl::unique_fd fd = OpenNetlinkAuditSocket();
   if (!fd.is_valid()) {
-    fprintf(stderr, "Failed to open netlink audit socket for %s\n", sentinel);
-    return;
+    fprintf(stderr, "Failed to open netlink audit socket for %s\n", sentinel.c_str());
+    return false;
   }
-  auto send_res = SendUserAuditMessage(fd.get(), 1, sentinel);
+  auto send_res = SendUserAuditMessage(fd.get(), /*seq=*/1, sentinel);
   if (send_res.is_error()) {
-    fprintf(stderr, "Sentinel %s send error %s\n", sentinel, strerror(send_res.error_value()));
+    fprintf(stderr, "Sentinel %s send error %s\n", sentinel.c_str(),
+            strerror(send_res.error_value()));
+    return false;
   }
+  return true;
 }
 
-void DrainAuditLog() {
-  SendSentinel(kSentinelEnd);
-  fbl::unique_fd fd = OpenNetlinkAuditSocket();
-  if (!fd.is_valid()) {
-    ADD_FAILURE() << "audit_drainer: failed to open NETLINK_AUDIT socket: " << strerror(errno);
-    return;
+// Best-effort receive buffer sizing and receive timeout for the persistent audit daemon socket: a
+// larger buffer avoids socket buffer saturation across tests, and a bounded timeout ensures lost
+// sentinels fail fast instead of hanging until the suite timeout.
+void ConfigureAuditSocket(int fd) {
+  constexpr int kAuditSocketRecvBufSize = 1024 * 1024;
+  int buf_res = setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &kAuditSocketRecvBufSize,
+                           sizeof(kAuditSocketRecvBufSize));
+  if (buf_res != 0 && errno == EPERM) {
+    buf_res = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &kAuditSocketRecvBufSize,
+                         sizeof(kAuditSocketRecvBufSize));
   }
-  auto daemon = ScopedAuditDaemon::Register(fd.get());
-  if (daemon.is_error()) {
-    ADD_FAILURE() << "audit_drainer: failed to register audit daemon: "
-                  << strerror(daemon.error_value());
-    return;
+  if (buf_res != 0 && errno != EOPNOTSUPP) {
+    fprintf(stderr, "Failed to increase NETLINK_AUDIT receive buffer: %s\n", strerror(errno));
   }
 
-  // Drain the audit backlog until the end sentinel is observed.
-  while (true) {
-    auto recv_res = daemon->ReceiveUserAvcMessage();
-    if (recv_res.is_error()) {
-      if (recv_res.error_value() == EINTR) {
-        continue;
-      }
-      ADD_FAILURE() << "audit_drainer: recv failed: " << strerror(recv_res.error_value());
-      break;
-    }
-    if (recv_res.value().find(kSentinelEnd) != std::string::npos) {
-      break;
-    }
+  constexpr struct timeval kAuditSocketRecvTimeout = {.tv_sec = 5, .tv_usec = 0};
+  if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &kAuditSocketRecvTimeout,
+                 sizeof(kAuditSocketRecvTimeout)) != 0) {
+    fprintf(stderr, "Failed to set NETLINK_AUDIT receive timeout: %s\n", strerror(errno));
   }
 }
 
 }  // namespace
+
+std::optional<uint64_t> AuditChecker::ParseAuditSerial(std::string_view message) {
+  constexpr std::string_view kPrefix = "audit(";
+  if (!message.starts_with(kPrefix)) {
+    return std::nullopt;
+  }
+  const char* ptr = message.data() + kPrefix.size();
+  const char* end = message.data() + message.size();
+
+  uint64_t seconds = 0;
+  auto [dot_ptr, sec_ec] = std::from_chars(ptr, end, seconds);
+  if (sec_ec != std::errc{} || dot_ptr == end || *dot_ptr != '.') {
+    return std::nullopt;
+  }
+
+  const char* millis_start = dot_ptr + 1;
+  uint32_t millis = 0;
+  auto [colon_ptr, millis_ec] = std::from_chars(millis_start, end, millis);
+  if (millis_ec != std::errc{} || colon_ptr - millis_start != 3 || colon_ptr == end ||
+      *colon_ptr != ':') {
+    return std::nullopt;
+  }
+
+  const char* serial_start = colon_ptr + 1;
+  uint64_t serial = 0;
+  auto [close_ptr, serial_ec] = std::from_chars(serial_start, end, serial);
+  if (serial_ec != std::errc{} || end - close_ptr < 2 || close_ptr[0] != ')' ||
+      close_ptr[1] != ':') {
+    return std::nullopt;
+  }
+  return serial;
+}
+
+AuditChecker::AuditLogCollector::AuditLogCollector(std::string start_sentinel,
+                                                   std::string end_sentinel,
+                                                   std::string flush_sentinel)
+    : start_sentinel_(std::move(start_sentinel)),
+      end_sentinel_(std::move(end_sentinel)),
+      flush_sentinel_(std::move(flush_sentinel)) {}
+
+fit::result<std::string, AuditChecker::AuditLogCollector::Action>
+AuditChecker::AuditLogCollector::ProcessMessage(uint16_t type, std::string message) {
+  if (type == AUDIT_USER_AVC) {
+    if (!start_serial_ && message.contains(start_sentinel_)) {
+      start_serial_ = ParseAuditSerial(message);
+      if (!start_serial_) {
+        return fit::error("Failed to parse audit serial from start sentinel: " + message);
+      }
+      if (end_serial_ && !flush_sent_) {
+        // When `end_sentinel_` arrives before `start_sentinel_`, records queued behind
+        // `start_sentinel_` may still be pending delivery; queue a flush sentinel to drain them.
+        flush_sent_ = true;
+        return fit::ok(Action::kSendFlush);
+      }
+      return fit::ok(Action::kContinue);
+    }
+    if (!end_serial_ && message.contains(end_sentinel_)) {
+      end_serial_ = ParseAuditSerial(message);
+      if (!end_serial_) {
+        return fit::error("Failed to parse audit serial from end sentinel: " + message);
+      }
+      // `end_sentinel_` is sent while the audit daemon is registered, so it queues behind any
+      // previously held or retried records. Assuming audited tests complete their work
+      // synchronously before `OnTestEnd()` and do not manipulate daemon registration, and barring
+      // socket buffer saturation, `end_sentinel_` cannot overtake held or retried test records
+      // without also arriving before `start_sentinel_`, so observing `start_serial_` first means
+      // all in-window records have already been delivered.
+      return fit::ok(start_serial_ ? Action::kDone : Action::kContinue);
+    }
+    if (flush_sent_ && message.contains(flush_sentinel_)) {
+      return fit::ok(Action::kDone);
+    }
+    return fit::ok(Action::kContinue);
+  }
+
+  if (type != AUDIT_AVC) {
+    return fit::ok(Action::kContinue);
+  }
+
+  auto serial = ParseAuditSerial(message);
+  if (!serial) {
+    ADD_FAILURE() << "Failed to parse audit serial from AUDIT_AVC message: " << message;
+    return fit::ok(Action::kContinue);
+  }
+  auto parse_result = ParseAuditLogString(message);
+  if (parse_result.is_error()) {
+    ADD_FAILURE() << "Failed to parse AUDIT_AVC message: " << parse_result.error_value()
+                  << "\nMessage: " << message;
+    return fit::ok(Action::kContinue);
+  }
+  pending_logs_.push_back(PendingLog{
+      .serial = *serial,
+      .entry = std::move(parse_result.value()),
+      .raw = std::move(message),
+  });
+  return fit::ok(Action::kContinue);
+}
+
+fit::result<std::string, AuditChecker::CollectedLogs> AuditChecker::AuditLogCollector::Finish() {
+  if (!start_serial_) {
+    return fit::error("Did not find start sentinel: " + start_sentinel_);
+  }
+  if (!end_serial_) {
+    return fit::error("Did not find end sentinel: " + end_sentinel_);
+  }
+  if (*end_serial_ < *start_serial_) {
+    return fit::error(fxl::StringPrintf("End sentinel serial (%" PRIu64
+                                        ") precedes start sentinel serial (%" PRIu64 ")",
+                                        *end_serial_, *start_serial_));
+  }
+
+  // Filter `AUDIT_AVC` records to `(start_serial_, end_serial_)` and sort by monotonic serial
+  // (rather than wall-clock timestamp, which can step or skew relative to serial allocation),
+  // preserving arrival order for records sharing a serial (e.g. multiple denials in one syscall).
+  std::vector<PendingLog> in_range;
+  for (auto& log : pending_logs_) {
+    if (log.serial < *start_serial_) {
+      fprintf(stderr, "Found AUDIT_AVC log before start sentinel: %s\n", log.raw.c_str());
+    } else if (log.serial > *end_serial_) {
+      fprintf(stderr, "Found AUDIT_AVC log after end sentinel: %s\n", log.raw.c_str());
+    } else if (log.serial != *start_serial_ && log.serial != *end_serial_) {
+      in_range.push_back(std::move(log));
+    }
+  }
+  std::ranges::stable_sort(in_range, {}, &PendingLog::serial);
+
+  CollectedLogs collected;
+  collected.parsed.reserve(in_range.size());
+  collected.raw.reserve(in_range.size());
+  for (auto& log : in_range) {
+    collected.parsed.push_back(std::move(log.entry));
+    collected.raw.push_back(std::move(log.raw));
+  }
+  return fit::ok(std::move(collected));
+}
+
+fit::result<std::string, ScopedAuditDaemon*> AuditChecker::EnsureAuditDaemonRegistered() {
+  if (daemon_.has_value()) {
+    return fit::ok(&*daemon_);
+  }
+  fbl::unique_fd fd = OpenNetlinkAuditSocket();
+  if (!fd.is_valid()) {
+    return fit::error(std::string("Failed to open NETLINK_AUDIT socket: ") + strerror(errno));
+  }
+  ConfigureAuditSocket(fd.get());
+  auto daemon = ScopedAuditDaemon::Register(fd.get());
+  if (daemon.is_error()) {
+    return fit::error(std::string("Failed to register audit daemon: ") +
+                      strerror(daemon.error_value()));
+  }
+  daemon_fd_ = std::move(fd);
+  return fit::ok(&daemon_.emplace(std::move(daemon.value())));
+}
+
+void AuditChecker::ResetAuditDaemon() {
+  daemon_.reset();
+  daemon_fd_.reset();
+}
+
+void AuditChecker::DrainAuditLog() {
+  auto daemon = EnsureAuditDaemonRegistered();
+  if (daemon.is_error()) {
+    ADD_FAILURE() << "audit_drainer: " << daemon.error_value();
+    needs_drain_ = true;
+    return;
+  }
+
+  // Send the drain sentinel while registered so it queues behind any previously held or retried
+  // records and wakes kernel delivery.
+  std::string drain_sentinel = MakeSentinel(kSentinelDrain, next_sentinel_id_++);
+  if (!SendSentinel(drain_sentinel)) {
+    ADD_FAILURE() << "audit_drainer: failed to send drain sentinel";
+    ResetAuditDaemon();
+    needs_drain_ = true;
+    return;
+  }
+
+  // Drain the audit backlog until the drain sentinel is observed.
+  while (true) {
+    auto recv_res = daemon.value()->ReceiveUserAvcMessage();
+    if (recv_res.is_error()) {
+      if (recv_res.error_value() == EINTR) {
+        continue;
+      }
+      static_assert(EAGAIN == EWOULDBLOCK);
+      if (recv_res.error_value() == EAGAIN) {
+        ADD_FAILURE() << "audit_drainer: timed out waiting for drain sentinel: " << drain_sentinel;
+      } else {
+        ADD_FAILURE() << "audit_drainer: recv failed: " << strerror(recv_res.error_value());
+      }
+      ResetAuditDaemon();
+      needs_drain_ = true;
+      break;
+    }
+    if (recv_res.value().contains(drain_sentinel)) {
+      break;
+    }
+  }
+}
 
 AuditChecker* AuditChecker::with_json_generation() {
   auto checker = new AuditChecker;
@@ -157,6 +365,8 @@ void AuditChecker::OnTestProgramStart(const testing::UnitTest& unit_test) {
     ADD_FAILURE() << "Failed to parse audit expectations file.";
   }
 }
+
+void AuditChecker::OnTestProgramEnd(const testing::UnitTest& unit_test) { ResetAuditDaemon(); }
 
 bool AuditChecker::ParseExpectationsFile(const std::string& file_path) {
   json_parser::JSONParser parser;
@@ -237,31 +447,43 @@ std::string AuditChecker::AuditLogEntry::ToString() const {
 }
 
 fit::result<std::string, std::vector<AuditChecker::AuditLogEntry>> AuditChecker::ReadAuditLogs(
-    const std::string& test_name) {
-  std::vector<std::string> raw_logs;
-  std::vector<AuditLogEntry> parsed_logs;
-  fbl::unique_fd fd = OpenNetlinkAuditSocket();
-  if (!fd.is_valid()) {
-    return fit::error("Failed to open NETLINK_AUDIT socket");
-  }
-  auto daemon = ScopedAuditDaemon::Register(fd.get());
+    uint64_t sentinel_id) {
+  current_test_raw_logs_.clear();
+
+  auto daemon = EnsureAuditDaemonRegistered();
   if (daemon.is_error()) {
-    return fit::error("Failed to register as daemon: " + std::to_string(daemon.error_value()));
+    return daemon.take_error();
   }
 
-  bool checked_start = false;
+  // Send the end sentinel while registered so it queues behind any previously held or retried
+  // records and wakes kernel delivery.
+  std::string end_sentinel = MakeSentinel(kSentinelEnd, sentinel_id);
+  if (!SendSentinel(end_sentinel)) {
+    return fit::error("Failed to send end sentinel");
+  }
+
+  std::string flush_sentinel = MakeSentinel(kSentinelFlush, sentinel_id);
+  AuditLogCollector collector(MakeSentinel(kSentinelStart, sentinel_id), std::move(end_sentinel),
+                              flush_sentinel);
+
   alignas(struct nlmsghdr) char buf[kNetlinkBufSize];
-  // Drain the audit backlog until there is no other message.
   while (true) {
-    auto recv_res = daemon->ReceiveMessage(buf, sizeof(buf));
+    auto recv_res = daemon.value()->ReceiveMessage(buf, sizeof(buf));
     if (recv_res.is_error()) {
       if (recv_res.error_value() == EINTR) {
         continue;
       }
+      static_assert(EAGAIN == EWOULDBLOCK);
+      if (recv_res.error_value() == EAGAIN) {
+        if (auto finish_res = collector.Finish(); finish_res.is_error()) {
+          return fit::error("Timed out waiting for audit logs: " + finish_res.error_value());
+        }
+        return fit::error("Timed out waiting for flush sentinel: " + flush_sentinel);
+      }
       return fit::error(std::string("Failed to receive audit message: ") +
                         strerror(recv_res.error_value()));
     }
-    if (recv_res.value() < NLMSG_LENGTH(0)) {
+    if (recv_res.value() < static_cast<ssize_t>(NLMSG_LENGTH(0))) {
       fprintf(stderr, "audit_listener: message too short\n");
       continue;
     }
@@ -270,48 +492,31 @@ fit::result<std::string, std::vector<AuditChecker::AuditLogEntry>> AuditChecker:
     if (header->nlmsg_type != AUDIT_AVC && header->nlmsg_type != AUDIT_USER_AVC) {
       continue;
     }
-    std::string_view message_view = ExtractAuditMessage(header, recv_res.value());
-    if (header->nlmsg_type == AUDIT_USER_AVC) {
-      if (!checked_start && message_view.find(kSentinelStart) != std::string_view::npos) {
-        checked_start = true;
-        continue;
+    auto action = collector.ProcessMessage(
+        header->nlmsg_type, std::string(ExtractAuditMessage(header, recv_res.value())));
+    if (action.is_error()) {
+      return action.take_error();
+    }
+    if (action.value() == AuditLogCollector::Action::kSendFlush) {
+      if (!SendSentinel(flush_sentinel)) {
+        return fit::error("Failed to send flush sentinel");
       }
-      if (message_view.find(kSentinelEnd) == std::string_view::npos) {
-        continue;
-      }
+    } else if (action.value() == AuditLogCollector::Action::kDone) {
       break;
     }
-    std::string message(message_view);
-    // Parse the audit string
-    auto parse_result = ParseAuditLogString(message);
-    if (parse_result.is_ok()) {
-      const auto& entry = parse_result.value();
-
-      // If there is a AUDIT_AVC log before the start sentinel, it means
-      // there is a policy violation outside of the current test.
-      // The message should be checked, it can be from another test that
-      // should include an audit expectation.
-      if (!checked_start) {
-        fprintf(stderr, "Found AUDIT_AVC log before start sentinel: %s\n", message.c_str());
-        continue;
-      }
-      if (generate_json_) {
-        raw_logs.push_back(message);
-      }
-      fprintf(stderr, "%s\n", message.c_str());
-      parsed_logs.push_back(entry);
-    } else {
-      ADD_FAILURE() << "Failed to parse AUDIT_AVC message: " << parse_result.error_value()
-                    << "\nMessage: " << message;
-    }
   }
-  if (!checked_start) {
-    fprintf(stderr, "Did not find start sentinel\n");
+
+  auto collected = collector.Finish();
+  if (collected.is_error()) {
+    return collected.take_error();
+  }
+  for (const auto& raw : collected.value().raw) {
+    fprintf(stderr, "%s\n", raw.c_str());
   }
   if (generate_json_) {
-    current_test_raw_logs_ = std::move(raw_logs);
+    current_test_raw_logs_ = std::move(collected.value().raw);
   }
-  return fit::ok(parsed_logs);
+  return fit::ok(std::move(collected.value().parsed));
 }
 
 bool AuditChecker::ShouldOnlyDrainAudits(const std::string& test_name) const {
@@ -345,18 +550,36 @@ void AuditChecker::OnTestSuiteEnd(const testing::TestSuite& test_suite) {
 }
 
 void AuditChecker::OnTestStart(const testing::TestInfo& test_info) {
+  current_test_sentinel_id_.reset();
   auto test_name = fxl::StringPrintf("%s.%s", test_info.test_suite_name(), test_info.name());
   if (ShouldOnlyDrainAudits(test_name)) {
+    // Unregister before skipped tests so tests that manage `NETLINK_AUDIT` directly can register
+    // their own daemon.
+    ResetAuditDaemon();
+    return;
+  }
+  if (auto reg = EnsureAuditDaemonRegistered(); reg.is_error()) {
+    ADD_FAILURE() << reg.error_value();
+    needs_drain_ = true;
     return;
   }
   if (needs_drain_) {
-    DrainAuditLog();
     needs_drain_ = false;
+    DrainAuditLog();
+    if (!daemon_.has_value()) {
+      return;
+    }
   }
-  SendSentinel(kSentinelStart);
+  uint64_t sentinel_id = next_sentinel_id_++;
+  if (!SendSentinel(MakeSentinel(kSentinelStart, sentinel_id))) {
+    ADD_FAILURE() << "Failed to send start sentinel";
+    return;
+  }
+  current_test_sentinel_id_ = sentinel_id;
 }
 
 void AuditChecker::OnTestEnd(const testing::TestInfo& test_info) {
+  std::optional<uint64_t> sentinel_id = std::exchange(current_test_sentinel_id_, std::nullopt);
   auto test_name = fxl::StringPrintf("%s.%s", test_info.test_suite_name(), test_info.name());
   // If the audit log checking should be skipped, mark the audit logs to be
   // drained before the next audited test starts.
@@ -371,8 +594,11 @@ void AuditChecker::OnTestEnd(const testing::TestInfo& test_info) {
     DrainAuditLog();
     return;
   }
-  SendSentinel(kSentinelEnd);
-  bool result = CheckAuditExpectations(test_name);
+  if (!sentinel_id) {
+    needs_drain_ = true;
+    return;
+  }
+  bool result = CheckAuditExpectations(test_name, *sentinel_id);
   if (!result && generate_json_) {
     // Only update the JSON file if the test fails: upon success, there are no meaningful audit
     // updates.
@@ -380,9 +606,11 @@ void AuditChecker::OnTestEnd(const testing::TestInfo& test_info) {
   }
 }
 
-bool AuditChecker::CheckAuditExpectations(const std::string& test_name) {
-  auto read_result = ReadAuditLogs(test_name);
+bool AuditChecker::CheckAuditExpectations(const std::string& test_name, uint64_t sentinel_id) {
+  auto read_result = ReadAuditLogs(sentinel_id);
   if (read_result.is_error()) {
+    ResetAuditDaemon();
+    needs_drain_ = true;
     ADD_FAILURE() << read_result.error_value();
     return false;
   }

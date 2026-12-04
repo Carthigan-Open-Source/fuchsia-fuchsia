@@ -33,7 +33,7 @@ struct audit_request {
 
 // Helper function to open a Netlink socket for Audit
 fbl::unique_fd OpenNetlinkAuditSocket() {
-  fbl::unique_fd fd(socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT));
+  fbl::unique_fd fd(socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_AUDIT));
   return fd;
 }
 
