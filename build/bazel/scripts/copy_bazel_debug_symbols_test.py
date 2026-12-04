@@ -132,6 +132,8 @@ class CopyBazelDebugSymbolsTest(unittest.TestCase):
         )
         self.assertTrue(copied.is_file())
         self.assertEqual(copied.read_bytes(), elf_path.read_bytes())
+        self.assertTrue(os.path.samefile(copied, elf_path))
+        self.assertEqual(copied.stat().st_nlink, 2)
 
     def test_bep_mode_missing_or_empty_returns_zero(self) -> None:
         missing_bep = self.root / "missing_bep.json"
@@ -310,10 +312,60 @@ class CopyBazelDebugSymbolsTest(unittest.TestCase):
                 / bid.hex()[:2]
                 / f"{bid.hex()[2:]}.debug"
             )
+            src = self.execroot / rel
             self.assertTrue(copied.is_file(), msg=f"Missing {copied}")
-            self.assertEqual(
-                copied.read_bytes(), (self.execroot / rel).read_bytes()
+            self.assertEqual(copied.read_bytes(), src.read_bytes())
+            self.assertTrue(os.path.samefile(copied, src))
+            self.assertEqual(copied.stat().st_nlink, 2)
+
+    def test_relinks_when_source_replaced_with_same_build_id(self) -> None:
+        build_id = bytes.fromhex("aabbccddeeff00112233")
+        elf_rel = "bazel-out/x86_64-opt/bin/src/foo/my_test"
+        elf_path = self.execroot / elf_rel
+        elf_path.parent.mkdir(parents=True, exist_ok=True)
+        elf_bytes = _make_elf_with_build_id(build_id)
+        elf_path.write_bytes(elf_bytes)
+
+        debug_rel = os.path.relpath(elf_path, self.build_dir)
+        (self.build_dir / "bazel_host_tests.debug_symbols.json").write_text(
+            json.dumps(
+                [
+                    {
+                        "cpu": "x64",
+                        "debug": debug_rel,
+                        "label": "//src/foo:my_test",
+                        "os": "linux",
+                    }
+                ]
             )
+        )
+        (self.build_dir / "bazel_device_tests.debug_symbols.json").write_text(
+            "[]\n"
+        )
+
+        self.assertEqual(
+            copy_bazel_debug_symbols.main((str(self.build_dir),)), 0
+        )
+        linked = (
+            self.build_dir
+            / ".build-id"
+            / build_id.hex()[:2]
+            / f"{build_id.hex()[2:]}.debug"
+        )
+        self.assertTrue(os.path.samefile(linked, elf_path))
+        self.assertEqual(linked.stat().st_nlink, 2)
+
+        # Simulate Bazel replacing the output file with a new inode carrying
+        # the same BuildID.
+        elf_path.unlink()
+        elf_path.write_bytes(elf_bytes)
+        self.assertEqual(linked.stat().st_nlink, 1)
+
+        self.assertEqual(
+            copy_bazel_debug_symbols.main((str(self.build_dir),)), 0
+        )
+        self.assertTrue(os.path.samefile(linked, elf_path))
+        self.assertEqual(linked.stat().st_nlink, 2)
 
 
 if __name__ == "__main__":

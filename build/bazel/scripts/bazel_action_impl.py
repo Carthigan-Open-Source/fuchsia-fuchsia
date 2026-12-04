@@ -2447,7 +2447,7 @@ def merge_debug_symbol_manifests(
 def copy_debug_symbols_to_build_dir(
     build_dir: Path, debug_symbols_manifest: list[DebugSymbolEntryType]
 ) -> None:
-    """Copy debug symbols from the Bazel execroot to {NINJA_BUILD_DIR}/.build-id
+    """Hardlink debug symbols from the Bazel execroot to {NINJA_BUILD_DIR}/.build-id
 
     Useful when performing local debugging and symbolization. This does not affect
     infra builds which use artifactory instead to upload the symbols to cloud
@@ -2467,15 +2467,6 @@ def copy_debug_symbols_to_build_dir(
         ),
     )
     exporter.parse_debug_symbols(debug_symbols_manifest)
-    debug_copies = exporter.get_debug_symbols_to_build_id_copies(
+    exporter.copy_debug_symbols_to_build_id(
         os.path.join(build_dir, ".build-id")
-    )
-
-    def copy_build_id_file(src_path: str, dst_path: str) -> None:
-        os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-        shutil.copyfile(src_path, dst_path)
-
-    thread_pool_helpers.starmap_threaded(
-        copy_build_id_file,
-        debug_copies,
     )

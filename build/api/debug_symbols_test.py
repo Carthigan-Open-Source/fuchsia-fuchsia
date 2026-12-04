@@ -13,6 +13,7 @@ import typing as T
 import unittest
 from pathlib import Path
 
+from build.api import debug_symbols
 from build.api.debug_symbols import (
     CommandPool,
     DebugSymbolExporter,
@@ -1447,13 +1448,236 @@ with open(args.out_file, "wt") as f:
             f"Invalid output directory name (.../.build-id expected): {output_dir}",
         )
 
+        mtimes_before = {
+            symbol_filename: (self._root / symbol_filename).stat().st_mtime_ns
+            for symbol_filename in self._debug_symbol_files.values()
+        }
+
         build_id_dir = output_dir / ".build-id"
         exporter.copy_debug_symbols_to_build_id(build_id_dir)
 
         self.assertTrue(build_id_dir.is_dir())
         for build_id, symbol_filename in self._debug_symbol_files.items():
+            src_file = self._root / symbol_filename
             debug_file = build_id_dir / build_id[0:2] / f"{build_id[2:]}.debug"
             self.assertTrue(debug_file.is_file())
+            self.assertTrue(os.path.samefile(debug_file, src_file))
+            self.assertEqual(debug_file.stat().st_nlink, 2)
+            self.assertEqual(
+                src_file.stat().st_mtime_ns, mtimes_before[symbol_filename]
+            )
+
+        # Running a second time replaces hardlinks idempotently and leaves no
+        # temporary files behind.
+        exporter.copy_debug_symbols_to_build_id(build_id_dir)
+        for build_id, symbol_filename in self._debug_symbol_files.items():
+            src_file = self._root / symbol_filename
+            debug_file = build_id_dir / build_id[0:2] / f"{build_id[2:]}.debug"
+            self.assertTrue(os.path.samefile(debug_file, src_file))
+            self.assertEqual(debug_file.stat().st_nlink, 2)
+        self.assertEqual(
+            len(tuple((build_id_dir / "42").iterdir())),
+            len(self._debug_symbol_files),
+        )
+
+    def test_copy_debug_symbols_to_build_id_replaces_existing_file(
+        self,
+    ) -> None:
+        exporter = DebugSymbolExporter(
+            build_dir=self._root,
+            dump_syms_tool=None,
+            log=self._log,
+            log_error=self._log_error,
+        )
+        exporter.parse_debug_symbols(self._manifest_entries[:2])
+
+        build_id_dir = self._root / "out" / ".build-id"
+        exporter.copy_debug_symbols_to_build_id(build_id_dir)
+
+        # Replace the first source file with a new inode carrying the same
+        # build-id so the existing .build-id entry drops to nlink == 1.
+        src_0 = self._root / "debug_1.so"
+        old_bytes = src_0.read_bytes()
+        src_0.unlink()
+        src_0.write_bytes(old_bytes)
+
+        dst_0 = build_id_dir / "42" / "0000000000.debug"
+        self.assertEqual(dst_0.stat().st_nlink, 1)
+        self.assertFalse(os.path.samefile(dst_0, src_0))
+
+        exporter.copy_debug_symbols_to_build_id(build_id_dir)
+        self.assertTrue(os.path.samefile(dst_0, src_0))
+        self.assertEqual(dst_0.stat().st_nlink, 2)
+        self.assertSequenceEqual(
+            sorted(p.name for p in dst_0.parent.iterdir()),
+            ("0000000000.debug", "0000000001.debug"),
+        )
+
+    def test_copy_debug_symbols_to_build_id_dereferences_symlink_source(
+        self,
+    ) -> None:
+        target_file = self._root / "debug_1.so"
+        link_file = self._root / "symlink_debug_1.so"
+        link_file.symlink_to(target_file)
+
+        entry = self._manifest_entries[0] | {"debug": link_file.name}
+        exporter = DebugSymbolExporter(build_dir=self._root)
+        exporter.parse_debug_symbols([entry])
+
+        build_id_dir = self._root / "out" / ".build-id"
+        exporter.copy_debug_symbols_to_build_id(build_id_dir)
+
+        dst_file = build_id_dir / "42" / "0000000000.debug"
+        self.assertFalse(dst_file.is_symlink())
+        self.assertTrue(os.path.samefile(dst_file, target_file))
+        self.assertEqual(dst_file.stat().st_nlink, 2)
+
+    def test_hardlink_same_inode_leaves_no_tmp_file(self) -> None:
+        src_file = self._root / "debug_1.so"
+        dst_file = self._root / "out" / ".build-id" / "42" / "0000000000.debug"
+
+        debug_symbols._hardlink_file_atomic(src_file, dst_file)
+        # Linking again when dst_file already shares src_file's inode exercises
+        # POSIX rename(2)'s same-inode no-op path.
+        debug_symbols._hardlink_file_atomic(src_file, dst_file)
+
+        self.assertTrue(os.path.samefile(dst_file, src_file))
+        self.assertEqual(dst_file.stat().st_nlink, 2)
+        self.assertSequenceEqual(
+            tuple(p.name for p in dst_file.parent.iterdir()),
+            ("0000000000.debug",),
+        )
+
+    def test_get_debug_symbols_to_build_id_copies_skips_outside_and_dest_dirs(
+        self,
+    ) -> None:
+        build_dir = self._root / "out" / "default"
+        build_dir.mkdir(parents=True)
+        build_id_dir = build_dir / ".build-id"
+
+        # 1. Direct prebuilt file outside build_dir.
+        prebuilt_debug = (
+            self._root / "prebuilt" / ".build-id" / "aa" / "bbccdd.debug"
+        )
+        prebuilt_debug.parent.mkdir(parents=True)
+        prebuilt_debug.write_bytes(
+            generate_elf_with_build_id(bytes.fromhex("aabbccdd"))
+        )
+
+        # 2. CIPD-style symlink under //prebuilt/.build-id whose resolved path
+        # lives under .jiri_root/packages/.cipd/ (no ".build-id" component).
+        cipd_pkg_debug = (
+            self._root
+            / ".jiri_root"
+            / "packages"
+            / ".cipd"
+            / "pkgs"
+            / "419"
+            / "hash"
+            / "40"
+            / "5b4dbf7b.debug"
+        )
+        cipd_pkg_debug.parent.mkdir(parents=True)
+        cipd_pkg_debug.write_bytes(
+            generate_elf_with_build_id(bytes.fromhex("405b4dbf7b"))
+        )
+        cipd_prebuilt_link = (
+            self._root / "prebuilt" / ".build-id" / "40" / "5b4dbf7b.debug"
+        )
+        cipd_prebuilt_link.parent.mkdir(parents=True)
+        cipd_prebuilt_link.symlink_to(cipd_pkg_debug)
+
+        # 3. Symlink inside build_dir pointing to a prebuilt outside build_dir.
+        prebuilt_symlink_target = (
+            self._root
+            / "prebuilt"
+            / "third_party"
+            / "clang"
+            / "lib"
+            / "debug"
+            / ".build-id"
+            / "cc"
+            / "ddeeff.debug"
+        )
+        prebuilt_symlink_target.parent.mkdir(parents=True)
+        prebuilt_symlink_target.write_bytes(
+            generate_elf_with_build_id(bytes.fromhex("ccddeeff"))
+        )
+        symlink_to_prebuilt = build_dir / "obj" / "linked_prebuilt.debug"
+        symlink_to_prebuilt.parent.mkdir(parents=True)
+        symlink_to_prebuilt.symlink_to(prebuilt_symlink_target)
+
+        # 4. File already inside the destination .build-id directory.
+        dest_existing_debug = build_id_dir / "ee" / "ff0011.debug"
+        dest_existing_debug.parent.mkdir(parents=True)
+        dest_existing_debug.write_bytes(
+            generate_elf_with_build_id(bytes.fromhex("eeff0011"))
+        )
+
+        # 5. Built output inside build_dir (should be included).
+        local_debug = build_dir / "obj" / "foo.unstripped"
+        local_debug.write_bytes(
+            generate_elf_with_build_id(bytes.fromhex("11223344"))
+        )
+
+        # 6. Symlink inside build_dir pointing to another file inside build_dir
+        # (e.g. a Bazel .build-id symlink to a built binary; should be included).
+        local_symlink_target = build_dir / "obj" / "bar.unstripped"
+        local_symlink_target.write_bytes(
+            generate_elf_with_build_id(bytes.fromhex("55667788"))
+        )
+        local_build_id_symlink = (
+            build_dir / "gen" / ".build-id" / "55" / "667788.debug"
+        )
+        local_build_id_symlink.parent.mkdir(parents=True)
+        local_build_id_symlink.symlink_to(local_symlink_target)
+
+        exporter = DebugSymbolExporter(build_dir=build_dir)
+        exporter.parse_debug_symbols(
+            [
+                {
+                    "debug": "../../prebuilt/.build-id/aa/bbccdd.debug",
+                    "elf_build_id": "aabbccdd",
+                    "os": "fuchsia",
+                },
+                {
+                    "debug": "../../prebuilt/.build-id/40/5b4dbf7b.debug",
+                    "elf_build_id": "405b4dbf7b",
+                    "os": "fuchsia",
+                },
+                {
+                    "debug": "obj/linked_prebuilt.debug",
+                    "elf_build_id": "ccddeeff",
+                    "os": "fuchsia",
+                },
+                {
+                    "debug": ".build-id/ee/ff0011.debug",
+                    "elf_build_id": "eeff0011",
+                    "os": "fuchsia",
+                },
+                {
+                    "debug": "obj/foo.unstripped",
+                    "elf_build_id": "11223344",
+                    "os": "fuchsia",
+                },
+                {
+                    "debug": "gen/.build-id/55/667788.debug",
+                    "elf_build_id": "55667788",
+                    "os": "fuchsia",
+                },
+            ]
+        )
+
+        self.assertSequenceEqual(
+            exporter.get_debug_symbols_to_build_id_copies(build_id_dir),
+            (
+                (str(local_debug), str(build_id_dir / "11" / "223344.debug")),
+                (
+                    str(local_build_id_symlink),
+                    str(build_id_dir / "55" / "667788.debug"),
+                ),
+            ),
+        )
 
     def test_verify_elf_sizes_clean_pass_and_exemptions(self) -> None:
         fuchsia_dir = self._root / "fuchsia"

@@ -4,8 +4,10 @@
 
 """Process the debug_symbols.json build API module in various ways."""
 
+import concurrent.futures
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import time
@@ -21,6 +23,31 @@ _DEBUG_BINARY_DENYLIST = {
     "static-pie-noop-test",
     "static-pie-custom-startup-test",
 }
+
+
+def _hardlink_file_atomic(src_path: Path | str, dst_path: Path | str) -> None:
+    """Atomically hardlink src_path to dst_path.
+
+    Matches the atomic link-then-rename behavior of `atomicLink()` in
+    //tools/debug/buildidtool/cmd/main.go (placing the temporary link in
+    dst_path's directory so bazel-out/ is never modified). Dereferences
+    symlinks on src_path so hardlinks always point to the underlying file
+    without modifying its mtime.
+    """
+    dst = Path(dst_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    real_src = os.path.realpath(src_path)
+    tmp_path = dst.with_name(
+        f".{dst.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    )
+    try:
+        os.link(real_src, tmp_path)
+        os.replace(tmp_path, dst)
+    finally:
+        # Per POSIX rename(2), if tmp_path and dst already refer to the same
+        # inode, os.replace() is a no-op and leaves tmp_path behind. Also
+        # cleans up tmp_path if an exception occurred before os.replace().
+        tmp_path.unlink(missing_ok=True)
 
 
 def _find_build_id_in_notes(data: bytes, align: int = 4) -> str:
@@ -785,7 +812,9 @@ class DebugSymbolExporter(object):
         """Get the list of files to copy to an external .build-id/ directory.
 
         Collects the list of (src, dst) path pairs to copy debug binaries to their
-        location in an output .build-id directory. Useful if the caller wants to
+        location in an output .build-id directory. Sources whose resolved path
+        lies outside the build directory (such as CIPD prebuilts) or already
+        inside build_id_dir are skipped. Useful if the caller wants to
         perform the copy using parallel threads / tasks.
 
         Consider using copy_debug_symbols_to_build_id() instead to do the copy.
@@ -807,48 +836,58 @@ class DebugSymbolExporter(object):
         build_id_root = build_id_dir.parent
 
         result: list[tuple[str, str]] = []
+        build_dir_real = Path(os.path.realpath(self._build_dir))
+        build_id_dir_real = Path(os.path.realpath(build_id_dir))
         for dst_path, target_path in self._symlink_map.items():
             if not dst_path.name.endswith(".debug"):
                 continue  # Ignore breakpad, GSYM or stripped files.
-            output_path = build_id_root / dst_path
-            if output_path.exists():
-                # The {BUILD_DIR}/.build-id/ directory accumulates files over time,
-                # unless the next `fx clean`.
-                #
-                # It is assumed that BuildID values are unique and content-dependent.
-                # Thus if a file already exists in the destination directory, assume
-                # this is a duplicate and ignore it.
+            real_target = Path(os.path.realpath(target_path))
+            if not real_target.is_relative_to(build_dir_real):
+                # Skip sources outside the build directory (such as CIPD
+                # prebuilts under //prebuilt/.build-id whose symlinks resolve
+                # into .jiri_root/packages/.cipd/ on a separate mount in infra,
+                # and prebuilt toolchain .build-id directories already
+                # registered in .symbol-index.json).
                 continue
-
+            if real_target.is_relative_to(build_id_dir_real):
+                # Skip sources already inside the destination .build-id dir.
+                continue
+            output_path = build_id_root / dst_path
             result.append((str(target_path), str(output_path)))
 
         return result
 
     def copy_debug_symbols_to_build_id(self, build_id_dir: Path | str) -> None:
-        """Copy debug symbols to an external .build-id/ directory.
+        """Hardlink debug symbols into an external .build-id/ directory.
 
         Unlike export_debug_symbols(), this does not create a new output directory,
-        and copies the file instead of creating symlinks.
+        and atomically hardlinks files instead of creating symlinks. Existing
+        entries are always replaced so .build-id always points to the current
+        source inode.
 
         This also doesn't create build-ids.txt, build-ids.json or breakpad files.
-        This should be used only to copy debug symbols to the Ninja build directory,
+        This should be used only to populate the Ninja build directory's .build-id/,
         for local debugging / symbolification.
 
         Args:
            build_id_dir: Path to the output .build-id directory. Its name must be ".build-id".
         """
         copies = self.get_debug_symbols_to_build_id_copies(build_id_dir)
-        log = self._log
+        if not copies:
+            return
 
-        for src, dst in copies:
-            src_path = Path(src)
-            dst_path = Path(dst)
+        if self._log:
+            for src, dst in copies:
+                self._log(f"Linking {dst} FROM {src}")
 
-            if log:
-                log(f"Copying {dst_path} FROM {src_path}")
-
-            dst_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_path, dst_path)
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            # Consume the iterator so any worker exception propagates.
+            for _ in pool.map(
+                _hardlink_file_atomic,
+                (src for src, _ in copies),
+                (dst for _, dst in copies),
+            ):
+                pass
 
     def verify_elf_sizes_debug_symbols(
         self,
