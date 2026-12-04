@@ -10,6 +10,8 @@
 #include <fidl/fuchsia.ui.views/cpp/fidl.h>
 #include <lib/fit/function.h>
 #include <lib/fit/thread_checker.h>
+#include <lib/syslog/cpp/log_level.h>
+#include <lib/syslog/cpp/log_settings.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/ui/scenic/cpp/view_creation_tokens.h>
 #include <lib/ui/scenic/cpp/view_identity.h>
@@ -22,6 +24,7 @@
 #include "src/ui/scenic/lib/scheduling/frame_scheduler.h"
 #include "src/ui/scenic/lib/scheduling/id.h"
 #include "src/ui/scenic/lib/utils/check_is_on_thread.h"
+#include "src/ui/scenic/lib/utils/logging.h"
 
 using ::testing::_;
 using ::testing::AtLeast;
@@ -1085,6 +1088,53 @@ TEST_F(FlatlandManagerTest, ViewBoundProtocolsV2AreRegistered) {
     return view_focuser_registered_ && view_ref_focused_registered_ &&
            touch_source_v2_registered_ && mouse_source_v2_registered_;
   });
+}
+
+TEST_F(FlatlandManagerTest, OnFramePresentedWithVerboseLogging) {
+#ifdef NDEBUG
+  GTEST_SKIP() << "Flatland verbose logging is compiled out in release builds.";
+#else
+  const auto prev_severity = fuchsia_logging::GetMinLogSeverity();
+  fuchsia_logging::LogSettingsBuilder()
+      .WithMinLogSeverity(fuchsia_logging::LogSeverity::Trace)
+      .DisableInterestListener()
+      .BuildAndInitialize();
+  struct RestoreSeverity {
+    fuchsia_logging::RawLogSeverity severity;
+    ~RestoreSeverity() {
+      fuchsia_logging::LogSettingsBuilder()
+          .WithMinLogSeverity(severity)
+          .DisableInterestListener()
+          .BuildAndInitialize();
+    }
+  } restore{prev_severity};
+
+  ASSERT_TRUE(utils::IsFlatlandVerboseLoggingEnabled());
+
+  FlatlandClient flatland = CreateFlatland();
+  const scheduling::SessionId id = uber_struct_system_->GetLatestInstanceId();
+
+  std::optional<fuchsia_scenic_scheduling::FramePresentedInfo> info;
+  flatland.events().on_frame_presented =
+      [&info](fuchsia_scenic_scheduling::FramePresentedInfo presented_info) {
+        info = std::move(presented_info);
+      };
+
+  PRESENT(flatland, id, true);
+  const auto present_id = PopPendingPresent(id);
+  const zx::time latch_time = zx::time(123);
+  const scheduling::PresentTimestamps timestamps{
+      .presented_time = zx::time(111),
+      .vsync_interval = zx::duration(11),
+  };
+
+  manager_->OnFramePresented({{id, {{present_id, latch_time}}}}, timestamps);
+  RunLoopUntil([&info] { return info.has_value(); });
+  ASSERT_TRUE(info.has_value());
+  ASSERT_EQ(info->presentation_infos().size(), 1ul);
+  ASSERT_TRUE(info->presentation_infos()[0].latched_time().has_value());
+  EXPECT_EQ(zx::time(info->presentation_infos()[0].latched_time().value()), latch_time);
+#endif
 }
 
 #undef PRESENT

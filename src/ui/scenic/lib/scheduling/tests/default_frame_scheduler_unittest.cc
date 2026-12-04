@@ -6,6 +6,9 @@
 
 #include <lib/async/cpp/time.h>
 #include <lib/async/default.h>
+#include <lib/syslog/cpp/log_level.h>
+#include <lib/syslog/cpp/log_settings.h>
+#include <lib/syslog/cpp/macros.h>
 
 #include <map>
 #include <unordered_map>
@@ -16,6 +19,7 @@
 #include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 #include "src/ui/scenic/lib/scheduling/constant_frame_predictor.h"
 #include "src/ui/scenic/lib/scheduling/windowed_frame_predictor.h"
+#include "src/ui/scenic/lib/utils/logging.h"
 
 namespace scheduling::test {
 namespace {
@@ -1866,6 +1870,44 @@ TEST_F(FrameSchedulerTest, VrrFastTeGrid_AsapWhileInFlightReArmsWhenDroppedOrEar
                                            {kSessionId, 2}, /*squashable=*/true,
                                            /*schedule_asap=*/true);
   EXPECT_EQ(fast_scheduler->next_wakeup(), zx::time(0) + zx::msec(30) + zx::usec(1200));
+}
+
+TEST_F(FrameSchedulerTest, CollectUpdatesForThisFrameWithVerboseLogging) {
+#ifdef NDEBUG
+  GTEST_SKIP() << "Flatland verbose logging is compiled out in release builds.";
+#else
+  const auto prev_severity = fuchsia_logging::GetMinLogSeverity();
+  fuchsia_logging::LogSettingsBuilder()
+      .WithMinLogSeverity(fuchsia_logging::LogSeverity::Trace)
+      .DisableInterestListener()
+      .BuildAndInitialize();
+  struct RestoreSeverity {
+    fuchsia_logging::RawLogSeverity severity;
+    ~RestoreSeverity() {
+      fuchsia_logging::LogSettingsBuilder()
+          .WithMinLogSeverity(severity)
+          .DisableInterestListener()
+          .BuildAndInitialize();
+    }
+  } restore{prev_severity};
+
+  ASSERT_TRUE(utils::IsFlatlandVerboseLoggingEnabled());
+
+  // Empty updates branch via ForceRenderFrame().
+  scheduler_.ForceRenderFrame();
+  test_loop().RunFor(zx::sec(1));
+  ASSERT_TRUE(frame_presented_callback_.has_value());
+  EXPECT_TRUE(last_sessions_to_update_.empty());
+  FireFramePresentedCallback();
+
+  // Non-empty updates branch via ScheduleUpdate().
+  constexpr SessionId kSessionId = 1;
+  ScheduleUpdate(kSessionId, Now());
+  test_loop().RunFor(zx::sec(1));
+  ASSERT_TRUE(frame_presented_callback_.has_value());
+  EXPECT_EQ(last_sessions_to_update_.size(), 1u);
+  FireFramePresentedCallback();
+#endif
 }
 
 }  // namespace

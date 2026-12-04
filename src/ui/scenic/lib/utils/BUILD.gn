@@ -4,14 +4,6 @@
 
 import("//build/components.gni")
 import("//build/test.gni")
-import("//src/ui/scenic/lib/utils/build_args.gni")
-
-config("logging_config") {
-  defines = []
-  if (flatland_verbose_logging) {
-    defines += [ "USE_FLATLAND_VERBOSE_LOGGING" ]
-  }
-}
 
 config("pmr_stack_arena_config") {
   cflags_cc = [ "-fdeclspec" ]
@@ -47,7 +39,7 @@ source_set("utils") {
 
   defines = []
 
-  if (scenic_enable_vulkan_validation) {
+  if (is_debug) {
     defines += [ "SCENIC_ENABLE_VULKAN_VALIDATION" ]
   }
 
@@ -83,10 +75,7 @@ source_set("utils") {
     "//zircon/system/ulib/zx",
   ]
 
-  public_configs = [
-    ":logging_config",
-    ":pmr_stack_arena_config",
-  ]
+  public_configs = [ ":pmr_stack_arena_config" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

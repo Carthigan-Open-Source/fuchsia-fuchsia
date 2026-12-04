@@ -255,8 +255,13 @@ std::ostream& operator<<(std::ostream& out, const UberStruct& us) {
 
     out << "\n";
 
-    FX_DCHECK(!children_remaining.empty() && children_remaining.top() > 0);
-    --children_remaining.top();
+    // Verbose logging can print unvalidated or edge-case test topologies whose `child_count`
+    // undercounts trailing entries (e.g. `GlobalTopologyDataTest.LastChildEdgeCase_NoLink`),
+    // leaving `children_remaining` empty before all entries have been printed.
+    if (!children_remaining.empty()) {
+      FX_DCHECK(children_remaining.top() > 0);
+      --children_remaining.top();
+    }
 
     if (topology[index].child_count > 0) {
       children_remaining.push(topology[index].child_count);

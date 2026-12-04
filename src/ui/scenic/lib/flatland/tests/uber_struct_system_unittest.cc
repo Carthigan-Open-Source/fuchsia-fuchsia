@@ -660,13 +660,12 @@ TEST(UberStructSystemTest, UberStructLayerFieldsRoundTrip) {
 
   const LayerHandle layer_image(kSessionId, 1);
   const UberStructLayer us_layer_image{
-      .content =
-          UberStructLayer::ImageModeProperties{
-              .sample_rect = {{.x = 1.f, .y = 2.f, .width = 3.f, .height = 4.f}},
-              .transform = types::RotateFlip::kRotateCcw90(),
-              .image_id = allocation::GlobalImageId(123),
-              .image_width = 100,
-              .image_height = 200},
+      .content = UberStructLayer::ImageModeProperties{
+          .sample_rect = {{.x = 1.f, .y = 2.f, .width = 3.f, .height = 4.f}},
+          .transform = types::RotateFlip::kRotateCcw90(),
+          .image_id = allocation::GlobalImageId(123),
+          .image_width = 100,
+          .image_height = 200},
       .common = {.display_rect = {{.x = 5, .y = 6, .width = 7, .height = 8}},
                  .opacity = 0.5f,
                  .blend_mode = types::BlendMode::kPremultipliedAlpha()}};
@@ -706,6 +705,23 @@ TEST(UberStructSystemTest, MonostateLayerPrints) {
   std::ostringstream str;
   str << layer;
   EXPECT_THAT(str.str(), ::testing::HasSubstr("invisible"));
+}
+
+TEST(UberStructSystemTest, UberStructPrintsUndercountedChildCount) {
+  UberStruct us;
+  // Root declares 2 children, but 4 subsequent entries follow (matching edge-case tests in
+  // global_topology_data_unittest.cc plus a trailing entry to verify recovery after the stack
+  // empties). Printing must not abort or access an empty stack.
+  us.local_topology = {
+      {.handle = {1, 0}, .child_count = 2}, {.handle = {1, 1}, .child_count = 0},
+      {.handle = {0, 2}, .child_count = 0}, {.handle = {1, 2}, .child_count = 0},
+      {.handle = {1, 3}, .child_count = 0},
+  };
+  std::ostringstream str;
+  str << us;
+  EXPECT_THAT(str.str(), ::testing::HasSubstr("(1:0)"));
+  EXPECT_THAT(str.str(), ::testing::HasSubstr("(1:2)"));
+  EXPECT_THAT(str.str(), ::testing::HasSubstr("(1:3)"));
 }
 
 }  // namespace test

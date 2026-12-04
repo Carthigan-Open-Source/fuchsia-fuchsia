@@ -3514,14 +3514,14 @@ void Flatland::OnFramePresented(const std::map<scheduling::PresentId, zx::time>&
                                 scheduling::PresentTimestamps present_times) {
   TRACE_DURATION("gfx", "Flatland::OnFramePresented");
 
-#if USE_FLATLAND_VERBOSE_LOGGING
-  std::ostringstream oss;
-  oss << "Flatland::OnFramePresented() session_id=" << session_id_;
-  for (const auto& [present_id, time] : latched_times) {
-    oss << "\n         present_id=" << present_id << "  time=" << time.get();
+  if (utils::IsFlatlandVerboseLoggingEnabled()) {
+    std::ostringstream oss;
+    oss << "Flatland::OnFramePresented() session_id=" << session_id_;
+    for (const auto& [present_id, time] : latched_times) {
+      oss << "\n         present_id=" << present_id << "  time=" << time.get();
+    }
+    FLATLAND_VERBOSE_LOG << oss.str();
   }
-  FLATLAND_VERBOSE_LOG << oss.str();
-#endif
 
   if (TRACE_CATEGORY_ENABLED("gfx")) {
     for (const auto& [present_id, latched_timestamp] : latched_times) {

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <sstream>
 #include <utility>
 
 #include "src/ui/scenic/lib/flatland/flatland_types.h"
@@ -452,8 +453,8 @@ void GlobalTopologyData::ComputeGlobalTopologyData(GlobalTopologyData& output,
   // There should never be an UberStruct for the |link_instance_id|.
   FX_DCHECK(!uber_structs.contains(link_instance_id));
 
-#ifdef USE_FLATLAND_VERBOSE_LOGGING
-  {
+  const bool verbose_logging = utils::IsFlatlandVerboseLoggingEnabled();
+  if (verbose_logging) {
     std::ostringstream str;
     str << "ComputeGlobalTopologyData(): Dumping UberStructs:\n";
     for (auto& kv : uber_structs) {
@@ -461,7 +462,6 @@ void GlobalTopologyData::ComputeGlobalTopologyData(GlobalTopologyData& output,
     }
     FLATLAND_VERBOSE_LOG << str.str();
   }
-#endif
 
   // This is a stack of vector "iterators". We store the raw index, instead of an iterator, so that
   // we can do index comparisons.
@@ -487,8 +487,8 @@ void GlobalTopologyData::ComputeGlobalTopologyData(GlobalTopologyData& output,
   // Resolving a link pushes its target session's subtree local topology vector onto
   // `vector_stack` to continue DFS traversal. Both outcomes skip the rest of the
   // outer loop body, modifying the traversal stack and iterator state directly.
-  auto resolve_or_skip_link = [&links, &uber_structs, &parent_counts,
-                               &vector_stack](const TransformHandle& link_handle) {
+  auto resolve_or_skip_link = [&links, &uber_structs, &parent_counts, &vector_stack,
+                               verbose_logging](const TransformHandle& link_handle) {
     // NOTE: there are a number of cases below where the link is skipped:
     //   - the link doesn't exist
     //   - the link exists, but there is no corresponding UberStruct
@@ -502,8 +502,10 @@ void GlobalTopologyData::ComputeGlobalTopologyData(GlobalTopologyData& output,
     // Skip the link if it doesn't exist.
     const auto link_kv = links.find(link_handle);
     if (link_kv == links.end()) {
-      FLATLAND_VERBOSE_LOG << "GlobalTopologyData link doesn't exist for handle=" << link_handle
-                           << ", skipping ";
+      if (verbose_logging) {
+        FLATLAND_VERBOSE_LOG << "GlobalTopologyData link doesn't exist for handle=" << link_handle
+                             << ", skipping ";
+      }
 
       // No next sibling; must manually pop the parent (see comment above).
       if (parent_counts.back().children_left == 0) {
@@ -516,8 +518,10 @@ void GlobalTopologyData::ComputeGlobalTopologyData(GlobalTopologyData& output,
     // Skip the link if its target UberStruct doesn't exist.
     const auto uber_struct_kv = uber_structs.find(link_transform.GetInstanceId());
     if (uber_struct_kv == uber_structs.end()) {
-      FLATLAND_VERBOSE_LOG << "GlobalTopologyData link doesn't exist for instance_id="
-                           << link_transform.GetInstanceId() << ", skipping";
+      if (verbose_logging) {
+        FLATLAND_VERBOSE_LOG << "GlobalTopologyData link doesn't exist for instance_id="
+                             << link_transform.GetInstanceId() << ", skipping";
+      }
 
       // No next sibling; must manually pop the parent (see comment above).
       if (parent_counts.back().children_left == 0) {
@@ -531,9 +535,11 @@ void GlobalTopologyData::ComputeGlobalTopologyData(GlobalTopologyData& output,
     const auto& new_vector = uber_struct_kv->second->local_topology;
     FX_DCHECK(!new_vector.empty()) << "Valid UberStructs cannot have empty local_topology";
     if (new_vector[0].handle != link_transform) {
-      FLATLAND_VERBOSE_LOG << "GlobalTopologyData link mismatch with "
-                              "existing UberStruct ("
-                           << new_vector[0].handle << " vs. " << link_transform << "), skipping";
+      if (verbose_logging) {
+        FLATLAND_VERBOSE_LOG << "GlobalTopologyData link mismatch with "
+                                "existing UberStruct ("
+                             << new_vector[0].handle << " vs. " << link_transform << "), skipping";
+      }
 
       // No next sibling; must manually pop the parent (see comment above).
       if (parent_counts.back().children_left == 0) {
@@ -569,23 +575,29 @@ void GlobalTopologyData::ComputeGlobalTopologyData(GlobalTopologyData& output,
 
     const TransformGraph::TopologyEntry& current_entry = vector[iterator_index];
 
-    FLATLAND_VERBOSE_LOG << "GlobalTopologyData processing current_entry=" << current_entry.handle
-                         << "  child-count=" << current_entry.child_count;
+    if (verbose_logging) {
+      FLATLAND_VERBOSE_LOG << "GlobalTopologyData processing current_entry=" << current_entry.handle
+                           << "  child-count=" << current_entry.child_count;
+    }
     ++iterator_index;
 
     // Mark that a child has been processed for the latest parent.
     if (!parent_counts.empty()) {
-      FLATLAND_VERBOSE_LOG << "      GlobalTopologyData       parent_counts size="
-                           << parent_counts.size()
-                           << "  parent=" << topology_vector[parent_counts.back().parent_index]
-                           << "  remaining-children=" << parent_counts.back().children_left;
+      if (verbose_logging) {
+        FLATLAND_VERBOSE_LOG << "      GlobalTopologyData       parent_counts size="
+                             << parent_counts.size()
+                             << "  parent=" << topology_vector[parent_counts.back().parent_index]
+                             << "  remaining-children=" << parent_counts.back().children_left;
+      }
 
       FX_DCHECK(parent_counts.back().children_left > 0);
       --parent_counts.back().children_left;
     } else {
       // Only expect to see this at the root of the topology, I think.  Is this worth putting a
       // permanent check in?
-      FLATLAND_VERBOSE_LOG << "GlobalTopologyData       no parent";
+      if (verbose_logging) {
+        FLATLAND_VERBOSE_LOG << "GlobalTopologyData       no parent";
+      }
     }
 
     // If we are processing a link transform, resolve or skip it and move to the next entry.

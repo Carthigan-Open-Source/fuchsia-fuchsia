@@ -10,6 +10,7 @@
 #include <lib/trace/event.h>
 
 #include <algorithm>
+#include <sstream>
 #include <tuple>
 
 #include "src/ui/scenic/lib/utils/logging.h"
@@ -681,21 +682,21 @@ DefaultFrameScheduler::CollectedUpdates DefaultFrameScheduler::CollectUpdatesFor
     }
   }
 
-#if defined(USE_FLATLAND_VERBOSE_LOGGING)
-  if (result.updates.empty()) {
-    FLATLAND_VERBOSE_LOG << "FrameScheduler::CollectUpdatesForThisFrame() frame_number="
-                         << frame_number_ << "  no updates for target_presentation_time="
-                         << target_presentation_time.get();
-  } else {
-    std::ostringstream oss;
-    for (const auto& [session_id, present_id] : result.updates) {
-      oss << "\n                    session_id=" << session_id << " present_id=" << present_id;
+  if (utils::IsFlatlandVerboseLoggingEnabled()) {
+    if (result.updates.empty()) {
+      FLATLAND_VERBOSE_LOG << "FrameScheduler::CollectUpdatesForThisFrame() frame_number="
+                           << frame_number_ << "  no updates for target_presentation_time="
+                           << target_presentation_time.get();
+    } else {
+      std::ostringstream oss;
+      for (const auto& [session_id, present_id] : result.updates) {
+        oss << "\n                    session_id=" << session_id << " present_id=" << present_id;
+      }
+      FLATLAND_VERBOSE_LOG << "FrameScheduler::CollectUpdatesForThisFrame() frame_number="
+                           << frame_number_ << "  updates for target_presentation_time="
+                           << target_presentation_time.get() << oss.str();
     }
-    FLATLAND_VERBOSE_LOG << "FrameScheduler::CollectUpdatesForThisFrame() frame_number="
-                         << frame_number_ << "  updates for target_presentation_time="
-                         << target_presentation_time.get() << oss.str();
   }
-#endif
 
   return result;
 }

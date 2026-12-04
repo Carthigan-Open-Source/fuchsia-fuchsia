@@ -21,6 +21,9 @@
 #include <lib/inspect/cpp/inspect.h>
 #include <lib/inspect/cpp/reader.h>
 #include <lib/sync/cpp/completion.h>
+#include <lib/syslog/cpp/log_level.h>
+#include <lib/syslog/cpp/log_settings.h>
+#include <lib/syslog/cpp/macros.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/time.h>
 
@@ -55,6 +58,7 @@
 #include "src/ui/scenic/lib/utils/check_is_on_thread.h"
 #include "src/ui/scenic/lib/utils/dispatcher_holder.h"
 #include "src/ui/scenic/lib/utils/helpers.h"
+#include "src/ui/scenic/lib/utils/logging.h"
 #include "src/ui/scenic/lib/utils/pmr_stack_arena.h"
 #include "src/ui/scenic/tests/utils/promise.h"
 
@@ -4486,6 +4490,94 @@ TEST_F(DisplayCompositorTest,
         .WillOnce(Return());
   }
   EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+}
+
+TEST_F(DisplayCompositorTest, RenderScheduledFrameWithVerboseLogging) {
+#ifdef NDEBUG
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+  GTEST_SKIP() << "Flatland verbose logging is compiled out in release builds.";
+#else
+  const auto prev_severity = fuchsia_logging::GetMinLogSeverity();
+  fuchsia_logging::LogSettingsBuilder()
+      .WithMinLogSeverity(fuchsia_logging::LogSeverity::Trace)
+      .DisableInterestListener()
+      .BuildAndInitialize();
+  struct RestoreSeverity {
+    fuchsia_logging::RawLogSeverity severity;
+    ~RestoreSeverity() {
+      fuchsia_logging::LogSettingsBuilder()
+          .WithMinLogSeverity(severity)
+          .DisableInterestListener()
+          .BuildAndInitialize();
+    }
+  } restore{prev_severity};
+
+  ASSERT_TRUE(utils::IsFlatlandVerboseLoggingEnabled());
+
+  auto flatland_presenter =
+      std::make_shared<flatland::FlatlandPresenterImpl>(dispatcher(), fake_frame_scheduler_);
+  auto uber_struct_system = std::make_shared<flatland::UberStructSystem>();
+  auto link_system =
+      std::make_shared<flatland::LinkSystem>(uber_struct_system->GetNextInstanceId());
+
+  flatland::Engine engine(display_compositor_, flatland_presenter, uber_struct_system, link_system,
+                          inspect::Node(),
+                          /*get_root_transform=*/[] -> std::optional<flatland::TransformHandle> {
+                            return std::nullopt;
+                          });
+
+  const display::DisplayId kDisplayId(1);
+  glm::uvec2 resolution(1024, 768);
+  auto display =
+      std::make_shared<display::Display>(display::WireDisplayId{.value = kDisplayId.value()},
+                                         resolution.x, resolution.y, kMaxDisplayLayersCount);
+
+  next_layer_id_ = 1;
+  EXPECT_CALL(*mock_display_coordinator_, CreateLayer(_, _))
+      .Times(kMaxDisplayLayersCount + 1)
+      .WillRepeatedly(testing::Invoke(
+          [this](fidl::WireServer<fuchsia_hardware_display::Coordinator>::CreateLayerRequestView
+                     request,
+                 MockDisplayCoordinator::CreateLayerCompleter::Sync& completer) {
+            EXPECT_EQ(request->layer_id.value, next_layer_id_++);
+            completer.Reply(fit::ok());
+          }));
+  EXPECT_CALL(*renderer_, ChoosePreferredRenderTargetFormat(_))
+      .WillRepeatedly(Return(kPixelFormat));
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).WillRepeatedly(Return());
+
+  engine.AddDisplay(*display, /*num_vmos=*/0);
+  RunLoopUntilIdle();
+
+  const auto session_id = scheduling::GetNextSessionId();
+  auto [client_end, server_end] =
+      fidl::Endpoints<fuchsia_ui_composition::FlatlandDisplay>::Create();
+  auto uber_struct_queue = uber_struct_system->AllocateQueueForSession(session_id);
+  auto flatland_display = FlatlandDisplay::New(
+      std::make_shared<utils::UnownedDispatcherHolder>(dispatcher()), std::move(server_end),
+      session_id, display, /*destroy_display_function=*/[] {}, flatland_presenter, link_system,
+      uber_struct_queue);
+
+  const flatland::TransformHandle root = flatland_display->root_transform();
+  const flatland::TransformHandle child(root.GetInstanceId(), root.GetTransformId() + 1);
+  auto uber_struct = std::make_unique<flatland::UberStruct>();
+  uber_struct->local_topology = {
+      {.handle = root, .child_count = 1},
+      {.handle = child, .child_count = 0},
+  };
+  uber_struct_queue->Push(/*present_id=*/1, std::move(uber_struct),
+                          /*recompute_view_tree=*/false, /*recompute_scene_state=*/true);
+  uber_struct_system->ForceUpdateAllSessions();
+
+  bool callback_called = false;
+  engine.RenderScheduledFrame(
+      /*frame_number=*/1, /*presentation_time=*/zx::time(1000), flatland_display.get(),
+      [&callback_called](const scheduling::Timestamps&) { callback_called = true; });
+  RunLoopUntilIdle();
+  EXPECT_TRUE(callback_called);
+
+  ExpectDisplayCleanup();
+#endif
 }
 
 }  // namespace flatland::test

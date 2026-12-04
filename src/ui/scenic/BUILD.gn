@@ -6,7 +6,6 @@ import("//build/components.gni")
 import("//build/testing/environments.gni")
 import("//src/lib/vulkan/layers.gni")
 import("//src/lib/vulkan/vulkan.gni")
-import("//src/ui/scenic/lib/utils/build_args.gni")
 
 group("scenic") {
   public_deps = [ ":scenic_pkg" ]
@@ -416,7 +415,7 @@ _component = {
     "//src/ui/lib/escher/shaders:escher_shaders_spirv_resources",
     "//src/ui/scenic/lib/image-compression:component",
   ]
-  if (scenic_enable_vulkan_validation) {
+  if (is_debug) {
     deps += [ "//src/lib/vulkan:vulkan_validation_layers" ]
   }
 }

@@ -182,25 +182,27 @@ void Engine::RenderScheduledFrame(uint64_t frame_number, zx::time presentation_t
   ComputeGlobalResolvedLayers(resolved_layers, scene_state_.resolved_layer_stacks,
                               scene_state_.snapshot.map);
 
-#ifdef USE_FLATLAND_VERBOSE_LOGGING
-  std::ostringstream str;
-  str << "Engine::RenderScheduledFrame() frame_number=" << frame_number;
-  // Empty until `FlatlandDisplay::SetContent()` publishes the root's `UberStruct`.
-  if (!scene_state_.topology_data.topology_vector.empty()) {
-    str << "\nRoot transform of global topology: " << scene_state_.topology_data.topology_vector[0];
+  if (utils::IsFlatlandVerboseLoggingEnabled()) {
+    std::ostringstream str;
+    str << "Engine::RenderScheduledFrame() frame_number=" << frame_number;
+    // Empty until `FlatlandDisplay::SetContent()` publishes the root's `UberStruct`.
+    if (!scene_state_.topology_data.topology_vector.empty()) {
+      str << "\nRoot transform of global topology: "
+          << scene_state_.topology_data.topology_vector[0];
+    }
+    str << "\nTopologically-sorted transforms and their corresponding parent transforms:";
+    for (size_t i = 1; i < scene_state_.topology_data.topology_vector.size(); ++i) {
+      str << "\n        " << scene_state_.topology_data.topology_vector[i] << " -> "
+          << scene_state_.topology_data
+                 .topology_vector[scene_state_.topology_data.parent_indices[i]];
+    }
+    str << "\nFrame display-list contains " << resolved_layers.size()
+        << " resolved layers (in increasing Z-order):";
+    for (const auto& layer : resolved_layers) {
+      str << "\n        layer: " << layer;
+    }
+    FLATLAND_VERBOSE_LOG << str.str();
   }
-  str << "\nTopologically-sorted transforms and their corresponding parent transforms:";
-  for (size_t i = 1; i < scene_state_.topology_data.topology_vector.size(); ++i) {
-    str << "\n        " << scene_state_.topology_data.topology_vector[i] << " -> "
-        << scene_state_.topology_data.topology_vector[scene_state_.topology_data.parent_indices[i]];
-  }
-  str << "\nFrame display-list contains " << resolved_layers.size()
-      << " resolved layers (in increasing Z-order):";
-  for (const auto& layer : resolved_layers) {
-    str << "\n        layer: " << layer;
-  }
-  FLATLAND_VERBOSE_LOG << str.str();
-#endif
 
   CullLayersInPlace(&resolved_layers, hw_display->width_in_px(), hw_display->height_in_px());
 

@@ -4,6 +4,8 @@
 
 #include "src/ui/scenic/lib/flatland/global_topology_data.h"
 
+#include <lib/syslog/cpp/log_level.h>
+#include <lib/syslog/cpp/log_settings.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/ui/scenic/cpp/view_ref_pair.h>
 
@@ -17,6 +19,7 @@
 #include "src/ui/scenic/lib/flatland/global_matrix_data.h"
 #include "src/ui/scenic/lib/flatland/uber_struct_system.h"
 #include "src/ui/scenic/lib/utils/helpers.h"
+#include "src/ui/scenic/lib/utils/logging.h"
 
 #include <glm/glm.hpp>
 #include <glm/gtc/constants.hpp>
@@ -2503,6 +2506,52 @@ TEST(GlobalTopologyDataTest, LinkEdgeCaseTest3_WrongHandle) {
   EXPECT_THAT(output.topology_vector, ::testing::ElementsAreArray(expected_topology));
   EXPECT_THAT(output.ComputeChildCountVector(), ::testing::ElementsAreArray(expected_child_counts));
   EXPECT_THAT(output.parent_indices, ::testing::ElementsAreArray(expected_parent_indices));
+}
+
+TEST(GlobalTopologyDataTest, ComputeGlobalTopologyDataWithVerboseLogging) {
+#ifdef NDEBUG
+  GTEST_SKIP() << "Flatland verbose logging is compiled out in release builds.";
+#else
+  const auto prev_severity = fuchsia_logging::GetMinLogSeverity();
+  fuchsia_logging::LogSettingsBuilder()
+      .WithMinLogSeverity(fuchsia_logging::LogSeverity::Trace)
+      .DisableInterestListener()
+      .BuildAndInitialize();
+  struct RestoreSeverity {
+    fuchsia_logging::RawLogSeverity severity;
+    ~RestoreSeverity() {
+      fuchsia_logging::LogSettingsBuilder()
+          .WithMinLogSeverity(severity)
+          .DisableInterestListener()
+          .BuildAndInitialize();
+    }
+  } restore{prev_severity};
+
+  ASSERT_TRUE(utils::IsFlatlandVerboseLoggingEnabled());
+
+  UberStruct::InstanceMap uber_structs;
+  GlobalTopologyData::LinkTopologyMap links;
+  const auto link_2 = GetInternalLinkHandle(2);
+
+  // Undercounted `child_count` with a missing link exercises both the UberStruct dump (including
+  // empty-stack recovery in `operator<<`) and the DFS/link verbose logging paths.
+  const TransformGraph::TopologyVector vector = {
+      {.handle = {1, 0}, .child_count = /*One too few*/ 2},
+      {.handle = {1, 1}, .child_count = 0},
+      {.handle = link_2, .child_count = 0},
+      {.handle = {1, 2}, .child_count = 0},
+  };
+  auto uber_struct = std::make_unique<UberStruct>();
+  uber_struct->local_topology.assign(vector.begin(), vector.end());
+  uber_structs[1] = std::move(uber_struct);
+
+  auto output =
+      GlobalTopologyData::ComputeGlobalTopologyData(uber_structs, links, kLinkInstanceId, {1, 0});
+  CHECK_GLOBAL_TOPOLOGY_DATA(output, 0u);
+  EXPECT_THAT(
+      output.topology_vector,
+      ::testing::ElementsAre(TransformHandle{1, 0}, TransformHandle{1, 1}, TransformHandle{1, 2}));
+#endif
 }
 
 #undef CHECK_GLOBAL_TOPOLOGY_DATA
