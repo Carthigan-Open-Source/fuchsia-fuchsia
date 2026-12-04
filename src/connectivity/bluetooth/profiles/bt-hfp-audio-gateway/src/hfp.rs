@@ -957,4 +957,78 @@ mod tests {
             }
         });
     }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn disconnected_peer_is_removed_and_can_reconnect(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let inspector = inspect::Inspector::default();
+        let (profile, profile_svc, mut server) = setup_profile_and_test_server();
+        let (proxy, mut call_manager_stream) = create_proxy_and_stream::<CallManagerMarker>();
+
+        let (mut sender, receiver) = mpsc::channel(1);
+        sender.try_send(proxy).expect("Hfp to receive the proxy");
+
+        let (_, test_rx) = mpsc::channel(1);
+        let sco_connector = sco::Connector::build(profile_svc.clone(), HashSet::new());
+
+        let mut hfp = Hfp::new(
+            profile,
+            profile_svc,
+            None,
+            Box::new(audio::TestControl::default()),
+            bt_hfp::a2dp::Control::default(),
+            receiver,
+            AudioGatewayFeatureSupport::default(),
+            sco_connector,
+            test_rx,
+        );
+        hfp.iattach(inspector.root(), "hfp").expect("can attach inspect");
+
+        // Drive `Hfp::run()` once while `peers` is empty so its `FutureMap` transitions to
+        // terminated before any peer is inserted via `inner().entry(...)`.
+        let hfp_fut = pin!(hfp.run());
+        let ((), mut hfp_fut) = run_while(&mut exec, hfp_fut, server.expect_search_and_advertise());
+        exec.run_until_stalled(&mut hfp_fut).expect_pending("hfp run loop stays pending");
+        assert_data_tree!(@executor exec, inspector, root: {
+            hfp: contains {
+                peers: {},
+            }
+        });
+
+        let rfcomm_proto: Vec<bredr::ProtocolDescriptor> =
+            build_rfcomm_protocol(ServerChannel::try_from(10).unwrap())
+                .iter()
+                .map(Into::into)
+                .collect();
+
+        // Connect and disconnect the same peer twice across separate empty `FutureMap` cycles to
+        // confirm the loop reaps completed peers and drops their inspect nodes each time.
+        for _ in 0..2 {
+            let remote_channel =
+                server.send_connected_with_transport(PeerId(1), rfcomm_proto.clone(), transport);
+            let (result, next_hfp_fut) = run_while(
+                &mut exec,
+                hfp_fut,
+                call_manager_init_and_peer_handling(call_manager_stream),
+            );
+            hfp_fut = next_hfp_fut;
+            call_manager_stream = result.expect("call manager notified of connected peer");
+
+            exec.run_until_stalled(&mut hfp_fut).expect_pending("peer stays connected");
+            let hierarchy = exec.run_singlethreaded(inspect::reader::read(&inspector)).unwrap();
+            let peers_node =
+                hierarchy.get_child_by_path(&["hfp", "peers"]).expect("peers inspect node exists");
+            assert_eq!(peers_node.children.len(), 1, "peer inspect node present while connected");
+
+            drop(remote_channel);
+            exec.run_until_stalled(&mut hfp_fut).expect_pending("hfp reaps disconnected peer");
+            assert_data_tree!(@executor exec, inspector, root: {
+                hfp: contains {
+                    peers: {},
+                }
+            });
+        }
+    }
 }

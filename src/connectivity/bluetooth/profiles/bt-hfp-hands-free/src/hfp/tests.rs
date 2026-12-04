@@ -451,3 +451,52 @@ fn client_disconnect_reconnect_does_not_crash_hfp() {
 
     expect_channel_still_open(&mut exec, &peer_channel);
 }
+
+#[fuchsia::test]
+fn disconnected_peer_is_reaped_and_search_result_reconnects() {
+    let mut exec = fasync::TestExecutor::new_with_fake_time();
+    exec.set_fake_time(ZERO_TIME);
+
+    let service_definition = service_definition::hands_free(HandsFreeFeatureSupport::default());
+    let profile_id = bredr::ServiceClassProfileIdentifier::HandsfreeAudioGateway;
+    let TestProfileServerEndpoints {
+        proxy: profile_proxy,
+        client: profile_client,
+        test_server: mut profile_server,
+    } = TestProfileServer::new(Some(service_definition), Some(profile_id));
+
+    let (mut hfp_fut, _fidl_connection_sender) = hfp_future(profile_client, profile_proxy);
+    set_up_server(&mut exec, &mut profile_server);
+
+    // Run once while `peers` is empty so the `FutureMap` transitions to terminated before any peer
+    // is inserted via `inner().entry(...)`.
+    run_hfp(&mut exec, &mut hfp_fut);
+
+    let mut near = send_peer_connected(&mut profile_server);
+    run_hfp(&mut exec, &mut hfp_fut);
+    let mut sco_connection_server_end =
+        expect_sco_connect(&mut exec, &mut profile_server, /* initiator = */ false);
+    expect_channel_still_open(&mut exec, &near);
+
+    // Run two disconnect-then-search-result cycles starting from the initial `PeerConnected`
+    // connection. Each time `near` is dropped, `Hfp::run()` must reap the completed `Peer` so
+    // the subsequent search result triggers a fresh RFCOMM connection instead of being ignored.
+    let reconnect_delay =
+        fasync::MonotonicDuration::from_seconds(SEARCH_RESULT_CONNECT_DELAY_SECONDS * 2);
+    for _ in 0..2 {
+        drop(near);
+        run_hfp(&mut exec, &mut hfp_fut);
+        drop(sco_connection_server_end);
+
+        send_search_result(&mut exec, &mut hfp_fut, &mut profile_server);
+        exec.set_fake_time(exec.now() + reconnect_delay);
+        run_hfp(&mut exec, &mut hfp_fut);
+
+        near = expect_rfcomm_connect(&mut exec, &mut profile_server);
+        run_hfp(&mut exec, &mut hfp_fut);
+        sco_connection_server_end =
+            expect_sco_connect(&mut exec, &mut profile_server, /* initiator = */ false);
+        expect_channel_still_open(&mut exec, &near);
+    }
+    drop(sco_connection_server_end);
+}
