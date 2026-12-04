@@ -322,7 +322,23 @@ TEST_fx-build-validate-gn-alias-host() {
 TEST_fx-build-reject-gn-toolchain-as-last-argument() {
     setup_parsing_validation_test
     BT_EXPECT_FAIL "${fx}" build //src:foo --host "2>" stderr.txt
-    BT_EXPECT_FILE_CONTAINS stderr.txt "ERROR: Toolchain option --host must be followed by at least one GN label"
+    BT_EXPECT_FILE_CONTAINS stderr.txt "ERROR: Toolchain option --host must be followed by at least one GN or Bazel target label"
+}
+
+TEST_fx-build-reject-bare-host-option() {
+    setup_parsing_validation_test
+    BT_EXPECT_FAIL "${fx}" build --host "2>" stderr.txt
+    BT_EXPECT_FILE_CONTAINS stderr.txt "ERROR: Toolchain option --host must be followed by at least one GN or Bazel target label"
+}
+
+TEST_fx-build-allow-host-with-help() {
+    setup_parsing_validation_test
+    BT_EXPECT "${fx}" build --host --help ">" stdout.txt
+    BT_EXPECT "${fx}" build --host -h ">" stdout.txt
+    BT_EXPECT "${fx}" build --host --help-toolchains ">" stdout.txt
+    BT_EXPECT "${fx}" build --fint-params-path foo --help ">" stdout.txt
+    BT_EXPECT_FAIL "${fx}" build --fint-params-path foo --host --help "2>" stderr.txt
+    BT_EXPECT_FILE_CONTAINS stderr.txt "ERROR: It's invalid to specify Bazel or GN arguments along with --fint-params-path."
 }
 
 TEST_fx-build-validate-bazel-single-label() {

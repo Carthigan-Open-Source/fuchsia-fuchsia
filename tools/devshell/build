@@ -270,6 +270,20 @@ function validate_build_args {
       --fint-params-path=*)
         has_fint_params_path=true
         ;;
+      -h|--help|--help-toolchains)
+        if [[ -n "${has_fint_params_path}" ]]; then
+          if [[ "${#bazel_targets[@]}" -gt 0 || "${#bazel_options[@]}" -gt 0 || "${#gn_args[@]}" -gt 0 ]]; then
+            fx-error "It's invalid to specify Bazel or GN arguments along with --fint-params-path."
+            return 1
+          fi
+          FX_BUILD_MODE="fint"
+        elif [[ "${#bazel_targets[@]}" -gt 0 || "${#bazel_options[@]}" -gt 0 ]]; then
+          FX_BUILD_MODE="bazel"
+        else
+          FX_BUILD_MODE=""
+        fi
+        return 0
+        ;;
       -*)  # Ignore any other option here.
         ;;
       //*) # A GN label
@@ -323,9 +337,17 @@ function validate_build_args {
     # options an error with an explicit message.
     local last_gn_arg="${gn_args[-1]}"
     if [[ "${last_gn_arg}" =~ --.* ]]; then
-      fx-error "Toolchain option ${last_gn_arg} must be followed by at least one GN label"
+      if [[ "${last_gn_arg}" == "--host" ]]; then
+        fx-error "Toolchain option ${last_gn_arg} must be followed by at least one GN or Bazel target label"
+      else
+        fx-error "Toolchain option ${last_gn_arg} must be followed by at least one GN label"
+      fi
       return 1
     fi
+  elif [[ "${#gn_args[@]}" -gt 0 ]]; then
+    # Bare toolchain modifier such as `fx build --host` without any target label.
+    fx-error "Toolchain option ${gn_args[-1]} must be followed by at least one GN or Bazel target label"
+    return 1
   else
     FX_BUILD_MODE=""
   fi
