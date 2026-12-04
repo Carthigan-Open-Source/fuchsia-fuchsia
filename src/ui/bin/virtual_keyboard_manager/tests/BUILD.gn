@@ -66,12 +66,19 @@ cc_test_executable("virtual_keyboard_unittests_bin") {
   ]
   output_name = "virtual_keyboard_unittests"
   deps = [
-    "//sdk/lib/sys/cpp/testing:cpp",
+    "//sdk/fidl/fuchsia.input.virtualkeyboard:fuchsia.input.virtualkeyboard_cpp",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+    "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    "//sdk/lib/async",
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/component/outgoing/cpp",
+    "//sdk/lib/syslog/cpp",
     "//sdk/lib/ui/scenic/cpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
     "//src/ui/bin/virtual_keyboard_manager:lib",
     "//src/ui/bin/virtual_keyboard_manager:virtual_keyboard",
+    "//zircon/system/ulib/zx",
   ]
   testonly = true
   emit_tool_path = false
@@ -81,10 +88,14 @@ cc_test_executable("focus_dispatcher_unittests_bin") {
   sources = [ "focus_dispatcher_unittest.cc" ]
   output_name = "focus_dispatcher_unittests"
   deps = [
-    "//sdk/lib/sys/cpp",
-    "//sdk/lib/sys/cpp/testing:cpp",
+    "//sdk/fidl/fuchsia.ui.focus:fuchsia.ui.focus_cpp",
+    "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    "//sdk/lib/async",
+    "//sdk/lib/component/testing/cpp",
+    "//sdk/lib/fit",
     "//sdk/lib/syslog/cpp",
     "//sdk/lib/ui/scenic/cpp",
+    "//src/lib/fxl",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
     "//src/ui/bin/virtual_keyboard_manager:lib",

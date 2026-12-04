@@ -5,7 +5,7 @@
 #ifndef SRC_UI_BIN_VIRTUAL_KEYBOARD_MANAGER_FOCUS_LISTENER_H_
 #define SRC_UI_BIN_VIRTUAL_KEYBOARD_MANAGER_FOCUS_LISTENER_H_
 
-#include <fuchsia/ui/views/cpp/fidl.h>
+#include <fidl/fuchsia.ui.views/cpp/fidl.h>
 
 namespace virtual_keyboard_manager {
 
@@ -13,12 +13,14 @@ namespace virtual_keyboard_manager {
 // receive focus updates.
 class FocusListener {
  public:
+  virtual ~FocusListener() = default;
+
   // Informs the callee that `focused_view` now has focus.
   //
   // The caller _should_ always provide a valid ViewRef. In particular,
   // the caller should ensure that
-  //    `focused_view.reference.get() != ZX_HANDLE_INVALID`
-  virtual void NotifyFocusChange(fuchsia::ui::views::ViewRef focused_view) = 0;
+  //    `focused_view.reference().get() != ZX_HANDLE_INVALID`
+  virtual void NotifyFocusChange(fuchsia_ui_views::ViewRef focused_view) = 0;
 };
 }  // namespace virtual_keyboard_manager
 

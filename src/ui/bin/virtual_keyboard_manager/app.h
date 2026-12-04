@@ -5,28 +5,22 @@
 #ifndef SRC_UI_BIN_VIRTUAL_KEYBOARD_MANAGER_APP_H_
 #define SRC_UI_BIN_VIRTUAL_KEYBOARD_MANAGER_APP_H_
 
-#include <fuchsia/input/virtualkeyboard/cpp/fidl.h>
-#include <fuchsia/ui/views/cpp/fidl.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/fidl/cpp/binding_set.h>
-#include <lib/sys/cpp/component_context.h>
-
-#include <limits>
-#include <memory>
-#include <unordered_map>
-#include <vector>
+#include <fidl/fuchsia.io/cpp/markers.h>
+#include <lib/async/dispatcher.h>
+#include <lib/component/outgoing/cpp/outgoing_directory.h>
+#include <lib/fit/function.h>
 
 #include "src/lib/fxl/macros.h"
 #include "src/ui/bin/virtual_keyboard_manager/focus_dispatcher.h"
 #include "src/ui/bin/virtual_keyboard_manager/virtual_keyboard_coordinator.h"
-#include "src/ui/bin/virtual_keyboard_manager/virtual_keyboard_manager.h"
 
 namespace virtual_keyboard_manager {
 
 // Class for serving various input and graphics related APIs.
 class App {
  public:
-  App(sys::ComponentContext* component_context, fit::closure quit_callback);
+  App(async_dispatcher_t* dispatcher, component::OutgoingDirectory* outgoing,
+      fidl::UnownedClientEnd<fuchsia_io::Directory> svc, fit::closure quit_callback);
   ~App() = default;
 
  private:

@@ -4,43 +4,42 @@
 
 #include "src/ui/bin/virtual_keyboard_manager/tests/fakes/fake_keyboard_focus_controller.h"
 
-#include <lib/sys/cpp/testing/component_context_provider.h>
 #include <lib/syslog/cpp/macros.h>
+#include <zircon/assert.h>
 
 namespace virtual_keyboard_manager {
 namespace testing {
 
-using fuchsia::ui::keyboard::focus::Controller;
-using fuchsia::ui::views::ViewRef;
+using fuchsia_ui_keyboard_focus::Controller;
+using fuchsia_ui_views::ViewRef;
 
-FakeKeyboardFocusController::FakeKeyboardFocusController() {}
+FakeKeyboardFocusController::FakeKeyboardFocusController(async_dispatcher_t* dispatcher)
+    : dispatcher_(dispatcher) {}
 
 FakeKeyboardFocusController::FakeKeyboardFocusController(
-    sys::testing::ComponentContextProvider& context_provider) {
-  context_provider.service_directory_provider()->AddService<Controller>(bindings_.GetHandler(this));
+    async_dispatcher_t* dispatcher, component::testing::ServiceDirectoryProvider& svc_provider)
+    : dispatcher_(dispatcher) {
+  ZX_ASSERT(svc_provider.AddProtocol<Controller>(GetHandler()).is_ok());
 }
 
-fidl::InterfaceRequestHandler<Controller> FakeKeyboardFocusController::GetHandler(
-    async_dispatcher_t* dispatcher) {
-  return [this, dispatcher](fidl::InterfaceRequest<Controller> request) {
-    bindings_.AddBinding(this, std::move(request), dispatcher);
-  };
+fidl::ProtocolHandler<Controller> FakeKeyboardFocusController::GetHandler() {
+  return bindings_.CreateHandler(this, dispatcher_, fidl::kIgnoreBindingClosure);
 }
 
 void FakeKeyboardFocusController::SetOnNotify(
     std::function<void(const ViewRef& view_ref)> callback) {
-  on_notify_callback_ = callback;
+  on_notify_callback_ = std::move(callback);
 }
 
-void FakeKeyboardFocusController::Notify(ViewRef view_ref, NotifyCallback callback) {
+void FakeKeyboardFocusController::Notify(NotifyRequest& request, NotifyCompleter::Sync& completer) {
   num_calls_++;
   if (on_notify_callback_) {
-    on_notify_callback_(view_ref);
+    on_notify_callback_(request.view_ref());
   }
   if (defer_notify_response_) {
-    deferred_callback_ = std::move(callback);
+    deferred_completer_ = completer.ToAsync();
   } else {
-    callback();
+    completer.Reply();
   }
 }
 

@@ -5,9 +5,11 @@
 #ifndef SRC_UI_BIN_VIRTUAL_KEYBOARD_MANAGER_VIRTUAL_KEYBOARD_CONTROLLER_H_
 #define SRC_UI_BIN_VIRTUAL_KEYBOARD_MANAGER_VIRTUAL_KEYBOARD_CONTROLLER_H_
 
-#include <fuchsia/input/virtualkeyboard/cpp/fidl.h>
+#include <fidl/fuchsia.input.virtualkeyboard/cpp/fidl.h>
+#include <zircon/types.h>
 
-#include "fuchsia/ui/views/cpp/fidl.h"
+#include <optional>
+
 #include "src/lib/fxl/memory/weak_ptr.h"
 
 namespace virtual_keyboard_manager {
@@ -16,7 +18,7 @@ class VirtualKeyboardCoordinator;
 
 // Allows callers to request changes in virtual keyboard configuration, and to
 // watch for changes in virtual keyboard visibility.
-class VirtualKeyboardController : public fuchsia::input::virtualkeyboard::Controller {
+class VirtualKeyboardController : public fidl::Server<fuchsia_input_virtualkeyboard::Controller> {
  public:
   enum class UserAction { HIDE_KEYBOARD, SHOW_KEYBOARD };
 
@@ -32,17 +34,17 @@ class FidlBoundVirtualKeyboardController : public VirtualKeyboardController {
  public:
   FidlBoundVirtualKeyboardController(fxl::WeakPtr<VirtualKeyboardCoordinator> coordinator,
                                      zx_koid_t view_koid,
-                                     fuchsia::input::virtualkeyboard::TextType text_type);
+                                     fuchsia_input_virtualkeyboard::TextType text_type);
   ~FidlBoundVirtualKeyboardController() override;
 
   zx_koid_t view_koid() const override { return view_koid_; }
 
   // |fuchsia.input.virtualkeyboard.Controller|
   // Called either via IPC, or from unit tests.
-  void SetTextType(::fuchsia::input::virtualkeyboard::TextType text_type) override;
-  void RequestShow() override;
-  void RequestHide() override;
-  void WatchVisibility(WatchVisibilityCallback callback) override;
+  void SetTextType(SetTextTypeRequest& request, SetTextTypeCompleter::Sync& completer) override;
+  void RequestShow(RequestShowCompleter::Sync& completer) override;
+  void RequestHide(RequestHideCompleter::Sync& completer) override;
+  void WatchVisibility(WatchVisibilityCompleter::Sync& completer) override;
 
   // Informs `this` that the ground-truth of keyboard visibility has changed, due
   // to the user's interaction with the keyboard.
@@ -80,7 +82,7 @@ class FidlBoundVirtualKeyboardController : public VirtualKeyboardController {
   // In the future, `text_type_` may also differ from the ground truth when
   // `this` is unable to effect its desire, because the corresponding
   // `fuchsia.ui.views.View` does not have focus.
-  fuchsia::input::virtualkeyboard::TextType text_type_;
+  fuchsia_input_virtualkeyboard::TextType text_type_;
 
   // Whether or not `this` wants the keyboard to be visible.
   //
@@ -110,7 +112,7 @@ class FidlBoundVirtualKeyboardController : public VirtualKeyboardController {
   // * equal to `nullopt`, iff the client has never called WatchTypeAndVisibility()
   std::optional<bool> last_sent_visible_;
 
-  WatchVisibilityCallback watch_callback_;
+  std::optional<WatchVisibilityCompleter::Async> watch_completer_;
 };
 
 }  // namespace virtual_keyboard_manager

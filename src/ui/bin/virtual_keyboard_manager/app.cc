@@ -4,23 +4,19 @@
 
 #include "src/ui/bin/virtual_keyboard_manager/app.h"
 
-#include <fuchsia/ui/keyboard/focus/cpp/fidl.h>
-#include <lib/fidl/cpp/clone.h>
 #include <lib/syslog/cpp/macros.h>
-#include <lib/zx/event.h>
-#include <zircon/status.h>
 
-#include <algorithm>
-#include <cstdlib>
-#include <string>
+#include <utility>
 
 namespace virtual_keyboard_manager {
 
-App::App(sys::ComponentContext* component_context, fit::closure quit_callback)
+App::App(async_dispatcher_t* dispatcher, component::OutgoingDirectory* outgoing,
+         fidl::UnownedClientEnd<fuchsia_io::Directory> svc, fit::closure quit_callback)
     : quit_callback_(std::move(quit_callback)),
-      virtual_keyboard_coordinator_(component_context),
-      focus_dispatcher_(component_context->svc(), virtual_keyboard_coordinator_.GetWeakPtr()) {
-  FX_DCHECK(component_context);
+      virtual_keyboard_coordinator_(dispatcher, outgoing),
+      focus_dispatcher_(dispatcher, svc, virtual_keyboard_coordinator_.GetWeakPtr()) {
+  FX_DCHECK(dispatcher);
+  FX_DCHECK(outgoing);
 }
 
 }  // namespace virtual_keyboard_manager

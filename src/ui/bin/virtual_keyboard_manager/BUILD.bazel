@@ -25,11 +25,15 @@ fx_cc_library(
         "focus_listener.h",
     ],
     deps = [
-        "//sdk/fidl/fuchsia.ui.focus:fuchsia.ui.focus_hlcpp",
-        "//sdk/fidl/fuchsia.ui.keyboard.focus:fuchsia.ui.keyboard.focus_hlcpp",
-        "//sdk/lib/sys/cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.ui.focus:fuchsia.ui.focus_cpp",
+        "//sdk/fidl/fuchsia.ui.keyboard.focus:fuchsia.ui.keyboard.focus_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/component/incoming/cpp",
         "//sdk/lib/syslog/cpp",
         "//src/lib/fxl",
+        "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
 )
@@ -50,11 +54,13 @@ fx_cc_library(
         "//sdk/lib/syslog/cpp",
     ],
     visibility = ["//src/ui/bin/virtual_keyboard_manager/tests:__pkg__"],
-    # Public headers include focus_listener.h, virtualkeyboard FIDL, sys/cpp, and fxl.
+    # Public headers include focus_listener.h, virtualkeyboard FIDL, component/outgoing/cpp, and fxl.
     deps = [
         ":focus_dispatcher",
-        "//sdk/fidl/fuchsia.input.virtualkeyboard:fuchsia.input.virtualkeyboard_hlcpp",
-        "//sdk/lib/sys/cpp",
+        "//sdk/fidl/fuchsia.input.virtualkeyboard:fuchsia.input.virtualkeyboard_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/component/outgoing/cpp",
         "//src/lib/fxl",
     ],
     alwayslink = True,
@@ -69,11 +75,12 @@ fx_cc_library(
         ":focus_dispatcher",
         # app.h includes virtual_keyboard_coordinator.h and virtual_keyboard_manager.h.
         ":virtual_keyboard",
-        "//sdk/fidl/fuchsia.input.virtualkeyboard:fuchsia.input.virtualkeyboard_hlcpp",
-        "//sdk/fidl/fuchsia.ui.keyboard.focus:fuchsia.ui.keyboard.focus_hlcpp",
-        "//sdk/lib/async-loop:async-loop-cpp",
-        "//sdk/lib/sys/cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/fit",
         "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl",
     ],
     alwayslink = True,
 )
@@ -86,6 +93,9 @@ fx_cc_binary(
         ":lib",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
         "//src/lib/fxl:fxl_cli",
     ],
 )

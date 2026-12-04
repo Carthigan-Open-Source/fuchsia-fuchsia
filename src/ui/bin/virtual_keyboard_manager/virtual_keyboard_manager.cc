@@ -4,12 +4,8 @@
 
 #include "src/ui/bin/virtual_keyboard_manager/virtual_keyboard_manager.h"
 
-#include <fuchsia/input/virtualkeyboard/cpp/fidl.h>
-#include <lib/fidl/cpp/interface_request.h>
-#include <lib/sys/cpp/component_context.h>
 #include <lib/syslog/cpp/macros.h>
 #include <zircon/errors.h>
-#include <zircon/status.h>
 #include <zircon/types.h>
 
 #include <utility>
@@ -21,43 +17,45 @@ namespace virtual_keyboard_manager {
 
 VirtualKeyboardManager::VirtualKeyboardManager(
     fxl::WeakPtr<VirtualKeyboardCoordinator> coordinator,
-    fuchsia::input::virtualkeyboard::TextType initial_text_type)
+    fuchsia_input_virtualkeyboard::TextType initial_text_type)
     : coordinator_(std::move(coordinator)) {
   pending_config_ = KeyboardConfig{.text_type = initial_text_type, .is_visible = false};
 }
 
-void VirtualKeyboardManager::WatchTypeAndVisibility(WatchTypeAndVisibilityCallback callback) {
+void VirtualKeyboardManager::WatchTypeAndVisibility(
+    WatchTypeAndVisibilityCompleter::Sync& completer) {
   FX_LOGS(INFO) << __FUNCTION__;
-  if (watch_callback_) {
+  if (watch_completer_.has_value()) {
     // The caller has violated the constraints of the protocol. Report the error
     // to the coordinator. The coordinator will close the connection, and destroy
     // this VirtualKeyboardManager.
+    watch_completer_->Close(ZX_ERR_BAD_STATE);
+    watch_completer_.reset();
+    completer.Close(ZX_ERR_BAD_STATE);
     if (coordinator_) {
       coordinator_->NotifyManagerError(ZX_ERR_BAD_STATE);
     } else {
-      FX_LOGS(WARNING) << "Ignorning redundant WatchTypeAndVisibility() call";
+      FX_LOGS(WARNING) << "Ignoring redundant WatchTypeAndVisibility() call";
     }
     return;
   }
 
-  watch_callback_ = std::move(callback);
+  watch_completer_ = completer.ToAsync();
   MaybeNotifyWatcher();
 }
 
-void VirtualKeyboardManager::Notify(bool is_visible,
-                                    fuchsia::input::virtualkeyboard::VisibilityChangeReason reason,
-                                    NotifyCallback callback) {
-  FX_LOGS(INFO) << __FUNCTION__ << " is_visible=" << is_visible;
+void VirtualKeyboardManager::Notify(NotifyRequest& request, NotifyCompleter::Sync& completer) {
+  FX_LOGS(INFO) << __FUNCTION__ << " is_visible=" << request.is_visible();
   if (coordinator_) {
-    coordinator_->NotifyVisibilityChange(is_visible, reason);
+    coordinator_->NotifyVisibilityChange(request.is_visible(), request.reason());
   } else {
-    FX_LOGS(WARNING) << "Ignorning Notify() call: no `coordinator_`";
+    FX_LOGS(WARNING) << "Ignoring Notify() call: no `coordinator_`";
   }
-  callback();
+  completer.Reply();
 }
 
-void VirtualKeyboardManager::SetTypeAndVisibility(
-    fuchsia::input::virtualkeyboard::TextType text_type, bool is_visible) {
+void VirtualKeyboardManager::SetTypeAndVisibility(fuchsia_input_virtualkeyboard::TextType text_type,
+                                                  bool is_visible) {
   const KeyboardConfig proposed_config = {.text_type = text_type, .is_visible = is_visible};
   if (last_sent_config_ != proposed_config) {
     pending_config_ = proposed_config;
@@ -73,7 +71,7 @@ void VirtualKeyboardManager::SetVisibility(bool is_visible) {
       .text_type = pending_config_.has_value() ? pending_config_.value().text_type
                    : last_sent_config_.has_value()
                        ? last_sent_config_.value().text_type
-                       : fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC,
+                       : fuchsia_input_virtualkeyboard::TextType::kAlphanumeric,
       .is_visible = is_visible};
   if (last_sent_config_ != proposed_config) {
     pending_config_ = proposed_config;
@@ -84,12 +82,13 @@ void VirtualKeyboardManager::SetVisibility(bool is_visible) {
 }
 
 void VirtualKeyboardManager::MaybeNotifyWatcher() {
-  if (watch_callback_ && pending_config_) {
-    auto callback = std::move(watch_callback_);
+  if (watch_completer_.has_value() && pending_config_.has_value()) {
+    auto completer = std::move(*watch_completer_);
+    watch_completer_.reset();
     auto config = *pending_config_;
     last_sent_config_ = config;
     pending_config_.reset();
-    callback(config.text_type, config.is_visible);
+    completer.Reply({{.text_type = config.text_type, .is_visible = config.is_visible}});
   }
 }
 

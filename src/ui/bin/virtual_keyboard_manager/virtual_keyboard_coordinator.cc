@@ -8,48 +8,48 @@
 #include <zircon/status.h>
 #include <zircon/types.h>
 
+#include <cstdint>
 #include <memory>
 #include <variant>
+#include <vector>
 
-#include "fuchsia/input/virtualkeyboard/cpp/fidl.h"
 #include "src/ui/bin/virtual_keyboard_manager/virtual_keyboard_controller.h"
 
 namespace virtual_keyboard_manager {
 
 FidlBoundVirtualKeyboardCoordinator::FidlBoundVirtualKeyboardCoordinator(
-    sys::ComponentContext* component_context)
-    : weak_ptr_factory_(this) {
-  FX_DCHECK(component_context);
-  component_context->outgoing()
-      ->AddPublicService<fuchsia::input::virtualkeyboard::ControllerCreator>(
-          [this](
-              fidl::InterfaceRequest<fuchsia::input::virtualkeyboard::ControllerCreator> request) {
-            creator_bindings_.AddBinding(this, std::move(request), nullptr, [](zx_status_t status) {
-              FX_LOGS(INFO) << "controller_creator closed with status=" << status << "( "
-                            << zx_status_get_string(status) << ")";
-            });
-          });
-  component_context->outgoing()->AddPublicService<fuchsia::input::virtualkeyboard::Manager>(
-      [this](fidl::InterfaceRequest<fuchsia::input::virtualkeyboard::Manager> request) {
+    async_dispatcher_t* dispatcher, component::OutgoingDirectory* outgoing)
+    : dispatcher_(dispatcher), weak_ptr_factory_(this) {
+  FX_DCHECK(dispatcher_);
+  FX_DCHECK(outgoing);
+  zx::result<> status =
+      outgoing->AddUnmanagedProtocol<fuchsia_input_virtualkeyboard::ControllerCreator>(
+          creator_bindings_.CreateHandler(this, dispatcher_, [](fidl::UnbindInfo info) {
+            FX_LOGS(INFO) << "controller_creator closed with " << info;
+          }));
+  FX_DCHECK(status.is_ok()) << "Failed to publish ControllerCreator: " << status.status_string();
+
+  status = outgoing->AddUnmanagedProtocol<fuchsia_input_virtualkeyboard::Manager>(
+      [this](fidl::ServerEnd<fuchsia_input_virtualkeyboard::Manager> request) {
         if (manager_binding_) {
           FX_LOGS(WARNING) << "Ignoring Manager interface request; already bound";
         } else {
           BindManager(std::move(request));
         }
       });
+  FX_DCHECK(status.is_ok()) << "Failed to publish Manager: " << status.status_string();
 }
 
 FidlBoundVirtualKeyboardCoordinator::~FidlBoundVirtualKeyboardCoordinator() {}
 
 // fuchsia.input.virtualkeyboard.ControllerCreator.Create()
-void FidlBoundVirtualKeyboardCoordinator::Create(
-    fuchsia::ui::views::ViewRef view_ref, fuchsia::input::virtualkeyboard::TextType text_type,
-    fidl::InterfaceRequest<fuchsia::input::virtualkeyboard::Controller> controller_request) {
+void FidlBoundVirtualKeyboardCoordinator::Create(CreateRequest& request,
+                                                 CreateCompleter::Sync& completer) {
   FX_LOGS(INFO) << "ControllerCreator.Create";
   zx_info_handle_basic_t view_ref_info{};
   zx_koid_t view_koid = ZX_KOID_INVALID;
-  if (auto status = view_ref.reference.get_info(ZX_INFO_HANDLE_BASIC, &view_ref_info,
-                                                sizeof(view_ref_info), nullptr, nullptr);
+  if (auto status = request.view_ref().reference().get_info(
+          ZX_INFO_HANDLE_BASIC, &view_ref_info, sizeof(view_ref_info), nullptr, nullptr);
       status != ZX_OK) {
     FX_LOGS(ERROR) << __FUNCTION__ << ": failed to get koid for view ref ("
                    << zx_status_get_string(status) << ")";
@@ -57,52 +57,54 @@ void FidlBoundVirtualKeyboardCoordinator::Create(
   }
   view_koid = view_ref_info.koid;
 
-  for (const auto& binding : controller_bindings_.bindings()) {
-    FX_DCHECK(binding->impl());
-    if (binding->impl()->view_koid() == view_koid) {
+  for (const auto& controller : controllers_) {
+    FX_DCHECK(controller);
+    if (controller->view_koid() == view_koid) {
       FX_LOGS(ERROR) << __FUNCTION__ << ": controller already bound for view_koid=" << view_koid;
-      controller_request.Close(ZX_ERR_ALREADY_EXISTS);
+      request.controller_request().Close(ZX_ERR_ALREADY_EXISTS);
       return;
     }
   }
 
-  auto controller =
-      std::make_unique<FidlBoundVirtualKeyboardController>(GetWeakPtr(), view_koid, text_type);
+  auto controller = std::make_unique<FidlBoundVirtualKeyboardController>(GetWeakPtr(), view_koid,
+                                                                         request.text_type());
+  VirtualKeyboardController* controller_ptr = controller.get();
+  controllers_.push_back(std::move(controller));
   controller_bindings_.AddBinding(
-      std::move(controller), std::move(controller_request), nullptr,
-      [weak_self = GetWeakPtr(), view_koid](zx_status_t status) {
-        FX_LOGS(INFO) << "controller for view_koid=" << view_koid
-                      << " closed with status=" << status << " (" << zx_status_get_string(status)
-                      << ")";
+      dispatcher_, std::move(request.controller_request()), controller_ptr,
+      [weak_self = GetWeakPtr(), view_koid, controller_ptr](fidl::UnbindInfo info) {
+        FX_LOGS(INFO) << "controller for view_koid=" << view_koid << " closed with " << info;
         if (weak_self) {
           weak_self->view_koid_to_pending_manager_config_.erase(view_koid);
+          std::erase_if(weak_self->controllers_,
+                        [controller_ptr](const auto& c) { return c.get() == controller_ptr; });
         }
       });
 }
 
 void FidlBoundVirtualKeyboardCoordinator::NotifyVisibilityChange(
-    bool is_visible, fuchsia::input::virtualkeyboard::VisibilityChangeReason reason) {
+    bool is_visible, fuchsia_input_virtualkeyboard::VisibilityChangeReason reason) {
   FX_LOGS(INFO) << __FUNCTION__;
-  if (reason.IsUnknown()) {
-    FX_LOGS(WARNING) << __FUNCTION__ << ": ignorning visibility change with reason = " << reason;
-    return;
+  switch (reason) {
+    case fuchsia_input_virtualkeyboard::VisibilityChangeReason::kProgrammatic:
+      // `Controller` remembers its own changes, so no need to echo them back.
+      return;
+    case fuchsia_input_virtualkeyboard::VisibilityChangeReason::kUserInteraction:
+      break;
+    default:
+      FX_LOGS(WARNING) << __FUNCTION__ << ": ignoring visibility change with reason = "
+                       << static_cast<uint32_t>(reason);
+      return;
   }
 
-  if (reason == fuchsia::input::virtualkeyboard::VisibilityChangeReason::PROGRAMMATIC) {
-    // `Controller` remembers its own changes, so no need to echo them back.
-    return;
-  }
-
-  FX_DCHECK(reason == fuchsia::input::virtualkeyboard::VisibilityChangeReason::USER_INTERACTION);
   if (!focused_view_koid_.has_value()) {
     return;
   }
-  for (const auto& controller : controller_bindings_.bindings()) {
-    FX_DCHECK(controller->impl());
-    if (controller->impl()->view_koid() == focused_view_koid_.value()) {
-      controller->impl()->OnUserAction(is_visible
-                                           ? VirtualKeyboardController::UserAction::SHOW_KEYBOARD
-                                           : VirtualKeyboardController::UserAction::HIDE_KEYBOARD);
+  for (const auto& controller : controllers_) {
+    FX_DCHECK(controller);
+    if (controller->view_koid() == focused_view_koid_.value()) {
+      controller->OnUserAction(is_visible ? VirtualKeyboardController::UserAction::SHOW_KEYBOARD
+                                          : VirtualKeyboardController::UserAction::HIDE_KEYBOARD);
       break;
     }
   }
@@ -111,14 +113,13 @@ void FidlBoundVirtualKeyboardCoordinator::NotifyVisibilityChange(
 void FidlBoundVirtualKeyboardCoordinator::NotifyManagerError(zx_status_t error) {
   if (manager_binding_) {
     manager_binding_->Close(error);
-    manager_binding_.reset();
   } else {
     FX_LOGS(ERROR) << __FUNCTION__ << ": manager_binding_ is empty";
   }
 }
 
 void FidlBoundVirtualKeyboardCoordinator::RequestTypeAndVisibility(
-    zx_koid_t requestor_view_koid, fuchsia::input::virtualkeyboard::TextType text_type,
+    zx_koid_t requestor_view_koid, fuchsia_input_virtualkeyboard::TextType text_type,
     bool is_visible) {
   view_koid_to_pending_manager_config_[requestor_view_koid] =
       KeyboardConfig{.text_type = text_type, .is_visible = is_visible};
@@ -148,11 +149,11 @@ void FidlBoundVirtualKeyboardCoordinator::RequestTypeAndVisibility(
 }
 
 void FidlBoundVirtualKeyboardCoordinator::NotifyFocusChange(
-    fuchsia::ui::views::ViewRef focused_view) {
+    fuchsia_ui_views::ViewRef focused_view) {
   std::optional<zx_koid_t> new_focused_view_koid;
   zx_info_handle_basic_t view_ref_info{};
-  if (auto status = focused_view.reference.get_info(ZX_INFO_HANDLE_BASIC, &view_ref_info,
-                                                    sizeof(view_ref_info), nullptr, nullptr);
+  if (auto status = focused_view.reference().get_info(ZX_INFO_HANDLE_BASIC, &view_ref_info,
+                                                      sizeof(view_ref_info), nullptr, nullptr);
       status != ZX_OK) {
     FX_LOGS(ERROR) << __FUNCTION__ << ": failed to get koid for view ref ("
                    << zx_status_get_string(status) << ")";
@@ -168,19 +169,18 @@ void FidlBoundVirtualKeyboardCoordinator::NotifyFocusChange(
   focused_view_koid_ = new_focused_view_koid;
 
   // Inform manager.
-  if (manager_binding_) {
-    manager_binding_->impl()->SetVisibility(false);
+  if (manager_) {
+    manager_->SetVisibility(false);
   } else {
     // When a Manager is (eventually) bound, it will start its keyboard in the hidden state.
     // So we don't need to cache any information here to ensure that the keyboard is hidden.
   }
 
   // Inform controllers for views that are not the newly focused view.
-  for (const auto& controller : controller_bindings_.bindings()) {
-    FX_DCHECK(controller->impl());
-    if (!focused_view_koid_.has_value() ||
-        controller->impl()->view_koid() != focused_view_koid_.value()) {
-      controller->impl()->OnUserAction(VirtualKeyboardController::UserAction::HIDE_KEYBOARD);
+  for (const auto& controller : controllers_) {
+    FX_DCHECK(controller);
+    if (!focused_view_koid_.has_value() || controller->view_koid() != focused_view_koid_.value()) {
+      controller->OnUserAction(VirtualKeyboardController::UserAction::HIDE_KEYBOARD);
     }
   }
 
@@ -190,33 +190,32 @@ void FidlBoundVirtualKeyboardCoordinator::NotifyFocusChange(
 }
 
 void FidlBoundVirtualKeyboardCoordinator::BindManager(
-    fidl::InterfaceRequest<fuchsia::input::virtualkeyboard::Manager> request) {
+    fidl::ServerEnd<fuchsia_input_virtualkeyboard::Manager> request) {
   FX_LOGS(INFO) << __FUNCTION__;
   // Initialize the VirtualKeyboardManager, using the zero-value of the TextType enum
   // for the initial TextType.
-  auto manager = std::make_unique<VirtualKeyboardManager>(
-      GetWeakPtr(), fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC);
-  manager_binding_.emplace(std::move(manager), std::move(request));
-  manager_binding_->set_error_handler(
-      [this](zx_status_t status) { HandleManagerBindingError(status); });
+  manager_ = std::make_unique<VirtualKeyboardManager>(
+      GetWeakPtr(), fuchsia_input_virtualkeyboard::TextType::kAlphanumeric);
+  manager_binding_.emplace(dispatcher_, std::move(request), manager_.get(),
+                           [this](fidl::UnbindInfo info) { HandleManagerBindingError(info); });
   if (std::holds_alternative<zx_koid_t>(ApplyFocusedRequest())) {
     FX_LOGS(INFO) << __FUNCTION__ << ": applied pending config";
   }
 }
 
-void FidlBoundVirtualKeyboardCoordinator::HandleManagerBindingError(zx_status_t status) {
-  FX_LOGS(WARNING) << __FUNCTION__ << ": status=" << status << " (" << zx_status_get_string(status)
-                   << ")";
+void FidlBoundVirtualKeyboardCoordinator::HandleManagerBindingError(fidl::UnbindInfo info) {
+  FX_LOGS(WARNING) << __FUNCTION__ << ": " << info;
   manager_binding_.reset();
+  manager_.reset();
   // The VirtualKeyboardManager's demise implies that the keyboard is no
   // longer shown. Inform any listening `VirtualKeyboardController`s about
   // this state change.
   NotifyVisibilityChange(false,
-                         fuchsia::input::virtualkeyboard::VisibilityChangeReason::USER_INTERACTION);
+                         fuchsia_input_virtualkeyboard::VisibilityChangeReason::kUserInteraction);
 }
 
 std::variant<zx_koid_t, std::string> FidlBoundVirtualKeyboardCoordinator::ApplyFocusedRequest() {
-  if (!manager_binding_) {
+  if (!manager_) {
     return "no manager binding";
   }
   if (!focused_view_koid_.has_value()) {
@@ -228,8 +227,8 @@ std::variant<zx_koid_t, std::string> FidlBoundVirtualKeyboardCoordinator::ApplyF
   if (pending_config.empty()) {
     return "no pending config for focused_view_koid_ " + std::to_string(view_koid);
   }
-  manager_binding_->impl()->SetTypeAndVisibility(pending_config.mapped().text_type,
-                                                 pending_config.mapped().is_visible);
+  manager_->SetTypeAndVisibility(pending_config.mapped().text_type,
+                                 pending_config.mapped().is_visible);
   return view_koid;
 }
 

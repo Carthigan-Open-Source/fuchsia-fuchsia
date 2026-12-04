@@ -7,7 +7,6 @@
 #include <lib/syslog/cpp/macros.h>
 #include <zircon/types.h>
 
-#include <memory>
 #include <utility>
 
 #include "src/ui/bin/virtual_keyboard_manager/virtual_keyboard_coordinator.h"
@@ -16,7 +15,7 @@ namespace virtual_keyboard_manager {
 
 FidlBoundVirtualKeyboardController::FidlBoundVirtualKeyboardController(
     fxl::WeakPtr<VirtualKeyboardCoordinator> coordinator, zx_koid_t view_koid,
-    fuchsia::input::virtualkeyboard::TextType text_type)
+    fuchsia_input_virtualkeyboard::TextType text_type)
     : coordinator_(std::move(coordinator)),
       view_koid_(view_koid),
       text_type_(text_type),
@@ -24,38 +23,40 @@ FidlBoundVirtualKeyboardController::FidlBoundVirtualKeyboardController(
 
 FidlBoundVirtualKeyboardController::~FidlBoundVirtualKeyboardController() {}
 
-void FidlBoundVirtualKeyboardController::SetTextType(
-    fuchsia::input::virtualkeyboard::TextType text_type) {
+void FidlBoundVirtualKeyboardController::SetTextType(SetTextTypeRequest& request,
+                                                     SetTextTypeCompleter::Sync& completer) {
   FX_LOGS(INFO) << __FUNCTION__;
-  text_type_ = text_type;
+  text_type_ = request.text_type();
   NotifyCoordinator();
 }
 
-void FidlBoundVirtualKeyboardController::RequestShow() {
+void FidlBoundVirtualKeyboardController::RequestShow(RequestShowCompleter::Sync& completer) {
   FX_LOGS(INFO) << __FUNCTION__;
   want_visible_ = true;
   NotifyCoordinator();
   MaybeNotifyWatcher();
 }
 
-void FidlBoundVirtualKeyboardController::RequestHide() {
+void FidlBoundVirtualKeyboardController::RequestHide(RequestHideCompleter::Sync& completer) {
   FX_LOGS(INFO) << __FUNCTION__;
   want_visible_ = false;
   NotifyCoordinator();
   MaybeNotifyWatcher();
 }
 
-void FidlBoundVirtualKeyboardController::WatchVisibility(WatchVisibilityCallback callback) {
+void FidlBoundVirtualKeyboardController::WatchVisibility(
+    WatchVisibilityCompleter::Sync& completer) {
   FX_LOGS(INFO) << __FUNCTION__;
-  if (watch_callback_) {
+  if (watch_completer_.has_value()) {
     // Called with a watch already active. Resend the current value, so that
     // the old call doesn't hang forever.
     FX_DCHECK(last_sent_visible_ == want_visible_);
-    auto old_callback = std::move(watch_callback_);
-    watch_callback_ = std::move(callback);
-    old_callback(want_visible_);
+    auto old_completer = std::move(*watch_completer_);
+    watch_completer_.reset();
+    watch_completer_ = completer.ToAsync();
+    old_completer.Reply({{.is_visible = want_visible_}});
   } else {
-    watch_callback_ = std::move(callback);
+    watch_completer_ = completer.ToAsync();
     MaybeNotifyWatcher();
   }
 }
@@ -78,10 +79,11 @@ void FidlBoundVirtualKeyboardController::MaybeNotifyWatcher() {
                  << (last_sent_visible_.has_value()
                          ? (last_sent_visible_.value() ? "true" : "false")
                          : "(unset)");
-  if (watch_callback_ && want_visible_ != last_sent_visible_) {
-    auto callback = std::move(watch_callback_);
+  if (watch_completer_.has_value() && want_visible_ != last_sent_visible_) {
+    auto completer = std::move(*watch_completer_);
+    watch_completer_.reset();
     last_sent_visible_ = want_visible_;
-    callback(want_visible_);
+    completer.Reply({{.is_visible = want_visible_}});
   }
 }
 

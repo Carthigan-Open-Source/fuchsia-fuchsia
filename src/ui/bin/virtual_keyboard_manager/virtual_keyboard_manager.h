@@ -5,10 +5,10 @@
 #ifndef SRC_UI_BIN_VIRTUAL_KEYBOARD_MANAGER_VIRTUAL_KEYBOARD_MANAGER_H_
 #define SRC_UI_BIN_VIRTUAL_KEYBOARD_MANAGER_VIRTUAL_KEYBOARD_MANAGER_H_
 
-#include <fuchsia/input/virtualkeyboard/cpp/fidl.h>
+#include <fidl/fuchsia.input.virtualkeyboard/cpp/fidl.h>
 
-#include "fuchsia/ui/views/cpp/fidl.h"
-#include "lib/sys/cpp/component_context.h"
+#include <optional>
+
 #include "src/lib/fxl/memory/weak_ptr.h"
 
 namespace virtual_keyboard_manager {
@@ -16,22 +16,21 @@ namespace virtual_keyboard_manager {
 class VirtualKeyboardCoordinator;
 
 // Allows the virtual keyboard GUI to synchronize virtual keyboard state with the platform.
-class VirtualKeyboardManager : public fuchsia::input::virtualkeyboard::Manager {
+class VirtualKeyboardManager : public fidl::Server<fuchsia_input_virtualkeyboard::Manager> {
  public:
   explicit VirtualKeyboardManager(fxl::WeakPtr<VirtualKeyboardCoordinator> coordinator,
-                                  fuchsia::input::virtualkeyboard::TextType initial_text_type);
+                                  fuchsia_input_virtualkeyboard::TextType initial_text_type);
 
   // |fuchsia.input.virtualkeyboard.Manager|
   // Called either via IPC, or from unit tests.
-  void WatchTypeAndVisibility(WatchTypeAndVisibilityCallback callback) override;
-  void Notify(bool is_visible, fuchsia::input::virtualkeyboard::VisibilityChangeReason reason,
-              NotifyCallback callback) override;
+  void WatchTypeAndVisibility(WatchTypeAndVisibilityCompleter::Sync& completer) override;
+  void Notify(NotifyRequest& request, NotifyCompleter::Sync& completer) override;
 
   // Updates the desired TextType and visibility of the virtual keyboard, and
   // responds to the hanging get to WatchTypeAndVisibility(), if one exists.
   //
   // Called by VirtualKeyboardCoordinator.
-  void SetTypeAndVisibility(fuchsia::input::virtualkeyboard::TextType text_type, bool is_visible);
+  void SetTypeAndVisibility(fuchsia_input_virtualkeyboard::TextType text_type, bool is_visible);
 
   // Updates the desired visibility of the virtual keyboard, and responds
   // to the hanging get to WatchTypeAndVisibility(), if one exists.
@@ -41,7 +40,7 @@ class VirtualKeyboardManager : public fuchsia::input::virtualkeyboard::Manager {
 
  private:
   struct KeyboardConfig {
-    fuchsia::input::virtualkeyboard::TextType text_type;
+    fuchsia_input_virtualkeyboard::TextType text_type;
     bool is_visible;
     bool operator!=(const KeyboardConfig& other) const {
       return text_type != other.text_type || is_visible != other.is_visible;
@@ -50,7 +49,7 @@ class VirtualKeyboardManager : public fuchsia::input::virtualkeyboard::Manager {
 
   // Responds to the hanging get to WatchTypeAndVisibility(), iff
   // * there is a hanging get pending, and
-  // * pending_config_ difers from last_sent_config_
+  // * pending_config_ differs from last_sent_config_
   void MaybeNotifyWatcher();
 
   // The configuration last sent on the FIDL channel owned by `this`.
@@ -71,7 +70,7 @@ class VirtualKeyboardManager : public fuchsia::input::virtualkeyboard::Manager {
   std::optional<KeyboardConfig> pending_config_;
 
   fxl::WeakPtr<VirtualKeyboardCoordinator> coordinator_;
-  WatchTypeAndVisibilityCallback watch_callback_;
+  std::optional<WatchTypeAndVisibilityCompleter::Async> watch_completer_;
 };
 
 }  // namespace virtual_keyboard_manager

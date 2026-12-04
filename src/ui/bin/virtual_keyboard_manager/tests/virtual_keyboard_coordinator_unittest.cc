@@ -4,9 +4,8 @@
 
 #include "src/ui/bin/virtual_keyboard_manager/virtual_keyboard_coordinator.h"
 
-#include <fuchsia/input/virtualkeyboard/cpp/fidl.h>
-#include <lib/sys/cpp/component_context.h>
-#include <lib/sys/cpp/testing/component_context_provider.h>
+#include <fidl/fuchsia.input.virtualkeyboard/cpp/fidl.h>
+#include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/ui/scenic/cpp/view_ref_pair.h>
 #include <zircon/status.h>
@@ -28,12 +27,12 @@ class FakeVirtualKeyboardController : public VirtualKeyboardController {
   zx_koid_t view_koid() const override { return view_koid_; }
 
   // |fuchsia.input.virtualkeyboard.Controller|
-  void SetTextType(::fuchsia::input::virtualkeyboard::TextType text_type) override {
+  void SetTextType(SetTextTypeRequest& request, SetTextTypeCompleter::Sync& completer) override {
     FX_NOTIMPLEMENTED();
   }
-  void RequestShow() override { is_visible_ = true; }
-  void RequestHide() override { is_visible_ = false; }
-  void WatchVisibility(WatchVisibilityCallback callback) override { FX_NOTIMPLEMENTED(); }
+  void RequestShow(RequestShowCompleter::Sync& completer) override { is_visible_ = true; }
+  void RequestHide(RequestHideCompleter::Sync& completer) override { is_visible_ = false; }
+  void WatchVisibility(WatchVisibilityCompleter::Sync& completer) override { FX_NOTIMPLEMENTED(); }
 
   // |VirtualKeyboardController|
   void OnUserAction(UserAction action) override {
@@ -57,14 +56,14 @@ class FakeVirtualKeyboardController : public VirtualKeyboardController {
 
 class VirtualKeyboardCoordinatorTest : public gtest::TestLoopFixture {
  protected:
-  auto* context_provider() { return &context_provider_; }
+  auto* outgoing() { return &outgoing_; }
 
  private:
-  sys::testing::ComponentContextProvider context_provider_;
+  component::OutgoingDirectory outgoing_{dispatcher()};
 };
 
 TEST_F(VirtualKeyboardCoordinatorTest, CtorDoesNotCrash) {
-  FidlBoundVirtualKeyboardCoordinator coordinator(context_provider()->context());
+  FidlBoundVirtualKeyboardCoordinator coordinator(dispatcher(), outgoing());
 }
 
 // For tests exercising `Create()`, see virtual_keyboard_fidl_test.cc.
@@ -73,34 +72,34 @@ TEST_F(VirtualKeyboardCoordinatorTest, CtorDoesNotCrash) {
 // see virtual_keyboard_fidl_test.cc.
 
 TEST_F(VirtualKeyboardCoordinatorTest, NotifyVisibilityChangeDoesNotCrashWhenControllerIsNotBound) {
-  FidlBoundVirtualKeyboardCoordinator coordinator(context_provider()->context());
+  FidlBoundVirtualKeyboardCoordinator coordinator(dispatcher(), outgoing());
   coordinator.NotifyVisibilityChange(
-      false, fuchsia::input::virtualkeyboard::VisibilityChangeReason::USER_INTERACTION);
+      false, fuchsia_input_virtualkeyboard::VisibilityChangeReason::kUserInteraction);
 }
 
 TEST_F(VirtualKeyboardCoordinatorTest, NotifyVisibilityChangePropagatesUserChanges) {
-  FidlBoundVirtualKeyboardCoordinator coordinator(context_provider()->context());
-  scenic::ViewRefPair view_ref_pair = scenic::ViewRefPair::New();
+  FidlBoundVirtualKeyboardCoordinator coordinator(dispatcher(), outgoing());
+  scenic::cpp::ViewRefPair view_ref_pair = scenic::cpp::ViewRefPair::New();
   zx_info_handle_basic_t view_ref_info{};
   ASSERT_EQ(ZX_OK,
-            view_ref_pair.view_ref.reference.get_info(ZX_INFO_HANDLE_BASIC, &view_ref_info,
-                                                      sizeof(view_ref_info), nullptr, nullptr));
+            view_ref_pair.view_ref.reference().get_info(ZX_INFO_HANDLE_BASIC, &view_ref_info,
+                                                        sizeof(view_ref_info), nullptr, nullptr));
   auto controller = std::make_unique<FakeVirtualKeyboardController>(view_ref_info.koid);
   FakeVirtualKeyboardController* controller_ptr = controller.get();
   coordinator.SetControllerForTest(std::move(controller));
   coordinator.NotifyFocusChange(std::move(view_ref_pair.view_ref));
   coordinator.NotifyVisibilityChange(
-      false, fuchsia::input::virtualkeyboard::VisibilityChangeReason::USER_INTERACTION);
+      false, fuchsia_input_virtualkeyboard::VisibilityChangeReason::kUserInteraction);
   ASSERT_EQ(false, controller_ptr->is_visible());
 }
 
 TEST_F(VirtualKeyboardCoordinatorTest, NotifyVisibilityChangeDoesNotPropagateProgrammaticChanges) {
-  FidlBoundVirtualKeyboardCoordinator coordinator(context_provider()->context());
+  FidlBoundVirtualKeyboardCoordinator coordinator(dispatcher(), outgoing());
   auto controller = std::make_unique<FakeVirtualKeyboardController>();
   FakeVirtualKeyboardController* controller_ptr = controller.get();
   coordinator.SetControllerForTest(std::move(controller));
   coordinator.NotifyVisibilityChange(
-      false, fuchsia::input::virtualkeyboard::VisibilityChangeReason::PROGRAMMATIC);
+      false, fuchsia_input_virtualkeyboard::VisibilityChangeReason::kProgrammatic);
   ASSERT_EQ(std::nullopt, controller_ptr->is_visible());
 }
 
@@ -108,14 +107,14 @@ TEST_F(VirtualKeyboardCoordinatorTest, NotifyVisibilityChangeDoesNotPropagatePro
 // see virtual_keyboard_fidl_test.cc.
 
 TEST_F(VirtualKeyboardCoordinatorTest, RequestTypeAndVisibilityDoesNotCrash) {
-  FidlBoundVirtualKeyboardCoordinator coordinator(context_provider()->context());
-  scenic::ViewRefPair view_ref_pair = scenic::ViewRefPair::New();
+  FidlBoundVirtualKeyboardCoordinator coordinator(dispatcher(), outgoing());
+  scenic::cpp::ViewRefPair view_ref_pair = scenic::cpp::ViewRefPair::New();
   zx_info_handle_basic_t view_ref_info{};
   ASSERT_EQ(ZX_OK,
-            view_ref_pair.view_ref.reference.get_info(ZX_INFO_HANDLE_BASIC, &view_ref_info,
-                                                      sizeof(view_ref_info), nullptr, nullptr));
+            view_ref_pair.view_ref.reference().get_info(ZX_INFO_HANDLE_BASIC, &view_ref_info,
+                                                        sizeof(view_ref_info), nullptr, nullptr));
   coordinator.RequestTypeAndVisibility(
-      view_ref_info.koid, fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC, true);
+      view_ref_info.koid, fuchsia_input_virtualkeyboard::TextType::kAlphanumeric, true);
 }
 
 }  // namespace

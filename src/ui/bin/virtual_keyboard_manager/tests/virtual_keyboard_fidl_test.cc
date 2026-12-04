@@ -2,14 +2,19 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <fuchsia/input/virtualkeyboard/cpp/fidl.h>
-#include <fuchsia/ui/views/cpp/fidl.h>
-#include <lib/sys/cpp/component_context.h>
-#include <lib/sys/cpp/testing/component_context_provider.h>
+#include <fidl/fuchsia.input.virtualkeyboard/cpp/fidl.h>
+#include <fidl/fuchsia.io/cpp/wire.h>
+#include <fidl/fuchsia.ui.views/cpp/fidl.h>
+#include <lib/component/incoming/cpp/protocol.h>
+#include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/ui/scenic/cpp/view_ref_pair.h>
+#include <zircon/assert.h>
 #include <zircon/errors.h>
 #include <zircon/status.h>
 #include <zircon/types.h>
+
+#include <optional>
+#include <tuple>
 
 #include <gtest/gtest.h>
 
@@ -21,77 +26,115 @@ namespace virtual_keyboard_manager {
 namespace virtual_keyboard_fidl {
 namespace {
 
+template <typename Protocol>
+class ErrorRecorder : public fidl::AsyncEventHandler<Protocol> {
+ public:
+  void on_fidl_error(fidl::UnbindInfo error) override { status_ = error.status(); }
+  zx_status_t status() const { return status_; }
+
+ private:
+  zx_status_t status_ = ZX_OK;
+};
+
 // Tests the virtual keyboard subsystem through the FIDL interfaces exposed
 // by the objects that compose the subsystem.
 class VirtualKeyboardFidlTest : public gtest::TestLoopFixture {
  protected:
-  VirtualKeyboardFidlTest() : coordinator_(context_provider_.context()) {}
-
-  template <typename Interface>
-  void ConnectToPublicService(fidl::InterfaceRequest<Interface> request) {
-    context_provider_.ConnectToPublicService(std::move(request));
+  VirtualKeyboardFidlTest() : outgoing_(dispatcher()), coordinator_(dispatcher(), &outgoing_) {
+    auto [root_client, root_server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+    ZX_ASSERT(outgoing_.Serve(std::move(root_server)).is_ok());
+    auto [svc_client, svc_server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+    fidl::OneWayStatus status =
+        fidl::WireCall(root_client)
+            ->Open("svc",
+                   fuchsia_io::wire::kPermReadable | fuchsia_io::wire::Flags::kProtocolDirectory,
+                   {}, svc_server.TakeChannel());
+    ZX_ASSERT(status.ok());
+    svc_client_ = std::move(svc_client);
   }
 
-  auto CreateManagerClient() {
-    fuchsia::input::virtualkeyboard::ManagerPtr client;
-    ConnectToPublicService(client.NewRequest());
-    return client;
+  template <typename Protocol>
+  fidl::ClientEnd<Protocol> ConnectToPublicService() {
+    auto client_end = component::ConnectAt<Protocol>(svc_client_.borrow());
+    ZX_ASSERT(client_end.is_ok());
+    return std::move(*client_end);
   }
 
-  std::tuple<fuchsia::input::virtualkeyboard::ControllerPtr, fuchsia::ui::views::ViewRef,
-             fuchsia::ui::views::ViewRefControl>
-  CreateControllerClient(fuchsia::input::virtualkeyboard::TextType initial_text_type =
-                             fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC) {
+  auto CreateManagerClient(
+      fidl::AsyncEventHandler<fuchsia_input_virtualkeyboard::Manager>* event_handler = nullptr) {
+    return fidl::Client<fuchsia_input_virtualkeyboard::Manager>(
+        ConnectToPublicService<fuchsia_input_virtualkeyboard::Manager>(), dispatcher(),
+        event_handler);
+  }
+
+  std::tuple<fidl::Client<fuchsia_input_virtualkeyboard::Controller>, fuchsia_ui_views::ViewRef,
+             fuchsia_ui_views::ViewRefControl>
+  CreateControllerClient(
+      fidl::AsyncEventHandler<fuchsia_input_virtualkeyboard::Controller>* event_handler = nullptr,
+      fuchsia_input_virtualkeyboard::TextType initial_text_type =
+          fuchsia_input_virtualkeyboard::TextType::kAlphanumeric) {
     // Connect to `ControllerCreator` protocol.
-    fuchsia::input::virtualkeyboard::ControllerCreatorPtr controller_creator;
-    ConnectToPublicService(controller_creator.NewRequest());
+    fidl::Client<fuchsia_input_virtualkeyboard::ControllerCreator> controller_creator(
+        ConnectToPublicService<fuchsia_input_virtualkeyboard::ControllerCreator>(), dispatcher());
 
     // Create a `Controller`.
-    fuchsia::input::virtualkeyboard::ControllerPtr controller;
-    auto view_ref_pair = scenic::ViewRefPair::New();
-    controller_creator->Create(fidl::Clone(view_ref_pair.view_ref), initial_text_type,
-                               controller.NewRequest());
+    auto [controller_client, controller_server] =
+        fidl::Endpoints<fuchsia_input_virtualkeyboard::Controller>::Create();
+    auto view_ref_pair = scenic::cpp::ViewRefPair::New();
+    EXPECT_TRUE(controller_creator
+                    ->Create({{.view_ref = scenic::cpp::CloneViewRef(view_ref_pair.view_ref),
+                               .text_type = initial_text_type,
+                               .controller_request = std::move(controller_server)}})
+                    .is_ok());
 
-    return {std::move(controller), std::move(view_ref_pair.view_ref),
-            std::move(view_ref_pair.control_ref)};
+    return {fidl::Client<fuchsia_input_virtualkeyboard::Controller>(std::move(controller_client),
+                                                                    dispatcher(), event_handler),
+            std::move(view_ref_pair.view_ref), std::move(view_ref_pair.control_ref)};
   }
 
-  void UpdateFocusedView(fuchsia::ui::views::ViewRef focused_view) {
+  void UpdateFocusedView(fuchsia_ui_views::ViewRef focused_view) {
     coordinator_.NotifyFocusChange(std::move(focused_view));
   }
 
  private:
-  sys::testing::ComponentContextProvider context_provider_;
+  component::OutgoingDirectory outgoing_;
   FidlBoundVirtualKeyboardCoordinator coordinator_;
+  fidl::ClientEnd<fuchsia_io::Directory> svc_client_;
 };
 
 // Tests which verify that the virtual keyboard subsystem registers the `Discoverable`
 // protocols in the `fuchsia.input.virtualkeyboard` library.
 namespace protocol_registration {
 TEST_F(VirtualKeyboardFidlTest, RegistersControllerCreatorService) {
-  zx_status_t status = ZX_OK;
-  fuchsia::input::virtualkeyboard::ControllerCreatorPtr controller_creator;
-  ConnectToPublicService(controller_creator.NewRequest());
-  controller_creator.set_error_handler([&status](zx_status_t stat) { status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::ControllerCreator> creator_error;
+  fidl::Client<fuchsia_input_virtualkeyboard::ControllerCreator> controller_creator(
+      ConnectToPublicService<fuchsia_input_virtualkeyboard::ControllerCreator>(), dispatcher(),
+      &creator_error);
 
-  fuchsia::input::virtualkeyboard::ControllerPtr controller;
-  auto view_ref_pair = scenic::ViewRefPair::New();
-  controller_creator->Create(std::move(view_ref_pair.view_ref),
-                             fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC,
-                             controller.NewRequest());
+  auto [controller_client, controller_server] =
+      fidl::Endpoints<fuchsia_input_virtualkeyboard::Controller>::Create();
+  auto view_ref_pair = scenic::cpp::ViewRefPair::New();
+  ASSERT_TRUE(controller_creator
+                  ->Create({{.view_ref = std::move(view_ref_pair.view_ref),
+                             .text_type = fuchsia_input_virtualkeyboard::TextType::kAlphanumeric,
+                             .controller_request = std::move(controller_server)}})
+                  .is_ok());
   RunLoopUntilIdle();
-  ASSERT_EQ(ZX_OK, status) << "status = " << zx_status_get_string(status);
+  ASSERT_EQ(ZX_OK, creator_error.status())
+      << "status = " << zx_status_get_string(creator_error.status());
 }
 
 TEST_F(VirtualKeyboardFidlTest, RegistersManagerService) {
-  zx_status_t status = ZX_OK;
-  auto manager = CreateManagerClient();
-  ConnectToPublicService(manager.NewRequest());
-  manager.set_error_handler([&status](zx_status_t stat) { status = stat; });
-  manager->Notify(true, fuchsia::input::virtualkeyboard::VisibilityChangeReason::USER_INTERACTION,
-                  []() {});
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> manager_error;
+  auto manager = CreateManagerClient(&manager_error);
+  manager
+      ->Notify(
+          {{.is_visible = true,
+            .reason = fuchsia_input_virtualkeyboard::VisibilityChangeReason::kUserInteraction}})
+      .Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
   RunLoopUntilIdle();
-  ASSERT_EQ(ZX_OK, status) << "status = " << zx_status_get_string(status);
+  ASSERT_EQ(ZX_OK, manager_error.status())
+      << "status = " << zx_status_get_string(manager_error.status());
 }
 }  // namespace protocol_registration
 
@@ -104,81 +147,89 @@ TEST_F(VirtualKeyboardFidlTest, ClosingCreatorDoesNotCloseController) {
   // b) wants to be explicit about the lifetime of the ControllerCreator
 
   // Connect to `ControllerCreator` protocol.
-  fuchsia::input::virtualkeyboard::ControllerCreatorPtr controller_creator;
-  ConnectToPublicService(controller_creator.NewRequest());
+  fidl::Client<fuchsia_input_virtualkeyboard::ControllerCreator> controller_creator(
+      ConnectToPublicService<fuchsia_input_virtualkeyboard::ControllerCreator>(), dispatcher());
 
   // Create controller.
-  zx_status_t controller_status = ZX_OK;
-  fuchsia::input::virtualkeyboard::ControllerPtr controller;
-  auto view_ref_pair1 = scenic::ViewRefPair::New();
-  controller_creator->Create(std::move(view_ref_pair1.view_ref),
-                             fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC,
-                             controller.NewRequest());
-  controller.set_error_handler(
-      [&controller_status](zx_status_t stat) { controller_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> controller_error;
+  auto [controller_client, controller_server] =
+      fidl::Endpoints<fuchsia_input_virtualkeyboard::Controller>::Create();
+  fidl::Client<fuchsia_input_virtualkeyboard::Controller> controller(
+      std::move(controller_client), dispatcher(), &controller_error);
+  auto view_ref_pair1 = scenic::cpp::ViewRefPair::New();
+  ASSERT_TRUE(controller_creator
+                  ->Create({{.view_ref = std::move(view_ref_pair1.view_ref),
+                             .text_type = fuchsia_input_virtualkeyboard::TextType::kAlphanumeric,
+                             .controller_request = std::move(controller_server)}})
+                  .is_ok());
   RunLoopUntilIdle();
 
   // Close the `ControllerCreator` connection.
-  controller_creator.Unbind();
+  controller_creator = {};
   RunLoopUntilIdle();
 
   // Call a method on the `Controller`, and verify no error occurred.
-  controller->RequestShow();
+  ASSERT_TRUE(controller->RequestShow().is_ok());
   RunLoopUntilIdle();
-  ASSERT_EQ(ZX_OK, controller_status) << "status = " << zx_status_get_string(controller_status);
+  ASSERT_EQ(ZX_OK, controller_error.status())
+      << "status = " << zx_status_get_string(controller_error.status());
 }
 
 TEST_F(VirtualKeyboardFidlTest, MultipleControllersAreSupported) {
   // Create first controller.
-  zx_status_t controller1_status = ZX_OK;
-  auto [controller1, view_ref1, view_ref_control1] = CreateControllerClient();
-  controller1.set_error_handler(
-      [&controller1_status](zx_status_t stat) { controller1_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> controller1_error;
+  auto [controller1, view_ref1, view_ref_control1] = CreateControllerClient(&controller1_error);
   RunLoopUntilIdle();
 
   // Create second controller.
-  zx_status_t controller2_status = ZX_OK;
-  auto [controller2, view_ref2, view_ref_control2] = CreateControllerClient();
-  controller2.set_error_handler(
-      [&controller2_status](zx_status_t stat) { controller2_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> controller2_error;
+  auto [controller2, view_ref2, view_ref_control2] = CreateControllerClient(&controller2_error);
   RunLoopUntilIdle();
 
-  // Verify that te first controller can invoke a method.
-  controller1->RequestShow();
+  // Verify that the first controller can invoke a method.
+  ASSERT_TRUE(controller1->RequestShow().is_ok());
   RunLoopUntilIdle();
-  ASSERT_EQ(ZX_OK, controller1_status) << "status = " << zx_status_get_string(controller1_status);
+  ASSERT_EQ(ZX_OK, controller1_error.status())
+      << "status = " << zx_status_get_string(controller1_error.status());
 
   // Verify that the second controller can invoke a method.
-  controller2->RequestHide();
+  ASSERT_TRUE(controller2->RequestHide().is_ok());
   RunLoopUntilIdle();
-  ASSERT_EQ(ZX_OK, controller2_status) << "status = " << zx_status_get_string(controller2_status);
+  ASSERT_EQ(ZX_OK, controller2_error.status())
+      << "status = " << zx_status_get_string(controller2_error.status());
 }
 
 TEST_F(VirtualKeyboardFidlTest, DuplicateControllerForSameViewRefFails) {
-  fuchsia::input::virtualkeyboard::ControllerCreatorPtr controller_creator;
-  ConnectToPublicService(controller_creator.NewRequest());
+  fidl::Client<fuchsia_input_virtualkeyboard::ControllerCreator> controller_creator(
+      ConnectToPublicService<fuchsia_input_virtualkeyboard::ControllerCreator>(), dispatcher());
 
-  auto view_ref_pair = scenic::ViewRefPair::New();
+  auto view_ref_pair = scenic::cpp::ViewRefPair::New();
 
-  fuchsia::input::virtualkeyboard::ControllerPtr controller1;
-  controller_creator->Create(fidl::Clone(view_ref_pair.view_ref),
-                             fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC,
-                             controller1.NewRequest());
-  zx_status_t controller1_status = ZX_OK;
-  controller1.set_error_handler(
-      [&controller1_status](zx_status_t stat) { controller1_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> controller1_error;
+  auto [controller1_client, controller1_server] =
+      fidl::Endpoints<fuchsia_input_virtualkeyboard::Controller>::Create();
+  fidl::Client<fuchsia_input_virtualkeyboard::Controller> controller1(
+      std::move(controller1_client), dispatcher(), &controller1_error);
+  ASSERT_TRUE(controller_creator
+                  ->Create({{.view_ref = scenic::cpp::CloneViewRef(view_ref_pair.view_ref),
+                             .text_type = fuchsia_input_virtualkeyboard::TextType::kAlphanumeric,
+                             .controller_request = std::move(controller1_server)}})
+                  .is_ok());
 
-  fuchsia::input::virtualkeyboard::ControllerPtr controller2;
-  controller_creator->Create(fidl::Clone(view_ref_pair.view_ref),
-                             fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC,
-                             controller2.NewRequest());
-  zx_status_t controller2_status = ZX_OK;
-  controller2.set_error_handler(
-      [&controller2_status](zx_status_t stat) { controller2_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> controller2_error;
+  auto [controller2_client, controller2_server] =
+      fidl::Endpoints<fuchsia_input_virtualkeyboard::Controller>::Create();
+  fidl::Client<fuchsia_input_virtualkeyboard::Controller> controller2(
+      std::move(controller2_client), dispatcher(), &controller2_error);
+  ASSERT_TRUE(controller_creator
+                  ->Create({{.view_ref = scenic::cpp::CloneViewRef(view_ref_pair.view_ref),
+                             .text_type = fuchsia_input_virtualkeyboard::TextType::kAlphanumeric,
+                             .controller_request = std::move(controller2_server)}})
+                  .is_ok());
 
   RunLoopUntilIdle();
-  ASSERT_EQ(ZX_OK, controller1_status);
-  ASSERT_EQ(ZX_ERR_ALREADY_EXISTS, controller2_status);
+  ASSERT_EQ(ZX_OK, controller1_error.status());
+  ASSERT_EQ(ZX_ERR_ALREADY_EXISTS, controller2_error.status());
 }
 }  // namespace fuchsia_input_virtualkeyboard_controller_connections
 
@@ -194,41 +245,40 @@ namespace fuchsia_input_virtualkeyboard_controller_methods {
 
 TEST_F(VirtualKeyboardFidlTest, SetTextTypeDoesNotError) {
   // Create controller.
-  zx_status_t controller_status = ZX_OK;
-  auto [controller, view_ref, view_ref_control] = CreateControllerClient();
-  controller.set_error_handler(
-      [&controller_status](zx_status_t stat) { controller_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> controller_error;
+  auto [controller, view_ref, view_ref_control] = CreateControllerClient(&controller_error);
 
   // Invoke SetTextType(), and verify there is no error on the channel.
-  controller->SetTextType(fuchsia::input::virtualkeyboard::TextType::PHONE);
+  ASSERT_TRUE(
+      controller->SetTextType({{.text_type = fuchsia_input_virtualkeyboard::TextType::kPhone}})
+          .is_ok());
   RunLoopUntilIdle();
-  ASSERT_EQ(ZX_OK, controller_status) << "status = " << zx_status_get_string(controller_status);
+  ASSERT_EQ(ZX_OK, controller_error.status())
+      << "status = " << zx_status_get_string(controller_error.status());
 }
 
 TEST_F(VirtualKeyboardFidlTest, RequestShowDoesNotError) {
   // Create controller.
-  zx_status_t controller_status = ZX_OK;
-  auto [controller, view_ref, view_ref_control] = CreateControllerClient();
-  controller.set_error_handler(
-      [&controller_status](zx_status_t stat) { controller_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> controller_error;
+  auto [controller, view_ref, view_ref_control] = CreateControllerClient(&controller_error);
 
   // Invoke RequestShow(), and verify there is no error on the channel.
-  controller->RequestShow();
+  ASSERT_TRUE(controller->RequestShow().is_ok());
   RunLoopUntilIdle();
-  ASSERT_EQ(ZX_OK, controller_status) << "status = " << zx_status_get_string(controller_status);
+  ASSERT_EQ(ZX_OK, controller_error.status())
+      << "status = " << zx_status_get_string(controller_error.status());
 }
 
 TEST_F(VirtualKeyboardFidlTest, RequestHideDoesNotError) {
   // Create controller.
-  zx_status_t controller_status = ZX_OK;
-  auto [controller, view_ref, view_ref_control] = CreateControllerClient();
-  controller.set_error_handler(
-      [&controller_status](zx_status_t stat) { controller_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> controller_error;
+  auto [controller, view_ref, view_ref_control] = CreateControllerClient(&controller_error);
 
   // Invoke RequestHide(), and verify there is no error on the channel.
-  controller->RequestHide();
+  ASSERT_TRUE(controller->RequestHide().is_ok());
   RunLoopUntilIdle();
-  ASSERT_EQ(ZX_OK, controller_status) << "status = " << zx_status_get_string(controller_status);
+  ASSERT_EQ(ZX_OK, controller_error.status())
+      << "status = " << zx_status_get_string(controller_error.status());
 }
 
 TEST_F(VirtualKeyboardFidlTest, WatchVisibility_FirstCallReturnsImmediately) {
@@ -237,8 +287,10 @@ TEST_F(VirtualKeyboardFidlTest, WatchVisibility_FirstCallReturnsImmediately) {
 
   // Send watch.
   bool got_watch_visibility_result = false;
-  controller->WatchVisibility(
-      [&got_watch_visibility_result](bool vis) { got_watch_visibility_result = true; });
+  controller->WatchVisibility().Then([&got_watch_visibility_result](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    got_watch_visibility_result = true;
+  });
   RunLoopUntilIdle();
 
   // Verify watch completed immediately.
@@ -247,42 +299,45 @@ TEST_F(VirtualKeyboardFidlTest, WatchVisibility_FirstCallReturnsImmediately) {
 
 TEST_F(VirtualKeyboardFidlTest, WatchVisibility_SecondCallHangs) {
   // Create controller.
-  zx_status_t controller_status = ZX_OK;
-  auto [controller, view_ref, view_ref_control] = CreateControllerClient();
-  controller.set_error_handler(
-      [&controller_status](zx_status_t stat) { controller_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> controller_error;
+  auto [controller, view_ref, view_ref_control] = CreateControllerClient(&controller_error);
 
   // Send first watch, which completes immediately.
-  controller->WatchVisibility([](bool vis) {});
+  controller->WatchVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
   RunLoopUntilIdle();
 
   // Send second watch, which hangs.
   bool got_watch_visibility_result = false;
-  controller->WatchVisibility(
-      [&got_watch_visibility_result](bool vis) { got_watch_visibility_result = true; });
+  controller->WatchVisibility().Then([&got_watch_visibility_result](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    got_watch_visibility_result = true;
+  });
   RunLoopUntilIdle();
   ASSERT_FALSE(got_watch_visibility_result);
-  ASSERT_EQ(ZX_OK, controller_status) << "status = " << zx_status_get_string(controller_status);
+  ASSERT_EQ(ZX_OK, controller_error.status())
+      << "status = " << zx_status_get_string(controller_error.status());
 }
 
 TEST_F(VirtualKeyboardFidlTest, WatchVisibility_SecondCallIsResolvedByOwnRequestShow) {
   // Create controller.
   auto [controller, view_ref, view_ref_control] = CreateControllerClient();
-  UpdateFocusedView(fidl::Clone(view_ref));
+  UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref));
 
   // Send first watch, which completes immediately.
-  controller->WatchVisibility([](bool vis) {});
+  controller->WatchVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
   RunLoopUntilIdle();
 
   // Second second watch, and let it hang.
   bool got_watch_visibility_result = false;
-  controller->WatchVisibility(
-      [&got_watch_visibility_result](bool vis) { got_watch_visibility_result = true; });
+  controller->WatchVisibility().Then([&got_watch_visibility_result](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    got_watch_visibility_result = true;
+  });
   RunLoopUntilIdle();
 
   // Request the keyboard to be shown. This changes the state of the keyboard, since
   // the default state is hidden.
-  controller->RequestShow();
+  ASSERT_TRUE(controller->RequestShow().is_ok());
   RunLoopUntilIdle();
 
   // Verify that the watch completed.
@@ -295,52 +350,58 @@ TEST_F(VirtualKeyboardFidlTest, WatchVisibility_SecondCallIsResolvedByOwnRequest
 
 TEST_F(VirtualKeyboardFidlTest, WatchVisibility_SecondCallIsNotResolvedByOwnRequestHide) {
   // Create controller.
-  zx_status_t controller_status = ZX_OK;
-  auto [controller, view_ref, view_ref_control] = CreateControllerClient();
-  controller.set_error_handler(
-      [&controller_status](zx_status_t stat) { controller_status = stat; });
-  UpdateFocusedView(fidl::Clone(view_ref));
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> controller_error;
+  auto [controller, view_ref, view_ref_control] = CreateControllerClient(&controller_error);
+  UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref));
 
   // Send first watch, which completes immediately.
-  controller->WatchVisibility([](bool vis) {});
+  controller->WatchVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
   RunLoopUntilIdle();
 
   // Second second watch, and let it hang.
   bool got_watch_visibility_result = false;
-  controller->WatchVisibility(
-      [&got_watch_visibility_result](bool vis) { got_watch_visibility_result = true; });
+  controller->WatchVisibility().Then([&got_watch_visibility_result](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    got_watch_visibility_result = true;
+  });
   RunLoopUntilIdle();
 
   // Request the keyboard to be hidden. This does _not_ change the state of the keyboard,
   // since the default state is also hidden.
-  controller->RequestHide();
+  ASSERT_TRUE(controller->RequestHide().is_ok());
   RunLoopUntilIdle();
 
   // Verify that the watch did not complete.
   ASSERT_FALSE(got_watch_visibility_result);
-  ASSERT_EQ(ZX_OK, controller_status) << "status = " << zx_status_get_string(controller_status);
+  ASSERT_EQ(ZX_OK, controller_error.status())
+      << "status = " << zx_status_get_string(controller_error.status());
 }
 
 TEST_F(VirtualKeyboardFidlTest,
        WatchVisibility_SecondCallIsResolvedByManagerReportOfUserInteraction) {
   // Create controller.
   auto [controller, view_ref, view_ref_control] = CreateControllerClient();
-  UpdateFocusedView(fidl::Clone(view_ref));
+  UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref));
 
   // Send first watch, which completes immediately.
-  controller->WatchVisibility([](bool vis) {});
+  controller->WatchVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
   RunLoopUntilIdle();
 
   // Second second watch, and let it hang.
   bool got_watch_visibility_result = false;
-  controller->WatchVisibility(
-      [&got_watch_visibility_result](bool vis) { got_watch_visibility_result = true; });
+  controller->WatchVisibility().Then([&got_watch_visibility_result](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    got_watch_visibility_result = true;
+  });
   RunLoopUntilIdle();
 
   // Create Manager, and call Notify().
   auto manager = CreateManagerClient();
-  manager->Notify(true, fuchsia::input::virtualkeyboard::VisibilityChangeReason::USER_INTERACTION,
-                  []() {});
+  manager
+      ->Notify(
+          {{.is_visible = true,
+            .reason = fuchsia_input_virtualkeyboard::VisibilityChangeReason::kUserInteraction}})
+      .Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
   RunLoopUntilIdle();
 
   // Verify that the watch completed.
@@ -352,24 +413,33 @@ TEST_F(VirtualKeyboardFidlTest, WatchVisibility_OnlyFocusedControllerIsToldOfUse
   auto [controller1, view_ref1, view_ref_control1] = CreateControllerClient();
   auto [controller2, view_ref2, view_ref_control2] = CreateControllerClient();
 
-  UpdateFocusedView(fidl::Clone(view_ref1));
+  UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref1));
 
   // Send first watch for each controller, which completes immediately.
-  controller1->WatchVisibility([](bool vis) {});
-  controller2->WatchVisibility([](bool vis) {});
+  controller1->WatchVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
+  controller2->WatchVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
   RunLoopUntilIdle();
 
   // Second second watch on each controller, and let them hang.
   bool c1_got_watch_visibility_result = false;
   bool c2_got_watch_visibility_result = false;
-  controller1->WatchVisibility([&](bool vis) { c1_got_watch_visibility_result = true; });
-  controller2->WatchVisibility([&](bool vis) { c2_got_watch_visibility_result = true; });
+  controller1->WatchVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    c1_got_watch_visibility_result = true;
+  });
+  controller2->WatchVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    c2_got_watch_visibility_result = true;
+  });
   RunLoopUntilIdle();
 
   // Create Manager, and call Notify().
   auto manager = CreateManagerClient();
-  manager->Notify(true, fuchsia::input::virtualkeyboard::VisibilityChangeReason::USER_INTERACTION,
-                  []() {});
+  manager
+      ->Notify(
+          {{.is_visible = true,
+            .reason = fuchsia_input_virtualkeyboard::VisibilityChangeReason::kUserInteraction}})
+      .Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
   RunLoopUntilIdle();
 
   // Verify that only the focused controller received the notification.
@@ -383,37 +453,46 @@ TEST_F(VirtualKeyboardFidlTest, WatchVisibility_OnlyFocusedControllerIsToldOfUse
 namespace fuchsia_input_virtualkeyboard_manager_connections {
 TEST_F(VirtualKeyboardFidlTest, FirstManagerClientHasPriority) {
   // First client tries to connect.
-  zx_status_t client1_status = ZX_OK;
-  auto client1 = CreateManagerClient();
-  client1.set_error_handler([&client1_status](zx_status_t stat) { client1_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> client1_error;
+  auto client1 = CreateManagerClient(&client1_error);
   RunLoopUntilIdle();
 
   // Second client tries to connect.
-  zx_status_t client2_status = ZX_OK;
-  auto client2 = CreateManagerClient();
-  client2.set_error_handler([&client2_status](zx_status_t stat) { client2_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> client2_error;
+  auto client2 = CreateManagerClient(&client2_error);
   RunLoopUntilIdle();
 
   // Both clients try to call `Notify()`.
-  client1->Notify(true, fuchsia::input::virtualkeyboard::VisibilityChangeReason::USER_INTERACTION,
-                  []() {});
-  client2->Notify(true, fuchsia::input::virtualkeyboard::VisibilityChangeReason::USER_INTERACTION,
-                  []() {});
+  client1
+      ->Notify(
+          {{.is_visible = true,
+            .reason = fuchsia_input_virtualkeyboard::VisibilityChangeReason::kUserInteraction}})
+      .Then([](auto& result) {});
+  client2
+      ->Notify(
+          {{.is_visible = true,
+            .reason = fuchsia_input_virtualkeyboard::VisibilityChangeReason::kUserInteraction}})
+      .Then([](auto& result) {});
+  RunLoopUntilIdle();
 
-  ASSERT_EQ(ZX_OK, client1_status) << "status = " << zx_status_get_string(client1_status);
-  ASSERT_NE(ZX_OK, client2_status) << "status = " << zx_status_get_string(client2_status);
+  ASSERT_EQ(ZX_OK, client1_error.status())
+      << "status = " << zx_status_get_string(client1_error.status());
+  ASSERT_NE(ZX_OK, client2_error.status())
+      << "status = " << zx_status_get_string(client2_error.status());
 }
 
 TEST_F(VirtualKeyboardFidlTest, NewManagerClientCanConnectAndNotifyAfterFirstDisconnects) {
   {
     // First client connects and calls Notify().
-    zx_status_t status = ZX_OK;
-    auto client = CreateManagerClient();
-    client.set_error_handler([&status](zx_status_t stat) { status = stat; });
-    client->Notify(true, fuchsia::input::virtualkeyboard::VisibilityChangeReason::USER_INTERACTION,
-                   []() {});
+    ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> status;
+    auto client = CreateManagerClient(&status);
+    client
+        ->Notify(
+            {{.is_visible = true,
+              .reason = fuchsia_input_virtualkeyboard::VisibilityChangeReason::kUserInteraction}})
+        .Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
     RunLoopUntilIdle();
-    ASSERT_EQ(ZX_OK, status) << "status = " << zx_status_get_string(status);
+    ASSERT_EQ(ZX_OK, status.status()) << "status = " << zx_status_get_string(status.status());
   }
 
   // Run event loop, to process side-effects of `client` going away.
@@ -421,30 +500,33 @@ TEST_F(VirtualKeyboardFidlTest, NewManagerClientCanConnectAndNotifyAfterFirstDis
 
   {
     // Second client connects and calls Notify().
-    zx_status_t status = ZX_OK;
-    auto client = CreateManagerClient();
-    client.set_error_handler([&status](zx_status_t stat) { status = stat; });
-    client->Notify(true, fuchsia::input::virtualkeyboard::VisibilityChangeReason::USER_INTERACTION,
-                   []() {});
+    ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> status;
+    auto client = CreateManagerClient(&status);
+    client
+        ->Notify(
+            {{.is_visible = true,
+              .reason = fuchsia_input_virtualkeyboard::VisibilityChangeReason::kUserInteraction}})
+        .Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
     RunLoopUntilIdle();
-    ASSERT_EQ(ZX_OK, status) << "status = " << zx_status_get_string(status);
+    ASSERT_EQ(ZX_OK, status.status()) << "status = " << zx_status_get_string(status.status());
   }
 }
 
 TEST_F(VirtualKeyboardFidlTest, NewManagerClientCanConnectAndWatchAfterFirstDisconnects) {
   {
     // Create first Manager client, and have the client call WatchTypeAndVisibility().
-    zx_status_t status = ZX_OK;
-    auto client = CreateManagerClient();
+    ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> status;
+    auto client = CreateManagerClient(&status);
     bool did_watch_complete = false;
-    client.set_error_handler([&status](zx_status_t stat) { status = stat; });
-    client->WatchTypeAndVisibility([&did_watch_complete](fuchsia::input::virtualkeyboard::TextType,
-                                                         bool) { did_watch_complete = true; });
+    client->WatchTypeAndVisibility().Then([&did_watch_complete](auto& result) {
+      EXPECT_TRUE(result.is_ok());
+      did_watch_complete = true;
+    });
 
     // Manager client connection should be ok, and the client's WatchTypeAndVisibility() call
     // should have returned.
     RunLoopUntilIdle();
-    ASSERT_EQ(ZX_OK, status) << "status = " << zx_status_get_string(status);
+    ASSERT_EQ(ZX_OK, status.status()) << "status = " << zx_status_get_string(status.status());
     ASSERT_TRUE(did_watch_complete);
   }
 
@@ -453,64 +535,74 @@ TEST_F(VirtualKeyboardFidlTest, NewManagerClientCanConnectAndWatchAfterFirstDisc
 
   {
     // Create second Manager client, and have the client call WatchTypeAndVisibility().
-    zx_status_t status = ZX_OK;
-    auto client = CreateManagerClient();
+    ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> status;
+    auto client = CreateManagerClient(&status);
     bool did_watch_complete = false;
-    client.set_error_handler([&status](zx_status_t stat) { status = stat; });
-    client->WatchTypeAndVisibility([&did_watch_complete](fuchsia::input::virtualkeyboard::TextType,
-                                                         bool) { did_watch_complete = true; });
+    client->WatchTypeAndVisibility().Then([&did_watch_complete](auto& result) {
+      EXPECT_TRUE(result.is_ok());
+      did_watch_complete = true;
+    });
 
     // Manager client connection should be ok, and the client's WatchTypeAndVisibility() call
     // should have returned.
     RunLoopUntilIdle();
-    ASSERT_EQ(ZX_OK, status) << "status = " << zx_status_get_string(status);
+    ASSERT_EQ(ZX_OK, status.status()) << "status = " << zx_status_get_string(status.status());
     ASSERT_TRUE(did_watch_complete);
   }
 }
 
 TEST_F(VirtualKeyboardFidlTest, ManagerDisconnectsOnConcurrentWatches) {
   // Connect client.
-  zx_status_t status = ZX_OK;
-  auto client = CreateManagerClient();
-  client.set_error_handler([&status](zx_status_t stat) { status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> status;
+  auto client = CreateManagerClient(&status);
 
   // Send first watch, which completes immediately.
-  client->WatchTypeAndVisibility([](fuchsia::input::virtualkeyboard::TextType, bool) {});
+  client->WatchTypeAndVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
   RunLoopUntilIdle();
 
   // Now, set up two concurrent watches.
-  client->WatchTypeAndVisibility([](fuchsia::input::virtualkeyboard::TextType, bool) {});
-  client->WatchTypeAndVisibility([](fuchsia::input::virtualkeyboard::TextType, bool) {});
+  client->WatchTypeAndVisibility().Then([](auto& result) {});
+  client->WatchTypeAndVisibility().Then([](auto& result) {});
   RunLoopUntilIdle();
 
   // Verify that the channel was closed, with the expected epitaph.
-  ASSERT_EQ(ZX_ERR_BAD_STATE, status) << "status = " << zx_status_get_string(status);
+  ASSERT_EQ(ZX_ERR_BAD_STATE, status.status())
+      << "status = " << zx_status_get_string(status.status());
 }
 
 TEST_F(VirtualKeyboardFidlTest, ClientDisconnectionNotifiesControllersThatKeyboardIsHidden) {
   // Create controller, and set visibility to true.
   auto [controller, view_ref, view_ref_control] = CreateControllerClient();
-  UpdateFocusedView(fidl::Clone(view_ref));
-  controller->RequestShow();
+  UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref));
+  ASSERT_TRUE(controller->RequestShow().is_ok());
   RunLoopUntilIdle();
 
   // Send a watch request, which will complete immediately.
   std::optional<bool> first_watcher_visibility;
-  controller->WatchVisibility(
-      [&first_watcher_visibility](bool vis) { first_watcher_visibility = vis; });
+  controller->WatchVisibility().Then([&first_watcher_visibility](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    if (result.is_ok()) {
+      first_watcher_visibility = result->is_visible();
+    }
+  });
   RunLoopUntilIdle();
   ASSERT_EQ(true, first_watcher_visibility);
 
   // Create manager.
-  std::optional<fuchsia::input::virtualkeyboard::ManagerPtr> manager = CreateManagerClient();
+  std::optional<fidl::Client<fuchsia_input_virtualkeyboard::Manager>> manager =
+      CreateManagerClient();
 
   // Set up a watch.
   std::optional<bool> second_visibility_result;
-  controller->WatchVisibility(
-      [&second_visibility_result](bool vis) { second_visibility_result = vis; });
+  controller->WatchVisibility().Then([&second_visibility_result](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    if (result.is_ok()) {
+      second_visibility_result = result->is_visible();
+    }
+  });
   RunLoopUntilIdle();
 
-  // Disconnect the maanger.
+  // Disconnect the manager.
   manager.reset();
   RunLoopUntilIdle();
 
@@ -523,22 +615,24 @@ TEST_F(VirtualKeyboardFidlTest, NewManagerClientCanConnectAfterFirstIsDisconnect
   auto client1 = CreateManagerClient();
 
   // Send first watch, which completes immediately.
-  client1->WatchTypeAndVisibility([](fuchsia::input::virtualkeyboard::TextType, bool) {});
+  client1->WatchTypeAndVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
   RunLoopUntilIdle();
 
   // Set up two concurrent watches, to force closure of client1.
-  client1->WatchTypeAndVisibility([](fuchsia::input::virtualkeyboard::TextType, bool) {});
-  client1->WatchTypeAndVisibility([](fuchsia::input::virtualkeyboard::TextType, bool) {});
+  client1->WatchTypeAndVisibility().Then([](auto& result) {});
+  client1->WatchTypeAndVisibility().Then([](auto& result) {});
   RunLoopUntilIdle();
 
   // Second client connects and calls Notify().
-  zx_status_t status = ZX_OK;
-  auto client2 = CreateManagerClient();
-  client2.set_error_handler([&status](zx_status_t stat) { status = stat; });
-  client2->Notify(true, fuchsia::input::virtualkeyboard::VisibilityChangeReason::USER_INTERACTION,
-                  []() {});
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> status;
+  auto client2 = CreateManagerClient(&status);
+  client2
+      ->Notify(
+          {{.is_visible = true,
+            .reason = fuchsia_input_virtualkeyboard::VisibilityChangeReason::kUserInteraction}})
+      .Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
   RunLoopUntilIdle();
-  ASSERT_EQ(ZX_OK, status) << "status = " << zx_status_get_string(status);
+  ASSERT_EQ(ZX_OK, status.status()) << "status = " << zx_status_get_string(status.status());
 }
 }  // namespace fuchsia_input_virtualkeyboard_manager_connections
 
@@ -555,29 +649,32 @@ namespace fuchsia_input_virtualkeyboard_manager_methods {
 TEST_F(VirtualKeyboardFidlTest, WatchTypeAndVisibility_FirstCallReturnsImmediately) {
   auto manager = CreateManagerClient();
   bool was_called = false;
-  manager->WatchTypeAndVisibility([&](fuchsia::input::virtualkeyboard::TextType reason,
-                                      bool is_visible) { was_called = true; });
+  manager->WatchTypeAndVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    was_called = true;
+  });
   RunLoopUntilIdle();
   ASSERT_TRUE(was_called);
 }
 
 TEST_F(VirtualKeyboardFidlTest, WatchTypeAndVisibility_SecondCallHangs) {
   // Create manager.
-  zx_status_t manager_status = ZX_OK;
-  auto manager = CreateManagerClient();
-  manager.set_error_handler([&](zx_status_t stat) { manager_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> manager_status;
+  auto manager = CreateManagerClient(&manager_status);
 
   // Send first watch, which completes immediately.
-  manager->WatchTypeAndVisibility(
-      [](fuchsia::input::virtualkeyboard::TextType reason, bool is_visible) {});
+  manager->WatchTypeAndVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
 
   // Send second watch, which hangs.
   bool was_called = false;
-  manager->WatchTypeAndVisibility([&](fuchsia::input::virtualkeyboard::TextType reason,
-                                      bool is_visible) { was_called = true; });
+  manager->WatchTypeAndVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    was_called = true;
+  });
   RunLoopUntilIdle();
   ASSERT_FALSE(was_called);
-  ASSERT_EQ(ZX_OK, manager_status) << "status = " << zx_status_get_string(manager_status);
+  ASSERT_EQ(ZX_OK, manager_status.status())
+      << "status = " << zx_status_get_string(manager_status.status());
 }
 
 TEST_F(VirtualKeyboardFidlTest, WatchTypeAndVisibility_SecondCallIsResolvedByRequestShow) {
@@ -585,20 +682,21 @@ TEST_F(VirtualKeyboardFidlTest, WatchTypeAndVisibility_SecondCallIsResolvedByReq
   auto manager = CreateManagerClient();
 
   // Send first watch, which completes immediately.
-  manager->WatchTypeAndVisibility(
-      [](fuchsia::input::virtualkeyboard::TextType reason, bool is_visible) {});
+  manager->WatchTypeAndVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
 
   // Send second watch, which hangs.
   bool was_called = false;
-  manager->WatchTypeAndVisibility([&](fuchsia::input::virtualkeyboard::TextType reason,
-                                      bool is_visible) { was_called = true; });
+  manager->WatchTypeAndVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    was_called = true;
+  });
   RunLoopUntilIdle();
 
   // Create a Controller, and ask for the keyboard to be shown. This changes the state of
   // the keyboard, since the default state is hidden.
   auto [controller, view_ref, view_ref_control] = CreateControllerClient();
-  UpdateFocusedView(fidl::Clone(view_ref));
-  controller->RequestShow();
+  UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref));
+  ASSERT_TRUE(controller->RequestShow().is_ok());
   RunLoopUntilIdle();
 
   ASSERT_TRUE(was_called);
@@ -606,29 +704,30 @@ TEST_F(VirtualKeyboardFidlTest, WatchTypeAndVisibility_SecondCallIsResolvedByReq
 
 TEST_F(VirtualKeyboardFidlTest, WatchTypeAndVisibility_SecondCallIsNotResolvedByRequestHide) {
   // Create manager.
-  zx_status_t manager_status = ZX_OK;
-  auto manager = CreateManagerClient();
-  manager.set_error_handler([&](zx_status_t stat) { manager_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> manager_status;
+  auto manager = CreateManagerClient(&manager_status);
 
   // Send first watch, which completes immediately.
-  manager->WatchTypeAndVisibility(
-      [](fuchsia::input::virtualkeyboard::TextType reason, bool is_visible) {});
+  manager->WatchTypeAndVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
 
   // Send second watch, which hangs.
   bool was_called = false;
-  manager->WatchTypeAndVisibility([&](fuchsia::input::virtualkeyboard::TextType reason,
-                                      bool is_visible) { was_called = true; });
+  manager->WatchTypeAndVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    was_called = true;
+  });
   RunLoopUntilIdle();
 
   // Create a Controller, and ask for the keyboard to be hidden. This does _not_ change the
   // state of the keyboard, since the default state is also hidden.
   auto [controller, view_ref, view_ref_control] = CreateControllerClient();
-  UpdateFocusedView(fidl::Clone(view_ref));
-  controller->RequestHide();
+  UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref));
+  ASSERT_TRUE(controller->RequestHide().is_ok());
   RunLoopUntilIdle();
 
   ASSERT_FALSE(was_called);
-  ASSERT_EQ(ZX_OK, manager_status) << "status = " << zx_status_get_string(manager_status);
+  ASSERT_EQ(ZX_OK, manager_status.status())
+      << "status = " << zx_status_get_string(manager_status.status());
 }
 
 TEST_F(VirtualKeyboardFidlTest, WatchTypeAndVisibility_SecondCallIsResolvedBySetTextType) {
@@ -636,20 +735,23 @@ TEST_F(VirtualKeyboardFidlTest, WatchTypeAndVisibility_SecondCallIsResolvedBySet
   auto manager = CreateManagerClient();
 
   // Send first watch, which completes immediately.
-  manager->WatchTypeAndVisibility(
-      [](fuchsia::input::virtualkeyboard::TextType reason, bool is_visible) {});
+  manager->WatchTypeAndVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
 
   // Send second watch, which hangs.
   bool was_called = false;
-  manager->WatchTypeAndVisibility([&](fuchsia::input::virtualkeyboard::TextType reason,
-                                      bool is_visible) { was_called = true; });
+  manager->WatchTypeAndVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    was_called = true;
+  });
   RunLoopUntilIdle();
 
   // Create a Controller, then change the text type.
   auto [controller, view_ref, view_ref_control] =
-      CreateControllerClient(fuchsia::input::virtualkeyboard::TextType::NUMERIC);
-  UpdateFocusedView(fidl::Clone(view_ref));
-  controller->SetTextType(fuchsia::input::virtualkeyboard::TextType::PHONE);
+      CreateControllerClient(nullptr, fuchsia_input_virtualkeyboard::TextType::kNumeric);
+  UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref));
+  ASSERT_TRUE(
+      controller->SetTextType({{.text_type = fuchsia_input_virtualkeyboard::TextType::kPhone}})
+          .is_ok());
   RunLoopUntilIdle();
 
   ASSERT_TRUE(was_called);
@@ -658,9 +760,9 @@ TEST_F(VirtualKeyboardFidlTest, WatchTypeAndVisibility_SecondCallIsResolvedBySet
 TEST_F(VirtualKeyboardFidlTest, WatchTypeAndVisibility_ReceivesConfigSetBeforeManagerConnection) {
   // Create a Controller, and request that the keyboard be shown.
   auto [controller, view_ref, view_ref_control] =
-      CreateControllerClient(fuchsia::input::virtualkeyboard::TextType::NUMERIC);
-  UpdateFocusedView(fidl::Clone(view_ref));
-  controller->RequestShow();
+      CreateControllerClient(nullptr, fuchsia_input_virtualkeyboard::TextType::kNumeric);
+  UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref));
+  ASSERT_TRUE(controller->RequestShow().is_ok());
   RunLoopUntilIdle();
 
   // Create manager.
@@ -668,8 +770,12 @@ TEST_F(VirtualKeyboardFidlTest, WatchTypeAndVisibility_ReceivesConfigSetBeforeMa
 
   // Try to get the visibility of the keyboard.
   std::optional<bool> is_visible;
-  manager->WatchTypeAndVisibility(
-      [&](fuchsia::input::virtualkeyboard::TextType reason, bool is_vis) { is_visible = is_vis; });
+  manager->WatchTypeAndVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    if (result.is_ok()) {
+      is_visible = result->is_visible();
+    }
+  });
   RunLoopUntilIdle();
 
   ASSERT_EQ(true, is_visible);
@@ -679,9 +785,9 @@ TEST_F(VirtualKeyboardFidlTest,
        WatchTypeAndVisibility_SecondNewManagerDoesNotReceiveBufferedConfig) {
   // Create a Controller, and request that the keyboard be shown.
   auto [controller, view_ref, view_ref_control] =
-      CreateControllerClient(fuchsia::input::virtualkeyboard::TextType::NUMERIC);
-  UpdateFocusedView(fidl::Clone(view_ref));
-  controller->RequestShow();
+      CreateControllerClient(nullptr, fuchsia_input_virtualkeyboard::TextType::kNumeric);
+  UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref));
+  ASSERT_TRUE(controller->RequestShow().is_ok());
   RunLoopUntilIdle();
 
   {
@@ -689,8 +795,7 @@ TEST_F(VirtualKeyboardFidlTest,
     auto manager = CreateManagerClient();
 
     // Get configuration.
-    manager->WatchTypeAndVisibility(
-        [](fuchsia::input::virtualkeyboard::TextType type, bool is_vis) {});
+    manager->WatchTypeAndVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
     RunLoopUntilIdle();
   }
 
@@ -699,11 +804,15 @@ TEST_F(VirtualKeyboardFidlTest,
     auto manager = CreateManagerClient();
 
     // Get configuration.
-    std::optional<fuchsia::input::virtualkeyboard::TextType> text_type;
-    manager->WatchTypeAndVisibility(
-        [&](fuchsia::input::virtualkeyboard::TextType type, bool is_vis) { text_type = type; });
+    std::optional<fuchsia_input_virtualkeyboard::TextType> text_type;
+    manager->WatchTypeAndVisibility().Then([&](auto& result) {
+      EXPECT_TRUE(result.is_ok());
+      if (result.is_ok()) {
+        text_type = result->text_type();
+      }
+    });
     RunLoopUntilIdle();
-    ASSERT_NE(fuchsia::input::virtualkeyboard::TextType::NUMERIC, text_type);
+    ASSERT_NE(fuchsia_input_virtualkeyboard::TextType::kNumeric, text_type);
   }
 }
 
@@ -711,44 +820,57 @@ TEST_F(VirtualKeyboardFidlTest,
        WatchTypeAndVisibility_GetsCorrectVisibilityAfterRaceOnProgrammaticChangeNotification) {
   // Create controller and manager.
   auto [controller, view_ref, view_ref_control] =
-      CreateControllerClient(fuchsia::input::virtualkeyboard::TextType::NUMERIC);
+      CreateControllerClient(nullptr, fuchsia_input_virtualkeyboard::TextType::kNumeric);
   auto manager = CreateManagerClient();
-  UpdateFocusedView(fidl::Clone(view_ref));
+  UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref));
 
   // Request the keyboard to be hidden.
-  controller->RequestHide();
+  ASSERT_TRUE(controller->RequestHide().is_ok());
   RunLoopUntilIdle();
 
   // Request the keyboard to be shown.
-  controller->RequestShow();
+  ASSERT_TRUE(controller->RequestShow().is_ok());
   RunLoopUntilIdle();
 
   // Echo back the first request. We deliberately send this _after_ the RequestShow() above.
-  manager->Notify(false, fuchsia::input::virtualkeyboard::VisibilityChangeReason::PROGRAMMATIC,
-                  []() {});
+  manager
+      ->Notify({{.is_visible = false,
+                 .reason = fuchsia_input_virtualkeyboard::VisibilityChangeReason::kProgrammatic}})
+      .Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
   RunLoopUntilIdle();
 
   // Modify the text type.
-  controller->SetTextType(::fuchsia::input::virtualkeyboard::TextType::PHONE);
+  ASSERT_TRUE(
+      controller->SetTextType({{.text_type = fuchsia_input_virtualkeyboard::TextType::kPhone}})
+          .is_ok());
   RunLoopUntilIdle();
 
   // Verify that the keyboard is still shown.
   std::optional<bool> actual_visibility;
-  manager->WatchTypeAndVisibility([&](fuchsia::input::virtualkeyboard::TextType reason,
-                                      bool is_visible) { actual_visibility = is_visible; });
+  manager->WatchTypeAndVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    if (result.is_ok()) {
+      actual_visibility = result->is_visible();
+    }
+  });
   RunLoopUntilIdle();
   ASSERT_EQ(true, actual_visibility);
 }
 
 TEST_F(VirtualKeyboardFidlTest, NotifyIsAcked) {
   bool got_ack = false;
-  zx_status_t status = ZX_OK;
-  auto manager = CreateManagerClient();
-  manager.set_error_handler([&status](zx_status_t stat) { status = stat; });
-  manager->Notify(true, fuchsia::input::virtualkeyboard::VisibilityChangeReason::USER_INTERACTION,
-                  [&got_ack]() { got_ack = true; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> status;
+  auto manager = CreateManagerClient(&status);
+  manager
+      ->Notify(
+          {{.is_visible = true,
+            .reason = fuchsia_input_virtualkeyboard::VisibilityChangeReason::kUserInteraction}})
+      .Then([&got_ack](auto& result) {
+        EXPECT_TRUE(result.is_ok());
+        got_ack = true;
+      });
   RunLoopUntilIdle();
-  ASSERT_EQ(ZX_OK, status) << "status = " << zx_status_get_string(status);
+  ASSERT_EQ(ZX_OK, status.status()) << "status = " << zx_status_get_string(status.status());
   ASSERT_EQ(true, got_ack);
 }
 }  // namespace fuchsia_input_virtualkeyboard_manager_methods
@@ -757,100 +879,106 @@ TEST_F(VirtualKeyboardFidlTest, NotifyIsAcked) {
 namespace focus_management {
 TEST_F(VirtualKeyboardFidlTest, TellsManagerToHideKeyboardOnFocusChange) {
   // Create controller.
-  zx_status_t controller_status = ZX_OK;
-  auto [controller, view_ref1, view_ref_control1] = CreateControllerClient();
-  controller.set_error_handler(
-      [&controller_status](zx_status_t stat) { controller_status = stat; });
-  UpdateFocusedView(fidl::Clone(view_ref1));
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> controller_status;
+  auto [controller, view_ref1, view_ref_control1] = CreateControllerClient(&controller_status);
+  UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref1));
 
-  zx_status_t manager_status = ZX_OK;
-  auto manager = CreateManagerClient();
-  manager.set_error_handler([&manager_status](zx_status_t stat) { manager_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> manager_status;
+  auto manager = CreateManagerClient(&manager_status);
 
   // Invoke RequestShow(), and verify that manager learns that the keyboard is shown.
   {
     std::optional<bool> actual_visibility;
-    controller->RequestShow();
-    manager->WatchTypeAndVisibility(
-        [&actual_visibility](fuchsia::input::virtualkeyboard::TextType, bool is_visible) {
-          actual_visibility = is_visible;
-        });
+    ASSERT_TRUE(controller->RequestShow().is_ok());
+    manager->WatchTypeAndVisibility().Then([&actual_visibility](auto& result) {
+      EXPECT_TRUE(result.is_ok());
+      if (result.is_ok()) {
+        actual_visibility = result->is_visible();
+      }
+    });
     RunLoopUntilIdle();
-    EXPECT_EQ(ZX_OK, controller_status);
-    EXPECT_EQ(ZX_OK, manager_status);
+    EXPECT_EQ(ZX_OK, controller_status.status());
+    EXPECT_EQ(ZX_OK, manager_status.status());
     ASSERT_EQ(true, actual_visibility);
   }
 
   // Update focus and verify that manager learns that the keyboard is hidden.
   {
-    auto [view_ref_control2, view_ref2] = scenic::ViewRefPair::New();
+    auto [view_ref_control2, view_ref2] = scenic::cpp::ViewRefPair::New();
     std::optional<bool> actual_visibility;
-    UpdateFocusedView(fidl::Clone(view_ref2));
-    manager->WatchTypeAndVisibility(
-        [&actual_visibility](fuchsia::input::virtualkeyboard::TextType, bool is_visible) {
-          actual_visibility = is_visible;
-        });
+    UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref2));
+    manager->WatchTypeAndVisibility().Then([&actual_visibility](auto& result) {
+      EXPECT_TRUE(result.is_ok());
+      if (result.is_ok()) {
+        actual_visibility = result->is_visible();
+      }
+    });
     RunLoopUntilIdle();
-    EXPECT_EQ(ZX_OK, manager_status);
+    EXPECT_EQ(ZX_OK, manager_status.status());
     ASSERT_EQ(false, actual_visibility);
   }
 }
 
 TEST_F(VirtualKeyboardFidlTest, TellsControllerKeyboardIsHiddenOnFocusChange) {
   // Create controller.
-  zx_status_t controller_status = ZX_OK;
-  auto [controller, view_ref, view_ref_control] = CreateControllerClient();
-  controller.set_error_handler(
-      [&controller_status](zx_status_t stat) { controller_status = stat; });
-  UpdateFocusedView(fidl::Clone(view_ref));
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> controller_status;
+  auto [controller, view_ref, view_ref_control] = CreateControllerClient(&controller_status);
+  UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref));
 
   // Invoke RequestShow(), and verify that controller learns that the keyboard is shown.
   {
     std::optional<bool> actual_visibility;
-    controller->RequestShow();
-    controller->WatchVisibility(
-        [&actual_visibility](bool is_visible) { actual_visibility = is_visible; });
+    ASSERT_TRUE(controller->RequestShow().is_ok());
+    controller->WatchVisibility().Then([&actual_visibility](auto& result) {
+      EXPECT_TRUE(result.is_ok());
+      if (result.is_ok()) {
+        actual_visibility = result->is_visible();
+      }
+    });
     RunLoopUntilIdle();
-    EXPECT_EQ(ZX_OK, controller_status);
+    EXPECT_EQ(ZX_OK, controller_status.status());
     ASSERT_EQ(true, actual_visibility);
   }
 
   // Update focus and verify that controller learns that the keyboard is hidden.
   {
     std::optional<bool> actual_visibility;
-    auto [view_ref_control2, view_ref2] = scenic::ViewRefPair::New();
-    UpdateFocusedView(fidl::Clone(view_ref2));
-    controller->WatchVisibility(
-        [&actual_visibility](bool is_visible) { actual_visibility = is_visible; });
+    auto [view_ref_control2, view_ref2] = scenic::cpp::ViewRefPair::New();
+    UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref2));
+    controller->WatchVisibility().Then([&actual_visibility](auto& result) {
+      EXPECT_TRUE(result.is_ok());
+      if (result.is_ok()) {
+        actual_visibility = result->is_visible();
+      }
+    });
     RunLoopUntilIdle();
-    EXPECT_EQ(ZX_OK, controller_status);
+    EXPECT_EQ(ZX_OK, controller_status.status());
     ASSERT_EQ(false, actual_visibility);
   }
 }
 
 TEST_F(VirtualKeyboardFidlTest, SkipsHideOnSpuriousFocusChange) {
   // Create controller.
-  zx_status_t controller_status = ZX_OK;
-  auto [controller, view_ref, view_ref_control] = CreateControllerClient();
-  controller.set_error_handler(
-      [&controller_status](zx_status_t stat) { controller_status = stat; });
-  UpdateFocusedView(fidl::Clone(view_ref));
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> controller_status;
+  auto [controller, view_ref, view_ref_control] = CreateControllerClient(&controller_status);
+  UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref));
 
   // Create manager.
-  zx_status_t manager_status = ZX_OK;
-  auto manager = CreateManagerClient();
-  manager.set_error_handler([&manager_status](zx_status_t stat) { manager_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> manager_status;
+  auto manager = CreateManagerClient(&manager_status);
 
   // Invoke RequestShow(), and verify that manager learns that the keyboard is shown.
   {
     std::optional<bool> manager_visibility;
-    controller->RequestShow();
-    manager->WatchTypeAndVisibility(
-        [&manager_visibility](fuchsia::input::virtualkeyboard::TextType, bool is_visible) {
-          manager_visibility = is_visible;
-        });
+    ASSERT_TRUE(controller->RequestShow().is_ok());
+    manager->WatchTypeAndVisibility().Then([&manager_visibility](auto& result) {
+      EXPECT_TRUE(result.is_ok());
+      if (result.is_ok()) {
+        manager_visibility = result->is_visible();
+      }
+    });
     RunLoopUntilIdle();
-    EXPECT_EQ(ZX_OK, controller_status);
+    EXPECT_EQ(ZX_OK, controller_status.status());
     EXPECT_EQ(true, manager_visibility);
   }
 
@@ -859,15 +987,21 @@ TEST_F(VirtualKeyboardFidlTest, SkipsHideOnSpuriousFocusChange) {
   {
     std::optional<bool> controller_visibility;
     std::optional<bool> manager_visibility;
-    UpdateFocusedView(fidl::Clone(view_ref));
-    controller->WatchVisibility(
-        [&controller_visibility](bool is_visible) { controller_visibility = is_visible; });
-    manager->WatchTypeAndVisibility(
-        [&manager_visibility](fuchsia::input::virtualkeyboard::TextType, bool is_visible) {
-          manager_visibility = is_visible;
-        });
+    UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref));
+    controller->WatchVisibility().Then([&controller_visibility](auto& result) {
+      EXPECT_TRUE(result.is_ok());
+      if (result.is_ok()) {
+        controller_visibility = result->is_visible();
+      }
+    });
+    manager->WatchTypeAndVisibility().Then([&manager_visibility](auto& result) {
+      EXPECT_TRUE(result.is_ok());
+      if (result.is_ok()) {
+        manager_visibility = result->is_visible();
+      }
+    });
     RunLoopUntilIdle();
-    EXPECT_EQ(ZX_OK, controller_status);
+    EXPECT_EQ(ZX_OK, controller_status.status());
     EXPECT_NE(false, controller_visibility);
     EXPECT_NE(false, manager_visibility);
   }
@@ -875,85 +1009,83 @@ TEST_F(VirtualKeyboardFidlTest, SkipsHideOnSpuriousFocusChange) {
 
 TEST_F(VirtualKeyboardFidlTest, TellsManagerToShowKeyboardOnFocusChangeWithPendingShow) {
   // Create controller.
-  zx_status_t controller_status = ZX_OK;
-  auto [controller, view_ref, view_ref_control] = CreateControllerClient();
-  controller.set_error_handler(
-      [&controller_status](zx_status_t stat) { controller_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> controller_status;
+  auto [controller, view_ref, view_ref_control] = CreateControllerClient(&controller_status);
 
-  zx_status_t manager_status = ZX_OK;
-  auto manager = CreateManagerClient();
-  manager.set_error_handler([&manager_status](zx_status_t stat) { manager_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> manager_status;
+  auto manager = CreateManagerClient(&manager_status);
 
   // Read and discard initial visibility.
-  manager->WatchTypeAndVisibility(
-      [](fuchsia::input::virtualkeyboard::TextType, bool is_visible) {});
+  manager->WatchTypeAndVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
   RunLoopUntilIdle();
 
   // Invoke RequestShow() before focusing `view_ref`, and verify that manager is not asked
   // to show the keyboard yet.
   std::optional<bool> actual_visibility;
-  controller->RequestShow();
-  manager->WatchTypeAndVisibility(
-      [&actual_visibility](fuchsia::input::virtualkeyboard::TextType, bool is_visible) {
-        actual_visibility = is_visible;
-      });
+  ASSERT_TRUE(controller->RequestShow().is_ok());
+  manager->WatchTypeAndVisibility().Then([&actual_visibility](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    if (result.is_ok()) {
+      actual_visibility = result->is_visible();
+    }
+  });
   RunLoopUntilIdle();
-  EXPECT_EQ(ZX_OK, controller_status);
-  EXPECT_EQ(ZX_OK, manager_status);
+  EXPECT_EQ(ZX_OK, controller_status.status());
+  EXPECT_EQ(ZX_OK, manager_status.status());
   ASSERT_EQ(std::nullopt, actual_visibility);
 
   // Update focus and verify that manager is asked to show the keyboard.
-  UpdateFocusedView(fidl::Clone(view_ref));
+  UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref));
   RunLoopUntilIdle();  // Complete WatchTypeAndVisibility() from previous block.
-  EXPECT_EQ(ZX_OK, manager_status);
+  EXPECT_EQ(ZX_OK, manager_status.status());
   ASSERT_EQ(true, actual_visibility);
 }
 
 TEST_F(VirtualKeyboardFidlTest, OnlyAppliesPendingShowOnce) {
   // Create controller.
-  zx_status_t controller_status = ZX_OK;
-  auto [controller, view_ref, view_ref_control] = CreateControllerClient();
-  controller.set_error_handler(
-      [&controller_status](zx_status_t stat) { controller_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> controller_status;
+  auto [controller, view_ref, view_ref_control] = CreateControllerClient(&controller_status);
 
-  zx_status_t manager_status = ZX_OK;
-  auto manager = CreateManagerClient();
-  manager.set_error_handler([&manager_status](zx_status_t stat) { manager_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> manager_status;
+  auto manager = CreateManagerClient(&manager_status);
 
   // Read and discard initial visibility.
-  manager->WatchTypeAndVisibility(
-      [](fuchsia::input::virtualkeyboard::TextType, bool is_visible) {});
+  manager->WatchTypeAndVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
   RunLoopUntilIdle();
 
   // Invoke RequestShow() before focusing `view_ref`. This causes the request to be
   // buffered in the VirtualKeyboardCoordinator.
-  controller->RequestShow();
+  ASSERT_TRUE(controller->RequestShow().is_ok());
   RunLoopUntilIdle();
 
   // Update focus and verify that manager is asked to show the keyboard.
   {
     std::optional<bool> actual_visibility;
-    UpdateFocusedView(fidl::Clone(view_ref));
-    manager->WatchTypeAndVisibility(
-        [&actual_visibility](fuchsia::input::virtualkeyboard::TextType, bool is_visible) {
-          actual_visibility = is_visible;
-        });
+    UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref));
+    manager->WatchTypeAndVisibility().Then([&actual_visibility](auto& result) {
+      EXPECT_TRUE(result.is_ok());
+      if (result.is_ok()) {
+        actual_visibility = result->is_visible();
+      }
+    });
     RunLoopUntilIdle();
-    EXPECT_EQ(ZX_OK, manager_status);
+    EXPECT_EQ(ZX_OK, manager_status.status());
     ASSERT_EQ(true, actual_visibility);
   }
 
   // Shift focus to a different view, and verify that the manager is asked to hide the keyboard.
   {
     std::optional<bool> actual_visibility;
-    auto [view_ref_control, view_ref] = scenic::ViewRefPair::New();
-    UpdateFocusedView(fidl::Clone(view_ref));
-    manager->WatchTypeAndVisibility(
-        [&actual_visibility](fuchsia::input::virtualkeyboard::TextType, bool is_visible) {
-          actual_visibility = is_visible;
-        });
+    auto [view_ref_control2, view_ref2] = scenic::cpp::ViewRefPair::New();
+    UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref2));
+    manager->WatchTypeAndVisibility().Then([&actual_visibility](auto& result) {
+      EXPECT_TRUE(result.is_ok());
+      if (result.is_ok()) {
+        actual_visibility = result->is_visible();
+      }
+    });
     RunLoopUntilIdle();
-    EXPECT_EQ(ZX_OK, manager_status);
+    EXPECT_EQ(ZX_OK, manager_status.status());
     ASSERT_EQ(false, actual_visibility);
   }
 
@@ -961,37 +1093,35 @@ TEST_F(VirtualKeyboardFidlTest, OnlyAppliesPendingShowOnce) {
   // show the keyboard.
   {
     std::optional<bool> actual_visibility;
-    UpdateFocusedView(fidl::Clone(view_ref));
-    manager->WatchTypeAndVisibility(
-        [&actual_visibility](fuchsia::input::virtualkeyboard::TextType, bool is_visible) {
-          actual_visibility = is_visible;
-        });
+    UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref));
+    manager->WatchTypeAndVisibility().Then([&actual_visibility](auto& result) {
+      EXPECT_TRUE(result.is_ok());
+      if (result.is_ok()) {
+        actual_visibility = result->is_visible();
+      }
+    });
     RunLoopUntilIdle();
-    EXPECT_EQ(ZX_OK, manager_status);
+    EXPECT_EQ(ZX_OK, manager_status.status());
     ASSERT_EQ(std::nullopt, actual_visibility);
   }
 }
 
 TEST_F(VirtualKeyboardFidlTest, DoesNotApplyPendingShowFromDisconnectedController) {
   // Create controller.
-  zx_status_t controller_status = ZX_OK;
-  auto [ctrlr, view_ref, view_ref_control] = CreateControllerClient();
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> controller_status;
+  auto [ctrlr, view_ref, view_ref_control] = CreateControllerClient(&controller_status);
   std::optional controller = std::move(ctrlr);
-  controller.value().set_error_handler(
-      [&controller_status](zx_status_t stat) { controller_status = stat; });
 
-  zx_status_t manager_status = ZX_OK;
-  auto manager = CreateManagerClient();
-  manager.set_error_handler([&manager_status](zx_status_t stat) { manager_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> manager_status;
+  auto manager = CreateManagerClient(&manager_status);
 
   // Read and discard initial visibility.
-  manager->WatchTypeAndVisibility(
-      [](fuchsia::input::virtualkeyboard::TextType, bool is_visible) {});
+  manager->WatchTypeAndVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
   RunLoopUntilIdle();
 
   // Invoke RequestShow() before focusing `view_ref`. This causes the request to be
   // buffered in the VirtualKeyboardCoordinator.
-  controller.value()->RequestShow();
+  ASSERT_TRUE(controller.value()->RequestShow().is_ok());
   RunLoopUntilIdle();
 
   // Destroy the controller, then shift focus to the view associated with the controller.
@@ -999,47 +1129,47 @@ TEST_F(VirtualKeyboardFidlTest, DoesNotApplyPendingShowFromDisconnectedControlle
   std::optional<bool> actual_visibility;
   controller.reset();
   RunLoopUntilIdle();  // Let virtual keyboard process side-effects of controller going away.
-  UpdateFocusedView(fidl::Clone(view_ref));
-  manager->WatchTypeAndVisibility(
-      [&actual_visibility](fuchsia::input::virtualkeyboard::TextType, bool is_visible) {
-        actual_visibility = is_visible;
-      });
+  UpdateFocusedView(scenic::cpp::CloneViewRef(view_ref));
+  manager->WatchTypeAndVisibility().Then([&actual_visibility](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    if (result.is_ok()) {
+      actual_visibility = result->is_visible();
+    }
+  });
   RunLoopUntilIdle();
-  EXPECT_EQ(ZX_OK, manager_status);
+  EXPECT_EQ(ZX_OK, manager_status.status());
   ASSERT_EQ(std::nullopt, actual_visibility);
 }
 
 TEST_F(VirtualKeyboardFidlTest, UnfocusedControllerCannotHideKeyboard) {
   // Create a controller and focus its view.
-  zx_status_t focused_controller_status = ZX_OK;
-  auto [focused_controller, focused_view_ref, focused_view_ref_control] = CreateControllerClient();
-  focused_controller.set_error_handler(
-      [&focused_controller_status](zx_status_t stat) { focused_controller_status = stat; });
-  UpdateFocusedView(fidl::Clone(focused_view_ref));
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> focused_controller_status;
+  auto [focused_controller, focused_view_ref, focused_view_ref_control] =
+      CreateControllerClient(&focused_controller_status);
+  UpdateFocusedView(scenic::cpp::CloneViewRef(focused_view_ref));
 
   // Create another controller and do _not_ focus its view.
-  zx_status_t unfocused_controller_status = ZX_OK;
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Controller> unfocused_controller_status;
   auto [unfocused_controller, unfocused_view_ref, unfocused_view_ref_control] =
-      CreateControllerClient();
-  unfocused_controller.set_error_handler(
-      [&unfocused_controller_status](zx_status_t stat) { unfocused_controller_status = stat; });
+      CreateControllerClient(&unfocused_controller_status);
 
   // Create a manager.
-  zx_status_t manager_status = ZX_OK;
-  auto manager = CreateManagerClient();
-  manager.set_error_handler([&manager_status](zx_status_t stat) { manager_status = stat; });
+  ErrorRecorder<fuchsia_input_virtualkeyboard::Manager> manager_status;
+  auto manager = CreateManagerClient(&manager_status);
 
   // Show the keyboard using the `focused_controller`, and verify that the keyboard is shown.
   {
     std::optional<bool> actual_visibility;
-    focused_controller->RequestShow();
-    manager->WatchTypeAndVisibility(
-        [&actual_visibility](fuchsia::input::virtualkeyboard::TextType, bool is_visible) {
-          actual_visibility = is_visible;
-        });
+    ASSERT_TRUE(focused_controller->RequestShow().is_ok());
+    manager->WatchTypeAndVisibility().Then([&actual_visibility](auto& result) {
+      EXPECT_TRUE(result.is_ok());
+      if (result.is_ok()) {
+        actual_visibility = result->is_visible();
+      }
+    });
     RunLoopUntilIdle();
-    EXPECT_EQ(ZX_OK, focused_controller_status);
-    EXPECT_EQ(ZX_OK, manager_status);
+    EXPECT_EQ(ZX_OK, focused_controller_status.status());
+    EXPECT_EQ(ZX_OK, manager_status.status());
     ASSERT_EQ(true, actual_visibility);
   }
 
@@ -1047,14 +1177,16 @@ TEST_F(VirtualKeyboardFidlTest, UnfocusedControllerCannotHideKeyboard) {
   // did not change.
   {
     std::optional<bool> actual_visibility;
-    unfocused_controller->RequestHide();
-    manager->WatchTypeAndVisibility(
-        [&actual_visibility](fuchsia::input::virtualkeyboard::TextType, bool is_visible) {
-          actual_visibility = is_visible;
-        });
+    ASSERT_TRUE(unfocused_controller->RequestHide().is_ok());
+    manager->WatchTypeAndVisibility().Then([&actual_visibility](auto& result) {
+      EXPECT_TRUE(result.is_ok());
+      if (result.is_ok()) {
+        actual_visibility = result->is_visible();
+      }
+    });
     RunLoopUntilIdle();
-    EXPECT_EQ(ZX_OK, unfocused_controller_status);
-    EXPECT_EQ(ZX_OK, manager_status);
+    EXPECT_EQ(ZX_OK, unfocused_controller_status.status());
+    EXPECT_EQ(ZX_OK, manager_status.status());
     ASSERT_EQ(std::nullopt, actual_visibility);
   }
 }

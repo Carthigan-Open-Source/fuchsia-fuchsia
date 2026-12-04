@@ -32,14 +32,20 @@ if (is_fuchsia) {
     testonly = true
     sources = [ "fake_keyboard_focus_controller.cc" ]
     public = [ "fake_keyboard_focus_controller.h" ]
-    deps = [ "//src/lib/fsl" ]
+    deps = [
+      "//sdk/lib/syslog/cpp",
+      "//zircon/system/ulib/zx",
+    ]
     visibility = [
       ":*",
       "//src/ui/bin/virtual_keyboard_manager/tests:*",
     ]
     public_deps = [
-      "//sdk/fidl/fuchsia.ui.keyboard.focus:fuchsia.ui.keyboard.focus_hlcpp",
-      "//sdk/lib/sys/cpp/testing:cpp",
+      "//sdk/fidl/fuchsia.ui.keyboard.focus:fuchsia.ui.keyboard.focus_cpp",
+      "//sdk/fidl/fuchsia.ui.keyboard.focus:fuchsia.ui.keyboard.focus_cpp_testing",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+      "//sdk/lib/async",
+      "//sdk/lib/component/testing/cpp",
     ]
   }
 }

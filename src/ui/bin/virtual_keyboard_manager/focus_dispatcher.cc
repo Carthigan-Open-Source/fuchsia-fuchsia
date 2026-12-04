@@ -4,74 +4,101 @@
 
 #include "src/ui/bin/virtual_keyboard_manager/focus_dispatcher.h"
 
-#include <fuchsia/ui/focus/cpp/fidl.h>
-#include <fuchsia/ui/keyboard/focus/cpp/fidl.h>
-#include <lib/fidl/cpp/binding_set.h>
-#include <lib/fit/defer.h>
-#include <lib/sys/cpp/component_context.h>
+#include <lib/component/incoming/cpp/protocol.h>
 #include <lib/syslog/cpp/macros.h>
+#include <lib/zx/eventpair.h>
+#include <zircon/assert.h>
 #include <zircon/status.h>
+
+#include <utility>
 
 #include "src/ui/bin/virtual_keyboard_manager/focus_listener.h"
 
 namespace virtual_keyboard_manager {
 
-using fuchsia::ui::focus::FocusChain;
-using fuchsia::ui::focus::FocusChainListener;
-using fuchsia::ui::focus::FocusChainListenerRegistry;
-using fuchsia::ui::keyboard::focus::Controller;
-using sys::ServiceDirectory;
+void FocusDispatcher::ControllerEventHandler::on_fidl_error(fidl::UnbindInfo error) {
+  FX_LOGS(WARNING) << "Unable to connect to fuchsia.ui.keyboard.focus.Controller: " << error;
+  parent_->keyboard_focus_ctl_ = {};
+}
 
-FocusDispatcher::FocusDispatcher(const std::shared_ptr<ServiceDirectory>& svc,
+FocusDispatcher::FocusDispatcher(async_dispatcher_t* dispatcher,
+                                 fidl::UnownedClientEnd<fuchsia_io::Directory> svc,
                                  fxl::WeakPtr<FocusListener> local_focus_listener)
     : local_focus_listener_(std::move(local_focus_listener)) {
+  ZX_ASSERT(dispatcher != nullptr);
+
   // Connect to `fuchsia.ui.keyboard.focus.Controller`.
-  keyboard_focus_ctl_ = svc->Connect<Controller>();
-  keyboard_focus_ctl_.set_error_handler([](zx_status_t status) {
+  if (auto client_end = component::ConnectAt<fuchsia_ui_keyboard_focus::Controller>(svc);
+      client_end.is_ok()) {
+    keyboard_focus_ctl_.Bind(std::move(*client_end), dispatcher,
+                             &keyboard_focus_ctl_event_handler_);
+  } else {
     FX_LOGS(WARNING) << "Unable to connect to fuchsia.ui.keyboard.focus.Controller: "
-                     << zx_status_get_string(status);
-  });
+                     << client_end.status_string();
+  }
 
   // Connect to `fuchsia.ui.focus.FocusChainListenerRegistry`, then send it
   // a client-side handle to `fuchsia.ui.focus.FocusChainListener`.
-  fidl::InterfacePtr<fuchsia::ui::focus::FocusChainListenerRegistry> registry =
-      svc->Connect<FocusChainListenerRegistry>();
-  registry.set_error_handler([](zx_status_t status) {
+  if (auto registry = component::ConnectAt<fuchsia_ui_focus::FocusChainListenerRegistry>(svc);
+      registry.is_ok()) {
+    auto [listener_client, listener_server] =
+        fidl::Endpoints<fuchsia_ui_focus::FocusChainListener>::Create();
+    focus_chain_listeners_.AddBinding(dispatcher, std::move(listener_server), this,
+                                      fidl::kIgnoreBindingClosure);
+    if (auto res = fidl::Call(*registry)->Register({{.listener = std::move(listener_client)}});
+        res.is_error()) {
+      FX_LOGS(WARNING) << "Unable to connect to fuchsia.ui.focus.FocusChainListenerRegistry: "
+                       << res.error_value();
+    }
+  } else {
     FX_LOGS(WARNING) << "Unable to connect to fuchsia.ui.focus.FocusChainListenerRegistry: "
-                     << zx_status_get_string(status);
-  });
-  auto handle = focus_chain_listeners_.AddBinding(this);
-  registry->Register(handle.Bind());  // No longer need the registry, drop the connection.
+                     << registry.status_string();
+  }
 }
 
-void FocusDispatcher::OnFocusChange(FocusChain new_focus_chain,
-                                    FocusChainListener::OnFocusChangeCallback callback) {
-  if (new_focus_chain.has_focus_chain()) {
-    auto& focus_chain = new_focus_chain.focus_chain();
+void FocusDispatcher::OnFocusChange(OnFocusChangeRequest& request,
+                                    OnFocusChangeCompleter::Sync& completer) {
+  if (request.focus_chain().focus_chain().has_value()) {
+    auto& focus_chain = request.focus_chain().focus_chain().value();
     if (focus_chain.empty()) {
       FX_LOGS(ERROR) << "OnFocusChange: empty focus chain - should not happen";
     } else {
       auto& last_view_ref = focus_chain.back();
 
       if (local_focus_listener_) {
-        local_focus_listener_->NotifyFocusChange(fidl::Clone(last_view_ref));
+        zx::eventpair dup;
+        if (zx_status_t status = last_view_ref.reference().duplicate(ZX_RIGHT_SAME_RIGHTS, &dup);
+            status == ZX_OK) {
+          local_focus_listener_->NotifyFocusChange(fuchsia_ui_views::ViewRef(std::move(dup)));
+        } else {
+          FX_LOGS(ERROR) << "FocusDispatcher::OnFocusChange: failed to duplicate ViewRef: "
+                         << zx_status_get_string(status);
+        }
       } else {
         FX_LOGS(ERROR) << "FocusDispatcher::OnFocusChange: missing local_focus_listener_.";
       }
 
-      if (keyboard_focus_ctl_) {
-        auto deferred_callback = fit::defer(std::move(callback));
-        keyboard_focus_ctl_->Notify(fidl::Clone(last_view_ref),
-                                    [deferred_callback = std::move(deferred_callback)]() mutable {
-                                      FX_LOGS(DEBUG)
-                                          << "FocusDispatcher::OnFocusChange: notify succeeded.";
-                                      deferred_callback.call();
-                                    });
+      if (keyboard_focus_ctl_.is_valid()) {
+        // Use `ThenExactlyOnce()` so `completer.Reply()` still runs if `on_fidl_error()`
+        // resets `keyboard_focus_ctl_` before the callback runs; safe because only `completer`
+        // is captured.
+        keyboard_focus_ctl_->Notify({{.view_ref = std::move(last_view_ref)}})
+            .ThenExactlyOnce(
+                [completer = completer.ToAsync()](
+                    fidl::Result<fuchsia_ui_keyboard_focus::Controller::Notify>& result) mutable {
+                  if (result.is_ok()) {
+                    FX_LOGS(DEBUG) << "FocusDispatcher::OnFocusChange: notify succeeded.";
+                  } else {
+                    FX_LOGS(WARNING) << "FocusDispatcher::OnFocusChange: notify failed: "
+                                     << result.error_value();
+                  }
+                  completer.Reply();
+                });
         return;
       }
     }
   }
-  callback();
+  completer.Reply();
 }
 
 }  // namespace virtual_keyboard_manager

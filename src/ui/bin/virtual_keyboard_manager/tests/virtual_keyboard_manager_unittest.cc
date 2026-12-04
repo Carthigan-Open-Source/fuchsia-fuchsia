@@ -4,8 +4,8 @@
 
 #include "src/ui/bin/virtual_keyboard_manager/virtual_keyboard_manager.h"
 
-#include <fuchsia/input/virtualkeyboard/cpp/fidl.h>
-#include <lib/sys/cpp/testing/component_context_provider.h>
+#include <fidl/fuchsia.input.virtualkeyboard/cpp/fidl.h>
+#include <lib/async/dispatcher.h>
 #include <lib/syslog/cpp/macros.h>
 #include <zircon/status.h>
 
@@ -21,21 +21,21 @@ namespace {
 class FakeVirtualKeyboardCoordinator : public VirtualKeyboardCoordinator {
  public:
   FakeVirtualKeyboardCoordinator() : weak_ptr_factory_(this) {}
-  virtual ~FakeVirtualKeyboardCoordinator() = default;
+  ~FakeVirtualKeyboardCoordinator() override = default;
 
   // |VirtualKeyboardCoordinator|
   void NotifyVisibilityChange(
-      bool is_visible, fuchsia::input::virtualkeyboard::VisibilityChangeReason reason) override {
+      bool is_visible, fuchsia_input_virtualkeyboard::VisibilityChangeReason reason) override {
     is_visible_ = is_visible;
     change_reason_ = reason;
   }
   void NotifyManagerError(zx_status_t error) override { manager_error_ = error; }
   void RequestTypeAndVisibility(zx_koid_t requestor_view_koid,
-                                fuchsia::input::virtualkeyboard::TextType text_type,
+                                fuchsia_input_virtualkeyboard::TextType text_type,
                                 bool is_visibile) override {
     FX_NOTIMPLEMENTED();
   }
-  void NotifyFocusChange(fuchsia::ui::views::ViewRef focused_view) override { FX_NOTIMPLEMENTED(); }
+  void NotifyFocusChange(fuchsia_ui_views::ViewRef focused_view) override { FX_NOTIMPLEMENTED(); }
 
   // Test support.
   const auto& is_visible() { return is_visible_; }
@@ -48,136 +48,178 @@ class FakeVirtualKeyboardCoordinator : public VirtualKeyboardCoordinator {
 
  private:
   std::optional<bool> is_visible_;
-  std::optional<fuchsia::input::virtualkeyboard::VisibilityChangeReason> change_reason_;
+  std::optional<fuchsia_input_virtualkeyboard::VisibilityChangeReason> change_reason_;
   std::optional<zx_status_t> manager_error_;
   fxl::WeakPtrFactory<FakeVirtualKeyboardCoordinator> weak_ptr_factory_;
+};
+
+class BoundManager {
+ public:
+  BoundManager(async_dispatcher_t* dispatcher, fxl::WeakPtr<VirtualKeyboardCoordinator> coordinator,
+               fuchsia_input_virtualkeyboard::TextType initial_text_type)
+      : endpoints_(fidl::Endpoints<fuchsia_input_virtualkeyboard::Manager>::Create()),
+        server_(std::move(coordinator), initial_text_type),
+        binding_(dispatcher, std::move(endpoints_.server), &server_, fidl::kIgnoreBindingClosure),
+        client_(std::move(endpoints_.client), dispatcher) {}
+
+  fidl::Client<fuchsia_input_virtualkeyboard::Manager>& client() { return client_; }
+  VirtualKeyboardManager& server() { return server_; }
+
+ private:
+  fidl::Endpoints<fuchsia_input_virtualkeyboard::Manager> endpoints_;
+  VirtualKeyboardManager server_;
+  fidl::ServerBinding<fuchsia_input_virtualkeyboard::Manager> binding_;
+  fidl::Client<fuchsia_input_virtualkeyboard::Manager> client_;
 };
 
 class VirtualKeyboardManagerTest : public gtest::TestLoopFixture {
  protected:
   VirtualKeyboardManagerTest() {}
-  auto* context_provider() { return &context_provider_; }
   fxl::WeakPtr<FakeVirtualKeyboardCoordinator> coordinator() { return coordinator_.GetWeakPtr(); }
 
  private:
-  sys::testing::ComponentContextProvider context_provider_;
   FakeVirtualKeyboardCoordinator coordinator_;
 };
 
 TEST_F(VirtualKeyboardManagerTest, CtorDoesNotCrash) {
-  VirtualKeyboardManager(coordinator(), fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC);
+  VirtualKeyboardManager(coordinator(), fuchsia_input_virtualkeyboard::TextType::kAlphanumeric);
 }
 
 TEST_F(VirtualKeyboardManagerTest, FirstWatchReturnsImmediately) {
   bool was_called = false;
-  VirtualKeyboardManager(coordinator(), fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC)
-      .WatchTypeAndVisibility([&was_called](fuchsia::input::virtualkeyboard::TextType text_type,
-                                            bool is_visible) { was_called = true; });
+  BoundManager bound(dispatcher(), coordinator(),
+                     fuchsia_input_virtualkeyboard::TextType::kAlphanumeric);
+  bound.client()->WatchTypeAndVisibility().Then([&was_called](auto& result) {
+    EXPECT_TRUE(result.is_ok()) << result.error_value();
+    was_called = true;
+  });
+  RunLoopUntilIdle();
   ASSERT_TRUE(was_called);
 }
 
 TEST_F(VirtualKeyboardManagerTest, InitialVisibilityIsFalse) {
   std::optional<bool> is_visible;
-  VirtualKeyboardManager(coordinator(), fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC)
-      .WatchTypeAndVisibility([&](fuchsia::input::virtualkeyboard::TextType text_type,
-                                  bool is_vis) { is_visible = is_vis; });
+  BoundManager bound(dispatcher(), coordinator(),
+                     fuchsia_input_virtualkeyboard::TextType::kAlphanumeric);
+  bound.client()->WatchTypeAndVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok()) << result.error_value();
+    if (result.is_ok()) {
+      is_visible = result->is_visible();
+    }
+  });
+  RunLoopUntilIdle();
   ASSERT_EQ(false, is_visible);
 }
 
 TEST_F(VirtualKeyboardManagerTest, SecondWatchHangsUntilChange) {
-  VirtualKeyboardManager manager(coordinator(),
-                                 fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC);
+  BoundManager bound(dispatcher(), coordinator(),
+                     fuchsia_input_virtualkeyboard::TextType::kAlphanumeric);
 
   // Make the initial call to WatchTypeAndVisibility(), which invokes its callback immediately, so
   // that the next call will block until type or visibility changes.
-  manager.WatchTypeAndVisibility(
-      [](fuchsia::input::virtualkeyboard::TextType text_type, bool is_visible) {});
+  bound.client()->WatchTypeAndVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
+  RunLoopUntilIdle();
 
   // Invoke WatchTypeAndVisibility() again without changing either parameter. This call should
   // _not_ invoke its callback yet.
   bool was_called = false;
-  manager.WatchTypeAndVisibility([&](fuchsia::input::virtualkeyboard::TextType text_type,
-                                     bool is_visible) { was_called = true; });
+  bound.client()->WatchTypeAndVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    was_called = true;
+  });
+  RunLoopUntilIdle();
   ASSERT_FALSE(was_called);
 
   // Make a no-op request. WatchTypeAndVisibility() should _not_ invoke its callback yet.
-  manager.SetTypeAndVisibility(fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC, false);
+  bound.server().SetTypeAndVisibility(fuchsia_input_virtualkeyboard::TextType::kAlphanumeric,
+                                      false);
+  RunLoopUntilIdle();
   ASSERT_FALSE(was_called);
 
   // Change visibility. Now, Manager should invoke its callback.
-  manager.SetTypeAndVisibility(fuchsia::input::virtualkeyboard::TextType::PHONE, false);
+  bound.server().SetTypeAndVisibility(fuchsia_input_virtualkeyboard::TextType::kPhone, false);
+  RunLoopUntilIdle();
   ASSERT_TRUE(was_called);
 }
 
 TEST_F(VirtualKeyboardManagerTest, SecondWatchReturnsImmediatelyIfAlreadyChanged) {
-  VirtualKeyboardManager manager(coordinator(),
-                                 fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC);
+  BoundManager bound(dispatcher(), coordinator(),
+                     fuchsia_input_virtualkeyboard::TextType::kAlphanumeric);
 
   // Make the initial call to WatchTypeAndVisibility(), which invokes its callback immediately, so
   // that we know we're exercising the second-and-later logic below.
-  manager.WatchTypeAndVisibility(
-      [](fuchsia::input::virtualkeyboard::TextType text_type, bool is_visibile) {});
+  bound.client()->WatchTypeAndVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
+  RunLoopUntilIdle();
 
   // Make a change before invoking WatchTypeAndVisibility() again.
-  manager.SetTypeAndVisibility(fuchsia::input::virtualkeyboard::TextType::PHONE, true);
+  bound.server().SetTypeAndVisibility(fuchsia_input_virtualkeyboard::TextType::kPhone, true);
 
   // Invoke WatchTypeAndVisibility() again. The callback should be invoked immediately.
   bool was_called = false;
-  manager.WatchTypeAndVisibility([&](fuchsia::input::virtualkeyboard::TextType text_type,
-                                     bool is_visibile) { was_called = true; });
+  bound.client()->WatchTypeAndVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    was_called = true;
+  });
+  RunLoopUntilIdle();
   ASSERT_TRUE(was_called);
 }
 
 TEST_F(VirtualKeyboardManagerTest, FirstWatchCallbackIsOnlyInvokedOnce) {
   // Make the initial call to WatchTypeAndVisibility(), which invokes its callback immediately.
   size_t n_calls = 0;
-  VirtualKeyboardManager manager(coordinator(),
-                                 fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC);
-  manager.WatchTypeAndVisibility([&n_calls](fuchsia::input::virtualkeyboard::TextType text_type,
-                                            bool is_visible) { ++n_calls; });
+  BoundManager bound(dispatcher(), coordinator(),
+                     fuchsia_input_virtualkeyboard::TextType::kAlphanumeric);
+  bound.client()->WatchTypeAndVisibility().Then([&n_calls](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    ++n_calls;
+  });
+  RunLoopUntilIdle();
   ASSERT_EQ(1u, n_calls);
 
-  manager.SetTypeAndVisibility(fuchsia::input::virtualkeyboard::TextType::PHONE, false);
+  bound.server().SetTypeAndVisibility(fuchsia_input_virtualkeyboard::TextType::kPhone, false);
+  RunLoopUntilIdle();
   ASSERT_EQ(1u, n_calls);
 }
 
 TEST_F(VirtualKeyboardManagerTest, SecondWatchCallbackIsOnlyInvokedOnce) {
   // Make the initial call to WatchTypeAndVisibility(), which invokes its callback immediately,
   // so that we know we're exercising the second-and-later logic below.
-  VirtualKeyboardManager manager(coordinator(),
-                                 fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC);
-  manager.WatchTypeAndVisibility(
-      [](fuchsia::input::virtualkeyboard::TextType text_type, bool is_visible) {});
+  BoundManager bound(dispatcher(), coordinator(),
+                     fuchsia_input_virtualkeyboard::TextType::kAlphanumeric);
+  bound.client()->WatchTypeAndVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
+  RunLoopUntilIdle();
 
   // Set a watch, and make a change, causing the watch to fire.
   size_t n_callbacks = 0;
-  manager.WatchTypeAndVisibility(
-      [&](fuchsia::input::virtualkeyboard::TextType text_type, bool visibility) { ++n_callbacks; });
-  manager.SetTypeAndVisibility(fuchsia::input::virtualkeyboard::TextType::PHONE, false);
+  bound.client()->WatchTypeAndVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    ++n_callbacks;
+  });
+  RunLoopUntilIdle();
+  bound.server().SetTypeAndVisibility(fuchsia_input_virtualkeyboard::TextType::kPhone, false);
+  RunLoopUntilIdle();
   ASSERT_EQ(1u, n_callbacks);
 
   // Watches are one-shot, so another should _not_ trigger another callback.
-  manager.SetTypeAndVisibility(fuchsia::input::virtualkeyboard::TextType::PHONE, true);
+  bound.server().SetTypeAndVisibility(fuchsia_input_virtualkeyboard::TextType::kPhone, true);
+  RunLoopUntilIdle();
   ASSERT_EQ(1u, n_callbacks);
 }
 
 TEST_F(VirtualKeyboardManagerTest, ConcurrentWatchesReportErrorToCoordinator) {
   // Make the initial call to WatchTypeAndVisibility(), which invokes its callback immediately,
   // so that we know we're exercising the second-and-later logic below.
-  VirtualKeyboardManager manager(coordinator(),
-                                 fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC);
-  manager.WatchTypeAndVisibility(
-      [](fuchsia::input::virtualkeyboard::TextType text_type, bool is_visible) {});
+  BoundManager bound(dispatcher(), coordinator(),
+                     fuchsia_input_virtualkeyboard::TextType::kAlphanumeric);
+  bound.client()->WatchTypeAndVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
+  RunLoopUntilIdle();
 
   // Set up first watch.
-  bool was_first_callback_called = false;
-  manager.WatchTypeAndVisibility([&](fuchsia::input::virtualkeyboard::TextType text_type,
-                                     bool visibility) { was_first_callback_called = true; });
+  bound.client()->WatchTypeAndVisibility().Then([&](auto& result) {});
 
   // Set up second watch.
-  bool was_second_callback_called = false;
-  manager.WatchTypeAndVisibility([&](fuchsia::input::virtualkeyboard::TextType text_type,
-                                     bool visibility) { was_second_callback_called = true; });
+  bound.client()->WatchTypeAndVisibility().Then([&](auto& result) {});
+  RunLoopUntilIdle();
 
   ASSERT_EQ(ZX_ERR_BAD_STATE, coordinator()->manager_error());
 }
@@ -185,59 +227,81 @@ TEST_F(VirtualKeyboardManagerTest, ConcurrentWatchesReportErrorToCoordinator) {
 class VirtualKeyboardManagerWatchTestFixture
     : public VirtualKeyboardManagerTest,
       public testing::WithParamInterface<
-          std::tuple<fuchsia::input::virtualkeyboard::TextType, bool>> {};
+          std::tuple<fuchsia_input_virtualkeyboard::TextType, bool>> {};
 
 TEST_P(VirtualKeyboardManagerWatchTestFixture, WatchProvidesCorrectValues) {
   const auto& [expected_text_type, expected_visibility] = GetParam();
-  std::optional<fuchsia::input::virtualkeyboard::TextType> actual_text_type;
+  std::optional<fuchsia_input_virtualkeyboard::TextType> actual_text_type;
   std::optional<bool> actual_visibility;
-  VirtualKeyboardManager manager(coordinator(),
-                                 fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC);
-  manager.SetTypeAndVisibility(expected_text_type, expected_visibility);
-  manager.WatchTypeAndVisibility(
-      [&](fuchsia::input::virtualkeyboard::TextType text_type, bool is_visible) {
-        actual_text_type = text_type;
-        actual_visibility = is_visible;
-      });
+  BoundManager bound(dispatcher(), coordinator(),
+                     fuchsia_input_virtualkeyboard::TextType::kAlphanumeric);
+  bound.server().SetTypeAndVisibility(expected_text_type, expected_visibility);
+  bound.client()->WatchTypeAndVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    if (result.is_ok()) {
+      actual_text_type = result->text_type();
+      actual_visibility = result->is_visible();
+    }
+  });
+  RunLoopUntilIdle();
   EXPECT_EQ(expected_text_type, actual_text_type);
   EXPECT_EQ(expected_visibility, actual_visibility);
 }
 
 INSTANTIATE_TEST_SUITE_P(
     VirtualKeyboardManagerWatchTests, VirtualKeyboardManagerWatchTestFixture,
-    ::testing::Combine(::testing::Values(fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC,
-                                         fuchsia::input::virtualkeyboard::TextType::NUMERIC,
-                                         fuchsia::input::virtualkeyboard::TextType::PHONE),
+    ::testing::Combine(::testing::Values(fuchsia_input_virtualkeyboard::TextType::kAlphanumeric,
+                                         fuchsia_input_virtualkeyboard::TextType::kNumeric,
+                                         fuchsia_input_virtualkeyboard::TextType::kPhone),
                        ::testing::Values(false, true)));
 
 TEST_F(VirtualKeyboardManagerTest, NotifyInvokesCallback) {
   bool was_called = false;
-  VirtualKeyboardManager(coordinator(), fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC)
-      .Notify(true, fuchsia::input::virtualkeyboard::VisibilityChangeReason::USER_INTERACTION,
-              [&was_called]() { was_called = true; });
+  BoundManager bound(dispatcher(), coordinator(),
+                     fuchsia_input_virtualkeyboard::TextType::kAlphanumeric);
+  bound.client()
+      ->Notify(
+          {{.is_visible = true,
+            .reason = fuchsia_input_virtualkeyboard::VisibilityChangeReason::kUserInteraction}})
+      .Then([&was_called](auto& result) {
+        EXPECT_TRUE(result.is_ok());
+        was_called = true;
+      });
+  RunLoopUntilIdle();
   ASSERT_TRUE(was_called);
 }
 
 TEST_F(VirtualKeyboardManagerTest, NotifyInvokesCallbackEvenIfCoordinatorIsNull) {
   bool was_called = false;
   std::optional<FakeVirtualKeyboardCoordinator> coordinator(std::in_place);
-  VirtualKeyboardManager manager(coordinator->GetWeakPtr(),
-                                 fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC);
+  BoundManager bound(dispatcher(), coordinator->GetWeakPtr(),
+                     fuchsia_input_virtualkeyboard::TextType::kAlphanumeric);
   coordinator.reset();
-  manager.Notify(true, fuchsia::input::virtualkeyboard::VisibilityChangeReason::USER_INTERACTION,
-                 [&was_called]() { was_called = true; });
+  bound.client()
+      ->Notify(
+          {{.is_visible = true,
+            .reason = fuchsia_input_virtualkeyboard::VisibilityChangeReason::kUserInteraction}})
+      .Then([&was_called](auto& result) {
+        EXPECT_TRUE(result.is_ok());
+        was_called = true;
+      });
+  RunLoopUntilIdle();
   ASSERT_TRUE(was_called);
 }
 
 class VirtualKeyboardManagerNotifyTestFixture
     : public VirtualKeyboardManagerTest,
       public testing::WithParamInterface<
-          std::tuple<bool, fuchsia::input::virtualkeyboard::VisibilityChangeReason>> {};
+          std::tuple<bool, fuchsia_input_virtualkeyboard::VisibilityChangeReason>> {};
 
 TEST_P(VirtualKeyboardManagerNotifyTestFixture, InformsCoordinator) {
   const auto& [expected_visibility, expected_reason] = GetParam();
-  VirtualKeyboardManager(coordinator(), fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC)
-      .Notify(expected_visibility, expected_reason, []() {});
+  BoundManager bound(dispatcher(), coordinator(),
+                     fuchsia_input_virtualkeyboard::TextType::kAlphanumeric);
+  bound.client()
+      ->Notify({{.is_visible = expected_visibility, .reason = expected_reason}})
+      .Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
+  RunLoopUntilIdle();
   EXPECT_EQ(expected_visibility, coordinator()->is_visible());
   EXPECT_EQ(expected_reason, coordinator()->change_reason());
 }
@@ -246,84 +310,99 @@ INSTANTIATE_TEST_SUITE_P(
     VirtualKeyboardManagerNotifyTests, VirtualKeyboardManagerNotifyTestFixture,
     ::testing::Combine(
         ::testing::Values(false, true),
-        ::testing::Values(fuchsia::input::virtualkeyboard::VisibilityChangeReason::USER_INTERACTION,
-                          fuchsia::input::virtualkeyboard::VisibilityChangeReason::PROGRAMMATIC)));
+        ::testing::Values(fuchsia_input_virtualkeyboard::VisibilityChangeReason::kUserInteraction,
+                          fuchsia_input_virtualkeyboard::VisibilityChangeReason::kProgrammatic)));
 
 TEST_F(VirtualKeyboardManagerTest, SetVisibilityUpdatesVisibilityAndPreservesInitialTextType) {
-  VirtualKeyboardManager manager(
-      coordinator(), fuchsia::input::virtualkeyboard::TextType::NUMERIC /* non-zero value */);
-  std::optional<fuchsia::input::virtualkeyboard::TextType> text_type;
+  BoundManager bound(dispatcher(), coordinator(),
+                     fuchsia_input_virtualkeyboard::TextType::kNumeric /* non-zero value */);
+  std::optional<fuchsia_input_virtualkeyboard::TextType> text_type;
   std::optional<bool> is_visible;
 
   // With no previous call to SetTypeAndVisility() or WatchTypeAndVisibility(), the call below
   // should receive the initial TextType passed to the manager ctor.
-  manager.SetVisibility(true);
-  manager.WatchTypeAndVisibility([&](fuchsia::input::virtualkeyboard::TextType ttype, bool is_vis) {
-    text_type = ttype;
-    is_visible = is_vis;
+  bound.server().SetVisibility(true);
+  bound.client()->WatchTypeAndVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    if (result.is_ok()) {
+      text_type = result->text_type();
+      is_visible = result->is_visible();
+    }
   });
-  EXPECT_EQ(fuchsia::input::virtualkeyboard::TextType::NUMERIC, text_type);
+  RunLoopUntilIdle();
+  EXPECT_EQ(fuchsia_input_virtualkeyboard::TextType::kNumeric, text_type);
   EXPECT_EQ(true, is_visible);
 }
 
 TEST_F(VirtualKeyboardManagerTest, SetVisibilityUpdatesVisibilityAndPreservesPendingTextType) {
-  VirtualKeyboardManager manager(coordinator(),
-                                 fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC);
-  std::optional<fuchsia::input::virtualkeyboard::TextType> text_type;
+  BoundManager bound(dispatcher(), coordinator(),
+                     fuchsia_input_virtualkeyboard::TextType::kAlphanumeric);
+  std::optional<fuchsia_input_virtualkeyboard::TextType> text_type;
   std::optional<bool> is_visible;
-  manager.SetTypeAndVisibility(fuchsia::input::virtualkeyboard::TextType::NUMERIC, true);
+  bound.server().SetTypeAndVisibility(fuchsia_input_virtualkeyboard::TextType::kNumeric, true);
 
   // With a previous call to SetTypeAndVisility(), but no previous call to WatchTypeAndVisibility(),
   // the call below should receive the TextType passed to SetTypeAndVisibiilty() above.
-  manager.SetVisibility(false);
-  manager.WatchTypeAndVisibility([&](fuchsia::input::virtualkeyboard::TextType ttype, bool is_vis) {
-    text_type = ttype;
-    is_visible = is_vis;
+  bound.server().SetVisibility(false);
+  bound.client()->WatchTypeAndVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    if (result.is_ok()) {
+      text_type = result->text_type();
+      is_visible = result->is_visible();
+    }
   });
-  EXPECT_EQ(fuchsia::input::virtualkeyboard::TextType::NUMERIC, text_type);
+  RunLoopUntilIdle();
+  EXPECT_EQ(fuchsia_input_virtualkeyboard::TextType::kNumeric, text_type);
   EXPECT_EQ(false, is_visible);
 }
 
 TEST_F(VirtualKeyboardManagerTest, SetVisibilityUpdatesVisibilityAndPreservesLastSentTextType) {
-  VirtualKeyboardManager manager(coordinator(),
-                                 fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC);
-  std::optional<fuchsia::input::virtualkeyboard::TextType> text_type;
+  BoundManager bound(dispatcher(), coordinator(),
+                     fuchsia_input_virtualkeyboard::TextType::kAlphanumeric);
+  std::optional<fuchsia_input_virtualkeyboard::TextType> text_type;
   std::optional<bool> is_visible;
-  manager.SetTypeAndVisibility(fuchsia::input::virtualkeyboard::TextType::NUMERIC, true);
-  manager.WatchTypeAndVisibility(
-      [](fuchsia::input::virtualkeyboard::TextType ttype, bool is_vis) {});
+  bound.server().SetTypeAndVisibility(fuchsia_input_virtualkeyboard::TextType::kNumeric, true);
+  bound.client()->WatchTypeAndVisibility().Then([](auto& result) { EXPECT_TRUE(result.is_ok()); });
+  RunLoopUntilIdle();
 
   // With a previous call to SetTypeAndVisility(), and a previous call to WatchTypeAndVisibility(),
   // the call below should receive the same value as the previous call to WatchTypeAndVisibiility().
-  manager.SetVisibility(false);
-  manager.WatchTypeAndVisibility([&](fuchsia::input::virtualkeyboard::TextType ttype, bool is_vis) {
-    text_type = ttype;
-    is_visible = is_vis;
+  bound.server().SetVisibility(false);
+  bound.client()->WatchTypeAndVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    if (result.is_ok()) {
+      text_type = result->text_type();
+      is_visible = result->is_visible();
+    }
   });
-  EXPECT_EQ(fuchsia::input::virtualkeyboard::TextType::NUMERIC, text_type);
+  RunLoopUntilIdle();
+  EXPECT_EQ(fuchsia_input_virtualkeyboard::TextType::kNumeric, text_type);
   EXPECT_EQ(false, is_visible);
 }
 
 TEST_F(VirtualKeyboardManagerTest, FocusLossResetsPendingConfig) {
-  VirtualKeyboardManager manager(coordinator(),
-                                 fuchsia::input::virtualkeyboard::TextType::ALPHANUMERIC);
+  BoundManager bound(dispatcher(), coordinator(),
+                     fuchsia_input_virtualkeyboard::TextType::kAlphanumeric);
 
   // 1. Initial watch to clear pending_config_ and set last_sent_config_ to false.
   bool was_called = false;
-  manager.WatchTypeAndVisibility([&](fuchsia::input::virtualkeyboard::TextType text_type,
-                                     bool is_visible) { was_called = true; });
+  bound.client()->WatchTypeAndVisibility().Then([&](auto& result) {
+    EXPECT_TRUE(result.is_ok());
+    was_called = true;
+  });
+  RunLoopUntilIdle();
   ASSERT_TRUE(was_called);
 
   // 2. Set visibility to true.
-  manager.SetVisibility(true);
+  bound.server().SetVisibility(true);
 
   // 3. Set visibility to false (simulating focus loss).
-  manager.SetVisibility(false);
+  bound.server().SetVisibility(false);
 
   // 4. Register a new watch.
   was_called = false;
-  manager.WatchTypeAndVisibility([&](fuchsia::input::virtualkeyboard::TextType text_type,
-                                     bool is_visible) { was_called = true; });
+  bound.client()->WatchTypeAndVisibility().Then([&](auto& result) { was_called = true; });
+  RunLoopUntilIdle();
   EXPECT_FALSE(was_called);
 }
 

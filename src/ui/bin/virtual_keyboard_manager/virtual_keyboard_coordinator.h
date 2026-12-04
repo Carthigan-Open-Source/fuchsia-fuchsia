@@ -5,14 +5,18 @@
 #ifndef SRC_UI_BIN_VIRTUAL_KEYBOARD_MANAGER_VIRTUAL_KEYBOARD_COORDINATOR_H_
 #define SRC_UI_BIN_VIRTUAL_KEYBOARD_MANAGER_VIRTUAL_KEYBOARD_COORDINATOR_H_
 
-#include <fuchsia/input/virtualkeyboard/cpp/fidl.h>
-#include <fuchsia/ui/views/cpp/fidl.h>
-#include <lib/fidl/cpp/binding_set.h>
-#include <lib/fidl/cpp/interface_request.h>
-#include <lib/sys/cpp/component_context.h>
+#include <fidl/fuchsia.input.virtualkeyboard/cpp/fidl.h>
+#include <fidl/fuchsia.ui.views/cpp/fidl.h>
+#include <lib/async/dispatcher.h>
+#include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <zircon/types.h>
 
+#include <map>
 #include <memory>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
 
 #include "src/ui/bin/virtual_keyboard_manager/focus_listener.h"
 #include "src/ui/bin/virtual_keyboard_manager/virtual_keyboard_controller.h"
@@ -31,11 +35,11 @@ class VirtualKeyboardCoordinator : public FocusListener {
   // Reports a change in the virtual keyboard's visibility, along with the reason
   // for the change.
   virtual void NotifyVisibilityChange(
-      bool is_visible, fuchsia::input::virtualkeyboard::VisibilityChangeReason reason) = 0;
+      bool is_visible, fuchsia_input_virtualkeyboard::VisibilityChangeReason reason) = 0;
 
   // Requests a change in the visibility and/or text type of the virtual keyboard.
   virtual void RequestTypeAndVisibility(zx_koid_t requestor_view_koid,
-                                        fuchsia::input::virtualkeyboard::TextType text_type,
+                                        fuchsia_input_virtualkeyboard::TextType text_type,
                                         bool is_visibile) = 0;
 
   // Reports an error from the Manager. The coordinator should close the corresponding FIDL
@@ -46,7 +50,7 @@ class VirtualKeyboardCoordinator : public FocusListener {
   // a) dismiss the keyboard, and
   // b) process any pending RequestTypeAndVisibility() calls for `view_ref`, and
   // c) accept new RequestTypeAndVisibility() calls for `view_ref`.
-  virtual void NotifyFocusChange(fuchsia::ui::views::ViewRef focused_view) = 0;
+  void NotifyFocusChange(fuchsia_ui_views::ViewRef focused_view) override = 0;
 };
 
 // Coordinates all activities for a single virtual keyboard.
@@ -59,14 +63,15 @@ class VirtualKeyboardCoordinator : public FocusListener {
 // * Relaying messages between `VirtualKeyboardController`s and the
 //   `VirtualKeyboardManager`
 class FidlBoundVirtualKeyboardCoordinator
-    : public fuchsia::input::virtualkeyboard::ControllerCreator,
+    : public fidl::Server<fuchsia_input_virtualkeyboard::ControllerCreator>,
       public VirtualKeyboardCoordinator {
  public:
   // Constructs a VirtualKeyboardCoordinator, and publishes the relevant FIDLs
-  // using `component_context`.
+  // using `outgoing`.
   //
   // Callers _should_ construct this object before entering the event loop.
-  explicit FidlBoundVirtualKeyboardCoordinator(sys::ComponentContext* component_context);
+  FidlBoundVirtualKeyboardCoordinator(async_dispatcher_t* dispatcher,
+                                      component::OutgoingDirectory* outgoing);
   ~FidlBoundVirtualKeyboardCoordinator() override;
 
   fxl::WeakPtr<FidlBoundVirtualKeyboardCoordinator> GetWeakPtr() {
@@ -75,33 +80,29 @@ class FidlBoundVirtualKeyboardCoordinator
 
   // |VirtualKeyboardCoordinator|
   void NotifyVisibilityChange(
-      bool is_visible, fuchsia::input::virtualkeyboard::VisibilityChangeReason reason) override;
+      bool is_visible, fuchsia_input_virtualkeyboard::VisibilityChangeReason reason) override;
   void NotifyManagerError(zx_status_t error) override;
   void RequestTypeAndVisibility(zx_koid_t requestor_view_koid,
-                                fuchsia::input::virtualkeyboard::TextType text_type,
+                                fuchsia_input_virtualkeyboard::TextType text_type,
                                 bool is_visible) override;
-  void NotifyFocusChange(fuchsia::ui::views::ViewRef focused_view) override;
+  void NotifyFocusChange(fuchsia_ui_views::ViewRef focused_view) override;
 
   void SetControllerForTest(std::unique_ptr<VirtualKeyboardController> controller);
 
  private:
   struct KeyboardConfig {
-    fuchsia::input::virtualkeyboard::TextType text_type;
+    fuchsia_input_virtualkeyboard::TextType text_type;
     bool is_visible;
   };
 
   // |fuchsia.input.virtualkeyboard.ControllerCreator|
-  void Create(fuchsia::ui::views::ViewRef view_ref,
-              fuchsia::input::virtualkeyboard::TextType text_type,
-              fidl::InterfaceRequest<fuchsia::input::virtualkeyboard::Controller>
-                  controller_request) override;
+  void Create(CreateRequest& request, CreateCompleter::Sync& completer) override;
 
   // Creates a VirtualKeyboardManager and binds the manager to the provided channel.
-  void BindManager(fidl::InterfaceRequest<fuchsia::input::virtualkeyboard::Manager>);
+  void BindManager(fidl::ServerEnd<fuchsia_input_virtualkeyboard::Manager> request);
 
-  // Destroys the VirtualKeyboardManager, and closes the associated channel with
-  // the provided status as the epitaph.
-  void HandleManagerBindingError(zx_status_t);
+  // Destroys the VirtualKeyboardManager after the associated channel closes.
+  void HandleManagerBindingError(fidl::UnbindInfo info);
 
   // Applies the `KeyboardConfig` for `focused_view_koid_` in
   // `view_koid_to_pending_manager_config_`, if
@@ -115,14 +116,18 @@ class FidlBoundVirtualKeyboardCoordinator
   // a string describing why the request was not applied.
   std::variant<zx_koid_t, std::string> ApplyFocusedRequest();
 
-  fidl::BindingSet<fuchsia::input::virtualkeyboard::ControllerCreator> creator_bindings_;
-  fidl::BindingSet<fuchsia::input::virtualkeyboard::Controller,
-                   std::unique_ptr<VirtualKeyboardController>>
-      controller_bindings_;
+  async_dispatcher_t* const dispatcher_;
 
-  std::optional<fidl::Binding<fuchsia::input::virtualkeyboard::Manager,
-                              std::unique_ptr<VirtualKeyboardManager>>>
-      manager_binding_;
+  fidl::ServerBindingGroup<fuchsia_input_virtualkeyboard::ControllerCreator> creator_bindings_;
+
+  // `controllers_` and `manager_` are declared before their respective bindings
+  // so that the bindings unbind and tear down before the server implementations
+  // are destroyed.
+  std::vector<std::unique_ptr<VirtualKeyboardController>> controllers_;
+  fidl::ServerBindingGroup<fuchsia_input_virtualkeyboard::Controller> controller_bindings_;
+
+  std::unique_ptr<VirtualKeyboardManager> manager_;
+  std::optional<fidl::ServerBinding<fuchsia_input_virtualkeyboard::Manager>> manager_binding_;
 
   // Unfulfilled configuration requests for the virtual keyboard.
   //
@@ -152,8 +157,9 @@ class FidlBoundVirtualKeyboardCoordinator
 
 inline void FidlBoundVirtualKeyboardCoordinator::SetControllerForTest(
     std::unique_ptr<VirtualKeyboardController> controller) {
-  controller_bindings_.CloseAll();
-  controller_bindings_.AddBinding(std::move(controller));
+  controller_bindings_.RemoveAll();
+  controllers_.clear();
+  controllers_.push_back(std::move(controller));
 }
 
 }  // namespace virtual_keyboard_manager

@@ -40,11 +40,15 @@ source_set("focus_dispatcher") {
     "focus_listener.h",
   ]
   public_deps = [
-    "//sdk/fidl/fuchsia.ui.focus:fuchsia.ui.focus_hlcpp",
-    "//sdk/fidl/fuchsia.ui.keyboard.focus:fuchsia.ui.keyboard.focus_hlcpp",
-    "//sdk/lib/sys/cpp",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+    "//sdk/fidl/fuchsia.ui.focus:fuchsia.ui.focus_cpp",
+    "//sdk/fidl/fuchsia.ui.keyboard.focus:fuchsia.ui.keyboard.focus_cpp",
+    "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    "//sdk/lib/async",
+    "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/syslog/cpp",
     "//src/lib/fxl",
+    "//zircon/system/ulib/zx",
   ]
 }
 
@@ -66,8 +70,10 @@ source_set("virtual_keyboard") {
   ]
   public_deps = [
     ":focus_dispatcher",
-    "//sdk/fidl/fuchsia.input.virtualkeyboard:fuchsia.input.virtualkeyboard_hlcpp",
-    "//sdk/lib/sys/cpp",
+    "//sdk/fidl/fuchsia.input.virtualkeyboard:fuchsia.input.virtualkeyboard_cpp",
+    "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    "//sdk/lib/async",
+    "//sdk/lib/component/outgoing/cpp",
     "//src/lib/fxl",
   ]
 }
@@ -82,11 +88,12 @@ source_set("lib") {
   public_deps = [
     ":focus_dispatcher",
     ":virtual_keyboard",
-    "//sdk/fidl/fuchsia.input.virtualkeyboard:fuchsia.input.virtualkeyboard_hlcpp",
-    "//sdk/fidl/fuchsia.ui.keyboard.focus:fuchsia.ui.keyboard.focus_hlcpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/sys/cpp",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+    "//sdk/lib/async",
+    "//sdk/lib/component/outgoing/cpp",
+    "//sdk/lib/fit",
     "//sdk/lib/syslog/cpp",
+    "//src/lib/fxl",
   ]
 }
 
@@ -97,6 +104,9 @@ executable("bin") {
     ":lib",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/component/outgoing/cpp",
+    "//sdk/lib/syslog/cpp",
     "//src/lib/fxl:fxl_cli",
   ]
 }

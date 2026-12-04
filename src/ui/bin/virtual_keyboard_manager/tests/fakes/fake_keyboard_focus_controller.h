@@ -5,10 +5,14 @@
 #ifndef SRC_UI_BIN_VIRTUAL_KEYBOARD_MANAGER_TESTS_FAKES_FAKE_KEYBOARD_FOCUS_CONTROLLER_H_
 #define SRC_UI_BIN_VIRTUAL_KEYBOARD_MANAGER_TESTS_FAKES_FAKE_KEYBOARD_FOCUS_CONTROLLER_H_
 
-#include <fuchsia/ui/keyboard/focus/cpp/fidl.h>
-#include <fuchsia/ui/keyboard/focus/cpp/fidl_test_base.h>
-#include <lib/fidl/cpp/binding_set.h>
-#include <lib/sys/cpp/testing/component_context_provider.h>
+#include <fidl/fuchsia.ui.keyboard.focus/cpp/fidl.h>
+#include <fidl/fuchsia.ui.keyboard.focus/cpp/test_base.h>
+#include <fidl/fuchsia.ui.views/cpp/fidl.h>
+#include <lib/async/dispatcher.h>
+#include <lib/component/testing/cpp/service_directory_provider.h>
+
+#include <functional>
+#include <optional>
 
 namespace virtual_keyboard_manager::testing {
 
@@ -18,52 +22,53 @@ namespace virtual_keyboard_manager::testing {
 // each call to Notify (the only method), and keeps a count on how many times Notify has been
 // called.
 class FakeKeyboardFocusController
-    : public fuchsia::ui::keyboard::focus::testing::Controller_TestBase {
+    : public fidl::testing::TestBase<fuchsia_ui_keyboard_focus::Controller> {
  public:
-  FakeKeyboardFocusController();
+  explicit FakeKeyboardFocusController(async_dispatcher_t* dispatcher);
 
-  // Creates a new fake keyboard focus controller.  The `context_provider` is used to
-  // connect to the FIDL endpoints needed.
-  explicit FakeKeyboardFocusController(sys::testing::ComponentContextProvider& context_provider);
+  // Creates a new fake keyboard focus controller, and registers it with `svc_provider`.
+  FakeKeyboardFocusController(async_dispatcher_t* dispatcher,
+                              component::testing::ServiceDirectoryProvider& svc_provider);
 
   ~FakeKeyboardFocusController() override = default;
 
   // Call to get a working handler for this protocol.  It still needs to be exposed as a service.
-  fidl::InterfaceRequestHandler<fuchsia::ui::keyboard::focus::Controller> GetHandler(
-      async_dispatcher_t* dispatcher = nullptr);
+  fidl::ProtocolHandler<fuchsia_ui_keyboard_focus::Controller> GetHandler();
 
   // Sets a callback to be invoked when a `Notify` call is received.  The callback will be passed
   // the value of the ViewRef that was forwarded.
-  void SetOnNotify(std::function<void(const fuchsia::ui::views::ViewRef&)> on_notify_callback);
+  void SetOnNotify(std::function<void(const fuchsia_ui_views::ViewRef&)> on_notify_callback);
 
-  void NotImplemented_(const std::string& name) final {}
+  void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) final {
+    completer.Close(ZX_ERR_NOT_SUPPORTED);
+  }
 
   // Implements `fuchsia.ui.keyboard.focus.Controller.Notify`.
-  void Notify(fuchsia::ui::views::ViewRef view_ref, NotifyCallback callback) override;
+  void Notify(NotifyRequest& request, NotifyCompleter::Sync& completer) override;
 
   // Returns the number of calls issued to this fake.
   int num_calls() const { return num_calls_; }
-
-  // Returns the kernel object ID (koid) of the last view ref that was received.
-  zx_koid_t get_last_view_ref_koid();
 
   // Control whether Notify calls should be responded to immediately.
   void SetDeferNotifyResponse(bool defer) { defer_notify_response_ = defer; }
 
   // Completes a deferred Notify call.
   void CompleteNotify() {
-    if (deferred_callback_) {
-      deferred_callback_();
-      deferred_callback_ = nullptr;
+    if (deferred_completer_.has_value()) {
+      auto completer = std::move(*deferred_completer_);
+      deferred_completer_.reset();
+      completer.Reply();
     }
   }
 
  private:
-  fidl::BindingSet<fuchsia::ui::keyboard::focus::Controller> bindings_;
+  async_dispatcher_t* const dispatcher_;
   int num_calls_{};
-  std::function<void(const fuchsia::ui::views::ViewRef& received_view_ref)> on_notify_callback_;
+  std::function<void(const fuchsia_ui_views::ViewRef& received_view_ref)> on_notify_callback_;
   bool defer_notify_response_{false};
-  NotifyCallback deferred_callback_;
+  // Declared before `bindings_` so `bindings_` unbinds before dropping any deferred completer.
+  std::optional<NotifyCompleter::Async> deferred_completer_;
+  fidl::ServerBindingGroup<fuchsia_ui_keyboard_focus::Controller> bindings_;
 };
 
 }  // namespace virtual_keyboard_manager::testing

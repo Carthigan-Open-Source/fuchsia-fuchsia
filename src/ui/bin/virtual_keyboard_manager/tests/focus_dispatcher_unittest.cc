@@ -4,12 +4,13 @@
 
 #include "src/ui/bin/virtual_keyboard_manager/focus_dispatcher.h"
 
-#include <fuchsia/ui/focus/cpp/fidl.h>
+#include <fidl/fuchsia.ui.focus/cpp/fidl.h>
+#include <fidl/fuchsia.ui.keyboard.focus/cpp/fidl.h>
+#include <fidl/fuchsia.ui.views/cpp/fidl.h>
 #include <lib/async/dispatcher.h>
-#include <lib/sys/cpp/testing/component_context_provider.h>
+#include <lib/component/testing/cpp/service_directory_provider.h>
+#include <lib/fit/function.h>
 #include <lib/ui/scenic/cpp/view_ref_pair.h>
-#include <lib/ui/scenic/cpp/view_token_pair.h>
-#include <zircon/status.h>
 
 #include <vector>
 
@@ -24,15 +25,14 @@
 
 namespace virtual_keyboard_manager {
 
-using fuchsia::ui::focus::FocusChain;
-using fuchsia::ui::focus::FocusChainListener;
-using fuchsia::ui::focus::FocusChainListenerRegistry;
-using fuchsia::ui::keyboard::focus::Controller;
-using fuchsia::ui::views::ViewRef;
+using fuchsia_ui_focus::FocusChain;
+using fuchsia_ui_focus::FocusChainListener;
+using fuchsia_ui_focus::FocusChainListenerRegistry;
+using fuchsia_ui_views::ViewRef;
 
 class FakeFocusListener : public FocusListener {
  public:
-  FakeFocusListener(fit::function<void(ViewRef)> callback)
+  explicit FakeFocusListener(fit::function<void(ViewRef)> callback)
       : callback_(std::move(callback)), weak_ptr_factory_(this) {}
   void NotifyFocusChange(ViewRef focused_view) override { callback_(std::move(focused_view)); }
   fxl::WeakPtr<FakeFocusListener> GetWeakPtr() { return weak_ptr_factory_.GetWeakPtr(); }
@@ -42,47 +42,56 @@ class FakeFocusListener : public FocusListener {
   fxl::WeakPtrFactory<FakeFocusListener> weak_ptr_factory_;  // Must be last.
 };
 
-class FocusDispatcherTest : public gtest::RealLoopFixture, public FocusChainListenerRegistry {
+class FocusDispatcherTest : public gtest::RealLoopFixture,
+                            public fidl::Server<FocusChainListenerRegistry> {
  public:
   FocusDispatcherTest()
-      : focus_listener_(FakeFocusListener([this](ViewRef) { local_listener_notified_ = true; })) {}
+      : svc_provider_(dispatcher()),
+        focus_listener_(FakeFocusListener([this](ViewRef) { local_listener_notified_ = true; })) {}
 
-  void SetUp() final {
+  void SetUp() override {
     // Installs 'this' as a fake server for FocusChainListenerRegistry.
-    context_provider_.service_directory_provider()->AddService(
-        focus_listener_registry_.GetHandler(this));
+    ASSERT_EQ(ZX_OK,
+              svc_provider_
+                  .AddProtocol<FocusChainListenerRegistry>(focus_listener_registry_.CreateHandler(
+                      this, dispatcher(), fidl::kIgnoreBindingClosure))
+                  .status_value());
 
+    SetUpKeyboardFocusController();
+
+    // Finally, initializes the unit under test.
+    focus_dispatch_ = std::make_unique<FocusDispatcher>(dispatcher(), svc_provider_.client_end(),
+                                                        focus_listener_.GetWeakPtr());
+  }
+
+  virtual void SetUpKeyboardFocusController() {
     // Installs a fake receiver for keyboard focus events, and asks it to flip
     // a flag if a notification comes in.
     fake_keyboard_focus_controller_ =
-        std::make_unique<testing::FakeKeyboardFocusController>(context_provider_);
+        std::make_unique<testing::FakeKeyboardFocusController>(dispatcher(), svc_provider_);
     fake_keyboard_focus_controller_->SetOnNotify(
         [&](const ViewRef& view_ref) { keyboard_notification_received_ = true; });
-
-    controller_handler_ = fake_keyboard_focus_controller_->GetHandler();
-
-    // Finally, initializes the unit under test.
-    focus_dispatch_ = std::make_unique<FocusDispatcher>(context_provider_.context()->svc(),
-                                                        focus_listener_.GetWeakPtr());
   }
 
   // Implements `fuchsia.ui.focus.FocusChainListenerRegistry`, but only for a single
   // listener registration.
-  void Register(fidl::InterfaceHandle<FocusChainListener> listener) override {
-    ASSERT_EQ(ZX_OK, focus_chain_listener_.Bind(std::move(listener)));
-    focus_chain_listener_.set_error_handler([](zx_status_t status) {
-      FAIL() << "error while talking to focus chain listener: " << zx_status_get_string(status);
-    });
+  void Register(RegisterRequest& request, RegisterCompleter::Sync& completer) override {
+    focus_chain_listener_.Bind(std::move(request.listener()), dispatcher(),
+                               &listener_event_handler_);
     register_calls_++;
   }
 
   void SendFocusChain(FocusChain focus_chain) {
-    focus_chain_listener_->OnFocusChange(std::move(focus_chain), [&] { focus_dispatched_++; });
+    focus_chain_listener_->OnFocusChange({{.focus_chain = std::move(focus_chain)}})
+        .Then([this](fidl::Result<FocusChainListener::OnFocusChange>& result) {
+          EXPECT_TRUE(result.is_ok()) << result.error_value();
+          focus_dispatched_++;
+        });
   }
 
   void ChangeFocus(std::vector<ViewRef> view_refs) {
     FocusChain focus_chain;
-    focus_chain.set_focus_chain(std::move(view_refs));
+    focus_chain.focus_chain(std::move(view_refs));
     SendFocusChain(std::move(focus_chain));
   }
 
@@ -91,22 +100,27 @@ class FocusDispatcherTest : public gtest::RealLoopFixture, public FocusChainList
     SendFocusChain(std::move(focus_chain));
   }
 
-  ViewRef MakeViewRef() {
-    auto view_ref_pair = scenic::ViewRefPair::New();
-    return fidl::Clone(view_ref_pair.view_ref);
-  }
+  ViewRef MakeViewRef() { return std::move(scenic::cpp::ViewRefPair::New().view_ref); }
 
  protected:
-  sys::testing::ComponentContextProvider context_provider_;
+  class ListenerEventHandler : public fidl::AsyncEventHandler<FocusChainListener> {
+   public:
+    void on_fidl_error(fidl::UnbindInfo error) override {
+      FAIL() << "error while talking to focus chain listener: " << error;
+    }
+  };
 
-  fidl::BindingSet<fuchsia::ui::focus::FocusChainListenerRegistry> focus_listener_registry_;
+  component::testing::ServiceDirectoryProvider svc_provider_;
+
+  fidl::ServerBindingGroup<FocusChainListenerRegistry> focus_listener_registry_;
 
   std::unique_ptr<testing::FakeKeyboardFocusController> fake_keyboard_focus_controller_;
 
-  // The client-end connection to a test FocusChainListener.
-  fidl::InterfacePtr<FocusChainListener> focus_chain_listener_;
+  // Declared before `focus_chain_listener_` so it outlives the client.
+  ListenerEventHandler listener_event_handler_;
 
-  fidl::InterfaceRequestHandler<Controller> controller_handler_;
+  // The client-end connection to a test FocusChainListener.
+  fidl::Client<FocusChainListener> focus_chain_listener_;
 
   FakeFocusListener focus_listener_;
 
@@ -180,6 +194,71 @@ TEST_F(FocusDispatcherTest, DisconnectKeyboardFocusControllerInFlight) {
   RunLoopUntilIdle();
   // The channel closure should have triggered the deferred callback.
   EXPECT_NE(0, focus_dispatched_);
+}
+
+TEST_F(FocusDispatcherTest, DisconnectKeyboardFocusControllerBeforeChangeFocus) {
+  RunLoopUntilIdle();
+  ASSERT_NE(0, register_calls_) << "FocusDispatcher should call Register";
+
+  // Disconnect the controller right before ChangeFocus() without draining the
+  // loop in between.
+  fake_keyboard_focus_controller_.reset();
+
+  std::vector<ViewRef> v;
+  v.emplace_back(MakeViewRef());
+  ChangeFocus(std::move(v));
+
+  RunLoopUntilIdle();
+  EXPECT_EQ(1, focus_dispatched_);
+  EXPECT_TRUE(local_listener_notified_);
+
+  // Verify FocusChainListener remains bound for subsequent focus changes.
+  std::vector<ViewRef> v2;
+  v2.emplace_back(MakeViewRef());
+  ChangeFocus(std::move(v2));
+
+  RunLoopUntilIdle();
+  EXPECT_EQ(2, focus_dispatched_);
+}
+
+class FocusDispatcherControllerChannelTest : public FocusDispatcherTest {
+ protected:
+  void SetUpKeyboardFocusController() override {
+    ASSERT_EQ(ZX_OK, svc_provider_
+                         .AddProtocol<fuchsia_ui_keyboard_focus::Controller>(
+                             [this](fidl::ServerEnd<fuchsia_ui_keyboard_focus::Controller> server) {
+                               controller_server_end_ = std::move(server);
+                             })
+                         .status_value());
+  }
+
+  fidl::ServerEnd<fuchsia_ui_keyboard_focus::Controller> controller_server_end_;
+};
+
+TEST_F(FocusDispatcherControllerChannelTest, DisconnectKeyboardFocusControllerBeforeNotify) {
+  RunLoopUntilIdle();
+  ASSERT_NE(0, register_calls_) << "FocusDispatcher should call Register";
+  ASSERT_TRUE(controller_server_end_.is_valid());
+
+  std::vector<ViewRef> v;
+  v.emplace_back(MakeViewRef());
+  // Queue OnFocusChange() before closing the Controller channel synchronously so
+  // OnFocusChange() runs first and calls `Notify()`, failing on send while
+  // `on_fidl_error()` resets `keyboard_focus_ctl_`.
+  ChangeFocus(std::move(v));
+  controller_server_end_.reset();
+
+  RunLoopUntilIdle();
+  EXPECT_EQ(1, focus_dispatched_);
+  EXPECT_TRUE(local_listener_notified_);
+
+  // Verify FocusChainListener remains bound for subsequent focus changes.
+  std::vector<ViewRef> v2;
+  v2.emplace_back(MakeViewRef());
+  ChangeFocus(std::move(v2));
+
+  RunLoopUntilIdle();
+  EXPECT_EQ(2, focus_dispatched_);
 }
 
 TEST_F(FocusDispatcherTest, EmptyFocusChain) {
