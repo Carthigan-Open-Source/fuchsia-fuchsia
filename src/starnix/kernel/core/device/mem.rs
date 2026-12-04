@@ -4,10 +4,7 @@
 
 use crate::device::kobject::DeviceMetadata;
 use crate::device::{DeviceMode, simple_device_ops};
-use crate::mm::{
-    DesiredAddress, MappingName, MappingOptions, MemoryAccessorExt, ProtectionFlags,
-    create_anonymous_mapping_memory,
-};
+use crate::mm::{DesiredAddress, MappingName, MappingOptions, MemoryAccessorExt, ProtectionFlags};
 use crate::task::syslog::{self, KmsgLevel};
 use crate::task::{
     CurrentTask, EventHandler, Kernel, LogSubscription, Syslog, SyslogAccess, WaitCanceler, Waiter,
@@ -93,35 +90,25 @@ impl FileOps for DevZero {
         file: &FileObject,
         current_task: &CurrentTask,
         addr: DesiredAddress,
-        memory_offset: u64,
+        _memory_offset: u64,
         length: usize,
         prot_flags: ProtectionFlags,
         mut options: MappingOptions,
     ) -> Result<UserAddress, Errno> {
-        // All /dev/zero mappings behave as anonymous mappings.
-        //
-        // This means that we always create a new zero-filled VMO for this mmap request.
-        // Memory is never shared between two mappings of /dev/zero, even if
-        // `MappingOptions::SHARED` is set.
-        //
-        // Similar to anonymous mappings, if this process were to request a shared mapping
-        // of /dev/zero and then fork, the child and the parent process would share the
-        // VMO created here.
-        let memory = create_anonymous_mapping_memory(length as u64)?;
-
+        // All /dev/zero mappings behave as anonymous mappings: `MAP_PRIVATE` uses private
+        // zero-filled copy-on-write memory, while `MAP_SHARED` allocates a fresh zero-filled VMO
+        // shared only with forked children (and never between separate `mmap` calls).
         options |= MappingOptions::ANONYMOUS;
 
-        current_task.mm()?.map_memory(
+        current_task.mm()?.map_anonymous(
             addr,
-            memory,
-            memory_offset,
             length,
             prot_flags,
             options,
             // We set the filename here, even though we are creating what is
             // functionally equivalent to an anonymous mapping. Doing so affects
             // the output of `/proc/self/maps` and identifies this mapping as
-            // file-based.
+            // `/dev/zero`.
             MappingName::File(file.to_mapping(None)?),
         )
     }
@@ -473,4 +460,49 @@ pub fn mem_device_init(kernel: &Kernel) -> Result<(), Errno> {
         open_kmsg,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mm::{MemoryAccessor, PAGE_SIZE};
+    use crate::testing::spawn_kernel_and_run;
+    use starnix_uapi::MADV_WIPEONFORK;
+
+    #[::fuchsia::test]
+    async fn test_dev_zero_private_wipe_on_fork() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let file = Anon::new_private_file(
+                current_task,
+                Box::new(DevZero),
+                OpenFlags::RDWR,
+                "[fuchsia:zero]",
+            );
+            let addr = file
+                .mmap(
+                    current_task,
+                    DesiredAddress::Any,
+                    0,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::empty(),
+                )
+                .expect("mmap dev/zero");
+
+            let mm = current_task.mm().expect("task has mm");
+            mm.write_memory(addr, &[0xaa; 4]).expect("write page 0");
+            let page1 = (addr + page_size).unwrap();
+            mm.write_memory(page1, &[0xbb; 4]).expect("write page 1");
+            mm.madvise(current_task, page1, page_size, MADV_WIPEONFORK)
+                .expect("madvise wipeonfork");
+
+            let child_task = current_task.clone_task_for_test(0, None);
+            let child_mm = child_task.mm().expect("child task has mm");
+            assert_eq!(child_mm.read_memory_to_array::<4>(addr).unwrap(), [0xaa; 4]);
+            assert_eq!(child_mm.read_memory_to_array::<4>(page1).unwrap(), [0; 4]);
+            assert_eq!(mm.read_memory_to_array::<4>(page1).unwrap(), [0xbb; 4]);
+        })
+        .await;
+    }
 }
