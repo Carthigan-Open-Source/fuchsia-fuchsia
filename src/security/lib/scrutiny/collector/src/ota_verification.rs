@@ -370,13 +370,16 @@ impl OtaVerificationCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use delivery_blob::DeliveryBlobType;
     use fuchsia_archive::write as far_write;
     use fuchsia_url::fuchsia_pkg::PinnedAbsolutePackageUrl;
     use fuchsia_url::{PackageName, RepositoryUrl};
     use scrutiny_testing::artifact::MockArtifactReader;
+    use scrutiny_utils::http_artifact::HttpArtifactReader;
     use scrutiny_utils::package::META_CONTENTS_PATH;
     use std::collections::BTreeMap;
     use std::io::{BufWriter, Read};
+    use test_case::test_case;
     use update_package::serialize_packages_json;
 
     // Helper to create a FAR archive
@@ -592,37 +595,30 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_end_to_end_with_http_reader() {
-        use scrutiny_utils::http_artifact::HttpArtifactReader;
-
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
+    fn test_end_to_end_with_http_reader(delivery_blob_type: DeliveryBlobType) {
         let mut responses = std::collections::HashMap::new();
+        let blob_prefix =
+            format!("http://localhost/blobs/{}", delivery_blob_type.as_blob_dir_name());
 
         let base_pkg_contents = create_far(b"");
         let base_pkg_hash = fuchsia_merkle::root_from_slice(&base_pkg_contents);
-        let base_pkg_blob =
-            delivery_blob::generate(delivery_blob::DeliveryBlobType::Type1, &base_pkg_contents);
-        responses.insert(format!("http://localhost/blobs/1/{}", base_pkg_hash), Ok(base_pkg_blob));
+        let base_pkg_blob = delivery_blob::generate(delivery_blob_type, &base_pkg_contents);
+        responses.insert(format!("{blob_prefix}/{base_pkg_hash}"), Ok(base_pkg_blob));
 
         let static_pkgs_str = format!("base_pkg/0={}\n", base_pkg_hash);
         let static_pkgs_bytes = static_pkgs_str.as_bytes();
         let static_pkgs_hash = fuchsia_merkle::root_from_slice(static_pkgs_bytes);
-        let static_pkgs_blob =
-            delivery_blob::generate(delivery_blob::DeliveryBlobType::Type1, &static_pkgs_bytes);
-        responses
-            .insert(format!("http://localhost/blobs/1/{}", static_pkgs_hash), Ok(static_pkgs_blob));
+        let static_pkgs_blob = delivery_blob::generate(delivery_blob_type, &static_pkgs_bytes);
+        responses.insert(format!("{blob_prefix}/{static_pkgs_hash}"), Ok(static_pkgs_blob));
 
         let meta_contents_str = format!("data/static_packages={}\n", static_pkgs_hash);
         let system_image_far_contents = create_far(meta_contents_str.as_bytes());
         let system_image_hash = fuchsia_merkle::root_from_slice(&system_image_far_contents);
-        let system_image_blob = delivery_blob::generate(
-            delivery_blob::DeliveryBlobType::Type1,
-            &system_image_far_contents,
-        );
-        responses.insert(
-            format!("http://localhost/blobs/1/{}", system_image_hash),
-            Ok(system_image_blob),
-        );
+        let system_image_blob =
+            delivery_blob::generate(delivery_blob_type, &system_image_far_contents);
+        responses.insert(format!("{blob_prefix}/{system_image_hash}"), Ok(system_image_blob));
 
         let repo_url = RepositoryUrl::parse_host("fuchsia.com".to_string()).unwrap();
         let pkg_urls = vec![PinnedAbsolutePackageUrl::new(
@@ -634,21 +630,15 @@ mod tests {
 
         let packages_json_contents = serialize_packages_json(&pkg_urls).unwrap();
         let packages_json_hash = fuchsia_merkle::root_from_slice(&packages_json_contents);
-        let packages_json_blob = delivery_blob::generate(
-            delivery_blob::DeliveryBlobType::Type1,
-            &packages_json_contents,
-        );
-        responses.insert(
-            format!("http://localhost/blobs/1/{}", packages_json_hash),
-            Ok(packages_json_blob),
-        );
+        let packages_json_blob =
+            delivery_blob::generate(delivery_blob_type, &packages_json_contents);
+        responses.insert(format!("{blob_prefix}/{packages_json_hash}"), Ok(packages_json_blob));
 
         let update_meta_contents_str = format!("packages.json={}\n", packages_json_hash);
         let update_far_contents = create_far(update_meta_contents_str.as_bytes());
         let update_hash = fuchsia_merkle::root_from_slice(&update_far_contents);
-        let update_blob =
-            delivery_blob::generate(delivery_blob::DeliveryBlobType::Type1, &update_far_contents);
-        responses.insert(format!("http://localhost/blobs/1/{}", update_hash), Ok(update_blob));
+        let update_blob = delivery_blob::generate(delivery_blob_type, &update_far_contents);
+        responses.insert(format!("{blob_prefix}/{update_hash}"), Ok(update_blob));
 
         let fetcher = MockHttpFetcher::new(responses);
         let mut reader: Box<dyn ArtifactReader> = Box::new(

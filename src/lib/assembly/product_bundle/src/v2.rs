@@ -544,6 +544,7 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     // This tests backwards compatibility with the old format where a full fxfs
     // image has a 'contents' field.
@@ -767,11 +768,13 @@ mod tests {
         assert_eq!(Utf8PathBuf::from("tool"), pb.platform_tools_a[0]);
     }
 
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
     #[fuchsia::test]
-    async fn test_blobs() {
+    async fn test_blobs(delivery_blob_type: DeliveryBlobType) {
         let tempdir = TempDir::new().unwrap();
         let dir = Utf8Path::from_path(&tempdir.path()).unwrap();
-        let _repo = test_utils::make_pm_repo_dir(&tempdir.path()).await;
+        let _repo = test_utils::make_pm_repository_with_type(dir, delivery_blob_type).await;
 
         let pb = ProductBundleV2 {
             product_name: "".to_string(),
@@ -788,7 +791,7 @@ mod tests {
                 name: "fuchsia.com".into(),
                 metadata_path: dir.join("repository"),
                 blobs_path: dir.join("repository").join("blobs"),
-                delivery_blob_type: DeliveryBlobType::Type1,
+                delivery_blob_type,
                 root_private_key_path: None,
                 targets_private_key_path: None,
                 snapshot_private_key_path: None,

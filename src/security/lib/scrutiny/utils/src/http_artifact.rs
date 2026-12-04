@@ -267,6 +267,7 @@ impl<F: HttpFetcher> ArtifactReader for HttpArtifactReader<F> {
 pub mod tests {
     use super::*;
     use std::collections::HashMap;
+    use test_case::test_case;
 
     const TEST_URL: &str = "http://localhost:8083/blobs/";
 
@@ -311,15 +312,16 @@ pub mod tests {
         assert!(matches!(fetch_err, FetchError::NotFound));
     }
 
-    #[test]
-    fn test_artifact_reader_type_1_success() {
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
+    fn test_artifact_reader_success(delivery_blob_type: DeliveryBlobType) {
         let mut responses = HashMap::new();
         let bytes = vec![1, 2, 3, 4];
         let expected_hash = fuchsia_merkle::root_from_slice(&bytes);
 
-        let type_1_blob = delivery_blob::generate(DeliveryBlobType::Type1, &bytes);
+        let blob = delivery_blob::generate(delivery_blob_type, &bytes);
 
-        responses.insert(test_blob_url(DeliveryBlobType::Type1, &expected_hash), Ok(type_1_blob));
+        responses.insert(test_blob_url(delivery_blob_type, &expected_hash), Ok(blob));
 
         let fetcher = MockHttpFetcher::new(responses);
         let mut reader = HttpArtifactReader::new(fetcher, TEST_URL.to_string(), None).unwrap();

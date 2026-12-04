@@ -280,6 +280,7 @@ mod tests {
     use std::io::{Read, Write};
     use std::path::Path;
     use tempfile::tempdir;
+    use test_case::test_case;
 
     const TEST_COMPRESSED_PAYLOAD: [u8; 4096] = [0xAB; 4096];
 
@@ -297,29 +298,30 @@ mod tests {
         assert_eq!(data, b"test_data");
     }
 
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
+    #[test_case(DeliveryBlobType::Type3)]
     #[fuchsia::test]
-    fn test_compressed() {
+    fn test_compressed(delivery_blob_type: DeliveryBlobType) {
         let temp = tempdir().unwrap();
         let dir = temp.path();
 
-        for blob_type in [DeliveryBlobType::Type1, DeliveryBlobType::Type2, DeliveryBlobType::Type3]
-        {
-            let blob_path = dir.join("foo");
-            let mut file = File::create(&blob_path).unwrap();
-            delivery_blob::generate_to(blob_type, &TEST_COMPRESSED_PAYLOAD, &mut file).unwrap();
-            file.sync_all().unwrap();
+        let blob_path = dir.join("foo");
+        let mut file = File::create(&blob_path).unwrap();
+        delivery_blob::generate_to(delivery_blob_type, &TEST_COMPRESSED_PAYLOAD, &mut file)
+            .unwrap();
+        file.sync_all().unwrap();
 
-            let raw_blob = fs::read(&blob_path).unwrap();
-            let (parsed, _) = DeliveryBlob::parse(&raw_blob, true).unwrap().unwrap();
-            assert!(parsed.is_compressed);
+        let raw_blob = fs::read(&blob_path).unwrap();
+        let (parsed, _) = DeliveryBlob::parse(&raw_blob, true).unwrap().unwrap();
+        assert!(parsed.is_compressed);
 
-            let mut loader = FileArtifactReader::new(&dir, &dir, Some(blob_type));
-            assert_eq!(loader.read_bytes(&Path::new("foo")).unwrap(), TEST_COMPRESSED_PAYLOAD);
+        let mut loader = FileArtifactReader::new(&dir, &dir, Some(delivery_blob_type));
+        assert_eq!(loader.read_bytes(&Path::new("foo")).unwrap(), TEST_COMPRESSED_PAYLOAD);
 
-            let mut opened = Vec::new();
-            loader.open(&Path::new("foo")).unwrap().read_to_end(&mut opened).unwrap();
-            assert_eq!(opened, TEST_COMPRESSED_PAYLOAD);
-        }
+        let mut opened = Vec::new();
+        loader.open(&Path::new("foo")).unwrap().read_to_end(&mut opened).unwrap();
+        assert_eq!(opened, TEST_COMPRESSED_PAYLOAD);
     }
 
     #[fuchsia::test]

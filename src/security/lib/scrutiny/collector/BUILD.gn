@@ -67,6 +67,7 @@ if (is_host) {
       "//src/security/lib/scrutiny/testing",
       "//src/storage/lib/delivery_blob",
       "//third_party/rust_crates:tempfile",
+      "//third_party/rust_crates:test-case",
     ]
     configs += [ ":test_config" ]
 

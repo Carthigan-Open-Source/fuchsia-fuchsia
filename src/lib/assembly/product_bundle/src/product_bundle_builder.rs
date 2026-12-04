@@ -782,11 +782,13 @@ mod test {
     use assembly_release_info::{ProductBundleReleaseInfo, SystemReleaseInfo};
     use assembly_tool::testing::{FakeToolProvider, blobfs_side_effect};
     use camino::{Utf8Path, Utf8PathBuf};
+    use delivery_blob::DeliveryBlobType;
     use fuchsia_repo::test_utils;
     use pretty_assertions::assert_eq;
     use sdk_metadata::virtual_device::Hardware;
     use sdk_metadata::{VirtualDevice, VirtualDeviceV1};
     use tempfile::TempDir;
+    use test_case::test_case;
 
     #[fuchsia::test]
     async fn test_minimum() {
@@ -840,8 +842,10 @@ mod test {
         assert_eq!(expected, product_bundle);
     }
 
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
     #[fuchsia::test]
-    async fn test_full() {
+    async fn test_full(delivery_blob_type: DeliveryBlobType) {
         let tools = FakeToolProvider::new_with_side_effect(blobfs_side_effect);
         let temp = TempDir::new().unwrap();
         let tempdir = Utf8Path::from_path(temp.path()).unwrap();
@@ -892,7 +896,7 @@ mod test {
             )
             .recommended_virtual_device("my_virtual_device")
             .update_package(42)
-            .repository(delivery_blob::DeliveryBlobType::Type1, tuf_keys)
+            .repository(delivery_blob_type, tuf_keys)
             .gerrit_size_report(&size_report_path)
             .build(Box::new(tools), &product_bundle_path)
             .await
@@ -925,7 +929,7 @@ mod test {
                 name: "fuchsia.com".into(),
                 metadata_path: product_bundle_path.join("repository"),
                 blobs_path: product_bundle_path.join("blobs"),
-                delivery_blob_type: delivery_blob::DeliveryBlobType::Type1,
+                delivery_blob_type,
                 root_private_key_path: Some(product_bundle_path.join("keys/root.json")),
                 targets_private_key_path: Some(product_bundle_path.join("keys/targets.json")),
                 snapshot_private_key_path: Some(product_bundle_path.join("keys/snapshot.json")),

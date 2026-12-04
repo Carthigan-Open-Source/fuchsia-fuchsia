@@ -102,6 +102,7 @@ if (is_host) {
              "//src/sys/pkg/lib/fuchsia-hash",
              "//third_party/rust_crates:pretty_assertions",
              "//third_party/rust_crates:tempfile",
+             "//third_party/rust_crates:test-case",
            ]
     visibility = [
       ":*",

@@ -47,6 +47,7 @@ if (is_host) {
       "//src/lib/fuchsia",
       "//third_party/rust_crates:hex",
       "//third_party/rust_crates:maplit",
+      "//third_party/rust_crates:test-case",
     ]
 
     # Negative tests construct `anyhow::Error` in tight loops; capturing

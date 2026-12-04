@@ -64,24 +64,26 @@ mod tests {
     use super::*;
     use assembly_partitions_config::PartitionsConfig;
     use camino::Utf8Path;
+    use delivery_blob::DeliveryBlobType;
     use product_bundle::{ProductBundleV2, Repository};
     use std::fs::File;
     use std::io::Write;
     use tempfile::tempdir;
+    use test_case::test_case;
 
-    #[test]
-    fn test_copy_existing_blobs() {
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
+    fn test_copy_existing_blobs(delivery_blob_type: DeliveryBlobType) {
         let tmp = tempdir().unwrap();
         let dir = Utf8Path::from_path(tmp.path()).unwrap();
         let pb_dir = dir.join("pb");
-        let blobs_dir = pb_dir.join("blobs").join("1");
+        let blobs_dir = pb_dir.join("blobs").join(delivery_blob_type.as_blob_dir_name());
         std::fs::create_dir_all(&blobs_dir).unwrap();
 
         // Create a placeholder blob
         let blob_hash = "050907f009ff634f9aa57bff541fb9e9c2c62b587c23578e77637cda3bd69458";
         let mut blob_file = File::create(blobs_dir.join(blob_hash)).unwrap();
-        let delivery_data =
-            delivery_blob::generate(delivery_blob::DeliveryBlobType::Type1, b"fake blob contents");
+        let delivery_data = delivery_blob::generate(delivery_blob_type, b"fake blob contents");
         blob_file.write_all(&delivery_data).unwrap();
 
         let pb = ProductBundle::V2(ProductBundleV2 {
@@ -99,7 +101,7 @@ mod tests {
                 name: "fuchsia.com".into(),
                 metadata_path: pb_dir.join("repository"),
                 blobs_path: pb_dir.join("blobs"),
-                delivery_blob_type: product_bundle::DeliveryBlobType::Type1,
+                delivery_blob_type,
                 root_private_key_path: None,
                 targets_private_key_path: None,
                 snapshot_private_key_path: None,
@@ -118,6 +120,17 @@ mod tests {
         assert!(out_dir.join(blob_hash).exists());
         let content = std::fs::read_to_string(out_dir.join(blob_hash)).unwrap();
         assert_eq!(content, "fake blob contents");
+
+        for out_blob_type in [DeliveryBlobType::Type1, DeliveryBlobType::Type2] {
+            let out_compressed_dir = dir.join(format!("out_{out_blob_type}"));
+            pb.extract_blobs(Slot::A, &out_compressed_dir, Some(out_blob_type)).unwrap();
+            let compressed = std::fs::read(
+                out_compressed_dir.join(out_blob_type.as_blob_dir_name()).join(blob_hash),
+            )
+            .unwrap();
+            assert_eq!(delivery_blob::delivery_blob_type(&compressed).unwrap(), out_blob_type);
+            assert_eq!(delivery_blob::decompress(&compressed).unwrap(), b"fake blob contents");
+        }
     }
 
     #[fuchsia::test]

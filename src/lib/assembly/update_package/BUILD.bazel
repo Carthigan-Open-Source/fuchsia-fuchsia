@@ -56,5 +56,6 @@ host_rustc_test(
         "//src/sys/pkg/lib/fuchsia-hash",
         "//third_party/rust_crates/vendor:pretty_assertions",
         "//third_party/rust_crates/vendor:tempfile",
+        "//third_party/rust_crates/vendor:test-case",
     ],
 )

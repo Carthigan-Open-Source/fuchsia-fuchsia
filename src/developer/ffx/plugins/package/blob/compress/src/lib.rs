@@ -140,9 +140,10 @@ impl CompressEntry {
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
-    use delivery_blob::DeliveryBlobType::Type1;
+    use delivery_blob::DeliveryBlobType::{self, Type1, Type2};
     use ffx_package_blob_compress_args::CompressCommand;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     fn create_test_files(name_content_pairs: &[(&str, impl AsRef<[u8]>)]) -> TempDir {
         let dir = TempDir::new().unwrap();
@@ -155,8 +156,10 @@ mod tests {
         dir
     }
 
+    #[test_case(Type1)]
+    #[test_case(Type2)]
     #[fuchsia::test]
-    async fn compress_single_blob() {
+    async fn compress_single_blob(delivery_type: DeliveryBlobType) {
         let test_data = [("first_file", &"0123456789".repeat(1024))];
 
         let dir = create_test_files(&test_data);
@@ -167,7 +170,7 @@ mod tests {
             paths,
             output: dir_path.join("compressed"),
             hash_as_name: false,
-            delivery_type: Type1,
+            delivery_type,
         };
         let buffers = ffx_writer::TestBuffers::default();
         let writer = <CompressTool as FfxMain>::Writer::new_test(None, &buffers);
@@ -180,12 +183,14 @@ mod tests {
         assert_eq!(out, &expected_output);
         assert_eq!(err, "");
 
-        let expected_bytes = delivery_blob::generate(Type1, test_data[0].1.as_ref());
+        let expected_bytes = delivery_blob::generate(delivery_type, test_data[0].1.as_ref());
         assert_eq!(std::fs::read(&dir_path.join("compressed")).unwrap(), expected_bytes);
     }
 
+    #[test_case(Type1)]
+    #[test_case(Type2)]
     #[fuchsia::test]
-    async fn compress_multiple_blobs() {
+    async fn compress_multiple_blobs(delivery_type: DeliveryBlobType) {
         let test_data = [
             ("first_file", ""),
             ("second_file", "Hello world!"),
@@ -198,12 +203,8 @@ mod tests {
         let out_dir = dir_path.join("compressed");
         std::fs::create_dir(&out_dir).unwrap();
 
-        let cmd = CompressCommand {
-            paths,
-            output: out_dir.clone(),
-            hash_as_name: false,
-            delivery_type: Type1,
-        };
+        let cmd =
+            CompressCommand { paths, output: out_dir.clone(), hash_as_name: false, delivery_type };
         let buffers = ffx_writer::TestBuffers::default();
         let writer = <CompressTool as FfxMain>::Writer::new_test(None, &buffers);
         CompressTool { cmd }.main(writer).await.expect("success");
@@ -223,13 +224,15 @@ mod tests {
         assert_eq!(err, "");
 
         for (name, content) in test_data {
-            let expected_bytes = delivery_blob::generate(Type1, content.as_bytes());
+            let expected_bytes = delivery_blob::generate(delivery_type, content.as_bytes());
             assert_eq!(std::fs::read(&out_dir.join(name)).unwrap(), expected_bytes);
         }
     }
 
+    #[test_case(Type1)]
+    #[test_case(Type2)]
     #[fuchsia::test]
-    async fn compress_multiple_blobs_hash_as_name() {
+    async fn compress_multiple_blobs_hash_as_name(delivery_type: DeliveryBlobType) {
         let test_data = [
             ("first_file", ""),
             ("second_file", "Hello world!"),
@@ -242,12 +245,8 @@ mod tests {
         let out_dir = dir_path.join("compressed");
         std::fs::create_dir(&out_dir).unwrap();
 
-        let cmd = CompressCommand {
-            paths,
-            output: out_dir.clone(),
-            hash_as_name: true,
-            delivery_type: Type1,
-        };
+        let cmd =
+            CompressCommand { paths, output: out_dir.clone(), hash_as_name: true, delivery_type };
         let buffers = ffx_writer::TestBuffers::default();
         let writer = <CompressTool as FfxMain>::Writer::new_test(None, &buffers);
         CompressTool { cmd }.main(writer).await.expect("success");
@@ -267,7 +266,7 @@ mod tests {
         assert_eq!(err, "");
 
         for (_name, content) in test_data {
-            let expected_bytes = delivery_blob::generate(Type1, content.as_bytes());
+            let expected_bytes = delivery_blob::generate(delivery_type, content.as_bytes());
             assert_eq!(
                 std::fs::read(&out_dir.join(fuchsia_merkle::root_from_slice(content).to_string()))
                     .unwrap(),
@@ -276,8 +275,10 @@ mod tests {
         }
     }
 
+    #[test_case(Type1)]
+    #[test_case(Type2)]
     #[fuchsia::test]
-    async fn compress_multiple_blobs_machine_mode() {
+    async fn compress_multiple_blobs_machine_mode(delivery_type: DeliveryBlobType) {
         let test_data = [
             ("first_file", ""),
             ("second_file", "Hello world!"),
@@ -290,12 +291,8 @@ mod tests {
         let out_dir = dir_path.join("compressed");
         std::fs::create_dir(&out_dir).unwrap();
 
-        let cmd = CompressCommand {
-            paths,
-            output: out_dir.clone(),
-            hash_as_name: false,
-            delivery_type: Type1,
-        };
+        let cmd =
+            CompressCommand { paths, output: out_dir.clone(), hash_as_name: false, delivery_type };
         let buffers = ffx_writer::TestBuffers::default();
         let writer =
             <CompressTool as FfxMain>::Writer::new_test(Some(ffx_writer::Format::Json), &buffers);
@@ -319,20 +316,22 @@ mod tests {
         assert_eq!(err, "");
 
         for (name, content) in test_data {
-            let expected_bytes = delivery_blob::generate(Type1, content.as_bytes());
+            let expected_bytes = delivery_blob::generate(delivery_type, content.as_bytes());
             assert_eq!(std::fs::read(&out_dir.join(name)).unwrap(), expected_bytes);
         }
     }
 
+    #[test_case(Type1)]
+    #[test_case(Type2)]
     #[fuchsia::test]
-    async fn file_not_found() {
+    async fn file_not_found(delivery_type: DeliveryBlobType) {
         const NAME: &str = "filename_that_does_not_exist";
 
         let cmd = CompressCommand {
             paths: vec![NAME.into()],
             output: ".".into(),
             hash_as_name: false,
-            delivery_type: Type1,
+            delivery_type,
         };
         let buffers = ffx_writer::TestBuffers::default();
         let writer = <CompressTool as FfxMain>::Writer::new_test(None, &buffers);
@@ -342,21 +341,24 @@ mod tests {
         assert_eq!(
             err,
             format!(
-                "failed to compress {NAME} to delivery blob type Type1\n\nCaused by:\n    0: read file\n    1: No such file or directory (os error 2)\n"
+                "failed to compress {NAME} to delivery blob type {}\n\nCaused by:\n    0: read file\n    1: No such file or directory (os error 2)\n",
+                delivery_type
             )
         );
         assert_eq!(out, "");
     }
 
+    #[test_case(Type1)]
+    #[test_case(Type2)]
     #[fuchsia::test]
-    async fn file_not_found_machine_mode() {
+    async fn file_not_found_machine_mode(delivery_type: DeliveryBlobType) {
         const NAME: &str = "filename_that_does_not_exist";
 
         let cmd = CompressCommand {
             paths: vec![NAME.into()],
             output: ".".into(),
             hash_as_name: false,
-            delivery_type: Type1,
+            delivery_type,
         };
         let buffers = ffx_writer::TestBuffers::default();
         let writer =
@@ -367,7 +369,8 @@ mod tests {
         assert_eq!(
             out,
             format!(
-                "{{\"user_error\":\"failed to compress {NAME} to delivery blob type Type1\\n\\nCaused by:\\n    0: read file\\n    1: No such file or directory (os error 2)\"}}\n"
+                "{{\"user_error\":\"failed to compress {NAME} to delivery blob type {}\\n\\nCaused by:\\n    0: read file\\n    1: No such file or directory (os error 2)\"}}\n",
+                delivery_type
             )
         );
         assert_eq!(err, "");

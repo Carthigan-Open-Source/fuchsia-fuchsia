@@ -538,6 +538,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use product_bundle::{ProductBundle, ProductBundleV2, Repository};
     use std::io::Write;
+    use test_case::test_case;
     use tuf::metadata::Metadata as _;
 
     struct TestEnv {
@@ -553,6 +554,10 @@ mod tests {
 
     impl TestEnv {
         fn new() -> Self {
+            Self::new_with_delivery_blob_type(DeliveryBlobType::Type1)
+        }
+
+        fn new_with_delivery_blob_type(delivery_blob_type: DeliveryBlobType) -> Self {
             let tempdir = tempfile::tempdir().unwrap();
             let root = Utf8Path::from_path(tempdir.path()).unwrap().to_path_buf();
 
@@ -588,6 +593,7 @@ mod tests {
                 package_list_manifests: list_paths.clone(),
                 depfile: Some(depfile_path.clone()),
                 repo_path: repo_path.to_path_buf(),
+                delivery_blob_type,
                 ..default_command_for_test()
             };
 
@@ -614,7 +620,11 @@ mod tests {
                     assert_eq!(
                         std::fs::read(&blob.source_path).unwrap(),
                         // Decompress the stored delivery blob to compare against
-                        test_utils::read_blob_from_repo(&blob_repo_path, &blob.merkle.to_string())
+                        test_utils::read_blob_from_repo_with_type(
+                            &blob_repo_path,
+                            &blob.merkle.to_string(),
+                            self.cmd.delivery_blob_type,
+                        )
                     );
                 }
             }
@@ -930,8 +940,10 @@ mod tests {
         );
     }
 
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
     #[fuchsia::test]
-    async fn test_publish_archives() {
+    async fn test_publish_archives(delivery_blob_type: DeliveryBlobType) {
         let tempdir = tempfile::tempdir().unwrap();
         let root = Utf8Path::from_path(tempdir.path()).unwrap();
 
@@ -956,15 +968,21 @@ mod tests {
             package_archives: archives,
             depfile: Some(depfile_path.clone()),
             repo_path: repo_path.to_path_buf(),
+            delivery_blob_type,
             ..default_command_for_test()
         };
 
         assert_matches!(cmd_repo_publish(cmd).await, Ok(()));
 
-        let repo = PmRepository::new(repo_path.to_path_buf());
+        let repo = PmRepository::builder(repo_path.to_path_buf())
+            .delivery_blob_type(delivery_blob_type)
+            .build();
         let mut repo_client = RepoClient::from_trusted_remote(repo).await.unwrap();
 
         assert_matches!(repo_client.update().await, Ok(true));
+        assert!(
+            repo_path.join("repository/blobs").join(delivery_blob_type.as_blob_dir_name()).exists()
+        );
 
         let pkg1_archive_path = root.join("package1").join("package1.far");
         let pkg2_archive_path = root.join("package2").join("package2.far");
@@ -986,9 +1004,11 @@ mod tests {
         }
     }
 
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
     #[fuchsia::test]
-    async fn test_publish_packages() {
-        let env = TestEnv::new();
+    async fn test_publish_packages(delivery_blob_type: DeliveryBlobType) {
+        let env = TestEnv::new_with_delivery_blob_type(delivery_blob_type);
 
         // Publish the packages.
         assert_matches!(repo_publish(&env.cmd).await, Ok(()));
@@ -1460,15 +1480,23 @@ mod tests {
         );
     }
 
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
     #[fuchsia::test]
-    async fn test_publish_packages_from_optional_product_bundle() {
+    async fn test_publish_packages_from_optional_product_bundle(
+        delivery_blob_type: DeliveryBlobType,
+    ) {
         let tempdir = TempDir::new().unwrap();
         let wrkdir = Utf8Path::from_path(tempdir.path()).unwrap();
 
         // Make an empty repo in a subdir of wrkdir
         let repo_dir = wrkdir.join("repo_dir");
-        let mut repo_client =
-            test_utils::make_writable_empty_repository(repo_dir.clone()).await.unwrap();
+        let mut repo_client = test_utils::make_writable_empty_repository_with_type(
+            repo_dir.clone(),
+            delivery_blob_type,
+        )
+        .await
+        .unwrap();
         let pkg_list = repo_client.list_packages().await.unwrap();
 
         assert_eq!(pkg_list, vec![]);
@@ -1478,12 +1506,21 @@ mod tests {
         let pb_metadata_dir = pb_dir.join("repository");
         let pb_blobs_dir = pb_dir.join("blobs");
         // Prepare fully functional empty repo for the later operations
-        let pb_client = test_utils::make_writable_empty_repository(pb_dir.clone()).await.unwrap();
+        let pb_client = test_utils::make_writable_empty_repository_with_type(
+            pb_dir.clone(),
+            delivery_blob_type,
+        )
+        .await
+        .unwrap();
         let pkg_list = pb_client.list_packages().await.unwrap();
         assert_eq!(pkg_list, vec![]);
 
-        let pb_client =
-            test_utils::make_file_system_repository(&pb_metadata_dir, &pb_blobs_dir).await;
+        let pb_client = test_utils::make_file_system_repository_with_type(
+            &pb_metadata_dir,
+            &pb_blobs_dir,
+            delivery_blob_type,
+        )
+        .await;
 
         let pb = ProductBundle::V2(ProductBundleV2 {
             product_name: "".to_string(),
@@ -1500,7 +1537,7 @@ mod tests {
                 name: "fuchsia.com".into(),
                 metadata_path: pb_metadata_dir,
                 blobs_path: pb_blobs_dir.clone(),
-                delivery_blob_type: DeliveryBlobType::Type1,
+                delivery_blob_type,
                 root_private_key_path: None,
                 targets_private_key_path: None,
                 snapshot_private_key_path: None,
@@ -1525,6 +1562,7 @@ mod tests {
             repo_path: repo_dir.to_path_buf(),
             product_bundle: vec![pb_dir.to_path_buf()],
             clean: true,
+            delivery_blob_type,
             ..default_command_for_test()
         };
         assert_matches!(cmd_repo_publish(cmd).await, Ok(()));
@@ -1546,10 +1584,11 @@ mod tests {
             assert!(repo_pkg_mtime.abs_diff(pb_pkg_mtime) < 5);
         }
 
-        for entry in std::fs::read_dir(pb_blobs_dir.join("1")).unwrap() {
+        let blob_subdir = delivery_blob_type.as_blob_dir_name();
+        for entry in std::fs::read_dir(pb_blobs_dir.join(blob_subdir)).unwrap() {
             let entry = entry.unwrap();
             let blob = entry.file_name().into_string().unwrap();
-            let repo_blob_path = repo_dir.join("repository/blobs/1").join(blob);
+            let repo_blob_path = repo_dir.join("repository/blobs").join(blob_subdir).join(blob);
 
             assert_eq!(
                 std::fs::read(entry.path()).unwrap(),
@@ -1698,8 +1737,10 @@ mod tests {
         assert!(cmd_repo_publish(cmd).await.is_ok());
     }
 
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
     #[fuchsia::test]
-    async fn test_populate_repo_clone() {
+    async fn test_populate_repo_clone(delivery_blob_type: DeliveryBlobType) {
         let tempdir = TempDir::new().unwrap();
         let wrkdir = Utf8Path::from_path(tempdir.path()).unwrap();
 
@@ -1708,8 +1749,13 @@ mod tests {
         let pb_metadata_dir = pb_dir.join("repository");
         let pb_blobs_dir = pb_dir.join("blobs");
         let pb_keys_dir = pb_dir.join("keys");
-        test_utils::make_repo_dir(pb_metadata_dir.as_std_path(), pb_blobs_dir.as_std_path(), None)
-            .await;
+        test_utils::make_repo_dir_with_type(
+            pb_metadata_dir.as_std_path(),
+            pb_blobs_dir.as_std_path(),
+            None,
+            delivery_blob_type,
+        )
+        .await;
         test_utils::make_repo_keys_dir(&pb_keys_dir);
 
         let pb = ProductBundle::V2(ProductBundleV2 {
@@ -1727,7 +1773,7 @@ mod tests {
                 name: "fuchsia.com".into(),
                 metadata_path: pb_metadata_dir,
                 blobs_path: pb_blobs_dir.clone(),
-                delivery_blob_type: DeliveryBlobType::Type1,
+                delivery_blob_type,
                 root_private_key_path: None,
                 targets_private_key_path: None,
                 snapshot_private_key_path: None,
@@ -1753,7 +1799,12 @@ mod tests {
                     assert!(std::fs::exists(filepath).unwrap());
                 }
             }
-            assert!(std::fs::exists(mutable_pb_dir.join("blobs").join("1")).unwrap());
+            assert!(
+                std::fs::exists(
+                    mutable_pb_dir.join("blobs").join(delivery_blob_type.as_blob_dir_name())
+                )
+                .unwrap()
+            );
             assert_eq!(
                 std::fs::symlink_metadata(mutable_pb_dir.join("blobs"))
                     .unwrap()
@@ -1764,25 +1815,36 @@ mod tests {
         }
     }
 
+    #[test_case(DeliveryBlobType::Type1, DeliveryBlobType::Type2)]
+    #[test_case(DeliveryBlobType::Type2, DeliveryBlobType::Type1)]
     #[fuchsia::test]
-    async fn test_publish_with_delivery_blob_config() {
-        let mut env = TestEnv::new();
+    async fn test_publish_with_delivery_blob_config(
+        cli_blob_type: DeliveryBlobType,
+        config_blob_type: DeliveryBlobType,
+    ) {
+        let mut env = TestEnv::new_with_delivery_blob_type(cli_blob_type);
         let config_path = env.root.join("delivery_blob_config.json");
-        std::fs::write(&config_path, r#"{"type": 2}"#).unwrap();
+        std::fs::write(
+            &config_path,
+            serde_json::json!({"type": u32::from(config_blob_type)}).to_string(),
+        )
+        .unwrap();
         env.cmd.delivery_blob_config = Some(config_path.clone());
 
         assert_matches!(cmd_repo_publish(env.cmd).await, Ok(()));
 
         let blobs_dir = env.repo_path.join("repository/blobs");
+        let expected_subdir = config_blob_type.as_blob_dir_name();
+        let unexpected_subdir = cli_blob_type.as_blob_dir_name();
         for package_manifest in &env.manifests {
             for blob in package_manifest.blobs() {
                 let merkle = blob.merkle.to_string();
-                assert!(blobs_dir.join("2").join(&merkle).is_file());
-                assert!(!blobs_dir.join("1").join(&merkle).exists());
+                assert!(blobs_dir.join(expected_subdir).join(&merkle).is_file());
+                assert!(!blobs_dir.join(unexpected_subdir).join(&merkle).exists());
             }
             let loaded = PackageManifest::from_blobs_dir(
                 blobs_dir.as_std_path(),
-                Some(DeliveryBlobType::Type2),
+                Some(config_blob_type),
                 package_manifest.hash(),
                 env.root.as_std_path(),
             )

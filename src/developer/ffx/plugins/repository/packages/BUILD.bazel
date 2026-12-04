@@ -45,15 +45,17 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_repository_packages_test",
     crate = ":ffx_repository_packages",
-    # Required at runtime by `fuchsia_repo::test_utils::make_pm_repo_dir` in `setup_repo`.
+    # Required at runtime by `fuchsia_repo::test_utils::make_pm_repo_dir_with_type` in `setup_repo`.
     test_data = ["//src/developer/ffx/lib/pkg:empty-repo-keys"],
     visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/developer/ffx/lib/timeout:lib",
         "//src/developer/ffx/plugins/package/archive:lib",
         "//src/lib/fuchsia",
+        "//src/storage/lib/delivery_blob",
         "//src/sys/lib/fidl-fuchsia-pkg-ext",
         "//third_party/rust_crates/vendor:pretty_assertions",
         "//third_party/rust_crates/vendor:tempfile",
+        "//third_party/rust_crates/vendor:test-case",
     ],
 )

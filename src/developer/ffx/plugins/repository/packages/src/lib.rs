@@ -475,7 +475,7 @@ async fn extract_archive_impl(
 mod test {
     use super::*;
     use camino::Utf8PathBuf;
-
+    use delivery_blob::DeliveryBlobType;
     use ffx_package_archive_utils::{ArchiveEntry, FarArchiveReader, read_file_entries};
     use ffx_writer::TestBuffers;
     use fidl_fuchsia_pkg_ext::{
@@ -485,7 +485,8 @@ mod test {
     use pkg::PkgServerInfo;
     use pretty_assertions::assert_eq;
     use std::net::SocketAddr;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use test_case::test_case;
 
     const PKG1_HASH: &str = "2881455493b5870aaea36537d70a2adc635f516ac2092598f4b6056dabc6b25d";
     const PKG2_HASH: &str = "050907f009ff634f9aa57bff541fb9e9c2c62b587c23578e77637cda3bd69458";
@@ -493,8 +494,16 @@ mod test {
     const PKG1_BIN_HASH: &str = "72e1e7a504f32edf4f23e7e8a3542c1d77d12541142261cfe272decfa75f542d";
     const PKG1_LIB_HASH: &str = "8a8a5f07f935a4e8e1fd1a1eda39da09bb2438ec0adfb149679ddd6e7e1fbb4f";
 
-    async fn setup_repo<'a>(instance_name: &'a str, path: &'a Path) -> ffx_config::TestEnv {
-        test_utils::make_pm_repo_dir(path).await;
+    fn blobs_dir(repo_root: &Path, delivery_blob_type: DeliveryBlobType) -> PathBuf {
+        repo_root.join("repository/blobs").join(delivery_blob_type.as_blob_dir_name())
+    }
+
+    async fn setup_repo<'a>(
+        instance_name: &'a str,
+        path: &'a Path,
+        delivery_blob_type: DeliveryBlobType,
+    ) -> ffx_config::TestEnv {
+        test_utils::make_pm_repo_dir_with_type(path, delivery_blob_type).await;
 
         let mut builder = ffx_config::test_env();
         let isolate_root = builder.isolate_root();
@@ -561,10 +570,12 @@ mod test {
         test_buffers
     }
 
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
     #[fuchsia::test]
-    async fn test_package_list_repo_path() {
+    async fn test_package_list_repo_path(delivery_blob_type: DeliveryBlobType) {
         let tmp = tempfile::tempdir().unwrap();
-        let env = setup_repo("test-repo1", tmp.path()).await;
+        let env = setup_repo("test-repo1", tmp.path(), delivery_blob_type).await;
 
         let test_buffers = run_impl(
             ListSubCommand {
@@ -579,7 +590,7 @@ mod test {
         )
         .await;
 
-        let blobs_path = tmp.path().join("repository/blobs/1");
+        let blobs_path = blobs_dir(tmp.path(), delivery_blob_type);
 
         let pkg1_hash = &PKG1_HASH[..MAX_HASH];
         let pkg1_path = blobs_path.join(PKG1_HASH);
@@ -603,10 +614,12 @@ package2/0 {pkg2_hash} {pkg2_modified} \n",
         assert_eq!(stderr, "");
     }
 
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
     #[fuchsia::test]
-    async fn test_package_list_truncated_hash() {
+    async fn test_package_list_truncated_hash(delivery_blob_type: DeliveryBlobType) {
         let tmp = tempfile::tempdir().unwrap();
-        let env = setup_repo("test-repo2", tmp.path()).await;
+        let env = setup_repo("test-repo2", tmp.path(), delivery_blob_type).await;
 
         let test_buffers = run_impl(
             ListSubCommand {
@@ -621,7 +634,7 @@ package2/0 {pkg2_hash} {pkg2_modified} \n",
         )
         .await;
 
-        let blobs_path = tmp.path().join("repository/blobs/1");
+        let blobs_path = blobs_dir(tmp.path(), delivery_blob_type);
 
         let pkg1_hash = &PKG1_HASH[..MAX_HASH];
         let pkg1_path = blobs_path.join(PKG1_HASH);
@@ -645,10 +658,12 @@ package2/0 {pkg2_hash} {pkg2_modified} \n",
         assert_eq!(stderr, "");
     }
 
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
     #[fuchsia::test]
-    async fn test_package_list_full_hash() {
+    async fn test_package_list_full_hash(delivery_blob_type: DeliveryBlobType) {
         let tmp = tempfile::tempdir().unwrap();
-        let env = setup_repo("test-repo3", tmp.path()).await;
+        let env = setup_repo("test-repo3", tmp.path(), delivery_blob_type).await;
 
         let test_buffers = run_impl(
             ListSubCommand {
@@ -663,7 +678,7 @@ package2/0 {pkg2_hash} {pkg2_modified} \n",
         )
         .await;
 
-        let blobs_path = tmp.path().join("repository/blobs/1");
+        let blobs_path = blobs_dir(tmp.path(), delivery_blob_type);
 
         let pkg1_hash = &PKG1_HASH;
         let pkg1_path = blobs_path.join(PKG1_HASH);
@@ -687,10 +702,12 @@ package2/0 {pkg2_hash} {pkg2_modified} \n",
         assert_eq!(stderr, "");
     }
 
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
     #[fuchsia::test]
-    async fn test_package_list_including_components() {
+    async fn test_package_list_including_components(delivery_blob_type: DeliveryBlobType) {
         let tmp = tempfile::tempdir().unwrap();
-        let env = setup_repo("test-repo4", tmp.path()).await;
+        let env = setup_repo("test-repo4", tmp.path(), delivery_blob_type).await;
 
         let test_buffers = run_impl(
             ListSubCommand {
@@ -705,7 +722,7 @@ package2/0 {pkg2_hash} {pkg2_modified} \n",
         )
         .await;
 
-        let blobs_path = tmp.path().join("repository/blobs/1");
+        let blobs_path = blobs_dir(tmp.path(), delivery_blob_type);
 
         let pkg1_hash = &PKG1_HASH[..MAX_HASH];
         let pkg1_path = blobs_path.join(PKG1_HASH);
@@ -731,10 +748,12 @@ package2/0 {pkg2_hash} {pkg2_modified} meta/package2.cm \n",
         assert_eq!(stderr, "");
     }
 
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
     #[fuchsia::test]
-    async fn test_package_list_including_size() {
+    async fn test_package_list_including_size(delivery_blob_type: DeliveryBlobType) {
         let tmp = tempfile::tempdir().unwrap();
-        let env = setup_repo("test-repo5", tmp.path()).await;
+        let env = setup_repo("test-repo5", tmp.path(), delivery_blob_type).await;
 
         let test_buffers = run_impl(
             ListSubCommand {
@@ -749,7 +768,7 @@ package2/0 {pkg2_hash} {pkg2_modified} meta/package2.cm \n",
         )
         .await;
 
-        let blobs_path = tmp.path().join("repository/blobs/1");
+        let blobs_path = blobs_dir(tmp.path(), delivery_blob_type);
 
         let pkg1_hash = &PKG1_HASH[..MAX_HASH];
         let pkg1_path = blobs_path.join(PKG1_HASH);
@@ -775,10 +794,12 @@ package2/0 {pkg2_hash} {pkg2_modified} 24.03 kB \n",
         assert_eq!(stderr, "");
     }
 
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
     #[fuchsia::test]
-    async fn test_show_package_truncated_hash() {
+    async fn test_show_package_truncated_hash(delivery_blob_type: DeliveryBlobType) {
         let tmp = tempfile::tempdir().unwrap();
-        let env = setup_repo("test-repo6", tmp.path()).await;
+        let env = setup_repo("test-repo6", tmp.path(), delivery_blob_type).await;
 
         let test_buffers = run_impl_for_show_command(
             ShowSubCommand {
@@ -793,7 +814,7 @@ package2/0 {pkg2_hash} {pkg2_modified} 24.03 kB \n",
         )
         .await;
 
-        let blobs_path = tmp.path().join("repository/blobs/1");
+        let blobs_path = blobs_dir(tmp.path(), delivery_blob_type);
 
         let pkg1_hash = &PKG1_HASH[..MAX_HASH];
         let pkg1_path = blobs_path.join(PKG1_HASH);
@@ -829,10 +850,12 @@ meta/package1.cmx             12 B  <unknown>   {pkg1_modified} \n"
         assert_eq!(stderr, "");
     }
 
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
     #[fuchsia::test]
-    async fn test_show_package_full_hash() {
+    async fn test_show_package_full_hash(delivery_blob_type: DeliveryBlobType) {
         let tmp = tempfile::tempdir().unwrap();
-        let env = setup_repo("test-repo7", tmp.path()).await;
+        let env = setup_repo("test-repo7", tmp.path(), delivery_blob_type).await;
 
         let test_buffers = run_impl_for_show_command(
             ShowSubCommand {
@@ -847,7 +870,7 @@ meta/package1.cmx             12 B  <unknown>   {pkg1_modified} \n"
         )
         .await;
 
-        let blobs_path = tmp.path().join("repository/blobs/1");
+        let blobs_path = blobs_dir(tmp.path(), delivery_blob_type);
 
         let pkg1_hash = &PKG1_HASH;
         let pkg1_path = blobs_path.join(PKG1_HASH);
@@ -881,10 +904,12 @@ meta/package1.cmx             12 B  <unknown>                                   
         assert_eq!(stderr, "");
     }
 
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
     #[fuchsia::test]
-    async fn test_show_package_with_subpackages() {
+    async fn test_show_package_with_subpackages(delivery_blob_type: DeliveryBlobType) {
         let tmp = tempfile::tempdir().unwrap();
-        let env = setup_repo("test-repo8", tmp.path()).await;
+        let env = setup_repo("test-repo8", tmp.path(), delivery_blob_type).await;
 
         let test_buffers = run_impl_for_show_command(
             ShowSubCommand {
@@ -899,7 +924,7 @@ meta/package1.cmx             12 B  <unknown>                                   
         )
         .await;
 
-        let blobs_path = tmp.path().join("repository/blobs/1");
+        let blobs_path = blobs_dir(tmp.path(), delivery_blob_type);
 
         let pkg1_hash = &PKG1_HASH[..MAX_HASH];
         let pkg1_path = blobs_path.join(PKG1_HASH);
@@ -935,11 +960,13 @@ meta/package1.cmx             <root>     12 B  <unknown>   {pkg1_modified} \n"
         assert_eq!(stderr, "");
     }
 
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
     #[fuchsia::test]
-    async fn test_extract_archive() {
+    async fn test_extract_archive(delivery_blob_type: DeliveryBlobType) {
         let tmp = tempfile::tempdir().unwrap();
         let repo_path = tmp.path().join("repo");
-        let env = setup_repo("test-repo9", &repo_path).await;
+        let env = setup_repo("test-repo9", &repo_path, delivery_blob_type).await;
 
         let archive_path = tmp.path().join("archive.far");
         extract_archive_impl(

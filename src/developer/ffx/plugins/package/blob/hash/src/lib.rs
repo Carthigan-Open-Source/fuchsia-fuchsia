@@ -113,8 +113,10 @@ impl BlobHashEntry {
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
+    use delivery_blob::DeliveryBlobType;
     use ffx_package_blob_hash_args::HashCommand;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     fn create_test_files(name_content_pairs: &[(&str, impl AsRef<[u8]>)]) -> TempDir {
         let dir = TempDir::new().unwrap();
@@ -165,19 +167,16 @@ f5a0dff4578d0150d3dace71b08733d5cd8cbe63a322633445c9ff0d9041b9c4  {0}/third_file
     /// * Create a few temp delivery blobs.
     /// * Pass those paths to the hash command.
     /// * Verify that the output is correct.
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
     #[fuchsia::test]
-    async fn validate_delivery_blob_output() {
+    async fn validate_delivery_blob_output(delivery_type: DeliveryBlobType) {
         let test_data = [
             ("first_file", ""),
             ("second_file", "Hello world!"),
             ("third_file", &"0123456789".repeat(1024)),
         ]
-        .map(|(name, content)| {
-            (
-                name,
-                delivery_blob::generate(delivery_blob::DeliveryBlobType::Type1, content.as_bytes()),
-            )
-        });
+        .map(|(name, content)| (name, delivery_blob::generate(delivery_type, content.as_bytes())));
 
         let dir = create_test_files(&test_data);
         let dir_path = Utf8PathBuf::from_path_buf(dir.path().to_owned()).unwrap();

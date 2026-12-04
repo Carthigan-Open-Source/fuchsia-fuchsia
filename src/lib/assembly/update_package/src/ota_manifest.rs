@@ -209,6 +209,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ring::signature::KeyPair as _;
     use tempfile::NamedTempFile;
+    use test_case::test_case;
 
     fn dev_public_key() -> ring::signature::UnparsedPublicKey<Vec<u8>> {
         let pem = pem::parse(update_package::MANIFEST_DEV_KEY_PEM).unwrap();
@@ -220,8 +221,9 @@ mod tests {
         )
     }
 
-    #[test]
-    fn build_ota_manifest() {
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
+    fn build_ota_manifest(delivery_blob_type: DeliveryBlobType) {
         let fake_zbi = NamedTempFile::new().unwrap();
         let fake_vbmeta = NamedTempFile::new().unwrap();
         let system_a = Some(AssembledSystem {
@@ -275,7 +277,7 @@ mod tests {
         write_ota_manifest(
             "1.2.3.4",
             &EpochFile::Version1 { epoch: 1 },
-            DeliveryBlobType::Type1,
+            delivery_blob_type,
             &system_a,
             &None,
             &partitions,
@@ -293,7 +295,10 @@ mod tests {
         assert_eq!(manifest.epoch, 1);
         assert_eq!(manifest.board, "board");
         assert_eq!(manifest.mode, update_package::UpdateMode::Normal);
-        assert_eq!(manifest.blob_base_url, "blobs/1");
+        assert_eq!(
+            manifest.blob_base_url,
+            format!("blobs/{}", delivery_blob_type.as_blob_dir_name())
+        );
         assert_eq!(manifest.images.len(), 2);
         assert_eq!(
             manifest.images[0],
@@ -334,8 +339,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn build_ota_manifest_with_subpackages_and_recovery() {
+    #[test_case(DeliveryBlobType::Type1)]
+    #[test_case(DeliveryBlobType::Type2)]
+    fn build_ota_manifest_with_subpackages_and_recovery(delivery_blob_type: DeliveryBlobType) {
         // System A images
         let fake_zbi_a = NamedTempFile::new().unwrap();
         let fake_vbmeta_a = NamedTempFile::new().unwrap();
@@ -450,7 +456,7 @@ mod tests {
         write_ota_manifest(
             "1.2.3.4",
             &EpochFile::Version1 { epoch: 1 },
-            DeliveryBlobType::Type1,
+            delivery_blob_type,
             &system_a,
             &system_r,
             &partitions,
@@ -467,6 +473,10 @@ mod tests {
         assert_eq!(manifest.product_bundle_version, "1.2.3.4".parse().unwrap());
         assert_eq!(manifest.epoch, 1);
         assert_eq!(manifest.board, "board");
+        assert_eq!(
+            manifest.blob_base_url,
+            format!("blobs/{}", delivery_blob_type.as_blob_dir_name())
+        );
         assert_eq!(manifest.images.len(), 6); // 3 from A, 2 from R, 1 bootloader
         assert_eq!(manifest.images[0].slot, manifest::Slot::AB);
         assert_eq!(
