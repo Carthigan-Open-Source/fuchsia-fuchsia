@@ -195,7 +195,11 @@ mod tests {
         (tracker, started_nodes, all_started_count)
     }
 
-    #[fuchsia::test]
+    async fn run_until_stalled() {
+        let _ = fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
     async fn test_successful_starts() {
         let (tracker, started, all_started) = make_tracker();
         let (proxy1, mut stream1) = create_proxy_and_stream::<NodeControllerMarker>();
@@ -215,7 +219,7 @@ mod tests {
                 .unwrap();
         }
 
-        fasync::Timer::new(std::time::Duration::from_millis(10)).await;
+        run_until_stalled().await;
         assert_eq!(*started.lock(), vec!["node-1"]);
         assert_eq!(*all_started.lock(), 0);
 
@@ -229,7 +233,7 @@ mod tests {
                 .unwrap();
         }
 
-        fasync::Timer::new(std::time::Duration::from_millis(10)).await;
+        run_until_stalled().await;
         assert_eq!(*started.lock(), vec!["node-1", "node-2"]);
         assert_eq!(*all_started.lock(), 1);
 
@@ -244,12 +248,12 @@ mod tests {
                 .unwrap();
         }
 
-        fasync::Timer::new(std::time::Duration::from_millis(10)).await;
+        run_until_stalled().await;
         assert_eq!(*started.lock(), vec!["node-1", "node-2", "node-1"]);
         assert_eq!(*all_started.lock(), 1);
     }
 
-    #[fuchsia::test]
+    #[fuchsia::test(allow_stalls = false)]
     async fn test_domain_error_and_closed() {
         let (tracker, started, all_started) = make_tracker();
         let (proxy1, mut stream1) = create_proxy_and_stream::<NodeControllerMarker>();
@@ -265,14 +269,14 @@ mod tests {
             responder.send(Err(NodeError::Internal.into_primitive() as i32)).unwrap();
         }
 
-        fasync::Timer::new(std::time::Duration::from_millis(10)).await;
+        run_until_stalled().await;
         assert!(started.lock().is_empty()); // No on_node_started for errors
         assert_eq!(*all_started.lock(), 0);
 
         // Second node stream drops (closed)
         drop(stream2);
 
-        fasync::Timer::new(std::time::Duration::from_millis(10)).await;
+        run_until_stalled().await;
         assert_eq!(*all_started.lock(), 1);
     }
 }
