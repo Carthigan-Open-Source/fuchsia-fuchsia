@@ -396,6 +396,7 @@ lock_ordering! {
     Terminal(FsNodeCanonicalDirEntryLock),
     Terminal(FsNodeFsVerityLock),
     Terminal(FsRegistryLock),
+    Terminal(FuchsiaRemoteMemoryLock),
     Terminal(FuchsiaRemoteTargetLock),
     Terminal(FunctionFsResultLock),
     Terminal(FuseConnectionsLock),

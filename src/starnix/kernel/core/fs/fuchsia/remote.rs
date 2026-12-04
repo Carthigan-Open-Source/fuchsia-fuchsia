@@ -33,13 +33,12 @@ use fidl_fuchsia_starnix_binder as fbinder;
 use fidl_fuchsia_unknown as funknown;
 use fuchsia_runtime::UtcInstant;
 use linux_uapi::SYNC_IOC_MAGIC;
-use once_cell::sync::OnceCell;
 use smallvec::{SmallVec, smallvec};
 use starnix_crypt::EncryptionKeyId;
 use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, log_warn, track_stub};
 use starnix_sync::{
-    DynamicLockDepRwLock, FuchsiaRemoteTargetLock, LockDepReadGuard, LockDepRwLock,
-    LockDepWriteGuard,
+    DynamicLockDepRwLock, FuchsiaRemoteMemoryLock, FuchsiaRemoteTargetLock, LockDepMutex,
+    LockDepReadGuard, LockDepRwLock, LockDepWriteGuard,
 };
 use starnix_syscalls::{SyscallArg, SyscallResult};
 use starnix_types::vfs::default_statfs;
@@ -56,7 +55,7 @@ use starnix_uapi::{
 };
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use sync_io_client::{RemoteIo, SyncIo, SyncIoDirectory};
 use syncio::zxio::{
     ZXIO_OBJECT_TYPE_NONE, ZXIO_OBJECT_TYPE_PACKET_SOCKET, ZXIO_OBJECT_TYPE_RAW_SOCKET,
@@ -714,20 +713,14 @@ impl<'a, I: SyncIo> TryFrom<&'a FsNode> for &'a BaseNode<I> {
 struct RemoteNode<I> {
     node: BaseNode<I>,
 
-    /// Cached read-only VMO handle shared across all open `RemoteFileObject`s for this inode.
-    read_only_memory: OnceCell<Arc<MemoryObject>>,
-
-    /// Cached read/exec VMO handle shared across all open `RemoteFileObject`s for this inode.
-    read_exec_memory: OnceCell<Arc<MemoryObject>>,
+    /// Weak cache of read-only and read/exec backing VMOs shared across all open
+    /// `RemoteFileObject`s for this inode.
+    memory: RemoteMemoryCache,
 }
 
 impl<I> RemoteNode<I> {
     fn new(io: I, dirty: bool) -> Self {
-        Self {
-            node: BaseNode::new(io, dirty),
-            read_only_memory: OnceCell::new(),
-            read_exec_memory: OnceCell::new(),
-        }
+        Self { node: BaseNode::new(io, dirty), memory: RemoteMemoryCache::default() }
     }
 }
 
@@ -798,9 +791,7 @@ impl<I: SyncIo> RemoteNode<I> {
         file: &FileObject,
         prot: ProtectionFlags,
     ) -> Result<Arc<MemoryObject>, Errno> {
-        get_or_init_remote_memory(file, &self.read_only_memory, &self.read_exec_memory, prot, |p| {
-            self.node.io.fetch_remote_memory(p)
-        })
+        self.memory.get_or_init_traced(file, prot, |p| self.node.io.fetch_remote_memory(p))
     }
 
     fn rename(
@@ -1899,51 +1890,198 @@ impl<D: SyncIoDirectory> FileOps for RemoteDirectoryObject<D> {
     }
 }
 
-fn get_or_init_remote_memory(
-    file: &FileObject,
-    read_only_memory: &OnceCell<Arc<MemoryObject>>,
-    read_exec_memory: &OnceCell<Arc<MemoryObject>>,
-    prot: ProtectionFlags,
-    fetch: impl Fn(ProtectionFlags) -> Result<Arc<MemoryObject>, Errno>,
-) -> Result<Arc<MemoryObject>, Errno> {
-    fuchsia_trace::duration!(
-        CATEGORY_STARNIX_MM,
-        "RemoteFileGetVmo",
-        "fs" => std::str::from_utf8(file.fs.name()).unwrap_or("<non-utf8>"),
-        "source" => std::str::from_utf8(file.fs.options.source_for_display()).unwrap_or("<non-utf8>"),
-        "ino" => file.node().ino,
-        "prot" => prot.bits(),
-        "cached" => if prot == ProtectionFlags::READ {
-            read_only_memory.get().is_some()
+#[derive(Clone, Copy)]
+enum CacheSlot {
+    ReadOnly,
+    ReadExec,
+}
+
+impl CacheSlot {
+    fn from_prot(prot: ProtectionFlags) -> Option<Self> {
+        if prot == ProtectionFlags::READ {
+            Some(Self::ReadOnly)
         } else if prot == (ProtectionFlags::READ | ProtectionFlags::EXEC) {
-            // The executable handle can be derived locally from a cached read-only handle, so
-            // either cache being populated means the FIDL round-trip is avoided.
-            read_exec_memory.get().is_some() || read_only_memory.get().is_some()
+            Some(Self::ReadExec)
         } else {
-            false
-        },
-    );
-    if prot == ProtectionFlags::READ {
-        read_only_memory.get_or_try_init(|| fetch(ProtectionFlags::READ)).cloned()
-    } else if prot == (ProtectionFlags::READ | ProtectionFlags::EXEC) {
-        read_exec_memory
-            .get_or_try_init(|| {
-                // If a read-only handle has already been fetched, derive the executable handle
-                // from it rather than making another GetBackingMemory round-trip. The server is
-                // not required to grant ZX_RIGHT_DUPLICATE on the returned VMO, so fall back to
-                // fetching if the handle cannot be duplicated.
-                if let Some(read_only) = read_only_memory.get()
-                    && let Ok(exec_mem) = read_only
-                        .duplicate_handle(zx::Rights::SAME_RIGHTS)
-                        .and_then(|m| m.replace_as_executable(&VMEX_RESOURCE))
-                {
-                    return Ok(Arc::new(exec_mem));
-                }
-                fetch(prot)
+            None
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::ReadOnly => 0,
+            Self::ReadExec => 1,
+        }
+    }
+
+    fn sibling(self) -> Self {
+        match self {
+            Self::ReadOnly => Self::ReadExec,
+            Self::ReadExec => Self::ReadOnly,
+        }
+    }
+}
+
+enum CacheStep {
+    Hit(Arc<MemoryObject>),
+    DeriveFrom(Arc<MemoryObject>),
+    Miss,
+}
+
+/// Weak cache of read-only and read/exec backing VMOs shared across open files for a remote node.
+///
+/// Storing weak references lets idle `ZX_VMO_CHILD_REFERENCE` handles (and remote server
+/// zero-children watches such as Fxfs's) drop once all live mappings unmap, while preserving
+/// shared VMO KOID identity across concurrent live mappings (required by shared futexes and
+/// `fork()` deduplication).
+#[derive(Default)]
+struct RemoteMemoryCache {
+    /// Weakly cached `[ReadOnly, ReadExec]` handles, indexed by `CacheSlot::index`.
+    slots: LockDepMutex<[Weak<MemoryObject>; 2], FuchsiaRemoteMemoryLock>,
+}
+
+impl RemoteMemoryCache {
+    fn lookup(slots: &[Weak<MemoryObject>; 2], slot: CacheSlot) -> CacheStep {
+        if let Some(memory) = slots[slot.index()].upgrade() {
+            CacheStep::Hit(memory)
+        } else if let Some(sibling) = slots[slot.sibling().index()].upgrade() {
+            CacheStep::DeriveFrom(sibling)
+        } else {
+            CacheStep::Miss
+        }
+    }
+
+    /// Derives a handle for `slot` from a live sibling handle so concurrent `READ` and
+    /// `READ | EXEC` mappings share the same underlying VMO KOID without a second
+    /// `GetBackingMemory` round-trip.
+    ///
+    /// Returns `Err(zx::Status::ACCESS_DENIED)` if the remote server did not grant
+    /// `ZX_RIGHT_DUPLICATE` on the returned VMO.
+    fn derive_from_sibling(
+        sibling: &MemoryObject,
+        slot: CacheSlot,
+    ) -> Result<MemoryObject, zx::Status> {
+        match slot {
+            CacheSlot::ReadExec => sibling
+                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                .and_then(|m| m.replace_as_executable(&VMEX_RESOURCE)),
+            CacheSlot::ReadOnly => {
+                sibling.duplicate_handle(sibling.get_rights() - zx::Rights::EXECUTE)
+            }
+        }
+    }
+
+    /// Installs `candidate` into `slot` unless another thread already populated it, returning the
+    /// winning live handle. Any discarded handle is dropped after unlocking.
+    fn install_or_existing(
+        &self,
+        slot: CacheSlot,
+        candidate: Arc<MemoryObject>,
+    ) -> Arc<MemoryObject> {
+        let existing = {
+            let mut slots = self.slots.lock();
+            let entry = &mut slots[slot.index()];
+            entry.upgrade().or_else(|| {
+                *entry = Arc::downgrade(&candidate);
+                None
             })
-            .cloned()
-    } else {
-        fetch(prot)
+        };
+        existing.unwrap_or(candidate)
+    }
+
+    fn derive_or_install(
+        &self,
+        slot: CacheSlot,
+        sibling: Arc<MemoryObject>,
+        fallback: impl FnOnce() -> Result<Arc<MemoryObject>, Errno>,
+    ) -> Result<Arc<MemoryObject>, Errno> {
+        // Keep `sibling` alive across derivation and installation so no racing `fetch` can install
+        // a different VMO KOID before the derived handle lands.
+        match Self::derive_from_sibling(&sibling, slot) {
+            Ok(derived) => {
+                let installed = self.install_or_existing(slot, Arc::new(derived));
+                drop(sibling);
+                Ok(installed)
+            }
+            Err(zx::Status::ACCESS_DENIED) => {
+                // Release `sibling` before running `fallback` (which may block on `fetch`).
+                drop(sibling);
+                Ok(self.install_or_existing(slot, fallback()?))
+            }
+            Err(status) => Err(from_status_like_fdio!(status)),
+        }
+    }
+
+    fn get_or_init(
+        &self,
+        prot: ProtectionFlags,
+        fetch: impl FnOnce(ProtectionFlags) -> Result<Arc<MemoryObject>, Errno>,
+    ) -> Result<Arc<MemoryObject>, Errno> {
+        let Some(slot) = CacheSlot::from_prot(prot) else {
+            return fetch(prot);
+        };
+
+        let initial = Self::lookup(&self.slots.lock(), slot);
+        match initial {
+            CacheStep::Hit(memory) => return Ok(memory),
+            CacheStep::DeriveFrom(sibling) => {
+                return self.derive_or_install(slot, sibling, || fetch(prot));
+            }
+            CacheStep::Miss => {}
+        }
+
+        // Perform the blocking FIDL call without holding `self.slots`.
+        let fetched = fetch(prot)?;
+
+        // Re-check both slots in case a concurrent caller populated the target or sibling slot
+        // while `fetch` was in flight, keeping a single VMO KOID across concurrent mappings.
+        let post_fetch = {
+            let mut slots = self.slots.lock();
+            let step = Self::lookup(&slots, slot);
+            if matches!(step, CacheStep::Miss) {
+                slots[slot.index()] = Arc::downgrade(&fetched);
+            }
+            step
+        };
+
+        match post_fetch {
+            CacheStep::Hit(existing) => Ok(existing),
+            CacheStep::Miss => Ok(fetched),
+            CacheStep::DeriveFrom(sibling) => self.derive_or_install(slot, sibling, || Ok(fetched)),
+        }
+    }
+
+    fn get_or_init_traced(
+        &self,
+        file: &FileObject,
+        prot: ProtectionFlags,
+        fetch: impl FnOnce(ProtectionFlags) -> Result<Arc<MemoryObject>, Errno>,
+    ) -> Result<Arc<MemoryObject>, Errno> {
+        let start_time =
+            fuchsia_trace::category_enabled(CATEGORY_STARNIX_MM).then(zx::BootTicks::get);
+        let mut fetched = false;
+        let result = self.get_or_init(prot, |p| {
+            fetched = true;
+            fetch(p)
+        });
+        if let Some(start_time) = start_time {
+            let fs = std::str::from_utf8(file.fs.name()).unwrap_or("<non-utf8>");
+            let source =
+                std::str::from_utf8(file.fs.options.source_for_display()).unwrap_or("<non-utf8>");
+            fuchsia_trace::complete_duration(
+                CATEGORY_STARNIX_MM,
+                "RemoteFileGetVmo",
+                start_time,
+                &[
+                    fuchsia_trace::ArgValue::of("fs", fs),
+                    fuchsia_trace::ArgValue::of("source", source),
+                    fuchsia_trace::ArgValue::of("ino", file.node().ino),
+                    fuchsia_trace::ArgValue::of("prot", prot.bits()),
+                    fuchsia_trace::ArgValue::of("cached", !fetched),
+                ],
+            );
+        }
+        result
     }
 }
 
@@ -2168,20 +2306,13 @@ struct RemoteZxioFileObject {
     /// stateful methods on the underlying object (reading and writing is fine).
     zxio: Zxio,
 
-    /// Cached read-only VMO handle.
-    read_only_memory: OnceCell<Arc<MemoryObject>>,
-
-    /// Cached read/exec VMO handle.
-    read_exec_memory: OnceCell<Arc<MemoryObject>>,
+    /// Weak cache of read-only and read/exec backing VMOs.
+    memory: RemoteMemoryCache,
 }
 
 impl RemoteZxioFileObject {
     fn new(zxio: Zxio) -> RemoteZxioFileObject {
-        RemoteZxioFileObject {
-            zxio,
-            read_only_memory: Default::default(),
-            read_exec_memory: Default::default(),
-        }
+        RemoteZxioFileObject { zxio, memory: RemoteMemoryCache::default() }
     }
 
     fn fetch_remote_memory(&self, prot: ProtectionFlags) -> Result<Arc<MemoryObject>, Errno> {
@@ -2274,9 +2405,7 @@ impl FileOps for RemoteZxioFileObject {
         _length: Option<usize>,
         prot: ProtectionFlags,
     ) -> Result<Arc<MemoryObject>, Errno> {
-        get_or_init_remote_memory(file, &self.read_only_memory, &self.read_exec_memory, prot, |p| {
-            self.fetch_remote_memory(p)
-        })
+        self.memory.get_or_init_traced(file, prot, |p| self.fetch_remote_memory(p))
     }
 
     fn to_handle(
@@ -2751,7 +2880,7 @@ fn will_dirty<'a, I: SyncIo, N: TryInto<&'a BaseNode<I>> + Copy, T>(
 mod test {
     use super::*;
     use crate::fs::tmpfs::TmpFs;
-    use crate::mm::PAGE_SIZE;
+    use crate::mm::{DesiredAddress, MappingOptions, PAGE_SIZE};
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use crate::testing::*;
     use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
@@ -4564,6 +4693,7 @@ mod test {
         write_hook: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
         sync_hook: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
         file_stream: Option<zx::Stream>,
+        backing_memory_parent_vmo: Option<zx::Vmo>,
     }
 
     impl MockRemoteFs {
@@ -4737,14 +4867,20 @@ mod test {
                         }
                         fio::FileRequest::GetBackingMemory { flags, responder } => {
                             self.get_backing_memory_count.fetch_add(1, Ordering::SeqCst);
-                            let vmo = zx::Vmo::create(4096).unwrap();
-                            // Mirror fuchsia.io servers: only grant WRITE if it was requested.
-                            let vmo = if flags.contains(fio::VmoFlags::WRITE) {
-                                vmo
+                            let vmo = if let Some(parent) = self.backing_memory_parent_vmo.as_ref()
+                            {
+                                parent
+                                    .create_child(zx::VmoChildOptions::REFERENCE, 0, 0)
+                                    .expect("create_child failed")
                             } else {
-                                vmo.replace_handle(zx::Rights::VMO_DEFAULT - zx::Rights::WRITE)
-                                    .unwrap()
+                                zx::Vmo::create(*PAGE_SIZE).unwrap()
                             };
+                            // Mirror fuchsia.io servers: only grant WRITE if it was requested.
+                            let mut rights = zx::Rights::VMO_DEFAULT;
+                            if !flags.contains(fio::VmoFlags::WRITE) {
+                                rights.remove(zx::Rights::WRITE);
+                            }
+                            let vmo = vmo.replace_handle(rights).unwrap();
                             responder.send(Ok(vmo)).unwrap();
                         }
                         fio::FileRequest::Sync { responder } => {
@@ -6519,118 +6655,373 @@ mod test {
 
     #[::fuchsia::test]
     async fn test_get_memory_cached_across_opens_and_exec() {
-        let (client, stream) = create_request_stream::<fio::DirectoryMarker>();
-        let state = Arc::new(MockRemoteFs::default());
+        MockRemoteFs::default()
+            .run_test(async |current_task, state, root| {
+                let file_node = root
+                    .lookup_child(current_task, &mut LookupContext::default(), "file".into())
+                    .expect("lookup failed");
 
-        let server_task = fasync::Task::spawn(Arc::clone(&state).run(stream));
+                let file1 = file_node.open(current_task, OpenFlags::RDONLY).expect("open 1 failed");
+                assert_eq!(state.get_backing_memory_count.load(Ordering::SeqCst), 0);
 
-        spawn_kernel_and_run(async move |current_task| {
-            let fs = RemoteFs::new_fs(
-                &current_task.kernel(),
-                client.into_channel(),
-                FileSystemOptions { source: FlyByteStr::new(b"."), ..Default::default() },
-                fio::PERM_READABLE | fio::PERM_WRITABLE,
-            )
-            .expect("failed to mount test remote FS");
+                let ro_mem1 = file1
+                    .get_memory(current_task, None, ProtectionFlags::READ)
+                    .expect("get_memory READ failed");
+                assert_eq!(state.get_backing_memory_count.load(Ordering::SeqCst), 1);
 
-            let ns = Namespace::new(fs);
-            let root = ns.root();
+                // Requesting READ | EXEC should derive the executable VMO from the cached READ VMO
+                // without making another GetBackingMemory FIDL call.
+                let rx_mem1 = file1
+                    .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                    .expect("get_memory READ|EXEC failed");
+                assert_eq!(state.get_backing_memory_count.load(Ordering::SeqCst), 1);
+                assert!(rx_mem1.get_rights().contains(zx::Rights::EXECUTE));
+                assert!(!rx_mem1.get_rights().contains(zx::Rights::WRITE));
+                assert_eq!(ro_mem1.get_koid(), rx_mem1.get_koid());
 
-            let mut context = LookupContext::default();
-            let file_node = root
-                .lookup_child(current_task, &mut context, "file".into())
-                .expect("lookup failed");
+                drop(file1);
 
-            let file1 = file_node.open(current_task, OpenFlags::RDONLY).expect("open 1 failed");
-            assert_eq!(state.get_backing_memory_count.load(Ordering::SeqCst), 0);
+                // Opening the same file node again reuses the cached VMOs while live refs remain.
+                let file2 = file_node.open(current_task, OpenFlags::RDONLY).expect("open 2 failed");
+                let ro_mem2 = file2
+                    .get_memory(current_task, None, ProtectionFlags::READ)
+                    .expect("get_memory READ 2 failed");
+                let rx_mem2 = file2
+                    .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                    .expect("get_memory READ|EXEC 2 failed");
+                assert_eq!(state.get_backing_memory_count.load(Ordering::SeqCst), 1);
+                assert!(Arc::ptr_eq(&ro_mem1, &ro_mem2));
+                assert!(Arc::ptr_eq(&rx_mem1, &rx_mem2));
+            })
+            .await;
+    }
 
-            let ro_mem1 = file1
-                .get_memory(current_task, None, ProtectionFlags::READ)
-                .expect("get_memory READ failed");
-            assert_eq!(state.get_backing_memory_count.load(Ordering::SeqCst), 1);
+    fn mock_fetch_memory(
+        parent_vmo: &zx::Vmo,
+        fetch_count: &AtomicUsize,
+        strip_duplicate: bool,
+        prot: ProtectionFlags,
+    ) -> Result<Arc<MemoryObject>, Errno> {
+        fetch_count.fetch_add(1, Ordering::SeqCst);
+        let child = parent_vmo
+            .create_child(zx::VmoChildOptions::REFERENCE, 0, 0)
+            .expect("create_child failed");
+        let mut rights = zx::Rights::VMO_DEFAULT;
+        if !prot.contains(ProtectionFlags::WRITE) {
+            rights.remove(zx::Rights::WRITE);
+        }
+        if strip_duplicate {
+            rights.remove(zx::Rights::DUPLICATE);
+        }
+        let mut vmo = child.replace_handle(rights).expect("replace_handle failed");
+        if prot.contains(ProtectionFlags::EXEC) {
+            vmo = vmo.replace_as_executable(&VMEX_RESOURCE).expect("replace_as_executable failed");
+        }
+        Ok(Arc::new(MemoryObject::from(vmo)))
+    }
 
-            // Requesting READ | EXEC should derive the executable VMO from the cached READ VMO
-            // without making another GetBackingMemory FIDL call.
-            let rx_mem1 = file1
-                .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
-                .expect("get_memory READ|EXEC failed");
-            assert_eq!(state.get_backing_memory_count.load(Ordering::SeqCst), 1);
-            assert!(rx_mem1.get_rights().contains(zx::Rights::EXECUTE));
-            assert!(!rx_mem1.get_rights().contains(zx::Rights::WRITE));
+    #[test]
+    fn test_remote_memory_cache_exec_first_derives_read_only() {
+        let parent_vmo = zx::Vmo::create(*PAGE_SIZE).expect("Vmo::create failed");
+        let fetch_count = AtomicUsize::new(0);
+        let cache = RemoteMemoryCache::default();
+        let fetch = |prot| mock_fetch_memory(&parent_vmo, &fetch_count, false, prot);
 
-            drop(file1);
+        // With no cached READ VMO to derive from, READ | EXEC is fetched directly.
+        let rx_mem = cache
+            .get_or_init(ProtectionFlags::READ | ProtectionFlags::EXEC, fetch)
+            .expect("get_or_init READ|EXEC failed");
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+        assert!(rx_mem.get_rights().contains(zx::Rights::EXECUTE));
+        assert!(!rx_mem.get_rights().contains(zx::Rights::WRITE));
 
-            // Opening the same file node again should reuse the cached VMOs on RemoteNode.
-            let file2 = file_node.open(current_task, OpenFlags::RDONLY).expect("open 2 failed");
-            let ro_mem2 = file2
-                .get_memory(current_task, None, ProtectionFlags::READ)
-                .expect("get_memory READ 2 failed");
-            let rx_mem2 = file2
-                .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
-                .expect("get_memory READ|EXEC 2 failed");
-            assert_eq!(state.get_backing_memory_count.load(Ordering::SeqCst), 1);
-            assert!(Arc::ptr_eq(&ro_mem1, &ro_mem2));
-            assert!(Arc::ptr_eq(&rx_mem1, &rx_mem2));
-        })
-        .await;
+        // Requesting READ while READ | EXEC is live derives a non-executable handle sharing the
+        // same VMO KOID without a second fetch.
+        let ro_mem =
+            cache.get_or_init(ProtectionFlags::READ, fetch).expect("get_or_init READ failed");
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+        assert!(!ro_mem.get_rights().contains(zx::Rights::EXECUTE));
+        assert!(!ro_mem.get_rights().contains(zx::Rights::WRITE));
+        assert_eq!(ro_mem.get_koid(), rx_mem.get_koid());
 
-        server_task.await;
+        let rx_mem2 = cache
+            .get_or_init(ProtectionFlags::READ | ProtectionFlags::EXEC, fetch)
+            .expect("get_or_init READ|EXEC 2 failed");
+        let ro_mem2 =
+            cache.get_or_init(ProtectionFlags::READ, fetch).expect("get_or_init READ 2 failed");
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&rx_mem, &rx_mem2));
+        assert!(Arc::ptr_eq(&ro_mem, &ro_mem2));
+    }
+
+    #[test]
+    fn test_remote_memory_cache_weak_releases_idle_vmo() {
+        let parent_vmo = zx::Vmo::create(*PAGE_SIZE).expect("Vmo::create failed");
+        let fetch_count = AtomicUsize::new(0);
+        let cache = RemoteMemoryCache::default();
+        let fetch = |prot| mock_fetch_memory(&parent_vmo, &fetch_count, false, prot);
+
+        let ro_mem =
+            cache.get_or_init(ProtectionFlags::READ, fetch).expect("get_or_init READ failed");
+        let rx_mem = cache
+            .get_or_init(ProtectionFlags::READ | ProtectionFlags::EXEC, fetch)
+            .expect("get_or_init READ|EXEC failed");
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+        assert_eq!(ro_mem.get_koid(), rx_mem.get_koid());
+        assert_eq!(parent_vmo.info().unwrap().num_children, 1);
+
+        // Dropping READ while READ | EXEC stays live keeps the VMO alive, and a new READ request
+        // derives from the live READ | EXEC handle with the same KOID.
+        let live_koid = rx_mem.get_koid();
+        drop(ro_mem);
+        let ro_mem2 =
+            cache.get_or_init(ProtectionFlags::READ, fetch).expect("get_or_init READ 2 failed");
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 1);
+        assert_eq!(ro_mem2.get_koid(), live_koid);
+        assert!(!ro_mem2.get_rights().contains(zx::Rights::EXECUTE));
+
+        // Dropping all live handles releases the child VMO immediately.
+        drop((rx_mem, ro_mem2));
+        assert_eq!(parent_vmo.info().unwrap().num_children, 0);
+        assert_eq!(
+            parent_vmo
+                .wait_one(zx::Signals::VMO_ZERO_CHILDREN, zx::MonotonicInstant::INFINITE_PAST)
+                .to_result(),
+            Ok(zx::Signals::VMO_ZERO_CHILDREN)
+        );
+
+        // A subsequent request fetches a fresh VMO, which also drops on release.
+        let ro_mem3 =
+            cache.get_or_init(ProtectionFlags::READ, fetch).expect("get_or_init READ 3 failed");
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 2);
+        assert_eq!(parent_vmo.info().unwrap().num_children, 1);
+        drop(ro_mem3);
+        assert_eq!(parent_vmo.info().unwrap().num_children, 0);
+    }
+
+    #[test]
+    fn test_remote_memory_cache_without_duplicate_right_falls_back_to_fetch() {
+        let parent_vmo = zx::Vmo::create(*PAGE_SIZE).expect("Vmo::create failed");
+        let fetch_count = AtomicUsize::new(0);
+        let cache = RemoteMemoryCache::default();
+        let fetch = |prot| mock_fetch_memory(&parent_vmo, &fetch_count, true, prot);
+
+        // READ then READ | EXEC without ZX_RIGHT_DUPLICATE falls back to a second fetch.
+        let ro_mem =
+            cache.get_or_init(ProtectionFlags::READ, fetch).expect("get_or_init READ failed");
+        let rx_mem = cache
+            .get_or_init(ProtectionFlags::READ | ProtectionFlags::EXEC, fetch)
+            .expect("get_or_init READ|EXEC failed");
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 2);
+        assert!(!ro_mem.get_rights().contains(zx::Rights::EXECUTE));
+        assert!(rx_mem.get_rights().contains(zx::Rights::EXECUTE));
+
+        // Both slots still hit while live.
+        let ro_mem2 =
+            cache.get_or_init(ProtectionFlags::READ, fetch).expect("get_or_init READ 2 failed");
+        let rx_mem2 = cache
+            .get_or_init(ProtectionFlags::READ | ProtectionFlags::EXEC, fetch)
+            .expect("get_or_init READ|EXEC 2 failed");
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 2);
+        assert!(Arc::ptr_eq(&ro_mem, &ro_mem2));
+        assert!(Arc::ptr_eq(&rx_mem, &rx_mem2));
+
+        drop((ro_mem, ro_mem2, rx_mem, rx_mem2));
+
+        // READ | EXEC then READ without ZX_RIGHT_DUPLICATE also falls back cleanly.
+        let rx_mem = cache
+            .get_or_init(ProtectionFlags::READ | ProtectionFlags::EXEC, fetch)
+            .expect("get_or_init READ|EXEC 3 failed");
+        let ro_mem =
+            cache.get_or_init(ProtectionFlags::READ, fetch).expect("get_or_init READ 3 failed");
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 4);
+        assert!(rx_mem.get_rights().contains(zx::Rights::EXECUTE));
+        assert!(!ro_mem.get_rights().contains(zx::Rights::EXECUTE));
+    }
+
+    #[test]
+    fn test_remote_memory_cache_concurrent_cold_miss_races() {
+        let race = |cache: &RemoteMemoryCache,
+                    parent_vmo: &zx::Vmo,
+                    fetch_count: &AtomicUsize,
+                    strip_duplicate: bool,
+                    prot_a: ProtectionFlags,
+                    prot_b: ProtectionFlags| {
+            let barrier = Barrier::new(2);
+            std::thread::scope(|s| {
+                let b = s.spawn(|| {
+                    cache
+                        .get_or_init(prot_b, |p| {
+                            barrier.wait();
+                            mock_fetch_memory(parent_vmo, fetch_count, strip_duplicate, p)
+                        })
+                        .expect("concurrent get_or_init failed")
+                });
+                let a = cache
+                    .get_or_init(prot_a, |p| {
+                        barrier.wait();
+                        mock_fetch_memory(parent_vmo, fetch_count, strip_duplicate, p)
+                    })
+                    .expect("get_or_init failed");
+                (a, b.join().unwrap())
+            })
+        };
+
+        // Cross-slot (READ vs READ | EXEC) and same-slot (READ vs READ) cold-miss races must
+        // converge on a single VMO KOID and discard the losing child VMO.
+        let parent_vmo = zx::Vmo::create(*PAGE_SIZE).expect("Vmo::create failed");
+        let fetch_count = AtomicUsize::new(0);
+        let cache = RemoteMemoryCache::default();
+
+        let (ro_mem, rx_mem) = race(
+            &cache,
+            &parent_vmo,
+            &fetch_count,
+            false,
+            ProtectionFlags::READ,
+            ProtectionFlags::READ | ProtectionFlags::EXEC,
+        );
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 2);
+        assert_eq!(ro_mem.get_koid(), rx_mem.get_koid());
+        assert!(!ro_mem.get_rights().contains(zx::Rights::EXECUTE));
+        assert!(rx_mem.get_rights().contains(zx::Rights::EXECUTE));
+        assert_eq!(parent_vmo.info().unwrap().num_children, 1);
+        drop((ro_mem, rx_mem));
+        assert_eq!(parent_vmo.info().unwrap().num_children, 0);
+
+        let (ro_a, ro_b) = race(
+            &cache,
+            &parent_vmo,
+            &fetch_count,
+            false,
+            ProtectionFlags::READ,
+            ProtectionFlags::READ,
+        );
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 4);
+        assert!(Arc::ptr_eq(&ro_a, &ro_b));
+        assert_eq!(parent_vmo.info().unwrap().num_children, 1);
+        drop((ro_a, ro_b));
+        assert_eq!(parent_vmo.info().unwrap().num_children, 0);
+
+        // Cross-slot cold-miss race without ZX_RIGHT_DUPLICATE falls back cleanly without looping.
+        let fetch_count = AtomicUsize::new(0);
+        let (ro_mem, rx_mem) = race(
+            &cache,
+            &parent_vmo,
+            &fetch_count,
+            true,
+            ProtectionFlags::READ,
+            ProtectionFlags::READ | ProtectionFlags::EXEC,
+        );
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 2);
+        assert!(!ro_mem.get_rights().contains(zx::Rights::EXECUTE));
+        assert!(rx_mem.get_rights().contains(zx::Rights::EXECUTE));
+        drop((ro_mem, rx_mem));
+        assert_eq!(parent_vmo.info().unwrap().num_children, 0);
+    }
+
+    #[test]
+    fn test_remote_memory_cache_uncached_prot_bypasses_cache() {
+        let parent_vmo = zx::Vmo::create(*PAGE_SIZE).expect("Vmo::create failed");
+        let fetch_count = AtomicUsize::new(0);
+        let cache = RemoteMemoryCache::default();
+        let fetch = |prot| mock_fetch_memory(&parent_vmo, &fetch_count, false, prot);
+
+        // Uncached protection flags bypass the cache and must not populate either weak slot.
+        let rw_mem = cache
+            .get_or_init(ProtectionFlags::READ | ProtectionFlags::WRITE, fetch)
+            .expect("get_or_init READ|WRITE failed");
+        let empty_mem =
+            cache.get_or_init(ProtectionFlags::empty(), fetch).expect("get_or_init empty failed");
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 2);
+        assert_ne!(rw_mem.get_koid(), empty_mem.get_koid());
+
+        let ro_mem =
+            cache.get_or_init(ProtectionFlags::READ, fetch).expect("get_or_init READ failed");
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 3);
+        assert_ne!(ro_mem.get_koid(), rw_mem.get_koid());
+        assert_ne!(ro_mem.get_koid(), empty_mem.get_koid());
+
+        let rx_mem = cache
+            .get_or_init(ProtectionFlags::READ | ProtectionFlags::EXEC, fetch)
+            .expect("get_or_init READ|EXEC failed");
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 3);
+        assert_eq!(rx_mem.get_koid(), ro_mem.get_koid());
+
+        // While both weak slots are live, uncached flags must still call fetch and must not
+        // return either cached handle.
+        let rw_mem2 = cache
+            .get_or_init(ProtectionFlags::READ | ProtectionFlags::WRITE, fetch)
+            .expect("get_or_init READ|WRITE 2 failed");
+        let empty_mem2 =
+            cache.get_or_init(ProtectionFlags::empty(), fetch).expect("get_or_init empty 2 failed");
+        assert_eq!(fetch_count.load(Ordering::SeqCst), 5);
+        assert_ne!(rw_mem2.get_koid(), ro_mem.get_koid());
+        assert_ne!(empty_mem2.get_koid(), ro_mem.get_koid());
     }
 
     #[::fuchsia::test]
-    async fn test_get_memory_exec_first_fetches_directly() {
-        let (client, stream) = create_request_stream::<fio::DirectoryMarker>();
-        let state = Arc::new(MockRemoteFs::default());
+    async fn test_get_memory_mprotect_exec_preserves_koid() {
+        MockRemoteFs {
+            backing_memory_parent_vmo: Some(
+                zx::Vmo::create(*PAGE_SIZE).expect("Vmo::create failed"),
+            ),
+            ..MockRemoteFs::default()
+        }
+        .run_test(async |current_task, state, root| {
+            let parent_vmo = state.backing_memory_parent_vmo.as_ref().unwrap();
+            let file = root
+                .lookup_child(current_task, &mut LookupContext::default(), "file".into())
+                .expect("lookup failed")
+                .open(current_task, OpenFlags::RDONLY)
+                .expect("open failed");
+            let mm = current_task.mm().expect("missing mm");
+            let page_size = *PAGE_SIZE as usize;
 
-        let server_task = fasync::Task::spawn(Arc::clone(&state).run(stream));
-
-        spawn_kernel_and_run(async move |current_task| {
-            let fs = RemoteFs::new_fs(
-                &current_task.kernel(),
-                client.into_channel(),
-                FileSystemOptions { source: FlyByteStr::new(b"."), ..Default::default() },
-                fio::PERM_READABLE | fio::PERM_WRITABLE,
-            )
-            .expect("failed to mount test remote FS");
-
-            let ns = Namespace::new(fs);
-            let root = ns.root();
-
-            let mut context = LookupContext::default();
-            let file_node = root
-                .lookup_child(current_task, &mut context, "file".into())
-                .expect("lookup failed");
-            let file = file_node.open(current_task, OpenFlags::RDONLY).expect("open failed");
-
-            // With no cached READ VMO to derive from, READ | EXEC is fetched directly and does
-            // not populate the READ cache (so exec-only files hold a single VMO handle).
-            let rx_mem = file
-                .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
-                .expect("get_memory READ|EXEC failed");
+            let addr1 = file
+                .mmap(
+                    current_task,
+                    DesiredAddress::Any,
+                    0,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::SHARED,
+                )
+                .expect("mmap 1 failed");
+            let koid1 = mm.get_mapping_memory(addr1, ProtectionFlags::READ).unwrap().0.get_koid();
             assert_eq!(state.get_backing_memory_count.load(Ordering::SeqCst), 1);
-            assert!(rx_mem.get_rights().contains(zx::Rights::EXECUTE));
-            assert!(!rx_mem.get_rights().contains(zx::Rights::WRITE));
 
-            let ro_mem = file
-                .get_memory(current_task, None, ProtectionFlags::READ)
-                .expect("get_memory READ failed");
-            assert_eq!(state.get_backing_memory_count.load(Ordering::SeqCst), 2);
-            assert!(!ro_mem.get_rights().contains(zx::Rights::EXECUTE));
+            // Upgrading to executable via mprotect must retain the probed executable handle in the
+            // mapping so the weak cache slot stays alive for concurrent mappings.
+            mm.protect(
+                current_task,
+                addr1,
+                page_size,
+                ProtectionFlags::READ | ProtectionFlags::EXEC,
+            )
+            .expect("mprotect failed");
+            assert_eq!(state.get_backing_memory_count.load(Ordering::SeqCst), 1);
 
-            // Both handles are now cached on the node.
-            let rx_mem2 = file
-                .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
-                .expect("get_memory READ|EXEC 2 failed");
-            let ro_mem2 = file
-                .get_memory(current_task, None, ProtectionFlags::READ)
-                .expect("get_memory READ 2 failed");
-            assert_eq!(state.get_backing_memory_count.load(Ordering::SeqCst), 2);
-            assert!(Arc::ptr_eq(&rx_mem, &rx_mem2));
-            assert!(Arc::ptr_eq(&ro_mem, &ro_mem2));
+            let addr2 = file
+                .mmap(
+                    current_task,
+                    DesiredAddress::Any,
+                    0,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::SHARED,
+                )
+                .expect("mmap 2 failed");
+            let koid2 = mm.get_mapping_memory(addr2, ProtectionFlags::READ).unwrap().0.get_koid();
+            assert_eq!(state.get_backing_memory_count.load(Ordering::SeqCst), 1);
+            assert_eq!(koid1, koid2);
+            assert_eq!(parent_vmo.info().unwrap().num_children, 1);
+
+            mm.unmap(addr1, page_size).expect("unmap 1 failed");
+            mm.unmap(addr2, page_size).expect("unmap 2 failed");
+            assert_eq!(parent_vmo.info().unwrap().num_children, 0);
         })
         .await;
-
-        server_task.await;
     }
 
     #[::fuchsia::test]
