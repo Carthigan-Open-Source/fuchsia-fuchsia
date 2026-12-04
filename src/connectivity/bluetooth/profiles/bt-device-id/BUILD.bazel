@@ -4,6 +4,7 @@
 
 load("//build/bazel/rules/components:fx_component.bzl", "fx_component", "fx_component_manifest")
 load("//build/bazel/rules/components:structured_config.bzl", "fuchsia_structured_config_rust_lib")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -74,6 +75,15 @@ fx_component(
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//src/connectivity/bluetooth/profiles/tests/bt-device-id-integration-tests:__pkg__"],
     deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "without-config",
+    package_name = "bt-device-id",
+    components = [":component"],
+    package_repository_name = "fuchsia.com",
+    validate_structured_config = False,
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(

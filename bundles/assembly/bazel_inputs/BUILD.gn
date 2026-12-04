@@ -888,7 +888,7 @@ group("bluetooth_rfcomm") {
 }
 
 group("bluetooth_device_id") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/profiles/bt-device-id:without-config" ]
+  deps = []
 }
 
 # Kept empty because `group("platform_inputs")` depends on `:${aib}` for every
