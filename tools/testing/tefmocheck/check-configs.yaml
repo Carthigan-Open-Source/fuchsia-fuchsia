@@ -569,6 +569,16 @@ failure_mode_checks:
   emit_top_level_test: true
 # LINT.ThenChange(//zircon/kernel/kernel/scheduler/mod.rs:scheduler_start_finish_time)
 
+# TODO(https://fxbug.dev/465196308): Remove once cause of panic is resolved.
+# LINT.IfChange(x86_pt_destroy)
+- kind: "string_in_log"
+  string: "called on page table with entry"
+  log_types: ["serialLogType", "swarmingOutputType", "syslogType"]
+  category: "system_or_test"
+  attribute_to_test: true
+  emit_top_level_test: true
+# LINT.ThenChange(//zircon/kernel/arch/x86/src/page_tables.rs:x86_pt_destroy)
+
 - kind: "string_in_log"
   string: "ZIRCON KERNEL PANIC"
   log_types: ["serialLogType", "swarmingOutputType", "syslogType"]

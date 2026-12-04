@@ -1011,3 +1011,58 @@ func TestCasDownloadChecks(t *testing.T) {
 		})
 	}
 }
+
+func TestX86PageTableDestroyPanicCheck(t *testing.T) {
+	checks, err := LoadChecksFromYAML(embeddedCheckConfigsYAML)
+	if err != nil {
+		t.Fatalf("LoadChecksFromYAML failed: %s", err)
+	}
+
+	tests := []struct {
+		name     string
+		serial   string
+		wantName string
+	}{
+		{
+			name: "rust x86 page table destroy panic precedes generic kernel panic",
+			serial: "ZIRCON KERNEL PANIC\n" +
+				"destroy() called on page table with entry 0x639d8027 still present at index 0; aspace size: 140737486254080, is_shared: false\n",
+			wantName: "testing_failure_mode/string_in_log/serial_log.txt/called_on_page_table_with_entry",
+		},
+		{
+			name: "cpp x86 page table destroy panic precedes generic kernel panic",
+			serial: "ZIRCON KERNEL PANIC\n" +
+				"Destroy() called on page table with entry 0x5ead5027 still present at index 5; aspace size: 140737486254080, is_shared_: 0\n",
+			wantName: "testing_failure_mode/string_in_log/serial_log.txt/called_on_page_table_with_entry",
+		},
+		{
+			name:     "unrelated kernel panic still matches ZIRCON_KERNEL_PANIC",
+			serial:   "ZIRCON KERNEL PANIC\nunhandled page fault, halting\n",
+			wantName: "testing_failure_mode/string_in_log/serial_log.txt/ZIRCON_KERNEL_PANIC",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			to := TestingOutputs{
+				SerialLogs: [][]byte{[]byte(tc.serial)},
+				SwarmingSummary: &SwarmingTaskSummary{
+					Results: &SwarmingRpcsTaskResult{
+						State:   "COMPLETED",
+						Failure: true,
+					},
+				},
+			}
+			got, fm, err := RunChecks(checks, &to, "")
+			if err != nil {
+				t.Fatalf("RunChecks failed: %s", err)
+			}
+			if len(got) != 1 || got[0].Name != tc.wantName {
+				t.Fatalf("RunChecks = %+v, want single check %q", got, tc.wantName)
+			}
+			if fm.Category != runtests.CategorySystemOrTest {
+				t.Errorf("failure_mode.Category = %q, want %q", fm.Category, runtests.CategorySystemOrTest)
+			}
+		})
+	}
+}
