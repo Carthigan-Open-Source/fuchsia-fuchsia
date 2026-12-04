@@ -2666,7 +2666,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "bluetooth_avrcp",
     flexible_packages = [
-        "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/profiles/bt-avrcp",
+        "//src/connectivity/bluetooth/profiles/bt-avrcp",
         "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/profiles/bt-avrcp-target",
     ],
     core_shards = [

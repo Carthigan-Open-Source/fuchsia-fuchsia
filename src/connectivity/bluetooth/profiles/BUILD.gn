@@ -21,7 +21,6 @@ group("tests") {
   testonly = true
   deps = [
     "bt-a2dp:tests",
-    "bt-avrcp:tests",
     "bt-avrcp-target:tests",
     "bt-device-id:tests",
     "bt-fastpair-provider:tests",

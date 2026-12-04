@@ -866,10 +866,7 @@ group("bluetooth_a2dp_with_consumer") {
 }
 
 group("bluetooth_avrcp") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/profiles/bt-avrcp",
-    "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/profiles/bt-avrcp-target",
-  ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/profiles/bt-avrcp-target" ]
 }
 
 group("bluetooth_core") {
