@@ -41,6 +41,7 @@ test("elfldltl-unittests") {
     "soname-tests.cc",
     "symbol-tests.cc",
     "symbol-tests.h",
+    "testing-tests.cc",
   ]
 
   if (is_elf) {

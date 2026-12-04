@@ -49,6 +49,7 @@ fx_cc_library_headers(
         "include/lib/elfldltl/testing/fuzzer/symbol.h",
         "include/lib/elfldltl/testing/get-test-data.h",
         "include/lib/elfldltl/testing/loader.h",
+        "include/lib/elfldltl/testing/note.h",
         "include/lib/elfldltl/testing/test-pipe-reader.h",
         "include/lib/elfldltl/testing/typed-test.h",
     ],
