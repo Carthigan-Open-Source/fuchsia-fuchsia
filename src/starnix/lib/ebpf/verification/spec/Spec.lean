@@ -1743,6 +1743,19 @@ def ConcretizesScalar64Rel2 (d : ebpf_core.scalar_value.U64ScalarValueData) (x�
   (x₁ &&& ~~~d.unwritten_mask.bv = x₂ &&& ~~~d.unwritten_mask.bv)
 
 /--
+**Informal**: Pure specification of `ebpf_core::program::find_struct_field_target_offset`:
+scans `mappings` in order and returns the `target_offset` (as a `Nat`) of the
+first `StructFieldMapping` matching both `memId` and `fieldOffset`, or `none`
+if no entry matches.
+-/
+def findStructFieldTargetOffset
+    (mappings : List ebpf_core.program.StructFieldMapping)
+    (memId : MemoryId) (fieldOffset : Nat) : Option Nat :=
+  (mappings.find? fun m =>
+    decide (m.memory_id = memId) && (m.source_offset.val == fieldOffset)).map
+    (fun m => m.target_offset.val)
+
+/--
 **Informal**: Well-formedness of the `StructAccess` metadata recorded in a
 `VerifiedEbpfProgram` relative to its decoded `Program` `prog`:
 - The recorded instruction indices `sa.pc.val` are pairwise distinct
@@ -1764,11 +1777,103 @@ def StructAccessesWellFormed (sas : List ebpf_core.verifier.StructAccess)
       | _ => False
 
 /--
+**Informal**: Instruction-level linking relation (`LinkedInsnMatches`) between
+a decoded verified instruction `verInsn` and the corresponding decoded linked
+instruction `linkInsn` under host address layout `layout`, optional struct
+access record `sa?` at that PC, and `struct_mappings` list `mappings`:
+- `lddwMap dst idx` links only to `lddwImm dst (layout.mapAddr idx)` with
+  `sa? = none` (rewriting `src = 5` to `src = 0` with the concrete map
+  descriptor address); unlinked `lddwMap` is rejected (`False`).
+- `lddwMapValue dst idx off` links only to
+  `lddwImm dst (layout.mapDataAddr idx + off)` with `sa? = none` (rewriting
+  `src = 6` to `src = 0` with the concrete array-map element-0 address plus
+  byte offset); unlinked `lddwMapValue` is rejected (`False`).
+- `load w dst base off`: when `sa? = none`, `linkInsn` must equal `verInsn`
+  exactly; when `sa? = some sa`, if `findStructFieldTargetOffset mappings sa.memory_id sa.field_offset.val`
+  is `none`, then `sa.is_32_bit_ptr_load = false` and `linkInsn` equals
+  `verInsn` exactly; if it is `some targetOff`, then `dst` and `base` are
+  preserved, `w'` is widened from `.u32` to `.u64` iff
+  `sa.is_32_bit_ptr_load = true` (and otherwise `w' = w`), and the signed
+  16-bit offset satisfies `off'.toInt = off.toInt + (targetOff - sa.field_offset)`.
+- `store w base off src`: when `sa? = none`, `linkInsn` must equal `verInsn`
+  exactly; when `sa? = some sa`, `sa.is_32_bit_ptr_load = false`, `w`, `base`,
+  and `src` are preserved, and `off'` is unchanged when `findStructFieldTargetOffset`
+  is `none` or satisfies `off'.toInt = off.toInt + (targetOff - sa.field_offset)`
+  when it is `some targetOff`.
+- All other instructions (including `lddwImm`, `lddwCont`, ALU, jumps, atomics,
+  packet loads, helper calls, and `exit`) require `sa? = none` and exact
+  equality `verInsn = linkInsn`.
+-/
+def LinkedInsnMatches (layout : HostLayout)
+    (sa? : Option ebpf_core.verifier.StructAccess)
+    (mappings : List ebpf_core.program.StructFieldMapping) :
+    Insn → Insn → Prop
+  | .lddwMap dst idx, .lddwImm dst' imm =>
+      sa? = none ∧ dst' = dst ∧ imm = layout.mapAddr idx
+  | .lddwMapValue dst idx off, .lddwImm dst' imm =>
+      sa? = none ∧ dst' = dst ∧ imm = layout.mapDataAddr idx + off
+  | .lddwMap _ _, _ => False
+  | .lddwMapValue _ _ _, _ => False
+  | .load w dst base off, .load w' dst' base' off' =>
+      match sa? with
+      | none => w' = w ∧ dst' = dst ∧ base' = base ∧ off' = off
+      | some sa =>
+          match findStructFieldTargetOffset mappings sa.memory_id sa.field_offset.val with
+          | none =>
+              sa.is_32_bit_ptr_load = false ∧
+              w' = w ∧ dst' = dst ∧ base' = base ∧ off' = off
+          | some targetOff =>
+              dst' = dst ∧ base' = base ∧
+              w' = (if sa.is_32_bit_ptr_load then .u64 else w) ∧
+              (sa.is_32_bit_ptr_load = true → w = .u32) ∧
+              off'.toInt = off.toInt + ((targetOff : Int) - (sa.field_offset.val : Int))
+  | .store w base off src, .store w' base' off' src' =>
+      match sa? with
+      | none => w' = w ∧ base' = base ∧ off' = off ∧ src' = src
+      | some sa =>
+          sa.is_32_bit_ptr_load = false ∧
+          w' = w ∧ base' = base ∧ src' = src ∧
+          match findStructFieldTargetOffset mappings sa.memory_id sa.field_offset.val with
+          | none => off' = off
+          | some targetOff =>
+              off'.toInt = off.toInt + ((targetOff : Int) - (sa.field_offset.val : Int))
+  | i₁, i₂ => sa? = none ∧ i₁ = i₂
+
+/--
+**Informal**: Bytecode-linking correspondence (`LinkedCodeMatchesProg`) between
+a raw linked instruction stream `code` (executed by `execute_core_loop1`), a
+decoded verified program `prog`, a host address layout `layout`, the verified
+program's `structAccesses`, and the linker's `structMappings`:
+`code` decodes via `decodeVerifiedCode` to a `Program` `linkedProg` of the same
+length as `prog` such that every slot `pc` satisfies
+`LinkedInsnMatches layout (structAccesses.find? (·.pc.val == pc)) structMappings prog[pc] linkedProg[pc]`.
+-/
+def LinkedCodeMatchesProg (code : List ebpf_core.api.EbpfInstruction)
+    (prog : Program) (layout : HostLayout)
+    (structAccesses : List ebpf_core.verifier.StructAccess)
+    (structMappings : List ebpf_core.program.StructFieldMapping) : Prop :=
+  ∃ linkedProg,
+    decodeVerifiedCode code = some linkedProg ∧
+    linkedProg.size = prog.size ∧
+    ∀ (pc : Nat) (h1 : pc < prog.size) (h2 : pc < linkedProg.size),
+      LinkedInsnMatches layout
+        (structAccesses.find? fun sa => sa.pc.val == pc)
+        structMappings
+        (prog[pc]'h1) (linkedProg[pc]'h2)
+
+/--
 **Informal**: Single-step simulation predicate (`BackendSimulatesProgram`)
 connecting the Aeneas-extracted interpreter loop body
 (`ebpf_core.executor.execute_core_loop1.body`) over a host `EbpfMachineBackend`
 to the reference small-step operational semantics (`step`):
-- `prog.size ≤ Usize.max` and `code.val.length = prog.size`.
+- `prog.size ≤ Usize.max`.
+- `code` is linked from `prog` under host layout `layout`, `structAccesses`,
+  and `structMappings` (`LinkedCodeMatchesProg code.val prog layout structAccesses structMappings`),
+  ensuring `code` has the same length as `prog`, all `lddwMap` and
+  `lddwMapValue` pseudo-loads are rewritten to concrete `src = 0` `lddwImm`
+  instructions carrying `layout.mapAddr` / `layout.mapDataAddr + off`, only
+  struct loads/stores listed in `structAccesses` reflect `structMappings`
+  offset/width rewrites, and all other instructions are unchanged.
 - `secret.preserveCallScratch = true`, matching the Rust interpreter
   (`executor.rs`), which preserves `r1`..`r5` across external helper calls and
   legacy packet loads while allowing arbitrary `secret.regBits` for
@@ -1784,9 +1889,11 @@ def BackendSimulatesProgram {B : Type}
     (inst : ebpf_core.executor.EbpfMachineBackend B)
     (code : Aeneas.Std.Slice ebpf_core.api.EbpfInstruction)
     (prog : Program) (env : ExecEnv) (layout : HostLayout) (secret : SecretInit)
+    (structAccesses : List ebpf_core.verifier.StructAccess)
+    (structMappings : List ebpf_core.program.StructFieldMapping)
     (R : B → MachineState → Prop) : Prop :=
   prog.size ≤ Aeneas.Std.Usize.max ∧
-  code.val.length = prog.size ∧
+  LinkedCodeMatchesProg code.val prog layout structAccesses structMappings ∧
   secret.preserveCallScratch = true ∧
   (∀ b st, R b st →
     ∀ (istate : ebpf_core.executor.InterpreterState),

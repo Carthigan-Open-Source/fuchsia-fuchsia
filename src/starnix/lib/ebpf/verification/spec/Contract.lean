@@ -21,8 +21,8 @@ docstring explaining the theorem in clear, precise English.
 Note on partial correctness: `verify_program_core_implies_safe_and_terminating`,
 `verify_program_core_implies_non_interfering`,
 `verify_program_core_struct_accesses_well_formed`,
-`cbpf_to_ebpf_core_nonempty_on_ok`, and `link_instructions_preserves_length`
-currently prove **partial correctness**: they take `= .ok (.Ok ...)` as a
+`cbpf_to_ebpf_core_nonempty_on_ok`, `link_instructions_preserves_length`, and
+`link_instructions_matches_prog` currently prove **partial correctness**: they take `= .ok (.Ok ...)` as a
 hypothesis rather than proving `.ok` in their conclusions (unlike the scalar,
 instruction-helper, and `execute_core_loop1` theorems). In particular, the
 `verify_program_core` theorems establish safety, bounded termination,
@@ -280,9 +280,43 @@ theorem link_instructions_preserves_length
 #print axioms link_instructions_preserves_length
 
 /--
+**Informal**: Bytecode-linking correspondence (`link_instructions_matches_prog`,
+partial correctness): whenever `verified.code` decodes to `prog`,
+`verified.struct_access_instructions` satisfies `StructAccessesWellFormed`
+relative to `prog` (discharged for verified programs by
+`verify_program_core_struct_accesses_well_formed`), `linkage` conforms to host
+address layout `layout` (`LinkageConformsLayout`), and `link_instructions`
+succeeds with `linkedCode`, the resulting raw instruction stream satisfies
+`LinkedCodeMatchesProg linkedCode.val prog layout verified.struct_access_instructions.val linkage.struct_mappings.val`:
+it decodes to an equal-length `Program` in which every `lddwMap` and
+`lddwMapValue` pseudo-load is rewritten to a concrete `src = 0` `lddwImm`
+carrying `layout.mapAddr` / `layout.mapDataAddr + off`, only struct
+loads/stores listed in `verified.struct_access_instructions` reflect the exact
+`linkage.struct_mappings` offset and 32-bit-to-64-bit width rewrites, and all
+other instructions (including non-struct loads and stores) are unchanged.
+-/
+theorem link_instructions_matches_prog
+    (verified : ebpf_core.verifier.VerifiedEbpfProgram)
+    (linkage : ebpf_core.program.ProgramLinkageInfo)
+    (linkedCode : alloc.vec.Vec ebpf_core.api.EbpfInstruction)
+    (prog : Program) (layout : HostLayout)
+    (h_dec : decodeVerifiedCode verified.code.val = some prog)
+    (h_layout : LinkageConformsLayout linkage layout)
+    (h_sa : StructAccessesWellFormed verified.struct_access_instructions.val prog)
+    (h_link : ebpf_core.program.link_instructions verified linkage =
+      .ok (.Ok linkedCode)) :
+    LinkedCodeMatchesProg linkedCode.val prog layout
+      verified.struct_access_instructions.val linkage.struct_mappings.val := by
+  exact StarnixEbpf.Proof.link_instructions_matches_prog
+    verified linkage linkedCode prog layout h_dec h_layout h_sa h_link
+
+#print axioms link_instructions_matches_prog
+
+/--
 **Informal**: Interpreter simulation (`execute_core_simulates_run_steps`): for
 any host `EbpfMachineBackend` that refines single-step transitions
-(`BackendSimulatesProgram`, including `secret.preserveCallScratch = true`),
+(`BackendSimulatesProgram`, including `LinkedCodeMatchesProg` for `code`,
+`structAccesses`, and `structMappings` and `secret.preserveCallScratch = true`),
 whenever the reference semantics `runSteps` halts with return value `ret`, the
 extracted Rust interpreter loop `execute_core_loop1` terminates without runtime
 error and returns `Ok(ret)`.
@@ -291,11 +325,13 @@ theorem execute_core_simulates_run_steps
     {B : Type} (inst : ebpf_core.executor.EbpfMachineBackend B)
     (code : Slice ebpf_core.api.EbpfInstruction)
     (prog : Program) (env : ExecEnv) (layout : HostLayout) (secret : SecretInit)
+    (structAccesses : List ebpf_core.verifier.StructAccess)
+    (structMappings : List ebpf_core.program.StructFieldMapping)
     (R : B → MachineState → Prop)
     (fuel : Nat) (b : B) (st : MachineState)
     (istate : ebpf_core.executor.InterpreterState)
     (ret : BitVec 64) (finalWorld : WorldState)
-    (h_sim : BackendSimulatesProgram inst code prog env layout secret R)
+    (h_sim : BackendSimulatesProgram inst code prog env layout secret structAccesses structMappings R)
     (h_rel : R b st)
     (h_res : istate.result = none)
     (h_pc : istate.pc.val = st.pc)
@@ -305,7 +341,7 @@ theorem execute_core_simulates_run_steps
       ebpf_core.executor.execute_core_loop1 inst code b istate =
         .ok (.Ok ⟨ret⟩, bFinal) := by
   exact StarnixEbpf.Proof.execute_core_simulates_run_steps
-    inst code prog env layout secret R fuel b st istate ret finalWorld
+    inst code prog env layout secret structAccesses structMappings R fuel b st istate ret finalWorld
     h_sim h_rel h_res h_pc h_regs h_run
 
 #print axioms execute_core_simulates_run_steps

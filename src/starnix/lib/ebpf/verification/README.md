@@ -21,6 +21,9 @@ for the general verification architecture, `spec/` vs. `proof/` separation,
     stack/register bits.
   - `ValidVerifierLogger`: totality of the external `CoreVerifierLogger` trait
     (`is_enabled`, `log_instruction`, `log_error`).
+  - `LinkageConformsLayout`: correspondence between `ProgramLinkageInfo.maps`
+    addresses (`map_addr`, `data_addr`) and `HostLayout.mapAddr` /
+    `HostLayout.mapDataAddr`.
 - **[`spec/Spec.lean`](spec/Spec.lean) - eBPF VM Operational Semantics & Safety Properties**:
   - `SafetyViolation`: complete catalog of stuck states covering invalid PCs/jumps,
     invalid registers, writes to read-only `%r10`, out-of-bounds, stale-epoch
@@ -36,21 +39,26 @@ for the general verification architecture, `spec/` vs. `proof/` separation,
     return value or observable world state).
   - `ConcretizesRange64`, `ConcretizesScalar64`, and `ConcretizesScalar64Rel2`:
     concretization predicates for the 64-bit and 32-bit abstract scalar domains.
-  - `BackendSimulatesProgram`: simulation contract assumed of the host
-    `EbpfMachineBackend` implementation (`load_memory`, `store_memory`,
-    `atomic_rmw32`/`64`, `atomic_cmpxchg32`/`64`, `call_helper`,
-    `load_from_packet`).
+  - `BackendSimulatesProgram` and `LinkedCodeMatchesProg` (with
+    `StructAccessesWellFormed`, `findStructFieldTargetOffset`, and
+    `LinkedInsnMatches`): linking correspondence and simulation contract
+    assumed of the host `EbpfMachineBackend` implementation (`load_memory`,
+    `store_memory`, `atomic_rmw32`/`64`, `atomic_cmpxchg32`/`64`,
+    `call_helper`, `load_from_packet`).
 - **[`spec/Contract.lean`](spec/Contract.lean) - Top-Level Verified Theorems**:
-  - Soundness of `verify_program_core`
+  - Soundness and metadata well-formedness of `verify_program_core`
     (`verify_program_core_implies_safe_and_terminating`,
-    `verify_program_core_implies_non_interfering`): these theorems currently
+    `verify_program_core_implies_non_interfering`,
+    `verify_program_core_struct_accesses_well_formed`): these theorems currently
     prove **partial correctness** (`= .ok (.Ok verified, logger') -> ...`),
-    guaranteeing safety, bounded termination, and non-interference of any
-    accepted program; they do not yet prove verifier panic-freedom,
-    arithmetic-overflow-freedom, or termination (tracked in
+    guaranteeing safety, bounded termination, non-interference, and
+    `StructAccessesWellFormed` metadata for any accepted program; they do not
+    yet prove verifier panic-freedom, arithmetic-overflow-freedom, or
+    termination (tracked in
     [https://fxbug.dev/589873254](https://fxbug.dev/589873254)).
   - Simulation of `execute_core_loop1` (`execute_core_simulates_run_steps`).
-  - Structural invariants of `link_instructions` (`link_instructions_preserves_length`)
+  - Linker correspondence and structural invariants of `link_instructions`
+    (`link_instructions_preserves_length`, `link_instructions_matches_prog`)
     and `cbpf_to_ebpf_core` (`cbpf_to_ebpf_core_nonempty_on_ok`), which also
     prove **partial correctness** (taking `= .ok (.Ok ...)` as a hypothesis
     rather than proving `.ok` in their conclusions).

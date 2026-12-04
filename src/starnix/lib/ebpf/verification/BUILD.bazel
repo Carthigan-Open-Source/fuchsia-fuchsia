@@ -46,6 +46,7 @@ rust_lean_verification_test(
         "proof/Proof/DecodeAndPrescan.lean",
         "proof/Proof/HelperAndLddwSoundness.lean",
         "proof/Proof/InsnAluEndExit.lean",
+        "proof/Proof/LinkerCorrespondence.lean",
         "proof/Proof/LoopLemmas.lean",
         "proof/Proof/MemLoadStoreSoundness.lean",
         "proof/Proof/ScalarAlu.lean",

@@ -16,7 +16,8 @@ code and state *outside* `//src/starnix/lib/ebpf/core`:
 3. Caller preconditions when invoking an eBPF program (`CoreCallingContext`,
    `EntryArgConforms`, `EntryStatesConform`).
 4. Behavioral contracts assumed of external traits (`CoreVerifierLogger`,
-   `EbpfMachineBackend`, `InterpreterRegsMatch`).
+   `EbpfMachineBackend`, `InterpreterRegsMatch`) and linkage-to-layout
+   correspondence (`LinkageConformsLayout`).
 
 Every top-level formal declaration is paired with a mandatory `**Informal**:`
 English specification.
@@ -979,5 +980,19 @@ def InterpreterRegsMatch (layout : HostLayout) (st : MachineState)
     (regs : Aeneas.Std.Array Aeneas.Std.U64 16#usize) : Prop :=
   ∀ r (_hr : r < REGISTER_COUNT) (h16 : r < regs.val.length),
     (regs.val[r]'h16).bv = (st.regs r).toBits layout st.world.arrayLen
+
+/--
+**Informal**: Map-address linkage correspondence (`LinkageConformsLayout`): for
+every map index `i` in `linkage.maps`, the linked map descriptor address
+`map_addr` matches `layout.mapAddr i`, and whenever a backing array-map data
+address `data_addr = some base` is supplied, `base` matches
+`layout.mapDataAddr i`.
+-/
+def LinkageConformsLayout (linkage : ebpf_core.program.ProgramLinkageInfo)
+    (layout : HostLayout) : Prop :=
+  ∀ (i : Nat) (hi : i < linkage.maps.val.length),
+    let m := linkage.maps.val[i]'hi
+    m.map_addr.bv = layout.mapAddr i ∧
+    (∀ base, m.data_addr = some base → base.bv = layout.mapDataAddr i)
 
 end StarnixEbpf.Assumptions

@@ -776,11 +776,13 @@ theorem execute_core_simulates_run_steps
     {B : Type} (inst : ebpf_core.executor.EbpfMachineBackend B)
     (code : Slice ebpf_core.api.EbpfInstruction)
     (prog : Program) (env : ExecEnv) (layout : HostLayout) (secret : SecretInit)
+    (structAccesses : List ebpf_core.verifier.StructAccess)
+    (structMappings : List ebpf_core.program.StructFieldMapping)
     (R : B → MachineState → Prop)
     (fuel : Nat) (b : B) (st : MachineState)
     (istate : ebpf_core.executor.InterpreterState)
     (ret : BitVec 64) (finalWorld : WorldState)
-    (h_sim : BackendSimulatesProgram inst code prog env layout secret R)
+    (h_sim : BackendSimulatesProgram inst code prog env layout secret structAccesses structMappings R)
     (h_rel : R b st)
     (h_res : istate.result = none)
     (h_pc : istate.pc.val = st.pc)
@@ -794,7 +796,7 @@ theorem execute_core_simulates_run_steps
     simp [runSteps] at h_run
   | succ fuel' ih =>
     simp only [runSteps] at h_run
-    rcases h_sim with ⟨h_size, h_len, _h_scratch, h_step⟩
+    rcases h_sim with ⟨h_size, h_link, _h_scratch, h_step⟩
     have ⟨h_next, h_halt⟩ := h_step b st h_rel istate h_res h_pc h_regs
     generalize hst : step prog env layout secret st = out at h_run
     cases out with
