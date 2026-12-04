@@ -31,6 +31,9 @@ class LdLoadZirconProcessTestsBase : public LdLoadZirconLdsvcTestsBase {
   static constexpr int64_t kRunFailureForTrap = ZX_TASK_RETCODE_EXCEPTION_KILL;
   static constexpr int64_t kRunFailureForBadPointer = ZX_TASK_RETCODE_EXCEPTION_KILL;
 
+  // True when Init() creates this->process() before Run() is called.
+  static constexpr bool kCreatesProcess = true;
+
   ~LdLoadZirconProcessTestsBase();
 
   const char* process_name() const;

@@ -31,6 +31,8 @@ class LdStartupSpawnProcessTests : public ::testing::Test, public LdLoadZirconPr
   // startup dynamic linker, so its output goes to debuglog rather than stderr.
   static constexpr bool kCanCollectLog = false;
 
+  static constexpr bool kCreatesProcess = false;
+
   using LdLoadZirconLdsvcTestsBase::Init;
 
   void Load(std::string_view executable_name,
