@@ -376,7 +376,10 @@ void BtHciBroadcom::Start(fdf::DriverContext context, fdf::StartCompleter comple
   }));
 }
 
-void BtHciBroadcom::Stop(fdf::StopCompleter completer) { completer(zx::ok()); }
+void BtHciBroadcom::Stop(fdf::StopCompleter completer) {
+  drop_level_task_.Cancel();
+  completer(zx::ok());
+}
 
 void BtHciBroadcom::GetFeatures(GetFeaturesCompleter::Sync& completer) {
   fidl::Arena arena;
@@ -776,7 +779,7 @@ fpromise::promise<void, zx_status_t> BtHciBroadcom::AssertLevel(PowerLevel reque
     // We don't need to change our power level, but we may need to bump the timeout.
     if (requested_level != PowerLevel::kOff) {
       drop_level_task_.Cancel();
-      drop_level_task_.PostDelayed(dispatcher(), 2 * kDefaultHostIdleThreshold);
+      drop_level_task_.PostDelayed(dispatcher_, 2 * kDefaultHostIdleThreshold);
     }
     return fpromise::make_promise(
         []() { return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok()); });
@@ -786,6 +789,7 @@ fpromise::promise<void, zx_status_t> BtHciBroadcom::AssertLevel(PowerLevel reque
     case PowerLevel::kBoot:
       return AcquirePowerElementLease();
     case PowerLevel::kOff:
+      drop_level_task_.Cancel();
       if (level_lease_client_) {
         // We are not asserting anymore, release any lease we have.
         auto result = level_lease_client_->UnbindMaybeGetEndpoint();
@@ -845,7 +849,7 @@ fpromise::promise<void, zx_status_t> BtHciBroadcom::AcquirePowerElementLease() {
         power_level_ = PowerLevel::kOn;
         // Schedule when we should drop the lease.
         drop_level_task_.Cancel();
-        drop_level_task_.PostDelayed(dispatcher(), 2 * kDefaultHostIdleThreshold);
+        drop_level_task_.PostDelayed(dispatcher_, 2 * kDefaultHostIdleThreshold);
         completer.complete_ok();
         return;
       });

@@ -63,6 +63,7 @@ class BtHciBroadcom final : public fdf::DriverBase2,
   BtHciBroadcom();
 
   void set_test_dispatcher(async_dispatcher_t* dispatcher) { dispatcher_ = dispatcher; }
+  bool is_drop_task_pending_for_testing() const { return drop_level_task_.is_pending(); }
 
   void Start(fdf::DriverContext context, fdf::StartCompleter completer) override;
   void Stop(fdf::StopCompleter completer) override;

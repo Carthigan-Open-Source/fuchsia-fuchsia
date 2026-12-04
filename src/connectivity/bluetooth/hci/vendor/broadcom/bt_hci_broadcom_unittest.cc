@@ -1146,47 +1146,49 @@ TEST_F(BtHciBroadcomInitializedWithPowerTest, ActivityAcquiresAndExtendsLease) {
 
   EXPECT_EQ(*lease_power_level, BtHciBroadcom::kOn);
 
-  // Get the lease control server end to monitor closure.
-  auto lease_control_server_end = driver_test().RunInEnvironmentTypeContext(
-      fit::callback<fidl::ServerEnd<fuchsia_power_broker::LeaseControl>(TestEnvironment&)>(
-          [](TestEnvironment& env) {
-            return env.fake_power_broker().TakeLeaseControlServerEnd();
-          }));
-  EXPECT_TRUE(lease_control_server_end.is_valid());
+  // Satisfy the lease so power_level_ transitions to kOn and the idle timer starts.
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.fake_power_broker().SatisfyLease(); });
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInDriverContext<bool>(
+        [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); });
+  });
 
   // Wait for some time less than timeout (timeout is 2 * kDefaultHostIdleThreshold).
   // Let's wait kDefaultHostIdleThreshold.
   driver_test().RunInDriverContext<void>(
       [this](BtHciBroadcom& driver) { RunLoopFor(kDefaultHostIdleThreshold); });
+  // Flush any AssertLevel(kOff) task the idle timer may have scheduled on the driver executor.
+  driver_test().RunInDriverContext<void>([](BtHciBroadcom&) {});
 
-  // Verify lease is STILL ACTIVE (not closed).
-  bool closed = driver_test().RunInEnvironmentTypeContext<bool>([&](TestEnvironment& env) {
-    zx_signals_t observed{};
-    auto wait_result = lease_control_server_end.channel().wait_one(
-        ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(), &observed);
-    return (wait_result == ZX_OK && (observed & ZX_CHANNEL_PEER_CLOSED));
-  });
-  EXPECT_FALSE(closed);
+  // Verify lease is STILL ACTIVE (still bound and idle timer still pending).
+  EXPECT_TRUE(driver_test().RunInDriverContext<bool>(
+      [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); }));
+  bool bound = driver_test().RunInEnvironmentTypeContext<bool>(
+      [](TestEnvironment& env) { return env.fake_power_broker().IsLeaseBound(); });
+  EXPECT_TRUE(bound);
 
   fdf::info("Sending another packet to extend lease");
   auto result2 = hci_transport_client()->Send(
       fhbt::wire::SentPacket::WithCommand(arena, std::vector<uint8_t>{0x1A, 0xFD}));
   ASSERT_EQ(result2.status(), ZX_OK);
+  // Synchronize with the driver dispatcher so NoteActivity's AssertLevel(kOn) task cancels and
+  // reposts drop_level_task_ before advancing fake time.
+  driver_test().RunInDriverContext<void>([](BtHciBroadcom&) {});
 
   // Wait another kDefaultHostIdleThreshold. Total time since first packet is 2 *
   // kDefaultHostIdleThreshold. Total time since second packet is kDefaultHostIdleThreshold (should
   // not expire).
   driver_test().RunInDriverContext<void>(
       [this](BtHciBroadcom& driver) { RunLoopFor(kDefaultHostIdleThreshold); });
+  driver_test().RunInDriverContext<void>([](BtHciBroadcom&) {});
 
   // Verify lease is STILL ACTIVE.
-  closed = driver_test().RunInEnvironmentTypeContext<bool>([&](TestEnvironment& env) {
-    zx_signals_t observed{};
-    auto wait_result = lease_control_server_end.channel().wait_one(
-        ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(), &observed);
-    return (wait_result == ZX_OK && (observed & ZX_CHANNEL_PEER_CLOSED));
-  });
-  EXPECT_FALSE(closed);
+  EXPECT_TRUE(driver_test().RunInDriverContext<bool>(
+      [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); }));
+  bound = driver_test().RunInEnvironmentTypeContext<bool>(
+      [](TestEnvironment& env) { return env.fake_power_broker().IsLeaseBound(); });
+  EXPECT_TRUE(bound);
 
   // Wait another 2 * kDefaultHostIdleThreshold. Total time since second packet is 3 *
   // kDefaultHostIdleThreshold (should expire).
@@ -1195,16 +1197,8 @@ TEST_F(BtHciBroadcomInitializedWithPowerTest, ActivityAcquiresAndExtendsLease) {
 
   // Verify lease IS DROPPED.
   driver_test().runtime().RunUntil([&]() {
-    return !driver_test().RunInEnvironmentTypeContext<bool>([&](TestEnvironment& env) {
-      zx_signals_t observed{};
-      auto wait_result = lease_control_server_end.channel().wait_one(
-          ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(), &observed);
-      if (wait_result == ZX_ERR_TIMED_OUT) {
-        return false;
-      }
-      EXPECT_EQ(wait_result, ZX_OK);
-      return (observed & ZX_CHANNEL_PEER_CLOSED) != 0;
-    });
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](TestEnvironment& env) { return !env.fake_power_broker().IsLeaseBound(); });
   });
 }
 
@@ -1242,11 +1236,15 @@ TEST_F(BtHciBroadcomInitializedWithPowerTest, LeasePendingVeryLong) {
   // The lease should NOT be dropped yet because it's pending.
   driver_test().RunInDriverContext<void>(
       [this](BtHciBroadcom& driver) { RunLoopFor(3 * kDefaultHostIdleThreshold); });
+  driver_test().RunInDriverContext<void>([](BtHciBroadcom&) {});
 
-  // Verify lease is STILL ACTIVE (not closed).
+  // Verify lease is STILL ACTIVE (not closed) and no idle drop timer is pending.
   bool closed = driver_test().RunInEnvironmentTypeContext<bool>(
       [](TestEnvironment& env) { return env.fake_power_broker().IsLeaseControlClosed(); });
   EXPECT_FALSE(closed);
+  bool drop_pending = driver_test().RunInDriverContext<bool>(
+      [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); });
+  EXPECT_FALSE(drop_pending);
 
   // Verify that WatchStatus hasn't been satisfied yet (it should be readable).
   bool readable = driver_test().RunInEnvironmentTypeContext<bool>(
@@ -1258,8 +1256,15 @@ TEST_F(BtHciBroadcomInitializedWithPowerTest, LeasePendingVeryLong) {
   driver_test().RunInEnvironmentTypeContext(
       [](TestEnvironment& env) { env.fake_power_broker().SatisfyLease(); });
 
-  // Now it should be satisfied, and the driver should schedule a drop.
-  // Wait for it to be dropped (binding removed).
+  // Wait for the driver to observe satisfaction and arm the idle drop timer.
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInDriverContext<bool>(
+        [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); });
+  });
+
+  // Advance fake time past the idle timeout and wait for the lease to be dropped.
+  driver_test().RunInDriverContext<void>(
+      [this](BtHciBroadcom& driver) { RunLoopFor(2 * kDefaultHostIdleThreshold); });
   driver_test().runtime().RunUntil([&]() {
     return driver_test().RunInEnvironmentTypeContext<bool>(
         [](TestEnvironment& env) { return !env.fake_power_broker().IsLeaseBound(); });
