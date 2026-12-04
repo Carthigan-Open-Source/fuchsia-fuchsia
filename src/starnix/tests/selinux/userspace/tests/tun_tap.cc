@@ -51,10 +51,10 @@ class TunTapCreateTest : public TunTapTestBase<TunTapTestCase> {};
 INSTANTIATE_TEST_SUITE_P(
     TunTapTests, TunTapCreateTest,
     ::testing::Values(
-        TunTapTestCase{"test_u:test_r:tun_test_create_t:s0", fit::ok(), IFF_TUN},
-        TunTapTestCase{"test_u:test_r:tun_test_create_t:s0", fit::ok(), IFF_TAP},
-        TunTapTestCase{"test_u:test_r:tun_test_no_create_t:s0", fit::error(EACCES), IFF_TUN},
-        TunTapTestCase{"test_u:test_r:tun_test_no_create_t:s0", fit::error(EACCES), IFF_TAP}));
+        TunTapTestCase{"test_u:test_r:test_tun_create_t:s0", fit::ok(), IFF_TUN},
+        TunTapTestCase{"test_u:test_r:test_tun_create_t:s0", fit::ok(), IFF_TAP},
+        TunTapTestCase{"test_u:test_r:test_tun_no_create_t:s0", fit::error(EACCES), IFF_TUN},
+        TunTapTestCase{"test_u:test_r:test_tun_no_create_t:s0", fit::error(EACCES), IFF_TAP}));
 
 TEST_P(TunTapCreateTest, CheckCreateAccess) {
   const TunTapTestCase& test_case = GetParam();
@@ -82,9 +82,9 @@ INSTANTIATE_TEST_SUITE_P(TunTapTests, TunTapSockcreateTest, testing::Bool());
 
 TEST_P(TunTapSockcreateTest, SockcreateIgnored) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:tun_test_sockcreate_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_tun_sockcreate_t:s0", [&]() {
     auto sockcreate =
-        ScopedTaskAttrResetter::SetTaskAttr("sockcreate", "test_u:test_r:tun_test_create_t:s0");
+        ScopedTaskAttrResetter::SetTaskAttr("sockcreate", "test_u:test_r:test_tun_create_t:s0");
 
     fbl::unique_fd fd(open(kTunPath, O_RDWR));
     ASSERT_TRUE(fd) << strerror(errno);
@@ -93,7 +93,7 @@ TEST_P(TunTapSockcreateTest, SockcreateIgnored) {
     ifr.ifr_flags = (GetParam() ? IFF_TUN : IFF_TAP) | IFF_NO_PI;
 
     // Check that creating a TUN socket does not use the "sockcreate" label, leading to a denial as
-    // `tun_test_t` does not grant `tun_socket` `create` on self.
+    // `test_tun_sockcreate_t` does not grant `tun_socket` `create` on self.
     EXPECT_THAT(ioctl(fd.get(), TUNSETIFF, &ifr), SyscallFailsWithErrno(EACCES));
   }));
 }
@@ -104,7 +104,7 @@ INSTANTIATE_TEST_SUITE_P(TunTapTests, TunTapTransitionTest, testing::Bool());
 
 TEST_P(TunTapTransitionTest, TypeTransitionIgnored) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:tun_test_trans_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_tun_trans_t:s0", [&]() {
     fbl::unique_fd fd(open(kTunPath, O_RDWR));
     ASSERT_TRUE(fd) << strerror(errno);
 
@@ -112,7 +112,7 @@ TEST_P(TunTapTransitionTest, TypeTransitionIgnored) {
     ifr.ifr_flags = (GetParam() ? IFF_TUN : IFF_TAP) | IFF_NO_PI;
 
     // Check that creating a TUN socket does not follow the type_transition rule from
-    // `tun_test_trans_t` to `tun_test_yes_t`, leading to a denial.
+    // `test_tun_trans_t` to `test_tun_trans_create_t`, leading to a denial.
     EXPECT_THAT(ioctl(fd.get(), TUNSETIFF, &ifr), SyscallFailsWithErrno(EACCES));
   }));
 }
@@ -122,10 +122,10 @@ class TunTapAttachTest : public TunTapTestBase<TunTapTestCase> {};
 INSTANTIATE_TEST_SUITE_P(
     TunTapTests, TunTapAttachTest,
     ::testing::Values(
-        TunTapTestCase{"test_u:test_r:tun_test_attach_t:s0", fit::ok(), IFF_TUN},
-        TunTapTestCase{"test_u:test_r:tun_test_attach_t:s0", fit::ok(), IFF_TAP},
-        TunTapTestCase{"test_u:test_r:tun_test_no_attach_t:s0", fit::error(EACCES), IFF_TUN},
-        TunTapTestCase{"test_u:test_r:tun_test_no_attach_t:s0", fit::error(EACCES), IFF_TAP}));
+        TunTapTestCase{"test_u:test_r:test_tun_attach_t:s0", fit::ok(), IFF_TUN},
+        TunTapTestCase{"test_u:test_r:test_tun_attach_t:s0", fit::ok(), IFF_TAP},
+        TunTapTestCase{"test_u:test_r:test_tun_no_attach_t:s0", fit::error(EACCES), IFF_TUN},
+        TunTapTestCase{"test_u:test_r:test_tun_no_attach_t:s0", fit::error(EACCES), IFF_TAP}));
 
 TEST_P(TunTapAttachTest, AttachQueue) {
   const TunTapTestCase& test_case = GetParam();
@@ -162,18 +162,18 @@ class TunTapRelabelTest : public TunTapTestBase<TunTapTestCase> {};
 INSTANTIATE_TEST_SUITE_P(
     TunTapTests, TunTapRelabelTest,
     ::testing::Values(
-        TunTapTestCase{"test_u:test_r:tun_test_relabel_t:s0", fit::ok(), IFF_TUN},
-        TunTapTestCase{"test_u:test_r:tun_test_relabel_t:s0", fit::ok(), IFF_TAP},
-        TunTapTestCase{"test_u:test_r:tun_test_no_relabelto_t:s0", fit::error(EACCES), IFF_TUN},
-        TunTapTestCase{"test_u:test_r:tun_test_no_relabelto_t:s0", fit::error(EACCES), IFF_TAP},
-        TunTapTestCase{"test_u:test_r:tun_test_no_relabelfrom_t:s0", fit::error(EACCES), IFF_TUN},
-        TunTapTestCase{"test_u:test_r:tun_test_no_relabelfrom_t:s0", fit::error(EACCES), IFF_TAP}));
+        TunTapTestCase{"test_u:test_r:test_tun_relabel_t:s0", fit::ok(), IFF_TUN},
+        TunTapTestCase{"test_u:test_r:test_tun_relabel_t:s0", fit::ok(), IFF_TAP},
+        TunTapTestCase{"test_u:test_r:test_tun_no_relabelto_t:s0", fit::error(EACCES), IFF_TUN},
+        TunTapTestCase{"test_u:test_r:test_tun_no_relabelto_t:s0", fit::error(EACCES), IFF_TAP},
+        TunTapTestCase{"test_u:test_r:test_tun_no_relabelfrom_t:s0", fit::error(EACCES), IFF_TUN},
+        TunTapTestCase{"test_u:test_r:test_tun_no_relabelfrom_t:s0", fit::error(EACCES), IFF_TAP}));
 
 TEST_P(TunTapRelabelTest, Relabel) {
   const TunTapTestCase& test_case = GetParam();
   auto enforce = ScopedEnforcement::SetEnforcing();
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:tun_test_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_tun_t:s0", [&]() {
     fbl::unique_fd fd(open(kTunPath, O_RDWR));
     ASSERT_TRUE(fd) << strerror(errno);
 

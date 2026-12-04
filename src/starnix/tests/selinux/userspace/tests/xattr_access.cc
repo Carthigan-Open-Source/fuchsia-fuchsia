@@ -63,27 +63,29 @@ TEST(XattrTest, SetTrustedAndSecurityXattrRequiresCapSysAdminAndSetAttr) {
   auto file = ScopedTempFDWithLabel(kTestFileLabel);
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_capsysadmin_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_capsysadmin_t:s0", [&]() {
     ASSERT_TRUE(test_helper::HasSysAdmin());
     EXPECT_THAT(SetXattr(file.name(), kTestSecurityAttrName, kTestAttrValue), SyscallSucceeds());
     EXPECT_THAT(SetXattr(file.name(), kTestTrustedAttrName, kTestAttrValue), SyscallSucceeds());
   }));
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_capsysadmin_nosetgetattr_t:s0", [&]() {
-    ASSERT_TRUE(test_helper::HasSysAdmin());
-    EXPECT_THAT(SetXattr(file.name(), kTestSecurityAttrName, kTestAttrValue),
-                SyscallFailsWithErrno(EACCES));
-    EXPECT_THAT(SetXattr(file.name(), kTestTrustedAttrName, kTestAttrValue),
-                SyscallFailsWithErrno(EACCES));
-  }));
+  EXPECT_TRUE(
+      RunSubprocessAs("test_u:test_r:test_xattr_access_capsysadmin_nosetgetattr_t:s0", [&]() {
+        ASSERT_TRUE(test_helper::HasSysAdmin());
+        EXPECT_THAT(SetXattr(file.name(), kTestSecurityAttrName, kTestAttrValue),
+                    SyscallFailsWithErrno(EACCES));
+        EXPECT_THAT(SetXattr(file.name(), kTestTrustedAttrName, kTestAttrValue),
+                    SyscallFailsWithErrno(EACCES));
+      }));
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_nocapsysadmin_setgetattr_t:s0", [&]() {
-    ASSERT_TRUE(test_helper::HasSysAdmin());
-    EXPECT_THAT(SetXattr(file.name(), kTestSecurityAttrName, kTestAttrValue),
-                SyscallFailsWithErrno(EPERM));
-    EXPECT_THAT(SetXattr(file.name(), kTestTrustedAttrName, kTestAttrValue),
-                SyscallFailsWithErrno(EPERM));
-  }));
+  EXPECT_TRUE(
+      RunSubprocessAs("test_u:test_r:test_xattr_access_nocapsysadmin_setgetattr_t:s0", [&]() {
+        ASSERT_TRUE(test_helper::HasSysAdmin());
+        EXPECT_THAT(SetXattr(file.name(), kTestSecurityAttrName, kTestAttrValue),
+                    SyscallFailsWithErrno(EPERM));
+        EXPECT_THAT(SetXattr(file.name(), kTestTrustedAttrName, kTestAttrValue),
+                    SyscallFailsWithErrno(EPERM));
+      }));
 }
 
 TEST(XattrTest, GetTrustedXattrRequiresCapSysAdminAndGetAttr) {
@@ -92,7 +94,7 @@ TEST(XattrTest, GetTrustedXattrRequiresCapSysAdminAndGetAttr) {
   ASSERT_THAT(SetXattr(file.name(), kTestTrustedAttrName, kTestAttrValue), SyscallSucceeds());
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_capsysadmin_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_capsysadmin_t:s0", [&]() {
     ASSERT_TRUE(test_helper::HasSysAdmin());
     char buffer[100]{};
     EXPECT_THAT(getxattr(file.name().c_str(), kTestTrustedAttrName, buffer, sizeof(buffer)),
@@ -100,19 +102,21 @@ TEST(XattrTest, GetTrustedXattrRequiresCapSysAdminAndGetAttr) {
     EXPECT_EQ(std::string_view(kTestAttrValue), buffer);
   }));
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_capsysadmin_nosetgetattr_t:s0", [&]() {
-    ASSERT_TRUE(test_helper::HasSysAdmin());
-    char buffer[100]{};
-    EXPECT_THAT(getxattr(file.name().c_str(), kTestTrustedAttrName, buffer, sizeof(buffer)),
-                SyscallFailsWithErrno(EACCES));
-  }));
+  EXPECT_TRUE(
+      RunSubprocessAs("test_u:test_r:test_xattr_access_capsysadmin_nosetgetattr_t:s0", [&]() {
+        ASSERT_TRUE(test_helper::HasSysAdmin());
+        char buffer[100]{};
+        EXPECT_THAT(getxattr(file.name().c_str(), kTestTrustedAttrName, buffer, sizeof(buffer)),
+                    SyscallFailsWithErrno(EACCES));
+      }));
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_nocapsysadmin_setgetattr_t:s0", [&]() {
-    ASSERT_TRUE(test_helper::HasSysAdmin());
-    char buffer[100]{};
-    EXPECT_THAT(getxattr(file.name().c_str(), kTestTrustedAttrName, buffer, sizeof(buffer)),
-                SyscallFailsWithErrno(ENODATA));
-  }));
+  EXPECT_TRUE(
+      RunSubprocessAs("test_u:test_r:test_xattr_access_nocapsysadmin_setgetattr_t:s0", [&]() {
+        ASSERT_TRUE(test_helper::HasSysAdmin());
+        char buffer[100]{};
+        EXPECT_THAT(getxattr(file.name().c_str(), kTestTrustedAttrName, buffer, sizeof(buffer)),
+                    SyscallFailsWithErrno(ENODATA));
+      }));
 }
 
 TEST(XattrTest, GetSecurityXattrRequiresOnlyGetAttr) {
@@ -121,7 +125,7 @@ TEST(XattrTest, GetSecurityXattrRequiresOnlyGetAttr) {
   ASSERT_THAT(SetXattr(file.name(), kTestSecurityAttrName, kTestAttrValue), SyscallSucceeds());
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_capsysadmin_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_capsysadmin_t:s0", [&]() {
     ASSERT_TRUE(test_helper::HasSysAdmin());
     char buffer[100]{};
     EXPECT_THAT(getxattr(file.name().c_str(), kTestSecurityAttrName, buffer, sizeof(buffer)),
@@ -129,34 +133,36 @@ TEST(XattrTest, GetSecurityXattrRequiresOnlyGetAttr) {
     EXPECT_EQ(std::string_view(kTestAttrValue), buffer);
   }));
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_capsysadmin_nosetgetattr_t:s0", [&]() {
-    ASSERT_TRUE(test_helper::HasSysAdmin());
-    char buffer[100]{};
-    EXPECT_THAT(getxattr(file.name().c_str(), kTestSecurityAttrName, buffer, sizeof(buffer)),
-                SyscallFailsWithErrno(EACCES));
-  }));
+  EXPECT_TRUE(
+      RunSubprocessAs("test_u:test_r:test_xattr_access_capsysadmin_nosetgetattr_t:s0", [&]() {
+        ASSERT_TRUE(test_helper::HasSysAdmin());
+        char buffer[100]{};
+        EXPECT_THAT(getxattr(file.name().c_str(), kTestSecurityAttrName, buffer, sizeof(buffer)),
+                    SyscallFailsWithErrno(EACCES));
+      }));
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_nocapsysadmin_setgetattr_t:s0", [&]() {
-    ASSERT_TRUE(test_helper::HasSysAdmin());
-    char buffer[100]{};
-    EXPECT_THAT(getxattr(file.name().c_str(), kTestSecurityAttrName, buffer, sizeof(buffer)),
-                SyscallSucceedsWithValue(sizeof(kTestAttrValue)));
-    EXPECT_EQ(std::string_view(kTestAttrValue), buffer);
-  }));
+  EXPECT_TRUE(
+      RunSubprocessAs("test_u:test_r:test_xattr_access_nocapsysadmin_setgetattr_t:s0", [&]() {
+        ASSERT_TRUE(test_helper::HasSysAdmin());
+        char buffer[100]{};
+        EXPECT_THAT(getxattr(file.name().c_str(), kTestSecurityAttrName, buffer, sizeof(buffer)),
+                    SyscallSucceedsWithValue(sizeof(kTestAttrValue)));
+        EXPECT_EQ(std::string_view(kTestAttrValue), buffer);
+      }));
 }
 
 TEST(XattrTest, SetUserRequiresFileWriteAndSetAttr) {
   auto file = ScopedTempFDWithLabel(kTestFileLabel);
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_user_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_user_t:s0", [&]() {
     EXPECT_THAT(SetXattr(file.name(), kTestUserAttrName, kTestAttrValue), SyscallSucceeds());
   }));
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_user_nowrite_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_user_nowrite_t:s0", [&]() {
     EXPECT_THAT(SetXattr(file.name(), kTestUserAttrName, kTestAttrValue),
                 SyscallFailsWithErrno(EACCES));
   }));
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_user_nosetattr_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_user_nosetattr_t:s0", [&]() {
     EXPECT_THAT(SetXattr(file.name(), kTestUserAttrName, kTestAttrValue),
                 SyscallFailsWithErrno(EACCES));
   }));
@@ -169,20 +175,20 @@ TEST(XattrTest, GetUserRequiresFileReadAndGetAttr) {
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_user_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_user_t:s0", [&]() {
     char buffer[100]{};
     EXPECT_THAT(getxattr(file.name().c_str(), kTestUserAttrName, buffer, sizeof(buffer)),
                 SyscallSucceedsWithValue(sizeof(kTestAttrValue)));
     EXPECT_EQ(std::string_view(kTestAttrValue), buffer);
   }));
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_user_noread_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_user_noread_t:s0", [&]() {
     char buffer[100]{};
     EXPECT_THAT(getxattr(file.name().c_str(), kTestUserAttrName, buffer, sizeof(buffer)),
                 SyscallFailsWithErrno(EACCES));
   }));
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_user_nogetattr_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_user_nogetattr_t:s0", [&]() {
     char buffer[100]{};
     EXPECT_THAT(getxattr(file.name().c_str(), kTestUserAttrName, buffer, sizeof(buffer)),
                 SyscallFailsWithErrno(EACCES));
@@ -199,7 +205,7 @@ TEST(XattrTest, ListOmitsInaccessiblePrefixes) {
   auto enforcing = ScopedEnforcement::SetEnforcing();
 
   // `listxattr()` includes the "user.*" xattrs even though "read" permission is lacking.
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_capsysadmin_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_capsysadmin_t:s0", [&]() {
     char buffer[1024]{};
     EXPECT_THAT(listxattr(file.name().c_str(), buffer, sizeof(buffer)), SyscallSucceeds());
     auto attrs = ParseListXattrs(buffer, sizeof(buffer));
@@ -209,7 +215,7 @@ TEST(XattrTest, ListOmitsInaccessiblePrefixes) {
   }));
 
   // `listxattr()` omits the "trusted.*" xattr because CAP_SYS_ADMIN permission is lacking.
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_user_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_user_t:s0", [&]() {
     char buffer[1024]{};
     EXPECT_THAT(listxattr(file.name().c_str(), buffer, sizeof(buffer)), SyscallSucceeds());
     auto attrs = ParseListXattrs(buffer, sizeof(buffer));
@@ -219,7 +225,7 @@ TEST(XattrTest, ListOmitsInaccessiblePrefixes) {
   }));
 
   // `listxattr()` includes the "user.*" namespace even if the user is not the owner.
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_user_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_user_t:s0", [&]() {
     SAFE_SYSCALL(setuid(1));
     ASSERT_FALSE(test_helper::HasSysAdmin());
     ASSERT_FALSE(test_helper::HasCapability(CAP_FOWNER));
@@ -232,7 +238,7 @@ TEST(XattrTest, ListOmitsInaccessiblePrefixes) {
 
   // `listxattr()` omits the "trusted.*" xattr because CAP_SYS_ADMIN permission is lacking,
   // but includes the "user.*" attributes even though the "read" permission is lacking.
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_user_noread_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_user_noread_t:s0", [&]() {
     char buffer[1024]{};
     EXPECT_THAT(listxattr(file.name().c_str(), buffer, sizeof(buffer)), SyscallSucceeds());
     auto attrs = ParseListXattrs(buffer, sizeof(buffer));
@@ -242,7 +248,7 @@ TEST(XattrTest, ListOmitsInaccessiblePrefixes) {
   }));
 
   // `listxattr()` requires the "getattr" permission to the file.
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_user_nogetattr_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_user_nogetattr_t:s0", [&]() {
     char buffer[1024]{};
     EXPECT_THAT(listxattr(file.name().c_str(), buffer, sizeof(buffer)),
                 SyscallFailsWithErrno(EACCES));
@@ -260,7 +266,7 @@ TEST(XattrTest, RemoveRequiresSameChecksAsSet) {
 
   // trusted.* and security.* attributes can be removed with CAP_SYS_ADMIN, but user.* cannot
   // without "write" & "setattr".
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_capsysadmin_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_capsysadmin_t:s0", [&]() {
     EXPECT_THAT(removexattr(file.name().c_str(), kTestUserAttrName), SyscallFailsWithErrno(EACCES));
     EXPECT_THAT(removexattr(file.name().c_str(), kTestSecurityAttrName), SyscallSucceeds());
     EXPECT_THAT(removexattr(file.name().c_str(), kTestTrustedAttrName), SyscallSucceeds());
@@ -272,7 +278,7 @@ TEST(XattrTest, RemoveRequiresSameChecksAsSet) {
 
   // trusted.* and security.* cannot be removed without CAP_SYS_ADMIN, but user.* can
   // be removed, by domain with "write" and "setattr".
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_user_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_user_t:s0", [&]() {
     EXPECT_THAT(removexattr(file.name().c_str(), kTestUserAttrName), SyscallSucceeds());
     EXPECT_THAT(removexattr(file.name().c_str(), kTestSecurityAttrName),
                 SyscallFailsWithErrno(EPERM));
@@ -286,7 +292,7 @@ TEST(XattrTest, RemoveRequiresSameChecksAsSet) {
 
   // trusted.* and security.* cannot be removed without CAP_SYS_ADMIN.
   // user.* cannot be removed without "write".
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_user_nowrite_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_user_nowrite_t:s0", [&]() {
     EXPECT_THAT(removexattr(file.name().c_str(), kTestUserAttrName), SyscallFailsWithErrno(EACCES));
     EXPECT_THAT(removexattr(file.name().c_str(), kTestSecurityAttrName),
                 SyscallFailsWithErrno(EPERM));
@@ -300,7 +306,7 @@ TEST(XattrTest, RemoveRequiresSameChecksAsSet) {
 
   // trusted.* and security.* cannot be removed without CAP_SYS_ADMIN.
   // user.* cannot be removed without "setattr".
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_user_nosetattr_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_user_nosetattr_t:s0", [&]() {
     EXPECT_THAT(removexattr(file.name().c_str(), kTestUserAttrName), SyscallFailsWithErrno(EACCES));
     EXPECT_THAT(removexattr(file.name().c_str(), kTestSecurityAttrName),
                 SyscallFailsWithErrno(EPERM));
@@ -314,7 +320,7 @@ TEST(XattrTest, SetSelinuxWithRelabelFromAndTo) {
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_relabel_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_relabel_t:s0", [&]() {
     EXPECT_THAT(SetXattr(file.name(), kSelinuxAttrName, kTestFileNewLabel), SyscallSucceeds());
   }));
 }
@@ -324,7 +330,7 @@ TEST(XattrTest, CannotSetSelinuxToSameWithoutRelabelFrom) {
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_relabel_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_relabel_t:s0", [&]() {
     EXPECT_THAT(SetXattr(file.name(), kSelinuxAttrName, kTestFileNewLabel), SyscallSucceeds());
     EXPECT_THAT(SetXattr(file.name(), kSelinuxAttrName, kTestFileNewLabel),
                 SyscallFailsWithErrno(EACCES));
@@ -336,7 +342,7 @@ TEST(XattrTest, SetSelinuxNonOwnerFailsWithoutCapFOwner) {
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_relabel_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_relabel_t:s0", [&]() {
     SAFE_SYSCALL(setuid(1));
 
     EXPECT_THAT(SetXattr(file.name(), kSelinuxAttrName, kTestFileNewLabel),
@@ -349,7 +355,7 @@ TEST(XattrTest, GetSelinuxRequiresNoPerms) {
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_getlabel_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_getlabel_t:s0", [&]() {
     char buffer[256]{};
     EXPECT_THAT(getxattr(file.name().c_str(), kSelinuxAttrName, buffer, sizeof(buffer)),
                 SyscallSucceedsWithValue(sizeof(kTestFileLabel)));
@@ -362,15 +368,15 @@ TEST(XattrTest, SetSelinuxMissingPermissions) {
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_relabel_norelabelto_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_relabel_norelabelto_t:s0", [&]() {
     EXPECT_THAT(SetXattr(file.name(), kSelinuxAttrName, kTestFileNewLabel),
                 SyscallFailsWithErrno(EACCES));
   }));
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_relabel_norelabelfrom_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_relabel_norelabelfrom_t:s0", [&]() {
     EXPECT_THAT(SetXattr(file.name(), kSelinuxAttrName, kTestFileNewLabel),
                 SyscallFailsWithErrno(EACCES));
   }));
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_relabel_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_relabel_t:s0", [&]() {
     EXPECT_THAT(SetXattr(file.name(), kSelinuxAttrName, kTestFileNoAssociateLabel),
                 SyscallFailsWithErrno(EACCES));
   }));
@@ -383,7 +389,7 @@ TEST(XattrTest, SetSelinuxInvalidContextChecksRelabelFromFirst) {
   auto enforcing = ScopedEnforcement::SetEnforcing();
   constexpr char kInvalidLabel[] = "test_u:object_r:invalid_context_t:s0";
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_relabel_norelabelfrom_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_relabel_norelabelfrom_t:s0", [&]() {
     EXPECT_THAT(SetXattr(file.name(), kSelinuxAttrName, kInvalidLabel),
                 SyscallFailsWithErrno(EACCES));
   }));
@@ -394,7 +400,7 @@ TEST(XattrTest, RemoveSelinuxNotPermitted) {
 
   auto enforcing = ScopedEnforcement::SetEnforcing();
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_relabel_t:s0", [&]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_xattr_access_relabel_t:s0", [&]() {
     EXPECT_THAT(removexattr(file.name().c_str(), kSelinuxAttrName), SyscallFailsWithErrno(EACCES));
   }));
 }
@@ -412,7 +418,7 @@ vfs_cap_data MakeV2FileCaps(uint64_t permitted, bool effective) {
 }
 
 std::string MakeXattrTestContext(std::string_view domain) {
-  return MakeTestSecurityContext(std::string("test_xattr_") + std::string(domain) + "_t");
+  return MakeTestSecurityContext(std::string("test_xattr_access_") + std::string(domain) + "_t");
 }
 
 struct CapabilityXattrCase {

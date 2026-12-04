@@ -2780,14 +2780,14 @@
             "name": "TunTapTests/TunTapAttachTest.AttachQueue/2",
             "audit_expectations": [
                 "avc:  denied  { associate } for name=\"net\" scontext=system_u:object_r:devfs_t:s0 tcontext=system_u:object_r:devfs_t:s0 tclass=filesystem permissive=1",
-                "avc:  denied  { attach_queue } for scontext=test_u:test_r:tun_test_no_attach_t:s0 tcontext=test_u:test_r:tun_test_no_attach_t:s0 tclass=tun_socket permissive=0"
+                "avc:  denied  { attach_queue } for scontext=test_u:test_r:test_tun_no_attach_t:s0 tcontext=test_u:test_r:test_tun_no_attach_t:s0 tclass=tun_socket permissive=0"
             ]
         },
         {
             "name": "TunTapTests/TunTapAttachTest.AttachQueue/3",
             "audit_expectations": [
                 "avc:  denied  { associate } for name=\"net\" scontext=system_u:object_r:devfs_t:s0 tcontext=system_u:object_r:devfs_t:s0 tclass=filesystem permissive=1",
-                "avc:  denied  { attach_queue } for scontext=test_u:test_r:tun_test_no_attach_t:s0 tcontext=test_u:test_r:tun_test_no_attach_t:s0 tclass=tun_socket permissive=0"
+                "avc:  denied  { attach_queue } for scontext=test_u:test_r:test_tun_no_attach_t:s0 tcontext=test_u:test_r:test_tun_no_attach_t:s0 tclass=tun_socket permissive=0"
             ]
         },
         {
@@ -2806,14 +2806,14 @@
             "name": "TunTapTests/TunTapCreateTest.CheckCreateAccess/2",
             "audit_expectations": [
                 "avc:  denied  { associate } for name=\"net\" scontext=system_u:object_r:devfs_t:s0 tcontext=system_u:object_r:devfs_t:s0 tclass=filesystem permissive=1",
-                "avc:  denied  { create } for scontext=test_u:test_r:tun_test_no_create_t:s0 tcontext=test_u:test_r:tun_test_no_create_t:s0 tclass=tun_socket permissive=0"
+                "avc:  denied  { create } for scontext=test_u:test_r:test_tun_no_create_t:s0 tcontext=test_u:test_r:test_tun_no_create_t:s0 tclass=tun_socket permissive=0"
             ]
         },
         {
             "name": "TunTapTests/TunTapCreateTest.CheckCreateAccess/3",
             "audit_expectations": [
                 "avc:  denied  { associate } for name=\"net\" scontext=system_u:object_r:devfs_t:s0 tcontext=system_u:object_r:devfs_t:s0 tclass=filesystem permissive=1",
-                "avc:  denied  { create } for scontext=test_u:test_r:tun_test_no_create_t:s0 tcontext=test_u:test_r:tun_test_no_create_t:s0 tclass=tun_socket permissive=0"
+                "avc:  denied  { create } for scontext=test_u:test_r:test_tun_no_create_t:s0 tcontext=test_u:test_r:test_tun_no_create_t:s0 tclass=tun_socket permissive=0"
             ]
         },
         {
@@ -2832,56 +2832,56 @@
             "name": "TunTapTests/TunTapRelabelTest.Relabel/2",
             "audit_expectations": [
                 "avc:  denied  { associate } for name=\"net\" scontext=system_u:object_r:devfs_t:s0 tcontext=system_u:object_r:devfs_t:s0 tclass=filesystem permissive=1",
-                "avc:  denied  { relabelto } for scontext=test_u:test_r:tun_test_no_relabelto_t:s0 tcontext=test_u:test_r:tun_test_no_relabelto_t:s0 tclass=tun_socket permissive=0"
+                "avc:  denied  { relabelto } for scontext=test_u:test_r:test_tun_no_relabelto_t:s0 tcontext=test_u:test_r:test_tun_no_relabelto_t:s0 tclass=tun_socket permissive=0"
             ]
         },
         {
             "name": "TunTapTests/TunTapRelabelTest.Relabel/3",
             "audit_expectations": [
                 "avc:  denied  { associate } for name=\"net\" scontext=system_u:object_r:devfs_t:s0 tcontext=system_u:object_r:devfs_t:s0 tclass=filesystem permissive=1",
-                "avc:  denied  { relabelto } for scontext=test_u:test_r:tun_test_no_relabelto_t:s0 tcontext=test_u:test_r:tun_test_no_relabelto_t:s0 tclass=tun_socket permissive=0"
+                "avc:  denied  { relabelto } for scontext=test_u:test_r:test_tun_no_relabelto_t:s0 tcontext=test_u:test_r:test_tun_no_relabelto_t:s0 tclass=tun_socket permissive=0"
             ]
         },
         {
             "name": "TunTapTests/TunTapRelabelTest.Relabel/4",
             "audit_expectations": [
                 "avc:  denied  { associate } for name=\"net\" scontext=system_u:object_r:devfs_t:s0 tcontext=system_u:object_r:devfs_t:s0 tclass=filesystem permissive=1",
-                "avc:  denied  { relabelfrom } for scontext=test_u:test_r:tun_test_no_relabelfrom_t:s0 tcontext=test_u:test_r:tun_test_t:s0 tclass=tun_socket permissive=0"
+                "avc:  denied  { relabelfrom } for scontext=test_u:test_r:test_tun_no_relabelfrom_t:s0 tcontext=test_u:test_r:test_tun_t:s0 tclass=tun_socket permissive=0"
             ]
         },
         {
             "name": "TunTapTests/TunTapRelabelTest.Relabel/5",
             "audit_expectations": [
                 "avc:  denied  { associate } for name=\"net\" scontext=system_u:object_r:devfs_t:s0 tcontext=system_u:object_r:devfs_t:s0 tclass=filesystem permissive=1",
-                "avc:  denied  { relabelfrom } for scontext=test_u:test_r:tun_test_no_relabelfrom_t:s0 tcontext=test_u:test_r:tun_test_t:s0 tclass=tun_socket permissive=0"
+                "avc:  denied  { relabelfrom } for scontext=test_u:test_r:test_tun_no_relabelfrom_t:s0 tcontext=test_u:test_r:test_tun_t:s0 tclass=tun_socket permissive=0"
             ]
         },
         {
             "name": "TunTapTests/TunTapSockcreateTest.SockcreateIgnored/0",
             "audit_expectations": [
                 "avc:  denied  { associate } for name=\"net\" scontext=system_u:object_r:devfs_t:s0 tcontext=system_u:object_r:devfs_t:s0 tclass=filesystem permissive=1",
-                "avc:  denied  { create } for scontext=test_u:test_r:tun_test_sockcreate_t:s0 tcontext=test_u:test_r:tun_test_sockcreate_t:s0 tclass=tun_socket permissive=0"
+                "avc:  denied  { create } for scontext=test_u:test_r:test_tun_sockcreate_t:s0 tcontext=test_u:test_r:test_tun_sockcreate_t:s0 tclass=tun_socket permissive=0"
             ]
         },
         {
             "name": "TunTapTests/TunTapSockcreateTest.SockcreateIgnored/1",
             "audit_expectations": [
                 "avc:  denied  { associate } for name=\"net\" scontext=system_u:object_r:devfs_t:s0 tcontext=system_u:object_r:devfs_t:s0 tclass=filesystem permissive=1",
-                "avc:  denied  { create } for scontext=test_u:test_r:tun_test_sockcreate_t:s0 tcontext=test_u:test_r:tun_test_sockcreate_t:s0 tclass=tun_socket permissive=0"
+                "avc:  denied  { create } for scontext=test_u:test_r:test_tun_sockcreate_t:s0 tcontext=test_u:test_r:test_tun_sockcreate_t:s0 tclass=tun_socket permissive=0"
             ]
         },
         {
             "name": "TunTapTests/TunTapTransitionTest.TypeTransitionIgnored/0",
             "audit_expectations": [
                 "avc:  denied  { associate } for name=\"net\" scontext=system_u:object_r:devfs_t:s0 tcontext=system_u:object_r:devfs_t:s0 tclass=filesystem permissive=1",
-                "avc:  denied  { create } for scontext=test_u:test_r:tun_test_trans_t:s0 tcontext=test_u:test_r:tun_test_trans_t:s0 tclass=tun_socket permissive=0"
+                "avc:  denied  { create } for scontext=test_u:test_r:test_tun_trans_t:s0 tcontext=test_u:test_r:test_tun_trans_t:s0 tclass=tun_socket permissive=0"
             ]
         },
         {
             "name": "TunTapTests/TunTapTransitionTest.TypeTransitionIgnored/1",
             "audit_expectations": [
                 "avc:  denied  { associate } for name=\"net\" scontext=system_u:object_r:devfs_t:s0 tcontext=system_u:object_r:devfs_t:s0 tclass=filesystem permissive=1",
-                "avc:  denied  { create } for scontext=test_u:test_r:tun_test_trans_t:s0 tcontext=test_u:test_r:tun_test_trans_t:s0 tclass=tun_socket permissive=0"
+                "avc:  denied  { create } for scontext=test_u:test_r:test_tun_trans_t:s0 tcontext=test_u:test_r:test_tun_trans_t:s0 tclass=tun_socket permissive=0"
             ]
         },
         {
@@ -2893,110 +2893,110 @@
         {
             "name": "XattrTest.CannotSetSelinuxToSameWithoutRelabelFrom",
             "audit_expectations": [
-                "avc:  denied  { relabelfrom } for name=\"proc_test_file_Iy1xYt\" dev=\"tmpfs\" ino=10 scontext=test_u:test_r:test_xattr_relabel_t:s0 tcontext=test_u:object_r:test_xattr_access_relabeled_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { relabelfrom } for name=\"proc_test_file_Iy1xYt\" dev=\"tmpfs\" ino=10 scontext=test_u:test_r:test_xattr_access_relabel_t:s0 tcontext=test_u:object_r:test_xattr_access_relabeled_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "XattrTest.GetSecurityXattrRequiresOnlyGetAttr",
             "audit_expectations": [
-                "avc:  denied  { getattr } for name=\"proc_test_file_qDCCrx\" dev=\"tmpfs\" ino=4 scontext=test_u:test_r:test_xattr_capsysadmin_nosetgetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { getattr } for name=\"proc_test_file_qDCCrx\" dev=\"tmpfs\" ino=4 scontext=test_u:test_r:test_xattr_access_capsysadmin_nosetgetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "XattrTest.GetTrustedXattrRequiresCapSysAdminAndGetAttr",
             "audit_expectations": [
-                "avc:  denied  { getattr } for name=\"proc_test_file_IEm0Iv\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:test_xattr_capsysadmin_nosetgetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
-                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_nocapsysadmin_setgetattr_t:s0 tcontext=test_u:test_r:test_xattr_nocapsysadmin_setgetattr_t:s0 tclass=capability permissive=0"
+                "avc:  denied  { getattr } for name=\"proc_test_file_IEm0Iv\" dev=\"tmpfs\" ino=3 scontext=test_u:test_r:test_xattr_access_capsysadmin_nosetgetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_access_nocapsysadmin_setgetattr_t:s0 tcontext=test_u:test_r:test_xattr_access_nocapsysadmin_setgetattr_t:s0 tclass=capability permissive=0"
             ]
         },
         {
             "name": "XattrTest.GetUserRequiresFileReadAndGetAttr",
             "audit_expectations": [
-                "avc:  denied  { read } for name=\"proc_test_file_Ise4cu\" dev=\"tmpfs\" ino=6 scontext=test_u:test_r:test_xattr_user_noread_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
-                "avc:  denied  { getattr } for name=\"proc_test_file_Ise4cu\" dev=\"tmpfs\" ino=6 scontext=test_u:test_r:test_xattr_user_nogetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { read } for name=\"proc_test_file_Ise4cu\" dev=\"tmpfs\" ino=6 scontext=test_u:test_r:test_xattr_access_user_noread_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { getattr } for name=\"proc_test_file_Ise4cu\" dev=\"tmpfs\" ino=6 scontext=test_u:test_r:test_xattr_access_user_nogetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "XattrTest.ListOmitsInaccessiblePrefixes",
             "audit_expectations": [
-                "avc:  denied  { getattr } for name=\"proc_test_file_M4v04t\" dev=\"tmpfs\" ino=7 scontext=test_u:test_r:test_xattr_user_nogetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { getattr } for name=\"proc_test_file_M4v04t\" dev=\"tmpfs\" ino=7 scontext=test_u:test_r:test_xattr_access_user_nogetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "XattrTest.RemoveRequiresSameChecksAsSet",
             "audit_expectations": [
-                "avc:  denied  { write } for name=\"proc_test_file_VMPXrx\" dev=\"tmpfs\" ino=8 scontext=test_u:test_r:test_xattr_capsysadmin_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
-                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_user_t:s0 tcontext=test_u:test_r:test_xattr_user_t:s0 tclass=capability permissive=0",
-                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_user_t:s0 tcontext=test_u:test_r:test_xattr_user_t:s0 tclass=capability permissive=0",
-                "avc:  denied  { write } for name=\"proc_test_file_VMPXrx\" dev=\"tmpfs\" ino=8 scontext=test_u:test_r:test_xattr_user_nowrite_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
-                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_user_nowrite_t:s0 tcontext=test_u:test_r:test_xattr_user_nowrite_t:s0 tclass=capability permissive=0",
-                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_user_nowrite_t:s0 tcontext=test_u:test_r:test_xattr_user_nowrite_t:s0 tclass=capability permissive=0",
-                "avc:  denied  { setattr } for name=\"proc_test_file_VMPXrx\" dev=\"tmpfs\" ino=8 scontext=test_u:test_r:test_xattr_user_nosetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
-                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_user_nosetattr_t:s0 tcontext=test_u:test_r:test_xattr_user_nosetattr_t:s0 tclass=capability permissive=0",
-                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_user_nosetattr_t:s0 tcontext=test_u:test_r:test_xattr_user_nosetattr_t:s0 tclass=capability permissive=0"
+                "avc:  denied  { write } for name=\"proc_test_file_VMPXrx\" dev=\"tmpfs\" ino=8 scontext=test_u:test_r:test_xattr_access_capsysadmin_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_access_user_t:s0 tcontext=test_u:test_r:test_xattr_access_user_t:s0 tclass=capability permissive=0",
+                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_access_user_t:s0 tcontext=test_u:test_r:test_xattr_access_user_t:s0 tclass=capability permissive=0",
+                "avc:  denied  { write } for name=\"proc_test_file_VMPXrx\" dev=\"tmpfs\" ino=8 scontext=test_u:test_r:test_xattr_access_user_nowrite_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_access_user_nowrite_t:s0 tcontext=test_u:test_r:test_xattr_access_user_nowrite_t:s0 tclass=capability permissive=0",
+                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_access_user_nowrite_t:s0 tcontext=test_u:test_r:test_xattr_access_user_nowrite_t:s0 tclass=capability permissive=0",
+                "avc:  denied  { setattr } for name=\"proc_test_file_VMPXrx\" dev=\"tmpfs\" ino=8 scontext=test_u:test_r:test_xattr_access_user_nosetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_access_user_nosetattr_t:s0 tcontext=test_u:test_r:test_xattr_access_user_nosetattr_t:s0 tclass=capability permissive=0",
+                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_access_user_nosetattr_t:s0 tcontext=test_u:test_r:test_xattr_access_user_nosetattr_t:s0 tclass=capability permissive=0"
             ]
         },
         {
             "name": "XattrTest.SetSelinuxInvalidContextChecksRelabelFromFirst",
             "audit_expectations": [
-                "avc:  denied  { relabelfrom } for name=\"proc_test_file_2QZDDG\" dev=\"tmpfs\" ino=14 scontext=test_u:test_r:test_xattr_relabel_norelabelfrom_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { relabelfrom } for name=\"proc_test_file_2QZDDG\" dev=\"tmpfs\" ino=14 scontext=test_u:test_r:test_xattr_access_relabel_norelabelfrom_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "XattrTest.SetSelinuxMissingPermissions",
             "audit_expectations": [
-                "avc:  denied  { relabelto } for name=\"proc_test_file_eU53Iw\" dev=\"tmpfs\" ino=13 scontext=test_u:test_r:test_xattr_relabel_norelabelto_t:s0 tcontext=test_u:object_r:test_xattr_access_relabeled_file_t:s0 tclass=file permissive=0",
-                "avc:  denied  { relabelfrom } for name=\"proc_test_file_eU53Iw\" dev=\"tmpfs\" ino=13 scontext=test_u:test_r:test_xattr_relabel_norelabelfrom_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { relabelto } for name=\"proc_test_file_eU53Iw\" dev=\"tmpfs\" ino=13 scontext=test_u:test_r:test_xattr_access_relabel_norelabelto_t:s0 tcontext=test_u:object_r:test_xattr_access_relabeled_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { relabelfrom } for name=\"proc_test_file_eU53Iw\" dev=\"tmpfs\" ino=13 scontext=test_u:test_r:test_xattr_access_relabel_norelabelfrom_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
                 "avc:  denied  { associate } for name=\"proc_test_file_eU53Iw\" dev=\"tmpfs\" ino=13 scontext=test_u:object_r:test_xattr_access_noassociate_file_t:s0 tcontext=system_u:object_r:tmpfs_t:s0 tclass=filesystem permissive=0"
             ]
         },
         {
             "name": "XattrTest.SetTrustedAndSecurityXattrRequiresCapSysAdminAndSetAttr",
             "audit_expectations": [
-                "avc:  denied  { setattr } for name=\"proc_test_file_Q5ZsCu\" dev=\"tmpfs\" ino=2 scontext=test_u:test_r:test_xattr_capsysadmin_nosetgetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
-                "avc:  denied  { setattr } for name=\"proc_test_file_Q5ZsCu\" dev=\"tmpfs\" ino=2 scontext=test_u:test_r:test_xattr_capsysadmin_nosetgetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
-                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_nocapsysadmin_setgetattr_t:s0 tcontext=test_u:test_r:test_xattr_nocapsysadmin_setgetattr_t:s0 tclass=capability permissive=0",
-                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_nocapsysadmin_setgetattr_t:s0 tcontext=test_u:test_r:test_xattr_nocapsysadmin_setgetattr_t:s0 tclass=capability permissive=0"
+                "avc:  denied  { setattr } for name=\"proc_test_file_Q5ZsCu\" dev=\"tmpfs\" ino=2 scontext=test_u:test_r:test_xattr_access_capsysadmin_nosetgetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"proc_test_file_Q5ZsCu\" dev=\"tmpfs\" ino=2 scontext=test_u:test_r:test_xattr_access_capsysadmin_nosetgetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_access_nocapsysadmin_setgetattr_t:s0 tcontext=test_u:test_r:test_xattr_access_nocapsysadmin_setgetattr_t:s0 tclass=capability permissive=0",
+                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_access_nocapsysadmin_setgetattr_t:s0 tcontext=test_u:test_r:test_xattr_access_nocapsysadmin_setgetattr_t:s0 tclass=capability permissive=0"
             ]
         },
         {
             "name": "XattrTest.SetTrustedAndSystemXattrRequiresCapSysAdminAndSetAttr",
             "audit_expectations": [
-                "avc:  denied  { setattr } for name=\"proc_test_file_y2rBL4\" dev=\"tmpfs\" ino=2 scontext=test_u:test_r:test_xattr_capsysadmin_nosetgetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
-                "avc:  denied  { setattr } for name=\"proc_test_file_y2rBL4\" dev=\"tmpfs\" ino=2 scontext=test_u:test_r:test_xattr_capsysadmin_nosetgetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
-                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_nocapsysadmin_setgetattr_t:s0 tcontext=test_u:test_r:test_xattr_nocapsysadmin_setgetattr_t:s0 tclass=capability permissive=0",
-                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_nocapsysadmin_setgetattr_t:s0 tcontext=test_u:test_r:test_xattr_nocapsysadmin_setgetattr_t:s0 tclass=capability permissive=0"
+                "avc:  denied  { setattr } for name=\"proc_test_file_y2rBL4\" dev=\"tmpfs\" ino=2 scontext=test_u:test_r:test_xattr_access_capsysadmin_nosetgetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"proc_test_file_y2rBL4\" dev=\"tmpfs\" ino=2 scontext=test_u:test_r:test_xattr_access_capsysadmin_nosetgetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_access_nocapsysadmin_setgetattr_t:s0 tcontext=test_u:test_r:test_xattr_access_nocapsysadmin_setgetattr_t:s0 tclass=capability permissive=0",
+                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_xattr_access_nocapsysadmin_setgetattr_t:s0 tcontext=test_u:test_r:test_xattr_access_nocapsysadmin_setgetattr_t:s0 tclass=capability permissive=0"
             ]
         },
         {
             "name": "XattrTest.SetUserRequiresFileWriteAndSetAttr",
             "audit_expectations": [
-                "avc:  denied  { write } for name=\"proc_test_file_aFfZIv\" dev=\"tmpfs\" ino=5 scontext=test_u:test_r:test_xattr_user_nowrite_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
-                "avc:  denied  { setattr } for name=\"proc_test_file_aFfZIv\" dev=\"tmpfs\" ino=5 scontext=test_u:test_r:test_xattr_user_nosetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { write } for name=\"proc_test_file_aFfZIv\" dev=\"tmpfs\" ino=5 scontext=test_u:test_r:test_xattr_access_user_nowrite_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"proc_test_file_aFfZIv\" dev=\"tmpfs\" ino=5 scontext=test_u:test_r:test_xattr_access_user_nosetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "XattrTest/CapabilityXattrTest.Remove/capsetfcap_nosetattr",
             "audit_expectations": [
-                "avc:  denied  { setattr } for name=\"proc_test_file_xxdNoz\" dev=\"tmpfs\" ino=21 scontext=test_u:test_r:test_xattr_capsetfcap_nosetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { setattr } for name=\"proc_test_file_xxdNoz\" dev=\"tmpfs\" ino=21 scontext=test_u:test_r:test_xattr_access_capsetfcap_nosetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "XattrTest/CapabilityXattrTest.Remove/nocapsetfcap",
             "audit_expectations": [
-                "avc:  denied  { setfcap } for capability=31  scontext=test_u:test_r:test_xattr_nocapsetfcap_t:s0 tcontext=test_u:test_r:test_xattr_nocapsetfcap_t:s0 tclass=capability permissive=0"
+                "avc:  denied  { setfcap } for capability=31  scontext=test_u:test_r:test_xattr_access_nocapsetfcap_t:s0 tcontext=test_u:test_r:test_xattr_access_nocapsetfcap_t:s0 tclass=capability permissive=0"
             ]
         },
         {
             "name": "XattrTest/CapabilityXattrTest.Set/capsetfcap_nosetattr",
             "audit_expectations": [
-                "avc:  denied  { setattr } for name=\"proc_test_file_mlyehg\" dev=\"tmpfs\" ino=18 scontext=test_u:test_r:test_xattr_capsetfcap_nosetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
+                "avc:  denied  { setattr } for name=\"proc_test_file_mlyehg\" dev=\"tmpfs\" ino=18 scontext=test_u:test_r:test_xattr_access_capsetfcap_nosetattr_t:s0 tcontext=test_u:object_r:test_xattr_access_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
             "name": "XattrTest/CapabilityXattrTest.Set/nocapsetfcap",
             "audit_expectations": [
-                "avc:  denied  { setfcap } for capability=31  scontext=test_u:test_r:test_xattr_nocapsetfcap_t:s0 tcontext=test_u:test_r:test_xattr_nocapsetfcap_t:s0 tclass=capability permissive=0"
+                "avc:  denied  { setfcap } for capability=31  scontext=test_u:test_r:test_xattr_access_nocapsetfcap_t:s0 tcontext=test_u:test_r:test_xattr_access_nocapsetfcap_t:s0 tclass=capability permissive=0"
             ]
         }
     ]
