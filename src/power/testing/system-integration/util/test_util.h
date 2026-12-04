@@ -66,6 +66,9 @@ class TestLoopBase : public loop_fixture::RealLoop {
   zx_status_t ChangeSagState(test_sagcontrol::SystemActivityGovernorState state,
                              zx::duration poll_delay = zx::sec(1));
 
+  // Tears down the active test "fake-all-drivers" element.
+  void TeardownFakeAllDrivers();
+
   // Wait for an inspect selector to match a specific value.
   void MatchInspectData(diagnostics::reader::ArchiveReader& reader, const std::string& moniker,
                         const std::optional<std::string>& inspect_tree_name,

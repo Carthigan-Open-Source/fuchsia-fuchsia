@@ -209,6 +209,8 @@ class BasicElementRunner : public fidl::Server<fuchsia_power_broker::ElementRunn
     fidl::BindServer(loop_.dispatcher(), std::move(server_end), this);
   }
 
+  ~BasicElementRunner() override { loop_.Shutdown(); }
+
   void SetLevel(SetLevelRequest& request, SetLevelCompleter::Sync& completer) override {
     completer.Reply();
   }
@@ -242,7 +244,7 @@ void Connector::Receive(ReceiveRequest& request, ReceiveCompleter::Sync& complet
 }
 
 TestLoopBase::TestLoopBase() = default;
-TestLoopBase::~TestLoopBase() = default;
+TestLoopBase::~TestLoopBase() { TeardownFakeAllDrivers(); }
 
 zx::event TestLoopBase::GetCapturedToken(const std::string& element_name) {
   std::lock_guard<std::mutex> lock(g_tokens_mutex);
@@ -262,6 +264,7 @@ void TestLoopBase::Initialize() {
     std::scoped_lock lock(g_tokens_mutex);
     g_captured_tokens.clear();
   }
+  TeardownFakeAllDrivers();
 
   {
     auto result = component::Connect<test_sagcontrol::State>();
@@ -376,6 +379,11 @@ zx_status_t TestLoopBase::ChangeSagState(test_sagcontrol::SystemActivityGovernor
   return ZX_OK;
 }
 
+void TestLoopBase::TeardownFakeAllDrivers() {
+  test_all_drivers_control_.reset();
+  test_all_drivers_runner_.reset();
+}
+
 void TestLoopBase::MatchInspectData(diagnostics::reader::ArchiveReader& reader,
                                     const std::string& moniker,
                                     const std::optional<std::string>& inspect_tree_name,
@@ -401,8 +409,7 @@ void TestLoopBase::MatchInspectData(diagnostics::reader::ArchiveReader& reader,
     auto result = RunPromise(reader.SetSelectors({selector}).GetInspectSnapshot());
     auto data = result.take_value();
     for (const auto& datum : data) {
-      bool* bool_value = std::get_if<bool>(&value);
-      if (bool_value != nullptr) {
+      if (const bool* bool_value = std::get_if<bool>(&value)) {
         const auto& actual_value = datum.GetByPath(inspect_path);
         // IsBool will return false if the value at inspect_path doesn't exist yet,
         // whereas GetBool will crash the test
@@ -424,8 +431,7 @@ void TestLoopBase::MatchInspectData(diagnostics::reader::ArchiveReader& reader,
         }
       }
 
-      uint64_t* uint64_value = std::get_if<uint64_t>(&value);
-      if (uint64_value != nullptr) {
+      if (const uint64_t* uint64_value = std::get_if<uint64_t>(&value)) {
         const auto& actual_value = datum.GetByPath(inspect_path);
         // IsUint64 will return false if the value at inspect_path doesn't exist yet,
         // whereas GetUint64 will crash the test
@@ -447,6 +453,9 @@ void TestLoopBase::MatchInspectData(diagnostics::reader::ArchiveReader& reader,
         }
       }
     }
+    if (!match) {
+      RunLoopWithTimeout(zx::msec(20));
+    }
   } while (!match);
 }
 
@@ -455,8 +464,11 @@ zx::result<std::string> TestLoopBase::GetPowerElementId(diagnostics::reader::Arc
                                                         const std::string& power_element_name) {
   FX_LOGS(INFO) << "Searching for power element with name '" << power_element_name
                 << "' in Power Broker's topology listing.";
+  const std::string topology_selector = diagnostics::reader::MakeSelector(
+      pb_moniker, std::nullopt, {"root", "broker", "topology"}, std::nullopt);
   while (true) {
-    auto result = RunPromise(reader.SnapshotInspectUntilPresent({pb_moniker}));
+    auto result = RunPromise(
+        reader.SetSelectors({topology_selector}).SnapshotInspectUntilPresent({pb_moniker}));
     auto data = result.take_value();
     for (const auto& datum : data) {
       if (datum.moniker() == pb_moniker && datum.payload().has_value()) {
@@ -486,6 +498,7 @@ zx::result<std::string> TestLoopBase::GetPowerElementId(diagnostics::reader::Arc
       }
     }
     FX_LOGS(INFO) << "Taking another snapshot.";
+    RunLoopWithTimeout(zx::msec(20));
   }
 }
 
