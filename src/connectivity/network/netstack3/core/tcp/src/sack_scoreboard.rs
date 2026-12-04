@@ -107,12 +107,18 @@ impl SackScoreboard {
         let new = sack_blocks.iter_skip_invalid().fold(false, |new, sack_block| {
             // NB: SackBlock type here ensures this is a valid non-empty range.
             let (start, end) = sack_block.into_parts();
-            // NB: Take care to check both `start` and `end` using "before"
-            // rather than "after". TCP Sequence Numbers have more values before
-            // them then they do after them (see the definition of `SeqNum`),
-            // so using `before` makes this check more conservative.
-            if start.before_or_eq(ack) || snd_nxt.before(end) {
-                // Ignore block that is not in the expected range [ack, snd_nxt].
+            // NB: Check both `start` and `end` against both `ack` and `snd_nxt`
+            // using "before" rather than "after". TCP sequence numbers have
+            // more values before them than after them (see `SeqNum`), and
+            // modular comparison is not transitive across spans >= 2^31, so
+            // one-sided checks would admit wrapped blocks with `start` after
+            // `snd_nxt` and `end` before `ack`.
+            if start.before_or_eq(ack)
+                || snd_nxt.before_or_eq(start)
+                || end.before_or_eq(ack)
+                || snd_nxt.before(end)
+            {
+                // Ignore block that is not in the expected range (ack, snd_nxt].
                 return new;
             }
             let changed = acked_ranges.insert(start..end, ());
@@ -423,6 +429,69 @@ mod test {
             TEST_MSS
         ));
         assert!(sb.acked_ranges.is_empty());
+
+        // Ignores blocks that wrap past 2^31 so start is after snd_nxt while
+        // end wraps before ack.
+        assert!(!sb.process_ack(
+            ack,
+            snd_nxt,
+            high_rxt,
+            &testutil::sack_blocks([0x4000_0000..0x9000_0000]),
+            TEST_MSS
+        ));
+        assert!(sb.acked_ranges.is_empty());
+
+        // Ignores antipodal blocks (2^31 away from ack or snd_nxt).
+        let start1 = u32::from(ack).wrapping_add(0x8000_0000);
+        let start2 = u32::from(snd_nxt).wrapping_sub(0x8000_0000);
+        assert!(!sb.process_ack(
+            ack,
+            snd_nxt,
+            high_rxt,
+            &testutil::sack_blocks([start1..start1 + 10, start2..start2 + 10]),
+            TEST_MSS
+        ));
+        assert!(sb.acked_ranges.is_empty());
+
+        // Ignores any blocks when the in-flight window is empty (ack == snd_nxt).
+        let ack_u32 = u32::from(ack);
+        assert!(!sb.process_ack(
+            ack,
+            ack,
+            high_rxt,
+            &testutil::sack_blocks([
+                ack_u32 - 1..ack_u32,
+                ack_u32..ack_u32 + 1,
+                ack_u32 + 1..ack_u32 + 2,
+            ]),
+            TEST_MSS
+        ));
+        assert!(sb.acked_ranges.is_empty());
+    }
+
+    #[test]
+    fn process_ack_wrapping_sequence_numbers() {
+        let mut sb = SackScoreboard::default();
+        let ack = SeqNum::new(0xffff_fff0);
+        let snd_nxt = SeqNum::new(0x0000_0050);
+
+        // Out-of-window wrapped blocks must be ignored while valid blocks
+        // crossing u32::MAX -> 0 are accepted.
+        assert!(sb.process_ack(
+            ack,
+            snd_nxt,
+            None,
+            &testutil::sack_blocks([
+                0x4000_0000..0x9000_0000,
+                0xffff_fff8..0x0000_0020,
+                0x0000_0030..0x0000_0050,
+            ]),
+            TEST_MSS
+        ));
+        assert_eq!(
+            sb.acked_ranges,
+            seq_ranges([0xffff_fff8..0x0000_0020, 0x0000_0030..0x0000_0050])
+        );
     }
 
     #[test]

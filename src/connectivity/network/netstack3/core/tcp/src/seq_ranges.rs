@@ -10,7 +10,9 @@ use netstack3_base::SeqNum;
 
 /// A generic data structure that keeps track of ordered sequence number ranges.
 ///
-/// Each kept range has associated metadata of type `M`.
+/// Each kept range has associated metadata of type `M`. Callers must ensure all
+/// ranges inserted into a `SeqRanges` fit within a sequence number window
+/// strictly smaller than `2^31`, where `SeqNum` ordering is total.
 #[derive(Debug, Derivative)]
 #[derivative(Default(bound = ""))]
 #[cfg_attr(test, derive(PartialEq, Eq))]
@@ -66,7 +68,9 @@ impl<M> SeqRanges<M> {
 
     /// Inserts `range` into this tracking structure.
     ///
-    /// No-op if the range is empty.
+    /// No-op if the range is empty, invalid, or if the range would merge with
+    /// an existing range and yield an invalid range (i.e. a range with a span
+    /// >= 2^31).
     ///
     /// `meta` is attached to the newly created range and all the ranges it
     /// touches, including if `range` is a subset of a currently tracked range.
@@ -107,6 +111,7 @@ impl<M> SeqRanges<M> {
                         break;
                     }
                 }
+                MergeRightResult::Invalid => return false,
             }
         }
 
@@ -130,6 +135,7 @@ impl<M> SeqRanges<M> {
                             return false;
                         }
                     }
+                    MergeRightResult::Invalid => return false,
                 }
             }
             None => 0,
@@ -293,6 +299,9 @@ mod range {
 
             let merged = self.range.end.before(other.range.end);
             if merged {
+                if !other.range.end.after(self.range.start) {
+                    return MergeRightResult::Invalid;
+                }
                 self.range.end = other.range.end;
             }
 
@@ -303,6 +312,7 @@ mod range {
     pub(super) enum MergeRightResult {
         Before,
         After { merged: bool },
+        Invalid,
     }
 }
 use range::MergeRightResult;
@@ -465,5 +475,17 @@ mod test {
                 (Some(u32::from(left.end())), Some(u32::from(right.start())))
             }
         }
+    }
+
+    #[test_case(0x4000_0000..0x9000_0000, 0x7fff_0000..0xc000_0001; "merge_left")]
+    #[test_case(0x7fff_0000..0xc000_0001, 0x4000_0000..0x9000_0000; "merge_right")]
+    fn insert_rejects_merge_exceeding_max_span(first: Range<u32>, second: Range<u32>) {
+        let mut sr = SeqRanges::default();
+        assert!(sr.insert_u32(first.clone()));
+        assert!(!sr.insert_u32(second));
+        assert_eq!(sr, [first.clone()].into_iter().collect());
+        let range = sr.last().unwrap();
+        assert_eq!(range.len(), first.end.wrapping_sub(first.start));
+        assert_eq!(range.to_sack_block().into_range_u32(), first);
     }
 }
