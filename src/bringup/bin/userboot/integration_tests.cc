@@ -128,8 +128,8 @@ std::vector<zx::handle> CreateUserbootHandles(zx::job root_job, const zx::vmo& z
   const zx::vmo& vdso_vmo = GetVdsoVmo();
   EXPECT_TRUE(vdso_vmo.is_valid());
   zx::vmo vdso_dup;
+  // The kernel has already named the vDSO VMO, and its handle does not permit renaming it.
   EXPECT_EQ(vdso_vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &vdso_dup), ZX_OK);
-  EXPECT_EQ(vdso_dup.set_property(ZX_PROP_NAME, "vdso/stable", 11), ZX_OK);
   handles.push_back(std::move(vdso_dup));
 
   return handles;

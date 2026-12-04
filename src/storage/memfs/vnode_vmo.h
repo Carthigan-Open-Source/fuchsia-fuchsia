@@ -10,6 +10,7 @@
 #include <fidl/fuchsia.io/cpp/wire_types.h>
 #include <lib/zx/result.h>
 #include <lib/zx/vmo.h>
+#include <zircon/rights.h>
 #include <zircon/types.h>
 
 #include <cstddef>
@@ -37,6 +38,7 @@ class VnodeVmo final : public Vnode {
   zx_handle_t vmo_ = ZX_HANDLE_INVALID;
   zx_off_t offset_ = 0;
   zx_off_t length_ = 0;
+  zx_rights_t basic_rights_ = ZX_RIGHTS_BASIC;
   bool executable_ = false;
   bool have_local_clone_ = false;
 };

@@ -13,6 +13,7 @@
 #include <zircon/errors.h>
 #include <zircon/rights.h>
 #include <zircon/syscalls.h>
+#include <zircon/syscalls/object.h>
 #include <zircon/types.h>
 
 #include <algorithm>
@@ -93,7 +94,17 @@ zx_status_t VmoFile::Write(const void* data, size_t length, size_t offset, size_
 }
 
 zx_status_t VmoFile::GetVmo(fio::wire::VmoFlags flags, zx::vmo* out_vmo) {
-  zx_rights_t rights = ZX_RIGHTS_BASIC | ZX_RIGHT_MAP | ZX_RIGHT_GET_PROPERTY;
+  // A handle cannot be duplicated or replaced with rights it does not carry, and some backing VMOs
+  // are deliberately handed to us without all of the basic rights (the kernel omits WAIT on the
+  // vDSO VMOs, for example). The basic rights are not what the caller asked for, so pass on only
+  // those the backing handle has rather than failing.
+  zx_info_handle_basic_t info;
+  if (zx_status_t status =
+          vmo_.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr);
+      status != ZX_OK) {
+    return status;
+  }
+  zx_rights_t rights = (info.rights & ZX_RIGHTS_BASIC) | ZX_RIGHT_MAP | ZX_RIGHT_GET_PROPERTY;
   if (flags & fio::wire::VmoFlags::kRead) {
     rights |= ZX_RIGHT_READ;
   }

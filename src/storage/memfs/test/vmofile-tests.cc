@@ -228,4 +228,82 @@ TEST(VmofileTests, Executable) {
   }
 }
 
+// A backing VMO whose handle lacks some of the basic rights (such as ZX_RIGHT_WAIT on the vDSO and
+// time_values VMOs) can still be handed out, with the basic rights limited to those the backing
+// handle carries.
+TEST(VmofileTests, BackingVmoWithoutAllBasicRights) {
+  constexpr zx_rights_t kBackingRights = ZX_RIGHT_DUPLICATE | ZX_RIGHT_TRANSFER | ZX_RIGHT_INSPECT |
+                                         ZX_RIGHT_READ | ZX_RIGHT_MAP | ZX_RIGHT_GET_PROPERTY;
+  constexpr std::string_view kContents = "hello, world!";
+
+  storage::BackgroundLoop loop;
+  async_dispatcher_t* dispatcher = loop.dispatcher();
+
+  auto directory_endpoints = fidl::Endpoints<fio::Directory>::Create();
+
+  zx::result result = memfs::Memfs::Create(dispatcher, "<tmp>");
+  ASSERT_OK(result);
+  auto& [vfs, root] = result.value();
+  auto cleanup = fit::defer([&vfs = vfs] { shutdown_vfs(std::move(vfs)); });
+
+  // Exact-window VMO (content size equals length): exercises both shared-buffer and private-clone.
+  zx::vmo exact_backing;
+  ASSERT_OK(zx::vmo::create(kContents.size(), 0, &exact_backing));
+  ASSERT_OK(exact_backing.write(kContents.data(), 0, kContents.size()));
+  ASSERT_OK(exact_backing.set_prop_content_size(kContents.size()));
+  zx::vmo exact_restricted;
+  ASSERT_OK(exact_backing.duplicate(kBackingRights, &exact_restricted));
+  ASSERT_OK(vfs->CreateFromVmo(root.get(), "exact", exact_restricted.get(), 0, kContents.size()));
+
+  // Sub-window VMO (content size differs from length): exercises MakeLocalClone.
+  zx::vmo windowed_backing;
+  ASSERT_OK(zx::vmo::create(64, 0, &windowed_backing));
+  ASSERT_OK(windowed_backing.write(kContents.data(), 0, kContents.size()));
+  zx::vmo windowed_restricted;
+  ASSERT_OK(windowed_backing.duplicate(kBackingRights, &windowed_restricted));
+  ASSERT_OK(
+      vfs->CreateFromVmo(root.get(), "windowed", windowed_restricted.get(), 0, kContents.size()));
+
+  ASSERT_OK(vfs->ServeDirectory(std::move(root), std::move(directory_endpoints.server)));
+
+  auto check_get_vmo = [&](const fidl::ClientEnd<fio::File>& file, fio::wire::VmoFlags flags,
+                           zx_rights_t expected_rights) {
+    const fidl::WireResult get_result = fidl::WireCall(file)->GetBackingMemory(flags);
+    ASSERT_TRUE(get_result.ok(), "%s", get_result.FormatDescription().c_str());
+    const auto& get_response = get_result.value();
+    ASSERT_TRUE(get_response.is_ok(), "%s", zx_status_get_string(get_response.error_value()));
+    const zx::vmo& vmo = get_response.value()->vmo;
+    ASSERT_TRUE(vmo.is_valid());
+    EXPECT_EQ(get_rights(vmo), expected_rights);
+    char buffer[32] = {};
+    ASSERT_OK(vmo.read(buffer, 0, kContents.size()));
+    EXPECT_EQ(std::string_view(buffer, kContents.size()), kContents);
+  };
+
+  {
+    auto [file, server] = fidl::Endpoints<fio::File>::Create();
+    ASSERT_OK(
+        fidl::WireCall(directory_endpoints.client)
+            ->Open(fidl::StringView("exact"), fio::wire::kPermReadable, {}, server.TakeChannel())
+            .status());
+    ASSERT_NO_FATAL_FAILURE(check_get_vmo(
+        file, fio::wire::VmoFlags::kRead | fio::wire::VmoFlags::kSharedBuffer, kBackingRights));
+    ASSERT_NO_FATAL_FAILURE(
+        check_get_vmo(file, fio::wire::VmoFlags::kRead | fio::wire::VmoFlags::kPrivateClone,
+                      kBackingRights | ZX_RIGHT_SET_PROPERTY));
+  }
+
+  {
+    auto [file, server] = fidl::Endpoints<fio::File>::Create();
+    ASSERT_OK(
+        fidl::WireCall(directory_endpoints.client)
+            ->Open(fidl::StringView("windowed"), fio::wire::kPermReadable, {}, server.TakeChannel())
+            .status());
+    ASSERT_NO_FATAL_FAILURE(check_get_vmo(file, fio::wire::VmoFlags::kRead, kBackingRights));
+    ASSERT_NO_FATAL_FAILURE(
+        check_get_vmo(file, fio::wire::VmoFlags::kRead | fio::wire::VmoFlags::kPrivateClone,
+                      kBackingRights | ZX_RIGHT_SET_PROPERTY));
+  }
+}
+
 }  // namespace

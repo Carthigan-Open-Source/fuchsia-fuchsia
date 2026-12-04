@@ -535,4 +535,34 @@ TEST(VmoFile, DefaultSharingMode) {
   }
 }
 
+// A backing VMO whose handle lacks some of the basic rights can still be handed out, with the
+// basic rights limited to those the backing handle carries.
+TEST(VmoFile, BackingVmoWithoutAllBasicRights) {
+  constexpr zx_rights_t kBackingRights = ZX_RIGHT_DUPLICATE | ZX_RIGHT_TRANSFER | ZX_RIGHT_INSPECT |
+                                         ZX_RIGHT_READ | ZX_RIGHT_MAP | ZX_RIGHT_GET_PROPERTY;
+  zx::vmo abc;
+  CreateVmoABC(&abc);
+
+  zx::vmo restricted;
+  ASSERT_EQ(ZX_OK, abc.duplicate(kBackingRights, &restricted));
+  auto file = fbl::MakeRefCounted<fs::VmoFile>(std::move(restricted), 23u, false,
+                                               fs::VmoFile::DefaultSharingMode::kDuplicate);
+
+  for (fuchsia_io::wire::VmoFlags sharing_mode : {
+           fuchsia_io::wire::VmoFlags{},
+           fuchsia_io::wire::VmoFlags::kSharedBuffer,
+           fuchsia_io::wire::VmoFlags::kPrivateClone,
+       }) {
+    SCOPED_TRACE(static_cast<uint32_t>(sharing_mode));
+    zx::vmo vmo;
+    ASSERT_EQ(ZX_OK, file->GetVmo(fuchsia_io::wire::VmoFlags::kRead | sharing_mode, &vmo));
+
+    const bool is_clone = sharing_mode == fuchsia_io::wire::VmoFlags::kPrivateClone;
+    EXPECT_EQ(is_clone, GetKoid(abc.get()) != GetKoid(vmo.get()));
+    EXPECT_EQ(kBackingRights, GetRights(vmo.get()));
+
+    CheckVmo(vmo, PAGE_0, 23u, 'A');
+  }
+}
+
 }  // namespace

@@ -1009,8 +1009,8 @@ mod tests {
         let power_info =
             zx::HandleInfo::new(power.into_handle(), ObjectType::RESOURCE, Rights::SAME_RIGHTS);
 
+        // The kernel has already named the vDSO VMO, and its handle does not permit renaming it.
         let vdso = VDSO_VMO.duplicate_handle(Rights::SAME_RIGHTS).unwrap();
-        vdso.set_name(&Name::new("vdso/stable").unwrap()).unwrap();
         let vdso_info =
             zx::HandleInfo::new(vdso.into_handle(), ObjectType::VMO, Rights::SAME_RIGHTS);
 

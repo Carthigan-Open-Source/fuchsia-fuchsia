@@ -326,6 +326,42 @@ async fn get_vmo_read_only() {
     assert_close!(proxy);
 }
 
+/// A backing VMO whose handle lacks some of the basic rights can still be handed out, with the
+/// basic rights limited to those the backing handle carries.
+#[fuchsia::test]
+async fn get_vmo_without_all_basic_rights() {
+    const DATA: &[u8] = b"Restricted";
+    let vmo = Vmo::create(DATA.len() as u64).expect("create failed");
+    vmo.write(DATA, 0).expect("write failed");
+    let backing_rights = zx::Rights::DUPLICATE
+        | zx::Rights::TRANSFER
+        | zx::Rights::INSPECT
+        | zx::Rights::READ
+        | zx::Rights::MAP
+        | zx::Rights::GET_PROPERTY;
+    let vmo = vmo.replace_handle(backing_rights).expect("replace_handle failed");
+    let proxy = file::serve_proxy(VmoFile::new(vmo), fio::PERM_READABLE);
+
+    for (sharing_mode, expected_rights) in [
+        (fio::VmoFlags::SHARED_BUFFER, backing_rights),
+        // A private clone is a new VMO, which always allows its own properties to be set.
+        (fio::VmoFlags::PRIVATE_CLONE, backing_rights | zx::Rights::SET_PROPERTY),
+    ] {
+        let vmo = proxy
+            .get_backing_memory(fio::VmoFlags::READ | sharing_mode)
+            .await
+            .expect("get_backing_memory fidl error")
+            .map_err(Status::err_from_raw)
+            .expect("get_backing_memory failed");
+        assert_eq!(vmo.basic_info().expect("basic_info failed").rights, expected_rights);
+        let mut buffer = [0; DATA.len()];
+        vmo.read(&mut buffer, 0).expect("read failed");
+        assert_eq!(buffer, DATA);
+    }
+
+    assert_close!(proxy);
+}
+
 #[fuchsia::test]
 async fn read_only_vmo_file() {
     let vmo = Vmo::create(1024).expect("create failed");

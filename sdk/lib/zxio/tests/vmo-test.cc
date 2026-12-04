@@ -2,11 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/fit/defer.h>
 #include <lib/zx/channel.h>
 #include <lib/zx/vmo.h>
 #include <lib/zxio/zxio.h>
 #include <limits.h>
 #include <zircon/compiler.h>
+#include <zircon/rights.h>
+#include <zircon/syscalls/object.h>
 
 #include <zxtest/zxtest.h>
 
@@ -245,4 +248,54 @@ TEST_F(VmoCloseTest, UseAfterClose) {
   actual = 0;
   ASSERT_STATUS(zxio_read_at(io, 0, buffer, 6, 0, &actual), ZX_ERR_BAD_HANDLE);
   EXPECT_EQ(actual, 0);
+}
+
+// A backing VMO whose handle lacks some of the basic rights (such as ZX_RIGHT_WAIT on the vDSO and
+// time_values VMOs) can still be retrieved via zxio_vmo_get_*, with the basic rights limited to
+// those the backing handle carries.
+TEST(Vmo, BackingVmoWithoutAllBasicRights) {
+  constexpr zx_rights_t kBackingRights = ZX_RIGHT_DUPLICATE | ZX_RIGHT_TRANSFER | ZX_RIGHT_INSPECT |
+                                         ZX_RIGHT_READ | ZX_RIGHT_MAP | ZX_RIGHT_GET_PROPERTY;
+  const size_t len = strlen(ALPHABET);
+
+  zx::vmo backing;
+  ASSERT_OK(zx::vmo::create(len, 0u, &backing));
+  ASSERT_OK(backing.write(ALPHABET, 0, len));
+
+  zx::vmo restricted;
+  ASSERT_OK(backing.duplicate(kBackingRights, &restricted));
+
+  zxio_storage_t storage;
+  ASSERT_OK(zxio_create(restricted.release(), &storage));
+  zxio_t* io = &storage.io;
+  auto cleanup = fit::defer([&] { zxio_destroy(io); });
+
+  auto check_vmo = [&](const zx::vmo& vmo, zx_rights_t expected_rights) {
+    ASSERT_TRUE(vmo.is_valid());
+    zx_info_handle_basic_t info;
+    ASSERT_OK(vmo.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr));
+    EXPECT_EQ(expected_rights, info.rights);
+
+    char buffer[32] = {};
+    ASSERT_OK(vmo.read(buffer, 0, len));
+    EXPECT_STREQ(ALPHABET, buffer);
+  };
+
+  {
+    zx::vmo vmo;
+    ASSERT_OK(zxio_vmo_get_exact(io, vmo.reset_and_get_address()));
+    ASSERT_NO_FATAL_FAILURE(check_vmo(vmo, kBackingRights));
+  }
+
+  {
+    zx::vmo vmo;
+    ASSERT_OK(zxio_vmo_get_clone(io, vmo.reset_and_get_address()));
+    ASSERT_NO_FATAL_FAILURE(check_vmo(vmo, kBackingRights | ZX_RIGHT_SET_PROPERTY));
+  }
+
+  {
+    zx::vmo vmo;
+    ASSERT_OK(zxio_vmo_get_copy(io, vmo.reset_and_get_address()));
+    ASSERT_NO_FATAL_FAILURE(check_vmo(vmo, kBackingRights | ZX_RIGHT_SET_PROPERTY));
+  }
 }

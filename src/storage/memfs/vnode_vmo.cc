@@ -44,8 +44,7 @@ bool WindowMatchesVMO(zx_handle_t vmo, zx_off_t offset, zx_off_t length) {
 
 VnodeVmo::VnodeVmo(Memfs& memfs, zx_handle_t vmo, zx_off_t offset, zx_off_t length)
     : Vnode(memfs), vmo_(vmo), offset_(offset), length_(length) {
-  // Check whether the backing VMO has ZX_RIGHT_EXECUTE, which influences later validation and
-  // behavior.
+  // Check the backing VMO's rights, which influence later validation and GetVmo behavior.
   zx_info_handle_basic_t handle_info;
   zx_status_t status = zx_object_get_info(vmo_, ZX_INFO_HANDLE_BASIC, &handle_info,
                                           sizeof(handle_info), nullptr, nullptr);
@@ -53,6 +52,7 @@ VnodeVmo::VnodeVmo(Memfs& memfs, zx_handle_t vmo, zx_off_t offset, zx_off_t leng
     FX_LOGS(ERROR) << "zx_object_get_info failed in VnodeVmo constructor: " << status;
     return;
   }
+  basic_rights_ = handle_info.rights & ZX_RIGHTS_BASIC;
   executable_ = ((handle_info.rights & ZX_RIGHT_EXECUTE) != 0);
 }
 
@@ -125,8 +125,11 @@ zx_status_t VnodeVmo::GetVmo(fuchsia_io::wire::VmoFlags flags, zx::vmo* out_vmo)
     return ZX_ERR_NOT_SUPPORTED;
   }
 
-  // Let clients map their VMOs.
-  zx_rights_t rights = ZX_RIGHTS_BASIC | ZX_RIGHT_MAP | ZX_RIGHT_GET_PROPERTY;
+  // Let clients map their VMOs. A handle cannot be duplicated or replaced with rights it does not
+  // carry, and some backing VMOs are deliberately handed to us without all of the basic rights
+  // (the kernel omits WAIT on the vDSO VMOs, for example), so pass on only the basic rights the
+  // backing handle carries.
+  zx_rights_t rights = basic_rights_ | ZX_RIGHT_MAP | ZX_RIGHT_GET_PROPERTY;
   rights |= (flags & fuchsia_io::wire::VmoFlags::kRead) ? ZX_RIGHT_READ : 0;
   rights |= (flags & fuchsia_io::wire::VmoFlags::kExecute) ? ZX_RIGHT_EXECUTE : 0;
 

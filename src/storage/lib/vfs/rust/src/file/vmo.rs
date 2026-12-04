@@ -181,10 +181,14 @@ impl File for VmoFile {
         // Logic here matches fuchsia.io requirements and matches what works for memfs.
         // Shared requests are satisfied by duplicating an handle, and private shares are
         // child VMOs.
-        let vmo_rights = vmo_flags_to_rights(flags)
-            | zx::Rights::BASIC
-            | zx::Rights::MAP
-            | zx::Rights::GET_PROPERTY;
+        //
+        // A handle cannot be duplicated or replaced with rights it does not carry, and some
+        // backing VMOs are deliberately handed to us without all of the basic rights (the kernel
+        // omits WAIT on the vDSO VMOs, for example). The basic rights are not what the caller
+        // asked for, so pass on only those the backing handle has rather than failing.
+        let basic_rights = self.vmo.basic_info()?.rights & zx::Rights::BASIC;
+        let vmo_rights =
+            vmo_flags_to_rights(flags) | basic_rights | zx::Rights::MAP | zx::Rights::GET_PROPERTY;
         // Unless private sharing mode is specified, we always default to shared.
         if flags.contains(fio::VmoFlags::PRIVATE_CLONE) {
             get_as_private(&self.vmo, vmo_rights)

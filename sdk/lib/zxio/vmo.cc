@@ -155,9 +155,18 @@ class Vmo : public HasIo {
       return status;
     }
 
-    // Ensure that we return a VMO handle with only the rights requested by the client.
+    // Ensure that we return a VMO handle with only the rights requested by the client. A handle
+    // cannot be duplicated or replaced with rights it does not carry, and some backing VMOs are
+    // deliberately handed to us without all of the basic rights (the kernel omits WAIT on the vDSO
+    // VMOs, for example), so pass on only the basic rights the backing handle carries.
+    zx_info_handle_basic_t info;
+    if (zx_status_t status =
+            vmo.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr);
+        status != ZX_OK) {
+      return status;
+    }
 
-    zx_rights_t rights = ZX_RIGHTS_BASIC | ZX_RIGHT_MAP | ZX_RIGHT_GET_PROPERTY;
+    zx_rights_t rights = (info.rights & ZX_RIGHTS_BASIC) | ZX_RIGHT_MAP | ZX_RIGHT_GET_PROPERTY;
     rights |= flags & ZXIO_VMO_READ ? ZX_RIGHT_READ : 0;
     rights |= flags & ZXIO_VMO_WRITE ? ZX_RIGHT_WRITE : 0;
     rights |= flags & ZXIO_VMO_EXECUTE ? ZX_RIGHT_EXECUTE : 0;
