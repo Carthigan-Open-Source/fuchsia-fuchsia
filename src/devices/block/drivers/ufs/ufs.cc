@@ -700,6 +700,8 @@ zx_status_t Ufs::StopHostControllerForPowerDown(zx_status_t abort_status) {
   SetHardwarePoweredOff(true);
   transfer_request_processor_->AbortInflightIoRequests(/*controller_stopped=*/status == ZX_OK,
                                                        abort_status);
+  // HCE = 0 resets the UniPro link, which ends any Hibern8 period.
+  hibernate_stats_.RecordExit();
   return status;
 }
 
@@ -2425,6 +2427,16 @@ zx::result<> Ufs::Start(fdf::DriverContext context) {
     zx::result result = outgoing()->AddService<fuchsia_hardware_ufs::Service>(std::move(handler));
     if (result.is_error()) {
       fdf::error("Failed to add service: {}", result);
+      return result.take_error();
+    }
+  }
+
+  {
+    power_stats_server_ = std::make_unique<UfsPowerStatsServer>(hibernate_stats_);
+    zx::result result = outgoing()->AddService<fuchsia_hardware_power_stats::Service>(
+        power_stats_server_->GetInstanceHandler(dispatcher()));
+    if (result.is_error()) {
+      fdf::error("Failed to add power stats service: {}", result);
       return result.take_error();
     }
   }

@@ -165,6 +165,42 @@ class PowerTest : public UfsTest {
     }
     EXPECT_EQ(ReadUfsInspectUint(*dut_, name), expected);
   }
+
+  // Sets |residency| to the HIBERN8 state residency of the "ufs" entity reported over
+  // fuchsia.hardware.power.stats.
+  void GetHibernateResidency(fuchsia_hardware_power_stats::StateResidency* residency) {
+    zx::result client_end = driver_test().Connect<fuchsia_hardware_power_stats::Service::Device>();
+    ASSERT_OK(client_end);
+    ASSERT_OK(driver_test().RunOnBackgroundDispatcherSync([&]() {
+      fidl::Result result = fidl::Call(*client_end)->GetStats();
+      ASSERT_TRUE(result.is_ok()) << result.error_value();
+      ASSERT_EQ(result->reports().size(), 1u);
+      const fuchsia_hardware_power_stats::Stats& stats = result->reports()[0];
+      EXPECT_EQ(stats.entity(), UfsPowerStatsServer::kEntityName);
+      ASSERT_EQ(stats.state_residency_data().size(), 1u);
+      *residency = stats.state_residency_data()[0];
+      EXPECT_EQ(residency->id(), UfsPowerStatsServer::kHibernateStateId);
+      EXPECT_EQ(residency->name(), UfsPowerStatsServer::kHibernateStateName);
+    }));
+  }
+
+  // Checks whether a Hibern8 period is in progress, which is when the reported total time grows
+  // with time, and that waiting does not count another entry. Returns the later residency in
+  // |residency|.
+  void ExpectHibernatePeriodInProgress(bool in_progress,
+                                       fuchsia_hardware_power_stats::StateResidency* residency) {
+    fuchsia_hardware_power_stats::StateResidency before;
+    ASSERT_NO_FATAL_FAILURE(GetHibernateResidency(&before));
+    zx::nanosleep(zx::deadline_after(zx::msec(3)));
+    ASSERT_NO_FATAL_FAILURE(GetHibernateResidency(residency));
+    EXPECT_EQ(residency->entry_count(), before.entry_count());
+    EXPECT_EQ(residency->last_entry_timestamp_ms(), before.last_entry_timestamp_ms());
+    if (in_progress) {
+      EXPECT_GT(residency->total_time_ms(), before.total_time_ms());
+    } else {
+      EXPECT_EQ(residency->total_time_ms(), before.total_time_ms());
+    }
+  }
 };
 
 TEST_F(PowerTest, PowerSuspendResume) {
@@ -1997,6 +2033,7 @@ TEST_F(PowerTest, SoftwareHibernateFailureRollbackAndRetry) {
   std::atomic<bool> fail_next_start_stop_unit{false};
   std::atomic<uint32_t> hibernate_exit_calls{0};
   libsync::Completion first_exit_failed;
+  libsync::Completion start_stop_unit_failed;
   mock_device_.GetUicCmdProcessor().SetHook(
       UicCommandOpcode::kDmeHibernateEnter,
       [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
@@ -2040,6 +2077,7 @@ TEST_F(PowerTest, SoftwareHibernateFailureRollbackAndRetry) {
           cpp20::span<PhysicalRegionDescriptionTableEntry>& prdt_upius)
           -> zx::result<std::vector<uint8_t>> {
         if (fail_next_start_stop_unit.exchange(false)) {
+          start_stop_unit_failed.Signal();
           return zx::error(ZX_ERR_IO);
         }
         return ScsiCommandProcessor::DefaultStartStopUnitHandler(mock_device, command_upiu,
@@ -2066,12 +2104,21 @@ TEST_F(PowerTest, SoftwareHibernateFailureRollbackAndRetry) {
                   .host_controller_enable());
   EXPECT_TRUE(dut_->IsResumed());
   EXPECT_OK(dut_->TestUnitReady(0, 0));
+  // A failed DmeHibernateEnter does not start a Hibern8 period.
+  fuchsia_hardware_power_stats::StateResidency residency;
+  ASSERT_NO_FATAL_FAILURE(GetHibernateResidency(&residency));
+  EXPECT_EQ(residency.entry_count(), 0u);
+  EXPECT_EQ(residency.last_entry_timestamp_ms(), 0u);
 
   // 2a. Enter runtime sleep normally, fail DmeHibernateExit once during ExitRuntimeSleep(), verify
   //     runtime_sleeping stays true, then retry via WakeFromRuntimeSleep() and succeed.
   ASSERT_OK(dut_->GetDeviceManager().EnterRuntimeSleep());
   ASSERT_TRUE(dut_->GetDeviceManager().IsRuntimeSleeping());
   ASSERT_TRUE(ReadUfsInspectBool(*dut_, "runtime_sleeping"));
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(true, &residency));
+  EXPECT_EQ(residency.entry_count(), 1u);
+  const uint64_t first_entry_ms = residency.last_entry_timestamp_ms();
+  EXPECT_NE(first_entry_ms, 0u);
 
   fail_hibern8_exit.store(true);
   zx::result<> exit_err = dut_->GetDeviceManager().ExitRuntimeSleep();
@@ -2080,8 +2127,16 @@ TEST_F(PowerTest, SoftwareHibernateFailureRollbackAndRetry) {
   EXPECT_TRUE(dut_->GetDeviceManager().IsRuntimeSleeping());
   EXPECT_TRUE(ReadUfsInspectBool(*dut_, "runtime_sleeping"));
   EXPECT_EQ(dut_->GetDeviceManager().GetCurrentLinkState(), LinkState::kHibernate);
+  // A failed DmeHibernateExit leaves the link in Hibern8, so the period is still in progress.
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(true, &residency));
+  EXPECT_EQ(residency.entry_count(), 1u);
+  EXPECT_EQ(residency.last_entry_timestamp_ms(), first_entry_ms);
 
   EXPECT_OK(dut_->WakeFromRuntimeSleep());
+  // The retried DmeHibernateExit ends the period.
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(false, &residency));
+  EXPECT_EQ(residency.entry_count(), 1u);
+  EXPECT_EQ(residency.last_entry_timestamp_ms(), first_entry_ms);
   EXPECT_FALSE(dut_->GetDeviceManager().IsRuntimeSleeping());
   EXPECT_FALSE(ReadUfsInspectBool(*dut_, "runtime_sleeping"));
   EXPECT_TRUE(dut_->IsResumed());
@@ -2094,6 +2149,10 @@ TEST_F(PowerTest, SoftwareHibernateFailureRollbackAndRetry) {
   //     WakeFromRuntimeSleep() completes without re-sending DmeHibernateExit.
   ASSERT_OK(dut_->GetDeviceManager().EnterRuntimeSleep());
   ASSERT_TRUE(dut_->GetDeviceManager().IsRuntimeSleeping());
+  ASSERT_NO_FATAL_FAILURE(GetHibernateResidency(&residency));
+  EXPECT_EQ(residency.entry_count(), 2u);
+  const uint64_t second_entry_ms = residency.last_entry_timestamp_ms();
+  EXPECT_GE(second_entry_ms, first_entry_ms);
   hibernate_exit_calls.store(0);
   fail_next_start_stop_unit.store(true);
 
@@ -2103,6 +2162,9 @@ TEST_F(PowerTest, SoftwareHibernateFailureRollbackAndRetry) {
   EXPECT_EQ(dut_->GetDeviceManager().GetCurrentLinkState(), LinkState::kActive);
   EXPECT_TRUE(dut_->GetDeviceManager().IsRuntimeSleeping());
   EXPECT_TRUE(ReadUfsInspectBool(*dut_, "runtime_sleeping"));
+  // DmeHibernateExit succeeded before START STOP UNIT failed, so the period has ended.
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(false, &residency));
+  EXPECT_EQ(residency.entry_count(), 2u);
 
   EXPECT_OK(dut_->WakeFromRuntimeSleep());
   EXPECT_EQ(hibernate_exit_calls.load(), 1u);
@@ -2110,6 +2172,10 @@ TEST_F(PowerTest, SoftwareHibernateFailureRollbackAndRetry) {
   EXPECT_FALSE(ReadUfsInspectBool(*dut_, "runtime_sleeping"));
   EXPECT_TRUE(dut_->IsResumed());
   EXPECT_OK(dut_->TestUnitReady(0, 0));
+  // The retry neither leaves nor enters Hibern8 again.
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(false, &residency));
+  EXPECT_EQ(residency.entry_count(), 2u);
+  EXPECT_EQ(residency.last_entry_timestamp_ms(), second_entry_ms);
 
   // 3. System suspend to kSleep (SupportsPowerDownSuspend() == false), then fail DmeHibernateExit
   //    once during ResumePower(): power_suspended stays true until Ufs::RetryResume() retries
@@ -2118,6 +2184,10 @@ TEST_F(PowerTest, SoftwareHibernateFailureRollbackAndRetry) {
   ASSERT_NO_FATAL_FAILURE(VerifyInitialOffIgnoredAndSuspend());
   ASSERT_FALSE(dut_->IsResumed());
   ASSERT_TRUE(ReadUfsInspectBool(*dut_, "power_suspended"));
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(true, &residency));
+  EXPECT_EQ(residency.entry_count(), 3u);
+  const uint64_t suspend_entry_ms = residency.last_entry_timestamp_ms();
+  EXPECT_GE(suspend_entry_ms, second_entry_ms);
 
   first_exit_failed.Reset();
   fail_hibern8_exit.store(true);
@@ -2130,6 +2200,9 @@ TEST_F(PowerTest, SoftwareHibernateFailureRollbackAndRetry) {
   EXPECT_FALSE(dut_->IsResumed());
   EXPECT_EQ(ReadUfsInspectUint(*dut_, "auto_hibern8_error_count"), 3u);
   EXPECT_EQ(ReadUfsInspectUint(*dut_, "resume_failures"), 1u);
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(true, &residency));
+  EXPECT_EQ(residency.entry_count(), 3u);
+  EXPECT_EQ(residency.last_entry_timestamp_ms(), suspend_entry_ms);
 
   EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync(
       [&] { EXPECT_OK(resume_replied->Wait(kResumeRetryMaxDelay + zx::sec(10))); }));
@@ -2140,6 +2213,50 @@ TEST_F(PowerTest, SoftwareHibernateFailureRollbackAndRetry) {
   EXPECT_EQ(dut_->GetDeviceManager().GetCurrentPowerMode(), UfsPowerMode::kActive);
   EXPECT_EQ(dut_->GetDeviceManager().GetCurrentLinkState(), LinkState::kActive);
   EXPECT_OK(dut_->TestUnitReady(0, 0));
+  // The retried resume ends the suspend's Hibern8 period.
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(false, &residency));
+  EXPECT_EQ(residency.entry_count(), 3u);
+  EXPECT_EQ(residency.last_entry_timestamp_ms(), suspend_entry_ms);
+
+  // 4. System suspend to kSleep again, then fail START STOP UNIT(kActive) once after
+  //    DmeHibernateExit succeeds during ResumePower(): the period ends at DmeHibernateExit, and
+  //    Ufs::RetryResume() completes on the device-only path without re-sending DmeHibernateExit or
+  //    counting another entry.
+  ASSERT_NO_FATAL_FAILURE(VerifyInitialOffIgnoredAndSuspend());
+  ASSERT_FALSE(dut_->IsResumed());
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(true, &residency));
+  EXPECT_EQ(residency.entry_count(), 4u);
+  const uint64_t second_suspend_entry_ms = residency.last_entry_timestamp_ms();
+  EXPECT_GE(second_suspend_entry_ms, suspend_entry_ms);
+
+  hibernate_exit_calls.store(0);
+  start_stop_unit_failed.Reset();
+  fail_next_start_stop_unit.store(true);
+  resume_replied = SetPowerLevelAsync(Ufs::kPowerLevelOn);
+  EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&] {
+    EXPECT_OK(start_stop_unit_failed.Wait(zx::sec(5)));
+    EXPECT_EQ(resume_replied->Wait(zx::msec(20)), ZX_ERR_TIMED_OUT);
+  }));
+  // |start_stop_unit_failed| is signaled in the mock before the failure reaches the resume path
+  // through the IRQ and admin workers, so wait for it to be counted rather than reading it once.
+  ASSERT_NO_FATAL_FAILURE(WaitForInspectUint("resume_failures", 2u));
+  EXPECT_TRUE(ReadUfsInspectBool(*dut_, "power_suspended"));
+  EXPECT_EQ(hibernate_exit_calls.load(), 1u);
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(false, &residency));
+  EXPECT_EQ(residency.entry_count(), 4u);
+  EXPECT_EQ(residency.last_entry_timestamp_ms(), second_suspend_entry_ms);
+  const uint64_t second_suspend_total_ms = residency.total_time_ms();
+
+  EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync(
+      [&] { EXPECT_OK(resume_replied->Wait(kResumeRetryMaxDelay + zx::sec(10))); }));
+  EXPECT_FALSE(ReadUfsInspectBool(*dut_, "power_suspended"));
+  EXPECT_TRUE(dut_->IsResumed());
+  EXPECT_EQ(hibernate_exit_calls.load(), 1u);
+  EXPECT_OK(dut_->TestUnitReady(0, 0));
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(false, &residency));
+  EXPECT_EQ(residency.entry_count(), 4u);
+  EXPECT_EQ(residency.last_entry_timestamp_ms(), second_suspend_entry_ms);
+  EXPECT_EQ(residency.total_time_ms(), second_suspend_total_ms);
 }
 
 // Verifies WriteBooster buffer flush hold-off and buffer lifetime exhaustion handling during
@@ -3665,6 +3782,225 @@ TEST_F(UfsPdevPowerTest, RetrySucceedsAfterPreLinkStartupFailure) {
   EXPECT_EQ(link_startups.load(), 1u);
   EXPECT_EQ(ReadUfsInspectUint(*dut(), "bring_up_retries"), 1u);
   EXPECT_TRUE(HostControllerEnableReg::Get().ReadFrom(&dut()->GetMmio()).crypto_general_enable());
+}
+
+TEST_F(PowerTest, PowerStatsEntities) {
+  ASSERT_NO_FATAL_FAILURE(StartDriver(/*supply_power_framework=*/true));
+
+  zx::result client_end = driver_test().Connect<fuchsia_hardware_power_stats::Service::Device>();
+  ASSERT_OK(client_end);
+  EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&]() {
+    fidl::Result result = fidl::Call(*client_end)->GetEntities();
+    ASSERT_TRUE(result.is_ok()) << result.error_value();
+    ASSERT_EQ(result->entities().size(), 1u);
+    const fuchsia_hardware_power_stats::Entity& entity = result->entities()[0];
+    EXPECT_EQ(entity.name(), "ufs");
+    ASSERT_EQ(entity.states().size(), 1u);
+    EXPECT_EQ(entity.states()[0].id(), 0);
+    EXPECT_EQ(entity.states()[0].name(), "HIBERN8");
+  }));
+}
+
+TEST_F(PowerTest, HibernateResidencyAcrossSleepSuspend) {
+  ASSERT_NO_FATAL_FAILURE(StartDriver(/*supply_power_framework=*/true));
+
+  fuchsia_hardware_power_stats::StateResidency residency;
+  ASSERT_NO_FATAL_FAILURE(GetHibernateResidency(&residency));
+  EXPECT_EQ(residency.entry_count(), 0u);
+  EXPECT_EQ(residency.total_time_ms(), 0u);
+  EXPECT_EQ(residency.last_entry_timestamp_ms(), 0u);
+
+  // Suspending to Sleep puts the link into Hibern8 with DME_HIBERNATE_ENTER, which counts an entry
+  // and starts a period that is reported while it is in progress.
+  const zx::time_boot before_suspend = zx::clock::get_boot();
+  ASSERT_NO_FATAL_FAILURE(VerifyInitialOffIgnoredAndSuspend());
+  ASSERT_EQ(dut_->GetDeviceManager().GetCurrentLinkState(), LinkState::kHibernate);
+  const zx::time_boot after_suspend = zx::clock::get_boot();
+
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(true, &residency));
+  EXPECT_EQ(residency.entry_count(), 1u);
+  const uint64_t last_entry_ms = residency.last_entry_timestamp_ms();
+  EXPECT_GE(last_entry_ms, static_cast<uint64_t>(before_suspend.get() / ZX_MSEC(1)));
+  EXPECT_LE(last_entry_ms, static_cast<uint64_t>(after_suspend.get() / ZX_MSEC(1)));
+
+  // Resuming takes the link out of Hibern8 with DME_HIBERNATE_EXIT, which ends the period.
+  constexpr zx::duration kTimeInHibernate = zx::msec(5);
+  zx::nanosleep(zx::deadline_after(kTimeInHibernate));
+  SetPowerLevelSync(Ufs::kPowerLevelOn);
+  ASSERT_TRUE(dut_->IsResumed());
+
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(false, &residency));
+  EXPECT_EQ(residency.entry_count(), 1u);
+  EXPECT_GE(residency.total_time_ms(), static_cast<uint64_t>(kTimeInHibernate.to_msecs()));
+  EXPECT_EQ(residency.last_entry_timestamp_ms(), last_entry_ms);
+}
+
+TEST_F(PowerTest, HibernateResidencyAcrossRuntimeSleep) {
+  TestUfs::SetSupportsRuntimePowerManagement(true);
+  ASSERT_NO_FATAL_FAILURE(StartDriver(/*supply_power_framework=*/true));
+  // Drive EnterRuntimeSleep() directly rather than racing the idle timers.
+  dut_->SetLinkIdleTimeoutForTesting(zx::sec(60));
+  dut_->SetRuntimeSleepTimeoutForTesting(zx::sec(60));
+  // Get the Power Broker's initial SetLevel(off) out of the way while the device is still Active
+  // (see VerifyInitialOffIgnoredAndSuspend()).
+  SetPowerLevelSync(Ufs::kPowerLevelOn);
+  ASSERT_TRUE(dut_->IsResumed());
+
+  // Runtime Sleep parks the link in software Hibern8 with DME_HIBERNATE_ENTER.
+  const zx::time_boot before_sleep = zx::clock::get_boot();
+  ASSERT_OK(dut_->GetDeviceManager().EnterRuntimeSleep());
+  ASSERT_TRUE(dut_->GetDeviceManager().IsRuntimeSleeping());
+  const zx::time_boot after_sleep = zx::clock::get_boot();
+
+  fuchsia_hardware_power_stats::StateResidency residency;
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(true, &residency));
+  EXPECT_EQ(residency.entry_count(), 1u);
+  const uint64_t last_entry_ms = residency.last_entry_timestamp_ms();
+  EXPECT_GE(last_entry_ms, static_cast<uint64_t>(before_sleep.get() / ZX_MSEC(1)));
+  EXPECT_LE(last_entry_ms, static_cast<uint64_t>(after_sleep.get() / ZX_MSEC(1)));
+
+  // Waking takes the link out of Hibern8 with DME_HIBERNATE_EXIT.
+  constexpr zx::duration kTimeInHibernate = zx::msec(5);
+  zx::nanosleep(zx::deadline_after(kTimeInHibernate));
+  ASSERT_OK(dut_->GetDeviceManager().ExitRuntimeSleep());
+  ASSERT_FALSE(dut_->GetDeviceManager().IsRuntimeSleeping());
+
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(false, &residency));
+  EXPECT_EQ(residency.entry_count(), 1u);
+  const uint64_t first_total_ms = residency.total_time_ms();
+  EXPECT_GE(first_total_ms, static_cast<uint64_t>(kTimeInHibernate.to_msecs()));
+  EXPECT_EQ(residency.last_entry_timestamp_ms(), last_entry_ms);
+
+  // A Sleep system suspend adopts runtime Sleep without leaving Hibern8, so the runtime Sleep and
+  // the system suspend are a single Hibern8 period that ends on resume. Spend time in runtime Sleep
+  // before the suspend so that restarting the period on the suspend would change its entry time
+  // and drop that time from the total.
+  ASSERT_OK(dut_->GetDeviceManager().EnterRuntimeSleep());
+  ASSERT_TRUE(dut_->GetDeviceManager().IsRuntimeSleeping());
+  ASSERT_NO_FATAL_FAILURE(GetHibernateResidency(&residency));
+  EXPECT_EQ(residency.entry_count(), 2u);
+  const uint64_t second_entry_ms = residency.last_entry_timestamp_ms();
+  EXPECT_GE(second_entry_ms, last_entry_ms);
+  zx::nanosleep(zx::deadline_after(kTimeInHibernate));
+  SetPowerLevelSync(Ufs::kPowerLevelOff);
+  ASSERT_EQ(dut_->GetDeviceManager().GetCurrentPowerMode(), UfsPowerMode::kSleep);
+  ASSERT_EQ(dut_->GetDeviceManager().GetCurrentLinkState(), LinkState::kHibernate);
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(true, &residency));
+  EXPECT_EQ(residency.entry_count(), 2u);
+  EXPECT_EQ(residency.last_entry_timestamp_ms(), second_entry_ms);
+
+  SetPowerLevelSync(Ufs::kPowerLevelOn);
+  ASSERT_TRUE(dut_->IsResumed());
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(false, &residency));
+  EXPECT_EQ(residency.entry_count(), 2u);
+  EXPECT_EQ(residency.last_entry_timestamp_ms(), second_entry_ms);
+  EXPECT_GE(residency.total_time_ms(),
+            first_total_ms + static_cast<uint64_t>(kTimeInHibernate.to_msecs()));
+}
+
+TEST_F(PowerTest, HibernateResidencyEndsAtPowerDown) {
+  TestUfs::SetSupportsPowerDownSuspend(true);
+  ASSERT_NO_FATAL_FAILURE(StartDriver(/*supply_power_framework=*/true));
+
+  // A PowerDown suspend enters Hibern8 and then stops the host controller, which resets the link
+  // and ends the Hibern8 period.
+  ASSERT_NO_FATAL_FAILURE(VerifyInitialOffIgnoredAndSuspend());
+  ASSERT_EQ(dut_->GetDeviceManager().GetCurrentLinkState(), LinkState::kOff);
+
+  fuchsia_hardware_power_stats::StateResidency residency;
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(false, &residency));
+  EXPECT_EQ(residency.entry_count(), 1u);
+  EXPECT_NE(residency.last_entry_timestamp_ms(), 0u);
+
+  // Resuming from PowerDown re-initializes the link without entering Hibern8, so nothing changes.
+  SetPowerLevelSync(Ufs::kPowerLevelOn);
+  ASSERT_TRUE(dut_->IsResumed());
+  fuchsia_hardware_power_stats::StateResidency resumed_residency;
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(false, &resumed_residency));
+  EXPECT_EQ(resumed_residency.entry_count(), 1u);
+  EXPECT_EQ(resumed_residency.total_time_ms(), residency.total_time_ms());
+  EXPECT_EQ(resumed_residency.last_entry_timestamp_ms(), residency.last_entry_timestamp_ms());
+}
+
+TEST_F(PowerTest, HibernateResidencyFromRuntimeSleepToPowerDown) {
+  TestUfs::SetSupportsRuntimePowerManagement(true);
+  TestUfs::SetSupportsPowerDownSuspend(true);
+  ASSERT_NO_FATAL_FAILURE(StartDriver(/*supply_power_framework=*/true));
+  // Drive EnterRuntimeSleep() directly rather than racing the idle timers.
+  dut_->SetLinkIdleTimeoutForTesting(zx::sec(60));
+  dut_->SetRuntimeSleepTimeoutForTesting(zx::sec(60));
+  // Get the Power Broker's initial SetLevel(off) out of the way while the device is still Active
+  // (see VerifyInitialOffIgnoredAndSuspend()).
+  SetPowerLevelSync(Ufs::kPowerLevelOn);
+  ASSERT_TRUE(dut_->IsResumed());
+
+  ASSERT_OK(dut_->GetDeviceManager().EnterRuntimeSleep());
+  ASSERT_TRUE(dut_->GetDeviceManager().IsRuntimeSleeping());
+  fuchsia_hardware_power_stats::StateResidency residency;
+  ASSERT_NO_FATAL_FAILURE(GetHibernateResidency(&residency));
+  EXPECT_EQ(residency.entry_count(), 1u);
+  const uint64_t runtime_entry_ms = residency.last_entry_timestamp_ms();
+
+  // A PowerDown suspend first wakes from runtime Sleep (DME_HIBERNATE_EXIT), then enters Hibern8
+  // again and stops the host controller, so it counts a second entry and ends both periods.
+  zx::nanosleep(zx::deadline_after(zx::msec(2)));
+  SetPowerLevelSync(Ufs::kPowerLevelOff);
+  ASSERT_EQ(dut_->GetDeviceManager().GetCurrentPowerMode(), UfsPowerMode::kPowerDown);
+  ASSERT_EQ(dut_->GetDeviceManager().GetCurrentLinkState(), LinkState::kOff);
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(false, &residency));
+  EXPECT_EQ(residency.entry_count(), 2u);
+  EXPECT_GT(residency.last_entry_timestamp_ms(), runtime_entry_ms);
+
+  SetPowerLevelSync(Ufs::kPowerLevelOn);
+  ASSERT_TRUE(dut_->IsResumed());
+}
+
+TEST_F(PowerTest, HibernateResidencyFromRuntimeSleepToPowerDownWakeFailure) {
+  TestUfs::SetSupportsRuntimePowerManagement(true);
+  TestUfs::SetSupportsPowerDownSuspend(true);
+  ASSERT_NO_FATAL_FAILURE(StartDriver(/*supply_power_framework=*/true));
+  dut_->SetLinkIdleTimeoutForTesting(zx::sec(60));
+  dut_->SetRuntimeSleepTimeoutForTesting(zx::sec(60));
+  SetPowerLevelSync(Ufs::kPowerLevelOn);
+  ASSERT_TRUE(dut_->IsResumed());
+
+  std::atomic<bool> fail_hibern8_exit{false};
+  mock_device_.GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmeHibernateExit,
+      [&](UfsMockDevice& mock_device, uint32_t ucmdarg1, uint32_t ucmdarg2, uint32_t ucmdarg3) {
+        if (fail_hibern8_exit.exchange(false)) {
+          InterruptStatusReg::Get()
+              .ReadFrom(mock_device.GetRegisters())
+              .set_uic_hibernate_exit_status(true)
+              .WriteTo(mock_device.GetRegisters());
+          HostControllerStatusReg::Get()
+              .ReadFrom(mock_device.GetRegisters())
+              .set_uic_power_mode_change_request_status(
+                  HostControllerStatusReg::PowerModeStatus::kPowerFatalError)
+              .WriteTo(mock_device.GetRegisters());
+          return;
+        }
+        UicCmdProcessor::DefaultDmeHibernateExitHandler(mock_device, ucmdarg1, ucmdarg2, ucmdarg3);
+      });
+  auto reset_hooks = fit::defer([&] { mock_device_.GetUicCmdProcessor().Reset(); });
+
+  ASSERT_OK(dut_->GetDeviceManager().EnterRuntimeSleep());
+  ASSERT_TRUE(dut_->GetDeviceManager().IsRuntimeSleeping());
+  fuchsia_hardware_power_stats::StateResidency residency;
+  ASSERT_NO_FATAL_FAILURE(GetHibernateResidency(&residency));
+  EXPECT_EQ(residency.entry_count(), 1u);
+  const uint64_t runtime_entry_ms = residency.last_entry_timestamp_ms();
+
+  // Waking from runtime Sleep fails, so the suspend stops the host controller while the link is
+  // still in the runtime Sleep's Hibern8 period, which ends that period without counting another
+  // entry.
+  fail_hibern8_exit.store(true);
+  SetPowerLevelSync(Ufs::kPowerLevelOff);
+  ASSERT_EQ(dut_->GetDeviceManager().GetCurrentPowerMode(), UfsPowerMode::kPowerDown);
+  ASSERT_EQ(dut_->GetDeviceManager().GetCurrentLinkState(), LinkState::kOff);
+  ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(false, &residency));
+  EXPECT_EQ(residency.entry_count(), 1u);
+  EXPECT_EQ(residency.last_entry_timestamp_ms(), runtime_entry_ms);
 }
 
 }  // namespace

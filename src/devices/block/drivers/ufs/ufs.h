@@ -35,6 +35,8 @@
 #include <fbl/string_printf.h>
 
 #include "src/devices/block/drivers/ufs/device_manager.h"
+#include "src/devices/block/drivers/ufs/hibernate_stats.h"
+#include "src/devices/block/drivers/ufs/power_stats_server.h"
 #include "src/devices/block/drivers/ufs/registers.h"
 #include "src/devices/block/drivers/ufs/request_processor.h"
 #include "src/devices/block/drivers/ufs/task_management_request_processor.h"
@@ -283,6 +285,7 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
     ZX_DEBUG_ASSERT(task_management_request_processor_ != nullptr);
     return *task_management_request_processor_;
   }
+  HibernateStats &GetHibernateStats() { return hibernate_stats_; }
 
   // Convert block operations to UPIU commands and submit them asynchronously.
   void ProcessIoSubmissions();
@@ -700,6 +703,16 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
   // Shadow of the CRYPTOCFG registers, so it shares their lock (uic_lock_): every writer also
   // writes the registers, and RestoreCryptoState() replays the whole table in one critical section.
   std::array<uint32_t, kMaxCryptoSlots> crypto_slot_data_unit_size_ TA_GUARDED(uic_lock_) = {};
+
+  // Hibern8 residency of the link, served over fuchsia.hardware.power.stats by
+  // power_stats_server_. HibernateStats is internally synchronized: it is updated by
+  // DeviceManager::SuspendPower()/ResumePower(), DeviceManager::EnterRuntimeSleep()/
+  // ExitRuntimeSleep() and StopHostControllerForPowerDown() on the power-transition paths, and read
+  // by power_stats_server_ on the driver dispatcher.
+  HibernateStats hibernate_stats_;
+  // Served on the driver dispatcher; declared after hibernate_stats_ so that it is destroyed
+  // first.
+  std::unique_ptr<UfsPowerStatsServer> power_stats_server_;
 };
 
 }  // namespace ufs

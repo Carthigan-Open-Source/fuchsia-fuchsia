@@ -21,6 +21,7 @@
         { service: "fuchsia.hardware.block.volume.Service" },
         { service: "fuchsia.hardware.ufs.Service" },
         { service: "fuchsia.hardware.rpmb.Service" },
+        { service: "fuchsia.hardware.power.stats.Service" },
     ],
     use: [
         {
@@ -98,6 +99,10 @@
         },
         {
             service: "fuchsia.hardware.rpmb.Service",
+            from: "self",
+        },
+        {
+            service: "fuchsia.hardware.power.stats.Service",
             from: "self",
         },
     ],

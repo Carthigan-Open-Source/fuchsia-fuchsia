@@ -1553,6 +1553,14 @@ zx::result<> DeviceManager::SuspendPowerLocked(bool power_down, UfsPowerMode tar
     }
     return result.take_error();
   }
+  // Account the Hibern8 residency reported to the PowerStats HAL. Like the Linux UFS driver's
+  // Hibern8 accounting, which only runs around software (DME_HIBERNATE_ENTER/EXIT)
+  // Hibern8, only the software Hibern8 entered here and in EnterRuntimeSleep() is counted.
+  // Between I/O bursts the link enters Hibern8 through Auto-Hibern8 (AHIT), which is deliberately
+  // not accounted: tracking it would need the UHES/UHXS interrupts, costing about two extra
+  // interrupts (and CPU wake-ups) per idle period and hurting idle power. The period ends in
+  // ResumePower() or, for PowerDown, when StopHostControllerForPowerDown() resets the link.
+  controller_.GetHibernateStats().RecordEnter();
 
   zx_status_t power_down_status = ZX_OK;
   if (!power_down) {
@@ -1713,6 +1721,8 @@ zx::result<> DeviceManager::ResumePower() {
       controller_.DumpErrorRegisters();
       return result.take_error();
     }
+    // See SuspendPowerLocked().
+    controller_.GetHibernateStats().RecordExit();
     current_link_state_ = target_link_state;
     current_power_mode_ = target_power_mode;
     properties_.link_state.Set(std::to_underlying(current_link_state_));
@@ -1923,6 +1933,9 @@ zx::result<> DeviceManager::EnterRuntimeSleep() {
       unblock_and_kick_io();
       return result.take_error();
     }
+    // Software Hibern8, accounted as in SuspendPowerLocked(). The period ends in
+    // ExitRuntimeSleepLocked(), or carries over into a Sleep system suspend that adopts this state.
+    controller_.GetHibernateStats().RecordEnter();
 
     if (zx::result<> result = controller_.Notify(NotifyEvent::kEnterSleep, 0); result.is_error()) {
       fdf::warn("EnterSleep platform notification failed on runtime sleep entry: {}", result);
@@ -1981,6 +1994,8 @@ zx::result<> DeviceManager::ExitRuntimeSleepLocked(bool schedule_idle_timers) {
       controller_.DumpErrorRegisters();
       return result.take_error();
     }
+    // See EnterRuntimeSleep().
+    controller_.GetHibernateStats().RecordExit();
 
     current_link_state_ = LinkState::kActive;
     properties_.link_state.Set(std::to_underlying(current_link_state_));
