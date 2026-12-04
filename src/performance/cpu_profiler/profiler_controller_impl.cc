@@ -494,20 +494,12 @@ void profiler::ProfilerControllerImpl::Stop(StopCompleter::Sync& completer) {
     return;
   }
 
-  if (component_target_) {
-    if (zx::result<> res = component_target_->Stop(); res.is_error()) {
-      FX_PLOGS(WARNING, res.error_value()) << "Failed to stop launched components";
-    }
-
-    if (zx::result<> res = component_target_->Destroy(); res.is_error()) {
-      FX_PLOGS(WARNING, res.error_value()) << "Failed to destroy launched components";
-    }
-  }
-
   std::vector<zx::ticks> inspecting_durations = sampler_->SamplingDurations();
 
   // Gathering the modules reads the memory of every profiled process, which can take a while and
-  // must not block `dispatcher_`, so finish stopping once the sampler is done.
+  // must not block `dispatcher_`, so finish stopping once the sampler is done. Defer stopping and
+  // destroying `component_target_` until `FinishStop` so profiler-launched components stay alive
+  // while `GetContexts` scans their modules.
   pending_stop_completer_.emplace(completer.ToAsync());
   // LIFETIME: The callback is owned by `sampler_`, which does not outlive `this`.
   sampler_->GetContexts([this, inspecting_durations = std::move(inspecting_durations)](
@@ -525,6 +517,16 @@ void profiler::ProfilerControllerImpl::FinishStop(
   }
   StopCompleter::Async completer = std::move(*pending_stop_completer_);
   pending_stop_completer_.reset();
+
+  if (component_target_) {
+    if (zx::result<> res = component_target_->Stop(); res.is_error()) {
+      FX_PLOGS(WARNING, res.error_value()) << "Failed to stop launched components";
+    }
+
+    if (zx::result<> res = component_target_->Destroy(); res.is_error()) {
+      FX_PLOGS(WARNING, res.error_value()) << "Failed to destroy launched components";
+    }
+  }
 
   if (modules.is_error()) {
     FX_PLOGS(ERROR, modules.status_value()) << "Failed to get modules";

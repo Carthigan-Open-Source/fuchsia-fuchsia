@@ -4,6 +4,8 @@
 
 #include <fidl/fuchsia.cpu.profiler/cpp/fidl.h>
 #include <fidl/fuchsia.sys2/cpp/fidl.h>
+#include <lib/async-loop/cpp/loop.h>
+#include <lib/async-loop/default.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/fdio/spawn.h>
 #include <lib/syslog/cpp/macros.h>
@@ -17,6 +19,7 @@
 #include <unistd.h>
 #include <zircon/errors.h>
 #include <zircon/rights.h>
+#include <zircon/status.h>
 #include <zircon/syscalls.h>
 #include <zircon/threads.h>
 #include <zircon/types.h>
@@ -26,6 +29,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -719,6 +723,114 @@ TEST(ProfilerIntegrationTest, ChildComponents) {
   EXPECT_EQ(reader.tids().size(), size_t{4});
   EXPECT_EQ(reader.pids().size(), size_t{4});
 }
+
+namespace {
+
+// Verify that sending Reset() right after Stop() still tears down a profiler-launched component
+// whether Reset() cancels the pending GetContexts() scan (teardown via ~ControlledComponent()) or
+// FinishStop() completes first (teardown via Stop() + Destroy()).
+TEST(ProfilerIntegrationTest, LaunchedComponentResetDuringStop) {
+  zx::result client_end = component::Connect<fprofiler::Session>();
+  ASSERT_TRUE(client_end.is_ok());
+  fidl::SyncClient client{std::move(*client_end)};
+
+  zx::socket in_socket, outgoing_socket;
+  ASSERT_EQ(zx::socket::create(0u, &in_socket, &outgoing_socket), ZX_OK);
+
+  fprofiler::TargetConfig target_config =
+      fprofiler::TargetConfig::WithComponent(fprofiler::AttachConfig::WithLaunchComponent({{
+          .url = "demo_target#meta/demo_target.cm",
+          .moniker = "./launchpad:demo_target",
+      }}));
+
+  fprofiler::Config config{{
+      .configs = default_sample_configs(),
+      .target = std::move(target_config),
+  }};
+
+  ASSERT_TRUE(client
+                  ->Configure({{
+                      .output = std::move(outgoing_socket),
+                      .config = std::move(config),
+                  }})
+                  .is_ok());
+  SocketReader reader(std::move(in_socket));
+  ASSERT_TRUE(client->Start({{.buffer_results = true}}).is_ok());
+  reader.ReadUntilRecordCount(11);
+
+  {
+    // Queue Stop() before Reset() on the same channel so Stop() is always dispatched first.
+    // Either outcome is valid: Reset() may cancel the pending Stop() with ZX_ERR_CANCELED (where
+    // Reset() still replies ZX_OK before AsyncServerBinding::FinishTeardown writes the epitaph and
+    // closes the channel, or the channel closes before the reply is read), or FinishStop() may
+    // reply before Reset() runs.
+    async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+    fidl::Client<fprofiler::Session> async_client(client.TakeClientEnd(), loop.dispatcher());
+    std::optional<zx_status_t> stop_status;
+    std::optional<zx_status_t> reset_status;
+    auto quit_when_done = [&] {
+      if (stop_status.has_value() && reset_status.has_value()) {
+        loop.Quit();
+      }
+    };
+    async_client->Stop().Then([&](fidl::Result<fprofiler::Session::Stop>& res) {
+      stop_status = res.is_ok() ? ZX_OK : res.error_value().status();
+      quit_when_done();
+    });
+    async_client->Reset().Then([&](fidl::Result<fprofiler::Session::Reset>& res) {
+      reset_status = res.is_ok() ? ZX_OK : res.error_value().status();
+      quit_when_done();
+    });
+    loop.Run();
+    ASSERT_TRUE(stop_status.has_value());
+    ASSERT_TRUE(reset_status.has_value());
+    if (*stop_status == ZX_OK) {
+      EXPECT_EQ(*reset_status, ZX_OK);
+    } else {
+      EXPECT_TRUE(*stop_status == ZX_ERR_CANCELED || *stop_status == ZX_ERR_PEER_CLOSED)
+          << zx_status_get_string(*stop_status);
+      EXPECT_TRUE(*reset_status == ZX_OK || *reset_status == ZX_ERR_CANCELED ||
+                  *reset_status == ZX_ERR_PEER_CLOSED)
+          << zx_status_get_string(*reset_status);
+    }
+  }
+
+  // Synchronize with cpu_profiler's single dispatcher so any in-progress Reset() (including
+  // ~ControlledComponent()'s DestroyInstance call) has completed before querying
+  // LifecycleController. Reset() is a safe no-op on a fresh unconfigured ProfilerControllerImpl;
+  // if the previous binding has not unbound yet, main() closes this connection on that same
+  // dispatcher with ZX_ERR_ALREADY_EXISTS (which SyncClient surfaces as ZX_ERR_PEER_CLOSED via
+  // zx_channel_call_etc) after Reset() returns.
+  {
+    zx::result barrier_client_end = component::Connect<fprofiler::Session>();
+    ASSERT_TRUE(barrier_client_end.is_ok());
+    const fidl::SyncClient barrier_client{std::move(*barrier_client_end)};
+    const fidl::Result<fprofiler::Session::Reset> barrier_res = barrier_client->Reset();
+    if (barrier_res.is_error()) {
+      const zx_status_t status = barrier_res.error_value().status();
+      EXPECT_TRUE(status == ZX_ERR_PEER_CLOSED || status == ZX_ERR_ALREADY_EXISTS)
+          << zx_status_get_string(status);
+    }
+  }
+
+  zx::result lifecycle_client_end = component::Connect<fuchsia_sys2::LifecycleController>();
+  ASSERT_TRUE(lifecycle_client_end.is_ok());
+  const fidl::SyncClient lifecycle_client{std::move(*lifecycle_client_end)};
+
+  auto destroy_res = lifecycle_client->DestroyInstance({{
+      .parent_moniker = ".",
+      .child = {{
+          .name = "demo_target",
+          .collection = "launchpad",
+      }},
+  }});
+  ASSERT_TRUE(destroy_res.is_error());
+  ASSERT_TRUE(destroy_res.error_value().is_domain_error());
+  EXPECT_EQ(destroy_res.error_value().domain_error(),
+            fuchsia_sys2::DestroyError::kInstanceNotFound);
+}
+
+}  // namespace
 
 TEST(ProfilerIntegrationTest, ChildComponentsByMoniker) {
   // Create and launch a component to attach to
