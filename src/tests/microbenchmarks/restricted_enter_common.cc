@@ -5,11 +5,15 @@
 #include "restricted_enter_common.h"
 
 #include <lib/zx/vmo.h>
+#include <zircon/assert.h>
 #include <zircon/status.h>
 #include <zircon/syscalls-next.h>
 #include <zircon/syscalls.h>
+#include <zircon/syscalls/exception.h>
 #include <zircon/testonly-syscalls.h>
 #include <zircon/types.h>
+
+#include <cstdint>
 
 #include <perftest/perftest.h>
 
@@ -36,7 +40,7 @@ vectab:
   pop  %rdx
 
   // return the error code from this function
-  mov  %rax,(%rdx)
+  mov  %rsi,(%rdx)
 
   // return back to whatever the address was on the stack
   // make it appear as if the wrapper had returned ZX_OK
@@ -183,8 +187,7 @@ class RestrictedState {
  public:
   RestrictedState(uintptr_t pc) {
     // Create a VMO and bind it to the current thread.
-    zx::vmo vmo;
-    ASSERT_OK(zx_restricted_bind_state(0, vmo.reset_and_get_address(), nullptr));
+    ASSERT_OK(zx_restricted_bind_state(0, vmo_.reset_and_get_address(), nullptr));
 
 #if defined(__x86_64__)
     state_.ip = pc;
@@ -197,12 +200,15 @@ class RestrictedState {
 #endif
 
     // Set the state
-    ASSERT_OK(vmo.write(&state_, 0, sizeof(state_)));
+    ASSERT_OK(vmo_.write(&state_, 0, sizeof(state_)));
   }
 
   ~RestrictedState() { ASSERT_OK(zx_restricted_unbind_state(0)); }
 
+  const zx::vmo& vmo() const { return vmo_; }
+
  private:
+  zx::vmo vmo_;
 #if defined(__x86_64__)
   uint64_t fs_val_ = 0;
   uint64_t gs_val_ = 0;
@@ -214,19 +220,24 @@ class RestrictedState {
 
 bool RestrictedEnterAndExitViaSyscall(perftest::RepeatState* state) {
   RestrictedState restricted_state(reinterpret_cast<uintptr_t>(bounce));
-  uint64_t exit_code;
+  uint64_t exit_code = UINT64_MAX;
   while (state->KeepRunning()) {
     ASSERT_OK(restricted_enter_wrapper(0, reinterpret_cast<uintptr_t>(vectab), &exit_code));
   }
+  ZX_ASSERT(exit_code == ZX_RESTRICTED_REASON_SYSCALL);
   return true;
 }
 
 bool RestrictedEnterAndExitViaException(perftest::RepeatState* state) {
   RestrictedState restricted_state(reinterpret_cast<uintptr_t>(generate_exception));
-  uint64_t exit_code;
+  uint64_t exit_code = UINT64_MAX;
   while (state->KeepRunning()) {
     ASSERT_OK(restricted_enter_wrapper(0, reinterpret_cast<uintptr_t>(vectab), &exit_code));
   }
+  ZX_ASSERT(exit_code == ZX_RESTRICTED_REASON_EXCEPTION);
+  zx_restricted_exception_t exception_state{};
+  ASSERT_OK(restricted_state.vmo().read(&exception_state, 0, sizeof(exception_state)));
+  ZX_ASSERT(exception_state.exception.header.type == ZX_EXCP_UNDEFINED_INSTRUCTION);
   return true;
 }
 
