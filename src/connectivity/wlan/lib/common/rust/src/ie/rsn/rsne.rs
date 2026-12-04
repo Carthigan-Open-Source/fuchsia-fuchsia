@@ -105,7 +105,8 @@ impl Default for Rsne {
     11        ssp_amsdu_req,
     12        pbac,
     13        extended_key_id,
-    14..=15   _, // reserved
+    14        ocvc,
+    15        _, // reserved
 )]
 #[derive(PartialOrd, PartialEq, Clone)]
 pub struct RsnCapabilities(pub u16);
@@ -255,22 +256,17 @@ impl Rsne {
             return Err(Error::CannotDeriveWpa2Rsne);
         }
 
-        // Enable management frame protection if supported.
-        let rsn_capabilities = match self.rsn_capabilities.clone() {
-            Some(cap) => {
-                if cap.mgmt_frame_protection_cap()
-                    && security_support
-                        .mfp
-                        .as_ref()
-                        .map_or(false, |mfp| mfp.supported.unwrap_or(false))
-                {
-                    Some(cap.with_mgmt_frame_protection_req(true))
-                } else {
-                    Some(cap)
-                }
+        // Enable management frame protection if supported, and clear unsupported optional
+        // capabilities that we must not advertise to the AP.
+        let rsn_capabilities = self.rsn_capabilities.clone().map(|mut cap| {
+            if cap.mgmt_frame_protection_cap()
+                && security_support.mfp.as_ref().map_or(false, |mfp| mfp.supported.unwrap_or(false))
+            {
+                cap.set_mgmt_frame_protection_req(true);
             }
-            None => None,
-        };
+            cap.set_ocvc(false);
+            cap
+        });
 
         // CCMP-128 is better than TKIP
         let pairwise_cipher_suites =
@@ -305,10 +301,10 @@ impl Rsne {
             return Err(Error::CannotDeriveWpa3Rsne);
         }
 
-        let rsn_capabilities = match self.rsn_capabilities.clone() {
-            Some(cap) => Some(cap.with_mgmt_frame_protection_req(true)),
-            None => None,
-        };
+        let rsn_capabilities = self
+            .rsn_capabilities
+            .clone()
+            .map(|cap| cap.with_mgmt_frame_protection_req(true).with_ocvc(false));
 
         Ok(Rsne {
             group_data_cipher_suite: self.group_data_cipher_suite.clone(),
@@ -347,11 +343,13 @@ impl Rsne {
                 None => return Err(Error::NoPairwiseCipherSuite),
             }];
 
+        let rsn_capabilities = self.rsn_capabilities.clone().map(|cap| cap.with_ocvc(false));
+
         Ok(Rsne {
             group_data_cipher_suite: self.group_data_cipher_suite.clone(),
             pairwise_cipher_suites,
             akm_suites: vec![akm::Akm { oui: suite_selector::OUI, suite_type: akm::OWE }],
-            rsn_capabilities: self.rsn_capabilities.clone(),
+            rsn_capabilities,
             ..Default::default()
         })
     }
@@ -818,6 +816,7 @@ mod tests {
         assert!(!rsn_capabilities.ssp_amsdu_req());
         assert!(!rsn_capabilities.pbac());
         assert!(!rsn_capabilities.extended_key_id());
+        assert!(!rsn_capabilities.ocvc());
 
         assert_eq!(rsn_capabilities.0, 0xa8 + (0x04 << 8));
 
@@ -840,6 +839,10 @@ mod tests {
         rsn_caps.set_ssp_amsdu_cap(true);
 
         assert_eq!(rsn_caps.0, 0xa8 + (0x04 << 8));
+
+        rsn_caps.set_ocvc(true);
+        assert!(rsn_caps.ocvc());
+        assert_eq!(rsn_caps.0, 0xa8 + (0x44 << 8));
     }
 
     #[test]
@@ -1463,6 +1466,76 @@ mod tests {
         let mut a_rsne = Rsne::common_owe_rsne();
         a_rsne.akm_suites = vec![AKM_SAE];
         a_rsne.derive_owe_s_rsne(&MFP_SUPPORT_ONLY).expect_err("expect failure");
+    }
+
+    #[test_case(MFP_SUPPORT_ONLY.clone(), true; "with mfp")]
+    #[test_case(fake_security_support_empty(), false; "without mfp")]
+    fn test_derive_wpa2_s_rsne_clears_ocvc(
+        security_support: fidl_common::SecuritySupport,
+        expect_mfpr: bool,
+    ) {
+        let a_rsne = Rsne::wpa2_rsne_with_caps(
+            RsnCapabilities(0)
+                .with_ptksa_replay_counter(3)
+                .with_mgmt_frame_protection_cap(true)
+                .with_ocvc(true),
+        );
+        assert!(a_rsne.is_wpa2_rsn_compatible(&security_support));
+
+        let s_rsne = a_rsne
+            .derive_wpa2_s_rsne(&security_support)
+            .expect("could not derive WPA2 Supplicant RSNE");
+        let caps = s_rsne.rsn_capabilities.expect("derived RSNE should have capabilities");
+        assert!(!caps.ocvc());
+        assert_eq!(caps.ptksa_replay_counter(), 3);
+        assert!(caps.mgmt_frame_protection_cap());
+        assert_eq!(caps.mgmt_frame_protection_req(), expect_mfpr);
+    }
+
+    #[test]
+    fn test_derive_wpa3_s_rsne_clears_ocvc() {
+        let a_rsne = Rsne::wpa3_rsne_with_extra_caps(
+            RsnCapabilities(0).with_ptksa_replay_counter(3).with_ocvc(true),
+        );
+        assert!(a_rsne.is_wpa3_rsn_compatible(&MFP_SUPPORT_ONLY));
+
+        let s_rsne = a_rsne
+            .derive_wpa3_s_rsne(&MFP_SUPPORT_ONLY)
+            .expect("could not derive WPA3 Supplicant RSNE");
+        let caps = s_rsne.rsn_capabilities.expect("derived RSNE should have capabilities");
+        assert!(!caps.ocvc());
+        assert_eq!(caps.ptksa_replay_counter(), 3);
+        assert!(caps.mgmt_frame_protection_cap());
+        assert!(caps.mgmt_frame_protection_req());
+
+        let transition_rsne = Rsne::wpa2_wpa3_rsne_with_extra_caps(
+            RsnCapabilities(0).with_ptksa_replay_counter(3).with_ocvc(true),
+        );
+        assert!(transition_rsne.is_wpa3_rsn_compatible(&MFP_SUPPORT_ONLY));
+        let s_rsne = transition_rsne
+            .derive_wpa3_s_rsne(&MFP_SUPPORT_ONLY)
+            .expect("could not derive WPA3 transition Supplicant RSNE");
+        let caps = s_rsne.rsn_capabilities.expect("derived RSNE should have capabilities");
+        assert!(!caps.ocvc());
+        assert!(caps.mgmt_frame_protection_cap());
+        assert!(caps.mgmt_frame_protection_req());
+    }
+
+    #[test]
+    fn test_derive_owe_s_rsne_clears_ocvc() {
+        let mut a_rsne = Rsne::common_owe_rsne();
+        a_rsne.rsn_capabilities =
+            Some(a_rsne.rsn_capabilities.unwrap().with_ptksa_replay_counter(3).with_ocvc(true));
+        assert!(a_rsne.is_owe_rsn_compatible(&MFP_SUPPORT_ONLY));
+
+        let s_rsne = a_rsne
+            .derive_owe_s_rsne(&MFP_SUPPORT_ONLY)
+            .expect("could not derive OWE Supplicant RSNE");
+        let caps = s_rsne.rsn_capabilities.expect("derived RSNE should have capabilities");
+        assert!(!caps.ocvc());
+        assert_eq!(caps.ptksa_replay_counter(), 3);
+        assert!(caps.mgmt_frame_protection_cap());
+        assert!(caps.mgmt_frame_protection_req());
     }
 
     #[test]
