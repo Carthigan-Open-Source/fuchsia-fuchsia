@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
-load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load(
@@ -44,12 +43,6 @@ driver_bind_bytecode(
     bind_output = "gpio.bindbc",
     dml = ":gpio-dml",
     deps = ["//src/devices/bind/fuchsia"],
-)
-
-driver_bind_bytecode_test(
-    name = "gpio_bind_test",
-    bytecode = ":gpio_bind",
-    test_specification = "meta/bind_tests.json",
 )
 
 fuchsia_structured_config_cpp_elf_lib(

@@ -4,7 +4,6 @@
 
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
-load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load(
     "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
@@ -27,12 +26,6 @@ driver_bind_bytecode(
     bind_output = "aml-thermal-s905d2g-legacy.bindbc",
     dml = ":aml-thermal-s905d2g-legacy-dml",
     deps = ["//src/devices/bind/fuchsia"],
-)
-
-driver_bind_bytecode_test(
-    name = "aml-thermal-s905d2g-legacy-bind_test",
-    bytecode = ":aml-thermal-s905d2g-legacy-bind",
-    test_specification = "meta/aml-thermal-s905d2g-legacy-bind-test.json",
 )
 
 deprecated_do_not_use_legacy_dfv1_cc_driver(

@@ -4,8 +4,8 @@
 
 import("//build/drivers.gni")
 
-# Intentionally empty: bind test migrated to Bazel host_tests while unmigrated
-# parent //src/devices/i2c/drivers:tests still depends on this group.
+# Intentionally empty: kept because unmigrated parent
+# //src/devices/i2c/drivers:tests still depends on this group.
 group("tests") {
   testonly = true
   deps = []

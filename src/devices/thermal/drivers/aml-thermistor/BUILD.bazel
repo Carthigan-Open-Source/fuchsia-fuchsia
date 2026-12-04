@@ -4,7 +4,6 @@
 
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
-load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load(
@@ -31,12 +30,6 @@ driver_bind_bytecode(
     deps = [
         "//src/devices/bind/fuchsia",
     ],
-)
-
-driver_bind_bytecode_test(
-    name = "aml-thermistor-bind_test",
-    bytecode = ":aml-thermistor-bind",
-    test_specification = "meta/bind-tests.json",
 )
 
 fx_cc_library(

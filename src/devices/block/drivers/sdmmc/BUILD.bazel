@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
-load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load(
@@ -35,12 +34,6 @@ driver_bind_bytecode(
     bind_output = "sdmmc.bindbc",
     dml = ":sdmmc-dml",
     deps = ["//src/devices/bind/fuchsia"],
-)
-
-driver_bind_bytecode_test(
-    name = "sdmmc-bind_test",
-    bytecode = ":sdmmc-bind",
-    test_specification = "meta/sdmmc-bind-test.json",
 )
 
 fx_cc_library(

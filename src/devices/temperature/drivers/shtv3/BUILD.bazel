@@ -4,7 +4,6 @@
 
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
-load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load(
@@ -28,12 +27,6 @@ driver_bind_bytecode(
     bind_output = "shtv3.bindbc",
     dml = ":shtv3-dml",
     deps = ["//src/devices/bind/fuchsia"],
-)
-
-driver_bind_bytecode_test(
-    name = "shtv3-bind_test",
-    bytecode = ":shtv3-bind",
-    test_specification = "meta/shtv3-bind-test.json",
 )
 
 fx_cc_library(

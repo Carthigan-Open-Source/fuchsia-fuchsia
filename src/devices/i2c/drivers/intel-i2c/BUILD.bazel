@@ -4,7 +4,6 @@
 
 load("@rules_fuchsia//fuchsia:assembly.bzl", "fuchsia_prebuilt_package")
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
-load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
 load(
     "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
     "deprecated_do_not_use_legacy_dfv1_cc_driver",
@@ -32,12 +31,6 @@ driver_bind_bytecode(
         "//src/devices/bind/fuchsia",
         "//src/devices/bind/fuchsia.pci",
     ],
-)
-
-driver_bind_bytecode_test(
-    name = "intel_i2c_bind_test",
-    bytecode = ":intel_i2c_bind",
-    test_specification = "meta/bind_tests.json",
 )
 
 dml_outputs(

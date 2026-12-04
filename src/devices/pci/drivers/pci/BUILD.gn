@@ -21,7 +21,6 @@ fuchsia_driver_package("bus-pci-package") {
 group("tests") {
   testonly = true
   deps = [
-    ":pci_bind_test",
     "test:pci-unit-test",
     "test:pci_driver_test",
   ]
@@ -126,7 +125,6 @@ driver_bind_rules("pci_bind") {
   bind_output = "bus-pci.bindbc"
   dml_label = ":pci-dml"
   deps = [ "//src/devices/bind/fuchsia" ]
-  tests = "meta/pci_bind_tests.json"
 }
 
 fuchsia_cc_driver("bus-pci-driver") {

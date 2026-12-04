@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
-load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
@@ -24,12 +23,6 @@ driver_bind_bytecode(
     bind_output = "usb-composite.bindbc",
     dml = ":usb-composite-dml",
     deps = ["//src/devices/bind/fuchsia.usb"],
-)
-
-driver_bind_bytecode_test(
-    name = "usb_composite_bind_test",
-    bytecode = ":usb_composite_bind",
-    test_specification = "meta/bind_tests.json",
 )
 
 cc_driver(

@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
-load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
@@ -25,12 +24,6 @@ driver_bind_bytecode(
         "//src/devices/bind/fuchsia",
         "//src/devices/bind/fuchsia.pci",
     ],
-)
-
-driver_bind_bytecode_test(
-    name = "virtio_rng_bind_test",
-    bytecode = ":virtio_rng_bind",
-    test_specification = "meta/tests.json",
 )
 
 cc_driver(

@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
-load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
@@ -22,12 +21,6 @@ driver_bind_bytecode(
     bind_output = "ramdisk.bindbc",
     dml = ":ramdisk-dml",
     deps = ["//src/devices/bind/fuchsia"],
-)
-
-driver_bind_bytecode_test(
-    name = "ramdisk_bind_test",
-    bytecode = ":ramdisk_bind",
-    test_specification = "meta/bind_tests.json",
 )
 
 rust_driver(

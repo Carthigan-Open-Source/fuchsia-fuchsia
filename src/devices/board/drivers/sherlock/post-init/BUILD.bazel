@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
-load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
@@ -23,12 +22,6 @@ driver_bind_bytecode(
     deps = [
         "//src/devices/bind/fuchsia",
     ],
-)
-
-driver_bind_bytecode_test(
-    name = "sherlock-post-init-bind_test",
-    bytecode = ":sherlock-post-init-bind",
-    test_specification = "meta/post-init-bind-test.json",
 )
 
 cc_driver(

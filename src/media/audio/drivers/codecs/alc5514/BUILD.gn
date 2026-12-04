@@ -9,9 +9,8 @@ fuchsia_driver_package("package") {
   driver_components = [ ":alc5514" ]
 }
 
-# Intentionally empty: bind test migrated to Bazel (`//src/media:bazel_tests`)
-# while unmigrated parent `//src/media/audio/drivers/codecs:tests` still
-# depends on this group.
+# Intentionally empty: kept because unmigrated parent
+# `//src/media/audio/drivers/codecs:tests` still depends on this group.
 group("tests") {
   testonly = true
   deps = []

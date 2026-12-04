@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
-load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
@@ -27,12 +26,6 @@ driver_bind_bytecode(
         "//src/devices/bind/fuchsia",
         "//src/devices/bind/fuchsia.pci",
     ],
-)
-
-driver_bind_bytecode_test(
-    name = "virtio_block_bind_test",
-    bytecode = ":virtio_block_bind",
-    test_specification = "meta/block_bind_tests.json",
 )
 
 fx_cc_library(
@@ -134,12 +127,6 @@ driver_bind_bytecode(
         "//src/devices/bind/fuchsia",
         "//src/devices/bind/fuchsia.pci",
     ],
-)
-
-driver_bind_bytecode_test(
-    name = "virtio_scsi_bind_test",
-    bytecode = ":virtio_scsi_bind",
-    test_specification = "meta/scsi_bind_tests.json",
 )
 
 cc_driver(

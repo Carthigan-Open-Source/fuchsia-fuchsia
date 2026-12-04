@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
-load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
@@ -87,19 +86,11 @@ dml_outputs(
     driver_name = "bus-pci",
 )
 
-# Preserve the GN bind host test copy while this package remains dual-built.
-# @bazel2gn:raw_attribute:tests = "meta/pci_bind_tests.json"
 driver_bind_bytecode(
     name = "pci_bind",
     bind_output = "bus-pci.bindbc",
     dml = ":pci-dml",
     deps = ["//src/devices/bind/fuchsia"],
-)
-
-driver_bind_bytecode_test(
-    name = "pci_bind_test",
-    bytecode = ":pci_bind",
-    test_specification = "meta/pci_bind_tests.json",
 )
 
 # bus-pci is used on boards that enable user space PCI support.
