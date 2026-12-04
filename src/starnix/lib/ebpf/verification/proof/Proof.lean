@@ -3,6 +3,7 @@
 -- found in the LICENSE file.
 
 import Proof.ApiConverterLinkerExec
+import Proof.BackendSatisfiability
 import Proof.LinkerCorrespondence
 import Proof.ScalarAlu
 import Proof.SubsumptionAndTopLevel
@@ -18,6 +19,8 @@ Re-exports all machine-checked proof modules discharging every theorem in
   `link_instructions` length preservation, and `execute_core_loop1` simulation.
 - `Proof.LinkerCorrespondence`: `link_instructions` bytecode-linking
   correspondence (`link_instructions_matches_prog`).
+- `Proof.BackendSatisfiability`: concrete `EbpfMachineBackend` and linked
+  program witness (`backend_simulates_program_satisfiable`).
 - `Proof.ScalarAlu`: soundness and 2-safety relational concretization for
   `U64Range.add_range`, `U64ScalarValueData.add_scalar`, and
   `U64ScalarValueData.bitand_scalar`.

@@ -40,6 +40,7 @@ rust_lean_verification_test(
         "proof/Proof/AluAndJumpSoundness.lean",
         "proof/Proof/ApiConverterLinkerExec.lean",
         "proof/Proof/AtomicPacketSoundness.lean",
+        "proof/Proof/BackendSatisfiability.lean",
         "proof/Proof/ComputationCtxOps.lean",
         "proof/Proof/CondJumpSoundness.lean",
         "proof/Proof/CtxContainers.lean",
