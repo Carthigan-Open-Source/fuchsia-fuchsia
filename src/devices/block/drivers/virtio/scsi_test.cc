@@ -10,9 +10,12 @@
 #include <lib/scsi/controller.h>
 #include <lib/virtio/backends/fake.h>
 
+#include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <zxtest/zxtest.h>
@@ -57,6 +60,7 @@ class FakeBackendForScsi : public virtio::FakeBackend {
       used_offset_ = pa_used - FAKE_BTI_PHYS_ADDR;
       avail_offset_ = pa_avail - FAKE_BTI_PHYS_ADDR;
       desc_offset_ = pa_desc - FAKE_BTI_PHYS_ADDR;
+      last_avail_idx_ = 0;
     }
     return ZX_OK;
   }
@@ -67,10 +71,18 @@ class FakeBackendForScsi : public virtio::FakeBackend {
       return;
     }
 
-    fake_bti_pinned_vmo_info_t vmos[16];
+    fake_bti_pinned_vmo_info_t vmos[2] = {};
     size_t count = 0;
-    zx_status_t status = fake_bti_get_pinned_vmos(fake_bti_, vmos, 16, &count);
-    if (status != ZX_OK || count < 1) {
+    zx_status_t status = fake_bti_get_pinned_vmos(fake_bti_, vmos, std::size(vmos), &count);
+    if (status != ZX_OK) {
+      return;
+    }
+    const size_t returned = std::min(count, std::size(vmos));
+    zx::vmo owned_vmos[2];
+    for (size_t i = 0; i < returned; ++i) {
+      owned_vmos[i].reset(vmos[i].vmo);
+    }
+    if (returned < 2) {
       return;
     }
 
@@ -78,35 +90,94 @@ class FakeBackendForScsi : public virtio::FakeBackend {
       vring_used head;
       struct __PACKED {
         uint8_t header[sizeof(vring_used)];
-        vring_used_elem elements[128];
+        vring_used_elem elements[kRequestRingSize];
       };
     } used;
     union __PACKED Avail {
       vring_avail head;
       struct __PACKED {
         uint8_t header[sizeof(vring_avail)];
-        uint16_t ring[128];
+        uint16_t ring[kRequestRingSize];
       };
     } avail;
 
-    if (zx_vmo_read(vmos[1].vmo, &used, vmos[1].offset + used_offset_, sizeof(used)) != ZX_OK) {
-      return;
-    }
-    if (zx_vmo_read(vmos[1].vmo, &avail, vmos[1].offset + avail_offset_, sizeof(avail)) != ZX_OK) {
+    if (owned_vmos[1].read(&used, vmos[1].offset + used_offset_, sizeof(used)) != ZX_OK ||
+        owned_vmos[1].read(&avail, vmos[1].offset + avail_offset_, sizeof(avail)) != ZX_OK) {
       return;
     }
 
-    while (used.head.idx != avail.head.idx) {
-      size_t index = used.head.idx & (128 - 1);
-      used.elements[index].id = avail.ring[index];
-      used.elements[index].len = 0;
-      ++used.head.idx;
+    bool used_modified = false;
+    while (last_avail_idx_ != avail.head.idx) {
+      const size_t avail_index = last_avail_idx_++ & (kRequestRingSize - 1);
+      const uint16_t head_id = avail.ring[avail_index];
+
+      vring_desc head_desc{};
+      const uint64_t desc_addr = vmos[1].offset + desc_offset_ + head_id * sizeof(vring_desc);
+      if (owned_vmos[1].read(&head_desc, desc_addr, sizeof(head_desc)) == ZX_OK) {
+        last_response_id_ = head_desc.next;
+        if (next_chained_desc_override_.has_value()) {
+          head_desc.flags |= VRING_DESC_F_NEXT;
+          head_desc.next = *std::exchange(next_chained_desc_override_, std::nullopt);
+          owned_vmos[1].write(&head_desc, desc_addr, sizeof(head_desc));
+        } else if (std::exchange(self_loop_next_request_, false)) {
+          head_desc.flags |= VRING_DESC_F_NEXT;
+          head_desc.next = head_id;
+          owned_vmos[1].write(&head_desc, desc_addr, sizeof(head_desc));
+        }
+      }
+
+      last_head_id_ = head_id;
+      if (std::exchange(defer_next_completion_, false)) {
+        has_deferred_request_ = true;
+      } else {
+        used.elements[used.head.idx++ & (kRequestRingSize - 1)] = {.id = head_id, .len = 0};
+        used_modified = true;
+      }
     }
-    zx_vmo_write(vmos[1].vmo, &used, vmos[1].offset + used_offset_, sizeof(used));
+    if (used_modified) {
+      owned_vmos[1].write(&used, vmos[1].offset + used_offset_, sizeof(used));
+    }
   }
+
+  void InjectSpuriousUsedId(uint32_t id) {
+    fake_bti_pinned_vmo_info_t vmos[2] = {};
+    size_t count = 0;
+    ASSERT_OK(fake_bti_get_pinned_vmos(fake_bti_, vmos, std::size(vmos), &count));
+    const size_t returned = std::min(count, std::size(vmos));
+    zx::vmo owned_vmos[2];
+    for (size_t i = 0; i < returned; ++i) {
+      owned_vmos[i].reset(vmos[i].vmo);
+    }
+    ASSERT_GE(returned, 2u);
+
+    union __PACKED Used {
+      vring_used head;
+      struct __PACKED {
+        uint8_t header[sizeof(vring_used)];
+        vring_used_elem elements[kRequestRingSize];
+      };
+    } used;
+    ASSERT_OK(owned_vmos[1].read(&used, vmos[1].offset + used_offset_, sizeof(used)));
+    used.elements[used.head.idx++ & (kRequestRingSize - 1)] = {.id = id, .len = 0};
+    ASSERT_OK(owned_vmos[1].write(&used, vmos[1].offset + used_offset_, sizeof(used)));
+  }
+
+  void DeferNextCompletion() { defer_next_completion_ = true; }
+  uint16_t last_response_id() const { return last_response_id_; }
+
+  void CompleteDeferredRequest() {
+    ASSERT_TRUE(has_deferred_request_);
+    has_deferred_request_ = false;
+    InjectSpuriousUsedId(last_head_id_);
+  }
+
+  void SelfLoopNextRequest() { self_loop_next_request_ = true; }
+  void OverrideNextChainedDesc(uint16_t next_id) { next_chained_desc_override_ = next_id; }
 
   void DeviceReset() override {
     device_reset_called_ = true;
+    last_avail_idx_ = 0;
+    has_deferred_request_ = false;
     if (out_device_reset_called_) {
       *out_device_reset_called_ = true;
     }
@@ -115,11 +186,20 @@ class FakeBackendForScsi : public virtio::FakeBackend {
   bool device_reset_called() const { return device_reset_called_; }
   void clear_device_reset_called() { device_reset_called_ = false; }
 
+  static constexpr size_t kRequestRingSize = 128;
+
  private:
   zx_handle_t fake_bti_ = ZX_HANDLE_INVALID;
   size_t desc_offset_ = 0;
   size_t avail_offset_ = 0;
   size_t used_offset_ = 0;
+  uint16_t last_avail_idx_ = 0;
+  uint16_t last_head_id_ = 0;
+  uint16_t last_response_id_ = 0;
+  bool defer_next_completion_ = false;
+  bool has_deferred_request_ = false;
+  bool self_loop_next_request_ = false;
+  std::optional<uint16_t> next_chained_desc_override_;
   bool device_reset_called_ = false;
   bool* out_device_reset_called_ = nullptr;
 };
@@ -229,18 +309,16 @@ TEST(ScsiTest, QueueCommandScsiRequest) {
 
   block_server::Request request = {
       .request_id = 1,
-      .operation =
-          {
-              .tag = block_server::Operation::Tag::Read,
-              .read =
-                  {
-                      .device_block_offset = 0,
-                      .block_count = 1,
-                      ._unused = 0,
-                      .vmo_offset = 0,
-                      .options = {},
-                  },
+      .operation = {
+          .tag = block_server::Operation::Tag::Read,
+          .read = {
+              .device_block_offset = 0,
+              .block_count = 1,
+              ._unused = 0,
+              .vmo_offset = 0,
+              .options = {},
           },
+      },
       .trace_flow_id = 0,
       .vmo = vmo.borrow(),
   };
@@ -323,18 +401,16 @@ TEST(ScsiTest, DriverExecuteCommandsAsync) {
 
   block_server::Request request = {
       .request_id = 1,
-      .operation =
-          {
-              .tag = block_server::Operation::Tag::Read,
-              .read =
-                  {
-                      .device_block_offset = 0,
-                      .block_count = 1,
-                      ._unused = 0,
-                      .vmo_offset = 0,
-                      .options = {},
-                  },
+      .operation = {
+          .tag = block_server::Operation::Tag::Read,
+          .read = {
+              .device_block_offset = 0,
+              .block_count = 1,
+              ._unused = 0,
+              .vmo_offset = 0,
+              .options = {},
           },
+      },
       .trace_flow_id = 0,
       .vmo = vmo.borrow(),
   };
@@ -403,18 +479,16 @@ TEST(ScsiTest, ReleaseCompletesPendingScsiRequest) {
 
   block_server::Request request = {
       .request_id = 1,
-      .operation =
-          {
-              .tag = block_server::Operation::Tag::Read,
-              .read =
-                  {
-                      .device_block_offset = 0,
-                      .block_count = 1,
-                      ._unused = 0,
-                      .vmo_offset = 0,
-                      .options = {},
-                  },
+      .operation = {
+          .tag = block_server::Operation::Tag::Read,
+          .read = {
+              .device_block_offset = 0,
+              .block_count = 1,
+              ._unused = 0,
+              .vmo_offset = 0,
+              .options = {},
           },
+      },
       .trace_flow_id = 0,
       .vmo = vmo.borrow(),
   };
@@ -515,18 +589,16 @@ TEST(ScsiTest, DriverStopDrainsPendingRequests) {
 
   block_server::Request request = {
       .request_id = 1,
-      .operation =
-          {
-              .tag = block_server::Operation::Tag::Read,
-              .read =
-                  {
-                      .device_block_offset = 0,
-                      .block_count = 1,
-                      ._unused = 0,
-                      .vmo_offset = 0,
-                      .options = {},
-                  },
+      .operation = {
+          .tag = block_server::Operation::Tag::Read,
+          .read = {
+              .device_block_offset = 0,
+              .block_count = 1,
+              ._unused = 0,
+              .vmo_offset = 0,
+              .options = {},
           },
+      },
       .trace_flow_id = 0,
       .vmo = vmo.borrow(),
   };
@@ -758,6 +830,94 @@ TEST(ScsiTest, ReleaseWhileWaitingForIoSlot) {
   EXPECT_TRUE(blocked_callback_called);
   EXPECT_EQ(blocked_callback_status, ZX_ERR_IO_NOT_PRESENT);
   EXPECT_EQ(scsi->active_ios(), 0u);
+}
+
+TEST(ScsiTest, IrqRingUpdateAbortsMalformedRequestChains) {
+  fdf_testing::ScopedGlobalLogger logger;
+  zx::bti bti;
+  ASSERT_OK(fake_bti_create(bti.reset_and_get_address()));
+  auto backend = std::make_unique<FakeBackendForScsi>(bti.get());
+  FakeBackendForScsi* backend_ptr = backend.get();
+  virtio::ScsiDevice scsi(/*scsi_driver=*/nullptr, std::move(bti), std::move(backend));
+  ASSERT_OK(scsi.Init());
+
+  backend_ptr->InjectSpuriousUsedId(0);
+  scsi.IrqRingUpdate();
+  EXPECT_EQ(scsi.active_ios(), 0u);
+
+  uint8_t cdb_bytes[6] = {0};
+  iovec cdb = {cdb_bytes, sizeof(cdb_bytes)};
+
+  backend_ptr->DeferNextCompletion();
+  bool first_invoked = false;
+  zx_status_t first_status = ZX_ERR_INTERNAL;
+  scsi.QueueCommand(
+      /*target=*/0, /*lun=*/0, cdb, /*is_write=*/false, zx::unowned_vmo(), 0, 0,
+      [&](zx_status_t status) {
+        first_invoked = true;
+        first_status = status;
+      },
+      /*data=*/nullptr, /*vmar_mapped=*/false);
+  EXPECT_EQ(scsi.active_ios(), 1u);
+
+  // Spurious out-of-bounds and in-flight non-head descriptor IDs must be ignored.
+  backend_ptr->InjectSpuriousUsedId(static_cast<uint32_t>(FakeBackendForScsi::kRequestRingSize));
+  backend_ptr->InjectSpuriousUsedId(backend_ptr->last_response_id());
+  scsi.IrqRingUpdate();
+  EXPECT_FALSE(first_invoked);
+  EXPECT_EQ(scsi.active_ios(), 1u);
+
+  backend_ptr->CompleteDeferredRequest();
+  scsi.IrqRingUpdate();
+  EXPECT_TRUE(first_invoked);
+  EXPECT_OK(first_status);
+  EXPECT_EQ(scsi.active_ios(), 0u);
+
+  backend_ptr->SelfLoopNextRequest();
+  bool malformed_invoked = false;
+  zx_status_t malformed_status = ZX_OK;
+  scsi.QueueCommand(
+      /*target=*/0, /*lun=*/0, cdb, /*is_write=*/false, zx::unowned_vmo(), 0, 0,
+      [&](zx_status_t status) {
+        malformed_invoked = true;
+        malformed_status = status;
+      },
+      /*data=*/nullptr, /*vmar_mapped=*/false);
+  scsi.IrqRingUpdate();
+  EXPECT_TRUE(malformed_invoked);
+  EXPECT_STATUS(malformed_status, ZX_ERR_IO);
+  EXPECT_EQ(scsi.active_ios(), 0u);
+
+  backend_ptr->OverrideNextChainedDesc(static_cast<uint16_t>(FakeBackendForScsi::kRequestRingSize));
+  bool oob_invoked = false;
+  zx_status_t oob_status = ZX_OK;
+  scsi.QueueCommand(
+      /*target=*/0, /*lun=*/0, cdb, /*is_write=*/false, zx::unowned_vmo(), 0, 0,
+      [&](zx_status_t status) {
+        oob_invoked = true;
+        oob_status = status;
+      },
+      /*data=*/nullptr, /*vmar_mapped=*/false);
+  scsi.IrqRingUpdate();
+  EXPECT_TRUE(oob_invoked);
+  EXPECT_STATUS(oob_status, ZX_ERR_IO);
+  EXPECT_EQ(scsi.active_ios(), 0u);
+
+  // Verify a subsequent healthy command still completes with ZX_OK.
+  bool recovery_invoked = false;
+  zx_status_t recovery_status = ZX_ERR_INTERNAL;
+  scsi.QueueCommand(
+      /*target=*/0, /*lun=*/0, cdb, /*is_write=*/false, zx::unowned_vmo(), 0, 0,
+      [&](zx_status_t status) {
+        recovery_invoked = true;
+        recovery_status = status;
+      },
+      /*data=*/nullptr, /*vmar_mapped=*/false);
+  scsi.IrqRingUpdate();
+  EXPECT_TRUE(recovery_invoked);
+  EXPECT_OK(recovery_status);
+  EXPECT_EQ(scsi.active_ios(), 0u);
+  scsi.Release();
 }
 
 }  // anonymous namespace

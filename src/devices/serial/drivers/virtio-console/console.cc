@@ -161,8 +161,6 @@ zx_status_t ConsoleDevice::Init() TA_NO_THREAD_SAFETY_ANALYSIS {
     TransferDescriptor* desc = port0_receive_buffer_.GetDescriptor(i);
     QueueTransfer(&port0_receive_queue_, desc->phys, desc->total_len, /*write*/ false);
   }
-  // Notify the device
-  port0_receive_queue_.Kick();
 
   if (zx_status_t status = port0_transmit_queue_.Init(1, kDescriptors); status != ZX_OK) {
     zxlogf(ERROR, "Failed to initialize transmit queue: %s", zx_status_get_string(status));
@@ -204,6 +202,13 @@ zx_status_t ConsoleDevice::Init() TA_NO_THREAD_SAFETY_ANALYSIS {
   StartIrqThread();
   DriverStatusOk();
 
+  // VIRTIO 1.x Section 3.1.1: the driver must not notify the device of available buffers before
+  // setting DRIVER_OK.
+  {
+    fbl::AutoLock a(&request_lock_);
+    port0_receive_queue_.Kick();
+  }
+
   zxlogf(TRACE, "exit");
   return ZX_OK;
 }
@@ -231,17 +236,26 @@ void ConsoleDevice::IrqRingUpdate() {
     uint32_t remain = elem->len;
 
     for (;;) {
+      if (!desc) {
+        zxlogf(ERROR, "Invalid descriptor index %u in receive queue", index);
+        break;
+      }
       bool has_next = desc->flags & VRING_DESC_F_NEXT;
       uint16_t next = desc->next;
+      uintptr_t addr = desc->addr;
 
-      TransferDescriptor* trans = port0_receive_buffer_.PhysicalToDescriptor(desc->addr);
+      if (!port0_receive_queue_.FreeDesc(index)) {
+        break;
+      }
 
-      trans->processed_len = 0;
-      trans->used_len = std::min(trans->total_len, remain);
-      remain -= trans->used_len;
-      port0_receive_descriptors_.Add(trans);
+      TransferDescriptor* trans = port0_receive_buffer_.PhysicalToDescriptor(addr);
+      if (trans && !trans->InContainer()) {
+        trans->processed_len = 0;
+        trans->used_len = std::min(trans->total_len, remain);
+        remain -= trans->used_len;
+        port0_receive_descriptors_.Add(trans);
+      }
 
-      port0_receive_queue_.FreeDesc(index);
       if (!has_next)
         break;
 
@@ -256,14 +270,23 @@ void ConsoleDevice::IrqRingUpdate() {
     vring_desc* desc = port0_transmit_queue_.DescFromIndex(index);
 
     for (;;) {
+      if (!desc) {
+        zxlogf(ERROR, "Invalid descriptor index %u in transmit queue", index);
+        break;
+      }
       bool has_next = desc->flags & VRING_DESC_F_NEXT;
       uint16_t next = desc->next;
+      uintptr_t addr = desc->addr;
 
-      TransferDescriptor* trans = port0_transmit_buffer_.PhysicalToDescriptor(desc->addr);
+      if (!port0_transmit_queue_.FreeDesc(index)) {
+        break;
+      }
 
-      port0_transmit_descriptors_.Add(trans);
+      TransferDescriptor* trans = port0_transmit_buffer_.PhysicalToDescriptor(addr);
+      if (trans && !trans->InContainer()) {
+        port0_transmit_descriptors_.Add(trans);
+      }
 
-      port0_transmit_queue_.FreeDesc(index);
       if (!has_next)
         break;
 

@@ -70,7 +70,9 @@ test("test") {
   sources = [ "test.cc" ]
   deps = [
     ":common",
+    "//sdk/lib/driver/testing/cpp:scoped_global_logger",
     "//src/devices/bin/driver_runtime",
+    "//src/devices/testing/fake-bti",
     "//zircon/system/ulib/zxtest",
   ]
 }
@@ -78,4 +80,9 @@ test("test") {
 fuchsia_unittest_package("test_package") {
   package_name = "virtio-socket-tests"
   deps = [ ":test" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }

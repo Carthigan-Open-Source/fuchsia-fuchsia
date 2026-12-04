@@ -13,6 +13,7 @@
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/pci/constants.h>
 #include <lib/sync/completion.h>
+#include <lib/virtio/backends/fake.h>
 #include <lib/virtio/backends/pci.h>
 #include <lib/virtio/driver_utils_dfv1.h>
 #include <lib/virtio/ring.h>
@@ -21,6 +22,8 @@
 #include <unistd.h>
 #include <zircon/errors.h>
 #include <zircon/status.h>
+
+#include <optional>
 
 #include <ddktl/device.h>
 #include <virtio/virtio.h>
@@ -809,6 +812,147 @@ TEST_F(VirtioTests, LegacyMsiX) {
   ASSERT_EQ(value, virtio::PciBackend::kMsiConfigVector);
   value = bars()[kLegacyBar]->Read16(VIRTIO_PCI_MSI_QUEUE_VECTOR);
   ASSERT_EQ(value, virtio::PciBackend::kMsiQueueVector);
+}
+
+class FakeRingBackend : public virtio::FakeBackend {
+ public:
+  explicit FakeRingBackend(uint16_t queue_size) : virtio::FakeBackend({{0, queue_size}}) {}
+};
+
+class FakeRingDevice : public virtio::Device {
+ public:
+  FakeRingDevice(zx::bti bti, uint16_t queue_size)
+      : virtio::Device(std::move(bti), std::make_unique<FakeRingBackend>(queue_size)) {}
+
+  zx_status_t Init() final { return ring_.Init(0); }
+  void IrqRingUpdate() final {}
+  void IrqConfigChange() final {}
+  const char* tag() const final { return "ring-test"; }
+
+  virtio::Ring& ring() { return ring_; }
+
+ private:
+  virtio::Ring ring_{this};
+};
+
+class RingTests : public zxtest::Test {
+ protected:
+  static constexpr uint16_t kRingSize = 4;
+
+  void SetUp() override {
+    zx::result bti = fake_bti::CreateFakeBti();
+    ASSERT_OK(bti);
+    device_.emplace(std::move(*bti), kRingSize);
+    ASSERT_OK(device_->Init());
+  }
+
+  virtio::Ring& ring() { return device_->ring(); }
+  vring& vr() { return device_->ring().vring_unsafe(); }
+
+ private:
+  std::optional<FakeRingDevice> device_;
+};
+
+TEST_F(RingTests, FreeDescRejectsOutOfBoundsAndDoubleFree) {
+  ASSERT_EQ(vr().free_count, kRingSize);
+  ASSERT_EQ(vr().free_list, 3u);
+
+  // Out-of-bounds indices must be rejected without modifying the free list.
+  EXPECT_FALSE(ring().FreeDesc(kRingSize));
+  EXPECT_FALSE(ring().FreeDesc(0xffff));
+  EXPECT_EQ(vr().free_count, kRingSize);
+  EXPECT_EQ(vr().free_list, 3u);
+
+  // Freeing an already-free descriptor must be rejected.
+  EXPECT_FALSE(ring().FreeDesc(0));
+  EXPECT_EQ(vr().free_count, kRingSize);
+  EXPECT_EQ(vr().free_list, 3u);
+
+  // Allocate one descriptor, free it once (succeeds), then free it again (rejected).
+  uint16_t head = 0;
+  ASSERT_NOT_NULL(ring().AllocDescChain(1, &head));
+  EXPECT_EQ(head, 3u);
+  EXPECT_EQ(vr().free_count, 3u);
+
+  EXPECT_TRUE(ring().FreeDesc(head));
+  EXPECT_EQ(vr().free_count, kRingSize);
+  EXPECT_EQ(vr().free_list, head);
+
+  EXPECT_FALSE(ring().FreeDesc(head));
+  EXPECT_EQ(vr().free_count, kRingSize);
+  EXPECT_EQ(vr().free_list, head);
+}
+
+TEST_F(RingTests, FreeDescChainHandlesMalformedChains) {
+  // Cyclic chain stops on the already-freed descriptor after freeing the head.
+  uint16_t head = 0;
+  ASSERT_NOT_NULL(ring().AllocDescChain(2, &head));
+  vr().desc[head].next = head;
+  auto cyclic_result = ring().FreeDescChain(head);
+  EXPECT_TRUE(cyclic_result.freed_head);
+  EXPECT_FALSE(cyclic_result.chain_valid);
+  EXPECT_EQ(vr().free_count, 3u);
+
+  // Reclaim the remaining descriptor directly and verify a valid 2-descriptor chain.
+  const uint16_t orphan = (head == 3u) ? 2u : 3u;
+  EXPECT_TRUE(ring().FreeDesc(orphan));
+  ASSERT_EQ(vr().free_count, kRingSize);
+
+  ASSERT_NOT_NULL(ring().AllocDescChain(2, &head));
+  auto valid_result = ring().FreeDescChain(head);
+  EXPECT_TRUE(valid_result.freed_head);
+  EXPECT_TRUE(valid_result.chain_valid);
+  EXPECT_EQ(vr().free_count, kRingSize);
+
+  // Out-of-bounds head fails without freeing anything.
+  auto oob_result = ring().FreeDescChain(kRingSize);
+  EXPECT_FALSE(oob_result.freed_head);
+  EXPECT_FALSE(oob_result.chain_valid);
+}
+
+TEST_F(RingTests, AllocDescChainIgnoresDmaTamperedFreeDescNext) {
+  // Simulate a malicious device overwriting next links in DMA-shared descriptor memory.
+  vr().desc[3].next = 200;
+  vr().desc[2].next = 300;
+
+  uint16_t head = 0;
+  vring_desc* desc = ring().AllocDescChain(2, &head);
+  ASSERT_NOT_NULL(desc);
+  EXPECT_EQ(head, 3u);
+  EXPECT_EQ(vr().desc[3].next, 2u);
+  EXPECT_TRUE(vr().desc[3].flags & VRING_DESC_F_NEXT);
+  EXPECT_EQ(vr().desc[2].next, 0u);
+  EXPECT_FALSE(vr().desc[2].flags & VRING_DESC_F_NEXT);
+  EXPECT_EQ(vr().free_list, 1u);
+  EXPECT_EQ(vr().free_count, 2u);
+}
+
+TEST_F(RingTests, IrqRingUpdateSkipsOutOfBoundsUsedIds) {
+  uint16_t valid_head = 0;
+  ASSERT_NOT_NULL(ring().AllocDescChain(1, &valid_head));
+  ring().SubmitChain(valid_head);
+
+  vr().used->ring[0] = {.id = kRingSize, .len = 64};
+  // 0x10000 would alias index 0 if narrowed to uint16_t before bounds checking.
+  vr().used->ring[1] = {.id = 0x10000u, .len = 64};
+  vr().used->ring[2] = {.id = valid_head, .len = 128};
+  vr().used->idx = 3;
+
+  uint32_t callback_count = 0;
+  uint32_t observed_id = 0xffff;
+  uint32_t observed_len = 0;
+  ring().IrqRingUpdate([&](vring_used_elem* elem) {
+    ++callback_count;
+    observed_id = elem->id;
+    observed_len = elem->len;
+    EXPECT_TRUE(ring().FreeDesc(static_cast<uint16_t>(elem->id)));
+  });
+
+  EXPECT_EQ(callback_count, 1u);
+  EXPECT_EQ(observed_id, valid_head);
+  EXPECT_EQ(observed_len, 128u);
+  EXPECT_EQ(vr().last_used, 3u);
+  EXPECT_EQ(vr().free_count, kRingSize);
 }
 
 int main(int argc, char* argv[]) {

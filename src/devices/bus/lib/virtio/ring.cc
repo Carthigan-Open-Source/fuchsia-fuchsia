@@ -13,6 +13,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <algorithm>
+
 #include <fbl/algorithm.h>
 
 #include "src/graphics/display/lib/driver-framework-migration-utils/logging/zxlogf.h"
@@ -29,24 +31,20 @@ void virtio_dump_desc(const struct vring_desc* desc) {
 
 Ring::Ring(Device* device) : device_(device) {}
 
-Ring::Ring(Ring&& other) noexcept {
-  index_ = other.index_;
-  device_ = other.device_;
-  other.device_ = nullptr;
-  ring_buffer_ = std::move(other.ring_buffer_);
-  ring_ = other.ring_;
-  other.ring_ = vring{};
-}
+Ring::Ring(Ring&& other) noexcept { *this = std::move(other); }
 
 Ring::~Ring() = default;
 
 Ring& Ring::operator=(Ring&& other) noexcept {
-  index_ = other.index_;
-  device_ = other.device_;
-  other.device_ = nullptr;
-  ring_buffer_ = std::move(other.ring_buffer_);
-  ring_ = other.ring_;
-  other.ring_ = vring{};
+  if (this != &other) {
+    index_ = other.index_;
+    device_ = other.device_;
+    other.device_ = nullptr;
+    ring_buffer_ = std::move(other.ring_buffer_);
+    free_desc_next_ = std::move(other.free_desc_next_);
+    ring_ = other.ring_;
+    other.ring_ = vring{};
+  }
   return *this;
 }
 
@@ -95,8 +93,12 @@ zx_status_t Ring::Init(uint16_t index, uint16_t count) {
 
   /* initialize the ring */
   vring_init(&ring_, count, ring_buffer_->virt(), zx_system_get_page_size());
-  ring_.free_list = 0xffff;
+  ring_.free_list = kDescFreeListEnd;
   ring_.free_count = 0;
+
+  static_assert(kMaxRingSize < kDescAllocated);
+  free_desc_next_ = std::make_unique<uint16_t[]>(count);
+  std::fill_n(free_desc_next_.get(), count, kDescAllocated);
 
   /* add all the descriptors to the free list */
   for (uint16_t i = 0; i < count; i++) {
@@ -112,15 +114,21 @@ zx_status_t Ring::Init(uint16_t index, uint16_t count) {
   return ZX_OK;
 }
 
-void Ring::FreeDesc(uint16_t desc_index) {
+bool Ring::FreeDesc(uint16_t desc_index) {
   zxlogf(TRACE, "%s: index %u free_count %u", __func__, desc_index, ring_.free_count);
   if (!IsValidDescIndex(desc_index)) {
     zxlogf(ERROR, "%s: index %u out of bounds (ring size %u)", __func__, desc_index, ring_.num);
-    return;
+    return false;
   }
+  if (free_desc_next_[desc_index] != kDescAllocated) {
+    zxlogf(ERROR, "%s: descriptor %u is already free", __func__, desc_index);
+    return false;
+  }
+  free_desc_next_[desc_index] = ring_.free_list;
   ring_.desc[desc_index].next = ring_.free_list;
   ring_.free_list = desc_index;
   ring_.free_count++;
+  return true;
 }
 
 struct vring_desc* Ring::AllocDescChain(uint16_t count, uint16_t* start_index) {
@@ -128,18 +136,24 @@ struct vring_desc* Ring::AllocDescChain(uint16_t count, uint16_t* start_index) {
     return nullptr;
   }
 
-  uint16_t head_index = ring_.free_list;
+  const uint16_t head_index = ring_.free_list;
   uint16_t curr_index = head_index;
-
   // Mark all but the last descriptor as part of the sequence.
   for (uint16_t i = 0; i < count - 1; i++) {
-    assert(curr_index < ring_.num);
+    assert(IsValidDescIndex(curr_index));
+    const uint16_t next_index = free_desc_next_[curr_index];
+    assert(next_index != kDescAllocated);
+    free_desc_next_[curr_index] = kDescAllocated;
     ring_.desc[curr_index].flags |= VRING_DESC_F_NEXT;
-    curr_index = ring_.desc[curr_index].next;
+    ring_.desc[curr_index].next = next_index;
+    curr_index = next_index;
   }
-  assert(curr_index < ring_.num);
 
-  ring_.free_list = ring_.desc[curr_index].next;
+  assert(IsValidDescIndex(curr_index));
+  const uint16_t new_free_head = free_desc_next_[curr_index];
+  assert(new_free_head != kDescAllocated);
+  free_desc_next_[curr_index] = kDescAllocated;
+  ring_.free_list = new_free_head;
   // Clear the flag to signal the end of the sequence.
   ring_.desc[curr_index].flags &= static_cast<uint16_t>(~VRING_DESC_F_NEXT);
   ring_.desc[curr_index].next = 0;
@@ -150,6 +164,19 @@ struct vring_desc* Ring::AllocDescChain(uint16_t count, uint16_t* start_index) {
   }
 
   return &ring_.desc[head_index];
+}
+
+Ring::FreeChainResult Ring::FreeDescChain(uint16_t head_index) {
+  return FreeDescChain(head_index, [](const vring_desc&) {});
+}
+
+void Ring::LogInvalidUsedElemId(uint32_t id) const {
+  zxlogf(ERROR, "IrqRingUpdate: used element id %u out of bounds (ring size %u)", id, ring_.num);
+}
+
+void Ring::LogInvalidChainedDescIndex(uint16_t index) const {
+  zxlogf(ERROR, "FreeDescChain: descriptor index %u out of bounds (ring size %u)", index,
+         ring_.num);
 }
 
 void Ring::SubmitChain(uint16_t desc_index) {

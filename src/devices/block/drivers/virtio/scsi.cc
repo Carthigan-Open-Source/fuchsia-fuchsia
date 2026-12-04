@@ -71,6 +71,7 @@ void ScsiDevice::FreeIO(scsi_io_slot* io_slot) {
   // The callback must be invoked before the slot is freed.
   ZX_DEBUG_ASSERT(!io_slot->callback);
   io_slot->trim_data_vmo.reset();
+  io_slot->head_desc = nullptr;
   io_slot->callback = nullptr;
   io_slot->avail = true;
   active_ios_--;
@@ -135,82 +136,76 @@ void ScsiDevice::IrqRingUpdate() {
     if (released_) {
       return;
     }
-    auto index = static_cast<uint16_t>(elem->id);
-    vring_desc const* tail_desc = nullptr;
+    const uint16_t head_index = static_cast<uint16_t>(elem->id);
+    const vring_desc* head_desc = request_queue_.DescFromIndex(head_index);
+    ZX_DEBUG_ASSERT(head_desc != nullptr);
 
-    // Reclaim the entire descriptor chain.
-    for (;;) {
-      vring_desc const* desc = request_queue_.DescFromIndex(index);
-      if (!desc) {
-        fdf::error("Invalid descriptor index {} in used ring", index);
-        break;
-      }
-      const bool has_next = desc->flags & VRING_DESC_F_NEXT;
-      const auto next = desc->next;
-
-      this->request_queue_.FreeDesc(index);
-      if (!has_next) {
-        tail_desc = desc;
-        break;
-      }
-      index = next;
-    }
-    desc_cv_.Broadcast();
-    if (!tail_desc) {
-      return;
-    }
-    // Search for the IO that just completed, using tail_desc.
+    scsi_io_slot* matched_slot = nullptr;
     for (int i = 0; i < MAX_IOS; i++) {
       scsi_io_slot* io_slot = &scsi_io_slot_table_[i];
-      if (io_slot->avail)
-        continue;
-      if (io_slot->tail_desc == tail_desc) {
-        // Capture response before freeing iobuffer.
-        zx_status_t status;
-        if (io_slot->response->response || io_slot->response->status) {
-          if (io_slot->response->sense_len == sizeof(scsi::FixedFormatSenseDataHeader) &&
-              reinterpret_cast<scsi::FixedFormatSenseDataHeader*>(io_slot->response->sense)
-                      ->sense_key() == scsi::SenseKey::UNIT_ATTENTION) {
-            status = ZX_ERR_UNAVAILABLE;
-          } else {
-            status = ZX_ERR_INTERNAL;
-          }
-        } else {
-          status = ZX_OK;
-        }
-
-        // If Read, copy data from iobuffer to the iovec.
-        const bool read_success = status == ZX_OK && !io_slot->is_write && io_slot->transfer_bytes;
-        if (read_success) {
-          memcpy(io_slot->data, io_slot->data_in_region, io_slot->transfer_bytes);
-        }
-
-        // Undo previous zx_vmar_map or free temp buffer (allocated if offset, length were not page
-        // aligned).
-        if (io_slot->data_vmo->is_valid()) {
-          if (io_slot->vmar_mapped) {
-            status = zx_vmar_unmap(zx_vmar_root_self(), reinterpret_cast<zx_vaddr_t>(io_slot->data),
-                                   io_slot->transfer_bytes);
-          } else {
-            if (read_success) {
-              status = zx_vmo_write(io_slot->data_vmo->get(), io_slot->data,
-                                    io_slot->vmo_offset_bytes, io_slot->transfer_bytes);
-            }
-            free(io_slot->data);
-          }
-        }
-
-        fit::callback<void(zx_status_t)> callback = std::move(io_slot->callback);
-        FreeIO(io_slot);
-        lock_.Release();
-        if (callback) {
-          callback(status);
-        }
-        lock_.Acquire();
-        return;
+      if (!io_slot->avail && io_slot->head_desc == head_desc) {
+        matched_slot = io_slot;
+        break;
       }
     }
-    ZX_DEBUG_ASSERT(false);  // Unexpected.
+    if (!matched_slot) {
+      fdf::error("Unexpected descriptor index {} in used ring", head_index);
+      return;
+    }
+
+    // Reclaim the entire descriptor chain.
+    const bool chain_valid = request_queue_.FreeDescChain(head_index).chain_valid;
+    desc_cv_.Broadcast();
+
+    // Capture response before freeing iobuffer.
+    zx_status_t status;
+    if (!chain_valid) {
+      status = ZX_ERR_IO;
+    } else if (matched_slot->response->response || matched_slot->response->status) {
+      if (matched_slot->response->sense_len == sizeof(scsi::FixedFormatSenseDataHeader) &&
+          reinterpret_cast<scsi::FixedFormatSenseDataHeader*>(matched_slot->response->sense)
+                  ->sense_key() == scsi::SenseKey::UNIT_ATTENTION) {
+        status = ZX_ERR_UNAVAILABLE;
+      } else {
+        status = ZX_ERR_INTERNAL;
+      }
+    } else {
+      status = ZX_OK;
+    }
+
+    // If Read, copy data from iobuffer to the iovec.
+    const bool read_success =
+        status == ZX_OK && !matched_slot->is_write && matched_slot->transfer_bytes;
+    if (read_success) {
+      memcpy(matched_slot->data, matched_slot->data_in_region, matched_slot->transfer_bytes);
+    }
+
+    // Undo previous zx_vmar_map or free temp buffer (allocated if offset, length were not page
+    // aligned).
+    if (matched_slot->data_vmo->is_valid()) {
+      if (matched_slot->vmar_mapped) {
+        const zx_status_t unmap_status =
+            zx_vmar_unmap(zx_vmar_root_self(), reinterpret_cast<zx_vaddr_t>(matched_slot->data),
+                          matched_slot->transfer_bytes);
+        if (status == ZX_OK) {
+          status = unmap_status;
+        }
+      } else {
+        if (read_success) {
+          status = zx_vmo_write(matched_slot->data_vmo->get(), matched_slot->data,
+                                matched_slot->vmo_offset_bytes, matched_slot->transfer_bytes);
+        }
+        free(matched_slot->data);
+      }
+    }
+
+    fit::callback<void(zx_status_t)> callback = std::move(matched_slot->callback);
+    FreeIO(matched_slot);
+    lock_.Release();
+    if (callback) {
+      callback(status);
+    }
+    lock_.Acquire();
   };
 
   // Tell the ring to find free chains and hand it back to our lambda.
@@ -576,7 +571,6 @@ void ScsiDevice::QueueCommand(uint8_t target, uint16_t lun, iovec cdb, bool is_w
   FillLUNStructure(req, target, lun);
   req->id = scsi_transport_tag_++;
 
-  vring_desc* tail_desc;
   request_desc->addr = request_buffers->phys() + request_offset;
   request_desc->len = sizeof(*req);
   request_desc->flags = VRING_DESC_F_NEXT;
@@ -602,9 +596,6 @@ void ScsiDevice::QueueCommand(uint8_t target, uint16_t lun, iovec cdb, bool is_w
     data_in_desc->addr = request_buffers->phys() + data_in_offset;
     data_in_desc->len = static_cast<uint32_t>(data_in.iov_len);
     data_in_desc->flags = VRING_DESC_F_WRITE;
-    tail_desc = data_in_desc;
-  } else {
-    tail_desc = response_desc;
   }
 
   io_slot->data_vmo = data_vmo;
@@ -613,7 +604,7 @@ void ScsiDevice::QueueCommand(uint8_t target, uint16_t lun, iovec cdb, bool is_w
   io_slot->is_write = is_write;
   io_slot->data = data;
   io_slot->vmar_mapped = vmar_mapped;
-  io_slot->tail_desc = tail_desc;
+  io_slot->head_desc = request_desc;
   io_slot->data_in_region = data_in_region;
   io_slot->callback = std::move(cb);
   io_slot->request_buffers = request_buffers;

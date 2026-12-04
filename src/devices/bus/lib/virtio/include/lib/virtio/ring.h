@@ -8,6 +8,7 @@
 #include <lib/memory_barriers/memory_barriers.h>
 #include <zircon/types.h>
 
+#include <cstdint>
 #include <memory>
 
 #include <virtio/virtio_ring.h>
@@ -31,7 +32,18 @@ class Ring {
   zx_status_t Init(uint16_t index);
   zx_status_t Init(uint16_t index, uint16_t count);
 
-  void FreeDesc(uint16_t desc_index);
+  struct FreeChainResult {
+    bool freed_head = false;
+    bool chain_valid = false;
+  };
+
+  // Returns false if |desc_index| is out of bounds or not currently allocated.
+  bool FreeDesc(uint16_t desc_index);
+  // Frees a descriptor chain starting at |head_index|, invoking |on_desc| on each
+  // valid descriptor before freeing it. Stops on out-of-bounds or already-free indices.
+  template <typename OnDesc>
+  FreeChainResult FreeDescChain(uint16_t head_index, OnDesc&& on_desc);
+  FreeChainResult FreeDescChain(uint16_t head_index);
   struct vring_desc* AllocDescChain(uint16_t count, uint16_t* start_index);
   void SubmitChain(uint16_t desc_index);
   void Kick();
@@ -70,9 +82,21 @@ class Ring {
   vring& vring_unsafe() { return ring_; }
 
  private:
+  // VIRTIO 1.4 Section 2.7 caps power-of-two split-virtqueue sizes at 32768.
+  static constexpr uint16_t kMaxRingSize = 32768;
+  // Driver-internal free-list sentinels above kMaxRingSize (0xffff matches vring_init).
+  static constexpr uint16_t kDescAllocated = 0xfffe;
+  static constexpr uint16_t kDescFreeListEnd = 0xffff;
+
+  void LogInvalidUsedElemId(uint32_t id) const;
+  void LogInvalidChainedDescIndex(uint16_t index) const;
+
   Device* device_ = nullptr;
 
   std::unique_ptr<dma_buffer::ContiguousBuffer> ring_buffer_;
+  // Mirrors free-list links in host memory so DMA writes to ring_.desc cannot
+  // corrupt descriptor allocation, and marks allocated slots with kDescAllocated.
+  std::unique_ptr<uint16_t[]> free_desc_next_;
 
   uint16_t index_ = 0;
 
@@ -97,13 +121,43 @@ inline void Ring::IrqRingUpdate(T free_chain) {
   for (; i != cur_idx; ++i) {
     // TRACEF("looking at idx %u\n", i);
 
-    struct vring_used_elem* used_elem = &ring_.used->ring[i & ring_.num_mask];
-    // TRACEF("used chain id %u, len %u\n", used_elem->id, used_elem->len);
+    struct vring_used_elem used_elem = ring_.used->ring[i & ring_.num_mask];
+    // TRACEF("used chain id %u, len %u\n", used_elem.id, used_elem.len);
+    if (used_elem.id >= ring_.num) {
+      LogInvalidUsedElemId(used_elem.id);
+      continue;
+    }
 
     // free the chain
-    free_chain(used_elem);
+    free_chain(&used_elem);
   }
   ring_.last_used = i;
+}
+
+template <typename OnDesc>
+inline Ring::FreeChainResult Ring::FreeDescChain(uint16_t head_index, OnDesc&& on_desc) {
+  FreeChainResult result;
+  uint16_t index = head_index;
+  for (;;) {
+    struct vring_desc* desc = DescFromIndex(index);
+    if (!desc) {
+      LogInvalidChainedDescIndex(index);
+      return result;
+    }
+    const bool has_next = (desc->flags & VRING_DESC_F_NEXT) != 0;
+    const uint16_t next = desc->next;
+    on_desc(*desc);
+
+    if (!FreeDesc(index)) {
+      return result;
+    }
+    result.freed_head = true;
+    if (!has_next) {
+      result.chain_valid = true;
+      return result;
+    }
+    index = next;
+  }
 }
 
 void virtio_dump_desc(const struct vring_desc* desc);

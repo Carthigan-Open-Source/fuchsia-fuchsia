@@ -585,6 +585,17 @@ TEST_F(NetworkDeviceTests, StopDuringIrqUpdate) {
 
   fdf::Arena arena(0u);
 
+  libsync::Completion rx_kicked;
+  EXPECT_CALL(backend(), RingKick(NetworkDevice::kRxId)).WillOnce([&](uint16_t index) {
+    backend().FakeBackend::RingKick(index);
+    rx_kicked.Signal();
+  });
+  libsync::Completion tx_kicked;
+  EXPECT_CALL(backend(), RingKick(NetworkDevice::kTxId)).WillOnce([&](uint16_t index) {
+    backend().FakeBackend::RingKick(index);
+    tx_kicked.Signal();
+  });
+
   // Queue some rx and tx buffers so we observe them being returned on stop.
   ASSERT_OK(
       netdev()
@@ -595,18 +606,23 @@ TEST_F(NetworkDeviceTests, StopDuringIrqUpdate) {
                 .buffer(arena)
                 ->QueueTx(fidl::VectorView<netdev::wire::TxBuffer>::FromExternal(tx_buffers))
                 .status());
+  rx_kicked.Wait();
+  tx_kicked.Wait();
+
   // Populate TX descriptors in the ring to indicate that everything was transmitted so that
   // IrqRingUpdate has something to do.
   WithTxRing([&](NetworkDevice&, vring& tx_ring) {
-    for (const auto& tx_buffer : tx_buffers) {
-      tx_ring.used[tx_ring.used->idx++] = {.idx = static_cast<uint16_t>(tx_buffer.id)};
+    EXPECT_EQ(tx_ring.avail->idx, NetworkDevice::kMaxDepth);
+    for (uint16_t i = 0; i < tx_ring.avail->idx; ++i) {
+      tx_ring.used->ring[tx_ring.used->idx++] = {.id = tx_ring.avail->ring[i]};
     }
   });
 
   // Also Populate RX descriptors in the ring to indicate that everything was received.
   WithRxRing([&](NetworkDevice&, vring& rx_ring) {
-    for (const auto& rx_space : rx_spaces) {
-      rx_ring.used[rx_ring.used->idx++] = {.idx = static_cast<uint16_t>(rx_space.id)};
+    EXPECT_EQ(rx_ring.avail->idx, NetworkDevice::kMaxDepth);
+    for (uint16_t i = 0; i < rx_ring.avail->idx; ++i) {
+      rx_ring.used->ring[rx_ring.used->idx++] = {.id = rx_ring.avail->ring[i]};
     }
   });
 
@@ -660,21 +676,19 @@ TEST_P(VirtioVersionTests, Rx) {
   netdev::wire::RxSpaceBuffer rx_space[] = {
       {
           .id = 1,
-          .region =
-              {
-                  .vmo = kVmoId,
-                  .offset = 0,
-                  .length = NetworkDevice::kFrameSize,
-              },
+          .region = {
+              .vmo = kVmoId,
+              .offset = 0,
+              .length = NetworkDevice::kFrameSize,
+          },
       },
       {
           .id = 2,
-          .region =
-              {
-                  .vmo = kVmoId,
-                  .offset = NetworkDevice::kFrameSize,
-                  .length = NetworkDevice::kFrameSize,
-              },
+          .region = {
+              .vmo = kVmoId,
+              .offset = NetworkDevice::kFrameSize,
+              .length = NetworkDevice::kFrameSize,
+          },
       },
   };
 

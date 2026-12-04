@@ -122,6 +122,7 @@ class SocketDevice : public Device, public fidl::WireServer<vsock::Device> {
     }
     Ring& ring() { return ring_; }
     dma_buffer::ContiguousBuffer* io_buffer() { return io_buffer_.get(); }
+    uint16_t count() const { return count_; }
     uint32_t buf_size() const { return buf_size_; }
 
    private:
@@ -144,7 +145,27 @@ class SocketDevice : public Device, public fidl::WireServer<vsock::Device> {
     // and any extra data. Drops any descriptors that are chained.
     // Will automatically refill and kick the ring.
     template <typename H, typename F>
-    void ProcessDescriptors(F func);
+    void ProcessDescriptors(F func) {
+      ring().IrqRingUpdate([this, &func](vring_used_elem* used_elem) {
+        uint16_t id = static_cast<uint16_t>(used_elem->id);
+        struct vring_desc* desc = ring().DescFromIndex(id);
+        assert(desc != nullptr);
+        const uint32_t desc_len = desc->len;
+        const uint16_t flags = desc->flags;
+        if (!ring().FreeDesc(id)) {
+          return;
+        }
+        if (desc_len < sizeof(H) || used_elem->len < sizeof(H) || used_elem->len > buf_size()) {
+          fdf::error("Invalid descriptor length {} or used length {}", desc_len, used_elem->len);
+        } else if ((flags & VRING_DESC_F_NEXT) != 0) {
+          fdf::error("Chained descriptors are not supported");
+        } else {
+          func(reinterpret_cast<H*>(GetRawDesc(id, sizeof(H))), GetRawDesc(id, 0, sizeof(H)),
+               static_cast<uint32_t>(used_elem->len - sizeof(H)));
+        }
+      });
+      RefillRing();
+    }
   };
 
   class TxIoBufferRing : public IoBufferRing {
@@ -175,7 +196,34 @@ class SocketDevice : public Device, public fidl::WireServer<vsock::Device> {
     // Processes the completed tx descriptors and calls the provided function
     // with the key and indirect payload for any indirect descriptors.
     template <typename F>
-    void ProcessDescriptors(F func);
+    void ProcessDescriptors(F func) {
+      ring().IrqRingUpdate([this, &func](vring_used_elem* used_elem) {
+        uint16_t id = static_cast<uint16_t>(used_elem->id);
+        if (id >= active_heads_.size() || !active_heads_[id]) {
+          fdf::error("Unexpected descriptor index {} in used ring", id);
+          return;
+        }
+        active_heads_[id] = false;
+
+        uint16_t desc_count = 0;
+        uint64_t payload_addr = 0;
+        const Ring::FreeChainResult free_result =
+            ring().FreeDescChain(id, [&desc_count, &payload_addr](const vring_desc& desc) {
+              if (desc_count == 1) {
+                payload_addr = desc.addr;
+              }
+              ++desc_count;
+            });
+        if (free_result.chain_valid && desc_count == 2) {
+          ConnectionKey key = *reinterpret_cast<ConnectionKey*>(
+              GetRawDesc(id, sizeof(ConnectionKey), sizeof(virtio_vsock_hdr_t)));
+          func(key, payload_addr);
+        }
+      });
+    }
+
+   private:
+    std::vector<bool> active_heads_;
   };
 
   // A Connection may get placed in three different containers. A hash table

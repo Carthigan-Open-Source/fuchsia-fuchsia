@@ -93,6 +93,7 @@ test("driver_test") {
     "cpp/display-engine-test.cc",
     "cpp/imported-image-test.cc",
     "cpp/virtio-abi-test.cc",
+    "cpp/virtio-pci-device-test.cc",
   ]
   deps = [
     ":common_srcs",

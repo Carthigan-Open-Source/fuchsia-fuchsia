@@ -165,9 +165,8 @@ class BlockDevice : public virtio::Device, public block_server::DriverInterface 
 
   void CompleteTxn(block_txn_t*, zx_status_t status);
 
-  // Frees the chain at `index`, returning the pointer of the head descriptor, which should only be
-  // used for freeing related resources (e.g. completing a transaction pointing to the descriptor).
-  struct vring_desc* FreeDescChainLocked(uint16_t index) __TA_REQUIRES(ring_lock_);
+  // Frees the descriptor chain starting at `index` and returns whether the full chain was valid.
+  bool FreeDescChainLocked(uint16_t index) __TA_REQUIRES(ring_lock_);
 
   // The main virtio ring.
   Ring vring_{this};

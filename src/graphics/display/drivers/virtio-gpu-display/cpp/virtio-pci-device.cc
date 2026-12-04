@@ -293,39 +293,27 @@ void VirtioPciDevice::VirtioControlqBufferUsedByDevice(uint32_t used_descriptor_
   // information.
   uint16_t used_descriptor_index_u16 = static_cast<uint16_t>(used_descriptor_index);
 
-  while (true) {
-    struct vring_desc* buffer_descriptor =
-        virtio_control_queue_.DescFromIndex(used_descriptor_index_u16);
+  // virtio14 Section 2.7.7.1 "Driver Requirements: Used Buffer
+  // Notification Suppression" requires that drivers handle spurious
+  // notifications. Only reclaim and wake the waiter when the used entry
+  // matches the active request head.
+  if (!virtio_control_queue_request_response_.has_value() ||
+      virtio_control_queue_request_response_->request_index != used_descriptor_index) {
+    return;
+  }
 
-    // Read information before the descriptor is freed.
-    const bool next_descriptor_index_is_valid = (buffer_descriptor->flags & VRING_DESC_F_NEXT) != 0;
-    const uint16_t next_descriptor_index = buffer_descriptor->next;
-    virtio_control_queue_.FreeDesc(used_descriptor_index_u16);
-
-    // virtio14 Section 2.7.7.1 "Driver Requirements: Used Buffer
-    // Notification Suppression" requires that drivers handle spurious
-    // notifications. So, we only notify the request thread when the device
-    // reports having used the specific buffer that populated the request.
-    // buffer has been used by the device.
-    if (virtio_control_queue_request_response_.has_value() &&
-        virtio_control_queue_request_response_->request_index == used_descriptor_index) {
-      // TODO(costan): Ideally, the variable would be signaled when
-      // `virtio_control_queue_mutex_` is not locked. This would avoid having the
-      // ExchangeControlqRequestResponse() thread wake up, only to have to wait on the
-      // mutex. Some options are:
-      // * Plumb a (currently 1-element long) list of variables to be signaled
-      //   from VirtioBufferUsedByDevice() to IrqRingUpdate().
-      // * Replace virtio::Ring::IrqRingUpdate() with an iterator abstraction.
-      //   The list of variables to be signaled would not need to be plumbed
-      //   across methods.
-      virtio_control_queue_request_response_->written_length = chain_written_length;
-      virtio_control_queue_buffer_used_signal_.Signal();
-    }
-
-    if (!next_descriptor_index_is_valid) {
-      break;
-    }
-    used_descriptor_index_u16 = next_descriptor_index;
+  if (virtio_control_queue_.FreeDescChain(used_descriptor_index_u16).freed_head) {
+    // TODO(costan): Ideally, the variable would be signaled when
+    // `virtio_control_queue_mutex_` is not locked. This would avoid having the
+    // ExchangeControlqRequestResponse() thread wake up, only to have to wait on the
+    // mutex. Some options are:
+    // * Plumb a (currently 1-element long) list of variables to be signaled
+    //   from VirtioBufferUsedByDevice() to IrqRingUpdate().
+    // * Replace virtio::Ring::IrqRingUpdate() with an iterator abstraction.
+    //   The list of variables to be signaled would not need to be plumbed
+    //   across methods.
+    virtio_control_queue_request_response_->written_length = chain_written_length;
+    virtio_control_queue_buffer_used_signal_.Signal();
   }
 }
 
@@ -338,40 +326,28 @@ void VirtioPciDevice::VirtioCursorqBufferUsedByDevice(uint32_t used_descriptor_i
   // information.
   uint16_t used_descriptor_index_u16 = static_cast<uint16_t>(used_descriptor_index);
 
-  while (true) {
-    struct vring_desc* buffer_descriptor =
-        virtio_cursor_queue_.DescFromIndex(used_descriptor_index_u16);
+  // virtio14 Section 2.7.7.1 "Driver Requirements: Used Buffer
+  // Notification Suppression" requires that drivers handle spurious
+  // notifications. Only reclaim and wake the waiter when the used entry
+  // matches the active request head.
+  if (!virtio_cursor_queue_request_index_.has_value() ||
+      virtio_cursor_queue_request_index_.value() != used_descriptor_index) {
+    return;
+  }
 
-    // Read information before the descriptor is freed.
-    const bool next_descriptor_index_is_valid = (buffer_descriptor->flags & VRING_DESC_F_NEXT) != 0;
-    const uint16_t next_descriptor_index = buffer_descriptor->next;
-    virtio_cursor_queue_.FreeDesc(used_descriptor_index_u16);
+  if (virtio_cursor_queue_.FreeDescChain(used_descriptor_index_u16).freed_head) {
+    virtio_cursor_queue_request_index_.reset();
 
-    // virtio14 Section 2.7.7.1 "Driver Requirements: Used Buffer
-    // Notification Suppression" requires that drivers handle spurious
-    // notifications. So, we only notify the request thread when the device
-    // reports having used the specific buffer that populated the request.
-    // buffer has been used by the device.
-    if (virtio_cursor_queue_request_index_.has_value() &&
-        virtio_cursor_queue_request_index_.value() == used_descriptor_index) {
-      virtio_cursor_queue_request_index_.reset();
-
-      // TODO(costan): Ideally, the variable would be signaled when
-      // `virtio_control_queue_mutex_` is not locked. This would avoid having the
-      // ExchangeControlqRequestResponse() thread wake up, only to have to wait on the
-      // mutex. Some options are:
-      // * Plumb a (currently 1-element long) list of variables to be signaled
-      //   from VirtioBufferUsedByDevice() to IrqRingUpdate().
-      // * Replace virtio::Ring::IrqRingUpdate() with an iterator abstraction.
-      //   The list of variables to be signaled would not need to be plumbed
-      //   across methods.
-      virtio_cursor_queue_buffer_used_signal_.Signal();
-    }
-
-    if (!next_descriptor_index_is_valid) {
-      break;
-    }
-    used_descriptor_index_u16 = next_descriptor_index;
+    // TODO(costan): Ideally, the variable would be signaled when
+    // `virtio_control_queue_mutex_` is not locked. This would avoid having the
+    // ExchangeControlqRequestResponse() thread wake up, only to have to wait on the
+    // mutex. Some options are:
+    // * Plumb a (currently 1-element long) list of variables to be signaled
+    //   from VirtioBufferUsedByDevice() to IrqRingUpdate().
+    // * Replace virtio::Ring::IrqRingUpdate() with an iterator abstraction.
+    //   The list of variables to be signaled would not need to be plumbed
+    //   across methods.
+    virtio_cursor_queue_buffer_used_signal_.Signal();
   }
 }
 

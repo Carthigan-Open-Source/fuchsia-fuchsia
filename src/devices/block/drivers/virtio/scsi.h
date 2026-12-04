@@ -91,7 +91,7 @@ class ScsiDevice : public virtio::Device {
     bool vmar_mapped;
     std::unique_ptr<dma_buffer::ContiguousBuffer> request_buffer;
     bool avail;
-    vring_desc* tail_desc;
+    vring_desc* head_desc;
     fit::callback<void(zx_status_t)> callback;
     void* data_in_region;
     dma_buffer::ContiguousBuffer* request_buffers;

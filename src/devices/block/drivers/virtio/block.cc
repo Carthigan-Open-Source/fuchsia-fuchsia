@@ -346,69 +346,59 @@ void BlockDevice::Release() {
   virtio::Device::Release();
 }
 
-struct vring_desc* BlockDevice::FreeDescChainLocked(uint16_t index) {
-  struct vring_desc* desc = vring_.DescFromIndex(index);
-  auto head_desc = desc;  // Save the first element.
-  {
-    for (;;) {
-      std::optional<uint16_t> next;
-      if (fdf::Logger::GlobalInstance()->GetSeverity() <= FUCHSIA_LOG_TRACE) {
-        virtio_dump_desc(desc);
-      }
-      if (desc->flags & VRING_DESC_F_NEXT) {
-        next = desc->next;
-      }
-
-      vring_.FreeDesc(index);
-
-      if (!next) {
-        // End of chain
-        break;
-      }
-      index = *next;
-      desc = vring_.DescFromIndex(index);
-    }
-  }
-  return head_desc;
+bool BlockDevice::FreeDescChainLocked(uint16_t index) {
+  return vring_
+      .FreeDescChain(index,
+                     [](const vring_desc& desc) {
+                       if (fdf::Logger::GlobalInstance()->GetSeverity() <= FUCHSIA_LOG_TRACE) {
+                         virtio_dump_desc(&desc);
+                       }
+                     })
+      .chain_valid;
 }
 
 void BlockDevice::IrqRingUpdate() {
   // Parse our descriptor chain and add back to the free queue.
   auto free_chain = [this](vring_used_elem* used_elem) {
-    std::optional<uint8_t> status;
+    std::optional<zx_status_t> zx_status;
     block_txn_t* txn = nullptr;
     {
       fbl::AutoLock lock(&txn_lock_);
-      struct vring_desc* head_desc;
-      {
-        std::lock_guard<std::mutex> lock2(ring_lock_);
-        head_desc = FreeDescChainLocked(static_cast<uint16_t>(used_elem->id));
-      }
+      const uint16_t head_index = static_cast<uint16_t>(used_elem->id);
+      std::lock_guard<std::mutex> lock2(ring_lock_);
+      struct vring_desc* head_desc = vring_.DescFromIndex(head_index);
+      ZX_DEBUG_ASSERT(head_desc != nullptr);
 
       // Search our pending txn list to see if this completes it.
       list_for_every_entry (&pending_txn_list_, txn, block_txn_t, node) {
         if (txn->desc == head_desc) {
+          const bool chain_valid = FreeDescChainLocked(head_index);
           fdf::trace("completes txn {}", static_cast<const void*>(txn));
-          status = blk_res_[txn->req_index];
-          // NB: We can't free the transaction's resources until we complete it, because the
-          // req_index is used to allocate requests out of the pool.
+          if (!chain_valid) {
+            zx_status = ZX_ERR_IO;
+          } else {
+            // NB: We can't free the transaction's resources until we complete it, because the
+            // req_index is used to allocate requests out of the pool.
+            switch (blk_res_[txn->req_index]) {
+              case VIRTIO_BLK_S_OK:
+                zx_status = ZX_OK;
+                break;
+              case VIRTIO_BLK_S_UNSUPP:
+                zx_status = ZX_ERR_NOT_SUPPORTED;
+                break;
+              case VIRTIO_BLK_S_IOERR:
+              default:
+                zx_status = ZX_ERR_IO;
+                break;
+            }
+          }
           break;
         }
       }
     }
 
-    if (status) {
-      zx_status_t zx_status = ZX_ERR_IO;
-      switch (*status) {
-        case VIRTIO_BLK_S_OK:
-          zx_status = ZX_OK;
-          break;
-        case VIRTIO_BLK_S_IOERR:
-          break;
-        case VIRTIO_BLK_S_UNSUPP:
-          zx_status = ZX_ERR_NOT_SUPPORTED;
-      }
-      CompleteTxn(txn, zx_status);
+    if (zx_status) {
+      CompleteTxn(txn, *zx_status);
     }
   };
 
@@ -476,6 +466,7 @@ void BlockDevice::QueueTxn(block_txn_t* txn, RequestContext context) {
                      : 0;
   for (size_t n = 0; n < context.num_pages(); n++) {
     desc = vring_.DescFromIndex(desc->next);
+    ZX_ASSERT(desc != nullptr);
     desc->addr = context.pages()[n];  // |pages| are all page-aligned addresses.
     desc->len = static_cast<uint32_t>((bytes > kPageSize) ? kPageSize : bytes);
     if (n == 0) {
@@ -505,6 +496,7 @@ void BlockDevice::QueueTxn(block_txn_t* txn, RequestContext context) {
 
   if (type == VIRTIO_BLK_T_DISCARD) {
     desc = vring_.DescFromIndex(desc->next);
+    ZX_ASSERT(desc != nullptr);
     desc->addr = blk_req_buf_->phys() + *context.discard_req_index() * sizeof(virtio_blk_req_t);
     desc->len = sizeof(virtio_blk_discard_write_zeroes_t);
     desc->flags = VRING_DESC_F_NEXT;
@@ -515,6 +507,7 @@ void BlockDevice::QueueTxn(block_txn_t* txn, RequestContext context) {
 
   // Set up the descriptor pointing to the response.
   desc = vring_.DescFromIndex(desc->next);
+  ZX_ASSERT(desc != nullptr);
   desc->addr = blk_res_pa_ + context.req_index();
   desc->len = 1;
   desc->flags = VRING_DESC_F_WRITE;
@@ -834,19 +827,16 @@ zx::result<> BlockDriver::Start(fdf::DriverContext context) {
 
   if (zx::result result = outgoing()->AddService<fuchsia_hardware_block_volume::Service>(
           fuchsia_hardware_block_volume::Service::InstanceHandler({
-              .volume =
-                  [this](fidl::ServerEnd<fuchsia_storage_block::Block> server_end) {
-                    block_device_->ServeRequests(std::move(server_end));
-                  },
-              .mapper =
-                  [this](fidl::ServerEnd<fuchsia_storage_block::Mapper> server_end) {
-                    block_device_->ServeMapperRequests(std::move(server_end));
-                  },
-              .token =
-                  [this](fidl::ServerEnd<fuchsia_driver_token::NodeToken> server_end) {
-                    fidl::BindServer(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
-                                     std::move(server_end), this);
-                  },
+              .volume = [this](fidl::ServerEnd<fuchsia_storage_block::Block> server_end) {
+                block_device_->ServeRequests(std::move(server_end));
+              },
+              .mapper = [this](fidl::ServerEnd<fuchsia_storage_block::Mapper> server_end) {
+                block_device_->ServeMapperRequests(std::move(server_end));
+              },
+              .token = [this](fidl::ServerEnd<fuchsia_driver_token::NodeToken> server_end) {
+                fidl::BindServer(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                 std::move(server_end), this);
+              },
           }));
       result.is_error()) {
     fdf::error("Failed to add volume service instance: {}", result);

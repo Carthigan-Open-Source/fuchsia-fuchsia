@@ -666,38 +666,14 @@ void SocketDevice::RxIoBufferRing::RefillRing() {
   }
 }
 
-template <typename H, typename F>
-void SocketDevice::RxIoBufferRing::ProcessDescriptors(F func) {
-  ring().IrqRingUpdate([this, &func](vring_used_elem* used_elem) {
-    uint16_t last_id = static_cast<uint16_t>(used_elem->id);
-    struct vring_desc* desc = ring().DescFromIndex(last_id);
-    if (desc->len < sizeof(H)) {
-      fdf::error("Descriptor is too short");
-    } else if ((desc->flags & VRING_DESC_F_NEXT) != 0) {
-      fdf::error("Chained descriptors are not supported");
-    } else {
-      func(reinterpret_cast<H*>(GetRawDesc(last_id, sizeof(H))), GetRawDesc(last_id, 0, sizeof(H)),
-           static_cast<uint32_t>(used_elem->len - sizeof(H)));
-    }
-    // Handle freeing arbitrarily long descriptor chains
-    while ((desc->flags & VRING_DESC_F_NEXT) != 0) {
-      uint16_t next_id = desc->next;
-      ring().FreeDesc(last_id);
-      desc = ring().DescFromIndex(last_id);
-      last_id = next_id;
-    }
-    ring().FreeDesc(last_id);
-  });
-  RefillRing();
-}
-
 SocketDevice::TxIoBufferRing::TxIoBufferRing(virtio::Device* device, uint16_t count,
                                              uint32_t buf_size)
-    : IoBufferRing(device, count, buf_size, false) {}
+    : IoBufferRing(device, count, buf_size, false), active_heads_(count, false) {}
 
 void* SocketDevice::TxIoBufferRing::AllocInPlace(uint16_t* id) {
   struct vring_desc* desc = ring().AllocDescChain(1, id);
   if (desc) {
+    active_heads_[*id] = true;
     desc->addr = io_buffer()->phys() + *id * buf_size();
     return GetRawDesc(*id, 0, sizeof(virtio_vsock_hdr_t));
   }
@@ -709,6 +685,7 @@ bool SocketDevice::TxIoBufferRing::AllocIndirect(const ConnectionKey& key, uint1
   if (!desc) {
     return false;
   }
+  active_heads_[*id] = true;
   desc->addr = io_buffer()->phys() + *id * buf_size();
   *reinterpret_cast<ConnectionKey*>(
       GetRawDesc(*id, sizeof(ConnectionKey), sizeof(virtio_vsock_hdr_t))) = key;
@@ -733,27 +710,10 @@ void SocketDevice::TxIoBufferRing::SubmitChain(uint16_t id, uint32_t data_len) {
 }
 
 void SocketDevice::TxIoBufferRing::FreeChain(uint16_t id) {
-  struct vring_desc* desc = ring().DescFromIndex(id);
-  if ((desc->flags & VRING_DESC_F_NEXT) != 0) {
-    ring().FreeDesc(desc->next);
+  if (id < active_heads_.size()) {
+    active_heads_[id] = false;
   }
-  ring().FreeDesc(id);
-}
-
-template <typename F>
-void SocketDevice::TxIoBufferRing::ProcessDescriptors(F func) {
-  ring().IrqRingUpdate([this, &func](vring_used_elem* used_elem) {
-    uint16_t id = static_cast<uint16_t>(used_elem->id);
-    struct vring_desc* desc = ring().DescFromIndex(id);
-    if ((desc->flags & VRING_DESC_F_NEXT) != 0) {
-      struct vring_desc* desc2 = ring().DescFromIndex(desc->next);
-      ConnectionKey* key = reinterpret_cast<ConnectionKey*>(
-          GetRawDesc(id, sizeof(ConnectionKey), sizeof(virtio_vsock_hdr_t)));
-      func(*key, desc2->addr);
-      ring().FreeDesc(desc->next);
-    }
-    ring().FreeDesc(id);
-  });
+  ring().FreeDescChain(id);
 }
 
 SocketDevice::Connection::Connection(const ConnectionKey& key, zx::socket data,

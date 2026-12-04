@@ -10,6 +10,7 @@
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/driver/testing/cpp/minimal_compat_environment.h>
 #include <lib/fake-bti/bti.h>
+#include <lib/fit/function.h>
 #include <lib/fpromise/single_threaded_executor.h>
 #include <lib/inspect/cpp/reader.h>
 #include <lib/sync/completion.h>
@@ -18,6 +19,9 @@
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -52,6 +56,16 @@ class FakeBackendForBlock : public virtio::FakeBackend {
   }
 
   void set_status(uint8_t status) { status_ = status; }
+
+  void PrependSpuriousUsedId(uint32_t id) {
+    std::scoped_lock lock(mutex_);
+    spurious_used_id_ = id;
+  }
+
+  void MutateNextChain(fit::callback<void(uint16_t head, std::span<vring_desc> descs)> mutator) {
+    std::scoped_lock lock(mutex_);
+    mutate_next_chain_ = std::move(mutator);
+  }
 
   uint64_t ReadFeatures() override {
     uint64_t bitmap = FakeBackend::ReadFeatures();
@@ -89,10 +103,11 @@ class FakeBackendForBlock : public virtio::FakeBackend {
     ASSERT_OK(zx_vmo_read(vmos[0].vmo, &used, vmos[0].offset + used_offset_, sizeof(used)));
     ASSERT_OK(zx_vmo_read(vmos[0].vmo, &avail, vmos[0].offset + avail_offset_, sizeof(avail)));
 
-    if (avail.head.idx != used.head.idx) {
-      ASSERT_EQ(avail.head.idx, used.head.idx + 1);  // We can only handle one queued entry.
+    if (avail.head.idx != last_avail_idx_) {
+      ASSERT_EQ(avail.head.idx, static_cast<uint16_t>(last_avail_idx_ + 1));
 
-      size_t index = used.head.idx & (kRingSize - 1);
+      size_t avail_index = last_avail_idx_ & (kRingSize - 1);
+      ++last_avail_idx_;
 
       // Read the descriptors.
       vring_desc descriptors[kRingSize];
@@ -100,7 +115,8 @@ class FakeBackendForBlock : public virtio::FakeBackend {
                             sizeof(descriptors)));
 
       // Find the last descriptor.
-      vring_desc* desc = &descriptors[avail.ring[index]];
+      const uint16_t head_desc_idx = avail.ring[avail_index];
+      vring_desc* desc = &descriptors[head_desc_idx];
       uint16_t count = 1;
       uint16_t data_descriptor_idx = UINT16_MAX;
       while (desc->flags & VRING_DESC_F_NEXT) {
@@ -125,10 +141,27 @@ class FakeBackendForBlock : public virtio::FakeBackend {
       size_t offset = vmos[1].offset + desc->addr - FAKE_BTI_PHYS_ADDR;
       ASSERT_OK(zx_vmo_write(vmos[1].vmo, &status_, offset, sizeof(status_)));
 
-      used.elements[index].id = avail.ring[index];
-      used.elements[index].len = count;
+      fit::callback<void(uint16_t, std::span<vring_desc>)> mutate_chain;
+      {
+        std::scoped_lock lock(mutex_);
+        mutate_chain = std::move(mutate_next_chain_);
+      }
 
-      ++used.head.idx;
+      if (mutate_chain) {
+        mutate_chain(head_desc_idx, descriptors);
+        ASSERT_OK(zx_vmo_write(vmos[0].vmo, descriptors, vmos[0].offset + desc_offset_,
+                               sizeof(descriptors)));
+      }
+
+      std::optional<uint32_t> spurious_used_id;
+      {
+        std::scoped_lock lock(mutex_);
+        spurious_used_id = std::exchange(spurious_used_id_, std::nullopt);
+      }
+      if (spurious_used_id) {
+        used.elements[used.head.idx++ & (kRingSize - 1)] = {.id = *spurious_used_id, .len = 1};
+      }
+      used.elements[used.head.idx++ & (kRingSize - 1)] = {.id = head_desc_idx, .len = count};
 
       ASSERT_OK(zx_vmo_write(vmos[0].vmo, &used, vmos[0].offset + used_offset_, sizeof(used)));
 
@@ -189,6 +222,7 @@ class FakeBackendForBlock : public virtio::FakeBackend {
   size_t used_offset_ = 0;
   size_t avail_offset_ = 0;
   size_t desc_offset_ = 0;
+  uint16_t last_avail_idx_ = 0;
 
   zx_handle_t fake_bti_;
 
@@ -196,6 +230,8 @@ class FakeBackendForBlock : public virtio::FakeBackend {
   std::condition_variable cond_;
   bool terminate_ = false;
   bool interrupt_ = false;
+  std::optional<uint32_t> spurious_used_id_;
+  fit::callback<void(uint16_t, std::span<vring_desc>)> mutate_next_chain_;
 
   // The status returned for any operations.
   uint8_t status_ = VIRTIO_BLK_S_OK;
@@ -210,6 +246,7 @@ class TestBlockDriver : public virtio::BlockDriver {
 
   virtio::BlockDevice& block_device() const { return virtio::BlockDriver::block_device(); }
   const inspect::Inspector& inspector() const { return virtio::BlockDriver::inspector(); }
+  FakeBackendForBlock& backend() const { return *backend_; }
 
  protected:
   zx::result<std::unique_ptr<virtio::BlockDevice>> CreateBlockDevice(
@@ -221,10 +258,14 @@ class TestBlockDriver : public virtio::BlockDriver {
     }
     auto backend = std::make_unique<FakeBackendForBlock>(bti.get());
     backend->set_status(backend_status_);
+    backend_ = backend.get();
 
     return zx::ok(
         std::make_unique<virtio::BlockDevice>(std::move(bti), std::move(backend), logger()));
   }
+
+ private:
+  FakeBackendForBlock* backend_ = nullptr;
 };
 
 uint8_t TestBlockDriver::backend_status_;
@@ -320,6 +361,19 @@ class BlockDriverTest : public ::testing::Test {
     for (BlockFifoRequest& req : reqs) {
       EXPECT_EQ(client.FifoTransaction(&req, 1), expected_status);
     }
+  }
+
+  void StartDriverWithClient(std::unique_ptr<block_client::RemoteBlockDevice>* out_client,
+                             vmoid_t* out_vmoid) {
+    StartDriver();
+    zx::result client = CreateClient();
+    ASSERT_OK(client);
+    zx::vmo vmo;
+    ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+    storage::Vmoid owned_vmoid;
+    ASSERT_OK(client.value()->BlockAttachVmo(vmo, &owned_vmoid));
+    *out_client = std::move(client.value());
+    *out_vmoid = owned_vmoid.TakeId();
   }
 
  private:
@@ -454,26 +508,23 @@ TEST_F(BlockDriverTest, BlockServer) {
   vmoid_t vmoid = owned_vmoid.TakeId();
 
   BlockFifoRequest requests[] = {
-      {.command =
-           {
-               .opcode = BLOCK_OPCODE_WRITE,
-           },
+      {.command = {
+           .opcode = BLOCK_OPCODE_WRITE,
+       },
        .vmoid = vmoid,
        .length = 3,
        .vmo_offset = 0,
        .dev_offset = 0},
-      {.command =
-           {
-               .opcode = BLOCK_OPCODE_READ,
-           },
+      {.command = {
+           .opcode = BLOCK_OPCODE_READ,
+       },
        .vmoid = vmoid,
        .length = 3,
        .vmo_offset = 10,
        .dev_offset = 100},
-      {.command =
-           {
-               .opcode = BLOCK_OPCODE_TRIM,
-           },
+      {.command = {
+           .opcode = BLOCK_OPCODE_TRIM,
+       },
        .vmoid = 0,
        .length = 3,
        .vmo_offset = 0,
@@ -482,10 +533,9 @@ TEST_F(BlockDriverTest, BlockServer) {
 
   EXPECT_OK(client->FifoTransaction(requests, 3));
 
-  BlockFifoRequest big_request = {.command =
-                                      {
-                                          .opcode = BLOCK_OPCODE_WRITE,
-                                      },
+  BlockFifoRequest big_request = {.command = {
+                                      .opcode = BLOCK_OPCODE_WRITE,
+                                  },
                                   .vmoid = vmoid,
                                   .length = static_cast<uint32_t>(kCapacity),
                                   .vmo_offset = 0,
@@ -517,11 +567,10 @@ TEST_F(BlockDriverTest, BarriersOk) {
   vmoid_t vmoid = owned_vmoid.TakeId();
 
   BlockFifoRequest requests[] = {
-      {.command =
-           {
-               .opcode = BLOCK_OPCODE_WRITE,
-               .flags = BLOCK_IO_FLAG_PRE_BARRIER,
-           },
+      {.command = {
+           .opcode = BLOCK_OPCODE_WRITE,
+           .flags = BLOCK_IO_FLAG_PRE_BARRIER,
+       },
        .vmoid = vmoid,
        .length = 3,
        .vmo_offset = 0,
@@ -554,11 +603,10 @@ TEST_F(BlockDriverTest, BarriersError) {
   vmoid_t vmoid = owned_vmoid.TakeId();
 
   BlockFifoRequest requests[] = {
-      {.command =
-           {
-               .opcode = BLOCK_OPCODE_WRITE,
-               .flags = BLOCK_IO_FLAG_PRE_BARRIER,
-           },
+      {.command = {
+           .opcode = BLOCK_OPCODE_WRITE,
+           .flags = BLOCK_IO_FLAG_PRE_BARRIER,
+       },
        .vmoid = vmoid,
        .length = 3,
        .vmo_offset = 0,
@@ -741,6 +789,66 @@ TEST_F(BlockDriverTest, InspectExcludedErrorsNotCounted) {
   EXPECT_EQ(client.value()->FifoTransaction(&oob_read_req, 1), ZX_ERR_OUT_OF_RANGE);
 
   ASSERT_NO_FATAL_FAILURE(CheckInspectCounters({}));
+}
+
+TEST_F(BlockDriverTest, SpuriousNonHeadUsedIdIgnored) {
+  std::unique_ptr<block_client::RemoteBlockDevice> client;
+  vmoid_t vmoid;
+  ASSERT_NO_FATAL_FAILURE(StartDriverWithClient(&client, &vmoid));
+
+  // Inject the active chain's non-head data descriptor before the real head completion so freeing
+  // before matching pending_txn_list_ would break the in-flight chain.
+  driver_test().RunInDriverContext([](TestBlockDriver& driver) {
+    driver.backend().MutateNextChain([&driver](uint16_t head, std::span<vring_desc> descs) {
+      driver.backend().PrependSpuriousUsedId(descs[head].next);
+    });
+  });
+
+  BlockFifoRequest request = {.command = {.opcode = BLOCK_OPCODE_READ},
+                              .vmoid = vmoid,
+                              .length = 1,
+                              .vmo_offset = kVmoOffsetBlocks,
+                              .dev_offset = 0};
+  EXPECT_OK(client->FifoTransaction(&request, 1));
+  EXPECT_OK(client->FifoTransaction(&request, 1));
+}
+
+TEST_F(BlockDriverTest, OutOfBoundsChainedDescNextFailsTransaction) {
+  std::unique_ptr<block_client::RemoteBlockDevice> client;
+  vmoid_t vmoid;
+  ASSERT_NO_FATAL_FAILURE(StartDriverWithClient(&client, &vmoid));
+
+  driver_test().RunInDriverContext([](TestBlockDriver& driver) {
+    driver.backend().MutateNextChain(
+        [](uint16_t head, std::span<vring_desc> descs) { descs[head].next = kRingSize; });
+  });
+
+  BlockFifoRequest request = {.command = {.opcode = BLOCK_OPCODE_READ},
+                              .vmoid = vmoid,
+                              .length = 1,
+                              .vmo_offset = kVmoOffsetBlocks,
+                              .dev_offset = 0};
+  EXPECT_STATUS(client->FifoTransaction(&request, 1), ZX_ERR_IO);
+  EXPECT_OK(client->FifoTransaction(&request, 1));
+}
+
+TEST_F(BlockDriverTest, CyclicDescChainTerminatesAndFailsTransaction) {
+  std::unique_ptr<block_client::RemoteBlockDevice> client;
+  vmoid_t vmoid;
+  ASSERT_NO_FATAL_FAILURE(StartDriverWithClient(&client, &vmoid));
+
+  driver_test().RunInDriverContext([](TestBlockDriver& driver) {
+    driver.backend().MutateNextChain(
+        [](uint16_t head, std::span<vring_desc> descs) { descs[head].next = head; });
+  });
+
+  BlockFifoRequest request = {.command = {.opcode = BLOCK_OPCODE_READ},
+                              .vmoid = vmoid,
+                              .length = 1,
+                              .vmo_offset = kVmoOffsetBlocks,
+                              .dev_offset = 0};
+  EXPECT_STATUS(client->FifoTransaction(&request, 1), ZX_ERR_IO);
+  EXPECT_OK(client->FifoTransaction(&request, 1));
 }
 
 FUCHSIA_DRIVER_EXPORT2(TestBlockDriver);
