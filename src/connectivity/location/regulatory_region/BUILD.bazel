@@ -75,6 +75,12 @@ fx_component(
     deps = [":regulatory_region_packaged_bin"],
 )
 
+fx_package(
+    name = "regulatory_region",
+    components = [":regulatory_region_component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 rustc_test(
     name = "regulatory_region_bin_test",
     crate = ":bin",

@@ -1259,10 +1259,7 @@ group("thread_lowpan") {
 }
 
 group("wlan_policy") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/connectivity/location/regulatory_region",
-    "//bundles/assembly/bazel_inputs/src/connectivity/wlan/wlancfg",
-  ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/wlan/wlancfg" ]
 }
 
 group("wlan_development") {
