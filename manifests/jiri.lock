@@ -505,6 +505,26 @@
         "instance_id": "B99d5H538hQqnU04lmWivDAc05SEgDkZIBH8oaeqyWcC"
     },
     {
+        "package": "fuchsia/third_party/lean/linux-amd64",
+        "version": "git_revision:0fb927cce7d41305b6ee96b51f076cbda9681d17",
+        "instance_id": "BFAkVSExPr8Xgd9KItGq5A0EtGGJM1Dx_W0mDMCSlPYC"
+    },
+    {
+        "package": "fuchsia/third_party/lean/linux-arm64",
+        "version": "git_revision:0fb927cce7d41305b6ee96b51f076cbda9681d17",
+        "instance_id": "BFbvjUCN2ydL4z-l24rvpfupDIqGYt22OlO7L4BjbRsC"
+    },
+    {
+        "package": "fuchsia/third_party/lean/mac-amd64",
+        "version": "git_revision:0fb927cce7d41305b6ee96b51f076cbda9681d17",
+        "instance_id": "ZAMdyCRErjQSI4WpUmZCYGO1jQbNfV29VdrF_z_6wa4C"
+    },
+    {
+        "package": "fuchsia/third_party/lean/mac-arm64",
+        "version": "git_revision:0fb927cce7d41305b6ee96b51f076cbda9681d17",
+        "instance_id": "HtXrinUyTzyl3o8pudoX2iB6oeqHE9XD82JpBoIlwbUC"
+    },
+    {
         "package": "fuchsia/third_party/lldb/linux-amd64",
         "version": "git_revision:0f61051f541a5b8cfce25c84262dfdbadb9ca688",
         "instance_id": "yQk8Y94nXQNEenHt7l5RWy0oHvRSo-Sg-t0aX5jMDzsC"
