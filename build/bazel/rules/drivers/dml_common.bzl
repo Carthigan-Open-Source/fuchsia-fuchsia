@@ -80,7 +80,7 @@ def dmlc_compile_driver(
         mnemonic = "DmlcCompileDriver"):
     """Declares a rule action that runs `dmlc compile-driver` on a driver's DML file.
 
-    Shared by `dml_outputs()` and the SDK-based `dml_cc_library()` rules.
+    Used by `dml_outputs()`.
 
     Args:
       ctx: The rule context.

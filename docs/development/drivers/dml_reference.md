@@ -416,7 +416,7 @@ To share constants across multiple manifests, place them in a standalone `.const
 * Other paths first check relative to the including file's directory (e.g., `"g12b-clk.constants.dml"`), then search each `--includepath` directory (e.g., `"driver/dml/pci.constants.dml"`).
 * In driver manifests (`compile-driver`), `.dml` entries in `include` are loaded as constant shards and stripped from the generated `.cml`, while `.cml` shards are forwarded to the generated `.cml` unchanged.
 * In GN (`fuchsia_driver_dml` and `fuchsia_board_dml`), `dmlc` emits a Ninja depfile via `--depfile`, so included `.dml` files are tracked automatically with no build-file boilerplate.
-* In Bazel (`dml_outputs` and `board_dml_outputs`), list included `.dml` files alongside `.cml` shards in `includes = [...]` so Bazel makes them available in the action sandbox (for `dml_cc_library`, pass them in `dml_includes = [...]`).
+* In Bazel (`dml_outputs` and `board_dml_outputs`), list included `.dml` files alongside `.cml` shards in `includes = [...]` so Bazel makes them available in the action sandbox.
 
 #### Generating C++ and Rust libraries
 
