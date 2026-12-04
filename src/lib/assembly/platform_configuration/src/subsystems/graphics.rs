@@ -48,9 +48,9 @@ impl DefineSubsystemConfiguration<(&GraphicsConfig, &PlatformUiConfig)>
             let (default_magma, default_goldfish, default_lavapipe) =
                 match (&context.board_config.arch, context.build_type) {
                     (Architecture::X64, BuildType::Eng) => {
-                        // Magma is unsupported on x64, but goldfish and lavapipe
-                        // are permitted on eng builds only.
-                        (false, true, true)
+                        // On x64 eng builds, allow magma (for published ICDs),
+                        // goldfish, and lavapipe (as fallback).
+                        (true, true, true)
                     }
                     (Architecture::X64, _) => {
                         // In non-eng variants, we do not allow lavapipe.
