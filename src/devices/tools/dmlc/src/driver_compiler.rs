@@ -380,7 +380,7 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
         }
         if args.bind_output.is_some() {
             return Err(anyhow::anyhow!(
-                "'program.bind: false' declares a driver without bind rules, but a bind output was requested. Set 'disable_autobind = true' on the GN fuchsia_driver_dml target (the Bazel rule does not support drivers without bind rules)."
+                "'program.bind: false' declares a driver without bind rules, but a bind output was requested. Set 'disable_autobind = true' on the GN fuchsia_driver_dml target or 'disable_autobind = True' on the Bazel dml_outputs target."
             ));
         }
     }

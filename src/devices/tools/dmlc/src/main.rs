@@ -44,20 +44,16 @@ pub struct CompileBoardArgs {
     pub input_file: String,
 
     #[argh(option)]
-    /// output directory for generated board config and manifest/bind files
-    pub out_dir: Option<String>,
-
-    #[argh(option)]
     /// path to output board config FIDL file
-    pub fidl_output: Option<String>,
+    pub fidl_output: String,
 
     #[argh(option)]
     /// path to output CML file
-    pub cml_output: Option<String>,
+    pub cml_output: String,
 
     #[argh(option)]
     /// path to output bind file
-    pub bind_output: Option<String>,
+    pub bind_output: String,
 
     #[argh(option)]
     /// root directory for '//'-prefixed includes
@@ -144,10 +140,6 @@ pub struct GenerateConstantsArgs {
     #[argh(option)]
     /// outer C++ namespace (defaults to "dml"; pass "" for no outer wrapper)
     pub namespace: Option<String>,
-
-    #[argh(option)]
-    /// include guard macro name for the generated C++ header (defaults to sanitized --header-path or --h-output)
-    pub include_guard: Option<String>,
 
     #[argh(option)]
     /// logical C++ header include path used to derive a deterministic include guard

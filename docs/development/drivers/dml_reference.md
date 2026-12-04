@@ -465,7 +465,7 @@ Under the hood, `dml_constants_library` invokes `dmlc generate-constants` (at le
 
 ```sh
 dmlc generate-constants <input.constants.dml> \
-  [--h-output <out.h> [--header-path <dml/foo.h>] [--namespace <dml>] [--include-guard <GUARD>]] \
+  [--h-output <out.h> [--header-path <dml/foo.h>] [--namespace <dml>]] \
   [--rs-output <out.rs>] \
   [--includeroot <root>] [--includepath <dir>] [--depfile <out.d>]
 ```

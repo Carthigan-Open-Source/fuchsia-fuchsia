@@ -521,14 +521,14 @@ fx_package(
     components = [":test_legacy_dfv1_driver_component"],
 )
 
-# The `.dml` file includes `driver/platform-device.shard.cml`, which
-# `dml_outputs()` must make available to `cmc compile` without listing it in
-# `includes`, matching GN.
+# The `.dml` file includes `driver/platform-device.shard.cml`, supplied via
+# `includes`.
 dml_outputs(
     name = "test_pdev_driver_dml",
     testonly = True,
     dml = "meta/test-pdev-driver.dml",
     driver_name = "test_pdev_driver",
+    includes = ["//sdk/lib/driver:platform-device.shard"],
 )
 
 driver_bind_bytecode(

@@ -21,7 +21,7 @@ board FIDL binaries, and auto-generated C++ / Rust metadata parser libraries.
 * **Hardware Bus Blocks**: Native support for **Platform Bus**, **PCI**, **USB**, **ACPI**, and **Devicetree**.
 * **Composite Binding**: Automatic parent node binding, optional parents, and `match_name: true` matching.
 * **Conditional Branching**: Declarative `one_of` branches (which can be nested), `accept` value lists, and `neq` inequality rules (a single value or a list).
-* **Drivers Without Bind Rules**: `program: { bind: false }` omits `program.bind` from the CML (pair it with `disable_autobind = true` on the GN `fuchsia_driver_dml` target; the Bazel rule does not support this yet).
+* **Drivers Without Bind Rules**: `program: { bind: false }` omits `program.bind` from the CML (pair it with `disable_autobind = true` on the GN `fuchsia_driver_dml` target or `disable_autobind = True` on the Bazel `dml_outputs` target).
 * **Default Shards**: The generated CML includes `syslog/client.shard.cml` and, unless `include_inspect: false` is set, `inspect/client.shard.cml`.
 * **Automatic Init Step Filtering**: Automatically filters init step services (`fuchsia.gpio.Init`, etc.) out of runtime CML while still generating `fuchsia.Service` bind rules.
 * **Schema-Driven Metadata Parsers**: Auto-generates type-safe C++ and Rust parsers from embedded Draft-07 JSON Schemas.
@@ -79,7 +79,6 @@ Compiles a board `.dml` manifest (and its shards) into a board CML, board bind r
 
 ```bash
 dmlc compile-board <board.dml> \
-  --out-dir <out_dir> \
   --cml-output <board.cml> \
   --bind-output <board.bind> \
   --fidl-output <board-config.fidl>
@@ -87,7 +86,6 @@ dmlc compile-board <board.dml> \
 
 Options:
 * `input_file` (positional): Path to the root board `.dml` file.
-* `--out-dir`: Output directory for generated artifacts.
 * `--cml-output`: Path to the generated board `.cml`.
 * `--bind-output`: Path to the generated board `.bind`.
 * `--fidl-output`: Path to the serialized `fuchsia.hardware.platform.bus/BoardConfig` FIDL binary.

@@ -1123,9 +1123,6 @@ pub fn generate_constants(
     if let Some(header_path) = &args.header_path {
         validate_header_path(header_path)?;
     }
-    if let Some(guard) = &args.include_guard {
-        validate_cpp_include_guard(guard)?;
-    }
 
     let input_path = Path::new(&args.input_file);
     let include_opts =
@@ -1143,13 +1140,8 @@ pub fn generate_constants(
     )?;
 
     let h_code = if let Some(h_output) = &args.h_output {
-        let include_guard = match &args.include_guard {
-            Some(guard) => guard.clone(),
-            None => {
-                let guard_source = args.header_path.as_deref().unwrap_or(h_output.as_str());
-                derive_include_guard(guard_source)?
-            }
-        };
+        let guard_source = args.header_path.as_deref().unwrap_or(h_output.as_str());
+        let include_guard = derive_include_guard(guard_source)?;
         let namespace = args.namespace.as_deref().unwrap_or("dml");
         Some((h_output.as_str(), table.generate_cpp_constants(namespace, &include_guard, year)?))
     } else {
@@ -2469,7 +2461,6 @@ pub const C_LAST: u32 = 3;
             depfile: None,
             h_output: Some(h_out.to_string_lossy().to_string()),
             namespace: None,
-            include_guard: None,
             header_path: Some("../escape.h".to_string()),
             rs_output: None,
         };
@@ -2527,7 +2518,6 @@ pub const C_LAST: u32 = 3;
             depfile: Some(depfile.clone()),
             h_output: Some(h_out.to_string_lossy().to_string()),
             namespace: None,
-            include_guard: None,
             header_path: Some("dml/board.h".to_string()),
             rs_output: Some(rs_out.to_string_lossy().to_string()),
         };
@@ -2560,23 +2550,22 @@ pub const C_LAST: u32 = 3;
         assert_eq!(dep_content, expected_dep);
         assert!(!dep_content.contains(&entry_path.display().to_string()));
 
-        // Explicit --include-guard overrides --header-path.
-        let h_override = temp_dir.join("gen/override.h");
-        let override_args = crate::GenerateConstantsArgs {
+        // Empty --namespace omits the outer namespace wrapper; --header-path derives the guard.
+        let h_no_ns = temp_dir.join("gen/no_ns.h");
+        let no_ns_args = crate::GenerateConstantsArgs {
             input_file: entry_path.to_string_lossy().to_string(),
             includeroot: Some(root_dir.clone()),
             includepath: vec![sdk_lib_dir.clone()],
             depfile: None,
-            h_output: Some(h_override.to_string_lossy().to_string()),
+            h_output: Some(h_no_ns.to_string_lossy().to_string()),
             namespace: Some(String::new()),
-            include_guard: Some("EXPLICIT_GUARD_H_".to_string()),
-            header_path: Some("dml/ignored.h".to_string()),
+            header_path: Some("dml/custom_guard.h".to_string()),
             rs_output: None,
         };
-        generate_constants(&override_args, "2026").unwrap();
-        let h_override_content = fs::read_to_string(&h_override).unwrap();
-        assert!(h_override_content.contains("#ifndef EXPLICIT_GUARD_H_\n"));
-        assert!(!h_override_content.contains("namespace dml {"));
+        generate_constants(&no_ns_args, "2026").unwrap();
+        let h_no_ns_content = fs::read_to_string(&h_no_ns).unwrap();
+        assert!(h_no_ns_content.contains("#ifndef DML_CUSTOM_GUARD_H_\n"));
+        assert!(!h_no_ns_content.contains("namespace dml {"));
 
         // Rust-only invocation uses --rs-output as primary depfile target.
         let rs_only = temp_dir.join("gen/rust_only.rs");
@@ -2588,7 +2577,6 @@ pub const C_LAST: u32 = 3;
             depfile: Some(rs_dep.clone()),
             h_output: None,
             namespace: None,
-            include_guard: None,
             header_path: None,
             rs_output: Some(rs_only.to_string_lossy().to_string()),
         };
@@ -2603,7 +2591,6 @@ pub const C_LAST: u32 = 3;
             depfile: None,
             h_output: None,
             namespace: None,
-            include_guard: None,
             header_path: None,
             rs_output: None,
         };
@@ -2622,7 +2609,6 @@ pub const C_LAST: u32 = 3;
             depfile: None,
             h_output: Some(temp_dir.join("gen/bad.h").to_string_lossy().to_string()),
             namespace: Some("bad-ns".to_string()),
-            include_guard: None,
             header_path: None,
             rs_output: Some(untouched_rs.to_string_lossy().to_string()),
         };
@@ -2654,8 +2640,6 @@ pub const C_LAST: u32 = 3;
                 "dml/pci.h",
                 "--namespace",
                 "",
-                "--include-guard",
-                "DML_PCI_H_",
                 "--rs-output",
                 "out/dml_pci.rs",
             ],
@@ -2672,7 +2656,6 @@ pub const C_LAST: u32 = 3;
         assert_eq!(parsed.h_output.as_deref(), Some("out/dml/pci.h"));
         assert_eq!(parsed.header_path.as_deref(), Some("dml/pci.h"));
         assert_eq!(parsed.namespace.as_deref(), Some(""));
-        assert_eq!(parsed.include_guard.as_deref(), Some("DML_PCI_H_"));
         assert_eq!(parsed.rs_output.as_deref(), Some("out/dml_pci.rs"));
     }
 }

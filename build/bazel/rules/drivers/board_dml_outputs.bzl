@@ -19,7 +19,6 @@ visibility(["//..."])
 
 # Shards that `dmlc` can add to generated board manifests.
 _BOARD_DML_DEFAULT_INCLUDES = [
-    Label("//sdk/lib/driver_component:driver.shard"),
     Label("//sdk/lib/inspect:client.shard"),
     Label("//sdk/lib/syslog:client.shard"),
 ]

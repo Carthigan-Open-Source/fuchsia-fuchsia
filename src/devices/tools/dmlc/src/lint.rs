@@ -67,11 +67,6 @@ const BOARD_CHILD_FIELDS: &[&str] =
 /// Valid fields on `DmlIommu` in `src/devices/tools/dmlc/src/parser.rs`.
 const BOARD_IOMMU_FIELDS: &[&str] = &["name", "id", "arm_smmu", "stub_iommu"];
 
-/// Valid top-level fields on `ServiceConstraintDef` in
-/// `src/devices/tools/dmlc/src/property_def.rs`.
-const SERVICE_SCHEMA_TOP_LEVEL_FIELDS: &[&str] =
-    &["service", "defs", "constraints", "properties", "required", "one_of", "oneOf"];
-
 /// Valid fields on bus shorthand structs in `src/devices/tools/dmlc/src/parser.rs`.
 const PCI_BIND_FIELDS: &[&str] = &["vid", "did", "class", "subclass", "interface", "topo"];
 const USB_BIND_FIELDS: &[&str] = &["vid", "pid", "class", "subclass", "protocol", "bind_protocol"];
@@ -113,7 +108,6 @@ pub struct LintFinding {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FileKind {
-    ServiceSchema,
     Constants,
     Board,
     Driver,
@@ -124,15 +118,6 @@ fn is_constants_path(filepath: &str) -> bool {
 }
 
 fn classify_file(filepath: &str, root: &Map<String, Value>) -> FileKind {
-    if root.contains_key("service")
-        && (root.contains_key("constraints")
-            || root.contains_key("properties")
-            || root.contains_key("defs"))
-        && !root.contains_key("name")
-    {
-        return FileKind::ServiceSchema;
-    }
-
     let is_shard_path = filepath.ends_with(".shard.dml");
     let has_board_fields = root.contains_key("children")
         || root.contains_key("offer")
@@ -472,7 +457,6 @@ impl<'a> Linter<'a> {
     fn lint_root(&mut self, root: &Map<String, Value>) {
         let kind = classify_file(self.filepath, root);
         match kind {
-            FileKind::ServiceSchema => self.lint_service_schema(root),
             FileKind::Constants => self.lint_constants(root),
             FileKind::Board => self.lint_board(root),
             FileKind::Driver => self.lint_driver(root),
@@ -494,184 +478,6 @@ impl<'a> Linter<'a> {
 
         if let Some(includes) = root.get("include").and_then(|v| v.as_array()) {
             self.lint_include_common(includes);
-        }
-    }
-
-    fn lint_service_schema(&mut self, root: &Map<String, Value>) {
-        for key in root.keys() {
-            if !SERVICE_SCHEMA_TOP_LEVEL_FIELDS.contains(&key.as_str()) {
-                let span = self.spans.key_span(&[PathSeg::Key(key.clone())]);
-                self.emit(
-                    "unknown-field",
-                    LintLevel::Error,
-                    format!("Unknown top-level field '{key}' in service schema DML."),
-                    span,
-                );
-            }
-        }
-
-        if root.contains_key("properties") {
-            let span = self.spans.key_span(&[PathSeg::Key("properties".into())]);
-            self.emit(
-                "deprecated-alias",
-                LintLevel::Warning,
-                "Deprecated alias 'properties' in service schema; use 'constraints' instead."
-                    .to_string(),
-                span,
-            );
-        }
-        if root.contains_key("oneOf") {
-            let span = self.spans.key_span(&[PathSeg::Key("oneOf".into())]);
-            self.emit(
-                "deprecated-alias",
-                LintLevel::Warning,
-                "Deprecated alias 'oneOf' in service schema; use 'one_of' instead.".to_string(),
-                span,
-            );
-        }
-
-        let mut defined_props: HashSet<&str> = HashSet::new();
-        for map_key in ["constraints", "properties"] {
-            if let Some(map) = root.get(map_key).and_then(|v| v.as_object()) {
-                for (prop_name, prop_val) in map {
-                    defined_props.insert(prop_name.as_str());
-                    if let Some(prop_obj) = prop_val.as_object() {
-                        self.lint_schema_property_def(
-                            prop_obj,
-                            &[PathSeg::Key(map_key.into()), PathSeg::Key(prop_name.clone())],
-                        );
-                    }
-                }
-            }
-        }
-
-        if let Some(defs) = root.get("defs").and_then(|v| v.as_object()) {
-            for (def_name, def_val) in defs {
-                if let Some(def_obj) = def_val.as_object() {
-                    self.lint_schema_property_def(
-                        def_obj,
-                        &[PathSeg::Key("defs".into()), PathSeg::Key(def_name.clone())],
-                    );
-                }
-            }
-        }
-
-        self.check_schema_property_refs(root, &[], &defined_props);
-    }
-
-    fn lint_schema_property_def(&mut self, obj: &Map<String, Value>, base_path: &[PathSeg]) {
-        if obj.contains_key("oneOf") {
-            let mut p = base_path.to_vec();
-            p.push(PathSeg::Key("oneOf".into()));
-            self.emit(
-                "deprecated-alias",
-                LintLevel::Warning,
-                "Deprecated alias 'oneOf'; use 'one_of' instead.".to_string(),
-                self.spans.key_span(&p),
-            );
-        }
-
-        if let Some(props) = obj.get("properties").and_then(|v| v.as_object()) {
-            let defined: HashSet<&str> = props.keys().map(String::as_str).collect();
-            self.check_schema_property_refs(obj, base_path, &defined);
-            for (child_name, child_val) in props {
-                if let Some(child_obj) = child_val.as_object() {
-                    let mut child_path = base_path.to_vec();
-                    child_path.push(PathSeg::Key("properties".into()));
-                    child_path.push(PathSeg::Key(child_name.clone()));
-                    self.lint_schema_property_def(child_obj, &child_path);
-                }
-            }
-        }
-
-        for elem_key in ["element", "items"] {
-            if let Some(elem_obj) = obj.get(elem_key).and_then(|v| v.as_object()) {
-                let mut elem_path = base_path.to_vec();
-                elem_path.push(PathSeg::Key(elem_key.into()));
-                self.lint_schema_property_def(elem_obj, &elem_path);
-            }
-        }
-    }
-
-    fn check_schema_property_refs(
-        &mut self,
-        obj: &Map<String, Value>,
-        base_path: &[PathSeg],
-        defined_props: &HashSet<&str>,
-    ) {
-        if let Some(req_list) = obj.get("required").and_then(|v| v.as_array()) {
-            let mut seen_req: HashSet<&str> = HashSet::new();
-            for (idx, req_val) in req_list.iter().enumerate() {
-                let Some(req) = req_val.as_str() else {
-                    continue;
-                };
-                let mut p = base_path.to_vec();
-                p.push(PathSeg::Key("required".into()));
-                p.push(PathSeg::Index(idx));
-                if !seen_req.insert(req) {
-                    self.emit(
-                        "duplicate-required-property",
-                        LintLevel::Error,
-                        format!("Duplicate property '{req}' in 'required'."),
-                        self.spans.entry_span(&p),
-                    );
-                } else if !defined_props.contains(req) {
-                    self.emit(
-                        "unknown-schema-property",
-                        LintLevel::Error,
-                        format!(
-                            "Required property '{req}' is not defined in schema constraints/properties."
-                        ),
-                        self.spans.entry_span(&p),
-                    );
-                }
-            }
-        }
-
-        for one_of_key in ["one_of", "oneOf"] {
-            let Some(one_of_arr) = obj.get(one_of_key).and_then(|v| v.as_array()) else {
-                continue;
-            };
-            for (idx, item) in one_of_arr.iter().enumerate() {
-                match item {
-                    Value::String(prop_name) => {
-                        if !defined_props.contains(prop_name.as_str()) {
-                            let mut p = base_path.to_vec();
-                            p.push(PathSeg::Key(one_of_key.into()));
-                            p.push(PathSeg::Index(idx));
-                            self.emit(
-                                "unknown-schema-property",
-                                LintLevel::Error,
-                                format!(
-                                    "Property '{prop_name}' in '{one_of_key}' is not defined in schema constraints/properties."
-                                ),
-                                self.spans.entry_span(&p),
-                            );
-                        }
-                    }
-                    Value::Array(group) => {
-                        for (sub_idx, sub_item) in group.iter().enumerate() {
-                            if let Some(prop_name) = sub_item.as_str()
-                                && !defined_props.contains(prop_name)
-                            {
-                                let mut p = base_path.to_vec();
-                                p.push(PathSeg::Key(one_of_key.into()));
-                                p.push(PathSeg::Index(idx));
-                                p.push(PathSeg::Index(sub_idx));
-                                self.emit(
-                                    "unknown-schema-property",
-                                    LintLevel::Error,
-                                    format!(
-                                        "Property '{prop_name}' in '{one_of_key}' is not defined in schema constraints/properties."
-                                    ),
-                                    self.spans.entry_span(&p),
-                                );
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
         }
     }
 
@@ -2047,22 +1853,6 @@ mod tests {
 }"#;
         let findings = lint_str("src/drivers/clean/meta/clean.dml", dml);
         assert!(findings.is_empty(), "Expected 0 findings, got: {findings:?}");
-    }
-
-    #[test]
-    fn test_clean_service_schema_has_zero_findings() {
-        let schema = r#"{
-    service: "fuchsia.hardware.gpio.Service",
-    constraints: {
-        pin: { type: "uint32" },
-    },
-    defs: {},
-}"#;
-        let findings = lint_str("src/devices/gpio/gpio.schema.dml", schema);
-        assert!(
-            findings.is_empty(),
-            "Expected clean service schema to have 0 findings, got: {findings:?}"
-        );
     }
 
     #[test]
@@ -3788,101 +3578,5 @@ mod tests {
         let compat_hits = find_by_rule(&compat_findings, "legacy-bind-property");
         assert_eq!(compat_hits.len(), 2, "Got: {compat_findings:?}");
         assert!(compat_hits.iter().all(|f| f.level == LintLevel::Error));
-    }
-
-    #[test]
-    fn test_service_schema_validation() {
-        let valid_schema = r##"{
-    service: "fuchsia.example.Service",
-    defs: {
-        Item: {
-            type: "object",
-            properties: {
-                a: { type: "uint32" },
-                b: { type: "uint32" },
-            },
-            required: [ "a" ],
-            one_of: [ [ "a", "b" ] ],
-        },
-    },
-    constraints: {
-        item: { ref: "#/Item" },
-        mode: { type: "uint32" },
-    },
-    required: [ "item" ],
-    one_of: [ "item", "mode" ],
-}"##;
-        assert!(
-            lint_str("sdk/lib/driver/dml/example.dml", valid_schema).is_empty(),
-            "Expected valid service schema to have 0 findings"
-        );
-
-        let bad_schema = r#"{
-    service: "fuchsia.example.Service",
-    bogus_key: 1,
-    defs: {
-        Nested: {
-            type: "object",
-            properties: {
-                x: { type: "uint32" },
-            },
-            required: [ "x", "x", "missing_nested" ],
-            oneOf: [ [ "x", "bad_nested_oneof" ] ],
-        },
-    },
-    properties: {
-        pin: { type: "uint32" },
-    },
-    required: [ "pin", "pin", "nonexistent" ],
-    oneOf: [
-        [ "pin", "bad_2d_ref" ],
-    ],
-}"#;
-        let findings = lint_str("sdk/lib/driver/dml/bad.dml", bad_schema);
-
-        let unknowns = find_by_rule(&findings, "unknown-field");
-        assert_eq!(unknowns.len(), 1, "Got: {unknowns:?}");
-        assert_eq!(unknowns[0].level, LintLevel::Error);
-        assert_eq!(unknowns[0].line, 3);
-        assert_eq!(unknowns[0].col, 5);
-        assert_eq!(unknowns[0].end_col, 14);
-
-        // Deprecated aliases: defs.Nested.oneOf (line 11), top-level properties (line 14),
-        // top-level oneOf (line 18) -> 3 Warnings.
-        let aliases = find_by_rule(&findings, "deprecated-alias");
-        assert_eq!(aliases.len(), 3, "Got: {aliases:?}");
-        assert!(aliases.iter().all(|f| f.level == LintLevel::Warning));
-        assert_eq!(aliases[0].line, 11);
-        assert_eq!(aliases[1].line, 14);
-        assert_eq!(aliases[2].line, 18);
-
-        // Duplicate required: defs.Nested.required[1] (line 10), top-level required[1] (line 17).
-        let dup_req = find_by_rule(&findings, "duplicate-required-property");
-        assert_eq!(dup_req.len(), 2, "Got: {dup_req:?}");
-        assert!(dup_req.iter().all(|f| f.level == LintLevel::Error));
-        assert_eq!(dup_req[0].line, 10);
-        assert_eq!(dup_req[1].line, 17);
-
-        // Unknown schema property refs: missing_nested (line 10), bad_nested_oneof (line 11),
-        // nonexistent (line 17), bad_2d_ref (line 19).
-        let bad_refs = find_by_rule(&findings, "unknown-schema-property");
-        assert_eq!(bad_refs.len(), 4, "Got: {bad_refs:?}");
-        assert!(bad_refs.iter().all(|f| f.level == LintLevel::Error));
-        assert_eq!(bad_refs[0].line, 10);
-        assert_eq!(bad_refs[1].line, 11);
-        assert_eq!(bad_refs[2].line, 17);
-        assert_eq!(bad_refs[3].line, 19);
-
-        // Also test 1D one_of invalid ref.
-        let bad_1d = r#"{
-    service: "fuchsia.example.Service",
-    constraints: { a: { type: "uint32" } },
-    one_of: [ "a", "missing_1d" ],
-}"#;
-        let findings_1d = lint_str("sdk/lib/driver/dml/one_d.dml", bad_1d);
-        let hits_1d = find_by_rule(&findings_1d, "unknown-schema-property");
-        assert_eq!(hits_1d.len(), 1);
-        assert_eq!(hits_1d[0].level, LintLevel::Error);
-        assert_eq!(hits_1d[0].line, 4);
     }
 }

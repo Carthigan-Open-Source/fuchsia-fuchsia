@@ -598,31 +598,9 @@ fn resolve_single_bti_iommu(
 }
 
 pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::Error> {
-    if args.out_dir.is_none()
-        && (args.fidl_output.is_none() || args.bind_output.is_none() || args.cml_output.is_none())
-    {
-        return Err(anyhow::anyhow!(
-            "Either out_dir or all of (fidl_output, bind_output, cml_output) must be specified"
-        ));
-    }
-
     let input_path = Path::new(&args.input_file);
-    let out_dir = args.out_dir.as_deref().map(Path::new);
 
-    if let Some(dir) = out_dir {
-        std::fs::create_dir_all(dir)?;
-    }
-    if let Some(path) = &args.fidl_output {
-        if let Some(parent) = Path::new(path).parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    if let Some(path) = &args.bind_output {
-        if let Some(parent) = Path::new(path).parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    if let Some(path) = &args.cml_output {
+    for path in [&args.fidl_output, &args.bind_output, &args.cml_output] {
         if let Some(parent) = Path::new(path).parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -843,12 +821,7 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
     let serialized_board_config =
         fidl::persist(&board_config).context("Failed to serialize BoardConfig to FIDL")?;
 
-    let out_config_path = match &args.fidl_output {
-        Some(path) => PathBuf::from(path),
-        None => {
-            out_dir.ok_or_else(|| anyhow::anyhow!("out_dir is missing"))?.join("board-config.fidl")
-        }
-    };
+    let out_config_path = PathBuf::from(&args.fidl_output);
     let mut file = File::create(&out_config_path)?;
     file.write_all(&serialized_board_config)?;
 
@@ -866,20 +839,7 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
         &board_dml.expose,
     )?;
 
-    let bind_output_path = match &args.bind_output {
-        Some(path) => PathBuf::from(path),
-        None => out_dir
-            .ok_or_else(|| anyhow::anyhow!("out_dir is missing"))?
-            .join(format!("{}-dml.bind", board_name)),
-    };
-    let cml_output_path = match &args.cml_output {
-        Some(path) => PathBuf::from(path),
-        None => out_dir
-            .ok_or_else(|| anyhow::anyhow!("out_dir is missing"))?
-            .join(format!("{}-dml.cml", board_name)),
-    };
-
-    std::fs::write(bind_output_path, bind_code).context("Failed to write generated bind file")?;
+    std::fs::write(&args.bind_output, bind_code).context("Failed to write generated bind file")?;
     let header = format!(
         r#"// Copyright {year} The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
@@ -890,7 +850,7 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
 "#,
     );
     let final_cml_code = format!("{}{}", header, cml_code);
-    std::fs::write(cml_output_path, final_cml_code)
+    std::fs::write(&args.cml_output, final_cml_code)
         .context("Failed to write generated cml file")?;
 
     if let Some(depfile) = &args.depfile {
@@ -1197,10 +1157,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -1259,10 +1218,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -1337,10 +1295,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -1424,10 +1381,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: None,
-            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
-            bind_output: Some(bind_out.to_str().unwrap().to_string()),
-            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            fidl_output: fidl_out.to_str().unwrap().to_string(),
+            bind_output: bind_out.to_str().unwrap().to_string(),
+            cml_output: cml_out.to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -1556,10 +1512,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: None,
-            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
-            bind_output: Some(bind_out.to_str().unwrap().to_string()),
-            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            fidl_output: fidl_out.to_str().unwrap().to_string(),
+            bind_output: bind_out.to_str().unwrap().to_string(),
+            cml_output: cml_out.to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -1642,10 +1597,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -1695,10 +1649,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -1748,10 +1701,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -1801,10 +1753,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -1854,10 +1805,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -1907,10 +1857,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -1971,10 +1920,9 @@ mod tests {
         let cml_out = temp_dir.join("board.cml");
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: None,
-            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
-            bind_output: Some(bind_out.to_str().unwrap().to_string()),
-            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            fidl_output: fidl_out.to_str().unwrap().to_string(),
+            bind_output: bind_out.to_str().unwrap().to_string(),
+            cml_output: cml_out.to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -2064,10 +2012,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: None,
-            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
-            bind_output: Some(bind_out.to_str().unwrap().to_string()),
-            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            fidl_output: fidl_out.to_str().unwrap().to_string(),
+            bind_output: bind_out.to_str().unwrap().to_string(),
+            cml_output: cml_out.to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -2114,10 +2061,9 @@ mod tests {
             let cml_out = temp_dir.join(format!("board_{suffix}.cml"));
             let args = CompileBoardArgs {
                 input_file: main_file.to_str().unwrap().to_string(),
-                out_dir: None,
-                fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
-                bind_output: Some(bind_out.to_str().unwrap().to_string()),
-                cml_output: Some(cml_out.to_str().unwrap().to_string()),
+                fidl_output: fidl_out.to_str().unwrap().to_string(),
+                bind_output: bind_out.to_str().unwrap().to_string(),
+                cml_output: cml_out.to_str().unwrap().to_string(),
                 includeroot: None,
                 includepath: vec![],
                 depfile: None,
@@ -2255,10 +2201,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -2305,10 +2250,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -2353,10 +2297,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -2418,10 +2361,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: None,
-            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
-            bind_output: Some(bind_out.to_str().unwrap().to_string()),
-            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            fidl_output: fidl_out.to_str().unwrap().to_string(),
+            bind_output: bind_out.to_str().unwrap().to_string(),
+            cml_output: cml_out.to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -2505,10 +2447,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: None,
-            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
-            bind_output: Some(bind_out.to_str().unwrap().to_string()),
-            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            fidl_output: fidl_out.to_str().unwrap().to_string(),
+            bind_output: bind_out.to_str().unwrap().to_string(),
+            cml_output: cml_out.to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -2580,10 +2521,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: None,
-            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
-            bind_output: Some(bind_out.to_str().unwrap().to_string()),
-            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            fidl_output: fidl_out.to_str().unwrap().to_string(),
+            bind_output: bind_out.to_str().unwrap().to_string(),
+            cml_output: cml_out.to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -2675,10 +2615,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: None,
-            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
-            bind_output: Some(bind_out.to_str().unwrap().to_string()),
-            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            fidl_output: fidl_out.to_str().unwrap().to_string(),
+            bind_output: bind_out.to_str().unwrap().to_string(),
+            cml_output: cml_out.to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -2797,10 +2736,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: None,
-            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
-            bind_output: Some(bind_out.to_str().unwrap().to_string()),
-            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            fidl_output: fidl_out.to_str().unwrap().to_string(),
+            bind_output: bind_out.to_str().unwrap().to_string(),
+            cml_output: cml_out.to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -2872,10 +2810,9 @@ mod tests {
 
             let args = CompileBoardArgs {
                 input_file: main_file.to_str().unwrap().to_string(),
-                out_dir: None,
-                fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
-                bind_output: Some(bind_out.to_str().unwrap().to_string()),
-                cml_output: Some(cml_out.to_str().unwrap().to_string()),
+                fidl_output: fidl_out.to_str().unwrap().to_string(),
+                bind_output: bind_out.to_str().unwrap().to_string(),
+                cml_output: cml_out.to_str().unwrap().to_string(),
                 includeroot: None,
                 includepath: vec![],
                 depfile: None,
@@ -2921,10 +2858,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: None,
-            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
-            bind_output: Some(bind_out.to_str().unwrap().to_string()),
-            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            fidl_output: fidl_out.to_str().unwrap().to_string(),
+            bind_output: bind_out.to_str().unwrap().to_string(),
+            cml_output: cml_out.to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -2997,10 +2933,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: None,
-            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
-            bind_output: Some(bind_out.to_str().unwrap().to_string()),
-            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            fidl_output: fidl_out.to_str().unwrap().to_string(),
+            bind_output: bind_out.to_str().unwrap().to_string(),
+            cml_output: cml_out.to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -3118,10 +3053,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: None,
-            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
-            bind_output: Some(bind_out.to_str().unwrap().to_string()),
-            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            fidl_output: fidl_out.to_str().unwrap().to_string(),
+            bind_output: bind_out.to_str().unwrap().to_string(),
+            cml_output: cml_out.to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -3222,10 +3156,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: None,
-            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
-            bind_output: Some(bind_out.to_str().unwrap().to_string()),
-            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            fidl_output: fidl_out.to_str().unwrap().to_string(),
+            bind_output: bind_out.to_str().unwrap().to_string(),
+            cml_output: cml_out.to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -3289,10 +3222,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -3351,10 +3283,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -3407,10 +3338,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -3463,10 +3393,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -3519,10 +3448,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -3572,10 +3500,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -3615,10 +3542,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -3660,10 +3586,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: Some(temp_dir.to_str().unwrap().to_string()),
-            fidl_output: None,
-            bind_output: None,
-            cml_output: None,
+            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
+            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -3909,10 +3834,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: None,
-            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
-            bind_output: Some(bind_out.to_str().unwrap().to_string()),
-            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            fidl_output: fidl_out.to_str().unwrap().to_string(),
+            bind_output: bind_out.to_str().unwrap().to_string(),
+            cml_output: cml_out.to_str().unwrap().to_string(),
             includeroot: None,
             includepath: vec![],
             depfile: None,
@@ -4080,10 +4004,9 @@ mod tests {
 
         let args = CompileBoardArgs {
             input_file: main_file.to_str().unwrap().to_string(),
-            out_dir: None,
-            fidl_output: Some(fidl_out.to_str().unwrap().to_string()),
-            bind_output: Some(bind_out.to_str().unwrap().to_string()),
-            cml_output: Some(cml_out.to_str().unwrap().to_string()),
+            fidl_output: fidl_out.to_str().unwrap().to_string(),
+            bind_output: bind_out.to_str().unwrap().to_string(),
+            cml_output: cml_out.to_str().unwrap().to_string(),
             includeroot: Some(root_dir),
             includepath: vec![sdk_lib_dir],
             depfile: Some(depfile_out.clone()),

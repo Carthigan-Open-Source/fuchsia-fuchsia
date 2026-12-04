@@ -60,17 +60,3 @@ host_rustc_test(
         "//third_party/rust_crates/vendor:serde_json5",
     ],
 )
-
-rustc_binary(
-    name = "decode_config",
-    srcs = ["src/decode_config.rs"],
-    crate_root = "src/decode_config.rs",
-    edition = "2024",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = [
-        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust_common",
-        "//src/devices/board/lib/dml-config",
-        "//src/lib/fidl/rust/fidl",
-        "//third_party/rust_crates/vendor:anyhow",
-    ],
-)

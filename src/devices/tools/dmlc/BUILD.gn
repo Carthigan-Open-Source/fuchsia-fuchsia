@@ -11,18 +11,10 @@ if (is_host) {
     bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/dmlc"
     output_name = "dmlc"
   }
-
-  bazel_host_tool("decode_config") {
-    bazel_target = ":decode_config"
-    bazel_output_path = "{{BAZEL_TARGET_OUT_DIR}}/decode_config"
-  }
 }
 
 group("dmlc") {
-  deps = [
-    ":bin($host_toolchain)",
-    ":decode_config($host_toolchain)",
-  ]
+  deps = [ ":bin($host_toolchain)" ]
 }
 
 bazel_test_suite("dmlc-tests") {

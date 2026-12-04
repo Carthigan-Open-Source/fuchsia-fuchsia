@@ -240,8 +240,6 @@ pub struct PropertyDef {
     pub one_of: Option<OneOfList>,
     #[serde(default, rename = "enum")]
     pub enum_values: Option<Value>,
-    #[serde(default, rename = "const")]
-    pub const_value: Option<Value>,
     #[serde(default)]
     pub optional: Option<bool>,
 }
@@ -290,19 +288,6 @@ impl PropertyDef {
                         property_type
                     );
                 }
-            }
-            return Ok(());
-        }
-
-        // If it is a constant definition in defs
-        if self.const_value.is_some() {
-            let Some(type_str) = self.property_type.as_deref() else {
-                anyhow::bail!("Constant '{}' must specify a 'type'", name);
-            };
-            match type_str {
-                "bool" | "uint8" | "uint16" | "uint32" | "uint64" | "int8" | "int16" | "int32"
-                | "int64" | "string" => {}
-                _ => anyhow::bail!("Constant '{}' has unsupported type '{}'", name, type_str),
             }
             return Ok(());
         }
@@ -1148,15 +1133,11 @@ mod tests {
             err.to_string().contains("cannot specify both 'max_inclusive' and 'max_exclusive'")
         );
 
-        // DriverConfigDef with valid defs and const
+        // DriverConfigDef with valid defs
         let mut defs = HashMap::new();
         defs.insert(
-            "MaxPinLength".to_string(),
-            PropertyDef {
-                property_type: Some("uint64".to_string()),
-                const_value: Some(Value::Number(64.into())),
-                ..Default::default()
-            },
+            "PinConfig".to_string(),
+            PropertyDef { property_type: Some("uint64".to_string()), ..Default::default() },
         );
         let mut properties = HashMap::new();
         properties.insert(
