@@ -2804,6 +2804,13 @@ class FakeUfsPhy final : public fidl::WireServer<fuchsia_hardware_ufs_phy::UfsPh
     next_error_ = status;
   }
 
+  void SetNextErrorForState(PhyPowerState state, zx_status_t status) {
+    std::scoped_lock lock(lock_);
+    if (std::optional<zx_status_t>* slot = NextErrorSlotLocked(state)) {
+      *slot = status;
+    }
+  }
+
   void SetNextInitError(zx_status_t status) {
     std::scoped_lock lock(lock_);
     next_init_error_ = status;
@@ -2855,18 +2862,24 @@ class FakeUfsPhy final : public fidl::WireServer<fuchsia_hardware_ufs_phy::UfsPh
     zx_status_t status = ZX_OK;
     {
       std::scoped_lock lock(lock_);
-      if (next_error_.has_value()) {
+      if (std::optional<zx_status_t>* slot = NextErrorSlotLocked(request->state);
+          slot && slot->has_value()) {
+        status = **slot;
+        slot->reset();
+      } else if (next_error_.has_value()) {
         status = *next_error_;
         next_error_.reset();
-        // Per fuchsia.hardware.ufs.phy/UfsPhy.SetPowerState, POWER_DOWN attempts all power-down
-        // steps and transitions to POWER_DOWN even when returning the first step error.
-        if (request->state == PhyPowerState::kPowerDown) {
-          current_state_ = PhyPowerState::kPowerDown;
-        }
       } else if (reject_runtime_low_power_ && (request->state == PhyPowerState::kLinkIdle ||
                                                request->state == PhyPowerState::kHibernateSleep)) {
         status = ZX_ERR_NOT_SUPPORTED;
-      } else {
+      }
+
+      if (status == ZX_OK) {
+        current_state_ = request->state;
+      } else if (status != ZX_ERR_NOT_SUPPORTED && request->state != PhyPowerState::kActive) {
+        // Per fuchsia.hardware.ufs.phy/UfsPhy.SetPowerState, POWER_DOWN always ends in
+        // POWER_DOWN, and a failed LINK_IDLE or HIBERNATE_SLEEP whose rollback also fails leaves
+        // the PHY in that lower-power state.
         current_state_ = request->state;
       }
     }
@@ -2886,6 +2899,21 @@ class FakeUfsPhy final : public fidl::WireServer<fuchsia_hardware_ufs_phy::UfsPh
                              fidl::UnknownMethodCompleter::Sync& completer) override {}
 
  private:
+  std::optional<zx_status_t>* NextErrorSlotLocked(PhyPowerState state) {
+    switch (state) {
+      case PhyPowerState::kActive:
+        return &next_active_error_;
+      case PhyPowerState::kLinkIdle:
+        return &next_link_idle_error_;
+      case PhyPowerState::kHibernateSleep:
+        return &next_hibernate_sleep_error_;
+      case PhyPowerState::kPowerDown:
+        return &next_power_down_error_;
+      default:
+        return nullptr;
+    }
+  }
+
   mutable std::mutex lock_;
   PlatformEventLog* log_;
   fidl::ServerBindingGroup<fuchsia_hardware_ufs_phy::UfsPhy> bindings_;
@@ -2893,6 +2921,10 @@ class FakeUfsPhy final : public fidl::WireServer<fuchsia_hardware_ufs_phy::UfsPh
   bool supports_suspend_resume_ = true;
   bool reject_runtime_low_power_ = false;
   std::optional<zx_status_t> next_error_;
+  std::optional<zx_status_t> next_active_error_;
+  std::optional<zx_status_t> next_link_idle_error_;
+  std::optional<zx_status_t> next_hibernate_sleep_error_;
+  std::optional<zx_status_t> next_power_down_error_;
   std::optional<zx_status_t> next_init_error_;
   std::vector<fidl::ServerEnd<fuchsia_hardware_inlineencryption::Controller>>
       inline_crypto_server_ends_;
@@ -4001,6 +4033,270 @@ TEST_F(PowerTest, HibernateResidencyFromRuntimeSleepToPowerDownWakeFailure) {
   ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(false, &residency));
   EXPECT_EQ(residency.entry_count(), 1u);
   EXPECT_EQ(residency.last_entry_timestamp_ms(), runtime_entry_ms);
+}
+
+TEST_F(UfsPdevPowerTest, LinkIdleFailureRollsBackToActiveAndKeepsLinkIdleIfRollbackFails) {
+  ASSERT_NO_FATAL_FAILURE(StartPdevDriver(/*supply_power_framework=*/true));
+  dut()->SetLinkIdleTimeoutForTesting(zx::msec(5));
+  dut()->SetRuntimeSleepTimeoutForTesting(zx::sec(60));
+  static_cast<void>(TakeEvents());
+
+  auto wait_for_vote_errors = [&](uint64_t expected) {
+    const zx::time deadline = zx::deadline_after(zx::sec(5));
+    while (ReadUfsInspectUint(*dut(), "link_vote_error_count") < expected &&
+           zx::clock::get_monotonic() < deadline) {
+      zx::nanosleep(zx::deadline_after(zx::msec(1)));
+    }
+    EXPECT_EQ(ReadUfsInspectUint(*dut(), "link_vote_error_count"), expected);
+  };
+
+  // Case A: LINK_IDLE fails (leaving PHY in LINK_IDLE) and immediate ACTIVE rollback succeeds.
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    env.phy().SetNextErrorForState(PhyPowerState::kLinkIdle, ZX_ERR_IO);
+  });
+  ParkLinkInAutoHibernate();
+  dut()->ScheduleRuntimeIdleTimers();
+  wait_for_vote_errors(1);
+  EXPECT_FALSE(dut()->IsLinkIdle());
+  std::vector<PlatformEvent> events = TakeEvents();
+  ASSERT_EQ(events.size(), 2u);
+  ExpectPhyStateEvent(events[0], PhyPowerState::kLinkIdle, ZX_ERR_IO);
+  ExpectPhyStateEvent(events[1], PhyPowerState::kActive, ZX_OK);
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    EXPECT_EQ(env.phy().current_state(), PhyPowerState::kActive);
+  });
+
+  // Case B: LINK_IDLE fails and ACTIVE rollback also fails -> keep link_idle_ = true so the next
+  // access requests ACTIVE before touching UFSHCI registers.
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    env.phy().SetNextErrorForState(PhyPowerState::kLinkIdle, ZX_ERR_IO);
+    env.phy().SetNextErrorForState(PhyPowerState::kActive, ZX_ERR_IO);
+  });
+  dut()->ScheduleRuntimeIdleTimers();
+  wait_for_vote_errors(2);
+  EXPECT_TRUE(dut()->IsLinkIdle());
+  events = TakeEvents();
+  ASSERT_EQ(events.size(), 2u);
+  ExpectPhyStateEvent(events[0], PhyPowerState::kLinkIdle, ZX_ERR_IO);
+  ExpectPhyStateEvent(events[1], PhyPowerState::kActive, ZX_ERR_IO);
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    EXPECT_EQ(env.phy().current_state(), PhyPowerState::kLinkIdle);
+  });
+
+  // Keep `guard` alive through Case B's wake assertions and Case C's fault injection so
+  // `~ScopedLinkActive()` arms the 5 ms timer only after Case C's faults are installed.
+  {
+    Ufs::ScopedLinkActive guard(*dut());
+    EXPECT_FALSE(dut()->IsLinkIdle());
+    events = TakeEvents();
+    ASSERT_EQ(events.size(), 1u);
+    ExpectPhyStateEvent(events[0], PhyPowerState::kActive, ZX_OK);
+    driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+      EXPECT_EQ(env.phy().current_state(), PhyPowerState::kActive);
+    });
+
+    // Case C: LINK_IDLE succeeds, SetBandwidth(0) fails, and ACTIVE rollback fails -> keep
+    // link_idle_ = true so the next access restores ACTIVE before touching UFSHCI registers.
+    driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+      env.interconnect().SetNextError(ZX_ERR_IO);
+      env.phy().SetNextErrorForState(PhyPowerState::kActive, ZX_ERR_IO);
+    });
+  }
+  wait_for_vote_errors(3);
+  EXPECT_TRUE(dut()->IsLinkIdle());
+  events = TakeEvents();
+  ASSERT_EQ(events.size(), 3u);
+  ExpectPhyStateEvent(events[0], PhyPowerState::kLinkIdle, ZX_OK);
+  ExpectBandwidthEvent(events[1], kExpectedIdleBandwidthBps, ZX_ERR_IO);
+  ExpectPhyStateEvent(events[2], PhyPowerState::kActive, ZX_ERR_IO);
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    EXPECT_EQ(env.phy().current_state(), PhyPowerState::kLinkIdle);
+  });
+
+  Ufs::ScopedLinkActive final_guard(*dut());
+  EXPECT_FALSE(dut()->IsLinkIdle());
+  events = TakeEvents();
+  ASSERT_EQ(events.size(), 1u);
+  ExpectPhyStateEvent(events[0], PhyPowerState::kActive, ZX_OK);
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    EXPECT_EQ(env.phy().current_state(), PhyPowerState::kActive);
+  });
+}
+
+TEST_F(UfsPdevPowerTest, SleepResumePhyActiveFailureSkipsHibernateExit) {
+  std::atomic<uint32_t> hibernate_exits{0};
+  auto reset_hooks = fit::defer([this] { StopDriverAndResetHooks(); });
+  driver_test().RunInEnvironmentTypeContext(
+      [](UfsPdevEnvironment& env) { env.phy().set_supports_suspend_resume(false); });
+  ASSERT_NO_FATAL_FAILURE(StartPdevDriver(/*supply_power_framework=*/true));
+  static_cast<void>(TakeEvents());
+
+  // Failed HIBERNATE_SLEEP leaves the PHY in HIBERNATE_SLEEP when its rollback also fails.
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    env.phy().SetNextErrorForState(PhyPowerState::kHibernateSleep, ZX_ERR_IO);
+  });
+  ASSERT_OK(dut()->GetDeviceManager().SuspendPower());
+  ASSERT_EQ(dut()->GetDeviceManager().GetCurrentPowerMode(), UfsPowerMode::kSleep);
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    EXPECT_EQ(env.phy().current_state(), PhyPowerState::kHibernateSleep);
+  });
+  static_cast<void>(TakeEvents());
+
+  mock_device().GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmeHibernateExit,
+      [&](UfsMockDevice& mock_device, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+        hibernate_exits.fetch_add(1);
+        UicCmdProcessor::DefaultDmeHibernateExitHandler(mock_device, arg1, arg2, arg3);
+      });
+
+  // A failed ACTIVE vote on wake must return the error before DME_HIBERNATE_EXIT.
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    env.phy().SetNextErrorForState(PhyPowerState::kActive, ZX_ERR_IO);
+  });
+  EXPECT_STATUS(dut()->GetDeviceManager().ResumePower().status_value(), ZX_ERR_IO);
+  EXPECT_EQ(hibernate_exits.load(), 0u);
+  EXPECT_EQ(dut()->GetDeviceManager().GetCurrentPowerMode(), UfsPowerMode::kSleep);
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    EXPECT_EQ(env.phy().current_state(), PhyPowerState::kHibernateSleep);
+  });
+
+  // Next resume succeeds once PHY ACTIVE succeeds.
+  EXPECT_OK(dut()->GetDeviceManager().ResumePower());
+  EXPECT_EQ(hibernate_exits.load(), 1u);
+  EXPECT_EQ(dut()->GetDeviceManager().GetCurrentPowerMode(), UfsPowerMode::kActive);
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    EXPECT_EQ(env.phy().current_state(), PhyPowerState::kActive);
+  });
+
+  // After a clean Sleep suspend (idle bandwidth), a failed ACTIVE vote on wake must raise
+  // bandwidth, skip DME_HIBERNATE_EXIT, and drop bandwidth back to idle.
+  ASSERT_OK(dut()->GetDeviceManager().SuspendPower());
+  ASSERT_EQ(dut()->GetDeviceManager().GetCurrentPowerMode(), UfsPowerMode::kSleep);
+  static_cast<void>(TakeEvents());
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    EXPECT_EQ(env.interconnect().current_avg_bandwidth_bps(), kExpectedIdleBandwidthBps);
+    env.phy().SetNextErrorForState(PhyPowerState::kActive, ZX_ERR_IO);
+  });
+  EXPECT_STATUS(dut()->GetDeviceManager().ResumePower().status_value(), ZX_ERR_IO);
+  EXPECT_EQ(hibernate_exits.load(), 1u);
+  EXPECT_EQ(dut()->GetDeviceManager().GetCurrentPowerMode(), UfsPowerMode::kSleep);
+  std::vector<PlatformEvent> events = TakeEvents();
+  ASSERT_EQ(events.size(), 3u);
+  ExpectBandwidthEvent(events[0], kExpectedActiveBandwidthBps, ZX_OK);
+  ExpectPhyStateEvent(events[1], PhyPowerState::kActive, ZX_ERR_IO);
+  ExpectBandwidthEvent(events[2], kExpectedIdleBandwidthBps, ZX_OK);
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    EXPECT_EQ(env.phy().current_state(), PhyPowerState::kHibernateSleep);
+    EXPECT_EQ(env.interconnect().current_avg_bandwidth_bps(), kExpectedIdleBandwidthBps);
+  });
+
+  // A failed bandwidth vote alone (when PHY ACTIVE succeeds) must not fail the wake.
+  driver_test().RunInEnvironmentTypeContext(
+      [](UfsPdevEnvironment& env) { env.interconnect().SetNextError(ZX_ERR_IO); });
+  EXPECT_OK(dut()->GetDeviceManager().ResumePower());
+  EXPECT_EQ(hibernate_exits.load(), 2u);
+  EXPECT_EQ(dut()->GetDeviceManager().GetCurrentPowerMode(), UfsPowerMode::kActive);
+  events = TakeEvents();
+  ASSERT_EQ(events.size(), 2u);
+  ExpectBandwidthEvent(events[0], kExpectedActiveBandwidthBps, ZX_ERR_IO);
+  ExpectPhyStateEvent(events[1], PhyPowerState::kActive, ZX_OK);
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    EXPECT_EQ(env.phy().current_state(), PhyPowerState::kActive);
+  });
+}
+
+TEST_F(UfsPdevPowerTest, RuntimeSleepExitPhyFailureSkipsHibernateExitAndPowerDownStop) {
+  std::atomic<uint32_t> hibernate_exits{0};
+  std::atomic<uint32_t> hce_writes{0};
+  auto reset_hooks = fit::defer([this] { StopDriverAndResetHooks(); });
+  ASSERT_NO_FATAL_FAILURE(StartPdevDriver(/*supply_power_framework=*/true));
+  dut()->SetLinkIdleTimeoutForTesting(zx::sec(60));
+  dut()->SetRuntimeSleepTimeoutForTesting(zx::sec(60));
+  static_cast<void>(TakeEvents());
+
+  ASSERT_OK(dut()->GetDeviceManager().EnterRuntimeSleep());
+  ASSERT_TRUE(dut()->GetDeviceManager().IsRuntimeSleeping());
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    EXPECT_EQ(env.phy().current_state(), PhyPowerState::kHibernateSleep);
+    EXPECT_EQ(env.interconnect().current_avg_bandwidth_bps(), kExpectedIdleBandwidthBps);
+  });
+  static_cast<void>(TakeEvents());
+
+  mock_device().GetUicCmdProcessor().SetHook(
+      UicCommandOpcode::kDmeHibernateExit,
+      [&](UfsMockDevice& mock_device, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+        hibernate_exits.fetch_add(1);
+        UicCmdProcessor::DefaultDmeHibernateExitHandler(mock_device, arg1, arg2, arg3);
+      });
+  mock_device().GetRegisterMmioProcessor().SetHook(
+      RegisterMap::kHCE, [&](UfsMockDevice& mock_device, uint32_t value) {
+        hce_writes.fetch_add(1);
+        RegisterMmioProcessor::DefaultHCEHandler(mock_device, value);
+      });
+
+  // 1. Runtime wake failure on PHY ACTIVE must skip DME_HIBERNATE_EXIT, drop bandwidth back to
+  //    idle, and stay in runtime Sleep.
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    env.phy().SetNextErrorForState(PhyPowerState::kActive, ZX_ERR_IO);
+  });
+  EXPECT_STATUS(dut()->GetDeviceManager().ExitRuntimeSleep().status_value(), ZX_ERR_IO);
+  EXPECT_EQ(hibernate_exits.load(), 0u);
+  EXPECT_TRUE(dut()->GetDeviceManager().IsRuntimeSleeping());
+  std::vector<PlatformEvent> events = TakeEvents();
+  EXPECT_EQ(events.size(), 3u);
+  if (events.size() == 3u) {
+    ExpectBandwidthEvent(events[0], kExpectedActiveBandwidthBps, ZX_OK);
+    ExpectPhyStateEvent(events[1], PhyPowerState::kActive, ZX_ERR_IO);
+    ExpectBandwidthEvent(events[2], kExpectedIdleBandwidthBps, ZX_OK);
+  }
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    EXPECT_EQ(env.phy().current_state(), PhyPowerState::kHibernateSleep);
+    EXPECT_EQ(env.interconnect().current_avg_bandwidth_bps(), kExpectedIdleBandwidthBps);
+  });
+
+  // 2. SuspendPower() waking from runtime Sleep when PHY ACTIVE fails must return the wake error
+  //    without DME_HIBERNATE_EXIT, HCE writes, or voting POWER_DOWN, recording system Sleep so
+  //    I/O stays parked until ResumePower() and dropping the bandwidth vote back to idle.
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    env.phy().SetNextErrorForState(PhyPowerState::kActive, ZX_ERR_IO);
+  });
+  EXPECT_STATUS(dut()->GetDeviceManager().SuspendPower().status_value(), ZX_ERR_IO);
+  EXPECT_EQ(hibernate_exits.load(), 0u);
+  EXPECT_EQ(hce_writes.load(), 0u);
+  EXPECT_FALSE(dut()->IsHardwarePoweredOff());
+  EXPECT_FALSE(dut()->GetDeviceManager().IsRuntimeSleeping());
+  EXPECT_FALSE(dut()->GetDeviceManager().IsResumed());
+  EXPECT_FALSE(ReadUfsInspectBool(*dut(), "runtime_sleeping"));
+  EXPECT_TRUE(ReadUfsInspectBool(*dut(), "power_suspended"));
+  EXPECT_EQ(dut()->GetDeviceManager().GetCurrentPowerMode(), UfsPowerMode::kSleep);
+  events = TakeEvents();
+  EXPECT_EQ(events.size(), 3u);
+  if (events.size() == 3u) {
+    ExpectBandwidthEvent(events[0], kExpectedActiveBandwidthBps, ZX_OK);
+    ExpectPhyStateEvent(events[1], PhyPowerState::kActive, ZX_ERR_IO);
+    ExpectBandwidthEvent(events[2], kExpectedIdleBandwidthBps, ZX_OK);
+  }
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    EXPECT_EQ(env.phy().current_state(), PhyPowerState::kHibernateSleep);
+    EXPECT_EQ(env.interconnect().current_avg_bandwidth_bps(), kExpectedIdleBandwidthBps);
+  });
+
+  // 3. Subsequent ResumePower() wakes cleanly through kExitSleep (no PowerDown re-init).
+  EXPECT_OK(dut()->GetDeviceManager().ResumePower());
+  EXPECT_EQ(hibernate_exits.load(), 1u);
+  EXPECT_EQ(hce_writes.load(), 0u);
+  EXPECT_FALSE(dut()->GetDeviceManager().IsRuntimeSleeping());
+  EXPECT_TRUE(dut()->GetDeviceManager().IsResumed());
+  EXPECT_FALSE(ReadUfsInspectBool(*dut(), "power_suspended"));
+  EXPECT_EQ(dut()->GetDeviceManager().GetCurrentPowerMode(), UfsPowerMode::kActive);
+  events = TakeEvents();
+  ASSERT_EQ(events.size(), 2u);
+  ExpectBandwidthEvent(events[0], kExpectedActiveBandwidthBps, ZX_OK);
+  ExpectPhyStateEvent(events[1], PhyPowerState::kActive, ZX_OK);
+  driver_test().RunInEnvironmentTypeContext([](UfsPdevEnvironment& env) {
+    EXPECT_EQ(env.phy().current_state(), PhyPowerState::kActive);
+    EXPECT_EQ(env.interconnect().current_avg_bandwidth_bps(), kExpectedActiveBandwidthBps);
+  });
 }
 
 }  // namespace

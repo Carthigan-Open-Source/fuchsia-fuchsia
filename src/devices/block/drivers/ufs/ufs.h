@@ -397,6 +397,8 @@ class Ufs : public fdf::DriverBase2, public fdf_power::Suspendable<Ufs>, public 
 
   virtual bool SupportsPowerDownSuspend() const { return false; }
   virtual bool SupportsRuntimePowerManagement() const { return SupportsPowerDownSuspend(); }
+  // Returns whether the last SetPowerState call left the PHY in ACTIVE (or no PHY is connected).
+  virtual bool IsPhyActive() const { return true; }
   virtual uint32_t UicCommandTimeoutUsec() const { return kUicTimeoutUsec; }
 
   // Returns true if any inline encryption key slot has been programmed. Key slot state (UFSHCI

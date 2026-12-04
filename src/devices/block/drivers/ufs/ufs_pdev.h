@@ -28,6 +28,7 @@ class UfsPdev : public Ufs, public fidl::Server<fuchsia_hardware_ufs_phy::Ufshci
     return supports_power_down_suspend_ &&
            !runtime_power_state_unsupported_.load(std::memory_order_acquire);
   }
+  bool IsPhyActive() const override { return phy_active_.load(std::memory_order_acquire); }
 
   // Ufshci Server methods
   void DmeSet(DmeSetRequest& request, DmeSetCompleter::Sync& completer) override;
@@ -43,8 +44,8 @@ class UfsPdev : public Ufs, public fidl::Server<fuchsia_hardware_ufs_phy::Ufshci
   zx::result<> PrePowerModeChange();
   zx::result<> PostSuspend() TA_EXCL(power_state_lock_);
   zx::result<> PreResume() TA_EXCL(power_state_lock_);
-  zx::result<> SetPhyPowerState(fuchsia_hardware_ufs_phy::wire::PowerState state)
-      TA_EXCL(power_state_lock_);
+  zx::result<> SetPhyPowerState(fuchsia_hardware_ufs_phy::wire::PowerState state,
+                                bool drop_bw_on_phy_error = false) TA_EXCL(power_state_lock_);
   zx::result<> SetBandwidthVote(bool enable) TA_EXCL(power_state_lock_);
 
   // Asks the connected PHY driver (UfsPhy.GetProperties) whether it supports POWER_DOWN suspend.
@@ -74,6 +75,10 @@ class UfsPdev : public Ufs, public fidl::Server<fuchsia_hardware_ufs_phy::Ufshci
   // Set once the PHY rejects LINK_IDLE or HIBERNATE_SLEEP with ZX_ERR_NOT_SUPPORTED, so the idle
   // timers stop asking.
   std::atomic<bool> runtime_power_state_unsupported_{false};
+  // Whether the last SetPowerState call left the PHY in ACTIVE (or no PHY is connected).
+  // Updated under power_state_lock_ on every SetPowerState call (does not track Init) and read
+  // right after SetPowerState to distinguish PHY failures from bandwidth-only failures.
+  std::atomic<bool> phy_active_{true};
 
   fdf::Dispatcher ufshci_dispatcher_;
   libsync::Completion ufshci_dispatcher_shutdown_completion_;

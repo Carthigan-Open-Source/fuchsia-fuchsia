@@ -2103,6 +2103,12 @@ void Ufs::HandleLinkIdleTimer(async_dispatcher_t* dispatcher, async::TaskBase* t
     } else if (res.status_value() != ZX_ERR_NOT_SUPPORTED) {
       fdf::warn("Failed to vote the link idle: {}", res);
       properties_.link_vote_error_count.Add(1);
+      if (!IsPhyActive()) {
+        // The PHY rollback to ACTIVE also failed, so UFSHCI clocks/rails may still be gated. Keep
+        // link_idle_ = true so the next AcquireLinkActive() votes ACTIVE before any MMIO.
+        link_idle_ = true;
+        properties_.link_idle.Set(true);
+      }
       return;
     }
   }
@@ -2318,11 +2324,13 @@ void Ufs::Suspend(fdf_power::SuspendCompleter completer) {
   if (result.is_error()) {
     // There is nothing further to do here: SuspendPower() has already either rolled the device
     // back to fully Active (the failure happened before the host controller was stopped, and the
-    // I/O path has been re-opened) or recorded it as PowerDown (the controller was already
-    // stopped, so the next ResumePower() reinitializes it). In both cases the element no longer
-    // requires power from its dependencies, so the level is acknowledged regardless; refusing to
-    // would leave Power Broker's SetLevel() pending and block the system suspend, and closing the
-    // channel would disable the element for good (see above). The failure is counted in inspect.
+    // I/O path has been re-opened), recorded it as system Sleep (waking from runtime Sleep failed
+    // before the PHY reached ACTIVE, so I/O stays parked until the next ResumePower() wakes it
+    // from Sleep), or recorded it as PowerDown (the controller was already stopped, so the next
+    // ResumePower() reinitializes it). In all cases the element no longer requires power from its
+    // dependencies, so the level is acknowledged regardless; refusing to would leave Power Broker's
+    // SetLevel() pending and block the system suspend, and closing the channel would disable the
+    // element for good (see above). The failure is counted in inspect.
     fdf::error("Failed to suspend power: {}", result);
     properties_.suspend_failures.Add(1);
   }

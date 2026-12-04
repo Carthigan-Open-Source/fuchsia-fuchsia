@@ -126,8 +126,9 @@ zx::result<> UfsPdev::PdevNotifyEventCallback(NotifyEvent event, uint64_t data) 
     case NotifyEvent::kLinkIdle:
       return SetPhyPowerState(PowerState::kLinkIdle);
     case NotifyEvent::kLinkActive:
-    case NotifyEvent::kExitSleep:
       return SetPhyPowerState(PowerState::kActive);
+    case NotifyEvent::kExitSleep:
+      return SetPhyPowerState(PowerState::kActive, /*drop_bw_on_phy_error=*/true);
     case NotifyEvent::kEnterSleep:
       return SetPhyPowerState(PowerState::kHibernateSleep);
     default:
@@ -135,15 +136,21 @@ zx::result<> UfsPdev::PdevNotifyEventCallback(NotifyEvent event, uint64_t data) 
   }
 }
 
-zx::result<> UfsPdev::SetPhyPowerState(PowerState state) {
+zx::result<> UfsPdev::SetPhyPowerState(PowerState state, bool drop_bw_on_phy_error) {
   std::scoped_lock lock(power_state_lock_);
   if (state == PowerState::kActive) {
     // Restore the interconnect vote before ungating PHY clocks/rails, and still restore
-    // PowerState::kActive on the PHY even if SetBandwidth fails because callers
-    // (AcquireLinkActive, ExitRuntimeSleepLocked, ResumePower) proceed directly to
-    // UFSHCI MMIO register accesses regardless of the notification status.
+    // PowerState::kActive on the PHY even if SetBandwidth fails: AcquireLinkActive proceeds to
+    // UFSHCI MMIO register accesses regardless of the notification status, and
+    // ExitRuntimeSleepLocked and ResumePower proceed unless the PHY itself failed to reach ACTIVE.
+    // On kExitSleep, drop a bandwidth vote we raised if the PHY failed to reach ACTIVE so the
+    // link does not remain asleep with an active interconnect vote.
+    const bool bw_was_active = bandwidth_vote_active_;
     zx::result<> bw_res = SetBandwidthVoteLocked(true);
     zx::result<> phy_res = CallPhySetPowerStateLocked(state);
+    if (phy_res.is_error() && drop_bw_on_phy_error && !bw_was_active && bw_res.is_ok()) {
+      std::ignore = SetBandwidthVoteLocked(false);
+    }
     return phy_res.is_error() ? phy_res : bw_res;
   }
 
@@ -151,13 +158,23 @@ zx::result<> UfsPdev::SetPhyPowerState(PowerState state) {
   const bool phy_transitioned = phy_res.is_ok();
   if (phy_res.is_error() &&
       (state != PowerState::kHibernateSleep || phy_res.status_value() != ZX_ERR_NOT_SUPPORTED)) {
+    // Per fuchsia.hardware.ufs.phy/UfsPhy.SetPowerState, a failed LINK_IDLE transition (other than
+    // ZX_ERR_NOT_SUPPORTED) may have failed rollback and left the PHY in LINK_IDLE. Request ACTIVE
+    // now so HandleLinkIdleTimer() leaves link_idle_ = false only when ACTIVE succeeds.
+    if (state == PowerState::kLinkIdle && phy_res.status_value() != ZX_ERR_NOT_SUPPORTED) {
+      if (zx::result<> rollback_res = CallPhySetPowerStateLocked(PowerState::kActive);
+          rollback_res.is_error()) {
+        fdf::error("Failed to roll back PHY to ACTIVE after LINK_IDLE failure: {}", rollback_res);
+      }
+    }
     return phy_res.take_error();
   }
   if (zx::result<> bw_res = SetBandwidthVoteLocked(false); bw_res.is_error()) {
     // Failed runtime idle/sleep notifications leave the controller treating the link as active
     // (e.g. HandleLinkIdleTimer() keeps link_idle_ = false, so subsequent I/O accesses UFSHCI
     // MMIO without issuing Notify(kLinkActive)). Restore PowerState::kActive on the PHY before
-    // returning the error so auxiliary clocks and M-PHY rails are not left gated.
+    // returning the error so auxiliary clocks and M-PHY rails are not left gated. If that
+    // rollback fails, phy_active_ stays false and HandleLinkIdleTimer() keeps link_idle_ = true.
     if (phy_transitioned && ufs_phy_.is_valid() &&
         (state == PowerState::kLinkIdle || state == PowerState::kHibernateSleep)) {
       if (zx::result<> rollback_res = CallPhySetPowerStateLocked(PowerState::kActive);
@@ -173,6 +190,7 @@ zx::result<> UfsPdev::SetPhyPowerState(PowerState state) {
 
 zx::result<> UfsPdev::CallPhySetPowerStateLocked(PowerState state) {
   if (!ufs_phy_.is_valid()) {
+    phy_active_.store(true, std::memory_order_release);
     return zx::ok();
   }
   auto res = ufs_phy_->SetPowerState(state);
@@ -181,6 +199,7 @@ zx::result<> UfsPdev::CallPhySetPowerStateLocked(PowerState state) {
     // and disable optional runtime PHY power-state voting without failing Sleep bandwidth drops.
     if (res.reason() == fidl::Reason::kUnknownMethod) {
       if (state == PowerState::kActive) {
+        phy_active_.store(true, std::memory_order_release);
         return zx::ok();
       }
       if (state == PowerState::kLinkIdle || state == PowerState::kHibernateSleep) {
@@ -190,6 +209,7 @@ zx::result<> UfsPdev::CallPhySetPowerStateLocked(PowerState state) {
         return zx::error(ZX_ERR_NOT_SUPPORTED);
       }
     }
+    phy_active_.store(false, std::memory_order_release);
     fdf::error("Failed to call SetPowerState({}): {}", fidl::ToUnderlying(state),
                res.status_string());
     return zx::error(res.status());
@@ -203,10 +223,12 @@ zx::result<> UfsPdev::CallPhySetPowerStateLocked(PowerState state) {
       }
       return zx::error(ZX_ERR_NOT_SUPPORTED);
     }
+    phy_active_.store(false, std::memory_order_release);
     fdf::error("SetPowerState({}) returned error status: {}", fidl::ToUnderlying(state),
                zx_status_get_string(res->error_value()));
     return zx::error(res->error_value());
   }
+  phy_active_.store(state == PowerState::kActive, std::memory_order_release);
   return zx::ok();
 }
 

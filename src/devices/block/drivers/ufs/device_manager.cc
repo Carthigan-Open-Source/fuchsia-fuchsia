@@ -1415,6 +1415,15 @@ zx::result<> DeviceManager::SuspendPower() {
     if (power_down && runtime_sleeping_.load(std::memory_order_acquire)) {
       if (zx::result<> wake = ExitRuntimeSleepLocked(/*schedule_idle_timers=*/false);
           wake.is_error()) {
+        if (!controller_.IsPhyActive()) {
+          // PHY failed to reach ACTIVE: record system Sleep without touching UFSHCI registers or
+          // voting POWER_DOWN so I/O stays parked until the next ResumePower() votes ACTIVE.
+          runtime_sleeping_.store(false, std::memory_order_release);
+          properties_.runtime_sleeping.Set(false);
+          system_suspended_ = true;
+          properties_.power_suspended.Set(true);
+          return wake.take_error();
+        }
         // Waking from runtime Sleep failed; force-stop the controller and power down the PHY so
         // system_suspended_ and UfsPowerMode::kPowerDown are recorded consistently for the next
         // ResumePower().
@@ -1714,6 +1723,11 @@ zx::result<> DeviceManager::ResumePower() {
   if (link_in_hibernate) {
     if (zx::result<> result = controller_.Notify(NotifyEvent::kExitSleep, 0); result.is_error()) {
       fdf::warn("Platform ExitSleep notification failed on Sleep resume: {}", result);
+      if (!controller_.IsPhyActive()) {
+        // Per fuchsia.hardware.ufs.phy/UfsPhy.SetPowerState, UFSHCI registers and
+        // DME_HIBERNATE_EXIT must not be accessed until SetPowerState(ACTIVE) succeeds.
+        return result.take_error();
+      }
     }
     DmeHibernateExitCommand dme_hibernate_exit_command(controller_);
     if (auto result = dme_hibernate_exit_command.SendCommand(); result.is_error()) {
@@ -1986,6 +2000,11 @@ zx::result<> DeviceManager::ExitRuntimeSleepLocked(bool schedule_idle_timers) {
   if (current_link_state_ != LinkState::kActive) {
     if (zx::result<> result = controller_.Notify(NotifyEvent::kExitSleep, 0); result.is_error()) {
       fdf::warn("ExitSleep platform notification failed on runtime wake: {}", result);
+      if (!controller_.IsPhyActive()) {
+        // Per fuchsia.hardware.ufs.phy/UfsPhy.SetPowerState, UFSHCI registers and
+        // DME_HIBERNATE_EXIT must not be accessed until SetPowerState(ACTIVE) succeeds.
+        return result.take_error();
+      }
     }
 
     DmeHibernateExitCommand dme_hibernate_exit_command(controller_);
