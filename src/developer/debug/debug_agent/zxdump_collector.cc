@@ -47,6 +47,24 @@ bool IsSharedChildMapping(const zx_info_maps_t& mapping, const AspaceLayout& lay
          mapping.base - layout.shared_base < layout.shared_size;
 }
 
+bool ShouldDumpWritableMapping(const zx_info_maps_t& mapping, const zx_info_vmo_t& vmo,
+                               const AspaceLayout& layout) {
+  if (IsSharedChildMapping(mapping, layout)) {
+    return false;
+  }
+  if (mapping.u.mapping.populated_bytes == 0) {
+    return false;
+  }
+  if (ZX_INFO_VMO_TYPE(vmo.flags) == ZX_INFO_VMO_TYPE_PHYSICAL ||
+      vmo.cache_policy != ZX_CACHE_POLICY_CACHED) {
+    return false;
+  }
+  if ((vmo.flags & ZX_INFO_VMO_PAGER_BACKED) != 0 && (vmo.flags & ZX_INFO_VMO_IS_COW_CLONE) == 0) {
+    return false;
+  }
+  return true;
+}
+
 zx::result<std::optional<size_t>> FindSharedOwner(std::span<const AspaceLayout> layouts) {
   bool saw_child = false;
   std::optional<size_t> owner;
@@ -91,8 +109,9 @@ zx_status_t DumpErrorStatus(const DumpError& error) {
 // - Read-only ELF mappings keep their leading pages up to the GNU build ID note so the debugger
 //   can identify the module and read its ELF headers while eliding the rest of .text/.rodata.
 // - Other read-only mappings are elided.
-zxdump::SegmentCallback MakeSegmentPruner(zxdump::ProcessDump& dump, uint64_t page_size) {
-  return [&dump, page_size](
+zxdump::SegmentCallback MakeSegmentPruner(zxdump::ProcessDump& dump, uint64_t page_size,
+                                          const AspaceLayout& layout) {
+  return [&dump, page_size, layout](
              zxdump::SegmentDisposition segment, const zx_info_maps_t& mapping,
              const zx_info_vmo_t& vmo) -> fit::result<zxdump::Error, zxdump::SegmentDisposition> {
     if (segment.filesz == 0 ||
@@ -107,12 +126,7 @@ zxdump::SegmentCallback MakeSegmentPruner(zxdump::ProcessDump& dump, uint64_t pa
         segment.filesz = 0;
         return fit::ok(segment);
       }
-      // Skip writable mappings that are guaranteed to read as all zeros:
-      // - populated_bytes == 0: no pages have been written (neither in RAM nor compressed).
-      // - parent_koid == ZX_KOID_INVALID: not a CoW child inheriting data from a parent VMO.
-      // - !ZX_INFO_VMO_PAGER_BACKED: no backing store/file that can page in data on demand.
-      if (mapping.u.mapping.populated_bytes == 0 && vmo.parent_koid == ZX_KOID_INVALID &&
-          !(vmo.flags & ZX_INFO_VMO_PAGER_BACKED)) {  // NOLINT(bugprone-signed-bitwise)
+      if (!ShouldDumpWritableMapping(mapping, vmo, layout)) {
         segment.filesz = 0;
       }
       return fit::ok(segment);
@@ -132,6 +146,19 @@ zxdump::SegmentCallback MakeSegmentPruner(zxdump::ProcessDump& dump, uint64_t pa
     segment.filesz = 0;
     return fit::ok(segment);
   };
+}
+
+zx_status_t ValidateSharedOwner(const std::vector<SuspendedProcess>& processes) {
+  std::vector<AspaceLayout> layouts;
+  layouts.reserve(processes.size());
+  for (const SuspendedProcess& proc : processes) {
+    layouts.push_back(proc.layout);
+  }
+  if (auto owner = FindSharedOwner(layouts); owner.is_error()) {
+    LOGS(Error) << "A job has processes in a shared address space but not its owner";
+    return owner.status_value();
+  }
+  return ZX_OK;
 }
 
 constexpr size_t kMaxArchiveMemberSize = 9'999'999'999ULL;
@@ -165,10 +192,10 @@ zx_status_t WriteMemberHeader(zxdump::ZstdWriter& writer, std::string_view name,
 
 // Collects and streams one already-suspended process using a fresh scoped TaskHolder so its
 // map, VMO, and thread note buffers are released immediately after writing.
-zx_status_t CollectAndWriteProcess(const zx::process& handle, uint64_t page_size, time_t now,
+zx_status_t CollectAndWriteProcess(const SuspendedProcess& proc, uint64_t page_size, time_t now,
                                    bool write_member_header, zxdump::ZstdWriter& writer) {
   zx::process dup;
-  if (zx_status_t status = handle.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup); status != ZX_OK) {
+  if (zx_status_t status = proc.handle.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup); status != ZX_OK) {
     return status;
   }
   zxdump::TaskHolder holder;
@@ -184,7 +211,7 @@ zx_status_t CollectAndWriteProcess(const zx::process& handle, uint64_t page_size
                 << threads.error_value().op_;
     return ErrorStatus(threads.error_value());
   }
-  auto size = dump.CollectProcess(MakeSegmentPruner(dump, page_size));
+  auto size = dump.CollectProcess(MakeSegmentPruner(dump, page_size, proc.layout));
   if (size.is_error()) {
     LOGS(Error) << "Cannot collect process " << process.koid() << ": " << size.error_value().op_;
     return ErrorStatus(size.error_value());
@@ -215,6 +242,11 @@ zx_status_t DumpJobArchive(zx::job root_job, uint64_t page_size, zxdump::ZstdWri
   if (suspended.is_error()) {
     return suspended.status_value();
   }
+  const std::vector<SuspendedProcess>& processes = suspended->processes();
+
+  if (zx_status_t status = ValidateSharedOwner(processes); status != ZX_OK) {
+    return status;
+  }
 
   // Emit the job archive header (magic + name table + job notes).
   {
@@ -244,7 +276,7 @@ zx_status_t DumpJobArchive(zx::job root_job, uint64_t page_size, zxdump::ZstdWri
   }
 
   // Stream each direct process core with its own scoped TaskHolder so collector RAM stays bounded.
-  for (const zx::process& proc : suspended->processes()) {
+  for (const SuspendedProcess& proc : processes) {
     if (zx_status_t status = CollectAndWriteProcess(proc, page_size, now, true, writer);
         status != ZX_OK) {
       return status;

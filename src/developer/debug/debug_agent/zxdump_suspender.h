@@ -9,39 +9,54 @@
 #include <lib/zx/process.h>
 #include <lib/zx/result.h>
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
 #include "src/developer/debug/debug_agent/suspend_handle.h"
+#include "src/developer/debug/debug_agent/zxdump_collector.h"
 
 namespace debug_agent {
 
+struct SuspendedProcess {
+  zx::process handle;
+  AspaceLayout layout;
+};
+
 // Suspends a single process or all direct processes of a job and holds their suspend tokens until
-// destruction.
+// destruction, releasing tokens in priority order on scope exit.
 class ZxdumpSuspender {
  public:
   ZxdumpSuspender() = default;
-  ~ZxdumpSuspender() = default;
+  ~ZxdumpSuspender();
 
   ZxdumpSuspender(const ZxdumpSuspender&) = delete;
   ZxdumpSuspender& operator=(const ZxdumpSuspender&) = delete;
   ZxdumpSuspender(ZxdumpSuspender&&) noexcept = default;
-  ZxdumpSuspender& operator=(ZxdumpSuspender&&) noexcept = default;
+  ZxdumpSuspender& operator=(ZxdumpSuspender&& other) noexcept;
 
-  // Suspends |target| and waits for its threads to become quiescent (skipping threads blocked in an
-  // exception).
+  // Suspends |target|, waits for its threads to become quiescent (skipping threads blocked in an
+  // exception), and classifies its address space.
   static zx::result<ZxdumpSuspender> SuspendProcess(zx::process target);
 
   // Suspends all direct processes of |job| (skipping the current process) in convergence rounds
-  // until a round finds no new process.
+  // until a round finds no new process, then classifies each suspended process's address space.
   // TODO(https://fxbug.dev/580132563): Simplify once zx_job_suspend is available.
   static zx::result<ZxdumpSuspender> SuspendJob(const zx::job& job);
 
-  const std::vector<zx::process>& processes() const { return processes_; }
+  const std::vector<SuspendedProcess>& processes() const { return processes_; }
 
  private:
-  std::vector<std::unique_ptr<SuspendHandle>> tokens_;
-  std::vector<zx::process> processes_;
+  struct TokenEntry {
+    uint8_t priority = 0;
+    std::unique_ptr<SuspendHandle> token;
+  };
+
+  void AddToken(uint8_t priority, std::unique_ptr<SuspendHandle> token);
+  void ReleaseAll();
+
+  std::vector<TokenEntry> tokens_;
+  std::vector<SuspendedProcess> processes_;
 };
 
 }  // namespace debug_agent

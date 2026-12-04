@@ -16,11 +16,14 @@
 namespace {
 
 constexpr uint64_t kMagic = 0x12345678DEADBEEFull;
-volatile uint64_t g_magic = kMagic;
+volatile uint64_t g_magic = 0;
 
 }  // namespace
 
 int main() {
+  // Modify writable data at runtime so the pager-backed ELF .data clone gets a private CoW page.
+  g_magic = kMagic;
+
   const int64_t page_size = sysconf(_SC_PAGESIZE);
   const size_t map_size = page_size > 0 ? static_cast<size_t>(page_size) : 4096zu;
 

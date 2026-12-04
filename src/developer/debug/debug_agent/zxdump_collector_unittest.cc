@@ -372,8 +372,9 @@ TEST(ZxdumpCollector, SuspendsAndResumesJobProcesses) {
     auto suspended = ZxdumpSuspender::SuspendJob(child_job);
     ASSERT_TRUE(suspended.is_ok()) << zx_status_get_string(suspended.status_value());
     ASSERT_EQ(2u, suspended->processes().size());
-    for (const zx::process& proc : suspended->processes()) {
-      const zx_koid_t koid = zircon::KoidForObject(proc);
+    for (const SuspendedProcess& proc : suspended->processes()) {
+      EXPECT_EQ(AspaceKind::kNormal, proc.layout.kind);
+      const zx_koid_t koid = zircon::KoidForObject(proc.handle);
       EXPECT_TRUE(koid == proc1.koid || koid == proc2.koid);
     }
   }
@@ -396,6 +397,22 @@ zx_info_maps_t MakeMapsEntry(zx_info_maps_type_t type, uint64_t base, uint64_t s
   entry.base = base;
   entry.size = size;
   return entry;
+}
+
+zx_info_maps_t WritableMapping(uint64_t base, uint64_t populated_bytes,
+                               uint64_t committed_private_bytes) {
+  zx_info_maps_t mapping = MakeMapsEntry(ZX_INFO_MAPS_TYPE_MAPPING, base, 0x4000);
+  mapping.u.mapping.mmu_flags = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE;
+  mapping.u.mapping.populated_bytes = populated_bytes;
+  mapping.u.mapping.committed_private_bytes = committed_private_bytes;
+  return mapping;
+}
+
+zx_info_vmo_t VmoWithFlags(uint32_t flags, uint32_t cache_policy = ZX_CACHE_POLICY_CACHED) {
+  zx_info_vmo_t vmo = {};
+  vmo.flags = flags;
+  vmo.cache_policy = cache_policy;
+  return vmo;
 }
 
 }  // namespace
@@ -438,6 +455,44 @@ TEST(ZxdumpCollector, ClassifiesSharedChild) {
       .shared_size = kTestSharedSize,
   };
   EXPECT_EQ(expected, ClassifyAspaces(maps));
+}
+
+TEST(ZxdumpCollector, DumpsPopulatedWritableMappings) {
+  const AspaceLayout normal;
+  const zx_info_vmo_t anonymous = VmoWithFlags(ZX_INFO_VMO_TYPE_PAGED);
+  const zx_info_vmo_t physical = VmoWithFlags(ZX_INFO_VMO_TYPE_PHYSICAL);
+  const zx_info_vmo_t uncached =
+      VmoWithFlags(ZX_INFO_VMO_TYPE_PAGED, ZX_CACHE_POLICY_UNCACHED_DEVICE);
+
+  EXPECT_TRUE(
+      ShouldDumpWritableMapping(WritableMapping(kTestUserBase, 0x1000, 0x1000), anonymous, normal));
+  // A mapping without populated pages has nothing to dump.
+  EXPECT_FALSE(ShouldDumpWritableMapping(WritableMapping(kTestUserBase, 0, 0), anonymous, normal));
+  // Physical and non-cached VMOs are skipped to avoid reading device memory.
+  EXPECT_FALSE(
+      ShouldDumpWritableMapping(WritableMapping(kTestUserBase, 0x1000, 0x1000), physical, normal));
+  EXPECT_FALSE(
+      ShouldDumpWritableMapping(WritableMapping(kTestUserBase, 0x1000, 0x1000), uncached, normal));
+}
+
+TEST(ZxdumpCollector, DumpsModifiedPagerBackedClones) {
+  const AspaceLayout normal;
+  const zx_info_vmo_t pager_clone =
+      VmoWithFlags(ZX_INFO_VMO_TYPE_PAGED | ZX_INFO_VMO_PAGER_BACKED | ZX_INFO_VMO_IS_COW_CLONE);
+  const zx_info_vmo_t pager_file = VmoWithFlags(ZX_INFO_VMO_TYPE_PAGED | ZX_INFO_VMO_PAGER_BACKED);
+
+  // Modified pages that are private to this clone.
+  EXPECT_TRUE(ShouldDumpWritableMapping(WritableMapping(kTestUserBase, 0x2000, 0x2000), pager_clone,
+                                        normal));
+  // Modified pages that a fork relative still shares. They are populated but not private.
+  EXPECT_TRUE(
+      ShouldDumpWritableMapping(WritableMapping(kTestUserBase, 0x2000, 0), pager_clone, normal));
+  // A clone without modified pages holds only file contents.
+  EXPECT_FALSE(
+      ShouldDumpWritableMapping(WritableMapping(kTestUserBase, 0, 0), pager_clone, normal));
+  // A mapping of the file VMO itself holds file contents, also when it is populated.
+  EXPECT_FALSE(ShouldDumpWritableMapping(WritableMapping(kTestUserBase, 0x2000, 0x2000), pager_file,
+                                         normal));
 }
 
 TEST(ZxdumpCollector, SharedChildLeavesOutSharedAddressSpace) {

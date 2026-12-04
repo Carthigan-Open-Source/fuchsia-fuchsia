@@ -7,8 +7,11 @@
 #include <zircon/status.h>
 #include <zircon/syscalls/object.h>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
@@ -45,6 +48,34 @@ zx::result<std::vector<T>> GetInfoVector(const zx::object_base& obj, zx_object_i
   return zx::ok(std::move(out));
 }
 
+// Reads the address space layout directly from a live zx::process without retaining caches.
+zx::result<AspaceLayout> ReadAspaceLayout(const zx::process& process) {
+  auto maps = GetInfoVector<zx_info_maps_t>(process, ZX_INFO_PROCESS_MAPS);
+  if (maps.is_error()) {
+    return maps.take_error();
+  }
+  return zx::ok(ClassifyAspaces(*maps));
+}
+
+// Resume priority matching starnix_runner (suspend.rs): higher values resume first.
+uint8_t ProcessResumePriority(const ProcessHandle& process) {
+  const std::string name = process.GetName();
+  const std::string_view view(name);
+  if (view.contains("starnix_kernel")) {
+    return 4;
+  }
+  if (view.contains("suspend-service") || view.contains("android.system.suspend")) {
+    return 3;
+  }
+  if (view.contains("system_server")) {
+    return 2;
+  }
+  if (view.contains("surfaceflinger")) {
+    return 1;
+  }
+  return 0;
+}
+
 bool HasProcessExited(const zx::process& process) {
   zx_info_process_t info = {};
   return process.get_info(ZX_INFO_PROCESS, &info, sizeof(info), nullptr, nullptr) == ZX_OK &&
@@ -53,6 +84,32 @@ bool HasProcessExited(const zx::process& process) {
 
 }  // namespace
 
+ZxdumpSuspender::~ZxdumpSuspender() { ReleaseAll(); }
+
+ZxdumpSuspender& ZxdumpSuspender::operator=(ZxdumpSuspender&& other) noexcept {
+  if (this != &other) {
+    ReleaseAll();
+    tokens_ = std::move(other.tokens_);
+    processes_ = std::move(other.processes_);
+  }
+  return *this;
+}
+
+void ZxdumpSuspender::AddToken(uint8_t priority, std::unique_ptr<SuspendHandle> token) {
+  tokens_.push_back({.priority = priority, .token = std::move(token)});
+}
+
+void ZxdumpSuspender::ReleaseAll() {
+  if (tokens_.empty()) {
+    return;
+  }
+  std::ranges::stable_sort(
+      tokens_, [](const TokenEntry& a, const TokenEntry& b) { return a.priority < b.priority; });
+  while (!tokens_.empty()) {
+    tokens_.pop_back();
+  }
+}
+
 zx::result<ZxdumpSuspender> ZxdumpSuspender::SuspendProcess(zx::process target) {
   ZxdumpSuspender suspender;
   ZirconProcessHandle proc_handle(std::move(target));
@@ -60,13 +117,20 @@ zx::result<ZxdumpSuspender> ZxdumpSuspender::SuspendProcess(zx::process target) 
   if (!token) {
     return zx::error(ZX_ERR_BAD_STATE);
   }
-  suspender.tokens_.push_back(std::move(token));
+  suspender.AddToken(ProcessResumePriority(proc_handle), std::move(token));
   auto result =
       proc_handle.WaitForThreadsSuspended(std::chrono::steady_clock::now() + kThreadSuspendTimeout);
   if (!result.settled) {
     return zx::error(ZX_ERR_TIMED_OUT);
   }
-  suspender.processes_.push_back(std::move(proc_handle.GetNativeHandle()));
+  auto layout = ReadAspaceLayout(proc_handle.GetNativeHandle());
+  if (layout.is_error()) {
+    return layout.take_error();
+  }
+  suspender.processes_.push_back({
+      .handle = std::move(proc_handle.GetNativeHandle()),
+      .layout = *layout,
+  });
   return zx::ok(std::move(suspender));
 }
 
@@ -74,6 +138,7 @@ zx::result<ZxdumpSuspender> ZxdumpSuspender::SuspendJob(const zx::job& job) {
   const zx_koid_t self_koid = zircon::KoidForObject(*zx::process::self());
   ZxdumpSuspender suspender;
   std::unordered_set<zx_koid_t> seen;
+  std::vector<zx::process> suspended;
   bool converged = false;
   for (size_t round = 0; round < kMaxSuspendRounds; ++round) {
     auto koids = GetInfoVector<zx_koid_t>(job, ZX_INFO_JOB_PROCESSES);
@@ -110,7 +175,7 @@ zx::result<ZxdumpSuspender> ZxdumpSuspender::SuspendJob(const zx::job& job) {
         LOGS(Warn) << "Skipping process " << pid << " that could not be suspended";
         continue;
       }
-      suspender.tokens_.push_back(std::move(token));
+      suspender.AddToken(ProcessResumePriority(*proc_handle), std::move(token));
       round_procs.push_back(std::move(proc_handle));
     }
 
@@ -133,13 +198,26 @@ zx::result<ZxdumpSuspender> ZxdumpSuspender::SuspendJob(const zx::job& job) {
                    << " that exited during suspend";
         continue;
       }
-      suspender.processes_.push_back(std::move(proc_handle->GetNativeHandle()));
+      suspended.push_back(std::move(proc_handle->GetNativeHandle()));
     }
   }
   if (!converged) {
     LOGS(Error) << "Job " << zircon::KoidForObject(job) << " still gains processes after "
                 << kMaxSuspendRounds << " suspend rounds";
     return zx::error(ZX_ERR_TIMED_OUT);
+  }
+
+  for (zx::process& proc : suspended) {
+    auto layout = ReadAspaceLayout(proc);
+    if (layout.is_error()) {
+      LOGS(Error) << "Cannot read address space layout of process " << zircon::KoidForObject(proc)
+                  << ": " << zx_status_get_string(layout.status_value());
+      return layout.take_error();
+    }
+    suspender.processes_.push_back({
+        .handle = std::move(proc),
+        .layout = *layout,
+    });
   }
   return zx::ok(std::move(suspender));
 }

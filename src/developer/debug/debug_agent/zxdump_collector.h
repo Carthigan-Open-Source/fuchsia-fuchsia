@@ -50,6 +50,16 @@ AspaceLayout ClassifyAspaces(std::span<const zx_info_maps_t> maps);
 // job archive.
 bool IsSharedChildMapping(const zx_info_maps_t& mapping, const AspaceLayout& layout);
 
+// Returns whether a core holds the bytes of a writable mapping.
+// - A kSharedChild leaves out its shared address space (via IsSharedChildMapping).
+// - A mapping without populated pages has nothing to dump and avoids faulting in pages from a
+//   suspended userpager.
+// - Physical VMOs and non-cached VMOs are left out to avoid reading device memory.
+// - A mapping of a pager-backed VMO itself (not a copy-on-write clone of it) holds file contents
+//   and is left out to avoid faulting in from a suspended userpager.
+bool ShouldDumpWritableMapping(const zx_info_maps_t& mapping, const zx_info_vmo_t& vmo,
+                               const AspaceLayout& layout);
+
 // Finds the process that owns the shared address space among the processes of one job.
 // Returns std::nullopt when no process in the job takes part in a shared address space.
 // Returns ZX_ERR_NOT_FOUND when a kSharedChild is present without a kSharedOwner, because the
@@ -58,6 +68,17 @@ zx::result<std::optional<size_t>> FindSharedOwner(std::span<const AspaceLayout> 
 
 // Collects a zstd-compressed Zircon core dump (for a process handle) or job archive (for a
 // job handle) in a single pass and streams it over |destination|.
+//
+// For a job handle, every direct process of the target job is suspended before any memory is
+// read (child jobs are not recursed into). A process that exits before it is suspended is left
+// out. After that, a process that cannot be collected fails the whole dump, because a partial
+// archive of a shared address space is not consistent.
+//
+// A job archive stores a shared address space once, in the core of its owner, and fails if a
+// kSharedChild has no owner. Every kSharedChild core leaves out the writable memory of the shared
+// address space. For a standalone kSharedChild process handle, shared address space writable
+// memory is likewise omitted (capturing only private restricted-mode memory), because
+// single-process dumps do not suspend the shared owner or sibling processes.
 zx_status_t StreamZxdump(zx::handle task, zx::socket destination);
 
 }  // namespace debug_agent
