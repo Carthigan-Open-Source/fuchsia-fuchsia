@@ -56,6 +56,7 @@ cml_shard(
         "//src/connectivity:__subpackages__",
         "//src/devices/testing:__pkg__",
         "//src/fonts:__subpackages__",
+        "//src/graphics/bin/agis:__pkg__",
         "//src/lib/trace/rust/bench:__pkg__",
         "//src/lib/vulkan:__pkg__",
         "//src/media:__pkg__",

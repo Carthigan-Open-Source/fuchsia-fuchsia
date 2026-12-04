@@ -6,6 +6,7 @@
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
+#include <lib/syslog/cpp/log_settings.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/zx/object.h>
 
@@ -13,8 +14,6 @@
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
-
-#include <sdk/lib/syslog/cpp/log_settings.h>
 
 namespace {
 // ID provided by the client to make a vtc registration unique per client.
