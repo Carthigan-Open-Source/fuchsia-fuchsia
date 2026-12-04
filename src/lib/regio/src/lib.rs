@@ -18,7 +18,7 @@ pub mod testing;
 
 use core::marker::PhantomData;
 
-pub use mmio::{Mmio, MmioBank, MmioPtr, Offset};
+pub use mmio::{Mmio, MmioBank, MmioPtr, Offset, WidensTo};
 
 mod private {
     pub trait Sealed {}

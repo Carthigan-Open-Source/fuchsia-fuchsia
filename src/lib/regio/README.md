@@ -137,6 +137,27 @@ unsafe { uart.at(TXDATA) }.write(data);
 let _: u8 = unsafe { uart.at(RXDATA) }.read().data();
 ```
 
+When hardware places narrower logical registers (`Base`) on a wider physical
+bus (`PhysicalBase`) - for example, 8-bit 16550 UART registers spaced 4 bytes
+apart and accessed with 32-bit MMIO operations - pass `PhysicalBase` as the
+optional trailing type parameter on `MmioPtr`, `Mmio`, and `MmioBank`. Reads
+truncate `PhysicalBase` to `Base`, writes zero-extend `Base` to `PhysicalBase`,
+and logical byte offsets scale by
+`size_of::<PhysicalBase>() / size_of::<Base>()`:
+
+```rust
+use regio::{MmioBank, Offset, Ro};
+
+const LSR: Offset<u8, Ro> = Offset::new(5); // Physical byte offset 5 * 4 = 20.
+
+// Safety: The UART's registers are mapped at this address, and remain so for
+// as long as `uart` and the registers obtained from it are in use.
+let uart = unsafe { MmioBank::<u8, u32>::new(0x0900_0000, 0x20) };
+
+// Safety: Accesses to `LSR` never trap.
+let _lsr: u8 = unsafe { uart.at(LSR) }.read();
+```
+
 ## arm64 system registers
 
 `regio::arm64::SysReg` defines an arm64 system register, aliasing `Register`. It
