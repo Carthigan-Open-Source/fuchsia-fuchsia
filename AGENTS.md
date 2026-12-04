@@ -172,6 +172,20 @@ skill and the
     `fx bazel test` directly on platform rule/analysis test targets (which do
     not fail `fx build` or run under `fx test`).
 
+### CIPD Prebuilt Dependencies
+
+Never add hardcoded raw `//prebuilt/...`, relative `prebuilt/...`, or
+`${PREBUILT_...}` paths to build files, source files, or scripts (enforced by
+SHAC's `check_no_new_direct_prebuilts` check). Depend on centralized
+`cipd_prebuilt*()` targets under `//build/prebuilt/` (or within the
+corresponding vendor repository for private vendor prebuilts; never add private
+vendor paths under public `//build/prebuilt/`, see
+[`build/prebuilt/docs/users/build_targets.md`](build/prebuilt/docs/users/build_targets.md)),
+pass staged tool paths to scripts via CLI arguments from GN/Bazel, or package
+`fx` tools with `fx_script_host_tool(runtime_tools = [...])` /
+`fx_host_tool(runtime_tools = [...])` (see
+[`build/prebuilt/docs/users/scripts_and_tools.md`](build/prebuilt/docs/users/scripts_and_tools.md)).
+
 ## Finding or moving a FIDL method
 
 When trying to find FIDL methods, they are typically defined somewhere
