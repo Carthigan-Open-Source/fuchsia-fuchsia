@@ -84,8 +84,6 @@ pub fn generate_board_cml_file(
     name: &str,
     program: &DmlProgram,
     use_entries: &[Value],
-    capabilities: &[Value],
-    expose: &[Value],
 ) -> Result<String, anyhow::Error> {
     let driver_name = program.driver_name.as_deref().unwrap_or(name);
     let binary = format!("driver/{}.so", driver_name);
@@ -113,21 +111,7 @@ pub fn generate_board_cml_file(
         }
     }
 
-    let mut all_capabilities = Vec::new();
-    for entry in capabilities {
-        if !all_capabilities.contains(entry) {
-            all_capabilities.push(entry.clone());
-        }
-    }
-
-    let mut all_expose = Vec::new();
-    for entry in expose {
-        if !all_expose.contains(entry) {
-            all_expose.push(entry.clone());
-        }
-    }
-
-    let mut cml = serde_json::json!({
+    let cml = serde_json::json!({
         "include": [
             "inspect/client.shard.cml",
             "syslog/client.shard.cml"
@@ -141,13 +125,6 @@ pub fn generate_board_cml_file(
         },
         "use": all_use,
     });
-
-    if !all_capabilities.is_empty() {
-        cml["capabilities"] = serde_json::Value::Array(all_capabilities);
-    }
-    if !all_expose.is_empty() {
-        cml["expose"] = serde_json::Value::Array(all_expose);
-    }
 
     let cml_code = serde_json::to_string_pretty(&cml).context("Failed to serialize CML")?;
     Ok(json_to_json5(&cml_code))
@@ -245,29 +222,19 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_board_cml_file_capabilities_and_expose() {
+    fn test_generate_board_cml_file_use_entries() {
         let program = DmlProgram::default();
-        let use_entries = vec![];
+        let use_entries = vec![
+            serde_json::json!({ "protocol": "fuchsia.kernel.MmioResource" }),
+            serde_json::json!({ "protocol": "fuchsia.kernel.MmioResource" }),
+            serde_json::json!({ "service": "fuchsia.hardware.platform.bus.Service" }),
+        ];
 
-        // When capabilities and expose are empty, they are not present in the generated CML.
-        let cml_empty = generate_board_cml_file("test_board", &program, &use_entries, &[], &[])
+        let cml = generate_board_cml_file("test_board", &program, &use_entries)
             .expect("Failed to generate CML");
-        assert!(!cml_empty.contains("capabilities"));
-        assert!(!cml_empty.contains("expose"));
-
-        // When capabilities and expose are provided, they are present in the generated CML.
-        let capabilities = vec![serde_json::json!({
-            "service": "fuchsia.hardware.platform.bus.Service"
-        })];
-        let expose = vec![serde_json::json!({
-            "service": "fuchsia.hardware.platform.bus.Service",
-            "from": "self"
-        })];
-        let cml_with_entries =
-            generate_board_cml_file("test_board", &program, &use_entries, &capabilities, &expose)
-                .expect("Failed to generate CML");
-        assert!(cml_with_entries.contains("capabilities"));
-        assert!(cml_with_entries.contains("expose"));
-        assert!(cml_with_entries.contains("fuchsia.hardware.platform.bus.Service"));
+        assert!(!cml.contains("capabilities"));
+        assert!(!cml.contains("expose"));
+        assert_eq!(cml.matches("fuchsia.kernel.MmioResource").count(), 1);
+        assert_eq!(cml.matches("fuchsia.hardware.platform.bus.Service").count(), 1);
     }
 }

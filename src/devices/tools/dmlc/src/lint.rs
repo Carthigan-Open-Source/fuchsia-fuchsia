@@ -44,7 +44,6 @@ const CONSTANTS_TOP_LEVEL_FIELDS: &[&str] = &["include", "constants"];
 /// (plus `"constants"`, which is extracted before deserialization).
 const BOARD_TOP_LEVEL_FIELDS: &[&str] = &[
     "name",
-    "composite_name",
     "program",
     "include",
     "constants",
@@ -53,10 +52,6 @@ const BOARD_TOP_LEVEL_FIELDS: &[&str] = &[
     "offers",
     "metadata_mappings",
     "use",
-    "capabilities",
-    "expose",
-    "driver_configs",
-    "service_constraints",
     "iommus",
 ];
 
@@ -65,7 +60,7 @@ const BOARD_CHILD_FIELDS: &[&str] =
     &["name", "id", "url", "compatible", "metadata", "disabled", "driver_host", "publish_priority"];
 
 /// Valid fields on `DmlIommu` in `src/devices/tools/dmlc/src/parser.rs`.
-const BOARD_IOMMU_FIELDS: &[&str] = &["name", "id", "arm_smmu", "stub_iommu"];
+const BOARD_IOMMU_FIELDS: &[&str] = &["name", "arm_smmu", "stub_iommu"];
 
 /// Valid fields on bus shorthand structs in `src/devices/tools/dmlc/src/parser.rs`.
 const PCI_BIND_FIELDS: &[&str] = &["vid", "did", "class", "subclass", "interface", "topo"];
@@ -532,19 +527,6 @@ impl<'a> Linter<'a> {
         }
 
         let name = root.get("name").and_then(|v| v.as_str());
-        if let Some(comp_name) = root.get("composite_name").and_then(|v| v.as_str())
-            && Some(comp_name) == name
-        {
-            let span = self.spans.entry_span(&[PathSeg::Key("composite_name".into())]);
-            self.emit(
-                "redundant-defaults-misc",
-                LintLevel::Error,
-                format!(
-                    "Redundant 'composite_name: \"{comp_name}\"'; it already defaults to 'name'."
-                ),
-                span,
-            );
-        }
 
         if let Some(includes) = root.get("include").and_then(|v| v.as_array()) {
             self.lint_include_common(includes);
@@ -2962,7 +2944,6 @@ mod tests {
     iommus: [
         {
             name: "smmu0",
-            id: 1,
             arm_smmu: { base_address: 4096 },
         },
         {

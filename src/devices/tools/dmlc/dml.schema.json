@@ -11,7 +11,7 @@
         },
         "composite_name": {
             "type": "string",
-            "description": "Optional override for the generated composite bind rule name. If omitted, defaults to 'name'."
+            "description": "Driver manifest only: optional override for the generated composite bind rule name. If omitted, defaults to 'name'."
         },
         "include": {
             "type": "array",
@@ -44,7 +44,7 @@
         },
         "capabilities": {
             "type": "array",
-            "description": "Capabilities provided by this driver (services, protocols, and metadata definitions).",
+            "description": "Driver manifest only: capabilities provided by this driver (services, protocols, and metadata definitions).",
             "items": {
                 "$ref": "#/definitions/CapabilityEntry"
             },
@@ -52,7 +52,7 @@
         },
         "expose": {
             "type": "array",
-            "description": "Capabilities exposed by this driver to the framework or parent component.",
+            "description": "Driver manifest only: capabilities exposed by this driver to the framework or parent component.",
             "items": {
                 "$ref": "#/definitions/ExposeEntry"
             },
@@ -794,10 +794,6 @@
                                 "type": "boolean",
                                 "description": "Whether to key the dictionary entry by the child node name.",
                                 "default": false
-                            },
-                            "auto_increment": {
-                                "type": "string",
-                                "description": "Field name to automatically populate with an incrementing integer ID."
                             }
                         },
                         "required": [
@@ -819,11 +815,6 @@
                 "name": {
                     "type": "string",
                     "description": "Unique identifier or name of the IOMMU."
-                },
-                "id": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Optional explicit numeric IOMMU ID (IDs starting from 1; 0 is reserved)."
                 },
                 "arm_smmu": {
                     "type": "object",

@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::parser::Type;
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
@@ -209,39 +208,25 @@ pub struct PropertyDef {
     #[serde(default)]
     pub max_size: Option<Bound>,
     #[serde(default)]
-    pub min_size: Option<u64>,
-    #[serde(default)]
     pub max_count: Option<Bound>,
     #[serde(default)]
-    pub min_count: Option<u64>,
-    #[serde(default)]
-    pub min_inclusive: Option<i64>,
-    #[serde(default)]
     pub max_inclusive: Option<i64>,
-    #[serde(default)]
-    pub min_exclusive: Option<i64>,
-    #[serde(default)]
-    pub max_exclusive: Option<i64>,
-    #[serde(default)]
-    pub pattern: Option<String>,
     #[serde(default)]
     pub underlying_type: Option<String>,
     #[serde(default)]
     pub bits: Option<Value>,
-    #[serde(rename = "ref", alias = "$ref", default)]
+    #[serde(rename = "ref", default)]
     pub reference: Option<String>,
-    #[serde(default, alias = "items")]
+    #[serde(default)]
     pub element: Option<Box<PropertyDef>>,
     #[serde(default)]
     pub properties: Option<HashMap<String, PropertyDef>>,
     #[serde(default)]
     pub required: Option<Vec<String>>,
-    #[serde(default, alias = "oneOf", alias = "one_of")]
+    #[serde(default, alias = "oneOf")]
     pub one_of: Option<OneOfList>,
     #[serde(default, rename = "enum")]
     pub enum_values: Option<Value>,
-    #[serde(default)]
-    pub optional: Option<bool>,
 }
 
 impl PropertyDef {
@@ -253,14 +238,8 @@ impl PropertyDef {
             if self.max_size.is_some() {
                 anyhow::bail!("Property '{}' with 'ref' cannot specify 'max_size'", name);
             }
-            if self.min_size.is_some() {
-                anyhow::bail!("Property '{}' with 'ref' cannot specify 'min_size'", name);
-            }
             if self.max_count.is_some() {
                 anyhow::bail!("Property '{}' with 'ref' cannot specify 'max_count'", name);
-            }
-            if self.min_count.is_some() {
-                anyhow::bail!("Property '{}' with 'ref' cannot specify 'min_count'", name);
             }
             if self.element.is_some() {
                 anyhow::bail!("Property '{}' with 'ref' cannot specify 'element'", name);
@@ -305,23 +284,9 @@ impl PropertyDef {
                         type_str
                     );
                 }
-                if self.min_size.is_some() {
-                    anyhow::bail!(
-                        "Property '{}' of type '{}' cannot specify 'min_size'",
-                        name,
-                        type_str
-                    );
-                }
                 if self.max_count.is_some() {
                     anyhow::bail!(
                         "Property '{}' of type '{}' cannot specify 'max_count'",
-                        name,
-                        type_str
-                    );
-                }
-                if self.min_count.is_some() {
-                    anyhow::bail!(
-                        "Property '{}' of type '{}' cannot specify 'min_count'",
                         name,
                         type_str
                     );
@@ -336,13 +301,6 @@ impl PropertyDef {
                 if self.properties.is_some() {
                     anyhow::bail!(
                         "Property '{}' of type '{}' cannot specify 'properties'",
-                        name,
-                        type_str
-                    );
-                }
-                if self.pattern.is_some() {
-                    anyhow::bail!(
-                        "Property '{}' of type '{}' cannot specify 'pattern'",
                         name,
                         type_str
                     );
@@ -375,11 +333,7 @@ impl PropertyDef {
                         type_str
                     );
                 }
-                if self.min_inclusive.is_some()
-                    || self.max_inclusive.is_some()
-                    || self.min_exclusive.is_some()
-                    || self.max_exclusive.is_some()
-                {
+                if self.max_inclusive.is_some() {
                     anyhow::bail!(
                         "Property '{}' of type '{}' cannot specify range fields",
                         name,
@@ -395,23 +349,9 @@ impl PropertyDef {
                         type_str
                     );
                 }
-                if self.min_size.is_some() {
-                    anyhow::bail!(
-                        "Property '{}' of type '{}' cannot specify 'min_size'",
-                        name,
-                        type_str
-                    );
-                }
                 if self.max_count.is_some() {
                     anyhow::bail!(
                         "Property '{}' of type '{}' cannot specify 'max_count'",
-                        name,
-                        type_str
-                    );
-                }
-                if self.min_count.is_some() {
-                    anyhow::bail!(
-                        "Property '{}' of type '{}' cannot specify 'min_count'",
                         name,
                         type_str
                     );
@@ -426,13 +366,6 @@ impl PropertyDef {
                 if self.properties.is_some() {
                     anyhow::bail!(
                         "Property '{}' of type '{}' cannot specify 'properties'",
-                        name,
-                        type_str
-                    );
-                }
-                if self.pattern.is_some() {
-                    anyhow::bail!(
-                        "Property '{}' of type '{}' cannot specify 'pattern'",
                         name,
                         type_str
                     );
@@ -465,29 +398,11 @@ impl PropertyDef {
                         type_str
                     );
                 }
-                if self.min_inclusive.is_some() && self.min_exclusive.is_some() {
-                    anyhow::bail!(
-                        "Property '{}' cannot specify both 'min_inclusive' and 'min_exclusive'",
-                        name
-                    );
-                }
-                if self.max_inclusive.is_some() && self.max_exclusive.is_some() {
-                    anyhow::bail!(
-                        "Property '{}' cannot specify both 'max_inclusive' and 'max_exclusive'",
-                        name
-                    );
-                }
             }
             "string" => {
                 if self.max_count.is_some() {
                     anyhow::bail!(
                         "Property '{}' of type 'string' cannot specify 'max_count'",
-                        name
-                    );
-                }
-                if self.min_count.is_some() {
-                    anyhow::bail!(
-                        "Property '{}' of type 'string' cannot specify 'min_count'",
                         name
                     );
                 }
@@ -515,19 +430,9 @@ impl PropertyDef {
                 if self.one_of.is_some() {
                     anyhow::bail!("Property '{}' of type 'string' cannot specify 'one_of'", name);
                 }
-                if self.min_inclusive.is_some()
-                    || self.max_inclusive.is_some()
-                    || self.min_exclusive.is_some()
-                    || self.max_exclusive.is_some()
-                {
+                if self.max_inclusive.is_some() {
                     anyhow::bail!(
                         "Property '{}' of type 'string' cannot specify range fields",
-                        name
-                    );
-                }
-                if self.enum_values.is_some() && self.min_size.is_some() {
-                    anyhow::bail!(
-                        "Property '{}' cannot specify 'min_size' when 'enum' is defined",
                         name
                     );
                 }
@@ -538,21 +443,6 @@ impl PropertyDef {
                 } else if self.enum_values.is_none() {
                     anyhow::bail!("Property '{}' of type 'string' must specify 'max_size'", name);
                 }
-                if let Some(mins) = self.min_size {
-                    if mins == 0 {
-                        anyhow::bail!("Property '{}' 'min_size' must be non-zero", name);
-                    }
-                    if let Some(Bound::Limit(maxs)) = self.max_size {
-                        if mins > maxs {
-                            anyhow::bail!(
-                                "Property '{}' 'min_size' ({}) cannot exceed 'max_size' ({})",
-                                name,
-                                mins,
-                                maxs
-                            );
-                        }
-                    }
-                }
             }
             "vector" => {
                 let Some(elem) = &self.element else {
@@ -560,12 +450,6 @@ impl PropertyDef {
                 };
                 if self.max_size.is_some() {
                     anyhow::bail!("Property '{}' of type 'vector' cannot specify 'max_size'", name);
-                }
-                if self.min_size.is_some() {
-                    anyhow::bail!("Property '{}' of type 'vector' cannot specify 'min_size'", name);
-                }
-                if self.pattern.is_some() {
-                    anyhow::bail!("Property '{}' of type 'vector' cannot specify 'pattern'", name);
                 }
                 if self.properties.is_some() {
                     anyhow::bail!(
@@ -588,11 +472,7 @@ impl PropertyDef {
                 if self.one_of.is_some() {
                     anyhow::bail!("Property '{}' of type 'vector' cannot specify 'one_of'", name);
                 }
-                if self.min_inclusive.is_some()
-                    || self.max_inclusive.is_some()
-                    || self.min_exclusive.is_some()
-                    || self.max_exclusive.is_some()
-                {
+                if self.max_inclusive.is_some() {
                     anyhow::bail!(
                         "Property '{}' of type 'vector' cannot specify range fields",
                         name
@@ -605,29 +485,11 @@ impl PropertyDef {
                 } else {
                     anyhow::bail!("Property '{}' of type 'vector' must specify 'max_count'", name);
                 }
-                if let Some(minc) = self.min_count {
-                    if minc == 0 {
-                        anyhow::bail!("Property '{}' 'min_count' must be non-zero", name);
-                    }
-                    if let Some(Bound::Limit(maxc)) = self.max_count {
-                        if minc > maxc {
-                            anyhow::bail!(
-                                "Property '{}' 'min_count' ({}) cannot exceed 'max_count' ({})",
-                                name,
-                                minc,
-                                maxc
-                            );
-                        }
-                    }
-                }
                 elem.validate(&format!("{}.element", name))?;
             }
             "object" => {
                 if self.max_size.is_some() {
                     anyhow::bail!("Property '{}' of type 'object' cannot specify 'max_size'", name);
-                }
-                if self.min_size.is_some() {
-                    anyhow::bail!("Property '{}' of type 'object' cannot specify 'min_size'", name);
                 }
                 if self.max_count.is_some() {
                     anyhow::bail!(
@@ -635,17 +497,8 @@ impl PropertyDef {
                         name
                     );
                 }
-                if self.min_count.is_some() {
-                    anyhow::bail!(
-                        "Property '{}' of type 'object' cannot specify 'min_count'",
-                        name
-                    );
-                }
                 if self.element.is_some() {
                     anyhow::bail!("Property '{}' of type 'object' cannot specify 'element'", name);
-                }
-                if self.pattern.is_some() {
-                    anyhow::bail!("Property '{}' of type 'object' cannot specify 'pattern'", name);
                 }
                 if self.underlying_type.is_some() {
                     anyhow::bail!(
@@ -656,11 +509,7 @@ impl PropertyDef {
                 if self.bits.is_some() {
                     anyhow::bail!("Property '{}' of type 'object' cannot specify 'bits'", name);
                 }
-                if self.min_inclusive.is_some()
-                    || self.max_inclusive.is_some()
-                    || self.min_exclusive.is_some()
-                    || self.max_exclusive.is_some()
-                {
+                if self.max_inclusive.is_some() {
                     anyhow::bail!(
                         "Property '{}' of type 'object' cannot specify range fields",
                         name
@@ -700,20 +549,11 @@ impl PropertyDef {
                 if self.max_size.is_some() {
                     anyhow::bail!("Property '{}' of type 'bits' cannot specify 'max_size'", name);
                 }
-                if self.min_size.is_some() {
-                    anyhow::bail!("Property '{}' of type 'bits' cannot specify 'min_size'", name);
-                }
                 if self.max_count.is_some() {
                     anyhow::bail!("Property '{}' of type 'bits' cannot specify 'max_count'", name);
                 }
-                if self.min_count.is_some() {
-                    anyhow::bail!("Property '{}' of type 'bits' cannot specify 'min_count'", name);
-                }
                 if self.element.is_some() {
                     anyhow::bail!("Property '{}' of type 'bits' cannot specify 'element'", name);
-                }
-                if self.pattern.is_some() {
-                    anyhow::bail!("Property '{}' of type 'bits' cannot specify 'pattern'", name);
                 }
                 if self.properties.is_some() {
                     anyhow::bail!("Property '{}' of type 'bits' cannot specify 'properties'", name);
@@ -724,11 +564,7 @@ impl PropertyDef {
                 if self.one_of.is_some() {
                     anyhow::bail!("Property '{}' of type 'bits' cannot specify 'one_of'", name);
                 }
-                if self.min_inclusive.is_some()
-                    || self.max_inclusive.is_some()
-                    || self.min_exclusive.is_some()
-                    || self.max_exclusive.is_some()
-                {
+                if self.max_inclusive.is_some() {
                     anyhow::bail!("Property '{}' of type 'bits' cannot specify range fields", name);
                 }
                 let Some(ut) = self.underlying_type.as_deref() else {
@@ -751,52 +587,6 @@ impl PropertyDef {
         }
         Ok(())
     }
-
-    #[allow(dead_code)]
-    pub fn to_type(&self) -> Result<Type, anyhow::Error> {
-        if let Some(r) = &self.reference {
-            let name = r.split('/').next_back().unwrap_or(r);
-            return Ok(Type::Struct(name.to_string()));
-        }
-        let Some(type_str) = self.property_type.as_deref() else {
-            anyhow::bail!("PropertyDef has neither 'type' nor 'ref': {:?}", self);
-        };
-        match type_str {
-            "bool" => Ok(Type::Bool),
-            "string" => Ok(Type::String),
-            "uint8" => Ok(Type::Uint8),
-            "uint16" => Ok(Type::Uint16),
-            "uint32" => Ok(Type::Uint32),
-            "uint64" => Ok(Type::Uint64),
-            "int8" => Ok(Type::Int8),
-            "int16" => Ok(Type::Int16),
-            "int32" => Ok(Type::Int32),
-            "int64" => Ok(Type::Int64),
-            "vector" => {
-                let elem = self.element.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!("Missing 'element' or 'items' in vector property")
-                })?;
-                let elem_ty = elem.to_type()?;
-                Ok(Type::Vector(Box::new(elem_ty)))
-            }
-            "object" => Ok(Type::Struct("Object".to_string())),
-            "bits" => {
-                let ut = self.underlying_type.as_deref().unwrap_or("uint32");
-                match ut {
-                    "uint8" => Ok(Type::Uint8),
-                    "uint16" => Ok(Type::Uint16),
-                    "uint32" => Ok(Type::Uint32),
-                    "uint64" => Ok(Type::Uint64),
-                    "int8" => Ok(Type::Int8),
-                    "int16" => Ok(Type::Int16),
-                    "int32" => Ok(Type::Int32),
-                    "int64" => Ok(Type::Int64),
-                    _ => anyhow::bail!("Unsupported underlying_type for bits: {}", ut),
-                }
-            }
-            _ => anyhow::bail!("Unsupported property type: {}", type_str),
-        }
-    }
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
@@ -808,8 +598,6 @@ pub struct DriverConfigDef {
     pub properties: HashMap<String, PropertyDef>,
     #[serde(default)]
     pub required: Option<Vec<String>>,
-    #[serde(default, alias = "oneOf", alias = "one_of")]
-    pub one_of: Option<OneOfList>,
 }
 
 impl DriverConfigDef {
@@ -836,19 +624,6 @@ impl DriverConfigDef {
                 }
             }
         }
-        if let Some(one_of_list) = &self.one_of {
-            for group in &one_of_list.0 {
-                for prop in group {
-                    if !self.properties.contains_key(prop) {
-                        anyhow::bail!(
-                            "Property '{}' in one_of is not defined in properties of driver configuration '{}'",
-                            prop,
-                            self.driver_config
-                        );
-                    }
-                }
-            }
-        }
         Ok(())
     }
 }
@@ -858,12 +633,10 @@ pub struct ServiceConstraintDef {
     pub service: String,
     #[serde(default)]
     pub defs: Option<HashMap<String, PropertyDef>>,
-    #[serde(default, alias = "properties")]
+    #[serde(default)]
     pub constraints: HashMap<String, PropertyDef>,
     #[serde(default)]
     pub required: Option<Vec<String>>,
-    #[serde(default, alias = "oneOf", alias = "one_of")]
-    pub one_of: Option<OneOfList>,
 }
 
 impl ServiceConstraintDef {
@@ -887,19 +660,6 @@ impl ServiceConstraintDef {
                         req,
                         self.service
                     );
-                }
-            }
-        }
-        if let Some(one_of_list) = &self.one_of {
-            for group in &one_of_list.0 {
-                for prop in group {
-                    if !self.constraints.contains_key(prop) {
-                        anyhow::bail!(
-                            "Property '{}' in one_of is not defined in constraints of service '{}'",
-                            prop,
-                            self.service
-                        );
-                    }
                 }
             }
         }
@@ -1108,31 +868,7 @@ mod tests {
     }
 
     #[test]
-    fn test_integer_range_and_defs_validation() {
-        // Integer with conflicting min
-        let conflicting_min = PropertyDef {
-            property_type: Some("uint32".to_string()),
-            min_inclusive: Some(0),
-            min_exclusive: Some(0),
-            ..Default::default()
-        };
-        let err = conflicting_min.validate("size").unwrap_err();
-        assert!(
-            err.to_string().contains("cannot specify both 'min_inclusive' and 'min_exclusive'")
-        );
-
-        // Integer with conflicting max
-        let conflicting_max = PropertyDef {
-            property_type: Some("uint32".to_string()),
-            max_inclusive: Some(10),
-            max_exclusive: Some(10),
-            ..Default::default()
-        };
-        let err = conflicting_max.validate("size").unwrap_err();
-        assert!(
-            err.to_string().contains("cannot specify both 'max_inclusive' and 'max_exclusive'")
-        );
-
+    fn test_driver_config_defs_validation() {
         // DriverConfigDef with valid defs
         let mut defs = HashMap::new();
         defs.insert(
@@ -1149,7 +885,6 @@ mod tests {
             defs: Some(defs),
             properties,
             required: Some(vec!["pin".to_string()]),
-            one_of: None,
         };
         assert!(driver_config.validate().is_ok());
     }
@@ -1162,7 +897,6 @@ mod tests {
             defs: None,
             properties: HashMap::new(),
             required: None,
-            one_of: None,
         };
         assert!(
             empty_config
@@ -1178,7 +912,6 @@ mod tests {
             defs: None,
             constraints: HashMap::new(),
             required: None,
-            one_of: None,
         };
         assert!(
             empty_service
@@ -1196,16 +929,14 @@ mod tests {
   properties: {
     unbounded_string: {
       type: "string",
-      max_size: "MAX",
-      min_size: 3
+      max_size: "MAX"
     },
     unbounded_vector: {
       type: "vector",
       element: {
         type: "uint32"
       },
-      max_count: "MAX",
-      min_count: 1
+      max_count: "MAX"
     }
   }
 }"#;
@@ -1213,12 +944,10 @@ mod tests {
             serde_json5::from_str(sample).expect("Failed to parse MAX bounds");
         let string_prop = config_def.properties.get("unbounded_string").unwrap();
         assert_eq!(string_prop.max_size, Some(Bound::Max));
-        assert_eq!(string_prop.min_size, Some(3));
         assert!(string_prop.validate("unbounded_string").is_ok());
 
         let vector_prop = config_def.properties.get("unbounded_vector").unwrap();
         assert_eq!(vector_prop.max_count, Some(Bound::Max));
-        assert_eq!(vector_prop.min_count, Some(1));
         assert!(vector_prop.validate("unbounded_vector").is_ok());
 
         assert!(config_def.validate().is_ok());
@@ -1296,26 +1025,26 @@ mod tests {
 
     #[test]
     fn test_one_of_1d_and_2d_formats() {
-        // 1D format
+        // 1D format on object PropertyDef
         let sample_1d = r#"{
-  driver_config: "fuchsia.test.Config",
+  type: "object",
   properties: {
     opt_a: { type: "uint32" },
     opt_b: { type: "uint32" }
   },
   one_of: ["opt_a", "opt_b"]
 }"#;
-        let config_1d: DriverConfigDef = serde_json5::from_str(sample_1d).unwrap();
+        let prop_1d: PropertyDef = serde_json5::from_str(sample_1d).unwrap();
         assert_eq!(
-            config_1d.one_of,
+            prop_1d.one_of,
             Some(OneOfList(vec![vec!["opt_a".to_string(), "opt_b".to_string()]]))
         );
-        assert!(config_1d.validate().is_ok());
+        assert!(prop_1d.validate("obj_1d").is_ok());
 
-        // 2D format with oneOf
+        // 2D format with oneOf on object PropertyDef
         let sample_2d = r#"{
-  service: "fuchsia.test.Service",
-  constraints: {
+  type: "object",
+  properties: {
     opt_a: { type: "uint32" },
     opt_b: { type: "uint32" },
     opt_c: { type: "string", max_size: 10 },
@@ -1326,15 +1055,15 @@ mod tests {
     ["opt_c", "opt_d"]
   ]
 }"#;
-        let constraint_2d: ServiceConstraintDef = serde_json5::from_str(sample_2d).unwrap();
+        let prop_2d: PropertyDef = serde_json5::from_str(sample_2d).unwrap();
         assert_eq!(
-            constraint_2d.one_of,
+            prop_2d.one_of,
             Some(OneOfList(vec![
                 vec!["opt_a".to_string(), "opt_b".to_string()],
                 vec!["opt_c".to_string(), "opt_d".to_string()]
             ]))
         );
-        assert!(constraint_2d.validate().is_ok());
+        assert!(prop_2d.validate("obj_2d").is_ok());
     }
 
     #[test]
@@ -1385,7 +1114,7 @@ mod tests {
 
         let provider_id_with_range = PropertyDef {
             property_type: Some("provider_id".to_string()),
-            min_inclusive: Some(0),
+            max_inclusive: Some(10),
             ..Default::default()
         };
         assert!(

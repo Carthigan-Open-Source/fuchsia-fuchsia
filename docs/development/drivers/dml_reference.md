@@ -40,7 +40,7 @@ DML supports two categories of manifests:
 | :--- | :--- | :--- |
 | **Target** | Standalone or composite leaf/intermediate device drivers | System board drivers (e.g. Vim3, QEMU, Astro) |
 | **Outputs** | `.cml`, `.bind`, optional C++/Rust metadata parsers | `.cml`, `.bind`, `.fidl` board configuration |
-| **Top-Level Sections** | `name`, `include_inspect`, `constants`, `program`, `use`, `capabilities`, `expose`, `include`, `config` | `name`, `constants`, `program`, `children`, `offer`, `metadata_mappings`, `use`, `include`, `capabilities`, `expose` |
+| **Top-Level Sections** | `name`, `include_inspect`, `constants`, `program`, `use`, `capabilities`, `expose`, `include`, `config` | `name`, `constants`, `program`, `children`, `offer`, `metadata_mappings`, `iommus`, `use`, `include` |
 | **Binding Style** | Non-composite (`program.bind`) or composite (`use[].bind`) | Platform bus device binding (`program.bind`) |
 | **Hardware Nodes** | Consumes parent nodes | Declares child nodes and capability routes (`offer`) |
 
@@ -368,7 +368,7 @@ Define constants in a top-level `constants` object containing integer (including
 
 * **Unprefixed lookup (`"name"` / `"ns.name"`)**: Reference constants directly by their flattened name (such as `"g12b_clk.AUDIO"`, `"pci.VID.INTEL"`, or `"AX88179_PID"`). Matching string values are replaced in place with the constant's typed value (integer, string, or boolean) before the manifest is parsed.
 * **Single-pass resolution**: Resolution runs in a single pass, so a string constant whose value matches another constant name is never re-resolved.
-* **Scoped to data and bind fields**: Constant resolution applies only to data and bind sections (`program.bind` / `program.requirements`, `use[].bind` / `use[].requirements` / `use[].constraints`, and in board manifests `offer[]` / `offers[]` constraints, properties, metadata payloads, and driver-config payload fields, `children[]` non-structural fields such as `compatible`/`driver_host`/`id`/`metadata[].data`, and `iommus[]` non-`name` fields). Structural identifiers (including top-level `name`, `composite_name`, `include`, `constants`, `program.binary`, `use[].name`, `use[].service`, `children[].name`/`url`/`metadata[].id`, `offer[].name`/`from`/`to`/`service`/`driver_config`/`metadata.id`, `primary.node`, and JSON `schema` blocks) are never rewritten.
+* **Scoped to data and bind fields**: Constant resolution applies only to data and bind sections (`program.bind` / `program.requirements`, `use[].bind` / `use[].requirements` / `use[].constraints`, and in board manifests `offer[]` / `offers[]` constraints and driver-config payload fields, `children[]` non-structural fields such as `compatible`/`driver_host`/`id`/`metadata[].data`, and `iommus[]` non-`name` fields). Structural identifiers (including top-level `name`, `composite_name`, `include`, `constants`, `program.binary`, `use[].name`, `use[].service`, `children[].name`/`url`/`metadata[].id`, `offer[].name`/`from`/`to`/`service`/`driver_config`, `primary.node`, and JSON `schema` blocks) are never rewritten.
 * **Namespace typo detection**: If an unresolved dotted string matches a known constant namespace (such as `"pci.VID"`) or falls inside a known constant namespace (such as `"pci.VID.GOOGEL"` or `"pci.TYPO.GOOGLE"`), `dmlc` fails with a compile error. Plain non-constant strings (including bare strings matching a top-level namespace name like `"pci"`, or standard `fuchsia.*` protocol and service identifiers) pass through untouched.
 
 #### Board shard merging

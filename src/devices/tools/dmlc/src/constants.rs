@@ -371,16 +371,6 @@ impl ConstantTable {
                         for (key, value) in offer_map.iter_mut() {
                             match key.as_str() {
                                 "name" | "from" | "to" | "service" | "driver_config" => continue,
-                                "metadata" => {
-                                    if let Some(meta_map) = value.as_object_mut() {
-                                        for (meta_key, meta_val) in meta_map.iter_mut() {
-                                            if matches!(meta_key.as_str(), "id" | "schema") {
-                                                continue;
-                                            }
-                                            self.resolve_value(meta_val)?;
-                                        }
-                                    }
-                                }
                                 _ => self.resolve_value(value)?,
                             }
                         }
@@ -1874,12 +1864,9 @@ mod tests {
 
         let mut board = json!({
             "name": "nvme",
-            "composite_name": "nvme",
             "include": ["nvme"],
             "constants": { "X": "AUDIO" },
             "metadata_mappings": [{ "metadata_id": "nvme" }],
-            "capabilities": [{ "service": "nvme" }],
-            "expose": [{ "service": "nvme" }],
             "program": {
                 "binary": "nvme",
                 "bind": {
@@ -1904,7 +1891,6 @@ mod tests {
             "iommus": [
                 {
                     "name": "nvme",
-                    "id": "nvme",
                     "arm_smmu": {
                         "base_address": "SMMU_BASE",
                     },
@@ -1917,17 +1903,8 @@ mod tests {
                     "to": "nvme",
                     "service": "nvme",
                     "driver_config": "nvme",
-                    "metadata": {
-                        "id": "nvme",
-                        "schema": { "title": "AUDIO" },
-                        "controller_id": "nvme",
-                        "pins": [{ "pin": "AUDIO" }],
-                    },
                     "constraints": {
                         "clock_id": "AUDIO",
-                    },
-                    "properties": {
-                        "bind_val": "AUDIO",
                     },
                     "payload_field": "AUDIO",
                 },
@@ -1959,12 +1936,9 @@ mod tests {
 
         // Structural identifiers remain untouched.
         assert_eq!(board["name"], json!("nvme"));
-        assert_eq!(board["composite_name"], json!("nvme"));
         assert_eq!(board["include"], json!(["nvme"]));
         assert_eq!(board["constants"]["X"], json!("AUDIO"));
         assert_eq!(board["metadata_mappings"][0]["metadata_id"], json!("nvme"));
-        assert_eq!(board["capabilities"][0]["service"], json!("nvme"));
-        assert_eq!(board["expose"][0]["service"], json!("nvme"));
         assert_eq!(board["program"]["binary"], json!("nvme"));
         assert_eq!(board["children"][0]["name"], json!("nvme"));
         assert_eq!(board["children"][0]["url"], json!("nvme"));
@@ -1975,25 +1949,19 @@ mod tests {
         assert_eq!(board["offer"][0]["to"], json!("nvme"));
         assert_eq!(board["offer"][0]["service"], json!("nvme"));
         assert_eq!(board["offer"][0]["driver_config"], json!("nvme"));
-        assert_eq!(board["offer"][0]["metadata"]["id"], json!("nvme"));
-        assert_eq!(board["offer"][0]["metadata"]["schema"]["title"], json!("AUDIO"));
         assert_eq!(board["offers"][0]["name"], json!("nvme"));
         assert_eq!(board["offers"][0]["to"], json!("nvme"));
         assert_eq!(board["use"][0]["name"], json!("nvme"));
         assert_eq!(board["use"][0]["service"], json!("nvme"));
 
-        // Data, bind, constraint, property, metadata payload, and driver_config fields are resolved.
+        // Data, bind, constraint, and driver_config payload fields are resolved.
         assert_eq!(board["program"]["bind"]["vid"], json!(0x1000b));
         assert_eq!(board["children"][0]["driver_host"], json!("#usb"));
         assert_eq!(board["children"][0]["id"], json!(1));
         assert_eq!(board["children"][0]["compatible"], json!("amlogic,g12b-audio"));
         assert_eq!(board["children"][0]["metadata"][0]["data"], json!([42, 0]));
-        assert_eq!(board["iommus"][0]["id"], json!(1));
         assert_eq!(board["iommus"][0]["arm_smmu"]["base_address"], json!(0x12340000));
-        assert_eq!(board["offer"][0]["metadata"]["controller_id"], json!(1));
-        assert_eq!(board["offer"][0]["metadata"]["pins"][0]["pin"], json!(0x1000b));
         assert_eq!(board["offer"][0]["constraints"]["clock_id"], json!(0x1000b));
-        assert_eq!(board["offer"][0]["properties"]["bind_val"], json!(0x1000b));
         assert_eq!(board["offer"][0]["payload_field"], json!(0x1000b));
         assert_eq!(board["offers"][0]["constraints"]["legacy_id"], json!(0x1000b));
         assert_eq!(board["use"][0]["bind"]["id"], json!(0x1000b));

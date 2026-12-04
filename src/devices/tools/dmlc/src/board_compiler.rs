@@ -142,10 +142,6 @@ fn resolve_interrupt_controllers(
         }
     }
 
-    if let Some(Value::Object(irq_obj)) = obj.get_mut("interrupt") {
-        resolve_single_irq_controller(irq_obj, devices)?;
-    }
-
     Ok(())
 }
 
@@ -343,41 +339,14 @@ fn resolve_offer_config_id(
     if let Some(config_id) = &offer.driver_config {
         return Ok(Some(normalize_config_id(config_id)));
     }
-    if let Some(meta) = &offer.metadata {
-        if let Some(id_str) = meta.id() {
-            return Ok(Some(normalize_config_id(id_str)));
-        }
-        anyhow::bail!("metadata offer to '{to_name}' must name `id` or `driver_config`");
-    }
-    if offer.service.is_none() && (!offer.extra.is_empty() || offer.properties.is_some()) {
+    if offer.service.is_none() && !offer.extra.is_empty() {
         anyhow::bail!("offer to '{to_name}' must name `driver_config`");
-    }
-    if offer.properties.is_some() && offer.service.is_some() {
-        return Ok(offer.service.as_ref().map(|s| normalize_config_id(s)));
     }
     Ok(None)
 }
 
 fn extract_offer_config_val(offer: &DmlOffer) -> Value {
-    if let Some(meta) = &offer.metadata {
-        if let Some(data) = meta.extra.get("data") {
-            return data.clone();
-        }
-        if let Some(props) = meta.extra.get("properties") {
-            return props.clone();
-        }
-        if !meta.extra.is_empty() {
-            return Value::Object(meta.extra.clone());
-        }
-        return Value::Object(serde_json::Map::new());
-    }
-    if let Some(props) = &offer.properties {
-        return props.clone();
-    }
-    if !offer.extra.is_empty() {
-        return Value::Object(offer.extra.clone());
-    }
-    Value::Object(serde_json::Map::new())
+    Value::Object(offer.extra.clone())
 }
 
 fn process_offer_driver_config(
@@ -418,7 +387,6 @@ fn process_service_offer(
     devices: &[fbdc::Device],
     iommu_map: &IommuMap,
     service_to_metadata_id: &HashMap<String, String>,
-    auto_incrementer: &mut crate::workarounds::AutoIncrementer,
     aggregates_list: &mut Vec<((String, String), Vec<LocalResourceEntry>)>,
 ) -> Result<(), anyhow::Error> {
     let Some(service_name) = &offer.service else {
@@ -435,7 +403,6 @@ fn process_service_offer(
     let mut constraint_val =
         offer.constraints.clone().unwrap_or_else(|| Value::Object(serde_json::Map::new()));
 
-    auto_incrementer.apply(service_name, &provider, &mut constraint_val)?;
     resolve_interrupt_controllers(&mut constraint_val, devices)?;
     resolve_bti_iommus(&mut constraint_val, iommu_map)?;
     resolve_node_iommus(&mut constraint_val, iommu_map)?;
@@ -732,8 +699,6 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
         }
     }
 
-    let mut auto_incrementer =
-        crate::workarounds::AutoIncrementer::new(&board_dml.metadata_mappings);
     let mut aggregates_list = Vec::<((String, String), Vec<LocalResourceEntry>)>::new();
     let mut allocated_controller_ids = HashMap::<u32, String>::new();
 
@@ -806,7 +771,6 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
             &devices,
             &iommu_map,
             &service_to_metadata_id,
-            &mut auto_incrementer,
             &mut aggregates_list,
         )?;
     }
@@ -907,13 +871,8 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
     let empty_bind = DmlBind::default();
     let bind_config = board_dml.program.bind.as_ref().unwrap_or(&empty_bind);
     let bind_code = generate_bind_file(&board_name, bind_config, &[], year)?;
-    let cml_code = generate_board_cml_file(
-        &board_name,
-        &board_dml.program,
-        &board_dml.use_entries,
-        &board_dml.capabilities,
-        &board_dml.expose,
-    )?;
+    let cml_code =
+        generate_board_cml_file(&board_name, &board_dml.program, &board_dml.use_entries)?;
 
     std::fs::write(&args.bind_output, bind_code).context("Failed to write generated bind file")?;
     let header = format!(
@@ -936,44 +895,20 @@ pub fn compile_board(args: &CompileBoardArgs, year: &str) -> Result<(), anyhow::
     Ok(())
 }
 
-/// Validates IDs of IOMMUs in `dml_iommus`, ensuring there are no duplicate
-/// names or IDs. Generates unique IDs for IOMMUs in `dml_iommus` that do not
-/// explicitly define an ID.
+/// Validates IOMMU names in `dml_iommus` and assigns unique sequential IDs
+/// starting from 1 (0 is reserved for the platform bus stub IOMMU).
 ///
 /// Returns:
 /// - A `Vec<fbdc::Iommu>` for [`BoardConfig`](fbdc::BoardConfig).
-/// - An [`IommuMap`] providing bidirectional lookup between IOMMU names and IDs.
+/// - An [`IommuMap`] mapping IOMMU names to assigned IDs.
 fn process_iommus(dml_iommus: &[DmlIommu]) -> Result<(Vec<fbdc::Iommu>, IommuMap), anyhow::Error> {
     let mut iommu_map = IommuMap::with_capacity(dml_iommus.len());
-
-    // Fill the map with the IOMMU IDs explicitly defined in the DML.
-    for iommu in dml_iommus {
-        if let Some(id) = iommu.id {
-            if id == 0 {
-                anyhow::bail!(
-                    "IOMMU {} has ID 0 which is reserved for the platform bus stub IOMMU",
-                    iommu.name
-                );
-            }
-            iommu_map.insert(iommu.name.clone(), id)?;
-        }
-    }
-
     let mut next_iommu_id: u32 = 1;
     let mut iommus = Vec::<fbdc::Iommu>::with_capacity(dml_iommus.len());
     for iommu in dml_iommus {
-        let iommu_id = if let Some(id) = iommu.id {
-            id
-        } else {
-            // Generate a unique IOMMU ID.
-            while iommu_map.contains_id(next_iommu_id) {
-                next_iommu_id = next_iommu_id.checked_add(1).context("Exhausted IOMMU IDs")?;
-            }
-            let id = next_iommu_id;
-            iommu_map.insert(iommu.name.clone(), id)?;
-            next_iommu_id = next_iommu_id.checked_add(1).context("Exhausted IOMMU IDs")?;
-            id
-        };
+        let iommu_id = next_iommu_id;
+        iommu_map.insert(iommu.name.clone(), iommu_id)?;
+        next_iommu_id = next_iommu_id.checked_add(1).context("Exhausted IOMMU IDs")?;
 
         let iommu_type = match (&iommu.arm_smmu, &iommu.stub_iommu) {
             (Some(arm), None) => {
@@ -1005,49 +940,32 @@ fn process_iommus(dml_iommus: &[DmlIommu]) -> Result<(Vec<fbdc::Iommu>, IommuMap
     Ok((iommus, iommu_map))
 }
 
-/// Bidirectional map between IOMMU names and IDs.
+/// Map from IOMMU names to assigned IDs.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct IommuMap {
     name_to_id: HashMap<String, u32>,
-    id_to_name: HashMap<u32, String>,
 }
 
 impl IommuMap {
     pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            name_to_id: HashMap::with_capacity(capacity),
-            id_to_name: HashMap::with_capacity(capacity),
-        }
+        Self { name_to_id: HashMap::with_capacity(capacity) }
     }
 
-    /// Inserts a name-to-id mapping, ensuring both name and ID are unique.
+    /// Inserts a name-to-id mapping, ensuring the name is valid and unique.
     pub fn insert(&mut self, name: String, id: u32) -> Result<(), anyhow::Error> {
         if name.starts_with('#') {
             // '#' is reserved for references. An IOMMU name is not a reference.
             anyhow::bail!("IOMMU name {:?} cannot start with '#'", name);
         }
-        if let Some(other) = self.id_to_name.get(&id) {
-            anyhow::bail!("IOMMUs {:?} and {:?} have the same ID {}", name, other, id);
-        }
         if self.name_to_id.contains_key(&name) {
             anyhow::bail!("Multiple IOMMUs have the same name {:?}", name);
         }
-        self.name_to_id.insert(name.clone(), id);
-        self.id_to_name.insert(id, name);
+        self.name_to_id.insert(name, id);
         Ok(())
     }
 
     pub fn get_id(&self, name: &str) -> Option<u32> {
         self.name_to_id.get(name).copied()
-    }
-
-    #[allow(dead_code)]
-    pub fn get_name(&self, id: u32) -> Option<&str> {
-        self.id_to_name.get(&id).map(String::as_str)
-    }
-
-    pub fn contains_id(&self, id: u32) -> bool {
-        self.id_to_name.contains_key(&id)
     }
 }
 
@@ -1253,66 +1171,6 @@ mod tests {
         assert!(
             err_msg.contains("has duplicate metadata entry for ID"),
             "Expected duplicate metadata ID error, got: {}",
-            err_msg
-        );
-    }
-
-    #[test]
-    fn test_auto_increment_non_object_constraints_error() {
-        let temp_dir = std::env::temp_dir().join("test_temp_autoincrement");
-        fs::create_dir_all(&temp_dir).unwrap();
-
-        let main_file = temp_dir.join("main.dml");
-
-        fs::write(
-            &main_file,
-            r#"{
-                "name": "test_board",
-                "metadata_mappings": [
-                    {
-                        "metadata_id": "fuchsia.hardware.gpio.Metadata",
-                        "aggregations": [
-                            {
-                                "service": "fuchsia.hardware.gpio.Service",
-                                "field": "pin",
-                                "auto_increment": "pin"
-                            }
-                        ]
-                    }
-                ],
-                "offer": [
-                    {
-                        "from": "parent",
-                        "to": "gpio",
-                        "service": "fuchsia.hardware.gpio.Service",
-                        "constraints": "not_an_object"
-                    }
-                ]
-            }"#,
-        )
-        .unwrap();
-
-        let args = CompileBoardArgs {
-            input_file: main_file.to_str().unwrap().to_string(),
-            fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
-            bind_output: temp_dir.join("test_board-dml.bind").to_str().unwrap().to_string(),
-            cml_output: temp_dir.join("test_board-dml.cml").to_str().unwrap().to_string(),
-            includeroot: None,
-            includepath: vec![],
-            depfile: None,
-        };
-
-        let res = compile_board(&args, "2026");
-
-        // Clean up
-        let _ = fs::remove_file(&main_file);
-        let _ = fs::remove_dir(&temp_dir);
-
-        assert!(res.is_err());
-        let err_msg = format!("{}", res.err().unwrap());
-        assert!(
-            err_msg.contains("Constraints must be a JSON object when auto-incrementing"),
-            "Expected auto-increment constraints error, got: {}",
             err_msg
         );
     }
@@ -1951,79 +1809,6 @@ mod tests {
             "Expected empty controller reference error, got: {}",
             err_msg
         );
-    }
-
-    #[test]
-    fn test_interrupt_controller_singular_object() {
-        let temp_dir = std::env::temp_dir().join("test_temp_intr_ctrl_singular");
-        let _ = fs::remove_dir_all(&temp_dir);
-        fs::create_dir_all(&temp_dir).unwrap();
-
-        let main_file = temp_dir.join("main.dml");
-        fs::write(
-            &main_file,
-            r##"{
-                "name": "test_board",
-                "children": [
-                    { "name": "ctrl_node" },
-                    { "name": "client_node" }
-                ],
-                "offers": [
-                    {
-                        "name": "pdev",
-                        "from": "parent",
-                        "to": "#ctrl_node",
-                        "service": "fuchsia.hardware.interrupt.ControllerRegistryService"
-                    },
-                    {
-                        "from": "parent",
-                        "to": "client_node",
-                        "service": "fuchsia.hardware.platform.device.Service",
-                        "constraints": {
-                            "interrupt": {
-                                "number": 42,
-                                "controller": "#ctrl_node"
-                            }
-                        }
-                    }
-                ]
-            }"##,
-        )
-        .unwrap();
-
-        let fidl_out = temp_dir.join("board-config.fidl");
-        let bind_out = temp_dir.join("board.bind");
-        let cml_out = temp_dir.join("board.cml");
-        let args = CompileBoardArgs {
-            input_file: main_file.to_str().unwrap().to_string(),
-            fidl_output: fidl_out.to_str().unwrap().to_string(),
-            bind_output: bind_out.to_str().unwrap().to_string(),
-            cml_output: cml_out.to_str().unwrap().to_string(),
-            includeroot: None,
-            includepath: vec![],
-            depfile: None,
-        };
-
-        compile_board(&args, "2026").unwrap();
-
-        let fidl_bytes = fs::read(&fidl_out).unwrap();
-        let board_config: fbdc::BoardConfig = fidl::unpersist(&fidl_bytes).unwrap();
-        let devices = board_config.devices.as_ref().unwrap();
-
-        let expected_id = compute_interrupt_controller_id("ctrl_node");
-        let ctrl = devices.iter().find(|d| d.name.as_deref() == Some("ctrl_node")).unwrap();
-        assert_eq!(ctrl.interrupt_controller_id, Some(expected_id));
-
-        let client = devices.iter().find(|d| d.name.as_deref() == Some("client_node")).unwrap();
-        assert_eq!(client.interrupt_controller_id, None);
-
-        let pdev_dict = fbdc::pdev_constraints(&board_config, "client_node").unwrap();
-        let irq_ctrl = fbdc::get_uint32(pdev_dict, "interrupt.controller");
-        assert_eq!(irq_ctrl, Some(expected_id));
-        let irq_num = fbdc::get_uint32(pdev_dict, "interrupt.number");
-        assert_eq!(irq_num, Some(42));
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -2860,61 +2645,6 @@ mod tests {
         let bind_out = temp_dir.join("board.bind");
         let cml_out = temp_dir.join("board.cml");
 
-        for offer_json in [
-            r##"{
-                "from": "#gpio-controller-ff634400",
-                "to": "#gpio-buttons",
-                "buttons": [{ "id": "POWER" }]
-            }"##,
-            r##"{
-                "from": "#gpio-controller-ff634400",
-                "to": "#gpio-buttons",
-                "properties": { "buttons": [{ "id": "POWER" }] }
-            }"##,
-        ] {
-            fs::write(
-                &main_file,
-                format!(
-                    r##"{{
-                        "name": "test_board",
-                        "children": [{{ "name": "gpio-buttons" }}],
-                        "offers": [{offer_json}]
-                    }}"##
-                ),
-            )
-            .unwrap();
-
-            let args = CompileBoardArgs {
-                input_file: main_file.to_str().unwrap().to_string(),
-                fidl_output: fidl_out.to_str().unwrap().to_string(),
-                bind_output: bind_out.to_str().unwrap().to_string(),
-                cml_output: cml_out.to_str().unwrap().to_string(),
-                includeroot: None,
-                includepath: vec![],
-                depfile: None,
-            };
-
-            let err = compile_board(&args, "2026").unwrap_err().to_string();
-            assert!(
-                err.contains("offer to 'gpio-buttons' must name `driver_config`"),
-                "unexpected error: {err}"
-            );
-        }
-
-        let _ = fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn test_compile_board_metadata_offer_without_id_error() {
-        let temp_dir = std::env::temp_dir().join("test_temp_metadata_offer_without_id");
-        let _ = fs::remove_dir_all(&temp_dir);
-        fs::create_dir_all(&temp_dir).unwrap();
-
-        let main_file = temp_dir.join("main.dml");
-        let fidl_out = temp_dir.join("board-config.fidl");
-        let bind_out = temp_dir.join("board.bind");
-        let cml_out = temp_dir.join("board.cml");
-
         fs::write(
             &main_file,
             r##"{
@@ -2922,10 +2652,9 @@ mod tests {
                 "children": [{ "name": "gpio-buttons" }],
                 "offers": [
                     {
+                        "from": "#gpio-controller-ff634400",
                         "to": "#gpio-buttons",
-                        "metadata": {
-                            "data": { "foo": 1 }
-                        }
+                        "buttons": [{ "id": "POWER" }]
                     }
                 ]
             }"##,
@@ -2944,7 +2673,7 @@ mod tests {
 
         let err = compile_board(&args, "2026").unwrap_err().to_string();
         assert!(
-            err.contains("metadata offer to 'gpio-buttons' must name `id` or `driver_config`"),
+            err.contains("offer to 'gpio-buttons' must name `driver_config`"),
             "unexpected error: {err}"
         );
 
@@ -3875,19 +3604,16 @@ mod tests {
                     service: "fuchsia.hardware.gpio.Service".to_string(),
                     field: "pins".to_string(),
                     use_node_name: false,
-                    auto_increment: None,
                 },
                 MetadataAggregationDef {
                     service: "fuchsia.hardware.pin.Service".to_string(),
                     field: "pins".to_string(),
                     use_node_name: false,
-                    auto_increment: None,
                 },
                 MetadataAggregationDef {
                     service: "fuchsia.hardware.pin.PinStatesService".to_string(),
                     field: "device_pin_states".to_string(),
                     use_node_name: true,
-                    auto_increment: None,
                 },
             ],
         };
@@ -3977,19 +3703,16 @@ mod tests {
                     service: "fuchsia.test.Service".to_string(),
                     field: "z_field".to_string(),
                     use_node_name: false,
-                    auto_increment: None,
                 },
                 MetadataAggregationDef {
                     service: "fuchsia.test.Service".to_string(),
                     field: "z_field".to_string(),
                     use_node_name: false,
-                    auto_increment: None,
                 },
                 MetadataAggregationDef {
                     service: "fuchsia.test.Service".to_string(),
                     field: "a_field".to_string(),
                     use_node_name: true,
-                    auto_increment: None,
                 },
             ],
         };

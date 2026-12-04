@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Returns the hardcoded dictionary key used for `ProviderId` types.
 ///
@@ -35,49 +35,5 @@ pub fn deduplicate_metadata_resources(metadata_id: &str, resources: &mut Vec<Val
             }
             true
         });
-    }
-}
-
-/// Manages auto-incrementing fields in resource constraints.
-///
-/// TODO(https://fxbug.dev/536123469): Refactor auto-increment feature to be generic.
-pub struct AutoIncrementer {
-    service_to_field: HashMap<String, String>,
-    counters: HashMap<(String, String), u32>,
-}
-
-impl AutoIncrementer {
-    pub fn new(mappings: &[crate::parser::MetadataMapping]) -> Self {
-        let mut service_to_field = HashMap::new();
-        for mapping in mappings {
-            for agg in &mapping.aggregations {
-                if let Some(field) = &agg.auto_increment {
-                    service_to_field.insert(agg.service.clone(), field.clone());
-                }
-            }
-        }
-        Self { service_to_field, counters: HashMap::new() }
-    }
-
-    pub fn apply(
-        &mut self,
-        service_name: &str,
-        provider: &str,
-        constraint_val: &mut Value,
-    ) -> Result<(), anyhow::Error> {
-        if let Some(field_name) = self.service_to_field.get(service_name) {
-            let counter =
-                self.counters.entry((provider.to_string(), service_name.to_string())).or_insert(1);
-            let c_obj = constraint_val.as_object_mut().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Constraints must be a JSON object when auto-incrementing field '{}' for service '{}'",
-                    field_name,
-                    service_name
-                )
-            })?;
-            c_obj.insert(field_name.clone(), Value::Number((*counter).into()));
-            *counter += 1;
-        }
-        Ok(())
     }
 }
