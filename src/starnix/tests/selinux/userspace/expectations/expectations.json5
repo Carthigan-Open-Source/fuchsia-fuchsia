@@ -17,6 +17,11 @@
                 "CgroupFs/CgroupFsTest.SecondMountWithDifferentOptionsChangesLabels/Context",
                 "CgroupFs/CgroupFsTest.SecondMountWithDifferentOptionsChangesLabels/RootContext",
 
+                // TODO: https://fxbug.dev/593325659 - Check `file { write }` rather than
+                // `file { setattr }` in `check_fs_node_setattr_access` for `UTIME_NOW`
+                // (`ATTR_TOUCH`) timestamp updates.
+                "FuseAccessTests/FuseAccessTest.UtimensatNowOwnerAllowedWithoutSetattr/*",
+
                 // TODO: https://fxbug.dev/532921178 - io_uring memory accounting is not implemented
                 // in Starnix.
                 "IoUringTest.IoUringSetupMemlockLimitCumulative",

@@ -39,7 +39,7 @@ use starnix_sync::{
 use starnix_syscalls::{SyscallArg, SyscallResult};
 use starnix_types::time::{NANOS_PER_SECOND, timespec_from_time};
 use starnix_types::vfs::default_statfs;
-use starnix_uapi::auth::FsCred;
+use starnix_uapi::auth::{CAP_FOWNER, FsCred};
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::{EINTR, EINVAL, ENOENT, ENOSYS, Errno};
 use starnix_uapi::file_mode::{Access, FileMode};
@@ -1417,25 +1417,49 @@ impl FsNodeOps for FuseNode {
                     },
                 )?;
 
-                if let FuseResponse::Access(result) = response { result } else { error!(EINVAL) }
+                let FuseResponse::Access(result) = response else {
+                    return error!(EINVAL);
+                };
+                result?;
             }
-            CheckAccessReason::Exec => self.default_check_access_with_valid_node_attributes(
-                node,
-                current_task,
-                permission_flags,
-                reason,
-                info,
-                audit_context,
-            ),
-            CheckAccessReason::ChangeTimestamps { .. }
-            | CheckAccessReason::InternalPermissionChecks => {
-                // Per FUSE's mount options, the kernel does not check file access
-                // permissions unless the default permissions mount option is set.
+            CheckAccessReason::Exec => {
+                return self.default_check_access_with_valid_node_attributes(
+                    node,
+                    current_task,
+                    permission_flags,
+                    reason,
+                    info,
+                    audit_context,
+                );
+            }
+            CheckAccessReason::ChangeTimestamps { now } => {
+                // Without `default_permissions`, `fuse_setattr()` skips `setattr_prepare()` and
+                // delegates discretionary ownership checks for explicit timestamps (`!now`) to the
+                // FUSE daemon after `FsNode::update_attributes` enforces `setattr`. For `UTIME_NOW`
+                // (`now`), match Linux's `utimes_common()` (and `FsNode::default_check_access_impl`):
+                // skip `inode_permission(MAY_WRITE)` when the caller is the owner or holds
+                // `CAP_FOWNER` (on Linux, `notify_change()` -> `selinux_inode_setattr()`
+                // subsequently enforces `file { write }` for `ATTR_TOUCH`, whereas Starnix's
+                // `FsNode::update_attributes` currently checks `setattr` for
+                // `TIME_ACCESS | TIME_MODIFY`), and enforce `write` MAC permission otherwise.
+                if !now || security::is_task_capable_noaudit(current_task, CAP_FOWNER) {
+                    return Ok(());
+                }
+                let node_uid = self.refresh_expired_node_attributes(node, current_task, info)?.uid;
+                if current_task.current_creds().fsuid == node_uid {
+                    return Ok(());
+                }
+            }
+            CheckAccessReason::InternalPermissionChecks => {
+                // Per FUSE's mount options, the kernel does not perform discretionary file access
+                // checks unless the `default_permissions` mount option is set, but mandatory
+                // access control checks still apply as in Linux's `inode_permission`.
                 //
                 // See https://www.kernel.org/doc/html/v5.6/filesystems/fuse.html#mount-options.
-                Ok(())
             }
         }
+
+        security::fs_node_permission(current_task, node, permission_flags, audit_context)
     }
 
     fn create_dir_entry_ops(&self) -> Box<dyn DirEntryOps> {

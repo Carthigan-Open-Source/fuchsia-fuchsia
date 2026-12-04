@@ -642,6 +642,12 @@ pub type LookupVec<T> = SmallVec<[T; 8]>;
 
 pub trait FsNodeOps: Send + Sync + AsAny + 'static {
     /// Delegate the access check to the node.
+    ///
+    /// Implementations that override this method instead of delegating to
+    /// [`FsNode::default_check_access_impl`] must still enforce mandatory access control via
+    /// [`security::fs_node_permission`] (except when bypassing it for owner/`CAP_FOWNER` or
+    /// explicit-timestamp `CheckAccessReason::ChangeTimestamps` checks, where
+    /// [`FsNode::update_attributes`] enforces [`security::check_fs_node_setattr_access`]).
     fn check_access(
         &self,
         node: &FsNode,

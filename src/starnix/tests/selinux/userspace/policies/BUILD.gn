@@ -72,6 +72,10 @@ userspace_policy("fs_policy") {
   sources = [ "fs_policy.conf" ]
 }
 
+userspace_policy("fuse_policy") {
+  sources = [ "fuse_policy.conf" ]
+}
+
 userspace_policy("genfscon_create_policy") {
   sources = [ "genfscon_create_policy.conf" ]
 }
@@ -220,6 +224,7 @@ group("policies") {
     ":fcntl_policy",
     ":file_transition_policy",
     ":fs_policy",
+    ":fuse_policy",
     ":genfscon_create_policy",
     ":genfscon_wildcard_policy",
     ":inherit_policy",
