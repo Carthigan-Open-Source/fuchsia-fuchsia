@@ -127,9 +127,8 @@ fail_internal_packages_missing() {
 }
 
 # Runs a platform hook relative to FUCHSIA_DIR with `.jiri_root/bin` prepended
-# to PATH, matching Jiri's hook execution environment (notably
-# `add_symlink_to_bin.sh` checks `command -v jiri` on PATH). Output is
-# suppressed on success and printed to stderr on failure.
+# to PATH, matching Jiri's hook execution environment. Output is suppressed on
+# success and printed to stderr on failure.
 run_hook() {
   local -r hook="$1"
   local output
@@ -144,6 +143,70 @@ run_hook() {
   fi
 }
 
+# Pinned CIPD instance IDs and SHA-256 digests for fuchsia/tools/jiri/${platform},
+# used only on the initial bootstrap before prebuilt/tools/jiri/jiri has been
+# materialized by `jiri update` (from
+# git_revision:46761c66a7f475a1621e638538a74e5622e28c60). Intentionally
+# hard-coded (and allowed to lag manifests/jiri.lock) to keep the initial
+# bootstrap simple; expected to go away once all sources are vendored and
+# cipd_prebuilt has its own bootstrapping mechanism.
+declare -r jiri_linux_amd64_id="OEkCx2Zi5R0zwgXWcYgdb-34Y0X0gobyKhasTwInW0AC"
+declare -r jiri_linux_amd64_sha256="384902c76662e51d33c205d671881d6fedf86345f48286f22a16ac4f02275b40"
+declare -r jiri_linux_arm64_id="5MyQObfAXb8zwacNbPuFSB35ApIHSpwZ_eS9rghbFDAC"
+declare -r jiri_linux_arm64_sha256="e4cc9039b7c05dbf33c1a70d6cfb85481df90292074a9c19fde4bdae085b1430"
+
+declare -r prebuilt_jiri_bin="${FUCHSIA_DIR}/prebuilt/tools/jiri/jiri"
+bootstrap_tmp_dir=""
+cleanup_bootstrap() {
+  if [[ -n "${bootstrap_tmp_dir}" ]]; then
+    rm -rf "${bootstrap_tmp_dir}"
+  fi
+}
+trap cleanup_bootstrap EXIT
+
+# Downloads a pinned Jiri binary from CIPD to `dest` for the initial sync before
+# prebuilt/tools/jiri/jiri exists.
+bootstrap_jiri() {
+  local -r dest="$1"
+  local cipd_arch instance_id expected_sha256
+  case "${HOST_OS}-${HOST_CPU}" in
+    linux-x64)
+      cipd_arch="amd64"
+      instance_id="${jiri_linux_amd64_id}"
+      expected_sha256="${jiri_linux_amd64_sha256}"
+      ;;
+    linux-arm64)
+      cipd_arch="arm64"
+      instance_id="${jiri_linux_arm64_id}"
+      expected_sha256="${jiri_linux_arm64_sha256}"
+      ;;
+    *)
+      fx-error "Unsupported host platform: ${HOST_OS}-${HOST_CPU}"
+      return 1
+      ;;
+  esac
+
+  local -r url="https://chrome-infra-packages.appspot.com/dl/fuchsia/tools/jiri/${HOST_OS}-${cipd_arch}/+/${instance_id}"
+  local dest_dir
+  dest_dir="$(dirname "${dest}")" || return 1
+  if ! curl -fsSL --proto '=https' --proto-redir '=https' -o "${dest_dir}/jiri.zip" "${url}"; then
+    fx-error "Failed to download Jiri from ${url}"
+    return 1
+  fi
+
+  if ! printf '%s  %s\n' "${expected_sha256}" "${dest_dir}/jiri.zip" | sha256sum -c --status -; then
+    fx-error "Downloaded Jiri archive failed SHA-256 verification."
+    return 1
+  fi
+
+  if ! unzip -oq "${dest_dir}/jiri.zip" jiri -d "${dest_dir}"; then
+    fx-error "Failed to extract Jiri archive."
+    return 1
+  fi
+  rm -f "${dest_dir}/jiri.zip"
+  chmod 755 "${dest}"
+}
+
 if [[ "${force}" == false && -f "${manifest_state_file}" && "$(<"${manifest_state_file}")" == "${manifest_state}" ]]; then
   exit 0
 fi
@@ -156,18 +219,26 @@ mkdir -p \
   "${FUCHSIA_DIR}/integration"
 echo "0" > "${FUCHSIA_DIR}/integration/MILESTONE"
 
-# Bootstrap the Jiri binary into .jiri_root/bin/jiri if not already present,
-# and initialize the Jiri root in FUCHSIA_DIR.
-declare -r jiri_bin="${FUCHSIA_DIR}/.jiri_root/bin/jiri"
-if [[ ! -x "${jiri_bin}" ]]; then
-  curl -sf "https://fuchsia.googlesource.com/jiri/+/HEAD/scripts/bootstrap_jiri?format=TEXT" \
-    | base64 --decode \
-    | bash -s "${FUCHSIA_DIR}" || exit $?
+# Once synced, Jiri manages its own prebuilt at prebuilt/tools/jiri/jiri. Only
+# on the initial bootstrap (before prebuilt/tools/jiri/jiri exists), fetch a
+# pinned Jiri binary into a temporary directory to run the first init and
+# update.
+if [[ -x "${prebuilt_jiri_bin}" ]]; then
+  jiri_bin="${prebuilt_jiri_bin}"
+else
+  bootstrap_tmp_dir="$(mktemp -d "${fxsync_dir}/bootstrap.XXXXXX")" || exit $?
+  jiri_bin="${bootstrap_tmp_dir}/jiri"
+  bootstrap_jiri "${jiri_bin}" || exit $?
 fi
 "${jiri_bin}" init \
   -analytics-opt=false \
   -keep-git-hooks=true \
   "${FUCHSIA_DIR}" || exit $?
+# `jiri init` only creates `.jiri_root`, and `jiri update` only creates
+# `.jiri_root/bin` when it bootstraps `cipd`. Ensure `.jiri_root/bin` exists
+# beforehand so `add_symlink_to_bin.sh` always populates `fx`, `ffx`,
+# `hermetic-env`, and `fuchsia-vendored-python` symlinks there.
+mkdir -p "${FUCHSIA_DIR}/.jiri_root/bin" || exit $?
 
 cobalt_rev="$(git rev-parse HEAD:third_party/cobalt)" || exit $?
 cobalt_config_rev="$(git rev-parse HEAD:third_party/cobalt_config)" || exit $?
@@ -217,14 +288,19 @@ fi
 EOF
 } > "${FUCHSIA_DIR}/.jiri_manifest" || exit $?
 
-# Fail early if CIPD is already bootstrapped and the user is not logged in. On
-# the very first sync, Jiri bootstraps cipd during `jiri update`, so the check
-# after the update covers that case.
-if [[ "${vendor_google}" == true && -x "${cipd_bin}" ]] && ! cipd_logged_in; then
-  fail_internal_packages_missing
+# Ensure CIPD is bootstrapped before checking auth in an internal checkout so
+# logged-out users fail fast instead of downloading public repos and packages
+# before discovering internal packages were skipped.
+if [[ "${vendor_google}" == true ]]; then
+  if [[ ! -x "${cipd_bin}" ]]; then
+    "${jiri_bin}" bootstrap cipd || exit $?
+  fi
+  if [[ -x "${cipd_bin}" ]] && ! cipd_logged_in; then
+    fail_internal_packages_missing
+  fi
 fi
 
-"${jiri_bin}" update || exit $?
+"${jiri_bin}" update -autoupdate=false || exit $?
 
 # Check before updating JIRI_HEAD, running hooks, or recording manifest state,
 # so that missing internal packages fail with a clear message and the next fx
