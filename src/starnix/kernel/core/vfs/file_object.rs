@@ -1078,6 +1078,48 @@ fn fscrypt_add_encryption_key(
     Ok(SUCCESS)
 }
 
+fn fscrypt_remove_encryption_key(
+    file: &FileObject,
+    current_task: &CurrentTask,
+    arg: SyscallArg,
+) -> Result<SyscallResult, Errno> {
+    let fs = file.node().fs();
+    let crypt_service = fs.crypt_service().ok_or_else(|| errno!(ENOTSUP))?;
+    let fscrypt_remove_key_arg_ref = UserRef::<uapi::fscrypt_remove_key_arg>::from(arg);
+    let fscrypt_remove_key_arg = current_task.read_object(fscrypt_remove_key_arg_ref)?;
+    if fscrypt_remove_key_arg.__reserved != [0; 5]
+        || fscrypt_remove_key_arg.key_spec.__reserved != 0
+    {
+        return error!(EINVAL);
+    }
+    let identifier = match fscrypt_remove_key_arg.key_spec.type_ {
+        FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER => {
+            // SAFETY: `key_spec.type_` is `FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER`, and `read_object`
+            // initialized all bytes of the `[u8; N]` union.
+            unsafe { fscrypt_remove_key_arg.key_spec.u.identifier.value }
+        }
+        FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR => {
+            track_stub!(TODO("https://fxbug.dev/375648306"), "fscrypt descriptor type");
+            return error!(ENOTSUP);
+        }
+        _ => return error!(EINVAL),
+    };
+    let user_id = current_task.current_creds().uid;
+    crypt_service.forget_wrapping_key(identifier, user_id)?;
+    // Directories that use the key can be locked now. Uses of cached entries in locked
+    // directories are not recorded, so drop the uses recorded while they were unlocked.
+    // A lookup that checked its directory before the key was removed can still record a
+    // use after this, which only keeps that entry cached for one more pass.
+    fs.forget_dir_entry_uses();
+    let status_flags_addr = (fscrypt_remove_key_arg_ref.addr()
+        + std::mem::offset_of!(uapi::fscrypt_remove_key_arg, removal_status_flags))?;
+    // TODO(https://fxbug.dev/358420498): `removal_status_flags` is currently cleared to `0` to
+    // avoid stale values and does not yet populate `FSCRYPT_KEY_REMOVAL_STATUS_FLAG_OTHER_USERS`
+    // or `FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY`.
+    current_task.write_object(status_flags_addr.into(), &0u32)?;
+    Ok(SUCCESS)
+}
+
 /// Universal VFS ioctl dispatcher for [`FileObject`].
 ///
 /// Handles generic file system ioctls (such as non-blocking mode toggles, block size queries,
@@ -1308,26 +1350,7 @@ pub fn default_vfs_ioctl(
             Ok(Some(SUCCESS))
         }
         FS_IOC_REMOVE_ENCRYPTION_KEY => {
-            let crypt_service = file.node().fs().crypt_service().ok_or_else(|| errno!(ENOTSUP))?;
-            let fscrypt_remove_key_arg_ref = UserRef::<uapi::fscrypt_remove_key_arg>::from(arg);
-            let fscrypt_remove_key_arg = current_task.read_object(fscrypt_remove_key_arg_ref)?;
-            if fscrypt_remove_key_arg.key_spec.type_ != FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER {
-                track_stub!(TODO("https://fxbug.dev/375648306"), "fscrypt descriptor type");
-                return error!(ENOTSUP);
-            }
-            let user_id = current_task.current_creds().uid;
-            #[allow(
-                clippy::undocumented_unsafe_blocks,
-                reason = "Force documented unsafe blocks in Starnix"
-            )]
-            let identifier = unsafe { fscrypt_remove_key_arg.key_spec.u.identifier.value };
-            crypt_service.forget_wrapping_key(identifier, user_id)?;
-            // Directories that use the key can be locked now. Uses of cached entries in locked
-            // directories are not recorded, so drop the uses recorded while they were unlocked.
-            // A lookup that checked its directory before the key was removed can still record a
-            // use after this, which only keeps that entry cached for one more pass.
-            file.node().fs().forget_dir_entry_uses();
-            Ok(Some(SUCCESS))
+            fscrypt_remove_encryption_key(file, current_task, arg).map(Some)
         }
         linux_uapi::FICLONE | linux_uapi::FICLONERANGE | linux_uapi::FIDEDUPERANGE => {
             error!(EOPNOTSUPP)
@@ -2823,7 +2846,8 @@ mod tests {
         FS_IOC_SET_ENCRYPTION_POLICY, FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR,
         FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER, FSCRYPT_MAX_KEY_SIZE, VFS_CAP_FLAGS_EFFECTIVE,
         VFS_CAP_REVISION_2, XATTR_NAME_CAPS, fscrypt_add_key_arg, fscrypt_descriptor,
-        fscrypt_key_specifier, vfs_cap_data, vfs_cap_data__bindgen_ty_1,
+        fscrypt_identifier, fscrypt_key_specifier, fscrypt_remove_key_arg, vfs_cap_data,
+        vfs_cap_data__bindgen_ty_1,
     };
     use starnix_crypt::CryptService;
     use starnix_sync::Mutex;
@@ -3930,6 +3954,174 @@ mod tests {
             // `FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER`.
             let hw_identifier = unsafe { written_hw_arg.key_spec.u.identifier.value };
             assert_eq!(hw_identifier, expected_hw_id);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn fscrypt_remove_key_validates_fields_and_removes_key() {
+        spawn_kernel_and_run(async |current_task| {
+            let (guard_page, add_arg_addr) = map_page_before_guard(&current_task);
+            let (file, _) = open_test_crypt_file(&current_task, false);
+
+            // Add a key so valid removal has a real identifier to forget.
+            let add_arg = fscrypt_add_key_arg {
+                key_spec: fscrypt_key_specifier {
+                    type_: FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER,
+                    ..Default::default()
+                },
+                raw_size: FSCRYPT_MAX_KEY_SIZE,
+                ..Default::default()
+            };
+            let flush_add_arg_addr = (add_arg_addr - FSCRYPT_MAX_KEY_SIZE as usize).unwrap();
+            let key_addr = (guard_page - FSCRYPT_MAX_KEY_SIZE as usize).unwrap();
+            current_task.write_object(flush_add_arg_addr.into(), &add_arg).expect("write add arg");
+            current_task
+                .write_memory(key_addr, &[0xABu8; FSCRYPT_MAX_KEY_SIZE as usize])
+                .expect("write key");
+            assert_eq!(
+                file.ioctl(&current_task, FS_IOC_ADD_ENCRYPTION_KEY, flush_add_arg_addr.into()),
+                Ok(SUCCESS),
+            );
+            let added_arg: fscrypt_add_key_arg =
+                current_task.read_object(flush_add_arg_addr.into()).expect("read added arg");
+            // SAFETY: `FS_IOC_ADD_ENCRYPTION_KEY` populated `key_spec.u.identifier` for
+            // `FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER`.
+            let identifier = unsafe { added_arg.key_spec.u.identifier.value };
+
+            let remove_arg_addr =
+                (guard_page - std::mem::size_of::<fscrypt_remove_key_arg>()).unwrap();
+            let base_remove_arg = || {
+                let mut arg = fscrypt_remove_key_arg {
+                    key_spec: fscrypt_key_specifier {
+                        type_: FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                arg.key_spec.u.identifier =
+                    fscrypt_identifier { value: identifier, ..Default::default() };
+                arg
+            };
+
+            let spec_addr =
+                (remove_arg_addr + std::mem::offset_of!(fscrypt_remove_key_arg, key_spec)).unwrap();
+            let flags_addr = (remove_arg_addr
+                + std::mem::offset_of!(fscrypt_remove_key_arg, removal_status_flags))
+            .unwrap();
+            let reserved_addr = (remove_arg_addr
+                + std::mem::offset_of!(fscrypt_remove_key_arg, __reserved))
+            .unwrap();
+
+            let write_remove_arg = |arg: &fscrypt_remove_key_arg| {
+                current_task.write_object(spec_addr.into(), &arg.key_spec).expect("spec");
+                current_task
+                    .write_object(flags_addr.into(), &arg.removal_status_flags)
+                    .expect("flags");
+                current_task.write_object(reserved_addr.into(), &arg.__reserved).expect("reserved");
+            };
+
+            let mut bad_reserved_first = base_remove_arg();
+            bad_reserved_first.__reserved[0] = 1;
+            let mut bad_reserved_last = base_remove_arg();
+            bad_reserved_last.__reserved[4] = 1;
+            let mut bad_spec_reserved = base_remove_arg();
+            bad_spec_reserved.key_spec.__reserved = 1;
+            let mut bad_type = base_remove_arg();
+            bad_type.key_spec.type_ = 99;
+            let mut descriptor_with_reserved = fscrypt_remove_key_arg {
+                key_spec: fscrypt_key_specifier {
+                    type_: FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            descriptor_with_reserved.__reserved[0] = 1;
+
+            const SENTINEL_FLAGS: u32 = 0xDEAD_BEEF;
+
+            for (label, mut bad_arg) in [
+                ("__reserved[0]", bad_reserved_first),
+                ("__reserved[4]", bad_reserved_last),
+                ("key_spec.__reserved", bad_spec_reserved),
+                ("invalid key_spec.type_", bad_type),
+                ("descriptor with non-zero __reserved", descriptor_with_reserved),
+            ] {
+                bad_arg.removal_status_flags = SENTINEL_FLAGS;
+                write_remove_arg(&bad_arg);
+                assert_eq!(
+                    file.ioctl(&current_task, FS_IOC_REMOVE_ENCRYPTION_KEY, remove_arg_addr.into()),
+                    Err(errno!(EINVAL)),
+                    "expected EINVAL for {label}",
+                );
+                let flags: u32 = current_task.read_object(flags_addr.into()).expect("read flags");
+                assert_eq!(
+                    flags, SENTINEL_FLAGS,
+                    "expected flags unmodified on EINVAL for {label}",
+                );
+            }
+
+            let descriptor_arg = fscrypt_remove_key_arg {
+                key_spec: fscrypt_key_specifier {
+                    type_: FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR,
+                    ..Default::default()
+                },
+                removal_status_flags: SENTINEL_FLAGS,
+                ..Default::default()
+            };
+            write_remove_arg(&descriptor_arg);
+            assert_eq!(
+                file.ioctl(&current_task, FS_IOC_REMOVE_ENCRYPTION_KEY, remove_arg_addr.into()),
+                Err(errno!(ENOTSUP)),
+            );
+            let flags: u32 = current_task.read_object(flags_addr.into()).expect("read flags");
+            assert_eq!(flags, SENTINEL_FLAGS, "expected flags unmodified on ENOTSUP");
+
+            // Valid removal succeeds cleanly, clears removal_status_flags, and forgets the key.
+            let mut valid_arg = base_remove_arg();
+            valid_arg.removal_status_flags = SENTINEL_FLAGS;
+            write_remove_arg(&valid_arg);
+            assert_eq!(
+                file.ioctl(&current_task, FS_IOC_REMOVE_ENCRYPTION_KEY, remove_arg_addr.into()),
+                Ok(SUCCESS),
+            );
+            let written_flags: u32 =
+                current_task.read_object(flags_addr.into()).expect("read removal_status_flags");
+            assert_eq!(written_flags, 0);
+
+            // Repeating the removal confirms the key was actually forgotten and leaves
+            // removal_status_flags unmodified on ENOKEY.
+            write_remove_arg(&valid_arg);
+            assert_eq!(
+                file.ioctl(&current_task, FS_IOC_REMOVE_ENCRYPTION_KEY, remove_arg_addr.into()),
+                Err(errno!(ENOKEY)),
+            );
+            let flags: u32 = current_task.read_object(flags_addr.into()).expect("read flags");
+            assert_eq!(flags, SENTINEL_FLAGS, "expected flags unmodified on ENOKEY");
+
+            // Re-add the key and map the page read-only (PROT_READ): clearing
+            // removal_status_flags must fail with EFAULT without modifying user memory.
+            current_task.write_object(flush_add_arg_addr.into(), &add_arg).expect("write add arg");
+            current_task
+                .write_memory(key_addr, &[0xABu8; FSCRYPT_MAX_KEY_SIZE as usize])
+                .expect("write key");
+            assert_eq!(
+                file.ioctl(&current_task, FS_IOC_ADD_ENCRYPTION_KEY, flush_add_arg_addr.into()),
+                Ok(SUCCESS),
+            );
+            write_remove_arg(&valid_arg);
+            let rw_page = (guard_page - *PAGE_SIZE).unwrap();
+            current_task
+                .mm()
+                .unwrap()
+                .protect(&current_task, rw_page, *PAGE_SIZE as usize, ProtectionFlags::READ)
+                .expect("protect read-only");
+            assert_eq!(
+                file.ioctl(&current_task, FS_IOC_REMOVE_ENCRYPTION_KEY, remove_arg_addr.into()),
+                Err(errno!(EFAULT)),
+            );
+            let flags: u32 = current_task.read_object(flags_addr.into()).expect("read flags");
+            assert_eq!(flags, SENTINEL_FLAGS, "expected flags unmodified on EFAULT");
         })
         .await;
     }

@@ -119,12 +119,13 @@ mod fscrypt_test {
                 ..Default::default()
             };
             key_spec.u.identifier.value = identifier;
-            let remove_arg = fscrypt_remove_key_arg { key_spec: key_spec, ..Default::default() };
+            let mut remove_arg =
+                fscrypt_remove_key_arg { key_spec: key_spec, ..Default::default() };
 
             libc::ioctl(
                 root_dir.as_raw_fd(),
                 FS_IOC_REMOVE_ENCRYPTION_KEY.try_into().unwrap(),
-                &remove_arg,
+                &mut remove_arg,
             )
         };
         ret
@@ -2363,5 +2364,102 @@ mod fscrypt_test {
             let identifier = unsafe { arg_struct.key_spec.u.identifier.value };
             assert_eq!(remove_encryption_key(&root_dir, identifier), 0);
         }
+    }
+
+    #[test]
+    #[serial]
+    fn remove_encryption_key_validates_fields_and_clears_status_flags() {
+        let Some(root_path) = get_root_path() else { return };
+        let root_dir = std::fs::File::open(&root_path).expect("open root_path failed");
+
+        let (ret, arg_vec) = add_encryption_key(&root_dir);
+        assert_eq!(ret, 0, "add_encryption_key failed: {:?}", std::io::Error::last_os_error());
+        let (arg_struct_bytes, _) = arg_vec.split_at(std::mem::size_of::<fscrypt_add_key_arg>());
+        let arg_struct = fscrypt_add_key_arg::read_from_bytes(arg_struct_bytes).unwrap();
+        // SAFETY: `FS_IOC_ADD_ENCRYPTION_KEY` populated `key_spec.u.identifier` for
+        // `FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER`.
+        let identifier = unsafe { arg_struct.key_spec.u.identifier.value };
+
+        let ioctl_remove_key = |arg: &mut fscrypt_remove_key_arg| -> std::io::Result<()> {
+            // SAFETY: `root_dir` is open and `arg` points to a valid mutable
+            // `fscrypt_remove_key_arg`.
+            let ret = unsafe {
+                libc::ioctl(
+                    root_dir.as_raw_fd(),
+                    FS_IOC_REMOVE_ENCRYPTION_KEY.try_into().unwrap(),
+                    arg,
+                )
+            };
+            if ret == 0 {
+                Ok(())
+            } else {
+                assert_eq!(ret, -1);
+                Err(std::io::Error::last_os_error())
+            }
+        };
+
+        let base_remove_arg = || {
+            let mut arg = fscrypt_remove_key_arg {
+                key_spec: fscrypt_key_specifier {
+                    type_: FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            arg.key_spec.u.identifier.value = identifier;
+            arg
+        };
+
+        const SENTINEL_FLAGS: u32 = 0xDEAD_BEEF;
+
+        let mut bad_reserved_first = base_remove_arg();
+        bad_reserved_first.__reserved[0] = 1;
+        let mut bad_reserved_last = base_remove_arg();
+        bad_reserved_last.__reserved[4] = 1;
+        let mut bad_spec_reserved = base_remove_arg();
+        bad_spec_reserved.key_spec.__reserved = 1;
+        let mut bad_type = base_remove_arg();
+        bad_type.key_spec.type_ = 99;
+        let mut descriptor_with_reserved = fscrypt_remove_key_arg {
+            key_spec: fscrypt_key_specifier {
+                type_: FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        descriptor_with_reserved.__reserved[0] = 1;
+
+        for (label, mut arg) in [
+            ("__reserved[0]", bad_reserved_first),
+            ("__reserved[4]", bad_reserved_last),
+            ("key_spec.__reserved", bad_spec_reserved),
+            ("invalid key_spec.type_", bad_type),
+            ("descriptor with non-zero __reserved", descriptor_with_reserved),
+        ] {
+            arg.removal_status_flags = SENTINEL_FLAGS;
+            let err =
+                ioctl_remove_key(&mut arg).expect_err(&format!("expected failure for {label}"));
+            assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "expected EINVAL for {label}");
+            assert_eq!(
+                arg.removal_status_flags, SENTINEL_FLAGS,
+                "expected flags unmodified on EINVAL for {label}",
+            );
+        }
+
+        // Valid removal succeeds, clears `removal_status_flags`, and forgets the key.
+        let mut valid_arg = base_remove_arg();
+        valid_arg.removal_status_flags = SENTINEL_FLAGS;
+        ioctl_remove_key(&mut valid_arg).unwrap_or_else(|e| {
+            panic!("expected valid FS_IOC_REMOVE_ENCRYPTION_KEY to succeed: {e:?}")
+        });
+        assert_eq!(valid_arg.removal_status_flags, 0);
+
+        // Repeating the removal confirms the key was actually forgotten and leaves
+        // `removal_status_flags` unmodified on ENOKEY.
+        valid_arg.removal_status_flags = SENTINEL_FLAGS;
+        let err = ioctl_remove_key(&mut valid_arg)
+            .expect_err("expected repeat removal to fail with ENOKEY");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOKEY));
+        assert_eq!(valid_arg.removal_status_flags, SENTINEL_FLAGS);
     }
 }

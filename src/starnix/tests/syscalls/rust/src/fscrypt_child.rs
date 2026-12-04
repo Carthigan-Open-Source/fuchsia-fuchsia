@@ -172,13 +172,14 @@ fn main() {
                 ..Default::default()
             };
             key_spec.u.identifier.value = identifier;
-            let remove_arg = fscrypt_remove_key_arg { key_spec: key_spec, ..Default::default() };
+            let mut remove_arg =
+                fscrypt_remove_key_arg { key_spec: key_spec, ..Default::default() };
 
             let ret = unsafe {
                 libc::ioctl(
                     data_dir.as_raw_fd(),
                     FS_IOC_REMOVE_ENCRYPTION_KEY.try_into().unwrap(),
-                    &remove_arg,
+                    &mut remove_arg,
                 )
             };
             if should_fail {
