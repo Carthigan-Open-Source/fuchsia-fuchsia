@@ -3,6 +3,9 @@
 // found in the LICENSE file.
 
 #include <cpuid.h>
+#include <lib/fit/defer.h>
+#include <lib/zx/port.h>
+#include <lib/zx/time.h>
 #include <lib/zx/vcpu.h>
 #include <threads.h>
 #include <zircon/syscalls/hypervisor.h>
@@ -10,6 +13,7 @@
 #include <zircon/types.h>
 
 #include <array>
+#include <cstddef>
 #include <future>
 #include <string>
 #include <thread>
@@ -26,6 +30,60 @@ namespace {
 constexpr uint32_t kNmiVector = 2u;
 constexpr uint32_t kGpFaultVector = 13u;
 constexpr uint32_t kExceptionVector = 16u;
+
+struct HostExtRegs {
+  alignas(16) uint64_t xmm0[2];
+  uint32_t mxcsr;
+  uint16_t fcw;
+};
+static_assert(offsetof(HostExtRegs, xmm0) == 0);
+static_assert(offsetof(HostExtRegs, mxcsr) == 16);
+static_assert(offsetof(HostExtRegs, fcw) == 20);
+
+// Load and capture host xmm0, MXCSR, and x87 FCW in a standalone SysV x86-64 ABI assembly function
+// around `zx_vcpu_enter` so compiler code generation cannot clobber caller-saved xmm0, reorder
+// control-word accesses across the syscall, or run C++ epilogue/sanitizer code under a non-default
+// rounding mode. `zx_vcpu_enter` is annotated `@blocking` (`zircon/vdso/vcpu.fidl`), so it is a
+// compiled `BLOCKING_SYSCALL` retry wrapper (`zircon/kernel/lib/userabi/vdso/syscall-wrappers.cc`)
+// with a normal stack frame rather than a bare `mov; syscall; ret` stub; pushing `%rbx` and
+// subtracting 16 bytes aligns `%rsp` to 16 bytes before `call zx_vcpu_enter@PLT`, and saving and
+// restoring the caller's callee-saved `MXCSR` and x87 `FCW` on the stack preserves the SysV ABI.
+extern "C" [[gnu::visibility("hidden")]] zx_status_t EnterVcpuWithHostExtRegs(
+    zx_handle_t vcpu, zx_port_packet_t* packet, const HostExtRegs* in, HostExtRegs* out);
+__asm__(
+    ".pushsection .text.EnterVcpuWithHostExtRegs, \"ax\", @progbits\n"
+    ".balign 16\n"
+    ".globl EnterVcpuWithHostExtRegs\n"
+    ".hidden EnterVcpuWithHostExtRegs\n"
+    ".type EnterVcpuWithHostExtRegs, @function\n"
+    "EnterVcpuWithHostExtRegs:\n"
+    ".cfi_startproc\n"
+    "pushq %rbx\n"
+    ".cfi_adjust_cfa_offset 8\n"
+    ".cfi_rel_offset %rbx, 0\n"
+    "subq $16, %rsp\n"
+    ".cfi_adjust_cfa_offset 16\n"
+    "stmxcsr 0(%rsp)\n"
+    "fnstcw 4(%rsp)\n"
+    "movq %rcx, %rbx\n"
+    "movdqu 0(%rdx), %xmm0\n"
+    "ldmxcsr 16(%rdx)\n"
+    "fldcw 20(%rdx)\n"
+    "call zx_vcpu_enter@PLT\n"
+    "movdqu %xmm0, 0(%rbx)\n"
+    "stmxcsr 16(%rbx)\n"
+    "fnstcw 20(%rbx)\n"
+    "ldmxcsr 0(%rsp)\n"
+    "fldcw 4(%rsp)\n"
+    "addq $16, %rsp\n"
+    ".cfi_adjust_cfa_offset -16\n"
+    "popq %rbx\n"
+    ".cfi_adjust_cfa_offset -8\n"
+    ".cfi_restore %rbx\n"
+    "ret\n"
+    ".cfi_endproc\n"
+    ".size EnterVcpuWithHostExtRegs, . - EnterVcpuWithHostExtRegs\n"
+    ".popsection\n");
 
 bool IsAmdCpu() {
   unsigned int eax = 0;
@@ -56,6 +114,7 @@ DECLARE_TEST_FUNCTION(vcpu_sysenter_compat)
 DECLARE_TEST_FUNCTION(vcpu_vmcall_invalid_number)
 DECLARE_TEST_FUNCTION(vcpu_vmcall_invalid_cpl)
 DECLARE_TEST_FUNCTION(vcpu_extended_registers)
+DECLARE_TEST_FUNCTION(vcpu_extended_registers_hlt)
 DECLARE_TEST_FUNCTION(guest_set_trap_with_io)
 
 void SetupAndInterrupt(TestCase* test, const char* start, const char* end) {
@@ -432,6 +491,102 @@ TEST(Guest, VcpuExtendedRegisters) {
   ASSERT_NO_FATAL_FAILURE(EnterAndCleanExit(&test));
   // Guest successfully runs again
   ASSERT_NO_FATAL_FAILURE(EnterAndCleanExit(&test));
+}
+
+TEST(Guest, VcpuExtendedRegistersAcrossHlt) {
+  constexpr uint32_t kHostMxcsr = 0x3f80u;   // Round-down (RC=01), all exceptions masked.
+  constexpr uint16_t kHostFcw = 0x077fu;     // Round-down (RC=01), 64-bit precision, all masked.
+  constexpr uint32_t kGuestMxcsr = 0x5f80u;  // Round-up (RC=10), all exceptions masked.
+  constexpr uint16_t kGuestFcw = 0x027fu;    // Round-nearest (RC=00), 53-bit precision, all masked.
+  constexpr uint64_t kGuestXcr0X87Sse = 0x3u;
+
+  TestCase test;
+  ASSERT_NO_FATAL_FAILURE(
+      SetupGuest(&test, vcpu_extended_registers_hlt_start, vcpu_extended_registers_hlt_end));
+  test.interrupts_enabled = true;
+
+  zx::port bell_port;
+  ASSERT_EQ(zx::port::create(0, &bell_port), ZX_OK);
+  ASSERT_EQ(test.guest.set_trap(ZX_GUEST_TRAP_BELL, TRAP_ADDR, zx_system_get_page_size(), bell_port,
+                                kTrapKey),
+            ZX_OK);
+
+  zx_status_t bell_status = ZX_ERR_INTERNAL;
+  zx_port_packet_t bell_packet = {};
+  zx_status_t interrupt_status = ZX_ERR_INTERNAL;
+  std::thread helper(
+      [&bell_port, &bell_status, &bell_packet, &interrupt_status, vcpu = test.vcpu.borrow()] {
+        bell_status = bell_port.wait(zx::deadline_after(zx::sec(10)), &bell_packet);
+        if (bell_status != ZX_OK || bell_packet.type != ZX_PKT_TYPE_GUEST_BELL) {
+          vcpu->kick();
+          return;
+        }
+        // Allow `handle_hlt` to block and switch the VCPU thread off-CPU via `arch_context_switch`
+        // before waking it with the interrupt.
+        zx::nanosleep(zx::deadline_after(zx::msec(20)));
+        interrupt_status = vcpu->interrupt(kInterruptVector);
+        if (interrupt_status != ZX_OK) {
+          vcpu->kick();
+        }
+      });
+  auto join_helper = fit::defer([&bell_port, &helper] {
+    zx_port_packet_t cancel = {};
+    cancel.type = ZX_PKT_TYPE_USER;
+    bell_port.queue(&cancel);
+    if (helper.joinable()) {
+      helper.join();
+    }
+  });
+
+  const HostExtRegs host_in = {
+      .xmm0 = {0xa1b2c3d4e5f60718u, 0x293a4b5c6d7e8f90u},
+      .mxcsr = kHostMxcsr,
+      .fcw = kHostFcw,
+  };
+  HostExtRegs host_out = {};
+  zx_port_packet_t packet = {};
+  const zx_status_t enter_status =
+      EnterVcpuWithHostExtRegs(test.vcpu.get(), &packet, &host_in, &host_out);
+
+  join_helper.call();
+  ASSERT_EQ(enter_status, ZX_OK);
+  EXPECT_EQ(bell_status, ZX_OK);
+  EXPECT_EQ(bell_packet.key, kTrapKey);
+  EXPECT_EQ(bell_packet.type, ZX_PKT_TYPE_GUEST_BELL);
+  EXPECT_EQ(bell_packet.guest_bell.addr, static_cast<zx_gpaddr_t>(TRAP_ADDR));
+  EXPECT_EQ(interrupt_status, ZX_OK);
+  EXPECT_EQ(packet.type, ZX_PKT_TYPE_GUEST_MEM);
+  EXPECT_EQ(packet.guest_mem.addr, static_cast<zx_gpaddr_t>(EXIT_TEST_ADDR));
+  EXPECT_EQ(packet.guest_mem.default_operand_size, 4u);
+  EXPECT_EQ(packet.guest_mem.instruction_size, 12u);
+
+  // Host xmm0, MXCSR, and x87 FCW must remain unchanged across the blocking HLT exit.
+  EXPECT_EQ(host_out.xmm0[0], host_in.xmm0[0]);
+  EXPECT_EQ(host_out.xmm0[1], host_in.xmm0[1]);
+  EXPECT_EQ(host_out.mxcsr, host_in.mxcsr);
+  EXPECT_EQ(host_out.fcw, host_in.fcw);
+
+  // Confirm the first exit came from the vector 32 wakeup handler after HLT (not an unexpected
+  // exception stub from `init_interrupt_handling`), and that guest MXCSR (captured into `rdi`
+  // before restoring `0x1f80`) survived across HLT.
+  zx_vcpu_state_t vcpu_state = {};
+  ASSERT_EQ(test.vcpu.read_state(ZX_VCPU_STATE, &vcpu_state, sizeof(vcpu_state)), ZX_OK);
+  ASSERT_EQ(vcpu_state.rax, kInterruptVector);
+  EXPECT_EQ(vcpu_state.rdi, kGuestMxcsr);
+
+  // Re-enter to confirm guest xmm0, x87 FCW, and narrowed XCR0 (when OSXSAVE is supported) also
+  // survived across HLT and VM exit/re-entry.
+  ASSERT_NO_FATAL_FAILURE(EnterAndCleanExit(&test));
+  ASSERT_EQ(test.vcpu.read_state(ZX_VCPU_STATE, &vcpu_state, sizeof(vcpu_state)), ZX_OK);
+  EXPECT_EQ(vcpu_state.rax, 0x5566778811223344u);
+  EXPECT_EQ(vcpu_state.rbx, 0xddeeff0099aabbccu);
+  EXPECT_EQ(vcpu_state.rcx, kGuestFcw);
+  EXPECT_TRUE(vcpu_state.rdx == 0u || vcpu_state.rdx == 1u);
+  if (vcpu_state.rdx == 1u) {
+    EXPECT_EQ(vcpu_state.rsi, kGuestXcr0X87Sse);
+  } else {
+    EXPECT_EQ(vcpu_state.rsi, 0u);
+  }
 }
 
 // Verify that write_state with ZX_VCPU_IO only accepts valid access sizes.

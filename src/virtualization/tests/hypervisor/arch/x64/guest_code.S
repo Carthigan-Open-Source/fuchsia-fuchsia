@@ -30,6 +30,8 @@
 #define CPUID_FEATURE_PDCM_BIT          15
 #define CPUID_FEATURE_X2APIC_BIT        21
 #define CPUID_FEATURE_TSC_DEADLINE_BIT  24
+#define CPUID_FEATURE_XSAVE_BIT         26
+#define CPUID_FEATURE_OSXSAVE_BIT       27
 #define CPUID_FEATURE_HYPERVISOR_BIT    31
 // EDX
 #define CPUID_FEATURE_TM_BIT            29
@@ -554,6 +556,124 @@ xmm_data:
     .4byte 0x89abcdef
     .4byte 0xfedcba98
     .4byte 0x76543210
+END_FUNCTION
+
+// Test that guest extended registers (xmm0, MXCSR, x87 FCW, and narrowed XCR0)
+// do not clobber host state across a blocking HLT exit, and that guest state
+// survives across HLT.
+FUNCTION vcpu_extended_registers_hlt
+    init_interrupt_handling vcpu_extended_registers_hlt_start
+
+    // Redirect IDT vector 32 (kInterruptVector) directly to the wakeup label.
+    // `init_interrupt_handling`'s default stub exits immediately with no
+    // `iretq`, and `GUEST_CS_SELECTOR` starts at 0 (so `iretq` would `#GP(0)`).
+    lea .Lvcpu_ext_regs_hlt_wake(%rip), %rax
+    lea idt_for_vcpu_extended_registers_hlt_start + (32 * 16)(%rip), %rcx
+    movw %ax, 0(%rcx)
+    shr $16, %rax
+    movw %ax, 6(%rcx)
+    shr $16, %rax
+    movl %eax, 8(%rcx)
+
+    // Enable SSE instructions.
+    mov %cr4, %rax
+    or $(X86_CR4_OSFXSR), %rax
+    mov %rax, %cr4
+
+    // Track in %r8 whether guest XCR0 was narrowed to 0x3 (x87 + SSE, clearing
+    // AVX bit 2 so the narrowed-XCR0 xrstors path runs even on AVX-only hosts).
+    xor %r8d, %r8d
+    mov $CPUID_FEATURES_LEAF, %eax
+    xor %ecx, %ecx
+    cpuid
+    bt $CPUID_FEATURE_XSAVE_BIT, %ecx
+    jnc .Lvcpu_ext_regs_hlt_no_xsave
+
+    mov %cr4, %rax
+    or $(X86_CR4_OSXSAVE), %rax
+    mov %rax, %cr4
+
+    mov $CPUID_FEATURES_LEAF, %eax
+    xor %ecx, %ecx
+    cpuid
+    bt $CPUID_FEATURE_OSXSAVE_BIT, %ecx
+    jnc .Lvcpu_ext_regs_hlt_no_xsave
+
+    xor %ecx, %ecx
+    mov $3, %eax
+    xor %edx, %edx
+    xsetbv
+    mov $1, %r8d
+
+.Lvcpu_ext_regs_hlt_no_xsave:
+    // Load distinctive guest MXCSR (0x5f80: round-up RC=10, all exceptions
+    // masked), x87 FCW (0x027f: 53-bit double precision, all exceptions
+    // masked), and non-zero xmm0.
+    ldmxcsr .Lvcpu_ext_regs_hlt_mxcsr(%rip)
+    fldcw .Lvcpu_ext_regs_hlt_fcw(%rip)
+    movdqu .Lvcpu_ext_regs_hlt_xmm0(%rip), %xmm0
+
+    // Notify the host helper thread via an async ZX_GUEST_TRAP_BELL right
+    // before halting (`movq $0, (TRAP_ADDR)` is supported by both VMX and SVM
+    // Decode Assists).
+    movq $0, (TRAP_ADDR)
+
+    // Halt with interrupts enabled so the VCPU thread blocks in HLT handling.
+    sti
+    hlt
+
+    // Vector 32 should preempt execution of the instruction after `hlt`.
+    movq $0, (EXIT_TEST_FAILURE_ADDR)
+
+.Lvcpu_ext_regs_hlt_wake:
+    // Capture surviving guest MXCSR (0x5f80) into %rdi before restoring it to
+    // the default (0x1f80) immediately after waking from HLT so a stale
+    // context-switch snapshot (0x5f80) overwriting the host's saved buffer
+    // during HLT is still distinguished on exit.
+    sub $8, %rsp
+    stmxcsr (%rsp)
+    movl (%rsp), %edi
+    add $8, %rsp
+    ldmxcsr .Lvcpu_ext_regs_hlt_default_mxcsr(%rip)
+    mov $32, %rax
+    movq $0, (EXIT_TEST_ADDR)
+
+    // On a second enter, report guest xmm0 (rax:rbx), x87 FCW (rcx), whether
+    // XCR0 narrowing ran (rdx: 1 or 0), and xgetbv(0) (rsi, 0 when skipped),
+    // while leaving captured guest MXCSR in rdi, to confirm guest extended
+    // state survived across HLT and VM exit/re-entry.
+    xor %esi, %esi
+    test %r8d, %r8d
+    jz .Lvcpu_ext_regs_hlt_skip_xgetbv
+    xor %ecx, %ecx
+    xgetbv
+    shl $32, %rdx
+    or %rax, %rdx
+    mov %rdx, %rsi
+
+.Lvcpu_ext_regs_hlt_skip_xgetbv:
+    mov %r8, %rdx
+    movq %xmm0, %rax
+    movhlps %xmm0, %xmm0
+    movq %xmm0, %rbx
+    sub $8, %rsp
+    fnstcw (%rsp)
+    movzwq (%rsp), %rcx
+    add $8, %rsp
+    movq $0, (EXIT_TEST_ADDR)
+
+.align 16
+.Lvcpu_ext_regs_hlt_xmm0:
+    .4byte 0x11223344
+    .4byte 0x55667788
+    .4byte 0x99aabbcc
+    .4byte 0xddeeff00
+.Lvcpu_ext_regs_hlt_mxcsr:
+    .4byte 0x5f80
+.Lvcpu_ext_regs_hlt_default_mxcsr:
+    .4byte 0x1f80
+.Lvcpu_ext_regs_hlt_fcw:
+    .2byte 0x027f
 END_FUNCTION
 
 // Test guest_set_trap using an IO-based trap.
