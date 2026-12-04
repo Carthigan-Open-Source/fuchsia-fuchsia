@@ -49,21 +49,25 @@ rustc_library("lib") {
 }
 
 resource("font") {
+  deps = terminal_font_deps
   sources = [ terminal_font_path ]
   outputs = [ "data/font.ttf" ]
 }
 
 resource("bold_font") {
+  deps = terminal_bold_font_deps
   sources = [ terminal_bold_font_path ]
   outputs = [ "data/bold-font.ttf" ]
 }
 
 resource("italic_font") {
+  deps = terminal_italic_font_deps
   sources = [ terminal_italic_font_path ]
   outputs = [ "data/italic-font.ttf" ]
 }
 
 resource("bold_italic_font") {
+  deps = terminal_bold_italic_font_deps
   sources = [ terminal_bold_italic_font_path ]
   outputs = [ "data/bold-italic-font.ttf" ]
 }

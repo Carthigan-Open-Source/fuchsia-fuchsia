@@ -3,27 +3,31 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
+import("//build/prebuilt/cipd_prebuilt.gni")
 
 # Kept above the sentinel because Bazel prebuilts use cipd_prebuilt_file(),
 # which bazel2gn does not translate.
 resource("font") {
-  sources = [ "//prebuilt/third_party/fonts/robotomono/RobotoMono-Regular.ttf" ]
+  deps = [ "//build/prebuilt/third_party/fonts:robotomono_regular" ]
+  sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/robotomono/RobotoMono-Regular.ttf" ]
   outputs = [ "data/font.ttf" ]
 }
 
 resource("bold_font") {
-  sources = [ "//prebuilt/third_party/fonts/robotomono/RobotoMono-Bold.ttf" ]
+  deps = [ "//build/prebuilt/third_party/fonts:robotomono_bold" ]
+  sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/robotomono/RobotoMono-Bold.ttf" ]
   outputs = [ "data/bold-font.ttf" ]
 }
 
 resource("italic_font") {
-  sources = [ "//prebuilt/third_party/fonts/robotomono/RobotoMono-Italic.ttf" ]
+  deps = [ "//build/prebuilt/third_party/fonts:robotomono_italic" ]
+  sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/robotomono/RobotoMono-Italic.ttf" ]
   outputs = [ "data/italic-font.ttf" ]
 }
 
 resource("bold_italic_font") {
-  sources =
-      [ "//prebuilt/third_party/fonts/robotomono/RobotoMono-BoldItalic.ttf" ]
+  deps = [ "//build/prebuilt/third_party/fonts:robotomono_bold_italic" ]
+  sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/robotomono/RobotoMono-BoldItalic.ttf" ]
   outputs = [ "data/bold-italic-font.ttf" ]
 }
 

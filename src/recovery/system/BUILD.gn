@@ -5,6 +5,7 @@
 import("//build/board.gni")
 import("//build/components.gni")
 import("//build/dist/resource.gni")
+import("//build/prebuilt/cipd_prebuilt.gni")
 import("//build/testing/environments.gni")
 
 group("fdr") {
@@ -26,7 +27,8 @@ group("tests") {
 }
 
 resource("roboto_regular") {
-  sources = [ "//prebuilt/third_party/fonts/roboto/Roboto-Regular.ttf" ]
+  deps = [ "//build/prebuilt/third_party/fonts:roboto_regular" ]
+  sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/roboto/Roboto-Regular.ttf" ]
   outputs = [ "data/fonts/Roboto-Regular.ttf" ]
 }
 

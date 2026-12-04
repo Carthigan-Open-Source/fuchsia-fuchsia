@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
+import("//build/prebuilt/cipd_prebuilt.gni")
 import("//build/rust/rustc_binary.gni")
 import("//build/rust/rustc_library.gni")
 import("//build/rust/rustc_test.gni")
@@ -120,34 +121,38 @@ fuchsia_test_package("carnelian-fb-integration-test") {
 }
 
 resource("robotoslab") {
-  sources = [ "//prebuilt/third_party/fonts/robotoslab/RobotoSlab-Regular.ttf" ]
+  deps = [ "//build/prebuilt/third_party/fonts:robotoslab_regular" ]
+  sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/robotoslab/RobotoSlab-Regular.ttf" ]
   outputs = [ "data/fonts/{{source_file_part}}" ]
 }
 
 resource("quintessential") {
-  sources = [
-    "//prebuilt/third_party/fonts/quintessential/Quintessential-Regular.ttf",
-  ]
+  deps = [ "//build/prebuilt/third_party/fonts:quintessential_regular" ]
+  sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/quintessential/Quintessential-Regular.ttf" ]
   outputs = [ "data/fonts/{{source_file_part}}" ]
 }
 
 resource("droidserif") {
-  sources = [ "//prebuilt/third_party/fonts/droidserif/DroidSerif-Regular.ttf" ]
+  deps = [ "//build/prebuilt/third_party/fonts:droidserif_regular" ]
+  sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/droidserif/DroidSerif-Regular.ttf" ]
   outputs = [ "data/fonts/{{source_file_part}}" ]
 }
 
 resource("shortstack") {
-  sources = [ "//prebuilt/third_party/fonts/shortstack/ShortStack-Regular.ttf" ]
+  deps = [ "//build/prebuilt/third_party/fonts:shortstack_regular" ]
+  sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/shortstack/ShortStack-Regular.ttf" ]
   outputs = [ "data/fonts/{{source_file_part}}" ]
 }
 
 resource("roboto") {
-  sources = [ "//prebuilt/third_party/fonts/roboto/Roboto-Regular.ttf" ]
+  deps = [ "//build/prebuilt/third_party/fonts:roboto_regular" ]
+  sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/roboto/Roboto-Regular.ttf" ]
   outputs = [ "data/fonts/{{source_file_part}}" ]
 }
 
 resource("robotomono") {
-  sources = [ "//prebuilt/third_party/fonts/robotomono/RobotoMono-Regular.ttf" ]
+  deps = [ "//build/prebuilt/third_party/fonts:robotomono_regular" ]
+  sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/fonts/robotomono/RobotoMono-Regular.ttf" ]
   outputs = [ "data/fonts/{{source_file_part}}" ]
 }
 
