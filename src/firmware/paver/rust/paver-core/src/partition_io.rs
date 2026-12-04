@@ -125,45 +125,60 @@ impl PartitionIo {
         Ok(vmo)
     }
 
-    /// Writes `payload` to `partition` starting at byte `offset`, handling bytes past the written
-    /// range according to `trailing`.
+    /// Writes `payload_size` bytes from `payload` starting at `payload_offset` to `partition`
+    /// starting at byte `partition_offset`, handling bytes past the written range according to
+    /// `trailing`.
     pub async fn write_partition(
         &self,
         partition: &str,
-        offset: u64,
+        partition_offset: u64,
         payload: zx::Vmo,
+        payload_offset: u64,
+        payload_size: u64,
         trailing: fpaver::TrailingBehavior,
     ) -> Result<(), zx::Status> {
-        let size = match payload.get_content_size() {
-            Ok(size) => size,
-            Err(status) => {
-                log::warn!(
-                    partition,
-                    offset;
-                    "Partition write error: failed to get VMO content size: {status}"
-                );
-                return Err(status);
-            }
-        };
-        let result = self.write_partition_inner(partition, offset, &payload, size, trailing).await;
+        let result = self
+            .write_partition_inner(
+                partition,
+                partition_offset,
+                &payload,
+                payload_offset,
+                payload_size,
+                trailing,
+            )
+            .await;
         match &result {
-            Ok(()) => log::info!(partition, offset, size; "Partition written successfully"),
+            Ok(()) => log::info!(
+                partition,
+                partition_offset,
+                payload_offset,
+                payload_size;
+                "Partition written successfully"
+            ),
             Err(err) => {
                 self.evict_cached_partition_on_error(partition, status_from_error(err));
-                log::warn!(partition, offset, size; "Partition write error: {err:#}");
+                log::warn!(
+                    partition,
+                    partition_offset,
+                    payload_offset,
+                    payload_size;
+                    "Partition write error: {err:#}"
+                );
             }
         }
         result.map_err(|err| status_from_error(&err))
     }
 
-    /// Opens `partition` and writes `size` bytes from `payload` at `offset` according to
-    /// `trailing`, attaching descriptive [`anyhow::Context`] on failure.
+    /// Opens `partition` and writes `payload_size` bytes from `payload` at `payload_offset` to
+    /// `partition_offset` according to `trailing`, attaching descriptive [`anyhow::Context`] on
+    /// failure.
     async fn write_partition_inner(
         &self,
         partition: &str,
-        offset: u64,
+        partition_offset: u64,
         payload: &zx::Vmo,
-        size: u64,
+        payload_offset: u64,
+        payload_size: u64,
         trailing: fpaver::TrailingBehavior,
     ) -> Result<(), Error> {
         let discard_trailing = match trailing {
@@ -176,21 +191,21 @@ impl PartitionIo {
         let client =
             self.open_partition(partition).await.context("failed to open partition for write")?;
         client
-            .write_vmo(payload, 0, offset, size)
+            .write_vmo(payload, payload_offset, partition_offset, payload_size)
             .await
             .context("failed to write partition VMO")?;
-        if size > 0 || discard_trailing {
+        if payload_size > 0 || discard_trailing {
             self.dirty_partitions.borrow_mut().insert(partition.to_string());
         }
         if discard_trailing {
-            // `write_vmo` validates that `offset + size <= partition_size`.
-            if let Err(err) = client.trim_tail(offset + size).await
+            // `write_vmo` validates that `partition_offset + payload_size <= partition_size`.
+            if let Err(err) = client.trim_tail(partition_offset + payload_size).await
                 && self.evict_cached_partition_on_error(partition, err)
             {
                 log::warn!(
                     partition,
-                    offset,
-                    size,
+                    partition_offset,
+                    payload_size,
                     err:?;
                     "Partition tail trim failed; evicted cached client"
                 );
@@ -258,9 +273,16 @@ impl fpaver::PartitionIoLocalServerHandler for PartitionIo {
         responder: Responder<partition_io::WritePartition>,
     ) {
         let req = request.payload();
-        let res =
-            Self::write_partition(self, &req.partition, req.offset, req.payload, req.trailing)
-                .await;
+        let res = Self::write_partition(
+            self,
+            &req.partition,
+            req.partition_offset,
+            req.payload,
+            req.payload_offset,
+            req.payload_size,
+            req.trailing,
+        )
+        .await;
         responder.send_result(res).await;
     }
 
@@ -426,36 +448,61 @@ mod tests {
         }
     }
 
-    /// Creates a VMO containing `data` with its `ZX_PROP_VMO_CONTENT_SIZE` set to `data.len()`.
+    /// Creates a VMO containing `data`.
     fn make_vmo(data: &[u8]) -> zx::Vmo {
         let vmo = zx::Vmo::create(data.len().max(64) as u64).expect("create vmo");
         vmo.write(data, 0).expect("write vmo");
-        vmo.set_content_size(&(data.len() as u64)).expect("set content size");
         vmo
     }
 
-    /// Verifies `PartitionIo` size queries, unaligned reads/writes, `TrailingBehavior`, and bounds
-    /// checks.
-    #[fuchsia::test]
-    async fn test_read_and_write_partition() {
+    fn make_raw_partition_io() -> (PartitionIo, FakePartitionClient) {
         let board_partitions = FakeBoardPartitions::new();
         let raw = board_partitions.add_partition("raw_part", 0xaa);
-        let _large = board_partitions.add_partition_with_size("large_part", 200 * 1024, 0xcc);
+        let (block_dir_client, _block_dir_server) =
+            fidl_next::fuchsia::create_channel::<fio::Directory>();
+        (PartitionIo::new(Box::new(board_partitions), block_dir_client), raw)
+    }
+
+    #[fuchsia::test]
+    async fn test_get_partition_size() {
+        let board_partitions = FakeBoardPartitions::new();
+        let _raw = board_partitions.add_partition("raw_part", 0xaa);
         board_partitions.add_missing_partition("missing_part");
         let (block_dir_client, _block_dir_server) =
             fidl_next::fuchsia::create_channel::<fio::Directory>();
         let pio = PartitionIo::new(Box::new(board_partitions), block_dir_client);
 
-        let total_size = TEST_PARTITION_SIZE as u64;
-        assert_eq!(pio.get_partition_size("raw_part").await, Ok(total_size));
+        assert_eq!(pio.get_partition_size("raw_part").await, Ok(TEST_PARTITION_SIZE as u64));
         assert_eq!(pio.get_partition_size("missing_part").await, Err(zx::Status::NOT_FOUND));
         assert_eq!(pio.get_partition_size("unknown_part").await, Err(zx::Status::NOT_SUPPORTED));
+    }
 
-        // Write 600 bytes at unaligned offset 100 with TrailingBehavior::Retain.
+    #[fuchsia::test]
+    async fn test_write_and_read_partition_unaligned() {
+        let (pio, raw) = make_raw_partition_io();
+
+        // Write 600 bytes from unaligned payload_offset 137 (ignoring ZX_PROP_VMO_CONTENT_SIZE) at
+        // unaligned partition_offset 100 with TrailingBehavior::Retain.
         let payload: Vec<u8> = (0..600).map(|i| ((i * 7 + 3) % 251) as u8).collect();
-        pio.write_partition("raw_part", 100, make_vmo(&payload), fpaver::TrailingBehavior::Retain)
-            .await
-            .expect("write_partition at unaligned offset 100");
+        let mut padded_vmo_bytes = vec![0xeeu8; 137];
+        padded_vmo_bytes.extend_from_slice(&payload);
+        padded_vmo_bytes.extend_from_slice(&[0xddu8; 200]);
+        let sliced_vmo = zx::Vmo::create(padded_vmo_bytes.len() as u64).expect("create vmo");
+        // Set content size to 0 before writing (setting it after writing zeroes VMO bytes) to
+        // verify WritePartition uses `payload_size` rather than ZX_PROP_VMO_CONTENT_SIZE.
+        sliced_vmo.set_content_size(&0).expect("set mismatched content size");
+        sliced_vmo.write(&padded_vmo_bytes, 0).expect("write vmo");
+        assert_eq!(sliced_vmo.get_content_size(), Ok(0));
+        pio.write_partition(
+            "raw_part",
+            100,
+            sliced_vmo,
+            137,
+            payload.len() as u64,
+            fpaver::TrailingBehavior::Retain,
+        )
+        .await
+        .expect("write_partition at unaligned partition_offset 100 and payload_offset 137");
 
         let disk = raw.bytes();
         assert_eq!(&disk[..100], &[0xaau8; 100]);
@@ -475,30 +522,49 @@ mod tests {
             pio.read_partition("raw_part", 100, 0).await.err(),
             Some(zx::Status::INVALID_ARGS)
         );
+    }
+
+    #[fuchsia::test]
+    async fn test_write_partition_discard_and_empty() {
+        let (pio, raw) = make_raw_partition_io();
+        let payload: Vec<u8> = (0..600).map(|i| ((i * 7 + 3) % 251) as u8).collect();
 
         // Write 600 bytes at offset 0 with TrailingBehavior::Discard: preserves [600..1024) in the
         // trailing partial block and trims [1024..total_size) (filled with 0xab by
         // FakePartitionClient).
-        pio.write_partition("raw_part", 0, make_vmo(&payload), fpaver::TrailingBehavior::Discard)
-            .await
-            .expect("write_partition with discard 600 bytes");
+        pio.write_partition(
+            "raw_part",
+            0,
+            make_vmo(&payload),
+            0,
+            payload.len() as u64,
+            fpaver::TrailingBehavior::Discard,
+        )
+        .await
+        .expect("write_partition with discard 600 bytes");
         let disk_after_discard = raw.bytes();
         assert_eq!(&disk_after_discard[..600], &payload[..]);
-        assert_eq!(&disk_after_discard[600..700], &payload[500..600]);
-        assert_eq!(&disk_after_discard[700..1024], &[0xaau8; 324]);
+        assert_eq!(&disk_after_discard[600..1024], &[0xaau8; 424]);
         assert_eq!(&disk_after_discard[1024..], &[0xabu8; TEST_PARTITION_SIZE - 1024]);
 
         // Zero-length payload with Retain is a no-op; with Discard it trims from the next block
         // boundary.
-        pio.write_partition("raw_part", 0, make_vmo(&[]), fpaver::TrailingBehavior::Retain)
+        pio.write_partition("raw_part", 0, make_vmo(&[]), 0, 0, fpaver::TrailingBehavior::Retain)
             .await
             .expect("write_partition empty retain");
-        pio.write_partition("raw_part", 0, make_vmo(&[]), fpaver::TrailingBehavior::Discard)
+        assert_eq!(&raw.bytes()[..600], &payload[..]);
+        pio.write_partition("raw_part", 0, make_vmo(&[]), 0, 0, fpaver::TrailingBehavior::Discard)
             .await
             .expect("write_partition empty discard");
         assert_eq!(&raw.bytes()[..], &[0xabu8; TEST_PARTITION_SIZE]);
+    }
 
-        // Out-of-range and u64::MAX overflow checks for read_partition and write_partition.
+    #[fuchsia::test]
+    async fn test_read_and_write_partition_bounds() {
+        let (pio, _raw) = make_raw_partition_io();
+        let total_size = TEST_PARTITION_SIZE as u64;
+        let payload = vec![0x55u8; 600];
+
         assert_eq!(
             pio.read_partition("raw_part", total_size, 1).await.err(),
             Some(zx::Status::OUT_OF_RANGE)
@@ -512,6 +578,8 @@ mod tests {
                 "raw_part",
                 total_size - 100,
                 make_vmo(&payload),
+                0,
+                payload.len() as u64,
                 fpaver::TrailingBehavior::Retain,
             )
             .await,
@@ -522,18 +590,75 @@ mod tests {
                 "raw_part",
                 u64::MAX,
                 make_vmo(&payload),
+                0,
+                payload.len() as u64,
                 fpaver::TrailingBehavior::Retain,
             )
             .await,
             Err(zx::Status::OUT_OF_RANGE)
         );
+    }
 
-        // Large (140 KiB) write_partition and read_partition.
+    #[fuchsia::test]
+    async fn test_write_partition_vmo_bounds() {
+        let (pio, _raw) = make_raw_partition_io();
+        let payload = vec![0x55u8; 600];
+        let small_vmo = make_vmo(&payload);
+        let small_vmo_size = small_vmo.get_size().expect("vmo size");
+
+        assert_eq!(
+            pio.write_partition(
+                "raw_part",
+                0,
+                small_vmo,
+                small_vmo_size - 10,
+                20,
+                fpaver::TrailingBehavior::Retain,
+            )
+            .await,
+            Err(zx::Status::OUT_OF_RANGE)
+        );
+        assert_eq!(
+            pio.write_partition(
+                "raw_part",
+                0,
+                make_vmo(&payload),
+                u64::MAX,
+                1,
+                fpaver::TrailingBehavior::Retain,
+            )
+            .await,
+            Err(zx::Status::OUT_OF_RANGE)
+        );
+        assert_eq!(
+            pio.write_partition(
+                "raw_part",
+                0,
+                make_vmo(&payload),
+                small_vmo_size + 1,
+                0,
+                fpaver::TrailingBehavior::Retain,
+            )
+            .await,
+            Err(zx::Status::OUT_OF_RANGE)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_large_read_and_write_partition() {
+        let board_partitions = FakeBoardPartitions::new();
+        let _large = board_partitions.add_partition_with_size("large_part", 200 * 1024, 0xcc);
+        let (block_dir_client, _block_dir_server) =
+            fidl_next::fuchsia::create_channel::<fio::Directory>();
+        let pio = PartitionIo::new(Box::new(board_partitions), block_dir_client);
+
         let large_payload: Vec<u8> = (0..140_000).map(|i| ((i * 11 + 5) % 251) as u8).collect();
         pio.write_partition(
             "large_part",
             300,
             make_vmo(&large_payload),
+            0,
+            large_payload.len() as u64,
             fpaver::TrailingBehavior::Discard,
         )
         .await
@@ -578,14 +703,23 @@ mod tests {
         assert_eq!(board_opens.get(), 2);
 
         // Subsequent write_partition on "vbmeta_a" reuses the cached PartitionClient without
-        // calling BoardPartitions::open_partition again.
+        // calling BoardPartitions::open_partition again, and only requires BASIC | READ rights
+        // on the payload VMO.
         let payload: Vec<u8> = (0..600).map(|i| ((i * 5 + 9) % 251) as u8).collect();
+        let mut vmo_bytes = vec![0x11u8; 123];
+        vmo_bytes.extend_from_slice(&payload);
+        vmo_bytes.extend_from_slice(&[0x22u8; 77]);
+        let ro_vmo = make_vmo(&vmo_bytes)
+            .duplicate_handle(zx::Rights::BASIC | zx::Rights::READ)
+            .expect("duplicate with BASIC | READ");
         assert_eq!(
             pio_client
                 .write_partition(
                     "vbmeta_a",
                     200,
-                    make_vmo(&payload),
+                    ro_vmo,
+                    123,
+                    payload.len() as u64,
                     fpaver::TrailingBehavior::Retain,
                 )
                 .await
@@ -639,6 +773,8 @@ mod tests {
                 "zircon_a",
                 0,
                 make_vmo(&[1, 2, 3]),
+                0,
+                3,
                 fpaver::TrailingBehavior::UnknownOrdinal_(99),
             )
             .await,
@@ -665,6 +801,20 @@ mod tests {
                 "zircon_a",
                 TEST_PARTITION_SIZE as u64,
                 make_vmo(&[1, 2, 3]),
+                0,
+                3,
+                fpaver::TrailingBehavior::Retain,
+            )
+            .await,
+            Err(zx::Status::OUT_OF_RANGE)
+        );
+        assert_eq!(
+            pio.write_partition(
+                "zircon_a",
+                0,
+                make_vmo(&[1, 2, 3]),
+                u64::MAX,
+                1,
                 fpaver::TrailingBehavior::Retain,
             )
             .await,
@@ -694,6 +844,8 @@ mod tests {
                 "zircon_a",
                 0,
                 make_vmo(&[0x55; 512]),
+                0,
+                512,
                 fpaver::TrailingBehavior::Retain,
             )
             .await,
@@ -704,6 +856,8 @@ mod tests {
             "zircon_a",
             0,
             make_vmo(&[0x55; 512]),
+            0,
+            512,
             fpaver::TrailingBehavior::Retain,
         )
         .await
@@ -717,6 +871,8 @@ mod tests {
             "zircon_a",
             0,
             make_vmo(&[0x66; 512]),
+            0,
+            512,
             fpaver::TrailingBehavior::Discard,
         )
         .await
@@ -729,6 +885,8 @@ mod tests {
             "zircon_a",
             0,
             make_vmo(&[0x66; 512]),
+            0,
+            512,
             fpaver::TrailingBehavior::Discard,
         )
         .await
@@ -772,6 +930,8 @@ mod tests {
             "zircon_a",
             0,
             make_vmo(&[0x11; 512]),
+            0,
+            512,
             fpaver::TrailingBehavior::Discard,
         )
         .await
@@ -790,6 +950,8 @@ mod tests {
             "zircon_a",
             0,
             make_vmo(&[0x22; 512]),
+            0,
+            512,
             fpaver::TrailingBehavior::Retain,
         )
         .await
@@ -798,6 +960,8 @@ mod tests {
             "zircon_b",
             0,
             make_vmo(&[0x33; 512]),
+            0,
+            512,
             fpaver::TrailingBehavior::Retain,
         )
         .await
@@ -833,6 +997,8 @@ mod tests {
             "zircon_a",
             0,
             make_vmo(&[0x44; 512]),
+            0,
+            512,
             fpaver::TrailingBehavior::Retain,
         )
         .await
@@ -871,6 +1037,8 @@ mod tests {
                     "vbmeta_a",
                     0,
                     make_vmo(&[0x42; 512]),
+                    0,
+                    512,
                     fpaver::TrailingBehavior::Retain,
                 )
                 .await

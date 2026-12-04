@@ -39,6 +39,7 @@ class Paver : public fidl::WireServer<fuchsia_paver::Paver> {
   void OpenPartitionIo(OpenPartitionIoRequestView request,
                        OpenPartitionIoCompleter::Sync& completer) override {
     request->partition_io.Close(ZX_ERR_NOT_SUPPORTED);
+    completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
   }
 
   void FindPartitionTableManager(FindPartitionTableManagerRequestView request,

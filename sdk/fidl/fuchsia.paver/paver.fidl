@@ -116,11 +116,16 @@ closed protocol Paver {
     /// `<entry>/` is a subdirectory containing a `fuchsia.storage.block.Block` protocol node at
     /// `<entry>/fuchsia.storage.block.Block`.
     ///
-    /// `partition_io` will be closed on error, with an epitaph provided on failure reason.
+    /// A successful reply only indicates that the paver accepted the session; `block_dir` and
+    /// individual partitions are validated lazily when `PartitionIo` methods are invoked.
+    ///
+    /// On error, returns the failure status (`ZX_ERR_NOT_SUPPORTED` if `PartitionIo` is not
+    /// supported by this paver implementation, or another status if setting up partition I/O
+    /// fails) and closes `partition_io` with the same epitaph.
     strict OpenPartitionIo(resource struct {
         block_dir client_end:fuchsia.io.Directory;
         partition_io server_end:PartitionIo;
-    });
+    }) -> () error zx.Status;
 
     /// Like `FindDataSink`, but the returned block device will be dynamic, supporting partition
     /// table manipulation.
@@ -145,11 +150,11 @@ closed protocol Paver {
 };
 
 /// Controls how `PartitionIo.WritePartition` handles partition contents beyond the end of the
-/// written payload (`offset + size`).
+/// written payload (`partition_offset + payload_size`).
 type TrailingBehavior = flexible enum {
-    /// Preserve existing partition contents beyond the written range. If `offset + size` is not
-    /// aligned to the partition's block size, the trailing partial block is updated via
-    /// read-modify-write.
+    /// Preserve existing partition contents beyond the written range. If
+    /// `partition_offset + payload_size` is not aligned to the partition's block size, the
+    /// trailing partial block is updated via read-modify-write.
     RETAIN = 1;
 
     /// Discard existing partition contents beyond the written range. Any trailing partial block
@@ -190,24 +195,27 @@ closed protocol PartitionIo {
         payload zx.Handle:<VMO, zx.RIGHTS_BASIC | zx.RIGHTS_IO | zx.RIGHTS_PROPERTY | zx.Rights.MAP>;
     }) error zx.Status;
 
-    /// Writes `payload` to a raw partition by name starting at `offset`.
+    /// Writes `payload_size` bytes from `payload` starting at `payload_offset` to a raw partition
+    /// by name starting at `partition_offset`.
     ///
-    /// The number of bytes to write is read from the `ZX_PROP_VMO_CONTENT_SIZE` property of
-    /// `payload`. Both `offset` and the write size may be arbitrary byte values and do not need to
-    /// be aligned to the partition's block size.
+    /// `partition_offset`, `payload_offset`, and `payload_size` may be arbitrary byte values and
+    /// do not need to be aligned to the partition's block size.
     ///
-    /// Any leading partial block (when `offset` is not block-aligned) is always updated via
-    /// read-modify-write to preserve existing bytes prior to `offset`. Behavior for partition
-    /// contents after `offset + size` is controlled by `trailing`.
+    /// Any leading partial block (when `partition_offset` is not block-aligned) is always updated
+    /// via read-modify-write to preserve existing bytes prior to `partition_offset`. Behavior for
+    /// partition contents after `partition_offset + payload_size` is controlled by `trailing`.
     ///
     /// On some platforms, written data may be buffered in memory and is not guaranteed to be
     /// persisted to storage until `Flush` is called.
     ///
-    /// Returns `ZX_ERR_OUT_OF_RANGE` if `offset + size` exceeds the partition size.
+    /// Returns `ZX_ERR_OUT_OF_RANGE` if `payload_offset + payload_size` exceeds the size of
+    /// `payload` or `partition_offset + payload_size` exceeds the partition size.
     strict WritePartition(resource struct {
         partition string:MAX_PARTITION_NAME_LENGTH;
-        offset uint64;
-        payload zx.Handle:<VMO, zx.RIGHTS_BASIC | zx.Rights.READ | zx.Rights.GET_PROPERTY>;
+        partition_offset uint64;
+        payload zx.Handle:<VMO, zx.RIGHTS_BASIC | zx.Rights.READ>;
+        payload_offset uint64;
+        payload_size uint64;
         trailing TrailingBehavior;
     }) -> () error zx.Status;
 

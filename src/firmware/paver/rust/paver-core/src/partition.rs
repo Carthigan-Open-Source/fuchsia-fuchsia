@@ -60,8 +60,8 @@ pub trait PartitionClient {
     /// `vmo_offset`.
     ///
     /// Implementations must return `Err(zx::Status::OUT_OF_RANGE)` if `dev_offset + size` exceeds
-    /// [`Self::partition_size`] or (when `size > 0`) `vmo_offset + size` exceeds `vmo.get_size()`
-    /// (see [`validate_vmo_range`]).
+    /// [`Self::partition_size`] or `vmo_offset + size` exceeds `vmo.get_size()` (see
+    /// [`validate_vmo_range`]).
     async fn read_vmo(
         &self,
         vmo: &zx::Vmo,
@@ -74,8 +74,8 @@ pub trait PartitionClient {
     /// preserving existing bytes in any leading or trailing partial blocks via read-modify-write.
     ///
     /// Implementations must return `Err(zx::Status::OUT_OF_RANGE)` if `dev_offset + size` exceeds
-    /// [`Self::partition_size`] or (when `size > 0`) `vmo_offset + size` exceeds `vmo.get_size()`
-    /// (see [`validate_vmo_range`]).
+    /// [`Self::partition_size`] or `vmo_offset + size` exceeds `vmo.get_size()` (see
+    /// [`validate_vmo_range`]).
     async fn write_vmo(
         &self,
         vmo: &zx::Vmo,
@@ -821,9 +821,8 @@ pub(crate) fn validate_range<P: PartitionClient + ?Sized>(
 /// `[vmo_offset, vmo_offset + size)`.
 ///
 /// Returns `Err(zx::Status::OUT_OF_RANGE)` if `dev_offset + size` overflows or exceeds
-/// `client.partition_size()`, or (when `size > 0`) `vmo_offset + size` overflows or exceeds
-/// `vmo.get_size()`, or propagates any error returned by `client.partition_size()` or
-/// `vmo.get_size()`.
+/// `client.partition_size()`, or `vmo_offset + size` overflows or exceeds `vmo.get_size()`, or
+/// propagates any error returned by `client.partition_size()` or `vmo.get_size()`.
 pub fn validate_vmo_range<P: PartitionClient + ?Sized>(
     client: &P,
     vmo: &zx::Vmo,
@@ -832,11 +831,9 @@ pub fn validate_vmo_range<P: PartitionClient + ?Sized>(
     size: u64,
 ) -> Result<(), zx::Status> {
     validate_range(client, dev_offset, size)?;
-    if size > 0 {
-        let vmo_end = vmo_offset.checked_add(size).ok_or(zx::Status::OUT_OF_RANGE)?;
-        if vmo_end > vmo.get_size()? {
-            return Err(zx::Status::OUT_OF_RANGE);
-        }
+    let vmo_end = vmo_offset.checked_add(size).ok_or(zx::Status::OUT_OF_RANGE)?;
+    if vmo_end > vmo.get_size()? {
+        return Err(zx::Status::OUT_OF_RANGE);
     }
     Ok(())
 }
@@ -1036,6 +1033,8 @@ pub(crate) mod tests {
         assert_eq!(client.read_vmo(&read_vmo, 0, u64::MAX, 1).await, Err(zx::Status::OUT_OF_RANGE));
         assert_eq!(client.write_vmo(&vmo, u64::MAX, 0, 1).await, Err(zx::Status::OUT_OF_RANGE));
         assert_eq!(client.read_vmo(&read_vmo, u64::MAX, 0, 1).await, Err(zx::Status::OUT_OF_RANGE));
+        assert_eq!(client.write_vmo(&vmo, 4097, 0, 0).await, Err(zx::Status::OUT_OF_RANGE));
+        assert_eq!(client.read_vmo(&read_vmo, 4097, 0, 0).await, Err(zx::Status::OUT_OF_RANGE));
     }
 
     /// Future that yields once before completing, allowing concurrent futures on a single-threaded

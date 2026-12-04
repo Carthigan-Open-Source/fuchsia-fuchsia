@@ -2,13 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::ResponderExt as _;
 use crate::boot_manager::serve_boot_manager;
 use crate::data_sink::{DataSink, serve_data_sink, serve_dynamic_data_sink};
 use crate::partition::BoardPartitions;
 use crate::partition_io::{PartitionIo, serve_partition_io};
 use anyhow::{Context as _, Error};
 use fidl::epitaph::ChannelEpitaphExt as _;
-use fidl_next::Request;
+use fidl_next::{Request, Responder};
 use fidl_next_fuchsia_io as fio;
 use fidl_next_fuchsia_paver as fpaver;
 use fidl_next_fuchsia_paver::paver::{
@@ -115,9 +116,13 @@ impl<P: Paver> fpaver::PaverLocalServerHandler for PaverHandler<P> {
         }
     }
 
-    async fn open_partition_io(&mut self, request: Request<OpenPartitionIo>) {
+    async fn open_partition_io(
+        &mut self,
+        request: Request<OpenPartitionIo>,
+        responder: Responder<OpenPartitionIo>,
+    ) {
         let req = request.payload();
-        match self.paver.open_partition_io(req.block_dir).await {
+        let res = match self.paver.open_partition_io(req.block_dir).await {
             Ok(partition_io) => {
                 let server_end = req.partition_io;
                 self.scope.spawn_local(async move {
@@ -125,12 +130,15 @@ impl<P: Paver> fpaver::PaverLocalServerHandler for PaverHandler<P> {
                         log::error!(err:?; "Error serving PartitionIo");
                     }
                 });
+                Ok(())
             }
             Err(status) => {
                 log::warn!(status:?; "OpenPartitionIo failed");
                 let _ = req.partition_io.into_untyped().close_with_epitaph(status);
+                Err(status)
             }
-        }
+        };
+        responder.send_result(res).await;
     }
 
     async fn find_partition_table_manager(&mut self, request: Request<FindPartitionTableManager>) {
@@ -231,7 +239,6 @@ pub async fn serve_lifecycle<P: Paver>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ResponderExt as _;
     use crate::partition::PartitionClient;
     use crate::sysconfig::serve_sysconfig;
     use async_trait::async_trait;
@@ -452,20 +459,24 @@ mod tests {
             .expect("find_partition_table_manager");
         assert_eq!(dyn_sink_client.flush().await.expect("dyn flush fidl").status, Ok(()));
 
-        // OpenPartitionIo spawns a PartitionIo task.
+        // OpenPartitionIo spawns a PartitionIo task and replies Ok(()).
         let (block_dir_client, _block_dir_server) =
             fidl_next::fuchsia::create_channel::<fio::Directory>();
         let (partition_io_client, partition_io_server) =
             fidl_next::fuchsia::create_channel::<fpaver::PartitionIo>();
         let partition_io_client = partition_io_client.spawn();
-        paver_client
-            .open_partition_io(block_dir_client, partition_io_server)
-            .await
-            .expect("open_partition_io");
+        assert_eq!(
+            paver_client
+                .open_partition_io(block_dir_client, partition_io_server)
+                .await
+                .expect("open_partition_io"),
+            Ok(())
+        );
         assert_eq!(partition_io_client.flush().await.expect("partition_io flush"), Ok(()));
 
-        // When `create_board_partitions` fails, FindDataSink, FindPartitionTableManager, and
-        // OpenPartitionIo close their server channels with that status epitaph.
+        // When `create_board_partitions` fails, FindDataSink and FindPartitionTableManager close
+        // their server channels with that status epitaph, and OpenPartitionIo both replies with
+        // that status error and closes `partition_io` with the same epitaph.
         paver.fail_board_partitions.set(Some(zx::Status::INTERNAL));
 
         let (err_ds_client, err_ds_server) =
@@ -498,7 +509,10 @@ mod tests {
         let (err_pio_client, err_pio_server) =
             fidl_next::fuchsia::create_channel::<fpaver::PartitionIo>();
         let err_pio_client = err_pio_client.spawn();
-        paver_client.open_partition_io(err_block_dir, err_pio_server).await.expect("open_pio");
+        assert_eq!(
+            paver_client.open_partition_io(err_block_dir, err_pio_server).await.expect("open_pio"),
+            Err(zx::Status::INTERNAL)
+        );
         assert!(matches!(
             err_pio_client.flush().await,
             Err(fidl_next::Error::Protocol(fidl_next::ProtocolError::PeerClosedWithEpitaph(
