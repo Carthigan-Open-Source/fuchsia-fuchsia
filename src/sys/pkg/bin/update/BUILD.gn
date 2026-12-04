@@ -11,13 +11,13 @@ renamed_binary("update-binary") {
   dest = "bin/update"
 }
 
-bazel_test_suite("update-lib-tests") {
+bazel_test_suite("bazel_tests") {
   tests = [ "//src/sys/pkg/bin/update/..." ]
 }
 
 group("hermetic_tests") {
   testonly = true
-  deps = [ ":update-lib-tests" ]
+  deps = [ ":bazel_tests" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

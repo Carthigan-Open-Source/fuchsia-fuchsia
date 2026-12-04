@@ -5,13 +5,13 @@
 import("//build/bazel/bazel_test_suite.gni")
 import("//zircon/vdso/vdso.gni")
 
-bazel_test_suite("next-vdso-test-pkg") {
+bazel_test_suite("bazel_tests") {
   tests = [ "//src/zircon/tests/next-vdso/..." ]
 }
 
 group("tests") {
   testonly = true
   if (!exclude_testonly_syscalls) {
-    deps = [ ":next-vdso-test-pkg" ]
+    deps = [ ":bazel_tests" ]
   }
 }

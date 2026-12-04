@@ -13,7 +13,7 @@ generate_epoch("epoch.json") {
 }
 
 if (is_fuchsia) {
-  bazel_test_suite("system-updater-tests") {
+  bazel_test_suite("bazel_tests") {
     tests = [ "//src/sys/pkg/bin/system-updater/..." ]
     exclude_tests = [
       # Host tests, run from :host_tests instead.
@@ -23,7 +23,7 @@ if (is_fuchsia) {
 
   group("hermetic_tests") {
     testonly = true
-    deps = [ ":system-updater-tests" ]
+    deps = [ ":bazel_tests" ]
   }
 }
 

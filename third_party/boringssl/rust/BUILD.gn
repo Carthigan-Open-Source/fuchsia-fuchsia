@@ -94,13 +94,13 @@ config("osslconf") {
   }
 }
 
-bazel_test_suite("bssl-crypto-tests") {
+bazel_test_suite("bazel_tests") {
   tests = [ "//third_party/boringssl/rust/..." ]
 }
 
 group("tests") {
   testonly = true
-  public_deps = [ ":bssl-crypto-tests" ]
+  public_deps = [ ":bazel_tests" ]
 }
 
 # Gives `:rust-wrapper` the boringssl headers without picking a link flavor.

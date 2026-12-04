@@ -4,13 +4,13 @@
 
 import("//build/bazel/bazel_test_suite.gni")
 
-bazel_test_suite("epoch-generator-tests") {
+bazel_test_suite("bazel_tests") {
   tests = [ "//src/sys/pkg/bin/system-updater/epoch/..." ]
 }
 
 group("host_tests") {
   testonly = true
-  deps = [ ":epoch-generator-tests" ]
+  deps = [ ":bazel_tests" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

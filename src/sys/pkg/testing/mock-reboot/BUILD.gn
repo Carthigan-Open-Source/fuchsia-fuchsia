@@ -6,10 +6,10 @@ import("//build/bazel/bazel_test_suite.gni")
 
 group("hermetic_tests") {
   testonly = true
-  deps = [ ":mock-reboot-tests" ]
+  deps = [ ":bazel_tests" ]
 }
 
-bazel_test_suite("mock-reboot-tests") {
+bazel_test_suite("bazel_tests") {
   tests = [ "//src/sys/pkg/testing/mock-reboot/..." ]
 }
 

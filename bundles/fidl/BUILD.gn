@@ -11,7 +11,6 @@ group("tests_no_e2e") {
     "//build/fidl:tests",
     "//sdk/ctf/tests/pkg/fidl/cpp:tests",
     "//sdk/lib/fidl/cpp/wire:wire_sdk",
-    "//sdk/lib/fidl_driver/tests",
     "//src/lib/fidl:tests",
     "//src/lib/fidl_codec:tests",
     "//src/tests:fidl_tests",

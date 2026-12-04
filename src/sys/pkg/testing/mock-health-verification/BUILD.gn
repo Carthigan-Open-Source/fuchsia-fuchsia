@@ -4,13 +4,13 @@
 
 import("//build/bazel/bazel_test_suite.gni")
 
-bazel_test_suite("mock-health-verification-tests") {
+bazel_test_suite("bazel_tests") {
   tests = [ "//src/sys/pkg/testing/mock-health-verification/..." ]
 }
 
 group("hermetic_tests") {
   testonly = true
-  deps = [ ":mock-health-verification-tests" ]
+  deps = [ ":bazel_tests" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

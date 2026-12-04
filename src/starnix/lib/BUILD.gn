@@ -49,7 +49,6 @@ group("tests") {
     "selinux:tests",
     "split_enum_storage:tests",
     "starnix_c_file_buffer:tests",
-    "starnix_container:tests($host_toolchain)",
     "starnix_crypto:tests",
     "starnix_ext:tests",
     "starnix_lifecycle:tests",

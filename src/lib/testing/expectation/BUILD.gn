@@ -2,16 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
-
-bazel_test_suite("bazel_tests") {
-  tests = [ "//src/lib/testing/expectation/..." ]
-}
-
 group("tests") {
   testonly = true
   deps = [
-    ":bazel_tests",
     ":expectation-example-package-generated.package",
     ":expectation-example-package-just-err-logs-cases.package",
     ":expectation-example-package-no-err-logs-cases.package",

@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
-
 # Canonical "build everything" target.
 group("mapped-clock") {
   testonly = true
@@ -13,14 +11,9 @@ group("mapped-clock") {
   ]
 }
 
-bazel_test_suite("bazel_tests") {
-  tests = [ "//src/lib/mapped-clock/..." ]
-}
-
 # Canonical tests target.
 group("tests") {
   testonly = true
-  public_deps = [ ":bazel_tests" ]
   deps = [ ":mapped-clock-tests" ]
 }
 

@@ -17,11 +17,11 @@ group("dmlc") {
   deps = [ ":bin($host_toolchain)" ]
 }
 
-bazel_test_suite("dmlc-tests") {
+bazel_test_suite("bazel_tests") {
   tests = [ "//src/devices/tools/dmlc/..." ]
 }
 
 group("tests") {
   testonly = true
-  deps = [ ":dmlc-tests" ]
+  deps = [ ":bazel_tests" ]
 }

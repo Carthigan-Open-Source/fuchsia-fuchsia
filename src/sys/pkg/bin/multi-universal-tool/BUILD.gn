@@ -4,13 +4,13 @@
 
 import("//build/bazel/bazel_test_suite.gni")
 
-bazel_test_suite("multi-universal-tool-tests") {
+bazel_test_suite("bazel_tests") {
   tests = [ "//src/sys/pkg/bin/multi-universal-tool/..." ]
 }
 
 group("hermetic_tests") {
   testonly = true
-  deps = [ ":multi-universal-tool-tests" ]
+  deps = [ ":bazel_tests" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

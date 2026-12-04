@@ -4,13 +4,13 @@
 
 import("//build/bazel/bazel_test_suite.gni")
 
-bazel_test_suite("context-authenticator-tests") {
+bazel_test_suite("bazel_tests") {
   tests = [ "//src/sys/pkg/lib/context-authenticator/..." ]
 }
 
 group("tests") {
   testonly = true
-  public_deps = [ ":context-authenticator-tests" ]
+  public_deps = [ ":bazel_tests" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

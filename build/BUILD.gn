@@ -20,7 +20,7 @@ group("tests") {
   testonly = true
 
   deps = [
-    ":bazel_host_tests",
+    ":bazel_tests",
     ":regenerator_tests($host_toolchain)",
     ":target_metadata_test($host_toolchain)",
     ":type_checked_scripts($host_toolchain)",
@@ -47,7 +47,7 @@ group("tests") {
   ]
 }
 
-bazel_test_suite("bazel_host_tests") {
+bazel_test_suite("bazel_tests") {
   # TODO(https://fxbug.dev/500485175): Run all the //build/bazel/rules
   # tests with one command, and exclude them here.
   tests = [ "//build/..." ]

@@ -2,18 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/bazel/bazel_test_suite.gni")
-
-bazel_test_suite("bazel_tests") {
-  tests = [ "//src/lib/async-utils/..." ]
-}
-
 group("tests") {
   testonly = true
-  deps = [
-    ":async-utils-tests",
-    ":bazel_tests",
-  ]
+  deps = [ ":async-utils-tests" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

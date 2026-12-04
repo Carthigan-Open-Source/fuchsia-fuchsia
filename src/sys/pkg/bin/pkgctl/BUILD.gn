@@ -12,13 +12,13 @@ renamed_binary("pkgctl-binary") {
   dest = "bin/pkgctl"
 }
 
-bazel_test_suite("pkgctl-tests") {
+bazel_test_suite("bazel_tests") {
   tests = [ "//src/sys/pkg/bin/pkgctl/..." ]
 }
 
 group("hermetic_tests") {
   testonly = true
-  deps = [ ":pkgctl-tests" ]
+  deps = [ ":bazel_tests" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

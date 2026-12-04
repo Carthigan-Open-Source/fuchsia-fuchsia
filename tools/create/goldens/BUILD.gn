@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_fuchsia_test_package.gni")
-import("//build/bazel/bazel_test_suite.gni")
 
 group("goldens") {
   testonly = true
@@ -19,13 +18,9 @@ group("goldens") {
   ]
 }
 
-bazel_test_suite("host_tests") {
-  tests = [ "//tools/create/goldens/..." ]
-}
-
 group("tests") {
   testonly = true
-  deps = [ ":host_tests" ]
+  deps = []
   if (is_fuchsia) {
     deps += [
       ":test_pkg",

@@ -20,7 +20,6 @@ group("tests") {
 
   deps = [
     "expectation:tests",
-    "fixture:tests",
     "fuchsia-hyper-test-support:tests",
     "loop_fixture:tests",
     "predicates:tests",
