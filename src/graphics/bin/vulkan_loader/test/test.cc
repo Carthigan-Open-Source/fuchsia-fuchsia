@@ -175,6 +175,31 @@ TEST_P(VulkanLoader, DeviceFs) {
   ASSERT_TRUE(response->is_ok()) << zx_status_get_string(response->error_value());
   ASSERT_TRUE((*response)->is_simple_result());
   EXPECT_EQ((*response)->simple_result(), 5u);
+
+  // Prebuilt Mali Vulkan ICDs open "svc/magma//<instance>/device" with a double slash.
+  {
+    auto device_double_slash = fidl::CreateEndpoints<fuchsia_gpu_magma::Device>();
+    ASSERT_TRUE(device_double_slash.is_ok()) << device_double_slash.status_string();
+    status = fdio_service_connect_at(dev_fs.client.channel().get(),
+                                     "svc/magma//some-instance-name/device",
+                                     device_double_slash->server.TakeChannel().release());
+    ASSERT_EQ(status, ZX_OK) << zx_status_get_string(status);
+
+    auto ds_response = fidl::WireCall(device_double_slash->client)
+                           ->Query(fuchsia_gpu_magma::wire::QueryId::kVendorId);
+    ASSERT_TRUE(ds_response.ok()) << ds_response;
+    ASSERT_TRUE(ds_response->is_ok()) << zx_status_get_string(ds_response->error_value());
+    ASSERT_TRUE((*ds_response)->is_simple_result());
+    EXPECT_EQ((*ds_response)->simple_result(), 5u);
+  }
+
+  fbl::unique_fd dev_fs_fd;
+  status = fdio_fd_create(dev_fs.client.TakeChannel().release(), dev_fs_fd.reset_and_get_address());
+  ASSERT_EQ(status, ZX_OK) << zx_status_get_string(status);
+
+  fbl::unique_fd non_vulkan_fd(openat(dev_fs_fd.get(), "svc/magma/non-vulkan-instance", O_RDONLY));
+  EXPECT_FALSE(non_vulkan_fd.is_valid());
+  EXPECT_EQ(errno, ENOENT);
 }
 
 // Test that `GetSupportedFeatures` returns the correct values.

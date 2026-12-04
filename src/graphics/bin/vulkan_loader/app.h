@@ -128,8 +128,10 @@ class LoaderApp {
   fs::SynchronousVfs debug_fs_;
   fbl::RefPtr<fs::PseudoDir> debug_root_node_;
   fbl::RefPtr<fs::PseudoDir> device_root_node_;
+  fbl::RefPtr<fs::PseudoDir> magma_dir_;
   // Like device_root_node_, but contains trusted services
   fbl::RefPtr<fs::PseudoDir> trusted_device_root_node_;
+  fbl::RefPtr<fs::PseudoDir> trusted_magma_dir_;
   fbl::RefPtr<fs::PseudoDir> manifest_fs_root_node_;
 
   std::vector<std::unique_ptr<fsl::DeviceWatcher>> device_watchers_;

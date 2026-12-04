@@ -20,7 +20,8 @@
 
 class FakeMagmaDevice : public fidl::testing::TestBase<fuchsia_gpu_magma::CombinedDevice> {
  public:
-  explicit FakeMagmaDevice(async_dispatcher_t* dispatcher) : dispatcher_(dispatcher) {}
+  explicit FakeMagmaDevice(async_dispatcher_t* dispatcher, bool supports_vulkan = true)
+      : dispatcher_(dispatcher), supports_vulkan_(supports_vulkan) {}
 
   void CloseAll() { bindings_.CloseAll(ZX_OK); }
 
@@ -36,7 +37,8 @@ class FakeMagmaDevice : public fidl::testing::TestBase<fuchsia_gpu_magma::Combin
     fuchsia_gpu_magma::IcdInfo info;
     info.component_url() =
         "fuchsia-pkg://fuchsia.com/vulkan_loader_tests#meta/test_vulkan_driver.cm";
-    info.flags() = fuchsia_gpu_magma::IcdFlags::kSupportsVulkan;
+    info.flags() = supports_vulkan_ ? fuchsia_gpu_magma::IcdFlags::kSupportsVulkan
+                                    : fuchsia_gpu_magma::IcdFlags::kSupportsOpencl;
     completer.Reply(std::vector{std::move(info)});
   }
 
@@ -49,6 +51,7 @@ class FakeMagmaDevice : public fidl::testing::TestBase<fuchsia_gpu_magma::Combin
   }
 
   async_dispatcher_t* dispatcher_;
+  bool supports_vulkan_;
   fidl::ServerBindingGroup<fuchsia_gpu_magma::CombinedDevice> bindings_;
 };
 class LifecycleHandler : public fidl::testing::TestBase<fuchsia_process_lifecycle::Lifecycle> {
@@ -87,12 +90,25 @@ int main(int argc, const char* const* argv) {
   fs::SynchronousVfs vfs(loop.dispatcher());
   auto root = fbl::MakeRefCounted<fs::PseudoDir>();
 
-  FakeMagmaDevice magma_device(loop.dispatcher());
+  FakeMagmaDevice magma_device(loop.dispatcher(), /*supports_vulkan=*/true);
+  FakeMagmaDevice non_vulkan_magma_device(loop.dispatcher(), /*supports_vulkan=*/false);
   {
     // Add a svc directory that the loader can watch for devices to be added.
     auto svc_dir = fbl::MakeRefCounted<fs::PseudoDir>();
     zx_status_t status = root->AddEntry("svc", svc_dir);
     ZX_ASSERT_MSG(status == ZX_OK, "Failed to add /svc: %s", zx_status_get_string(status));
+
+    auto add_instance = [](const fbl::RefPtr<fs::PseudoDir>& service_dir, const char* instance_name,
+                           FakeMagmaDevice& device) {
+      auto instance_dir = fbl::MakeRefCounted<fs::PseudoDir>();
+      zx_status_t status = service_dir->AddEntry(instance_name, instance_dir);
+      ZX_ASSERT_MSG(status == ZX_OK, "Failed to add instance %s: %s", instance_name,
+                    zx_status_get_string(status));
+      status = instance_dir->AddEntry("device",
+                                      fbl::MakeRefCounted<fs::Service>(device.ProtocolConnector()));
+      ZX_ASSERT_MSG(status == ZX_OK, "Failed to add device for %s: %s", instance_name,
+                    zx_status_get_string(status));
+    };
 
     auto magma_service_dir = fbl::MakeRefCounted<fs::PseudoDir>();
     svc_dir->AddEntry("fuchsia.gpu.magma.Service", magma_service_dir);
@@ -101,23 +117,14 @@ int main(int argc, const char* const* argv) {
     svc_dir->AddEntry("fuchsia.gpu.magma.DependencyInjectionService",
                       magma_dependency_injection_dir);
 
-    auto service_instance_dir = fbl::MakeRefCounted<fs::PseudoDir>();
-    magma_service_dir->AddEntry("some-instance-name", service_instance_dir);
-
-    status = service_instance_dir->AddEntry(
-        "device", fbl::MakeRefCounted<fs::Service>(magma_device.ProtocolConnector()));
-    ZX_ASSERT_MSG(status == ZX_OK, "Failed to add service: %s", zx_status_get_string(status));
+    add_instance(magma_service_dir, "some-instance-name", magma_device);
+    add_instance(magma_service_dir, "non-vulkan-instance", non_vulkan_magma_device);
 
     auto trusted_magma_service_dir = fbl::MakeRefCounted<fs::PseudoDir>();
     svc_dir->AddEntry("fuchsia.gpu.magma.TrustedService", trusted_magma_service_dir);
 
-    auto trusted_service_instance_dir = fbl::MakeRefCounted<fs::PseudoDir>();
-    trusted_magma_service_dir->AddEntry("some-instance-name", trusted_service_instance_dir);
-
-    status = trusted_service_instance_dir->AddEntry(
-        "device", fbl::MakeRefCounted<fs::Service>(magma_device.ProtocolConnector()));
-    ZX_ASSERT_MSG(status == ZX_OK, "Failed to add trusted service: %s",
-                  zx_status_get_string(status));
+    add_instance(trusted_magma_service_dir, "some-instance-name", magma_device);
+    add_instance(trusted_magma_service_dir, "non-vulkan-instance", non_vulkan_magma_device);
   }
 
   auto dev_gpu_dir = fbl::MakeRefCounted<fs::PseudoDir>();

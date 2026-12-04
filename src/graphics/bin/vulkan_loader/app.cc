@@ -47,7 +47,9 @@ LoaderApp::LoaderApp(component::OutgoingDirectory* outgoing_dir, async_dispatche
 
   debug_root_node_ = fbl::MakeRefCounted<fs::PseudoDir>();
   device_root_node_ = fbl::MakeRefCounted<fs::PseudoDir>();
+  magma_dir_ = fbl::MakeRefCounted<fs::PseudoDir>();
   trusted_device_root_node_ = fbl::MakeRefCounted<fs::PseudoDir>();
+  trusted_magma_dir_ = fbl::MakeRefCounted<fs::PseudoDir>();
   manifest_fs_root_node_ = fbl::MakeRefCounted<fs::PseudoDir>();
 
   allow_magma_icds_ = structured_config.allow_magma_icds();
@@ -63,22 +65,18 @@ zx_status_t LoaderApp::InitDeviceFs() {
   auto service_node = fbl::MakeRefCounted<fs::PseudoDir>();
   ZX_ASSERT(device_root_node_->AddEntry("svc", service_node) == ZX_OK);
 
-  {
-    auto endpoints = fidl::Endpoints<fuchsia_io::Directory>::Create();
-
-    std::string input_path = "/svc/fuchsia.gpu.magma.Service";
-
-    zx_status_t status =
-        fdio_open3(input_path.c_str(), static_cast<uint64_t>(fuchsia_io::kPermReadable),
-                   endpoints.server.TakeChannel().release());
-    if (status != ZX_OK) {
-      FX_PLOGS(ERROR, status) << "Failed to open " << input_path;
-      return status;
-    }
-
-    ZX_ASSERT(service_node->AddEntry("magma", fbl::MakeRefCounted<fs::RemoteDir>(
-                                                  std::move(endpoints.client))) == ZX_OK);
+  // Mount magma_dir_ through a RemoteDir boundary so paths with a double slash after "magma"
+  // (e.g., "svc/magma//<instance>/device", as used by the prebuilt Mali Vulkan ICD) traverse into
+  // magma_dir_ with a single leading '/' that Vfs::Traverse strips.
+  auto endpoints = fidl::Endpoints<fuchsia_io::Directory>::Create();
+  if (zx_status_t status =
+          debug_fs_.ServeDirectory(magma_dir_, std::move(endpoints.server), fuchsia_io::kRStarDir);
+      status != ZX_OK) {
+    FX_PLOGS(ERROR, status) << "Failed to serve magma_dir_";
+    return status;
   }
+  ZX_ASSERT(service_node->AddEntry(
+                "magma", fbl::MakeRefCounted<fs::RemoteDir>(std::move(endpoints.client))) == ZX_OK);
 
   return InitCommonDeviceFs(device_root_node_);
 }
@@ -87,22 +85,16 @@ zx_status_t LoaderApp::InitTrustedDeviceFs() {
   auto service_node = fbl::MakeRefCounted<fs::PseudoDir>();
   ZX_ASSERT(trusted_device_root_node_->AddEntry("svc", service_node) == ZX_OK);
 
-  {
-    auto endpoints = fidl::Endpoints<fuchsia_io::Directory>::Create();
-
-    std::string input_path = "/svc/fuchsia.gpu.magma.TrustedService";
-
-    zx_status_t status =
-        fdio_open3(input_path.c_str(), static_cast<uint64_t>(fuchsia_io::kPermReadable),
-                   endpoints.server.TakeChannel().release());
-    if (status != ZX_OK) {
-      FX_PLOGS(ERROR, status) << "Failed to open " << input_path;
-      return status;
-    }
-
-    ZX_ASSERT(service_node->AddEntry("magma", fbl::MakeRefCounted<fs::RemoteDir>(
-                                                  std::move(endpoints.client))) == ZX_OK);
+  // Mount trusted_magma_dir_ through a RemoteDir boundary for the same reason as InitDeviceFs().
+  auto endpoints = fidl::Endpoints<fuchsia_io::Directory>::Create();
+  if (zx_status_t status = debug_fs_.ServeDirectory(trusted_magma_dir_, std::move(endpoints.server),
+                                                    fuchsia_io::kRStarDir);
+      status != ZX_OK) {
+    FX_PLOGS(ERROR, status) << "Failed to serve trusted_magma_dir_";
+    return status;
   }
+  ZX_ASSERT(service_node->AddEntry(
+                "magma", fbl::MakeRefCounted<fs::RemoteDir>(std::move(endpoints.client))) == ZX_OK);
 
   return InitCommonDeviceFs(trusted_device_root_node_);
 }
@@ -213,30 +205,52 @@ zx_status_t LoaderApp::InitDeviceWatcher() {
 
   if (allow_magma_icds_) {
     CheckForDirectory("/svc/fuchsia.gpu.magma.Service");
-    auto gpu_watcher_token = GetPendingActionToken();
-    auto gpu_watcher = fsl::DeviceWatcher::CreateWithIdleCallback(
-        "/svc/fuchsia.gpu.magma.Service",
-        [this](const fidl::ClientEnd<fuchsia_io::Directory>& dir, const std::string& filename) {
-          // TODO(b/435953902) - remove this logging
-          FX_LOGS(INFO) << "*** Vulkan loader found file " << filename;
-          zx::result device = MagmaDevice::Create(this, dir, filename + "/device", &devices_node_);
-          if (device.is_ok()) {
-            devices_.emplace_back(std::move(*device));
-          } else {
-            FX_LOGS(ERROR) << "Failed to create MagmaDevice: " << device.status_string();
-          }
-        },
-        [gpu_watcher_token = std::move(gpu_watcher_token), app = this]() {
-          // Idle callback and gpu_watcher_token will be destroyed on idle.
-          // TODO(b/435953902) - remove this logging
-          FX_LOGS(INFO) << "*** Vulkan loader idle callback with magma device count: "
-                        << app->devices_.size();
-        },
-        dispatcher_);
-    if (!gpu_watcher)
-      return ZX_ERR_INTERNAL;
+    auto add_magma_watcher = [this](const std::string& service_path,
+                                    fbl::RefPtr<fs::PseudoDir> target_dir,
+                                    bool is_trusted) -> zx_status_t {
+      auto watcher_token = GetPendingActionToken();
+      auto watcher = fsl::DeviceWatcher::CreateWithIdleCallback(
+          service_path,
+          [this, service_path, target_dir = std::move(target_dir), is_trusted](
+              const fidl::ClientEnd<fuchsia_io::Directory>& dir, const std::string& filename) {
+            if (filename == ".") {
+              return;
+            }
+            // TODO(b/435953902) - remove this logging
+            FX_LOGS(INFO) << "*** Vulkan loader found file " << filename;
+            zx::result device = MagmaDevice::Create(this, dir, filename + "/device", &devices_node_,
+                                                    target_dir, service_path, filename, is_trusted);
+            if (device.is_ok()) {
+              devices_.emplace_back(std::move(*device));
+            } else {
+              FX_LOGS(ERROR) << "Failed to create " << (is_trusted ? "trusted " : "")
+                             << "MagmaDevice: " << device.status_string();
+            }
+          },
+          [watcher_token = std::move(watcher_token), app = this]() {
+            // Idle callback and watcher_token will be destroyed on idle.
+            // TODO(b/435953902) - remove this logging
+            FX_LOGS(INFO) << "*** Vulkan loader idle callback with magma device count: "
+                          << app->devices_.size();
+          },
+          dispatcher_);
+      if (!watcher) {
+        return ZX_ERR_INTERNAL;
+      }
+      device_watchers_.emplace_back(std::move(watcher));
+      return ZX_OK;
+    };
 
-    device_watchers_.emplace_back(std::move(gpu_watcher));
+    if (zx_status_t status =
+            add_magma_watcher("/svc/fuchsia.gpu.magma.Service", magma_dir_, /*is_trusted=*/false);
+        status != ZX_OK) {
+      return status;
+    }
+    if (zx_status_t status = add_magma_watcher("/svc/fuchsia.gpu.magma.TrustedService",
+                                               trusted_magma_dir_, /*is_trusted=*/true);
+        status != ZX_OK) {
+      return status;
+    }
   }
 
   if (allow_goldfish_icd_) {
