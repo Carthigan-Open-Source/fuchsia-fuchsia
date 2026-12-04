@@ -44,6 +44,7 @@ use crate::query::{Attribute, Flag, QueryUpiu, RefClkFreq};
 use crate::quirks::{DeviceQuirks, HostQuirks};
 use crate::scsi::StartStopPowerCondition;
 use crate::transfer_request_processor::TransferRequestProcessor;
+use crate::uic::{UicCommand, UicCommandOpcode};
 
 /// Converts a link `PA_Granularity` code (`1..=6`, MIPI UniPro v2.0 section 5.8.3) to
 /// microseconds, or `None` if out of range.
@@ -91,13 +92,31 @@ fn lun_scan_count(max_number_lu: u8) -> Option<u8> {
     }
 }
 
-/// Host and device lane counts and maximum high-speed gears queried from the trained link.
+/// Controls how [`DeviceManager::init_uic_power_mode_with_policy`] handles a degraded link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DegradedLanePolicy {
+    /// Returns [`PowerModeOutcome::DegradedLink`] before touching the PHY or power-mode
+    /// attributes, so initial bring-up can reset once.
+    Reject,
+    /// Logs a warning and continues on symmetric connected lanes (bring-up retry and resume).
+    Accept,
+}
+
+/// Outcome of [`DeviceManager::init_uic_power_mode_with_policy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerModeOutcome {
+    /// The link switched to high-speed mode.
+    Configured,
+    /// Fewer lanes connected under [`DegradedLanePolicy::Reject`]. The PHY and power-mode
+    /// attributes stay unchanged so initial bring-up can reset once.
+    DegradedLink,
+}
+
+/// Active lane count and maximum high-speed gears for a power-mode switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LinkCaps {
-    /// Host available TX data lanes (`PA_AvailTxDataLanes`).
-    tx_lanes: u32,
-    /// Host available RX data lanes (`PA_AvailRxDataLanes`).
-    rx_lanes: u32,
+    /// Symmetric active TX and RX data lanes (`PA_Active{Tx,Rx}DataLanes`).
+    active_lanes: u32,
     /// Host maximum supported RX high-speed gear (`PA_MaxRxHSGear`).
     rx_gear: u32,
     /// Device maximum supported RX high-speed gear (`DME_PEER_GET(PA_MaxRxHSGear)`).
@@ -113,7 +132,7 @@ pub struct DeviceManager {
     pub auto_hibernate_timer_us: u32,
     /// Time allotted to drain in-flight client IO before entering system low power.
     pub drain_inflight_timeout: zx::MonotonicDuration,
-    /// Time allotted for a `PA_PWRMode` gear change in [`Self::init_uic_power_mode`].
+    /// Timeout for holding auto-hibernate, reading available lanes, and committing `PA_PWRMode`.
     pub power_mode_change_timeout: zx::MonotonicDuration,
     /// Cached Device Descriptor (`IDN = 0x00`).
     device_descriptor: DeviceDescriptor,
@@ -153,6 +172,8 @@ pub struct DeviceManager {
     inspect: DeviceInspect,
     #[cfg(test)]
     pub power_step_stall_warning_count: Arc<AtomicU64>,
+    #[cfg(test)]
+    pub asymmetric_lane_warning_count: Arc<AtomicU64>,
 }
 
 impl DeviceManager {
@@ -176,6 +197,8 @@ impl DeviceManager {
             inspect: DeviceInspect::default(),
             #[cfg(test)]
             power_step_stall_warning_count: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            asymmetric_lane_warning_count: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -604,15 +627,161 @@ impl DeviceManager {
         }
     }
 
-    /// Queries available TX/RX lane counts and maximum RX high-speed gears from host and device.
-    async fn query_link_caps<M: Mmio>(controller: &UfsController<M>) -> Result<LinkCaps, UfsError> {
-        let tx_lanes = controller.dme_get(PA_AVAILTXDATALANES, 0).await?;
-        let rx_lanes = controller.dme_get(PA_AVAILRXDATALANES, 0).await?;
-        let rx_gear = controller.dme_get(PA_MAXRXHSGEAR, 0).await?;
-        let peer_rx_gear = controller.dme_peer_get(PA_MAXRXHSGEAR, 0).await?;
-        Ok(LinkCaps { tx_lanes, rx_lanes, rx_gear, peer_rx_gear })
+    /// Queries connected TX/RX data lanes (`PA_Connected{Tx,Rx}DataLanes`) and rejects zero.
+    async fn query_connected_lanes<M: Mmio>(
+        controller: &UfsController<M>,
+    ) -> Result<(u32, u32), UfsError> {
+        let tx_lanes = controller.dme_get(PA_CONNECTEDTXDATALANES, 0).await?;
+        let rx_lanes = controller.dme_get(PA_CONNECTEDRXDATALANES, 0).await?;
+        if tx_lanes == 0 || rx_lanes == 0 {
+            error!(
+                connected_tx = tx_lanes,
+                connected_rx = rx_lanes;
+                "Invalid connected data lane count"
+            );
+            return Err(UfsError::IoError);
+        }
+        Ok((tx_lanes, rx_lanes))
     }
 
+    /// Reads a local or peer `PA_Avail{Tx,Rx}DataLanes` attribute.
+    ///
+    /// Returns `Ok(None)` and warns on `0` or non-timeout errors (best-effort check).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`UfsError::Timeout`] immediately so a stalled link fails fast.
+    async fn read_avail_lanes<M: Mmio>(
+        &self,
+        controller: &UfsController<M>,
+        label: &str,
+        opcode: UicCommandOpcode,
+        attribute: u16,
+    ) -> Result<Option<u32>, UfsError> {
+        let cmd = UicCommand::dme(opcode, attribute, 0, 0);
+        match controller.send_uic_command_with_timeout(&cmd, self.power_mode_change_timeout).await {
+            Ok(0) => {
+                warn!(attribute = label; "Unexpected zero available lanes during lane check");
+                Ok(None)
+            }
+            Ok(lanes) => Ok(Some(lanes)),
+            Err(UfsError::Timeout) => Err(UfsError::Timeout),
+            Err(err) => {
+                warn!(attribute = label, err:%; "Failed to read available lanes for lane check");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Returns `true` if link startup connected fewer lanes than both endpoints support.
+    ///
+    /// Host TX lanes connect to peer RX lanes, and host RX lanes connect to peer TX lanes. So
+    /// this compares host TX to `min(local_avail_tx, peer_avail_rx)` and host RX to
+    /// `min(local_avail_rx, peer_avail_tx)`. Skips peer DME reads when connected lanes match
+    /// local availability, and logs a warning per `policy` when degraded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UfsError::Timeout`] if an available-lane read times out.
+    async fn check_degraded_lanes<M: Mmio>(
+        &self,
+        controller: &UfsController<M>,
+        tx_lanes: u32,
+        rx_lanes: u32,
+        policy: DegradedLanePolicy,
+    ) -> Result<bool, UfsError> {
+        let local_avail_tx = self
+            .read_avail_lanes(
+                controller,
+                "local PA_AvailTxDataLanes",
+                UicCommandOpcode::DmeGet,
+                PA_AVAILTXDATALANES,
+            )
+            .await?;
+        let local_avail_rx = self
+            .read_avail_lanes(
+                controller,
+                "local PA_AvailRxDataLanes",
+                UicCommandOpcode::DmeGet,
+                PA_AVAILRXDATALANES,
+            )
+            .await?;
+        // Since `min(local, peer) <= local`, a direction can be degraded only when connected lanes
+        // are strictly below local availability.
+        let peer_avail_rx = if local_avail_tx.is_some_and(|local| tx_lanes < local) {
+            self.read_avail_lanes(
+                controller,
+                "peer PA_AvailRxDataLanes",
+                UicCommandOpcode::DmePeerGet,
+                PA_AVAILRXDATALANES,
+            )
+            .await?
+        } else {
+            None
+        };
+        let peer_avail_tx = if local_avail_rx.is_some_and(|local| rx_lanes < local) {
+            self.read_avail_lanes(
+                controller,
+                "peer PA_AvailTxDataLanes",
+                UicCommandOpcode::DmePeerGet,
+                PA_AVAILTXDATALANES,
+            )
+            .await?
+        } else {
+            None
+        };
+        let tx_degraded = local_avail_tx
+            .zip(peer_avail_rx)
+            .is_some_and(|(local, peer_rx)| tx_lanes < local.min(peer_rx));
+        let rx_degraded = local_avail_rx
+            .zip(peer_avail_tx)
+            .is_some_and(|(local, peer_tx)| rx_lanes < local.min(peer_tx));
+        let degraded = tx_degraded || rx_degraded;
+        if degraded {
+            match policy {
+                DegradedLanePolicy::Reject => {
+                    warn!(
+                        connected_tx = tx_lanes,
+                        connected_rx = rx_lanes,
+                        local_avail_tx:?,
+                        local_avail_rx:?,
+                        peer_avail_rx:?,
+                        peer_avail_tx:?;
+                        "Connected lanes below available on initial bring-up; resetting once"
+                    );
+                }
+                DegradedLanePolicy::Accept => {
+                    warn!(
+                        connected_tx = tx_lanes,
+                        connected_rx = rx_lanes,
+                        local_avail_tx:?,
+                        local_avail_rx:?,
+                        peer_avail_rx:?,
+                        peer_avail_tx:?;
+                        "Connected lanes below available; continuing on symmetric active lanes"
+                    );
+                }
+            }
+        }
+        Ok(degraded)
+    }
+
+    /// Queries host and peer maximum RX high-speed gears and rejects zero.
+    async fn query_hs_gears<M: Mmio>(
+        controller: &UfsController<M>,
+    ) -> Result<(u32, u32), UfsError> {
+        let rx_gear = controller.dme_get(PA_MAXRXHSGEAR, 0).await?;
+        let peer_rx_gear = controller.dme_peer_get(PA_MAXRXHSGEAR, 0).await?;
+        if rx_gear == 0 || peer_rx_gear == 0 {
+            error!(
+                host_max_gear = rx_gear,
+                peer_max_gear = peer_rx_gear;
+                "No shared high-speed gear supported"
+            );
+            return Err(UfsError::IoError);
+        }
+        Ok((rx_gear, peer_rx_gear))
+    }
     /// Programs active lane counts, high-speed gear, termination, Series B, and data-link timeout
     /// attributes before switching to high-speed mode (enabling initial adaptation at Gear 4+).
     async fn set_power_mode_attributes<M: Mmio>(
@@ -621,8 +790,8 @@ impl DeviceManager {
         hs_gear: u32,
     ) -> Result<(), UfsError> {
         let mut settings = vec![
-            (PA_ACTIVETXDATALANES, caps.tx_lanes),
-            (PA_ACTIVERXDATALANES, caps.rx_lanes),
+            (PA_ACTIVETXDATALANES, caps.active_lanes),
+            (PA_ACTIVERXDATALANES, caps.active_lanes),
             (PA_TXGEAR, hs_gear),
             (PA_RXGEAR, hs_gear),
         ];
@@ -649,26 +818,72 @@ impl DeviceManager {
         Ok(())
     }
 
-    /// Switches the link to high-speed mode on all available lanes at the highest shared gear.
+    /// Switches the link to high-speed mode, accepting degraded lanes with a warning.
     ///
-    /// 1. Hold auto-hibernate off so the link cannot sleep between back-to-back DME commands.
-    /// 2. Run `PrePowerModeChange` on the PHY, if attached, so it prepares for high-speed
-    ///    signaling.
-    /// 3. Query host and device lane/gear capabilities from the trained link and program the
-    ///    attributes.
-    /// 4. Commit `Fast_Mode` (`PA_PWRMode`), retrying non-timeout failures up to
-    ///    [`LINK_STARTUP_ATTEMPTS`] times.
-    ///
-    /// Logs the first successful switch at `info!` (including a boot reset retry) and subsequent
-    /// switches at `debug!`.
+    /// Calls [`Self::init_uic_power_mode_with_policy`] with [`DegradedLanePolicy::Accept`].
+    /// Initial bring-up calls it with [`DegradedLanePolicy::Reject`] to reset once.
     pub async fn init_uic_power_mode<M: Mmio>(
         &mut self,
         processor: &TransferRequestProcessor<M>,
         phy: Option<&fufs_phy::UfsPhyProxy>,
     ) -> Result<(), UfsError> {
+        self.init_uic_power_mode_with_policy(processor, phy, DegradedLanePolicy::Accept)
+            .await
+            .map(|_| ())
+    }
+
+    /// Switches the link to high-speed mode using `policy` for degraded lane counts.
+    ///
+    /// 1. Hold auto-hibernate off so the link stays active across DME commands.
+    /// 2. Read connected TX and RX lanes; fail with [`UfsError::IoError`] if either is zero.
+    /// 3. Compare connected lanes against local and peer available lanes. Under
+    ///    [`DegradedLanePolicy::Reject`], return [`PowerModeOutcome::DegradedLink`] before
+    ///    touching the PHY or attributes; under [`DegradedLanePolicy::Accept`], warn and go on.
+    /// 4. Clamp asymmetric lanes to `min(connected_tx, connected_rx)` (UFS 4.0 section 9.6.6,
+    ///    Table 9.2 requires symmetric lanes).
+    /// 5. Read local and peer max high-speed gears (fail if zero), run PHY `PrePowerModeChange`
+    ///    if attached, and write active lanes, gear, termination, Series B, and DL timeouts.
+    /// 6. Commit `Fast_Mode` (`PA_PWRMode`) in up to [`LINK_STARTUP_ATTEMPTS`] attempts. Retry
+    ///    only non-timeout errors. Fail fast on [`UfsError::Timeout`] so bring-up resets.
+    /// 7. Record Inspect properties, log the first success at `INFO` and later ones at `DEBUG`,
+    ///    and return [`PowerModeOutcome::Configured`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `IoError` on zero lanes, zero gear, or PHY failure. Returns the `PA_PWRMode` error
+    /// (`Timeout` or [`UfsError::UicError`]) if the switch fails. Any other step that fails
+    /// returns its own error, except that the available-lane reads return only `Timeout`.
+    pub async fn init_uic_power_mode_with_policy<M: Mmio>(
+        &mut self,
+        processor: &TransferRequestProcessor<M>,
+        phy: Option<&fufs_phy::UfsPhyProxy>,
+        policy: DegradedLanePolicy,
+    ) -> Result<PowerModeOutcome, UfsError> {
         let controller = processor.controller();
         let _auto_hibernate_hold =
             controller.hold_auto_hibernate(self.power_mode_change_timeout).await?;
+        let (connected_tx, connected_rx) = Self::query_connected_lanes(controller).await?;
+        let degraded =
+            self.check_degraded_lanes(controller, connected_tx, connected_rx, policy).await?;
+        if degraded && policy == DegradedLanePolicy::Reject {
+            return Ok(PowerModeOutcome::DegradedLink);
+        }
+        // UFS 4.0 (JESD220F) section 9.6.6, Table 9.2 note specifies that a device supports one TX
+        // and one RX lane, or two of each. Clamp asymmetric connected counts to the smaller side
+        // so we never request an asymmetric power mode.
+        let active_lanes = connected_tx.min(connected_rx);
+        if connected_tx != connected_rx {
+            warn!(
+                connected_tx,
+                connected_rx,
+                active_lanes;
+                "Asymmetric connected data lanes; clamping active TX and RX lanes symmetrically"
+            );
+            #[cfg(test)]
+            self.asymmetric_lane_warning_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let (rx_gear, peer_rx_gear) = Self::query_hs_gears(controller).await?;
+        let caps = LinkCaps { active_lanes, rx_gear, peer_rx_gear };
         if let Some(phy) = phy {
             match self
                 .run_power_step(PowerStep::PhyPrePowerModeChange, phy.pre_power_mode_change())
@@ -689,7 +904,6 @@ impl DeviceManager {
             }
         }
 
-        let caps = Self::query_link_caps(controller).await?;
         let hs_gear = caps.rx_gear.min(caps.peer_rx_gear);
         Self::set_power_mode_attributes(controller, caps, hs_gear).await?;
 
@@ -703,38 +917,22 @@ impl DeviceManager {
                     warn!(
                         attempt,
                         gear = hs_gear,
-                        tx_lanes = caps.tx_lanes,
-                        rx_lanes = caps.rx_lanes,
+                        tx_lanes = caps.active_lanes,
+                        rx_lanes = caps.active_lanes,
+                        connected_tx,
+                        connected_rx,
                         err:% = e;
                         "High-speed gear switch attempt failed; retrying"
                     );
                     fasync::Timer::new(zx::MonotonicInstant::after(LINK_STARTUP_RETRY_DELAY)).await;
                 }
                 Err(e) => {
-                    // Read connected lanes for diagnostics without hiding `e`. A rejection
-                    // can happen when the driver requests an unconnected lane. Skip both
-                    // reads if the switch timed out, and skip RX if the TX read times out.
-                    let (connected_tx, connected_rx) = if e == UfsError::Timeout {
-                        (None, None)
-                    } else {
-                        match controller.dme_get(PA_CONNECTEDTXDATALANES, 0).await {
-                            Ok(tx) => {
-                                let rx = controller.dme_get(PA_CONNECTEDRXDATALANES, 0).await.ok();
-                                (Some(tx), rx)
-                            }
-                            Err(UfsError::Timeout) => (None, None),
-                            Err(_) => {
-                                let rx = controller.dme_get(PA_CONNECTEDRXDATALANES, 0).await.ok();
-                                (None, rx)
-                            }
-                        }
-                    };
                     warn!(
                         gear = hs_gear,
-                        tx_lanes = caps.tx_lanes,
-                        rx_lanes = caps.rx_lanes,
-                        connected_tx:?,
-                        connected_rx:?,
+                        tx_lanes = caps.active_lanes,
+                        rx_lanes = caps.active_lanes,
+                        connected_tx,
+                        connected_rx,
                         err:% = e;
                         "High-speed gear switch failed"
                     );
@@ -748,8 +946,8 @@ impl DeviceManager {
             fasync::Timer::new(zx::MonotonicInstant::after(INTEL_POST_POWER_MODE_DELAY)).await;
             controller.dme_peer_get(PA_GRANULARITY, 0).await?;
         }
-        self.inspect.pa_active_tx_data_lanes.set(u64::from(caps.tx_lanes));
-        self.inspect.pa_active_rx_data_lanes.set(u64::from(caps.rx_lanes));
+        self.inspect.pa_active_tx_data_lanes.set(u64::from(caps.active_lanes));
+        self.inspect.pa_active_rx_data_lanes.set(u64::from(caps.active_lanes));
         self.inspect.pa_max_rx_hs_gear.set(u64::from(caps.rx_gear));
         self.inspect.pa_tx_gear.set(u64::from(hs_gear));
         self.inspect.pa_rx_gear.set(u64::from(hs_gear));
@@ -766,13 +964,13 @@ impl DeviceManager {
         log!(
             level,
             gear = hs_gear,
-            tx_lanes = caps.tx_lanes,
-            rx_lanes = caps.rx_lanes,
+            tx_lanes = caps.active_lanes,
+            rx_lanes = caps.active_lanes,
             host_max_gear = caps.rx_gear,
             peer_max_gear = caps.peer_rx_gear;
             "Link switched to high-speed mode"
         );
-        Ok(())
+        Ok(PowerModeOutcome::Configured)
     }
 
     /// Verifies that `bCurrentPowerMode` is `Active`, then sets `bActiveICCLevel` to the highest
@@ -1008,8 +1206,9 @@ mod tests {
     use super::*;
     use crate::UfsError;
     use crate::constants::{
-        GOOGLE_UFSHCI_MANUFACTURER_ID, PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_MAXRXHSGEAR,
-        PA_PWRMODE, SAMSUNG_MANUFACTURER_ID,
+        GOOGLE_UFSHCI_MANUFACTURER_ID, PA_AVAILRXDATALANES, PA_AVAILTXDATALANES,
+        PA_CONNECTEDRXDATALANES, PA_CONNECTEDTXDATALANES, PA_MAXRXHSGEAR, PA_PWRMODE,
+        SAMSUNG_MANUFACTURER_ID,
     };
     use crate::descriptors::DescriptorType;
     use crate::query::{QueryOpcode, QueryUpiu};
@@ -1051,7 +1250,7 @@ mod tests {
     }
 
     /// As [`POWER_MODE_CHANGE_UIC_COMMANDS_G4`] for an HS-G3 peer (no `PA_TxHsAdaptType`).
-    const POWER_MODE_CHANGE_UIC_COMMANDS_G3: usize = 21;
+    const POWER_MODE_CHANGE_UIC_COMMANDS_G3: usize = 23;
     /// UIC commands issued by `init_unipro_attributes`: 4 `DME_GET`s and 2 `DME_PEER_GET`s.
     const UNIPRO_ATTRIBUTE_UIC_COMMANDS: usize = 6;
     /// Base UIC commands issued by `apply_unipro_timing_quirks` (skips boot-only version reads).
@@ -1129,11 +1328,10 @@ mod tests {
     async fn test_init_uic_power_mode_requires_power_local() {
         let (mmio_vmo, processor) = create_test_processor();
         let hcs = hcs_power_mode_status(PowerModeStatus::PowerOk);
-        // Includes 2 best-effort `PA_Connected{Tx,Rx}DataLanes` reads on final failure.
         let hardware = fake_uic_device(
             &mmio_vmo,
             hcs,
-            POWER_MODE_CHANGE_UIC_COMMANDS_G4 + (LINK_STARTUP_ATTEMPTS as usize - 1) + 2,
+            POWER_MODE_CHANGE_UIC_COMMANDS_G4 + (LINK_STARTUP_ATTEMPTS as usize - 1),
             link_capabilities(4, 4),
         );
         let mut device_manager = DeviceManager::new(HostQuirks::default());
@@ -1142,63 +1340,15 @@ mod tests {
             Err(UfsError::UicError { .. })
         ));
         assert!(!device_manager.power_mode_logged);
-        let records = hardware.join().unwrap();
-        let diag_attrs: Vec<u16> =
-            records[records.len() - 2..].iter().map(|r| r.attribute).collect();
-        assert_eq!(diag_attrs, vec![PA_CONNECTEDTXDATALANES, PA_CONNECTEDRXDATALANES]);
-    }
-
-    #[fuchsia::test]
-    async fn test_init_uic_power_mode_failure_diagnostic_does_not_mask_error() {
-        let (mmio_vmo, processor) = create_test_processor();
-        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let hw_done = Arc::clone(&done);
-        let hardware = thread::spawn(move || {
-            let mut regs = uic_hardware(&mmio_vmo, hcs);
-            let answer = link_capabilities(4, 4);
-            let mut connected_reads = 0usize;
-            loop {
-                let opcode = uic_opcode(&regs);
-                if opcode == 0 {
-                    if hw_done.load(Ordering::Acquire) {
-                        break;
-                    }
-                    thread::sleep(std::time::Duration::from_micros(50));
-                    continue;
-                }
-                let attr = UicCommandArgument1Reg::read(&regs).mib_attribute() as u16;
-                let code = if opcode == UicCommandOpcode::DmeSet as u32 && attr == PA_PWRMODE {
-                    2
-                } else if opcode == UicCommandOpcode::DmeGet as u32
-                    && matches!(attr, PA_CONNECTEDTXDATALANES | PA_CONNECTEDRXDATALANES)
-                {
-                    connected_reads += 1;
-                    1
-                } else {
-                    0
-                };
-                complete_uic_command(&mut regs, code, answer(opcode, attr), |_| {});
-            }
-            connected_reads
-        });
-
-        let mut mgr = DeviceManager::new(HostQuirks::default());
-        let res = mgr.init_uic_power_mode(&processor, None).await;
-        done.store(true, Ordering::Release);
-        assert_eq!(
-            res,
-            Err(UfsError::UicError { opcode: UicCommandOpcode::DmeSet as u8, code: 2 })
-        );
-        assert!(!mgr.power_mode_logged);
-        assert_eq!(hardware.join().unwrap(), 2);
+        hardware.join().unwrap();
     }
 
     #[fuchsia::test]
     async fn test_init_uic_power_mode_requeries_capabilities_on_each_switch() {
         let (mmio_vmo, processor) = create_test_processor();
         let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
-        // Each switch queries all 4 capability attributes fresh (HS-G3 peer: 21 commands each).
+        // Each switch re-reads all 6 lane and gear attributes (23 commands for an HS-G3 peer).
+        // Connected lanes match local availability, so no peer `PA_Avail*` reads run.
         let hardware = fake_uic_device(
             &mmio_vmo,
             hcs,
@@ -1225,16 +1375,20 @@ mod tests {
         assert_eq!(
             cap_reads,
             vec![
-                (0, UicCommandOpcode::DmeGet as u32, PA_AVAILTXDATALANES),
-                (1, UicCommandOpcode::DmeGet as u32, PA_AVAILRXDATALANES),
-                (2, UicCommandOpcode::DmeGet as u32, PA_MAXRXHSGEAR),
-                (3, UicCommandOpcode::DmePeerGet as u32, PA_MAXRXHSGEAR),
-                (second_start, UicCommandOpcode::DmeGet as u32, PA_AVAILTXDATALANES),
-                (second_start + 1, UicCommandOpcode::DmeGet as u32, PA_AVAILRXDATALANES),
-                (second_start + 2, UicCommandOpcode::DmeGet as u32, PA_MAXRXHSGEAR),
-                (second_start + 3, UicCommandOpcode::DmePeerGet as u32, PA_MAXRXHSGEAR),
+                (0, UicCommandOpcode::DmeGet as u32, PA_CONNECTEDTXDATALANES),
+                (1, UicCommandOpcode::DmeGet as u32, PA_CONNECTEDRXDATALANES),
+                (2, UicCommandOpcode::DmeGet as u32, PA_AVAILTXDATALANES),
+                (3, UicCommandOpcode::DmeGet as u32, PA_AVAILRXDATALANES),
+                (4, UicCommandOpcode::DmeGet as u32, PA_MAXRXHSGEAR),
+                (5, UicCommandOpcode::DmePeerGet as u32, PA_MAXRXHSGEAR),
+                (second_start, UicCommandOpcode::DmeGet as u32, PA_CONNECTEDTXDATALANES),
+                (second_start + 1, UicCommandOpcode::DmeGet as u32, PA_CONNECTEDRXDATALANES),
+                (second_start + 2, UicCommandOpcode::DmeGet as u32, PA_AVAILTXDATALANES),
+                (second_start + 3, UicCommandOpcode::DmeGet as u32, PA_AVAILRXDATALANES),
+                (second_start + 4, UicCommandOpcode::DmeGet as u32, PA_MAXRXHSGEAR),
+                (second_start + 5, UicCommandOpcode::DmePeerGet as u32, PA_MAXRXHSGEAR),
             ],
-            "local and peer capability attributes must be queried fresh on every switch"
+            "full-lane switches must re-query local caps without peer PA_Avail* reads"
         );
         // Both power mode changes negotiate symmetric TX and RX gears capped to min(local, peer).
         let tx_gears: Vec<u32> = records
@@ -1258,7 +1412,7 @@ mod tests {
         // bRefClkFreq read + write, bActiveICCLevel write, plus WriteBoosterEn and
         // WbBufferFlushDuringHibernate (fWBBufferFlushEn is intentionally left cleared).
         let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 5, |_| {});
-        // Only the power mode change (22 commands): on a non-Intel host the UniPro attribute
+        // Only the power mode change (24 commands): on a non-Intel host the UniPro attribute
         // reads (`PA_RemoteVerInfo`, `PA_TActivate`, `PA_Granularity`) are not repeated.
         let hardware = fake_uic_device(
             &mmio_vmo,
@@ -1390,13 +1544,12 @@ mod tests {
         let (mmio_vmo, processor) = create_test_processor();
         let hcs = hcs_power_mode_status(PowerModeStatus::PowerOk);
         // Only `bRefClkFreq` read and write run before the failed `PA_PWRMode` change aborts
-        // `restore_config` (no `bActiveICCLevel` or `WriteBoosterEn`). Includes 2 best-effort
-        // `PA_Connected{Tx,Rx}DataLanes` reads on final failure.
+        // `restore_config` (no `bActiveICCLevel` or `WriteBoosterEn`).
         let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 2, |_| {});
         let hardware = fake_uic_device(
             &mmio_vmo,
             hcs,
-            POWER_MODE_CHANGE_UIC_COMMANDS_G4 + (LINK_STARTUP_ATTEMPTS as usize - 1) + 2,
+            POWER_MODE_CHANGE_UIC_COMMANDS_G4 + (LINK_STARTUP_ATTEMPTS as usize - 1),
             link_capabilities(4, 4),
         );
         let mut device_manager = DeviceManager::new(HostQuirks::default());
@@ -1460,7 +1613,427 @@ mod tests {
         let res = mgr.init_uic_power_mode(&processor, None).await;
         done.store(true, Ordering::Release);
         assert_eq!(res, Err(UfsError::Timeout));
-        assert_eq!(hardware.join().unwrap(), (1, 0));
+        // 1 `PA_PWRMode` attempt and 2 upfront `PA_Connected*` reads (0 post-timeout reads).
+        assert_eq!(hardware.join().unwrap(), (1, 2));
+    }
+
+    /// Serves UIC commands until `done` is set, recording every command seen.
+    fn fake_uic_device_until_done(
+        vmo: &zx::Vmo,
+        hcs: u32,
+        done: Arc<std::sync::atomic::AtomicBool>,
+        answer: impl Fn(u32, u16) -> u32 + Send + 'static,
+    ) -> thread::JoinHandle<Vec<UicRecord>> {
+        let mut regs = uic_hardware(vmo, hcs);
+        thread::spawn(move || {
+            let mut records = Vec::new();
+            loop {
+                let opcode = uic_opcode(&regs);
+                if opcode == 0 {
+                    if done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_micros(50));
+                    continue;
+                }
+                let attribute = UicCommandArgument1Reg::read(&regs).mib_attribute() as u16;
+                let arg3 = UicCommandArgument3Reg::read(&regs).value();
+                records.push(UicRecord { opcode, attribute, arg3 });
+                let power_mode =
+                    opcode == UicCommandOpcode::DmeSet as u32 && attribute == PA_PWRMODE;
+                complete_uic_command(&mut regs, 0, answer(opcode, attribute), |is| {
+                    if power_mode {
+                        is.set_uic_power_mode_status(true);
+                    }
+                });
+            }
+            records
+        })
+    }
+
+    #[fuchsia::test]
+    async fn test_init_uic_power_mode_uses_connected_lanes_not_available() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hardware = fake_uic_device_until_done(
+            &mmio_vmo,
+            hcs,
+            Arc::clone(&done),
+            |opcode, attr| match attr {
+                PA_AVAILTXDATALANES | PA_AVAILRXDATALANES => 2,
+                PA_CONNECTEDTXDATALANES => 2,
+                PA_CONNECTEDRXDATALANES => 1,
+                PA_MAXRXHSGEAR if opcode == UicCommandOpcode::DmePeerGet as u32 => 4,
+                PA_MAXRXHSGEAR => 4,
+                _ => 0,
+            },
+        );
+        let inspector = inspect::Inspector::default();
+        let ufs_node = inspector.root().create_child("ufs");
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
+        device_manager.init_inspect(&ufs_node);
+        inspector.root().record(ufs_node);
+
+        let res = device_manager.init_uic_power_mode(&processor, None).await;
+        done.store(true, Ordering::Release);
+        let records = hardware.join().unwrap();
+        assert_eq!(res, Ok(()));
+        assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_ACTIVETXDATALANES), Some(1));
+        assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_ACTIVERXDATALANES), Some(1));
+        assert_eq!(device_manager.asymmetric_lane_warning_count.load(Ordering::SeqCst), 1);
+        assert_data_tree!(inspector, root: {
+            ufs: contains {
+                controller: contains {
+                    unipro: contains {
+                        PA_ActiveTxDataLanes: 1u64,
+                        PA_ActiveRxDataLanes: 1u64,
+                    },
+                },
+            }
+        });
+    }
+
+    #[fuchsia::test]
+    async fn test_init_uic_power_mode_rejects_zero_connected_lanes_or_hs_gear() {
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
+
+        // Case A: zero connected TX or RX lanes fails before PA_Active* / PA_PWRMode.
+        for (conn_tx, conn_rx) in [(2, 0), (0, 2)] {
+            let (mmio_vmo, processor) = create_test_processor();
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hardware =
+                fake_uic_device_until_done(&mmio_vmo, hcs, Arc::clone(&done), move |_, attr| {
+                    match attr {
+                        PA_AVAILTXDATALANES | PA_AVAILRXDATALANES => 2,
+                        PA_CONNECTEDTXDATALANES => conn_tx,
+                        PA_CONNECTEDRXDATALANES => conn_rx,
+                        PA_MAXRXHSGEAR => 4,
+                        _ => 0,
+                    }
+                });
+            let mut mgr = DeviceManager::new(HostQuirks::default());
+            let res = mgr.init_uic_power_mode(&processor, None).await;
+            done.store(true, Ordering::Release);
+            let records = hardware.join().unwrap();
+            assert_eq!(res, Err(UfsError::IoError));
+            assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_ACTIVETXDATALANES), None);
+            assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_PWRMODE), None);
+        }
+
+        // Case B: zero peer or local HS gear fails with IoError before PA_Active* / PA_PWRMode.
+        for (local_gear, peer_gear) in [(4, 0), (0, 4)] {
+            let (mmio_vmo, processor) = create_test_processor();
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hardware =
+                fake_uic_device_until_done(&mmio_vmo, hcs, Arc::clone(&done), move |op, attr| {
+                    match attr {
+                        PA_AVAILTXDATALANES
+                        | PA_AVAILRXDATALANES
+                        | PA_CONNECTEDTXDATALANES
+                        | PA_CONNECTEDRXDATALANES => 2,
+                        PA_MAXRXHSGEAR if op == UicCommandOpcode::DmePeerGet as u32 => peer_gear,
+                        PA_MAXRXHSGEAR => local_gear,
+                        _ => 0,
+                    }
+                });
+            let mut mgr = DeviceManager::new(HostQuirks::default());
+            let res = mgr.init_uic_power_mode(&processor, None).await;
+            done.store(true, Ordering::Release);
+            let records = hardware.join().unwrap();
+            assert_eq!(res, Err(UfsError::IoError));
+            assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_ACTIVETXDATALANES), None);
+            assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_PWRMODE), None);
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_init_uic_power_mode_does_not_reject_one_lane_peer_on_two_lane_host() {
+        const GET: u32 = UicCommandOpcode::DmeGet as u32;
+        const PEER_GET: u32 = UicCommandOpcode::DmePeerGet as u32;
+
+        let (mmio_vmo, processor) = create_test_processor();
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hardware = fake_uic_device_until_done(&mmio_vmo, hcs, Arc::clone(&done), |op, attr| {
+            match (op, attr) {
+                (GET, PA_AVAILTXDATALANES | PA_AVAILRXDATALANES) => 2,
+                (PEER_GET, PA_AVAILTXDATALANES | PA_AVAILRXDATALANES) => 1,
+                (GET, PA_CONNECTEDTXDATALANES | PA_CONNECTEDRXDATALANES) => 1,
+                (_, PA_MAXRXHSGEAR) => 4,
+                _ => 0,
+            }
+        });
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        let res =
+            mgr.init_uic_power_mode_with_policy(&processor, None, DegradedLanePolicy::Reject).await;
+        done.store(true, Ordering::Release);
+        let records = hardware.join().unwrap();
+        assert_eq!(res, Ok(PowerModeOutcome::Configured));
+        assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_ACTIVETXDATALANES), Some(1));
+        assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_ACTIVERXDATALANES), Some(1));
+        assert!(records.iter().any(|r| r.opcode == PEER_GET && r.attribute == PA_AVAILRXDATALANES));
+        assert!(records.iter().any(|r| r.opcode == PEER_GET && r.attribute == PA_AVAILTXDATALANES));
+    }
+
+    #[fuchsia::test]
+    async fn test_init_uic_power_mode_peer_avail_uses_opposite_direction_and_skips_phy_on_reject() {
+        use fidl::endpoints::create_proxy_and_stream;
+        use futures::StreamExt;
+
+        const GET: u32 = UicCommandOpcode::DmeGet as u32;
+        const PEER_GET: u32 = UicCommandOpcode::DmePeerGet as u32;
+
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
+
+        // Case A: host 2x2, peer avail RX=1 / TX=2, connected TX=1 / RX=2.
+        // Host TX connects to peer RX (min(2, 1) == 1) and host RX connects to peer TX
+        // (min(2, 2) == 2), so the link is not degraded and peer PA_AvailTxDataLanes is skipped.
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hardware =
+                fake_uic_device_until_done(&mmio_vmo, hcs, Arc::clone(&done), |op, attr| {
+                    match (op, attr) {
+                        (GET, PA_AVAILTXDATALANES | PA_AVAILRXDATALANES) => 2,
+                        (PEER_GET, PA_AVAILRXDATALANES) => 1,
+                        (PEER_GET, PA_AVAILTXDATALANES) => 2,
+                        (GET, PA_CONNECTEDTXDATALANES) => 1,
+                        (GET, PA_CONNECTEDRXDATALANES) => 2,
+                        (_, PA_MAXRXHSGEAR) => 4,
+                        _ => 0,
+                    }
+                });
+            let mut mgr = DeviceManager::new(HostQuirks::default());
+            let res = mgr
+                .init_uic_power_mode_with_policy(&processor, None, DegradedLanePolicy::Reject)
+                .await;
+            done.store(true, Ordering::Release);
+            let records = hardware.join().unwrap();
+            assert_eq!(res, Ok(PowerModeOutcome::Configured));
+            // Active lanes are clamped symmetrically to `min(connected_tx, connected_rx)`.
+            assert_eq!(
+                uic_written(&records, UicCommandOpcode::DmeSet, PA_ACTIVETXDATALANES),
+                Some(1)
+            );
+            assert_eq!(
+                uic_written(&records, UicCommandOpcode::DmeSet, PA_ACTIVERXDATALANES),
+                Some(1)
+            );
+            assert_eq!(mgr.asymmetric_lane_warning_count.load(Ordering::SeqCst), 1);
+            assert!(
+                records.iter().any(|r| r.opcode == PEER_GET && r.attribute == PA_AVAILRXDATALANES)
+            );
+            assert!(
+                records
+                    .iter()
+                    .all(|r| !(r.opcode == PEER_GET && r.attribute == PA_AVAILTXDATALANES))
+            );
+        }
+
+        // Case B: host 2x2, peer avail RX=2 / TX=1, connected TX=1 / RX=2.
+        // Host TX connects to peer RX (min(2, 2) == 2 > 1), so Reject returns DegradedLink before
+        // calling `UfsPhy.PrePowerModeChange` or querying gears.
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hardware =
+                fake_uic_device_until_done(&mmio_vmo, hcs, Arc::clone(&done), |op, attr| {
+                    match (op, attr) {
+                        (GET, PA_AVAILTXDATALANES | PA_AVAILRXDATALANES) => 2,
+                        (PEER_GET, PA_AVAILRXDATALANES) => 2,
+                        (PEER_GET, PA_AVAILTXDATALANES) => 1,
+                        (GET, PA_CONNECTEDTXDATALANES) => 1,
+                        (GET, PA_CONNECTEDRXDATALANES) => 2,
+                        (_, PA_MAXRXHSGEAR) => 4,
+                        _ => 0,
+                    }
+                });
+            let (phy_proxy, mut phy_stream) = create_proxy_and_stream::<fufs_phy::UfsPhyMarker>();
+            let pre_pm_calls = Arc::new(AtomicUsize::new(0));
+            let pre_pm_calls_srv = Arc::clone(&pre_pm_calls);
+            let phy_task = fasync::Task::local(async move {
+                while let Some(Ok(req)) = phy_stream.next().await {
+                    if let fufs_phy::UfsPhyRequest::PrePowerModeChange { responder } = req {
+                        pre_pm_calls_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = responder.send(Ok(()));
+                    }
+                }
+            });
+            let mut mgr = DeviceManager::new(HostQuirks::default());
+            let res = mgr
+                .init_uic_power_mode_with_policy(
+                    &processor,
+                    Some(&phy_proxy),
+                    DegradedLanePolicy::Reject,
+                )
+                .await;
+            done.store(true, Ordering::Release);
+            let records = hardware.join().unwrap();
+            drop(phy_proxy);
+            phy_task.await;
+
+            assert_eq!(res, Ok(PowerModeOutcome::DegradedLink));
+            assert_eq!(pre_pm_calls.load(Ordering::SeqCst), 0);
+            assert!(records.iter().all(|r| r.attribute != PA_MAXRXHSGEAR));
+            assert_eq!(uic_written(&records, UicCommandOpcode::DmeSet, PA_PWRMODE), None);
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_init_uic_power_mode_propagates_avail_lanes_timeout() {
+        use fidl::endpoints::create_proxy_and_stream;
+        use futures::StreamExt;
+
+        const GET: u32 = UicCommandOpcode::DmeGet as u32;
+        const PEER_GET: u32 = UicCommandOpcode::DmePeerGet as u32;
+
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
+
+        for (stall_op, stall_attr, conn_tx) in
+            [(GET, PA_AVAILTXDATALANES, 2), (PEER_GET, PA_AVAILRXDATALANES, 1)]
+        {
+            let (mmio_vmo, processor) = create_test_processor();
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hw_done = Arc::clone(&done);
+            let hardware = thread::spawn(move || {
+                let mut regs = uic_hardware(&mmio_vmo, hcs);
+                let mut records = Vec::new();
+                loop {
+                    let opcode = uic_opcode(&regs);
+                    if opcode == 0 {
+                        if hw_done.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(std::time::Duration::from_micros(50));
+                        continue;
+                    }
+                    let attribute = UicCommandArgument1Reg::read(&regs).mib_attribute() as u16;
+                    let arg3 = UicCommandArgument3Reg::read(&regs).value();
+                    records.push(UicRecord { opcode, attribute, arg3 });
+                    if opcode == stall_op && attribute == stall_attr {
+                        // Leave `IS.UCCS` clear until the test finishes so the read times out.
+                        while !hw_done.load(Ordering::Acquire) {
+                            thread::sleep(std::time::Duration::from_micros(50));
+                        }
+                        break;
+                    }
+                    let value = match (opcode, attribute) {
+                        (GET, PA_CONNECTEDTXDATALANES) => conn_tx,
+                        (GET, PA_CONNECTEDRXDATALANES) => 2,
+                        (GET, PA_AVAILTXDATALANES | PA_AVAILRXDATALANES) => 2,
+                        _ => 0,
+                    };
+                    complete_uic_command(&mut regs, 0, value, |_| {});
+                }
+                records
+            });
+
+            let (phy_proxy, mut phy_stream) = create_proxy_and_stream::<fufs_phy::UfsPhyMarker>();
+            let pre_pm_calls = Arc::new(AtomicUsize::new(0));
+            let pre_pm_calls_srv = Arc::clone(&pre_pm_calls);
+            let phy_task = fasync::Task::local(async move {
+                while let Some(Ok(req)) = phy_stream.next().await {
+                    if let fufs_phy::UfsPhyRequest::PrePowerModeChange { responder } = req {
+                        pre_pm_calls_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = responder.send(Ok(()));
+                    }
+                }
+            });
+
+            let mut mgr = DeviceManager::new(HostQuirks::default());
+            mgr.power_mode_change_timeout = zx::MonotonicDuration::from_millis(50);
+            let res = mgr
+                .init_uic_power_mode_with_policy(
+                    &processor,
+                    Some(&phy_proxy),
+                    DegradedLanePolicy::Reject,
+                )
+                .await;
+            done.store(true, Ordering::Release);
+            let records = hardware.join().unwrap();
+            drop(phy_proxy);
+            phy_task.await;
+
+            assert_eq!(res, Err(UfsError::Timeout));
+            assert_eq!(pre_pm_calls.load(Ordering::SeqCst), 0);
+            if stall_op == GET {
+                assert!(records.iter().all(|r| r.attribute != PA_AVAILRXDATALANES));
+            }
+            assert!(records.iter().all(|r| r.attribute != PA_MAXRXHSGEAR));
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_init_uic_power_mode_avail_lanes_zero_or_error_falls_back_cleanly() {
+        const GET: u32 = UicCommandOpcode::DmeGet as u32;
+        const PEER_GET: u32 = UicCommandOpcode::DmePeerGet as u32;
+
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
+
+        // Both peer `PA_AvailTxDataLanes` fallbacks under `DegradedLanePolicy::Reject`:
+        // 1. Peer read returns `Ok(0)`.
+        // 2. Peer read returns a non-timeout `UfsError::UicError` (`result_code = 1`).
+        // Neither may report `DegradedLink`, and both must complete bring-up symmetrically.
+        for (peer_code, peer_value) in [(0u32, 0u32), (1u32, 2u32)] {
+            let (mmio_vmo, processor) = create_test_processor();
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let hw_done = Arc::clone(&done);
+            let hardware = thread::spawn(move || {
+                let mut regs = uic_hardware(&mmio_vmo, hcs);
+                let mut records = Vec::new();
+                loop {
+                    let opcode = uic_opcode(&regs);
+                    if opcode == 0 {
+                        if hw_done.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(std::time::Duration::from_micros(50));
+                        continue;
+                    }
+                    let attribute = UicCommandArgument1Reg::read(&regs).mib_attribute() as u16;
+                    let arg3 = UicCommandArgument3Reg::read(&regs).value();
+                    records.push(UicRecord { opcode, attribute, arg3 });
+                    let power_mode =
+                        opcode == UicCommandOpcode::DmeSet as u32 && attribute == PA_PWRMODE;
+                    let (code, value) = match (opcode, attribute) {
+                        (GET, PA_AVAILTXDATALANES | PA_AVAILRXDATALANES) => (0, 2),
+                        (GET, PA_CONNECTEDTXDATALANES) => (0, 2),
+                        (GET, PA_CONNECTEDRXDATALANES) => (0, 1),
+                        (PEER_GET, PA_AVAILTXDATALANES) => (peer_code, peer_value),
+                        (_, PA_MAXRXHSGEAR) => (0, 4),
+                        _ => (0, 0),
+                    };
+                    complete_uic_command(&mut regs, code, value, |is| {
+                        if power_mode {
+                            is.set_uic_power_mode_status(true);
+                        }
+                    });
+                }
+                records
+            });
+
+            let mut mgr = DeviceManager::new(HostQuirks::default());
+            let res = mgr
+                .init_uic_power_mode_with_policy(&processor, None, DegradedLanePolicy::Reject)
+                .await;
+            done.store(true, Ordering::Release);
+            let records = hardware.join().unwrap();
+
+            assert_eq!(res, Ok(PowerModeOutcome::Configured));
+            assert!(
+                records.iter().any(|r| r.opcode == PEER_GET && r.attribute == PA_AVAILTXDATALANES)
+            );
+            assert_eq!(
+                uic_written(&records, UicCommandOpcode::DmeSet, PA_ACTIVETXDATALANES),
+                Some(1)
+            );
+            assert_eq!(
+                uic_written(&records, UicCommandOpcode::DmeSet, PA_ACTIVERXDATALANES),
+                Some(1)
+            );
+            assert_eq!(mgr.asymmetric_lane_warning_count.load(Ordering::SeqCst), 1);
+        }
     }
 
     #[fuchsia::test]
@@ -1676,13 +2249,19 @@ mod tests {
         // bRefClkFreq read + write, bActiveICCLevel write.
         let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 3, |_| {});
         // 8 timing quirk commands (4 base gets + host PA_TActivate + peer PA_TActivate +
-        // PA_Hibern8Time get/set) + 22 HS-G4 power mode commands.
+        // PA_Hibern8Time get/set) + 24 HS-G4 power mode commands.
         let hardware = fake_uic_device(
             &mmio_vmo,
             hcs,
             UNIPRO_TIMING_QUIRK_UIC_COMMANDS + 4 + POWER_MODE_CHANGE_UIC_COMMANDS_G4,
             |op, attr| match (op, attr) {
-                (_, PA_AVAILTXDATALANES | PA_AVAILRXDATALANES) => 2,
+                (
+                    _,
+                    PA_AVAILTXDATALANES
+                    | PA_AVAILRXDATALANES
+                    | PA_CONNECTEDTXDATALANES
+                    | PA_CONNECTEDRXDATALANES,
+                ) => 2,
                 (_, PA_MAXRXHSGEAR) => 4,
                 (GET, PA_TACTIVATE) => 1,
                 (_, PA_TACTIVATE) => 2,
@@ -1720,7 +2299,13 @@ mod tests {
             hcs,
             2 + POWER_MODE_CHANGE_UIC_COMMANDS_G4,
             |op, attr| match (op, attr) {
-                (_, PA_AVAILTXDATALANES | PA_AVAILRXDATALANES) => 2,
+                (
+                    _,
+                    PA_AVAILTXDATALANES
+                    | PA_AVAILRXDATALANES
+                    | PA_CONNECTEDTXDATALANES
+                    | PA_CONNECTEDRXDATALANES,
+                ) => 2,
                 (_, PA_MAXRXHSGEAR) => 4,
                 (GET, PA_TACTIVATE) => 2,
                 (_, PA_TACTIVATE) => 3,
@@ -1772,7 +2357,13 @@ mod tests {
                     let arg3 = UicCommandArgument3Reg::read(&regs).0;
                     records.push(UicRecord { opcode, attribute: attr, arg3 });
                     let (result_code, value) = match (opcode, attr) {
-                        (_, PA_AVAILTXDATALANES | PA_AVAILRXDATALANES) => (0, 2),
+                        (
+                            _,
+                            PA_AVAILTXDATALANES
+                            | PA_AVAILRXDATALANES
+                            | PA_CONNECTEDTXDATALANES
+                            | PA_CONNECTEDRXDATALANES,
+                        ) => (0, 2),
                         (_, PA_MAXRXHSGEAR) => (0, 4),
                         _ => respond(opcode, attr),
                     };

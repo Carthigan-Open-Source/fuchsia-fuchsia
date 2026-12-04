@@ -962,17 +962,31 @@ impl<M: Mmio> UfsController<M> {
         result
     }
 
+    /// Sends a UIC command that completes through `IS.UCCS` with a custom `timeout`. Concurrent
+    /// commands are serialized.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidParameter` for hibernate commands, `Timeout`, or `UicError`.
+    pub async fn send_uic_command_with_timeout(
+        &self,
+        command: &UicCommand,
+        timeout: zx::MonotonicDuration,
+    ) -> Result<u32, UfsError> {
+        if !command.opcode.completes_with_uccs() {
+            return Err(UfsError::InvalidParameter);
+        }
+        let _busy = self.issue_uic_with_guard(command, timeout, |_| {}).await?;
+        self.poll_uic_completion(command.opcode, timeout).await
+    }
+
     /// Sends a UIC command that completes through `IS.UCCS`. Concurrent commands are serialized.
     ///
     /// # Errors
     ///
     /// Returns `InvalidParameter` for hibernate commands, `Timeout`, or `UicError`.
     pub async fn send_uic_command(&self, command: &UicCommand) -> Result<u32, UfsError> {
-        if !command.opcode.completes_with_uccs() {
-            return Err(UfsError::InvalidParameter);
-        }
-        let _busy = self.issue_uic_with_guard(command, HOST_CONTROLLER_TIMEOUT, |_| {}).await?;
-        self.poll_uic_completion(command.opcode, HOST_CONTROLLER_TIMEOUT).await
+        self.send_uic_command_with_timeout(command, HOST_CONTROLLER_TIMEOUT).await
     }
 
     /// Runs `DME_LINKSTARTUP` up to [`LINK_STARTUP_ATTEMPTS`] times until it succeeds and

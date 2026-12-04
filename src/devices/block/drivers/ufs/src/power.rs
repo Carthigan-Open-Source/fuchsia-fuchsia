@@ -63,7 +63,7 @@ use crate::constants::{
     POWER_STEP_STALL_WARN, UFS_DEVICE_WLUN,
 };
 use crate::controller::{RegisterAccess, UfsController};
-use crate::device_manager::{DeviceManager, UfsPowerMode};
+use crate::device_manager::{DegradedLanePolicy, DeviceManager, PowerModeOutcome, UfsPowerMode};
 use crate::inspect::{LinkState, record_elapsed_us};
 use crate::query::{Attribute, Flag};
 use crate::scsi::{ScsiOpcode, StartStopPowerCondition};
@@ -904,21 +904,41 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         bring_up
     }
 
-    /// Switches the link to high-speed mode during initial bring-up, resetting the hardware once
-    /// if the switch fails.
+    /// Switches the link to high-speed mode during initial bring-up, resetting once on failure.
     ///
-    /// Counts the retry in `bring_up_retries`. If the hardware reset also fails, leaves the host
-    /// controller disabled (`HCE = 0`) and returns the error.
+    /// 1. Run [`DeviceManager::init_uic_power_mode_with_policy`] with
+    ///    [`DegradedLanePolicy::Reject`]. Return `Ok(())` on [`PowerModeOutcome::Configured`].
+    /// 2. On error or [`PowerModeOutcome::DegradedLink`], increment `bring_up_retries` and run
+    ///    one hardware reset (`reset_hardware`). Both failure paths share this single retry.
+    /// 3. During the reset, [`Self::restore_config`] calls [`DeviceManager::init_uic_power_mode`]
+    ///    ([`DegradedLanePolicy::Accept`]), which warns and boots on symmetric connected lanes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reset error if the retry fails. If the bus or PHY vote fails, the reset
+    /// returns before it stops the controller. Any later failure leaves `HCE = 0`, unless the
+    /// stop itself fails.
     pub async fn init_uic_power_mode_or_reset(&mut self) -> Result<(), UfsError> {
-        if let Err(err) = self.inner.manager.init_uic_power_mode(self.processor, self.phy).await {
-            warn!(
-                err:%;
-                "Initial high-speed gear switch failed; resetting the hardware once"
-            );
-            self.inspect().bring_up_retries.add(1);
-            self.reset_hardware().await?;
+        match self
+            .inner
+            .manager
+            .init_uic_power_mode_with_policy(self.processor, self.phy, DegradedLanePolicy::Reject)
+            .await
+        {
+            Ok(PowerModeOutcome::Configured) => Ok(()),
+            Ok(PowerModeOutcome::DegradedLink) => {
+                self.inspect().bring_up_retries.add(1);
+                self.reset_hardware().await
+            }
+            Err(err) => {
+                warn!(
+                    err:%;
+                    "Initial high-speed gear switch failed; resetting the hardware once"
+                );
+                self.inspect().bring_up_retries.add(1);
+                self.reset_hardware().await
+            }
         }
-        Ok(())
     }
 
     /// Finishes returning to `Active` after the device and link are awake.
@@ -1260,9 +1280,9 @@ pub mod tests {
     use super::*;
     use crate::DriverMmio;
     use crate::constants::{
-        AUTO_HIBERNATE_TIMER_US, LINK_STARTUP_ATTEMPTS, PA_AVAILRXDATALANES, PA_AVAILTXDATALANES,
-        PA_CONNECTEDRXDATALANES, PA_CONNECTEDTXDATALANES, PA_MAXRXHSGEAR, PA_PWRMODE,
-        START_STOP_POWER_CONDITION_SHIFT,
+        AUTO_HIBERNATE_TIMER_US, LINK_STARTUP_ATTEMPTS, PA_ACTIVERXDATALANES, PA_ACTIVETXDATALANES,
+        PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_CONNECTEDRXDATALANES, PA_CONNECTEDTXDATALANES,
+        PA_MAXRXHSGEAR, PA_PWRMODE, START_STOP_POWER_CONDITION_SHIFT,
     };
     use crate::power_worker::tests::spawn_test_power_worker_with_timeouts;
     use crate::query::{QueryOpcode, RefClkFreq};
@@ -1270,7 +1290,7 @@ pub mod tests {
     use crate::registers::{
         AutoHibernateIdleTimerReg, CapabilityReg, HostControllerEnableReg, HostControllerStatusReg,
         InterruptEnableReg, InterruptStatusReg, PowerModeStatus, UicCommandArgument1Reg,
-        UtrListRunStopReg,
+        UicCommandArgument3Reg, UtrListRunStopReg,
     };
     use crate::request_list::SlotState;
     use crate::scsi::{ScsiOpcode, StartStopPowerCondition};
@@ -2240,7 +2260,6 @@ pub mod tests {
                 RefClkFreq::Freq38_4MHz as u32,
             );
             let mut pwr_mode_failures = 0;
-            let mut diag_reads = 0;
             loop {
                 assert!(
                     wait_until(|| uic_opcode(&uic_regs) != 0),
@@ -2265,12 +2284,7 @@ pub mod tests {
                 };
                 complete_uic_command(&mut uic_regs, code, value, |_| {});
                 if pwr_mode_failures == LINK_STARTUP_ATTEMPTS {
-                    if matches!(attr, PA_CONNECTEDTXDATALANES | PA_CONNECTEDRXDATALANES) {
-                        diag_reads += 1;
-                    }
-                    if diag_reads == 2 {
-                        break;
-                    }
+                    break;
                 }
             }
             // Attempt 2: full reset from `DME_LINKSTARTUP` succeeds in HS-G4.
@@ -3954,7 +3968,6 @@ pub mod tests {
         fail_attempts: u32,
     ) {
         let mut pwr_mode_calls = 0u32;
-        let mut diag_reads = 0u32;
         loop {
             assert!(wait_until(|| uic_opcode(uic_regs) != 0), "UIC power-mode command not issued");
             let opcode = uic_opcode(uic_regs);
@@ -3978,6 +3991,9 @@ pub mod tests {
                 pwr_mode_calls += 1;
                 if pwr_mode_calls <= fail_attempts {
                     complete_uic_command(uic_regs, 2, 0, |_| {});
+                    if pwr_mode_calls == LINK_STARTUP_ATTEMPTS {
+                        break;
+                    }
                     continue;
                 }
             }
@@ -3986,14 +4002,6 @@ pub mod tests {
                     is.set_uic_power_mode_status(true);
                 }
             });
-            if pwr_mode_calls == LINK_STARTUP_ATTEMPTS
-                && matches!(attr, PA_CONNECTEDTXDATALANES | PA_CONNECTEDRXDATALANES)
-            {
-                diag_reads += 1;
-                if diag_reads == 2 {
-                    break;
-                }
-            }
             if is_pwr_mode {
                 break;
             }
@@ -4175,5 +4183,507 @@ pub mod tests {
         drop(p);
         drop(power);
         phy_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_power_down_resume_clamps_asymmetric_lanes_symmetrically() {
+        let (mmio_vmo, processor) = create_test_processor();
+        processor.controller().with_mmio(|mmio| mmio.store32(HostControllerEnableReg::OFFSET, 1));
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_DEVICE_PRESENT;
+        let mut uic_regs = uic_hardware(&mmio_vmo, hcs);
+        let (phy_proxy, _phy_calls, phy_task) = fake_phy(0);
+
+        let hardware = thread::spawn(move || {
+            // 1. Initial boot negotiates 2 TX / 2 RX at HS-G4.
+            answer_uic_power_mode_attempt(&mut uic_regs, 4, 0);
+            // 2. `PowerDown` suspend, then resume with asymmetric 2 TX / 1 RX connected lanes.
+            answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::PowerDown);
+            answer_link_startup_and_nop_out(&mut utp, &mut uic_regs);
+            answer_admin_query(&mut utp, QueryOpcode::SetFlag, Flag::DeviceInit as u8);
+            answer_admin_query(&mut utp, QueryOpcode::ReadFlag, Flag::DeviceInit as u8);
+            answer_start_stop_unit(&mut utp, StartStopPowerCondition::Active);
+            answer_admin_query_val(
+                &mut utp,
+                QueryOpcode::ReadAttribute,
+                Attribute::RefClkFreq as u8,
+                RefClkFreq::Freq38_4MHz as u32,
+            );
+            let mut resume_dme_sets = Vec::new();
+            loop {
+                assert!(
+                    wait_until(|| uic_opcode(&uic_regs) != 0),
+                    "UIC power-mode command not issued"
+                );
+                let opcode = uic_opcode(&uic_regs);
+                let attr = UicCommandArgument1Reg::read(&uic_regs).mib_attribute() as u16;
+                let arg3 = UicCommandArgument3Reg::read(&uic_regs).value();
+                if opcode == UicCommandOpcode::DmeSet as u32 {
+                    resume_dme_sets.push((attr, arg3));
+                }
+                let value = match attr {
+                    PA_AVAILTXDATALANES | PA_AVAILRXDATALANES | PA_CONNECTEDTXDATALANES => 2,
+                    PA_CONNECTEDRXDATALANES => 1,
+                    PA_MAXRXHSGEAR => 4,
+                    _ => 0,
+                };
+                let is_pwr_mode = opcode == UicCommandOpcode::DmeSet as u32 && attr == PA_PWRMODE;
+                complete_uic_command(&mut uic_regs, 0, value, |is| {
+                    if is_pwr_mode {
+                        is.set_uic_power_mode_status(true);
+                    }
+                });
+                if is_pwr_mode {
+                    break;
+                }
+            }
+            answer_admin_query(
+                &mut utp,
+                QueryOpcode::WriteAttribute,
+                Attribute::ActiveIccLevel as u8,
+            );
+            crate::testing::answer_tur(&mut utp, crate::constants::UFS_DEVICE_WLUN);
+            answer_admin_query(&mut utp, QueryOpcode::SetFlag, Flag::BackgroundOpsEn as u8);
+            resume_dme_sets
+        });
+
+        let inspector = inspect::Inspector::default();
+        let ufs_node = inspector.root().create_child("ufs");
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.power_down_supported = true;
+        mgr.init_inspect(&ufs_node);
+        inspector.root().record(ufs_node);
+        let asym_warnings = Arc::clone(&mgr.asymmetric_lane_warning_count);
+        let power = PowerControl::new(
+            mgr,
+            Arc::clone(&processor),
+            Some(phy_proxy),
+            TestPowerHooks::default(),
+        );
+        let mut p = power.lock().await;
+        p.enable_interrupts();
+
+        assert_eq!(p.init_uic_power_mode(&processor, None).await, Ok(()));
+        assert_eq!(asym_warnings.load(Ordering::SeqCst), 0);
+        assert_data_tree!(inspector, root: {
+            ufs: contains {
+                controller: contains {
+                    unipro: contains {
+                        PA_ActiveTxDataLanes: 2u64,
+                        PA_ActiveRxDataLanes: 2u64,
+                    },
+                },
+            }
+        });
+
+        assert_eq!(p.suspend().await, Ok(()));
+        p.resume().await;
+        let resume_dme_sets = hardware.join().unwrap();
+
+        assert!(resume_dme_sets.contains(&(PA_ACTIVETXDATALANES, 1)));
+        assert!(resume_dme_sets.contains(&(PA_ACTIVERXDATALANES, 1)));
+        assert_eq!(asym_warnings.load(Ordering::SeqCst), 1);
+        assert_data_tree!(inspector, root: {
+            ufs: contains {
+                controller: contains {
+                    unipro: contains {
+                        PA_ActiveTxDataLanes: 1u64,
+                        PA_ActiveRxDataLanes: 1u64,
+                    },
+                },
+            }
+        });
+
+        drop(p);
+        drop(power);
+        phy_task.await;
+    }
+
+    #[derive(Clone, Copy)]
+    struct FakeBringUpLink {
+        avail_tx: u32,
+        avail_rx: u32,
+        conn_tx: u32,
+        conn_rx: u32,
+        fail_pwr_mode_attempts: u32,
+    }
+
+    struct BringUpTrace {
+        uic_regs: DriverMmio,
+        link_startups: usize,
+        attempt_cmds: Vec<(usize, u32, u16, u32)>,
+    }
+
+    /// Drives initial bring-up and an optional `reset_hardware()` retry until `done` is set.
+    fn spawn_bring_up_hardware(
+        mut utp: FakeUtp,
+        mut uic_regs: DriverMmio,
+        attempts: [FakeBringUpLink; 2],
+        done: Arc<std::sync::atomic::AtomicBool>,
+    ) -> thread::JoinHandle<BringUpTrace> {
+        thread::spawn(move || {
+            let mut attempt_idx = 0usize;
+            let mut link_startups = 0usize;
+            let mut pwr_mode_calls = 0u32;
+            let mut attempt_cmds = Vec::new();
+            loop {
+                let opcode = uic_opcode(&uic_regs);
+                if opcode == 0 {
+                    if done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_micros(50));
+                    continue;
+                }
+                if opcode == UicCommandOpcode::DmeLinkStartup as u32 {
+                    link_startups += 1;
+                    attempt_idx = link_startups.min(attempts.len() - 1);
+                    pwr_mode_calls = 0;
+                    complete_uic_command(&mut uic_regs, 0, 0, |_| {});
+                    assert!(utp.wait_for_doorbell(ADMIN_SLOT), "NOP OUT not issued");
+                    utp.complete(
+                        ADMIN_SLOT,
+                        crate::testing::nop_in(ADMIN_SLOT).as_bytes(),
+                        OCS_SUCCESS,
+                    );
+                    answer_admin_query(&mut utp, QueryOpcode::SetFlag, Flag::DeviceInit as u8);
+                    answer_admin_query(&mut utp, QueryOpcode::ReadFlag, Flag::DeviceInit as u8);
+                    answer_start_stop_unit(&mut utp, StartStopPowerCondition::Active);
+                    answer_admin_query_val(
+                        &mut utp,
+                        QueryOpcode::ReadAttribute,
+                        Attribute::RefClkFreq as u8,
+                        RefClkFreq::Freq38_4MHz as u32,
+                    );
+                    continue;
+                }
+                let attr = UicCommandArgument1Reg::read(&uic_regs).mib_attribute() as u16;
+                let arg3 = UicCommandArgument3Reg::read(&uic_regs).value();
+                attempt_cmds.push((attempt_idx, opcode, attr, arg3));
+                let cfg = attempts[attempt_idx];
+                let value = match attr {
+                    PA_AVAILTXDATALANES => cfg.avail_tx,
+                    PA_AVAILRXDATALANES => cfg.avail_rx,
+                    PA_CONNECTEDTXDATALANES => cfg.conn_tx,
+                    PA_CONNECTEDRXDATALANES => cfg.conn_rx,
+                    PA_MAXRXHSGEAR => 4,
+                    _ => 0,
+                };
+                let is_pwr_mode = opcode == UicCommandOpcode::DmeSet as u32 && attr == PA_PWRMODE;
+                if is_pwr_mode {
+                    pwr_mode_calls += 1;
+                    if pwr_mode_calls <= cfg.fail_pwr_mode_attempts {
+                        complete_uic_command(&mut uic_regs, 2, 0, |_| {});
+                        continue;
+                    }
+                }
+                complete_uic_command(&mut uic_regs, 0, value, |is| {
+                    if is_pwr_mode {
+                        is.set_uic_power_mode_status(true);
+                    }
+                });
+                if is_pwr_mode && link_startups > 0 {
+                    answer_admin_query(
+                        &mut utp,
+                        QueryOpcode::WriteAttribute,
+                        Attribute::ActiveIccLevel as u8,
+                    );
+                    crate::testing::answer_tur(&mut utp, crate::constants::UFS_DEVICE_WLUN);
+                }
+            }
+            BringUpTrace { uic_regs, link_startups, attempt_cmds }
+        })
+    }
+
+    #[fuchsia::test]
+    async fn test_initial_bring_up_degraded_lanes_resets_once_and_recovers() {
+        let (mmio_vmo, processor) = create_test_processor();
+        processor.controller().with_mmio(|mmio| mmio.store32(HostControllerEnableReg::OFFSET, 1));
+        let utp = fake_utp(&mmio_vmo, &processor);
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_DEVICE_PRESENT;
+        let uic_regs = uic_hardware(&mmio_vmo, hcs);
+        let (phy_proxy, _phy_calls, phy_task) = fake_phy(0);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let hw = spawn_bring_up_hardware(
+            utp,
+            uic_regs,
+            [
+                FakeBringUpLink {
+                    avail_tx: 2,
+                    avail_rx: 2,
+                    conn_tx: 2,
+                    conn_rx: 1,
+                    fail_pwr_mode_attempts: 0,
+                },
+                FakeBringUpLink {
+                    avail_tx: 2,
+                    avail_rx: 2,
+                    conn_tx: 2,
+                    conn_rx: 2,
+                    fail_pwr_mode_attempts: 0,
+                },
+            ],
+            Arc::clone(&done),
+        );
+
+        let inspector = inspect::Inspector::default();
+        let ufs_node = inspector.root().create_child("ufs");
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.init_inspect(&ufs_node);
+        inspector.root().record(ufs_node);
+        let power = PowerControl::new(
+            mgr,
+            Arc::clone(&processor),
+            Some(phy_proxy),
+            TestPowerHooks::default(),
+        );
+        let mut p = power.lock().await;
+        p.enable_interrupts();
+        let res = p.init_uic_power_mode_or_reset().await;
+        done.store(true, Ordering::Release);
+        let trace = hw.join().unwrap();
+
+        assert_eq!(res, Ok(()));
+        assert_eq!(trace.link_startups, 1);
+        assert!(HostControllerEnableReg::read(&trace.uic_regs).host_controller_enable());
+        assert_eq!(p.register_access(), RegisterAccess::Reachable);
+        // Attempt 0 aborted before writing PA_Active* or PA_PWRMode.
+        assert!(trace.attempt_cmds.iter().all(|&(attempt, op, attr, _)| {
+            attempt != 0
+                || op != UicCommandOpcode::DmeSet as u32
+                || !matches!(attr, PA_ACTIVETXDATALANES | PA_ACTIVERXDATALANES | PA_PWRMODE)
+        }));
+        assert_data_tree!(inspector, root: {
+            ufs: contains {
+                reset_failures: 0u64,
+                bring_up_retries: 1u64,
+                controller: contains {
+                    unipro: contains {
+                        PA_ActiveTxDataLanes: 2u64,
+                        PA_ActiveRxDataLanes: 2u64,
+                        PA_TxGear: 4u64,
+                    },
+                },
+            }
+        });
+        drop(p);
+        drop(power);
+        phy_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_initial_bring_up_persistently_degraded_lanes_continues_after_one_reset() {
+        let (mmio_vmo, processor) = create_test_processor();
+        processor.controller().with_mmio(|mmio| mmio.store32(HostControllerEnableReg::OFFSET, 1));
+        let utp = fake_utp(&mmio_vmo, &processor);
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_DEVICE_PRESENT;
+        let uic_regs = uic_hardware(&mmio_vmo, hcs);
+        let (phy_proxy, _phy_calls, phy_task) = fake_phy(0);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let degraded = FakeBringUpLink {
+            avail_tx: 2,
+            avail_rx: 2,
+            conn_tx: 2,
+            conn_rx: 1,
+            fail_pwr_mode_attempts: 0,
+        };
+
+        let hw = spawn_bring_up_hardware(utp, uic_regs, [degraded, degraded], Arc::clone(&done));
+
+        let inspector = inspect::Inspector::default();
+        let ufs_node = inspector.root().create_child("ufs");
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.init_inspect(&ufs_node);
+        inspector.root().record(ufs_node);
+        let asym_warnings = Arc::clone(&mgr.asymmetric_lane_warning_count);
+        let power = PowerControl::new(
+            mgr,
+            Arc::clone(&processor),
+            Some(phy_proxy),
+            TestPowerHooks::default(),
+        );
+        let mut p = power.lock().await;
+        p.enable_interrupts();
+        let res = p.init_uic_power_mode_or_reset().await;
+        done.store(true, Ordering::Release);
+        let trace = hw.join().unwrap();
+
+        assert_eq!(res, Ok(()));
+        assert_eq!(trace.link_startups, 1);
+        assert!(HostControllerEnableReg::read(&trace.uic_regs).host_controller_enable());
+        assert!(trace.attempt_cmds.contains(&(
+            1,
+            UicCommandOpcode::DmeSet as u32,
+            PA_ACTIVETXDATALANES,
+            1
+        )));
+        assert!(trace.attempt_cmds.contains(&(
+            1,
+            UicCommandOpcode::DmeSet as u32,
+            PA_ACTIVERXDATALANES,
+            1
+        )));
+        assert_eq!(asym_warnings.load(Ordering::SeqCst), 1);
+        assert_data_tree!(inspector, root: {
+            ufs: contains {
+                reset_failures: 0u64,
+                bring_up_retries: 1u64,
+                controller: contains {
+                    unipro: contains {
+                        PA_ActiveTxDataLanes: 1u64,
+                        PA_ActiveRxDataLanes: 1u64,
+                        PA_TxGear: 4u64,
+                    },
+                },
+            }
+        });
+        drop(p);
+        drop(power);
+        phy_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_initial_bring_up_shared_retry_budget() {
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal) | HCS_DEVICE_PRESENT;
+
+        // Case A: first switch fails `PA_PWRMode` on 2 lanes and uses the single reset. The
+        // retry connects 2 TX / 1 RX lanes and boots on 1 symmetric lane.
+        let (mmio_vmo, processor) = create_test_processor();
+        processor.controller().with_mmio(|mmio| mmio.store32(HostControllerEnableReg::OFFSET, 1));
+        let utp = fake_utp(&mmio_vmo, &processor);
+        let uic_regs = uic_hardware(&mmio_vmo, hcs);
+        let (phy_proxy, _phy_calls, phy_task) = fake_phy(0);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hw = spawn_bring_up_hardware(
+            utp,
+            uic_regs,
+            [
+                FakeBringUpLink {
+                    avail_tx: 2,
+                    avail_rx: 2,
+                    conn_tx: 2,
+                    conn_rx: 2,
+                    fail_pwr_mode_attempts: LINK_STARTUP_ATTEMPTS,
+                },
+                FakeBringUpLink {
+                    avail_tx: 2,
+                    avail_rx: 2,
+                    conn_tx: 2,
+                    conn_rx: 1,
+                    fail_pwr_mode_attempts: 0,
+                },
+            ],
+            Arc::clone(&done),
+        );
+        let inspector = inspect::Inspector::default();
+        let ufs_node = inspector.root().create_child("ufs");
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.init_inspect(&ufs_node);
+        inspector.root().record(ufs_node);
+        let asym_warnings = Arc::clone(&mgr.asymmetric_lane_warning_count);
+        let power = PowerControl::new(
+            mgr,
+            Arc::clone(&processor),
+            Some(phy_proxy),
+            TestPowerHooks::default(),
+        );
+        let mut p = power.lock().await;
+        p.enable_interrupts();
+        let res = p.init_uic_power_mode_or_reset().await;
+        done.store(true, Ordering::Release);
+        let trace = hw.join().unwrap();
+        assert_eq!(res, Ok(()));
+        assert_eq!(trace.link_startups, 1);
+        assert!(trace.attempt_cmds.contains(&(
+            1,
+            UicCommandOpcode::DmeSet as u32,
+            PA_ACTIVETXDATALANES,
+            1
+        )));
+        assert!(trace.attempt_cmds.contains(&(
+            1,
+            UicCommandOpcode::DmeSet as u32,
+            PA_ACTIVERXDATALANES,
+            1
+        )));
+        assert_eq!(asym_warnings.load(Ordering::SeqCst), 1);
+        assert_data_tree!(inspector, root: {
+            ufs: contains {
+                reset_failures: 0u64,
+                bring_up_retries: 1u64,
+                controller: contains {
+                    unipro: contains {
+                        PA_ActiveTxDataLanes: 1u64,
+                        PA_ActiveRxDataLanes: 1u64,
+                    },
+                },
+            }
+        });
+        drop(p);
+        drop(power);
+        phy_task.await;
+
+        // Case B: first switch sees 2 TX / 1 RX lanes and uses the single reset. The retry
+        // fails `PA_PWRMode`, clears `HCE`, and fails bring-up with no second reset.
+        let (mmio_vmo2, processor2) = create_test_processor();
+        processor2.controller().with_mmio(|mmio| mmio.store32(HostControllerEnableReg::OFFSET, 1));
+        let utp2 = fake_utp(&mmio_vmo2, &processor2);
+        let uic_regs2 = uic_hardware(&mmio_vmo2, hcs);
+        let (phy_proxy2, _phy_calls2, phy_task2) = fake_phy(0);
+        let done2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hw2 = spawn_bring_up_hardware(
+            utp2,
+            uic_regs2,
+            [
+                FakeBringUpLink {
+                    avail_tx: 2,
+                    avail_rx: 2,
+                    conn_tx: 2,
+                    conn_rx: 1,
+                    fail_pwr_mode_attempts: 0,
+                },
+                FakeBringUpLink {
+                    avail_tx: 2,
+                    avail_rx: 2,
+                    conn_tx: 2,
+                    conn_rx: 2,
+                    fail_pwr_mode_attempts: LINK_STARTUP_ATTEMPTS,
+                },
+            ],
+            Arc::clone(&done2),
+        );
+        let inspector2 = inspect::Inspector::default();
+        let ufs_node2 = inspector2.root().create_child("ufs");
+        let mut mgr2 = DeviceManager::new(HostQuirks::default());
+        mgr2.init_inspect(&ufs_node2);
+        inspector2.root().record(ufs_node2);
+        let power2 = PowerControl::new(
+            mgr2,
+            Arc::clone(&processor2),
+            Some(phy_proxy2),
+            TestPowerHooks::default(),
+        );
+        let mut p2 = power2.lock().await;
+        p2.enable_interrupts();
+        let res2 = p2.init_uic_power_mode_or_reset().await;
+        done2.store(true, Ordering::Release);
+        let trace2 = hw2.join().unwrap();
+        assert_eq!(
+            res2,
+            Err(UfsError::UicError { opcode: UicCommandOpcode::DmeSet as u8, code: 2 })
+        );
+        assert_eq!(trace2.link_startups, 1);
+        assert!(!HostControllerEnableReg::read(&trace2.uic_regs).host_controller_enable());
+        assert_eq!(p2.register_access(), RegisterAccess::Off);
+        assert_data_tree!(inspector2, root: {
+            ufs: contains {
+                reset_failures: 0u64,
+                bring_up_retries: 1u64,
+            }
+        });
+        drop(p2);
+        drop(power2);
+        phy_task2.await;
     }
 }

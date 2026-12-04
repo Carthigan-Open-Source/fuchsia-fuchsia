@@ -11,8 +11,8 @@ use crate::DriverMmio;
 /// The admin command slot.
 pub use crate::constants::ADMIN_SLOT;
 use crate::constants::{
-    PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_MAXRXHSGEAR, PA_PWRMODE,
-    START_STOP_POWER_CONDITION_SHIFT, UFS_DEVICE_WLUN,
+    PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_CONNECTEDRXDATALANES, PA_CONNECTEDTXDATALANES,
+    PA_MAXRXHSGEAR, PA_PWRMODE, START_STOP_POWER_CONDITION_SHIFT, UFS_DEVICE_WLUN,
 };
 use crate::controller::UfsController;
 use crate::device_manager::DeviceManager;
@@ -188,9 +188,9 @@ pub fn create_test_device_manager(fake_ufs: &FakeUfs) -> DeviceManager {
     device_manager
 }
 
-/// UIC commands issued by `DeviceManager::init_uic_power_mode` for an HS-G4 link: 3 `DME_GET`s, 1
+/// UIC commands issued by `DeviceManager::init_uic_power_mode` for an HS-G4 link: 5 `DME_GET`s, 1
 /// `DME_PEER_GET`, 17 `DME_SET`s (HS-G4 adds `PA_TxHsAdaptType`) and the `PA_PWRMode` set.
-pub const POWER_MODE_CHANGE_UIC_COMMANDS_G4: usize = 22;
+pub const POWER_MODE_CHANGE_UIC_COMMANDS_G4: usize = 24;
 
 /// Link capabilities for [`fake_uic_device`]: 2 lanes, local HS-G`local_gear` and peer
 /// HS-G`peer_gear`.
@@ -199,7 +199,10 @@ pub fn link_capabilities(
     peer_gear: u32,
 ) -> impl Fn(u32, u16) -> u32 + Send + 'static {
     move |opcode, attribute| match attribute {
-        PA_AVAILTXDATALANES | PA_AVAILRXDATALANES => 2,
+        PA_AVAILTXDATALANES
+        | PA_AVAILRXDATALANES
+        | PA_CONNECTEDTXDATALANES
+        | PA_CONNECTEDRXDATALANES => 2,
         PA_MAXRXHSGEAR if opcode == UicCommandOpcode::DmePeerGet as u32 => peer_gear,
         PA_MAXRXHSGEAR => local_gear,
         _ => 0,
@@ -446,7 +449,10 @@ pub fn complete_reinit_after_nop_out(utp: &mut FakeUtp, uic_regs: &mut DriverMmi
         let opcode = uic_opcode(uic_regs);
         let attr = UicCommandArgument1Reg::read(uic_regs).mib_attribute() as u16;
         let value = match attr {
-            PA_AVAILTXDATALANES | PA_AVAILRXDATALANES => 2,
+            PA_AVAILTXDATALANES
+            | PA_AVAILRXDATALANES
+            | PA_CONNECTEDTXDATALANES
+            | PA_CONNECTEDRXDATALANES => 2,
             PA_MAXRXHSGEAR => 4,
             _ => 0,
         };
