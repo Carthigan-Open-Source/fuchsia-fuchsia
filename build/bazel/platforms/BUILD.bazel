@@ -51,8 +51,6 @@ _flags_for_linux_starnix_arm64 = platform_flags_map["linux_starnix_arm64"]
 
 _flags_for_linux_starnix_riscv64 = platform_flags_map["linux_starnix_riscv64"]
 
-_flags_for_linux_starnix_arm = platform_flags_map["linux_starnix_arm"]
-
 _flags_for_fuchsia_sdk_x64 = platform_flags_map["fuchsia_sdk_x64"]
 
 _flags_for_fuchsia_sdk_arm64 = platform_flags_map["fuchsia_sdk_arm64"]
@@ -253,27 +251,6 @@ platform(
 # linux_starnix_arm64, including the vDSO's dependencies.
 _linux_starnix_arm64_extra_flags = ["--copt=-mno-outline-atomics"]
 
-# GN builds the arch32 vDSO in its bionic_arm toolchain, whose
-# //src/starnix/toolchain/config:bionic config applies //build/config/arm
-# (c_family_flags, so both compiler and linker flags) and
-# -fasynchronous-unwind-tables to all code, including the vDSO's dependencies.
-# Keep in sync with those configs.
-_linux_starnix_arm_c_family_flags = [
-    "-march=armv7-a",
-    "-mhwdiv=arm,thumb",
-    "-mfloat-abi=hard",
-    "-mtune=generic",
-    "-fforce-enable-int128",
-]
-
-_linux_starnix_arm_extra_flags = [
-    "--copt=" + flag
-    for flag in _linux_starnix_arm_c_family_flags + ["-fasynchronous-unwind-tables"]
-] + [
-    "--linkopt=" + flag
-    for flag in _linux_starnix_arm_c_family_flags
-]
-
 # Linux platforms for binaries that run in Starnix, e.g. the Starnix vDSO.
 #
 # Unlike the linux_$cpu platforms above, which are used for host binaries,
@@ -283,9 +260,6 @@ _linux_starnix_arm_extra_flags = [
 # constraint value so that they never resolve to the host C++ toolchains (and
 # vice versa), see define_starnix_prebuilt_clang_cc_toolchains() in
 # //build/bazel/toolchains/clang/toolchains.bzl.
-#
-# linux_starnix_arm (32-bit arm) is only used to build the 32-bit ("arch32")
-# vDSO that arm64 devices ship for 32-bit Linux programs.
 platform(
     name = "linux_starnix_x64",
     constraint_values = [
@@ -316,17 +290,6 @@ platform(
         ":linux_flavor_starnix",
     ],
     flags = _flags_for_linux_starnix_riscv64,
-    visibility = ["//:__subpackages__"],
-)
-
-platform(
-    name = "linux_starnix_arm",
-    constraint_values = [
-        "@platforms//os:linux",
-        "@platforms//cpu:arm",
-        ":linux_flavor_starnix",
-    ],
-    flags = _flags_for_linux_starnix_arm + _linux_starnix_arm_extra_flags,
     visibility = ["//:__subpackages__"],
 )
 

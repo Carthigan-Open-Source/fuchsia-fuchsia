@@ -122,7 +122,7 @@ def define_starnix_prebuilt_clang_cc_toolchains(name, host_os, host_arch):
     bazel_os = to_bazel_os_name(host_os)
     bazel_arch = to_bazel_cpu_name(host_arch)
 
-    for target_arch in ("x64", "arm64", "riscv64", "arm"):
+    for target_arch in ("x64", "arm64", "riscv64"):
         # libc++'s target-specific __config_site is only part of
         # :libcxx_headers for the target tags listed in
         # @rules_fuchsia//common/platforms:utils.bzl, so add it here.

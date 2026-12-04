@@ -9,7 +9,7 @@ package(default_applicable_licenses = ["//:license"])
 # LINT.IfChange(arm_configs)
 
 # Platform baseline.
-# This tracks the minimum hardware requirements for aarch32 on starnix.
+# This tracks the minimum hardware requirements for aarch32.
 # Practically, this should see minimal to no use.
 
 compiler_build_flags(

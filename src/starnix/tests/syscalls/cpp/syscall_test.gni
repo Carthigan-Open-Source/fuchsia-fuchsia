@@ -171,6 +171,7 @@ template("syscall_test") {
   _host_test_label = "starnix_${target_name}_host"
   if (is_linux) {
     _test_deps += [
+      "//sdk/fidl/fuchsia.fs:fuchsia.fs_cpp",
       "//sdk/lib/fit",
       "//src/lib/files",
       "//src/lib/fxl",
@@ -180,9 +181,6 @@ template("syscall_test") {
       "//third_party/googletest:gtest",
       "//zircon/system/ulib/fbl",
     ]
-    if (current_cpu != "arm") {
-      _test_deps += [ "//sdk/fidl/fuchsia.fs:fuchsia.fs_cpp" ]
-    }
     _test_configs = [
       "//build/config:rtti",
       "//build/config:thread_safety_annotations",

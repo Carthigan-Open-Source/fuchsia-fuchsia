@@ -633,12 +633,9 @@ standard binary rules (`fx_cc_binary()`, `fx_cc_test_binary()`, `cc_binary()`,
     `bazel2gn` automatically wraps the binary in
     `if (is_linux && !is_host) { ... }` in `BUILD.gn` (unless an OS constraint
     such as `"//build/bazel/platforms:linux_flavor_starnix"` is already
-    specified in `target_compatible_with`), and passes `bin_output_name` /
-    `arch32_bin_output_name` to `linux_resource()` whenever the GN binary's
-    output filename differs from its target name.
-*   `arch32_src = select({"@platforms//cpu:arm64": ":<bin32>",
-    "//conditions:default": None})` with `arch32_dest` syncs to an
-    `if (target_cpu == "arm64") { ... }` block inside `linux_resource()`.
+    specified in `target_compatible_with`), and passes `bin_output_name` to
+    `linux_resource()` whenever the GN binary's output filename differs from
+    its target name.
 
 ```bzl
 fx_cc_binary(

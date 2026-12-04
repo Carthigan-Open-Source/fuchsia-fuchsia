@@ -44,12 +44,10 @@ Exact conformance to Linux ABI and kernel semantics is required.
   - When leaving unimplemented Linux flags or behavior as a stub, record it with
     `track_stub!(TODO("https://fxbug.dev/..."), "...")` from `starnix_logging`
     rather than failing silently.
-- **Architecture & 32-bit/64-bit Compatibility (`arch32`)**:
-  - Distinguish 64-bit (`uapi::*`) vs. 32-bit (`uapi::arch32::*`) UAPI layouts
-    (`x86_64`, `aarch64`, `riscv64` vs. 32-bit `arm`).
-  - Use `MultiArchUserRef<T64, T32>` and `MappingMultiArchUserRef<T, T64, T32>`
-    (from `starnix_uapi::user_address`) with `ArchSpecific::is_arch32()` to
-    handle pointer widths, struct alignment, and `time_t` / `timespec` sizes.
+- **Architecture-Specific UAPI**:
+  - Starnix only runs 64-bit Linux binaries (`x86_64`, `aarch64`, `riscv64`);
+    32-bit (`arch32`) binaries are not supported. Use the `uapi::*` layouts for
+    the target architecture and do not add 32-bit compatibility paths.
   - Use `UserValue<T>` (`starnix_uapi::user_value::UserValue`) to wrap untrusted
     scalar values passed from userspace before validation.
 - **Behavioral Edge Cases**:

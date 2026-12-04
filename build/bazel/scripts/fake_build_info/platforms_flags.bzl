@@ -15,7 +15,6 @@ platform_flags_map = {
     "linux_starnix_x64": ["--cpu=x86_64"],
     "linux_starnix_arm64": ["--cpu=aarch64"],
     "linux_starnix_riscv64": ["--cpu=riscv64"],
-    "linux_starnix_arm": ["--cpu=arm"],
     "fuchsia_sdk_x64": ["--cpu=x86_64"],
     "fuchsia_sdk_arm64": ["--cpu=aarch64"],
     "fuchsia_sdk_riscv64": ["--cpu=riscv64"],

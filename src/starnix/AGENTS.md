@@ -47,7 +47,7 @@ notes.
 - **Use `//src/starnix/lib/linux_uapi` for Linux UAPI types and constants**: Do
   not hand-define Linux UAPI constants or structs in `starnix_uapi` or
   kernel/module crates, and do not hand-edit the generated
-  `src/starnix/lib/linux_uapi/src/{arm,arm64,riscv64,x86_64}.rs` files. Add
+  `src/starnix/lib/linux_uapi/src/{arm64,riscv64,x86_64}.rs` files. Add
   missing `<linux/...>` headers to `src/starnix/lib/linux_uapi/wrapper.h` and
   regenerate via `./src/starnix/lib/linux_uapi/generate.py` from the checkout
   root (see `src/starnix/lib/linux_uapi/README.md`), in a dedicated preliminary

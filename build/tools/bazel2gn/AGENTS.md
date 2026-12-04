@@ -86,7 +86,7 @@ motivation, and comment annotations.
 -   [`linux_resource.go`](./linux_resource.go): Converts Starnix
     `linux_resource` targets into GN `linux_resource` targets (from
     `//src/starnix/build/linux_resource.gni`), propagates non-default same-file
-    binary output names (`bin_output_name` / `arch32_bin_output_name`), and
+    binary output names (`bin_output_name`), and
     auto-wraps same-file Linux binaries consumed exclusively by
     `linux_resource` in `if (is_linux && !is_host)`.
 -   [`resource.go`](./resource.go): Validates and converts `resource`,

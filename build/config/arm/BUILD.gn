@@ -7,7 +7,7 @@ import("//build/config/compiler_config.gni")
 # LINT.IfChange(arm_configs)
 
 # Platform baseline.
-# This tracks the minimum hardware requirements for aarch32 on starnix.
+# This tracks the minimum hardware requirements for aarch32.
 # Practically, this should see minimal to no use.
 compiler_config("arm") {
   c_family_flags = [

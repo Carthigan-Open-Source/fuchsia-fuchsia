@@ -14,35 +14,23 @@ import (
 )
 
 const (
-	// Internal keyword arguments attached by `resolveLinuxResourceTargets` when
+	// Internal keyword argument attached by `resolveLinuxResourceTargets` when
 	// a same-file binary target referenced by `linux_resource` produces a GN
 	// output file whose name differs from its target name. `$` is invalid in
-	// Starlark identifiers, so user `BUILD.bazel` files can never pass these.
-	internalBinOutputNameAttr       = "$bin_output_name"
-	internalArch32BinOutputNameAttr = "$arch32_bin_output_name"
+	// Starlark identifiers, so user `BUILD.bazel` files can never pass it.
+	internalBinOutputNameAttr = "$bin_output_name"
 )
 
 var (
 	allowedLinuxResourceAttrs = map[string]bool{
-		"name":                          true,
-		"src":                           true,
-		"dest":                          true,
-		"arch32_src":                    true,
-		"arch32_dest":                   true,
-		"testonly":                      true,
-		"visibility":                    true,
-		"tags":                          true,
-		"target_compatible_with":        true,
-		internalBinOutputNameAttr:       true,
-		internalArch32BinOutputNameAttr: true,
-	}
-
-	// Select conditions accepted on `arch32_src` (and `arch32_dest`) to guard
-	// 32-bit ARM Linux resources on arm64 Fuchsia builds.
-	arm64SelectConditions = map[string]bool{
-		"@platforms//cpu:arm64":                    true,
-		"@platforms//cpu:aarch64":                  true,
-		"//build/bazel/platforms:is_fuchsia_arm64": true,
+		"name":                    true,
+		"src":                     true,
+		"dest":                    true,
+		"testonly":                true,
+		"visibility":              true,
+		"tags":                    true,
+		"target_compatible_with":  true,
+		internalBinOutputNameAttr: true,
 	}
 
 	osTargetConstraints = map[string]bool{
@@ -75,8 +63,8 @@ func hasRawOutputNameAttr(rawAttrs []string) bool {
 // `linux_resource()` targets and their same-file Linux binaries convert cleanly
 // to GN:
 //
-//  1. Records `bin_output_name` / `arch32_bin_output_name` on each un-skipped
-//     `linux_resource()` whose `src` / `arch32_src` refers to an un-skipped
+//  1. Records `bin_output_name` on each un-skipped `linux_resource()` whose
+//     `src` refers to an un-skipped
 //     binary target in the same file with a non-default GN output filename
 //     (for example, `rustc_binary` with `crate_name` / `binary_name`, or
 //     `fx_cc_binary(linkshared = True)`).
@@ -132,15 +120,6 @@ func resolveLinuxResourceTargetsWithConfig(f *syntax.File, cfg *Config) error {
 					if !stmtSkipped {
 						if gnOut, exists := gnBins[binTarget]; exists && gnOut.allowRenamed && gnOut.outFile != binTarget {
 							extraArgs = append(extraArgs, attrExpr(internalBinOutputNameAttr, stringLiteral(gnOut.outFile)))
-						}
-					}
-				}
-			case "arch32_src":
-				if binTarget, ok := localTargetFromArch32Expr(kv, kv.Y); ok {
-					linuxResBins[binTarget] = true
-					if !stmtSkipped {
-						if gnOut, exists := gnBins[binTarget]; exists && gnOut.allowRenamed && gnOut.outFile != binTarget {
-							extraArgs = append(extraArgs, attrExpr(internalArch32BinOutputNameAttr, stringLiteral(gnOut.outFile)))
 						}
 					}
 				}
@@ -255,33 +234,6 @@ func localTargetFromLinuxResourceExpr(owner syntax.Node, expr syntax.Expr) (stri
 	return target, ok && target != ""
 }
 
-func localTargetFromArch32Expr(owner syntax.Node, expr syntax.Expr) (string, bool) {
-	unwrapped := unwrapParenExpr(expr)
-	if isSelectCall(unwrapped) {
-		sel := unwrapped.(*syntax.CallExpr)
-		if len(sel.Args) == 0 {
-			return "", false
-		}
-		dict, ok := unwrapParenExpr(sel.Args[0]).(*syntax.DictExpr)
-		if !ok {
-			return "", false
-		}
-		for _, item := range dict.List {
-			entry, ok := item.(*syntax.DictEntry)
-			if !ok {
-				continue
-			}
-			key, err := stringLiteralValue(entry.Key)
-			if err != nil || !arm64SelectConditions[key] {
-				continue
-			}
-			return localTargetFromLinuxResourceExpr(entry, entry.Value)
-		}
-		return "", false
-	}
-	return localTargetFromLinuxResourceExpr(owner, unwrapped)
-}
-
 func walkLocalLabelRefs(root syntax.Node, visit func(target string)) {
 	if root == nil {
 		return
@@ -352,8 +304,8 @@ func ensureLinuxTargetCompatibleWith(call *syntax.CallExpr) {
 // linuxResourceToGN converts a Bazel `linux_resource()` rule call to a GN
 // `linux_resource()` target (defined in //src/starnix/build/linux_resource.gni).
 func linuxResourceToGN(call *syntax.CallExpr) ([]string, error) {
-	var name, binOutputName, arch32BinOutputName string
-	var srcArg, destArg, arch32SrcArg, arch32DestArg *syntax.BinaryExpr
+	var name, binOutputName string
+	var srcArg, destArg *syntax.BinaryExpr
 	var testonlyArg, tagsArg, visArg *syntax.BinaryExpr
 	var wrappingConditions []string
 
@@ -390,14 +342,8 @@ func linuxResourceToGN(call *syntax.CallExpr) ([]string, error) {
 			srcArg = binaryExpr
 		case "dest":
 			destArg = binaryExpr
-		case "arch32_src":
-			arch32SrcArg = binaryExpr
-		case "arch32_dest":
-			arch32DestArg = binaryExpr
 		case internalBinOutputNameAttr:
 			binOutputName, _ = stringLiteralValue(binaryExpr.Y)
-		case internalArch32BinOutputNameAttr:
-			arch32BinOutputName, _ = stringLiteralValue(binaryExpr.Y)
 		case "testonly":
 			testonlyArg = binaryExpr
 		case "tags":
@@ -416,65 +362,19 @@ func linuxResourceToGN(call *syntax.CallExpr) ([]string, error) {
 		return nil, errors.New("missing `name` attribute in linux_resource")
 	}
 
-	hasSrc := false
-	var srcGN, destVal string
-	if srcArg != nil && !isNoneIdent(srcArg.Y) {
-		var err error
-		srcGN, err = linuxResourceLabelToGN(srcArg, srcArg.Y, "src", name)
-		if err != nil {
-			return nil, err
-		}
-		hasSrc = true
+	if srcArg == nil || isNoneIdent(srcArg.Y) {
+		return nil, fmt.Errorf("missing `src` attribute in linux_resource %q", name)
 	}
-	if hasSrc {
-		if destArg == nil {
-			return nil, fmt.Errorf("missing `dest` attribute in linux_resource %q", name)
-		}
-		var err error
-		destVal, err = validateLinuxResourceDest(destArg.Y, "dest", name)
-		if err != nil {
-			return nil, err
-		}
-	} else if destArg != nil {
-		return nil, fmt.Errorf("`dest` attribute in linux_resource %q requires `src`", name)
+	srcGN, err := linuxResourceLabelToGN(srcArg, srcArg.Y, "src", name)
+	if err != nil {
+		return nil, err
 	}
-
-	hasArch32 := false
-	arch32Conditional := false
-	var arch32SrcGN, arch32DestVal string
-	if arch32SrcArg != nil && !isNoneIdent(arch32SrcArg.Y) {
-		unwrapped := unwrapParenExpr(arch32SrcArg.Y)
-		if isSelectCall(unwrapped) {
-			var err error
-			arch32SrcGN, hasArch32, err = parseArch32SelectLabelToGN(unwrapped.(*syntax.CallExpr), name)
-			if err != nil {
-				return nil, err
-			}
-			arch32Conditional = true
-		} else {
-			var err error
-			arch32SrcGN, err = linuxResourceLabelToGN(arch32SrcArg, unwrapped, "arch32_src", name)
-			if err != nil {
-				return nil, err
-			}
-			hasArch32 = true
-		}
+	if destArg == nil {
+		return nil, fmt.Errorf("missing `dest` attribute in linux_resource %q", name)
 	}
-	if hasArch32 {
-		if arch32DestArg == nil {
-			return nil, fmt.Errorf("missing `arch32_dest` attribute in linux_resource %q when `arch32_src` is set", name)
-		}
-		var err error
-		arch32DestVal, err = parseArch32Dest(arch32DestArg.Y, name)
-		if err != nil {
-			return nil, err
-		}
-	} else if arch32DestArg != nil && arch32SrcArg == nil {
-		return nil, fmt.Errorf("`arch32_dest` attribute in linux_resource %q requires `arch32_src`", name)
-	}
-
-	if !hasSrc && !hasArch32 {
-		return nil, fmt.Errorf("linux_resource %q requires `src` or `arch32_src`", name)
+	destVal, err := validateLinuxResourceDest(destArg.Y, "dest", name)
+	if err != nil {
+		return nil, err
 	}
 
 	ret := []string{fmt.Sprintf("linux_resource(%s) {", gnQuote(name))}
@@ -487,28 +387,11 @@ func linuxResourceToGN(call *syntax.CallExpr) ([]string, error) {
 		ret = append(ret, indent(lines, 1)...)
 	}
 
-	if hasSrc {
-		ret = append(ret, indent([]string{fmt.Sprintf("src = %s", srcGN)}, 1)...)
-		if binOutputName != "" {
-			ret = append(ret, indent([]string{fmt.Sprintf("bin_output_name = %s", gnQuote(binOutputName))}, 1)...)
-		}
-		ret = append(ret, indent([]string{fmt.Sprintf("dest = %s", gnQuote(destVal))}, 1)...)
+	ret = append(ret, indent([]string{fmt.Sprintf("src = %s", srcGN)}, 1)...)
+	if binOutputName != "" {
+		ret = append(ret, indent([]string{fmt.Sprintf("bin_output_name = %s", gnQuote(binOutputName))}, 1)...)
 	}
-
-	if hasArch32 {
-		arch32Lines := []string{fmt.Sprintf("arch32_src = %s", arch32SrcGN)}
-		if arch32BinOutputName != "" {
-			arch32Lines = append(arch32Lines, fmt.Sprintf("arch32_bin_output_name = %s", gnQuote(arch32BinOutputName)))
-		}
-		arch32Lines = append(arch32Lines, fmt.Sprintf("arch32_dest = %s", gnQuote(arch32DestVal)))
-		if arch32Conditional {
-			ret = append(ret, indent([]string{`if (target_cpu == "arm64") {`}, 1)...)
-			ret = append(ret, indent(arch32Lines, 2)...)
-			ret = append(ret, indent([]string{"}"}, 1)...)
-		} else {
-			ret = append(ret, indent(arch32Lines, 1)...)
-		}
-	}
+	ret = append(ret, indent([]string{fmt.Sprintf("dest = %s", gnQuote(destVal))}, 1)...)
 
 	if tagsArg != nil {
 		lines, err := attrAssignmentToGN(tagsArg, "linux_resource", nil, false, false)
@@ -598,106 +481,4 @@ func validateLinuxResourceDest(expr syntax.Expr, attr, targetName string) (strin
 		return "", fmt.Errorf("linux_resource %q %s %q must not start with \"/\"", targetName, attr, dest)
 	}
 	return dest, nil
-}
-
-func parseArch32SelectLabelToGN(sel *syntax.CallExpr, targetName string) (string, bool, error) {
-	if len(sel.Args) != 1 {
-		return "", false, fmt.Errorf("linux_resource %q arch32_src select() must take a single dictionary argument", targetName)
-	}
-	dict, ok := unwrapParenExpr(sel.Args[0]).(*syntax.DictExpr)
-	if !ok {
-		return "", false, fmt.Errorf("linux_resource %q arch32_src select() argument must be a dictionary literal, got %T", targetName, sel.Args[0])
-	}
-	if len(dict.List) != 2 {
-		return "", false, fmt.Errorf("linux_resource %q arch32_src select() must have an arm64 branch and %q: None", targetName, defaultBazelSelectCondition)
-	}
-
-	var arm64Entry *syntax.DictEntry
-	hasDefaultNone := false
-	for _, item := range dict.List {
-		entry, ok := item.(*syntax.DictEntry)
-		if !ok {
-			return "", false, fmt.Errorf("unexpected dictionary entry %T in linux_resource %q arch32_src", item, targetName)
-		}
-		cond, err := stringLiteralValue(entry.Key)
-		if err != nil {
-			return "", false, fmt.Errorf("linux_resource %q arch32_src select() key: %v", targetName, err)
-		}
-		switch {
-		case cond == defaultBazelSelectCondition:
-			if !isNoneIdent(entry.Value) {
-				return "", false, fmt.Errorf("linux_resource %q arch32_src select() %q branch must be None", targetName, defaultBazelSelectCondition)
-			}
-			hasDefaultNone = true
-		case arm64SelectConditions[cond]:
-			if arm64Entry != nil {
-				return "", false, fmt.Errorf("linux_resource %q arch32_src select() has multiple arm64 branches", targetName)
-			}
-			arm64Entry = entry
-		default:
-			return "", false, fmt.Errorf("unsupported condition %q in linux_resource %q arch32_src select(); expected \"@platforms//cpu:arm64\" and %q: None", cond, targetName, defaultBazelSelectCondition)
-		}
-	}
-	if !hasDefaultNone || arm64Entry == nil {
-		return "", false, fmt.Errorf("linux_resource %q arch32_src select() must have an arm64 branch and %q: None", targetName, defaultBazelSelectCondition)
-	}
-	if isNoneIdent(arm64Entry.Value) {
-		return "", false, nil
-	}
-	gnLabel, err := linuxResourceLabelToGN(arm64Entry, arm64Entry.Value, "arch32_src", targetName)
-	if err != nil {
-		return "", false, err
-	}
-	return gnLabel, true, nil
-}
-
-func parseArch32Dest(expr syntax.Expr, targetName string) (string, error) {
-	unwrapped := unwrapParenExpr(expr)
-	if !isSelectCall(unwrapped) {
-		return validateLinuxResourceDest(unwrapped, "arch32_dest", targetName)
-	}
-	sel := unwrapped.(*syntax.CallExpr)
-	if len(sel.Args) != 1 {
-		return "", fmt.Errorf("linux_resource %q arch32_dest select() must take a single dictionary argument", targetName)
-	}
-	dict, ok := unwrapParenExpr(sel.Args[0]).(*syntax.DictExpr)
-	if !ok || len(dict.List) != 2 {
-		return "", fmt.Errorf("linux_resource %q arch32_dest select() must have an arm64 branch and %q", targetName, defaultBazelSelectCondition)
-	}
-	var arm64Dest string
-	hasDefault := false
-	for _, item := range dict.List {
-		entry, ok := item.(*syntax.DictEntry)
-		if !ok {
-			return "", fmt.Errorf("unexpected dictionary entry %T in linux_resource %q arch32_dest", item, targetName)
-		}
-		cond, err := stringLiteralValue(entry.Key)
-		if err != nil {
-			return "", fmt.Errorf("linux_resource %q arch32_dest select() key: %v", targetName, err)
-		}
-		switch {
-		case cond == defaultBazelSelectCondition:
-			if !isNoneIdent(entry.Value) {
-				defVal, err := stringLiteralValue(entry.Value)
-				if err != nil || defVal != "" {
-					return "", fmt.Errorf("linux_resource %q arch32_dest select() %q branch must be \"\" or None", targetName, defaultBazelSelectCondition)
-				}
-			}
-			hasDefault = true
-		case arm64SelectConditions[cond]:
-			if arm64Dest != "" {
-				return "", fmt.Errorf("linux_resource %q arch32_dest select() has multiple arm64 branches", targetName)
-			}
-			arm64Dest, err = validateLinuxResourceDest(entry.Value, "arch32_dest", targetName)
-			if err != nil {
-				return "", err
-			}
-		default:
-			return "", fmt.Errorf("unsupported condition %q in linux_resource %q arch32_dest select()", cond, targetName)
-		}
-	}
-	if !hasDefault || arm64Dest == "" {
-		return "", fmt.Errorf("linux_resource %q arch32_dest select() must have an arm64 branch and %q", targetName, defaultBazelSelectCondition)
-	}
-	return arm64Dest, nil
 }
