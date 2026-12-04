@@ -35,6 +35,10 @@ Flag new hand-rolled code when an existing crate already does the job:
 
 - **802.11 primitives:** raw `[u8; 6]` addresses, `Vec<u8>` SSIDs, or manual MAC
   formatting instead of `ieee80211::{MacAddr, Bssid, Ssid}`.
+- **SAG wake leases:** raw `zx::EventPair` handles instead of
+  `wlan_power_manager::WakeLease` when held in Rust, or
+  `fidl_fuchsia_power_system::LeaseToken` when forwarded straight into FIDL.
+  Power Broker leases use `fidl_fuchsia_power_broker::LeaseToken`.
 - **Frames and IEs:** manual byte offsets, length bookkeeping, or IE loops
   instead of `wlan_common` (`buffer_reader::BufferReader`, `append::Append`,
   `ie` readers and writers, `mac`, `bss::BssDescription`), the
@@ -121,8 +125,7 @@ Flag new hand-rolled code when an existing crate already does the job:
 
 ## Do not flag
 
-- RAII bindings held for drop timing (`let _lease = ...`, `WakeLease`,
-  `InitSuspendBlocker`).
+- Drop guards like `let _lease = ...` or `WakeLease` as unused variables.
 - Length and version checks on over-the-air frames, firmware buffers, or FIDL
   input, and look-alike FullMAC and SoftMAC or `wlancfg` and `wlanix` code that
   reflects different layers or semantics.

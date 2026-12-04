@@ -55,6 +55,9 @@ style to other reviewers.
   notifications (such as `DeauthenticateReq` or disconnect events) are queued.
   Use `WakeLease::duplicate_token` when forwarding a wake baton over a one-way
   FIDL call so the sender does not release the lease early.
+- When code returns `None` for a wake lease on a timeout, fallback, or
+  synthesized error path, check whether a caller already holds a lease covering
+  any downstream notifications or teardown.
 - Pass an explicit bounded deadline (`zx::MonotonicInstant::after(...)`), never
   `zx::MonotonicInstant::INFINITE`, to synchronous FIDL calls such as
   `ActivityGovernorSynchronousProxy::acquire_wake_lease` (async
