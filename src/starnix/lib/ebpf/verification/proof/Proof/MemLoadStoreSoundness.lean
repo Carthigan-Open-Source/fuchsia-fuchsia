@@ -108,8 +108,8 @@ theorem unwrap_mem_ptr_rel2
     PtrOffsetValid 0xFFFF_FFFF#64 off ∧
     ∃ (relOpt : Option MemoryId) (baseOff : BitVec 64),
       ConcretizesScalar64Rel2 off baseOff baseOff ∧
-      v₁ = .memPtr (renameMemId ρ.mem id) (MemoryOrigin.ofCore orig) relOpt sz.bv baseOff ∧
-      v₂ = .memPtr (renameMemId ρ.mem id) (MemoryOrigin.ofCore orig) relOpt sz.bv baseOff := by
+      v₁ = .memPtr (renameBufId ρ id) (MemoryOrigin.ofCore orig) relOpt sz.bv baseOff ∧
+      v₂ = .memPtr (renameBufId ρ id) (MemoryOrigin.ofCore orig) relOpt sz.bv baseOff := by
   cases t with
   | PtrToMemory id0 off0 sz0 orig0 =>
     cases hu
@@ -439,7 +439,7 @@ private def structFieldStepOut (prog : Program) (nextPc dst : Nat)
           if nullable && world.structFieldNull targetId then
             RuntimeVal.scalar 0#64
           else
-            .memPtr targetId .kernelReadOnly none bufSz 0#64
+            .memPtr (.mem targetId) .kernelReadOnly none bufSz 0#64
         stepNextPcAux prog nextPc (updateReg regs dst v) stk world
   | .ptrToArray is32 arrId =>
       let expW : DataWidth := if is32 then .u32 else .u64
@@ -883,7 +883,7 @@ theorem visit_load_backward
                   have hin_bnds : inBoundsRange (baseOff + sextOffset16 off.bv) w buffer_size.bv = true := by
                     simpa only [DataWidth_ofCore_coreWidthOfSpec] using
                       ComputationContext_check_memory_access_ok_spec hbw hconc_base.1 hchk
-                  let raw := readBufWord st₁.world.bufBytes (.mem (renameMemId ρ.mem id)) (baseOff + sextOffset16 off.bv) w
+                  let raw := readBufWord st₁.world.bufBytes (renameBufId ρ id) (baseOff + sextOffset16 off.bv) w
                   let st₁' : MachineState :=
                     { st₁ with pc := n1.pc.val, regs := updateReg st₁.regs dst8.val (.scalar raw),
                                world := bumpWorldStep st₁.world }
@@ -1103,6 +1103,9 @@ theorem visit_load_backward
                       have hren_prep : renameMemId ρ.mem (memoryIdPrepend memory_id id) =
                           memoryIdPrepend memory_id (renameMemId ρ.mem id) := by
                         rw [renameMemId_prepend, renameMemId_noVerif_id ρ.mem hfd_nv]
+                      have hren_buf_prep : renameBufId ρ (memoryIdPrepend memory_id id) =
+                          .mem (memoryIdPrepend memory_id (renameMemId ρ.mem id)) :=
+                        renameBufId_prepend_noVerif ρ hfd_nv
                       have hcast_sz : U64.bv (UScalar.cast .U64 buffer_size) = BitVec.ofNat 64 buffer_size.val :=
                         uscalar_cast_u64_of_usize_bv buffer_size
                       dsimp only [structFieldStepOut, StructFieldDesc.ofCore]
@@ -1112,11 +1115,11 @@ theorem visit_load_backward
                         bne_eq_false_iff_eq.mpr heff_off
                       have hbne2 : (w != (if is_32_bit then DataWidth.u32 else .u64)) = false :=
                         bne_eq_false_iff_eq.mpr hw_exp
-                      refine ⟨.memPtr (memoryIdPrepend memory_id (renameMemId ρ.mem id)) .kernelReadOnly none
+                      refine ⟨.memPtr (.mem (memoryIdPrepend memory_id (renameMemId ρ.mem id))) .kernelReadOnly none
                           (BitVec.ofNat 64 buffer_size.val) 0#64, ?_, ?_, ?_⟩
                       · refine ⟨hzero_ptr32, 0#64, concretizesScalar64Rel2_known 0#u64, ?_, ?_⟩
-                        · rw [hren_prep, hcast_sz]; rfl
-                        · rw [hren_prep, hcast_sz]; rfl
+                        · rw [hren_buf_prep, hcast_sz]; rfl
+                        · rw [hren_buf_prep, hcast_sz]; rfl
                       · simp only [StructFieldDesc.ofCore, hft] at hbne1
                         simp only [hbne1, hbne2, Bool.false_or, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
                       · simp only [StructFieldDesc.ofCore, hft] at hbne1
@@ -1134,6 +1137,9 @@ theorem visit_load_backward
                       have hren_prep : renameMemId ρ.mem (memoryIdPrepend memory_id id) =
                           memoryIdPrepend memory_id (renameMemId ρ.mem id) := by
                         rw [renameMemId_prepend, renameMemId_noVerif_id ρ.mem hfd_nv]
+                      have hren_buf_prep : renameBufId ρ (memoryIdPrepend memory_id id) =
+                          .mem (memoryIdPrepend memory_id (renameMemId ρ.mem id)) :=
+                        renameBufId_prepend_noVerif ρ hfd_nv
                       have hns_ne : (memoryIdPrepend memory_id (renameMemId ρ.mem id)).namespace ≠ .Verification := by
                         rw [prepend_root_ns]; exact noVerif_root_ne_verif hfd_nv
                       have hnull_eq := hrel.2.2.2.2.1 _ hns_ne
@@ -1148,11 +1154,11 @@ theorem visit_load_backward
                         bne_eq_false_iff_eq.mpr hw_exp
                       let vRes := if st₁.world.structFieldNull (memoryIdPrepend memory_id (renameMemId ρ.mem id)) then
                           RuntimeVal.scalar 0#64
-                        else .memPtr (memoryIdPrepend memory_id (renameMemId ρ.mem id)) .kernelReadOnly none
+                        else .memPtr (.mem (memoryIdPrepend memory_id (renameMemId ρ.mem id))) .kernelReadOnly none
                           (BitVec.ofNat 64 buffer_size.val) 0#64
                       refine ⟨vRes, ?_, ?_, ?_⟩
                       · dsimp only [TypeRel2, vRes]
-                        rw [hren_prep, hnull_eq]
+                        rw [hren_buf_prep, hren_prep, hnull_eq]
                         cases hn_sf : st₁.world.structFieldNull (memoryIdPrepend memory_id (renameMemId ρ.mem id))
                         · simp only [Bool.false_eq_true, ↓reduceIte]
                           refine ⟨hzero_ptr32, 0#64, concretizesScalar64Rel2_known 0#u64, ?_, ?_⟩
@@ -1987,9 +1993,9 @@ private theorem store_memory_step_backward
                 rw [hn_eq] at hchk; exact hchk
               simpa only [DataWidth_ofCore_coreWidthOfSpec] using
                 ComputationContext_check_memory_access_ok_spec hbw hconc_base.1 hchk_ctx
-            let buf' := writeBufWord st₁.world.bufBytes (.mem (renameMemId ρ.mem id)) (baseOff + sextOffset16 off.bv) w sc
+            let buf' := writeBufWord st₁.world.bufBytes (renameBufId ρ id) (baseOff + sextOffset16 off.bv) w sc
             let w₁' : WorldState := { st₁.world with bufBytes := buf' }
-            let w₂' : WorldState := { st₂.world with bufBytes := writeBufWord st₂.world.bufBytes (.mem (renameMemId ρ.mem id)) (baseOff + sextOffset16 off.bv) w sc }
+            let w₂' : WorldState := { st₂.world with bufBytes := writeBufWord st₂.world.bufBytes (renameBufId ρ id) (baseOff + sextOffset16 off.bv) w sc }
             have hw'_eq : w₁' = w₂' := by dsimp [w₁', w₂', buf']; rw [hrel.2.2.1]
             let st₁' : MachineState := { st₁ with pc := n.pc.val, world := bumpWorldStep w₁' }
             let st₂' : MachineState := { st₂ with pc := n.pc.val, world := bumpWorldStep w₂' }

@@ -67,12 +67,12 @@ inductive SafetyViolation where
   | misalignedStackAccess (off : BitVec 64) (width : DataWidth)
   | uninitializedStackRead (off : BitVec 64) (width : DataWidth)
   | partialNonScalarStackAccess (off : BitVec 64) (width : DataWidth)
-  | outOfBoundsMemoryAccess (id : MemoryId) (off : BitVec 64) (width : DataWidth)
+  | outOfBoundsMemoryAccess (id : BufId) (off : BitVec 64) (width : DataWidth)
   | outOfBoundsArrayAccess (id : MemoryId) (off : BitVec 64) (width : DataWidth)
   | staleArrayPointer (id : MemoryId) (ptrEpoch currentEpoch : Nat)
   | invalidStructFieldAccess (id : MemoryId) (off : BitVec 64) (width : DataWidth)
   | invalidDereference
-  | writeToReadOnlyMemory (id : MemoryId) (origin : MemoryOrigin)
+  | writeToReadOnlyMemory (id : BufId) (origin : MemoryOrigin)
   | misalignedAtomicAccess (off : BitVec 64) (width : DataWidth)
   | invalidAtomicTarget
   | pointerLeakToMemoryOrReturn
@@ -822,8 +822,8 @@ def lookupHelperMapArg (env : ExecEnv) (regs : Nat → RuntimeVal) (mapArgIdx : 
 **Informal**: Validates a single helper argument value `v` (at 0-based argument
 index `argIdx`) against `HelperParamSpec`, checking resource liveness, map/key/
 value/memory/struct/context (at the current `arrayEpoch`)/release contracts,
-and applying any stack write, `BufId.mem` buffer write, or resource release
-side effects.
+and applying any stack write, `BufId` buffer write, or resource release side
+effects.
 -/
 def matchOneHelperParam (env : ExecEnv) (layout : HostLayout) (regs : Nat → RuntimeVal)
     (preCallStack : StackMem) (helperIdx argIdx : Nat) :
@@ -901,7 +901,7 @@ def matchOneHelperParam (env : ExecEnv) (layout : HostLayout) (regs : Nat → Ru
               if (isOutput && !orig.isWritable) || !inBoundsSpan off sz bufSz then
                 .error (.helperContractViolation helperIdx)
               else if isOutput then
-                let buf' := writeBufSpanHelper wrldAcc.bufBytes (.mem mId) off sz
+                let buf' := writeBufSpanHelper wrldAcc.bufBytes mId off sz
                   (env.helperBufWriteOracle wrldAcc.stepCount argIdx)
                 .ok (stkAcc, { wrldAcc with bufBytes := buf' })
               else
@@ -915,7 +915,7 @@ def matchOneHelperParam (env : ExecEnv) (layout : HostLayout) (regs : Nat → Ru
           | .structPtr sId _ 0#64 =>
               if memoryIdMatches schemaId sId then .ok (stkAcc, wrldAcc)
               else .error (.helperContractViolation helperIdx)
-          | .memPtr mId _ _ _ 0#64 =>
+          | .memPtr (.mem mId) _ _ _ 0#64 =>
               if memoryIdMatches schemaId mId then .ok (stkAcc, wrldAcc)
               else .error (.helperContractViolation helperIdx)
           | _ => .error (.helperContractViolation helperIdx)
@@ -987,9 +987,13 @@ def checkAndApplyHelperArgs (env : ExecEnv) (layout : HostLayout) (regs : Nat �
 /--
 **Informal**: Resolves the return value (`r0`) and updated `WorldState` of an
 external helper call according to `HelperReturnSpec` (void `.scalar false`
-helpers always overwrite `r0` with `secret.regBits wrldBounds.stepCount 0`;
-pointer returns perform fresh memory and `Releasable` resource ID allocation,
-matching `resolve_return_value` in `ebpf_core::verifier`).
+helpers always overwrite `r0` with `secret.regBits wrldBounds.stepCount 0`).
+For all `.pointer` returns (including `.mapValue`), `evalHelperReturn` still
+allocates a fresh `Releasable` resource ID when `relSchema?` is `some _` and
+advances `nextAllocId` by `totalAllocs`, matching `resolve_return_value` in
+`ebpf_core::verifier`; `.mapValue` returns obtain their backing `BufId` from
+`env.helperMapBufOracle` (allowing aliasing with array-map values and repeated
+lookups), whereas other pointer returns allocate fresh `BufId.mem` / struct IDs.
 -/
 def evalHelperReturn (env : ExecEnv) (secret : SecretInit)
     (preRegs : Nat → RuntimeVal) (helperIdx : Nat)
@@ -1001,7 +1005,7 @@ def evalHelperReturn (env : ExecEnv) (secret : SecretInit)
   | .scalar false =>
       some (.scalar (secret.regBits wrldBounds.stepCount 0), wrldBounds)
   | .pointer nullable relSchema? inner =>
-      let resolvedInner? : Option (MemoryId × MemoryOrigin × Option (BitVec 64)) :=
+      let resolvedInner? : Option (Sum (BufId × MemoryOrigin × BitVec 64) MemoryId) :=
         let baseAlloc :=
           freshRuntimeId (wrldBounds.nextAllocId +
             (if nullable then 1 else 0) +
@@ -1010,17 +1014,17 @@ def evalHelperReturn (env : ExecEnv) (secret : SecretInit)
         | .mapValue mapArgIdx =>
             (lookupHelperMapArg env preRegs mapArgIdx).map fun ms =>
               let orig := if ms.progReadOnly then MemoryOrigin.mapReadOnly else .mapWritable
-              (baseAlloc, orig, some ms.valueSize)
+              .inl (env.helperMapBufOracle wrldBounds.stepCount helperIdx, orig, ms.valueSize)
         | .allocMemory sizeSpec =>
             (resolveHelperMemSize preRegs sizeSpec).map fun sz =>
-              (baseAlloc, .mapWritable, some sz)
+              .inl (.mem baseAlloc, .mapWritable, sz)
         | .staticMemory schemaId sz orig =>
-            some (memoryIdPrepend schemaId baseAlloc, orig, some sz)
+            some (.inl (.mem (memoryIdPrepend schemaId baseAlloc), orig, sz))
         | .staticStruct schemaId =>
-            some (memoryIdPrepend schemaId baseAlloc, .kernelReadOnly, none)
+            some (.inr (memoryIdPrepend schemaId baseAlloc))
       match resolvedInner? with
       | none => none
-      | some (ptrId, orig, bufSz?) =>
+      | some target =>
           let totalAllocs : Nat :=
             (if nullable then 1 else 0) + (if relSchema?.isSome then 1 else 0) + 1
           let isNull := nullable && env.helperNullOracle wrldBounds.stepCount helperIdx
@@ -1039,9 +1043,9 @@ def evalHelperReturn (env : ExecEnv) (secret : SecretInit)
                        liveResources := rid :: wrldBounds.liveResources
                        nextAllocId := wrldBounds.nextAllocId + totalAllocs })
             let ptrVal : RuntimeVal :=
-              match bufSz? with
-              | some sz => .memPtr ptrId orig resId? sz 0#64
-              | none    => .structPtr ptrId resId? 0#64
+              match target with
+              | .inl (bid, orig, sz) => .memPtr bid orig resId? sz 0#64
+              | .inr sid             => .structPtr sid resId? 0#64
             some (ptrVal, wrld')
 
 /--
@@ -1093,18 +1097,22 @@ def applyArrayBoundsInvalidation (env : ExecEnv) (invalidate : Bool)
 decoded eBPF instruction at `st.pc`. Checks all register, alignment, bounds,
 stale packet/array epoch (`staleArrayPointer`), initialization, helper-contract,
 and resource-lifetime invariants before performing the transition, returning
-`StepOutcome.stuck err` if any safety invariant is violated. Packet/array loads
-and stores target epoch-indexed buffer bytes (`BufId.array id ep`), separate
-from sized memory buffers (`BufId.mem id`). On external helper calls, helpers
-with `invalidateArrayBounds = true` advance `world.arrayEpoch` for every
-packet/array ID and populate `world.arrayLen` and `world.bufBytes (.array id
-(ep + 1))` at the new epoch from `env.helperArrayLenOracle` and
-`env.helperArrayBytesOracle` without retroactively mutating prior `.endArrayPtr`
-register bits. On external helper calls and legacy packet loads (`.loadPacket`),
-caller-saved scratch registers `r1`..`r5` either preserve their prior bit
-representations (`secret.preserveCallScratch = true`, matching the interpreter)
-or are clobbered with `secret.regBits` (`secret.preserveCallScratch = false`);
-on external void helper calls (`.scalar false`), `r0` is always overwritten with
+`StepOutcome.stuck err` if any safety invariant is violated. Array-map value
+loads (`.lddwMapValue`) target the shared `BufId.mapValue schemaIdx` buffer so
+repeated loads alias (and may alias `.mapValue` helper returns via
+`env.helperMapBufOracle`). Packet/array loads and stores target epoch-indexed
+buffer bytes (`BufId.array id ep`), separate from sized memory buffers
+(`BufId.mem id`) and array-map values (`BufId.mapValue schemaIdx`). On external
+helper calls, helpers with `invalidateArrayBounds = true` advance
+`world.arrayEpoch` for every packet/array ID and populate `world.arrayLen` and
+`world.bufBytes (.array id (ep + 1))` at the new epoch from
+`env.helperArrayLenOracle` and `env.helperArrayBytesOracle` without
+retroactively mutating prior `.endArrayPtr` register bits. On external helper
+calls and legacy packet loads (`.loadPacket`), caller-saved scratch registers
+`r1`..`r5` either preserve their prior bit representations
+(`secret.preserveCallScratch = true`, matching the interpreter) or are clobbered
+with `secret.regBits` (`secret.preserveCallScratch = false`); on external void
+helper calls (`.scalar false`), `r0` is always overwritten with
 `secret.regBits st.world.stepCount 0`.
 -/
 def step (prog : Program) (env : ExecEnv) (layout : HostLayout) (secret : SecretInit)
@@ -1161,11 +1169,9 @@ def step (prog : Program) (env : ExecEnv) (layout : HostLayout) (secret : Secret
               .stuck .invalidDereference
             else if h2 : st.pc + 1 < prog.size then
               if prog[st.pc + 1] == .lddwCont then
-                let rid := freshRuntimeId st.world.nextAllocId
                 let orig := if ms.progReadOnly then MemoryOrigin.mapReadOnly else .mapWritable
-                let wrld' := { st.world with nextAllocId := st.world.nextAllocId + 1 }
-                let ptr := RuntimeVal.memPtr rid orig none ms.valueSize off
-                stepNextPc (st.pc + 2) (updateReg st.regs dst ptr) st.stack wrld'
+                let ptr := RuntimeVal.memPtr (.mapValue schemaIdx) orig none ms.valueSize off
+                stepNextPc (st.pc + 2) (updateReg st.regs dst ptr) st.stack st.world
               else .stuck (.invalidMidLddw (st.pc + 1))
             else .stuck (.invalidPc (st.pc + 1))
 
@@ -1291,7 +1297,7 @@ def step (prog : Program) (env : ExecEnv) (layout : HostLayout) (secret : Secret
                       if !inBoundsRange effOff w bufSize then
                         .stuck (.outOfBoundsMemoryAccess id effOff w)
                       else
-                        let raw := readBufWord st.world.bufBytes (.mem id) effOff w
+                        let raw := readBufWord st.world.bufBytes id effOff w
                         stepNextPc (st.pc + 1) (updateReg st.regs dst (.scalar raw)) st.stack st.world
 
                   | .arrayPtr id ep baseOff =>
@@ -1330,7 +1336,7 @@ def step (prog : Program) (env : ExecEnv) (layout : HostLayout) (secret : Secret
                                     if nullable && st.world.structFieldNull targetId then
                                       RuntimeVal.scalar 0#64
                                     else
-                                      .memPtr targetId .kernelReadOnly none bufSz 0#64
+                                      .memPtr (.mem targetId) .kernelReadOnly none bufSz 0#64
                                   stepNextPc (st.pc + 1) (updateReg st.regs dst v) st.stack st.world
                             | .ptrToArray is32 arrId =>
                                 let expW : DataWidth := if is32 then .u32 else .u64
@@ -1402,7 +1408,7 @@ def step (prog : Program) (env : ExecEnv) (layout : HostLayout) (secret : Secret
                             if !inBoundsRange effOff w bufSize then
                               .stuck (.outOfBoundsMemoryAccess id effOff w)
                             else
-                              let buf' := writeBufWord st.world.bufBytes (.mem id) effOff w s
+                              let buf' := writeBufWord st.world.bufBytes id effOff w s
                               stepNextPc (st.pc + 1) st.regs st.stack { st.world with bufBytes := buf' }
                         | _ => .stuck .pointerLeakToMemoryOrReturn
 
@@ -1526,9 +1532,9 @@ def step (prog : Program) (env : ExecEnv) (layout : HostLayout) (secret : Secret
                       else
                         match vSrc, (if op == .cmpxchg then vR0 else .scalar 0#64) with
                         | .scalar sVal, .scalar r0Val =>
-                            let oldVal := readBufWord st.world.bufBytes (.mem id) effOff w
+                            let oldVal := readBufWord st.world.bufBytes id effOff w
                             let (newVal, wb?) := applyRmw oldVal sVal r0Val
-                            let buf' := writeBufWord st.world.bufBytes (.mem id) effOff w newVal
+                            let buf' := writeBufWord st.world.bufBytes id effOff w newVal
                             let regs' := match wb? with
                               | none => st.regs
                               | some (r, v) => updateReg st.regs r (.scalar v)

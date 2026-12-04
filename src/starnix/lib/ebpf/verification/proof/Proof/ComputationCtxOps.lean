@@ -1929,7 +1929,7 @@ theorem EntryArgConforms_valid_and_rel2
     have hpov : PtrOffsetValid 0xFFFF_FFFF#64 (knownScalar64 0#u64) :=
       ⟨knownScalar64_valid 0#u64, rfl, by decide⟩
     refine ⟨⟨memIdBounded_of_noVerif 0 hnv, hpov⟩, ?_⟩
-    refine ⟨hpov, 0#64, concretizesScalar64Rel2_known 0#u64, ?_, ?_⟩ <;> simp [renameMemId_id]
+    refine ⟨hpov, 0#64, concretizesScalar64Rel2_known 0#u64, ?_, ?_⟩ <;> simp [renameBufId_noVerif _ hnv]
   | PtrToArray aid off =>
     rcases harg with ⟨hnv, hv, hu, hw, hmin, hmax, _, rfl, rfl⟩
     have hoff := scalar_zero_eq_known0 hv hu hw hmin hmax

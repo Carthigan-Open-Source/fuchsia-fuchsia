@@ -196,6 +196,7 @@ theorem api_ARGUMENT_COUNT_eq : api.ARGUMENT_COUNT = 5#u8 := by
 def dummyHostLayout : HostLayout :=
   { stackBase := 1#64
     bufBase := fun _ => 1#64
+    mapDataAddr := fun _ => 1#64
     structBase := fun _ => 1#64
     arrayBase := fun _ _ => 1#64
     mapAddr := fun _ => 1#64 }
@@ -203,7 +204,8 @@ def dummyHostLayout : HostLayout :=
 theorem dummyHostLayout_valid : ValidHostLayout dummyHostLayout := by
   unfold ValidHostLayout dummyHostLayout CANONICAL_USER_MAX
   dsimp only
-  refine ⟨by decide, fun _ => by decide, fun _ => by decide, fun _ _ => by decide, fun _ => by decide⟩
+  refine ⟨by decide, fun _ => by decide, fun _ => by decide, fun _ => by decide,
+    fun _ _ => by decide, fun _ => by decide⟩
 
 theorem ValidHostLayout_stackBase {layout : HostLayout} (h : ValidHostLayout layout) :
     0#64 < layout.stackBase ∧ layout.stackBase ≤ CANONICAL_USER_MAX := h.1
@@ -212,17 +214,28 @@ theorem ValidHostLayout_bufBase {layout : HostLayout} (h : ValidHostLayout layou
     (id : MemoryId) :
     0#64 < layout.bufBase id ∧ layout.bufBase id ≤ CANONICAL_USER_MAX := h.2.1 id
 
+theorem ValidHostLayout_mapDataAddr {layout : HostLayout} (h : ValidHostLayout layout)
+    (idx : Nat) :
+    0#64 < layout.mapDataAddr idx ∧ layout.mapDataAddr idx ≤ CANONICAL_USER_MAX := h.2.2.1 idx
+
 theorem ValidHostLayout_structBase {layout : HostLayout} (h : ValidHostLayout layout)
     (id : MemoryId) :
-    0#64 < layout.structBase id ∧ layout.structBase id ≤ CANONICAL_USER_MAX := h.2.2.1 id
+    0#64 < layout.structBase id ∧ layout.structBase id ≤ CANONICAL_USER_MAX := h.2.2.2.1 id
 
 theorem ValidHostLayout_arrayBase {layout : HostLayout} (h : ValidHostLayout layout)
     (id : MemoryId) (ep : Nat) :
-    0#64 < layout.arrayBase id ep ∧ layout.arrayBase id ep ≤ CANONICAL_USER_MAX := h.2.2.2.1 id ep
+    0#64 < layout.arrayBase id ep ∧ layout.arrayBase id ep ≤ CANONICAL_USER_MAX := h.2.2.2.2.1 id ep
 
 theorem ValidHostLayout_mapAddr {layout : HostLayout} (h : ValidHostLayout layout)
     (idx : Nat) :
-    layout.mapAddr idx ≠ 0#64 := h.2.2.2.2 idx
+    layout.mapAddr idx ≠ 0#64 := h.2.2.2.2.2 idx
+
+theorem ValidHostLayout_bufAddr {layout : HostLayout} (h : ValidHostLayout layout) (bid : BufId) :
+    0#64 < layout.bufAddr bid ∧ layout.bufAddr bid ≤ CANONICAL_USER_MAX := by
+  cases bid with
+  | mem id => exact ValidHostLayout_bufBase h id
+  | mapValue idx => exact ValidHostLayout_mapDataAddr h idx
+  | array id ep => exact ValidHostLayout_arrayBase h id ep
 
 def dummySecretInit : SecretInit :=
   { stackBits := fun _ => 0#64
@@ -1453,9 +1466,65 @@ theorem CompCtxValid_mono {env : ExecEnv} {v₁ v₂ : Nat} (hle : v₁ ≤ v₂
 /-- Bundle of verification-counter renaming maps used by the relational invariant. -/
 structure IdRenaming where
   mem : Std.U64 → Std.U64
+  buf : Std.U64 → BufId
+
+/-- Default buffer ID map mapping every `.Verification` counter `x` to
+    `.mem (.mk .Verification x none)`. Used at program entry where `vCounter = 0`. -/
+def defaultRhoBuf : Std.U64 → BufId :=
+  fun x => .mem (.mk .Verification x none)
 
 abbrev IdRenaming.id : IdRenaming :=
-  { mem := fun x => x }
+  { mem := fun x => x, buf := defaultRhoBuf }
+
+/-- Maps a verifier `MemoryId` to a concrete runtime `BufId`. Fresh root
+    `.Verification` IDs (allocated by `lddwMapValue` or helper returns) are
+    mapped through the non-injective `ρ.buf` (allowing repeated map-value loads
+    or lookups to alias the same `BufId`); all external (`.Hardcoded`/`.Generated`)
+    or child `MemoryId`s map to `.mem (renameMemId ρ.mem m)`. -/
+def renameBufId (ρ : IdRenaming) : MemoryId → BufId
+  | .mk .Verification idx none => ρ.buf idx
+  | m => .mem (renameMemId ρ.mem m)
+
+theorem renameBufId_ne_verif (ρ : IdRenaming)
+    {m : MemoryId} (h : m.namespace ≠ .Verification) :
+    renameBufId ρ m = .mem (renameMemId ρ.mem m) := by
+  cases m with
+  | mk ns idx p =>
+    cases ns with
+    | Hardcoded | Generated => cases p <;> rfl
+    | Verification => exact False.elim (h rfl)
+
+theorem renameBufId_noVerif (ρ : IdRenaming)
+    {m : MemoryId} (h : memoryIdNoVerif m = true) :
+    renameBufId ρ m = .mem m := by
+  rw [renameBufId_ne_verif ρ (noVerif_root_ne_verif h), renameMemId_noVerif_id ρ.mem h]
+
+theorem renameBufId_prepend_noVerif (ρ : IdRenaming)
+    {a b : MemoryId} (ha : memoryIdNoVerif a = true) :
+    renameBufId ρ (memoryIdPrepend a b) =
+      .mem (memoryIdPrepend a (renameMemId ρ.mem b)) := by
+  have hne : (memoryIdPrepend a b).namespace ≠ .Verification := by
+    rw [prepend_root_ns]; exact noVerif_root_ne_verif ha
+  rw [renameBufId_ne_verif ρ hne, renameMemId_prepend, renameMemId_noVerif_id ρ.mem ha]
+
+theorem renameBufId_congr {ρ₁ ρ₂ : IdRenaming} {bound : Nat}
+    (hρ : ∀ x : Std.U64, x.bv.toNat < bound → ρ₁.mem x = ρ₂.mem x)
+    (hbuf : ∀ x : Std.U64, x.bv.toNat < bound → ρ₁.buf x = ρ₂.buf x)
+    {m : MemoryId} (hb : memIdBounded bound m = true) :
+    renameBufId ρ₁ m = renameBufId ρ₂ m := by
+  cases m with
+  | mk ns idx p =>
+    cases p with
+    | none =>
+      cases ns with
+      | Hardcoded | Generated => rfl
+      | Verification =>
+        simp only [memIdBounded, decide_eq_true_eq] at hb
+        exact hbuf idx hb
+    | some q =>
+      simp only [renameBufId]
+      congr 1
+      exact renameMemId_congr hρ hb
 
 /-- When a `NullOr nullId inner` pointer is null at runtime, any `Releasable relId _`
     wrapped inside `inner` was never allocated (`resActive (renameMemId ρ.mem relId) = false`). -/
@@ -1489,8 +1558,8 @@ def TypeRel2 (env : ExecEnv) (ρ : IdRenaming)
       PtrOffsetValid 0xFFFF_FFFF#64 off ∧
       ∃ o : BitVec 64,
         ConcretizesScalar64Rel2 off o o ∧
-        v₁ = .memPtr (renameMemId ρ.mem id) (MemoryOrigin.ofCore orig) none sz.bv o ∧
-        v₂ = .memPtr (renameMemId ρ.mem id) (MemoryOrigin.ofCore orig) none sz.bv o
+        v₁ = .memPtr (renameBufId ρ id) (MemoryOrigin.ofCore orig) none sz.bv o ∧
+        v₂ = .memPtr (renameBufId ρ id) (MemoryOrigin.ofCore orig) none sz.bv o
   | .PtrToStruct id off sd, v₁, v₂ =>
       PtrOffsetValid 0xFFFF_FFFF#64 off ∧
       (∃ schemaId, StructDescConforms env schemaId sd ∧ memoryIdMatches schemaId id = true) ∧
@@ -1514,8 +1583,8 @@ def TypeRel2 (env : ExecEnv) (ρ : IdRenaming)
       PtrOffsetValid 0xFFFF_FFFF#64 off ∧
       ∃ o : BitVec 64,
         ConcretizesScalar64Rel2 off o o ∧
-        v₁ = .memPtr (renameMemId ρ.mem id) (MemoryOrigin.ofCore orig) (some (renameMemId ρ.mem relId)) sz.bv o ∧
-        v₂ = .memPtr (renameMemId ρ.mem id) (MemoryOrigin.ofCore orig) (some (renameMemId ρ.mem relId)) sz.bv o
+        v₁ = .memPtr (renameBufId ρ id) (MemoryOrigin.ofCore orig) (some (renameMemId ρ.mem relId)) sz.bv o ∧
+        v₂ = .memPtr (renameBufId ρ id) (MemoryOrigin.ofCore orig) (some (renameMemId ρ.mem relId)) sz.bv o
   | .Releasable relId (.PtrToStruct id off sd), v₁, v₂ =>
       resActive (renameMemId ρ.mem relId) = true ∧
       PtrOffsetValid 0xFFFF_FFFF#64 off ∧
@@ -1603,7 +1672,7 @@ theorem TypeRel2_ptr_nonscalar_and_nonzero
   | PtrToMemory id off sz orig =>
     rcases hrel with ⟨hp, o, hconc, rfl, rfl⟩
     have ho : o ≤ 0xFFFF_FFFF#64 := BitVec.le_trans hconc.1.2.2.2 hp.2.2
-    have hb := ValidHostLayout_bufBase hlayout (renameMemId ρ.mem id)
+    have hb := ValidHostLayout_bufAddr hlayout (renameBufId ρ id)
     exact ⟨rfl, rfl, (canonical_ptr_add_nonzero hb.1 hb.2 ho).1⟩
   | PtrToStruct id off sd =>
     rcases hrel with ⟨hp, _, o, hconc, rfl, rfl⟩
@@ -1625,7 +1694,7 @@ theorem TypeRel2_ptr_nonscalar_and_nonzero
     | PtrToMemory id off sz orig =>
       rcases hrel with ⟨_, hp, o, hconc, rfl, rfl⟩
       have ho : o ≤ 0xFFFF_FFFF#64 := BitVec.le_trans hconc.1.2.2.2 hp.2.2
-      have hb := ValidHostLayout_bufBase hlayout (renameMemId ρ.mem id)
+      have hb := ValidHostLayout_bufAddr hlayout (renameBufId ρ id)
       exact ⟨rfl, rfl, (canonical_ptr_add_nonzero hb.1 hb.2 ho).1⟩
     | PtrToStruct id off sd =>
       rcases hrel with ⟨_, hp, _, o, hconc, rfl, rfl⟩
@@ -1647,6 +1716,7 @@ theorem TypeRel2_congr {env : ExecEnv} {vCounter : Nat}
     {t : verifier.Type} {v₁ v₂ : RuntimeVal}
     (ht : TypeValid env vCounter t)
     (hρ : ∀ x : Std.U64, x.bv.toNat < vCounter → ρ₁.mem x = ρ₂.mem x)
+    (hbuf : ∀ x : Std.U64, x.bv.toNat < vCounter → ρ₁.buf x = ρ₂.buf x)
     (hres : ∀ m : MemoryId, memIdBounded vCounter m = true →
       res₁ (renameMemId ρ₁.mem m) = res₂ (renameMemId ρ₂.mem m))
     (hnull : ∀ m : MemoryId, memIdBounded vCounter m = true →
@@ -1662,7 +1732,7 @@ theorem TypeRel2_congr {env : ExecEnv} {vCounter : Nat}
   | ScalarValue _ | ConstPtrToMap _ _ | PtrToStack _ => exact hrel
   | PtrToMemory id off sz orig =>
     unfold TypeRel2 at hrel ⊢
-    rw [← renameMemId_congr hρ ht.1]
+    rw [← renameBufId_congr hρ hbuf ht.1]
     exact hrel
   | PtrToStruct id off sd =>
     unfold TypeRel2 at hrel ⊢
@@ -1684,8 +1754,8 @@ theorem TypeRel2_congr {env : ExecEnv} {vCounter : Nat}
       rcases hrel with ⟨hact, hp, o, hconc, hv1, hv2⟩
       refine ⟨?_, hp, o, hconc, ?_, ?_⟩
       · rwa [← hres relId hrelB]
-      · rwa [← renameMemId_congr hρ hidB, ← renameMemId_congr hρ hrelB]
-      · rwa [← renameMemId_congr hρ hidB, ← renameMemId_congr hρ hrelB]
+      · rwa [← renameBufId_congr hρ hbuf hidB, ← renameMemId_congr hρ hrelB]
+      · rwa [← renameBufId_congr hρ hbuf hidB, ← renameMemId_congr hρ hrelB]
     · rcases ht with ⟨hrelB, hidB, _⟩
       rcases hrel with ⟨hact, hp, hsd, o, hconc, hv1, hv2⟩
       refine ⟨?_, hp, hsd, o, hconc, ?_, ?_⟩
@@ -1717,6 +1787,7 @@ theorem StackSlotRel2_congr {env : ExecEnv} {vCounter : Nat}
     {t : verifier.Type} {slot₁ slot₂ : StackSlot}
     (ht : TypeValid env vCounter t)
     (hρ : ∀ x : Std.U64, x.bv.toNat < vCounter → ρ₁.mem x = ρ₂.mem x)
+    (hbuf : ∀ x : Std.U64, x.bv.toNat < vCounter → ρ₁.buf x = ρ₂.buf x)
     (hres : ∀ m : MemoryId, memIdBounded vCounter m = true →
       res₁ (renameMemId ρ₁.mem m) = res₂ (renameMemId ρ₂.mem m))
     (hnull : ∀ m : MemoryId, memIdBounded vCounter m = true →
@@ -1748,7 +1819,7 @@ theorem StackSlotRel2_congr {env : ExecEnv} {vCounter : Nat}
     · simp [hn] at hrel ⊢; exact ih hinnerV hrel
   | _ =>
     rcases hrel with ⟨cap, hsc, hs1, hs2, htr⟩
-    exact ⟨cap, hsc, hs1, hs2, TypeRel2_congr ht hρ hres hnull hep harr htr⟩
+    exact ⟨cap, hsc, hs1, hs2, TypeRel2_congr ht hρ hbuf hres hnull hep harr htr⟩
 
 /-- Bitset membership for register `r` in `DataDependencies`. -/
 def DataDepsHasReg (deps : verifier.DataDependencies) (r : Nat) : Bool :=
@@ -1853,12 +1924,13 @@ theorem runSteps_mono {prog : Program} {env : ExecEnv}
       · exact hrun
       · cases hrun
 
-theorem StateRel2Deps_congr_rho {env : ExecEnv} {vCounter : Nat}
+theorem StateRel2Deps_congr_rho_buf {env : ExecEnv} {vCounter : Nat}
     {ctx : verifier.ComputationContext} {deps : verifier.DataDependencies}
     {ρ₁ ρ₂ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState}
     (hvalid : CompCtxValid env vCounter ctx)
     (hρ : ∀ x : Std.U64, x.bv.toNat < vCounter → ρ₁.mem x = ρ₂.mem x)
+    (hbuf : ∀ x : Std.U64, x.bv.toNat < vCounter → ρ₁.buf x = ρ₂.buf x)
     (hrel : StateRel2Deps env ctx deps ρ₁ resActive isNullId st₁ st₂) :
     StateRel2Deps env ctx deps ρ₂ resActive isNullId st₁ st₂ := by
   rcases hrel with ⟨hpc1, hpc2, hw, harr, hnull, hnodup, hres, hbnds, hr10_1, hr10_2, hregs, hstk⟩
@@ -1880,7 +1952,7 @@ theorem StateRel2Deps_congr_rho {env : ExecEnv} {vCounter : Nat}
     exact hbnds m bound hm
   · intro r hr hlen hd
     have ht := hvalid.1 (ctx.registers.val[r]'hlen) (List.getElem_mem hlen)
-    exact TypeRel2_congr ht hρ
+    exact TypeRel2_congr ht hρ hbuf
       (fun m hm => by rw [renameMemId_congr hρ hm])
       (fun m hm => by rw [renameMemId_congr hρ hm])
       (fun m hm => by rw [renameMemId_congr hρ hm])
@@ -1888,12 +1960,23 @@ theorem StateRel2Deps_congr_rho {env : ExecEnv} {vCounter : Nat}
       (hregs r hr hlen hd)
   · intro s hs hd
     have ht := stackSlotType_valid hvalid.2.1 s hs
-    exact StackSlotRel2_congr ht hρ
+    exact StackSlotRel2_congr ht hρ hbuf
       (fun m hm => by rw [renameMemId_congr hρ hm])
       (fun m hm => by rw [renameMemId_congr hρ hm])
       (fun m hm => by rw [renameMemId_congr hρ hm])
       (fun m hm h => by rwa [← renameMemId_congr hρ hm])
       (hstk s hs hd)
+
+theorem StateRel2Deps_congr_rho {env : ExecEnv} {vCounter : Nat}
+    {ctx : verifier.ComputationContext} {deps : verifier.DataDependencies}
+    {ρ₁ ρ₂ : IdRenaming} {resActive isNullId : MemoryId → Bool}
+    {st₁ st₂ : MachineState}
+    (hvalid : CompCtxValid env vCounter ctx)
+    (hρ : ∀ x : Std.U64, x.bv.toNat < vCounter → ρ₁.mem x = ρ₂.mem x)
+    (hrel : StateRel2Deps env ctx deps ρ₁ resActive isNullId st₁ st₂)
+    (hbuf : ρ₁.buf = ρ₂.buf := by rfl) :
+    StateRel2Deps env ctx deps ρ₂ resActive isNullId st₁ st₂ :=
+  StateRel2Deps_congr_rho_buf hvalid hρ (fun x _ => congrFun hbuf x) hrel
 
 /-- Relational 2-safety termination predicate: any pair of concrete executions
     satisfying `StateRel2Deps` at `(vCounter, ctx, deps)` terminates cleanly within

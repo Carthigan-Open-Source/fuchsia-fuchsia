@@ -947,7 +947,7 @@ private theorem TypeRel2_non_map_ptr_bounds
   | PtrToMemory id off sz orig =>
     rcases hrel with ⟨hp, o, hconc, rfl, rfl⟩
     have ho : o ≤ 0xFFFF_FFFF#64 := BitVec.le_trans hconc.1.2.2.2 hp.2.2
-    have hb := ValidHostLayout_bufBase hl (renameMemId ρ.mem id)
+    have hb := ValidHostLayout_bufAddr hl (renameBufId ρ id)
     exact ⟨rfl, canonical_ptr_bounds hb.1 hb.2 ho⟩
   | PtrToStruct id off sd =>
     rcases hrel with ⟨hp, _, o, hconc, rfl, rfl⟩
@@ -969,7 +969,7 @@ private theorem TypeRel2_non_map_ptr_bounds
     | PtrToMemory id off sz orig =>
       rcases hrel with ⟨_, hp, o, hconc, rfl, rfl⟩
       have ho : o ≤ 0xFFFF_FFFF#64 := BitVec.le_trans hconc.1.2.2.2 hp.2.2
-      have hb := ValidHostLayout_bufBase hl (renameMemId ρ.mem id)
+      have hb := ValidHostLayout_bufAddr hl (renameBufId ρ id)
       exact ⟨rfl, canonical_ptr_bounds hb.1 hb.2 ho⟩
     | PtrToStruct id off sd =>
       rcases hrel with ⟨_, hp, _, o, hconc, rfl, rfl⟩
@@ -1434,8 +1434,8 @@ theorem compute_branch_ok_sound
                   have hox_le : ox ≤ 0xFFFF_FFFF#64 := BitVec.le_trans hox_rel.1.2.2.2 hpx.2.2
                   have hoy_le : oy ≤ 0xFFFF_FFFF#64 := BitVec.le_trans hoy_rel.1.2.2.2 hpy.2.2
                   obtain ⟨_, hopt⟩ := eval_same_region_ptr_ok_sound hres hox_rel hoy_rel
-                  have hb1 := evalJump64_same_base_eq hop_set (ValidHostLayout_bufBase hl₁ (renameMemId ρ.mem id1)).1 (ValidHostLayout_bufBase hl₁ (renameMemId ρ.mem id1)).2 hox_le hoy_le
-                  have hb2 := evalJump64_same_base_eq hop_set (ValidHostLayout_bufBase hl₂ (renameMemId ρ.mem id1)).1 (ValidHostLayout_bufBase hl₂ (renameMemId ρ.mem id1)).2 hox_le hoy_le
+                  have hb1 := evalJump64_same_base_eq hop_set (ValidHostLayout_bufAddr hl₁ (renameBufId ρ id1)).1 (ValidHostLayout_bufAddr hl₁ (renameBufId ρ id1)).2 hox_le hoy_le
+                  have hb2 := evalJump64_same_base_eq hop_set (ValidHostLayout_bufAddr hl₂ (renameBufId ρ id1)).1 (ValidHostLayout_bufAddr hl₂ (renameBufId ρ id1)).2 hox_le hoy_le
                   refine ⟨by nofun, by nofun, ?_⟩
                   simp only [↓reduceIte, RuntimeVal.toBits, hb1, hb2]
                   exact ⟨trivial, hopt⟩
@@ -2159,7 +2159,7 @@ private theorem mem_ptr_extract_rel2
     off.unwritten_mask.bv = 0#64 ∧
     ∃ o : BitVec 64,
       ConcretizesScalar64Rel2 off o o ∧
-      v₁.toBits l arr = l.bufBase (renameMemId ρ.mem id) + o ∧
+      v₁.toBits l arr = l.bufAddr (renameBufId ρ id) + o ∧
       (∀ r_off : U64ScalarValueData,
         Scalar64Valid r_off → r_off.unwritten_mask.bv = 0#64 →
         r_off.urange.max.bv ≤ off.urange.max.bv →

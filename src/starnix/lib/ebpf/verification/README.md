@@ -11,9 +11,11 @@ for the general verification architecture, `spec/` vs. `proof/` separation,
 ## eBPF Specification Overview
 
 - **[`spec/Assumptions.lean`](spec/Assumptions.lean) - External Host & Callback Assumptions**:
-  - `HostLayout` and `ValidHostLayout`: non-null, non-overlapping 64-bit host
-    virtual address assignment for the 512-byte eBPF stack, context/packet
-    buffers, map objects, and array map data buffers.
+  - `HostLayout` and `ValidHostLayout`: 64-bit host virtual address assignment
+    for the 512-byte eBPF stack, context/packet buffers, map descriptors, and
+    array-map value buffers (`ValidHostLayout` enforces canonical
+    `(0, CANONICAL_USER_MAX]` bounds on object bases and non-null handles for
+    map descriptors, rather than non-overlapping ranges).
   - `CoreCallingContext` and `EntryStatesConform`: entry-state preconditions on
     `%r1`..`%r5`, `%r10` (frame pointer at stack offset 512), and uninitialized
     stack/register bits.

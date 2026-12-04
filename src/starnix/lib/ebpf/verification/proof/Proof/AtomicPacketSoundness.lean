@@ -1268,7 +1268,7 @@ private theorem atomic_operation_backward
                                     ComputationContext_check_memory_access_ok_spec hbw hconc_base.1 hchk
                                 have hal_eff := hal_mem baseOff hconc_base.1
                                 let effOff := baseOff + sextOffset16 off.bv
-                                let oldVal := readBufWord st₁.world.bufBytes (.mem (renameMemId ρ.mem id)) effOff w
+                                let oldVal := readBufWord st₁.world.bufBytes (renameBufId ρ id) effOff w
                                 have hld_eq_unk : loaded_data = unknownWrittenScalarWidth w := by
                                   rw [← hw_core]
                                   exact (verifier.Type.ScalarValue.inj (hv2_unk.trans hv2_eq)).symm
@@ -1300,9 +1300,9 @@ private theorem atomic_operation_backward
                                     rw [hv2_eq]
                                     exact TypeRel2_scalar_rel2_of_concretizes hconc_ld
                                 let w₁' : WorldState :=
-                                  { st₁.world with bufBytes := writeBufWord st₁.world.bufBytes (.mem (renameMemId ρ.mem id)) effOff w effStored }
+                                  { st₁.world with bufBytes := writeBufWord st₁.world.bufBytes (renameBufId ρ id) effOff w effStored }
                                 let w₂' : WorldState :=
-                                  { st₂.world with bufBytes := writeBufWord st₂.world.bufBytes (.mem (renameMemId ρ.mem id)) effOff w effStored }
+                                  { st₂.world with bufBytes := writeBufWord st₂.world.bufBytes (renameBufId ρ id) effOff w effStored }
                                 have hw'_eq : w₁' = w₂' := by dsimp [w₁', w₂']; rw [hrel.2.2.1]
                                 have hrel_post := StateRel2Deps_atomic_mem
                                   (hsucc_stk.trans (by rw [← hn1_eq, hn_eq]))
@@ -1330,7 +1330,7 @@ private theorem atomic_operation_backward
                                     simp only [hn_ro_fp, Bool.false_eq_true, ↓reduceIte]
                                     rw [stepNextIte_eq_next (by
                                       dsimp only [w₁']
-                                      rw [hsucc_pc_val, ← hwr_eq st₁.world.bufBytes (.mem (renameMemId ρ.mem id)) effOff]
+                                      rw [hsucc_pc_val, ← hwr_eq st₁.world.bufBytes (renameBufId ρ id) effOff]
                                       dsimp only [effOff, wb?, oldVal, w, applyAtomicWb]
                                       cases is64 <;> simp [evalNonCmpxchgRmw, readBufWord_u32_zext]) hr₁]
                                     exact hr₁
@@ -1339,7 +1339,7 @@ private theorem atomic_operation_backward
                                     simp only [hn_ro_fp, Bool.false_eq_true, ↓reduceIte]
                                     rw [stepNextIte_eq_next (by
                                       dsimp only [w₁']
-                                      rw [hsucc_pc_val, ← hwr_eq st₁.world.bufBytes (.mem (renameMemId ρ.mem id)) effOff]
+                                      rw [hsucc_pc_val, ← hwr_eq st₁.world.bufBytes (renameBufId ρ id) effOff]
                                       dsimp only [effOff, wb?, oldVal, w, applyAtomicWb]
                                       cases f <;> cases is64 <;> simp [evalNonCmpxchgRmw, readBufWord_u32_zext]) hr₁]
                                     exact hr₁
@@ -1357,7 +1357,7 @@ private theorem atomic_operation_backward
                                     rw [stepNextIte_eq_next (by
                                       dsimp only [w₂']
                                       rw [hsucc_pc_val, hbuf_eq,
-                                          ← hwr_eq st₁.world.bufBytes (.mem (renameMemId ρ.mem id)) effOff]
+                                          ← hwr_eq st₁.world.bufBytes (renameBufId ρ id) effOff]
                                       dsimp only [effOff, wb?, oldVal, w, applyAtomicWb]
                                       cases is64 <;> simp [evalNonCmpxchgRmw, readBufWord_u32_zext]) hr₂]
                                     exact hr₂
@@ -1367,7 +1367,7 @@ private theorem atomic_operation_backward
                                     rw [stepNextIte_eq_next (by
                                       dsimp only [w₂']
                                       rw [hsucc_pc_val, hbuf_eq,
-                                          ← hwr_eq st₁.world.bufBytes (.mem (renameMemId ρ.mem id)) effOff]
+                                          ← hwr_eq st₁.world.bufBytes (renameBufId ρ id) effOff]
                                       dsimp only [effOff, wb?, oldVal, w, applyAtomicWb]
                                       cases f <;> cases is64 <;> simp [evalNonCmpxchgRmw, readBufWord_u32_zext]) hr₂]
                                     exact hr₂
@@ -2393,7 +2393,7 @@ private theorem raw_atomic_cmpxchg_backward
                               ComputationContext_check_memory_access_ok_spec hbw hconc_base.1 hchk
                           have hal_eff := hal_mem baseOff hconc_base.1
                           let effOff := baseOff + sextOffset16 off.bv
-                          let oldVal := readBufWord st₁.world.bufBytes (.mem (renameMemId ρ.mem id)) effOff w
+                          let oldVal := readBufWord st₁.world.bufBytes (renameBufId ρ id) effOff w
                           have hld_eq_unk : loaded_data = unknownWrittenScalarWidth w := by
                             rw [← hw_core]
                             exact (verifier.Type.ScalarValue.inj (hv1_unk.trans hv1_eq)).symm
@@ -2553,9 +2553,9 @@ private theorem raw_atomic_cmpxchg_backward
                             hmem3, hpc_n3, hregs_n3, hstk_n3, hbm_n3, hres_n3,
                             hw_orig, hrel_cdst, hwr_eq⟩
                           let w₁' : WorldState :=
-                            { st₁.world with bufBytes := writeBufWord st₁.world.bufBytes (.mem (renameMemId ρ.mem id)) effOff w effStored }
+                            { st₁.world with bufBytes := writeBufWord st₁.world.bufBytes (renameBufId ρ id) effOff w effStored }
                           let w₂' : WorldState :=
-                            { st₂.world with bufBytes := writeBufWord st₂.world.bufBytes (.mem (renameMemId ρ.mem id)) effOff w effStored }
+                            { st₂.world with bufBytes := writeBufWord st₂.world.bufBytes (renameBufId ρ id) effOff w effStored }
                           have hw'_eq : w₁' = w₂' := by dsimp [w₁', w₂']; rw [hrel.2.2.1]
                           have hwb_match :
                               (some (0, oldVal) = none ∧ some (0, c_dst) = none ∧ n3.registers = ctx.registers) ∨
@@ -2585,7 +2585,7 @@ private theorem raw_atomic_cmpxchg_backward
                               hin_bnds, hal_eff, Bool.not_true, hv_src1, hv_r0_1]
                             rw [stepNextIte_eq_next (by
                               dsimp only [w₁']
-                              rw [hpc_n3, ← hwr_eq st₁.world.bufBytes (.mem (renameMemId ρ.mem id)) effOff]
+                              rw [hpc_n3, ← hwr_eq st₁.world.bufBytes (renameBufId ρ id) effOff]
                               dsimp only [effOff, oldVal, w, applyAtomicWb]
                               cases is64 <;> simp [readBufWord_u32_zext]) hr₁]
                             exact hr₁
@@ -2598,7 +2598,7 @@ private theorem raw_atomic_cmpxchg_backward
                               hin_bnds, hal_eff, Bool.not_true, hv_src2, hv_r0_2]
                             rw [stepNextIte_eq_next (by
                               dsimp only [w₂']
-                              rw [hpc_n3, hbuf_eq, ← hwr_eq st₁.world.bufBytes (.mem (renameMemId ρ.mem id)) effOff]
+                              rw [hpc_n3, hbuf_eq, ← hwr_eq st₁.world.bufBytes (renameBufId ρ id) effOff]
                               dsimp only [effOff, oldVal, w, applyAtomicWb]
                               cases is64 <;> simp [readBufWord_u32_zext]) hr₂]
                             exact hr₂
@@ -2765,7 +2765,7 @@ private theorem packet_type_eq_matchesVal
             have ho_zero : o = 0#64 := by
               rw [eq_value_of_known_64 ho1_kn hconc_o.1, hval_eq, hoff_v]
             subst ho_zero
-            rw [renameMemId_noVerif_id ρ.mem hid_nv]
+            rw [renameBufId_noVerif ρ hid_nv]
             exact ⟨_, rfl, by simp [ContextObjSpec.matchesVal], by simp [ContextObjSpec.matchesVal]⟩
           · simp only [hb_eq, ↓reduceIte] at heq; cases ok_inj heq
       · simp only [hid_eq, decide_false, Bool.false_eq_true, ↓reduceIte] at heq; cases ok_inj heq

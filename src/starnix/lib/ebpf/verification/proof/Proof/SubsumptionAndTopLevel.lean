@@ -153,6 +153,16 @@ private theorem RhoAgreesOn_mono {e0 e1 : List (Std.U64 × Std.U64)} {ρ₁ ρ�
     RhoAgreesOn e0 ρ₁ ρ₂ :=
   fun p hp => hag p (hext p hp)
 
+private def RhoBufAgreesOn (entries : List (Std.U64 × Std.U64))
+    (ρBuf₁ ρBuf₂ : Std.U64 → BufId) : Prop :=
+  ∀ p ∈ entries, ρBuf₁ p.1 = ρBuf₂ p.2
+
+private theorem RhoBufAgreesOn_mono {e0 e1 : List (Std.U64 × Std.U64)}
+    {ρBuf₁ ρBuf₂ : Std.U64 → BufId}
+    (hext : AlphaMapExtends e0 e1) (hag : RhoBufAgreesOn e1 ρBuf₁ ρBuf₂) :
+    RhoBufAgreesOn e0 ρBuf₁ ρBuf₂ :=
+  fun p hp => hag p (hext p hp)
+
 private theorem nodup_map_on {α β : Type} {f : α → β} :
     ∀ {l : List α}, l.Nodup → (∀ a ∈ l, ∀ b ∈ l, f a = f b → a = b) → (l.map f).Nodup
   | [], _, _ => List.nodup_nil
@@ -444,7 +454,11 @@ private theorem MemoryId_match_alpha_ok_spec {v : Nat} :
       verifier.MemoryId.match_alpha a b m0 = ok (true, m1) →
       AlphaMapInv v m1.entries.val ∧
       AlphaMapExtends m0.entries.val m1.entries.val ∧
-      (∀ ρ₁ ρ₂, RhoAgreesOn m1.entries.val ρ₁ ρ₂ → renameMemId ρ₁ a = renameMemId ρ₂ b)
+      (∀ ρ₁ ρ₂, RhoAgreesOn m1.entries.val ρ₁ ρ₂ → renameMemId ρ₁ a = renameMemId ρ₂ b) ∧
+      (∀ ρ₁ ρ₂ : IdRenaming,
+        RhoAgreesOn m1.entries.val ρ₁.mem ρ₂.mem →
+        RhoBufAgreesOn m1.entries.val ρ₁.buf ρ₂.buf →
+        renameBufId ρ₁ a = renameBufId ρ₂ b)
   | .mk ns1 id1 p1, .mk ns2 id2 p2, m0, m1, hinv, ha, hb, h => by
     rw [verifier.MemoryId.match_alpha.eq_def] at h
     simp only [verifier.MemoryId.namespace._simpLemma_, verifier.MemoryId.id._simpLemma_,
@@ -462,7 +476,7 @@ private theorem MemoryId_match_alpha_ok_spec {v : Nat} :
             cases p2 with
             | none =>
               rcases Prod.mk.inj (ok_inj h) with ⟨_, rfl⟩
-              exact ⟨hinv, AlphaMapExtends_refl _, fun _ _ _ => rfl⟩
+              exact ⟨hinv, AlphaMapExtends_refl _, fun _ _ _ => rfl, fun _ _ _ _ => rfl⟩
             | some _ => cases (Prod.mk.inj (ok_inj h)).1
           | some q1 =>
             cases p2 with
@@ -470,10 +484,11 @@ private theorem MemoryId_match_alpha_ok_spec {v : Nat} :
             | some q2 =>
               have hq1 : memIdBounded v q1 = true := ha
               have hq2 : memIdBounded v q2 = true := hb
-              obtain ⟨hinv1, hext1, hren1⟩ :=
+              obtain ⟨hinv1, hext1, hren1, _⟩ :=
                 MemoryId_match_alpha_ok_spec hinv hq1 hq2 h
-              refine ⟨hinv1, hext1, fun ρ₁ ρ₂ hag => ?_⟩
-              simp only [renameMemId, renameNamespaceId, hren1 ρ₁ ρ₂ hag]
+              refine ⟨hinv1, hext1, fun ρ₁ ρ₂ hag => ?_, fun ρ₁ ρ₂ hag _ => ?_⟩
+              · simp only [renameMemId, renameNamespaceId, hren1 ρ₁ ρ₂ hag]
+              · simp only [renameBufId, renameMemId, renameNamespaceId, hren1 ρ₁.mem ρ₂.mem hag]
         · have hbne : (id1 != id2) = true := bne_iff_ne.2 hid
           simp [hbne] at h
       | Verification =>
@@ -498,19 +513,23 @@ private theorem MemoryId_match_alpha_ok_spec {v : Nat} :
             cases p2 with
             | none =>
               rcases Prod.mk.inj (ok_inj h) with ⟨_, rfl⟩
-              refine ⟨hinv_m, hext_m, fun ρ₁ ρ₂ hag => ?_⟩
-              simp only [renameMemId, renameNamespaceId, hag (id1, id2) hmem_id]
+              refine ⟨hinv_m, hext_m, fun ρ₁ ρ₂ hag => ?_, fun ρ₁ ρ₂ _ hagBuf => ?_⟩
+              · simp only [renameMemId, renameNamespaceId, hag (id1, id2) hmem_id]
+              · simp only [renameBufId, hagBuf (id1, id2) hmem_id]
             | some _ => cases (Prod.mk.inj (ok_inj h)).1
           | some q1 =>
             cases p2 with
             | none => cases (Prod.mk.inj (ok_inj h)).1
             | some q2 =>
               simp only [memIdBounded, Bool.and_eq_true] at ha hb
-              obtain ⟨hinv1, hext1, hren1⟩ :=
+              obtain ⟨hinv1, hext1, hren1, _⟩ :=
                 MemoryId_match_alpha_ok_spec hinv_m ha.2 hb.2 h
-              refine ⟨hinv1, AlphaMapExtends_trans hext_m hext1, fun ρ₁ ρ₂ hag => ?_⟩
-              simp only [renameMemId, renameNamespaceId,
-                hag (id1, id2) (hext1 _ hmem_id), hren1 ρ₁ ρ₂ hag]
+              refine ⟨hinv1, AlphaMapExtends_trans hext_m hext1, fun ρ₁ ρ₂ hag => ?_,
+                fun ρ₁ ρ₂ hag _ => ?_⟩
+              · simp only [renameMemId, renameNamespaceId,
+                  hag (id1, id2) (hext1 _ hmem_id), hren1 ρ₁ ρ₂ hag]
+              · simp only [renameBufId, renameMemId, renameNamespaceId,
+                  hag (id1, id2) (hext1 _ hmem_id), hren1 ρ₁.mem ρ₂.mem hag]
     · simp [hns] at h
 
 private theorem MemoryId_remap_alpha_ok_spec {v : Nat} :
@@ -585,7 +604,11 @@ private theorem PtrToMemory_eq_alpha_ok_spec
     AlphaMapInv v m1.entries.val ∧
     AlphaMapExtends m0.entries.val m1.entries.val ∧
     (∀ ρ₁ ρ₂, RhoAgreesOn m1.entries.val ρ₁ ρ₂ →
-      renameMemId ρ₁ id1 = renameMemId ρ₂ id2) := by
+      renameMemId ρ₁ id1 = renameMemId ρ₂ id2) ∧
+    (∀ ρ₁ ρ₂ : IdRenaming,
+      RhoAgreesOn m1.entries.val ρ₁.mem ρ₂.mem →
+      RhoBufAgreesOn m1.entries.val ρ₁.buf ρ₂.buf →
+      renameBufId ρ₁ id1 = renameBufId ρ₂ id2) := by
   rw [verifier.Type.eq_alpha.eq_def] at h
   dsimp only at h
   obtain ⟨bo, hbo, ho_iff⟩ := u64_scalar_eq_sound o1 o2
@@ -604,8 +627,8 @@ private theorem PtrToMemory_eq_alpha_ok_spec
       | true =>
         simp only [↓reduceIte] at h
         have horg : org1 = org2 := horg_iff.mp rfl
-        obtain ⟨hinv1, hext1, hren1⟩ := MemoryId_match_alpha_ok_spec hinv hid1 hid2 h
-        exact ⟨ho, hb, horg, hinv1, hext1, hren1⟩
+        obtain ⟨hinv1, hext1, hren1, hrenBuf1⟩ := MemoryId_match_alpha_ok_spec hinv hid1 hid2 h
+        exact ⟨ho, hb, horg, hinv1, hext1, hren1, hrenBuf1⟩
     · simp [hb] at h
 
 private theorem PtrToStruct_eq_alpha_ok_spec
@@ -637,7 +660,7 @@ private theorem PtrToStruct_eq_alpha_ok_spec
     | true =>
       simp only [↓reduceIte] at h
       have hd : d1 = d2 := hd_iff.mp rfl
-      obtain ⟨hinv1, hext1, hren1⟩ := MemoryId_match_alpha_ok_spec hinv hid1 hid2 h
+      obtain ⟨hinv1, hext1, hren1, _⟩ := MemoryId_match_alpha_ok_spec hinv hid1 hid2 h
       exact ⟨ho, hd, hinv1, hext1, hren1⟩
 
 private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
@@ -650,6 +673,7 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
       AlphaMapExtends m0.entries.val m1.entries.val ∧
       (∀ (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen,
         RhoAgreesOn m1.entries.val ρ₁.mem ρ₂.mem →
+        RhoBufAgreesOn m1.entries.val ρ₁.buf ρ₂.buf →
         (∀ v₁ v₂,
           TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen t2 v₁ v₂ →
           TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen t1 v₁ v₂) ∧
@@ -667,7 +691,7 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
       rcases Prod.mk.inj (ok_inj h) with ⟨rfl, rfl⟩
       have hab : a = b := hiff.mp rfl
       subst hab
-      exact ⟨hinv, AlphaMapExtends_refl _, fun _ _ _ _ _ _ _ => ⟨fun _ _ x => x, fun _ _ x => x, id⟩⟩
+      exact ⟨hinv, AlphaMapExtends_refl _, fun _ _ _ _ _ _ _ _ => ⟨fun _ _ x => x, fun _ _ x => x, id⟩⟩
     | _ => cases (Prod.mk.inj (ok_inj h)).1
   | .ConstPtrToMap id1 s1, t2, m0, m1, hinv, _, _, h => by
     rw [verifier.Type.eq_alpha.eq_def] at h
@@ -682,7 +706,7 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
         rcases Prod.mk.inj (ok_inj h) with ⟨rfl, rfl⟩
         have hs : s1 = s2 := hiff.mp rfl
         subst hs
-        exact ⟨hinv, AlphaMapExtends_refl _, fun _ _ _ _ _ _ _ => ⟨fun _ _ x => x, fun _ _ x => x, id⟩⟩
+        exact ⟨hinv, AlphaMapExtends_refl _, fun _ _ _ _ _ _ _ _ => ⟨fun _ _ x => x, fun _ _ x => x, id⟩⟩
       · simp [hid] at h
     | _ => cases (Prod.mk.inj (ok_inj h)).1
   | .PtrToStack o1, t2, m0, m1, hinv, _, _, h => by
@@ -695,19 +719,19 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
       rcases Prod.mk.inj (ok_inj h) with ⟨rfl, rfl⟩
       have ho : o1 = o2 := hiff.mp rfl
       subst ho
-      exact ⟨hinv, AlphaMapExtends_refl _, fun _ _ _ _ _ _ _ => ⟨fun _ _ x => x, fun _ _ x => x, id⟩⟩
+      exact ⟨hinv, AlphaMapExtends_refl _, fun _ _ _ _ _ _ _ _ => ⟨fun _ _ x => x, fun _ _ x => x, id⟩⟩
     | _ => cases (Prod.mk.inj (ok_inj h)).1
   | .PtrToMemory id1 o1 b1 org1, t2, m0, m1, hinv, ht1, ht2, h => by
     cases t2 with
     | PtrToMemory id2 o2 b2 org2 =>
-      obtain ⟨rfl, rfl, rfl, hinv1, hext1, hren1⟩ :=
+      obtain ⟨rfl, rfl, rfl, hinv1, hext1, _, hrenBuf1⟩ :=
         PtrToMemory_eq_alpha_ok_spec hinv ht1.1 ht2.1 h
-      refine ⟨hinv1, hext1, fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag => ?_⟩
+      refine ⟨hinv1, hext1, fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag hagBuf => ?_⟩
       have htr : ∀ v₁ v₂,
           TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen (.PtrToMemory id2 o1 b1 org1) v₁ v₂ →
           TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen (.PtrToMemory id1 o1 b1 org1) v₁ v₂ := by
         intro v₁ v₂ hr
-        simpa [TypeRel2, hren1 ρ₁.mem ρ₂.mem hag] using hr
+        simpa [TypeRel2, hrenBuf1 ρ₁ ρ₂ hag hagBuf] using hr
       refine ⟨htr, ?_, id⟩
       rintro s₁ s₂ ⟨cap, hsc, hs1, hs2, hcap⟩
       exact ⟨cap, hsc, hs1, hs2, htr cap cap hcap⟩
@@ -717,7 +741,7 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
     | PtrToStruct id2 o2 d2 =>
       obtain ⟨rfl, rfl, hinv1, hext1, hren1⟩ :=
         PtrToStruct_eq_alpha_ok_spec hinv ht1.1 ht2.1 h
-      refine ⟨hinv1, hext1, fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag => ?_⟩
+      refine ⟨hinv1, hext1, fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag _ => ?_⟩
       have htr : ∀ v₁ v₂,
           TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen (.PtrToStruct id2 o1 d1) v₁ v₂ →
           TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen (.PtrToStruct id1 o1 d1) v₁ v₂ := by
@@ -742,9 +766,9 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
         simp only [↓reduceIte] at h
         have ho : o1 = o2 := ho_iff.mp rfl
         subst ho
-        obtain ⟨hinv1, hext1, hren1⟩ :=
+        obtain ⟨hinv1, hext1, hren1, _⟩ :=
           MemoryId_match_alpha_ok_spec hinv ht1.1 ht2.1 h
-        refine ⟨hinv1, hext1, fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag => ?_⟩
+        refine ⟨hinv1, hext1, fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag _ => ?_⟩
         have htr : ∀ v₁ v₂,
             TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen (.PtrToArray id2 o1) v₁ v₂ →
             TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen (.PtrToArray id1 o1) v₁ v₂ := by
@@ -759,8 +783,8 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
     cases t2 with
     | PtrToEndArray id2 =>
       dsimp only at h
-      obtain ⟨hinv1, hext1, hren1⟩ := MemoryId_match_alpha_ok_spec hinv ht1 ht2 h
-      refine ⟨hinv1, hext1, fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag => ?_⟩
+      obtain ⟨hinv1, hext1, hren1, _⟩ := MemoryId_match_alpha_ok_spec hinv ht1 ht2 h
+      refine ⟨hinv1, hext1, fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag _ => ?_⟩
       have htr : ∀ v₁ v₂,
           TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen (.PtrToEndArray id2) v₁ v₂ →
           TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen (.PtrToEndArray id1) v₁ v₂ := by
@@ -782,14 +806,16 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
         cases (Prod.mk.inj (ok_inj h)).1
       | true =>
         simp only [↓reduceIte] at h
-        obtain ⟨hinv_id, hext_id, hren_id⟩ :=
+        obtain ⟨hinv_id, hext_id, hren_id, _⟩ :=
           MemoryId_match_alpha_ok_spec hinv ht1.1 ht2.1 hid_m
         obtain ⟨hinv1, hext1, himp1⟩ :=
           Type_eq_alpha_ok_spec hinv_id ht1.2.2 ht2.2.2 h
-        refine ⟨hinv1, AlphaMapExtends_trans hext_id hext1, fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag => ?_⟩
+        refine ⟨hinv1, AlphaMapExtends_trans hext_id hext1,
+          fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag hagBuf => ?_⟩
         have hren_eq : renameMemId ρ₁.mem id1 = renameMemId ρ₂.mem id2 :=
           hren_id ρ₁.mem ρ₂.mem (RhoAgreesOn_mono hext1 hag)
-        obtain ⟨htr_i, hsk_i, hni_i⟩ := himp1 ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag
+        obtain ⟨htr_i, hsk_i, hni_i⟩ :=
+          himp1 ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag hagBuf
         refine ⟨?_, ?_, id⟩
         · intro v₁ v₂ hr
           unfold TypeRel2 at hr ⊢
@@ -823,16 +849,16 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
             cases (Prod.mk.inj (ok_inj h_inner)).1
           | true =>
             simp only [↓reduceIte] at h_inner
-            obtain ⟨hinv_id, hext_id, hren_id⟩ :=
+            obtain ⟨hinv_id, hext_id, hren_id, _⟩ :=
               MemoryId_match_alpha_ok_spec hinv ht1.1 ht2.1 hid_m
-            obtain ⟨rfl, rfl, rfl, hinv1, hext1, hren_inner⟩ :=
+            obtain ⟨rfl, rfl, rfl, hinv1, hext1, _, hren_inner_buf⟩ :=
               PtrToMemory_eq_alpha_ok_spec hinv_id ht1.2.1 ht2.2.1 h_inner
             refine ⟨hinv1, AlphaMapExtends_trans hext_id hext1,
-              fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag => ?_⟩
+              fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag hagBuf => ?_⟩
             have hrel_eq : renameMemId ρ₁.mem relId1 = renameMemId ρ₂.mem relId2 :=
               hren_id ρ₁.mem ρ₂.mem (RhoAgreesOn_mono hext1 hag)
-            have hin_eq : renameMemId ρ₁.mem id1 = renameMemId ρ₂.mem id2 :=
-              hren_inner ρ₁.mem ρ₂.mem hag
+            have hin_eq : renameBufId ρ₁ id1 = renameBufId ρ₂ id2 :=
+              hren_inner_buf ρ₁ ρ₂ hag hagBuf
             have htr : ∀ v₁ v₂,
                 TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen
                   (.Releasable relId2 (.PtrToMemory id2 o1 b1 org1)) v₁ v₂ →
@@ -866,12 +892,12 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
             cases (Prod.mk.inj (ok_inj h_inner)).1
           | true =>
             simp only [↓reduceIte] at h_inner
-            obtain ⟨hinv_id, hext_id, hren_id⟩ :=
+            obtain ⟨hinv_id, hext_id, hren_id, _⟩ :=
               MemoryId_match_alpha_ok_spec hinv ht1.1 ht2.1 hid_m
             obtain ⟨rfl, rfl, hinv1, hext1, hren_inner⟩ :=
               PtrToStruct_eq_alpha_ok_spec hinv_id ht1.2.1 ht2.2.1 h_inner
             refine ⟨hinv1, AlphaMapExtends_trans hext_id hext1,
-              fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag => ?_⟩
+              fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag _ => ?_⟩
             have hrel_eq : renameMemId ρ₁.mem relId1 = renameMemId ρ₂.mem relId2 :=
               hren_id ρ₁.mem ρ₂.mem (RhoAgreesOn_mono hext1 hag)
             have hin_eq : renameMemId ρ₁.mem id1 = renameMemId ρ₂.mem id2 :=
@@ -911,6 +937,7 @@ private theorem Type_subsumes_alpha_ok_spec
     AlphaMapExtends m0.entries.val m1.entries.val ∧
     (∀ (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen,
       RhoAgreesOn m1.entries.val ρ₁.mem ρ₂.mem →
+      RhoBufAgreesOn m1.entries.val ρ₁.buf ρ₂.buf →
       (∀ v₁ v₂,
         TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen t2 v₁ v₂ →
         TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen t1 v₁ v₂) ∧
@@ -938,7 +965,7 @@ private theorem Type_subsumes_alpha_ok_spec
             rcases Prod.mk.inj (ok_inj h) with ⟨_, hm⟩
             exact ⟨hgt_c rfl, hm⟩
         subst hm
-        refine ⟨hinv, AlphaMapExtends_refl _, fun _ _ _ _ _ _ _ => ⟨?_, ?_⟩⟩
+        refine ⟨hinv, AlphaMapExtends_refl _, fun _ _ _ _ _ _ _ _ => ⟨?_, ?_⟩⟩
         · intro v₁ v₂ hr
           by_cases hd1 : d1 = uninitScalar64
           · subst hd1; simp [TypeRel2]
@@ -968,15 +995,15 @@ private theorem Type_subsumes_alpha_ok_spec
       rcases Prod.mk.inj (ok_inj h) with ⟨rfl, rfl⟩
       have hd1 : d1 = uninitScalar64 := hiff.mp rfl
       subst hd1
-      exact ⟨hinv, AlphaMapExtends_refl _, fun _ _ _ _ _ _ _ =>
+      exact ⟨hinv, AlphaMapExtends_refl _, fun _ _ _ _ _ _ _ _ =>
         ⟨fun _ _ _ => by simp [TypeRel2], fun _ _ _ => by simp [StackSlotRel2]⟩⟩
   | _ =>
     cases t2 with
     | ScalarValue _ => cases (Prod.mk.inj (ok_inj h)).1
     | _ =>
       obtain ⟨hinv1, hext1, himp⟩ := Type_eq_alpha_ok_spec hinv ht1 ht2 h
-      exact ⟨hinv1, hext1, fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag =>
-        let h3 := himp ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag
+      exact ⟨hinv1, hext1, fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag hagBuf =>
+        let h3 := himp ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag hagBuf
         ⟨h3.1, h3.2.1⟩⟩
 
 private theorem registers_subsumes_alpha_ok_spec
@@ -992,6 +1019,7 @@ private theorem registers_subsumes_alpha_ok_spec
     (∀ r, r < 10 → ∀ (h1 : r < r1.val.length) (h2 : r < r2.val.length)
        (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen v₁ v₂,
       RhoAgreesOn m1.entries.val ρ₁.mem ρ₂.mem →
+      RhoBufAgreesOn m1.entries.val ρ₁.buf ρ₂.buf →
       TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen (r2.val[r]'h2) v₁ v₂ →
       TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen (r1.val[r]'h1) v₁ v₂) := by
   unfold verifier.registers_subsumes_alpha verifier.registers_subsumes_alpha_loop at h
@@ -1004,6 +1032,7 @@ private theorem registers_subsumes_alpha_ok_spec
       ∀ r (hr : r < rc.val) (h1 : r < r1.val.length) (h2 : r < r2.val.length)
          (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen v₁ v₂,
         RhoAgreesOn mc.entries.val ρ₁.mem ρ₂.mem →
+        RhoBufAgreesOn mc.entries.val ρ₁.buf ρ₂.buf →
         TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen (r2.val[r]'h2) v₁ v₂ →
         TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen (r1.val[r]'h1) v₁ v₂)
     (fun res => res.1 = true →
@@ -1012,6 +1041,7 @@ private theorem registers_subsumes_alpha_ok_spec
       ∀ r (hr : r < 10) (h1 : r < r1.val.length) (h2 : r < r2.val.length)
          (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen v₁ v₂,
         RhoAgreesOn res.2.entries.val ρ₁.mem ρ₂.mem →
+        RhoBufAgreesOn res.2.entries.val ρ₁.buf ρ₂.buf →
         TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen (r2.val[r]'h2) v₁ v₂ →
         TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen (r1.val[r]'h1) v₁ v₂)
     (by
@@ -1048,12 +1078,12 @@ private theorem registers_subsumes_alpha_ok_spec
               hr2 _ (List.getElem_mem _)
             obtain ⟨hinv_n, hext_n, himp_n⟩ := Type_subsumes_alpha_ok_spec hinv_c ht1 ht2 hsub
             refine ⟨by omega, hinv_n, AlphaMapExtends_trans hext_c hext_n, ?_⟩
-            intro r hr h1 h2 ρ₁ ρ₂ resActive isNullId arrEpoch arrLen v₁ v₂ hag htr2
+            intro r hr h1 h2 ρ₁ ρ₂ resActive isNullId arrEpoch arrLen v₁ v₂ hag hagBuf htr2
             by_cases hreq : r = rc.val
             · subst hreq
-              exact (himp_n ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag).1 v₁ v₂ htr2
+              exact (himp_n ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag hagBuf).1 v₁ v₂ htr2
             · exact hprev r (by omega) h1 h2 ρ₁ ρ₂ resActive isNullId arrEpoch arrLen v₁ v₂
-                (RhoAgreesOn_mono hext_n hag) htr2
+                (RhoAgreesOn_mono hext_n hag) (RhoBufAgreesOn_mono hext_n hagBuf) htr2
         · simp only [hlt, ↓reduceIte] at hbody
           cases ok_inj hbody
       · intro res hbody htrue
@@ -1080,8 +1110,8 @@ private theorem registers_subsumes_alpha_ok_spec
             have hnlt : ¬ rc.val < (UScalar.cast .Usize api.GENERAL_REGISTER_COUNT).val := hlt
             omega
           refine ⟨hinv_c, hext_c, ?_⟩
-          intro r hr h1 h2 ρ₁ ρ₂ resActive isNullId arrEpoch arrLen v₁ v₂ hag htr2
-          exact hprev r (by omega) h1 h2 ρ₁ ρ₂ resActive isNullId arrEpoch arrLen v₁ v₂ hag htr2)
+          intro r hr h1 h2 ρ₁ ρ₂ resActive isNullId arrEpoch arrLen v₁ v₂ hag hagBuf htr2
+          exact hprev r (by omega) h1 h2 ρ₁ ρ₂ resActive isNullId arrEpoch arrLen v₁ v₂ hag hagBuf htr2)
     (m0, 0#usize) (true, m1)
     ⟨by rw [usize_const_val_0]; exact Nat.zero_le _, hinv, AlphaMapExtends_refl _,
      fun _ hr => by rw [usize_const_val_0] at hr; omega⟩ h
@@ -1098,6 +1128,7 @@ private theorem Stack_subsumes_alpha_ok_spec
     AlphaMapExtends m0.entries.val m1.entries.val ∧
     (∀ slot < 64, ∀ (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen x₁ x₂,
       RhoAgreesOn m1.entries.val ρ₁.mem ρ₂.mem →
+      RhoBufAgreesOn m1.entries.val ρ₁.buf ρ₂.buf →
       StackSlotRel2 env ρ₂ resActive isNullId arrEpoch arrLen (stackSlotType s2 slot) x₁ x₂ →
       StackSlotRel2 env ρ₁ resActive isNullId arrEpoch arrLen (stackSlotType s1 slot) x₁ x₂) := by
   unfold verifier.Stack.subsumes_alpha at h
@@ -1120,7 +1151,7 @@ private theorem Stack_subsumes_alpha_ok_spec
     by_cases hm0 : s1.mask = 0#u64
     · simp only [hm0, ↓reduceIte] at h
       rcases Prod.mk.inj (ok_inj h) with ⟨_, rfl⟩
-      refine ⟨hinv, AlphaMapExtends_refl _, fun slot _ _ _ _ _ _ _ _ _ _ => ?_⟩
+      refine ⟨hinv, AlphaMapExtends_refl _, fun slot _ _ _ _ _ _ _ _ _ _ _ => ?_⟩
       unfold stackSlotType
       rw [hm0]; simp [StackSlotRel2]
     · simp only [hm0, ↓reduceIte] at h
@@ -1141,6 +1172,7 @@ private theorem Stack_subsumes_alpha_ok_spec
             ∀ j (hj : j < ic.val) (h1 : j < s1.data.val.length) (h2 : j < s2.data.val.length)
                (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen x₁ x₂,
               RhoAgreesOn mc.entries.val ρ₁.mem ρ₂.mem →
+              RhoBufAgreesOn mc.entries.val ρ₁.buf ρ₂.buf →
               StackSlotRel2 env ρ₂ resActive isNullId arrEpoch arrLen (s2.data.val[j]'h2) x₁ x₂ →
               StackSlotRel2 env ρ₁ resActive isNullId arrEpoch arrLen (s1.data.val[j]'h1) x₁ x₂)
           (fun res => res.1 = true →
@@ -1149,6 +1181,7 @@ private theorem Stack_subsumes_alpha_ok_spec
             ∀ j (h1 : j < s1.data.val.length) (h2 : j < s2.data.val.length)
                (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen x₁ x₂,
               RhoAgreesOn res.2.entries.val ρ₁.mem ρ₂.mem →
+              RhoBufAgreesOn res.2.entries.val ρ₁.buf ρ₂.buf →
               StackSlotRel2 env ρ₂ resActive isNullId arrEpoch arrLen (s2.data.val[j]'h2) x₁ x₂ →
               StackSlotRel2 env ρ₁ resActive isNullId arrEpoch arrLen (s1.data.val[j]'h1) x₁ x₂)
           (by
@@ -1180,12 +1213,12 @@ private theorem Stack_subsumes_alpha_ok_spec
                     Type_subsumes_alpha_ok_spec hinv_c
                       (hs1.2 _ (List.getElem_mem hi1)) (hs2.2 _ (List.getElem_mem hi2)) hsub
                   refine ⟨by omega, hinv_n, AlphaMapExtends_trans hext_c hext_n, ?_⟩
-                  intro j hj h1 h2 ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂ hag hx2
+                  intro j hj h1 h2 ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂ hag hagBuf hx2
                   by_cases hje : j = ic.val
                   · subst hje
-                    exact (himp_n ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag).2 x₁ x₂ hx2
+                    exact (himp_n ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag hagBuf).2 x₁ x₂ hx2
                   · exact hprev j (by omega) h1 h2 ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂
-                      (RhoAgreesOn_mono hext_n hag) hx2
+                      (RhoAgreesOn_mono hext_n hag) (RhoBufAgreesOn_mono hext_n hagBuf) hx2
               · simp only [hlt, ↓reduceIte] at hbody; cases ok_inj hbody
             · intro res hbody htrue
               by_cases hlt : ic < alloc.vec.Vec.len s1.data
@@ -1208,7 +1241,7 @@ private theorem Stack_subsumes_alpha_ok_spec
           ⟨by rw [usize_const_val_0]; exact Nat.zero_le _, hinv, AlphaMapExtends_refl _,
            fun _ hj => by rw [usize_const_val_0] at hj; omega⟩ h
         obtain ⟨hinv1, hext1, hall⟩ := hloop0 rfl
-        refine ⟨hinv1, hext1, fun slot hslot ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂ hag hx2 => ?_⟩
+        refine ⟨hinv1, hext1, fun slot hslot ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂ hag hagBuf hx2 => ?_⟩
         unfold stackSlotType at hx2 ⊢
         by_cases hbs1 : s1.mask.bv.getLsbD slot = true
         · have hbs2 : s2.mask.bv.getLsbD slot = true := hm_eq ▸ hbs1
@@ -1221,7 +1254,7 @@ private theorem Stack_subsumes_alpha_ok_spec
           rw [List.getD_eq_getElem _ _ hpos2] at hx2
           have hps_eq : stackPos s2.mask.bv slot = stackPos s1.mask.bv slot := by rw [hm_eq]
           exact hall (stackPos s1.mask.bv slot) hpos1 (hps_eq ▸ hpos2)
-            ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂ hag (by simpa [hps_eq] using hx2)
+            ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂ hag hagBuf (by simpa [hps_eq] using hx2)
         · simp only [hbs1, Bool.false_eq_true, ↓reduceIte, StackSlotRel2]
       · simp only [hm_eq, ↓reduceIte] at h
         unfold verifier.Stack.subsumes_alpha_loop1 at h
@@ -1236,6 +1269,7 @@ private theorem Stack_subsumes_alpha_ok_spec
             AlphaMapExtends m0.entries.val mc.entries.val ∧
             ∀ slot (hs : slot < idx.val) (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen x₁ x₂,
               RhoAgreesOn mc.entries.val ρ₁.mem ρ₂.mem →
+              RhoBufAgreesOn mc.entries.val ρ₁.buf ρ₂.buf →
               StackSlotRel2 env ρ₂ resActive isNullId arrEpoch arrLen (stackSlotType s2 slot) x₁ x₂ →
               StackSlotRel2 env ρ₁ resActive isNullId arrEpoch arrLen (stackSlotType s1 slot) x₁ x₂)
           (fun res => res.1 = true →
@@ -1243,6 +1277,7 @@ private theorem Stack_subsumes_alpha_ok_spec
             AlphaMapExtends m0.entries.val res.2.entries.val ∧
             ∀ slot < 64, ∀ (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen x₁ x₂,
               RhoAgreesOn res.2.entries.val ρ₁.mem ρ₂.mem →
+              RhoBufAgreesOn res.2.entries.val ρ₁.buf ρ₂.buf →
               StackSlotRel2 env ρ₂ resActive isNullId arrEpoch arrLen (stackSlotType s2 slot) x₁ x₂ →
               StackSlotRel2 env ρ₁ resActive isNullId arrEpoch arrLen (stackSlotType s1 slot) x₁ x₂)
           (by
@@ -1278,10 +1313,10 @@ private theorem Stack_subsumes_alpha_ok_spec
                     · cases ok_inj hpo_n; omega
                     · have := (uscalar_add_ok_val hpo_n).1; rw [usize_one_val] at this; omega
                   refine ⟨by omega, hps2_val, hpo2_val, hinv_c, hext_c, ?_⟩
-                  intro slot hslot ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂ hag hx2
+                  intro slot hslot ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂ hag hagBuf hx2
                   by_cases hse : slot = idx.val
                   · subst hse; unfold stackSlotType; simp [hb1, StackSlotRel2]
-                  · exact hprev slot (by omega) ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂ hag hx2
+                  · exact hprev slot (by omega) ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂ hag hagBuf hx2
                 | true =>
                   have hb2 : s2.mask.bv.getLsbD idx.val = true := hsub_mask idx.val hidx_lt64 hb1
                   simp only [hb1, hb2, ↓reduceIte] at hbody
@@ -1319,7 +1354,7 @@ private theorem Stack_subsumes_alpha_ok_spec
                       have := (uscalar_add_ok_val hpo_add).1; rw [usize_one_val] at this
                       rw [hidx2_val, popcountRange, hb2]; simp; omega
                     refine ⟨by omega, hps2_val, hpo2_val, hinv_n, AlphaMapExtends_trans hext_c hext_n, ?_⟩
-                    intro slot hslot ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂ hag hx2
+                    intro slot hslot ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂ hag hagBuf hx2
                     by_cases hse : slot = idx.val
                     · subst hse
                       unfold stackSlotType at hx2 ⊢
@@ -1335,9 +1370,9 @@ private theorem Stack_subsumes_alpha_ok_spec
                       have h2_eq : s2.data.val[stackPos s2.mask.bv idx.val]'hp2 =
                           s2.data.val[po.val]'hpo_lt := by simp [hpo_eq, stackPos]
                       rw [h1_eq]; rw [h2_eq] at hx2
-                      exact (himp_n ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag).2 x₁ x₂ hx2
+                      exact (himp_n ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag hagBuf).2 x₁ x₂ hx2
                     · exact hprev slot (by omega) ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂
-                        (RhoAgreesOn_mono hext_n hag) hx2
+                        (RhoAgreesOn_mono hext_n hag) (RhoBufAgreesOn_mono hext_n hagBuf) hx2
               · simp only [hlt, ↓reduceIte] at hbody; cases ok_inj hbody
             · intro res hbody htrue
               by_cases hlt : idx < 64#usize
@@ -1693,10 +1728,34 @@ theorem ComputationContext_subsumes_alpha_sound
                   array_bounds_subsumes_alpha_ok_spec hinv3 hbroad.2.2.1 hnarrow.2.2.1 hbnd_call
                 obtain ⟨ρ_broad_mem, hρ_broad, hag4⟩ :=
                   RhoValid_alpha_lift hv_lt hρ hinv4.1 hinv4.2.1 hinv4.2.2
-                let ρ_broad : IdRenaming := { mem := ρ_broad_mem }
+                let ρBuf_broad : Std.U64 → BufId := fun k =>
+                  match map4.entries.val.find? (fun p => p.1 == k) with
+                  | some (_, v) => ρ.buf v
+                  | none => ρ.buf k
+                let ρ_broad : IdRenaming := { mem := ρ_broad_mem, buf := ρBuf_broad }
                 have hag3 : RhoAgreesOn map3.entries.val ρ_broad.mem ρ.mem := RhoAgreesOn_mono hext34 hag4
                 have hag2 : RhoAgreesOn map2.entries.val ρ_broad.mem ρ.mem := RhoAgreesOn_mono hext23 hag3
                 have hag1 : RhoAgreesOn map1.entries.val ρ_broad.mem ρ.mem := RhoAgreesOn_mono hext12 hag2
+                have hagBuf4 : RhoBufAgreesOn map4.entries.val ρ_broad.buf ρ.buf := by
+                  rintro ⟨k, v⟩ hmem
+                  dsimp only [ρ_broad, ρBuf_broad]
+                  cases hfd : map4.entries.val.find? (fun p => p.1 == k) with
+                  | none =>
+                    have hfalse := List.find?_eq_none.1 hfd (k, v) hmem
+                    simp at hfalse
+                  | some kv' =>
+                    have hmem' := List.mem_of_find?_eq_some hfd
+                    have hpred : (kv'.1 == k) = true :=
+                      @List.find?_some _ (fun p => p.1 == k) kv' map4.entries.val hfd
+                    have hk' : kv'.1 = k := beq_iff_eq.1 hpred
+                    have hv' : kv'.2 = v := hinv4.1 k kv'.2 v (hk' ▸ hmem') hmem
+                    simp [hv']
+                have hagBuf3 : RhoBufAgreesOn map3.entries.val ρ_broad.buf ρ.buf :=
+                  RhoBufAgreesOn_mono hext34 hagBuf4
+                have hagBuf2 : RhoBufAgreesOn map2.entries.val ρ_broad.buf ρ.buf :=
+                  RhoBufAgreesOn_mono hext23 hagBuf3
+                have hagBuf1 : RhoBufAgreesOn map1.entries.val ρ_broad.buf ρ.buf :=
+                  RhoBufAgreesOn_mono hext12 hagBuf2
                 rcases hrel with ⟨hpc1, hpc2, hw, harr, hnull, hnd, hlive, hbnds, hr10_1, hr10_2, hrg, hsk⟩
                 refine ⟨ρ_broad, hρ_broad, hpc_eq ▸ hpc1, hpc_eq ▸ hpc2, hw, harr, hnull, hnd,
                   ?_, ?_, hr10_1, hr10_2, ?_, ?_⟩
@@ -1738,11 +1797,11 @@ theorem ComputationContext_subsumes_alpha_sound
                   intro r hr hlen_b hd
                   have hlen_n : r < narrow.registers.val.length := by rw [array10_len]; exact hr
                   exact hregs_spec r hr hlen_b hlen_n ρ_broad ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen
-                    (st₁.regs r) (st₂.regs r) hag1 (hrg r hr hlen_n hd)
+                    (st₁.regs r) (st₂.regs r) hag1 hagBuf1 (hrg r hr hlen_n hd)
                 · -- Stack slots:
                   intro slot hslot hd
                   exact hstk_spec slot hslot ρ_broad ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen
-                    (st₁.stack slot) (st₂.stack slot) hag2 (hsk slot hslot hd)
+                    (st₁.stack slot) (st₂.stack slot) hag2 hagBuf2 (hsk slot hslot hd)
 
 /-- Invariant on a `TerminatingContexts` entry list at a prune point. -/
 def TerminatingContextsInv (prog : Program) (env : ExecEnv)
@@ -3373,7 +3432,7 @@ theorem visit_any_backward
         decodeVerifiedCode_lddw_has_cont hdec hlt_pc
           (by rw [hinsn_lddw]; exact lddwInsnOfResolved_isLddwPrimary _ rlddw)
       exact visit_load64_backward hcctx.1 hlt_pc hinsn_lddw hcont hcode2 hres_pre
-        hctx hpending hload64_f hchildren hload64_b
+        hctx hv1_lt hpending hload64_f hchildren hload64_b
     · exact False.elim (hne18_b h18)
   · rcases hcases_b with ⟨h18_b, _⟩ | ⟨_, insn_b, hdec_b, hdisp_b⟩
     · exact False.elim (hne18 h18_b)

@@ -194,14 +194,15 @@ def freshRuntimeId (n : Nat) : MemoryId :=
 
 /--
 **Informal**: Identifier (`BufId`) of a host byte-addressed memory buffer stored
-in `WorldState.bufBytes`: either a sized memory buffer identified by `MemoryId`
-(`BufId.mem id`), or the packet/data array buffer for `id` at invalidation epoch
-`epoch` (`BufId.array id epoch`). Separating packet arrays by `(id, epoch)` keeps
-packet bytes disjoint from sized `bufBase` buffers and from prior invalidation
-epochs.
+in `WorldState.bufBytes`: either a dynamically or context-allocated memory
+buffer identified by `MemoryId` (`BufId.mem id`), the shared element-0 data
+buffer for array map `schemaIdx` (`BufId.mapValue schemaIdx`, aliased across
+repeated `lddwMapValue` loads and map-value lookups), or the packet/data array
+buffer for `id` at invalidation epoch `epoch` (`BufId.array id epoch`).
 -/
 inductive BufId where
   | mem (id : MemoryId)
+  | mapValue (schemaIdx : Nat)
   | array (id : MemoryId) (epoch : Nat)
   deriving DecidableEq, Inhabited
 
@@ -307,16 +308,19 @@ end MemoryOrigin
 
 /--
 **Informal**: Concrete 64-bit host virtual address assignment (`HostLayout`)
-mapping the eBPF stack, sized buffers, context structs, per-epoch packet
-arrays, and map descriptors to 64-bit host addresses. Quantifying over all
-valid layouts proves that program behavior never depends on or leaks raw
-host/KASLR addresses.
+mapping the eBPF stack, sized buffers, array-map element-0 data buffers, context
+structs, per-epoch packet arrays, and map descriptors to 64-bit host addresses.
+Quantifying over all valid layouts proves that program behavior never depends on
+or leaks raw host/KASLR addresses.
 -/
 structure HostLayout where
   /-- Base address of the 512-byte stack (`r10` holds `stackBase + 512`). -/
   stackBase : BitVec 64
   /-- Base address of sized memory buffer `id`. -/
   bufBase : MemoryId → BitVec 64
+  /-- Base address of the element-0 data buffer for array map `schemaIdx`
+      (matching `MapLinkage.data_addr`). -/
+  mapDataAddr : Nat → BitVec 64
   /-- Base address of host context struct `id`. -/
   structBase : MemoryId → BitVec 64
   /-- Base address of packet/data array `id` at invalidation epoch `epoch`. -/
@@ -325,15 +329,26 @@ structure HostLayout where
   mapAddr : Nat → BitVec 64
 
 /--
+**Informal**: Concrete 64-bit host base address for buffer identifier `bid`:
+returns `layout.bufBase id` for `BufId.mem id`, `layout.mapDataAddr idx` for
+`BufId.mapValue idx`, and `layout.arrayBase id ep` for `BufId.array id ep`.
+-/
+def HostLayout.bufAddr (layout : HostLayout) : BufId → BitVec 64
+  | .mem id => layout.bufBase id
+  | .mapValue idx => layout.mapDataAddr idx
+  | .array id ep => layout.arrayBase id ep
+
+/--
 **Informal**: Host virtual address layout assumption (`ValidHostLayout`): every
-live userspace/Starnix object base (the 512-byte stack, sized buffers, context
-structs, and packet arrays across all invalidation epochs) resides at a
-non-null canonical virtual address in `(0, CANONICAL_USER_MAX]`, and every map
-descriptor handle is non-null.
+live userspace/Starnix object base (the 512-byte stack, sized buffers, array-map
+data buffers, context structs, and packet arrays across all invalidation epochs)
+resides at a non-null canonical virtual address in `(0, CANONICAL_USER_MAX]`,
+and every map descriptor handle is non-null.
 -/
 def ValidHostLayout (layout : HostLayout) : Prop :=
   (0#64 < layout.stackBase ∧ layout.stackBase ≤ CANONICAL_USER_MAX) ∧
   (∀ id, 0#64 < layout.bufBase id ∧ layout.bufBase id ≤ CANONICAL_USER_MAX) ∧
+  (∀ idx, 0#64 < layout.mapDataAddr idx ∧ layout.mapDataAddr idx ≤ CANONICAL_USER_MAX) ∧
   (∀ id, 0#64 < layout.structBase id ∧ layout.structBase id ≤ CANONICAL_USER_MAX) ∧
   (∀ id ep, 0#64 < layout.arrayBase id ep ∧ layout.arrayBase id ep ≤ CANONICAL_USER_MAX) ∧
   (∀ idx, layout.mapAddr idx ≠ 0#64)
@@ -359,14 +374,15 @@ structure SecretInit where
 /--
 **Informal**: Runtime value (`RuntimeVal`) held in an eBPF register or spilled
 stack slot. Distinguishes pure 64-bit scalars (including null `0`) from
-capability-bearing pointers (stack pointers, sized buffer pointers, context
-struct pointers, epoch-tagged packet start/end pointers, and map descriptors)
-while projecting to a concrete 64-bit word under any `HostLayout`.
+capability-bearing pointers (stack pointers, `BufId`-indexed sized buffer
+pointers, context struct pointers, epoch-tagged packet start/end pointers, and
+map descriptors) while projecting to a concrete 64-bit word under any
+`HostLayout`.
 -/
 inductive RuntimeVal where
   | scalar (val : BitVec 64)
   | stackPtr (off : BitVec 64)
-  | memPtr (id : MemoryId) (origin : MemoryOrigin) (resId : Option MemoryId)
+  | memPtr (id : BufId) (origin : MemoryOrigin) (resId : Option MemoryId)
       (bufSize : BitVec 64) (off : BitVec 64)
   | structPtr (id : MemoryId) (resId : Option MemoryId) (off : BitVec 64)
   | arrayPtr (id : MemoryId) (epoch : Nat) (off : BitVec 64)
@@ -402,7 +418,7 @@ lengths `arrayLen`.
 def toBits (layout : HostLayout) (arrayLen : MemoryId → Nat → BitVec 64) : RuntimeVal → BitVec 64
   | .scalar v               => v
   | .stackPtr off           => layout.stackBase + off
-  | .memPtr id _ _ _ off    => layout.bufBase id + off
+  | .memPtr id _ _ _ off    => layout.bufAddr id + off
   | .structPtr id _ off     => layout.structBase id + off
   | .arrayPtr id ep off     => layout.arrayBase id ep + off
   | .endArrayPtr id ep      => layout.arrayBase id ep + arrayLen id ep
@@ -531,7 +547,7 @@ invalidation epoch `arrayEpoch`.
 def ContextObjSpec.matchesVal (arrayEpoch : MemoryId → Nat) : ContextObjSpec → RuntimeVal → Bool
   | .structCtx id, .structPtr id' none 0#64 => id' == id
   | .memCtx id orig sz, .memPtr id' orig' none sz' 0#64 =>
-      id' == id && orig' == orig && sz' == sz
+      id' == .mem id && orig' == orig && sz' == sz
   | .arrayCtx id, .arrayPtr id' ep' 0#64 => id' == id && ep' == arrayEpoch id
   | .endArrayCtx id, .endArrayPtr id' ep' => id' == id && ep' == arrayEpoch id
   | .mapCtx idx, .mapPtr idx' => idx' == idx
@@ -622,7 +638,15 @@ structure HelperSpec where
 context struct layouts, entry context capabilities, registered helper
 specifications, pointer-leak policy, and deterministic step-indexed oracles for
 helper outputs (scalars, nullability, buffer writes, post-invalidation packet
-lengths and bytes) and legacy packet loads.
+lengths and bytes, map-value buffer identities) and legacy packet loads.
+
+Note: helpers that mutate map storage indirectly through a `constPtrToMap`
+descriptor (such as `bpf_map_update_elem`, which updates an `Array`'s
+`MapBuffer` in place without an `output = true` `MemoryParameter`) do not
+currently update `WorldState.bufBytes (.mapValue _)`. This leaves verifier
+soundness and non-interference unaffected, while `BackendSimulatesProgram`
+remains unsatisfiable for programs that observe such writes through an
+already-loaded `lddwMapValue` or `bpf_map_lookup_elem` pointer.
 -/
 structure ExecEnv where
   maps : Nat → Option MapSpec
@@ -636,15 +660,17 @@ structure ExecEnv where
   helperBufWriteOracle : Nat → Nat → BitVec 64 → BitVec 8
   helperArrayLenOracle : Nat → MemoryId → BitVec 64
   helperArrayBytesOracle : Nat → MemoryId → BitVec 64 → BitVec 8
+  helperMapBufOracle : Nat → Nat → BufId
   packetOracle : Nat → BitVec 32 → DataWidth → Option (BitVec 64)
 
 /--
 **Informal**: Observable external state (`WorldState`) tracked during eBPF
-execution: contents of `BufId`-indexed memory and per-epoch packet/array
-buffers, contents of context structs, read-only nullable struct-field nullness
-bits, current packet/array invalidation epoch (`arrayEpoch`) and per-epoch
-packet/array lengths (`arrayLen`), step counter, currently live unreleased
-`Releasable` resources, and fresh runtime allocation counter.
+execution: contents of `BufId`-indexed memory, array-map value, and per-epoch
+packet/array buffers, contents of context structs, read-only nullable
+struct-field nullness bits, current packet/array invalidation epoch
+(`arrayEpoch`) and per-epoch packet/array lengths (`arrayLen`), step counter,
+currently live unreleased `Releasable` resources, and fresh runtime allocation
+counter.
 -/
 structure WorldState where
   bufBytes : BufId → BitVec 64 → BitVec 8
@@ -817,8 +843,8 @@ def HelperSigMatches (env : ExecEnv)
 /--
 **Informal**: Conformance between a verifier entry argument `Type` in
 `cctx.args[i]`, the optional `ContextObjSpec` recorded at `env.entryContextArgs i`,
-and the concrete entry register pair `(v₁, v₂)` in two executions (with
-packet/array pointers starting at initial epoch `0`).
+and the concrete entry register pair `(v₁, v₂)` in two executions (with buffer
+pointers tagged `BufId.mem` and packet/array pointers at initial epoch `0`).
 
 Note: the initialized `.ScalarValue` branch requires `Type::UNKNOWN_SCALAR`
 (`unknown_mask = ~~~0#64`, `urange = 0..=u64::MAX`), which corresponds to
@@ -849,8 +875,8 @@ def EntryArgConforms (env : ExecEnv) (argType : ebpf_core.verifier.Type)
       off.value.bv = 0#64 ∧ off.unknown_mask.bv = 0#64 ∧ off.unwritten_mask.bv = 0#64 ∧
       off.urange.min.bv = 0#64 ∧ off.urange.max.bv = 0#64 ∧
       ctxObj? = some (.memCtx id (MemoryOrigin.ofCore orig) sz.bv) ∧
-      v₁ = .memPtr id (MemoryOrigin.ofCore orig) none sz.bv 0#64 ∧
-      v₂ = .memPtr id (MemoryOrigin.ofCore orig) none sz.bv 0#64
+      v₁ = .memPtr (.mem id) (MemoryOrigin.ofCore orig) none sz.bv 0#64 ∧
+      v₂ = .memPtr (.mem id) (MemoryOrigin.ofCore orig) none sz.bv 0#64
   | .PtrToArray id off =>
       memoryIdNoVerif id = true ∧
       off.value.bv = 0#64 ∧ off.unknown_mask.bv = 0#64 ∧ off.unwritten_mask.bv = 0#64 ∧

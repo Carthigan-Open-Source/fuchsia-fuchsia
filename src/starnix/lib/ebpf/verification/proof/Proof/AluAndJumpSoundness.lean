@@ -1238,8 +1238,8 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
               rcases bind_eq_ok hok with ⟨usvd, heval, hok⟩
               cases core.result.Result.Ok.inj (ok_inj hok)
               have hex1 : ∃ resOpt1 o1, ConcretizesScalar64Rel2 x o1 o1 ∧
-                  v₁ = .memPtr (renameMemId ρ.mem id1) (MemoryOrigin.ofCore orig) resOpt1 sz.bv o1 ∧
-                  v₂ = .memPtr (renameMemId ρ.mem id1) (MemoryOrigin.ofCore orig) resOpt1 sz.bv o1 := by
+                  v₁ = .memPtr (renameBufId ρ id1) (MemoryOrigin.ofCore orig) resOpt1 sz.bv o1 ∧
+                  v₂ = .memPtr (renameBufId ρ id1) (MemoryOrigin.ofCore orig) resOpt1 sz.bv o1 := by
                 cases op1 with
                 | Releasable relId inner =>
                   dsimp [pureUnwrapReleasable] at ht_eq
@@ -1255,8 +1255,8 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
                   dsimp [pureUnwrapReleasable] at ht_eq
                   rw [ht_case] at ht_eq; cases ht_eq
               have hex2 : ∃ resOpt2 o2, ConcretizesScalar64Rel2 x2 o2 o2 ∧
-                  w₁ = .memPtr (renameMemId ρ.mem id1) (MemoryOrigin.ofCore orig2) resOpt2 sz2.bv o2 ∧
-                  w₂ = .memPtr (renameMemId ρ.mem id1) (MemoryOrigin.ofCore orig2) resOpt2 sz2.bv o2 := by
+                  w₁ = .memPtr (renameBufId ρ id1) (MemoryOrigin.ofCore orig2) resOpt2 sz2.bv o2 ∧
+                  w₂ = .memPtr (renameBufId ρ id1) (MemoryOrigin.ofCore orig2) resOpt2 sz2.bv o2 := by
                 cases op2 with
                 | Releasable relId inner =>
                   dsimp [pureUnwrapReleasable] at ht1_eq
