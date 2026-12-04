@@ -908,7 +908,7 @@ group("bluetooth_hfp_hf") {
 }
 
 group("bluetooth_map_mce") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/profiles/bt-map-mce" ]
+  deps = []
 }
 
 group("bluetooth_snoop_lazy") {

@@ -2744,7 +2744,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "bluetooth_map_mce",
     flexible_packages = [
-        "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/profiles/bt-map-mce",
+        "//src/connectivity/bluetooth/profiles/bt-map-mce",
     ],
     core_shards = [
         "//src/connectivity/bluetooth/profiles/bt-map-mce:meta/bt-map-mce.core_shard.cml",
