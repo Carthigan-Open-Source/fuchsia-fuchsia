@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
 group("fuzzing") {
   testonly = true
@@ -25,10 +25,10 @@ group("tests") {
   ]
 }
 
-fuchsia_package("fuzz-manager") {
-  deps = [ "manager" ]
+bazel_fuchsia_package("fuzz-manager") {
+  bazel_config = "fuchsia_platform"
 }
 
-fuchsia_package("fuzz-registry") {
-  deps = [ "registry" ]
+bazel_fuchsia_package("fuzz-registry") {
+  bazel_config = "fuchsia_platform"
 }
