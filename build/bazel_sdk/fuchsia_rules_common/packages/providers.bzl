@@ -51,3 +51,11 @@ FuchsiaStructuredConfigInfo = provider(
         "cvf_dest": "The location where the cvf is stored within a fuchsia package archive.",
     },
 )
+
+PackagedRuntimeInfo = provider(
+    doc = "Common runtime resources and unstripped binaries attached to a packaged binary target for package and debug-symbol collection aspects without polluting `FuchsiaUnstrippedBinariesInfo`.",
+    fields = {
+        "resources": "List of resource structs (e.g. libc++ and sanitizer runtime resources).",
+        "unstripped_binaries": "List of FuchsiaUnstrippedBinaryInfo structs (e.g. sysroot ld.so.1).",
+    },
+)

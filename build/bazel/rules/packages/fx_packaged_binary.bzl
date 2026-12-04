@@ -2,23 +2,17 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Defines fx_packaged_binary rule and macro for wrapping C++ and Rust binaries and shared objects.
+"""Defines the fx_packaged_binary rule for wrapping C++ and Rust binaries and shared objects.
 
-`fx_packaged_binary` is a convenience macro that wraps a C++ or Rust executable
-binary or shared library / DSO (e.g. `rustc_cdylib`, `fuchsia_cc_dso`,
-`fuchsia_rust_dso`) so it can be packaged into a Fuchsia package by providing
-the necessary providers and data files.
+`fx_packaged_binary` wraps a C++ or Rust executable binary or shared library /
+DSO (e.g. `rustc_cdylib`, `fuchsia_cc_dso`, `fuchsia_rust_dso`) so it can be
+packaged into a Fuchsia package by providing the necessary providers and data
+files.
 
 `fx_packaged_binary` must be used instead of the underlying binary rule
 (e.g., `fx_cc_binary`, `rustc_binary`, `rustc_cdylib`, `fuchsia_cc_dso`,
 `fuchsia_rust_dso`) when the binary or shared object needs to be included in a
 Fuchsia package.
-
-`_fx_packaged_binary` is the internal rule implementation. A wrapping symbolic
-macro is necessary because `shared_lib_dest` uses `select()` to choose the
-variant-specific library installation path (e.g., `lib/asan` vs. `lib`), and
-Bazel rule attribute definitions (`attr.string(default = ...)`) do not accept
-`select()` values as defaults.
 """
 
 load(
@@ -34,19 +28,16 @@ load(
     "@fuchsia_rules_common//debug_symbols:providers.bzl",
     "FuchsiaDebugSymbolInfo",
     "FuchsiaUnstrippedBinariesInfo",
-    "FuchsiaUnstrippedBinaryInfo",
     "make_fuchsia_unstripped_binary_info",
-)
-load(
-    "@fuchsia_rules_common//packages:clang_package_resources.bzl",
-    "get_variant_dest_select_map",
 )
 load(
     "@fuchsia_rules_common//packages:providers.bzl",
     "FuchsiaPackageResourcesInfo",
+    "PackagedRuntimeInfo",
 )
 load("@rules_cc//cc/common:debug_package_info.bzl", "DebugPackageInfo")
 load("@rules_rust//rust:defs.bzl", "rust_common")
+load(":providers.bzl", "BinaryRuntimeInfo")
 
 def _get_rust_runtime_shared_libraries(binary):
     """Returns the shared libraries a Rust executable links against at runtime.
@@ -103,6 +94,13 @@ def _fx_packaged_binary_impl(ctx):
     else:
         unstripped_file = target_in
 
+    runtime_info = (
+        ctx.attr.binary[BinaryRuntimeInfo] if BinaryRuntimeInfo in ctx.attr.binary else ctx.attr._default_runtime_info[BinaryRuntimeInfo]
+    )
+    shared_lib_dest = runtime_info.shared_lib_dest
+    common_resources = list(runtime_info.resources)
+    common_unstripped = list(runtime_info.unstripped_binaries)
+
     unstripped_binaries = [
         make_fuchsia_unstripped_binary_info(
             dest = ctx.attr.install_root + ctx.attr.binary_name,
@@ -113,7 +111,7 @@ def _fx_packaged_binary_impl(ctx):
         runfiles = ctx.attr.binary[DefaultInfo].default_runfiles.merge(
             ctx.runfiles(files = _get_rust_runtime_shared_libraries(ctx.attr.binary)),
         ),
-        shared_lib_dest = ctx.attr.shared_lib_dest,
+        shared_lib_dest = shared_lib_dest,
         exclude_libs = [
             target_in.basename,
             unstripped_file.basename,
@@ -141,7 +139,7 @@ def _fx_packaged_binary_impl(ctx):
         extra_providers.append(FuchsiaPackageResourcesInfo(resources = [
             make_resource_struct(
                 src = f,
-                dest = ctx.attr.shared_lib_dest + "/" + f.basename,
+                dest = shared_lib_dest + "/" + f.basename,
             )
             for f in ctx.files._rust_libstd_dist
         ]))
@@ -157,9 +155,20 @@ def _fx_packaged_binary_impl(ctx):
         # The wrapped binary is newly built, so stripping and debug symbol extraction are consolidated
         # in fx_package, and this rule only propagates the unstripped binaries.
         FuchsiaUnstrippedBinariesInfo(binaries = unstripped_binaries),
+        PackagedRuntimeInfo(
+            resources = common_resources,
+            unstripped_binaries = common_unstripped,
+        ),
     ] + extra_providers
 
-_fx_packaged_binary = rule(
+fx_packaged_binary = rule(
+    doc = """Wraps a C++ or Rust executable binary or shared library target so it can be installed in a Fuchsia package.
+
+    `fx_packaged_binary` attaches `FuchsiaUnstrippedBinariesInfo`, `PackagedRuntimeInfo`,
+    and prebuilt Clang (and Rust, when applicable) debug symbols to the underlying
+    native target so the binary or shared object and its runtime shared libraries
+    can be installed to their corresponding locations in an `fx_package`.
+    """,
     implementation = _fx_packaged_binary_impl,
     attrs = {
         "binary_name": attr.string(
@@ -171,28 +180,16 @@ _fx_packaged_binary = rule(
             default = "bin/",
             mandatory = False,
         ),
-        "shared_lib_dest": attr.string(
-            doc = "The install path of shared libraries, relative to `//pkg`.",
-            mandatory = True,
-        ),
         "binary": attr.label(
             doc = "The target that generates the executable binary or shared object to be packaged. It will be named `binary_name` in the package.",
             mandatory = True,
             providers = [DefaultInfo],
             cfg = "target",
         ),
-        "_common_data": attr.label_list(
-            doc = "Targets providing shared object files needed by all Fuchsia binaries at runtime. The files will be installed in `//pkg/lib/`.",
-            default = [
-                "@fuchsia_platform_sysroot//:sysroot_library_dist",
-                "//build/bazel/toolchains/clang:libcxx_resources",
-                "//build/bazel/toolchains/clang:sanitizer_resources",
-            ],
-            providers = [
-                [FuchsiaUnstrippedBinariesInfo],
-                [FuchsiaUnstrippedBinaryInfo],
-                [FuchsiaPackageResourcesInfo],
-            ],
+        "_default_runtime_info": attr.label(
+            doc = "Fallback BinaryRuntimeInfo target evaluated in the outer configuration when `binary` does not provide `BinaryRuntimeInfo`. Ignored by collection aspects and merged directly into `PackagedRuntimeInfo`.",
+            default = "//build/bazel/rules/packages:binary_runtime_info",
+            providers = [BinaryRuntimeInfo],
         ),
         "_clang_debug_symbols": attr.label(
             doc = "Prebuilt Clang debug symbols.",
@@ -214,36 +211,5 @@ _fx_packaged_binary = rule(
             default = "//build/bazel/toolchains/rust:debug_symbols_source_search_root",
             allow_single_file = True,
         ),
-    },
-)
-
-def _fx_packaged_binary_macro_impl(name, visibility, **kwargs):
-    _fx_packaged_binary(
-        name = name,
-        visibility = visibility,
-        # `select()` cannot be used as `default` in `attr.string()` on `_fx_packaged_binary`,
-        # so it must be passed at target instantiation time here in the symbolic macro.
-        shared_lib_dest = select(get_variant_dest_select_map("@prebuilt_clang//")),
-        **kwargs
-    )
-
-fx_packaged_binary = macro(
-    doc = """Wraps a C++ or Rust executable binary or shared library target so it can be installed in a Fuchsia package.
-
-    `fx_packaged_binary` attaches `FuchsiaUnstrippedBinariesInfo` and prebuilt Clang
-    (and Rust, when applicable) debug symbols to the underlying native target so the
-    binary or shared object and its runtime shared libraries can be installed to their
-    corresponding locations in an `fx_package`.
-
-    Note: A symbolic macro wrapping `_fx_packaged_binary` is required because `shared_lib_dest`
-    is selected based on build configuration/variant (e.g. `lib/asan` vs. `lib`) using `select()`.
-    Bazel's `attr.string(default = ...)` only accepts static strings (not `select()` objects), so
-    the `select()` expression must be supplied at target instantiation time via a macro.
-    """,
-    implementation = _fx_packaged_binary_macro_impl,
-    inherit_attrs = _fx_packaged_binary,
-    attrs = {
-        # Do not inherit implementation details computed by the macro.
-        "shared_lib_dest": None,
     },
 )

@@ -38,44 +38,23 @@ _INSTRUMENTATION_FEATURES = [
 #     //src/starnix/containers/linux_resource.bzl:instrumentation_features,
 # )
 
+INSTRUMENTATION_FEATURES = _INSTRUMENTATION_FEATURES
+
 DISABLE_INSTRUMENTATION_FEATURES = ["-" + f for f in _INSTRUMENTATION_FEATURES]
 
 CC_INSTRUMENTATION_ATTRS = {
     "disable_instrumentation": attr.bool(
-        doc = """Never build this target with instrumentation enabled (e.g. sanitizers).
+        doc = """Never build this target or its transitive dependencies with instrumentation enabled (e.g. sanitizers).
 
-        This disables the toolchain features listed in
-        `_INSTRUMENTATION_FEATURES` for this target. Unlike GN's
-        `exclude_toolchain_tags = [ "instrumented" ]`, which bazel2gn
-        generates from this attribute, this does not affect the
-        target's dependencies. These are still built with
-        instrumentation and will likely need the instrumentation
-        runtime, so this currently only works for targets without
-        dependencies.
-
-        TODO(b/568698143): Apply the features to dependencies too with
-        a transition, like `transitive_features` in the SDK
-        `fuchsia_cc_binary()`. Note that until a transition is used,
-        this attribute also cannot be used with `fx_packaged_binary`,
-        because packaging rules select the variant library directory
-        from the build configuration.
+        In `fx_cc_binary()`, this strips any active instrumentation features
+        across the target and its dependency subtree via a Starlark feature
+        transition (matching GN's `exclude_toolchain_tags = [ "instrumented" ]`,
+        which bazel2gn generates from this attribute), disabling instrumentation
+        in both the C++ toolchain and `variant_features/` selects while leaving
+        uninstrumented builds in the outer configuration, and propagating the
+        inner runtime library configuration to `fx_packaged_binary()`.
         """,
         default = False,
         configurable = False,
     ),
 }
-
-def get_cc_instrumentation_features(features, disable_instrumentation):
-    """Returns the features list adjusted for `disable_instrumentation`.
-
-    Args:
-        features: The input list of features (or None).
-        disable_instrumentation: Boolean indicating whether instrumentation
-            features should be disabled.
-
-    Returns:
-        The updated list of features.
-    """
-    if disable_instrumentation:
-        return (features or []) + DISABLE_INSTRUMENTATION_FEATURES
-    return features

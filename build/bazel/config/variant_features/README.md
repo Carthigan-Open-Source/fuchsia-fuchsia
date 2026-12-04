@@ -35,16 +35,16 @@ subtrees via Starlark feature transitions) rather than independent Skylib
    - **Target-local `features = [...]`**: Disables `cc_toolchain` features for
      a single target via `cc_common.configure_features()` (for example,
      `features = ["-clang_sanitizer", "-instrumented"]` in
-     `sanitizer_default_options` or the legacy non-transition
-     `disable_instrumentation` attribute on `fx_cc_*()`). Because
-     `features = [...]` does not transition the build configuration or populate
-     `ctx.disabled_features` on dependencies, it does **not** flip
-     `select()` conditions on `variant_features/`.
+     `sanitizer_default_options`). Because `features = [...]` does not
+     transition the build configuration or populate `ctx.disabled_features` on
+     dependencies, it does **not** flip `select()` conditions on
+     `variant_features/`.
    - **Command-line `--features` and Starlark transitions**: Transitions that
      rewrite `//command_line_option:features` (such as
+     `disable_instrumentation = True` on `fx_cc_binary()`,
      `transitive_features` in `@fuchsia_rules_common//:transition_utils.bzl`,
      `//src/starnix/containers/linux_resource.bzl`, or future transitions for
-     GN's `exclude_toolchain_tags`) update both `cc_toolchain` and
+     other GN `exclude_toolchain_tags`) update both `cc_toolchain` and
      `feature_flag()` / `select()` evaluation across the entire dependency
      subtree.
 2. **Single source of truth between toolchain and flags**: Both the Clang

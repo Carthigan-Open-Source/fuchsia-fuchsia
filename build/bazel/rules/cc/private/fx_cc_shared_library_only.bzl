@@ -22,7 +22,6 @@ load("@rules_cc//cc:defs.bzl", "cc_library", "cc_shared_library")
 load(
     "//build/bazel/rules/cc:instrumentation.bzl",
     "CC_INSTRUMENTATION_ATTRS",
-    "get_cc_instrumentation_features",
 )
 load(":shared_library_name.bzl", "get_shared_library_name_and_soname")
 
@@ -55,7 +54,11 @@ def _fx_cc_shared_library_only_impl(
     if type(transitive_features) != "list":
         fail("In %s, transitive_features is not configurable and must be a list of strings, got %s" % (name, type(transitive_features)))
 
-    features = get_cc_instrumentation_features(features, disable_instrumentation)
+    if disable_instrumentation:
+        # TODO(https://fxbug.dev/592686226): Support `disable_instrumentation = True`
+        # on `fx_cc_shared_library_only()` once inner runtime library propagation
+        # is wired for transitioned shared libraries.
+        fail("In %s, `disable_instrumentation = True` is not yet supported on `fx_cc_shared_library_only()`." % name)
 
     shared_lib_name, soname = get_shared_library_name_and_soname(
         target_name = name,
@@ -102,6 +105,12 @@ def _fx_cc_shared_library_only_impl(
         disable_build_flags = disable_build_flags,
         target_type = "cxx_shared_library",
     )
+
+    if transitive_features:
+        inner_tags = list(wrapped_kwargs.get("tags") or [])
+        if "manual" not in inner_tags:
+            inner_tags.append("manual")
+        wrapped_kwargs["tags"] = inner_tags
 
     # Prepend default -Wl,-soname=<soname> before the build_flags response file
     # and user_link_flags so that custom soname flags in build_flags(ldflags = ...)

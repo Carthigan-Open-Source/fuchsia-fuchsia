@@ -58,6 +58,14 @@ def stub_executable(ctx):
     return executable_file
 
 _IGNORED_ATTR_NAMES = (
+    # Evaluated under a feature transition by `_fx_cc_apply_transitive_features`
+    # and consumed only when wrapped by a packaged binary rule; aspects must not
+    # collect Fuchsia runtime libraries from un-packaged transitioned binaries.
+    "_binary_runtime_info",
+    # Fallback runtime info target merged directly into `PackagedRuntimeInfo`
+    # when the wrapped binary does not supply inner-configuration runtime info,
+    # so aspects must not traverse it directly.
+    "_default_runtime_info",
     "disable_build_flags",
 )
 

@@ -15,7 +15,11 @@ load(
     "BuildFlagsInfo",
     "BuildFlagsListInfo",
 )
-load("@fuchsia_rules_common//packages:providers.bzl", "FuchsiaPackageInfo")
+load(
+    "@fuchsia_rules_common//packages:providers.bzl",
+    "FuchsiaPackageInfo",
+    "PackagedRuntimeInfo",
+)
 load("@rules_cc//cc/common:debug_package_info.bzl", "DebugPackageInfo")
 load("@rules_fuchsia//fuchsia/private:providers.bzl", "FuchsiaUnstrippedBinariesInfo", "FuchsiaUnstrippedBinaryInfo")
 load(
@@ -123,6 +127,10 @@ def _collect_debug_symbols_manifest_aspect_impl(target, aspect_ctx):
 
     if FuchsiaUnstrippedBinariesInfo in target:
         for unstripped_info in target[FuchsiaUnstrippedBinariesInfo].binaries:
+            dest_paths.append((unstripped_info.unstripped_file, unstripped_info.dest))
+
+    if PackagedRuntimeInfo in target:
+        for unstripped_info in target[PackagedRuntimeInfo].unstripped_binaries:
             dest_paths.append((unstripped_info.unstripped_file, unstripped_info.dest))
 
     if FuchsiaAssembledPackageInfo in target:

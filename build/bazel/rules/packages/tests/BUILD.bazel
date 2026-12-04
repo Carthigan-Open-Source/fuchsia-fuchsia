@@ -4,6 +4,7 @@
 
 """Tests for the platform Bazel package and device test rules."""
 
+load("@fuchsia_build_info//:args.bzl", "target_cpu")
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("@fuchsia_rules_common//build_flags:compiler_build_flags.bzl", "compiler_build_flags")
 load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")
@@ -57,6 +58,14 @@ load(
 )
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 load("//build/testing/environments:device_types.bzl", "device_types")
+load(
+    ":disable_instrumentation_test.bzl",
+    "mixed_instrumentation_package_asan_test",
+    "mixed_instrumentation_package_default_test",
+    "uninstrumented_binary_runtime_info_features_test",
+    "uninstrumented_binary_runtime_info_test",
+    "uninstrumented_packaged_binary_test",
+)
 load(":fx_bootfs_files_package_test.bzl", "verify_bootfs_files_package")
 load(
     ":fx_test_validation_tests.bzl",
@@ -751,6 +760,11 @@ filegroup(
         ":example_unknown_restricted_feature_failure_test",
         ":example_zxtest_unittest_package",
         ":gn_visibility_pattern_matches_test",
+        ":mixed_instrumentation_package_asan_test",
+        ":mixed_instrumentation_package_default_test",
+        ":uninstrumented_binary_runtime_info_features_test",
+        ":uninstrumented_binary_runtime_info_test",
+        ":uninstrumented_packaged_binary_test",
         ":verify_example_bootfs_files_package_full",
         ":verify_example_bootfs_files_package_full_target_compatible_with",
         ":verify_example_bootfs_files_package_resources_only",
@@ -2460,4 +2474,97 @@ verify_bootfs_files_package(
 fx_bootfs_test_validation_tests(
     name = "fx_bootfs_test_validation_tests",
     binary = ":example_test_bin",
+)
+
+# Flagless platform matching the build's target_cpu so Fuchsia platform `flags`
+# (e.g. `enabled_features` on release or sanitizer builders) do not override the
+# `enabled_features` values configured by the disable_instrumentation analysis
+# tests below while still matching `@fuchsia_platform_sysroot`'s CPU constraint.
+platform(
+    name = "flagless_fuchsia_platform",
+    constraint_values = [
+        "@platforms//os:fuchsia",
+        {
+            "arm64": "@platforms//cpu:aarch64",
+            "riscv64": "@platforms//cpu:riscv64",
+            "x64": "@platforms//cpu:x86_64",
+        }[target_cpu],
+        "//build/bazel/platforms:fuchsia_artifacts_build_without_sdk_rules",
+    ],
+    tags = ["manual"],
+)
+
+fx_cc_library(
+    name = "example_uninstrumented_dep",
+    testonly = True,
+    srcs = ["example_shared_lib.cc"],
+    tags = ["manual"],
+)
+
+fx_cc_binary(
+    name = "example_normal_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    tags = ["manual"],
+    deps = [":example_uninstrumented_dep"],
+)
+
+fx_packaged_binary(
+    name = "example_normal_packaged_bin",
+    testonly = True,
+    binary = ":example_normal_bin",
+    binary_name = "example_normal",
+    tags = ["manual"],
+)
+
+fx_cc_binary(
+    name = "example_uninstrumented_bin",
+    testonly = True,
+    srcs = ["example_test.cc"],
+    disable_instrumentation = True,
+    tags = ["manual"],
+    deps = [":example_uninstrumented_dep"],
+)
+
+fx_packaged_binary(
+    name = "example_uninstrumented_packaged_bin",
+    testonly = True,
+    binary = ":example_uninstrumented_bin",
+    binary_name = "example_uninstrumented",
+    tags = ["manual"],
+)
+
+fx_package(
+    name = "example_mixed_instrumentation_package",
+    testonly = True,
+    resources = [
+        ":example_normal_packaged_bin",
+        ":example_uninstrumented_packaged_bin",
+    ],
+    tags = ["manual"],
+)
+
+uninstrumented_binary_runtime_info_test(
+    name = "uninstrumented_binary_runtime_info_test",
+    target_under_test = ":example_uninstrumented_bin",
+)
+
+uninstrumented_binary_runtime_info_features_test(
+    name = "uninstrumented_binary_runtime_info_features_test",
+    target_under_test = ":example_uninstrumented_bin",
+)
+
+uninstrumented_packaged_binary_test(
+    name = "uninstrumented_packaged_binary_test",
+    target_under_test = ":example_uninstrumented_packaged_bin",
+)
+
+mixed_instrumentation_package_default_test(
+    name = "mixed_instrumentation_package_default_test",
+    target_under_test = ":example_mixed_instrumentation_package",
+)
+
+mixed_instrumentation_package_asan_test(
+    name = "mixed_instrumentation_package_asan_test",
+    target_under_test = ":example_mixed_instrumentation_package",
 )

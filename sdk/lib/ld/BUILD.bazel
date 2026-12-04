@@ -173,6 +173,14 @@ fx_cc_binary(
 # `data = [":ld-stub.user"]` on `:remote` does not place `ld-stub.so` into
 # downstream `cc_binary` runfiles as an extra `lib/ld-stub.so` entry alongside
 # `lib/ld-stub-elf64le-<cpu>.so`.
+# Note: Because `:ld-stub.so` sets `disable_instrumentation = True`, it wraps
+# the inner `cc_binary` in a transition rule whose `DefaultInfo.files` is an
+# outer symlink, while `collect_debug_symbols_manifest_aspect` records the
+# inner `cc_binary` output—so `dest_path` is currently omitted for `ld-stub.so`
+# in `.debug_symbols.json`. Referencing `:ld-stub.so.actual/ld-stub.so` directly
+# is not viable because it is macro-private and would bypass the transition;
+# switching to `fx_packaged_binary()` (which reads `DebugPackageInfo`) will
+# resolve this.
 # @bazel2gn:skip
 fuchsia_unstripped_binary(
     name = "ld-stub.user",

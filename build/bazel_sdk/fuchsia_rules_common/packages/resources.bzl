@@ -19,6 +19,7 @@ load(
     "FuchsiaCollectedPackageResourcesInfo",
     "FuchsiaPackageInfo",
     "FuchsiaPackageResourcesInfo",
+    "PackagedRuntimeInfo",
 )
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 load("@rules_cc//cc/common:cc_shared_library_info.bzl", "CcSharedLibraryInfo")
@@ -406,6 +407,8 @@ def _collect_all_package_resources_aspect_impl(target, aspect_ctx):
     direct = []
     if FuchsiaPackageResourcesInfo in target:
         direct.extend(target[FuchsiaPackageResourcesInfo].resources)
+    if PackagedRuntimeInfo in target:
+        direct.extend(target[PackagedRuntimeInfo].resources)
 
     return FuchsiaCollectedPackageResourcesInfo(
         collected_resources = depset(

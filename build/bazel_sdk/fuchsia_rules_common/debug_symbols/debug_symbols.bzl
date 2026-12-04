@@ -23,6 +23,7 @@ load(
     "@fuchsia_rules_common//packages:providers.bzl",
     "FuchsiaPackageInfo",
     "FuchsiaPackageResourcesInfo",
+    "PackagedRuntimeInfo",
 )
 
 # The root of the workspace where the build was run.
@@ -377,8 +378,12 @@ def _fuchsia_collect_unstripped_binaries_aspect_impl(target, aspect_ctx):
             source_search_root_to_unstripped_binaries = {},
         )
 
+    extra_infos = []
+    if PackagedRuntimeInfo in target:
+        extra_infos.extend(target[PackagedRuntimeInfo].unstripped_binaries)
     return _merge_unstripped_binaries_infos(
         target,
+        extra_infos,
         _get_target_deps_from_attributes(aspect_ctx.rule.attr, aspect_ctx.rule.kind),
     )
 

@@ -5,6 +5,8 @@
 """Helper functions for Fuchsia specific aspects."""
 
 _IGNORED_ATTR_NAMES = (
+    "_binary_runtime_info",
+    "_default_runtime_info",
     "disable_build_flags",
 )
 
