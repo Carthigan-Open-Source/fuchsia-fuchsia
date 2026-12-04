@@ -4,6 +4,7 @@
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
@@ -19,6 +20,12 @@ load(
 )
 
 package(default_applicable_licenses = ["//:license"])
+
+cml_shard(
+    name = "meta/driver-manager-base.shard",
+    shard = "meta/driver-manager-base.shard.cml",
+    visibility = ["//src/devices/bin/driver_manager_rust:__pkg__"],
+)
 
 fx_component_manifest(
     name = "manifest",
