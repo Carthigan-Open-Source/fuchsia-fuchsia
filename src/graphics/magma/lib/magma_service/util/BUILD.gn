@@ -2,67 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:buffer, //src/graphics/magma/lib/magma/platform:bus_mapper migrate
-source_set("address_space") {
-  public_configs = [ "../../..:src_config" ]
-  sources = [
-    "accessor.h",
-    "address_space.h",
-    "gpu_mapping.h",
-  ]
-  public_deps = [
-    "//src/graphics/magma/lib/magma/platform:buffer",
-    "//src/graphics/magma/lib/magma/platform:bus_mapper",
-    "//src/graphics/magma/lib/magma/util:macros",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:mmio_header migrate
-source_set("registers") {
-  public_configs = [ "../../..:src_config" ]
-
-  sources = [
-    "register_io.cc",
-    "register_io.h",
-  ]
-
-  public_deps = [
-    "//src/graphics/magma/lib/magma/platform:mmio_header",
-    "//src/graphics/magma/lib/magma/util:macros",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:buffer, //src/graphics/magma/lib/magma/platform:bus_mapper migrate
-source_set("ringbuffer") {
-  public_configs = [ "../../..:src_config" ]
-
-  sources = [
-    "instruction_writer.h",
-    "ringbuffer.h",
-  ]
-
-  public_deps = [
-    ":address_space",
-    "//src/graphics/magma/lib/magma/util:macros",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:buffer, //src/graphics/magma/lib/magma/platform:bus_mapper, //src/graphics/magma/lib/magma/platform:semaphore, //src/graphics/magma/lib/magma/platform:trace migrate
-source_set("mapped_batch") {
-  public_configs = [ "../../..:src_config" ]
-  sources = [
-    "command_buffer.h",
-    "mapped_batch.h",
-  ]
-
-  public_deps = [
-    ":address_space",
-    "//src/graphics/magma:msd",
-    "//src/graphics/magma/lib/magma/platform:semaphore",
-    "//src/graphics/magma/lib/magma/platform:trace",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -88,6 +27,27 @@ source_set("mapped_batch") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+source_set("address_space") {
+  public = [
+    "accessor.h",
+    "address_space.h",
+    "gpu_mapping.h",
+  ]
+  public_configs = [ "//src/graphics/magma:src_config" ]
+  visibility = [
+    ":*",
+    "//src/graphics/drivers/msd-intel-gen/*",
+    "//src/graphics/drivers/msd-vsi-vip/src:*",
+    "//src/graphics/magma/lib/magma_service/mock:*",
+    "//src/graphics/magma/tests/unit_tests:*",
+  ]
+  public_deps = [
+    "//src/graphics/magma/lib/magma/platform:buffer",
+    "//src/graphics/magma/lib/magma/platform:bus_mapper",
+    "//src/graphics/magma/lib/magma/util:macros",
+  ]
+}
+
 source_set("allocator") {
   sources = [ "simple_allocator.cc" ]
   public = [
@@ -104,5 +64,57 @@ source_set("allocator") {
   public_deps = [
     "//sdk/lib/fit",
     "//src/graphics/magma/lib/magma/util:macros",
+  ]
+}
+
+source_set("registers") {
+  sources = [ "register_io.cc" ]
+  public = [ "register_io.h" ]
+  public_configs = [ "//src/graphics/magma:src_config" ]
+  visibility = [
+    ":*",
+    "//src/graphics/drivers/*",
+    "//src/graphics/magma/tests/unit_tests:*",
+  ]
+  public_deps = [
+    "//src/graphics/magma/lib/magma/platform:mmio_header",
+    "//src/graphics/magma/lib/magma/util:macros",
+  ]
+}
+
+source_set("ringbuffer") {
+  public = [
+    "instruction_writer.h",
+    "ringbuffer.h",
+  ]
+  public_configs = [ "//src/graphics/magma:src_config" ]
+  visibility = [
+    ":*",
+    "//src/graphics/drivers/msd-intel-gen/src:*",
+    "//src/graphics/drivers/msd-vsi-vip/src:*",
+    "//src/graphics/magma/tests/unit_tests:*",
+  ]
+  public_deps = [
+    ":address_space",
+    "//src/graphics/magma/lib/magma/util:macros",
+  ]
+}
+
+source_set("mapped_batch") {
+  public = [
+    "command_buffer.h",
+    "mapped_batch.h",
+  ]
+  public_configs = [ "//src/graphics/magma:src_config" ]
+  visibility = [
+    ":*",
+    "//src/graphics/drivers/msd-vsi-vip/*",
+    "//src/graphics/magma/tests/unit_tests:*",
+  ]
+  public_deps = [
+    ":address_space",
+    "//src/graphics/magma:msd",
+    "//src/graphics/magma/lib/magma/platform:semaphore",
+    "//src/graphics/magma/lib/magma/platform:trace",
   ]
 }
