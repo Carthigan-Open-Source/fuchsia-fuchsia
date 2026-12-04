@@ -149,20 +149,19 @@ pub struct DeviceManager {
     /// and `fWriteBoosterBufferFlushDuringHibernate` take `Index = 00h` for shared buffers and
     /// `Index = dedicated_lun` for LU-dedicated buffers.
     pub write_booster_buffer_lun: u8,
-    /// Turns `LinkIdle` off until the next boot.
+    /// Disables `LinkIdle` for the rest of this boot after an unsupported or failed PHY request.
     ///
-    /// Set when the PHY does not support the vote (no reset), or when an entry fails after touching
-    /// the hardware. That failure costs a full hardware reset, so without this flag idle would loop
-    /// on `reset_hardware`. Skipping `LinkIdle` while auto-hibernate has not settled or client IO
-    /// intervenes leaves it clear.
-    pub link_idle_disabled: bool,
+    /// Prevents idle periods from repeating a failing vote. Skipping `LinkIdle` because
+    /// auto-hibernate has not settled or client IO arrived leaves this false. Set via
+    /// [`Self::disable_link_idle`] (see [`crate::power::PowerGuard::enter_link_idle`]).
+    link_idle_disabled: bool,
     /// Turns runtime `Sleep` off until the next boot.
     ///
-    /// Set when an entry or exit fails after touching the hardware. That failure costs a full
-    /// hardware reset, so without this flag idle would loop on `reset_hardware`. An entry that is
-    /// not ready yet waits for the next attempt, and a deferral query error ends only the current
-    /// idle period; neither sets it.
-    pub runtime_sleep_disabled: bool,
+    /// Set via [`Self::disable_runtime_sleep`] when an entry or exit fails after touching the
+    /// hardware. That failure costs a full hardware reset, so without this flag idle would loop on
+    /// `reset_hardware`. An entry that is not ready yet waits for the next attempt, and a deferral
+    /// query error ends only the current idle period; neither sets it.
+    runtime_sleep_disabled: bool,
     /// Bound LUNs (including well-known LUNs such as RPMB) whose Unit Attention state is cleared
     /// after a `PowerDown` resume.
     pub bound_luns: Vec<u8>,
@@ -210,6 +209,34 @@ impl DeviceManager {
     /// Returns the device's Inspect properties.
     pub fn inspect(&self) -> &DeviceInspect {
         &self.inspect
+    }
+
+    /// Returns whether `LinkIdle` is disabled until reboot.
+    pub fn link_idle_disabled(&self) -> bool {
+        self.link_idle_disabled
+    }
+
+    /// Returns whether `RuntimeSleep` is disabled until reboot.
+    pub fn runtime_sleep_disabled(&self) -> bool {
+        self.runtime_sleep_disabled
+    }
+
+    /// Disables `LinkIdle` until reboot, updates Inspect, and logs `reason` on the first call.
+    pub fn disable_link_idle(&mut self, level: Level, reason: impl std::fmt::Display) {
+        if !self.link_idle_disabled {
+            self.link_idle_disabled = true;
+            self.inspect.link_idle_disabled.set(true);
+            log!(level, reason:%; "Runtime LinkIdle disabled until reboot");
+        }
+    }
+
+    /// Disables `RuntimeSleep` until reboot, updates Inspect, and logs `reason` on the first call.
+    pub fn disable_runtime_sleep(&mut self, reason: impl std::fmt::Display) {
+        if !self.runtime_sleep_disabled {
+            self.runtime_sleep_disabled = true;
+            self.inspect.runtime_sleep_disabled.set(true);
+            error!(reason:%; "Runtime Sleep disabled until reboot");
+        }
     }
 
     /// Installs the device's Inspect properties.

@@ -933,18 +933,17 @@ pub mod tests {
             create_test_processor_with_power_domain(Arc::clone(&phy_powered));
         processor.controller().with_mmio(|mmio| mmio.store32(HostControllerEnableReg::OFFSET, 1));
         let mut utp = fake_utp(&mmio_vmo, &processor);
-        let mut uic_regs = uic_hardware(&mmio_vmo, 0);
+        let _uic_regs = uic_hardware(&mmio_vmo, 0);
         processor
             .controller()
             .with_mmio(|mmio| mmio.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT));
         processor.controller().configure_auto_hibernate(AUTO_HIBERNATE_TIMER_US);
-        let (phy_proxy, phy_calls, phy_task) = fake_failing_link_idle_phy(Arc::clone(&phy_powered));
+        let (phy_proxy, phy_calls, phy_task) =
+            fake_failing_link_idle_phy(Arc::clone(&phy_powered), 0);
 
-        let reinit_done = Arc::new(AtomicBool::new(false));
-        let reinit_done_hw = Arc::clone(&reinit_done);
+        // Rollback to PHY `Active` succeeds in place without resetting the hardware, so the only
+        // UTP transaction is the client command below.
         let hardware = thread::spawn(move || {
-            complete_reinit_after_ah8(&mut utp, &mut uic_regs);
-            reinit_done_hw.store(true, Ordering::Release);
             let slot = wait_for_any_doorbell(&utp);
             utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
         });
@@ -954,8 +953,8 @@ pub mod tests {
         let mut mgr = DeviceManager::new(HostQuirks::default());
         mgr.init_inspect(&ufs_node);
         inspector.root().record(ufs_node);
-        // With runtime sleep off, the idle timer holds once `LinkIdle` has failed and recovered.
-        mgr.runtime_sleep_disabled = true;
+        // With runtime sleep off, the idle timer holds once `LinkIdle` has failed and rolled back.
+        mgr.disable_runtime_sleep("disabled for test");
         let scope = fasync::Scope::new();
         let power = Arc::new(PowerControl::new(
             mgr,
@@ -972,13 +971,13 @@ pub mod tests {
 
         assert!(
             wait_async(|| {
-                reinit_done.load(Ordering::Acquire)
+                phy_calls.lock().len() == 2
                     && processor.requests().power() == DevicePowerState::ACTIVE
             })
             .await,
-            "Link-Idle failure did not reset cleanly"
+            "Link-Idle failure did not roll back cleanly"
         );
-        assert!(power.lock().await.link_idle_disabled);
+        assert!(power.lock().await.link_idle_disabled());
         fasync::Timer::new(zx::MonotonicInstant::after(zx::MonotonicDuration::from_millis(50)))
             .await;
         assert_eq!(
@@ -1008,6 +1007,8 @@ pub mod tests {
         assert_data_tree!(inspector, root: {
             ufs: contains {
                 link_idle_count: 0u64,
+                link_idle_disabled: true,
+                runtime_sleep_disabled: true,
                 link_vote_error_count: 1u64,
             }
         });
@@ -1070,7 +1071,7 @@ pub mod tests {
         assert_eq!(worker_task.next_idle_step(power_state, activity), (IdleStep::Hold, None));
 
         // `(Pending, Unavailable)` when link has not settled holds while preserving `Unavailable`.
-        power.lock().await.runtime_sleep_disabled = true;
+        power.lock().await.disable_runtime_sleep("disabled for test");
         worker_task.link_idle = IdleModeState::Pending;
         worker_task.runtime_sleep = IdleModeState::Unavailable;
         assert_eq!(worker_task.next_idle_step(power_state, activity).0, IdleStep::LinkIdle);
@@ -1252,8 +1253,8 @@ pub mod tests {
         assert_eq!(processor.controller().with_mmio_unchecked(|m| m.unpowered_accesses()), 0);
         {
             let p = power.lock().await;
-            assert!(p.link_idle_disabled);
-            assert!(!p.runtime_sleep_disabled);
+            assert!(p.link_idle_disabled());
+            assert!(!p.runtime_sleep_disabled());
             assert_eq!(p.power(), DevicePowerState::ACTIVE);
         }
 
@@ -1351,7 +1352,7 @@ pub mod tests {
         assert_eq!(sleep_queries.load(Ordering::Acquire), 1);
         {
             let p = power.lock().await;
-            assert!(!p.runtime_sleep_disabled);
+            assert!(!p.runtime_sleep_disabled());
             assert_eq!(
                 p.power(),
                 DevicePowerState {
@@ -1394,7 +1395,7 @@ pub mod tests {
                 fufs_phy::PowerState::HibernateSleep,
             ]
         );
-        assert!(!power.lock().await.runtime_sleep_disabled);
+        assert!(!power.lock().await.runtime_sleep_disabled());
         scope.cancel().await;
         drop(power);
         phy_task.await;
@@ -1477,7 +1478,7 @@ pub mod tests {
         // 1. With PHY missing (`link_idle` unavailable) and `runtime_sleep_disabled`, both modes
         //    become `Unavailable` on startup and no idle/busy timer is armed.
         let mut mgr = DeviceManager::new(HostQuirks::default());
-        mgr.runtime_sleep_disabled = true;
+        mgr.disable_runtime_sleep("disabled for test");
         let power = Arc::new(PowerControl::new(mgr, Arc::clone(&processor), None, ()));
         let (_tx, power_rx) = mpsc::unbounded();
         let mut worker_task = PowerWorkerTask {
@@ -1534,7 +1535,7 @@ pub mod tests {
             worker_task.next_idle_step(DevicePowerState::ACTIVE, idle).0,
             IdleStep::RuntimeSleep
         );
-        power_no_ah8.lock().await.runtime_sleep_disabled = true;
+        power_no_ah8.lock().await.disable_runtime_sleep("disabled for test");
         PowerWorkerTask::sync_availability(
             &power_no_ah8.lock().await,
             &mut worker_task.link_idle,
@@ -1663,8 +1664,8 @@ pub mod tests {
         );
         {
             let p = power.lock().await;
-            assert!(!p.link_idle_disabled);
-            assert!(p.runtime_sleep_disabled);
+            assert!(!p.link_idle_disabled());
+            assert!(p.runtime_sleep_disabled());
             assert_eq!(p.power().mode, PowerState::LinkIdle);
         }
 
@@ -1762,6 +1763,71 @@ pub mod tests {
         };
         assert_eq!(worker_task.next_idle_step(p_state, activity), (IdleStep::Hold, None));
 
+        drop(worker_task);
+        drop(power);
+        phy_task.await;
+        hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_run_once_serves_queued_system_suspend_before_demand_wake() {
+        let (mmio_vmo, processor) = create_test_processor();
+        processor
+            .controller()
+            .with_mmio(|mmio| mmio.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT));
+        processor.controller().configure_auto_hibernate(AUTO_HIBERNATE_TIMER_US);
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
+        let mut uic_regs = uic_hardware(&mmio_vmo, hcs);
+        let (phy_proxy, _phy_calls, phy_task) = fake_phy(0);
+
+        let hardware = thread::spawn(move || {
+            answer_runtime_sleep_entry(&mut utp, &mut uic_regs);
+        });
+
+        let (power_tx, power_rx) = mpsc::unbounded();
+        let power = Arc::new(PowerControl::new(
+            DeviceManager::new(HostQuirks::default()),
+            Arc::clone(&processor),
+            Some(phy_proxy),
+            (),
+        ));
+        {
+            let mut p = power.lock().await;
+            assert_eq!(p.enter_runtime_sleep().await, Ok(()));
+            assert_eq!(p.power().mode, PowerState::RuntimeSleep);
+        }
+
+        // Park a client so `needs_wake` is true, then queue `SystemSuspend` before `run_once()`.
+        let mut client_fut = pin!(processor.begin_client_transaction());
+        assert!(poll!(&mut client_fut).is_pending());
+        assert!(processor.requests().needs_wake());
+
+        let (done_tx, done_rx) = oneshot::channel();
+        power_tx.unbounded_send(PowerCommand::SystemSuspend(done_tx)).unwrap();
+
+        let mut worker_task = PowerWorkerTask {
+            power: Arc::clone(&power),
+            link_idle_timeout: zx::MonotonicDuration::from_millis(5),
+            runtime_sleep_timeout: zx::MonotonicDuration::from_millis(5),
+            power_rx,
+            phase_generation: 0,
+            link_idle: IdleModeState::Pending,
+            runtime_sleep: IdleModeState::Pending,
+            demand_wake_armed_at: None,
+        };
+        assert!(worker_task.run_once().await.is_continue());
+        assert_eq!(done_rx.await.unwrap(), Ok(()));
+        assert_eq!(
+            processor.requests().power(),
+            DevicePowerState {
+                mode: PowerState::SystemSleep,
+                admission: Admission::Wait,
+                needs_reset: false,
+            }
+        );
+
+        drop(client_fut);
         drop(worker_task);
         drop(power);
         phy_task.await;
@@ -2245,7 +2311,7 @@ pub mod tests {
         let mut mgr = DeviceManager::new(HostQuirks::default());
         // Disable both runtime idle modes (`phy = None` and `runtime_sleep_disabled`) to
         // verify that demand wake after `SystemResume` still watches activity.
-        mgr.runtime_sleep_disabled = true;
+        mgr.disable_runtime_sleep("disabled for test");
         let power = Arc::new(PowerControl::new(mgr, Arc::clone(&processor), None, ()));
         let worker = spawn_test_power_worker(&scope, Arc::clone(&power));
 

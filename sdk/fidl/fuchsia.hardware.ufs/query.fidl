@@ -8,7 +8,7 @@ library fuchsia.hardware.ufs;
 const MAX_DESCRIPTOR_SIZE uint32 = 256;
 
 /// Descriptor identification values.
-/// Defined in UFS 3.1, Section 14.1.1: Descriptor Types.
+/// Defined in UFS 4.0 (JESD220F), Section 14.1.1: Descriptor Types.
 type DescriptorType = flexible enum : uint8 {
     DEVICE = 0x00;
     CONFIGURATION = 0X01;
@@ -45,7 +45,7 @@ type Descriptor = table {
 };
 
 
-/// Defined in UFS 3.1, Section 14.2: Flags.
+/// Defined in UFS 4.0 (JESD220F), Section 14.2: Flags.
 type FlagType = flexible enum : uint8 {
     DEVICE_INIT = 0x01;
     PERMANENT_WP_EN = 0x02;
@@ -71,7 +71,7 @@ type Flag = table {
     2: identifier Identifier;
 };
 
-/// Defined in UFS 3.1, Section 14.3: Attributes.
+/// Defined in UFS 4.0 (JESD220F), Section 14.3: Attributes.
 type AttributeType = flexible enum : uint8 {
     BOOT_LUN_EN = 0x00;
     CURRENT_POWER_MODE = 0x02;

@@ -1101,13 +1101,7 @@ impl UfsDriver {
         drop(guard);
 
         let power_worker = runtime_pm_enabled.then(|| {
-            let ahit_based = if config.enable_auto_hibernate {
-                zx::MonotonicDuration::from_micros(i64::from(config.auto_hibernate_timer_us))
-                    * LINK_IDLE_AHIT_MULTIPLIER
-            } else {
-                zx::MonotonicDuration::ZERO
-            };
-            let link_idle_timeout = LINK_IDLE_TIMEOUT.max(ahit_based);
+            let link_idle_timeout = Self::link_idle_timeout_for_config(config);
             PowerWorker::spawn(
                 &scope,
                 PowerWorkerParams {
@@ -1133,6 +1127,38 @@ impl UfsDriver {
             block_servers: bound.block_servers,
             power,
         })
+    }
+
+    /// Sizes the `LinkIdle` timeout from `config` (at least [`LINK_IDLE_TIMEOUT`]).
+    ///
+    /// Uses at least [`LINK_IDLE_AHIT_MULTIPLIER`] * `auto_hibernate_timer_us` when enabled so
+    /// the link hibernates before the worker reads `HCS`.
+    fn link_idle_timeout_for_config(config: &ufs_rust_config::Config) -> zx::MonotonicDuration {
+        let ahit_based = if config.enable_auto_hibernate {
+            zx::MonotonicDuration::from_micros(i64::from(config.auto_hibernate_timer_us))
+                * LINK_IDLE_AHIT_MULTIPLIER
+        } else {
+            zx::MonotonicDuration::ZERO
+        };
+        LINK_IDLE_TIMEOUT.max(ahit_based)
+    }
+
+    /// Reads Device and Geometry descriptors, then sets UniPro attributes (skipped on QEMU).
+    ///
+    /// Reading descriptors first loads `wManufacturerID` so timing quirks apply before the
+    /// high-speed switch and auto-hibernate.
+    async fn init_descriptors_and_unipro<M: Mmio>(
+        device_manager: &mut DeviceManager,
+        processor: &TransferRequestProcessor<M>,
+    ) -> Result<(), DriverError> {
+        check_step("Descriptor read", device_manager.read_descriptors(processor).await)?;
+        if !device_manager.quirks.qemu {
+            check_step(
+                "UniPro attributes",
+                device_manager.init_unipro_attributes(processor).await,
+            )?;
+        }
+        Ok(())
     }
 
     /// UTP bring-up, device configuration, and child node registration. QEMU skips the UniPro,
@@ -1190,12 +1216,8 @@ impl UfsDriver {
             check_step("fPowerOnWPEn", power.read_flag(processor, Flag::PowerOnWpEn).await)?;
         power.flags.set(fufs::FlagType::PowerOnWpEn, wp_en);
         power.init_reference_clock(processor).await;
-        // Read Device and Geometry Descriptors before `init_unipro_attributes` so vendor-specific
-        // UniPro timing quirks (`wManufacturerID`) are applied prior to the HS gear switch and
-        // auto-hibernate.
-        check_step("Descriptor read", power.read_descriptors(processor).await)?;
+        Self::init_descriptors_and_unipro(power, processor).await?;
         if !quirks.qemu {
-            check_step("UniPro attributes", power.init_unipro_attributes(processor).await)?;
             check_step("UIC power mode", power.init_uic_power_mode_or_reset().await)?;
             check_step("UFS power mode", power.init_ufs_power_mode(processor).await)?;
         }
@@ -2095,11 +2117,109 @@ mod tests {
         .expect("init_controller_and_link must wake PHY before touching HCE or Init");
         assert_eq!(controller.with_mmio(|m| m.unpowered_accesses()), 0);
         assert_eq!(&*phy_events.lock(), &["set_active", "init"]);
+        assert!(!device_manager.quirks.increment_host_pa_tactivate);
 
         hardware.join().unwrap();
         scope.cancel().await;
         drop(phy_proxy);
         phy_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_init_controller_and_link_detects_hcmid_host_quirk() {
+        let mmio_vmo = zx::Vmo::create(PAGE_SIZE).unwrap();
+        let mut uic_regs = uic_hardware(&mmio_vmo, HCS_ACTIVE_LINK);
+        uic_regs.store32(
+            HostControllerIdentificationReg::OFFSET,
+            u32::from(crate::constants::GOOGLE_UFSHCI_MANUFACTURER_ID),
+        );
+        let hardware = thread::spawn(move || {
+            assert!(
+                wait_until(|| uic_opcode(&uic_regs) == UicCommandOpcode::DmeLinkStartup as u32),
+                "DME_LINKSTARTUP not issued"
+            );
+            complete_uic_command(&mut uic_regs, 0, 0, |_| {});
+        });
+
+        let mmio = crate::testing::fake_ufs::FakeMmio::new(&mmio_vmo, PAGE_SIZE as usize);
+        let scope = fasync::Scope::new();
+        let mut device_manager = DeviceManager::new(HostQuirks::for_pdev());
+        assert!(!device_manager.quirks.increment_host_pa_tactivate);
+        let _controller =
+            UfsDriver::init_controller_and_link(&mut device_manager, mmio, None, &scope)
+                .await
+                .expect("init_controller_and_link should succeed");
+        assert!(device_manager.quirks.increment_host_pa_tactivate);
+
+        hardware.join().unwrap();
+        scope.cancel().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_init_descriptors_and_unipro_applies_device_quirks_on_boot() {
+        use crate::constants::{
+            MAX_NUMBER_LU_32, PA_GRANULARITY, PA_HIBERN8TIME, PA_TACTIVATE, SAMSUNG_MANUFACTURER_ID,
+        };
+        use crate::descriptors::{DescriptorType, DeviceDescriptor, GeometryDescriptor};
+        use crate::testing::{answer_queries, fake_uic_device};
+        use zerocopy::byteorder::big_endian::U16;
+
+        const GET: u32 = UicCommandOpcode::DmeGet as u32;
+        const PEER_GET: u32 = UicCommandOpcode::DmePeerGet as u32;
+        const SET: u32 = UicCommandOpcode::DmeSet as u32;
+        const PEER_SET: u32 = UicCommandOpcode::DmePeerSet as u32;
+
+        let (mmio_vmo, processor) = create_test_processor();
+        let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 2, |response| {
+            let descriptor = if response.idn == DescriptorType::Device as u8 {
+                DeviceDescriptor {
+                    length: std::mem::size_of::<DeviceDescriptor>() as u8,
+                    descriptor_idn: DescriptorType::Device as u8,
+                    manufacturer_id: U16::new(SAMSUNG_MANUFACTURER_ID),
+                    ..Default::default()
+                }
+                .as_bytes()
+                .to_vec()
+            } else {
+                GeometryDescriptor {
+                    length: std::mem::size_of::<GeometryDescriptor>() as u8,
+                    descriptor_idn: DescriptorType::Geometry as u8,
+                    max_number_lu: MAX_NUMBER_LU_32,
+                    ..Default::default()
+                }
+                .as_bytes()
+                .to_vec()
+            };
+            response.command_data[..descriptor.len()].copy_from_slice(&descriptor);
+            response.length = U16::new(descriptor.len() as u16);
+        });
+        // 2 version reads + 4 timing reads + peer PA_TActivate set + PA_Hibern8Time get/set.
+        let uic = fake_uic_device(&mmio_vmo, HCS_ACTIVE_LINK, 9, |op, attr| match (op, attr) {
+            (GET, PA_TACTIVATE) => 2,
+            (PEER_GET, PA_TACTIVATE) => 2,
+            (GET | PEER_GET, PA_GRANULARITY) => 6,
+            (GET, PA_HIBERN8TIME) => 10,
+            _ => 0,
+        });
+
+        let mut device_manager = DeviceManager::new(HostQuirks::default());
+        UfsDriver::init_descriptors_and_unipro(&mut device_manager, &processor)
+            .await
+            .expect("boot descriptor + UniPro initialization should succeed");
+        queries.join().unwrap();
+        let records = uic.join().unwrap();
+        assert!(
+            records
+                .iter()
+                .any(|r| r.opcode == PEER_SET && r.attribute == PA_TACTIVATE && r.arg3 == 3),
+            "peer PA_TActivate quirk must run on boot after reading DeviceDescriptor: {records:?}"
+        );
+        assert!(
+            records
+                .iter()
+                .any(|r| r.opcode == SET && r.attribute == PA_HIBERN8TIME && r.arg3 == 11),
+            "Samsung PA_Hibern8Time quirk must run on boot: {records:?}"
+        );
     }
 
     #[fuchsia::test]
@@ -2368,5 +2488,26 @@ mod tests {
             worker.shutdown().await;
         }
         driver.scope.to_handle().cancel().await;
+    }
+
+    #[fuchsia::test]
+    fn test_link_idle_timeout_respects_ahit_floor() {
+        let mut config = ufs_rust_config::Config {
+            auto_hibernate_timer_us: 10_000,
+            command_timeout_sec: 10,
+            enable_auto_hibernate: false,
+            storage_power_management_enabled: true,
+            suspend_enabled: true,
+        };
+        assert_eq!(UfsDriver::link_idle_timeout_for_config(&config), LINK_IDLE_TIMEOUT);
+
+        config.enable_auto_hibernate = true;
+        assert_eq!(
+            UfsDriver::link_idle_timeout_for_config(&config),
+            zx::MonotonicDuration::from_micros(10_000) * LINK_IDLE_AHIT_MULTIPLIER
+        );
+
+        config.auto_hibernate_timer_us = 1_000;
+        assert_eq!(UfsDriver::link_idle_timeout_for_config(&config), LINK_IDLE_TIMEOUT);
     }
 }

@@ -6,7 +6,7 @@ library fuchsia.hardware.ufs;
 
 const UIC_COMMAND_ARGUMENT_COUNT uint8 = 3;
 
-/// Defined in UFSHCI 3.0, Section 5.6.1: UICCMD - UIC Command.
+/// Defined in UFSHCI 4.0 (JESD223E), Section 5.6.1: UICCMD - UIC Command.
 type UicCommandOpcode = flexible enum : uint8 {
     DME_GET = 0x01;
     DME_SET = 0x02;
@@ -26,18 +26,18 @@ type UicCommandOpcode = flexible enum : uint8 {
 type UicCommand = struct {
     /// Opcode of the UIC command to be dispatched to the local UIC layer.
     opcode UicCommandOpcode;
-    /// Input parameters of the UIC command mapped to UFSHCI 3.0 UIC Command Argument
+    /// Input parameters of the UIC command mapped to UFSHCI 4.0 (JESD223E) UIC Command Argument
     /// Registers (Section 5.6):
-    /// - `argument[0]`: UICCMDARG1 (Offset 94h)
+    /// - `argument[0]`: UICCMDARG1 (Offset 94h, Section 5.6.2)
     ///     - Bits [31:16]: Attribute ID (MIBattribute)
     ///     - Bits [15:0]:  General Selector Index (GenSelectorIndex)
-    /// - `argument[1]`: UICCMDARG2 (Offset 98h)
-    ///     - Bits [23:16]: Attribute Set Type (AttrSetType: 0 = volatile, 1 = static)
-    /// - `argument[2]`: UICCMDARG3 (Offset 9Ch)
+    /// - `argument[1]`: UICCMDARG2 (Offset 98h, Section 5.6.3)
+    ///     - Bits [23:16]: Attribute Set Type (AttrSetType: 0 = NORMAL / volatile, 1 = STATIC)
+    /// - `argument[2]`: UICCMDARG3 (Offset 9Ch, Section 5.6.4)
     ///     - Bits [31:0]:  Value (write value for DME_SET/DME_PEER_SET)
     ///
-    /// For DME_SET and DME_PEER_SET commands, only the volatile attribute set type (0)
-    /// and allowlisted diagnostic attributes are supported. Static configuration (1)
+    /// For DME_SET and DME_PEER_SET commands, only the NORMAL / volatile attribute set type (0)
+    /// and allowlisted diagnostic attributes are supported. STATIC configuration (1)
     /// or non-allowlisted attributes will result in ZX_ERR_NOT_SUPPORTED.
     ///
     /// For DME_GET and DME_PEER_GET commands, the read attribute value is returned in the

@@ -12,9 +12,11 @@ type PowerState = flexible enum : uint8 {
     /// All PHY power domains, regulators, and auxiliary clocks are enabled; UFSHCI registers and
     /// the UniPro link are accessible.
     ///
-    /// Can be entered from any state with no hardware preconditions. When waking from
-    /// `POWER_DOWN`, the caller must subsequently re-enable the host controller (`HCE = 1`) and
-    /// call `Init` to re-initialize the M-PHY before starting the link.
+    /// A newly started PHY begins in `ACTIVE` (before `Init` has succeeded, so `LINK_IDLE` and
+    /// `HIBERNATE_SLEEP` are still rejected with `ZX_ERR_BAD_STATE`). Can be entered from any
+    /// state with no hardware preconditions. When waking from `POWER_DOWN`, the caller must
+    /// subsequently re-enable the host controller (`HCE = 1`) and call `Init` to re-initialize
+    /// the M-PHY before starting the link.
     ACTIVE = 1;
 
     /// The UniPro link is idle in Autonomous Hibernate (AH8) with no in-flight UFSHCI commands or
@@ -76,7 +78,9 @@ open protocol UfsPhy {
         ufs_hci client_end:Ufshci;
     }) -> () error zx.Status;
 
-    /// Perform PHY calibration and configuration prior to power mode / gear change.
+    /// Performs PHY calibration and configuration prior to a power mode or gear change.
+    ///
+    /// Requires `ACTIVE` after `Init` has succeeded. On failure, the PHY remains in `ACTIVE`.
     flexible PrePowerModeChange() -> () error zx.Status;
 
     /// Returns the PHY driver's static capabilities. The controller driver calls this once at
@@ -118,7 +122,15 @@ open protocol UfsPhy {
     /// ## Error Semantics
     ///
     /// - **Transitions to `ACTIVE`, `LINK_IDLE`, or `HIBERNATE_SLEEP`**: On failure, the PHY rolls
-    ///   back any partial changes (best-effort) and remains in its previous state.
+    ///   back partial changes (best-effort) and remains in its previous state. If the rollback
+    ///   also fails, the PHY records the lower-power state of the two (previous and requested)
+    ///   as its current state, never `ACTIVE`, so the next `ACTIVE` request restores every
+    ///   resource instead of returning as a same-state no-op. The error does not say which case
+    ///   happened, so after any failed transition the caller must not access UFSHCI registers
+    ///   until a later `SetPowerState(ACTIVE)` call succeeds.
+    /// - **Unsupported state**: A PHY that does not implement `LINK_IDLE` or `HIBERNATE_SLEEP`
+    ///   returns `ZX_ERR_NOT_SUPPORTED` before it changes any hardware and stays in its previous
+    ///   state. This is not a failed transition.
     /// - **Transitions to `POWER_DOWN`**: Every power-down step is attempted even if an earlier
     ///   step fails, the first error is returned, and the PHY transitions to `POWER_DOWN`.
     ///

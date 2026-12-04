@@ -35,9 +35,10 @@
 //! Failures: transitions do not try to undo individual steps. If draining in-flight transfers
 //! times out, nothing has changed yet, so suspend reopens client IO and stays `Active`. Any other
 //! suspend failure stops the transition where it is, keeps client IO paused, and marks the hardware
-//! as needing a reset on the next demand wake. A runtime entry that fails after touching hardware
-//! switches that runtime state off and resets immediately via [`PowerGuard::resume`], while a
-//! deferral query error before sleep leaves runtime sleep enabled and returns `Active`. If a
+//! as needing a reset on the next demand wake. A failed `LinkIdle` entry disables `LinkIdle`
+//! and rolls back in place to `Active` (resetting via [`PowerGuard::resume`] only if rollback
+//! fails). A failed `RuntimeSleep` entry disables `RuntimeSleep` and resets immediately, while
+//! a deferral query error before sleep leaves runtime sleep enabled and returns `Active`. If a
 //! hardware reset during resume fails, resume retries up to [`HARDWARE_RESET_ATTEMPTS`] times
 //! before panicking so the system reboots rather than hanging client IO.
 
@@ -54,7 +55,7 @@ use fuchsia_async as fasync;
 use fuchsia_inspect::{NumericProperty, Property};
 use futures::future::{Either, select};
 use futures::lock::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard};
-use log::{debug, error, info, warn};
+use log::{Level, debug, error, info, warn};
 use mmio::Mmio;
 
 use crate::UfsError;
@@ -474,12 +475,12 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
     /// Whether `LinkIdle` is available for this boot (`phy` present, not latched disabled, and
     /// auto-hibernate configured).
     pub fn link_idle_available(&self) -> bool {
-        self.phy.is_some() && !self.link_idle_disabled && self.auto_hibernate_timer_us != 0
+        self.phy.is_some() && !self.link_idle_disabled() && self.auto_hibernate_timer_us != 0
     }
 
     /// Whether `RuntimeSleep` is available for this boot (not latched disabled).
     pub fn runtime_sleep_available(&self) -> bool {
-        !self.runtime_sleep_disabled
+        !self.runtime_sleep_disabled()
     }
 
     /// Records the settled [`DevicePowerState`] and updates power-state Inspect properties.
@@ -764,10 +765,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
                     paused.set_state(PowerState::Active, false);
                 }
                 PowerState::RuntimeSleep => {
-                    paused
-                        .exit_sleep()
-                        .await
-                        .inspect_err(|_| paused.runtime_sleep_disabled = true)?;
+                    paused.exit_sleep().await.inspect_err(|e| paused.disable_runtime_sleep(e))?;
                     paused.set_state(PowerState::Active, false);
                 }
                 PowerState::Active | PowerState::SystemSleep | PowerState::PowerDown => {}
@@ -1035,7 +1033,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
                 Ok(()) => woke = true,
                 Err(e) => {
                     if state.mode == PowerState::RuntimeSleep {
-                        self.runtime_sleep_disabled = true;
+                        self.disable_runtime_sleep(e);
                     }
                     warn!(err:% = e; "Wake from sleep failed; resetting the hardware");
                 }
@@ -1094,14 +1092,24 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         self.inner.manager.check_urgent_background_ops(processor).await
     }
 
-    /// Parks the PHY in `LinkIdle` once hardware auto-hibernate has settled and all slots are
-    /// idle.
+    /// Parks the PHY in `LinkIdle` if auto-hibernate has settled and all slots are idle.
     ///
-    /// PHY clocks can be gated only while the link is hibernated, so this waits for the host
-    /// controller's auto-hibernate timer to hibernate the link first. Returns `Ok(())` without
-    /// changing state when `LinkIdle` is unavailable, auto-hibernate has not settled, or client IO
-    /// intervenes. An unsupported PHY vote sets `link_idle_disabled` without resetting. A failed
-    /// vote also sets it and resets through [`Self::resume`] at once.
+    /// Called by `PowerWorker` after `link_idle_timeout`. Checks auto-hibernate synchronously
+    /// instead of waiting, because PHY clocks can be gated only while the link is hibernated:
+    ///
+    /// 1. Return `Ok(())` unchanged if `LinkIdle` is unavailable, `needs_reset` is set, mode is
+    ///    not [`PowerState::Active`], or auto-hibernate is off.
+    /// 2. Pause client IO with [`Admission::RequestWake`]. If any slot is busy, auto-hibernate has
+    ///    not settled, or `HCS.UCRDY` is clear, reopen IO and return `Ok(())`.
+    /// 3. Block register access (forbidden in `LinkIdle`) and request PHY `LinkIdle`.
+    /// 4. Handle the PHY response:
+    ///    - `Supported`: record [`PowerState::LinkIdle`]; IO stays parked until demand wake.
+    ///    - `Unsupported`: restore registers, disable `LinkIdle` without resetting via
+    ///      [`DeviceManager::disable_link_idle`], reopen IO, and return `Ok(())`.
+    ///    - `Err(e)`: disable `LinkIdle` until reboot and request PHY `Active` to roll back in
+    ///      place, preserving dirty volatile write cache (UFS 4.0 section 13.5). On rollback
+    ///      success, restore registers and reopen IO. If rollback fails, mark `LinkIdle` with
+    ///      `needs_reset` and run [`Self::resume`].
     pub async fn enter_link_idle(&mut self) -> Result<(), UfsError> {
         let state = self.power();
         if !self.link_idle_available()
@@ -1131,16 +1139,33 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         {
             Ok(PhySupport::Unsupported) => {
                 paused.allow_register_access();
-                paused.link_idle_disabled = true;
+                paused.disable_link_idle(Level::Info, "PHY does not support LinkIdle");
                 Ok(())
             }
             Err(e) => {
-                // Keep registers blocked: a failed vote may still have dropped PHY clocks.
+                // Per `UfsPhy.SetPowerState` error semantics, the error does not tell whether the
+                // PHY rolled back or was left in a lower-power state, so the caller must request
+                // `Active` before accessing UFSHCI registers. Roll back in place to preserve
+                // volatile write cache (UFS 4.0 section 13.5).
                 log_transition(PowerState::Active, PowerState::LinkIdle, start, &Err(e));
-                paused.link_idle_disabled = true;
-                paused.set_state(PowerState::LinkIdle, true);
-                drop(paused);
-                self.resume().await;
+                paused.disable_link_idle(Level::Error, e);
+                match paused
+                    .set_phy_power_state(fufs_phy::PowerState::Active, PowerStep::PhyActive)
+                    .await
+                {
+                    Ok(_) => {
+                        paused.allow_register_access();
+                    }
+                    Err(wake_err) => {
+                        warn!(
+                            err:% = wake_err;
+                            "PHY Active rollback after failed LinkIdle failed; resetting hardware"
+                        );
+                        paused.set_state(PowerState::LinkIdle, true);
+                        drop(paused);
+                        self.resume().await;
+                    }
+                }
                 Err(e)
             }
             Ok(PhySupport::Supported) => {
@@ -1160,7 +1185,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         if let Err(e) =
             self.set_phy_power_state(fufs_phy::PowerState::Active, PowerStep::PhyActive).await
         {
-            self.link_idle_disabled = true;
+            self.disable_link_idle(Level::Error, e);
             return Err(e);
         }
         self.allow_register_access();
@@ -1247,7 +1272,7 @@ impl<'a, M: Mmio, H: PowerHooks> PowerGuard<'a, M, H> {
         if failed_mode == PowerState::RuntimeSleep {
             // Latch runtime sleep off so a failing sleep entry is not retried; a LinkIdle wake
             // failure already latched `link_idle_disabled` in `wake_phy_from_link_idle`.
-            paused.runtime_sleep_disabled = true;
+            paused.disable_runtime_sleep(e);
         }
         // Reset now so a half-parked link or device does not stay behind closed admission.
         paused.set_state(failed_mode, true);
@@ -3028,6 +3053,7 @@ pub mod tests {
         let ufs_node = inspector.root().create_child("ufs");
         let mut mgr = DeviceManager::new(HostQuirks::default());
         mgr.init_inspect(&ufs_node);
+        inspector.root().record(ufs_node);
         let power = PowerControl::new(
             mgr,
             Arc::clone(&processor),
@@ -3044,6 +3070,12 @@ pub mod tests {
                 needs_reset: false,
             }
         );
+        assert_data_tree!(inspector, root: {
+            ufs: contains {
+                runtime_sleeping: true,
+                runtime_sleep_count: 1u64,
+            }
+        });
 
         p.resume().await;
         assert_eq!(p.power(), DevicePowerState::ACTIVE);
@@ -3051,8 +3083,13 @@ pub mod tests {
             &*phy_calls.lock(),
             &[fufs_phy::PowerState::HibernateSleep, fufs_phy::PowerState::Active]
         );
+        assert_data_tree!(inspector, root: {
+            ufs: contains {
+                runtime_sleeping: false,
+                runtime_sleep_count: 1u64,
+            }
+        });
 
-        inspector.root().record(ufs_node);
         let hierarchy = inspect_reader::read(&inspector).await.unwrap();
         assert_eq!(ufs_histogram_samples(&hierarchy, "runtime_sleep_enter_latency_us"), 1);
         assert_eq!(ufs_histogram_samples(&hierarchy, "runtime_sleep_wake_latency_us"), 1);
@@ -3099,12 +3136,21 @@ pub mod tests {
         let ufs_node = inspector.root().create_child("ufs");
         let mut mgr = DeviceManager::new(HostQuirks::default());
         mgr.init_inspect(&ufs_node);
+        processor.record_inspect(&ufs_node);
+        inspector.root().record(ufs_node);
         let power = PowerControl::new(mgr, Arc::clone(&processor), Some(phy_proxy), ());
         let mut p = power.lock().await;
         assert_eq!(p.enter_link_idle().await, Ok(()));
         assert_eq!(p.power().mode, PowerState::LinkIdle);
         assert!(!p.power().allows_client_io());
         assert!(p.processor.requests().needs_wake());
+        assert_data_tree!(inspector, root: {
+            ufs: contains {
+                link_idle: true,
+                link_idle_count: 1u64,
+                wake_needed: true,
+            }
+        });
         p.resume().await;
         assert_eq!(p.power().mode, PowerState::Active);
         assert!(p.power().allows_client_io());
@@ -3112,11 +3158,11 @@ pub mod tests {
             &*phy_calls.lock(),
             &[fufs_phy::PowerState::LinkIdle, fufs_phy::PowerState::Active]
         );
-        inspector.root().record(ufs_node);
         assert_data_tree!(inspector, root: {
             ufs: contains {
                 link_idle: false,
                 link_idle_count: 1u64,
+                wake_needed: false,
             }
         });
 
@@ -3139,22 +3185,34 @@ pub mod tests {
 
     pub fn fake_failing_link_idle_phy(
         phy_powered: Arc<AtomicBool>,
+        fail_active: usize,
     ) -> (fufs_phy::UfsPhyProxy, Arc<Mutex<Vec<fufs_phy::PowerState>>>, fasync::Task<()>) {
         let (phy_proxy, mut phy_stream) = create_proxy_and_stream::<fufs_phy::UfsPhyMarker>();
         let phy_calls = Arc::new(Mutex::new(Vec::new()));
         let phy_calls_task = Arc::clone(&phy_calls);
         let phy_task = fasync::Task::spawn(async move {
+            let mut active_failures_left = fail_active;
             while let Some(req) = phy_stream.try_next().await.unwrap() {
                 match req {
                     fufs_phy::UfsPhyRequest::SetPowerState { state, responder } => {
                         phy_calls_task.lock().push(state);
-                        if state == fufs_phy::PowerState::LinkIdle {
-                            phy_powered.store(false, Ordering::Release);
-                            let _ = responder.send(Err(zx::Status::IO.into_raw()));
-                        } else {
-                            phy_powered
-                                .store(state == fufs_phy::PowerState::Active, Ordering::Release);
-                            let _ = responder.send(Ok(()));
+                        match state {
+                            fufs_phy::PowerState::LinkIdle => {
+                                phy_powered.store(false, Ordering::Release);
+                                let _ = responder.send(Err(zx::Status::IO.into_raw()));
+                            }
+                            fufs_phy::PowerState::Active if active_failures_left > 0 => {
+                                // Keep clocks gated when the Active vote fails.
+                                active_failures_left -= 1;
+                                let _ = responder.send(Err(zx::Status::IO.into_raw()));
+                            }
+                            _ => {
+                                phy_powered.store(
+                                    state == fufs_phy::PowerState::Active,
+                                    Ordering::Release,
+                                );
+                                let _ = responder.send(Ok(()));
+                            }
                         }
                     }
                     fufs_phy::UfsPhyRequest::Init { responder, .. } => {
@@ -3202,9 +3260,9 @@ pub mod tests {
         p.resume().await;
         assert_eq!(p.power(), DevicePowerState::ACTIVE);
         assert!(p.register_access().is_reachable());
-        assert!(p.link_idle_disabled);
+        assert!(p.link_idle_disabled());
         assert!(!p.link_idle_available());
-        assert!(!p.runtime_sleep_disabled);
+        assert!(!p.runtime_sleep_disabled());
         assert_eq!(p.enter_link_idle().await, Ok(()));
         assert_eq!(p.power(), DevicePowerState::ACTIVE);
         assert_eq!(
@@ -3219,6 +3277,8 @@ pub mod tests {
         assert_data_tree!(inspector, root: {
             ufs: contains {
                 link_idle: false,
+                link_idle_disabled: true,
+                runtime_sleep_disabled: false,
                 link_vote_error_count: 1u64,
             }
         });
@@ -3257,9 +3317,9 @@ pub mod tests {
         assert_eq!(p.enter_link_idle().await, Ok(()));
         assert_eq!(p.power().mode, PowerState::LinkIdle);
         assert_eq!(p.enter_runtime_sleep().await, Err(UfsError::IoError));
-        assert!(p.link_idle_disabled);
+        assert!(p.link_idle_disabled());
         assert!(!p.link_idle_available());
-        assert!(!p.runtime_sleep_disabled);
+        assert!(!p.runtime_sleep_disabled());
         assert_eq!(p.power(), DevicePowerState::ACTIVE);
         assert_eq!(p.enter_link_idle().await, Ok(()));
         assert_eq!(p.power(), DevicePowerState::ACTIVE);
@@ -3300,46 +3360,6 @@ pub mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_failed_link_idle_phy_vote_keeps_registers_blocked_and_resets() {
-        let phy_powered = Arc::new(AtomicBool::new(true));
-        let (mmio_vmo, processor) =
-            create_test_processor_with_power_domain(Arc::clone(&phy_powered));
-        processor.controller().with_mmio(|mmio| mmio.store32(HostControllerEnableReg::OFFSET, 1));
-        let mut utp = fake_utp(&mmio_vmo, &processor);
-        let mut uic_regs = uic_hardware(&mmio_vmo, 0);
-        processor
-            .controller()
-            .with_mmio(|mmio| mmio.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT));
-        processor.controller().configure_auto_hibernate(AUTO_HIBERNATE_TIMER_US);
-        let (phy_proxy, phy_calls, phy_task) = fake_failing_link_idle_phy(Arc::clone(&phy_powered));
-
-        let hardware = thread::spawn(move || {
-            complete_reinit_after_ah8(&mut utp, &mut uic_regs);
-        });
-
-        let power = PowerControl::new(
-            DeviceManager::new(HostQuirks::default()),
-            Arc::clone(&processor),
-            Some(phy_proxy),
-            TestPowerHooks::default(),
-        );
-        let mut p = power.lock().await;
-        assert_eq!(p.enter_link_idle().await, Err(UfsError::IoError));
-        assert_eq!(processor.controller().with_mmio_unchecked(|m| m.unpowered_accesses()), 0);
-        assert_eq!(p.power(), DevicePowerState::ACTIVE);
-        assert!(p.register_access().is_reachable());
-        assert_eq!(
-            &*phy_calls.lock(),
-            &[fufs_phy::PowerState::LinkIdle, fufs_phy::PowerState::Active]
-        );
-
-        drop(p);
-        drop(power);
-        phy_task.await;
-        hardware.join().unwrap();
-    }
-
-    #[fuchsia::test]
     async fn test_failed_runtime_sleep_entry_resets_and_serves_client_io() {
         let (mmio_vmo, processor) = create_test_processor();
         processor
@@ -3373,8 +3393,13 @@ pub mod tests {
             utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
         });
 
+        let inspector = inspect::Inspector::default();
+        let ufs_node = inspector.root().create_child("ufs");
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.init_inspect(&ufs_node);
+        inspector.root().record(ufs_node);
         let power = Arc::new(PowerControl::new(
-            DeviceManager::new(HostQuirks::default()),
+            mgr,
             Arc::clone(&processor),
             Some(phy_proxy),
             TestPowerHooks::default(),
@@ -3388,7 +3413,13 @@ pub mod tests {
                     code: 1,
                 })
             );
-            assert!(p.runtime_sleep_disabled);
+            assert!(p.runtime_sleep_disabled());
+            assert_data_tree!(inspector, root: {
+                ufs: contains {
+                    link_idle_disabled: false,
+                    runtime_sleep_disabled: true,
+                }
+            });
             assert_eq!(p.power(), DevicePowerState::ACTIVE);
             assert_eq!(
                 processor
@@ -3468,8 +3499,13 @@ pub mod tests {
             complete_power_down_reinit(&mut utp, &mut uic_regs);
         });
 
+        let inspector = inspect::Inspector::default();
+        let ufs_node = inspector.root().create_child("ufs");
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.init_inspect(&ufs_node);
+        inspector.root().record(ufs_node);
         let power = PowerControl::new(
-            DeviceManager::new(HostQuirks::default()),
+            mgr,
             Arc::clone(&processor),
             Some(phy_proxy),
             TestPowerHooks::default(),
@@ -3480,14 +3516,26 @@ pub mod tests {
         assert_eq!(p.power().mode, PowerState::SystemSleep);
         p.resume().await;
         assert_eq!(p.power(), DevicePowerState::ACTIVE);
-        assert!(!p.runtime_sleep_disabled);
+        assert!(!p.runtime_sleep_disabled());
+        assert_data_tree!(inspector, root: {
+            ufs: contains {
+                link_idle_disabled: false,
+                runtime_sleep_disabled: false,
+            }
+        });
 
         assert_eq!(p.enter_runtime_sleep().await, Ok(()));
         assert_eq!(p.power().mode, PowerState::RuntimeSleep);
         p.resume().await;
         assert_eq!(p.power(), DevicePowerState::ACTIVE);
-        assert!(p.runtime_sleep_disabled);
+        assert!(p.runtime_sleep_disabled());
         assert!(!p.runtime_sleep_available());
+        assert_data_tree!(inspector, root: {
+            ufs: contains {
+                link_idle_disabled: false,
+                runtime_sleep_disabled: true,
+            }
+        });
         assert_eq!(p.enter_runtime_sleep().await, Ok(()));
         assert_eq!(p.power(), DevicePowerState::ACTIVE);
 
@@ -3673,11 +3721,11 @@ pub mod tests {
                 needs_reset: true,
             }
         );
-        assert!(p.runtime_sleep_disabled);
+        assert!(p.runtime_sleep_disabled());
 
         p.resume().await;
         assert_eq!(p.power(), DevicePowerState::ACTIVE);
-        assert!(p.runtime_sleep_disabled);
+        assert!(p.runtime_sleep_disabled());
         assert!(!p.runtime_sleep_available());
         assert_eq!(p.enter_runtime_sleep().await, Ok(()));
         assert_eq!(p.power(), DevicePowerState::ACTIVE);
@@ -3960,6 +4008,182 @@ pub mod tests {
         drop(p);
         drop(power);
         phy_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_enter_link_idle_unsupported_keeps_interrupts_enabled_and_latches_disable() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let _uic_regs = uic_hardware(&mmio_vmo, 0);
+        processor
+            .controller()
+            .with_mmio(|mmio| mmio.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT));
+        processor.controller().configure_auto_hibernate(AUTO_HIBERNATE_TIMER_US);
+
+        let (phy_proxy, mut phy_stream) = create_proxy_and_stream::<fufs_phy::UfsPhyMarker>();
+        let phy_calls = Arc::new(Mutex::new(Vec::new()));
+        let phy_calls_task = Arc::clone(&phy_calls);
+        let phy_task = fasync::Task::spawn(async move {
+            while let Some(fufs_phy::UfsPhyRequest::SetPowerState { state, responder }) =
+                phy_stream.try_next().await.unwrap()
+            {
+                phy_calls_task.lock().push(state);
+                let _ = responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()));
+            }
+        });
+
+        let inspector = inspect::Inspector::default();
+        let ufs_node = inspector.root().create_child("ufs");
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.init_inspect(&ufs_node);
+        inspector.root().record(ufs_node);
+        let power = PowerControl::new(mgr, Arc::clone(&processor), Some(phy_proxy), ());
+        {
+            let mut p = power.lock().await;
+            p.enable_interrupts();
+            let ie_before = processor.controller().with_mmio(|m| InterruptEnableReg::read(m).0);
+            assert_ne!(ie_before, 0);
+
+            assert_eq!(p.enter_link_idle().await, Ok(()));
+            assert_eq!(p.power(), DevicePowerState::ACTIVE);
+            assert!(p.register_access().is_reachable());
+            assert_eq!(
+                processor.controller().with_mmio(|m| InterruptEnableReg::read(m).0),
+                ie_before
+            );
+            assert!(p.link_idle_disabled());
+            assert!(!p.link_idle_available());
+            assert_eq!(&*phy_calls.lock(), &[fufs_phy::PowerState::LinkIdle]);
+        }
+        assert_data_tree!(inspector, root: {
+            ufs: contains {
+                link_idle: false,
+                link_idle_disabled: true,
+                runtime_sleep_disabled: false,
+                link_vote_error_count: 0u64,
+            }
+        });
+        drop(power);
+        phy_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_failed_link_idle_vote_rolls_back_in_place_without_reset() {
+        let phy_powered = Arc::new(AtomicBool::new(true));
+        let (mmio_vmo, processor) =
+            create_test_processor_with_power_domain(Arc::clone(&phy_powered));
+        let _uic_regs = uic_hardware(&mmio_vmo, 0);
+        processor.controller().with_mmio(|mmio| {
+            mmio.store32(HostControllerEnableReg::OFFSET, 1);
+            mmio.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT);
+        });
+        processor.controller().configure_auto_hibernate(AUTO_HIBERNATE_TIMER_US);
+        let (phy_proxy, phy_calls, phy_task) =
+            fake_failing_link_idle_phy(Arc::clone(&phy_powered), 0);
+
+        let inspector = inspect::Inspector::default();
+        let ufs_node = inspector.root().create_child("ufs");
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.init_inspect(&ufs_node);
+        inspector.root().record(ufs_node);
+        let power = PowerControl::new(
+            mgr,
+            Arc::clone(&processor),
+            Some(phy_proxy),
+            TestPowerHooks::default(),
+        );
+        {
+            let mut p = power.lock().await;
+            p.enable_interrupts();
+            let ie_before = processor.controller().with_mmio(|m| InterruptEnableReg::read(m).0);
+            assert_eq!(p.enter_link_idle().await, Err(UfsError::IoError));
+            assert_eq!(p.power(), DevicePowerState::ACTIVE);
+            assert!(p.register_access().is_reachable());
+            assert_eq!(
+                processor.controller().with_mmio(|m| InterruptEnableReg::read(m).0),
+                ie_before
+            );
+            assert!(p.link_idle_disabled());
+            assert!(!p.link_idle_available());
+            assert!(!p.runtime_sleep_disabled());
+            assert!(!p.hooks().init_phy_called);
+            assert_eq!(p.enter_link_idle().await, Ok(()));
+            assert_eq!(
+                &*phy_calls.lock(),
+                &[fufs_phy::PowerState::LinkIdle, fufs_phy::PowerState::Active]
+            );
+            assert_eq!(processor.controller().with_mmio_unchecked(|m| m.unpowered_accesses()), 0);
+        }
+        assert_data_tree!(inspector, root: {
+            ufs: contains {
+                link_idle: false,
+                link_idle_disabled: true,
+                runtime_sleep_disabled: false,
+                link_vote_error_count: 1u64,
+            }
+        });
+        drop(power);
+        phy_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_failed_link_idle_vote_resets_when_phy_active_rollback_fails() {
+        let phy_powered = Arc::new(AtomicBool::new(true));
+        let (mmio_vmo, processor) =
+            create_test_processor_with_power_domain(Arc::clone(&phy_powered));
+        processor.controller().with_mmio(|mmio| {
+            mmio.store32(HostControllerEnableReg::OFFSET, 1);
+            mmio.store32(CapabilityReg::OFFSET, CAP_AUTO_HIBERNATE_SUPPORT);
+        });
+        processor.controller().configure_auto_hibernate(AUTO_HIBERNATE_TIMER_US);
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let mut uic_regs = uic_hardware(&mmio_vmo, 0);
+        let (phy_proxy, phy_calls, phy_task) =
+            fake_failing_link_idle_phy(Arc::clone(&phy_powered), 1);
+
+        let hardware = thread::spawn(move || {
+            complete_reinit_after_ah8(&mut utp, &mut uic_regs);
+        });
+
+        let inspector = inspect::Inspector::default();
+        let ufs_node = inspector.root().create_child("ufs");
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.init_inspect(&ufs_node);
+        inspector.root().record(ufs_node);
+        let power = PowerControl::new(
+            mgr,
+            Arc::clone(&processor),
+            Some(phy_proxy),
+            TestPowerHooks::default(),
+        );
+        {
+            let mut p = power.lock().await;
+            assert_eq!(p.enter_link_idle().await, Err(UfsError::IoError));
+            assert_eq!(p.power(), DevicePowerState::ACTIVE);
+            assert!(p.register_access().is_reachable());
+            assert!(p.link_idle_disabled());
+            assert!(!p.link_idle_available());
+            assert!(p.hooks().init_phy_called);
+            assert_eq!(
+                &*phy_calls.lock(),
+                &[
+                    fufs_phy::PowerState::LinkIdle,
+                    fufs_phy::PowerState::Active,
+                    fufs_phy::PowerState::Active,
+                ]
+            );
+            assert_eq!(processor.controller().with_mmio_unchecked(|m| m.unpowered_accesses()), 0);
+        }
+        assert_data_tree!(inspector, root: {
+            ufs: contains {
+                link_idle: false,
+                link_idle_disabled: true,
+                runtime_sleep_disabled: false,
+                link_vote_error_count: 2u64,
+            }
+        });
+        drop(power);
+        phy_task.await;
+        hardware.join().unwrap();
     }
 
     fn answer_uic_power_mode_attempt(

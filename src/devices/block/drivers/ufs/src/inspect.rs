@@ -520,6 +520,8 @@ pub struct DeviceInspect {
     pub power_step: inspect::StringProperty,
     pub runtime_sleeping: inspect::BoolProperty,
     pub link_idle: inspect::BoolProperty,
+    pub link_idle_disabled: inspect::BoolProperty,
+    pub runtime_sleep_disabled: inspect::BoolProperty,
     pub suspend_failures: inspect::UintProperty,
     /// Failed hardware resets in [`crate::power::PowerGuard::resume`].
     pub reset_failures: inspect::UintProperty,
@@ -589,6 +591,8 @@ impl DeviceInspect {
             power_step: ufs_node.create_string("power_step", POWER_STEP_IDLE),
             runtime_sleeping: ufs_node.create_bool("runtime_sleeping", false),
             link_idle: ufs_node.create_bool("link_idle", false),
+            link_idle_disabled: ufs_node.create_bool("link_idle_disabled", false),
+            runtime_sleep_disabled: ufs_node.create_bool("runtime_sleep_disabled", false),
             suspend_failures: ufs_node.create_uint("suspend_failures", 0),
             reset_failures: ufs_node.create_uint("reset_failures", 0),
             bring_up_retries: ufs_node.create_uint("bring_up_retries", 0),
@@ -662,6 +666,8 @@ impl DeviceManager {
     /// Attaches the `controller` Inspect subtree and properties under `ufs_node`.
     pub fn init_inspect(&mut self, ufs_node: &inspect::Node) {
         self.set_inspect(DeviceInspect::new(ufs_node, self.flags()));
+        self.inspect().link_idle_disabled.set(self.link_idle_disabled());
+        self.inspect().runtime_sleep_disabled.set(self.runtime_sleep_disabled());
     }
 
     /// Records the number of bound logical units in `controller/logical_unit_count`.
@@ -853,6 +859,8 @@ mod tests {
                 power_step: "idle",
                 runtime_sleeping: false,
                 link_idle: false,
+                link_idle_disabled: false,
+                runtime_sleep_disabled: false,
                 suspend_failures: 0u64,
                 reset_failures: 0u64,
                 bring_up_retries: 0u64,
