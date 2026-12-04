@@ -1532,11 +1532,11 @@ group("pin-init-0.3.0") {
 }
 
 group("pin-project") {
-  public_deps = [ ":pin-project-v1_1_13" ]
+  public_deps = [ ":pin-project-v1_2_0" ]
 }
 
-group("pin-project-1.1.13") {
-  public_deps = [ ":pin-project-v1_1_13" ]
+group("pin-project-1.2.0") {
+  public_deps = [ ":pin-project-v1_2_0" ]
 }
 
 group("pin-project-lite") {
@@ -5131,7 +5131,7 @@ rustc_library("bt-bass-v0_0_1") {
   deps += [ ":futures-v0_3_34" ]
   deps += [ ":log-v0_4_35" ]
   deps += [ ":parking_lot-v0_12_5" ]
-  deps += [ ":pin-project-v1_1_13" ]
+  deps += [ ":pin-project-v1_2_0" ]
   deps += [ ":thiserror-v2_0_21" ]
 
   rustenv = []
@@ -5280,7 +5280,7 @@ rustc_library("bt-pacs-v0_0_1") {
   deps += [ ":bt-gatt-v0_0_1" ]
   deps += [ ":futures-v0_3_34" ]
   deps += [ ":parking_lot-v0_12_5" ]
-  deps += [ ":pin-project-v1_1_13" ]
+  deps += [ ":pin-project-v1_2_0" ]
   deps += [ ":thiserror-v2_0_21" ]
 
   rustenv = []
@@ -10098,7 +10098,7 @@ rustc_library("futures-test-v0_3_34") {
   deps += [ ":futures-sink-v0_3_34" ]
   deps += [ ":futures-task-v0_3_34" ]
   deps += [ ":futures-util-v0_3_34" ]
-  deps += [ ":pin-project-v1_1_13" ]
+  deps += [ ":pin-project-v1_2_0" ]
 
   rustenv = []
 
@@ -14782,7 +14782,7 @@ rustc_library("omaha_client-v0_4_1") {
   deps += [ ":itertools-v0_14_0" ]
   deps += [ ":log-v0_4_35" ]
   deps += [ ":p256-v0_14_0" ]
-  deps += [ ":pin-project-v1_1_13" ]
+  deps += [ ":pin-project-v1_2_0" ]
   deps += [ ":pkcs8-v0_11_0" ]
   deps += [ ":pretty_assertions-v1_4_1" ]
   deps += [ ":rand-v0_9_5" ]
@@ -15970,52 +15970,52 @@ rustc_macro("pin-init-internal-v0_3_0") {
   applicable_licenses = [ ":pin-init-internal-v0_3_0.license" ]
 }
 
-license("pin-project-v1_1_13.license") {
+license("pin-project-v1_2_0.license") {
   public_package_name = "pin_project"
   license_files = [
-    "//third_party/rust_crates/vendor/pin-project-1.1.13/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/pin-project-1.1.13/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/pin-project-1.2.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/pin-project-1.2.0/LICENSE-MIT",
   ]
 }
 
-rustc_library("pin-project-v1_1_13") {
+rustc_library("pin-project-v1_2_0") {
   crate_name = "pin_project"
-  source_root = "//third_party/rust_crates/vendor/pin-project-1.1.13/src/lib.rs"
-  output_name = "pin_project-aef84f4a09786b5d"
+  source_root = "//third_party/rust_crates/vendor/pin-project-1.2.0/src/lib.rs"
+  output_name = "pin_project-477b29d06369406d"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":pin-project-internal-v1_1_13($host_toolchain)" ]
+  deps += [ ":pin-project-internal-v1_2_0($host_toolchain)" ]
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=aef84f4a09786b5d",
-    "-Cextra-filename=-aef84f4a09786b5d",
+    "-Cmetadata=477b29d06369406d",
+    "-Cextra-filename=-477b29d06369406d",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":pin-project-v1_1_13.license" ]
+  applicable_licenses = [ ":pin-project-v1_2_0.license" ]
 }
 
-license("pin-project-internal-v1_1_13.license") {
+license("pin-project-internal-v1_2_0.license") {
   public_package_name = "pin_project_internal"
   license_files = [
-    "//third_party/rust_crates/vendor/pin-project-internal-1.1.13/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/pin-project-internal-1.1.13/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/pin-project-internal-1.2.0/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/pin-project-internal-1.2.0/LICENSE-MIT",
   ]
 }
 
-rustc_macro("pin-project-internal-v1_1_13") {
+rustc_macro("pin-project-internal-v1_2_0") {
   crate_name = "pin_project_internal"
   source_root =
-      "//third_party/rust_crates/vendor/pin-project-internal-1.1.13/src/lib.rs"
-  output_name = "pin_project_internal-a9e92b5bcc9fd28c"
+      "//third_party/rust_crates/vendor/pin-project-internal-1.2.0/src/lib.rs"
+  output_name = "pin_project_internal-7f0ec4980180a32d"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -16024,19 +16024,19 @@ rustc_macro("pin-project-internal-v1_1_13") {
   deps = []
   deps += [ ":proc-macro2-v1_0_107" ]
   deps += [ ":quote-v1_0_47" ]
-  deps += [ ":syn-v2_0_119" ]
+  deps += [ ":syn-v3_0_10" ]
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=a9e92b5bcc9fd28c",
-    "-Cextra-filename=-a9e92b5bcc9fd28c",
+    "-Cmetadata=7f0ec4980180a32d",
+    "-Cextra-filename=-7f0ec4980180a32d",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":pin-project-internal-v1_1_13.license" ]
+  applicable_licenses = [ ":pin-project-internal-v1_2_0.license" ]
 }
 
 license("pin-project-lite-v0_2_17.license") {

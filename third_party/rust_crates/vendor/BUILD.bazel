@@ -2056,14 +2056,14 @@ alias(
 )
 
 alias(
-    name = "pin-project-1.1.13",
-    actual = "//third_party/rust_crates/vendor/pin-project-1.1.13:pin_project",
+    name = "pin-project-1.2.0",
+    actual = "//third_party/rust_crates/vendor/pin-project-1.2.0:pin_project",
     tags = ["manual"],
 )
 
 alias(
     name = "pin-project",
-    actual = "//third_party/rust_crates/vendor/pin-project-1.1.13:pin_project",
+    actual = "//third_party/rust_crates/vendor/pin-project-1.2.0:pin_project",
     tags = ["manual"],
 )
 
