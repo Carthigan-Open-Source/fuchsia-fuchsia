@@ -34,7 +34,11 @@ load(
     "fx_cc_shared_library_link_actions_test",
     "fx_cc_shared_library_no_import_info_test",
 )
-load(":shared_library_test.bzl", "cc_link_stub_from_ifs_file_name_test")
+load(
+    ":shared_library_test.bzl",
+    "cc_link_stub_from_ifs_file_name_test",
+    "cc_shared_library_transitive_features_test",
+)
 load(
     ":zx_library_utils_test.bzl",
     "zx_library_utils_unit_test",
@@ -67,6 +71,17 @@ fx_cc_shared_library(
 fx_cc_shared_library_no_import(
     name = "test_no_import_shared_library",
     shared_lib_name = "libtest_no_import_shlib.so",
+)
+
+fx_cc_shared_library_only(
+    name = "test_transitive_features_shared_library",
+    shared_lib_name = "libtest_transitive_features_shared.so",
+    transitive_features = ["_cc_shared_lib_transition_test_feature"],
+)
+
+cc_shared_library_transitive_features_test(
+    name = "test_transitive_features_shared_library_test",
+    target_under_test = ":test_transitive_features_shared_library",
 )
 
 # `cc_link_stub_from_ifs_file()` tests. Each `.ifs` file declares a single
@@ -327,6 +342,7 @@ test_suite(
         ":test_stub_with_lib_prefix_name_test",
         ":test_stub_with_stub_name_name_test",
         ":test_stub_without_lib_prefix_name_test",
+        ":test_transitive_features_shared_library_test",
         ":top_shlib_info_test",
         ":zx_library_utils_test",
     ],

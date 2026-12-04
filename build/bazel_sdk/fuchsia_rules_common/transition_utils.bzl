@@ -210,23 +210,26 @@ def cc_shared_library_apply_transitive_features_impl(ctx):
       List of providers forwarding shared library outputs and providers.
     """
     actual = ctx.attr.actual[0]
-    actual_files = actual[DefaultInfo].files.to_list()
-    if len(actual_files) != 1:
-        fail("Expected exactly 1 file for %s, got %s" % (ctx.attr.actual, actual_files))
+    actual_default = actual[DefaultInfo]
 
-    src_file = actual_files[0]
-    final_file = ctx.actions.declare_file(src_file.basename)
-    ctx.actions.symlink(output = final_file, target_file = src_file)
-
+    # Forward the transitioned files and runfiles directly without an
+    # outer-config symlink so downstream packaging and debug-symbol aspects
+    # match the exact transitioned output File. Reconstruct DefaultInfo without
+    # `executable` because this is a non-executable rule and Bazel rejects a
+    # DefaultInfo carrying an executable created by another rule (for example
+    # when `actual` is a `cc_binary(linkshared = True)`).
     result = [
         DefaultInfo(
-            files = depset([final_file]),
-            runfiles = ctx.runfiles(files = [final_file]).merge(actual[DefaultInfo].default_runfiles),
+            files = actual_default.files,
+            default_runfiles = actual_default.default_runfiles,
+            data_runfiles = actual_default.data_runfiles,
         ),
     ]
-    for provider in [CcInfo, CcSharedLibraryInfo]:
+    for provider in CC_KNOWN_PROVIDERS:
         if provider in actual:
             result.append(actual[provider])
+    if len(result) == 1:
+        fail("Could not find any providers in: {}".format(actual.label))
     return result
 
 cc_shared_library_apply_transitive_features = rule(
