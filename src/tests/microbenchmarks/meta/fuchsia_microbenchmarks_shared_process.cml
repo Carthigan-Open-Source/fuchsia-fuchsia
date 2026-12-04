@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 {
     include: [
+        "//src/sys/test_runners/elf/create_raw_processes_ambient_exec.shard.cml",
         "inspect/client.shard.cml",
-        "sys/testing/elf_test_runner.shard.cml",
         "syslog/client.shard.cml",
     ],
     program: {

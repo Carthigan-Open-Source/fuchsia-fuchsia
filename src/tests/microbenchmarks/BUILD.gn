@@ -148,6 +148,17 @@ executable("fuchsia_microbenchmarks_shared_process_bin") {
   output_name = "fuchsia_microbenchmarks_shared_process"
   testonly = true
   sources = fuchsia_microbenchmark_shared_process_sources
+  if (is_fuchsia && !exclude_testonly_syscalls) {
+    sources += [
+      # Uses `zx_restricted_*()` which is available in the 'next' vdso.
+      "restricted_enter_common.cc",
+
+      # Runs the restricted mode benchmarks in a process with a split
+      # normal/restricted address space, in place of the regular process
+      # variants in restricted_enter.cc.
+      "restricted_enter_shared_process.cc",
+    ]
+  }
   defines = [ "NO_SUBPROCESS=1" ]
 
   # Check if the board is the vim3 to set a build define that will ultimately be

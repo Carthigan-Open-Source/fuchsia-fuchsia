@@ -14,3 +14,5 @@ fuchsia.microbenchmarks.shared_process: FutexWakeOne/1024Waiting.Prepare
 fuchsia.microbenchmarks.shared_process: FutexWakeOne/1024Waiting.Wake
 fuchsia.microbenchmarks.shared_process: FutexWakeOne/2048Waiting.Prepare
 fuchsia.microbenchmarks.shared_process: FutexWakeOne/2048Waiting.Wake
+fuchsia.microbenchmarks.shared_process: RestrictedEnterAndExitViaException
+fuchsia.microbenchmarks.shared_process: RestrictedEnterAndExitViaSyscall

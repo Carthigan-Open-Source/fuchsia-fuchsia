@@ -62,6 +62,8 @@ bounce:
 .globl bounce_post_syscall
 bounce_post_syscall:
   jmp 0b
+.globl bounce_end
+bounce_end:
 )");
 
 asm(R"(
@@ -97,6 +99,8 @@ asm(R"(
 .globl generate_exception
 generate_exception:
   ud2
+.globl generate_exception_end
+generate_exception_end:
 )");
 #elif defined(__aarch64__)
 asm(R"(
@@ -139,6 +143,8 @@ bounce:
 .Lsyscall:
   svc #0
   b .Lsyscall
+.globl bounce_end
+bounce_end:
 )");
 
 asm(R"(
@@ -174,29 +180,31 @@ asm(R"(
 .globl generate_exception
 generate_exception:
   udf #0
+.globl generate_exception_end
+generate_exception_end:
 )");
 #endif
 
 extern "C" void vectab();
-extern "C" void bounce();
-extern "C" void generate_exception();
 extern "C" zx_status_t restricted_enter_wrapper(uint32_t options, uintptr_t vector_table,
                                                 uint64_t* exit_code);
 
+namespace {
+
 class RestrictedState {
  public:
-  RestrictedState(uintptr_t pc) {
+  RestrictedState(uintptr_t pc, uintptr_t tls_addr) {
     // Create a VMO and bind it to the current thread.
     ASSERT_OK(zx_restricted_bind_state(0, vmo_.reset_and_get_address(), nullptr));
 
 #if defined(__x86_64__)
     state_.ip = pc;
     state_.flags = 0;
-    state_.fs_base = reinterpret_cast<uintptr_t>(&fs_val_);
-    state_.gs_base = reinterpret_cast<uintptr_t>(&gs_val_);
+    state_.fs_base = tls_addr;
+    state_.gs_base = tls_addr + sizeof(uint64_t);
 #elif defined(__aarch64__)
     state_.pc = pc;
-    state_.tpidr_el0 = reinterpret_cast<uintptr_t>(&tls_val_);
+    state_.tpidr_el0 = tls_addr;
 #endif
 
     // Set the state
@@ -209,27 +217,24 @@ class RestrictedState {
 
  private:
   zx::vmo vmo_;
-#if defined(__x86_64__)
-  uint64_t fs_val_ = 0;
-  uint64_t gs_val_ = 0;
-#elif defined(__aarch64__)
-  uint64_t tls_val_ = 0;
-#endif
   zx_restricted_state state_{};
 };
 
-bool RestrictedEnterAndExitViaSyscall(perftest::RepeatState* state) {
-  RestrictedState restricted_state(reinterpret_cast<uintptr_t>(bounce));
+}  // namespace
+
+namespace restricted_enter {
+
+void RunSyscallLoop(perftest::RepeatState* state, uintptr_t pc, uintptr_t tls_addr) {
+  RestrictedState restricted_state(pc, tls_addr);
   uint64_t exit_code = UINT64_MAX;
   while (state->KeepRunning()) {
     ASSERT_OK(restricted_enter_wrapper(0, reinterpret_cast<uintptr_t>(vectab), &exit_code));
   }
   ZX_ASSERT(exit_code == ZX_RESTRICTED_REASON_SYSCALL);
-  return true;
 }
 
-bool RestrictedEnterAndExitViaException(perftest::RepeatState* state) {
-  RestrictedState restricted_state(reinterpret_cast<uintptr_t>(generate_exception));
+void RunExceptionLoop(perftest::RepeatState* state, uintptr_t pc, uintptr_t tls_addr) {
+  RestrictedState restricted_state(pc, tls_addr);
   uint64_t exit_code = UINT64_MAX;
   while (state->KeepRunning()) {
     ASSERT_OK(restricted_enter_wrapper(0, reinterpret_cast<uintptr_t>(vectab), &exit_code));
@@ -238,7 +243,8 @@ bool RestrictedEnterAndExitViaException(perftest::RepeatState* state) {
   zx_restricted_exception_t exception_state{};
   ASSERT_OK(restricted_state.vmo().read(&exception_state, 0, sizeof(exception_state)));
   ZX_ASSERT(exception_state.exception.header.type == ZX_EXCP_UNDEFINED_INSTRUCTION);
-  return true;
 }
+
+}  // namespace restricted_enter
 
 #endif  // __x86_64__ || __aarch64__
