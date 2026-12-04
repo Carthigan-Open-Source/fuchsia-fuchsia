@@ -22,12 +22,12 @@
 
 namespace {
 
-constexpr char kContextLackingLockPermission[] = "test_u:test_r:bpf_map_read_write_t:s0";
+constexpr char kContextLackingLockPermission[] = "test_u:test_r:test_bpf_map_read_write_t:s0";
 
 int bpf(int cmd, union bpf_attr* attr) { return (int)syscall(__NR_bpf, cmd, attr, sizeof(*attr)); }
 
 std::string MakeLabel(const std::string& short_domain) {
-  return "test_u:test_r:bpf_map_" + short_domain + "_t:s0";
+  return "test_u:test_r:test_bpf_map_" + short_domain + "_t:s0";
 }
 
 std::string ProtToString(int prot) {
@@ -46,7 +46,7 @@ std::string ProtToString(int prot) {
 }
 
 std::string MakePinLabel(const std::string& short_domain) {
-  return "test_u:test_r:bpf_pin_" + short_domain + "_t:s0";
+  return "test_u:test_r:test_bpf_pin_" + short_domain + "_t:s0";
 }
 
 std::string BpfFlagsToString(uint32_t flags) {
@@ -185,9 +185,9 @@ TEST_P(BpfProgLoadTest, Load) {
 
 INSTANTIATE_TEST_SUITE_P(
     BpfProgLoadTestSuite, BpfProgLoadTest,
-    ::testing::Values(BpfProgLoadTestParam("load", "test_u:test_r:bpf_prog_load_t:s0", true),
-                      BpfProgLoadTestParam("no_prog_load", "test_u:test_r:bpf_no_prog_load_t:s0",
-                                           false)),
+    ::testing::Values(BpfProgLoadTestParam("load", "test_u:test_r:test_bpf_prog_load_t:s0", true),
+                      BpfProgLoadTestParam("no_prog_load",
+                                           "test_u:test_r:test_bpf_no_prog_load_t:s0", false)),
     [](const ::testing::TestParamInfo<BpfProgLoadTestParam>& info) {
       return std::string(info.param.test_name);
     });
@@ -227,11 +227,11 @@ TEST_P(BpfCapabilityAuditTest, MapCreate) {
 INSTANTIATE_TEST_SUITE_P(
     BpfCapabilityAuditTestSuite, BpfCapabilityAuditTest,
     ::testing::Values(
-        BpfCapabilityAuditTestParam("bpf_only", "test_u:test_r:bpf_cap_bpf_only_t:s0", true),
-        BpfCapabilityAuditTestParam("sys_admin_only", "test_u:test_r:bpf_cap_sys_admin_only_t:s0",
-                                    true),
-        BpfCapabilityAuditTestParam("both", "test_u:test_r:bpf_cap_both_t:s0", true),
-        BpfCapabilityAuditTestParam("neither", "test_u:test_r:bpf_cap_neither_t:s0", false)),
+        BpfCapabilityAuditTestParam("bpf_only", "test_u:test_r:test_bpf_cap_bpf_only_t:s0", true),
+        BpfCapabilityAuditTestParam("sys_admin_only",
+                                    "test_u:test_r:test_bpf_cap_sys_admin_only_t:s0", true),
+        BpfCapabilityAuditTestParam("both", "test_u:test_r:test_bpf_cap_both_t:s0", true),
+        BpfCapabilityAuditTestParam("neither", "test_u:test_r:test_bpf_cap_neither_t:s0", false)),
     [](const ::testing::TestParamInfo<BpfCapabilityAuditTestParam>& info) {
       return std::string(info.param.test_name);
     });
