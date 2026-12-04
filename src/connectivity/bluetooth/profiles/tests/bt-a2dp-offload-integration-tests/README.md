@@ -1,7 +1,7 @@
 # A2DP Offload Integration Tests
 
 Hermetic integration tests exercising `bt-a2dp` configured with `SourceType = "offload"` against
-the real `audio_device_registry` component and a mock `fuchsia.bluetooth.bredr.Profile` server.
+the real `audio_device_registry` component and `mock-piconet-server`.
 
 ## Build Configuration
 

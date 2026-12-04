@@ -3,27 +3,26 @@
 // found in the LICENSE file.
 
 use assert_matches::assert_matches;
-use fidl::endpoints::{ServerEnd, create_request_stream};
 use fidl_fuchsia_audio_device::{self as audio_device, DeviceType};
-use fidl_fuchsia_bluetooth as fidl_bt;
 use fidl_fuchsia_bluetooth_bredr as bredr;
 use fidl_fuchsia_hardware_audio as audio;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_metrics::MetricEventLoggerFactoryMarker;
 use fuchsia_async as fasync;
-use fuchsia_bluetooth::types::{PeerId, Uuid, peer_audio_stream_id};
+use fuchsia_bluetooth::types::{Uuid, peer_audio_stream_id};
 use fuchsia_component::server::ServiceFs;
 use fuchsia_component_test::{
-    Capability, ChildOptions, LocalComponentHandles, RealmBuilder, RealmInstance, Ref, Route,
+    Capability, ChildOptions, LocalComponentHandles, RealmInstance, Ref, Route,
 };
-use futures::channel::mpsc;
 use futures::{AsyncReadExt, AsyncWriteExt, FutureExt, StreamExt};
+use mock_piconet_client::{BtProfileComponent, PiconetHarness, PiconetMember};
 
 const A2DP_URL: &str = "#meta/bt-a2dp.cm";
+const A2DP_MONIKER: &str = "bt-a2dp";
 const ADR_URL: &str = "#meta/audio_device_registry.cm";
 const FAKE_COBALT_URL: &str = "#meta/fake_cobalt.cm";
+const MOCK_PEER_NAME: &str = "mock-peer";
 
-const TEST_PEER_ID: PeerId = PeerId(1);
 const MAX_TX_SDU_SIZE: u16 = 672;
 const AUDIO_SOURCE_UUID: Uuid =
     Uuid::new16(bredr::ServiceClassProfileIdentifier::AudioSource.into_primitive());
@@ -31,327 +30,257 @@ const AUDIO_SOURCE_UUID: Uuid =
 /// SBC codec info: 44.1 kHz, Joint Stereo, 16 blocks, 8 subbands, Loudness, bitpool 2..=51.
 const SBC_CODEC_INFO: [u8; 4] = [0x21, 0x15, 2, 51];
 
-#[derive(Debug)]
-enum OffloadEvent {
-    Started(bredr::AudioOffloadConfiguration),
-    Stopped,
-}
-
-fn spawn_fake_offload_controller(
-    controller: ServerEnd<bredr::AudioOffloadControllerMarker>,
-    event_tx: mpsc::UnboundedSender<OffloadEvent>,
-) -> fasync::Task<()> {
-    fasync::Task::spawn(async move {
-        let mut ctrl_stream = controller.into_stream();
-        while let Some(Ok(ctrl_req)) = ctrl_stream.next().await {
-            match ctrl_req {
-                bredr::AudioOffloadControllerRequest::Stop { responder } => {
-                    let _ = event_tx.unbounded_send(OffloadEvent::Stopped);
-                    let _ = responder.send();
-                    break;
-                }
-                bredr::AudioOffloadControllerRequest::_UnknownMethod { .. } => {}
-            }
-        }
+fn avdtp_connect_params() -> bredr::ConnectParameters {
+    bredr::ConnectParameters::L2cap(bredr::L2capParameters {
+        psm: Some(bredr::PSM_AVDTP),
+        ..Default::default()
     })
 }
 
-/// A BR/EDR L2CAP channel paired with a background task serving `AudioOffloadExt` (SBC).
-struct FakeOffloadChannel {
-    channel: Option<bredr::Channel>,
-    _task: fasync::Task<()>,
+struct OffloadTestRealm {
+    realm: RealmInstance,
+    a2dp_profile: BtProfileComponent,
+    mock_peer: PiconetMember,
 }
 
-impl FakeOffloadChannel {
-    fn spawn(socket: zx::Socket, event_tx: mpsc::UnboundedSender<OffloadEvent>) -> Self {
-        let (offload_client, mut stream) = create_request_stream::<bredr::AudioOffloadExtMarker>();
-        let task = fasync::Task::spawn(async move {
-            let mut controller_tasks = Vec::new();
-            while let Some(Ok(req)) = stream.next().await {
-                match req {
-                    bredr::AudioOffloadExtRequest::GetSupportedFeatures { responder } => {
-                        let _ =
-                            responder.send(&bredr::AudioOffloadExtGetSupportedFeaturesResponse {
-                                audio_offload_features: Some(vec![
-                                    bredr::AudioOffloadFeatures::Sbc(
-                                        bredr::AudioSbcSupport::default(),
-                                    ),
-                                ]),
-                                ..Default::default()
-                            });
-                    }
-                    bredr::AudioOffloadExtRequest::StartAudioOffload {
-                        configuration,
-                        controller,
-                        ..
-                    } => {
-                        controller_tasks
-                            .push(spawn_fake_offload_controller(controller, event_tx.clone()));
-                        let _ = event_tx.unbounded_send(OffloadEvent::Started(configuration));
-                    }
-                    bredr::AudioOffloadExtRequest::_UnknownMethod { .. } => {}
-                }
-            }
-            let _ = futures::future::join_all(controller_tasks).await;
-        });
-        let channel = bredr::Channel {
-            socket: Some(socket),
-            channel_mode: Some(fidl_bt::ChannelMode::Basic),
-            max_tx_sdu_size: Some(MAX_TX_SDU_SIZE),
-            ext_audio_offload: Some(offload_client),
-            ..Default::default()
-        };
-        Self { channel: Some(channel), _task: task }
-    }
+impl OffloadTestRealm {
+    async fn build() -> Self {
+        let mut harness = PiconetHarness::new().await;
 
-    fn take_channel(&mut self) -> bredr::Channel {
-        self.channel.take().expect("FakeOffloadChannel channel already taken")
-    }
-}
+        let mock_peer_spec = harness
+            .add_mock_piconet_member(MOCK_PEER_NAME.to_string(), None)
+            .await
+            .expect("add mock peer");
 
-/// Serves a mock `fuchsia.bluetooth.bredr.Profile` to `bt-a2dp` and relays the advertised
-/// `ConnectionReceiver2Proxy` back to the test so it can inject incoming L2CAP channels.
-async fn run_mock_profile(
-    handles: LocalComponentHandles,
-    receiver_tx: mpsc::UnboundedSender<bredr::ConnectionReceiver2Proxy>,
-) -> Result<(), anyhow::Error> {
-    let scope = fasync::Scope::new();
-    let scope_handle = scope.to_handle();
-    let mut fs = ServiceFs::new();
-    let _ = fs.dir("svc").add_fidl_service(move |mut stream: bredr::ProfileRequestStream| {
-        let receiver_tx = receiver_tx.clone();
-        let _ = scope_handle.spawn(async move {
-            // Keep Advertisement responders and SearchResults proxies alive so bt-a2dp's
-            // ProfileClient does not observe premature termination.
-            let mut _kept_search_results = Vec::new();
-            let mut _kept_adv_responders = Vec::new();
-            while let Some(Ok(req)) = stream.next().await {
-                match req {
-                    bredr::ProfileRequest::Advertise { payload, responder } => {
-                        let conn_rx = payload
-                            .connection_receiver
-                            .expect("Advertise payload missing connection_receiver");
-                        if let Err(e) = receiver_tx.unbounded_send(conn_rx.into_proxy()) {
-                            log::error!("Failed to relay ConnectionReceiver2Proxy: {e:?}");
-                        }
-                        _kept_adv_responders.push(responder);
-                    }
-                    bredr::ProfileRequest::Search { payload, .. } => {
-                        let results = payload.results.expect("Search payload missing results");
-                        _kept_search_results.push(results);
-                    }
-                    // ProfileRequest::Connect (and other requests) are ignored; the test initiates
-                    // connections via ConnectionReceiver2::Connected.
-                    _ => {}
-                }
-            }
-        });
-    });
-    let _ = fs.serve_connection(handles.outgoing_dir)?;
-    fs.collect::<()>().await;
-    drop(scope);
-    Ok(())
-}
+        let a2dp_profile = harness
+            .add_profile_with_audio_offload(
+                A2DP_MONIKER.to_string(),
+                A2DP_URL.to_string(),
+                None,
+                vec![],
+                vec![],
+                vec![bredr::AudioOffloadFeatures::Sbc(bredr::AudioSbcSupport::default())],
+            )
+            .await
+            .expect("add bt-a2dp profile");
 
-async fn build_offload_realm() -> (RealmInstance, bredr::ConnectionReceiver2Proxy) {
-    let builder = RealmBuilder::new().await.expect("RealmBuilder::new");
-
-    let a2dp = builder.add_child("bt-a2dp", A2DP_URL, ChildOptions::new().eager()).await.unwrap();
-    let adr =
-        builder.add_child("audio_device_registry", ADR_URL, ChildOptions::new()).await.unwrap();
-    let fake_cobalt =
-        builder.add_child("fake-cobalt", FAKE_COBALT_URL, ChildOptions::new()).await.unwrap();
-
-    let (receiver_tx, mut receiver_rx) = mpsc::unbounded();
-    let mock_profile = builder
-        .add_local_child(
-            "mock-profile",
-            move |handles| run_mock_profile(handles, receiver_tx.clone()).boxed(),
-            ChildOptions::new(),
-        )
-        .await
-        .unwrap();
-
-    // Configure bt-a2dp as an offload-only A2DP source with initiation disabled so the test drives
-    // AVDTP deterministically.
-    let configs = [
-        ("fuchsia.bluetooth.SourceType", cm_rust::ConfigSingleValue::String("offload".into())),
-        ("fuchsia.bluetooth.EnableSink", cm_rust::ConfigSingleValue::Bool(false)),
-        ("fuchsia.bluetooth.EnableAvrcpTarget", cm_rust::ConfigSingleValue::Bool(false)),
-        ("fuchsia.bluetooth.EnableAac", cm_rust::ConfigSingleValue::Bool(false)),
-        ("fuchsia.bluetooth.InitiatorDelay", cm_rust::ConfigSingleValue::Uint32(0)),
-    ];
-    for (name, value) in configs {
-        builder
-            .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
-                name: name.parse().unwrap(),
-                value: cm_rust::ConfigValue::Single(value),
-            }))
+        let adr = harness
+            .builder
+            .add_child("audio_device_registry", ADR_URL, ChildOptions::new())
             .await
             .unwrap();
-        builder
+        let fake_cobalt = harness
+            .builder
+            .add_child("fake-cobalt", FAKE_COBALT_URL, ChildOptions::new())
+            .await
+            .unwrap();
+
+        // Configure bt-a2dp as an offload-only A2DP source with initiation disabled so the test drives
+        // AVDTP deterministically.
+        let configs = [
+            ("fuchsia.bluetooth.SourceType", cm_rust::ConfigSingleValue::String("offload".into())),
+            ("fuchsia.bluetooth.EnableSink", cm_rust::ConfigSingleValue::Bool(false)),
+            ("fuchsia.bluetooth.EnableAvrcpTarget", cm_rust::ConfigSingleValue::Bool(false)),
+            ("fuchsia.bluetooth.EnableAac", cm_rust::ConfigSingleValue::Bool(false)),
+            ("fuchsia.bluetooth.InitiatorDelay", cm_rust::ConfigSingleValue::Uint32(0)),
+        ];
+        for (name, value) in configs {
+            harness
+                .builder
+                .add_capability(cm_rust::CapabilityDecl::Config(cm_rust::ConfigurationDecl {
+                    name: name.parse().unwrap(),
+                    value: cm_rust::ConfigValue::Single(value),
+                }))
+                .await
+                .unwrap();
+            harness
+                .builder
+                .add_route(
+                    Route::new()
+                        .capability(Capability::configuration(name))
+                        .from(Ref::self_())
+                        .to(Ref::child(A2DP_MONIKER)),
+                )
+                .await
+                .unwrap();
+        }
+        harness
+            .builder
             .add_route(
                 Route::new()
-                    .capability(Capability::configuration(name))
-                    .from(Ref::self_())
-                    .to(&a2dp),
+                    .capability(Capability::configuration("fuchsia.bluetooth.Domain"))
+                    .capability(Capability::configuration("fuchsia.bluetooth.ChannelMode"))
+                    .capability(Capability::configuration("fuchsia.bluetooth.SourceFlushTimeout"))
+                    .from(Ref::void())
+                    .to(Ref::child(A2DP_MONIKER)),
             )
             .await
             .unwrap();
+
+        // Route logging to ADR and fake-cobalt (bt-a2dp and MPS already receive LogSink via harness).
+        harness
+            .builder
+            .add_route(
+                Route::new()
+                    .capability(Capability::protocol_by_name("fuchsia.logger.LogSink"))
+                    .from(Ref::parent())
+                    .to(&adr)
+                    .to(&fake_cobalt),
+            )
+            .await
+            .unwrap();
+
+        // Route required protocols to bt-a2dp.
+        harness
+            .builder
+            .add_route(
+                Route::new()
+                    .capability(Capability::protocol::<MetricEventLoggerFactoryMarker>())
+                    .from(&fake_cobalt)
+                    .to(Ref::child(A2DP_MONIKER)),
+            )
+            .await
+            .unwrap();
+        harness
+            .builder
+            .add_route(
+                Route::new()
+                    .capability(Capability::protocol::<audio_device::ProviderMarker>())
+                    .from(&adr)
+                    .to(Ref::child(A2DP_MONIKER)),
+            )
+            .await
+            .unwrap();
+
+        // Explicitly route unused optional protocols from void to silence routing warnings.
+        harness
+            .builder
+            .add_route(
+                Route::new()
+                    .capability(
+                        Capability::protocol_by_name("fuchsia.bluetooth.avrcp.PeerManager")
+                            .optional(),
+                    )
+                    .capability(
+                        Capability::protocol_by_name("fuchsia.media.AudioDeviceEnumerator")
+                            .optional(),
+                    )
+                    .capability(
+                        Capability::protocol_by_name("fuchsia.media.SessionAudioConsumerFactory")
+                            .optional(),
+                    )
+                    .capability(
+                        Capability::protocol_by_name("fuchsia.media.sessions2.Publisher")
+                            .optional(),
+                    )
+                    .capability(
+                        Capability::protocol_by_name("fuchsia.mediacodec.CodecFactory").optional(),
+                    )
+                    .capability(
+                        Capability::protocol_by_name("fuchsia.power.battery.BatteryManager")
+                            .optional(),
+                    )
+                    .capability(Capability::protocol_by_name("fuchsia.settings.Audio").optional())
+                    .capability(Capability::protocol_by_name("fuchsia.sysmem.Allocator").optional())
+                    .capability(
+                        Capability::protocol_by_name("fuchsia.sysmem2.Allocator").optional(),
+                    )
+                    .capability(
+                        Capability::protocol_by_name("fuchsia.tracing.provider.Registry")
+                            .optional(),
+                    )
+                    .from(Ref::void())
+                    .to(Ref::child(A2DP_MONIKER)),
+            )
+            .await
+            .unwrap();
+
+        // Local mock child exposing empty devfs directories so ADR's DeviceDetector
+        // completes initial device discovery immediately without errors.
+        let empty_devfs = harness
+            .builder
+            .add_local_child(
+                "empty-devfs",
+                |handles: LocalComponentHandles| {
+                    async move {
+                        let mut fs = ServiceFs::new();
+                        let _ = fs.dir("dev-audio-composite");
+                        let _ = fs.dir("dev-codec");
+                        let _ = fs.serve_connection(handles.outgoing_dir)?;
+                        fs.collect::<()>().await;
+                        Ok(())
+                    }
+                    .boxed()
+                },
+                ChildOptions::new(),
+            )
+            .await
+            .unwrap();
+
+        harness
+            .builder
+            .add_route(
+                Route::new()
+                    .capability(
+                        Capability::directory("dev-audio-composite")
+                            .path("/dev-audio-composite")
+                            .rights(fio::R_STAR_DIR),
+                    )
+                    .capability(
+                        Capability::directory("dev-codec")
+                            .path("/dev-codec")
+                            .rights(fio::R_STAR_DIR),
+                    )
+                    .from(&empty_devfs)
+                    .to(&adr),
+            )
+            .await
+            .unwrap();
+
+        harness
+            .builder
+            .add_route(
+                Route::new()
+                    .capability(Capability::configuration("fuchsia.audio.device.IgnoreDevices"))
+                    .from(Ref::void())
+                    .to(&adr),
+            )
+            .await
+            .unwrap();
+
+        // Expose ADR Registry and ControlCreator to the test.
+        harness
+            .builder
+            .add_route(
+                Route::new()
+                    .capability(Capability::protocol::<audio_device::RegistryMarker>())
+                    .capability(Capability::protocol::<audio_device::ControlCreatorMarker>())
+                    .from(&adr)
+                    .to(Ref::parent()),
+            )
+            .await
+            .unwrap();
+
+        let realm = harness.build().await.expect("PiconetHarness::build");
+        let mock_peer =
+            PiconetMember::new_from_spec(mock_peer_spec, &realm).expect("build mock peer");
+
+        // Wait for bt-a2dp to advertise its AudioSource service before connecting.
+        let mut search_results = mock_peer
+            .register_service_search(bredr::ServiceClassProfileIdentifier::AudioSource, vec![])
+            .expect("register AudioSource search");
+        match search_results.select_next_some().await.expect("discover AudioSource") {
+            bredr::SearchResultsRequest::ServiceFound { peer_id, responder, .. } => {
+                assert_eq!(peer_id, a2dp_profile.peer_id().into());
+                responder.send().expect("ack ServiceFound");
+            }
+            bredr::SearchResultsRequest::_UnknownMethod { .. } => {
+                panic!("unexpected SearchResults unknown method");
+            }
+        }
+
+        Self { realm, a2dp_profile, mock_peer }
     }
-    builder
-        .add_route(
-            Route::new()
-                .capability(Capability::configuration("fuchsia.bluetooth.Domain"))
-                .capability(Capability::configuration("fuchsia.bluetooth.ChannelMode"))
-                .capability(Capability::configuration("fuchsia.bluetooth.SourceFlushTimeout"))
-                .from(Ref::void())
-                .to(&a2dp),
-        )
-        .await
-        .unwrap();
-
-    // Route logging to all children.
-    builder
-        .add_route(
-            Route::new()
-                .capability(Capability::protocol_by_name("fuchsia.logger.LogSink"))
-                .from(Ref::parent())
-                .to(&a2dp)
-                .to(&adr)
-                .to(&fake_cobalt)
-                .to(&mock_profile),
-        )
-        .await
-        .unwrap();
-
-    // Route required protocols to bt-a2dp.
-    builder
-        .add_route(
-            Route::new()
-                .capability(Capability::protocol::<bredr::ProfileMarker>())
-                .from(&mock_profile)
-                .to(&a2dp),
-        )
-        .await
-        .unwrap();
-    builder
-        .add_route(
-            Route::new()
-                .capability(Capability::protocol::<MetricEventLoggerFactoryMarker>())
-                .from(&fake_cobalt)
-                .to(&a2dp),
-        )
-        .await
-        .unwrap();
-    builder
-        .add_route(
-            Route::new()
-                .capability(Capability::protocol::<audio_device::ProviderMarker>())
-                .from(&adr)
-                .to(&a2dp),
-        )
-        .await
-        .unwrap();
-
-    // Explicitly route unused optional protocols from void to silence routing warnings.
-    builder
-        .add_route(
-            Route::new()
-                .capability(
-                    Capability::protocol_by_name("fuchsia.bluetooth.avrcp.PeerManager").optional(),
-                )
-                .capability(
-                    Capability::protocol_by_name("fuchsia.media.AudioDeviceEnumerator").optional(),
-                )
-                .capability(
-                    Capability::protocol_by_name("fuchsia.media.SessionAudioConsumerFactory")
-                        .optional(),
-                )
-                .capability(
-                    Capability::protocol_by_name("fuchsia.media.sessions2.Publisher").optional(),
-                )
-                .capability(
-                    Capability::protocol_by_name("fuchsia.mediacodec.CodecFactory").optional(),
-                )
-                .capability(
-                    Capability::protocol_by_name("fuchsia.power.battery.BatteryManager").optional(),
-                )
-                .capability(Capability::protocol_by_name("fuchsia.settings.Audio").optional())
-                .capability(Capability::protocol_by_name("fuchsia.sysmem.Allocator").optional())
-                .capability(Capability::protocol_by_name("fuchsia.sysmem2.Allocator").optional())
-                .capability(
-                    Capability::protocol_by_name("fuchsia.tracing.provider.Registry").optional(),
-                )
-                .from(Ref::void())
-                .to(&a2dp),
-        )
-        .await
-        .unwrap();
-
-    // Local mock child exposing empty devfs directories so ADR's DeviceDetector
-    // completes initial device discovery immediately without errors.
-    let empty_devfs = builder
-        .add_local_child(
-            "empty-devfs",
-            |handles: LocalComponentHandles| {
-                async move {
-                    let mut fs = ServiceFs::new();
-                    let _ = fs.dir("dev-audio-composite");
-                    let _ = fs.dir("dev-codec");
-                    let _ = fs.serve_connection(handles.outgoing_dir)?;
-                    fs.collect::<()>().await;
-                    Ok(())
-                }
-                .boxed()
-            },
-            ChildOptions::new(),
-        )
-        .await
-        .unwrap();
-
-    builder
-        .add_route(
-            Route::new()
-                .capability(
-                    Capability::directory("dev-audio-composite")
-                        .path("/dev-audio-composite")
-                        .rights(fio::R_STAR_DIR),
-                )
-                .capability(
-                    Capability::directory("dev-codec").path("/dev-codec").rights(fio::R_STAR_DIR),
-                )
-                .from(&empty_devfs)
-                .to(&adr),
-        )
-        .await
-        .unwrap();
-
-    builder
-        .add_route(
-            Route::new()
-                .capability(Capability::configuration("fuchsia.audio.device.IgnoreDevices"))
-                .from(Ref::void())
-                .to(&adr),
-        )
-        .await
-        .unwrap();
-
-    // Expose ADR Registry and ControlCreator to the test.
-    builder
-        .add_route(
-            Route::new()
-                .capability(Capability::protocol::<audio_device::RegistryMarker>())
-                .capability(Capability::protocol::<audio_device::ControlCreatorMarker>())
-                .from(&adr)
-                .to(Ref::parent()),
-        )
-        .await
-        .unwrap();
-
-    let realm = builder.build().await.expect("RealmBuilder::build");
-    let conn_receiver = receiver_rx.next().await.expect("bt-a2dp advertised Profile");
-    (realm, conn_receiver)
 }
 
 async fn send_avdtp_cmd_and_receive_response(socket: &mut fasync::Socket, cmd: &[u8]) -> Vec<u8> {
@@ -376,7 +305,7 @@ async fn wait_for_device_removed(registry: &audio_device::RegistryProxy, token_i
 
 #[fuchsia::test]
 async fn offload_source_end_to_end_with_real_adr() {
-    let (realm, conn_receiver) = build_offload_realm().await;
+    let OffloadTestRealm { realm, mut a2dp_profile, mock_peer } = OffloadTestRealm::build().await;
 
     let registry = realm
         .root
@@ -387,23 +316,20 @@ async fn offload_source_end_to_end_with_real_adr() {
         .connect_to_protocol_at_exposed_dir::<audio_device::ControlCreatorProxy>()
         .expect("connect ControlCreator");
 
-    let (offload_tx, mut offload_rx) = mpsc::unbounded();
-
-    // 1. Connect an AVDTP signaling channel carrying AudioOffloadExt (SBC).
-    let (signaling_local, signaling_remote) = zx::Socket::create_datagram();
-    let mut signaling_offload = FakeOffloadChannel::spawn(signaling_remote, offload_tx.clone());
-    conn_receiver
-        .connected(bredr::ConnectionReceiver2ConnectedRequest {
-            peer_id: Some(TEST_PEER_ID.into()),
-            channel: Some(signaling_offload.take_channel()),
-            ..Default::default()
-        })
+    // Connect an AVDTP signaling channel via mock-piconet-server (carrying AudioOffloadExt).
+    let signaling_channel = mock_peer
+        .make_connection(a2dp_profile.peer_id(), avdtp_connect_params())
         .await
-        .expect("Connected signaling FIDL");
+        .expect("connect AVDTP signaling");
+    a2dp_profile
+        .expect_observer_connection_request(mock_peer.peer_id())
+        .await
+        .expect("observe signaling connection");
 
-    let mut signaling_socket = fasync::Socket::from_socket(signaling_local);
+    let mut signaling_socket =
+        fasync::Socket::from_socket(signaling_channel.socket.expect("signaling socket"));
 
-    // 2. Drive AVDTP signaling to discover, configure, open, and start bt-a2dp's SBC source.
+    // Drive AVDTP signaling to discover, configure, open, and start bt-a2dp's SBC source.
     // AVDTP Discover (tx_label=0, signal=0x01).
     let discover_resp =
         send_avdtp_cmd_and_receive_response(&mut signaling_socket, &[0x00, 0x01]).await;
@@ -439,17 +365,15 @@ async fn offload_source_end_to_end_with_real_adr() {
         send_avdtp_cmd_and_receive_response(&mut signaling_socket, &[0x20, 0x06, remote_seid << 2])
             .await;
 
-    // Connect the AVDTP media transport channel carrying AudioOffloadExt.
-    let (_media_local, media_remote) = zx::Socket::create_datagram();
-    let mut media_offload = FakeOffloadChannel::spawn(media_remote, offload_tx);
-    conn_receiver
-        .connected(bredr::ConnectionReceiver2ConnectedRequest {
-            peer_id: Some(TEST_PEER_ID.into()),
-            channel: Some(media_offload.take_channel()),
-            ..Default::default()
-        })
+    // Connect the AVDTP media transport channel via mock-piconet-server.
+    let _media_channel = mock_peer
+        .make_connection(a2dp_profile.peer_id(), avdtp_connect_params())
         .await
-        .expect("Connected media FIDL");
+        .expect("connect AVDTP media transport");
+    a2dp_profile
+        .expect_observer_connection_request(mock_peer.peer_id())
+        .await
+        .expect("observe media connection");
 
     // Accept AVDTP Start (signal=0x07) initiated by bt-a2dp once the transport channel opens.
     let mut start_cmd = vec![0u8; usize::from(MAX_TX_SDU_SIZE)];
@@ -460,24 +384,23 @@ async fn offload_source_end_to_end_with_real_adr() {
         .await
         .expect("write AVDTP Start Accept");
 
-    // 4. Verify bt-a2dp sent StartAudioOffload with the expected SBC configuration.
-    match offload_rx.next().await {
-        Some(OffloadEvent::Started(config)) => {
-            assert_eq!(
-                config.codec,
-                Some(bredr::AudioOffloadFeatures::Sbc(bredr::AudioSbcSupport::default()))
-            );
-            assert_eq!(config.encoded_bit_rate, Some(328_000));
-            assert_eq!(config.sampling_frequency, Some(bredr::AudioSamplingFrequency::Hz44100));
-            assert_eq!(config.bits_per_sample, Some(bredr::AudioBitsPerSample::Bps16));
-            assert_eq!(config.channel_mode, Some(bredr::AudioChannelMode::Stereo));
-            assert_matches!(config.encoder_settings, Some(bredr::AudioEncoderSettings::Sbc(_)));
-        }
-        other => panic!("expected OffloadEvent::Started, got {other:?}"),
-    }
+    // Verify bt-a2dp sent StartAudioOffload with the expected SBC configuration.
+    let config = a2dp_profile
+        .expect_audio_offload_started(mock_peer.peer_id())
+        .await
+        .expect("expected AudioOffloadEvent::Started");
+    assert_eq!(
+        config.codec,
+        Some(bredr::AudioOffloadFeatures::Sbc(bredr::AudioSbcSupport::default()))
+    );
+    assert_eq!(config.encoded_bit_rate, Some(328_000));
+    assert_eq!(config.sampling_frequency, Some(bredr::AudioSamplingFrequency::Hz44100));
+    assert_eq!(config.bits_per_sample, Some(bredr::AudioBitsPerSample::Bps16));
+    assert_eq!(config.channel_mode, Some(bredr::AudioChannelMode::Stereo));
+    assert_matches!(config.encoder_settings, Some(bredr::AudioEncoderSettings::Sbc(_)));
 
-    // 5. Verify bt-a2dp registered the SoftCodec in real AudioDeviceRegistry.
-    let expected_unique_id = peer_audio_stream_id(TEST_PEER_ID, AUDIO_SOURCE_UUID);
+    // Verify bt-a2dp registered the SoftCodec in real AudioDeviceRegistry.
+    let expected_unique_id = peer_audio_stream_id(mock_peer.peer_id(), AUDIO_SOURCE_UUID);
     let added_info = loop {
         let resp = registry
             .watch_devices_added()
@@ -499,7 +422,7 @@ async fn offload_source_end_to_end_with_real_adr() {
     assert_eq!(added_info.is_input, Some(false));
     assert_eq!(added_info.unique_instance_id, Some(expected_unique_id));
 
-    // 6. Exercise Control lifecycle through real AudioDeviceRegistry.
+    // Exercise Control lifecycle through real AudioDeviceRegistry.
     let (control, control_server) = fidl::endpoints::create_proxy::<audio_device::ControlMarker>();
     let _ = control_creator
         .create(audio_device::ControlCreatorCreateRequest {
@@ -548,7 +471,10 @@ async fn offload_source_end_to_end_with_real_adr() {
         send_avdtp_cmd_and_receive_response(&mut signaling_socket, &[0x30, 0x08, remote_seid << 2])
             .await;
 
-    assert_matches!(offload_rx.next().await, Some(OffloadEvent::Stopped));
+    a2dp_profile
+        .expect_audio_offload_stopped(mock_peer.peer_id())
+        .await
+        .expect("expected AudioOffloadEvent::Stopped");
 
     wait_for_device_removed(&registry, token_id).await;
 

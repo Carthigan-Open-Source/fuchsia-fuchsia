@@ -12,23 +12,20 @@ rustc_test("tests_bin") {
 
   deps = [
     "//sdk/fidl/fuchsia.audio.device:fuchsia.audio.device_rust",
-    "//sdk/fidl/fuchsia.bluetooth:fuchsia.bluetooth_rust",
     "//sdk/fidl/fuchsia.bluetooth.bredr:fuchsia.bluetooth.bredr_rust",
     "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_rust",
     "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
     "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
-    "//sdk/rust/zx",
     "//src/connectivity/bluetooth/lib/fuchsia-bluetooth",
+    "//src/connectivity/bluetooth/testing/mock-piconet-server:lib",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
     "//src/lib/fuchsia-component-test",
     "//src/sys/lib/cm_rust",
-    "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:assert_matches",
     "//third_party/rust_crates:futures",
-    "//third_party/rust_crates:log",
   ]
 
   sources = [ "src/main.rs" ]
@@ -47,6 +44,7 @@ fuchsia_test_package("bt-a2dp-offload-integration-tests") {
   deps = [
     "//src/cobalt/bin/testing/fake_cobalt:component_v2",
     "//src/connectivity/bluetooth/profiles/bt-a2dp:component",
+    "//src/connectivity/bluetooth/testing/mock-piconet-server:component",
     "//src/media/audio/services/device_registry:device_registry_comp",
   ]
 }
