@@ -4453,7 +4453,7 @@ icu_assembly_input_bundle(
     ],
     cache_packages = [
         "//bundles/assembly/bazel_inputs/src/ui/bin/scene_manager",
-        "//bundles/assembly/bazel_inputs/src/ui/bin/text:text_manager",
+        "//src/ui/bin/text:text_manager",
         "//bundles/assembly/bazel_inputs/src/ui/scenic:scenic_pkg",
         "//src/ui/bin/virtual_keyboard_manager",
     ],
@@ -4473,7 +4473,7 @@ icu_assembly_input_bundle(
         "//bundles/assembly/bazel_inputs/src/ui/a11y/bin/a11y_manager:a11y-manager",
     ],
     cache_packages = [
-        "//bundles/assembly/bazel_inputs/src/ui/bin/text:text_manager",
+        "//src/ui/bin/text:text_manager",
         "//bundles/assembly/bazel_inputs/src/ui/scenic:scenic_pkg_dso",
         "//bundles/assembly/bazel_inputs/src/ui/bin/scene_manager:scene_manager_dso",
         "//src/ui/bin/virtual_keyboard_manager",
@@ -4493,7 +4493,7 @@ icu_assembly_input_bundle(
     ],
     base_packages = [
         "//bundles/assembly/bazel_inputs/src/ui/bin/scene_manager",
-        "//bundles/assembly/bazel_inputs/src/ui/bin/text:text_manager",
+        "//src/ui/bin/text:text_manager",
         "//bundles/assembly/bazel_inputs/src/ui/scenic:scenic_pkg",
         "//src/ui/bin/virtual_keyboard_manager",
     ],
@@ -4511,7 +4511,7 @@ icu_assembly_input_bundle(
         "//bundles/assembly/bazel_inputs/src/ui/a11y/bin/a11y_manager:a11y-manager",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/ui/bin/text:text_manager",
+        "//src/ui/bin/text:text_manager",
         "//bundles/assembly/bazel_inputs/src/ui/scenic:scenic_pkg_dso",
         "//bundles/assembly/bazel_inputs/src/ui/bin/scene_manager:scene_manager_dso",
         "//src/ui/bin/virtual_keyboard_manager",

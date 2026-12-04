@@ -20,7 +20,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# TODO(https://fxbug.dev/570694755): Verify whether bin should use target_compatible_with (was not gated by if (is_fuchsia) in GN).
 rustc_binary(
     name = "bin",
     srcs = [
@@ -37,7 +36,7 @@ rustc_binary(
         "src/main.rs",
         "src/text_manager.rs",
     ],
-    binary_name = "text_manager",
+    crate_name = "text_manager",
     edition = "2024",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
@@ -82,6 +81,13 @@ fx_component(
         "//src/ui/tests:__subpackages__",
     ],
     deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "text_manager",
+    components = [":text_manager_comp"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(

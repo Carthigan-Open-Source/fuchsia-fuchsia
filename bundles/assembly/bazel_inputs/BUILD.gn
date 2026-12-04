@@ -1389,7 +1389,6 @@ icu_aib_bazel_inputs("ui_eng") {
   ]
   deps = [
     "//bundles/assembly/bazel_inputs/src/ui/bin/scene_manager",
-    "//bundles/assembly/bazel_inputs/src/ui/bin/text:text_manager",
     "//bundles/assembly/bazel_inputs/src/ui/scenic:scenic_pkg",
   ]
 }
@@ -1400,7 +1399,6 @@ icu_aib_bazel_inputs("ui_eng_dso") {
   ]
   deps = [
     "//bundles/assembly/bazel_inputs/src/ui/bin/scene_manager:scene_manager_dso",
-    "//bundles/assembly/bazel_inputs/src/ui/bin/text:text_manager",
     "//bundles/assembly/bazel_inputs/src/ui/scenic:scenic_pkg_dso",
   ]
 }
@@ -1411,7 +1409,6 @@ icu_aib_bazel_inputs("ui_user_and_userdebug") {
   ]
   deps = [
     "//bundles/assembly/bazel_inputs/src/ui/bin/scene_manager",
-    "//bundles/assembly/bazel_inputs/src/ui/bin/text:text_manager",
     "//bundles/assembly/bazel_inputs/src/ui/scenic:scenic_pkg",
   ]
 }
@@ -1422,7 +1419,6 @@ icu_aib_bazel_inputs("ui_userdebug_dso") {
   ]
   deps = [
     "//bundles/assembly/bazel_inputs/src/ui/bin/scene_manager:scene_manager_dso",
-    "//bundles/assembly/bazel_inputs/src/ui/bin/text:text_manager",
     "//bundles/assembly/bazel_inputs/src/ui/scenic:scenic_pkg_dso",
   ]
 }
