@@ -26,14 +26,10 @@ impl<T: Send + Sync + 'static> RcuWeak<T> {
 
     /// Try to upgrade the wrapped [`Weak`] pointer to an [`Arc`].
     ///
-    /// Returns [`None`] if the weak pointer has expired and the referenced object was destroyed or
-    /// if the [`RcuWeak`] is in a transient state during drop.
+    /// Returns [`None`] if the weak pointer is empty, has expired and the referenced object was
+    /// destroyed, or if the [`RcuWeak`] is in a transient state during drop.
     pub fn upgrade(&self) -> Option<Arc<T>> {
-        let scope = RcuReadScope::new();
-        let ptr = self.ptr.read(&scope);
-        // SAFETY: We can pass `ptr` to `rcu_ptr_upgrade` because it was obtained from
-        // `Weak::into_raw`.
-        unsafe { crate::subtle::rcu_ptr_upgrade(ptr) }
+        self.with_weak(&RcuReadScope::new(), Weak::upgrade)
     }
 
     /// Create a new [`Weak`] pointer to the object referenced by the wrapped Weak pointer.
@@ -43,9 +39,7 @@ impl<T: Send + Sync + 'static> RcuWeak<T> {
 
     /// Check if the wrapped weak pointer points to the same allocation as `other`.
     pub fn ptr_eq(&self, other: &Weak<T>) -> bool {
-        let scope = RcuReadScope::new();
-        let ptr = self.ptr.read(&scope).as_ptr();
-        ptr as *const T == other.as_ptr()
+        self.with_weak(&RcuReadScope::new(), |w| w.ptr_eq(other))
     }
 
     /// Write a new [`Weak`] pointer to the RCU wrapper.
@@ -65,10 +59,17 @@ impl<T: Send + Sync + 'static> RcuWeak<T> {
 
     /// Extract the raw pointer from a `Weak` pointer.
     ///
-    /// The caller is responsible for ensuring that the pointer returned by this function is
+    /// Returns null for an empty `Weak` (created via [`Weak::new`]) so that [`Self::replace`] and
+    /// [`Drop::drop`] skip scheduling an `rcu_drop` callback.
+    ///
+    /// The caller is responsible for ensuring that a non-null pointer returned by this function is
     /// eventually converted back into a `Weak` pointer to balance its weak reference count.
     fn into_ptr(weak: Weak<T>) -> *mut T {
-        Weak::into_raw(weak) as *mut T
+        if Weak::ptr_eq(&weak, &Weak::new()) {
+            std::ptr::null_mut()
+        } else {
+            Weak::into_raw(weak) as *mut T
+        }
     }
 
     /// Replace the Weak pointer in the RCU wrapper with a new pointer.
@@ -222,5 +223,47 @@ mod tests {
 
         drop(object);
         assert_eq!(rcu_weak.strong_count(&scope), 0);
+    }
+
+    #[test]
+    fn test_rcu_weak_empty_stores_null() {
+        let empty_weak = Weak::<DropCounter>::new();
+
+        let rcu_weak = RcuWeak::<DropCounter>::default();
+        assert!(rcu_weak.ptr.is_null());
+        assert!(rcu_weak.ptr_eq(&empty_weak));
+        assert!(rcu_weak.upgrade().is_none());
+        assert!(rcu_weak.to_weak().ptr_eq(&empty_weak));
+        assert_eq!(rcu_weak.strong_count(&RcuReadScope::new()), 0);
+
+        let object = DropCounter::new();
+        let valid_weak = Arc::downgrade(&object);
+        assert!(!rcu_weak.ptr_eq(&valid_weak));
+
+        rcu_weak.update(valid_weak.clone());
+        assert!(!rcu_weak.ptr.is_null());
+        assert!(rcu_weak.ptr_eq(&valid_weak));
+        assert!(!rcu_weak.ptr_eq(&empty_weak));
+
+        rcu_weak.update(Weak::new());
+        assert!(rcu_weak.ptr.is_null());
+        assert!(rcu_weak.ptr_eq(&empty_weak));
+        assert!(rcu_weak.upgrade().is_none());
+
+        drop(object);
+        rcu_weak.update(valid_weak.clone());
+        assert!(!rcu_weak.ptr.is_null());
+        assert!(rcu_weak.ptr_eq(&valid_weak));
+        assert!(!rcu_weak.ptr_eq(&empty_weak));
+        assert!(rcu_weak.upgrade().is_none());
+
+        let _ = rcu_run_callbacks();
+        let empty_rcu_weak = RcuWeak::<DropCounter>::default();
+        empty_rcu_weak.update(Weak::new());
+        drop(empty_rcu_weak);
+        assert!(!rcu_run_callbacks());
+
+        drop(rcu_weak);
+        assert!(rcu_run_callbacks());
     }
 }
