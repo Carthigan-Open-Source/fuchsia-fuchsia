@@ -22,6 +22,7 @@ test("elfldltl-unittests") {
     "fidl-tests.cc",
     "field-tests.cc",
     "file-tests.cc",
+    "fuzzer-tests.cc",
     "initfini-tests.cc",
     "internal-tests.cc",
     "layout-tests.cc",

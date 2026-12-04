@@ -46,6 +46,7 @@ fx_cc_library_headers(
         "include/lib/elfldltl/testing/fuzzer/diagnostics.h",
         "include/lib/elfldltl/testing/fuzzer/ehdr.h",
         "include/lib/elfldltl/testing/fuzzer/file.h",
+        "include/lib/elfldltl/testing/fuzzer/machine.h",
         "include/lib/elfldltl/testing/fuzzer/mmapper.h",
         "include/lib/elfldltl/testing/fuzzer/symbol.h",
         "include/lib/elfldltl/testing/get-test-data.h",
