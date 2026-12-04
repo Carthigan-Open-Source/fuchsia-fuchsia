@@ -821,10 +821,7 @@ group("standard_userdebug") {
 
 group("standard_eng") {
   testonly = true
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/developer/process_explorer:process_explorer_package",
-    "//bundles/assembly/bazel_inputs/src/power/metrics-logger:metrics-logger-pkg",
-  ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/developer/process_explorer:process_explorer_package" ]
 }
 
 group("standard_userdebug_and_eng") {
@@ -1456,7 +1453,7 @@ group("topology_test_daemon") {
 }
 
 group("power_metrics_recorder") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/power/metrics-logger:metrics-logger-standalone-pkg" ]
+  deps = []
 }
 
 group("sensors_framework") {

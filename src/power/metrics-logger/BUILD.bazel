@@ -4,6 +4,7 @@
 
 load(
     "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
     "fx_component_manifest",
     "fx_test_component",
 )
@@ -76,6 +77,60 @@ rustc_binary(
         "//third_party/rust_crates/vendor:serde_json",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
+)
+
+fx_packaged_binary(
+    name = "metrics_logger_bin_packaged",
+    binary = ":bin",
+    binary_name = "metrics_logger",
+)
+
+fx_component_manifest(
+    name = "metrics-logger_manifest",
+    component_name = "metrics-logger",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/metrics-logger.cml",
+)
+
+fx_component(
+    name = "metrics-logger_component",
+    compiled_manifest = ":metrics-logger_manifest",
+    deps = [":metrics_logger_bin_packaged"],
+)
+
+fx_package(
+    name = "metrics-logger-pkg",
+    package_name = "metrics-logger",
+    components = [":metrics-logger_component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_component_manifest(
+    name = "metrics-logger-standalone_manifest",
+    component_name = "metrics-logger-standalone",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/metrics-logger-standalone.cml",
+)
+
+fx_component(
+    name = "metrics-logger-standalone_component",
+    compiled_manifest = ":metrics-logger-standalone_manifest",
+    deps = [":metrics_logger_bin_packaged"],
+)
+
+fx_package(
+    name = "metrics-logger-standalone-pkg",
+    package_name = "metrics-logger-standalone",
+    components = [":metrics-logger-standalone_component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(

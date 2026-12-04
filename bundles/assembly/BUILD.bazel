@@ -2482,7 +2482,7 @@ assembly_input_bundle(
         # Backend for ffx process command.
         "//bundles/assembly/bazel_inputs/src/developer/process_explorer:process_explorer_package",
         "//src/devices/bin/driver_playground:pkg",
-        "//bundles/assembly/bazel_inputs/src/power/metrics-logger:metrics-logger-pkg",
+        "//src/power/metrics-logger:metrics-logger-pkg",
     ],
     core_shards = [
         "//src/developer/process_explorer:meta/process_explorer.core_shard.cml",
@@ -4600,7 +4600,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "power_metrics_recorder",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/power/metrics-logger:metrics-logger-standalone-pkg",
+        "//src/power/metrics-logger:metrics-logger-standalone-pkg",
     ],
     core_shards = [
         "//src/power/metrics-logger:meta/metrics-logger-standalone.core_shard.cml",
