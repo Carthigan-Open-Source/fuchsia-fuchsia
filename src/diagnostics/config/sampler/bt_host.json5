@@ -134,7 +134,7 @@
                     ],
                     metric_name: "bt_host_bredr_peer_disconnection_event",
                     metric_type: "Occurrence",
-                    selector: "core/bluetooth-core/bt-host-collection\\:bt-host_*:root/adapter/low_energy_connection_manager:disconnect_local_api_request_count",
+                    selector: "core/bluetooth-core/bt-host-collection\\:bt-host_*:root/adapter/bredr_connection_manager:disconnect_local_api_request_count",
                 },
                 {
                     event_codes: [
@@ -142,7 +142,7 @@
                     ],
                     metric_name: "bt_host_bredr_peer_disconnection_event",
                     metric_type: "Occurrence",
-                    selector: "core/bluetooth-core/bt-host-collection\\:bt-host_*:root/adapter/low_energy_connection_manager:disconnect_interrogation_failed_count",
+                    selector: "core/bluetooth-core/bt-host-collection\\:bt-host_*:root/adapter/bredr_connection_manager:disconnect_interrogation_failed_count",
                 },
                 {
                     event_codes: [
@@ -150,7 +150,7 @@
                     ],
                     metric_name: "bt_host_bredr_peer_disconnection_event",
                     metric_type: "Occurrence",
-                    selector: "core/bluetooth-core/bt-host-collection\\:bt-host_*:root/adapter/low_energy_connection_manager:disconnect_pairing_failed_count",
+                    selector: "core/bluetooth-core/bt-host-collection\\:bt-host_*:root/adapter/bredr_connection_manager:disconnect_pairing_failed_count",
                 },
                 {
                     event_codes: [
@@ -158,7 +158,7 @@
                     ],
                     metric_name: "bt_host_bredr_peer_disconnection_event",
                     metric_type: "Occurrence",
-                    selector: "core/bluetooth-core/bt-host-collection\\:bt-host_*:root/adapter/low_energy_connection_manager:disconnect_acl_link_error_count",
+                    selector: "core/bluetooth-core/bt-host-collection\\:bt-host_*:root/adapter/bredr_connection_manager:disconnect_acl_link_error_count",
                 },
                 {
                     event_codes: [
@@ -166,7 +166,7 @@
                     ],
                     metric_name: "bt_host_bredr_peer_disconnection_event",
                     metric_type: "Occurrence",
-                    selector: "core/bluetooth-core/bt-host-collection\\:bt-host_*:root/adapter/low_energy_connection_manager:disconnect_peer_disconnection_count",
+                    selector: "core/bluetooth-core/bt-host-collection\\:bt-host_*:root/adapter/bredr_connection_manager:disconnect_peer_disconnection_count",
                 },
 
                 // Peer bonding event (ID 10)
