@@ -32,6 +32,11 @@ dml_constants_library("pci_constants") {
   visibility = [ "//*" ]
 }
 
+dml_constants_library("sdio_constants") {
+  source = "sdio.constants.dml"
+  visibility = [ "//*" ]
+}
+
 dml_constants_library("usb_constants") {
   source = "usb.constants.dml"
   visibility = [ "//*" ]

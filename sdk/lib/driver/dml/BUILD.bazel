@@ -9,6 +9,7 @@ package(default_applicable_licenses = ["//:license"])
 exports_files(
     [
         "pci.constants.dml",
+        "sdio.constants.dml",
         "usb.constants.dml",
     ],
     visibility = ["//:__subpackages__"],
@@ -17,6 +18,12 @@ exports_files(
 dml_constants_library(
     name = "pci_constants",
     src = "pci.constants.dml",
+    visibility = ["//:__subpackages__"],
+)
+
+dml_constants_library(
+    name = "sdio_constants",
+    src = "sdio.constants.dml",
     visibility = ["//:__subpackages__"],
 )
 

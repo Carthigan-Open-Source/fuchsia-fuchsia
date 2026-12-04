@@ -78,10 +78,10 @@ fuchsia_cc_driver(
     linkshared = True,
     output_name = "vim3-devicetree",
     deps = [
+        "//sdk/lib/driver/dml:sdio_constants_cpp",
         "//src/devices/lib/broadcom",
         "//src/devices/lib/broadcom/fuchsia.wlan.broadcom:fuchsia.wlan.broadcom_cpp",
         "//src/lib/ddk:ddk_metadata",
-        "@fuchsia_sdk//bind/fuchsia.broadcom.platform.sdio:fuchsia.broadcom.platform.sdio_cc",
         "@fuchsia_sdk//bind/fuchsia:fuchsia_cc",
         "@fuchsia_sdk//bind/fuchsia.sdio:fuchsia.sdio_cc",
         "@fuchsia_sdk//fidl/fuchsia.buttons:fuchsia.buttons_cpp",

@@ -14,9 +14,9 @@
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/zbi-format/zbi.h>
 
-#include <bind/fuchsia/broadcom/platform/sdio/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/sdio/cpp/bind.h>
+#include <dml/sdio_constants.h>
 #include <fbl/algorithm.h>
 #include <soc/aml-common/aml-sdmmc.h>
 #include <soc/aml-s905d2/s905d2-gpio.h>
@@ -224,10 +224,8 @@ zx::result<> AddWifiNode(fdf::WireSyncClient<fpbus::PlatformBus>& pbus) {
   for (uint32_t i = 1; i <= kSdioFunctionCount; i++) {
     auto sdio_bind_rules = {
         fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.sdio.Service"),
-        fdf::MakeAcceptBindRule(bind_fuchsia_sdio::VID,
-                                bind_fuchsia_broadcom_platform_sdio::VID_BROADCOM),
-        fdf::MakeAcceptBindRule(bind_fuchsia_sdio::PID,
-                                bind_fuchsia_broadcom_platform_sdio::PID_BCM4345),
+        fdf::MakeAcceptBindRule(bind_fuchsia_sdio::VID, dml::sdio::VID::BROADCOM),
+        fdf::MakeAcceptBindRule(bind_fuchsia_sdio::PID, dml::sdio::PID::BCM4345),
         fdf::MakeAcceptBindRule(bind_fuchsia_sdio::FUNCTION, i),
     };
 

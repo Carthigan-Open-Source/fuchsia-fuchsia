@@ -1,0 +1,16 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    constants: {
+        // Shared SDIO bind constants.
+        sdio: {
+            VID: { BROADCOM: 0x02d0 },
+            PID: {
+                BCM4345: 0x4345,
+                BCM4356: 0x4356,
+                BCM4359: 0x4359,
+            },
+        },
+    },
+}

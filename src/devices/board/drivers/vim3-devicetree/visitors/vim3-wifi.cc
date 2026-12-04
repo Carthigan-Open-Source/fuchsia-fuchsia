@@ -11,9 +11,9 @@
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
 
-#include <bind/fuchsia/broadcom/platform/sdio/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/sdio/cpp/bind.h>
+#include <dml/sdio_constants.h>
 
 #include "src/devices/lib/broadcom/commands.h"
 
@@ -58,10 +58,8 @@ zx::result<> Vim3WifiVisitor::DriverVisit(fdf_devicetree::Node& node,
     auto sdio_node = fuchsia_driver_framework::ParentSpec2{
         {.bind_rules =
              {
-                 fdf::MakeAcceptBindRule(bind_fuchsia_sdio::VID,
-                                         bind_fuchsia_broadcom_platform_sdio::VID_BROADCOM),
-                 fdf::MakeAcceptBindRule(bind_fuchsia_sdio::PID,
-                                         bind_fuchsia_broadcom_platform_sdio::PID_BCM4359),
+                 fdf::MakeAcceptBindRule(bind_fuchsia_sdio::VID, dml::sdio::VID::BROADCOM),
+                 fdf::MakeAcceptBindRule(bind_fuchsia_sdio::PID, dml::sdio::PID::BCM4359),
                  fdf::MakeAcceptBindRule(bind_fuchsia_sdio::FUNCTION, i),
                  fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.sdio.Service"),
              },

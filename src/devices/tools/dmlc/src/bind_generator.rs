@@ -1336,14 +1336,14 @@ if fuchsia.Service == "fuchsia.hardware.usb.dci.UsbDciService" {
     fn test_generate_bind_file_sdio_block_and_composite() {
         let bind: DmlBind = serde_json::from_value(serde_json::json!({
             "sdio": {
-                "vid": "fuchsia.broadcom.platform.sdio.VID.BROADCOM",
-                "pid": "fuchsia.broadcom.platform.sdio.PID.BCM43458",
+                "vid": "0x02d0",
+                "pid": "0x4345",
                 "function": 1,
             }
         }))
         .unwrap();
         let content = generate_bind_file("sdio_driver", &bind, &[], "2026").unwrap();
-        let expected = "fuchsia.sdio.VID == fuchsia.broadcom.platform.sdio.VID.BROADCOM;\nfuchsia.sdio.PID == fuchsia.broadcom.platform.sdio.PID.BCM43458;\nfuchsia.sdio.FUNCTION == 1;\n";
+        let expected = "fuchsia.sdio.VID == 0x02d0;\nfuchsia.sdio.PID == 0x4345;\nfuchsia.sdio.FUNCTION == 1;\n";
         assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
 
         let composite_bind: DmlBind = serde_json::from_value(serde_json::json!({

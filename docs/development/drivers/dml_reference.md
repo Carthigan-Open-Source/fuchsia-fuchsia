@@ -588,14 +588,18 @@ fuchsia.acpi.BUS_TYPE == fuchsia.acpi.BUS_TYPE.PCI;
 
 ### 4.5 SDIO bus
 
-SDIO devices match on Vendor ID (`vid`), Product/Device ID (`pid`), and Function (`function`):
+SDIO devices match on Vendor ID (`vid`), Product/Device ID (`pid`), and Function (`function`).
+Shared SDIO vendor and device IDs are defined in `driver/dml/sdio.constants.dml`:
 
 ```json5
-bind: {
-  sdio: {
-    vid: "fuchsia.broadcom.platform.sdio.VID.BROADCOM",
-    pid: "fuchsia.broadcom.platform.sdio.PID.BCM43458",
-    function: 1
+include: [ "driver/dml/sdio.constants.dml" ],
+program: {
+  bind: {
+    sdio: {
+      vid: "sdio.VID.BROADCOM",
+      pid: "sdio.PID.BCM4345",
+      function: 1
+    }
   }
 }
 ```
@@ -603,8 +607,8 @@ bind: {
 Generated bind rules:
 
 ```bind
-fuchsia.sdio.VID == fuchsia.broadcom.platform.sdio.VID.BROADCOM;
-fuchsia.sdio.PID == fuchsia.broadcom.platform.sdio.PID.BCM43458;
+fuchsia.sdio.VID == 720;
+fuchsia.sdio.PID == 17221;
 fuchsia.sdio.FUNCTION == 1;
 ```
 

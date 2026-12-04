@@ -291,11 +291,11 @@
             "properties": {
                 "vid": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "SDIO Vendor ID (e.g. 'fuchsia.broadcom.platform.sdio.VID.BROADCOM'). Matches fuchsia.sdio.VID."
+                    "description": "SDIO Vendor ID (e.g. '0x02d0' or a named constant). Matches fuchsia.sdio.VID."
                 },
                 "pid": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "SDIO Product/Device ID (e.g. 'fuchsia.broadcom.platform.sdio.PID.BCM43458'). Matches fuchsia.sdio.PID."
+                    "description": "SDIO Product/Device ID (e.g. '0x4345' or a named constant). Matches fuchsia.sdio.PID."
                 },
                 "function": {
                     "$ref": "#/definitions/RuleValue",
