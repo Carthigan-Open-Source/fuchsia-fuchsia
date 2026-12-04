@@ -3,11 +3,7 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
-import("//build/rust/rustc_binary.gni")
-import("//build/test.gni")
 import("//build/testing/environments.gni")
-import("//build/testing/host_test.gni")
-import("//build/testing/host_test_data.gni")
 import("//src/lib/testing/expectation/generated_expectations_file.gni")
 import("//src/starnix/build/args.gni")
 import("//src/starnix/kernel/starnix.gni")
@@ -426,45 +422,6 @@ group("linux_vm_tests") {
   deps = [ ":linux_syscalls_cpp_tests" ]
 }
 
-source_set("test_utils") {
-  testonly = true
-
-  sources = [
-    "binder/client.cc",
-    "binder/client.h",
-    "binder/common.cc",
-    "binder/common.h",
-    "binder/manager.cc",
-    "binder/manager.h",
-    "binder/manager_provider_client_test.h",
-    "binder/provider.cc",
-    "binder/provider.h",
-    "binder_helper.cc",
-    "binder_helper.h",
-    "capabilities_helper.cc",
-    "capabilities_helper.h",
-    "fault_test.h",
-    "fault_test_suite.h",
-    "io_uring_helper.cc",
-    "io_uring_helper.h",
-    "proc_test_base.h",
-    "syscall_matchers.h",
-    "task_test.h",
-    "test_helper.cc",
-    "test_helper.h",
-  ]
-  public_deps = [
-    "//sdk/lib/fit",
-    "//src/lib/files",
-    "//third_party/googletest:gmock",
-    "//third_party/googletest:gtest",
-    "//third_party/rapidjson",
-    "//zircon/system/ulib/fbl",
-  ]
-  deps = [ "//src/lib/fxl" ]
-  configs += [ "//build/config:rtti" ]
-}
-
 if (current_cpu == "x64" || current_cpu == "arm64") {
   resource("fuse_overlayfs") {
     sources = []
@@ -534,6 +491,7 @@ group("syscall_test_deps") {
   ]
 }
 
+# LINT.IfChange(march)
 config("march") {
   if (current_cpu == "riscv64") {
     # Keep `march` consistent with the value used by Android, see
@@ -541,6 +499,8 @@ config("march") {
     cflags = [ "-march=rv64gcv_zba_zbb_zbs" ]
   }
 }
+
+# LINT.ThenChange(BUILD.bazel:march)
 
 # Starnix tests: default to empty resources and executables
 foreach(test_name, syscall_tests_without_deps) {
@@ -558,90 +518,6 @@ foreach(test_def, syscall_tests_etc) {
 foreach(test_def, syscall_tests_flaky) {
   syscall_test(test_def.name) {
     forward_variables_from(test_def, "*", [ "name" ])
-  }
-}
-
-test("crash") {
-  sources = [ "crash.cc" ]
-  deps = [
-    ":test_utils",
-    "//src/lib/fxl/test:gtest_main",
-    "//third_party/googletest:gtest",
-  ]
-}
-
-if (is_linux) {
-  executable("extended_pstate_initial_state_child") {
-    testonly = true
-    emit_tool_path = false
-
-    # TODO(https://fxbug.dev/297293167) enable ASan instrumentation for Linux binaries in Starnix
-    exclude_toolchain_tags = [ "instrumented" ]
-    sources = [ "extended_pstate_initial_state_child.cc" ]
-
-    # This binary does not use libc or a dynamic linker since it is testing the
-    # state presented to _start.
-    disable_syslog_backend = true
-    cflags = [ "-fno-builtin" ]
-    ldflags = [
-      "-nostdlib",
-      "-nostartfiles",
-      "-static-pie",
-    ]
-
-    configs -= [
-      "//build/config/linux:default-pie",
-      "//build/config/linux:implicit-host-libs",
-    ]
-
-    # This config is also applied by the syscall_test() template and is
-    # necessary for vector instructions to compile on riscv64.
-    configs += [ ":march" ]
-  }
-
-  executable("procfs_test_exec_child") {
-    testonly = true
-    emit_tool_path = false
-    sources = [ "procfs_test_exec_child.cc" ]
-
-    exclude_toolchain_tags = [ "coverage" ]
-    deps = [ ":test_utils" ]
-  }
-
-  executable("signal_handling_test_exec_child") {
-    testonly = true
-    emit_tool_path = false
-    sources = [ "signal_handling_test_exec_child.cc" ]
-
-    exclude_toolchain_tags = [ "coverage" ]
-    deps = [ ":test_utils" ]
-  }
-
-  executable("syscall_test_exec_child") {
-    testonly = true
-    emit_tool_path = false
-    sources = [ "syscall_test_exec_child.cc" ]
-
-    exclude_toolchain_tags = [ "coverage" ]
-    deps = [ ":test_utils" ]
-  }
-
-  executable("timers_test_exec_child") {
-    testonly = true
-    emit_tool_path = false
-    sources = [ "timers_test_exec_child.cc" ]
-
-    exclude_toolchain_tags = [ "coverage" ]
-    deps = [ ":test_utils" ]
-  }
-
-  executable("print_uid_gid_exec_child") {
-    testonly = true
-    emit_tool_path = false
-    sources = [ "print_uid_gid_exec_child.cc" ]
-
-    exclude_toolchain_tags = [ "coverage" ]
-    deps = [ ":test_utils" ]
   }
 }
 
@@ -687,11 +563,7 @@ foreach(test_def, syscall_tests_etc) {
   }
 }
 
-fuchsia_component("null_renderer_config") {
-  testonly = true
-  manifest = "meta/null_renderer_config.cml"
-}
-
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/starnix/tests/syscalls/cpp:linux_${test_name} migrate
 fuchsia_test_package("linux_syscalls_cpp_tests") {
   test_components = []
   foreach(test_name, all_test_names) {
@@ -711,6 +583,7 @@ fuchsia_test_package("linux_syscalls_cpp_tests") {
 }
 
 # TODO: b/449149502 - Remove once diagnosed.
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until syscall_test() and starnix_linux_test_component() migrate
 fuchsia_test_package("starnix_syscalls_cpp_flaky_tests") {
   test_components = [ ":crash_test" ]
   deps = []
@@ -755,6 +628,7 @@ ext4_test_server("ext4_write_test_pkg") {
   image = "data/mount_ext4.img"
 }
 
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/starnix/tests/syscalls/cpp:ext4_write_test, //src/starnix/tests/syscalls/cpp:ext4_write_test_pkg migrate
 fuchsia_test_package("starnix_syscalls_cpp_tests") {
   test_components = [
     ":crash_test",
@@ -799,4 +673,189 @@ fuchsia_test_package("starnix_syscalls_cpp_tests") {
 
     package_resolution_timeout_secs = 660
   }
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+source_set("test_utils") {
+  testonly = true
+  sources = [
+    "binder/client.cc",
+    "binder/common.cc",
+    "binder/manager.cc",
+    "binder/provider.cc",
+    "binder_helper.cc",
+    "capabilities_helper.cc",
+    "io_uring_helper.cc",
+    "test_helper.cc",
+  ]
+  public = [
+    "binder/client.h",
+    "binder/common.h",
+    "binder/manager.h",
+    "binder/manager_provider_client_test.h",
+    "binder/provider.h",
+    "binder_helper.h",
+    "capabilities_helper.h",
+    "fault_test.h",
+    "fault_test_suite.h",
+    "io_uring_helper.h",
+    "proc_test_base.h",
+    "syscall_matchers.h",
+    "task_test.h",
+    "test_helper.h",
+  ]
+  configs += [ "//build/config:rtti" ]
+  deps = [ "//src/lib/fxl" ]
+  visibility = [
+    ":*",
+    "//src/starnix/tests/selinux/userspace:*",
+    "//src/starnix/tests/syscalls/cpp/test_programs:*",
+    "//vendor/google/*",
+  ]
+  public_deps = [
+    "//sdk/lib/fit",
+    "//src/lib/files",
+    "//third_party/googletest:gtest",
+    "//third_party/rapidjson",
+    "//zircon/system/ulib/fbl",
+  ]
+}
+
+cc_test_executable("crash") {
+  sources = [ "crash.cc" ]
+  deps = [
+    ":test_utils",
+    "//src/lib/fxl/test:gtest_main",
+    "//third_party/googletest:gtest",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+if (is_linux && !is_host) {
+  executable("extended_pstate_initial_state_child") {
+    testonly = true
+    sources = [ "extended_pstate_initial_state_child.cc" ]
+    configs += [ ":march" ]
+    configs -= [
+      "//build/config/linux:default-pie",
+      "//build/config/linux:implicit-host-libs",
+    ]
+    exclude_toolchain_tags = [ "instrumented" ]
+    ldflags = [
+      "-nostdlib",
+      "-nostartfiles",
+      "-static-pie",
+    ]
+    visibility = [
+      ":*",
+      "//src/starnix/tests/syscalls:*",
+    ]
+    cflags = [ "-fno-builtin" ]
+    disable_syslog_backend = true
+    emit_tool_path = false
+  }
+}
+if (is_linux && !is_host) {
+  executable("procfs_test_exec_child") {
+    testonly = true
+    sources = [ "procfs_test_exec_child.cc" ]
+    visibility = [
+      ":*",
+      "//src/starnix/tests/syscalls:*",
+    ]
+    deps = [ ":test_utils" ]
+    emit_tool_path = false
+    exclude_toolchain_tags = [ "coverage" ]
+  }
+}
+if (is_linux && !is_host) {
+  executable("signal_handling_test_exec_child") {
+    testonly = true
+    sources = [ "signal_handling_test_exec_child.cc" ]
+    visibility = [
+      ":*",
+      "//src/starnix/tests/syscalls:*",
+    ]
+    deps = [ ":test_utils" ]
+    emit_tool_path = false
+    exclude_toolchain_tags = [ "coverage" ]
+  }
+}
+if (is_linux && !is_host) {
+  executable("syscall_test_exec_child") {
+    testonly = true
+    sources = [ "syscall_test_exec_child.cc" ]
+    visibility = [
+      ":*",
+      "//src/starnix/tests/syscalls:*",
+    ]
+    deps = [ ":test_utils" ]
+    emit_tool_path = false
+    exclude_toolchain_tags = [ "coverage" ]
+  }
+}
+if (is_linux && !is_host) {
+  executable("timers_test_exec_child") {
+    testonly = true
+    sources = [ "timers_test_exec_child.cc" ]
+    visibility = [
+      ":*",
+      "//src/starnix/tests/syscalls:*",
+    ]
+    deps = [ ":test_utils" ]
+    emit_tool_path = false
+    exclude_toolchain_tags = [ "coverage" ]
+  }
+}
+if (is_linux && !is_host) {
+  executable("print_uid_gid_exec_child") {
+    testonly = true
+    sources = [ "print_uid_gid_exec_child.cc" ]
+    visibility = [
+      ":*",
+      "//src/starnix/tests/syscalls:*",
+    ]
+    deps = [ ":test_utils" ]
+    emit_tool_path = false
+    exclude_toolchain_tags = [ "coverage" ]
+  }
+}
+
+fuchsia_component_manifest("null_renderer_config_manifest") {
+  testonly = true
+  component_name = "null_renderer_config"
+  manifest = "meta/null_renderer_config.cml"
+}
+
+fuchsia_component("null_renderer_config") {
+  testonly = true
+  cm_label = ":null_renderer_config_manifest"
+  visibility = [
+    ":*",
+    "//vendor/google/*",
+  ]
 }
