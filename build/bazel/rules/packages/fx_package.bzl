@@ -54,6 +54,7 @@ def _prebuilt_unstripped_files(processed_binaries):
 def _build_fuchsia_package_impl(ctx):
     fuchsia_debug_symbol_info = merge_debug_symbol_infos(
         ctx.attr.subpackages,
+        ctx.attr.renamed_subpackages.values(),
         ctx.attr.test_components,
         ctx.attr.components,
         ctx.attr.resources,

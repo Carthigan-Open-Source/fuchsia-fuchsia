@@ -82,6 +82,7 @@ load(
 load(
     ":rules.bzl",
     "verify_fx_package_resources",
+    "verify_fx_package_subpackages",
     "verify_fx_test_subpackage_files",
     "verify_names_in_fx_package",
     "verify_target_compatible_with",
@@ -469,6 +470,62 @@ verify_fx_test_subpackage_files(
     test = ":example_test_with_subpackage",
 )
 
+# Tests `fx_package(renamed_subpackages = ...)` combining unrenamed and renamed
+# subpackages (including renaming the same subpackage target under two names).
+fx_package(
+    name = "example_test_package_with_renamed_subpackages",
+    package_name = "fx-test-package-with-renamed-subpackages-example",
+    renamed_subpackages = {
+        "renamed_subpackage_a": ":example_subpackage",
+        "renamed_subpackage_b": ":example_subpackage",
+    },
+    subpackages = [
+        ":example_leaf_subpackage",
+    ],
+    test_components = [
+        ":example_test_component",
+    ],
+)
+
+fx_test(
+    name = "example_test_with_renamed_subpackages",
+    package = ":example_test_package_with_renamed_subpackages",
+    tags = ["manual"],
+)
+
+verify_fx_package_subpackages(
+    name = "verify_example_test_with_renamed_subpackages_manifest",
+    testonly = True,
+    expected_subpackage_names = [
+        "fx-leaf-subpackage-example",
+        "renamed_subpackage_a",
+        "renamed_subpackage_b",
+    ],
+    package = ":example_test_package_with_renamed_subpackages",
+)
+
+verify_fx_test_unstripped_binaries(
+    name = "verify_example_test_with_renamed_subpackages_unstripped_binaries",
+    testonly = True,
+    expected_basenames = [
+        "example_second_test_bin",
+        "example_test_bin",
+        "libfdio.so",
+    ],
+    test = ":example_test_with_renamed_subpackages",
+)
+
+verify_fx_test_subpackage_files(
+    name = "verify_example_test_with_renamed_subpackages_files",
+    testonly = True,
+    package = ":example_test_package_with_renamed_subpackages",
+    subpackages = [
+        ":example_subpackage",
+        ":example_leaf_subpackage",
+    ],
+    test = ":example_test_with_renamed_subpackages",
+)
+
 fx_package(
     name = "example_test_with_test_type_package",
     test_components = [":example_test_component"],
@@ -750,6 +807,7 @@ filegroup(
         ":example_shared_name_package_a",
         ":example_shared_name_package_b",
         ":example_test",
+        ":example_test_package_with_renamed_subpackages",
         ":example_test_package_with_subpackage",
         ":example_test_with_subpackage",
         ":example_test_with_test_type",
@@ -799,6 +857,9 @@ filegroup(
         ":verify_example_shared_name_package_b",
         ":verify_example_test_default_realm",
         ":verify_example_test_unstripped_binaries",
+        ":verify_example_test_with_renamed_subpackages_files",
+        ":verify_example_test_with_renamed_subpackages_manifest",
+        ":verify_example_test_with_renamed_subpackages_unstripped_binaries",
         ":verify_example_test_with_subpackage_files",
         ":verify_example_test_with_subpackage_unstripped_binaries",
         ":verify_example_test_with_test_type",

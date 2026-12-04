@@ -206,3 +206,41 @@ verify_fx_package_resources = rule(
         "expected_dests": attr.string_list(mandatory = True),
     },
 )
+
+def _verify_fx_package_subpackages_impl(ctx):
+    pkg_info = ctx.attr.package[FuchsiaPackageInfo]
+    stamp = ctx.actions.declare_file(ctx.label.name + ".stamp")
+    checks = [
+        "set -euo pipefail",
+        'manifest=$(< "$1")',
+    ]
+    for expected in ctx.attr.expected_subpackage_names:
+        needle = '"name": "%s"' % expected
+        checks.append(
+            'if [[ "$manifest" != *%s* ]]; then echo "Missing expected subpackage %s in $1" >&2; exit 1; fi' % (
+                repr(needle),
+                expected,
+            ),
+        )
+    checks.append('touch "$2"')
+
+    ctx.actions.run_shell(
+        inputs = [pkg_info.package_manifest],
+        outputs = [stamp],
+        arguments = [pkg_info.package_manifest.path, stamp.path],
+        command = "\n".join(checks),
+        mnemonic = "VerifyFxPackageSubpackages",
+    )
+    return [DefaultInfo(files = depset([stamp]))]
+
+verify_fx_package_subpackages = rule(
+    doc = "Verifies that an `fx_package()`'s built `package_manifest.json` declares the expected subpackage names.",
+    implementation = _verify_fx_package_subpackages_impl,
+    attrs = {
+        "package": attr.label(
+            providers = [FuchsiaPackageInfo],
+            mandatory = True,
+        ),
+        "expected_subpackage_names": attr.string_list(mandatory = True),
+    },
+)

@@ -35,4 +35,11 @@ def get_target_deps_from_attributes(rule_attr, attr_names = None):
             for target in attr_value:
                 result[target] = True
             continue
+        if type(attr_value) == "dict":
+            for key, value in attr_value.items():
+                if type(key) == "Target":
+                    result[key] = True
+                if type(value) == "Target":
+                    result[value] = True
+            continue
     return result.keys()

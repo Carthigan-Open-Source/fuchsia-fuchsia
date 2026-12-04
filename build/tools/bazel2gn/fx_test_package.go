@@ -345,9 +345,10 @@ func fxTestPackageToGN(call *syntax.CallExpr) ([]string, error) {
 			visArg = binaryExpr
 		case fxTestArg:
 			fxTest = binaryExpr.Y.(*syntax.CallExpr)
-		case "tags", "testonly":
-			// GN test packages are always testonly, and Bazel tags have no GN
-			// meaning for test packages.
+		case "renamed_subpackages", "tags", "testonly":
+			// GN test packages are always testonly, Bazel tags have no GN
+			// meaning for test packages, and renamed_subpackages is ignored for
+			// now.
 		default:
 			return nil, fmt.Errorf("bazel2gn doesn't support attribute %q of fx_package with test_components; use # @bazel2gn:skip and write the GN copy by hand", ident.Name)
 		}

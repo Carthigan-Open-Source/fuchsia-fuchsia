@@ -41,6 +41,7 @@ def fuchsia_package(
         resources = [],
         tools = [],
         subpackages = [],
+        renamed_subpackages = {},
         tags = [],
         testonly = None,
         visibility = None,
@@ -87,6 +88,7 @@ def fuchsia_package(
           resources will not have debug symbols stripped.
         tools: Additional tools that should be added to this package.
         subpackages: Additional subpackages that should be added to this package.
+        renamed_subpackages: Map of subpackage name to subpackage target to add to this package.
         fuchsia_api_level: The API level to build for.
         tags: Standard meaning.
         testonly: Standard meaning.
@@ -124,6 +126,7 @@ def fuchsia_package(
         collected_resources = collected_resources,
         tools = tools,
         subpackages = subpackages,
+        renamed_subpackages = renamed_subpackages,
         package_name = package_name or name,
         archive_name = archive_name,
         fuchsia_api_level = fuchsia_api_level,
@@ -162,6 +165,7 @@ def fuchsia_test_package(
         test_components = [],
         resources = [],
         subpackages = [],
+        renamed_subpackages = {},
         test_realm = None,
         tags = [],
         visibility = None,
@@ -179,6 +183,7 @@ def fuchsia_test_package(
         test_components: A list of components to add to this package.
         resources: A list of additional resources to add to this package.
         subpackages: Additional subpackages that should be added to this package.
+        renamed_subpackages: Map of subpackage name to subpackage target to add to this package.
         test_realm: An optional name for the test realm.
         tags: Standard meaning.
         visibility: Standard meaning.
@@ -218,6 +223,7 @@ def fuchsia_test_package(
         processed_binaries = processed_binaries,
         collected_resources = collected_resources,
         subpackages = subpackages,
+        renamed_subpackages = renamed_subpackages,
         package_name = package_name or name,
         archive_name = archive_name,
         fuchsia_api_level = fuchsia_api_level,
@@ -283,6 +289,7 @@ def _build_fuchsia_package_impl(ctx):
 
     fuchsia_debug_symbol_info = merge_debug_symbol_infos(
         ctx.attr.subpackages,
+        ctx.attr.renamed_subpackages.values(),
         ctx.attr.test_components,
         ctx.attr.components,
         ctx.attr.resources,

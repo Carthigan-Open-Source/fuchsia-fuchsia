@@ -18,6 +18,7 @@ _DEP_ATTRS = [
     "implementation_deps",
     "link_deps",
     "package",
+    "renamed_subpackages",
     "resources",
     "runtime_deps",
     "shared_library",

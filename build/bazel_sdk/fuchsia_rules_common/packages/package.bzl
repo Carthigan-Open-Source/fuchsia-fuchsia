@@ -79,6 +79,10 @@ BUILD_FUCHSIA_PACKAGE_COMMON_ATTRS = {
         doc = "The list of subpackages included in this package",
         providers = [FuchsiaPackageInfo],
     ),
+    "renamed_subpackages": attr.string_keyed_label_dict(
+        doc = "Map of subpackage name to subpackage target included in this package.",
+        providers = [FuchsiaPackageInfo],
+    ),
     "platform": attr.string(
         doc = """The Fuchsia platform to build for.
 
@@ -229,19 +233,30 @@ def build_fuchsia_package_common_impl(
     subpackages_inputs = []
     subpackage_files = []
     subpackages = ctx.attr.subpackages
-    if subpackages:
+    renamed_subpackages = ctx.attr.renamed_subpackages
+    if subpackages or renamed_subpackages:
         subpackages_json = ctx.actions.declare_file(pkg_dir + "/subpackages.json")
+        subpackage_entries = [
+            {
+                "package_manifest_file": subpackage[FuchsiaPackageInfo].package_manifest.path,
+            }
+            for subpackage in subpackages
+        ] + [
+            {
+                "name": subpackage_name,
+                "package_manifest_file": subpackage[FuchsiaPackageInfo].package_manifest.path,
+            }
+            for subpackage_name, subpackage in sorted(renamed_subpackages.items())
+        ]
         ctx.actions.write(
             subpackages_json,
-            content = json.encode_indent([{
-                "package_manifest_file": subpackage[FuchsiaPackageInfo].package_manifest.path,
-            } for subpackage in subpackages]),
+            content = json.encode_indent(subpackage_entries),
         )
 
         subpackages_args = ["--subpackages-build-manifest-path", subpackages_json.path]
         subpackage_files = [
             file
-            for subpackage in subpackages
+            for subpackage in subpackages + renamed_subpackages.values()
             for file in subpackage[FuchsiaPackageInfo].files
         ]
         subpackages_inputs = [subpackages_json] + subpackage_files
