@@ -96,5 +96,8 @@ fuchsia_cc_library(
 alias(
     name = "fuchsia.boot_cpp_testing",
     actual = ":fuchsia.boot_in_tree_cpp_testing",
-    visibility = ["//src/developer/sshd-host:__pkg__"],
+    visibility = [
+        "//src/developer/sshd-host:__pkg__",
+        "//src/devices/misc/drivers/compat:__pkg__",
+    ],
 )
