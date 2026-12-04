@@ -115,6 +115,7 @@ DECLARE_TEST_FUNCTION(vcpu_vmcall_invalid_number)
 DECLARE_TEST_FUNCTION(vcpu_vmcall_invalid_cpl)
 DECLARE_TEST_FUNCTION(vcpu_extended_registers)
 DECLARE_TEST_FUNCTION(vcpu_extended_registers_hlt)
+DECLARE_TEST_FUNCTION(vcpu_xsetbv_persistence)
 DECLARE_TEST_FUNCTION(guest_set_trap_with_io)
 
 void SetupAndInterrupt(TestCase* test, const char* start, const char* end) {
@@ -587,6 +588,64 @@ TEST(Guest, VcpuExtendedRegistersAcrossHlt) {
   } else {
     EXPECT_EQ(vcpu_state.rsi, 0u);
   }
+}
+
+TEST(Guest, VcpuXsetbvPersistence) {
+  constexpr uint32_t kHostMxcsr = 0x3f80u;  // Round-down (RC=01), all exceptions masked.
+  constexpr uint16_t kHostFcw = 0x077fu;    // Round-down (RC=01), 64-bit precision, all masked.
+
+  TestCase test;
+  ASSERT_NO_FATAL_FAILURE(
+      SetupGuest(&test, vcpu_xsetbv_persistence_start, vcpu_xsetbv_persistence_end));
+
+  auto enter_and_check_host_ext_regs = [&test](const HostExtRegs& host_in) {
+    HostExtRegs host_out = {};
+    zx_port_packet_t packet = {};
+    const zx_status_t enter_status =
+        EnterVcpuWithHostExtRegs(test.vcpu.get(), &packet, &host_in, &host_out);
+    ASSERT_EQ(enter_status, ZX_OK);
+    EXPECT_EQ(packet.type, ZX_PKT_TYPE_GUEST_MEM);
+    EXPECT_EQ(packet.guest_mem.addr, static_cast<zx_gpaddr_t>(EXIT_TEST_ADDR));
+    EXPECT_EQ(packet.guest_mem.default_operand_size, 4u);
+    EXPECT_EQ(host_out.xmm0[0], host_in.xmm0[0]);
+    EXPECT_EQ(host_out.xmm0[1], host_in.xmm0[1]);
+    EXPECT_EQ(host_out.mxcsr, host_in.mxcsr);
+    EXPECT_EQ(host_out.fcw, host_in.fcw);
+  };
+
+  const HostExtRegs host_in = {
+      .xmm0 = {0x1020304050607080u, 0x90a0b0c0d0e0f001u},
+      .mxcsr = kHostMxcsr,
+      .fcw = kHostFcw,
+  };
+  {
+    SCOPED_TRACE("first enter");
+    ASSERT_NO_FATAL_FAILURE(enter_and_check_host_ext_regs(host_in));
+  }
+
+  zx_vcpu_state_t vcpu_state = {};
+  ASSERT_EQ(test.vcpu.read_state(ZX_VCPU_STATE, &vcpu_state, sizeof(vcpu_state)), ZX_OK);
+  if (vcpu_state.rax == 0u) {
+    GTEST_SKIP() << "Guest does not advertise CPUID.01H:ECX.XSAVE/OSXSAVE.";
+  }
+  ASSERT_EQ(vcpu_state.rax, 1u);
+
+  // Re-enter with distinct non-zero host xmm0/MXCSR/FCW to confirm guest XCR0 = 0x1 and xmm0
+  // survived across VM exit/re-entry while host state remained intact.
+  const HostExtRegs host_in_second = {
+      .xmm0 = {0x0102030405060708u, 0x090a0b0c0d0e0f10u},
+      .mxcsr = kHostMxcsr,
+      .fcw = kHostFcw,
+  };
+  {
+    SCOPED_TRACE("second enter");
+    ASSERT_NO_FATAL_FAILURE(enter_and_check_host_ext_regs(host_in_second));
+  }
+
+  ASSERT_EQ(test.vcpu.read_state(ZX_VCPU_STATE, &vcpu_state, sizeof(vcpu_state)), ZX_OK);
+  EXPECT_EQ(vcpu_state.rax, 1u);
+  EXPECT_EQ(vcpu_state.rbx, 0x7766554433221100u);
+  EXPECT_EQ(vcpu_state.rcx, 0xffeeddccbbaa9988u);
 }
 
 // Verify that write_state with ZX_VCPU_IO only accepts valid access sizes.

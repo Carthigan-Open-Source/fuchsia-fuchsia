@@ -676,6 +676,64 @@ FUNCTION vcpu_extended_registers_hlt
     .2byte 0x027f
 END_FUNCTION
 
+// Test that XSETBV ignores the upper 32 bits of RCX, persists XCR0 = 0x1 across
+// VM exits, and preserves guest xmm0 while CR4.OSFXSR == 1 and XCR0 == 0x1.
+FUNCTION vcpu_xsetbv_persistence
+    // Check CPUID.01H:ECX.XSAVE (bit 26).
+    mov $CPUID_FEATURES_LEAF, %eax
+    xor %ecx, %ecx
+    cpuid
+    bt $CPUID_FEATURE_XSAVE_BIT, %ecx
+    jnc .Lvcpu_xsetbv_unsupported
+
+    // Ensure both FXSAVE/SSE and XSAVE are enabled in CR4.
+    mov %cr4, %rax
+    or $(X86_CR4_OSFXSR | X86_CR4_OSXSAVE), %rax
+    mov %rax, %cr4
+
+    // Check CPUID.01H:ECX.OSXSAVE (bit 27).
+    mov $CPUID_FEATURES_LEAF, %eax
+    xor %ecx, %ecx
+    cpuid
+    bt $CPUID_FEATURE_OSXSAVE_BIT, %ecx
+    jnc .Lvcpu_xsetbv_unsupported
+
+    // Set XCR0 = 0x1 with non-zero upper 32 bits in RCX to verify 32-bit ECX
+    // masking in the hypervisor's XSETBV handler.
+    movabs $0xdeadbeef00000000, %rcx
+    mov $1, %eax
+    xor %edx, %edx
+    xsetbv
+
+    // Load a distinctive non-zero value into xmm0 while CR4.OSFXSR == 1 and
+    // XCR0 == 0x1, then exit with rax = 1 (supported).
+    movdqu .Lvcpu_xsetbv_xmm0(%rip), %xmm0
+    mov $1, %rax
+    movq $0, (EXIT_TEST_ADDR)
+
+    // On re-entry, read back xgetbv(0) into rax (combining edx:eax) and xmm0
+    // into rbx (low 64 bits) and rcx (high 64 bits).
+    xor %ecx, %ecx
+    xgetbv
+    shl $32, %rdx
+    or %rdx, %rax
+    movq %xmm0, %rbx
+    movhlps %xmm0, %xmm0
+    movq %xmm0, %rcx
+    movq $0, (EXIT_TEST_ADDR)
+
+.Lvcpu_xsetbv_unsupported:
+    xor %eax, %eax
+    movq $0, (EXIT_TEST_ADDR)
+
+.align 16
+.Lvcpu_xsetbv_xmm0:
+    .4byte 0x33221100
+    .4byte 0x77665544
+    .4byte 0xbbaa9988
+    .4byte 0xffeeddcc
+END_FUNCTION
+
 // Test guest_set_trap using an IO-based trap.
 FUNCTION guest_set_trap_with_io
     out %al, $TRAP_PORT
