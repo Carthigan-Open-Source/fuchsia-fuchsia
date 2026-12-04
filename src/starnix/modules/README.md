@@ -19,7 +19,10 @@ Two common use cases for Starnix modules are device drivers and file systems.
 
 Modules implement the `StarnixModule` trait (defined in `//src/starnix/modules:registry` and
 re-exported by `//src/starnix/modules`) and are statically registered into a `ModuleRegistry`.
-Public modules are registered by `starnix_modules::default_registry()`.
+Public modules are registered by `starnix_modules::default_registry()`. Alternate kernel binaries
+(for example in `//vendor/google`) can start from `starnix_modules::default_registry()`, register
+additional private modules, and pass the resulting `Arc<ModuleRegistry>` to
+`starnix_kernel_lib::main_with_modules`.
 
 ## Container configuration
 

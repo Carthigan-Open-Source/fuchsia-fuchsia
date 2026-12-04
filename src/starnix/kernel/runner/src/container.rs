@@ -697,6 +697,7 @@ pub async fn create_component_from_stream(
     mut request_stream: frunner::ComponentRunnerRequestStream,
     kernel_extra_features: Vec<String>,
     oom_watermarks_mb: OomWatermarksMb,
+    module_registry: Arc<ModuleRegistry>,
 ) -> Result<(Container, ContainerServiceConfig), Error> {
     if let Some(event) = request_stream.try_next().await? {
         match event {
@@ -708,7 +709,7 @@ pub async fn create_component_from_stream(
                     &mut start_info,
                     &kernel_extra_features,
                     oom_watermarks_mb,
-                    Arc::new(starnix_modules::default_registry()),
+                    module_registry,
                     sender,
                 )
                 .await

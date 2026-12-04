@@ -4,6 +4,7 @@
 
 import("//build/components.gni")
 import("//build/rust/rustc_binary.gni")
+import("//build/rust/rustc_library.gni")
 import("//build/tools/gzip/gzip.gni")
 import("//sdk/lib/c/experimental.gni")
 import("//src/starnix/build/args.gni")
@@ -17,15 +18,17 @@ group("tests") {
 
   deps = [
     ":starnix_kernel_bin-tests",
+    ":starnix_kernel_lib-tests",
     "core:tests",
     "runner:tests",
     "syscall_loop:tests",
   ]
 }
 
-rustc_binary("starnix_kernel_bin") {
-  name = "starnix_kernel"
+rustc_library("starnix_kernel_lib") {
+  name = "starnix_kernel_lib"
   edition = "2024"
+  version = "0.1.0"
   with_unit_tests = true
 
   # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
@@ -34,7 +37,9 @@ rustc_binary("starnix_kernel_bin") {
     "hwasan",
   ]
 
-  source_root = "main.rs"
+  visibility = [ ":*" ]
+
+  source_root = "lib.rs"
   deps = [
     ":android_5.10_kernel_config",
     ":starnix_kernel_structured_config",
@@ -50,8 +55,8 @@ rustc_binary("starnix_kernel_bin") {
     "//sdk/rust/zx",
     "//src/lib/diagnostics/inspect/runtime/rust",
     "//src/lib/diagnostics/inspect/rust",
+    "//src/lib/diagnostics/log/rust",
     "//src/lib/fidl/rust/fidl",
-    "//src/lib/fuchsia",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
     "//src/lib/fuchsia-fs",
@@ -64,6 +69,7 @@ rustc_binary("starnix_kernel_bin") {
     "//src/starnix/lib/extended_pstate:lib",
     "//src/starnix/lib/starnix_c_file_buffer",
     "//src/starnix/lib/starnix_logging",
+    "//src/starnix/modules:registry",
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:async-lock",
     "//third_party/rust_crates:futures",
@@ -72,10 +78,65 @@ rustc_binary("starnix_kernel_bin") {
     "//zircon/system/ulib/inspector",
   ]
 
+  test_deps = [ "//src/lib/fuchsia" ]
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  test_deps += experimental_libc_deps
+
   sources = [
+    "lib.rs",
     "lockup_detector.rs",
-    "main.rs",
   ]
+
+  configs += [
+    "//build/config/rust/lints:clippy_warn_all",
+    "//src/starnix/config:starnix_clippy_lints",
+  ]
+
+  # Enable moderate level of optimization for better performance.
+  if (compilation_mode == "release") {
+    configs += [ "//build/config:optimize_moderate" ]
+  }
+
+  disable_rustdoc = false
+
+  if (compilation_mode == "release" || target_cpu == "riscv64" ||
+      is_lto_variant) {
+    # LTO is enabled in release mode, and remote linking requires machines with
+    # more memory, particularly in the linking phase at least for riscv64 and
+    # LTO.
+    _concurrent_jobs = concurrent_jobs.rust_highmem
+    configs += _concurrent_jobs.configs
+    forward_variables_from(_concurrent_jobs.vars, "*")
+  }
+
+  # The kernel uses libtrace-engine.so. A second, static trace engine would
+  # attribute trace events from Linux tasks to the kernel's own process, as it
+  # uses zx_process_self().
+  assert_no_deps = [ "//zircon/system/ulib/trace-engine:trace-engine-static" ]
+}
+
+rustc_binary("starnix_kernel_bin") {
+  name = "starnix_kernel"
+  edition = "2024"
+  with_unit_tests = true
+
+  # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+  exclude_toolchain_tags = [
+    "asan",
+    "hwasan",
+  ]
+
+  source_root = "main.rs"
+  deps = [
+    ":starnix_kernel_lib",
+    "//src/starnix/modules",
+    "//third_party/rust_crates:anyhow",
+  ]
+
+  test_deps = [ "//src/lib/fuchsia" ]
+
+  sources = [ "main.rs" ]
 
   configs += [
     "//build/config/rust/lints:clippy_warn_all",
@@ -166,6 +227,14 @@ fuchsia_package("starnix_kernel_package") {
 fuchsia_unittest_package("starnix_kernel_bin-tests") {
   deps = [ ":starnix_kernel_bin_test" ]
   manifest = "meta/starnix_kernel_bin_tests.cml"
+
+  # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
+  forward_variables_from(experimental_libc_package_args, "*")
+}
+
+fuchsia_unittest_package("starnix_kernel_lib-tests") {
+  deps = [ ":starnix_kernel_lib_test" ]
+  manifest = "meta/starnix_kernel_lib_tests.cml"
 
   # TODO(https://fxbug.dev/492249787): Remove once new libc rollout is complete.
   forward_variables_from(experimental_libc_package_args, "*")

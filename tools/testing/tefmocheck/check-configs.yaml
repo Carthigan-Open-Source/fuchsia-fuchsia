@@ -238,7 +238,7 @@ failure_mode_checks:
   log_types: ["syslogType"]
   category: "system_or_test"
   emit_top_level_test: true
-# LINT.ThenChange(//src/starnix/kernel/main.rs:starnix_panic_tefmo)
+# LINT.ThenChange(//src/starnix/kernel/lib.rs:starnix_panic_tefmo)
 
 # For https://fxbug.dev/506229076.
 # LINT.IfChange(restricted_mode_core_dump_tefmo)
