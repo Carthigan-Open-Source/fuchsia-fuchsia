@@ -49,9 +49,9 @@ class ProcessWalker : public TaskEnumerator {
 
     std::vector<zx_info_handle_extended_t> handles;
     if (auto status = GetHandles(std::move(process), &handles); status != ZX_OK) {
-      FX_LOGS(ERROR) << "Unable to get associated handles for process: "
-                     << zx_status_get_string(status);
-      return status;
+      FX_LOGS(WARNING) << "Unable to get associated handles for process '" << name << "' (koid "
+                       << koid << "): " << zx_status_get_string(status) << "; omitting handle list";
+      handles.clear();
     }
 
     std::vector<KernelObject> process_objects;

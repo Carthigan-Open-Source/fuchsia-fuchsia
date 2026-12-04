@@ -25,6 +25,8 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_binary(
     name = "mock_process",
     srcs = ["mock_process.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = ["//src/zircon/lib/zircon"],
 )
 
 fx_packaged_binary(

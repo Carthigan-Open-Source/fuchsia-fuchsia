@@ -35,8 +35,11 @@ group("tests") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
-executable("mock_process") {
-  sources = [ "mock_process.cc" ]
+if (is_fuchsia) {
+  executable("mock_process") {
+    sources = [ "mock_process.cc" ]
+    deps = [ "//src/zircon/lib/zircon" ]
+  }
 }
 
 cc_test_executable("integration_test") {
