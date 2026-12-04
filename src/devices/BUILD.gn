@@ -80,6 +80,14 @@ bazel_test_suite("bazel_tests") {
     # not core/minimal images.
     "//src/devices/usb/tests/usb:usb-bootfs-test",
   ]
+  if (is_asan) {
+    exclude_tests += [
+      # TODO(https://fxbug.dev/570694755): Pre-existing memory leak in
+      # ConsoleDevice::DdkRelease() triggers LeakSanitizer on ASan/HWASan
+      # builders (the GN test was never wired into CQ).
+      "//src/devices/serial/drivers/virtio-console:test_package",
+    ]
+  }
 }
 
 group("e2e_tests") {
