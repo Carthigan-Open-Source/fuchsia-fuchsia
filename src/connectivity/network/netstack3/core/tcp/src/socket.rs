@@ -63,7 +63,9 @@ use netstack3_base::{
     SocketDiagnosticsSeed, StrongDeviceIdentifier, TimerBindingsTypes, TimerContext,
     TxMetadataBindingsTypes, WeakDeviceIdentifier, ZonedAddressError,
 };
-use netstack3_filter::{FilterIpExt, SocketOpsFilterBindingContext, TransportTuple, Tuple};
+use netstack3_filter::{
+    DynTransportSerializer, FilterIpExt, SocketOpsFilterBindingContext, TransportTuple, Tuple,
+};
 use netstack3_hashmap::{HashMap, hash_map};
 use netstack3_ip::socket::{
     DeviceIpSocketHandler, IpSock, IpSockCreateAndSendError, IpSockCreationError, IpSocketArgs,
@@ -5863,18 +5865,26 @@ fn send_tcp_segment<'a, WireI, SockI, CC, BC, D>(
         gso_info.map_or(1, |TransportGsoInfo { gso_size: _, gso_segs }| gso_segs.get());
     let result = match ip_sock {
         Some(ip_sock) => {
-            let body = tcp_serialize_segment(&header, data, conn_addr);
+            let mut body = tcp_serialize_segment(&header, data, conn_addr);
             core_ctx
-                .send_ip_packet(bindings_ctx, ip_sock, body, gso_info, ip_sock_options, tx_metadata)
+                .send_ip_packet(
+                    bindings_ctx,
+                    ip_sock,
+                    DynTransportSerializer::new(&mut body),
+                    gso_info,
+                    ip_sock_options,
+                    tx_metadata,
+                )
                 .map_err(|err| IpSockCreateAndSendError::Send(err))
         }
         None => {
             // The only segments sent without an IP socket are RSTs in reply to
             // segments that match no socket, which carry no payload.
-            // `send_oneshot_ip_packet` doesn't accept GSO metadata.
+            // `send_oneshot_ip_packet_with_dyn_serializer` doesn't accept GSO
+            // metadata.
             debug_assert_eq!(gso_info, None);
             let ConnIpAddr { local: (local_ip, _), remote: (remote_ip, _) } = conn_addr;
-            core_ctx.send_oneshot_ip_packet(
+            core_ctx.send_oneshot_ip_packet_with_dyn_serializer(
                 bindings_ctx,
                 IpSocketArgs {
                     device: None,

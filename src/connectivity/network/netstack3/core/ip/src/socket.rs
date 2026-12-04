@@ -185,34 +185,10 @@ pub trait IpSocketHandler<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes>:
     /// or sending the packet, `options` will be returned along with the
     /// error. `get_body_from_src_ip` is fallible, and if there's an error,
     /// it will be returned as well.
-    fn send_oneshot_ip_packet_with_fallible_serializer<S, E, F, O>(
-        &mut self,
-        bindings_ctx: &mut BC,
-        args: IpSocketArgs<'_, Self::DeviceId, I, O>,
-        tx_metadata: BC::TxMetadata,
-        get_body_from_src_ip: F,
-    ) -> Result<(), SendOneShotIpPacketError<E>>
-    where
-        S: TransportPacketSerializer<I>,
-        S::Buffer: BufferMut,
-        F: FnOnce(IpDeviceAddr<I::Addr>) -> Result<S, E>,
-        O: SendOptions<I> + RouteResolutionOptions<I>,
-    {
-        let options = args.options;
-        let tmp = self
-            .new_ip_socket(bindings_ctx, args)
-            .map_err(|err| SendOneShotIpPacketError::CreateAndSendError { err: err.into() })?;
-        let packet = get_body_from_src_ip(*tmp.local_ip())
-            .map_err(SendOneShotIpPacketError::SerializeError)?;
-        self.send_ip_packet(bindings_ctx, &tmp, packet, None, options, tx_metadata)
-            .map_err(|err| SendOneShotIpPacketError::CreateAndSendError { err: err.into() })
-    }
-
-    /// Like `send_oneshot_ip_packet_with_fallible_serializer`, but a dynamic
-    /// transport serializer is used.
     ///
-    /// This reduces code generation cost at the expense of some runtime
-    /// overhead.
+    /// The body is sent behind a [`DynTransportSerializer`], which reduces
+    /// code generation cost compared to sending with a concrete serializer at
+    /// the expense of some runtime overhead.
     fn send_oneshot_ip_packet_with_dyn_fallible_serializer<S, E, F, O>(
         &mut self,
         bindings_ctx: &mut BC,
@@ -242,36 +218,8 @@ pub trait IpSocketHandler<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes>:
         .map_err(|err| SendOneShotIpPacketError::CreateAndSendError { err: err.into() })
     }
 
-    /// Sends a one-shot IP packet but with a non-fallible serializer.
-    fn send_oneshot_ip_packet<S, F, O>(
-        &mut self,
-        bindings_ctx: &mut BC,
-        args: IpSocketArgs<'_, Self::DeviceId, I, O>,
-        tx_metadata: BC::TxMetadata,
-        get_body_from_src_ip: F,
-    ) -> Result<(), IpSockCreateAndSendError>
-    where
-        S: TransportPacketSerializer<I>,
-        S::Buffer: BufferMut,
-        F: FnOnce(IpDeviceAddr<I::Addr>) -> S,
-        O: SendOptions<I> + RouteResolutionOptions<I>,
-    {
-        self.send_oneshot_ip_packet_with_fallible_serializer(
-            bindings_ctx,
-            args,
-            tx_metadata,
-            |ip| Ok::<_, !>(get_body_from_src_ip(ip)),
-        )
-        .map_err(|err| match err {
-            SendOneShotIpPacketError::CreateAndSendError { err } => err,
-        })
-    }
-
-    /// Like `send_oneshot_ip_packet`, but a dynamic transport serializer is
-    /// used.
-    ///
-    /// This reduces code generation cost at the expense of some runtime
-    /// overhead.
+    /// Like [`IpSocketHandler::send_oneshot_ip_packet_with_dyn_fallible_serializer`],
+    /// but with a non-fallible serializer.
     fn send_oneshot_ip_packet_with_dyn_serializer<S, F, O>(
         &mut self,
         bindings_ctx: &mut BC,
@@ -363,7 +311,7 @@ pub enum IpSockCreateAndSendError {
 }
 
 /// The error returned by
-/// [`IpSocketHandler::send_oneshot_ip_packet_with_fallible_serializer`].
+/// [`IpSocketHandler::send_oneshot_ip_packet_with_dyn_fallible_serializer`].
 #[derive(Debug)]
 #[allow(missing_docs)]
 pub enum SendOneShotIpPacketError<E> {

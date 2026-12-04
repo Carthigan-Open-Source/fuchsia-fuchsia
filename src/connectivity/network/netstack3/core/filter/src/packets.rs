@@ -373,9 +373,9 @@ where
 
 /// A trait allowing transport serializers to be put behind a dyn reference.
 ///
-/// This is dynamic-dispatch equivalent of [`TransportPacketSerializer`]. Used
-/// in conjunction with [`DynTransportSerializer`] it allows dynamic dispatch
-/// for slow-path protocols.
+/// This is the dynamic-dispatch equivalent of [`TransportPacketSerializer`].
+/// Used in conjunction with [`DynTransportSerializer`], it avoids duplicating
+/// the IP and device egress paths per transport serializer type.
 pub trait DynamicTransportSerializer<I: FilterIpExt>:
     DynamicNetworkSerializer
     + DynamicNetworkPartialSerializer
@@ -1813,6 +1813,22 @@ impl<A: IpAddress, I: FilterIpExt, Inner> MaybeIcmpErrorMut<I>
 
     fn icmp_error_mut<'a>(&'a mut self) -> Option<Self::IcmpErrorMut<'a>> {
         None
+    }
+}
+
+impl<I: IpExt, Inner> DynamicMaybeTransportPacketMut<I>
+    for Nested<Inner, UdpPacketBuilder<I::Addr>>
+{
+    fn dyn_transport_packet_mut(&mut self) -> Option<&mut dyn TransportPacketMut<I>> {
+        MaybeTransportPacketMut::<I>::transport_packet_mut(self).map(|x| x as _)
+    }
+}
+
+impl<A: IpAddress, I: FilterIpExt, Inner> DynamicMaybeIcmpErrorMut<I>
+    for Nested<Inner, UdpPacketBuilder<A>>
+{
+    fn dyn_icmp_error_mut(&mut self) -> Option<&mut dyn DynamicIcmpErrorMut<I>> {
+        MaybeIcmpErrorMut::<I>::icmp_error_mut(self).map(|x| match x {})
     }
 }
 
@@ -3278,6 +3294,18 @@ pub mod testutil {
         }
     }
 
+    impl<I: IpExt, B: BufferMut> DynamicMaybeTransportPacketMut<I> for Nested<B, ()> {
+        fn dyn_transport_packet_mut(&mut self) -> Option<&mut dyn TransportPacketMut<I>> {
+            MaybeTransportPacketMut::<I>::transport_packet_mut(self).map(|x| match x {})
+        }
+    }
+
+    impl<I: FilterIpExt, B: BufferMut> DynamicMaybeIcmpErrorMut<I> for Nested<B, ()> {
+        fn dyn_icmp_error_mut(&mut self) -> Option<&mut dyn DynamicIcmpErrorMut<I>> {
+            MaybeIcmpErrorMut::<I>::icmp_error_mut(self).map(|x| match x {})
+        }
+    }
+
     impl MaybeTransportPacket for InnerSerializer<&[u8], EmptyBuf> {
         fn transport_packet_data(&self) -> Option<TransportPacketData> {
             None
@@ -4504,6 +4532,80 @@ mod tests {
             P::make_serializer_with_ports::<I>(I::SRC_IP, I::DST_IP, SRC_PORT_2, DST_PORT_2);
 
         assert_eq!(equivalent, serializer);
+    }
+
+    #[ip_test(I)]
+    #[test_case(IpProto::Udp)]
+    #[test_case(IpProto::Tcp)]
+    fn dyn_serializer_rewrite_updates_checksum<I: TestIpExt>(proto: IpProto) {
+        let rewrite_and_serialize = |mut dyn_ser: DynTransportSerializer<'_, I>| {
+            let mut packet =
+                TxPacket::<I, _>::new(I::SRC_IP, I::DST_IP, proto.into(), &mut dyn_ser);
+            packet.set_src_addr(I::SRC_IP_2);
+            packet.set_dst_addr(I::DST_IP_2);
+            let transport =
+                packet.transport_packet_mut().transport_packet_mut().expect("rewritable transport");
+            transport.set_src_port(SRC_PORT_2);
+            transport.set_dst_port(DST_PORT_2);
+            dyn_ser
+                .serialize_vec_outer_no_reuse(&mut NetworkSerializationContext::default())
+                .expect("serialize packet")
+                .into_inner()
+        };
+
+        let payload = [1, 2, 3];
+        let (actual, expected) = match proto {
+            IpProto::Udp => {
+                let mut ser = Udp::make_serializer_with_ports_data::<I>(
+                    I::SRC_IP,
+                    I::DST_IP,
+                    SRC_PORT,
+                    DST_PORT,
+                    &payload,
+                );
+                let actual = rewrite_and_serialize(DynTransportSerializer::new(&mut ser));
+                let expected = Udp::make_serializer_with_ports_data::<I>(
+                    I::SRC_IP_2,
+                    I::DST_IP_2,
+                    SRC_PORT_2,
+                    DST_PORT_2,
+                    &payload,
+                )
+                .serialize_vec_outer(&mut NetworkSerializationContext::default())
+                .expect("serialize packet")
+                .unwrap_b()
+                .into_inner();
+                (actual, expected)
+            }
+            IpProto::Tcp => {
+                let make_tcp = |src_ip, dst_ip, src_port, dst_port| {
+                    TcpSegmentBuilderWithOptions::new(
+                        TcpSegmentBuilder::new(
+                            src_ip,
+                            dst_ip,
+                            src_port,
+                            dst_port,
+                            SEQ_NUM,
+                            ACK_NUM,
+                            WINDOW_SIZE,
+                        ),
+                        TcpOptionsBuilder::default(),
+                    )
+                    .expect("create builder")
+                    .wrap_body(payload.as_slice().into_serializer())
+                };
+                let mut ser = make_tcp(I::SRC_IP, I::DST_IP, SRC_PORT, DST_PORT);
+                let actual = rewrite_and_serialize(DynTransportSerializer::new(&mut ser));
+                let expected = make_tcp(I::SRC_IP_2, I::DST_IP_2, SRC_PORT_2, DST_PORT_2)
+                    .serialize_vec_outer(&mut NetworkSerializationContext::default())
+                    .expect("serialize packet")
+                    .unwrap_b()
+                    .into_inner();
+                (actual, expected)
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(actual, expected);
     }
 
     #[ip_test(I)]

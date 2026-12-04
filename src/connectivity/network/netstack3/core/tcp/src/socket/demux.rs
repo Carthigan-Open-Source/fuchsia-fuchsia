@@ -23,7 +23,8 @@ use netstack3_base::{
     WeakDeviceIdentifier,
 };
 use netstack3_filter::{
-    FilterIpExt, SocketIngressFilterResult, SocketOpsFilter, TransportPacketSerializer,
+    DynamicTransportSerializer, FilterIpExt, SocketIngressFilterResult, SocketOpsFilter,
+    TransportPacketSerializer,
 };
 use netstack3_hashmap::hash_map;
 use netstack3_ip::socket::{IpSockCreationError, IpSocketArgs, MmsError};
@@ -1342,7 +1343,7 @@ pub(super) fn tcp_serialize_segment<'a, I, P>(
     header: &'a SegmentHeader,
     data: P,
     conn_addr: ConnIpAddr<I::Addr, NonZeroU16, NonZeroU16>,
-) -> impl TransportPacketSerializer<I, Buffer = EmptyBuf> + Debug + 'a
+) -> impl TransportPacketSerializer<I, Buffer = EmptyBuf> + DynamicTransportSerializer<I> + Debug + 'a
 where
     I: FilterIpExt,
     P: InnerPacketBuilder + Debug + Payload + SegmentablePayload + 'a,

@@ -37,7 +37,7 @@ use netstack3_base::{
     SocketError, StrongDeviceIdentifier, TxMetadataBindingsTypes, WeakDeviceIdentifier,
     ZonedAddressError,
 };
-use netstack3_filter::{FilterIpExt, TransportPacketSerializer};
+use netstack3_filter::{DynTransportSerializer, DynamicTransportSerializer, FilterIpExt};
 use netstack3_hashmap::{HashMap, HashSet};
 use netstack3_ip::socket::{
     DelegatedRouteResolutionOptions, DelegatedSendOptions, IpSock, IpSockCreateAndSendError,
@@ -1467,7 +1467,7 @@ pub trait DatagramSocketSpec: BindingsSyncTypes + Sized + 'static {
 
     /// The type of serializer returned by [`DatagramSocketSpec::make_packet`]
     /// for a given IP version and buffer type.
-    type Serializer<I: IpExt, B: BufferMut>: TransportPacketSerializer<I, Buffer = B>;
+    type Serializer<I: IpExt, B: BufferMut>: DynamicTransportSerializer<I>;
     /// The potential error for serializing a packet. For example, in UDP, this
     /// should be infallible but for ICMP, there will be an error if the input
     /// is not an echo request.
@@ -3380,7 +3380,7 @@ fn send_oneshot<
     let tx_metadata = core_ctx.convert_tx_meta(TxMetadata::new(id, send_token));
 
     core_ctx
-        .send_oneshot_ip_packet_with_fallible_serializer(
+        .send_oneshot_ip_packet_with_dyn_fallible_serializer(
             bindings_ctx,
             IpSocketArgs {
                 device: device.as_ref().map(|d| d.as_ref()),
@@ -4215,7 +4215,7 @@ where
             let tx_metadata = TxMetadata::<I, _, _>::new(id, send_token);
             match operation {
                 Operation::SendToThisStack((SendParams { socket, ip, options }, core_ctx)) => {
-                    let packet =
+                    let mut packet =
                         S::make_packet::<I, _>(body, &ip).map_err(SendError::SerializeError)?;
                     DatagramBoundStateContext::with_transport_context(core_ctx, |core_ctx| {
                         let tx_metadata = core_ctx.convert_tx_meta(tx_metadata);
@@ -4223,7 +4223,7 @@ where
                             .send_ip_packet(
                                 bindings_ctx,
                                 &socket,
-                                packet,
+                                DynTransportSerializer::new(&mut packet),
                                 // TODO(https://fxbug.dev/566314871): Support
                                 // UDP GSO.
                                 None,
@@ -4234,7 +4234,7 @@ where
                     })
                 }
                 Operation::SendToOtherStack((SendParams { socket, ip, options }, dual_stack)) => {
-                    let packet = S::make_packet::<I::OtherVersion, _>(body, &ip)
+                    let mut packet = S::make_packet::<I::OtherVersion, _>(body, &ip)
                         .map_err(SendError::SerializeError)?;
                     DualStackDatagramBoundStateContext::with_transport_context::<_, _>(
                         dual_stack,
@@ -4244,7 +4244,7 @@ where
                                 .send_ip_packet(
                                     bindings_ctx,
                                     &socket,
-                                    packet,
+                                    DynTransportSerializer::new(&mut packet),
                                     // TODO(https://fxbug.dev/566314871):
                                     // Support UDP GSO.
                                     None,
