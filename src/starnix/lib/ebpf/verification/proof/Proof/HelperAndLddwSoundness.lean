@@ -611,7 +611,7 @@ theorem visit_load64_backward
               rw [hmap_get] at hm
               exact hm
             intro l₁ l₂ s₁ s₂ ρ resActive isNullId st₁ st₂ hl₁ hl₂ hleak halloc hρ hrel
-            -- Extend `ρ` with `vctx0.counter ↦ ⟨BitVec.ofNat 64 st₁.world.nextAllocId⟩`:
+            -- Extend `ρ.mem` with `vctx0.counter ↦ ⟨BitVec.ofNat 64 st₁.world.nextAllocId⟩`:
             let newU64 : Std.U64 := ⟨BitVec.ofNat 64 st₁.world.nextAllocId⟩
             have hnew_toNat : newU64.bv.toNat = st₁.world.nextAllocId := by
               dsimp only [newU64]
@@ -621,9 +621,10 @@ theorem visit_load64_backward
                 (newId := newU64) hρ rfl (by rw [hnew_toNat]) (by rw [hnew_toNat]; omega)
                 (by rw [hnew_toNat]; omega)
             rw [← hcnt_c3] at hρ'
-            let ρ' := fun x => if x = vctx0.counter then newU64 else ρ x
+            let ρ' : IdRenaming :=
+              { ρ with mem := fun x => if x = vctx0.counter then newU64 else ρ.mem x }
             let rid := freshRuntimeId st₁.world.nextAllocId
-            have hrename_id : renameMemId ρ' id = rid := by
+            have hrename_id : renameMemId ρ'.mem id = rid := by
               rw [hid_eq, he3]
               simp only [renameMemId, renameNamespaceId, ρ', ↓reduceIte, rid, freshRuntimeId, newU64]
             let ptrVal := RuntimeVal.memPtr rid (MemoryOrigin.ofCore origin) none
@@ -650,7 +651,7 @@ theorem visit_load64_backward
               have hres_eq : n1.resources = ctx.resources := by rw [hres_n1, hn_eq]
               have hbm_eq : n1.array_bounds = ctx.array_bounds := by rw [hbm_n1, hn_eq]
               have hstk_eq : n1.stack = ctx.stack := by rw [hstk_n1, hn_eq]
-              have hag_sym : ∀ x : Std.U64, x.bv.toNat < vctx0.counter.bv.toNat → ρ x = ρ' x :=
+              have hag_sym : ∀ x : Std.U64, x.bv.toNat < vctx0.counter.bv.toNat → ρ.mem x = ρ'.mem x :=
                 fun x hx => (hag x hx).symm
               refine ⟨rfl, rfl, by simp [bumpWorldStep, hw'_eq], harr, hnull, hnd, ?_, ?_,
                 by simp [updateReg, show GENERAL_REGISTER_COUNT ≠ dst.val by omega, hr10_1],
@@ -1822,7 +1823,7 @@ theorem Type_match_parameter_type_ok_valid
 structure HelperCallAccRel
     (env : ExecEnv) (vCounter : Nat)
     (ctx : verifier.ComputationContext) (dPost : verifier.DataDependencies)
-    (ρ : Std.U64 → Std.U64) (resActive isNullId : MemoryId → Bool)
+    (ρ : IdRenaming) (resActive isNullId : MemoryId → Bool)
     (st₁ st₂ : MachineState)
     (next : verifier.ComputationContext)
     (stk₁ stk₂ : StackMem) (wrld₁ wrld₂ : WorldState) : Prop where
@@ -1842,7 +1843,7 @@ structure HelperCallAccRel
   live_iff : ∀ m : MemoryId,
     m ∈ wrld₁.liveResources ↔
       ∃ r ∈ next.resources.entries.val,
-        resActive (renameMemId ρ r) = true ∧ renameMemId ρ r = m
+        resActive (renameMemId ρ.mem r) = true ∧ renameMemId ρ.mem r = m
   stk_rel2 : ∀ slot < 64, DataDepsHasStack dPost slot = true →
     StackSlotRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen
       (stackSlotType next.stack slot) (stk₁ slot) (stk₂ slot)
@@ -1850,7 +1851,7 @@ structure HelperCallAccRel
 private theorem releasable_arg_unwrap_spec
     {env : ExecEnv} {vCounter : Nat}
     {ctx next : verifier.ComputationContext} {dPost : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {stk₁ stk₂ : StackMem} {wrld₁ wrld₂ : WorldState}
     {id2 : MemoryId} {inner : verifier.Type} {v₁ v₂ : RuntimeVal}
     (hacc : HelperCallAccRel env vCounter ctx dPost ρ resActive isNullId
@@ -1862,13 +1863,13 @@ private theorem releasable_arg_unwrap_spec
     memIdBounded vCounter id2 = true ∧
     TypeValid env vCounter inner ∧
     (∀ off, inner ≠ .PtrToStack off) ∧
-    (renameMemId ρ id2 ∈ wrld₁.liveResources) ∧
-    (wrld₁.liveResources.contains (renameMemId ρ id2) = true) ∧
-    (wrld₂.liveResources.contains (renameMemId ρ id2) = true) ∧
+    (renameMemId ρ.mem id2 ∈ wrld₁.liveResources) ∧
+    (wrld₁.liveResources.contains (renameMemId ρ.mem id2) = true) ∧
+    (wrld₂.liveResources.contains (renameMemId ρ.mem id2) = true) ∧
     checkAlive wrld₁.liveResources v₁ = none ∧
     checkAlive wrld₂.liveResources v₂ = none ∧
-    v₁.resourceId? = some (renameMemId ρ id2) ∧
-    v₂.resourceId? = some (renameMemId ρ id2) ∧
+    v₁.resourceId? = some (renameMemId ρ.mem id2) ∧
+    v₂.resourceId? = some (renameMemId ρ.mem id2) ∧
     TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen inner
       v₁.stripResource v₂.stripResource ∧
     (∀ (l : HostLayout) (regs : Nat → RuntimeVal) (preStk : StackMem)
@@ -1887,13 +1888,13 @@ private theorem releasable_arg_unwrap_spec
   · -- inner = PtrToMemory mid off sz orig
     rcases hargV with ⟨hid2B, hmidB, hpov⟩
     rcases hargRel with ⟨hact, _, o, hconc, hv1, hv2⟩
-    have hmem1 : renameMemId ρ id2 ∈ wrld₁.liveResources :=
+    have hmem1 : renameMemId ρ.mem id2 ∈ wrld₁.liveResources :=
       (hacc.live_iff _).mpr ⟨id2, hid2_in, hact, rfl⟩
-    have hmem2 : renameMemId ρ id2 ∈ wrld₂.liveResources := by
+    have hmem2 : renameMemId ρ.mem id2 ∈ wrld₂.liveResources := by
       rw [← hacc.wrld_eq]; exact hmem1
-    have hc1 : wrld₁.liveResources.contains (renameMemId ρ id2) = true :=
+    have hc1 : wrld₁.liveResources.contains (renameMemId ρ.mem id2) = true :=
       List.contains_iff_mem.mpr hmem1
-    have hc2 : wrld₂.liveResources.contains (renameMemId ρ id2) = true :=
+    have hc2 : wrld₂.liveResources.contains (renameMemId ρ.mem id2) = true :=
       List.contains_iff_mem.mpr hmem2
     subst hv1; subst hv2
     refine ⟨hid2B, ⟨hmidB, hpov⟩, (fun _ hc => by cases hc), hmem1, hc1, hc2,
@@ -1916,13 +1917,13 @@ private theorem releasable_arg_unwrap_spec
   · -- inner = PtrToStruct mid off sd
     rcases hargV with ⟨hid2B, hmidB, hpov, hsd⟩
     rcases hargRel with ⟨hact, _, _, o, hconc, hv1, hv2⟩
-    have hmem1 : renameMemId ρ id2 ∈ wrld₁.liveResources :=
+    have hmem1 : renameMemId ρ.mem id2 ∈ wrld₁.liveResources :=
       (hacc.live_iff _).mpr ⟨id2, hid2_in, hact, rfl⟩
-    have hmem2 : renameMemId ρ id2 ∈ wrld₂.liveResources := by
+    have hmem2 : renameMemId ρ.mem id2 ∈ wrld₂.liveResources := by
       rw [← hacc.wrld_eq]; exact hmem1
-    have hc1 : wrld₁.liveResources.contains (renameMemId ρ id2) = true :=
+    have hc1 : wrld₁.liveResources.contains (renameMemId ρ.mem id2) = true :=
       List.contains_iff_mem.mpr hmem1
-    have hc2 : wrld₂.liveResources.contains (renameMemId ρ id2) = true :=
+    have hc2 : wrld₂.liveResources.contains (renameMemId ρ.mem id2) = true :=
       List.contains_iff_mem.mpr hmem2
     subst hv1; subst hv2
     refine ⟨hid2B, ⟨hmidB, hpov, hsd⟩, (fun _ hc => by cases hc), hmem1, hc1, hc2,
@@ -1948,7 +1949,7 @@ private theorem mem_param_non_rel_rel2
     {l₁ l₂ : HostLayout}
     {ctx next next' : verifier.ComputationContext}
     {dPre dPost : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {stk₁ stk₂ : StackMem} {wrld₁ wrld₂ : WorldState}
     {mps : verifier.MemoryParameterSize} {sizeSpec : HelperMemSize}
     {inp out : Bool} {index : Std.Usize}
@@ -2135,7 +2136,7 @@ private theorem mem_param_non_rel_rel2
       · simp [matchOneHelperParam, checkAlive, RuntimeVal.resourceId?, hrsz2, hin_span]
     | true =>
       have hwo := hw_orig rfl
-      let buf' := writeBufSpanHelper wrld₁.bufBytes (.mem (renameMemId ρ mid)) o s.bv
+      let buf' := writeBufSpanHelper wrld₁.bufBytes (.mem (renameMemId ρ.mem mid)) o s.bv
         (env.helperBufWriteOracle wrld₁.stepCount index.val)
       refine ⟨stk₁, stk₂, { wrld₁ with bufBytes := buf' }, { wrld₂ with bufBytes := buf' },
         ?_, ?_, ?_⟩
@@ -2164,13 +2165,13 @@ theorem Type_match_parameter_type_rel2
     {vctx : verifier.VerificationContext}
     {ctx next next' : verifier.ComputationContext}
     {dPre dPost : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {stk₁ stk₂ : StackMem} {wrld₁ wrld₂ : WorldState}
     {argVal paramTy : verifier.Type} {paramSpec : HelperParamSpec}
     {index : Std.Usize} {v₁ v₂ : RuntimeVal}
     (hcctx : CallingContextFullMatches vctx.calling_context env)
     (hctx : CompCtxValid env vCounter ctx)
-    (hρ : RhoValid vCounter st₁.world.nextAllocId ρ)
+    (hρ : RhoValid vCounter st₁.world.nextAllocId ρ.mem)
     (hrel : StateRel2Deps env ctx dPre ρ resActive isNullId st₁ st₂)
     (hargs_live : ∀ j < numArgs, DataDepsHasReg dPre (j + 1) = true)
     (hparam : ParamTypeMatches env paramTy paramSpec)
@@ -2559,8 +2560,8 @@ theorem Type_match_parameter_type_rel2
             rcases hru with ⟨_, o, hconc_o, rfl, rfl⟩
             have ho0 : o = 0#64 := is_zero_64_sound hz hconc_o.1
             subst ho0
-            have hm_ren : memoryIdMatches schemaId (renameMemId ρ id2) = true := by
-              rw [renameMemId_matches_noVerif ρ id2 hid_nv]; exact hm_id
+            have hm_ren : memoryIdMatches schemaId (renameMemId ρ.mem id2) = true := by
+              rw [renameMemId_matches_noVerif ρ.mem id2 hid_nv]; exact hm_id
             exact ⟨rfl,
               by simp [matchOneHelperParam, checkAlive, RuntimeVal.resourceId?, hm_ren],
               by simp [matchOneHelperParam, checkAlive, RuntimeVal.resourceId?, hm_ren]⟩
@@ -2578,8 +2579,8 @@ theorem Type_match_parameter_type_rel2
             rcases hru with ⟨_, _, o, hconc_o, rfl, rfl⟩
             have ho0 : o = 0#64 := is_zero_64_sound hz hconc_o.1
             subst ho0
-            have hm_ren : memoryIdMatches schemaId (renameMemId ρ id2) = true := by
-              rw [renameMemId_matches_noVerif ρ id2 hid_nv]; exact hm_id
+            have hm_ren : memoryIdMatches schemaId (renameMemId ρ.mem id2) = true := by
+              rw [renameMemId_matches_noVerif ρ.mem id2 hid_nv]; exact hm_id
             exact ⟨rfl,
               by simp [matchOneHelperParam, checkAlive, RuntimeVal.resourceId?, hm_ren],
               by simp [matchOneHelperParam, checkAlive, RuntimeVal.resourceId?, hm_ren]⟩
@@ -2647,7 +2648,7 @@ theorem Type_match_parameter_type_rel2
             have ho_kn : off.unknown_mask = 0#u64 := (u64_eq_iff_bv _ _).mpr hu
             have ho0 : o = 0#64 := by rw [eq_value_of_known_64 ho_kn hconc_o.1, hv]
             subst ho0
-            rw [renameMemId_noVerif_id ρ hsd.1] at hca1 hca2 ⊢
+            rw [renameMemId_noVerif_id ρ.mem hsd.1] at hca1 hca2 ⊢
             exact ⟨stk₁, stk₂, wrld₁, wrld₂,
               by simp [matchOneHelperParam, hca1, hctx_opt, ContextObjSpec.matchesVal],
               by simp [matchOneHelperParam, hca2, hctx_opt, ContextObjSpec.matchesVal], hacc⟩
@@ -2657,7 +2658,7 @@ theorem Type_match_parameter_type_rel2
             have ho_kn : off.unknown_mask = 0#u64 := (u64_eq_iff_bv _ _).mpr hu
             have ho0 : o = 0#64 := by rw [eq_value_of_known_64 ho_kn hconc_o.1, hv]
             subst ho0
-            rw [renameMemId_noVerif_id ρ hnv] at hca1 hca2 ⊢
+            rw [renameMemId_noVerif_id ρ.mem hnv] at hca1 hca2 ⊢
             exact ⟨stk₁, stk₂, wrld₁, wrld₂,
               by simp [matchOneHelperParam, hca1, hctx_opt, ContextObjSpec.matchesVal],
               by simp [matchOneHelperParam, hca2, hctx_opt, ContextObjSpec.matchesVal], hacc⟩
@@ -2667,7 +2668,7 @@ theorem Type_match_parameter_type_rel2
             have ho_kn : off.unknown_mask = 0#u64 := (u64_eq_iff_bv _ _).mpr hu
             have ho0 : o = 0#64 := by rw [eq_value_of_known_64 ho_kn hconc_o.1, hv]
             subst ho0
-            rw [renameMemId_noVerif_id ρ hnv] at hca1 hca2 ⊢
+            rw [renameMemId_noVerif_id ρ.mem hnv] at hca1 hca2 ⊢
             have hep2 : wrld₂.arrayEpoch = st₁.world.arrayEpoch := by
               rw [← hacc.wrld_eq, hacc.arrayEpoch_eq]
             exact ⟨stk₁, stk₂, wrld₁, wrld₂,
@@ -2676,7 +2677,7 @@ theorem Type_match_parameter_type_rel2
           | PtrToEndArray aid =>
             rcases hconf with ⟨hnv, hctx_opt, _, _⟩
             rcases hargRel with ⟨_, rfl, rfl⟩
-            rw [renameMemId_noVerif_id ρ hnv] at hca1 hca2 ⊢
+            rw [renameMemId_noVerif_id ρ.mem hnv] at hca1 hca2 ⊢
             have hep2 : wrld₂.arrayEpoch = st₁.world.arrayEpoch := by
               rw [← hacc.wrld_eq, hacc.arrayEpoch_eq]
             exact ⟨stk₁, stk₂, wrld₁, wrld₂,
@@ -2710,11 +2711,11 @@ theorem Type_match_parameter_type_rel2
       · cases (Prod.mk.inj (ok_inj hm)).1
       · obtain ⟨hid2B, hinnerV, hnot_stk, hmem1, _, _, _, _, hrid1, hrid2, hstripRel, _⟩ :=
           releasable_arg_unwrap_spec hacc hargV hargRel hcont
-        have hmem2 : renameMemId ρ id2 ∈ wrld₂.liveResources := hacc.wrld_eq ▸ hmem1
-        have hhp_ren : memoryIdHasParent (renameMemId ρ id2) schemaId = true := by
+        have hmem2 : renameMemId ρ.mem id2 ∈ wrld₂.liveResources := hacc.wrld_eq ▸ hmem1
+        have hhp_ren : memoryIdHasParent (renameMemId ρ.mem id2) schemaId = true := by
           have hschB := memIdBounded_of_noVerif vCounter hid_nv
           have h := renameMemId_hasParent hρ hid2B hschB
-          rwa [renameMemId_noVerif_id ρ hid_nv, hhp] at h
+          rwa [renameMemId_noVerif_id ρ.mem hid_nv, hhp] at h
         obtain ⟨s1, s2, w1, w2, h1, h2, hacc'⟩ :=
           ih hidx_valid (fun off _ hc => False.elim (hnot_stk off hc))
             hacc hinnerV hstripRel hm
@@ -2740,16 +2741,16 @@ theorem Type_match_parameter_type_rel2
       · cases (Prod.mk.inj (ok_inj hm)).1
       · obtain ⟨hid2B, _, _, hmem1, _, _, _, _, _, _, _, _⟩ :=
           releasable_arg_unwrap_spec hacc hargV hargRel hcont
-        have hmem2 : renameMemId ρ id2 ∈ wrld₂.liveResources := hacc.wrld_eq ▸ hmem1
-        have hhp_ren : memoryIdHasParent (renameMemId ρ id2) schemaId = true := by
+        have hmem2 : renameMemId ρ.mem id2 ∈ wrld₂.liveResources := hacc.wrld_eq ▸ hmem1
+        have hhp_ren : memoryIdHasParent (renameMemId ρ.mem id2) schemaId = true := by
           have hschB := memIdBounded_of_noVerif vCounter hid_nv
           have h := renameMemId_hasParent hρ hid2B hschB
-          rwa [renameMemId_noVerif_id ρ hid_nv, hhp] at h
+          rwa [renameMemId_noVerif_id ρ.mem hid_nv, hhp] at h
         obtain ⟨_, is_new, hrem_eq, his_valid, hrem_mem, _⟩ :=
           IdSet_remove_spec hacc.res_valid id2
         obtain ⟨hnodup', hlive'⟩ := StateRel2Deps_remove_active_resource
           hρ hacc.res_valid hid2B hacc.live_nodup hacc.live_iff hrem_mem
-        let rid := renameMemId ρ id2
+        let rid := renameMemId ρ.mem id2
         let w₁' := { wrld₁ with liveResources := wrld₁.liveResources.erase rid }
         let w₂' := { wrld₂ with liveResources := wrld₂.liveResources.erase rid }
         have hw'_eq : w₁' = w₂' := by dsimp only [w₁', w₂']; rw [hacc.wrld_eq]
@@ -3027,12 +3028,12 @@ theorem call_external_loop_sound
     {ctx next nextOut : verifier.ComputationContext}
     {vctx : verifier.VerificationContext}
     {dPre dPost : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState}
     {sigArgs : alloc.vec.Vec verifier.Type} {specArgs : List HelperParamSpec}
     (hcctx : CallingContextFullMatches vctx.calling_context env)
     (hctx : CompCtxValid env vCounter ctx)
-    (hρ : RhoValid vCounter st₁.world.nextAllocId ρ)
+    (hρ : RhoValid vCounter st₁.world.nextAllocId ρ.mem)
     (hrel : StateRel2Deps env ctx dPre ρ resActive isNullId st₁ st₂)
     (hle5 : sigArgs.val.length ≤ 5)
     (hforall : List.Forall₂ (ParamTypeMatches env) sigArgs.val specArgs)
@@ -3636,7 +3637,7 @@ private theorem resolve_ptr_return_sound
     {ctx next next' : verifier.ComputationContext}
     {vctx vctx' : verifier.VerificationContext}
     {dPre : verifier.DataDependencies}
-    {ρ0 ρ_in : Std.U64 → Std.U64} {resActive0 isNullId0 : MemoryId → Bool}
+    {ρ0 : IdRenaming} {ρ_in : Std.U64 → Std.U64} {resActive0 isNullId0 : MemoryId → Bool}
     {st₁ st₂ : MachineState}
     {innerT t_ptr : verifier.Type} {innerS : HelperPtrReturnKind}
     (hpm : PtrReturnTypeMatches env innerT innerS)
@@ -3838,7 +3839,7 @@ theorem resolve_return_value_sound
     {ctx next1 next2 : verifier.ComputationContext}
     {vctx1 vctx2 : verifier.VerificationContext}
     {dPre : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {wrldBounds₁ wrldBounds₂ : WorldState}
     {retTy retVal : verifier.Type} {retSpec : HelperReturnSpec}
     (hret : ReturnTypeMatches env retTy retSpec)
@@ -3847,7 +3848,7 @@ theorem resolve_return_value_sound
     (hctx : CompCtxValid env vctx1.counter.bv.toNat ctx)
     (hnext1 : CompCtxValid env vctx1.counter.bv.toNat next1)
     (hrel : StateRel2Deps env ctx dPre ρ resActive isNullId st₁ st₂)
-    (hρ : RhoValid vctx1.counter.bv.toNat wrldBounds₁.nextAllocId ρ)
+    (hρ : RhoValid vctx1.counter.bv.toNat wrldBounds₁.nextAllocId ρ.mem)
     (halloc3 : wrldBounds₁.nextAllocId + 3 < 2 ^ 63)
     (hwb_eq : wrldBounds₁ = wrldBounds₂)
     (_hwb_arr : ∀ id, wrldBounds₁.arrayLen id (wrldBounds₁.arrayEpoch id) ≤ 0xFFFF_FFFF#64)
@@ -3857,11 +3858,11 @@ theorem resolve_return_value_sound
     (hwb_live : ∀ m : MemoryId,
       m ∈ wrldBounds₁.liveResources ↔
         ∃ r ∈ next1.resources.entries.val,
-          resActive (renameMemId ρ r) = true ∧ renameMemId ρ r = m)
+          resActive (renameMemId ρ.mem r) = true ∧ renameMemId ρ.mem r = m)
     (hres : verifier.ComputationContext.resolve_return_value ctx vctx1 retTy next1 =
       ok (.Ok retVal, vctx2, next2)) :
     ∃ (r0Val₁ r0Val₂ : RuntimeVal) (wrldFinal₁ wrldFinal₂ : WorldState)
-      (ρ' : Std.U64 → Std.U64) (resActive' isNullId' : MemoryId → Bool),
+      (ρ' : IdRenaming) (resActive' isNullId' : MemoryId → Bool),
       evalHelperReturn env s₁ st₁.regs helperIdx retSpec wrldBounds₁ =
         some (r0Val₁, wrldFinal₁) ∧
       evalHelperReturn env s₂ st₂.regs helperIdx retSpec wrldBounds₂ =
@@ -3871,19 +3872,19 @@ theorem resolve_return_value_sound
       wrldFinal₁.arrayLen = wrldBounds₁.arrayLen ∧
       wrldFinal₁.structFieldNull = wrldBounds₁.structFieldNull ∧
       wrldFinal₁.nextAllocId ≤ wrldBounds₁.nextAllocId + 3 ∧
-      RhoValid vctx2.counter.bv.toNat wrldFinal₁.nextAllocId ρ' ∧
-      (∀ x : Std.U64, x.bv.toNat < vctx1.counter.bv.toNat → ρ x = ρ' x) ∧
+      RhoValid vctx2.counter.bv.toNat wrldFinal₁.nextAllocId ρ'.mem ∧
+      (∀ x : Std.U64, x.bv.toNat < vctx1.counter.bv.toNat → ρ.mem x = ρ'.mem x) ∧
       (∀ m : MemoryId, memIdBounded vctx1.counter.bv.toNat m = true →
-        resActive (renameMemId ρ m) = resActive' (renameMemId ρ' m)) ∧
+        resActive (renameMemId ρ.mem m) = resActive' (renameMemId ρ'.mem m)) ∧
       (∀ m : MemoryId, memIdBounded vctx1.counter.bv.toNat m = true →
-        isNullId (renameMemId ρ m) = isNullId' (renameMemId ρ' m)) ∧
+        isNullId (renameMemId ρ.mem m) = isNullId' (renameMemId ρ'.mem m)) ∧
       (∀ m : MemoryId, m.namespace ≠ .Verification →
         isNullId' m = wrldFinal₁.structFieldNull m) ∧
       wrldFinal₁.liveResources.Nodup ∧
       (∀ m : MemoryId,
         m ∈ wrldFinal₁.liveResources ↔
           ∃ r ∈ next2.resources.entries.val,
-            resActive' (renameMemId ρ' r) = true ∧ renameMemId ρ' r = m) ∧
+            resActive' (renameMemId ρ'.mem r) = true ∧ renameMemId ρ'.mem r = m) ∧
       TypeRel2 env ρ' resActive' isNullId' wrldFinal₁.arrayEpoch wrldFinal₁.arrayLen retVal r0Val₁ r0Val₂ := by
   subst hwb_eq
   rcases ReturnTypeMatches_inv hret with
@@ -3941,7 +3942,7 @@ theorem resolve_return_value_sound
       ⟨sz, rawId, rawSz, rawOrig, rfl, rfl, _, hren, horig, hsz⟩ |
       ⟨rfl, rfl, rawId, sd, rfl, _, hren, hsd⟩
     · refine ⟨.memPtr ptrId orig none sz 0#64, .memPtr ptrId orig none sz 0#64,
-        wrldF, wrldF, ρ_out, resActive, isNullId,
+        wrldF, wrldF, { ρ with mem := ρ_out }, resActive, isNullId,
         ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF]; omega, hρ_out, hag_out,
         (fun m hm => by rw [renameMemId_congr hag_out hm]),
         (fun m hm => by rw [renameMemId_congr hag_out hm]),
@@ -3953,7 +3954,7 @@ theorem resolve_return_value_sound
       · simp only [evalHelperReturn_pointer_eq, Option.isSome, Bool.false_eq_true, ↓reduceIte, Nat.add_zero]
         rw [hev2]; simp [wrldF]
     · refine ⟨.structPtr ptrId none 0#64, .structPtr ptrId none 0#64,
-        wrldF, wrldF, ρ_out, resActive, isNullId,
+        wrldF, wrldF, { ρ with mem := ρ_out }, resActive, isNullId,
         ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF]; omega, hρ_out, hag_out,
         (fun m hm => by rw [renameMemId_congr hag_out hm]),
         (fun m hm => by rw [renameMemId_congr hag_out hm]),
@@ -3994,8 +3995,8 @@ theorem resolve_return_value_sound
         RhoValid_extend (rt' := N + 1) (oldId := vctx1.counter) (newId := relU64)
           hρ rfl (by omega) (by omega) (by omega)
       rw [← hvc1_cnt] at hρ1
-      let ρ1 := fun x => if x = vctx1.counter then relU64 else ρ x
-      have hag1_sym : ∀ x : Std.U64, x.bv.toNat < vctx1.counter.bv.toNat → ρ x = ρ1 x :=
+      let ρ1 := fun x => if x = vctx1.counter then relU64 else ρ.mem x
+      have hag1_sym : ∀ x : Std.U64, x.bv.toNat < vctx1.counter.bv.toNat → ρ.mem x = ρ1 x :=
         fun x hx => (hag1 x hx).symm
       have hmiB : memIdBounded vc1.counter.bv.toNat mi = true := by
         rw [hmi_eq]; simp only [memIdBounded, decide_eq_true_eq]; omega
@@ -4006,7 +4007,7 @@ theorem resolve_return_value_sound
       obtain ⟨ρ_out, ptrId, orig, bufSz?, _, _, rfl, hρ_out, hag_out, hev1, hev2, hshape⟩ :=
         resolve_ptr_return_sound (baseAllocIdx := N + 1) hpm hidx_map hidx_mem hctx hrel hρ1
           (Nat.le_refl _) (by omega) hres_in
-      have hag_all : ∀ x : Std.U64, x.bv.toNat < vctx1.counter.bv.toNat → ρ x = ρ_out x :=
+      have hag_all : ∀ x : Std.U64, x.bv.toNat < vctx1.counter.bv.toNat → ρ.mem x = ρ_out x :=
         fun x hx => (hag1_sym x hx).trans (hag_out x (by omega))
       let rid := memoryIdPrepend (freshRuntimeId N) relId
       have hrid_def : rid = verifier.MemoryId.mk .Verification relU64 (some relId) := rfl
@@ -4015,14 +4016,14 @@ theorem resolve_return_value_sound
             renameMemId_noVerif_id ρ1 hnoV, hmi_eq]
         simp only [renameMemId, renameNamespaceId, ↓reduceIte, rid, freshRuntimeId, relU64]
       have hrid_ne_old : ∀ m : MemoryId, memIdBounded vctx1.counter.bv.toNat m = true →
-          rid ≠ renameMemId ρ m :=
+          rid ≠ renameMemId ρ.mem m :=
         fun m hm => freshMemId_root_ne_renamed hρ (Nat.le_refl _) (by omega) hm
       let resActive' : MemoryId → Bool := fun m => if m = rid then true else resActive m
       have hres_agree : ∀ m : MemoryId, memIdBounded vctx1.counter.bv.toNat m = true →
-          resActive (renameMemId ρ m) = resActive' (renameMemId ρ_out m) := by
+          resActive (renameMemId ρ.mem m) = resActive' (renameMemId ρ_out m) := by
         intro m hm
         rw [← renameMemId_congr hag_all hm]
-        have hne : renameMemId ρ m ≠ rid := (hrid_ne_old m hm).symm
+        have hne : renameMemId ρ.mem m ≠ rid := (hrid_ne_old m hm).symm
         simp [resActive', hne]
       have hrid_notin : rid ∉ wrldBounds₁.liveResources := by
         intro hmem
@@ -4057,7 +4058,7 @@ theorem resolve_return_value_sound
         ⟨sz, rawId, rawSz, rawOrig, rfl, rfl, _, hren, horig, hsz⟩ |
         ⟨rfl, rfl, rawId, sd, rfl, _, hren, hsd⟩
       · refine ⟨.memPtr ptrId orig (some rid) sz 0#64, .memPtr ptrId orig (some rid) sz 0#64,
-          wrldF, wrldF, ρ_out, resActive', isNullId,
+          wrldF, wrldF, { ρ with mem := ρ_out }, resActive', isNullId,
           ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
           hres_agree, (fun m hm => by rw [renameMemId_congr hag_all hm]),
           hwb_null, hnodupF, hliveF,
@@ -4071,7 +4072,7 @@ theorem resolve_return_value_sound
           simp only [evalHelperReturn_pointer_eq, Option.isSome, Bool.false_eq_true, ↓reduceIte, Nat.add_zero]
           rw [hev2]; simp [wrldF, rid, N]
       · refine ⟨.structPtr ptrId (some rid) 0#64, .structPtr ptrId (some rid) 0#64,
-          wrldF, wrldF, ρ_out, resActive', isNullId,
+          wrldF, wrldF, { ρ with mem := ρ_out }, resActive', isNullId,
           ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
           hres_agree, (fun m hm => by rw [renameMemId_congr hag_all hm]),
           hwb_null, hnodupF, hliveF,
@@ -4109,8 +4110,8 @@ theorem resolve_return_value_sound
         RhoValid_extend (rt' := N + 1) (oldId := vctx1.counter) (newId := nullU64)
           hρ rfl (by omega) (by omega) (by omega)
       rw [← hvc1_cnt] at hρ1
-      let ρ1 := fun x => if x = vctx1.counter then nullU64 else ρ x
-      have hag1_sym : ∀ x : Std.U64, x.bv.toNat < vctx1.counter.bv.toNat → ρ x = ρ1 x :=
+      let ρ1 := fun x => if x = vctx1.counter then nullU64 else ρ.mem x
+      have hag1_sym : ∀ x : Std.U64, x.bv.toNat < vctx1.counter.bv.toNat → ρ.mem x = ρ1 x :=
         fun x hx => (hag1 x hx).symm
       have hnullB1 : memIdBounded vc1.counter.bv.toNat nullId = true := by
         rw [hnull_eq]; simp only [memIdBounded, decide_eq_true_eq]; omega
@@ -4118,22 +4119,22 @@ theorem resolve_return_value_sound
         resolve_ptr_return_sound (baseAllocIdx := N + 1) hpm hidx_map hidx_mem hctx hrel hρ1
           (Nat.le_refl _) (by omega) hres_in
       subst next_out
-      have hag_all : ∀ x : Std.U64, x.bv.toNat < vctx1.counter.bv.toNat → ρ x = ρ_out x :=
+      have hag_all : ∀ x : Std.U64, x.bv.toNat < vctx1.counter.bv.toNat → ρ.mem x = ρ_out x :=
         fun x hx => (hag1_sym x hx).trans (hag_out x (by omega))
       let nullRt := freshRuntimeId N
       have hren_null : renameMemId ρ_out nullId = nullRt := by
         rw [← renameMemId_congr hag_out hnullB1, hnull_eq]
         simp only [renameMemId, renameNamespaceId, ↓reduceIte, nullRt, freshRuntimeId, nullU64]
       have hnull_ne_old : ∀ m : MemoryId, memIdBounded vctx1.counter.bv.toNat m = true →
-          nullRt ≠ renameMemId ρ m :=
+          nullRt ≠ renameMemId ρ.mem m :=
         fun m hm => freshMemId_root_ne_renamed hρ (Nat.le_refl _) (by omega) hm
       let isNull := env.helperNullOracle wrldBounds₁.stepCount helperIdx
       let isNullId' : MemoryId → Bool := fun m => if m = nullRt then isNull else isNullId m
       have hnull_agree : ∀ m : MemoryId, memIdBounded vctx1.counter.bv.toNat m = true →
-          isNullId (renameMemId ρ m) = isNullId' (renameMemId ρ_out m) := by
+          isNullId (renameMemId ρ.mem m) = isNullId' (renameMemId ρ_out m) := by
         intro m hm
         rw [← renameMemId_congr hag_all hm]
-        have hne : renameMemId ρ m ≠ nullRt := (hnull_ne_old m hm).symm
+        have hne : renameMemId ρ.mem m ≠ nullRt := (hnull_ne_old m hm).symm
         simp [isNullId', hne]
       have hnull_nonverif : ∀ m : MemoryId, m.namespace ≠ .Verification →
           isNullId' m = wrldBounds₁.structFieldNull m := by
@@ -4160,7 +4161,7 @@ theorem resolve_return_value_sound
         ⟨rfl, rfl, rawId, sd, rfl, _, hren, hsd⟩
       · cases hisNull : isNull
         · refine ⟨.memPtr ptrId orig none sz 0#64, .memPtr ptrId orig none sz 0#64,
-            wrldF, wrldF, ρ_out, resActive, isNullId',
+            wrldF, wrldF, { ρ with mem := ρ_out }, resActive, isNullId',
             ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
             (fun m hm => by rw [renameMemId_congr hag_all hm]), hnull_agree,
             hnull_nonverif, hwb_nodup, hliveF, ?_⟩
@@ -4173,7 +4174,7 @@ theorem resolve_return_value_sound
           · simp only [TypeRel2, hren_null, isNullId', ↓reduceIte, hisNull, Bool.false_eq_true]
             exact ⟨ptrOffsetValid_knownZero, 0#64, concretizesScalar64Rel2_known 0#u64,
               by rw [hren, horig, hsz], by rw [hren, horig, hsz]⟩
-        · refine ⟨.scalar 0#64, .scalar 0#64, wrldF, wrldF, ρ_out, resActive, isNullId',
+        · refine ⟨.scalar 0#64, .scalar 0#64, wrldF, wrldF, { ρ with mem := ρ_out }, resActive, isNullId',
             ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
             (fun m hm => by rw [renameMemId_congr hag_all hm]), hnull_agree,
             hnull_nonverif, hwb_nodup, hliveF, ?_⟩
@@ -4186,7 +4187,7 @@ theorem resolve_return_value_sound
           · simp [TypeRel2, hren_null, isNullId', hisNull, nullInnerInactive]
       · cases hisNull : isNull
         · refine ⟨.structPtr ptrId none 0#64, .structPtr ptrId none 0#64,
-            wrldF, wrldF, ρ_out, resActive, isNullId',
+            wrldF, wrldF, { ρ with mem := ρ_out }, resActive, isNullId',
             ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
             (fun m hm => by rw [renameMemId_congr hag_all hm]), hnull_agree,
             hnull_nonverif, hwb_nodup, hliveF, ?_⟩
@@ -4199,7 +4200,7 @@ theorem resolve_return_value_sound
           · simp only [TypeRel2, hren_null, isNullId', ↓reduceIte, hisNull, Bool.false_eq_true]
             exact ⟨ptrOffsetValid_knownZero, hsd, 0#64, concretizesScalar64Rel2_known 0#u64,
               by rw [hren], by rw [hren]⟩
-        · refine ⟨.scalar 0#64, .scalar 0#64, wrldF, wrldF, ρ_out, resActive, isNullId',
+        · refine ⟨.scalar 0#64, .scalar 0#64, wrldF, wrldF, { ρ with mem := ρ_out }, resActive, isNullId',
             ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
             (fun m hm => by rw [renameMemId_congr hag_all hm]), hnull_agree,
             hnull_nonverif, hwb_nodup, hliveF, ?_⟩
@@ -4251,8 +4252,8 @@ theorem resolve_return_value_sound
           RhoValid_extend (rt' := N + 1) (oldId := vctx1.counter) (newId := nullU64)
             hρ rfl (by omega) (by omega) (by omega)
         rw [← hvc1_cnt] at hρ1
-        let ρ1 := fun x => if x = vctx1.counter then nullU64 else ρ x
-        have hag1_sym : ∀ x : Std.U64, x.bv.toNat < vctx1.counter.bv.toNat → ρ x = ρ1 x :=
+        let ρ1 := fun x => if x = vctx1.counter then nullU64 else ρ.mem x
+        have hag1_sym : ∀ x : Std.U64, x.bv.toNat < vctx1.counter.bv.toNat → ρ.mem x = ρ1 x :=
           fun x hx => (hag1 x hx).symm
         let relU64 : Std.U64 := ⟨BitVec.ofNat 64 (N + 1)⟩
         have hrelU64_nat : relU64.bv.toNat = N + 1 := by
@@ -4277,7 +4278,7 @@ theorem resolve_return_value_sound
             (Nat.le_refl _) (by omega) hres_in
         have hag_from_1 : ∀ x : Std.U64, x.bv.toNat < vc1.counter.bv.toNat → ρ1 x = ρ_out x :=
           fun x hx => (hag2_sym x hx).trans (hag_out x (by omega))
-        have hag_all : ∀ x : Std.U64, x.bv.toNat < vctx1.counter.bv.toNat → ρ x = ρ_out x :=
+        have hag_all : ∀ x : Std.U64, x.bv.toNat < vctx1.counter.bv.toNat → ρ.mem x = ρ_out x :=
           fun x hx => (hag1_sym x hx).trans (hag_from_1 x (by omega))
         let nullRt := freshRuntimeId N
         have hren_null : renameMemId ρ_out nullId = nullRt := by
@@ -4290,25 +4291,25 @@ theorem resolve_return_value_sound
               renameMemId_noVerif_id ρ2 hnoV, hmi_eq]
           simp only [renameMemId, renameNamespaceId, ↓reduceIte, rid, freshRuntimeId, relU64]
         have hnull_ne_old : ∀ m : MemoryId, memIdBounded vctx1.counter.bv.toNat m = true →
-            nullRt ≠ renameMemId ρ m :=
+            nullRt ≠ renameMemId ρ.mem m :=
           fun m hm => freshMemId_root_ne_renamed hρ (Nat.le_refl _) (by omega) hm
         have hrid_ne_old : ∀ m : MemoryId, memIdBounded vctx1.counter.bv.toNat m = true →
-            rid ≠ renameMemId ρ m :=
+            rid ≠ renameMemId ρ.mem m :=
           fun m hm => freshMemId_root_ne_renamed hρ (by omega) (by omega) hm
         let isNull := env.helperNullOracle wrldBounds₁.stepCount helperIdx
         let isNullId' : MemoryId → Bool := fun m => if m = nullRt then isNull else isNullId m
         let resActive' : MemoryId → Bool := fun m => if m = rid then !isNull else resActive m
         have hnull_agree : ∀ m : MemoryId, memIdBounded vctx1.counter.bv.toNat m = true →
-            isNullId (renameMemId ρ m) = isNullId' (renameMemId ρ_out m) := by
+            isNullId (renameMemId ρ.mem m) = isNullId' (renameMemId ρ_out m) := by
           intro m hm
           rw [← renameMemId_congr hag_all hm]
-          have hne : renameMemId ρ m ≠ nullRt := (hnull_ne_old m hm).symm
+          have hne : renameMemId ρ.mem m ≠ nullRt := (hnull_ne_old m hm).symm
           simp [isNullId', hne]
         have hres_agree : ∀ m : MemoryId, memIdBounded vctx1.counter.bv.toNat m = true →
-            resActive (renameMemId ρ m) = resActive' (renameMemId ρ_out m) := by
+            resActive (renameMemId ρ.mem m) = resActive' (renameMemId ρ_out m) := by
           intro m hm
           rw [← renameMemId_congr hag_all hm]
-          have hne : renameMemId ρ m ≠ rid := (hrid_ne_old m hm).symm
+          have hne : renameMemId ρ.mem m ≠ rid := (hrid_ne_old m hm).symm
           simp [resActive', hne]
         have hnull_nonverif : ∀ m : MemoryId, m.namespace ≠ .Verification →
             isNullId' m = wrldBounds₁.structFieldNull m := by
@@ -4348,7 +4349,7 @@ theorem resolve_return_value_sound
             ⟨sz, rawId, rawSz, rawOrig, rfl, rfl, _, hren, horig, hsz⟩ |
             ⟨rfl, rfl, rawId, sd, rfl, _, hren, hsd⟩
           · refine ⟨.memPtr ptrId orig (some rid) sz 0#64, .memPtr ptrId orig (some rid) sz 0#64,
-              wrldF, wrldF, ρ_out, resActive', isNullId',
+              wrldF, wrldF, { ρ with mem := ρ_out }, resActive', isNullId',
               ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
               hres_agree, hnull_agree, hnull_nonverif, hnodupF, hliveF, ?_⟩
             · dsimp only [isNull, N] at hisNull hev1
@@ -4364,7 +4365,7 @@ theorem resolve_return_value_sound
                 concretizesScalar64Rel2_known 0#u64,
                 by rw [hren, hren_rel, horig, hsz], by rw [hren, hren_rel, horig, hsz]⟩
           · refine ⟨.structPtr ptrId (some rid) 0#64, .structPtr ptrId (some rid) 0#64,
-              wrldF, wrldF, ρ_out, resActive', isNullId',
+              wrldF, wrldF, { ρ with mem := ρ_out }, resActive', isNullId',
               ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
               hres_agree, hnull_agree, hnull_nonverif, hnodupF, hliveF, ?_⟩
             · dsimp only [isNull, N] at hisNull hev1
@@ -4400,7 +4401,7 @@ theorem resolve_return_value_sound
           rcases hshape with
             ⟨sz, rawId, rawSz, rawOrig, rfl, rfl, _, _, _, _⟩ |
             ⟨rfl, rfl, rawId, sd, rfl, _, _, _⟩
-          · refine ⟨.scalar 0#64, .scalar 0#64, wrldF, wrldF, ρ_out, resActive', isNullId',
+          · refine ⟨.scalar 0#64, .scalar 0#64, wrldF, wrldF, { ρ with mem := ρ_out }, resActive', isNullId',
               ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
               hres_agree, hnull_agree, hnull_nonverif, hwb_nodup, hliveF, ?_⟩
             · dsimp only [isNull, N] at hisNull hev1
@@ -4412,7 +4413,7 @@ theorem resolve_return_value_sound
               rw [Nat.add_assoc, show 1 + 1 = 2 from rfl, hev2]
               simp [hisNull, wrldF, N]
             · simp [TypeRel2, hren_null, isNullId', hisNull, nullInnerInactive, hren_rel, resActive']
-          · refine ⟨.scalar 0#64, .scalar 0#64, wrldF, wrldF, ρ_out, resActive', isNullId',
+          · refine ⟨.scalar 0#64, .scalar 0#64, wrldF, wrldF, { ρ with mem := ρ_out }, resActive', isNullId',
               ?_, ?_, rfl, rfl, rfl, rfl, by dsimp [wrldF, N]; omega, hρ_out, hag_all,
               hres_agree, hnull_agree, hnull_nonverif, hwb_nodup, hliveF, ?_⟩
             · dsimp only [isNull, N] at hisNull hev1
@@ -4666,7 +4667,7 @@ theorem visit_callExternal_backward
                 rw [← ht_cnt]; exact hchildren succ hmem_succ
               refine ⟨rfl, htrk_ctx, hvback_eq, ?_⟩
               intro l₁ l₂ s₁ s₂ ρ resActive isNullId st₁ st₂ hl₁ hl₂ hleak halloc hρ hrel
-              have hρ_vc1 : RhoValid vc1.counter.bv.toNat st₁.world.nextAllocId ρ := by
+              have hρ_vc1 : RhoValid vc1.counter.bv.toNat st₁.world.nextAllocId ρ.mem := by
                 rw [he3]; exact hρ
               -- Initial accumulator at `n`:
               have hacc0 : HelperCallAccRel env vc1.counter.bv.toNat ctx dPost ρ resActive isNullId
@@ -4727,7 +4728,7 @@ theorem visit_callExternal_backward
               have hwb_live : ∀ m : MemoryId,
                   m ∈ wrldBounds₁.liveResources ↔
                     ∃ r ∈ next1.resources.entries.val,
-                      resActive (renameMemId ρ r) = true ∧ renameMemId ρ r = m := by
+                      resActive (renameMemId ρ.mem r) = true ∧ renameMemId ρ.mem r = m := by
                 intro m
                 rw [hres_n1]
                 dsimp only [wrldBounds₁, applyArrayBoundsInvalidation]

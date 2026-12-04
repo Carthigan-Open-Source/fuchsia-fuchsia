@@ -1333,14 +1333,14 @@ theorem Stack_set_null_spec {env : ExecEnv} {vCounter : Nat}
     · simp [hbit, pureTypeSetNull]
 
 theorem Stack_set_null_rel2
-    {env : ExecEnv} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {self s' : verifier.Stack} {null_id : MemoryId} {is_null : Bool}
     {stk₁ stk₂ : Nat → StackSlot}
     (hslot_eq : ∀ slot < 64,
       stackSlotType s' slot = pureTypeSetNull (stackSlotType self slot) null_id is_null)
-    (hnullEq : isNullId (renameMemId ρ null_id) = is_null)
+    (hnullEq : isNullId (renameMemId ρ.mem null_id) = is_null)
     (hrel : ∀ slot < 64,
       StackSlotRel2 env ρ resActive isNullId arrayEpoch arrayLen (stackSlotType self slot) (stk₁ slot) (stk₂ slot)) :
     ∀ slot < 64,
@@ -1592,7 +1592,7 @@ theorem Type_is_array_ptr_spec (t : verifier.Type) :
     a helper sets `invalidate_array_bounds = true` after `verifier.rs` clears
     all packet/array pointers from registers and stack). -/
 theorem TypeRel2_congr_array_of_not_arrayPtr {env : ExecEnv}
-    {ρ : Std.U64 → Std.U64}
+    {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool}
     {ep₁ ep₂ : MemoryId → Nat}
     {arr₁ arr₂ : MemoryId → Nat → BitVec 64}
@@ -1610,7 +1610,7 @@ theorem TypeRel2_congr_array_of_not_arrayPtr {env : ExecEnv}
   | NullOr nullId inner ih =>
     simp only [pureIsArrayPtr] at hnot
     unfold TypeRel2 at hrel ⊢
-    by_cases hn : isNullId (renameMemId ρ nullId)
+    by_cases hn : isNullId (renameMemId ρ.mem nullId)
     · simp only [hn, ↓reduceIte] at hrel ⊢; exact hrel
     · simp only [hn, Bool.false_eq_true, ↓reduceIte] at hrel ⊢
       exact ih hnot hrel
@@ -1618,7 +1618,7 @@ theorem TypeRel2_congr_array_of_not_arrayPtr {env : ExecEnv}
 
 /-- Stack-slot analogue of `TypeRel2_congr_array_of_not_arrayPtr`. -/
 theorem StackSlotRel2_congr_array_of_not_arrayPtr {env : ExecEnv}
-    {ρ : Std.U64 → Std.U64}
+    {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool}
     {ep₁ ep₂ : MemoryId → Nat}
     {arr₁ arr₂ : MemoryId → Nat → BitVec 64}
@@ -1631,7 +1631,7 @@ theorem StackSlotRel2_congr_array_of_not_arrayPtr {env : ExecEnv}
   | NullOr nullId inner ih =>
     simp only [pureIsArrayPtr] at hnot
     unfold StackSlotRel2 at hrel ⊢
-    by_cases hn : isNullId (renameMemId ρ nullId)
+    by_cases hn : isNullId (renameMemId ρ.mem nullId)
     · simp only [hn, ↓reduceIte] at hrel ⊢; exact hrel
     · simp only [hn, Bool.false_eq_true, ↓reduceIte] at hrel ⊢
       exact ih hnot hrel
@@ -2376,7 +2376,7 @@ theorem Stack_read_data_ptr_spec {env : ExecEnv} {vCounter : Nat}
           exact ⟨.Err .StackAccessOutOfBounds, rfl, fun _ h => by cases h⟩
 
 theorem Stack_read_data_ptr_rel2 {env : ExecEnv} {vCounter : Nat}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {self : verifier.Stack} (hs : StackValid env vCounter self)
     {stk₁ stk₂ : StackMem}
@@ -2558,14 +2558,14 @@ private theorem subword_aligned_fit {subIdx : Nat} (hsub : subIdx < 8) (w : Data
   cases w <;> (simp only [DataWidth.bytes] at hal ⊢; omega)
 
 private theorem TypeRel2_ptr_nonscalar_eq {env : ExecEnv} {vCounter : Nat}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {t : verifier.Type} {v₁ v₂ : RuntimeVal}
     (ht : TypeValid env vCounter t)
     (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen t v₁ v₂)
     (hnonnull : match t with
       | .ScalarValue _ => False
-      | .NullOr nullId _ => isNullId (renameMemId ρ nullId) = false
+      | .NullOr nullId _ => isNullId (renameMemId ρ.mem nullId) = false
       | _ => True) :
     v₁ = v₂ ∧ v₁.isScalar = false := by
   induction t with
@@ -2645,7 +2645,7 @@ theorem Stack_load_spec {env : ExecEnv} {vCounter : Nat}
         · exact ⟨.Err .UninitializedStackRead, rfl, fun _ h => by cases h⟩
 
 theorem Stack_load_rel2 {env : ExecEnv} {vCounter : Nat}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {self : verifier.Stack} (hs : StackValid env vCounter self)
     {stk₁ stk₂ : StackMem}
@@ -2864,7 +2864,7 @@ theorem Stack_load_rel2 {env : ExecEnv} {vCounter : Nat}
           cases ok_inj hok
           rcases htOut_valid with ⟨_, hshape, _⟩
           unfold StackSlotRel2 at hslot_rel
-          by_cases hn : isNullId (renameMemId ρ nullId)
+          by_cases hn : isNullId (renameMemId ρ.mem nullId)
           · simp only [hn, ↓reduceIte] at hslot_rel
             rcases hslot_rel with ⟨hinact, hs1, hs2⟩
             refine ⟨.scalar 0#64, .scalar 0#64, ?_, ?_, ?_⟩
@@ -3052,7 +3052,7 @@ theorem Stack_store_spec {env : ExecEnv} {vCounter : Nat}
           simp
 
 theorem Stack_store_rel2 {env : ExecEnv} {vCounter : Nat}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {layout₁ layout₂ : HostLayout}
     {self s' : verifier.Stack} (hs : StackValid env vCounter self)
@@ -3131,7 +3131,7 @@ theorem Stack_store_rel2 {env : ExecEnv} {vCounter : Nat}
     | NullOr nullId inner =>
       rcases hv with ⟨_, hshape, hinnerV⟩
       unfold TypeRel2 at hsrc_rel
-      by_cases hn : isNullId (renameMemId ρ nullId)
+      by_cases hn : isNullId (renameMemId ρ.mem nullId)
       · simp only [hn, ↓reduceIte] at hsrc_rel
         rcases hsrc_rel with ⟨hinact, rfl, rfl⟩
         simp [StackSlotRel2, hn, hinact]
@@ -3426,7 +3426,7 @@ private theorem insertSubValue_ff_eq_all_ones (init0 : BitVec 64) {r : Nat} (hr 
   rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> bv_decide
 
 private theorem Stack_write_data_ptr_loop_rel2 {env : ExecEnv} {vCounter : Nat}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {layout₁ layout₂ : HostLayout}
     {deps : verifier.DataDependencies}
@@ -3683,7 +3683,7 @@ private theorem Stack_write_data_ptr_loop_rel2 {env : ExecEnv} {vCounter : Nat}
     simpa [List.range'_succ] using hrel_out
 
 theorem Stack_write_data_ptr_rel2 {env : ExecEnv} {vCounter : Nat}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {layout₁ layout₂ : HostLayout}
     {deps : verifier.DataDependencies}

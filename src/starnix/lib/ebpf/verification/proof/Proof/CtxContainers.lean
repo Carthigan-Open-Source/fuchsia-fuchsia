@@ -3233,7 +3233,7 @@ theorem Type_written_scalar_spec (t : verifier.Type) :
   by_cases h : d.unwritten_mask = 0#u64 <;> simp [h]
 
 theorem Type_written_scalar_some_rel2
-    {env : ExecEnv} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat}
     {arrayLen : MemoryId → Nat → BitVec 64}
@@ -3276,7 +3276,7 @@ theorem Type_is_initialized_spec (t : verifier.Type) :
   cases t <;> unfold verifier.Type.is_initialized U64ScalarValueData.is_fully_initialized <;> rfl
 
 theorem Type_is_initialized_toBits_eq
-    {env : ExecEnv} {vCounter : Nat} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {vCounter : Nat} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat}
     {arrayLen : MemoryId → Nat → BitVec 64}
@@ -3317,7 +3317,7 @@ theorem Type_is_initialized_toBits_eq
   | NullOr nullId inner ih =>
     rcases ht with ⟨_, hshape, hinnerV⟩
     unfold TypeRel2 at hrel
-    by_cases hn : isNullId (renameMemId ρ nullId)
+    by_cases hn : isNullId (renameMemId ρ.mem nullId)
     · simp only [hn, ↓reduceIte] at hrel
       rcases hrel with ⟨_, rfl, rfl⟩; rfl
     · simp only [hn, Bool.false_eq_true, ↓reduceIte] at hrel
@@ -3354,7 +3354,7 @@ theorem Type_is_non_zero_spec (t : verifier.Type) :
     exact ⟨false, rfl⟩
 
 theorem Type_is_non_zero_sound
-    {env : ExecEnv} {vCounter : Nat} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {vCounter : Nat} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat}
     {arrayLen : MemoryId → Nat → BitVec 64}
@@ -3428,7 +3428,7 @@ theorem Type_check_not_released_spec
     exact ⟨.Ok (), rfl, fun u => by cases u; simp [typeReleasableId?]⟩
 
 theorem Type_check_not_released_checkAlive_none
-    {env : ExecEnv} {vCounter : Nat} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {vCounter : Nat} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat}
     {arrayLen : MemoryId → Nat → BitVec 64}
@@ -3438,7 +3438,7 @@ theorem Type_check_not_released_checkAlive_none
     (hlive : ∀ m : MemoryId,
       m ∈ liveResources ↔
         ∃ r ∈ resources.entries.val,
-          resActive (renameMemId ρ r) = true ∧ renameMemId ρ r = m)
+          resActive (renameMemId ρ.mem r) = true ∧ renameMemId ρ.mem r = m)
     (ht : TypeValid env vCounter t)
     (hne : t ≠ .ScalarValue uninitScalar64)
     (hchk : verifier.Type.check_not_released t resources = ok (.Ok ()))
@@ -3476,12 +3476,12 @@ theorem Type_check_not_released_checkAlive_none
     cases inner with
     | PtrToMemory _ _ _ _ =>
       rcases hrel with ⟨hact, _, _, _, rfl, rfl⟩
-      have hin : renameMemId ρ relId ∈ liveResources :=
+      have hin : renameMemId ρ.mem relId ∈ liveResources :=
         (hlive _).mpr ⟨relId, hmem, hact, rfl⟩
       simp [checkAlive, RuntimeVal.resourceId?, hin]
     | PtrToStruct _ _ _ =>
       rcases hrel with ⟨hact, _, _, _, _, rfl, rfl⟩
-      have hin : renameMemId ρ relId ∈ liveResources :=
+      have hin : renameMemId ρ.mem relId ∈ liveResources :=
         (hlive _).mpr ⟨relId, hmem, hact, rfl⟩
       simp [checkAlive, RuntimeVal.resourceId?, hin]
     | _ => exact False.elim hrel
@@ -3489,7 +3489,7 @@ theorem Type_check_not_released_checkAlive_none
     rcases ht with ⟨_, hshape, hinnerV⟩
     rw [verifier.Type.check_not_released.eq_def] at hchk
     unfold TypeRel2 at hrel
-    by_cases hn : isNullId (renameMemId ρ nullId)
+    by_cases hn : isNullId (renameMemId ρ.mem nullId)
     · simp only [hn, ↓reduceIte] at hrel
       rcases hrel with ⟨_, rfl, rfl⟩
       exact ⟨rfl, rfl⟩
@@ -3517,7 +3517,7 @@ theorem Type_unwrap_releasable_valid {env : ExecEnv} {vCounter : Nat} {t : verif
   · exact ht.2
 
 theorem Type_unwrap_releasable_rel2
-    {env : ExecEnv} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat}
     {arrayLen : MemoryId → Nat → BitVec 64}
@@ -3640,13 +3640,13 @@ theorem Type_set_null_valid {env : ExecEnv} {vCounter : Nat}
     exact ht
 
 theorem Type_set_null_rel2
-    {env : ExecEnv} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat}
     {arrayLen : MemoryId → Nat → BitVec 64}
     {t : verifier.Type} {null_id : MemoryId} {is_null : Bool}
     {v₁ v₂ : RuntimeVal}
-    (hnullEq : isNullId (renameMemId ρ null_id) = is_null)
+    (hnullEq : isNullId (renameMemId ρ.mem null_id) = is_null)
     (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen t v₁ v₂) :
     TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen (pureTypeSetNull t null_id is_null) v₁ v₂ := by
   cases t <;> try exact hrel
@@ -3668,13 +3668,13 @@ theorem Type_set_null_rel2
     exact hrel
 
 theorem Type_set_null_stack_rel2
-    {env : ExecEnv} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat}
     {arrayLen : MemoryId → Nat → BitVec 64}
     {t : verifier.Type} {null_id : MemoryId} {is_null : Bool}
     {s₁ s₂ : StackSlot}
-    (hnullEq : isNullId (renameMemId ρ null_id) = is_null)
+    (hnullEq : isNullId (renameMemId ρ.mem null_id) = is_null)
     (hrel : StackSlotRel2 env ρ resActive isNullId arrayEpoch arrayLen t s₁ s₂) :
     StackSlotRel2 env ρ resActive isNullId arrayEpoch arrayLen (pureTypeSetNull t null_id is_null) s₁ s₂ := by
   cases t <;> try exact hrel

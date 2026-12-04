@@ -157,7 +157,7 @@ theorem ComputationContext_compute_source_ok_valid
     exact ⟨(fun _ hr => by cases hr), knownScalar64_valid v⟩
 
 theorem TypeRel2_scalar_rel2_of_concretizes
-    {env : ExecEnv} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {d : U64ScalarValueData} {x₁ x₂ : BitVec 64}
@@ -170,7 +170,7 @@ theorem TypeRel2_scalar_rel2_of_concretizes
 
 theorem ComputationContext_compute_source_evalOperand_rel2
     {env : ExecEnv} {vCounter : Nat} {ctx : verifier.ComputationContext}
-    {deps : verifier.DataDependencies} {ρ : Std.U64 → Std.U64}
+    {deps : verifier.DataDependencies} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {st₁ st₂ : MachineState}
     {src : visitor.Source} {t : verifier.Type}
     (hvalid : CompCtxValid env vCounter ctx)
@@ -193,7 +193,7 @@ theorem ComputationContext_compute_source_evalOperand_rel2
 
 theorem Type_inner_ok_valid_and_checkAlive_none
     {env : ExecEnv} {vCounter : Nat} {ctx : verifier.ComputationContext}
-    {deps : verifier.DataDependencies} {ρ : Std.U64 → Std.U64}
+    {deps : verifier.DataDependencies} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {st₁ st₂ : MachineState}
     {t u : verifier.Type} {v₁ v₂ : RuntimeVal}
     (hctx : CompCtxValid env vCounter ctx)
@@ -346,7 +346,7 @@ theorem mov32_scalar_branch_valid
   exact new64_valid hnew
 
 theorem mov32_scalar_branch_rel2
-    {env : ExecEnv} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {layout₁ layout₂ : HostLayout}
@@ -495,7 +495,7 @@ theorem apply_endianness_sound (doSwap : Bool) (ew : EndianWidth) (v : Std.U64) 
     generalize v.bv = vbv; bv_decide
 
 theorem endian_scalar_valid_and_rel2
-    {env : ExecEnv} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {doSwap : Bool} {ew : EndianWidth}

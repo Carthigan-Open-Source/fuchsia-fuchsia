@@ -347,7 +347,7 @@ theorem ComputationContext_reg_spec (self : verifier.ComputationContext) (index 
 
 theorem ComputationContext_reg_ok_valid_and_rel2
     {env : ExecEnv} {vCounter : Nat} {ctx : verifier.ComputationContext}
-    {deps : verifier.DataDependencies} {ρ : Std.U64 → Std.U64}
+    {deps : verifier.DataDependencies} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {st₁ st₂ : MachineState}
     {index : Std.U8} {t : verifier.Type}
     (hvalid : CompCtxValid env vCounter ctx)
@@ -402,7 +402,7 @@ theorem ComputationContext_compute_source_spec
 
 theorem ComputationContext_compute_source_ok_valid_and_rel2
     {env : ExecEnv} {vCounter : Nat} {ctx : verifier.ComputationContext}
-    {deps : verifier.DataDependencies} {ρ : Std.U64 → Std.U64}
+    {deps : verifier.DataDependencies} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {st₁ st₂ : MachineState}
     {src : visitor.Source} {t : verifier.Type}
     (hvalid : CompCtxValid env vCounter ctx)
@@ -527,7 +527,7 @@ theorem ComputationContext_set_reg_ok_spec
 
 theorem StateRel2Deps_set_reg
     {env : ExecEnv} {ctx ctx' : verifier.ComputationContext}
-    {dPre dPost : verifier.DataDependencies} {ρ : Std.U64 → Std.U64}
+    {dPre dPost : verifier.DataDependencies} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {st₁ st₂ : MachineState}
     {dst : Nat} {reg_type : verifier.Type} {v₁ v₂ : RuntimeVal}
     (hdst : dst < 10)
@@ -598,12 +598,12 @@ theorem ComputationContext_update_array_bounds_ok_spec
 
 theorem StateRel2Deps_update_array_bounds
     {env : ExecEnv} {vCounter : Nat} {ctx ctx' : verifier.ComputationContext}
-    {deps : verifier.DataDependencies} {ρ : Std.U64 → Std.U64}
+    {deps : verifier.DataDependencies} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {st₁ st₂ : MachineState}
     {mid : MemoryId} {new_bound : U64ScalarValueData}
     (hvalid : CompCtxValid env vCounter ctx)
     (hid : memIdBounded vCounter mid = true)
-    (hbound_le : new_bound.urange.min.bv ≤ st₁.world.arrayLen (renameMemId ρ mid) (st₁.world.arrayEpoch (renameMemId ρ mid)))
+    (hbound_le : new_bound.urange.min.bv ≤ st₁.world.arrayLen (renameMemId ρ.mem mid) (st₁.world.arrayEpoch (renameMemId ρ.mem mid)))
     (hupd : verifier.ComputationContext.update_array_bounds ctx mid new_bound = ok ctx')
     (hrel : StateRel2Deps env ctx deps ρ resActive isNullId st₁ st₂) :
     CompCtxValid env vCounter ctx' ∧
@@ -895,11 +895,11 @@ theorem ComputationContext_set_null_spec
 
 theorem StateRel2Deps_set_null
     {env : ExecEnv} {vCounter : Nat} {ctx : verifier.ComputationContext}
-    {deps : verifier.DataDependencies} {ρ : Std.U64 → Std.U64}
+    {deps : verifier.DataDependencies} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {st₁ st₂ : MachineState}
     {null_id : MemoryId} {is_null : Bool}
     (hvalid : CompCtxValid env vCounter ctx)
-    (hnullEq : isNullId (renameMemId ρ null_id) = is_null)
+    (hnullEq : isNullId (renameMemId ρ.mem null_id) = is_null)
     (hrel : StateRel2Deps env ctx deps ρ resActive isNullId st₁ st₂) :
     ∃ ctx' : verifier.ComputationContext,
       verifier.ComputationContext.set_null ctx null_id is_null = ok ctx' ∧
@@ -926,7 +926,7 @@ theorem StateRel2Deps_set_null
 
 theorem StateRel2Deps_unregister_resource_inactive
     {env : ExecEnv} {vCounter : Nat} {ctx : verifier.ComputationContext}
-    {deps : verifier.DataDependencies} {ρ : Std.U64 → Std.U64}
+    {deps : verifier.DataDependencies} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {st₁ st₂ : MachineState}
     {inner : verifier.Type}
     (hvalid : CompCtxValid env vCounter ctx)
@@ -1305,7 +1305,7 @@ theorem ComputationContext_check_memory_access_u32_span_ok_spec
 
 theorem ComputationContext_get_map_schema_ok_spec
     {env : ExecEnv} {vCounter : Nat} {self : verifier.ComputationContext}
-    {deps : verifier.DataDependencies} {ρ : Std.U64 → Std.U64}
+    {deps : verifier.DataDependencies} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {st₁ st₂ : MachineState}
     {argument : Std.U8} {schema : maps.MapSchema}
     (hvalid : CompCtxValid env vCounter self)
@@ -1348,7 +1348,7 @@ theorem ComputationContext_get_map_schema_ok_spec
 
 theorem MemoryParameterSize_size_ok_spec
     {env : ExecEnv} {vCounter : Nat} {ctx : verifier.ComputationContext}
-    {deps : verifier.DataDependencies} {ρ : Std.U64 → Std.U64}
+    {deps : verifier.DataDependencies} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {st₁ st₂ : MachineState}
     {mps : verifier.MemoryParameterSize} {sizeSpec : HelperMemSize} {sz : Std.U64}
     (hmatch : (∃ v, mps = .Value v ∧ sizeSpec = .fixed v.bv) ∨
@@ -1662,7 +1662,7 @@ theorem clear_dead_registers_ok_spec
 theorem clear_dead_registers_valid_and_rel2
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
     {ctx ctx' : verifier.ComputationContext}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool} {st₁ st₂ : MachineState}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool} {st₁ st₂ : MachineState}
     (hclr : verifier.clear_dead_registers ctx deps = ok ctx')
     (hvalid : CompCtxValid env vCounter ctx) :
     CompCtxValid env vCounter ctx' ∧
@@ -1697,7 +1697,7 @@ theorem clear_dead_registers_valid_and_rel2
 theorem StateRel2Deps_stack_retain
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
     {ctx : verifier.ComputationContext} {s' : verifier.Stack}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool} {st₁ st₂ : MachineState}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool} {st₁ st₂ : MachineState}
     (hvalid : CompCtxValid env vCounter ctx)
     (hret : verifier.Stack.retain ctx.stack deps.stack = ok s') :
     CompCtxValid env vCounter { ctx with stack := s' } ∧
@@ -1864,7 +1864,7 @@ theorem EntryArgConforms_valid_and_rel2
     (harr : ∀ id, arrayLen id 0 ≤ 0xFFFF_FFFF#64)
     (harg : EntryArgConforms env argType ctxObj? v₁ v₂) :
     TypeValid env 0 argType ∧
-    TypeRel2 env (fun x => x) (fun _ => false) nullPred arrayEpoch arrayLen argType v₁ v₂ := by
+    TypeRel2 env IdRenaming.id (fun _ => false) nullPred arrayEpoch arrayLen argType v₁ v₂ := by
   cases argType with
   | ScalarValue d =>
     rcases harg with ⟨_, hif⟩
@@ -1963,8 +1963,8 @@ theorem entry_context_valid_and_rel2
       let st₁ := mkInit layout₁ secret₁
       let st₂ := mkInit layout₂ secret₂
       st₁.world.nextAllocId = 0 ∧
-      RhoValid 0 st₁.world.nextAllocId (fun x => x) ∧
-      StateRel2Deps env ctxInit fullDataDeps (fun x => x) (fun _ => false)
+      RhoValid 0 st₁.world.nextAllocId IdRenaming.id.mem ∧
+      StateRel2Deps env ctxInit fullDataDeps IdRenaming.id (fun _ => false)
         st₁.world.structFieldNull st₁ st₂) := by
   obtain ⟨ctxD, hdefD, hpcD, hregsD, hstkD, hbndsD, hresD, hvalidD⟩ :=
     ComputationContext_default_spec (env := env) (vCounter := 0)

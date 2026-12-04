@@ -648,8 +648,8 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
       verifier.Type.eq_alpha t1 t2 m0 = ok (true, m1) →
       AlphaMapInv v m1.entries.val ∧
       AlphaMapExtends m0.entries.val m1.entries.val ∧
-      (∀ ρ₁ ρ₂ resActive isNullId arrEpoch arrLen,
-        RhoAgreesOn m1.entries.val ρ₁ ρ₂ →
+      (∀ (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen,
+        RhoAgreesOn m1.entries.val ρ₁.mem ρ₂.mem →
         (∀ v₁ v₂,
           TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen t2 v₁ v₂ →
           TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen t1 v₁ v₂) ∧
@@ -707,7 +707,7 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
           TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen (.PtrToMemory id2 o1 b1 org1) v₁ v₂ →
           TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen (.PtrToMemory id1 o1 b1 org1) v₁ v₂ := by
         intro v₁ v₂ hr
-        simpa [TypeRel2, hren1 ρ₁ ρ₂ hag] using hr
+        simpa [TypeRel2, hren1 ρ₁.mem ρ₂.mem hag] using hr
       refine ⟨htr, ?_, id⟩
       rintro s₁ s₂ ⟨cap, hsc, hs1, hs2, hcap⟩
       exact ⟨cap, hsc, hs1, hs2, htr cap cap hcap⟩
@@ -723,8 +723,8 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
           TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen (.PtrToStruct id1 o1 d1) v₁ v₂ := by
         intro v₁ v₂ ⟨hp, _, o, hc, hv1, hv2⟩
         refine ⟨hp, ht1.2.2, o, hc, ?_, ?_⟩
-        · rwa [hren1 ρ₁ ρ₂ hag]
-        · rwa [hren1 ρ₁ ρ₂ hag]
+        · rwa [hren1 ρ₁.mem ρ₂.mem hag]
+        · rwa [hren1 ρ₁.mem ρ₂.mem hag]
       refine ⟨htr, ?_, id⟩
       rintro s₁ s₂ ⟨cap, hsc, hs1, hs2, hcap⟩
       exact ⟨cap, hsc, hs1, hs2, htr cap cap hcap⟩
@@ -749,7 +749,7 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
             TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen (.PtrToArray id2 o1) v₁ v₂ →
             TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen (.PtrToArray id1 o1) v₁ v₂ := by
           intro v₁ v₂ hr
-          simpa [TypeRel2, hren1 ρ₁ ρ₂ hag] using hr
+          simpa [TypeRel2, hren1 ρ₁.mem ρ₂.mem hag] using hr
         refine ⟨htr, ?_, id⟩
         rintro s₁ s₂ ⟨cap, hsc, hs1, hs2, hcap⟩
         exact ⟨cap, hsc, hs1, hs2, htr cap cap hcap⟩
@@ -765,7 +765,7 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
           TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen (.PtrToEndArray id2) v₁ v₂ →
           TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen (.PtrToEndArray id1) v₁ v₂ := by
         intro v₁ v₂ hr
-        simpa [TypeRel2, hren1 ρ₁ ρ₂ hag] using hr
+        simpa [TypeRel2, hren1 ρ₁.mem ρ₂.mem hag] using hr
       refine ⟨htr, ?_, id⟩
       rintro s₁ s₂ ⟨cap, hsc, hs1, hs2, hcap⟩
       exact ⟨cap, hsc, hs1, hs2, htr cap cap hcap⟩
@@ -787,14 +787,14 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
         obtain ⟨hinv1, hext1, himp1⟩ :=
           Type_eq_alpha_ok_spec hinv_id ht1.2.2 ht2.2.2 h
         refine ⟨hinv1, AlphaMapExtends_trans hext_id hext1, fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag => ?_⟩
-        have hren_eq : renameMemId ρ₁ id1 = renameMemId ρ₂ id2 :=
-          hren_id ρ₁ ρ₂ (RhoAgreesOn_mono hext1 hag)
+        have hren_eq : renameMemId ρ₁.mem id1 = renameMemId ρ₂.mem id2 :=
+          hren_id ρ₁.mem ρ₂.mem (RhoAgreesOn_mono hext1 hag)
         obtain ⟨htr_i, hsk_i, hni_i⟩ := himp1 ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag
         refine ⟨?_, ?_, id⟩
         · intro v₁ v₂ hr
           unfold TypeRel2 at hr ⊢
           rw [hren_eq]
-          by_cases hn : isNullId (renameMemId ρ₂ id2)
+          by_cases hn : isNullId (renameMemId ρ₂.mem id2)
           · simp only [hn, ↓reduceIte] at hr ⊢
             exact ⟨hni_i hr.1, hr.2⟩
           · simp only [hn, Bool.false_eq_true, ↓reduceIte] at hr ⊢
@@ -802,7 +802,7 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
         · intro s₁ s₂ hr
           unfold StackSlotRel2 at hr ⊢
           rw [hren_eq]
-          by_cases hn : isNullId (renameMemId ρ₂ id2)
+          by_cases hn : isNullId (renameMemId ρ₂.mem id2)
           · simp only [hn, ↓reduceIte] at hr ⊢
             exact ⟨hni_i hr.1, hr.2⟩
           · simp only [hn, Bool.false_eq_true, ↓reduceIte] at hr ⊢
@@ -829,10 +829,10 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
               PtrToMemory_eq_alpha_ok_spec hinv_id ht1.2.1 ht2.2.1 h_inner
             refine ⟨hinv1, AlphaMapExtends_trans hext_id hext1,
               fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag => ?_⟩
-            have hrel_eq : renameMemId ρ₁ relId1 = renameMemId ρ₂ relId2 :=
-              hren_id ρ₁ ρ₂ (RhoAgreesOn_mono hext1 hag)
-            have hin_eq : renameMemId ρ₁ id1 = renameMemId ρ₂ id2 :=
-              hren_inner ρ₁ ρ₂ hag
+            have hrel_eq : renameMemId ρ₁.mem relId1 = renameMemId ρ₂.mem relId2 :=
+              hren_id ρ₁.mem ρ₂.mem (RhoAgreesOn_mono hext1 hag)
+            have hin_eq : renameMemId ρ₁.mem id1 = renameMemId ρ₂.mem id2 :=
+              hren_inner ρ₁.mem ρ₂.mem hag
             have htr : ∀ v₁ v₂,
                 TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen
                   (.Releasable relId2 (.PtrToMemory id2 o1 b1 org1)) v₁ v₂ →
@@ -872,10 +872,10 @@ private theorem Type_eq_alpha_ok_spec {env : ExecEnv} {v : Nat} :
               PtrToStruct_eq_alpha_ok_spec hinv_id ht1.2.1 ht2.2.1 h_inner
             refine ⟨hinv1, AlphaMapExtends_trans hext_id hext1,
               fun ρ₁ ρ₂ resActive isNullId arrEpoch arrLen hag => ?_⟩
-            have hrel_eq : renameMemId ρ₁ relId1 = renameMemId ρ₂ relId2 :=
-              hren_id ρ₁ ρ₂ (RhoAgreesOn_mono hext1 hag)
-            have hin_eq : renameMemId ρ₁ id1 = renameMemId ρ₂ id2 :=
-              hren_inner ρ₁ ρ₂ hag
+            have hrel_eq : renameMemId ρ₁.mem relId1 = renameMemId ρ₂.mem relId2 :=
+              hren_id ρ₁.mem ρ₂.mem (RhoAgreesOn_mono hext1 hag)
+            have hin_eq : renameMemId ρ₁.mem id1 = renameMemId ρ₂.mem id2 :=
+              hren_inner ρ₁.mem ρ₂.mem hag
             have htr : ∀ v₁ v₂,
                 TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen
                   (.Releasable relId2 (.PtrToStruct id2 o1 d1)) v₁ v₂ →
@@ -909,8 +909,8 @@ private theorem Type_subsumes_alpha_ok_spec
     (h : verifier.Type.subsumes_alpha t1 t2 m0 = ok (true, m1)) :
     AlphaMapInv v m1.entries.val ∧
     AlphaMapExtends m0.entries.val m1.entries.val ∧
-    (∀ ρ₁ ρ₂ resActive isNullId arrEpoch arrLen,
-      RhoAgreesOn m1.entries.val ρ₁ ρ₂ →
+    (∀ (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen,
+      RhoAgreesOn m1.entries.val ρ₁.mem ρ₂.mem →
       (∀ v₁ v₂,
         TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen t2 v₁ v₂ →
         TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen t1 v₁ v₂) ∧
@@ -990,8 +990,8 @@ private theorem registers_subsumes_alpha_ok_spec
     AlphaMapInv v m1.entries.val ∧
     AlphaMapExtends m0.entries.val m1.entries.val ∧
     (∀ r, r < 10 → ∀ (h1 : r < r1.val.length) (h2 : r < r2.val.length)
-       ρ₁ ρ₂ resActive isNullId arrEpoch arrLen v₁ v₂,
-      RhoAgreesOn m1.entries.val ρ₁ ρ₂ →
+       (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen v₁ v₂,
+      RhoAgreesOn m1.entries.val ρ₁.mem ρ₂.mem →
       TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen (r2.val[r]'h2) v₁ v₂ →
       TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen (r1.val[r]'h1) v₁ v₂) := by
   unfold verifier.registers_subsumes_alpha verifier.registers_subsumes_alpha_loop at h
@@ -1002,16 +1002,16 @@ private theorem registers_subsumes_alpha_ok_spec
       AlphaMapInv v mc.entries.val ∧
       AlphaMapExtends m0.entries.val mc.entries.val ∧
       ∀ r (hr : r < rc.val) (h1 : r < r1.val.length) (h2 : r < r2.val.length)
-         ρ₁ ρ₂ resActive isNullId arrEpoch arrLen v₁ v₂,
-        RhoAgreesOn mc.entries.val ρ₁ ρ₂ →
+         (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen v₁ v₂,
+        RhoAgreesOn mc.entries.val ρ₁.mem ρ₂.mem →
         TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen (r2.val[r]'h2) v₁ v₂ →
         TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen (r1.val[r]'h1) v₁ v₂)
     (fun res => res.1 = true →
       AlphaMapInv v res.2.entries.val ∧
       AlphaMapExtends m0.entries.val res.2.entries.val ∧
       ∀ r (hr : r < 10) (h1 : r < r1.val.length) (h2 : r < r2.val.length)
-         ρ₁ ρ₂ resActive isNullId arrEpoch arrLen v₁ v₂,
-        RhoAgreesOn res.2.entries.val ρ₁ ρ₂ →
+         (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen v₁ v₂,
+        RhoAgreesOn res.2.entries.val ρ₁.mem ρ₂.mem →
         TypeRel2 env ρ₂ resActive isNullId arrEpoch arrLen (r2.val[r]'h2) v₁ v₂ →
         TypeRel2 env ρ₁ resActive isNullId arrEpoch arrLen (r1.val[r]'h1) v₁ v₂)
     (by
@@ -1096,8 +1096,8 @@ private theorem Stack_subsumes_alpha_ok_spec
     (h : verifier.Stack.subsumes_alpha s1 s2 m0 = ok (true, m1)) :
     AlphaMapInv v m1.entries.val ∧
     AlphaMapExtends m0.entries.val m1.entries.val ∧
-    (∀ slot < 64, ∀ ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂,
-      RhoAgreesOn m1.entries.val ρ₁ ρ₂ →
+    (∀ slot < 64, ∀ (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen x₁ x₂,
+      RhoAgreesOn m1.entries.val ρ₁.mem ρ₂.mem →
       StackSlotRel2 env ρ₂ resActive isNullId arrEpoch arrLen (stackSlotType s2 slot) x₁ x₂ →
       StackSlotRel2 env ρ₁ resActive isNullId arrEpoch arrLen (stackSlotType s1 slot) x₁ x₂) := by
   unfold verifier.Stack.subsumes_alpha at h
@@ -1139,16 +1139,16 @@ private theorem Stack_subsumes_alpha_ok_spec
             AlphaMapInv v mc.entries.val ∧
             AlphaMapExtends m0.entries.val mc.entries.val ∧
             ∀ j (hj : j < ic.val) (h1 : j < s1.data.val.length) (h2 : j < s2.data.val.length)
-               ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂,
-              RhoAgreesOn mc.entries.val ρ₁ ρ₂ →
+               (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen x₁ x₂,
+              RhoAgreesOn mc.entries.val ρ₁.mem ρ₂.mem →
               StackSlotRel2 env ρ₂ resActive isNullId arrEpoch arrLen (s2.data.val[j]'h2) x₁ x₂ →
               StackSlotRel2 env ρ₁ resActive isNullId arrEpoch arrLen (s1.data.val[j]'h1) x₁ x₂)
           (fun res => res.1 = true →
             AlphaMapInv v res.2.entries.val ∧
             AlphaMapExtends m0.entries.val res.2.entries.val ∧
             ∀ j (h1 : j < s1.data.val.length) (h2 : j < s2.data.val.length)
-               ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂,
-              RhoAgreesOn res.2.entries.val ρ₁ ρ₂ →
+               (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen x₁ x₂,
+              RhoAgreesOn res.2.entries.val ρ₁.mem ρ₂.mem →
               StackSlotRel2 env ρ₂ resActive isNullId arrEpoch arrLen (s2.data.val[j]'h2) x₁ x₂ →
               StackSlotRel2 env ρ₁ resActive isNullId arrEpoch arrLen (s1.data.val[j]'h1) x₁ x₂)
           (by
@@ -1234,15 +1234,15 @@ private theorem Stack_subsumes_alpha_ok_spec
             po.val = popcountRange s2.mask.bv idx.val ∧
             AlphaMapInv v mc.entries.val ∧
             AlphaMapExtends m0.entries.val mc.entries.val ∧
-            ∀ slot (hs : slot < idx.val) ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂,
-              RhoAgreesOn mc.entries.val ρ₁ ρ₂ →
+            ∀ slot (hs : slot < idx.val) (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen x₁ x₂,
+              RhoAgreesOn mc.entries.val ρ₁.mem ρ₂.mem →
               StackSlotRel2 env ρ₂ resActive isNullId arrEpoch arrLen (stackSlotType s2 slot) x₁ x₂ →
               StackSlotRel2 env ρ₁ resActive isNullId arrEpoch arrLen (stackSlotType s1 slot) x₁ x₂)
           (fun res => res.1 = true →
             AlphaMapInv v res.2.entries.val ∧
             AlphaMapExtends m0.entries.val res.2.entries.val ∧
-            ∀ slot < 64, ∀ ρ₁ ρ₂ resActive isNullId arrEpoch arrLen x₁ x₂,
-              RhoAgreesOn res.2.entries.val ρ₁ ρ₂ →
+            ∀ slot < 64, ∀ (ρ₁ ρ₂ : IdRenaming) resActive isNullId arrEpoch arrLen x₁ x₂,
+              RhoAgreesOn res.2.entries.val ρ₁.mem ρ₂.mem →
               StackSlotRel2 env ρ₂ resActive isNullId arrEpoch arrLen (stackSlotType s2 slot) x₁ x₂ →
               StackSlotRel2 env ρ₁ resActive isNullId arrEpoch arrLen (stackSlotType s1 slot) x₁ x₂)
           (by
@@ -1619,17 +1619,17 @@ theorem ComputationContext_subsumes_alpha_sound
     {env : ExecEnv} {vCounter rt : Nat}
     {broad narrow : verifier.ComputationContext}
     {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64}
+    {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState}
     (hv_lt : vCounter < 2 ^ 63)
     (hbroad : CompCtxValid env vCounter broad)
     (hnarrow : CompCtxValid env vCounter narrow)
     (hsub : verifier.ComputationContext.subsumes_alpha broad narrow = ok true)
-    (hρ : RhoValid vCounter rt ρ)
+    (hρ : RhoValid vCounter rt ρ.mem)
     (hrel : StateRel2Deps env narrow deps ρ resActive isNullId st₁ st₂) :
-    ∃ ρ_broad : Std.U64 → Std.U64,
-      RhoValid vCounter rt ρ_broad ∧
+    ∃ ρ_broad : IdRenaming,
+      RhoValid vCounter rt ρ_broad.mem ∧
       StateRel2Deps env broad deps ρ_broad resActive isNullId st₁ st₂ := by
   unfold verifier.ComputationContext.subsumes_alpha at hsub
   by_cases hpc_ne : broad.pc != narrow.pc
@@ -1691,17 +1691,18 @@ theorem ComputationContext_subsumes_alpha_sound
                   resources_subsumes_alpha_ok_spec hinv2 hbroad.2.2.2 hnarrow.2.2.2 hres_call
                 obtain ⟨hinv4, hext34, hbnd_spec⟩ :=
                   array_bounds_subsumes_alpha_ok_spec hinv3 hbroad.2.2.1 hnarrow.2.2.1 hbnd_call
-                obtain ⟨ρ_broad, hρ_broad, hag4⟩ :=
+                obtain ⟨ρ_broad_mem, hρ_broad, hag4⟩ :=
                   RhoValid_alpha_lift hv_lt hρ hinv4.1 hinv4.2.1 hinv4.2.2
-                have hag3 : RhoAgreesOn map3.entries.val ρ_broad ρ := RhoAgreesOn_mono hext34 hag4
-                have hag2 : RhoAgreesOn map2.entries.val ρ_broad ρ := RhoAgreesOn_mono hext23 hag3
-                have hag1 : RhoAgreesOn map1.entries.val ρ_broad ρ := RhoAgreesOn_mono hext12 hag2
+                let ρ_broad : IdRenaming := { mem := ρ_broad_mem }
+                have hag3 : RhoAgreesOn map3.entries.val ρ_broad.mem ρ.mem := RhoAgreesOn_mono hext34 hag4
+                have hag2 : RhoAgreesOn map2.entries.val ρ_broad.mem ρ.mem := RhoAgreesOn_mono hext23 hag3
+                have hag1 : RhoAgreesOn map1.entries.val ρ_broad.mem ρ.mem := RhoAgreesOn_mono hext12 hag2
                 rcases hrel with ⟨hpc1, hpc2, hw, harr, hnull, hnd, hlive, hbnds, hr10_1, hr10_2, hrg, hsk⟩
                 refine ⟨ρ_broad, hρ_broad, hpc_eq ▸ hpc1, hpc_eq ▸ hpc2, hw, harr, hnull, hnd,
                   ?_, ?_, hr10_1, hr10_2, ?_, ?_⟩
                 · -- Live resources bijection via equal cardinality + injectivity on `Nodup` lists:
-                  let L1 := broad.resources.entries.val.map (renameMemId ρ_broad)
-                  let L2 := narrow.resources.entries.val.map (renameMemId ρ)
+                  let L1 := broad.resources.entries.val.map (renameMemId ρ_broad.mem)
+                  let L2 := narrow.resources.entries.val.map (renameMemId ρ.mem)
                   have hL1_nodup : L1.Nodup := by
                     apply nodup_map_on (MemoryIdLt_nodup hbroad.2.2.2.1)
                     intro a ha b hb heq
@@ -1711,7 +1712,7 @@ theorem ComputationContext_subsumes_alpha_sound
                     intro x hx
                     rcases List.mem_map.1 hx with ⟨a, ha, rfl⟩
                     obtain ⟨b, hb, hren⟩ := hres_spec a ha
-                    exact List.mem_map.2 ⟨b, hb, (hren ρ_broad ρ hag3).symm⟩
+                    exact List.mem_map.2 ⟨b, hb, (hren ρ_broad.mem ρ.mem hag3).symm⟩
                   have hL_len : L1.length = L2.length := by
                     simp only [L1, L2, List.length_map, hres_len]
                   have hL_iff := nodup_mem_iff_of_subset_eq_len hL1_nodup hL1_sub hL_len
@@ -1719,19 +1720,19 @@ theorem ComputationContext_subsumes_alpha_sound
                   rw [hlive m]
                   constructor
                   · rintro ⟨r₂, hr₂, hact, rfl⟩
-                    have hm_in_L2 : renameMemId ρ r₂ ∈ L2 := List.mem_map.2 ⟨r₂, hr₂, rfl⟩
-                    have hm_in_L1 : renameMemId ρ r₂ ∈ L1 := (hL_iff _).2 hm_in_L2
+                    have hm_in_L2 : renameMemId ρ.mem r₂ ∈ L2 := List.mem_map.2 ⟨r₂, hr₂, rfl⟩
+                    have hm_in_L1 : renameMemId ρ.mem r₂ ∈ L1 := (hL_iff _).2 hm_in_L2
                     rcases List.mem_map.1 hm_in_L1 with ⟨r₁, hr₁, hren_eq⟩
                     exact ⟨r₁, hr₁, hren_eq.symm ▸ hact, hren_eq⟩
                   · rintro ⟨r₁, hr₁, hact, rfl⟩
-                    have hm_in_L1 : renameMemId ρ_broad r₁ ∈ L1 := List.mem_map.2 ⟨r₁, hr₁, rfl⟩
-                    have hm_in_L2 : renameMemId ρ_broad r₁ ∈ L2 := (hL_iff _).1 hm_in_L1
+                    have hm_in_L1 : renameMemId ρ_broad.mem r₁ ∈ L1 := List.mem_map.2 ⟨r₁, hr₁, rfl⟩
+                    have hm_in_L2 : renameMemId ρ_broad.mem r₁ ∈ L2 := (hL_iff _).1 hm_in_L1
                     rcases List.mem_map.1 hm_in_L2 with ⟨r₂, hr₂, hren_eq⟩
                     exact ⟨r₂, hr₂, hren_eq.symm ▸ hact, hren_eq⟩
                 · -- Array bounds:
                   intro m bnd1 hm1
                   obtain ⟨k2, bnd2, hm2, hle_b, hren_k⟩ := hbnd_spec m bnd1 hm1
-                  rw [hren_k ρ_broad ρ hag4]
+                  rw [hren_k ρ_broad.mem ρ.mem hag4]
                   exact BitVec.le_trans hle_b (hbnds k2 bnd2 hm2)
                 · -- Registers:
                   intro r hr hlen_b hd
@@ -5661,11 +5662,11 @@ theorem terminate_context_chain_sound
                                    arrayEpoch := fun _ => 0, arrayLen := fun _ _ => 0#64,
                                    stepCount := 0, liveResources := [], nextAllocId := 0 } }
                     have hclr_v : CompCtxValid env vc_in.counter.bv.toNat ctx_clr :=
-                      (clear_dead_registers_valid_and_rel2 (ρ := id) (resActive := fun _ => false)
+                      (clear_dead_registers_valid_and_rel2 (ρ := IdRenaming.id) (resActive := fun _ => false)
                         (isNullId := fun _ => false) (st₁ := st_dum) (st₂ := st_dum)
                         hclr hcur_valid_vc).1
                     have hret_v : CompCtxValid env vc_in.counter.bv.toNat { ctx_clr with stack := s_ret } :=
-                      (StateRel2Deps_stack_retain (ρ := id) (resActive := fun _ => false)
+                      (StateRel2Deps_stack_retain (ρ := IdRenaming.id) (resActive := fun _ => false)
                         (isNullId := fun _ => false) (st₁ := st_dum) (st₂ := st_dum)
                         hclr_v hret).1
                     have hsem_pruned : SemTerminatesIn prog env vc_in.counter.bv.toNat
@@ -6588,8 +6589,8 @@ theorem verify_program_core_sound
         let st₁ := mkInit layout₁ secret₁
         let st₂ := mkInit layout₂ secret₂
         st₁.world.nextAllocId = 0 ∧
-        RhoValid 0 st₁.world.nextAllocId (fun x => x) ∧
-        StateRel2Deps env ctxInit fullDataDeps (fun x => x) (fun _ => false)
+        RhoValid 0 st₁.world.nextAllocId IdRenaming.id.mem ∧
+        StateRel2Deps env ctxInit fullDataDeps IdRenaming.id (fun _ => false)
           st₁.world.structFieldNull st₁ st₂) := by
   unfold verifier.verify_program_core at h_verif
   dsimp only at h_verif
@@ -6744,7 +6745,7 @@ theorem verify_program_core_implies_safe_and_terminating
   have halloc_bound : (mkInit layout secret).world.nextAllocId + 3 * VERIFIER_MAX_STEPS < 2 ^ 63 := by
     rw [halloc0]; unfold VERIFIER_MAX_STEPS; decide
   obtain ⟨ret, finalWorld, hrun, _, hlive⟩ :=
-    hsem layout layout secret secret (fun x => x) (fun _ => false)
+    hsem layout layout secret secret IdRenaming.id (fun _ => false)
       (mkInit layout secret).world.structFieldNull
       (mkInit layout secret) (mkInit layout secret)
       hlayout hlayout (Or.inr ⟨rfl, rfl⟩) halloc_bound hρ0 hrel0
@@ -6776,7 +6777,7 @@ theorem verify_program_core_implies_non_interfering
     rw [halloc0]; unfold VERIFIER_MAX_STEPS; decide
   have hleak : (!env.allowPtrLeaks) = true := by
     simp [h_entry.1, h_no_ptr_leaks]
-  exact hsem layout₁ layout₂ secret₁ secret₂ (fun x => x) (fun _ => false)
+  exact hsem layout₁ layout₂ secret₁ secret₂ IdRenaming.id (fun _ => false)
     (mkInit layout₁ secret₁).world.structFieldNull
     (mkInit layout₁ secret₁) (mkInit layout₂ secret₂)
     hl₁ hl₂ (Or.inl hleak) halloc_bound hρ0 hrel0

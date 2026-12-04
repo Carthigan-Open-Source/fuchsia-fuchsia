@@ -59,7 +59,7 @@ theorem runSteps_pc_valid {prog : Program} {env : ExecEnv}
       cases h
 
 theorem TypeRel2_scalar_toBits_rel2
-    {env : ExecEnv} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {layout₁ layout₂ : HostLayout}
@@ -74,7 +74,7 @@ theorem TypeRel2_scalar_toBits_rel2
     exact hconc
 
 theorem TypeRel2_scalar_range_nonempty
-    {env : ExecEnv} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {d : U64ScalarValueData} {v₁ v₂ : RuntimeVal}
@@ -834,7 +834,7 @@ private theorem evalAlu64Val_plain (layout : HostLayout) (arrayLen : MemoryId �
     | rfl
 
 private theorem TypeRel2_scalar_of_concretizes
-    {env : ExecEnv} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {d : U64ScalarValueData} {x₁ x₂ : BitVec 64}
@@ -875,7 +875,7 @@ private def isSwapPtrType : verifier.Type → Prop
 
 private theorem apply_computation_noswap_ok_valid_and_rel2
     {env : ExecEnv} {vCounter : Nat} {ctx : verifier.ComputationContext}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {layout₁ layout₂ : HostLayout}
     {is64 : Bool} {op : AluOp} {alu_type : verifier.AluType} {alu_op : verifier.ScalarAluOp}
@@ -1238,14 +1238,14 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
               rcases bind_eq_ok hok with ⟨usvd, heval, hok⟩
               cases core.result.Result.Ok.inj (ok_inj hok)
               have hex1 : ∃ resOpt1 o1, ConcretizesScalar64Rel2 x o1 o1 ∧
-                  v₁ = .memPtr (renameMemId ρ id1) (MemoryOrigin.ofCore orig) resOpt1 sz.bv o1 ∧
-                  v₂ = .memPtr (renameMemId ρ id1) (MemoryOrigin.ofCore orig) resOpt1 sz.bv o1 := by
+                  v₁ = .memPtr (renameMemId ρ.mem id1) (MemoryOrigin.ofCore orig) resOpt1 sz.bv o1 ∧
+                  v₂ = .memPtr (renameMemId ρ.mem id1) (MemoryOrigin.ofCore orig) resOpt1 sz.bv o1 := by
                 cases op1 with
                 | Releasable relId inner =>
                   dsimp [pureUnwrapReleasable] at ht_eq
                   rw [ht_case] at ht_eq; subst ht_eq
                   rcases hrel1 with ⟨_, _, o1, hc1, rfl, rfl⟩
-                  exact ⟨some (renameMemId ρ relId), o1, hc1, rfl, rfl⟩
+                  exact ⟨some (renameMemId ρ.mem relId), o1, hc1, rfl, rfl⟩
                 | PtrToMemory _ _ _ _ =>
                   dsimp [pureUnwrapReleasable] at ht_eq
                   rw [ht_case] at ht_eq; cases ht_eq
@@ -1255,14 +1255,14 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
                   dsimp [pureUnwrapReleasable] at ht_eq
                   rw [ht_case] at ht_eq; cases ht_eq
               have hex2 : ∃ resOpt2 o2, ConcretizesScalar64Rel2 x2 o2 o2 ∧
-                  w₁ = .memPtr (renameMemId ρ id1) (MemoryOrigin.ofCore orig2) resOpt2 sz2.bv o2 ∧
-                  w₂ = .memPtr (renameMemId ρ id1) (MemoryOrigin.ofCore orig2) resOpt2 sz2.bv o2 := by
+                  w₁ = .memPtr (renameMemId ρ.mem id1) (MemoryOrigin.ofCore orig2) resOpt2 sz2.bv o2 ∧
+                  w₂ = .memPtr (renameMemId ρ.mem id1) (MemoryOrigin.ofCore orig2) resOpt2 sz2.bv o2 := by
                 cases op2 with
                 | Releasable relId inner =>
                   dsimp [pureUnwrapReleasable] at ht1_eq
                   rw [ht1_case] at ht1_eq; subst ht1_eq
                   rcases hrel2 with ⟨_, _, o2, hc2, rfl, rfl⟩
-                  exact ⟨some (renameMemId ρ relId), o2, hc2, rfl, rfl⟩
+                  exact ⟨some (renameMemId ρ.mem relId), o2, hc2, rfl, rfl⟩
                 | PtrToMemory _ _ _ _ =>
                   dsimp [pureUnwrapReleasable] at ht1_eq
                   rw [ht1_case] at ht1_eq; cases ht1_eq
@@ -1380,14 +1380,14 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
               rcases bind_eq_ok hok with ⟨usvd, heval, hok⟩
               cases core.result.Result.Ok.inj (ok_inj hok)
               have hex1 : ∃ resOpt1 o1, ConcretizesScalar64Rel2 x o1 o1 ∧
-                  v₁ = .structPtr (renameMemId ρ id1) resOpt1 o1 ∧
-                  v₂ = .structPtr (renameMemId ρ id1) resOpt1 o1 := by
+                  v₁ = .structPtr (renameMemId ρ.mem id1) resOpt1 o1 ∧
+                  v₂ = .structPtr (renameMemId ρ.mem id1) resOpt1 o1 := by
                 cases op1 with
                 | Releasable relId inner =>
                   dsimp [pureUnwrapReleasable] at ht_eq
                   rw [ht_case] at ht_eq; subst ht_eq
                   rcases hrel1 with ⟨_, _, _, o1, hc1, rfl, rfl⟩
-                  exact ⟨some (renameMemId ρ relId), o1, hc1, rfl, rfl⟩
+                  exact ⟨some (renameMemId ρ.mem relId), o1, hc1, rfl, rfl⟩
                 | PtrToStruct _ _ _ =>
                   dsimp [pureUnwrapReleasable] at ht_eq
                   rw [ht_case] at ht_eq; cases ht_eq
@@ -1397,14 +1397,14 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
                   dsimp [pureUnwrapReleasable] at ht_eq
                   rw [ht_case] at ht_eq; cases ht_eq
               have hex2 : ∃ resOpt2 o2, ConcretizesScalar64Rel2 x2 o2 o2 ∧
-                  w₁ = .structPtr (renameMemId ρ id1) resOpt2 o2 ∧
-                  w₂ = .structPtr (renameMemId ρ id1) resOpt2 o2 := by
+                  w₁ = .structPtr (renameMemId ρ.mem id1) resOpt2 o2 ∧
+                  w₂ = .structPtr (renameMemId ρ.mem id1) resOpt2 o2 := by
                 cases op2 with
                 | Releasable relId inner =>
                   dsimp [pureUnwrapReleasable] at ht1_eq
                   rw [ht1_case] at ht1_eq; subst ht1_eq
                   rcases hrel2 with ⟨_, _, _, o2, hc2, rfl, rfl⟩
-                  exact ⟨some (renameMemId ρ relId), o2, hc2, rfl, rfl⟩
+                  exact ⟨some (renameMemId ρ.mem relId), o2, hc2, rfl, rfl⟩
                 | PtrToStruct _ _ _ =>
                   dsimp [pureUnwrapReleasable] at ht1_eq
                   rw [ht1_case] at ht1_eq; cases ht1_eq
@@ -1658,7 +1658,7 @@ private theorem apply_computation_noswap_ok_valid_and_rel2
 
 theorem apply_computation_ok_valid_and_rel2
     {env : ExecEnv} {vCounter : Nat} {ctx : verifier.ComputationContext}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {layout₁ layout₂ : HostLayout}
     {is64 : Bool} {op : AluOp} {alu_type : verifier.AluType} {alu_op : verifier.ScalarAluOp}
@@ -1726,7 +1726,7 @@ theorem apply_computation_ok_valid_and_rel2
 
 theorem apply_computation_neg_ok_valid_and_rel2
     {env : ExecEnv} {vCounter : Nat} {ctx : verifier.ComputationContext}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {layout₁ layout₂ : HostLayout}
     {is64 : Bool} {op1 op2 resTy : verifier.Type} {v₁ v₂ : RuntimeVal}

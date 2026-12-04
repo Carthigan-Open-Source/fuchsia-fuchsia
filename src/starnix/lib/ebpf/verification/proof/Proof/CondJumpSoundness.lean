@@ -925,7 +925,7 @@ private theorem non_zero_scalar_eval_rhs_sound {op : JumpOp}
     exact ⟨(evalJump64_zero_vs_pos_eq hop hp1_lo hp1_hi hp2_lo hp2_hi).2, hopt⟩
 
 private theorem TypeRel2_non_map_ptr_bounds
-    {env : ExecEnv} {vCounter : Nat} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {vCounter : Nat} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {l : HostLayout} (hl : ValidHostLayout l)
     {t : verifier.Type} {v₁ v₂ : RuntimeVal}
@@ -934,7 +934,7 @@ private theorem TypeRel2_non_map_ptr_bounds
     (hshape : match t with
       | .PtrToStack _ | .PtrToMemory _ _ _ _ | .PtrToStruct _ _ _
       | .PtrToArray _ _ | .PtrToEndArray _ | .Releasable _ _ => True
-      | .NullOr nullId _ => isNullId (renameMemId ρ nullId) = false
+      | .NullOr nullId _ => isNullId (renameMemId ρ.mem nullId) = false
       | _ => False) :
     v₁ = v₂ ∧
     0#64 < v₁.toBits l arrayLen ∧
@@ -943,38 +943,38 @@ private theorem TypeRel2_non_map_ptr_bounds
   | PtrToStack off =>
     rcases hrel with ⟨hp, o, hconc, rfl, rfl⟩
     have ho : o ≤ 0xFFFF_FFFF#64 := BitVec.le_trans hconc.1.2.2.2 hp.2.2
-    exact ⟨rfl, canonical_ptr_bounds hl.1.1 hl.1.2 ho⟩
+    exact ⟨rfl, canonical_ptr_bounds (ValidHostLayout_stackBase hl).1 (ValidHostLayout_stackBase hl).2 ho⟩
   | PtrToMemory id off sz orig =>
     rcases hrel with ⟨hp, o, hconc, rfl, rfl⟩
     have ho : o ≤ 0xFFFF_FFFF#64 := BitVec.le_trans hconc.1.2.2.2 hp.2.2
-    have hb := hl.2.1 (renameMemId ρ id)
+    have hb := ValidHostLayout_bufBase hl (renameMemId ρ.mem id)
     exact ⟨rfl, canonical_ptr_bounds hb.1 hb.2 ho⟩
   | PtrToStruct id off sd =>
     rcases hrel with ⟨hp, _, o, hconc, rfl, rfl⟩
     have ho : o ≤ 0xFFFF_FFFF#64 := BitVec.le_trans hconc.1.2.2.2 hp.2.2
-    have hb := hl.2.2.1 (renameMemId ρ id)
+    have hb := ValidHostLayout_structBase hl (renameMemId ρ.mem id)
     exact ⟨rfl, canonical_ptr_bounds hb.1 hb.2 ho⟩
   | PtrToArray id off =>
     rcases hrel with ⟨hp, _, o, hconc, rfl, rfl⟩
     have ho : o ≤ 0xFFFF_FFFF#64 :=
       BitVec.le_trans hconc.1.2.2.2 (BitVec.le_trans hp.2.2 (by decide))
-    have hb := hl.2.2.2.1 (renameMemId ρ id) (arrayEpoch (renameMemId ρ id))
+    have hb := ValidHostLayout_arrayBase hl (renameMemId ρ.mem id) (arrayEpoch (renameMemId ρ.mem id))
     exact ⟨rfl, canonical_ptr_bounds hb.1 hb.2 ho⟩
   | PtrToEndArray id =>
     rcases hrel with ⟨hlen, rfl, rfl⟩
-    have hb := hl.2.2.2.1 (renameMemId ρ id) (arrayEpoch (renameMemId ρ id))
+    have hb := ValidHostLayout_arrayBase hl (renameMemId ρ.mem id) (arrayEpoch (renameMemId ρ.mem id))
     exact ⟨rfl, canonical_ptr_bounds hb.1 hb.2 hlen⟩
   | Releasable relId inner =>
     cases inner with
     | PtrToMemory id off sz orig =>
       rcases hrel with ⟨_, hp, o, hconc, rfl, rfl⟩
       have ho : o ≤ 0xFFFF_FFFF#64 := BitVec.le_trans hconc.1.2.2.2 hp.2.2
-      have hb := hl.2.1 (renameMemId ρ id)
+      have hb := ValidHostLayout_bufBase hl (renameMemId ρ.mem id)
       exact ⟨rfl, canonical_ptr_bounds hb.1 hb.2 ho⟩
     | PtrToStruct id off sd =>
       rcases hrel with ⟨_, hp, _, o, hconc, rfl, rfl⟩
       have ho : o ≤ 0xFFFF_FFFF#64 := BitVec.le_trans hconc.1.2.2.2 hp.2.2
-      have hb := hl.2.2.1 (renameMemId ρ id)
+      have hb := ValidHostLayout_structBase hl (renameMemId ρ.mem id)
       exact ⟨rfl, canonical_ptr_bounds hb.1 hb.2 ho⟩
     | _ => exact False.elim hrel
   | NullOr nullId inner ih =>
@@ -1028,7 +1028,7 @@ private theorem unwrap_toBits_eq (op : verifier.Type) (v : RuntimeVal)
   cases op <;> simp [unwrapRuntimeVal, stripResource_toBits]
 
 private theorem Type_unwrap_releasable_rel2_clean
-    {env : ExecEnv} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {arrayEpoch : MemoryId → Nat} {arrayLen : MemoryId → Nat → BitVec 64}
     {op : verifier.Type} {v₁ v₂ : RuntimeVal}
     (h : TypeRel2 env ρ resActive isNullId arrayEpoch arrayLen op v₁ v₂) :
@@ -1039,7 +1039,7 @@ private theorem Type_unwrap_releasable_rel2_clean
 
 theorem compute_branch_ok_sound
     {env : ExecEnv} {vCounter : Nat} {self : verifier.ComputationContext}
-    {deps : verifier.DataDependencies} {ρ : Std.U64 → Std.U64}
+    {deps : verifier.DataDependencies} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {st₁ st₂ : MachineState}
     {l₁ l₂ : HostLayout} {is64 : Bool} {op : JumpOp}
     {op1 op2 : verifier.Type} {opt : Option Bool}
@@ -1189,7 +1189,7 @@ theorem compute_branch_ok_sound
                   refine ⟨fun hc => hne1 (verifier.Type.ScalarValue.inj hc), by nofun, ?_⟩
                   simp only [↓reduceIte, harr_eq]
                   refine ⟨?_, fun b hb => by cases hb⟩
-                  cases hnull : isNullId (renameMemId ρ id2)
+                  cases hnull : isNullId (renameMemId ρ.mem id2)
                   · obtain ⟨rfl, hp1_lo, hp1_hi⟩ :=
                       TypeRel2_non_map_ptr_bounds hl₁ ht2_valid hrel_t2 hnull
                     obtain ⟨_, hp2_lo, hp2_hi⟩ :=
@@ -1313,7 +1313,7 @@ theorem compute_branch_ok_sound
                   refine ⟨by nofun, fun hc => hne2 (verifier.Type.ScalarValue.inj hc), ?_⟩
                   simp only [↓reduceIte, harr_eq]
                   refine ⟨?_, fun b hb => by cases hb⟩
-                  cases hnull : isNullId (renameMemId ρ id1)
+                  cases hnull : isNullId (renameMemId ρ.mem id1)
                   · obtain ⟨rfl, hp1_lo, hp1_hi⟩ :=
                       TypeRel2_non_map_ptr_bounds hl₁ ht1_valid hrel_t1 hnull
                     obtain ⟨_, hp2_lo, hp2_hi⟩ :=
@@ -1375,8 +1375,8 @@ theorem compute_branch_ok_sound
                 have hox_le : ox ≤ 0xFFFF_FFFF#64 := BitVec.le_trans hox_rel.1.2.2.2 hpx.2.2
                 have hoy_le : oy ≤ 0xFFFF_FFFF#64 := BitVec.le_trans hoy_rel.1.2.2.2 hpy.2.2
                 obtain ⟨_, hopt⟩ := eval_same_region_ptr_ok_sound hres hox_rel hoy_rel
-                have hb1 := evalJump64_same_base_eq hop_set hl₁.1.1 hl₁.1.2 hox_le hoy_le
-                have hb2 := evalJump64_same_base_eq hop_set hl₂.1.1 hl₂.1.2 hox_le hoy_le
+                have hb1 := evalJump64_same_base_eq hop_set (ValidHostLayout_stackBase hl₁).1 (ValidHostLayout_stackBase hl₁).2 hox_le hoy_le
+                have hb2 := evalJump64_same_base_eq hop_set (ValidHostLayout_stackBase hl₂).1 (ValidHostLayout_stackBase hl₂).2 hox_le hoy_le
                 refine ⟨by nofun, by nofun, ?_⟩
                 simp only [↓reduceIte, RuntimeVal.toBits, hb1, hb2]
                 exact ⟨trivial, hopt⟩
@@ -1434,8 +1434,8 @@ theorem compute_branch_ok_sound
                   have hox_le : ox ≤ 0xFFFF_FFFF#64 := BitVec.le_trans hox_rel.1.2.2.2 hpx.2.2
                   have hoy_le : oy ≤ 0xFFFF_FFFF#64 := BitVec.le_trans hoy_rel.1.2.2.2 hpy.2.2
                   obtain ⟨_, hopt⟩ := eval_same_region_ptr_ok_sound hres hox_rel hoy_rel
-                  have hb1 := evalJump64_same_base_eq hop_set (hl₁.2.1 (renameMemId ρ id1)).1 (hl₁.2.1 (renameMemId ρ id1)).2 hox_le hoy_le
-                  have hb2 := evalJump64_same_base_eq hop_set (hl₂.2.1 (renameMemId ρ id1)).1 (hl₂.2.1 (renameMemId ρ id1)).2 hox_le hoy_le
+                  have hb1 := evalJump64_same_base_eq hop_set (ValidHostLayout_bufBase hl₁ (renameMemId ρ.mem id1)).1 (ValidHostLayout_bufBase hl₁ (renameMemId ρ.mem id1)).2 hox_le hoy_le
+                  have hb2 := evalJump64_same_base_eq hop_set (ValidHostLayout_bufBase hl₂ (renameMemId ρ.mem id1)).1 (ValidHostLayout_bufBase hl₂ (renameMemId ρ.mem id1)).2 hox_le hoy_le
                   refine ⟨by nofun, by nofun, ?_⟩
                   simp only [↓reduceIte, RuntimeVal.toBits, hb1, hb2]
                   exact ⟨trivial, hopt⟩
@@ -1494,8 +1494,8 @@ theorem compute_branch_ok_sound
                   have hox_le : ox ≤ 0xFFFF_FFFF#64 := BitVec.le_trans hox_rel.1.2.2.2 hpx.2.2
                   have hoy_le : oy ≤ 0xFFFF_FFFF#64 := BitVec.le_trans hoy_rel.1.2.2.2 hpy.2.2
                   obtain ⟨_, hopt⟩ := eval_same_region_ptr_ok_sound hres hox_rel hoy_rel
-                  have hb1 := evalJump64_same_base_eq hop_set (hl₁.2.2.1 (renameMemId ρ id1)).1 (hl₁.2.2.1 (renameMemId ρ id1)).2 hox_le hoy_le
-                  have hb2 := evalJump64_same_base_eq hop_set (hl₂.2.2.1 (renameMemId ρ id1)).1 (hl₂.2.2.1 (renameMemId ρ id1)).2 hox_le hoy_le
+                  have hb1 := evalJump64_same_base_eq hop_set (ValidHostLayout_structBase hl₁ (renameMemId ρ.mem id1)).1 (ValidHostLayout_structBase hl₁ (renameMemId ρ.mem id1)).2 hox_le hoy_le
+                  have hb2 := evalJump64_same_base_eq hop_set (ValidHostLayout_structBase hl₂ (renameMemId ρ.mem id1)).1 (ValidHostLayout_structBase hl₂ (renameMemId ρ.mem id1)).2 hox_le hoy_le
                   refine ⟨by nofun, by nofun, ?_⟩
                   simp only [↓reduceIte, RuntimeVal.toBits, hb1, hb2]
                   exact ⟨trivial, hopt⟩
@@ -1557,8 +1557,8 @@ theorem compute_branch_ok_sound
                   have hoy_le : oy ≤ 0xFFFF_FFFF#64 :=
                     BitVec.le_trans hoy_rel.1.2.2.2 (BitVec.le_trans hpy.2.2 (by decide))
                   obtain ⟨_, hopt⟩ := eval_same_region_ptr_ok_sound hres hox_rel hoy_rel
-                  have hb1 := evalJump64_same_base_eq hop_set (hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).1 (hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).2 hox_le hoy_le
-                  have hb2 := evalJump64_same_base_eq hop_set (hl₂.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).1 (hl₂.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).2 hox_le hoy_le
+                  have hb1 := evalJump64_same_base_eq hop_set (ValidHostLayout_arrayBase hl₁ (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1))).1 (ValidHostLayout_arrayBase hl₁ (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1))).2 hox_le hoy_le
+                  have hb2 := evalJump64_same_base_eq hop_set (ValidHostLayout_arrayBase hl₂ (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1))).1 (ValidHostLayout_arrayBase hl₂ (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1))).2 hox_le hoy_le
                   refine ⟨by nofun, by nofun, ?_⟩
                   simp only [↓reduceIte, RuntimeVal.toBits, hb1, hb2]
                   exact ⟨trivial, hopt⟩
@@ -1584,8 +1584,8 @@ theorem compute_branch_ok_sound
                     rcases hrel_t2 with ⟨_, rfl, rfl⟩
                     have hox_le : ox ≤ 0xFFFF_FFFF#64 :=
                       BitVec.le_trans hox_rel.1.2.2.2 (BitVec.le_trans hpx.2.2 (by decide))
-                    have hb1 := evalJump64_same_base_eq hop_set (hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).1 (hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).2 hox_le hlen
-                    have hb2 := evalJump64_same_base_eq hop_set (hl₂.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).1 (hl₂.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).2 hox_le hlen
+                    have hb1 := evalJump64_same_base_eq hop_set (ValidHostLayout_arrayBase hl₁ (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1))).1 (ValidHostLayout_arrayBase hl₁ (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1))).2 hox_le hlen
+                    have hb2 := evalJump64_same_base_eq hop_set (ValidHostLayout_arrayBase hl₂ (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1))).1 (ValidHostLayout_arrayBase hl₂ (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1))).2 hox_le hlen
                     refine ⟨by nofun, by nofun, ?_⟩
                     simp only [↓reduceIte, RuntimeVal.toBits, harr_eq, hb1, hb2]
                     exact ⟨trivial, fun b hb => by cases hb⟩
@@ -1647,8 +1647,8 @@ theorem compute_branch_ok_sound
                     rcases hrel_t2 with ⟨hpy, _, oy, hoy_rel, rfl, rfl⟩
                     have hoy_le : oy ≤ 0xFFFF_FFFF#64 :=
                       BitVec.le_trans hoy_rel.1.2.2.2 (BitVec.le_trans hpy.2.2 (by decide))
-                    have hb1 := evalJump64_same_base_eq hop_set (hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).1 (hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).2 hlen hoy_le
-                    have hb2 := evalJump64_same_base_eq hop_set (hl₂.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).1 (hl₂.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))).2 hlen hoy_le
+                    have hb1 := evalJump64_same_base_eq hop_set (ValidHostLayout_arrayBase hl₁ (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1))).1 (ValidHostLayout_arrayBase hl₁ (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1))).2 hlen hoy_le
+                    have hb2 := evalJump64_same_base_eq hop_set (ValidHostLayout_arrayBase hl₂ (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1))).1 (ValidHostLayout_arrayBase hl₂ (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1))).2 hlen hoy_le
                     refine ⟨by nofun, by nofun, ?_⟩
                     simp only [↓reduceIte, RuntimeVal.toBits, harr_eq, hb1, hb2]
                     exact ⟨trivial, fun b hb => by cases hb⟩
@@ -2055,7 +2055,7 @@ private theorem Type_constrain_equal_offsets_spec_rel2
         husvd_v, husvd_unw, hle2, husvd_c⟩
 
 private theorem NullOr_zero_iff_isNull
-    {env : ExecEnv} {vCounter : Nat} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {vCounter : Nat} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {arrayEpoch : MemoryId → Nat} {arr : MemoryId → Nat → BitVec 64}
     {l : HostLayout} {id : MemoryId} {inner : verifier.Type}
     {v₁ v₂ : RuntimeVal}
@@ -2063,10 +2063,10 @@ private theorem NullOr_zero_iff_isNull
     (ht : TypeValid env vCounter (.NullOr id inner))
     (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arr (.NullOr id inner) v₁ v₂)
     (hz : v₁.toBits l arr = 0#64) :
-    isNullId (renameMemId ρ id) = true ∧
+    isNullId (renameMemId ρ.mem id) = true ∧
     nullInnerInactive ρ resActive inner ∧
     v₁ = .scalar 0#64 ∧ v₂ = .scalar 0#64 := by
-  cases h : isNullId (renameMemId ρ id) with
+  cases h : isNullId (renameMemId ρ.mem id) with
   | false =>
     exact False.elim ((TypeRel2_ptr_nonscalar_and_nonzero hl ht hrel h).2.2 hz)
   | true =>
@@ -2074,15 +2074,15 @@ private theorem NullOr_zero_iff_isNull
     exact ⟨rfl, hrel⟩
 
 private theorem NullOr_nonzero_iff_not_isNull
-    {env : ExecEnv} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {arrayEpoch : MemoryId → Nat} {arr : MemoryId → Nat → BitVec 64}
     {l : HostLayout} {id : MemoryId} {inner : verifier.Type}
     {v₁ v₂ : RuntimeVal}
     (hrel : TypeRel2 env ρ resActive isNullId arrayEpoch arr (.NullOr id inner) v₁ v₂)
     (hne : v₁.toBits l arr ≠ 0#64) :
-    isNullId (renameMemId ρ id) = false ∧
+    isNullId (renameMemId ρ.mem id) = false ∧
     TypeRel2 env ρ resActive isNullId arrayEpoch arr inner v₁ v₂ := by
-  cases h : isNullId (renameMemId ρ id) with
+  cases h : isNullId (renameMemId ρ.mem id) with
   | true =>
     simp only [TypeRel2, h, ↓reduceIte] at hrel
     rcases hrel with ⟨_, rfl, _⟩
@@ -2147,7 +2147,7 @@ private theorem unwrap_eq_of_endArray {env : ExecEnv} {vCounter : Nat}
   | _ => cases hu
 
 private theorem mem_ptr_extract_rel2
-    {env : ExecEnv} {vCounter : Nat} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {vCounter : Nat} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {arrayEpoch : MemoryId → Nat} {arr : MemoryId → Nat → BitVec 64}
     {l : HostLayout} {op : verifier.Type}
     {id : MemoryId} {off : U64ScalarValueData} {sz : Std.U64} {orig : verifier.PointerOrigin}
@@ -2159,7 +2159,7 @@ private theorem mem_ptr_extract_rel2
     off.unwritten_mask.bv = 0#64 ∧
     ∃ o : BitVec 64,
       ConcretizesScalar64Rel2 off o o ∧
-      v₁.toBits l arr = l.bufBase (renameMemId ρ id) + o ∧
+      v₁.toBits l arr = l.bufBase (renameMemId ρ.mem id) + o ∧
       (∀ r_off : U64ScalarValueData,
         Scalar64Valid r_off → r_off.unwritten_mask.bv = 0#64 →
         r_off.urange.max.bv ≤ off.urange.max.bv →
@@ -2184,7 +2184,7 @@ private theorem mem_ptr_extract_rel2
   | _ => cases hu
 
 private theorem struct_ptr_extract_rel2
-    {env : ExecEnv} {vCounter : Nat} {ρ : Std.U64 → Std.U64}
+    {env : ExecEnv} {vCounter : Nat} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {arrayEpoch : MemoryId → Nat} {arr : MemoryId → Nat → BitVec 64}
     {l : HostLayout} {op : verifier.Type}
     {id : MemoryId} {off : U64ScalarValueData} {sd : verifier.StructDescriptor}
@@ -2196,7 +2196,7 @@ private theorem struct_ptr_extract_rel2
     off.unwritten_mask.bv = 0#64 ∧
     ∃ o : BitVec 64,
       ConcretizesScalar64Rel2 off o o ∧
-      v₁.toBits l arr = l.structBase (renameMemId ρ id) + o ∧
+      v₁.toBits l arr = l.structBase (renameMemId ρ.mem id) + o ∧
       (∀ r_off : U64ScalarValueData,
         Scalar64Valid r_off → r_off.unwritten_mask.bv = 0#64 →
         r_off.urange.max.bv ≤ off.urange.max.bv →
@@ -2345,7 +2345,7 @@ private theorem constraint_w32_eq_scalars_ok_valid
 
 private theorem constraint_w32_eq_scalars_ok_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -2642,7 +2642,7 @@ private theorem constraint_w64_eq_scalars_ok_valid
 
 private theorem constraint_w64_eq_scalars_ok_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -2812,7 +2812,7 @@ private theorem constraint_w64_ge_scalars_ok_valid
 
 private theorem constraint_w64_ge_scalars_ok_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -3049,7 +3049,7 @@ private theorem constraint_w64_gt_scalars_ok_valid
 
 private theorem constraint_w64_gt_scalars_ok_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -3299,7 +3299,7 @@ private theorem constraint_w64_le_scalars_ok_valid
 
 private theorem constraint_w64_le_scalars_ok_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -3536,7 +3536,7 @@ private theorem constraint_w64_lt_scalars_ok_valid
 
 private theorem constraint_w64_lt_scalars_ok_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -3815,7 +3815,7 @@ private theorem nullOr_lhs_set_zero_valid
 
 private theorem nullOr_rhs_set_zero_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -3898,7 +3898,7 @@ private theorem nullOr_rhs_set_zero_sound
 
 private theorem nullOr_lhs_set_zero_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -4091,7 +4091,7 @@ private theorem nullOr_lhs_set_nonnull_valid
 
 private theorem nullOr_rhs_set_nonnull_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -4165,7 +4165,7 @@ private theorem nullOr_rhs_set_nonnull_sound
 
 private theorem nullOr_lhs_set_nonnull_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -4347,7 +4347,7 @@ private theorem array_bounds_strict_valid
 
 private theorem stack_eq_offsets_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -4385,7 +4385,7 @@ private theorem stack_eq_offsets_sound
 
 private theorem mem_eq_offsets_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -4433,7 +4433,7 @@ private theorem mem_eq_offsets_sound
 
 private theorem struct_eq_offsets_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -4481,7 +4481,7 @@ private theorem struct_eq_offsets_sound
 
 private theorem array_eq_offsets_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -4529,7 +4529,7 @@ private theorem array_eq_offsets_sound
 
 private theorem array_end_loose_lhs_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -4572,7 +4572,7 @@ private theorem array_end_loose_lhs_sound
     rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
     rcases hrel1 with ⟨hp, hlen, ox, hconc, rfl, rfl⟩
     rcases hrel2 with ⟨_, rfl, rfl⟩
-    have hb := hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))
+    have hb := ValidHostLayout_arrayBase hl₁ (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1))
     have hox_le : ox ≤ 0xFFFF_FFFF#64 :=
       BitVec.le_trans hconc.1.2.2.2 (BitVec.le_trans hp.2.2 (by decide))
     have hox_len := array_end_le_of_ptr_le hb.1 hb.2 hox_le hlen hle
@@ -4586,7 +4586,7 @@ private theorem array_end_loose_lhs_sound
 
 private theorem array_end_loose_rhs_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -4629,7 +4629,7 @@ private theorem array_end_loose_rhs_sound
     rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
     rcases hrel1 with ⟨hlen, rfl, rfl⟩
     rcases hrel2 with ⟨hp, _, ox, hconc, rfl, rfl⟩
-    have hb := hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))
+    have hb := ValidHostLayout_arrayBase hl₁ (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1))
     have hox_le : ox ≤ 0xFFFF_FFFF#64 :=
       BitVec.le_trans hconc.1.2.2.2 (BitVec.le_trans hp.2.2 (by decide))
     have hox_len := array_end_le_of_ptr_le hb.1 hb.2 hox_le hlen hle
@@ -4643,7 +4643,7 @@ private theorem array_end_loose_rhs_sound
 
 private theorem array_end_strict_lhs_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -4695,13 +4695,13 @@ private theorem array_end_strict_lhs_sound
       rcases bind_eq_ok h with ⟨c1, hupd, h⟩
       rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
       rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
-      have hb := hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))
+      have hb := ValidHostLayout_arrayBase hl₁ (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1))
       have hox_le : ox ≤ 0xFFFF_FFFF#64 :=
         BitVec.le_trans hconc.1.2.2.2 (BitVec.le_trans hp.2.2 (by decide))
       have hox1_len := array_end_add1_le_of_ptr_lt hb.1 hb.2 hox_le hlen hlt
       have hb_conc := (hchk_sound bound rfl).2.2
       have hmin_len : bound.urange.min.bv ≤
-          st₁.world.arrayLen (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1)) :=
+          st₁.world.arrayLen (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1)) :=
         BitVec.le_trans hb_conc.1.2.2.1 hox1_len
       obtain ⟨hc1_valid, hc1_rel⟩ :=
         StateRel2Deps_update_array_bounds hctx ht1.1 hmin_len hupd hrel_ctx
@@ -4712,7 +4712,7 @@ private theorem array_end_strict_lhs_sound
 
 private theorem array_end_strict_rhs_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {type1 type2 new1 new2 : verifier.Type}
@@ -4764,13 +4764,13 @@ private theorem array_end_strict_rhs_sound
       rcases bind_eq_ok h with ⟨c1, hupd, h⟩
       rcases Prod.mk.inj (ok_inj h) with ⟨hok, rfl⟩
       rcases Prod.mk.inj (core.result.Result.Ok.inj hok) with ⟨rfl, rfl⟩
-      have hb := hl₁.2.2.2.1 (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1))
+      have hb := ValidHostLayout_arrayBase hl₁ (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1))
       have hox_le : ox ≤ 0xFFFF_FFFF#64 :=
         BitVec.le_trans hconc.1.2.2.2 (BitVec.le_trans hp.2.2 (by decide))
       have hox1_len := array_end_add1_le_of_ptr_lt hb.1 hb.2 hox_le hlen hlt
       have hb_conc := (hchk_sound bound rfl).2.2
       have hmin_len : bound.urange.min.bv ≤
-          st₁.world.arrayLen (renameMemId ρ id1) (st₁.world.arrayEpoch (renameMemId ρ id1)) :=
+          st₁.world.arrayLen (renameMemId ρ.mem id1) (st₁.world.arrayEpoch (renameMemId ρ.mem id1)) :=
         BitVec.le_trans hb_conc.1.2.2.1 hox1_len
       obtain ⟨hc1_valid, hc1_rel⟩ :=
         StateRel2Deps_update_array_bounds hctx ht1 hmin_len hupd hrel_ctx
@@ -5066,7 +5066,7 @@ theorem Type_constraint_ok_valid
 
 theorem Type_constraint_ok_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {context context1 : verifier.ComputationContext}
     {jump_type : verifier.JumpType} {jump_width : verifier.JumpWidth}
@@ -5479,7 +5479,7 @@ theorem computeTargetPc_zero_of_lt {progLen pc : Nat} (hlt : pc + 1 < progLen) :
 
 theorem StateRel2Deps_jump_pc
     {env : ExecEnv} {self next : verifier.ComputationContext}
-    {dPre dPost : verifier.DataDependencies} {ρ : Std.U64 → Std.U64}
+    {dPre dPost : verifier.DataDependencies} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {st₁ st₂ : MachineState}
     (hnext_eq : next = { self with pc := next.pc, path_depth := next.path_depth, jmp_seq := next.jmp_seq })
     (hsub : DepsSubset dPost dPre)
@@ -5498,7 +5498,7 @@ theorem StateRel2Deps_jump_pc
 
 theorem StateRel2Deps_refine_reg
     {env : ExecEnv} {vCounter : Nat} {ctx ctx' : verifier.ComputationContext}
-    {deps : verifier.DataDependencies} {ρ : Std.U64 → Std.U64}
+    {deps : verifier.DataDependencies} {ρ : IdRenaming}
     {resActive isNullId : MemoryId → Bool} {st₁ st₂ : MachineState}
     {idx : Std.U8} {reg_type : verifier.Type}
     (hctx : CompCtxValid env vCounter ctx)
@@ -5568,7 +5568,7 @@ private theorem apply_src_reg_ok_valid
 
 private theorem apply_src_reg_ok_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {base out : verifier.ComputationContext}
     {src : visitor.Source} {new_op2 : verifier.Type}
     (hbase : CompCtxValid env vCounter base)
@@ -5653,7 +5653,7 @@ theorem apply_constraints_and_register_ok_valid
 
 theorem apply_constraints_and_register_ok_sound
     {env : ExecEnv} {vCounter : Nat} {deps : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {st₁ st₂ : MachineState} {l₁ : HostLayout}
     {next out : verifier.ComputationContext}
     {jump_type : verifier.JumpType} {jump_width : verifier.JumpWidth}
@@ -5878,7 +5878,7 @@ private theorem condJump_step_taken
     {prog : Program} {env : ExecEnv} {vCounter F : Nat}
     {ctx j c : verifier.ComputationContext}
     {dd dPost : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {l₁ l₂ : HostLayout} {s₁ s₂ : SecretInit} {st₁ st₂ : MachineState}
     {is64 : Bool} {op : JumpOp} {dst8 : Std.U8} {vsrc : visitor.Source} {off : Std.I16}
     {v v1 : verifier.Type}
@@ -5893,7 +5893,7 @@ private theorem condJump_step_taken
     (hl₁ : ValidHostLayout l₁) (hl₂ : ValidHostLayout l₂)
     (hleak : (!env.allowPtrLeaks) = true ∨ l₁ = l₂ ∧ s₁ = s₂)
     (halloc : st₁.world.nextAllocId + 3 * (F + 1) < 2 ^ 63)
-    (hρ : RhoValid vCounter st₁.world.nextAllocId ρ)
+    (hρ : RhoValid vCounter st₁.world.nextAllocId ρ.mem)
     (hrel : StateRel2Deps env ctx dd ρ resActive isNullId st₁ st₂)
     (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen v
       (st₁.regs dst8.val) (st₂.regs dst8.val))
@@ -6006,7 +6006,7 @@ private theorem condJump_step_skipped
     {prog : Program} {env : ExecEnv} {vCounter F : Nat}
     {ctx f c1 : verifier.ComputationContext}
     {dd dPost : verifier.DataDependencies}
-    {ρ : Std.U64 → Std.U64} {resActive isNullId : MemoryId → Bool}
+    {ρ : IdRenaming} {resActive isNullId : MemoryId → Bool}
     {l₁ l₂ : HostLayout} {s₁ s₂ : SecretInit} {st₁ st₂ : MachineState}
     {is64 : Bool} {op : JumpOp} {dst8 : Std.U8} {vsrc : visitor.Source} {off : Std.I16}
     {v v1 : verifier.Type}
@@ -6021,7 +6021,7 @@ private theorem condJump_step_skipped
     (hl₁ : ValidHostLayout l₁) (hl₂ : ValidHostLayout l₂)
     (hleak : (!env.allowPtrLeaks) = true ∨ l₁ = l₂ ∧ s₁ = s₂)
     (halloc : st₁.world.nextAllocId + 3 * (F + 1) < 2 ^ 63)
-    (hρ : RhoValid vCounter st₁.world.nextAllocId ρ)
+    (hρ : RhoValid vCounter st₁.world.nextAllocId ρ.mem)
     (hrel : StateRel2Deps env ctx dd ρ resActive isNullId st₁ st₂)
     (hrel1 : TypeRel2 env ρ resActive isNullId st₁.world.arrayEpoch st₁.world.arrayLen v
       (st₁.regs dst8.val) (st₂.regs dst8.val))
