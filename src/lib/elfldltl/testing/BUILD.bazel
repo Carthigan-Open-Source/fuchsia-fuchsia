@@ -42,6 +42,10 @@ fx_cc_library_headers(
     hdrs = [
         "include/lib/elfldltl/testing/diagnostics.h",
         "include/lib/elfldltl/testing/fuzzer.h",
+        "include/lib/elfldltl/testing/fuzzer/diagnostics.h",
+        "include/lib/elfldltl/testing/fuzzer/ehdr.h",
+        "include/lib/elfldltl/testing/fuzzer/file.h",
+        "include/lib/elfldltl/testing/fuzzer/mmapper.h",
         "include/lib/elfldltl/testing/get-test-data.h",
         "include/lib/elfldltl/testing/loader.h",
         "include/lib/elfldltl/testing/test-pipe-reader.h",
@@ -51,6 +55,7 @@ fx_cc_library_headers(
     visibility = [":__pkg__"],
     deps = [
         "//sdk/lib/fit",
+        "//sdk/lib/zircon-assert",
         "//src/lib/elfldltl",
         "//zircon/system/ulib/fbl",
     ],

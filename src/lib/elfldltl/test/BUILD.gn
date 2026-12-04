@@ -384,6 +384,14 @@ cpp_fuzzer("loadinfo-fuzzer") {
   ]
 }
 
+cpp_fuzzer("mmap-loader-fuzzer") {
+  sources = [ "mmap-loader-fuzzer.cc" ]
+  deps = [
+    "..",
+    "../testing",
+  ]
+}
+
 cpp_fuzzer("note-fuzzer") {
   sources = [ "note-fuzzer.cc" ]
   deps = [
@@ -418,6 +426,11 @@ fuchsia_fuzzer_component("loadinfo-fuzzer-component") {
   deps = [ ":loadinfo-fuzzer" ]
 }
 
+fuchsia_fuzzer_component("mmap-loader-fuzzer-component") {
+  manifest = "meta/mmap-loader-fuzzer.cml"
+  deps = [ ":mmap-loader-fuzzer" ]
+}
+
 fuchsia_fuzzer_component("note-fuzzer-component") {
   manifest = "meta/note-fuzzer.cml"
   deps = [ ":note-fuzzer" ]
@@ -438,6 +451,7 @@ if (is_fuchsia) {
     cpp_fuzzer_components = [
       ":dynamic-fuzzer-component",
       ":loadinfo-fuzzer-component",
+      ":mmap-loader-fuzzer-component",
       ":note-fuzzer-component",
       ":relocation-fuzzer-component",
       ":symbol-fuzzer-component",
@@ -449,6 +463,7 @@ if (is_fuchsia) {
     deps = [
       ":dynamic-fuzzer",
       ":loadinfo-fuzzer",
+      ":mmap-loader-fuzzer",
       ":note-fuzzer",
       ":relocation-fuzzer",
       ":symbol-fuzzer",
