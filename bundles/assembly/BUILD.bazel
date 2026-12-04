@@ -4762,7 +4762,7 @@ assembly_input_bundle(
         "//bundles/assembly/bazel_inputs/src/power/tools/cli:package",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/power/system-activity-governor-controller:package",
+        "//src/power/system-activity-governor-controller:package",
     ],
     # When the power framework becomes available on user builds by default,
     # these tools should be moved to core_realm_development_access

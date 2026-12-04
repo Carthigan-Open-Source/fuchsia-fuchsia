@@ -7,6 +7,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -26,7 +27,7 @@ rustc_binary(
         "src/main.rs",
         "src/system_activity_governor_controller.rs",
     ],
-    binary_name = "system_activity_governor_controller",
+    crate_name = "system_activity_governor_controller",
     edition = "2024",
     deps = [
         "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
@@ -64,4 +65,11 @@ fx_component(
     compiled_manifest = ":manifest",
     visibility = [":__subpackages__"],
     deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "system-activity-governor-controller",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
