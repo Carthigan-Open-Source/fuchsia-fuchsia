@@ -161,7 +161,6 @@ class ProcessTraceTest(unittest.TestCase):
             self.trace_path,
             patterns={"Suspend.*"},
             categories={"gfx", "kernel:sched"},
-            without_json_conversion=True,
         )
 
     def test_all_events_pattern_ignores_category_names(self) -> None:
@@ -178,7 +177,6 @@ class ProcessTraceTest(unittest.TestCase):
             self.trace_path,
             patterns={r".*"},
             categories=set(),
-            without_json_conversion=True,
         )
 
     def test_duplicate_processor_names(self) -> None:

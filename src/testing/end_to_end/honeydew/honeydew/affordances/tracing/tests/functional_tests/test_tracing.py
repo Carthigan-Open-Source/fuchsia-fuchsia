@@ -132,9 +132,7 @@ class TracingAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
             asserts.assert_true(_is_zstd(res), msg="trace not compressed")
 
             # Verify that the trace is valid and non-empty using trace_processing model
-            model = trace_importing.create_model_from_trace_file_path(
-                res, without_json_conversion=True
-            )
+            model = trace_importing.create_model_from_trace_file_path(res)
             asserts.assert_true(
                 model.processes,
                 "Trace model contains no processes, trace might be empty or invalid.",

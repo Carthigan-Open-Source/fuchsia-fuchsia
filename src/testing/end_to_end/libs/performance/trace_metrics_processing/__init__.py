@@ -114,7 +114,6 @@ def _load_model(
         trace_path,
         patterns=patterns,
         categories=categories,
-        without_json_conversion=True,
     )
     duration_ms = (time.monotonic_ns() - start) / 1_000_000
     return model, _import_metrics(trace_path, model, duration_ms)
