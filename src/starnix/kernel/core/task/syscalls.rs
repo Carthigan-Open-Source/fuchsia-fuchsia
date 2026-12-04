@@ -68,10 +68,11 @@ pub struct SockFProg {
     pub filter: SockFilterPtr,
 }
 
-uapi::arch_map_data! {
-    BidiTryFrom<SockFProg, sock_fprog> {
+uapi::translate_data! {
+    BidiTryFrom<SockFProg, uapi::sock_fprog> {
         len = len;
         filter = filter;
+        .., Default::default()
     }
 }
 

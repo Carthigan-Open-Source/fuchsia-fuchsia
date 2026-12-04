@@ -34,7 +34,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_library("starnix_types") {
   sources = [
-    "src/arch.rs",
     "src/atomic.rs",
     "src/augmented.rs",
     "src/convert.rs",
@@ -69,7 +68,6 @@ rustc_library("starnix_types") {
     "//src/starnix/lib/starnix_uapi",
     "//src/starnix/lib/syncio",
     "//third_party/rust_crates:bstr",
-    "//third_party/rust_crates:cfg-if",
     "//third_party/rust_crates:memoffset",
     "//third_party/rust_crates:smallvec",
     "//third_party/rust_crates:static_assertions",
@@ -79,7 +77,6 @@ rustc_library("starnix_types") {
 if (is_fuchsia) {
   rustc_test("starnix_types_test") {
     sources = [
-      "src/arch.rs",
       "src/atomic.rs",
       "src/augmented.rs",
       "src/convert.rs",
@@ -105,7 +102,6 @@ if (is_fuchsia) {
              "//src/starnix/lib/starnix_uapi",
              "//src/starnix/lib/syncio",
              "//third_party/rust_crates:bstr",
-             "//third_party/rust_crates:cfg-if",
              "//third_party/rust_crates:memoffset",
              "//third_party/rust_crates:smallvec",
              "//third_party/rust_crates:static_assertions",

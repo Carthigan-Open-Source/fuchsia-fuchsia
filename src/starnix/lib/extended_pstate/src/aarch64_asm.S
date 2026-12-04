@@ -22,11 +22,6 @@
 //   P_OFFSET and the FFR slot (`#16, mul vl`) lands exactly at FFR_OFFSET.
 // A larger vector length would overrun the `State` struct and drop the upper bits of Z0-Z31.
 
-// LINT.IfChange(aarch32_state_offsets)
-#define FPCR_OFFSET_32 256
-#define FPSR_OFFSET_32 260
-// LINT.ThenChange(aarch64.rs:aarch32_state_offsets)
-
 FUNCTION(save_extended_pstate)
     // state_addr is in x0
     ldr x1, [x0] // state_ptr is in x1
@@ -144,44 +139,3 @@ FUNCTION(restore_extended_pstate)
 .Lskip_sve_restore:
     ret
 END_FUNCTION(restore_extended_pstate)
-
-FUNCTION(save_extended_aarch32_pstate)
-    // state_addr is in x0
-    ldr x1, [x0] // state_ptr is in x1
-    stp  q0,  q1, [x1, #( 0 * 32)]
-    stp  q2,  q3, [x1, #( 1 * 32)]
-    stp  q4,  q5, [x1, #( 2 * 32)]
-    stp  q6,  q7, [x1, #( 3 * 32)]
-    stp  q8,  q9, [x1, #( 4 * 32)]
-    stp q10, q11, [x1, #( 5 * 32)]
-    stp q12, q13, [x1, #( 6 * 32)]
-    stp q14, q15, [x1, #( 7 * 32)]
-    mrs x2, fpcr
-    mrs x3, fpsr
-    str w2, [x1, #(FPCR_OFFSET_32)]
-    str w3, [x1, #(FPSR_OFFSET_32)]
-    ret
-END_FUNCTION(save_extended_aarch32_pstate)
-
-FUNCTION(restore_extended_aarch32_pstate)
-    // state_addr is in x0
-    ldr x1, [x0] // state_ptr is in x1
-    ldp  q0,  q1, [x1, #( 0 * 32)]
-    ldp  q2,  q3, [x1, #( 1 * 32)]
-    ldp  q4,  q5, [x1, #( 2 * 32)]
-    ldp  q6,  q7, [x1, #( 3 * 32)]
-    ldp  q8,  q9, [x1, #( 4 * 32)]
-    ldp q10, q11, [x1, #( 5 * 32)]
-    ldp q12, q13, [x1, #( 6 * 32)]
-    ldp q14, q15, [x1, #( 7 * 32)]
-    ldr w2, [x1, #(FPCR_OFFSET_32)]
-    ldr w3, [x1, #(FPSR_OFFSET_32)]
-    // See the comment about fpcr flushing in `restore_extended_pstate`.
-    mrs x4, fpcr
-    cmp w4, w2
-    b.eq .Lskip_fpcr32
-    msr fpcr, x2
-.Lskip_fpcr32:
-    msr fpsr, x3
-    ret
-END_FUNCTION(restore_extended_aarch32_pstate)

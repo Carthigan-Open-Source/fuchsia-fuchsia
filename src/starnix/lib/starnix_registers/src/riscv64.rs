@@ -153,10 +153,6 @@ impl<T: RegisterStorage> RegisterState<T> {
         }
     }
 
-    pub fn to_user_regs_struct_arch32(&self) -> starnix_uapi::arch32::user_regs_struct {
-        unreachable!("arch32 not supported on riscv64")
-    }
-
     pub fn from_user_regs_struct(&mut self, regs: &user_regs_struct) {
         self.pc = regs.pc;
         self.ra = regs.ra;
@@ -190,10 +186,6 @@ impl<T: RegisterStorage> RegisterState<T> {
         self.t4 = regs.t4;
         self.t5 = regs.t5;
         self.t6 = regs.t6;
-    }
-
-    pub fn from_user_regs_struct_arch32(&mut self, _regs: &starnix_uapi::arch32::user_regs_struct) {
-        unreachable!("arch32 not supported on riscv64")
     }
 
     /// Executes the given predicate on the register.

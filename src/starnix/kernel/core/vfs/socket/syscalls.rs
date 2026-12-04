@@ -79,8 +79,8 @@ pub struct MMsgHdr {
     len: usize,
 }
 
-uapi::arch_map_data! {
-    BidiTryFrom<MsgHdr, msghdr> {
+uapi::translate_data! {
+    BidiTryFrom<MsgHdr, uapi::msghdr> {
         name = msg_name;
         name_len = msg_namelen;
         iov = msg_iov;
@@ -88,11 +88,13 @@ uapi::arch_map_data! {
         control = msg_control;
         control_len = msg_controllen;
         flags = msg_flags;
+        .., Default::default()
     }
 
-    BidiTryFrom<MMsgHdr, mmsghdr> {
+    BidiTryFrom<MMsgHdr, uapi::mmsghdr> {
         hdr = msg_hdr;
         len = msg_len;
+        .., Default::default()
     }
 }
 

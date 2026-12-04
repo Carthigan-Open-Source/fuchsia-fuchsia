@@ -365,9 +365,7 @@ mod tests {
         simulate_finish_exec(&mut thread_state, regs64);
         assert!(thread_state.extended_pstate.has_sve());
         assert!(!thread_state.extended_pstate.sve_vl_inherit());
-        // SAFETY: `thread_state.extended_pstate` is `State64`.
-        let raw_ptr64 =
-            unsafe { thread_state.extended_pstate.as_ptr().extended_pstate.cast_const() };
+        let raw_ptr64 = thread_state.extended_pstate.as_ptr().extended_pstate.cast_const();
         assert_eq!(raw_ptr64, state64_box_ptr);
         let ArchExtendedPstateStorage(state) = &mut thread_state.extended_pstate;
         assert_eq!(state.get_arm64_qregs(), &[0u128; 32]);

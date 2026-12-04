@@ -333,28 +333,3 @@ macro_rules! arch_translate_data {
         $crate::arch_translate_data! { $($token)* }
     };
 }
-
-/// Implement TryFrom between 2 uapi struct of different ABI with a common type.
-#[macro_export]
-macro_rules! arch_map_data {
-    {} => {};
-    {
-        BidiTryFrom<$type_name1:ty, $type_name2:ident> {
-            $(
-                $field1:ident = $field2:ident;
-            )*
-            $(..$d:expr)?
-        }
-        $($token:tt)*
-    } => {
-        $crate::translate_data! {
-            BidiTryFrom<$type_name1, $crate::$type_name2> {
-                $(
-                    $field1 = $field2;
-                )*
-                ..$($d)?, Default::default()
-            }
-        }
-        $crate::arch_map_data! { $($token)* }
-    };
-}

@@ -31,9 +31,6 @@ use std::time::Duration;
 #[cfg(target_arch = "x86_64")]
 use extended_pstate::x86_64::{PREFERRED_STRATEGY, Strategy};
 
-#[cfg(target_arch = "aarch64")]
-use extended_pstate::{restore_extended_aarch32_pstate, save_extended_aarch32_pstate};
-
 fn main() {
     let mut fc = FuchsiaCriterion::default();
     let c: &mut Criterion = &mut fc;
@@ -87,17 +84,6 @@ fn main() {
             b.iter(|| unsafe {
                 save_extended_pstate(ptr_ptr);
                 restore_extended_pstate(ptr_ptr);
-            });
-        });
-        let _ = group.bench_function("SaveAndRestore/Aarch32", |b| {
-            use extended_pstate::{ExtendedAarch32PstateState, ExtendedPstatePointer};
-            let mut state = ExtendedAarch32PstateState::default();
-            let mut pstate_ptr = ExtendedPstatePointer { extended_aarch32_pstate: &raw mut state };
-            let ptr_ptr = &raw mut pstate_ptr as usize;
-            #[allow(clippy::undocumented_unsafe_blocks)]
-            b.iter(|| unsafe {
-                save_extended_aarch32_pstate(ptr_ptr);
-                restore_extended_aarch32_pstate(ptr_ptr);
             });
         });
     }

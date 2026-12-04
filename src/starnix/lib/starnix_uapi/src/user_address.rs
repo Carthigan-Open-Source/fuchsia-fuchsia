@@ -17,18 +17,6 @@ use zx_types::zx_vaddr_t;
 #[repr(transparent)]
 pub struct UserAddress(u64);
 
-#[derive(
-    Clone, Copy, Eq, PartialEq, Hash, Ord, PartialOrd, IntoBytes, KnownLayout, FromBytes, Immutable,
-)]
-#[repr(transparent)]
-pub struct UserAddress32(u32);
-
-impl UserAddress32 {
-    const NULL_PTR: u32 = 0;
-
-    pub const NULL: Self = Self(Self::NULL_PTR);
-}
-
 impl UserAddress {
     const NULL_PTR: u64 = 0;
 
@@ -79,10 +67,6 @@ impl UserAddress {
     pub fn saturating_sub(&self, rhs: usize) -> Self {
         UserAddress(self.0.saturating_sub(rhs as u64))
     }
-
-    pub fn is_lower_32bit(&self) -> bool {
-        self.0 < (1 << 32)
-    }
 }
 
 impl Default for UserAddress {
@@ -112,19 +96,6 @@ impl From<uapi::uaddr> for UserAddress {
 impl From<UserAddress> for uapi::uaddr {
     fn from(value: UserAddress) -> Self {
         Self { addr: value.0 }
-    }
-}
-
-impl From<uapi::uaddr32> for UserAddress {
-    fn from(value: uapi::uaddr32) -> Self {
-        UserAddress(value.addr.into())
-    }
-}
-
-impl TryFrom<UserAddress> for uapi::uaddr32 {
-    type Error = ();
-    fn try_from(value: UserAddress) -> Result<Self, ()> {
-        Ok(Self { addr: value.0.try_into().map_err(|_| ())? })
     }
 }
 
@@ -207,40 +178,6 @@ impl fmt::Display for UserAddress {
 impl fmt::Debug for UserAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("UserAddress").field(&format_args!("{:#x}", self.0)).finish()
-    }
-}
-
-impl fmt::Debug for UserAddress32 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("UserAddress32").field(&format_args!("{:#x}", self.0)).finish()
-    }
-}
-
-impl Default for UserAddress32 {
-    fn default() -> Self {
-        Self::NULL
-    }
-}
-
-impl From<u32> for UserAddress32 {
-    fn from(value: u32) -> Self {
-        UserAddress32(value)
-    }
-}
-
-impl TryFrom<UserAddress> for UserAddress32 {
-    type Error = Errno;
-    fn try_from(value: UserAddress) -> Result<Self, Self::Error> {
-        match u32::try_from(value.0) {
-            Ok(address_value) => Ok(UserAddress32(address_value)),
-            Err(_) => error!(EFAULT),
-        }
-    }
-}
-
-impl From<UserAddress32> for UserAddress {
-    fn from(value: UserAddress32) -> Self {
-        UserAddress(value.0 as u64)
     }
 }
 
@@ -331,13 +268,6 @@ impl<T> fmt::Display for UserRef<T> {
 impl<T> fmt::Debug for UserRef<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "UserRef<{}>({:#x})", std::any::type_name::<T>(), self.addr().ptr())
-    }
-}
-
-pub trait ArchSpecific {
-    fn is_arch32(&self) -> bool;
-    fn is_arch64(&self) -> bool {
-        !self.is_arch32()
     }
 }
 

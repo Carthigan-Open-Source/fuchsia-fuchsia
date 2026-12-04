@@ -58,10 +58,6 @@ impl<T: RegisterStorage> RegisterState<T> {
         }
     }
 
-    pub fn to_user_regs_struct_arch32(&self) -> starnix_uapi::arch32::user_regs_struct {
-        unreachable!("arch32 not supported on x64")
-    }
-
     pub fn from_user_regs_struct(&mut self, regs: &user_regs_struct) {
         self.r15 = regs.r15;
         self.r14 = regs.r14;
@@ -84,10 +80,6 @@ impl<T: RegisterStorage> RegisterState<T> {
         self.rsp = regs.rsp;
         self.fs_base = regs.fs_base;
         self.gs_base = regs.gs_base;
-    }
-
-    pub fn from_user_regs_struct_arch32(&mut self, _regs: &starnix_uapi::arch32::user_regs_struct) {
-        unreachable!("arch32 not supported on x64")
     }
 
     /// Saves any register state required to restart the syscall.

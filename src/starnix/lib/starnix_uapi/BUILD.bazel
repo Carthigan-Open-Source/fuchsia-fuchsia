@@ -48,7 +48,6 @@ rustc_library(
             "src/x64.rs",
         ],
         "@platforms//cpu:arm64": [
-            "src/arm.rs",
             "src/arm64.rs",
         ],
         "@platforms//cpu:riscv64": [

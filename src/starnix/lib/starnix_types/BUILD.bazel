@@ -14,7 +14,6 @@ package(default_applicable_licenses = ["//:license"])
 rustc_library(
     name = "starnix_types",
     srcs = [
-        "src/arch.rs",
         "src/atomic.rs",
         "src/augmented.rs",
         "src/convert.rs",
@@ -48,7 +47,6 @@ rustc_library(
         "//src/starnix/lib/starnix_uapi",
         "//src/starnix/lib/syncio",
         "//third_party/rust_crates/vendor:bstr",
-        "//third_party/rust_crates/vendor:cfg-if",
         "//third_party/rust_crates/vendor:memoffset",
         "//third_party/rust_crates/vendor:smallvec",
         "//third_party/rust_crates/vendor:static_assertions",
