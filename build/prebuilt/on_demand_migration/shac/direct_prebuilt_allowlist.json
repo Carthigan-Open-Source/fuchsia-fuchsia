@@ -180,7 +180,6 @@
     "src/recovery/system/BUILD.gn": 1,
     "src/security/lib/tee/rust/bindgen.sh": 1,
     "src/starnix/containers/alpine/BUILD.gn": 2,
-    "src/starnix/containers/debian/BUILD.gn": 3,
     "src/starnix/kernel/starnix.gni": 3,
     "src/starnix/lib/magma/bindgen.sh": 2,
     "src/starnix/lib/virtgralloc/bindgen.sh": 2,

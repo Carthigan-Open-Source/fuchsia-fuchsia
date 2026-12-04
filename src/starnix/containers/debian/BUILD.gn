@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import("//build/bazel/bazel_fuchsia_package.gni")
+import("//build/prebuilt/cipd_prebuilt.gni")
 import("//src/storage/ext4/ext4_to_pkg.gni")
 
 # LINT.IfChange
@@ -16,11 +17,16 @@ group("container_resources") {
 
 ext4_to_pkg("system_image") {
   if (target_cpu == "x64") {
-    input = "//prebuilt/starnix/linux-amd64/amd64_system.img"
+    deps = [ "//build/prebuilt/starnix:linux_amd64" ]
+    input =
+        "${cipd_prebuilt_root}/prebuilt/starnix/linux-amd64/amd64_system.img"
   } else if (target_cpu == "arm64") {
-    input = "//prebuilt/starnix/linux-arm64/arm64_system.img"
+    deps = [ "//build/prebuilt/starnix:linux_arm64" ]
+    input =
+        "${cipd_prebuilt_root}/prebuilt/starnix/linux-arm64/arm64_system.img"
   } else if (target_cpu == "riscv64") {
-    input = "//prebuilt/starnix/linux-riscv64/riscv64_system.img"
+    deps = [ "//build/prebuilt/starnix:linux_riscv64" ]
+    input = "${cipd_prebuilt_root}/prebuilt/starnix/linux-riscv64/riscv64_system.img"
   } else {
     assert(false, "Unsupported CPU architecture.")
   }
