@@ -190,7 +190,6 @@
     "src/starnix/tests/syscalls/BUILD.gn": 2,
     "src/starnix/tests/syscalls/cpp/BUILD.gn": 2,
     "src/storage/lib/block_protocol/scripts/bindgen.sh": 1,
-    "src/storage/lib/sparse/rust/BUILD.gn": 2,
     "src/sys/fuzzing/libfuzzer/testing/BUILD.gn": 1,
     "src/sys/pkg/tests/system-tests/BUILD.gn": 2,
     "src/sys/pkg/tests/system-tests/bin/create-emu": 2,

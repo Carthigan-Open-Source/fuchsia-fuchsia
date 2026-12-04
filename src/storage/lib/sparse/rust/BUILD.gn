@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/prebuilt/cipd_prebuilt.gni")
 import("//build/testing/host_test_data.gni")
 
 group("tests") {
@@ -12,10 +13,10 @@ group("tests") {
 if (is_linux) {
   host_test_data("simg2img_sources") {
     sources = [
-      "//prebuilt/third_party/libsparse/bin/simg2img",
-      "//prebuilt/third_party/libsparse/lib64/libc++.so",
+      "${cipd_prebuilt_root}/prebuilt/third_party/libsparse/bin/simg2img",
+      "${cipd_prebuilt_root}/prebuilt/third_party/libsparse/lib64/libc++.so",
     ]
-    deps = []
+    deps = [ "//build/prebuilt/third_party/libsparse:simg2img" ]
     outputs =
         [ "${root_out_dir}/test_data/storage/sparse/{{source_file_part}}" ]
   }
