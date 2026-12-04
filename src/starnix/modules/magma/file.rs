@@ -131,16 +131,17 @@ use magma::{
     virtio_magma_semaphore_reset_resp_t, virtio_magma_semaphore_signal_ctrl_t,
     virtio_magma_semaphore_signal_resp_t, virtmagma_buffer_set_name_wrapper,
 };
-use starnix_core::fileops_impl_nonseekable;
 use starnix_core::fs::fuchsia::is_remote_file;
 use starnix_core::fs::fuchsia::sync_file::{SyncFence, SyncFile, SyncPoint, Timeline};
 use starnix_core::mm::memory::MemoryObject;
-use starnix_core::mm::{MemoryAccessorExt, ProtectionFlags};
+use starnix_core::mm::{MappingOptions, MemoryAccessorExt, ProtectionFlags};
 use starnix_core::task::CurrentTask;
 use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
 use starnix_core::vfs::{
-    FdFlags, FdNumber, FileObject, FileOps, FsNode, MemoryRegularFile, fileops_impl_noop_sync,
+    FdFlags, FdNumber, FileHandle, FileObject, FileOps, FsNode, MemoryRegularFile,
+    fileops_impl_noop_sync,
 };
+use starnix_core::{fileops_impl_nonseekable, security};
 use starnix_lifecycle::AtomicCounter;
 use starnix_logging::{impossible_error, log_error, log_warn, track_stub};
 use starnix_sync::{
@@ -342,8 +343,39 @@ impl MagmaFile {
                 buffer,
             ))
         } else {
-            error!(EINVAL)
+            // Any other file that hands out its backing memory, e.g. a dma-buf allocated from
+            // /dev/dma_heap/<name> (DMA_HEAP_IOCTL_ALLOC).
+            Self::get_mappable_memory(current_task, &file)
+                .map(|memory| (memory, BufferInfo::Default))
         }
+    }
+
+    /// Returns a duplicate of the memory behind `file` if the GPU may access it: the task must be
+    /// allowed to map `file` shared, for reading and writing, and the memory must be ordinary
+    /// anonymous memory with read, write, and duplicate rights.
+    fn get_mappable_memory(
+        current_task: &CurrentTask,
+        file: &FileHandle,
+    ) -> Result<MemoryObject, Errno> {
+        let prot = ProtectionFlags::READ | ProtectionFlags::WRITE;
+        // The GPU gets the access a shared read/write mmap of the file would give, so make the
+        // same LSM check mmap makes. FileObject::get_memory checks the open mode.
+        security::mmap_file(current_task, Some(file), prot, MappingOptions::SHARED)?;
+        let memory = file.get_memory(current_task, None, prot).map_err(|_| errno!(EINVAL))?;
+        // Reject physical (e.g. MMIO) memory, pager-backed file contents, whose dirty tracking
+        // device writes would bypass, memory that is not a plain VMO (ring buffers, clocks), and
+        // handles lacking the rights required to read/write or duplicate the VMO in `into_vmo`.
+        let vmo = memory.as_vmo().ok_or_else(|| errno!(EINVAL))?;
+        let info = vmo.info().map_err(|_| errno!(EINVAL))?;
+        if !info.flags.contains(zx::VmoInfoFlags::PAGED)
+            || info.flags.contains(zx::VmoInfoFlags::PAGER_BACKED)
+            || !info
+                .handle_rights
+                .contains(zx::Rights::READ | zx::Rights::WRITE | zx::Rights::DUPLICATE)
+        {
+            return error!(EINVAL);
+        }
+        memory.duplicate_handle(zx::Rights::SAME_RIGHTS).map_err(impossible_error)
     }
 
     /// Adds a `BufferInfo` for the given `magma_buffer_t`, associated with the specified
@@ -1445,5 +1477,145 @@ impl FileOps for MagmaFile {
     ) -> Result<usize, Errno> {
         debug_assert!(offset == 0);
         error!(EINVAL)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use starnix_core::testing::spawn_kernel_and_run;
+    use starnix_core::vfs::{Anon, new_memfd};
+    use starnix_core::{fileops_impl_dataless, fileops_impl_memory};
+    use starnix_uapi::seal_flags::SealFlags;
+
+    /// A file that hands out `memory`, like a dma-buf allocated from /dev/dma_heap/<name>.
+    struct TestDmaBufFile {
+        memory: Arc<MemoryObject>,
+    }
+
+    impl FileOps for TestDmaBufFile {
+        fileops_impl_memory!(self, &self.memory);
+        fileops_impl_noop_sync!();
+    }
+
+    /// A file without backing memory.
+    struct NoMemoryFile;
+
+    impl FileOps for NoMemoryFile {
+        fileops_impl_nonseekable!();
+        fileops_impl_dataless!();
+        fileops_impl_noop_sync!();
+    }
+
+    fn add_test_dma_buf(current_task: &CurrentTask, vmo: zx::Vmo, flags: OpenFlags) -> FdNumber {
+        let memory = Arc::new(MemoryObject::from(vmo));
+        let file = Anon::new_private_file(
+            current_task,
+            Box::new(TestDmaBufFile { memory }),
+            flags,
+            "[test:dma_heap]",
+        );
+        current_task.add_file(file, FdFlags::empty()).expect("add_file")
+    }
+
+    #[::fuchsia::test]
+    async fn import_accepts_memory_backed_file() {
+        spawn_kernel_and_run(async |current_task| {
+            let vmo = zx::Vmo::create(4096).expect("Vmo::create");
+            let koid = vmo.koid().expect("koid");
+            let fd = add_test_dma_buf(current_task, vmo, OpenFlags::RDWR);
+
+            let (memory, buffer) = MagmaFile::get_memory_and_magma_buffer(current_task, fd)
+                .expect("get_memory_and_magma_buffer");
+            assert!(matches!(buffer, BufferInfo::Default));
+            assert_eq!(memory.get_koid(), koid);
+            let owned_vmo = memory.into_vmo().expect("into_vmo");
+            assert_eq!(owned_vmo.koid().expect("koid"), koid);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn import_rejects_vmo_missing_required_rights() {
+        spawn_kernel_and_run(async |current_task| {
+            for missing_right in [zx::Rights::READ, zx::Rights::WRITE, zx::Rights::DUPLICATE] {
+                let vmo = zx::Vmo::create(4096)
+                    .expect("Vmo::create")
+                    .replace_handle(zx::Rights::VMO_DEFAULT - missing_right)
+                    .expect("replace_handle");
+                let fd = add_test_dma_buf(current_task, vmo, OpenFlags::RDWR);
+
+                assert_eq!(
+                    MagmaFile::get_memory_and_magma_buffer(current_task, fd).err(),
+                    Some(errno!(EINVAL)),
+                    "expected EINVAL when missing {missing_right:?}"
+                );
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn import_rejects_read_only_memory_backed_file() {
+        spawn_kernel_and_run(async |current_task| {
+            let vmo = zx::Vmo::create(4096).expect("Vmo::create");
+            let fd = add_test_dma_buf(current_task, vmo, OpenFlags::RDONLY);
+
+            assert_eq!(
+                MagmaFile::get_memory_and_magma_buffer(current_task, fd).err(),
+                Some(errno!(EINVAL))
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn import_rejects_pager_backed_memory() {
+        spawn_kernel_and_run(async |current_task| {
+            let pager = zx::Pager::create(zx::PagerOptions::empty()).expect("Pager::create");
+            let port = zx::Port::create();
+            let vmo =
+                pager.create_vmo(zx::VmoOptions::empty(), &port, 0, 4096).expect("create_vmo");
+            let fd = add_test_dma_buf(current_task, vmo, OpenFlags::RDWR);
+
+            assert_eq!(
+                MagmaFile::get_memory_and_magma_buffer(current_task, fd).err(),
+                Some(errno!(EINVAL))
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn import_rejects_file_without_memory() {
+        spawn_kernel_and_run(async |current_task| {
+            let file = Anon::new_private_file(
+                current_task,
+                Box::new(NoMemoryFile),
+                OpenFlags::RDWR,
+                "[test:no_memory]",
+            );
+            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file");
+
+            assert_eq!(
+                MagmaFile::get_memory_and_magma_buffer(current_task, fd).err(),
+                Some(errno!(EINVAL))
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn import_still_accepts_memfd() {
+        spawn_kernel_and_run(async |current_task| {
+            let file = new_memfd(current_task, "test".into(), SealFlags::empty(), OpenFlags::RDWR)
+                .expect("new_memfd");
+            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file");
+
+            let (_memory, buffer) = MagmaFile::get_memory_and_magma_buffer(current_task, fd)
+                .expect("get_memory_and_magma_buffer");
+            assert!(matches!(buffer, BufferInfo::Default));
+        })
+        .await;
     }
 }
