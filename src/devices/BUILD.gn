@@ -71,6 +71,7 @@ bazel_test_suite("bazel_tests") {
     # Dual-built bootfs_test() is run via //src/bringup/tests:bootfs-tests in
     # bringup; not yet packaged into bootfs from Bazel.
     "//src/devices/lib/iommu:iommu-bootfs-test",
+    "//src/devices/acpi/bin/acpidump:acpidump-test-bootfs-test",
 
     # Bringup-only BootFS test packaged via //src/bringup/tests:bootfs-tests;
     # not present in core/minimal BootFS.
