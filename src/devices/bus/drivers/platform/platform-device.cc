@@ -25,7 +25,6 @@
 
 #include "src/devices/bus/drivers/platform/node-util.h"
 #include "src/devices/bus/drivers/platform/platform-bus.h"
-#include "src/devices/bus/drivers/platform/platform-interrupt.h"
 
 namespace fdf {
 using namespace fuchsia_driver_framework;
@@ -196,7 +195,7 @@ void PlatformDevice::GetInterrupt(uint32_t index, uint32_t flags, GetInterruptCa
   const uint32_t drv_mode = flags & ZX_INTERRUPT_MODE_MASK;
 
   if (drv_mode == ZX_INTERRUPT_MODE_DEFAULT) {
-    fdf::info(
+    fdf::debug(
         "IRQ vector {} for platform device \"{}\" has default mode {:#08x}.  "
         "Using config mode {:08x} instead.",
         vector, name_, drv_mode, cfg_mode);
@@ -220,8 +219,8 @@ void PlatformDevice::GetInterrupt(uint32_t index, uint32_t flags, GetInterruptCa
   if (bus_->suspend_enabled() && irq.wake_vector().has_value() && irq.wake_vector().value()) {
     flags |= ZX_INTERRUPT_WAKE_VECTOR;
   }
-  fdf::info("Creating interrupt with vector {} (flags {:#08x}) for platform device \"{}\"", vector,
-            flags, name_);
+  fdf::debug("Creating interrupt with vector {} (flags {:#08x}) for platform device \"{}\"", vector,
+             flags, name_);
   zx::interrupt out_irq;
 
   zx_status_t status;
@@ -442,30 +441,26 @@ zx::result<> PlatformDevice::CreateNode() {
   return zx::ok();
 }
 
-zx::result<> PlatformDevice::Init() {
-  if (node_.irq().has_value()) {
-    for (uint32_t i = 0; i < node_.irq()->size(); i++) {
-      auto fragment = std::make_unique<PlatformInterruptFragment>(
-          this, i, fdf::Dispatcher::GetCurrent()->async_dispatcher());
-      auto name = std::format("{}-irq{:03}", name_, i);
-      zx::result result = fragment->Add(name.c_str(), this, node_.irq().value()[i]);
-      if (result.is_error()) {
-        fdf::warn("Failed to create interrupt fragment {}", i);
-        continue;
-      }
-
-      fragments_.push_back(std::move(fragment));
-    }
+zx::result<> PlatformDevice::EnsureCompatDeviceServer() {
+  if (device_server_) {
+    return zx::ok();
   }
+  auto server = std::make_unique<compat::DeviceServer>();
+  server->Initialize(name_);
+  zx_status_t status = server->Serve(bus()->dispatcher(), bus()->outgoing().get());
+  if (status != ZX_OK) {
+    fdf::error("Failed to serve compat device server for {}: {}", name_,
+               zx_status_get_string(status));
+    return zx::error(status);
+  }
+  device_server_ = std::move(server);
+  return zx::ok();
+}
 
+zx::result<> PlatformDevice::Init() {
   const size_t metadata_count = node_.metadata() == std::nullopt ? 0 : node_.metadata()->size();
   const size_t boot_metadata_count =
       node_.boot_metadata() == std::nullopt ? 0 : node_.boot_metadata()->size();
-  if (metadata_count > 0 || boot_metadata_count > 0) {
-    device_server_ = std::make_unique<compat::DeviceServer>();
-    device_server_->Initialize(name_);
-    device_server_->Serve(bus()->dispatcher(), bus()->outgoing().get());
-  }
 
   inspect_node_.RecordLazyValues("interrupt_vectors",
                                  fit::bind_member<&PlatformDevice::InspectNodeCallback>(this));
@@ -491,6 +486,9 @@ zx::result<> PlatformDevice::Init() {
     auto metadata_type =
         static_cast<uint32_t>(std::strtol(metadata_id_start, &metadata_id_end, 10));
     if (!metadata_id.value().empty() && errno == 0 && *metadata_id_end == '\0') {
+      if (zx::result result = EnsureCompatDeviceServer(); result.is_error()) {
+        return result.take_error();
+      }
       zx_status_t status =
           device_server_->AddMetadata(metadata_type, metadata_data->data(), metadata_data->size());
       if (status != ZX_OK) {
@@ -518,6 +516,9 @@ zx::result<> PlatformDevice::Init() {
     if (data.is_ok()) {
       // TODO(b/341981272): Remove `device_server_.AddMetadata()` once all drivers bound to
       // platform devices do not use `device_get_metadata()` to retrieve metadata.
+      if (zx::result result = EnsureCompatDeviceServer(); result.is_error()) {
+        return result.take_error();
+      }
       zx_status_t status =
           device_server_->AddMetadata(metadata_zbi_type.value(), data->data(), data->size());
       if (status != ZX_OK) {

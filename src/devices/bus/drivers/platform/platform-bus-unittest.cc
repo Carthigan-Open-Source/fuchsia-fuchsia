@@ -4,11 +4,13 @@
 #include "src/devices/bus/drivers/platform/platform-bus.h"
 
 #include <fidl/fuchsia.boot/cpp/wire.h>
+#include <fidl/fuchsia.driver.compat/cpp/wire.h>
 #include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.interrupt/cpp/fidl.h>
 #include <lib/ddk/metadata.h>
 #include <lib/ddk/platform-defs.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
+#include <lib/driver/component/cpp/node_offers.h>
 #include <lib/driver/component/cpp/node_properties.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/fake-bti/bti.h>
@@ -800,10 +802,9 @@ TEST_F(PlatformBusTest, BoardInfoRevision) {
 TEST_F(PlatformBusTest, AddCompositeNodeSpecForwardsProperties) {
   const fuchsia_hardware_platform_bus::Node kNode{{
       .name = "test-composite-pdev",
-      .properties =
-          std::vector<fuchsia_driver_framework::NodeProperty2>{
-              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "test,compat"),
-          },
+      .properties = std::vector<fuchsia_driver_framework::NodeProperty2>{
+          fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "test,compat"),
+      },
   }};
   const fuchsia_driver_framework::CompositeNodeSpec kSpec{{
       .name = "test-composite",
@@ -906,40 +907,6 @@ TEST_F(PlatformBusTest, AddCompositeNodeSpecSanitizesColonInName) {
   });
 }
 
-TEST_F(PlatformBusTest, InterruptFragmentDefaultProperties) {
-  constexpr std::string_view kDeviceName = "test-irq-device";
-  fuchsia_hardware_platform_bus::UserspaceIrq userspace_irq{{
-      .irq = 10,
-      .controller_id = 1,
-  }};
-  const fuchsia_hardware_platform_bus::Node kNode{{
-      .name{kDeviceName},
-      .irq = std::vector<fuchsia_hardware_platform_bus::Irq>{{
-          {
-              .irq = fuchsia_hardware_platform_bus::IrqSpec::WithUserspaceIrq(
-                  std::move(userspace_irq)),
-              .mode = fuchsia_hardware_platform_bus::ZirconInterruptMode::kEdgeHigh,
-          },
-      }},
-  }};
-
-  fdf::Arena arena{'PBUS'};
-  fdf::WireUnownedResult result = pbus().buffer(arena)->NodeAdd(fidl::ToWire(arena, kNode));
-  ASSERT_OK(result.status());
-  ASSERT_TRUE(result->is_ok());
-
-  driver_test().RunInNodeContext([](fdf_testing::TestNode& root) {
-    ASSERT_TRUE(root.children().contains("sys"));
-    auto& sys_node = root.children().at("sys");
-    ASSERT_TRUE(sys_node.children().contains("platform"));
-    auto& platform_node = sys_node.children().at("platform");
-    ASSERT_TRUE(platform_node.children().contains("test-irq-device-irq000"));
-    EXPECT_THAT(
-        platform_node.children().at("test-irq-device-irq000").GetProperties(),
-        ::testing::ElementsAre(fdf::MakeProperty2(bind_fuchsia::NAME, "test-irq-device-irq000")));
-  });
-}
-
 TEST_F(PlatformBusTest, RejectsEmptyOrMissingNodeName) {
   fdf::Arena arena{'PBUS'};
 
@@ -1007,6 +974,9 @@ class CapturingNode final : public fidl::Server<fuchsia_driver_framework::Node>,
     if (request.args().properties2().has_value()) {
       child.properties_ = *request.args().properties2();
     }
+    if (request.args().offers2().has_value()) {
+      child.offers_ = *request.args().offers2();
+    }
     child.BindController(std::move(request.controller()));
     if (request.node().is_valid()) {
       child.Bind(std::move(request.node()));
@@ -1044,12 +1014,14 @@ class CapturingNode final : public fidl::Server<fuchsia_driver_framework::Node>,
   const std::vector<fuchsia_driver_framework::NodeProperty2>& properties() const {
     return properties_;
   }
+  const std::vector<fuchsia_driver_framework::Offer>& offers() const { return offers_; }
 
  private:
   fidl::ServerBindingGroup<fuchsia_driver_framework::Node> node_bindings_;
   fidl::ServerBindingGroup<fuchsia_driver_framework::NodeController> controller_bindings_;
   std::optional<fuchsia_driver_framework::BusInfo> bus_info_;
   std::vector<fuchsia_driver_framework::NodeProperty2> properties_;
+  std::vector<fuchsia_driver_framework::Offer> offers_;
   std::unordered_map<std::string, std::unique_ptr<CapturingNode>> children_;
 };
 
@@ -1120,6 +1092,280 @@ TEST(PlatformBusBusTypeTest, BusTypeSelection) {
 
   ASSERT_OK(driver_test.StopDriver());
   driver_test.ShutdownAndDestroyDriver();
+}
+
+TEST_F(PlatformBusTest, IrqsDoNotCreateInterruptFragmentNodes) {
+  constexpr std::string_view kDeviceName = "test-irq-device";
+  const fuchsia_hardware_platform_bus::Node kDeviceNode{{
+      .name{kDeviceName},
+      .irq = std::vector<fuchsia_hardware_platform_bus::Irq>{
+          {{
+              .irq = fuchsia_hardware_platform_bus::IrqSpec::WithIrq(42),
+              .mode = fuchsia_hardware_platform_bus::ZirconInterruptMode::kEdgeHigh,
+          }},
+          {{
+              .irq = fuchsia_hardware_platform_bus::IrqSpec::WithIrq(43),
+              .mode = fuchsia_hardware_platform_bus::ZirconInterruptMode::kLevelHigh,
+          }},
+      },
+  }};
+
+  fdf::Arena arena{'PBUS'};
+  fdf::WireUnownedResult result = pbus().buffer(arena)->NodeAdd(fidl::ToWire(arena, kDeviceNode));
+  ASSERT_OK(result.status());
+  ASSERT_TRUE(result->is_ok());
+
+  driver_test().RunInNodeContext([&](fdf_testing::TestNode& root) {
+    ASSERT_TRUE(root.children().contains("sys"));
+    auto& sys_node = root.children().at("sys");
+    ASSERT_TRUE(sys_node.children().contains("platform"));
+    auto& platform_node = sys_node.children().at("platform");
+    EXPECT_THAT(platform_node.children(),
+                ::testing::UnorderedElementsAre(::testing::Key("pt"),
+                                                ::testing::Key(std::string(kDeviceName))));
+  });
+
+  zx::result device_client_end =
+      driver_test().Connect<fuchsia_hardware_platform_device::Service::Device>(kDeviceName);
+  ASSERT_OK(device_client_end);
+  fidl::WireSyncClient<fuchsia_hardware_platform_device::Device> device(
+      std::move(device_client_end.value()));
+
+  fidl::WireResult info_result = device->GetNodeDeviceInfo();
+  ASSERT_OK(info_result.status());
+  ASSERT_TRUE(info_result->is_ok());
+  ASSERT_TRUE(info_result->value()->has_irq_count());
+  EXPECT_EQ(info_result->value()->irq_count(), 2u);
+}
+
+class PlatformBusCompatOfferTest : public ::testing::Test {
+ public:
+  void SetUp() override {
+    fdf::UnownedSynchronizedDispatcher node_dispatcher =
+        driver_test_.runtime().StartBackgroundDispatcher();
+    root_node_.emplace(node_dispatcher->async_dispatcher(), std::in_place);
+
+    ASSERT_OK(driver_test_.StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& args) {
+      platform_bus_config::Config config;
+      args.config(config.ToVmo());
+
+      auto [client_end, server_end] = fidl::Endpoints<fuchsia_driver_framework::Node>::Create();
+      root_node_->SyncCall(&CapturingNode::Bind, std::move(server_end));
+      args.node(std::move(client_end));
+    }));
+
+    zx::result pbus_client =
+        driver_test_.Connect<fuchsia_hardware_platform_bus::Service::PlatformBus>("pt");
+    ASSERT_OK(pbus_client);
+    pbus_.Bind(std::move(pbus_client.value()));
+  }
+
+  void TearDown() override {
+    ASSERT_OK(driver_test_.StopDriver());
+    driver_test_.ShutdownAndDestroyDriver();
+    root_node_.reset();
+  }
+
+ protected:
+  fdf_testing::BackgroundDriverTest<TestConfig>& driver_test() { return driver_test_; }
+  fdf::WireSyncClient<fuchsia_hardware_platform_bus::PlatformBus>& pbus() { return pbus_; }
+  async_patterns::TestDispatcherBound<CapturingNode>& root_node() { return *root_node_; }
+
+ private:
+  fdf_testing::BackgroundDriverTest<TestConfig> driver_test_;
+  std::optional<async_patterns::TestDispatcherBound<CapturingNode>> root_node_;
+  fdf::WireSyncClient<fuchsia_hardware_platform_bus::PlatformBus> pbus_;
+};
+
+TEST_F(PlatformBusCompatOfferTest, StringMetadataOnlyDoesNotOfferCompatService) {
+  constexpr std::string_view kStringMetadataDevice = "string-metadata-device";
+  constexpr std::string_view kMetadataId = "fuchsia.test.FidlMetadata";
+  const std::vector<uint8_t> kMetadataData = {1, 2, 3, 4};
+
+  const fuchsia_hardware_platform_bus::Node kStringMetadataNode{{
+      .name{kStringMetadataDevice},
+      .metadata = std::vector<fuchsia_hardware_platform_bus::Metadata>{
+          {{
+              .id{kMetadataId},
+              .data = kMetadataData,
+          }},
+      },
+  }};
+
+  constexpr std::string_view kMissingBootMetadataDevice = "missing-boot-metadata-device";
+  const fuchsia_hardware_platform_bus::Node kMissingBootMetadataNode{{
+      .name{kMissingBootMetadataDevice},
+      .boot_metadata = std::vector<fuchsia_hardware_platform_bus::BootMetadata>{
+          {{
+              .zbi_type = ZBI_TYPE_SERIAL_NUMBER,
+              .zbi_extra = 0,
+          }},
+      },
+  }};
+
+  fdf::Arena arena{'PBUS'};
+  {
+    fdf::WireUnownedResult result =
+        pbus().buffer(arena)->NodeAdd(fidl::ToWire(arena, kStringMetadataNode));
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_ok());
+  }
+  {
+    fdf::WireUnownedResult result =
+        pbus().buffer(arena)->NodeAdd(fidl::ToWire(arena, kMissingBootMetadataNode));
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_ok());
+  }
+
+  root_node().SyncCall([&](CapturingNode* root) {
+    ASSERT_TRUE(root->children().contains("sys"));
+    const auto& sys = *root->children().at("sys");
+    ASSERT_TRUE(sys.children().contains("platform"));
+    const auto& platform = *sys.children().at("platform");
+
+    {
+      ASSERT_TRUE(platform.children().contains(std::string(kStringMetadataDevice)));
+      const auto& child = *platform.children().at(std::string(kStringMetadataDevice));
+      EXPECT_THAT(child.offers(),
+                  ::testing::Contains(fdf::MakeOffer2<fuchsia_hardware_platform_device::Service>(
+                      kStringMetadataDevice)));
+      EXPECT_THAT(child.offers(),
+                  ::testing::Not(::testing::Contains(
+                      fdf::MakeOffer2<fuchsia_driver_compat::Service>(kStringMetadataDevice))));
+    }
+    {
+      ASSERT_TRUE(platform.children().contains(std::string(kMissingBootMetadataDevice)));
+      const auto& child = *platform.children().at(std::string(kMissingBootMetadataDevice));
+      EXPECT_THAT(
+          child.offers(),
+          ::testing::Not(::testing::Contains(
+              fdf::MakeOffer2<fuchsia_driver_compat::Service>(kMissingBootMetadataDevice))));
+    }
+  });
+
+  // Verify the string-keyed metadata is still served over fuchsia.hardware.platform.device/Device.
+  zx::result device_client_end =
+      driver_test().Connect<fuchsia_hardware_platform_device::Service::Device>(
+          kStringMetadataDevice);
+  ASSERT_OK(device_client_end);
+  fidl::WireSyncClient<fuchsia_hardware_platform_device::Device> device(
+      std::move(device_client_end.value()));
+
+  fidl::WireResult metadata_result =
+      device->GetMetadata(fidl::StringView::FromExternal(kMetadataId));
+  ASSERT_OK(metadata_result.status());
+  ASSERT_TRUE(metadata_result->is_ok());
+  EXPECT_THAT(metadata_result->value()->metadata.get(), ::testing::ElementsAreArray(kMetadataData));
+}
+
+TEST_F(PlatformBusCompatOfferTest, NumericAndBootMetadataOfferCompatService) {
+  zbi_partition_map_t boot_item_partition_map{
+      .block_count = 0,
+      .block_size = 0,
+      .partition_count = 0,
+      .reserved = 0,
+  };
+  driver_test().RunInEnvironmentTypeContext(
+      [&](TestEnvironment& env) { env.boot_items().SetPartitionMap(boot_item_partition_map, {}); });
+
+  constexpr std::string_view kNumericMetadataDevice = "numeric-metadata-device";
+  constexpr uint32_t kNumericMetadataType = 1234;
+  const std::vector<uint8_t> kNumericData = {5, 6, 7};
+  const fuchsia_hardware_platform_bus::Node kNumericMetadataNode{{
+      .name{kNumericMetadataDevice},
+      .metadata = std::vector<fuchsia_hardware_platform_bus::Metadata>{
+          {{
+              .id = std::to_string(kNumericMetadataType),
+              .data = kNumericData,
+          }},
+      },
+  }};
+
+  constexpr std::string_view kBootMetadataDevice = "boot-metadata-device";
+  const fuchsia_hardware_platform_bus::Node kBootMetadataNode{{
+      .name{kBootMetadataDevice},
+      .boot_metadata = std::vector<fuchsia_hardware_platform_bus::BootMetadata>{
+          {{
+              .zbi_type = ZBI_TYPE_DRV_PARTITION_MAP,
+              .zbi_extra = 0,
+          }},
+      },
+  }};
+
+  fdf::Arena arena{'PBUS'};
+  {
+    fdf::WireUnownedResult result =
+        pbus().buffer(arena)->NodeAdd(fidl::ToWire(arena, kNumericMetadataNode));
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_ok());
+  }
+  {
+    fdf::WireUnownedResult result =
+        pbus().buffer(arena)->NodeAdd(fidl::ToWire(arena, kBootMetadataNode));
+    ASSERT_OK(result.status());
+    ASSERT_TRUE(result->is_ok());
+  }
+
+  root_node().SyncCall([&](CapturingNode* root) {
+    ASSERT_TRUE(root->children().contains("sys"));
+    const auto& sys = *root->children().at("sys");
+    ASSERT_TRUE(sys.children().contains("platform"));
+    const auto& platform = *sys.children().at("platform");
+
+    {
+      ASSERT_TRUE(platform.children().contains(std::string(kNumericMetadataDevice)));
+      const auto& child = *platform.children().at(std::string(kNumericMetadataDevice));
+      EXPECT_THAT(child.offers(),
+                  ::testing::Contains(
+                      fdf::MakeOffer2<fuchsia_driver_compat::Service>(kNumericMetadataDevice)));
+    }
+    {
+      ASSERT_TRUE(platform.children().contains(std::string(kBootMetadataDevice)));
+      const auto& child = *platform.children().at(std::string(kBootMetadataDevice));
+      EXPECT_THAT(child.offers(),
+                  ::testing::Contains(
+                      fdf::MakeOffer2<fuchsia_driver_compat::Service>(kBootMetadataDevice)));
+    }
+  });
+
+  // Verify numeric metadata is served via fuchsia.driver.compat/Device.
+  {
+    zx::result compat_client_end =
+        driver_test().Connect<fuchsia_driver_compat::Service::Device>(kNumericMetadataDevice);
+    ASSERT_OK(compat_client_end);
+    fidl::WireSyncClient<fuchsia_driver_compat::Device> compat(
+        std::move(compat_client_end.value()));
+
+    fidl::WireResult metadata_result = compat->GetMetadata();
+    ASSERT_OK(metadata_result.status());
+    ASSERT_TRUE(metadata_result->is_ok());
+    const auto& items = metadata_result->value()->metadata;
+    ASSERT_EQ(items.size(), 1u);
+    EXPECT_EQ(items[0].type, kNumericMetadataType);
+
+    size_t size = 0;
+    ASSERT_OK(items[0].data.get_property(ZX_PROP_VMO_CONTENT_SIZE, &size, sizeof(size)));
+    ASSERT_EQ(size, kNumericData.size());
+    std::vector<uint8_t> actual(size);
+    ASSERT_OK(items[0].data.read(actual.data(), 0, actual.size()));
+    EXPECT_THAT(actual, ::testing::ElementsAreArray(kNumericData));
+  }
+
+  // Verify found boot metadata is served via fuchsia.driver.compat/Device.
+  {
+    zx::result compat_client_end =
+        driver_test().Connect<fuchsia_driver_compat::Service::Device>(kBootMetadataDevice);
+    ASSERT_OK(compat_client_end);
+    fidl::WireSyncClient<fuchsia_driver_compat::Device> compat(
+        std::move(compat_client_end.value()));
+
+    fidl::WireResult metadata_result = compat->GetMetadata();
+    ASSERT_OK(metadata_result.status());
+    ASSERT_TRUE(metadata_result->is_ok());
+    const auto& items = metadata_result->value()->metadata;
+    ASSERT_EQ(items.size(), 1u);
+    EXPECT_EQ(items[0].type, static_cast<uint32_t>(ZBI_TYPE_DRV_PARTITION_MAP));
+  }
 }
 
 TEST(PlatformBusSoftwareDevicesTest, SoftwareDeviceNamesEmitCompatible) {

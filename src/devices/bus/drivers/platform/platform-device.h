@@ -17,8 +17,6 @@
 #include <lib/inspect/component/cpp/component.h>
 #include <lib/zx/bti.h>
 
-#include "src/devices/bus/drivers/platform/platform-interrupt.h"
-
 namespace platform_bus {
 
 class PlatformBus;
@@ -31,17 +29,6 @@ class PlatformDevice : public fidl::WireServer<fuchsia_hardware_platform_device:
                        public fidl::WireServer<fuchsia_hardware_interrupt::ControllerRegistry> {
  public:
   using GetInterruptCallback = fit::callback<void(zx::result<zx::interrupt>)>;
-
-  template <typename T>
-  static GetInterruptCallback MakeGetInterruptCallback(T& completer) {
-    return [completer = completer.ToAsync()](zx::result<zx::interrupt> irq) mutable {
-      if (irq.is_error()) {
-        completer.ReplyError(irq.status_value());
-      } else {
-        completer.ReplySuccess(std::move(irq.value()));
-      }
-    };
-  }
 
   // Creates a new PlatformDevice instance.
   // *flags* contains zero or more PDEV_ADD_* flags from the platform bus protocol.
@@ -142,7 +129,19 @@ class PlatformDevice : public fidl::WireServer<fuchsia_hardware_platform_device:
     std::size_t operator()(std::string const& str) const { return hash_type{}(str); }
   };
 
+  template <typename T>
+  static GetInterruptCallback MakeGetInterruptCallback(T& completer) {
+    return [completer = completer.ToAsync()](zx::result<zx::interrupt> irq) mutable {
+      if (irq.is_error()) {
+        completer.ReplyError(irq.status_value());
+      } else {
+        completer.ReplySuccess(std::move(irq.value()));
+      }
+    };
+  }
+
   fpromise::promise<inspect::Inspector> InspectNodeCallback() const;
+  zx::result<> EnsureCompatDeviceServer();
 
   PlatformBus* bus_;
   std::string name_;
@@ -154,7 +153,6 @@ class PlatformDevice : public fidl::WireServer<fuchsia_hardware_platform_device:
   fidl::ServerBindingGroup<fuchsia_hardware_platform_device::Device> device_bindings_;
   fidl::ServerBindingGroup<fuchsia_hardware_interrupt::ControllerRegistry> controller_bindings_;
   std::unordered_map<std::string, std::vector<uint8_t>, MetadataIdHash, std::equal_to<>> metadata_;
-  std::vector<std::unique_ptr<PlatformInterruptFragment>> fragments_;
 
   // Contains the vectors used when creating interrupts. `interrupt_vectors_`
   // must be above `inspector_`. This is to ensure that `interrupt_vectors_` is

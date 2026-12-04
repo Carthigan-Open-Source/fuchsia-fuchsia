@@ -135,13 +135,11 @@ source_set("common") {
     "node-util.cc",
     "platform-bus.cc",
     "platform-device.cc",
-    "platform-interrupt.cc",
   ]
   public = [
     "node-util.h",
     "platform-bus.h",
     "platform-device.h",
-    "platform-interrupt.h",
   ]
   public_deps = [
     ":platform-bus-config",
@@ -153,7 +151,6 @@ source_set("common") {
     "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
     "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_cpp",
     "//sdk/fidl/fuchsia.system.state:fuchsia.system.state_cpp",
-    "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/logging/cpp",
