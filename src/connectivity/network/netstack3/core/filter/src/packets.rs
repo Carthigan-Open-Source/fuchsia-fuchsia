@@ -471,7 +471,7 @@ impl<'a, I: FilterIpExt> PartialSerializer<NetworkSerializationContext>
         context: &mut NetworkSerializationContext,
         constraints: PacketConstraints,
         alloc: A,
-    ) -> Result<(B, usize), SerializeError<A::Error>> {
+    ) -> Result<(B, usize), A::Error> {
         DynPartialSerializer::new_dyn(self.0).partial_serialize_new_buf(context, constraints, alloc)
     }
 }
@@ -1236,7 +1236,7 @@ where
         &self,
         context: &mut C,
         alloc: A,
-    ) -> Result<PartialSerializeResult<'_, B>, SerializeError<A::Error>> {
+    ) -> Result<PartialSerializeResult<'_, B>, A::Error> {
         self.reference.partial_serialize(context, alloc)
     }
 
@@ -1245,7 +1245,7 @@ where
         context: &mut C,
         constraints: PacketConstraints,
         alloc: A,
-    ) -> Result<(B, usize), SerializeError<A::Error>> {
+    ) -> Result<(B, usize), A::Error> {
         self.reference.partial_serialize_new_buf(context, constraints, alloc)
     }
 }
@@ -1266,7 +1266,7 @@ impl<I: FilterIpExt, S: TransportPacketSerializer<I> + NetworkPartialSerializer>
         context: &mut NetworkSerializationContext,
         constraints: PacketConstraints,
         alloc: A,
-    ) -> Result<(B, usize), SerializeError<A::Error>> {
+    ) -> Result<(B, usize), A::Error> {
         let packet_builder =
             I::PacketBuilder::new(self.src_addr, self.dst_addr, TX_PACKET_NO_TTL, self.protocol);
         packet_builder
@@ -1368,7 +1368,7 @@ impl<C: SerializationContext, I: IpExt, B: BufferMut> PartialSerializer<C>
         &self,
         _context: &mut C,
         _alloc: A,
-    ) -> Result<PartialSerializeResult<'_, BB>, SerializeError<A::Error>> {
+    ) -> Result<PartialSerializeResult<'_, BB>, A::Error> {
         Ok(PartialSerializeResult::Slice(self.buffer.as_ref()))
     }
 
@@ -1377,7 +1377,7 @@ impl<C: SerializationContext, I: IpExt, B: BufferMut> PartialSerializer<C>
         _context: &mut C,
         constraints: PacketConstraints,
         alloc: A,
-    ) -> Result<(BB, usize), SerializeError<A::Error>> {
+    ) -> Result<(BB, usize), A::Error> {
         let total_size = cmp::min(self.buffer.as_ref().len(), constraints.max_body_len());
         let bytes_to_copy =
             cmp::min(total_size, self.transport_header_offset + TRANSPORT_HEADER_MAX_SIZE);
@@ -2645,7 +2645,7 @@ impl<I: IpExt, B: BufferMut> PartialSerializer<NetworkSerializationContext> for 
         &self,
         _context: &mut NetworkSerializationContext,
         _alloc: A,
-    ) -> Result<PartialSerializeResult<'_, BB>, SerializeError<A::Error>> {
+    ) -> Result<PartialSerializeResult<'_, BB>, A::Error> {
         Ok(PartialSerializeResult::Slice(self.body.as_ref()))
     }
 
@@ -2654,7 +2654,7 @@ impl<I: IpExt, B: BufferMut> PartialSerializer<NetworkSerializationContext> for 
         _context: &mut NetworkSerializationContext,
         constraints: PacketConstraints,
         alloc: A,
-    ) -> Result<(BB, usize), SerializeError<A::Error>> {
+    ) -> Result<(BB, usize), A::Error> {
         let total_size = cmp::min(self.body.len(), constraints.max_body_len());
         let bytes_to_copy = cmp::min(total_size, TRANSPORT_HEADER_MAX_SIZE);
         let header_len = constraints.header_len();
@@ -3447,7 +3447,7 @@ pub mod testutil {
                 context: &mut NetworkSerializationContext,
                 constraints: PacketConstraints,
                 alloc: A,
-            ) -> Result<(B, usize), SerializeError<A::Error>> {
+            ) -> Result<(B, usize), A::Error> {
                 assert!(constraints == PacketConstraints::UNCONSTRAINED);
 
                 let Some(proto) = <&T>::proto() else {

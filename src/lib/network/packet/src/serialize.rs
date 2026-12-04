@@ -2208,7 +2208,7 @@ pub trait PartialSerializer<C: SerializationContext> {
         &self,
         context: &mut C,
         alloc: A,
-    ) -> Result<PartialSerializeResult<'_, B>, SerializeError<A::Error>> {
+    ) -> Result<PartialSerializeResult<'_, B>, A::Error> {
         let (buffer, total_size) =
             self.partial_serialize_new_buf(context, PacketConstraints::UNCONSTRAINED, alloc)?;
         Ok(PartialSerializeResult::NewBuffer { buffer, total_size })
@@ -2231,18 +2231,18 @@ pub trait PartialSerializer<C: SerializationContext> {
     /// intermediate layers to observe a longer body than they would during
     /// full serialization.
     ///
-    /// Unlike full serialization, implementations do not fail with
-    /// [`SerializeError::SizeLimitExceeded`] if the body exceeds
-    /// `constraints.max_body_len()`. Instead, the returned total size is
-    /// cropped to satisfy `constraints.max_body_len()` so encapsulating layers
-    /// see a body length within their constraints and the final `total_size`
-    /// matches the cropped packet size.
+    /// Unlike full serialization, partial serialization cannot fail due to
+    /// size limits (only buffer allocation errors `A::Error` are returned). If
+    /// the packet exceeds `constraints.max_body_len()`, the returned total size
+    /// is cropped to satisfy `constraints.max_body_len()` so encapsulating
+    /// layers see a body length within their constraints and the final
+    /// `total_size` matches the cropped packet size.
     fn partial_serialize_new_buf<B: GrowBufferMut, A: LayoutBufferAlloc<B>>(
         &self,
         context: &mut C,
         constraints: PacketConstraints,
         alloc: A,
-    ) -> Result<(B, usize), SerializeError<A::Error>>;
+    ) -> Result<(B, usize), A::Error>;
 }
 
 impl<C, B> PartialSerializer<C> for B
@@ -2255,7 +2255,7 @@ where
         _context: &mut C,
         constraints: PacketConstraints,
         alloc: A,
-    ) -> Result<(BB, usize), SerializeError<A::Error>> {
+    ) -> Result<(BB, usize), A::Error> {
         let total_size = cmp::min(self.len(), constraints.max_body_len());
         let buffer = alloc.layout_alloc(constraints.header_len(), 0, 0)?;
         Ok((buffer, total_size))
@@ -2272,7 +2272,7 @@ where
         _context: &mut C,
         constraints: PacketConstraints,
         alloc: A,
-    ) -> Result<(BB, usize), SerializeError<A::Error>> {
+    ) -> Result<(BB, usize), A::Error> {
         let total_size = cmp::min(self.buffer().len(), constraints.max_body_len());
         let buffer = alloc.layout_alloc(constraints.header_len(), 0, 0)?;
         Ok((buffer, total_size))
@@ -2290,7 +2290,7 @@ where
         _context: &mut C,
         constraints: PacketConstraints,
         alloc: A,
-    ) -> Result<(BB, usize), SerializeError<A::Error>> {
+    ) -> Result<(BB, usize), A::Error> {
         let total_size = cmp::min(self.inner().bytes_len(), constraints.max_body_len());
         let buffer = alloc.layout_alloc(constraints.header_len(), 0, 0)?;
         Ok((buffer, total_size))
@@ -2308,7 +2308,7 @@ where
         context: &mut C,
         constraints: PacketConstraints,
         alloc: AA,
-    ) -> Result<(BB, usize), SerializeError<AA::Error>> {
+    ) -> Result<(BB, usize), AA::Error> {
         match self {
             EitherSerializer::A(s) => s.partial_serialize_new_buf(context, constraints, alloc),
             EitherSerializer::B(s) => s.partial_serialize_new_buf(context, constraints, alloc),
@@ -2327,11 +2327,31 @@ where
         context: &mut C,
         constraints: PacketConstraints,
         alloc: A,
-    ) -> Result<(B, usize), SerializeError<A::Error>> {
+    ) -> Result<(B, usize), A::Error> {
         context.serialize_nested(&self.outer, constraints, |context, constraints| {
             let header_constraints = self.outer.constraints();
             let Some(constraints) = header_constraints.try_encapsulate(&constraints) else {
-                return Err(SerializeError::SizeLimitExceeded);
+                // If this layer's constraints cannot be encapsulated in the
+                // outer constraints, skip serializing this header and return an
+                // empty buffer with room for outer headers.
+                //
+                // `try_encapsulate` fails when this layer's minimum size
+                // exceeds `constraints.max_body_len()`, when its maximum size
+                // is below `constraints.min_body_len()`, or on `usize`
+                // overflow. In all cases full serialization would fail with
+                // `SizeLimitExceeded`, and we cannot recurse into `self.inner`
+                // without valid encapsulated constraints. Returning
+                // `min(max_len, constraints.max_body_len())` yields the exact
+                // cropped outer maximum when this layer's minimum exceeds
+                // `constraints.max_body_len()`, and otherwise stays below
+                // `constraints.min_body_len()` so an outer layer requiring
+                // padding still pads up to its minimum body length.
+                let buffer = alloc.layout_alloc(constraints.header_len(), 0, 0)?;
+                let max_len = header_constraints
+                    .header_len()
+                    .saturating_add(header_constraints.max_body_len())
+                    .saturating_add(header_constraints.footer_len());
+                return Ok((buffer, cmp::min(max_len, constraints.max_body_len())));
             };
             let header_len = header_constraints.header_len();
             let (mut buffer, inner_len) =
@@ -2387,7 +2407,7 @@ mod sealed {
             context: &mut C,
             constraints: PacketConstraints,
             alloc: &mut dyn DynamicBufferAlloc,
-        ) -> Result<usize, SerializeError<DynAllocError>>;
+        ) -> Result<usize, DynAllocError>;
     }
 
     /// Type-erased allocator allowing dynamic serializers through
@@ -2648,17 +2668,12 @@ impl<'a, C: SerializationContext> PartialSerializer<C> for DynPartialSerializer<
         context: &mut C,
         constraints: PacketConstraints,
         alloc: A,
-    ) -> Result<(B, usize), SerializeError<A::Error>> {
+    ) -> Result<(B, usize), A::Error> {
         let Self(inner) = self;
         let mut alloc = DynBufferAlloc::Alloc(alloc);
         let total_size = match inner.partial_serialize_dyn_alloc(context, constraints, &mut alloc) {
             Ok(result) => result,
-            Err(SerializeError::SizeLimitExceeded) => {
-                return Err(SerializeError::SizeLimitExceeded);
-            }
-            Err(SerializeError::Alloc(DynAllocError)) => {
-                return Err(SerializeError::Alloc(alloc.take_error()));
-            }
+            Err(DynAllocError) => return Err(alloc.take_error()),
         };
 
         let mut buffer = alloc.take_buffer();
@@ -2681,7 +2696,7 @@ impl<C: SerializationContext, O: PartialSerializer<C>> DynamicPartialSerializerI
         context: &mut C,
         constraints: PacketConstraints,
         alloc: &mut dyn DynamicBufferAlloc,
-    ) -> Result<usize, SerializeError<DynAllocError>> {
+    ) -> Result<usize, DynAllocError> {
         self.partial_serialize_new_buf(context, constraints, DynamicBufferAllocAdapter(alloc))
             .map(|(_buf, total_size)| total_size)
     }
@@ -4230,5 +4245,61 @@ mod tests {
             assert_eq!(buffer.as_ref(), &[expected_outer_header, expected_inner_header]);
             assert_eq!(total_size, expected_total_size);
         }
+    }
+
+    #[test_case(
+        PacketConstraints::new(4, 0, 0, 5),
+        DummyPacketBuilder::new(10, 0, 0, 100),
+        5;
+        "inner_header_exceeds_outer_max_body_len"
+    )]
+    #[test_case(
+        PacketConstraints::new(4, 0, 0, 15),
+        DummyPacketBuilder::new(10, 0, 10, 100),
+        15;
+        "inner_min_packet_exceeds_outer_max_body_len"
+    )]
+    #[test_case(
+        PacketConstraints::new(4, 0, 50, 100),
+        DummyPacketBuilder::new(5, 2, 0, 10),
+        17;
+        "inner_max_packet_below_outer_min_body_len"
+    )]
+    fn nested_partial_serialize_incompatible_constraints(
+        outer_constraints: PacketConstraints,
+        inner_builder: DummyPacketBuilder,
+        expected_total_size: usize,
+    ) {
+        let serializer = Buf::new(vec![0u8; 32], ..).wrap_in(inner_builder);
+        let (buffer, total_size) = serializer
+            .partial_serialize_new_buf(
+                &mut NoOpSerializationContext,
+                outer_constraints,
+                new_buf_vec,
+            )
+            .unwrap();
+        assert_eq!(buffer.prefix_len(), outer_constraints.header_len());
+        assert_eq!(buffer.as_ref(), &[]);
+        assert_eq!(total_size, expected_total_size);
+    }
+
+    #[test]
+    fn partial_serialize_alloc_error() {
+        #[derive(Debug, Eq, PartialEq)]
+        struct TestAllocError;
+
+        let failing_alloc =
+            |_len: usize| -> Result<Buf<Vec<u8>>, TestAllocError> { Err(TestAllocError) };
+
+        let serializer = Buf::new(vec![0u8; 16], ..).wrap_in(DummyPacketBuilder::new(4, 0, 0, 100));
+        assert_eq!(
+            serializer.partial_serialize(&mut NoOpSerializationContext, failing_alloc),
+            Err(TestAllocError)
+        );
+        assert_eq!(
+            DynPartialSerializer::new_dyn(&serializer)
+                .partial_serialize(&mut NoOpSerializationContext, failing_alloc),
+            Err(TestAllocError)
+        );
     }
 }

@@ -244,9 +244,8 @@ impl<'a, C> SkBuff<'a, C> {
     ) -> Self {
         // TODO(https://fxbug.dev/424212358): Implement lazy packet serialization.
         let alloc = SmallVecAlloc { buf: data_buffer };
-        let serialize_result = packet
-            .partial_serialize(&mut NetworkSerializationContext::default(), alloc)
-            .expect("Packet serialization failed");
+        let Ok(serialize_result) =
+            packet.partial_serialize(&mut NetworkSerializationContext::default(), alloc);
         let (packet_data, packet_len) = match serialize_result {
             PartialSerializeResult::Slice(slice) => (slice, slice.len()),
             PartialSerializeResult::NewBuffer { buffer: _, total_size } => {

@@ -273,7 +273,7 @@ impl<B: SplitByteSlice, C: IpSerializationContext<Ipv4>> PartialSerializer<C> fo
         _context: &mut C,
         constraints: PacketConstraints,
         alloc: A,
-    ) -> Result<(BB, usize), SerializeError<A::Error>> {
+    ) -> Result<(BB, usize), A::Error> {
         // Copy IP header, options and up to 64 bytes of the body, which
         // includes the transport headers, capped to the clamped total size.
         let hdr_prefix = Ref::bytes(&self.hdr_prefix);
