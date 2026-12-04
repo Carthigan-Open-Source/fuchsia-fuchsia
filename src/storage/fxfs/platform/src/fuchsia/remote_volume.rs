@@ -56,7 +56,7 @@ use std::task::{Poll, Waker};
 use storage_device::buffer;
 use vfs::directory::entry::{EntryInfo, GetEntryInfo};
 use vfs::execution_scope::{ActiveGuard, ExecutionScope};
-use vfs::file::{File, FileOptions, GetVmo, StreamIoConnection, SyncMode};
+use vfs::file::{File, FileOptions, GetVmo, ReplacementConnection, StreamIoConnection, SyncMode};
 use vfs::{ObjectRequest, attributes};
 
 pub type UnmountFn = Box<dyn FnOnce() -> BoxFuture<'static, Result<(), Error>> + Send>;
@@ -417,11 +417,15 @@ impl File for RemoteVmo {
         Ok(())
     }
 
-    async fn enable_verity(&self, options: fio::VerificationOptions) -> Result<(), zx::Status> {
+    async fn enable_verity(
+        &self,
+        options: fio::VerificationOptions,
+    ) -> Result<Option<ReplacementConnection>, zx::Status> {
         if self.handle.store().filesystem().options().read_only {
             return Err(zx::Status::ACCESS_DENIED);
         }
-        self.handle.enable_verity(options).await.map_err(map_to_status)
+        self.handle.enable_verity(options).await.map_err(map_to_status)?;
+        Ok(None)
     }
 
     async fn get_backing_memory(&self, flags: fio::VmoFlags) -> Result<zx::Vmo, zx::Status> {

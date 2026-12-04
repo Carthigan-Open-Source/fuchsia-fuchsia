@@ -79,7 +79,7 @@ impl<DirectoryType: Directory> ImmutableConnection<DirectoryType> {
     }
 }
 
-impl<DirectoryType: Directory> RequestHandler for ImmutableConnection<DirectoryType> {
+impl<DirectoryType: Directory, RS> RequestHandler<RS> for ImmutableConnection<DirectoryType> {
     type Request = Result<DirectoryRequest, fidl::Error>;
 
     async fn handle_request(self: Pin<&mut Self>, request: Self::Request) -> ControlFlow<()> {

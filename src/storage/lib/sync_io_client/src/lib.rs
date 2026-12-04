@@ -8,7 +8,7 @@
 
 use fidl::endpoints::SynchronousProxy;
 use fidl_fuchsia_io as fio;
-use fuchsia_sync::Mutex;
+use fuchsia_sync::{Mutex, RwLock};
 use smallvec::SmallVec;
 use std::ops::{ControlFlow, Range};
 use zerocopy::FromBytes;
@@ -73,11 +73,12 @@ pub fn create_with_on_representation<F: Factory<RemoteIo>>(
             fio::Representation::File(mut info) => {
                 let io = RemoteIo {
                     proxy,
-                    stream: info
-                        .stream
-                        .take()
-                        .map(zx::Stream::from)
-                        .unwrap_or_else(|| zx::NullableHandle::invalid().into()),
+                    stream: RwLock::new(
+                        info.stream
+                            .take()
+                            .map(zx::Stream::from)
+                            .unwrap_or_else(|| zx::NullableHandle::invalid().into()),
+                    ),
                 };
                 Ok(factory.create_file(io, info))
             }
@@ -262,16 +263,16 @@ pub struct RemoteIo {
     proxy: fio::NodeSynchronousProxy,
     // NOTE: This can be invalid if the remote end did not return a stream in which case
     // file I/O will use FIDL (slow).
-    stream: zx::Stream,
+    stream: RwLock<zx::Stream>,
 }
 
 impl RemoteIo {
     pub fn new(proxy: fio::NodeSynchronousProxy) -> Self {
-        Self { proxy, stream: zx::NullableHandle::invalid().into() }
+        Self { proxy, stream: RwLock::new(zx::NullableHandle::invalid().into()) }
     }
 
     pub fn with_stream(proxy: fio::NodeSynchronousProxy, stream: zx::Stream) -> Self {
-        Self { proxy, stream }
+        Self { proxy, stream: RwLock::new(stream) }
     }
 
     pub fn into_proxy(self) -> fio::NodeSynchronousProxy {
@@ -419,7 +420,8 @@ impl SyncIo for RemoteIo {
     /// is false, then it is still possible that a subsequent read would read no more i.e. the end
     /// of the file _might_ have been reached.  This might return fewer bytes than `max`.
     fn read_partial(&self, offset: u64, max: usize) -> Result<(Vec<u8>, bool), zx::Status> {
-        if self.stream.is_invalid() {
+        let stream = self.stream.read();
+        if stream.is_invalid() {
             let file_proxy = self.cast_proxy::<fio::FileSynchronousProxy>();
             let max = std::cmp::min(max as u64, fio::MAX_TRANSFER_SIZE);
             let data = file_proxy
@@ -431,7 +433,7 @@ impl SyncIo for RemoteIo {
         } else {
             // Use an intermediate buffer.
             let bytes =
-                self.stream.read_at_to_vec(zx::StreamReadOptions::empty(), offset as u64, max)?;
+                stream.read_at_to_vec(zx::StreamReadOptions::empty(), offset as u64, max)?;
             let eof = bytes.len() < max;
             Ok((bytes, eof))
         }
@@ -442,8 +444,9 @@ impl SyncIo for RemoteIo {
         if data.is_empty() {
             return Ok(0);
         }
-        if !self.stream.is_invalid() {
-            return self.stream.write_at(zx::StreamWriteOptions::empty(), offset, data).map_err(
+        let stream = self.stream.read();
+        if !stream.is_invalid() {
+            return stream.write_at(zx::StreamWriteOptions::empty(), offset, data).map_err(
                 |status| match status {
                     zx::Status::ACCESS_DENIED => zx::Status::BAD_HANDLE,
                     status => status,
@@ -479,11 +482,11 @@ impl SyncIo for RemoteIo {
     /// Returns true if vectored operations are supported.
     fn supports_vectored(&self) -> bool {
         // We only support readv and writev if we have a stream.
-        !self.stream.is_invalid()
+        !self.stream.read().is_invalid()
     }
 
     fn discard_stream(&mut self) {
-        self.stream = zx::NullableHandle::invalid().into();
+        *self.stream.get_mut() = zx::NullableHandle::invalid().into();
     }
 
     /// Reads into `iovecs` using a vectored read.  This is only supported with a valid stream.  See
@@ -497,20 +500,22 @@ impl SyncIo for RemoteIo {
         offset: u64,
         iovecs: &mut [zx::sys::zx_iovec_t],
     ) -> Result<usize, zx::Status> {
-        if self.stream.is_invalid() {
+        let stream = self.stream.read();
+        if stream.is_invalid() {
             return Err(zx::Status::NOT_SUPPORTED);
         }
         // SAFETY: See `zx::Stream::readv`.
-        unsafe { self.stream.readv_at(zx::StreamReadOptions::empty(), offset as u64, iovecs) }
+        unsafe { stream.readv_at(zx::StreamReadOptions::empty(), offset as u64, iovecs) }
     }
 
     /// Writes from `iovecs` using vectored write.  This is only supported with a valid stream.  See
     /// `supports_vectored` above.
     fn writev(&self, offset: u64, iovecs: &[zx::sys::zx_iovec_t]) -> Result<usize, zx::Status> {
-        if self.stream.is_invalid() {
+        let stream = self.stream.read();
+        if stream.is_invalid() {
             return Err(zx::Status::NOT_SUPPORTED);
         }
-        self.stream.writev_at(zx::StreamWriteOptions::empty(), offset, &iovecs)
+        stream.writev_at(zx::StreamWriteOptions::empty(), offset, &iovecs)
     }
 
     /// Wraps fuchsia.io/File's Truncate.
@@ -625,10 +630,25 @@ impl SyncIo for RemoteIo {
             salt: Some(descriptor.salt[..descriptor.salt_size as usize].to_vec()),
             ..Default::default()
         };
+        // Hold the write lock across `enable_verity` and `describe` so concurrent readers cannot
+        // observe the old stream after the server detaches its VMO and before the refreshed stream
+        // is installed.
+        let mut stream = self.stream.write();
         file_proxy
             .enable_verity(&options, zx::MonotonicInstant::INFINITE)
             .map_err(|_| zx::Status::IO)?
-            .map_err(zx::Status::err_from_raw)
+            .map_err(zx::Status::err_from_raw)?;
+        if !stream.is_invalid() {
+            // `enable_verity` already succeeded on the server, so if `describe` fails or omits a
+            // stream we drop the old stream to fall back to FIDL I/O rather than leaving a stale
+            // handle or failing `enable_verity`.
+            *stream = file_proxy
+                .describe(zx::MonotonicInstant::INFINITE)
+                .ok()
+                .and_then(|info| info.stream)
+                .unwrap_or_else(|| zx::NullableHandle::invalid().into());
+        }
+        Ok(())
     }
 
     /// Wraps fuchsia.io/File's Allocate.
@@ -1553,5 +1573,111 @@ mod tests {
         })
         .await;
         server_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_enable_verity_refreshes_stream() {
+        let old_vmo = zx::Vmo::create(4096).unwrap();
+        old_vmo.write(b"old", 0).unwrap();
+        old_vmo.set_stream_size(3).unwrap();
+        let old_stream = zx::Stream::create(zx::StreamOptions::MODE_READ, &old_vmo, 0).unwrap();
+
+        let new_vmo = zx::Vmo::create(4096).unwrap();
+        new_vmo.write(b"new", 0).unwrap();
+        new_vmo.set_stream_size(3).unwrap();
+        let new_stream = zx::Stream::create(zx::StreamOptions::MODE_READ, &new_vmo, 0).unwrap();
+
+        let (client, mut requests) = fidl::endpoints::create_request_stream::<fio::FileMarker>();
+        let mut new_stream = Some(new_stream);
+        let _server_task = fasync::Task::spawn(async move {
+            while let Some(Ok(request)) = requests.next().await {
+                match request {
+                    fio::FileRequest::EnableVerity { responder, .. } => {
+                        responder.send(Ok(())).unwrap();
+                    }
+                    fio::FileRequest::Describe { responder } => {
+                        responder
+                            .send(fio::FileInfo { stream: new_stream.take(), ..Default::default() })
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let io = RemoteIo::with_stream(client.into_channel().into(), old_stream);
+        let descriptor =
+            zxio_fsverity_descriptor_t { hash_algorithm: 1, salt_size: 0, salt: [0; 32] };
+        fasync::unblock(move || {
+            assert_eq!(io.read_partial(0, 3).unwrap().0, b"old");
+            io.enable_verity(&descriptor).expect("enable_verity failed");
+            assert!(io.supports_vectored());
+            assert_eq!(io.read_partial(0, 3).unwrap().0, b"new");
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn test_enable_verity_describe_failure_drops_stream() {
+        let old_vmo = zx::Vmo::create(4096).unwrap();
+        old_vmo.write(b"old", 0).unwrap();
+        old_vmo.set_stream_size(3).unwrap();
+        let old_stream = zx::Stream::create(zx::StreamOptions::MODE_READ, &old_vmo, 0).unwrap();
+
+        // Case 1: `Describe` fails at the transport level after `EnableVerity` succeeds;
+        // `enable_verity` still returns `Ok(())` and drops the stale stream.
+        let (client, mut requests) = fidl::endpoints::create_request_stream::<fio::FileMarker>();
+        let _server_task = fasync::Task::spawn(async move {
+            while let Some(Ok(request)) = requests.next().await {
+                match request {
+                    fio::FileRequest::EnableVerity { responder, .. } => {
+                        responder.send(Ok(())).unwrap();
+                    }
+                    fio::FileRequest::Describe { responder } => {
+                        drop(responder);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let io = RemoteIo::with_stream(client.into_channel().into(), old_stream);
+        let descriptor =
+            zxio_fsverity_descriptor_t { hash_algorithm: 1, salt_size: 0, salt: [0; 32] };
+        fasync::unblock(move || {
+            io.enable_verity(&descriptor).expect("enable_verity should succeed on describe error");
+            assert!(!io.supports_vectored());
+        })
+        .await;
+
+        // Case 2: `Describe` returns no stream; `enable_verity` clears the old stream and
+        // subsequent reads fall back to FIDL `ReadAt`.
+        let old_stream = zx::Stream::create(zx::StreamOptions::MODE_READ, &old_vmo, 0).unwrap();
+        let (client, mut requests) = fidl::endpoints::create_request_stream::<fio::FileMarker>();
+        let _server_task = fasync::Task::spawn(async move {
+            while let Some(Ok(request)) = requests.next().await {
+                match request {
+                    fio::FileRequest::EnableVerity { responder, .. } => {
+                        responder.send(Ok(())).unwrap();
+                    }
+                    fio::FileRequest::Describe { responder } => {
+                        responder.send(fio::FileInfo::default()).unwrap();
+                    }
+                    fio::FileRequest::ReadAt { responder, .. } => {
+                        responder.send(Ok(b"fidl")).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let io = RemoteIo::with_stream(client.into_channel().into(), old_stream);
+        fasync::unblock(move || {
+            io.enable_verity(&descriptor).expect("enable_verity failed");
+            assert!(!io.supports_vectored());
+            assert_eq!(io.read_partial(0, 4).unwrap().0, b"fidl");
+        })
+        .await;
     }
 }

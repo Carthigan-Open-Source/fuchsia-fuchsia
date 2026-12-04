@@ -244,7 +244,7 @@ impl<DirectoryType: MutableDirectory> ConnectionCreator<DirectoryType>
     }
 }
 
-impl<DirectoryType: MutableDirectory> RequestHandler
+impl<DirectoryType: MutableDirectory, RS> RequestHandler<RS>
     for Tokenizable<MutableConnection<DirectoryType>>
 {
     type Request = Result<fio::DirectoryRequest, fidl::Error>;

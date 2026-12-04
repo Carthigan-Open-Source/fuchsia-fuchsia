@@ -18,13 +18,18 @@ use crate::request_handler::{RequestHandler, RequestListener};
 use crate::token_registry::{TokenInterface, TokenRegistry, TokenTarget, Tokenizable};
 use crate::{ObjectRequestRef, ProtocolsExt};
 use anyhow::Error;
+#[cfg(fuchsia_api_level_at_least = "HEAD")]
+use flex_client::fidl::RequestStream as _;
 use flex_client::fidl::{DiscoverableProtocolMarker as _, ServerEnd};
 use flex_fuchsia_io as fio;
+use futures::Stream;
+use pin_project::pin_project;
 use std::convert::TryInto as _;
 use std::future::Future;
 use std::ops::{ControlFlow, Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use storage_trace::{self as trace, TraceFutureExt};
 use zx_status::Status;
 
@@ -33,6 +38,29 @@ use {
     crate::file::common::get_backing_memory_validate_flags, crate::temp_clone::TempClonable,
     fuchsia_async::unblock, std::io::SeekFrom,
 };
+
+struct TakeableStream<S>(Option<S>);
+
+impl<S: Stream + Unpin> Stream for TakeableStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match &mut self.0 {
+            Some(stream) => Pin::new(stream).poll_next(cx),
+            None => Poll::Ready(None),
+        }
+    }
+}
+
+/// Replacement connection factory returned by [`File::enable_verity`] when a file switches to a
+/// new node upon enabling fs-verity.
+#[cfg(fuchsia_api_level_at_least = "HEAD")]
+pub struct ReplacementConnection(
+    Box<dyn FnOnce(ExecutionScope, FileOptions, u64) -> Result<PreparedReplacement, Status> + Send>,
+);
+
+#[cfg(fuchsia_api_level_at_least = "HEAD")]
+struct PreparedReplacement(Option<Box<dyn FnOnce(fio::FileRequestStream) + Send>>);
 
 /// Initializes a file connection and returns a future which will process the connection.
 async fn create_connection<
@@ -53,7 +81,10 @@ async fn create_connection<
 
     let connection = FileConnection { scope: scope.clone(), file, options };
     if let Ok(requests) = object_request.take().into_request_stream(&connection).await {
-        scope.spawn(RequestListener::new(requests, Some(Tokenizable::new(connection))));
+        scope.spawn(RequestListener::new(
+            TakeableStream(Some(requests)),
+            FileRequestHandler::Active(Tokenizable::new(connection)),
+        ));
     }
     Ok(())
 }
@@ -97,6 +128,12 @@ trait IoOpHandler: Send + Sync + Sized + 'static {
     /// Returns `None` if the connection is not backed by a stream.
     #[cfg(target_os = "fuchsia")]
     fn duplicate_stream(&self) -> Result<Option<zx::Stream>, Status>;
+
+    /// Returns the connection's current seek offset so a replacement connection can preserve it.
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    fn current_seek(&self) -> u64 {
+        0
+    }
 
     /// Clones the connection
     fn clone_connection(&self, options: FileOptions) -> Result<Self, Status>;
@@ -252,6 +289,11 @@ impl<T: 'static + File + FileIo> IoOpHandler for FidlIoConnection<T> {
         Ok(None)
     }
 
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    fn current_seek(&self) -> u64 {
+        self.seek
+    }
+
     fn clone_connection(&self, options: FileOptions) -> Result<Self, Status> {
         self.file.will_clone();
         Ok(Self { file: OpenNode::new(self.file.clone()), seek: 0, is_append: options.is_append })
@@ -354,6 +396,16 @@ mod stream_io {
 
         /// Returns the underlying VMO for the node.
         fn get_vmo(&self) -> &zx::Vmo;
+
+        /// Returns the stream options to pass to [`zx::Stream::create`] for a connection opened
+        /// with `options`.
+        ///
+        /// Implementations backed by a read-only VMO (such as verified files) can override this to
+        /// omit `MODE_WRITE | MODE_APPEND` even when the connection allows mutable attributes or
+        /// `PRIVATE_CLONE` mappings.
+        fn stream_options(&self, options: &FileOptions) -> zx::StreamOptions {
+            options.to_stream_options()
+        }
     }
 
     /// Wrapper around a file that forwards `File` requests to `file` and
@@ -394,7 +446,7 @@ mod stream_io {
             let file = OpenNode::new(file);
             let options = options.to_file_options()?;
             let stream = TempClonable::new(zx::Stream::create(
-                options.to_stream_options(),
+                file.stream_options(&options),
                 file.get_vmo(),
                 0,
             )?);
@@ -430,6 +482,32 @@ mod stream_io {
                     Self::create(scope, file, options, object_request).await
                 }),
             )
+        }
+
+        /// Creates a [`ReplacementConnection`] that switches an active connection's FIDL request
+        /// stream over to `file` (preserving `FileOptions` and seek position) and drops the
+        /// previous file node immediately.
+        #[cfg(fuchsia_api_level_at_least = "HEAD")]
+        pub fn replacement(file: Arc<T>) -> ReplacementConnection {
+            ReplacementConnection(Box::new(move |scope, options, seek| {
+                let file = OpenNode::new(file);
+                let stream = TempClonable::new(zx::Stream::create(
+                    file.stream_options(&options),
+                    file.get_vmo(),
+                    seek,
+                )?);
+                let connection = FileConnection {
+                    scope: scope.clone(),
+                    file: StreamIoConnection { file, stream },
+                    options,
+                };
+                Ok(PreparedReplacement(Some(Box::new(move |requests| {
+                    scope.spawn(RequestListener::new(
+                        TakeableStream(Some(requests)),
+                        FileRequestHandler::Active(Tokenizable::new(connection)),
+                    ));
+                }))))
+            }))
         }
 
         async fn maybe_unblock<F, R>(&self, f: F) -> R
@@ -511,9 +589,14 @@ mod stream_io {
             self.stream.duplicate_handle(zx::Rights::SAME_RIGHTS).map(|s| Some(s))
         }
 
+        #[cfg(fuchsia_api_level_at_least = "HEAD")]
+        fn current_seek(&self) -> u64 {
+            self.stream.seek(SeekFrom::Current(0)).unwrap_or(0)
+        }
+
         fn clone_connection(&self, options: FileOptions) -> Result<Self, Status> {
             let stream = TempClonable::new(zx::Stream::create(
-                options.to_stream_options(),
+                self.file.stream_options(&options),
                 self.file.get_vmo(),
                 0,
             )?);
@@ -533,6 +616,9 @@ enum ConnectionState {
     /// Connection have received Node::Close message and the [`handle_close`] method has been
     /// already called for this connection.
     Closed(fio::FileCloseResponder),
+    /// Connection is being replaced by a new file connection after `EnableVerity`.
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    Replaced(fio::FileEnableVerityResponder, PreparedReplacement),
     /// Connection has been dropped by the peer or an error has occurred.  [`handle_close`] still
     /// need to be called (though it would not be able to report the status to the peer).
     Dropped,
@@ -695,13 +781,23 @@ impl<T: 'static + File, U: Deref<Target = OpenNode<T>> + DerefMut + IoOpHandler 
             }
             #[cfg(fuchsia_api_level_at_least = "HEAD")]
             fio::FileRequest::EnableVerity { options, responder } => {
-                async move {
-                    let res =
-                        this.as_mut().handle_enable_verity(options).await.map_err(Status::into_raw);
-                    responder.send(res)
+                return async move {
+                    match this.as_mut().handle_enable_verity(options).await {
+                        Ok(Some(replacement)) => {
+                            Ok(ConnectionState::Replaced(responder, replacement))
+                        }
+                        Ok(None) => {
+                            responder.send(Ok(()))?;
+                            Ok(ConnectionState::Alive)
+                        }
+                        Err(status) => {
+                            responder.send(Err(status.into_raw()))?;
+                            Ok(ConnectionState::Alive)
+                        }
+                    }
                 }
                 .trace(trace::trace_future_args!("storage", "File::EnableVerity"))
-                .await?;
+                .await;
             }
             fio::FileRequest::Read { count, responder } => {
                 let trace_args =
@@ -776,8 +872,11 @@ impl<T: 'static + File, U: Deref<Target = OpenNode<T>> + DerefMut + IoOpHandler 
                 // The only supported flag is APPEND.
                 if flags.is_empty() || flags == fio::Flags::FILE_APPEND {
                     let this = this.as_mut().get_mut();
-                    this.options.is_append = flags.contains(fio::Flags::FILE_APPEND);
-                    responder.send(this.file.set_flags(flags).map_err(Status::into_raw))?;
+                    let res = this.file.set_flags(flags);
+                    if res.is_ok() {
+                        this.options.is_append = flags.contains(fio::Flags::FILE_APPEND);
+                    }
+                    responder.send(res.map_err(Status::into_raw))?;
                 } else {
                     responder.send(Err(Status::INVALID_ARGS.into_raw()))?;
                 }
@@ -852,8 +951,8 @@ impl<T: 'static + File, U: Deref<Target = OpenNode<T>> + DerefMut + IoOpHandler 
             }
         };
         self.scope.spawn(RequestListener::new(
-            server_end.into_stream(),
-            Some(Tokenizable::new(connection)),
+            TakeableStream(Some(server_end.into_stream())),
+            FileRequestHandler::Active(Tokenizable::new(connection)),
         ));
     }
 
@@ -913,11 +1012,28 @@ impl<T: 'static + File, U: Deref<Target = OpenNode<T>> + DerefMut + IoOpHandler 
     async fn handle_enable_verity(
         &mut self,
         options: fio::VerificationOptions,
-    ) -> Result<(), Status> {
+    ) -> Result<Option<PreparedReplacement>, Status> {
         if !self.options.rights.intersects(fio::Operations::UPDATE_ATTRIBUTES) {
             return Err(Status::BAD_HANDLE);
         }
-        self.file.enable_verity(options).await
+        match self.file.enable_verity(options).await? {
+            Some(ReplacementConnection(prepare)) => {
+                let seek = self.file.current_seek();
+
+                // Verity is already enabled and the old node's VMO may already be detached, so if
+                // creating the replacement connection fails we must still reply `Ok(())`, drop the
+                // old node, and close the channel with an epitaph instead of leaving the connection
+                // bound to the detached node.
+                let prepared = match prepare(self.scope.clone(), self.options, seek) {
+                    Ok(prepared) => prepared,
+                    Err(status) => PreparedReplacement(Some(Box::new(move |requests| {
+                        requests.control_handle().shutdown_with_epitaph(status);
+                    }))),
+                };
+                Ok(Some(prepared))
+            }
+            None => Ok(None),
+        }
     }
 
     async fn handle_truncate(&mut self, length: u64) -> Result<(), Status> {
@@ -1052,15 +1168,24 @@ impl<T: 'static + File, U: Deref<Target = OpenNode<T>> + DerefMut + IoOpHandler 
     }
 }
 
-// The `FileConnection` is wrapped in an `Option` so it can be dropped before responding to a Close
-// request.
+#[pin_project(project = FileRequestHandlerProj)]
+enum FileRequestHandler<C: TokenInterface> {
+    Active(#[pin] Tokenizable<C>),
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    Replaced(PreparedReplacement),
+    Closed,
+}
+
 impl<T: 'static + File, U: Deref<Target = OpenNode<T>> + DerefMut + IoOpHandler + Unpin>
-    RequestHandler for Option<Tokenizable<FileConnection<U>>>
+    RequestHandler<TakeableStream<fio::FileRequestStream>>
+    for FileRequestHandler<FileConnection<U>>
 {
     type Request = Result<fio::FileRequest, fidl::Error>;
 
     async fn handle_request(mut self: Pin<&mut Self>, request: Self::Request) -> ControlFlow<()> {
-        let this = self.as_mut().as_pin_mut().unwrap();
+        let FileRequestHandlerProj::Active(this) = self.as_mut().project() else {
+            unreachable!();
+        };
         let Some(_guard) = this.scope.try_active_guard() else { return ControlFlow::Break(()) };
         let state = match request {
             Ok(request) => {
@@ -1080,7 +1205,9 @@ impl<T: 'static + File, U: Deref<Target = OpenNode<T>> + DerefMut + IoOpHandler 
         match state {
             ConnectionState::Alive => ControlFlow::Continue(()),
             ConnectionState::Dropped => {
-                let this = self.as_mut().as_pin_mut().unwrap();
+                let FileRequestHandlerProj::Active(this) = self.as_mut().project() else {
+                    unreachable!();
+                };
                 if this.should_sync_before_close() {
                     let _ = this.file.sync(SyncMode::PreClose).await;
                 }
@@ -1088,16 +1215,19 @@ impl<T: 'static + File, U: Deref<Target = OpenNode<T>> + DerefMut + IoOpHandler 
             }
             ConnectionState::Closed(responder) => {
                 async move {
-                    let this = self.as_mut().as_pin_mut().unwrap();
+                    let FileRequestHandlerProj::Active(this) = self.as_mut().project() else {
+                        unreachable!();
+                    };
                     let _ = responder.send({
                         let result = if this.should_sync_before_close() {
                             this.file.sync(SyncMode::PreClose).await.map_err(Status::into_raw)
                         } else {
                             Ok(())
                         };
+
                         // The file gets closed when we drop the connection, so we should do that
                         // before sending the response.
-                        self.set(None);
+                        self.set(FileRequestHandler::Closed);
                         result
                     });
                 }
@@ -1105,11 +1235,34 @@ impl<T: 'static + File, U: Deref<Target = OpenNode<T>> + DerefMut + IoOpHandler 
                 .await;
                 ControlFlow::Break(())
             }
+            #[cfg(fuchsia_api_level_at_least = "HEAD")]
+            ConnectionState::Replaced(responder, replacement) => {
+                // Drop the old connection (closing and releasing the old file node) before sending
+                // the response and handing the request stream to the replacement connection.
+                self.set(FileRequestHandler::Replaced(replacement));
+                let _ = responder.send(Ok(()));
+                ControlFlow::Break(())
+            }
+        }
+    }
+
+    #[cfg(fuchsia_api_level_at_least = "HEAD")]
+    fn request_stopped(
+        self: Pin<&mut Self>,
+        mut stream: Pin<&mut TakeableStream<fio::FileRequestStream>>,
+    ) {
+        if let FileRequestHandlerProj::Replaced(replacement) = self.project()
+            && let Some(spawn) = replacement.0.take()
+            && let Some(requests) = stream.0.take()
+        {
+            spawn(requests);
         }
     }
 
     async fn stream_closed(self: Pin<&mut Self>) {
-        let this = self.as_pin_mut().unwrap();
+        let FileRequestHandlerProj::Active(this) = self.project() else {
+            return;
+        };
         if this.should_sync_before_close() {
             if let Some(_guard) = this.scope.try_active_guard() {
                 let _ = this.file.sync(SyncMode::PreClose).await;
@@ -1222,6 +1375,10 @@ mod tests {
             length: u64,
             mode: fio::AllocateMode,
         },
+        #[cfg(fuchsia_api_level_at_least = "HEAD")]
+        EnableVerity {
+            options: fio::VerificationOptions,
+        },
         #[cfg(target_os = "fuchsia")]
         GetBackingMemory {
             flags: fio::VmoFlags,
@@ -1249,6 +1406,8 @@ mod tests {
         #[cfg(target_os = "fuchsia")]
         /// VMO if using streams.
         vmo: zx::Vmo,
+        #[cfg(all(target_os = "fuchsia", fuchsia_api_level_at_least = "HEAD"))]
+        replacement_on_verity: Mutex<Option<Arc<MockFile>>>,
     }
 
     const MOCK_FILE_SIZE: u64 = 256;
@@ -1264,6 +1423,8 @@ mod tests {
                 file_size: MOCK_FILE_SIZE,
                 #[cfg(target_os = "fuchsia")]
                 vmo: zx::NullableHandle::invalid().into(),
+                #[cfg(all(target_os = "fuchsia", fuchsia_api_level_at_least = "HEAD"))]
+                replacement_on_verity: Mutex::new(None),
             })
         }
 
@@ -1274,6 +1435,8 @@ mod tests {
                 callback,
                 file_size: MOCK_FILE_SIZE,
                 vmo,
+                #[cfg(all(target_os = "fuchsia", fuchsia_api_level_at_least = "HEAD"))]
+                replacement_on_verity: Mutex::new(None),
             })
         }
 
@@ -1345,6 +1508,19 @@ mod tests {
             self.handle_operation(FileOperation::Allocate { offset, length, mode })
         }
 
+        #[cfg(fuchsia_api_level_at_least = "HEAD")]
+        async fn enable_verity(
+            &self,
+            options: fio::VerificationOptions,
+        ) -> Result<Option<ReplacementConnection>, Status> {
+            self.handle_operation(FileOperation::EnableVerity { options })?;
+            #[cfg(target_os = "fuchsia")]
+            if let Some(replacement) = self.replacement_on_verity.lock().take() {
+                return Ok(Some(StreamIoConnection::replacement(replacement)));
+            }
+            Ok(None)
+        }
+
         #[cfg(target_os = "fuchsia")]
         async fn get_backing_memory(&self, flags: fio::VmoFlags) -> Result<zx::Vmo, Status> {
             self.handle_operation(FileOperation::GetBackingMemory { flags })?;
@@ -1396,6 +1572,16 @@ mod tests {
     impl GetVmo for MockFile {
         fn get_vmo(&self) -> &zx::Vmo {
             &self.vmo
+        }
+
+        fn stream_options(&self, options: &FileOptions) -> zx::StreamOptions {
+            let mut stream_opts = options.to_stream_options();
+            if let Ok(info) = self.vmo.basic_info()
+                && !info.rights.contains(zx::Rights::WRITE)
+            {
+                stream_opts -= zx::StreamOptions::MODE_WRITE | zx::StreamOptions::MODE_APPEND;
+            }
+            stream_opts
         }
     }
 
@@ -2392,6 +2578,199 @@ mod tests {
                 .unwrap()
                 .map_err(Status::err_from_raw);
             assert_eq!(result, Err(Status::OUT_OF_RANGE));
+        }
+
+        #[fuchsia::test]
+        async fn test_stream_readonly_vmo_stream_options() {
+            const VMO_CONTENTS: &[u8] = b"readonly";
+            let vmo = zx::Vmo::create(VMO_CONTENTS.len() as u64).unwrap();
+            vmo.write(VMO_CONTENTS, 0).unwrap();
+            let rights = vmo.basic_info().unwrap().rights;
+            let ro_vmo = vmo.replace_handle(rights - zx::Rights::WRITE).unwrap();
+
+            let env = init_mock_stream_file(ro_vmo, fio::PERM_READABLE | fio::PERM_WRITABLE);
+            let data = env
+                .proxy
+                .read(VMO_CONTENTS.len() as u64)
+                .await
+                .unwrap()
+                .map_err(Status::err_from_raw)
+                .unwrap();
+            assert_eq!(data, VMO_CONTENTS);
+            let write_err = env.proxy.write(b"x").await.unwrap().map_err(Status::err_from_raw);
+            assert_eq!(write_err, Err(Status::ACCESS_DENIED));
+
+            // Toggling `FILE_APPEND` via `set_flags` must still deny writes because `MODE_WRITE`
+            // was stripped when creating the stream.
+            env.proxy
+                .set_flags(fio::Flags::FILE_APPEND)
+                .await
+                .unwrap()
+                .map_err(Status::err_from_raw)
+                .unwrap();
+            let append_err = env.proxy.write(b"x").await.unwrap().map_err(Status::err_from_raw);
+            assert_eq!(append_err, Err(Status::ACCESS_DENIED));
+
+            // Cloning the connection must also use `GetVmo::stream_options`.
+            let (cloned_proxy, cloned_server) =
+                env.scope.domain().create_proxy::<fio::FileMarker>();
+            env.proxy.clone(cloned_server.into_channel().into()).unwrap();
+            let cloned_data = cloned_proxy
+                .read(VMO_CONTENTS.len() as u64)
+                .await
+                .unwrap()
+                .map_err(Status::err_from_raw)
+                .unwrap();
+            assert_eq!(cloned_data, VMO_CONTENTS);
+            let cloned_write_err =
+                cloned_proxy.write(b"x").await.unwrap().map_err(Status::err_from_raw);
+            assert_eq!(cloned_write_err, Err(Status::ACCESS_DENIED));
+        }
+
+        #[cfg(fuchsia_api_level_at_least = "HEAD")]
+        #[fuchsia::test]
+        async fn test_stream_enable_verity_without_read_write_rights() {
+            let vmo = zx::Vmo::create(10).unwrap();
+            let env = init_mock_stream_file(vmo, fio::Flags::PERM_UPDATE_ATTRIBUTES);
+            env.proxy
+                .enable_verity(&fio::VerificationOptions {
+                    hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+                    salt: Some(vec![]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .map_err(Status::err_from_raw)
+                .unwrap();
+        }
+
+        #[cfg(fuchsia_api_level_at_least = "HEAD")]
+        #[fuchsia::test]
+        async fn test_stream_enable_verity_replaces_connection() {
+            let vmo = zx::Vmo::create(10).unwrap();
+            vmo.write(b"0123456789", 0).unwrap();
+
+            let verity_vmo = zx::Vmo::create(10).unwrap();
+            verity_vmo.write(b"ABCDEFGHIJ", 0).unwrap();
+            let rights = verity_vmo.basic_info().unwrap().rights;
+            let ro_verity_vmo = verity_vmo.replace_handle(rights - zx::Rights::WRITE).unwrap();
+            let replacement =
+                MockFile::new_with_vmo(Box::new(always_succeed_callback), ro_verity_vmo);
+
+            let env = init_mock_stream_file(vmo, fio::PERM_READABLE | fio::PERM_WRITABLE);
+            *env.file.replacement_on_verity.lock() = Some(replacement.clone());
+            let weak_original = Arc::downgrade(&env.file);
+            let proxy = env.proxy;
+            let _scope = env.scope;
+            drop(env.file);
+
+            // Advance the seek position before enabling verity; the replacement connection must
+            // preserve it.
+            assert_eq!(
+                proxy.read(4).await.unwrap().map_err(Status::err_from_raw).unwrap(),
+                b"0123"
+            );
+
+            proxy
+                .enable_verity(&fio::VerificationOptions {
+                    hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+                    salt: Some(vec![]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .map_err(Status::err_from_raw)
+                .unwrap();
+
+            // The original `MockFile` must have been closed and dropped before `enable_verity`
+            // returned, even though `proxy` is still open.
+            assert!(weak_original.upgrade().is_none());
+
+            // Subsequent stream reads on `proxy` must read from `replacement`'s VMO starting at
+            // the preserved seek offset (4), and writes must be rejected on the read-only stream.
+            assert_eq!(
+                proxy.read(4).await.unwrap().map_err(Status::err_from_raw).unwrap(),
+                b"EFGH"
+            );
+            assert_eq!(
+                proxy.write(b"x").await.unwrap().map_err(Status::err_from_raw),
+                Err(Status::ACCESS_DENIED)
+            );
+
+            // `Describe` must return a read-only stream backed by `replacement`'s VMO.
+            let info = proxy.describe().await.unwrap();
+            let client_stream = info.stream.expect("expected stream");
+            assert_eq!(
+                client_stream.read_at_to_vec(zx::StreamReadOptions::empty(), 0, 10).unwrap(),
+                b"ABCDEFGHIJ"
+            );
+            assert_eq!(
+                client_stream.write_at(zx::StreamWriteOptions::empty(), 0, b"x"),
+                Err(Status::ACCESS_DENIED)
+            );
+
+            // FIDL requests and `Close` must be dispatched to `replacement`.
+            let _ = proxy
+                .get_attributes(fio::NodeAttributesQuery::ID)
+                .await
+                .unwrap()
+                .map_err(Status::err_from_raw)
+                .unwrap();
+            proxy.close().await.unwrap().map_err(Status::err_from_raw).unwrap();
+            assert_eq!(
+                *replacement.operations.lock(),
+                vec![
+                    FileOperation::GetAttributes { query: fio::NodeAttributesQuery::ID },
+                    FileOperation::Sync,
+                    FileOperation::Close,
+                ]
+            );
+        }
+
+        #[cfg(fuchsia_api_level_at_least = "HEAD")]
+        #[fuchsia::test]
+        async fn test_stream_enable_verity_replacement_failure_replies_ok_and_closes() {
+            let vmo = zx::Vmo::create(10).unwrap();
+            vmo.write(b"0123456789", 0).unwrap();
+
+            // Strip read/write rights from the replacement VMO so `zx::Stream::create` fails with
+            // `ACCESS_DENIED` inside `ReplacementConnection`.
+            let bad_vmo = zx::Vmo::create(10).unwrap();
+            let rights = bad_vmo.basic_info().unwrap().rights;
+            let no_rw_vmo =
+                bad_vmo.replace_handle(rights - zx::Rights::READ - zx::Rights::WRITE).unwrap();
+            let replacement = MockFile::new_with_vmo(Box::new(always_succeed_callback), no_rw_vmo);
+
+            let env = init_mock_stream_file(vmo, fio::PERM_READABLE | fio::PERM_WRITABLE);
+            *env.file.replacement_on_verity.lock() = Some(replacement.clone());
+            let weak_original = Arc::downgrade(&env.file);
+            let proxy = env.proxy;
+            let _scope = env.scope;
+            drop(env.file);
+
+            // `enable_verity` succeeded on the node, so the RPC must still return `Ok(())`.
+            proxy
+                .enable_verity(&fio::VerificationOptions {
+                    hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+                    salt: Some(vec![]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .map_err(Status::err_from_raw)
+                .unwrap();
+
+            // Both the original node and the failed replacement node must be closed.
+            assert!(weak_original.upgrade().is_none());
+            assert_eq!(*replacement.operations.lock(), vec![FileOperation::Close]);
+
+            // The channel must be closed with the epitaph from `zx::Stream::create`.
+            let err = proxy.describe().await.expect_err("channel should be closed with epitaph");
+            assert_matches!(
+                err,
+                fidl::Error::ClientChannelClosed { epitaph, .. }
+                    if epitaph == Status::ACCESS_DENIED
+            );
         }
     }
 }

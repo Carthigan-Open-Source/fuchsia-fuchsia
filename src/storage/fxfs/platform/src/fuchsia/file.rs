@@ -35,7 +35,7 @@ use storage_units::BlockSize;
 use vfs::directory::entry::{EntryInfo, GetEntryInfo};
 use vfs::directory::entry_container::MutableDirectory;
 use vfs::execution_scope::ExecutionScope;
-use vfs::file::{File, FileOptions, GetVmo, StreamIoConnection, SyncMode};
+use vfs::file::{File, FileOptions, GetVmo, ReplacementConnection, StreamIoConnection, SyncMode};
 use vfs::name::Name;
 use vfs::{ObjectRequestRef, ProtocolsExt, attributes};
 use zx::Status;
@@ -759,8 +759,12 @@ impl File for FxFile {
         Ok(())
     }
 
-    async fn enable_verity(&self, options: fio::VerificationOptions) -> Result<(), Status> {
-        self.handle.enable_verity(options).await.map_err(map_to_status)
+    async fn enable_verity(
+        &self,
+        options: fio::VerificationOptions,
+    ) -> Result<Option<ReplacementConnection>, Status> {
+        self.handle.enable_verity(options).await.map_err(map_to_status)?;
+        Ok(None)
     }
 
     // Returns a VMO handle that supports paging.

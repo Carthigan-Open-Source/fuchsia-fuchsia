@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 /// Trait for handling requests in a [`RequestListener`].
-pub trait RequestHandler: Sized {
+pub trait RequestHandler<RS>: Sized {
     /// The type of requests that this request handler handles.
     type Request;
 
@@ -21,6 +21,10 @@ pub trait RequestHandler: Sized {
         self: Pin<&mut Self>,
         request: Self::Request,
     ) -> impl Future<Output = ControlFlow<()>> + Send;
+
+    /// Called when [`RequestHandler::handle_request`] returns [`ControlFlow::Break`], after the
+    /// request future has been dropped.
+    fn request_stopped(self: Pin<&mut Self>, _stream: Pin<&mut RS>) {}
 
     /// Called when the stream ends. Will not be called if [`RequestHandler::handle_request`]
     /// returns [`ControlFlow::Break`].
@@ -74,7 +78,7 @@ impl<RS, RH> RequestListener<RS, RH> {
 impl<RS, RH, R> Future for RequestListener<RS, RH>
 where
     RS: Stream<Item = R>,
-    RH: RequestHandler<Request = R>,
+    RH: RequestHandler<RS, Request = R>,
 {
     type Output = ();
 
@@ -114,7 +118,11 @@ where
                 },
                 RequestListenerState::RequestFuture(fut) => match fut.as_mut().poll(cx) {
                     Poll::Pending => return Poll::Pending,
-                    Poll::Ready(ControlFlow::Break(())) => RequestListenerState::Done,
+                    Poll::Ready(ControlFlow::Break(())) => {
+                        *this.state = RequestListenerState::Done;
+                        this.handler.request_stopped(this.stream);
+                        return Poll::Ready(());
+                    }
                     Poll::Ready(ControlFlow::Continue(())) => RequestListenerState::PollStream,
                 },
                 RequestListenerState::CloseFuture(fut) => match fut.as_mut().poll(cx) {
@@ -152,7 +160,7 @@ mod tests {
         }
     }
 
-    impl RequestHandler for Handler<'_> {
+    impl<RS> RequestHandler<RS> for Handler<'_> {
         type Request = u8;
         fn handle_request(
             mut self: Pin<&mut Self>,
@@ -331,7 +339,7 @@ mod tests {
         }
     }
 
-    impl RequestHandler for HandlerWithDropInFuture {
+    impl<RS> RequestHandler<RS> for HandlerWithDropInFuture {
         type Request = u8;
 
         async fn handle_request(self: Pin<&mut Self>, _request: Self::Request) -> ControlFlow<()> {

@@ -309,7 +309,7 @@ impl<N: Node> Connection<N> {
     }
 }
 
-impl<N: Node> RequestHandler for Connection<N> {
+impl<N: Node, RS> RequestHandler<RS> for Connection<N> {
     type Request = Result<fio::NodeRequest, fidl::Error>;
 
     async fn handle_request(self: Pin<&mut Self>, request: Self::Request) -> ControlFlow<()> {

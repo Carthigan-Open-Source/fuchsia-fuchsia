@@ -357,7 +357,7 @@ impl<T: Symlink> Connection<T> {
     }
 }
 
-impl<T: Symlink> RequestHandler for Connection<T> {
+impl<T: Symlink, RS> RequestHandler<RS> for Connection<T> {
     type Request = Result<fio::SymlinkRequest, fidl::Error>;
 
     async fn handle_request(self: Pin<&mut Self>, request: Self::Request) -> ControlFlow<()> {

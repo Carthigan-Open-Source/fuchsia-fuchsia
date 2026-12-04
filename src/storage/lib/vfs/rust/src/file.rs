@@ -28,6 +28,9 @@ pub mod connection;
 
 pub use connection::{FidlIoConnection, RawIoConnection};
 
+#[cfg(fuchsia_api_level_at_least = "HEAD")]
+pub use connection::ReplacementConnection;
+
 #[cfg(not(feature = "fdomain"))]
 pub use connection::{GetVmo, StreamIoConnection};
 
@@ -169,11 +172,15 @@ pub trait File: Node {
     }
 
     /// Set the merkle tree and the descriptor for this file and mark the file as fsverity-enabled.
+    ///
+    /// Implementations that switch to a distinct file node upon enabling verity can return
+    /// `Ok(Some(replacement))` so the active FIDL connection hands off its request stream and
+    /// drops the old file node immediately.
     #[cfg(fuchsia_api_level_at_least = "HEAD")]
     fn enable_verity(
         &self,
         _options: fio::VerificationOptions,
-    ) -> impl Future<Output = Result<(), Status>> + Send {
+    ) -> impl Future<Output = Result<Option<ReplacementConnection>, Status>> + Send {
         ready(Err(Status::NOT_SUPPORTED))
     }
 
