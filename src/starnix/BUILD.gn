@@ -42,6 +42,7 @@ bazel_test_suite("bazel_tests") {
   if (is_asan) {
     exclude_tests = [
       "//src/starnix/kernel/...",
+      "//src/starnix/modules:starnix_module_registry-tests",
       "//src/starnix/modules/android_usb/...",
       "//src/starnix/modules/battery_manager/...",
       "//src/starnix/modules/binderfs/...",

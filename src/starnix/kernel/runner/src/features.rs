@@ -9,7 +9,7 @@ use starnix_core::fs::tmpfs::register_selinux_test_suite_ramfs;
 use starnix_core::mm::MlockPinFlavor;
 use starnix_core::task::{Kernel, KernelFeatures, OomWatermarksMb, SystemLimits};
 use starnix_features::{Feature, FeatureAndArgs};
-use starnix_modules::{Framebuffer, Modules};
+use starnix_modules::{Framebuffer, ModuleRegistry, Modules};
 use starnix_uapi::error;
 use starnix_uapi::errors::Errno;
 use std::sync::Arc;
@@ -25,13 +25,6 @@ pub struct Features {
 
     /// Limits value passed to the kernel during the initialization.
     pub system_limits: SystemLimits,
-
-    /// This controls whether or not the default framebuffer background is black or colorful, to
-    /// aid debugging.
-    pub enable_visual_debugging: bool,
-
-    /// The value of the initial view ID annotation.
-    pub initial_view_id_annotation: String,
 
     /// Include the /container directory in the root file system.
     pub container: bool,
@@ -94,10 +87,11 @@ impl Features {
                         log_sysfs_lookup_misses,
                         oom_watermarks_mb,
                         stop_last_on_shutdown,
+                        enable_visual_debugging,
+                        initial_view_id_annotation,
                     },
                 system_limits,
                 selinux,
-                enable_visual_debugging,
                 container,
                 test_data,
                 custom_artifacts,
@@ -107,7 +101,6 @@ impl Features {
                 android_bootreason,
                 additional_mounts,
                 unified_tracing,
-                initial_view_id_annotation,
             } => {
                 inspect_node.record_bool("selinux", selinux.enabled);
                 inspect_node.record_bool("unified_tracing", *unified_tracing);
@@ -175,10 +168,12 @@ impl Features {
     }
 }
 
-/// Parses container features and modules from `start_info` and `kernel_extra_features`.
+/// Parses container features and modules from `start_info` and `kernel_extra_features` against
+/// `module_registry`.
 pub fn parse_features(
     start_info: &ContainerStartInfo,
     kernel_extra_features: &[String],
+    module_registry: Arc<ModuleRegistry>,
 ) -> Result<(Features, Modules), Error> {
     let ContainerStructuredConfig {
         crash_report_throttling,
@@ -194,7 +189,7 @@ pub fn parse_features(
     } = &start_info.config;
 
     let mut features = Features::default();
-    let mut modules = Modules::default();
+    let mut modules = Modules::new(module_registry);
 
     for entry in start_info
         .program
@@ -261,7 +256,7 @@ pub fn parse_features(
     modules.validate()?;
 
     if *ui_visual_debugging_level > 0 {
-        features.enable_visual_debugging = true;
+        features.kernel.enable_visual_debugging = true;
     }
     features.enable_utc_time_adjustment = *enable_utc_time_adjustment;
 
@@ -290,11 +285,7 @@ pub fn parse_features(
     features.kernel.crash_report_throttling = *crash_report_throttling;
     features.kernel.cached_zx_map_info_bytes = *cached_zx_map_info_bytes;
     features.kernel.dirent_cache_size = *dirent_cache_size;
-    features.initial_view_id_annotation = initial_view_id_annotation.clone();
-    modules.set_framebuffer_config(
-        features.enable_visual_debugging,
-        features.initial_view_id_annotation.clone(),
-    );
+    features.kernel.initial_view_id_annotation = initial_view_id_annotation.clone();
 
     Ok((features, modules))
 }
@@ -332,6 +323,11 @@ pub fn run_component_features(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::bail;
+    use bstr::BString;
+    use starnix_modules::{FnModule, StarnixModule};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn test_start_info(features: Vec<String>, modules: Vec<String>) -> ContainerStartInfo {
         ContainerStartInfo::new_for_test(
@@ -352,6 +348,17 @@ mod tests {
         )
     }
 
+    fn parse_default_features(
+        start_info: &ContainerStartInfo,
+        kernel_extra_features: &[String],
+    ) -> Result<(Features, Modules), Error> {
+        parse_features(
+            start_info,
+            kernel_extra_features,
+            Arc::new(starnix_modules::default_registry()),
+        )
+    }
+
     #[fuchsia::test]
     fn parse_program_modules() {
         let start_info = test_start_info(
@@ -369,7 +376,7 @@ mod tests {
         );
 
         let (features, modules) =
-            parse_features(&start_info, &[]).expect("parse_features should succeed");
+            parse_default_features(&start_info, &[]).expect("parse_features should succeed");
         assert!(features.container);
         assert!(modules.is_enabled("ashmem"));
         assert_eq!(modules.args("ashmem"), Some(&[][..]));
@@ -403,8 +410,8 @@ mod tests {
             Vec::new(),
         );
 
-        let (_features, modules) =
-            parse_features(&start_info, &[]).expect("extra_features modules should translate");
+        let (_features, modules) = parse_default_features(&start_info, &[])
+            .expect("extra_features modules should translate");
         assert!(modules.is_enabled("framebuffer"));
         assert!(modules.is_enabled("network_manager"));
         assert!(modules.is_enabled("wakeup_test"));
@@ -414,20 +421,20 @@ mod tests {
     fn reject_mutually_exclusive_modules() {
         let default_info = test_start_info(Vec::new(), Vec::new());
         let (_features, default_modules) =
-            parse_features(&default_info, &[]).expect("default modules should parse");
+            parse_default_features(&default_info, &[]).expect("default modules should parse");
         assert!(!default_modules.is_enabled("battery_manager"));
         assert!(!default_modules.is_enabled("goog_chip_info"));
         assert!(!default_modules.is_enabled("power_residency"));
 
         let odpm_hvdcp_conflict =
             test_start_info(Vec::new(), vec!["google_odpm".to_string(), "hvdcp_opti".to_string()]);
-        assert!(parse_features(&odpm_hvdcp_conflict, &[]).is_err());
+        assert!(parse_default_features(&odpm_hvdcp_conflict, &[]).is_err());
 
         let battery_hvdcp_conflict = test_start_info(
             Vec::new(),
             vec!["battery_manager".to_string(), "hvdcp_opti".to_string()],
         );
-        assert!(parse_features(&battery_hvdcp_conflict, &[]).is_err());
+        assert!(parse_default_features(&battery_hvdcp_conflict, &[]).is_err());
     }
 
     #[fuchsia::test]
@@ -447,7 +454,7 @@ mod tests {
         );
 
         let (_features, modules) =
-            parse_features(&start_info, &[]).expect("parse_features should succeed");
+            parse_default_features(&start_info, &[]).expect("parse_features should succeed");
         assert_eq!(modules.args("boot_notifier"), Some(&["cpu_boost_secs=60".to_string()][..]));
         assert_eq!(modules.args("framebuffer"), Some(&["aspect_ratio=9:16".to_string()][..]));
         assert_eq!(modules.args("magma"), Some(&["supported_vendors=0x13B5".to_string()][..]));
@@ -457,7 +464,7 @@ mod tests {
     #[fuchsia::test]
     fn reject_empty_module_specification() {
         let start_info = test_start_info(Vec::new(), vec!["   ".to_string()]);
-        assert!(parse_features(&start_info, &[]).is_err());
+        assert!(parse_default_features(&start_info, &[]).is_err());
     }
 
     #[fuchsia::test]
@@ -475,7 +482,7 @@ mod tests {
         );
 
         let (_features, modules) =
-            parse_features(&start_info, &[]).expect("parse_features should succeed");
+            parse_default_features(&start_info, &[]).expect("parse_features should succeed");
         assert!(modules.is_enabled("device_mapper"));
         assert!(modules.is_enabled("hw_random"));
         assert!(modules.is_enabled("loop"));
@@ -494,7 +501,7 @@ mod tests {
         for invalid_spec in ["-", "--foo", "-zram --extra-arg", "-unknown_module"] {
             let start_info = test_start_info(Vec::new(), vec![invalid_spec.to_string()]);
             assert!(
-                parse_features(&start_info, &[]).is_err(),
+                parse_default_features(&start_info, &[]).is_err(),
                 "expected '{invalid_spec}' to be rejected"
             );
         }
@@ -522,7 +529,7 @@ mod tests {
         ] {
             let start_info = test_start_info(Vec::new(), vec![invalid_spec.to_string()]);
             assert!(
-                parse_features(&start_info, &[]).is_err(),
+                parse_default_features(&start_info, &[]).is_err(),
                 "expected '{invalid_spec}' to be rejected"
             );
         }
@@ -554,8 +561,8 @@ mod tests {
                         soc_spec.to_string(),
                     ],
                 );
-                let (_features, modules) =
-                    parse_features(&start_info, &[]).expect("parse_features should succeed");
+                let (_features, modules) = parse_default_features(&start_info, &[])
+                    .expect("parse_features should succeed");
                 modules.init_modules(kernel).expect("init_modules should succeed");
 
                 assert!(root.lookup("bus/soc/devices/soc0".into()).is_some());
@@ -578,12 +585,207 @@ mod tests {
         let mut default_info = test_start_info(Vec::new(), Vec::new());
         default_info.program.mounts.push("/dev:devtmpfs::nosuid,relatime".to_string());
         let (features, _modules) =
-            parse_features(&default_info, &[]).expect("parse_features should succeed");
+            parse_default_features(&default_info, &[]).expect("parse_features should succeed");
         assert!(!features.kernel.devtmpfs);
 
         let feature_info = test_start_info(vec!["devtmpfs".to_string()], Vec::new());
         let (features, _modules) =
-            parse_features(&feature_info, &[]).expect("parse_features should succeed");
+            parse_default_features(&feature_info, &[]).expect("parse_features should succeed");
         assert!(features.kernel.devtmpfs);
+    }
+
+    struct CustomTestModule {
+        name: &'static str,
+        initialized: Arc<AtomicBool>,
+        cmdline: Option<&'static str>,
+    }
+
+    impl StarnixModule for CustomTestModule {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn validate_args(&self, args: &[&str]) -> Result<(), Error> {
+            for &arg in args {
+                if !arg.starts_with("mode=") || arg == "mode=" {
+                    bail!("invalid {} argument: {arg}", self.name);
+                }
+            }
+            Ok(())
+        }
+
+        fn init(&self, _kernel: &Arc<Kernel>, _args: &[&str]) -> Result<(), Error> {
+            self.initialized.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn extra_cmdline_params(&self, args: &[&str]) -> Result<Option<BString>, Error> {
+            let Some(prefix) = self.cmdline else {
+                return Ok(None);
+            };
+            let suffix = args.first().copied().unwrap_or("mode=default");
+            Ok(Some(BString::from(format!("{prefix}.{suffix}"))))
+        }
+    }
+
+    #[fuchsia::test]
+    fn default_registry_default_modules() {
+        const EXPECTED_DEFAULT_MODULES: &[&str] =
+            &["device_mapper", "hw_random", "loop", "rtc", "soc", "tun", "zram"];
+        let registry = starnix_modules::default_registry();
+        let default_modules: Vec<&str> = registry.default_modules().collect();
+        assert_eq!(default_modules, EXPECTED_DEFAULT_MODULES);
+    }
+
+    #[fuchsia::test]
+    async fn custom_module_registration_validate_cmdline_and_init() {
+        let initialized = Arc::new(AtomicBool::new(false));
+        let mut registry = starnix_modules::default_registry();
+        registry.register(CustomTestModule {
+            name: "vendor_custom",
+            initialized: Arc::clone(&initialized),
+            cmdline: Some("vendor.custom"),
+        });
+        let registry = Arc::new(registry);
+
+        // Invalid args must be rejected.
+        let invalid = test_start_info(Vec::new(), vec!["vendor_custom bad=1".to_string()]);
+        assert!(parse_features(&invalid, &[], Arc::clone(&registry)).is_err());
+
+        // Valid args + extra cmdline params + initialization in a live Kernel.
+        let mut module_specs: Vec<String> =
+            registry.default_modules().map(|m| format!("-{m}")).collect();
+        module_specs.push("vendor_custom mode=fast".to_string());
+        let start_info = test_start_info(Vec::new(), module_specs);
+        let (_features, modules) =
+            parse_features(&start_info, &[], Arc::clone(&registry)).expect("custom module parses");
+        assert!(modules.is_enabled("vendor_custom"));
+        assert_eq!(modules.args("vendor_custom"), Some(&["mode=fast".to_string()][..]));
+        assert_eq!(
+            modules.extra_cmdline_params().expect("extra_cmdline_params"),
+            Some(BString::from("vendor.custom.mode=fast"))
+        );
+
+        let init_flag = Arc::clone(&initialized);
+        starnix_core::testing::spawn_kernel_and_run(async move |current_task| {
+            assert!(!init_flag.load(Ordering::SeqCst));
+            modules.init_modules(current_task.kernel()).expect("init_modules should succeed");
+            assert!(init_flag.load(Ordering::SeqCst));
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    fn custom_registry_defaults_conflicts_validators_and_combined_cmdline() {
+        let mut registry = ModuleRegistry::new();
+        registry
+            .register_default(FnModule::no_args("default_mod", |_kernel| Ok(())))
+            .register(CustomTestModule {
+                name: "alpha",
+                initialized: Arc::new(AtomicBool::new(false)),
+                cmdline: Some("alpha"),
+            })
+            .register(CustomTestModule {
+                name: "beta",
+                initialized: Arc::new(AtomicBool::new(false)),
+                cmdline: Some("beta"),
+            })
+            .register(FnModule::no_args("gamma", |_kernel| Ok(())))
+            .register_conflict("alpha", "gamma")
+            .add_validator(|modules| {
+                if modules.is_enabled("beta") && !modules.is_enabled("default_mod") {
+                    bail!("beta requires default_mod");
+                }
+                Ok(())
+            });
+        let registry = Arc::new(registry);
+
+        // Default module is enabled unless disabled with `-<name>`.
+        let empty = test_start_info(Vec::new(), Vec::new());
+        let (_features, modules) =
+            parse_features(&empty, &[], Arc::clone(&registry)).expect("default parses");
+        assert!(modules.is_enabled("default_mod"));
+        assert_eq!(modules.extra_cmdline_params().expect("no cmdline"), None);
+
+        // Multiple modules contributing cmdline params are combined in sorted module order.
+        let both = test_start_info(
+            Vec::new(),
+            vec!["beta mode=two".to_string(), "alpha mode=one".to_string()],
+        );
+        let (_features, modules) =
+            parse_features(&both, &[], Arc::clone(&registry)).expect("alpha and beta parse");
+        assert_eq!(
+            modules.extra_cmdline_params().expect("combined cmdline"),
+            Some(BString::from("alpha.mode=one beta.mode=two"))
+        );
+
+        // Registered conflict rejects simultaneous activation.
+        let conflict = test_start_info(Vec::new(), vec!["alpha".to_string(), "gamma".to_string()]);
+        assert!(parse_features(&conflict, &[], Arc::clone(&registry)).is_err());
+
+        // Custom cross-module validator enforces dependency invariant.
+        let missing_dep =
+            test_start_info(Vec::new(), vec!["-default_mod".to_string(), "beta".to_string()]);
+        assert!(parse_features(&missing_dep, &[], Arc::clone(&registry)).is_err());
+    }
+
+    struct FeaturesReaderModule {
+        observed: Arc<OnceLock<(bool, String)>>,
+    }
+
+    impl StarnixModule for FeaturesReaderModule {
+        fn name(&self) -> &str {
+            "features_reader"
+        }
+
+        fn init(&self, kernel: &Arc<Kernel>, _args: &[&str]) -> Result<(), Error> {
+            self.observed
+                .set((
+                    kernel.features.enable_visual_debugging,
+                    kernel.features.initial_view_id_annotation.clone(),
+                ))
+                .expect("init called once");
+            Ok(())
+        }
+    }
+
+    #[fuchsia::test]
+    async fn kernel_features_exposes_framebuffer_config_to_modules() {
+        let observed = Arc::new(OnceLock::new());
+        let mut registry = ModuleRegistry::new();
+        registry.register(FeaturesReaderModule { observed: Arc::clone(&observed) });
+        let registry = Arc::new(registry);
+
+        let start_info = ContainerStartInfo::new_for_test(
+            Vec::new(),
+            vec!["features_reader".to_string()],
+            ContainerStructuredConfig {
+                additional_mounts: Vec::new(),
+                cached_zx_map_info_bytes: 0,
+                crash_report_throttling: false,
+                dirent_cache_size: 0,
+                enable_utc_time_adjustment: false,
+                extra_features: Vec::new(),
+                initial_view_id_annotation: "test-view-id".to_string(),
+                mlock_always_onfault: false,
+                mlock_pin_flavor: "noop".to_string(),
+                ui_visual_debugging_level: 1,
+            },
+        );
+        let (features, modules) =
+            parse_features(&start_info, &[], registry).expect("parse_features should succeed");
+        assert!(features.kernel.enable_visual_debugging);
+        assert_eq!(features.kernel.initial_view_id_annotation, "test-view-id");
+
+        let observed_clone = Arc::clone(&observed);
+        starnix_core::testing::spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let kernel = current_task.kernel();
+                modules.init_modules(kernel).expect("init_modules should succeed");
+                assert_eq!(observed_clone.get(), Some(&(true, "test-view-id".to_string())));
+            },
+            features.kernel,
+        )
+        .await;
     }
 }

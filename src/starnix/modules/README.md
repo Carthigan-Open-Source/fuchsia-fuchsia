@@ -15,6 +15,12 @@ depend on `starnix_core`, or in `//src/starnix/kernel`, if the code does need to
 
 Two common use cases for Starnix modules are device drivers and file systems.
 
+## Registration
+
+Modules implement the `StarnixModule` trait (defined in `//src/starnix/modules:registry` and
+re-exported by `//src/starnix/modules`) and are statically registered into a `ModuleRegistry`.
+Public modules are registered by `starnix_modules::default_registry()`.
+
 ## Container configuration
 
 Containers configure which modules to initialize via `program.modules` in their component manifest
@@ -22,8 +28,8 @@ Containers configure which modules to initialize via `program.modules` in their 
 
 - `"<module> [key=value...]"` enables `<module>` with optional `modprobe`-style `key=value` options
   (e.g. `"boot_notifier cpu_boost_secs=45"`, `"framebuffer aspect_ratio=1:1"`).
-- Standard Linux kernel modules listed in `DEFAULT_MODULES` (in `//src/starnix/modules/lib.rs`) are
-  enabled by default for all containers.
+- Standard Linux kernel modules registered via `register_default` in `register_default_modules`
+  (queried via `ModuleRegistry::default_modules()`) are enabled by default for all containers.
 - `"-<module>"` explicitly disables a module that would otherwise be enabled by default or by an
   included manifest shard.
 

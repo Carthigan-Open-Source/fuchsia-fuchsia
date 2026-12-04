@@ -7,7 +7,7 @@
 
 mod soc;
 
-use anyhow::{Context, Error, anyhow, bail};
+use anyhow::{Context, Error};
 use bstr::BString;
 use fidl_fuchsia_ui_composition as fuicomposition;
 use fidl_fuchsia_ui_input as fuiinput;
@@ -27,6 +27,7 @@ use starnix_core::task::{Kernel, ThreadLockupDetector};
 use starnix_core::vfs::fs_registry::FsRegistry;
 use starnix_core::vfs::pipe::register_pipe_fs;
 use starnix_logging::log_error;
+pub use starnix_module_registry::{FnModule, ModuleRegistry, Modules, StarnixModule};
 use starnix_modules_android_usb::usb_device_init;
 use starnix_modules_ashmem::ashmem_device_init;
 use starnix_modules_battery_manager::battery_manager_device_init;
@@ -75,314 +76,218 @@ use starnix_modules_zram::zram_device_init;
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::fs_type::FileSystemTypeFlags;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Modules that are enabled by default for all containers unless explicitly disabled via
-/// `"-<module>"` in `program.modules`.
-const DEFAULT_MODULES: &[&str] = &[
-    "device_mapper",
-    "hw_random",
-    "loop",
-    "rtc",
-    // TODO(https://fxbug.dev/572704645): Remove "soc" once Android container manifests roll with
-    // explicit `"soc"` enabled.
-    "soc",
-    "tun",
-    "zram",
-];
+struct MagmaModule;
 
-/// Validates that `name` is a known container module and that `args` (if `Some`) are valid for
-/// that module.
-pub fn validate_module(name: &str, args: Option<&[&str]>) -> Result<(), Error> {
-    let validator: Option<fn(&[&str]) -> Result<(), Error>> = match name {
-        "boot_notifier" => Some(starnix_modules_boot::validate_args),
-        "framebuffer" => Some(starnix_modules_framebuffer::validate_args),
-        "magma" => Some(starnix_modules_magma::validate_args),
-        "perfetto" => Some(starnix_modules_perfetto_consumer::validate_args),
-        "soc" => Some(soc::validate_args),
-        "thermal" => Some(starnix_modules_thermal::validate_args),
-        "android_usb"
-        | "ashmem"
-        | "battery_manager"
-        | "data_collection_consent_sync"
-        | "device_mapper"
-        | "fastrpc"
-        | "gfxstream"
-        | "goog_chip_info"
-        | "google_odpm"
-        | "gralloc"
-        | "hvdcp_opti"
-        | "hw_random"
-        | "kgsl"
-        | "loop"
-        | "mmcblk_stub"
-        | "nanohub"
-        | "network_manager"
-        | "power_residency"
-        | "rtc"
-        | "system_mode"
-        | "tun"
-        | "usbfs"
-        | "wakeup_test"
-        | "zram" => None,
-        _ => bail!("unsupported module: {name}"),
-    };
-    if let Some(args) = args {
-        match validator {
-            Some(validate) => validate(args)?,
-            None if !args.is_empty() => {
-                bail!("module '{name}' does not accept arguments: {args:?}");
-            }
-            None => {}
-        }
+impl StarnixModule for MagmaModule {
+    fn name(&self) -> &str {
+        "magma"
     }
-    Ok(())
+
+    fn validate_args(&self, args: &[&str]) -> Result<(), Error> {
+        starnix_modules_magma::validate_args(args)
+    }
+
+    fn init(&self, kernel: &Arc<Kernel>, args: &[&str]) -> Result<(), Error> {
+        starnix_modules_magma::module_init(kernel, args)
+    }
+
+    fn extra_cmdline_params(&self, args: &[&str]) -> Result<Option<BString>, Error> {
+        Ok(Some(starnix_modules_magma::cmdline_params(args)?))
+    }
 }
 
-impl Modules {
-    fn init_module(&self, name: &str, kernel: &Arc<Kernel>, args: &[&str]) -> Result<(), Error> {
-        validate_module(name, Some(args))?;
-        let registry = &kernel.device_registry;
-        match name {
-            "android_usb" => {
-                usb_device_init(kernel).context("Failed to add android usb device nodes")?;
-            }
-            "ashmem" => ashmem_device_init(kernel),
-            "battery_manager" => battery_manager_device_init(kernel)?,
-            "boot_notifier" => starnix_modules_boot::module_init(kernel, args)?,
-            "data_collection_consent_sync" => consent_sync_init(kernel),
-            "device_mapper" => {
-                registry.add_device(
-                    kernel,
-                    "device-mapper".into(),
-                    DeviceMetadata::new(
-                        "mapper/control".into(),
-                        DeviceId::DEVICE_MAPPER,
-                        DeviceMode::Char,
-                    ),
-                    registry.objects.misc_class(),
-                    create_device_mapper,
-                )?;
-                device_mapper_init(kernel)?;
-            }
-            "fastrpc" => fastrpc_device_init(kernel),
-            "framebuffer" => init_framebuffer_module(
+/// Registers all public Starnix kernel modules, default-enabled module settings, and cross-module
+/// conflicts into `registry`.
+pub fn register_default_modules(registry: &mut ModuleRegistry) {
+    registry
+        .register(FnModule::no_args("android_usb", |kernel| {
+            usb_device_init(kernel).context("Failed to add android usb device nodes")?;
+            Ok(())
+        }))
+        .register(FnModule::no_args("ashmem", |kernel| {
+            ashmem_device_init(kernel);
+            Ok(())
+        }))
+        .register(FnModule::no_args("battery_manager", |kernel| {
+            battery_manager_device_init(kernel)?;
+            Ok(())
+        }))
+        .register(FnModule::with_args(
+            "boot_notifier",
+            starnix_modules_boot::validate_args,
+            |kernel, args| starnix_modules_boot::module_init(kernel, args),
+        ))
+        .register(FnModule::no_args("data_collection_consent_sync", |kernel| {
+            consent_sync_init(kernel);
+            Ok(())
+        }))
+        .register_default(FnModule::no_args("device_mapper", |kernel| {
+            let device_registry = &kernel.device_registry;
+            device_registry.add_device(
                 kernel,
-                args,
-                self.enable_visual_debugging,
-                &self.initial_view_id_annotation,
-            )?,
-            "gfxstream" => gpu_device_init(kernel),
-            "goog_chip_info" => goog_chip_info_device_init(kernel)?,
-            // Note: `google_odpm` and `hvdcp_opti` both statically register `iio:device0`;
-            // `Modules::validate` rejects enabling both simultaneously.
-            "google_odpm" => odpm_device_init(kernel)?,
-            // The virtgralloc0 device allows vulkan_selector to indicate to gralloc whether
-            // swiftshader or magma will be used. This is separate from the magma module because
-            // the policy choice whether to use magma or swiftshader is in vulkan_selector, and it
-            // can potentially choose swiftshader for testing purposes even when magma0 is present.
-            // Also, it's nice to indicate swiftshader the same way regardless of whether the magma
-            // module is enabled or disabled.
-            "gralloc" => gralloc_device_init(kernel),
-            "hvdcp_opti" => hvdcp_opti_init(kernel),
-            "hw_random" => {
-                registry.add_device(
+                "device-mapper".into(),
+                DeviceMetadata::new(
+                    "mapper/control".into(),
+                    DeviceId::DEVICE_MAPPER,
+                    DeviceMode::Char,
+                ),
+                device_registry.objects.misc_class(),
+                create_device_mapper,
+            )?;
+            device_mapper_init(kernel)?;
+            Ok(())
+        }))
+        .register(FnModule::no_args("fastrpc", |kernel| {
+            fastrpc_device_init(kernel);
+            Ok(())
+        }))
+        .register(FnModule::with_args(
+            "framebuffer",
+            starnix_modules_framebuffer::validate_args,
+            |kernel, args| {
+                init_framebuffer_module(
                     kernel,
-                    "hw_random".into(),
-                    DeviceMetadata::new("hwrng".into(), DeviceId::HW_RANDOM, DeviceMode::Char),
-                    registry.objects.misc_class(),
-                    simple_device_ops::<DevRandom>,
-                )?;
-            }
-            "kgsl" => kgsl_device_init(kernel),
-            "loop" => {
-                registry.add_device(
-                    kernel,
+                    args,
+                    kernel.features.enable_visual_debugging,
+                    &kernel.features.initial_view_id_annotation,
+                )
+            },
+        ))
+        .register(FnModule::no_args("gfxstream", |kernel| {
+            gpu_device_init(kernel);
+            Ok(())
+        }))
+        .register(FnModule::no_args("goog_chip_info", |kernel| {
+            goog_chip_info_device_init(kernel)?;
+            Ok(())
+        }))
+        // Note: `google_odpm` and `hvdcp_opti` both statically register `iio:device0`;
+        // the conflict registered below rejects enabling both simultaneously.
+        .register(FnModule::no_args("google_odpm", |kernel| {
+            odpm_device_init(kernel)?;
+            Ok(())
+        }))
+        // The virtgralloc0 device allows vulkan_selector to indicate to gralloc whether
+        // swiftshader or magma will be used. This is separate from the magma module because
+        // the policy choice whether to use magma or swiftshader is in vulkan_selector, and it
+        // can potentially choose swiftshader for testing purposes even when magma0 is present.
+        // Also, it's nice to indicate swiftshader the same way regardless of whether the magma
+        // module is enabled or disabled.
+        .register(FnModule::no_args("gralloc", |kernel| {
+            gralloc_device_init(kernel);
+            Ok(())
+        }))
+        .register(FnModule::no_args("hvdcp_opti", |kernel| {
+            hvdcp_opti_init(kernel);
+            Ok(())
+        }))
+        .register_default(FnModule::no_args("hw_random", |kernel| {
+            let device_registry = &kernel.device_registry;
+            device_registry.add_device(
+                kernel,
+                "hw_random".into(),
+                DeviceMetadata::new("hwrng".into(), DeviceId::HW_RANDOM, DeviceMode::Char),
+                device_registry.objects.misc_class(),
+                simple_device_ops::<DevRandom>,
+            )?;
+            Ok(())
+        }))
+        .register(FnModule::no_args("kgsl", |kernel| {
+            kgsl_device_init(kernel);
+            Ok(())
+        }))
+        .register_default(FnModule::no_args("loop", |kernel| {
+            let device_registry = &kernel.device_registry;
+            device_registry.add_device(
+                kernel,
+                "loop-control".into(),
+                DeviceMetadata::new(
                     "loop-control".into(),
-                    DeviceMetadata::new(
-                        "loop-control".into(),
-                        DeviceId::LOOP_CONTROL,
-                        DeviceMode::Char,
-                    ),
-                    registry.objects.misc_class(),
-                    create_loop_control_device,
-                )?;
-                loop_device_init(kernel)?;
+                    DeviceId::LOOP_CONTROL,
+                    DeviceMode::Char,
+                ),
+                device_registry.objects.misc_class(),
+                create_loop_control_device,
+            )?;
+            loop_device_init(kernel)?;
+            Ok(())
+        }))
+        .register(MagmaModule)
+        .register(FnModule::no_args("mmcblk_stub", |kernel| {
+            mmcblk_stub_device_init(kernel).context("Failed to add stub mmcblk0 device")?;
+            Ok(())
+        }))
+        .register(FnModule::no_args("nanohub", |kernel| {
+            nanohub_device_init(kernel);
+            Ok(())
+        }))
+        .register(FnModule::no_args("network_manager", |kernel| {
+            if let Err(e) = nmfs_init(kernel) {
+                log_error!("Network manager initialization failed: ({e:?})");
             }
-            "magma" => starnix_modules_magma::module_init(kernel, args)?,
-            "mmcblk_stub" => {
-                mmcblk_stub_device_init(kernel).context("Failed to add stub mmcblk0 device")?;
-            }
-            "nanohub" => nanohub_device_init(kernel),
-            "network_manager" => {
-                if let Err(e) = nmfs_init(kernel) {
-                    log_error!("Network manager initialization failed: ({e:?})");
-                }
-            }
-            "perfetto" => starnix_modules_perfetto_consumer::module_init(kernel, args)?,
-            "power_residency" => init_power_residency_device(kernel),
-            "rtc" => rtc_device_init(kernel)?,
-            "soc" => soc::module_init(kernel, args)?,
-            "system_mode" => init_system_mode(kernel),
-            "thermal" => starnix_modules_thermal::module_init(kernel, args)?,
-            "tun" => {
-                registry.add_device(
-                    kernel,
-                    "tun".into(),
-                    DeviceMetadata::new("tun".into(), DeviceId::TUN, DeviceMode::Char),
-                    registry.objects.misc_class(),
-                    simple_device_ops::<DevTun>,
-                )?;
-            }
-            "usbfs" => {
-                usbfs_init(kernel).context("Failed to initialize usbfs")?;
-            }
-            "wakeup_test" => register_wakeup_test_device(kernel)?,
-            "zram" => zram_device_init(kernel)?,
-            _ => bail!("unsupported module: {name}"),
-        }
-        Ok(())
-    }
+            Ok(())
+        }))
+        .register(FnModule::with_args(
+            "perfetto",
+            starnix_modules_perfetto_consumer::validate_args,
+            |kernel, args| starnix_modules_perfetto_consumer::module_init(kernel, args),
+        ))
+        .register(FnModule::no_args("power_residency", |kernel| {
+            init_power_residency_device(kernel);
+            Ok(())
+        }))
+        .register_default(FnModule::no_args("rtc", |kernel| {
+            rtc_device_init(kernel)?;
+            Ok(())
+        }))
+        // TODO(https://fxbug.dev/572704645): Switch "soc" back to `.register(...)` once Android
+        // container manifests roll with explicit `"soc"` enabled.
+        .register_default(FnModule::with_args("soc", soc::validate_args, |kernel, args| {
+            soc::module_init(kernel, args)
+        }))
+        .register(FnModule::no_args("system_mode", |kernel| {
+            init_system_mode(kernel);
+            Ok(())
+        }))
+        .register(FnModule::with_args(
+            "thermal",
+            starnix_modules_thermal::validate_args,
+            |kernel, args| starnix_modules_thermal::module_init(kernel, args),
+        ))
+        .register_default(FnModule::no_args("tun", |kernel| {
+            let device_registry = &kernel.device_registry;
+            device_registry.add_device(
+                kernel,
+                "tun".into(),
+                DeviceMetadata::new("tun".into(), DeviceId::TUN, DeviceMode::Char),
+                device_registry.objects.misc_class(),
+                simple_device_ops::<DevTun>,
+            )?;
+            Ok(())
+        }))
+        .register(FnModule::no_args("usbfs", |kernel| {
+            usbfs_init(kernel).context("Failed to initialize usbfs")?;
+            Ok(())
+        }))
+        .register(FnModule::no_args("wakeup_test", |kernel| {
+            register_wakeup_test_device(kernel)?;
+            Ok(())
+        }))
+        .register_default(FnModule::no_args("zram", |kernel| {
+            zram_device_init(kernel)?;
+            Ok(())
+        }))
+        .register_conflict("battery_manager", "hvdcp_opti")
+        .register_conflict("google_odpm", "hvdcp_opti");
 }
 
-/// Configuration and initialization registry for container kernel modules.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Modules {
-    /// Map from module name to `Some(args)` when enabled, or `None` when explicitly disabled via
-    /// `"-<module>"`.
-    entries: BTreeMap<String, Option<Vec<String>>>,
-    enable_visual_debugging: bool,
-    initial_view_id_annotation: String,
-}
-
-impl Default for Modules {
-    fn default() -> Self {
-        let entries =
-            DEFAULT_MODULES.iter().map(|&module| (module.to_string(), Some(Vec::new()))).collect();
-        Self { entries, enable_visual_debugging: false, initial_view_id_annotation: String::new() }
-    }
-}
-
-impl Modules {
-    /// Sets container-level visual debugging and view annotation options used when the
-    /// `framebuffer` module is initialized.
-    pub fn set_framebuffer_config(
-        &mut self,
-        enable_visual_debugging: bool,
-        initial_view_id_annotation: String,
-    ) {
-        self.enable_visual_debugging = enable_visual_debugging;
-        self.initial_view_id_annotation = initial_view_id_annotation;
-    }
-
-    /// Parses and registers a single module specification string (`"<module> [key=value...]"` or
-    /// `"-<module>"`).
-    pub fn add_spec(&mut self, spec: &str) -> Result<(), Error> {
-        let mut tokens = spec.split_whitespace();
-        let name = tokens.next().ok_or_else(|| anyhow!("empty module specification"))?;
-        if let Some(disabled_module) = name.strip_prefix('-') {
-            if disabled_module.is_empty() || disabled_module.starts_with('-') {
-                bail!("invalid module specification: {spec}");
-            }
-            if tokens.next().is_some() {
-                bail!("cannot specify arguments when disabling module '{disabled_module}'");
-            }
-            self.disable(disabled_module);
-            return Ok(());
-        }
-        let args = tokens.map(String::from).collect();
-        self.add_with_args(name, args);
-        Ok(())
-    }
-
-    /// Disables `module`, preventing it from being initialized even if enabled by default or in an
-    /// included manifest shard.
-    fn disable(&mut self, module: &str) {
-        self.entries.insert(module.to_string(), None);
-    }
-
-    /// Enables `module` with no arguments, preserving any arguments or explicit disablement already
-    /// configured for `module`.
-    pub fn enable(&mut self, module: &str) {
-        self.add_with_args(module, Vec::new());
-    }
-
-    /// Enables `module` with `args` unless `module` has been explicitly disabled.
-    ///
-    /// If `args` is empty and `module` is already enabled, any existing arguments configured for
-    /// `module` are preserved so that bare `<module>` entries (for example from an included
-    /// manifest shard) do not overwrite explicit module arguments.
-    pub fn add_with_args(&mut self, module: &str, args: Vec<String>) {
-        match self.entries.get_mut(module) {
-            Some(None) => {}
-            Some(Some(existing_args)) => {
-                if !args.is_empty() {
-                    *existing_args = args;
-                }
-            }
-            None => {
-                self.entries.insert(module.to_string(), Some(args));
-            }
-        }
-    }
-
-    /// Returns whether `module` is enabled.
-    pub fn is_enabled(&self, module: &str) -> bool {
-        self.args(module).is_some()
-    }
-
-    /// Returns the arguments configured for `module`, if enabled.
-    pub fn args(&self, module: &str) -> Option<&[String]> {
-        self.entries.get(module)?.as_deref()
-    }
-
-    /// Validates all configured module names, module arguments, and cross-module constraints.
-    pub fn validate(&self) -> Result<(), Error> {
-        for (module, args) in &self.entries {
-            let arg_refs: Option<Vec<&str>> =
-                args.as_ref().map(|a| a.iter().map(String::as_str).collect());
-            validate_module(module, arg_refs.as_deref())?;
-        }
-        if self.is_enabled("battery_manager") && self.is_enabled("hvdcp_opti") {
-            bail!("modules 'battery_manager' and 'hvdcp_opti' cannot be enabled simultaneously");
-        }
-        if self.is_enabled("google_odpm") && self.is_enabled("hvdcp_opti") {
-            bail!("modules 'google_odpm' and 'hvdcp_opti' cannot be enabled simultaneously");
-        }
-        Ok(())
-    }
-
-    /// Returns any extra kernel command-line parameters contributed by enabled modules.
-    pub fn extra_cmdline_params(&self) -> Result<Option<BString>, Error> {
-        if let Some(args) = self.args("magma") {
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            return Ok(Some(starnix_modules_magma::cmdline_params(&arg_refs)?));
-        }
-        Ok(None)
-    }
-
-    /// Records the enabled modules and their arguments under a `"modules"` child Inspect node.
-    pub fn record_inspect(&self, parent_node: &fuchsia_inspect::Node) {
-        parent_node.record_child("modules", |inspect_node| {
-            for (module, args) in &self.entries {
-                if let Some(args) = args {
-                    inspect_node.record_string(module, args.join(" "));
-                }
-            }
-        });
-    }
-
-    /// Initializes all enabled modules in `kernel`.
-    pub fn init_modules(&self, kernel: &Arc<Kernel>) -> Result<(), Error> {
-        for (module, args) in &self.entries {
-            if let Some(args) = args {
-                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                self.init_module(module, kernel, &arg_refs)?;
-            }
-        }
-        Ok(())
-    }
+/// Returns a [`ModuleRegistry`] populated with all public Starnix kernel modules.
+pub fn default_registry() -> ModuleRegistry {
+    let mut registry = ModuleRegistry::new();
+    register_default_modules(&mut registry);
+    registry
 }
 
 fn init_framebuffer_module(

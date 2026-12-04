@@ -161,6 +161,13 @@ pub struct KernelFeatures {
     /// have exited when the kernel shuts down, e.g. one that writes crash dumps for processes that
     /// crash during shutdown. See `Kernel::run_shutdown()`.
     pub stop_last_on_shutdown: Vec<FsString>,
+
+    /// Whether the default framebuffer background is colorful (to aid visual debugging) rather than
+    /// black.
+    pub enable_visual_debugging: bool,
+
+    /// The value of the initial view ID annotation for the framebuffer.
+    pub initial_view_id_annotation: String,
 }
 
 impl KernelFeatures {

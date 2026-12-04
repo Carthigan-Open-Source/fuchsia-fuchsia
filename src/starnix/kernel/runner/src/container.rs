@@ -53,8 +53,8 @@ use starnix_logging::{
     CATEGORY_STARNIX, NAME_CREATE_CONTAINER, log_debug, log_error, log_info, log_warn,
 };
 use starnix_modules::{
-    LayeredFsBuilder, OverlayStack, init_common_devices, register_common_file_systems,
-    register_common_syscalls,
+    LayeredFsBuilder, ModuleRegistry, OverlayStack, init_common_devices,
+    register_common_file_systems, register_common_syscalls,
 };
 
 use starnix_task_command::TaskCommand;
@@ -708,6 +708,7 @@ pub async fn create_component_from_stream(
                     &mut start_info,
                     &kernel_extra_features,
                     oom_watermarks_mb,
+                    Arc::new(starnix_modules::default_registry()),
                     sender,
                 )
                 .await
@@ -870,6 +871,7 @@ async fn create_container(
     start_info: &mut ContainerStartInfo,
     kernel_extra_features: &[String],
     oom_watermarks_mb: OomWatermarksMb,
+    module_registry: Arc<ModuleRegistry>,
     task_complete: oneshot::Sender<TaskResult>,
 ) -> Result<Container, Error> {
     fuchsia_trace::duration!(CATEGORY_STARNIX, NAME_CREATE_CONTAINER);
@@ -889,7 +891,8 @@ async fn create_container(
         Some(items) => load_devicetree(items).await.map(Arc::new),
         None => None,
     };
-    let (mut features, modules) = parse_features(&start_info, kernel_extra_features)?;
+    let (mut features, modules) =
+        parse_features(&start_info, kernel_extra_features, module_registry)?;
     features.kernel.oom_watermarks_mb = Some(oom_watermarks_mb);
 
     log_debug!("Creating container with {features:#?}, {modules:#?}");
