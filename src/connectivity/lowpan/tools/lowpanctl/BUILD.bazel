@@ -2,6 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load(
@@ -47,7 +52,7 @@ rustc_binary(
         "src/unregister_external_route_command.rs",
         "src/unregister_on_mesh_net_command.rs",
     ],
-    binary_name = "lowpanctl",
+    crate_name = "lowpanctl",
     edition = "2024",
     visibility = ["//src/connectivity/lowpan/tools/lowpanctl/test:__pkg__"],
     deps = [
@@ -69,6 +74,24 @@ rustc_binary(
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:hex",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "lowpanctl",
+)
+
+# Packaged CLI binary; `:bin` transitively links dual-built `rustc_dylib`
+# `//src/storage/lib/vfs/rust:vfs_dylib` via `//src/lib/fuchsia-component`, and
+# unmigrated GN callers (`//src/testing/sl4f:lib` and
+# `//src/connectivity/lowpan/tools:tools`) depend on `:lowpanctl`.
+# Now built in Bazel (`BUILD.gn` keeps a `bazel_fuchsia_package` bridge).
+fx_package(
+    name = "lowpanctl",
+    package_repository_name = "fuchsia.com",
+    resources = [":bin_packaged"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(

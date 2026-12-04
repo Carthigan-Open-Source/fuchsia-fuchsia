@@ -767,9 +767,7 @@ group("development_support_tools_connectivity_wlan") {
 }
 
 group("development_support_tools_connectivity_thread") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/connectivity/lowpan/tools/lowpanctl",
-  ]
+  deps = []
 }
 
 group("radar_proxy_with_injector") {

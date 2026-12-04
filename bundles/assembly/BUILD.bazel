@@ -2226,7 +2226,7 @@ assembly_input_bundle(
         "eng",
     ],
     flexible_packages = [
-        "//bundles/assembly/bazel_inputs/src/connectivity/lowpan/tools/lowpanctl",
+        "//src/connectivity/lowpan/tools/lowpanctl:lowpanctl",
     ],
 )
 
