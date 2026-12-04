@@ -11,6 +11,8 @@ if (zircon_toolchain != false) {
       "__asan_early_init.cc",
       "__sanitizer_change_code_protection.cc",
       "__sanitizer_fast_backtrace.cc",
+      "__sanitizer_fill_shadow.cc",
+      "__sanitizer_shadow_bounds.cc",
       "asan-stubs.c",
       "hooks.cc",
       "hwasan-stubs.cc",
@@ -28,6 +30,7 @@ if (zircon_toolchain != false) {
     ]
 
     deps = [
+      ":shadow.headers",
       "//zircon/system/ulib/zircon-internal",
       "//zircon/system/ulib/zx",
       "//zircon/third_party/ulib/musl:musl_internal",
@@ -41,6 +44,11 @@ if (zircon_toolchain != false) {
         toolchain_variant.tags) {
       libc_deps += [ ":sancov-stubs" ]
     }
+  }
+
+  source_set("shadow.headers") {
+    visibility = [ ":*" ]
+    public = [ "shadow.h" ]
   }
 
   libc_source_set("debugdata") {

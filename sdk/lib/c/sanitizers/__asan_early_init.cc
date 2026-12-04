@@ -11,22 +11,17 @@
 
 #include "asan_impl.h"
 #include "libc.h"
+#include "shadow.h"
 #include "zircon_impl.h"
-
-#if __has_feature(address_sanitizer)
-#define ASAN_SHADOW_SHIFT 3
-#define SHADOW_VMO_NAME "asan-shadow"
-#elif __has_feature(hwaddress_sanitizer)
-// This represents the granule size. For every 2^4 bytes of data, we will have one byte of shadow
-// for recording the tag.
-#define ASAN_SHADOW_SHIFT 4
-#define SHADOW_VMO_NAME "hwasan-shadow"
-#endif
 
 #ifdef SHADOW_VMO_NAME
 
-static sanitizer_shadow_bounds_t shadow_bounds ATTR_RELRO;
-static zx_handle_t shadow_vmo ATTR_RELRO;
+namespace LIBC_NAMESPACE_DECL {
+
+sanitizer_shadow_bounds_t shadow_bounds ATTR_RELRO;
+zx_handle_t shadow_vmo ATTR_RELRO;
+
+}  // namespace LIBC_NAMESPACE_DECL
 
 __NO_SAFESTACK NO_ASAN void __asan_early_init(void) {
   zx_info_vmar_t info;
@@ -73,14 +68,15 @@ __NO_SAFESTACK NO_ASAN void __asan_early_init(void) {
 
   // Now we're ready to allocate and map the actual shadow. We keep the VMO
   // to allow decommit of shadow memory later, see below.
-  status = _zx_vmo_create(shadow_used_size, 0, &shadow_vmo);
+  status = _zx_vmo_create(shadow_used_size, 0, &LIBC_NAMESPACE::shadow_vmo);
   if (status != ZX_OK)
     CRASH_WITH_UNIQUE_BACKTRACE();
-  _zx_object_set_property(shadow_vmo, ZX_PROP_NAME, SHADOW_VMO_NAME, sizeof(SHADOW_VMO_NAME) - 1);
+  _zx_object_set_property(LIBC_NAMESPACE::shadow_vmo, ZX_PROP_NAME, SHADOW_VMO_NAME,
+                          sizeof(SHADOW_VMO_NAME) - 1);
 
-  status =
-      _zx_vmar_map(shadow_vmar, ZX_VM_SPECIFIC | ZX_VM_PERM_READ | ZX_VM_PERM_WRITE,
-                   shadow_shadow_size - info.base, shadow_vmo, 0, shadow_used_size, &shadow_addr);
+  status = _zx_vmar_map(shadow_vmar, ZX_VM_SPECIFIC | ZX_VM_PERM_READ | ZX_VM_PERM_WRITE,
+                        shadow_shadow_size - info.base, LIBC_NAMESPACE::shadow_vmo, 0,
+                        shadow_used_size, &shadow_addr);
   if (status != ZX_OK || shadow_addr != shadow_shadow_size)
     CRASH_WITH_UNIQUE_BACKTRACE();
 
@@ -91,9 +87,9 @@ __NO_SAFESTACK NO_ASAN void __asan_early_init(void) {
     CRASH_WITH_UNIQUE_BACKTRACE();
 
   // Store the values to be exported to the sanitizer runtime library.
-  shadow_bounds.shadow_base = shadow_shadow_size;
-  shadow_bounds.shadow_limit = shadow_virtual_size;
-  shadow_bounds.memory_limit = top;
+  LIBC_NAMESPACE::shadow_bounds.shadow_base = shadow_shadow_size;
+  LIBC_NAMESPACE::shadow_bounds.shadow_limit = shadow_virtual_size;
+  LIBC_NAMESPACE::shadow_bounds.memory_limit = top;
 
   // There's nothing here that the compiler should think it could move
   // around much, so this almost certainly doesn't actually do anything.
@@ -102,80 +98,6 @@ __NO_SAFESTACK NO_ASAN void __asan_early_init(void) {
   // explicitly the intent that everything before here must be well and
   // truly done before anything after here is safe to run.
   std::atomic_signal_fence(std::memory_order_seq_cst);
-}
-
-__EXPORT
-sanitizer_shadow_bounds_t __sanitizer_shadow_bounds(void) { return shadow_bounds; }
-
-NO_ASAN static void decommit_if_zero(uintptr_t page) {
-  const uint64_t* ptr = reinterpret_cast<const uint64_t*>(page);
-  for (size_t i = 0; i < _zx_system_get_page_size() / sizeof(uint64_t); i++) {
-    if (ptr[i] != 0)
-      return;
-  }
-
-  zx_status_t status =
-      _zx_vmo_op_range(shadow_vmo, ZX_VMO_OP_DECOMMIT, page - shadow_bounds.shadow_base,
-                       _zx_system_get_page_size(), nullptr, 0);
-  if (status != ZX_OK) {
-    CRASH_WITH_UNIQUE_BACKTRACE();
-  }
-}
-
-__EXPORT
-NO_ASAN void __sanitizer_fill_shadow(uintptr_t base, size_t size, uint8_t value, size_t threshold) {
-  const uintptr_t shadow_base = base >> ASAN_SHADOW_SHIFT;
-  if (shadow_base < shadow_bounds.shadow_base) {
-    CRASH_WITH_UNIQUE_BACKTRACE();
-  }
-  const size_t shadow_size = size >> ASAN_SHADOW_SHIFT;
-  const size_t kPageSize = _zx_system_get_page_size();
-  if (!value && shadow_size >= threshold && shadow_size >= kPageSize) {
-    // TODO(https://fxbug.dev/42117045): Handle shadow_size < zx_system_get_page_size().
-    uintptr_t page_start = (shadow_base + kPageSize - 1) & -kPageSize;
-    uintptr_t page_end = (shadow_base + shadow_size) & -kPageSize;
-    // Memset the partial pages, and decommit them if they are zero-pages.
-    if (page_start - shadow_base > 0) {
-      __unsanitized_memset(reinterpret_cast<void*>(shadow_base), 0, page_start - shadow_base);
-      decommit_if_zero(page_start - kPageSize);
-    }
-
-    if (shadow_base + shadow_size - page_end > 0) {
-      __unsanitized_memset(reinterpret_cast<void*>(page_end), 0,
-                           shadow_base + shadow_size - page_end);
-      decommit_if_zero(page_end);
-    }
-
-    // Decommit the whole pages always, so the next time we use them we will get
-    // fresh zero-pages.
-    zx_status_t status =
-        _zx_vmo_op_range(shadow_vmo, ZX_VMO_OP_DECOMMIT, page_start - shadow_bounds.shadow_base,
-                         page_end - page_start, nullptr, 0);
-    if (status != ZX_OK) {
-      CRASH_WITH_UNIQUE_BACKTRACE();
-    }
-  } else {
-    __unsanitized_memset(reinterpret_cast<void*>(shadow_base), value, shadow_size);
-  }
-}
-
-#else
-
-static const char kBadDepsMessage[] =
-    "module compiled with -fsanitize=[hw]address loaded in process without it";
-
-// This should never be called in the unsanitized runtime.
-// But it's still part of the ABI.
-__EXPORT
-sanitizer_shadow_bounds_t __sanitizer_shadow_bounds(void) {
-  __sanitizer_log_write(kBadDepsMessage, sizeof(kBadDepsMessage) - 1);
-  CRASH_WITH_UNIQUE_BACKTRACE();
-}
-
-__EXPORT
-void __sanitizer_fill_shadow(uintptr_t base, size_t size, uint8_t value, size_t threshold) {
-  __sanitizer_log_write(kBadDepsMessage, sizeof(kBadDepsMessage) - 1);
-  CRASH_WITH_UNIQUE_BACKTRACE();
 }
 
 #endif  // SHADOW_VMO_NAME
