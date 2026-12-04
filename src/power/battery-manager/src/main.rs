@@ -348,9 +348,10 @@ async fn main() -> Result<(), Error> {
     };
     let sample_updates = update_tx.clone();
     let cache_for_sampler = cache.clone();
+    let sag_sampler = sag.clone();
     let _sampler_task = fasync::Task::local(async move {
         cache_for_sampler
-            .run_sampler(wakeup, move |sample| {
+            .run_sampler(wakeup, sag_sampler, move |sample| {
                 let _ = sample_updates.unbounded_send(DriverUpdate::Sampled(sample));
             })
             .await;

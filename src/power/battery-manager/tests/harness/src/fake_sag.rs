@@ -10,7 +10,7 @@ use fuchsia_async as fasync;
 use fuchsia_component::server as fserver;
 use fuchsia_component_test::LocalComponentHandles;
 use futures::channel::mpsc;
-use futures::{SinkExt as _, StreamExt as _, TryStreamExt as _};
+use futures::{StreamExt as _, TryStreamExt as _};
 
 /// Wake lease lifecycle event recorded by the fake System Activity Governor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,7 +23,7 @@ pub enum LeaseEvent {
 /// to `events` when each wake lease is acquired and when it is dropped.
 pub(crate) async fn run_fake_sag(
     handles: LocalComponentHandles,
-    events: mpsc::Sender<LeaseEvent>,
+    events: mpsc::UnboundedSender<LeaseEvent>,
 ) -> Result<()> {
     let mut fs = fserver::ServiceFs::new();
     fs.dir("svc").add_fidl_service(|stream: fsystem::ActivityGovernorRequestStream| stream);
@@ -34,18 +34,18 @@ pub(crate) async fn run_fake_sag(
 
 async fn serve_activity_governor(
     mut stream: fsystem::ActivityGovernorRequestStream,
-    mut events: mpsc::Sender<LeaseEvent>,
+    events: mpsc::UnboundedSender<LeaseEvent>,
 ) {
     while let Some(request) = stream.try_next().await.expect("failed to serve ActivityGovernor") {
         match request {
             fsystem::ActivityGovernorRequest::AcquireWakeLease { name, responder } => {
                 log::info!("Fake SAG: AcquireWakeLease called: {name}");
-                let lease = acquire_lease(name, &mut events).await;
+                let lease = acquire_lease(name, &events);
                 responder.send(Ok(lease)).expect("failed to send response");
             }
             fsystem::ActivityGovernorRequest::AcquireUnmonitoredWakeLease { name, responder } => {
                 log::info!("Fake SAG: AcquireUnmonitoredWakeLease called: {name}");
-                let lease = acquire_lease(name, &mut events).await;
+                let lease = acquire_lease(name, &events);
                 responder.send(Ok(lease)).expect("failed to send response");
             }
             _ => panic!("Fake SAG: unimplemented method"),
@@ -55,14 +55,14 @@ async fn serve_activity_governor(
 
 /// Records that the lease `name` was acquired, and returns its token, reporting when the holder
 /// drops it.
-async fn acquire_lease(name: String, events: &mut mpsc::Sender<LeaseEvent>) -> zx::EventPair {
+fn acquire_lease(name: String, events: &mpsc::UnboundedSender<LeaseEvent>) -> zx::EventPair {
     let (local_token, remote_token) = zx::EventPair::create();
-    let _ = events.send(LeaseEvent::Acquired(name.clone())).await;
-    let mut events = events.clone();
+    let _ = events.unbounded_send(LeaseEvent::Acquired(name.clone()));
+    let events = events.clone();
     fasync::Task::local(async move {
         let _ = fasync::OnSignals::new(&local_token, zx::Signals::OBJECT_PEER_CLOSED).await;
         log::info!("Fake SAG: Lease token dropped for {name}");
-        let _ = events.send(LeaseEvent::Dropped(name)).await;
+        let _ = events.unbounded_send(LeaseEvent::Dropped(name));
     })
     .detach();
     remote_token

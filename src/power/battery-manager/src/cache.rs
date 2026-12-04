@@ -21,6 +21,7 @@ use election::Election;
 use fidl::endpoints::Proxy;
 use fidl_fuchsia_hardware_power_battery as fbattery;
 use fidl_fuchsia_hardware_power_charger as fcharger;
+use fidl_fuchsia_power_system as fsystem;
 use fidl_fuchsia_time_alarms as falarms;
 use fuchsia_async as fasync;
 use fuchsia_inspect as inspect;
@@ -46,7 +47,8 @@ pub(crate) const MIN_SAMPLE_INTERVAL: zx::BootDuration = zx::BootDuration::from_
 /// sample, so that connections with similar intervals share driver reads and wakeups.
 const SAMPLE_COALESCE_WINDOW: zx::BootDuration = zx::BootDuration::from_millis(100);
 
-/// ID of the wake alarm that schedules samples. All governors share one alarm.
+/// ID of the wake alarm and SAG wake lease used for periodic samples. All governors share one
+/// alarm.
 const SAMPLE_ALARM_ID: &str = "battery_manager_sample";
 
 /// Voter name under which battery-manager records its own sample interval (e.g. while discharging
@@ -58,6 +60,7 @@ const INSPECTOR_NODE_BATTERY_SAMPLE_INTERVAL: &str = "battery_sample_interval";
 const INSPECTOR_NODE_CHARGER_SAMPLE_INTERVAL: &str = "charger_sample_interval";
 const INSPECTOR_PROP_WAKEUP: &str = "wakeup";
 const INSPECTOR_PROP_SAMPLE_COUNT: &str = "sample_count";
+const INSPECTOR_PROP_SAMPLE_LEASE_ERRORS: &str = "sample_lease_errors";
 const WAKEUP_WAKE_ALARMS: &str = "wake_alarms";
 const WAKEUP_TIMER: &str = "timer";
 
@@ -142,6 +145,22 @@ fn log_sample_result<S, E: Debug>(
         }
         Err(e) => {
             warn!("FIDL error sampling {driver} status: {e:?}");
+            None
+        }
+    }
+}
+
+/// Takes the wake lease of a sample from `sag`. Returns `None` if it cannot be had: the sample
+/// is then taken without one.
+async fn acquire_sample_lease(sag: &fsystem::ActivityGovernorProxy) -> Option<zx::EventPair> {
+    match sag.acquire_wake_lease(SAMPLE_ALARM_ID).await {
+        Ok(Ok(token)) => Some(token),
+        Ok(Err(e)) => {
+            warn!("Failed to acquire wake lease for sample: {e:?}");
+            None
+        }
+        Err(e) => {
+            warn!("FIDL error acquiring wake lease for sample: {e:?}");
             None
         }
     }
@@ -1088,6 +1107,9 @@ struct SamplingState {
     /// Whether samples can wake the system: false once the sampler runs without wake alarms.
     can_wake: AtomicBool,
     sample_count: AtomicU64,
+    /// Number of requests to SAG for a sample's wake lease that failed. Samples taken after SAG
+    /// has closed the channel do not ask it and are not counted.
+    sample_lease_errors: AtomicU64,
 }
 
 impl SamplingState {
@@ -1101,6 +1123,10 @@ impl SamplingState {
         let wakeup = if self.can_wake() { WAKEUP_WAKE_ALARMS } else { WAKEUP_TIMER };
         node.record_string(INSPECTOR_PROP_WAKEUP, wakeup);
         node.record_uint(INSPECTOR_PROP_SAMPLE_COUNT, self.sample_count.load(Ordering::Relaxed));
+        node.record_uint(
+            INSPECTOR_PROP_SAMPLE_LEASE_ERRORS,
+            self.sample_lease_errors.load(Ordering::Relaxed),
+        );
     }
 }
 
@@ -1127,8 +1153,8 @@ pub(crate) struct Sample {
     battery: Option<Reading<fbattery::Status>>,
     /// `None` if no charger sample was due.
     charger: Option<Reading<fcharger::Status>>,
-    /// Wake lease of the wake alarm the sample waited with, if any. It keeps the system awake
-    /// until the sample has been applied.
+    /// Wake lease of the wake alarm the sample waited with, or else the one the sampler took for
+    /// it, if any. It keeps the system awake until the sample has been applied.
     wake_lease: Option<zx::EventPair>,
     /// Whether the sample serves connections that wake the system for samples.
     include_waking: bool,
@@ -1172,6 +1198,7 @@ impl Cache {
             charger_interval_votes: Arc::new(IntervalVotes::min()),
             can_wake: AtomicBool::new(true),
             sample_count: AtomicU64::new(0),
+            sample_lease_errors: AtomicU64::new(0),
         });
         Self {
             battery: RefCell::new(Topic::new(
@@ -1426,7 +1453,15 @@ impl Cache {
     /// Samples for connections that wake the system wait with `wakeup`, and the others with boot
     /// timers. If a wake alarm fails, the sample it was set for is scheduled with a timer instead,
     /// and the next one with a wake alarm again, unless the wake alarm service closed the channel.
-    pub(crate) async fn run_sampler(&self, mut wakeup: Wakeup, on_sampled: impl Fn(Sample)) {
+    /// A sample that no wake alarm woke the system for takes a wake lease from `sag`, if given,
+    /// and holds it until the sample has been applied. Once `sag` has closed the channel, samples
+    /// are taken without asking it.
+    pub(crate) async fn run_sampler(
+        &self,
+        mut wakeup: Wakeup,
+        mut sag: Option<fsystem::ActivityGovernorProxy>,
+        on_sampled: impl Fn(Sample),
+    ) {
         let Some(mut rearm) = self.rearm_receiver.borrow_mut().take() else {
             warn!("Sampler is already running");
             return;
@@ -1462,7 +1497,7 @@ impl Cache {
             if !by_alarm {
                 armed_timer = None;
                 if let Ok(wake_lease) = woken {
-                    self.sample(wake_lease, false, &on_sampled).await;
+                    self.sample(wake_lease, false, &mut sag, &on_sampled).await;
                 }
                 continue;
             }
@@ -1470,7 +1505,7 @@ impl Cache {
             alarm_armed = false;
             match woken {
                 Ok(wake_lease) => {
-                    self.sample(wake_lease, true, &on_sampled).await;
+                    self.sample(wake_lease, true, &mut sag, &on_sampled).await;
                 }
                 Err(e) if wakeup.is_unavailable() => {
                     warn!("Wake alarms unavailable, sampling with timers: {e:?}");
@@ -1488,18 +1523,52 @@ impl Cache {
     /// Reads each driver that has a connection due and hands the readings to `on_sampled`, then
     /// waits until they have been applied. If a reading was overtaken when it was applied, the
     /// drivers still due are read again, with the same wake lease.
+    ///
+    /// A sample that has no wake lease takes one from `sag`, if given, before the drivers are
+    /// read. `sag` is cleared if it has closed the channel, so that later samples do not ask it.
     async fn sample(
         &self,
         mut wake_lease: Option<zx::EventPair>,
         include_waking: bool,
+        sag: &mut Option<fsystem::ActivityGovernorProxy>,
         on_sampled: &impl Fn(Sample),
     ) {
-        loop {
+        let due_drivers = || {
             let now = fasync::BootInstant::now();
-            let battery_due = self.battery.borrow().due_driver(now, include_waking);
-            let charger_due = self.charger.borrow().due_driver(now, include_waking);
+            (
+                self.battery.borrow().due_driver(now, include_waking),
+                self.charger.borrow().due_driver(now, include_waking),
+            )
+        };
+        loop {
+            let (mut battery_due, mut charger_due) = due_drivers();
             if battery_due.is_none() && charger_due.is_none() {
                 return;
+            }
+            // A sample that no wake alarm woke the system for takes a wake lease before the
+            // drivers are read and holds it until the sample has been applied, so that the system
+            // cannot suspend between reading a change and reporting it. Whoever the sample wakes
+            // gets a copy, and a sample that wakes nobody releases it.
+            // TODO(https://fxbug.dev/570774502): Consider acquiring the lease only for a sample
+            // that changes what a governor or `BatteryInfo` watcher is woken for.
+            if wake_lease.is_none()
+                && let Some(proxy) = sag.as_ref()
+            {
+                wake_lease = acquire_sample_lease(proxy).await;
+                if wake_lease.is_none() {
+                    self.sampling.sample_lease_errors.fetch_add(1, Ordering::Relaxed);
+                    // As for wake alarms, a channel that has closed is not tried again.
+                    if proxy.is_closed() {
+                        warn!("Activity governor closed, sampling without wake leases");
+                        *sag = None;
+                    }
+                }
+                // A push may have arrived meanwhile. The readings carry the sequences at the time
+                // the reads are sent, so that such a push does not count as overtaking them.
+                (battery_due, charger_due) = due_drivers();
+                if battery_due.is_none() && charger_due.is_none() {
+                    return;
+                }
             }
             let battery = OptionFuture::from(battery_due.map(|(proxy, sequence)| async move {
                 Reading { status: log_sample_result("battery", proxy.get_status().await), sequence }
@@ -2625,6 +2694,7 @@ mod tests {
             charger_sample_interval: { overridden: false, votes: {} },
             wakeup: "wake_alarms",
             sample_count: 0u64,
+            sample_lease_errors: 0u64,
         });
     }
 
@@ -2748,6 +2818,56 @@ mod tests {
         Closed,
     }
 
+    /// The System Activity Governor that the sampler of a [`Harness`] made by
+    /// [`Harness::with_sag`] takes its wake leases from.
+    #[derive(Default)]
+    struct FakeSag {
+        /// Peers of the wake leases handed out, each with the number of battery driver
+        /// `GetStatus` calls made before it.
+        leases: Rc<RefCell<Vec<(zx::EventPair, u32)>>>,
+        /// Called on each request for a wake lease, before it is answered.
+        on_request: Rc<RefCell<Option<Box<dyn Fn()>>>>,
+        /// Fails requests for a wake lease while set.
+        failing: Rc<Cell<bool>>,
+    }
+
+    impl FakeSag {
+        /// Serves the System Activity Governor for as long as the returned task lives, counting
+        /// the driver reads made before each lease from `reads`.
+        fn serve(
+            &self,
+            reads: Rc<Cell<u32>>,
+        ) -> (fsystem::ActivityGovernorProxy, fasync::Task<()>) {
+            let (proxy, mut stream) =
+                fidl::endpoints::create_proxy_and_stream::<fsystem::ActivityGovernorMarker>();
+            let leases = self.leases.clone();
+            let on_request = self.on_request.clone();
+            let failing = self.failing.clone();
+            let server = fasync::Task::local(async move {
+                while let Some(Ok(request)) = stream.next().await {
+                    let (name, responder) = match request {
+                        fsystem::ActivityGovernorRequest::AcquireWakeLease { name, responder } => {
+                            (name, responder)
+                        }
+                        request => panic!("Unexpected SAG request: {request:?}"),
+                    };
+                    assert_eq!(name, SAMPLE_ALARM_ID);
+                    if let Some(on_request) = on_request.borrow().as_ref() {
+                        on_request();
+                    }
+                    if failing.get() {
+                        let _ = responder.send(Err(fsystem::AcquireWakeLeaseError::Internal));
+                        continue;
+                    }
+                    let (lease, peer) = zx::EventPair::create();
+                    leases.borrow_mut().push((peer, reads.get()));
+                    responder.send(Ok(lease)).expect("Failed to send wake lease");
+                }
+            });
+            (proxy, server)
+        }
+    }
+
     /// A cache with a connected battery driver, sampled by a running sampler.
     struct Harness {
         cache: Rc<Cache>,
@@ -2767,11 +2887,24 @@ mod tests {
         /// Samples that wait to be applied, while `Some`. Otherwise each sample is applied as
         /// soon as it is taken.
         queued_samples: Rc<RefCell<Option<Vec<Sample>>>>,
+        /// Hands out no wake lease unless the harness was made with [`Self::with_sag`].
+        sag: FakeSag,
+        sag_server: Option<fasync::Task<()>>,
         _sampler: fasync::Task<()>,
     }
 
     impl Harness {
+        /// A harness whose sampler has no System Activity Governor to take wake leases from.
         fn new(alarms: Alarms) -> Self {
+            Self::build(alarms, false)
+        }
+
+        /// A harness whose sampler takes wake leases from its [`FakeSag`].
+        fn with_sag(alarms: Alarms) -> Self {
+            Self::build(alarms, true)
+        }
+
+        fn build(alarms: Alarms, with_sag: bool) -> Self {
             let cache = Rc::new(Cache::new(battery_subscription(), charger_subscription()));
             let driver_status = Rc::new(RefCell::new(battery_status(LEVEL_PERCENT, VOLTAGE_UV)));
             let reads = Rc::new(Cell::new(0));
@@ -2801,9 +2934,11 @@ mod tests {
             let cache_for_samples = cache.clone();
             let queued_samples = Rc::new(RefCell::new(None::<Vec<Sample>>));
             let queued_for_sampler = queued_samples.clone();
+            let sag = FakeSag::default();
+            let (sag_proxy, sag_server) = with_sag.then(|| sag.serve(reads.clone())).unzip();
             let sampler = fasync::Task::local(async move {
                 cache_for_sampler
-                    .run_sampler(wakeup, move |sample| {
+                    .run_sampler(wakeup, sag_proxy, move |sample| {
                         if let Some(queued) = queued_for_sampler.borrow_mut().as_mut() {
                             queued.push(sample);
                             return;
@@ -2824,8 +2959,15 @@ mod tests {
                 fired_alarms,
                 canceled_alarms,
                 queued_samples,
+                sag,
+                sag_server,
                 _sampler: sampler,
             }
+        }
+
+        /// Closes the channel to the System Activity Governor, as when it has stopped.
+        fn close_sag(&mut self) {
+            drop(self.sag_server.take());
         }
 
         /// Makes samples wait to be applied, as they do on battery-manager's update queue, until
@@ -3486,5 +3628,227 @@ mod tests {
         harness.cache.with_cached(|cached| assert_eq!(cached.battery, Some(&new_driver_status)));
         assert_eq!(harness.reads.get(), 2);
         assert_eq!(harness.changed_notifications.get(), 1);
+    }
+
+    /// Connects a governor to the harness's cache that wakes on `level_percent` and is sampled
+    /// every `SAMPLE_INTERVAL` without waking the system, and completes its first `Watch`.
+    async fn connect_timer_sampled(harness: &Harness) -> fbattery::BatteryProxy {
+        let battery = connect_battery(&harness.cache);
+        let _ = configure(
+            &battery,
+            fbattery::WatchOptions {
+                wake_on: Some(level_only()),
+                max_interval: Some(SAMPLE_INTERVAL.into_nanos()),
+                wake_on_max_interval: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
+        let _ = battery.watch(None).await.unwrap().unwrap();
+        battery
+    }
+
+    /// Verifies that a sample which waited with a timer takes a SAG wake lease before it reads
+    /// the driver and holds it until it has been applied. A governor connection gets a copy only
+    /// when the sample changes a field in its `wake_on`.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_timer_sample_holds_wake_lease() {
+        let harness = Harness::with_sag(Alarms::Working);
+        let battery = connect_timer_sampled(&harness).await;
+
+        // 1. A sample where only `voltage_uv` changed takes its lease before the driver is read,
+        //    and keeps it while it waits to be applied. It does not wake the governor, which
+        //    gets no copy: the lease is released once the sample has been applied.
+        harness.queue_samples();
+        let mut watch = battery.watch(None);
+        *harness.driver_status.borrow_mut() = battery_status(LEVEL_PERCENT, NEW_VOLTAGE_UV);
+        advance(SAMPLE_INTERVAL).await;
+        assert_matches!(TestExecutor::poll_until_stalled(&mut watch).await, Poll::Pending);
+        assert_eq!(harness.reads.get(), 1);
+        assert_eq!(harness.sag.leases.borrow().len(), 1);
+        let (lease_peer, reads_before_lease) = harness.sag.leases.borrow_mut().remove(0);
+        assert_eq!(reads_before_lease, 0);
+        assert!(!is_released(&lease_peer));
+        assert_eq!(harness.apply_queued_samples(), 1);
+        let (status, governor_lease) = watch.await.unwrap().unwrap();
+        assert_eq!(status, battery_status(LEVEL_PERCENT, NEW_VOLTAGE_UV));
+        assert!(governor_lease.is_none());
+        assert!(is_released(&lease_peer));
+
+        // 2. A sample where `level_percent` changed also gives a copy of its lease to the
+        //    governor's `Watch`.
+        let watch = battery.watch(None);
+        *harness.driver_status.borrow_mut() = battery_status(NEW_LEVEL_PERCENT, NEW_VOLTAGE_UV);
+        advance(SAMPLE_INTERVAL).await;
+        let (status, governor_lease) = watch.await.unwrap().unwrap();
+        assert_eq!(status, battery_status(NEW_LEVEL_PERCENT, NEW_VOLTAGE_UV));
+        assert_eq!(harness.reads.get(), 2);
+        assert_eq!(harness.sag.leases.borrow().len(), 1);
+        let (lease_peer, reads_before_lease) = harness.sag.leases.borrow_mut().remove(0);
+        assert_eq!(reads_before_lease, 1);
+        assert!(!is_released(&lease_peer));
+        drop(governor_lease.expect("a `wake_on` change should carry the sample's lease"));
+        assert!(is_released(&lease_peer));
+    }
+
+    /// Verifies that a sample which a wake alarm woke the system for is taken under the alarm's
+    /// lease, and takes none from SAG.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_alarm_sample_takes_no_sag_lease() {
+        let harness = Harness::with_sag(Alarms::Working);
+        let battery = harness.connect(SAMPLE_INTERVAL).await;
+        let watch = battery.watch(None);
+
+        advance(SAMPLE_INTERVAL).await;
+        let (_, wake_lease) = watch.await.unwrap().unwrap();
+        assert!(wake_lease.is_some());
+        assert_eq!(harness.reads.get(), 1);
+        assert!(harness.sag.leases.borrow().is_empty());
+    }
+
+    /// Verifies that a sample for a connection that wakes the system, which waited with a timer
+    /// because its wake alarm failed, takes a SAG wake lease, and that the connection's `Watch`
+    /// carries it.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_sample_after_failed_wake_alarm_takes_sag_lease() {
+        let harness = Harness::with_sag(Alarms::Failing);
+        let battery = harness.connect(SAMPLE_INTERVAL).await;
+        let watch = battery.watch(None);
+
+        advance(SAMPLE_INTERVAL).await;
+        let (_, governor_lease) = watch.await.unwrap().unwrap();
+        assert_eq!(harness.reads.get(), 1);
+        assert_eq!(harness.sag.leases.borrow().len(), 1);
+        let (lease_peer, _) = harness.sag.leases.borrow_mut().remove(0);
+        assert!(!is_released(&lease_peer));
+        drop(governor_lease.expect("a waking sample should carry the sample's lease"));
+        assert!(is_released(&lease_peer));
+    }
+
+    /// Verifies that a timer sample which is overtaken by a driver push is taken again under the
+    /// SAG wake lease it was first taken with.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_overtaken_timer_sample_is_taken_again_under_same_lease() {
+        let harness = Harness::with_sag(Alarms::Working);
+        let mut held_reads = harness.connect_held_driver();
+        let battery = connect_timer_sampled(&harness).await;
+        let watch = battery.watch(None);
+
+        // A sample comes due and the sampler reads the driver. A push arrives before the reply.
+        advance(SAMPLE_INTERVAL).await;
+        let responder = held_reads.next().await;
+        harness.cache.battery_push_arrived(None);
+        responder.send(Ok(&battery_status(LEVEL_PERCENT, NEW_VOLTAGE_UV))).unwrap();
+
+        // The reply is dropped, and the driver is read again under the same lease.
+        let responder = held_reads.next().await;
+        assert_eq!(harness.sag.leases.borrow().len(), 1);
+        assert!(!is_released(&harness.sag.leases.borrow()[0].0));
+        let read_after_push = battery_status(NEW_LEVEL_PERCENT, NEW_VOLTAGE_UV);
+        responder.send(Ok(&read_after_push)).unwrap();
+        let (status, governor_lease) = watch.await.unwrap().unwrap();
+        assert_eq!(status, read_after_push);
+        assert_eq!(harness.reads.get(), 2);
+        assert_eq!(harness.sag.leases.borrow().len(), 1);
+        assert!(!is_released(&harness.sag.leases.borrow()[0].0));
+        drop(governor_lease.expect("a `wake_on` change should carry the sample's lease"));
+        assert!(is_released(&harness.sag.leases.borrow()[0].0));
+    }
+
+    /// Verifies that a driver push which arrives while a timer sample waits for its SAG wake
+    /// lease does not overtake the sample: the driver is read after the push arrived, so the
+    /// reading is applied and the driver is not read a second time.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_push_during_lease_request_does_not_overtake_sample() {
+        let harness = Harness::with_sag(Alarms::Working);
+        let battery = connect_timer_sampled(&harness).await;
+        let watch = battery.watch(None);
+        let cache = harness.cache.clone();
+        *harness.sag.on_request.borrow_mut() = Some(Box::new(move || {
+            let _ = cache.battery_push_arrived(None);
+        }));
+
+        *harness.driver_status.borrow_mut() = battery_status(LEVEL_PERCENT, NEW_VOLTAGE_UV);
+        advance(SAMPLE_INTERVAL).await;
+        let (status, _) = watch.await.unwrap().unwrap();
+        assert_eq!(status, battery_status(LEVEL_PERCENT, NEW_VOLTAGE_UV));
+        let _: Poll<()> = TestExecutor::poll_until_stalled(std::future::pending()).await;
+        assert_eq!(harness.reads.get(), 1);
+        assert_eq!(harness.sag.leases.borrow().len(), 1);
+    }
+
+    /// Verifies that if the connection that was due is served by a driver push while a timer
+    /// sample waits for its SAG wake lease, no sample is taken: the driver is not read, and the
+    /// lease is released.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_push_applied_during_lease_request_serves_sample() {
+        let harness = Harness::with_sag(Alarms::Working);
+        let battery = connect_timer_sampled(&harness).await;
+        let watch = battery.watch(None);
+        let cache = harness.cache.clone();
+        *harness.sag.on_request.borrow_mut() = Some(Box::new(move || {
+            cache.publish_battery(&battery_status(LEVEL_PERCENT, NEW_VOLTAGE_UV), None);
+        }));
+
+        advance(SAMPLE_INTERVAL).await;
+        let (status, _) = watch.await.unwrap().unwrap();
+        assert_eq!(status, battery_status(LEVEL_PERCENT, NEW_VOLTAGE_UV));
+        let _: Poll<()> = TestExecutor::poll_until_stalled(std::future::pending()).await;
+        assert_eq!(harness.reads.get(), 0);
+        assert_eq!(harness.cache.sampling.sample_count.load(Ordering::Relaxed), 0);
+        assert_eq!(harness.sag.leases.borrow().len(), 1);
+        assert!(is_released(&harness.sag.leases.borrow()[0].0));
+    }
+
+    /// Verifies that a timer sample is taken without a wake lease if SAG hands out none, that
+    /// the failure is counted, and that SAG, whose channel is still open, is asked again for the
+    /// next sample.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_timer_sample_is_taken_if_sag_lease_fails() {
+        let harness = Harness::with_sag(Alarms::Working);
+        harness.sag.failing.set(true);
+        let battery = connect_timer_sampled(&harness).await;
+        let watch = battery.watch(None);
+
+        *harness.driver_status.borrow_mut() = battery_status(NEW_LEVEL_PERCENT, VOLTAGE_UV);
+        advance(SAMPLE_INTERVAL).await;
+        let (status, governor_lease) = watch.await.unwrap().unwrap();
+        assert_eq!(status, battery_status(NEW_LEVEL_PERCENT, VOLTAGE_UV));
+        assert!(governor_lease.is_none());
+        assert_eq!(harness.reads.get(), 1);
+        assert!(harness.sag.leases.borrow().is_empty());
+        assert_eq!(harness.cache.sampling.sample_lease_errors.load(Ordering::Relaxed), 1);
+
+        // SAG failed with its channel open, so the next sample asks it again.
+        harness.sag.failing.set(false);
+        let watch = battery.watch(None);
+        *harness.driver_status.borrow_mut() = battery_status(NEW_LEVEL_PERCENT, NEW_VOLTAGE_UV);
+        advance(SAMPLE_INTERVAL).await;
+        let (status, _) = watch.await.unwrap().unwrap();
+        assert_eq!(status, battery_status(NEW_LEVEL_PERCENT, NEW_VOLTAGE_UV));
+        assert_eq!(harness.reads.get(), 2);
+        assert_eq!(harness.sag.leases.borrow().len(), 1);
+        assert_eq!(harness.cache.sampling.sample_lease_errors.load(Ordering::Relaxed), 1);
+    }
+
+    /// Verifies that timer samples are taken without a wake lease once SAG has closed the
+    /// channel, and that only the sample which finds it closed asks SAG and counts a failure.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_timer_samples_stop_asking_closed_sag_for_lease() {
+        let mut harness = Harness::with_sag(Alarms::Working);
+        harness.close_sag();
+        let battery = connect_timer_sampled(&harness).await;
+
+        for (sample, voltage_uv) in [(1, VOLTAGE_UV), (2, NEW_VOLTAGE_UV)] {
+            let watch = battery.watch(None);
+            let driver_status = battery_status(NEW_LEVEL_PERCENT, voltage_uv);
+            *harness.driver_status.borrow_mut() = driver_status.clone();
+            advance(SAMPLE_INTERVAL).await;
+            let (status, governor_lease) = watch.await.unwrap().unwrap();
+            assert_eq!(status, driver_status);
+            assert!(governor_lease.is_none());
+            assert_eq!(harness.reads.get(), sample);
+            assert_eq!(harness.cache.sampling.sample_lease_errors.load(Ordering::Relaxed), 1);
+        }
     }
 }

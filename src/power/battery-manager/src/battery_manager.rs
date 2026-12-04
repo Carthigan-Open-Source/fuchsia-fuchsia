@@ -890,6 +890,8 @@ impl BatteryManager {
             state.battery.record(cached.battery, sample_leased);
             state.charger.record(cached.charger, sample_leased);
         });
+        // Forward any wake lease (from a driver push, wake alarm, or timer sample) so the system
+        // stays awake until watchers handle the update.
         self.update_cached_battery_info(info, wake_lease);
         true
     }

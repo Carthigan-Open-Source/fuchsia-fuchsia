@@ -26,8 +26,8 @@ use fidl_fuchsia_testing as ftesting;
 use fidl_fuchsia_time_alarms as falarms;
 use fidl_test_hardwarepowercontrol as ftest_battery;
 use fuchsia_async as fasync;
-use futures::StreamExt as _;
 use futures::channel::mpsc;
+use futures::{Stream, StreamExt as _};
 use test_case::test_case;
 use test_util::assert_gt;
 
@@ -370,7 +370,8 @@ async fn test_shutdown_offset_scaling() -> Result<()> {
 #[fuchsia::test]
 async fn test_charging_wake_lease() -> Result<()> {
     // 1. Setup realm with suspend_enabled = true
-    let (realm, mut lease_events) = setup_realm(FidlRouteMode::NewOnly, true).await?;
+    let (realm, lease_events) = setup_realm(FidlRouteMode::NewOnly, true).await?;
+    let mut lease_events = without_sample_lease_events(lease_events);
 
     let battery_mgr: fpower::BatteryManagerProxy =
         realm.root.connect_to_protocol_at_exposed_dir()?;
@@ -543,8 +544,30 @@ async fn test_rate_limiter() -> Result<()> {
     Ok(())
 }
 
+/// Name of the wake lease battery-manager holds while it takes a timer sample.
+const SAMPLE_LEASE_NAME: &str = "battery_manager_sample";
+
+/// Whether `event` is for the wake lease of a timer sample.
+fn is_sample_lease_event(event: &LeaseEvent) -> bool {
+    match event {
+        LeaseEvent::Acquired(name) | LeaseEvent::Dropped(name) => name == SAMPLE_LEASE_NAME,
+    }
+}
+
+/// Returns `lease_events` without the events of timer sample wake leases.
+///
+/// battery-manager takes a wake lease for every sample that waits on a timer. When such a sample
+/// falls depends on the fake clock, which runs at the speed of real time until a test pauses it,
+/// so a test that reads lease events with the clock running would otherwise depend on how long
+/// it takes to run.
+fn without_sample_lease_events(
+    lease_events: mpsc::UnboundedReceiver<LeaseEvent>,
+) -> impl Stream<Item = LeaseEvent> + Unpin {
+    lease_events.filter(|event| futures::future::ready(!is_sample_lease_event(event)))
+}
+
 async fn collect_lease_events(
-    lease_events: &mut mpsc::Receiver<LeaseEvent>,
+    lease_events: &mut (impl Stream<Item = LeaseEvent> + Unpin),
     count: usize,
 ) -> Result<Vec<LeaseEvent>> {
     let mut events = Vec::with_capacity(count);
@@ -623,8 +646,9 @@ async fn test_charger_discovery_and_merged_telemetry() -> Result<()> {
 #[fuchsia::test]
 async fn test_charger_operating_modes_and_wake_leases() -> Result<()> {
     let fake_charger = FakeCharger::default_usb_charging();
-    let (realm, mut lease_events) =
+    let (realm, lease_events) =
         setup_realm_with_charger(FidlRouteMode::NewOnly, true, Some(fake_charger.clone())).await?;
+    let mut lease_events = without_sample_lease_events(lease_events);
 
     let battery_mgr: fpower::BatteryManagerProxy =
         realm.root.connect_to_protocol_at_exposed_dir()?;
@@ -717,8 +741,9 @@ async fn test_charger_operating_modes_and_wake_leases() -> Result<()> {
 #[fuchsia::test]
 async fn test_charger_disconnect_fallback() -> Result<()> {
     let fake_charger = FakeCharger::default_usb_charging();
-    let (realm, mut lease_events) =
+    let (realm, lease_events) =
         setup_realm_with_charger(FidlRouteMode::NewOnly, true, Some(fake_charger.clone())).await?;
+    let mut lease_events = without_sample_lease_events(lease_events);
 
     let battery_mgr: fpower::BatteryManagerProxy =
         realm.root.connect_to_protocol_at_exposed_dir()?;
@@ -1295,8 +1320,9 @@ async fn test_charger_plug_resets_average_current() -> Result<()> {
 #[fuchsia::test]
 async fn test_charger_full_retains_wake_lease() -> Result<()> {
     let fake_charger = FakeCharger::default_usb_charging();
-    let (realm, mut lease_events) =
+    let (realm, lease_events) =
         setup_realm_with_charger(FidlRouteMode::NewOnly, true, Some(fake_charger.clone())).await?;
+    let mut lease_events = without_sample_lease_events(lease_events);
 
     let battery_mgr: fpower::BatteryManagerProxy =
         realm.root.connect_to_protocol_at_exposed_dir()?;
@@ -1740,6 +1766,35 @@ async fn test_governor_receives_periodic_samples() -> Result<()> {
         },
     });
     wait_for_inspect_match(&moniker, &sampled).await
+}
+
+/// Verifies that with suspend enabled, battery-manager takes a governor's periodic sample, which
+/// waits with a timer here, under a `battery_manager_sample` wake lease, and releases the lease
+/// once the sample has been handled.
+#[fuchsia::test]
+async fn test_periodic_sample_holds_wake_lease() -> Result<()> {
+    let (realm, lease_events) = setup_realm_with_config(
+        FidlRouteMode::NewOnly,
+        true,
+        None,
+        Some(governor_config_json(FAKE_TELEMETRY_GOVERNOR_URL)?),
+    )
+    .await?;
+    let mut sample_lease_events =
+        lease_events.filter(|event| futures::future::ready(is_sample_lease_event(event)));
+
+    // Connecting starts battery-manager, which then launches its configured governors.
+    let battery_mgr: fpower::BatteryManagerProxy =
+        realm.root.connect_to_protocol_at_exposed_dir()?;
+    let _ = battery_mgr.get_battery_info().await?;
+
+    // The lease of a later sample may be taken before the fake reports this one as dropped, so
+    // only the first event is certain to be this lease's.
+    let acquired = LeaseEvent::Acquired(SAMPLE_LEASE_NAME.to_string());
+    let dropped = LeaseEvent::Dropped(SAMPLE_LEASE_NAME.to_string());
+    assert_eq!(sample_lease_events.next().await, Some(acquired));
+    assert!(sample_lease_events.any(|event| futures::future::ready(event == dropped)).await);
+    Ok(())
 }
 
 /// Verifies that battery-manager arms a 47-second `WakeAlarms` poll when discharging at `<= 1%`

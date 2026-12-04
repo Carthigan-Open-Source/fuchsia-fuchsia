@@ -38,10 +38,6 @@ const CONFIG_DIRECTORY: &str = "config";
 const CONFIG_FILE_NAME: &str = "config.json";
 const SUSPEND_ENABLED_CONFIG: &str = "fuchsia.power.SuspendEnabled";
 
-/// Lease events the fake System Activity Governor buffers before it waits for the test to read
-/// them.
-const LEASE_EVENT_BUFFER: usize = 10;
-
 /// Dictates which battery FIDL protocols are routed from the DriverTestRealm
 /// to the battery manager under test.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,7 +64,7 @@ impl FidlRouteMode {
 pub async fn setup_realm(
     mode: FidlRouteMode,
     suspend_enabled: bool,
-) -> Result<(RealmInstance, mpsc::Receiver<LeaseEvent>)> {
+) -> Result<(RealmInstance, mpsc::UnboundedReceiver<LeaseEvent>)> {
     setup_realm_with_config(mode, suspend_enabled, None, None).await
 }
 
@@ -77,7 +73,7 @@ pub async fn setup_realm_with_charger(
     mode: FidlRouteMode,
     suspend_enabled: bool,
     fake_charger: Option<FakeCharger>,
-) -> Result<(RealmInstance, mpsc::Receiver<LeaseEvent>)> {
+) -> Result<(RealmInstance, mpsc::UnboundedReceiver<LeaseEvent>)> {
     setup_realm_with_config(mode, suspend_enabled, fake_charger, None).await
 }
 
@@ -88,7 +84,7 @@ pub async fn setup_realm_with_config(
     suspend_enabled: bool,
     fake_charger: Option<FakeCharger>,
     config_json: Option<String>,
-) -> Result<(RealmInstance, mpsc::Receiver<LeaseEvent>)> {
+) -> Result<(RealmInstance, mpsc::UnboundedReceiver<LeaseEvent>)> {
     setup_realm_full(mode, suspend_enabled, fake_charger, config_json, None).await
 }
 
@@ -97,7 +93,7 @@ pub async fn setup_realm_with_wake_alarms(
     mode: FidlRouteMode,
     suspend_enabled: bool,
     wake_alarms: mpsc::UnboundedSender<WakeAlarmEvent>,
-) -> Result<(RealmInstance, mpsc::Receiver<LeaseEvent>)> {
+) -> Result<(RealmInstance, mpsc::UnboundedReceiver<LeaseEvent>)> {
     setup_realm_full(mode, suspend_enabled, None, None, Some(wake_alarms)).await
 }
 
@@ -107,11 +103,13 @@ async fn setup_realm_full(
     fake_charger: Option<FakeCharger>,
     config_json: Option<String>,
     wake_alarms: Option<mpsc::UnboundedSender<WakeAlarmEvent>>,
-) -> Result<(RealmInstance, mpsc::Receiver<LeaseEvent>)> {
+) -> Result<(RealmInstance, mpsc::UnboundedReceiver<LeaseEvent>)> {
     let builder = RealmBuilder::new().await?;
     builder.driver_test_realm_setup().await?;
 
-    let (lease_events, lease_event_receiver) = mpsc::channel(LEASE_EVENT_BUFFER);
+    // Unbounded, so that the fake never waits for a test that does not read lease events before
+    // it answers battery-manager.
+    let (lease_events, lease_event_receiver) = mpsc::unbounded();
     let fake_sag = builder
         .add_local_child(
             "fake_sag",

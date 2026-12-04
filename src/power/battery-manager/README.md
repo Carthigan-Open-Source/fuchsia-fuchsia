@@ -64,7 +64,10 @@ per-field votes are surfaced via Inspect rather than `ChargeControlState.governo
 - `governors/<child_name>`: `url`, `state` (`stopped`, `running`, or `paused`),
   and `restarts`.
 - `governor_telemetry`: per-governor `battery_sample_interval` and
-  `charger_sample_interval` votes, `wakeup`, and `sample_count`.
+  `charger_sample_interval` votes, `wakeup`, `sample_count`, and
+  `sample_lease_errors` (requests to SAG for a sample's wake lease that failed;
+  the sample is then taken without one, and SAG is not asked again once it has
+  closed the channel).
 - `thermal_limiter`: `client_type`, `status`, `thermal_state`, and `restarts`
   (present when `thermal_charge_limits` is configured).
 
