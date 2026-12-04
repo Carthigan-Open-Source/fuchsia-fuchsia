@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <string>
 #include <string_view>
@@ -78,6 +79,24 @@ void WriteKmsg(int fd, std::string_view msg) {
               SyscallSucceedsWithValue(static_cast<ssize_t>(msg.size())));
 }
 
+// Polls `SYSLOG_ACTION_READ_ALL` until `predicate(snapshot)` returns true or `deadline` expires.
+template <typename Predicate>
+void WaitForSyslogReadAll(std::chrono::steady_clock::time_point deadline, Predicate &&predicate) {
+  int buf_size = klogctl(SYSLOG_ACTION_SIZE_BUFFER, nullptr, 0);
+  ASSERT_THAT(buf_size, SyscallSucceedsWithValue(::testing::Gt(0)));
+  std::string buf(static_cast<size_t>(buf_size), '\0');
+
+  while (std::chrono::steady_clock::now() < deadline) {
+    int n = klogctl(SYSLOG_ACTION_READ_ALL, buf.data(), static_cast<int>(buf.size()));
+    ASSERT_THAT(n, SyscallSucceedsWithValue(::testing::Ge(0)));
+    if (predicate(std::string_view(buf.data(), static_cast<size_t>(n)))) {
+      return;
+    }
+    usleep(1000);
+  }
+  FAIL() << "Timed out waiting for SYSLOG_ACTION_READ_ALL condition";
+}
+
 int RemainingTimeoutMs(std::chrono::steady_clock::time_point deadline) {
   auto now = std::chrono::steady_clock::now();
   auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
@@ -135,6 +154,75 @@ TEST_F(SyslogTest, SyslogReadAll) {
       FAIL();
     }
   } while (!cpp23::contains(buf, "Hello from the read-all test"));
+}
+
+// Parses a single `syslog(2)` line (`<prefix>[optional timestamp] body`) into `*prefix` and
+// `*body`.
+bool ParseSyslogLine(std::string_view line, unsigned int *prefix, std::string_view *body) {
+  if (line.size() < 3 || line.front() != '<') {
+    return false;
+  }
+  const char *ptr = line.data() + 1;
+  const char *end = line.data() + line.size();
+  auto [next, ec] = std::from_chars(ptr, end, *prefix);
+  if (ec != std::errc() || next == ptr || next >= end || *next != '>') {
+    return false;
+  }
+  std::string_view rest(next + 1, static_cast<size_t>(end - (next + 1)));
+  if (rest.starts_with('[')) {
+    size_t close = rest.find("] ");
+    if (close == std::string_view::npos) {
+      return false;
+    }
+    rest.remove_prefix(close + 2);
+  }
+  *body = rest;
+  return true;
+}
+
+TEST_F(SyslogTest, SyslogKmsgPrefixAndLevel) {
+  fbl::unique_fd kmsg_fd(open("/dev/kmsg", O_WRONLY));
+  ASSERT_TRUE(kmsg_fd.is_valid()) << strerror(errno);
+
+  const std::string tag = MakeUniqueTag("SyslogKmsgPrefix");
+  struct Case {
+    unsigned int level;
+    std::string body;
+    bool found = false;
+  };
+  Case cases[] = {
+      {.level = 6, .body = tag + ": info"},
+      {.level = 5, .body = tag + ": notice"},
+      {.level = 2, .body = tag + ": crit"},
+  };
+  for (const auto &c : cases) {
+    ASSERT_NO_FATAL_FAILURE(
+        WriteKmsg(kmsg_fd.get(), "<" + std::to_string(c.level) + ">" + c.body + "\n"));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(WaitForSyslogReadAll(
+      std::chrono::steady_clock::now() + std::chrono::seconds(5), [&](std::string_view remaining) {
+        while (!remaining.empty()) {
+          size_t nl = remaining.find('\n');
+          std::string_view line =
+              nl == std::string_view::npos ? remaining : remaining.substr(0, nl);
+          remaining.remove_prefix(nl == std::string_view::npos ? remaining.size() : nl + 1);
+          for (auto &c : cases) {
+            if (!c.found && cpp23::contains(line, c.body)) {
+              unsigned int prefix = 0;
+              std::string_view parsed_body;
+              if (ParseSyslogLine(line, &prefix, &parsed_body)) {
+                EXPECT_EQ(prefix & 7u, c.level) << "Line: " << line;
+                EXPECT_EQ(parsed_body, c.body) << "Line: " << line;
+              } else {
+                ADD_FAILURE() << "Unexpected line: " << line;
+              }
+              c.found = true;
+            }
+          }
+        }
+        return cases[0].found && cases[1].found && cases[2].found;
+      }));
 }
 
 TEST_F(SyslogTest, Read) {

@@ -34,8 +34,8 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 const BUFFER_SIZE: i32 = 1_049_000;
 
-const NANOS_PER_SECOND: i64 = 1_000_000_000;
-const MICROS_PER_NANOSECOND: i64 = 1_000;
+const NANOS_PER_MICROSECOND: u64 = 1_000;
+const MICROS_PER_SECOND: u64 = 1_000_000;
 
 #[derive(Default)]
 pub struct Syslog {
@@ -131,7 +131,8 @@ pub struct GrantedSyslog<'a> {
 impl GrantedSyslog<'_> {
     pub fn read(&self, out: &mut dyn OutputBuffer) -> Result<i32, Errno> {
         let mut subscription = self.syscall_subscription.lock();
-        if let Some(log) = subscription.try_next()? {
+        if let Some(record) = subscription.try_next()? {
+            let log = record.format_syslog_line();
             let size_to_write = cmp::min(log.len(), out.available() as usize);
             out.write(&log[..size_to_write])?;
             return Ok(size_to_write as i32);
@@ -148,7 +149,8 @@ impl GrantedSyslog<'_> {
         current_task: &CurrentTask,
         out: &mut dyn OutputBuffer,
     ) -> Result<i32, Errno> {
-        let mut write_log = |log: Vec<u8>| {
+        let mut write_log = |record: SyslogRecord| {
+            let log = record.format_syslog_line();
             let size_to_write = cmp::min(log.len(), out.available() as usize);
             out.write(&log[..size_to_write])?;
             Ok(size_to_write as i32)
@@ -179,7 +181,7 @@ impl GrantedSyslog<'_> {
         let mut subscription = LogSubscription::snapshot(kernel)?;
         let mut buffer = ResultBuffer::new(out.available());
         while let Some(log_result) = subscription.next() {
-            buffer.push(log_result?);
+            buffer.push(log_result?.format_syslog_line());
         }
         let result: Vec<u8> = buffer.into();
         out.write(result.as_slice())?;
@@ -197,10 +199,43 @@ impl GrantedSyslog<'_> {
     }
 }
 
+/// Structured log entry decoded from a Fuchsia diagnostics FXT record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SyslogRecord {
+    /// Linux syslog priority level (`0..=7`).
+    pub(crate) level: KmsgLevel,
+    /// Monotonic timestamp in microseconds (clamped to `0` if negative after suspend adjustment).
+    pub(crate) timestamp_us: u64,
+    /// Formatted message body without a leading `<level>[secs.us] ` prefix or trailing `\n`.
+    pub(crate) message: Vec<u8>,
+}
+
+impl SyslogRecord {
+    /// Byte length of the line produced by [`Self::format_syslog_line`].
+    fn syslog_line_len(&self) -> usize {
+        let time_secs = self.timestamp_us / MICROS_PER_SECOND;
+        let secs_digits = (time_secs.checked_ilog10().unwrap_or(0) as usize + 1).max(5);
+        // "<L>[" (4) + secs (at least 5 digits) + ".UUUUUU] " (9) + message + "\n" (1)
+        4 + secs_digits + 9 + self.message.len() + 1
+    }
+
+    /// Formats the record in `syslog(2)` / `/proc/kmsg` format (`<level>[secs.us] body\n`).
+    pub(crate) fn format_syslog_line(&self) -> Vec<u8> {
+        let time_secs = self.timestamp_us / MICROS_PER_SECOND;
+        let time_fract = self.timestamp_us % MICROS_PER_SECOND;
+        let mut buf = Vec::with_capacity(self.syslog_line_len());
+        write!(buf, "<{}>[{time_secs:05}.{time_fract:06}] ", self.level as u8)
+            .expect("writing to Vec<u8> cannot fail");
+        buf.extend_from_slice(&self.message);
+        buf.push(b'\n');
+        buf
+    }
+}
+
 #[derive(Debug)]
 pub struct LogSubscription {
-    pending: Option<Vec<u8>>,
-    receiver: mpsc::Receiver<Result<Vec<u8>, Errno>>,
+    pending: Option<SyslogRecord>,
+    receiver: mpsc::Receiver<Result<SyslogRecord, Errno>>,
     waiters: Arc<WaitQueue>,
 }
 
@@ -210,15 +245,15 @@ impl LogSubscription {
     }
 
     pub fn available(&mut self) -> Result<usize, Errno> {
-        if let Some(log) = &self.pending {
-            return Ok(log.len());
+        if let Some(record) = &self.pending {
+            return Ok(record.syslog_line_len());
         }
         match self.try_next() {
             Err(err) if err == EAGAIN => Ok(0),
             Err(err) => Err(err),
-            Ok(Some(log)) => {
-                let size = log.len();
-                self.pending.replace(log);
+            Ok(Some(record)) => {
+                let size = record.syslog_line_len();
+                self.pending.replace(record);
                 return Ok(size);
             }
             Ok(None) => Ok(0),
@@ -266,7 +301,7 @@ impl LogSubscription {
         Ok(Self { receiver, waiters, pending: Default::default() })
     }
 
-    fn try_next(&mut self) -> Result<Option<Vec<u8>>, Errno> {
+    pub(crate) fn try_next(&mut self) -> Result<Option<SyslogRecord>, Errno> {
         if let Some(value) = self.pending.take() {
             return Ok(Some(value));
         }
@@ -289,7 +324,6 @@ struct LogIterator {
     vmo_buf: Vec<u8>,
     vmo_offset: usize,
     vmo_len: usize,
-    formatted_buf: Vec<u8>,
     state: Arc<LockDepMutex<TimelineEstimator<DefaultFetcher>, SyslogStateLock>>,
     tags: std::collections::HashMap<u64, String>,
 }
@@ -325,13 +359,12 @@ impl LogIterator {
             vmo_buf: Vec::new(),
             vmo_offset: 0,
             vmo_len: 0,
-            formatted_buf: Vec::new(),
             state: syslog.state.clone(),
             tags: std::collections::HashMap::new(),
         })
     }
 
-    fn get_next(&mut self) -> Result<Option<Vec<u8>>, Errno> {
+    fn get_next(&mut self) -> Result<Option<SyslogRecord>, Errno> {
         loop {
             // Process remaining FXT records in the current VMO buffer.
             while self.vmo_offset < self.vmo_len {
@@ -395,15 +428,14 @@ impl LogIterator {
                 let component_name =
                     self.tags.get(&actual_tag).map(|s| s.as_str()).unwrap_or("unknown");
 
-                if let Some(log) = format_fxt_record(
+                if let Some(record) = parse_fxt_record(
                     header,
                     timestamp,
                     component_name,
                     arguments_buffer,
                     &self.state,
-                    &mut self.formatted_buf,
-                )? {
-                    return Ok(Some(log));
+                ) {
+                    return Ok(Some(record));
                 }
             }
 
@@ -448,18 +480,10 @@ impl LogIterator {
 }
 
 impl Iterator for LogIterator {
-    type Item = Result<Vec<u8>, Errno>;
+    type Item = Result<SyslogRecord, Errno>;
 
-    fn next(&mut self) -> Option<Result<Vec<u8>, Errno>> {
+    fn next(&mut self) -> Option<Result<SyslogRecord, Errno>> {
         self.get_next().transpose()
-    }
-}
-
-impl Iterator for LogSubscription {
-    type Item = Result<Vec<u8>, Errno>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.try_next().transpose()
     }
 }
 
@@ -557,28 +581,29 @@ fn moniker_to_component_name(moniker_str: &str) -> String {
     }
 }
 
-fn format_fxt_record<'a, T: TimeFetcher>(
+fn parse_fxt_record<'a, T: TimeFetcher>(
     header: Header,
     timestamp: zx::BootInstant,
     component_name: &str,
     arguments_buffer: &'a [u8],
     state: &Arc<LockDepMutex<TimelineEstimator<T>, SyslogStateLock>>,
-    formatted_buf: &mut Vec<u8>,
-) -> Result<Option<Vec<u8>>, Errno> {
+) -> Option<SyslogRecord> {
     let mut tags = SmallVec::<[std::borrow::Cow<'a, str>; 4]>::new();
+    let mut other_args = SmallVec::<[(std::borrow::Cow<'a, str>, Value<'a>); 4]>::new();
     let mut message: Option<std::borrow::Cow<'a, str>> = None;
     let mut pid: Option<u64> = None;
 
     let mut args_slice = arguments_buffer;
     while !args_slice.is_empty() {
-        let (arg, rem) = diagnostics_log_encoding::parse::parse_argument(args_slice)
-            .map_err(|_| errno!(EIO, "Error parsing FXT argument"))?;
+        let Ok((arg, rem)) = diagnostics_log_encoding::parse::parse_argument(args_slice) else {
+            return None;
+        };
         args_slice = rem;
         match arg {
             Argument::Tag(t) => {
                 // TODO(b/299533466): remove this.
                 if t.contains("fxlogcat") {
-                    return Ok(None);
+                    return None;
                 }
                 tags.push(t);
             }
@@ -588,22 +613,25 @@ fn format_fxt_record<'a, T: TimeFetcher>(
             Argument::Pid(p) => {
                 pid = Some(p.raw_koid());
             }
+            Argument::Other { name, value } => {
+                other_args.push((name, value));
+            }
             _ => {}
         }
     }
 
     let (level, msg_slice) = match message.as_deref().and_then(|msg| extract_level(msg.as_bytes()))
     {
-        Some((lvl, rem)) => (lvl as u8, rem),
+        Some((lvl, rem)) => (lvl, rem),
         None => {
             let raw_sev = header.severity();
             let sev = Severity::from(raw_sev);
             let lvl = match sev {
-                Severity::Trace | Severity::Debug => KmsgLevel::Debug as u8,
-                Severity::Info => KmsgLevel::Info as u8,
-                Severity::Warn => KmsgLevel::Warning as u8,
-                Severity::Error => KmsgLevel::Error as u8,
-                Severity::Fatal => KmsgLevel::Critical as u8,
+                Severity::Trace | Severity::Debug => KmsgLevel::Debug,
+                Severity::Info => KmsgLevel::Info,
+                Severity::Warn => KmsgLevel::Warning,
+                Severity::Error => KmsgLevel::Error,
+                Severity::Fatal => KmsgLevel::Critical,
             };
             (lvl, message.as_deref().map(|m| m.as_bytes()).unwrap_or(b""))
         }
@@ -614,66 +642,62 @@ fn format_fxt_record<'a, T: TimeFetcher>(
     // when the log message was generated and when Starnix is forwarding the log message, this will
     // be different from the *actual* offset prior to suspension.
     let time = state.lock().boot_time_to_monotonic_time(timestamp);
-    let time_nanos = time.into_nanos();
-    let time_secs = time_nanos / NANOS_PER_SECOND;
-    // Microsecond-level precision fractional time.
-    let time_fract = (time_nanos % NANOS_PER_SECOND) / MICROS_PER_NANOSECOND;
+    let time_nanos = time.into_nanos().max(0) as u64;
+    let timestamp_us = time_nanos / NANOS_PER_MICROSECOND;
 
-    formatted_buf.clear();
-    write!(formatted_buf, "<{level}>[{time_secs:05}.{time_fract:06}] {component_name}")
-        .map_err(|_| errno!(EIO))?;
-
-    match pid {
-        Some(p) => write!(formatted_buf, "[{p}]: ").map_err(|_| errno!(EIO))?,
-        None => write!(formatted_buf, ": ").map_err(|_| errno!(EIO))?,
-    }
-
-    for (i, tag) in tags.iter().enumerate() {
-        if i != 0 {
-            write!(formatted_buf, ",").map_err(|_| errno!(EIO))?;
+    let is_kmsg = tags.iter().any(|t| t.as_ref() == "kmsg");
+    let mut body = if is_kmsg {
+        // Userspace writes to `/dev/kmsg` are re-emitted with the `kmsg` tag; omit the Starnix
+        // moniker/pid/tags prefix so `/dev/kmsg` writes round-trip cleanly.
+        Vec::with_capacity(msg_slice.len())
+    } else {
+        let mut body = Vec::with_capacity(component_name.len() + msg_slice.len() + 32);
+        body.extend_from_slice(component_name.as_bytes());
+        match pid {
+            Some(p) => write!(body, "[{p}]: ").expect("writing to Vec<u8> cannot fail"),
+            None => body.extend_from_slice(b": "),
         }
-        write!(formatted_buf, "{tag}").map_err(|_| errno!(EIO))?;
-    }
-    if !tags.is_empty() {
-        write!(formatted_buf, ": ").map_err(|_| errno!(EIO))?;
-    }
-
-    formatted_buf.extend_from_slice(msg_slice);
-
-    // Second pass for structured payload keys
-    let mut args_slice = arguments_buffer;
-    while !args_slice.is_empty() {
-        let (arg, rem) = diagnostics_log_encoding::parse::parse_argument(args_slice)
-            .map_err(|_| errno!(EIO, "Error parsing FXT argument"))?;
-        args_slice = rem;
-        if let Argument::Other { name, value } = arg {
-            match value {
-                Value::SignedInt(v) => {
-                    write!(formatted_buf, " {name}={v}").map_err(|_| errno!(EIO))?;
-                }
-                Value::UnsignedInt(v) => {
-                    write!(formatted_buf, " {name}={v}").map_err(|_| errno!(EIO))?;
-                }
-                Value::Floating(v) => {
-                    write!(formatted_buf, " {name}={v}").map_err(|_| errno!(EIO))?;
-                }
-                Value::Text(v) => {
-                    write!(formatted_buf, " {name}={v}").map_err(|_| errno!(EIO))?;
-                }
-                Value::Boolean(v) => {
-                    write!(formatted_buf, " {name}={v}").map_err(|_| errno!(EIO))?;
-                }
+        for (i, tag) in tags.iter().enumerate() {
+            if i != 0 {
+                body.push(b',');
             }
+            body.extend_from_slice(tag.as_bytes());
         }
+        if !tags.is_empty() {
+            body.extend_from_slice(b": ");
+        }
+        body
+    };
+
+    body.extend_from_slice(msg_slice);
+
+    for (name, value) in other_args {
+        match value {
+            Value::SignedInt(v) => write!(body, " {name}={v}"),
+            Value::UnsignedInt(v) => write!(body, " {name}={v}"),
+            Value::Floating(v) => write!(body, " {name}={v}"),
+            Value::Text(v) => write!(body, " {name}={v}"),
+            Value::Boolean(v) => write!(body, " {name}={v}"),
+        }
+        .expect("writing to Vec<u8> cannot fail");
     }
 
-    formatted_buf.push(b'\n');
-    Ok(Some(formatted_buf.clone()))
+    Some(SyslogRecord { level, timestamp_us, message: body })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diagnostics_log_encoding::Record;
+    use diagnostics_log_encoding::encode::{Encoder, EncoderOpts, ResizableBuffer};
+    use std::io::Cursor;
+
+    fn encode_fxt_record(record: Record<'_>) -> Vec<u8> {
+        let mut encoder =
+            Encoder::new(Cursor::new(ResizableBuffer::default()), EncoderOpts::default());
+        encoder.write_record(record).expect("encode FXT record");
+        encoder.take().into_inner().into_inner()
+    }
 
     #[test]
     fn test_result_buffer() {
@@ -750,5 +774,150 @@ mod tests {
         assert_eq!(moniker_to_component_name("/"), "<root>");
         assert_eq!(moniker_to_component_name("."), "<root>");
         assert_eq!(moniker_to_component_name("<component_manager>"), "klog");
+    }
+
+    #[test]
+    fn test_parse_fxt_record_non_kmsg_and_negative_timestamp() {
+        struct FixedFetcher {
+            boot_nanos: i64,
+            mono_nanos: i64,
+        }
+
+        impl TimeFetcher for FixedFetcher {
+            fn get_monotonic(&self) -> zx::MonotonicInstant {
+                zx::MonotonicInstant::from_nanos(self.mono_nanos)
+            }
+
+            fn get_boot(&self) -> zx::BootInstant {
+                zx::BootInstant::from_nanos(self.boot_nanos)
+            }
+        }
+
+        let parse_record =
+            |component: &str,
+             state: &Arc<LockDepMutex<TimelineEstimator<FixedFetcher>, SyslogStateLock>>,
+             record: Record<'_>|
+             -> SyslogRecord {
+                let bytes = encode_fxt_record(record);
+                let (header, after_header) =
+                    Header::read_from_prefix(&bytes).expect("valid FXT header");
+                let (timestamp_raw, _) =
+                    i64::read_from_prefix(after_header).expect("valid FXT timestamp");
+                parse_fxt_record(
+                    header,
+                    zx::BootInstant::from_nanos(timestamp_raw),
+                    component,
+                    &bytes[16..],
+                    state,
+                )
+                .expect("record not filtered")
+            };
+
+        let zero_offset_state = Arc::new(LockDepMutex::new(TimelineEstimator::new(FixedFetcher {
+            boot_nanos: 10_000_000_000,
+            mono_nanos: 10_000_000_000,
+        })));
+
+        // Non-kmsg record preserves component name, pid, comma-separated tags, and payload keys.
+        let parsed_net = parse_record(
+            "netstack",
+            &zero_offset_state,
+            Record {
+                timestamp: zx::BootInstant::from_nanos(2_958_000_000),
+                severity: Severity::Info as u8,
+                arguments: vec![
+                    Argument::pid(zx::Koid::from_raw(42)),
+                    Argument::tag("net"),
+                    Argument::tag("dhcp"),
+                    Argument::message("up"),
+                    Argument::new("iface", "eth0"),
+                ],
+            },
+        );
+        assert_eq!(
+            parsed_net,
+            SyslogRecord {
+                level: KmsgLevel::Info,
+                timestamp_us: 2_958_000,
+                message: b"netstack[42]: net,dhcp: up iface=eth0".to_vec(),
+            }
+        );
+        assert_eq!(
+            parsed_net.format_syslog_line(),
+            b"<6>[00002.958000] netstack[42]: net,dhcp: up iface=eth0\n"
+        );
+
+        // Post-suspend negative monotonic timestamp clamps to 0 us; `kmsg`-tagged records omit
+        // synthetic component/PID/tag prefixes (including extra task-info tags before `"kmsg"`).
+        let suspend_offset_state =
+            Arc::new(LockDepMutex::new(TimelineEstimator::new(FixedFetcher {
+                boot_nanos: 10_000_000_000,
+                mono_nanos: 1_000_000_000,
+            })));
+        let parsed_neg = parse_record(
+            "klog",
+            &suspend_offset_state,
+            Record {
+                timestamp: zx::BootInstant::from_nanos(2_234_000_000),
+                severity: Severity::Error as u8,
+                arguments: vec![
+                    Argument::pid(zx::Koid::from_raw(99)),
+                    Argument::tag("1:1[init]"),
+                    Argument::tag("kmsg"),
+                    Argument::message("early error"),
+                ],
+            },
+        );
+        assert_eq!(
+            parsed_neg,
+            SyslogRecord {
+                level: KmsgLevel::Error,
+                timestamp_us: 0,
+                message: b"early error".to_vec(),
+            }
+        );
+        assert_eq!(parsed_neg.format_syslog_line(), b"<3>[00000.000000] early error\n");
+
+        // Embedded `<N>` prefixes on `kmsg` records (emitted by `DevKmsg::write` for
+        // Emergency/Alert/Critical/Notice) override the FXT severity and are stripped from body.
+        let parsed_embedded = parse_record(
+            "klog",
+            &zero_offset_state,
+            Record {
+                timestamp: zx::BootInstant::from_nanos(2_958_000_000),
+                severity: Severity::Info as u8,
+                arguments: vec![
+                    Argument::pid(zx::Koid::from_raw(99)),
+                    Argument::tag("1:1[init]"),
+                    Argument::tag("kmsg"),
+                    Argument::message("<5>notice msg"),
+                ],
+            },
+        );
+        assert_eq!(
+            parsed_embedded,
+            SyslogRecord {
+                level: KmsgLevel::Notice,
+                timestamp_us: 2_958_000,
+                message: b"notice msg".to_vec(),
+            }
+        );
+        assert_eq!(parsed_embedded.format_syslog_line(), b"<5>[00002.958000] notice msg\n");
+    }
+
+    #[test]
+    fn test_syslog_record_format_and_len() {
+        for (level, timestamp_us, message, expected) in [
+            (KmsgLevel::Emergency, 0, b"".as_slice(), b"<0>[00000.000000] \n".as_slice()),
+            (KmsgLevel::Notice, 10, b"hi", b"<5>[00000.000010] hi\n"),
+            (KmsgLevel::Info, 99_999_999_999, b"five", b"<6>[99999.999999] five\n"),
+            (KmsgLevel::Warning, 100_000_000_000, b"six", b"<4>[100000.000000] six\n"),
+            (KmsgLevel::Debug, 12_345_678_901_234, b"long", b"<7>[12345678.901234] long\n"),
+        ] {
+            let record = SyslogRecord { level, timestamp_us, message: message.to_vec() };
+            let formatted = record.format_syslog_line();
+            assert_eq!(formatted, expected);
+            assert_eq!(record.syslog_line_len(), formatted.len());
+        }
     }
 }

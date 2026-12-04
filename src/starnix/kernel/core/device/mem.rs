@@ -339,9 +339,9 @@ impl FileOps for DevKmsg {
         data: &mut dyn OutputBuffer,
     ) -> Result<usize, Errno> {
         file.blocking_op(current_task, FdEvents::POLLIN | FdEvents::POLLHUP, None, || {
-            match self.0.as_ref().unwrap().lock().next() {
-                Some(Ok(log)) => data.write(&log),
-                Some(Err(err)) => Err(err),
+            let record = self.0.as_ref().unwrap().lock().try_next()?;
+            match record {
+                Some(record) => data.write(&record.format_syslog_line()),
                 None => Ok(0),
             }
         })
