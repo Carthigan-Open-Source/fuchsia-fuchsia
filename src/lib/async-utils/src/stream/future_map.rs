@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use futures::stream::{FusedStream, Stream};
 use futures::Future;
+use futures::stream::{FusedStream, Stream};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::pin::Pin;
@@ -16,6 +16,7 @@ use std::task::{Context, Poll};
 /// FutureMap yields items of type Fut::Output.
 pub struct FutureMap<K, Fut> {
     inner: HashMap<K, Pin<Box<Fut>>>,
+    /// `true` if the most recent `poll_next` returned `Poll::Ready(None)`.
     is_terminated: bool,
 }
 
@@ -35,13 +36,11 @@ impl<K: Eq + Hash + Unpin, Fut: Future> FutureMap<K, Fut> {
 
     /// Insert a future identified by `key` to the map.
     ///
-    /// This method will not call `poll` on the submitted stream. The caller must ensure
+    /// This method will not call `poll` on the submitted future. The caller must ensure
     /// that `poll_next` is called in order to receive wake-up notifications for the given
-    /// stream.
+    /// future.
     pub fn insert(&mut self, key: K, future: Fut) -> Option<Pin<Box<Fut>>> {
-        let Self { inner, is_terminated } = self;
-        *is_terminated = false;
-        inner.insert(key, Box::new(future).into())
+        self.inner.insert(key, Box::new(future).into())
     }
 
     /// Returns `true` if the `FutureMap` contains `key`.
@@ -57,6 +56,10 @@ impl<K: Eq + Hash + Unpin, Fut: Future> FutureMap<K, Fut> {
     /// Provide mutable access to the inner hashmap.
     /// This is safe as if the future were being polled, we would not be able to access a mutable
     /// reference to self to pass to this method.
+    ///
+    /// Like [`insert`](Self::insert), adding a future directly to the returned map does not call
+    /// `poll` on it. The caller must ensure that `poll_next` is called in order to receive wake-up
+    /// notifications for newly inserted futures.
     pub fn inner(&mut self) -> &mut HashMap<K, Pin<Box<Fut>>> {
         &mut self.inner
     }
@@ -73,6 +76,7 @@ impl<K: Clone + Eq + Hash + Unpin, Fut: Future> Stream for FutureMap<K, Fut> {
             *is_terminated = true;
             Poll::Ready(None)
         } else {
+            *is_terminated = false;
             match inner.iter_mut().find_map(|(key, future)| match Pin::new(future).poll(cx) {
                 Poll::Ready(req) => Some((key.clone(), req)),
                 Poll::Pending => None,
@@ -88,9 +92,18 @@ impl<K: Clone + Eq + Hash + Unpin, Fut: Future> Stream for FutureMap<K, Fut> {
 }
 
 impl<K: Clone + Eq + Hash + Unpin, Fut: Future> FusedStream for FutureMap<K, Fut> {
+    /// Returns `true` if and only if the most recent `poll_next` call returned `Poll::Ready(None)`
+    /// and the map is currently empty.
+    ///
+    /// Inserting a future into a terminated map via [`FutureMap::insert`] or [`FutureMap::inner`]
+    /// immediately makes `is_terminated()` return `false` so callers such as `futures::select!`
+    /// resume polling it. Removing that unpolled entry restores `true`; removing an entry after the
+    /// map has been polled keeps `is_terminated()` `false` until the next `Poll::Ready(None)`.
     fn is_terminated(&self) -> bool {
-        let Self { inner: _, is_terminated } = self;
-        *is_terminated
+        let Self { inner, is_terminated } = self;
+        // Futures can be added after termination via `inner()` or `insert()`, so a non-empty map
+        // is never considered terminated.
+        *is_terminated && inner.is_empty()
     }
 }
 
@@ -120,11 +133,15 @@ mod test {
     //!   * Elements are never duplicated
     use super::*;
     use crate::stream::WithTag;
-    use futures::channel::oneshot;
-    use futures::StreamExt;
+    use assert_matches::assert_matches;
+    use futures::channel::{mpsc, oneshot};
+    use futures::{StreamExt, select};
+    use futures_test::task::new_count_waker;
     use proptest::prelude::*;
     use std::collections::HashSet;
     use std::fmt::Debug;
+    use std::task::Waker;
+    use test_case::test_case;
 
     /// Possible actions to take in evaluating the stream
     enum Event<K> {
@@ -244,5 +261,208 @@ mod test {
                 prop_assert!(!futures.contains_key(&k), "All futures should now have been removed");
             }
         }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum InsertMode {
+        Insert,
+        InnerEntry,
+    }
+
+    impl InsertMode {
+        fn insert(
+            self,
+            map: &mut FutureMap<u64, oneshot::Receiver<u64>>,
+            key: u64,
+            future: oneshot::Receiver<u64>,
+        ) {
+            match self {
+                Self::Insert => assert_matches!(map.insert(key, future), None),
+                Self::InnerEntry => {
+                    let _ = map.inner().entry(key).or_insert_with(|| Box::pin(future));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_map_terminates_and_inner_reads_preserve_terminated() {
+        let (waker, count) = new_count_waker();
+        let mut context = Context::from_waker(&waker);
+        let mut futures = FutureMap::<u64, oneshot::Receiver<u64>>::new();
+
+        // A freshly created map is empty, not yet terminated, and observing `inner()` does not
+        // change that.
+        assert!(!futures.is_terminated());
+        assert!(futures.inner().is_empty());
+        assert!(!futures.is_terminated());
+
+        // Polling an empty map yields `None` and transitions it to terminated.
+        assert_eq!(futures.poll_next_unpin(&mut context), Poll::Ready(None));
+        assert!(futures.is_terminated());
+
+        // Non-inserting operations through `inner()` or `remove()` leave it terminated.
+        assert!(futures.inner().is_empty());
+        assert_matches!(futures.inner().get(&0), None);
+        assert_matches!(futures.remove(&0), None);
+        assert!(futures.is_terminated());
+
+        // Subsequent polls keep returning `None` and stay terminated.
+        assert_eq!(futures.poll_next_unpin(&mut context), Poll::Ready(None));
+        assert!(futures.is_terminated());
+        assert_eq!(count.get(), 0);
+    }
+
+    #[test_case(InsertMode::Insert ; "insert")]
+    #[test_case(InsertMode::InnerEntry ; "inner_entry")]
+    fn is_terminated_tracks_repopulation_and_drain(mode: InsertMode) {
+        let (waker, count) = new_count_waker();
+        let mut context = Context::from_waker(&waker);
+        let mut futures = FutureMap::<u64, oneshot::Receiver<u64>>::new();
+
+        // Exhaust the empty map first.
+        assert_eq!(futures.poll_next_unpin(&mut context), Poll::Ready(None));
+        assert!(futures.is_terminated());
+
+        // Insert a future that is already ready. Even though the map was previously terminated,
+        // `is_terminated()` becomes `false` immediately.
+        let (sender_ready, receiver_ready) = oneshot::channel();
+        sender_ready.send(10).expect("receiver is alive");
+        mode.insert(&mut futures, 1, receiver_ready);
+        assert!(!futures.is_terminated());
+
+        // Polling yields the ready value and removes it from the map. Because `poll_next` yielded
+        // `Some`, `is_terminated()` must remain `false` until the subsequent `Poll::Ready(None)`.
+        assert_eq!(futures.poll_next_unpin(&mut context), Poll::Ready(Some(Ok(10))));
+        assert!(!futures.contains_key(&1));
+        assert!(futures.inner().is_empty());
+        assert!(!futures.is_terminated());
+
+        assert_eq!(futures.poll_next_unpin(&mut context), Poll::Ready(None));
+        assert!(futures.is_terminated());
+
+        // Re-insert a pending future after the second termination.
+        let (sender_pending, receiver_pending) = oneshot::channel();
+        mode.insert(&mut futures, 2, receiver_pending);
+        assert!(!futures.is_terminated());
+
+        assert_eq!(futures.poll_next_unpin(&mut context), Poll::Pending);
+        assert!(!futures.is_terminated());
+        assert_eq!(count.get(), 0);
+
+        sender_pending.send(20).expect("receiver is alive");
+        assert_eq!(count.get(), 1);
+        assert_eq!(futures.poll_next_unpin(&mut context), Poll::Ready(Some(Ok(20))));
+        assert!(!futures.contains_key(&2));
+        assert!(!futures.is_terminated());
+
+        assert_eq!(futures.poll_next_unpin(&mut context), Poll::Ready(None));
+        assert!(futures.is_terminated());
+
+        // Inserting and removing before polling leaves the already-terminated map terminated.
+        let (_sender_cancelled, receiver_cancelled) = oneshot::channel();
+        mode.insert(&mut futures, 3, receiver_cancelled);
+        assert!(!futures.is_terminated());
+        assert_matches!(futures.remove(&3), Some(_));
+        assert!(futures.is_terminated());
+
+        // Inserting, polling pending, then removing leaves the map active until the next `None`.
+        let (_sender_removed, receiver_removed) = oneshot::channel();
+        mode.insert(&mut futures, 4, receiver_removed);
+        assert_eq!(futures.poll_next_unpin(&mut context), Poll::Pending);
+        assert_matches!(futures.remove(&4), Some(_));
+        assert!(!futures.is_terminated());
+        assert_eq!(futures.poll_next_unpin(&mut context), Poll::Ready(None));
+        assert!(futures.is_terminated());
+    }
+
+    #[test_case(InsertMode::Insert ; "insert")]
+    #[test_case(InsertMode::InnerEntry ; "inner_entry")]
+    fn select_polls_futures_inserted_after_termination(mode: InsertMode) {
+        #[derive(Debug, PartialEq)]
+        enum StreamEvent {
+            Item(u64),
+            Terminated,
+        }
+
+        let (command_sender, mut command_receiver) =
+            mpsc::unbounded::<(u64, oneshot::Receiver<u64>)>();
+        let (event_sender, mut event_receiver) = mpsc::unbounded::<StreamEvent>();
+
+        let mut loop_future = Box::pin(async move {
+            let mut futures = FutureMap::new();
+            loop {
+                select! {
+                    command = command_receiver.next() => match command {
+                        Some((key, future)) => mode.insert(&mut futures, key, future),
+                        None => break,
+                    },
+                    item = futures.next() => match item {
+                        Some(result) => {
+                            let value = result.expect("oneshot sender did not drop");
+                            event_sender.unbounded_send(StreamEvent::Item(value)).unwrap();
+                        }
+                        None => {
+                            event_sender.unbounded_send(StreamEvent::Terminated).unwrap();
+                        }
+                    },
+                }
+            }
+            assert!(futures.inner().is_empty());
+            assert!(futures.is_terminated());
+        });
+
+        let (waker, count) = new_count_waker();
+        let mut context = Context::from_waker(&waker);
+
+        let drain_events = |receiver: &mut mpsc::UnboundedReceiver<StreamEvent>| {
+            let mut drained = Vec::new();
+            let mut noop_context = Context::from_waker(Waker::noop());
+            while let Poll::Ready(Some(event)) = receiver.poll_next_unpin(&mut noop_context) {
+                drained.push(event);
+            }
+            drained
+        };
+
+        // Initial poll drains the empty `FutureMap` once, marking it terminated.
+        assert_eq!(loop_future.as_mut().poll(&mut context), Poll::Pending);
+        assert_eq!(drain_events(&mut event_receiver), vec![StreamEvent::Terminated]);
+
+        // Re-polling while idle must not re-yield `None`.
+        assert_eq!(loop_future.as_mut().poll(&mut context), Poll::Pending);
+        assert_eq!(drain_events(&mut event_receiver), vec![]);
+
+        // Insert a pending future after termination; completing it wakes the `select!` loop,
+        // yields its output, and subsequently yields `None` once the map is empty again.
+        let (sender_one, receiver_one) = oneshot::channel();
+        command_sender.unbounded_send((1, receiver_one)).unwrap();
+        assert_eq!(loop_future.as_mut().poll(&mut context), Poll::Pending);
+        assert_eq!(drain_events(&mut event_receiver), vec![]);
+
+        let wakes_before = count.get();
+        sender_one.send(42).expect("receiver is alive");
+        assert!(count.get() > wakes_before, "completing future must wake select! task");
+
+        assert_eq!(loop_future.as_mut().poll(&mut context), Poll::Pending);
+        assert_eq!(
+            drain_events(&mut event_receiver),
+            vec![StreamEvent::Item(42), StreamEvent::Terminated]
+        );
+
+        // Insert a second (already-ready) future after the second termination; `select!` must
+        // wake, yield it, and re-terminate rather than staying stuck terminated.
+        let (sender_two, receiver_two) = oneshot::channel();
+        sender_two.send(99).expect("receiver is alive");
+        command_sender.unbounded_send((2, receiver_two)).unwrap();
+
+        assert_eq!(loop_future.as_mut().poll(&mut context), Poll::Pending);
+        assert_eq!(
+            drain_events(&mut event_receiver),
+            vec![StreamEvent::Item(99), StreamEvent::Terminated]
+        );
+
+        // Shut down the command channel and check the map is empty and terminated.
+        drop(command_sender);
+        assert_eq!(loop_future.as_mut().poll(&mut context), Poll::Ready(()));
     }
 }
