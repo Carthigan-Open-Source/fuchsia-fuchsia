@@ -1243,9 +1243,7 @@ group("wlan_development") {
 }
 
 group("wlan_core") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/connectivity/wlan/wlandevicemonitor",
-  ]
+  deps = []
 }
 
 group("wlan_fullmac_support") {

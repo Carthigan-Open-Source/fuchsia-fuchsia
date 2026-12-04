@@ -2,35 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
 group("tests") {
   testonly = true
   deps = [ ":wlandevicemonitor-tests" ]
-}
-
-# Kept in GN above the sentinel because `wlandevicemonitor_component` packages
-# `:wlan_metrics_registry`, which in Bazel is a `rustc_library` alias rather
-# than a package resource target. Bazel defines an equivalent
-# `fx_component_manifest` so that `:wlandevicemonitor_config` refers to the same
-# label in both builds.
-# TODO(https://fxbug.dev/42173544): fuchsia_component_manifest will soon be unnecessary and can
-#                        folded into the component
-fuchsia_component_manifest("wlandevicemonitor-manifest") {
-  component_name = "wlandevicemonitor"
-  manifest = "meta/wlandevicemonitor.cml"
-}
-
-fuchsia_component("wlandevicemonitor_component") {
-  cm_label = ":wlandevicemonitor-manifest"
-  deps = [
-    ":bin",
-    ":wlan_metrics_registry",
-  ]
-}
-
-fuchsia_package("wlandevicemonitor") {
-  deps = [ ":wlandevicemonitor_component" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -167,6 +141,20 @@ fuchsia_unittest_package("wlandevicemonitor-tests") {
     ":*",
     "//src/connectivity/wlan:*",
   ]
+}
+
+fuchsia_component_manifest("wlandevicemonitor-manifest") {
+  component_name = "wlandevicemonitor"
+  manifest = "meta/wlandevicemonitor.cml"
+}
+
+fuchsia_component("wlandevicemonitor_component") {
+  cm_label = ":wlandevicemonitor-manifest"
+  visibility = [
+    ":*",
+    "//src/connectivity/wlan/tests/helpers/realm-factory:*",
+  ]
+  deps = [ ":bin" ]
 }
 
 fuchsia_structured_config_rust_lib("wlandevicemonitor_config") {

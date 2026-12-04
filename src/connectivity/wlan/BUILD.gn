@@ -26,7 +26,6 @@ group("drivers") {
 group("packages") {
   deps = [
     "wlancfg",
-    "wlandevicemonitor",
     "//src/connectivity/location/regulatory_region",
   ]
 }
