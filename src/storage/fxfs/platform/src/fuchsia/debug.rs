@@ -692,7 +692,7 @@ fn remove_volume(debug_dir: &LazyPseudoDirectory<FxfsDebugInfo>, name: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fuchsia::layer_pager::TestVmoLayerPager;
+    use crate::fuchsia::driver_pager::TestVmoDriverPager;
     use crate::fuchsia::testing::{TestFixture, open_dir_checked};
     use crate::fuchsia::volume::MemoryPressureConfig;
     use fidl::endpoints::create_proxy;
@@ -1147,7 +1147,7 @@ mod tests {
     async fn test_debug_directory_remote_volume_entries_lazy_and_live() {
         let device = DeviceHolder::new(FakeDevice::new(16384, 512));
         let fs = FxFilesystemBuilder::new()
-            .layer_pager(Some(TestVmoLayerPager::new()))
+            .driver_pager(Some(TestVmoDriverPager::new()))
             .format(device)
             .await
             .unwrap();

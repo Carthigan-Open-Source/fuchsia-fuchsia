@@ -95,10 +95,10 @@ pub trait PowerManager: Send + Sync {
     fn watch_battery(self: Arc<Self>) -> BoxStream<'static, (bool, Option<WakeLease>)>;
 }
 
-/// Services registration of layer files with a platform-specific layer pager.
+/// Services registration of files with a platform-specific driver pager.
 #[async_trait]
-pub trait LayerPager: Send + Sync + 'static {
-    /// Registers `handle` (and `unwrapped_key`, if encrypted) with the layer pager and returns a
+pub trait DriverPager: Send + Sync + 'static {
+    /// Registers `handle` (and `unwrapped_key`, if encrypted) with the driver pager and returns a
     /// paged `LayerObject`.
     ///
     /// Returns `Ok(None)` if the layer is not eligible for paging (e.g. empty layers or layers
@@ -338,7 +338,7 @@ pub struct FxFilesystemBuilder {
     on_new_store: Option<Box<dyn Fn(&ObjectStore) + Send + Sync>>,
     fsck_after_every_transaction: bool,
     fsck_before_open: Option<Box<dyn Fn(&FsckIssue) + Send + Sync>>,
-    layer_pager: Option<Arc<dyn LayerPager>>,
+    driver_pager: Option<Arc<dyn DriverPager>>,
 }
 
 impl FxFilesystemBuilder {
@@ -351,7 +351,7 @@ impl FxFilesystemBuilder {
             on_new_store: None,
             fsck_after_every_transaction: false,
             fsck_before_open: None,
-            layer_pager: None,
+            driver_pager: None,
         }
     }
 
@@ -481,8 +481,8 @@ impl FxFilesystemBuilder {
         self
     }
 
-    pub fn layer_pager(mut self, layer_pager: Option<Arc<dyn LayerPager>>) -> Self {
-        self.layer_pager = layer_pager;
+    pub fn driver_pager(mut self, driver_pager: Option<Arc<dyn DriverPager>>) -> Self {
+        self.driver_pager = driver_pager;
         self
     }
 
@@ -573,7 +573,7 @@ impl FxFilesystemBuilder {
                 completed_transactions: metrics::detail().create_uint("completed_transactions", 0),
                 options: filesystem_options,
                 transaction_limiter: TransactionConcurrencyLimiter::new(MAX_IN_FLIGHT_TRANSACTIONS),
-                layer_pager: self.layer_pager,
+                driver_pager: self.driver_pager,
                 _stores_node: metrics::register_fs(move || {
                     let weak = weak.clone();
                     Box::pin(async move {
@@ -711,7 +711,7 @@ pub struct FxFilesystem {
     // The "stores" node in the Inspect tree.
     _stores_node: LazyNode,
 
-    layer_pager: Option<Arc<dyn LayerPager>>,
+    driver_pager: Option<Arc<dyn DriverPager>>,
 
     // NOTE: This *must* go last so that when users take the device from a closed filesystem, the
     // filesystem has dropped all other members first (Rust drops members in declaration order).
@@ -732,8 +732,8 @@ impl FxFilesystem {
         self.objects.root_parent_store()
     }
 
-    pub fn layer_pager(&self) -> Option<&Arc<dyn LayerPager>> {
-        self.layer_pager.as_ref()
+    pub fn driver_pager(&self) -> Option<&Arc<dyn DriverPager>> {
+        self.driver_pager.as_ref()
     }
 
     pub async fn close(&self) -> Result<(), Error> {
@@ -946,7 +946,7 @@ pub trait Filesystem: TransactionSink + Send + Sync + 'static {
     }
 
     /// Returns the layer pager if one is configured for this filesystem.
-    fn layer_pager(&self) -> Option<&Arc<dyn LayerPager>> {
+    fn driver_pager(&self) -> Option<&Arc<dyn DriverPager>> {
         None
     }
 
@@ -1074,8 +1074,8 @@ impl Filesystem for FxFilesystem {
         self
     }
 
-    fn layer_pager(&self) -> Option<&Arc<dyn LayerPager>> {
-        self.layer_pager()
+    fn driver_pager(&self) -> Option<&Arc<dyn DriverPager>> {
+        self.driver_pager()
     }
 
     fn queue_tombstone_object(&self, store_object_id: u64, object_id: u64) {

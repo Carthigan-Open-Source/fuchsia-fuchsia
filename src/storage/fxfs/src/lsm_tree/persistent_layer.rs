@@ -1242,9 +1242,9 @@ impl<K: Key, V: LayerValue> PersistentLayer<K, V> {
         handle: DataObjectHandle<ObjectStore>,
         unwrapped_key: Option<UnwrappedKey>,
     ) -> Result<Arc<dyn Layer<K, V>>, Error> {
-        let layer_object: Arc<dyn LayerObject> = if let Some(layer_pager) =
-            handle.store().filesystem().layer_pager()
-            && let Some(paged) = layer_pager.open_layer(&handle, unwrapped_key.as_ref()).await?
+        let layer_object: Arc<dyn LayerObject> = if let Some(driver_pager) =
+            handle.store().filesystem().driver_pager()
+            && let Some(paged) = driver_pager.open_layer(&handle, unwrapped_key.as_ref()).await?
         {
             drop(unwrapped_key);
             paged
@@ -1821,7 +1821,7 @@ mod tests {
         BlockSize, BloomFilterOptions, FxfsError, LayerData, NUM_HEADER_BLOCKS, PersistentLayer,
         PersistentLayerWriter, SyncPersistentLayer,
     };
-    use crate::filesystem::{FxFilesystemBuilder, LayerPager, MAX_BLOCK_SIZE};
+    use crate::filesystem::{DriverPager, FxFilesystemBuilder, MAX_BLOCK_SIZE};
     use crate::lsm_tree::LayerIterator;
     use crate::lsm_tree::testing::TestKey;
     use crate::lsm_tree::types::{
@@ -3239,12 +3239,12 @@ mod tests {
         }
     }
 
-    struct FakeLayerPager {
+    struct FakeDriverPager {
         return_paged: AtomicBool,
         calls: Mutex<Vec<(u64, bool)>>,
     }
 
-    impl FakeLayerPager {
+    impl FakeDriverPager {
         fn new(return_paged: bool) -> Self {
             Self { return_paged: AtomicBool::new(return_paged), calls: Mutex::new(Vec::new()) }
         }
@@ -3255,7 +3255,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl LayerPager for FakeLayerPager {
+    impl DriverPager for FakeDriverPager {
         async fn open_layer(
             &self,
             handle: &DataObjectHandle<ObjectStore>,
@@ -3285,10 +3285,10 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_open_handle_encrypted_with_layer_pager() {
-        let pager = Arc::new(FakeLayerPager::new(true));
+    async fn test_open_handle_encrypted_with_driver_pager() {
+        let pager = Arc::new(FakeDriverPager::new(true));
         let fs = FxFilesystemBuilder::new()
-            .layer_pager(Some(pager.clone()))
+            .driver_pager(Some(pager.clone()))
             .format(DeviceHolder::new(FakeDevice::new(8192, 512)))
             .await
             .expect("format failed");
@@ -3318,7 +3318,7 @@ mod tests {
         let child_id = child.object_id();
         transaction.commit().await.expect("commit failed");
 
-        // Flush opens the encrypted layer via FakeLayerPager::open_layer returning Ok(Some(...)),
+        // Flush opens the encrypted layer via FakeDriverPager::open_layer returning Ok(Some(...)),
         // taking the SyncPersistentLayer / open_from_slice path without calling read_aligned.
         pager.take_calls();
         store.flush().await.expect("flush failed");
@@ -3336,7 +3336,7 @@ mod tests {
         store.tree().clear_cache();
         assert!(store.tree().find(&ObjectKey::object(child_id)).await.unwrap().is_some());
 
-        // Returning Ok(None) from LayerPager::open_layer falls back to EncryptedLayerObject.
+        // Returning Ok(None) from DriverPager::open_layer falls back to EncryptedLayerObject.
         pager.return_paged.store(false, Ordering::Relaxed);
         store.lock().await.expect("lock failed");
         store.unlock(crypt).await.expect("unlock failed");

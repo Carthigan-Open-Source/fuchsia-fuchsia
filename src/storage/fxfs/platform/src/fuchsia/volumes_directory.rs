@@ -1624,8 +1624,8 @@ impl PagerDirtyByteCount {
 mod tests {
     use super::{Mode, serve_startup_volume_proxy};
     use crate::fuchsia::RemoteCrypt;
+    use crate::fuchsia::driver_pager::TestVmoDriverPager;
     use crate::fuchsia::fxblob::testing::new_blob_fixture;
-    use crate::fuchsia::layer_pager::TestVmoLayerPager;
     use crate::fuchsia::memory_pressure::MemoryPressureLevel;
     use crate::fuchsia::testing::{
         self, TestFixture, close_file_checked, open_dir_checked, open_file_checked,
@@ -4351,7 +4351,7 @@ mod tests {
     async fn test_setup_with_blocks(block_count: u64) -> (OpenFxFilesystem, Arc<VolumesDirectory>) {
         let device = DeviceHolder::new(FakeDevice::new(block_count, 512));
         let filesystem = FxFilesystemBuilder::new()
-            .layer_pager(Some(TestVmoLayerPager::new()))
+            .driver_pager(Some(TestVmoDriverPager::new()))
             .format(device)
             .await
             .unwrap();
@@ -4705,7 +4705,7 @@ mod tests {
         // Reopen the filesystem; "dirty_file" is in the journal and not yet in a persistent layer.
         device.reopen(false);
         let filesystem = FxFilesystemBuilder::new()
-            .layer_pager(Some(TestVmoLayerPager::new()))
+            .driver_pager(Some(TestVmoDriverPager::new()))
             .open(device)
             .await
             .expect("open failed");
@@ -4894,7 +4894,7 @@ mod tests {
 
         let device = DeviceHolder::new(FakeDevice::new(8192, 512));
         let filesystem = FxFilesystemBuilder::new()
-            .layer_pager(Some(TestVmoLayerPager::new()))
+            .driver_pager(Some(TestVmoDriverPager::new()))
             .format(device)
             .await
             .unwrap();
@@ -5134,7 +5134,7 @@ mod tests {
 
         let device = DeviceHolder::new(FakeDevice::new(16384, 512));
         let filesystem = FxFilesystemBuilder::new()
-            .layer_pager(Some(TestVmoLayerPager::new()))
+            .driver_pager(Some(TestVmoDriverPager::new()))
             .format(device)
             .await
             .unwrap();

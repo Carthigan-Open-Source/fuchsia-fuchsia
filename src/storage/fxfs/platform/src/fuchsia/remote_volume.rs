@@ -1728,7 +1728,7 @@ impl FsInspectVolume for FxRemoteVolume {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fuchsia::layer_pager::TestVmoLayerPager;
+    use crate::fuchsia::driver_pager::TestVmoDriverPager;
     use fidl::endpoints::create_proxy;
     use fxfs::filesystem::{FxFilesystemBuilder, OpenFxFilesystem};
     use fxfs::fsck;
@@ -1750,7 +1750,7 @@ mod tests {
     use vmo_layer::VmoLayerObject;
 
     fn new_test_fs_builder() -> FxFilesystemBuilder {
-        FxFilesystemBuilder::new().layer_pager(Some(TestVmoLayerPager::new()))
+        FxFilesystemBuilder::new().driver_pager(Some(TestVmoDriverPager::new()))
     }
 
     #[fuchsia::test]
@@ -2896,7 +2896,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_get_layer_set_requires_vmo_backed_layers_and_rejects_missing_handle() {
-        // Without a `LayerPager`, persistent layers have no backing VMO and `get_layer_set` fails
+        // Without a `DriverPager`, persistent layers have no backing VMO and `get_layer_set` fails
         // with `FxfsError::NotSupported`.
         {
             let device = DeviceHolder::new(FakeDevice::new(16384, 512));

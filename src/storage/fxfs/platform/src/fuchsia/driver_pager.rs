@@ -8,7 +8,7 @@ use fidl_fuchsia_storage_block as fblock;
 use fuchsia_async as fasync;
 use futures::lock::Mutex as AsyncMutex;
 use fxfs::errors::FxfsError;
-use fxfs::filesystem::LayerPager;
+use fxfs::filesystem::DriverPager;
 use fxfs::object_handle::{LayerObject, ObjectHandle, ReadObjectHandle};
 use fxfs::object_store::{DataObjectHandle, FileExtent, ObjectStore};
 use fxfs_crypto::UnwrappedKey;
@@ -127,13 +127,13 @@ impl Drop for PagedLayerObject {
 }
 
 /// Services registration of layer files with a pager backed by the block mapping driver.
-pub struct LayerPagerImpl {
+pub struct DriverPagerImpl {
     mapper_session: fblock::MapperSessionProxy,
     sender: Arc<AsyncMutex<AsyncSender<RawMappingCommand>>>,
     scope: fasync::Scope,
 }
 
-impl LayerPagerImpl {
+impl DriverPagerImpl {
     pub async fn new(mapper_proxy: &fblock::MapperProxy) -> Result<Self, Error> {
         let mapping_vmo = zx::Vmo::create(MAPPING_VMO_SIZE)?;
         let sender = AsyncSender::<RawMappingCommand>::new(
@@ -153,7 +153,7 @@ impl LayerPagerImpl {
         Ok(Self {
             mapper_session,
             sender: Arc::new(AsyncMutex::new(sender)),
-            scope: fasync::Scope::new_with_name("layer_pager"),
+            scope: fasync::Scope::new_with_name("driver_pager"),
         })
     }
 
@@ -228,7 +228,7 @@ impl LayerPagerImpl {
 }
 
 #[async_trait]
-impl LayerPager for LayerPagerImpl {
+impl DriverPager for DriverPagerImpl {
     async fn open_layer(
         &self,
         handle: &DataObjectHandle<ObjectStore>,
@@ -322,18 +322,18 @@ mod test_pager {
         }
     }
 
-    /// Test-only `LayerPager` backed by copied `zx::Vmo`s for unit tests on non-mapper
+    /// Test-only `DriverPager` backed by copied `zx::Vmo`s for unit tests on non-mapper
     /// `FakeDevice`s.
-    pub struct TestVmoLayerPager;
+    pub struct TestVmoDriverPager;
 
-    impl TestVmoLayerPager {
+    impl TestVmoDriverPager {
         pub fn new() -> Arc<Self> {
             Arc::new(Self)
         }
     }
 
     #[async_trait]
-    impl LayerPager for TestVmoLayerPager {
+    impl DriverPager for TestVmoDriverPager {
         async fn open_layer(
             &self,
             handle: &DataObjectHandle<ObjectStore>,
@@ -382,7 +382,7 @@ mod test_pager {
 }
 
 #[cfg(any(test, feature = "testing"))]
-pub use test_pager::TestVmoLayerPager;
+pub use test_pager::TestVmoDriverPager;
 
 #[cfg(test)]
 mod tests {
@@ -405,9 +405,9 @@ mod tests {
         let start_dev = 10 * mapping::BLOCK_SIZE;
 
         let client_task = async move {
-            let layer_pager = LayerPagerImpl::new(&mapper_proxy).await.expect("new failed");
+            let driver_pager = DriverPagerImpl::new(&mapper_proxy).await.expect("new failed");
             let file_extents = [FileExtent::new(0, start_dev..(start_dev + large_len)).unwrap()];
-            let (key, _vmo) = layer_pager
+            let (key, _vmo) = driver_pager
                 .register_layer(large_len, &file_extents, None)
                 .await
                 .expect("register_layer failed");
@@ -554,7 +554,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_layer_pager_open_layer() {
+    async fn test_driver_pager_open_layer() {
         let (mapper_proxy, mut mapper_stream) =
             fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
 
@@ -562,7 +562,7 @@ mod tests {
         let vmo_data = [0xa5u8; 4096];
 
         let client_task = async move {
-            let layer_pager = LayerPagerImpl::new(&mapper_proxy).await.expect("new failed");
+            let driver_pager = DriverPagerImpl::new(&mapper_proxy).await.expect("new failed");
 
             // Empty (size == 0) layer returns Ok(None) without registering with the mapper.
             let fs = FxFilesystem::new_empty(DeviceHolder::new(FakeDevice::new(8192, 512)))
@@ -579,7 +579,7 @@ mod tests {
                     .expect("create_object failed");
             txn.commit().await.expect("commit failed");
             assert!(
-                layer_pager
+                driver_pager
                     .open_layer(&empty_handle, None)
                     .await
                     .expect("open_layer failed")
@@ -601,7 +601,7 @@ mod tests {
             handle.write_or_append(Some(0), write_buf.as_ref()).await.expect("write failed");
 
             let unwrapped_key = UnwrappedKey::new(key_bytes.to_vec());
-            let paged = layer_pager
+            let paged = driver_pager
                 .open_layer(&handle, Some(&unwrapped_key))
                 .await
                 .expect("open_layer failed")

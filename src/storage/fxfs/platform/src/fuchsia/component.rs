@@ -4,8 +4,8 @@
 
 use crate::fuchsia::crash_report::{FsckCrashReporter, FsckIssueCollector, FsckScope};
 use crate::fuchsia::debug::create_debug_directory;
+use crate::fuchsia::driver_pager::DriverPagerImpl;
 use crate::fuchsia::errors::map_to_status;
-use crate::fuchsia::layer_pager::LayerPagerImpl;
 use crate::fuchsia::memory_pressure::MemoryPressureMonitor;
 use crate::fuchsia::power::FuchsiaPowerManager;
 use crate::fuchsia::volume::MemoryPressureConfig;
@@ -33,7 +33,7 @@ use fuchsia_component_client::connect_to_protocol;
 use futures::TryStreamExt;
 use futures::lock::Mutex;
 use fxfs::filesystem::{
-    FxFilesystem, FxFilesystemBuilder, LayerPager, MIN_BLOCK_SIZE, OpenFxFilesystem, mkfs,
+    DriverPager, FxFilesystem, FxFilesystemBuilder, MIN_BLOCK_SIZE, OpenFxFilesystem, mkfs,
 };
 use fxfs::log::*;
 use fxfs::object_store::volume::root_volume;
@@ -340,26 +340,26 @@ impl Component {
     ) -> Result<(), Error> {
         let block_proxy = device.into_proxy();
         let (mapper_proxy, server_end) = fidl::endpoints::create_proxy::<fblock::MapperMarker>();
-        let layer_pager = match block_proxy.connect_mapper(server_end).await {
-            Ok(Ok(())) => match LayerPagerImpl::new(&mapper_proxy).await {
+        let driver_pager = match block_proxy.connect_mapper(server_end).await {
+            Ok(Ok(())) => match DriverPagerImpl::new(&mapper_proxy).await {
                 Ok(pager) => {
-                    info!("Connected to mapper; layer files will be pager-backed");
-                    Some(Arc::new(pager) as Arc<dyn LayerPager>)
+                    info!("Connected to mapper; layer and fsverity files will be driver-paged");
+                    Some(Arc::new(pager) as Arc<dyn DriverPager>)
                 }
                 Err(error) => {
                     warn!(
                         error:?;
-                        "Failed to initialize layer pager; falling back to direct reads"
+                        "Failed to initialize driver pager; falling back to Fxfs reads"
                     );
                     None
                 }
             },
             Ok(Err(status)) => {
-                info!(status:?; "Device does not support Mapper; layer files will be direct read");
+                info!(status:?; "Device does not support Mapper; using Fxfs reads");
                 None
             }
             Err(error) => {
-                warn!(error:?; "Failed to connect mapper; layer files will be direct read");
+                warn!(error:?; "Failed to connect mapper; using Fxfs reads");
                 None
             }
         };
@@ -376,7 +376,7 @@ impl Component {
             .inline_crypto_enabled(options.inline_crypto_enabled.unwrap_or(false))
             .barriers_enabled(options.barriers_enabled.unwrap_or(false))
             .allow_type3_blobs(options.allow_type3_blobs.unwrap_or(false))
-            .layer_pager(layer_pager)
+            .driver_pager(driver_pager)
             .power_manager(FuchsiaPowerManager::new());
         if let Some(collector) = fsck_collector {
             builder = builder.fsck_before_open_on_error(collector.on_error());

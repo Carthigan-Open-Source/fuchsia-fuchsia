@@ -1029,7 +1029,7 @@ mod tests {
         let fs = &test_volume.volume().store.filesystem;
         assert!(fs.is_remote());
         assert_ne!(fs.block_size().get(), 0);
-        assert!(fs.layer_pager().is_none());
+        assert!(fs.driver_pager().is_none());
         assert!(!fs.options().read_only);
         assert!(!fs.image_builder_mode());
         assert!(fs.metadata_reservation().is_none());

@@ -23,7 +23,7 @@ use fxfs::object_store::{
     SetExtendedAttributeMode, StoreObjectHandle, StoreOptions,
 };
 use fxfs_crypto::Crypt;
-use fxfs_platform_testing::fuchsia::layer_pager::TestVmoLayerPager;
+use fxfs_platform_testing::fuchsia::driver_pager::TestVmoDriverPager;
 use fxfs_platform_testing::fuchsia::volume::MemoryPressureConfig;
 use fxfs_platform_testing::fuchsia::volumes_directory::VolumesDirectory;
 use refaults_vmo::PageFaultCounter;
@@ -553,7 +553,7 @@ impl MountedVolume {
             .spawn(move || {
                 fasync::LocalExecutor::default().run_singlethreaded(async move {
                     let filesystem = FxFilesystemBuilder::new()
-                        .layer_pager(Some(TestVmoLayerPager::new()))
+                        .driver_pager(Some(TestVmoDriverPager::new()))
                         .format(DeviceHolder::new(FakeDevice::new(16384, 512)))
                         .await
                         .expect("format filesystem failed");
