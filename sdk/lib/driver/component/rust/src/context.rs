@@ -13,6 +13,7 @@ use namespace::Namespace;
 use zx::Status;
 
 use fdf::AsyncDispatcher;
+use fidl_fuchsia_logger::LogSinkMarker;
 use fidl_next_fuchsia_component_runner::ComponentNamespaceEntry;
 use fidl_next_fuchsia_driver_framework::{HealthAlert, Node as FidlNode, NodePropertyEntry2};
 use fidl_next_fuchsia_io as fio_next;
@@ -288,15 +289,22 @@ impl DriverContext {
         })
     }
 
-    pub(crate) fn start_logging(&self, driver_name: &str) -> Result<(), Status> {
-        let log_client = match self.incoming.connect_protocol() {
-            Ok(log_client) => log_client,
-            Err(err) => {
-                eprintln!(
-                    "Error connecting to log sink proxy at driver startup: {err}. Continuing without logging."
-                );
-                return Ok(());
-            }
+    pub(crate) fn start_logging(
+        &self,
+        driver_name: &str,
+        log_sink: Option<fidl::endpoints::ClientEnd<LogSinkMarker>>,
+    ) -> Result<(), Status> {
+        let log_client = match log_sink {
+            Some(log_client) => log_client,
+            None => match self.incoming.connect_protocol() {
+                Ok(log_client) => log_client,
+                Err(err) => {
+                    eprintln!(
+                        "Error connecting to log sink proxy at driver startup: {err}. Continuing without logging."
+                    );
+                    return Ok(());
+                }
+            },
         };
 
         if let Err(e) = driver_diagnostics_log::initialize(
@@ -311,8 +319,8 @@ impl DriverContext {
 }
 
 /// Converts a `fidl_next::ClientEnd` into a legacy `fidl::endpoints::ClientEnd` over a Zircon
-/// channel for APIs like `namespace::Namespace` that still accept `fidl_fuchsia_io` endpoints.
-fn into_legacy_client_end<P, M: fidl::endpoints::ProtocolMarker>(
+/// channel for APIs that still accept legacy FIDL endpoints.
+pub(crate) fn into_legacy_client_end<P, M: fidl::endpoints::ProtocolMarker>(
     client_end: fidl_next::ClientEnd<P, zx::Channel>,
 ) -> fidl::endpoints::ClientEnd<M> {
     fidl::endpoints::ClientEnd::new(client_end.into_untyped())

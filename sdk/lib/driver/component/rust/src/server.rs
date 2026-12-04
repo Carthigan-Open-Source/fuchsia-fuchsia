@@ -22,13 +22,14 @@ use fdf::{
     DriverHandle, fdf_handle_t,
 };
 use fdf_fidl::DriverChannel;
+use fidl_fuchsia_logger::LogSinkMarker;
 use fidl_next::{FromWire, Request, Responder, Server, ServerDispatcher, ServerEnd};
 use fidl_next_fuchsia_component_runner as fcr_next;
 use fidl_next_fuchsia_driver_framework::{
     self as df_next, Driver as DriverProtocol, DriverLocalServerHandler, HealthCheckError, driver,
 };
 
-use crate::context::StartArgs;
+use crate::context::{StartArgs, into_legacy_client_end};
 use crate::health::{HealthAlertReporter, run_health_check};
 use crate::{Driver, DriverContext, DriverError};
 use fdf_sys::fdf_dispatcher_get_current_dispatcher;
@@ -36,12 +37,16 @@ use fuchsia_async::LocalExecutorBuilder;
 
 /// Extracts only the fields of `fuchsia.driver.framework/DriverStartArgs` consumed by
 /// [`DriverContext`] directly from the decoded wire table, avoiding natural-type conversion of
-/// unused fields (`symbols`, `url`, `program`, `node_offers`, `log_sink`, and
+/// unused fields (`symbols`, `url`, `program`, `node_offers`, and
 /// `PowerElementArgs.control_client`). Dropping the remaining wire tables closes any untaken
 /// handles.
 fn extract_start_args(
     mut wire: df_next::wire::DriverStartArgs<'_>,
-) -> (Option<Vec<fcr_next::ComponentNamespaceEntry>>, StartArgs) {
+) -> (
+    Option<Vec<fcr_next::ComponentNamespaceEntry>>,
+    Option<fidl::endpoints::ClientEnd<LogSinkMarker>>,
+    StartArgs,
+) {
     let node = wire.take_node().map(FromWire::from_wire);
     let incoming = wire.take_incoming().map(FromWire::from_wire);
     let outgoing_dir = wire.take_outgoing_dir().map(FromWire::from_wire);
@@ -59,8 +64,12 @@ fn extract_start_args(
             ),
             None => (false, None, None),
         };
+    let log_sink = wire
+        .take_log_sink()
+        .map(|client_end| into_legacy_client_end(FromWire::from_wire(client_end)));
     (
         incoming,
+        log_sink,
         StartArgs {
             node,
             outgoing_dir,
@@ -292,6 +301,7 @@ impl<T: Driver> DriverServer<T> {
     async fn handle_start(
         &self,
         incoming: Option<Vec<fcr_next::ComponentNamespaceEntry>>,
+        log_sink: Option<fidl::endpoints::ClientEnd<LogSinkMarker>>,
         start_args: StartArgs,
         health_alert_reporter: HealthAlertReporter,
     ) -> Result<T, Status> {
@@ -301,7 +311,7 @@ impl<T: Driver> DriverServer<T> {
             start_args,
             health_alert_reporter,
         )?;
-        context.start_logging(T::NAME)?;
+        context.start_logging(T::NAME, log_sink)?;
 
         log::debug!("driver starting");
 
@@ -402,10 +412,10 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
             log_reply("Start", responder.respond_err(Status::BAD_STATE).await);
             return;
         }
-        let (incoming, start_args) =
+        let (incoming, log_sink, start_args) =
             request.wire_payload().take_with(|wire| extract_start_args(wire.start_args));
         let res = server
-            .handle_start(incoming, start_args, self.health_alert_reporter.clone())
+            .handle_start(incoming, log_sink, start_args, self.health_alert_reporter.clone())
             .await
             .map(|driver| {
                 *self.driver.borrow_mut() = Some(Rc::new(driver));
@@ -511,11 +521,14 @@ mod tests {
 
     use fdf::{CurrentDispatcher, OnDispatcher};
     use fdf_env::test::spawn_in_driver;
+    use fidl::endpoints::{ControlHandle as _, RequestStream as _};
+    use fidl_fuchsia_logger::{LogSinkOnInitRequest, LogSinkRequest, LogSinkRequestStream};
     use fidl_next_fuchsia_component_decl as decl_next;
     use fidl_next_fuchsia_data as fdata_next;
     use fidl_next_fuchsia_driver_framework::{DriverClientHandler, DriverStartArgs};
     use fidl_next_fuchsia_power_broker::ElementRunner;
     use fuchsia_component::directory::Directory as _;
+    use fuchsia_component::server::ServiceFs;
     use fuchsia_sync::Mutex;
     use futures::StreamExt;
     use futures::channel::{mpsc, oneshot};
@@ -1233,8 +1246,15 @@ mod tests {
         assert!(is_peer_closed(channel), "{label} peer should be closed");
     }
 
-    #[test]
-    fn test_start_args_wire_extraction_and_handle_drops() {
+    #[fuchsia::test(logging = false)]
+    async fn test_start_args_wire_extraction_and_handle_drops() {
+        // Queue `LogSink.OnInit` before entering `with_driver_server` so
+        // `driver_diagnostics_log::initialize` does not block waiting for the server.
+        let (log_sink_client, log_sink_server) =
+            fidl::endpoints::create_endpoints::<LogSinkMarker>();
+        let log_sink_stream = accept_log_sink(log_sink_server);
+        let log_sink_client = log_sink_client.into_channel();
+
         with_driver_server::<FullStartArgsDriver, _, _>(
             "start args wire extraction and handle drops",
             |client, _alerts| async move {
@@ -1256,7 +1276,6 @@ mod tests {
                 let runner_koid = runner_server.koid().unwrap();
                 let power_token = zx::Event::create();
                 let power_token_koid = power_token.koid().unwrap();
-                let (log_sink_client, log_sink_server) = zx::Channel::create();
 
                 let full_args = DriverStartArgs {
                     node: Some(ClientEnd::from_untyped(node_client)),
@@ -1307,8 +1326,12 @@ mod tests {
 
                 client.start(full_args).await.unwrap().unwrap();
 
+                // `log_sink` is extracted for driver logging and remains open while running.
+                assert!(
+                    !log_sink_stream.control_handle().is_closed(),
+                    "log_sink peer should stay open while driver is running"
+                );
                 // Untaken handles must be closed when the wire table is dropped.
-                assert_peer_closed(&log_sink_server, "log_sink");
                 assert_peer_closed(&ctrl_server, "power_element_args.control_client");
 
                 // All kept fields must arrive intact.
@@ -1432,5 +1455,202 @@ mod tests {
                 client.stop().await.unwrap();
             },
         );
+    }
+
+    fn create_test_iob() -> zx::Iob {
+        let region_size = u64::from(zx::system_get_page_size());
+        let (ep0, _ep1) = zx::Iob::create(
+            Default::default(),
+            &[zx::IobRegion {
+                region_type: zx::IobRegionType::Private {
+                    size: region_size,
+                    options: Default::default(),
+                },
+                access: zx::IobAccess::EP0_CAN_MAP_READ | zx::IobAccess::EP0_CAN_MAP_WRITE,
+                discipline: zx::IobDiscipline::None,
+            }],
+        )
+        .expect("create test IOBuffer");
+        ep0
+    }
+
+    fn accept_log_sink(
+        server_end: fidl::endpoints::ServerEnd<LogSinkMarker>,
+    ) -> LogSinkRequestStream {
+        let (stream, control_handle) = server_end.into_stream_and_control_handle();
+        control_handle
+            .send_on_init(LogSinkOnInitRequest {
+                buffer: Some(create_test_iob()),
+                ..Default::default()
+            })
+            .expect("send LogSink.OnInit");
+        stream
+    }
+
+    /// Opens a sentinel entry on the incoming namespace so tests can synchronize on FIFO
+    /// dispatch order after `DriverContext::start_logging` runs.
+    struct LogSinkSentinelDriver;
+
+    impl Driver for LogSinkSentinelDriver {
+        const NAME: &str = "log_sink_sentinel_driver";
+
+        async fn start(context: DriverContext) -> Result<Self, DriverError> {
+            let (_client, server) = zx::Channel::create();
+            context
+                .incoming
+                .open("/svc/sentinel", fidl_fuchsia_io::Flags::PROTOCOL_SERVICE, server)
+                .map_err(|_| Status::INTERNAL)?;
+            Ok(Self)
+        }
+
+        async fn stop(self) {}
+    }
+
+    struct StartedLogSinkDriver {
+        incoming_log_sink_rx: mpsc::UnboundedReceiver<LogSinkRequestStream>,
+        stop_tx: oneshot::Sender<()>,
+        driver_thread: std::thread::JoinHandle<()>,
+        fs_scope: fuchsia_async::Scope,
+    }
+
+    impl StartedLogSinkDriver {
+        async fn stop(self) {
+            let _ = self.stop_tx.send(());
+            self.driver_thread.join().expect("driver thread exits cleanly");
+            self.fs_scope.cancel().await;
+        }
+    }
+
+    /// Starts [`LogSinkSentinelDriver`] on a dedicated thread so the local async executor keeps
+    /// serving the incoming namespace while `driver_diagnostics_log::initialize` waits for
+    /// `LogSink.OnInit`. Waits until both `Driver.Start` and the sentinel open complete.
+    async fn start_log_sink_driver(
+        name: &'static str,
+        start_args_log_sink: Option<fidl::endpoints::ClientEnd<LogSinkMarker>>,
+    ) -> StartedLogSinkDriver {
+        let (incoming_log_sink_tx, incoming_log_sink_rx) = mpsc::unbounded();
+        let (sentinel_tx, sentinel_rx) = oneshot::channel();
+        let sentinel_tx = RefCell::new(Some(sentinel_tx));
+
+        let mut incoming_fs = ServiceFs::new_local();
+        incoming_fs.dir("svc").add_service_connector(
+            move |server_end: fidl::endpoints::ServerEnd<LogSinkMarker>| {
+                let stream = accept_log_sink(server_end);
+                let _ = incoming_log_sink_tx.unbounded_send(stream);
+            },
+        );
+        incoming_fs.dir("svc").add_service_at("sentinel", move |_channel| {
+            if let Some(tx) = sentinel_tx.borrow_mut().take() {
+                let _ = tx.send(());
+            }
+            None
+        });
+        let (incoming_client, incoming_server) = zx::Channel::create();
+        incoming_fs.serve_connection(incoming_server.into()).unwrap();
+        let fs_scope = fuchsia_async::Scope::new_with_name("incoming-log-sink-fs");
+        fs_scope.spawn_local(incoming_fs.collect::<()>());
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let driver_thread = std::thread::spawn(move || {
+            with_driver_server::<LogSinkSentinelDriver, _, _>(name, |client, _alerts| async move {
+                let args = DriverStartArgs {
+                    incoming: Some(vec![fcr_next::ComponentNamespaceEntry {
+                        path: Some("/".to_string()),
+                        directory: Some(ClientEnd::from_untyped(incoming_client)),
+                    }]),
+                    log_sink: start_args_log_sink
+                        .map(|client_end| ClientEnd::from_untyped(client_end.into_channel())),
+                    ..DriverStartArgs::default()
+                };
+                client.start(args).await.unwrap().unwrap();
+                let _ = started_tx.send(());
+                let _ = stop_rx.await;
+                client.stop().await.unwrap();
+            });
+        });
+
+        started_rx.await.expect("driver started");
+        // Wait for the sentinel open sent in `Driver::start`, which follows any open issued by
+        // `start_logging` on the same incoming directory channel.
+        sentinel_rx.await.expect("sentinel opened");
+
+        StartedLogSinkDriver { incoming_log_sink_rx, stop_tx, driver_thread, fs_scope }
+    }
+
+    #[fuchsia::test(logging = false)]
+    async fn test_start_logging_uses_start_args_log_sink() {
+        let (log_sink_client, log_sink_server) =
+            fidl::endpoints::create_endpoints::<LogSinkMarker>();
+        let mut log_sink_stream = accept_log_sink(log_sink_server);
+
+        let mut started =
+            start_log_sink_driver("start logging uses start args log_sink", Some(log_sink_client))
+                .await;
+
+        let interest_request = log_sink_stream.next().await;
+        let incoming_connections =
+            std::iter::from_fn(|| started.incoming_log_sink_rx.try_recv().ok()).count();
+
+        let responder = match interest_request {
+            Some(Ok(LogSinkRequest::WaitForInterestChange { responder })) => responder,
+            other => {
+                started.stop().await;
+                panic!(
+                    "expected WaitForInterestChange on start_args.log_sink (channel must stay open), \
+                     got {other:?}; incoming LogSink connections = {incoming_connections}"
+                );
+            }
+        };
+        if incoming_connections != 0 {
+            started.stop().await;
+            panic!(
+                "expected 0 incoming LogSink connections when start_args.log_sink is provided, \
+                 got {incoming_connections}"
+            );
+        }
+
+        started.stop().await;
+        // Poll the stream while holding `responder` so we observe peer closure rather than
+        // local `ServeInner::shutdown` triggered by dropping an unreplied responder.
+        assert!(
+            log_sink_stream.next().await.is_none(),
+            "start_args.log_sink should close after driver stops"
+        );
+        drop(responder);
+    }
+
+    #[fuchsia::test(logging = false)]
+    async fn test_start_logging_falls_back_to_incoming_log_sink() {
+        let mut started =
+            start_log_sink_driver("start logging falls back to incoming log_sink", None).await;
+
+        let mut incoming_stream = match started.incoming_log_sink_rx.try_recv() {
+            Ok(stream) => stream,
+            Err(_) => {
+                started.stop().await;
+                panic!("expected an incoming LogSink connection");
+            }
+        };
+        let responder = match incoming_stream.next().await {
+            Some(Ok(LogSinkRequest::WaitForInterestChange { responder })) => responder,
+            other => {
+                started.stop().await;
+                panic!("expected WaitForInterestChange on incoming LogSink, got {other:?}");
+            }
+        };
+        if started.incoming_log_sink_rx.try_recv().is_ok() {
+            started.stop().await;
+            panic!("expected exactly one incoming LogSink connection");
+        }
+
+        started.stop().await;
+        // Poll the stream while holding `responder` so we observe peer closure rather than
+        // local `ServeInner::shutdown` triggered by dropping an unreplied responder.
+        assert!(
+            incoming_stream.next().await.is_none(),
+            "incoming LogSink should close after driver stops"
+        );
+        drop(responder);
     }
 }
