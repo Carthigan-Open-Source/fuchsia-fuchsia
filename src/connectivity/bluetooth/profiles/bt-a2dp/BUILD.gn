@@ -2,16 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_fuchsia_package.gni")
 import("//build/components.gni")
 
-fuchsia_package("bt-a2dp") {
-  deps = [ ":component" ]
-}
-
-fuchsia_package("without-config") {
-  package_name = "bt-a2dp"
-  validate_structured_config = false
-  deps = [ ":component" ]
+# Kept in GN for //src/connectivity/bluetooth/profiles:profiles.
+bazel_fuchsia_package("bt-a2dp") {
+  bazel_config = "fuchsia_platform"
 }
 
 fuchsia_unittest_package("bt-a2dp-encoding-tests") {
@@ -78,8 +74,8 @@ if (is_fuchsia) {
       "src/stream_controller.rs",
       "src/volume_relay.rs",
     ]
-    output_name = "bt_a2dp"
     configs += [ "//build/config/rust/lints:deny_unused_results" ]
+    output_name = "bt_a2dp"
     edition = "2024"
     deps = [
       ":a2dp_profile_config",

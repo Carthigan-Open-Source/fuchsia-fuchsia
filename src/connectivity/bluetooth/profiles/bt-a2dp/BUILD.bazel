@@ -4,6 +4,7 @@
 
 load("//build/bazel/rules/components:fx_component.bzl", "fx_component", "fx_component_manifest")
 load("//build/bazel/rules/components:structured_config.bzl", "fuchsia_structured_config_rust_lib")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -45,8 +46,8 @@ rustc_binary(
         "src/stream_controller.rs",
         "src/volume_relay.rs",
     ],
-    binary_name = "bt_a2dp",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_name = "bt_a2dp",
     edition = "2024",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
@@ -128,6 +129,20 @@ fx_component(
         "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-source-integration-tests:__pkg__",
     ],
     deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "bt-a2dp",
+    components = [":component"],
+)
+
+fx_package(
+    name = "without-config",
+    package_name = "bt-a2dp",
+    components = [":component"],
+    package_repository_name = "fuchsia.com",
+    validate_structured_config = False,
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(

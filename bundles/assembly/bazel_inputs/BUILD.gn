@@ -853,7 +853,7 @@ group("detect_user") {
 }
 
 group("bluetooth_a2dp") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/profiles/bt-a2dp:without-config" ]
+  deps = []
 }
 
 group("bluetooth_a2dp_with_consumer") {

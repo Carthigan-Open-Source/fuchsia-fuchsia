@@ -2641,7 +2641,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "bluetooth_a2dp",
     flexible_packages = [
-        "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/profiles/bt-a2dp:without-config",
+        "//src/connectivity/bluetooth/profiles/bt-a2dp:without-config",
     ],
     core_shards = [
         "//src/connectivity/bluetooth/profiles/bt-a2dp:meta/bt-a2dp-eager.core_shard.cml",
