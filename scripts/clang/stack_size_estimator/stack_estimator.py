@@ -230,7 +230,9 @@ def _indirect_call_site(addr: int, func_info: FunctionInfoByAddr) -> str:
     nothing to a reader, so the function is the most useful identification;
     the text report gives its address as symbolizer markup for the location.
     """
-    return func_info.get(addr, {}).get("label", hex(addr))
+    info = func_info.get(addr, {})
+    label = info.get("label")
+    return label if isinstance(label, str) else hex(addr)
 
 
 def _calculate_algebraic_stack_usage(
@@ -721,7 +723,8 @@ def format_text_report(
 
     def node_name(addr: int) -> str:
         node = nodes.get(addr) or nodes.get(str(addr)) or {}
-        return node.get("name", hex(addr))
+        name = node.get("name")
+        return name if isinstance(name, str) else hex(addr)
 
     for entry in output.get("entry_functions", []):
         name = entry.get("entry_function")

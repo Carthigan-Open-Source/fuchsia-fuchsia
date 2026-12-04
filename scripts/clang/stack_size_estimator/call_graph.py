@@ -38,7 +38,8 @@ _RED_ZONE = {
 
 def get_arch(data: JsonData) -> str:
     """Returns the architecture name that llvm-readelf printed, or ""."""
-    return data.get("FileSummary", {}).get("Arch", "")
+    arch = data.get("FileSummary", {}).get("Arch")
+    return arch if isinstance(arch, str) else ""
 
 
 def default_call_frame_overhead(data: JsonData) -> int:
@@ -129,8 +130,11 @@ def single_file(readelf_output: Any) -> JsonData:
         raise ValueError(
             "expected llvm-readelf JSON output for exactly one file"
         )
-    check_shape(readelf_output[0], _FILE_SHAPE, "llvm-readelf output")
-    return readelf_output[0]
+    entry = readelf_output[0]
+    if not isinstance(entry, dict):
+        raise ValueError("llvm-readelf output: expected an object")
+    check_shape(entry, _FILE_SHAPE, "llvm-readelf output")
+    return entry
 
 
 @dataclass(frozen=True)
