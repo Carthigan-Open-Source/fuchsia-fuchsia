@@ -261,17 +261,15 @@ def _build_query(status: str, after: str, extra: str) -> str:
 
 
 def _format_row(r: Mapping[str, Any]) -> str:
-    return "%-17s %s %d ps%d(summary ps%d) later=%s review=%s(%s) %s | %s" % (
-        r["last_status"].upper(),
-        r["submitted"] or "-",
-        r["change"],
-        r["latest_ps"],
-        r["last_summary_ps"],
-        ",".join(k or "?" for k in r["later_patchset_kinds"]) or "-",
-        r["cutover_review"],
-        r["cutover_decided"],
-        " ".join(r["history"]),
-        r["subject"][:70],
+    status = r["last_status"].upper()
+    submitted = r["submitted"] or "-"
+    later = ",".join(k or "?" for k in r["later_patchset_kinds"]) or "-"
+    history = " ".join(r["history"])
+    return (
+        f"{status:<17} {submitted} {r['change']:d}"
+        f" ps{r['latest_ps']:d}(summary ps{r['last_summary_ps']:d})"
+        f" later={later} review={r['cutover_review']}({r['cutover_decided']})"
+        f" {history} | {r['subject'][:70]}"
     )
 
 

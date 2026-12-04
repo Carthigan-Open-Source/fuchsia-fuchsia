@@ -1037,8 +1037,8 @@ def _classify_pkg_target_category(
         if pkg.startswith("//tools/"):
             return "host_tool"
         return "unknown"
-    non_test_rules = set()
-    test_rules = set()
+    non_test_rules: set[str] = set()
+    test_rules: set[str] = set()
     for t in tlist:
         info = all_gn_info.get(t, {})
         rt = info.get("rule_type", "")
