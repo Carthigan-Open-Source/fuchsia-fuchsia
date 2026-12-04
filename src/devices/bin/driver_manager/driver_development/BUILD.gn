@@ -31,12 +31,30 @@ if (is_fuchsia) {
   source_set("lib") {
     sources = [ "info_iterator.cc" ]
     public = [ "info_iterator.h" ]
+    public_deps = [
+      "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("driver_development_service") {
+    sources = [ "driver_development_service.cc" ]
+    public = [ "driver_development_service.h" ]
+    deps = [
+      ":lib",
+      "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+      "//sdk/lib/component/incoming/cpp",
+      "//src/devices/lib/log",
+    ]
     visibility = [
       ":*",
       "//src/devices/bin/driver_manager:*",
+      "//src/devices/bin/driver_manager/tests:*",
     ]
     public_deps = [
       "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
+      "//sdk/lib/component/outgoing/cpp",
+      "//src/devices/bin/driver_manager:driver_runner",
     ]
   }
 }
