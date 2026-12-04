@@ -228,7 +228,9 @@ impl ClockServerHandler for FakeClockServer {
             match state.enable_error.take() {
                 Some(status) => Err(status),
                 None => {
-                    let plan = state.votes.prepare_enable(&self.vote);
+                    // TODO(https://fxbug.dev/571956341): Switch to prepare_enable once consumer
+                    // tests migrate to Phase 2.
+                    let plan = state.votes.prepare_increment(&self.vote, true);
                     state.votes.commit(plan);
                     Ok(())
                 }
@@ -244,7 +246,9 @@ impl ClockServerHandler for FakeClockServer {
             match state.disable_error.take() {
                 Some(status) => Err(status),
                 None => {
-                    let plan = state.votes.prepare_disable(&self.vote);
+                    // TODO(https://fxbug.dev/571956341): Switch to prepare_disable once consumer
+                    // tests migrate to Phase 2.
+                    let plan = state.votes.prepare_decrement(&self.vote);
                     state.votes.commit(plan);
                     Ok(())
                 }

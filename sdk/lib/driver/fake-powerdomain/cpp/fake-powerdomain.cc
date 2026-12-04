@@ -48,15 +48,14 @@ FakePowerDomain::~FakePowerDomain() = default;
 
 fuchsia_hardware_powerdomain::Service::InstanceHandler FakePowerDomain::CreateInstanceHandler() {
   return fuchsia_hardware_powerdomain::Service::InstanceHandler({
-      .domain =
-          [this](fidl::ServerEnd<fuchsia_hardware_powerdomain::Domain> server_end) {
-            auto connection = std::make_unique<Connection>(*this);
-            Connection* connection_ptr = connection.get();
-            connections_.emplace(connection_ptr, std::move(connection));
-            bindings_.AddBinding(
-                dispatcher_, std::move(server_end), connection_ptr,
-                [this](Connection* closed, fidl::UnbindInfo) { OnConnectionClosed(closed); });
-          },
+      .domain = [this](fidl::ServerEnd<fuchsia_hardware_powerdomain::Domain> server_end) {
+        auto connection = std::make_unique<Connection>(*this);
+        Connection* connection_ptr = connection.get();
+        connections_.emplace(connection_ptr, std::move(connection));
+        bindings_.AddBinding(
+            dispatcher_, std::move(server_end), connection_ptr,
+            [this](Connection* closed, fidl::UnbindInfo) { OnConnectionClosed(closed); });
+      },
   });
 }
 
@@ -74,13 +73,17 @@ void FakePowerDomain::IsEnabled(IsEnabledCompleter::Sync& completer) {
 
 void FakePowerDomain::EnableForVote(const fdf_resource_vote::Vote& vote,
                                     EnableCompleter::Sync& completer) {
-  votes_.Commit(votes_.PrepareEnable(vote));
+  // TODO(https://fxbug.dev/571956341): Switch to PrepareEnable once consumer tests migrate to
+  // Phase 2.
+  votes_.Commit(votes_.PrepareIncrement(vote, true));
   completer.ReplySuccess();
 }
 
 void FakePowerDomain::DisableForVote(const fdf_resource_vote::Vote& vote,
                                      DisableCompleter::Sync& completer) {
-  votes_.Commit(votes_.PrepareDisable(vote));
+  // TODO(https://fxbug.dev/571956341): Switch to PrepareDisable once consumer tests migrate to
+  // Phase 2.
+  votes_.Commit(votes_.PrepareDecrement(vote));
   completer.ReplySuccess();
 }
 

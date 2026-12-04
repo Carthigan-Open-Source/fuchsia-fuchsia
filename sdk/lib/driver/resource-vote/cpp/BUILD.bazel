@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load("//build/bazel/rules/idk:idk_cc_source_library.bzl", "idk_cc_source_library")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
@@ -12,8 +13,14 @@ package(default_applicable_licenses = ["//:license"])
 # regulator drivers) compile against it from source.
 idk_cc_source_library(
     name = "cpp",
-    srcs = ["vote-set.cc"],
-    hdrs = ["vote-set.h"],
+    srcs = [
+        "node-start-tracker.cc",
+        "vote-set.cc",
+    ],
+    hdrs = [
+        "node-start-tracker.h",
+        "vote-set.h",
+    ],
     api_area = "Driver SDK",
     category = "partner",
     idk_name = "driver_resource_vote_cpp",
@@ -24,11 +31,32 @@ idk_cc_source_library(
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//:__subpackages__"],
     deps = [
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/lib/async",
         "//sdk/lib/fit",
         "//sdk/lib/fit-promise",
         "//zircon/system/ulib/inspect",
         "//zircon/system/ulib/zx",
     ],
+)
+
+fx_cc_library(
+    name = "conformance",
+    testonly = True,
+    hdrs = ["conformance.h"],
+    includes = ["../../../.."],
+    public_configs = ["//sdk/config"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        # Required for bazel2gn intra-package group("tests") dependency.
+        ":__pkg__",
+        "//src/devices/clock/drivers/clock:__pkg__",
+    ],
+    deps = [
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
 )
 
 fx_cc_test_binary(
@@ -37,6 +65,9 @@ fx_cc_test_binary(
     aspect_hints = ["//src/sys/test_runners/gtest:death_test"],
     deps = [
         ":cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
         "//sdk/lib/fit-promise",
         "//src/lib/fxl/test:gtest_main",
         "//zircon/system/ulib/inspect",

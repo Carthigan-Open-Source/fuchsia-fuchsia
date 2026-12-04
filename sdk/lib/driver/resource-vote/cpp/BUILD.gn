@@ -5,6 +5,9 @@
 group("tests") {
   testonly = true
   deps = [ ":resource-vote-cpp-test-pkg" ]
+  if (is_fuchsia) {
+    deps += [ ":conformance" ]
+  }
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -34,8 +37,14 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 if (is_fuchsia) {
   sdk_source_set("cpp") {
-    sources = [ "vote-set.cc" ]
-    public = [ "vote-set.h" ]
+    sources = [
+      "node-start-tracker.cc",
+      "vote-set.cc",
+    ]
+    public = [
+      "node-start-tracker.h",
+      "vote-set.h",
+    ]
     sdk_area = "Driver SDK"
     category = "partner"
     sdk_name = "driver_resource_vote_cpp"
@@ -44,9 +53,26 @@ if (is_fuchsia) {
     stable = false
     visibility = [ "//*" ]
     public_deps = [
+      "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+      "//sdk/lib/async",
       "//sdk/lib/fit",
       "//sdk/lib/fit-promise",
       "//zircon/system/ulib/inspect",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("conformance") {
+    testonly = true
+    public = [ "conformance.h" ]
+    public_configs = [ "//sdk/config" ]
+    visibility = [
+      ":*",
+      "//src/devices/clock/drivers/clock:*",
+    ]
+    public_deps = [
+      "//third_party/googletest:gtest",
       "//zircon/system/ulib/zx",
     ]
   }
@@ -56,6 +82,9 @@ cc_test_executable("resource-vote-cpp-test") {
   sources = [ "vote-set-test.cc" ]
   deps = [
     ":cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/driver/testing/cpp:scoped_global_logger",
     "//sdk/lib/fit-promise",
     "//src/lib/fxl/test:gtest_main",
     "//third_party/googletest:gtest",

@@ -2,7 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/async-loop/cpp/loop.h>
+#include <lib/async-loop/default.h>
+#include <lib/driver/logging/cpp/logger.h>
+#include <lib/driver/resource-vote/cpp/node-start-tracker.h>
 #include <lib/driver/resource-vote/cpp/vote-set.h>
+#include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/fpromise/single_threaded_executor.h>
 #include <lib/inspect/cpp/inspect.h>
 #include <lib/inspect/cpp/reader.h>
@@ -79,7 +84,7 @@ TEST_F(BoolVoteSetTest, VoteIdsAreUniqueAndMoveClearsId) {
   EXPECT_EQ(a.id(), 0u);  // NOLINT(bugprone-use-after-move)
 }
 
-TEST_F(BoolVoteSetTest, CountedEnableDisable) {
+TEST_F(BoolVoteSetTest, IdempotentEnableDisable) {
   Vote vote("node-a", CloseBehavior::kOrphanOnClose);
 
   auto plan = votes_.PrepareEnable(vote);
@@ -88,19 +93,17 @@ TEST_F(BoolVoteSetTest, CountedEnableDisable) {
   EXPECT_TRUE(*plan.new_aggregate());
   CommitChangedTo(std::move(plan), true);
 
-  // Phase 1: a second Enable on the same connection stacks.
+  // Phase 2: a second Enable on the same connection is idempotent.
   CommitUnchanged(votes_.PrepareEnable(vote));
   ASSERT_EQ(votes_.entries().size(), 1u);
-  EXPECT_EQ(votes_.entries()[0].count, 2u);
+  EXPECT_EQ(votes_.entries()[0].count, 1u);
   EXPECT_EQ(votes_.entries()[0].kind, EntryKind::kLive);
   EXPECT_EQ(votes_.entries()[0].key, "node-a");
 
-  CommitUnchanged(votes_.PrepareDisable(vote));
-  EXPECT_TRUE(votes_.enabled());
-  EXPECT_EQ(votes_.entries()[0].count, 1u);
-
+  // A single disable clears the vote.
   CommitChangedTo(votes_.PrepareDisable(vote), false);
   EXPECT_TRUE(votes_.entries().empty());
+  EXPECT_FALSE(votes_.enabled());
 
   // Disable without a vote saturates at 0 and does not assert.
   CommitUnchanged(votes_.PrepareDisable(vote));
@@ -188,7 +191,7 @@ TEST_F(BoolVoteSetTest, OrphanOnCloseHoldsAndWarnsOnce) {
   ASSERT_EQ(entries.size(), 1u);
   EXPECT_EQ(entries[0].kind, EntryKind::kOrphan);
   EXPECT_EQ(entries[0].key, "node-a");
-  EXPECT_EQ(entries[0].count, 2u);
+  EXPECT_EQ(entries[0].count, 1u);
 
   ASSERT_EQ(logs_.size(), 1u);
   EXPECT_EQ(logs_[0].severity, LogSeverity::kWarning);
@@ -263,14 +266,14 @@ TEST_F(BoolVoteSetTest, NodeStartedReleasesLeftovers) {
   CommitUnchanged(votes_.PrepareClose(b));
 
   // Unknown node: no-op.
-  CommitUnchanged(votes_.PrepareNodeStarted("node-c"));
+  CommitUnchanged(votes_.PrepareNodeStarted("node-c", zx::time_monotonic::infinite()));
   EXPECT_EQ(votes_.orphan_count(), 2u);
 
-  CommitUnchanged(votes_.PrepareNodeStarted("node-a"));
+  CommitUnchanged(votes_.PrepareNodeStarted("node-a", zx::time_monotonic::infinite()));
   EXPECT_EQ(votes_.orphan_count(), 1u);
   EXPECT_TRUE(votes_.enabled());
 
-  CommitChangedTo(votes_.PrepareNodeStarted("node-b"), false);
+  CommitChangedTo(votes_.PrepareNodeStarted("node-b", zx::time_monotonic::infinite()), false);
   EXPECT_EQ(votes_.orphan_count(), 0u);
   EXPECT_EQ(votes_.orphaned_total(), 2u);
 }
@@ -278,7 +281,7 @@ TEST_F(BoolVoteSetTest, NodeStartedReleasesLeftovers) {
 TEST_F(BoolVoteSetTest, NodeStartedKeepsLiveVotes) {
   Vote a("node-a", CloseBehavior::kOrphanOnClose);
   CommitChangedTo(votes_.PrepareEnable(a), true);
-  CommitUnchanged(votes_.PrepareNodeStarted("node-a"));
+  CommitUnchanged(votes_.PrepareNodeStarted("node-a", zx::time_monotonic::infinite()));
   EXPECT_TRUE(votes_.enabled());
 }
 
@@ -287,14 +290,14 @@ TEST_F(BoolVoteSetTest, NodeStartedFailureKeepsOrphan) {
   CommitChangedTo(votes_.PrepareEnable(a), true);
   CommitUnchanged(votes_.PrepareClose(a));
 
-  auto plan = votes_.PrepareNodeStarted("node-a");
+  auto plan = votes_.PrepareNodeStarted("node-a", zx::time_monotonic::infinite());
   EXPECT_TRUE(plan.changed());
   votes_.Abandon(std::move(plan));
   EXPECT_EQ(votes_.orphan_count(), 1u);
   EXPECT_TRUE(votes_.enabled());
 
   // Retried on the next event.
-  CommitChangedTo(votes_.PrepareNodeStarted("node-a"), false);
+  CommitChangedTo(votes_.PrepareNodeStarted("node-a", zx::time_monotonic::infinite()), false);
 }
 
 TEST_F(BoolVoteSetTest, ReleaseOnClose) {
@@ -330,7 +333,7 @@ TEST_F(BoolVoteSetTest, ReleaseOnCloseFailureOrphans) {
   EXPECT_THAT(logs_[0].message, HasSubstr("could not be released"));
   EXPECT_THAT(logs_[0].message, HasSubstr("debug"));
 
-  CommitChangedTo(votes_.PrepareNodeStarted("debug"), false);
+  CommitChangedTo(votes_.PrepareNodeStarted("debug", zx::time_monotonic::infinite()), false);
 }
 
 TEST_F(BoolVoteSetTest, Holds) {
@@ -347,7 +350,7 @@ TEST_F(BoolVoteSetTest, Holds) {
   EXPECT_TRUE(votes_.enabled());
 
   // Holds are not affected by node events.
-  CommitUnchanged(votes_.PrepareNodeStarted("boot"));
+  CommitUnchanged(votes_.PrepareNodeStarted("boot", zx::time_monotonic::infinite()));
   EXPECT_TRUE(votes_.enabled());
 
   CommitUnchanged(votes_.PrepareReleaseHold("unknown"));
@@ -500,7 +503,7 @@ TEST_F(BoolVoteSetTest, Inspect) {
   expect_entry("1", "live", "node-b");
   expect_entry("2", "hold", "boot");
 
-  CommitUnchanged(votes_.PrepareNodeStarted("node-a"));
+  CommitUnchanged(votes_.PrepareNodeStarted("node-a", zx::time_monotonic::infinite()));
   CommitUnchanged(votes_.PrepareReleaseHold("boot"));
   CommitChangedTo(votes_.PrepareDisable(b), false);
 
@@ -726,5 +729,159 @@ TEST(EntryKindTest, ToString) {
   EXPECT_EQ(EntryKindToString(EntryKind::kHold), "hold");
 }
 
+class FakeNodeController : public fidl::Server<fuchsia_driver_framework::NodeController> {
+ public:
+  ~FakeNodeController() override {
+    for (auto& completer : hanging_completers_) {
+      completer.Close(ZX_ERR_PEER_CLOSED);
+    }
+    hanging_completers_.clear();
+  }
+
+  void Remove(RemoveCompleter::Sync& completer) override {}
+  void RequestBind(RequestBindRequest& request, RequestBindCompleter::Sync& completer) override {}
+  void WaitForDriver(WaitForDriverCompleter::Sync& completer) override {
+    if (on_wait_for_driver_) {
+      on_wait_for_driver_(completer);
+    } else {
+      hanging_completers_.push_back(completer.ToAsync());
+    }
+  }
+  void handle_unknown_method(
+      fidl::UnknownMethodMetadata<fuchsia_driver_framework::NodeController> metadata,
+      fidl::UnknownMethodCompleter::Sync& completer) override {}
+
+  void ReplyHanging() {
+    if (!hanging_completers_.empty()) {
+      auto completer = std::move(hanging_completers_.back());
+      hanging_completers_.pop_back();
+      zx::event token;
+      zx::event::create(0, &token);
+      completer.Reply(fit::success(
+          fuchsia_driver_framework::DriverResult::WithDriverStartedNodeToken(std::move(token))));
+    }
+  }
+
+  void ReplyHangingError() {
+    if (!hanging_completers_.empty()) {
+      auto completer = std::move(hanging_completers_.back());
+      hanging_completers_.pop_back();
+      completer.Reply(fit::error(ZX_ERR_INTERNAL));
+    }
+  }
+
+  void DropHanging() {
+    if (!hanging_completers_.empty()) {
+      auto completer = std::move(hanging_completers_.back());
+      hanging_completers_.pop_back();
+      completer.Close(ZX_ERR_PEER_CLOSED);
+    }
+  }
+
+  fit::function<void(WaitForDriverCompleter::Sync&)> on_wait_for_driver_;
+  std::vector<WaitForDriverCompleter::Async> hanging_completers_;
+};
+
+class NodeStartTrackerTest : public ::testing::Test {
+ protected:
+  void SetUp() override {}
+
+  void TearDown() override {}
+
+  async::Loop loop_{&kAsyncLoopConfigNeverAttachToThread};
+  fdf_testing::ScopedGlobalLogger logger_;
+};
+
+TEST_F(NodeStartTrackerTest, SuccessfulStarts) {
+  std::vector<std::string> started_nodes;
+  uint32_t all_started_count = 0;
+  NodeStartTracker tracker(
+      loop_.dispatcher(),
+      [&](const std::string& key, zx::time_monotonic arm_time) { started_nodes.push_back(key); },
+      [&]() { all_started_count++; });
+
+  auto endpoints1 = fidl::Endpoints<fuchsia_driver_framework::NodeController>::Create();
+  auto endpoints2 = fidl::Endpoints<fuchsia_driver_framework::NodeController>::Create();
+
+  auto fake1 = std::make_shared<FakeNodeController>();
+  auto fake2 = std::make_shared<FakeNodeController>();
+  auto binding1 = fidl::BindServer(loop_.dispatcher(), std::move(endpoints1.server), fake1);
+  auto binding2 = fidl::BindServer(loop_.dispatcher(), std::move(endpoints2.server), fake2);
+
+  tracker.AddNode("node-1", std::move(endpoints1.client));
+  tracker.AddNode("node-2", std::move(endpoints2.client));
+
+  loop_.RunUntilIdle();
+  fake1->ReplyHanging();
+  loop_.RunUntilIdle();
+  EXPECT_EQ(started_nodes.size(), 1u);
+  EXPECT_EQ(started_nodes[0], "node-1");
+  EXPECT_EQ(all_started_count, 0u);
+
+  fake2->ReplyHanging();
+  loop_.RunUntilIdle();
+  EXPECT_EQ(started_nodes.size(), 2u);
+  EXPECT_EQ(started_nodes[1], "node-2");
+  EXPECT_EQ(all_started_count, 1u);
+}
+
+TEST_F(NodeStartTrackerTest, DomainErrorAndClosed) {
+  std::vector<std::string> started_nodes;
+  uint32_t all_started_count = 0;
+  NodeStartTracker tracker(
+      loop_.dispatcher(),
+      [&](const std::string& key, zx::time_monotonic arm_time) { started_nodes.push_back(key); },
+      [&]() { all_started_count++; });
+
+  auto endpoints1 = fidl::Endpoints<fuchsia_driver_framework::NodeController>::Create();
+  auto endpoints2 = fidl::Endpoints<fuchsia_driver_framework::NodeController>::Create();
+
+  auto fake1 = std::make_shared<FakeNodeController>();
+  auto fake2 = std::make_shared<FakeNodeController>();
+  auto binding1 = fidl::BindServer(loop_.dispatcher(), std::move(endpoints1.server), fake1);
+  auto binding2 = fidl::BindServer(loop_.dispatcher(), std::move(endpoints2.server), fake2);
+
+  tracker.AddNode("node-1", std::move(endpoints1.client));
+  tracker.AddNode("node-2", std::move(endpoints2.client));
+
+  loop_.RunUntilIdle();
+  fake1->ReplyHangingError();
+
+  loop_.RunUntilIdle();
+  EXPECT_EQ(started_nodes.size(), 0u);
+  EXPECT_EQ(all_started_count, 0u);
+
+  // Close the second connection
+  fake2->DropHanging();
+
+  loop_.RunUntilIdle();
+  EXPECT_EQ(started_nodes.size(), 0u);
+  EXPECT_EQ(all_started_count, 1u);
+}
+
+// End of file tests
+
+TEST_F(BoolVoteSetTest, EpochTrackingClearsOldOrphansButPreservesNew) {
+  Vote old_vote("node-a", CloseBehavior::kOrphanOnClose);
+  Vote new_vote("node-a", CloseBehavior::kOrphanOnClose);
+
+  CommitChangedTo(votes_.PrepareEnable(old_vote), true);
+  CommitUnchanged(votes_.PrepareEnable(new_vote));
+
+  CommitUnchanged(votes_.PrepareClose(old_vote));
+
+  zx::nanosleep(zx::deadline_after(zx::msec(1)));
+  zx::time_monotonic arm_time = zx::clock::get_monotonic();
+  zx::nanosleep(zx::deadline_after(zx::msec(1)));
+
+  CommitUnchanged(votes_.PrepareClose(new_vote));
+
+  EXPECT_EQ(votes_.orphan_count(), 2u);
+
+  CommitUnchanged(votes_.PrepareNodeStarted("node-a", arm_time));
+
+  EXPECT_EQ(votes_.orphan_count(), 1u);
+  EXPECT_TRUE(votes_.enabled());
+}
 }  // namespace
 }  // namespace fdf_resource_vote

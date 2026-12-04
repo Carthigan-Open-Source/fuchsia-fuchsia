@@ -240,7 +240,7 @@ class VoteSet {
   // with the same NodeKey (reclaim).
   Plan<Request> PrepareSet(const Vote& vote, Request request) {
     Entries next = entries_;
-    Reclaim(next, vote.node_key());
+    Reclaim(next, vote.node_key(), std::nullopt);
     UpsertLive(next, vote, std::move(request), /*increment=*/false);
     return MakePlan(std::move(next));
   }
@@ -256,7 +256,7 @@ class VoteSet {
   // Atomically removes all orphans with the same NodeKey (reclaim).
   Plan<Request> PrepareIncrement(const Vote& vote, Request request) {
     Entries next = entries_;
-    Reclaim(next, vote.node_key());
+    Reclaim(next, vote.node_key(), std::nullopt);
     UpsertLive(next, vote, std::move(request), /*increment=*/true);
     return MakePlan(std::move(next));
   }
@@ -299,9 +299,9 @@ class VoteSet {
   }
 
   // Called when a driver started on node `node_key`. Removes all remaining orphans for it.
-  Plan<Request> PrepareNodeStarted(std::string_view node_key) {
+  Plan<Request> PrepareNodeStarted(std::string_view node_key, zx::time_monotonic start_time) {
     Entries next = entries_;
-    Reclaim(next, node_key);
+    Reclaim(next, node_key, start_time);
     return MakePlan(std::move(next));
   }
 
@@ -430,9 +430,11 @@ class VoteSet {
     inspect::LazyNode values;
   };
 
-  static void Reclaim(Entries& entries, std::string_view node_key) {
+  static void Reclaim(Entries& entries, std::string_view node_key,
+                      std::optional<zx::time_monotonic> start_time = std::nullopt) {
     for (auto it = entries.begin(); it != entries.end();) {
-      if (it->second.kind == EntryKind::kOrphan && it->second.key == node_key) {
+      if (it->second.kind == EntryKind::kOrphan && it->second.key == node_key &&
+          (!start_time.has_value() || it->second.since <= start_time.value())) {
         it = entries.erase(it);
       } else {
         ++it;
@@ -583,11 +585,11 @@ class BoolVoteSet : public VoteSet<bool> {
  public:
   explicit BoolVoteSet(std::string resource_name);
 
-  // Phase-1 counted `Enable()`: increments `vote`'s count.
-  Plan<bool> PrepareEnable(const Vote& vote) { return PrepareIncrement(vote, true); }
+  // Phase-2 idempotent `Enable()`: sets `vote`'s request to `true`.
+  Plan<bool> PrepareEnable(const Vote& vote) { return PrepareSet(vote, true); }
 
-  // Phase-1 counted `Disable()`: decrements `vote`'s count, saturating at 0.
-  Plan<bool> PrepareDisable(const Vote& vote) { return PrepareDecrement(vote); }
+  // Phase-2 idempotent `Disable()`: clears `vote`'s request.
+  Plan<bool> PrepareDisable(const Vote& vote) { return PrepareClear(vote); }
 
   // Whether the aggregate is "on".
   bool enabled() const { return aggregate().value_or(false); }

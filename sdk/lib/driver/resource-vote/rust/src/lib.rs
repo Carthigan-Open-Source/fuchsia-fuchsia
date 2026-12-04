@@ -45,6 +45,10 @@
 //!
 //! `VoteSet` is a plain struct; callers that share it across tasks wrap it as needed.
 
+pub mod conformance;
+pub mod node_start_tracker;
+pub use node_start_tracker::*;
+
 use fuchsia_inspect as inspect;
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug};
@@ -284,7 +288,7 @@ impl<R: Clone + PartialEq + Debug> VoteSet<R> {
     /// orphans with the same NodeKey (reclaim).
     pub fn prepare_set(&self, vote: &Vote, request: R) -> Plan<R> {
         let mut next = self.state.entries.clone();
-        reclaim(&mut next, vote.node_key());
+        reclaim(&mut next, vote.node_key(), None);
         upsert_live(&mut next, vote, request, false);
         self.make_plan(next)
     }
@@ -302,7 +306,7 @@ impl<R: Clone + PartialEq + Debug> VoteSet<R> {
     /// Atomically removes all orphans with the same NodeKey (reclaim).
     pub fn prepare_increment(&self, vote: &Vote, request: R) -> Plan<R> {
         let mut next = self.state.entries.clone();
-        reclaim(&mut next, vote.node_key());
+        reclaim(&mut next, vote.node_key(), None);
         upsert_live(&mut next, vote, request, true);
         self.make_plan(next)
     }
@@ -348,9 +352,13 @@ impl<R: Clone + PartialEq + Debug> VoteSet<R> {
     }
 
     /// Called when a driver started on node `node_key`. Removes all remaining orphans for it.
-    pub fn prepare_node_started(&self, node_key: &str) -> Plan<R> {
+    pub fn prepare_node_started(
+        &self,
+        node_key: &str,
+        start_time: zx::MonotonicInstant,
+    ) -> Plan<R> {
         let mut next = self.state.entries.clone();
-        reclaim(&mut next, node_key);
+        reclaim(&mut next, node_key, Some(start_time));
         self.make_plan(next)
     }
 
@@ -577,8 +585,12 @@ impl<R: Clone + PartialEq + Debug + Send + Sync + 'static> VoteSet<R> {
     }
 }
 
-fn reclaim<R>(entries: &mut Entries<R>, node_key: &str) {
-    entries.retain(|_, e| !(e.kind == EntryKind::Orphan && e.key == node_key));
+fn reclaim<R>(entries: &mut Entries<R>, node_key: &str, start_time: Option<zx::MonotonicInstant>) {
+    entries.retain(|_, e| {
+        !(e.kind == EntryKind::Orphan
+            && e.key == node_key
+            && start_time.is_none_or(|t| e.since <= t))
+    });
 }
 
 fn upsert_live<R: PartialEq>(entries: &mut Entries<R>, vote: &Vote, request: R, increment: bool) {
@@ -632,14 +644,14 @@ impl VoteSet<bool> {
         })
     }
 
-    /// Phase-1 counted `Enable()`: increments `vote`'s count.
+    /// Phase-2 idempotent `Enable()`: sets `vote`'s request to `true`.
     pub fn prepare_enable(&self, vote: &Vote) -> Plan<bool> {
-        self.prepare_increment(vote, true)
+        self.prepare_set(vote, true)
     }
 
-    /// Phase-1 counted `Disable()`: decrements `vote`'s count, saturating at 0.
+    /// Phase-2 idempotent `Disable()`: clears `vote`'s request.
     pub fn prepare_disable(&self, vote: &Vote) -> Plan<bool> {
-        self.prepare_decrement(vote)
+        self.prepare_clear(vote)
     }
 
     /// Whether the aggregate is "on".
@@ -710,7 +722,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn counted_enable_disable() {
+    fn idempotent_enable_disable() {
         let (mut votes, logs) = bool_set();
         let vote = Vote::new("node-a", CloseBehavior::OrphanOnClose);
 
@@ -719,25 +731,21 @@ mod tests {
         assert_eq!(plan.new_aggregate(), Some(&true));
         commit_changed_to(&mut votes, plan, true);
 
-        // Phase 1: a second enable on the same connection stacks.
+        // Phase 2: a second enable on the same connection is idempotent.
         let plan = votes.prepare_enable(&vote);
         commit_unchanged(&mut votes, plan);
         let e = entries(&votes);
         assert_eq!(e.len(), 1);
-        assert_eq!(e[0].count, 2);
+        assert_eq!(e[0].count, 1);
         assert_eq!(e[0].kind, EntryKind::Live);
         assert_eq!(e[0].key, "node-a");
 
-        let plan = votes.prepare_disable(&vote);
-        commit_unchanged(&mut votes, plan);
-        assert!(votes.enabled());
-        assert_eq!(entries(&votes)[0].count, 1);
-
+        // Phase 2: Disable clears the vote immediately.
         let plan = votes.prepare_disable(&vote);
         commit_changed_to(&mut votes, plan, false);
         assert_eq!(votes.entries().count(), 0);
 
-        // Disable without a vote saturates at 0.
+        // Disable without a vote is a no-op.
         let plan = votes.prepare_disable(&vote);
         commit_unchanged(&mut votes, plan);
         assert_eq!(votes.entries().count(), 0);
@@ -833,7 +841,7 @@ mod tests {
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].kind, EntryKind::Orphan);
         assert_eq!(e[0].key, "node-a");
-        assert_eq!(e[0].count, 2);
+        assert_eq!(e[0].count, 1);
 
         let logs = logs.lock().unwrap();
         assert_eq!(logs.len(), 1);
@@ -932,16 +940,16 @@ mod tests {
             commit_unchanged(&mut votes, plan);
         }
 
-        let plan = votes.prepare_node_started("node-c");
+        let plan = votes.prepare_node_started("node-c", zx::MonotonicInstant::INFINITE);
         commit_unchanged(&mut votes, plan);
         assert_eq!(votes.orphan_count(), 2);
 
-        let plan = votes.prepare_node_started("node-a");
+        let plan = votes.prepare_node_started("node-a", zx::MonotonicInstant::INFINITE);
         commit_unchanged(&mut votes, plan);
         assert_eq!(votes.orphan_count(), 1);
         assert!(votes.enabled());
 
-        let plan = votes.prepare_node_started("node-b");
+        let plan = votes.prepare_node_started("node-b", zx::MonotonicInstant::INFINITE);
         commit_changed_to(&mut votes, plan, false);
         assert_eq!(votes.orphan_count(), 0);
         assert_eq!(votes.orphaned_total(), 2);
@@ -953,7 +961,7 @@ mod tests {
         let a = Vote::new("node-a", CloseBehavior::OrphanOnClose);
         let plan = votes.prepare_enable(&a);
         commit_changed_to(&mut votes, plan, true);
-        let plan = votes.prepare_node_started("node-a");
+        let plan = votes.prepare_node_started("node-a", zx::MonotonicInstant::INFINITE);
         commit_unchanged(&mut votes, plan);
         assert!(votes.enabled());
     }
@@ -967,14 +975,14 @@ mod tests {
         let plan = votes.prepare_close(&a);
         commit_unchanged(&mut votes, plan);
 
-        let plan = votes.prepare_node_started("node-a");
+        let plan = votes.prepare_node_started("node-a", zx::MonotonicInstant::INFINITE);
         assert!(plan.changed());
         votes.abandon(plan);
         assert_eq!(votes.orphan_count(), 1);
         assert!(votes.enabled());
 
         // Retried on the next event.
-        let plan = votes.prepare_node_started("node-a");
+        let plan = votes.prepare_node_started("node-a", zx::MonotonicInstant::INFINITE);
         commit_changed_to(&mut votes, plan, false);
     }
 
@@ -1027,7 +1035,7 @@ mod tests {
             assert!(logs[0].1.contains("debug"), "{}", logs[0].1);
         }
 
-        let plan = votes.prepare_node_started("debug");
+        let plan = votes.prepare_node_started("debug", zx::MonotonicInstant::INFINITE);
         commit_changed_to(&mut votes, plan, false);
     }
 
@@ -1051,7 +1059,7 @@ mod tests {
         assert!(votes.enabled());
 
         // Holds are not affected by node events.
-        let plan = votes.prepare_node_started("boot");
+        let plan = votes.prepare_node_started("boot", zx::MonotonicInstant::INFINITE);
         commit_unchanged(&mut votes, plan);
         assert!(votes.enabled());
 
@@ -1216,7 +1224,7 @@ mod tests {
             },
         });
 
-        let plan = votes.prepare_node_started("node-a");
+        let plan = votes.prepare_node_started("node-a", zx::MonotonicInstant::INFINITE);
         commit_unchanged(&mut votes, plan);
         let plan = votes.prepare_release_hold("boot");
         commit_unchanged(&mut votes, plan);
@@ -1437,5 +1445,35 @@ mod tests {
         let e = entries(&votes);
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].request.microvolts, 1_000_000);
+    }
+
+    #[fuchsia::test]
+    fn epoch_tracking_clears_old_orphans_but_preserves_new() {
+        let (mut votes, _) = bool_set();
+        let old_vote = Vote::new("node-a", CloseBehavior::OrphanOnClose);
+        let new_vote = Vote::new("node-a", CloseBehavior::OrphanOnClose);
+
+        let plan = votes.prepare_enable(&old_vote);
+        commit_changed_to(&mut votes, plan, true);
+        let plan = votes.prepare_enable(&new_vote);
+        commit_unchanged(&mut votes, plan);
+
+        let plan = votes.prepare_close(&old_vote);
+        commit_unchanged(&mut votes, plan);
+
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let arm_time = zx::MonotonicInstant::get();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+
+        let plan = votes.prepare_close(&new_vote);
+        commit_unchanged(&mut votes, plan);
+
+        assert_eq!(votes.orphan_count(), 2);
+
+        let plan = votes.prepare_node_started("node-a", arm_time);
+        commit_unchanged(&mut votes, plan);
+
+        assert_eq!(votes.orphan_count(), 1);
+        assert!(votes.enabled());
     }
 }

@@ -560,11 +560,7 @@ TEST_F(ClockTest, DoubleEnableOnOneConnection) {
   EXPECT_EQ(GetClock(1).enable_calls, 1u);
   EXPECT_TRUE(GetClock(1).enabled.value_or(false));
 
-  // Phase 1 votes are counted: the first disable leaves the clock on.
-  ASSERT_TRUE(CallOk(clock->Disable()));
-  EXPECT_EQ(GetClock(1).disable_calls, 0u);
-  EXPECT_TRUE(GetClock(1).enabled.value_or(false));
-
+  // Phase 2 votes are idempotent: one disable clears the vote.
   ASSERT_TRUE(CallOk(clock->Disable()));
   EXPECT_EQ(GetClock(1).disable_calls, 1u);
   EXPECT_FALSE(GetClock(1).enabled.value_or(true));
@@ -596,7 +592,7 @@ TEST_F(ClockTest, CloseOrphansAndHolds) {
   ASSERT_EQ(entries.size(), 1u);
   EXPECT_EQ(entries[0].kind, fdf_resource_vote::EntryKind::kOrphan);
   EXPECT_EQ(entries[0].key, "clock-1");
-  EXPECT_EQ(entries[0].count, 2u);
+  EXPECT_EQ(entries[0].count, 1u);
 
   // Exactly one warning naming the node.
   std::vector messages = logs();

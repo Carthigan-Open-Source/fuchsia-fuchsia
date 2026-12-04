@@ -11,16 +11,21 @@ package(default_applicable_licenses = ["//:license"])
 rustc_library(
     name = "rust",
     srcs = [
+        "src/conformance.rs",
         "src/lib.rs",
+        "src/node_start_tracker.rs",
     ],
     crate_name = "fdf_resource_vote",
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     visibility = ["//:__subpackages__"],
     deps = [
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
         "//sdk/rust/zx",
         "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
     ],
 )
@@ -31,6 +36,7 @@ rustc_test(
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     deps = [
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
     ],
 )

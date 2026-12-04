@@ -78,7 +78,9 @@ void FakeClock::EnableForVote(const fdf_resource_vote::Vote& vote,
     completer.ReplyError(enable_result_.status_value());
     return;
   }
-  votes_.Commit(votes_.PrepareEnable(vote));
+  // TODO(https://fxbug.dev/571956341): Switch to PrepareEnable once consumer tests migrate to
+  // Phase 2.
+  votes_.Commit(votes_.PrepareIncrement(vote, true));
   enabled_ = votes_.enabled();
   completer.ReplySuccess();
 }
@@ -89,7 +91,9 @@ void FakeClock::DisableForVote(const fdf_resource_vote::Vote& vote,
     completer.ReplyError(disable_result_.status_value());
     return;
   }
-  votes_.Commit(votes_.PrepareDisable(vote));
+  // TODO(https://fxbug.dev/571956341): Switch to PrepareDisable once consumer tests migrate to
+  // Phase 2.
+  votes_.Commit(votes_.PrepareDecrement(vote));
   enabled_ = votes_.enabled();
   completer.ReplySuccess();
 }
@@ -212,11 +216,10 @@ fidl::ClientEnd<fuchsia_hardware_clock::Clock> FakeClock::Connect(async_dispatch
 fuchsia_hardware_clock::Service::InstanceHandler FakeClock::CreateInstanceHandler(
     async_dispatcher_t* dispatcher) {
   return fuchsia_hardware_clock::Service::InstanceHandler({
-      .clock =
-          [this, dispatcher = dispatcher ? dispatcher : dispatcher_](
-              fidl::ServerEnd<fuchsia_hardware_clock::Clock> server_end) {
-            Bind(dispatcher, std::move(server_end));
-          },
+      .clock = [this, dispatcher = dispatcher ? dispatcher : dispatcher_](
+                   fidl::ServerEnd<fuchsia_hardware_clock::Clock> server_end) {
+        Bind(dispatcher, std::move(server_end));
+      },
   });
 }
 

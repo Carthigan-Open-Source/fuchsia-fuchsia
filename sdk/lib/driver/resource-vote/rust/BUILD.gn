@@ -33,29 +33,44 @@ group("tests") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_library("rust") {
-  sources = [ "src/lib.rs" ]
+  sources = [
+    "src/conformance.rs",
+    "src/lib.rs",
+    "src/node_start_tracker.rs",
+  ]
   crate_name = "fdf_resource_vote"
   edition = "2024"
   lint_config = "//build/config/rust/lints:clippy_warn_all"
   visibility = [ "//*" ]
   deps = [
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/rust/zx",
     "//src/lib/diagnostics/inspect/rust",
+    "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-sync",
+    "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
   ]
 }
 
 rustc_test("fdf_resource_vote_test") {
-  sources = [ "src/lib.rs" ]
+  sources = [
+    "src/conformance.rs",
+    "src/lib.rs",
+    "src/node_start_tracker.rs",
+  ]
   edition = "2024"
   deps = [
+           "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
            "//sdk/rust/zx",
            "//src/lib/diagnostics/inspect/rust",
+           "//src/lib/fuchsia-async",
            "//src/lib/fuchsia-sync",
+           "//third_party/rust_crates:futures",
            "//third_party/rust_crates:log",
          ] + [
            "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+           "//src/lib/fidl/rust/fidl",
            "//src/lib/fuchsia",
          ]
   lint_config = "//build/config/rust/lints:clippy_warn_all"
