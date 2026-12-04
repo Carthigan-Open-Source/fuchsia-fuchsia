@@ -34,38 +34,43 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Values(
         // NETLINK_ROUTE xperms test cases
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_GETLINK, NLM_F_REQUEST | NLM_F_ACK,
-                                            "nlmsg_xperms_getlink_yes_t", fit::ok()},
+                                            "test_netlink_xperms_getlink_yes_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_GETLINK, NLM_F_REQUEST | NLM_F_ACK,
-                                            "nlmsg_xperms_getlink_no_xperms_t", fit::ok()},
+                                            "test_netlink_xperms_getlink_no_xperms_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_GETLINK, NLM_F_REQUEST | NLM_F_ACK,
-                                            "nlmsg_xperms_getlink_no_nlmsg_t", fit::error(EACCES)},
+                                            "test_netlink_xperms_getlink_no_nlmsg_t",
+                                            fit::error(EACCES)},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_GETLINK, NLM_F_REQUEST | NLM_F_ACK,
-                                            "nlmsg_xperms_no_getlink_t", fit::error(EACCES)},
+                                            "test_netlink_xperms_no_getlink_t", fit::error(EACCES)},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_GETROUTE, NLM_F_REQUEST | NLM_F_ACK,
-                                            "nlmsg_xperms_getroute_yes_t", fit::ok()},
+                                            "test_netlink_xperms_getroute_yes_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_GETROUTE, NLM_F_REQUEST | NLM_F_ACK,
-                                            "nlmsg_xperms_getroute_no_xperms_t", fit::ok()},
+                                            "test_netlink_xperms_getroute_no_xperms_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_GETROUTE, NLM_F_REQUEST | NLM_F_ACK,
-                                            "nlmsg_xperms_getroute_no_nlmsg_t", fit::error(EACCES)},
+                                            "test_netlink_xperms_getroute_no_nlmsg_t",
+                                            fit::error(EACCES)},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_GETROUTE, NLM_F_REQUEST | NLM_F_ACK,
-                                            "nlmsg_xperms_no_getroute_t", fit::error(EACCES)},
+                                            "test_netlink_xperms_no_getroute_t",
+                                            fit::error(EACCES)},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_NEWROUTE, NLM_F_REQUEST | NLM_F_ACK,
-                                            "nlmsg_xperms_newroute_yes_t", fit::ok()},
+                                            "test_netlink_xperms_newroute_yes_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_ROUTE, RTM_NEWROUTE, NLM_F_REQUEST | NLM_F_ACK,
-                                            "nlmsg_xperms_newroute_no_t", fit::error(EACCES)},
+                                            "test_netlink_xperms_newroute_no_t",
+                                            fit::error(EACCES)},
 
         // NETLINK_AUDIT xperms test cases
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_SET, NLM_F_REQUEST,
-                                            "nlmsg_xperms_audit_set_yes_t", fit::ok()},
+                                            "test_netlink_xperms_audit_set_yes_t", fit::ok()},
         netlink_util::NetlinkSocketTestCase{NETLINK_AUDIT, AUDIT_SET, NLM_F_REQUEST,
-                                            "nlmsg_xperms_audit_set_no_t", fit::error(EACCES)}
+                                            "test_netlink_xperms_audit_set_no_t",
+                                            fit::error(EACCES)}
 
         ));
 
 TEST_P(NetlinkSocketXpermsTest, CheckNetlinkMsgXperms) {
   const netlink_util::NetlinkSocketTestCase& test_case = GetParam();
 
-  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:nlmsg_xperms_test_t:s0", [test_case]() {
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_netlink_xperms_t:s0", [test_case]() {
     EXPECT_THAT(netlink_util::SendNetlinkMsg(test_case),
                 SyscallMatchesResult(test_case.expected_result));
   }));

@@ -266,7 +266,7 @@ TEST(NetlinkAuditTest, SetRateLimit) {
 
 TEST(NetlinkAuditTest, SocketCreateAllowed) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:audit_netlink_create_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_netlink_audit_create_t:s0", [&] {
     fbl::unique_fd fd(socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT));
     EXPECT_THAT(fd.get(), SyscallSucceeds()) << "Netlink socket open should succeed";
   }));
@@ -274,7 +274,7 @@ TEST(NetlinkAuditTest, SocketCreateAllowed) {
 
 TEST(NetlinkAuditTest, SocketCreateDenied) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:audit_netlink_restricted_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_netlink_audit_restricted_t:s0", [&] {
     fbl::unique_fd fd(socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT));
     EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES)) << "Netlink socket open should fail";
   }));
@@ -295,7 +295,7 @@ std::string ReadNextAvcMessage(ScopedAuditDaemon& daemon) {
     auto* nlh = reinterpret_cast<struct nlmsghdr*>(buf);
     if (nlh->nlmsg_type == AUDIT_AVC) {
       std::string_view msg = ExtractAuditMessage(nlh, recv_res.value());
-      if (msg.find("scontext=test_u:test_r:audit_netlink_restricted_test_t:s0") !=
+      if (msg.find("scontext=test_u:test_r:test_netlink_audit_restricted_t:s0") !=
           std::string_view::npos) {
         return std::string(msg);
       }
@@ -413,7 +413,7 @@ TEST(NetlinkAuditTest, AuditUnderHeldKernelLocks) {
   ev.data.fd = audit_fd.get();
   ASSERT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_ADD, audit_fd.get(), &ev), SyscallSucceeds());
 
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:audit_netlink_restricted_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_netlink_audit_restricted_t:s0", [&] {
     // Triggers an SELinux AVC audit while holding memory-manager locks.
     const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     void* addr = mmap(/*addr=*/nullptr, page_size, PROT_READ | PROT_WRITE,
@@ -495,7 +495,7 @@ TEST(NetlinkAuditTest, AvcHexEscapesComm) {
   auto enforce = ScopedEnforcement::SetEnforcing();
 
   for (const auto& test_case : kCases) {
-    ASSERT_TRUE(RunSubprocessAs("test_u:test_r:audit_netlink_restricted_test_t:s0", [&] {
+    ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_netlink_audit_restricted_t:s0", [&] {
       ASSERT_THAT(prctl(PR_SET_NAME, test_case.comm, 0, 0, 0), SyscallSucceeds());
       EXPECT_THAT(socket(AF_NETLINK, SOCK_RAW, NETLINK_AUDIT), SyscallFailsWithErrno(EACCES));
     }));
@@ -514,13 +514,13 @@ struct SendTestParam {
 
 class NetlinkAuditSendTest : public ::testing::TestWithParam<SendTestParam> {};
 
-const char kCreateOnlyLabel[] = "test_u:test_r:audit_netlink_create_test_t:s0";
-const char kReadLabel[] = "test_u:test_r:audit_netlink_read_test_t:s0";
-const char kWriteLabel[] = "test_u:test_r:audit_netlink_write_test_t:s0";
-const char kWriteRelayLabel[] = "test_u:test_r:audit_netlink_write_relay_test_t:s0";
-const char kAllowWithWriteCapLabel[] = "test_u:test_r:audit_netlink_allow_with_write_cap_test_t:s0";
+const char kCreateOnlyLabel[] = "test_u:test_r:test_netlink_audit_create_t:s0";
+const char kReadLabel[] = "test_u:test_r:test_netlink_audit_read_t:s0";
+const char kWriteLabel[] = "test_u:test_r:test_netlink_audit_write_t:s0";
+const char kWriteRelayLabel[] = "test_u:test_r:test_netlink_audit_write_relay_t:s0";
+const char kAllowWithWriteCapLabel[] = "test_u:test_r:test_netlink_audit_allow_with_write_cap_t:s0";
 const char kAllowWithoutWriteCapLabel[] =
-    "test_u:test_r:audit_netlink_allow_without_write_cap_test_t:s0";
+    "test_u:test_r:test_netlink_audit_allow_without_write_cap_t:s0";
 
 TEST_P(NetlinkAuditSendTest, Send) {
   auto send_test = GetParam();

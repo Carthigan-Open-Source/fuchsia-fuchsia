@@ -1286,37 +1286,37 @@
         {
             "name": "NetlinkAuditTest.SocketCreateDenied",
             "audit_expectations": [
-                "avc:  denied  { create } for scontext=test_u:test_r:audit_netlink_restricted_test_t:s0 tcontext=test_u:test_r:audit_netlink_restricted_test_t:s0 tclass=netlink_audit_socket permissive=0"
+                "avc:  denied  { create } for scontext=test_u:test_r:test_netlink_audit_restricted_t:s0 tcontext=test_u:test_r:test_netlink_audit_restricted_t:s0 tclass=netlink_audit_socket permissive=0"
             ]
         },
         {
             "name": "NetlinkAuditWriteTestSuite/NetlinkAuditSendTest.Send/0",
             "audit_expectations": [
-                "avc:  denied  { write } for scontext=test_u:test_r:audit_netlink_create_test_t:s0 tcontext=test_u:test_r:audit_netlink_create_test_t:s0 tclass=netlink_audit_socket permissive=0"
+                "avc:  denied  { write } for scontext=test_u:test_r:test_netlink_audit_create_t:s0 tcontext=test_u:test_r:test_netlink_audit_create_t:s0 tclass=netlink_audit_socket permissive=0"
             ]
         },
         {
             "name": "NetlinkAuditWriteTestSuite/NetlinkAuditSendTest.Send/1",
             "audit_expectations": [
-                "avc:  denied  { write } for scontext=test_u:test_r:audit_netlink_read_test_t:s0 tcontext=test_u:test_r:audit_netlink_read_test_t:s0 tclass=netlink_audit_socket permissive=0"
+                "avc:  denied  { write } for scontext=test_u:test_r:test_netlink_audit_read_t:s0 tcontext=test_u:test_r:test_netlink_audit_read_t:s0 tclass=netlink_audit_socket permissive=0"
             ]
         },
         {
             "name": "NetlinkAuditWriteTestSuite/NetlinkAuditSendTest.Send/2",
             "audit_expectations": [
-                "avc:  denied  { nlmsg_relay } for scontext=test_u:test_r:audit_netlink_write_test_t:s0 tcontext=test_u:test_r:audit_netlink_write_test_t:s0 tclass=netlink_audit_socket permissive=0"
+                "avc:  denied  { nlmsg_relay } for scontext=test_u:test_r:test_netlink_audit_write_t:s0 tcontext=test_u:test_r:test_netlink_audit_write_t:s0 tclass=netlink_audit_socket permissive=0"
             ]
         },
         {
             "name": "NetlinkAuditWriteTestSuite/NetlinkAuditSendTest.Send/3",
             "audit_expectations": [
-                "avc:  denied  { audit_write } for capability=29  scontext=test_u:test_r:audit_netlink_write_relay_test_t:s0 tcontext=test_u:test_r:audit_netlink_write_relay_test_t:s0 tclass=capability permissive=0"
+                "avc:  denied  { audit_write } for capability=29  scontext=test_u:test_r:test_netlink_audit_write_relay_t:s0 tcontext=test_u:test_r:test_netlink_audit_write_relay_t:s0 tclass=capability permissive=0"
             ]
         },
         {
             "name": "NetlinkAuditWriteTestSuite/NetlinkAuditSendTest.Send/4",
             "audit_expectations": [
-                "avc:  denied  { audit_write } for capability=29  scontext=test_u:test_r:audit_netlink_allow_without_write_cap_test_t:s0 tcontext=test_u:test_r:audit_netlink_allow_without_write_cap_test_t:s0 tclass=capability permissive=0"
+                "avc:  denied  { audit_write } for capability=29  scontext=test_u:test_r:test_netlink_audit_allow_without_write_cap_t:s0 tcontext=test_u:test_r:test_netlink_audit_allow_without_write_cap_t:s0 tclass=capability permissive=0"
             ]
         },
         {
@@ -1430,37 +1430,37 @@
         {
             "name": "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/2",
             "audit_expectations": [
-                "avc:  denied  { nlmsg } for nl-msgtype=26 scontext=test_u:test_r:nlmsg_xperms_test_t:s0 tcontext=test_u:test_r:nlmsg_xperms_getroute_no_nlmsg_t:s0 tclass=netlink_route_socket permissive=0"
+                "avc:  denied  { nlmsg } for nl-msgtype=26 scontext=test_u:test_r:test_netlink_xperms_t:s0 tcontext=test_u:test_r:test_netlink_xperms_getroute_no_nlmsg_t:s0 tclass=netlink_route_socket permissive=0"
             ]
         },
         {
             "name": "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/3",
             "audit_expectations": [
-                "avc:  denied  { nlmsg } for nl-msgtype=26 scontext=test_u:test_r:nlmsg_xperms_test_t:s0 tcontext=test_u:test_r:nlmsg_xperms_no_getroute_t:s0 tclass=netlink_route_socket permissive=0"
+                "avc:  denied  { nlmsg } for nl-msgtype=26 scontext=test_u:test_r:test_netlink_xperms_t:s0 tcontext=test_u:test_r:test_netlink_xperms_no_getroute_t:s0 tclass=netlink_route_socket permissive=0"
             ]
         },
         {
             "name": "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/4",
             "audit_expectations": [
-                "avc:  denied  { net_admin } for capability=12  scontext=test_u:test_r:nlmsg_xperms_test_t:s0 tcontext=test_u:test_r:nlmsg_xperms_test_t:s0 tclass=capability permissive=0"
+                "avc:  denied  { net_admin } for capability=12  scontext=test_u:test_r:test_netlink_xperms_t:s0 tcontext=test_u:test_r:test_netlink_xperms_t:s0 tclass=capability permissive=0"
             ]
         },
         {
             "name": "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/5",
             "audit_expectations": [
-                "avc:  denied  { nlmsg } for nl-msgtype=24 scontext=test_u:test_r:nlmsg_xperms_test_t:s0 tcontext=test_u:test_r:nlmsg_xperms_newroute_no_t:s0 tclass=netlink_route_socket permissive=0"
+                "avc:  denied  { nlmsg } for nl-msgtype=24 scontext=test_u:test_r:test_netlink_xperms_t:s0 tcontext=test_u:test_r:test_netlink_xperms_newroute_no_t:s0 tclass=netlink_route_socket permissive=0"
             ]
         },
         {
             "name": "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/6",
             "audit_expectations": [
-                "avc:  denied  { audit_control } for capability=30  scontext=test_u:test_r:nlmsg_xperms_test_t:s0 tcontext=test_u:test_r:nlmsg_xperms_test_t:s0 tclass=capability permissive=0"
+                "avc:  denied  { audit_control } for capability=30  scontext=test_u:test_r:test_netlink_xperms_t:s0 tcontext=test_u:test_r:test_netlink_xperms_t:s0 tclass=capability permissive=0"
             ]
         },
         {
             "name": "NetlinkSocketTests/NetlinkSocketXpermsTest.CheckNetlinkMsgXperms/7",
             "audit_expectations": [
-                "avc:  denied  { nlmsg } for nl-msgtype=1001 scontext=test_u:test_r:nlmsg_xperms_test_t:s0 tcontext=test_u:test_r:nlmsg_xperms_audit_set_no_t:s0 tclass=netlink_audit_socket permissive=0"
+                "avc:  denied  { nlmsg } for nl-msgtype=1001 scontext=test_u:test_r:test_netlink_xperms_t:s0 tcontext=test_u:test_r:test_netlink_xperms_audit_set_no_t:s0 tclass=netlink_audit_socket permissive=0"
             ]
         },
         {
