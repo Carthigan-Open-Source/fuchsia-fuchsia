@@ -20,7 +20,9 @@ use fxfs::object_handle::{ObjectHandle, ReadObjectHandle};
 use fxfs::object_store::data_object_handle::OverwriteOptions;
 use fxfs::object_store::object_record::EncryptionKey;
 use fxfs::object_store::transaction::{LockKey, Options, lock_keys};
-use fxfs::object_store::{DataObjectHandle, FSCRYPT_KEY_ID, ObjectDescriptor};
+use fxfs::object_store::{
+    DataObjectHandle, FSCRYPT_KEY_ID, LocalHandleOwner, ObjectDescriptor, StoreObjectHandle,
+};
 use fxfs_crypto::WrappingKeyId;
 use fxfs_macros::ToWeakNode;
 use fxfs_trace::{TraceFutureExt, trace_future_args};
@@ -323,46 +325,7 @@ impl FxFile {
     }
 
     async fn fscrypt_policy(&self) -> Result<Option<fio::FscryptPolicy>, zx::Status> {
-        if self.handle.store().is_encrypted() {
-            if let Some(key) = self
-                .handle
-                .store()
-                .get_keys(self.object_id())
-                .await
-                .map_err(map_to_status)?
-                .get(FSCRYPT_KEY_ID)
-            {
-                match key {
-                    EncryptionKey::Fxfs(fxfs_key) => {
-                        return Ok(Some(fio::FscryptPolicy {
-                            key_identifier: fxfs_key.wrapping_key_id,
-                            flags: fio::FscryptPolicyFlags::PAD_16,
-                        }));
-                    }
-                    EncryptionKey::FscryptInoLblk32File { key_identifier } => {
-                        return Ok(Some(fio::FscryptPolicy {
-                            key_identifier: *key_identifier,
-                            flags: fio::FscryptPolicyFlags::PAD_16
-                                | fio::FscryptPolicyFlags::IV_INO_LBLK_32,
-                        }));
-                    }
-                    EncryptionKey::FscryptInoLblk64File { key_identifier } => {
-                        return Ok(Some(fio::FscryptPolicy {
-                            key_identifier: *key_identifier,
-                            flags: fio::FscryptPolicyFlags::PAD_16
-                                | fio::FscryptPolicyFlags::IV_INO_LBLK_64,
-                        }));
-                    }
-                    EncryptionKey::FscryptInoLblk32Dir { .. }
-                    | EncryptionKey::FscryptInoLblk64Dir { .. } => {
-                        error!("Unexpected key type for file: {:?}", key);
-                        return Ok(None);
-                    }
-                    EncryptionKey::LegacyFxfs(_) => unreachable!(),
-                }
-            }
-        }
-        Ok(None)
+        fscrypt_policy(self.handle.store_handle()).await
     }
 
     /// Forcibly marks the file as clean.
@@ -517,6 +480,50 @@ impl FxNode for FxFile {
     fn mark_to_be_purged(self: Arc<Self>) {
         self.update_state(|old| State(old.0 | TO_BE_PURGED));
     }
+}
+
+pub async fn fscrypt_policy<O: LocalHandleOwner>(
+    handle: &StoreObjectHandle<O>,
+) -> Result<Option<fio::FscryptPolicy>, zx::Status> {
+    if handle.store().is_encrypted() {
+        if let Some(key) = handle
+            .store()
+            .get_keys(handle.object_id())
+            .await
+            .map_err(map_to_status)?
+            .get(FSCRYPT_KEY_ID)
+        {
+            match key {
+                EncryptionKey::Fxfs(fxfs_key) => {
+                    return Ok(Some(fio::FscryptPolicy {
+                        key_identifier: fxfs_key.wrapping_key_id,
+                        flags: fio::FscryptPolicyFlags::PAD_16,
+                    }));
+                }
+                EncryptionKey::FscryptInoLblk32File { key_identifier } => {
+                    return Ok(Some(fio::FscryptPolicy {
+                        key_identifier: *key_identifier,
+                        flags: fio::FscryptPolicyFlags::PAD_16
+                            | fio::FscryptPolicyFlags::IV_INO_LBLK_32,
+                    }));
+                }
+                EncryptionKey::FscryptInoLblk64File { key_identifier } => {
+                    return Ok(Some(fio::FscryptPolicy {
+                        key_identifier: *key_identifier,
+                        flags: fio::FscryptPolicyFlags::PAD_16
+                            | fio::FscryptPolicyFlags::IV_INO_LBLK_64,
+                    }));
+                }
+                EncryptionKey::FscryptInoLblk32Dir { .. }
+                | EncryptionKey::FscryptInoLblk64Dir { .. } => {
+                    error!("Unexpected key type for file: {:?}", key);
+                    return Ok(None);
+                }
+                EncryptionKey::LegacyFxfs(_) => unreachable!(),
+            }
+        }
+    }
+    Ok(None)
 }
 
 impl GetEntryInfo for FxFile {

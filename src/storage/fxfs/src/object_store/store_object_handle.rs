@@ -9,7 +9,7 @@ use crate::log::*;
 use crate::lsm_tree::Query;
 use crate::lsm_tree::merge::{Merger, MergerIterator};
 use crate::lsm_tree::types::{ItemRef, LayerIterator};
-use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle};
+use crate::object_handle::{INVALID_OBJECT_ID, ObjectHandle, ObjectProperties};
 use crate::object_store::allocator::Preallocation;
 use crate::object_store::data_object_handle::WRITE_ATTR_BATCH_SIZE;
 use crate::object_store::extent_record::{
@@ -17,7 +17,8 @@ use crate::object_store::extent_record::{
 };
 use crate::object_store::object_manager::ObjectManager;
 use crate::object_store::object_record::{
-    AttributeKey, ExtendedAttributeValue, ObjectKey, ObjectKeyData, ObjectValue, Timestamp,
+    AttributeKey, DirType, ExtendedAttributeValue, ObjectAttributes, ObjectKey, ObjectKeyData,
+    ObjectKind, ObjectValue, Timestamp,
 };
 use crate::object_store::transaction::{
     AssocObj, AssociatedObject, LockKey, Mutation, ObjectStoreMutation, Options, ReadGuard,
@@ -2555,6 +2556,49 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
 
         transaction.commit().await?;
         Ok(())
+    }
+
+    /// Reads the [`ObjectProperties`] for a regular file object using `data_attribute_size` for
+    /// `ObjectProperties::data_attribute_size`.
+    pub async fn get_file_properties(
+        &self,
+        data_attribute_size: u64,
+    ) -> Result<ObjectProperties, Error> {
+        // We don't take a read guard here since the object properties are contained in a single
+        // object, which cannot be inconsistent. `data_attribute_size` is provided by the caller.
+        let value = self
+            .store()
+            .tree
+            .find_value(&ObjectKey::object(self.object_id()))
+            .await?
+            .expect("Unable to find object record");
+        match value {
+            ObjectValue::Object {
+                kind: ObjectKind::File { refs, .. },
+                attributes:
+                    ObjectAttributes {
+                        creation_time,
+                        modification_time,
+                        posix_attributes,
+                        allocated_size,
+                        access_time,
+                        change_time,
+                        ..
+                    },
+            } => Ok(ObjectProperties {
+                refs,
+                allocated_size,
+                data_attribute_size,
+                creation_time,
+                modification_time,
+                access_time,
+                change_time,
+                sub_dirs: 0,
+                posix_attributes,
+                dir_type: DirType::Normal,
+            }),
+            _ => bail!(FxfsError::NotFile),
+        }
     }
 
     /// Returns a future that will pre-fetches the keys so as to avoid paying the performance
