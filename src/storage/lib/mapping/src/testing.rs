@@ -85,6 +85,7 @@ impl DerefMut for AlignedBuffer {
 pub struct TestVecBufferInner {
     pub commits: Vec<(u64, usize)>,
     pub output: Vec<u8>,
+    pub failure_status: Option<zx::Status>,
 }
 
 #[derive(Clone)]
@@ -117,6 +118,10 @@ impl TestVecBufferReceiver {
 
     pub fn output(&self) -> Vec<u8> {
         self.inner.lock().output.clone()
+    }
+
+    pub fn failure_status(&self) -> Option<zx::Status> {
+        self.inner.lock().failure_status
     }
 }
 
@@ -221,6 +226,10 @@ impl PageRequest for TestVecBuffer {
             offset: head_range.start,
             receiver: self.receiver.clone(),
         }
+    }
+
+    fn set_failure_status(&mut self, status: zx::Status) {
+        self.receiver.inner.lock().failure_status = Some(status);
     }
 }
 

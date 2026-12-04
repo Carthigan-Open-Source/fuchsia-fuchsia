@@ -104,6 +104,12 @@ pub trait PageRequest: DataBuffer + Sized {
     fn forwards_trace_flow(&self) -> bool {
         false
     }
+
+    /// Sets the failure status reported to the kernel pager if this request is dropped before its
+    /// requested range is fully committed.
+    ///
+    /// Defaults to a no-op for non-direct-pager implementations.
+    fn set_failure_status(&mut self, _status: zx::Status) {}
 }
 
 /// A no-op [`PageRequest`] for intermediate mapper sessions that do not run a kernel pager thread.
