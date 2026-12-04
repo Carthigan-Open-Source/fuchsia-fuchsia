@@ -58,10 +58,6 @@
             },
             "default": []
         },
-        "config": {
-            "type": "object",
-            "description": "Structured configuration schema for the driver component."
-        },
         "facets": {
             "type": "object",
             "description": "Optional CML facets section (e.g. fuchsia.dash.launcher-tool-urls)."
@@ -287,16 +283,8 @@
         },
         "SdioBind": {
             "type": "object",
-            "description": "SDIO bus bind rules matching vendor ID, product/device ID, and function number.",
+            "description": "SDIO bus bind rules matching function number.",
             "properties": {
-                "vid": {
-                    "$ref": "#/definitions/RuleValue",
-                    "description": "SDIO Vendor ID (e.g. '0x02d0' or a named constant). Matches fuchsia.sdio.VID."
-                },
-                "pid": {
-                    "$ref": "#/definitions/RuleValue",
-                    "description": "SDIO Product/Device ID (e.g. '0x4345' or a named constant). Matches fuchsia.sdio.PID."
-                },
                 "function": {
                     "$ref": "#/definitions/RuleValue",
                     "description": "SDIO Function number (e.g. 1). Matches fuchsia.sdio.FUNCTION."
@@ -358,11 +346,11 @@
                 },
                 "one_of": {
                     "type": "array",
-                    "description": "Conditional branching alternative bind rules (emits 'if ... else if ... else ...'). An alternative may contain its own 'one_of' to emit a nested conditional inside its branch.",
+                    "description": "Conditional branching alternative bind rules (emits 'if ... else if ... else ...'). Requires at least two alternatives; nesting is not supported.",
                     "items": {
                         "$ref": "#/definitions/DmlBind"
                     },
-                    "minItems": 1
+                    "minItems": 2
                 },
                 "rules": {
                     "type": "object",
@@ -371,85 +359,11 @@
                         "$ref": "#/definitions/RuleValue"
                     }
                 },
-                "primary": {
-                    "$ref": "#/definitions/BindPrimary",
-                    "description": "Explicit primary parent node definition for composite drivers."
-                },
-                "name": {
-                    "type": "string",
-                    "description": "Composite bind name override (alias of composite_name)."
-                },
                 "composite_name": {
                     "type": "string",
                     "description": "Composite bind name override."
                 }
             },
-            "additionalProperties": false
-        },
-        "BindPrimary": {
-            "type": "object",
-            "description": "Explicit primary parent node definition inside a composite bind block.",
-            "properties": {
-                "node": {
-                    "type": "string",
-                    "description": "Name of the primary parent node."
-                },
-                "compat": {
-                    "$ref": "#/definitions/RuleValue"
-                },
-                "protocol": {
-                    "$ref": "#/definitions/RuleValue"
-                },
-                "service": {
-                    "type": "string"
-                },
-                "banjo": {
-                    "type": "string"
-                },
-                "transport": {
-                    "type": "string"
-                },
-                "pci": {
-                    "$ref": "#/definitions/PciBind"
-                },
-                "usb": {
-                    "$ref": "#/definitions/UsbBind"
-                },
-                "acpi": {
-                    "$ref": "#/definitions/AcpiBind"
-                },
-                "sdio": {
-                    "$ref": "#/definitions/SdioBind"
-                },
-                "id": {
-                    "$ref": "#/definitions/RuleValue"
-                },
-                "nand": {
-                    "$ref": "#/definitions/RuleValue"
-                },
-                "node_name": {
-                    "$ref": "#/definitions/RuleValue"
-                },
-                "match_name": {
-                    "type": "boolean"
-                },
-                "one_of": {
-                    "type": "array",
-                    "items": {
-                        "$ref": "#/definitions/DmlBind"
-                    },
-                    "minItems": 1
-                },
-                "rules": {
-                    "type": "object",
-                    "additionalProperties": {
-                        "$ref": "#/definitions/RuleValue"
-                    }
-                }
-            },
-            "required": [
-                "node"
-            ],
             "additionalProperties": false
         },
         "Program": {
@@ -493,17 +407,6 @@
                         }
                     ]
                 },
-                "requirements": {
-                    "description": "Alias for 'bind'.",
-                    "oneOf": [
-                        {
-                            "$ref": "#/definitions/DmlBind"
-                        },
-                        {
-                            "const": false
-                        }
-                    ]
-                },
                 "driver_name": {
                     "type": "string",
                     "description": "Driver name override, typically used in board manifests."
@@ -530,17 +433,9 @@
                     ],
                     "description": "FIDL or Banjo protocol name, or array of protocol names."
                 },
-                "banjo": {
-                    "type": "string",
-                    "description": "Banjo protocol capability (e.g. 'fuchsia.acpi.BIND_PROTOCOL.DEVICE')."
-                },
                 "name": {
                     "type": "string",
                     "description": "Name of the parent node in a composite driver or capability instance name."
-                },
-                "instance_name": {
-                    "type": "string",
-                    "description": "Alias for 'name'."
                 },
                 "availability": {
                     "type": "string",
@@ -559,14 +454,6 @@
                 "transport": {
                     "type": "string",
                     "description": "Transport mechanism for the service connection (e.g. 'Zircon', 'Driver', 'Banjo')."
-                },
-                "generate_bind_rule": {
-                    "type": "boolean",
-                    "description": "Whether to generate a parent bind rule for this entry (default: true). Set false for framework services not bound to nodes."
-                },
-                "generate_bind_rules": {
-                    "type": "boolean",
-                    "description": "Alias for generate_bind_rule."
                 },
                 "bind": {
                     "$ref": "#/definitions/DmlBind",

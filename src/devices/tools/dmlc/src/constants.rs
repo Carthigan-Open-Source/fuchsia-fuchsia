@@ -443,10 +443,8 @@ impl ConstantTable {
         let Some(program_map) = program.as_object_mut() else {
             return Ok(());
         };
-        for key in ["bind", "requirements"] {
-            if let Some(bind_val) = program_map.get_mut(key) {
-                self.resolve_bind_value(bind_val)?;
-            }
+        if let Some(bind_val) = program_map.get_mut("bind") {
+            self.resolve_bind_value(bind_val)?;
         }
         Ok(())
     }
@@ -477,23 +475,6 @@ impl ConstantTable {
         };
         for (key, value) in map.iter_mut() {
             match key.as_str() {
-                "primary" => {
-                    if let Some(primary_map) = value.as_object_mut() {
-                        for (primary_key, primary_value) in primary_map.iter_mut() {
-                            match primary_key.as_str() {
-                                "node" => continue,
-                                "one_of" => {
-                                    if let Some(alternatives) = primary_value.as_array_mut() {
-                                        for alternative in alternatives.iter_mut() {
-                                            self.resolve_bind_value(alternative)?;
-                                        }
-                                    }
-                                }
-                                _ => self.resolve_value(primary_value)?,
-                            }
-                        }
-                    }
-                }
                 "one_of" => {
                     if let Some(alternatives) = value.as_array_mut() {
                         for alternative in alternatives.iter_mut() {
@@ -501,7 +482,7 @@ impl ConstantTable {
                         }
                     }
                 }
-                "composite_name" | "name" => continue,
+                "composite_name" => continue,
                 _ => self.resolve_value(value)?,
             }
         }
@@ -1772,29 +1753,21 @@ mod tests {
             "constants": { "X": "nvme" },
             "capabilities": [{ "service": "nvme" }],
             "expose": [{ "service": "nvme", "from": "self" }],
-            "config": { "nvme": "AUDIO" },
             "facets": { "nvme": "AUDIO" },
             "program": {
                 "binary": "nvme",
                 "driver_name": "nvme",
                 "bind": {
                     "composite_name": "nvme",
-                    "primary": {
-                        "node": "nvme",
-                        "pci": {
-                            "vid": "pci.VID.GOOGLE",
-                            "did": "AUDIO",
-                        },
-                        "one_of": [
-                            { "id": "AUDIO" },
-                        ],
-                    },
                     "one_of": [
                         {
                             "pci": {
                                 "vid": "pci.VID.GOOGLE",
                                 "did": "nvme",
                             },
+                        },
+                        {
+                            "id": "AUDIO",
                         },
                     ],
                 },
@@ -1822,21 +1795,17 @@ mod tests {
         assert_eq!(driver["constants"]["X"], json!("nvme"));
         assert_eq!(driver["capabilities"][0]["service"], json!("nvme"));
         assert_eq!(driver["expose"][0]["service"], json!("nvme"));
-        assert_eq!(driver["config"]["nvme"], json!("AUDIO"));
         assert_eq!(driver["facets"]["nvme"], json!("AUDIO"));
         assert_eq!(driver["program"]["binary"], json!("nvme"));
         assert_eq!(driver["program"]["driver_name"], json!("nvme"));
         assert_eq!(driver["program"]["bind"]["composite_name"], json!("nvme"));
-        assert_eq!(driver["program"]["bind"]["primary"]["node"], json!("nvme"));
         assert_eq!(driver["use"][0]["name"], json!("nvme"));
         assert_eq!(driver["use"][0]["service"], json!("nvme"));
 
         // Bind and constraint values are resolved.
-        assert_eq!(driver["program"]["bind"]["primary"]["pci"]["vid"], json!(0x1ae0));
-        assert_eq!(driver["program"]["bind"]["primary"]["pci"]["did"], json!(0x1000b));
-        assert_eq!(driver["program"]["bind"]["primary"]["one_of"][0]["id"], json!(0x1000b));
         assert_eq!(driver["program"]["bind"]["one_of"][0]["pci"]["vid"], json!(0x1ae0));
         assert_eq!(driver["program"]["bind"]["one_of"][0]["pci"]["did"], json!(1));
+        assert_eq!(driver["program"]["bind"]["one_of"][1]["id"], json!(0x1000b));
         assert_eq!(driver["use"][0]["bind"]["pci"]["vid"], json!(0x1ae0));
         assert_eq!(driver["use"][0]["constraints"]["clock_id"], json!(0x1000b));
 

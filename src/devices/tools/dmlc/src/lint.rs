@@ -31,10 +31,8 @@ const DRIVER_TOP_LEVEL_FIELDS: &[&str] = &[
     "capabilities",
     "use",
     "expose",
-    "config",
     "facets",
     "driver_configs",
-    "service_constraints",
 ];
 
 /// Valid top-level fields on `ConstantsShard` in `src/devices/tools/dmlc/src/constants.rs`.
@@ -65,7 +63,7 @@ const BOARD_IOMMU_FIELDS: &[&str] = &["name", "arm_smmu", "stub_iommu"];
 /// Valid fields on bus shorthand structs in `src/devices/tools/dmlc/src/parser.rs`.
 const PCI_BIND_FIELDS: &[&str] = &["vid", "did", "class", "subclass", "interface", "topo"];
 const USB_BIND_FIELDS: &[&str] = &["vid", "pid", "class", "subclass", "protocol", "bind_protocol"];
-const SDIO_BIND_FIELDS: &[&str] = &["vid", "pid", "function"];
+const SDIO_BIND_FIELDS: &[&str] = &["function"];
 const ACPI_BIND_FIELDS: &[&str] = &["hid", "first_cid", "bus_type"];
 
 const LEGACY_PCI_FIELDS: &[&str] = &["pci_class", "pci_subclass", "pci_interface"];
@@ -308,16 +306,6 @@ fn shorthand_for_rule_key(key: &str) -> Option<ShorthandSpec> {
             ShorthandLocation::Nested("usb", "protocol"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.sdio.VID" => Some(ShorthandSpec::new(
-            "sdio: { vid: ... }",
-            ShorthandLocation::Nested("sdio", "vid"),
-            ShorthandValueKind::RuleValue,
-        )),
-        "fuchsia.sdio.PID" => Some(ShorthandSpec::new(
-            "sdio: { pid: ... }",
-            ShorthandLocation::Nested("sdio", "pid"),
-            ShorthandValueKind::RuleValue,
-        )),
         "fuchsia.sdio.FUNCTION" => Some(ShorthandSpec::new(
             "sdio: { function: ... }",
             ShorthandLocation::Nested("sdio", "function"),
@@ -420,8 +408,6 @@ struct ParentUseOccurrence {
     name_key: &'static str,
     is_primary: bool,
     has_bind: bool,
-    has_banjo: bool,
-    has_service_or_protocol: bool,
     is_init_step: bool,
 }
 
@@ -930,9 +916,6 @@ impl<'a> Linter<'a> {
                 name_key,
                 is_primary,
                 has_bind: obj.contains_key("bind") || obj.contains_key("requirements"),
-                has_banjo: obj.contains_key("banjo"),
-                has_service_or_protocol: obj.contains_key("service")
-                    || obj.contains_key("protocol"),
                 is_init_step,
             });
         }
@@ -962,7 +945,7 @@ impl<'a> Linter<'a> {
                             ),
                             span,
                         );
-                    } else if occ.has_bind || occ.has_banjo {
+                    } else if occ.has_bind {
                         self.emit(
                             "duplicate-parent-name",
                             LintLevel::Error,
@@ -984,26 +967,10 @@ impl<'a> Linter<'a> {
                     }
                 }
             } else {
-                // `driver_compiler.rs` permits splitting a non-primary parent into one
-                // `banjo` entry and one `service`/`protocol` entry with the same `name`,
-                // provided at most one defines `bind`.
-                let is_banjo_service_pair = occurrences.len() == 2
-                    && occurrences
-                        .iter()
-                        .filter(|o| o.has_banjo && !o.has_service_or_protocol)
-                        .count()
-                        == 1
-                    && occurrences
-                        .iter()
-                        .filter(|o| o.has_service_or_protocol && !o.has_banjo)
-                        .count()
-                        == 1;
-                let bind_count = occurrences.iter().filter(|o| o.has_bind).count();
-                if is_banjo_service_pair && bind_count <= 1 {
-                    continue;
-                }
-                if is_banjo_service_pair {
-                    let occ = &occurrences[1];
+                for occ in &occurrences[1..] {
+                    if occ.is_primary {
+                        continue;
+                    }
                     let span = self.spans.entry_span(&[
                         PathSeg::Key("use".into()),
                         PathSeg::Index(occ.index),
@@ -1013,29 +980,10 @@ impl<'a> Linter<'a> {
                         "duplicate-parent-name",
                         LintLevel::Error,
                         format!(
-                            "Duplicate 'bind' block on split parent '{parent_name}'; move 'bind' rules into a single entry (dmlc ignores 'bind' on the second entry)."
+                            "Duplicate parent name '{parent_name}' in 'use'; merge rules into a single parent entry or use distinct parent names."
                         ),
                         span,
                     );
-                } else {
-                    for occ in &occurrences[1..] {
-                        if occ.is_primary {
-                            continue;
-                        }
-                        let span = self.spans.entry_span(&[
-                            PathSeg::Key("use".into()),
-                            PathSeg::Index(occ.index),
-                            PathSeg::Key(occ.name_key.into()),
-                        ]);
-                        self.emit(
-                            "duplicate-parent-name",
-                            LintLevel::Error,
-                            format!(
-                                "Duplicate parent name '{parent_name}' in 'use'; merge rules into a single parent entry or use distinct parent names."
-                            ),
-                            span,
-                        );
-                    }
                 }
             }
         }
@@ -1071,11 +1019,7 @@ impl<'a> Linter<'a> {
                 if !is_required {
                     continue;
                 }
-                if obj.contains_key("banjo")
-                    || obj.contains_key("from")
-                    || obj.contains_key("as")
-                    || obj.contains_key("path")
-                {
+                if obj.contains_key("from") || obj.contains_key("as") || obj.contains_key("path") {
                     continue;
                 }
                 if let Some(svc) = obj.get("service").and_then(|v| v.as_str())
@@ -1101,18 +1045,6 @@ impl<'a> Linter<'a> {
             // 5. bind-protocol-in-service on use.service / use.protocol
             self.check_bind_protocol_in_capability(obj, &entry_path, "service");
             self.check_bind_protocol_in_capability(obj, &entry_path, "protocol");
-
-            // legacy-platform-bind-protocol on use.banjo
-            if let Some(banjo_val) = obj.get("banjo") {
-                let mut p = entry_path.clone();
-                p.push(PathSeg::Key("banjo".into()));
-                let has_compat = obj
-                    .get("bind")
-                    .or_else(|| obj.get("requirements"))
-                    .and_then(|v| v.as_object())
-                    .is_some_and(|b| b.contains_key("compat"));
-                self.check_legacy_platform_bind_protocol_value(banjo_val, &p, has_compat);
-            }
 
             // 19. deprecated-alias: instance_name, generate_bind_rules, requirements
             if obj.contains_key("instance_name") {
@@ -1181,7 +1113,6 @@ impl<'a> Linter<'a> {
             let has_bind = obj.contains_key("bind");
             let has_requirements = obj.contains_key("requirements");
             let has_bind_field = has_bind || has_requirements;
-            let has_banjo = obj.contains_key("banjo");
             let is_init_step =
                 top_service.is_some_and(crate::driver_compiler::is_init_step_service);
 
@@ -1213,9 +1144,6 @@ impl<'a> Linter<'a> {
                 if has_requirements {
                     unnamed_features.push(("requirements", "'requirements'"));
                 }
-                if has_banjo {
-                    unnamed_features.push(("banjo", "'banjo'"));
-                }
                 if is_init_step {
                     unnamed_features.push(("service", "init-step 'service'"));
                 }
@@ -1230,9 +1158,9 @@ impl<'a> Linter<'a> {
                     let labels: Vec<&str> =
                         unnamed_features.iter().map(|(_, label)| *label).collect();
                     let joined = format_label_list(&labels);
-                    let msg = if has_banjo || is_init_step {
+                    let msg = if is_init_step {
                         format!(
-                            "Unnamed 'use' entry sets {joined} without 'name'; dmlc ignores bind rules and omits banjo/init-step entries from CML when 'name' is omitted."
+                            "Unnamed 'use' entry sets {joined} without 'name'; dmlc ignores bind rules and omits init-step entries from CML when 'name' is omitted."
                         )
                     } else {
                         format!(
@@ -1246,7 +1174,6 @@ impl<'a> Linter<'a> {
             let is_bare = !is_named
                 && !is_primary
                 && !has_bind_field
-                && !has_banjo
                 && !is_init_step
                 && !obj.contains_key("from")
                 && !obj.contains_key("as")
@@ -1540,12 +1467,7 @@ impl<'a> Linter<'a> {
             );
         }
 
-        // Recurse into `primary` and `one_of`.
-        if let Some(primary) = bind_obj.get("primary").and_then(|v| v.as_object()) {
-            let mut p = bind_path.to_vec();
-            p.push(PathSeg::Key("primary".into()));
-            self.lint_bind_object(primary, &p, driver_name);
-        }
+        // Recurse into `one_of`.
         if let Some(one_of) = bind_obj.get("one_of").and_then(|v| v.as_array()) {
             let mut one_of_path = bind_path.to_vec();
             one_of_path.push(PathSeg::Key("one_of".into()));
@@ -1610,7 +1532,7 @@ impl<'a> Linter<'a> {
                     "bind-protocol-in-service",
                     LintLevel::Error,
                     format!(
-                        "Capability '{name}' contains '.BIND_PROTOCOL.'; use 'banjo: \"{name}\"' instead of '{key}'."
+                        "Capability '{name}' contains '.BIND_PROTOCOL.'; put it in 'bind: {{ protocol: \"{name}\" }}' instead of '{key}'."
                     ),
                     self.spans.entry_span(&key_path),
                 );
@@ -1626,7 +1548,7 @@ impl<'a> Linter<'a> {
                             "bind-protocol-in-service",
                             LintLevel::Error,
                             format!(
-                                "Capability '{name}' contains '.BIND_PROTOCOL.'; use 'banjo: \"{name}\"' instead of '{key}'."
+                                "Capability '{name}' contains '.BIND_PROTOCOL.'; put it in 'bind: {{ protocol: \"{name}\" }}' instead of '{key}'."
                             ),
                             self.spans.entry_span(&item_path),
                         );
@@ -1914,8 +1836,6 @@ mod tests {
             "fuchsia.usb.CLASS",
             "fuchsia.usb.SUBCLASS",
             "fuchsia.usb.PROTOCOL",
-            "fuchsia.sdio.VID",
-            "fuchsia.sdio.PID",
             "fuchsia.sdio.FUNCTION",
             "fuchsia.acpi.HID",
             "fuchsia.acpi.FIRST_CID",
@@ -1924,7 +1844,7 @@ mod tests {
             "fuchsia.ID",
             "fuchsia.nand.CLASS",
         ];
-        assert_eq!(all_keys.len(), 23);
+        assert_eq!(all_keys.len(), 21);
 
         for key in all_keys {
             let dml = format!(
@@ -2121,7 +2041,6 @@ mod tests {
     use: [
         { name: "a", service: "fuchsia.acpi.BIND_PROTOCOL.DEVICE" },
         { name: "b", protocol: "fuchsia.usb.BIND_PROTOCOL.DEVICE" },
-        { name: "c", banjo: "fuchsia.test.BIND_PROTOCOL.DEVICE" },
     ],
 }"#;
         let findings = lint_str("meta/drv.dml", dml);
@@ -2195,14 +2114,16 @@ mod tests {
         assert_eq!(hits.len(), 1, "Got: {findings:?}");
         assert!(hits[0].message.contains("fuchsia.hardware.platform.device.Service"));
 
-        // banjo (in bind and on use entry), rules["fuchsia.BIND_PROTOCOL"], array, neq, and one_of.
+        // banjo (in bind), rules["fuchsia.BIND_PROTOCOL"], array, neq, and one_of.
         let complex = r#"{
     name: "drv",
     use: [
         {
             name: "p0",
             primary: true,
-            banjo: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+            bind: {
+                banjo: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+            },
         },
         {
             name: "p1",
@@ -2247,7 +2168,9 @@ mod tests {
         {
             name: "acpi",
             primary: true,
-            banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
+            bind: {
+                banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
+            },
         },
     ],
 }"#;
@@ -2625,14 +2548,13 @@ mod tests {
         assert_eq!(hits.len(), 4);
         assert!(hits.iter().all(|f| f.level == LintLevel::Error));
 
-        // pci/usb/sdio vid/pid/did must NOT be flagged!
+        // pci/usb vid/pid/did must NOT be flagged!
         let bus_dml = r#"{
     name: "bus_drv",
     program: {
         bind: {
             pci: { vid: "0x8086", did: "0x1234" },
             usb: { vid: "0x18d1", pid: "0x4e11" },
-            sdio: { vid: 1, pid: 2 },
         },
     },
 }"#;
@@ -2664,8 +2586,10 @@ mod tests {
         },
         {
             name: "b",
-            banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
-            transport: "Banjo",
+            bind: {
+                banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
+                transport: "Banjo",
+            },
         },
     ],
 }"#;
@@ -3123,54 +3047,6 @@ mod tests {
         assert_eq!(conflict_hits[0].level, LintLevel::Error);
         assert_eq!(conflict_hits[0].line, 11);
 
-        // Legitimate non-primary banjo + service split (with <= 1 bind block) -> 0 findings.
-        let banjo_service_split = r#"{
-    name: "drv",
-    use: [
-        {
-            name: "parent-a",
-            banjo: "fuchsia.gpio.BIND_PROTOCOL.DEVICE",
-        },
-        {
-            name: "parent-a",
-            service: "fuchsia.hardware.gpio.Service",
-            bind: { id: 1 },
-        },
-    ],
-}"#;
-        assert!(
-            lint_str("meta/drv.dml", banjo_service_split).is_empty(),
-            "Expected banjo+service split to be clean"
-        );
-
-        // Same banjo + service split where BOTH have `bind` -> Error (second bind dropped),
-        // with tailored message rather than suggesting merging banjo and service.
-        let both_bind = r#"{
-    name: "drv",
-    use: [
-        {
-            name: "parent-a",
-            banjo: "fuchsia.gpio.BIND_PROTOCOL.DEVICE",
-            bind: { id: 1 },
-        },
-        {
-            name: "parent-a",
-            service: "fuchsia.hardware.gpio.Service",
-            bind: { id: 2 },
-        },
-    ],
-}"#;
-        let both_bind_findings = lint_str("meta/drv.dml", both_bind);
-        let both_bind_hits = find_by_rule(&both_bind_findings, "duplicate-parent-name");
-        assert_eq!(both_bind_hits.len(), 1);
-        assert_eq!(both_bind_hits[0].level, LintLevel::Error);
-        assert_eq!(both_bind_hits[0].line, 10);
-        assert!(
-            both_bind_hits[0].message.contains("move 'bind' rules into a single entry"),
-            "Unexpected message: {}",
-            both_bind_hits[0].message
-        );
-
         // Non-primary `.Init` colliding with primary parent name -> Error (dropped from both
         // bind rules and CML).
         let primary_init_conflict = r#"{
@@ -3270,9 +3146,6 @@ mod tests {
             bind: { id: 2 },
         },
         {
-            banjo: "fuchsia.gpio.BIND_PROTOCOL.DEVICE",
-        },
-        {
             service: "fuchsia.gpio.Init",
         },
         {
@@ -3290,23 +3163,22 @@ mod tests {
         assert_eq!(opt_primary[0].line, 7);
 
         let unnamed = find_by_rule(&findings, "unnamed-use-bind");
-        assert_eq!(unnamed.len(), 6, "Got: {findings:?}");
+        assert_eq!(unnamed.len(), 5, "Got: {findings:?}");
         assert!(unnamed.iter().all(|f| f.level == LintLevel::Error));
         assert_eq!(unnamed[0].line, 13);
         assert_eq!(unnamed[1].line, 17);
         assert_eq!(unnamed[2].line, 19);
         assert_eq!(unnamed[3].line, 25);
-        assert_eq!(unnamed[4].line, 28);
-        assert_eq!(unnamed[5].line, 30);
+        assert_eq!(unnamed[4].line, 27);
         assert!(
-            unnamed[5].message.contains("'bind' and 'requirements'"),
+            unnamed[4].message.contains("'bind' and 'requirements'"),
             "Unexpected message: {}",
-            unnamed[5].message
+            unnamed[4].message
         );
         assert!(
-            !unnamed[5].message.contains("primary"),
+            !unnamed[4].message.contains("primary"),
             "Must not mention primary when primary is unset: {}",
-            unnamed[5].message
+            unnamed[4].message
         );
     }
 

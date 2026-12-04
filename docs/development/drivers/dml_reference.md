@@ -40,7 +40,7 @@ DML supports two categories of manifests:
 | :--- | :--- | :--- |
 | **Target** | Standalone or composite leaf/intermediate device drivers | System board drivers (e.g. Vim3, QEMU, Astro) |
 | **Outputs** | `.cml`, `.bind`, optional C++/Rust metadata parsers | `.cml`, `.bind`, `.fidl` board configuration |
-| **Top-Level Sections** | `name`, `include_inspect`, `constants`, `program`, `use`, `capabilities`, `expose`, `include`, `config` | `name`, `constants`, `program`, `children`, `offer`, `metadata_mappings`, `iommus`, `use`, `include` |
+| **Top-Level Sections** | `name`, `include_inspect`, `constants`, `program`, `use`, `capabilities`, `expose`, `include` | `name`, `constants`, `program`, `children`, `offer`, `metadata_mappings`, `iommus`, `use`, `include` |
 | **Binding Style** | Non-composite (`program.bind`) or composite (`use[].bind`) | Platform bus device binding (`program.bind`) |
 | **Hardware Nodes** | Consumes parent nodes | Declares child nodes and capability routes (`offer`) |
 
@@ -82,9 +82,6 @@ DML supports two categories of manifests:
 
   // Capabilities exposed to the framework or parent component.
   expose: [ ... ],
-
-  // Optional structured component configuration schema.
-  config: { ... },
 
   // Board manifest only: child device node definitions.
   children: [ ... ],
@@ -368,7 +365,7 @@ Define constants in a top-level `constants` object containing integer (including
 
 * **Unprefixed lookup (`"name"` / `"ns.name"`)**: Reference constants directly by their flattened name (such as `"g12b_clk.AUDIO"`, `"pci.VID.INTEL"`, or `"AX88179_PID"`). Matching string values are replaced in place with the constant's typed value (integer, string, or boolean) before the manifest is parsed.
 * **Single-pass resolution**: Resolution runs in a single pass, so a string constant whose value matches another constant name is never re-resolved.
-* **Scoped to data and bind fields**: Constant resolution applies only to data and bind sections (`program.bind` / `program.requirements`, `use[].bind` / `use[].requirements` / `use[].constraints`, and in board manifests `offer[]` / `offers[]` constraints and driver-config payload fields, `children[]` non-structural fields such as `compatible`/`driver_host`/`id`/`metadata[].data`, and `iommus[]` non-`name` fields). Structural identifiers (including top-level `name`, `composite_name`, `include`, `constants`, `program.binary`, `use[].name`, `use[].service`, `children[].name`/`url`/`metadata[].id`, `offer[].name`/`from`/`to`/`service`/`driver_config`, `primary.node`, and JSON `schema` blocks) are never rewritten.
+* **Scoped to data and bind fields**: Constant resolution applies only to data and bind sections (`program.bind`, `use[].bind` / `use[].requirements` / `use[].constraints`, and in board manifests `offer[]` / `offers[]` constraints and driver-config payload fields, `children[]` non-structural fields such as `compatible`/`driver_host`/`id`/`metadata[].data`, and `iommus[]` non-`name` fields). Structural identifiers (including top-level `name`, `composite_name`, `include`, `constants`, `program.binary`, `use[].name`, `use[].service`, `children[].name`/`url`/`metadata[].id`, `offer[].name`/`from`/`to`/`service`/`driver_config`, and JSON `schema` blocks) are never rewritten.
 * **Namespace typo detection**: If an unresolved dotted string matches a known constant namespace (such as `"pci.VID"`) or falls inside a known constant namespace (such as `"pci.VID.GOOGEL"` or `"pci.TYPO.GOOGLE"`), `dmlc` fails with a compile error. Plain non-constant strings (including bare strings matching a top-level namespace name like `"pci"`, or standard `fuchsia.*` protocol and service identifiers) pass through untouched.
 
 #### Board shard merging
@@ -803,45 +800,11 @@ Supported trigger properties in `one_of` include:
 * `service` (`fuchsia.Service`)
 * `pci.vid`, `pci.did`, `pci.class`
 * `usb.vid`, `usb.pid`, `usb.class`
-* `sdio.vid`, `sdio.pid`, `sdio.function`
+* `sdio.function`
 * `id` (`fuchsia.ID`) and `nand` (`fuchsia.nand.CLASS`)
 * Custom `rules` keys without a first-class shorthand (e.g. `fuchsia.BIND_AUTOBIND`)
 
-An alternative inside `one_of` may itself contain a nested `one_of` to emit a nested conditional inside that branch:
-
-```json5
-bind: {
-  one_of: [
-    {
-      service: "fuchsia.hardware.pci.Service",
-      one_of: [
-        { pci: { vid: "0x10de", did: "0x01" } },
-        { pci: { vid: "0x8086", did: "0x02" } }
-      ]
-    },
-    {
-      compat: "fuchsia,fallback"
-    }
-  ]
-}
-```
-
-Generated bind rules:
-
-```bind
-if fuchsia.Service == "fuchsia.hardware.pci.Service" {
-    if fuchsia.pci.VID == 0x10de {
-        fuchsia.pci.DID == 0x01;
-    } else {
-        fuchsia.pci.VID == 0x8086;
-        fuchsia.pci.DID == 0x02;
-    }
-} else {
-    fuchsia.COMPATIBLE == "fuchsia,fallback";
-}
-```
-
-When a `one_of` has at least two flat alternatives (no nested `one_of`, no `!=`, and no unfilled `match_name`), every alternative constrains the exact same set of keys (each at most once) using only `==` / `accept`, all alternatives differ in exactly one key `K`, and every non-last alternative whose single-valued trigger is selected branches on `K` (rather than a shared key), `dmlc` folds the alternatives into a single `accept` list alongside the shared conditions instead of an `if`/`else` chain:
+When a `one_of` has at least two alternatives (no `!=` and no unfilled `match_name`), every alternative constrains the exact same set of keys (each at most once) using only `==` / `accept`, all alternatives differ in exactly one key `K`, and every non-last alternative whose single-valued trigger is selected branches on `K` (rather than a shared key), `dmlc` folds the alternatives into a single `accept` list alongside the shared conditions instead of an `if`/`else` chain:
 
 ```json5
 bind: {

@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::bind_generator::{
-    AdditionalParentInfo, generate_bind_file, validate_no_shorthand_rules,
+    AdditionalParentInfo, PrimaryParent, generate_bind_file, validate_no_shorthand_rules,
 };
 use crate::cml_generator::de_duplicate_use_entries;
 use crate::constants::{IncludeOptions, write_depfile};
@@ -41,15 +41,24 @@ pub(crate) fn is_init_step_service(s: &str) -> bool {
     s.strip_suffix(".Init").is_some_and(|ns| !ns.is_empty() && !ns.ends_with('.'))
 }
 
-/// Sets `node_name` to the parent's name for `match_name: true`, including in nested `one_of`
-/// alternatives.
-fn fill_match_name(bind: &mut DmlBind, parent_name: &str) {
+/// Sets `node_name` to the parent's name for `match_name: true` (including in `one_of`
+/// alternatives), rejecting `match_name: false`.
+fn fill_match_name(bind: &mut DmlBind, parent_name: &str) -> Result<(), anyhow::Error> {
+    if bind.match_name == Some(false) {
+        anyhow::bail!("'match_name: false' is not supported; omit 'match_name' instead.");
+    }
     if bind.match_name == Some(true) && bind.node_name.is_none() {
         bind.node_name = Some(Value::String(parent_name.to_string()));
     }
     for alt in bind.one_of.iter_mut().flatten() {
-        fill_match_name(alt, parent_name);
+        if alt.match_name == Some(false) {
+            anyhow::bail!("'match_name: false' is not supported; omit 'match_name' instead.");
+        }
+        if alt.match_name == Some(true) && alt.node_name.is_none() {
+            alt.node_name = Some(Value::String(parent_name.to_string()));
+        }
     }
+    Ok(())
 }
 
 pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow::Error> {
@@ -135,7 +144,7 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
     // the CML has no `program.bind`.
     let mut has_bind_rules = true;
     if let Some(obj) = driver_dml.program.as_object() {
-        if let Some(bind_val) = obj.get("requirements").or_else(|| obj.get("bind")) {
+        if let Some(bind_val) = obj.get("bind") {
             if bind_val.is_string() {
                 anyhow::bail!(
                     "DML does not support string 'program.bind'. Bind rules should be specified as a structured object or under 'use' for composite drivers."
@@ -145,12 +154,12 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                 has_bind_rules = false;
             } else if bind_val.is_boolean() {
                 anyhow::bail!(
-                    "'program.bind' (or 'program.requirements') accepts a structured object, or `false` for a driver without bind rules."
+                    "'program.bind' accepts a structured object, or `false` for a driver without bind rules."
                 );
             } else {
                 check_no_legacy_pci_fields(bind_val)?;
                 bind_config = serde_json::from_value(bind_val.clone())
-                    .context("Failed to parse structured 'requirements' block in DML program")?;
+                    .context("Failed to parse structured 'bind' block in DML program")?;
                 validate_no_shorthand_rules(&bind_config)?;
                 if bind_config.protocol.is_none() {
                     if let Some(usb) = &bind_config.usb {
@@ -176,7 +185,7 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                 if let Some(name) = obj.get(key).and_then(|v| v.as_str()) {
                     if name.contains(".BIND_PROTOCOL.") {
                         return Err(anyhow::anyhow!(
-                            "Capability '{}' contains '.BIND_PROTOCOL.'. Use 'banjo: \"{}\"' instead of '{}'.",
+                            "Capability '{}' contains '.BIND_PROTOCOL.'. Put it in 'bind: {{ protocol: \"{}\" }}' instead of '{}'.",
                             name,
                             name,
                             key
@@ -191,41 +200,22 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                 .map(|s| s == "optional")
                 .unwrap_or(false);
             let primary = obj.remove("primary").and_then(|v| v.as_bool()).unwrap_or(false);
-            let transport_val = obj.remove("transport");
+            obj.remove("transport");
             let bind_val = obj.remove("requirements").or_else(|| obj.remove("bind"));
-            let generate_bind_rule = obj
-                .remove("generate_bind_rule")
-                .or_else(|| obj.remove("generate_bind_rules"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let banjo_name = obj.remove("banjo").and_then(|v| v.as_str().map(|s| s.to_string()));
-            let is_banjo = banjo_name.is_some();
-            let parent_val = obj.remove("name").or_else(|| obj.remove("instance_name"));
+            let parent_val = obj.remove("name");
             if let Some(parent_val) = parent_val {
-                if generate_bind_rule && let Some(parent_name) = parent_val.as_str() {
+                if let Some(parent_name) = parent_val.as_str() {
                     let service_name = obj
                         .get("service")
                         .or_else(|| obj.get("protocol"))
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
 
-                    if service_name.is_some() && is_banjo {
+                    if service_name.is_none() && bind_val.is_none() {
                         return Err(anyhow::anyhow!(
-                            "A single 'use' entry cannot specify both 'banjo' and 'service'/'protocol'. Define separate 'use' entries with the same 'name' instead."
+                            "use entry with 'name' must specify a 'service', 'protocol', or 'bind'"
                         ));
                     }
-
-                    if service_name.is_none() && !is_banjo && bind_val.is_none() {
-                        return Err(anyhow::anyhow!(
-                            "use entry with 'name' or 'instance_name' must specify a 'service', 'protocol', 'banjo', or 'bind'"
-                        ));
-                    }
-
-                    let transport = transport_val
-                        .and_then(|t| t.as_str().map(|s| s.to_string()))
-                        .unwrap_or_else(|| {
-                            if is_banjo { "Banjo".to_string() } else { "Zircon".to_string() }
-                        });
 
                     if let Some(v) = &bind_val {
                         check_no_legacy_pci_fields(v)?;
@@ -238,13 +228,13 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
 
                     if let Some(b) = &mut bind {
                         validate_no_shorthand_rules(b)?;
-                        fill_match_name(b, parent_name);
+                        fill_match_name(b, parent_name)?;
                     }
 
                     if primary {
                         if has_explicit_bind_block {
                             return Err(anyhow::anyhow!(
-                                "Cannot specify 'primary: true' in 'use' entry when 'program.requirements' is also present"
+                                "Cannot specify 'primary: true' in 'use' entry when 'program.bind' is also present"
                             ));
                         }
                         if primary_use_entry.is_some() {
@@ -255,9 +245,7 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                         primary_use_entry = Some((
                             parent_name.to_string(),
                             service_name.clone(),
-                            banjo_name.clone(),
                             obj.get("service").is_some(), // is_service
-                            transport.clone(),
                             bind.clone(),
                         ));
                     }
@@ -265,8 +253,6 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                     additional_parents.push(AdditionalParentInfo {
                         parent_name: parent_name.to_string(),
                         service_name,
-                        banjo_name,
-                        transport,
                         optional,
                         bind,
                     });
@@ -275,20 +261,10 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
             let is_init_step =
                 obj.get("service").and_then(|v| v.as_str()).is_some_and(is_init_step_service);
             let has_cml_fields = obj.iter().any(|(k, _)| {
-                ![
-                    "availability",
-                    "bind",
-                    "requirements",
-                    "primary",
-                    "name",
-                    "instance_name",
-                    "transport",
-                    "generate_bind_rule",
-                    "generate_bind_rules",
-                ]
-                .contains(&k.as_str())
+                !["availability", "bind", "requirements", "primary", "name", "transport"]
+                    .contains(&k.as_str())
             });
-            if !is_init_step && !is_banjo && has_cml_fields && !obj.is_empty() {
+            if !is_init_step && has_cml_fields && !obj.is_empty() {
                 cleaned_use_entries.push(entry);
             }
         } else {
@@ -296,80 +272,47 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
         }
     }
 
-    if let Some((parent_name, service_or_proto, banjo_name, is_service, transport, bind)) =
-        primary_use_entry
-    {
-        let (service, protocol) = if let Some(sop) = service_or_proto {
-            if is_service {
-                if sop == "fuchsia.hardware.platform.device.Service" {
-                    (None, None)
+    let primary_parent =
+        if let Some((parent_name, service_or_proto, is_service, bind)) = primary_use_entry {
+            let (service, protocol) = if let Some(sop) = service_or_proto {
+                if is_service {
+                    if sop == "fuchsia.hardware.platform.device.Service" {
+                        (None, None)
+                    } else {
+                        (Some(sop), None)
+                    }
                 } else {
-                    (Some(sop), None)
+                    (None, Some(Value::String(sop)))
                 }
             } else {
-                (None, Some(Value::String(sop)))
-            }
-        } else {
-            (None, None)
-        };
+                (None, None)
+            };
 
-        let mut primary_bind = BindPrimary {
-            node: parent_name,
-            compat: None,
-            protocol,
-            service,
-            banjo: banjo_name,
-            transport: Some(transport),
-            pci: None,
-            usb: None,
-            acpi: None,
-            sdio: None,
-            id: None,
-            nand: None,
-            node_name: None,
-            match_name: None,
-            one_of: None,
-            rules: None,
-        };
-
-        if let Some(b) = bind {
-            if b.composite_name.is_some() {
-                bind_config.composite_name = b.composite_name.clone();
+            let mut primary_bind = bind.unwrap_or_default();
+            if let Some(comp_name) = primary_bind.composite_name.take() {
+                bind_config.composite_name = Some(comp_name);
             }
-            primary_bind.compat = b.compat;
-            primary_bind.pci = b.pci;
-            primary_bind.usb = b.usb.clone();
-            primary_bind.acpi = b.acpi;
-            primary_bind.sdio = b.sdio;
-            primary_bind.id = b.id;
-            primary_bind.nand = b.nand;
-            primary_bind.node_name = b.node_name.clone();
-            primary_bind.match_name = b.match_name;
-            primary_bind.one_of = b.one_of;
-            primary_bind.rules = b.rules;
-            if primary_bind.protocol.is_none() {
-                primary_bind.protocol = b.protocol;
+            if service.is_some() {
+                primary_bind.service = service;
+            }
+            if protocol.is_some() {
+                primary_bind.protocol = protocol;
             }
             if primary_bind.protocol.is_none() {
-                if let Some(bp) = b.usb.as_ref().and_then(|u| u.bind_protocol.as_ref()) {
+                if let Some(bp) = primary_bind.usb.as_ref().and_then(|u| u.bind_protocol.as_ref()) {
                     primary_bind.protocol = Some(Value::String(bp.clone()));
                 }
             }
-            if primary_bind.service.is_none() {
-                primary_bind.service = b.service;
-            }
-            if primary_bind.banjo.is_none() {
-                primary_bind.banjo = b.banjo;
-            }
-        }
 
-        bind_config.primary = Some(primary_bind);
-    }
+            Some(PrimaryParent { node: parent_name, bind: primary_bind })
+        } else {
+            None
+        };
 
-    let is_composite = bind_config.primary.is_some() || !additional_parents.is_empty();
+    let is_composite = primary_parent.is_some() || !additional_parents.is_empty();
     if is_composite && has_explicit_bind_block {
         return Err(anyhow::anyhow!(
-            "Composite drivers cannot use 'program.requirements'. Move bind rules to the corresponding 'use' entry."
+            "Composite drivers cannot use 'program.bind'. Move bind rules to the corresponding 'use' entry."
         ));
     }
     if !has_bind_rules {
@@ -394,9 +337,7 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
             program_val = Value::Object(serde_json::Map::new());
         }
         if let Some(obj) = program_val.as_object_mut() {
-            obj.remove("requirements");
             obj.remove("bind");
-            obj.remove("bind_rules");
             if !obj.contains_key("runner") {
                 obj.insert("runner".to_string(), Value::String("driver".to_string()));
             }
@@ -458,11 +399,6 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
             "use": final_use_entries,
             "expose": expose
         });
-        if let Some(config) = &driver_dml.config {
-            if let Some(cml_obj) = cml.as_object_mut() {
-                cml_obj.insert("config".to_string(), config.clone());
-            }
-        }
         if let Some(facets) = &driver_dml.facets {
             if let Some(cml_obj) = cml.as_object_mut() {
                 cml_obj.insert("facets".to_string(), facets.clone());
@@ -487,8 +423,13 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
     // Generate Bind if requested
     if let Some(bind_output) = &args.bind_output {
         let composite_name = driver_dml.composite_name.as_deref().unwrap_or(driver_name);
-        let bind_code =
-            generate_bind_file(composite_name, &bind_config, &additional_parents, year)?;
+        let bind_code = generate_bind_file(
+            composite_name,
+            &bind_config,
+            primary_parent.as_ref(),
+            &additional_parents,
+            year,
+        )?;
         std::fs::write(bind_output, bind_code).context("Failed to write bind file")?;
     }
 
@@ -510,62 +451,6 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_generate_bind_rule_false() {
-        let temp_dir = std::env::temp_dir().join("test_temp_generate_bind_rule_false");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        let dml_content = r#"{
-            name: "sample_driver",
-            program: {
-                bind: {
-                    protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
-                },
-            },
-            use: [
-                {
-                    service: "fuchsia.boot.metadata.PartitionMap",
-                    name: "partition_map",
-                    generate_bind_rule: false,
-                },
-            ],
-        }"#;
-
-        let dml_path = temp_dir.join("sample.dml");
-        std::fs::write(&dml_path, dml_content).unwrap();
-
-        let bind_path = temp_dir.join("sample.bind");
-        let cml_path = temp_dir.join("sample.cml");
-
-        let args = CompileDriverArgs {
-            input_file: dml_path.to_str().unwrap().to_string(),
-            h_output: None,
-            cc_output: None,
-            rs_output: None,
-            cml_output: Some(cml_path.to_str().unwrap().to_string()),
-            bind_output: Some(bind_path.to_str().unwrap().to_string()),
-            namespace: None,
-            includeroot: None,
-            includepath: vec![],
-            depfile: None,
-        };
-
-        compile_driver(&args, "2026").unwrap();
-
-        let bind_content = std::fs::read_to_string(&bind_path).unwrap();
-        assert!(!bind_content.contains("composite"));
-        assert!(!bind_content.contains("partition_map"));
-        assert!(
-            bind_content.contains("fuchsia.BIND_PROTOCOL == fuchsia.acpi.BIND_PROTOCOL.DEVICE;")
-        );
-
-        let cml_content = std::fs::read_to_string(&cml_path).unwrap();
-        assert!(cml_content.contains("fuchsia.boot.metadata.PartitionMap"));
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
 
     #[test]
     fn test_generate_bind_rule_true_default() {
@@ -756,14 +641,18 @@ mod tests {
             name: "sample_driver",
             use: [
                 {
-                    banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
                     name: "acpi",
                     primary: true,
+                    bind: {
+                        banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
+                    },
                 },
                 {
-                    banjo: "fuchsia.test.BIND_PROTOCOL.DEVICE",
                     name: "test",
                     availability: "optional",
+                    bind: {
+                        banjo: "fuchsia.test.BIND_PROTOCOL.DEVICE",
+                    },
                 },
                 {
                     service: "fuchsia.hardware.i2c.Service",
@@ -848,9 +737,9 @@ mod tests {
         let result = compile_driver(&args, "2026");
         assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
-        assert!(
-            err_msg.contains("Use 'banjo: \"fuchsia.hardware.gpio.BIND_PROTOCOL.DEVICE\"' instead")
-        );
+        assert!(err_msg.contains(
+            "Put it in 'bind: { protocol: \"fuchsia.hardware.gpio.BIND_PROTOCOL.DEVICE\" }' instead"
+        ));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -1567,17 +1456,6 @@ mod tests {
             cml["program"],
             serde_json::json!({ "runner": "driver", "binary": "driver/sample.so" })
         );
-
-        // `requirements` is an alias of `bind`.
-        let cml = compile_to_cml(
-            "test_temp_program_requirements_false",
-            r#"{
-                name: "sample",
-                program: { requirements: false },
-            }"#,
-        )
-        .unwrap();
-        assert!(cml["program"].get("bind").is_none());
     }
 
     #[test]
@@ -1630,53 +1508,41 @@ mod tests {
     }
 
     #[test]
-    fn test_compile_driver_match_name_nested_one_of() {
-        let temp_dir = std::env::temp_dir().join("test_temp_match_name_nested_one_of");
+    fn test_compile_driver_rejects_match_name_false() {
+        let temp_dir = std::env::temp_dir().join("test_temp_match_name_false");
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
 
-        let dml_content = r#"{
-            name: "sample_match_name_nested",
-            use: [
-                {
-                    service: "fuchsia.hardware.gpio.Service",
-                    name: "gpio-a",
-                    bind: {
-                        one_of: [
-                            {
-                                id: 1,
-                                one_of: [ { nand: 2 }, { match_name: true } ],
-                            },
-                            { id: 3 },
-                        ],
-                    },
-                },
-            ],
-        }"#;
-
         let dml_path = temp_dir.join("sample.dml");
-        std::fs::write(&dml_path, dml_content).unwrap();
-        let bind_path = temp_dir.join("sample.bind");
+        std::fs::write(
+            &dml_path,
+            r#"{
+                name: "sample_match_name_false",
+                use: [
+                    {
+                        service: "fuchsia.hardware.gpio.Service",
+                        name: "gpio-a",
+                        bind: { match_name: false },
+                    },
+                ],
+            }"#,
+        )
+        .unwrap();
         let args = CompileDriverArgs {
             input_file: dml_path.to_str().unwrap().to_string(),
             h_output: None,
             cc_output: None,
             rs_output: None,
             cml_output: None,
-            bind_output: Some(bind_path.to_str().unwrap().to_string()),
+            bind_output: None,
             namespace: None,
             includeroot: None,
             includepath: vec![],
             depfile: None,
         };
 
-        compile_driver(&args, "2026").unwrap();
-
-        let bind_content = std::fs::read_to_string(&bind_path).unwrap();
-        assert!(
-            bind_content.contains("        fuchsia.NAME == \"gpio-a\";\n"),
-            "Unexpected bind:\n{bind_content}"
-        );
+        let err = compile_driver(&args, "2026").unwrap_err().to_string();
+        assert!(err.contains("match_name: false"), "Unexpected error: {err}");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -1697,8 +1563,6 @@ mod tests {
                     bind: {
                         protocol: { neq: "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
                         sdio: {
-                            vid: "0x02d0",
-                            pid: "0x4345",
                             function: 1,
                         },
                         id: "fuchsia.test.ID.PRIMARY",
@@ -1731,8 +1595,6 @@ mod tests {
             "primary parent \"sdio-function-1\" {\n",
             "  fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;\n",
             "  fuchsia.Service == \"fuchsia.hardware.sdio.DriverService\";\n",
-            "  fuchsia.sdio.VID == 0x02d0;\n",
-            "  fuchsia.sdio.PID == 0x4345;\n",
             "  fuchsia.sdio.FUNCTION == 1;\n",
             "  fuchsia.ID == fuchsia.test.ID.PRIMARY;\n",
             "  fuchsia.nand.CLASS == fuchsia.nand.CLASS.PARTMAP;\n",

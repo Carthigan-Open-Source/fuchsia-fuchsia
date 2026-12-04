@@ -45,30 +45,7 @@ pub struct AcpiBind {
 #[derive(Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SdioBind {
-    pub vid: Option<Value>,
-    pub pid: Option<Value>,
     pub function: Option<Value>,
-}
-
-#[derive(Deserialize, Debug, Clone, PartialEq, Default)]
-#[serde(deny_unknown_fields)]
-pub struct BindPrimary {
-    pub node: String,
-    pub compat: Option<Value>,
-    pub protocol: Option<Value>,
-    pub service: Option<String>,
-    pub banjo: Option<String>,
-    pub transport: Option<String>,
-    pub pci: Option<PciBind>,
-    pub usb: Option<UsbBind>,
-    pub acpi: Option<AcpiBind>,
-    pub sdio: Option<SdioBind>,
-    pub id: Option<Value>,
-    pub nand: Option<Value>,
-    pub node_name: Option<Value>,
-    pub match_name: Option<bool>,
-    pub one_of: Option<Vec<DmlBind>>,
-    pub rules: Option<HashMap<String, Value>>,
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Default)]
@@ -87,17 +64,14 @@ pub struct DmlBind {
     pub nand: Option<Value>,
     pub node_name: Option<Value>,
     pub match_name: Option<bool>,
-    pub primary: Option<BindPrimary>,
     pub one_of: Option<Vec<DmlBind>>,
     pub rules: Option<HashMap<String, Value>>,
-    #[serde(alias = "name")]
     pub composite_name: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Default, Clone)]
 pub struct DmlProgram {
     pub driver_name: Option<String>,
-    #[serde(alias = "requirements")]
     pub bind: Option<DmlBind>,
 }
 
@@ -227,12 +201,10 @@ pub struct DriverDml {
     #[serde(default)]
     pub expose: Vec<Value>,
     #[serde(default)]
-    pub config: Option<Value>,
-    #[serde(default)]
     pub facets: Option<Value>,
     #[serde(default)]
     pub driver_configs: Vec<DriverConfigDef>,
-    #[serde(default)]
+    #[serde(skip)]
     pub service_constraints: Vec<ServiceConstraintDef>,
 }
 
@@ -1103,7 +1075,6 @@ mod tests {
             "AcpiBind",
             "SdioBind",
             "DmlBind",
-            "BindPrimary",
             "Program",
             "UseEntry",
             "BoardChild",
