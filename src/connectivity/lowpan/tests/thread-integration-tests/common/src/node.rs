@@ -124,6 +124,9 @@ const SPINEL_SERVICE: &str = "fuchsia.lowpan.spinel.Service";
 /// `ot-rcp-fuchsia`'s node id config capability.
 const OT_RCP_NODE_ID_CONFIG: &str = "fuchsia.openthread.rcp.NodeId";
 
+/// `lowpan-ot-driver`'s channel monitor config capability.
+const LOWPAN_OT_DRIVER_CHANNEL_MONITOR_CONFIG: &str = "fuchsia.lowpan.driver.ChannelMonitor";
+
 /// The kind of a Thread node.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThreadNodeKind {
@@ -230,6 +233,13 @@ fn realm_children(
             )),
             // Started by the fixture once the node's interfaces are in place, see `Node::new`.
             eager: Some(false),
+            // Disable OpenThread's periodic channel monitor: its energy scans tune the simulated
+            // radio off-channel across every channel, creating a window where unicast frames are
+            // dropped.
+            config_values: Some(vec![fnetemul::ChildConfigValue {
+                capability: LOWPAN_OT_DRIVER_CHANNEL_MONITOR_CONFIG.to_string(),
+                value: fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Bool(false)),
+            }]),
             ..Default::default()
         },
     ]

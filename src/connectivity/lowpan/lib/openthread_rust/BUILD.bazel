@@ -20,6 +20,7 @@ rustc_library(
         "src/ot/backbone_router.rs",
         "src/ot/border_agent.rs",
         "src/ot/border_router.rs",
+        "src/ot/channel_monitor.rs",
         "src/ot/cli.rs",
         "src/ot/dataset.rs",
         "src/ot/dns_upstream.rs",

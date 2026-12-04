@@ -64,6 +64,9 @@
 use openthread_sys::*;
 use std::ffi::CStr;
 
+mod channel_monitor;
+pub use channel_monitor::*;
+
 mod cli;
 pub use cli::*;
 
@@ -160,6 +163,7 @@ pub use history_tracker::*;
 /// Trait implemented by all OpenThread instances.
 pub trait InstanceInterface:
     Ip6
+    + ChannelMonitor
     + Cli
     + Reset
     + Dataset

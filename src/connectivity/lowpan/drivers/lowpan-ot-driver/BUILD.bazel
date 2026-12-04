@@ -8,6 +8,10 @@ load(
     "fx_component_manifest",
     "fx_test_component",
 )
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
@@ -65,6 +69,7 @@ rustc_binary(
     # Fuchsia-only because this binary unconditionally uses Fuchsia FIDL bindings and //src/lib/fuchsia-component.
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
+        ":lowpan_ot_driver_config",
         "//sdk/fidl/fuchsia.buildinfo:fuchsia.buildinfo_rust",
         "//sdk/fidl/fuchsia.factory.lowpan:fuchsia.factory.lowpan_rust",
         "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
@@ -144,6 +149,11 @@ fx_component_manifest(
         "//sdk/lib/syslog:client.shard",
     ],
     manifest = "meta/lowpan-ot-driver.cml",
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "lowpan_ot_driver_config",
+    cm_label = ":manifest",
 )
 
 fx_component(

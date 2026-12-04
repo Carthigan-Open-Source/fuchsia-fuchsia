@@ -23,7 +23,7 @@ use openthread_fuchsia::Platform as OtPlatform;
 use config::Config;
 use fidl::endpoints::{ClientEnd, create_proxy};
 
-use crate::driver::{OtDriver, ProductMetadata, get_product_metadata};
+use crate::driver::{DriverOptions, OtDriver, ProductMetadata, get_product_metadata};
 use crate::prelude::*;
 use fuchsia as _;
 use futures::channel::mpsc;
@@ -233,7 +233,10 @@ impl Config {
     }
 
     /// Async method which returns the future that runs the driver.
-    async fn prepare_to_run(&self) -> Result<impl Future<Output = Result<(), Error>>, Error> {
+    async fn prepare_to_run(
+        &self,
+        options: DriverOptions,
+    ) -> Result<impl Future<Output = Result<(), Error>>, Error> {
         let spinel_device_client_end = self.open_spinel_device_client_end().await?;
         debug!("Spinel device channel initialized");
 
@@ -328,6 +331,7 @@ impl Config {
             backbone_if,
             product_metadata,
             publisher,
+            options,
         );
 
         Ok(driver_future)
@@ -343,6 +347,7 @@ async fn run_driver<N, RP, RFP, NI, BI>(
     backbone_if: BI,
     product_metadata: ProductMetadata,
     publisher: fidl_fuchsia_net_mdns::ServiceInstancePublisherProxy,
+    options: DriverOptions,
 ) -> Result<(), Error>
 where
     N: AsRef<str>,
@@ -361,6 +366,7 @@ where
         product_metadata,
         epskc_sender,
         border_agent_sender,
+        options,
     );
 
     let driver_ref = &driver;
@@ -407,6 +413,9 @@ async fn main() -> Result<(), Error> {
     use std::path::Path;
 
     let config = Config::try_new().context("Config::try_new")?;
+    let lowpan_ot_driver_config::Config { channel_monitor } =
+        lowpan_ot_driver_config::Config::take_from_startup_handle();
+    let driver_options = DriverOptions { channel_monitor };
 
     // Use the diagnostics_log library directly rather than e.g. the #[fuchsia::main] macro on
     // the main function, so that we can specify the logging severity level at runtime based on a
@@ -418,6 +427,8 @@ async fn main() -> Result<(), Error> {
     // Make sure OpenThread is logging at a similar level as the rest of the system.
     ot::set_logging_level(openthread_fuchsia::logging::ot_log_level_from(config.log_level));
 
+    info!(driver_options:?; "Driver options");
+
     if Path::new("/config/data/bootstrap_config.json").exists() {
         warn!("Bootstrapping thread. Skipping ot-driver loop.");
         return bootstrap::bootstrap_thread().await;
@@ -428,7 +439,7 @@ async fn main() -> Result<(), Error> {
         info!("Starting LoWPAN OT Driver");
 
         let driver_future = config
-            .prepare_to_run()
+            .prepare_to_run(driver_options)
             .inspect_err(|e| error!("main:prepare_to_run: {:?}", e))
             .await
             .context("main:prepare_to_run")?

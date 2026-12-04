@@ -163,7 +163,7 @@ where
                 let ot_instance = &driver_state.ot_instance;
 
                 ot_instance.thread_set_enabled(false)?;
-                ot_instance.ip6_set_enabled(false)?;
+                driver_state.set_ip6_enabled(false)?;
                 ot_instance.dataset_set_active(&ot::OperationalDataset::empty())?;
                 ot_instance.erase_persistent_info()?;
 

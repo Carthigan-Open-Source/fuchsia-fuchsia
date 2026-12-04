@@ -55,6 +55,17 @@
             path: "/data",
         },
         { service: "fuchsia.lowpan.spinel.Service" },
+
+        // Controls whether OpenThread's periodic channel monitor runs. Defaults
+        // to enabled in production; tests can route `false` to prevent
+        // off-channel energy scans.
+        {
+            config: "fuchsia.lowpan.driver.ChannelMonitor",
+            key: "channel_monitor",
+            type: "bool",
+            availability: "optional",
+            default: true,
+        },
     ],
     expose: [
         {

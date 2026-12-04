@@ -5,8 +5,8 @@
 use super::*;
 use anyhow::Error;
 use futures::future::Either;
-use lowpan_driver_common::lowpan_fidl::*;
 use lowpan_driver_common::AsyncConditionWait;
+use lowpan_driver_common::lowpan_fidl::*;
 
 impl<OT, NI, BI> OtDriver<OT, NI, BI>
 where
@@ -48,7 +48,7 @@ where
                 let driver_state = self.driver_state.lock();
 
                 // Bring up the network interface on OpenThread.
-                driver_state.ot_instance.ip6_set_enabled(true).context("ip6_set_enabled")?;
+                driver_state.set_ip6_enabled(true).context("ip6_set_enabled")?;
 
                 // Start joining
                 driver_state.ot_instance.joiner_start(

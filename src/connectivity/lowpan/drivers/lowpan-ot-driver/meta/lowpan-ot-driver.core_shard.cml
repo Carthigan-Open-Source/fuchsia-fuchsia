@@ -108,6 +108,15 @@
             to: "#lowpan-ot-driver",
         },
 
+        // Use the component's default (enabled). Test realms that launch the
+        // driver can supply `false` instead.
+        {
+            config: "fuchsia.lowpan.driver.ChannelMonitor",
+            from: "void",
+            to: "#lowpan-ot-driver",
+            availability: "optional",
+        },
+
         // offers for lowpan-monitor
         {
             protocol: [ "fuchsia.component.Binder" ],

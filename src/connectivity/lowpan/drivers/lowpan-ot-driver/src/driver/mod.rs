@@ -66,6 +66,13 @@ impl std::fmt::Display for ResetRequested {
     }
 }
 
+/// Startup options for [`OtDriver`].
+#[derive(Debug, Clone, Copy)]
+pub struct DriverOptions {
+    /// Whether OpenThread's periodic channel monitor runs when the interface is up.
+    pub channel_monitor: bool,
+}
+
 #[derive(Debug)]
 pub struct OtDriver<OT, NI, BI> {
     /// Internal, mutex-protected driver state.
@@ -115,12 +122,14 @@ impl<OT: ot::Cli + ot::BackboneRouter, NI: NetworkInterface, BI: BackboneInterfa
         product_metadata: ProductMetadata,
         epskc_publisher: mpsc::Sender<border_agent::PublishServiceRequest>,
         border_agent_publisher: mpsc::Sender<border_agent::BorderAgentPublishRequest>,
+        options: DriverOptions,
     ) -> Self {
         OtDriver {
             driver_state: fuchsia_sync::Mutex::new(DriverState::new(
                 ot_instance,
                 net_if.get_nicid(),
                 backbone_if.get_nicid(),
+                options,
             )),
             driver_state_change: AsyncCondition::new(),
             net_if,

@@ -29,6 +29,8 @@ pub struct DriverState<OT> {
     pub epskc: border_agent::Epskc,
 
     pub multicast_routing_manager: Option<multicast_routing_manager::MulticastRoutingManager>,
+
+    options: DriverOptions,
 }
 
 impl<OT: AsRef<ot::Instance>> AsRef<ot::Instance> for DriverState<OT> {
@@ -254,8 +256,33 @@ impl<OT: AsRef<ot::Instance>> DriverState<OT> {
     }
 }
 
+impl<OT: ot::Ip6 + ot::ChannelMonitor> DriverState<OT> {
+    /// Brings OpenThread's IPv6 interface up or down, enforcing [`DriverOptions`].
+    ///
+    /// OpenThread starts the channel monitor automatically inside `ThreadNetif::Up`
+    /// whenever the IPv6 interface comes up, so it must be disabled here when
+    /// configured off.
+    pub fn set_ip6_enabled(&self, enabled: bool) -> ot::Result {
+        self.ot_instance.ip6_set_enabled(enabled)?;
+        if enabled && !self.options.channel_monitor {
+            match self.ot_instance.channel_monitor_set_enabled(false) {
+                // `Already` means the monitor is already stopped: OpenThread only starts it when
+                // the interface comes up, so it stays stopped if IPv6 was already up.
+                Ok(()) | Err(ot::Error::Already) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<OT: ot::BackboneRouter> DriverState<OT> {
-    pub fn new(ot_instance: OT, net_if_id: NonZeroU64, backbone_if_id: Option<NonZeroU64>) -> Self {
+    pub fn new(
+        ot_instance: OT,
+        net_if_id: NonZeroU64,
+        backbone_if_id: Option<NonZeroU64>,
+        options: DriverOptions,
+    ) -> Self {
         DriverState {
             ot_instance,
             connectivity_state: ConnectivityState::Inactive,
@@ -269,6 +296,7 @@ impl<OT: ot::BackboneRouter> DriverState<OT> {
             multicast_routing_manager: backbone_if_id.map(move |backbone_if_id| {
                 multicast_routing_manager::MulticastRoutingManager::new(net_if_id, backbone_if_id)
             }),
+            options,
         }
     }
 }

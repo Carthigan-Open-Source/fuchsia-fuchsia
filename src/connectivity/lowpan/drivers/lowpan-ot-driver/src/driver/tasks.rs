@@ -531,7 +531,7 @@ where
             let driver_state = self.driver_state.lock();
 
             // Bring up the network interface.
-            driver_state.ot_instance.ip6_set_enabled(true).context("ip6_set_enabled")?;
+            driver_state.set_ip6_enabled(true).context("ip6_set_enabled")?;
 
             // Bring up the mesh stack.
             driver_state.ot_instance.thread_set_enabled(true).context("thread_set_enabled")?;
@@ -616,7 +616,7 @@ where
             driver_state.ot_instance.thread_set_enabled(false).context("thread_set_enabled")?;
 
             // Mark the network interface as offline.
-            driver_state.ot_instance.ip6_set_enabled(false).context("ip6_set_enabled")?;
+            driver_state.set_ip6_enabled(false).context("ip6_set_enabled")?;
 
             // <b/293936909>: Make sure the TREL state matches what is expected.
             driver_state.check_trel();

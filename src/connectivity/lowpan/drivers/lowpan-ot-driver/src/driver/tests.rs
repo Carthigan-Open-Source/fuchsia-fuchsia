@@ -138,6 +138,7 @@ where
         ProductMetadata::default(),
         sender,
         border_agent_sender,
+        DriverOptions { channel_monitor: true },
     ));
 
     // Note that we cannot move this into an async block because
@@ -905,11 +906,11 @@ fn build_udp_packet(
         .to_vec()
 }
 
-/// Runs `fun` against a real OpenThread instance backed by the fake spinel RCP.
+/// Runs `fun` with an owned OpenThread instance backed by the fake spinel RCP.
 ///
-/// Unlike `test_harness`, this does not start the driver. It only exercises the
-/// `openthread_rust` send helpers that the driver uses for host-to-Thread traffic.
-fn with_ot_instance(fun: impl FnOnce(&ot::Instance)) {
+/// Unlike `test_harness`, this does not start the driver loop. `fun` hands the
+/// instance back so that it is finalized after OpenThread logging is turned off.
+fn with_ot_instance_box(fun: impl FnOnce(OtInstanceBox) -> OtInstanceBox) {
     // OpenThread is a singleton, so only one instance may exist at a time.
     let _singleton_lock = TEST_HARNESS_SINGLETON_LOCK.lock();
 
@@ -922,12 +923,23 @@ fn with_ot_instance(fun: impl FnOnce(&ot::Instance)) {
     let instance = ot::Instance::new(Platform::build().init(move || (sink, stream)));
     ot::set_logging_level(ot::LogLevel::Crit);
 
-    fun(&instance);
+    let _instance = fun(instance);
 
     ot::set_logging_level(ot::LogLevel::None);
 
-    // `instance` is dropped before `_ncp`, because locals drop in reverse
+    // `_instance` is dropped before `_ncp`, because locals drop in reverse
     // declaration order.
+}
+
+/// Runs `fun` against a real OpenThread instance backed by the fake spinel RCP.
+///
+/// Unlike `test_harness`, this does not start the driver. It only exercises the
+/// `openthread_rust` send helpers that the driver uses for host-to-Thread traffic.
+fn with_ot_instance(fun: impl FnOnce(&ot::Instance)) {
+    with_ot_instance_box(|instance| {
+        fun(&instance);
+        instance
+    });
 }
 
 /// Builds an IPv6-in-IPv6 packet from a host on the infrastructure link to a
@@ -1049,6 +1061,7 @@ async fn test_epskc_callback_captures_intermediate_states_before_async_handling(
         ProductMetadata::default(),
         sender,
         border_agent_sender,
+        DriverOptions { channel_monitor: true },
     );
 
     driver.driver_state.lock().setup_border_agent_ephemeral_key_callback();
@@ -1140,6 +1153,7 @@ fn with_ot_driver(
         ProductMetadata::default(),
         sender,
         border_agent_sender,
+        DriverOptions { channel_monitor: true },
     );
 
     fun(&driver);
@@ -1242,5 +1256,34 @@ async fn test_on_ot_ip6_address_info_skips_locator_address() {
 
         assert_eq!(driver.net_if.take_added_addresses(), Vec::new());
         assert_eq!(driver.net_if.take_removed_addresses(), Vec::new());
+    });
+}
+
+#[fuchsia::test(threads = 10)]
+async fn test_set_ip6_enabled_honors_channel_monitor_option() {
+    with_ot_instance_box(|instance| {
+        let net_if_id = std::num::NonZeroU64::new(1).unwrap();
+
+        // Configured off: bringing up IPv6 disables the auto-started channel monitor.
+        let state =
+            DriverState::new(instance, net_if_id, None, DriverOptions { channel_monitor: false });
+        state.set_ip6_enabled(true).expect("set_ip6_enabled(true)");
+        assert!(!state.ot_instance.channel_monitor_is_enabled());
+        // Calling again while already up is a no-op.
+        state.set_ip6_enabled(true).expect("repeat set_ip6_enabled(true)");
+        assert!(!state.ot_instance.channel_monitor_is_enabled());
+        state.set_ip6_enabled(false).expect("set_ip6_enabled(false)");
+
+        // Enabled (the CML default): bringing up IPv6 leaves the channel monitor running.
+        let state = DriverState::new(
+            state.ot_instance,
+            net_if_id,
+            None,
+            DriverOptions { channel_monitor: true },
+        );
+        state.set_ip6_enabled(true).expect("set_ip6_enabled(true)");
+        assert!(state.ot_instance.channel_monitor_is_enabled());
+        state.set_ip6_enabled(false).expect("set_ip6_enabled(false)");
+        state.ot_instance
     });
 }
