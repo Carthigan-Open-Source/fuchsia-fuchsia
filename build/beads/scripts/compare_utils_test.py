@@ -4,6 +4,7 @@
 
 import json
 import pathlib
+import shlex
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +12,7 @@ from unittest import mock
 
 from build.bazel.scripts import build_utils
 from build.bazel.scripts.build_utils import MockCommandRunner, NinjaRunner
-from build.beads.scripts import compare_utils
+from build.beads.scripts import compare_utils, shell_utils
 from build.beads.scripts.compare_utils import (
     ACTION_C_COMPILE,
     ACTION_CPP_COMPILE,
@@ -150,6 +151,129 @@ class TestBuildCommandQueryUtils(unittest.TestCase):
             {
                 "//foo:baz": "rustc --crate-name baz obj/foo/baz.o",
             },
+        )
+
+    def test_query_ninja_commands_expands_rustdeps_from_target_ninja(
+        self,
+    ) -> None:
+        cmd = (
+            "rustc --crate-name bar -Zshell-argfiles @shell:x64-coverage/bar.rsp obj/foo/bar.o"
+            " && python3 verify_depfile.py --depfile=x64-coverage/bar.d\n"
+        )
+        _, mock_ninja = self._get_ninja_runners(cmd)
+        self._write_ninja_outputs(
+            {
+                "//foo:bar(//build/toolchain/fuchsia:x64-coverage)": [
+                    "obj/foo/bar.o"
+                ],
+            }
+        )
+        # Create target .ninja file with rustdeps
+        ninja_dir = self.build_dir / "x64-coverage/obj/foo"
+        ninja_dir.mkdir(parents=True, exist_ok=True)
+        (ninja_dir / "bar.ninja").write_text(
+            "rustdeps = -Ldependency=obj/foo/lib -Clink-arg=../../../build/config/profile/llvm_profile_counter_bias.ld\n"
+        )
+        result = compare_utils.query_ninja_commands(
+            mock_ninja,
+            [
+                CompareCommandsQuery(
+                    gn="//foo:bar(//build/toolchain/fuchsia:x64-coverage)",
+                    action_type=ACTION_RUSTC,
+                )
+            ],
+        )
+        self.assertIn(
+            "-Clink-arg=../../../build/config/profile/llvm_profile_counter_bias.ld",
+            result["//foo:bar(//build/toolchain/fuchsia:x64-coverage)"],
+        )
+        extracted = compare_utils.extract_rustc_cmd_with_env(
+            shell_utils.ShellCommand(
+                result["//foo:bar(//build/toolchain/fuchsia:x64-coverage)"]
+            )
+        )
+        self.assertIsNotNone(extracted)
+        self.assertIn(
+            "-Clink-arg=../../../build/config/profile/llvm_profile_counter_bias.ld",
+            extracted,
+        )
+
+    def test_query_ninja_commands_expands_rustdeps_single_pass_dollar_unescape(
+        self,
+    ) -> None:
+        cmd = "rustc --crate-name bar -Zshell-argfiles @shell:bar.rsp obj/foo/bar.o\n"
+        _, mock_ninja = self._get_ninja_runners(cmd)
+        self._write_ninja_outputs({"//foo:bar": ["obj/foo/bar.o"]})
+        ninja_dir = self.build_dir / "obj/foo"
+        ninja_dir.mkdir(parents=True, exist_ok=True)
+        # GN shell-escapes `$` and ` ` before applying Ninja `$` escaping:
+        # `dir name` -> `dir\ name` -> `dir\$ name`
+        # `both$ end` -> `both\$\ end` -> `both\$$\$ end`
+        # `$$ ` is an escaped literal `$` followed by a token delimiter ` `.
+        (ninja_dir / "bar.ninja").write_text(
+            "rustdeps = -Clink-arg=a$:b -Clink-arg=price$$ -Clink-arg=dir\\$ name -Clink-arg=both\\$$\\$ end\n"
+        )
+        result = compare_utils.query_ninja_commands(
+            mock_ninja,
+            [CompareCommandsQuery(gn="//foo:bar", action_type=ACTION_RUSTC)],
+        )
+        expanded = result["//foo:bar"]
+        self.assertIn("-Clink-arg=a:b", expanded)
+        self.assertIn("-Clink-arg=price$ -Clink-arg=dir\\ name", expanded)
+        self.assertIn("-Clink-arg=both\\$\\ end", expanded)
+        tokens = shlex.split(expanded)
+        self.assertIn("-Clink-arg=a:b", tokens)
+        self.assertIn("-Clink-arg=price$", tokens)
+        self.assertIn("-Clink-arg=dir name", tokens)
+        self.assertIn("-Clink-arg=both$ end", tokens)
+
+    def test_query_ninja_commands_expands_rustdeps_explicit_default_toolchain(
+        self,
+    ) -> None:
+        cmd = (
+            "rustc --crate-name bar -Zshell-argfiles @shell:bar.rsp obj/foo/bar.o"
+            " && python3 verify_depfile.py --depfile=bar.d\n"
+        )
+        _, mock_ninja = self._get_ninja_runners(cmd)
+        self._write_ninja_outputs(
+            {
+                "//foo:bar(//build/toolchain/fuchsia:x64)": ["obj/foo/bar.o"],
+                "//foo:bar(//build/toolchain/fuchsia:x64-asan)": [
+                    "obj/foo/bar.o"
+                ],
+            }
+        )
+        # Default toolchain writes under build_dir/obj/foo (no x64/obj dir),
+        # while x64-asan has its own toolchain obj dir without bar.ninja.
+        default_ninja_dir = self.build_dir / "obj/foo"
+        default_ninja_dir.mkdir(parents=True, exist_ok=True)
+        (default_ninja_dir / "bar.ninja").write_text(
+            "rustdeps = -Clink-arg=../../../default_extra.ld\n"
+        )
+        (self.build_dir / "x64-asan/obj").mkdir(parents=True, exist_ok=True)
+
+        result = compare_utils.query_ninja_commands(
+            mock_ninja,
+            [
+                CompareCommandsQuery(
+                    gn="//foo:bar(//build/toolchain/fuchsia:x64)",
+                    action_type=ACTION_RUSTC,
+                ),
+                CompareCommandsQuery(
+                    gn="//foo:bar(//build/toolchain/fuchsia:x64-asan)",
+                    action_type=ACTION_RUSTC,
+                ),
+            ],
+        )
+        self.assertIn(
+            "-Clink-arg=../../../default_extra.ld",
+            result["//foo:bar(//build/toolchain/fuchsia:x64)"],
+        )
+        # Non-default toolchain with its own obj/ directory must not read the
+        # default toolchain's .ninja file.
+        self.assertNotIn(
+            "-Clink-arg=../../../default_extra.ld",
+            result["//foo:bar(//build/toolchain/fuchsia:x64-asan)"],
         )
 
     def test_query_ninja_commands_missing_command(self) -> None:
@@ -1727,6 +1851,224 @@ class CompareGnAndBazelCommandsForTest(unittest.TestCase):
 
         execroot = mock_query.call_args[0][3]
         self.assertEqual(execroot, self.bazel_paths.execroot)
+
+    @mock.patch.object(
+        compare_utils, "query_ninja_and_bazel_commands", autospec=True
+    )
+    def test_bazel8_non_opt_pic_fallback_normalization(
+        self, mock_query: mock.MagicMock
+    ) -> None:
+        query = CompareCommandsQuery(
+            gn="//src:lib",
+            bazel=ConfiguredBazelLabel(
+                "//src:lib", "fuchsia_platform", use_pic=False
+            ),
+            action_type=ACTION_CPP_COMPILE,
+        )
+        gn_cmd = "clang++ -fPIE -c ../../src/lib.cc -o obj/src/lib.o"
+        bazel_cmd = "clang++ -fPIC -c src/lib.cc -o bazel-out/fuchsia_platform_x64-fastbuild/bin/src/_objs/lib/lib.pic.o"
+
+        mock_query.return_value = (
+            {query.gn: gn_cmd},
+            {query.bazel: bazel_cmd},
+        )
+        results = compare_gn_and_bazel_commands_for([query], self.bazel_paths)
+
+        self.assertEqual(len(results), 1)
+        res = results[0]
+        self.assertEqual(res.error, "")
+        # Non-Linux Bazel 8 fastbuild .pic.o -fPIC rewrites to -fPIE to match GN
+        self.assertIn("-fPIE", res.normalized_gn_args)
+        self.assertIn("-fPIE", res.normalized_bazel_args)
+        self.assertNotIn("-fPIC", res.normalized_bazel_args)
+        self.assertEqual(res.normalized_gn_args, res.normalized_bazel_args)
+
+    @mock.patch.object(
+        compare_utils, "query_ninja_and_bazel_commands", autospec=True
+    )
+    def test_bazel8_non_opt_pic_fallback_catches_missing_gn_fpie(
+        self, mock_query: mock.MagicMock
+    ) -> None:
+        query = CompareCommandsQuery(
+            gn="//src:lib",
+            bazel=ConfiguredBazelLabel(
+                "//src:lib", "fuchsia_platform", use_pic=False
+            ),
+            action_type=ACTION_CPP_COMPILE,
+        )
+        gn_cmd = "clang++ -c ../../src/lib.cc -o obj/src/lib.o"
+        bazel_cmd = "clang++ -fPIC -c src/lib.cc -o bazel-out/fuchsia_platform_x64-fastbuild/bin/src/_objs/lib/lib.pic.o"
+
+        mock_query.return_value = (
+            {query.gn: gn_cmd},
+            {query.bazel: bazel_cmd},
+        )
+        results = compare_gn_and_bazel_commands_for([query], self.bazel_paths)
+
+        self.assertEqual(len(results), 1)
+        res = results[0]
+        self.assertEqual(res.error, "")
+        self.assertNotIn("-fPIE", res.normalized_gn_args)
+        self.assertIn("-fPIE", res.normalized_bazel_args)
+        self.assertNotEqual(res.normalized_gn_args, res.normalized_bazel_args)
+
+    @mock.patch.object(
+        compare_utils, "query_ninja_and_bazel_commands", autospec=True
+    )
+    def test_bazel8_non_opt_pic_fallback_linux_drops_fpic(
+        self, mock_query: mock.MagicMock
+    ) -> None:
+        query = CompareCommandsQuery(
+            gn="//src:lib(//build/toolchain:host_x64)",
+            bazel=ConfiguredBazelLabel("//src:lib", "host", use_pic=False),
+            action_type=ACTION_CPP_COMPILE,
+        )
+        gn_cmd = "clang++ --target=x86_64-unknown-linux-gnu -fPIE -c ../../src/lib.cc -o host_x64/obj/src/lib.o"
+        bazel_cmd = "clang++ --target=x86_64-unknown-linux-gnu -fPIC -c src/lib.cc -o bazel-out/k8-fastbuild/bin/src/_objs/lib/lib.pic.o"
+
+        mock_query.return_value = (
+            {query.gn: gn_cmd},
+            {query.bazel: bazel_cmd},
+        )
+        results = compare_gn_and_bazel_commands_for([query], self.bazel_paths)
+
+        self.assertEqual(len(results), 1)
+        res = results[0]
+        self.assertEqual(res.error, "")
+        self.assertNotIn("-fPIE", res.normalized_gn_args)
+        self.assertNotIn("-fPIC", res.normalized_bazel_args)
+        self.assertEqual(res.normalized_gn_args, res.normalized_bazel_args)
+
+    @mock.patch.object(
+        compare_utils, "query_ninja_and_bazel_commands", autospec=True
+    )
+    def test_bazel8_opt_pic_does_not_strip_pie(
+        self, mock_query: mock.MagicMock
+    ) -> None:
+        query = CompareCommandsQuery(
+            gn="//src:lib",
+            bazel=ConfiguredBazelLabel(
+                "//src:lib", "fuchsia_platform", use_pic=False
+            ),
+            action_type=ACTION_CPP_COMPILE,
+        )
+        gn_cmd = "clang++ -fPIE -c ../../src/lib.cc -o obj/src/lib.o"
+        # In opt mode, producing .pic.o when use_pic=False should NOT be stripped as a fallback
+        bazel_cmd = "clang++ -fPIC -c src/lib.cc -o bazel-out/fuchsia_platform_x64-opt/bin/src/_objs/lib/lib.pic.o"
+
+        mock_query.return_value = (
+            {query.gn: gn_cmd},
+            {query.bazel: bazel_cmd},
+        )
+        results = compare_gn_and_bazel_commands_for([query], self.bazel_paths)
+
+        self.assertEqual(len(results), 1)
+        res = results[0]
+        self.assertEqual(res.error, "")
+        self.assertIn("-fPIE", res.normalized_gn_args)
+        self.assertIn("-fPIC", res.normalized_bazel_args)
+        self.assertNotEqual(res.normalized_gn_args, res.normalized_bazel_args)
+
+    @mock.patch.object(
+        compare_utils, "query_ninja_and_bazel_commands", autospec=True
+    )
+    def test_bazel8_non_opt_pic_fallback_requires_fpic_in_bazel_args(
+        self, mock_query: mock.MagicMock
+    ) -> None:
+        query = CompareCommandsQuery(
+            gn="//src:lib",
+            bazel=ConfiguredBazelLabel(
+                "//src:lib", "fuchsia_platform", use_pic=False
+            ),
+            action_type=ACTION_CPP_COMPILE,
+        )
+        gn_cmd = "clang++ -fPIE -c ../../src/lib.cc -o obj/src/lib.o"
+        # Missing -fPIC on a fastbuild .pic.o command must not mask GN's -fPIE.
+        bazel_cmd = "clang++ -c src/lib.cc -o bazel-out/fuchsia_platform_x64-fastbuild/bin/src/_objs/lib/lib.pic.o"
+
+        mock_query.return_value = (
+            {query.gn: gn_cmd},
+            {query.bazel: bazel_cmd},
+        )
+        results = compare_gn_and_bazel_commands_for([query], self.bazel_paths)
+
+        self.assertEqual(len(results), 1)
+        res = results[0]
+        self.assertEqual(res.error, "")
+        self.assertIn("-fPIE", res.normalized_gn_args)
+        self.assertNotIn("-fPIC", res.normalized_bazel_args)
+        self.assertNotEqual(res.normalized_gn_args, res.normalized_bazel_args)
+
+    @mock.patch.object(
+        compare_utils, "query_ninja_and_bazel_commands", autospec=True
+    )
+    def test_bazel8_non_opt_pic_fallback_preserves_gn_fpic(
+        self, mock_query: mock.MagicMock
+    ) -> None:
+        query = CompareCommandsQuery(
+            gn="//src:lib",
+            bazel=ConfiguredBazelLabel(
+                "//src:lib", "fuchsia_platform", use_pic=False
+            ),
+            action_type=ACTION_CPP_COMPILE,
+        )
+        # Unexpected -fPIC on GN when use_pic=False must NOT be satisfied by the
+        # Bazel 8 non-opt .pic.o fallback (which rewrites -fPIC -> -fPIE).
+        gn_cmd = "clang++ -fPIC -c ../../src/lib.cc -o obj/src/lib.o"
+        bazel_cmd = "clang++ -fPIC -c src/lib.cc -o bazel-out/fuchsia_platform_x64-fastbuild/bin/src/_objs/lib/lib.pic.o"
+
+        mock_query.return_value = (
+            {query.gn: gn_cmd},
+            {query.bazel: bazel_cmd},
+        )
+        results = compare_gn_and_bazel_commands_for([query], self.bazel_paths)
+
+        self.assertEqual(len(results), 1)
+        res = results[0]
+        self.assertEqual(res.error, "")
+        self.assertIn("-fPIC", res.normalized_gn_args)
+        self.assertIn("-fPIE", res.normalized_bazel_args)
+        self.assertNotIn("-fPIC", res.normalized_bazel_args)
+        self.assertNotEqual(res.normalized_gn_args, res.normalized_bazel_args)
+
+    def test_query_bazel_commands_raises_on_expansion_warnings(self) -> None:
+        mock_launcher = build_utils.MockBazelLauncher()
+        with mock.patch.object(
+            compare_utils.bazel_build_args,
+            "get_bazel_expanded_actions",
+            return_value=[
+                compare_utils.bazel_build_args.ExpandedAction(
+                    action="CppCompile //cc:my_lib",
+                    target="//cc:my_lib",
+                    configuration="k8-fastbuild",
+                    mnemonic="CppCompile",
+                    args=[
+                        "clang++",
+                        "@bazel-out/k8-fastbuild/bin/cc/my_lib.cpp_compile.build_flags",
+                        "-c",
+                        "lib.cc",
+                        "-o",
+                        "lib.o",
+                    ],
+                    warnings=[
+                        "Could not find static response file contents for "
+                        "@bazel-out/k8-fastbuild/bin/cc/my_lib.cpp_compile.build_flags"
+                    ],
+                )
+            ],
+        ):
+            query = CompareCommandsQuery(
+                bazel=ConfiguredBazelLabel("//cc:my_lib", "host"),
+                action_type=ACTION_CPP_COMPILE,
+            )
+            with self.assertRaisesRegex(
+                ValueError,
+                r"Warnings while expanding Bazel command for //cc:my_lib \(host\): "
+                r"Could not find static response file contents",
+            ):
+                compare_utils.query_bazel_commands(
+                    mock_launcher, "execroot", [query]
+                )
 
 
 class ConfiguredBazelLabelCpuTest(unittest.TestCase):

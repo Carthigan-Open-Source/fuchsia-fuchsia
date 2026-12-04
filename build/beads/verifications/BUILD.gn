@@ -62,11 +62,19 @@ if (current_toolchain == default_toolchain) {
       "//build/beads/verifications/cc:beads_cc_example_lib(${_fuchsia_verification_toolchain})",
       "//build/beads/verifications/cc:beads_cc_example_lib(${_host_verification_toolchain})",
       "//build/beads/verifications/cc:beads_cc_example_shlib(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_no_werror_lib(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/cc:beads_cc_no_werror_lib(${_host_verification_toolchain})",
       "//build/beads/verifications/rust:beads_rust_example_bin(${_fuchsia_verification_toolchain})",
       "//build/beads/verifications/rust:beads_rust_example_bin(${_host_verification_toolchain})",
       "//build/beads/verifications/rust:beads_rust_example_bin_with_linker_args(${_host_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_example_cdylib(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_example_cdylib(${_host_verification_toolchain})",
       "//build/beads/verifications/rust:beads_rust_example_lib(${_fuchsia_verification_toolchain})",
       "//build/beads/verifications/rust:beads_rust_example_lib(${_host_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_example_staticlib(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_example_staticlib(${_host_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_no_werror_lib(${_fuchsia_verification_toolchain})",
+      "//build/beads/verifications/rust:beads_rust_no_werror_lib(${_host_verification_toolchain})",
     ]
   }
 }
@@ -150,6 +158,7 @@ if (is_host) {
     inputs = [
       "${root_build_dir}/beads_toolchains.json",
       "${root_build_dir}/ninja_outputs.json",
+      "//build/bazel/starlark/expand_build_args_json.cquery",
       "//prebuilt/third_party/ninja/${host_platform}/ninja",
       _manifest,
 

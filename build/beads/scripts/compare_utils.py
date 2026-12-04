@@ -6,8 +6,10 @@ import concurrent.futures
 import dataclasses
 import os
 import pathlib
+import re
 import shlex
 import typing as T
+from collections.abc import Sequence
 
 from build.api import gn_ninja_outputs
 from build.bazel.scripts import bazel_build_args, build_utils
@@ -455,6 +457,53 @@ def _matches_action_type(
     return True
 
 
+def _expand_ninja_rustdeps(
+    build_dir: pathlib.Path, resolved_gn_label: str, cmd: str
+) -> str:
+    """Expand rustdeps from target .ninja file when rustc command uses @shell:*.rsp."""
+    if "@shell:" not in cmd or not resolved_gn_label.startswith("//"):
+        return cmd
+    if "(" in resolved_gn_label:
+        base_label, _, tc_part = resolved_gn_label.partition("(")
+        tc = tc_part.rstrip(")")
+        tc_name = tc.split(":", 1)[1] if ":" in tc else ""
+    else:
+        base_label = resolved_gn_label
+        tc_name = ""
+    pkg, _, target_name = base_label[2:].partition(":")
+    if not target_name:
+        target_name = pkg.rsplit("/", 1)[-1]
+    # Non-default toolchains emit their target .ninja files under
+    # `<build_dir>/<tc_name>/obj/...`, whereas targets in the default toolchain
+    # emit directly under `<build_dir>/obj/...` even when `resolved_gn_label`
+    # includes an explicit default-toolchain suffix such as `(//...:x64)`.
+    if tc_name and (build_dir / tc_name / "obj").is_dir():
+        ninja_file = build_dir / tc_name / "obj" / pkg / f"{target_name}.ninja"
+    else:
+        ninja_file = build_dir / "obj" / pkg / f"{target_name}.ninja"
+    if not ninja_file.is_file():
+        return cmd
+    content = ninja_file.read_text()
+    raw_rustdeps = ""
+    for line in content.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("rustdeps ="):
+            raw_rustdeps = stripped[len("rustdeps =") :].strip()
+            break
+    if not raw_rustdeps:
+        return cmd
+    # Unescape Ninja $ escapes in one pass ($: -> :, $$ -> $, $  -> ' ').
+    # GN shell-escapes spaces before Ninja-escaping (dir\ name -> dir\$ name),
+    # so unescaping "$ " to " " leaves the shell-level backslash intact for shlex.
+    unescaped = re.sub(r"\$([:$ ])", r"\1", raw_rustdeps)
+    return re.sub(
+        r"(@shell:\S+)",
+        lambda m: f"{m.group(1)} {unescaped}",
+        cmd,
+        count=1,
+    )
+
+
 def query_ninja_commands(
     ninja_runner: NinjaRunner,
     queries: T.Sequence[CompareCommandsQuery],
@@ -537,6 +586,10 @@ def query_ninja_commands(
                 break
 
         if matched_cmd:
+            if action_type == ACTION_RUSTC and "@shell:" in matched_cmd:
+                matched_cmd = _expand_ninja_rustdeps(
+                    ninja_runner.build_dir, gn_label, matched_cmd
+                )
             results[gn_label] = matched_cmd
 
     return results
@@ -551,7 +604,19 @@ def _normalize_label(label: str) -> str:
     return label
 
 
-def _is_pic_compile_action(tokens: list[str]) -> bool:
+def _get_compile_action_output(tokens: Sequence[str]) -> str | None:
+    """Return the object file output path from compile command tokens."""
+    for i, token in enumerate(tokens):
+        if token == "-o" and i + 1 < len(tokens):
+            return tokens[i + 1]
+        if token.startswith(("-o=", "--output=")):
+            return token.partition("=")[2]
+        if token.startswith("-o") and len(token) > 2:
+            return token[2:]
+    return None
+
+
+def _is_pic_compile_action(tokens: Sequence[str]) -> bool:
     """Returns True if a compile command outputs a .pic.o object file.
 
     When the `supports_pic` feature is enabled on a Bazel C++ toolchain,
@@ -560,14 +625,40 @@ def _is_pic_compile_action(tokens: list[str]) -> bool:
     first in `aquery`) and one producing `<src>.o` (without `-fPIC`, archived
     into `lib<target>.a`).
     """
-    for i, token in enumerate(tokens):
-        if token == "-o" and i + 1 < len(tokens):
-            return tokens[i + 1].endswith(".pic.o")
-        if token.startswith(("-o=", "--output=")):
-            return token.partition("=")[2].endswith(".pic.o")
-        if token.startswith("-o") and len(token) > 2:
-            return token[2:].endswith(".pic.o")
-    return False
+    out = _get_compile_action_output(tokens)
+    return out is not None and out.endswith(".pic.o")
+
+
+# TODO(https://fxbug.dev/478896548): Remove once on Bazel 9.
+def _is_bazel8_non_opt_pic_fallback(
+    query: CompareCommandsQuery, bazel_tool_cmd: shell_utils.ShellCommand
+) -> bool:
+    """Returns True if Bazel 8 fallback selected a *.pic.o compile action in non-opt mode.
+
+    See //build/bazel/BAZEL_PIE_VS_PIC.md and
+    //build/bazel/vendor_patches/rules_cc-0.2.25/0001-rules_cc-support-pie-executables-in-dbg-and-fastbuild.patch.
+    On Bazel 8 (< 9.0.0-pre.20250911), @rules_cc's @cc_compatibility_proxy
+    (rules_cc+/cc/extensions.bzl) delegates cc_library and cc_binary to
+    Bazel's built-in native.cc_* rules. In built-in rules, use_pic_for_binaries
+    forces PIC compilation (*.pic.o with -fPIC only, registering no non-PIC
+    *.o action) whenever compilation_mode != "opt" (-dbg or -fastbuild).
+    Once Fuchsia upgrades to Bazel >= 9.0, Starlark @rules_cc activates with
+    our PIE vendor patch and emits *.o (-fPIE) across all compilation modes.
+    """
+    if query.bazel is None or query.bazel.use_pic:
+        return False
+    if query.action_type not in (
+        ACTION_C_COMPILE,
+        ACTION_CPP_COMPILE,
+        ACTION_ASSEMBLE,
+    ):
+        return False
+    out = _get_compile_action_output(shlex.split(str(bazel_tool_cmd)))
+    if out is None or not out.endswith(".pic.o"):
+        return False
+    return (
+        re.search(r"-(?:dbg|fastbuild)(?:-ST-[0-9a-f]+)?/bin/", out) is not None
+    )
 
 
 def query_bazel_commands(
@@ -672,8 +763,10 @@ def query_bazel_commands(
                 actions = target_actions_map.get(
                     f"{norm_label}.actual/{base_name}", []
                 )
-            matched_cmd = None
-            fallback_cmd = None
+            matched_action: bazel_build_args.ExpandedAction | None = None
+            matched_cmd: str | None = None
+            fallback_action: bazel_build_args.ExpandedAction | None = None
+            fallback_cmd: str | None = None
             expect_pic = query.bazel.use_pic
 
             for action in actions:
@@ -693,18 +786,27 @@ def query_bazel_commands(
                         ACTION_ASSEMBLE,
                     ):
                         if _is_pic_compile_action(full_args) == expect_pic:
+                            matched_action = action
                             matched_cmd = cmd_str
                             break
                         if fallback_cmd is None:
+                            fallback_action = action
                             fallback_cmd = cmd_str
                     else:
+                        matched_action = action
                         matched_cmd = cmd_str
                         break
 
             if matched_cmd is None:
+                matched_action = fallback_action
                 matched_cmd = fallback_cmd
 
-            if matched_cmd:
+            if matched_cmd is not None and matched_action is not None:
+                if matched_action.warnings:
+                    raise ValueError(
+                        f"Warnings while expanding Bazel command for {label} ({bazel_config}): "
+                        + "; ".join(matched_action.warnings)
+                    )
                 result[query.bazel] = matched_cmd
             else:
                 missing_labels.append(label)
@@ -892,6 +994,26 @@ def compare_gn_and_bazel_commands_for(
                 bazel_path_normalizer,
                 action_type=action_type,
             )
+            if (
+                _is_bazel8_non_opt_pic_fallback(query, bazel_tool_cmd)
+                and "-fPIC" in normalized_bazel_args
+            ):
+                is_linux_bazel = any(
+                    t.startswith("--target=") and "linux" in t
+                    for t in shlex.split(str(bazel_tool_cmd))
+                )
+                if is_linux_bazel:
+                    normalized_bazel_args = [
+                        a for a in normalized_bazel_args if a != "-fPIC"
+                    ]
+                else:
+                    # Non-Linux targets (such as Fuchsia) expect -fPIE on GN.
+                    normalized_bazel_args = sorted(
+                        {
+                            "-fPIE" if a == "-fPIC" else a
+                            for a in normalized_bazel_args
+                        }
+                    )
 
         result.append(
             CompareCommandsResult(

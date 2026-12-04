@@ -18,6 +18,7 @@ py_library(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         "//build/bazel/scripts:build_utils",
+        "//build/bazel/scripts:workspace_utils",
         "//build/beads/scripts:compare_utils",
         "//build/beads/scripts:flags_differences",
     ],

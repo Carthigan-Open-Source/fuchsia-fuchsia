@@ -26,7 +26,7 @@ import threading
 import time
 import typing as T
 
-from build.bazel.scripts import build_utils
+from build.bazel.scripts import build_utils, workspace_utils
 from build.beads.scripts import compare_utils
 from build.beads.verifications import verify_build_commands
 
@@ -543,7 +543,12 @@ def is_build_dir_up_to_date(
         config_build_dir / "ninja_outputs.json",
         config_build_dir / verify_build_commands.BEADS_TOOLCHAINS_FILENAME,
     )
-    return all(p.exists() for p in required_files)
+    if not all(p.exists() for p in required_files):
+        return False
+
+    return not bool(
+        workspace_utils.check_regenerator_inputs_updates(config_build_dir)
+    )
 
 
 def run_regenerator(

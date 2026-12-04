@@ -54,3 +54,12 @@ shared_library("beads_cc_example_shlib") {
   ]
   configs += [ ":beads_example_flags" ]
 }
+
+static_library("beads_cc_no_werror_lib") {
+  sources = [
+    "include/cc_lib.h",
+    "src/cc_lib.cc",
+  ]
+  public_configs = [ ":beads_example_flags" ]
+  configs -= [ "//build/config:werror" ]
+}

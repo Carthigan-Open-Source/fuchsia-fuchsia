@@ -170,6 +170,7 @@ py_library(
     name = "workspace_utils",
     srcs = ["workspace_utils.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/beads/verifications:__pkg__"],
     deps = [
         ":bazel_build_flags",
         ":bazel_invocation",

@@ -201,6 +201,16 @@ As a result:
 - `cc_binary` / `fx_cc_binary` (executable) links its own `srcs` as `*.o`
   (`-fPIE`) and links with `-fPIE` (and `-pie` on Linux host).
 
+> [!NOTE]
+> **Bazel 8 Built-in Native Rule Delegation**:
+> In Bazel 8 (< 9.0.0-pre.20250911), `@rules_cc` uses `@cc_compatibility_proxy`
+> (`rules_cc+/cc/extensions.bzl`) to delegate `cc_library` and `cc_binary` to
+> Bazel's built-in `native.cc_*` rules. In built-in rules, `use_pic_for_binaries`
+> forces PIC compilation (`*.pic.o` with `-fPIC`, registering no `*.o` action)
+> whenever `compilation_mode != "opt"` (`dbg` or `fastbuild`). Once Fuchsia upgrades
+> to Bazel >= 9.0, Starlark `@rules_cc` activates with our vendor patch
+> and emits `*.o` (`-fPIE`) across all compilation modes.
+
 ---
 
 ## 6. Why `feature(name = "pic")` Must Emit `-fPIC` / `-fPIE`
@@ -287,6 +297,10 @@ Therefore:
    - When comparing against a GN target in the default toolchain (or Linux host),
      `query.bazel.use_pic` is `False`, so `compare_utils.py` selects the `*.o`
      action (`-fPIE`).
+   - **Bazel 8 Non-Opt Fallback**: On Bazel 8, native rule delegation causes
+     `cc_binary` to register only `*.pic.o` actions in `-dbg` or `-fastbuild` mode.
+     `_is_bazel8_non_opt_pic_fallback()` detects this fallback, selects the `*.pic.o`
+     action, and normalizes `-fPIC` and `-fPIE` across both commands.
 
 2. **Command Map Keys**:
    `ConfiguredBazelLabel` in `compare_utils.py` includes `use_pic: bool = False`

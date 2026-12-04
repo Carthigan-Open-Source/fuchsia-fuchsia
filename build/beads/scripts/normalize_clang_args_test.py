@@ -105,6 +105,11 @@ class NormalizeClangArgsTest(unittest.TestCase):
             "-Wl,--start-group "
             "-L../../prebuilt/lib "
             "-Wl,-L../../other/lib "
+            "-L../../src/foo/gen/lib "
+            "-Wl,-L../../src/bar/gen/lib "
+            "-Lgen/src/zircon/lib/zircon/zircon.x86_64 "
+            "-Lx64-shared/gen/src/foo "
+            "-Wl,-Lx64-shared/gen/src/bar "
             "-lfoo -lbar "
             "obj/src/foo.o obj/src/bar.pic.o "
             "-o out/bin/my_bin"
@@ -115,9 +120,16 @@ class NormalizeClangArgsTest(unittest.TestCase):
         self.assertIn("clang", normalized)
         self.assertIn("-Lprebuilt/lib", normalized)
         self.assertIn("-Lother/lib", normalized)
+        self.assertIn("-Lsrc/foo/gen/lib", normalized)
+        self.assertIn("-Lsrc/bar/gen/lib", normalized)
         self.assertIn("-Wl,-zrel", normalized)
 
-        # Object files, library inputs, and map files should be omitted
+        # Object files, library inputs, generated IFS search paths, and map files should be omitted
+        self.assertNotIn(
+            "-Lgen/src/zircon/lib/zircon/zircon.x86_64", normalized
+        )
+        self.assertNotIn("-Lx64-shared/gen/src/foo", normalized)
+        self.assertNotIn("-Lx64-shared/gen/src/bar", normalized)
         self.assertNotIn("obj/src/foo.o", normalized)
         self.assertNotIn("obj/src/bar.pic.o", normalized)
         self.assertNotIn("--driver-mode=g++", normalized)
@@ -268,6 +280,291 @@ class NormalizeClangArgsTest(unittest.TestCase):
         self.assertNotIn("-iquote{SOURCE_ROOT}", normalized)
         self.assertIn("-Isrc/my_lib", normalized)
         self.assertIn("-iquotesrc/my_quote", normalized)
+
+    def test_pubnames_dropped_on_assemble_only(self) -> None:
+        normalizer = MockPathNormalizer()
+        cmd_asm = "clang -gpubnames -ggnu-pubnames -c entry.S -o entry.o"
+        normalized_asm = normalize_clang_args.normalize_clang_cmd(
+            cmd_asm,
+            normalizer,
+            action_type=normalize_clang_args.ACTION_ASSEMBLE,
+        )
+        self.assertNotIn("-gpubnames", normalized_asm)
+        self.assertNotIn("-ggnu-pubnames", normalized_asm)
+
+        cmd_compile = "clang++ -gpubnames -c foo.cc -o foo.o"
+        normalized_compile = normalize_clang_args.normalize_clang_cmd(
+            cmd_compile,
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-gpubnames", normalized_compile)
+
+    def test_whole_archive_linker_flags_dropped_on_link_only(self) -> None:
+        normalizer = MockPathNormalizer()
+        link_cmd = (
+            "clang++ -Wl,-whole-archive libopts.a -Wl,-no-whole-archive "
+            "-Wl,--whole-archive libextra.a -Wl,--no-whole-archive -o my_bin"
+        )
+        normalized_link = normalize_clang_args.normalize_clang_cmd(
+            link_cmd,
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_LINK,
+        )
+        self.assertNotIn("-Wl,-whole-archive", normalized_link)
+        self.assertNotIn("-Wl,-no-whole-archive", normalized_link)
+        self.assertNotIn("-Wl,--whole-archive", normalized_link)
+        self.assertNotIn("-Wl,--no-whole-archive", normalized_link)
+
+        # On compile actions, these flags should NOT be dropped
+        compile_cmd = "clang++ -Wl,-whole-archive -c main.cc -o main.o"
+        normalized_compile = normalize_clang_args.normalize_clang_cmd(
+            compile_cmd,
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-Wl,-whole-archive", normalized_compile)
+
+    def test_warning_group_order_sensitivity(self) -> None:
+        normalizer = MockPathNormalizer()
+        # -Wconversion followed by -Wno-sign-conversion leaves -Wno-sign-conversion active
+        cmd_correct = (
+            "clang++ -Wall -Wextra -Wconversion -Wno-sign-conversion -c main.cc"
+        )
+        norm_correct = normalize_clang_args.normalize_clang_cmd(
+            cmd_correct,
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-Wconversion", norm_correct)
+        self.assertIn("-Wno-sign-conversion", norm_correct)
+
+        # Reversed order: -Wno-sign-conversion followed by -Wconversion re-enables -Wsign-conversion,
+        # so -Wno-sign-conversion must be dropped as overridden.
+        cmd_reversed = (
+            "clang++ -Wall -Wextra -Wno-sign-conversion -Wconversion -c main.cc"
+        )
+        norm_reversed = normalize_clang_args.normalize_clang_cmd(
+            cmd_reversed,
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-Wconversion", norm_reversed)
+        self.assertNotIn("-Wno-sign-conversion", norm_reversed)
+        self.assertNotEqual(norm_correct, norm_reversed)
+
+        # Exact pair override
+        cmd_fallthrough_off = "clang++ -Wimplicit-fallthrough -Wno-implicit-fallthrough -c main.cc"
+        norm_fallthrough_off = normalize_clang_args.normalize_clang_cmd(
+            cmd_fallthrough_off,
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertNotIn("-Wimplicit-fallthrough", norm_fallthrough_off)
+        self.assertIn("-Wno-implicit-fallthrough", norm_fallthrough_off)
+
+        cmd_fallthrough_on = "clang++ -Wno-implicit-fallthrough -Wimplicit-fallthrough -c main.cc"
+        norm_fallthrough_on = normalize_clang_args.normalize_clang_cmd(
+            cmd_fallthrough_on,
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-Wimplicit-fallthrough", norm_fallthrough_on)
+        self.assertNotIn("-Wno-implicit-fallthrough", norm_fallthrough_on)
+        self.assertNotEqual(norm_fallthrough_off, norm_fallthrough_on)
+
+        # Group suppression overrides earlier subflag and -Werror=<subflag>
+        norm_sub_then_nogrp = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wsign-conversion -Wno-conversion -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        norm_nogrp_then_sub = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wno-conversion -Wsign-conversion -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertNotIn("-Wsign-conversion", norm_sub_then_nogrp)
+        self.assertIn("-Wsign-conversion", norm_nogrp_then_sub)
+        self.assertNotEqual(norm_sub_then_nogrp, norm_nogrp_then_sub)
+
+        # -Werror=<diag> vs -Wno-<diag> (and -Wno-<group>) preserve order
+        norm_err_then_no = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Werror=sign-conversion -Wno-sign-conversion -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        norm_no_then_err = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wno-sign-conversion -Werror=sign-conversion -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertNotIn("-Werror=sign-conversion", norm_err_then_no)
+        self.assertIn("-Wno-sign-conversion", norm_err_then_no)
+        self.assertIn("-Werror=sign-conversion", norm_no_then_err)
+        self.assertNotIn("-Wno-sign-conversion", norm_no_then_err)
+        self.assertNotEqual(norm_err_then_no, norm_no_then_err)
+
+        norm_err_sub_then_nogrp = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Werror=sign-conversion -Wno-conversion -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertNotIn("-Werror=sign-conversion", norm_err_sub_then_nogrp)
+        self.assertIn("-Wno-conversion", norm_err_sub_then_nogrp)
+
+        # -Werror=<group> overrides earlier -Wno-<subflag> and -Wno-error=<subflag>
+        norm_no_sub_then_err_grp = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wno-sign-conversion -Werror=conversion -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertNotIn("-Wno-sign-conversion", norm_no_sub_then_err_grp)
+        self.assertIn("-Werror=conversion", norm_no_sub_then_err_grp)
+
+        norm_no_err_sub_then_err_grp = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wno-error=sign-conversion -Werror=conversion -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertNotIn(
+            "-Wno-error=sign-conversion", norm_no_err_sub_then_err_grp
+        )
+        self.assertIn("-Werror=conversion", norm_no_err_sub_then_err_grp)
+
+        # -Wno-error=<diag> downgrades earlier -Werror=<diag> (or subflag) to -W<diag>
+        norm_err_then_no_err = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Werror=return-type -Wno-error=return-type -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertNotIn("-Werror=return-type", norm_err_then_no_err)
+        self.assertIn("-Wreturn-type", norm_err_then_no_err)
+        self.assertIn("-Wno-error=return-type", norm_err_then_no_err)
+
+        norm_err_sub_then_no_err_grp = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Werror=sign-conversion -Wno-error=conversion -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertNotIn(
+            "-Werror=sign-conversion", norm_err_sub_then_no_err_grp
+        )
+        self.assertIn("-Wsign-conversion", norm_err_sub_then_no_err_grp)
+        self.assertIn("-Wno-error=conversion", norm_err_sub_then_no_err_grp)
+
+        # Flags not controlled by -Wall/-Wextra in Clang are not dropped (-Wall
+        # alone does not control -Wsign-compare, whereas -Wextra does).
+        norm_independent_wall = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wno-array-bounds -Wno-deprecated-this-capture "
+            "-Wno-sign-compare -Wall -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-Wno-array-bounds", norm_independent_wall)
+        self.assertIn("-Wno-deprecated-this-capture", norm_independent_wall)
+        self.assertIn("-Wno-sign-compare", norm_independent_wall)
+
+        norm_independent_extra = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -Wno-cast-function-type -Wno-empty-body -Wno-type-limits "
+            "-Wno-sign-compare -Wextra -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-Wno-cast-function-type", norm_independent_extra)
+        self.assertIn("-Wno-empty-body", norm_independent_extra)
+        self.assertIn("-Wno-type-limits", norm_independent_extra)
+        self.assertNotIn("-Wno-sign-compare", norm_independent_extra)
+
+    def test_opt_and_boolean_flag_order_sensitivity(self) -> None:
+        normalizer = MockPathNormalizer()
+        cmd_o0_last = "clang++ -O2 -O0 -c main.cc"
+        norm_o0 = normalize_clang_args.normalize_clang_cmd(
+            cmd_o0_last,
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-O0", norm_o0)
+        self.assertNotIn("-O2", norm_o0)
+
+        cmd_o2_last = "clang++ -O0 -O2 -c main.cc"
+        norm_o2 = normalize_clang_args.normalize_clang_cmd(
+            cmd_o2_last,
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-O2", norm_o2)
+        self.assertNotIn("-O0", norm_o2)
+        self.assertNotEqual(norm_o0, norm_o2)
+
+        cmd_frame_ptr_on = (
+            "clang++ -fomit-frame-pointer -fno-omit-frame-pointer -c main.cc"
+        )
+        norm_fp_on = normalize_clang_args.normalize_clang_cmd(
+            cmd_frame_ptr_on,
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-fno-omit-frame-pointer", norm_fp_on)
+        self.assertNotIn("-fomit-frame-pointer", norm_fp_on)
+
+        cmd_frame_ptr_off = (
+            "clang++ -fno-omit-frame-pointer -fomit-frame-pointer -c main.cc"
+        )
+        norm_fp_off = normalize_clang_args.normalize_clang_cmd(
+            cmd_frame_ptr_off,
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-fomit-frame-pointer", norm_fp_off)
+        self.assertNotIn("-fno-omit-frame-pointer", norm_fp_off)
+        self.assertNotEqual(norm_fp_on, norm_fp_off)
+
+    def test_pic_pie_and_machine_flag_order_sensitivity(self) -> None:
+        normalizer = MockPathNormalizer()
+
+        # -fPIE vs -fPIC order sensitivity (last wins).
+        norm_pic_last = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -fPIE -fPIC -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        norm_pie_last = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -fPIC -fPIE -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-fPIC", norm_pic_last)
+        self.assertNotIn("-fPIE", norm_pic_last)
+        self.assertIn("-fPIE", norm_pie_last)
+        self.assertNotIn("-fPIC", norm_pie_last)
+        self.assertNotEqual(norm_pic_last, norm_pie_last)
+
+        # Linux target: -fPIC -fPIE overrides -fPIC then strips redundant -fPIE.
+        norm_linux_pie = normalize_clang_args.normalize_clang_cmd(
+            "clang++ --target=x86_64-unknown-linux-gnu -fPIC -fPIE -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertNotIn("-fPIC", norm_linux_pie)
+        self.assertNotIn("-fPIE", norm_linux_pie)
+
+        # -m<x> / -mno-<x> order sensitivity.
+        norm_m_off = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -momit-leaf-frame-pointer -mno-omit-leaf-frame-pointer -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        norm_m_on = normalize_clang_args.normalize_clang_cmd(
+            "clang++ -mno-omit-leaf-frame-pointer -momit-leaf-frame-pointer -c main.cc",
+            normalizer,
+            action_type=normalize_clang_args.ACTION_CPP_COMPILE,
+        )
+        self.assertIn("-mno-omit-leaf-frame-pointer", norm_m_off)
+        self.assertNotIn("-momit-leaf-frame-pointer", norm_m_off)
+        self.assertIn("-momit-leaf-frame-pointer", norm_m_on)
+        self.assertNotIn("-mno-omit-leaf-frame-pointer", norm_m_on)
+        self.assertNotEqual(norm_m_off, norm_m_on)
 
     def test_bazel_canonical_prefix_map_stripping(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

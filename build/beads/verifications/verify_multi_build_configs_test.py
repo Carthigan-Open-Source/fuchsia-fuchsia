@@ -7,9 +7,11 @@
 import contextlib
 import io
 import json
+import os
 import pathlib
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -719,6 +721,65 @@ target_arch: RISCV64
                 root, ["fuchsia.x64-debug", "minimal.riscv64-debug"]
             )
             self.assertEqual(resolved, [fuchsia_try, riscv_global_ci])
+
+    @mock.patch.object(
+        verify_multi_build_configs.build_utils,
+        "find_bazel_launcher_path",
+        autospec=True,
+        return_value=pathlib.Path("/fake/launcher"),
+    )
+    def test_is_build_dir_up_to_date_checks_regenerator_inputs(
+        self, _mock_find_launcher: mock.MagicMock
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            build_dir = root / "out/default"
+            build_dir.mkdir(parents=True)
+            fuchsia_dir = root
+
+            args_gn = 'target_cpu = "x64"\n'
+            (build_dir / "args.gn").write_text(args_gn)
+            (build_dir / "build.ninja").write_text(
+                "ninja_required_version = 1.8.2\n"
+            )
+            (build_dir / "ninja_outputs.json").write_text("{}")
+            (
+                build_dir / verify_build_commands.BEADS_TOOLCHAINS_FILENAME
+            ).write_text("{}")
+
+            # Case 1: regenerator_outputs/regenerator_inputs.txt missing -> False
+            self.assertFalse(
+                verify_multi_build_configs.is_build_dir_up_to_date(
+                    fuchsia_dir, build_dir, args_gn
+                )
+            )
+
+            # Case 2: regenerator_inputs.txt present, input file newer -> False
+            regen_out = build_dir / "regenerator_outputs"
+            regen_out.mkdir(parents=True)
+            inputs_txt = regen_out / "regenerator_inputs.txt"
+            dep_file = root / "some_dep.gni"
+            dep_file.write_text("# dep\n")
+            # Write relative to build_dir
+            inputs_txt.write_text("../../some_dep.gni\n")
+
+            # Set inputs_txt mtime in the past, dep_file mtime newer
+            now = time.time()
+            os.utime(inputs_txt, (now - 100, now - 100))
+            os.utime(dep_file, (now, now))
+            self.assertFalse(
+                verify_multi_build_configs.is_build_dir_up_to_date(
+                    fuchsia_dir, build_dir, args_gn
+                )
+            )
+
+            # Case 3: inputs_txt is newer than dep -> True
+            os.utime(inputs_txt, (now + 100, now + 100))
+            self.assertTrue(
+                verify_multi_build_configs.is_build_dir_up_to_date(
+                    fuchsia_dir, build_dir, args_gn
+                )
+            )
 
 
 if __name__ == "__main__":

@@ -80,6 +80,72 @@ _ARG_PREFIXES_TO_IGNORE = (
     "-frandom-seed=",
 )
 
+_OPT_FLAGS = frozenset(
+    {"-O0", "-O1", "-O2", "-O3", "-Os", "-Oz", "-Og", "-Ofast"}
+)
+
+_STACK_PROTECTOR_FLAGS = frozenset(
+    {
+        "-fno-stack-protector",
+        "-fstack-protector",
+        "-fstack-protector-strong",
+        "-fstack-protector-all",
+    }
+)
+
+_PIC_PIE_FLAGS = frozenset(
+    {
+        "-fpic",
+        "-fPIC",
+        "-fpie",
+        "-fPIE",
+        "-fno-pic",
+        "-fno-PIC",
+        "-fno-pie",
+        "-fno-PIE",
+    }
+)
+
+_WCONVERSION_SUBFLAGS = frozenset(
+    {
+        "shorten-64-to-32",
+    }
+)
+
+_WALL_SUBFLAGS = frozenset(
+    {
+        "char-subscripts",
+        "format",
+        "mismatched-tags",
+        "missing-braces",
+        "parentheses",
+        "reorder",
+        "return-type",
+        "switch",
+        "trigraphs",
+        "uninitialized",
+        "unknown-pragmas",
+        "unused-but-set-variable",
+        "unused-function",
+        "unused-label",
+        "unused-local-typedef",
+        "unused-value",
+        "unused-variable",
+        "volatile-register-var",
+    }
+)
+
+_WEXTRA_SUBFLAGS = frozenset(
+    {
+        "deprecated-copy",
+        "ignored-qualifiers",
+        "initializer-overrides",
+        "missing-field-initializers",
+        "sign-compare",
+        "unused-parameter",
+    }
+)
+
 
 def _normalize_path(
     path: str, normalizer: path_normalizer.PathNormalizer
@@ -281,7 +347,6 @@ def normalize_clang_arg(
     arg: str,
     normalizer: path_normalizer.PathNormalizer,
     action_type: str = ACTION_CPP_COMPILE,
-    is_linux_target: bool = False,
 ) -> str:
     """Normalize a single clang or lld argument.
 
@@ -289,7 +354,6 @@ def normalize_clang_arg(
         arg: The argument string to normalize.
         normalizer: PathNormalizer instance.
         action_type: One of c_compile, cpp_compile, assemble, cpp_link.
-        is_linux_target: True if target OS is Linux.
 
     Returns:
         The normalized argument string, or empty string if it should be ignored.
@@ -319,7 +383,10 @@ def normalize_clang_arg(
                 "-momit-leaf-frame-pointer",
                 "-fstack-clash-protection",
                 "-mbranches-within-32B-boundaries",
+                "-gpubnames",
+                "-ggnu-pubnames",
             )
+            or arg in _STACK_PROTECTOR_FLAGS
             or arg.startswith(
                 (
                     "-ftrivial-auto-var-init=",
@@ -333,11 +400,6 @@ def normalize_clang_arg(
                 )
             )
         ):
-            return ""
-
-    # On Linux non-link actions, -fPIE is redundant as Fuchsia prebuilt Clang defaults to PIE on Linux.
-    if is_linux_target and action_type != ACTION_CPP_LINK:
-        if arg == "-fPIE":
             return ""
 
     # Normalize prefix-map / determinism flags
@@ -370,22 +432,33 @@ def normalize_clang_arg(
                 return f"{inc_prefix}{val}"
 
         # Normalize library search dirs: -Lpath, -Wl,-Lpath
-        if arg.startswith("-L"):
-            val = _normalize_path(arg[2:], normalizer)
-            if action_type == ACTION_CPP_LINK and val.startswith("{BAZEL_OUT}"):
-                return ""
-            return f"-L{val}"
-        if arg.startswith("-Wl,-L"):
-            val = _normalize_path(arg[6:], normalizer)
-            if action_type == ACTION_CPP_LINK and val.startswith("{BAZEL_OUT}"):
-                return ""
-            return f"-L{val}"
+        for lib_prefix in ("-L", "-Wl,-L"):
+            if arg.startswith(lib_prefix):
+                val = _normalize_path(arg[len(lib_prefix) :], normalizer)
+                if action_type == ACTION_CPP_LINK and (
+                    val.startswith("{BAZEL_OUT}")
+                    or val == "gen"
+                    or val.startswith("gen/")
+                    or val.split("/", 2)[1:2] == ["gen"]
+                ):
+                    return ""
+                return f"-L{val}"
 
         # Filter link-specific inputs and response files
         if action_type == ACTION_CPP_LINK:
             if arg.startswith("@") and arg.endswith(".rsp"):
                 return ""
             if arg in ("-Wl,--start-group", "-Wl,--end-group"):
+                return ""
+            # Bazel models alwayslink = True libraries (such as scudo_default_options)
+            # as static archives wrapped in -Wl,-whole-archive ... -Wl,-no-whole-archive,
+            # whereas GN models them as source_set() raw object files inside @...rsp.
+            if arg in (
+                "-Wl,-whole-archive",
+                "-Wl,-no-whole-archive",
+                "-Wl,--whole-archive",
+                "-Wl,--no-whole-archive",
+            ):
                 return ""
             if arg.startswith("-l"):
                 return ""
@@ -445,6 +518,164 @@ def normalize_clang_arg(
     return arg
 
 
+def _is_subflag_of_warning_group(subdiag: str, group: str) -> bool:
+    """Return True if Clang diagnostic group `-W<group>` enables `-W<subdiag>`."""
+    if subdiag == "unknown-warning-option" or subdiag.startswith("error"):
+        return False
+    if group == "everything":
+        return True
+    if group == "conversion":
+        return (
+            subdiag.endswith("-conversion") or subdiag in _WCONVERSION_SUBFLAGS
+        )
+    if group == "thread-safety":
+        return subdiag.startswith("thread-safety-")
+    if group == "all":
+        return subdiag in _WALL_SUBFLAGS
+    if group == "extra":
+        return subdiag in _WEXTRA_SUBFLAGS
+    return False
+
+
+def _resolve_overridden_clang_flags(
+    args: list[str], action_type: str
+) -> list[str]:
+    """Resolve left-to-right mutually overriding flags before set sorting."""
+    resolved: list[str] = []
+    is_compile = action_type in (ACTION_C_COMPILE, ACTION_CPP_COMPILE)
+
+    for arg in args:
+        if arg in _OPT_FLAGS:
+            resolved = [a for a in resolved if a not in _OPT_FLAGS]
+            resolved.append(arg)
+            continue
+
+        if arg in _STACK_PROTECTOR_FLAGS:
+            resolved = [a for a in resolved if a not in _STACK_PROTECTOR_FLAGS]
+            resolved.append(arg)
+            continue
+
+        if arg in _PIC_PIE_FLAGS:
+            resolved = [a for a in resolved if a not in _PIC_PIE_FLAGS]
+            resolved.append(arg)
+            continue
+
+        if arg.startswith("-mno-") and "=" not in arg:
+            positive = "-m" + arg[len("-mno-") :]
+            resolved = [a for a in resolved if a not in (positive, arg)]
+            resolved.append(arg)
+            continue
+
+        if (
+            arg.startswith("-m")
+            and not arg.startswith("-mno-")
+            and "=" not in arg
+        ):
+            negative = "-mno-" + arg[2:]
+            resolved = [a for a in resolved if a not in (negative, arg)]
+            resolved.append(arg)
+            continue
+
+        if arg.startswith("-fno-") and "=" not in arg:
+            positive = "-f" + arg[len("-fno-") :]
+            resolved = [a for a in resolved if a not in (positive, arg)]
+            resolved.append(arg)
+            continue
+
+        if (
+            arg.startswith("-f")
+            and not arg.startswith("-fno-")
+            and "=" not in arg
+        ):
+            negative = "-fno-" + arg[2:]
+            resolved = [a for a in resolved if a not in (negative, arg)]
+            resolved.append(arg)
+            continue
+
+        if (
+            is_compile
+            and arg.startswith("-W")
+            and not arg.startswith(("-Wl,", "-Wa,", "-Wp,"))
+        ):
+            diag = arg[2:]
+            if diag == "error":
+                resolved = [a for a in resolved if a != "-Wno-error"]
+            elif diag == "no-error":
+                resolved = [a for a in resolved if a != "-Werror"]
+            elif diag.startswith("error="):
+                target = diag[len("error=") :]
+                resolved = [
+                    a
+                    for a in resolved
+                    if a not in (f"-Wno-error={target}", f"-Wno-{target}")
+                    and not (
+                        a.startswith("-Wno-error=")
+                        and _is_subflag_of_warning_group(
+                            a[len("-Wno-error=") :], target
+                        )
+                    )
+                    and not (
+                        a.startswith("-Wno-")
+                        and not a.startswith("-Wno-error=")
+                        and _is_subflag_of_warning_group(
+                            a[len("-Wno-") :], target
+                        )
+                    )
+                ]
+            elif diag.startswith("no-error="):
+                target = diag[len("no-error=") :]
+                new_resolved: list[str] = []
+                for a in resolved:
+                    if a == f"-Werror={target}":
+                        new_resolved.append(f"-W{target}")
+                    elif a.startswith(
+                        "-Werror="
+                    ) and _is_subflag_of_warning_group(
+                        a[len("-Werror=") :], target
+                    ):
+                        subflag = a[len("-Werror=") :]
+                        new_resolved.append(f"-W{subflag}")
+                    else:
+                        new_resolved.append(a)
+                resolved = new_resolved
+            elif diag.startswith("no-"):
+                target = diag[len("no-") :]
+                resolved = [
+                    a
+                    for a in resolved
+                    if a not in (f"-W{target}", f"-Werror={target}")
+                    and not (
+                        a.startswith("-Werror=")
+                        and _is_subflag_of_warning_group(
+                            a[len("-Werror=") :], target
+                        )
+                    )
+                    and not (
+                        a.startswith("-W")
+                        and not a.startswith(("-Wno-", "-Werror="))
+                        and _is_subflag_of_warning_group(a[2:], target)
+                    )
+                ]
+            elif diag:
+                resolved = [
+                    a
+                    for a in resolved
+                    if a != f"-Wno-{diag}"
+                    and not (
+                        a.startswith("-Wno-")
+                        and _is_subflag_of_warning_group(
+                            a[len("-Wno-") :], diag
+                        )
+                    )
+                ]
+            resolved.append(arg)
+            continue
+
+        resolved.append(arg)
+
+    return resolved
+
+
 def normalize_clang_cmd(
     cmd: str,
     normalizer: path_normalizer.PathNormalizer,
@@ -481,6 +712,7 @@ def normalize_clang_cmd(
         "-fdebug-prefix-map": "-fdebug-prefix-map=",
         "-fmacro-prefix-map": "-fmacro-prefix-map=",
         "-fcoverage-prefix-map": "-fcoverage-prefix-map=",
+        "-ffile-prefix-map": "-ffile-prefix-map=",
     }
 
     for i, token in enumerate(tokens):
@@ -516,9 +748,18 @@ def normalize_clang_cmd(
             t,
             normalizer=normalizer,
             action_type=action_type,
-            is_linux_target=is_linux_target,
         )
         if norm:
             normalized_args.append(norm)
+
+    normalized_args = _resolve_overridden_clang_flags(
+        normalized_args, action_type
+    )
+
+    # On Linux non-link actions, -fPIE is redundant as Fuchsia prebuilt Clang
+    # defaults to PIE on Linux. Strip it only after left-to-right PIC/PIE
+    # override resolution so `-fPIC -fPIE` still overrides `-fPIC`.
+    if is_linux_target and action_type != ACTION_CPP_LINK:
+        normalized_args = [a for a in normalized_args if a != "-fPIE"]
 
     return sorted(set(normalized_args))

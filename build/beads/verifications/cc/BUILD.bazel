@@ -61,3 +61,11 @@ fx_cc_binary(
         ":beads_cc_example_lib",
     ],
 )
+
+fx_cc_library(
+    name = "beads_cc_no_werror_lib",
+    srcs = ["src/cc_lib.cc"],
+    hdrs = ["include/cc_lib.h"],
+    build_flags = [":beads_example_flags"],
+    disable_build_flags = ["//build/config:werror"],
+)

@@ -214,6 +214,10 @@ if (is_host) {
 if (is_host) {
   python_library("workspace_utils") {
     sources = [ "workspace_utils.py" ]
+    visibility = [
+      ":*",
+      "//build/beads/verifications:*",
+    ]
     deps = [
       ":bazel_build_flags",
       ":bazel_invocation",
