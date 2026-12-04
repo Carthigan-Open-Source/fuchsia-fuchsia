@@ -2953,6 +2953,40 @@ assembly_input_bundle(
     memory_buckets = ["//src/memory/buckets:starnix.json5"],
 )
 
+# Routing shards for product-configured vendor driver services exposed to
+# Starnix kernels via the `starnix-vendor-driver-services` dictionary.
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "starnix_vendor_driver_services",
+    allowed_in = [
+        "standard::userdebug",
+        "standard::eng",
+    ],
+    bootstrap_shards = [
+        "//src/starnix/runner:meta/starnix_vendor_driver_services.bootstrap_shard.cml",
+    ],
+    root_shards = [
+        "//src/starnix/runner:meta/starnix_vendor_driver_services.root_shard.cml",
+    ],
+    core_shards = [
+        "//src/starnix/runner:meta/starnix_vendor_driver_services.core_shard.cml",
+    ],
+)
+
+# Void offer of `starnix-vendor-driver-services` when no vendor driver services
+# are configured for Starnix.
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "no_starnix_vendor_driver_services",
+    allowed_in = [
+        "standard::userdebug",
+        "standard::eng",
+    ],
+    core_shards = [
+        "//src/starnix/runner:meta/no_starnix_vendor_driver_services.core_shard.cml",
+    ],
+)
+
 # EROFS support for Starnix.
 # buildifier: leave-alone
 assembly_input_bundle(

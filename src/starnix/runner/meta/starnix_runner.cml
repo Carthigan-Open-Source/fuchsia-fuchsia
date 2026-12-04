@@ -280,6 +280,15 @@
             from: "#psi_provider",
             to: "#kernels",
         },
+        {
+            // Product/vendor driver services dictionary forwarded to Starnix kernels so
+            // custom kernels can `use` private driver services via
+            // `from: "parent/starnix-vendor-driver-services"` without naming them here.
+            dictionary: "starnix-vendor-driver-services",
+            from: "parent",
+            to: [ "#kernels" ],
+            availability: "same_as_target",
+        },
     ],
     expose: [
         {

@@ -49,6 +49,15 @@ pub struct PlatformStarnixConfig {
     /// `starnix_kernel` package) without replacing `starnix_runner`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kernel_url: Option<String>,
+
+    /// Optional list of FIDL service capability names exposed by board/product drivers (from
+    /// `#boot-drivers`, `#base-drivers`, and `#full-drivers` on eng builds) to merge into the
+    /// `starnix-vendor-driver-services` dictionary and route to Starnix kernels.
+    ///
+    /// Custom `starnix_kernel` manifests can then `use` these services via
+    /// `from: "parent/starnix-vendor-driver-services"` without modifying public `.cml` manifests.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub vendor_driver_services: Vec<String>,
 }
 
 /// How starnix treats socket marks.
@@ -89,10 +98,14 @@ mod tests {
     }
 
     #[test]
-    fn test_starnix_config_kernel_url() {
+    fn test_starnix_config_kernel_url_and_vendor_driver_services() {
         let json = json!({
             "enabled": true,
             "kernel_url": "fuchsia-pkg://fuchsia.com/vendor_starnix_kernel#meta/starnix_kernel.cm",
+            "vendor_driver_services": [
+                "fuchsia.vendor.foo.Service",
+                "fuchsia.vendor.bar.Service",
+            ],
         });
         let config: PlatformStarnixConfig =
             serde_json::from_value(json.clone()).expect("deserialization failed");
@@ -100,6 +113,10 @@ mod tests {
         assert_eq!(
             config.kernel_url.as_deref(),
             Some("fuchsia-pkg://fuchsia.com/vendor_starnix_kernel#meta/starnix_kernel.cm")
+        );
+        assert_eq!(
+            config.vendor_driver_services,
+            vec!["fuchsia.vendor.foo.Service", "fuchsia.vendor.bar.Service"]
         );
 
         let serialized = serde_json::to_value(&config).expect("serialization failed");

@@ -167,7 +167,7 @@ fn configure_subsystems(
 
     bootstrap::BootstrapSubsystem::define_configuration(
         &context_base.for_subsystem("bootstrap"),
-        &platform.recovery,
+        &(&platform.recovery, &platform.starnix),
         builder,
     )
     .context("Configuring the 'bootstrap' subsystem")?;

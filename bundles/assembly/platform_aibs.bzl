@@ -338,6 +338,8 @@ platform_aib_names = bringup_platform_aib_names + [
 
     # Starnix
     "starnix_support",
+    "starnix_vendor_driver_services",
+    "no_starnix_vendor_driver_services",
 
     # Virtualization
     "virtualization_support",

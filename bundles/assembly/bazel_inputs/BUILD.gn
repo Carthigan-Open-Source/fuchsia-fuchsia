@@ -991,6 +991,14 @@ group("starnix_support") {
       [ "//bundles/assembly/bazel_inputs/src/starnix/runner:starnix_package" ]
 }
 
+group("starnix_vendor_driver_services") {
+  deps = []
+}
+
+group("no_starnix_vendor_driver_services") {
+  deps = []
+}
+
 group("erofs_support") {
   deps = [ "//bundles/assembly/bazel_inputs/src/storage/erofs" ]
 }

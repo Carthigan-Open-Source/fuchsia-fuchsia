@@ -1,0 +1,16 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    capabilities: [
+        // Dictionary populated by product assembly with driver services listed in
+        // `platform.starnix.vendor_driver_services` and routed to Starnix kernels.
+        { dictionary: "starnix-vendor-driver-services" },
+    ],
+    expose: [
+        {
+            dictionary: "starnix-vendor-driver-services",
+            from: "self",
+        },
+    ],
+}
