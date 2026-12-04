@@ -15,6 +15,8 @@ use fuchsia_component::client::connect_channel_to_protocol;
 use fuchsia_component::server::ServiceFs;
 use futures::StreamExt;
 use log::warn;
+use std::sync::Arc;
+use vfs::directory::entry::SubNode;
 use vfs::directory::helper::DirectlyMutable;
 use vfs::service::endpoint;
 
@@ -132,31 +134,26 @@ pub fn serve_process_launcher_and_resolver_svc_dir() -> Result<fio::DirectoryPro
     Ok(svc_dir)
 }
 
-/// Gets the list of all protocols available in the given svc directory and serves a new VFS
-/// that injects `fuchsia.process.Launcher` from the launcher namespace and forwards the calls
-/// for the other protocols. Also adds the `fuchsia.process.Resolver` for tool trampolines.
+/// Gets the list of all protocols and FIDL service directories available in the given svc
+/// directory and serves a new VFS that injects `fuchsia.process.Launcher` from the launcher
+/// namespace and forwards the calls for the other protocols and services. Also adds
+/// `fuchsia.process.Resolver` for tool trampolines.
 async fn inject_process_launcher_and_resolver(svc_dir: fio::DirectoryProxy) -> fio::DirectoryProxy {
     let vfs = vfs::directory::immutable::simple();
     let entries = fuchsia_fs::directory::readdir(&svc_dir).await.unwrap();
+    let remote_svc = vfs::remote::remote_dir(svc_dir);
 
-    // Create forwarding entries for namespace protocols
+    // `SubNode` supports request forwarding when it wraps a `remote_dir`.
+    // This supports both protocols and services.
     for entry in entries {
-        let svc_dir = Clone::clone(&svc_dir);
-        let protocol_name = entry.name;
-        vfs.add_entry(
-            protocol_name.clone(),
-            endpoint(move |_, server_end| {
-                svc_dir
-                    .open(
-                        &protocol_name,
-                        fio::Flags::PROTOCOL_SERVICE,
-                        &Default::default(),
-                        server_end.into_zx_channel(),
-                    )
-                    .unwrap();
-            }),
-        )
-        .unwrap();
+        let name = entry.name;
+        let result = vfs::path::Path::validate_and_split(name.as_str()).and_then(|path| {
+            let forwarded = Arc::new(SubNode::new(Arc::clone(&remote_svc), path, entry.kind));
+            vfs.add_entry(name.as_str(), forwarded)
+        });
+        if let Err(err) = result {
+            warn!(name = name.as_str(), err:?; "Could not forward /svc entry into filesystem layout. Ignoring.");
+        }
     }
 
     // Add process launcher.
@@ -380,5 +377,83 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[fuchsia::test]
+    async fn instance_namespace_is_root_forwards_service_directories() {
+        let (proto_tx, mut proto_rx) = futures::channel::mpsc::unbounded();
+        let (member_tx, mut member_rx) = futures::channel::mpsc::unbounded();
+
+        let mock_svc = vfs::directory::immutable::simple();
+        mock_svc
+            .add_entry(
+                "fuchsia.test.Protocol",
+                endpoint(move |_, server_end| {
+                    let _ = proto_tx.unbounded_send(server_end.into_zx_channel());
+                }),
+            )
+            .unwrap();
+        let instance_dir = vfs::directory::immutable::simple();
+        instance_dir
+            .add_entry(
+                "member",
+                endpoint(move |_, server_end| {
+                    let _ = member_tx.unbounded_send(server_end.into_zx_channel());
+                }),
+            )
+            .unwrap();
+        let service_dir = vfs::directory::immutable::simple();
+        service_dir.add_entry("default", instance_dir).unwrap();
+        mock_svc.add_entry("fuchsia.test.Service", service_dir).unwrap();
+
+        let svc_proxy =
+            vfs::directory::serve_read_only(mock_svc, vfs::execution_scope::ExecutionScope::new());
+        let svc_handle = svc_proxy.into_channel().unwrap().into_zx_channel().into();
+        let ns = instance_namespace_is_root(vec![fcrunner::ComponentNamespaceEntry {
+            path: Some("/svc".to_string()),
+            directory: Some(svc_handle),
+            ..Default::default()
+        }])
+        .await;
+
+        assert_eq!(ns.len(), 1);
+        let out_svc = ns.into_iter().next().unwrap().directory.into_proxy();
+
+        let forwarded_service = fuchsia_fs::directory::open_directory(
+            &out_svc,
+            "fuchsia.test.Service",
+            fio::PERM_READABLE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fuchsia_fs::directory::readdir(&forwarded_service).await.unwrap(),
+            vec![fuchsia_fs::directory::DirEntry {
+                name: "default".to_string(),
+                kind: fuchsia_fs::directory::DirentKind::Directory,
+            }]
+        );
+
+        let (_member_client, member_server) = fidl::Channel::create();
+        out_svc
+            .open(
+                "fuchsia.test.Service/default/member",
+                fio::Flags::PROTOCOL_SERVICE,
+                &Default::default(),
+                member_server,
+            )
+            .unwrap();
+        assert!(member_rx.next().await.is_some());
+
+        let (_proto_client, proto_server) = fidl::Channel::create();
+        out_svc
+            .open(
+                "fuchsia.test.Protocol",
+                fio::Flags::PROTOCOL_SERVICE,
+                &Default::default(),
+                proto_server,
+            )
+            .unwrap();
+        assert!(proto_rx.next().await.is_some());
     }
 }
