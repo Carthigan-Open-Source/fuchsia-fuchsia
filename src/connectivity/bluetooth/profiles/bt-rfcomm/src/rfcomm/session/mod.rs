@@ -24,10 +24,10 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 /// RFCOMM channels used to communicate with profile clients.
-pub mod channel;
+pub(super) mod channel;
 
 /// The multiplexer that manages RFCOMM channels for this session.
-pub mod multiplexer;
+pub(super) mod multiplexer;
 
 use self::channel::FlowControlledData;
 use self::multiplexer::{DlcNegotiationParameters, SessionMultiplexer, SessionParameters};
@@ -35,12 +35,12 @@ use crate::rfcomm::inspect::SessionInspect;
 use crate::rfcomm::types::Error;
 
 /// A function used to relay an opened inbound RFCOMM channel to a local client.
-type ChannelOpenedFn = Box<
+pub type ChannelOpenedFn = Box<
     dyn Fn(ServerChannel, Channel) -> BoxFuture<'static, Result<(), anyhow::Error>> + Send + Sync,
 >;
 
 /// Represents the callback for a pending open channel request initiated by a local client.
-type ChannelRequestFn =
+pub type ChannelRequestFn =
     Box<dyn FnOnce(Result<Channel, ErrorCode>) -> Result<(), anyhow::Error> + Send + Sync>;
 
 /// Maintains the set of outstanding frames that have been sent to the remote peer.
@@ -60,14 +60,14 @@ struct OutstandingFrames {
 }
 
 impl OutstandingFrames {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self { commands: HashMap::new(), mux_commands: HashMap::new() }
     }
 
     /// Potentially registers a new `frame` with the `OutstandingFrames` manager. Returns
     /// true if the frame requires a response and is registered, false if no response
     /// is needed, or an error if the frame was unable to be processed.
-    fn register_frame(&mut self, frame: &Frame) -> Result<bool, Error> {
+    pub fn register_frame(&mut self, frame: &Frame) -> Result<bool, Error> {
         // We don't care about Response frames as we don't expect a response for them.
         if frame.command_response == CommandResponse::Response {
             return Ok(false);
@@ -107,34 +107,28 @@ impl OutstandingFrames {
     }
 
     /// Returns true if there is an outstanding command frame for the provided `dlci`.
-    fn has_command(&self, dlci: &DLCI) -> bool {
+    pub fn has_command(&self, dlci: &DLCI) -> bool {
         self.commands.contains_key(dlci)
     }
 
     /// Attempts to find and remove the outstanding command frame associated with
     /// the provided `dlci`. Returns None if no such frame exists.
-    fn remove_frame(&mut self, dlci: &DLCI) -> Option<Frame> {
+    pub fn remove_frame(&mut self, dlci: &DLCI) -> Option<Frame> {
         self.commands.remove(dlci)
     }
 
     /// Attempts to find and remove the outstanding MuxCommand associated with the
     /// provided `key`. Returns None if no such MuxCommand exists.
-    fn remove_mux_command(&mut self, key: &MuxCommandIdentifier) -> Option<MuxCommand> {
+    pub fn remove_mux_command(&mut self, key: &MuxCommandIdentifier) -> Option<MuxCommand> {
         self.mux_commands.remove(key)
     }
 }
 
-/// An RFCOMM Session that multiplexes multiple channels over a single channel. This object
-/// handles the business logic for an RFCOMM Session. Namely, it parses and handles RFCOMM
-/// frames, modifies the state and role of the Session, and multiplexes any opened
-/// RFCOMM channels.
+/// Internal state machine for an RFCOMM [`Session`].
 ///
-/// `SessionInner::process_incoming_frames` is the data path for any incoming packets
-/// received from the remote peer connected to this session. An owner of the `SessionInner`
-/// should use `SessionInner::process_incoming_frames` to start processing the aforementioned
-/// data. Any frames to be sent to the peer will be relayed using the `outgoing_frame_sender`
-/// provided in `SessionInner::create`.
-pub struct SessionInner {
+/// Parses and handles incoming RFCOMM frames, maintains multiplexer state and role, and
+/// multiplexes opened RFCOMM channels. Outgoing frames are sent via `outgoing_frame_sender`.
+struct SessionInner {
     /// The session multiplexer that manages the current state of the session and any opened
     /// RFCOMM channels.
     multiplexer: SessionMultiplexer,
@@ -167,7 +161,7 @@ impl SessionInner {
     /// `outgoing_frame_sender` is used to relay RFCOMM frames to be sent to the remote peer.
     /// `channel_opened_fn` is used by the `SessionInner` to relay peer-opened RFCOMM channels to
     /// local clients.
-    fn create(
+    pub fn create(
         max_packet_size: u16,
         outgoing_frame_sender: mpsc::Sender<Frame>,
         channel_opened_fn: ChannelOpenedFn,
@@ -327,11 +321,10 @@ impl SessionInner {
     /// Attempts to initiate multiplexer startup by sending an SABM command over the
     /// Mux Control DLCI.
     async fn start_multiplexer(&mut self) -> Result<(), Error> {
-        if self.multiplexer().started() || self.role() == Role::Negotiating {
+        if let Err(e) = self.multiplexer().begin_startup() {
             warn!(role:? = self.role(); "Multiplexer already started");
-            return Err(Error::MultiplexerAlreadyStarted);
+            return Err(e);
         }
-        self.multiplexer().set_role(Role::Negotiating);
 
         // Send the SABM command to initiate mux startup with the remote peer.
         self.send_sabm_command(DLCI::MUX_CONTROL_DLCI).await;
@@ -375,7 +368,7 @@ impl SessionInner {
 
     /// Attempts to open an RFCOMM channel for the provided `server_channel`. The result
     /// of the operation is relayed using the `channel_request_fn`.
-    async fn open_remote_channel(
+    pub async fn open_remote_channel(
         &mut self,
         server_channel: ServerChannel,
         channel_request_fn: ChannelRequestFn,
@@ -440,7 +433,7 @@ impl SessionInner {
 
     /// Attempts to close the established RFCOMM Session with the remote peer by sending
     /// the Disconnect command.
-    async fn close(&mut self) -> Result<(), Error> {
+    pub async fn close(&mut self) -> Result<(), Error> {
         // There's nothing to close if the Session Multiplexer has not been started.
         if !self.multiplexer().started() {
             return Err(Error::MultiplexerNotStarted);
@@ -456,7 +449,7 @@ impl SessionInner {
     /// with the established RFCOMM channel identified by the provided `server_channel` number.
     ///
     /// Returns Error if the multiplexer hasn't started or if there is no such established channel.
-    async fn send_remote_line_status(
+    pub async fn send_remote_line_status(
         &mut self,
         server_channel: ServerChannel,
         status: Option<RlsError>,
@@ -861,10 +854,10 @@ impl SessionInner {
     /// `data_receiver` is a stream of incoming data packets received from the remote peer.
     ///
     /// The lifetime of this task is tied to the `data_receiver`.
-    async fn process_incoming_frames(
+    pub async fn process_incoming_frames(
         inner: Arc<Mutex<Self>>,
         mut data_receiver: mpsc::Receiver<Vec<u8>>,
-    ) -> Result<(), anyhow::Error> {
+    ) {
         while let Some(bytes) = data_receiver.next().await {
             let mut w_inner = inner.lock().await;
             match Frame::parse(w_inner.role().opposite_role(), w_inner.credit_based_flow(), &bytes)
@@ -887,7 +880,6 @@ impl SessionInner {
         w_inner.cancel_pending_channels();
         w_inner.inspect.disconnect();
         w_inner.outgoing_frame_sender.close_channel();
-        Ok(())
     }
 }
 
@@ -951,6 +943,12 @@ pub struct Session {
     inner: Arc<Mutex<SessionInner>>,
 }
 
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session").finish_non_exhaustive()
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.abort_handle.abort();
@@ -968,12 +966,12 @@ impl Session {
         l2cap_channel: Channel,
         channel_opened_callback: ChannelOpenedFn,
     ) -> (Self, SessionRunner) {
-        // The `session_inner` drives the state machine an RFCOMM session. It receives incoming
+        // The `session_inner` drives the state machine for an RFCOMM session. It receives incoming
         // RFCOMM packets and sends outgoing packets (intended for the remote peer) via the
         // `frames_to_peer_sender`.
         let (frames_to_peer_sender, frame_receiver) = mpsc::channel(MAX_CONCURRENT_FRAMES);
-        let max_rfcomm_packet_size =
-            max_packet_size_from_l2cap_mtu(l2cap_channel.max_tx_size() as u16);
+        let l2cap_mtu = u16::try_from(l2cap_channel.max_tx_size()).unwrap_or(u16::MAX);
+        let max_rfcomm_packet_size = max_packet_size_from_l2cap_mtu(l2cap_mtu);
         let backend_type = l2cap_channel.connection_type();
         info!(
             "Creating RFCOMM Session (ID: {id:?}) over L2CAP channel with backend {backend_type:?}"
@@ -1018,12 +1016,10 @@ impl Session {
         // Business logic of the RFCOMM session - parsing and handling frames, modifying the state
         // of the session, and multiplexing RFCOMM channels.
         let session_inner_task =
-            SessionInner::process_incoming_frames(session_inner, data_from_peer_receiver)
-                .boxed()
-                .fuse();
+            SessionInner::process_incoming_frames(session_inner, data_from_peer_receiver);
         // Processes packets of data to/from the remote peer.
         let peer_processing_task =
-            Session::peer_processing_task(l2cap, frame_receiver, data_sender).boxed().fuse();
+            Session::peer_processing_task(l2cap, frame_receiver, data_sender);
 
         // If the `peer_processing_task` terminates first, then the peer disconnected unexpectedly.
         // In this case, we expect the `session_inner_task` will clean up and terminate.
@@ -1111,10 +1107,10 @@ impl Session {
     pub async fn open_rfcomm_channel(
         &self,
         server_channel: ServerChannel,
-        channel_opened_cb: ChannelRequestFn,
+        channel_request_cb: ChannelRequestFn,
     ) {
         let mut w_inner = self.inner.lock().await;
-        if let Err(e) = w_inner.open_remote_channel(server_channel, channel_opened_cb).await {
+        if let Err(e) = w_inner.open_remote_channel(server_channel, channel_request_cb).await {
             warn!(server_channel:%; "Couldn't open RFCOMM channel: {e:?}");
         }
     }
@@ -1135,7 +1131,7 @@ impl Session {
     ) {
         let mut w_inner = self.inner.lock().await;
         if let Err(e) = w_inner.send_remote_line_status(server_channel, status).await {
-            warn!("Couldn't close RFCOMM session: {e:?}");
+            warn!("Couldn't send remote line status: {e:?}");
         }
     }
 }
@@ -1157,7 +1153,6 @@ mod tests {
     use std::pin::pin;
     use test_case::test_case;
 
-    use crate::rfcomm::session::channel::{Credits, FlowControlMode};
     use crate::rfcomm::session::multiplexer::ParameterNegotiationState;
     use crate::rfcomm::test_util::*;
 
@@ -1423,7 +1418,7 @@ mod tests {
 
         // Simulate peer disconnection.
         drop(data_sender);
-        assert_matches!(exec.run_until_stalled(&mut session_task), Poll::Ready(Ok(_)));
+        exec.run_until_stalled(&mut session_task).expect("session task should finish");
         // Inspect when Session is not active.
         assert_data_tree!(@executor exec, inspect, root: {
             session_test: contains {
@@ -1812,12 +1807,9 @@ mod tests {
         // Establish a user DLCI with an adequate amount of credits - the RFCOMM channel should
         // be delivered to the channel receiver.
         let user_dlci = DLCI::try_from(8).unwrap();
-        assert!(
-            session
-                .multiplexer()
-                .find_or_create_session_channel(user_dlci)
-                .set_parameters(1000, FlowControlMode::CreditBased(Credits::new(7, 7)))
-                .is_ok()
+        let _ = session.multiplexer().negotiate_channel_parameters(
+            user_dlci,
+            DlcNegotiationParameters { max_frame_size: 1000, initial_credits: 7 },
         );
         let mut profile_client_channel = {
             let mut establish_fut = Box::pin(session.establish_session_channel(user_dlci));
@@ -2722,12 +2714,9 @@ mod tests {
         assert!(session.multiplexer().start(Role::Responder).is_ok());
 
         let user_dlci = DLCI::try_from(8).unwrap();
-        assert!(
-            session
-                .multiplexer()
-                .find_or_create_session_channel(user_dlci)
-                .set_parameters(1000, FlowControlMode::CreditBased(Credits::new(7, 7)))
-                .is_ok()
+        let _ = session.multiplexer().negotiate_channel_parameters(
+            user_dlci,
+            DlcNegotiationParameters { max_frame_size: 1000, initial_credits: 7 },
         );
         let profile_client_channel = {
             let mut establish_fut = Box::pin(session.establish_session_channel(user_dlci));
@@ -2761,12 +2750,9 @@ mod tests {
         assert!(session.multiplexer().start(Role::Responder).is_ok());
 
         let user_dlci = DLCI::try_from(8).unwrap();
-        assert!(
-            session
-                .multiplexer()
-                .find_or_create_session_channel(user_dlci)
-                .set_parameters(1000, FlowControlMode::CreditBased(Credits::new(7, 7)))
-                .is_ok()
+        let _ = session.multiplexer().negotiate_channel_parameters(
+            user_dlci,
+            DlcNegotiationParameters { max_frame_size: 1000, initial_credits: 7 },
         );
         let profile_client_channel = {
             let mut establish_fut = Box::pin(session.establish_session_channel(user_dlci));

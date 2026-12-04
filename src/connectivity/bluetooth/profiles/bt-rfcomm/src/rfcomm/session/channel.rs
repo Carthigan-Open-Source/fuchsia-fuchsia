@@ -178,7 +178,7 @@ impl Inspect for &mut SimpleController {
 }
 
 impl SimpleController {
-    fn new(role: Role, dlci: DLCI) -> Self {
+    pub fn new(role: Role, dlci: DLCI) -> Self {
         Self {
             role,
             dlci,
@@ -266,7 +266,7 @@ impl Inspect for &mut CreditFlowController {
 }
 
 impl CreditFlowController {
-    fn new(role: Role, dlci: DLCI, initial_credits: Credits) -> Self {
+    pub fn new(role: Role, dlci: DLCI, initial_credits: Credits) -> Self {
         trace!(dlci:%, initial_credits:?; "Creating credit flow controller");
         Self {
             role,
@@ -338,7 +338,7 @@ impl CreditFlowController {
 
     /// Attempts to drain the TX queue and returns as many frames as there are credits for. If there
     /// are no pending frames, then potentially returns an empty frame to replenish remote credits.
-    pub fn process_tx_queue(&mut self) -> Vec<Frame> {
+    fn process_tx_queue(&mut self) -> Vec<Frame> {
         // Attempt to replenish the remote credit count if there are no queued frames.
         // Otherwise, credits will be issued with any outgoing TX packets.
         let maybe_credits = self.remote_replenish_amount();
@@ -357,17 +357,17 @@ impl CreditFlowController {
     }
 
     /// Attempts to drain the next available packet in the RX queue.
-    pub fn process_rx_queue(&mut self) -> Option<UserData> {
+    fn process_rx_queue(&mut self) -> Option<UserData> {
         self.rx_queue.pop_front()
     }
 
     /// Processes an outgoing user data packet to be sent to the remote peer.
-    pub fn handle_outgoing_frame(&mut self, user_data: UserData) {
+    fn handle_outgoing_frame(&mut self, user_data: UserData) {
         self.tx_queue.push_back(user_data);
     }
 
     /// Processes an incoming frame received from the remote peer.
-    pub fn handle_incoming_frame(&mut self, frame: FlowControlledData) {
+    fn handle_incoming_frame(&mut self, frame: FlowControlledData) {
         let FlowControlledData { user_data, credits } = frame;
         let num_bytes = user_data.information.len();
 

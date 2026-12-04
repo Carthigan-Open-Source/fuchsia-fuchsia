@@ -124,7 +124,7 @@ impl SessionMultiplexer {
         self.role
     }
 
-    pub fn set_role(&mut self, role: Role) {
+    fn set_role(&mut self, role: Role) {
         self.role = role;
         self.inspect.set_role(role);
     }
@@ -233,6 +233,17 @@ impl SessionMultiplexer {
         self.role.is_multiplexer_started()
     }
 
+    /// Begins multiplexer startup by transitioning to [`Role::Negotiating`].
+    ///
+    /// Returns [`Error::MultiplexerAlreadyStarted`] if startup is already in progress or complete.
+    pub fn begin_startup(&mut self) -> Result<(), Error> {
+        if self.started() || self.role == Role::Negotiating {
+            return Err(Error::MultiplexerAlreadyStarted);
+        }
+        self.set_role(Role::Negotiating);
+        Ok(())
+    }
+
     /// Starts the session multiplexer and assumes the provided `role`. Returns Ok(()) if mux
     /// startup is successful.
     pub fn start(&mut self, role: Role) -> Result<(), Error> {
@@ -259,10 +270,9 @@ impl SessionMultiplexer {
     }
 
     /// Returns true if at least one DLC has been established.
+    #[cfg(test)]
     pub fn any_dlc_established(&self) -> bool {
-        self.channels
-            .iter()
-            .fold(false, |acc, (_, session_channel)| acc | session_channel.is_established())
+        self.channels.values().any(SessionChannel::is_established)
     }
 
     /// Returns true if the parameters have been negotiated for the provided `dlci`.
@@ -277,7 +287,7 @@ impl SessionMultiplexer {
 
     /// Finds or initializes a new SessionChannel for the provided `dlci`. Returns a mutable
     /// reference to the channel.
-    pub fn find_or_create_session_channel(&mut self, dlci: DLCI) -> &mut SessionChannel {
+    fn find_or_create_session_channel(&mut self, dlci: DLCI) -> &mut SessionChannel {
         let channel = self.channels.entry(dlci).or_insert_with(|| {
             let mut channel = SessionChannel::new(dlci, self.role);
             let _ = channel.iattach(self.inspect.node(), inspect::unique_name("channel_"));

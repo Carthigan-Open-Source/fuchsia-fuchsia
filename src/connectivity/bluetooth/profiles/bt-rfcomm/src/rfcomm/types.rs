@@ -21,8 +21,6 @@ pub enum Error {
     MultiplexerAlreadyStarted,
     #[error("Multiplexer has not started")]
     MultiplexerNotStarted,
-    #[error("Not implemented")]
-    NotImplemented,
     #[error("Rfcomm library error: {:?}", .0)]
     Rfcomm(RfcommError),
     #[error(transparent)]
