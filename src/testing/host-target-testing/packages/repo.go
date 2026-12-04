@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"go.fuchsia.dev/fuchsia/src/testing/host-target-testing/build"
 	"go.fuchsia.dev/fuchsia/src/testing/host-target-testing/ffx"
@@ -24,6 +25,8 @@ import (
 type BlobStore interface {
 	Dir() string
 
+	SetFfx(ffxTool *ffx.FFXTool)
+
 	// FetchBlobs will download the listed blobs.
 	PrefetchBlobs(ctx context.Context, deliveryBlobType *int, merkles []build.MerkleRoot) error
 
@@ -34,12 +37,83 @@ type BlobStore interface {
 	BlobSize(ctx context.Context, deliveryBlobType *int, merkle build.MerkleRoot) (uint64, error)
 }
 
+// PrefetchFunc downloads missing blobs into the blob store's directory on demand.
+type PrefetchFunc func(ctx context.Context, deliveryBlobType *int, merkles []build.MerkleRoot) error
+
+type dirBlobLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 type DirBlobStore struct {
-	dir string
+	dir      string
+	blobType *int
+	ffx      *ffx.FFXTool
+	prefetch PrefetchFunc
+	mu       sync.Mutex
+	locks    map[build.MerkleRoot]*dirBlobLock
 }
 
 func NewDirBlobStore(dir string) BlobStore {
-	return &DirBlobStore{dir}
+	return NewDirBlobStoreWithFfx(dir, nil, nil)
+}
+
+func NewDirBlobStoreWithFfx(dir string, blobType *int, ffxTool *ffx.FFXTool) BlobStore {
+	return NewDirBlobStoreWithPrefetch(dir, blobType, ffxTool, nil)
+}
+
+func NewDirBlobStoreWithPrefetch(
+	dir string,
+	blobType *int,
+	ffxTool *ffx.FFXTool,
+	prefetch PrefetchFunc,
+) *DirBlobStore {
+	return &DirBlobStore{
+		dir:      dir,
+		blobType: blobType,
+		ffx:      ffxTool,
+		prefetch: prefetch,
+	}
+}
+
+func (fs *DirBlobStore) SetFfx(ffxTool *ffx.FFXTool) {
+	if ffxTool == nil {
+		return
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	fs.ffx = ffxTool
+}
+
+func (fs *DirBlobStore) getFfx() *ffx.FFXTool {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return fs.ffx
+}
+
+func (fs *DirBlobStore) lockBlob(merkle build.MerkleRoot) func() {
+	fs.mu.Lock()
+	if fs.locks == nil {
+		fs.locks = make(map[build.MerkleRoot]*dirBlobLock)
+	}
+	l, ok := fs.locks[merkle]
+	if !ok {
+		l = &dirBlobLock{}
+		fs.locks[merkle] = l
+	}
+	l.refs++
+	fs.mu.Unlock()
+
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		fs.mu.Lock()
+		l.refs--
+		if l.refs == 0 {
+			delete(fs.locks, merkle)
+		}
+		fs.mu.Unlock()
+	}
 }
 
 func (fs *DirBlobStore) PrefetchBlobs(
@@ -47,15 +121,167 @@ func (fs *DirBlobStore) PrefetchBlobs(
 	deliveryBlobType *int,
 	merkles []build.MerkleRoot,
 ) error {
+	if len(merkles) == 0 || fs.prefetch == nil {
+		return nil
+	}
+	return fs.prefetch(ctx, deliveryBlobType, merkles)
+}
+
+func (fs *DirBlobStore) ensureBlobLocked(
+	ctx context.Context,
+	deliveryBlobType *int,
+	path string,
+	merkle build.MerkleRoot,
+) error {
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	} else if fs.prefetch == nil {
+		return err
+	}
+	if err := fs.PrefetchBlobs(ctx, deliveryBlobType, []build.MerkleRoot{merkle}); err != nil {
+		if deliveryBlobType == nil {
+			return fmt.Errorf("failed to prefetch uncompressed blob %s: %w", merkle, err)
+		}
+		return fmt.Errorf("failed to prefetch type %d blob %s: %w", *deliveryBlobType, merkle, err)
+	}
 	return nil
 }
 
 func (fs *DirBlobStore) BlobPath(ctx context.Context, deliveryBlobType *int, merkle build.MerkleRoot) (string, error) {
+	var path string
 	if deliveryBlobType == nil {
-		return filepath.Join(fs.dir, merkle.String()), nil
+		path = filepath.Join(fs.dir, merkle.String())
 	} else {
-		return filepath.Join(fs.dir, strconv.Itoa(*deliveryBlobType), merkle.String()), nil
+		path = filepath.Join(fs.dir, strconv.Itoa(*deliveryBlobType), merkle.String())
 	}
+	if _, err := os.Stat(path); err == nil {
+		return path, nil
+	}
+
+	needDecompress := deliveryBlobType == nil && fs.blobType != nil
+	needConvert := deliveryBlobType != nil && *deliveryBlobType > 0 && (fs.blobType == nil || *deliveryBlobType != *fs.blobType)
+	var ffxTool *ffx.FFXTool
+	canConvert := false
+	if needDecompress || needConvert {
+		ffxTool = fs.getFfx()
+		canConvert = ffxTool != nil && ffxTool.SupportsPackageBlob(ctx)
+	}
+	if !canConvert && fs.prefetch == nil {
+		return path, nil
+	}
+
+	unlock := fs.lockBlob(merkle)
+	defer unlock()
+
+	if _, err := os.Stat(path); err == nil {
+		return path, nil
+	}
+
+	if canConvert {
+		if needDecompress {
+			if err := fs.decompressBlobLocked(ctx, ffxTool, path, merkle); err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					logger.Errorf(ctx, "failed to decompress blob %s from type %d: %v", merkle, *fs.blobType, err)
+				}
+				return "", err
+			}
+			return path, nil
+		}
+		if err := fs.convertDeliveryBlobLocked(ctx, ffxTool, *deliveryBlobType, path, merkle); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				logger.Errorf(ctx, "failed to convert blob %s to type %d: %v", merkle, *deliveryBlobType, err)
+			}
+			return "", err
+		}
+		return path, nil
+	}
+
+	if err := fs.PrefetchBlobs(ctx, deliveryBlobType, []build.MerkleRoot{merkle}); err != nil {
+		return "", err
+	}
+
+	return path, nil
+}
+
+func (fs *DirBlobStore) decompressBlobLocked(
+	ctx context.Context,
+	ffxTool *ffx.FFXTool,
+	dstPath string,
+	merkle build.MerkleRoot,
+) error {
+	srcDeliveryPath := filepath.Join(fs.dir, strconv.Itoa(*fs.blobType), merkle.String())
+	if err := fs.ensureBlobLocked(ctx, fs.blobType, srcDeliveryPath, merkle); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(fs.dir, 0o755); err != nil {
+		return err
+	}
+	tmpDir, err := os.MkdirTemp(fs.dir, ".tmp-blob-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	if err := ffxTool.DecompressBlobs(ctx, []string{srcDeliveryPath}, tmpDir); err != nil {
+		return err
+	}
+	return os.Rename(filepath.Join(tmpDir, merkle.String()), dstPath)
+}
+
+func (fs *DirBlobStore) convertDeliveryBlobLocked(
+	ctx context.Context,
+	ffxTool *ffx.FFXTool,
+	targetBlobType int,
+	dstPath string,
+	merkle build.MerkleRoot,
+) error {
+	uncompressedPath := filepath.Join(fs.dir, merkle.String())
+	rawPath := uncompressedPath
+	var srcDeliveryPath string
+	if _, err := os.Stat(rawPath); err != nil {
+		if fs.blobType == nil {
+			if err := fs.ensureBlobLocked(ctx, nil, uncompressedPath, merkle); err != nil {
+				return err
+			}
+		} else {
+			srcDeliveryPath = filepath.Join(fs.dir, strconv.Itoa(*fs.blobType), merkle.String())
+			if err := fs.ensureBlobLocked(ctx, fs.blobType, srcDeliveryPath, merkle); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err := os.MkdirAll(fs.dir, 0o755); err != nil {
+		return err
+	}
+	tmpDir, err := os.MkdirTemp(fs.dir, ".tmp-blob-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	if srcDeliveryPath != "" {
+		rawDir := filepath.Join(tmpDir, "raw")
+		if err := os.MkdirAll(rawDir, 0o755); err != nil {
+			return err
+		}
+		if err := ffxTool.DecompressBlobs(ctx, []string{srcDeliveryPath}, rawDir); err != nil {
+			return err
+		}
+		rawPath = filepath.Join(rawDir, merkle.String())
+	}
+
+	compressedDir := filepath.Join(tmpDir, "compressed")
+	if err := os.MkdirAll(compressedDir, 0o755); err != nil {
+		return err
+	}
+	if err := ffxTool.CompressBlobs(ctx, targetBlobType, []string{rawPath}, compressedDir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		return err
+	}
+	return os.Rename(filepath.Join(compressedDir, merkle.String()), dstPath)
 }
 
 func (fs *DirBlobStore) OpenBlob(ctx context.Context, deliveryBlobType *int, merkle build.MerkleRoot) (*os.File, error) {
@@ -133,8 +359,11 @@ func NewRepository(
 	}, nil
 }
 
-func (r *Repository) SetFfx(ffx *ffx.FFXTool) {
-	r.ffx = ffx
+func (r *Repository) SetFfx(ffxTool *ffx.FFXTool) {
+	r.ffx = ffxTool
+	if r.blobStore != nil {
+		r.blobStore.SetFfx(ffxTool)
+	}
 }
 
 // NewRepositoryFromTar extracts a repository from a tar.gz, and returns a
@@ -148,7 +377,7 @@ func NewRepositoryFromTar(ctx context.Context, dst string, src string, ffx *ffx.
 	return NewRepository(
 		ctx,
 		filepath.Join(dst, "amber-files"),
-		NewDirBlobStore(filepath.Join(dst, "amber-files", "repository", "blobs")),
+		NewDirBlobStoreWithFfx(filepath.Join(dst, "amber-files", "repository", "blobs"), deliveryBlobType, ffx),
 		ffx,
 		deliveryBlobType,
 	)

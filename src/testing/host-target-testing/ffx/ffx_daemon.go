@@ -457,8 +457,25 @@ func (f *ffxDaemon) SupportsPackageBlob(ctx context.Context) bool {
 	return *f.supportsPackageBlob
 }
 
+func (f *ffxDaemon) CompressBlobs(ctx context.Context, deliveryBlobType int, blobs []string, outDir string) error {
+	args := []string{
+		"--machine", "json",
+		"package",
+		"blob",
+		"compress",
+		"--type", strconv.Itoa(deliveryBlobType),
+		"--output", outDir,
+	}
+
+	args = append(args, blobs...)
+
+	_, err := f.runFFXCmd(ctx, args...)
+	return err
+}
+
 func (f *ffxDaemon) DecompressBlobs(ctx context.Context, deliveryBlobs []string, outDir string) error {
 	args := []string{
+		"--machine", "json",
 		"package",
 		"blob",
 		"decompress",

@@ -87,6 +87,7 @@ type FFXToolImpl interface {
 	RepositoryCreate(ctx context.Context, repoDir, keysDir string) error
 	RepositoryPublish(ctx context.Context, repoDir string, packageManifests []string, additionalArgs ...string) error
 	SupportsPackageBlob(ctx context.Context) bool
+	CompressBlobs(ctx context.Context, deliveryBlobType int, blobs []string, outDir string) error
 	DecompressBlobs(ctx context.Context, deliveryBlobs []string, outDir string) error
 	RegisterPackageRepository(ctx context.Context, target string, repoURL string) error
 	TargetGetLastRebootReason(ctx context.Context, target string) (string, error)
@@ -231,6 +232,10 @@ func (t *FFXTool) RepositoryPublish(ctx context.Context, repoDir string, package
 
 func (t *FFXTool) SupportsPackageBlob(ctx context.Context) bool {
 	return t.impl.SupportsPackageBlob(ctx)
+}
+
+func (t *FFXTool) CompressBlobs(ctx context.Context, deliveryBlobType int, blobs []string, outDir string) error {
+	return t.impl.CompressBlobs(ctx, deliveryBlobType, blobs, outDir)
 }
 
 func (t *FFXTool) DecompressBlobs(ctx context.Context, delivery_blobs []string, out_dir string) error {

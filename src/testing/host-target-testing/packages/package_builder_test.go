@@ -41,8 +41,22 @@ func generatePlaceholderSshKey(t *testing.T, path string) {
 	}
 }
 
-// createTestPackage fills the given directory with a new repository.
+// createTestPackage fills the given directory with a new repository using type 1 delivery blobs.
 func createTestPackage(t *testing.T, dir string) (*Repository, build.MerkleRoot) {
+	blobType := 1
+	pkgRepo, metaMerkle, _, _ := createTestPackageWithBlobType(t, dir, &blobType)
+	return pkgRepo, metaMerkle
+}
+
+// createTestPackageWithBlobType fills the given directory with a new repository
+// configured with the requested delivery blob type, returning the repository,
+// meta.far merkle root, raw meta.far bytes, and the ffx tool used to publish it.
+func createTestPackageWithBlobType(
+	t *testing.T,
+	dir string,
+	blobType *int,
+) (*Repository, build.MerkleRoot, []byte, *ffx.FFXTool) {
+	t.Helper()
 	ctx := context.Background()
 
 	// Initialize a repo.
@@ -69,17 +83,21 @@ func createTestPackage(t *testing.T, dir string) (*Repository, build.MerkleRoot)
 		t.Fatal(err)
 	}
 
-	foundMerkle := false
 	var metaMerkle build.MerkleRoot
+	var metaSourcePath string
 	for _, blob := range packageManifest.Blobs {
 		if blob.Path == "meta/" {
-			foundMerkle = true
 			metaMerkle = blob.Merkle
+			metaSourcePath = blob.SourcePath
 			break
 		}
 	}
-	if !foundMerkle {
+	if metaSourcePath == "" {
 		t.Fatal("did not find meta.far in manifest")
+	}
+	rawMetaBytes, err := os.ReadFile(metaSourcePath)
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	// Publish the config to the repo.
@@ -101,13 +119,12 @@ func createTestPackage(t *testing.T, dir string) (*Repository, build.MerkleRoot)
 	if err != nil {
 		t.Fatalf("failed to copy keys: %s", err)
 	}
-	blobsDir = filepath.Join(dir, "blobs")
 	if err := os.MkdirAll(blobsDir, os.ModePerm); err != nil {
 		t.Fatalf("failed to create blobs directory: %s", err)
 	}
-	blobType := 1
 
-	pkgRepo, err := NewRepository(ctx, dir, NewDirBlobStore(blobsDir), ffxTool, &blobType)
+	blobStore := NewDirBlobStoreWithFfx(blobsDir, blobType, ffxTool)
+	pkgRepo, err := NewRepository(ctx, dir, blobStore, ffxTool, blobType)
 	if err != nil {
 		t.Fatalf("failed to read repo: %s", err)
 	}
@@ -115,7 +132,7 @@ func createTestPackage(t *testing.T, dir string) (*Repository, build.MerkleRoot)
 	if err != nil {
 		t.Fatalf("failed to publish package: %s", err)
 	}
-	return pkgRepo, metaMerkle
+	return pkgRepo, metaMerkle, rawMetaBytes, ffxTool
 }
 
 // expandPackage expands the given merkle from the given repository into the given directory.

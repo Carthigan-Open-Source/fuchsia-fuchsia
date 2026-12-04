@@ -253,3 +253,90 @@ func TestMatchTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestCompressAndDecompressBlobs(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("daemon", func(t *testing.T) {
+		argsFile := filepath.Join(t.TempDir(), "args.txt")
+		hostTools := createHostToolsDir(t, argsFile)
+		ffxPath := filepath.Join(hostTools, "ffx")
+		runDir := NewRunDir(filepath.Join(t.TempDir(), "ffx-run-dir"))
+
+		tool, err := newFfxDaemon(ctx, ffxPath, runDir, "")
+		if err != nil {
+			t.Fatalf("newFfxDaemon failed: %v", err)
+		}
+
+		if err := tool.CompressBlobs(ctx, 2, []string{"/in/a", "/in/b"}, "/out/compressed"); err != nil {
+			t.Fatalf("CompressBlobs failed: %v", err)
+		}
+		data, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := strings.Split(strings.TrimSpace(string(data)), "\n")
+		wantSuffix := []string{
+			"--machine", "json",
+			"package", "blob", "compress",
+			"--type", "2",
+			"--output", "/out/compressed",
+			"/in/a", "/in/b",
+		}
+		if len(got) < len(wantSuffix) {
+			t.Fatalf("got too few args: %v", got)
+		}
+		if diff := cmp.Diff(wantSuffix, got[len(got)-len(wantSuffix):]); diff != "" {
+			t.Fatalf("unexpected CompressBlobs args, diff:\n%s", diff)
+		}
+
+		if err := os.Remove(argsFile); err != nil {
+			t.Fatal(err)
+		}
+		if err := tool.DecompressBlobs(ctx, []string{"/in/c"}, "/out/raw"); err != nil {
+			t.Fatalf("DecompressBlobs failed: %v", err)
+		}
+		data, err = os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = strings.Split(strings.TrimSpace(string(data)), "\n")
+		wantSuffix = []string{
+			"--machine", "json",
+			"package", "blob", "decompress",
+			"--output", "/out/raw",
+			"/in/c",
+		}
+		if len(got) < len(wantSuffix) {
+			t.Fatalf("got too few args: %v", got)
+		}
+		if diff := cmp.Diff(wantSuffix, got[len(got)-len(wantSuffix):]); diff != "" {
+			t.Fatalf("unexpected DecompressBlobs args, diff:\n%s", diff)
+		}
+	})
+
+	t.Run("strict_placeholder_ssh_key", func(t *testing.T) {
+		t.Setenv("FUCHSIA_SSH_KEY", "")
+		argsFile := filepath.Join(t.TempDir(), "args.txt")
+		hostTools := createHostToolsDir(t, argsFile)
+		ffxPath := filepath.Join(hostTools, "ffx")
+		runDir := NewRunDir(filepath.Join(t.TempDir(), "ffx-run-dir"))
+
+		tool, err := newFfxStrict(ctx, ffxPath, runDir, "")
+		if err != nil {
+			t.Fatalf("newFfxStrict failed: %v", err)
+		}
+		if !tool.hasPlaceholderKey {
+			t.Fatal("expected hasPlaceholderKey to be true when FUCHSIA_SSH_KEY is empty")
+		}
+		if !tool.SupportsPackageBlob(ctx) {
+			t.Fatal("expected SupportsPackageBlob to succeed in strict mode with placeholder SSH key")
+		}
+		if err := tool.CompressBlobs(ctx, 1, []string{"/in/a"}, "/out/compressed"); err != nil {
+			t.Fatalf("CompressBlobs failed in strict mode: %v", err)
+		}
+		if err := tool.DecompressBlobs(ctx, []string{"/in/b"}, "/out/raw"); err != nil {
+			t.Fatalf("DecompressBlobs failed in strict mode: %v", err)
+		}
+	})
+}

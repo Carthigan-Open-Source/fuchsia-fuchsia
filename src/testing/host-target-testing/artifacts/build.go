@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 
 	"golang.org/x/crypto/ssh"
 
@@ -135,12 +134,16 @@ func (pb *DirProductBundle) RepositoryInfo() (string, *int, error) {
 func (pb *DirProductBundle) GetPackageRepository(
 	ctx context.Context,
 	ffxTool *ffx.FFXTool,
+	blobFfx *ffx.FFXTool,
 ) (*packages.Repository, error) {
 	blobsDir, blobType, err := pb.RepositoryInfo()
 	if err != nil {
 		return nil, err
 	}
-	blobFS := packages.NewDirBlobStore(blobsDir)
+	if blobFfx == nil {
+		blobFfx = ffxTool
+	}
+	blobFS := packages.NewDirBlobStoreWithFfx(blobsDir, blobType, blobFfx)
 	return packages.NewRepository(ctx, pb.dir, blobFS, ffxTool, blobType)
 }
 
@@ -493,15 +496,20 @@ func (pb *ArtifactsProductBundle) GetPackageRepository(
 		}
 	}
 
+	blobFfx := hostFfx
+	if blobFfx == nil {
+		blobFfx = ffxTool
+	}
+
 	p, err := packages.NewRepository(
 		ctx,
 		repoDir,
-		&proxyBlobStore{
-			b:        pb.build,
-			ffx:      ffxTool,
-			blobsDir: pb.build.blobsDir,
-			blobType: blobType,
-		},
+		packages.NewDirBlobStoreWithPrefetch(
+			pb.build.blobsDir,
+			blobType,
+			blobFfx,
+			pb.build.prefetchBlobs,
+		),
 		ffxTool,
 		blobType,
 	)
@@ -668,161 +676,32 @@ func (b *ArtifactsBuild) downloadPackageRepository(
 	return packagesDir, blobType, nil
 }
 
-type blobLock struct {
-	mu   sync.Mutex
-	refs int
-}
-
-type proxyBlobStore struct {
-	b        *ArtifactsBuild
-	ffx      *ffx.FFXTool
-	blobsDir string
-	blobType *int
-	// mu protects locks so on-demand blob fetching and decompression in
-	// BlobPath are synchronized per merkle root.
-	mu    sync.Mutex
-	locks map[pmBuild.MerkleRoot]*blobLock
-}
-
-// lockBlob grabs the blob lock, and returns a function that unlocks the blob.
-func (fs *proxyBlobStore) lockBlob(merkle pmBuild.MerkleRoot) func() {
-	fs.mu.Lock()
-	if fs.locks == nil {
-		fs.locks = make(map[pmBuild.MerkleRoot]*blobLock)
-	}
-	l, ok := fs.locks[merkle]
-	if !ok {
-		l = &blobLock{}
-		fs.locks[merkle] = l
-	}
-	l.refs++
-	fs.mu.Unlock()
-
-	l.mu.Lock()
-	return func() {
-		l.mu.Unlock()
-		fs.mu.Lock()
-		l.refs--
-		if l.refs == 0 {
-			delete(fs.locks, merkle)
-		}
-		fs.mu.Unlock()
-	}
-}
-
-func (fs *proxyBlobStore) PrefetchBlobs(
+func (b *ArtifactsBuild) prefetchBlobs(
 	ctx context.Context,
 	deliveryBlobType *int,
 	merkles []pmBuild.MerkleRoot,
 ) error {
-	if len(merkles) == 0 {
-		return nil
-	}
-
 	var relativeBlobsDir string
-
 	if deliveryBlobType == nil {
 		relativeBlobsDir = "blobs"
 	} else {
-		deliveryBlobType := strconv.Itoa(*deliveryBlobType)
-		relativeBlobsDir = filepath.Join("blobs", deliveryBlobType)
+		relativeBlobsDir = filepath.Join("blobs", strconv.Itoa(*deliveryBlobType))
 	}
 
-	srcs := []string{}
+	srcs := make([]string, 0, len(merkles))
 	for _, merkle := range merkles {
-		src := filepath.Join(relativeBlobsDir, merkle.String())
-		srcs = append(srcs, src)
+		srcs = append(srcs, filepath.Join(relativeBlobsDir, merkle.String()))
 	}
 
 	// Start downloading the blobs. The package resolver will only fetch a blob
 	// once, so we don't need to deduplicate requests on our side.
-
-	return fs.b.archive.download(
+	return b.archive.download(
 		ctx,
-		fs.b.id,
+		b.id,
 		true,
-		filepath.Dir(fs.blobsDir),
+		filepath.Dir(b.blobsDir),
 		srcs,
 	)
-}
-
-func (fs *proxyBlobStore) BlobPath(ctx context.Context, deliveryBlobType *int, merkle pmBuild.MerkleRoot) (string, error) {
-	var path string
-	if deliveryBlobType == nil {
-		path = filepath.Join(fs.blobsDir, merkle.String())
-	} else {
-		path = filepath.Join(fs.blobsDir, strconv.Itoa(*deliveryBlobType), merkle.String())
-	}
-
-	// First, try to read the blob from the directory
-	if _, err := os.Stat(path); err == nil {
-		return path, nil
-	}
-
-	// The file didn't exist when we checked, so grab the per-blob lock.
-	unlock := fs.lockBlob(merkle)
-	defer unlock()
-
-	// We could have raced with another thread that fetched or decompressed the blob, so see if it
-	// exists now.
-	if _, err := os.Stat(path); err == nil {
-		return path, nil
-	}
-
-	// Decompress delivery blob if possible.
-	if deliveryBlobType == nil && fs.blobType != nil && fs.ffx.SupportsPackageBlob(ctx) {
-		deliveryBlobPath := filepath.Join(fs.blobsDir, strconv.Itoa(*fs.blobType), merkle.String())
-		_, err := os.Stat(deliveryBlobPath)
-		if err != nil {
-			err = fs.PrefetchBlobs(ctx, fs.blobType, []pmBuild.MerkleRoot{merkle})
-			if err != nil {
-				logger.Errorf(ctx, "failed to prefetch type %d blob %s: %v", *fs.blobType, merkle, err)
-			}
-		}
-		if err == nil {
-			err = fs.ffx.DecompressBlobs(ctx, []string{deliveryBlobPath}, fs.blobsDir)
-			if err == nil {
-				return path, nil
-			}
-			logger.Errorf(ctx, "failed to decompress blob %s: %v", deliveryBlobPath, err)
-		}
-	}
-
-	if err := fs.PrefetchBlobs(ctx, deliveryBlobType, []pmBuild.MerkleRoot{merkle}); err != nil {
-		return "", err
-	}
-
-	return path, nil
-}
-
-func (fs *proxyBlobStore) OpenBlob(ctx context.Context, deliveryBlobType *int, merkle pmBuild.MerkleRoot) (*os.File, error) {
-	path, err := fs.BlobPath(ctx, deliveryBlobType, merkle)
-	if err != nil {
-		return nil, err
-	}
-
-	return os.Open(path)
-}
-
-func (fs *proxyBlobStore) BlobSize(ctx context.Context, deliveryBlobType *int, merkle pmBuild.MerkleRoot) (uint64, error) {
-	f, err := fs.OpenBlob(ctx, deliveryBlobType, merkle)
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
-
-	if s, err := f.Stat(); err == nil {
-		if s.Size() < 0 {
-			return 0, fmt.Errorf("merkle %s has size less than zero: %d", merkle, s.Size())
-		}
-		return uint64(s.Size()), nil
-	} else {
-		return 0, err
-	}
-}
-
-func (fs *proxyBlobStore) Dir() string {
-	return fs.blobsDir
 }
 
 // GetBuildImages downloads the build images for a specific build id.
@@ -1060,24 +939,29 @@ func (pb *FuchsiaDirProductBundle) GetPackageRepository(
 	version ffx.FfxVersionPolicy,
 	hostFfx *ffx.FFXTool,
 ) (*packages.Repository, error) {
-	// hostFfx is ignored because FuchsiaDirBuild uses the ffx binary from
-	// its own local build directory. Unlike ArtifactsBuild, it does not
-	// download ffx and does not benefit from the host tool optimization.
+	// FuchsiaDirBuild uses the ffx binary from its own local build directory
+	// for repository operations, but prefers hostFfx for on-demand delivery
+	// blob conversion so older builds can still convert newer blob types.
 	ffxTool, err := pb.build.GetFfx(ctx, ffxRunDir, version)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get ffx: %w", err)
 	}
 
+	blobFfx := hostFfx
+	if blobFfx == nil {
+		blobFfx = ffxTool
+	}
+
 	if pb.productBundle != nil {
-		return pb.productBundle.GetPackageRepository(ctx, ffxTool)
+		return pb.productBundle.GetPackageRepository(ctx, ffxTool, blobFfx)
 	}
 	logger.Warningf(ctx, "no product bundle configured, falling back to amber-files")
 
-	blobFS := packages.NewDirBlobStore(filepath.Join(pb.build.dir, "amber-files", "repository", "blobs"))
 	blobType, err := build.GetDeliveryBlobType(filepath.Join(pb.build.dir, "delivery_blob_config.json"))
 	if err != nil {
 		return nil, fmt.Errorf("failed to get delivery blob type: %w", err)
 	}
+	blobFS := packages.NewDirBlobStoreWithFfx(filepath.Join(pb.build.dir, "amber-files", "repository", "blobs"), blobType, blobFfx)
 	return packages.NewRepository(ctx, filepath.Join(pb.build.dir, "amber-files"), blobFS, ffxTool, blobType)
 }
 
@@ -1198,15 +1082,20 @@ func (b *ProductBundleDirBuild) GetPackageRepository(
 	version ffx.FfxVersionPolicy,
 	hostFfx *ffx.FFXTool,
 ) (*packages.Repository, error) {
-	// hostFfx is ignored because ProductBundleDirBuild uses the ffx binary
-	// from the local product bundle directory. It does not download ffx
-	// and does not benefit from the host tool optimization.
+	// ProductBundleDirBuild uses the ffx binary from its local product bundle
+	// directory for repository operations, but prefers hostFfx for on-demand
+	// delivery blob conversion so older builds can still convert newer blob types.
 	ffxTool, err := b.GetFfx(ctx, ffxRunDir, version)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get ffx: %w", err)
 	}
 
-	return b.productBundle.GetPackageRepository(ctx, ffxTool)
+	blobFfx := hostFfx
+	if blobFfx == nil {
+		blobFfx = ffxTool
+	}
+
+	return b.productBundle.GetPackageRepository(ctx, ffxTool, blobFfx)
 }
 
 func (b *ProductBundleDirBuild) GetPaverDir(ctx context.Context) (string, error) {

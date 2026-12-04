@@ -417,7 +417,7 @@ func isTargetAgnostic(args []string) bool {
 	if containsSequence(args, []string{"config"}) {
 		return true
 	}
-	if containsSequence(args, []string{"package", "blob", "decompress"}) {
+	if containsSequence(args, []string{"package", "blob"}) {
 		return true
 	}
 	if containsSequence(args, []string{"repository", "create"}) {
@@ -532,8 +532,25 @@ func (f *ffxStrict) SupportsPackageBlob(ctx context.Context) bool {
 	return *f.supportsPackageBlob
 }
 
+func (f *ffxStrict) CompressBlobs(ctx context.Context, deliveryBlobType int, blobs []string, outDir string) error {
+	args := []string{
+		"--machine", "json",
+		"package",
+		"blob",
+		"compress",
+		"--type", strconv.Itoa(deliveryBlobType),
+		"--output", outDir,
+	}
+
+	args = append(args, blobs...)
+
+	_, err := f.runFFXCmd(ctx, args...)
+	return err
+}
+
 func (f *ffxStrict) DecompressBlobs(ctx context.Context, delivery_blobs []string, out_dir string) error {
 	args := []string{
+		"--machine", "json",
 		"package",
 		"blob",
 		"decompress",
