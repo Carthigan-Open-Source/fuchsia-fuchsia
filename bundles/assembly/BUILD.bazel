@@ -541,7 +541,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/media/audio/drivers/usb-audio:package",
+            "package_target": "//src/media/audio/drivers/usb-audio:package",
             "driver_components": ["meta/usb-audio.cm"],
         },
         {

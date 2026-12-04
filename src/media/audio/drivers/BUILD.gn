@@ -20,7 +20,6 @@ group("drivers") {
     "intel-hda/codecs/realtek:realtek-audio-codec",
     "intel-hda/controller:intel-hda",
     "testing:drivers",
-    "usb-audio",
     "virtual-audio",
     "virtual-audio-legacy",
   ]
@@ -42,7 +41,6 @@ group("tests") {
     "intel-hda:tests",
     "lib:tests",
     "tests",
-    "usb-audio:tests",
     "virtual-audio:tests",
     "virtual-audio-legacy:tests",
   ]
