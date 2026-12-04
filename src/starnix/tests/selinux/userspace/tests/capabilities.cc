@@ -329,6 +329,62 @@ TEST(CapabilitiesTest, CreateFileInSgidDirRequiresFsetid) {
                /* expect_sgid = */ true);
 }
 
+/// Modifying a file with `S_ISUID` or `S_ISGID` (with `S_IXGRP`) checks and audits `CAP_FSETID`
+/// before clearing the bits; modifying a file without them (including `S_ISGID` without `S_IXGRP`)
+/// does not check `CAP_FSETID`.
+TEST(CapabilitiesTest, ModifySuidFileAuditsFsetid) {
+  auto test_file = ScopedTempFDWithLabel(kFsetidFileLabel);
+  constexpr mode_t kSuidMode = S_ISUID | S_IRWXU;
+  constexpr mode_t kSgidMode = S_ISGID | S_IRWXU | S_IXGRP;
+  constexpr mode_t kNonExecSgidMode = S_ISGID | 0644;
+
+  // Toggle `S_ISUID` on and off to clear any eager `HAS_NO_PRIVILEGES` fast-path flag so the
+  // non-SUID/SGID modification below reaches the `has_suid_or_sgid_bits()` guard directly.
+  ASSERT_THAT(fchmod(test_file.fd(), kSuidMode), SyscallSucceeds());
+  ASSERT_THAT(fchmod(test_file.fd(), kNonExecSgidMode), SyscallSucceeds());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  // Modifying a file with `S_ISGID` without `S_IXGRP` must not check `CAP_FSETID` or clear
+  // `S_ISGID`.
+  ASSERT_TRUE(RunSubprocessAs(kFownerWithoutFsetidContext, [&] {
+    EXPECT_THAT(write(test_file.fd(), "a", 1), SyscallSucceedsWithValue(1));
+    EXPECT_THAT(ftruncate(test_file.fd(), 0), SyscallSucceeds());
+  }));
+  struct stat st{};
+  ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID), static_cast<mode_t>(S_ISGID));
+
+  // `write()` retains `S_ISUID` with `CAP_FSETID` and clears it (auditing `fsetid`) without it.
+  ASSERT_THAT(fchmod(test_file.fd(), kSuidMode), SyscallSucceeds());
+  ASSERT_TRUE(RunSubprocessAs(kFownerWithFsetidContext, [&] {
+    EXPECT_THAT(write(test_file.fd(), "b", 1), SyscallSucceedsWithValue(1));
+  }));
+  ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID), static_cast<mode_t>(S_ISUID));
+
+  ASSERT_TRUE(RunSubprocessAs(kFownerWithoutFsetidContext, [&] {
+    EXPECT_THAT(write(test_file.fd(), "c", 1), SyscallSucceedsWithValue(1));
+  }));
+  ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID), 0u);
+
+  // `ftruncate()` retains `S_ISGID` (with `S_IXGRP`) with `CAP_FSETID` and clears it (auditing
+  // `fsetid`) without it.
+  ASSERT_THAT(fchmod(test_file.fd(), kSgidMode), SyscallSucceeds());
+  ASSERT_TRUE(RunSubprocessAs(kFownerWithFsetidContext, [&] {
+    EXPECT_THAT(ftruncate(test_file.fd(), 1), SyscallSucceeds());
+  }));
+  ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISGID), static_cast<mode_t>(S_ISGID));
+
+  ASSERT_TRUE(RunSubprocessAs(kFownerWithoutFsetidContext, [&] {
+    EXPECT_THAT(ftruncate(test_file.fd(), 0), SyscallSucceeds());
+  }));
+  ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISGID), 0u);
+}
+
 /// `PR_SET_SECUREBITS` checks `CAP_SETPCAP` directly without invoking SELinux `capability { setpcap
 /// }`.
 TEST(CapabilitiesTest, PrctlSetSecurebitsDoesNotCheckSetpcap) {

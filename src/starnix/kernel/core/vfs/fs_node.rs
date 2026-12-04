@@ -2881,8 +2881,9 @@ impl FsNode {
         //   CAP_FSETID
         //          •  Don't clear set-user-ID and set-group-ID mode bits when a
         //             file is modified;
-        let clear_suid_and_sgid = self.info().has_suid_or_sgid_bits()
-            && !security::is_task_capable_noaudit(current_task, CAP_FSETID);
+        let has_suid_or_sgid = self.info().has_suid_or_sgid_bits();
+        let clear_suid_and_sgid =
+            has_suid_or_sgid && security::check_task_capable(current_task, CAP_FSETID).is_err();
 
         // Always clear `security.capability` when file contents or ownership are modified,
         // regardless of `CAP_FSETID`.
