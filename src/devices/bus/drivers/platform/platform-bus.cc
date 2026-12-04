@@ -22,8 +22,8 @@
 #include <zircon/errors.h>
 #include <zircon/process.h>
 #include <zircon/status.h>
-#include <zircon/syscalls/iommu.h>
 #include <zircon/syscalls-next.h>
+#include <zircon/syscalls/iommu.h>
 
 #include <optional>
 #include <string>
@@ -136,6 +136,14 @@ zx::result<> ValidateResources(fhpb::Node& node) {
       }
     }
   }
+  if (node.iommu() != std::nullopt) {
+    for (size_t i = 0; i < node.iommu()->size(); i++) {
+      if (!IsValid(node.iommu().value()[i])) {
+        fdf::error("node '{}' has invalid iommu {}", node.name().value(), i);
+        return zx::error(ZX_ERR_INVALID_ARGS);
+      }
+    }
+  }
   if (node.metadata() != std::nullopt) {
     for (size_t i = 0; i < node.metadata()->size(); i++) {
       if (!IsValid(node.metadata().value()[i])) {
@@ -244,6 +252,24 @@ zx::result<zx::bti> PlatformBus::GetBti(uint32_t iommu_id, uint64_t bti_id,
     return zx::error(status);
   }
   return zx::ok(std::move(out_bti));
+}
+
+zx::result<zx::iommu> PlatformBus::GetIommu(uint32_t iommu_id) {
+  auto iter = iommu_handles_.find(iommu_id);
+  if (iter == iommu_handles_.end()) {
+    return zx::error(ZX_ERR_NOT_FOUND);
+  }
+
+  // Duplicate with power-only rights (stripping ZX_RIGHT_OP_CHILDREN and ZX_RIGHT_DUPLICATE)
+  // so the recipient driver can suspend/resume this IOMMU without minting BTIs.
+  constexpr zx_rights_t kPowerOnlyIommuRights =
+      ZX_RIGHT_TRANSFER | ZX_RIGHT_INSPECT | ZX_RIGHT_WRITE;
+  zx::iommu out_iommu;
+  zx_status_t status = iter->second.duplicate(kPowerOnlyIommuRights, &out_iommu);
+  if (status != ZX_OK) {
+    return zx::error(status);
+  }
+  return zx::ok(std::move(out_iommu));
 }
 
 zx::unowned_resource PlatformBus::GetIrqResource() const {

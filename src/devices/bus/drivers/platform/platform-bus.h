@@ -89,6 +89,20 @@ class PlatformBus : public fdf::DriverBase2,
   void GetSerialNumber(GetSerialNumberCompleter::Sync& completer) override;
 
   zx::result<zx::bti> GetBti(uint32_t iommu_id, uint64_t bti_id, std::string_view name);
+  zx::result<zx::iommu> GetIommu(uint32_t iommu_id);
+
+  // Test-only hooks for injecting an IOMMU handle and inspecting devices in unit tests.
+  void SetIommuForTesting(uint32_t iommu_id, zx::iommu iommu) {
+    iommu_handles_[iommu_id] = std::move(iommu);
+  }
+  const PlatformDevice* GetDeviceForTesting(std::string_view name) const {
+    for (const auto& dev : devices_) {
+      if (dev->name() == name) {
+        return dev.get();
+      }
+    }
+    return nullptr;
+  }
 
   zx::result<> RegisterInterruptController(
       uint32_t id, fidl::ClientEnd<fuchsia_hardware_interrupt::Controller> controller);

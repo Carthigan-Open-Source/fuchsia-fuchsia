@@ -76,6 +76,12 @@ class FakePDev final : public fidl::WireServer<fuchsia_hardware_platform_device:
 
     std::map<uint32_t, zx::resource> smcs;
 
+    std::map<uint32_t, zx::iommu> iommus;
+
+    // Maps the name of an iommu to the index of the iommu. The key is the name of the
+    // iommu and the value is the index of the iommu.
+    ResourceNamesMap iommu_names;
+
     std::optional<fdf::PDev::DeviceInfo> device_info;
     std::optional<fdf::PDev::BoardInfo> board_info;
 #if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
@@ -139,6 +145,10 @@ class FakePDev final : public fidl::WireServer<fuchsia_hardware_platform_device:
   void GetSmcById(GetSmcByIdRequestView request, GetSmcByIdCompleter::Sync& completer) override;
   void GetSmcByName(GetSmcByNameRequestView request,
                     GetSmcByNameCompleter::Sync& completer) override;
+  void GetIommuById(GetIommuByIdRequestView request,
+                    GetIommuByIdCompleter::Sync& completer) override;
+  void GetIommuByName(GetIommuByNameRequestView request,
+                      GetIommuByNameCompleter::Sync& completer) override;
   void GetNodeDeviceInfo(GetNodeDeviceInfoCompleter::Sync& completer) override;
   void GetBoardInfo(GetBoardInfoCompleter::Sync& completer) override;
   void GetPowerConfiguration(GetPowerConfigurationCompleter::Sync& completer) override;
@@ -149,6 +159,7 @@ class FakePDev final : public fidl::WireServer<fuchsia_hardware_platform_device:
 
   zx::result<zx::interrupt> GetInterruptById(uint32_t index);
   zx::result<zx::bti> GetBtiById(uint32_t index);
+  zx::result<zx::iommu> GetIommuById(uint32_t index);
   zx::result<fuchsia_hardware_platform_device::wire::Mmio> GetMmioById(uint32_t index,
                                                                        fidl::AnyArena& arena);
 

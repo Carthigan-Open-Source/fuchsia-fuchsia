@@ -158,6 +158,42 @@ void FakePDev::GetSmcByName(GetSmcByNameRequestView request,
   completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
 }
 
+zx::result<zx::iommu> FakePDev::GetIommuById(uint32_t index) {
+  auto itr = config_.iommus.find(index);
+  if (itr == config_.iommus.end()) {
+    return zx::error(ZX_ERR_NOT_FOUND);
+  }
+  zx::iommu iommu;
+  zx_status_t status = itr->second.duplicate(ZX_RIGHT_SAME_RIGHTS, &iommu);
+  if (status != ZX_OK) {
+    return zx::error(status);
+  }
+  return zx::ok(std::move(iommu));
+}
+
+void FakePDev::GetIommuById(GetIommuByIdRequestView request,
+                            GetIommuByIdCompleter::Sync& completer) {
+  if (zx::result iommu = GetIommuById(request->index); iommu.is_ok()) {
+    completer.ReplySuccess(std::move(iommu.value()));
+  } else {
+    completer.ReplyError(iommu.status_value());
+  }
+}
+
+void FakePDev::GetIommuByName(GetIommuByNameRequestView request,
+                              GetIommuByNameCompleter::Sync& completer) {
+  auto index = config_.iommu_names.find(request->name.get());
+  if (index == config_.iommu_names.end()) {
+    completer.ReplyError(ZX_ERR_NOT_FOUND);
+    return;
+  }
+  if (zx::result iommu = GetIommuById(index->second); iommu.is_ok()) {
+    completer.ReplySuccess(std::move(iommu.value()));
+  } else {
+    completer.ReplyError(iommu.status_value());
+  }
+}
+
 void FakePDev::GetNodeDeviceInfo(GetNodeDeviceInfoCompleter::Sync& completer) {
   if (!config_.device_info.has_value()) {
     completer.ReplyError(ZX_ERR_NOT_SUPPORTED);

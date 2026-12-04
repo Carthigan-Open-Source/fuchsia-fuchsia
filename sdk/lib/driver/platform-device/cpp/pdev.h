@@ -13,6 +13,7 @@
 #include <lib/fidl/cpp/natural_types.h>
 #include <lib/zx/bti.h>
 #include <lib/zx/interrupt.h>
+#include <lib/zx/iommu.h>
 #include <lib/zx/result.h>
 #include <zircon/types.h>
 
@@ -81,6 +82,8 @@ class PDev {
   zx::result<zx::interrupt> GetInterrupt(std::string_view name, uint32_t flags = 0) const;
   zx::result<zx::bti> GetBti(uint32_t index) const;
   zx::result<zx::resource> GetSmc(uint32_t index) const;
+  zx::result<zx::iommu> GetIommu(uint32_t index) const;
+  zx::result<zx::iommu> GetIommu(std::string_view name) const;
 
   struct DeviceInfo {
     uint32_t mmio_count;

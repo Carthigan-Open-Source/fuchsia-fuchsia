@@ -292,6 +292,19 @@ zx::result<zx::resource> PlatformDevice::GetSmc(uint32_t index) const {
   return zx::ok(std::move(out_resource));
 }
 
+zx::result<zx::iommu> PlatformDevice::GetIommu(uint32_t index) const {
+  if (node_.iommu() == std::nullopt || index >= node_.iommu()->size()) {
+    return zx::error(ZX_ERR_OUT_OF_RANGE);
+  }
+
+  const auto& iommu = node_.iommu().value()[index];
+  if (!IsValid(iommu)) [[unlikely]] {
+    return zx::error(ZX_ERR_INTERNAL);
+  }
+
+  return bus_->GetIommu(iommu.iommu_id().value());
+}
+
 PlatformDevice::DeviceInfo PlatformDevice::GetDeviceInfo() const {
   return DeviceInfo{
       .mmio_count = static_cast<uint32_t>(node_.mmio().has_value() ? node_.mmio()->size() : 0),
@@ -690,6 +703,31 @@ void PlatformDevice::GetSmcByName(GetSmcByNameRequestView request,
     completer.ReplySuccess(std::move(smc.value()));
   } else {
     completer.ReplyError(smc.status_value());
+  }
+}
+
+void PlatformDevice::GetIommuById(GetIommuByIdRequestView request,
+                                  GetIommuByIdCompleter::Sync& completer) {
+  if (zx::result iommu = GetIommu(request->index); iommu.is_ok()) {
+    completer.ReplySuccess(std::move(iommu.value()));
+  } else {
+    completer.ReplyError(iommu.status_value());
+  }
+}
+
+void PlatformDevice::GetIommuByName(GetIommuByNameRequestView request,
+                                    GetIommuByNameCompleter::Sync& completer) {
+  if (request->name.empty()) {
+    return completer.ReplyError(ZX_ERR_INVALID_ARGS);
+  }
+  std::optional<uint32_t> index = GetIommuIndex(node_, request->name.get());
+  if (!index.has_value()) {
+    return completer.ReplyError(ZX_ERR_NOT_FOUND);
+  }
+  if (zx::result iommu = GetIommu(index.value()); iommu.is_ok()) {
+    completer.ReplySuccess(std::move(iommu.value()));
+  } else {
+    completer.ReplyError(iommu.status_value());
   }
 }
 

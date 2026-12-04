@@ -1551,6 +1551,158 @@ TEST(PlatformBusBoardNodeTest, EmptyBoardNameEmitsX64Compatible) {
 }
 #endif
 
+TEST(PlatformBusTest2, GetIommuIndex) {
+  const std::vector<fuchsia_hardware_platform_bus::NodeIommu> iommus{
+      {{
+          .iommu_id = 1,
+          .name = "dpu-smmu",
+      }},
+      {{
+          .iommu_id = 2,
+      }},
+      {{
+          .iommu_id = 3,
+          .name = "gpu-smmu",
+      }},
+  };
+
+  fuchsia_hardware_platform_bus::Node node = {};
+  node.iommu() = iommus;
+
+  {
+    auto result = platform_bus::GetIommuIndex(node, "dpu-smmu");
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result.value(), 0u);
+  }
+  {
+    auto result = platform_bus::GetIommuIndex(node, "gpu-smmu");
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result.value(), 2u);
+  }
+  {
+    auto result = platform_bus::GetIommuIndex(node, "missing");
+    EXPECT_FALSE(result.has_value());
+  }
+}
+
+TEST(PlatformBusTest2, GetIommuIndexNoIommus) {
+  fuchsia_hardware_platform_bus::Node node = {};
+  EXPECT_FALSE(platform_bus::GetIommuIndex(node, "none").has_value());
+}
+
+TEST_F(PlatformBusTest, NodeAddInvalidIommuRejected) {
+  const fuchsia_hardware_platform_bus::Node kNode{{
+      .name = "invalid-iommu-device",
+      .iommu = std::vector<fuchsia_hardware_platform_bus::NodeIommu>{
+          {{.name = "missing-id"}},
+      },
+  }};
+
+  fdf::Arena arena{'PBUS'};
+  fdf::WireUnownedResult result = pbus().buffer(arena)->NodeAdd(fidl::ToWire(arena, kNode));
+  ASSERT_TRUE(result.ok());
+  ASSERT_TRUE(result->is_error());
+  EXPECT_EQ(result->error_value(), ZX_ERR_INVALID_ARGS);
+}
+
+TEST_F(PlatformBusTest, GetIommuByIdAndNameErrors) {
+  constexpr std::string_view kDeviceName = "iommu-error-test-device";
+  const fuchsia_hardware_platform_bus::Node kNode{{
+      .name{kDeviceName},
+      .iommu = std::vector<fuchsia_hardware_platform_bus::NodeIommu>{
+          {{.iommu_id = 7, .name = "dpu-smmu"}},
+          {{.iommu_id = 8}},
+      },
+  }};
+
+  fdf::Arena arena{'PBUS'};
+  fdf::WireUnownedResult add_result = pbus().buffer(arena)->NodeAdd(fidl::ToWire(arena, kNode));
+  ASSERT_TRUE(add_result.ok());
+  ASSERT_TRUE(add_result->is_ok());
+
+  zx::result device_client_end =
+      driver_test().Connect<fuchsia_hardware_platform_device::Service::Device>(kDeviceName);
+  ASSERT_OK(device_client_end);
+  fidl::WireSyncClient<fuchsia_hardware_platform_device::Device> device(
+      std::move(device_client_end.value()));
+
+  {
+    auto result = device->GetIommuById(2);
+    ASSERT_TRUE(result.ok());
+    ASSERT_TRUE(result->is_error());
+    EXPECT_EQ(result->error_value(), ZX_ERR_OUT_OF_RANGE);
+  }
+  {
+    auto result = device->GetIommuByName("");
+    ASSERT_TRUE(result.ok());
+    ASSERT_TRUE(result->is_error());
+    EXPECT_EQ(result->error_value(), ZX_ERR_INVALID_ARGS);
+  }
+  {
+    auto result = device->GetIommuByName("nonexistent");
+    ASSERT_TRUE(result.ok());
+    ASSERT_TRUE(result->is_error());
+    EXPECT_EQ(result->error_value(), ZX_ERR_NOT_FOUND);
+  }
+  {
+    // Valid node index / name, but IOMMU ID 7 is not registered in PlatformBus.
+    auto result = device->GetIommuById(0);
+    ASSERT_TRUE(result.ok());
+    ASSERT_TRUE(result->is_error());
+    EXPECT_EQ(result->error_value(), ZX_ERR_NOT_FOUND);
+  }
+  {
+    auto result = device->GetIommuByName("dpu-smmu");
+    ASSERT_TRUE(result.ok());
+    ASSERT_TRUE(result->is_error());
+    EXPECT_EQ(result->error_value(), ZX_ERR_NOT_FOUND);
+  }
+}
+
+TEST_F(PlatformBusTest, GetIommuPowerOnlyRights) {
+  constexpr std::string_view kDeviceName = "iommu-rights-test-device";
+  const fuchsia_hardware_platform_bus::Node kNode{{
+      .name{kDeviceName},
+      .iommu = std::vector<fuchsia_hardware_platform_bus::NodeIommu>{
+          {{.iommu_id = 42, .name = "dpu-smmu"}},
+      },
+  }};
+
+  fdf::Arena arena{'PBUS'};
+  fdf::WireUnownedResult add_result = pbus().buffer(arena)->NodeAdd(fidl::ToWire(arena, kNode));
+  ASSERT_TRUE(add_result.ok());
+  ASSERT_TRUE(add_result->is_ok());
+
+  // Unit tests run without fuchsia.kernel.IommuResource; inject a kernel handle that has
+  // ZX_RIGHT_DUPLICATE | ZX_RIGHT_TRANSFER | ZX_RIGHT_INSPECT | ZX_RIGHT_WRITE (plus extra
+  // rights) so we can verify PlatformBus::GetIommu strips all rights except the power-only set.
+  zx::vmo backing_handle;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &backing_handle));
+  zx::iommu injected_handle(backing_handle.release());
+
+  driver_test().RunInDriverContext([&](platform_bus::PlatformBus& driver) {
+    driver.SetIommuForTesting(42, std::move(injected_handle));
+
+    const platform_bus::PlatformDevice* dev = driver.GetDeviceForTesting(kDeviceName);
+    ASSERT_NE(dev, nullptr);
+
+    zx::result<zx::iommu> iommu = dev->GetIommu(0);
+    ASSERT_OK(iommu);
+    ASSERT_TRUE(iommu->is_valid());
+
+    zx_info_handle_basic_t info{};
+    ASSERT_OK(iommu->get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr));
+    constexpr zx_rights_t kExpectedRights = ZX_RIGHT_TRANSFER | ZX_RIGHT_INSPECT | ZX_RIGHT_WRITE;
+    EXPECT_EQ(info.rights, kExpectedRights);
+    EXPECT_NE(info.rights & ZX_RIGHT_WRITE, 0u);
+    EXPECT_EQ(info.rights & ZX_RIGHT_OP_CHILDREN, 0u);
+    EXPECT_EQ(info.rights & ZX_RIGHT_DUPLICATE, 0u);
+
+    EXPECT_EQ(dev->GetIommu(1).status_value(), ZX_ERR_OUT_OF_RANGE);
+    EXPECT_EQ(driver.GetIommu(99).status_value(), ZX_ERR_NOT_FOUND);
+  });
+}
+
 }  // namespace
 
 __EXPORT

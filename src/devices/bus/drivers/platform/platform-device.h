@@ -16,6 +16,7 @@
 #include <lib/fpromise/promise.h>
 #include <lib/inspect/component/cpp/component.h>
 #include <lib/zx/bti.h>
+#include <lib/zx/iommu.h>
 
 namespace platform_bus {
 
@@ -72,6 +73,7 @@ class PlatformDevice : public fidl::WireServer<fuchsia_hardware_platform_device:
   void GetInterrupt(uint32_t index, uint32_t flags, GetInterruptCallback callback);
   zx::result<zx::bti> GetBti(uint32_t index) const;
   zx::result<zx::resource> GetSmc(uint32_t index) const;
+  zx::result<zx::iommu> GetIommu(uint32_t index) const;
   DeviceInfo GetDeviceInfo() const;
   BoardInfo GetBoardInfo() const;
 
@@ -89,6 +91,10 @@ class PlatformDevice : public fidl::WireServer<fuchsia_hardware_platform_device:
   void GetSmcById(GetSmcByIdRequestView request, GetSmcByIdCompleter::Sync& completer) override;
   void GetSmcByName(GetSmcByNameRequestView request,
                     GetSmcByNameCompleter::Sync& completer) override;
+  void GetIommuById(GetIommuByIdRequestView request,
+                    GetIommuByIdCompleter::Sync& completer) override;
+  void GetIommuByName(GetIommuByNameRequestView request,
+                      GetIommuByNameCompleter::Sync& completer) override;
   void GetPowerConfiguration(GetPowerConfigurationCompleter::Sync& completer) override;
   void GetNodeDeviceInfo(GetNodeDeviceInfoCompleter::Sync& completer) override;
   void GetBoardInfo(GetBoardInfoCompleter::Sync& completer) override;

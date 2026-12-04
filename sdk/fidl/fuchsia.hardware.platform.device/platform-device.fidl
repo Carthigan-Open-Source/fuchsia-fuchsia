@@ -123,6 +123,36 @@ open protocol Device {
         smc zx.Handle:RESOURCE;
     }) error zx.Status;
 
+    /// Returns a power-only IOMMU handle for the given |index|.
+    /// The returned handle has rights `ZX_RIGHT_TRANSFER | ZX_RIGHT_INSPECT | ZX_RIGHT_WRITE`
+    /// (stripping `ZX_RIGHT_OP_CHILDREN` and `ZX_RIGHT_DUPLICATE`), allowing the recipient to
+    /// suspend and resume the IOMMU without creating BTIs.
+    /// * error `ZX_ERR_OUT_OF_RANGE` if |index| is equal or greater than the number of
+    /// iommus.
+    /// * error `ZX_ERR_NOT_FOUND` if the referenced IOMMU has not been registered.
+    /// * error `ZX_ERR_INTERNAL` if the retrieved iommu entry is not valid.
+    @available(added=HEAD)
+    flexible GetIommuById(struct {
+        index uint32;
+    }) -> (resource struct {
+        iommu zx.Handle:IOMMU;
+    }) error zx.Status;
+
+    /// Returns a power-only IOMMU handle for the given |name|.
+    /// The returned handle has rights `ZX_RIGHT_TRANSFER | ZX_RIGHT_INSPECT | ZX_RIGHT_WRITE`
+    /// (stripping `ZX_RIGHT_OP_CHILDREN` and `ZX_RIGHT_DUPLICATE`), allowing the recipient to
+    /// suspend and resume the IOMMU without creating BTIs.
+    /// * error `ZX_ERR_INVALID_ARGS` if |name| is an empty string.
+    /// * error `ZX_ERR_NOT_FOUND` if |name| is not found or the referenced IOMMU has not been
+    /// registered.
+    /// * error `ZX_ERR_INTERNAL` if the retrieved iommu entry is not valid.
+    @available(added=HEAD)
+    flexible GetIommuByName(struct {
+        name string:fuchsia.driver.framework.MAX_RESOURCE_NAME_LENGTH;
+    }) -> (resource struct {
+        iommu zx.Handle:IOMMU;
+    }) error zx.Status;
+
     /// Returns power configuration for the device the driver has bound to.
     @available(added=HEAD)
     flexible GetPowerConfiguration() -> (struct {

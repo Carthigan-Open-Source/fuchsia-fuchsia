@@ -133,6 +133,30 @@ zx::result<zx::resource> PDev::GetSmc(uint32_t index) const {
   return zx::ok(std::move(result->value()->smc));
 }
 
+zx::result<zx::iommu> PDev::GetIommu(uint32_t index) const {
+  fidl::WireResult<fuchsia_hardware_platform_device::Device::GetIommuById> result =
+      pdev_->GetIommuById(index);
+  if (result.status() != ZX_OK) {
+    return zx::error(result.status());
+  }
+  if (!result->is_ok()) {
+    return zx::error(result->error_value());
+  }
+  return zx::ok(std::move(result->value()->iommu));
+}
+
+zx::result<zx::iommu> PDev::GetIommu(std::string_view name) const {
+  fidl::WireResult<fuchsia_hardware_platform_device::Device::GetIommuByName> result =
+      pdev_->GetIommuByName(fidl::StringView::FromExternal(name));
+  if (result.status() != ZX_OK) {
+    return zx::error(result.status());
+  }
+  if (!result->is_ok()) {
+    return zx::error(result->error_value());
+  }
+  return zx::ok(std::move(result->value()->iommu));
+}
+
 zx::result<PDev::DeviceInfo> PDev::GetDeviceInfo() const {
   fidl::WireResult<fuchsia_hardware_platform_device::Device::GetNodeDeviceInfo> result =
       pdev_->GetNodeDeviceInfo();

@@ -29,6 +29,10 @@ constexpr bool IsValid(const fuchsia_hardware_platform_bus::Smc& smc) {
          (smc.exclusive() != std::nullopt);
 }
 
+constexpr bool IsValid(const fuchsia_hardware_platform_bus::NodeIommu& iommu) {
+  return iommu.iommu_id() != std::nullopt;
+}
+
 constexpr bool IsValid(const fuchsia_hardware_platform_bus::Metadata& meta) {
   return (meta.data() != std::nullopt) && (meta.id() != std::nullopt);
 }
@@ -46,6 +50,8 @@ std::optional<uint32_t> GetBtiIndex(const fuchsia_hardware_platform_bus::Node& n
                                     std::string_view bti_name);
 std::optional<uint32_t> GetSmcIndex(const fuchsia_hardware_platform_bus::Node& node,
                                     std::string_view smc_name);
+std::optional<uint32_t> GetIommuIndex(const fuchsia_hardware_platform_bus::Node& node,
+                                      std::string_view iommu_name);
 
 }  // namespace platform_bus
 

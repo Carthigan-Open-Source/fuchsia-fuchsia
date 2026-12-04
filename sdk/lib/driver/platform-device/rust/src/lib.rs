@@ -297,6 +297,22 @@ mod tests {
             unimplemented!("not used by tests");
         }
 
+        async fn get_iommu_by_id(
+            &mut self,
+            _request: Request<fpdev::device::GetIommuById>,
+            _responder: Responder<fpdev::device::GetIommuById>,
+        ) {
+            unimplemented!("not used by tests");
+        }
+
+        async fn get_iommu_by_name(
+            &mut self,
+            _request: Request<fpdev::device::GetIommuByName>,
+            _responder: Responder<fpdev::device::GetIommuByName>,
+        ) {
+            unimplemented!("not used by tests");
+        }
+
         async fn get_power_configuration(
             &mut self,
             _responder: Responder<fpdev::device::GetPowerConfiguration>,

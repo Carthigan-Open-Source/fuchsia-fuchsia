@@ -67,4 +67,10 @@ std::optional<uint32_t> GetSmcIndex(const fuchsia_hardware_platform_bus::Node& n
   return GetResourceIndex(node.smc(), smc_name);
 }
 
+// Returns the index of the iommu that matches |iommu_name|.
+std::optional<uint32_t> GetIommuIndex(const fuchsia_hardware_platform_bus::Node& node,
+                                      std::string_view iommu_name) {
+  return GetResourceIndex(node.iommu(), iommu_name);
+}
+
 }  // namespace platform_bus

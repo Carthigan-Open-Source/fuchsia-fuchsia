@@ -17,6 +17,7 @@ const MAX_MMIO uint32 = 32;
 const MAX_IRQ uint32 = 64;
 const MAX_BTI uint32 = 32;
 const MAX_SMC uint32 = 10;
+const MAX_IOMMU uint32 = 32;
 
 /// Mode for creating zircon interrupts. In sync with ZX_INTERRUPT_MODE_* values
 /// from //zircon/system/public/zircon/types.h.
@@ -110,6 +111,22 @@ type Smc = table {
     4: name string:fuchsia.driver.framework.MAX_RESOURCE_NAME_LENGTH;
 };
 
+/// Definition of a power-only IOMMU handle resource for a platform device node.
+///
+/// The handle returned by [`fuchsia.hardware.platform.device/GetIommuById`] or
+/// [`fuchsia.hardware.platform.device/GetIommuByName`] has power-only rights
+/// (`ZX_RIGHT_TRANSFER | ZX_RIGHT_INSPECT | ZX_RIGHT_WRITE`), allowing the
+/// recipient driver to suspend and resume the IOMMU without creating BTIs.
+type NodeIommu = table {
+    /// ID of the registered IOMMU (matching `RegisterIommu.iommu_id`).
+    1: iommu_id uint32;
+    /// Name that can be used to retrieve the IOMMU using
+    /// [`fuchsia.hardware.platform.device/GetIommuByName`].
+    /// It is valid for this to be empty, however the resource will only be able
+    /// to be retrieved using [`fuchsia.hardware.platform.device/GetIommuById`].
+    2: name string:fuchsia.driver.framework.MAX_RESOURCE_NAME_LENGTH;
+};
+
 /// Represents the metadata that's available in a platform device.
 type Metadata = table {
     /// Metadata identifier.
@@ -173,6 +190,9 @@ type Node = table {
     /// Bus type reported in the created node's `BusInfo`. When omitted, defaults to
     /// `BusType.PLATFORM`.
     16: bus_type fuchsia.driver.framework.BusType;
+
+    /// Power-only IOMMU handle references exposed to this node.
+    17: iommu vector<NodeIommu>:MAX_IOMMU;
 };
 
 /// This is originally from the Banjo fuchsia.hardware.platform.device library,

@@ -42,6 +42,11 @@ pub struct Config {
     pub bti_names: HashMap<String, u32>,
     /// Key is the index of the SMC.
     pub smcs: HashMap<u32, zx::Resource>,
+    /// Key is the index of the IOMMU.
+    pub iommus: HashMap<u32, zx::Iommu>,
+    /// Maps the name of an IOMMU to the index of the IOMMU. The key is the name of the IOMMU and
+    /// the value is the index of the IOMMU.
+    pub iommu_names: HashMap<String, u32>,
     /// The info to pass provide to `GetNodeDeviceInfo()`.
     pub device_info: Option<fdevice::natural::NodeDeviceInfo>,
     /// The info to pass provide to `GetBoardInfo()`.
@@ -362,6 +367,60 @@ impl DeviceServerHandler for FakePDevServer {
         responder: Responder<fdevice::device::GetSmcByName>,
     ) {
         let _ = responder.respond_err(Status::NOT_FOUND).await;
+    }
+
+    async fn get_iommu_by_id(
+        &mut self,
+        request: Request<fdevice::device::GetIommuById>,
+        responder: Responder<fdevice::device::GetIommuById>,
+    ) {
+        let index = request.payload().index;
+        let iommu_res = self
+            .state
+            .lock()
+            .config
+            .iommus
+            .get(&index)
+            .map(|i| i.duplicate_handle(zx::Rights::SAME_RIGHTS));
+
+        let res = iommu_res.unwrap_or(Err(Status::NOT_FOUND));
+
+        match res {
+            Ok(dup) => {
+                let _ = responder.respond(dup).await;
+            }
+            Err(status) => {
+                let _ = responder.respond_err(status).await;
+            }
+        }
+    }
+
+    async fn get_iommu_by_name(
+        &mut self,
+        request: Request<fdevice::device::GetIommuByName>,
+        responder: Responder<fdevice::device::GetIommuByName>,
+    ) {
+        let name = request.payload().name.as_str().to_string();
+        let iommu_res = {
+            let state = self.state.lock();
+            state
+                .config
+                .iommu_names
+                .get(&name)
+                .and_then(|idx| state.config.iommus.get(idx))
+                .map(|i| i.duplicate_handle(zx::Rights::SAME_RIGHTS))
+        };
+
+        let res = iommu_res.unwrap_or(Err(Status::NOT_FOUND));
+
+        match res {
+            Ok(dup) => {
+                let _ = responder.respond(dup).await;
+            }
+            Err(status) => {
+                let _ = responder.respond_err(status).await;
+            }
+        }
     }
 
     async fn get_power_configuration(
