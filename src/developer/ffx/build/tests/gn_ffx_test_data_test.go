@@ -64,4 +64,17 @@ func TestGnFfxTestDataRuntimeLayout(t *testing.T) {
 			t.Errorf("expected %s JSON metadata to contain 'name', got %v", metaPath, meta)
 		}
 	}
+
+	// Verify runtime_test_data wired through ffx_log_tool_test_data stages symbolizer.
+	symbolizerPath := filepath.Join(subtoolSearchDir, "symbolizer")
+	symInfo, err := os.Stat(symbolizerPath)
+	if err != nil {
+		t.Fatalf("expected runtime host tool %s to exist: %v", symbolizerPath, err)
+	}
+	if !symInfo.Mode().IsRegular() || symInfo.Size() == 0 {
+		t.Fatalf("expected %s to be a non-empty regular file, got mode=%v size=%d", symbolizerPath, symInfo.Mode(), symInfo.Size())
+	}
+	if symInfo.Mode()&0o111 == 0 {
+		t.Fatalf("expected %s to be executable, got mode=%v", symbolizerPath, symInfo.Mode())
+	}
 }

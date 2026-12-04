@@ -79,4 +79,9 @@ func main() {
 			}
 		}
 	}
+	// Verify runtime_test_data wired through ffx_log_tool_test_data stages symbolizer.
+	if err := checkExecutable(filepath.Join(".", "host-tools", "symbolizer")); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 }

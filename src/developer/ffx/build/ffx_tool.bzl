@@ -55,6 +55,7 @@ _ffx_tool_metadata = rule(
 def _ffx_tool_impl(
         name,
         binary_name,
+        runtime_test_data,
         target_compatible_with,
         visibility,
         testonly,
@@ -100,7 +101,7 @@ def _ffx_tool_impl(
         srcs = [
             ":" + versioned_name,
             ":" + metadata_name,
-        ],
+        ] + runtime_test_data,
         dest_dir = "host-tools",
         target_compatible_with = subtarget_compatible_with,
         visibility = visibility,
@@ -139,6 +140,10 @@ ffx_tool = macro(
         "binary_name": attr.string(
             doc = "Name of the output binary. Defaults to the target name.",
             configurable = False,
+        ),
+        "runtime_test_data": attr.label_list(
+            doc = "Additional host test data targets required at runtime by tests using this subtool.",
+            default = [],
         ),
     },
 )

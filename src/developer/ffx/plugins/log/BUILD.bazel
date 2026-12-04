@@ -3,22 +3,37 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/idk:idk_ffx_tool.bzl", "idk_ffx_tool")
 load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
-load("//src/developer/ffx/build:gn_ffx_test_data.bzl", "gn_ffx_test_data")
 
 package(default_applicable_licenses = ["//:license"])
 
-# Exposes the GN-built ffx-log subtool and metadata JSON to Bazel host tests
-# until //src/developer/ffx/plugins/log is migrated to Bazel.
+# Needed for Honeydew's SDK inclusion
+#
+# TODO(https://fxbug.dev/330934833): Remove when IDK allows for `testonly`
+# targets in dep tree or when we can separate the concept of data_dep from
+# host_test_data.
+# LINT.IfChange
 # @bazel2gn:skip
-gn_ffx_test_data(
-    name = "ffx_log_tool_test_data",
-    expected_files = [
-        "ffx-log",
-        "ffx-log.json",
+idk_ffx_tool(
+    name = "ffx_log_tool",
+    testonly = False,
+    srcs = ["src/main.rs"],
+    category = "partner",
+    edition = "2024",
+    idk_name = "ffx-log",
+    runtime_test_data = ["//tools/symbolizer:symbolizer_test_data"],
+    visibility = [
+        "//src/developer/ffx/build/tests:__pkg__",
+        "//src/sys/pkg/tests/system-tests:__pkg__",
     ],
-    visibility = ["//src/developer/ffx/build/tests:__pkg__"],
+    deps = [
+        ":ffx_log",
+        "//src/developer/ffx/lib/fho:lib",
+        "//src/lib/fuchsia-async",
+    ],
 )
+# LINT.ThenChange(BUILD.gn)
 
 ffx_plugin(
     name = "ffx_log",
