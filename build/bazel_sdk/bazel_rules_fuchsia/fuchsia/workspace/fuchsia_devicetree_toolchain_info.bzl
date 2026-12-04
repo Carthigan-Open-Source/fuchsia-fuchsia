@@ -7,7 +7,7 @@
 def _fuchsia_devicetree_toolchain_info_impl(ctx):
     return [platform_common.ToolchainInfo(
         name = ctx.label.name,
-        dtc = ctx.executable.dtc,
+        dtc = ctx.file.dtc,
     )]
 
 fuchsia_devicetree_toolchain_info = rule(
@@ -21,7 +21,6 @@ rule. It provides information about dtc tools.
             doc = "dtc tool executable.",
             mandatory = True,
             cfg = "exec",
-            executable = True,
             allow_single_file = True,
         ),
     },

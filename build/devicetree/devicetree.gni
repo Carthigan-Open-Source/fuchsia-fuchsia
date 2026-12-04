@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import("//build/compiled_action.gni")
+import("//build/prebuilt/cipd_prebuilt.gni")
 import("//build/python/python_action.gni")
 import("//build/testing/golden_files.gni")
 import("//build/zircon/c_utils.gni")
@@ -204,7 +205,8 @@ template("dtb") {
   }
 
   # This actually compiles the DTB.
-  dtc_path = "//prebuilt/third_party/dtc/${host_platform}/dtc"
+  dtc_path =
+      "${cipd_prebuilt_root}/prebuilt/third_party/dtc/${host_platform}/dtc"
 
   python_action(target_name) {
     binary_label = "//build/devicetree:dtc_py"
@@ -214,7 +216,10 @@ template("dtb") {
                              "visibility",
                              "metadata",
                            ])
-    deps = [ ":$dts_include_dirs_target" ]
+    deps = [
+      ":$dts_include_dirs_target",
+      "//build/prebuilt/third_party/dtc",
+    ]
 
     if (extension == "S") {
       deps += [ ":$processed_dts_target" ]
@@ -276,7 +281,8 @@ template("dtb") {
 #     - Default: target_out_dir + "/" + get_path_info(sources[0], "name) + ".dts"
 #
 template("dts") {
-  dtc_path = "//prebuilt/third_party/dtc/${host_platform}/dtc"
+  dtc_path =
+      "${cipd_prebuilt_root}/prebuilt/third_party/dtc/${host_platform}/dtc"
 
   python_action(target_name) {
     binary_label = "//build/devicetree:dtc_py"
@@ -287,6 +293,10 @@ template("dts") {
                              "testonly",
                              "visibility",
                            ])
+    if (!defined(deps)) {
+      deps = []
+    }
+    deps += [ "//build/prebuilt/third_party/dtc" ]
     assert([ sources[0] ] == sources, "Only one input file accepted.")
     assert(get_path_info(sources[0], "extension") == "dtb",
            "Only .dtb source files accepted.")

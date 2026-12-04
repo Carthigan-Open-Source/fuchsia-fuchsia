@@ -97,11 +97,6 @@ exports_files(
         allow_empty = True,  # This could be empty on some infra builders.
     ) +
 
-    # DTC tool for devicetree compile
-    glob([
-        "prebuilt/third_party/dtc/**/*",
-    ]) +
-
     # zoneinfo resources
     glob([
         "prebuilt/third_party/zoneinfo/**",
@@ -299,7 +294,7 @@ filegroup(
 
 fuchsia_devicetree_toolchain_info(
     name = "fuchsia_devicetree_toolchain_info",
-    dtc = "//:prebuilt/third_party/dtc/%s/dtc" % build_config.host_tag,
+    dtc = "//build/prebuilt/cipd:dtc",
 )
 
 toolchain(
