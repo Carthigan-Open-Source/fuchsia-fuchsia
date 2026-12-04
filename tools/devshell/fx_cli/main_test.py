@@ -395,10 +395,10 @@ class MainTest(unittest.TestCase):
             stdout_builtin.getvalue().strip(), str(self.fuchsia_dir)
         )
 
-        # Legacy fallback forwards -t "" and --target= verbatim to scripts/fx.
+        # Legacy fallback (`help --full`) forwards -t "" and --target= verbatim to scripts/fx.
         for legacy_argv in (
-            ("-t", "", "unmigrated-cmd"),
-            ("--target=", "unmigrated-cmd"),
+            ("-t", "", "help", "--full"),
+            ("--target=", "help", "--full"),
         ):
             with mock.patch.object(
                 fx_main,
@@ -481,103 +481,49 @@ class MainTest(unittest.TestCase):
             "ERROR: No command or function specified.", stderr_buf.getvalue()
         )
 
-    def test_direct_dispatch_vs_legacy_fallback(self) -> None:
+    @mock.patch.object(
+        fx_main, "exec_legacy_fx", autospec=True, spec_set=True, return_value=0
+    )
+    def test_direct_dispatch_vs_legacy_fallback(
+        self, mock_legacy: mock.MagicMock
+    ) -> None:
         # Built-in / registered command dispatches directly without calling legacy fallback
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
-        with mock.patch.object(
-            fx_main, "exec_legacy_fx", autospec=True
-        ) as mock_legacy:
-            rc = fx_main.main(
-                ["get-src-dir"],
-                fuchsia_dir=self.fuchsia_dir,
-                stdout=stdout_buf,
-                stderr=stderr_buf,
-            )
+        rc = fx_main.main(
+            ["get-src-dir"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=stdout_buf,
+            stderr=stderr_buf,
+        )
         self.assertEqual(rc, 0)
         self.assertEqual(mock_legacy.call_count, 0)
         self.assertEqual(stdout_buf.getvalue().strip(), str(self.fuchsia_dir))
 
-        # Unmigrated legacy command delegates to scripts/fx-legacy with pre-resolved env vars
+        # Legacy devshell script now dispatches directly in Python without exec_legacy_fx.
         legacy_script = self.fuchsia_dir / "tools" / "devshell" / "legacy-cmd"
-        legacy_script.write_text("#!/bin/bash\n", encoding="utf-8")
+        legacy_script.write_text(
+            "#!/bin/bash\n"
+            'printf "LEGACY_RAN|%s|BDIR=%s|FX_BDIR=%s|INJECT=%s\\n" '
+            '"$*" "${FUCHSIA_BUILD_DIR-<unset>}" "${_FX_BUILD_DIR-<unset>}" '
+            '"${FX_INJECT_PREBUILT_PATHS-<unset>}"\n',
+            encoding="utf-8",
+        )
         legacy_script.chmod(0o755)
 
-        captured_env: dict[str, str] = {}
-
-        def _fake_exec_legacy(fdir: pathlib.Path, argv: Sequence[str]) -> int:
-            del fdir, argv
-            for k in (
-                "_FX_PRE_RESOLVED_CMD",
-                "_FX_PRE_RESOLVED_KIND",
-                "_FX_PRE_RESOLVED_VENDOR",
-                "_FX_PRE_RESOLVED_EXEC",
-                "_FX_PRE_RESOLVED_MODE",
-            ):
-                if k in os.environ:
-                    captured_env[k] = os.environ[k]
-            return 0
-
-        with mock.patch.object(
-            fx_main,
-            "exec_legacy_fx",
-            autospec=True,
-            side_effect=_fake_exec_legacy,
-        ) as mock_legacy2:
-            rc2 = fx_main.main(
-                ["--dir", "out/default", "legacy-cmd", "arg1"],
-                fuchsia_dir=self.fuchsia_dir,
-                stdout=stdout_buf,
-                stderr=stderr_buf,
-            )
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        rc2 = fx_main.main(
+            ["--dir", "out/default", "legacy-cmd", "arg1"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=stdout_buf,
+            stderr=stderr_buf,
+        )
         self.assertEqual(rc2, 0)
-        self.assertEqual(mock_legacy2.call_count, 1)
-        self.assertEqual(captured_env.get("_FX_PRE_RESOLVED_CMD"), "legacy-cmd")
-        self.assertEqual(
-            captured_env.get("_FX_PRE_RESOLVED_KIND"), "legacy_script"
-        )
-        self.assertEqual(
-            captured_env.get("_FX_PRE_RESOLVED_EXEC"), str(legacy_script)
-        )
-        self.assertEqual(captured_env.get("_FX_PRE_RESOLVED_MODE"), "legacy")
-
-    def test_legacy_fallback_pre_resolved_not_found(self) -> None:
-        captured_env: dict[str, str] = {}
-
-        def _fake_exec_legacy(fdir: pathlib.Path, argv: Sequence[str]) -> int:
-            del fdir, argv
-            for k in (
-                "_FX_PRE_RESOLVED_CMD",
-                "_FX_PRE_RESOLVED_KIND",
-                "_FX_PRE_RESOLVED_VENDOR",
-                "_FX_PRE_RESOLVED_EXEC",
-                "_FX_PRE_RESOLVED_MODE",
-            ):
-                if k in os.environ:
-                    captured_env[k] = os.environ[k]
-            return 1
-
-        with mock.patch.object(
-            fx_main,
-            "exec_legacy_fx",
-            autospec=True,
-            side_effect=_fake_exec_legacy,
-        ) as mock_legacy:
-            rc = fx_main.main(
-                ["nonexistent-cmd-xyz"],
-                fuchsia_dir=self.fuchsia_dir,
-                stdout=io.StringIO(),
-                stderr=io.StringIO(),
-            )
-        self.assertEqual(rc, 1)
-        mock_legacy.assert_called_once_with(
-            self.fuchsia_dir, ("nonexistent-cmd-xyz",)
-        )
-        self.assertEqual(
-            captured_env.get("_FX_PRE_RESOLVED_CMD"), "nonexistent-cmd-xyz"
-        )
-        self.assertEqual(captured_env.get("_FX_PRE_RESOLVED_KIND"), "not_found")
-        self.assertEqual(captured_env.get("_FX_PRE_RESOLVED_EXEC"), "")
+        self.assertEqual(stderr_buf.getvalue(), "")
+        self.assertEqual(mock_legacy.call_count, 0)
+        expected = "LEGACY_RAN|arg1|BDIR=<unset>|FX_BDIR=out/default|INJECT=1"
+        self.assertEqual(stdout_buf.getvalue().strip(), expected)
 
     def test_pre_resolved_env_stripped_on_direct_vendor_help_and_reentry(
         self,
@@ -591,15 +537,18 @@ class MainTest(unittest.TestCase):
         }
         pre_keys = tuple(stale_env.keys())
 
-        # Direct registered command must not observe inherited _FX_PRE_RESOLVED_*.
-        reg_cmd_script = self.fuchsia_dir / "tools" / "my_reg_cmd.sh"
-        reg_cmd_script.write_text(
+        env_leak_check_script = (
             "#!/bin/bash\n"
             "for v in _FX_PRE_RESOLVED_CMD _FX_PRE_RESOLVED_KIND "
             "_FX_PRE_RESOLVED_VENDOR _FX_PRE_RESOLVED_EXEC _FX_PRE_RESOLVED_MODE; do\n"
             '  if [[ -n "${!v+x}" ]]; then echo "LEAKED:${v}=${!v}"; fi\n'
             "done\n"
-            'echo "CLEAN_DIRECT"\n',
+        )
+
+        # Direct registered command must not observe inherited _FX_PRE_RESOLVED_*.
+        reg_cmd_script = self.fuchsia_dir / "tools" / "my_reg_cmd.sh"
+        reg_cmd_script.write_text(
+            env_leak_check_script + 'echo "CLEAN_DIRECT"\n',
             encoding="utf-8",
         )
         reg_cmd_script.chmod(0o755)
@@ -614,7 +563,7 @@ class MainTest(unittest.TestCase):
         self.assertEqual(rc_direct, 0)
         self.assertEqual(out_direct.getvalue().strip(), "CLEAN_DIRECT")
 
-        # `fx vendor <v> <legacy-cmd>` fallback must not populate or forward _FX_PRE_RESOLVED_*.
+        # `fx vendor <v> <legacy-cmd>` executes directly and must not observe _FX_PRE_RESOLVED_*.
         vendor_script = (
             self.fuchsia_dir
             / "vendor"
@@ -624,36 +573,26 @@ class MainTest(unittest.TestCase):
             / "v-legacy"
         )
         vendor_script.parent.mkdir(parents=True, exist_ok=True)
-        vendor_script.write_text("#!/bin/bash\n", encoding="utf-8")
+        vendor_script.write_text(
+            env_leak_check_script + 'echo "CLEAN_VENDOR|$*"\n',
+            encoding="utf-8",
+        )
         vendor_script.chmod(0o755)
-
-        vendor_captured: dict[str, str] = {}
-
-        def _capture_vendor(fdir: pathlib.Path, argv: Sequence[str]) -> int:
-            del fdir, argv
-            for k in pre_keys:
-                if k in os.environ:
-                    vendor_captured[k] = os.environ[k]
-            return 0
 
         with mock.patch.dict(os.environ, stale_env, clear=False):
             with mock.patch.object(
-                fx_main,
-                "exec_legacy_fx",
-                autospec=True,
-                side_effect=_capture_vendor,
+                fx_main, "exec_legacy_fx", autospec=True
             ) as mock_vendor_legacy:
+                out_vendor = io.StringIO()
                 rc_vendor = fx_main.main(
-                    ["vendor", "acme", "v-legacy"],
+                    ["vendor", "acme", "v-legacy", "varg"],
                     fuchsia_dir=self.fuchsia_dir,
-                    stdout=io.StringIO(),
+                    stdout=out_vendor,
                     stderr=io.StringIO(),
                 )
         self.assertEqual(rc_vendor, 0)
-        mock_vendor_legacy.assert_called_once_with(
-            self.fuchsia_dir, ("vendor", "acme", "v-legacy")
-        )
-        self.assertEqual(vendor_captured, {})
+        self.assertEqual(mock_vendor_legacy.call_count, 0)
+        self.assertEqual(out_vendor.getvalue().strip(), "CLEAN_VENDOR|varg")
 
         # `fx help --full` fallback must not forward inherited _FX_PRE_RESOLVED_*.
         help_captured: dict[str, str] = {}
@@ -684,19 +623,17 @@ class MainTest(unittest.TestCase):
         )
         self.assertEqual(help_captured, {})
 
-        # `run_fx_reentry` on a legacy command must neither populate nor forward _FX_PRE_RESOLVED_*.
+        # `run_fx_reentry` on a legacy command executes it directly and strips _FX_PRE_RESOLVED_*.
         legacy_script = self.fuchsia_dir / "tools" / "devshell" / "legacy-re"
-        legacy_script.write_text("#!/bin/bash\n", encoding="utf-8")
+        legacy_script.write_text(
+            env_leak_check_script + 'echo "CLEAN_LEGACY_REENTRY|$*"\n',
+            encoding="utf-8",
+        )
         legacy_script.chmod(0o755)
         reentry_script = self.fuchsia_dir / "scripts" / "fx-reentry"
         reentry_script.parent.mkdir(parents=True, exist_ok=True)
         reentry_script.write_text(
-            "#!/bin/bash\n"
-            "for v in _FX_PRE_RESOLVED_CMD _FX_PRE_RESOLVED_KIND "
-            "_FX_PRE_RESOLVED_VENDOR _FX_PRE_RESOLVED_EXEC _FX_PRE_RESOLVED_MODE; do\n"
-            '  if [[ -n "${!v+x}" ]]; then echo "LEAKED:${v}=${!v}"; fi\n'
-            "done\n"
-            'echo "CLEAN_REENTRY|$*"\n',
+            env_leak_check_script + 'echo "CLEAN_FN_REENTRY|$*"\n',
             encoding="utf-8",
         )
         reentry_script.chmod(0o755)
@@ -713,9 +650,30 @@ class MainTest(unittest.TestCase):
             remaining = {k: os.environ[k] for k in pre_keys if k in os.environ}
         self.assertEqual(rc_reentry, 0)
         self.assertEqual(
-            out_reentry.getvalue().strip(), "CLEAN_REENTRY|legacy-re arg1"
+            out_reentry.getvalue().strip(), "CLEAN_LEGACY_REENTRY|arg1"
         )
         self.assertEqual(remaining, {})
+
+        # `run_fx_reentry -f <fn>` still delegates to scripts/fx-reentry and strips _FX_PRE_RESOLVED_*.
+        with mock.patch.dict(
+            os.environ, {**stale_env, "FX_ENTRY_CMD": "parent"}, clear=False
+        ):
+            out_fn_reentry = io.StringIO()
+            rc_fn_reentry = fx_main.run_fx_reentry(
+                self.fuchsia_dir,
+                ["-f", "fx-config-read", "arg1"],
+                stdout=out_fn_reentry,
+                stderr=io.StringIO(),
+            )
+            remaining_fn = {
+                k: os.environ[k] for k in pre_keys if k in os.environ
+            }
+        self.assertEqual(rc_fn_reentry, 0)
+        self.assertEqual(
+            out_fn_reentry.getvalue().strip(),
+            "CLEAN_FN_REENTRY|-f fx-config-read arg1",
+        )
+        self.assertEqual(remaining_fn, {})
 
     @mock.patch.object(fx_main, "_run_iterative", autospec=True, spec_set=True)
     def test_iterative_mode_does_not_populate_pre_resolved_env(
@@ -755,7 +713,7 @@ class MainTest(unittest.TestCase):
             stdout=io.StringIO(),
             stderr=io.StringIO(),
         )
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, 1)
         mock_iterative.assert_called_once()
         self.assertEqual(observed_after_rerun, {})
 
@@ -1143,7 +1101,7 @@ class MainTest(unittest.TestCase):
         self.assertEqual(rc_build_err, 1)
 
         # 3. Direct _dispatch_direct_command never invokes before_execute on
-        # pre-dispatch failures or legacy fallback (None).
+        # pre-dispatch failures, NOT_FOUND (1), or legacy fallback (None).
         callback_calls: list[str] = []
 
         def _record_before() -> None:
@@ -1158,10 +1116,19 @@ class MainTest(unittest.TestCase):
             stderr=io.StringIO(),
         )
         self.assertEqual(rc_direct_err, 1)
-        rc_direct_none = fx_main._dispatch_direct_command(
+        rc_direct_not_found = fx_main._dispatch_direct_command(
             self.fuchsia_dir,
             "unregistered-legacy-cmd",
             (),
+            before_execute=_record_before,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        self.assertEqual(rc_direct_not_found, 1)
+        rc_direct_none = fx_main._dispatch_direct_command(
+            self.fuchsia_dir,
+            "help",
+            ("--full",),
             before_execute=_record_before,
             stdout=io.StringIO(),
             stderr=io.StringIO(),
@@ -1238,14 +1205,20 @@ class MainTest(unittest.TestCase):
             stderr=io.StringIO(),
         )
 
-        legacy_script = self.fuchsia_dir / "tools" / "devshell" / "legacy-cmd"
-        legacy_script.write_text("#!/bin/bash\n", encoding="utf-8")
-        legacy_script.chmod(0o755)
         with mock.patch.dict(
             os.environ, {"FUCHSIA_METRICS_CALL_STACK": "caller"}, clear=False
         ):
             rc_legacy = fx_main.main(
-                ["legacy-cmd"],
+                ["help", "--full"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(
+                os.environ.get("FUCHSIA_METRICS_CALL_STACK"), "caller"
+            )
+            rc_not_found = fx_main.main(
+                ["nonexistent-command-xyz"],
                 fuchsia_dir=self.fuchsia_dir,
                 stdout=io.StringIO(),
                 stderr=io.StringIO(),
@@ -1258,6 +1231,7 @@ class MainTest(unittest.TestCase):
         self.assertEqual(rc_builtin_help, 0)
         self.assertEqual(rc_dash_h, 0)
         self.assertEqual(rc_legacy, 0)
+        self.assertEqual(rc_not_found, 1)
         self.assertEqual(mock_init.call_count, 0)
         self.assertEqual(mock_start.call_count, 0)
         self.assertEqual(mock_finish.call_count, 0)
@@ -1826,11 +1800,11 @@ class MainTest(unittest.TestCase):
             self.assertEqual(rc_xx, 0)
             self.assertEqual(mock_legacy.call_count, 0)
 
-            # When falling back to fx-legacy, -x must not pre-set FUCHSIA_DEVSHELL_VERBOSITY=1
+            # When falling back to fx-legacy (`help --full`), -x must not pre-set FUCHSIA_DEVSHELL_VERBOSITY=1
             os.environ.pop("FUCHSIA_DEVSHELL_VERBOSITY", None)
             mock_legacy.return_value = 0
             fx_main.main(
-                ["-x", "unmigrated-cmd"],
+                ["-x", "help", "--full"],
                 fuchsia_dir=self.fuchsia_dir,
                 stdout=stdout_buf,
                 stderr=stderr_buf,
@@ -2175,18 +2149,42 @@ class MainTest(unittest.TestCase):
         self.assertEqual(rc, 130)
 
     @mock.patch.object(fx_main, "exec_legacy_fx", autospec=True, spec_set=True)
-    def test_vendor_empty_name_falls_back_to_legacy(
+    def test_vendor_empty_name_dispatches_vendor_script_directly(
         self, mock_legacy: mock.MagicMock
     ) -> None:
-        mock_legacy.return_value = 1
-        rc = fx_main.main(
+        # When tools/devshell/vendor is absent, returns 1 directly without exec_legacy_fx.
+        rc_missing = fx_main.main(
             ["vendor", "", "get-src-dir"],
             fuchsia_dir=self.fuchsia_dir,
             stdout=io.StringIO(),
             stderr=io.StringIO(),
         )
+        self.assertEqual(rc_missing, 1)
+        self.assertEqual(mock_legacy.call_count, 0)
+
+        # When tools/devshell/vendor exists, dispatches it directly as a legacy script.
+        vendor_script = self.fuchsia_dir / "tools" / "devshell" / "vendor"
+        vendor_script.write_text(
+            "#!/bin/bash\n"
+            'if [[ -z "${1:-}" ]]; then\n'
+            "  echo >&2 \"ERROR: Empty vendor directory passed to 'fx vendor'\"\n"
+            "  exit 1\n"
+            "fi\n",
+            encoding="utf-8",
+        )
+        vendor_script.chmod(0o755)
+        err_buf = io.StringIO()
+        rc = fx_main.main(
+            ["vendor", "", "get-src-dir"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=io.StringIO(),
+            stderr=err_buf,
+        )
         self.assertEqual(rc, 1)
-        self.assertEqual(mock_legacy.call_count, 1)
+        self.assertEqual(mock_legacy.call_count, 0)
+        self.assertIn(
+            "Empty vendor directory passed to 'fx vendor'", err_buf.getvalue()
+        )
 
     def test_registered_python_subcommand_no_dash_s_and_pythonpath(
         self,
@@ -2295,7 +2293,7 @@ class MainTest(unittest.TestCase):
 
             mock_legacy.side_effect = _capture_env
             rc_legacy = fx_main.main(
-                ["-t", "my-node", "-xx", "--dir", "out/x", "unmigrated-cmd"],
+                ["-t", "my-node", "-xx", "--dir", "out/x", "help", "--full"],
                 fuchsia_dir=self.fuchsia_dir,
                 stdout=io.StringIO(),
                 stderr=io.StringIO(),
@@ -2376,7 +2374,7 @@ class MainTest(unittest.TestCase):
                 side_effect=_capture_legacy,
             ):
                 rc = fx_main.main(
-                    ["--dir", "out/other", "unregistered-cmd"],
+                    ["--dir", "out/other", "help", "--full"],
                     fuchsia_dir=self.fuchsia_dir,
                     stdout=io.StringIO(),
                     stderr=io.StringIO(),
@@ -2417,7 +2415,7 @@ class MainTest(unittest.TestCase):
                 side_effect=_capture_legacy,
             ):
                 rc_legacy = fx_main.main(
-                    ["--dir", "out/other", "unregistered-cmd"],
+                    ["--dir", "out/other", "help", "--full"],
                     fuchsia_dir=self.fuchsia_dir,
                     stdout=io.StringIO(),
                     stderr=io.StringIO(),
@@ -2494,7 +2492,7 @@ class MainTest(unittest.TestCase):
                 side_effect=_capture_legacy,
             ):
                 rc = fx_main.main(
-                    ["unregistered-cmd"],
+                    ["help", "--full"],
                     fuchsia_dir=self.fuchsia_dir,
                     stdout=io.StringIO(),
                     stderr=io.StringIO(),
@@ -2527,7 +2525,7 @@ class MainTest(unittest.TestCase):
                 side_effect=_capture_legacy,
             ):
                 rc = fx_main.main(
-                    ["unregistered-cmd"],
+                    ["help", "--full"],
                     fuchsia_dir=self.fuchsia_dir,
                     stdout=io.StringIO(),
                     stderr=io.StringIO(),
@@ -2844,7 +2842,7 @@ class MainTest(unittest.TestCase):
                 side_effect=_capture_legacy,
             ):
                 rc_legacy = fx_main.main(
-                    ["unregistered-cmd"],
+                    ["help", "--full"],
                     fuchsia_dir=self.fuchsia_dir,
                     stdout=io.StringIO(),
                     stderr=io.StringIO(),
@@ -2976,6 +2974,633 @@ class MainTest(unittest.TestCase):
         self.assertIn('"name":"new_user"', new_user_text)
         self.assertIn('"shell":{"value":"zsh"}', new_user_text)
         self.assertIn('"shell_version":{"value":"5.9"}', new_user_text)
+
+    @mock.patch.object(
+        fx_main.metrics,
+        "spawn_command_finish_metrics",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        fx_main.metrics,
+        "spawn_command_start_metrics",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        fx_main.metrics, "init_command_metrics", autospec=True, spec_set=True
+    )
+    @mock.patch.object(fx_main, "exec_legacy_fx", autospec=True, spec_set=True)
+    def test_legacy_script_and_host_tool_direct_dispatch_env_and_metrics(
+        self,
+        mock_legacy: mock.MagicMock,
+        mock_init: mock.MagicMock,
+        mock_start: mock.MagicMock,
+        mock_finish: mock.MagicMock,
+    ) -> None:
+        build_dir = self.fuchsia_dir / "out" / "default"
+        host_tools_dir = build_dir / "host-tools"
+        host_tools_dir.mkdir(parents=True, exist_ok=True)
+        (self.fuchsia_dir / ".fx-build-dir").write_text(
+            "out/default\n", encoding="utf-8"
+        )
+        (self.fuchsia_dir / "out" / "default.device").write_text(
+            "file-default-device\n", encoding="utf-8"
+        )
+
+        # Core legacy script must NOT have FUCHSIA_BUILD_DIR or FUCHSIA_NODENAME
+        # pre-exported from .fx-build-dir / default.device, MUST inject prebuilt paths,
+        # and MUST trigger 2-phase metrics + [fx-registry] lookup logging.
+        legacy_script = self.fuchsia_dir / "tools" / "devshell" / "my-legacy"
+        legacy_script.write_text(
+            "#!/bin/bash\n"
+            'printf "BDIR=%s\\n" "${FUCHSIA_BUILD_DIR-<unset>}"\n'
+            'printf "NODE=%s\\n" "${FUCHSIA_NODENAME-<unset>}"\n'
+            'printf "INJECT=%s\\n" "${FX_INJECT_PREBUILT_PATHS-<unset>}"\n'
+            'printf "STACK=%s\\n" "${FUCHSIA_METRICS_CALL_STACK-<unset>}"\n'
+            'printf "PATH=%s\\n" "${PATH}"\n'
+            'printf "ARGS=%s\\n" "$*"\n',
+            encoding="utf-8",
+        )
+        legacy_script.chmod(0o755)
+
+        cfg = fx_main.metrics.MetricsConfig(
+            level=1,
+            enabled=1,
+            uuid="legacy-uuid",
+            debug_log_file="",
+            other_uuid="",
+            is_internal=False,
+        )
+        mock_init.return_value = cfg
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PATH": "/usr/bin:/bin",
+                "FX_OUTPUT_REGISTRY_ACTIONS": "1",
+            },
+            clear=True,
+        ):
+            rc = fx_main.main(
+                ["my-legacy", "a1", "a2"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_buf,
+                stderr=err_buf,
+            )
+        self.assertEqual(rc, 0, msg=err_buf.getvalue())
+        self.assertEqual(mock_legacy.call_count, 0)
+        lines = out_buf.getvalue().splitlines()
+        self.assertIn("BDIR=<unset>", lines)
+        self.assertIn("NODE=<unset>", lines)
+        self.assertIn("INJECT=1", lines)
+        self.assertIn("STACK=fx", lines)
+        self.assertIn("ARGS=a1 a2", lines)
+        path_line = next(line for line in lines if line.startswith("PATH="))
+        self.assertIn("/third_party/clang/", path_line)
+        self.assertIn(
+            "[fx-registry] lookup 'my-legacy': not in registry; falling back to legacy path //tools/devshell/my-legacy",
+            err_buf.getvalue(),
+        )
+        mock_init.assert_called_once()
+        mock_start.assert_called_once()
+        mock_finish.assert_called_once()
+
+        # Legacy $build_dir/host-tools binary dispatches directly and logs legacy host-tools binary.
+        ht_bin = host_tools_dir / "my-host-tool"
+        ht_bin.write_text('#!/bin/bash\necho "HT_RAN:$*"\n', encoding="utf-8")
+        ht_bin.chmod(0o755)
+
+        out_ht = io.StringIO()
+        err_ht = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PATH": "/usr/bin:/bin",
+                "FX_OUTPUT_REGISTRY_ACTIONS": "1",
+            },
+            clear=True,
+        ):
+            rc_ht = fx_main.main(
+                ["my-host-tool", "--flag"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_ht,
+                stderr=err_ht,
+            )
+        self.assertEqual(rc_ht, 0, msg=err_ht.getvalue())
+        self.assertEqual(out_ht.getvalue().strip(), "HT_RAN:--flag")
+        self.assertIn(
+            "[fx-registry] lookup 'my-host-tool': not in registry; falling back to legacy host-tools binary //out/default/host-tools/my-host-tool",
+            err_ht.getvalue(),
+        )
+
+    def test_fx_metadata_executable_prebuilts_and_on_demand_fetch_log(
+        self,
+    ) -> None:
+        # 1. Single-token EXECUTABLE under ${PREBUILT_3P_DIR} logs on-demand fetch
+        #    when FX_ON_DEMAND_PREBUILTS_LOG_FETCHES=1 and deduplicates via _FX_LOADED_DEP_*.
+        mock_bin = (
+            self.fuchsia_dir
+            / "prebuilt"
+            / "third_party"
+            / "mytool"
+            / "bin"
+            / "mytool"
+        )
+        mock_bin.parent.mkdir(parents=True, exist_ok=True)
+        mock_bin.write_text(
+            "#!/bin/bash\n"
+            'echo "ran mytool: $*|DEP=${_FX_LOADED_DEP_prebuilt_third_party_mytool_bin_mytool-<unset>}"\n',
+            encoding="utf-8",
+        )
+        mock_bin.chmod(0o755)
+
+        prebuilt_3p_var = "PREBUILT_" + "3P_DIR"
+        mytool_fx = self.fuchsia_dir / "tools" / "devshell" / "mytool.fx"
+        mytool_fx.write_text(
+            "#### CATEGORY=Other\n"
+            f"#### EXECUTABLE=${{{prebuilt_3p_var}}}/mytool/bin/mytool\n"
+            "### test prebuilt executable\n",
+            encoding="utf-8",
+        )
+        log_file = self.fuchsia_dir / "out" / ".on-demand-fetch-log"
+
+        out_off = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            clear=True,
+        ):
+            rc_off = fx_main.main(
+                ["mytool", "arg1"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_off,
+                stderr=io.StringIO(),
+            )
+        self.assertEqual(rc_off, 0)
+        self.assertEqual(out_off.getvalue().strip(), "ran mytool: arg1|DEP=1")
+        self.assertFalse(log_file.exists())
+
+        out_on = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "FX_ON_DEMAND_PREBUILTS_LOG_FETCHES": "1",
+            },
+            clear=True,
+        ):
+            rc_on = fx_main.main(
+                ["mytool", "arg2"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_on,
+                stderr=io.StringIO(),
+            )
+            # Second call in same env skips duplicate log due to _FX_LOADED_DEP_*.
+            rc_on2 = fx_main.main(
+                ["mytool", "arg3"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+        self.assertEqual(rc_on, 0)
+        self.assertEqual(rc_on2, 0)
+        self.assertEqual(out_on.getvalue().strip(), "ran mytool: arg2|DEP=1")
+        log_lines = log_file.read_text(encoding="utf-8").splitlines()
+        self.assertSequenceEqual(
+            log_lines,
+            ("jiri fetch-package prebuilt/third_party/mytool/bin/mytool",),
+        )
+
+        # 2. Multi-token EXECUTABLE runs non-executable script via ${PREBUILT_PYTHON3}.
+        platform_vars = fx_main.fx_builtins.compute_platform_vars(
+            self.fuchsia_dir
+        )
+        mock_py = pathlib.Path(platform_vars["PREBUILT_PYTHON3"])
+        mock_py.parent.mkdir(parents=True, exist_ok=True)
+        mock_py.write_text(
+            '#!/bin/bash\necho "ran python3: $*"\n', encoding="utf-8"
+        )
+        mock_py.chmod(0o755)
+        foo_py = self.fuchsia_dir / "tools" / "devshell" / "foo.py"
+        foo_py.write_text("# intentionally non-executable\n", encoding="utf-8")
+        prebuilt_py3_var = "PREBUILT_" + "PYTHON3"
+        (self.fuchsia_dir / "tools" / "devshell" / "foo.fx").write_text(
+            "#### CATEGORY=Other\n"
+            f"#### EXECUTABLE=${{{prebuilt_py3_var}}} ${{FUCHSIA_DIR}}/tools/devshell/foo.py\n",
+            encoding="utf-8",
+        )
+        out_multi = io.StringIO()
+        rc_multi = fx_main.main(
+            ["foo", "arg1"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=out_multi,
+            stderr=io.StringIO(),
+        )
+        self.assertEqual(rc_multi, 0)
+        self.assertEqual(
+            out_multi.getvalue().strip(), f"ran python3: {foo_py} arg1"
+        )
+
+        # 3. Unknown variable in EXECUTABLE is preserved verbatim and fails loudly
+        #    without executing the second token.
+        bad_script = self.fuchsia_dir / "tools" / "devshell" / "bad_target.sh"
+        bad_script.write_text(
+            '#!/bin/bash\necho "SHOULD_NOT_RUN"\n', encoding="utf-8"
+        )
+        bad_script.chmod(0o755)
+        (self.fuchsia_dir / "tools" / "devshell" / "bad-var.fx").write_text(
+            "#### EXECUTABLE=${NOT_A_REAL_VAR} ${FUCHSIA_DIR}/tools/devshell/bad_target.sh\n",
+            encoding="utf-8",
+        )
+        out_bad = io.StringIO()
+        err_bad = io.StringIO()
+        rc_bad = fx_main.main(
+            ["bad-var"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=out_bad,
+            stderr=err_bad,
+        )
+        self.assertEqual(rc_bad, 1)
+        self.assertEqual(out_bad.getvalue(), "")
+        self.assertIn(
+            "Cannot find executable for bad-var in the expected location ${NOT_A_REAL_VAR}.",
+            err_bad.getvalue(),
+        )
+
+        # 4. Lazy ${HOST_TOOLS_DIR} expansion works when host-tools exists and fails cleanly when absent.
+        (self.fuchsia_dir / "tools" / "devshell" / "ht-meta.fx").write_text(
+            "#### EXECUTABLE=${HOST_TOOLS_DIR}/ht-meta\n", encoding="utf-8"
+        )
+        err_no_ht = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            clear=True,
+        ):
+            rc_no_ht = fx_main.main(
+                ["ht-meta"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=io.StringIO(),
+                stderr=err_no_ht,
+            )
+        self.assertEqual(rc_no_ht, 1)
+        self.assertIn(
+            "in the expected location /ht-meta.", err_no_ht.getvalue()
+        )
+
+        ht_dir = self.fuchsia_dir / "out" / "default" / "host-tools"
+        ht_dir.mkdir(parents=True, exist_ok=True)
+        (self.fuchsia_dir / ".fx-build-dir").write_text(
+            "out/default\n", encoding="utf-8"
+        )
+        ht_meta_bin = ht_dir / "ht-meta"
+        ht_meta_bin.write_text(
+            '#!/bin/bash\necho "HT_META:$*"\n', encoding="utf-8"
+        )
+        ht_meta_bin.chmod(0o755)
+        out_ht = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            clear=True,
+        ):
+            rc_ht = fx_main.main(
+                ["ht-meta", "ok"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_ht,
+                stderr=io.StringIO(),
+            )
+        self.assertEqual(rc_ht, 0)
+        self.assertEqual(out_ht.getvalue().strip(), "HT_META:ok")
+
+        # 5. PREBUILTS= header on script expands vars, drops unknown vars, splits on
+        #    whitespace/comma/semicolon, logs fetch batch, and rejects invalid prebuilt paths.
+        log_file.unlink()
+        prebuilt_shac_var = "PREBUILT_" + "SHAC"
+        prebuilt_dir = "pre" + "built"
+        pb_script = self.fuchsia_dir / "tools" / "devshell" / "pb-script"
+        pb_script.write_text(
+            "#!/bin/bash\n"
+            f"#### PREBUILTS=${{{prebuilt_shac_var}}}, ${{UNKNOWN_PREBUILT}}; //{prebuilt_dir}/third_party/custom/bin\n"
+            'echo "PB_OK:${_FX_LOADED_DEP_prebuilt_tools_shac_shac-<unset>}"\n',
+            encoding="utf-8",
+        )
+        pb_script.chmod(0o755)
+        out_pb = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "FX_ON_DEMAND_PREBUILTS_LOG_FETCHES": "1",
+            },
+            clear=True,
+        ):
+            rc_pb = fx_main.main(
+                ["pb-script"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_pb,
+                stderr=io.StringIO(),
+            )
+        self.assertEqual(rc_pb, 0)
+        self.assertEqual(out_pb.getvalue().strip(), "PB_OK:1")
+        self.assertIn(
+            "jiri fetch-package prebuilt/tools/shac/shac prebuilt/third_party/custom/bin",
+            log_file.read_text(encoding="utf-8"),
+        )
+
+        bad_pb_script = self.fuchsia_dir / "tools" / "devshell" / "bad-pb"
+        bad_pb_script.write_text(
+            "#!/bin/bash\n"
+            "#### PREBUILTS=/outside/not-a-prebuilt\n"
+            'echo "SHOULD_NOT_RUN"\n',
+            encoding="utf-8",
+        )
+        bad_pb_script.chmod(0o755)
+        err_bad_pb = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "FX_ON_DEMAND_PREBUILTS_LOG_FETCHES": "1",
+            },
+            clear=True,
+        ):
+            rc_bad_pb = fx_main.main(
+                ["bad-pb"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=io.StringIO(),
+                stderr=err_bad_pb,
+            )
+        self.assertEqual(rc_bad_pb, 1)
+        self.assertIn(
+            "Invalid prebuilt path '/outside/not-a-prebuilt'",
+            err_bad_pb.getvalue(),
+        )
+        self.assertNotIn("not-a-prebuilt", log_file.read_text(encoding="utf-8"))
+
+    def test_fx_metadata_inode_check(self) -> None:
+        # Mismatched sibling file and .fx EXECUTABLE= must fail with Invalid <fx_file>.
+        other_exec = self.fuchsia_dir / "tools" / "devshell" / "other-exec"
+        other_exec.write_text('#!/bin/bash\necho "OTHER"\n', encoding="utf-8")
+        other_exec.chmod(0o755)
+
+        conflict_cmd = self.fuchsia_dir / "tools" / "devshell" / "conflict-cmd"
+        conflict_cmd.write_text(
+            '#!/bin/bash\necho "CONFLICT"\n', encoding="utf-8"
+        )
+        conflict_cmd.chmod(0o755)
+        conflict_fx = (
+            self.fuchsia_dir / "tools" / "devshell" / "conflict-cmd.fx"
+        )
+        conflict_fx.write_text(
+            "#### EXECUTABLE=${FUCHSIA_DIR}/tools/devshell/other-exec\n",
+            encoding="utf-8",
+        )
+
+        err_conflict = io.StringIO()
+        rc_conflict = fx_main.main(
+            ["conflict-cmd"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=io.StringIO(),
+            stderr=err_conflict,
+        )
+        self.assertEqual(rc_conflict, 1)
+        self.assertIn(
+            f"ERROR: Invalid {conflict_fx}: if both conflict-cmd and EXECUTABLE metadata exist, they must point to the same file",
+            err_conflict.getvalue(),
+        )
+
+        # Symlink pointing to the exact same inode as EXECUTABLE= succeeds.
+        same_cmd = self.fuchsia_dir / "tools" / "devshell" / "same-cmd"
+        same_cmd.symlink_to(other_exec)
+        (self.fuchsia_dir / "tools" / "devshell" / "same-cmd.fx").write_text(
+            "#### EXECUTABLE=${FUCHSIA_DIR}/tools/devshell/other-exec\n",
+            encoding="utf-8",
+        )
+        out_same = io.StringIO()
+        err_same = io.StringIO()
+        rc_same = fx_main.main(
+            ["same-cmd"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=out_same,
+            stderr=err_same,
+        )
+        self.assertEqual(rc_same, 0, msg=err_same.getvalue())
+        self.assertEqual(out_same.getvalue().strip(), "OTHER")
+
+    @mock.patch.object(fx_main, "exec_legacy_fx", autospec=True, spec_set=True)
+    def test_vendor_legacy_script_metadata_missing_and_bare_dispatch(
+        self, mock_legacy: mock.MagicMock
+    ) -> None:
+        # Vendor legacy script & .fx metadata command.
+        vendor_devshell = (
+            self.fuchsia_dir / "vendor" / "acme" / "scripts" / "devshell"
+        )
+        vendor_devshell.mkdir(parents=True, exist_ok=True)
+        v_script = vendor_devshell / "v-script"
+        v_script.write_text(
+            '#!/bin/bash\necho "V_SCRIPT:$*|INJECT=${FX_INJECT_PREBUILT_PATHS}"\n',
+            encoding="utf-8",
+        )
+        v_script.chmod(0o755)
+
+        v_bin = self.fuchsia_dir / "prebuilt" / "tools" / "vtool" / "vtool"
+        v_bin.parent.mkdir(parents=True, exist_ok=True)
+        v_bin.write_text('#!/bin/bash\necho "V_FX:$*"\n', encoding="utf-8")
+        v_bin.chmod(0o755)
+        prebuilt_dir = "pre" + "built"
+        (vendor_devshell / "v-meta.fx").write_text(
+            f"#### EXECUTABLE=${{FUCHSIA_DIR}}/{prebuilt_dir}/tools/vtool/vtool\n",
+            encoding="utf-8",
+        )
+
+        # Bare `tools/devshell/vendor` script for `fx vendor`, `fx vendor -h`, `fx vendor acme`.
+        core_vendor = self.fuchsia_dir / "tools" / "devshell" / "vendor"
+        core_vendor.write_text(
+            '#!/bin/bash\necho "BARE_VENDOR:$*"\n', encoding="utf-8"
+        )
+        core_vendor.chmod(0o755)
+
+        # 1. `fx vendor acme v-script`
+        out1 = io.StringIO()
+        err1 = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"FX_OUTPUT_REGISTRY_ACTIONS": "1"}, clear=False
+        ):
+            rc1 = fx_main.main(
+                ["vendor", "acme", "v-script", "x1"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out1,
+                stderr=err1,
+            )
+        self.assertEqual(rc1, 0, msg=err1.getvalue())
+        self.assertEqual(out1.getvalue().strip(), "V_SCRIPT:x1|INJECT=1")
+        self.assertIn(
+            "[fx-registry] lookup 'vendor acme v-script': not in vendor 'acme' registry; falling back to legacy vendor path //vendor/acme/scripts/devshell/v-script",
+            err1.getvalue(),
+        )
+
+        # 2. `fx vendor acme v-meta`
+        out2 = io.StringIO()
+        rc2 = fx_main.main(
+            ["vendor", "acme", "v-meta", "help"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=out2,
+            stderr=io.StringIO(),
+        )
+        self.assertEqual(rc2, 0)
+        self.assertEqual(out2.getvalue().strip(), "V_FX:help")
+
+        # 3. `fx vendor acme missing-cmd` prints exact vendor error and exits 1.
+        err3 = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"FX_OUTPUT_REGISTRY_ACTIONS": "1"}, clear=False
+        ):
+            rc3 = fx_main.main(
+                ["vendor", "acme", "missing-cmd"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=io.StringIO(),
+                stderr=err3,
+            )
+        self.assertEqual(rc3, 1)
+        self.assertIn(
+            "command missing-cmd not found on vendor acme!\n", err3.getvalue()
+        )
+        self.assertIn(
+            "[fx-registry] lookup 'vendor acme missing-cmd': not found in vendor 'acme' registry or legacy paths",
+            err3.getvalue(),
+        )
+
+        # 4. Bare `fx vendor`, `fx vendor -h`, and `fx vendor acme` dispatch tools/devshell/vendor directly.
+        for vendor_argv, expected_out in (
+            (("vendor",), "BARE_VENDOR:"),
+            (("vendor", "-h"), "BARE_VENDOR:-h"),
+            (("vendor", "acme"), "BARE_VENDOR:acme"),
+        ):
+            out_b = io.StringIO()
+            rc_b = fx_main.main(
+                vendor_argv,
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_b,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_b, 0)
+            self.assertEqual(out_b.getvalue().strip(), expected_out)
+
+        self.assertEqual(mock_legacy.call_count, 0)
+
+    @mock.patch.object(fx_main, "_run_iterative", autospec=True, spec_set=True)
+    def test_iterative_mode_not_entered_for_missing_command(
+        self, mock_iterative: mock.MagicMock
+    ) -> None:
+        err_buf = io.StringIO()
+        rc = fx_main.main(
+            ["-i", "totally-nonexistent-cmd"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=io.StringIO(),
+            stderr=err_buf,
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn(
+            "ERROR: Cannot find executable for totally-nonexistent-cmd.",
+            err_buf.getvalue(),
+        )
+        self.assertEqual(mock_iterative.call_count, 0)
+
+    def test_legacy_script_enoexec_bash_fallback_and_binary_rejection(
+        self,
+    ) -> None:
+        # Indented shebang (causes kernel ENOEXEC) runs via bash fallback matching scripts/fx.
+        indented_script = (
+            self.fuchsia_dir / "tools" / "devshell" / "indented-cmd"
+        )
+        indented_script.write_text(
+            '  #!/bin/bash\n  if [[ "$1" == "ok" ]]; then echo "ENOEXEC_BASH_OK:$*"; fi\n',
+            encoding="utf-8",
+        )
+        indented_script.chmod(0o755)
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        rc = fx_main.main(
+            ["indented-cmd", "ok", "arg2"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=out_buf,
+            stderr=err_buf,
+        )
+        self.assertEqual(rc, 0, msg=err_buf.getvalue())
+        self.assertEqual(out_buf.getvalue().strip(), "ENOEXEC_BASH_OK:ok arg2")
+
+        # Binary file with NUL bytes returning ENOEXEC must NOT fall back to bash.
+        bad_bin = self.fuchsia_dir / "tools" / "devshell" / "corrupt-bin"
+        bad_bin.write_bytes(b"\x7fELF\x00\x00\x00\x00not-a-valid-binary")
+        bad_bin.chmod(0o755)
+        err_bin = io.StringIO()
+        rc_bin = fx_main.main(
+            ["corrupt-bin"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=io.StringIO(),
+            stderr=err_bin,
+        )
+        self.assertEqual(rc_bin, 126)
+        self.assertIn("ERROR: Failed to execute", err_bin.getvalue())
+
+    @mock.patch.object(
+        fx_main, "exec_legacy_fx", autospec=True, spec_set=True, return_value=0
+    )
+    def test_help_full_delegates_to_legacy_fx(
+        self, mock_help_full: mock.MagicMock
+    ) -> None:
+        # `fx help --full` still delegates cleanly to exec_legacy_fx until CL 2.
+        rc = fx_main.main(
+            ["help", "--full"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        self.assertEqual(rc, 0)
+        mock_help_full.assert_called_once_with(
+            self.fuchsia_dir, ("help", "--full")
+        )
+
+    @mock.patch.object(
+        fx_main, "exec_legacy_fx", autospec=True, spec_set=True, return_value=0
+    )
+    def test_unknown_command_handled_directly_without_legacy_fallback(
+        self, mock_legacy: mock.MagicMock
+    ) -> None:
+        build_script = self.fuchsia_dir / "tools" / "devshell" / "build"
+        build_script.write_text("#!/bin/bash\n", encoding="utf-8")
+        build_script.chmod(0o755)
+
+        stderr_typo = io.StringIO()
+        stderr_unknown = io.StringIO()
+        rc_typo = fx_main.main(
+            ["bild"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=io.StringIO(),
+            stderr=stderr_typo,
+        )
+        rc_unknown = fx_main.main(
+            ["nonexistent-cmd-xyz"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=io.StringIO(),
+            stderr=stderr_unknown,
+        )
+        self.assertEqual(rc_typo, 1)
+        self.assertEqual(rc_unknown, 1)
+        self.assertEqual(mock_legacy.call_count, 0)
+        self.assertEqual(
+            stderr_typo.getvalue(),
+            "ERROR: Command 'bild' not found. Did you mean 'build'?\n",
+        )
+        self.assertIn(
+            "ERROR: Cannot find executable for nonexistent-cmd-xyz.",
+            stderr_unknown.getvalue(),
+        )
 
 
 if __name__ == "__main__":

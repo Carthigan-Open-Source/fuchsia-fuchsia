@@ -414,6 +414,43 @@ class LocatorTests(unittest.TestCase):
             self.assertIn("KIND=legacy_fx_host_tool", proc_slashed.stdout)
             self.assertIn("MODE=legacy_host_tool", proc_slashed.stdout)
 
+    def test_resolve_rejects_path_traversal(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fuchsia_dir = Path(td)
+            self._write_exec(fuchsia_dir / "tools" / "devshell" / "real-cmd")
+            self._write_exec(
+                fuchsia_dir / "tools" / "devshell" / "contrib" / "sub-cmd"
+            )
+            self._write_exec(
+                fuchsia_dir
+                / "vendor"
+                / "acme"
+                / "scripts"
+                / "devshell"
+                / "v-cmd"
+            )
+            for bad_cmd in (
+                "",
+                ".",
+                "..",
+                "contrib/sub-cmd",
+                "../devshell/real-cmd",
+                "/bin/sh",
+            ):
+                self.assertEqual(
+                    locator.resolve_command(fuchsia_dir, bad_cmd).kind,
+                    locator.CommandKind.NOT_FOUND,
+                    msg=f"Expected NOT_FOUND for cmd_name={bad_cmd!r}",
+                )
+            for bad_vendor in ("", ".", "..", "acme/..", "../tools"):
+                self.assertEqual(
+                    locator.resolve_command(
+                        fuchsia_dir, "v-cmd", vendor_name=bad_vendor
+                    ).kind,
+                    locator.CommandKind.NOT_FOUND,
+                    msg=f"Expected NOT_FOUND for vendor_name={bad_vendor!r}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

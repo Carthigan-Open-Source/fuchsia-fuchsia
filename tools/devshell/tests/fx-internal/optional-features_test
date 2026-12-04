@@ -17,6 +17,7 @@ BT_FILE_DEPS=(
   "tools/devshell/fx_cli/metadata.py"
   "tools/devshell/fx_cli/metrics.py"
   "tools/devshell/fx_cli/registry.py"
+  "tools/devshell/fx_cli/suggestions.py"
   "tools/devshell/lib/fx-cmd-locator.sh"
   "tools/devshell/lib/fx-optional-features.sh"
   "tools/devshell/lib/generate-ssh-config.sh"

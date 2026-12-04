@@ -140,6 +140,12 @@ def resolve_command(
     *,
     registered_only: bool = False,
 ) -> ResolvedCommand:
+    if not cmd_name or "/" in cmd_name or cmd_name in (".", ".."):
+        return ResolvedCommand.not_found()
+    if vendor_name is not None and (
+        not vendor_name or "/" in vendor_name or vendor_name in (".", "..")
+    ):
+        return ResolvedCommand.not_found()
     vendor_root = fuchsia_dir / "vendor"
 
     # Level 1: Vendor registered tools

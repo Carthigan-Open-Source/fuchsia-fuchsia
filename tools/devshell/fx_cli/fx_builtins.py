@@ -13,7 +13,7 @@ import platform
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TextIO
 
 import builder
@@ -212,18 +212,27 @@ def _resolve_legacy_help_path(exec_path: pathlib.Path) -> pathlib.Path:
 
 
 _PLATFORM_ASSIGN_RE = re.compile(r'^readonly\s+([A-Z0-9_]+)="([^"]+)"')
-_PLATFORM_APPEND_RE = re.compile(r'^PREBUILT_ALL_PATHS\+="([^"]+)"')
+_PLATFORM_APPEND_RE = re.compile(r'^(PREBUILT_(?:ALL|TOOL)_PATHS)\+="([^"]+)"')
 _PLATFORM_VAR_REF_RE = re.compile(r"\$\{([A-Z0-9_]+)\}")
 
 
-def _parse_prebuilt_all_paths(
-    text: str, fuchsia_dir: pathlib.Path, host_platform: str
-) -> str:
+def _parse_platform_vars(
+    text: str,
+    fuchsia_dir: pathlib.Path,
+    host_os: str,
+    host_cpu: str,
+) -> Mapping[str, str]:
+    host_platform = f"{host_os}-{host_cpu}"
     env_vars: dict[str, str] = {
         "FUCHSIA_DIR": str(fuchsia_dir),
+        "HOST_OS": host_os,
+        "HOST_CPU": host_cpu,
         "HOST_PLATFORM": host_platform,
     }
-    parts: list[str] = []
+    appended: dict[str, list[str]] = {
+        "PREBUILT_ALL_PATHS": [],
+        "PREBUILT_TOOL_PATHS": [],
+    }
     for raw_line in text.splitlines():
         line = raw_line.strip()
         m_assign = _PLATFORM_ASSIGN_RE.match(line)
@@ -236,33 +245,49 @@ def _parse_prebuilt_all_paths(
             continue
         m_append = _PLATFORM_APPEND_RE.match(line)
         if m_append:
-            parts.append(
+            var_name, val_template = m_append.groups()
+            appended[var_name].append(
                 _PLATFORM_VAR_REF_RE.sub(
-                    lambda m: env_vars.get(m.group(1), ""), m_append.group(1)
+                    lambda m: env_vars.get(m.group(1), ""), val_template
                 )
             )
-    return "".join(parts)
+    for var_name, parts in appended.items():
+        if parts:
+            env_vars[var_name] = "".join(parts)
+    return env_vars
+
+
+def compute_platform_vars(fuchsia_dir: pathlib.Path) -> Mapping[str, str]:
+    """Compute platform and PREBUILT_* variables from tools/devshell/lib/platform.sh."""
+    host_os = "mac" if sys.platform == "darwin" else "linux"
+    machine = platform.machine()
+    host_cpu = "arm64" if machine in ("aarch64", "arm64") else "x64"
+    text = _read_lib_text(fuchsia_dir, "platform.sh")
+    parsed: Mapping[str, str]
+    if text:
+        parsed = _parse_platform_vars(text, fuchsia_dir, host_os, host_cpu)
+    else:
+        parsed = {}
+    if not parsed.get("PREBUILT_ALL_PATHS") and fuchsia_dir is not None:
+        fallback_text = _read_lib_text(None, "platform.sh")
+        if fallback_text:
+            fallback_parsed = _parse_platform_vars(
+                fallback_text, fuchsia_dir, host_os, host_cpu
+            )
+            parsed = {**fallback_parsed, **parsed}
+    if not parsed:
+        return {
+            "FUCHSIA_DIR": str(fuchsia_dir),
+            "HOST_OS": host_os,
+            "HOST_CPU": host_cpu,
+            "HOST_PLATFORM": f"{host_os}-{host_cpu}",
+        }
+    return parsed
 
 
 def compute_prebuilt_all_paths(fuchsia_dir: pathlib.Path) -> str:
     """Compute the colon-separated PREBUILT_ALL_PATHS list from tools/devshell/lib/platform.sh."""
-    host_os = "mac" if sys.platform == "darwin" else "linux"
-    machine = platform.machine()
-    host_cpu = "arm64" if machine in ("aarch64", "arm64") else "x64"
-    host_platform = f"{host_os}-{host_cpu}"
-    text = _read_lib_text(fuchsia_dir, "platform.sh")
-    parsed = (
-        _parse_prebuilt_all_paths(text, fuchsia_dir, host_platform)
-        if text
-        else ""
-    )
-    if not parsed and fuchsia_dir is not None:
-        fallback_text = _read_lib_text(None, "platform.sh")
-        if fallback_text:
-            parsed = _parse_prebuilt_all_paths(
-                fallback_text, fuchsia_dir, host_platform
-            )
-    return parsed
+    return compute_platform_vars(fuchsia_dir).get("PREBUILT_ALL_PATHS", "")
 
 
 @builtin("get-src-dir")

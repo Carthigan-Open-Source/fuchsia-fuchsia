@@ -78,6 +78,7 @@ if (is_host) {
       "metadata.py",
       "metrics.py",
       "registry.py",
+      "suggestions.py",
       "test_utils.py",
     ]
     libraries = [ ":build_scripts_lock_utils_pyz_lib" ]
@@ -114,6 +115,27 @@ if (is_host) {
       "registry.py",
     ]
   }
+
+  python_host_test("suggestions_test") {
+    main_source = "suggestions_test.py"
+    sources = [
+      "__init__.py",
+      "builder.py",
+      "fx_builtins.py",
+      "locator.py",
+      "metadata.py",
+      "registry.py",
+      "suggestions.py",
+    ]
+    libraries = [ ":build_scripts_lock_utils_pyz_lib" ]
+    data_package_name = "data"
+    data_sources = [
+      "//tools/devshell/lib/agent_session_ids.txt",
+      "//tools/devshell/lib/agents.txt",
+      "//tools/devshell/lib/fx-optional-features.sh",
+      "//tools/devshell/lib/platform.sh",
+    ]
+  }
 }
 
 group("tests") {
@@ -125,5 +147,6 @@ group("tests") {
     ":main_test($host_toolchain)",
     ":metrics_test($host_toolchain)",
     ":registry_test($host_toolchain)",
+    ":suggestions_test($host_toolchain)",
   ]
 }

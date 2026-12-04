@@ -861,6 +861,16 @@ class BuiltinsTest(unittest.TestCase):
             fx_builtins.compute_prebuilt_all_paths(self.fuchsia_dir),
             cp.stdout,
         )
+        platform_vars = fx_builtins.compute_platform_vars(self.fuchsia_dir)
+        self.assertEqual(platform_vars["FUCHSIA_DIR"], str(self.fuchsia_dir))
+        self.assertEqual(
+            platform_vars["PREBUILT_3P_DIR"],
+            f"{self.fuchsia_dir}/prebuilt/third_party",
+        )
+        self.assertTrue(
+            platform_vars["PREBUILT_PYTHON3"].endswith("/bin/python3")
+        )
+        self.assertTrue(platform_vars["PREBUILT_TOOL_PATHS"])
 
 
 if __name__ == "__main__":

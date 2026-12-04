@@ -19,6 +19,7 @@ filegroup(
         "metadata.py",
         "metrics.py",
         "registry.py",
+        "suggestions.py",
         "//tools/devshell/lib:agent_session_ids.txt",
         "//tools/devshell/lib:agents.txt",
         "//tools/devshell/lib:fx-optional-features.sh",
@@ -126,6 +127,30 @@ host_py_test(
 )
 
 host_py_test(
+    name = "suggestions_test",
+    srcs = [
+        "__init__.py",
+        "builder.py",
+        "fx_builtins.py",
+        "locator.py",
+        "metadata.py",
+        "registry.py",
+        "suggestions.py",
+        "suggestions_test.py",
+    ],
+    data = [
+        "//tools/devshell/lib:agent_session_ids.txt",
+        "//tools/devshell/lib:agents.txt",
+        "//tools/devshell/lib:fx-optional-features.sh",
+        "//tools/devshell/lib:platform.sh",
+    ],
+    imports = ["."],
+    main = "suggestions_test.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//build/scripts:lock_utils"],
+)
+
+host_py_test(
     name = "main_test",
     srcs = [
         "__init__.py",
@@ -137,6 +162,7 @@ host_py_test(
         "metadata.py",
         "metrics.py",
         "registry.py",
+        "suggestions.py",
         "test_utils.py",
     ],
     data = [
