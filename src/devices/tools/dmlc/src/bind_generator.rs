@@ -5,7 +5,6 @@
 use crate::parser::DmlBind;
 use anyhow::anyhow;
 use serde_json::Value;
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 fn shorthand_for_rule_key(key: &str) -> Option<&'static str> {
@@ -18,19 +17,15 @@ fn shorthand_for_rule_key(key: &str) -> Option<&'static str> {
         "fuchsia.pci.CLASS" => Some("pci: { class: ... }"),
         "fuchsia.pci.SUBCLASS" => Some("pci: { subclass: ... }"),
         "fuchsia.pci.INTERFACE" => Some("pci: { interface: ... }"),
-        "fuchsia.pci.TOPO" => Some("pci: { topo: ... }"),
         "fuchsia.usb.VID" => Some("usb: { vid: ... }"),
         "fuchsia.usb.PID" => Some("usb: { pid: ... }"),
         "fuchsia.usb.CLASS" => Some("usb: { class: ... }"),
         "fuchsia.usb.SUBCLASS" => Some("usb: { subclass: ... }"),
         "fuchsia.usb.PROTOCOL" => Some("usb: { protocol: ... }"),
-        "fuchsia.sdio.FUNCTION" => Some("sdio: { function: ... }"),
         "fuchsia.acpi.HID" => Some("acpi: { hid: ... }"),
         "fuchsia.acpi.FIRST_CID" => Some("acpi: { first_cid: ... }"),
         "fuchsia.acpi.BUS_TYPE" => Some("acpi: { bus_type: ... }"),
         "fuchsia.NAME" => Some("node_name: ... (or match_name: true)"),
-        "fuchsia.ID" => Some("id: ..."),
-        "fuchsia.nand.CLASS" => Some("nand: ..."),
         _ => None,
     }
 }
@@ -225,25 +220,14 @@ fn string_property_cond(key: &str, val: &Value) -> Result<Cond, anyhow::Error> {
     property_cond_with(key, val, format_quoted_string_val)
 }
 
-fn get_effective_protocol(bind: &DmlBind) -> Option<Cow<'_, Value>> {
-    if let Some(proto) = &bind.protocol {
-        Some(Cow::Borrowed(proto))
-    } else {
-        bind.usb
-            .as_ref()
-            .and_then(|u| u.bind_protocol.as_ref())
-            .map(|bp| Cow::Owned(Value::String(bp.clone())))
-    }
-}
-
 fn collect_bind_conds(
     bind: &DmlBind,
     trigger: Option<&TriggerKind>,
 ) -> Result<Vec<Cond>, anyhow::Error> {
     let mut conds = Vec::new();
     if !matches!(trigger, Some(TriggerKind::Protocol(_))) {
-        if let Some(proto) = get_effective_protocol(bind) {
-            conds.push(property_cond("fuchsia.BIND_PROTOCOL", &proto)?);
+        if let Some(proto) = &bind.protocol {
+            conds.push(property_cond("fuchsia.BIND_PROTOCOL", proto)?);
         } else if let Some(banjo) = &bind.banjo {
             conds.push(Cond::Eq { key: "fuchsia.BIND_PROTOCOL".to_string(), value: banjo.clone() });
         }
@@ -282,9 +266,6 @@ fn collect_bind_conds(
         }
         if let Some(interface) = &pci.interface {
             conds.push(property_cond("fuchsia.pci.INTERFACE", interface)?);
-        }
-        if let Some(topo) = &pci.topo {
-            conds.push(property_cond("fuchsia.pci.TOPO", topo)?);
         }
     }
     if let Some(usb) = &bind.usb {
@@ -340,11 +321,6 @@ fn collect_bind_conds(
     if !matches!(trigger, Some(TriggerKind::Id(_))) {
         if let Some(id) = &bind.id {
             conds.push(property_cond("fuchsia.ID", id)?);
-        }
-    }
-    if !matches!(trigger, Some(TriggerKind::Nand(_))) {
-        if let Some(nand) = &bind.nand {
-            conds.push(property_cond("fuchsia.nand.CLASS", nand)?);
         }
     }
     if let Some(rules) = &bind.rules {
@@ -475,7 +451,6 @@ enum TriggerKind {
     AcpiHid(String),
     AcpiBusType(String),
     Id(String),
-    Nand(String),
     Rule(String, Value, String),
 }
 
@@ -496,7 +471,6 @@ impl TriggerKind {
             TriggerKind::AcpiHid(_) => "fuchsia.acpi.HID",
             TriggerKind::AcpiBusType(_) => "fuchsia.acpi.BUS_TYPE",
             TriggerKind::Id(_) => "fuchsia.ID",
-            TriggerKind::Nand(_) => "fuchsia.nand.CLASS",
             TriggerKind::Rule(k, _, _) => k.as_str(),
         }
     }
@@ -517,7 +491,6 @@ impl TriggerKind {
             | TriggerKind::AcpiHid(s)
             | TriggerKind::AcpiBusType(s)
             | TriggerKind::Id(s)
-            | TriggerKind::Nand(s)
             | TriggerKind::Rule(_, _, s) => s,
         }
     }
@@ -564,11 +537,11 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
     if let Some(Value::String(s)) = &alt.compat {
         return Ok(Some(TriggerKind::Compat(format!("fuchsia.COMPATIBLE == \"{}\"", s))));
     }
-    if let Some(proto) = get_effective_protocol(alt) {
-        if is_single_bind_value(&proto) {
+    if let Some(proto) = &alt.protocol {
+        if is_single_bind_value(proto) {
             return Ok(Some(TriggerKind::Protocol(format!(
                 "fuchsia.BIND_PROTOCOL == {}",
-                format_bind_val(&proto)?
+                format_bind_val(proto)?
             ))));
         }
     } else if let Some(banjo) = &alt.banjo {
@@ -643,14 +616,6 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
         && is_single_bind_value(id)
     {
         return Ok(Some(TriggerKind::Id(format!("fuchsia.ID == {}", format_bind_val(id)?))));
-    }
-    if let Some(nand) = &alt.nand
-        && is_single_bind_value(nand)
-    {
-        return Ok(Some(TriggerKind::Nand(format!(
-            "fuchsia.nand.CLASS == {}",
-            format_bind_val(nand)?
-        ))));
     }
     if let Some(rules) = &alt.rules {
         let mut sorted_rules: Vec<_> = rules.iter().collect();
@@ -745,7 +710,7 @@ pub fn generate_bind_file(
     let is_composite = primary.is_some() || !additional_parents.is_empty();
 
     if is_composite {
-        let comp_name = bind.composite_name.as_deref().unwrap_or(driver_name).replace("-", "_");
+        let comp_name = driver_name.replace("-", "_");
         content.push_str(&format!("composite {};\n\n", comp_name));
         content.push_str("using fuchsia;\n\n");
 
@@ -974,25 +939,6 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_bind_file_composite_name_override() {
-        let bind = DmlBind {
-            composite_name: Some("custom_composite_name".to_string()),
-            ..Default::default()
-        };
-        let primary = PrimaryParent {
-            node: "pdev".to_string(),
-            bind: DmlBind {
-                compat: Some(Value::String("fuchsia,custom".to_string())),
-                ..Default::default()
-            },
-        };
-
-        let content =
-            generate_bind_file("original_driver_name", &bind, Some(&primary), &[], "2026").unwrap();
-        assert!(content.contains("composite custom_composite_name;\n"));
-    }
-
-    #[test]
     fn test_generate_bind_file_non_equality_rule() {
         let mut rules = std::collections::HashMap::new();
         let mut neq_map = serde_json::Map::new();
@@ -1070,7 +1016,6 @@ mod tests {
                 class: Some(Value::String("0x01".to_string())),
                 subclass: Some(Value::String("0x02".to_string())),
                 interface: Some(Value::String("0x03".to_string())),
-                topo: Some(Value::String("0x05".to_string())),
             }),
             ..Default::default()
         };
@@ -1080,7 +1025,6 @@ mod tests {
         assert!(content.contains("fuchsia.pci.CLASS == 0x01;\n"));
         assert!(content.contains("fuchsia.pci.SUBCLASS == 0x02;\n"));
         assert!(content.contains("fuchsia.pci.INTERFACE == 0x03;\n"));
-        assert!(content.contains("fuchsia.pci.TOPO == 0x05;\n"));
     }
 
     #[test]
@@ -1110,7 +1054,6 @@ mod tests {
                 class: Some(Value::String("0x01".to_string())),
                 subclass: Some(Value::String("0x02".to_string())),
                 protocol: Some(Value::Number(0.into())),
-                bind_protocol: None,
             }),
             ..Default::default()
         };
@@ -1192,23 +1135,6 @@ mod tests {
         };
         let content = generate_bind_file("usb_driver", &bind, None, &[], "2026").unwrap();
         assert!(content.contains("if fuchsia.usb.VID == fuchsia.usb.VID.GOOGLE {\n    fuchsia.usb.PID == 0x1234;\n} else {\n    fuchsia.usb.PID == 0x5678;\n    fuchsia.usb.CLASS == 0x03;\n}"));
-    }
-
-    #[test]
-    fn test_generate_bind_file_usb_bind_protocol() {
-        let bind = DmlBind {
-            usb: Some(crate::parser::UsbBind {
-                bind_protocol: Some("fuchsia.usb.BIND_PROTOCOL.INTERFACE".to_string()),
-                class: Some(Value::String("0x01".to_string())),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let content = generate_bind_file("usb_driver", &bind, None, &[], "2026").unwrap();
-        assert!(
-            content.contains("fuchsia.BIND_PROTOCOL == fuchsia.usb.BIND_PROTOCOL.INTERFACE;\n")
-        );
-        assert!(content.contains("fuchsia.usb.CLASS == 0x01;\n"));
     }
 
     #[test]
@@ -1369,7 +1295,7 @@ mod tests {
     fn test_generate_bind_file_one_of_alternative_without_condition_errors() {
         // A non-last alternative without a single-valued property cannot be a branch condition.
         let bind: DmlBind = serde_json::from_value(serde_json::json!({
-            "one_of": [ { "id": ["a", "b"] }, { "nand": "c" } ],
+            "one_of": [ { "id": ["a", "b"] }, { "compat": "vendor,c" } ],
         }))
         .unwrap();
         let err = generate_bind_file("no_cond", &bind, None, &[], "2026").unwrap_err().to_string();
@@ -1428,28 +1354,26 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_bind_file_id_nand_and_one_of() {
+    fn test_generate_bind_file_id_and_one_of() {
         let bind: DmlBind = serde_json::from_value(serde_json::json!({
             "id": "fuchsia.test.ID.PRIMARY",
-            "nand": "fuchsia.nand.CLASS.PARTMAP",
         }))
         .unwrap();
         let content = generate_bind_file("shorthand_driver", &bind, None, &[], "2026").unwrap();
-        let expected = "fuchsia.ID == fuchsia.test.ID.PRIMARY;\nfuchsia.nand.CLASS == fuchsia.nand.CLASS.PARTMAP;\n";
+        let expected = "fuchsia.ID == fuchsia.test.ID.PRIMARY;\n";
         assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
 
         let one_of_bind: DmlBind = serde_json::from_value(serde_json::json!({
             "one_of": [
                 { "compat": "vendor,sensor", "id": [1, 2] },
                 { "id": "fuchsia.test.ID.PRIMARY" },
-                { "nand": "fuchsia.nand.CLASS.BBS" },
-                { "nand": ["fuchsia.nand.CLASS.FTL", "fuchsia.nand.CLASS.TEST"] },
+                { "rules": { "fuchsia.nand.CLASS": ["fuchsia.nand.CLASS.FTL", "fuchsia.nand.CLASS.TEST"] } },
             ]
         }))
         .unwrap();
         let one_of_content =
             generate_bind_file("shorthand_one_of", &one_of_bind, None, &[], "2026").unwrap();
-        let expected_one_of = "if fuchsia.COMPATIBLE == \"vendor,sensor\" {\n    accept fuchsia.ID {\n      1,\n      2,\n    }\n} else if fuchsia.ID == fuchsia.test.ID.PRIMARY {\n    true;\n} else if fuchsia.nand.CLASS == fuchsia.nand.CLASS.BBS {\n    true;\n} else {\n    accept fuchsia.nand.CLASS {\n      fuchsia.nand.CLASS.FTL,\n      fuchsia.nand.CLASS.TEST,\n    }\n}\n";
+        let expected_one_of = "if fuchsia.COMPATIBLE == \"vendor,sensor\" {\n    accept fuchsia.ID {\n      1,\n      2,\n    }\n} else if fuchsia.ID == fuchsia.test.ID.PRIMARY {\n    true;\n} else {\n    accept fuchsia.nand.CLASS {\n      fuchsia.nand.CLASS.FTL,\n      fuchsia.nand.CLASS.TEST,\n    }\n}\n";
         assert!(
             one_of_content.ends_with(expected_one_of),
             "Expected:\n{expected_one_of}\n\nGot:\n{one_of_content}"
@@ -1580,9 +1504,13 @@ mod tests {
             serde_json::json!({ "did": 1 }),
             serde_json::json!({ "instance_id": 1 }),
             serde_json::json!({ "name": "comp" }),
+            serde_json::json!({ "composite_name": "comp" }),
+            serde_json::json!({ "nand": "fuchsia.nand.CLASS.FTL" }),
             serde_json::json!({ "primary": { "node": "pdev" } }),
             serde_json::json!({ "pci": { "bogus": 1 } }),
+            serde_json::json!({ "pci": { "topo": "0x0000aa" } }),
             serde_json::json!({ "usb": { "bogus": 1 } }),
+            serde_json::json!({ "usb": { "bind_protocol": "fuchsia.usb.BIND_PROTOCOL.FUNCTION" } }),
             serde_json::json!({ "acpi": { "bogus": 1 } }),
             serde_json::json!({ "sdio": { "bogus": 1 } }),
             serde_json::json!({ "sdio": { "vid": "0x02d0" } }),
@@ -1604,19 +1532,15 @@ mod tests {
             ("fuchsia.pci.CLASS", "pci: { class: ... }"),
             ("fuchsia.pci.SUBCLASS", "pci: { subclass: ... }"),
             ("fuchsia.pci.INTERFACE", "pci: { interface: ... }"),
-            ("fuchsia.pci.TOPO", "pci: { topo: ... }"),
             ("fuchsia.usb.VID", "usb: { vid: ... }"),
             ("fuchsia.usb.PID", "usb: { pid: ... }"),
             ("fuchsia.usb.CLASS", "usb: { class: ... }"),
             ("fuchsia.usb.SUBCLASS", "usb: { subclass: ... }"),
             ("fuchsia.usb.PROTOCOL", "usb: { protocol: ... }"),
-            ("fuchsia.sdio.FUNCTION", "sdio: { function: ... }"),
             ("fuchsia.acpi.HID", "acpi: { hid: ... }"),
             ("fuchsia.acpi.FIRST_CID", "acpi: { first_cid: ... }"),
             ("fuchsia.acpi.BUS_TYPE", "acpi: { bus_type: ... }"),
             ("fuchsia.NAME", "node_name: ... (or match_name: true)"),
-            ("fuchsia.ID", "id: ..."),
-            ("fuchsia.nand.CLASS", "nand: ..."),
         ];
 
         for (key, expected_shorthand) in cases {
@@ -1631,6 +1555,20 @@ mod tests {
                 key, expected_shorthand
             );
             assert_eq!(err, expected, "Mismatch for key {key}");
+        }
+
+        // Removed/relaxed keys are allowed in `rules`.
+        for allowed_key in
+            ["fuchsia.pci.TOPO", "fuchsia.sdio.FUNCTION", "fuchsia.ID", "fuchsia.nand.CLASS"]
+        {
+            let mut rules = HashMap::new();
+            rules.insert(allowed_key.to_string(), Value::Number(1.into()));
+            let bind = DmlBind { rules: Some(rules), ..Default::default() };
+            let content = generate_bind_file("allowed_rule", &bind, None, &[], "2026").unwrap();
+            assert!(
+                content.contains(&format!("{allowed_key} == 1;\n")),
+                "Expected {allowed_key} rule in:\n{content}"
+            );
         }
     }
 
@@ -1655,7 +1593,7 @@ mod tests {
             node: "pdev".to_string(),
             bind: serde_json::from_value(serde_json::json!({
                 "one_of": [
-                    { "rules": { "fuchsia.ID": 2 } },
+                    { "rules": { "fuchsia.usb.VID": "0x18d1" } },
                     { "compat": "vendor,dev" },
                 ],
             }))
@@ -1665,35 +1603,35 @@ mod tests {
             generate_bind_file("test", &DmlBind::default(), Some(&primary_one_of), &[], "2026")
                 .unwrap_err()
                 .to_string();
-        assert!(err.contains("id: ..."), "{err}");
+        assert!(err.contains("usb: { vid: ... }"), "{err}");
 
         // 3. Inside top-level one_of
         let top_one_of: DmlBind = serde_json::from_value(serde_json::json!({
             "one_of": [
-                { "rules": { "fuchsia.nand.CLASS": "fuchsia.nand.CLASS.FTL" } },
+                { "rules": { "fuchsia.acpi.HID": "PNP0501" } },
                 { "compat": "vendor,dev" },
             ]
         }))
         .unwrap();
         let err =
             generate_bind_file("test", &top_one_of, None, &[], "2026").unwrap_err().to_string();
-        assert!(err.contains("nand: ..."), "{err}");
+        assert!(err.contains("acpi: { hid: ... }"), "{err}");
 
         // 4. Inside additional_parents
         let parent_bind: DmlBind = serde_json::from_value(serde_json::json!({
-            "rules": { "fuchsia.sdio.FUNCTION": 1 }
+            "rules": { "fuchsia.NAME": "gpio-reset" }
         }))
         .unwrap();
         let additional = vec![AdditionalParentInfo {
-            parent_name: "sdio-function-1".to_string(),
-            service_name: Some("fuchsia.hardware.sdio.Service".to_string()),
+            parent_name: "gpio-reset".to_string(),
+            service_name: Some("fuchsia.hardware.gpio.Service".to_string()),
             optional: false,
             bind: Some(parent_bind),
         }];
         let err = generate_bind_file("test", &DmlBind::default(), None, &additional, "2026")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("sdio: { function: ... }"), "{err}");
+        assert!(err.contains("node_name: ... (or match_name: true)"), "{err}");
     }
 
     #[test]

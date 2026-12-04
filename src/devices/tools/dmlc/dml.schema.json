@@ -202,7 +202,7 @@
         },
         "PciBind": {
             "type": "object",
-            "description": "PCI bus bind rules matching vendor, device, class, subclass, interface, and topology.",
+            "description": "PCI bus bind rules matching vendor, device, class, subclass, and interface.",
             "properties": {
                 "vid": {
                     "$ref": "#/definitions/RuleValue",
@@ -223,10 +223,6 @@
                 "interface": {
                     "$ref": "#/definitions/RuleValue",
                     "description": "PCI Programming Interface Code (e.g. '0x01'). Matches fuchsia.pci.INTERFACE."
-                },
-                "topo": {
-                    "$ref": "#/definitions/RuleValue",
-                    "description": "PCI Bus Topology (e.g. '0x05'). Matches fuchsia.pci.TOPO."
                 }
             },
             "additionalProperties": false
@@ -254,10 +250,6 @@
                 "protocol": {
                     "$ref": "#/definitions/RuleValue",
                     "description": "USB Protocol Code (e.g. 0). Matches fuchsia.usb.PROTOCOL."
-                },
-                "bind_protocol": {
-                    "type": "string",
-                    "description": "USB Bind Protocol (e.g. 'fuchsia.usb.BIND_PROTOCOL.INTERFACE'). Matches fuchsia.BIND_PROTOCOL."
                 }
             },
             "additionalProperties": false
@@ -340,10 +332,6 @@
                     "$ref": "#/definitions/RuleValue",
                     "description": "Device identifier rule (fuchsia.ID)."
                 },
-                "nand": {
-                    "$ref": "#/definitions/RuleValue",
-                    "description": "NAND class rule (fuchsia.nand.CLASS)."
-                },
                 "one_of": {
                     "type": "array",
                     "description": "Conditional branching alternative bind rules (emits 'if ... else if ... else ...'). Requires at least two alternatives; nesting is not supported.",
@@ -358,10 +346,6 @@
                     "additionalProperties": {
                         "$ref": "#/definitions/RuleValue"
                     }
-                },
-                "composite_name": {
-                    "type": "string",
-                    "description": "Composite bind name override."
                 }
             },
             "additionalProperties": false
@@ -397,15 +381,8 @@
                     }
                 },
                 "bind": {
-                    "description": "Structured bind rules for non-composite drivers, or (driver manifests only) false for a driver without bind rules (no bind file is generated and the CML has no 'program.bind'; requires 'disable_autobind = true' on the GN fuchsia_driver_dml target or 'disable_autobind = True' on the Bazel dml_outputs target). Note: string bind file paths are not supported.",
-                    "oneOf": [
-                        {
-                            "$ref": "#/definitions/DmlBind"
-                        },
-                        {
-                            "const": false
-                        }
-                    ]
+                    "$ref": "#/definitions/DmlBind",
+                    "description": "Structured bind rules for non-composite drivers. Note: string bind file paths are not supported."
                 },
                 "driver_name": {
                     "type": "string",
@@ -458,10 +435,6 @@
                 "bind": {
                     "$ref": "#/definitions/DmlBind",
                     "description": "Inline bind rules for this composite parent node."
-                },
-                "requirements": {
-                    "$ref": "#/definitions/DmlBind",
-                    "description": "Alias for bind."
                 },
                 "from": {
                     "type": "string",

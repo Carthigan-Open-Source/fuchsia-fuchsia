@@ -20,8 +20,7 @@ board FIDL binaries, and auto-generated C++ / Rust metadata parser libraries.
 * **Unified Manifests**: Define component lifecycle, service capabilities, and hardware bind rules in one file.
 * **Hardware Bus Blocks**: Native support for **Platform Bus**, **PCI**, **USB**, **ACPI**, and **Devicetree**.
 * **Composite Binding**: Automatic parent node binding, optional parents, and `match_name: true` matching.
-* **Conditional Branching**: Declarative `one_of` branches (which can be nested), `accept` value lists, and `neq` inequality rules (a single value or a list).
-* **Drivers Without Bind Rules**: `program: { bind: false }` omits `program.bind` from the CML (pair it with `disable_autobind = true` on the GN `fuchsia_driver_dml` target or `disable_autobind = True` on the Bazel `dml_outputs` target).
+* **Conditional Branching**: Declarative `one_of` branches, `accept` value lists, and `neq` inequality rules (a single value or a list).
 * **Default Shards**: The generated CML includes `syslog/client.shard.cml` and, unless `include_inspect: false` is set, `inspect/client.shard.cml`.
 * **Automatic Init Step Filtering**: Automatically filters init step services (`fuchsia.gpio.Init`, etc.) out of runtime CML while still generating `fuchsia.Service` bind rules.
 * **Schema-Driven Metadata Parsers**: Auto-generates type-safe C++ and Rust parsers from embedded Draft-07 JSON Schemas.
@@ -37,10 +36,10 @@ src/devices/tools/dmlc/dml.schema.json
 ```
 
 It is a Draft-07 JSON Schema providing syntax definitions and editor autocomplete for:
-* Driver manifests (`name`, `program`, `use`, `capabilities`, `expose`, `include`, `config`)
+* Driver manifests (`name`, `program`, `use`, `capabilities`, `expose`, `include`)
 * Board manifests (`children`, `offer`, `metadata_mappings`)
 * Bus blocks (`pci`, `usb`, `acpi`)
-* Composite parents and inline bind blocks (`bind`, `requirements`)
+* Composite parents and inline bind blocks (`bind`)
 
 For full syntax reference, see the [DML Reference Documentation][dml-reference].
 

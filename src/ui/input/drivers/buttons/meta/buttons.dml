@@ -25,7 +25,7 @@
                         direct: { ref: "#/DirectGpioButton" },
                         matrix: { ref: "#/MatrixGpioButton" },
                     },
-                    oneOf: [
+                    one_of: [
                         [
                             "direct",
                             "matrix",

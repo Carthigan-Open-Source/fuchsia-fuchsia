@@ -223,7 +223,7 @@ pub struct PropertyDef {
     pub properties: Option<HashMap<String, PropertyDef>>,
     #[serde(default)]
     pub required: Option<Vec<String>>,
-    #[serde(default, alias = "oneOf")]
+    #[serde(default)]
     pub one_of: Option<OneOfList>,
     #[serde(default, rename = "enum")]
     pub enum_values: Option<Value>,
@@ -999,10 +999,10 @@ mod tests {
     id: { type: "string", max_size: 64 }
   },
   required: ["id"],
-  oneOf: [["direct", "matrix"]]
+  one_of: [["direct", "matrix"]]
 }"#;
         let prop: PropertyDef =
-            serde_json5::from_str(sample).expect("Failed to parse object with oneOf and required");
+            serde_json5::from_str(sample).expect("Failed to parse object with one_of and required");
         assert_eq!(prop.required, Some(vec!["id".to_string()]));
         assert_eq!(
             prop.one_of,
@@ -1041,7 +1041,7 @@ mod tests {
         );
         assert!(prop_1d.validate("obj_1d").is_ok());
 
-        // 2D format with oneOf on object PropertyDef
+        // 2D format on object PropertyDef
         let sample_2d = r#"{
   type: "object",
   properties: {
@@ -1050,7 +1050,7 @@ mod tests {
     opt_c: { type: "string", max_size: 10 },
     opt_d: { type: "string", max_size: 10 }
   },
-  oneOf: [
+  one_of: [
     ["opt_a", "opt_b"],
     ["opt_c", "opt_d"]
   ]

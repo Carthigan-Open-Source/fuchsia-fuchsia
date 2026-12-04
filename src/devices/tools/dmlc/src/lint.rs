@@ -61,8 +61,8 @@ const BOARD_CHILD_FIELDS: &[&str] =
 const BOARD_IOMMU_FIELDS: &[&str] = &["name", "arm_smmu", "stub_iommu"];
 
 /// Valid fields on bus shorthand structs in `src/devices/tools/dmlc/src/parser.rs`.
-const PCI_BIND_FIELDS: &[&str] = &["vid", "did", "class", "subclass", "interface", "topo"];
-const USB_BIND_FIELDS: &[&str] = &["vid", "pid", "class", "subclass", "protocol", "bind_protocol"];
+const PCI_BIND_FIELDS: &[&str] = &["vid", "did", "class", "subclass", "interface"];
+const USB_BIND_FIELDS: &[&str] = &["vid", "pid", "class", "subclass", "protocol"];
 const SDIO_BIND_FIELDS: &[&str] = &["function"];
 const ACPI_BIND_FIELDS: &[&str] = &["hid", "first_cid", "bus_type"];
 
@@ -185,7 +185,7 @@ enum ShorthandLocation {
     Top(&'static str),
     /// Nested field inside a bus sub-object (e.g. `pci.vid`, `usb.vid`).
     Nested(&'static str, &'static str),
-    /// `protocol` (also occupied by `banjo` or `usb.bind_protocol`).
+    /// `protocol` (also occupied by `banjo`).
     Protocol,
     /// `node_name` (also occupied by `match_name: true`).
     NodeName,
@@ -204,11 +204,7 @@ impl ShorthandLocation {
         match self {
             Self::Top(field) => has_field(bind_obj, field),
             Self::Nested(parent, child) => has_nested(parent, child),
-            Self::Protocol => {
-                has_field(bind_obj, "protocol")
-                    || has_field(bind_obj, "banjo")
-                    || has_nested("usb", "bind_protocol")
-            }
+            Self::Protocol => has_field(bind_obj, "protocol") || has_field(bind_obj, "banjo"),
             Self::NodeName => {
                 has_field(bind_obj, "node_name")
                     || bind_obj.get("match_name") == Some(&Value::Bool(true))
@@ -276,11 +272,6 @@ fn shorthand_for_rule_key(key: &str) -> Option<ShorthandSpec> {
             ShorthandLocation::Nested("pci", "interface"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.pci.TOPO" => Some(ShorthandSpec::new(
-            "pci: { topo: ... }",
-            ShorthandLocation::Nested("pci", "topo"),
-            ShorthandValueKind::RuleValue,
-        )),
         "fuchsia.usb.VID" => Some(ShorthandSpec::new(
             "usb: { vid: ... }",
             ShorthandLocation::Nested("usb", "vid"),
@@ -306,11 +297,6 @@ fn shorthand_for_rule_key(key: &str) -> Option<ShorthandSpec> {
             ShorthandLocation::Nested("usb", "protocol"),
             ShorthandValueKind::RuleValue,
         )),
-        "fuchsia.sdio.FUNCTION" => Some(ShorthandSpec::new(
-            "sdio: { function: ... }",
-            ShorthandLocation::Nested("sdio", "function"),
-            ShorthandValueKind::RuleValue,
-        )),
         "fuchsia.acpi.HID" => Some(ShorthandSpec::new(
             "acpi: { hid: ... }",
             ShorthandLocation::Nested("acpi", "hid"),
@@ -329,16 +315,6 @@ fn shorthand_for_rule_key(key: &str) -> Option<ShorthandSpec> {
         "fuchsia.NAME" => Some(ShorthandSpec::new(
             "node_name: ...",
             ShorthandLocation::NodeName,
-            ShorthandValueKind::RuleValue,
-        )),
-        "fuchsia.ID" => Some(ShorthandSpec::new(
-            "id: ...",
-            ShorthandLocation::Top("id"),
-            ShorthandValueKind::RuleValue,
-        )),
-        "fuchsia.nand.CLASS" => Some(ShorthandSpec::new(
-            "nand: ...",
-            ShorthandLocation::Top("nand"),
             ShorthandValueKind::RuleValue,
         )),
         _ => None,
@@ -512,8 +488,6 @@ impl<'a> Linter<'a> {
             );
         }
 
-        let name = root.get("name").and_then(|v| v.as_str());
-
         if let Some(includes) = root.get("include").and_then(|v| v.as_array()) {
             self.lint_include_common(includes);
         }
@@ -606,11 +580,11 @@ impl<'a> Linter<'a> {
         }
 
         if let Some(program) = root.get("program").and_then(|v| v.as_object()) {
-            self.lint_program_bind(program, name);
+            self.lint_program_bind(program);
         }
 
         if let Some(use_entries) = root.get("use").and_then(|v| v.as_array()) {
-            self.lint_use_entries(use_entries, name, /* is_driver= */ false);
+            self.lint_use_entries(use_entries, /* is_driver= */ false);
         }
     }
 
@@ -742,7 +716,7 @@ impl<'a> Linter<'a> {
                     );
                 }
 
-                self.lint_program_bind(program, driver_name);
+                self.lint_program_bind(program);
             }
         }
 
@@ -810,35 +784,18 @@ impl<'a> Linter<'a> {
 
         // Use rules (5, 9, 10, 11, 12, 19, 20, plus structural & bind rules)
         if let Some(use_entries) = root.get("use").and_then(|v| v.as_array()) {
-            self.lint_use_entries(use_entries, driver_name, /* is_driver= */ true);
+            self.lint_use_entries(use_entries, /* is_driver= */ true);
         }
     }
 
-    fn lint_program_bind(&mut self, program: &Map<String, Value>, driver_name: Option<&str>) {
-        if let Some(req_val) = program.get("requirements") {
-            let req_path =
-                vec![PathSeg::Key("program".into()), PathSeg::Key("requirements".into())];
-            self.emit(
-                "deprecated-alias",
-                LintLevel::Error,
-                "Deprecated alias 'program.requirements'; use 'program.bind' (or 'use' entries for composite parents) instead.".to_string(),
-                self.spans.key_span(&req_path),
-            );
-            self.lint_bind_container(req_val, &req_path, driver_name);
-        }
-
+    fn lint_program_bind(&mut self, program: &Map<String, Value>) {
         if let Some(bind_val) = program.get("bind") {
             let bind_path = vec![PathSeg::Key("program".into()), PathSeg::Key("bind".into())];
-            self.lint_bind_container(bind_val, &bind_path, driver_name);
+            self.lint_bind_container(bind_val, &bind_path);
         }
     }
 
-    fn lint_bind_container(
-        &mut self,
-        bind_val: &Value,
-        bind_path: &[PathSeg],
-        driver_name: Option<&str>,
-    ) {
+    fn lint_bind_container(&mut self, bind_val: &Value, bind_path: &[PathSeg]) {
         let Some(bind_obj) = bind_val.as_object() else {
             return;
         };
@@ -851,7 +808,7 @@ impl<'a> Linter<'a> {
             );
             return;
         }
-        self.lint_bind_object(bind_obj, bind_path, driver_name);
+        self.lint_bind_object(bind_obj, bind_path);
     }
 
     fn check_duplicate_parent_names(&mut self, use_entries: &[Value]) {
@@ -915,7 +872,7 @@ impl<'a> Linter<'a> {
                 index: idx,
                 name_key,
                 is_primary,
-                has_bind: obj.contains_key("bind") || obj.contains_key("requirements"),
+                has_bind: obj.contains_key("bind"),
                 is_init_step,
             });
         }
@@ -989,12 +946,7 @@ impl<'a> Linter<'a> {
         }
     }
 
-    fn lint_use_entries(
-        &mut self,
-        use_entries: &[Value],
-        driver_name: Option<&str>,
-        is_driver: bool,
-    ) {
+    fn lint_use_entries(&mut self, use_entries: &[Value], is_driver: bool) {
         // Pre-pass for duplicate-bare-service and duplicate-parent-name / duplicate-primary-parent.
         let mut required_named_services: HashSet<&str> = HashSet::new();
         if is_driver {
@@ -1046,7 +998,7 @@ impl<'a> Linter<'a> {
             self.check_bind_protocol_in_capability(obj, &entry_path, "service");
             self.check_bind_protocol_in_capability(obj, &entry_path, "protocol");
 
-            // 19. deprecated-alias: instance_name, generate_bind_rules, requirements
+            // 19. deprecated-alias: instance_name, generate_bind_rules
             if obj.contains_key("instance_name") {
                 let mut p = entry_path.clone();
                 p.push(PathSeg::Key("instance_name".into()));
@@ -1111,8 +1063,6 @@ impl<'a> Linter<'a> {
                 || obj.get("instance_name").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty());
             let top_service = obj.get("service").and_then(|v| v.as_str());
             let has_bind = obj.contains_key("bind");
-            let has_requirements = obj.contains_key("requirements");
-            let has_bind_field = has_bind || has_requirements;
             let is_init_step =
                 top_service.is_some_and(crate::driver_compiler::is_init_step_service);
 
@@ -1140,9 +1090,6 @@ impl<'a> Linter<'a> {
                 }
                 if has_bind {
                     unnamed_features.push(("bind", "'bind'"));
-                }
-                if has_requirements {
-                    unnamed_features.push(("requirements", "'requirements'"));
                 }
                 if is_init_step {
                     unnamed_features.push(("service", "init-step 'service'"));
@@ -1173,7 +1120,7 @@ impl<'a> Linter<'a> {
 
             let is_bare = !is_named
                 && !is_primary
-                && !has_bind_field
+                && !has_bind
                 && !is_init_step
                 && !obj.contains_key("from")
                 && !obj.contains_key("as")
@@ -1249,23 +1196,10 @@ impl<'a> Linter<'a> {
                 }
             }
 
-            // Check bind / requirements blocks inside use entry
-            for bind_key in ["bind", "requirements"] {
-                let Some(bind_val) = obj.get(bind_key) else {
-                    continue;
-                };
+            // Check bind block inside use entry
+            if let Some(bind_val) = obj.get("bind") {
                 let mut bind_path = entry_path.clone();
-                bind_path.push(PathSeg::Key(bind_key.into()));
-
-                if bind_key == "requirements" {
-                    self.emit(
-                        "deprecated-alias",
-                        LintLevel::Warning,
-                        "Deprecated alias 'requirements' in 'use' entry; use 'bind' instead."
-                            .to_string(),
-                        self.spans.key_span(&bind_path),
-                    );
-                }
+                bind_path.push(PathSeg::Key("bind".into()));
 
                 if is_driver
                     && let Some(bind_obj) = bind_val.as_object()
@@ -1306,17 +1240,12 @@ impl<'a> Linter<'a> {
                     }
                 }
 
-                self.lint_bind_container(bind_val, &bind_path, driver_name);
+                self.lint_bind_container(bind_val, &bind_path);
             }
         }
     }
 
-    fn lint_bind_object(
-        &mut self,
-        bind_obj: &Map<String, Value>,
-        bind_path: &[PathSeg],
-        driver_name: Option<&str>,
-    ) {
+    fn lint_bind_object(&mut self, bind_obj: &Map<String, Value>, bind_path: &[PathSeg]) {
         // 4. legacy-pci-field
         self.check_legacy_pci_fields(bind_obj, bind_path);
 
@@ -1450,22 +1379,8 @@ impl<'a> Linter<'a> {
             );
         }
 
-        // 20. redundant-defaults-misc: default transport, composite_name == name
+        // 20. redundant-defaults-misc: default transport
         self.check_default_transport(bind_obj, bind_path);
-        if let Some(comp_name) = bind_obj.get("composite_name").and_then(|v| v.as_str())
-            && Some(comp_name) == driver_name
-        {
-            let mut p = bind_path.to_vec();
-            p.push(PathSeg::Key("composite_name".into()));
-            self.emit(
-                "redundant-defaults-misc",
-                LintLevel::Error,
-                format!(
-                    "Redundant 'composite_name: \"{comp_name}\"'; it already defaults to 'name'."
-                ),
-                self.spans.entry_span(&p),
-            );
-        }
 
         // Recurse into `one_of`.
         if let Some(one_of) = bind_obj.get("one_of").and_then(|v| v.as_array()) {
@@ -1492,7 +1407,7 @@ impl<'a> Linter<'a> {
                 if let Some(alt_obj) = alt.as_object() {
                     let mut p = one_of_path.clone();
                     p.push(PathSeg::Index(idx));
-                    self.lint_bind_object(alt_obj, &p, driver_name);
+                    self.lint_bind_object(alt_obj, &p);
                 }
             }
         }
@@ -1830,21 +1745,17 @@ mod tests {
             "fuchsia.pci.CLASS",
             "fuchsia.pci.SUBCLASS",
             "fuchsia.pci.INTERFACE",
-            "fuchsia.pci.TOPO",
             "fuchsia.usb.VID",
             "fuchsia.usb.PID",
             "fuchsia.usb.CLASS",
             "fuchsia.usb.SUBCLASS",
             "fuchsia.usb.PROTOCOL",
-            "fuchsia.sdio.FUNCTION",
             "fuchsia.acpi.HID",
             "fuchsia.acpi.FIRST_CID",
             "fuchsia.acpi.BUS_TYPE",
             "fuchsia.NAME",
-            "fuchsia.ID",
-            "fuchsia.nand.CLASS",
         ];
-        assert_eq!(all_keys.len(), 21);
+        assert_eq!(all_keys.len(), 17);
 
         for key in all_keys {
             let dml = format!(
@@ -1860,10 +1771,22 @@ mod tests {
             );
         }
 
-        // Custom rule without shorthand is allowed.
-        let custom =
-            r#"{ name: "d", program: { bind: { rules: { "fuchsia.BIND_AUTOBIND": 0 } } } }"#;
-        assert!(lint_str("meta/d.dml", custom).is_empty());
+        // Custom and removed/relaxed rule keys without shorthand enforcement are allowed.
+        for allowed in [
+            "fuchsia.BIND_AUTOBIND",
+            "fuchsia.pci.TOPO",
+            "fuchsia.sdio.FUNCTION",
+            "fuchsia.ID",
+            "fuchsia.nand.CLASS",
+        ] {
+            let dml = format!(
+                r#"{{ name: "d", program: {{ bind: {{ rules: {{ "{allowed}": 0 }} }} }} }}"#
+            );
+            assert!(
+                lint_str("meta/d.dml", &dml).is_empty(),
+                "Expected {allowed} to be allowed in rules"
+            );
+        }
     }
 
     #[test]
@@ -1924,17 +1847,13 @@ mod tests {
 }"#;
         assert!(lint_str("meta/fake_driver.dml", fake_driver_pattern).is_empty());
 
-        // `banjo:` or `usb.bind_protocol:` already occupies `fuchsia.BIND_PROTOCOL` -> skipped.
-        for proto_occupied in [
-            r#"{ name: "d", program: { bind: { banjo: "fuchsia.test.BIND_PROTOCOL.PARENT", rules: { "fuchsia.BIND_PROTOCOL": "fuchsia.test.BIND_PROTOCOL.DEVICE" } } } }"#,
-            r#"{ name: "d", program: { bind: { usb: { bind_protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE" }, rules: { "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.DEVICE" } } } }"#,
-        ] {
-            let findings = lint_str("meta/d.dml", proto_occupied);
-            assert!(
-                find_by_rule(&findings, "shorthand-in-rules").is_empty(),
-                "Expected no shorthand-in-rules for {proto_occupied}, got: {findings:?}"
-            );
-        }
+        // `banjo:` already occupies `fuchsia.BIND_PROTOCOL` -> skipped.
+        let proto_occupied = r#"{ name: "d", program: { bind: { banjo: "fuchsia.test.BIND_PROTOCOL.PARENT", rules: { "fuchsia.BIND_PROTOCOL": "fuchsia.test.BIND_PROTOCOL.DEVICE" } } } }"#;
+        let findings = lint_str("meta/d.dml", proto_occupied);
+        assert!(
+            find_by_rule(&findings, "shorthand-in-rules").is_empty(),
+            "Expected no shorthand-in-rules for {proto_occupied}, got: {findings:?}"
+        );
 
         // `compat:` accepts string, string array, and `{ neq: ... }` of strings, but not numbers.
         for representable_compat in [
@@ -2568,7 +2487,7 @@ mod tests {
     composite_name: "drv",
     include_inspect: true,
     program: {
-        requirements: {
+        bind: {
             name: "custom",
             match_name: true,
             transport: "Zircon",
@@ -2582,7 +2501,7 @@ mod tests {
             availability: "required",
             transport: "Zircon",
             generate_bind_rules: true,
-            requirements: {},
+            bind: {},
         },
         {
             name: "b",
@@ -2600,22 +2519,10 @@ mod tests {
         assert_eq!(match_name[0].level, LintLevel::Warning);
         assert_eq!(match_name[0].line, 8);
 
-        // Deprecated aliases:
-        // - Promoted to Error (0 in-tree hits): program.requirements, bind.name,
-        //   use.instance_name, use.generate_bind_rules -> 4 Error findings.
-        // - Warning (remaining in-tree hits): use.requirements -> 1 Warning finding.
+        // Deprecated aliases (all Error): bind.name, use.instance_name, use.generate_bind_rules.
         let aliases = find_by_rule(&findings, "deprecated-alias");
-        assert_eq!(aliases.len(), 5, "Got aliases: {aliases:?}");
-        assert_eq!(
-            aliases.iter().filter(|f| f.level == LintLevel::Error).count(),
-            4,
-            "Expected 4 Error deprecated-alias findings: {aliases:?}"
-        );
-        assert_eq!(
-            aliases.iter().filter(|f| f.level == LintLevel::Warning).count(),
-            1,
-            "Expected 1 Warning deprecated-alias finding (use.requirements): {aliases:?}"
-        );
+        assert_eq!(aliases.len(), 3, "Got aliases: {aliases:?}");
+        assert!(aliases.iter().all(|f| f.level == LintLevel::Error));
 
         // Deleted `usb.interface` is flagged as `unknown-field` (Error).
         let unknown = find_by_rule(&findings, "unknown-field");
@@ -2623,10 +2530,9 @@ mod tests {
         assert_eq!(unknown[0].level, LintLevel::Error);
         assert_eq!(unknown[0].line, 10);
 
-        // Redundant defaults (promoted to Error, 0 in-tree hits): composite_name == name,
-        // include_inspect: true, program.requirements.transport: "Zircon",
-        // use[0].availability: "required", use[0].transport: "Zircon",
-        // use[0].requirements: {}, use[1].transport: "Banjo" -> 7 Error findings.
+        // Redundant defaults (Error): composite_name == name, include_inspect: true,
+        // program.bind.transport: "Zircon", use[0].availability: "required",
+        // use[0].transport: "Zircon", use[0].bind: {}, use[1].transport: "Banjo" -> 7 Error findings.
         let defaults = find_by_rule(&findings, "redundant-defaults-misc");
         assert_eq!(defaults.len(), 7, "Got defaults: {defaults:?}");
         assert!(defaults.iter().all(|f| f.level == LintLevel::Error));
@@ -3148,11 +3054,6 @@ mod tests {
         {
             service: "fuchsia.gpio.Init",
         },
-        {
-            service: "fuchsia.hardware.spi.Service",
-            bind: { id: 3 },
-            requirements: { id: 4 },
-        },
     ],
 }"#;
         let findings = lint_str("meta/drv.dml", dml);
@@ -3163,22 +3064,16 @@ mod tests {
         assert_eq!(opt_primary[0].line, 7);
 
         let unnamed = find_by_rule(&findings, "unnamed-use-bind");
-        assert_eq!(unnamed.len(), 5, "Got: {findings:?}");
+        assert_eq!(unnamed.len(), 4, "Got: {findings:?}");
         assert!(unnamed.iter().all(|f| f.level == LintLevel::Error));
         assert_eq!(unnamed[0].line, 13);
         assert_eq!(unnamed[1].line, 17);
         assert_eq!(unnamed[2].line, 19);
         assert_eq!(unnamed[3].line, 25);
-        assert_eq!(unnamed[4].line, 27);
         assert!(
-            unnamed[4].message.contains("'bind' and 'requirements'"),
+            unnamed[2].message.contains("'primary: true' and 'bind'"),
             "Unexpected message: {}",
-            unnamed[4].message
-        );
-        assert!(
-            !unnamed[4].message.contains("primary"),
-            "Must not mention primary when primary is unset: {}",
-            unnamed[4].message
+            unnamed[2].message
         );
     }
 
@@ -3250,8 +3145,8 @@ mod tests {
     name: "drv",
     program: {
         bind: {
-            pci: { vid: "0x8086", revision: 1 },
-            usb: { vid: "0x18d1", interface_number: 0, interface: 1 },
+            pci: { vid: "0x8086", revision: 1, topo: "0x0000aa" },
+            usb: { vid: "0x18d1", interface_number: 0, interface: 1, bind_protocol: "p" },
             sdio: { function: 1, bogus_sdio: 2 },
             acpi: { hid: "PNP0501", bogus_acpi: 3 },
         },
@@ -3259,13 +3154,15 @@ mod tests {
 }"#;
         let findings = lint_str("meta/drv.dml", dml);
         let unknowns = find_by_rule(&findings, "unknown-field");
-        assert_eq!(unknowns.len(), 5, "Got: {unknowns:?}");
+        assert_eq!(unknowns.len(), 7, "Got: {unknowns:?}");
         assert!(unknowns.iter().all(|f| f.level == LintLevel::Error));
         assert_eq!(unknowns[0].line, 5);
-        assert_eq!(unknowns[1].line, 6);
+        assert_eq!(unknowns[1].line, 5);
         assert_eq!(unknowns[2].line, 6);
-        assert_eq!(unknowns[3].line, 7);
-        assert_eq!(unknowns[4].line, 8);
+        assert_eq!(unknowns[3].line, 6);
+        assert_eq!(unknowns[4].line, 6);
+        assert_eq!(unknowns[5].line, 7);
+        assert_eq!(unknowns[6].line, 8);
     }
 
     #[test]

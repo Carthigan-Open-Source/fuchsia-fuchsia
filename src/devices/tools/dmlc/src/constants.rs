@@ -457,10 +457,8 @@ impl ConstantTable {
             let Some(entry_map) = entry.as_object_mut() else {
                 continue;
             };
-            for key in ["bind", "requirements"] {
-                if let Some(bind_val) = entry_map.get_mut(key) {
-                    self.resolve_bind_value(bind_val)?;
-                }
+            if let Some(bind_val) = entry_map.get_mut("bind") {
+                self.resolve_bind_value(bind_val)?;
             }
             if let Some(constraints_val) = entry_map.get_mut("constraints") {
                 self.resolve_value(constraints_val)?;
@@ -482,7 +480,6 @@ impl ConstantTable {
                         }
                     }
                 }
-                "composite_name" => continue,
                 _ => self.resolve_value(value)?,
             }
         }
@@ -1758,7 +1755,6 @@ mod tests {
                 "binary": "nvme",
                 "driver_name": "nvme",
                 "bind": {
-                    "composite_name": "nvme",
                     "one_of": [
                         {
                             "pci": {
@@ -1798,7 +1794,6 @@ mod tests {
         assert_eq!(driver["facets"]["nvme"], json!("AUDIO"));
         assert_eq!(driver["program"]["binary"], json!("nvme"));
         assert_eq!(driver["program"]["driver_name"], json!("nvme"));
-        assert_eq!(driver["program"]["bind"]["composite_name"], json!("nvme"));
         assert_eq!(driver["use"][0]["name"], json!("nvme"));
         assert_eq!(driver["use"][0]["service"], json!("nvme"));
 

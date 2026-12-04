@@ -12,7 +12,7 @@
             name: "pdev",
             service: "fuchsia.hardware.platform.device.Service",
             primary: true,
-            requirements: { compat: "fake,device" },
+            bind: { compat: "fake,device" },
         },
         {
             name: "my-clock",
@@ -21,7 +21,7 @@
         {
             name: "interrupt-controller-0",
             availability: "optional",
-            requirements: { match_name: true },
+            bind: { match_name: true },
         },
     ],
 }

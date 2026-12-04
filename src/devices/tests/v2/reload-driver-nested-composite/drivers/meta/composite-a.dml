@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 {
     name: "composite-a",
+    composite_name: "F",
     program: {
         binary: "driver/reload_test_nested_composite_a_driver.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
@@ -13,7 +14,6 @@
             name: "B",
             primary: true,
             bind: {
-                composite_name: "F",
                 rules: { "fuchsia.reloaddriverbind.test.TEST_BIND_PROPERTY": "fuchsia.reloaddriverbind.test.TEST_BIND_PROPERTY.COMPOSITE_PARENT_B" },
             },
         },

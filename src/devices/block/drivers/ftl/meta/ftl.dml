@@ -9,7 +9,7 @@
         allowed_scheduler_roles: [ "fuchsia.devices.block.drivers.ftl.device" ],
         bind: {
             protocol: "fuchsia.nand.BIND_PROTOCOL.DEVICE",
-            nand: "fuchsia.nand.CLASS.FTL",
+            rules: { "fuchsia.nand.CLASS": "fuchsia.nand.CLASS.FTL" },
         },
     },
     capabilities: [

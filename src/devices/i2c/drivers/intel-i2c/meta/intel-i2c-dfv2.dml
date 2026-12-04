@@ -35,7 +35,7 @@
         {
             name: "acpi",
             bind: {
-                pci: { topo: "0x0000aa" },
+                rules: { "fuchsia.pci.TOPO": "0x0000aa" },
                 acpi: { bus_type: "0x000001" },
             },
         },

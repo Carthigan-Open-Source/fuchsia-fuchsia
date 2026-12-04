@@ -107,7 +107,7 @@ The `program` section defines driver execution parameters and bind rules for sta
 | `compat` | string | Path to DFv1 compatibility driver shared library (e.g. `"driver/sample_compat.so"`). Automatically includes `//sdk/lib/driver/compat/compat.shard.cml` in the generated CML unless already listed in `include`. |
 | `colocate` | string or boolean | Whether to colocate the driver in its parent driver host (`"true"` or `true`). |
 | `default_dispatcher_opts` | array of string | Options for the driver's default dispatcher (e.g. `["allow_sync_calls"]`). |
-| `bind` / `requirements` | object or `false` | Structured bind block for standalone drivers (see [Hardware bus blocks](#4-hardware-bus-blocks)), or `false` (driver manifests only) for a driver without bind rules. Note: string bind paths are not allowed in DML. |
+| `bind` | object | Structured bind block for standalone drivers (see [Hardware bus blocks](#4-hardware-bus-blocks)). Note: string bind paths are not allowed in DML. |
 | `driver_name` | string | Driver name override (primarily used in board manifests). |
 
 #### Example: Standalone driver program block
@@ -129,17 +129,6 @@ program: {
 }
 ```
 
-#### Example: Bind-less driver (`program.bind: false`)
-
-For drivers that do not ship bind rules (for example, drivers bound only manually or test drivers), set `bind: false` (or `requirements: false`). `dmlc` omits `program.bind` from the generated CML and refuses to write a `.bind` output; pair it with `disable_autobind = true` on the GN `fuchsia_driver_dml` target. `bind: false` cannot be combined with composite parent bind rules.
-
-```json5
-program: {
-  binary: "driver/manual_driver.so",
-  bind: false,
-}
-```
-
 ---
 
 ### 3.3 The use section
@@ -153,13 +142,11 @@ The `use` section serves a dual purpose:
 | :--- | :--- | :--- |
 | `service` | string | FIDL service name (e.g. `"fuchsia.hardware.gpio.Service"`). Emits `fuchsia.Service == "<service>";` in parent bind rules. |
 | `protocol` | string | FIDL protocol name. |
-| `banjo` | string | Banjo protocol identifier (e.g. `"fuchsia.usb.BIND_PROTOCOL.INTERFACE"`). Emits `fuchsia.BIND_PROTOCOL == <banjo>;` in bind rules and is excluded from CML. |
-| `name` / `instance_name` | string | Name of the parent node in the composite device specification. |
+| `name` | string | Name of the parent node in a composite device specification. |
 | `primary` | boolean | Set to `true` on exactly one `use` entry to designate it as the primary parent node. |
 | `availability` | string | `"required"` (default) or `"optional"`. Generates `optional parent "<name>"` in bind rules. |
 | `transport` | string | Service transport: `"Zircon"`, `"Driver"`, or `"Banjo"`. |
-| `generate_bind_rule` | boolean | Defaults to `true`. If set to `false`, the capability is consumed via CML without generating a composite parent bind node. |
-| `bind` / `requirements` | object | Inline bind rules for this parent node (see [Hardware bus blocks](#4-hardware-bus-blocks)). |
+| `bind` | object | Inline bind rules for this parent node (see [Hardware bus blocks](#4-hardware-bus-blocks)). |
 
 #### Special handling for initialization steps
 
@@ -365,7 +352,7 @@ Define constants in a top-level `constants` object containing integer (including
 
 * **Unprefixed lookup (`"name"` / `"ns.name"`)**: Reference constants directly by their flattened name (such as `"g12b_clk.AUDIO"`, `"pci.VID.INTEL"`, or `"AX88179_PID"`). Matching string values are replaced in place with the constant's typed value (integer, string, or boolean) before the manifest is parsed.
 * **Single-pass resolution**: Resolution runs in a single pass, so a string constant whose value matches another constant name is never re-resolved.
-* **Scoped to data and bind fields**: Constant resolution applies only to data and bind sections (`program.bind`, `use[].bind` / `use[].requirements` / `use[].constraints`, and in board manifests `offer[]` / `offers[]` constraints and driver-config payload fields, `children[]` non-structural fields such as `compatible`/`driver_host`/`id`/`metadata[].data`, and `iommus[]` non-`name` fields). Structural identifiers (including top-level `name`, `composite_name`, `include`, `constants`, `program.binary`, `use[].name`, `use[].service`, `children[].name`/`url`/`metadata[].id`, `offer[].name`/`from`/`to`/`service`/`driver_config`, and JSON `schema` blocks) are never rewritten.
+* **Scoped to data and bind fields**: Constant resolution applies only to data and bind sections (`program.bind`, `use[].bind` / `use[].constraints`, and in board manifests `offer[]` / `offers[]` constraints and driver-config payload fields, `children[]` non-structural fields such as `compatible`/`driver_host`/`id`/`metadata[].data`, and `iommus[]` non-`name` fields). Structural identifiers (including top-level `name`, `composite_name`, `include`, `constants`, `program.binary`, `use[].name`, `use[].service`, `children[].name`/`url`/`metadata[].id`, `offer[].name`/`from`/`to`/`service`/`driver_config`, and JSON `schema` blocks) are never rewritten.
 * **Namespace typo detection**: If an unresolved dotted string matches a known constant namespace (such as `"pci.VID"`) or falls inside a known constant namespace (such as `"pci.VID.GOOGEL"` or `"pci.TYPO.GOOGLE"`), `dmlc` fails with a compile error. Plain non-constant strings (including bare strings matching a top-level namespace name like `"pci"`, or standard `fuchsia.*` protocol and service identifiers) pass through untouched.
 
 #### Board shard merging
@@ -503,7 +490,7 @@ fuchsia.COMPATIBLE == "fuchsia,gpio-buttons";
 
 ### 4.2 PCI bus
 
-PCI devices match on PCI vendor, device, class, subclass, interface, or topology:
+PCI devices match on PCI vendor, device, class, subclass, or interface:
 
 Note: Legacy flat PCI fields (`pci_class`, `pci_subclass`, `pci_interface`) are rejected by `dmlc`. Always use the structured `pci: { ... }` block.
 
@@ -515,8 +502,7 @@ bind: {
     did: "0x1234",
     class: "fuchsia.pci.CLASS.GENERIC_SYSTEM_PERIPHERAL",
     subclass: "0x05",
-    interface: "0x01",
-    topo: "0x05"
+    interface: "0x01"
   }
 }
 ```
@@ -530,7 +516,6 @@ fuchsia.pci.DID == 0x1234;
 fuchsia.pci.CLASS == fuchsia.pci.CLASS.GENERIC_SYSTEM_PERIPHERAL;
 fuchsia.pci.SUBCLASS == 0x05;
 fuchsia.pci.INTERFACE == 0x01;
-fuchsia.pci.TOPO == 0x05;
 ```
 
 ### 4.3 USB bus
@@ -539,13 +524,13 @@ USB interfaces and devices match on USB vendor, product, class, subclass, and pr
 
 ```json5
 bind: {
+  protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
   usb: {
     vid: "fuchsia.usb.VID.GOOGLE",
     pid: "0x1234",
     class: "fuchsia.usb.CLASS.MASS_STORAGE",
     subclass: "0x02",
-    protocol: 0,
-    bind_protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE"
+    protocol: 0
   }
 }
 ```
@@ -585,16 +570,12 @@ fuchsia.acpi.BUS_TYPE == fuchsia.acpi.BUS_TYPE.PCI;
 
 ### 4.5 SDIO bus
 
-SDIO devices match on Vendor ID (`vid`), Product/Device ID (`pid`), and Function (`function`).
-Shared SDIO vendor and device IDs are defined in `driver/dml/sdio.constants.dml`:
+SDIO devices match on Function (`function`):
 
 ```json5
-include: [ "driver/dml/sdio.constants.dml" ],
 program: {
   bind: {
     sdio: {
-      vid: "sdio.VID.BROADCOM",
-      pid: "sdio.PID.BCM4345",
       function: 1
     }
   }
@@ -604,22 +585,16 @@ program: {
 Generated bind rules:
 
 ```bind
-fuchsia.sdio.VID == 720;
-fuchsia.sdio.PID == 17221;
 fuchsia.sdio.FUNCTION == 1;
 ```
 
-### 4.6 Device ID and NAND class shorthands
-
-Additional high-frequency bind properties have first-class shorthands:
+### 4.6 Device ID shorthand
 
 * `id`: Emits `fuchsia.ID` (e.g. `id: 1`).
-* `nand`: Emits `fuchsia.nand.CLASS` (e.g. `nand: "fuchsia.nand.CLASS.PARTMAP"`).
 
 ```json5
 bind: {
-  id: 1,
-  nand: "fuchsia.nand.CLASS.PARTMAP"
+  id: 1
 }
 ```
 
@@ -627,7 +602,6 @@ Generated bind rules:
 
 ```bind
 fuchsia.ID == 1;
-fuchsia.nand.CLASS == fuchsia.nand.CLASS.PARTMAP;
 ```
 
 ---
@@ -755,7 +729,7 @@ accept fuchsia.pci.DID {
 }
 ```
 
-Works for `protocol`, `compat`, `node_name`, `id`, `nand`, PCI properties, USB properties, ACPI properties, SDIO properties, and custom `rules`.
+Works for `protocol`, `compat`, `node_name`, `id`, PCI properties, USB properties, ACPI properties, SDIO properties, and custom `rules`.
 
 ### 6.2 Conditional branching (one_of)
 
@@ -801,7 +775,7 @@ Supported trigger properties in `one_of` include:
 * `pci.vid`, `pci.did`, `pci.class`
 * `usb.vid`, `usb.pid`, `usb.class`
 * `sdio.function`
-* `id` (`fuchsia.ID`) and `nand` (`fuchsia.nand.CLASS`)
+* `id` (`fuchsia.ID`)
 * Custom `rules` keys without a first-class shorthand (e.g. `fuchsia.BIND_AUTOBIND`)
 
 When a `one_of` has at least two alternatives (no `!=` and no unfilled `match_name`), every alternative constrains the exact same set of keys (each at most once) using only `==` / `accept`, all alternatives differ in exactly one key `K`, and every non-last alternative whose single-valued trigger is selected branches on `K` (rather than a shared key), `dmlc` folds the alternatives into a single `accept` list alongside the shared conditions instead of an `if`/`else` chain:
@@ -826,7 +800,7 @@ accept fuchsia.COMPATIBLE {
 
 ### 6.3 Inequality constraints and custom rules
 
-To require that a property does *not* equal one or more values, specify `{ neq: <value> }` or `{ neq: [ <value1>, <value2>, ... ] }` on any first-class bind field (`protocol`, `compat`, `node_name`, `pci.*`, `usb.*`, `acpi.*`, `sdio.*`, `id`, `nand`) or in `rules`. A non-empty list emits one `!=` constraint per value.
+To require that a property does *not* equal one or more values, specify `{ neq: <value> }` or `{ neq: [ <value1>, <value2>, ... ] }` on any first-class bind field (`protocol`, `compat`, `node_name`, `pci.*`, `usb.*`, `acpi.*`, `sdio.*`, `id`) or in `rules`. A non-empty list emits one `!=` constraint per value.
 
 Note: `rules` is strictly for bind properties that do not have a first-class shorthand. `dmlc` rejects any key in `rules` that has a dedicated shorthand field (for example, `fuchsia.pci.VID` must use `pci: { vid: ... }` and `fuchsia.NAME` must use `node_name` or `match_name`).
 

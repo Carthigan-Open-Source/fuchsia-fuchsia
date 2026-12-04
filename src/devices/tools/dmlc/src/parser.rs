@@ -20,7 +20,6 @@ pub struct PciBind {
     pub class: Option<Value>,
     pub subclass: Option<Value>,
     pub interface: Option<Value>,
-    pub topo: Option<Value>,
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Default)]
@@ -31,7 +30,6 @@ pub struct UsbBind {
     pub class: Option<Value>,
     pub subclass: Option<Value>,
     pub protocol: Option<Value>,
-    pub bind_protocol: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Default)]
@@ -61,12 +59,10 @@ pub struct DmlBind {
     pub acpi: Option<AcpiBind>,
     pub sdio: Option<SdioBind>,
     pub id: Option<Value>,
-    pub nand: Option<Value>,
     pub node_name: Option<Value>,
     pub match_name: Option<bool>,
     pub one_of: Option<Vec<DmlBind>>,
     pub rules: Option<HashMap<String, Value>>,
-    pub composite_name: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Default, Clone)]
@@ -1258,7 +1254,7 @@ mod tests {
               ref: "#/MatrixGpioButton",
             },
           },
-          oneOf: [
+          one_of: [
             [
               "direct",
               "matrix",

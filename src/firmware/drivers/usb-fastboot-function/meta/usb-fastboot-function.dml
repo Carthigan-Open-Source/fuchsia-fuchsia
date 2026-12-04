@@ -8,8 +8,8 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         colocate: "true",
         bind: {
+            protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
-                bind_protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
                 class: "usb.CLASS.VENDOR_SPECIFIC",
                 subclass: "usb.GOOGLE_SUBCLASS.FASTBOOT",
                 protocol: "usb.GOOGLE_PROTOCOL.FASTBOOT",

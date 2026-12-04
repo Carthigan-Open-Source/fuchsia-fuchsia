@@ -9,7 +9,7 @@
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
             banjo: "fuchsia.nand.BIND_PROTOCOL.DEVICE",
-            nand: "fuchsia.nand.CLASS.BBS",
+            rules: { "fuchsia.nand.CLASS": "fuchsia.nand.CLASS.BBS" },
         },
     },
     capabilities: [
