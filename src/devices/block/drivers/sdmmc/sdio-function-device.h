@@ -236,7 +236,7 @@ class SdioFunctionDevice : public ddk::SdioProtocol<SdioFunctionDevice>,
       element_runner_server_binding_;
 
   // A lease on our power element is kept until Power Framework moves us to a higher power level.
-  fidl::ClientEnd<fuchsia_power_broker::LeaseControl> boot_level_lease_;
+  fuchsia_power_broker::LeaseToken boot_level_lease_;
 };
 
 }  // namespace sdmmc

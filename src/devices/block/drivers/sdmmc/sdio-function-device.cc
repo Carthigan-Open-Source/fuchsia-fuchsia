@@ -9,6 +9,7 @@
 #include <lib/driver/compat/cpp/compat.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/power/cpp/power-support.h>
+#include <zircon/assert.h>
 
 #include <format>
 #include <string_view>
@@ -56,11 +57,10 @@ zx_status_t SdioFunctionDevice::AddDevice(const sdio_func_hw_info_t& hw_info) {
 
   {
     fuchsia_hardware_sdio::Service::InstanceHandler handler({
-        .device =
-            [this](fidl::ServerEnd<fuchsia_hardware_sdio::Device> request) {
-              fidl::BindServer(sdio_parent_->parent()->driver_async_dispatcher(),
-                               std::move(request), &zircon_transport_impl_);
-            },
+        .device = [this](fidl::ServerEnd<fuchsia_hardware_sdio::Device> request) {
+          fidl::BindServer(sdio_parent_->parent()->driver_async_dispatcher(), std::move(request),
+                           &zircon_transport_impl_);
+        },
     });
     auto result =
         sdio_parent_->parent()->driver_outgoing()->AddService<fuchsia_hardware_sdio::Service>(
@@ -73,11 +73,10 @@ zx_status_t SdioFunctionDevice::AddDevice(const sdio_func_hw_info_t& hw_info) {
 
   {
     fuchsia_hardware_sdio::DriverService::InstanceHandler handler({
-        .device =
-            [this](fdf::ServerEnd<fuchsia_hardware_sdio::DriverDevice> request) {
-              fdf::BindServer(sdio_parent_->parent()->driver_dispatcher()->get(),
-                              std::move(request), &driver_transport_impl_);
-            },
+        .device = [this](fdf::ServerEnd<fuchsia_hardware_sdio::DriverDevice> request) {
+          fdf::BindServer(sdio_parent_->parent()->driver_dispatcher()->get(), std::move(request),
+                          &driver_transport_impl_);
+        },
     });
     auto result =
         sdio_parent_->parent()->driver_outgoing()->AddService<fuchsia_hardware_sdio::DriverService>(
@@ -517,22 +516,19 @@ SdioFunctionDevice::GetDevHwInfo(
   }
 
   response->hw_info = {
-      .dev_hw_info =
-          {
-              .num_funcs = info.dev_hw_info.num_funcs,
-              .sdio_vsn = info.dev_hw_info.sdio_vsn,
-              .cccr_vsn = info.dev_hw_info.cccr_vsn,
-              .caps =
-                  static_cast<fuchsia_hardware_sdio::SdioDeviceCapabilities>(info.dev_hw_info.caps),
-              .max_tran_speed = info.dev_hw_info.max_tran_speed,
-          },
-      .func_hw_info =
-          {
-              .manufacturer_id = info.func_hw_info.manufacturer_id,
-              .product_id = info.func_hw_info.product_id,
-              .max_blk_size = info.func_hw_info.max_blk_size,
-              .fn_intf_code = info.func_hw_info.fn_intf_code,
-          },
+      .dev_hw_info = {
+          .num_funcs = info.dev_hw_info.num_funcs,
+          .sdio_vsn = info.dev_hw_info.sdio_vsn,
+          .cccr_vsn = info.dev_hw_info.cccr_vsn,
+          .caps = static_cast<fuchsia_hardware_sdio::SdioDeviceCapabilities>(info.dev_hw_info.caps),
+          .max_tran_speed = info.dev_hw_info.max_tran_speed,
+      },
+      .func_hw_info = {
+          .manufacturer_id = info.func_hw_info.manufacturer_id,
+          .product_id = info.func_hw_info.product_id,
+          .max_blk_size = info.func_hw_info.max_blk_size,
+          .fn_intf_code = info.func_hw_info.fn_intf_code,
+      },
       .host_max_transfer_size = info.host_max_transfer_size,
   };
 
@@ -704,6 +700,7 @@ zx::result<> SdioFunctionDevice::ConfigurePowerManagement() {
     return power_element_config.take_error();
   }
 
+  power_element_config->initial_level = PowerLevel::kBoot;
   std::vector<fdf_power::PowerElementConfiguration> configs{
       std::move(power_element_config.value())};
 
@@ -722,24 +719,16 @@ zx::result<> SdioFunctionDevice::ConfigurePowerManagement() {
   }
 
   fdf_power::ElementDesc element_desc = std::move(add_result.value()[0]);
+  // initial_level != 0, so ElementDescBuilder::Build() always creates the client token.
+  ZX_ASSERT(element_desc.initial_lease_token_client.has_value());
+
   element_runner_server_binding_.emplace(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
                                          std::move(element_desc.element_runner_server.value()),
                                          this, fidl::kIgnoreBindingClosure);
 
   assertive_token_ = std::move(element_desc.assertive_token);
   element_control_client_end_ = *std::move(element_desc.element_control_client);
-
-  if (fidl::WireResult result =
-          fidl::WireCall(*element_desc.lessor_client)->Lease(PowerLevel::kBoot);
-      result.ok() && result->is_ok()) {
-    boot_level_lease_ = std::move(result->value()->lease_control);
-  } else if (!result.ok()) {
-    fdf::error("Call to Lease failed: {}", result.error().status_string());
-    return zx::error(result.error().status());
-  } else {
-    fdf::error("Failed to acquire lease: {}", fdf_power::LeaseErrorToString(result->error_value()));
-    return fdf_power::LeaseErrorToZxError(result->error_value());
-  }
+  boot_level_lease_ = *std::move(element_desc.initial_lease_token_client);
 
   return zx::ok();
 }
@@ -757,10 +746,11 @@ void SdioFunctionDevice::SetLevel(fuchsia_power_broker::wire::ElementRunnerSetLe
       sdio_parent_->FunctionPowerOn(function_);
       break;
     case PowerLevel::kOff:
+      // Defensive: Power Broker suppresses OFF until the initial BOOT level is reached, and the
+      // held boot lease keeps us at or above BOOT. Ignore any OFF while it is held, otherwise
+      // Probe() could be called twice during initialization with no corresponding transition in
+      // the controller driver.
       if (!boot_level_lease_.is_valid()) {
-        // Power Framework will immediately call SetLevel(OFF) after we've added our power element.
-        // We should ignore this call, otherwise it will result in Probe() being called twice during
-        // initialization with no corresponding transition in the controller driver.
         sdio_parent_->FunctionPowerOff(function_);
       }
       break;

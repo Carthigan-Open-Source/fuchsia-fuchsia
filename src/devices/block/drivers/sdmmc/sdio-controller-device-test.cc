@@ -135,7 +135,6 @@ class FakeActivityGovernor
 };
 
 class FakePowerBroker : public fidl::Server<fuchsia_power_broker::Topology>,
-                        public fidl::Server<fuchsia_power_broker::Lessor>,
                         public fidl::testing::TestBase<fuchsia_power_broker::ElementControl>,
                         public fidl::WireServer<fuchsia_hardware_power::PowerTokenProvider> {
  public:
@@ -157,12 +156,12 @@ class FakePowerBroker : public fidl::Server<fuchsia_power_broker::Topology>,
         }));
   }
 
-  std::vector<uint8_t> lease_power_levels() const { return lease_power_levels_; }
+  std::vector<uint8_t> initial_levels() const { return initial_levels_; }
 
   std::vector<zx::event> TakeDependencyTokens() { return std::move(dependency_tokens_); }
 
-  std::vector<fidl::ServerEnd<fuchsia_power_broker::LeaseControl>> TakeLeaseControlServerEnds() {
-    return std::move(lease_control_server_ends_);
+  std::vector<fuchsia_power_broker::LeaseToken> TakeInitialLeaseTokens() {
+    return std::move(initial_lease_tokens_);
   }
 
   std::vector<fidl::ClientEnd<fuchsia_power_broker::ElementRunner>> TakeElementRunnerClientEnds() {
@@ -182,7 +181,8 @@ class FakePowerBroker : public fidl::Server<fuchsia_power_broker::Topology>,
   // fuchsia.power.broker/Topology
   void AddElement(fuchsia_power_broker::ElementSchema& req,
                   AddElementCompleter::Sync& completer) override {
-    if (!req.lessor_channel() || !req.element_control() || !req.element_runner()) {
+    if (!req.element_control() || !req.element_runner() || !req.initial_current_level() ||
+        !req.initial_lease_token()) {
       completer.Reply(fit::error(fuchsia_power_broker::AddElementError::kInvalid));
       return;
     }
@@ -224,9 +224,11 @@ class FakePowerBroker : public fidl::Server<fuchsia_power_broker::Topology>,
       }
     }
 
-    lessor_bindings_.AddBinding(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
-                                *std::move(req.lessor_channel()), this,
-                                fidl::kIgnoreBindingClosure);
+    if (req.lessor_channel()) {
+      lessor_servers_.push_back(*std::move(req.lessor_channel()));
+    }
+    initial_levels_.push_back(*req.initial_current_level());
+    initial_lease_tokens_.push_back(*std::move(req.initial_lease_token()));
     element_control_bindings_.AddBinding(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
                                          *std::move(req.element_control()), this,
                                          fidl::kIgnoreBindingClosure);
@@ -241,22 +243,6 @@ class FakePowerBroker : public fidl::Server<fuchsia_power_broker::Topology>,
   }
 
   void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_power_broker::Topology> md,
-                             fidl::UnknownMethodCompleter::Sync& completer) override {
-    FAIL();
-  }
-
-  // fuchsia.power.broker/Lessor
-  void Lease(fidl::Server<fuchsia_power_broker::Lessor>::LeaseRequest& request,
-             fidl::Server<fuchsia_power_broker::Lessor>::LeaseCompleter::Sync& completer) override {
-    lease_power_levels_.push_back(request.level());
-
-    auto [lease_control_client_end, lease_control_server_end] =
-        fidl::Endpoints<fuchsia_power_broker::LeaseControl>::Create();
-    lease_control_server_ends_.push_back(std::move(lease_control_server_end));
-    completer.Reply(fit::ok(std::move(lease_control_client_end)));
-  }
-
-  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_power_broker::Lessor> md,
                              fidl::UnknownMethodCompleter::Sync& completer) override {
     FAIL();
   }
@@ -302,13 +288,13 @@ class FakePowerBroker : public fidl::Server<fuchsia_power_broker::Topology>,
   fidl::ServerBindingGroup<fuchsia_hardware_power::PowerTokenProvider>
       power_token_provider_bindings_;
 
-  fidl::ServerBindingGroup<fuchsia_power_broker::Lessor> lessor_bindings_;
+  std::vector<fidl::ServerEnd<fuchsia_power_broker::Lessor>> lessor_servers_;
   fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> element_control_bindings_;
   std::vector<fidl::ClientEnd<fuchsia_power_broker::ElementRunner>> element_runner_client_ends_;
 
   zx::event token_;
-  std::vector<uint8_t> lease_power_levels_;
-  std::vector<fidl::ServerEnd<fuchsia_power_broker::LeaseControl>> lease_control_server_ends_;
+  std::vector<uint8_t> initial_levels_;
+  std::vector<fuchsia_power_broker::LeaseToken> initial_lease_tokens_;
   std::vector<zx::event> dependency_tokens_;
 };
 
@@ -2417,17 +2403,17 @@ TEST_F(SdioControllerDeviceTest, ConfigurePowerManagement) {
       .max_transfer_size = 0x1000,
   });
 
-  // Call the driver's Start() method, and verify that it acquired leases on all three function
-  // power elements at the BOOT level.
+  // Call the driver's Start() method, and verify that all three function power elements were added
+  // with initial_current_level and initial_lease_token at the BOOT level.
   ASSERT_OK(StartDriver(true));
 
-  std::vector<uint8_t> lease_power_levels =
+  std::vector<uint8_t> initial_levels =
       driver_test().RunInEnvironmentTypeContext(fit::callback<std::vector<uint8_t>(Environment&)>(
-          [](Environment& env) { return env.fake_power_broker().lease_power_levels(); }));
-  ASSERT_EQ(lease_power_levels.size(), 3ul);
-  EXPECT_EQ(lease_power_levels[0], SdioFunctionDevice::kBoot);
-  EXPECT_EQ(lease_power_levels[1], SdioFunctionDevice::kBoot);
-  EXPECT_EQ(lease_power_levels[2], SdioFunctionDevice::kBoot);
+          [](Environment& env) { return env.fake_power_broker().initial_levels(); }));
+  ASSERT_EQ(initial_levels.size(), 3ul);
+  EXPECT_EQ(initial_levels[0], SdioFunctionDevice::kBoot);
+  EXPECT_EQ(initial_levels[1], SdioFunctionDevice::kBoot);
+  EXPECT_EQ(initial_levels[2], SdioFunctionDevice::kBoot);
 
   std::vector element_runner_client_ends = driver_test().RunInEnvironmentTypeContext(
       fit::callback<std::vector<fidl::ClientEnd<fuchsia_power_broker::ElementRunner>>(
@@ -2479,26 +2465,26 @@ TEST_F(SdioControllerDeviceTest, OnStateDropsBootLease) {
 
   ASSERT_OK(StartDriver(true));
 
-  std::vector lease_control_server_ends = driver_test().RunInEnvironmentTypeContext(
-      fit::callback<std::vector<fidl::ServerEnd<fuchsia_power_broker::LeaseControl>>(Environment&)>(
-          [](Environment& env) { return env.fake_power_broker().TakeLeaseControlServerEnds(); }));
-  ASSERT_EQ(lease_control_server_ends.size(), 3ul);
+  std::vector initial_lease_tokens = driver_test().RunInEnvironmentTypeContext(
+      fit::callback<std::vector<fuchsia_power_broker::LeaseToken>(Environment&)>(
+          [](Environment& env) { return env.fake_power_broker().TakeInitialLeaseTokens(); }));
+  ASSERT_EQ(initial_lease_tokens.size(), 3ul);
 
   zx_signals_t observed{};
-  EXPECT_EQ(lease_control_server_ends[0].channel().wait_one(ZX_CHANNEL_PEER_CLOSED,
-                                                            zx::time::infinite_past(), &observed),
+  EXPECT_EQ(initial_lease_tokens[0].wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(),
+                                             &observed),
             ZX_ERR_TIMED_OUT);
-  EXPECT_FALSE(observed & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_FALSE(observed & ZX_EVENTPAIR_PEER_CLOSED);
 
-  EXPECT_EQ(lease_control_server_ends[1].channel().wait_one(ZX_CHANNEL_PEER_CLOSED,
-                                                            zx::time::infinite_past(), &observed),
+  EXPECT_EQ(initial_lease_tokens[1].wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(),
+                                             &observed),
             ZX_ERR_TIMED_OUT);
-  EXPECT_FALSE(observed & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_FALSE(observed & ZX_EVENTPAIR_PEER_CLOSED);
 
-  EXPECT_EQ(lease_control_server_ends[2].channel().wait_one(ZX_CHANNEL_PEER_CLOSED,
-                                                            zx::time::infinite_past(), &observed),
+  EXPECT_EQ(initial_lease_tokens[2].wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(),
+                                             &observed),
             ZX_ERR_TIMED_OUT);
-  EXPECT_FALSE(observed & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_FALSE(observed & ZX_EVENTPAIR_PEER_CLOSED);
 
   std::vector element_runner_client_ends = driver_test().RunInEnvironmentTypeContext(
       fit::callback<std::vector<fidl::ClientEnd<fuchsia_power_broker::ElementRunner>>(
@@ -2531,20 +2517,20 @@ TEST_F(SdioControllerDeviceTest, OnStateDropsBootLease) {
   driver_test().runtime().RunUntilIdle();
 
   // The driver should have dropped the leases on the boot power level.
-  EXPECT_EQ(lease_control_server_ends[0].channel().wait_one(ZX_CHANNEL_PEER_CLOSED,
-                                                            zx::time::infinite_past(), &observed),
+  EXPECT_EQ(initial_lease_tokens[0].wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(),
+                                             &observed),
             ZX_OK);
-  EXPECT_TRUE(observed & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_TRUE(observed & ZX_EVENTPAIR_PEER_CLOSED);
 
-  EXPECT_EQ(lease_control_server_ends[1].channel().wait_one(ZX_CHANNEL_PEER_CLOSED,
-                                                            zx::time::infinite_past(), &observed),
+  EXPECT_EQ(initial_lease_tokens[1].wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(),
+                                             &observed),
             ZX_OK);
-  EXPECT_TRUE(observed & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_TRUE(observed & ZX_EVENTPAIR_PEER_CLOSED);
 
-  EXPECT_EQ(lease_control_server_ends[2].channel().wait_one(ZX_CHANNEL_PEER_CLOSED,
-                                                            zx::time::infinite_past(), &observed),
+  EXPECT_EQ(initial_lease_tokens[2].wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(),
+                                             &observed),
             ZX_OK);
-  EXPECT_TRUE(observed & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_TRUE(observed & ZX_EVENTPAIR_PEER_CLOSED);
 }
 
 TEST_F(SdioControllerDeviceTest, GetToken) {
@@ -2657,10 +2643,9 @@ TEST_F(SdioControllerDeviceTest, PowerOnProbesDevice) {
                                   fdf::Dispatcher::GetCurrent()->async_dispatcher());
   }
 
-  // Do the initial SetLevel calls to move from the functions to OFF. This simulates the behavior of
-  // Power Framework.
+  // Power Broker delivers initial_current_level (BOOT) first when initial_lease_token is set.
   for (auto& runner : function_runners) {
-    runner->SetLevel(SdioFunctionDevice::kOff)
+    runner->SetLevel(SdioFunctionDevice::kBoot)
         .ThenExactlyOnce([](fidl::Result<fuchsia_power_broker::ElementRunner::SetLevel> result) {
           ASSERT_TRUE(result.is_ok());
         });
@@ -2668,10 +2653,10 @@ TEST_F(SdioControllerDeviceTest, PowerOnProbesDevice) {
   driver_test().runtime().RunUntilIdle();
   EXPECT_EQ(probe_count, 1u);
 
-  // Move all functions from OFF to BOOT to simulate taking the boot leases. This should have no
-  // effect as the functions were not actually off previously.
+  // Defensive: Power Broker suppresses levels below the initial BOOT lease, but verify that a
+  // stray SetLevel(OFF) while the boot lease is held does not power the functions off.
   for (auto& runner : function_runners) {
-    runner->SetLevel(SdioFunctionDevice::kBoot)
+    runner->SetLevel(SdioFunctionDevice::kOff)
         .ThenExactlyOnce([](fidl::Result<fuchsia_power_broker::ElementRunner::SetLevel> result) {
           ASSERT_TRUE(result.is_ok());
         });
