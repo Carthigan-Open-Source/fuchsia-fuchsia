@@ -3,19 +3,21 @@
 // found in the LICENSE file.
 
 //! This module defines the communication protocol over the VMOs shared between the filesystem
-//! (Fxfs), the block driver (`block_server`), and the client/verifier (e.g., `pkg-cache`). The
-//! two VMOs (mapping queue and delivery queue) are provided to
-//! `fuchsia.storage.block/Mapper.OpenSession` to initialize a session.
-//!
-//! Two main channels of communication exist for paging:
+//! (Fxfs), the block driver (`block_server`), and an optional external verifier (e.g.,
+//! `pkg-cache`). Depending on the session mode passed to
+//! `fuchsia.storage.block/Mapper.OpenSession`, one or two VMOs are used:
 //!
 //! 1. **Mapping Queue (`RawMappingCommand`)**:
-//!    Direction: Filesystem (Fxfs) -> Driver (Established via the client during initialization)
-//!    Purpose: The filesystem informs the driver of where a file resides on the storage device
-//!    (its extents). When the driver receives a page fault from the kernel for a specific `key`,
-//!    it consults this mapping to know which blocks to read from disk.
+//!    Direction: Filesystem (Fxfs) -> Driver
+//!    Purpose: Informs the driver of where a file's data and optional metadata extents reside on
+//!    the storage device (plus an optional encryption key). When the driver receives a page fault
+//!    from the kernel for a specific `key`, it consults this mapping to read the required blocks.
+//!    In direct pager sessions (such as encrypted regular files and
+//!    [`MappingCommand::FsverityMappings`]), only this queue is used: the driver decrypts and/or
+//!    verifies blocks in-process and supplies pages directly to the kernel pager
+//!    (`zx_pager_supply_pages`).
 //!
-//! 2. **Delivery Queue (`RawDeliveryCommand`)**:
+//! 2. **Delivery Queue (`RawDeliveryCommand`)** *(external-verifier sessions only)*:
 //!    Direction: Driver -> Client/Verifier (e.g., `pkg-cache`, which also acts as the Pager)
 //!    Purpose: After the driver reads (and decompresses) the requested blocks, it writes the
 //!    data into the delivery queue VMO and sends a delivery command. The verifier receives this
@@ -29,6 +31,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 pub const MAPPINGS_COMMAND: u32 = 1;
 pub const CLOSE_BLOB_COMMAND: u32 = 2;
 pub const CHILD_MAPPINGS_COMMAND: u32 = 3;
+pub const FSVERITY_MAPPINGS_COMMAND: u32 = 4;
 
 const OPCODE_MASK: u32 = 0xffff;
 
@@ -121,10 +124,33 @@ pub enum MappingCommand {
         /// Number of child file data extent mappings.
         extent_count: u32,
     },
-    /// Informs the driver that the file session is closed and mappings can be discarded.
+    /// Informs the driver that a mapped file (blob, encrypted file, or fsverity file) is closed
+    /// and its mappings can be discarded.
     CloseBlob {
         /// Session-unique identifier for the file.
         key: u64,
+    },
+    /// Informs the driver of the extent mappings for an fsverity-enabled file.
+    /// The VMO payload contains `extent_count` data extent mappings followed by `metadata_count`
+    /// fsverity Merkle extent mappings (`AttributeId::FSVERITY_MERKLE`), and optionally a 32-byte
+    /// encryption key if `encrypted` is true.
+    FsverityMappings {
+        /// Session-unique identifier for the file.
+        key: u64,
+        /// Byte offset within the shared VMO where the extent descriptors begin.
+        offset: u32,
+        /// Logical byte size of the file (fsverity files are stored uncompressed; must match the
+        /// `file_size` recorded in the on-disk fsverity descriptor).
+        stored_size: u64,
+        /// Base physical device byte offset on the underlying storage device.
+        device_offset: u64,
+        /// Number of fsverity Merkle metadata extent mappings.
+        metadata_count: u32,
+        /// Number of file data extent mappings.
+        extent_count: u32,
+        /// Whether the file is encrypted. If true, the payload contains a 32-byte key following
+        /// the extent descriptors.
+        encrypted: bool,
     },
 }
 
@@ -146,6 +172,25 @@ impl From<MappingCommand> for RawMappingCommand {
                 key,
                 stored_size,
                 uncompressed_size,
+                device_offset,
+                metadata_count,
+                extent_count,
+            },
+            MappingCommand::FsverityMappings {
+                key,
+                offset,
+                stored_size,
+                device_offset,
+                metadata_count,
+                extent_count,
+                encrypted,
+            } => RawMappingCommand {
+                opcode: FSVERITY_MAPPINGS_COMMAND
+                    | if encrypted { MAPPINGS_FLAG_ENCRYPTED } else { 0 },
+                offset,
+                key,
+                stored_size,
+                uncompressed_size: stored_size,
                 device_offset,
                 metadata_count,
                 extent_count,
@@ -222,6 +267,15 @@ impl TryFrom<RawMappingCommand> for MappingCommand {
                 }
                 Ok(MappingCommand::CloseBlob { key: cmd.key })
             }
+            FSVERITY_MAPPINGS_COMMAND => Ok(MappingCommand::FsverityMappings {
+                key: cmd.key,
+                offset: cmd.offset,
+                stored_size: cmd.stored_size,
+                device_offset: cmd.device_offset,
+                metadata_count: cmd.metadata_count,
+                extent_count: cmd.extent_count,
+                encrypted,
+            }),
             _ => Err(anyhow!("Unknown opcode: {}", cmd.opcode)),
         }
     }
@@ -500,6 +554,25 @@ mod tests {
         assert_eq!(raw.opcode(), MAPPINGS_COMMAND);
         assert!(raw.is_encrypted());
         assert_eq!(MappingCommand::try_from(raw).unwrap(), cmd);
+    }
+
+    #[fuchsia::test]
+    fn test_fsverity_mappings_command_round_trip() {
+        for encrypted in [false, true] {
+            let cmd = MappingCommand::FsverityMappings {
+                key: 123,
+                offset: 456,
+                stored_size: 789,
+                device_offset: 1011,
+                metadata_count: 2,
+                extent_count: 3,
+                encrypted,
+            };
+            let raw = RawMappingCommand::from(cmd);
+            assert_eq!(raw.opcode(), FSVERITY_MAPPINGS_COMMAND);
+            assert_eq!(raw.is_encrypted(), encrypted);
+            assert_eq!(MappingCommand::try_from(raw).unwrap(), cmd);
+        }
     }
 
     #[test]

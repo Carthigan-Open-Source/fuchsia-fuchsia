@@ -4,6 +4,7 @@
 
 use crate::{DeliveryHandler, PageRequest};
 use delivery_blob::compression::{ChunkedArchiveError, DataBuffer};
+use fsverity_merkle::{FsVerityHasher, FsVerityHasherOptions};
 use fuchsia_sync::{Condvar, Mutex};
 use std::num::NonZero;
 use std::ops::{Deref, DerefMut, Range};
@@ -262,4 +263,54 @@ where
     ) -> Result<Self::BlobRegistration, anyhow::Error> {
         Ok(())
     }
+}
+
+/// Serializes an on-disk `AttributeId::FSVERITY_MERKLE` buffer (non-root SHA-256 Merkle layers
+/// padded to [`crate::BLOCK_SIZE`], followed by a trailing [`crate::BLOCK_SIZE`] block starting
+/// with a 256-byte `FsVerityDescriptorRaw` header) for testing.
+pub fn serialize_fsverity_metadata(
+    file_data: &[u8],
+    descriptor_file_size: u64,
+    salt: &[u8],
+) -> Vec<u8> {
+    serialize_fsverity_metadata_with_algorithm(file_data, descriptor_file_size, salt, 1)
+}
+
+/// Serializes an on-disk `AttributeId::FSVERITY_MERKLE` buffer using fsverity hash `algorithm`
+/// (`1` = SHA-256, `2` = SHA-512) for testing.
+pub fn serialize_fsverity_metadata_with_algorithm(
+    file_data: &[u8],
+    descriptor_file_size: u64,
+    salt: &[u8],
+    algorithm: u8,
+) -> Vec<u8> {
+    assert!(salt.len() <= 32, "fsverity salt must be at most 32 bytes");
+    let block_size = crate::BLOCK_SIZE as usize;
+    let hasher = match algorithm {
+        1 => FsVerityHasher::Sha256(FsVerityHasherOptions::new(salt.to_vec(), block_size)),
+        2 => FsVerityHasher::Sha512(FsVerityHasherOptions::new(salt.to_vec(), block_size)),
+        _ => panic!("unsupported fsverity algorithm {algorithm}"),
+    };
+    let tree = fsverity_merkle::from_slice(file_data, hasher.clone());
+
+    let mut merkle_attr = Vec::new();
+    for layer in tree.levels().iter().rev() {
+        if layer.len() <= hasher.hash_size() {
+            continue;
+        }
+        merkle_attr.extend_from_slice(layer);
+        merkle_attr.resize(merkle_attr.len().next_multiple_of(block_size), 0);
+    }
+
+    let desc_offset = merkle_attr.len();
+    merkle_attr.resize(desc_offset + block_size, 0);
+    let desc = &mut merkle_attr[desc_offset..desc_offset + 256];
+    desc[0] = 1; // version = 1
+    desc[1] = algorithm;
+    desc[2] = crate::BLOCK_SIZE.trailing_zeros() as u8;
+    desc[3] = salt.len() as u8;
+    desc[8..16].copy_from_slice(&descriptor_file_size.to_le_bytes());
+    desc[16..16 + tree.root().len()].copy_from_slice(tree.root());
+    desc[80..80 + salt.len()].copy_from_slice(salt);
+    merkle_attr
 }

@@ -16,6 +16,7 @@ rustc_library(
     srcs = [
         "src/extents.rs",
         "src/file.rs",
+        "src/fsverity.rs",
         "src/lib.rs",
         "src/page_request.rs",
         "src/protocol.rs",
@@ -35,6 +36,7 @@ rustc_library(
         "//src/storage/fxfs/crypto",
         "//src/storage/lib/blob_metadata",
         "//src/storage/lib/delivery_blob",
+        "//src/storage/lib/fsverity-merkle",
         "//src/storage/lib/profile",
         "//src/storage/lib/ptr_slice",
         "//src/storage/lib/storage_device",

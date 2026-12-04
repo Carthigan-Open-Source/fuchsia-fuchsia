@@ -4,6 +4,7 @@
 
 pub mod extents;
 pub mod file;
+pub mod fsverity;
 pub mod page_request;
 pub mod protocol;
 pub mod reader;
@@ -21,9 +22,9 @@ pub use protocol::{
     CHILD_MAPPINGS_COMMAND, CLOSE_BLOB_COMMAND, DELIVERY_CHILD_DATA_COMMAND,
     DELIVERY_CHILD_INLINE_TAIL_COMMAND, DELIVERY_DATA_COMMAND, DELIVERY_FAIL_BLOB_COMMAND,
     DELIVERY_REGISTER_BLOB_COMMAND, DELIVERY_VMO_SIZE, DeliveryCommand, ENCRYPTION_KEY_SIZE,
-    MAPPING_VMO_SIZE, MAPPINGS_COMMAND, MAPPINGS_FLAG_ENCRYPTED, MappingCommand,
-    PENDING_COMMANDS_CAPACITY, PENDING_DELIVERY_COMMANDS_CAPACITY, RawDeliveryCommand,
-    RawMappingCommand,
+    FSVERITY_MAPPINGS_COMMAND, MAPPING_VMO_SIZE, MAPPINGS_COMMAND, MAPPINGS_FLAG_ENCRYPTED,
+    MappingCommand, PENDING_COMMANDS_CAPACITY, PENDING_DELIVERY_COMMANDS_CAPACITY,
+    RawDeliveryCommand, RawMappingCommand,
 };
 pub use reader::{ChildBlockService, read_buffer_from_extents};
 

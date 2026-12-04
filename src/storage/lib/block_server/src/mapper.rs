@@ -785,6 +785,7 @@ mod tests {
     use fidl::endpoints::create_proxy;
     use fidl_fuchsia_storage_block as fblock;
     use futures::StreamExt as _;
+    use mapping::testing::serialize_fsverity_metadata;
     use mapping::{
         DELIVERY_VMO_SIZE, DeliveryCommand, Extent, Extents, MappingCommand,
         PENDING_DELIVERY_COMMANDS_CAPACITY, RawDeliveryCommand, TARGET_READ_AHEAD_SIZE,
@@ -2055,6 +2056,159 @@ mod tests {
         drop(request);
 
         assert_eq!(reader_thread.join().unwrap(), Err(zx::Status::BAD_STATE));
+    }
+
+    #[fuchsia::test]
+    async fn test_mapper_session_fsverity_and_error_reporting() {
+        // Use a 2-block (8192-byte) file so `valid_merkle` spans 2 blocks (leaf layer + descriptor
+        // block), ensuring `corrupt_merkle[0] ^= 0xFF` fails Merkle tree validation during metadata
+        // loading (`FileEntry::Failed(IO_DATA_INTEGRITY)`).
+        let file_size = 8192u64;
+        let valid_data = vec![0x42u8; file_size as usize];
+        let valid_merkle = serialize_fsverity_metadata(&valid_data, file_size, &[0xAB; 8]);
+        assert_eq!(valid_merkle.len(), file_size as usize);
+        let mut corrupt_data = valid_data.clone();
+        corrupt_data[128] ^= 0xFF;
+        let mut corrupt_merkle = valid_merkle.clone();
+        corrupt_merkle[0] ^= 0xFF; // Corrupt leaf 0 digest in leaf layer.
+
+        // Layout on `FakeBlockService` (reads at >= 32768 simulate block read I/O errors):
+        // - 0..8192: valid data
+        // - 8192..16384: valid fsverity metadata
+        // - 16384..24576: corrupted data
+        // - 24576..32768: corrupted fsverity metadata
+        let mut device_data = vec![0u8; 32768];
+        device_data[0..8192].copy_from_slice(&valid_data);
+        device_data[8192..16384].copy_from_slice(&valid_merkle);
+        device_data[16384..24576].copy_from_slice(&corrupt_data);
+        device_data[24576..32768].copy_from_slice(&corrupt_merkle);
+
+        let service = Arc::new(FakeBlockService::new(device_data));
+        let handler = Arc::new(FakeHandler);
+
+        let (proxy, server) = create_proxy::<fblock::MapperSessionMarker>();
+        let mapping_vmo = zx::Vmo::create(65536).expect("create mapping_vmo failed");
+        let fut = serve_mapper_session(
+            handler,
+            service,
+            server,
+            mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("duplicate_handle failed"),
+            None,
+            None,
+        )
+        .expect("serve_mapper_session failed");
+        let task = fasync::Task::spawn(async move {
+            let _ = fut.await;
+        });
+
+        let mut sender = SyncSender::<RawMappingCommand>::new(mapping_vmo, Alignment::SIZE_8B, 256)
+            .expect("SyncSender::new failed");
+        let mut send_fsverity_map = |key: u64, data_dev_offset: u64, meta_dev_offset: u64| {
+            let data_extents = Extents::try_new(
+                [Extent::try_new(0..file_size, Some(data_dev_offset)).unwrap()],
+                0,
+            )
+            .unwrap();
+            let meta_extents = Extents::try_new(
+                [Extent::try_new(0..file_size, Some(meta_dev_offset)).unwrap()],
+                0,
+            )
+            .unwrap();
+            let mut payload = sender.reserve_payload(16).expect("reserve_payload failed");
+            for (mut chunk, val) in payload.data().chunks_mut(8).zip(
+                Extents::encode_extents(&data_extents)
+                    .chain(Extents::encode_extents(&meta_extents)),
+            ) {
+                chunk.copy_from_slice(&val.to_le_bytes());
+            }
+            let cmd = MappingCommand::FsverityMappings {
+                key,
+                offset: payload.offset() as u32,
+                stored_size: file_size,
+                device_offset: 0,
+                metadata_count: 1,
+                extent_count: 1,
+                encrypted: false,
+            };
+            payload.commit(cmd.into()).expect("payload commit failed");
+        };
+
+        // 1. Valid fsverity file: VMO read succeeds with verified contents.
+        let (key_ok, vmo_ok) = proxy
+            .create_vmo(file_size, fblock::CreateVmoOptions::empty())
+            .await
+            .unwrap()
+            .expect("create_vmo ok failed");
+        send_fsverity_map(key_ok, 0, 8192);
+        let read_ok = fasync::unblock(move || {
+            let mut buf = vec![0u8; file_size as usize];
+            vmo_ok.read(&mut buf, 0).map(|()| buf)
+        })
+        .await;
+        assert_eq!(read_ok, Ok(valid_data));
+
+        // 2. Corrupted fsverity data block: VMO read fails with `ZX_ERR_IO_DATA_INTEGRITY`.
+        let (key_corrupt_data, vmo_corrupt_data) = proxy
+            .create_vmo(file_size, fblock::CreateVmoOptions::empty())
+            .await
+            .unwrap()
+            .expect("create_vmo corrupt_data failed");
+        send_fsverity_map(key_corrupt_data, 16384, 8192);
+        let read_corrupt_data = fasync::unblock(move || {
+            let mut buf = [0u8; 4096];
+            vmo_corrupt_data.read(&mut buf, 0)
+        })
+        .await;
+        assert_eq!(read_corrupt_data, Err(zx::Status::IO_DATA_INTEGRITY));
+
+        // 3. Storage I/O failure reading fsverity data block: VMO read fails with `ZX_ERR_IO`.
+        let (key_io_data, vmo_io_data) = proxy
+            .create_vmo(file_size, fblock::CreateVmoOptions::empty())
+            .await
+            .unwrap()
+            .expect("create_vmo io_data failed");
+        send_fsverity_map(key_io_data, 32768, 8192);
+        let read_io_data = fasync::unblock(move || {
+            let mut buf = [0u8; 4096];
+            vmo_io_data.read(&mut buf, 0)
+        })
+        .await;
+        assert_eq!(read_io_data, Err(zx::Status::IO));
+
+        // 4. Corrupted fsverity metadata: both first and subsequent VMO reads fail with
+        //    `ZX_ERR_IO_DATA_INTEGRITY` without hanging.
+        let (key_corrupt_meta, vmo_corrupt_meta) = proxy
+            .create_vmo(file_size, fblock::CreateVmoOptions::empty())
+            .await
+            .unwrap()
+            .expect("create_vmo corrupt_meta failed");
+        send_fsverity_map(key_corrupt_meta, 0, 24576);
+        let vmo_corrupt_meta = fasync::unblock(move || {
+            let mut buf = [0u8; 4096];
+            assert_eq!(vmo_corrupt_meta.read(&mut buf, 0), Err(zx::Status::IO_DATA_INTEGRITY));
+            assert_eq!(vmo_corrupt_meta.read(&mut buf, 0), Err(zx::Status::IO_DATA_INTEGRITY));
+            vmo_corrupt_meta
+        })
+        .await;
+        drop(vmo_corrupt_meta);
+
+        // 5. Storage I/O failure reading fsverity metadata: both first and subsequent VMO reads
+        //    fail with `ZX_ERR_IO` without hanging.
+        let (key_io_meta, vmo_io_meta) = proxy
+            .create_vmo(file_size, fblock::CreateVmoOptions::empty())
+            .await
+            .unwrap()
+            .expect("create_vmo io_meta failed");
+        send_fsverity_map(key_io_meta, 0, 32768);
+        fasync::unblock(move || {
+            let mut buf = [0u8; 4096];
+            assert_eq!(vmo_io_meta.read(&mut buf, 0), Err(zx::Status::IO));
+            assert_eq!(vmo_io_meta.read(&mut buf, 0), Err(zx::Status::IO));
+        })
+        .await;
+
+        proxy.close().await.expect("close fidl failed").expect("close session failed");
+        task.await;
     }
 
     #[fuchsia::test]

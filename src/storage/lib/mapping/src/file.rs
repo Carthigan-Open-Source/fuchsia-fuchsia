@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::fsverity::read_fsverity_metadata;
 use crate::reader::{
     BlockService, GuardedBlockService, MAX_READ_BUFFER_SIZE, read_aligned_range,
     read_aligned_range_with_precommit,
@@ -16,6 +17,7 @@ use byteorder::{LittleEndian, ReadBytesExt};
 use delivery_blob::compression::{
     CompressionAlgorithm, CompressionInfo, DataBuffer, StreamingDecompressor,
 };
+use fsverity_merkle::MerkleVerifier;
 use fuchsia_sync::{Mutex, MutexGuard};
 use futures::channel::oneshot;
 use fxfs_crypto::{Cipher, FxfsCipher, UnwrappedKey};
@@ -95,6 +97,8 @@ pub enum Transform {
     Compressed(CompressionInfo),
     /// The file is stored encrypted with a cipher.
     Encrypted(Arc<dyn Cipher>),
+    /// The file is protected by fsverity (and optionally encrypted with a cipher).
+    Fsverity { cipher: Option<Arc<dyn Cipher>>, verifier: MerkleVerifier },
 }
 
 impl std::fmt::Debug for Transform {
@@ -103,6 +107,10 @@ impl std::fmt::Debug for Transform {
             Self::None => write!(f, "Transform::None"),
             Self::Compressed(_) => write!(f, "Transform::Compressed(..)"),
             Self::Encrypted(cipher) => f.debug_tuple("Transform::Encrypted").field(cipher).finish(),
+            Self::Fsverity { cipher, .. } => f
+                .debug_struct("Transform::Fsverity")
+                .field("cipher", cipher)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -230,7 +238,9 @@ impl File {
     /// Returns the cipher if the file is encrypted.
     pub fn cipher(&self) -> Option<&Arc<dyn Cipher>> {
         match self.transform() {
-            Transform::Encrypted(cipher) => Some(cipher),
+            Transform::Encrypted(cipher) | Transform::Fsverity { cipher: Some(cipher), .. } => {
+                Some(cipher)
+            }
             _ => None,
         }
     }
@@ -241,7 +251,9 @@ impl File {
             Transform::Compressed(info) => {
                 read_ahead_size_for_chunk_size(info.chunk_size(), TARGET_READ_AHEAD_SIZE)
             }
-            Transform::None | Transform::Encrypted(_) => TARGET_READ_AHEAD_SIZE,
+            Transform::None | Transform::Encrypted(_) | Transform::Fsverity { .. } => {
+                TARGET_READ_AHEAD_SIZE
+            }
         }
     }
 
@@ -250,7 +262,9 @@ impl File {
     pub fn verification_alignment(&self) -> u64 {
         match self.transform() {
             Transform::Compressed(info) => info.chunk_size(),
-            Transform::None | Transform::Encrypted(_) => DEFAULT_VERIFICATION_ALIGNMENT,
+            Transform::None | Transform::Encrypted(_) | Transform::Fsverity { .. } => {
+                DEFAULT_VERIFICATION_ALIGNMENT
+            }
         }
     }
 
@@ -473,7 +487,9 @@ impl File {
             Decompress,
         }
         let mode = (read_range.start < self.uncompressed_size).then(|| match self.transform() {
-            Transform::None | Transform::Encrypted(_) => ReadMode::Raw(read_range.start),
+            Transform::None | Transform::Encrypted(_) | Transform::Fsverity { .. } => {
+                ReadMode::Raw(read_range.start)
+            }
             Transform::Compressed(info) => {
                 match info.raw_offset_for_uncompressed_range(&read_range, BLOCK_SIZE) {
                     Some(offset) => ReadMode::Raw(offset),
@@ -588,6 +604,19 @@ impl File {
                         log::error!(error:?; "Failed to decrypt mapped file chunk");
                         page_request.set_failure_status(zx::Status::IO);
                         return ControlFlow::Break(());
+                    }
+                    if let Transform::Fsverity { verifier, .. } = this.transform() {
+                        if let Err(status) =
+                            verifier.verify(chunk_offset as usize, dest.subslice_mut(0..buf_len))
+                        {
+                            log::error!(
+                                status:?,
+                                offset = chunk_offset;
+                                "Failed to verify fsverity chunk"
+                            );
+                            page_request.set_failure_status(zx::Status::IO_DATA_INTEGRITY);
+                            return ControlFlow::Break(());
+                        }
                     }
                     if page_request.commit(commit_len).is_err() {
                         return ControlFlow::Break(());
@@ -1325,7 +1354,7 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
     // file is currently loading or unmapped, queues the request to be fulfilled when loaded. If
     // metadata loading failed, notifies `delivery_handler.fail_page_request` with the recorded
     // status under `registration_lock(key)`.
-    fn handle_page_request(&self, key: u64, range: Range<u64>) {
+    pub fn handle_page_request(&self, key: u64, range: Range<u64>) {
         storage_trace::duration!(
             "storage",
             "Files::handle_page_request",
@@ -2388,17 +2417,28 @@ fn decode_child_extents(
 }
 
 /// Processes a claimed raw mapping command (`RawMappingCommand`), decoding extent descriptors,
-/// reading blob metadata from storage, registering Merkle leaves via `files`, inserting/removing
-/// the file from `files`, and holding the command's [`SlotGuard`] until any asynchronous metadata
-/// read completes and any replaced or removed [`File`] (including all in-flight block reads on it)
-/// has been dropped.
+/// reading any blob or fsverity metadata from storage, registering blob Merkle leaves when
+/// applicable, inserting/removing the file from `files`, and holding the command's [`SlotGuard`]
+/// until any asynchronous metadata read completes and any replaced or removed [`File`] (including
+/// all in-flight block reads on it) has been dropped.
 pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHandler>(
     mut msg: Message<'_, RawMappingCommand>,
     receiver: &Arc<Receiver<RawMappingCommand>>,
     files: &Arc<Files<S, D>>,
 ) -> Result<(), Error> {
-    let cmd = *msg;
-    match MappingCommand::try_from(cmd)? {
+    let cmd = MappingCommand::try_from(*msg)?;
+    match (files.has_parent(), &cmd) {
+        (_, MappingCommand::CloseBlob { .. })
+        | (false, MappingCommand::Mappings { .. } | MappingCommand::FsverityMappings { .. })
+        | (true, MappingCommand::ChildMappings { .. }) => {}
+        (true, MappingCommand::Mappings { .. } | MappingCommand::FsverityMappings { .. }) => {
+            bail!("Root mapping command is not valid on child sessions");
+        }
+        (false, MappingCommand::ChildMappings { .. }) => {
+            bail!("ChildMappings command is only valid on child sessions");
+        }
+    }
+    match cmd {
         MappingCommand::Mappings {
             key,
             offset,
@@ -2409,9 +2449,6 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
             extent_count,
             encrypted,
         } => {
-            if files.has_parent() {
-                bail!("Root Mappings command is not valid on child sessions");
-            }
             let decoded = decode_root_mapping(
                 &mut msg,
                 offset,
@@ -2498,9 +2535,6 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
             }
         }
         MappingCommand::ChildMappings { key, parent_key, offset, stored_size, extent_count } => {
-            if files.parent_files.is_none() {
-                bail!("ChildMappings command is only valid on child sessions");
-            }
             let decoded = decode_child_extents(&msg, offset, extent_count);
             let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
             match decoded {
@@ -2518,6 +2552,62 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
         MappingCommand::CloseBlob { key } => {
             let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
             files.remove_with_slot_guard(key, Some(slot_guard));
+            Ok(())
+        }
+        MappingCommand::FsverityMappings {
+            key,
+            offset,
+            stored_size,
+            device_offset,
+            metadata_count,
+            extent_count,
+            encrypted,
+        } => {
+            let decoded = if metadata_count == 0 {
+                Err(anyhow!("Fsverity files must have metadata extents"))
+            } else {
+                decode_mappings_payload(
+                    &mut msg,
+                    offset,
+                    device_offset,
+                    extent_count,
+                    metadata_count,
+                    encrypted,
+                )
+            };
+            let slot_guard = Arc::new(msg.into_slot_guard(Arc::clone(receiver)));
+            let payload = match decoded {
+                Ok(payload) => payload,
+                Err(error) => {
+                    files.fail_with_slot_guard(
+                        key,
+                        zx::Status::IO_DATA_INTEGRITY,
+                        Some(slot_guard),
+                    );
+                    return Err(error);
+                }
+            };
+
+            let (guard, _) = LoadingFileGuard::new(files.clone(), key, slot_guard);
+            let service = files.service().clone();
+            let guarded_service =
+                GuardedBlockService::new(service.as_ref(), Arc::clone(&guard.slot_guard));
+            let data_extents = payload.data_extents;
+            read_fsverity_metadata(
+                &guarded_service,
+                &payload.metadata_extents,
+                stored_size,
+                payload.cipher,
+                move |res| match res {
+                    Ok(transform) => {
+                        let file = Arc::new(File::new(data_extents, stored_size, transform));
+                        guard.commit(file, None, &[]);
+                    }
+                    Err(status) => {
+                        guard.fail(status);
+                    }
+                },
+            );
             Ok(())
         }
     }
@@ -2542,6 +2632,7 @@ pub mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
+    use vmo_fifo::{Receiver, SyncSender};
 
     fn serialize_metadata(metadata: &BlobMetadata) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -8269,5 +8360,62 @@ pub mod tests {
         for rx in receivers.lock().iter() {
             assert!(rx.commits().is_empty());
         }
+    }
+    #[fuchsia::test]
+    fn test_session_command_validation() {
+        let service = Arc::new(FakeBlockService::new(vec![0u8; 4096]));
+        let parent_files =
+            Arc::new(Files::new(service.clone(), NoopDeliveryHandler, zx::Port::create()));
+        let child_files = Files::new_child(service, zx::Port::create(), parent_files.clone());
+
+        let vmo = zx::Vmo::create(65536).expect("Vmo::create failed");
+        let vmo_rx = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("dup vmo failed");
+        let sender = SyncSender::<RawMappingCommand>::new(vmo, vmo_fifo::Alignment::SIZE_8B, 16)
+            .expect("SyncSender failed");
+        let receiver =
+            Arc::new(Receiver::<RawMappingCommand>::new(vmo_rx, 16).expect("Receiver failed"));
+
+        // Child sessions must reject both `Mappings` and `FsverityMappings`.
+        let root_mappings = MappingCommand::Mappings {
+            key: 201,
+            offset: 0,
+            stored_size: 4096,
+            uncompressed_size: 4096,
+            device_offset: 0,
+            metadata_count: 0,
+            extent_count: 0,
+            encrypted: false,
+        };
+        sender.push(root_mappings.into()).expect("push root_mappings failed");
+        let msg = receiver.claim().expect("claim failed");
+        assert!(process_mapping_command(msg, &receiver, &child_files).is_err());
+        assert!(child_files.get_file(201).is_none());
+
+        let fsverity_mappings = MappingCommand::FsverityMappings {
+            key: 202,
+            offset: 0,
+            stored_size: 4096,
+            device_offset: 0,
+            metadata_count: 1,
+            extent_count: 0,
+            encrypted: false,
+        };
+        sender.push(fsverity_mappings.into()).expect("push fsverity_mappings failed");
+        let msg = receiver.claim().expect("claim failed");
+        assert!(process_mapping_command(msg, &receiver, &child_files).is_err());
+        assert!(child_files.get_file(202).is_none());
+
+        // Root sessions must reject `ChildMappings`.
+        let child_mappings = MappingCommand::ChildMappings {
+            key: 203,
+            parent_key: 1,
+            offset: 0,
+            stored_size: 4096,
+            extent_count: 0,
+        };
+        sender.push(child_mappings.into()).expect("push child_mappings failed");
+        let msg = receiver.claim().expect("claim failed");
+        assert!(process_mapping_command(msg, &receiver, &parent_files).is_err());
+        assert!(parent_files.get_file(203).is_none());
     }
 }
