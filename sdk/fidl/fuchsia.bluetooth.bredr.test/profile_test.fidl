@@ -33,6 +33,20 @@ closed protocol PeerObserver {
     }) -> ();
 };
 
+/// `AudioOffloadHandler` receives `AudioOffloadExt` server ends for L2CAP channels created
+/// for a `MockPeer`.
+open protocol AudioOffloadHandler {
+    /// Called when an L2CAP channel is established for the associated `MockPeer` and an
+    /// `AudioOffloadExt` protocol is attached to it.
+    ///
+    /// + request `peer_id` The remote peer the channel is connected to.
+    /// + request `offload` Server end of the `AudioOffloadExt` protocol attached to the channel.
+    flexible NewChannel(resource table {
+        1: peer_id fuchsia.bluetooth.PeerId;
+        2: offload server_end:fuchsia.bluetooth.bredr.AudioOffloadExt;
+    });
+};
+
 /// `MockPeer` provides an interface for managing the lifetime of a mock peer in the piconet.
 /// Dropping `MockPeer` will unregister the peer from the Profile Test Server database.
 ///   - Any launched components associated with the mock peer will be terminated.
@@ -54,6 +68,17 @@ closed protocol MockPeer {
     /// + request `interface` Interface to drive mock peer behavior.
     strict ConnectProxy(resource struct {
         interface server_end:fuchsia.bluetooth.bredr.Profile;
+    }) -> ();
+
+    /// Registers a handler to receive `AudioOffloadExt` server ends for L2CAP channels created
+    /// for this mock peer (both outbound channels initiated via `Profile.Connect` and inbound
+    /// channels delivered via `ConnectionReceiver` / `ConnectionReceiver2`).
+    ///
+    /// If not set, `Channel.ext_audio_offload` will be omitted on channels for this peer.
+    ///
+    /// + request `handler` Handler that will serve `AudioOffloadExt` requests for this peer.
+    strict SetAudioOffloadHandler(resource struct {
+        handler client_end:AudioOffloadHandler;
     }) -> ();
 };
 

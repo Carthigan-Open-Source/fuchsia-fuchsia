@@ -15,9 +15,13 @@ use fuchsia_component::server::ServiceFs;
 use fuchsia_component_test::{
     Capability, ChildOptions, LocalComponentHandles, RealmBuilder, RealmInstance, Ref, Route,
 };
+use futures::channel::mpsc;
 use futures::stream::StreamExt;
-use futures::{TryFutureExt, TryStreamExt};
+use futures::{FutureExt, TryFutureExt, TryStreamExt};
 use log::info;
+use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use zx::{self as zx, MonotonicDuration};
 
 /// Timeout for updates over the PeerObserver of a MockPeer.
@@ -75,6 +79,7 @@ pub struct PiconetMemberSpec {
     /// Note: Only protocol capabilities may be specified here.
     expose_decls: Vec<ExposeDecl>,
     observer: Option<bredr_test::PeerObserverProxy>,
+    audio_offload_handler: Option<bredr_test::AudioOffloadHandlerProxy>,
 }
 
 impl PiconetMemberSpec {
@@ -114,7 +119,17 @@ impl PiconetMemberSpec {
         let (peer_proxy, peer_stream) =
             f_end::create_proxy_and_stream::<bredr_test::PeerObserverMarker>();
 
-        Ok((Self { name, id, rfcomm_url, expose_decls, observer: Some(peer_proxy) }, peer_stream))
+        Ok((
+            Self {
+                name,
+                id,
+                rfcomm_url,
+                expose_decls,
+                observer: Some(peer_proxy),
+                audio_offload_handler: None,
+            },
+            peer_stream,
+        ))
     }
 
     /// Create a PiconetMemberSpec designed to be used with a peer that will be driven
@@ -131,7 +146,7 @@ impl PiconetMemberSpec {
         } else {
             Vec::new()
         };
-        Self { name, id, rfcomm_url, expose_decls, observer: None }
+        Self { name, id, rfcomm_url, expose_decls, observer: None, audio_offload_handler: None }
     }
 }
 
@@ -222,11 +237,12 @@ impl PiconetMember {
 pub struct BtProfileComponent {
     observer_stream: bredr_test::PeerObserverRequestStream,
     profile_id: bt_types::PeerId,
+    audio_offload: Option<AudioOffloadObserver>,
 }
 
 impl BtProfileComponent {
     pub fn new(stream: bredr_test::PeerObserverRequestStream, id: bt_types::PeerId) -> Self {
-        Self { observer_stream: stream, profile_id: id }
+        Self { observer_stream: stream, profile_id: id, audio_offload: None }
     }
 
     pub fn peer_id(&self) -> bt_types::PeerId {
@@ -306,6 +322,187 @@ impl BtProfileComponent {
             x => Err(format_err!("Expected PeerConnected but got: {:?}", x)),
         }
     }
+
+    /// Expects the profile to start audio offload on a channel with `other`, returning the
+    /// requested `AudioOffloadConfiguration`.
+    pub async fn expect_audio_offload_started(
+        &mut self,
+        other: bt_types::PeerId,
+    ) -> Result<bredr::AudioOffloadConfiguration, Error> {
+        let offload = self
+            .audio_offload
+            .as_mut()
+            .ok_or_else(|| format_err!("audio offload not enabled for this profile"))?;
+        offload.expect_started(other).await
+    }
+
+    /// Expects the profile to stop audio offload on a channel with `other`.
+    pub async fn expect_audio_offload_stopped(
+        &mut self,
+        other: bt_types::PeerId,
+    ) -> Result<(), Error> {
+        let offload = self
+            .audio_offload
+            .as_mut()
+            .ok_or_else(|| format_err!("audio offload not enabled for this profile"))?;
+        offload.expect_stopped(other).await
+    }
+}
+
+/// Events observed on an audio offload session driven by [`AudioOffloadObserver`].
+#[derive(Debug, PartialEq)]
+enum AudioOffloadEvent {
+    Started { peer_id: bt_types::PeerId, configuration: bredr::AudioOffloadConfiguration },
+    Stopped { peer_id: bt_types::PeerId },
+}
+
+/// Drives a default in-process `fuchsia.bluetooth.bredr.AudioOffloadExt` server for a peer in the
+/// mock piconet. Dropping this observer stops the background server task.
+#[derive(Debug)]
+struct AudioOffloadObserver {
+    events: mpsc::UnboundedReceiver<AudioOffloadEvent>,
+    _task: fasync::Task<()>,
+}
+
+impl AudioOffloadObserver {
+    fn from_handler_stream(
+        handler_stream: bredr_test::AudioOffloadHandlerRequestStream,
+        supported_features: Vec<bredr::AudioOffloadFeatures>,
+    ) -> Self {
+        let (event_tx, events) = mpsc::unbounded();
+        let task = fasync::Task::spawn(serve_audio_offload_handler(
+            handler_stream,
+            supported_features,
+            event_tx,
+        ));
+        Self { events, _task: task }
+    }
+
+    async fn expect_event(&mut self) -> Result<AudioOffloadEvent, Error> {
+        self.events
+            .next()
+            .on_timeout(peer_observer_timeout().after_now(), || None)
+            .await
+            .ok_or_else(|| format_err!("audio offload observer closed or timed out"))
+    }
+
+    async fn expect_started(
+        &mut self,
+        other: bt_types::PeerId,
+    ) -> Result<bredr::AudioOffloadConfiguration, Error> {
+        match self.expect_event().await? {
+            AudioOffloadEvent::Started { peer_id, configuration } if peer_id == other => {
+                Ok(configuration)
+            }
+            other_event => Err(format_err!(
+                "Expected AudioOffloadEvent::Started for {other}, got {other_event:?}"
+            )),
+        }
+    }
+
+    async fn expect_stopped(&mut self, other: bt_types::PeerId) -> Result<(), Error> {
+        match self.expect_event().await? {
+            AudioOffloadEvent::Stopped { peer_id } if peer_id == other => Ok(()),
+            other_event => Err(format_err!(
+                "Expected AudioOffloadEvent::Stopped for {other}, got {other_event:?}"
+            )),
+        }
+    }
+}
+
+async fn serve_audio_offload_handler(
+    mut handler_stream: bredr_test::AudioOffloadHandlerRequestStream,
+    supported_features: Vec<bredr::AudioOffloadFeatures>,
+    event_tx: mpsc::UnboundedSender<AudioOffloadEvent>,
+) {
+    let scope = fasync::Scope::new();
+    let scope_handle = scope.to_handle();
+    let active_offload = Arc::new(AtomicBool::new(false));
+    let supported_features = Arc::new(supported_features);
+
+    while let Some(Ok(req)) = handler_stream.next().await {
+        let bredr_test::AudioOffloadHandlerRequest::NewChannel { payload, .. } = req else {
+            continue;
+        };
+        let (Some(peer_id), Some(offload)) =
+            (payload.peer_id.map(bt_types::PeerId::from), payload.offload)
+        else {
+            continue;
+        };
+        let _ = scope_handle.spawn(serve_audio_offload_ext(
+            peer_id,
+            offload.into_stream(),
+            supported_features.clone(),
+            active_offload.clone(),
+            event_tx.clone(),
+            scope_handle.clone(),
+        ));
+    }
+    scope.join().await;
+}
+
+async fn serve_audio_offload_ext(
+    peer_id: bt_types::PeerId,
+    mut stream: bredr::AudioOffloadExtRequestStream,
+    features: Arc<Vec<bredr::AudioOffloadFeatures>>,
+    active: Arc<AtomicBool>,
+    event_tx: mpsc::UnboundedSender<AudioOffloadEvent>,
+    scope: fasync::ScopeHandle,
+) {
+    while let Some(Ok(req)) = stream.next().await {
+        match req {
+            bredr::AudioOffloadExtRequest::GetSupportedFeatures { responder } => {
+                let _ = responder.send(&bredr::AudioOffloadExtGetSupportedFeaturesResponse {
+                    audio_offload_features: Some((*features).clone()),
+                    ..Default::default()
+                });
+            }
+            bredr::AudioOffloadExtRequest::StartAudioOffload {
+                configuration, controller, ..
+            } => {
+                let codec_supported =
+                    configuration.codec.as_ref().is_some_and(|c| features.contains(c));
+                if !codec_supported {
+                    let _ = controller.close_with_epitaph(zx::Status::NOT_SUPPORTED);
+                    continue;
+                }
+                if active.swap(true, Ordering::SeqCst) {
+                    let _ = controller.close_with_epitaph(zx::Status::ALREADY_BOUND);
+                    continue;
+                }
+                let (ctrl_stream, ctrl_handle) = controller.into_stream_and_control_handle();
+                let _ = ctrl_handle.send_on_started();
+                let _ =
+                    event_tx.unbounded_send(AudioOffloadEvent::Started { peer_id, configuration });
+                let _ = scope.spawn(serve_audio_offload_controller(
+                    peer_id,
+                    ctrl_stream,
+                    active.clone(),
+                    event_tx.clone(),
+                ));
+            }
+            bredr::AudioOffloadExtRequest::_UnknownMethod { .. } => {}
+        }
+    }
+}
+
+async fn serve_audio_offload_controller(
+    peer_id: bt_types::PeerId,
+    mut ctrl_stream: bredr::AudioOffloadControllerRequestStream,
+    active: Arc<AtomicBool>,
+    event_tx: mpsc::UnboundedSender<AudioOffloadEvent>,
+) {
+    while let Some(Ok(ctrl_req)) = ctrl_stream.next().await {
+        match ctrl_req {
+            bredr::AudioOffloadControllerRequest::Stop { responder } => {
+                let _ = responder.send();
+                break;
+            }
+            bredr::AudioOffloadControllerRequest::_UnknownMethod { .. } => {}
+        }
+    }
+    active.store(false, Ordering::SeqCst);
+    let _ = event_tx.unbounded_send(AudioOffloadEvent::Stopped { peer_id });
 }
 
 /// Adds a profile to the test topology.
@@ -331,6 +528,7 @@ async fn add_profile_to_topology<'a>(
         spec.id,
         bredr::ProfileMarker::PROTOCOL_NAME.to_string(),
         spec.observer.take(),
+        spec.audio_offload_handler.take(),
     )
     .await?;
 
@@ -432,6 +630,7 @@ async fn add_mock_piconet_member<'a, 'b>(
         mock.id,
         profile_path.clone(),
         mock.observer.take(),
+        mock.audio_offload_handler.take(),
     )
     .await?;
 
@@ -492,6 +691,7 @@ async fn add_mock_piconet_component(
     id: bt_types::PeerId,
     profile_svc_path: String,
     observer_src: Option<bredr_test::PeerObserverProxy>,
+    audio_offload_handler: Option<bredr_test::AudioOffloadHandlerProxy>,
 ) -> Result<(), Error> {
     // If there is no observer, make a channel and fill it in. The server end
     // of the channel is passed to a future which just reads the channel to
@@ -510,7 +710,14 @@ async fn add_mock_piconet_component(
             name,
             move |m: LocalComponentHandles| {
                 let observer = observer.clone();
-                Box::pin(piconet_member(m, id, profile_svc_path.clone(), observer))
+                let audio_offload_handler = audio_offload_handler.clone();
+                Box::pin(piconet_member(
+                    m,
+                    id,
+                    profile_svc_path.clone(),
+                    observer,
+                    audio_offload_handler,
+                ))
             },
             ChildOptions::new(),
         )
@@ -527,6 +734,7 @@ async fn piconet_member(
     id: bt_types::PeerId,
     profile_svc_path: String,
     peer_observer: bredr_test::PeerObserverProxy,
+    audio_offload_handler: Option<bredr_test::AudioOffloadHandlerProxy>,
 ) -> Result<(), Error> {
     // connect to the profile service to drive the mock peer
     let pro_test: bredr_test::ProfileTestProxy = handles.connect_to_protocol()?;
@@ -536,17 +744,41 @@ async fn piconet_member(
         info!("Received ServiceFs `Profile` connection request for piconet_member: {:?}", id);
         let profile_test = pro_test.clone();
         let observer = peer_observer.clone();
+        let offload_handler = audio_offload_handler.clone();
 
         fasync::Task::local(async move {
             let (client, observer_req_stream) =
                 register_piconet_member(&profile_test, id).await.unwrap();
+
+            let offload_fwd_fut = if let Some(handler_proxy) = offload_handler {
+                let (handler_client, handler_stream) =
+                    f_end::create_request_stream::<bredr_test::AudioOffloadHandlerMarker>();
+                client
+                    .set_audio_offload_handler(handler_client)
+                    .await
+                    .expect("Couldn't set `AudioOffloadHandler`");
+                async move {
+                    if let Err(e) =
+                        fwd_audio_offload_handler(handler_stream, handler_proxy, id).await
+                    {
+                        log::warn!("AudioOffloadHandler forwarding failed for {}: {:?}", id, e);
+                    }
+                    futures::future::pending::<()>().await;
+                }
+                .boxed()
+            } else {
+                futures::future::pending().boxed()
+            };
 
             let err_str = format!("Couldn't connect to `Profile` for peer {:?}", id);
 
             let _ = client.connect_proxy_(chan.into()).await.expect(&err_str);
 
             // keep us running and hold on until termination to keep the mock alive
-            fwd_observer_callbacks(observer_req_stream, &observer, id).await.unwrap();
+            let observer_fut = pin!(async {
+                fwd_observer_callbacks(observer_req_stream, &observer, id).await.unwrap();
+            });
+            let _ = futures::future::select(observer_fut, offload_fwd_fut).await;
         })
         .detach();
         Some(())
@@ -555,6 +787,27 @@ async fn piconet_member(
     let _ = fs.serve_connection(handles.outgoing_dir).expect("failed to serve service fs");
     fs.collect::<()>().await;
 
+    Ok(())
+}
+
+async fn fwd_audio_offload_handler(
+    mut source_req_stream: bredr_test::AudioOffloadHandlerRequestStream,
+    handler: bredr_test::AudioOffloadHandlerProxy,
+    id: bt_types::PeerId,
+) -> Result<(), Error> {
+    while let Some(req) =
+        source_req_stream.try_next().await.context("reading audio offload handler failed")?
+    {
+        let bredr_test::AudioOffloadHandlerRequest::NewChannel { payload, .. } = req else {
+            continue;
+        };
+        handler.new_channel(payload).or_else(|e| {
+            handle_fidl_err(
+                e,
+                format!("unexpected error forwarding audio offload channel for: {}", id),
+            )
+        })?;
+    }
     Ok(())
 }
 
@@ -829,8 +1082,61 @@ impl PiconetHarness {
         use_capabilities: Vec<ftest::Capability>,
         expose_capabilities: Vec<ftest::Capability>,
     ) -> Result<BtProfileComponent, Error> {
+        self.add_profile_inner(
+            name,
+            profile_url,
+            rfcomm_url,
+            use_capabilities,
+            expose_capabilities,
+            None,
+        )
+        .await
+    }
+
+    /// Add a profile with moniker `name` to the test topology with an in-process
+    /// `AudioOffloadExt` server advertising `supported_features`.
+    ///
+    /// Offload lifecycle events can be observed via
+    /// [`BtProfileComponent::expect_audio_offload_started`] and
+    /// [`BtProfileComponent::expect_audio_offload_stopped`].
+    pub async fn add_profile_with_audio_offload(
+        &mut self,
+        name: String,
+        profile_url: String,
+        rfcomm_url: Option<String>,
+        use_capabilities: Vec<ftest::Capability>,
+        expose_capabilities: Vec<ftest::Capability>,
+        supported_features: Vec<bredr::AudioOffloadFeatures>,
+    ) -> Result<BtProfileComponent, Error> {
+        let (handler_proxy, handler_stream) =
+            f_end::create_proxy_and_stream::<bredr_test::AudioOffloadHandlerMarker>();
+        let mut profile = self
+            .add_profile_inner(
+                name,
+                profile_url,
+                rfcomm_url,
+                use_capabilities,
+                expose_capabilities,
+                Some(handler_proxy),
+            )
+            .await?;
+        profile.audio_offload =
+            Some(AudioOffloadObserver::from_handler_stream(handler_stream, supported_features));
+        Ok(profile)
+    }
+
+    async fn add_profile_inner(
+        &mut self,
+        name: String,
+        profile_url: String,
+        rfcomm_url: Option<String>,
+        use_capabilities: Vec<ftest::Capability>,
+        expose_capabilities: Vec<ftest::Capability>,
+        audio_offload_handler: Option<bredr_test::AudioOffloadHandlerProxy>,
+    ) -> Result<BtProfileComponent, Error> {
         let (mut spec, request_stream) =
-            PiconetMemberSpec::for_profile(name, rfcomm_url, expose_capabilities.clone())?;
+            PiconetMemberSpec::for_profile(name, rfcomm_url, expose_capabilities)?;
+        spec.audio_offload_handler = audio_offload_handler;
         // Use capabilities can be directly turned into routes.
         let route = route_from_capabilities(
             use_capabilities,
@@ -1406,5 +1712,119 @@ mod tests {
         let root = test_harness.builder.get_realm_decl().await.expect("unable to get root decl");
         assert!(root.exposes.contains(&profile1_expose));
         assert!(root.exposes.contains(&profile2_expose));
+    }
+
+    #[fuchsia::test]
+    async fn test_add_profile_with_audio_offload() {
+        let mut test_harness = PiconetHarness::new().await;
+        let profile_name = "test-offload-profile";
+        let interposer_name = super::interposer_name_for_profile(profile_name);
+
+        let _profile = test_harness
+            .add_profile_with_audio_offload(
+                profile_name.to_string(),
+                "fuchsia-pkg://fuchsia.com/example#meta/example.cm".to_string(),
+                None,
+                vec![],
+                vec![],
+                vec![bredr::AudioOffloadFeatures::Sbc(bredr::AudioSbcSupport::default())],
+            )
+            .await
+            .expect("failed to add profile with audio offload");
+
+        test_harness.update_routes().await.expect("should update routes");
+        assert_realm_contains(&test_harness.builder, profile_name).await;
+        assert_realm_contains(&test_harness.builder, &interposer_name).await;
+    }
+
+    #[fuchsia::test]
+    async fn test_audio_offload_observer_lifecycle_and_errors() {
+        let (handler_proxy, handler_stream) =
+            f_end::create_proxy_and_stream::<bredr_test::AudioOffloadHandlerMarker>();
+        let sbc = bredr::AudioOffloadFeatures::Sbc(bredr::AudioSbcSupport::default());
+        let aac = bredr::AudioOffloadFeatures::Aac(bredr::AudioAacSupport::default());
+
+        let mut observer =
+            AudioOffloadObserver::from_handler_stream(handler_stream, vec![sbc.clone()]);
+
+        let peer_id = bt_types::PeerId(42);
+        let (offload_proxy, offload_server) = f_end::create_proxy::<bredr::AudioOffloadExtMarker>();
+        handler_proxy
+            .new_channel(bredr_test::AudioOffloadHandlerNewChannelRequest {
+                peer_id: Some(peer_id.into()),
+                offload: Some(offload_server),
+                ..Default::default()
+            })
+            .expect("send NewChannel");
+
+        // GetSupportedFeatures returns the configured features.
+        let resp = offload_proxy.get_supported_features().await.expect("GetSupportedFeatures");
+        assert_eq!(resp.audio_offload_features, Some(vec![sbc.clone()]));
+
+        // Unsupported codec closes controller with ZX_ERR_NOT_SUPPORTED.
+        let (bad_ctrl, bad_ctrl_server) =
+            f_end::create_proxy::<bredr::AudioOffloadControllerMarker>();
+        offload_proxy
+            .start_audio_offload(
+                &bredr::AudioOffloadConfiguration { codec: Some(aac), ..Default::default() },
+                bad_ctrl_server,
+            )
+            .expect("StartAudioOffload");
+        let mut bad_events = bad_ctrl.take_event_stream();
+        assert_matches!(
+            bad_events.next().await,
+            Some(Err(fidl::Error::ClientChannelClosed {
+                epitaph: fidl::Epitaph::Explicit(Err(zx::Status::NOT_SUPPORTED)),
+                ..
+            }))
+        );
+
+        // Supported codec sends OnStarted and emits AudioOffloadEvent::Started.
+        let sbc_config = bredr::AudioOffloadConfiguration {
+            codec: Some(sbc.clone()),
+            encoded_bit_rate: Some(328_000),
+            ..Default::default()
+        };
+        let (ctrl1, ctrl1_server) = f_end::create_proxy::<bredr::AudioOffloadControllerMarker>();
+        offload_proxy.start_audio_offload(&sbc_config, ctrl1_server).expect("StartAudioOffload");
+
+        let mut ctrl1_events = ctrl1.take_event_stream();
+        assert_matches!(
+            ctrl1_events.next().await,
+            Some(Ok(bredr::AudioOffloadControllerEvent::OnStarted {}))
+        );
+        let started_config = observer.expect_started(peer_id).await.expect("Started event");
+        assert_eq!(started_config, sbc_config);
+
+        // Concurrent StartAudioOffload closes controller with ZX_ERR_ALREADY_BOUND.
+        let (dup_ctrl, dup_ctrl_server) =
+            f_end::create_proxy::<bredr::AudioOffloadControllerMarker>();
+        offload_proxy.start_audio_offload(&sbc_config, dup_ctrl_server).expect("StartAudioOffload");
+        let mut dup_events = dup_ctrl.take_event_stream();
+        assert_matches!(
+            dup_events.next().await,
+            Some(Err(fidl::Error::ClientChannelClosed {
+                epitaph: fidl::Epitaph::Explicit(Err(zx::Status::ALREADY_BOUND)),
+                ..
+            }))
+        );
+
+        // Calling Stop() emits AudioOffloadEvent::Stopped.
+        ctrl1.stop().await.expect("Stop");
+        observer.expect_stopped(peer_id).await.expect("Stopped event");
+
+        // Starting again after Stop() succeeds, and dropping the controller also emits Stopped.
+        let (ctrl2, ctrl2_server) = f_end::create_proxy::<bredr::AudioOffloadControllerMarker>();
+        offload_proxy.start_audio_offload(&sbc_config, ctrl2_server).expect("StartAudioOffload 2");
+        let mut ctrl2_events = ctrl2.take_event_stream();
+        assert_matches!(
+            ctrl2_events.next().await,
+            Some(Ok(bredr::AudioOffloadControllerEvent::OnStarted {}))
+        );
+        let _ = observer.expect_started(peer_id).await.expect("Started event 2");
+
+        drop(ctrl2_events);
+        drop(ctrl2);
+        observer.expect_stopped(peer_id).await.expect("Stopped event on drop");
     }
 }

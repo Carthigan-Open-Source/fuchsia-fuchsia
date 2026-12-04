@@ -110,6 +110,10 @@ pub struct MockPeer {
 
     /// Outstanding advertised services and their connection receivers.
     services: DetachableMap<RegistrationHandle, ConnectionReceiverClient>,
+
+    /// Optional handler to receive `AudioOffloadExt` server ends for channels created for this
+    /// peer.
+    audio_offload_handler: Option<bredr_test::AudioOffloadHandlerProxy>,
 }
 
 impl MockPeer {
@@ -121,7 +125,36 @@ impl MockPeer {
             search_mgr: Arc::new(RwLock::new(SearchSet::new())),
             service_mgr: Arc::new(RwLock::new(ServiceSet::new(id))),
             services: DetachableMap::new(),
+            audio_offload_handler: None,
         }
+    }
+
+    pub fn set_audio_offload_handler(&mut self, handler: bredr_test::AudioOffloadHandlerProxy) {
+        self.audio_offload_handler = Some(handler);
+    }
+
+    /// Attaches an `AudioOffloadExt` endpoint to `channel` if an offload handler is registered for
+    /// this peer.
+    pub fn maybe_attach_audio_offload(&self, remote_peer: PeerId, channel: &mut bredr::Channel) {
+        let Some(handler) = self.audio_offload_handler.as_ref() else {
+            return;
+        };
+        let (client, server) = fidl::endpoints::create_endpoints::<bredr::AudioOffloadExtMarker>();
+        let request = bredr_test::AudioOffloadHandlerNewChannelRequest {
+            peer_id: Some(remote_peer.into()),
+            offload: Some(server),
+            ..Default::default()
+        };
+        if let Err(e) = handler.new_channel(request) {
+            warn!(
+                peer_id:% = self.id,
+                remote_peer:%,
+                e:?;
+                "Failed to notify AudioOffloadHandler"
+            );
+            return;
+        }
+        channel.ext_audio_offload = Some(client);
     }
 
     pub fn peer_id(&self) -> PeerId {
@@ -255,7 +288,9 @@ impl MockPeer {
         // Build the L2CAP descriptor and notify the receiver.
         let protocol = build_l2cap_descriptor(psm);
         let (local, remote) = Channel::create_socket_pair_with_max_tx(DEFAULT_TX_SDU_SIZE);
-        proxy.connected(other, remote.try_into()?, &protocol)?;
+        let mut remote: bredr::Channel = remote.try_into()?;
+        self.maybe_attach_audio_offload(other, &mut remote);
+        proxy.connected(other, remote, &protocol)?;
 
         // Notify observer relay of the connection.
         let _ = self.observer.as_ref().map(|o| Self::relay_connected(o, other, protocol));
@@ -711,5 +746,92 @@ mod tests {
 
         // Should be echoed on the observer.
         expect_observer_service_found(&mut exec, &mut observer_stream, other_peer);
+    }
+
+    #[fuchsia::test]
+    fn audio_offload_ext_attached_when_handler_registered() {
+        let mut exec = fasync::TestExecutor::new();
+
+        let id = PeerId(90);
+        let (mut mock_peer, _observer_stream) = create_mock_peer(id).expect("valid mock peer");
+        let (mut conn_stream, _registered, _svc_ids, _closed_fut) =
+            build_and_register_service(&mut mock_peer);
+
+        let remote_peer = PeerId(91);
+
+        // Without an AudioOffloadHandler, ext_audio_offload should be None.
+        let _local = mock_peer.new_connection(remote_peer, Psm::AVDTP).expect("valid connection");
+        match exec.run_until_stalled(&mut conn_stream.next()) {
+            Poll::Ready(Some(Ok(bredr::ConnectionReceiver2Request::Connected {
+                payload,
+                responder,
+                ..
+            }))) => {
+                let _ = responder.send();
+                assert!(payload.channel.unwrap().ext_audio_offload.is_none());
+            }
+            x => panic!("Expected Connected but got: {:?}", x),
+        }
+
+        // Register an AudioOffloadHandler and connect again.
+        let (handler_proxy, mut handler_stream) =
+            create_proxy_and_stream::<bredr_test::AudioOffloadHandlerMarker>();
+        mock_peer.set_audio_offload_handler(handler_proxy);
+
+        let _local = mock_peer.new_connection(remote_peer, Psm::AVDTP).expect("valid connection");
+        let offload_client = match exec.run_until_stalled(&mut conn_stream.next()) {
+            Poll::Ready(Some(Ok(bredr::ConnectionReceiver2Request::Connected {
+                payload,
+                responder,
+                ..
+            }))) => {
+                let _ = responder.send();
+                payload
+                    .channel
+                    .unwrap()
+                    .ext_audio_offload
+                    .expect("ext_audio_offload should be present")
+                    .into_proxy()
+            }
+            x => panic!("Expected Connected but got: {:?}", x),
+        };
+
+        let mut offload_server = match exec.run_until_stalled(&mut handler_stream.next()) {
+            Poll::Ready(Some(Ok(bredr_test::AudioOffloadHandlerRequest::NewChannel {
+                payload,
+                ..
+            }))) => {
+                assert_eq!(payload.peer_id, Some(remote_peer.into()));
+                payload.offload.expect("offload server_end present").into_stream()
+            }
+            x => panic!("Expected NewChannel but got: {:?}", x),
+        };
+
+        // Verify the client and server ends are wired together.
+        let mut features_fut = offload_client.get_supported_features();
+        assert!(exec.run_until_stalled(&mut features_fut).is_pending());
+        match exec.run_until_stalled(&mut offload_server.next()) {
+            Poll::Ready(Some(Ok(bredr::AudioOffloadExtRequest::GetSupportedFeatures {
+                responder,
+            }))) => {
+                responder
+                    .send(&bredr::AudioOffloadExtGetSupportedFeaturesResponse {
+                        audio_offload_features: Some(vec![bredr::AudioOffloadFeatures::Sbc(
+                            bredr::AudioSbcSupport::default(),
+                        )]),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            x => panic!("Expected GetSupportedFeatures but got: {:?}", x),
+        }
+        let resp = match exec.run_until_stalled(&mut features_fut) {
+            Poll::Ready(Ok(resp)) => resp,
+            x => panic!("Expected GetSupportedFeatures response but got: {:?}", x),
+        };
+        assert_eq!(
+            resp.audio_offload_features,
+            Some(vec![bredr::AudioOffloadFeatures::Sbc(bredr::AudioSbcSupport::default())])
+        );
     }
 }

@@ -98,6 +98,15 @@ impl MockPiconetServer {
         inner.unregister_peer(&id)
     }
 
+    fn set_audio_offload_handler(
+        &self,
+        id: PeerId,
+        handler: ClientEnd<bredr_test::AudioOffloadHandlerMarker>,
+    ) -> Result<(), Error> {
+        let mut inner = self.inner.lock();
+        inner.set_audio_offload_handler(id, handler.into_proxy())
+    }
+
     fn new_advertisement(
         &self,
         id: PeerId,
@@ -198,6 +207,14 @@ impl MockPiconetServer {
                 let stream = interface.into_stream();
                 profile_requests.push(stream.tagged(id).with_epitaph(id));
                 info!("Added ProfileRequestStream from MockPeer request for peer: {:?}", id);
+                if let Err(e) = responder.send() {
+                    warn!("Error sending on responder: {:?}", e);
+                }
+            }
+            bredr_test::MockPeerRequest::SetAudioOffloadHandler { handler, responder } => {
+                if let Err(e) = self.set_audio_offload_handler(id, handler) {
+                    warn!("Failed to set AudioOffloadHandler for peer {:?}: {:?}", id, e);
+                }
                 if let Err(e) = responder.send() {
                     warn!("Error sending on responder: {:?}", e);
                 }
@@ -332,6 +349,17 @@ impl MockPiconetServerInner {
         Ok(())
     }
 
+    pub fn set_audio_offload_handler(
+        &mut self,
+        id: PeerId,
+        handler: bredr_test::AudioOffloadHandlerProxy,
+    ) -> Result<(), Error> {
+        let peer =
+            self.peers.get_mut(&id).ok_or_else(|| format_err!("Peer {} is not registered", id))?;
+        peer.set_audio_offload_handler(handler);
+        Ok(())
+    }
+
     /// Attempts to add a new advertisement for a set of `services` for the peer.
     ///
     /// If the registration of services is successful, attempts to match the newly
@@ -371,9 +399,10 @@ impl MockPiconetServerInner {
         other: PeerId,
         connection: bredr::ConnectParameters,
     ) -> Result<bredr::Channel, Error> {
-        if !self.contains_peer(&initiator) {
-            return Err(format_err!("Peer {} is not registered", initiator));
-        }
+        let initiator_peer = self
+            .peers
+            .get(&initiator)
+            .ok_or_else(|| format_err!("Peer {} is not registered", initiator))?;
 
         if initiator == other {
             return Err(format_err!("Cannot establish connection to oneself"));
@@ -390,10 +419,14 @@ impl MockPiconetServerInner {
         };
 
         // Attempt to establish a connection between the peers.
-        self.peers
+        let mut local = self
+            .peers
             .get(&other)
             .map(|peer| peer.new_connection(initiator, psm))
-            .unwrap_or(Err(format_err!("Peer {} is not registered", other)))
+            .unwrap_or(Err(format_err!("Peer {} is not registered", other)))?;
+
+        initiator_peer.maybe_attach_audio_offload(other, &mut local);
+        Ok(local)
     }
 
     /// Attempts to add a new search for the peer and match the search with any
@@ -664,5 +697,127 @@ mod tests {
         drop(receiver);
         exec.run_until_stalled(&mut mps_fut).expect_pending("server should still be running");
         assert!(exec.run_until_stalled(&mut adv_fut).is_ready());
+    }
+
+    #[fuchsia::test]
+    fn audio_offload_handler_attached_for_initiator_and_acceptor() {
+        let mut exec = fasync::TestExecutor::new();
+        let mps = MockPiconetServer::new();
+        let (mut sender, receiver) = mpsc::channel(MAX_CONCURRENT_PICONET_MEMBER_REQUESTS);
+
+        let mps_fut = mps.handle_fidl_requests(receiver);
+        let mut mps_fut = pin!(mps_fut);
+        exec.run_until_stalled(&mut mps_fut).expect_pending("server should still be running");
+
+        // Register two mock peers and connect their Profile proxies.
+        let id1 = PeerId(10);
+        let (mock_peer1, _observer1, request1) = generate_register_peer_request(&mut exec, id1);
+        let id2 = PeerId(20);
+        let (mock_peer2, _observer2, request2) = generate_register_peer_request(&mut exec, id2);
+
+        let mut send1 = pin!(sender.send(request1));
+        assert_matches!(exec.run_until_stalled(&mut send1), Poll::Ready(Ok(_)));
+        let mut send2 = pin!(sender.send(request2));
+        assert_matches!(exec.run_until_stalled(&mut send2), Poll::Ready(Ok(_)));
+        exec.run_until_stalled(&mut mps_fut).expect_pending("server should still be running");
+
+        let (profile1, server1) = create_proxy::<ProfileMarker>();
+        let mut connect_p1 = pin!(mock_peer1.connect_proxy_(server1));
+        let (profile2, server2) = create_proxy::<ProfileMarker>();
+        let mut connect_p2 = pin!(mock_peer2.connect_proxy_(server2));
+        exec.run_until_stalled(&mut mps_fut).expect_pending("server should still be running");
+        assert_matches!(exec.run_until_stalled(&mut connect_p1), Poll::Ready(Ok(())));
+        assert_matches!(exec.run_until_stalled(&mut connect_p2), Poll::Ready(Ok(())));
+
+        // Peer 2 advertises an A2DP service on PSM_AVDTP.
+        let (a2dp_def, _) = crate::profile::tests::a2dp_service_definition(Psm::AVDTP);
+        let (conn_client, mut conn_stream) = create_request_stream::<ConnectionReceiver2Marker>();
+        let mut adv_fut = profile2.advertise(bredr::ProfileAdvertiseRequest {
+            services: Some(vec![a2dp_def]),
+            connection_receiver: Some(conn_client),
+            ..Default::default()
+        });
+        exec.run_until_stalled(&mut mps_fut).expect_pending("server should still be running");
+        assert_matches!(exec.run_until_stalled(&mut adv_fut), Poll::Ready(Ok(Ok(_))));
+
+        // Register AudioOffloadHandler on peer 1 (initiator) only.
+        let (handler1_client, mut handler1_stream) =
+            create_request_stream::<AudioOffloadHandlerMarker>();
+        let mut set_h1 = pin!(mock_peer1.set_audio_offload_handler(handler1_client));
+        exec.run_until_stalled(&mut mps_fut).expect_pending("server should still be running");
+        assert_matches!(exec.run_until_stalled(&mut set_h1), Poll::Ready(Ok(())));
+
+        // Peer 1 connects to Peer 2.
+        let params = ConnectParameters::L2cap(L2capParameters {
+            psm: Some(bredr::PSM_AVDTP),
+            ..Default::default()
+        });
+        let mut connect_fut = profile1.connect(&id2.into(), &params);
+        exec.run_until_stalled(&mut mps_fut).expect_pending("server should still be running");
+
+        // Peer 1 (initiator) gets ext_audio_offload; its handler receives NewChannel for peer 2.
+        let local_channel = match exec.run_until_stalled(&mut connect_fut) {
+            Poll::Ready(Ok(Ok(ch))) => ch,
+            x => panic!("Expected Connect Ok but got: {:?}", x),
+        };
+        assert!(local_channel.ext_audio_offload.is_some());
+        match exec.run_until_stalled(&mut handler1_stream.next()) {
+            Poll::Ready(Some(Ok(AudioOffloadHandlerRequest::NewChannel { payload, .. }))) => {
+                assert_eq!(payload.peer_id, Some(id2.into()));
+                assert!(payload.offload.is_some());
+            }
+            x => panic!("Expected NewChannel on handler1 but got: {:?}", x),
+        }
+
+        // Peer 2 (acceptor, no handler yet) gets ext_audio_offload == None.
+        match exec.run_until_stalled(&mut conn_stream.next()) {
+            Poll::Ready(Some(Ok(ConnectionReceiver2Request::Connected {
+                payload,
+                responder,
+                ..
+            }))) => {
+                let _ = responder.send();
+                assert!(payload.channel.unwrap().ext_audio_offload.is_none());
+            }
+            x => panic!("Expected Connected on peer2 but got: {:?}", x),
+        }
+
+        // Now register AudioOffloadHandler on peer 2 (acceptor) as well.
+        let (handler2_client, mut handler2_stream) =
+            create_request_stream::<AudioOffloadHandlerMarker>();
+        let mut set_h2 = pin!(mock_peer2.set_audio_offload_handler(handler2_client));
+        exec.run_until_stalled(&mut mps_fut).expect_pending("server should still be running");
+        assert_matches!(exec.run_until_stalled(&mut set_h2), Poll::Ready(Ok(())));
+
+        // Second connection: both sides should receive ext_audio_offload.
+        let mut connect_fut2 = profile1.connect(&id2.into(), &params);
+        exec.run_until_stalled(&mut mps_fut).expect_pending("server should still be running");
+        let local_channel2 = match exec.run_until_stalled(&mut connect_fut2) {
+            Poll::Ready(Ok(Ok(ch))) => ch,
+            x => panic!("Expected Connect Ok but got: {:?}", x),
+        };
+        assert!(local_channel2.ext_audio_offload.is_some());
+        assert_matches!(
+            exec.run_until_stalled(&mut handler1_stream.next()),
+            Poll::Ready(Some(Ok(AudioOffloadHandlerRequest::NewChannel { .. })))
+        );
+        match exec.run_until_stalled(&mut conn_stream.next()) {
+            Poll::Ready(Some(Ok(ConnectionReceiver2Request::Connected {
+                payload,
+                responder,
+                ..
+            }))) => {
+                let _ = responder.send();
+                assert!(payload.channel.unwrap().ext_audio_offload.is_some());
+            }
+            x => panic!("Expected Connected on peer2 but got: {:?}", x),
+        }
+        match exec.run_until_stalled(&mut handler2_stream.next()) {
+            Poll::Ready(Some(Ok(AudioOffloadHandlerRequest::NewChannel { payload, .. }))) => {
+                assert_eq!(payload.peer_id, Some(id1.into()));
+                assert!(payload.offload.is_some());
+            }
+            x => panic!("Expected NewChannel on handler2 but got: {:?}", x),
+        }
     }
 }
