@@ -55,6 +55,7 @@ library_headers("headers.common") {
   testonly = true
   public = [
     "include/lib/elfldltl/testing/diagnostics.h",
+    "include/lib/elfldltl/testing/ehdr.h",
     "include/lib/elfldltl/testing/fuzzer.h",
     "include/lib/elfldltl/testing/fuzzer/diagnostics.h",
     "include/lib/elfldltl/testing/fuzzer/ehdr.h",

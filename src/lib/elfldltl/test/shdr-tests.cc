@@ -8,6 +8,7 @@
 #include <lib/elfldltl/memory.h>
 #include <lib/elfldltl/shdr.h>
 #include <lib/elfldltl/testing/diagnostics.h>
+#include <lib/elfldltl/testing/ehdr.h>
 #include <lib/elfldltl/testing/typed-test.h>
 
 #include <array>
@@ -21,23 +22,11 @@
 
 namespace {
 
+using elfldltl::testing::MakeEhdr;
 using ::testing::ElementsAre;
 using ::testing::Pair;
 
 FORMAT_TYPED_TEST_SUITE(ElfldltlShdrTests);
-
-template <class Elf>
-constexpr Elf::Ehdr MakeEhdr() {
-  using Ehdr = Elf::Ehdr;
-  return Ehdr{
-      .magic = Ehdr::kMagic,
-      .elfclass = Elf::kClass,
-      .elfdata = Elf::kData,
-      .ident_version = elfldltl::ElfVersion::kCurrent,
-      .version = elfldltl::ElfVersion::kCurrent,
-      .ehsize = sizeof(Ehdr),
-  };
-}
 
 TYPED_TEST(ElfldltlShdrTests, ReadShdrsFromFileBadSize) {
   using Elf = TestFixture::Elf;
@@ -174,11 +163,10 @@ TYPED_TEST(ElfldltlShdrTests, ReadShdrsFromFile) {
     Shdr shdrs[2];
   } elfbytes{
       .ehdr = MakeEhdr<Elf>(),
-      .shdrs =
-          {
-              {.type = elfldltl::ElfShdrType::kNull},
-              {.name = 1, .type = elfldltl::ElfShdrType::kStrtab},
-          },
+      .shdrs = {
+          {.type = elfldltl::ElfShdrType::kNull},
+          {.name = 1, .type = elfldltl::ElfShdrType::kStrtab},
+      },
   };
   elfbytes.ehdr.shoff = sizeof(Ehdr);
   elfbytes.ehdr.shentsize = sizeof(Shdr);
@@ -206,11 +194,10 @@ TYPED_TEST(ElfldltlShdrTests, ReadShdrsFromFileExtendedCount) {
     Shdr shdrs[2];
   } elfbytes{
       .ehdr = MakeEhdr<Elf>(),
-      .shdrs =
-          {
-              {.type = elfldltl::ElfShdrType::kNull, .size = 2},
-              {.name = 7, .type = elfldltl::ElfShdrType::kProgbits},
-          },
+      .shdrs = {
+          {.type = elfldltl::ElfShdrType::kNull, .size = 2},
+          {.name = 7, .type = elfldltl::ElfShdrType::kProgbits},
+      },
   };
   elfbytes.ehdr.shoff = sizeof(Ehdr);
   elfbytes.ehdr.shentsize = sizeof(Shdr);
@@ -239,11 +226,10 @@ TYPED_TEST(ElfldltlShdrTests, LoadAndWithShdrsFromFile) {
     Shdr shdrs[2];
   } elfbytes{
       .ehdr = MakeEhdr<Elf>(),
-      .shdrs =
-          {
-              {.type = elfldltl::ElfShdrType::kNull},
-              {.name = 1, .type = elfldltl::ElfShdrType::kProgbits},
-          },
+      .shdrs = {
+          {.type = elfldltl::ElfShdrType::kNull},
+          {.name = 1, .type = elfldltl::ElfShdrType::kProgbits},
+      },
   };
   elfbytes.ehdr.type = elfldltl::ElfType::kRel;
   elfbytes.ehdr.machine = elfldltl::ElfMachine::kAarch64;
@@ -313,26 +299,25 @@ TYPED_TEST(ElfldltlShdrTests, ReadSectionAndShstrtabAndShdrWithName) {
     std::array<uint32_t, 2> rodata;
   } elfbytes{
       .ehdr = MakeEhdr<Elf>(),
-      .shdrs =
+      .shdrs = {
+          {.name = 0, .type = elfldltl::ElfShdrType::kNull},
           {
-              {.name = 0, .type = elfldltl::ElfShdrType::kNull},
-              {
-                  .name = 1,
-                  .type = elfldltl::ElfShdrType::kStrtab,
-                  .offset = offsetof(ElfImage, shstrtab),
-                  .size = sizeof(kShstrtab),
-              },
-              {
-                  .name = 11,
-                  .type = elfldltl::ElfShdrType::kProgbits,
-                  .offset = offsetof(ElfImage, rodata),
-                  .size = sizeof(kRodata),
-              },
-              {
-                  .name = 999,
-                  .type = elfldltl::ElfShdrType::kNull,
-              },
+              .name = 1,
+              .type = elfldltl::ElfShdrType::kStrtab,
+              .offset = offsetof(ElfImage, shstrtab),
+              .size = sizeof(kShstrtab),
           },
+          {
+              .name = 11,
+              .type = elfldltl::ElfShdrType::kProgbits,
+              .offset = offsetof(ElfImage, rodata),
+              .size = sizeof(kRodata),
+          },
+          {
+              .name = 999,
+              .type = elfldltl::ElfShdrType::kNull,
+          },
+      },
       .shstrtab = {},
       .rodata = kRodata,
   };
@@ -390,16 +375,15 @@ TYPED_TEST(ElfldltlShdrTests, ReadShstrtabErrorsAndShnXindex) {
     char bad[sizeof(kBadShstrtab)];
   } elfbytes{
       .ehdr = MakeEhdr<Elf>(),
-      .shdrs =
+      .shdrs = {
+          {.type = elfldltl::ElfShdrType::kNull, .link = 1},
           {
-              {.type = elfldltl::ElfShdrType::kNull, .link = 1},
-              {
-                  .name = 1,
-                  .type = elfldltl::ElfShdrType::kStrtab,
-                  .offset = offsetof(ElfImage, good),
-                  .size = sizeof(kGoodShstrtab),
-              },
+              .name = 1,
+              .type = elfldltl::ElfShdrType::kStrtab,
+              .offset = offsetof(ElfImage, good),
+              .size = sizeof(kGoodShstrtab),
           },
+      },
       .good = {},
       .bad = {},
   };

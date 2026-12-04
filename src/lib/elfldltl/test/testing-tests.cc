@@ -8,6 +8,7 @@
 #include <lib/elfldltl/constants.h>
 #include <lib/elfldltl/layout.h>
 #include <lib/elfldltl/note.h>
+#include <lib/elfldltl/testing/ehdr.h>
 #include <lib/elfldltl/testing/note.h>
 #include <lib/elfldltl/testing/typed-test.h>
 
@@ -85,6 +86,40 @@ TYPED_TEST(ElfldltlTestingNoteTests, Align8) {
   expect_zero(std::span(notes).subspan(24 + 20, 4));
   EXPECT_TRUE(std::ranges::equal(std::span(notes).subspan(24 + 24, 3), kDesc));
   expect_zero(std::span(notes).subspan(24 + 27, 5));
+}
+
+FORMAT_TYPED_TEST_SUITE(ElfldltlTestingEhdrTests);
+
+TYPED_TEST(ElfldltlTestingEhdrTests, Defaults) {
+  using Elf = TestFixture::Elf;
+  using Ehdr = Elf::Ehdr;
+  using Phdr = Elf::Phdr;
+
+  constexpr Ehdr kEhdr = elfldltl::testing::MakeEhdr<Elf>();
+  EXPECT_TRUE(kEhdr.Valid());
+  EXPECT_TRUE(kEhdr.Loadable());
+  EXPECT_EQ(kEhdr.type(), elfldltl::ElfType::kDyn);
+  EXPECT_EQ(kEhdr.machine(), elfldltl::ElfMachine::kNative);
+  EXPECT_EQ(kEhdr.phoff(), 0u);
+  EXPECT_EQ(kEhdr.ehsize(), sizeof(Ehdr));
+  EXPECT_EQ(kEhdr.phentsize(), sizeof(Phdr));
+  EXPECT_EQ(kEhdr.phnum(), 0u);
+}
+
+TYPED_TEST(ElfldltlTestingEhdrTests, CoreWithPhdrs) {
+  using Elf = TestFixture::Elf;
+  using Ehdr = Elf::Ehdr;
+  using Phdr = Elf::Phdr;
+
+  constexpr Ehdr kEhdr =
+      elfldltl::testing::MakeEhdr<Elf>(elfldltl::ElfType::kCore, elfldltl::ElfMachine::kRiscv, 3);
+  EXPECT_TRUE(kEhdr.Valid());
+  EXPECT_EQ(kEhdr.type(), elfldltl::ElfType::kCore);
+  EXPECT_EQ(kEhdr.machine(), elfldltl::ElfMachine::kRiscv);
+  EXPECT_EQ(kEhdr.phoff(), sizeof(Ehdr));
+  EXPECT_EQ(kEhdr.ehsize(), sizeof(Ehdr));
+  EXPECT_EQ(kEhdr.phentsize(), sizeof(Phdr));
+  EXPECT_EQ(kEhdr.phnum(), 3u);
 }
 
 }  // namespace
