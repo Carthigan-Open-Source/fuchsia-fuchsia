@@ -6343,8 +6343,10 @@ rustc_library("const-oid-v0_10_3") {
     "--cap-lints=allow",
     "-Cmetadata=27bbcdd873e2a155",
     "-Cextra-filename=-27bbcdd873e2a155",
-    "--cfg=feature=\"db\"",
   ]
+  if (current_os == "fuchsia") {
+    rustflags += [ "--cfg=feature=\"db\"" ]
+  }
 
   visibility = [ ":*" ]
 
@@ -6942,9 +6944,11 @@ rustc_library("crossbeam-channel-v0_5_17") {
     "--cap-lints=allow",
     "-Cmetadata=5553546d349d1916",
     "-Cextra-filename=-5553546d349d1916",
-    "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
   ]
+  if (current_os == "fuchsia") {
+    rustflags += [ "--cfg=feature=\"default\"" ]
+  }
 
   visibility = [ ":*" ]
 
@@ -7016,9 +7020,11 @@ rustc_library("crossbeam-epoch-v0_9_21") {
     "-Cmetadata=788ff0d6867bc7b8",
     "-Cextra-filename=-788ff0d6867bc7b8",
     "--cfg=feature=\"alloc\"",
-    "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
   ]
+  if (current_os == "fuchsia") {
+    rustflags += [ "--cfg=feature=\"default\"" ]
+  }
 
   visibility = [ ":*" ]
 
@@ -7791,9 +7797,11 @@ rustc_library("der-v0_8_3") {
   deps = []
   deps += [ ":zeroize-v1_9_1" ]
   deps += [ ":const-oid-v0_10_3" ]
-  deps += [ ":der_derive-v0_8_0($host_toolchain)" ]
-  deps += [ ":flagset-v0_4_7" ]
   deps += [ ":pem-rfc7468-v1_0_0" ]
+  if (current_os == "fuchsia") {
+    deps += [ ":der_derive-v0_8_0($host_toolchain)" ]
+    deps += [ ":flagset-v0_4_7" ]
+  }
 
   rustenv = []
 
@@ -7802,13 +7810,17 @@ rustc_library("der-v0_8_3") {
     "-Cmetadata=f9d5d6df53a3ae95",
     "-Cextra-filename=-f9d5d6df53a3ae95",
     "--cfg=feature=\"alloc\"",
-    "--cfg=feature=\"derive\"",
-    "--cfg=feature=\"flagset\"",
     "--cfg=feature=\"oid\"",
     "--cfg=feature=\"pem\"",
     "--cfg=feature=\"std\"",
     "--cfg=feature=\"zeroize\"",
   ]
+  if (current_os == "fuchsia") {
+    rustflags += [
+      "--cfg=feature=\"derive\"",
+      "--cfg=feature=\"flagset\"",
+    ]
+  }
 
   visibility = [ ":*" ]
 
@@ -8879,9 +8891,11 @@ rustc_library("errno-v0_3_15") {
     "--cap-lints=allow",
     "-Cmetadata=bee0db81bc62ea76",
     "-Cextra-filename=-bee0db81bc62ea76",
-    "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [ "--cfg=feature=\"default\"" ]
+  }
 
   visibility = [ ":*" ]
 
@@ -10422,10 +10436,13 @@ rustc_library("getrandom-v0_4_3") {
       !((current_os == "linux" && false) || false || false || false || false)) {
     deps += [ ":libc-v0_2_191" ]
   }
-  if (current_cpu == "wasm32" && (current_os == "unknown" || false)) {
+  if (!(current_os == "fuchsia") &&
+      (current_cpu == "wasm32" && (current_os == "unknown" || false))) {
     deps += [ ":wasm-bindgen-v0_2_125" ]
   }
-  if (current_cpu == "wasm32" && (current_os == "unknown" || false) && false) {
+  if (!(current_os == "fuchsia") &&
+      (current_cpu == "wasm32" && (current_os == "unknown" || false) &&
+       false)) {
     deps += [ ":js-sys-v0_3_102" ]
   }
   if (false && false) {
@@ -10465,8 +10482,10 @@ rustc_library("getrandom-v0_4_3") {
     "-Cextra-filename=-ff0545eacb93ce03",
     "--cfg=feature=\"std\"",
     "--cfg=feature=\"sys_rng\"",
-    "--cfg=feature=\"wasm_js\"",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [ "--cfg=feature=\"wasm_js\"" ]
+  }
 
   visibility = [ ":*" ]
 
@@ -11651,11 +11670,13 @@ rustc_library("hyper-rustls-v0_27_10") {
   deps += [ ":http-v1_5_0" ]
   deps += [ ":hyper-util-v0_1_21" ]
   deps += [ ":hyper-v1_12_0" ]
-  deps += [ ":rustls-native-certs-v0_8_5" ]
   deps += [ ":rustls-v0_23_46" ]
   deps += [ ":tokio-rustls-v0_26_6" ]
   deps += [ ":tokio-v1_54_1" ]
   deps += [ ":tower-service-v0_3_3" ]
+  if (!(current_os == "fuchsia")) {
+    deps += [ ":rustls-native-certs-v0_8_5" ]
+  }
 
   rustenv = []
 
@@ -11665,9 +11686,11 @@ rustc_library("hyper-rustls-v0_27_10") {
     "-Cextra-filename=-6b68d181388985b1",
     "--cfg=feature=\"http1\"",
     "--cfg=feature=\"ring\"",
-    "--cfg=feature=\"rustls-native-certs\"",
     "--cfg=feature=\"tls12\"",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [ "--cfg=feature=\"rustls-native-certs\"" ]
+  }
 
   visibility = [ ":*" ]
 
@@ -12111,9 +12134,11 @@ rustc_library("idna-v1_1_0") {
     "-Cextra-filename=-e5a8a328fba5175d",
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"compiled_data\"",
-    "--cfg=feature=\"default\"",
     "--cfg=feature=\"std\"",
   ]
+  if (current_os == "fuchsia") {
+    rustflags += [ "--cfg=feature=\"default\"" ]
+  }
 
   visibility = [ ":*" ]
 
@@ -13554,9 +13579,11 @@ rustc_library("mio-v1_2_5") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":log-v0_4_35" ]
   if (true || false || false) {
     deps += [ ":libc-v0_2_191" ]
+  }
+  if (!(current_os == "fuchsia")) {
+    deps += [ ":log-v0_4_35" ]
   }
   if (false) {
     deps += [ ":wasi-v0_11_0+wasi-snapshot-preview1" ]
@@ -13571,12 +13598,16 @@ rustc_library("mio-v1_2_5") {
     "--cap-lints=allow",
     "-Cmetadata=e08b55af0e9a1e6",
     "-Cextra-filename=-e08b55af0e9a1e6",
-    "--cfg=feature=\"default\"",
-    "--cfg=feature=\"log\"",
     "--cfg=feature=\"net\"",
     "--cfg=feature=\"os-ext\"",
     "--cfg=feature=\"os-poll\"",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [
+      "--cfg=feature=\"default\"",
+      "--cfg=feature=\"log\"",
+    ]
+  }
 
   visibility = [ ":*" ]
 
@@ -13617,8 +13648,10 @@ rustc_binary("mock-omaha-server.mock-omaha-server-v0_5_0") {
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
   deps += [ ":sha2-v0_11_1" ]
-  deps += [ ":tokio-v1_54_1" ]
   deps += [ ":url-v2_5_8" ]
+  if (!(current_os == "fuchsia")) {
+    deps += [ ":tokio-v1_54_1" ]
+  }
 
   rustenv = []
 
@@ -13627,8 +13660,10 @@ rustc_binary("mock-omaha-server.mock-omaha-server-v0_5_0") {
     "-Cmetadata=136c33e8f41970ff",
     "-Cextra-filename=-136c33e8f41970ff",
     "--cfg=feature=\"default\"",
-    "--cfg=feature=\"tokio\"",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [ "--cfg=feature=\"tokio\"" ]
+  }
 
   visibility = [ ":*" ]
 
@@ -13670,8 +13705,10 @@ rustc_test("mock-omaha-server.mock-omaha-server-v0_5_0.test") {
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
   deps += [ ":sha2-v0_11_1" ]
-  deps += [ ":tokio-v1_54_1" ]
   deps += [ ":url-v2_5_8" ]
+  if (!(current_os == "fuchsia")) {
+    deps += [ ":tokio-v1_54_1" ]
+  }
 
   rustenv = []
 
@@ -13680,8 +13717,10 @@ rustc_test("mock-omaha-server.mock-omaha-server-v0_5_0.test") {
     "-Cmetadata=136c33e8f41970ff",
     "-Cextra-filename=-136c33e8f41970ff",
     "--cfg=feature=\"default\"",
-    "--cfg=feature=\"tokio\"",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [ "--cfg=feature=\"tokio\"" ]
+  }
 
   visibility = [ ":*" ]
 
@@ -13723,8 +13762,10 @@ rustc_library("mock-omaha-server-v0_5_0") {
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
   deps += [ ":sha2-v0_11_1" ]
-  deps += [ ":tokio-v1_54_1" ]
   deps += [ ":url-v2_5_8" ]
+  if (!(current_os == "fuchsia")) {
+    deps += [ ":tokio-v1_54_1" ]
+  }
   deps += [ "//src/lib/fuchsia-async" ]
   deps += [ "//src/lib/fuchsia-hyper" ]
   deps += [ "//third_party/rust_crates:argh" ]
@@ -13738,9 +13779,11 @@ rustc_library("mock-omaha-server-v0_5_0") {
     "-Cmetadata=ffbc89889b4cd886",
     "-Cextra-filename=-ffbc89889b4cd886",
     "--cfg=feature=\"default\"",
-    "--cfg=feature=\"tokio\"",
     "--cfg=export_testing_macro",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [ "--cfg=feature=\"tokio\"" ]
+  }
 
   visibility = [ ":*" ]
 
@@ -13780,8 +13823,10 @@ rustc_test("mock-omaha-server-v0_5_0.test") {
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
   deps += [ ":sha2-v0_11_1" ]
-  deps += [ ":tokio-v1_54_1" ]
   deps += [ ":url-v2_5_8" ]
+  if (!(current_os == "fuchsia")) {
+    deps += [ ":tokio-v1_54_1" ]
+  }
   deps += [ "//src/lib/fuchsia-async" ]
   deps += [ "//src/lib/fuchsia-hyper" ]
   deps += [ "//third_party/rust_crates:argh" ]
@@ -13795,9 +13840,11 @@ rustc_test("mock-omaha-server-v0_5_0.test") {
     "-Cmetadata=ffbc89889b4cd886",
     "-Cextra-filename=-ffbc89889b4cd886",
     "--cfg=feature=\"default\"",
-    "--cfg=feature=\"tokio\"",
     "--cfg=export_testing_macro",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [ "--cfg=feature=\"tokio\"" ]
+  }
 
   visibility = [ ":*" ]
 
@@ -14079,18 +14126,22 @@ rustc_library("nix-v0_31_3") {
     "--cfg=feature=\"feature\"",
     "--cfg=feature=\"fs\"",
     "--cfg=feature=\"hostname\"",
-    "--cfg=feature=\"ioctl\"",
     "--cfg=feature=\"memoffset\"",
-    "--cfg=feature=\"mount\"",
     "--cfg=feature=\"net\"",
-    "--cfg=feature=\"poll\"",
     "--cfg=feature=\"process\"",
     "--cfg=feature=\"signal\"",
     "--cfg=feature=\"socket\"",
-    "--cfg=feature=\"term\"",
-    "--cfg=feature=\"uio\"",
     "--cfg=feature=\"user\"",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [
+      "--cfg=feature=\"ioctl\"",
+      "--cfg=feature=\"mount\"",
+      "--cfg=feature=\"poll\"",
+      "--cfg=feature=\"term\"",
+      "--cfg=feature=\"uio\"",
+    ]
+  }
   if (false) {
     rustflags += [
       "--cfg=bsd",
@@ -14826,8 +14877,10 @@ rustc_library("once_cell-v1_21_4") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":critical-section-v1_3_0" ]
-  deps += [ ":portable-atomic-v1_14_0" ]
+  if (current_os == "fuchsia") {
+    deps += [ ":critical-section-v1_3_0" ]
+    deps += [ ":portable-atomic-v1_14_0" ]
+  }
 
   rustenv = []
 
@@ -14836,16 +14889,22 @@ rustc_library("once_cell-v1_21_4") {
     "-Cmetadata=19d6320f74c3d4e8",
     "-Cextra-filename=-19d6320f74c3d4e8",
     "--cfg=feature=\"alloc\"",
-    "--cfg=feature=\"critical-section\"",
     "--cfg=feature=\"default\"",
-    "--cfg=feature=\"portable-atomic\"",
     "--cfg=feature=\"race\"",
     "--cfg=feature=\"std\"",
   ]
-  rustflags -= [
-    "--cfg=feature=\"critical-section\"",
-    "--cfg=feature=\"portable-atomic\"",
-  ]
+  if (current_os == "fuchsia") {
+    rustflags += [
+      "--cfg=feature=\"critical-section\"",
+      "--cfg=feature=\"portable-atomic\"",
+    ]
+  }
+  if (current_os == "fuchsia") {
+    rustflags -= [
+      "--cfg=feature=\"critical-section\"",
+      "--cfg=feature=\"portable-atomic\"",
+    ]
+  }
 
   visibility = [ ":*" ]
 
@@ -15745,7 +15804,9 @@ rustc_library("petgraph-v0_8_3") {
   deps += [ ":fixedbitset-v0_5_9" ]
   deps += [ ":hashbrown-v0_15_5" ]
   deps += [ ":indexmap-v2_14_2" ]
-  deps += [ ":serde-v1_0_229" ]
+  if (!(current_os == "fuchsia")) {
+    deps += [ ":serde-v1_0_229" ]
+  }
 
   rustenv = []
 
@@ -15753,12 +15814,16 @@ rustc_library("petgraph-v0_8_3") {
     "--cap-lints=allow",
     "-Cmetadata=4d5dd37ae7770fc8",
     "-Cextra-filename=-4d5dd37ae7770fc8",
-    "--cfg=feature=\"default\"",
-    "--cfg=feature=\"graphmap\"",
-    "--cfg=feature=\"matrix_graph\"",
-    "--cfg=feature=\"stable_graph\"",
     "--cfg=feature=\"std\"",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [
+      "--cfg=feature=\"default\"",
+      "--cfg=feature=\"graphmap\"",
+      "--cfg=feature=\"matrix_graph\"",
+      "--cfg=feature=\"stable_graph\"",
+    ]
+  }
 
   visibility = [ ":*" ]
 
@@ -16902,10 +16967,12 @@ rustc_library("proc-macro2-v1_0_107") {
     "-Cextra-filename=-7c2c57ae6f9367ac",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"proc-macro\"",
-    "--cfg=feature=\"span-locations\"",
     "--cfg=span_locations",
     "--cfg=wrap_proc_macro",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [ "--cfg=feature=\"span-locations\"" ]
+  }
 
   visibility = [ ":*" ]
 
@@ -18110,9 +18177,7 @@ rustc_library("regex-automata-v0_4_19") {
     "-Cmetadata=ad849544722ac9e9",
     "-Cextra-filename=-ad849544722ac9e9",
     "--cfg=feature=\"alloc\"",
-    "--cfg=feature=\"dfa-build\"",
     "--cfg=feature=\"dfa-onepass\"",
-    "--cfg=feature=\"dfa-search\"",
     "--cfg=feature=\"hybrid\"",
     "--cfg=feature=\"meta\"",
     "--cfg=feature=\"nfa-backtrack\"",
@@ -18134,6 +18199,12 @@ rustc_library("regex-automata-v0_4_19") {
     "--cfg=feature=\"unicode-segment\"",
     "--cfg=feature=\"unicode-word-boundary\"",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [
+      "--cfg=feature=\"dfa-build\"",
+      "--cfg=feature=\"dfa-search\"",
+    ]
+  }
 
   visibility = [ ":*" ]
 
@@ -18376,8 +18447,10 @@ rustc_library("ring-v0_17_14") {
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"dev_urandom_fallback\"",
-    "--cfg=feature=\"std\"",
   ]
+  if (current_os == "fuchsia") {
+    rustflags += [ "--cfg=feature=\"std\"" ]
+  }
 
   visibility = []
   visibility += [ "//third_party/rust_crates/compat/icu:*" ]
@@ -19073,10 +19146,14 @@ rustc_library("rustix-v1_1_6") {
     "--cfg=feature=\"param\"",
     "--cfg=feature=\"pipe\"",
     "--cfg=feature=\"std\"",
-    "--cfg=feature=\"stdio\"",
-    "--cfg=feature=\"termios\"",
     "--cfg=feature=\"thread\"",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [
+      "--cfg=feature=\"stdio\"",
+      "--cfg=feature=\"termios\"",
+    ]
+  }
   if (current_os == "fuchsia") {
     rustflags += [ "--cfg=libc" ]
   }
@@ -20614,9 +20691,11 @@ rustc_library("serde_json-v1_0_154") {
     "--cfg=feature=\"indexmap\"",
     "--cfg=feature=\"preserve_order\"",
     "--cfg=feature=\"std\"",
-    "--cfg=feature=\"unbounded_depth\"",
     "--cfg=fast_arithmetic=\"64\"",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [ "--cfg=feature=\"unbounded_depth\"" ]
+  }
 
   visibility = [ ":*" ]
 
@@ -22971,8 +23050,10 @@ rustc_library("tinyvec-v1_13_3") {
     "-Cmetadata=3b6a5388446dd353",
     "-Cextra-filename=-3b6a5388446dd353",
     "--cfg=feature=\"alloc\"",
-    "--cfg=feature=\"default\"",
   ]
+  if (current_os == "fuchsia") {
+    rustflags += [ "--cfg=feature=\"default\"" ]
+  }
 
   visibility = [ ":*" ]
 
@@ -23069,16 +23150,18 @@ rustc_library("tokio-v1_54_1") {
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":bytes-v1_12_2" ]
   deps += [ ":mio-v1_2_5" ]
   deps += [ ":pin-project-lite-v0_2_17" ]
-  deps += [ ":tokio-macros-v2_7_2($host_toolchain)" ]
   if (true && current_os == "linux") {
     deps += [ ":libc-v0_2_191" ]
     deps += [ ":mio-v1_2_5" ]
   }
   if (!(current_cpu == "wasm32") || false || (false && !false)) {
     deps += [ ":socket2-v0_6_5" ]
+  }
+  if (!(current_os == "fuchsia")) {
+    deps += [ ":bytes-v1_12_2" ]
+    deps += [ ":tokio-macros-v2_7_2($host_toolchain)" ]
   }
   if (false) {
     deps += [ ":libc-v0_2_191" ]
@@ -23105,23 +23188,23 @@ rustc_library("tokio-v1_54_1") {
     "--cap-lints=allow",
     "-Cmetadata=701c4c0030cebd53",
     "-Cextra-filename=-701c4c0030cebd53",
-    "--cfg=feature=\"bytes\"",
     "--cfg=feature=\"default\"",
-    "--cfg=feature=\"io-util\"",
     "--cfg=feature=\"libc\"",
-    "--cfg=feature=\"macros\"",
     "--cfg=feature=\"mio\"",
     "--cfg=feature=\"net\"",
     "--cfg=feature=\"rt\"",
-    "--cfg=feature=\"rt-multi-thread\"",
     "--cfg=feature=\"socket2\"",
     "--cfg=feature=\"sync\"",
     "--cfg=feature=\"time\"",
-    "--cfg=feature=\"tokio-macros\"",
     "--cfg=feature=\"windows-sys\"",
   ]
   if (!(current_os == "fuchsia")) {
     rustflags += [
+      "--cfg=feature=\"bytes\"",
+      "--cfg=feature=\"io-util\"",
+      "--cfg=feature=\"macros\"",
+      "--cfg=feature=\"rt-multi-thread\"",
+      "--cfg=feature=\"tokio-macros\"",
       "--cfg=feature=\"bytes\"",
       "--cfg=feature=\"fs\"",
       "--cfg=feature=\"io-util\"",
@@ -23568,7 +23651,7 @@ rustc_library("tracing-core-v0_1_36") {
 
   deps = []
   deps += [ ":once_cell-v1_21_4" ]
-  if (false) {
+  if (!(current_os == "fuchsia") && false) {
     deps += [ ":valuable-v0_1_1" ]
   }
 
@@ -23578,10 +23661,12 @@ rustc_library("tracing-core-v0_1_36") {
     "--cap-lints=allow",
     "-Cmetadata=c9ccc09ab86d5dcb",
     "-Cextra-filename=-c9ccc09ab86d5dcb",
-    "--cfg=feature=\"default\"",
     "--cfg=feature=\"once_cell\"",
     "--cfg=feature=\"std\"",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [ "--cfg=feature=\"default\"" ]
+  }
 
   visibility = [ ":*" ]
 
@@ -25660,26 +25745,30 @@ rustc_library("windows-sys-v0_61_2") {
     "--cfg=feature=\"Win32_Foundation\"",
     "--cfg=feature=\"Win32_Networking_WinSock\"",
     "--cfg=feature=\"Win32_Security\"",
-    "--cfg=feature=\"Win32_Security_Authentication_Identity\"",
-    "--cfg=feature=\"Win32_Security_Authorization\"",
-    "--cfg=feature=\"Win32_Security_Credentials\"",
-    "--cfg=feature=\"Win32_Security_Cryptography\"",
     "--cfg=feature=\"Win32_Storage\"",
     "--cfg=feature=\"Win32_Storage_FileSystem\"",
-    "--cfg=feature=\"Win32_System_Com\"",
     "--cfg=feature=\"Win32_System_Console\"",
     "--cfg=feature=\"Win32_System_Diagnostics_Debug\"",
     "--cfg=feature=\"Win32_System_IO\"",
-    "--cfg=feature=\"Win32_System_LibraryLoader\"",
     "--cfg=feature=\"Win32_System_Memory\"",
     "--cfg=feature=\"Win32_System_Pipes\"",
-    "--cfg=feature=\"Win32_System_SystemInformation\"",
     "--cfg=feature=\"Win32_System_SystemServices\"",
     "--cfg=feature=\"Win32_System_Threading\"",
     "--cfg=feature=\"Win32_System_WindowsProgramming\"",
-    "--cfg=feature=\"Win32_UI_Input_KeyboardAndMouse\"",
-    "--cfg=feature=\"Win32_UI_Shell\"",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [
+      "--cfg=feature=\"Win32_Security_Authentication_Identity\"",
+      "--cfg=feature=\"Win32_Security_Authorization\"",
+      "--cfg=feature=\"Win32_Security_Credentials\"",
+      "--cfg=feature=\"Win32_Security_Cryptography\"",
+      "--cfg=feature=\"Win32_System_Com\"",
+      "--cfg=feature=\"Win32_System_LibraryLoader\"",
+      "--cfg=feature=\"Win32_System_SystemInformation\"",
+      "--cfg=feature=\"Win32_UI_Input_KeyboardAndMouse\"",
+      "--cfg=feature=\"Win32_UI_Shell\"",
+    ]
+  }
 
   visibility = [ ":*" ]
 
@@ -25715,9 +25804,11 @@ rustc_library("winnow-v1_0_5") {
     "--cfg=feature=\"binary\"",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"parser\"",
-    "--cfg=feature=\"simd\"",
     "--cfg=feature=\"std\"",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [ "--cfg=feature=\"simd\"" ]
+  }
 
   visibility = [ ":*" ]
 
@@ -26225,9 +26316,11 @@ rustc_library("zeroize-v1_9_1") {
     "-Cextra-filename=-a3f2a999fe8fcc97",
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"default\"",
-    "--cfg=feature=\"derive\"",
     "--cfg=feature=\"zeroize_derive\"",
   ]
+  if (!(current_os == "fuchsia")) {
+    rustflags += [ "--cfg=feature=\"derive\"" ]
+  }
 
   visibility = [ ":*" ]
 

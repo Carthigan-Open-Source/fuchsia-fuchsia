@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::build::BuildScript;
-use crate::graph::GnBuildGraph;
+use crate::graph::{GnBuildGraph, SplitMetadata};
 use crate::target::GnTarget;
 use crate::types::*;
 use anyhow::{Context, Result};
@@ -452,8 +452,7 @@ pub fn generate_from_manifest<W: io::Write>(mut output: &mut W, opt: &Opt) -> Re
     }
 
     // Construct a build graph of all the targets for GN
-    let mut build_graph =
-        GnBuildGraph::new(&metadata, split_metadata.as_ref().map(|(k, u)| (k, u)));
+    let mut build_graph = GnBuildGraph::new(&metadata, split_metadata.as_ref());
     match metadata.resolve.as_ref() {
         Some(resolve) => {
             let top_level_id =
@@ -1139,19 +1138,48 @@ fn run_cargo_metadata_in_temp_dir(
     cmd.exec().with_context(|| format!("running split cargo metadata ({})", tag))
 }
 
+const KERNEL_TARGET: &str = "cfg(kernel)";
+const FUCHSIA_TARGET: &str = "cfg(target_os = \"fuchsia\")";
+const NON_FUCHSIA_TARGET: &str = "cfg(not(target_os = \"fuchsia\"))";
+
+/// Returns whether the manifest has a non-empty `[target.'<target>'.dependencies]` table.
+fn has_target_deps(manifest: &toml::Value, target: &str) -> bool {
+    manifest
+        .get("target")
+        .and_then(|t| t.get(target))
+        .and_then(|target_tbl| target_tbl.get("dependencies"))
+        .and_then(|d| d.as_table())
+        .is_some_and(|t| !t.is_empty())
+}
+
+/// Removes `[target.'<target>'.dependencies]` from the manifest.
+fn remove_target_deps(manifest: &mut toml::Value, target: &str) {
+    if let Some(target_tbl) = manifest
+        .get_mut("target")
+        .and_then(|t| t.as_table_mut())
+        .and_then(|t| t.get_mut(target))
+        .and_then(|target_tbl| target_tbl.as_table_mut())
+    {
+        let _ = target_tbl.remove("dependencies");
+    }
+}
+
+/// Resolves the manifest separately for each build environment, mirroring how Bazel's
+/// `crate_universe` resolves features per platform, so that features and optional deps needed in
+/// one environment do not leak into the others.
+///
+/// Returns `None` if the manifest has no kernel-, Fuchsia-, or host-only dependencies. Other
+/// `[target.*]` dependency tables apply to both the Fuchsia and host resolutions.
 fn resolve_split_metadata(
     manifest_path: &Path,
     manifest_contents: &str,
     opt: &Opt,
-) -> Result<Option<(cargo_metadata::Metadata, cargo_metadata::Metadata)>> {
+) -> Result<Option<SplitMetadata>> {
     let mut parsed: toml::Value = toml::from_str(manifest_contents)?;
-    let has_kernel_deps = parsed
-        .get("target")
-        .and_then(|t| t.get("cfg(kernel)"))
-        .and_then(|k| k.get("dependencies"))
-        .and_then(|d| d.as_table())
-        .is_some_and(|t| !t.is_empty());
-    if !has_kernel_deps {
+    let has_kernel_deps = has_target_deps(&parsed, KERNEL_TARGET);
+    let has_os_deps =
+        has_target_deps(&parsed, FUCHSIA_TARGET) || has_target_deps(&parsed, NON_FUCHSIA_TARGET);
+    if !has_kernel_deps && !has_os_deps {
         return Ok(None);
     }
 
@@ -1160,50 +1188,59 @@ fn resolve_split_metadata(
         .with_context(|| format!("manifest has no parent dir: {}", manifest_path.display()))?;
     rewrite_relative_manifest_paths(&mut parsed, parent_dir);
 
-    let kernel_deps = parsed["target"]["cfg(kernel)"]["dependencies"].clone();
-
     // 1. Kernel manifest: standalone root with `[dependencies]` set strictly to `[target.'cfg(kernel)'.dependencies]`.
-    let mut kernel_toml = toml::map::Map::new();
-    if let Some(pkg) = parsed.get("package") {
-        let _ = kernel_toml.insert("package".to_string(), pkg.clone());
-    }
-    if let Some(ws) = parsed.get("workspace").and_then(|w| w.as_table()) {
-        let mut clean_ws = toml::map::Map::new();
-        if let Some(resolver) = ws.get("resolver") {
-            let _ = clean_ws.insert("resolver".to_string(), resolver.clone());
+    let kernel_meta = if has_kernel_deps {
+        let kernel_deps = parsed["target"][KERNEL_TARGET]["dependencies"].clone();
+        let mut kernel_toml = toml::map::Map::new();
+        if let Some(pkg) = parsed.get("package") {
+            let _ = kernel_toml.insert("package".to_string(), pkg.clone());
         }
-        let _ = kernel_toml.insert("workspace".to_string(), toml::Value::Table(clean_ws));
-    }
-    if let Some(patch) = parsed.get("patch") {
-        let _ = kernel_toml.insert("patch".to_string(), patch.clone());
-    }
-    let _ = kernel_toml.insert("dependencies".to_string(), kernel_deps);
+        if let Some(ws) = parsed.get("workspace").and_then(|w| w.as_table()) {
+            let mut clean_ws = toml::map::Map::new();
+            if let Some(resolver) = ws.get("resolver") {
+                let _ = clean_ws.insert("resolver".to_string(), resolver.clone());
+            }
+            let _ = kernel_toml.insert("workspace".to_string(), toml::Value::Table(clean_ws));
+        }
+        if let Some(patch) = parsed.get("patch") {
+            let _ = kernel_toml.insert("patch".to_string(), patch.clone());
+        }
+        let _ = kernel_toml.insert("dependencies".to_string(), kernel_deps);
+        Some(run_cargo_metadata_in_temp_dir(
+            parent_dir,
+            &toml::Value::Table(kernel_toml),
+            opt,
+            false,
+            "kernel",
+        )?)
+    } else {
+        None
+    };
 
     // 2. Userspace manifest: full manifest minus `[target.'cfg(kernel)'.dependencies]`.
     let mut userspace_toml = parsed;
     if let Some(ws_tbl) = userspace_toml.get_mut("workspace").and_then(|w| w.as_table_mut()) {
         let _ = ws_tbl.remove("members");
     }
-    if let Some(kernel_tbl) = userspace_toml
-        .get_mut("target")
-        .and_then(|t| t.as_table_mut())
-        .and_then(|t| t.get_mut("cfg(kernel)"))
-        .and_then(|k| k.as_table_mut())
-    {
-        let _ = kernel_tbl.remove("dependencies");
-    }
+    remove_target_deps(&mut userspace_toml, KERNEL_TARGET);
 
-    let kernel_meta = run_cargo_metadata_in_temp_dir(
-        parent_dir,
-        &toml::Value::Table(kernel_toml),
-        opt,
-        false,
-        "kernel",
-    )?;
-    let userspace_meta =
-        run_cargo_metadata_in_temp_dir(parent_dir, &userspace_toml, opt, true, "userspace")?;
+    // 3. Fuchsia and host manifests: userspace manifest minus the other OS's dependencies.
+    let (fuchsia_meta, host_meta) = if has_os_deps {
+        let mut fuchsia_toml = userspace_toml.clone();
+        remove_target_deps(&mut fuchsia_toml, NON_FUCHSIA_TARGET);
+        let mut host_toml = userspace_toml;
+        remove_target_deps(&mut host_toml, FUCHSIA_TARGET);
+        (
+            run_cargo_metadata_in_temp_dir(parent_dir, &fuchsia_toml, opt, true, "fuchsia")?,
+            run_cargo_metadata_in_temp_dir(parent_dir, &host_toml, opt, true, "host")?,
+        )
+    } else {
+        let userspace_meta =
+            run_cargo_metadata_in_temp_dir(parent_dir, &userspace_toml, opt, true, "userspace")?;
+        (userspace_meta.clone(), userspace_meta)
+    };
 
-    Ok(Some((kernel_meta, userspace_meta)))
+    Ok(Some(SplitMetadata { kernel: kernel_meta, fuchsia: fuchsia_meta, host: host_meta }))
 }
 
 #[cfg(test)]

@@ -3,30 +3,13 @@
 // found in the LICENSE file.
 
 use anyhow::{Result, anyhow};
+use std::borrow::Cow;
 
-/// Converts a cargo platform-specific dependency target into GN imperative control flow.
-///
-/// `Cargo.toml` files can define [platform-specific dependencies] in two ways:
-/// - Using `#[cfg]` syntax to match classes of targets.
-///   ```text
-///   [target.'cfg(unix)'.dependencies]
-///   foo = "0.1"
-///   ```
-///
-/// - Listing the full target the dependencies would apply to.
-///   ```text
-///   [target.aarch64-apple-darwin.dependencies]
-///   bar = "0.1"
-///   ```
-///
-/// This function is a wrapper around [`cfg_to_gn_conditional`] that converts full targets
-/// into `#[cfg]` syntax.
-///
-/// [platform-specific dependencies]: https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#platform-specific-dependencies
-pub fn target_to_gn_conditional(target: &str) -> Result<String> {
+/// Normalizes a cargo platform specifier (`cfg(...)` or target triple) into `cfg(...)` syntax.
+pub fn target_to_cfg(target: &str) -> Result<Cow<'_, str>> {
     if target.starts_with("cfg") {
         // This is #[cfg] syntax already.
-        cfg_to_gn_conditional(target)
+        Ok(Cow::Borrowed(target))
     } else if target.contains('-') {
         // Handle this as a target triple. We only need to support targets in crates we
         // depend on, so we use a simple exact match list that can be updated as needed.
@@ -51,13 +34,36 @@ pub fn target_to_gn_conditional(target: &str) -> Result<String> {
                 ));
             }
         };
-        cfg_to_gn_conditional(&format!(
+        Ok(Cow::Owned(format!(
             "cfg(all(target_arch = \"{}\", target_os = \"{}\"))",
             target_arch, target_os
-        ))
+        )))
     } else {
         Err(anyhow!("Unknown platform-specific dependency target syntax: {}", target))
     }
+}
+
+/// Converts a cargo platform-specific dependency target into GN imperative control flow.
+///
+/// `Cargo.toml` files can define [platform-specific dependencies] in two ways:
+/// - Using `#[cfg]` syntax to match classes of targets.
+///   ```text
+///   [target.'cfg(unix)'.dependencies]
+///   foo = "0.1"
+///   ```
+///
+/// - Listing the full target the dependencies would apply to.
+///   ```text
+///   [target.aarch64-apple-darwin.dependencies]
+///   bar = "0.1"
+///   ```
+///
+/// This function is a wrapper around [`cfg_to_gn_conditional`] that converts full targets
+/// into `#[cfg]` syntax.
+///
+/// [platform-specific dependencies]: https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#platform-specific-dependencies
+pub fn target_to_gn_conditional(target: &str) -> Result<String> {
+    cfg_to_gn_conditional(&target_to_cfg(target)?)
 }
 
 /// Convert a cargo cfg conditional into GN imperative control flow

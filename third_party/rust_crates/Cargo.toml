@@ -925,6 +925,9 @@ rustflags = [
 
 [gn.package.once_cell."1.21.4"]
 group_visibility = { import = "//third_party/rust_crates/visibility.gni", variable = "once_cell_visibility" }
+
+# These features are only enabled on Fuchsia, by hickory-proto.
+[gn.package.once_cell."1.21.4".platform."cfg(target_os = \"fuchsia\")"]
 # TODO(https://fxbug.dev/42084779): Remove when hickory-proto is upgraded to >= 0.26.4.
 remove_features = [ "critical-section", "portable-atomic" ]
 
