@@ -108,7 +108,8 @@ pub enum DataSource {
 }
 
 pub trait MetadataError {
-    fn dropped_payload() -> Self;
+    /// Returns the error to record when the payload was dropped. `message` explains why.
+    fn dropped_payload(message: String) -> Self;
     fn message(&self) -> Option<&str>;
 }
 
@@ -519,10 +520,11 @@ impl<D> Data<D>
 where
     D: DiagnosticsData,
 {
-    /// Returns a [`Data`] with an error indicating that the payload was dropped.
-    pub fn drop_payload(&mut self) {
+    /// Drops the payload of this [`Data`] and replaces its errors with a single error carrying
+    /// `message`, which explains why the payload was dropped.
+    pub fn drop_payload(&mut self, message: impl Into<String>) {
         self.metadata.set_errors(vec![
-            <<D as DiagnosticsData>::Metadata as Metadata>::Error::dropped_payload(),
+            <<D as DiagnosticsData>::Metadata as Metadata>::Error::dropped_payload(message.into()),
         ]);
         self.payload = None;
     }
@@ -1561,11 +1563,9 @@ pub enum LogError {
     Other { message: String },
 }
 
-const DROPPED_PAYLOAD_MSG: &str = "Schema failed to fit component budget.";
-
 impl MetadataError for LogError {
-    fn dropped_payload() -> Self {
-        Self::Other { message: DROPPED_PAYLOAD_MSG.into() }
+    fn dropped_payload(message: String) -> Self {
+        Self::Other { message }
     }
 
     fn message(&self) -> Option<&str> {
@@ -1585,8 +1585,8 @@ pub struct InspectError {
 }
 
 impl MetadataError for InspectError {
-    fn dropped_payload() -> Self {
-        Self { message: "Schema failed to fit component budget.".into() }
+    fn dropped_payload(message: String) -> Self {
+        Self { message }
     }
 
     fn message(&self) -> Option<&str> {
@@ -2671,5 +2671,58 @@ mod tests {
 
         data.merge(other);
         assert_eq!(data, new_test_data("a/b/c", expected, 100));
+    }
+
+    #[fuchsia::test]
+    fn test_inspect_drop_payload() {
+        let mut data = new_test_data("a/b/c", Some("val1"), 100);
+        assert!(data.payload.is_some());
+        assert_eq!(data.metadata.errors, None);
+
+        data.drop_payload("inspect payload dropped");
+
+        assert_eq!(data.payload, None);
+        assert_eq!(
+            data.metadata.errors,
+            Some(vec![InspectError { message: "inspect payload dropped".into() }])
+        );
+
+        // Errors that were already recorded are replaced.
+        data.metadata.errors = Some(vec![InspectError { message: "earlier error".into() }]);
+        data.drop_payload("inspect payload dropped");
+        assert_eq!(
+            data.metadata.errors,
+            Some(vec![InspectError { message: "inspect payload dropped".into() }])
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_logs_drop_payload() {
+        let mut data = LogsDataBuilder::new(BuilderArgs {
+            component_url: Some(TEST_URL.into()),
+            moniker: ExtendedMoniker::parse_str("a/b/c").unwrap(),
+            severity: Severity::Info,
+            timestamp: Timestamp::from_nanos(100),
+        })
+        .set_message("hello")
+        .build();
+        assert!(data.payload.is_some());
+        assert_eq!(data.metadata.errors, None);
+
+        data.drop_payload("logs payload dropped");
+
+        assert_eq!(data.payload, None);
+        assert_eq!(
+            data.metadata.errors,
+            Some(vec![LogError::Other { message: "logs payload dropped".into() }])
+        );
+
+        // Errors that were already recorded are replaced.
+        data.metadata.errors = Some(vec![LogError::DroppedLogs { count: 2 }]);
+        data.drop_payload("logs payload dropped");
+        assert_eq!(
+            data.metadata.errors,
+            Some(vec![LogError::Other { message: "logs payload dropped".into() }])
+        );
     }
 }

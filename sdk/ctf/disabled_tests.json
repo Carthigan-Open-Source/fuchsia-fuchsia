@@ -100,6 +100,11 @@
         "name": "fuchsia-pkg://fuchsia.com/archivist_integration_test_cases_ctf31#meta/test_root.cm",
         "cases": [
             {
+                "name": "inspect::truncation::accessor_truncation_test",
+                "disabled": true,
+                "bug": "420946310"
+            },
+            {
                 "name": "logs::sorting::timestamp_sorting_for_batches",
                 "disabled": true,
                 "bug": "576853102"
@@ -116,6 +121,11 @@
         "name": "fuchsia-pkg://fuchsia.com/archivist_integration_test_cases_ctf32#meta/test_root.cm",
         "cases": [
             {
+                "name": "inspect::truncation::accessor_truncation_test",
+                "disabled": true,
+                "bug": "420946310"
+            },
+            {
                 "name": "logs::sorting::timestamp_sorting_for_batches",
                 "disabled": true,
                 "bug": "576853102"
@@ -131,6 +141,11 @@
     {
         "name": "fuchsia-pkg://fuchsia.com/archivist_integration_test_cases_ctf33#meta/test_root.cm",
         "cases": [
+            {
+                "name": "inspect::truncation::accessor_truncation_test",
+                "disabled": true,
+                "bug": "420946310"
+            },
             {
                 "name": "logs::sorting::timestamp_sorting_for_batches",
                 "disabled": true,

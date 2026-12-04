@@ -648,27 +648,52 @@ pub(crate) struct BatchIterator<R> {
     parent_trace_id: ftrace::Id,
 }
 
-// Checks if a given schema is within a components budget, and if it is, updates the budget,
-// then returns true. Otherwise, if the schema is not within budget, returns false.
+/// Describes a schema that did not fit in what was left of its component's budget.
+#[derive(Debug, PartialEq, Eq)]
+struct BudgetExceeded {
+    /// The total number of bytes that the schemas of the component may use.
+    component_budget: usize,
+    /// The bytes of the budget that the earlier schemas of the component had left.
+    remaining_budget: usize,
+    /// The serialized size of the schema, in bytes. Always larger than `remaining_budget`.
+    schema_size: usize,
+}
+
+impl std::fmt::Display for BudgetExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Schema failed to fit component budget. Component budget: {} bytes",
+            self.component_budget
+        )?;
+        if self.remaining_budget < self.component_budget {
+            write!(f, " ({} bytes remaining)", self.remaining_budget)?;
+        }
+        let excess = self.schema_size - self.remaining_budget;
+        write!(f, ", schema size: {} bytes, exceeded by: {excess} bytes.", self.schema_size)
+    }
+}
+
+// Checks if a given schema is within a component's budget. If it is, adds the size of the schema
+// to the bytes used by the component and returns Ok. Otherwise leaves the used bytes untouched
+// and returns the details of the budget that was exceeded.
 fn maybe_update_budget(
     budget_map: &mut HashMap<ExtendedMoniker, usize>,
     moniker: &ExtendedMoniker,
     bytes: usize,
     byte_limit: usize,
-) -> bool {
-    if let Some(remaining_budget) = budget_map.get_mut(moniker) {
-        if *remaining_budget + bytes > byte_limit {
-            false
-        } else {
-            *remaining_budget += bytes;
-            true
-        }
-    } else if bytes > byte_limit {
-        budget_map.insert(moniker.clone(), 0);
-        false
+) -> Result<(), BudgetExceeded> {
+    let used_bytes = match budget_map.get_mut(moniker) {
+        Some(used_bytes) => used_bytes,
+        None => budget_map.entry(moniker.clone()).or_insert(0),
+    };
+    // `used_bytes` never exceeds `byte_limit`: it only grows by the size of schemas that fit.
+    let remaining_budget = byte_limit - *used_bytes;
+    if bytes > remaining_budget {
+        Err(BudgetExceeded { component_budget: byte_limit, remaining_budget, schema_size: bytes })
     } else {
-        budget_map.insert(moniker.clone(), bytes);
-        true
+        *used_bytes += bytes;
+        Ok(())
     }
 }
 
@@ -728,21 +753,22 @@ where
                         result_stats.add_result(1);
                         match per_component_byte_limit_opt {
                             Some(x) => {
-                                if maybe_update_budget(
+                                match maybe_update_budget(
                                     &mut tracker_guard,
                                     &d.moniker,
                                     contents.size as usize,
                                     x,
                                 ) {
-                                    Ok(contents)
-                                } else {
-                                    result_stats.add_schema_truncated();
-                                    unlocked_counter.truncated_schemas += 1;
-                                    d.drop_payload();
-                                    // TODO(66085): If a payload is truncated, cache the
-                                    // new schema so that we can reuse if other schemas from
-                                    // the same component get dropped.
-                                    SerializedVmo::serialize(&d, D::DATA_TYPE, format)
+                                    Ok(()) => Ok(contents),
+                                    Err(exceeded) => {
+                                        result_stats.add_schema_truncated();
+                                        unlocked_counter.truncated_schemas += 1;
+                                        d.drop_payload(exceeded.to_string());
+                                        // TODO(66085): If a payload is truncated, cache the
+                                        // new schema so that we can reuse if other schemas from
+                                        // the same component get dropped.
+                                        SerializedVmo::serialize(&d, D::DATA_TYPE, format)
+                                    }
                                 }
                             }
                             None => Ok(contents),
@@ -951,6 +977,7 @@ mod tests {
     use assert_matches::assert_matches;
     use fidl_fuchsia_diagnostics::{ArchiveAccessorMarker, BatchIteratorMarker};
     use fuchsia_inspect::{Inspector, Node};
+    use test_case::test_case;
 
     #[fuchsia::test]
     async fn logs_only_accept_basic_component_selectors() {
@@ -1670,5 +1697,191 @@ mod tests {
         );
         let batch = batch_iterator.get_next().await.expect("get_next fidl").expect("get_next ok");
         assert!(!batch.is_empty());
+    }
+
+    #[test_case(0, 150, 100
+        => BudgetExceeded { component_budget: 100, remaining_budget: 100, schema_size: 150 };
+        "first schema larger than the budget")]
+    #[test_case(0, 42, 0
+        => BudgetExceeded { component_budget: 0, remaining_budget: 0, schema_size: 42 };
+        "budget of zero bytes")]
+    #[test_case(100, 1, 100
+        => BudgetExceeded { component_budget: 100, remaining_budget: 0, schema_size: 1 };
+        "budget used up")]
+    #[test_case(60, 50, 100
+        => BudgetExceeded { component_budget: 100, remaining_budget: 40, schema_size: 50 };
+        "schema larger than what is left")]
+    #[fuchsia::test]
+    fn maybe_update_budget_exceeded(used: usize, size: usize, limit: usize) -> BudgetExceeded {
+        let moniker = ExtendedMoniker::parse_str("./c").unwrap();
+        let mut budget_map = HashMap::from([(moniker.clone(), used)]);
+        let err = maybe_update_budget(&mut budget_map, &moniker, size, limit).unwrap_err();
+        // A dropped schema does not use any budget.
+        assert_eq!(budget_map.get(&moniker), Some(&used));
+        err
+    }
+
+    #[fuchsia::test]
+    fn maybe_update_budget_counts_schemas_that_fit() {
+        let moniker = ExtendedMoniker::parse_str("./c").unwrap();
+        let mut budget_map = HashMap::new();
+
+        assert_eq!(maybe_update_budget(&mut budget_map, &moniker, 60, 100), Ok(()));
+        assert_eq!(budget_map.get(&moniker), Some(&60));
+
+        // The 50 bytes that are dropped here are not counted, so a schema of the 40 bytes that
+        // are left still fits, and uses the budget up exactly.
+        assert_matches!(maybe_update_budget(&mut budget_map, &moniker, 50, 100), Err(_));
+        assert_eq!(maybe_update_budget(&mut budget_map, &moniker, 40, 100), Ok(()));
+        assert_eq!(budget_map.get(&moniker), Some(&100));
+    }
+
+    #[fuchsia::test]
+    fn budget_exceeded_display() {
+        // Nothing of the budget was used, so the remaining bytes are left out.
+        assert_eq!(
+            BudgetExceeded { component_budget: 100, remaining_budget: 100, schema_size: 150 }
+                .to_string(),
+            "Schema failed to fit component budget. Component budget: 100 bytes, \
+             schema size: 150 bytes, exceeded by: 50 bytes."
+        );
+        // The schema is smaller than the whole budget (50 < 100) but larger than what was left
+        // (40). It exceeds by 10 bytes, not by 0.
+        assert_eq!(
+            BudgetExceeded { component_budget: 100, remaining_budget: 40, schema_size: 50 }
+                .to_string(),
+            "Schema failed to fit component budget. Component budget: 100 bytes \
+             (40 bytes remaining), schema size: 50 bytes, exceeded by: 10 bytes."
+        );
+    }
+
+    fn deserialize_inspect(
+        content: FormattedContent,
+        format: Format,
+    ) -> Data<diagnostics_data::Inspect> {
+        match (format, content) {
+            (Format::Json, FormattedContent::Json(buffer)) => {
+                let mut bytes = vec![0u8; buffer.size as usize];
+                buffer.vmo.read(&mut bytes, 0).expect("read json vmo");
+                serde_json::from_slice(&bytes).expect("deserialize json")
+            }
+            (Format::Cbor, FormattedContent::Cbor(vmo)) => {
+                let size = vmo.get_content_size().expect("cbor content size");
+                let mut bytes = vec![0u8; size as usize];
+                vmo.read(&mut bytes, 0).expect("read cbor vmo");
+                ciborium::from_reader(bytes.as_slice()).expect("deserialize cbor")
+            }
+            other => panic!("unexpected format/content pair: {other:?}"),
+        }
+    }
+
+    /// Serves `data` through a [`BatchIterator`] that gives every component `budget` bytes and
+    /// returns everything that a client reads from it.
+    async fn read_inspect_with_budget(
+        data: Vec<Data<diagnostics_data::Inspect>>,
+        budget: usize,
+        format: Format,
+    ) -> Vec<Data<diagnostics_data::Inspect>> {
+        let (proxy, stream) = fidl::endpoints::create_proxy_and_stream::<BatchIteratorMarker>();
+        let iterator = BatchIterator::new(
+            futures::stream::iter(data),
+            stream.peekable(),
+            StreamMode::Snapshot,
+            Arc::new(AccessorStats::new(Node::default()).new_inspect_batch_iterator()),
+            Some(budget),
+            ftrace::Id::new(),
+            format,
+        )
+        .expect("create batch iterator");
+        let task = fasync::Task::spawn(async move {
+            iterator.run().await.expect("run batch iterator");
+        });
+
+        let mut results = vec![];
+        loop {
+            let batch = proxy.get_next().await.expect("fidl").expect("batch");
+            if batch.is_empty() {
+                break;
+            }
+            for entry in batch {
+                results.push(deserialize_inspect(entry, format));
+            }
+        }
+        // The iterator only stops serving once the client closes the channel.
+        drop(proxy);
+        task.await;
+        results
+    }
+
+    #[test_case(Format::Json ; "json")]
+    #[test_case(Format::Cbor ; "cbor")]
+    #[fuchsia::test]
+    async fn batch_iterator_truncation_includes_budget_info(format: Format) {
+        use diagnostics_data::{InspectDataBuilder, InspectError, Timestamp};
+        use diagnostics_hierarchy::hierarchy;
+
+        // Returns the Inspect data of a component and its serialized size.
+        let make = |moniker: &str, timestamp: i64, hierarchy| {
+            let data = InspectDataBuilder::new(
+                ExtendedMoniker::parse_str(moniker).unwrap(),
+                "fuchsia-pkg://test",
+                Timestamp::from_nanos(timestamp),
+            )
+            .with_hierarchy(hierarchy)
+            .build();
+            let size =
+                SerializedVmo::serialize(&data, DataType::Inspect, format).unwrap().size as usize;
+            (data, size)
+        };
+        let (single_data, single_size) =
+            make("./single", 100, hierarchy! { root: { key: "value" } });
+        let (multi_first, multi_first_size) = make("./multi", 200, hierarchy! { root: { a: "1" } });
+        let (multi_second, multi_second_size) =
+            make("./multi", 300, hierarchy! { root: { b: "value_exceeding_remaining_budget" } });
+
+        // First verify a single-schema component exceeding its per-component budget.
+        let single_budget = 10usize;
+        assert!(single_size > single_budget);
+
+        let single_results =
+            read_inspect_with_budget(vec![single_data], single_budget, format).await;
+        assert_eq!(single_results.len(), 1);
+        let parsed = &single_results[0];
+        assert_eq!(parsed.payload, None);
+        assert_eq!(
+            parsed.metadata.errors,
+            Some(vec![InspectError {
+                message: BudgetExceeded {
+                    component_budget: single_budget,
+                    remaining_budget: single_budget,
+                    schema_size: single_size,
+                }
+                .to_string(),
+            }])
+        );
+
+        // Now verify a multi-schema component where the first fits and the second exceeds
+        // what the first one left.
+        let remaining_after_first = 5usize;
+        let multi_budget = multi_first_size + remaining_after_first;
+        assert!(multi_second_size > remaining_after_first);
+
+        let results =
+            read_inspect_with_budget(vec![multi_first, multi_second], multi_budget, format).await;
+        assert_eq!(results.len(), 2);
+        assert!(results[0].payload.is_some());
+        assert_eq!(results[0].metadata.errors, None);
+        assert_eq!(results[1].payload, None);
+        assert_eq!(
+            results[1].metadata.errors,
+            Some(vec![InspectError {
+                message: BudgetExceeded {
+                    component_budget: multi_budget,
+                    remaining_budget: remaining_after_first,
+                    schema_size: multi_second_size,
+                }
+                .to_string(),
+            }])
+        );
     }
 }

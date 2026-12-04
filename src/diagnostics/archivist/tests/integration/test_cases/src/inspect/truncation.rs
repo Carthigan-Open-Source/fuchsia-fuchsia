@@ -38,8 +38,10 @@ async fn accessor_truncation_test() {
     let accessor = utils::connect_accessor(&realm_proxy, utils::ALL_PIPELINE).await;
     let mut reader = ArchiveReader::inspect();
     reader.with_archive(accessor);
+    // The limit is split evenly between the 3 components: 30 / 3 = 10 bytes each, which is too
+    // small for any schema.
     let data = reader
-        .with_aggregated_result_bytes_limit(1)
+        .with_aggregated_result_bytes_limit(30)
         .add_selector("child_a*:root")
         .with_minimum_schema_count(3)
         .snapshot()
@@ -49,6 +51,16 @@ async fn accessor_truncation_test() {
     assert_eq!(data.len(), 3);
 
     assert_eq!(count_dropped_schemas_per_moniker(&data, "child_a"), 3);
+
+    // Every error reports the budget of its component: 10 bytes, not the 30 of the whole
+    // snapshot. Only the number is looked for, so that the wording around it can change.
+    for data_entry in &data {
+        let message = &data_entry.metadata.errors.as_ref().unwrap()[0].message;
+        assert!(
+            message.split_whitespace().any(|word| word == "10"),
+            "no budget of 10 bytes in: {message:?}"
+        );
+    }
 
     const MAX_EXPECTED_BYTES_FOR_3_COMPONENTS: u64 = 8000;
 
@@ -135,9 +147,12 @@ fn count_dropped_schemas_per_moniker(data: &[Data<Inspect>], moniker: &str) -> i
                 data_entry.payload.is_none(),
                 "shouldn't have payloads when errors are present."
             );
-            assert_eq!(
-                errors[0].message, "Schema failed to fit component budget.",
-                "Accessor truncation test should only produce one error."
+            // Only the start of the message is checked, so that the details after it can change
+            // without breaking the copies of this test that are frozen in CTF.
+            assert!(
+                errors[0].message.starts_with("Schema failed to fit component budget"),
+                "unexpected error for a dropped schema: {:?}",
+                errors[0].message
             );
             dropped_schema_count += 1;
         }
