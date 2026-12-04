@@ -542,7 +542,6 @@ driver_bind_rules("fake_battery_bind") {
   rules = "meta/fake-battery-driver.bind"
   bind_output = "fake-battery-driver.bindbc"
   deps = [ "//src/devices/bind/fuchsia" ]
-  deps += [ "//src/devices/bind/fuchsia.platform" ]
 }
 ```
 
