@@ -68,8 +68,8 @@ userspace_policy("file_transition_policy") {
   sources = [ "file_transition_policy.conf" ]
 }
 
-userspace_policy("fs_test_policy") {
-  sources = [ "fs_test_policy.conf" ]
+userspace_policy("fs_policy") {
+  sources = [ "fs_policy.conf" ]
 }
 
 userspace_policy("genfscon_create_policy") {
@@ -219,7 +219,7 @@ group("policies") {
     ":constraints_policy",
     ":fcntl_policy",
     ":file_transition_policy",
-    ":fs_test_policy",
+    ":fs_policy",
     ":genfscon_create_policy",
     ":genfscon_wildcard_policy",
     ":inherit_policy",

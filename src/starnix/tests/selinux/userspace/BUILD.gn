@@ -209,7 +209,7 @@ policy_files = [
   "policies/prebuilt/constraints_policy",
   "policies/prebuilt/fcntl_policy",
   "policies/prebuilt/file_transition_policy",
-  "policies/prebuilt/fs_test_policy",
+  "policies/prebuilt/fs_policy",
   "policies/prebuilt/genfscon_create_policy",
   "policies/prebuilt/genfscon_wildcard_policy",
   "policies/prebuilt/inherit_policy",
