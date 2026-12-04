@@ -1308,6 +1308,50 @@ pub trait LayoutBufferAlloc<O> {
     /// Like [`BufferAlloc::layout_alloc`], but the returned buffer has reserved
     /// `prefix` and `suffix` bytes around `body`.
     fn layout_alloc(self, prefix: usize, body: usize, suffix: usize) -> Result<O, Self::Error>;
+
+    /// Serializes a dynamic serializer into a buffer allocated from `self`.
+    ///
+    /// This is an implementation detail of [`DynSerializer`] that allows
+    /// allocators which are themselves type-erased to be passed through to the
+    /// dynamic serializer, instead of being wrapped in another layer of type
+    /// erasure.
+    ///
+    /// This method is sealed by its `Sealed` argument, a zero-sized type that
+    /// is public but not exported from this crate, so it can't be called or
+    /// overridden outside of this crate.
+    #[doc(hidden)]
+    #[inline]
+    fn dyn_serialize<C: SerializationContext>(
+        self,
+        _sealed: Sealed,
+        serializer: &dyn DynamicSerializerInner<C>,
+        context: &mut C,
+        outer: PacketConstraints,
+    ) -> Result<O, SerializeError<Self::Error>>
+    where
+        Self: Sized,
+        O: GrowBufferMut,
+    {
+        let mut alloc = DynBufferAlloc::Alloc(self);
+        let (prefix, suffix) = match serializer.serialize_dyn_alloc(context, outer, &mut alloc) {
+            Ok(buffer) => (buffer.prefix_len(), buffer.suffix_len()),
+            Err(SerializeError::SizeLimitExceeded) => {
+                return Err(SerializeError::SizeLimitExceeded);
+            }
+            Err(SerializeError::Alloc(DynAllocError)) => {
+                return Err(SerializeError::Alloc(alloc.take_error()));
+            }
+        };
+
+        let mut buffer = alloc.take_buffer();
+        buffer.grow_front(buffer.prefix_len().checked_sub(prefix).unwrap_or_else(|| {
+            panic!("failed to grow buffer front; want: {} got: {}", prefix, buffer.prefix_len())
+        }));
+        buffer.grow_back(buffer.suffix_len().checked_sub(suffix).unwrap_or_else(|| {
+            panic!("failed to grow buffer back; want: {} got: {}", suffix, buffer.suffix_len())
+        }));
+        Ok(buffer)
+    }
 }
 
 impl<O: ShrinkBuffer, E, F: FnOnce(usize) -> Result<O, E>> LayoutBufferAlloc<O> for F {
@@ -2390,15 +2434,16 @@ mod sealed {
         /// with a specific shape allowing for dynamic dispatch.
         ///
         /// The target buffer is allocated via [`DynamicBufferAlloc`] and,
-        /// instead of returning an owned buffer, it returns the total number of
-        /// bytes in `prefix`, `suffix` that the buffer taken from the allocator
-        /// _must have_ after having serialized this entity.
-        fn serialize_dyn_alloc(
+        /// instead of returning an owned buffer, it returns the serialized view
+        /// into the buffer held by `alloc`. Its prefix and suffix lengths are
+        /// the number of bytes that the buffer taken from the allocator _must
+        /// have_ after having serialized this entity.
+        fn serialize_dyn_alloc<'a>(
             &self,
             context: &mut C,
             outer: PacketConstraints,
-            alloc: &mut dyn DynamicBufferAlloc,
-        ) -> Result<(usize, usize), SerializeError<DynAllocError>>;
+            alloc: &'a mut dyn DynamicBufferAlloc,
+        ) -> Result<Buf<&'a mut [u8]>, SerializeError<DynAllocError>>;
     }
 
     pub trait DynamicPartialSerializerInner<C: SerializationContext> {
@@ -2444,10 +2489,17 @@ mod sealed {
     /// The temporary errors returned by dynamic helpers in
     /// [`DynamicSerializerInner`] and [`DynamicBufferAlloc`].
     pub struct DynAllocError;
+
+    /// A zero-sized type that seals methods of public traits.
+    ///
+    /// Methods that take `Sealed` as an argument can't be called or
+    /// implemented outside of this crate, because this type is not exported.
+    pub struct Sealed;
 }
 
 use sealed::{
     DynAllocError, DynamicBufferAlloc, DynamicPartialSerializerInner, DynamicSerializerInner,
+    Sealed,
 };
 
 /// `DynamicBufferAlloc` implementation that wraps an `LayoutBufferAlloc`
@@ -2509,31 +2561,6 @@ impl<A: LayoutBufferAlloc<B>, B: GrowBufferMut> DynamicBufferAlloc for DynBuffer
     }
 }
 
-fn dyn_serialize_new_buf<C: SerializationContext, B: GrowBufferMut, A: LayoutBufferAlloc<B>>(
-    serializer: &dyn DynamicSerializerInner<C>,
-    context: &mut C,
-    outer: PacketConstraints,
-    alloc: A,
-) -> Result<B, SerializeError<A::Error>> {
-    let mut alloc = DynBufferAlloc::Alloc(alloc);
-    let (prefix, suffix) = match serializer.serialize_dyn_alloc(context, outer, &mut alloc) {
-        Ok(result) => result,
-        Err(SerializeError::SizeLimitExceeded) => return Err(SerializeError::SizeLimitExceeded),
-        Err(SerializeError::Alloc(DynAllocError)) => {
-            return Err(SerializeError::Alloc(alloc.take_error()));
-        }
-    };
-
-    let mut buffer = alloc.take_buffer();
-    buffer.grow_front(buffer.prefix_len().checked_sub(prefix).unwrap_or_else(|| {
-        panic!("failed to grow buffer front; want: {} got: {}", prefix, buffer.prefix_len())
-    }));
-    buffer.grow_back(buffer.suffix_len().checked_sub(suffix).unwrap_or_else(|| {
-        panic!("failed to grow buffer back; want: {} got: {}", suffix, buffer.suffix_len())
-    }));
-    Ok(buffer)
-}
-
 /// A type that provides [`Serializer`] via dynamic dispatch.
 ///
 /// See discussion on [`DynamicSerializer`] for when dynamically dispatched
@@ -2582,12 +2609,8 @@ impl<C: SerializationContext> Serializer<C> for DynSerializer<'_, C> {
         }
 
         let Self(serializer) = self;
-        match dyn_serialize_new_buf(
-            serializer,
-            context,
-            constraints,
-            Adapter(provider, PhantomData),
-        ) {
+        match Adapter(provider, PhantomData).dyn_serialize(Sealed, serializer, context, constraints)
+        {
             Ok(b) => Ok(b),
             Err(e) => Err((e, self)),
         }
@@ -2600,7 +2623,7 @@ impl<C: SerializationContext> Serializer<C> for DynSerializer<'_, C> {
         alloc: A,
     ) -> Result<B, SerializeError<A::Error>> {
         let Self(serializer) = self;
-        dyn_serialize_new_buf(*serializer, context, constraints, alloc)
+        alloc.dyn_serialize(Sealed, *serializer, context, constraints)
     }
 }
 
@@ -2618,19 +2641,35 @@ impl<'a> LayoutBufferAlloc<Buf<&'a mut [u8]>> for DynamicBufferAllocAdapter<'a> 
         let Self(inner) = self;
         inner.alloc(prefix, body, suffix)
     }
+
+    // Overrides the default implementation, which would wrap this allocator
+    // in another `DynBufferAlloc`. This allocator already holds a type-erased
+    // `DynamicBufferAlloc` from an outer `DynSerializer`, so wrapping it again
+    // costs an extra virtual allocation call, contiguity check, and buffer
+    // fixup per serialization of nested dynamic serializers. Instead, pass the
+    // outer allocator straight through to the inner serializer.
+    fn dyn_serialize<C: SerializationContext>(
+        self,
+        _sealed: Sealed,
+        serializer: &dyn DynamicSerializerInner<C>,
+        context: &mut C,
+        outer: PacketConstraints,
+    ) -> Result<Buf<&'a mut [u8]>, SerializeError<DynAllocError>> {
+        let Self(inner) = self;
+        serializer.serialize_dyn_alloc(context, outer, inner)
+    }
 }
 
 impl<C: SerializationContext> NestableSerializer for DynSerializer<'_, C> {}
 
 impl<C: SerializationContext, O: Serializer<C>> DynamicSerializerInner<C> for O {
-    fn serialize_dyn_alloc(
+    fn serialize_dyn_alloc<'a>(
         &self,
         context: &mut C,
         outer: PacketConstraints,
-        alloc: &mut dyn DynamicBufferAlloc,
-    ) -> Result<(usize, usize), SerializeError<DynAllocError>> {
+        alloc: &'a mut dyn DynamicBufferAlloc,
+    ) -> Result<Buf<&'a mut [u8]>, SerializeError<DynAllocError>> {
         self.serialize_new_buf(context, outer, DynamicBufferAllocAdapter(alloc))
-            .map(|buffer| (buffer.prefix_len(), buffer.suffix_len()))
     }
 }
 
