@@ -341,6 +341,9 @@ std::unordered_map<std::string, std::unique_ptr<OptionHandler>> GetAllOptionHand
   handlers.emplace(
       "virtio-mem-region-alignment",
       std::make_unique<MemorySizeOptionHandler>(&GuestConfig::mutable_virtio_mem_region_alignment));
+  handlers.emplace(
+      "redirect-guest-serial-logs",
+      std::make_unique<BoolOptionHandler>(&GuestConfig::mutable_redirect_guest_serial_logs));
   return handlers;
 }
 
@@ -420,6 +423,7 @@ fuchsia::virtualization::GuestConfig MergeConfigs(fuchsia::virtualization::Guest
   COPY_GUEST_CONFIG_FIELD(virtio_vsock);
   COPY_GUEST_CONFIG_FIELD(virtio_sound);
   COPY_GUEST_CONFIG_FIELD(virtio_sound_input);
+  COPY_GUEST_CONFIG_FIELD(redirect_guest_serial_logs);
   APPEND_GUEST_CONFIG_FIELD(vsock_listeners);
 
 #undef COPY_GUEST_CONFIG_FIELD

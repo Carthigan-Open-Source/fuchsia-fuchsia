@@ -7,13 +7,14 @@
 
 use anyhow::{Error, anyhow};
 use fidl::endpoints::{ClientEnd, ProtocolMarker, ServerEnd};
+use fidl_fuchsia_io as fio;
 use fidl_fuchsia_virtualization::{
     BlockFormat, BlockMode, BlockSpec, GuestConfig, KernelType, MAX_BLOCK_DEVICE_ID,
 };
 use fuchsia_fs::{PERM_READABLE, file};
 use serde::{Deserialize, de};
+use static_assertions as sa;
 use std::path::Path;
-use {fidl_fuchsia_io as fio, static_assertions as sa};
 
 // Memory is specified by a string containing either a plain u64 value in bytes, or a u64
 // followed by an optional unit suffix.
@@ -80,6 +81,7 @@ struct JsonConfig<'a> {
     virtio_sound: Option<bool>,
     virtio_sound_input: Option<bool>,
     virtio_vsock: Option<bool>,
+    redirect_guest_serial_logs: Option<bool>,
 }
 
 fn open_as_client_end<M: ProtocolMarker>(path: &str) -> Result<ClientEnd<M>, Error> {
@@ -181,6 +183,7 @@ pub fn parse_config(data: &str, dir: &Path) -> Result<GuestConfig, Error> {
         virtio_vsock: conf.virtio_vsock,
         virtio_sound: conf.virtio_sound,
         virtio_sound_input: conf.virtio_sound_input,
+        redirect_guest_serial_logs: conf.redirect_guest_serial_logs,
         ..Default::default()
     })
 }
@@ -236,7 +239,8 @@ pub fn merge_configs(mut base: GuestConfig, overrides: GuestConfig) -> GuestConf
         virtio_mem,
         virtio_mem_block_size,
         virtio_mem_region_size,
-        virtio_mem_region_alignment
+        virtio_mem_region_alignment,
+        redirect_guest_serial_logs
     );
     append_fields!(cmdline_add, block_devices, net_devices, vsock_listeners);
 
@@ -339,6 +343,7 @@ mod tests {
     "cmdline": "{cmdline}",
     "linux": "{linux}",
     "default-net": {default_net},
+    "redirect-guest-serial-logs": true,
     "memory": "2G",
     "cpus": {cpus}}}"#,
         );
@@ -352,6 +357,7 @@ mod tests {
         let guest_cfg = parse_config(&cfg, tmpdir.path())?;
         assert_eq!(guest_cfg.cpus, Some(4));
         assert_eq!(guest_cfg.default_net, Some(default_net));
+        assert_eq!(guest_cfg.redirect_guest_serial_logs, Some(true));
         assert_eq!(&guest_cfg.cmdline.unwrap(), cmdline);
         assert_eq!(guest_cfg.kernel_type, Some(KernelType::Linux));
         assert_eq!(guest_cfg.guest_memory, Some(2 * (1u64 << 30)));
@@ -407,11 +413,13 @@ mod tests {
             kernel_type: Some(KernelType::Zircon),
             cmdline: Some("root=/dev/vda rw systemd.log_target=kmsg".to_string()),
             default_net: Some(false),
+            redirect_guest_serial_logs: Some(false),
             guest_memory: Some(4294967296),
             ..Default::default()
         };
         let cfgoverride = GuestConfig {
             default_net: Some(true),
+            redirect_guest_serial_logs: Some(true),
             guest_memory: Some(65536),
             kernel: Some(open_as_client_end::<fio::FileMarker>(
                 tmpdir.path().join(kernel).to_str().unwrap(),
@@ -425,6 +433,7 @@ mod tests {
         assert!(cfgmerge.kernel.is_some());
         assert_eq!(&cfgmerge.cmdline.unwrap(), "root=/dev/vda rw systemd.log_target=kmsg");
         assert_eq!(cfgmerge.default_net, Some(true));
+        assert_eq!(cfgmerge.redirect_guest_serial_logs, Some(true));
         assert_eq!(cfgmerge.guest_memory, Some(65536));
 
         Ok(())

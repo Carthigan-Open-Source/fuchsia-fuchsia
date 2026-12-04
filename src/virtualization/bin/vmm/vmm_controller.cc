@@ -38,6 +38,8 @@ void VmmController::Create(::fuchsia::virtualization::GuestConfig guest_config,
     vmm_.reset();
   }
 
+  const bool redirect_guest_serial_logs =
+      guest_config.has_redirect_guest_serial_logs() && guest_config.redirect_guest_serial_logs();
   auto vmm = std::make_unique<vmm::Vmm>();
   fit::result<GuestError> result =
       vmm->Initialize(std::move(guest_config), context_.get(), dispatcher_);
@@ -47,6 +49,7 @@ void VmmController::Create(::fuchsia::virtualization::GuestConfig guest_config,
   }
 
   vmm_ = std::move(vmm);
+  redirect_guest_serial_logs_ = redirect_guest_serial_logs;
   callback(fpromise::ok());
 }
 
@@ -69,9 +72,9 @@ void VmmController::Run(RunCallback callback) {
     return;
   }
 
-#ifdef GUEST_SERIAL_REDIRECT
-  vmm_->StartSerialLogger(dispatcher_);
-#endif
+  if (redirect_guest_serial_logs_) {
+    vmm_->StartSerialLogger(dispatcher_);
+  }
 
   run_callback_ = std::move(callback);
 }

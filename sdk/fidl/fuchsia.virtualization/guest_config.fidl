@@ -128,4 +128,10 @@ type GuestConfig = resource table {
     24: virtio_mem_region_size uint64;
     /// Required alignment of the dynamically pluggable memory region
     25: virtio_mem_region_alignment uint64;
+    /// Redirect guest serial output to the system log.
+    ///
+    /// When enabled, the VMM reads destructively from the same stream socket
+    /// duplicated by `Guest.GetSerial`, so callers using both will race and
+    /// observe incomplete serial output.
+    26: redirect_guest_serial_logs bool;
 };

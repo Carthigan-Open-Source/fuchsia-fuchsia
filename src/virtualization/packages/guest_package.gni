@@ -144,6 +144,10 @@ template("guest_package") {
     if (defined(invoker.virtio_vsock) && invoker.virtio_vsock) {
       args += [ "--virtio-vsock" ]
     }
+    if (defined(invoker.redirect_guest_serial_logs) &&
+        invoker.redirect_guest_serial_logs) {
+      args += [ "--redirect-guest-serial-logs" ]
+    }
     args += [ rebase_path("$guest_config_file", root_build_dir) ]
   }
 

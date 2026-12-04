@@ -215,11 +215,17 @@ debugging.
 ### Verbose Linux Kernel Logging {#verbose-logging}
 
 If you suspect something is going wrong in the Linux kernel itself, you can
-enable more verbose Linux kernel logging by setting the following GN argument:
-
-```gn
-redirect_guest_serial_logs = true
-```
+enable more verbose Linux kernel logging at runtime by setting
+`redirect_guest_serial_logs = true` in `fuchsia.virtualization.GuestConfig`
+(or `"redirect-guest-serial-logs": true` in `guest.cfg`) and appending
+`loglevel=7` via `cmdline_add` (or `"cmdline-add"` in `guest.cfg`). Because
+`debian_guest`'s default kernel command line and arm64 device tree do not
+configure a serial console, you must also enable `earlycon` with
+`keep_bootcon` for Debian guest kernel output — either by setting the
+`debian_guest_earlycon = true` GN arg or by appending
+`earlycon=uart,io,0x3f8 console=tty0 keep_bootcon` (x64) or
+`earlycon=pl011,0x808300000 console=tty0 keep_bootcon` (arm64) via
+`cmdline_add` / `"cmdline-add"`.
 
 This funnels Linux kernel logs into the standard system output, meaning you can
 see guest kernel logs emitted by `ffx log`. Logs are emitted under the `vmm`

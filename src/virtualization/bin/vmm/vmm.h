@@ -58,7 +58,7 @@ class Vmm : public fuchsia::virtualization::Guest {
   }
 
   // Start a waiter to monitor the serial output and send it to the system log. This
-  // is only called when the `redirect_guest_serial_logs` build argument is set to true.
+  // is only called when `GuestConfig.redirect_guest_serial_logs` is set to true.
   void StartSerialLogger(async_dispatcher_t* dispatcher);
 
   // |fuchsia::virtualization::Guest|

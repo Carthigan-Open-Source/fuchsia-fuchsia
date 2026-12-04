@@ -458,7 +458,15 @@ void Vmm::StartSerialLogger(async_dispatcher_t* dispatcher) {
   serial_waiter_.set_handler([this, buffer = std::string()](
                                  async_dispatcher_t* dispatcher, async::Wait* wait,
                                  zx_status_t status, const zx_packet_signal_t* signal) mutable {
-    if (status == ZX_SOCKET_PEER_CLOSED) {
+    auto flush_partial = [&buffer]() {
+      if (!buffer.empty()) {
+        FX_LOGS(INFO) << "(guest klog): " << buffer;
+        buffer.clear();
+      }
+    };
+
+    if (status == ZX_ERR_CANCELED) {
+      flush_partial();
       return;
     }
 
@@ -473,7 +481,16 @@ void Vmm::StartSerialLogger(async_dispatcher_t* dispatcher) {
       status = client_serial_socket_.read(0, &sub_buffer, sizeof(sub_buffer), &successfully_read);
 
       if (status == ZX_ERR_SHOULD_WAIT) {
+        if (signal->observed & ZX_SOCKET_PEER_CLOSED) {
+          flush_partial();
+          return;
+        }
         wait->Begin(dispatcher);
+        return;
+      }
+
+      if (status == ZX_ERR_PEER_CLOSED) {
+        flush_partial();
         return;
       }
 

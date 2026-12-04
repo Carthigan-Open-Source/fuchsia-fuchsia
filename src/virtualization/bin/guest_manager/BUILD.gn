@@ -44,11 +44,6 @@ source_set("lib") {
     "//src/virtualization/lib/guest_config",
     "//zircon/system/ulib/bitmap",
   ]
-
-  if (!defined(public_configs)) {
-    public_configs = []
-  }
-  public_configs += [ "//src/virtualization/bin:args" ]
 }
 
 executable("bin") {

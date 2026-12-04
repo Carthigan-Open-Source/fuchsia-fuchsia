@@ -43,7 +43,8 @@ TEST_F(GuestConfigTest, ParseConfig) {
           "virtio-rng": true,
           "virtio-sound": true,
           "virtio-sound-input": true,
-          "virtio-vsock": true
+          "virtio-vsock": true,
+          "redirect-guest-serial-logs": true
         })JSON"));
   ASSERT_EQ(fuchsia::virtualization::KernelType::ZIRCON, config_.kernel_type());
   ASSERT_TRUE(config_.kernel());
@@ -60,6 +61,7 @@ TEST_F(GuestConfigTest, ParseConfig) {
   ASSERT_TRUE(config_.virtio_sound());
   ASSERT_TRUE(config_.virtio_sound_input());
   ASSERT_TRUE(config_.virtio_vsock());
+  ASSERT_TRUE(config_.redirect_guest_serial_logs());
 }
 
 TEST_F(GuestConfigTest, BlockSpecJson) {
@@ -97,6 +99,7 @@ TEST_F(GuestConfigTest, MergeConfigs_Simple) {
   override.set_virtio_vsock(true);
   override.set_virtio_sound(true);
   override.set_virtio_sound_input(true);
+  override.set_redirect_guest_serial_logs(true);
   override.set_cmdline_add({"a", "b", "c"});
 
   auto merged = guest_config::MergeConfigs(std::move(base), std::move(override));
@@ -108,6 +111,7 @@ TEST_F(GuestConfigTest, MergeConfigs_Simple) {
   EXPECT_TRUE(merged.virtio_vsock());
   EXPECT_TRUE(merged.virtio_sound());
   EXPECT_TRUE(merged.virtio_sound_input());
+  EXPECT_TRUE(merged.redirect_guest_serial_logs());
   EXPECT_THAT(merged.cmdline_add(), ::testing::ElementsAre("a", "b", "c"));
 }
 

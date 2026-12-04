@@ -48,6 +48,7 @@ class VmmController : ::fuchsia::virtualization::GuestLifecycle {
   void DestroyAndRespond(fit::result<::fuchsia::virtualization::GuestError> result);
 
   std::unique_ptr<vmm::Vmm> vmm_;
+  bool redirect_guest_serial_logs_ = false;
   std::optional<RunCallback> run_callback_;
   fit::function<void()> stop_component_callback_;
 

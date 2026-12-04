@@ -98,6 +98,13 @@ def main():
         const=True,
         help="Enable the virtio vsock device",
     )
+    parser.add_argument(
+        "--redirect-guest-serial-logs",
+        dest="redirect-guest-serial-logs",
+        action="store_const",
+        const=True,
+        help="Redirect guest serial output to the system log",
+    )
     parser.add_argument("filename", help="Path to output filename")
 
     args = parser.parse_args()
