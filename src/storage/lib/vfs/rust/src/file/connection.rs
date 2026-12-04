@@ -30,9 +30,8 @@ use zx_status::Status;
 
 #[cfg(target_os = "fuchsia")]
 use {
-    crate::file::common::get_backing_memory_validate_flags,
-    crate::temp_clone::{TempClonable, unblock},
-    std::io::SeekFrom,
+    crate::file::common::get_backing_memory_validate_flags, crate::temp_clone::TempClonable,
+    fuchsia_async::unblock, std::io::SeekFrom,
 };
 
 /// Initializes a file connection and returns a future which will process the connection.

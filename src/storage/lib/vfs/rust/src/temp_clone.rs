@@ -2,10 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fuchsia_sync::{Condvar, Mutex};
+use fuchsia_sync::Mutex;
 use std::cell::UnsafeCell;
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::ops::Deref;
@@ -14,11 +14,11 @@ use std::sync::{Arc, OnceLock, Weak};
 use zx::sys::zx_handle_t;
 
 /// A wrapper around zircon handles that allows them to be temporarily cloned. These temporary
-/// clones can be used with `unblock` below which requires callbacks with static lifetime.  This is
-/// similar to Arc<T>, except that whilst there are no clones, there is no memory overhead, and
-/// there's no performance overhead to use them just as you would without the wrapper, except for a
-/// small overhead when they are dropped. The wrapper ensures that the handle is only dropped when
-/// there are no references.
+/// clones can be used with `fuchsia_async::unblock` which requires callbacks with static lifetime.
+/// This is similar to Arc<T>, except that whilst there are no clones, there is no memory overhead,
+/// and there's no performance overhead to use them just as you would without the wrapper, except
+/// for a small overhead when they are dropped. The wrapper ensures that the handle is only dropped
+/// when there are no references.
 pub struct TempClonable<T: fidl::AsHandleRef>(ManuallyDrop<T>);
 
 impl<T: fidl::AsHandleRef> TempClonable<T> {
@@ -140,53 +140,6 @@ impl Drop for TempHandle {
             }
         }
     }
-}
-
-/// This is similar to fuchsia-async's unblock except that it used a fixed size thread pool which
-/// has the advantage of not making traces difficult to decipher because of many threads being
-/// spawned.
-pub async fn unblock<T: 'static + Send>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    const NUM_THREADS: u8 = 2;
-
-    struct State {
-        queue: Mutex<VecDeque<Box<dyn FnOnce() + Send + 'static>>>,
-        cvar: Condvar,
-    }
-
-    static STATE: OnceLock<State> = OnceLock::new();
-
-    let mut start_threads = false;
-    let state = STATE.get_or_init(|| {
-        start_threads = true;
-        State { queue: Mutex::new(VecDeque::new()), cvar: Condvar::new() }
-    });
-
-    if start_threads {
-        for _ in 0..NUM_THREADS {
-            std::thread::spawn(|| {
-                loop {
-                    let item = {
-                        let mut queue = state.queue.lock();
-                        loop {
-                            if let Some(item) = queue.pop_front() {
-                                break item;
-                            }
-                            state.cvar.wait(&mut queue);
-                        }
-                    };
-                    item();
-                }
-            });
-        }
-    }
-
-    let (tx, rx) = futures::channel::oneshot::channel();
-    state.queue.lock().push_back(Box::new(move || {
-        let _ = tx.send(f());
-    }));
-    state.cvar.notify_one();
-
-    rx.await.unwrap()
 }
 
 #[cfg(target_os = "fuchsia")]

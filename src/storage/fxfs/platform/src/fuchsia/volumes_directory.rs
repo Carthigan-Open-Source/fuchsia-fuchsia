@@ -1644,7 +1644,7 @@ mod tests {
     };
     use fidl_fuchsia_io as fio;
     use fuchsia_async as fasync;
-    use fuchsia_async::TimeoutExt;
+    use fuchsia_async::{TimeoutExt, unblock};
     use fuchsia_component_client::connect_to_protocol_at_dir_svc;
     use fuchsia_fs::file;
     use futures::future::join_all;
@@ -1673,7 +1673,7 @@ mod tests {
     use storage_device::fake_device::FakeDevice;
     use storage_units::{BlockSize, page_size};
     use vfs::execution_scope::ExecutionScope;
-    use vfs::temp_clone::{TempClonable, unblock};
+    use vfs::temp_clone::TempClonable;
     use zx::Status;
     async fn write_image_to_file(image: DeviceHolder, file: fio::FileProxy) {
         file.resize(image.size()).await.unwrap().expect("resize failed");

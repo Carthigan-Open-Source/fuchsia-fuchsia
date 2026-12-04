@@ -17,6 +17,7 @@ use fidl_fuchsia_io as fio;
 use fidl_fuchsia_memorypressure::WatcherProxy;
 use fidl_fuchsia_storage_block as fblock;
 use fidl_fuchsia_storage_mapping as fmapping;
+use fuchsia_async::unblock;
 use fuchsia_component_client::connect_to_protocol_at_dir_svc;
 use fuchsia_sync::Mutex;
 use fxfs::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem};
@@ -33,7 +34,6 @@ use refaults_vmo::PageFaultCounter;
 use std::sync::{Arc, Weak};
 use storage_device::DeviceHolder;
 use storage_device::fake_device::FakeDevice;
-use vfs::temp_clone::unblock;
 use zx::{self as zx, Status};
 
 struct State {

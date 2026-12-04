@@ -9,6 +9,7 @@ use crate::fuchsia::pager::{
 use crate::fuchsia::volume::FxVolume;
 use anyhow::{Context, Error, anyhow, bail, ensure};
 use fidl_fuchsia_io as fio;
+use fuchsia_async::unblock;
 use fuchsia_sync::Mutex;
 use fxfs::errors::FxfsError;
 use fxfs::filesystem::{MAX_FILE_SIZE, TruncateGuard};
@@ -29,7 +30,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use storage_device::buffer::{Buffer, BufferFuture};
 use storage_units::{BlockSize, PageSize, page_size};
-use vfs::temp_clone::{TempClonable, unblock};
+use vfs::temp_clone::TempClonable;
 
 /// How much data each sync transaction in a given flush will cover.
 pub const FLUSH_BATCH_SIZE: u64 = 524_288;
