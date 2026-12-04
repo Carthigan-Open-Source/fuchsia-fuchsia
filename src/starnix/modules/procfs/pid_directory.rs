@@ -6,7 +6,7 @@ use crate::fs::{HidePid, ProcFs};
 use fuchsia_rcu::RcuReadScope;
 use starnix_core::mm::{
     MemoryAccessor, MemoryAccessorExt, MemoryManager, MemoryStats, PAGE_SIZE, ProcMapsFile,
-    ProcPagemapFile, ProcSmapsFile, ProcSmapsRollupFile, SelfStatsCacheMode,
+    ProcPagemapFile, ProcSmapsFile, ProcSmapsRollupFile, StatsCacheMode,
 };
 use starnix_core::security;
 use starnix_core::task::{CurrentTask, Pid, Task, TaskContainer, TaskEntryScope, path_from_root};
@@ -1941,7 +1941,7 @@ impl DynamicFileSource for StatFile {
                     let mem_stats = mm.get_stats_locked(
                         current_task,
                         mm_state,
-                        SelfStatsCacheMode::AllowCached,
+                        StatsCacheMode::AllowStaleForOthers,
                     );
                     (mem_stats.vm_size, mem_stats.vm_rss)
                 };
@@ -2004,7 +2004,7 @@ impl DynamicFileSource for StatmFile {
             stub_memory_stats()
         } else {
             match task.mm() {
-                Ok(mm) => mm.get_stats(current_task, SelfStatsCacheMode::BypassCache),
+                Ok(mm) => mm.get_stats(current_task, StatsCacheMode::BypassForSelf),
                 Err(_) => Default::default(),
             }
         };
@@ -2126,7 +2126,7 @@ impl DynamicFileSource for StatusFile {
             let mem_stats = if should_skip_memory_stats(current_task) {
                 stub_memory_stats()
             } else {
-                mm.get_stats(current_task, SelfStatsCacheMode::AllowCached)
+                mm.get_stats(current_task, StatsCacheMode::AllowStaleForOthers)
             };
             writeln!(sink, "VmSize:\t{} kB", mem_stats.vm_size / 1024)?;
             writeln!(sink, "VmLck:\t{} kB", mem_stats.vm_lck / 1024)?;
@@ -2499,8 +2499,8 @@ mod tests {
                 assert_eq!(rss_uncached, 1);
 
                 // 2. Once `cached_stats` is populated (e.g. by `/proc/[pid]/status`), `/proc/[pid]/stat`
-                // uses the cached `vm_rss` (including 0) even if the entry is older than
-                // `CACHE_TTL`, and clamps `rss * page_size <= vsize` after `munmap`.
+                // uses the cached `vm_rss` (including 0) however old the entry is, and clamps
+                // `rss * page_size <= vsize` after `munmap`.
                 *mm.cached_stats.lock() = Some((
                     zx::MonotonicInstant::INFINITE_PAST,
                     MemoryStats { vm_rss: 0, ..Default::default() },

@@ -6553,8 +6553,8 @@ impl MemoryManager {
     /// Returns memory statistics for this address space.
     ///
     /// Computing resident stats requires an expensive Zircon `ZX_INFO_VMAR_MAPS` walk, so results
-    /// are cached in `self.cached_stats` for `CACHE_TTL` (2s). When returning cached stats (any
-    /// non-self read, or a self-read with `SelfStatsCacheMode::AllowCached`):
+    /// are cached in `self.cached_stats`. `cache_mode` sets how old a cached entry may be; see
+    /// [`StatsCacheMode`]. When returning cached stats:
     /// - `vm_size` and `vm_stack` are always exact (`O(1)` from `Mappings::{total_usage,
     ///   stack_usage}`), and so is `vm_lck` (from `Mappings::locked_usage`).
     /// - `MAP_POPULATE` (when `!prot_flags.is_empty()`, since `PROT_NONE` does not populate
@@ -6563,21 +6563,17 @@ impl MemoryManager {
     /// - Other `Mappings` mutations (lazy VMA fault materialization, `mprotect`, `PR_SET_VMA`,
     ///   `madvise`, non-`POPULATE` `mmap`, `PROT_NONE` `MAP_POPULATE`, `munmap`) and in-place page
     ///   faults do not invalidate the cache, so `vm_rss`, `rss_*`, `vm_swap`, `vm_data`, and
-    ///   `vm_exe` may be up to `CACHE_TTL` stale, except that cached entries with `vm_rss >
-    ///   vm_size` or `rss_locked > vm_lck` (after a large `munmap`) are bypassed so that
-    ///   `vm_rss <= vm_size` and `rss_locked <= vm_lck` always hold.
+    ///   `vm_exe` may be stale by up to the TTL `cache_mode` allows, except that cached entries
+    ///   with `vm_rss > vm_size` or `rss_locked > vm_lck` (after a large `munmap`) are bypassed so
+    ///   that `vm_rss <= vm_size` and `rss_locked <= vm_lck` always hold.
     ///   Callers requiring immediate resident page accuracy on self-reads (such as
-    ///   `/proc/self/statm`) pass `SelfStatsCacheMode::BypassCache`.
+    ///   `/proc/self/statm`) pass [`StatsCacheMode::BypassForSelf`].
     ///
     /// The Zircon mappings are walked without holding the state lock, so the resident stats are
     /// best-effort if the mappings change during the walk. They are clamped so that
     /// `vm_rss <= vm_size` still holds.
-    pub fn get_stats(
-        &self,
-        current_task: &CurrentTask,
-        self_cache_mode: SelfStatsCacheMode,
-    ) -> MemoryStats {
-        self.get_stats_locked(current_task, self.state.read(), self_cache_mode)
+    pub fn get_stats(&self, current_task: &CurrentTask, cache_mode: StatsCacheMode) -> MemoryStats {
+        self.get_stats_locked(current_task, self.state.read(), cache_mode)
     }
 
     /// Like [`Self::get_stats`], for a caller that already holds the state lock for reading, e.g.
@@ -6587,7 +6583,7 @@ impl MemoryManager {
         &self,
         current_task: &CurrentTask,
         state: LockDepReadGuard<'_, MemoryManagerState>,
-        self_cache_mode: SelfStatsCacheMode,
+        cache_mode: StatsCacheMode,
     ) -> MemoryStats {
         let is_self_read =
             current_task.mm().map_or(false, |mm| std::ptr::eq(Arc::as_ptr(&mm), self));
@@ -6598,15 +6594,19 @@ impl MemoryManager {
         // pages are resident.
         let locked_usage = state.mappings.locked_usage;
         let now = zx::MonotonicInstant::get();
-        if !(self_cache_mode == SelfStatsCacheMode::BypassCache && is_self_read) {
-            const CACHE_TTL: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(2000);
+        let cache_ttl = match (cache_mode, is_self_read) {
+            (StatsCacheMode::BypassForSelf, true) => None,
+            (StatsCacheMode::AllowStaleForOthers, false) => Some(OTHER_READER_STATS_CACHE_TTL),
+            _ => Some(STATS_CACHE_TTL),
+        };
+        if let Some(cache_ttl) = cache_ttl {
             let cached = self.cached_stats.lock();
             if let Some((timestamp, mut stats)) = *cached {
                 // `munmap` does not invalidate `cached_stats`, so unmapping a large populated
                 // region can drop `total_usage` (`vm_size`) below the cached `vm_rss`. Bypass the
                 // cache when `stats.vm_rss > total_usage` so `vm_rss <= vm_size` always holds.
                 // Likewise for `rss_locked` and `locked_usage` (`vm_lck`).
-                if now - timestamp < CACHE_TTL
+                if now - timestamp < cache_ttl
                     && stats.vm_rss <= total_usage
                     && stats.rss_locked <= locked_usage
                 {
@@ -6915,16 +6915,34 @@ impl SelectedAddress {
     }
 }
 
-/// Controls whether `MemoryManager::get_stats` may return cached stats when a process reads its
-/// own `/proc/self/*` memory statistics.
+/// How long `MemoryManager::get_stats` returns `cached_stats`, unless `StatsCacheMode` says
+/// otherwise.
+const STATS_CACHE_TTL: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(2);
+
+/// How long `MemoryManager::get_stats` returns `cached_stats` to other processes and kernel
+/// threads under `StatsCacheMode::AllowStaleForOthers`. Each miss walks all of the target's
+/// Zircon mappings. System services poll other processes' `/proc/<pid>/{stat,status}` every few
+/// seconds, mostly for fields other than resident stats, so a TTL well above that period avoids a
+/// walk on most polls. Resident stats in those files can be this stale, since page faults do not
+/// invalidate the cache.
+const OTHER_READER_STATS_CACHE_TTL: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(30);
+
+/// How old a `cached_stats` entry `MemoryManager::get_stats` may return. A read is a self-read
+/// when the reader shares the address space, and otherwise comes from another process or a
+/// kernel thread.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SelfStatsCacheMode {
-    /// Allow returning recent `cached_stats` on self-reads (used for high-frequency self-polling
-    /// files like `/proc/self/stat`, `/proc/self/status`, and `/proc/self/smaps_rollup`).
+pub enum StatsCacheMode {
+    /// Up to `STATS_CACHE_TTL` old for every reader (used for `/proc/<pid>/smaps_rollup`, which
+    /// only reports memory usage).
     AllowCached,
-    /// Bypass `cached_stats` on self-reads to immediately reflect in-place committed page changes
-    /// from userspace page faults (used for `/proc/self/statm`).
-    BypassCache,
+    /// Up to `STATS_CACHE_TTL` old on self-reads, and up to `OTHER_READER_STATS_CACHE_TTL` old
+    /// for other readers (used for `/proc/<pid>/{stat,status}`, which other processes poll mostly
+    /// for fields other than resident stats).
+    AllowStaleForOthers,
+    /// Bypasses `cached_stats` on self-reads, to reflect in-place committed page changes from
+    /// userspace page faults immediately, and allows up to `STATS_CACHE_TTL` for other readers
+    /// (used for `/proc/<pid>/statm`).
+    BypassForSelf,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -8438,20 +8456,17 @@ mod tests {
                 let mm = current_task.mm().unwrap();
                 let page_size = *PAGE_SIZE as usize;
 
-                let base_stats = mm.get_stats(&current_task, SelfStatsCacheMode::AllowCached);
+                let base_stats = mm.get_stats(&current_task, StatsCacheMode::AllowCached);
                 assert_eq!(base_stats.vm_stack, 0);
 
                 // Regular anonymous mapping does not count toward vm_stack, even when adjacent to a
                 // MAP_GROWSDOWN mapping.
                 let _regular_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-                assert_eq!(
-                    mm.get_stats(&current_task, SelfStatsCacheMode::AllowCached).vm_stack,
-                    0
-                );
+                assert_eq!(mm.get_stats(&current_task, StatsCacheMode::AllowCached).vm_stack, 0);
 
                 let growsdown_addr = map_memory_growsdown(&current_task, *PAGE_SIZE);
                 assert_eq!(
-                    mm.get_stats(&current_task, SelfStatsCacheMode::AllowCached).vm_stack,
+                    mm.get_stats(&current_task, StatsCacheMode::AllowCached).vm_stack,
                     page_size
                 );
 
@@ -8462,11 +8477,11 @@ mod tests {
                     Ok(true)
                 );
                 assert_eq!(
-                    mm.get_stats(&current_task, SelfStatsCacheMode::AllowCached).vm_stack,
+                    mm.get_stats(&current_task, StatsCacheMode::AllowCached).vm_stack,
                     3 * page_size
                 );
                 assert_eq!(
-                    mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache).vm_stack,
+                    mm.get_stats(&current_task, StatsCacheMode::BypassForSelf).vm_stack,
                     3 * page_size
                 );
 
@@ -8475,21 +8490,21 @@ mod tests {
                 let child = current_task.clone_task_for_test(0, None);
                 let child_mm = child.mm().unwrap();
                 assert_eq!(
-                    child_mm.get_stats(&child, SelfStatsCacheMode::AllowCached).vm_stack,
+                    child_mm.get_stats(&child, StatsCacheMode::AllowCached).vm_stack,
                     3 * page_size
                 );
                 child_mm.unmap(extended_low, 3 * page_size).unwrap();
-                assert_eq!(child_mm.get_stats(&child, SelfStatsCacheMode::AllowCached).vm_stack, 0);
-                assert_eq!(child_mm.get_stats(&child, SelfStatsCacheMode::BypassCache).vm_stack, 0);
+                assert_eq!(child_mm.get_stats(&child, StatsCacheMode::AllowCached).vm_stack, 0);
+                assert_eq!(child_mm.get_stats(&child, StatsCacheMode::BypassForSelf).vm_stack, 0);
 
                 // Partial unmap: unmap the lowest page of the 3-page MAP_GROWSDOWN region.
                 mm.unmap(extended_low, page_size).unwrap();
                 assert_eq!(
-                    mm.get_stats(&current_task, SelfStatsCacheMode::AllowCached).vm_stack,
+                    mm.get_stats(&current_task, StatsCacheMode::AllowCached).vm_stack,
                     2 * page_size
                 );
                 assert_eq!(
-                    mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache).vm_stack,
+                    mm.get_stats(&current_task, StatsCacheMode::BypassForSelf).vm_stack,
                     2 * page_size
                 );
 
@@ -8498,7 +8513,7 @@ mod tests {
                 // as a GROWSDOWN mapping.
                 let middle_page = (extended_low + page_size).unwrap();
                 let vm_size_before_overwrite =
-                    mm.get_stats(&current_task, SelfStatsCacheMode::AllowCached).vm_size;
+                    mm.get_stats(&current_task, StatsCacheMode::AllowCached).vm_size;
                 assert_eq!(
                     map_memory_with_flags(
                         &current_task,
@@ -8509,11 +8524,11 @@ mod tests {
                     middle_page
                 );
                 let after_non_stack_overwrite =
-                    mm.get_stats(&current_task, SelfStatsCacheMode::AllowCached);
+                    mm.get_stats(&current_task, StatsCacheMode::AllowCached);
                 assert_eq!(after_non_stack_overwrite.vm_size, vm_size_before_overwrite);
                 assert_eq!(after_non_stack_overwrite.vm_stack, page_size);
                 assert_eq!(
-                    mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache).vm_stack,
+                    mm.get_stats(&current_task, StatsCacheMode::BypassForSelf).vm_stack,
                     page_size
                 );
 
@@ -8527,20 +8542,14 @@ mod tests {
                     middle_page
                 );
                 assert_eq!(
-                    mm.get_stats(&current_task, SelfStatsCacheMode::AllowCached).vm_stack,
+                    mm.get_stats(&current_task, StatsCacheMode::AllowCached).vm_stack,
                     2 * page_size
                 );
 
                 // Unmap the remaining 2-page MAP_GROWSDOWN region.
                 mm.unmap(middle_page, 2 * page_size).unwrap();
-                assert_eq!(
-                    mm.get_stats(&current_task, SelfStatsCacheMode::AllowCached).vm_stack,
-                    0
-                );
-                assert_eq!(
-                    mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache).vm_stack,
-                    0
-                );
+                assert_eq!(mm.get_stats(&current_task, StatsCacheMode::AllowCached).vm_stack, 0);
+                assert_eq!(mm.get_stats(&current_task, StatsCacheMode::BypassForSelf).vm_stack, 0);
             },
             // Production containers configure `cached_zx_map_info_bytes` in
             // `container_config.shard.cml`, whereas `KernelFeatures::default()` in unit tests sets
@@ -9846,7 +9855,7 @@ mod tests {
             )
             .expect("mmap failed");
             mm.mlock(current_task, addr, page_size * 2, false).expect("mlock failed");
-            let stats = mm.get_stats(current_task, SelfStatsCacheMode::AllowCached);
+            let stats = mm.get_stats(current_task, StatsCacheMode::AllowCached);
             assert!(stats.rss_locked > 0);
             // Keep the cached stats from expiring, even if this thread is preempted.
             let far_future = zx::MonotonicInstant::get() + zx::MonotonicDuration::from_hours(1);
@@ -9856,7 +9865,7 @@ mod tests {
             // locked resident memory exceeds the locked memory.
             mm.unmap(addr, page_size * 2).expect("munmap failed");
             assert!(stats.vm_rss <= mm.state.read().mappings.total_usage);
-            let stats = mm.get_stats(current_task, SelfStatsCacheMode::AllowCached);
+            let stats = mm.get_stats(current_task, StatsCacheMode::AllowCached);
             assert_eq!(stats.vm_lck, 0);
             assert_eq!(stats.rss_locked, 0);
         })
@@ -9886,7 +9895,7 @@ mod tests {
                 // Even with on_fault: false, the kernel feature forces on-fault behavior.
                 mm.mlock(current_task, addr, page_size, false).expect("mlock failed");
 
-                let stats = mm.get_stats(current_task, SelfStatsCacheMode::AllowCached);
+                let stats = mm.get_stats(current_task, StatsCacheMode::AllowCached);
                 assert_eq!(stats.vm_rss, 0);
                 assert_eq!(stats.rss_locked, 0);
                 assert_eq!(stats.vm_lck, page_size);
@@ -9929,7 +9938,7 @@ mod tests {
                 // [RW, PROT_NONE, RW] returns ENOMEM and only commits the first RW page, but
                 // locks all three.
                 assert_eq!(mm.mlock(current_task, addr, page_size * 3, false), error!(ENOMEM));
-                let stats = mm.get_stats(current_task, SelfStatsCacheMode::AllowCached);
+                let stats = mm.get_stats(current_task, StatsCacheMode::AllowCached);
                 assert_eq!(stats.vm_rss, page_size);
                 assert_eq!(stats.rss_locked, page_size);
                 assert_eq!(stats.vm_lck, page_size * 3);
@@ -10367,7 +10376,7 @@ mod tests {
             async |current_task| {
                 let mm = MemoryManager::enable_lazy_mappings_for_test(current_task);
                 let page_size = *PAGE_SIZE as usize;
-                let stats_before = mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache);
+                let stats_before = mm.get_stats(&current_task, StatsCacheMode::BypassForSelf);
 
                 let insert_lazy_mapping = |lazy_addr: UserAddress| {
                     let lazy_memory = create_anonymous_mapping_memory(page_size as u64).unwrap();
@@ -10435,11 +10444,56 @@ mod tests {
                 // 6. Lazy mapping after active mappings.
                 insert_lazy_mapping((mm.base_addr + 24 * page_size).unwrap());
 
-                let stats_after = mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache);
+                let stats_after = mm.get_stats(&current_task, StatsCacheMode::BypassForSelf);
                 // 7 pages of active mappings (3 + 2 + 2) plus 3 single-page lazy mappings.
                 assert_eq!(stats_after.vm_size - stats_before.vm_size, 10 * page_size);
                 assert_eq!(stats_after.vm_rss - stats_before.vm_rss, 3 * page_size);
                 assert_eq!(stats_after.rss_anonymous - stats_before.rss_anonymous, 3 * page_size);
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_get_stats_ttl_depends_on_mode_and_reader() {
+        spawn_kernel_with_features_and_run(
+            async |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let mm = current_task.mm().unwrap();
+                let other = current_task.clone_task_for_test(0, None);
+                let addr = map_memory(&current_task, UserAddress::default(), 2 * *PAGE_SIZE);
+                current_task.write_memory(addr, &[1u8; 8]).unwrap();
+
+                // A resident size the live walk cannot produce: only one of the two pages is
+                // resident, and the cache is only used while `vm_rss <= vm_size`, so use
+                // `vm_size`. Entries are older than `STATS_CACHE_TTL` but younger than
+                // `OTHER_READER_STATS_CACHE_TTL`.
+                let synthetic_rss =
+                    mm.get_stats(&current_task, StatsCacheMode::BypassForSelf).vm_size;
+                assert!(synthetic_rss > page_size);
+                let age = STATS_CACHE_TTL + zx::MonotonicDuration::from_millis(100);
+                let (this, other): (&CurrentTask, &CurrentTask) = (&current_task, &other);
+
+                for (mode, reader, is_self, want_cached) in [
+                    (StatsCacheMode::AllowCached, this, true, false),
+                    (StatsCacheMode::AllowCached, other, false, false),
+                    (StatsCacheMode::AllowStaleForOthers, this, true, false),
+                    (StatsCacheMode::AllowStaleForOthers, other, false, true),
+                    (StatsCacheMode::BypassForSelf, this, true, false),
+                    (StatsCacheMode::BypassForSelf, other, false, false),
+                ] {
+                    *mm.cached_stats.lock() = Some((
+                        zx::MonotonicInstant::get() - age,
+                        MemoryStats { vm_rss: synthetic_rss, ..Default::default() },
+                    ));
+                    let vm_rss = mm.get_stats(reader, mode).vm_rss;
+                    assert_eq!(
+                        vm_rss == synthetic_rss,
+                        want_cached,
+                        "{mode:?}, self-read {is_self}: vm_rss {vm_rss}, cached {synthetic_rss}"
+                    );
+                }
             },
             KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
         )
@@ -10462,34 +10516,36 @@ mod tests {
                 let addr1 = map_memory(&current_task, UserAddress::default(), 2 * *PAGE_SIZE);
                 current_task.write_memory(addr1, &[42u8; 8]).unwrap();
 
-                let initial_stats = mm.get_stats(&reader, SelfStatsCacheMode::AllowCached);
+                let initial_stats = mm.get_stats(&reader, StatsCacheMode::AllowCached);
                 assert!(mm.cached_stats.lock().is_some());
                 assert!(initial_stats.vm_size >= 2 * page_size);
                 assert!(initial_stats.vm_rss >= page_size);
 
                 // Pin the cached timestamp far in the future for cache-hit assertions so the test
-                // cannot flake if the thread is preempted for >= CACHE_TTL on a heavily loaded bot.
+                // cannot flake if the thread is preempted for longer than the TTL on a loaded bot.
                 let far_future = zx::MonotonicInstant::get() + zx::MonotonicDuration::from_hours(1);
                 mm.cached_stats.lock().as_mut().unwrap().0 = far_future;
 
                 // Commit the second page of addr1 in-place (without changing mappings.generation)
-                // and verify a subsequent read within CACHE_TTL hits the cache.
+                // and verify a subsequent read within the TTL hits the cache.
                 current_task.write_memory((addr1 + page_size).unwrap(), &[1u8; 8]).unwrap();
 
-                let cached_hit = mm.get_stats(&reader, SelfStatsCacheMode::AllowCached);
+                let cached_hit = mm.get_stats(&reader, StatsCacheMode::AllowCached);
                 assert_eq!(
                     (cached_hit.vm_size, cached_hit.vm_rss),
                     (initial_stats.vm_size, initial_stats.vm_rss)
                 );
 
-                // 2. Cache expiration once now - timestamp >= CACHE_TTL (2000ms), O(1) vm_size
-                // and vm_stack updates across non-POPULATE VMA churn within CACHE_TTL, and
-                // immediate invalidation on MAP_POPULATE.
+                // 2. Cache expiration once now - timestamp >= STATS_CACHE_TTL, O(1) vm_size and
+                // vm_stack updates across non-POPULATE VMA churn within the TTL, and immediate
+                // invalidation on MAP_POPULATE.
                 *mm.cached_stats.lock() = Some((
-                    zx::MonotonicInstant::get() - zx::MonotonicDuration::from_millis(2001),
+                    zx::MonotonicInstant::get()
+                        - STATS_CACHE_TTL
+                        - zx::MonotonicDuration::from_millis(1),
                     initial_stats,
                 ));
-                let expired_stats = mm.get_stats(&reader, SelfStatsCacheMode::AllowCached);
+                let expired_stats = mm.get_stats(&reader, StatsCacheMode::AllowCached);
                 assert_eq!(expired_stats.vm_size, initial_stats.vm_size);
                 assert_eq!(expired_stats.vm_rss - initial_stats.vm_rss, page_size);
                 mm.cached_stats.lock().as_mut().unwrap().0 = far_future;
@@ -10499,15 +10555,15 @@ mod tests {
                 current_task.write_memory((addr2 + page_size).unwrap(), &[2u8; 8]).unwrap();
                 let stack_addr = map_memory_growsdown(&current_task, *PAGE_SIZE);
 
-                // Within CACHE_TTL, non-POPULATE VMA churn updates vm_size and vm_stack in O(1)
+                // Within the TTL, non-POPULATE VMA churn updates vm_size and vm_stack in O(1)
                 // without walking Zircon mappings (so vm_rss remains the cached value).
-                let churn_cached_stats = mm.get_stats(&reader, SelfStatsCacheMode::AllowCached);
+                let churn_cached_stats = mm.get_stats(&reader, StatsCacheMode::AllowCached);
                 assert_eq!(churn_cached_stats.vm_size - initial_stats.vm_size, 3 * page_size);
                 assert_eq!(churn_cached_stats.vm_stack - initial_stats.vm_stack, page_size);
                 assert_eq!(churn_cached_stats.vm_rss, expired_stats.vm_rss);
 
                 mm.unmap(stack_addr, page_size).unwrap();
-                let unmapped_stack_stats = mm.get_stats(&reader, SelfStatsCacheMode::AllowCached);
+                let unmapped_stack_stats = mm.get_stats(&reader, StatsCacheMode::AllowCached);
                 assert_eq!(unmapped_stack_stats.vm_size - initial_stats.vm_size, 2 * page_size);
                 assert_eq!(unmapped_stack_stats.vm_stack, initial_stats.vm_stack);
                 assert_eq!(unmapped_stack_stats.vm_rss, expired_stats.vm_rss);
@@ -10540,8 +10596,7 @@ mod tests {
                     )
                     .unwrap();
                 assert!(mm.cached_stats.lock().is_none());
-                let bulk_populated_stats =
-                    mm.get_stats(&current_task, SelfStatsCacheMode::AllowCached);
+                let bulk_populated_stats = mm.get_stats(&current_task, StatsCacheMode::AllowCached);
                 assert_eq!(
                     bulk_populated_stats.vm_rss - initial_stats.vm_rss,
                     3 * page_size + bulk_populated_len
@@ -10549,7 +10604,7 @@ mod tests {
                 mm.cached_stats.lock().as_mut().unwrap().0 = far_future;
                 mm.unmap(bulk_populated_addr, bulk_populated_len).unwrap();
                 let after_bulk_unmap_stats =
-                    mm.get_stats(&current_task, SelfStatsCacheMode::AllowCached);
+                    mm.get_stats(&current_task, StatsCacheMode::AllowCached);
                 assert_eq!(after_bulk_unmap_stats.vm_rss - initial_stats.vm_rss, 3 * page_size);
 
                 let _populated_addr = mm
@@ -10563,13 +10618,13 @@ mod tests {
                     .unwrap();
                 assert!(mm.cached_stats.lock().is_none());
 
-                let refreshed_stats = mm.get_stats(&reader, SelfStatsCacheMode::AllowCached);
+                let refreshed_stats = mm.get_stats(&reader, StatsCacheMode::AllowCached);
                 assert_eq!(refreshed_stats.vm_size - initial_stats.vm_size, 3 * page_size);
                 assert_eq!(refreshed_stats.vm_rss - initial_stats.vm_rss, 4 * page_size);
 
                 // 3. Kernel thread (mm() == Err, is_self_read == false) uses cached_stats, whereas a
                 // CLONE_VM sibling thread (is_self_read == true) bypasses stale cached_stats when
-                // SelfStatsCacheMode::BypassCache is requested.
+                // StatsCacheMode::BypassForSelf is requested.
                 let sibling = current_task.clone_task_for_test(
                     (starnix_uapi::CLONE_THREAD
                         | starnix_uapi::CLONE_VM
@@ -10590,7 +10645,7 @@ mod tests {
                             let mm = Arc::clone(&mm);
                             move |kthread| {
                                 assert!(kthread.mm().is_err());
-                                mm.get_stats(kthread, SelfStatsCacheMode::BypassCache)
+                                mm.get_stats(kthread, StatsCacheMode::BypassForSelf)
                             }
                         })
                         .build_with_sync_result();
@@ -10601,12 +10656,12 @@ mod tests {
                     (refreshed_stats.vm_size, synthetic_cached_rss)
                 );
 
-                let sibling_cached = mm.get_stats(&sibling, SelfStatsCacheMode::AllowCached);
+                let sibling_cached = mm.get_stats(&sibling, StatsCacheMode::AllowCached);
                 assert_eq!(
                     (sibling_cached.vm_size, sibling_cached.vm_rss),
                     (refreshed_stats.vm_size, synthetic_cached_rss)
                 );
-                let sibling_stats = mm.get_stats(&sibling, SelfStatsCacheMode::BypassCache);
+                let sibling_stats = mm.get_stats(&sibling, StatsCacheMode::BypassForSelf);
                 assert_eq!(
                     (sibling_stats.vm_size, sibling_stats.vm_rss),
                     (refreshed_stats.vm_size, refreshed_stats.vm_rss)
@@ -10616,7 +10671,7 @@ mod tests {
                 // observes the released RSS rather than stale cached stats.
                 mm.mrelease().unwrap();
                 assert!(mm.cached_stats.lock().is_none());
-                let post_release_stats = mm.get_stats(&reader, SelfStatsCacheMode::AllowCached);
+                let post_release_stats = mm.get_stats(&reader, StatsCacheMode::AllowCached);
                 assert_eq!(post_release_stats.vm_size, refreshed_stats.vm_size);
                 assert!(post_release_stats.vm_rss + 5 * page_size <= refreshed_stats.vm_rss);
             },
@@ -10643,7 +10698,7 @@ mod tests {
                     )
                     .unwrap();
 
-                let stats = mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache);
+                let stats = mm.get_stats(&current_task, StatsCacheMode::BypassForSelf);
                 assert!(stats.vm_size >= page_size);
                 assert!(stats.vm_rss >= page_size);
             },
@@ -10661,7 +10716,7 @@ mod tests {
             async |current_task| {
                 let mm = current_task.mm().unwrap();
                 let page_size = *PAGE_SIZE as usize;
-                let stats_before = mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache);
+                let stats_before = mm.get_stats(&current_task, StatsCacheMode::BypassForSelf);
 
                 // Map and commit a tracked page before and after the untracked one below, so that
                 // matching the Zircon mappings against the snapshot has to skip the untracked
@@ -10692,7 +10747,7 @@ mod tests {
                     .unwrap();
 
                 // Only the two tracked pages are counted.
-                let stats_after = mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache);
+                let stats_after = mm.get_stats(&current_task, StatsCacheMode::BypassForSelf);
                 assert_eq!(stats_after.vm_size - stats_before.vm_size, 2 * page_size);
                 assert_eq!(stats_after.vm_rss - stats_before.vm_rss, 2 * page_size);
                 assert_eq!(stats_after.rss_anonymous - stats_before.rss_anonymous, 2 * page_size);
@@ -10714,7 +10769,7 @@ mod tests {
             async |current_task| {
                 let mm = MemoryManager::enable_lazy_mappings_for_test(current_task);
                 let page_size = *PAGE_SIZE as usize;
-                let stats_before = mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache);
+                let stats_before = mm.get_stats(&current_task, StatsCacheMode::BypassForSelf);
 
                 // Simulate a mapping that grew after `get_stats` took its snapshot of the
                 // mappings: Starnix tracks a single page at `addr`, but Zircon maps more committed
@@ -10749,7 +10804,7 @@ mod tests {
                 );
                 mm.state.write().mappings.insert(addr..(addr + page_size).unwrap(), mapping);
 
-                let stats = mm.get_stats(&current_task, SelfStatsCacheMode::BypassCache);
+                let stats = mm.get_stats(&current_task, StatsCacheMode::BypassForSelf);
                 assert_eq!(stats.vm_size, stats_before.vm_size + page_size);
                 assert_eq!(stats.vm_rss, stats.vm_size);
                 assert_eq!(stats.rss_anonymous, stats.vm_rss);

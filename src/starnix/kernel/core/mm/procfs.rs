@@ -8,7 +8,7 @@
 use crate::mm::memory_manager::ReleasedMappings;
 use crate::mm::{
     Mapping, MappingAccess, MappingBacking, MappingFlags, MappingMode, MappingNameRef,
-    MemoryManager, MemoryManagerState, PAGE_SIZE, SelfStatsCacheMode,
+    MemoryManager, MemoryManagerState, PAGE_SIZE, StatsCacheMode,
 };
 use crate::security;
 use crate::task::{CurrentTask, Task, TaskContainer};
@@ -618,7 +618,7 @@ impl DynamicFileSource for ProcSmapsRollupFile {
             return error!(ESRCH);
         };
 
-        let mem_stats = mm.get_stats(current_task, SelfStatsCacheMode::AllowCached);
+        let mem_stats = mm.get_stats(current_task, StatsCacheMode::AllowCached);
         let rss_kb = mem_stats.vm_rss / 1024;
         let anon_kb = mem_stats.rss_anonymous / 1024;
         let file_kb = mem_stats.rss_file / 1024;
