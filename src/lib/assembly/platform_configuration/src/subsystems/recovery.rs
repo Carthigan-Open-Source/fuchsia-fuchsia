@@ -3,21 +3,12 @@
 // found in the LICENSE file.
 
 use std::fs::File;
-use std::io::Write as _;
 
 use crate::subsystems::prelude::*;
-use crate::util;
 use anyhow::Context;
 use assembly_config_capabilities::{Config, ConfigValueType};
-use assembly_config_schema::assembly_input_bundle::{
-    CompiledComponentDefinition, CompiledPackageDefinition,
-};
 use assembly_config_schema::platform_settings::recovery_config::{RecoveryConfig, SystemRecovery};
-use assembly_constants::{
-    BoardFeature, BootfsCompiledPackageDestination, CompiledPackageDestination, FileEntry,
-    PackageDestination, PackageSetDestination,
-};
-use camino::Utf8PathBuf;
+use assembly_constants::{BoardFeature, FileEntry, PackageDestination, PackageSetDestination};
 
 pub(crate) struct RecoverySubsystem;
 
@@ -105,20 +96,9 @@ impl DefineSubsystemConfiguration<RecoveryConfig> for RecoverySubsystem {
                         ),
                     )?;
                 }
-                SystemRecovery::Bootfs(bootfs_recovery_config) => {
-                    // Bootfs recovery can be part of a product directly and so is allowed at Standard.
-                    context.ensure_feature_set_level(
-                        &[FeatureSetLevel::Utility, FeatureSetLevel::Standard],
-                        "Bootfs Recovery",
-                    )?;
-
-                    configure_bootfs_recovery(
-                        context,
-                        builder,
-                        &gendir,
-                        &bootfs_recovery_config.product_component_url,
-                        !bootfs_recovery_config.disable_eager_startup,
-                    )?;
+                SystemRecovery::Bootfs(_) => {
+                    // Handled in `BootstrapSubsystem` so a single subsystem owns the `bootstrap`
+                    // compiled package.
                 }
             }
         }
@@ -180,48 +160,6 @@ fn configure_platform_system_recovery(
             .entry_from_contents("check_fdr_restriction.json", "{}")
             .context("Adding check_fdr_restriction.json to system-recovery_config")?;
     }
-
-    Ok(())
-}
-
-/// Helper function to configure bootfs recovery
-fn configure_bootfs_recovery(
-    context: &ConfigurationContext<'_>,
-    builder: &mut dyn ConfigurationBuilder,
-    gendir: &Utf8PathBuf,
-    product_component_url: &str,
-    eager_startup: bool,
-) -> anyhow::Result<()> {
-    let cml_template = context.get_resource("bootfs_recovery.bootstrap_shard.cml.template");
-    let cml_template = std::fs::read_to_string(cml_template.clone())
-        .with_context(|| format!("Reading template: {cml_template}"))?;
-
-    let cml =
-        util::render_bootfs_cml_template(product_component_url, eager_startup, &cml_template)?;
-
-    let cml_name = "bootfs_recovery.cml";
-    let cml_path = gendir.join(cml_name);
-    let mut cml_file = std::fs::File::create(&cml_path)
-        .with_context(|| format!("Creating cml file: {}", cml_path))?;
-    cml_file
-        .write_all(cml.as_bytes())
-        .with_context(|| format!("Writing cml file: {}", cml_path))?;
-    let components = vec![CompiledComponentDefinition {
-        component_name: "bootstrap".into(),
-        shards: vec![cml_path],
-        cmc_features: vec![],
-    }];
-    let destination = CompiledPackageDestination::Boot(BootfsCompiledPackageDestination::Bootstrap);
-    let def = CompiledPackageDefinition {
-        name: destination.clone(),
-        components,
-        contents: vec![],
-        includes: vec![],
-        bootfs_package: true,
-    };
-    builder
-        .compiled_package(destination.clone(), def)
-        .with_context(|| format!("Inserting compiled package: {destination}"))?;
 
     Ok(())
 }

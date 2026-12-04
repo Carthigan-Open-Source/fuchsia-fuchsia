@@ -31,6 +31,7 @@ pub mod example;
 
 mod battery;
 mod bluetooth;
+mod bootstrap;
 mod build_info;
 mod component;
 mod connectivity;
@@ -163,6 +164,13 @@ fn configure_subsystems(
         builder,
     )
     .context("Configuring the `bluetooth` subsystem")?;
+
+    bootstrap::BootstrapSubsystem::define_configuration(
+        &context_base.for_subsystem("bootstrap"),
+        &platform.recovery,
+        builder,
+    )
+    .context("Configuring the 'bootstrap' subsystem")?;
 
     build_info::BuildInfoSubsystem::define_configuration(
         &context_base.for_subsystem("build_info"),
