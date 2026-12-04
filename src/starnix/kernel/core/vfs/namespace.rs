@@ -20,7 +20,7 @@ use crate::vfs::{
     UnlinkKind, fileops_impl_dataless, fileops_impl_delegate_read_write_and_seek,
     fileops_impl_nonseekable, fileops_impl_noop_sync,
 };
-use fuchsia_rcu::{RcuArc, RcuBox, RcuDroppable, RcuOptionBox, RcuReadScope};
+use fuchsia_rcu::{RcuArc, RcuBox, RcuDroppable, RcuReadScope, RcuWeak};
 use fuchsia_rcu_collections::rcu_raw_hash_map::RcuRawHashMap;
 use smallvec::SmallVec;
 use starnix_logging::log_warn;
@@ -398,7 +398,7 @@ struct MountRelations {
     /// The membership of this mount in its peer group.
     peer_group: LockGuarded<RcuArc<PeerGroup>, MountsWriteToken>,
     /// The membership of this mount in a PeerGroup's downstream.
-    upstream: LockGuarded<RcuOptionBox<(Weak<PeerGroup>, PtrKey<Mount>)>, MountsWriteToken>,
+    upstream: LockGuarded<RcuWeak<PeerGroup>, MountsWriteToken>,
 }
 
 impl MountRelations {
@@ -495,9 +495,9 @@ impl MountRelations {
         peer_group
     }
 
-    fn take_upstream(&self, guard: &MountsWriteToken) -> Option<(Weak<PeerGroup>, PtrKey<Mount>)> {
-        let upstream = self.upstream.cloned();
-        self.upstream.write(guard).update(None);
+    fn take_upstream(&self, guard: &MountsWriteToken) -> Option<Arc<PeerGroup>> {
+        let upstream = self.upstream.upgrade();
+        self.upstream.write(guard).update(Weak::new());
         upstream
     }
 }
@@ -977,30 +977,23 @@ impl Mount {
     fn unregister_from_peer_group_and_upstream(
         guard: &MountsWriteToken,
         peer_group: Option<Arc<PeerGroup>>,
-        upstream: Option<(Weak<PeerGroup>, PtrKey<Mount>)>,
+        upstream: Option<Arc<PeerGroup>>,
         mount_ptr: PtrKey<Mount>,
     ) {
-        let peer_group = guard.defer_drop(peer_group);
-        let upstream_group = match upstream {
-            Some((weak_group, mount)) => {
-                if let Some(group) = weak_group.upgrade() {
-                    group.remove_downstream(guard, mount);
-                    Some(group)
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
-        let upstream_group = guard.defer_drop(upstream_group);
+        let upstream_group = upstream.map(|group| {
+            let group = guard.defer_drop(group);
+            group.remove_downstream(guard, mount_ptr.clone());
+            group
+        });
 
-        if let Some(group) = &*peer_group {
+        if let Some(group) = peer_group {
+            let group = guard.defer_drop(group);
             group.remove(guard, mount_ptr);
 
-            if let Some(upstream_group) = &*upstream_group {
+            if let Some(upstream_group) = &upstream_group {
                 let next_mount = {
                     let scope = RcuReadScope::new();
-                    group.mounts.keys(&scope).next().and_then(|w| w.0.upgrade())
+                    group.mounts.keys(&scope).find_map(|w| w.0.upgrade())
                 };
                 if let Some(next_mount) = next_mount {
                     let next_mount = guard.defer_drop(next_mount);
@@ -1028,19 +1021,7 @@ impl Mount {
     }
 
     fn upstream(&self) -> Option<Arc<PeerGroup>> {
-        let scope = RcuReadScope::new();
-        let (group, _) = self.relations.upstream.as_ref(&scope)?;
-        group.upgrade()
-    }
-
-    fn remove_from_upstream(&self, guard: &MountsWriteToken) {
-        let upstream = self.relations.take_upstream(guard);
-        if let Some((weak_group, mount)) = upstream {
-            if let Some(group) = weak_group.upgrade() {
-                group.remove_downstream(guard, mount);
-                guard.defer_drop(group);
-            }
-        }
+        self.relations.upstream.upgrade()
     }
 
     /// Set this mount's peer group.
@@ -1053,12 +1034,12 @@ impl Mount {
     }
 
     fn set_upstream(self: &Arc<Mount>, guard: &MountsWriteToken, group: &Arc<PeerGroup>) {
-        self.remove_from_upstream(guard);
+        if let Some(prev) = self.relations.upstream.upgrade() {
+            prev.remove_downstream(guard, PtrKey::from(self));
+            guard.defer_drop(prev);
+        }
         group.add_downstream(guard, self);
-        self.relations
-            .upstream
-            .write(guard)
-            .update(Some((Arc::downgrade(group), Arc::as_ptr(self).into())));
+        self.relations.upstream.write(guard).update(Arc::downgrade(group));
     }
 
     /// Is the mount in a peer group? Corresponds to MS_SHARED.
@@ -2515,14 +2496,10 @@ impl Mounts {
 
 impl Drop for Mount {
     fn drop(&mut self) {
-        // Updating the RCU object without lock is acceptable because this Mount is not available
-        // anymore by anything.
-        let kernel = self.kernel();
         let peer_group = self.relations.peer_group.upgrade();
-        let upstream = self.relations.upstream.cloned();
-        self.relations.peer_group.get_mut().update(None);
-        self.relations.upstream.get_mut().update(None);
+        let upstream = self.relations.upstream.upgrade();
         if peer_group.is_some() || upstream.is_some() {
+            let kernel = self.kernel();
             let mount_ptr = PtrKey::from(self as &Mount);
             register_delayed_call(move |_current_task| {
                 let guard = kernel.mounts_lock();
@@ -2582,7 +2559,7 @@ mod test {
     use starnix_uapi::arc_key::PtrKey;
     use starnix_uapi::auth::FsCred;
     use starnix_uapi::errors::Errno;
-    use starnix_uapi::mount_flags::MountpointFlags;
+    use starnix_uapi::mount_flags::{MountFlags, MountpointFlags};
     use starnix_uapi::open_flags::OpenFlags;
     use starnix_uapi::unmount_flags::UnmountFlags;
     use starnix_uapi::{errno, error, mode, statfs};
@@ -3275,6 +3252,65 @@ mod test {
                     .unwrap_err(),
                 errno!(ENOENT)
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mount_relations_upstream() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let set_prop = |ns: &Namespace, flag| {
+                ns.root_mount.change_propagation(&kernel.mounts_lock(), flag, false);
+            };
+            let has_downstream = |group: &super::PeerGroup, key: &PtrKey<super::Mount>| {
+                group.downstream.get(&super::RcuReadScope::new(), key).is_some()
+            };
+
+            let ns_upstream = Namespace::new(TmpFs::new_fs(&kernel));
+            set_prop(&ns_upstream, MountFlags::SHARED);
+            let upstream_group = ns_upstream.root_mount.peer_group().expect("upstream peer group");
+
+            // MountFlags::DOWNSTREAM attaches to upstream_group as upstream.
+            let ns_downstream1 = ns_upstream.clone_namespace(&kernel.mounts_lock());
+            set_prop(&ns_downstream1, MountFlags::DOWNSTREAM);
+            assert!(ns_downstream1.root_mount.peer_group().is_none());
+            assert!(Arc::ptr_eq(&ns_downstream1.root_mount.upstream().unwrap(), &upstream_group));
+            assert!(has_downstream(&upstream_group, &PtrKey::from(&ns_downstream1.root_mount)));
+
+            // Making downstream1 also SHARED and cloning forwards upstream to downstream2 on PRIVATE.
+            set_prop(&ns_downstream1, MountFlags::SHARED);
+            let ns_downstream2 = ns_downstream1.clone_namespace(&kernel.mounts_lock());
+            assert!(ns_downstream2.root_mount.upstream().is_none());
+
+            set_prop(&ns_downstream1, MountFlags::PRIVATE);
+            assert!(ns_downstream1.root_mount.peer_group().is_none());
+            assert!(ns_downstream1.root_mount.upstream().is_none());
+            assert!(!has_downstream(&upstream_group, &PtrKey::from(&ns_downstream1.root_mount)));
+            assert!(Arc::ptr_eq(&ns_downstream2.root_mount.upstream().unwrap(), &upstream_group));
+            assert!(has_downstream(&upstream_group, &PtrKey::from(&ns_downstream2.root_mount)));
+
+            // Dropping a Namespace with a live upstream PeerGroup unregisters via Mount::drop.
+            let downstream2_ptr = PtrKey::from(&ns_downstream2.root_mount);
+            drop(ns_downstream2);
+            current_task.trigger_delayed_releaser();
+            assert!(!has_downstream(&upstream_group, &downstream2_ptr));
+            assert!(upstream_group.downstream.is_empty());
+
+            // Dropping a Namespace whose upstream PeerGroup was already dropped.
+            let ns_downstream3 = ns_upstream.clone_namespace(&kernel.mounts_lock());
+            set_prop(&ns_downstream3, MountFlags::DOWNSTREAM);
+            assert!(Arc::ptr_eq(&ns_downstream3.root_mount.upstream().unwrap(), &upstream_group));
+
+            let weak_upstream = Arc::downgrade(&upstream_group);
+            drop(upstream_group);
+            drop(ns_upstream);
+            current_task.trigger_delayed_releaser();
+            assert_eq!(weak_upstream.strong_count(), 0);
+            assert!(ns_downstream3.root_mount.upstream().is_none());
+
+            drop(ns_downstream3);
+            current_task.trigger_delayed_releaser();
         })
         .await;
     }
