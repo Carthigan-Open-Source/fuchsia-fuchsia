@@ -2,34 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/test.gni")
-
 config("includes") {
   include_dirs = [ "include" ]
-}
-
-test("test") {
-  output_name = "compat-lib-test"
-  sources = [ "test.cc" ]
-  deps = [
-    ":cpp",
-    ":logging",
-    "//sdk/lib/driver/testing/cpp",
-    "//sdk/lib/driver/testing/cpp:scoped_global_logger",
-    "//src/storage/lib/vfs/cpp",
-    "//zircon/system/ulib/zxtest",
-  ]
-}
-
-fuchsia_unittest_package("test-package") {
-  package_name = "compat-lib-test"
-  deps = [ ":test" ]
-  test_specs = {
-    log_settings = {
-      max_severity = "ERROR"
-    }
-  }
 }
 
 group("tests") {
@@ -116,5 +90,31 @@ if (is_fuchsia) {
     public = [ "include/lib/driver/compat/cpp/symbols.h" ]
     public_configs = [ ":includes" ]
     visibility = [ "//*" ]
+  }
+}
+
+cc_test_executable("test") {
+  sources = [ "test.cc" ]
+  output_name = "compat-lib-test"
+  deps = [
+    ":cpp",
+    ":logging",
+    "//sdk/lib/driver/testing/cpp",
+    "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+    "//src/storage/lib/vfs/cpp",
+    "//zircon/system/ulib/zxtest",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+fuchsia_unittest_package("test-package") {
+  package_name = "compat-lib-test-gn"
+  component_name = "compat-lib-test"
+  deps = [ ":test" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
   }
 }

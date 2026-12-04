@@ -6,6 +6,8 @@
 # This library will be removed when DF team can move off this library.
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -81,4 +83,25 @@ fx_cc_library(
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//:__subpackages__"],
     alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "test",
+    srcs = ["test.cc"],
+    gn_output_name = "compat-lib-test",
+    deps = [
+        ":cpp",
+        ":logging",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//src/storage/lib/vfs/cpp",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "test-package",
+    package_name = "compat-lib-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":test"],
 )
