@@ -514,6 +514,10 @@ class Dwc3 : public fdf::DriverBase2,
   zx_status_t Ep0Init();
   // This method is safe to call with the core powered down.
   void Ep0Reset();
+  // Resets EP0 software state to Setup phase for USB bus reset / disconnect events while
+  // DCTL.RUN_STOP remains asserted, keeping DALEPENA[1:0] enabled and preserving an already-armed
+  // SETUP TRB (or immediately re-arming one) without issuing DEPSTARTCFG(0).
+  void Ep0ResetToSetup();
   void Ep0Start();
   void Ep0QueueSetup();
   void Ep0StartEndpoints();
@@ -573,6 +577,11 @@ class Dwc3 : public fdf::DriverBase2,
 
   // This method is safe to call with the core powered down.
   void ResetEndpoints();
+
+  // Keeps EP0 enabled and armed in Setup phase before resetting user endpoints during USB bus
+  // reset / disconnect events while DCTL.RUN_STOP remains asserted, falling back to resetting user
+  // endpoints first and deferring Ep0Start() if EP0 is unexpectedly disabled.
+  void ResetEndpointsForBusTransition();
 
   // The last step before the core stops delivering endpoint events: ends whatever transfer a
   // function driver left running synchronously (EpServer::RemoveRequests()), returns the requests,

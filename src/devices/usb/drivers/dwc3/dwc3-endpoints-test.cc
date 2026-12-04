@@ -5219,7 +5219,7 @@ TEST_P(Dwc3EndpointsTest, RemoveRequestsWhileCancelingDrainsAndIgnoresStaleTrans
   EXPECT_EQ(completions2[0].status, ZX_ERR_IO_NOT_PRESENT);
 }
 
-TEST_P(Dwc3EndpointsTest, HandleResetEventWhileActiveWaitsForEndpointIdleBeforeEp0Start) {
+TEST_P(Dwc3EndpointsTest, HandleResetEventWhileActiveKeepsEp0EnabledWhileUserEndpointCancels) {
   const bool enqueue_many = GetParam();
   TriggerConnection();
 
@@ -5237,17 +5237,18 @@ TEST_P(Dwc3EndpointsTest, HandleResetEventWhileActiveWaitsForEndpointIdleBeforeE
   dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
   WaitForState(ep_num, enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
 
-  // Trigger HandleResetEvent while ep_num is actively transferring.
+  // Trigger HandleResetEvent while ep_num is actively transferring. EP0 stays enabled and armed
+  // immediately without waiting for user endpoints to finish canceling.
   dut_.RunInDriverContext([&](Dwc3& drv) {
     Dwc3TestHelper::HandleResetEvent(drv);
     auto& uep = GetUserEndpoint(drv, ep_num);
     EXPECT_EQ(uep.ep.transfer_state, TransferState::kCanceling);
-    // Ep0Start() must wait until all user endpoints finish canceling and reach kIdle.
-    EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, 0));
-    EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
   });
 
-  // Once DEPEVT_CMD_CMPLT arrives for ep_num, it transitions to kIdle and Ep0Start() runs.
+  // Once DEPEVT_CMD_CMPLT arrives for ep_num, it transitions to kIdle and completes its request
+  // while EP0 remains enabled.
   dut_.RunInDriverContext([&](Dwc3& drv) {
     TriggerEpTransferEnded(drv, ep_num);
     EXPECT_TRUE(Dwc3TestHelper::IsXferIdle(drv, ep_num));
@@ -5711,9 +5712,10 @@ TEST_P(Dwc3EndpointsTest, DisconnectWhileStartingReturnsRequestAndClearsStaleSta
 // DEVT_USB_RESET while a DEPSTRTXFER is still in flight on a user endpoint (kStarting*, no
 // resource id yet). The graceful cancel can only be issued once the start event delivers the
 // resource id, so the endpoint goes kStarting* -> kPendingCancel -> (DEPEVT_XFER_STARTED ->
-// DEPENDXFER) -> kCanceling -> (DEPEVT_CMD_CMPLT) -> kIdle, and Ep0Start() must stay parked behind
-// the idle barrier across both events.
-TEST_P(Dwc3EndpointsTest, HandleResetEventWhileStartingWaitsForStartAndEndBeforeEp0Start) {
+// DEPENDXFER) -> kCanceling -> (DEPEVT_CMD_CMPLT) -> kIdle. Meanwhile, EP0 remains enabled and
+// armed in Setup without re-issuing DEPSTRTXFER, and any caller parked behind
+// WaitForAllUserEndpointsIdle stays parked across both events until kIdle.
+TEST_P(Dwc3EndpointsTest, HandleResetEventWhileStartingDefersCancelUntilStartAndKeepsEp0Enabled) {
   const bool enqueue_many = GetParam();
   TriggerConnection();
   dut_.RunInDriverContext([](Dwc3& drv) { TriggerEpTransferStarted(drv, 0, 1); });
@@ -5733,8 +5735,7 @@ TEST_P(Dwc3EndpointsTest, HandleResetEventWhileStartingWaitsForStartAndEndBefore
   WaitForState(ep_num,
                enqueue_many ? TransferState::kStartingOngoing : TransferState::kStartingSingle);
 
-  // Count DEPENDXFER on ep_num and DEPSTRTXFER on EP0 OUT (issued by Ep0Start() -> Ep0QueueSetup())
-  // from here on.
+  // Count DEPENDXFER on ep_num and DEPSTRTXFER on EP0 OUT from here on.
   auto end_transfer_writes = std::make_shared<std::atomic<uint32_t>>(0);
   auto end_transfer_last_val = std::make_shared<std::atomic<uint32_t>>(0);
   auto ep0_start_transfer_writes = std::make_shared<std::atomic<uint32_t>>(0);
@@ -5761,37 +5762,47 @@ TEST_P(Dwc3EndpointsTest, HandleResetEventWhileStartingWaitsForStartAndEndBefore
   });
 
   // Bus reset: there is no resource id to end yet, so the cancel is deferred to the start event
-  // and Ep0Start() parks behind the idle barrier.
+  // while EP0 stays enabled and armed. Park an idle-barrier probe to verify
+  // WaitForAllUserEndpointsIdle stays parked across both kPendingCancel and kCanceling.
+  auto probe_calls = std::make_shared<std::atomic<uint32_t>>(0);
+  auto probe_idle = std::make_shared<std::atomic<bool>>(false);
   dut_.RunInDriverContext([&](Dwc3& drv) {
     Dwc3TestHelper::HandleResetEvent(drv);
     auto& uep = GetUserEndpoint(drv, ep_num);
     EXPECT_EQ(uep.ep.transfer_state, TransferState::kPendingCancel);
+    EXPECT_TRUE(uep.on_idle_callbacks.empty());
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+    Dwc3TestHelper::WaitForAllUserEndpointsIdle(drv, [probe_calls, probe_idle](bool idle) {
+      probe_calls->fetch_add(1);
+      probe_idle->store(idle);
+    });
     EXPECT_EQ(uep.on_idle_callbacks.size(), 1u);
-    EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, 0));
-    EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, 1));
   });
   EXPECT_EQ(end_transfer_writes->load(), 0u);
   EXPECT_EQ(ep0_start_transfer_writes->load(), 0u);
+  EXPECT_EQ(probe_calls->load(), 0u);
   EXPECT_EQ(event_handler_.completion_count(), 0u);
 
   // The start event finally delivers the resource id: the deferred cancel is issued (DEPENDXFER
-  // with CMDIOC=1) and the endpoint moves to kCanceling, but EP0 still waits for DEPEVT_CMD_CMPLT.
+  // with CMDIOC=1) and the endpoint moves to kCanceling while the idle barrier stays parked.
   dut_.RunInDriverContext([&](Dwc3& drv) {
     TriggerEpTransferStarted(drv, ep_num, kResourceId);
     auto& uep = GetUserEndpoint(drv, ep_num);
     EXPECT_EQ(uep.ep.transfer_state, TransferState::kCanceling);
     EXPECT_EQ(uep.ep.rsrc_id, kResourceId);
     EXPECT_EQ(uep.on_idle_callbacks.size(), 1u);
-    EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, 0));
-    EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
   });
   EXPECT_EQ(end_transfer_writes->load(), 1u);
   EXPECT_EQ(DEPCMD::Get(ep_num).FromValue(end_transfer_last_val->load()).CMDIOC(), 1u);
   EXPECT_EQ(ep0_start_transfer_writes->load(), 0u);
+  EXPECT_EQ(probe_calls->load(), 0u);
   EXPECT_EQ(event_handler_.completion_count(), 0u);
 
-  // DEPEVT_CMD_CMPLT for the cancel: the request is returned, the endpoint is idle and only now
-  // does the barrier release Ep0Start().
+  // DEPEVT_CMD_CMPLT for the cancel: the request is returned, the endpoint is idle, and the idle
+  // barrier releases without EP0 ever having needed a restart.
   dut_.RunInDriverContext([&](Dwc3& drv) {
     TriggerEpTransferEnded(drv, ep_num);
     auto& uep = GetUserEndpoint(drv, ep_num);
@@ -5803,18 +5814,21 @@ TEST_P(Dwc3EndpointsTest, HandleResetEventWhileStartingWaitsForStartAndEndBefore
     EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
   });
   EXPECT_EQ(end_transfer_writes->load(), 1u);
-  EXPECT_EQ(ep0_start_transfer_writes->load(), 1u);
+  EXPECT_EQ(ep0_start_transfer_writes->load(), 0u);
+  EXPECT_EQ(probe_calls->load(), 1u);
+  EXPECT_TRUE(probe_idle->load());
 
   std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(completions.size(), 1u);
   EXPECT_EQ(completions[0].status, ZX_ERR_IO_NOT_PRESENT);
 }
 
-// DEVT_CONNECTION_DONE arriving while a user endpoint is still canceling after DEVT_USB_RESET.
-// Both handlers park behind the same idle barrier; when DEPEVT_CMD_CMPLT finally arrives the
-// reset's callback starts EP0 exactly once and the connection-done callback only applies the
-// negotiated EP0 max packet size on top, instead of starting EP0 a second time.
-TEST_P(Dwc3EndpointsTest, HandleConnectionDoneEventWhileCancelingWaitsForIdleAndStartsEp0Once) {
+// Defensive fallback in HandleConnectionDoneEvent() when EP0 was disabled while a user endpoint is
+// still canceling: multiple DEVT_CONNECTION_DONE callbacks park behind WaitForAllUserEndpointsIdle;
+// when DEPEVT_CMD_CMPLT finally arrives, the first callback starts EP0 once and applies the
+// negotiated max packet size, and the second does not start EP0 a second time.
+TEST_P(Dwc3EndpointsTest,
+       HandleConnectionDoneEventFallbackWhileEp0DisabledWaitsForIdleAndStartsEp0Once) {
   const bool enqueue_many = GetParam();
   TriggerConnection();
   dut_.RunInDriverContext([](Dwc3& drv) { TriggerEpTransferStarted(drv, 0, 1); });
@@ -5834,8 +5848,7 @@ TEST_P(Dwc3EndpointsTest, HandleConnectionDoneEventWhileCancelingWaitsForIdleAnd
   WaitForState(ep_num, enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
 
   // Count DEPSTRTXFER on EP0 OUT (one per Ep0Start()) from here on, and have DSTS report a
-  // high-speed connection so the connection-done callback has a visible effect: it must shrink the
-  // EP0 max packet size from kEp0MaxPacketSize (512) to 64.
+  // high-speed connection so the connection-done callback shrinks EP0 MPS from 512 to 64.
   auto ep0_start_transfer_writes = std::make_shared<std::atomic<uint32_t>>(0);
   auto cleanup_ep0_depcmd = DeferClearDepcmdCallbacks(0);
   auto restore_dsts = DeferClearDstsCallback();
@@ -5852,18 +5865,21 @@ TEST_P(Dwc3EndpointsTest, HandleConnectionDoneEventWhileCancelingWaitsForIdleAnd
     });
   });
 
-  // Bus reset: the endpoint starts canceling and Ep0Start() parks behind the idle barrier.
+  // Bus reset starts canceling ep_num; explicitly disable EP0 via Ep0Reset() to exercise the
+  // defensive !ep0_.out.enabled fallback in HandleConnectionDoneEvent().
   dut_.RunInDriverContext([&](Dwc3& drv) {
     Dwc3TestHelper::HandleResetEvent(drv);
+    Dwc3TestHelper::Ep0Reset(drv);
     auto& uep = GetUserEndpoint(drv, ep_num);
     EXPECT_EQ(uep.ep.transfer_state, TransferState::kCanceling);
-    EXPECT_EQ(uep.on_idle_callbacks.size(), 1u);
     EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, 1));
   });
 
-  // Connection done before the cancel completes: it parks behind the same barrier, so EP0 is still
-  // neither started nor reconfigured.
+  // Two connection-done events while EP0 is disabled and ep_num is still canceling: both park
+  // behind WaitForAllUserEndpointsIdle, so EP0 is neither started nor reconfigured yet.
   dut_.RunInDriverContext([&](Dwc3& drv) {
+    TriggerConnectionDone(drv);
     TriggerConnectionDone(drv);
     auto& uep = GetUserEndpoint(drv, ep_num);
     EXPECT_EQ(uep.ep.transfer_state, TransferState::kCanceling);
@@ -5871,11 +5887,12 @@ TEST_P(Dwc3EndpointsTest, HandleConnectionDoneEventWhileCancelingWaitsForIdleAnd
     EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, 0));
     EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, 1));
     EXPECT_EQ(Dwc3TestHelper::GetEp0OutMaxPacketSize(drv), uint16_t{512});
+    EXPECT_EQ(Dwc3TestHelper::GetEp0InMaxPacketSize(drv), uint16_t{512});
   });
   EXPECT_EQ(ep0_start_transfer_writes->load(), 0u);
   EXPECT_EQ(event_handler_.completion_count(), 0u);
 
-  // DEPEVT_CMD_CMPLT releases both callbacks in order: EP0 is started once and then resized for
+  // DEPEVT_CMD_CMPLT releases both callbacks in order: EP0 is started exactly once and resized for
   // the high-speed connection.
   dut_.RunInDriverContext([&](Dwc3& drv) {
     TriggerEpTransferEnded(drv, ep_num);
@@ -5885,6 +5902,7 @@ TEST_P(Dwc3EndpointsTest, HandleConnectionDoneEventWhileCancelingWaitsForIdleAnd
     EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
     EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
     EXPECT_EQ(Dwc3TestHelper::GetEp0OutMaxPacketSize(drv), uint16_t{64});
+    EXPECT_EQ(Dwc3TestHelper::GetEp0InMaxPacketSize(drv), uint16_t{64});
   });
   EXPECT_EQ(ep0_start_transfer_writes->load(), 1u);
 
@@ -5893,13 +5911,14 @@ TEST_P(Dwc3EndpointsTest, HandleConnectionDoneEventWhileCancelingWaitsForIdleAnd
   EXPECT_EQ(completions[0].status, ZX_ERR_IO_NOT_PRESENT);
 }
 
-// Cable unplug while Ep0Start() is still parked behind the idle barrier left by DEVT_USB_RESET.
+// Cable unplug while a fallback Ep0Start() callback is still parked behind the idle barrier.
 // QuiesceCore() -> StopActiveTransfers() must abort the barrier (idle == false) before it drains
 // the canceling endpoint, so reaching kIdle during the drain does not start EP0 on a dead link, and
 // the canceling endpoint is drained without a second DEPENDXFER.
 TEST_P(Dwc3EndpointsTest, DisconnectWhileIdleBarrierPendingAbortsBarrierWithoutStartingEp0) {
   const bool enqueue_many = GetParam();
   TriggerConnection();
+  dut_.RunInDriverContext([](Dwc3& drv) { TriggerEpTransferStarted(drv, 0, 1); });
 
   const uint8_t ep_address = 0x02;
   const uint8_t ep_num = UsbAddressToEpNum(ep_address);
@@ -5938,12 +5957,15 @@ TEST_P(Dwc3EndpointsTest, DisconnectWhileIdleBarrierPendingAbortsBarrierWithoutS
     });
   });
 
-  // Bus reset: graceful cancel (DEPENDXFER with CMDIOC=1), Ep0Start() parked. Park a probe behind
-  // the same barrier to observe how it is released.
+  // Bus reset puts ep_num in kCanceling (DEPENDXFER with CMDIOC=1). Disable EP0 and trigger
+  // ConnectionDone so the defensive fallback parks Ep0Start() behind the idle barrier, plus park a
+  // probe behind the same barrier to observe how it is released.
   auto probe_calls = std::make_shared<std::atomic<uint32_t>>(0);
   auto probe_idle = std::make_shared<std::atomic<bool>>(true);
   dut_.RunInDriverContext([&](Dwc3& drv) {
     Dwc3TestHelper::HandleResetEvent(drv);
+    Dwc3TestHelper::Ep0Reset(drv);
+    TriggerConnectionDone(drv);
     auto& uep = GetUserEndpoint(drv, ep_num);
     EXPECT_EQ(uep.ep.transfer_state, TransferState::kCanceling);
     EXPECT_EQ(uep.on_idle_callbacks.size(), 1u);
@@ -6198,12 +6220,13 @@ TEST_F(Dwc3EndpointsTestBase, Ep0ResetWhileStartingSingleEndsStaleStartAndActiva
     EXPECT_FALSE(Dwc3TestHelper::IsFifoEmpty(drv));
   });
 
-  // Trigger a USB reset before the first DEPSTRTXFER completion arrives. Ep0Reset() records the
-  // in-flight start in stale_starts_to_end, preserves `ep0_.shared_fifo` while hardware is still
-  // fetching the live TRB, and Ep0Start() defers issuing the new SETUP DEPSTRTXFER until the stale
-  // start completion arrives and is ended.
+  // Reset and restart EP0 directly before the first DEPSTRTXFER completion arrives. Ep0Reset()
+  // records the in-flight start in stale_starts_to_end, preserves `ep0_.shared_fifo` while
+  // hardware is still fetching the live TRB, and Ep0Start() defers issuing the new SETUP
+  // DEPSTRTXFER until the stale start completion arrives and is ended.
   dut_.RunInDriverContext([](Dwc3& drv) {
-    Dwc3TestHelper::HandleResetEvent(drv);
+    Dwc3TestHelper::Ep0Reset(drv);
+    Dwc3TestHelper::Ep0Start(drv);
     EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kIdle);
     EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
     EXPECT_FALSE(Dwc3TestHelper::IsFifoEmpty(drv));
@@ -6255,6 +6278,223 @@ TEST_F(Dwc3EndpointsTestBase, Ep0ResetWhileStartingSingleEndsStaleStartAndActiva
     EXPECT_EQ(Dwc3TestHelper::GetEpRsrcId(drv, 0), kNewRsrcId);
   });
   EXPECT_EQ(ep0_end_xfer_count->load(), 1u);
+}
+
+TEST_F(Dwc3EndpointsTestBase, HandleResetEventMidControlStartingSingleDefersRearmCleanly) {
+  auto dalepena_val = std::make_shared<std::atomic<uint32_t>>(0);
+  auto track_ep0_dalepena_clear = std::make_shared<std::atomic<bool>>(false);
+  auto ep0_dalepena_cleared = std::make_shared<std::atomic<bool>>(false);
+  auto cleanup_dalepena = fit::defer([this]() {
+    dut_.RunInEnvironmentTypeContext([](Environment& env) {
+      env.reg_region()[DALEPENA::Get().addr()].SetReadCallback([]() -> uint64_t { return 0; });
+      env.reg_region()[DALEPENA::Get().addr()].SetWriteCallback([](uint64_t) {});
+    });
+  });
+  dut_.RunInEnvironmentTypeContext(
+      [dalepena_val, track_ep0_dalepena_clear, ep0_dalepena_cleared](Environment& env) {
+        auto& reg = env.reg_region()[DALEPENA::Get().addr()];
+        reg.SetReadCallback([dalepena_val]() -> uint64_t { return dalepena_val->load(); });
+        reg.SetWriteCallback(
+            [dalepena_val, track_ep0_dalepena_clear, ep0_dalepena_cleared](uint64_t raw) {
+              uint32_t val = static_cast<uint32_t>(raw);
+              dalepena_val->store(val);
+              if (track_ep0_dalepena_clear->load() && (val & 0x3u) != 0x3u) {
+                ep0_dalepena_cleared->store(true);
+              }
+            });
+      });
+
+  TriggerConnection();
+  dut_.RunInDriverContext([](Dwc3& drv) { TriggerEpTransferStarted(drv, 0, 1); });
+  ASSERT_EQ(dalepena_val->load() & 0x3u, 0x3u);
+  track_ep0_dalepena_clear->store(true);
+
+  auto ep0_depstartcfg_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_out_end_xfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_out_last_end_xfer_cmd = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_out_start_xfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_in_end_xfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_in_last_end_xfer_cmd = std::make_shared<std::atomic<uint32_t>>(0);
+  auto assert_ended_before_start = std::make_shared<std::atomic<bool>>(false);
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+  auto cleanup_depcmd1 = DeferClearDepcmdCallbacks(1);
+  dut_.RunInEnvironmentTypeContext([ep0_depstartcfg_count, ep0_out_end_xfer_count,
+                                    ep0_out_last_end_xfer_cmd, ep0_out_start_xfer_count,
+                                    ep0_in_end_xfer_count, ep0_in_last_end_xfer_cmd,
+                                    assert_ended_before_start](Environment& env) {
+    auto& reg0 = env.reg_region()[DEPCMD::Get(0).addr()];
+    reg0.SetReadCallback([]() -> uint64_t { return 0; });
+    reg0.SetWriteCallback([ep0_depstartcfg_count, ep0_out_end_xfer_count, ep0_out_last_end_xfer_cmd,
+                           ep0_out_start_xfer_count, ep0_in_end_xfer_count,
+                           assert_ended_before_start](uint64_t val) {
+      uint32_t cmd_val = static_cast<uint32_t>(val);
+      uint32_t cmd_typ = DEPCMD::Get(0).FromValue(cmd_val).CMDTYP();
+      if (cmd_typ == DEPCMD::DEPSTARTCFG) {
+        ep0_depstartcfg_count->fetch_add(1);
+      } else if (cmd_typ == DEPCMD::DEPENDXFER) {
+        ep0_out_end_xfer_count->fetch_add(1);
+        ep0_out_last_end_xfer_cmd->store(cmd_val);
+      } else if (cmd_typ == DEPCMD::DEPSTRTXFER) {
+        if (assert_ended_before_start->load()) {
+          EXPECT_EQ(ep0_out_end_xfer_count->load() + ep0_in_end_xfer_count->load(), 1u);
+        }
+        ep0_out_start_xfer_count->fetch_add(1);
+      }
+    });
+    auto& reg1 = env.reg_region()[DEPCMD::Get(1).addr()];
+    reg1.SetReadCallback([]() -> uint64_t { return 0; });
+    reg1.SetWriteCallback(
+        [ep0_depstartcfg_count, ep0_in_end_xfer_count, ep0_in_last_end_xfer_cmd](uint64_t val) {
+          uint32_t cmd_val = static_cast<uint32_t>(val);
+          uint32_t cmd_typ = DEPCMD::Get(1).FromValue(cmd_val).CMDTYP();
+          if (cmd_typ == DEPCMD::DEPSTARTCFG) {
+            ep0_depstartcfg_count->fetch_add(1);
+          } else if (cmd_typ == DEPCMD::DEPENDXFER) {
+            ep0_in_end_xfer_count->fetch_add(1);
+            ep0_in_last_end_xfer_cmd->store(cmd_val);
+          }
+        });
+  });
+
+  // Case 1: EP0 OUT in DataOut (kStartingSingle, awaiting DEPEVT_CMD_CMPLT(DEPSTRTXFER)).
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    fdescriptor::wire::UsbSetup data_out_setup{
+        .bm_request_type = 0x40,  // Host-to-device vendor request
+        .b_request = 0x01,
+        .w_value = 0,
+        .w_index = 0,
+        .w_length = 64,
+    };
+    Dwc3TestHelper::SimulateSetupReceived(drv, data_out_setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::DataOut);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kStartingSingle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpStaleStartsToEnd(drv, 0), 0u);
+    EXPECT_FALSE(Dwc3TestHelper::IsFifoEmpty(drv));
+  });
+
+  ep0_depstartcfg_count->store(0);
+  ep0_out_end_xfer_count->store(0);
+  ep0_out_start_xfer_count->store(0);
+  ep0_in_end_xfer_count->store(0);
+  assert_ended_before_start->store(true);
+
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    Dwc3TestHelper::HandleResetEvent(drv);
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kIdle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpStaleStartsToEnd(drv, 0), 1u);
+    EXPECT_EQ(Dwc3TestHelper::GetEpStaleStartsToEnd(drv, 1), 0u);
+    EXPECT_FALSE(Dwc3TestHelper::IsFifoEmpty(drv));
+  });
+  EXPECT_FALSE(ep0_dalepena_cleared->load());
+  EXPECT_EQ(dalepena_val->load() & 0x3u, 0x3u);
+  EXPECT_EQ(ep0_depstartcfg_count->load(), 0u);
+  EXPECT_EQ(ep0_out_end_xfer_count->load(), 0u);
+  EXPECT_EQ(ep0_out_start_xfer_count->load(), 0u);
+
+  constexpr uint32_t kStaleOutRsrcId = 3;
+  constexpr uint32_t kNewSetupRsrcId1 = 4;
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    TriggerEpTransferStarted(drv, 0, kStaleOutRsrcId);
+    EXPECT_EQ(Dwc3TestHelper::GetEpStaleStartsToEnd(drv, 0), 0u);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kStartingSingle);
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+    dwc3_trb_t* trb = Dwc3TestHelper::GetCurrentReadTrb(drv);
+    ASSERT_NE(trb, nullptr);
+    EXPECT_EQ(TRB_TRBCTL(trb->control), static_cast<uint32_t>(TRB_TRBCTL_SETUP));
+    EXPECT_NE(trb->control & TRB_HWO, 0u);
+    EXPECT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 1u);
+  });
+  EXPECT_EQ(ep0_out_end_xfer_count->load(), 1u);
+  EXPECT_EQ(ep0_out_start_xfer_count->load(), 1u);
+  EXPECT_EQ(ep0_depstartcfg_count->load(), 0u);
+  auto stale_out_end = DEPCMD::Get(0).FromValue(ep0_out_last_end_xfer_cmd->load());
+  EXPECT_EQ(stale_out_end.COMMANDPARAM(), kStaleOutRsrcId);
+  EXPECT_EQ(stale_out_end.CMDIOC(), 0u);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    TriggerEpTransferStarted(drv, 0, kNewSetupRsrcId1);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kActiveSingle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpRsrcId(drv, 0), kNewSetupRsrcId1);
+  });
+  EXPECT_EQ(ep0_out_end_xfer_count->load(), 1u);
+
+  // Case 2: EP0 IN in Status (kStartingSingle, awaiting DEPEVT_CMD_CMPLT(DEPSTRTXFER)).
+  assert_ended_before_start->store(false);
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    fdescriptor::wire::UsbSetup set_addr_setup{
+        .bm_request_type = kStandardDeviceOut,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetAddress),
+        .w_value = 5,
+        .w_index = 0,
+        .w_length = 0,
+    };
+    Dwc3TestHelper::SimulateSetupReceived(drv, set_addr_setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::WaitHost);
+    Dwc3TestHelper::HandleEp0TransferNotReadyEvent(drv, 1, DEPEVT_XFER_NOT_READY_STAGE_STATUS);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Status);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 1), TransferState::kStartingSingle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kIdle);
+    EXPECT_FALSE(Dwc3TestHelper::IsFifoEmpty(drv));
+  });
+
+  ep0_depstartcfg_count->store(0);
+  ep0_out_end_xfer_count->store(0);
+  ep0_out_start_xfer_count->store(0);
+  ep0_in_end_xfer_count->store(0);
+  assert_ended_before_start->store(true);
+
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    Dwc3TestHelper::HandleResetEvent(drv);
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kIdle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 1), TransferState::kIdle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpStaleStartsToEnd(drv, 0), 0u);
+    EXPECT_EQ(Dwc3TestHelper::GetEpStaleStartsToEnd(drv, 1), 1u);
+    EXPECT_FALSE(Dwc3TestHelper::IsFifoEmpty(drv));
+  });
+  EXPECT_FALSE(ep0_dalepena_cleared->load());
+  EXPECT_EQ(dalepena_val->load() & 0x3u, 0x3u);
+  EXPECT_EQ(ep0_depstartcfg_count->load(), 0u);
+  EXPECT_EQ(ep0_in_end_xfer_count->load(), 0u);
+  EXPECT_EQ(ep0_out_start_xfer_count->load(), 0u);
+
+  constexpr uint32_t kStaleInRsrcId = 5;
+  constexpr uint32_t kNewSetupRsrcId2 = 6;
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    TriggerEpTransferStarted(drv, 1, kStaleInRsrcId);
+    EXPECT_EQ(Dwc3TestHelper::GetEpStaleStartsToEnd(drv, 1), 0u);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kStartingSingle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 1), TransferState::kIdle);
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+    dwc3_trb_t* trb = Dwc3TestHelper::GetCurrentReadTrb(drv);
+    ASSERT_NE(trb, nullptr);
+    EXPECT_EQ(TRB_TRBCTL(trb->control), static_cast<uint32_t>(TRB_TRBCTL_SETUP));
+    EXPECT_NE(trb->control & TRB_HWO, 0u);
+    EXPECT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 1u);
+  });
+  EXPECT_EQ(ep0_in_end_xfer_count->load(), 1u);
+  EXPECT_EQ(ep0_out_start_xfer_count->load(), 1u);
+  EXPECT_EQ(ep0_depstartcfg_count->load(), 0u);
+  auto stale_in_end = DEPCMD::Get(1).FromValue(ep0_in_last_end_xfer_cmd->load());
+  EXPECT_EQ(stale_in_end.COMMANDPARAM(), kStaleInRsrcId);
+  EXPECT_EQ(stale_in_end.CMDIOC(), 0u);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    TriggerEpTransferStarted(drv, 0, kNewSetupRsrcId2);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kActiveSingle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpRsrcId(drv, 0), kNewSetupRsrcId2);
+  });
+  EXPECT_EQ(ep0_in_end_xfer_count->load(), 1u);
+  EXPECT_FALSE(ep0_dalepena_cleared->load());
 }
 
 TEST_F(Dwc3EndpointsTestBase, Ep0ResetDefersSharedFifoSkipUntilStaleStartEnds) {
@@ -7491,6 +7731,764 @@ TEST_P(Dwc3EndpointsTest, BulkOutUnalignedOffsetCrossPageSucceeds) {
   ASSERT_EQ(completions.size(), 1UL);
   EXPECT_OK(completions[0].status);
   EXPECT_EQ(completions[0].transfer_size, 4096UL);
+}
+
+TEST_P(Dwc3EndpointsTest, HandleResetEventKeepsEp0EnabledAndArmedWhenAlreadyInSetup) {
+  const bool enqueue_many = GetParam();
+
+  auto dalepena_val = std::make_shared<std::atomic<uint32_t>>(0);
+  auto track_ep0_dalepena_clear = std::make_shared<std::atomic<bool>>(false);
+  auto ep0_dalepena_cleared = std::make_shared<std::atomic<bool>>(false);
+  auto cleanup_dalepena = fit::defer([this]() {
+    dut_.RunInEnvironmentTypeContext([](Environment& env) {
+      env.reg_region()[DALEPENA::Get().addr()].SetReadCallback([]() -> uint64_t { return 0; });
+      env.reg_region()[DALEPENA::Get().addr()].SetWriteCallback([](uint64_t) {});
+    });
+  });
+  dut_.RunInEnvironmentTypeContext(
+      [dalepena_val, track_ep0_dalepena_clear, ep0_dalepena_cleared](Environment& env) {
+        auto& reg = env.reg_region()[DALEPENA::Get().addr()];
+        reg.SetReadCallback([dalepena_val]() -> uint64_t { return dalepena_val->load(); });
+        reg.SetWriteCallback(
+            [dalepena_val, track_ep0_dalepena_clear, ep0_dalepena_cleared](uint64_t raw) {
+              uint32_t val = static_cast<uint32_t>(raw);
+              dalepena_val->store(val);
+              if (track_ep0_dalepena_clear->load() && (val & 0x3u) != 0x3u) {
+                ep0_dalepena_cleared->store(true);
+              }
+            });
+      });
+
+  TriggerConnection();
+
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, 4096);
+
+  auto start_user_bulk_transfer = [&]() {
+    dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+    dut_.runtime().RunUntilIdle();
+    QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+    WaitForActiveCount(ep_num, 1);
+    dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+    WaitForState(ep_num,
+                 enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
+  };
+
+  start_user_bulk_transfer();
+  ASSERT_EQ(dalepena_val->load() & ((1u << 0) | (1u << 1) | (1u << ep_num)),
+            (1u << 0) | (1u << 1) | (1u << ep_num));
+  track_ep0_dalepena_clear->store(true);
+
+  auto ep0_depstartcfg_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_dependxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_depstrtxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_depcstall_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+  auto cleanup_depcmd1 = DeferClearDepcmdCallbacks(1);
+  dut_.RunInEnvironmentTypeContext([ep0_depstartcfg_count, ep0_dependxfer_count,
+                                    ep0_depstrtxfer_count, ep0_depcstall_count](Environment& env) {
+    for (uint8_t ep : {uint8_t{0}, uint8_t{1}}) {
+      auto& reg = env.reg_region()[DEPCMD::Get(ep).addr()];
+      reg.SetReadCallback([]() -> uint64_t { return 0; });
+      reg.SetWriteCallback([ep, ep0_depstartcfg_count, ep0_dependxfer_count, ep0_depstrtxfer_count,
+                            ep0_depcstall_count](uint64_t raw) {
+        uint32_t cmd_typ = DEPCMD::Get(ep).FromValue(static_cast<uint32_t>(raw)).CMDTYP();
+        if (cmd_typ == DEPCMD::DEPSTARTCFG) {
+          ep0_depstartcfg_count->fetch_add(1);
+        } else if (cmd_typ == DEPCMD::DEPENDXFER) {
+          ep0_dependxfer_count->fetch_add(1);
+        } else if (cmd_typ == DEPCMD::DEPSTRTXFER) {
+          ep0_depstrtxfer_count->fetch_add(1);
+        } else if (cmd_typ == DEPCMD::DEPCSTALL) {
+          ep0_depcstall_count->fetch_add(1);
+        }
+      });
+    }
+  });
+
+  // Phase 1: EP0 already armed in Setup with kStartingSingle while user bulk EP is active.
+  dwc3_trb_t* setup_trb_before = nullptr;
+  uint64_t gen_before = 0;
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    ASSERT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    ASSERT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kStartingSingle);
+    setup_trb_before = Dwc3TestHelper::GetCurrentReadTrb(drv);
+    ASSERT_NE(setup_trb_before, nullptr);
+    EXPECT_EQ(TRB_TRBCTL(setup_trb_before->control), static_cast<uint32_t>(TRB_TRBCTL_SETUP));
+    EXPECT_NE(setup_trb_before->control & TRB_HWO, 0u);
+    EXPECT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 1u);
+
+    // Stall ep0_.out in Setup state (simulating unexpected XferNotReady(Data)).
+    Dwc3TestHelper::HandleEp0TransferNotReadyEvent(drv, 0, DEPEVT_XFER_NOT_READY_STAGE_DATA);
+    ASSERT_TRUE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    gen_before = Dwc3TestHelper::GetEp0SetupGeneration(drv);
+
+    Dwc3TestHelper::HandleResetEvent(drv);
+
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kCanceling);
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kStartingSingle);
+    EXPECT_EQ(Dwc3TestHelper::GetCurrentReadTrb(drv), setup_trb_before);
+    EXPECT_EQ(TRB_TRBCTL(setup_trb_before->control), static_cast<uint32_t>(TRB_TRBCTL_SETUP));
+    EXPECT_NE(setup_trb_before->control & TRB_HWO, 0u);
+    EXPECT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 1u);
+    EXPECT_GT(Dwc3TestHelper::GetEp0SetupGeneration(drv), gen_before);
+    EXPECT_FALSE(Dwc3TestHelper::IsEp0OutStalled(drv));
+  });
+  EXPECT_FALSE(ep0_dalepena_cleared->load());
+  EXPECT_EQ(dalepena_val->load() & 0x3u, 0x3u);
+  EXPECT_EQ(ep0_depstartcfg_count->load(), 0u);
+  EXPECT_EQ(ep0_dependxfer_count->load(), 0u);
+  EXPECT_EQ(ep0_depstrtxfer_count->load(), 0u);
+  EXPECT_EQ(ep0_depcstall_count->load(), 0u);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1u);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_NOT_PRESENT);
+
+  // Phase 2: EP0 armed in Setup with kActiveSingle while user bulk EP is active.
+  dut_.RunInDriverContext([](Dwc3& drv) { TriggerEpTransferStarted(drv, 0, 1); });
+  ASSERT_NO_FATAL_FAILURE(ConfigureEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512));
+  start_user_bulk_transfer();
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    ASSERT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    ASSERT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kActiveSingle);
+    ASSERT_EQ(Dwc3TestHelper::GetEpRsrcId(drv, 0), 1u);
+    Dwc3TestHelper::HandleEp0TransferNotReadyEvent(drv, 0, DEPEVT_XFER_NOT_READY_STAGE_DATA);
+    ASSERT_TRUE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    const uint64_t gen_before_2 = Dwc3TestHelper::GetEp0SetupGeneration(drv);
+
+    Dwc3TestHelper::HandleResetEvent(drv);
+
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kCanceling);
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kActiveSingle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpRsrcId(drv, 0), 1u);
+    EXPECT_EQ(Dwc3TestHelper::GetCurrentReadTrb(drv), setup_trb_before);
+    EXPECT_EQ(TRB_TRBCTL(setup_trb_before->control), static_cast<uint32_t>(TRB_TRBCTL_SETUP));
+    EXPECT_NE(setup_trb_before->control & TRB_HWO, 0u);
+    EXPECT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 1u);
+    EXPECT_GT(Dwc3TestHelper::GetEp0SetupGeneration(drv), gen_before_2);
+    EXPECT_FALSE(Dwc3TestHelper::IsEp0OutStalled(drv));
+  });
+  EXPECT_FALSE(ep0_dalepena_cleared->load());
+  EXPECT_EQ(dalepena_val->load() & 0x3u, 0x3u);
+  EXPECT_EQ(ep0_depstartcfg_count->load(), 0u);
+  EXPECT_EQ(ep0_dependxfer_count->load(), 0u);
+  EXPECT_EQ(ep0_depstrtxfer_count->load(), 0u);
+  EXPECT_EQ(ep0_depcstall_count->load(), 0u);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1u);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_NOT_PRESENT);
+}
+
+TEST_P(Dwc3EndpointsTest, HandleResetEventMidControlTransferImmediatelyRearmsEp0WhileUserEpBusy) {
+  const bool enqueue_many = GetParam();
+
+  auto dalepena_val = std::make_shared<std::atomic<uint32_t>>(0);
+  auto track_ep0_dalepena_clear = std::make_shared<std::atomic<bool>>(false);
+  auto ep0_dalepena_cleared = std::make_shared<std::atomic<bool>>(false);
+  auto cleanup_dalepena = fit::defer([this]() {
+    dut_.RunInEnvironmentTypeContext([](Environment& env) {
+      env.reg_region()[DALEPENA::Get().addr()].SetReadCallback([]() -> uint64_t { return 0; });
+      env.reg_region()[DALEPENA::Get().addr()].SetWriteCallback([](uint64_t) {});
+    });
+  });
+  dut_.RunInEnvironmentTypeContext(
+      [dalepena_val, track_ep0_dalepena_clear, ep0_dalepena_cleared](Environment& env) {
+        auto& reg = env.reg_region()[DALEPENA::Get().addr()];
+        reg.SetReadCallback([dalepena_val]() -> uint64_t { return dalepena_val->load(); });
+        reg.SetWriteCallback(
+            [dalepena_val, track_ep0_dalepena_clear, ep0_dalepena_cleared](uint64_t raw) {
+              uint32_t val = static_cast<uint32_t>(raw);
+              dalepena_val->store(val);
+              if (track_ep0_dalepena_clear->load() && (val & 0x3u) != 0x3u) {
+                ep0_dalepena_cleared->store(true);
+              }
+            });
+      });
+
+  TriggerConnection();
+  dut_.RunInDriverContext([](Dwc3& drv) { TriggerEpTransferStarted(drv, 0, 1); });
+
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, 4096);
+
+  auto start_user_bulk_transfer = [&]() {
+    dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+    dut_.runtime().RunUntilIdle();
+    QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+    WaitForActiveCount(ep_num, 1);
+    dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+    WaitForState(ep_num,
+                 enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
+  };
+
+  ASSERT_EQ(dalepena_val->load() & 0x3u, 0x3u);
+  track_ep0_dalepena_clear->store(true);
+
+  auto ep0_depstartcfg_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_out_end_xfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_out_last_end_xfer_cmd = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_out_start_xfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_in_end_xfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_in_last_end_xfer_cmd = std::make_shared<std::atomic<uint32_t>>(0);
+  auto user_ep_end_xfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto assert_ended_before_start = std::make_shared<std::atomic<bool>>(false);
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+  auto cleanup_depcmd1 = DeferClearDepcmdCallbacks(1);
+  auto cleanup_depcmd_user = DeferClearDepcmdCallbacks(ep_num);
+  dut_.RunInEnvironmentTypeContext([ep_num, ep0_depstartcfg_count, ep0_out_end_xfer_count,
+                                    ep0_out_last_end_xfer_cmd, ep0_out_start_xfer_count,
+                                    ep0_in_end_xfer_count, ep0_in_last_end_xfer_cmd,
+                                    user_ep_end_xfer_count,
+                                    assert_ended_before_start](Environment& env) {
+    auto& reg0 = env.reg_region()[DEPCMD::Get(0).addr()];
+    reg0.SetReadCallback([]() -> uint64_t { return 0; });
+    reg0.SetWriteCallback([ep0_depstartcfg_count, ep0_out_end_xfer_count, ep0_out_last_end_xfer_cmd,
+                           ep0_out_start_xfer_count, ep0_in_end_xfer_count, user_ep_end_xfer_count,
+                           assert_ended_before_start](uint64_t val) {
+      uint32_t cmd_val = static_cast<uint32_t>(val);
+      uint32_t cmd_typ = DEPCMD::Get(0).FromValue(cmd_val).CMDTYP();
+      if (cmd_typ == DEPCMD::DEPSTARTCFG) {
+        ep0_depstartcfg_count->fetch_add(1);
+      } else if (cmd_typ == DEPCMD::DEPENDXFER) {
+        ep0_out_end_xfer_count->fetch_add(1);
+        ep0_out_last_end_xfer_cmd->store(cmd_val);
+      } else if (cmd_typ == DEPCMD::DEPSTRTXFER) {
+        if (assert_ended_before_start->load()) {
+          EXPECT_EQ(ep0_out_end_xfer_count->load() + ep0_in_end_xfer_count->load(), 1u);
+          EXPECT_EQ(user_ep_end_xfer_count->load(), 0u);
+        }
+        ep0_out_start_xfer_count->fetch_add(1);
+      }
+    });
+    auto& reg1 = env.reg_region()[DEPCMD::Get(1).addr()];
+    reg1.SetReadCallback([]() -> uint64_t { return 0; });
+    reg1.SetWriteCallback(
+        [ep0_depstartcfg_count, ep0_in_end_xfer_count, ep0_in_last_end_xfer_cmd](uint64_t val) {
+          uint32_t cmd_val = static_cast<uint32_t>(val);
+          uint32_t cmd_typ = DEPCMD::Get(1).FromValue(cmd_val).CMDTYP();
+          if (cmd_typ == DEPCMD::DEPSTARTCFG) {
+            ep0_depstartcfg_count->fetch_add(1);
+          } else if (cmd_typ == DEPCMD::DEPENDXFER) {
+            ep0_in_end_xfer_count->fetch_add(1);
+            ep0_in_last_end_xfer_cmd->store(cmd_val);
+          }
+        });
+    auto& reg_user = env.reg_region()[DEPCMD::Get(ep_num).addr()];
+    reg_user.SetReadCallback([]() -> uint64_t { return 0; });
+    reg_user.SetWriteCallback([ep_num, ep0_out_start_xfer_count, user_ep_end_xfer_count,
+                               assert_ended_before_start](uint64_t val) {
+      uint32_t cmd_typ = DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(val)).CMDTYP();
+      if (cmd_typ == DEPCMD::DEPENDXFER && assert_ended_before_start->load()) {
+        EXPECT_EQ(ep0_out_start_xfer_count->load(), 1u);
+        user_ep_end_xfer_count->fetch_add(1);
+      }
+    });
+  });
+
+  // Phase 1: EP0 mid-control DataOut active on EP0 OUT while user bulk EP is active.
+  start_user_bulk_transfer();
+  constexpr uint32_t kDataOutRsrcId = 5;
+  constexpr uint32_t kNewSetupRsrcId1 = 6;
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    fdescriptor::wire::UsbSetup data_out_setup{
+        .bm_request_type = 0x40,
+        .b_request = 0x01,
+        .w_value = 0,
+        .w_index = 0,
+        .w_length = 64,
+    };
+    Dwc3TestHelper::SimulateSetupReceived(drv, data_out_setup);
+    TriggerEpTransferStarted(drv, 0, kDataOutRsrcId);
+    ASSERT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::DataOut);
+    ASSERT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kActiveSingle);
+    ASSERT_EQ(Dwc3TestHelper::GetEpRsrcId(drv, 0), kDataOutRsrcId);
+  });
+
+  ep0_depstartcfg_count->store(0);
+  ep0_out_end_xfer_count->store(0);
+  ep0_out_start_xfer_count->store(0);
+  ep0_in_end_xfer_count->store(0);
+  user_ep_end_xfer_count->store(0);
+  assert_ended_before_start->store(true);
+
+  // Fire HandleResetEvent(): EP0 must cancel DataOut and immediately arm a new SETUP TRB BEFORE
+  // the user bulk endpoint finishes its DEPENDXFER.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::HandleResetEvent(drv);
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kCanceling);
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kStartingSingle);
+    dwc3_trb_t* trb = Dwc3TestHelper::GetCurrentReadTrb(drv);
+    ASSERT_NE(trb, nullptr);
+    EXPECT_EQ(TRB_TRBCTL(trb->control), static_cast<uint32_t>(TRB_TRBCTL_SETUP));
+    EXPECT_NE(trb->control & TRB_HWO, 0u);
+    EXPECT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 1u);
+  });
+  EXPECT_FALSE(ep0_dalepena_cleared->load());
+  EXPECT_EQ(dalepena_val->load() & 0x3u, 0x3u);
+  EXPECT_EQ(ep0_depstartcfg_count->load(), 0u);
+  EXPECT_EQ(ep0_out_end_xfer_count->load(), 1u);
+  EXPECT_EQ(ep0_out_start_xfer_count->load(), 1u);
+  EXPECT_EQ(user_ep_end_xfer_count->load(), 1u);
+  auto data_out_end = DEPCMD::Get(0).FromValue(ep0_out_last_end_xfer_cmd->load());
+  EXPECT_EQ(data_out_end.COMMANDPARAM(), kDataOutRsrcId);
+  EXPECT_EQ(data_out_end.CMDIOC(), 0u);
+
+  // New SETUP transfer can become active even while the user endpoint is still canceling.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    TriggerEpTransferStarted(drv, 0, kNewSetupRsrcId1);
+    EXPECT_EQ(GetUserEndpoint(drv, ep_num).ep.transfer_state, TransferState::kCanceling);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kActiveSingle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpRsrcId(drv, 0), kNewSetupRsrcId1);
+  });
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferEnded(drv, ep_num); });
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1u);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_NOT_PRESENT);
+
+  // Phase 2: EP0 mid-control Status active on EP0 IN while user bulk EP is active.
+  assert_ended_before_start->store(false);
+  ASSERT_NO_FATAL_FAILURE(ConfigureEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512));
+  start_user_bulk_transfer();
+  constexpr uint32_t kStatusInRsrcId = 7;
+  constexpr uint32_t kNewSetupRsrcId2 = 8;
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    fdescriptor::wire::UsbSetup set_addr_setup{
+        .bm_request_type = kStandardDeviceOut,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetAddress),
+        .w_value = 7,
+        .w_index = 0,
+        .w_length = 0,
+    };
+    Dwc3TestHelper::SimulateSetupReceived(drv, set_addr_setup);
+    Dwc3TestHelper::HandleEp0TransferNotReadyEvent(drv, 1, DEPEVT_XFER_NOT_READY_STAGE_STATUS);
+    TriggerEpTransferStarted(drv, 1, kStatusInRsrcId);
+    ASSERT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Status);
+    ASSERT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 1), TransferState::kActiveSingle);
+    ASSERT_EQ(Dwc3TestHelper::GetEpRsrcId(drv, 1), kStatusInRsrcId);
+  });
+
+  ep0_depstartcfg_count->store(0);
+  ep0_out_end_xfer_count->store(0);
+  ep0_out_start_xfer_count->store(0);
+  ep0_in_end_xfer_count->store(0);
+  user_ep_end_xfer_count->store(0);
+  assert_ended_before_start->store(true);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::HandleResetEvent(drv);
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kCanceling);
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kStartingSingle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 1), TransferState::kIdle);
+    dwc3_trb_t* trb = Dwc3TestHelper::GetCurrentReadTrb(drv);
+    ASSERT_NE(trb, nullptr);
+    EXPECT_EQ(TRB_TRBCTL(trb->control), static_cast<uint32_t>(TRB_TRBCTL_SETUP));
+    EXPECT_NE(trb->control & TRB_HWO, 0u);
+    EXPECT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 1u);
+  });
+  EXPECT_FALSE(ep0_dalepena_cleared->load());
+  EXPECT_EQ(dalepena_val->load() & 0x3u, 0x3u);
+  EXPECT_EQ(ep0_depstartcfg_count->load(), 0u);
+  EXPECT_EQ(ep0_out_end_xfer_count->load(), 0u);
+  EXPECT_EQ(ep0_in_end_xfer_count->load(), 1u);
+  EXPECT_EQ(ep0_out_start_xfer_count->load(), 1u);
+  EXPECT_EQ(user_ep_end_xfer_count->load(), 1u);
+  auto status_in_end = DEPCMD::Get(1).FromValue(ep0_in_last_end_xfer_cmd->load());
+  EXPECT_EQ(status_in_end.COMMANDPARAM(), kStatusInRsrcId);
+  EXPECT_EQ(status_in_end.CMDIOC(), 0u);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    TriggerEpTransferStarted(drv, 0, kNewSetupRsrcId2);
+    TriggerEpTransferEnded(drv, ep_num);
+  });
+  completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1u);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_NOT_PRESENT);
+}
+
+TEST_P(Dwc3EndpointsTest, HandleConnectionDoneUpdatesEp0MpsImmediatelyWhileUserEpBusy) {
+  const bool enqueue_many = GetParam();
+  TriggerConnection();
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    TriggerEpTransferStarted(drv, 0, 1);
+    ASSERT_EQ(Dwc3TestHelper::GetEp0OutMaxPacketSize(drv), uint16_t{512});
+    ASSERT_EQ(Dwc3TestHelper::GetEp0InMaxPacketSize(drv), uint16_t{512});
+  });
+
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, 4096);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForActiveCount(ep_num, 1);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
+
+  auto last_par0 = std::make_shared<std::array<std::atomic<uint32_t>, 2>>();
+  auto depcfg_par0 = std::make_shared<std::array<std::atomic<uint32_t>, 2>>();
+  auto depcfg_count = std::make_shared<std::array<std::atomic<uint32_t>, 2>>();
+  auto ep0_depstartcfg_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_depstrtxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+  auto cleanup_depcmd1 = DeferClearDepcmdCallbacks(1);
+  auto cleanup_par0 = fit::defer([this]() {
+    dut_.RunInEnvironmentTypeContext([](Environment& env) {
+      env.reg_region()[DEPCMDPAR0::Get(0).addr()].SetWriteCallback([](uint64_t) {});
+      env.reg_region()[DEPCMDPAR0::Get(1).addr()].SetWriteCallback([](uint64_t) {});
+    });
+  });
+  auto restore_dsts = DeferClearDstsCallback();
+  dut_.RunInEnvironmentTypeContext([last_par0, depcfg_par0, depcfg_count, ep0_depstartcfg_count,
+                                    ep0_depstrtxfer_count](Environment& env) {
+    for (uint8_t ep : {uint8_t{0}, uint8_t{1}}) {
+      env.reg_region()[DEPCMDPAR0::Get(ep).addr()].SetWriteCallback(
+          [ep, last_par0](uint64_t raw) { (*last_par0)[ep].store(static_cast<uint32_t>(raw)); });
+      auto& depcmd = env.reg_region()[DEPCMD::Get(ep).addr()];
+      depcmd.SetReadCallback([]() -> uint64_t { return 0; });
+      depcmd.SetWriteCallback([ep, last_par0, depcfg_par0, depcfg_count, ep0_depstartcfg_count,
+                               ep0_depstrtxfer_count](uint64_t raw) {
+        uint32_t cmd_typ = DEPCMD::Get(ep).FromValue(static_cast<uint32_t>(raw)).CMDTYP();
+        if (cmd_typ == DEPCMD::DEPCFG) {
+          (*depcfg_par0)[ep].store((*last_par0)[ep].load());
+          (*depcfg_count)[ep].fetch_add(1);
+        } else if (cmd_typ == DEPCMD::DEPSTARTCFG) {
+          ep0_depstartcfg_count->fetch_add(1);
+        } else if (cmd_typ == DEPCMD::DEPSTRTXFER) {
+          ep0_depstrtxfer_count->fetch_add(1);
+        }
+      });
+    }
+    env.reg_region()[DSTS::Get().addr()].SetReadCallback([]() -> uint32_t {
+      return DSTS::Get().FromValue(0).set_CONNECTSPD(DSTS::CONNECTSPD_HIGH).reg_value();
+    });
+  });
+
+  // Bus reset starts canceling ep_num while keeping EP0 enabled.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::HandleResetEvent(drv);
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    ASSERT_EQ(uep.ep.transfer_state, TransferState::kCanceling);
+    EXPECT_TRUE(uep.on_idle_callbacks.empty());
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+  });
+
+  // Connection Done while ep_num is still kCanceling: DEPCFG(ACTION_MODIFY) must update both
+  // ep0_.out and ep0_.in max_packet_size to 64 immediately without waiting for ep_num to idle.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    TriggerConnectionDone(drv);
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kCanceling);
+    EXPECT_TRUE(uep.on_idle_callbacks.empty());
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0OutMaxPacketSize(drv), uint16_t{64});
+    EXPECT_EQ(Dwc3TestHelper::GetEp0InMaxPacketSize(drv), uint16_t{64});
+  });
+  EXPECT_EQ((*depcfg_count)[0].load(), 1u);
+  EXPECT_EQ((*depcfg_count)[1].load(), 1u);
+  auto par0_out = DEPCFG_DEPCMDPAR0::Get(0).FromValue((*depcfg_par0)[0].load());
+  EXPECT_EQ(par0_out.ACTION(), DEPCFG_DEPCMDPAR0::ACTION_MODIFY);
+  EXPECT_EQ(par0_out.MAX_PACKET_SIZE(), 64u);
+  auto par0_in = DEPCFG_DEPCMDPAR0::Get(1).FromValue((*depcfg_par0)[1].load());
+  EXPECT_EQ(par0_in.ACTION(), DEPCFG_DEPCMDPAR0::ACTION_MODIFY);
+  EXPECT_EQ(par0_in.MAX_PACKET_SIZE(), 64u);
+  EXPECT_EQ(ep0_depstartcfg_count->load(), 0u);
+  EXPECT_EQ(ep0_depstrtxfer_count->load(), 0u);
+
+  // Completing the user endpoint cancel does not re-run DEPCFG or Ep0Start.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    TriggerEpTransferEnded(drv, ep_num);
+    EXPECT_TRUE(Dwc3TestHelper::IsXferIdle(drv, ep_num));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0OutMaxPacketSize(drv), uint16_t{64});
+    EXPECT_EQ(Dwc3TestHelper::GetEp0InMaxPacketSize(drv), uint16_t{64});
+  });
+  EXPECT_EQ((*depcfg_count)[0].load(), 1u);
+  EXPECT_EQ((*depcfg_count)[1].load(), 1u);
+  EXPECT_EQ(ep0_depstartcfg_count->load(), 0u);
+  EXPECT_EQ(ep0_depstrtxfer_count->load(), 0u);
+
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1u);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_NOT_PRESENT);
+}
+
+TEST_P(Dwc3EndpointsTest, HandleDisconnectedEventKeepsEp0EnabledAndArmed) {
+  const bool enqueue_many = GetParam();
+
+  auto dalepena_val = std::make_shared<std::atomic<uint32_t>>(0);
+  auto track_ep0_dalepena_clear = std::make_shared<std::atomic<bool>>(false);
+  auto ep0_dalepena_cleared = std::make_shared<std::atomic<bool>>(false);
+  auto cleanup_dalepena = fit::defer([this]() {
+    dut_.RunInEnvironmentTypeContext([](Environment& env) {
+      env.reg_region()[DALEPENA::Get().addr()].SetReadCallback([]() -> uint64_t { return 0; });
+      env.reg_region()[DALEPENA::Get().addr()].SetWriteCallback([](uint64_t) {});
+    });
+  });
+  dut_.RunInEnvironmentTypeContext(
+      [dalepena_val, track_ep0_dalepena_clear, ep0_dalepena_cleared](Environment& env) {
+        auto& reg = env.reg_region()[DALEPENA::Get().addr()];
+        reg.SetReadCallback([dalepena_val]() -> uint64_t { return dalepena_val->load(); });
+        reg.SetWriteCallback(
+            [dalepena_val, track_ep0_dalepena_clear, ep0_dalepena_cleared](uint64_t raw) {
+              uint32_t val = static_cast<uint32_t>(raw);
+              dalepena_val->store(val);
+              if (track_ep0_dalepena_clear->load() && (val & 0x3u) != 0x3u) {
+                ep0_dalepena_cleared->store(true);
+              }
+            });
+      });
+
+  TriggerConnection();
+  dut_.RunInDriverContext([](Dwc3& drv) { TriggerEpTransferStarted(drv, 0, 1); });
+
+  const uint8_t ep_address = 0x02;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, 4096);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForActiveCount(ep_num, 1);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
+
+  ASSERT_EQ(dalepena_val->load() & ((1u << 0) | (1u << 1) | (1u << ep_num)),
+            (1u << 0) | (1u << 1) | (1u << ep_num));
+  track_ep0_dalepena_clear->store(true);
+
+  auto ep0_depstartcfg_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_dependxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto ep0_depstrtxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+  auto cleanup_depcmd1 = DeferClearDepcmdCallbacks(1);
+  dut_.RunInEnvironmentTypeContext(
+      [ep0_depstartcfg_count, ep0_dependxfer_count, ep0_depstrtxfer_count](Environment& env) {
+        for (uint8_t ep : {uint8_t{0}, uint8_t{1}}) {
+          auto& reg = env.reg_region()[DEPCMD::Get(ep).addr()];
+          reg.SetReadCallback([]() -> uint64_t { return 0; });
+          reg.SetWriteCallback(
+              [ep, ep0_depstartcfg_count, ep0_dependxfer_count, ep0_depstrtxfer_count](uint64_t v) {
+                uint32_t cmd_typ = DEPCMD::Get(ep).FromValue(static_cast<uint32_t>(v)).CMDTYP();
+                if (cmd_typ == DEPCMD::DEPSTARTCFG) {
+                  ep0_depstartcfg_count->fetch_add(1);
+                } else if (cmd_typ == DEPCMD::DEPENDXFER) {
+                  ep0_dependxfer_count->fetch_add(1);
+                } else if (cmd_typ == DEPCMD::DEPSTRTXFER) {
+                  ep0_depstrtxfer_count->fetch_add(1);
+                }
+              });
+        }
+      });
+
+  dwc3_trb_t* setup_trb_before = nullptr;
+  uint64_t gen_before = 0;
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    ASSERT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    ASSERT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kActiveSingle);
+    setup_trb_before = Dwc3TestHelper::GetCurrentReadTrb(drv);
+    ASSERT_NE(setup_trb_before, nullptr);
+    gen_before = Dwc3TestHelper::GetEp0SetupGeneration(drv);
+
+    Dwc3TestHelper::HandleDisconnectedEvent(drv);
+
+    auto& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, ep_num));
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kCanceling);
+    EXPECT_EQ(Dwc3TestHelper::GetConnectionSpeed(drv), fdescriptor::UsbSpeed::kUndefined);
+
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kActiveSingle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpRsrcId(drv, 0), 1u);
+    EXPECT_EQ(Dwc3TestHelper::GetCurrentReadTrb(drv), setup_trb_before);
+    EXPECT_EQ(TRB_TRBCTL(setup_trb_before->control), static_cast<uint32_t>(TRB_TRBCTL_SETUP));
+    EXPECT_NE(setup_trb_before->control & TRB_HWO, 0u);
+    EXPECT_GT(Dwc3TestHelper::GetEp0SetupGeneration(drv), gen_before);
+  });
+  EXPECT_FALSE(ep0_dalepena_cleared->load());
+  EXPECT_EQ(dalepena_val->load() & 0x3u, 0x3u);
+  EXPECT_EQ(ep0_depstartcfg_count->load(), 0u);
+  EXPECT_EQ(ep0_dependxfer_count->load(), 0u);
+  EXPECT_EQ(ep0_depstrtxfer_count->load(), 0u);
+
+  // Completing the user endpoint cancel clears ep_num's DALEPENA bit while leaving DALEPENA[1:0]
+  // enabled.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    TriggerEpTransferEnded(drv, ep_num);
+    EXPECT_TRUE(Dwc3TestHelper::IsXferIdle(drv, ep_num));
+    EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, ep_num));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+  });
+  EXPECT_FALSE(ep0_dalepena_cleared->load());
+  EXPECT_EQ(dalepena_val->load() & (1u << ep_num), 0u);
+  EXPECT_EQ(dalepena_val->load() & 0x3u, 0x3u);
+
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1u);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_NOT_PRESENT);
+}
+
+TEST_P(Dwc3EndpointsTest, BusResetWithDisabledEp0DefersEp0StartUntilUserEndpointsIdle) {
+  const bool enqueue_many = GetParam();
+  TriggerConnection();
+  dut_.RunInDriverContext([](Dwc3& drv) { TriggerEpTransferStarted(drv, 0, 1); });
+
+  const uint8_t ep_address = 0x82;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, 4096);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForState(ep_num,
+               enqueue_many ? TransferState::kStartingOngoing : TransferState::kStartingSingle);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
+
+  auto ep0_depstartcfg_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+  dut_.RunInEnvironmentTypeContext([ep0_depstartcfg_count](Environment& env) {
+    auto& reg = env.reg_region()[DEPCMD::Get(0).addr()];
+    reg.SetReadCallback([]() -> uint64_t { return 0; });
+    reg.SetWriteCallback([ep0_depstartcfg_count](uint64_t v) {
+      if (DEPCMD::Get(0).FromValue(static_cast<uint32_t>(v)).CMDTYP() == DEPCMD::DEPSTARTCFG) {
+        ep0_depstartcfg_count->fetch_add(1);
+      }
+    });
+  });
+
+  // Simulate EP0 unexpectedly disabled before a bus reset while a user endpoint is active.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::Ep0Reset(drv);
+    ASSERT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    const uint64_t gen_before = Dwc3TestHelper::GetEp0SetupGeneration(drv);
+
+    Dwc3TestHelper::HandleResetEvent(drv);
+
+    // User endpoint is still canceling; EP0 setup_generation must still advance synchronously
+    // while fallback Ep0Start() (DEPSTARTCFG(0)) is deferred.
+    EXPECT_EQ(GetUserEndpoint(drv, ep_num).ep.transfer_state, TransferState::kCanceling);
+    EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_GT(Dwc3TestHelper::GetEp0SetupGeneration(drv), gen_before);
+  });
+  EXPECT_EQ(ep0_depstartcfg_count->load(), 0u);
+
+  // Once the user endpoint cancel finishes, the deferred callback starts EP0.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    TriggerEpTransferEnded(drv, ep_num);
+    EXPECT_TRUE(Dwc3TestHelper::IsXferIdle(drv, ep_num));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), TransferState::kStartingSingle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpStaleStartsToEnd(drv, 0), 0u);
+  });
+  EXPECT_EQ(ep0_depstartcfg_count->load(), 1u);
+
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1u);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_NOT_PRESENT);
+}
+
+TEST_P(Dwc3EndpointsTest, BusResetWithDisabledEp0FollowedByConnectionDonePreservesSpeed) {
+  const bool enqueue_many = GetParam();
+  TriggerConnection();
+  dut_.RunInDriverContext([](Dwc3& drv) { TriggerEpTransferStarted(drv, 0, 1); });
+
+  const uint8_t ep_address = 0x82;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, 4096);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  WaitForState(ep_num,
+               enqueue_many ? TransferState::kStartingOngoing : TransferState::kStartingSingle);
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferStarted(drv, ep_num, kResourceId); });
+  WaitForState(ep_num, enqueue_many ? TransferState::kActiveOngoing : TransferState::kActiveSingle);
+
+  auto ep0_depstartcfg_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+  auto restore_dsts = DeferClearDstsCallback();
+  dut_.RunInEnvironmentTypeContext([ep0_depstartcfg_count](Environment& env) {
+    auto& reg = env.reg_region()[DEPCMD::Get(0).addr()];
+    reg.SetReadCallback([]() -> uint64_t { return 0; });
+    reg.SetWriteCallback([ep0_depstartcfg_count](uint64_t v) {
+      if (DEPCMD::Get(0).FromValue(static_cast<uint32_t>(v)).CMDTYP() == DEPCMD::DEPSTARTCFG) {
+        ep0_depstartcfg_count->fetch_add(1);
+      }
+    });
+    env.reg_region()[DSTS::Get().addr()].SetReadCallback([]() -> uint32_t {
+      return DSTS::Get().FromValue(0).set_CONNECTSPD(DSTS::CONNECTSPD_HIGH).reg_value();
+    });
+  });
+
+  // Simulate EP0 disabled before a bus reset followed by ConnectionDone while ep_num is still
+  // canceling: ep0_.cur_speed set by ConnectionDone must not be clobbered when ep_num goes idle.
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::Ep0Reset(drv);
+    ASSERT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+
+    Dwc3TestHelper::HandleResetEvent(drv);
+    TriggerConnectionDone(drv);
+
+    EXPECT_EQ(GetUserEndpoint(drv, ep_num).ep.transfer_state, TransferState::kCanceling);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0CurSpeed(drv), fdescriptor::UsbSpeed::kHigh);
+  });
+  EXPECT_EQ(ep0_depstartcfg_count->load(), 0u);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    TriggerEpTransferEnded(drv, ep_num);
+    EXPECT_TRUE(Dwc3TestHelper::IsXferIdle(drv, ep_num));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_TRUE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0CurSpeed(drv), fdescriptor::UsbSpeed::kHigh);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0OutMaxPacketSize(drv), uint16_t{64});
+    EXPECT_EQ(Dwc3TestHelper::GetEp0InMaxPacketSize(drv), uint16_t{64});
+  });
+  EXPECT_EQ(ep0_depstartcfg_count->load(), 1u);
+
+  std::vector<CompletionResult> completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(completions.size(), 1u);
+  EXPECT_EQ(completions[0].status, ZX_ERR_IO_NOT_PRESENT);
 }
 
 namespace {

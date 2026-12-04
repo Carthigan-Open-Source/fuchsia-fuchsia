@@ -67,6 +67,7 @@ class Dwc3TestHelper {
   }
   static void SetEp0State(Dwc3& drv, Dwc3::Ep0::State state) { drv.ep0_.state = state; }
   static void Ep0Reset(Dwc3& drv) { drv.Ep0Reset(); }
+  static void Ep0Start(Dwc3& drv) { drv.Ep0Start(); }
   static void Ep0QueueSetup(Dwc3& drv) { drv.Ep0QueueSetup(); }
   static Dwc3::Ep0::State GetEp0State(Dwc3& drv) { return drv.ep0_.state; }
   static fuchsia_hardware_usb_descriptor::wire::UsbSpeed GetEp0CurSpeed(const Dwc3& drv) {
@@ -300,6 +301,14 @@ class Dwc3TestHelper {
     return uep ? uep->ep.queued_trbs : 0;
   }
 
+  static uint32_t GetEpStaleStartsToEnd(const Dwc3& drv, uint8_t ep_num) {
+    if (ep_num < 2) {
+      return ((ep_num == 0) ? drv.ep0_.out : drv.ep0_.in).stale_starts_to_end;
+    }
+    const auto* uep = const_cast<Dwc3&>(drv).get_user_endpoint(ep_num);
+    return uep ? uep->ep.stale_starts_to_end : 0;
+  }
+
   static size_t EventFifoTotalSlots(const Dwc3& drv) { return drv.event_fifo_.TotalSlots(); }
 
   static void AdvanceEventFifo(Dwc3& drv, size_t count) {
@@ -381,6 +390,7 @@ class Dwc3TestHelper {
     drv.ep0_.in.max_packet_size = max_packet_size;
   }
   static uint16_t GetEp0OutMaxPacketSize(const Dwc3& drv) { return drv.ep0_.out.max_packet_size; }
+  static uint16_t GetEp0InMaxPacketSize(const Dwc3& drv) { return drv.ep0_.in.max_packet_size; }
   static uint64_t GetEp0OutTotalBytes(const Dwc3& drv) { return drv.ep0_.out.total_bytes; }
   static uint64_t GetEp0InTotalBytes(const Dwc3& drv) { return drv.ep0_.in.total_bytes; }
   static dwc3_trb_t* GetCurrentReadTrb(Dwc3& drv) { return drv.ep0_.shared_fifo.current_read(); }

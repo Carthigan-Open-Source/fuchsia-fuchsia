@@ -1106,17 +1106,10 @@ void Dwc3::HandleResetEvent() {
   if (auto dctl = DCTL::Get().ReadFrom(get_mmio()); dctl.TSTCTL() != 0) {
     dctl.set_ULSTCHNGREQ(0).set_TSTCTL(0).WriteTo(get_mmio());
   }
-  ResetEndpoints();
+  ResetEndpointsForBusTransition();
   SetDeviceAddress(0);
   connection_speed_ = fdescriptor::UsbSpeed::kUndefined;
   SetDeviceState(fpolicy::DeviceState::kDefault);
-
-  WaitForAllUserEndpointsIdle([this](bool idle) {
-    if (!idle || !power_on_ || ep0_.out.enabled) {
-      return;
-    }
-    Ep0Start();
-  });
 
   if (dci_intf_.is_valid()) {
     fidl::Arena arena;
@@ -1176,14 +1169,8 @@ void Dwc3::HandleConnectionDoneEvent() {
     }
   }
 
-  WaitForAllUserEndpointsIdle([this, ep0_max_packet](bool idle) {
-    if (!idle || !power_on_) {
-      return;
-    }
-    if (!ep0_.out.enabled) {
-      Ep0Start();
-    }
-    if (ep0_max_packet && ep0_.out.enabled) {
+  auto apply_ep0_max_packet = [this, ep0_max_packet]() {
+    if (ep0_max_packet && ep0_.out.enabled && ep0_.in.enabled) {
       std::array eps{&ep0_.out, &ep0_.in};
       for (Endpoint* ep : eps) {
         ep->type = fdescriptor::EndpointType::kControl;
@@ -1192,7 +1179,29 @@ void Dwc3::HandleConnectionDoneEvent() {
         CmdEpSetConfig(*ep, true);
       }
     }
-  });
+  };
+  if (ep0_.out.enabled && ep0_.in.enabled) {
+    // EP0 remains enabled across bus resets; update its max packet size immediately via
+    // DEPCFG(ACTION_MODIFY) without waiting for user endpoints to finish draining.
+    apply_ep0_max_packet();
+    if (ep0_.state == Ep0::State::None &&
+        ep0_.out.transfer_state == Endpoint::TransferState::kIdle &&
+        ep0_.in.transfer_state == Endpoint::TransferState::kIdle &&
+        ep0_.out.stale_starts_to_end == 0 && ep0_.in.stale_starts_to_end == 0) {
+      Ep0QueueSetup();
+    }
+  } else {
+    // Defensive fallback if EP0 was disabled (requires DEPSTARTCFG(0) after user EPs idle).
+    WaitForAllUserEndpointsIdle([this, apply_ep0_max_packet](bool idle) {
+      if (!idle || !power_on_) {
+        return;
+      }
+      if (!ep0_.out.enabled || !ep0_.in.enabled) {
+        Ep0Start();
+      }
+      apply_ep0_max_packet();
+    });
+  }
 
   std::ostringstream buf;
   buf << "USB Connection Done (Speed: "
@@ -1230,7 +1239,7 @@ void Dwc3::HandleDisconnectedEvent() {
         });
   }
 
-  ResetEndpoints();
+  ResetEndpointsForBusTransition();
 
   connection_speed_ = fdescriptor::UsbSpeed::kUndefined;
   if (platform_extension_) {
@@ -2039,6 +2048,44 @@ void Dwc3::Ep0Reset() {
   ep0_.state = Ep0::State::None;
 }
 
+void Dwc3::Ep0ResetToSetup() {
+  TRACE_DURATION("dwc3", "Dwc3::Ep0ResetToSetup");
+  if (!power_on_) {
+    Ep0Reset();
+    return;
+  }
+
+  ep0_.setup_generation++;
+  ep0_.cur_setup = {};
+  ep0_.cur_speed = fdescriptor::wire::UsbSpeed::kUndefined;
+  ep0_.test_mode = 0;
+  // DWC3 hardware clears control endpoint stalls automatically on bus reset / next SETUP.
+  ep0_.out.stalled = false;
+  ep0_.in.stalled = false;
+  ep0_.out.got_not_ready = false;
+  ep0_.in.got_not_ready = false;
+
+  if (!ep0_.out.enabled || !ep0_.in.enabled) {
+    Ep0Start();
+    return;
+  }
+
+  // If EP0 is already armed in Setup phase with no stale starts pending, preserve the live SETUP
+  // TRB without issuing DEPENDXFER or disabling DALEPENA[1:0].
+  if (ep0_.state == Ep0::State::Setup &&
+      (ep0_.out.transfer_state == Endpoint::TransferState::kActiveSingle ||
+       ep0_.out.transfer_state == Endpoint::TransferState::kStartingSingle) &&
+      ep0_.in.transfer_state == Endpoint::TransferState::kIdle &&
+      ep0_.out.stale_starts_to_end == 0 && ep0_.in.stale_starts_to_end == 0) {
+    return;
+  }
+
+  // Mid-transfer (Data/Status/WaitFidl/etc.) or idle: cancel any active EP0 transfer without
+  // disabling DALEPENA[1:0] and immediately re-arm the SETUP TRB (or defer via stale_starts_to_end
+  // if a prior DEPSTRTXFER completion is still in flight).
+  Ep0QueueSetup();
+}
+
 bool Dwc3::IsEndpointIdle(const UserEndpoint& uep) const {
   return !power_on_ || !controller_started_ ||
          (uep.ep.transfer_state == Endpoint::TransferState::kIdle &&
@@ -2147,6 +2194,32 @@ void Dwc3::ResetEndpoints() {
   TRACE_DURATION("dwc3", "Dwc3::ResetEndpoints");
   ResetUserEndpoints();
   Ep0Reset();
+}
+
+void Dwc3::ResetEndpointsForBusTransition() {
+  TRACE_DURATION("dwc3", "Dwc3::ResetEndpointsForBusTransition");
+  // Per Synopsys DWC_usb31 Databook §8.1.2 and §4.1.2 Table 4-2, keep EP0 enabled and ensure a
+  // SETUP TRB is armed BEFORE ending user endpoint transfers so incoming SETUP packets cannot
+  // block user-EP DEPENDXFER commands or find EP0 unarmed while DCTL.RUN_STOP == 1. If EP0 is
+  // unexpectedly disabled, reset EP0 software state synchronously (matching ResetEndpoints()) and
+  // defer only Ep0Start() (DEPSTARTCFG(0)) until all user endpoints are idle so a subsequent
+  // HandleConnectionDoneEvent() cannot have its ep0_.cur_speed clobbered.
+  if (!power_on_) {
+    ResetEndpoints();
+    return;
+  }
+  if (ep0_.out.enabled && ep0_.in.enabled) {
+    Ep0ResetToSetup();
+    ResetUserEndpoints();
+  } else {
+    ResetUserEndpoints();
+    Ep0Reset();
+    WaitForAllUserEndpointsIdle([this](bool idle) {
+      if (idle && power_on_ && (!ep0_.out.enabled || !ep0_.in.enabled)) {
+        Ep0Start();
+      }
+    });
+  }
 }
 
 void Dwc3::RearmConnectionWatcher(zx::eventpair setup_wake_lease) {
