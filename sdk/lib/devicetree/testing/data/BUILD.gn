@@ -106,7 +106,9 @@ if (is_host) {
     "synthetic/smmu_power.dts",
     "synthetic/smmu_simple.dts",
     "synthetic/smmu_v3.dts",
+    "synthetic/smmu_v3_bad_reg.dts",
     "synthetic/smmu_v3_edge_cases.dts",
+    "synthetic/smmu_v3_power.dts",
     "synthetic/qcom_msm_watchdog.dts",
     "synthetic/qcom_msm_watchdog_multiple_regs.dts",
   ]
@@ -413,8 +415,17 @@ dtb("smmu_v3") {
   sources = [ "synthetic/smmu_v3.dts" ]
 }
 
+dtb("smmu_v3_bad_reg") {
+  sources = [ "synthetic/smmu_v3_bad_reg.dts" ]
+  dtcflags = [ "-Wno-reg_format" ]
+}
+
 dtb("smmu_v3_edge_cases") {
   sources = [ "synthetic/smmu_v3_edge_cases.dts" ]
+}
+
+dtb("smmu_v3_power") {
+  sources = [ "synthetic/smmu_v3_power.dts" ]
 }
 
 dtb("qcom_msm_watchdog") {
@@ -504,7 +515,9 @@ if (is_fuchsia) {
       "$target_out_dir/smmu_power.dtb",
       "$target_out_dir/smmu_simple.dtb",
       "$target_out_dir/smmu_v3.dtb",
+      "$target_out_dir/smmu_v3_bad_reg.dtb",
       "$target_out_dir/smmu_v3_edge_cases.dtb",
+      "$target_out_dir/smmu_v3_power.dtb",
       "banana-pi-f3.dtb",
       "crosvm-arm.dtb",
       "khadas-vim3.dtb",
@@ -582,7 +595,9 @@ if (is_fuchsia) {
       ":smmu_power",
       ":smmu_simple",
       ":smmu_v3",
+      ":smmu_v3_bad_reg",
       ":smmu_v3_edge_cases",
+      ":smmu_v3_power",
     ]
   }
 }

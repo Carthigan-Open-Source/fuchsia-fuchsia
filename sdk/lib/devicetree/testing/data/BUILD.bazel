@@ -336,9 +336,21 @@ dtb(
     srcs = ["synthetic/smmu_v3.dts"],
 )
 
+# This test tree intentionally carries a malformed `reg` property.
+dtb(
+    name = "smmu_v3_bad_reg",
+    srcs = ["synthetic/smmu_v3_bad_reg.dts"],
+    dtcflags = ["-Wno-reg_format"],
+)
+
 dtb(
     name = "smmu_v3_edge_cases",
     srcs = ["synthetic/smmu_v3_edge_cases.dts"],
+)
+
+dtb(
+    name = "smmu_v3_power",
+    srcs = ["synthetic/smmu_v3_power.dts"],
 )
 
 dtb(
@@ -428,7 +440,9 @@ host_test_data_files(
         ":smmu_power",
         ":smmu_simple",
         ":smmu_v3",
+        ":smmu_v3_bad_reg",
         ":smmu_v3_edge_cases",
+        ":smmu_v3_power",
     ],
     dest_dir = "test_data/devicetree",
     target_compatible_with = HOST_OS_CONSTRAINTS,
@@ -523,7 +537,9 @@ resource(
         ":smmu_power",
         ":smmu_simple",
         ":smmu_v3",
+        ":smmu_v3_bad_reg",
         ":smmu_v3_edge_cases",
+        ":smmu_v3_power",
     ],
     outputs = ["data/{{source_file_part}}"],
     target_compatible_with = ["@platforms//os:fuchsia"],
