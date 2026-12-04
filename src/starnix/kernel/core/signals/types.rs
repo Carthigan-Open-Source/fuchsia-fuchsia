@@ -9,17 +9,15 @@ use fuchsia_rcu::RcuDroppable;
 use fuchsia_trace::{TraceCategoryContext, trace_site_t};
 
 use starnix_sync::{LockDepRwLock, SignalActionsLock};
-use starnix_types::arch::ArchWidth;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::signals::{SigSet, Signal, UNBLOCKABLE_SIGNALS, UncheckedSignal};
 use starnix_uapi::union::struct_with_union_into_bytes;
-use starnix_uapi::user_address::{ArchSpecific, MultiArchUserRef, UserAddress};
+use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::{
     SI_KERNEL, SI_MAX_SIZE, SI_TKILL, SIG_DFL, SIG_IGN, SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD,
     SIGEV_THREAD_ID, c_int, c_uint, errno, error, sigaction_t, sigaltstack, sigevent, sigval_t,
     tid_t, uaddr, uapi, uid_t,
 };
-use static_assertions::const_assert;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
@@ -431,18 +429,6 @@ impl SignalState {
     }
 }
 
-// Ensure siginfo has the same size on all architecture and that the header is the same.
-uapi::check_arch_independent_layout! {
-    siginfo {
-        __bindgen_anon_1,
-        __bindgen_anon_1.__bindgen_anon_1,
-        __bindgen_anon_1._si_pad,
-        __bindgen_anon_1.__bindgen_anon_1.si_signo,
-        __bindgen_anon_1.__bindgen_anon_1.si_errno,
-        __bindgen_anon_1.__bindgen_anon_1.si_code,
-    }
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq, IntoBytes, KnownLayout, FromBytes, Immutable)]
 #[repr(C)]
 pub struct SignalInfoHeader {
@@ -485,20 +471,11 @@ impl UncheckedSignalInfo {
     ) -> Result<Self, Errno> {
         let siginfo_mem = current_task.read_memory_to_array::<SI_MAX_SIZE_AS_USIZE>(siginfo_ref)?;
         let header = SignalInfoHeader::read_from_bytes(&siginfo_mem[..SI_HEADER_SIZE]).unwrap();
-        let sifields_offset = if current_task.is_arch32() {
-            std::mem::offset_of!(
-                uapi::arch32::siginfo_t,
-                __bindgen_anon_1.__bindgen_anon_1._sifields
-            )
-        } else {
-            std::mem::offset_of!(uapi::siginfo_t, __bindgen_anon_1.__bindgen_anon_1._sifields)
-        };
+        let sifields_offset =
+            std::mem::offset_of!(uapi::siginfo_t, __bindgen_anon_1.__bindgen_anon_1._sifields);
         let mut data = [0u8; SI_DETAIL_SIZE];
         let payload = &siginfo_mem[sifields_offset..];
         data[..payload.len()].copy_from_slice(payload);
-        if current_task.is_arch32() && header.code < 0 {
-            data[std::mem::size_of::<uapi::arch32::__sifields__bindgen_ty_3>()..].fill(0);
-        }
         Ok(Self { header, data, sender: Some(current_task.weak_task()) })
     }
 
@@ -836,65 +813,30 @@ impl SignalInfo {
     pub fn write<MA: MemoryAccessor>(
         &self,
         ma: &MA,
-        addr: MultiArchUserRef<uapi::siginfo_t, uapi::arch32::siginfo_t>,
+        addr: UserRef<uapi::siginfo_t>,
     ) -> Result<(), Errno> {
-        if addr.is_arch32() {
-            ma.write_memory(addr.addr(), &self.as_siginfo32_bytes()?)?;
-        } else {
-            ma.write_memory(addr.addr(), &self.as_siginfo64_bytes()?)?;
-        }
+        ma.write_memory(addr.addr(), &self.as_siginfo_bytes()?)?;
         Ok(())
     }
 
     /// Zeroes out a `siginfo_t` at the given user address.
-    pub fn zero<MA: MemoryAccessor>(
-        ma: &MA,
-        addr: MultiArchUserRef<uapi::siginfo_t, uapi::arch32::siginfo_t>,
-    ) -> Result<(), Errno> {
-        let size = if addr.is_arch32() {
-            std::mem::size_of::<uapi::arch32::siginfo_t>()
-        } else {
-            std::mem::size_of::<uapi::siginfo_t>()
-        };
+    pub fn zero<MA: MemoryAccessor>(ma: &MA, addr: UserRef<uapi::siginfo_t>) -> Result<(), Errno> {
+        let size = std::mem::size_of::<uapi::siginfo_t>();
         if ma.zero(addr.addr(), size)? != size {
             return error!(EFAULT);
         }
         Ok(())
     }
 
-    pub fn as_siginfo_bytes(
-        &self,
-        arch_width: ArchWidth,
-    ) -> Result<[u8; std::mem::size_of::<uapi::siginfo_t>()], Errno> {
-        const_assert!(
-            std::mem::size_of::<uapi::siginfo_t>()
-                >= std::mem::size_of::<uapi::arch32::siginfo_t>()
-        );
-        if arch_width.is_arch32() {
-            let mut result = [0_u8; std::mem::size_of::<uapi::siginfo_t>()];
-            result[..std::mem::size_of::<uapi::arch32::siginfo_t>()]
-                .copy_from_slice(&self.as_siginfo32_bytes()?);
-            Ok(result)
-        } else {
-            self.as_siginfo64_bytes()
-        }
+    // TODO(tbodt): Add a bound requiring siginfo_t to be FromBytes. This will help ensure the
+    // Linux side won't get an invalid siginfo_t.
+    pub fn as_siginfo_bytes(&self) -> Result<[u8; std::mem::size_of::<uapi::siginfo_t>()], Errno> {
+        Ok(signal_info_as_siginfo_bytes!(uapi, self))
     }
 
     /// Returns true if the signal was sent by the given task.
     pub fn is_sent_by(&self, weak_task: &Weak<Task>) -> bool {
         self.sender.as_ref().map_or(false, |sender| Weak::ptr_eq(sender, weak_task))
-    }
-
-    // TODO(tbodt): Add a bound requiring siginfo_t to be FromBytes. This will help ensure the
-    // Linux side won't get an invalid siginfo_t.
-    fn as_siginfo64_bytes(&self) -> Result<[u8; std::mem::size_of::<uapi::siginfo_t>()], Errno> {
-        Ok(signal_info_as_siginfo_bytes!(uapi, self))
-    }
-
-    fn as_siginfo32_bytes(
-        &self,
-    ) -> Result<[u8; std::mem::size_of::<uapi::arch32::siginfo_t>()], Errno> {
-        Ok(signal_info_as_siginfo_bytes!(uapi::arch32, self))
     }
 }
 
@@ -1203,7 +1145,7 @@ mod test {
                 CLD_EXITED as i32,
                 SignalDetail::SIGCHLD { pid: PidEntry::new_for_test(123), uid: 456, status: 2 }
             )
-            .as_siginfo64_bytes()
+            .as_siginfo_bytes()
             .expect("as_siginfo_bytes"),
             sigchld_bytes.as_slice()
         );

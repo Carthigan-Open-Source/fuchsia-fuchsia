@@ -44,8 +44,5 @@ rustc_library("starnix_syscalls") {
     "//src/starnix/modules/*",
   ]
   with_unit_tests = true
-  deps = [
-    "//src/starnix/lib/starnix_types",
-    "//src/starnix/lib/starnix_uapi",
-  ]
+  deps = [ "//src/starnix/lib/starnix_uapi" ]
 }

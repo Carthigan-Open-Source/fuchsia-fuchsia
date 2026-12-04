@@ -28,8 +28,6 @@ use starnix_syscalls::{SyscallArg, SyscallResult};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::signals::{SIGKILL, SIGSYS};
-#[cfg(target_arch = "aarch64")]
-use starnix_uapi::user_address::ArchSpecific;
 use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
@@ -52,8 +50,6 @@ use starnix_uapi::__NR_clock_gettime;
 use starnix_uapi::__NR_gettimeofday;
 #[cfg(target_arch = "aarch64")]
 use starnix_uapi::AUDIT_ARCH_AARCH64;
-#[cfg(target_arch = "aarch64")]
-use starnix_uapi::AUDIT_ARCH_ARM;
 
 #[cfg(target_arch = "x86_64")]
 use starnix_uapi::__NR_clock_gettime;
@@ -322,18 +318,10 @@ impl Drop for SeccompFilterContainer {
     }
 }
 
-fn make_seccomp_data(
-    #[allow(unused_variables)] current_task: &CurrentTask,
-    syscall: &Syscall,
-    ip: u64,
-) -> seccomp_data {
-    #[cfg(target_arch = "aarch64")]
-    let arch_val = if current_task.is_arch32() { AUDIT_ARCH_ARM } else { NATIVE_AUDIT_ARCH };
-    #[cfg(not(target_arch = "aarch64"))]
-    let arch_val = NATIVE_AUDIT_ARCH;
+fn make_seccomp_data(syscall: &Syscall, ip: u64) -> seccomp_data {
     seccomp_data {
         nr: syscall.decl.number as i32,
-        arch: arch_val,
+        arch: NATIVE_AUDIT_ARCH,
         instruction_pointer: ip,
         args: [
             syscall.arg0.raw(),
@@ -418,16 +406,14 @@ impl SeccompFilterContainer {
         }
         #[cfg(target_arch = "aarch64")]
         #[allow(non_upper_case_globals)]
-        if !current_task.is_arch32() {
-            if syscall.decl.number as u32 == __NR_clock_gettime
-                || syscall.decl.number as u32 == __NR_clock_getres
-            {
-                if is_vdso_clock(syscall.arg0.raw()) {
-                    return r;
-                }
-            } else if let __NR_gettimeofday = syscall.decl.number as u32 {
+        if syscall.decl.number as u32 == __NR_clock_gettime
+            || syscall.decl.number as u32 == __NR_clock_getres
+        {
+            if is_vdso_clock(syscall.arg0.raw()) {
                 return r;
             }
+        } else if let __NR_gettimeofday = syscall.decl.number as u32 {
+            return r;
         }
         #[cfg(target_arch = "riscv64")]
         #[allow(non_upper_case_globals)]
@@ -438,7 +424,6 @@ impl SeccompFilterContainer {
         }
 
         let data = make_seccomp_data(
-            current_task,
             syscall,
             current_task.thread_state.registers.instruction_pointer_register(),
         );
@@ -658,8 +643,7 @@ impl SeccompState {
                 #[cfg(target_arch = "x86_64")]
                 let arch_val = AUDIT_ARCH_X86_64;
                 #[cfg(target_arch = "aarch64")]
-                let arch_val =
-                    if current_task.is_arch32() { AUDIT_ARCH_ARM } else { AUDIT_ARCH_AARCH64 };
+                let arch_val = AUDIT_ARCH_AARCH64;
                 #[cfg(target_arch = "riscv64")]
                 let arch_val = AUDIT_ARCH_RISCV64;
 
@@ -698,7 +682,6 @@ impl SeccompState {
                             pid: current_task.tid.id as u32,
                             flags: 0,
                             data: make_seccomp_data(
-                                current_task,
                                 syscall,
                                 current_task.thread_state.registers.instruction_pointer_register(),
                             ),

@@ -379,8 +379,8 @@ impl FileOps for DevTun {
                 security::check_task_capable(current_task, CAP_NET_ADMIN)?;
                 security::check_tun_dev_create_access(current_task)?;
                 log_info!("handling TUNSETIFF for /dev/tun");
-                let user_addr = IfReqPtr::new(current_task, arg);
-                let in_ifreq = current_task.read_multi_arch_object(user_addr)?;
+                let user_addr = IfReqPtr::from(arg);
+                let in_ifreq = current_task.read_object(user_addr)?;
 
                 let name = in_ifreq.name_as_str()?.to_string();
 

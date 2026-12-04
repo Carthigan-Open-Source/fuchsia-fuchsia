@@ -24,9 +24,7 @@ use starnix_uapi::errors::{EEXIST, EINPROGRESS, Errno};
 use starnix_uapi::file_mode::FileMode;
 use starnix_uapi::math::round_up_to_increment;
 use starnix_uapi::open_flags::OpenFlags;
-use starnix_uapi::user_address::{
-    ArchSpecific, MappingMultiArchUserRef, MultiArchUserRef, UserAddress, UserRef,
-};
+use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::user_value::UserValue;
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
@@ -35,14 +33,10 @@ use starnix_uapi::{
 };
 use std::ops::DerefMut;
 
-uapi::check_arch_independent_layout! {
-    socklen_t {}
-}
-
 /// A `msghdr` can be augmented with a `UserBuffer`. In that case, the `UserBuffer` is used for
 /// the I/O, instead of the `iovec` fields from the `msghdr`.
 pub type WithAlternateBuffer<T> = Augmented<T, UserBuffer>;
-pub type MsgHdrPtr = MappingMultiArchUserRef<MsgHdr, uapi::msghdr, uapi::arch32::msghdr>;
+pub type MsgHdrPtr = UserRef<uapi::msghdr>;
 
 #[derive(Debug, Clone)]
 pub struct MsgHdr {
@@ -78,7 +72,7 @@ impl From<WithAlternateBuffer<MsgHdr>> for MsgHdrRef {
     }
 }
 
-pub type MMsgHdrPtr = MappingMultiArchUserRef<MMsgHdr, uapi::mmsghdr, uapi::arch32::mmsghdr>;
+pub type MMsgHdrPtr = UserRef<uapi::mmsghdr>;
 
 pub struct MMsgHdr {
     hdr: MsgHdr,
@@ -102,7 +96,7 @@ uapi::arch_map_data! {
     }
 }
 
-pub type CMsgHdrPtr = MultiArchUserRef<uapi::cmsghdr, uapi::arch32::cmsghdr>;
+pub type CMsgHdrPtr = UserRef<uapi::cmsghdr>;
 
 pub fn sys_socket(
     current_task: &CurrentTask,
@@ -568,14 +562,18 @@ fn recvmsg_internal(
     deadline: Option<zx::MonotonicInstant>,
 ) -> Result<usize, Errno> {
     let mut message_header = match *user_message_header {
-        MsgHdrRef::Ptr(ptr) => current_task.read_multi_arch_object(ptr)?.into(),
+        MsgHdrRef::Ptr(ptr) => {
+            MsgHdr::try_from(current_task.read_object(ptr)?).map_err(|_| errno!(EINVAL))?.into()
+        }
         MsgHdrRef::Value(ref value) => value.clone(),
     };
     let result =
         recvmsg_internal_with_header(current_task, file, message_header.as_mut(), flags, deadline)?;
     match *user_message_header {
         MsgHdrRef::Ptr(ptr) => {
-            current_task.write_multi_arch_object(ptr, message_header.extract())?;
+            let message_header =
+                uapi::msghdr::try_from(message_header.extract()).map_err(|_| errno!(EINVAL))?;
+            current_task.write_object(ptr, &message_header)?;
         }
         MsgHdrRef::Value(ref mut value) => {
             *value.deref_mut() = message_header.extract();
@@ -609,10 +607,10 @@ fn recvmsg_internal_with_header(
         if message_header.control.is_null() { 0 } else { message_header.control_len };
 
     let mut cmsg_bytes_written = 0;
-    let header_size = CMsgHdrPtr::size_of_object_for(current_task);
+    let header_size = std::mem::size_of::<uapi::cmsghdr>();
 
     for ancillary_data in info.ancillary_data {
-        if ancillary_data.total_size(current_task) == 0 {
+        if ancillary_data.total_size() == 0 {
             // Skip zero-byte ancillary data on the receiving end. Not doing this trips this
             // assert:
             // https://cs.android.com/android/platform/superproject/+/master:system/libbase/cmsg.cpp;l=144;drc=15ec2c7a23cda814351a064a345a8270ed8c83ab
@@ -620,7 +618,7 @@ fn recvmsg_internal_with_header(
         }
 
         // Calculate the offset where the current message will be written, after alignment.
-        let aligned_offset = cmsg_align(current_task, cmsg_bytes_written)?;
+        let aligned_offset = cmsg_align(cmsg_bytes_written)?;
         let space_available = cmsg_buffer_size.saturating_sub(aligned_offset);
 
         if space_available < header_size {
@@ -639,10 +637,8 @@ fn recvmsg_internal_with_header(
         // Write the message at the aligned offset.
         current_task.write_memory((message_header.control + aligned_offset)?, &conversion.bytes)?;
         // Update the total bytes written to the end of this message.
-        cmsg_bytes_written = std::cmp::min(
-            cmsg_align(current_task, aligned_offset + conversion.bytes.len())?,
-            cmsg_buffer_size,
-        );
+        cmsg_bytes_written =
+            std::cmp::min(cmsg_align(aligned_offset + conversion.bytes.len())?, cmsg_buffer_size);
     }
 
     message_header.control_len = cmsg_bytes_written;
@@ -721,14 +717,15 @@ pub fn sys_recvmmsg(
     let deadline = if user_timeout.is_null() {
         None
     } else {
-        let ts = current_task.read_multi_arch_object(user_timeout)?;
+        let ts = current_task.read_object(user_timeout)?;
         Some(zx::MonotonicInstant::after(duration_from_timespec(ts)?))
     };
 
     let mut index = 0usize;
     while index < vlen as usize {
         let current_ptr = user_mmsgvec.at(index)?;
-        let mut current_mmsghdr = current_task.read_multi_arch_object(current_ptr)?;
+        let mut current_mmsghdr = MMsgHdr::try_from(current_task.read_object(current_ptr)?)
+            .map_err(|_| errno!(EINVAL))?;
         match recvmsg_internal_with_header(
             current_task,
             &file,
@@ -744,7 +741,9 @@ pub fn sys_recvmmsg(
             }
             Ok(bytes_read) => {
                 current_mmsghdr.len = bytes_read;
-                current_task.write_multi_arch_object(current_ptr, current_mmsghdr)?;
+                let current_mmsghdr =
+                    uapi::mmsghdr::try_from(current_mmsghdr).map_err(|_| errno!(EINVAL))?;
+                current_task.write_object(current_ptr, &current_mmsghdr)?;
             }
         }
         index += 1;
@@ -799,7 +798,8 @@ fn sendmsg_internal(
     user_message_header: MsgHdrPtr,
     flags: u32,
 ) -> Result<usize, Errno> {
-    let message_header = current_task.read_multi_arch_object(user_message_header)?;
+    let message_header = MsgHdr::try_from(current_task.read_object(user_message_header)?)
+        .map_err(|_| errno!(EINVAL))?;
     sendmsg_internal_with_header(current_task, file, &message_header, flags)
 }
 
@@ -825,15 +825,14 @@ fn sendmsg_internal_with_header(
     let socket_ops = file.downcast_file::<SocketFile>().unwrap();
     let mut next_message_offset: usize = 0;
     let mut ancillary_data = Vec::new();
-    let header_size = CMsgHdrPtr::size_of_object_for(current_task);
+    let header_size = std::mem::size_of::<uapi::cmsghdr>();
     loop {
         let space = message_header.control_len.saturating_sub(next_message_offset);
         if space < header_size {
             break;
         }
-        let cmsg_ref =
-            CMsgHdrPtr::new(current_task, (message_header.control + next_message_offset)?);
-        let cmsg = current_task.read_multi_arch_object(cmsg_ref)?;
+        let cmsg_ref = CMsgHdrPtr::new((message_header.control + next_message_offset)?);
+        let cmsg = current_task.read_object(cmsg_ref)?;
         // If the message header is not long enough to fit the required fields of the
         // control data, or exceeds the remaining control buffer, return EINVAL.
         let cmsg_len = cmsg.cmsg_len as usize;
@@ -845,7 +844,7 @@ fn sendmsg_internal_with_header(
         let next_data_offset = next_message_offset + header_size;
         let data = current_task
             .read_memory_to_vec((message_header.control + next_data_offset)?, data_size)?;
-        next_message_offset += cmsg_align(current_task, header_size + data.len())?;
+        next_message_offset += cmsg_align(header_size + data.len())?;
 
         let Some(data) = AncillaryData::from_cmsg(
             current_task,
@@ -855,7 +854,7 @@ fn sendmsg_internal_with_header(
         else {
             continue;
         };
-        if data.total_size(current_task) == 0 {
+        if data.total_size() == 0 {
             continue;
         }
         ancillary_data.push(data);
@@ -912,7 +911,8 @@ pub fn sys_sendmmsg(
     let mut index = 0usize;
     while index < vlen as usize {
         let current_ptr = user_mmsgvec.at(index)?;
-        let mut current_mmsghdr = current_task.read_multi_arch_object(current_ptr)?;
+        let mut current_mmsghdr = MMsgHdr::try_from(current_task.read_object(current_ptr)?)
+            .map_err(|_| errno!(EINVAL))?;
         match sendmsg_internal_with_header(current_task, &file, &current_mmsghdr.hdr, flags) {
             Err(error) => {
                 if index == 0 {
@@ -922,7 +922,9 @@ pub fn sys_sendmmsg(
             }
             Ok(bytes_read) => {
                 current_mmsghdr.len = bytes_read;
-                current_task.write_multi_arch_object(current_ptr, current_mmsghdr)?;
+                let current_mmsghdr =
+                    uapi::mmsghdr::try_from(current_mmsghdr).map_err(|_| errno!(EINVAL))?;
+                current_task.write_object(current_ptr, &current_mmsghdr)?;
             }
         }
         index += 1;
@@ -1054,9 +1056,8 @@ pub fn sys_shutdown(current_task: &CurrentTask, fd: FdNumber, how: u32) -> Resul
     Ok(())
 }
 
-pub fn cmsg_align(current_task: &CurrentTask, value: usize) -> Result<usize, Errno> {
-    let alignment = if current_task.is_arch32() { 4 } else { 8 };
-    round_up_to_increment(value, alignment)
+pub fn cmsg_align(value: usize) -> Result<usize, Errno> {
+    round_up_to_increment(value, std::mem::align_of::<uapi::cmsghdr>())
 }
 
 #[cfg(test)]
@@ -1144,7 +1145,7 @@ mod tests {
                 MsgHdr {
                     name: UserAddress::NULL,
                     name_len: 0,
-                    iov: IOVecPtr::null(current_task),
+                    iov: IOVecPtr::default(),
                     iovlen: 0usize.into(),
                     control: UserAddress::NULL,
                     control_len: 64,
@@ -1180,7 +1181,7 @@ mod tests {
                 MsgHdr {
                     name: UserAddress::NULL,
                     name_len: 0,
-                    iov: IOVecPtr::null(current_task),
+                    iov: IOVecPtr::default(),
                     iovlen: 0usize.into(),
                     control: UserAddress::NULL,
                     control_len: 64,
@@ -1252,48 +1253,42 @@ mod tests {
                 )
                 .expect("write iov1");
 
-            let mmsg_ptr = MMsgHdrPtr::new(current_task, mmsg_addr);
+            let mmsg_ptr = MMsgHdrPtr::new(mmsg_addr);
             for (idx, iov_addr) in [(0, iov0_addr), (1, iov1_addr)] {
+                let mmsg = uapi::mmsghdr::try_from(MMsgHdr {
+                    hdr: MsgHdr {
+                        name: UserAddress::NULL,
+                        name_len: 0,
+                        iov: IOVecPtr::new(iov_addr),
+                        iovlen: 1usize.into(),
+                        control: UserAddress::NULL,
+                        control_len: 64,
+                        flags: u32::MAX,
+                    },
+                    len: 0,
+                })
+                .expect("mmsghdr");
                 current_task
-                    .write_multi_arch_object(
-                        mmsg_ptr.at(idx).expect("mmsg at"),
-                        MMsgHdr {
-                            hdr: MsgHdr {
-                                name: UserAddress::NULL,
-                                name_len: 0,
-                                iov: IOVecPtr::new(current_task, iov_addr),
-                                iovlen: 1usize.into(),
-                                control: UserAddress::NULL,
-                                control_len: 64,
-                                flags: u32::MAX,
-                            },
-                            len: 0,
-                        },
-                    )
+                    .write_object(mmsg_ptr.at(idx).expect("mmsg at"), &mmsg)
                     .expect("write mmsghdr");
             }
 
             assert_eq!(
-                sys_recvmmsg(
-                    current_task,
-                    dgram_rx_fd,
-                    mmsg_ptr,
-                    2,
-                    0,
-                    TimeSpecPtr::null(current_task),
-                ),
+                sys_recvmmsg(current_task, dgram_rx_fd, mmsg_ptr, 2, 0, TimeSpecPtr::default()),
                 Ok(2)
             );
-            let mmsg0 = current_task
-                .read_multi_arch_object(mmsg_ptr.at(0).expect("mmsg0"))
-                .expect("read mmsg0");
+            let mmsg0 = MMsgHdr::try_from(
+                current_task.read_object(mmsg_ptr.at(0).expect("mmsg0")).expect("read mmsg0"),
+            )
+            .expect("mmsg0 conversion");
             assert_eq!(mmsg0.len, 3);
             assert_eq!(mmsg0.hdr.control_len, 0);
             assert_eq!(mmsg0.hdr.flags, 0);
 
-            let mmsg1 = current_task
-                .read_multi_arch_object(mmsg_ptr.at(1).expect("mmsg1"))
-                .expect("read mmsg1");
+            let mmsg1 = MMsgHdr::try_from(
+                current_task.read_object(mmsg_ptr.at(1).expect("mmsg1")).expect("read mmsg1"),
+            )
+            .expect("mmsg1 conversion");
             assert_eq!(mmsg1.len, 3);
             assert_eq!(mmsg1.hdr.control_len, 0);
             assert_eq!(mmsg1.hdr.flags, MSG_CTRUNC);

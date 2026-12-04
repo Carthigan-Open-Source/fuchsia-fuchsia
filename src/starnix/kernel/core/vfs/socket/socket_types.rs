@@ -18,35 +18,6 @@ use zerocopy::{FromBytes, IntoBytes};
 
 pub use syncio::ZxioShutdownFlags as SocketShutdownFlags;
 
-uapi::check_arch_independent_layout! {
-    __kernel_sa_family_t {}
-
-    sockaddr_storage {}
-
-    sockaddr {
-        sa_family,
-        sa_data,
-    }
-
-    sockaddr_in {
-        sin_family,
-        sin_port,
-        sin_addr,
-    }
-
-    sockaddr_in6 {
-        sin6_family,
-        sin6_port,
-        sin6_flowinfo,
-        sin6_addr,
-        sin6_scope_id
-    }
-
-    in_addr {
-        s_addr,
-    }
-}
-
 bitflags! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct SocketMessageFlags: u32 {

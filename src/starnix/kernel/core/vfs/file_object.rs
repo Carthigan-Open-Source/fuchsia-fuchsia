@@ -27,7 +27,6 @@ use starnix_lifecycle::{ObjectReleaser, ReleaserAction};
 use starnix_rcu::RcuAtomic;
 use starnix_types::ownership::ReleaseGuard;
 use starnix_uapi::mount_flags::MountFlags;
-use starnix_uapi::user_address::ArchSpecific;
 
 use fidl::endpoints::ProtocolMarker as _;
 use fuchsia_rcu::rcu_drop;
@@ -998,18 +997,6 @@ pub use fileops_impl_seekless;
 pub use fileops_impl_unbounded_seek;
 pub const AES256_KEY_SIZE: usize = 32;
 
-pub fn canonicalize_ioctl_request(current_task: &CurrentTask, request: u32) -> u32 {
-    if current_task.is_arch32() {
-        match request {
-            uapi::arch32::FS_IOC_GETFLAGS => uapi::FS_IOC_GETFLAGS,
-            uapi::arch32::FS_IOC_SETFLAGS => uapi::FS_IOC_SETFLAGS,
-            _ => request,
-        }
-    } else {
-        request
-    }
-}
-
 /// Universal VFS ioctl dispatcher for [`FileObject`].
 ///
 /// Handles generic file system ioctls (such as non-blocking mode toggles, block size queries,
@@ -1023,7 +1010,7 @@ pub fn default_vfs_ioctl(
     request: u32,
     arg: SyscallArg,
 ) -> Result<Option<SyscallResult>, Errno> {
-    match canonicalize_ioctl_request(current_task, request) {
+    match request {
         FIGETBSZ if file.node().is_reg() || file.node().is_dir() => {
             let blocksize = file.node().stat(current_task)?.st_blksize;
             current_task.write_object(arg.into(), &blocksize)?;

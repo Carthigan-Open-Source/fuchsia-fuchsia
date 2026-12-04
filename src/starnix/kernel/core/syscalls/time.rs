@@ -18,7 +18,7 @@ use starnix_types::time::{
 };
 use starnix_uapi::auth::CAP_WAKE_ALARM;
 use starnix_uapi::errors::{EINTR, Errno};
-use starnix_uapi::user_address::{MultiArchUserRef, UserRef};
+use starnix_uapi::user_address::UserRef;
 use starnix_uapi::{
     CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE,
     CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_ALARM,
@@ -30,11 +30,11 @@ use zx::{
     Task as _, {self as zx},
 };
 
-pub type TimeSpecPtr = MultiArchUserRef<uapi::timespec, uapi::arch32::timespec>;
-pub type ITimerSpecPtr = MultiArchUserRef<uapi::itimerspec, uapi::arch32::itimerspec>;
-pub type ITimerValPtr = MultiArchUserRef<uapi::itimerval, uapi::arch32::itimerval>;
-pub type TimeValPtr = MultiArchUserRef<uapi::timeval, uapi::arch32::timeval>;
-type TimeZonePtr = MultiArchUserRef<uapi::timezone, uapi::arch32::timezone>;
+pub type TimeSpecPtr = UserRef<uapi::timespec>;
+pub type ITimerSpecPtr = UserRef<uapi::itimerspec>;
+pub type ITimerValPtr = UserRef<uapi::itimerval>;
+pub type TimeValPtr = UserRef<uapi::timeval>;
+type TimeZonePtr = UserRef<uapi::timezone>;
 
 fn get_clock_res(current_task: &CurrentTask, which_clock: i32) -> Result<timespec, Errno> {
     match which_clock as u32 {
@@ -68,7 +68,7 @@ pub fn sys_clock_getres(
         return Ok(());
     }
     let tv = get_clock_res(current_task, which_clock)?;
-    current_task.write_multi_arch_object(tp_addr, tv)?;
+    current_task.write_object(tp_addr, &tv)?;
     Ok(())
 }
 
@@ -96,7 +96,7 @@ pub fn sys_clock_gettime(
     tp_addr: TimeSpecPtr,
 ) -> Result<(), Errno> {
     let tv = get_clock_gettime(current_task, which_clock)?;
-    current_task.write_multi_arch_object(tp_addr, tv)?;
+    current_task.write_object(tp_addr, &tv)?;
     Ok(())
 }
 
@@ -107,7 +107,7 @@ pub fn sys_gettimeofday(
 ) -> Result<(), Errno> {
     if !user_tv.is_null() {
         let tv = timeval_from_time(utc_now());
-        current_task.write_multi_arch_object(user_tv, tv)?;
+        current_task.write_object(user_tv, &tv)?;
     }
     if !user_tz.is_null() {
         // Return early if the user passes an obviously invalid pointer. This check is not a guarantee.
@@ -128,7 +128,7 @@ pub fn sys_settimeofday(
     const MAX_TZ_MINUTESWEST: i32 = 15 * 60;
 
     let utc_now_nanos = if !user_tv.is_null() {
-        let tv = current_task.read_multi_arch_object(user_tv)?;
+        let tv = current_task.read_object(user_tv)?;
         if tv.tv_sec < 0 || !(0..USEC_PER_SEC).contains(&tv.tv_usec) {
             return error!(EINVAL);
         }
@@ -145,8 +145,7 @@ pub fn sys_settimeofday(
         None
     };
 
-    let tz =
-        if !user_tz.is_null() { Some(current_task.read_multi_arch_object(user_tz)?) } else { None };
+    let tz = if !user_tz.is_null() { Some(current_task.read_object(user_tz)?) } else { None };
 
     security::check_settime_access(current_task)?;
 
@@ -231,7 +230,7 @@ pub fn sys_clock_nanosleep(
         _ => return error!(ENOTSUP),
     }
 
-    let request = current_task.read_multi_arch_object(user_request)?;
+    let request = current_task.read_object(user_request)?;
     log_trace!("clock_nanosleep({}, {}, {:?})", which_clock, flags, request);
 
     if timespec_is_zero(request) {
@@ -329,7 +328,7 @@ fn clock_nanosleep_boot_with_deadline(
                     GenericDuration::from_nanos(0),
                     remaining,
                 ));
-                current_task.write_multi_arch_object(user_remaining, remaining)?;
+                current_task.write_object(user_remaining, &remaining)?;
             }
             current_task.set_syscall_restart_func(move |current_task| {
                 clock_nanosleep_boot_with_deadline(
@@ -428,17 +427,14 @@ fn get_dynamic_clock(current_task: &CurrentTask, which_clock: i32) -> Result<i64
 pub fn sys_timer_create(
     current_task: &CurrentTask,
     clock_id: ClockId,
-    event: MultiArchUserRef<uapi::sigevent, uapi::arch32::sigevent>,
+    event: UserRef<uapi::sigevent>,
     timerid: UserRef<TimerId>,
 ) -> Result<(), Errno> {
     if clock_id >= MAX_CLOCKS as TimerId {
         return error!(EINVAL);
     }
-    let user_event = if event.addr().is_null() {
-        None
-    } else {
-        Some(current_task.read_multi_arch_object(event)?)
-    };
+    let user_event =
+        if event.addr().is_null() { None } else { Some(current_task.read_object(event)?) };
 
     let mut checked_signal_event: Option<SignalEvent> = None;
     let thread_group = current_task.thread_group();
@@ -495,7 +491,7 @@ pub fn sys_timer_gettime(
     curr_value: ITimerSpecPtr,
 ) -> Result<(), Errno> {
     let timers = &current_task.thread_group().timers;
-    current_task.write_multi_arch_object(curr_value, timers.get_time(id)?)?;
+    current_task.write_object(curr_value, &timers.get_time(id)?)?;
     Ok(())
 }
 
@@ -513,19 +509,19 @@ pub fn sys_timer_settime(
     if user_new_value.is_null() {
         return error!(EINVAL);
     }
-    let new_value = current_task.read_multi_arch_object(user_new_value)?;
+    let new_value = current_task.read_object(user_new_value)?;
 
     // Return early if the user passes an obviously invalid pointer. This avoids changing the timer
     // settings for common pointer errors.
     if !user_old_value.is_null() {
-        current_task.write_multi_arch_object(user_old_value, Default::default())?;
+        current_task.write_object(user_old_value, &Default::default())?;
     }
 
     let old_value =
         current_task.thread_group().timers.set_time(current_task, id, flags, new_value)?;
 
     if !user_old_value.is_null() {
-        current_task.write_multi_arch_object(user_old_value, old_value)?;
+        current_task.write_object(user_old_value, &old_value)?;
     }
     Ok(())
 }
@@ -536,7 +532,7 @@ pub fn sys_getitimer(
     user_curr_value: ITimerValPtr,
 ) -> Result<(), Errno> {
     let remaining = current_task.thread_group().get_itimer(which)?;
-    current_task.write_multi_arch_object(user_curr_value, remaining)?;
+    current_task.write_object(user_curr_value, &remaining)?;
     Ok(())
 }
 
@@ -546,12 +542,12 @@ pub fn sys_setitimer(
     user_new_value: ITimerValPtr,
     user_old_value: ITimerValPtr,
 ) -> Result<(), Errno> {
-    let new_value = current_task.read_multi_arch_object(user_new_value)?;
+    let new_value = current_task.read_object(user_new_value)?;
 
     let old_value = current_task.thread_group().set_itimer(current_task, which, new_value)?;
 
     if !user_old_value.is_null() {
-        current_task.write_multi_arch_object(user_old_value, old_value)?;
+        current_task.write_object(user_old_value, &old_value)?;
     }
 
     Ok(())
@@ -617,7 +613,7 @@ mod test {
             // nanosleep will be interrupted by the current thread and should not fail with EFAULT
             // because the remainder pointer is null.
             assert_eq!(
-                sys_nanosleep(current_task, address_ptr.into(), UserRef::default().into()),
+                sys_nanosleep(current_task, address_ptr, UserRef::default()),
                 error!(ERESTART_RESTARTBLOCK)
             );
 
@@ -644,8 +640,7 @@ mod test {
 
             let remaining = UserRef::new(UserAddress::default());
 
-            super::clock_nanosleep_relative_to_utc(current_task, tv, false, remaining.into())
-                .unwrap();
+            super::clock_nanosleep_relative_to_utc(current_task, tv, false, remaining).unwrap();
             let elapsed = test_clock.read().unwrap() - before;
             assert!(elapsed >= UtcDuration::from_seconds(1));
         })
@@ -694,8 +689,7 @@ mod test {
                 })
                 .unwrap();
 
-            let result =
-                super::clock_nanosleep_relative_to_utc(current_task, tv, false, remaining.into());
+            let result = super::clock_nanosleep_relative_to_utc(current_task, tv, false, remaining);
 
             // We can't know deterministically if our interrupter thread will be able to interrupt our sleep.
             // If it did, result should be ERESTART_RESTARTBLOCK and |remaining| will be populated.

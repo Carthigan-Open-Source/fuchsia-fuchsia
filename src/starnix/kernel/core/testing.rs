@@ -30,18 +30,16 @@ use fuchsia_async::LocalExecutor;
 use selinux::SecurityServer;
 use starnix_syscalls::{SyscallArg, SyscallResult};
 use starnix_task_command::TaskCommand;
-use starnix_types::arch::ArchWidth;
 use starnix_types::vfs::default_statfs;
 use starnix_uapi::auth::{Credentials, FsCred};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::open_flags::OpenFlags;
-use starnix_uapi::user_address::{ArchSpecific, UserAddress};
+use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, errno, error, statfs};
 use std::ffi::CString;
 use std::future::Future;
 use std::mem::MaybeUninit;
-use std::ops::Deref;
 use std::sync::{Arc, mpsc};
 use zerocopy::{Immutable, IntoBytes};
 
@@ -286,13 +284,11 @@ fn create_test_kernel(options: TestKernelOptions) -> Arc<Kernel> {
     .expect("failed to create kernel")
 }
 
-/// Initializes a 64-bit address-space for the specified `task`.
+/// Initializes an address-space for the specified `task`.
 fn create_test_mm(task: &Task) -> Result<Arc<MemoryManager>, Errno> {
-    let arch_width = ArchWidth::Arch64;
-    let mm =
-        MemoryManager::new_for_test(task.thread_group().root_vmar.unowned(), ArchWidth::Arch64);
-    let fake_executable_addr = mm.get_random_base_for_executable(arch_width, 0)?;
-    mm.initialize_brk_origin(arch_width, fake_executable_addr)?;
+    let mm = MemoryManager::new_for_test(task.thread_group().root_vmar.unowned());
+    let fake_executable_addr = mm.get_random_base_for_executable(0)?;
+    mm.initialize_brk_origin(fake_executable_addr)?;
     task.running_state()?.mm.update(mm.clone());
     Ok(mm)
 }
@@ -658,12 +654,6 @@ impl std::borrow::Borrow<CurrentTask> for AutoReleasableTask {
 impl std::convert::AsRef<CurrentTask> for AutoReleasableTask {
     fn as_ref(&self) -> &CurrentTask {
         AutoReleasableTask::as_ref(self)
-    }
-}
-
-impl ArchSpecific for AutoReleasableTask {
-    fn is_arch32(&self) -> bool {
-        self.deref().is_arch32()
     }
 }
 

@@ -362,7 +362,7 @@ impl IoOperation {
                 length: control_block.aio_nbytes as usize,
             }],
             OpType::PReadV | OpType::PWriteV => {
-                let iovec_addr = IOVecPtr::new(current_task, control_block.aio_buf);
+                let iovec_addr = IOVecPtr::new(control_block.aio_buf.into());
                 let count: i32 = control_block.aio_nbytes.try_into().map_err(|_| errno!(EINVAL))?;
                 current_task.read_iovec(iovec_addr, count.into())?
             }
@@ -822,7 +822,7 @@ mod tests {
     fn submit_blocked_read(current_task: &CurrentTask) -> BlockedReadAio {
         let user_buf = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
         let iocb_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
-        let iocb_ref = IocbPtr::new(current_task, iocb_addr);
+        let iocb_ref = IocbPtr::new(iocb_addr);
 
         let read_started = Arc::new(zx::Event::create());
         let file_released = Arc::new(zx::Event::create());
@@ -876,9 +876,9 @@ mod tests {
             current_task.write_memory(payload_buf, payload).expect("write user payload");
 
             let iocb_addr1 = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
-            let iocb_ref1 = IocbPtr::new(current_task, iocb_addr1);
+            let iocb_ref1 = IocbPtr::new(iocb_addr1);
             let iocb_addr2 = (iocb_addr1 + std::mem::size_of::<iocb>()).expect("iocb2 addr");
-            let iocb_ref2 = IocbPtr::new(current_task, iocb_addr2);
+            let iocb_ref2 = IocbPtr::new(iocb_addr2);
 
             let written = Arc::new(Mutex::new(Vec::new()));
             let write_file = Anon::new_private_file(
@@ -972,7 +972,7 @@ mod tests {
 
             let user_buf = map_memory(&child_task, UserAddress::default(), *PAGE_SIZE);
             let iocb_addr = map_memory(&child_task, UserAddress::default(), *PAGE_SIZE);
-            let iocb_ref = IocbPtr::new(&child_task, iocb_addr);
+            let iocb_ref = IocbPtr::new(iocb_addr);
 
             let read_started = Arc::new(zx::Event::create());
             let file_released = Arc::new(zx::Event::create());
@@ -1039,7 +1039,7 @@ mod tests {
             let payload = b"pread-after-submitting-thread-exit";
             let user_buf = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
             let iocb_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
-            let iocb_ref = IocbPtr::new(current_task, iocb_addr);
+            let iocb_ref = IocbPtr::new(iocb_addr);
 
             let unblock = Arc::new(zx::Event::create());
             let read_file = Anon::new_private_file(
@@ -1117,7 +1117,7 @@ mod tests {
                 .expect("write iovecs to user memory");
 
             let iocb_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
-            let iocb_ref = IocbPtr::new(current_task, iocb_addr);
+            let iocb_ref = IocbPtr::new(iocb_addr);
 
             let unblock = Arc::new(zx::Event::create());
             let read_file = Anon::new_private_file(
@@ -1218,7 +1218,7 @@ mod tests {
             let user_buf = map_memory(&child_task, UserAddress::default(), *PAGE_SIZE);
             external_mm_ref.write_memory(user_buf, payload).expect("write payload");
             let iocb_addr = map_memory(&child_task, UserAddress::default(), *PAGE_SIZE);
-            let iocb_ref = IocbPtr::new(&child_task, iocb_addr);
+            let iocb_ref = IocbPtr::new(iocb_addr);
 
             let write_started = Arc::new(zx::Event::create());
             let peer_closed = Arc::new(zx::Event::create());
@@ -1467,9 +1467,9 @@ mod tests {
             current_task.write_objects(UserRef::new(iovec_addr), &iovecs).expect("write iovecs");
 
             let iocb_addr1 = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
-            let iocb_ref1 = IocbPtr::new(current_task, iocb_addr1);
+            let iocb_ref1 = IocbPtr::new(iocb_addr1);
             let iocb_addr2 = (iocb_addr1 + std::mem::size_of::<iocb>()).expect("iocb2");
-            let iocb_ref2 = IocbPtr::new(current_task, iocb_addr2);
+            let iocb_ref2 = IocbPtr::new(iocb_addr2);
 
             let cb_pread = iocb {
                 aio_fildes: fd.raw() as u32,
@@ -1648,9 +1648,9 @@ mod tests {
                         .expect("write iovecs");
 
                     let iocb_addr1 = map_memory(child_task, UserAddress::default(), *PAGE_SIZE);
-                    let iocb_ref1 = IocbPtr::new(child_task, iocb_addr1);
+                    let iocb_ref1 = IocbPtr::new(iocb_addr1);
                     let iocb_addr2 = (iocb_addr1 + std::mem::size_of::<iocb>()).expect("iocb2");
-                    let iocb_ref2 = IocbPtr::new(child_task, iocb_addr2);
+                    let iocb_ref2 = IocbPtr::new(iocb_addr2);
 
                     let read_file = Anon::new_private_file(
                         child_task,
@@ -1820,10 +1820,7 @@ mod tests {
 
             let iocb_base = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
             let make_iocb_ref = |idx: usize| {
-                IocbPtr::new(
-                    current_task,
-                    (iocb_base + idx * std::mem::size_of::<iocb>()).expect("iocb addr"),
-                )
+                IocbPtr::new((iocb_base + idx * std::mem::size_of::<iocb>()).expect("iocb addr"))
             };
 
             let ctx_id = AioContext::create(current_task, 16).expect("create aio context");

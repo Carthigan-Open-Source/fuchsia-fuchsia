@@ -5,8 +5,8 @@
 use crate::execution::execute_task;
 use crate::mm::{DumpPolicy, MemoryAccessor, MemoryAccessorExt, PAGE_SIZE};
 use crate::ptrace::{
-    PR_SET_PTRACER_ANY, PR_SET_PTRACER_ANY_ARCH32, PtraceAllowedPtracers, PtraceAttachType,
-    PtraceOptions, ptrace_attach, ptrace_dispatch, ptrace_traceme,
+    PR_SET_PTRACER_ANY, PtraceAllowedPtracers, PtraceAttachType, PtraceOptions, ptrace_attach,
+    ptrace_dispatch, ptrace_traceme,
 };
 use crate::security;
 use crate::signals::syscalls::RUsagePtr;
@@ -32,10 +32,7 @@ use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::resource_limits::Resource;
 use starnix_uapi::signals::{Signal, UncheckedSignal};
 use starnix_uapi::syslog::SyslogAction;
-use starnix_uapi::user_address::{
-    ArchSpecific, MappingMultiArchUserRef, MultiArchUserRef, UserAddress, UserCString,
-    UserCStringPtr, UserRef,
-};
+use starnix_uapi::user_address::{UserAddress, UserCString, UserCStringPtr, UserRef};
 use starnix_uapi::{
     __user_cap_data_struct, __user_cap_header_struct, _LINUX_CAPABILITY_VERSION_1,
     _LINUX_CAPABILITY_VERSION_2, _LINUX_CAPABILITY_VERSION_3, AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW,
@@ -63,9 +60,8 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 #[cfg(target_arch = "aarch64")]
 use starnix_uapi::{PR_GET_TAGGED_ADDR_CTRL, PR_SET_TAGGED_ADDR_CTRL, PR_TAGGED_ADDR_ENABLE};
 
-pub type SockFProgPtr =
-    MappingMultiArchUserRef<SockFProg, uapi::sock_fprog, uapi::arch32::sock_fprog>;
-pub type SockFilterPtr = MultiArchUserRef<uapi::sock_filter, uapi::arch32::sock_filter>;
+pub type SockFProgPtr = UserRef<uapi::sock_fprog>;
+pub type SockFilterPtr = UserRef<uapi::sock_filter>;
 
 pub struct SockFProg {
     pub len: u32,
@@ -76,12 +72,6 @@ uapi::arch_map_data! {
     BidiTryFrom<SockFProg, sock_fprog> {
         len = len;
         filter = filter;
-    }
-}
-
-uapi::check_arch_independent_layout! {
-    sched_param {
-        sched_priority,
     }
 }
 
@@ -173,7 +163,7 @@ fn read_c_string_vector(
         // Account for the size of the pointer in the vector.
         *total_limit = total_limit.checked_sub(ptr_size).ok_or_else(|| errno!(E2BIG))?;
 
-        let user_string = mm.read_multi_arch_ptr(user_current)?;
+        let user_string = mm.read_object(user_current)?;
         if user_string.is_null() {
             return Ok(vector);
         }
@@ -778,8 +768,8 @@ impl Default for CpuSet {
     }
 }
 
-fn check_cpu_set_alignment(current_task: &CurrentTask, cpusetsize: u32) -> Result<(), Errno> {
-    let alignment = if current_task.is_arch32() { 4 } else { 8 };
+fn check_cpu_set_alignment(cpusetsize: u32) -> Result<(), Errno> {
+    let alignment = 8;
     if cpusetsize < alignment || cpusetsize % alignment != 0 {
         return error!(EINVAL);
     }
@@ -816,7 +806,7 @@ pub fn sys_sched_getaffinity(
         return error!(EINVAL);
     }
 
-    check_cpu_set_alignment(current_task, cpusetsize)?;
+    check_cpu_set_alignment(cpusetsize)?;
 
     let target_task = get_task_or_current(current_task, pid)?;
     security::check_task_getscheduler_access(current_task, &target_task)?;
@@ -840,7 +830,7 @@ pub fn sys_sched_setaffinity(
     }
     let target_task = get_task_or_current(current_task, pid)?;
 
-    check_cpu_set_alignment(current_task, cpusetsize)?;
+    check_cpu_set_alignment(cpusetsize)?;
 
     let mask_size = std::cmp::min(cpusetsize as usize, CPU_SET_SIZE);
     let mut mask = CpuSet::default();
@@ -1148,7 +1138,7 @@ pub fn sys_prctl(
             let name = if name_addr.is_null() {
                 None
             } else {
-                let name = UserCString::new(current_task, UserAddress::from(arg5));
+                let name = UserCString::new(UserAddress::from(arg5));
                 let name = current_task.read_c_string_to_vec(name, 256).map_err(|e| {
                     // An overly long name produces EINVAL and not ENAMETOOLONG in Linux 5.15.
                     if e.code == ENAMETOOLONG { errno!(EINVAL) } else { e }
@@ -1223,9 +1213,7 @@ pub fn sys_prctl(
             Ok(().into())
         }
         PR_SET_PTRACER => {
-            let allowed_ptracers = if arg2 == PR_SET_PTRACER_ANY
-                || (current_task.is_arch32() && arg2 == PR_SET_PTRACER_ANY_ARCH32)
-            {
+            let allowed_ptracers = if arg2 == PR_SET_PTRACER_ANY {
                 PtraceAllowedPtracers::Any
             } else if arg2 == 0 {
                 PtraceAllowedPtracers::None
@@ -1411,19 +1399,19 @@ pub fn sys_getrusage(
         ru_stime: timeval_from_duration(time_stats.system_time),
         ..rusage::default()
     };
-    current_task.write_multi_arch_object(user_usage, usage)?;
+    current_task.write_object(user_usage, &usage)?;
 
     Ok(())
 }
 
-type PrLimitRef = MultiArchUserRef<uapi::rlimit, uapi::arch32::rlimit>;
+type PrLimitRef = UserRef<uapi::rlimit>;
 
 pub fn sys_getrlimit(
     current_task: &CurrentTask,
     resource: u32,
     user_rlimit: PrLimitRef,
 ) -> Result<(), Errno> {
-    do_prlimit64(current_task, 0, resource, PrLimitRef::null(current_task), user_rlimit)
+    do_prlimit64(current_task, 0, resource, PrLimitRef::default(), user_rlimit)
 }
 
 pub fn sys_setrlimit(
@@ -1431,7 +1419,7 @@ pub fn sys_setrlimit(
     resource: u32,
     user_rlimit: PrLimitRef,
 ) -> Result<(), Errno> {
-    do_prlimit64(current_task, 0, resource, user_rlimit, PrLimitRef::null(current_task))
+    do_prlimit64(current_task, 0, resource, user_rlimit, PrLimitRef::default())
 }
 
 pub fn sys_prlimit64(
@@ -1441,25 +1429,16 @@ pub fn sys_prlimit64(
     new_limit_ref: UserRef<uapi::rlimit>,
     old_limit_ref: UserRef<uapi::rlimit>,
 ) -> Result<(), Errno> {
-    do_prlimit64::<uapi::rlimit>(
-        current_task,
-        pid,
-        user_resource,
-        new_limit_ref.into(),
-        old_limit_ref.into(),
-    )
+    do_prlimit64(current_task, pid, user_resource, new_limit_ref, old_limit_ref)
 }
 
-pub fn do_prlimit64<T>(
+pub fn do_prlimit64(
     current_task: &CurrentTask,
     pid: pid_t,
     user_resource: u32,
-    new_limit_ref: MultiArchUserRef<uapi::rlimit, T>,
-    old_limit_ref: MultiArchUserRef<uapi::rlimit, T>,
-) -> Result<(), Errno>
-where
-    T: FromBytes + IntoBytes + Immutable + From<uapi::rlimit> + Into<uapi::rlimit>,
-{
+    new_limit_ref: PrLimitRef,
+    old_limit_ref: PrLimitRef,
+) -> Result<(), Errno> {
     let target_task = get_task_or_current(current_task, pid)?;
 
     // To get or set the resource of a process other than itself, the caller must have either:
@@ -1490,7 +1469,7 @@ where
     let new_limit = if new_limit_ref.is_null() {
         None
     } else {
-        let new_limit = current_task.read_multi_arch_object(new_limit_ref)?;
+        let new_limit = current_task.read_object(new_limit_ref)?;
         if new_limit.rlim_cur > new_limit.rlim_max {
             return error!(EINVAL);
         }
@@ -1508,7 +1487,7 @@ where
         );
     }
     if !old_limit_ref.is_null() {
-        current_task.write_multi_arch_object(old_limit_ref, old_limit)?;
+        current_task.write_object(old_limit_ref, &old_limit)?;
     }
     Ok(())
 }
@@ -1665,13 +1644,15 @@ pub fn sys_seccomp(
             {
                 return error!(EINVAL);
             }
-            let fprog =
-                current_task.read_multi_arch_object(SockFProgPtr::new(current_task, args))?;
+            let fprog: SockFProg = current_task
+                .read_object(SockFProgPtr::new(args))?
+                .try_into()
+                .map_err(|_| errno!(EINVAL))?;
             if fprog.len > BPF_MAXINSNS || fprog.len == 0 {
                 return error!(EINVAL);
             }
             let code: Vec<sock_filter> =
-                current_task.read_multi_arch_objects_to_vec(fprog.filter, fprog.len as usize)?;
+                current_task.read_objects_to_vec(fprog.filter, fprog.len as usize)?;
 
             if !current_task.read().no_new_privs() {
                 security::check_task_capable(current_task, CAP_SYS_ADMIN)
@@ -2306,11 +2287,7 @@ mod tests {
         }
 
         fn assert_sve_regs(current_task: &CurrentTask, p_regs: &[u16; 16], ffr: u16) {
-            let ArchExtendedPstateStorage::State64(state) =
-                &current_task.thread_state.extended_pstate
-            else {
-                unreachable!()
-            };
+            let ArchExtendedPstateStorage(state) = &current_task.thread_state.extended_pstate;
             assert_eq!(state.get_arm64_p_regs(), p_regs);
             assert_eq!(state.get_arm64_ffr(), ffr);
         }
@@ -2319,16 +2296,7 @@ mod tests {
             // When SVE is not supported (`with_sve(false)`), both PR_SVE_GET_VL and PR_SVE_SET_VL
             // must fail with EINVAL.
             current_task.thread_state.extended_pstate =
-                ArchExtendedPstateStorage::State64(Box::new(ExtendedPstateState::with_sve(false)));
-            assert_eq!(sys_prctl(current_task, PR_SVE_GET_VL, 0, 0, 0, 0), error!(EINVAL));
-            assert_eq!(
-                sys_prctl(current_task, PR_SVE_SET_VL, SVE_VL_MIN as u64, 0, 0, 0),
-                error!(EINVAL)
-            );
-
-            // On a 32-bit compat task (`State32`), both must fail with EINVAL.
-            current_task.thread_state.extended_pstate =
-                ArchExtendedPstateStorage::State32(Box::default());
+                ArchExtendedPstateStorage(Box::new(ExtendedPstateState::with_sve(false)));
             assert_eq!(sys_prctl(current_task, PR_SVE_GET_VL, 0, 0, 0, 0), error!(EINVAL));
             assert_eq!(
                 sys_prctl(current_task, PR_SVE_SET_VL, SVE_VL_MIN as u64, 0, 0, 0),
@@ -2339,8 +2307,7 @@ mod tests {
             let pregs = [0x5a5au16; 16];
             let mut pstate = ExtendedPstateState::with_sve(true);
             pstate.set_arm64_sve_state(&pregs, 0x00ff);
-            current_task.thread_state.extended_pstate =
-                ArchExtendedPstateStorage::State64(Box::new(pstate));
+            current_task.thread_state.extended_pstate = ArchExtendedPstateStorage(Box::new(pstate));
 
             // PR_SVE_GET_VL returns 16 (SVE_VL_MIN) without PR_SVE_VL_INHERIT. Like Linux, the
             // unused trailing arguments are ignored: `prctl` is variadic and callers leave them
@@ -2463,17 +2430,12 @@ mod tests {
             let mut pstate = ExtendedPstateState::with_sve(has_sve);
             pstate.set_arm64_state(&self.qregs, self.fpsr, self.fpcr);
             pstate.set_arm64_sve_state(&self.pregs, self.ffr);
-            current_task.thread_state.extended_pstate =
-                ArchExtendedPstateStorage::State64(Box::new(pstate));
+            current_task.thread_state.extended_pstate = ArchExtendedPstateStorage(Box::new(pstate));
         }
 
         fn assert_live(&self, current_task: &CurrentTask, context: &str) {
             use crate::task::ArchExtendedPstateStorage;
-            let ArchExtendedPstateStorage::State64(state) =
-                &current_task.thread_state.extended_pstate
-            else {
-                panic!("{context}: not 64-bit state");
-            };
+            let ArchExtendedPstateStorage(state) = &current_task.thread_state.extended_pstate;
             assert_eq!(state.get_arm64_qregs(), &self.qregs, "{context}");
             assert_eq!(state.get_arm64_fpsr(), self.fpsr, "{context}");
             assert_eq!(state.get_arm64_fpcr(), self.fpcr, "{context}");
@@ -2634,13 +2596,8 @@ mod tests {
                 sys_prctl(&mut child, PR_SVE_GET_VL, 0, 0, 0, 0),
                 sve_vl_result(SVE_VL_MIN | PR_SVE_VL_INHERIT)
             );
-            let (
-                ArchExtendedPstateStorage::State64(parent_state),
-                ArchExtendedPstateStorage::State64(child_state),
-            ) = (&current_task.thread_state.extended_pstate, &child.thread_state.extended_pstate)
-            else {
-                unreachable!()
-            };
+            let (ArchExtendedPstateStorage(parent_state), ArchExtendedPstateStorage(child_state)) =
+                (&current_task.thread_state.extended_pstate, &child.thread_state.extended_pstate);
             assert!(!std::ptr::eq(parent_state.as_ref(), child_state.as_ref()));
 
             // The child's `PR_SVE_SET_VL` does not affect the parent, and the parent's `execve`
@@ -2678,7 +2635,7 @@ mod tests {
 
             // A parent without SVE support forks a child without SVE support.
             current_task.thread_state.extended_pstate =
-                ArchExtendedPstateStorage::State64(Box::new(ExtendedPstateState::with_sve(false)));
+                ArchExtendedPstateStorage(Box::new(ExtendedPstateState::with_sve(false)));
             let mut child3 = current_task.clone_task_for_test(0, Some(SIGCHLD));
             assert!(!child3.thread_state.extended_pstate.has_sve());
             assert_eq!(sys_prctl(&mut child3, PR_SVE_GET_VL, 0, 0, 0, 0), error!(EINVAL));
@@ -3064,25 +3021,20 @@ mod tests {
             current_task.write_memory(arg_addr, b"test-arg\0").expect("write test arg");
             let empty_path_addr = (arg_addr + 16usize).unwrap();
             current_task.write_memory(empty_path_addr, b"\0").expect("write empty path");
-            let argv_addr = UserCStringPtr::new(
-                current_task,
-                map_memory(&current_task, UserAddress::default(), *PAGE_SIZE),
-            );
+            let argv_addr =
+                UserCStringPtr::new(map_memory(&current_task, UserAddress::default(), *PAGE_SIZE));
             current_task
-                .write_multi_arch_ptr(argv_addr.addr(), UserCString::new(current_task, arg_addr))
+                .write_object(argv_addr, &UserCString::new(arg_addr))
                 .expect("write argv[0]");
             current_task
-                .write_multi_arch_ptr(
-                    argv_addr.next().unwrap().addr(),
-                    UserCString::null(current_task),
-                )
+                .write_object(argv_addr.next().unwrap(), &UserCString::default())
                 .expect("write argv[1]");
             assert_eq!(
                 sys_execve(
                     current_task,
-                    UserCString::new(current_task, empty_path_addr),
+                    UserCString::new(empty_path_addr),
                     argv_addr,
-                    UserCStringPtr::null(current_task),
+                    UserCStringPtr::default(),
                 ),
                 error!(ENOENT)
             );
@@ -3096,18 +3048,16 @@ mod tests {
             let arg_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
             let arg = b"test-arg\0";
             current_task.write_memory(arg_addr, arg).expect("failed to write test arg");
-            let arg_usercstr = UserCString::new(current_task, arg_addr);
-            let null_usercstr = UserCString::null(current_task);
+            let arg_usercstr = UserCString::new(arg_addr);
+            let null_usercstr = UserCString::default();
 
-            let argv_addr = UserCStringPtr::new(
-                current_task,
-                map_memory(&current_task, UserAddress::default(), *PAGE_SIZE),
-            );
+            let argv_addr =
+                UserCStringPtr::new(map_memory(&current_task, UserAddress::default(), *PAGE_SIZE));
             current_task
-                .write_multi_arch_ptr(argv_addr.addr(), arg_usercstr)
+                .write_object(argv_addr, &arg_usercstr)
                 .expect("failed to write UserCString");
             current_task
-                .write_multi_arch_ptr(argv_addr.next().unwrap().addr(), null_usercstr)
+                .write_object(argv_addr.next().unwrap(), &null_usercstr)
                 .expect("failed to write UserCString");
 
             // The arguments size limit should include the null terminator as well as the pointers.

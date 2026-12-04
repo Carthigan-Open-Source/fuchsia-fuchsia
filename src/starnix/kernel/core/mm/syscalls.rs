@@ -570,13 +570,9 @@ fn do_futex<Key: FutexKey>(
 
     // The timeout is interpreted differently by WAIT and WAIT_BITSET: WAIT takes a
     // timeout and WAIT_BITSET takes a deadline.
-    let utime = TimeSpecPtr::new(current_task, timeout_or_value2);
+    let utime = TimeSpecPtr::new(timeout_or_value2.into());
     let read_timespec = |current_task: &CurrentTask| {
-        if utime.is_null() {
-            Ok(None)
-        } else {
-            Ok(Some(current_task.read_multi_arch_object(utime)?))
-        }
+        if utime.is_null() { Ok(None) } else { Ok(Some(current_task.read_object(utime)?)) }
     };
     let read_timeout = |current_task: &CurrentTask| -> Result<Option<zx::MonotonicInstant>, Errno> {
         let Some(timespec) = read_timespec(current_task)? else {
@@ -1543,7 +1539,7 @@ mod tests {
             assert!(current_task.get_task(system_task.get_tid()).is_ok());
             assert_eq!(system_task.mm().map(drop), error!(EINVAL));
 
-            let iov_ptr = IOVecPtr::new(&*current_task, iov_addr);
+            let iov_ptr = IOVecPtr::new(iov_addr);
             assert_eq!(
                 sys_process_vm_readv(
                     &current_task,

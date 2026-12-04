@@ -5,7 +5,7 @@
 use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::file_mode::FileMode;
 use starnix_uapi::signals::UncheckedSignal;
-use starnix_uapi::user_address::{MappingMultiArchUserRef, MultiArchFrom, UserAddress, UserRef};
+use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::user_value::UserValue;
 
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq)]
@@ -91,14 +91,5 @@ impl_from_syscall_arg! { for UncheckedSignal: arg => Self::new(arg.raw()) }
 impl<T> From<SyscallArg> for UserRef<T> {
     fn from(arg: SyscallArg) -> UserRef<T> {
         Self::new(arg.into())
-    }
-}
-
-impl<T, T64, T32> MultiArchFrom<SyscallArg> for MappingMultiArchUserRef<T, T64, T32> {
-    fn from_64(value: SyscallArg) -> Self {
-        Self::from(UserRef::<T64>::from(value))
-    }
-    fn from_32(value: SyscallArg) -> Self {
-        Self::from_32(UserRef::<T32>::from(value))
     }
 }

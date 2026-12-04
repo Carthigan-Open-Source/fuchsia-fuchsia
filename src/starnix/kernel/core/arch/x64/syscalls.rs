@@ -420,12 +420,8 @@ mod tests {
             let path_addr = map_memory(current_task, UserAddress::default(), *PAGE_SIZE);
             let path = "newfile.txt";
             current_task.write_memory(path_addr, path.as_bytes()).unwrap();
-            let fd = sys_creat(
-                current_task,
-                UserCString::new(current_task, path_addr),
-                FileMode::default(),
-            )
-            .unwrap();
+            let fd =
+                sys_creat(current_task, UserCString::new(path_addr), FileMode::default()).unwrap();
             let _file_handle = current_task.open_file(path.into(), OpenFlags::RDONLY).unwrap();
             assert!(
                 !current_task

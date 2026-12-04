@@ -172,7 +172,7 @@ impl FileOps for DmaBufFile {
         match request {
             linux_uapi::DMA_BUF_SET_NAME_B => {
                 let name = current_task.read_c_string_to_vec(
-                    UserCString::new(current_task, arg),
+                    UserCString::from(arg),
                     linux_uapi::DMA_BUF_NAME_LEN as usize,
                 )?;
                 log_debug!(
@@ -872,7 +872,7 @@ impl FileOps for FastRPCFile {
                     FASTRPC_INIT_CREATE_STATIC => {
                         log_debug!("FastRPC ioctl init FASTRPC_INIT_CREATE_STATIC {:?}", info);
                         let file_name = current_task.read_c_string_to_vec(
-                            UserCString::new(current_task, info.file),
+                            UserCString::new(info.file.into()),
                             info.filelen as usize,
                         )?;
 

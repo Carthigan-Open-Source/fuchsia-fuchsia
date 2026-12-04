@@ -14,7 +14,8 @@ use starnix_core::mm::{
 };
 use starnix_core::task::CurrentTask;
 use starnix_core::vfs::socket::syscalls::{
-    MsgHdrPtr, MsgHdrRef, WithAlternateBuffer, recvmsg_impl, sys_recvfrom, sys_sendmsg, sys_sendto,
+    MsgHdr, MsgHdrPtr, MsgHdrRef, WithAlternateBuffer, recvmsg_impl, sys_recvfrom, sys_sendmsg,
+    sys_sendto,
 };
 use starnix_core::vfs::syscalls::{
     sys_pread64, sys_preadv2, sys_pwrite64, sys_pwritev2, sys_read, sys_write,
@@ -29,7 +30,7 @@ use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_types::user_buffer::{UserBuffer, UserBuffers};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::open_flags::OpenFlags;
-use starnix_uapi::user_address::{ArchSpecific, UserAddress, UserRef};
+use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::user_value::UserValue;
 use starnix_uapi::{
     IORING_FEAT_SINGLE_MMAP, IORING_OFF_CQ_RING, IORING_OFF_SQ_RING, IORING_OFF_SQES, errno, error,
@@ -245,7 +246,7 @@ struct SqEntry {
     field3: [u64; 2usize],
 }
 
-uapi::check_arch_independent_same_layout! {
+uapi::check_same_layout! {
     SqEntry = io_uring_sqe {
         opcode => opcode,
         flags => flags,
@@ -263,15 +264,6 @@ uapi::check_arch_independent_same_layout! {
     }
 }
 
-uapi::check_arch_independent_layout! {
-    io_uring_recvmsg_out{
-        namelen,
-        controllen,
-        payloadlen,
-        flags,
-    }
-}
-
 impl SqEntry {
     fn complete(&self, result: Result<SyscallResult, Errno>, flags: u32) -> CqEntry {
         let res = match result {
@@ -285,8 +277,8 @@ impl SqEntry {
         FdNumber::from_raw(self.raw_fd)
     }
 
-    fn iovec_addr<Arch: ArchSpecific>(&self, arch: &Arch) -> IOVecPtr {
-        IOVecPtr::new(arch, self.field1)
+    fn iovec_addr(&self) -> IOVecPtr {
+        IOVecPtr::new(self.field1.into())
     }
 
     fn iovec_count(&self) -> UserValue<i32> {
@@ -808,7 +800,7 @@ impl IoUringFileObject {
                 sys_preadv2(
                     current_task,
                     entry.fd(),
-                    entry.iovec_addr(current_task),
+                    entry.iovec_addr(),
                     entry.iovec_count(),
                     entry.offset(),
                     SyscallArg::default(),
@@ -826,7 +818,7 @@ impl IoUringFileObject {
                 sys_pwritev2(
                     current_task,
                     entry.fd(),
-                    entry.iovec_addr(current_task),
+                    entry.iovec_addr(),
                     entry.iovec_count(),
                     entry.offset(),
                     SyscallArg::default(),
@@ -888,7 +880,7 @@ impl IoUringFileObject {
                 sys_sendmsg(
                     current_task,
                     entry.fd(),
-                    MsgHdrPtr::new(current_task, entry.address()),
+                    MsgHdrPtr::new(entry.address()),
                     entry.op_flags,
                 )
                 .map(Into::into)
@@ -904,7 +896,7 @@ impl IoUringFileObject {
                 }
                 let mut flags = flags;
                 let mut ioprio = entry.ioprio as u32;
-                let msg_hdr_ptr = MsgHdrPtr::new(current_task, entry.address());
+                let msg_hdr_ptr = MsgHdrPtr::new(entry.address());
                 let (mut msg_hdr_ref, recv_msg_buffer_info): (
                     MsgHdrRef,
                     Option<RecvMsgBufferInfo>,
@@ -914,7 +906,10 @@ impl IoUringFileObject {
                     // recvmsg operation.
                     let buffer =
                         self.claim_next_buffer(current_task, entry.group(), complete_flags)?;
-                    let mut msg_hdr = current_task.read_multi_arch_object(msg_hdr_ptr)?;
+                    let mut msg_hdr: MsgHdr = current_task
+                        .read_object(msg_hdr_ptr)?
+                        .try_into()
+                        .map_err(|_| errno!(EINVAL))?;
                     // The buffer is laid out as follows:
                     // - io_uring_recvmsg_out
                     // - sockaddr (name)

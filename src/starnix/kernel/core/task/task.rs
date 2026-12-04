@@ -26,15 +26,12 @@ use starnix_logging::{log_debug, log_warn, set_zx_name};
 use starnix_registers::HeapRegs;
 use starnix_sync::{LockDepGuard, LockDepMutex, LockGuarded, TaskCommandLevel};
 use starnix_task_command::TaskCommand;
-use starnix_types::arch::ArchWidth;
 use starnix_types::stats::TaskTimeStats;
 use starnix_uapi::auth::{CAP_SYS_PTRACE, Credentials};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::personality::PersonalityFlags;
 use starnix_uapi::signals::{SIGCHLD, SIGKILL, SigSet, Signal, sigaltstack_contains_pointer};
-use starnix_uapi::user_address::{
-    ArchSpecific, MappingMultiArchUserRef, UserAddress, UserCString, UserRef,
-};
+use starnix_uapi::user_address::{UserAddress, UserCString, UserRef};
 use starnix_uapi::{
     CLD_TRAPPED, FUTEX_BITSET_MATCH_ANY, errno, error, from_status_like_fdio, pid_t, sigaction_t,
     sigaltstack, tid_t, uapi,
@@ -97,29 +94,15 @@ pub struct CapturedThreadState {
     pub dirty: bool,
 }
 
-impl ArchSpecific for CapturedThreadState {
-    fn is_arch32(&self) -> bool {
-        self.thread_state.is_arch32()
-    }
-}
-
 #[derive(Debug)]
 pub struct RobustList {
     pub next: RobustListPtr,
 }
 
-pub type RobustListPtr =
-    MappingMultiArchUserRef<RobustList, uapi::robust_list, uapi::arch32::robust_list>;
+pub type RobustListPtr = UserRef<uapi::robust_list>;
 
 impl From<uapi::robust_list> for RobustList {
     fn from(robust_list: uapi::robust_list) -> Self {
-        Self { next: RobustListPtr::from(robust_list.next) }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-impl From<uapi::arch32::robust_list> for RobustList {
-    fn from(robust_list: uapi::arch32::robust_list) -> Self {
         Self { next: RobustListPtr::from(robust_list.next) }
     }
 }
@@ -130,21 +113,10 @@ pub struct RobustListHead {
     pub futex_offset: isize,
 }
 
-pub type RobustListHeadPtr =
-    MappingMultiArchUserRef<RobustListHead, uapi::robust_list_head, uapi::arch32::robust_list_head>;
+pub type RobustListHeadPtr = UserRef<uapi::robust_list_head>;
 
 impl From<uapi::robust_list_head> for RobustListHead {
     fn from(robust_list_head: uapi::robust_list_head) -> Self {
-        Self {
-            list: robust_list_head.list.into(),
-            futex_offset: robust_list_head.futex_offset as isize,
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-impl From<uapi::arch32::robust_list_head> for RobustListHead {
-    fn from(robust_list_head: uapi::arch32::robust_list_head) -> Self {
         Self {
             list: robust_list_head.list.into(),
             futex_offset: robust_list_head.futex_offset as isize,
@@ -1545,8 +1517,7 @@ impl Task {
             let mm_state = mm.state.read();
             mm_state.argv_start
         };
-        // Assuming a 64-bit arch width is fine for a type that's just u8's on all arches.
-        let argv_start = UserCString::new(&ArchWidth::Arch64, argv_start);
+        let argv_start = UserCString::new(argv_start);
         self.read_path(argv_start)
     }
 

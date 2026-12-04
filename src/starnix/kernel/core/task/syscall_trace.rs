@@ -176,7 +176,6 @@ mod tests {
     use crate::vfs::pipe::new_pipe;
     use crate::vfs::{FdFlags, FdNumber, LookupContext, WhatToMount};
     use starnix_syscalls::SyscallArg;
-    use starnix_types::arch::ArchWidth;
     use starnix_uapi::file_mode::FileMode;
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::open_flags::OpenFlags;
@@ -243,53 +242,45 @@ mod tests {
 
     #[::fuchsia::test]
     fn test_syscall_decl_is_fs() {
-        let read_decl = SyscallDecl::from_number(starnix_uapi::__NR_read as u64, ArchWidth::Arch64);
+        let read_decl = SyscallDecl::from_number(starnix_uapi::__NR_read as u64);
         assert!(read_decl.is_fs());
 
-        let openat_decl =
-            SyscallDecl::from_number(starnix_uapi::__NR_openat as u64, ArchWidth::Arch64);
+        let openat_decl = SyscallDecl::from_number(starnix_uapi::__NR_openat as u64);
         assert!(openat_decl.is_fs());
 
-        let execve_decl =
-            SyscallDecl::from_number(starnix_uapi::__NR_execve as u64, ArchWidth::Arch64);
+        let execve_decl = SyscallDecl::from_number(starnix_uapi::__NR_execve as u64);
         assert!(execve_decl.is_fs());
 
-        let execveat_decl =
-            SyscallDecl::from_number(starnix_uapi::__NR_execveat as u64, ArchWidth::Arch64);
+        let execveat_decl = SyscallDecl::from_number(starnix_uapi::__NR_execveat as u64);
         assert!(execveat_decl.is_fs());
 
-        let inotify_add_watch_decl = SyscallDecl::from_number(
-            starnix_uapi::__NR_inotify_add_watch as u64,
-            ArchWidth::Arch64,
-        );
+        let inotify_add_watch_decl =
+            SyscallDecl::from_number(starnix_uapi::__NR_inotify_add_watch as u64);
         assert!(inotify_add_watch_decl.is_fs());
 
         let io_uring_enter_decl =
-            SyscallDecl::from_number(starnix_uapi::__NR_io_uring_enter as u64, ArchWidth::Arch64);
+            SyscallDecl::from_number(starnix_uapi::__NR_io_uring_enter as u64);
         assert!(io_uring_enter_decl.is_fs());
 
-        let ioctl_decl =
-            SyscallDecl::from_number(starnix_uapi::__NR_ioctl as u64, ArchWidth::Arch64);
+        let ioctl_decl = SyscallDecl::from_number(starnix_uapi::__NR_ioctl as u64);
         assert!(ioctl_decl.is_fs());
 
-        let mmap_decl = SyscallDecl::from_number(starnix_uapi::__NR_mmap as u64, ArchWidth::Arch64);
+        let mmap_decl = SyscallDecl::from_number(starnix_uapi::__NR_mmap as u64);
         assert!(mmap_decl.is_fs());
 
-        let getpid_decl =
-            SyscallDecl::from_number(starnix_uapi::__NR_getpid as u64, ArchWidth::Arch64);
+        let getpid_decl = SyscallDecl::from_number(starnix_uapi::__NR_getpid as u64);
         assert!(!getpid_decl.is_fs());
 
-        let umask_decl =
-            SyscallDecl::from_number(starnix_uapi::__NR_umask as u64, ArchWidth::Arch64);
+        let umask_decl = SyscallDecl::from_number(starnix_uapi::__NR_umask as u64);
         assert!(!umask_decl.is_fs());
 
         for num in 0..512 {
-            let decl = SyscallDecl::from_number(num, ArchWidth::Arch64);
+            let decl = SyscallDecl::from_number(num);
             if decl.is_fs() {
                 assert_ne!(
                     decl.trace_name(),
                     "<unknown syscall>",
-                    "Arch64 FS syscall {num} is missing a trace_name"
+                    "FS syscall {num} is missing a trace_name"
                 );
             }
         }

@@ -377,11 +377,6 @@ pub struct Kernel {
     /// A struct containing a VMO with a vDSO implementation, if implemented for a given architecture, and possibly an offset for a sigreturn function.
     pub vdso: Vdso,
 
-    /// A struct containing a VMO with a arch32-vDSO implementation, if implemented for a given architecture.
-    // TODO(https://fxbug.dev/380431743) This could be made less clunky -- maybe a Vec<Vdso> above or
-    // something else
-    pub vdso_arch32: Option<Vdso>,
-
     /// The table of devices installed on the netstack and their associated
     /// state local to this `Kernel`.
     pub netstack_devices: Arc<NetstackDevices>,
@@ -515,12 +510,9 @@ pub struct HwCap {
     pub hwcap2: u32,
 }
 
-/// Hardware capabilities for both 32-bit and 64-bit ELF binaries.
+/// Hardware capabilities for ELF binaries.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HwCaps {
-    /// For 32-bit binaries.
-    #[cfg(target_arch = "aarch64")]
-    pub arch32: HwCap,
     /// For 64-bit binaries.
     pub arch64: HwCap,
 }
@@ -628,7 +620,6 @@ impl Kernel {
             shared_futexes: FutexTable::default(),
             root_uts_ns: Arc::new(UtsNamespace::default().into()),
             vdso: Vdso::new(),
-            vdso_arch32: Vdso::new_arch32(),
             netstack_devices: Arc::default(),
             swap_files: Default::default(),
             generic_netlink: OnceLock::new(),
@@ -1301,49 +1292,6 @@ impl std::fmt::Debug for Kernel {
 
 // TODO(https://fxbug.dev/380427153): move arch dependent code to `kernel/core/arch/*`.
 #[cfg(target_arch = "aarch64")]
-fn arm32_hwcap(cpu_feature_flags: CpuFeatureFlags) -> HwCap {
-    use starnix_uapi::arch32;
-    const COMPAT_ARM32_ELF_HWCAP: u32 = arch32::HWCAP_HALF
-        | arch32::HWCAP_THUMB
-        | arch32::HWCAP_FAST_MULT
-        | arch32::HWCAP_EDSP
-        | arch32::HWCAP_TLS
-        | arch32::HWCAP_IDIV // == IDIVA | IDIVT.
-        | arch32::HWCAP_LPAE
-        | arch32::HWCAP_EVTSTRM;
-
-    let mut hwcap = COMPAT_ARM32_ELF_HWCAP;
-    let mut hwcap2 = 0;
-    for feature in cpu_feature_flags.iter() {
-        match feature {
-            CpuFeatureFlags::ARM64_FEATURE_ISA_ASIMD => hwcap |= arch32::HWCAP_NEON,
-            CpuFeatureFlags::ARM64_FEATURE_ISA_AES => hwcap2 |= arch32::HWCAP2_AES,
-            CpuFeatureFlags::ARM64_FEATURE_ISA_PMULL => hwcap2 |= arch32::HWCAP2_PMULL,
-            CpuFeatureFlags::ARM64_FEATURE_ISA_SHA1 => hwcap2 |= arch32::HWCAP2_SHA1,
-            CpuFeatureFlags::ARM64_FEATURE_ISA_SHA256 => hwcap2 |= arch32::HWCAP2_SHA2,
-            CpuFeatureFlags::ARM64_FEATURE_ISA_CRC32 => hwcap2 |= arch32::HWCAP2_CRC32,
-            CpuFeatureFlags::ARM64_FEATURE_ISA_I8MM => hwcap |= arch32::HWCAP_I8MM,
-            CpuFeatureFlags::ARM64_FEATURE_ISA_FHM => hwcap |= arch32::HWCAP_ASIMDFHM,
-            CpuFeatureFlags::ARM64_FEATURE_ISA_DP => hwcap |= arch32::HWCAP_ASIMDDP,
-            CpuFeatureFlags::ARM64_FEATURE_ISA_FP => {
-                hwcap |= arch32::HWCAP_VFP | arch32::HWCAP_VFPv3 | arch32::HWCAP_VFPv4
-            }
-            _ => {}
-        }
-    }
-    // Both FEAT_FHM and FEAT_SVE architecturally require FEAT_FP16 (which is defined for both
-    // AArch64 and AArch32 execution states).
-    // TODO(https://fxbug.dev/42081850): Expose a dedicated `ZX_ARM64_FEATURE_ISA_FP16` flag from
-    // Zircon so standalone Armv8.2 FEAT_FP16 cores without FHM or SVE also report FP16 hwcaps.
-    if cpu_feature_flags
-        .intersects(CpuFeatureFlags::ARM64_FEATURE_ISA_FHM | CpuFeatureFlags::ARM64_FEATURE_ISA_SVE)
-    {
-        hwcap |= arch32::HWCAP_FPHP | arch32::HWCAP_ASIMDHP;
-    }
-    HwCap { hwcap, hwcap2 }
-}
-
-#[cfg(target_arch = "aarch64")]
 fn arm64_hwcap(
     cpu_feature_flags: CpuFeatureFlags,
     cpu_sve_feature_flags: CpuSveFeatureFlags,
@@ -1433,10 +1381,7 @@ impl HwCaps {
         cpu_feature_flags: CpuFeatureFlags,
         cpu_sve_feature_flags: CpuSveFeatureFlags,
     ) -> Self {
-        Self {
-            arch32: arm32_hwcap(cpu_feature_flags),
-            arch64: arm64_hwcap(cpu_feature_flags, cpu_sve_feature_flags),
-        }
+        Self { arch64: arm64_hwcap(cpu_feature_flags, cpu_sve_feature_flags) }
     }
 
     #[cfg(not(target_arch = "aarch64"))]
@@ -1486,13 +1431,6 @@ mod test {
         );
         assert_eq!(sve_only.arch64.hwcap, expected_sve_hwcap);
         assert_eq!(sve_only.arch64.hwcap2, 0);
-        assert_eq!(
-            sve_only.arch32.hwcap,
-            empty.arch32.hwcap
-                | starnix_uapi::arch32::HWCAP_FPHP
-                | starnix_uapi::arch32::HWCAP_ASIMDHP
-        );
-        assert_eq!(sve_only.arch32.hwcap2, 0);
 
         let fhm_only = HwCaps::from_cpu_feature_flags(
             CpuFeatureFlags::ARM64_FEATURE_ISA_FHM,
@@ -1503,14 +1441,6 @@ mod test {
             starnix_uapi::HWCAP_ASIMDFHM | starnix_uapi::HWCAP_FPHP | starnix_uapi::HWCAP_ASIMDHP
         );
         assert_eq!(fhm_only.arch64.hwcap2, 0);
-        assert_eq!(
-            fhm_only.arch32.hwcap,
-            empty.arch32.hwcap
-                | starnix_uapi::arch32::HWCAP_ASIMDFHM
-                | starnix_uapi::arch32::HWCAP_FPHP
-                | starnix_uapi::arch32::HWCAP_ASIMDHP
-        );
-        assert_eq!(fhm_only.arch32.hwcap2, 0);
 
         let cases = [
             (CpuSveFeatureFlags::ARM64_FEATURE_ISA_SVEI8MM, starnix_uapi::HWCAP2_SVEI8MM),
@@ -1549,18 +1479,14 @@ mod test {
     #[test]
     fn test_arm64_hwcap_sve_gating_and_linux_abi() {
         // The HWCAP bit positions are part of the Linux ABI
-        // (`arch/arm64/include/uapi/asm/hwcap.h` and `arch/arm/include/uapi/asm/hwcap.h`). Pin
-        // them, so that a wrong uapi binding or a transposed mapping in `arm64_hwcap` /
-        // `arm32_hwcap` is caught immediately.
+        // (`arch/arm64/include/uapi/asm/hwcap.h`). Pin them, so that a wrong uapi binding or a
+        // transposed mapping in `arm64_hwcap` is caught immediately.
         assert_eq!(starnix_uapi::HWCAP_FP, 1 << 0);
         assert_eq!(starnix_uapi::HWCAP_ASIMD, 1 << 1);
         assert_eq!(starnix_uapi::HWCAP_FPHP, 1 << 9);
         assert_eq!(starnix_uapi::HWCAP_ASIMDHP, 1 << 10);
         assert_eq!(starnix_uapi::HWCAP_SVE, 1 << 22);
         assert_eq!(starnix_uapi::HWCAP_ASIMDFHM, 1 << 23);
-        assert_eq!(starnix_uapi::arch32::HWCAP_FPHP, 1 << 22);
-        assert_eq!(starnix_uapi::arch32::HWCAP_ASIMDHP, 1 << 23);
-        assert_eq!(starnix_uapi::arch32::HWCAP_ASIMDFHM, 1 << 25);
         let expected_sve_hwcap =
             starnix_uapi::HWCAP_SVE | starnix_uapi::HWCAP_FPHP | starnix_uapi::HWCAP_ASIMDHP;
         let sve_mappings = [
@@ -1625,9 +1551,6 @@ mod test {
             assert_eq!(gated.arch64.hwcap & starnix_uapi::HWCAP_SVE, 0, "{sve_flags:?}");
             assert_eq!(gated.arch64.hwcap2, non_sve_hwcap2, "{sve_flags:?}");
             assert_eq!(gated.arch64.hwcap2 & all_sve_hwcap2, 0, "{sve_flags:?}");
-            // The 32-bit (compat) hwcaps never include SVE.
-            assert_eq!(gated.arch32.hwcap, baseline.arch32.hwcap);
-            assert_eq!(gated.arch32.hwcap2, baseline.arch32.hwcap2);
 
             // With ZX_ARM64_FEATURE_ISA_SVE, exactly the known subfeature bits are added on top of
             // the unrelated hwcaps, and unknown bits in ZX_FEATURE_KIND_CPU_SVE are still ignored.
@@ -1637,13 +1560,6 @@ mod test {
             );
             assert_eq!(enabled.arch64.hwcap, non_sve_hwcap | expected_sve_hwcap);
             assert_eq!(enabled.arch64.hwcap2, non_sve_hwcap2 | all_sve_hwcap2);
-            assert_eq!(
-                enabled.arch32.hwcap,
-                baseline.arch32.hwcap
-                    | starnix_uapi::arch32::HWCAP_FPHP
-                    | starnix_uapi::arch32::HWCAP_ASIMDHP
-            );
-            assert_eq!(enabled.arch32.hwcap2, baseline.arch32.hwcap2);
         }
 
         // Leaving out a single subfeature clears exactly its HWCAP2 bit, which catches duplicated

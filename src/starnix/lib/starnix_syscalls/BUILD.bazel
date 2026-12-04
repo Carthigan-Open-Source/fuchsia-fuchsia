@@ -26,7 +26,6 @@ rustc_library(
     ],
     with_unit_tests = True,
     deps = [
-        "//src/starnix/lib/starnix_types",
         "//src/starnix/lib/starnix_uapi",
     ],
 )

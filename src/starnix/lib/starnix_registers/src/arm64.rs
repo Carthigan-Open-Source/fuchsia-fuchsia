@@ -4,7 +4,7 @@
 
 use crate::{HeapRegs, RegisterStorage, RegisterStorageEnum};
 use starnix_uapi::errors::Errno;
-use starnix_uapi::user_address::{ArchSpecific, LongPtr};
+use starnix_uapi::user_address::ArchSpecific;
 use starnix_uapi::{error, uapi, user_regs_struct};
 
 /// The size of the syscall instruction in bytes in aarch64 and arm mode.
@@ -216,7 +216,7 @@ impl<T: RegisterStorage> RegisterState<T> {
         let is_arch32: bool = self.is_arch32();
         let reg_offset = |index: usize| -> usize {
             memoffset::offset_of!(user_regs_struct, regs)
-                + index * LongPtr::size_of_object_for(self)
+                + index * std::mem::size_of::<u64>()
         };
         let mut final_f = |v: &mut u64| {
             if is_arch32 {
@@ -265,8 +265,8 @@ impl<T: RegisterStorage> RegisterState<T> {
                 // arm
                 self.r[14] = self.r[30];
             }
-        } else if offset % LongPtr::align_of_object_for(self) == 0 {
-            let index = offset / LongPtr::size_of_object_for(self);
+        } else if offset % std::mem::align_of::<u64>() == 0 {
+            let index = offset / std::mem::size_of::<u64>();
             final_f(&mut self.r[index])
         } else {
             return error!(EINVAL);

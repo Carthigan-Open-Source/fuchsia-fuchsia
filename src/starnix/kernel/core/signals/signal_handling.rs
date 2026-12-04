@@ -21,7 +21,7 @@ use starnix_uapi::signals::{
     SIGTSTP, SIGTTIN, SIGTTOU, SIGURG, SIGUSR1, SIGUSR2, SIGVTALRM, SIGWINCH, SIGXCPU, SIGXFSZ,
     SigSet, sigaltstack_contains_pointer,
 };
-use starnix_uapi::user_address::{ArchSpecific, UserAddress};
+use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::{
     SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SA_SIGINFO, SIG_DFL, SIG_IGN, errno, error, sigaction_t,
 };
@@ -381,9 +381,8 @@ impl SignalDeliveryOutcome {
             Self::None => {}
             Self::Kill(status) => current_task.kill_thread_group(status),
             Self::EnterHandler(state) => {
-                let arch_width = current_task.thread_state.arch_width();
                 let registers = &mut current_task.thread_state.registers;
-                set_sigreturn_register(arch_width, registers, state.sigreturn_addr);
+                set_sigreturn_register(registers, state.sigreturn_addr);
                 registers.set_stack_pointer_register(state.stack_pointer);
                 registers.set_arg0_register(state.signal_number);
                 if let Some((arg1, arg2)) = state.siginfo_args {
@@ -572,7 +571,6 @@ fn dispatch_signal_handler(
     siginfo: SignalInfo,
     action: sigaction_t,
 ) -> Result<SignalHandlerState, Errno> {
-    let arch_width = current_task.thread_state.arch_width();
     let registers = &current_task.thread_state.registers;
     let extended_pstate = &current_task.thread_state.extended_pstate;
     let stack_pointer_register = registers.stack_pointer_register();
@@ -626,9 +624,8 @@ fn dispatch_signal_handler(
         }
     }
 
-    let sigreturn_addr = sigreturn_address(&current_task.task, arch_width)?;
+    let sigreturn_addr = sigreturn_address(&current_task.task)?;
     let signal_stack_frame = SignalStackFrame::new(
-        arch_width,
         registers,
         extended_pstate,
         signal_state,
@@ -679,7 +676,7 @@ pub fn restore_from_signal_handler(current_task: &mut CurrentTask) -> Result<(),
 
     // Restore the stored signal mask.
     let mut task_state = current_task.write();
-    task_state.set_signal_mask(signal_stack_frame.get_signal_mask(current_task.is_arch32()));
+    task_state.set_signal_mask(signal_stack_frame.get_signal_mask());
     task_state.set_flags(TaskFlags::IN_CORE_DUMP_SIGNAL_HANDLER, false);
 
     Ok(())

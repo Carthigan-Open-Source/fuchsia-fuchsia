@@ -24,7 +24,7 @@ use starnix_uapi::auth::PTRACE_MODE_ATTACH_REALCREDS;
 use starnix_uapi::elf::ElfNoteType;
 use starnix_uapi::errors::{Errno, ErrnoResultExt};
 use starnix_uapi::signals::{SIGKILL, SIGSTOP, SIGTRAP, SigSet, Signal, UncheckedSignal};
-use starnix_uapi::user_address::{ArchSpecific, LongPtr, MultiArchUserRef, UserAddress, UserRef};
+use starnix_uapi::user_address::{LongPtr, UserAddress, UserRef};
 use starnix_uapi::{
     PTRACE_CONT, PTRACE_DETACH, PTRACE_GET_SYSCALL_INFO, PTRACE_GETEVENTMSG, PTRACE_GETREGSET,
     PTRACE_GETSIGINFO, PTRACE_GETSIGMASK, PTRACE_INTERRUPT, PTRACE_KILL, PTRACE_LISTEN,
@@ -42,12 +42,6 @@ use std::sync::{Arc, Weak};
 
 #[cfg(target_arch = "x86_64")]
 use starnix_uapi::{PTRACE_GETREGS, user};
-
-#[cfg(all(target_arch = "aarch64"))]
-use starnix_uapi::arch32::PTRACE_GETREGS;
-
-type UserRegsStructPtr =
-    MultiArchUserRef<starnix_uapi::user_regs_struct, starnix_uapi::arch32::user_regs_struct>;
 
 #[derive(Copy, Clone)]
 pub enum PtraceTracer<'a> {
@@ -294,38 +288,6 @@ pub fn ptrace_detach(
     Ok(())
 }
 
-uapi::check_arch_independent_layout! {
-    ptrace_syscall_info {
-        op,
-        arch,
-        instruction_pointer,
-        stack_pointer,
-        __bindgen_anon_1,
-    }
-
-    ptrace_syscall_info__bindgen_ty_1 {
-        entry,
-        exit,
-        seccomp,
-    }
-
-    ptrace_syscall_info__bindgen_ty_1__bindgen_ty_1 {
-        nr,
-        args,
-    }
-
-    ptrace_syscall_info__bindgen_ty_1__bindgen_ty_2 {
-        rval,
-        is_error,
-    }
-
-    ptrace_syscall_info__bindgen_ty_1__bindgen_ty_3 {
-        nr,
-        args,
-        ret_data,
-    }
-}
-
 /// Returns an (i32, ptrace_syscall_info) pair.  The ptrace_syscall_info is
 /// the info associated with the syscall that the target task is currently
 /// blocked on, The i32 is (per ptrace(2)) "the number of bytes available to
@@ -351,18 +313,9 @@ fn get_target_syscall(
             let registers = captured.thread_state.registers.clone();
             info.instruction_pointer = registers.instruction_pointer_register();
             info.stack_pointer = registers.stack_pointer_register();
-            #[cfg(target_arch = "aarch64")]
-            if captured.thread_state.is_arch32() {
-                // If any additional arch32 archs are added, just use a cfg
-                // macro here.
-                info.arch = starnix_uapi::AUDIT_ARCH_ARM;
-            }
             match target.load_stopped() {
                 StopState::SyscallEnterStopped => {
-                    let syscall_decl = SyscallDecl::from_number(
-                        registers.syscall_register(),
-                        captured.thread_state.arch_width(),
-                    );
+                    let syscall_decl = SyscallDecl::from_number(registers.syscall_register());
                     let syscall = new_syscall_from_state(syscall_decl, &captured.thread_state);
                     info.op = PTRACE_SYSCALL_INFO_ENTRY as u8;
                     let entry = linux_uapi::ptrace_syscall_info__bindgen_ty_1__bindgen_ty_1 {
@@ -488,29 +441,25 @@ pub fn ptrace_dispatch(
 
     match request {
         PTRACE_PEEKDATA | PTRACE_PEEKTEXT => {
-            let Some(captured) = &mut state.captured_thread_state else {
+            if state.captured_thread_state.is_none() {
                 return error!(ESRCH);
-            };
+            }
 
             // NB: The behavior of the syscall is different from the behavior in ptrace(2),
             // which is provided by libc.
-            let src = LongPtr::new(captured.as_ref(), addr);
-            let val = tracee.read_multi_arch_object(src)?;
+            let src = LongPtr::new(addr);
+            let val = tracee.read_object(src)?;
 
-            let dst = LongPtr::new(&src, data);
-            current_task.write_multi_arch_object(dst, val)?;
+            let dst = LongPtr::new(data);
+            current_task.write_object(dst, &val)?;
             Ok(starnix_syscalls::SUCCESS)
         }
         PTRACE_POKEDATA | PTRACE_POKETEXT => {
-            let Some(captured) = &mut state.captured_thread_state else {
+            if state.captured_thread_state.is_none() {
                 return error!(ESRCH);
-            };
+            }
 
-            let bytes = if captured.is_arch32() {
-                u32::try_from(data.ptr()).map_err(|_| errno!(EINVAL))?.to_ne_bytes().to_vec()
-            } else {
-                data.ptr().to_ne_bytes().to_vec()
-            };
+            let bytes = data.ptr().to_ne_bytes();
 
             tracee.mm()?.force_write_memory(current_task.kernel(), addr, &bytes)?;
 
@@ -521,9 +470,9 @@ pub fn ptrace_dispatch(
                 return error!(ESRCH);
             };
 
-            let dst = LongPtr::new(captured.as_ref(), data);
+            let dst = LongPtr::new(data);
             let val = ptrace_peekuser(&mut captured.thread_state, addr.ptr() as usize)?;
-            current_task.write_multi_arch_object(dst, val as u64)?;
+            current_task.write_object(dst, &(val as u64))?;
             return Ok(starnix_syscalls::SUCCESS);
         }
         PTRACE_POKEUSR => {
@@ -532,8 +481,8 @@ pub fn ptrace_dispatch(
         }
         PTRACE_GETREGSET => {
             if let Some(ref mut captured) = state.captured_thread_state {
-                let uiv = IOVecPtr::new(current_task, data);
-                let mut iv = current_task.read_multi_arch_object(uiv)?;
+                let uiv = IOVecPtr::new(data);
+                let mut iv = current_task.read_object(uiv)?;
                 let base = iv.iov_base.addr;
                 let mut len = iv.iov_len as usize;
                 ptrace_getregset(
@@ -544,7 +493,7 @@ pub fn ptrace_dispatch(
                     &mut len,
                 )?;
                 iv.iov_len = len as u64;
-                current_task.write_multi_arch_object(uiv, iv)?;
+                current_task.write_object(uiv, &iv)?;
                 return Ok(starnix_syscalls::SUCCESS);
             }
             error!(ESRCH)
@@ -552,8 +501,8 @@ pub fn ptrace_dispatch(
         PTRACE_SETREGSET => {
             if let Some(ref mut captured) = state.captured_thread_state {
                 captured.dirty = true;
-                let uiv = IOVecPtr::new(current_task, data);
-                let iv = current_task.read_multi_arch_object(uiv)?;
+                let uiv = IOVecPtr::new(data);
+                let iv = current_task.read_object(uiv)?;
                 let base = iv.iov_base.addr;
                 let len = iv.iov_len as usize;
                 ptrace_setregset(
@@ -567,7 +516,7 @@ pub fn ptrace_dispatch(
             }
             error!(ESRCH)
         }
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
         PTRACE_GETREGS => {
             if let Some(captured) = &mut state.captured_thread_state {
                 let mut len = usize::MAX;
@@ -610,10 +559,7 @@ pub fn ptrace_dispatch(
         PTRACE_GETSIGINFO => {
             if let Some(ptrace) = &state.ptrace {
                 if let Some(signal) = ptrace.last_signal.as_ref() {
-                    let dst = MultiArchUserRef::<uapi::siginfo_t, uapi::arch32::siginfo_t>::new(
-                        current_task,
-                        data,
-                    );
+                    let dst = UserRef::<uapi::siginfo_t>::new(data);
                     signal.write(current_task, dst)?;
                 } else {
                     return error!(EINVAL);
@@ -679,8 +625,8 @@ pub fn ptrace_dispatch(
         PTRACE_GETEVENTMSG => {
             if let Some(ptrace) = &state.ptrace {
                 if let Some(event_data) = &ptrace.event_data {
-                    let dst = LongPtr::new(current_task, data);
-                    current_task.write_multi_arch_object(dst, event_data.msg)?;
+                    let dst = LongPtr::new(data);
+                    current_task.write_object(dst, &event_data.msg)?;
                     return Ok(starnix_syscalls::SUCCESS);
                 }
             }
@@ -838,7 +784,7 @@ pub fn ptrace_peekuser(
     if offset >= std::mem::size_of::<user>() {
         return error!(EIO);
     }
-    if offset < UserRegsStructPtr::size_of_object_for(thread_state) {
+    if offset < std::mem::size_of::<starnix_uapi::user_regs_struct>() {
         let result = thread_state.get_user_register(offset)?;
         return Ok(result);
     }
@@ -857,7 +803,7 @@ pub fn ptrace_pokeuser(
         if offset >= std::mem::size_of::<user>() {
             return error!(EIO);
         }
-        if offset < UserRegsStructPtr::size_of_object_for(thread_state.as_ref()) {
+        if offset < std::mem::size_of::<starnix_uapi::user_regs_struct>() {
             return thread_state.thread_state.set_user_register(offset, value);
         }
     }
@@ -873,16 +819,11 @@ pub fn ptrace_getregset(
 ) -> Result<(), Errno> {
     match regset_type {
         ElfNoteType::PrStatus => {
-            let user_regs_struct_len = UserRegsStructPtr::size_of_object_for(thread_state);
+            let user_regs_struct_len = std::mem::size_of::<starnix_uapi::user_regs_struct>();
             *len = std::cmp::min(*len, user_regs_struct_len);
 
-            if thread_state.is_arch32() {
-                let regs = thread_state.registers.to_user_regs_struct_arch32();
-                current_task.write_memory(UserAddress::from(base), &regs.as_bytes()[..*len])?;
-            } else {
-                let regs = thread_state.registers.to_user_regs_struct();
-                current_task.write_memory(UserAddress::from(base), &regs.as_bytes()[..*len])?;
-            }
+            let regs = thread_state.registers.to_user_regs_struct();
+            current_task.write_memory(UserAddress::from(base), &regs.as_bytes()[..*len])?;
             Ok(())
         }
         _ => {
@@ -900,20 +841,14 @@ pub fn ptrace_setregset(
 ) -> Result<(), Errno> {
     match regset_type {
         ElfNoteType::PrStatus => {
-            let user_regs_struct_len = UserRegsStructPtr::size_of_object_for(thread_state);
+            let user_regs_struct_len = std::mem::size_of::<starnix_uapi::user_regs_struct>();
             if len < user_regs_struct_len {
                 return error!(EINVAL);
             }
 
-            if thread_state.is_arch32() {
-                let mut regs = starnix_uapi::arch32::user_regs_struct::default();
-                current_task.read_memory_to_slice(UserAddress::from(base), regs.as_mut_bytes())?;
-                thread_state.registers.from_user_regs_struct_arch32(&regs);
-            } else {
-                let mut regs = starnix_uapi::user_regs_struct::default();
-                current_task.read_memory_to_slice(UserAddress::from(base), regs.as_mut_bytes())?;
-                thread_state.registers.from_user_regs_struct(&regs);
-            }
+            let mut regs = starnix_uapi::user_regs_struct::default();
+            current_task.read_memory_to_slice(UserAddress::from(base), regs.as_mut_bytes())?;
+            thread_state.registers.from_user_regs_struct(&regs);
             Ok(())
         }
         _ => error!(EINVAL),

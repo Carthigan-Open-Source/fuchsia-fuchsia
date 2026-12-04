@@ -5,12 +5,9 @@
 use crate::mm::PAGE_SIZE;
 use crate::vfs::{FsStr, FsString};
 use smallvec::SmallVec;
-use starnix_types::user_buffer::{UserBuffer, UserBuffers, UserBuffers32};
+use starnix_types::user_buffer::{UserBuffer, UserBuffers};
 use starnix_uapi::errors::Errno;
-use starnix_uapi::user_address::{
-    ArchSpecific, MappingMultiArchUserRef, MultiArchUserRef, UserAddress, UserAddress32,
-    UserCString, UserRef,
-};
+use starnix_uapi::user_address::{UserAddress, UserCString, UserRef};
 use starnix_uapi::user_value::UserValue;
 use starnix_uapi::{PATH_MAX, UIO_MAXIOV, errno, error, uapi};
 use std::ffi::CStr;
@@ -18,7 +15,7 @@ use std::mem::MaybeUninit;
 use usercopy::slice_to_maybe_uninit_mut;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-pub type IOVecPtr = MultiArchUserRef<uapi::iovec, uapi::arch32::iovec>;
+pub type IOVecPtr = UserRef<uapi::iovec>;
 
 pub trait MemoryAccessor {
     /// Reads exactly `bytes.len()` bytes of memory from `addr` into `bytes`.
@@ -286,60 +283,6 @@ pub trait MemoryAccessorExt: MemoryAccessor {
         }
     }
 
-    fn read_multi_arch_ptr<T64, T32>(
-        &self,
-        user: MultiArchUserRef<MultiArchUserRef<T64, T32>, MultiArchUserRef<T64, T32>>,
-    ) -> Result<MultiArchUserRef<T64, T32>, Errno> {
-        let address = if user.is_arch32() {
-            self.read_object::<UserAddress32>(user.addr().into())?.into()
-        } else {
-            self.read_object::<UserAddress>(user.addr().into())?
-        };
-        Ok(MultiArchUserRef::<T64, T32>::new(&user, address))
-    }
-
-    /// Read an instance of T64 from `user` where the object has a different representation in 32
-    /// and 64 bits.
-    fn read_multi_arch_object<T, T64: FromBytes + TryInto<T>, T32: FromBytes + TryInto<T>>(
-        &self,
-        user: MappingMultiArchUserRef<T, T64, T32>,
-    ) -> Result<T, Errno> {
-        match user {
-            MappingMultiArchUserRef::<T, T64, T32>::Arch64(user, _) => {
-                self.read_object(user)?.try_into().map_err(|_| errno!(EINVAL))
-            }
-            MappingMultiArchUserRef::<T, T64, T32>::Arch32(user) => {
-                self.read_object(user)?.try_into().map_err(|_| errno!(EINVAL))
-            }
-        }
-    }
-
-    /// Read exactly `len` objects from `user`, returning them as a Vec.
-    fn read_multi_arch_objects_to_vec<
-        T,
-        T64: FromBytes + TryInto<T>,
-        T32: FromBytes + TryInto<T>,
-    >(
-        &self,
-        user: MappingMultiArchUserRef<T, T64, T32>,
-        len: usize,
-    ) -> Result<Vec<T>, Errno> {
-        match user {
-            MappingMultiArchUserRef::<T, T64, T32>::Arch64(user, _) => self
-                .read_objects_to_vec(user, len)?
-                .into_iter()
-                .map(TryInto::<T>::try_into)
-                .collect::<Result<Vec<T>, _>>()
-                .map_err(|_| errno!(EINVAL)),
-            MappingMultiArchUserRef::<T, T64, T32>::Arch32(user) => self
-                .read_objects_to_vec(user, len)?
-                .into_iter()
-                .map(TryInto::<T>::try_into)
-                .collect::<Result<Vec<T>, _>>()
-                .map_err(|_| errno!(EINVAL)),
-        }
-    }
-
     /// Reads the first `partial` bytes of an object, leaving any remainder 0-filled.
     ///
     /// This is used for reading size-versioned structures where the user can specify an older
@@ -465,13 +408,7 @@ pub trait MemoryAccessorExt: MemoryAccessor {
             return error!(EINVAL);
         }
 
-        if iovec_addr.is_arch32() {
-            let ub32s: UserBuffers32 =
-                self.read_objects_to_smallvec(iovec_addr.addr().into(), iovec_count)?;
-            Ok(ub32s.iter().map(|&ub32| ub32.into()).collect())
-        } else {
-            self.read_objects_to_smallvec(iovec_addr.addr().into(), iovec_count)
-        }
+        self.read_objects_to_smallvec(iovec_addr.addr().into(), iovec_count)
     }
 
     /// Reads up to `max_size` bytes from `string`, stopping at the first discovered null byte and
@@ -623,41 +560,6 @@ pub trait MemoryAccessorExt: MemoryAccessor {
         objects: &[T],
     ) -> Result<usize, Errno> {
         self.write_memory(user.addr(), objects.as_bytes())
-    }
-
-    fn write_multi_arch_ptr<Addr, T64, T32>(
-        &self,
-        user: Addr,
-        object: MultiArchUserRef<T64, T32>,
-    ) -> Result<usize, Errno>
-    where
-        Addr: Into<UserAddress>,
-    {
-        if object.is_arch32() {
-            let value = u32::try_from(object.ptr()).map_err(|_| errno!(EINVAL))?;
-            self.write_memory(user.into(), value.as_bytes())
-        } else {
-            self.write_memory(user.into(), object.ptr().as_bytes())
-        }
-    }
-
-    fn write_multi_arch_object<
-        T,
-        T64: IntoBytes + Immutable + TryFrom<T>,
-        T32: IntoBytes + Immutable + TryFrom<T>,
-    >(
-        &self,
-        user: MappingMultiArchUserRef<T, T64, T32>,
-        object: T,
-    ) -> Result<usize, Errno> {
-        match user {
-            MappingMultiArchUserRef::<T, T64, T32>::Arch64(user, _) => {
-                self.write_object(user, &T64::try_from(object).map_err(|_| errno!(EINVAL))?)
-            }
-            MappingMultiArchUserRef::<T, T64, T32>::Arch32(user) => {
-                self.write_object(user, &T32::try_from(object).map_err(|_| errno!(EINVAL))?)
-            }
-        }
     }
 }
 

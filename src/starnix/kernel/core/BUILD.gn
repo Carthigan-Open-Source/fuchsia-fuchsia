@@ -55,7 +55,6 @@ rustc_library("core") {
     "bpf/mod.rs",
     "bpf/program.rs",
     "bpf/syscalls.rs",
-    "device/block.rs",
     "device/kobject.rs",
     "device/kobject_store.rs",
     "device/mem.rs",

@@ -13,7 +13,6 @@ use crate::task::{
 use crate::vfs::{FsContext, Namespace, SharedFdTable};
 use starnix_sync::allow_subclass;
 use starnix_task_command::TaskCommand;
-use starnix_types::arch::ArchWidth;
 use starnix_uapi::auth::Credentials;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::personality::PersonalityFlags;
@@ -389,7 +388,7 @@ where
             None,
             Default::default(),
             kernel.root_uts_ns.clone(),
-            RobustListHeadPtr::null(&ArchWidth::Arch64),
+            RobustListHeadPtr::default(),
             default_timerslack,
             PersonalityFlags::default(),
             kernel_thread,
@@ -445,7 +444,7 @@ pub fn create_kernel_thread(
         None,
         scheduler_state,
         uts_ns,
-        RobustListHeadPtr::null(&ArchWidth::Arch64),
+        RobustListHeadPtr::default(),
         default_timerslack_ns,
         PersonalityFlags::default(),
         Some(kernel_thread),

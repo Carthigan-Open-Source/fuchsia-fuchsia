@@ -9,7 +9,6 @@ use super::{
 };
 use crate::mm::MemoryAccessorExt;
 use crate::security;
-use crate::syscalls::time::TimeValPtr;
 use crate::task::{CurrentTask, EventHandler, WaitCanceler, Waiter};
 use crate::vfs::buffers::{AncillaryData, InputBuffer, MessageReadInfo, OutputBuffer};
 use crate::vfs::{BlockingOpWaiter, DowncastedFile, FileHandle, FileObject, FsNodeHandle};
@@ -21,7 +20,7 @@ use starnix_types::user_buffer::UserBuffer;
 use starnix_uapi::as_any::AsAny;
 use starnix_uapi::auth::{CAP_NET_ADMIN, CAP_NET_RAW};
 use starnix_uapi::errors::{ENOTTY, Errno};
-use starnix_uapi::user_address::{MappingMultiArchUserRef, UserAddress};
+use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
     SO_DOMAIN, SO_PROTOCOL, SO_RCVTIMEO, SO_SNDTIMEO, SO_TYPE, SOL_SOCKET, errno, error, socklen_t,
@@ -30,7 +29,7 @@ use starnix_uapi::{
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
-use zerocopy::FromBytes;
+use zerocopy::{FromBytes, IntoBytes};
 
 pub const DEFAULT_LISTEN_BACKLOG: usize = 1024;
 
@@ -419,37 +418,6 @@ impl SockOptValue {
     }
 }
 
-// Trait used to provide `read_from_sockopt_value` for `MappingMultiArchUserRef`.
-pub trait ReadFromSockOptValue {
-    type Result;
-    fn read_from_sockopt_value(
-        current_task: &CurrentTask,
-        buffer: &SockOptValue,
-    ) -> Result<Self::Result, Errno>;
-}
-
-impl<T, T64, T32> ReadFromSockOptValue for MappingMultiArchUserRef<T, T64, T32>
-where
-    T64: FromBytes + TryInto<T>,
-    T32: FromBytes + TryInto<T>,
-{
-    type Result = T;
-    fn read_from_sockopt_value(
-        current_task: &CurrentTask,
-        buffer: &SockOptValue,
-    ) -> Result<T, Errno> {
-        match buffer {
-            SockOptValue::Value(buffer) => {
-                Self::read_from_prefix(current_task, &buffer).map_err(|_| errno!(EINVAL))
-            }
-            SockOptValue::User(user_buffer) => {
-                let user_ref = Self::new_with_ref(current_task, user_buffer.clone())?;
-                current_task.read_multi_arch_object(user_ref)
-            }
-        }
-    }
-}
-
 impl Socket {
     /// Creates a new unbound socket.
     ///
@@ -534,7 +502,7 @@ impl Socket {
         optval: SockOptValue,
     ) -> Result<(), Errno> {
         let read_timeval = || {
-            let timeval = TimeValPtr::read_from_sockopt_value(current_task, &optval)?;
+            let timeval: uapi::timeval = optval.read(current_task)?;
             let duration = duration_from_timeval(timeval)?;
             Ok(if duration == zx::MonotonicDuration::default() { None } else { Some(duration) })
         };
@@ -566,13 +534,11 @@ impl Socket {
                 SO_PROTOCOL => self.protocol.as_raw().to_ne_bytes().to_vec(),
                 SO_RCVTIMEO => {
                     let duration = self.receive_timeout().unwrap_or_default();
-                    TimeValPtr::into_bytes(current_task, timeval_from_duration(duration))
-                        .map_err(|_| errno!(EINVAL))?
+                    timeval_from_duration(duration).as_bytes().to_vec()
                 }
                 SO_SNDTIMEO => {
                     let duration = self.send_timeout().unwrap_or_default();
-                    TimeValPtr::into_bytes(current_task, timeval_from_duration(duration))
-                        .map_err(|_| errno!(EINVAL))?
+                    timeval_from_duration(duration).as_bytes().to_vec()
                 }
                 SO_ANDROID_DROP_REASON => {
                     track_stub!(

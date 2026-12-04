@@ -15,9 +15,10 @@ use crate::task::loader::{
     ResolvedProgram, load_executable, resolve_elf_interpreter, resolve_executable,
 };
 use crate::task::{
-    EventHandler, ExitStatus, PageFaultExceptionReport, RobustListHeadPtr, RunState, SeccompFilter,
-    SeccompFilterContainer, SeccompState, SeccompStateValue, SignalHandler, SignalHandlerInner,
-    Task, TaskFlags, TaskRunningState, ThreadState, Waiter, confirm_fs_syscall_trace_if,
+    EventHandler, ExitStatus, PageFaultExceptionReport, RobustList, RobustListHead,
+    RobustListHeadPtr, RunState, SeccompFilter, SeccompFilterContainer, SeccompState,
+    SeccompStateValue, SignalHandler, SignalHandlerInner, Task, TaskFlags, TaskRunningState,
+    ThreadState, Waiter, confirm_fs_syscall_trace_if,
 };
 use crate::vfs::rw_queue::RwQueueWriteGuard;
 use crate::vfs::{
@@ -48,7 +49,7 @@ use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::signals::{
     SIGCHLD, SIGCONT, SIGILL, SIGKILL, SIGSEGV, SIGSYS, SIGTRAP, SigSet, Signal, UncheckedSignal,
 };
-use starnix_uapi::user_address::{ArchSpecific, UserAddress, UserRef};
+use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::vfs::ResolveFlags;
 use starnix_uapi::{
     CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_CLEAR_SIGHAND, CLONE_FILES, CLONE_FS,
@@ -1381,8 +1382,6 @@ impl CurrentTask {
         // across `execve(2)`.
         self.thread_group().reset_signal_actions_for_exec();
 
-        let elf_arch_width = resolved_program.arch_width().ok_or_else(|| errno!(EINVAL))?;
-
         // Now that the exec will definitely finish (or crash), notify owners of
         // locked futexes for the current process, which will be impossible to
         // update after process image is replaced.  See get_robust_list(2).
@@ -1393,7 +1392,6 @@ impl CurrentTask {
             self.thread_group().root_vmar.unowned(),
             self.mm().ok().cloned(),
             resolved_program.file.name().to_passive(),
-            elf_arch_width,
             old_mappings,
         )?;
 
@@ -1446,7 +1444,7 @@ impl CurrentTask {
         {
             let mut state = self.write();
             state.set_sigaltstack(None);
-            state.robust_list_head = RobustListHeadPtr::null(self);
+            state.robust_list_head = RobustListHeadPtr::default();
         }
 
         self.set_command_name(resolved_program.command_name());
@@ -1474,7 +1472,7 @@ impl CurrentTask {
 
         let regs: zx_restricted_state_t = start_info.into();
         self.thread_state.registers.load(regs);
-        self.thread_state.extended_pstate.reset_with_arch(self.thread_state.arch_width());
+        self.thread_state.extended_pstate.reset();
 
         // The exit signal (and that of the children) is reset to SIGCHLD.
         {
@@ -1594,9 +1592,7 @@ impl CurrentTask {
         &mut self,
         syscall: &Syscall,
     ) -> Option<Result<SyscallResult, Errno>> {
-        if !self.is_arch32()
-            && self.seccomp_filter_state.is_syscall_always_allowed(syscall.decl.number)
-        {
+        if self.seccomp_filter_state.is_syscall_always_allowed(syscall.decl.number) {
             return None;
         }
         self.run_seccomp_filters_slow(syscall)
@@ -1641,7 +1637,8 @@ impl CurrentTask {
             // No one has called set_robust_list.
             return;
         }
-        let robust_list_res = self.read_multi_arch_object(task_state.robust_list_head);
+        let robust_list_res =
+            self.read_object(task_state.robust_list_head).map(RobustListHead::from);
 
         let head = if let Ok(head) = robust_list_res {
             head
@@ -1654,7 +1651,7 @@ impl CurrentTask {
         let mut entries_count = 0;
         let mut curr_ptr = head.list.next;
         while curr_ptr.addr() != robust_list_addr.into() && entries_count < ROBUST_LIST_LIMIT {
-            let curr_ref = self.read_multi_arch_object(curr_ptr);
+            let curr_ref = self.read_object(curr_ptr).map(RobustList::from);
 
             let curr = if let Ok(curr) = curr_ref {
                 curr
@@ -1918,7 +1915,7 @@ impl CurrentTask {
         let command;
         let creds;
         let scheduler_state;
-        let robust_list_head = RobustListHeadPtr::null(self);
+        let robust_list_head = RobustListHeadPtr::default();
         let child_signal_mask;
         let timerslack_ns;
         let personality;
@@ -2134,7 +2131,6 @@ impl CurrentTask {
                 let child_mm = MemoryManager::snapshot_of(
                     self.mm()?,
                     child.thread_group.root_vmar.unowned(),
-                    self.thread_state.arch_width(),
                     AioContextInheritance::Skip,
                 )?;
                 child.running_state()?.mm.update(child_mm);
@@ -2172,7 +2168,6 @@ impl CurrentTask {
                 let child_mm = MemoryManager::snapshot_of(
                     self.mm()?,
                     child.thread_group.root_vmar.unowned(),
-                    self.thread_state.arch_width(),
                     AioContextInheritance::Inherit,
                 )?;
                 child.running_state()?.mm.update(child_mm);
@@ -2522,12 +2517,6 @@ impl CurrentTask {
         }
 
         security::check_task_capable(self, CAP_KILL)
-    }
-}
-
-impl ArchSpecific for CurrentTask {
-    fn is_arch32(&self) -> bool {
-        self.thread_state.is_arch32()
     }
 }
 

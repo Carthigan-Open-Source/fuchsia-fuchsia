@@ -5,9 +5,6 @@
 #![allow(non_upper_case_globals)]
 
 use crate::SyscallArg;
-use starnix_types::arch::ArchWidth;
-#[allow(unused_imports)]
-use starnix_uapi::user_address::ArchSpecific;
 
 /// Helper for for_each_syscall! that adds any architecture-specific syscalls.
 ///
@@ -493,17 +490,14 @@ macro_rules! syscall_number_to_trace_name_callback {
 #[derive(Copy, Clone)]
 pub struct SyscallDecl {
     pub number: u64,
-
-    #[cfg_attr(target_arch = "x86_64", allow(unused))]
-    pub arch_width: ArchWidth,
 }
 
 impl SyscallDecl {
     /// The SyscallDecl for the given syscall number.
     ///
     /// Returns &DECL_UNKNOWN if the given syscall number is not known.
-    pub fn from_number(number: u64, arch_width: ArchWidth) -> SyscallDecl {
-        Self { arch_width, number }
+    pub fn from_number(number: u64) -> SyscallDecl {
+        Self { number }
     }
 
     pub fn name(&self) -> &'static str {

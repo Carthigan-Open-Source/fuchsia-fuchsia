@@ -231,8 +231,7 @@ impl FileOps for Ashmem {
         arg: SyscallArg,
     ) -> Result<SyscallResult, Errno> {
         match request {
-            #[allow(unreachable_patterns)]
-            ASHMEM_SET_SIZE | starnix_uapi::arch32::ASHMEM_SET_SIZE => {
+            ASHMEM_SET_SIZE => {
                 let mut state = self.state.lock();
 
                 if self.is_mapped() {
@@ -248,10 +247,8 @@ impl FileOps for Ashmem {
                 if self.is_mapped() {
                     return error!(EINVAL);
                 }
-                let name = current_task.read_c_string_to_vec(
-                    UserCString::new(current_task, arg),
-                    ASHMEM_NAME_LEN as usize,
-                )?;
+                let name = current_task
+                    .read_c_string_to_vec(UserCString::from(arg), ASHMEM_NAME_LEN as usize)?;
                 state.name = CString::new(name).map_err(|_| errno!(EINVAL))?;
                 Ok(SUCCESS)
             }
@@ -260,8 +257,7 @@ impl FileOps for Ashmem {
                 current_task.write_memory(arg.into(), state.name.as_bytes_with_nul())?;
                 Ok(SUCCESS)
             }
-            #[allow(unreachable_patterns)]
-            ASHMEM_SET_PROT_MASK | starnix_uapi::arch32::ASHMEM_SET_PROT_MASK => {
+            ASHMEM_SET_PROT_MASK => {
                 let mut prot_flags =
                     ProtectionFlags::from_access_bits(arg.into()).ok_or_else(|| errno!(EINVAL))?;
                 let read_implies_exec =
@@ -350,8 +346,7 @@ impl FileOps for Ashmem {
                 }
                 return Ok(ASHMEM_IS_UNPINNED.into());
             }
-            #[allow(unreachable_patterns)]
-            uapi::ASHMEM_GET_FILE_ID | uapi::arch32::ASHMEM_GET_FILE_ID => {
+            uapi::ASHMEM_GET_FILE_ID => {
                 let state = self.state.lock();
                 current_task.write_object(arg.into(), &(state.id))?;
                 Ok(SUCCESS)

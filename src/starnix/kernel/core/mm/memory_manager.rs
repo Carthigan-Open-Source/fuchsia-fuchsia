@@ -35,7 +35,6 @@ use starnix_sync::{
     LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, LockGuarded,
     MemoryManagerCachedStatsLock, MemoryManagerStateLock, Unlocked, assert_lock_level,
 };
-use starnix_types::arch::ArchWidth;
 use starnix_types::futex_address::FutexAddress;
 use starnix_types::math::{round_down_to_system_page_size, round_up_to_system_page_size};
 use starnix_types::user_buffer::{UserBuffer, UserBuffers};
@@ -49,7 +48,7 @@ use starnix_uapi::restricted_aspace::{
     RESTRICTED_ASPACE_SIZE,
 };
 use starnix_uapi::signals::{SIGBUS, SIGSEGV};
-use starnix_uapi::user_address::{ArchSpecific, UserAddress};
+use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::{
     MADV_COLD, MADV_COLLAPSE, MADV_DODUMP, MADV_DOFORK, MADV_DONTDUMP, MADV_DONTFORK,
     MADV_DONTNEED, MADV_DONTNEED_LOCKED, MADV_FREE, MADV_HUGEPAGE, MADV_HWPOISON, MADV_KEEPONFORK,
@@ -95,9 +94,6 @@ const ASLR_RANDOM_BITS: usize = 28;
 
 #[cfg(target_arch = "riscv64")]
 const ASLR_RANDOM_BITS: usize = 18;
-
-/// Number of bits of entropy for processes running in 32 bits mode.
-const ASLR_32_RANDOM_BITS: usize = 8;
 
 // The biggest we expect stack to be; increase as needed
 // TODO(https://fxbug.dev/571982693): Compute stack layout and growth limits from RLIMIT_STACK.
@@ -442,9 +438,6 @@ pub struct MemoryManagerState {
 
     forkable_state: MemoryManagerForkableState,
 }
-
-// 64k under the 4GB
-const LOWER_4GB_LIMIT: UserAddress = UserAddress::const_from(0xffff_0000);
 
 #[derive(Default, Clone)]
 pub struct MemoryManagerForkableState {
@@ -3585,37 +3578,6 @@ impl MemoryManagerState {
         }
     }
 
-    fn cache_flush(
-        &self,
-        range: Range<UserAddress>,
-        context: &MappingContext,
-    ) -> Result<(), Errno> {
-        let mut addr = range.start;
-        let size = range.end - range.start;
-        for (mapping, len) in self.get_contiguous_mappings_at(addr, size, context)? {
-            if !mapping.can_read() {
-                return error!(EFAULT);
-            }
-            if mapping.mapping_mode() == MappingMode::Lazy {
-                addr = (addr + len)?;
-                continue;
-            }
-            // SAFETY: This is operating on a readable restricted mode mapping and will not fault.
-            zx::Status::ok(unsafe {
-                zx::sys::zx_cache_flush(
-                    addr.ptr() as *const u8,
-                    len,
-                    zx::sys::ZX_CACHE_FLUSH_DATA | zx::sys::ZX_CACHE_FLUSH_INSN,
-                )
-            })
-            .map_err(impossible_error)?;
-
-            addr = (addr + len).unwrap(); // unwrap since we're iterating within the address space.
-        }
-        // Did we flush the entire range?
-        if addr != range.end { error!(EFAULT) } else { Ok(()) }
-    }
-
     fn force_write_memory(
         &mut self,
         kernel: &Kernel,
@@ -4774,11 +4736,6 @@ impl MemoryManager {
         if copied == 0 && length > 0 { error!(EFAULT) } else { Ok(copied) }
     }
 
-    /// Performs a data and instruction cache flush over the given address range.
-    pub fn cache_flush(&self, range: Range<UserAddress>) -> Result<(), Errno> {
-        self.state.read().cache_flush(range, &self.mapping_context)
-    }
-
     /// Register the address space managed by this memory manager for interest in
     /// receiving private expedited memory barriers of the given type.
     ///
@@ -4815,7 +4772,6 @@ pub struct MappingContext {
     ///
     /// We map userspace memory in this child VMAR so that we can destroy the
     /// entire VMAR during exec.
-    /// For 32-bit tasks, we limit the user_vmar to correspond to the available memory.
     ///
     /// This field is set to `ZX_HANDLE_INVALID` when the address-space has been destroyed (e.g. on
     /// `exec()`), allowing the value to be pro-actively checked for, or the `ZX_ERR_BAD_HANDLE`
@@ -4942,9 +4898,6 @@ pub struct MemoryManager {
 
     /// A mechanism to be notified when this `MemoryManager` is destroyed.
     pub drop_notifier: DropNotifier,
-
-    /// The architecture width of the process.
-    pub arch_width: ArchWidth,
 
     /// Cached `(timestamp, stats)` to avoid expensive Zircon VMAR walks on repeated procfs reads;
     /// see [`Self::get_stats`] for the caching contract.
@@ -5075,12 +5028,6 @@ impl Drop for SharedMemoryManager {
     }
 }
 
-impl ArchSpecific for MemoryManager {
-    fn is_arch32(&self) -> bool {
-        self.arch_width.is_arch32()
-    }
-}
-
 fn check_access_permissions_in_page_fault(
     is_write: bool,
     is_execute: bool,
@@ -5124,9 +5071,8 @@ fn unresolved_page_fault_signal(
 
 impl MemoryManager {
     /// Returns a new `MemoryManager` suitable for use in tests.
-    pub fn new_for_test(root_vmar: zx::Unowned<'_, zx::Vmar>, arch_width: ArchWidth) -> Arc<Self> {
-        Self::new(root_vmar, arch_width, /* executable_node = */ None)
-            .expect("can create MemoryManager")
+    pub fn new_for_test(root_vmar: zx::Unowned<'_, zx::Vmar>) -> Arc<Self> {
+        Self::new(root_vmar, /* executable_node = */ None).expect("can create MemoryManager")
     }
 
     // Returns details of mappings in the `user_vmar`, or an empty vector if the `user_vmar` has
@@ -5156,17 +5102,13 @@ impl MemoryManager {
         *cached_stats = None;
     }
 
-    /// Allocates a new userspace VMAR matching `arch_width` under the restricted-mode `root_vmar`.
+    /// Allocates a new userspace VMAR under the restricted-mode `root_vmar`.
     fn create_user_vmar(
         root_vmar: zx::Unowned<'_, zx::Vmar>,
-        arch_width: ArchWidth,
     ) -> Result<(zx::Vmar, zx::VmarInfo), Errno> {
         debug_assert!(!root_vmar.is_invalid());
 
-        let mut vmar_info = root_vmar.info().map_err(|status| from_status_like_fdio!(status))?;
-        if arch_width.is_arch32() {
-            vmar_info.len = (LOWER_4GB_LIMIT.ptr() - vmar_info.base) as usize;
-        }
+        let vmar_info = root_vmar.info().map_err(|status| from_status_like_fdio!(status))?;
 
         let (user_vmar, ptr) = root_vmar
             .allocate(
@@ -5185,33 +5127,27 @@ impl MemoryManager {
 
         // Ensure that the `user_vmar_info` matches assumptions for the requested layout.
         debug_assert_eq!(RESTRICTED_ASPACE_BASE, user_vmar_info.base);
-        if arch_width.is_arch32() {
-            debug_assert_eq!(LOWER_4GB_LIMIT.ptr() - user_vmar_info.base, user_vmar_info.len);
-        } else {
-            debug_assert_eq!(RESTRICTED_ASPACE_SIZE, user_vmar_info.len);
-        }
+        debug_assert_eq!(RESTRICTED_ASPACE_SIZE, user_vmar_info.len);
 
         Ok((user_vmar, user_vmar_info))
     }
 
-    /// Returns a new `MemoryManager` initialized with a new userspace VMAR matching the specified
-    /// `arch_width`, under the specified restricted-mode `root_vmar`.  The `executable_node` that
-    /// the new address-space will execute may optionally be supplied.
+    /// Returns a new `MemoryManager` initialized with a new userspace VMAR, under the specified
+    /// restricted-mode `root_vmar`.  The `executable_node` that the new address-space will execute
+    /// may optionally be supplied.
     fn new(
         root_vmar: zx::Unowned<'_, zx::Vmar>,
-        arch_width: ArchWidth,
         executable_node: Option<NamespaceNode>,
     ) -> Result<Arc<Self>, Errno> {
-        Self::new_internal(root_vmar, arch_width, executable_node, false)
+        Self::new_internal(root_vmar, executable_node, false)
     }
 
     fn new_internal(
         root_vmar: zx::Unowned<'_, zx::Vmar>,
-        arch_width: ArchWidth,
         executable_node: Option<NamespaceNode>,
         has_lazy_mappings: bool,
     ) -> Result<Arc<Self>, Errno> {
-        let (user_vmar, user_vmar_info) = Self::create_user_vmar(root_vmar, arch_width)?;
+        let (user_vmar, user_vmar_info) = Self::create_user_vmar(root_vmar)?;
 
         // The private anonymous backing memory object extend from the user address 0 up to the
         // highest mappable address. The pages below `user_vmar_info.base` are never mapped, but
@@ -5222,14 +5158,14 @@ impl MemoryManager {
         // Place the stack at the end of the address space, subject to ASLR adjustment. The stack
         // grows down, so the origin corresponds to the top of the initial stack.
         let stack_origin = UserAddress::from_ptr(
-            user_vmar_info.base + user_vmar_info.len - generate_random_offset_for_aslr(arch_width),
+            user_vmar_info.base + user_vmar_info.len - generate_random_offset_for_aslr(),
         )
         .round_up(*PAGE_SIZE)?;
 
         // Set the highest address that `mmap` will assign to the allocations that don't ask for a
         // specific address, subject to ASLR adjustment.
         let mmap_top = stack_origin
-            .checked_sub(MAX_STACK_SIZE + generate_random_offset_for_aslr(arch_width))
+            .checked_sub(MAX_STACK_SIZE + generate_random_offset_for_aslr())
             .ok_or_else(|| errno!(EINVAL))?;
 
         Ok(Arc::new(MemoryManager {
@@ -5258,7 +5194,6 @@ impl MemoryManager {
             ),
             inflight_vmspliced_payloads: Default::default(),
             drop_notifier: DropNotifier::default(),
-            arch_width,
             cached_stats: LockDepMutex::default(),
             membarrier_registrations: Default::default(),
             cached_stats_invalidations: LockGuarded::new(AtomicU64::new(0)),
@@ -5271,16 +5206,12 @@ impl MemoryManager {
     #[cfg(test)]
     fn enable_lazy_mappings_for_test(current_task: &mut CurrentTask) -> Arc<Self> {
         let old_mm = current_task.mm().ok().cloned();
-        let (exe_node, arch_width) = match &old_mm {
-            Some(mm) => (mm.executable_node(), mm.arch_width),
-            None => (None, ArchWidth::Arch64),
-        };
+        let exe_node = old_mm.as_ref().and_then(|mm| mm.executable_node());
         let mut _old_mappings = None;
         let mm = Self::exec_internal(
             current_task.thread_group().root_vmar.unowned(),
             old_mm,
             exe_node,
-            arch_width,
             true,
             &mut _old_mappings,
         )
@@ -5464,11 +5395,10 @@ impl MemoryManager {
     pub fn snapshot_of(
         source_mm: &Arc<MemoryManager>,
         root_vmar: zx::Unowned<'_, zx::Vmar>,
-        arch_width: ArchWidth,
         aio_contexts: AioContextInheritance,
     ) -> Result<Arc<Self>, Errno> {
         fuchsia_trace::duration!(CATEGORY_STARNIX_MM, "snapshot_of");
-        let (user_vmar, user_vmar_info) = Self::create_user_vmar(root_vmar, arch_width)?;
+        let (user_vmar, user_vmar_info) = Self::create_user_vmar(root_vmar)?;
         let backing_size = (user_vmar_info.base + user_vmar_info.len) as u64;
 
         // Hold the lock throughout the operation to uphold memory manager's invariants.
@@ -5626,7 +5556,6 @@ impl MemoryManager {
             ),
             inflight_vmspliced_payloads: Default::default(),
             drop_notifier: DropNotifier::default(),
-            arch_width,
             cached_stats: LockDepMutex::default(),
             membarrier_registrations: Default::default(),
             cached_stats_invalidations: LockGuarded::new(AtomicU64::new(0)),
@@ -5654,17 +5583,15 @@ impl MemoryManager {
         root_vmar: zx::Unowned<'_, zx::Vmar>,
         old_mm: Option<Arc<Self>>,
         exe_node: NamespaceNode,
-        arch_width: ArchWidth,
         old_mappings_out: &mut Option<ExecOldMappings>,
     ) -> Result<Arc<Self>, Errno> {
-        Self::exec_internal(root_vmar, old_mm, Some(exe_node), arch_width, false, old_mappings_out)
+        Self::exec_internal(root_vmar, old_mm, Some(exe_node), false, old_mappings_out)
     }
 
     fn exec_internal(
         root_vmar: zx::Unowned<'_, zx::Vmar>,
         old_mm: Option<Arc<Self>>,
         exe_node: Option<NamespaceNode>,
-        arch_width: ArchWidth,
         has_lazy_mappings: bool,
         old_mappings_out: &mut Option<ExecOldMappings>,
     ) -> Result<Arc<Self>, Errno> {
@@ -5696,31 +5623,23 @@ impl MemoryManager {
             *old_mappings_out = Some(ExecOldMappings { _old_mappings: mappings, _old_mm: old_mm });
         }
 
-        Self::new_internal(root_vmar, arch_width, exe_node, has_lazy_mappings)
+        Self::new_internal(root_vmar, exe_node, has_lazy_mappings)
     }
 
-    pub fn initialize_brk_origin(
-        &self,
-        arch_width: ArchWidth,
-        executable_end: UserAddress,
-    ) -> Result<(), Errno> {
+    pub fn initialize_brk_origin(&self, executable_end: UserAddress) -> Result<(), Errno> {
         self.state.write().brk_origin = executable_end
-            .checked_add(generate_random_offset_for_aslr(arch_width))
+            .checked_add(generate_random_offset_for_aslr())
             .ok_or_else(|| errno!(EINVAL))?;
         Ok(())
     }
 
     // Get a randomised address for loading a position-independent executable.
-    pub fn get_random_base_for_executable(
-        &self,
-        arch_width: ArchWidth,
-        length: usize,
-    ) -> Result<UserAddress, Errno> {
+    pub fn get_random_base_for_executable(&self, length: usize) -> Result<UserAddress, Errno> {
         let state = self.state.read();
 
         // Place it at approx. 2/3 of the available mmap space, subject to ASLR adjustment.
         let base = round_up_to_system_page_size(2 * state.mmap_top.ptr() / 3).unwrap()
-            + generate_random_offset_for_aslr(arch_width);
+            + generate_random_offset_for_aslr();
         if base.checked_add(length).ok_or_else(|| errno!(EINVAL))? <= state.mmap_top.ptr() {
             Ok(UserAddress::from_ptr(base))
         } else {
@@ -6205,13 +6124,9 @@ impl MemoryManager {
             is_execute,
         } = decoded;
         #[cfg(target_arch = "aarch64")]
-        // On aarch64, 64-bit processes can use Top Byte Ignore (TBI). We need to mask out the
-        // top byte of the faulting address to get the actual userspace address.
-        let addr = if self.is_arch64() {
-            UserAddress::from(raw_faulting_address & 0x00FF_FFFF_FFFF_FFFF)
-        } else {
-            UserAddress::from(raw_faulting_address)
-        };
+        // On aarch64, processes can use Top Byte Ignore (TBI). We need to mask out the top byte of
+        // the faulting address to get the actual userspace address.
+        let addr = UserAddress::from(raw_faulting_address & 0x00FF_FFFF_FFFF_FFFF);
         #[cfg(not(target_arch = "aarch64"))]
         let addr = UserAddress::from(raw_faulting_address);
 
@@ -7049,12 +6964,10 @@ pub fn create_anonymous_mapping_memory(size: u64) -> Result<Arc<MemoryObject>, E
     Ok(Arc::new(memory))
 }
 
-fn generate_random_offset_for_aslr(arch_width: ArchWidth) -> usize {
+fn generate_random_offset_for_aslr() -> usize {
     // Generate a number with ASLR_RANDOM_BITS.
     let randomness = {
-        let random_bits =
-            if arch_width.is_arch32() { ASLR_32_RANDOM_BITS } else { ASLR_RANDOM_BITS };
-        let mask = (1 << random_bits) - 1;
+        let mask = (1 << ASLR_RANDOM_BITS) - 1;
         let mut bytes = [0; std::mem::size_of::<usize>()];
         starnix_crypto::cprng_draw(&mut bytes);
         usize::from_le_bytes(bytes) & mask
@@ -7297,7 +7210,6 @@ mod tests {
                 child_task.thread_group().root_vmar.unowned(),
                 child_task.running_state().mm.upgrade(),
                 exe_node,
-                ArchWidth::Arch64,
                 &mut _old_mappings,
             )
             .expect("exec child memory manager");
@@ -7435,7 +7347,6 @@ mod tests {
                 current_task.thread_group().root_vmar.unowned(),
                 current_task.running_state().mm.upgrade(),
                 node,
-                ArchWidth::Arch64,
                 &mut _old_mappings,
             )
             .expect("failed to exec memory manager");
@@ -7650,7 +7561,7 @@ mod tests {
             ma.write_memory(addr, &random_data).expect("failed to write test string");
             // We should read the same value minus the last byte (NUL char).
             assert_eq!(
-                ma.read_c_string_to_vec(UserCString::new(current_task, addr), max_size).unwrap(),
+                ma.read_c_string_to_vec(UserCString::new(addr), max_size).unwrap(),
                 random_data[..max_size - 1]
             );
         })
@@ -7679,25 +7590,21 @@ mod tests {
 
             // Expect EFAULT if the string runs into an unmapped page before `max_size`.
             assert_eq!(
-                ma.read_c_string_to_vec(UserCString::new(current_task, test_addr), max_size),
+                ma.read_c_string_to_vec(UserCString::new(test_addr), max_size),
                 error!(EFAULT)
             );
             // Expect ENAMETOOLONG if `max_size` is reached right at the unmapped page boundary.
             assert_eq!(
-                ma.read_c_string_to_vec(UserCString::new(current_task, test_addr), test_str.len()),
+                ma.read_c_string_to_vec(UserCString::new(test_addr), test_str.len()),
                 error!(ENAMETOOLONG)
             );
             // Expect EFAULT if a multi-chunk read fills the first page and faults on the next.
-            assert_eq!(
-                ma.read_c_string_to_vec(UserCString::new(current_task, addr), max_size),
-                error!(EFAULT)
-            );
+            assert_eq!(ma.read_c_string_to_vec(UserCString::new(addr), max_size), error!(EFAULT));
 
             // Expect success if the string is terminated.
             ma.write_memory((addr + (page_size - 1)).unwrap(), b"\0").expect("failed to write nul");
             assert_eq!(
-                ma.read_c_string_to_vec(UserCString::new(current_task, test_addr), max_size)
-                    .unwrap(),
+                ma.read_c_string_to_vec(UserCString::new(test_addr), max_size).unwrap(),
                 "foo"
             );
 
@@ -7712,22 +7619,18 @@ mod tests {
             ma.write_memory((addr + (page_size - 1)).unwrap(), b"bar\0")
                 .expect("failed to write extra chars");
             assert_eq!(
-                ma.read_c_string_to_vec(UserCString::new(current_task, test_addr), max_size)
-                    .unwrap(),
+                ma.read_c_string_to_vec(UserCString::new(test_addr), max_size).unwrap(),
                 "foobar",
             );
 
             // Expect error if the string exceeds max limit
             assert_eq!(
-                ma.read_c_string_to_vec(UserCString::new(current_task, test_addr), 2),
+                ma.read_c_string_to_vec(UserCString::new(test_addr), 2),
                 error!(ENAMETOOLONG)
             );
 
             // Expect error if the address is invalid.
-            assert_eq!(
-                ma.read_c_string_to_vec(UserCString::null(current_task), max_size),
-                error!(EFAULT)
-            );
+            assert_eq!(ma.read_c_string_to_vec(UserCString::default(), max_size), error!(EFAULT));
         })
         .await;
     }
@@ -7818,25 +7721,16 @@ mod tests {
             ma.write_memory(test_addr, test_str).expect("failed to write test string");
 
             // Expect EFAULT if the string runs into an unmapped page before `buf.len()`.
-            assert_eq!(
-                ma.read_c_string(UserCString::new(current_task, test_addr), buf),
-                error!(EFAULT)
-            );
+            assert_eq!(ma.read_c_string(UserCString::new(test_addr), buf), error!(EFAULT));
             // Expect ENAMETOOLONG if `buffer` fills right up to the unmapped page boundary.
             assert_eq!(
-                ma.read_c_string(
-                    UserCString::new(current_task, test_addr),
-                    &mut [MaybeUninit::uninit(); 4]
-                ),
+                ma.read_c_string(UserCString::new(test_addr), &mut [MaybeUninit::uninit(); 4]),
                 error!(ENAMETOOLONG)
             );
 
             // Expect success if the string is terminated.
             ma.write_memory((addr + (page_size - 1)).unwrap(), b"\0").expect("failed to write nul");
-            assert_eq!(
-                ma.read_c_string(UserCString::new(current_task, test_addr), buf).unwrap(),
-                "foo"
-            );
+            assert_eq!(ma.read_c_string(UserCString::new(test_addr), buf).unwrap(), "foo");
 
             // Expect success if the string spans over two mappings.
             assert_eq!(
@@ -7848,22 +7742,16 @@ mod tests {
             //assert_eq!(mm.get_mapping_count(), 2);
             ma.write_memory((addr + (page_size - 1)).unwrap(), b"bar\0")
                 .expect("failed to write extra chars");
-            assert_eq!(
-                ma.read_c_string(UserCString::new(current_task, test_addr), buf).unwrap(),
-                "foobar"
-            );
+            assert_eq!(ma.read_c_string(UserCString::new(test_addr), buf).unwrap(), "foobar");
 
             // Expect error if the string does not fit in the provided buffer.
             assert_eq!(
-                ma.read_c_string(
-                    UserCString::new(current_task, test_addr),
-                    &mut [MaybeUninit::uninit(); 2]
-                ),
+                ma.read_c_string(UserCString::new(test_addr), &mut [MaybeUninit::uninit(); 2]),
                 error!(ENAMETOOLONG)
             );
 
             // Expect error if the address is invalid.
-            assert_eq!(ma.read_c_string(UserCString::null(current_task), buf), error!(EFAULT));
+            assert_eq!(ma.read_c_string(UserCString::default(), buf), error!(EFAULT));
         })
         .await;
     }
@@ -7895,12 +7783,12 @@ mod tests {
             data[max_size] = 0;
             ma.write_memory(base, &data).unwrap();
             assert_eq!(
-                ma.read_c_string_to_vec(UserCString::new(current_task, base), max_size),
+                ma.read_c_string_to_vec(UserCString::new(base), max_size),
                 error!(ENAMETOOLONG)
             );
             ma.write_memory((base + (max_size - 1)).unwrap(), b"\0").unwrap();
             assert_eq!(
-                ma.read_c_string_to_vec(UserCString::new(current_task, base), max_size).unwrap(),
+                ma.read_c_string_to_vec(UserCString::new(base), max_size).unwrap(),
                 data[..max_size - 1]
             );
 
@@ -7910,7 +7798,7 @@ mod tests {
             let start = (base + (page_size - 4)).unwrap();
             let gap_page = (base + 2 * page_size).unwrap();
             assert_eq!(
-                ma.read_c_string_to_vec(UserCString::new(current_task, start), max_size),
+                ma.read_c_string_to_vec(UserCString::new(start), max_size),
                 error!(ENAMETOOLONG)
             );
             assert!(mm.state.read().mappings.get(gap_page).is_none());
@@ -11143,7 +11031,6 @@ mod tests {
                 current_task.thread_group().root_vmar.unowned(),
                 current_task.running_state().mm.upgrade(),
                 node,
-                ArchWidth::Arch64,
                 &mut _old_mappings,
             )
             .expect("failed to exec memory manager");

@@ -6,14 +6,11 @@ use crate::mm::VmsplicePayload;
 use crate::security;
 use crate::task::CurrentTask;
 use crate::vfs::buffers::{InputBuffer, InputBufferExt as _, OutputBuffer};
-use crate::vfs::socket::syscalls::CMsgHdrPtr;
 use crate::vfs::socket::{SocketAddress, SocketDomain, SocketMessageFlags};
 use crate::vfs::{FdFlags, FdNumber, FileHandle, FsString};
 use byteorder::{ByteOrder, NativeEndian};
 use starnix_uapi::auth::{CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN};
 use starnix_uapi::errors::Errno;
-
-use starnix_uapi::user_address::{ArchSpecific, MultiArchUserRef};
 use starnix_uapi::{
     IP_PKTINFO, IP_RECVORIGDSTADDR, IP_TOS, IP_TTL, IPV6_HOPLIMIT, IPV6_PKTINFO, IPV6_TCLASS,
     SCM_CREDENTIALS, SCM_RIGHTS, SCM_SECURITY, SO_TIMESTAMP, SO_TIMESTAMPNS, SOL_IP, SOL_IPV6,
@@ -22,20 +19,6 @@ use starnix_uapi::{
 use std::fmt::Debug;
 use std::sync::Arc;
 use zerocopy::{FromBytes, IntoBytes};
-
-uapi::check_arch_independent_layout! {
-    in_pktinfo {
-        ipi_ifindex,
-        ipi_spec_dst,
-        ipi_addr,
-    }
-    in6_pktinfo {
-        ipi6_addr,
-        ipi6_ifindex,
-    }
-}
-
-pub type UcredPtr = MultiArchUserRef<uapi::ucred, uapi::arch32::ucred>;
 
 /// A `Message` represents a typed segment of bytes within a `MessageQueue`.
 #[derive(Clone, Debug)]
@@ -133,16 +116,14 @@ impl ControlMsg {
         self.data.truncate(len)
     }
 
-    fn into_bytes<A: ArchSpecific>(self, a: &A) -> Result<Vec<u8>, ()> {
+    fn into_bytes(self) -> Vec<u8> {
         let ControlMsg { level, r#type, mut data } = self;
-        let header_size = CMsgHdrPtr::size_of_object_for(a);
+        let header_size = std::mem::size_of::<uapi::cmsghdr>();
         let cmsg_len = (header_size + data.len()) as u64;
-        let mut bytes = CMsgHdrPtr::into_bytes(
-            a,
-            uapi::cmsghdr { cmsg_len, cmsg_level: level, cmsg_type: r#type },
-        )?;
+        let mut bytes =
+            uapi::cmsghdr { cmsg_len, cmsg_level: level, cmsg_type: r#type }.as_bytes().to_vec();
         bytes.append(&mut data);
-        return Ok(bytes);
+        bytes
     }
 }
 
@@ -315,9 +296,9 @@ impl AncillaryData {
     }
 
     /// Returns the total size of all data in this message.
-    pub fn total_size(&self, current_task: &CurrentTask) -> usize {
+    pub fn total_size(&self) -> usize {
         match self {
-            AncillaryData::Unix(control) => control.total_size(current_task),
+            AncillaryData::Unix(control) => control.total_size(),
             AncillaryData::Ip(msg) => msg.get_data_size(),
         }
     }
@@ -337,7 +318,7 @@ impl AncillaryData {
         flags: SocketMessageFlags,
         space_available: usize,
     ) -> Result<AncillaryDataConvertedToBytes, Errno> {
-        let header_size = CMsgHdrPtr::size_of_object_for(current_task);
+        let header_size = std::mem::size_of::<uapi::cmsghdr>();
         let minimum_data_size = self.minimum_size();
 
         // If there is not enough space available to fit the header, return an empty vector
@@ -362,7 +343,7 @@ impl AncillaryData {
         if let Some(mut cmsg) = cmsg {
             let data_truncated = cmsg.data.len() > max_data_bytes;
             cmsg.truncate(max_data_bytes);
-            let bytes = cmsg.into_bytes(current_task).map_err(|_| errno!(EINVAL))?;
+            let bytes = cmsg.into_bytes();
             Ok(AncillaryDataConvertedToBytes {
                 bytes,
                 truncated: space_truncated || data_truncated,
@@ -456,12 +437,12 @@ impl UnixControlData {
                 //
                 // See https://man7.org/linux/man-pages/man7/unix.7.html
 
-                if message.data.len() < UcredPtr::size_of_object_for(current_task) {
+                if message.data.len() < std::mem::size_of::<uapi::ucred>() {
                     return error!(EINVAL);
                 }
 
-                let credentials = UcredPtr::read_from_prefix(current_task, &message.data)
-                    .map_err(|_| errno!(EINVAL))?;
+                let (credentials, _) =
+                    uapi::ucred::read_from_prefix(&message.data).map_err(|_| errno!(EINVAL))?;
 
                 let task_creds = current_task.current_creds();
                 let actual_pid = current_task.get_pid();
@@ -538,22 +519,19 @@ impl UnixControlData {
                 }
                 (SCM_RIGHTS, fds.as_bytes().to_owned())
             }
-            UnixControlData::Credentials(credentials) => (
-                SCM_CREDENTIALS,
-                UcredPtr::into_bytes(current_task, credentials).map_err(|_| errno!(EINVAL))?,
-            ),
+            UnixControlData::Credentials(credentials) => {
+                (SCM_CREDENTIALS, credentials.as_bytes().to_owned())
+            }
             UnixControlData::Security(string) => (SCM_SECURITY, string.as_bytes().to_owned()),
         };
         Ok(Some(ControlMsg::new(SOL_SOCKET, msg_type, data)))
     }
 
     /// Returns the total size of all data in this message.
-    pub fn total_size(&self, current_task: &CurrentTask) -> usize {
+    pub fn total_size(&self) -> usize {
         match self {
             UnixControlData::Rights(files) => files.len() * std::mem::size_of::<FdNumber>(),
-            UnixControlData::Credentials(_credentials) => {
-                UcredPtr::size_of_object_for(current_task)
-            }
+            UnixControlData::Credentials(_credentials) => std::mem::size_of::<uapi::ucred>(),
             UnixControlData::Security(string) => string.len(),
         }
     }
@@ -753,8 +731,8 @@ mod tests {
             security_server.set_enforcing(true);
             security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
 
-            let data_size = data.total_size(current_task);
-            let header_size = CMsgHdrPtr::size_of_object_for(current_task);
+            let data_size = data.total_size();
+            let header_size = std::mem::size_of::<uapi::cmsghdr>();
             let space_available = header_size + data_size;
             let result = data
                 .into_bytes(current_task, SocketMessageFlags::empty(), space_available)

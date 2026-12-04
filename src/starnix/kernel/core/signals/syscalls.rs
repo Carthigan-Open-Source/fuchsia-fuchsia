@@ -18,7 +18,6 @@ use crate::task::{
 };
 use crate::vfs::{FdFlags, FdNumber};
 use fuchsia_rcu::RcuReadScope;
-use starnix_uapi::user_address::{ArchSpecific, MultiArchUserRef};
 use starnix_uapi::{tid_t, uapi};
 
 use starnix_logging::track_stub;
@@ -36,10 +35,9 @@ use starnix_uapi::{
     sigaltstack,
 };
 use static_assertions::const_assert_eq;
-use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-pub type RUsagePtr = MultiArchUserRef<uapi::rusage, uapi::arch32::rusage>;
-type SigAction64Ptr = MultiArchUserRef<uapi::sigaction_t, uapi::arch32::sigaction64_t>;
+pub type RUsagePtr = UserRef<uapi::rusage>;
+type SigActionPtr = UserRef<uapi::sigaction_t>;
 
 /// The `rt_sigaction` syscall allows the calling process to examine and change the action
 /// associated with a specific signal.
@@ -58,26 +56,14 @@ type SigAction64Ptr = MultiArchUserRef<uapi::sigaction_t, uapi::arch32::sigactio
 pub fn sys_rt_sigaction(
     current_task: &CurrentTask,
     signum: UncheckedSignal,
-    user_action: SigAction64Ptr,
-    user_old_action: SigAction64Ptr,
+    user_action: SigActionPtr,
+    user_old_action: SigActionPtr,
     sigset_size: usize,
 ) -> Result<(), Errno> {
     if sigset_size != std::mem::size_of::<uapi::sigset_t>() {
         return error!(EINVAL);
     }
-    rt_sigaction(current_task, signum, user_action, user_old_action)
-}
 
-fn rt_sigaction<Arch32SigAction>(
-    current_task: &CurrentTask,
-    signum: UncheckedSignal,
-    user_action: MultiArchUserRef<uapi::sigaction_t, Arch32SigAction>,
-    user_old_action: MultiArchUserRef<uapi::sigaction_t, Arch32SigAction>,
-) -> Result<(), Errno>
-where
-    Arch32SigAction:
-        IntoBytes + FromBytes + Immutable + TryFrom<uapi::sigaction_t> + TryInto<uapi::sigaction_t>,
-{
     let signal = Signal::try_from(signum)?;
 
     let new_signal_action = if !user_action.is_null() {
@@ -88,7 +74,7 @@ where
             return error!(EINVAL);
         }
 
-        let signal_action = current_task.read_multi_arch_object(user_action)?;
+        let signal_action = current_task.read_object(user_action)?;
         Some(signal_action)
     } else {
         None
@@ -104,7 +90,7 @@ where
     };
 
     if !user_old_action.is_null() {
-        current_task.write_multi_arch_object(user_old_action, old_action)?;
+        current_task.write_object(user_old_action, &old_action)?;
     }
 
     Ok(())
@@ -191,7 +177,7 @@ pub fn sys_rt_sigprocmask(
     Ok(())
 }
 
-type SigAltStackPtr = MultiArchUserRef<uapi::sigaltstack, uapi::arch32::sigaltstack>;
+type SigAltStackPtr = UserRef<uapi::sigaltstack>;
 
 /// The `sigaltstack` syscall allows a process to define an alternate signal stack.
 ///
@@ -215,13 +201,11 @@ pub fn sys_sigaltstack(
         if on_signal_stack {
             return error!(EPERM);
         }
-        ss = current_task.read_multi_arch_object(user_ss)?;
+        ss = current_task.read_object(user_ss)?;
         if (ss.ss_flags & !((SS_AUTODISARM | SS_DISABLE) as i32)) != 0 {
             return error!(EINVAL);
         }
-        let min_stack_size =
-            if current_task.is_arch32() { uapi::arch32::MINSIGSTKSZ } else { uapi::MINSIGSTKSZ };
-        if ss.ss_flags & (SS_DISABLE as i32) == 0 && ss.ss_size < min_stack_size as u64 {
+        if ss.ss_flags & (SS_DISABLE as i32) == 0 && ss.ss_size < uapi::MINSIGSTKSZ as u64 {
             return error!(ENOMEM);
         }
     }
@@ -234,7 +218,7 @@ pub fn sys_sigaltstack(
         if on_signal_stack {
             old_ss.ss_flags = SS_ONSTACK as i32;
         }
-        current_task.write_multi_arch_object(user_old_ss, old_ss)?;
+        current_task.write_object(user_old_ss, &old_ss)?;
     }
 
     if !user_ss.is_null() {
@@ -293,8 +277,8 @@ pub fn sys_rt_sigsuspend(
 pub fn sys_rt_sigtimedwait(
     current_task: &mut CurrentTask,
     set_addr: UserRef<SigSet>,
-    siginfo_addr: MultiArchUserRef<uapi::siginfo_t, uapi::arch32::siginfo_t>,
-    timeout_addr: MultiArchUserRef<uapi::timespec, uapi::arch32::timespec>,
+    siginfo_addr: UserRef<uapi::siginfo_t>,
+    timeout_addr: UserRef<uapi::timespec>,
     sigset_size: usize,
 ) -> Result<Signal, Errno> {
     if sigset_size != std::mem::size_of::<SigSet>() {
@@ -308,7 +292,7 @@ pub fn sys_rt_sigtimedwait(
     let deadline = if timeout_addr.is_null() {
         zx::MonotonicInstant::INFINITE
     } else {
-        let timeout = current_task.read_multi_arch_object(timeout_addr)?;
+        let timeout = current_task.read_object(timeout_addr)?;
         zx::MonotonicInstant::after(duration_from_timespec(timeout)?)
     };
 
@@ -927,7 +911,7 @@ pub fn sys_waitid(
     current_task: &mut CurrentTask,
     id_type: u32,
     id: i32,
-    user_info: MultiArchUserRef<uapi::siginfo_t, uapi::arch32::siginfo_t>,
+    user_info: UserRef<uapi::siginfo_t>,
     options: u32,
     user_rusage: RUsagePtr,
 ) -> Result<(), Errno> {
@@ -970,7 +954,7 @@ pub fn sys_waitid(
             };
 
             track_stub!(TODO("https://fxbug.dev/322874712"), "real rusage from waitid");
-            current_task.write_multi_arch_object(user_rusage, usage)?;
+            current_task.write_object(user_rusage, &usage)?;
         }
 
         if !user_info.is_null() {
@@ -991,7 +975,7 @@ pub fn sys_waitid(
         // Under Linux, when WNOHANG is specified and no child changed state,
         // waitid returns 0 and zeroes the siginfo_t structure (and rusage if provided).
         if !user_rusage.is_null() {
-            current_task.write_multi_arch_object(user_rusage, rusage::default())?;
+            current_task.write_object(user_rusage, &rusage::default())?;
         }
 
         if !user_info.is_null() {
@@ -1059,7 +1043,7 @@ pub fn sys_wait4(
                 ),
                 ..Default::default()
             };
-            current_task.write_multi_arch_object(user_rusage, usage)?;
+            current_task.write_object(user_rusage, &usage)?;
         }
 
         if !user_wstatus.is_null() {
@@ -1561,8 +1545,8 @@ mod tests {
                     &current_task,
                     UncheckedSignal::from(SIGKILL),
                     // The signal is only checked when the action is set (i.e., action is non-null).
-                    UserRef::<sigaction_t>::new(UserAddress::from(10)).into(),
-                    UserRef::<sigaction_t>::default().into(),
+                    UserRef::<sigaction_t>::new(UserAddress::from(10)),
+                    UserRef::<sigaction_t>::default(),
                     std::mem::size_of::<SigSet>(),
                 ),
                 error!(EINVAL)
@@ -1572,8 +1556,8 @@ mod tests {
                     &current_task,
                     UncheckedSignal::from(SIGSTOP),
                     // The signal is only checked when the action is set (i.e., action is non-null).
-                    UserRef::<sigaction_t>::new(UserAddress::from(10)).into(),
-                    UserRef::<sigaction_t>::default().into(),
+                    UserRef::<sigaction_t>::new(UserAddress::from(10)),
+                    UserRef::<sigaction_t>::default(),
                     std::mem::size_of::<SigSet>(),
                 ),
                 error!(EINVAL)
@@ -1583,8 +1567,8 @@ mod tests {
                     &current_task,
                     UncheckedSignal::from(Signal::NUM_SIGNALS + 1),
                     // The signal is only checked when the action is set (i.e., action is non-null).
-                    UserRef::<sigaction_t>::new(UserAddress::from(10)).into(),
-                    UserRef::<sigaction_t>::default().into(),
+                    UserRef::<sigaction_t>::new(UserAddress::from(10)),
+                    UserRef::<sigaction_t>::default(),
                     std::mem::size_of::<SigSet>(),
                 ),
                 error!(EINVAL)
@@ -1614,8 +1598,8 @@ mod tests {
                 sys_rt_sigaction(
                     &current_task,
                     UncheckedSignal::from(SIGHUP),
-                    UserRef::<sigaction_t>::default().into(),
-                    old_action_ref.into(),
+                    UserRef::<sigaction_t>::default(),
+                    old_action_ref,
                     std::mem::size_of::<SigSet>()
                 ),
                 Ok(())
@@ -1648,8 +1632,8 @@ mod tests {
                 sys_rt_sigaction(
                     &current_task,
                     UncheckedSignal::from(SIGINT),
-                    set_action_ref.into(),
-                    UserRef::<sigaction_t>::default().into(),
+                    set_action_ref,
+                    UserRef::<sigaction_t>::default(),
                     std::mem::size_of::<SigSet>(),
                 ),
                 Ok(())
@@ -1908,8 +1892,8 @@ mod tests {
     async fn test_waitid_options() {
         spawn_kernel_and_run(async |current_task| {
             let id = 1;
-            let null_user_info = MultiArchUserRef::null(current_task);
-            let null_rusage = UserRef::default().into();
+            let null_user_info = UserRef::default();
+            let null_rusage = UserRef::default();
             assert_eq!(
                 sys_waitid(current_task, P_PID, id, null_user_info, 0, null_rusage),
                 error!(EINVAL)
@@ -1927,7 +1911,7 @@ mod tests {
     async fn test_wait4_options() {
         spawn_kernel_and_run(async |current_task| {
             let id = 1;
-            let null_rusage = RUsagePtr::null(current_task);
+            let null_rusage = RUsagePtr::default();
             assert_eq!(
                 sys_wait4(current_task, id, UserRef::default(), WEXITED, null_rusage),
                 error!(EINVAL)
@@ -2084,7 +2068,7 @@ mod tests {
                 std::mem::size_of::<i32>() as u64,
             );
             let address_ref = UserRef::<i32>::new(address);
-            let null_rusage = RUsagePtr::null(current_task);
+            let null_rusage = RUsagePtr::default();
             sys_wait4(current_task, -1, address_ref, 0, null_rusage).expect("wait4");
             let wstatus = current_task.read_object(address_ref).expect("read memory");
             assert_eq!(wstatus, SIGKILL.number() as i32);
@@ -2112,7 +2096,7 @@ mod tests {
                 std::mem::size_of::<i32>() as u64,
             );
             let address_ref = UserRef::<i32>::new(address);
-            let null_rusage = RUsagePtr::null(current_task);
+            let null_rusage = RUsagePtr::default();
             sys_wait4(current_task, -1, address_ref, 0, null_rusage).expect("wait4");
             let wstatus = current_task.read_object(address_ref).expect("read memory");
             assert_eq!(wstatus, wait_status);
@@ -2141,7 +2125,7 @@ mod tests {
             child2.thread_group().kill(ExitStatus::Exit(42), None);
             std::mem::drop(child2);
 
-            let null_rusage = RUsagePtr::null(current_task);
+            let null_rusage = RUsagePtr::default();
             assert_eq!(
                 sys_wait4(current_task, -child2_pid, UserRef::default(), 0, null_rusage),
                 Ok(child2_pid)
@@ -2170,14 +2154,7 @@ mod tests {
             let address: UserRef<uapi::siginfo_t> =
                 map_memory(&current_task, UserAddress::default(), *PAGE_SIZE).into();
             assert_eq!(
-                sys_waitid(
-                    current_task,
-                    P_PGID,
-                    child2_pid,
-                    address.into(),
-                    WEXITED,
-                    UserRef::default().into()
-                ),
+                sys_waitid(current_task, P_PGID, child2_pid, address, WEXITED, UserRef::default()),
                 Ok(())
             );
             // The previous wait matched child2, only child1 should be in the available zombies.
@@ -2187,14 +2164,7 @@ mod tests {
             );
 
             assert_eq!(
-                sys_waitid(
-                    current_task,
-                    P_PGID,
-                    0,
-                    address.into(),
-                    WEXITED,
-                    UserRef::default().into()
-                ),
+                sys_waitid(current_task, P_PGID, 0, address, WEXITED, UserRef::default()),
                 Ok(())
             );
         })

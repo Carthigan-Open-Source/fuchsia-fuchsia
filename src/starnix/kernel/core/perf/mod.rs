@@ -10,7 +10,6 @@ use fuchsia_component::client::connect_to_protocol;
 use fuchsia_runtime;
 use futures::StreamExt;
 use futures::channel::mpsc as future_mpsc;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,35 +25,31 @@ use seq_lock::{SeqLock, SeqLockable, WriteSize};
 use starnix_logging::{log_error, log_info, log_warn, track_stub};
 use starnix_sync::{LockDepMutex, LockDepRwLock, PerfEventLevel, PerfFormatIdLookupTableLock};
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
-use starnix_uapi::arch32::{
-    PERF_EVENT_IOC_DISABLE, PERF_EVENT_IOC_ENABLE, PERF_EVENT_IOC_ID,
-    PERF_EVENT_IOC_MODIFY_ATTRIBUTES, PERF_EVENT_IOC_PAUSE_OUTPUT, PERF_EVENT_IOC_PERIOD,
-    PERF_EVENT_IOC_QUERY_BPF, PERF_EVENT_IOC_REFRESH, PERF_EVENT_IOC_RESET, PERF_EVENT_IOC_SET_BPF,
-    PERF_EVENT_IOC_SET_FILTER, PERF_EVENT_IOC_SET_OUTPUT, PERF_RECORD_MISC_USER,
-    perf_event_sample_format_PERF_SAMPLE_CALLCHAIN, perf_event_sample_format_PERF_SAMPLE_ID,
-    perf_event_sample_format_PERF_SAMPLE_IDENTIFIER, perf_event_sample_format_PERF_SAMPLE_IP,
-    perf_event_sample_format_PERF_SAMPLE_PERIOD, perf_event_sample_format_PERF_SAMPLE_READ,
-    perf_event_sample_format_PERF_SAMPLE_REGS_USER,
-    perf_event_sample_format_PERF_SAMPLE_STACK_USER, perf_event_sample_format_PERF_SAMPLE_TID,
-    perf_event_sample_format_PERF_SAMPLE_TIME, perf_event_type_PERF_RECORD_LOST,
-    perf_event_type_PERF_RECORD_SAMPLE,
-};
 use starnix_uapi::auth::{CAP_PERFMON, CAP_SYS_ADMIN};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::restricted_aspace::RESTRICTED_ASPACE_HIGHEST_ADDRESS;
 use starnix_uapi::uapi::{
     perf_callchain_context_PERF_CONTEXT_KERNEL, perf_callchain_context_PERF_CONTEXT_USER,
-    perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_32, perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_64,
-    perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_NONE,
+    perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_64, perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_NONE,
 };
 use starnix_uapi::user_address::UserRef;
 use starnix_uapi::{
-    errno, error, from_status_like_fdio, perf_event_attr, perf_event_header,
-    perf_event_mmap_page__bindgen_ty_1, perf_event_read_format_PERF_FORMAT_GROUP,
-    perf_event_read_format_PERF_FORMAT_ID, perf_event_read_format_PERF_FORMAT_LOST,
-    perf_event_read_format_PERF_FORMAT_TOTAL_TIME_ENABLED,
-    perf_event_read_format_PERF_FORMAT_TOTAL_TIME_RUNNING, tid_t, uapi,
+    PERF_EVENT_IOC_DISABLE, PERF_EVENT_IOC_ENABLE, PERF_EVENT_IOC_ID,
+    PERF_EVENT_IOC_MODIFY_ATTRIBUTES, PERF_EVENT_IOC_PAUSE_OUTPUT, PERF_EVENT_IOC_PERIOD,
+    PERF_EVENT_IOC_QUERY_BPF, PERF_EVENT_IOC_REFRESH, PERF_EVENT_IOC_RESET, PERF_EVENT_IOC_SET_BPF,
+    PERF_EVENT_IOC_SET_FILTER, PERF_EVENT_IOC_SET_OUTPUT, PERF_RECORD_MISC_USER, errno, error,
+    from_status_like_fdio, perf_event_attr, perf_event_header, perf_event_mmap_page__bindgen_ty_1,
+    perf_event_read_format_PERF_FORMAT_GROUP, perf_event_read_format_PERF_FORMAT_ID,
+    perf_event_read_format_PERF_FORMAT_LOST, perf_event_read_format_PERF_FORMAT_TOTAL_TIME_ENABLED,
+    perf_event_read_format_PERF_FORMAT_TOTAL_TIME_RUNNING,
+    perf_event_sample_format_PERF_SAMPLE_CALLCHAIN, perf_event_sample_format_PERF_SAMPLE_ID,
+    perf_event_sample_format_PERF_SAMPLE_IDENTIFIER, perf_event_sample_format_PERF_SAMPLE_IP,
+    perf_event_sample_format_PERF_SAMPLE_PERIOD, perf_event_sample_format_PERF_SAMPLE_READ,
+    perf_event_sample_format_PERF_SAMPLE_REGS_USER,
+    perf_event_sample_format_PERF_SAMPLE_STACK_USER, perf_event_sample_format_PERF_SAMPLE_TID,
+    perf_event_sample_format_PERF_SAMPLE_TIME, perf_event_type_PERF_RECORD_LOST,
+    perf_event_type_PERF_RECORD_SAMPLE, tid_t,
 };
 
 use crate::security::{self, PerfEventOpenType, PerfEventTarget, PerfEventType};
@@ -78,12 +73,6 @@ const LOST_RECORD_SIZE: u64 = 24;
 // Register indices in the profiler's register capture block.
 const AARCH64_REG_PC: usize = 32;
 const AARCH64_REG_SP: usize = 31;
-const AARCH64_REG_LR: usize = 30;
-// AArch32 state arrives in the same block, R0-R14 in x0-x14 (the Linux
-// compat layout); the AArch32 PC, LR and SP are R15, R14 and R13.
-const AARCH32_REG_PC: usize = 15; // R15
-const AARCH32_REG_LR: usize = 14; // R14
-const AARCH32_REG_SP: usize = 13; // R13
 // Size of the 33 u64 general registers (r0-r29, lr, sp, pc) at the start of
 // both the profiler's register block and `zx_restricted_state_t`.
 const REGS_BYTES: usize = 33 * 8;
@@ -93,12 +82,10 @@ const GUEST_ASPACE_END: u64 = RESTRICTED_ASPACE_HIGHEST_ADDRESS as u64;
 #[cfg(target_arch = "aarch64")]
 const RESTRICTED_STATE_SIZE: usize = std::mem::size_of::<zx_restricted_state_t>();
 #[cfg(target_arch = "aarch64")]
-const RESTRICTED_STATE_CPSR_OFFSET: usize = std::mem::offset_of!(zx_restricted_state_t, cpsr);
-#[cfg(target_arch = "aarch64")]
 const _: () = {
     assert!(std::mem::offset_of!(zx_restricted_state_t, sp) == AARCH64_REG_SP * 8);
     assert!(std::mem::offset_of!(zx_restricted_state_t, pc) == AARCH64_REG_PC * 8);
-    assert!(REGS_BYTES <= RESTRICTED_STATE_CPSR_OFFSET);
+    assert!(REGS_BYTES <= RESTRICTED_STATE_SIZE);
 };
 
 mod event;
@@ -174,34 +161,6 @@ impl Default for PerfState {
 
 fn get_perf_state(kernel: &Arc<Kernel>) -> Arc<PerfState> {
     kernel.expando.get_or_init(PerfState::default)
-}
-
-uapi::check_arch_independent_layout! {
-    perf_event_attr {
-        type_, // "type" is a reserved keyword so add a trailing underscore.
-        size,
-        config,
-        __bindgen_anon_1,
-        sample_type,
-        read_format,
-        _bitfield_1,
-        __bindgen_anon_2,
-        bp_type,
-        __bindgen_anon_3,
-        __bindgen_anon_4,
-        branch_sample_type,
-        sample_regs_user,
-        sample_stack_user,
-        clockid,
-        sample_regs_intr,
-        aux_watermark,
-        sample_max_stack,
-        __reserved_2,
-        aux_sample_size,
-        __reserved_3,
-        sig_data,
-        config3,
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -632,10 +591,7 @@ fn write_record_to_vmo(
 
     // User registers (PERF_SAMPLE_REGS_USER): the ABI tag, then one u64 per
     // bit set in attr.sample_regs_user, in perf register-index order.
-    // Readers request the mask for their own architecture -- a 64-bit reader
-    // requests the arm64 mask even when profiling 32-bit tasks (and relocates
-    // the PC from the PERF_REG_ARM64_PC index itself, matching the Linux
-    // kernel's behavior of capturing native registers).
+    // Readers request the mask for their own architecture.
     // If the mask is 0 or the ABI is PERF_SAMPLE_REGS_ABI_NONE, no register
     // values are output.
     if (sample_type & perf_event_sample_format_PERF_SAMPLE_REGS_USER as u64) != 0 {
@@ -799,7 +755,7 @@ struct PerfRecordSample<'a> {
     ips: Vec<u64>,
     regs: &'a [u8],
     stack: &'a [u8],
-    // PERF_SAMPLE_REGS_ABI_32 (1) or PERF_SAMPLE_REGS_ABI_64 (2) for `regs`.
+    // PERF_SAMPLE_REGS_ABI_64 (2) for `regs`, or PERF_SAMPLE_REGS_ABI_NONE.
     regs_abi: u64,
     sample_regs_user: u64,
     sample_stack_user: u64,
@@ -875,25 +831,14 @@ async fn set_up_profiler(
     }
 }
 
-// Returns true if `cpsr` indicates AArch32 execution.
-#[cfg(target_arch = "aarch64")]
-fn cpsr_is_aarch32(cpsr: u64) -> bool {
-    (cpsr & zx::sys::ZX_REG_CPSR_ARCH_32_MASK) == zx::sys::ZX_REG_CPSR_ARCH_32_MASK
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-fn cpsr_is_aarch32(_cpsr: u64) -> bool {
-    false
-}
-
 // Searches `chunks` for the thread's `zx_restricted_state_t` capture and
-// returns the saved guest registers (`x0..x30, sp, pc`) and `cpsr`.
+// returns the saved guest registers (`x0..x30, sp, pc`).
 //
 // A chunk matches if it is page-aligned in the Starnix address space, has
 // the size of `zx_restricted_state_t`, and holds a guest PC and SP within
 // the restricted address space.
 #[cfg(target_arch = "aarch64")]
-fn guest_regs_from_restricted_state<'a>(chunks: &[(u64, &'a [u8])]) -> Option<(&'a [u8], u64)> {
+fn guest_regs_from_restricted_state<'a>(chunks: &[(u64, &'a [u8])]) -> Option<&'a [u8]> {
     chunks.iter().find_map(|&(base, data)| {
         if base < GUEST_ASPACE_END || base % *PAGE_SIZE != 0 || data.len() != RESTRICTED_STATE_SIZE
         {
@@ -901,25 +846,17 @@ fn guest_regs_from_restricted_state<'a>(chunks: &[(u64, &'a [u8])]) -> Option<(&
         }
         let read_reg =
             |index: usize| u64::from_ne_bytes(data[index * 8..index * 8 + 8].try_into().unwrap());
-        let cpsr = u32::from_ne_bytes(
-            data[RESTRICTED_STATE_CPSR_OFFSET..RESTRICTED_STATE_CPSR_OFFSET + 4]
-                .try_into()
-                .unwrap(),
-        );
-        let cpsr = u64::from(cpsr);
-        // AArch32 execution keeps its stack pointer in R13 (x13).
-        let sp =
-            if cpsr_is_aarch32(cpsr) { read_reg(AARCH32_REG_SP) } else { read_reg(AARCH64_REG_SP) };
+        let sp = read_reg(AARCH64_REG_SP);
         let pc = read_reg(AARCH64_REG_PC);
         if !(GUEST_ASPACE_BASE..GUEST_ASPACE_END).contains(&pc) || sp >= GUEST_ASPACE_END {
             return None;
         }
-        Some((&data[..REGS_BYTES], cpsr))
+        Some(&data[..REGS_BYTES])
     })
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn guest_regs_from_restricted_state<'a>(_chunks: &[(u64, &'a [u8])]) -> Option<(&'a [u8], u64)> {
+fn guest_regs_from_restricted_state<'a>(_chunks: &[(u64, &'a [u8])]) -> Option<&'a [u8]> {
     None
 }
 
@@ -1019,10 +956,6 @@ fn process_fxt_record(
             if regs_size < REGS_BYTES + 8 {
                 return;
             }
-            // The size check above guarantees the 8 cpsr bytes are present.
-            let thread_cpsr = u64::from_ne_bytes(
-                bytes[offset + REGS_BYTES..offset + REGS_BYTES + 8].try_into().unwrap(),
-            );
             let thread_regs = &bytes[offset..offset + REGS_BYTES];
             offset += regs_size;
 
@@ -1054,45 +987,12 @@ fn process_fxt_record(
             let guest_state =
                 if in_starnix { guest_regs_from_restricted_state(&chunks) } else { None };
             let reports_guest_state = guest_state.is_some();
-            let (regs, cpsr) = guest_state.unwrap_or((thread_regs, thread_cpsr));
-            let is_32bit = cpsr_is_aarch32(cpsr);
-
-            // Borrow the register bytes directly; only AArch32 needs a
-            // mutable copy to populate the sp/lr/r15 slots below.
-            let mut blob_regs = Cow::Borrowed(regs);
-            if is_32bit {
-                let blob_regs = blob_regs.to_mut();
-                // Zircon reports the AArch32 PC in the pc slot
-                // (index 32). 64-bit readers take it from there,
-                // per the Linux compat layout (AArch32 R0-R14
-                // arrive in x0-x14); mirror it into the arm32 R15
-                // slot (index 15) too for 32-bit readers, which
-                // only consume indices 0-15 -- x15 carries no
-                // meaningful value for AArch32 state.
-                let r15_offset = AARCH32_REG_PC * 8;
-                blob_regs.copy_within(pc_offset..pc_offset + 8, r15_offset);
-                // Likewise, AArch32 execution keeps its stack pointer
-                // and link register in R13 and R14; the sp and lr
-                // slots hold SP_EL0 and X30, which it never updates.
-                // Report R13/R14 in the sp/lr slots, as Linux does for
-                // compat tasks (compat_sp / compat_lr).
-                let r13_offset = AARCH32_REG_SP * 8;
-                let sp_offset = AARCH64_REG_SP * 8;
-                blob_regs.copy_within(r13_offset..r13_offset + 8, sp_offset);
-                let r14_offset = AARCH32_REG_LR * 8;
-                let lr_offset = AARCH64_REG_LR * 8;
-                blob_regs.copy_within(r14_offset..r14_offset + 8, lr_offset);
-            }
+            let regs = guest_state.unwrap_or(thread_regs);
 
             let read_reg = |index: usize| {
-                u64::from_ne_bytes(blob_regs[index * 8..index * 8 + 8].try_into().unwrap())
+                u64::from_ne_bytes(regs[index * 8..index * 8 + 8].try_into().unwrap())
             };
-            let sp = if is_32bit {
-                // The arm32 stack pointer is R13.
-                read_reg(AARCH32_REG_SP)
-            } else {
-                read_reg(AARCH64_REG_SP)
-            };
+            let sp = read_reg(AARCH64_REG_SP);
             let pc = read_reg(AARCH64_REG_PC);
 
             // Select the memory chunk that contains the sampled
@@ -1121,11 +1021,7 @@ fn process_fxt_record(
                 return;
             };
             let time = zx::BootInstant::from_nanos(blob_metadata.timestamp.max(0));
-            let regs_abi = if is_32bit {
-                perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_32 as u64
-            } else {
-                perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_64 as u64
-            };
+            let regs_abi = perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_64 as u64;
             let perf_record_sample = PerfRecordSample {
                 pid: Some(pid as u32),
                 tid: Some(tid as u32),
@@ -1133,7 +1029,7 @@ fn process_fxt_record(
                 // The Starnix PC (if any) goes to the kernel section
                 // of the callchain, the user PC to the user section.
                 ips: if reports_guest_state { vec![thread_pc, pc] } else { vec![pc] },
-                regs: &blob_regs,
+                regs,
                 stack,
                 regs_abi,
                 sample_regs_user,
@@ -1636,6 +1532,7 @@ pub fn sys_perf_event_open(
         }
     }
 }
+
 use crate::mm::memory::MemoryObject;
 use crate::mm::{MemoryAccessorExt, ProtectionFlags};
 use crate::task::CurrentTask;
@@ -1776,7 +1673,7 @@ mod tests {
             ips: vec![0xdeadbeef],
             regs: &regs_data,
             stack: &stack_data,
-            regs_abi: perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_32 as u64,
+            regs_abi: perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_64 as u64,
             sample_regs_user: 3,
             sample_stack_user: 16,
         };
@@ -1821,7 +1718,7 @@ mod tests {
 
         // REGS_USER: abi (8 bytes) + regs (16 bytes)
         let abi = u64::from_ne_bytes(record_bytes[32..40].try_into().unwrap());
-        assert_eq!(abi, perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_32 as u64);
+        assert_eq!(abi, perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_64 as u64);
         assert_eq!(&record_bytes[40..56], &regs_data);
 
         // STACK_USER: dest_len (8 bytes) + data (16 bytes) + dyn_size (8 bytes)
@@ -2152,55 +2049,6 @@ mod tests {
         assert_eq!(sample.stack, guest_stack);
     }
 
-    #[cfg(target_arch = "aarch64")]
-    #[::fuchsia::test]
-    async fn test_stack_sample_in_starnix_reports_aarch32_guest_regs() {
-        const GUEST_PC32: u64 = 0x0040_1234;
-        const GUEST_SP32: u64 = 0xff80_1000;
-        let starnix_stack = stack_bytes(0x10, 64);
-        let mut guest_x: [u64; 31] = std::array::from_fn(|i| 0xc000 + i as u64);
-        guest_x[AARCH32_REG_SP] = GUEST_SP32;
-        // AArch32 execution does not update the sp field; it holds a stale
-        // value that no capture covers.
-        let restricted_state = restricted_state_bytes(
-            &guest_x,
-            0xdead_0000,
-            GUEST_PC32,
-            zx::sys::ZX_REG_CPSR_ARCH_32_MASK as u32,
-        );
-        let guest_stack = stack_bytes(0x40, 32);
-        let blob = stack_sample_blob(
-            &thread_state_regs(STARNIX_PC, STARNIX_SP, 0),
-            &[
-                (STARNIX_SP, &starnix_stack),
-                (RESTRICTED_STATE_ADDR, &restricted_state),
-                (GUEST_SP32, &guest_stack),
-            ],
-        );
-
-        let sample = process_stack_sample(blob, ALL_REGS_MASK);
-
-        assert_eq!(sample.abi, perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_32 as u64);
-        assert_eq!(
-            sample.callchain,
-            vec![
-                perf_callchain_context_PERF_CONTEXT_KERNEL,
-                STARNIX_PC,
-                perf_callchain_context_PERF_CONTEXT_USER,
-                GUEST_PC32,
-            ]
-        );
-        assert_eq!(sample.regs.len(), 33);
-        assert_eq!(sample.regs[AARCH32_REG_SP], GUEST_SP32);
-        assert_eq!(sample.regs[AARCH32_REG_PC], GUEST_PC32);
-        assert_eq!(sample.regs[AARCH64_REG_PC], GUEST_PC32);
-        // The sp and lr slots carry R13 and R14.
-        assert_eq!(sample.regs[AARCH64_REG_SP], GUEST_SP32);
-        assert_eq!(sample.regs[AARCH64_REG_LR], guest_x[AARCH32_REG_LR]);
-        assert_eq!(sample.regs[0], 0xc000);
-        assert_eq!(sample.stack, guest_stack);
-    }
-
     #[::fuchsia::test]
     async fn test_stack_sample_in_guest_reports_thread_regs() {
         // A thread suspended in restricted mode reports the guest registers
@@ -2238,49 +2086,6 @@ mod tests {
         assert_eq!(sample.regs, thread_regs[..33].to_vec());
         // The stack starts exactly at the SP, inside the first capture.
         assert_eq!(sample.stack, guest_stack[16..].to_vec());
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[::fuchsia::test]
-    async fn test_stack_sample_in_guest_aarch32_reports_sp_lr_from_r13_r14() {
-        // A thread suspended in AArch32 restricted mode: Zircon reports its
-        // stack pointer in r[13] and link register in r[14]; the sp and lr
-        // slots hold SP_EL0 and X30, which AArch32 execution never updates.
-        const GUEST_PC32: u64 = 0x0040_1234;
-        const GUEST_SP32: u64 = 0xff80_1000;
-        const GUEST_LR32: u64 = 0x0040_5678;
-        const STALE_SP: u64 = 0xdead_0000;
-        const STALE_LR: u64 = 0xbeef_0000;
-        let guest_stack = stack_bytes(0x30, 64);
-        let mut thread_regs =
-            thread_state_regs(GUEST_PC32, STALE_SP, zx::sys::ZX_REG_CPSR_ARCH_32_MASK as u64);
-        thread_regs[AARCH32_REG_SP] = GUEST_SP32;
-        thread_regs[AARCH32_REG_LR] = GUEST_LR32;
-        thread_regs[AARCH64_REG_LR] = STALE_LR;
-        let blob = stack_sample_blob(&thread_regs, &[(GUEST_SP32, &guest_stack)]);
-
-        let sample = process_stack_sample(blob, ALL_REGS_MASK);
-
-        assert_eq!(sample.ip, GUEST_PC32);
-        assert_eq!(
-            sample.callchain,
-            vec![
-                perf_callchain_context_PERF_CONTEXT_KERNEL,
-                perf_callchain_context_PERF_CONTEXT_USER,
-                GUEST_PC32,
-            ]
-        );
-        assert_eq!(sample.abi, perf_sample_regs_abi_PERF_SAMPLE_REGS_ABI_32 as u64);
-        assert_eq!(sample.regs.len(), 33);
-        assert_eq!(sample.regs[AARCH64_REG_SP], GUEST_SP32);
-        assert_eq!(sample.regs[AARCH64_REG_LR], GUEST_LR32);
-        assert_eq!(sample.regs[AARCH32_REG_SP], GUEST_SP32);
-        assert_eq!(sample.regs[AARCH32_REG_LR], GUEST_LR32);
-        assert_eq!(sample.regs[AARCH32_REG_PC], GUEST_PC32);
-        assert_eq!(sample.regs[AARCH64_REG_PC], GUEST_PC32);
-        assert_eq!(sample.regs[0], 0xa000);
-        // The stack is selected by R13, not by the stale sp slot.
-        assert_eq!(sample.stack, guest_stack);
     }
 
     #[::fuchsia::test]

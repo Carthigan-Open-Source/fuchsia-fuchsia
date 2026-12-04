@@ -14,16 +14,13 @@ use crate::vfs::{FdNumber, FileHandle, FileMapping};
 use process_builder::elf_load;
 use starnix_logging::{log_error, log_warn};
 use starnix_task_command::TaskCommand;
-use starnix_types::arch::ArchWidth;
 use starnix_types::math::round_up_to_system_page_size;
 use starnix_types::thread_start_info::ThreadStartInfo;
 use starnix_types::time::SCHEDULER_CLOCK_HZ;
-#[cfg(target_arch = "aarch64")]
-use starnix_uapi::AT_PLATFORM;
 use starnix_uapi::auth::Credentials;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::open_flags::OpenFlags;
-use starnix_uapi::user_address::{ArchSpecific, UserAddress};
+use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::{
     AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN, AT_GID, AT_HWCAP, AT_HWCAP2,
     AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_RANDOM, AT_SECURE, AT_SYSINFO_EHDR, AT_UID,
@@ -65,18 +62,17 @@ fn get_initial_stack_strings_size(path: &CStr, argv: &[CString], environ: &[CStr
         + size_of::<u64>()
 }
 
-/// Upper bound on the size of what is written below the strings: AT_RANDOM / AT_PLATFORM data,
+/// Upper bound on the size of what is written below the strings: AT_RANDOM data,
 /// argc, the argv and envp pointer tables, the auxv and the final alignment of the stack pointer.
 fn get_initial_stack_pointer_area_size(
     argv: &[CString],
     environ: &[CString],
     auxv: &[(u32, u64)],
-    arch_width: ArchWidth,
 ) -> usize {
-    let auxv_entry_size = if arch_width.is_arch32() { size_of::<u32>() } else { size_of::<u64>() };
-    let ptr_size = if arch_width.is_arch32() { size_of::<u32>() } else { size_of::<*const u8>() };
-    // Entries pushed by populate_initial_stack on top of the given auxv: AT_EXECFN, AT_RANDOM,
-    // AT_NULL and, on arm32, AT_PLATFORM (whose "v7l\0" string is covered by the spare entry).
+    let auxv_entry_size = size_of::<u64>();
+    let ptr_size = size_of::<*const u8>();
+    // Entries pushed by populate_initial_stack on top of the given auxv: AT_EXECFN, AT_RANDOM and
+    // AT_NULL, plus two spare entries.
     const EXTRA_AUXV_ENTRIES: usize = 5;
     RANDOM_SEED_BYTES
         + (/* argc = */1 + argv.len() + /* NULL = */ 1 + environ.len() + /* NULL = */ 1) * ptr_size
@@ -91,7 +87,6 @@ fn populate_initial_stack(
     environ: &Vec<CString>,
     mut auxv: Vec<(u32, u64)>,
     original_stack_start_addr: UserAddress,
-    arch_width: ArchWidth,
 ) -> Result<StackResult, Errno> {
     let mut stack_pointer = original_stack_start_addr;
     let write_stack = |data: &[u8], addr: UserAddress| ma.write_memory(addr, data);
@@ -123,18 +118,6 @@ fn populate_initial_stack(
     let random_seed_addr = stack_pointer;
     write_stack(&random_seed, random_seed_addr)?;
 
-    // TODO(https://fxbug.dev/380427153): Move to arch specific inclusion
-    #[cfg(target_arch = "aarch64")]
-    if arch_width.is_arch32() {
-        let platform = b"v7l\0";
-        stack_pointer = (stack_pointer - platform.len())?;
-        let platform_addr = stack_pointer;
-        write_stack(platform, platform_addr)?;
-        // Write the platform to the stack too
-        // TODO(https://fxbug.dev/380427153): add arch helper
-        auxv.push((AT_PLATFORM, platform_addr.ptr() as u64));
-    }
-
     auxv.push((AT_EXECFN, execfn_addr.ptr() as u64));
     auxv.push((AT_RANDOM, random_seed_addr.ptr() as u64));
     auxv.push((AT_NULL, 0));
@@ -144,45 +127,31 @@ fn populate_initial_stack(
     // operations. But this can't be done after it's pushed, since it has to be right at the top of
     // the stack. So we collect it all, align the stack appropriately now that we know the size,
     // and push it all at once.
-    //
-    // Compatibility stacks use u32 rather than u64, so we wrap the extension in
-    // a macro to automatically truncate -- assuming all the values we made
-    // appropriate earlier.
-    fn extend_vec(data: &mut Vec<u8>, slice: &[u8; 8], arch_width: ArchWidth) {
-        if arch_width.is_arch32() {
-            let value = u64::from_ne_bytes(*slice);
-            let truncated_value = (value & (u32::MAX as u64)) as u32;
-            data.extend_from_slice(&truncated_value.to_ne_bytes());
-        } else {
-            data.extend_from_slice(slice);
-        }
-    }
-
     let mut main_data = vec![];
     // argc
     let argc: u64 = argv.len() as u64;
-    extend_vec(&mut main_data, &argc.to_ne_bytes(), arch_width);
+    main_data.extend_from_slice(&argc.to_ne_bytes());
 
     // argv
     const ZERO: [u8; 8] = [0; 8];
     let mut next_arg_addr = argv_start;
     for arg in argv {
-        extend_vec(&mut main_data, &next_arg_addr.ptr().to_ne_bytes(), arch_width);
+        main_data.extend_from_slice(&next_arg_addr.ptr().to_ne_bytes());
         next_arg_addr = (next_arg_addr + arg.as_bytes_with_nul().len())?;
     }
-    extend_vec(&mut main_data, &ZERO, arch_width);
+    main_data.extend_from_slice(&ZERO);
     // environ
     let mut next_env_addr = environ_start;
     for env in environ {
-        extend_vec(&mut main_data, &next_env_addr.ptr().to_ne_bytes(), arch_width);
+        main_data.extend_from_slice(&next_env_addr.ptr().to_ne_bytes());
         next_env_addr = (next_env_addr + env.as_bytes_with_nul().len())?;
     }
-    extend_vec(&mut main_data, &ZERO, arch_width);
+    main_data.extend_from_slice(&ZERO);
     // auxv
     let auxv_start_offset = main_data.len();
     for (tag, val) in auxv {
-        extend_vec(&mut main_data, &(tag as u64).to_ne_bytes(), arch_width);
-        extend_vec(&mut main_data, &val.to_ne_bytes(), arch_width);
+        main_data.extend_from_slice(&(tag as u64).to_ne_bytes());
+        main_data.extend_from_slice(&val.to_ne_bytes());
     }
     let auxv_end_offset = main_data.len();
 
@@ -205,7 +174,6 @@ fn populate_initial_stack(
 }
 
 struct LoadedElf {
-    arch_width: ArchWidth,
     headers: elf_parse::Elf64Headers,
     file_base: usize,
     vaddr_bias: usize,
@@ -261,7 +229,6 @@ impl elf_load::Mapper for Mapper {
         };
         self.mm
             .map_memory(
-                // TODO(https://fxbug.dev/380427153): This checked_add won't help with arch32.
                 DesiredAddress::Fixed(self.mm.base_addr.checked_add(vmar_offset).ok_or_else(
                     || {
                         log_error!(
@@ -307,11 +274,7 @@ fn parse_elf_headers(
     memory: &MemoryObject,
 ) -> Result<elf_parse::Elf64Headers, Errno> {
     let vmo = memory.as_vmo().ok_or_else(|| errno!(ENOEXEC))?;
-    let headers = if cfg!(target_arch = "aarch64") {
-        elf_parse::Elf64Headers::from_vmo_with_arch32(vmo).map_err(elf_parse_error_to_errno)?
-    } else {
-        elf_parse::Elf64Headers::from_vmo(vmo).map_err(elf_parse_error_to_errno)?
-    };
+    let headers = elf_parse::Elf64Headers::from_vmo(vmo).map_err(elf_parse_error_to_errno)?;
 
     // `elf_parse` validates headers against the page-sized VMO and permits `phnum == 0`.
     // Verify that at least one program header is present and that the table fits within the
@@ -344,16 +307,13 @@ fn load_elf(
         MappingOptions::ELF_BINARY,
     )?;
     let vmo = elf_memory.as_vmo().ok_or_else(|| errno!(EINVAL))?;
-    let arch_width = get_arch_width(&headers);
     let elf_info = elf_load::loaded_elf_info(&headers);
     let length = elf_info.high - elf_info.low;
     let file_base = match headers.file_header().elf_type() {
         Ok(elf_parse::ElfType::SharedObject) => {
             match usage {
                 // Location of main position-independent executable is subject to ASLR
-                LoadElfUsage::MainElf => {
-                    mm.get_random_base_for_executable(arch_width, length)?.ptr()
-                }
+                LoadElfUsage::MainElf => mm.get_random_base_for_executable(length)?.ptr(),
                 // Interpreter is mapped in the same range as regular `mmap` allocations.
                 LoadElfUsage::Interpreter => mm
                     .state
@@ -366,13 +326,11 @@ fn load_elf(
         Ok(elf_parse::ElfType::Executable) => elf_info.low,
         _ => return error!(EINVAL),
     };
-    // TODO(https://fxbug.dev/380427153): I think we need to do a 32-bit wrap here and then
-    // a 32-bit wrap at the wrapping addition.  The Mapper may need a checked_add as well.
     let vaddr_bias = file_base.wrapping_sub(elf_info.low);
     let mapper = Mapper { file: elf_file, mm: mm.clone(), elf_memory: elf_memory.clone() };
     elf_load::map_elf_segments(vmo, &headers, &mapper, mm.base_addr.ptr(), vaddr_bias)
         .map_err(elf_load_error_to_errno)?;
-    Ok(LoadedElf { arch_width, headers, file_base, vaddr_bias, length })
+    Ok(LoadedElf { headers, file_base, vaddr_bias, length })
 }
 
 /// Program state and parameters staged during an `execve` call.
@@ -422,11 +380,6 @@ impl ResolvedProgram {
             None => name,
         }
     }
-
-    /// Returns the [`ArchWidth`] of the resolved ELF executable, if resolved.
-    pub fn arch_width(&self) -> Option<ArchWidth> {
-        self.elf.as_ref().map(|elf| elf.arch_width)
-    }
 }
 
 /// Parsed ELF binary details for the main executable and optional dynamic linker.
@@ -435,8 +388,6 @@ struct ResolvedElf {
     memory: Arc<MemoryObject>,
     /// Parsed [`elf_parse::Elf64Headers`] for the executable.
     headers: elf_parse::Elf64Headers,
-    /// [`ArchWidth`] (32-bit or 64-bit) of the executable.
-    arch_width: ArchWidth,
     /// Resolved dynamic linker (`PT_INTERP`), if specified in `headers`.
     interp: Option<ResolvedElfInterp>,
 }
@@ -589,8 +540,7 @@ fn resolve_elf(
     memory: Arc<MemoryObject>,
 ) -> Result<ResolvedElf, Errno> {
     let headers = parse_elf_headers(current_task, file, &memory)?;
-    let arch_width = get_arch_width(&headers);
-    Ok(ResolvedElf { memory, headers, arch_width, interp: None })
+    Ok(ResolvedElf { memory, headers, interp: None })
 }
 
 /// Opens and validates the ELF dynamic linker (`PT_INTERP`) for a [`ResolvedProgram`], if present.
@@ -644,11 +594,6 @@ pub fn resolve_elf_interpreter(
         //          An ELF interpreter was not in a recognized format.
         let interp_headers = parse_elf_headers(current_task, interp_file.file(), &interp_memory)
             .map_err(|_| errno!(ELIBBAD))?;
-        let interp_arch_width = get_arch_width(&interp_headers);
-        if elf.arch_width != interp_arch_width {
-            log_warn!("interpreter elf and main elf are different architectures!");
-            return error!(ELIBBAD);
-        }
 
         elf.interp = Some(ResolvedElfInterp {
             file: interp_file,
@@ -677,7 +622,6 @@ pub fn load_executable(
         LoadElfUsage::MainElf,
     )?;
     mm.initialize_brk_origin(
-        main_elf.arch_width,
         UserAddress::from_ptr(main_elf.file_base)
             .checked_add(main_elf.length)
             .ok_or_else(|| errno!(EINVAL))?,
@@ -704,11 +648,7 @@ pub fn load_executable(
     // even though entry points would normally all be in the lower 1Gb.
     let entry = UserAddress::from_ptr(entry_addr);
 
-    let vdso_memory = if main_elf.arch_width.is_arch32() {
-        &current_task.kernel().vdso_arch32.as_ref().expect("an arch32 VDSO").memory
-    } else {
-        &current_task.kernel().vdso.memory
-    };
+    let vdso_memory = &current_task.kernel().vdso.memory;
 
     let vdso_size = vdso_memory.get_size();
     const VVAR_PROT_FLAGS: ProtectionFlags = ProtectionFlags::READ;
@@ -777,18 +717,7 @@ pub fn load_executable(
         let creds = current_task.current_creds();
         let secure = if resolved_program.secure_exec { 1 } else { 0 };
 
-        let hwcap = if main_elf.arch_width.is_arch32() {
-            #[cfg(target_arch = "aarch64")]
-            {
-                current_task.kernel().hwcaps.arch32
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                unreachable!("32-bit programs are only supported on ARM.")
-            }
-        } else {
-            current_task.kernel().hwcaps.arch64
-        };
+        let hwcap = current_task.kernel().hwcaps.arch64;
         vec![
             (AT_PAGESZ, *PAGE_SIZE),
             (AT_CLKTCK, SCHEDULER_CLOCK_HZ as u64),
@@ -821,7 +750,6 @@ pub fn load_executable(
         &resolved_program.argv,
         &resolved_program.environ,
         &auxv,
-        main_elf.arch_width,
     ))?;
     let stack_size: usize = strings_size
         .checked_add(std::cmp::max(INITIAL_STACK_SLACK, pointer_area_size))
@@ -839,7 +767,6 @@ pub fn load_executable(
         &resolved_program.environ,
         auxv,
         stack,
-        main_elf.arch_width,
     )?;
 
     let mut mm_state = mm.state.write();
@@ -851,24 +778,10 @@ pub fn load_executable(
     mm_state.environ_start = stack.environ_start;
     mm_state.environ_end = stack.environ_end;
 
-    let ptr_size: usize =
-        if main_elf.arch_width.is_arch32() { size_of::<u32>() } else { size_of::<*const u8>() };
+    let ptr_size: usize = size_of::<*const u8>();
     let envp = (stack.stack_pointer
         + ((resolved_program.argv.len() + 1 /* argc */ + 1/* NULL */) * ptr_size))?;
-    Ok(ThreadStartInfo {
-        entry,
-        stack: stack.stack_pointer,
-        environ: envp,
-        arch_width: main_elf.arch_width,
-    })
-}
-
-fn get_arch_width(#[allow(unused_variables)] headers: &elf_parse::Elf64Headers) -> ArchWidth {
-    #[cfg(target_arch = "aarch64")]
-    if headers.file_header().ident.is_arch32() {
-        return ArchWidth::Arch32;
-    }
-    ArchWidth::Arch64
+    Ok(ThreadStartInfo { entry, stack: stack.stack_pointer, environ: envp })
 }
 
 #[cfg(test)]
@@ -943,7 +856,6 @@ mod tests {
             environ,
             vec![],
             original_stack_start_addr,
-            ArchWidth::Arch64,
         )
         .expect("Populate initial stack should succeed.")
         .stack_pointer;
@@ -978,7 +890,8 @@ mod tests {
     /// Checks that `get_initial_stack_pointer_area_size` is an upper bound on what
     /// `populate_initial_stack` actually writes below the strings, since `load_executable` relies
     /// on it to size the initial stack mapping.
-    fn check_initial_stack_size_bounds(arch_width: ArchWidth) {
+    #[::fuchsia::test]
+    fn test_initial_stack_size_bounds() {
         const STACK_SIZE: usize = 0x10000;
         let stack_vmo =
             StackVmo(zx::Vmo::create(STACK_SIZE as u64).expect("VMO creation should succeed."));
@@ -994,8 +907,7 @@ mod tests {
         let auxv: Vec<(u32, u64)> = vec![(AT_PAGESZ, 0x1000), (AT_CLKTCK, 100), (AT_UID, 1000)];
 
         let strings_size = get_initial_stack_strings_size(&path, &argv, &environ);
-        let pointer_area_bound =
-            get_initial_stack_pointer_area_size(&argv, &environ, &auxv, arch_width);
+        let pointer_area_bound = get_initial_stack_pointer_area_size(&argv, &environ, &auxv);
 
         let result = populate_initial_stack(
             &stack_vmo,
@@ -1004,7 +916,6 @@ mod tests {
             &environ,
             auxv,
             original_stack_start_addr,
-            arch_width,
         )
         .expect("Populate initial stack should succeed.");
 
@@ -1015,17 +926,6 @@ mod tests {
             "used {used:#x} bytes, bound is {strings_size:#x} + {pointer_area_bound:#x}"
         );
         assert_eq!(result.stack_pointer.ptr() % INITIAL_STACK_ALIGNMENT, 0);
-    }
-
-    #[::fuchsia::test]
-    fn test_initial_stack_size_bounds() {
-        check_initial_stack_size_bounds(ArchWidth::Arch64);
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[::fuchsia::test]
-    fn test_initial_stack_size_bounds_arch32() {
-        check_initial_stack_size_bounds(ArchWidth::Arch32);
     }
 
     fn exec_hello_starnix(current_task: &mut CurrentTask) -> Result<(), Errno> {

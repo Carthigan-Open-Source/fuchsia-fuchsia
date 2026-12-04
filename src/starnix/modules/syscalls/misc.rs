@@ -16,22 +16,11 @@ use starnix_types::user_buffer::MAX_RW_COUNT;
 use starnix_uapi::auth::{CAP_SYS_ADMIN, CAP_SYS_MODULE};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::personality::PersonalityFlags;
-use starnix_uapi::user_address::{MultiArchUserRef, UserAddress, UserCString, UserRef};
+use starnix_uapi::user_address::{UserAddress, UserCString, UserRef};
 use starnix_uapi::version::KERNEL_RELEASE;
 use starnix_uapi::{
     EFAULT, GRND_NONBLOCK, GRND_RANDOM, c_char, errno, error, from_status_like_fdio, uapi, utsname,
 };
-
-uapi::check_arch_independent_layout! {
-    utsname {
-        sysname,
-        nodename,
-        release,
-        version,
-        machine,
-        domainname,
-    }
-}
 
 pub fn do_uname(current_task: &CurrentTask, result: &mut utsname) -> Result<(), Errno> {
     fn init_array(fixed: &mut [c_char; 65], init: &[u8]) {
@@ -97,10 +86,7 @@ pub fn sys_uname(current_task: &CurrentTask, name: UserRef<utsname>) -> Result<(
     Ok(())
 }
 
-pub fn sys_sysinfo(
-    current_task: &CurrentTask,
-    info: MultiArchUserRef<uapi::sysinfo, uapi::arch32::sysinfo>,
-) -> Result<(), Errno> {
+pub fn sys_sysinfo(current_task: &CurrentTask, info: UserRef<uapi::sysinfo>) -> Result<(), Errno> {
     let total_ram = zx::system_get_physmem();
     let num_procs = current_task.kernel().pids.num_tasks();
 
@@ -120,7 +106,7 @@ pub fn sys_sysinfo(
         ..Default::default()
     };
 
-    current_task.write_multi_arch_object(info, result)?;
+    current_task.write_object(info, &result)?;
     Ok(())
 }
 
@@ -225,10 +211,10 @@ pub fn sys_sched_yield(_current_task: &CurrentTask) -> Result<(), Errno> {
 }
 
 pub fn sys_unknown(
-    current_task: &CurrentTask,
+    _current_task: &CurrentTask,
     syscall_number: u64,
 ) -> Result<SyscallResult, Errno> {
-    let decl = SyscallDecl::from_number(syscall_number, current_task.thread_state.arch_width());
+    let decl = SyscallDecl::from_number(syscall_number);
     track_stub!(TODO("https://fxbug.dev/322874143"), decl.name(), syscall_number);
 
     // TODO(https://fxbug.dev/454657040) We should send SIGSYS once we have signals.

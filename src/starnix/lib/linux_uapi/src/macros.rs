@@ -354,13 +354,6 @@ macro_rules! arch_map_data {
                 )*
                 ..$($d)?, Default::default()
             }
-            #[cfg(target_arch = "aarch64")]
-            BidiTryFrom<$type_name1, $crate::arch32::$type_name2> {
-                $(
-                    $field1 = $field2;
-                )*
-                ..$($d)?, Default::default()
-            }
         }
         $crate::arch_map_data! { $($token)* }
     };

@@ -6,7 +6,6 @@ use crate::signals::{SignalInfo, SignalState};
 use crate::task::{ArchExtendedPstateStorage, CurrentTask, Task};
 use starnix_logging::log_debug;
 use starnix_registers::{RegisterState, RegisterStorageEnum};
-use starnix_types::arch::ArchWidth;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::signals::SigSet;
 use starnix_uapi::user_address::UserAddress;
@@ -75,7 +74,6 @@ pub const SIG_STACK_SIZE: usize = std::mem::size_of::<SignalStackFrame>();
 
 impl SignalStackFrame {
     pub fn new(
-        arch_width: ArchWidth,
         registers: &RegisterState<RegisterStorageEnum>,
         extended_pstate: &ArchExtendedPstateStorage,
         signal_state: &SignalState,
@@ -126,7 +124,7 @@ impl SignalStackFrame {
         };
         Ok(SignalStackFrame {
             context,
-            siginfo_bytes: siginfo.as_siginfo_bytes(arch_width)?,
+            siginfo_bytes: siginfo.as_siginfo_bytes()?,
             restorer_address: action.sa_restorer.addr,
             xstate: get_xstate(extended_pstate),
         })
@@ -152,17 +150,16 @@ impl SignalStackFrame {
         }
     }
 
-    pub fn get_signal_mask(&self, _is_arch32: bool) -> SigSet {
+    pub fn get_signal_mask(&self) -> SigSet {
         self.context.uc_sigmask.into()
     }
 }
 
-pub fn sigreturn_address(_task: &Task, _arch_width: ArchWidth) -> Result<u64, Errno> {
+pub fn sigreturn_address(_task: &Task) -> Result<u64, Errno> {
     Ok(0)
 }
 
 pub fn set_sigreturn_register(
-    _arch_width: ArchWidth,
     _registers: &mut RegisterState<RegisterStorageEnum>,
     _sigreturn_addr: u64,
 ) {
@@ -178,9 +175,7 @@ pub fn align_stack_pointer(pointer: u64) -> u64 {
 }
 
 fn get_xstate(extended_pstate: &ArchExtendedPstateStorage) -> XState {
-    let extended_pstate = match extended_pstate {
-        ArchExtendedPstateStorage::State64(extended_pstate) => extended_pstate,
-    };
+    let ArchExtendedPstateStorage(extended_pstate) = extended_pstate;
     const_assert_eq!(std::mem::size_of::<uapi::_xstate>(), extended_pstate::X64_XSAVE_AREA_SIZE);
 
     #[allow(
@@ -256,9 +251,7 @@ pub fn restore_registers(
         return error!(EINVAL);
     }
 
-    let extended_pstate = match &mut current_task.thread_state.extended_pstate {
-        ArchExtendedPstateStorage::State64(state) => state,
-    };
+    let ArchExtendedPstateStorage(extended_pstate) = &mut current_task.thread_state.extended_pstate;
     #[allow(
         clippy::undocumented_unsafe_blocks,
         reason = "Force documented unsafe blocks in Starnix"

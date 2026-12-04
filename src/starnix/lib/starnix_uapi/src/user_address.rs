@@ -5,7 +5,7 @@
 use super::errors::Errno;
 use super::math::round_up_to_increment;
 use super::uapi;
-use crate::{error, uref};
+use crate::error;
 use std::marker::PhantomData;
 use std::{fmt, mem, ops};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
@@ -244,7 +244,7 @@ impl From<UserAddress32> for UserAddress {
     }
 }
 
-#[derive(Eq, PartialEq, Hash, Ord, PartialOrd)]
+#[derive(Eq, PartialEq, Hash, Ord, PartialOrd, IntoBytes, KnownLayout, FromBytes, Immutable)]
 #[repr(transparent)]
 pub struct UserRef<T> {
     addr: UserAddress,
@@ -341,231 +341,9 @@ pub trait ArchSpecific {
     }
 }
 
-pub trait MultiArchFrom<T>: Sized {
-    fn from_64(value: T) -> Self;
-    fn from_32(value: T) -> Self;
-}
-
-impl<T, U: From<T>> MultiArchFrom<T> for U {
-    fn from_64(value: T) -> Self {
-        Self::from(value)
-    }
-    fn from_32(value: T) -> Self {
-        Self::from(value)
-    }
-}
-
-pub trait Into64<T>: Sized {
-    fn into_64(self) -> T;
-}
-
-impl<T, U: MultiArchFrom<T>> Into64<U> for T {
-    fn into_64(self) -> U {
-        U::from_64(self)
-    }
-}
-
-pub trait Into32<T>: Sized {
-    fn into_32(self) -> T;
-}
-
-impl<T, U: MultiArchFrom<T>> Into32<U> for T {
-    fn into_32(self) -> U {
-        U::from_32(self)
-    }
-}
-
-#[derive(Debug)]
-pub enum MappingMultiArchUserRef<T, T64, T32> {
-    Arch64(UserRef<T64>, core::marker::PhantomData<T>),
-    Arch32(UserRef<T32>),
-}
-
-pub type MultiArchUserRef<T64, T32> = MappingMultiArchUserRef<T64, T64, T32>;
-
-impl<T, T64, T32> MappingMultiArchUserRef<T, T64, T32> {
-    pub fn new<Arch: ArchSpecific, Addr: Into<UserAddress>>(arch: &Arch, address: Addr) -> Self {
-        if arch.is_arch32() {
-            Self::Arch32(address.into().into())
-        } else {
-            Self::Arch64(address.into().into(), Default::default())
-        }
-    }
-
-    pub fn new_with_ref<
-        E,
-        Arch: ArchSpecific,
-        UR: TryInto<UserRef<T64>, Error = E> + TryInto<UserRef<T32>, Error = E>,
-    >(
-        arch: &Arch,
-        user_ref: UR,
-    ) -> Result<Self, E> {
-        if arch.is_arch32() {
-            user_ref.try_into().map(Self::Arch32)
-        } else {
-            user_ref.try_into().map(|r| Self::Arch64(r, Default::default()))
-        }
-    }
-
-    pub fn null<Arch: ArchSpecific>(arch: &Arch) -> Self {
-        Self::new(arch, UserAddress::NULL)
-    }
-
-    pub fn from_32(addr: UserRef<T32>) -> Self {
-        Self::Arch32(addr)
-    }
-
-    pub fn is_null(&self) -> bool {
-        self.addr() == UserAddress::NULL
-    }
-
-    pub fn addr(&self) -> UserAddress {
-        match self {
-            Self::Arch64(addr, _) => addr.addr(),
-            Self::Arch32(addr) => addr.addr(),
-        }
-    }
-}
-
-impl<T: TryInto<T64> + TryInto<T32>, T64: Immutable + IntoBytes, T32: Immutable + IntoBytes>
-    MappingMultiArchUserRef<T, T64, T32>
-{
-    pub fn into_bytes<Arch: ArchSpecific>(arch: &Arch, value: T) -> Result<Vec<u8>, ()> {
-        if arch.is_arch32() {
-            TryInto::<T32>::try_into(value).map(|v| v.as_bytes().to_owned()).map_err(|_| ())
-        } else {
-            TryInto::<T64>::try_into(value).map(|v| v.as_bytes().to_owned()).map_err(|_| ())
-        }
-    }
-}
-
-impl<T, T64: FromBytes, T32: FromBytes> MappingMultiArchUserRef<T, T64, T32> {
-    pub fn size_of_object(&self) -> usize {
-        Self::size_of_object_for(self)
-    }
-
-    pub fn size_of_object_for<A: ArchSpecific>(a: &A) -> usize {
-        if a.is_arch32() { std::mem::size_of::<T32>() } else { std::mem::size_of::<T64>() }
-    }
-
-    pub fn align_of_object_for<A: ArchSpecific>(a: &A) -> usize {
-        if a.is_arch32() { std::mem::align_of::<T32>() } else { std::mem::align_of::<T64>() }
-    }
-
-    pub fn next(&self) -> Result<Self, Errno> {
-        self.addr()
-            .checked_add(self.size_of_object())
-            .map_or_else(|| error!(EFAULT), |res| Ok(Self::new(self, res)))
-    }
-
-    pub fn at(&self, index: usize) -> Result<Self, Errno> {
-        let mem_offset = index * self.size_of_object();
-        self.addr()
-            .checked_add(mem_offset)
-            .map_or_else(|| error!(EFAULT), |res| Ok(Self::new(self, res)))
-    }
-}
-
-impl<T, T64: FromBytes + TryInto<T>, T32: FromBytes + TryInto<T>>
-    MappingMultiArchUserRef<T, T64, T32>
-{
-    pub fn read_from_prefix<A: ArchSpecific>(a: &A, bytes: &[u8]) -> Result<T, ()> {
-        if a.is_arch32() {
-            T32::read_from_prefix(bytes).map_err(|_| ())?.0.try_into().map_err(|_| ())
-        } else {
-            T64::read_from_prefix(bytes).map_err(|_| ())?.0.try_into().map_err(|_| ())
-        }
-    }
-}
-
-impl<T, T64, T32>
-    MappingMultiArchUserRef<
-        MappingMultiArchUserRef<T, T64, T32>,
-        MappingMultiArchUserRef<T, T64, T32>,
-        MappingMultiArchUserRef<T, T64, T32>,
-    >
-{
-    pub fn next(&self) -> Result<Self, Errno> {
-        let offset = if self.is_arch32() {
-            std::mem::size_of::<UserAddress32>()
-        } else {
-            std::mem::size_of::<UserAddress>()
-        };
-        self.addr()
-            .checked_add(offset)
-            .map_or_else(|| error!(EFAULT), |user_address| Ok(Self::new(self, user_address)))
-    }
-}
-
-impl<T, T64, T32> Clone for MappingMultiArchUserRef<T, T64, T32> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Arch64(ur, _) => Self::Arch64(*ur, Default::default()),
-            Self::Arch32(ur) => Self::Arch32(*ur),
-        }
-    }
-}
-
-impl<T, T64, T32> Copy for MappingMultiArchUserRef<T, T64, T32> {}
-
-impl<T, T64, T32> ArchSpecific for MappingMultiArchUserRef<T, T64, T32> {
-    fn is_arch32(&self) -> bool {
-        matches!(self, Self::Arch32(_))
-    }
-}
-
-impl<T, T64, T32> ops::Deref for MappingMultiArchUserRef<T, T64, T32> {
-    type Target = UserAddress;
-
-    fn deref(&self) -> &UserAddress {
-        match self {
-            Self::Arch64(addr, _) => addr.deref(),
-            Self::Arch32(addr) => addr.deref(),
-        }
-    }
-}
-
-impl<T, T64, T32> From<UserRef<T64>> for MappingMultiArchUserRef<T, T64, T32> {
-    fn from(addr: UserRef<T64>) -> Self {
-        Self::Arch64(addr, Default::default())
-    }
-}
-
-impl<T, T64, T32> From<uref<T64>> for MappingMultiArchUserRef<T, T64, T32> {
-    fn from(addr: uref<T64>) -> Self {
-        Self::Arch64(addr.into(), Default::default())
-    }
-}
-
-impl<T, T64, T32> TryFrom<MappingMultiArchUserRef<T, T64, T32>> for uref<T64> {
-    type Error = ();
-    fn try_from(addr: MappingMultiArchUserRef<T, T64, T32>) -> Result<Self, ()> {
-        if addr.is_arch32() { Err(()) } else { Ok(uapi::uaddr::from(addr.addr()).into()) }
-    }
-}
-
-impl<T, T64, T32> From<crate::uref32<T32>> for MappingMultiArchUserRef<T, T64, T32> {
-    fn from(addr: crate::uref32<T32>) -> Self {
-        Self::Arch32(uref::from(addr).into())
-    }
-}
-
-impl<T, T64, T32> TryFrom<MappingMultiArchUserRef<T, T64, T32>> for crate::uref32<T32> {
-    type Error = ();
-    fn try_from(addr: MappingMultiArchUserRef<T, T64, T32>) -> Result<Self, ()> {
-        if addr.is_arch32() { Ok(uapi::uaddr32::try_from(addr.addr())?.into()) } else { Err(()) }
-    }
-}
-
-pub type LongPtr = MultiArchUserRef<u64, u32>;
-pub type UserCString = MultiArchUserRef<u8, u8>;
-pub type UserCStringPtr = MultiArchUserRef<UserCString, UserCString>;
-
-impl fmt::Display for UserCString {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.addr().fmt(f)
-    }
-}
+pub type LongPtr = UserRef<u64>;
+pub type UserCString = UserRef<u8>;
+pub type UserCStringPtr = UserRef<UserCString>;
 
 #[cfg(test)]
 mod tests {

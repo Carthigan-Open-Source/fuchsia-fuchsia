@@ -8,7 +8,6 @@ pub use registry::*;
 
 pub use kobject::DeviceSubsystem;
 
-pub mod block;
 pub mod kobject;
 pub mod kobject_store;
 pub mod mem;

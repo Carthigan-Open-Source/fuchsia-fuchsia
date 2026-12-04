@@ -7,9 +7,7 @@ use crate::bpf::fs::get_bpf_object;
 use crate::fs::fuchsia::zxio::{zxio_query_events, zxio_wait_async};
 use crate::mm::{MemoryAccessorExt, PAGE_SIZE};
 use crate::security;
-use crate::task::syscalls::SockFProgPtr;
 use crate::task::{CurrentTask, EventHandler, Kernel, Task, WaitCanceler, Waiter};
-use crate::vfs::socket::socket::ReadFromSockOptValue as _;
 use crate::vfs::socket::{
     SockOptValue, Socket, SocketAddress, SocketDomain, SocketHandle, SocketMessageFlags, SocketOps,
     SocketPeer, SocketProtocol, SocketShutdownFlags, SocketType,
@@ -772,18 +770,19 @@ impl SocketOps for ZxioBackedSocket {
     ) -> Result<(), Errno> {
         match (level, optname) {
             (SOL_SOCKET, SO_ATTACH_FILTER) => {
-                let fprog = SockFProgPtr::read_from_sockopt_value(current_task, &optval)?;
+                let fprog: uapi::sock_fprog = optval.read(current_task)?;
                 if socket.domain.is_inet()
                     && socket.socket_type == SocketType::Stream
                     && socket.protocol == SocketProtocol::TCP
                 {
                     security::check_task_capable(current_task, CAP_NET_ADMIN)?;
                 }
-                if fprog.len > BPF_MAXINSNS || fprog.len == 0 || fprog.filter.is_null() {
+                let filter = UserRef::<sock_filter>::from(fprog.filter);
+                if u32::from(fprog.len) > BPF_MAXINSNS || fprog.len == 0 || filter.is_null() {
                     return error!(EINVAL);
                 }
-                let code: Vec<sock_filter> = current_task
-                    .read_multi_arch_objects_to_vec(fprog.filter, fprog.len as usize)?;
+                let code: Vec<sock_filter> =
+                    current_task.read_objects_to_vec(filter, fprog.len as usize)?;
                 return self.attach_cbpf_filter(current_task, code);
             }
             (SOL_SOCKET, SO_ATTACH_BPF) => {

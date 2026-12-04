@@ -51,7 +51,7 @@ use starnix_uapi::resource_limits::Resource;
 use starnix_uapi::seal_flags::SealFlags;
 use starnix_uapi::signals::SigSet;
 use starnix_uapi::unmount_flags::UnmountFlags;
-use starnix_uapi::user_address::{MultiArchUserRef, UserAddress, UserCString, UserRef};
+use starnix_uapi::user_address::{UserAddress, UserCString, UserRef};
 use starnix_uapi::user_value::UserValue;
 use starnix_uapi::vfs::{EpollEvent, FdEvents, ResolveFlags};
 use starnix_uapi::{
@@ -74,130 +74,14 @@ use starnix_uapi::{
 use std::collections::{HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::sync::Arc;
-use zerocopy::{Immutable, IntoBytes};
-
-uapi::check_arch_independent_layout! {
-    pollfd {
-        fd,
-        events,
-        revents,
-    }
-
-    io_event {
-        data,
-        obj,
-        res,
-        res2,
-    }
-
-    iocb {
-        aio_data,
-        aio_key,
-        aio_rw_flags,
-        aio_lio_opcode,
-        aio_reqprio,
-        aio_fildes,
-        aio_buf,
-        aio_nbytes,
-        aio_offset,
-        aio_reserved2,
-        aio_flags,
-        aio_resfd,
-    }
-
-    statx_timestamp {
-        tv_sec,
-        tv_nsec,
-    }
-
-    statx {
-        stx_mask,
-        stx_blksize,
-        stx_attributes,
-        stx_nlink,
-        stx_uid,
-        stx_gid,
-        stx_mode,
-        stx_ino,
-        stx_size,
-        stx_blocks,
-        stx_attributes_mask,
-        stx_atime,
-        stx_btime,
-        stx_ctime,
-        stx_mtime,
-        stx_rdev_major,
-        stx_rdev_minor,
-        stx_dev_major,
-        stx_dev_minor,
-        stx_mnt_id,
-        stx_dio_mem_align,
-        stx_dio_offset_align,
-        stx_subvol,
-        stx_atomic_write_unit_min,
-        stx_atomic_write_unit_max,
-        stx_atomic_write_segments_max,
-    }
-
-    io_sqring_offsets {
-        head,
-        tail,
-        ring_mask,
-        ring_entries,
-        flags,
-        dropped,
-        array,
-        resv1,
-        user_addr,
-    }
-
-    io_cqring_offsets {
-        head,
-        tail,
-        ring_mask,
-        ring_entries,
-        overflow,
-        cqes,
-        flags,
-        resv1,
-        user_addr,
-    }
-
-    io_uring_params {
-        sq_entries,
-        cq_entries,
-        flags,
-        sq_thread_cpu,
-        sq_thread_idle,
-        features,
-        wq_fd,
-        resv,
-        sq_off,
-        cq_off,
-    }
-
-    io_uring_rsrc_update {
-        offset,
-        resv,
-        data,
-    }
-
-    io_uring_buf_reg {
-        ring_addr,
-        ring_entries,
-        bgid,
-        flags,
-        resv,
-    }
-}
 
 // Constants from bionic/libc/include/sys/stat.h
 const UTIME_NOW: i64 = 0x3fffffff;
 const UTIME_OMIT: i64 = 0x3ffffffe;
 
-pub type OffsetPtr = MultiArchUserRef<uapi::off_t, uapi::arch32::off_t>;
-pub type IocbPtr = MultiArchUserRef<iocb, iocb>;
-pub type IocbPtrPtr = MultiArchUserRef<IocbPtr, IocbPtr>;
+pub type OffsetPtr = UserRef<uapi::off_t>;
+pub type IocbPtr = UserRef<iocb>;
+pub type IocbPtrPtr = UserRef<IocbPtr>;
 
 pub fn sys_read(
     current_task: &CurrentTask,
@@ -362,22 +246,20 @@ pub fn sys_fcntl(
             Ok(SUCCESS)
         }
         F_SETLK | F_SETLKW | F_GETLK => {
-            let flock_ref =
-                MultiArchUserRef::<uapi::flock, uapi::arch32::flock>::new(current_task, arg);
-            let flock = current_task.read_multi_arch_object(flock_ref)?;
+            let flock_ref = UserRef::<uapi::flock>::new(UserAddress::from(arg));
+            let flock = current_task.read_object(flock_ref)?;
             let cmd = RecordLockCommand::from_raw(cmd).ok_or_else(|| errno!(EINVAL))?;
             if let Some(flock) = file.record_lock(current_task, cmd, flock)? {
-                current_task.write_multi_arch_object(flock_ref, flock)?;
+                current_task.write_object(flock_ref, &flock)?;
             }
             Ok(SUCCESS)
         }
         F_SETLK64 | F_SETLKW64 | F_GETLK64 | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW => {
-            let flock_ref =
-                MultiArchUserRef::<uapi::flock, uapi::arch32::flock64>::new(current_task, arg);
-            let flock = current_task.read_multi_arch_object(flock_ref)?;
+            let flock_ref = UserRef::<uapi::flock>::new(UserAddress::from(arg));
+            let flock = current_task.read_object(flock_ref)?;
             let cmd = RecordLockCommand::from_raw(cmd).ok_or_else(|| errno!(EINVAL))?;
             if let Some(flock) = file.record_lock(current_task, cmd, flock)? {
-                current_task.write_multi_arch_object(flock_ref, flock)?;
+                current_task.write_object(flock_ref, &flock)?;
             }
             Ok(SUCCESS)
         }
@@ -571,13 +453,9 @@ pub fn sys_pwritev2(
     do_writev(current_task, fd, iovec_addr, iovec_count, offset, flags)
 }
 
-type StatFsPtr = MultiArchUserRef<uapi::statfs, uapi::arch32::statfs>;
+type StatFsPtr = UserRef<uapi::statfs>;
 
-pub fn fstatfs<T32: IntoBytes + Immutable + TryFrom<uapi::statfs>>(
-    current_task: &CurrentTask,
-    fd: FdNumber,
-    user_buf: MultiArchUserRef<uapi::statfs, T32>,
-) -> Result<(), Errno> {
+pub fn fstatfs(current_task: &CurrentTask, fd: FdNumber, user_buf: StatFsPtr) -> Result<(), Errno> {
     // O_PATH allowed for:
     //
     //   fstatfs(2) (since Linux 3.12).
@@ -587,7 +465,7 @@ pub fn fstatfs<T32: IntoBytes + Immutable + TryFrom<uapi::statfs>>(
     confirm_fs_syscall_trace_if(|| file.fs.is_storage_backed());
     let mut stat = file.fs.statfs(current_task)?;
     stat.f_flags |= file.name.mount.flags().bits() as i64;
-    current_task.write_multi_arch_object(user_buf, stat)?;
+    current_task.write_object(user_buf, &stat)?;
     Ok(())
 }
 
@@ -599,16 +477,16 @@ pub fn sys_fstatfs(
     fstatfs(current_task, fd, user_buf)
 }
 
-fn statfs<T32: IntoBytes + Immutable + TryFrom<uapi::statfs>>(
+fn statfs(
     current_task: &CurrentTask,
     user_path: UserCString,
-    user_buf: MultiArchUserRef<uapi::statfs, T32>,
+    user_buf: StatFsPtr,
 ) -> Result<(), Errno> {
     let name = lookup_at(current_task, FdNumber::AT_FDCWD, user_path, LookupFlags::default())?;
     let fs = name.entry.node.fs();
     let mut stat = fs.statfs(current_task)?;
     stat.f_flags |= name.mount.flags().bits() as i64;
-    current_task.write_multi_arch_object(user_buf, stat)?;
+    current_task.write_object(user_buf, &stat)?;
     Ok(())
 }
 
@@ -994,7 +872,7 @@ pub fn sys_fstat(
     Ok(())
 }
 
-type StatPtr = MultiArchUserRef<uapi::stat, uapi::arch32::stat64>;
+type StatPtr = UserRef<uapi::stat>;
 
 // TODO(https://fxbug.dev/485370648) remove when unnecessary
 fn get_fake_ion_stat() -> uapi::stat {
@@ -1041,7 +919,7 @@ pub fn sys_fstatat64(
         }
         Err(e) => return Err(e),
     };
-    current_task.write_multi_arch_object(buffer, result)?;
+    current_task.write_object(buffer, &result)?;
     Ok(())
 }
 
@@ -2125,7 +2003,7 @@ pub fn sys_timerfd_gettime(
     let timer_file = file.downcast_file::<TimerFile>().ok_or_else(|| errno!(EINVAL))?;
     let timer_info = timer_file.current_timer_spec();
     log_trace!("timerfd_gettime(fd={:?}, current_value={:?})", fd, timer_info);
-    current_task.write_multi_arch_object(user_current_value, timer_info)?;
+    current_task.write_object(user_current_value, &timer_info)?;
     Ok(())
 }
 
@@ -2148,7 +2026,7 @@ pub fn sys_timerfd_settime(
         security::check_task_capable(current_task, CAP_WAKE_ALARM)?;
     }
 
-    let new_timer_spec = current_task.read_multi_arch_object(user_new_value)?;
+    let new_timer_spec = current_task.read_object(user_new_value)?;
     let old_timer_spec = if user_old_value.is_null() {
         timer_file.set_timer_spec(current_task, &file, new_timer_spec, flags)?;
         None
@@ -2163,7 +2041,7 @@ pub fn sys_timerfd_settime(
         old_timer_spec
     );
     if let Some(old_timer_spec) = old_timer_spec {
-        current_task.write_multi_arch_object(user_old_value, old_timer_spec)?;
+        current_task.write_object(user_old_value, &old_timer_spec)?;
     }
     Ok(())
 }
@@ -2175,7 +2053,7 @@ fn deadline_after_timespec(
     if user_timespec.is_null() {
         Ok(zx::MonotonicInstant::INFINITE)
     } else {
-        let timespec = current_task.read_multi_arch_object(user_timespec)?;
+        let timespec = current_task.read_object(user_timespec)?;
         Ok(zx::MonotonicInstant::after(duration_from_timespec(timespec)?))
     }
 }
@@ -2382,7 +2260,7 @@ pub fn sys_pselect6(
     {
         let now = zx::MonotonicInstant::get();
         let remaining = std::cmp::max(deadline - now, zx::MonotonicDuration::from_seconds(0));
-        current_task.write_multi_arch_object(timeout_addr, timespec_from_duration(remaining))?;
+        current_task.write_object(timeout_addr, &timespec_from_duration(remaining))?;
     }
 
     Ok(num_fds)
@@ -2401,7 +2279,7 @@ pub fn sys_select(
     let deadline = if timeout_addr.is_null() {
         zx::MonotonicInstant::INFINITE
     } else {
-        let timeval = current_task.read_multi_arch_object(timeout_addr)?;
+        let timeval = current_task.read_object(timeout_addr)?;
         start_time + starnix_types::time::duration_from_timeval(timeval)?
     };
 
@@ -2420,10 +2298,8 @@ pub fn sys_select(
     {
         let now = zx::MonotonicInstant::get();
         let remaining = std::cmp::max(deadline - now, zx::MonotonicDuration::from_seconds(0));
-        current_task.write_multi_arch_object(
-            timeout_addr,
-            starnix_types::time::timeval_from_duration(remaining),
-        )?;
+        current_task
+            .write_object(timeout_addr, &starnix_types::time::timeval_from_duration(remaining))?;
     }
 
     Ok(num_fds)
@@ -2571,7 +2447,7 @@ pub fn sys_epoll_pwait2(
     let timeout = if user_timespec.is_null() {
         zx::MonotonicDuration::INFINITE
     } else {
-        let timespec = current_task.read_multi_arch_object(user_timespec)?;
+        let timespec = current_task.read_object(user_timespec)?;
         duration_from_timespec(timespec)?
     };
     do_epoll_pwait(current_task, epfd, events, max_events, timeout, user_sigmask)
@@ -2839,7 +2715,7 @@ pub fn sys_ppoll(
         // Passing -1 to poll is equivalent to an infinite timeout.
         -1
     } else {
-        let ts = current_task.read_multi_arch_object(user_timespec)?;
+        let ts = current_task.read_object(user_timespec)?;
         duration_from_timespec::<zx::MonotonicTimeline>(ts)?.into_millis() as i32
     };
 
@@ -2862,7 +2738,7 @@ pub fn sys_ppoll(
         let remaining = std::cmp::max(deadline - now, zx::MonotonicDuration::from_seconds(0));
         let remaining_timespec = timespec_from_duration(remaining);
 
-        if current_task.write_multi_arch_object(user_timespec, remaining_timespec).is_err() {
+        if current_task.write_object(user_timespec, &remaining_timespec).is_err() {
             // From gVisor: "ppoll is normally restartable if interrupted by something other
             // than a signal handled by the application (i.e. returns ERESTARTNOHAND).
             // However, if [copy out] failed, then the restarted ppoll would use the wrong
@@ -3033,7 +2909,7 @@ pub fn sys_utimensat(
         // If user_times is null, the timestamps are updated to the current time.
         (TimeUpdateType::Now, TimeUpdateType::Now)
     } else {
-        let ts = current_task.read_multi_arch_objects_to_vec(user_times, 2)?;
+        let ts = current_task.read_objects_to_vec(user_times, 2)?;
         let atime = ts[0];
         let mtime = ts[1];
         let parse_timespec = |spec: timespec| match spec.tv_nsec {
@@ -3161,7 +3037,7 @@ pub fn sys_readahead(
 pub fn sys_io_setup(
     current_task: &CurrentTask,
     user_nr_events: UserValue<u32>,
-    user_ctx_idp: MultiArchUserRef<uapi::aio_context_t, uapi::arch32::aio_context_t>,
+    user_ctx_idp: UserRef<uapi::aio_context_t>,
 ) -> Result<(), Errno> {
     // From https://man7.org/linux/man-pages/man2/io_setup.2.html:
     //
@@ -3172,11 +3048,11 @@ pub fn sys_io_setup(
     // TODO: Determine what "internal limits" means.
     let max_operations =
         user_nr_events.validate(0..(i32::MAX as u32)).ok_or_else(|| errno!(EINVAL))? as usize;
-    if current_task.read_multi_arch_object(user_ctx_idp)? != 0 {
+    if current_task.read_object(user_ctx_idp)? != 0 {
         return error!(EINVAL);
     }
     let ctx_id = AioContext::create(current_task, max_operations)?;
-    current_task.write_multi_arch_object(user_ctx_idp, ctx_id).map_err(|e| {
+    current_task.write_object(user_ctx_idp, &ctx_id).map_err(|e| {
         let _ = current_task
             .mm()
             .expect("previous sys_io_setup code verified mm exists")
@@ -3201,8 +3077,8 @@ pub fn sys_io_submit(
     // `iocbpp` is an array of addresses to iocb's.
     let mut num_submitted: i32 = 0;
     loop {
-        let iocb_ref = current_task.read_multi_arch_ptr(iocb_addrs)?;
-        let control_block = current_task.read_multi_arch_object(iocb_ref)?;
+        let iocb_ref = current_task.read_object(iocb_addrs)?;
+        let control_block = current_task.read_object(iocb_ref)?;
 
         match (num_submitted, ctx.submit(current_task, control_block, iocb_ref)) {
             (0, Err(e)) => return Err(e),
@@ -3249,7 +3125,7 @@ pub fn sys_io_cancel(
     user_iocb: IocbPtr,
     _result: UserRef<io_event>,
 ) -> Result<(), Errno> {
-    let iocb = current_task.read_multi_arch_object(user_iocb)?;
+    let iocb = current_task.read_object(user_iocb)?;
     let ctx = current_task.mm()?.get_aio_context(ctx_id.into()).ok_or_else(|| errno!(EINVAL))?;
 
     ctx.cancel(current_task, iocb, user_iocb)?;
@@ -3373,7 +3249,7 @@ mod tests {
             let fd = sys_openat(
                 &current_task,
                 FdNumber::AT_FDCWD,
-                UserCString::new(current_task, path_addr),
+                UserCString::new(path_addr),
                 O_RDONLY | O_CLOEXEC,
                 FileMode::default(),
             )?;
@@ -3423,7 +3299,7 @@ mod tests {
                 .write_object(user_stat, &default_statfs(0))
                 .expect("failed to clear struct");
 
-            let user_path = UserCString::new(current_task, path_addr);
+            let user_path = UserCString::new(path_addr);
 
             assert_eq!(sys_statfs(current_task, user_path, user_stat.into()), Ok(()));
 
@@ -3454,7 +3330,7 @@ mod tests {
             current_task
                 .write_memory(no_slash_path_addr, no_slash_path)
                 .expect("failed to write path");
-            let no_slash_user_path = UserCString::new(current_task, no_slash_path_addr);
+            let no_slash_user_path = UserCString::new(no_slash_path_addr);
             sys_mkdirat(
                 &current_task,
                 FdNumber::AT_FDCWD,
@@ -3466,7 +3342,7 @@ mod tests {
             let slash_path = b"testdir/";
             let slash_path_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
             current_task.write_memory(slash_path_addr, slash_path).expect("failed to write path");
-            let slash_user_path = UserCString::new(current_task, slash_path_addr);
+            let slash_user_path = UserCString::new(slash_path_addr);
 
             // Try to remove a directory without specifying AT_REMOVEDIR.
             // This should fail with EISDIR, irrespective of the terminating slash.
@@ -3527,9 +3403,9 @@ mod tests {
             let error = sys_renameat2(
                 &current_task,
                 FdNumber::AT_FDCWD,
-                UserCString::new(current_task, old_path_addr),
+                UserCString::new(old_path_addr),
                 FdNumber::AT_FDCWD,
-                UserCString::new(current_task, new_path_addr),
+                UserCString::new(new_path_addr),
                 RenameFlags::NOREPLACE.bits(),
             )
             .unwrap_err();
@@ -3674,10 +3550,10 @@ mod tests {
             let ion_path = b"/dev/ion\0";
             let path_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
             current_task.write_memory(path_addr, ion_path).expect("failed to write path");
-            let user_path = UserCString::new(current_task, path_addr);
+            let user_path = UserCString::new(path_addr);
 
             let stat_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-            let stat_ptr = StatPtr::new(current_task, stat_addr);
+            let stat_ptr = StatPtr::new(stat_addr);
 
             let error = sys_fstatat64(&current_task, FdNumber::AT_FDCWD, user_path, stat_ptr, 0)
                 .unwrap_err();
@@ -3693,10 +3569,10 @@ mod tests {
                 let ion_path = b"/dev/ion\0";
                 let path_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
                 current_task.write_memory(path_addr, ion_path).expect("failed to write path");
-                let user_path = UserCString::new(current_task, path_addr);
+                let user_path = UserCString::new(path_addr);
 
                 let stat_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
-                let stat_ptr = StatPtr::new(current_task, stat_addr);
+                let stat_ptr = StatPtr::new(stat_addr);
 
                 sys_fstatat64(&current_task, FdNumber::AT_FDCWD, user_path, stat_ptr, 0)
                     .expect("sys_fstatat64 should succeed with fake_ion");
@@ -3766,7 +3642,7 @@ mod tests {
             let dir_path = b"testdir\0";
             let dir_path_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
             current_task.write_memory(dir_path_addr, dir_path).expect("failed to write path");
-            let dir_user_path = UserCString::new(current_task, dir_path_addr);
+            let dir_user_path = UserCString::new(dir_path_addr);
             sys_mkdirat(
                 &current_task,
                 FdNumber::AT_FDCWD,
@@ -3778,7 +3654,7 @@ mod tests {
             let file_path = b"testfile\0";
             let file_path_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
             current_task.write_memory(file_path_addr, file_path).expect("failed to write path");
-            let file_user_path = UserCString::new(current_task, file_path_addr);
+            let file_user_path = UserCString::new(file_path_addr);
             current_task
                 .open_file_at(
                     FdNumber::AT_FDCWD,

@@ -9,7 +9,7 @@ use crate::task::CurrentTask;
 use crate::vfs::FileHandle;
 use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
 use byteorder::{ByteOrder as _, NativeEndian};
-use starnix_uapi::{AF_INET, arch_struct_with_union};
+use starnix_uapi::AF_INET;
 
 use net_types::ip::IpAddress;
 use netlink_packet_core::{ErrorMessage, NetlinkHeader, NetlinkMessage, NetlinkPayload};
@@ -23,72 +23,59 @@ use starnix_uapi::auth::CAP_NET_ADMIN;
 use starnix_uapi::errors::{Errno, ErrnoCode};
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::union::struct_with_union_into_bytes;
-use starnix_uapi::user_address::{ArchSpecific, UserAddress};
+use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::{
     IFNAMSIZ, SIOCGIFADDR, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMTU, SIOCGIFNAME,
-    SIOCGIFNETMASK, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFNETMASK, arch_union_wrapper, c_char, errno,
-    error, uapi,
+    SIOCGIFNETMASK, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFNETMASK, c_char, errno, error, uapi,
 };
 use static_assertions::const_assert;
 use std::ffi::CStr;
 use std::net::IpAddr;
-use zerocopy::{FromBytes as _, IntoBytes};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 /// The size of a buffer suitable to carry netlink route messages.
 const NETLINK_ROUTE_BUF_SIZE: usize = 1024;
 
-arch_union_wrapper! {
-    pub IfReq(ifreq);
-}
+/// A user-space `struct ifreq`, stored as raw bytes since the struct contains unions.
+#[derive(Clone, Copy, Debug, FromBytes, IntoBytes, KnownLayout, Immutable)]
+#[repr(transparent)]
+pub struct IfReq([u8; std::mem::size_of::<uapi::ifreq>()]);
+
+pub type IfReqPtr = UserRef<IfReq>;
 
 impl IfReq {
-    fn new_with_sockaddr<Arch: ArchSpecific>(
-        arch: &Arch,
-        name: &[uapi::c_char; 16],
-        sockaddr: uapi::sockaddr,
-    ) -> Self {
-        Self(arch_struct_with_union!(arch, ifreq {
-            ifr_ifrn.ifrn_name: name.clone(),
-            ifr_ifru.ifru_addr: zerocopy::transmute!(sockaddr),
+    fn new_with_sockaddr(name: [uapi::c_char; 16], sockaddr: uapi::sockaddr) -> Self {
+        Self(struct_with_union_into_bytes!(uapi::ifreq {
+            ifr_ifrn.ifrn_name: name,
+            ifr_ifru.ifru_addr: sockaddr,
         }))
     }
 
-    fn new_with_i32<Arch: ArchSpecific>(
-        arch: &Arch,
-        name: &[uapi::c_char; 16],
-        value: i32,
-    ) -> Self {
-        Self(arch_struct_with_union!(arch, ifreq {
-            ifr_ifrn.ifrn_name: name.clone(),
+    fn new_with_i32(name: [uapi::c_char; 16], value: i32) -> Self {
+        Self(struct_with_union_into_bytes!(uapi::ifreq {
+            ifr_ifrn.ifrn_name: name,
             ifr_ifru.ifru_ivalue: value,
         }))
     }
 
-    fn new_with_flags<Arch: ArchSpecific>(
-        arch: &Arch,
-        name: &[uapi::c_char; 16],
-        flags: i16,
-    ) -> Self {
-        Self(arch_struct_with_union!(arch, ifreq {
-            ifr_ifrn.ifrn_name: name.clone(),
+    fn new_with_flags(name: [uapi::c_char; 16], flags: i16) -> Self {
+        Self(struct_with_union_into_bytes!(uapi::ifreq {
+            ifr_ifrn.ifrn_name: name,
             ifr_ifru.ifru_flags: flags,
         }))
     }
 
-    fn name(&self) -> &[uapi::c_char; 16] {
-        // SAFETY Union is read with zerocopy, so all bytes are set.
-        #[allow(
-            clippy::undocumented_unsafe_blocks,
-            reason = "Force documented unsafe blocks in Starnix"
-        )]
-        match self.inner() {
-            IfReqInner::Arch64(ifreq) => unsafe { &ifreq.ifr_ifrn.ifrn_name },
-            IfReqInner::Arch32(ifreq) => unsafe { &ifreq.ifr_ifrn.ifrn_name },
-        }
+    fn ifreq(&self) -> uapi::ifreq {
+        zerocopy::transmute!(self.0)
+    }
+
+    fn name(&self) -> [uapi::c_char; 16] {
+        // SAFETY: The union is read with zerocopy, so all bytes are set.
+        unsafe { self.ifreq().ifr_ifrn.ifrn_name }
     }
 
     pub fn name_as_str(&self) -> Result<&str, Errno> {
-        let bytes: &[u8; 16] = zerocopy::transmute_ref!(self.name());
+        let bytes: &[u8; 16] = self.0[..16].try_into().expect("ifrn_name is 16 bytes");
         let zero = bytes.iter().position(|x| *x == 0).ok_or_else(|| errno!(EINVAL))?;
         // SAFETY: This is safe as the zero was checked on the previous line.
         unsafe { CStr::from_bytes_with_nul_unchecked(&bytes[..zero + 1]) }
@@ -96,47 +83,24 @@ impl IfReq {
             .map_err(|_| errno!(EINVAL))
     }
 
-    fn ifru_addr(&self) -> &uapi::sockaddr {
-        // SAFETY Union is read with zerocopy, so all bytes are set.
-        #[allow(
-            clippy::undocumented_unsafe_blocks,
-            reason = "Force documented unsafe blocks in Starnix"
-        )]
-        match self.inner() {
-            IfReqInner::Arch64(ifreq) => unsafe { &ifreq.ifr_ifru.ifru_addr },
-            IfReqInner::Arch32(ifreq) => unsafe {
-                zerocopy::transmute_ref!(&ifreq.ifr_ifru.ifru_addr)
-            },
-        }
+    fn ifru_addr(&self) -> uapi::sockaddr {
+        // SAFETY: The union is read with zerocopy, so all bytes are set.
+        unsafe { self.ifreq().ifr_ifru.ifru_addr }
     }
 
-    fn ifru_netmask(&self) -> &uapi::sockaddr {
+    fn ifru_netmask(&self) -> uapi::sockaddr {
         // All sockaddr are equivalent
         self.ifru_addr()
     }
 
     pub fn ifru_flags(&self) -> i16 {
-        // SAFETY Union is read with zerocopy, so all bytes are set.
-        #[allow(
-            clippy::undocumented_unsafe_blocks,
-            reason = "Force documented unsafe blocks in Starnix"
-        )]
-        match self.inner() {
-            IfReqInner::Arch64(ifreq) => unsafe { ifreq.ifr_ifru.ifru_flags },
-            IfReqInner::Arch32(ifreq) => unsafe { ifreq.ifr_ifru.ifru_flags },
-        }
+        // SAFETY: The union is read with zerocopy, so all bytes are set.
+        unsafe { self.ifreq().ifr_ifru.ifru_flags }
     }
 
     pub fn ifru_ivalue(&self) -> i32 {
-        // SAFETY Union is read with zerocopy, so all bytes are set.
-        #[allow(
-            clippy::undocumented_unsafe_blocks,
-            reason = "Force documented unsafe blocks in Starnix"
-        )]
-        match self.inner() {
-            IfReqInner::Arch64(ifreq) => unsafe { ifreq.ifr_ifru.ifru_ivalue },
-            IfReqInner::Arch32(ifreq) => unsafe { ifreq.ifr_ifru.ifru_ivalue },
-        }
+        // SAFETY: The union is read with zerocopy, so all bytes are set.
+        unsafe { self.ifreq().ifr_ifru.ifru_ivalue }
     }
 }
 
@@ -188,8 +152,7 @@ pub fn netlink_ioctl(
 
     match request {
         SIOCGIFADDR => {
-            let in_ifreq: IfReq =
-                current_task.read_multi_arch_object(IfReqPtr::new(current_task, user_addr))?;
+            let in_ifreq: IfReq = current_task.read_object(IfReqPtr::new(user_addr))?;
             let mut read_buf = VecOutputBuffer::new(NETLINK_ROUTE_BUF_SIZE);
             let (address_msgs, _if_index) =
                 get_netlink_ipv4_addresses(current_task, &socket, &in_ifreq, &mut read_buf)?;
@@ -241,14 +204,12 @@ pub fn netlink_ioctl(
                 addr
             };
 
-            let out_ifreq = IfReq::new_with_sockaddr(current_task, in_ifreq.name(), ifru_addr);
-            current_task
-                .write_multi_arch_object(IfReqPtr::new(current_task, user_addr), out_ifreq)?;
+            let out_ifreq = IfReq::new_with_sockaddr(in_ifreq.name(), ifru_addr);
+            current_task.write_object(IfReqPtr::new(user_addr), &out_ifreq)?;
             Ok(SUCCESS)
         }
         SIOCGIFNETMASK => {
-            let in_ifreq: IfReq =
-                current_task.read_multi_arch_object(IfReqPtr::new(current_task, user_addr))?;
+            let in_ifreq: IfReq = current_task.read_object(IfReqPtr::new(user_addr))?;
             let mut read_buf = VecOutputBuffer::new(NETLINK_ROUTE_BUF_SIZE);
             let (address_msgs, _if_index) =
                 get_netlink_ipv4_addresses(current_task, &socket, &in_ifreq, &mut read_buf)?;
@@ -288,14 +249,12 @@ pub fn netlink_ioctl(
                 addr
             };
 
-            let out_ifreq = IfReq::new_with_sockaddr(current_task, in_ifreq.name(), ifru_netmask);
-            current_task
-                .write_multi_arch_object(IfReqPtr::new(current_task, user_addr), out_ifreq)?;
+            let out_ifreq = IfReq::new_with_sockaddr(in_ifreq.name(), ifru_netmask);
+            current_task.write_object(IfReqPtr::new(user_addr), &out_ifreq)?;
             Ok(SUCCESS)
         }
         SIOCGIFNAME => {
-            let in_ifreq: IfReq =
-                current_task.read_multi_arch_object(IfReqPtr::new(current_task, user_addr))?;
+            let in_ifreq: IfReq = current_task.read_object(IfReqPtr::new(user_addr))?;
             let mut read_buf = VecOutputBuffer::new(NETLINK_ROUTE_BUF_SIZE);
             // SIOCGIFNAME calls provide the interface index and expect to
             // retrieve the interface name.
@@ -316,17 +275,14 @@ pub fn netlink_ioctl(
             };
 
             // We pass back the same interface index that was originally provided.
-            let out_ifreq =
-                IfReq::new_with_i32(current_task, &name_as_bytes(name)?, in_ifreq.ifru_ivalue());
-            current_task
-                .write_multi_arch_object(IfReqPtr::new(current_task, user_addr), out_ifreq)?;
+            let out_ifreq = IfReq::new_with_i32(name_as_bytes(name)?, in_ifreq.ifru_ivalue());
+            current_task.write_object(IfReqPtr::new(user_addr), &out_ifreq)?;
             Ok(SUCCESS)
         }
         SIOCSIFADDR => {
             security::check_task_capable(current_task, CAP_NET_ADMIN)?;
 
-            let in_ifreq: IfReq =
-                current_task.read_multi_arch_object(IfReqPtr::new(current_task, user_addr))?;
+            let in_ifreq: IfReq = current_task.read_object(IfReqPtr::new(user_addr))?;
             let mut read_buf = VecOutputBuffer::new(NETLINK_ROUTE_BUF_SIZE);
             let (address_msgs, if_index) =
                 get_netlink_ipv4_addresses(current_task, &socket, &in_ifreq, &mut read_buf)?;
@@ -415,8 +371,7 @@ pub fn netlink_ioctl(
         SIOCSIFNETMASK => {
             security::check_task_capable(current_task, CAP_NET_ADMIN)?;
 
-            let in_ifreq: IfReq =
-                current_task.read_multi_arch_object(IfReqPtr::new(current_task, user_addr))?;
+            let in_ifreq: IfReq = current_task.read_object(IfReqPtr::new(user_addr))?;
             const_assert!(size_of::<uapi::sockaddr_in>() <= size_of::<uapi::sockaddr>());
             let addr = uapi::sockaddr_in::read_from_prefix(in_ifreq.ifru_netmask().as_bytes())
                 .expect("sockaddr_in is smaller than sockaddr")
@@ -502,8 +457,7 @@ pub fn netlink_ioctl(
         }
         SIOCGIFHWADDR => {
             let user_addr = UserAddress::from(arg);
-            let in_ifreq: IfReq =
-                current_task.read_multi_arch_object(IfReqPtr::new(current_task, user_addr))?;
+            let in_ifreq: IfReq = current_task.read_object(IfReqPtr::new(user_addr))?;
             let mut read_buf = VecOutputBuffer::new(NETLINK_ROUTE_BUF_SIZE);
             let link_msg = get_netlink_interface_info_with_name(
                 current_task,
@@ -545,14 +499,12 @@ pub fn netlink_ioctl(
                 })
                 .unwrap_or_else(Default::default);
 
-            let out_ifreq = IfReq::new_with_sockaddr(current_task, in_ifreq.name(), ifru_hwaddr);
-            current_task
-                .write_multi_arch_object(IfReqPtr::new(current_task, user_addr), out_ifreq)?;
+            let out_ifreq = IfReq::new_with_sockaddr(in_ifreq.name(), ifru_hwaddr);
+            current_task.write_object(IfReqPtr::new(user_addr), &out_ifreq)?;
             Ok(SUCCESS)
         }
         SIOCGIFINDEX => {
-            let in_ifreq: IfReq =
-                current_task.read_multi_arch_object(IfReqPtr::new(current_task, user_addr))?;
+            let in_ifreq: IfReq = current_task.read_object(IfReqPtr::new(user_addr))?;
             let mut read_buf = VecOutputBuffer::new(NETLINK_ROUTE_BUF_SIZE);
             let link_msg = get_netlink_interface_info_with_name(
                 current_task,
@@ -562,24 +514,20 @@ pub fn netlink_ioctl(
             )?;
             let index =
                 i32::try_from(link_msg.header.index).expect("interface ID should fit in an i32");
-            let out_ifreq = IfReq::new_with_i32(current_task, in_ifreq.name(), index);
-            current_task
-                .write_multi_arch_object(IfReqPtr::new(current_task, user_addr), out_ifreq)?;
+            let out_ifreq = IfReq::new_with_i32(in_ifreq.name(), index);
+            current_task.write_object(IfReqPtr::new(user_addr), &out_ifreq)?;
             Ok(SUCCESS)
         }
         SIOCGIFMTU => {
             track_stub!(TODO("https://fxbug.dev/297369462"), "return actual socket MTU");
             let ifru_mtu = 1280; /* IPv6 MIN MTU */
-            let in_ifreq: IfReq =
-                current_task.read_multi_arch_object(IfReqPtr::new(current_task, user_addr))?;
-            let out_ifreq = IfReq::new_with_i32(current_task, in_ifreq.name(), ifru_mtu);
-            current_task
-                .write_multi_arch_object(IfReqPtr::new(current_task, user_addr), out_ifreq)?;
+            let in_ifreq: IfReq = current_task.read_object(IfReqPtr::new(user_addr))?;
+            let out_ifreq = IfReq::new_with_i32(in_ifreq.name(), ifru_mtu);
+            current_task.write_object(IfReqPtr::new(user_addr), &out_ifreq)?;
             Ok(SUCCESS)
         }
         SIOCGIFFLAGS => {
-            let in_ifreq: IfReq =
-                current_task.read_multi_arch_object(IfReqPtr::new(current_task, user_addr))?;
+            let in_ifreq: IfReq = current_task.read_object(IfReqPtr::new(user_addr))?;
             let mut read_buf = VecOutputBuffer::new(NETLINK_ROUTE_BUF_SIZE);
             let link_msg = get_netlink_interface_info_with_name(
                 current_task,
@@ -595,16 +543,14 @@ pub fn netlink_ioctl(
             //     from 32 to 16 bits is expected.
             let flags_as_i16 = link_msg.header.flags.bits() as i16;
 
-            let out_ifreq = IfReq::new_with_flags(current_task, in_ifreq.name(), flags_as_i16);
-            current_task
-                .write_multi_arch_object(IfReqPtr::new(current_task, user_addr), out_ifreq)?;
+            let out_ifreq = IfReq::new_with_flags(in_ifreq.name(), flags_as_i16);
+            current_task.write_object(IfReqPtr::new(user_addr), &out_ifreq)?;
             Ok(SUCCESS)
         }
         SIOCSIFFLAGS => {
             security::check_task_capable(current_task, CAP_NET_ADMIN)?;
             let user_addr = UserAddress::from(arg);
-            let in_ifreq: IfReq =
-                current_task.read_multi_arch_object(IfReqPtr::new(current_task, user_addr))?;
+            let in_ifreq: IfReq = current_task.read_object(IfReqPtr::new(user_addr))?;
             set_netlink_interface_flags(current_task, &socket, &in_ifreq).map(|()| SUCCESS)
         }
         _ => error!(ENOTTY),
@@ -724,7 +670,7 @@ fn get_netlink_ipv4_addresses(
     read_buf: &mut VecOutputBuffer,
 ) -> Result<(Vec<AddressMessage>, u32), Errno> {
     let uapi::sockaddr { sa_family, sa_data: _ } = in_ifreq.ifru_addr();
-    if *sa_family != AF_INET {
+    if sa_family != AF_INET {
         return error!(EINVAL);
     }
 

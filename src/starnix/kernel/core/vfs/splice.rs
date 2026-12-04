@@ -23,7 +23,7 @@ fn maybe_read_offset(
     if user_offset.is_null() {
         return Ok(None);
     }
-    let offset = current_task.read_multi_arch_object(user_offset)?;
+    let offset = current_task.read_object(user_offset)?;
     if offset < 0 {
         return error!(EINVAL);
     }
@@ -59,7 +59,7 @@ impl CopyOperand {
     ) -> Result<(), Errno> {
         if let Some(offset) = self.maybe_offset {
             let new_offset = (offset + progress) as off_t;
-            current_task.write_multi_arch_object(self.user_offset, new_offset)?;
+            current_task.write_object(self.user_offset, &new_offset)?;
         }
         Ok(())
     }
@@ -133,7 +133,7 @@ pub fn sendfile(
     user_offset_in: OffsetPtr,
     count: i32,
 ) -> Result<usize, Errno> {
-    let operand_out = CopyOperand::new(current_task, fd_out, OffsetPtr::null(current_task))?;
+    let operand_out = CopyOperand::new(current_task, fd_out, OffsetPtr::default())?;
     let operand_in = CopyOperand::new(current_task, fd_in, user_offset_in)?;
 
     if count < 0 {
@@ -199,11 +199,7 @@ pub fn splice(
         return error!(ESPIPE);
     }
     let read_raw_offset = |off_ptr: OffsetPtr| -> Result<Option<off_t>, Errno> {
-        if off_ptr.is_null() {
-            Ok(None)
-        } else {
-            Ok(Some(current_task.read_multi_arch_object(off_ptr)?))
-        }
+        if off_ptr.is_null() { Ok(None) } else { Ok(Some(current_task.read_object(off_ptr)?)) }
     };
     let raw_offset_out = read_raw_offset(off_out)?;
     let raw_offset_in = read_raw_offset(off_in)?;
@@ -242,7 +238,7 @@ pub fn splice(
                     .checked_add(spliced)
                     .and_then(|v| off_t::try_from(v).ok())
                     .ok_or_else(|| errno!(EINVAL))?;
-                current_task.write_multi_arch_object(off_ptr, updated_offset)?;
+                current_task.write_object(off_ptr, &updated_offset)?;
             }
             Ok(())
         };

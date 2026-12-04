@@ -49,8 +49,7 @@ pub fn sys_reboot(
     {
         // This is an arbitrary limit that should be large enough.
         const MAX_REBOOT_ARG_LEN: usize = 256;
-        current_task
-            .read_c_string_to_vec(UserCString::new(current_task, arg), MAX_REBOOT_ARG_LEN)?
+        current_task.read_c_string_to_vec(UserCString::new(arg), MAX_REBOOT_ARG_LEN)?
     } else {
         FsString::default()
     };

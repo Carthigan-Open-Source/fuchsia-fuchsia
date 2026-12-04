@@ -18,7 +18,7 @@ use crate::vfs::socket::{
 };
 use crate::vfs::{
     AccessCheck, BlockingOpWaiter, FdNumber, FileHandle, FileObject, FsNodeHandle, FsStr,
-    LookupContext, Message, UcredPtr,
+    LookupContext, Message,
 };
 use ebpf::{
     BpfProgramContext, BpfValue, CbpfConfig, DataWidth, EbpfProgram, Packet, ProgramArgument, Type,
@@ -1205,11 +1205,11 @@ impl SocketOps for UnixSocket {
     ) -> Result<Vec<u8>, Errno> {
         match level {
             SOL_SOCKET => match optname {
-                SO_PEERCRED => Ok(UcredPtr::into_bytes(
-                    current_task,
-                    self.peer_cred().unwrap_or(ucred { pid: 0, uid: uid_t::MAX, gid: gid_t::MAX }),
-                )
-                .map_err(|_| errno!(EINVAL))?),
+                SO_PEERCRED => Ok(self
+                    .peer_cred()
+                    .unwrap_or(ucred { pid: 0, uid: uid_t::MAX, gid: gid_t::MAX })
+                    .as_bytes()
+                    .to_owned()),
                 // Like Linux, report peer labels only for connection-oriented Unix sockets.
                 SO_PEERSEC => match socket.socket_type {
                     SocketType::Stream | SocketType::SeqPacket => {

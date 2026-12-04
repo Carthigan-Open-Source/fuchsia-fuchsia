@@ -549,9 +549,8 @@ impl<F: RemoteControllerConnector> RemoteBinderHandle<F> {
     ) -> Result<SyscallResult, Errno> {
         let user_addr = UserAddress::from(arg);
         match request {
-            #[allow(unreachable_patterns)]
-            uapi::REMOTE_BINDER_START | uapi::arch32::REMOTE_BINDER_START => {
-                self.start(current_task, UserCStringPtr::new(current_task, user_addr))?
+            uapi::REMOTE_BINDER_START => {
+                self.start(current_task, UserCStringPtr::new(user_addr))?
             }
             uapi::REMOTE_BINDER_WAIT => self.wait(current_task, user_addr.into())?,
             _ => return error!(ENOTSUP),
@@ -1386,7 +1385,7 @@ impl<F: RemoteControllerConnector> RemoteBinderHandle<F> {
         current_task: &CurrentTask,
         service_address_ref: UserCStringPtr,
     ) -> Result<(), Errno> {
-        let service_address = current_task.read_multi_arch_ptr(service_address_ref)?;
+        let service_address = current_task.read_object(service_address_ref)?;
         let service = current_task.read_path(service_address)?;
         let service_name = String::from_utf8(service.to_vec()).map_err(|_| errno!(EINVAL))?;
         let remote_controller =

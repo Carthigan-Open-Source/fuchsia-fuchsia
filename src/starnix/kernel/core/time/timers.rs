@@ -13,16 +13,8 @@ use starnix_uapi::signals::SIGALRM;
 use starnix_uapi::{TIMER_ABSTIME, error, itimerspec, uapi};
 use std::collections::HashMap;
 
-static_assertions::const_assert!(
-    std::mem::size_of::<uapi::__kernel_timer_t>()
-        == std::mem::size_of::<uapi::arch32::__kernel_timer_t>()
-);
 pub type TimerId = uapi::__kernel_timer_t;
 
-static_assertions::const_assert!(
-    std::mem::size_of::<uapi::__kernel_clockid_t>()
-        == std::mem::size_of::<uapi::arch32::__kernel_clockid_t>()
-);
 pub type ClockId = uapi::__kernel_clockid_t;
 
 // Table for POSIX timers from timer_create() that deliver timers via signals (not new-style

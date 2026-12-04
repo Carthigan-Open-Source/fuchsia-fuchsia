@@ -18,7 +18,7 @@ use crate::security::selinux_hooks::{
     ProcessPermission, check_self_permission, has_fs_node_permissions,
 };
 use crate::task::CurrentTask;
-use crate::vfs::{FileHandle, FileObject, canonicalize_ioctl_request};
+use crate::vfs::{FileHandle, FileObject};
 use linux_uapi::{
     F_GETFL, F_GETSIG, F_SETFL, F_SETOWN, F_SETOWN_EX, F_SETSIG, FIBMAP, FIGETBSZ, FIOASYNC,
     FIOCLEX, FIONBIO, FIONCLEX, FIONREAD, FS_IOC_GETFLAGS, FS_IOC_GETVERSION, FS_IOC_SETFLAGS,
@@ -217,7 +217,7 @@ pub(in crate::security) fn check_file_ioctl_access(
 ) -> Result<(), Errno> {
     let permission_check = build_permission_check(current_task, security_server);
     let subject_sid = current_task_state(current_task).current_sid;
-    match canonicalize_ioctl_request(current_task, request) {
+    match request {
         FIBMAP | FIONREAD | FIGETBSZ | FS_IOC_GETFLAGS | FS_IOC_GETVERSION => has_file_permissions(
             &permission_check,
             current_task,

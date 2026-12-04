@@ -8,7 +8,6 @@ use extended_pstate::ExtendedPstateState;
 use extended_pstate::riscv64::{NUM_V_REGISTERS, RiscvVectorCsrs, VLEN};
 use starnix_logging::log_debug;
 use starnix_registers::{RegisterState, RegisterStorageEnum};
-use starnix_types::arch::ArchWidth;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::math::round_down_to_increment;
 use starnix_uapi::signals::SigSet;
@@ -51,7 +50,6 @@ struct VState {
 
 impl SignalStackFrame {
     pub fn new(
-        arch_width: ArchWidth,
         registers: &RegisterState<RegisterStorageEnum>,
         extended_pstate: &ArchExtendedPstateStorage,
         signal_state: &SignalState,
@@ -59,9 +57,7 @@ impl SignalStackFrame {
         _action: sigaction_t,
         stack_pointer: UserAddress,
     ) -> Result<SignalStackFrame, Errno> {
-        let extended_pstate = match extended_pstate {
-            ArchExtendedPstateStorage::State64(state) => state,
-        };
+        let ArchExtendedPstateStorage(extended_pstate) = extended_pstate;
         let context = ucontext {
             uc_flags: 0,
             uc_link: Default::default(),
@@ -101,7 +97,7 @@ impl SignalStackFrame {
         };
 
         let mut sigstack = SignalStackFrame {
-            siginfo_bytes: siginfo.as_siginfo_bytes(arch_width)?,
+            siginfo_bytes: siginfo.as_siginfo_bytes()?,
             context,
             v_state,
             end_header: uapi::__riscv_ctx_hdr { magic: uapi::END_MAGIC, size: uapi::END_HDR_SIZE },
@@ -126,18 +122,17 @@ impl SignalStackFrame {
         unsafe { std::mem::transmute(bytes) }
     }
 
-    pub fn get_signal_mask(&self, _is_arch32: bool) -> SigSet {
+    pub fn get_signal_mask(&self) -> SigSet {
         self.context.uc_sigmask.into()
     }
 }
 
-pub fn sigreturn_address(task: &Task, _arch_width: ArchWidth) -> Result<u64, Errno> {
+pub fn sigreturn_address(task: &Task) -> Result<u64, Errno> {
     let vdso_sigreturn_offset = task.kernel().vdso.sigreturn_offset;
     Ok(compute_vdso_sigreturn_address(task.mm()?.vdso_base(), vdso_sigreturn_offset))
 }
 
 pub fn set_sigreturn_register(
-    _arch_width: ArchWidth,
     registers: &mut RegisterState<RegisterStorageEnum>,
     sigreturn_addr: u64,
 ) {
@@ -203,9 +198,7 @@ pub fn restore_registers(
     }
 
     let d_state = unsafe { &signal_stack_frame.context.uc_mcontext.__bindgen_anon_1.sc_fpregs.d };
-    let extended_pstate = match &mut current_task.thread_state.extended_pstate {
-        ArchExtendedPstateStorage::State64(state) => state,
-    };
+    let ArchExtendedPstateStorage(extended_pstate) = &mut current_task.thread_state.extended_pstate;
     let state = extended_pstate.get_riscv64_state_mut();
     state.fp_registers = d_state.f;
     state.fcsr = d_state.fcsr;
@@ -272,13 +265,9 @@ mod tests {
             // acquiring the mm lock.
             let _state_write_guard = mm.state.write();
 
-            let sigreturn_addr = sigreturn_address(&current_task.task, ArchWidth::Arch64)
-                .expect("sigreturn_address should succeed");
-            set_sigreturn_register(
-                ArchWidth::Arch64,
-                &mut current_task.thread_state.registers,
-                sigreturn_addr,
-            );
+            let sigreturn_addr =
+                sigreturn_address(&current_task.task).expect("sigreturn_address should succeed");
+            set_sigreturn_register(&mut current_task.thread_state.registers, sigreturn_addr);
 
             let expected = vdso_base.ptr() as u64 + current_task.kernel().vdso.sigreturn_offset;
             assert_eq!(current_task.thread_state.registers.ra, expected);
@@ -286,13 +275,9 @@ mod tests {
             // Unmapping the vDSO (`vdso_base == NULL`) yields a `0` sigreturn address rather
             // than `0 + sigreturn_offset`.
             mm.set_vdso_base(UserAddress::NULL);
-            let null_sigreturn_addr = sigreturn_address(&current_task.task, ArchWidth::Arch64)
+            let null_sigreturn_addr = sigreturn_address(&current_task.task)
                 .expect("sigreturn_address with null vdso_base should succeed");
-            set_sigreturn_register(
-                ArchWidth::Arch64,
-                &mut current_task.thread_state.registers,
-                null_sigreturn_addr,
-            );
+            set_sigreturn_register(&mut current_task.thread_state.registers, null_sigreturn_addr);
             assert_eq!(current_task.thread_state.registers.ra, 0);
         })
         .await;

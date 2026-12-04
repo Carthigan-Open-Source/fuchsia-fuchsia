@@ -2,46 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::mm::MemoryAccessorExt;
 use crate::signals::{SignalDetail, SignalInfo};
 use crate::task::{CurrentTask, ExceptionResult, PageFaultExceptionReport};
 use starnix_uapi::signals::{SIGBUS, SIGFPE, SIGILL, SIGTRAP};
-use starnix_uapi::user_address::{ArchSpecific, UserAddress};
-
-// On ARM32 Linux, some undefined instructions are treated as software breakpoints.
-// Read the instruction that caused the exception to handle it appropriately.
-fn is_arm32_breakpoint(current_task: &CurrentTask) -> bool {
-    if current_task.thread_state.arch_width().is_arch32() {
-        let ip = current_task.thread_state.registers.instruction_pointer_register();
-        let user_addr = UserAddress::from(ip);
-
-        if current_task.thread_state.registers.is_thumb() {
-            // Read 2 bytes first to check the narrow Thumb instruction.
-            if let Ok(insn_bytes_16) = current_task.read_memory_to_array::<2>(user_addr) {
-                let insn_u16 = u16::from_le_bytes(insn_bytes_16);
-                if insn_u16 == 0xde01 {
-                    return true;
-                }
-
-                // Next, read 4 bytes to check the wide Thumb instruction.
-                if let Ok(insn_bytes_32) = current_task.read_memory_to_array::<4>(user_addr) {
-                    let insn_u32 = u32::from_le_bytes(insn_bytes_32);
-                    if insn_u32 == 0xa000f7f0 {
-                        return true;
-                    }
-                }
-            }
-        } else {
-            if let Ok(insn_bytes_32) = current_task.read_memory_to_array::<4>(user_addr) {
-                let insn_u32 = u32::from_le_bytes(insn_bytes_32);
-                if insn_u32 == 0xe7f001f0 {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
 
 pub fn handle_hardware_exception(
     current_task: &CurrentTask,
@@ -63,19 +26,11 @@ pub fn handle_hardware_exception(
             Some(current_task.handle_page_fault(decoded, status))
         }
         zx::ExceptionType::UndefinedInstruction => {
-            if is_arm32_breakpoint(current_task) {
-                Some(ExceptionResult::Signal(SignalInfo::with_detail(
-                    SIGTRAP,
-                    linux_uapi::TRAP_BRKPT as i32,
-                    SignalDetail::SigFault { addr: ip },
-                )))
-            } else {
-                Some(ExceptionResult::Signal(SignalInfo::with_detail(
-                    SIGILL,
-                    linux_uapi::ILL_ILLOPC as i32,
-                    SignalDetail::SigFault { addr: ip },
-                )))
-            }
+            Some(ExceptionResult::Signal(SignalInfo::with_detail(
+                SIGILL,
+                linux_uapi::ILL_ILLOPC as i32,
+                SignalDetail::SigFault { addr: ip },
+            )))
         }
         zx::ExceptionType::UnalignedAccess => {
             Some(ExceptionResult::Signal(SignalInfo::with_detail(
