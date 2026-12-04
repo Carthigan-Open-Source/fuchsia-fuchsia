@@ -35,7 +35,7 @@ NewCapStructs() {
 /// When the `getcap` process class permission is granted, the `capget` syscall succeeds
 /// when the header is valid and the user data argument is non-null.
 TEST(CapabilitiesTest, GetCapAllowed) {
-  constexpr char kTestSecurityContext[] = "test_u:test_r:test_allow_getcap_self_t:s0";
+  constexpr char kTestSecurityContext[] = "test_u:test_r:test_capabilities_allow_getcap_self_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -48,7 +48,7 @@ TEST(CapabilitiesTest, GetCapAllowed) {
 /// When the `getcap` process class permission is denied, the `capget` syscall fails
 /// with `EACCES` when the header is valid and the user data argument is non-null.
 TEST(CapabilitiesTest, GetCapDenied) {
-  constexpr char kTestSecurityContext[] = "test_u:test_r:test_deny_getcap_self_t:s0";
+  constexpr char kTestSecurityContext[] = "test_u:test_r:test_capabilities_deny_getcap_self_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -62,7 +62,7 @@ TEST(CapabilitiesTest, GetCapDenied) {
 /// when the header is valid and the user data argument is null. The syscall returns
 /// without checking the `getcap` permission.
 TEST(CapabilitiesTest, GetCapDeniedNullData) {
-  constexpr char kTestSecurityContext[] = "test_u:test_r:test_deny_getcap_self_t:s0";
+  constexpr char kTestSecurityContext[] = "test_u:test_r:test_capabilities_deny_getcap_self_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -77,7 +77,7 @@ TEST(CapabilitiesTest, GetCapDeniedNullData) {
 /// and the user data argument is non-null. The syscall returns without checking the
 /// `getcap` permission.
 TEST(CapabilitiesTest, GetCapDeniedInvalidVersion) {
-  constexpr char kTestSecurityContext[] = "test_u:test_r:test_deny_getcap_self_t:s0";
+  constexpr char kTestSecurityContext[] = "test_u:test_r:test_capabilities_deny_getcap_self_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -93,7 +93,7 @@ TEST(CapabilitiesTest, GetCapDeniedInvalidVersion) {
 /// arguments are otherwise valid. The syscall returns without checking the `getcap`
 /// permission.
 TEST(CapabilitiesTest, GetCapDeniedInvalidPid) {
-  constexpr char kTestSecurityContext[] = "test_u:test_r:test_deny_getcap_self_t:s0";
+  constexpr char kTestSecurityContext[] = "test_u:test_r:test_capabilities_deny_getcap_self_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -106,7 +106,7 @@ TEST(CapabilitiesTest, GetCapDeniedInvalidPid) {
 
 /// When the `setcap` process class permission is granted, the `capset` syscall succeeds.
 TEST(CapabilitiesTest, SetCapAllowed) {
-  constexpr char kTestSecurityContext[] = "test_u:test_r:test_allow_setcap_self_t:s0";
+  constexpr char kTestSecurityContext[] = "test_u:test_r:test_capabilities_allow_setcap_self_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -121,7 +121,7 @@ TEST(CapabilitiesTest, SetCapAllowed) {
 /// When the `setcap` process class permission is denied, the `capset` syscall fails
 /// with `EACCES` when the provided arguments are valid.
 TEST(CapabilitiesTest, SetCapDenied) {
-  constexpr char kTestSecurityContext[] = "test_u:test_r:test_deny_setcap_self_t:s0";
+  constexpr char kTestSecurityContext[] = "test_u:test_r:test_capabilities_deny_setcap_self_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -136,7 +136,7 @@ TEST(CapabilitiesTest, SetCapDenied) {
 /// with `EFAULT` when the user data argument is null and the header is valid. The
 /// syscall returns without checking the `setcap` permission.
 TEST(CapabilitiesTest, SetCapDeniedNullData) {
-  constexpr char kTestSecurityContext[] = "test_u:test_r:test_deny_setcap_self_t:s0";
+  constexpr char kTestSecurityContext[] = "test_u:test_r:test_capabilities_deny_setcap_self_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -150,7 +150,7 @@ TEST(CapabilitiesTest, SetCapDeniedNullData) {
 /// with `EINVAL` when the provided header struct contains an invalid capability version.
 /// The syscall returns without checking the `setcap` permission.
 TEST(CapabilitiesTest, SetCapDeniedInvalidVersion) {
-  constexpr char kTestSecurityContext[] = "test_u:test_r:test_deny_setcap_self_t:s0";
+  constexpr char kTestSecurityContext[] = "test_u:test_r:test_capabilities_deny_setcap_self_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -166,7 +166,7 @@ TEST(CapabilitiesTest, SetCapDeniedInvalidVersion) {
 /// with EPERM when the target PID is different from the caller's PID. The syscall
 /// returns without checking the `setcap` permission.
 TEST(CapabilitiesTest, SetCapDeniedDifferentPid) {
-  constexpr char kTestSecurityContext[] = "test_u:test_r:test_deny_setcap_self_t:s0";
+  constexpr char kTestSecurityContext[] = "test_u:test_r:test_capabilities_deny_setcap_self_t:s0";
 
   auto enforce = ScopedEnforcement::SetEnforcing();
 
@@ -185,7 +185,7 @@ TEST(CapabilitiesTest, SetCapDeniedDifferentPid) {
 /// to the target's permitted set. The syscall returns without checking the `setcap`
 /// permission.
 TEST(CapabilitiesTest, SetCapDeniedExpandPermittedSet) {
-  constexpr char kTestSecurityContext[] = "test_u:test_r:test_deny_setcap_self_t:s0";
+  constexpr char kTestSecurityContext[] = "test_u:test_r:test_capabilities_deny_setcap_self_t:s0";
 
   ASSERT_TRUE(RunSubprocessAs(kTestSecurityContext, [&] {
     // Prepare for the test by dropping the `CAP_SYS_ADMIN` capability from the
@@ -205,9 +205,11 @@ TEST(CapabilitiesTest, SetCapDeniedExpandPermittedSet) {
   }));
 }
 
-constexpr char kFsetidFileLabel[] = "test_u:object_r:test_fsetid_file_t:s0";
-constexpr char kFownerWithFsetidContext[] = "test_u:test_r:test_fowner_with_fsetid_t:s0";
-constexpr char kFownerWithoutFsetidContext[] = "test_u:test_r:test_fowner_without_fsetid_t:s0";
+constexpr char kFsetidFileLabel[] = "test_u:object_r:test_capabilities_fsetid_file_t:s0";
+constexpr char kFownerWithFsetidContext[] =
+    "test_u:test_r:test_capabilities_fowner_with_fsetid_t:s0";
+constexpr char kFownerWithoutFsetidContext[] =
+    "test_u:test_r:test_capabilities_fowner_without_fsetid_t:s0";
 
 TEST(CapabilitiesTest, ChmodSgidSameOwnerDifferentGroup) {
   auto test_file = ScopedTempFDWithLabel(kFsetidFileLabel);
@@ -332,7 +334,7 @@ TEST(CapabilitiesTest, CreateFileInSgidDirRequiresFsetid) {
 TEST(CapabilitiesTest, PrctlSetSecurebitsDoesNotCheckSetpcap) {
   auto enforce = ScopedEnforcement::SetEnforcing();
 
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_deny_setpcap_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_capabilities_deny_setpcap_t:s0", [&] {
     EXPECT_THAT(prctl(PR_SET_SECUREBITS, SECBIT_KEEP_CAPS, 0, 0, 0), SyscallSucceeds());
   }));
 }
@@ -344,8 +346,8 @@ class PrctlCapbsetDropTest : public ::testing::TestWithParam<bool> {};
 TEST_P(PrctlCapbsetDropTest, Drop) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   const bool allowed = GetParam();
-  const char* domain =
-      allowed ? "test_u:test_r:test_allow_setpcap_t:s0" : "test_u:test_r:test_deny_setpcap_t:s0";
+  const char* domain = allowed ? "test_u:test_r:test_capabilities_allow_setpcap_t:s0"
+                               : "test_u:test_r:test_capabilities_deny_setpcap_t:s0";
 
   ASSERT_TRUE(RunSubprocessAs(domain, [allowed] {
     EXPECT_THAT(prctl(PR_CAPBSET_DROP, CAP_CHOWN, 0, 0, 0),
@@ -366,8 +368,8 @@ class SetTimeOfDayTest : public ::testing::TestWithParam<bool> {};
 TEST_P(SetTimeOfDayTest, InvalidTimezone) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   const bool allowed = GetParam();
-  const char* domain =
-      allowed ? "test_u:test_r:test_allow_sys_time_t:s0" : "test_u:test_r:test_deny_sys_time_t:s0";
+  const char* domain = allowed ? "test_u:test_r:test_capabilities_allow_sys_time_t:s0"
+                               : "test_u:test_r:test_capabilities_deny_sys_time_t:s0";
 
   ASSERT_TRUE(RunSubprocessAs(domain, [allowed] {
     struct timezone bad_tz = {15 * 60 + 1, 0};
