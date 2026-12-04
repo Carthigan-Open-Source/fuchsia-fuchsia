@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/components:fx_component.bzl", "fx_component", "fx_component_manifest")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -72,6 +73,13 @@ fx_component(
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//src/connectivity/bluetooth/tests/bt-manifest-integration-tests:__pkg__"],
     deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "bt-avrcp-target",
+    components = [":component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(
