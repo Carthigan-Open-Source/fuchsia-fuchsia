@@ -2,6 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
@@ -19,6 +29,9 @@ rustc_binary(
         "src/utils.rs",
     ],
     binary_name = "heapdump-collector",
+    # Match GN's derived crate name (`output_name` with `-` -> `_`); skipped in
+    # bazel2gn because bazel2gn maps both `binary_name` and `crate_name` to GN `output_name`.
+    crate_name = "heapdump_collector",  # @bazel2gn:skip
     edition = "2024",
     proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
     target_compatible_with = ["@platforms//os:fuchsia"],
@@ -42,6 +55,35 @@ rustc_binary(
         "//third_party/rust_crates/vendor:itertools",
         "//third_party/rust_crates/vendor:log",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "heapdump-collector",
+)
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "heapdump-collector",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/collector.cml",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":manifest",
+    deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "collector",
+    package_name = "heapdump-collector",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(

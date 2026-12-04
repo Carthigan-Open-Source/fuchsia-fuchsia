@@ -630,7 +630,7 @@ group("core_realm") {
 }
 
 group("heapdump_global_collector") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/memory/heapdump/collector" ]
+  deps = []
 }
 
 group("core_realm_networking") {

@@ -1529,7 +1529,7 @@ assembly_input_bundle(
         "eng",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/memory/heapdump/collector",
+        "//src/memory/heapdump/collector",
     ],
     root_shards = [
         "//src/sys/core:meta/heapdump.root_shard.cml",

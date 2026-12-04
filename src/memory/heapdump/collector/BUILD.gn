@@ -2,28 +2,38 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_fuchsia_package.gni")
 import("//build/components.gni")
+import("//build/config/fuchsia/target_api_level.gni")
 import("//build/packages/sdk_fuchsia_package.gni")
 
-# TODO(https://fxbug.dev/570694755): Migrate this package to Bazel once
-# its GN consumers are gone. It stays in GN because the assembly reaches it
-# through the //bundles/assembly/bazel_inputs bridge, `:collector_sdk`
-# below packages it for the IDK, and GN test and example packages in
-# //src/memory/tools/dupefinder and //src/memory/heapdump/example
-# list it in `subpackages`.
-fuchsia_package_with_single_component("collector") {
+# TODO(https://fxbug.dev/570694755): Remove this GN bridge once its GN
+# consumers are gone (GN targets in //src/memory/heapdump,
+# //src/memory/heapdump/example, and //src/memory/tools/dupefinder/tests/e2e
+# still depend on it).
+bazel_fuchsia_package("collector") {
+  bazel_config = "fuchsia_platform"
   package_name = "heapdump-collector"
-  manifest = "meta/collector.cml"
-  deps = [ ":bin" ]
 }
 
 if (current_toolchain == default_toolchain) {
-  # TODO(https://fxbug.dev/570694755): Migrate this IDK package to Bazel
-  # together with `:collector`. It stays in GN because it wraps the GN
-  # `:collector` package above and //sdk/BUILD.gn consumes it.
+  if (current_build_target_api_level != "PLATFORM") {
+    # IDK sub-builds run `gn gen` and Ninja directly without `regenerator.py`
+    # (so there is no Bazel workspace or Ninja delayed-action worker) and build
+    # for specific API levels rather than PLATFORM, so `bazel_fuchsia_package()`
+    # cannot run inside them.
+    fuchsia_package("collector_for_sdk") {
+      visibility = [ ":*" ]
+      package_name = "heapdump-collector"
+      deps = [ ":component" ]
+    }
+  }
+
+  # TODO(https://fxbug.dev/570694755): Migrate this IDK package to Bazel.
+  # It stays in GN because //sdk/BUILD.gn consumes it.
   sdk_fuchsia_package("collector_sdk") {
     distribution_name = "heapdump-collector"
-    package_label = ":collector"
+    package_label = ":collector_for_sdk"
     category = "partner"
     expected_files_exact = [ "meta/heapdump-collector.cm" ]
     api_level_added = 27
@@ -89,6 +99,16 @@ if (is_fuchsia) {
       "//third_party/rust_crates:log",
     ]
   }
+}
+
+fuchsia_component_manifest("manifest") {
+  component_name = "heapdump-collector"
+  manifest = "meta/collector.cml"
+}
+
+fuchsia_component("component") {
+  cm_label = ":manifest"
+  deps = [ ":bin" ]
 }
 if (is_fuchsia) {
   rustc_test("heapdump_collector_bin_test") {
