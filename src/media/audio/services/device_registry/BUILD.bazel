@@ -79,7 +79,7 @@ fx_component(
     compiled_manifest = ":device_registry_manifest",
     visibility = [
         "//src/connectivity/bluetooth/lib/fuchsia-audio-device:__pkg__",
-        "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-offload-integration-tests:__pkg__",
+        "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-source-integration-tests:__pkg__",
     ],
     deps = [":device_registry_packaged_bin"],
 )

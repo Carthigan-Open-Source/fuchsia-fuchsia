@@ -79,7 +79,7 @@ fuchsia_component("device_registry_comp") {
   visibility = [
     ":*",
     "//src/connectivity/bluetooth/lib/fuchsia-audio-device:*",
-    "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-offload-integration-tests:*",
+    "//src/connectivity/bluetooth/profiles/tests/bt-a2dp-source-integration-tests:*",
   ]
   deps = [ ":device_registry_bin" ]
 }

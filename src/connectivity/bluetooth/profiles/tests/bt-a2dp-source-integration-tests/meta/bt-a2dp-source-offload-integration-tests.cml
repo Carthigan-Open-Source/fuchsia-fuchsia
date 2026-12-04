@@ -8,6 +8,6 @@
         "syslog/client.shard.cml",
     ],
     program: {
-        binary: "bin/bt_a2dp_offload_integration_tests",
+        binary: "bin/bt_a2dp_source_offload_integration_tests",
     },
 }
