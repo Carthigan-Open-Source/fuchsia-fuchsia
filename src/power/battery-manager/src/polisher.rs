@@ -564,6 +564,9 @@ struct RateLimiter {
     rl_ssoc_last_update: TimeStampNs,
     rl_current_level: f32,
     is_initialized: bool,
+    /// Whether the last update left the level short of its target, so that the level keeps
+    /// moving as time passes even if the target does not change.
+    is_limiting: bool,
 }
 
 impl Default for RateLimiter {
@@ -591,6 +594,7 @@ impl RateLimiter {
             rl_ssoc_last_update: 0,
             rl_current_level: 0.0,
             is_initialized: false,
+            is_limiting: false,
         }
     }
 
@@ -606,6 +610,7 @@ impl RateLimiter {
             self.rl_current_level = current_target;
             self.rl_ssoc_last_update = current_timestamp_ns;
             self.is_initialized = true;
+            self.is_limiting = false;
             return self.rl_current_level;
         }
 
@@ -613,7 +618,11 @@ impl RateLimiter {
         let delta_time_s: TimeDeltaSecs =
             (now - self.rl_ssoc_last_update) as f32 * Self::NANO_SECOND_TO_SECONDS;
         if delta_time_s <= 0.0 {
-            // If no time passed, return current level and don't update last time
+            // If no time passed, return current level and don't update last time. The target is
+            // not applied here, so the level may be short of it.
+            let target =
+                if is_charging { current_target } else { current_target.min(self.rl_ssoc_target) };
+            self.is_limiting = target.clamp(0.0, 100.0) != self.rl_current_level;
             return self.rl_current_level;
         }
         let max_delta = self.max_rate * delta_time_s;
@@ -636,6 +645,7 @@ impl RateLimiter {
         let new_level = self.rl_current_level + step;
         self.rl_ssoc_last_update = now;
         self.rl_current_level = new_level.clamp(0.0, 100.0);
+        self.is_limiting = limiting;
 
         if limiting {
             info!(
@@ -649,6 +659,7 @@ impl RateLimiter {
 
     fn reset(&mut self) {
         self.is_initialized = false;
+        self.is_limiting = false;
     }
 }
 
@@ -941,6 +952,12 @@ impl Polisher {
 
     pub fn reset_rate_limiter(&mut self) {
         self.rate_limiter.reset();
+    }
+
+    /// Whether the rate limiter is holding the reported level short of its target. While it
+    /// is, polishing the same raw info again later gives a different level.
+    pub fn is_level_rate_limited(&self) -> bool {
+        self.rate_limiter.is_limiting
     }
 
     pub fn reset_average_current(&mut self) {
@@ -1719,6 +1736,27 @@ mod tests {
         sec * NANOS_PER_SEC
     }
 
+    /// Verifies `RateLimiter::is_limiting` for an update at the timestamp of the last one, which
+    /// is not applied, and after a reset.
+    #[fuchsia::test]
+    fn test_rate_limiter_is_limiting_without_time_passing_and_after_reset() {
+        let mut rl = RateLimiter::new(0.125);
+        let t0: TimeStampNs = seconds_to_nanoseconds(100);
+        rl.apply_rate_limit(50.0, false, t0);
+        assert!(!rl.is_limiting);
+
+        // While discharging the target cannot rise, so the level is at its target.
+        assert_eq!(rl.apply_rate_limit(55.0, false, t0), 50.0);
+        assert!(!rl.is_limiting);
+
+        // A drop cannot be applied before time has passed, which leaves the level short of it.
+        assert_eq!(rl.apply_rate_limit(40.0, false, t0), 50.0);
+        assert!(rl.is_limiting);
+
+        rl.reset();
+        assert!(!rl.is_limiting);
+    }
+
     #[fuchsia::test]
     fn test_rate_limiter_advances() {
         // Pick a better rate: 2% / 16 seconds
@@ -1737,6 +1775,7 @@ mod tests {
 
         // The level should move by the Max Allowed Delta: 50.0 + 3.0
         assert_eq!(result, 53.0, "Level should advance by 3.0% in 24 seconds.");
+        assert!(rl.is_limiting, "The level is still short of its target.");
         assert_eq!(
             rl.rl_ssoc_last_update,
             seconds_to_nanoseconds(124),
@@ -1751,6 +1790,7 @@ mod tests {
         let result = rl.apply_rate_limit(target_level, true, t2);
 
         assert_eq!(result, 54.0, "Level should advance by 1.0% in 32 seconds.");
+        assert!(!rl.is_limiting, "The level has reached its target.");
         assert_eq!(
             rl.rl_ssoc_last_update,
             seconds_to_nanoseconds(156),

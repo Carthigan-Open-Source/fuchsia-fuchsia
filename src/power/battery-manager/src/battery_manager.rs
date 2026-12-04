@@ -4,7 +4,9 @@
 
 use crate::BatteryInfoSource;
 use crate::battery_info_recorders::{BatteryInfoRecorders, FaultRecoveryEvent, RecorderConfig};
-use crate::cache::{Cache, CachedStatus, Sample, StatusFields, Subscription, duplicate_lease};
+use crate::cache::{
+    Cache, CachedStatus, Sample, SampleChange, StatusFields, Subscription, duplicate_lease,
+};
 use crate::polisher::{LevelChecker, Polisher};
 use anyhow::{Context as _, Error, anyhow};
 use fidl::endpoints::Proxy;
@@ -861,11 +863,23 @@ impl BatteryManager {
             // A sample is stored here rather than when it is read, so that it is applied in order
             // with the drivers' pushes. The battery is not re-read as on a charger update.
             DriverUpdate::Sampled(sample) => {
-                let (changed, wake_lease) = self.cache.apply_sample(sample);
-                if !changed {
-                    return false;
+                let (change, wake_lease) = self.cache.apply_sample(sample);
+                match change {
+                    SampleChange::Unchanged => return false,
+                    // A sample taken for battery-manager's own sample interval is reported
+                    // whether or not it changed a status. The cached statuses have then been
+                    // polished already: every update that changes one is polished, bar a
+                    // driver connection, which clears the status, so that the driver's next
+                    // reading is a change. Polishing them again gives the same result, except
+                    // while the rate limiter holds the level short of its target: the level
+                    // then changes with time alone.
+                    SampleChange::InternalDue
+                        if !self.data_polisher.borrow().is_level_rate_limited() =>
+                    {
+                        return false;
+                    }
+                    SampleChange::InternalDue | SampleChange::StatusChanged => wake_lease,
                 }
-                wake_lease
             }
         };
 
@@ -2904,6 +2918,7 @@ mod tests {
         const LEVEL_PERCENT: f32 = 50.0;
         const CHANGED_LEVEL_PERCENT: f32 = 40.0;
         const VOLTAGE_UV: u32 = 3_800_000;
+        const VOLTAGE_MV: u32 = VOLTAGE_UV / 1000;
         const CHANGED_VOLTAGE_UV: u32 = 3_700_000;
         const CHANGED_VOLTAGE_MV: u32 = CHANGED_VOLTAGE_UV / 1000;
 
@@ -2946,7 +2961,7 @@ mod tests {
 
         // A sample that only changes telemetry updates the cached info without notifying and drops
         // its wake lease.
-        let changed = fbattery::Status { voltage_uv: Some(CHANGED_VOLTAGE_UV), ..status };
+        let changed = fbattery::Status { voltage_uv: Some(CHANGED_VOLTAGE_UV), ..status.clone() };
         let (lease, lease_peer) = zx::EventPair::create();
         let sample = battery_manager.cache.battery_sample(&changed, Some(lease));
         assert!(!battery_manager.apply_update(DriverUpdate::Sampled(sample), None).await);
@@ -2955,6 +2970,14 @@ mod tests {
             battery_manager.get_battery_info_copy().present_voltage_mv,
             Some(CHANGED_VOLTAGE_MV)
         );
+
+        // A sample that returns to the status watchers were last notified of is still applied to
+        // the cached info: it differs from the status that was last polished.
+        let sample = battery_manager.cache.battery_sample(&status, None);
+        assert!(!battery_manager.apply_update(DriverUpdate::Sampled(sample), None).await);
+        assert_eq!(battery_manager.get_battery_info_copy().present_voltage_mv, Some(VOLTAGE_MV));
+        let sample = battery_manager.cache.battery_sample(&changed, None);
+        assert!(!battery_manager.apply_update(DriverUpdate::Sampled(sample), None).await);
 
         // A sample that changes the level notifies with the latest telemetry and wake lease.
         let level_changed =
@@ -3061,6 +3084,99 @@ mod tests {
         drop(wake_lease.expect("0% sample should forward wake lease"));
         let _ =
             fasync::OnSignals::new(&lease_peer, zx::Signals::EVENTPAIR_PEER_CLOSED).await.unwrap();
+    }
+
+    /// Advances the fake clock until battery-manager's own sample interval has elapsed.
+    async fn advance_past_sample_interval() {
+        let interval = zx::MonotonicDuration::from_nanos(LOW_BATTERY_SAMPLE_INTERVAL.into_nanos());
+        fasync::TestExecutor::advance_to(fasync::MonotonicInstant::now() + interval).await;
+    }
+
+    /// Timestamp of a cached info that [`mark_cached_info`] has marked. No polished info has it:
+    /// polishing stamps the info with the boot clock.
+    const MARKED_TIMESTAMP: i64 = 0;
+
+    /// Marks the cached info, so that [`is_cached_info_marked`] tells whether an update has
+    /// polished the statuses again and replaced it. Comparing the timestamps of the two infos
+    /// instead would depend on the boot clock moving between them, which a test does not control.
+    fn mark_cached_info(battery_manager: &BatteryManager) {
+        battery_manager.cached_battery_info.borrow_mut().timestamp = Some(MARKED_TIMESTAMP);
+    }
+
+    /// Whether the cached info is still the one that [`mark_cached_info`] marked.
+    fn is_cached_info_marked(battery_manager: &BatteryManager) -> bool {
+        battery_manager.cached_battery_info.borrow().timestamp == Some(MARKED_TIMESTAMP)
+    }
+
+    /// Verifies that a sample taken for battery-manager's own sample interval, which repeats the
+    /// statuses last polished, is not polished again and releases its wake lease, and that one
+    /// which changes a status is polished.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_due_sample_of_polished_statuses_is_not_polished_again() {
+        let (_dir, battery_manager) = create_manager_with_config(crate::BatteryManagerConfig {
+            shutdown_offset_percent: 0.0,
+            rl_max_delta_soc: None,
+            rl_max_time_s: None,
+            ..Default::default()
+        });
+        connect_unread_battery_driver(&battery_manager);
+
+        // Discharging at 1% arms battery-manager's own sample interval.
+        let status = discharging_battery(0.99);
+        let push = battery_push(&battery_manager, status.clone());
+        assert!(battery_manager.apply_update(push, None).await);
+        assert_eq!(
+            battery_manager.cache.battery_sample_interval(),
+            Some(LOW_BATTERY_SAMPLE_INTERVAL)
+        );
+        assert!(!battery_manager.data_polisher.borrow().is_level_rate_limited());
+        mark_cached_info(&battery_manager);
+
+        advance_past_sample_interval().await;
+        let (lease, lease_peer) = zx::EventPair::create();
+        let sample = battery_manager.cache.battery_sample(&status, Some(lease));
+        assert!(!battery_manager.apply_update(DriverUpdate::Sampled(sample), None).await);
+        assert!(is_released(&lease_peer));
+        assert!(is_cached_info_marked(&battery_manager));
+
+        // A sample for the interval that changes a status is polished.
+        advance_past_sample_interval().await;
+        let sample = battery_manager.cache.battery_sample(&discharging_battery(0.49), None);
+        assert!(battery_manager.apply_update(DriverUpdate::Sampled(sample), None).await);
+        assert_eq!(battery_manager.get_battery_info_copy().level_percent, Some(0.0));
+    }
+
+    /// Verifies that a sample taken for battery-manager's own sample interval, which repeats the
+    /// statuses last polished, is polished again while the rate limiter holds the level short of
+    /// its target.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_due_sample_of_polished_statuses_is_polished_again_while_rate_limited() {
+        let (_dir, battery_manager) = create_manager_with_config(crate::BatteryManagerConfig {
+            shutdown_offset_percent: 0.0,
+            rl_max_delta_soc: Some(1.0),
+            rl_max_time_s: Some(100.0),
+            ..Default::default()
+        });
+        connect_unread_battery_driver(&battery_manager);
+
+        // A drop from 5% to 1% is more than the rate limiter lets through at once, and the raw
+        // level of 1% arms battery-manager's own sample interval.
+        let push = battery_push(&battery_manager, discharging_battery(5.0));
+        assert!(battery_manager.apply_update(push, None).await);
+        let status = discharging_battery(0.99);
+        let push = battery_push(&battery_manager, status.clone());
+        assert!(battery_manager.apply_update(push, None).await);
+        assert_eq!(
+            battery_manager.cache.battery_sample_interval(),
+            Some(LOW_BATTERY_SAMPLE_INTERVAL)
+        );
+        assert!(battery_manager.data_polisher.borrow().is_level_rate_limited());
+        mark_cached_info(&battery_manager);
+
+        advance_past_sample_interval().await;
+        let sample = battery_manager.cache.battery_sample(&status, None);
+        let _ = battery_manager.apply_update(DriverUpdate::Sampled(sample), None).await;
+        assert!(!is_cached_info_marked(&battery_manager));
     }
 
     /// A battery status that discharges at `level_percent`.

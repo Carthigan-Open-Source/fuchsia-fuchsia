@@ -945,8 +945,8 @@ impl<P: Protocol> Topic<P> {
     /// Stores the result of a sample: `reading.status`, or `None` if the driver could not be read.
     ///
     /// Completes any governor `Watch` whose `max_interval` is due or whose interest changed, and
-    /// returns whether battery-manager should process the sample (because the cached status itself
-    /// changed or an internal sample was due), or `None` if the sample was overtaken and dropped.
+    /// returns what the sample means for battery-manager, see [`SampleChange`], or `None` if the
+    /// sample was overtaken and dropped.
     ///
     /// `reading.sequence` is the topic's `status_sequence` when the read was sent. The sample is
     /// overtaken if a `Watch` push has arrived or a re-read has been sent since, or the driver
@@ -961,7 +961,7 @@ impl<P: Protocol> Topic<P> {
         reading: Reading<P::Status>,
         lease: Option<&zx::EventPair>,
         include_waking: bool,
-    ) -> Option<bool> {
+    ) -> Option<SampleChange> {
         let Reading { status, sequence } = reading;
         if self.status_sequence != sequence {
             return None;
@@ -969,7 +969,7 @@ impl<P: Protocol> Topic<P> {
         let now = fasync::BootInstant::now();
         let internal_due = self.is_internal_due(now, include_waking);
         let Some(driver) = &mut self.driver else {
-            return Some(false);
+            return Some(SampleChange::Unchanged);
         };
         if internal_due {
             self.internal_interval_start = Some(now);
@@ -981,14 +981,20 @@ impl<P: Protocol> Topic<P> {
             {
                 connection.interval_start = Some(now);
             }
-            return Some(false);
+            return Some(SampleChange::Unchanged);
         };
         let changed = driver.status.as_ref() != Some(&status);
         for connection in self.connections.values_mut() {
             connection.offer(&status, lease, now, include_waking);
         }
         driver.status = Some(status);
-        Some(changed || internal_due)
+        Some(if changed {
+            SampleChange::StatusChanged
+        } else if internal_due {
+            SampleChange::InternalDue
+        } else {
+            SampleChange::Unchanged
+        })
     }
 
     /// Returns the connected driver's spec, as served to governors.
@@ -1136,6 +1142,20 @@ pub(crate) struct CachedStatus<'a> {
     pub(crate) battery_spec: Option<&'a fbattery::Spec>,
     pub(crate) charger: Option<&'a fcharger::Status>,
     pub(crate) charger_spec: Option<&'a fcharger::Spec>,
+}
+
+/// What a sample that has been stored in the cache means for battery-manager, which polishes the
+/// cached statuses into `BatteryInfo`. The variants are ordered by how much there is to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SampleChange {
+    /// No cached status changed, and battery-manager's own sample interval was not due: there
+    /// is nothing to process.
+    Unchanged,
+    /// No cached status changed, but battery-manager's own sample interval was due. What is
+    /// polished from the statuses can still change, with time alone.
+    InternalDue,
+    /// A cached status changed.
+    StatusChanged,
 }
 
 /// A driver status read for a sample.
@@ -1348,11 +1368,11 @@ impl Cache {
     /// due or whose interest changed. A status whose read was overtaken is dropped, see
     /// [`Topic::sampled`], and the sampler takes it again.
     ///
-    /// Returns whether battery-manager should process the sample (because a cached status changed
-    /// or an internal sample was due), and the sample's wake lease.
-    pub(crate) fn apply_sample(&self, sample: Sample) -> (bool, Option<zx::EventPair>) {
+    /// Returns what the sample means for battery-manager, see [`SampleChange`], and the sample's
+    /// wake lease.
+    pub(crate) fn apply_sample(&self, sample: Sample) -> (SampleChange, Option<zx::EventPair>) {
         let Sample { battery, charger, wake_lease, include_waking, applied } = sample;
-        let mut changed = false;
+        let mut change = SampleChange::Unchanged;
         let mut overtaken = false;
         let outcomes = [
             battery.map(|reading| {
@@ -1364,23 +1384,23 @@ impl Cache {
         ];
         for outcome in outcomes.into_iter().flatten() {
             match outcome {
-                Some(process) => changed |= process,
+                Some(reading_change) => change = change.max(reading_change),
                 None => overtaken = true,
             }
         }
         if !overtaken {
-            return (changed, wake_lease);
+            return (change, wake_lease);
         }
         // The sampler takes the overtaken reading again, unless what overtook it has served the
         // connections. It does so with the wake lease, so that the system stays awake until then:
         // a push may carry no lease of its own.
-        let (retry_lease, wake_lease) = if changed {
+        let (retry_lease, wake_lease) = if change != SampleChange::Unchanged {
             (duplicate_lease(wake_lease.as_ref()), wake_lease)
         } else {
             (wake_lease, None)
         };
         let _ = applied.send(retry_lease);
-        (changed, wake_lease)
+        (change, wake_lease)
     }
 
     pub(crate) fn battery_gone(&self) {
@@ -2943,8 +2963,8 @@ mod tests {
                             queued.push(sample);
                             return;
                         }
-                        let (changed, _wake_lease) = cache_for_samples.apply_sample(sample);
-                        if changed {
+                        let (change, _wake_lease) = cache_for_samples.apply_sample(sample);
+                        if change != SampleChange::Unchanged {
                             changed_for_sampler.set(changed_for_sampler.get() + 1);
                         }
                     })
