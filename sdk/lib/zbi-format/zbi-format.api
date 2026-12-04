@@ -1,7 +1,7 @@
 {
   "pkg/zbi-format/include/lib/zbi-format/board.h": "f89f4a6adca0adac4ed86db75af2cbff",
   "pkg/zbi-format/include/lib/zbi-format/cpu.h": "58e38e1a138ee2f60d2952b71cf69d32",
-  "pkg/zbi-format/include/lib/zbi-format/driver-config.h": "d9b24f7c61b7a391ed5ff8c5637aac0d",
+  "pkg/zbi-format/include/lib/zbi-format/driver-config.h": "90677df6b61cf499a5014ab9a790e46b",
   "pkg/zbi-format/include/lib/zbi-format/graphics.h": "665c232f934de8af76526e86b569d221",
   "pkg/zbi-format/include/lib/zbi-format/kernel.h": "41761155dd8e07240bbe885143702a4c",
   "pkg/zbi-format/include/lib/zbi-format/memory.h": "44a8d1c6f183d98ac5a9b655a1a33a35",

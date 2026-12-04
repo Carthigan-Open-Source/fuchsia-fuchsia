@@ -102,6 +102,9 @@ typedef uint32_t zbi_kernel_driver_t;
 // 'SMMU'
 #define ZBI_KERNEL_DRIVER_ARM_SMMU_V2 ((zbi_kernel_driver_t)(0x554D4D51u))
 
+// 'SMV3'
+#define ZBI_KERNEL_DRIVER_ARM_SMMU_V3 ((zbi_kernel_driver_t)(0x33564D53u))
+
 // 'CPEM'
 #define ZBI_KERNEL_DRIVER_CPU_ENERGY_MODEL ((zbi_kernel_driver_t)(0x4d455043u))
 
@@ -551,6 +554,62 @@ typedef struct {
   // Must be zero.
   uint8_t reserved[20];
 } zbi_dcfg_arm_smmu_v2_driver_t;
+
+#define ZBI_KERNEL_DRIVER_SMMU_V3_MAX_HANDOFF_STREAM_IDS ((uint32_t)(16u))
+
+// Flags describing an Arm SMMUv3 instance.
+//
+// Undefined bits must be zero; kernels reject entries with unknown bits set.
+// Extending `DcfgArmSmmuV3Driver` beyond its fixed size requires defining a
+// new `KernelDriver` item type.
+typedef uint32_t zbi_arm_smmu_v3_flags_t;
+
+// The event queue and global error interrupts share one line, which is
+// described by `eventq_irq`; `gerror_irq` is unused.
+#define ZBI_ARM_SMMU_V3_FLAGS_COMBINED_IRQ ((zbi_arm_smmu_v3_flags_t)((uint32_t)(1u) << 0))
+
+// The payload of a `ZBI_KERNEL_DRIVER_ARM_SMMU_V3` item is an array of one or
+// more `DcfgArmSmmuV3Driver` entries, each describing one Arm SMMUv3 instance.
+//
+// The payload length is `count * sizeof(zbi_dcfg_arm_smmu_v3_driver_t)`.
+// At most one `ZBI_KERNEL_DRIVER_ARM_SMMU_V3` item may appear in the ZBI.
+typedef struct {
+  // Base physical address of the SMMU's register frame: register page 0,
+  // which is followed by register page 1.  Each page is 64KB.
+  //
+  // See:
+  //
+  // Arm System Memory Management Unit Architecture Specification
+  // SMMU architecture version 3
+  // ARM IHI 0070
+  //
+  // for more details.
+  uint64_t mmio_phys;
+
+  // The interrupt which signals that the event queue has become non-empty.
+  zbi_dcfg_arm_smmu_irq_t eventq_irq;
+
+  // The interrupt which signals a global error.  Unused when `flags` has
+  // `COMBINED_IRQ` set.
+  zbi_dcfg_arm_smmu_irq_t gerror_irq;
+  zbi_arm_smmu_v3_flags_t flags;
+
+  // An array of sets of stream IDs which are being "handed off" from the
+  // bootloader to the HLOS: devices using them were performing untranslated
+  // (bypass) physical DMA when the bootloader handed off, and must be able
+  // to keep doing so.  The kernel adopts these stream IDs with bypass STEs
+  // rather than preserving bootloader stage-1 or stage-2 translation tables.
+  // |handoff_stream_id_cnt| reports the number of members of
+  // |handoff_stream_ids| which are valid.
+  //
+  // Note:  Each set is encoded using two 32 bit fields, a value field and a
+  // mask field, packed into a single 64-bit integer with the mask in the
+  // upper 32 bits and the value in the lower 32 bits.  A stream ID is in
+  // the set if it equals the value in every bit position where the mask is
+  // zero.
+  uint32_t handoff_stream_id_cnt;
+  uint64_t handoff_stream_ids[16];
+} zbi_dcfg_arm_smmu_v3_driver_t;
 
 #define ZBI_KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS ((uint32_t)(32u))
 
