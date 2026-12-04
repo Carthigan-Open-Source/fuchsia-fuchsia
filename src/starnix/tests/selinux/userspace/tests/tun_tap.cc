@@ -83,8 +83,8 @@ INSTANTIATE_TEST_SUITE_P(TunTapTests, TunTapSockcreateTest, testing::Bool());
 TEST_P(TunTapSockcreateTest, SockcreateIgnored) {
   auto enforce = ScopedEnforcement::SetEnforcing();
   EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_tun_sockcreate_t:s0", [&]() {
-    auto sockcreate =
-        ScopedTaskAttrResetter::SetTaskAttr("sockcreate", "test_u:test_r:test_tun_create_t:s0");
+    auto sockcreate = ScopedTaskAttrResetter::SetTaskAttr(
+        "sockcreate", "test_u:test_r:test_tun_sockcreate_create_t:s0");
 
     fbl::unique_fd fd(open(kTunPath, O_RDWR));
     ASSERT_TRUE(fd) << strerror(errno);
