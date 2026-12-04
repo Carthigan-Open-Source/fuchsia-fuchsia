@@ -12,14 +12,20 @@ load(
     "fuchsia_unittest_package",
 )
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
-load("//build/bazel/rules/drivers:fuchsia_driver_dml.bzl", "dml_cc_library")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//sdk/lib/driver/dml:dml_parser_sdk_cc_library.bzl", "dml_parser_sdk_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-dml_cc_library(
-    name = "adc-buttons-metadata",
+dml_outputs(
+    name = "adc-buttons-dml",
     dml = "meta/adc-buttons.dml",
     driver_name = "adc-buttons",
+)
+
+dml_parser_sdk_cc_library(
+    name = "adc-buttons-metadata",
+    dml = ":adc-buttons-dml",
 )
 
 fx_cc_library(
@@ -57,7 +63,7 @@ fx_cc_library(
 fuchsia_driver_bind_bytecode(
     name = "adc-buttons-bind",
     output = "adc-buttons.bindbc",
-    rules = ":adc-buttons-metadata_bind",
+    rules = ":adc-buttons-dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
     ],
@@ -73,7 +79,7 @@ fuchsia_driver_component(
     name = "component",
     bind_bytecode = ":adc-buttons-bind",
     driver_lib = ":adc-buttons-driver",
-    manifest = ":adc-buttons-metadata_cml",
+    manifest = ":adc-buttons-dml.cml",
 )
 
 fuchsia_package(

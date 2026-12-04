@@ -12,20 +12,26 @@ load(
     "fuchsia_unittest_package",
 )
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
-load("//build/bazel/rules/drivers:fuchsia_driver_dml.bzl", "dml_cc_library")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//sdk/lib/driver/dml:dml_parser_sdk_cc_library.bzl", "dml_parser_sdk_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
-dml_cc_library(
-    name = "aml-usb-phy-metadata",
+dml_outputs(
+    name = "aml-usb-phy-dml",
     dml = "meta/aml-usb-phy.dml",
     driver_name = "aml-usb-phy",
+)
+
+dml_parser_sdk_cc_library(
+    name = "aml-usb-phy-metadata",
+    dml = ":aml-usb-phy-dml",
 )
 
 fuchsia_driver_bind_bytecode(
     name = "aml-usb-phy-bind",
     output = "aml-usb-phy.bindbc",
-    rules = ":aml-usb-phy-metadata_bind",
+    rules = ":aml-usb-phy-dml.bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
     ],
@@ -81,7 +87,7 @@ fuchsia_driver_component(
     name = "component",
     bind_bytecode = ":aml-usb-phy-bind",
     driver_lib = ":aml-usb-phy-driver",
-    manifest = ":aml-usb-phy-metadata_cml",
+    manifest = ":aml-usb-phy-dml.cml",
 )
 
 fuchsia_package(

@@ -41,7 +41,7 @@ enum DriveStrength {
   DRV_4000UA,
 };
 
-std::set<uint32_t> CollectWakeVectorPins(const gpio::Metadata& metadata) {
+std::set<uint32_t> CollectWakeVectorPins(const gpio_metadata::Metadata& metadata) {
   std::set<uint32_t> wake_vector_pins;
   if (metadata.pins.has_value()) {
     for (const auto& pin : *metadata.pins) {
@@ -97,7 +97,7 @@ std::set<uint32_t> CollectWakeVectorPins(const fuchsia_hardware_pinimpl::Metadat
 zx::result<std::set<uint32_t>> ParseWakeVectorPins(cpp20::span<const uint8_t> metadata_bytes) {
   if (const fit::result dict = fidl::Unpersist<fuchsia_driver_metadata::Dictionary>(metadata_bytes);
       dict.is_ok() && dict->entries().has_value() && !dict->entries()->empty()) {
-    if (const std::optional parsed = gpio::Metadata::Parse(*dict);
+    if (const std::optional parsed = gpio_metadata::Metadata::Parse(*dict);
         parsed.has_value() && (parsed->pins.has_value() || parsed->device_pin_states.has_value())) {
       return zx::ok(CollectWakeVectorPins(*parsed));
     }

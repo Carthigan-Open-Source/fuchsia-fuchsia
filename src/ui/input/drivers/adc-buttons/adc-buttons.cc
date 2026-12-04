@@ -29,30 +29,31 @@ struct MetadataValues {
 };
 
 fuchsia_input::ConsumerControlButton ConvertConsumerControlButton(
-    adc_buttons::ConsumerControlButton type) {
+    adc_buttons_metadata::ConsumerControlButton type) {
   switch (type) {
-    case adc_buttons::ConsumerControlButton::kCameraDisable:
+    case adc_buttons_metadata::ConsumerControlButton::kCameraDisable:
       return fuchsia_input::ConsumerControlButton::kCameraDisable;
-    case adc_buttons::ConsumerControlButton::kFactoryReset:
+    case adc_buttons_metadata::ConsumerControlButton::kFactoryReset:
       return fuchsia_input::ConsumerControlButton::kFactoryReset;
-    case adc_buttons::ConsumerControlButton::kFunction:
+    case adc_buttons_metadata::ConsumerControlButton::kFunction:
       return fuchsia_input::ConsumerControlButton::kFunction;
-    case adc_buttons::ConsumerControlButton::kMicMute:
+    case adc_buttons_metadata::ConsumerControlButton::kMicMute:
       return fuchsia_input::ConsumerControlButton::kMicMute;
-    case adc_buttons::ConsumerControlButton::kPause:
+    case adc_buttons_metadata::ConsumerControlButton::kPause:
       return fuchsia_input::ConsumerControlButton::kPause;
-    case adc_buttons::ConsumerControlButton::kPower:
+    case adc_buttons_metadata::ConsumerControlButton::kPower:
       return fuchsia_input::ConsumerControlButton::kPower;
-    case adc_buttons::ConsumerControlButton::kReboot:
+    case adc_buttons_metadata::ConsumerControlButton::kReboot:
       return fuchsia_input::ConsumerControlButton::kReboot;
-    case adc_buttons::ConsumerControlButton::kVolumeDown:
+    case adc_buttons_metadata::ConsumerControlButton::kVolumeDown:
       return fuchsia_input::ConsumerControlButton::kVolumeDown;
-    case adc_buttons::ConsumerControlButton::kVolumeUp:
+    case adc_buttons_metadata::ConsumerControlButton::kVolumeUp:
       return fuchsia_input::ConsumerControlButton::kVolumeUp;
   }
 }
 
-fuchsia_buttons::AdcButtonsMetadata ConvertMetadata(const adc_buttons::AdcButtonsMetadata& parsed) {
+fuchsia_buttons::AdcButtonsMetadata ConvertMetadata(
+    const adc_buttons_metadata::AdcButtonsMetadata& parsed) {
   fuchsia_buttons::AdcButtonsMetadata metadata;
 
   if (parsed.polling_rate_usec.has_value()) {
@@ -158,7 +159,7 @@ zx::result<> AdcButtons::Start(fdf::DriverContext context) {
                  metadata_result, dict_result);
       return metadata_result.take_error();
     }
-    auto parsed = adc_buttons::AdcButtonsMetadata::Parse(dict_result.value());
+    auto parsed = adc_buttons_metadata::AdcButtonsMetadata::Parse(dict_result.value());
     if (!parsed.has_value()) {
       fdf::error("Failed to parse AdcButtonsMetadata from Dictionary");
       return zx::error(ZX_ERR_INTERNAL);

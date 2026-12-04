@@ -22,36 +22,35 @@
 namespace aml_usb_phy {
 namespace {
 
-namespace aml_usb_phy_metadata = aml_usb_phy;
-
 fuchsia_hardware_usb_phy::ProtocolVersion ConvertProtocolVersion(
-    aml_usb_phy::ProtocolVersion protocol) {
+    aml_usb_phy_metadata::ProtocolVersion protocol) {
   switch (protocol) {
-    case aml_usb_phy::ProtocolVersion::kUsb20:
+    case aml_usb_phy_metadata::ProtocolVersion::kUsb20:
       return fuchsia_hardware_usb_phy::ProtocolVersion::kUsb20;
-    case aml_usb_phy::ProtocolVersion::kUsb30:
+    case aml_usb_phy_metadata::ProtocolVersion::kUsb30:
       return fuchsia_hardware_usb_phy::ProtocolVersion::kUsb30;
   }
 }
 
-fuchsia_hardware_usb_phy::Mode ConvertMode(aml_usb_phy::Mode mode) {
+fuchsia_hardware_usb_phy::Mode ConvertMode(aml_usb_phy_metadata::Mode mode) {
   switch (mode) {
-    case aml_usb_phy::Mode::kUnknown:
+    case aml_usb_phy_metadata::Mode::kUnknown:
       return fuchsia_hardware_usb_phy::Mode::kUnknown;
-    case aml_usb_phy::Mode::kHost:
+    case aml_usb_phy_metadata::Mode::kHost:
       return fuchsia_hardware_usb_phy::Mode::kHost;
-    case aml_usb_phy::Mode::kPeripheral:
+    case aml_usb_phy_metadata::Mode::kPeripheral:
       return fuchsia_hardware_usb_phy::Mode::kPeripheral;
-    case aml_usb_phy::Mode::kOtg:
+    case aml_usb_phy_metadata::Mode::kOtg:
       return fuchsia_hardware_usb_phy::Mode::kOtg;
   }
 }
 
-fuchsia_hardware_usb_phy::AmlogicPhyType ConvertPhyType(aml_usb_phy::AmlogicPhyType phy_type) {
+fuchsia_hardware_usb_phy::AmlogicPhyType ConvertPhyType(
+    aml_usb_phy_metadata::AmlogicPhyType phy_type) {
   switch (phy_type) {
-    case aml_usb_phy::AmlogicPhyType::kG12A:
+    case aml_usb_phy_metadata::AmlogicPhyType::kG12A:
       return fuchsia_hardware_usb_phy::AmlogicPhyType::kG12A;
-    case aml_usb_phy::AmlogicPhyType::kG12B:
+    case aml_usb_phy_metadata::AmlogicPhyType::kG12B:
       return fuchsia_hardware_usb_phy::AmlogicPhyType::kG12B;
   }
 }

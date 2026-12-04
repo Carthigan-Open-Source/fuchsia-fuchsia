@@ -14,9 +14,9 @@ load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:dml_parser_cc_library.bzl", "dml_parser_cc_library")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
-load("//build/bazel/rules/drivers:fuchsia_driver_dml.bzl", "dml_cc_library")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+load("//sdk/lib/driver/dml:dml_parser_sdk_cc_library.bzl", "dml_parser_sdk_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -33,10 +33,9 @@ dml_parser_cc_library(
 
 # SDK-based parser library for @fuchsia_sdk drivers (e.g., aml-gpio).
 # @bazel2gn:skip
-dml_cc_library(
+dml_parser_sdk_cc_library(
     name = "gpio-metadata-sdk",
-    dml = "meta/gpio.dml",
-    driver_name = "gpio",
+    dml = ":gpio-dml",
     visibility = ["//src/devices/gpio/drivers/aml-gpio:__pkg__"],
 )
 
