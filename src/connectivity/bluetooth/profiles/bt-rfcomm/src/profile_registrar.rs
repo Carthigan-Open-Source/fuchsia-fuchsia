@@ -149,6 +149,9 @@ pub struct ProfileRegistrar {
     /// and multiplexing client channels over the RFCOMM L2CAP PSM.
     #[inspect(forward)]
     rfcomm_server: RfcommServer,
+    /// Scope owning the background driver tasks for active RFCOMM sessions so dropping the
+    /// registrar cancels them.
+    session_tasks: fasync::Scope,
 }
 
 impl ProfileRegistrar {
@@ -159,6 +162,7 @@ impl ProfileRegistrar {
             active_registration: AdvertiseStatus::default(),
             registered_services: Services::new(),
             rfcomm_server: RfcommServer::new(),
+            session_tasks: fasync::Scope::new(),
         }
     }
 
@@ -222,11 +226,15 @@ impl ProfileRegistrar {
             .map(|p| ProtocolDescriptor::try_from(p))
             .collect::<Result<Vec<_>, _>>()?;
         match psm_from_protocol(&local).ok_or_else(|| format_err!("No PSM provided"))? {
-            Psm::RFCOMM => self.rfcomm_server.new_l2cap_connection(
-                peer_id,
-                channel.try_into()?,
-                self.registered_services.security_requirements(),
-            ),
+            Psm::RFCOMM => {
+                let session_fut = self.rfcomm_server.new_l2cap_connection(
+                    peer_id,
+                    channel.try_into()?,
+                    self.registered_services.security_requirements(),
+                )?;
+                let _ = self.session_tasks.spawn(session_fut);
+                Ok(())
+            }
             psm => {
                 match self.registered_services.iter().find(|(_, client)| client.contains_psm(psm)) {
                     Some((_, client)) => client.relay_connected(peer_id, channel, protocol),
@@ -260,9 +268,12 @@ impl ProfileRegistrar {
                     return Err(ErrorCode::Failed);
                 }
             };
-        self.rfcomm_server
+        let session_fut = self
+            .rfcomm_server
             .new_l2cap_connection(peer_id, l2cap_channel, security_requirements)
-            .map_err(|_| ErrorCode::Failed)
+            .map_err(|_| ErrorCode::Failed)?;
+        let _ = self.session_tasks.spawn(session_fut);
+        Ok(())
     }
 
     /// Handles an outgoing L2Cap connection request made by a client of the ProfileRegistrar.

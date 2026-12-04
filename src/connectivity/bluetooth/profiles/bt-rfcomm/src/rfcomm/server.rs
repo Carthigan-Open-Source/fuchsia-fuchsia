@@ -8,17 +8,20 @@ use bt_rfcomm::profile::build_rfcomm_protocol;
 use fidl_fuchsia_bluetooth::ErrorCode;
 use fidl_fuchsia_bluetooth_bredr as bredr;
 use fidl_fuchsia_bluetooth_rfcomm_test::RfcommTestRequest;
-use fuchsia_async as fasync;
-use fuchsia_bluetooth::detachable_map::DetachableMap;
+use fuchsia_bluetooth::detachable_map::{DetachableMap, DetachableWeak};
 use fuchsia_bluetooth::profile::{SecurityRequirements, security_requirements_satisfied};
 use fuchsia_bluetooth::types::{Channel, PeerId};
 use fuchsia_inspect as inspect;
 use fuchsia_inspect_derive::{AttachError, Inspect};
 use futures::FutureExt;
+use futures::future::{BoxFuture, FusedFuture};
 use futures::lock::Mutex;
 use log::{debug, info, trace, warn};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use crate::rfcomm::inspect::RfcommServerInspect;
 use crate::rfcomm::session::Session;
@@ -141,6 +144,50 @@ impl Clients {
     }
 }
 
+/// A `Future` associated with an active RFCOMM session in [`RfcommServer`].
+///
+/// Resolves when the session terminates and removes the peer's session entry from `RfcommServer`.
+/// Dropping `SessionFuture` early detaches and tears down the session immediately.
+#[must_use = "SessionFuture must be polled to drive the RFCOMM session"]
+pub struct SessionFuture {
+    inner: BoxFuture<'static, ()>,
+    detached_session: Option<DetachableWeak<PeerId, Session>>,
+}
+
+impl std::fmt::Debug for SessionFuture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionFuture").field("active", &self.detached_session.is_some()).finish()
+    }
+}
+
+impl Future for SessionFuture {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let res = self.inner.poll_unpin(cx);
+        if res.is_ready()
+            && let Some(session) = self.detached_session.take()
+        {
+            session.detach();
+        }
+        res
+    }
+}
+
+impl FusedFuture for SessionFuture {
+    fn is_terminated(&self) -> bool {
+        self.detached_session.is_none()
+    }
+}
+
+impl Drop for SessionFuture {
+    fn drop(&mut self) {
+        if let Some(session) = self.detached_session.take() {
+            session.detach();
+        }
+    }
+}
+
 /// The RfcommServer handles connection requests from profiles clients and remote peers.
 pub struct RfcommServer {
     /// The currently registered profile clients of the RFCOMM server.
@@ -238,14 +285,15 @@ impl RfcommServer {
 
     /// Handles the establishment of a new L2CAP connection.
     ///
-    /// Creates and stores a new RFCOMM Session for the provided `l2cap` channel.
+    /// Creates and stores a new RFCOMM Session for the provided `l2cap` channel, returning a
+    /// [`SessionFuture`] that cleans up the session entry upon termination or drop.
     /// Returns Error if an active session already exists for the peer `id`.
     pub fn new_l2cap_connection(
         &mut self,
         peer_id: PeerId,
         l2cap: Channel,
         security_requirements: Option<SecurityRequirements>,
-    ) -> Result<(), Error> {
+    ) -> Result<SessionFuture, Error> {
         if self.is_active_session(&peer_id) {
             return Err(format_err!("RFCOMM Session already exists with peer {peer_id}"));
         }
@@ -273,15 +321,8 @@ impl RfcommServer {
             debug!(peer_id:%; "Overwriting existing RFCOMM session");
         }
 
-        // Task eagerly removes the Session from the set of active sessions upon termination.
         let detached_session = self.sessions.get(&peer_id).expect("just inserted");
-        fasync::Task::spawn(async move {
-            let _ = closed_fut.await;
-            detached_session.detach();
-        })
-        .detach();
-
-        Ok(())
+        Ok(SessionFuture { inner: closed_fut, detached_session: Some(detached_session) })
     }
 
     /// Handles a `RfcommTest` FIDL request.
@@ -389,10 +430,13 @@ mod tests {
 
         let id = PeerId(123);
         let (mut remote, channel) = create_test_channels(transport);
-        assert!(rfcomm.new_l2cap_connection(id, channel, None).is_ok());
+        let mut session_fut =
+            rfcomm.new_l2cap_connection(id, channel, None).expect("new connection should succeed");
 
         // The Session should still be active.
         assert!(rfcomm.is_active_session(&id));
+        exec.run_until_stalled(&mut session_fut).expect_pending("session should be active");
+        assert!(!session_fut.is_terminated());
 
         // Simulate peer sending RFCOMM data to the session - should be OK.
         let buf = [0x00, 0x00, 0x00];
@@ -403,7 +447,8 @@ mod tests {
 
         // Remote peer disconnects - drive the background processing task to detect disconnection.
         drop(remote);
-        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        exec.run_until_stalled(&mut session_fut).expect("session future should finish");
+        assert!(session_fut.is_terminated());
 
         // The session should be inactive now.
         assert!(!rfcomm.is_active_session(&id));
@@ -436,12 +481,15 @@ mod tests {
         // Start up a session with remote peer.
         let id = PeerId(1);
         let (local, mut remote) = create_test_channels(transport);
-        assert!(rfcomm.new_l2cap_connection(id, local, None).is_ok());
+        let mut session_fut =
+            rfcomm.new_l2cap_connection(id, local, None).expect("new connection should succeed");
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
         assert!(rfcomm.is_active_session(&id));
 
         // Remote peer requests to start up session multiplexer.
         let sabm = Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
         send_peer_frame(&mut exec, &mut remote, sabm);
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
         // Expect to send a positive response to the peer.
         expect_frame_received_by_peer(&mut exec, &mut remote);
 
@@ -449,6 +497,7 @@ mod tests {
         let user_dlci = first_channel.to_dlci(Role::Responder).unwrap();
         let user_sabm = Frame::make_sabm_command(Role::Initiator, user_dlci);
         send_peer_frame(&mut exec, &mut remote, user_sabm);
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
         // Expect to send a positive response to the peer.
         expect_frame_received_by_peer(&mut exec, &mut remote);
 
@@ -608,7 +657,9 @@ mod tests {
         let local_max_packet_size = 700;
         let (local, mut remote) =
             create_test_channels_with_max_tx(transport, local_max_packet_size as usize);
-        assert!(rfcomm.new_l2cap_connection(id, local, None).is_ok());
+        let mut session_fut =
+            rfcomm.new_l2cap_connection(id, local, None).expect("new connection should succeed");
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
 
         // Simulate a client connect request.
         let (responder, connect_request_fut) = make_client_connect_request(&mut exec, id);
@@ -619,6 +670,7 @@ mod tests {
         let expected_dlci = server_channel.to_dlci(Role::Responder).unwrap();
         let mut outbound_fut = Box::pin(rfcomm.open_rfcomm_channel(id, server_channel, responder));
         assert_matches!(exec.run_until_stalled(&mut outbound_fut), Poll::Ready(Ok(_)));
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
         exec.run_until_stalled(&mut connect_request_fut).expect_pending("waiting for channel");
 
         // Expect to send a frame to the peer - SABM for mux startup.
@@ -626,6 +678,7 @@ mod tests {
         // Simulate peer responding positively.
         let ua = Frame::make_ua_response(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
         send_peer_frame(&mut exec, &mut remote, ua);
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
 
         // Expect to send a frame to peer - parameter negotiation.
         expect_frame_received_by_peer(&mut exec, &mut remote);
@@ -642,12 +695,14 @@ mod tests {
         };
         let pn_response = Frame::make_mux_command(Role::Responder, data);
         send_peer_frame(&mut exec, &mut remote, pn_response);
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
 
         // Expect to send a frame to peer - SABM for channel opening.
         expect_frame_received_by_peer(&mut exec, &mut remote);
         // Simulate peer responding positively.
         let ua = Frame::make_ua_response(Role::Responder, expected_dlci);
         send_peer_frame(&mut exec, &mut remote, ua);
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
 
         // The channel should be established and relayed to the client that requested it.
         let channel_held_by_client = match exec.run_until_stalled(&mut connect_request_fut) {
@@ -689,7 +744,8 @@ mod tests {
         // Start up a session with remote peer.
         let id = PeerId(1);
         let (local, _remote) = create_test_channels(transport);
-        assert!(rfcomm.new_l2cap_connection(id, local, None).is_ok());
+        let _session_fut =
+            rfcomm.new_l2cap_connection(id, local, None).expect("new connection should succeed");
 
         assert_data_tree!(@executor exec, inspect, root: {
             rfcomm_server: {
@@ -701,5 +757,32 @@ mod tests {
                 advertised_channels: contains {},
             }
         });
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn dropping_session_future_detaches_and_closes_session(transport: Transport) {
+        let (mut exec, mut rfcomm) = setup_rfcomm_manager();
+
+        let id = PeerId(1);
+        let (local, remote) = create_test_channels(transport);
+        let session_fut =
+            rfcomm.new_l2cap_connection(id, local, None).expect("new connection should succeed");
+        assert!(rfcomm.is_active_session(&id));
+
+        let mut remote_closed = pin!(remote.closed());
+        exec.run_until_stalled(&mut remote_closed).expect_pending("session active");
+
+        // Dropping `SessionFuture` detaches the session from `RfcommServer` and closes L2CAP.
+        drop(session_fut);
+        assert!(!rfcomm.is_active_session(&id));
+        let _ = exec.run_until_stalled(&mut remote_closed).expect("L2CAP channel closed on drop");
+
+        // Peer can reconnect cleanly after the previous `SessionFuture` was dropped.
+        let (local2, _remote2) = create_test_channels(transport);
+        let _session_fut2 =
+            rfcomm.new_l2cap_connection(id, local2, None).expect("reconnection should succeed");
+        assert!(rfcomm.is_active_session(&id));
     }
 }
