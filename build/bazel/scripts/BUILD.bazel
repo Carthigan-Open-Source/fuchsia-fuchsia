@@ -54,13 +54,7 @@ py_library(
     name = "build_utils",
     srcs = ["build_utils.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = [
-        "//build:__pkg__",
-        "//build/api:__pkg__",
-        "//build/beads/scripts:__pkg__",
-        "//build/ninja_implicit_inputs:__pkg__",
-        "//build/tui:__pkg__",
-    ],
+    visibility = ["//build:__subpackages__"],
 )
 
 py_library(

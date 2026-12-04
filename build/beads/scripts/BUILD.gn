@@ -7,19 +7,9 @@ import("//build/python/python_library.gni")
 import("//build/testing/python_build_time_tests.gni")
 
 if (is_host) {
-  python_library("gn_runner") {
-    sources = [ "gn_runner.py" ]
-    library_deps = [ "//build/bazel/scripts:build_utils" ]
-  }
-
   python_library("path_normalizer") {
     sources = [ "path_normalizer.py" ]
     library_deps = [ "//build/bazel/scripts:build_utils" ]
-  }
-
-  python_build_time_tests("path_normalizer_test") {
-    tests = [ "path_normalizer_test.py" ]
-    deps = [ ":path_normalizer" ]
   }
 
   python_library("normalize_clang_args") {
@@ -31,22 +21,12 @@ if (is_host) {
     sources = [ "flags_differences.py" ]
   }
 
-  python_build_time_tests("flags_differences_test") {
-    tests = [ "flags_differences_test.py" ]
-    deps = [ ":flags_differences" ]
-  }
-
   python_library("normalize_rustc_args") {
     sources = [ "normalize_rustc_args.py" ]
     library_deps = [
       ":flags_differences",
       ":path_normalizer",
     ]
-  }
-
-  python_library("discover_migration_candidates") {
-    sources = [ "discover_migration_candidates.py" ]
-    deps = [ ":gn_runner" ]
   }
 
   python_library("cutover_utils") {
@@ -57,15 +37,6 @@ if (is_host) {
     tests = [ "cutover_utils_test.py" ]
     deps = [ ":cutover_utils" ]
     inputs = [ "//build/beads/verifications/cutover_categories.json" ]
-  }
-
-  python_library("guard_audit") {
-    sources = [ "guard_audit.py" ]
-  }
-
-  python_build_time_tests("guard_audit_test") {
-    tests = [ "guard_audit_test.py" ]
-    deps = [ ":guard_audit" ]
   }
 
   python_library("shell_utils") {
@@ -82,37 +53,6 @@ if (is_host) {
       "//build/bazel/scripts:bazel_build_args",
       "//build/bazel/scripts:build_utils",
     ]
-  }
-
-  python_build_time_tests("compare_utils_test") {
-    tests = [ "compare_utils_test.py" ]
-    deps = [ ":compare_utils" ]
-  }
-
-  python_build_time_tests("discover_migration_candidates_test") {
-    tests = [ "discover_migration_candidates_test.py" ]
-    deps = [ ":discover_migration_candidates" ]
-    inputs = [ "shell_utils.py" ]
-  }
-
-  python_build_time_tests("shell_utils_test") {
-    tests = [ "shell_utils_test.py" ]
-    inputs = [ "shell_utils.py" ]
-  }
-
-  python_build_time_tests("normalize_clang_args_test") {
-    tests = [ "normalize_clang_args_test.py" ]
-    deps = [ ":normalize_clang_args" ]
-  }
-
-  python_build_time_tests("normalize_rustc_args_test") {
-    tests = [ "normalize_rustc_args_test.py" ]
-    deps = [ ":normalize_rustc_args" ]
-  }
-
-  python_build_time_tests("gn_runner_test") {
-    tests = [ "gn_runner_test.py" ]
-    deps = [ ":gn_runner" ]
   }
 
   python_binary("compare_commands") {
@@ -134,17 +74,6 @@ if (is_host) {
 
   group("tests") {
     testonly = true
-    deps = [
-      ":compare_utils_test",
-      ":cutover_utils_test",
-      ":discover_migration_candidates_test",
-      ":flags_differences_test",
-      ":gn_runner_test",
-      ":guard_audit_test",
-      ":normalize_clang_args_test",
-      ":normalize_rustc_args_test",
-      ":path_normalizer_test",
-      ":shell_utils_test",
-    ]
+    deps = [ ":cutover_utils_test" ]
   }
 }

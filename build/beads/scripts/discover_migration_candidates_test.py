@@ -7,8 +7,7 @@ import pathlib
 import unittest
 from unittest import mock
 
-import discover_migration_candidates
-from discover_migration_candidates import GnTargetInfo
+from build.beads.scripts import discover_migration_candidates
 
 
 class TestDiscoverMigrationCandidates(unittest.TestCase):
@@ -70,7 +69,7 @@ class TestDiscoverMigrationCandidates(unittest.TestCase):
         root = pathlib.Path("/root")
         calc = discover_migration_candidates.ComplexityCalculator(root, [], [])
 
-        target = GnTargetInfo(
+        target = discover_migration_candidates.GnTargetInfo(
             path=root / "BUILD.gn",
             name="t1",
             type="action",
@@ -79,10 +78,14 @@ class TestDiscoverMigrationCandidates(unittest.TestCase):
         )
         # Populate cache manually to avoid mocking filesystem access.
         calc._target_cache["//root:t1"] = target
-        calc._target_cache["//a:a"] = GnTargetInfo(
+        calc._target_cache[
+            "//a:a"
+        ] = discover_migration_candidates.GnTargetInfo(
             name="a", type="action", path=root / "a/BUILD.gn"
         )
-        calc._target_cache["//b:b"] = GnTargetInfo(
+        calc._target_cache[
+            "//b:b"
+        ] = discover_migration_candidates.GnTargetInfo(
             name="b", type="action", path=root / "b/BUILD.gn"
         )
 
@@ -324,14 +327,14 @@ class TestDiscoverMigrationCandidates(unittest.TestCase):
             self.assertListEqual(
                 targets,
                 [
-                    GnTargetInfo(
+                    discover_migration_candidates.GnTargetInfo(
                         name="lib",
                         type="source_set",
                         path=path,
                         deps=[],
                         fields=["sources"],
                     ),
-                    GnTargetInfo(
+                    discover_migration_candidates.GnTargetInfo(
                         name="bin",
                         type="executable",
                         path=path,
@@ -407,7 +410,9 @@ source_set("lib") {
         calc = discover_migration_candidates.ComplexityCalculator(
             pathlib.Path("/root"), [], []
         )
-        calc._target_cache["//src:my_tool"] = GnTargetInfo(
+        calc._target_cache[
+            "//src:my_tool"
+        ] = discover_migration_candidates.GnTargetInfo(
             path=pathlib.Path("/root/BUILD.gn"),
             name="my_tool",
             type="ffx_tool",
@@ -449,10 +454,14 @@ source_set("lib") {
         root = pathlib.Path("/root")
         calc = discover_migration_candidates.ComplexityCalculator(root, [], [])
 
-        calc._target_cache["//root:t1"] = GnTargetInfo(
+        calc._target_cache[
+            "//root:t1"
+        ] = discover_migration_candidates.GnTargetInfo(
             path=root / "BUILD.gn", name="t1", type="action", deps=["//root:t2"]
         )
-        calc._target_cache["//root:t2"] = GnTargetInfo(
+        calc._target_cache[
+            "//root:t2"
+        ] = discover_migration_candidates.GnTargetInfo(
             path=root / "BUILD.gn", name="t2", type="action", deps=["//root:t1"]
         )
 

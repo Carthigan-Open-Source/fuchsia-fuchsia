@@ -6,20 +6,8 @@ import pathlib
 import tempfile
 import unittest
 
+from build.bazel.scripts import build_utils
 from build.beads.scripts import path_normalizer
-
-
-class MockBazelPaths:
-    def __init__(
-        self, fuchsia_dir: pathlib.Path, build_dir: pathlib.Path
-    ) -> None:
-        self.fuchsia_dir = fuchsia_dir
-        self.ninja_build_dir = build_dir
-        self.top_dir = build_dir / "gen/build/bazel"
-        self.output_base = self.top_dir / "output_base"
-        self.workspace = self.top_dir / "workspace"
-        self.execroot = self.output_base / "execroot" / "_main"
-        self.launcher = self.top_dir / "bazel"
 
 
 class PathNormalizerTest(unittest.TestCase):
@@ -34,10 +22,12 @@ class PathNormalizerTest(unittest.TestCase):
             self.fuchsia_dir, self.build_dir
         )
 
-        mock_bazel_paths = MockBazelPaths(self.fuchsia_dir, self.build_dir)
-        self.bazel_normalizer = path_normalizer.BazelPathNormalizer(
-            mock_bazel_paths
+        (self.fuchsia_dir / ".jiri_manifest").touch()
+        build_utils.BazelPaths.write_topdir_config_for_test(
+            self.fuchsia_dir, "gen/build/bazel"
         )
+        bazel_paths = build_utils.BazelPaths(self.fuchsia_dir, self.build_dir)
+        self.bazel_normalizer = path_normalizer.BazelPathNormalizer(bazel_paths)
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()

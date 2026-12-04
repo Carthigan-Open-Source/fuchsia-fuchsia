@@ -822,7 +822,7 @@ def compare_gn_and_bazel_commands_for(
     )
     bazel_path_normalizer = path_normalizer.BazelPathNormalizer(bazel_paths)
 
-    result = []
+    result: list[CompareCommandsResult] = []
     for query in target_queries:
         gn_label = query.gn
         assert query.bazel

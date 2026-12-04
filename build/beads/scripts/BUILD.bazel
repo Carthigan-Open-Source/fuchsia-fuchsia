@@ -1,0 +1,158 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_python//python:py_library.bzl", "py_library")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+py_library(
+    name = "gn_runner",
+    srcs = ["gn_runner.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//build/bazel/scripts:build_utils"],
+)
+
+host_py_test(
+    name = "gn_runner_test",
+    srcs = ["gn_runner_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":gn_runner"],
+)
+
+py_library(
+    name = "path_normalizer",
+    srcs = ["path_normalizer.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//build/bazel/scripts:build_utils"],
+)
+
+host_py_test(
+    name = "path_normalizer_test",
+    srcs = ["path_normalizer_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":path_normalizer",
+        "//build/bazel/scripts:build_utils",
+    ],
+)
+
+py_library(
+    name = "normalize_clang_args",
+    srcs = ["normalize_clang_args.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":path_normalizer"],
+)
+
+host_py_test(
+    name = "normalize_clang_args_test",
+    srcs = ["normalize_clang_args_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":normalize_clang_args",
+        ":path_normalizer",
+        "//build/bazel/scripts:build_utils",
+    ],
+)
+
+py_library(
+    name = "flags_differences",
+    srcs = ["flags_differences.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/beads/verifications:__pkg__"],
+)
+
+host_py_test(
+    name = "flags_differences_test",
+    srcs = ["flags_differences_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":flags_differences"],
+)
+
+py_library(
+    name = "normalize_rustc_args",
+    srcs = ["normalize_rustc_args.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":flags_differences",
+        ":path_normalizer",
+    ],
+)
+
+host_py_test(
+    name = "normalize_rustc_args_test",
+    srcs = ["normalize_rustc_args_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":normalize_rustc_args",
+        ":path_normalizer",
+        "//build/bazel/scripts:build_utils",
+    ],
+)
+
+py_library(
+    name = "discover_migration_candidates",
+    srcs = ["discover_migration_candidates.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":gn_runner"],
+)
+
+host_py_test(
+    name = "discover_migration_candidates_test",
+    srcs = ["discover_migration_candidates_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":discover_migration_candidates"],
+)
+
+py_library(
+    name = "guard_audit",
+    srcs = ["guard_audit.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "guard_audit_test",
+    srcs = ["guard_audit_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":guard_audit"],
+)
+
+py_library(
+    name = "shell_utils",
+    srcs = ["shell_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_py_test(
+    name = "shell_utils_test",
+    srcs = ["shell_utils_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":shell_utils"],
+)
+
+py_library(
+    name = "compare_utils",
+    srcs = ["compare_utils.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/beads/verifications:__pkg__"],
+    deps = [
+        ":normalize_clang_args",
+        ":normalize_rustc_args",
+        ":shell_utils",
+        "//build/api:gn_ninja_outputs",
+        "//build/bazel/scripts:bazel_build_args",
+        "//build/bazel/scripts:build_utils",
+    ],
+)
+
+host_py_test(
+    name = "compare_utils_test",
+    srcs = ["compare_utils_test.py"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":compare_utils",
+        "//build/bazel/scripts:build_utils",
+    ],
+)

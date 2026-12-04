@@ -138,11 +138,7 @@ if (is_host) {
     sources = [ "build_utils.py" ]
     visibility = [
       ":*",
-      "//build:*",
-      "//build/api:*",
-      "//build/beads/scripts:*",
-      "//build/ninja_implicit_inputs:*",
-      "//build/tui:*",
+      "//build/*",
     ]
     enable_mypy = false
   }

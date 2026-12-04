@@ -1324,7 +1324,9 @@ class CompareGnAndBazelCommandsForTest(unittest.TestCase):
         with mock.patch.object(
             compare_utils, "query_ninja_and_bazel_commands"
         ) as mock_query:
-            mock_query.return_value = ({}, {})
+            empty_gn: dict[str, str] = {}
+            empty_bazel: dict[ConfiguredBazelLabel, str] = {}
+            mock_query.return_value = (empty_gn, empty_bazel)
             results = compare_gn_and_bazel_commands_for([], self.bazel_paths)
 
         self.assertEqual(results, [])
@@ -1568,8 +1570,9 @@ class CompareGnAndBazelCommandsForTest(unittest.TestCase):
         with mock.patch.object(
             compare_utils, "query_ninja_and_bazel_commands"
         ) as mock_query:
+            empty_gn: dict[str, str] = {}
             mock_query.return_value = (
-                {},
+                empty_gn,
                 {query.bazel: bazel_cmd},
             )
             results = compare_gn_and_bazel_commands_for(
@@ -1598,7 +1601,8 @@ class CompareGnAndBazelCommandsForTest(unittest.TestCase):
         with mock.patch.object(
             compare_utils, "query_ninja_and_bazel_commands"
         ) as mock_query:
-            mock_query.return_value = ({query.gn: gn_cmd}, {})
+            empty_bazel: dict[ConfiguredBazelLabel, str] = {}
+            mock_query.return_value = ({query.gn: gn_cmd}, empty_bazel)
             results = compare_gn_and_bazel_commands_for(
                 [query], self.bazel_paths
             )
@@ -1624,7 +1628,9 @@ class CompareGnAndBazelCommandsForTest(unittest.TestCase):
         with mock.patch.object(
             compare_utils, "query_ninja_and_bazel_commands"
         ) as mock_query:
-            mock_query.return_value = ({}, {})
+            empty_gn: dict[str, str] = {}
+            empty_bazel: dict[ConfiguredBazelLabel, str] = {}
+            mock_query.return_value = (empty_gn, empty_bazel)
             results = compare_gn_and_bazel_commands_for(
                 [query], self.bazel_paths
             )
@@ -1701,7 +1707,9 @@ class CompareGnAndBazelCommandsForTest(unittest.TestCase):
         with mock.patch.object(
             compare_utils, "query_ninja_and_bazel_commands"
         ) as mock_query:
-            mock_query.return_value = ({}, {})
+            empty_gn: dict[str, str] = {}
+            empty_bazel: dict[ConfiguredBazelLabel, str] = {}
+            mock_query.return_value = (empty_gn, empty_bazel)
             compare_gn_and_bazel_commands_for(
                 [query], self.bazel_paths, read_response_files=True
             )
