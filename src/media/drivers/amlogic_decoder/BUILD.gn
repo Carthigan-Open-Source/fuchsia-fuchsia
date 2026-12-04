@@ -146,7 +146,6 @@ if (target_cpu == "arm64") {
       "//sdk/lib/fit",
       "//sdk/lib/fit-promise",
       "//sdk/lib/memory_barriers",
-      "//src/devices/bind/fuchsia.amlogic.platform:fuchsia.amlogic.platform_cpp",
       "//src/devices/lib/driver",
       "//src/lib/ddk",
       "//src/lib/ddktl",

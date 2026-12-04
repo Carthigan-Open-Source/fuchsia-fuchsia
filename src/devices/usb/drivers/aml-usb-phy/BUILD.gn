@@ -18,10 +18,7 @@ driver_bind_rules("aml_usb_phy_bind") {
   dml_label = ":aml-usb-phy-dml"
   bind_output = "aml-usb-phy.bindbc"
   tests = "meta/test_bind.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 bazel_driver_package("bazel_package") {

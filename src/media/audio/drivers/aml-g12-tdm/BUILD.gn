@@ -104,10 +104,7 @@ driver_bind_rules("aml-g12-tdm-dai-bind") {
   dml_label = ":aml-g12-tdm-dai-dml"
   bind_output = "aml-g12-tdm-dai.bindbc"
   tests = "meta/tests-dai.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 source_set("aml-g12-tdm-dai-source") {
@@ -193,10 +190,7 @@ driver_bind_rules("aml-g12-composite-bind") {
   dml_label = ":aml-g12-composite-dml"
   bind_output = "aml-g12-composite.bindbc"
   tests = "meta/tests-composite.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 bazel_fuchsia_test_package("aml-g12-composite-test") {

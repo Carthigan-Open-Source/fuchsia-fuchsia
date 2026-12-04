@@ -17,7 +17,6 @@
 #include <lib/zircon-internal/align.h>
 #include <stdlib.h>
 
-#include <bind/fuchsia/amlogic/platform/cpp/bind.h>
 #include <bind/fuchsia/cpp/bind.h>
 #include <soc/aml-common/aml-registers.h>
 #include <usb/cdc.h>

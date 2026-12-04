@@ -31,10 +31,7 @@ driver_bind_rules("aml-gpio-bind") {
   dml_label = ":aml-gpio-dml"
   bind_output = "aml-gpio.bindbc"
   tests = "meta/bind-tests.json"
-  deps = [
-    "//src/devices/bind/fuchsia",
-    "//src/devices/bind/fuchsia.amlogic.platform",
-  ]
+  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 bazel_fuchsia_test_package("aml-gpio-test") {

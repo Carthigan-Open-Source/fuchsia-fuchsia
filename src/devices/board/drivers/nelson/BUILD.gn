@@ -108,7 +108,6 @@ fuchsia_cc_driver("nelson-module-driver") {
     "//sdk/lib/driver/outgoing/cpp",
     "//src/connectivity/openthread/lib/ot-radio",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/bind/fuchsia.amlogic.platform:fuchsia.amlogic.platform_cpp",
     "//src/devices/bind/fuchsia.sdio:fuchsia.sdio_cpp",
     "//src/devices/lib/amlogic",
     "//src/devices/lib/broadcom",

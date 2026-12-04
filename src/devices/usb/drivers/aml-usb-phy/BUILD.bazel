@@ -28,7 +28,6 @@ fuchsia_driver_bind_bytecode(
     rules = ":aml-usb-phy-metadata_bind",
     deps = [
         "@fuchsia_sdk//bind/fuchsia",
-        "@fuchsia_sdk//bind/fuchsia.amlogic.platform",
     ],
 )
 
@@ -56,7 +55,6 @@ fx_cc_library(
     deps = [
         ":aml-usb-phy-metadata",
         "//src/devices/lib/amlogic",
-        "@fuchsia_sdk//bind/fuchsia.amlogic.platform:fuchsia.amlogic.platform_cc",
         "@fuchsia_sdk//bind/fuchsia:fuchsia_cc",
         "@fuchsia_sdk//fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
         "@fuchsia_sdk//fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
