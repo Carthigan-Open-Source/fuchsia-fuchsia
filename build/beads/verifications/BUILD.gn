@@ -101,9 +101,16 @@ if (is_host) {
 
   python_build_time_tests("verify_package_cutover_test") {
     tests = [ "verify_package_cutover_test.py" ]
-    deps = [ ":verify_package_cutover_lib" ]
+    deps = [
+      ":verify_package_cutover_lib",
+
+      # A swap journal is recovered by the tests_json_parity machinery
+      # (its Python modules opt out of mypy via :checks).
+      "//build/beads/planter/machinery/checks",
+    ]
     inputs = [
       "//build/beads/planter/machinery/checks/cutover_consistency.sh",
+      "//build/beads/planter/machinery/checks/tests_json_parity.sh",
       "CUTOVER_NORMALIZATIONS.md",
       "cutover_categories.json",
       "cutover_normalizations.json",

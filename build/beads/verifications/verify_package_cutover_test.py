@@ -3,14 +3,17 @@
 # found in the LICENSE file.
 
 import argparse
+import fcntl
 import io
 import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import typing as T
 import unittest
 from unittest import mock
@@ -1422,6 +1425,169 @@ GN_BUILD = 'fuchsia_package("pkg") {\n  package_name = "snapshot"\n}\n'
 BAZEL_PKG = 'fx_package(name = "pkg", package_name = "snapshot")\n'
 
 
+class BaseSwapTest(unittest.TestCase):
+    """BaseSwap on a tiny git repo."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = self.tmp.name
+        self.addCleanup(self.tmp.cleanup)
+        self.git("init", "-q")
+        self.write("a/f.txt", "base")
+        self.write("a/gone.txt", "base only")
+        self.git("add", "-A")
+        self.git(
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "base",
+        )
+        self.write("a/f.txt", "changed")
+        os.remove(os.path.join(self.dir, "a/gone.txt"))
+        self.write("b/new.txt", "added")
+        self.paths = ["a/f.txt", "a/gone.txt", "b/new.txt"]
+
+    def git(self, *args: str) -> None:
+        subprocess.check_call(["git", "-C", self.dir] + list(args))
+
+    def write(self, path: str, text: str) -> None:
+        full = os.path.join(self.dir, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as f:
+            f.write(text)
+
+    def read(self, path: str) -> T.Optional[str]:
+        return cu.read_text(os.path.join(self.dir, path))
+
+    def assert_changed_tree(self) -> None:
+        self.assertEqual(
+            [self.read(p) for p in self.paths], ["changed", None, "added"]
+        )
+
+    def test_swap_and_restore(self) -> None:
+        with vpc.BaseSwap(self.dir, "HEAD", self.paths) as swap:
+            self.assertEqual(
+                [self.read(p) for p in self.paths], ["base", "base only", None]
+            )
+            self.assertTrue(os.path.exists(swap.journal))
+        self.assert_changed_tree()
+        self.assertFalse(os.path.exists(swap.journal))
+        self.assertFalse(os.path.exists(swap.backup_dir))
+
+    def test_restores_after_an_exception(self) -> None:
+        with self.assertRaises(RuntimeError):
+            with vpc.BaseSwap(self.dir, "HEAD", self.paths):
+                raise RuntimeError("build crashed")
+        self.assert_changed_tree()
+
+    def test_restores_on_sigterm(self) -> None:
+        with self.assertRaises(SystemExit):
+            with vpc.BaseSwap(self.dir, "HEAD", self.paths):
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(5)  # The handler raises before this ends.
+        self.assert_changed_tree()
+
+    def test_never_overwrites_a_file_edited_during_the_swap(self) -> None:
+        swap = vpc.BaseSwap(self.dir, "HEAD", self.paths)
+        with self.assertRaises(vpc.BaseSwapRestoreError):
+            with swap:
+                self.write("a/f.txt", "edited meanwhile")
+        self.assertEqual(self.read("a/f.txt"), "edited meanwhile")
+        # The others are restored; the journal keeps the conflict.
+        self.assertEqual(self.read("b/new.txt"), "added")
+        with open(swap.journal) as f:
+            self.assertEqual(
+                [e["path"] for e in json.load(f)["paths"]], ["a/f.txt"]
+            )
+        # A pending journal blocks the next swap.
+        with self.assertRaises(vpc.BaseSwapError):
+            with vpc.BaseSwap(self.dir, "HEAD", self.paths):
+                pass
+
+    def test_mode_only_change_survives(self) -> None:
+        path = os.path.join(self.dir, "a/f.txt")
+        self.write("a/f.txt", "base")
+        os.chmod(path, 0o755)
+        with vpc.BaseSwap(self.dir, "HEAD", self.paths):
+            pass
+        self.assertTrue(os.access(path, os.X_OK))
+
+    def test_committed_rename_reverts_its_old_path(self) -> None:
+        # `git diff --name-only` lists only the new path of a rename.
+        self.git("checkout", "-q", "--", ".")
+        self.git("clean", "-qfd")
+        self.git("mv", "a/gone.txt", "a/moved.txt")
+        self.git(
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "mv",
+        )
+        with vpc.BaseSwap(self.dir, "HEAD~1", ["a/moved.txt"]):
+            self.assertEqual(self.read("a/gone.txt"), "base only")
+            self.assertIsNone(self.read("a/moved.txt"))
+        self.assertIsNone(self.read("a/gone.txt"))
+        self.assertEqual(self.read("a/moved.txt"), "base only")
+
+    def test_leaves_unlisted_and_checker_files_alone(self) -> None:
+        self.write("c/unrelated.txt", "edited")
+        self.write("build/beads/checker.py", "edited")
+        self.git("add", "c/unrelated.txt", "build/beads/checker.py")
+        with vpc.BaseSwap(
+            self.dir, "HEAD", self.paths + ["build/beads/checker.py"]
+        ):
+            self.assertEqual(self.read("c/unrelated.txt"), "edited")
+            self.assertEqual(self.read("build/beads/checker.py"), "edited")
+        self.assert_changed_tree()
+
+    def test_busy_parity_lock_is_an_error_not_a_wait(self) -> None:
+        # tests_json_parity holds it while it waits for the build lock.
+        swap = vpc.BaseSwap(self.dir, "HEAD", self.paths)
+        os.makedirs(swap.state_dir, exist_ok=True)
+        with open(os.path.join(swap.state_dir, "lock"), "a+") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+            with self.assertRaises(vpc.BaseSwapError):
+                with swap:
+                    pass
+        self.assert_changed_tree()
+
+    def test_refuses_too_many_files(self) -> None:
+        with mock.patch.object(vpc, "MAX_SWAPPED_PATHS", 2):
+            with self.assertRaises(vpc.BaseSwapError):
+                with vpc.BaseSwap(self.dir, "HEAD", self.paths):
+                    pass
+        self.assert_changed_tree()
+
+    def test_an_interrupted_swap_is_restored_before_checks_read_the_tree(
+        self,
+    ) -> None:
+        # A SIGKILL leaves the journal; static checks call
+        # wait_for_tests_json_parity_restore() first, which restores it.
+        swap = vpc.BaseSwap(self.dir, "HEAD", self.paths)
+        swap.__enter__()
+        for sig, handler in swap._old_handlers.items():
+            signal.signal(sig, handler)
+        assert swap._lock is not None
+        os.close(swap._lock)  # The killed process's lock goes away.
+        self.assertEqual(self.read("a/f.txt"), "base")
+        checks = os.path.join(_DIR, "..", "planter", "machinery", "checks")
+        sys.path.insert(0, checks)
+        self.addCleanup(sys.path.remove, checks)
+        import planter_check_lib as pcl
+
+        path = os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"]
+        with mock.patch.dict(os.environ, {"PATH": path}):
+            pcl.wait_for_tests_json_parity_restore(self.dir)
+        self.assert_changed_tree()
+        self.assertFalse(os.path.exists(swap.journal))
+
+
 class RunDetectedTest(unittest.TestCase):
     """Runs the Planter flow on a tiny git repo with `capture` mocked."""
 
@@ -1453,6 +1619,11 @@ class RunDetectedTest(unittest.TestCase):
         }
         self.env = mock.patch.dict(os.environ, env, clear=True)
         self.env.start()
+        # Each run makes a Checkout that holds the build lock for the life
+        # of the process; a second run in one test would wait for the first.
+        lock = mock.patch.object(vpc.Checkout, "lock")
+        lock.start()
+        self.addCleanup(lock.stop)
 
     def tearDown(self) -> None:
         self.env.stop()
@@ -2648,20 +2819,138 @@ class RunDetectedTest(unittest.TestCase):
         ]
         self.assertEqual((f["file"], f["line"]), ("src/snap/BUILD.bazel", 3))
 
+    def test_final_without_record_compares_with_the_base(self) -> None:
+        # fxr/2027240: the coder skipped phase 1, so there is no record.
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.write("src/snap/BUILD.gn", "")
+        self.write("src/snap/new.txt", "added")
+        seen: list[tuple[str, T.Optional[str], bool]] = []
+
+        def fake_capture(side: str, *a: T.Any, **kw: T.Any) -> T.Any:
+            seen.append(
+                (
+                    side,
+                    cu.read_text(os.path.join(self.dir, "src/snap/BUILD.gn")),
+                    os.path.exists(os.path.join(self.dir, "src/snap/new.txt")),
+                )
+            )
+            if side == "gn":
+                # The binaries come from the working tree's BUILD.bazel.
+                self.assertIn("binaries", kw)
+                return facts(), []
+            return facts(opt="-O0", merkle="p1"), []
+
+        with mock.patch.object(vpc, "capture", side_effect=fake_capture):
+            findings = vpc.run_detected(self.args, [])
+        # The GN package was built with the base files, the Bazel package
+        # with the change; the change is back afterwards.
+        self.assertEqual(seen, [("bazel", "", True), ("gn", GN_BUILD, False)])
+        self.assertEqual(
+            cu.read_text(os.path.join(self.dir, "src/snap/BUILD.gn")), ""
+        )
+        self.assertEqual(
+            cu.read_text(os.path.join(self.dir, "src/snap/new.txt")), "added"
+        )
+        self.assertFalse(
+            os.path.exists(
+                os.path.join(
+                    self.dir, ".git", vpc.SWAP_STATE_DIRNAME, "restore.json"
+                )
+            )
+        )
+        self.assertEqual(
+            self.categories(findings),
+            [
+                "cutover_diff_cmd_flags",
+                "cutover_info_not_covered",
+                "cutover_summary",
+            ],
+        )
+        self.assertIn(
+            "compared live with the GN package built at the change base",
+            findings[-1]["message"],
+        )
+        # Later runs recompare against the record.
+        self.assertTrue(
+            os.path.exists(cu.record_path(self.dir, "snapshot", "pkg"))
+        )
+        findings = self.run_with(None, facts(opt="-O0", merkle="p1"))
+        self.assertIn(
+            "Guard: passed: the Bazel package is unchanged",
+            findings[-1]["message"],
+        )
+
+    def test_base_build_failure_is_one_unverified_note(self) -> None:
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.write("src/snap/BUILD.gn", "")
+        failed = vpc.unverified_finding(
+            "cutover_info_not_compared",
+            "f",
+            "k",
+            "the gn package did not build",
+            "ninja: build stopped: subcommand failed.",
+        )
+
+        def fake_capture(side: str, *a: T.Any, **kw: T.Any) -> T.Any:
+            return (None, [failed]) if side == "gn" else (facts(), [])
+
+        with mock.patch.dict(
+            os.environ, {"PLANTER_CUTOVER_PHASE": "parallel"}
+        ), mock.patch.object(vpc, "capture", side_effect=fake_capture):
+            findings = vpc.run_detected(self.args, [])
+        # Neither capture()'s note nor the phase-1 fallthrough note: one
+        # unverified note, saying why.
+        self.assertEqual(
+            self.categories(findings),
+            ["cutover_info_phase1_missing", "cutover_summary"],
+        )
+        self.assertEqual(
+            findings[0]["reason"],
+            "no phase-1 record; the GN package did not build at the change base",
+        )
+        # The build log stays visible.
+        self.assertIn("ninja: build stopped", findings[0]["message"])
+        self.assertEqual(
+            cu.read_text(os.path.join(self.dir, "src/snap/BUILD.gn")), ""
+        )
+
+    def test_base_swap_restores_after_an_error(self) -> None:
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.write("src/snap/BUILD.gn", "")
+
+        def fake_capture(side: str, *a: T.Any, **kw: T.Any) -> T.Any:
+            if side == "gn":
+                raise RuntimeError("ninja crashed")
+            return facts(), []
+
+        with mock.patch.object(vpc, "capture", side_effect=fake_capture):
+            findings = vpc.run_detected(self.args, [])
+        self.assertIn(
+            "cutover_info_tool_unavailable", self.categories(findings)
+        )
+        self.assertEqual(
+            cu.read_text(os.path.join(self.dir, "src/snap/BUILD.gn")), ""
+        )
+
     def test_final_without_record(self) -> None:
+        self.args.no_build = True
         self.write(
             "src/snap/BUILD.bazel",
             'fx_package(name = "pkg", package_name = "snapshot")\n',
         )
         self.write("src/snap/BUILD.gn", "")
-        findings = self.run_with(None, facts())
+        with mock.patch.object(vpc, "BaseSwap") as swap:
+            findings = self.run_with(None, facts())
+        swap.assert_not_called()
         self.assertEqual(
             self.categories(findings),
             ["cutover_info_phase1_missing", "cutover_summary"],
         )
+        self.assertEqual(findings[0]["reason"], "no phase-1 record")
         self.assertIn("unverified", findings[-1]["message"])
 
     def test_phase_env_override(self) -> None:
+        self.args.no_build = True
         self.write(
             "src/snap/BUILD.bazel",
             'fx_package(name = "pkg", package_name = "snapshot")\n',

@@ -45,7 +45,10 @@ Cutover phases (see //build/beads/planter/machinery/prompts/coder.md):
             `cutover_diff_guard`, which needs a verdict. A record from
             before version 2 has no GN facts: its findings are reported again
             and the Bazel `meta.far` merkle is compared with the recorded one
-            (the guard, `cutover_diff_guard`).
+            (the guard, `cutover_diff_guard`). Without a record, the changed
+            files are temporarily reverted to the change base to build the
+            GN package there (see BaseSwap), the packages are compared live,
+            and the result is recorded as phase 1 would.
 
 Examples:
 
@@ -59,15 +62,20 @@ Examples:
 """
 
 import argparse
+import base64
 import fcntl
+import hashlib
 import itertools
 import json
 import os
 import pathlib
 import re
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 import typing as T
 
@@ -227,7 +235,12 @@ class Checkout:
                 text=True,
                 errors="replace",
             )
-            rc, log_text = p.returncode, p.stdout
+            if p.returncode:
+                # The regenerator's own inputs can be gone, e.g. after the
+                # tree moved between revisions (BaseSwap): generate afresh.
+                rc, log_text = self.run(["--dir", out, "gen"])
+            else:
+                rc, log_text = p.returncode, p.stdout
         if rc:
             raise RuntimeError(
                 f"gn gen for {cpu} failed: "
@@ -314,6 +327,380 @@ class Checkout:
             info.strip().splitlines()[-1] if rc == 0 and info.strip() else ""
         )
         return os.path.join(self.execroot, rel) if rel and self.execroot else ""
+
+
+# ---------------------------------------------------------------------------
+# Change base swap
+# ---------------------------------------------------------------------------
+
+# The swap keeps its journal where tests_json_parity keeps the journal of its
+# own reversion to the change base, in the same format, so that what already
+# recovers an interrupted parity run also recovers an interrupted swap:
+# planter_check_lib.wait_for_tests_json_parity_restore() (static checks wait
+# for it or run the restore) and tests_json_parity.sh's restore_from_journal().
+SWAP_STATE_DIRNAME = "planter-tests-json-parity"
+# As tests_json_parity's MAX_REVERTED_PATHS.
+MAX_SWAPPED_PATHS = 2000
+# Planter's checks and machinery (this file included) are never reverted.
+SWAP_SKIPPED_PREFIX = "build/beads/"
+
+
+class BaseSwapError(Exception):
+    """The working tree could not be swapped to the change base."""
+
+
+class BaseSwapRestoreError(BaseSwapError):
+    """Some swapped files could not be restored; the journal keeps them."""
+
+
+def _path_state(path: str) -> str:
+    """What is at `path`, as tests_json_parity.sh's state() records it."""
+    if os.path.islink(path):
+        return "link:" + os.readlink(path)
+    if os.path.isfile(path):
+        with open(path, "rb") as f:
+            return "file:" + hashlib.sha256(f.read()).hexdigest()
+    if os.path.isdir(path):
+        return "dir"
+    return "absent"
+
+
+def _written_state(content: T.Optional[bytes], mode: str) -> str:
+    """The _path_state() that writing git `content` with `mode` leaves."""
+    if content is None:
+        return "absent"
+    if mode == "120000":
+        return "link:" + content.decode(errors="surrogateescape")
+    return "file:" + hashlib.sha256(content).hexdigest()
+
+
+def _atomic_write(dst: str, data: bytes, mode: int = 0o644) -> None:
+    """Replaces `dst` through a sibling temporary file, never truncating it."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst), prefix=".planter-cut.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, dst)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+
+
+def _atomic_symlink(dst: str, target: str) -> None:
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = f"{dst}.planter-cut-{os.getpid()}"
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    os.symlink(target, tmp)
+    os.replace(tmp, dst)
+
+
+class BaseSwap:
+    """Temporarily writes the change base version of the changed files.
+
+    The final phase without a phase-1 record builds the GN package as it was
+    at the change base. Copying the tree elsewhere would need a cold out dir,
+    so this rewrites the changed files in place, under the workdir build
+    lock that the caller holds, and restores them on exit: on success,
+    exceptions, SIGTERM, SIGHUP and SIGINT. HEAD and the index never move.
+    The originals are backed up in the tests_json_parity journal first, so
+    a SIGKILL leaves them for the next check run to restore before any check
+    reads the tree.
+
+    Like tests_json_parity, it skips submodules and nested repositories,
+    refuses more than MAX_SWAPPED_PATHS files or a path that would replace a
+    directory or go through a symlink, probes that the checkout and git dir
+    accept writes, and never overwrites a file that changed after the swap
+    wrote it.
+    """
+
+    def __init__(self, workdir: str, base: str, paths: T.Sequence[str]):
+        self.workdir = os.path.abspath(workdir)
+        self.base = base
+        self.paths = sorted(
+            {
+                p
+                for p in paths
+                if p and not os.path.isabs(p) and ".." not in p.split("/")
+            }
+        )
+        gdir = cu.git(self.workdir, ["rev-parse", "--absolute-git-dir"])
+        if not gdir:
+            raise BaseSwapError(f"{self.workdir} is not a git checkout")
+        self.state_dir = os.path.join(gdir, SWAP_STATE_DIRNAME)
+        self.journal = os.path.join(self.state_dir, "restore.json")
+        self.backup_dir = os.path.join(self.state_dir, "backup")
+        self._lock: T.Optional[int] = None
+        self._entries: list[dict[str, T.Any]] = []
+        self._old_handlers: dict[int, T.Any] = {}
+
+    def _base_entries(self) -> dict[str, tuple[str, str]]:
+        """{path: (mode, blob)} for the paths that exist at the base."""
+        out: dict[str, tuple[str, str]] = {}
+        for i in range(0, len(self.paths), 500):
+            listing = self._git(
+                "ls-tree", "-z", self.base, "--", *self.paths[i : i + 500]
+            )
+            for rec in listing.decode(errors="surrogateescape").split("\0"):
+                if rec:
+                    meta, rel = rec.split("\t", 1)
+                    mode, _, blob = meta.split()
+                    out[rel] = (mode, blob)
+        return out
+
+    def _blob(self, blob: str) -> bytes:
+        return self._git("cat-file", "blob", blob)
+
+    def _conflicts(self, rel: str) -> bool:
+        """Whether writing `rel` would replace a directory or go through a
+        symlink (as tests_json_parity's path_conflict())."""
+        full = os.path.join(self.workdir, rel)
+        if os.path.isdir(full) and not os.path.islink(full):
+            return True
+        d = os.path.dirname(rel)
+        while d:
+            a = os.path.join(self.workdir, d)
+            if os.path.islink(a) or (
+                os.path.lexists(a) and not os.path.isdir(a)
+            ):
+                return True
+            d = os.path.dirname(d)
+        return False
+
+    def _probe(self, dirs: T.Iterable[str]) -> None:
+        for d in dirs:
+            try:
+                fd, probe = tempfile.mkstemp(
+                    dir=d, prefix=".planter-write-probe."
+                )
+                with os.fdopen(fd, "wb") as f:
+                    f.write(b"planter-write-probe\n")
+                os.unlink(probe)
+            except OSError as e:
+                raise BaseSwapError(f"{d} does not accept writes ({e})") from e
+
+    def _write_journal(self) -> None:
+        _atomic_write(
+            self.journal,
+            json.dumps({"paths": self._entries}).encode(),
+            0o600,
+        )
+
+    def __enter__(self) -> T.Self:
+        os.makedirs(self.state_dir, exist_ok=True)
+        # tests_json_parity's lock: concurrent checks see the reversion as
+        # active instead of recovering it from under this process. Never
+        # wait for it: tests_json_parity holds it while it waits for the
+        # workdir build lock, which the caller holds.
+        self._lock = os.open(
+            os.path.join(self.state_dir, "lock"), os.O_CREAT | os.O_RDWR, 0o644
+        )
+        try:
+            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(self._lock)
+            self._lock = None
+            raise BaseSwapError(
+                "tests_json_parity is reverting the working tree"
+            ) from None
+        try:
+            self._swap()
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def _git(self, *args: str) -> bytes:
+        """Runs git in the workdir; raises BaseSwapError on failure."""
+        p = subprocess.run(
+            ["git", "-C", self.workdir, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if p.returncode:
+            raise BaseSwapError(
+                f"git {args[0]} failed: "
+                + p.stderr.decode(errors="replace").strip()
+            )
+        return p.stdout
+
+    def _rename_sources(self) -> list[str]:
+        """The old paths of the listed paths that the change renamed: a
+        changed-files list names only the new path of a rename."""
+        fields = (
+            self._git("diff", "--name-status", "-M", "-z", self.base, "--")
+            .decode(errors="surrogateescape")
+            .split("\0")
+        )
+        listed = set(self.paths)
+        out = []
+        i = 0
+        while i < len(fields) and fields[i]:
+            status = fields[i]
+            if status[:1] in ("R", "C"):
+                old, new = fields[i + 1], fields[i + 2]
+                if status[:1] == "R" and new in listed:
+                    out.append(old)
+                i += 3
+            else:
+                i += 2
+        return out
+
+    def _swap(self) -> None:
+        if os.path.exists(self.journal):
+            raise BaseSwapError(
+                f"an interrupted reversion of the working tree is pending in "
+                f"{self.journal}; the next check run restores it"
+            )
+        self.paths = sorted(set(self.paths) | set(self._rename_sources()))
+        base = self._base_entries()
+        paths = [
+            p
+            for p in self.paths
+            if base.get(p, ("",))[0] != "160000"
+            and not os.path.isdir(os.path.join(self.workdir, p, ".git"))
+            # Never this checker or Planter's machinery: they run meanwhile.
+            and not p.startswith(SWAP_SKIPPED_PREFIX)
+        ]
+        if len(paths) > MAX_SWAPPED_PATHS:
+            raise BaseSwapError(
+                f"the change touches {len(paths)} files (more than "
+                f"{MAX_SWAPPED_PATHS})"
+            )
+        conflicts = [p for p in paths if self._conflicts(p)]
+        if conflicts:
+            raise BaseSwapError(
+                "reverting would replace a directory or follow a symlink: "
+                + ", ".join(conflicts[:5])
+            )
+        self._probe([self.state_dir, self.workdir])
+        writes: dict[str, tuple[T.Optional[bytes], str]] = {}
+        for p in paths:
+            mode, blob = base.get(p, ("", ""))
+            content = self._blob(blob) if blob else None
+            if content is not None and _path_state(
+                os.path.join(self.workdir, p)
+            ) == _written_state(content, mode):
+                # Same content (e.g. a mode-only change): the restore
+                # could not tell it apart, so leave it alone.
+                continue
+            writes[p] = (content, mode)
+        # Back up the originals and journal them before touching any file.
+        shutil.rmtree(self.backup_dir, ignore_errors=True)
+        for p, (content, mode) in writes.items():
+            full = os.path.join(self.workdir, p)
+            written = _written_state(content, mode)
+            entry: dict[str, T.Any] = {
+                "path": p,
+                "backup_state": _path_state(full),
+                "written_states": [written],
+            }
+            if entry["backup_state"] != "absent":
+                dst = os.path.join(self.backup_dir, p)
+                if os.path.islink(full):
+                    _atomic_symlink(dst, os.readlink(full))
+                else:
+                    with open(full, "rb") as f:
+                        data = f.read()
+                    _atomic_write(
+                        dst, data, os.stat(full).st_mode & 0o777 or 0o644
+                    )
+                    if len(data) <= 2 * 1024 * 1024:
+                        entry["backup_b64"] = base64.b64encode(data).decode()
+            self._entries.append(entry)
+        self._write_journal()
+        self._trap_signals()
+        for p, (content, mode) in writes.items():
+            full = os.path.join(self.workdir, p)
+            if content is None:
+                continue
+            if mode == "120000":
+                _atomic_symlink(full, content.decode(errors="surrogateescape"))
+            else:
+                _atomic_write(
+                    full, content, 0o755 if mode == "100755" else 0o644
+                )
+        for p, (content, _) in writes.items():
+            if content is None:
+                full = os.path.join(self.workdir, p)
+                if os.path.islink(full) or os.path.isfile(full):
+                    os.unlink(full)
+        log(f"reverted {len(writes)} changed files to {self.base}")
+
+    def _trap_signals(self) -> None:
+        def stop(signum: int, frame: T.Any) -> None:
+            # Unwinds through __exit__, which restores the tree.
+            raise SystemExit(128 + signum)
+
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            try:
+                self._old_handlers[sig] = signal.signal(sig, stop)
+            except ValueError:  # Not the main thread.
+                pass
+
+    def restore(self) -> None:
+        """Restores the originals; raises BaseSwapRestoreError on a conflict."""
+        conflicts = []
+        for e in self._entries:
+            full = os.path.join(self.workdir, e["path"])
+            now = _path_state(full)
+            backup = e["backup_state"]
+            if now == backup:
+                continue
+            if now not in e["written_states"]:
+                # Edited after the swap wrote it: never overwrite.
+                conflicts.append(e)
+                continue
+            if backup == "absent":
+                if os.path.islink(full) or os.path.isfile(full):
+                    os.unlink(full)
+                d = os.path.dirname(full)
+                while d.startswith(self.workdir + os.sep):
+                    try:
+                        os.rmdir(d)
+                    except OSError:
+                        break
+                    d = os.path.dirname(d)
+                continue
+            src = os.path.join(self.backup_dir, e["path"])
+            if os.path.islink(src):
+                _atomic_symlink(full, os.readlink(src))
+            elif os.path.isfile(src):
+                with open(src, "rb") as f:
+                    data = f.read()
+                _atomic_write(full, data, os.stat(src).st_mode & 0o777 or 0o644)
+            elif e.get("backup_b64"):
+                _atomic_write(full, base64.b64decode(e["backup_b64"]))
+            else:
+                conflicts.append(e)
+        if conflicts:
+            self._entries = conflicts
+            self._write_journal()
+            raise BaseSwapRestoreError(
+                "could not restore "
+                + ", ".join(e["path"] for e in conflicts)
+                + f"; the originals are in {self.backup_dir}, listed in {self.journal}"
+            )
+        if os.path.exists(self.journal):
+            os.unlink(self.journal)
+        shutil.rmtree(self.backup_dir, ignore_errors=True)
+        self._entries = []
+
+    def __exit__(self, *exc: T.Any) -> None:
+        try:
+            if self._entries:
+                self.restore()
+                log(f"restored the changed files after building at {self.base}")
+        finally:
+            for sig, handler in self._old_handlers.items():
+                signal.signal(sig, handler)
+            self._old_handlers = {}
+            if self._lock is not None:
+                fcntl.flock(self._lock, fcntl.LOCK_UN)
+                os.close(self._lock)
+                self._lock = None
 
 
 def cpu_args(args_gn: str, from_cpu: str, to_cpu: str) -> str:
@@ -784,8 +1171,12 @@ def capture(
     build: bool,
     tier: str,
     hint_rev: T.Optional[str] = None,
+    binaries: T.Optional[dict[str, dict[str, T.Any]]] = None,
 ) -> tuple[T.Optional[dict[str, T.Any]], list[dict[str, T.Any]]]:
-    """Builds one side and returns (facts, info findings)."""
+    """Builds one side and returns (facts, info findings).
+
+    `binaries` (from bazel_binaries()) replaces reading the Bazel package's
+    BUILD.bazel, e.g. while BaseSwap has reverted it."""
     infos: list[dict[str, T.Any]] = []
     file = f"{cu.label_dir(bazel_label)}/BUILD.bazel"
     if build:
@@ -837,7 +1228,8 @@ def capture(
     facts["label"] = label
     facts["manifest"] = manifest
     if tier == "quick":
-        binaries = bazel_binaries(checkout.workdir, bazel_label, hint_rev)
+        if binaries is None:
+            binaries = bazel_binaries(checkout.workdir, bazel_label, hint_rev)
         facts["own_binaries"] = sorted(
             p
             for p, e in facts["blobs"].items()
@@ -1205,7 +1597,15 @@ def run_detected(
         out: list[dict[str, T.Any]] = []
         try:
             _run_cutover(
-                c, args, checkout, base, build, normalizations, out, phase
+                c,
+                args,
+                checkout,
+                base,
+                build,
+                normalizations,
+                out,
+                phase,
+                changed,
             )
         except Exception as e:  # Keep this cutover's partial results.
             log(f"internal error on {c.package_name}: {e!r}")
@@ -1394,8 +1794,13 @@ def _run_cutover(
     normalizations: list[dict[str, T.Any]],
     findings: list[dict[str, T.Any]],
     phase: str,
+    changed: T.Sequence[str],
 ) -> None:
-    """Runs the parallel or final phase for one cutover, appending findings."""
+    """Runs the parallel or final phase for one cutover, appending findings.
+
+    `changed` lists the changed files, which the final phase reverts to the
+    change base when it has no phase-1 record.
+    """
     file = c.bazel_build_file
     repro = f"PLANTER_CUTOVER_PHASE={phase} build/beads/verifications/verify_package_cutover.py --base {base}"
     rpath = cu.record_path(checkout.workdir, c.package_name, c.bazel_target)
@@ -1403,16 +1808,10 @@ def _run_cutover(
     log(
         f"cutover {c.package_name}: {c.gn_label} -> {c.bazel_label} ({phase}); record {rpath}"
     )
-    if phase == "parallel" and not c.gn_exists:
-        findings.append(
-            unverified_finding(
-                "cutover_info_phase1_missing",
-                file,
-                c.key,
-                "the GN package no longer exists in phase 1",
-                f"[{c.key}] PLANTER_CUTOVER_PHASE=parallel, but the GN package {c.gn_label} no longer exists; running the final phase.",
-            )
-        )
+    # Reported only when the final phase can't compare at all (no record
+    # and builds skipped); otherwise its comparison or its own note stands.
+    fell_through = phase == "parallel" and not c.gn_exists
+    if fell_through:
         phase = "final"
     if phase == "parallel":
         if build:
@@ -1456,22 +1855,16 @@ def _run_cutover(
         findings += diff_findings
         findings += not_covered_findings(gn, bazel, file, args.tier)
         if build:
-            cu.write_record(
-                rpath,
+            _write_phase1_record(
                 c,
+                checkout,
+                rpath,
+                gn,
                 bazel,
                 diff_findings,
                 applied,
+                counts,
                 base_sha,
-                bazel.get("manifest"),
-                checkout.workdir,
-                checkout.package_cpu,
-                {
-                    "counts": counts,
-                    "not_covered": command_coverage_gaps(gn, bazel),
-                },
-                gn_facts=gn,
-                build_cpu=checkout.build_cpu,
             )
             guard = f"phase-1 record written (Bazel meta.far {bazel['meta_far_merkle'][:16]})"
         else:
@@ -1493,6 +1886,32 @@ def _run_cutover(
         return
     record = find_record(c, checkout.workdir, rpath)
     if record is None:
+        if build:
+            _final_from_base(
+                c,
+                args,
+                checkout,
+                base,
+                base_sha,
+                rpath,
+                normalizations,
+                findings,
+                phase,
+                repro,
+                changed,
+            )
+            return
+        # Without builds, the GN package can't be built at the base.
+        if fell_through:
+            findings.append(
+                unverified_finding(
+                    "cutover_info_phase1_missing",
+                    file,
+                    c.key,
+                    "the GN package no longer exists in phase 1",
+                    f"[{c.key}] PLANTER_CUTOVER_PHASE=parallel, but the GN package {c.gn_label} no longer exists; running the final phase.",
+                )
+            )
         findings.append(
             unverified_finding(
                 "cutover_info_phase1_missing",
@@ -1640,6 +2059,222 @@ def _run_cutover(
             applied,
             command_coverage_gaps(gn, bazel),
             recompare_note(record, bazel, base_sha, new_keys),
+            repro,
+            file,
+            package_arch=checkout.package_cpu,
+        )
+    )
+
+
+def _write_phase1_record(
+    c: cu.Cutover,
+    checkout: Checkout,
+    rpath: str,
+    gn: dict[str, T.Any],
+    bazel: dict[str, T.Any],
+    diff_findings: list[dict[str, T.Any]],
+    applied: dict[str, int],
+    counts: dict[str, T.Any],
+    base_sha: str,
+) -> None:
+    cu.write_record(
+        rpath,
+        c,
+        bazel,
+        diff_findings,
+        applied,
+        base_sha,
+        bazel.get("manifest"),
+        checkout.workdir,
+        checkout.package_cpu,
+        {
+            "counts": counts,
+            "not_covered": command_coverage_gaps(gn, bazel),
+        },
+        gn_facts=gn,
+        build_cpu=checkout.build_cpu,
+    )
+
+
+class BaseCapture(T.NamedTuple):
+    """What capture_gn_at_base() built."""
+
+    # {label: facts, or None when it did not build at the base}.
+    facts: dict[str, T.Optional[dict[str, T.Any]]]
+    # Info findings from the captures (not their not-compared notes).
+    infos: list[dict[str, T.Any]]
+    # Why the working tree could not be reverted, or "".
+    swap_error: str
+    # {label: why it did not build, with the build log tail}.
+    failures: dict[str, str]
+
+
+def capture_gn_at_base(
+    checkout: Checkout,
+    base: str,
+    changed: T.Sequence[str],
+    labels: T.Sequence[str],
+    bazel_label: str,
+    tier: str,
+) -> BaseCapture:
+    """Builds GN packages as they were at the change base.
+
+    Reverts the changed files to `base` (BaseSwap) and captures each label.
+    The Bazel package's binaries are read from the working tree first, since
+    its BUILD.bazel may not exist at the base. The captures' own
+    not-compared notes are left out (their text is in `failures`): the
+    caller reports one note per cutover.
+    """
+    binaries = bazel_binaries(checkout.workdir, bazel_label)
+    checkout.lock()
+    out: dict[str, T.Optional[dict[str, T.Any]]] = {}
+    infos: list[dict[str, T.Any]] = []
+    failures: dict[str, str] = {}
+    # The other CPU's analysis-only out dir must regenerate for the
+    # reverted BUILD files, and again after the restore.
+    checkout._fresh_cpu_dirs.clear()
+    try:
+        with BaseSwap(checkout.workdir, base, changed):
+            for label in labels:
+                facts, label_infos = capture(
+                    "gn",
+                    checkout,
+                    label,
+                    bazel_label,
+                    True,
+                    tier,
+                    binaries=binaries,
+                )
+                out[label] = facts
+                for f in label_infos:
+                    if f["category"] == "cutover_info_not_compared":
+                        failures[label] = f["message"]
+                    else:
+                        infos.append(f)
+    except BaseSwapRestoreError:
+        raise
+    except BaseSwapError as e:
+        # Only reverting raises it, before anything was built.
+        return BaseCapture({}, infos, str(e), {})
+    finally:
+        checkout._fresh_cpu_dirs.clear()
+    return BaseCapture(out, infos, "", failures)
+
+
+def _final_from_base(
+    c: cu.Cutover,
+    args: argparse.Namespace,
+    checkout: Checkout,
+    base: str,
+    base_sha: str,
+    rpath: str,
+    normalizations: list[dict[str, T.Any]],
+    findings: list[dict[str, T.Any]],
+    phase: str,
+    repro: str,
+    changed: T.Sequence[str],
+) -> None:
+    """The final phase without a phase-1 record.
+
+    Builds the Bazel package, then the GN package at the change base, and
+    compares them as phase 1 would have, writing the record that phase 1
+    would have written so that later runs recompare against it.
+    """
+    file = c.bazel_build_file
+    bazel, infos = capture(
+        "bazel",
+        checkout,
+        c.bazel_package_label,
+        c.bazel_label,
+        True,
+        args.tier,
+    )
+    findings += infos
+    if bazel is None:
+        # capture() reported why; nothing to compare the GN package with.
+        findings.append(
+            summary_finding(
+                c,
+                phase,
+                not_compared("build failed"),
+                {},
+                command_coverage_gaps(None, None),
+                "not run (the Bazel package did not build)",
+                repro,
+                file,
+                package_arch=checkout.package_cpu,
+            )
+        )
+        return
+    base_capture = capture_gn_at_base(
+        checkout, base, changed, [c.gn_label], c.bazel_label, args.tier
+    )
+    findings += base_capture.infos
+    swap_error = base_capture.swap_error
+    gn = base_capture.facts.get(c.gn_label)
+    if gn is None:
+        if swap_error:
+            reason = (
+                "no phase-1 record; the changed files could not be reverted "
+                "to the change base"
+            )
+            detail = (
+                f"reverting the changed files to {base} failed: {swap_error}"
+            )
+        else:
+            reason = "no phase-1 record; the GN package did not build at the change base"
+            detail = f"the GN package did not build at {base}"
+        # The only unverified note for this cutover: it says why (a
+        # fallthrough from phase 1 is not reported on top of it).
+        build_log = base_capture.failures.get(c.gn_label, "")
+        findings.append(
+            unverified_finding(
+                "cutover_info_phase1_missing",
+                file,
+                c.key,
+                reason,
+                f"[{c.key}] No phase-1 record at {rpath}, and {detail}, so the Bazel package "
+                f"was not compared with the GN package {c.gn_label}."
+                + (f"\n{build_log}" if build_log else ""),
+            )
+        )
+        findings.append(
+            summary_finding(
+                c,
+                phase,
+                not_compared("no phase-1 record"),
+                {},
+                command_coverage_gaps(None, None),
+                f"unverified ({reason})",
+                repro,
+                file,
+                package_arch=checkout.package_cpu,
+            )
+        )
+        return
+    diff_findings, applied, counts = compare(
+        gn,
+        bazel,
+        normalizations,
+        file,
+        c.key,
+        make_anchor(checkout.workdir, c),
+    )
+    findings += diff_findings
+    findings += not_covered_findings(gn, bazel, file, args.tier)
+    _write_phase1_record(
+        c, checkout, rpath, gn, bazel, diff_findings, applied, counts, base_sha
+    )
+    findings.append(
+        summary_finding(
+            c,
+            phase,
+            counts,
+            applied,
+            command_coverage_gaps(gn, bazel),
+            "compared live with the GN package built at the change base (no "
+            "phase-1 record); phase-1 record written (Bazel meta.far "
+            f"{bazel['meta_far_merkle'][:16]})",
             repro,
             file,
             package_arch=checkout.package_cpu,

@@ -26,7 +26,10 @@ set -uo pipefail
 #             with the recorded GN package again, noting whether it changed
 #             since phase 1. Records from before version 2 have no GN facts:
 #             re-emit their findings and check that the Bazel meta.far merkle
-#             still matches phase 1 (guard).
+#             still matches phase 1 (guard). Without a record, the changed
+#             files are temporarily reverted to the change base (journaled
+#             like tests_json_parity's reversion) to build the GN package
+#             there, and the packages are compared and recorded live.
 #
 # Records live in PLANTER_CUTOVER_RECORD_DIR (an absolute path) when it is
 # set (Planter keeps that directory per task and restores it before each
