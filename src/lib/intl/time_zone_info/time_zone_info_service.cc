@@ -10,9 +10,8 @@
 #include <cmath>
 #include <limits>
 
-#include <src/lib/icu_data/cpp/icu_data.h>
-
 #include "src/lib/fostr/fidl/fuchsia/intl/formatting.h"
+#include "src/lib/icu_data/cpp/icu_data.h"
 #include "src/lib/intl/time_zone_info/icu_headers.h"
 
 namespace intl {

@@ -23,8 +23,8 @@
 #include <utility>
 #include <vector>
 
-#include <src/lib/ui/flatland-frame-scheduling/src/simple_present.h>
-#include <src/ui/testing/util/fidl_cpp_helpers.h>
+#include "src/lib/ui/flatland-frame-scheduling/src/simple_present.h"
+#include "src/ui/testing/util/fidl_cpp_helpers.h"
 
 namespace touch_flatland_client {
 

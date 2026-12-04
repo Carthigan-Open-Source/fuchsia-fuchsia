@@ -12,10 +12,9 @@
 #include <lib/fidl/cpp/binding_set.h>
 #include <lib/fpromise/result.h>
 #include <lib/inspect/component/cpp/component.h>
+#include <lib/sys/cpp/component_context.h>
 
 #include <queue>
-
-#include <sdk/lib/sys/cpp/component_context.h>
 
 namespace intl {
 

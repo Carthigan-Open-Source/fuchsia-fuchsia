@@ -24,7 +24,7 @@
 
 #include <utility>
 
-#include <src/ui/testing/util/fidl_cpp_helpers.h>
+#include "src/ui/testing/util/fidl_cpp_helpers.h"
 
 namespace ui_testing {
 
@@ -60,33 +60,31 @@ void PortableUITest::SetUpRealmBase() {
   realm_builder_.AddChild(kTestUIStack, GetTestUIStackUrl());
 
   // Route base system services to flutter and the test UI stack.
-  realm_builder_.AddRoute(Route{
-      .capabilities = {Protocol{fidl::DiscoverableProtocolName<fuchsia_logger::LogSink>},
-                       Dictionary{"diagnostics"},
-                       Protocol{fidl::DiscoverableProtocolName<fuchsia_scheduler::RoleManager>},
-                       Protocol{fidl::DiscoverableProtocolName<fuchsia_sysmem::Allocator>},
-                       Protocol{fidl::DiscoverableProtocolName<fuchsia_sysmem2::Allocator>},
-                       Protocol{fidl::DiscoverableProtocolName<fuchsia_vulkan_loader::Loader>},
-                       Protocol{
-                           fidl::DiscoverableProtocolName<fuchsia_tracing_provider::Registry>}},
-      .source = ParentRef{},
-      .targets = {kTestUIStackRef}});
+  realm_builder_.AddRoute(
+      Route{.capabilities = {
+                Protocol{fidl::DiscoverableProtocolName<fuchsia_logger::LogSink>},
+                Dictionary{"diagnostics"},
+                Protocol{fidl::DiscoverableProtocolName<fuchsia_scheduler::RoleManager>},
+                Protocol{fidl::DiscoverableProtocolName<fuchsia_sysmem::Allocator>},
+                Protocol{fidl::DiscoverableProtocolName<fuchsia_sysmem2::Allocator>},
+                Protocol{fidl::DiscoverableProtocolName<fuchsia_vulkan_loader::Loader>},
+                Protocol{fidl::DiscoverableProtocolName<fuchsia_tracing_provider::Registry>}},
+            .source = ParentRef{},
+            .targets = {kTestUIStackRef}});
 
   // Route UI capabilities from test-ui-stack to test driver.
   realm_builder_.AddRoute(Route{
-      .capabilities =
-          {
-              Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Screenshot>},
-              Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_display_singleton::Info>},
-              Protocol{
-                  fidl::DiscoverableProtocolName<fuchsia_ui_focus::FocusChainListenerRegistry>},
-              Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_test_input::Registry>},
-              Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_test_scene::Controller>},
-              Protocol{fidl::DiscoverableProtocolName<test_accessibility::Magnifier>},
-              Protocol{fidl::DiscoverableProtocolName<fuchsia_input_virtualkeyboard::Manager>},
-              Protocol{
-                  fidl::DiscoverableProtocolName<fuchsia_input_virtualkeyboard::ControllerCreator>},
-          },
+      .capabilities = {
+          Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Screenshot>},
+          Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_display_singleton::Info>},
+          Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_focus::FocusChainListenerRegistry>},
+          Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_test_input::Registry>},
+          Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_test_scene::Controller>},
+          Protocol{fidl::DiscoverableProtocolName<test_accessibility::Magnifier>},
+          Protocol{fidl::DiscoverableProtocolName<fuchsia_input_virtualkeyboard::Manager>},
+          Protocol{
+              fidl::DiscoverableProtocolName<fuchsia_input_virtualkeyboard::ControllerCreator>},
+      },
       .source = kTestUIStackRef,
       .targets = {ParentRef{}}});
 
@@ -125,16 +123,15 @@ void PortableUITest::SetUpRealmBase() {
   });
   realm_builder_.AddConfiguration(std::move(configurations));
   realm_builder_.AddRoute(Route{
-      .capabilities =
-          {
-              component_testing::Config{.name = "fuchsia.ui.test.DisplayRotation"},
-              component_testing::Config{.name = "fuchsia.ui.test.DisplayWidthPx"},
-              component_testing::Config{.name = "fuchsia.ui.test.DisplayHeightPx"},
-              component_testing::Config{.name = "fuchsia.ui.test.DisplayRefreshRateMillihertz"},
-              component_testing::Config{.name = "fuchsia.ui.test.DevicePixelRatio"},
-              component_testing::Config{.name = "fuchsia.ui.test.SuspendEnabled"},
-              component_testing::Config{.name = "fuchsia.ui.test.Renderer"},
-          },
+      .capabilities = {
+          component_testing::Config{.name = "fuchsia.ui.test.DisplayRotation"},
+          component_testing::Config{.name = "fuchsia.ui.test.DisplayWidthPx"},
+          component_testing::Config{.name = "fuchsia.ui.test.DisplayHeightPx"},
+          component_testing::Config{.name = "fuchsia.ui.test.DisplayRefreshRateMillihertz"},
+          component_testing::Config{.name = "fuchsia.ui.test.DevicePixelRatio"},
+          component_testing::Config{.name = "fuchsia.ui.test.SuspendEnabled"},
+          component_testing::Config{.name = "fuchsia.ui.test.Renderer"},
+      },
       .source = component_testing::SelfRef{},
       .targets = {kTestUIStackRef},
   });

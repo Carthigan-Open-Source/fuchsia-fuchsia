@@ -15,8 +15,8 @@
 #include <lib/ui/scenic/cpp/view_ref_pair.h>
 
 #include <gtest/gtest.h>
-#include <src/lib/fostr/fidl/fuchsia/accessibility/formatting.h>
 
+#include "src/lib/fostr/fidl/fuchsia/accessibility/formatting.h"
 #include "src/lib/testing/loop_fixture/real_loop_fixture.h"
 #include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 #include "src/ui/a11y/bin/a11y_manager/tests/mocks/mock_color_transform_handler.h"

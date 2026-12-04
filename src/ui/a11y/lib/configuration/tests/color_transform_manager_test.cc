@@ -12,7 +12,8 @@
 #include <cmath>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/test_loop_fixture.h>
+
+#include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 
 namespace accessibility_test {
 namespace {

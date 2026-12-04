@@ -14,11 +14,11 @@
 #include <vector>
 
 #include <gtest/gtest.h>
-#include <src/lib/fxl/macros.h>
-#include <src/lib/testing/loop_fixture/test_loop_fixture.h>
 
+#include "src/lib/fxl/macros.h"
 #include "src/lib/fxl/memory/weak_ptr.h"
 #include "src/lib/testing/loop_fixture/real_loop_fixture.h"
+#include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 #include "src/ui/bin/virtual_keyboard_manager/focus_listener.h"
 #include "src/ui/bin/virtual_keyboard_manager/tests/fakes/fake_keyboard_focus_controller.h"
 

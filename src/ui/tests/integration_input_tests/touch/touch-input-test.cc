@@ -41,9 +41,10 @@
 #include <vector>
 
 #include <gtest/gtest.h>
-#include <src/lib/timekeeper/clock.h>
-#include <src/ui/testing/util/fidl_cpp_helpers.h>
-#include <src/ui/testing/util/portable_ui_test.h>
+
+#include "src/lib/timekeeper/clock.h"
+#include "src/ui/testing/util/fidl_cpp_helpers.h"
+#include "src/ui/testing/util/portable_ui_test.h"
 
 // This test exercises the touch input dispatch path from Input Pipeline to a Scenic client. It
 // is a multi-component test, and carefully avoids sleeping or polling for component
@@ -533,16 +534,16 @@ class CppInputTestBase : public TouchInputBase<Ts...> {
 
   std::vector<Route> GetTestRoutes() override {
     return {
-        {.capabilities =
-             {Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_test_input::TouchInputListener>},
-              Protocol{
-                  fidl::DiscoverableProtocolName<fuchsia_ui_test_input::TestAppStatusListener>}},
+        {.capabilities = {
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_test_input::TouchInputListener>},
+             Protocol{
+                 fidl::DiscoverableProtocolName<fuchsia_ui_test_input::TestAppStatusListener>}},
          .source = ChildRef{kMockResponseListener},
          .targets = {ChildRef{kCppFlatlandClient}}},
-        {.capabilities =
-             {Protocol{fidl::DiscoverableProtocolName<fuchsia_element::GraphicalPresenter>},
-              Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::FlatlandFactory>},
-              Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>}},
+        {.capabilities = {
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_element::GraphicalPresenter>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::FlatlandFactory>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>}},
          .source = ui_testing::PortableUITest::kTestUIStackRef,
          .targets = {ChildRef{kCppFlatlandClient}}},
     };

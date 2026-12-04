@@ -85,8 +85,6 @@ fx_cc_library(
     testonly = True,
     srcs = ["test_view.cc"],
     hdrs = ["test_view.h"],
-    # Headers use workspace-root angled `#include <src/lib/fxl/memory/weak_ptr.h>`.
-    copts = ["-I."],  # @bazel2gn:skip
     implementation_deps = [
         "//sdk/fidl/fuchsia.ui.app:fuchsia.ui.app_cpp",
         "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
@@ -153,8 +151,6 @@ fx_cc_library(
     testonly = True,
     srcs = ["portable_ui_test.cc"],
     hdrs = ["portable_ui_test.h"],
-    # Headers and sources use workspace-root angled `#include <src/...>`.
-    copts = ["-I."],  # @bazel2gn:skip
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//src/ui:__subpackages__"],
     deps = [

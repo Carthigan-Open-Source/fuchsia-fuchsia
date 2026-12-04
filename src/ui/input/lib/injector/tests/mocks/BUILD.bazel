@@ -17,9 +17,6 @@ fx_cc_library(
         "mock_injector.h",
         "mock_injector_registry.h",
     ],
-    # Needed for angled workspace-root `#include <src/...>` in mock_injector_registry.cc.
-    # @bazel2gn:skip
-    copts = ["-I."],
     implementation_deps = [
         "//sdk/lib/syslog/cpp",
     ],

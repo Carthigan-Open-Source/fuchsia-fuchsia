@@ -49,10 +49,6 @@ fx_cc_test_binary(
         "virtual_keyboard_fidl_test.cc",
         "virtual_keyboard_manager_unittest.cc",
     ],
-    # Test sources use angled `#include <src/lib/...>`, which relies on the
-    # workspace root being on the include path.
-    # @bazel2gn:skip
-    copts = ["-I."],
     gn_output_name = "virtual_keyboard_unittests",
     deps = [
         "//sdk/lib/sys/cpp/testing:cpp",
@@ -67,10 +63,6 @@ fx_cc_test_binary(
 fx_cc_test_binary(
     name = "focus_dispatcher_unittests_bin",
     srcs = ["focus_dispatcher_unittest.cc"],
-    # focus_dispatcher_unittest.cc uses angled `#include <src/lib/...>`, which
-    # relies on the workspace root being on the include path.
-    # @bazel2gn:skip
-    copts = ["-I."],
     gn_output_name = "focus_dispatcher_unittests",
     deps = [
         "//sdk/lib/sys/cpp",

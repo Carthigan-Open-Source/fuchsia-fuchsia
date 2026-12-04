@@ -27,8 +27,9 @@
 #include <zircon/syscalls.h>
 
 #include <fbl/unique_fd.h>
-#include <src/ui/testing/util/fidl_cpp_helpers.h>
 #include <zxtest/zxtest.h>
+
+#include "src/ui/testing/util/fidl_cpp_helpers.h"
 
 namespace {
 

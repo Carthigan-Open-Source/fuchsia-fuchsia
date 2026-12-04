@@ -6,10 +6,9 @@
 
 #include <lib/async/default.h>
 #include <lib/stdcompat/utility.h>
+#include <lib/syslog/cpp/macros.h>
 
 #include <stack>
-
-#include <sdk/lib/syslog/cpp/macros.h>
 
 #include "src/ui/scenic/lib/flatland/global_topology_data.h"
 

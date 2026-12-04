@@ -14,8 +14,8 @@
 #include <optional>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/test_loop_fixture.h>
 
+#include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 #include "src/ui/bin/virtual_keyboard_manager/virtual_keyboard_coordinator.h"
 
 namespace virtual_keyboard_manager {

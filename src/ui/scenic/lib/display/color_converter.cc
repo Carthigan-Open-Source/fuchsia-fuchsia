@@ -5,12 +5,11 @@
 #include "src/ui/scenic/lib/display/color_converter.h"
 
 #include <lib/async/default.h>
+#include <lib/syslog/cpp/macros.h>
 
 #include <algorithm>
 #include <cmath>
 #include <iterator>
-
-#include <sdk/lib/syslog/cpp/macros.h>
 
 #include "src/ui/scenic/lib/utils/helpers.h"
 

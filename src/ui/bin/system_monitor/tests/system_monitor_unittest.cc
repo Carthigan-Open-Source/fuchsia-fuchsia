@@ -5,7 +5,8 @@
 #include "src/ui/bin/system_monitor/system_monitor.h"
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/test_loop_fixture.h>
+
+#include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 
 class SystemMonitorUnitTest : public gtest::TestLoopFixture {};
 

@@ -13,7 +13,8 @@
 #include <zircon/types.h>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/test_loop_fixture.h>
+
+#include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 
 namespace virtual_keyboard_manager {
 namespace virtual_keyboard_coordinator {

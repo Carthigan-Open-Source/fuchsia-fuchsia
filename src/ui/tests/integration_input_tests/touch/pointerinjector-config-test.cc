@@ -25,8 +25,9 @@
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <src/ui/testing/util/fidl_cpp_helpers.h>
-#include <src/ui/testing/util/portable_ui_test.h>
+
+#include "src/ui/testing/util/fidl_cpp_helpers.h"
+#include "src/ui/testing/util/portable_ui_test.h"
 
 // This test exercises the pointer injector code in the context of Input Pipeline and a real Scenic
 // client. It is a multi-component test, and carefully avoids sleeping or polling for component
@@ -342,20 +343,17 @@ class PointerInjectorConfigTest
                                   });
 
     realm_builder().AddRoute(
-        {.capabilities =
-             {
-                 Protocol{
-                     fidl::DiscoverableProtocolName<fuchsia_ui_test_input::TouchInputListener>},
-                 Protocol{
-                     fidl::DiscoverableProtocolName<fuchsia_ui_test_input::TestAppStatusListener>},
-             },
+        {.capabilities = {
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_test_input::TouchInputListener>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_test_input::TestAppStatusListener>},
+         },
          .source = ChildRef{kMockResponseListener},
          .targets = {ChildRef{kCppFlatlandClient}}});
     realm_builder().AddRoute(
-        {.capabilities =
-             {Protocol{fidl::DiscoverableProtocolName<fuchsia_element::GraphicalPresenter>},
-              Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>},
-              Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::FlatlandFactory>}},
+        {.capabilities = {
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_element::GraphicalPresenter>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::FlatlandFactory>}},
          .source = ui_testing::PortableUITest::kTestUIStackRef,
          .targets = {ChildRef{kCppFlatlandClient}}});
   }

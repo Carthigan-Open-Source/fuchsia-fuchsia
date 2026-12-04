@@ -20,9 +20,6 @@ fx_cc_binary(
     name = "touch-flatland-client-binary",
     testonly = True,
     srcs = ["touch-flatland-client.cc"],
-    # Uses angled workspace-root includes (#include <src/...>).
-    # @bazel2gn:skip
-    copts = ["-I."],
     gn_output_name = "touch-flatland-client",
     # Uses Fuchsia-only Zircon/FIDL headers and Fuchsia-only scenic/component deps.
     target_compatible_with = ["@platforms//os:fuchsia"],

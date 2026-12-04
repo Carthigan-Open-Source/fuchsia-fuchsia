@@ -11,10 +11,8 @@ fx_cc_library(
     srcs = ["color_transform_manager.cc"],
     hdrs = ["color_transform_manager.h"],
     # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
-    # -I. is required for color_transform_manager.cc's angled includes; @bazel2gn:raw_overwrite strips it for GN.
     copts = [
         "-Wno-conversion",
-        "-I.",
     ],  # @bazel2gn:raw_overwrite:[ "//build/config:Wno-conversion" ]
     implementation_deps = [
         "//sdk/fidl/fuchsia.ui.input:fuchsia.ui.input_hlcpp",

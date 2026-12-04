@@ -17,9 +17,9 @@
 #include <utility>
 #include <vector>
 
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
-#include <src/ui/testing/util/logging_event_loop.h>
-#include <src/ui/testing/util/screenshot_helper.h>
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
+#include "src/ui/testing/util/logging_event_loop.h"
+#include "src/ui/testing/util/screenshot_helper.h"
 
 namespace ui_testing {
 

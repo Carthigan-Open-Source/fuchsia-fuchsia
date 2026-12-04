@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <lib/syslog/cpp/macros.h>
+#include "src/ui/input/lib/injector/tests/mocks/mock_injector_registry.h"
 
-#include <src/ui/input/lib/injector/tests/mocks/mock_injector_registry.h>
+#include <lib/syslog/cpp/macros.h>
 
 namespace input::test {
 

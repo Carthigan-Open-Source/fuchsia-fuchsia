@@ -20,13 +20,13 @@
 #include <iostream>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/real_loop_fixture.h>
-#include <src/lib/timekeeper/clock.h>
-#include <src/ui/testing/util/fidl_cpp_helpers.h>
-#include <src/ui/testing/util/portable_ui_test.h>
-#include <src/ui/testing/util/web_view_client.h>
 
 #include "src/lib/json_parser/json_parser.h"
+#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
+#include "src/lib/timekeeper/clock.h"
+#include "src/ui/testing/util/fidl_cpp_helpers.h"
+#include "src/ui/testing/util/portable_ui_test.h"
+#include "src/ui/testing/util/web_view_client.h"
 
 // This test exercises the virtual keyboard visibility interactions between
 // Chromium and Virtual Keyboard Manager. It is a multi-component test, and
@@ -119,18 +119,17 @@ class VirtualKeyboardTest : public ui_testing::PortableUITest {
 
   std::vector<Route> GetTestRoutes() override {
     return {
-        {.capabilities =
-             {
-                 Protocol{fidl::DiscoverableProtocolName<
-                     fuchsia_accessibility_semantics::SemanticsManager>},
-                 Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_input3::Keyboard>},
-                 Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>},
-                 Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Flatland>},
-                 Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_input::ImeService>},
-                 Protocol{fidl::DiscoverableProtocolName<fuchsia_input_virtualkeyboard::Manager>},
-                 Protocol{fidl::DiscoverableProtocolName<
-                     fuchsia_input_virtualkeyboard::ControllerCreator>},
-             },
+        {.capabilities = {
+             Protocol{
+                 fidl::DiscoverableProtocolName<fuchsia_accessibility_semantics::SemanticsManager>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_input3::Keyboard>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Flatland>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_input::ImeService>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_input_virtualkeyboard::Manager>},
+             Protocol{
+                 fidl::DiscoverableProtocolName<fuchsia_input_virtualkeyboard::ControllerCreator>},
+         },
          .source = kTestUIStackRef,
          .targets = {ui_testing::WebViewClient::kChildRef}},
     };

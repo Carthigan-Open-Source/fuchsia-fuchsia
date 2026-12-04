@@ -23,9 +23,8 @@
 
 #include <cstring>
 
-#include <src/ui/testing/test_ui_stack/test_ui_stack_config_lib.h>
-
 #include "fidl/fuchsia.input.virtualkeyboard/cpp/markers.h"
+#include "src/ui/testing/test_ui_stack/test_ui_stack_config_lib.h"
 #include "src/ui/testing/ui_test_realm/ui_test_realm.h"
 
 namespace {

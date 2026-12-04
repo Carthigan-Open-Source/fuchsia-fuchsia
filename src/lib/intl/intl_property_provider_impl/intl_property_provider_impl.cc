@@ -12,14 +12,13 @@
 
 #include <iterator>
 
-#include <src/lib/icu_data/cpp/icu_data.h>
-
 #include "lib/fidl/cpp/clone.h"
 #include "lib/zx/time.h"
 #include "locale_util.h"
 #include "src/lib/fostr/fidl/fuchsia/intl/formatting.h"
 #include "src/lib/fostr/fidl/fuchsia/settings/formatting.h"
 #include "src/lib/fxl/macros.h"
+#include "src/lib/icu_data/cpp/icu_data.h"
 #include "src/lib/intl/intl_property_provider_impl/icu_headers.h"
 
 namespace intl {

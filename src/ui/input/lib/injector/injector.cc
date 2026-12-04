@@ -14,10 +14,9 @@
 #include <cmath>
 #include <stack>
 
-#include <src/lib/fostr/fidl/fuchsia/ui/input/formatting.h>
-
 #include "lib/async/cpp/time.h"
 #include "lib/async/default.h"
+#include "src/lib/fostr/fidl/fuchsia/ui/input/formatting.h"
 
 namespace input {
 namespace {

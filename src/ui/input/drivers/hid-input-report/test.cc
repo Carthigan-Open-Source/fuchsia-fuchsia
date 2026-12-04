@@ -12,12 +12,12 @@
 #include <lib/hid/gt92xx.h>
 #include <lib/hid/paradise.h>
 #include <lib/hid/usages.h>
+#include <lib/inspect/testing/cpp/inspect.h>
 #include <zircon/assert.h>
 
 #include <gtest/gtest.h>
-#include <sdk/lib/inspect/testing/cpp/inspect.h>
-#include <src/lib/testing/predicates/status.h>
 
+#include "src/lib/testing/predicates/status.h"
 #include "src/ui/input/drivers/hid-input-report/driver.h"
 
 namespace hid_input_report_dev {
@@ -140,12 +140,11 @@ class FakeHidDevice : public fidl::WireServer<finput::Controller>,
 
   zx_status_t Serve(fdf::OutgoingDirectory& to_driver_vfs) {
     finput::Service::InstanceHandler instance_handler({
-        .controller =
-            [this](fidl::ServerEnd<finput::Controller> server) {
-              EXPECT_FALSE(binding_);
-              binding_.emplace(fdf::Dispatcher::GetCurrent()->async_dispatcher(), std::move(server),
-                               this, fidl::kIgnoreBindingClosure);
-            },
+        .controller = [this](fidl::ServerEnd<finput::Controller> server) {
+          EXPECT_FALSE(binding_);
+          binding_.emplace(fdf::Dispatcher::GetCurrent()->async_dispatcher(), std::move(server),
+                           this, fidl::kIgnoreBindingClosure);
+        },
     });
     return to_driver_vfs.AddService<finput::Service>(std::move(instance_handler)).status_value();
   }
