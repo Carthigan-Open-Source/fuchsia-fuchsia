@@ -27,6 +27,22 @@ rustc_library(
     }),
 )
 
+rustc_library(
+    name = "sha",
+    srcs = ["src/sha.rs"],
+    crate_name = "storage_ptr_slice_sha",
+    crate_root = "src/sha.rs",
+    edition = "2024",
+    visibility = [
+        "//src/storage/lib/fsverity-merkle:__pkg__",
+        "//src/sys/pkg/lib/fuchsia-merkle:__pkg__",
+    ],
+    deps = [
+        ":ptr_slice",
+        "//third_party/boringssl/rust:bssl-sys.no-ssl",
+    ],
+)
+
 rustc_test(
     name = "ptr_slice_test",
     crate = ":ptr_slice",
@@ -41,4 +57,20 @@ wrap_host_rust_test(
 fx_unittest_package(
     name = "ptr-slice-test",
     unit_tests = [":ptr_slice_test"],
+)
+
+rustc_test(
+    name = "ptr_slice_sha_test",
+    crate = ":sha",
+    tags = ["manual"],
+)
+
+wrap_host_rust_test(
+    name = "ptr_slice_sha_host_test",
+    binary_name = "ptr_slice_sha_test",
+)
+
+fx_unittest_package(
+    name = "ptr-slice-sha-test",
+    unit_tests = [":ptr_slice_sha_test"],
 )

@@ -102,7 +102,7 @@ impl<'a> PtrByteSlice<'a> {
     /// # Safety
     ///
     /// The caller must ensure that for the lifetime `'a`:
-    /// - `slice` is valid for reads.
+    /// - `slice` is valid for reads of `slice.len()` initialized bytes.
     /// - `slice` does not alias or overlap with any active [`MutPtrByteSlice`] (other than one
     ///   immutably borrowed for `'a`, as in [`MutPtrByteSlice::as_ptr_slice`]).
     pub unsafe fn new(slice: *const [u8]) -> Self {

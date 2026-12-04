@@ -52,8 +52,8 @@ rustc_library(
         ":fuchsia-merkle-core",
         "//sdk/rust/zx-status",
         "//src/storage/lib/ptr_slice",
+        "//src/storage/lib/ptr_slice:sha",
         "//src/sys/pkg/lib/fuchsia-hash",
-        "//third_party/boringssl/rust:bssl-crypto.no-ssl",
     ],
 )
 

@@ -192,6 +192,17 @@ rustc_library_group(
     deps = [":bssl-sys.lib"],
 )
 
+# @bazel2gn:skip
+rustc_library_group(
+    name = "bssl-sys.no-ssl",
+    link_deps = select({
+        "@platforms//os:fuchsia": ["//third_party/boringssl:crypto-shared"],
+        "//conditions:default": ["//third_party/boringssl:crypto-static"],
+    }),
+    visibility = ["//src/storage/lib/ptr_slice:__pkg__"],
+    deps = [":bssl-sys.lib"],
+)
+
 # Defaults to a shared libboringssl for Fuchsia and a static for host.
 # @bazel2gn:skip
 rustc_library_group(

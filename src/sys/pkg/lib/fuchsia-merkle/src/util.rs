@@ -2,12 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use bssl_crypto::digest::Sha256;
 use fuchsia_merkle_core::{Sha256State, make_identity};
 use storage_ptr_slice::PtrByteSlice;
+use storage_ptr_slice_sha::Sha256;
 
-#[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
-use crate::HASH_SIZE;
 use crate::{BLOCK_SIZE, Hash};
 
 pub(crate) struct BoringSslSha256(Sha256);
@@ -25,7 +23,7 @@ impl Sha256State for BoringSslSha256 {
 
     #[inline]
     fn finalize(self) -> fuchsia_merkle_core::Hash {
-        fuchsia_merkle_core::Hash(self.0.digest())
+        fuchsia_merkle_core::Hash(self.0.finish())
     }
 }
 
@@ -76,49 +74,12 @@ pub fn hash_block_aligned(
 
     #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
     {
-        #[repr(C)]
-        struct Sha256Ctx {
-            _h: [u32; 8],
-            _nl: u32,
-            _nh: u32,
-            _data: [u8; 64],
-            _num: core::ffi::c_uint,
-            _md_len: core::ffi::c_uint,
-        }
-
-        unsafe extern "C" {
-            fn SHA256_Init(sha: *mut Sha256Ctx) -> core::ffi::c_int;
-            fn SHA256_Update(
-                sha: *mut Sha256Ctx,
-                data: *const core::ffi::c_void,
-                len: usize,
-            ) -> core::ffi::c_int;
-            fn SHA256_Final(out: *mut u8, sha: *mut Sha256Ctx) -> core::ffi::c_int;
-        }
-
-        let mut ctx = std::mem::MaybeUninit::<Sha256Ctx>::uninit();
-        // SAFETY: SHA256_Init initializes the context. data is valid for reading buffer_len bytes.
-        unsafe {
-            SHA256_Init(ctx.as_mut_ptr());
-            let identity = make_identity(unaligned_len as u32, 0, offset);
-            SHA256_Update(
-                ctx.as_mut_ptr(),
-                identity.as_ptr() as *const core::ffi::c_void,
-                identity.len(),
-            );
-            SHA256_Update(ctx.as_mut_ptr(), data.as_ptr() as *const core::ffi::c_void, buffer_len);
-            if buffer_len < BLOCK_SIZE {
-                const ZEROS: [u8; 4096] = [0; 4096];
-                SHA256_Update(
-                    ctx.as_mut_ptr(),
-                    ZEROS.as_ptr() as *const core::ffi::c_void,
-                    BLOCK_SIZE - buffer_len,
-                );
-            }
-            let mut out = [0u8; HASH_SIZE];
-            SHA256_Final(out.as_mut_ptr(), ctx.as_mut_ptr());
-            Hash::from_array(out)
-        }
+        let mut hasher = Sha256::new();
+        let identity = make_identity(unaligned_len as u32, 0, offset);
+        hasher.update(identity.as_slice());
+        hasher.update(data.subslice(0..buffer_len));
+        hasher.update_zeroes(BLOCK_SIZE - buffer_len);
+        Hash::from_array(hasher.finish())
     }
 }
 

@@ -42,6 +42,15 @@ group("bssl-sys.static") {
   ]
 }
 
+group("bssl-sys.no-ssl") {
+  public_deps = [ ":bssl-sys.lib" ]
+  if (is_fuchsia) {
+    public_deps += [ "//third_party/boringssl:crypto-shared" ]
+  } else if (is_host) {
+    public_deps += [ "//third_party/boringssl:crypto-static" ]
+  }
+}
+
 # Defaults to a shared libboringssl for Fuchsia and a static for host.
 group("bssl-crypto") {
   if (is_fuchsia) {
