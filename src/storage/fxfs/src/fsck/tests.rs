@@ -17,6 +17,7 @@ use crate::object_store::directory::{
     self, Directory, MutableAttributesInternal, encrypt_filename,
 };
 use crate::object_store::extent::MIN_BLOCK_SIZE;
+use crate::object_store::journal::super_block::SuperBlockInstance;
 use crate::object_store::transaction::{
     self, LockKey, ObjectStoreMutation, Options, ReservationOptions, lock_keys,
 };
@@ -6150,5 +6151,147 @@ async fn test_non_root_posix_owner_metadata() {
             err_object_id,
             PosixOwner::User(1000),
         ))] if *err_store_id == store_id && *err_object_id == child_id
+    );
+}
+
+#[test_case(SuperBlockInstance::A; "super_block_a")]
+#[test_case(SuperBlockInstance::B; "super_block_b")]
+#[fuchsia::test]
+async fn test_super_block_first_extent_wrong_offset(instance: SuperBlockInstance) {
+    let mut test = FsckTest::new().await;
+    let expected = instance.first_extent();
+    let expected_len = expected.end - expected.start;
+
+    let wrong_device_range = {
+        let fs = test.filesystem();
+        let root_store = fs.root_store();
+        let store_id = root_store.store_object_id();
+        let object_id = instance.object_id();
+
+        let mut transaction = root_store
+            .new_transaction(lock_keys![LockKey::object(store_id, object_id)], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let new_device_range = fs
+            .allocator()
+            .allocate(&mut transaction, store_id, expected_len)
+            .await
+            .expect("allocate failed");
+        assert_eq!(new_device_range.end - new_device_range.start, expected_len);
+        assert_ne!(new_device_range.start, expected.start);
+        fs.allocator()
+            .deallocate(&mut transaction, store_id, expected)
+            .await
+            .expect("deallocate failed");
+        transaction.add(
+            store_id,
+            Mutation::merge_object(
+                ObjectKey::extent(object_id, AttributeId::DATA, 0..expected_len),
+                ObjectValue::Extent(ExtentValue::new_raw(
+                    new_device_range.start,
+                    VOLUME_DATA_KEY_ID,
+                )),
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+        new_device_range
+    };
+
+    test.remount().await.expect("remount failed");
+    test.run(TestOptions::default()).await.expect_err("Fsck should fail");
+    assert_matches!(
+        &test.errors()[..],
+        [FsckIssue::Error(FsckError::InvalidSuperBlockFirstExtent(
+            err_instance,
+            Some(observed),
+        ))] if *err_instance == instance && observed == &wrong_device_range
+    );
+}
+
+#[test_case(SuperBlockInstance::A; "super_block_a")]
+#[test_case(SuperBlockInstance::B; "super_block_b")]
+#[fuchsia::test]
+async fn test_super_block_first_extent_missing(instance: SuperBlockInstance) {
+    let mut test = FsckTest::new().await;
+    let expected = instance.first_extent();
+    let expected_len = expected.end - expected.start;
+
+    {
+        let fs = test.filesystem();
+        let root_store = fs.root_store();
+        let handle =
+            ObjectStore::open_object(&root_store, instance.object_id(), HandleOptions::default())
+                .await
+                .expect("open_object failed");
+        let mut transaction = handle.new_transaction().await.expect("new_transaction failed");
+        handle.zero(&mut transaction, 0..expected_len).await.expect("zero failed");
+        transaction.commit().await.expect("commit failed");
+    }
+
+    test.remount().await.expect("remount failed");
+    test.run(TestOptions::default()).await.expect_err("Fsck should fail");
+    assert_matches!(
+        &test.errors()[..],
+        [FsckIssue::Error(FsckError::InvalidSuperBlockFirstExtent(err_instance, None))]
+            if *err_instance == instance
+    );
+}
+
+#[test_case(SuperBlockInstance::A; "super_block_a")]
+#[test_case(SuperBlockInstance::B; "super_block_b")]
+#[fuchsia::test]
+async fn test_super_block_no_extents(instance: SuperBlockInstance) {
+    let mut test = FsckTest::new().await;
+
+    {
+        let fs = test.filesystem();
+        let root_store = fs.root_store();
+        let handle =
+            ObjectStore::open_object(&root_store, instance.object_id(), HandleOptions::default())
+                .await
+                .expect("open_object failed");
+        handle.truncate(0).await.expect("truncate failed");
+    }
+
+    test.remount().await.expect("remount failed");
+    test.run(TestOptions::default()).await.expect_err("Fsck should fail");
+    assert_matches!(
+        &test.errors()[..],
+        [FsckIssue::Error(FsckError::InvalidSuperBlockFirstExtent(err_instance, None))]
+            if *err_instance == instance
+    );
+}
+
+#[test_case(SuperBlockInstance::A; "super_block_a")]
+#[test_case(SuperBlockInstance::B; "super_block_b")]
+#[fuchsia::test]
+async fn test_super_block_tombstoned(instance: SuperBlockInstance) {
+    let mut test = FsckTest::new().await;
+
+    {
+        let fs = test.filesystem();
+        let root_store = fs.root_store();
+        root_store.flush().await.expect("flush failed");
+        assert!(!root_store.tree().immutable_layer_set().layers.is_empty());
+
+        let mut transaction = root_store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        root_store.add_to_graveyard(&mut transaction, instance.object_id());
+        transaction.commit().await.expect("commit failed");
+
+        root_store
+            .tombstone_object(instance.object_id(), Options::default(), None)
+            .await
+            .expect("tombstone failed");
+    }
+
+    test.remount().await.expect("remount failed");
+    test.run(TestOptions::default()).await.expect_err("Fsck should fail");
+    assert_matches!(
+        &test.errors()[..],
+        [FsckIssue::Error(FsckError::InvalidSuperBlockFirstExtent(err_instance, None))]
+            if *err_instance == instance
     );
 }

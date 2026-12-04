@@ -8,14 +8,17 @@ use crate::log::*;
 use crate::lsm_tree::Query;
 use crate::lsm_tree::skip_list_layer::SkipListLayer;
 use crate::lsm_tree::types::{
-    BoxedLayerIterator, CoalescingIterator, Key, Layer, LayerIterator, LayerKey, MaybeContainsKey,
-    Value,
+    BoxedLayerIterator, CoalescingIterator, ItemRef, Key, Layer, LayerIterator, LayerKey,
+    MaybeContainsKey, Value,
 };
 use crate::object_handle::INVALID_OBJECT_ID;
 use crate::object_store::allocator::{AllocatorKey, AllocatorValue};
 use crate::object_store::journal::super_block::SuperBlockInstance;
 use crate::object_store::volume::root_volume;
-use crate::object_store::{ObjectStore, load_store_info};
+use crate::object_store::{
+    AttributeId, AttributeKey, Extent, ExtentValue, ObjectKey, ObjectKeyData, ObjectKind,
+    ObjectStore, ObjectValue, load_store_info,
+};
 use anyhow::{Context, Error, anyhow};
 use futures::try_join;
 use fxfs_crypto::Crypt;
@@ -223,6 +226,8 @@ pub async fn fsck_with_options(
         .trace(trace_future_args!("fsck::scan_root_store"))
         .await?;
     fsck.verbose("Scanning root object store done");
+
+    fsck.check_super_block_extents(root_store.as_ref()).await?;
 
     // Now compare our regenerated allocation map with what we actually have.
     fsck.verbose("Verifying allocations...");
@@ -468,6 +473,72 @@ impl<'a> Fsck<'a> {
                 iter.advance().await,
                 FsckFatal::MalformedLayerFile(allocator_or_store_object_id, layer_file_object_id),
             )?;
+        }
+        Ok(())
+    }
+
+    /// Verifies that the first extent of each super-block lies at its fixed device offset.
+    async fn check_super_block_extents(&self, root_store: &ObjectStore) -> Result<(), Error> {
+        let layer_set = root_store.tree().layer_set();
+        for instance in [SuperBlockInstance::A, SuperBlockInstance::B] {
+            let object_id = instance.object_id();
+            // Check that the super-block object is live before seeking to its extents: an object
+            // tombstone (`ObjectKeyData::Object -> ObjectValue::None`) sorts before `Attribute`
+            // keys and does not emit per-extent tombstones, so seeking directly to `Attribute`
+            // would skip past a newer-layer tombstone and read stale extents from an older layer.
+            let is_live = layer_set
+                .find_map(&ObjectKey::object(object_id), |item| {
+                    matches!(item.value, ObjectValue::Object { kind: ObjectKind::File { .. }, .. })
+                })
+                .await?
+                .unwrap_or(false);
+            if !is_live {
+                self.error(FsckError::InvalidSuperBlockFirstExtent(instance, None))?;
+                continue;
+            }
+            let expected = instance.first_extent();
+            let search_key = ObjectKey::attribute(
+                object_id,
+                AttributeId::DATA,
+                AttributeKey::Extent(Extent::search_key_from_offset(0)),
+            );
+            let mut merger = layer_set.merger();
+            let mut iter = merger.query(Query::FullRange(&search_key)).await?;
+            let mut observed = None;
+            while let Some(ItemRef {
+                key:
+                    ObjectKey {
+                        object_id: id,
+                        data: ObjectKeyData::Attribute(attr_id, AttributeKey::Extent(extent_key)),
+                    },
+                value: ObjectValue::Extent(extent_value),
+                ..
+            }) = iter.get()
+            {
+                if *id != object_id || *attr_id != AttributeId::DATA {
+                    break;
+                }
+                match extent_value {
+                    ExtentValue::None => {}
+                    ExtentValue::Some { device_offset, .. } => {
+                        if extent_key.start == 0 {
+                            observed = device_offset
+                                .checked_add(extent_key.end)
+                                .map(|end| *device_offset..end);
+                        }
+                        break;
+                    }
+                }
+                iter.advance().await?;
+            }
+            // The first extent may be coalesced with subsequent contiguous extents, so verify it
+            // starts at `expected.start` and covers at least `expected`.
+            let valid = observed.as_ref().is_some_and(|device_range| {
+                device_range.start == expected.start && device_range.end >= expected.end
+            });
+            if !valid {
+                self.error(FsckError::InvalidSuperBlockFirstExtent(instance, observed))?;
+            }
         }
         Ok(())
     }

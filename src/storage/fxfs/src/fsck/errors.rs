@@ -5,6 +5,7 @@
 use crate::log::*;
 use crate::lsm_tree::types::ItemRef;
 use crate::object_store::allocator::{AllocatorKey, AllocatorValue};
+use crate::object_store::journal::super_block::SuperBlockInstance;
 use crate::object_store::{AttributeId, ObjectDescriptor, PosixOwner, ProjectId};
 use fxfs_crypto::WrappingKeyId;
 use std::ops::Range;
@@ -263,6 +264,7 @@ pub enum FsckError {
     ExtraAllocations(Vec<Allocation>),
     IllegalKeyInRootStore(u64, u64),
     IncorrectMerkleTreeSize(u64, u64, u64, u64),
+    InvalidSuperBlockFirstExtent(SuperBlockInstance, Option<Range<u64>>),
     LinkCycle(u64, u64),
     MalformedAllocation(Allocation),
     MalformedExtent(u64, u64, Range<u64>, u64),
@@ -552,6 +554,13 @@ impl FsckError {
                      {actual_size} expected {expected_size}"
                 )
             }
+            FsckError::InvalidSuperBlockFirstExtent(instance, observed) => {
+                let expected = instance.first_extent();
+                format!(
+                    "Super-block {instance:?} first extent is invalid: expected device range \
+                     starting with {expected:?}, found {observed:?}"
+                )
+            }
             FsckError::TombstonedAttributeDoesNotExist(store_id, object_id, attribute_id) => {
                 format!(
                     "Object {object_id} in store {store_id} has an attribute {attribute_id} that \
@@ -767,6 +776,10 @@ impl FsckError {
                     store_id,
                     oid, expected_size, actual_size; "Verified file has incorrect merkle tree size"
                 )
+            }
+            FsckError::InvalidSuperBlockFirstExtent(instance, observed) => {
+                let expected = instance.first_extent();
+                error!(instance:?, expected:?, observed:?; "Invalid super-block first extent");
             }
             FsckError::TombstonedAttributeDoesNotExist(store_id, oid, attribute_id) => {
                 error!(store_id, oid, attribute_id; "Tombstoned attribute does not exist")
@@ -992,6 +1005,8 @@ mod tests {
             FsckError::ExtraAllocations(vec![alloc.clone()]),
             FsckError::IllegalKeyInRootStore(10, 20),
             FsckError::IncorrectMerkleTreeSize(10, 20, 100, 200),
+            FsckError::InvalidSuperBlockFirstExtent(SuperBlockInstance::A, None),
+            FsckError::InvalidSuperBlockFirstExtent(SuperBlockInstance::B, Some(0..4096)),
             FsckError::LinkCycle(10, 20),
             FsckError::MalformedAllocation(alloc.clone()),
             FsckError::MalformedExtent(10, 20, 0..4096, 8192),
