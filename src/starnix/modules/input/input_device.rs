@@ -5,7 +5,7 @@
 use crate::InputFile;
 use crate::input_event_relay::{
     FUCHSIA_KEYBOARD_PRODUCT_ID, FUCHSIA_MOUSE_PRODUCT_ID, FUCHSIA_TOUCH_PRODUCT_ID,
-    FUCHSIA_VENDOR_ID, OpenedFiles,
+    FUCHSIA_VENDOR_ID, OpenedFiles, event_time_ns_from_events,
 };
 use futures::FutureExt;
 use starnix_core::device::kobject::{Device, DeviceMetadata};
@@ -348,19 +348,6 @@ pub struct InputDevice {
 }
 
 impl InputDevice {
-    fn new_with_type(
-        device_type: InputDeviceId,
-        info: InputDeviceInfoHandle,
-        node_name: &str,
-        inspect_node: &fuchsia_inspect::Node,
-    ) -> Self {
-        let node = inspect_node.create_child(node_name);
-        let inspect_status = InputDeviceStatus::new(node);
-        let open_files = OpenedFiles::default();
-        open_files.lock().set_device_inspect_status(inspect_status.clone());
-        InputDevice { device_type, open_files, inspect_status, info }
-    }
-
     pub fn new_touch(
         display_width: i32,
         display_height: i32,
@@ -368,12 +355,13 @@ impl InputDevice {
         node_name: &str,
         inspect_node: &fuchsia_inspect::Node,
     ) -> Self {
-        Self::new_with_type(
-            InputDeviceId::Touch(display_width, display_height),
+        let node = inspect_node.create_child(node_name);
+        InputDevice {
+            device_type: InputDeviceId::Touch(display_width, display_height),
+            open_files: Default::default(),
+            inspect_status: InputDeviceStatus::new(node),
             info,
-            node_name,
-            inspect_node,
-        )
+        }
     }
 
     pub fn new_keyboard(
@@ -381,7 +369,13 @@ impl InputDevice {
         node_name: &str,
         inspect_node: &fuchsia_inspect::Node,
     ) -> Self {
-        Self::new_with_type(InputDeviceId::Keyboard, info, node_name, inspect_node)
+        let node = inspect_node.create_child(node_name);
+        InputDevice {
+            device_type: InputDeviceId::Keyboard,
+            open_files: Default::default(),
+            inspect_status: InputDeviceStatus::new(node),
+            info,
+        }
     }
 
     pub fn new_mouse(
@@ -389,7 +383,13 @@ impl InputDevice {
         node_name: &str,
         inspect_node: &fuchsia_inspect::Node,
     ) -> Self {
-        Self::new_with_type(InputDeviceId::Mouse, info, node_name, inspect_node)
+        let node = inspect_node.create_child(node_name);
+        InputDevice {
+            device_type: InputDeviceId::Mouse,
+            open_files: Default::default(),
+            inspect_status: InputDeviceStatus::new(node),
+            info,
+        }
     }
 
     /// Creates an [`InputDevice`] dynamically from a Fuchsia [`fidl_fuchsia_input_report::DeviceDescriptor`]
@@ -402,12 +402,13 @@ impl InputDevice {
     ) -> Self {
         let info = parse_device_info(descriptor, device_info);
         let config = crate::input_file::InputFileConfig::from_device_descriptor(descriptor);
-        Self::new_with_type(
-            InputDeviceId::Descriptor(Arc::new(config)),
+        let node = inspect_node.create_child(node_name);
+        InputDevice {
+            device_type: InputDeviceId::Descriptor(Arc::new(config)),
+            open_files: Default::default(),
+            inspect_status: InputDeviceStatus::new(node),
             info,
-            node_name,
-            inspect_node,
-        )
+        }
     }
 
     /// Returns the parsed [`InputFileConfig`] if this is a descriptor-based device.
@@ -421,7 +422,10 @@ impl InputDevice {
     /// Dispatches converted Linux `uapi::input_event`s to any open files for this device,
     /// or buffers them if no files have been opened yet.
     pub fn dispatch_events(&self, events: &[uapi::input_event]) {
-        let _ = self.open_files.lock().dispatch_events(events);
+        if self.open_files.lock().dispatch_events(events) {
+            let event_time_ns = event_time_ns_from_events(events);
+            self.inspect_status.count_total_generated_events(events.len() as u64, event_time_ns);
+        }
     }
 
     /// Registers the input device, and its event interface, with the kernel's device registry.

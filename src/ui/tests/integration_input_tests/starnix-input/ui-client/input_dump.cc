@@ -165,8 +165,8 @@ void write_message_to_stdout(const std::string& message) {
 // device, which therefore receives event0.
 constexpr std::string kTouchDevice = "/dev/input/event0";
 constexpr std::string kMouseDevice = "/dev/input/event0";
-// Correlated synthetic direct input devices reuse the InputEventsRelay node (event0).
-constexpr std::string kDirectInputDevice = "/dev/input/event0";
+// Starnix allocates direct input device minors starting at 64.
+constexpr std::string kDirectInputDevice = "/dev/input/event64";
 
 int main() {
   int epoll_fd = ENSURE(epoll_create, 1);  // Per manual page, must be >0.
