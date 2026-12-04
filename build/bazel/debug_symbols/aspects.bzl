@@ -78,8 +78,10 @@ DebugSymbolManifestInfo = provider(
         "prebuilt_packages": "A depset of PrebuiltPackageManifestEntryInfo",
         "prebuilt_containers": "A depset of PrebuiltContainerManifestEntryInfo",
         "executable_link_dep_infos": "A depset of DebugSymbolManifestInfo from extra_linker_flags(executable_link_deps). " +
-                                     "Kept separate from the fields above until _final_cc_build_flags promotes them into " +
-                                     "entries/unstripped_binaries when target_type == 'cxx_executable' (ignored for 'cxx_shared_library').",
+                                     "Kept separate from the fields above until _final_cc_build_flags or _final_rust_build_flags promotes them into " +
+                                     "entries/unstripped_binaries for executable targets ('cxx_executable' or 'rust_executable') and ignores them " +
+                                     "for shared libraries ('cxx_shared_library' or 'rust_shared_library').",
+        "crate_build_flags_dep_map": "A depset of (Label, DebugSymbolManifestInfo) pairs from build_flags/default_build_flags on a wrapped Rust crate so rust_test(crate = ...) can promote active link_deps and executable_link_dep_infos without compile-only crates (rust_common, rust_proc_macro) leaking them across rlib deps.",
     },
 )
 
@@ -233,6 +235,7 @@ def _collect_debug_symbols_manifest_aspect_impl(target, aspect_ctx):
         pass
 
     executable_link_dep_infos = []
+    crate_build_flags_dep_map = depset()
     attr = aspect_ctx.rule.attr
     if kind == "extra_linker_flags":
         dep_infos = [
@@ -246,7 +249,8 @@ def _collect_debug_symbols_manifest_aspect_impl(target, aspect_ctx):
             if DebugSymbolManifestInfo in dep
         ]
     elif kind in ("_final_cc_build_flags", "_final_rust_build_flags"):
-        # Mirror `_final_cc_build_flags_impl` in `cc.bzl` and `_final_rust_build_flags_impl` in `rust.bzl`:
+        # Mirror `_final_cc_build_flags_impl` in `cc.bzl` and `_final_rust_build_flags_impl` in `rust.bzl`
+        # (see //build/bazel/debug_symbols/README.md, "Collecting debug symbols across build_flags() targets"):
         # - `cxx_common` (`fx_cc_library`), `rust_common` (`rustc_library`), and
         #   `rust_proc_macro` (`rustc_proc_macro`) do not link `link_deps` or
         #   `executable_link_deps`.
@@ -254,15 +258,35 @@ def _collect_debug_symbols_manifest_aspect_impl(target, aspect_ctx):
         #   `rust_executable` link `link_deps` from active (non-disabled)
         #   `build_flags` (and `default_build_flags`) in `BuildFlagsListInfo.infos`.
         # - Only `cxx_executable` and `rust_executable` link `executable_link_deps`.
+        # - For `rust_test(crate = ...)`, inherit candidate providers from the
+        #   wrapped crate's `crate_build_flags_dep_map`.
+        direct_flag_pairs = [
+            (dep[BuildFlagsInfo].label, dep[DebugSymbolManifestInfo])
+            for dep in (list(attr.build_flags) + list(getattr(attr, "default_build_flags", [])))
+            if DebugSymbolManifestInfo in dep and BuildFlagsInfo in dep
+        ]
+        crate_target = getattr(attr, "crate", None)
+        transitive_crate_maps = (
+            [crate_target[DebugSymbolManifestInfo].crate_build_flags_dep_map] if crate_target != None and DebugSymbolManifestInfo in crate_target else []
+        )
+        if kind == "_final_rust_build_flags":
+            crate_build_flags_dep_map = depset(
+                direct = direct_flag_pairs,
+                transitive = transitive_crate_maps,
+            )
+
         dep_infos = []
         if attr.target_type not in ("cxx_common", "rust_common", "rust_proc_macro"):
-            active_labels = [info.label for info in target[BuildFlagsListInfo].infos]
-            all_build_flags = list(attr.build_flags) + list(getattr(attr, "default_build_flags", []))
-            active_deps = [
-                dep[DebugSymbolManifestInfo]
-                for dep in all_build_flags
-                if DebugSymbolManifestInfo in dep and BuildFlagsInfo in dep and dep[BuildFlagsInfo].label in active_labels
-            ]
+            active_labels = {info.label: True for info in target[BuildFlagsListInfo].infos}
+            seen_labels = {}
+            active_deps = []
+            candidate_pairs = (
+                crate_build_flags_dep_map.to_list() if kind == "_final_rust_build_flags" else direct_flag_pairs
+            )
+            for label, debug_info in candidate_pairs:
+                if label in active_labels and label not in seen_labels:
+                    seen_labels[label] = True
+                    active_deps.append(debug_info)
             dep_infos.extend(active_deps)
             if attr.target_type in ("cxx_executable", "rust_executable"):
                 for info in active_deps:
@@ -281,6 +305,27 @@ def _collect_debug_symbols_manifest_aspect_impl(target, aspect_ctx):
             for dep in get_target_deps_from_attributes(attr)
             if DebugSymbolManifestInfo in dep
         ]
+        carrier_maps = []
+
+        # LINT.IfChange(rust_crate_carrier_attrs)
+        # Forward wrapped-crate flag providers only along crate/wrapper carrier
+        # attributes (never `deps`) so `rlib` deps do not leak link_deps debug
+        # symbols.
+        for carrier_attr in (
+            "rustc_build_flags_target",
+            "crate",
+            "shared_library",
+            "actual",
+        ):
+            # LINT.ThenChange(//build/bazel_sdk/fuchsia_rules_common/build_flags/rust.bzl:rust_crate_carrier_attrs)
+            val = getattr(attr, carrier_attr, None)
+            if not val:
+                continue
+            for t in (val if type(val) == "list" else [val]):
+                if type(t) == "Target" and DebugSymbolManifestInfo in t:
+                    carrier_maps.append(t[DebugSymbolManifestInfo].crate_build_flags_dep_map)
+        if carrier_maps:
+            crate_build_flags_dep_map = depset(transitive = carrier_maps)
 
     unstripped_binaries = [
         entry.debug
@@ -295,6 +340,7 @@ def _collect_debug_symbols_manifest_aspect_impl(target, aspect_ctx):
         prebuilt_packages = depset(prebuilt_packages, transitive = [info.prebuilt_packages for info in dep_infos]),
         prebuilt_containers = depset(prebuilt_containers, transitive = [info.prebuilt_containers for info in dep_infos]),
         executable_link_dep_infos = depset(executable_link_dep_infos, transitive = [info.executable_link_dep_infos for info in dep_infos]),
+        crate_build_flags_dep_map = crate_build_flags_dep_map,
     )]
 
 collect_debug_symbols_manifest_aspect = aspect(

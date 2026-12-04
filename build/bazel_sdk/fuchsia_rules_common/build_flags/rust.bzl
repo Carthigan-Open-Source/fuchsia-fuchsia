@@ -80,6 +80,8 @@ _CrateBuildFlagsInfo = provider(
 
 def _collect_crate_build_flags_list_aspect_impl(_target, ctx):
     inherited = None
+
+    # LINT.IfChange(rust_crate_carrier_attrs)
     for attr_name in ("crate", "shared_library", "actual"):
         attr_val = getattr(ctx.rule.attr, attr_name, None)
         if not attr_val:
@@ -111,6 +113,7 @@ _collect_crate_build_flags_list_aspect = aspect(
     provides = [_CrateBuildFlagsInfo],
     attr_aspects = ["crate", "shared_library", "actual"],
 )
+# LINT.ThenChange(//build/bazel/debug_symbols/aspects.bzl:rust_crate_carrier_attrs)
 
 def _compute_build_flags_for_rust_action(build_flags_infos, action_kind, excluded_flags = {}):
     """Compute the list of build flags for a given action kind.

@@ -732,8 +732,10 @@ avoid generating per-target response files in the common case:
   `link_deps`, falling back to a per-target `<name>.final_build_flags` when
   `fast_path_link_dep` is omitted. Standalone `rust_test(crate = ...)` targets
   take the slow path below (replacing defaults only when `disable_build_flags`
-  is set on the test or inherited from the wrapped crate). No per-target
-  response or env files are generated for other fast-path targets.
+  is set on the test or inherited from the wrapped crate; debug-symbol
+  collection mirrors this via `crate_build_flags_dep_map`, see
+  `//build/bazel/debug_symbols/README.md`). No per-target response or env
+  files are generated for other fast-path targets.
 
   Prefer `rustc_flags` (fast path) over `build_flags` (slow path) for
   target-local literal flags (such as `--cfg=...`), which also sync to GN

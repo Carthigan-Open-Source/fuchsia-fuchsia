@@ -282,6 +282,50 @@ as host tools or Fuchsia binaries not built with the SDK, a dedicated Bazel
 rule will be needed to perform similar stripping. Tracked by
 https://fxbug.dev/443982549.
 
+## Collecting debug symbols across `build_flags()` targets
+
+`collect_debug_symbols_manifest_aspect` (in
+`//build/bazel/debug_symbols/aspects.bzl`) cannot simply collect debug
+binaries from every `extra_linker_flags()` and `_final_*_build_flags` edge:
+
+- **`executable_link_dep_infos` (executable-only link deps):**
+  `extra_linker_flags(executable_link_deps = ...)` targets do not know at their
+  own analysis step whether an executable or a library consumes them. The
+  aspect therefore holds `executable_link_deps` in
+  `DebugSymbolManifestInfo.executable_link_dep_infos` and only promotes them
+  into `entries` / `unstripped_binaries` at `_final_cc_build_flags` or
+  `_final_rust_build_flags` when `target_type` is `cxx_executable` or
+  `rust_executable`.
+- **`crate_build_flags_dep_map` (wrapped `rust_test(crate = ...)` crates):**
+  Compile-only crates (`rust_common` from `rustc_library()`, and
+  `rust_proc_macro`) never link `link_deps` or `executable_link_deps`, so their
+  `.final_build_flags` rules intentionally emit empty `entries` /
+  `unstripped_binaries` to avoid leaking linker debug symbols across `rlib`
+  `deps` or reviving flags disabled downstream.
+
+  When a standalone or generated `rust_test(crate = ":lib")` wraps a crate,
+  `:lib_test.final_build_flags` inherits `:lib`'s `build_flags` via
+  `_collect_crate_build_flags_list_aspect` (`BuildFlagsListInfo`), rather than
+  listing `:lib`'s flag targets in its own `build_flags` attribute:
+
+  ```text
+  :flags (extra_linker_flags, DebugSymbolManifestInfo)
+     |
+     v
+  :lib.final_build_flags  --[rustc_build_flags_target]--> :lib
+                                                            |
+                                                            v
+  :lib_test.final_build_flags  <--[carrier_attrs: crate]----+
+     |
+     +-- filters pairs against active BuildFlagsListInfo.infos (honors disable_build_flags)
+     +-- promotes active link_deps + executable_link_dep_infos into entries/unstripped_binaries
+  ```
+
+  Forwarding `(label, DebugSymbolManifestInfo)` pairs exclusively along
+  carrier attributes (`rustc_build_flags_target`, `crate`, `shared_library`,
+  `actual`) - never across `deps` - lets `:lib_test` collect active debug
+  symbols from `:lib`'s flags while keeping `rlib` dependencies isolated.
+
 ## Source path remapping (in-tree vs. OOT)
 
 In-tree Bazel builds emit `DW_AT_comp_dir = "."` and `../../<path>` for

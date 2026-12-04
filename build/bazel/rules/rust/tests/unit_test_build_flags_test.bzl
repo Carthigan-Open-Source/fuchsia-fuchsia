@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Analysis tests for unit-test build_flags() forwarding in rustc_*() macros."""
+"""Analysis tests for unit-test and debug-symbol build_flags() forwarding in rustc_*() macros."""
 
 load(
     "@bazel_skylib//lib:unittest.bzl",
@@ -10,8 +10,20 @@ load(
     "asserts",
 )
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
+load(
+    "@fuchsia_rules_common//build_flags:extra_linker_flags.bzl",
+    "extra_linker_flags",
+)
 load("@fuchsia_rules_common//build_flags:providers.bzl", "BuildFlagsInfo", "BuildFlagsListInfo")
+load("@rules_cc//cc:cc_import.bzl", "cc_import")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_shared_library.bzl", "cc_shared_library")
 load("@rules_rust//rust:defs.bzl", "rust_common")
+load(
+    "//build/bazel/debug_symbols:aspects.bzl",
+    "DebugSymbolManifestInfo",
+    "collect_debug_symbols_manifest_aspect",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_dylib.bzl", "rustc_dylib")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
@@ -105,6 +117,55 @@ _unit_test_build_flags_analysis_test = analysistest.make(
         "unexpected_labels": attr.label_list(
             doc = "build_flags() targets that must be absent from the target.",
             providers = [BuildFlagsInfo],
+            default = [],
+        ),
+    },
+)
+
+def _debug_symbols_manifest_entries_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+
+    actual_entry_labels = [
+        entry.label
+        for entry in target[DebugSymbolManifestInfo].entries.to_list()
+    ]
+    for expected_target in ctx.attr.expected_entry_targets:
+        asserts.true(
+            env,
+            expected_target.label in actual_entry_labels,
+            "Expected debug symbol entry {} on {}, got {}.".format(
+                expected_target.label,
+                target.label,
+                actual_entry_labels,
+            ),
+        )
+    for unexpected_target in ctx.attr.unexpected_entry_targets:
+        asserts.false(
+            env,
+            unexpected_target.label in actual_entry_labels,
+            "Unexpected debug symbol entry {} on {}, got {}.".format(
+                unexpected_target.label,
+                target.label,
+                actual_entry_labels,
+            ),
+        )
+
+    if env.failures:
+        fail("\n".join(env.failures))
+    return analysistest.end(env)
+
+_debug_symbols_manifest_entries_test = analysistest.make(
+    _debug_symbols_manifest_entries_test_impl,
+    doc = "Asserts presence and absence of debug symbol entries collected by collect_debug_symbols_manifest_aspect.",
+    extra_target_under_test_aspects = [collect_debug_symbols_manifest_aspect],
+    attrs = {
+        "expected_entry_targets": attr.label_list(
+            doc = "Targets whose binaries must appear in DebugSymbolManifestInfo.entries.",
+            default = [],
+        ),
+        "unexpected_entry_targets": attr.label_list(
+            doc = "Targets whose binaries must not appear in DebugSymbolManifestInfo.entries.",
             default = [],
         ),
     },
@@ -567,12 +628,156 @@ def unit_test_build_flags_test_suite(name):
         visibility = ["//visibility:private"],
     )
 
+    cc_library(
+        name = "ut_bf_link_dep_cc_impl",
+        srcs = ["dep.cc"],
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+
+    cc_shared_library(
+        name = "ut_bf_link_dep_so",
+        shared_lib_name = "libut_bf_link_dep.so",
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+        deps = [":ut_bf_link_dep_cc_impl"],
+    )
+
+    cc_import(
+        name = "ut_bf_link_dep",
+        shared_library = ":ut_bf_link_dep_so",
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+
+    cc_library(
+        name = "ut_bf_exec_dep_cc_impl",
+        srcs = ["dep.cc"],
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+
+    cc_shared_library(
+        name = "ut_bf_exec_dep_so",
+        shared_lib_name = "libut_bf_exec_dep.so",
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+        deps = [":ut_bf_exec_dep_cc_impl"],
+    )
+
+    cc_import(
+        name = "ut_bf_exec_dep",
+        shared_library = ":ut_bf_exec_dep_so",
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+
+    extra_linker_flags(
+        name = "ut_bf_extra_linker_flags",
+        executable_link_deps = [":ut_bf_exec_dep"],
+        link_deps = [":ut_bf_link_dep"],
+        visibility = ["//visibility:private"],
+    )
+
+    rustc_library(
+        name = "ut_bf_debug_lib",
+        srcs = ["lib.rs"],
+        build_flags = [":ut_bf_extra_linker_flags"],
+        edition = "2024",
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+        with_unit_tests = True,
+    )
+
+    rustc_library(
+        name = "ut_bf_debug_rlib_consumer",
+        srcs = ["lib.rs"],
+        edition = "2024",
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+        with_unit_tests = True,
+        deps = [":ut_bf_debug_lib"],
+    )
+
+    rustc_proc_macro(
+        name = "ut_bf_debug_proc_macro",
+        srcs = ["lib.rs"],
+        build_flags = [":ut_bf_extra_linker_flags"],
+        edition = "2024",
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+
+    rustc_test(
+        name = "ut_bf_debug_lib_disabled_flags_test",
+        crate = ":ut_bf_debug_lib",
+        disable_build_flags = [":ut_bf_extra_linker_flags"],
+        edition = "2024",
+        tags = ["manual"],
+        visibility = ["//visibility:private"],
+    )
+
+    _debug_symbols_manifest_entries_test(
+        name = "ut_bf_debug_lib_omits_extra_linker_flags_test",
+        target_under_test = ":ut_bf_debug_lib",
+        unexpected_entry_targets = [
+            ":ut_bf_exec_dep_so",
+            ":ut_bf_link_dep_so",
+        ],
+        visibility = ["//visibility:private"],
+    )
+
+    _debug_symbols_manifest_entries_test(
+        name = "ut_bf_debug_proc_macro_omits_extra_linker_flags_test",
+        target_under_test = ":ut_bf_debug_proc_macro",
+        unexpected_entry_targets = [
+            ":ut_bf_exec_dep_so",
+            ":ut_bf_link_dep_so",
+        ],
+        visibility = ["//visibility:private"],
+    )
+
+    _debug_symbols_manifest_entries_test(
+        name = "ut_bf_debug_lib_unit_test_promotes_extra_linker_flags_test",
+        expected_entry_targets = [
+            ":ut_bf_exec_dep_so",
+            ":ut_bf_link_dep_so",
+        ],
+        target_under_test = ":ut_bf_debug_lib_test",
+        visibility = ["//visibility:private"],
+    )
+
+    _debug_symbols_manifest_entries_test(
+        name = "ut_bf_debug_rlib_consumer_unit_test_does_not_leak_test",
+        target_under_test = ":ut_bf_debug_rlib_consumer_test",
+        unexpected_entry_targets = [
+            ":ut_bf_exec_dep_so",
+            ":ut_bf_link_dep_so",
+        ],
+        visibility = ["//visibility:private"],
+    )
+
+    _debug_symbols_manifest_entries_test(
+        name = "ut_bf_debug_lib_disabled_flags_test_omits_extra_linker_flags_test",
+        target_under_test = ":ut_bf_debug_lib_disabled_flags_test",
+        unexpected_entry_targets = [
+            ":ut_bf_exec_dep_so",
+            ":ut_bf_link_dep_so",
+        ],
+        visibility = ["//visibility:private"],
+    )
+
     native.test_suite(
         name = name,
         visibility = ["//visibility:private"],
         tests = [
             ":ut_bf_additive_build_flags_gating_test",
             ":ut_bf_bin_test_build_flags_test",
+            ":ut_bf_debug_lib_disabled_flags_test_omits_extra_linker_flags_test",
+            ":ut_bf_debug_lib_omits_extra_linker_flags_test",
+            ":ut_bf_debug_lib_unit_test_promotes_extra_linker_flags_test",
+            ":ut_bf_debug_proc_macro_omits_extra_linker_flags_test",
+            ":ut_bf_debug_rlib_consumer_unit_test_does_not_leak_test",
             ":ut_bf_dylib_test_build_flags_test",
             ":ut_bf_lib_test_build_flags_test",
             ":ut_bf_proc_macro_test_build_flags_test",
