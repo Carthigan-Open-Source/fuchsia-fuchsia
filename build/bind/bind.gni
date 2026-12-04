@@ -46,12 +46,17 @@ template("_bind_library_sdk") {
   sdk_deps = []
   all_deps = []
   if (defined(invoker.deps)) {
-    all_deps = invoker.deps
+    all_deps += invoker.deps
+  }
+  if (defined(invoker.public_deps)) {
+    all_deps += invoker.public_deps
   }
   foreach(dep, all_deps) {
     full_label = get_label_info(dep, "label_no_toolchain")
     sdk_dep = "${full_label}_sdk"
-    sdk_deps += [ sdk_dep ]
+    if (sdk_deps + [ sdk_dep ] - [ sdk_dep ] == sdk_deps) {
+      sdk_deps += [ sdk_dep ]
+    }
   }
   _prebuild_info = {
     file_base = file_base

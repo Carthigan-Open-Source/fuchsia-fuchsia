@@ -373,8 +373,7 @@ def _generate_bind_library_build_rules(
         _sdk_template_path(runtime, "bind_library"),
         {
             "{{deps}}": _get_starlark_list(runtime, meta["deps"], "//bind/"),
-            "{{cc_deps}}": _get_starlark_list(
-                runtime,
+            "{{cc_deps}}": _get_starlark_label_list(
                 meta["deps"],
                 "//bind/",
                 "",
