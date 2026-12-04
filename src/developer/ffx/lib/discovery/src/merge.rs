@@ -3,10 +3,15 @@
 // found in the LICENSE file.
 
 use crate::{TargetEvent, TargetHandle, TargetState};
+use addr::TargetAddr;
 
 #[derive(Default)]
-pub(crate) struct TargetSet {
+pub struct TargetSet {
     targets: Vec<TargetHandle>,
+}
+
+fn non_empty_str(opt: Option<&str>) -> Option<&str> {
+    opt.filter(|s| !s.is_empty())
 }
 
 fn is_same_target(th1: &TargetHandle, th2: &TargetHandle) -> bool {
@@ -17,24 +22,23 @@ fn is_same_target(th1: &TargetHandle, th2: &TargetHandle) -> bool {
         ) =>
         // Start with serials. If they both have one, let's assume we're dealing with the same target.
         {
-            if let (Some(s1), Some(s2)) = (serial1, serial2)
-                && (!s1.is_empty() && !s2.is_empty())
+            if let (Some(s1), Some(s2)) =
+                (non_empty_str(serial1.as_deref()), non_empty_str(serial2.as_deref()))
             {
                 if s1 == s2 {
                     (true, "products: same serial")
                 } else {
                     (false, "products: different serials")
                 }
+            } else if addrs1.iter().any(|a| addrs2.contains(a)) {
+                (true, "products: common address")
+            } else if let (Some(n1), Some(n2)) =
+                (non_empty_str(th1.node_name.as_deref()), non_empty_str(th2.node_name.as_deref()))
+                && n1 == n2
+            {
+                (true, "products: same nodename")
             } else {
-                // If at least one doesn't have a serial, then just check the addresses. It's possible that
-                // in an update we got a new address, so just check for intersection.
-                // Note that we are _not_ checking the name -- there's no particular reason to think that
-                // identical names means identical targets.
-                if addrs1.iter().any(|a| addrs2.contains(a)) {
-                    (true, "products: common address")
-                } else {
-                    (false, "products: different serials and addresses")
-                }
+                (false, "products: different serials, addresses, and nodenames")
             }
         }
         (TargetState::Fastboot(fb1), TargetState::Fastboot(fb2)) => {
@@ -57,15 +61,58 @@ fn is_same_target(th1: &TargetHandle, th2: &TargetHandle) -> bool {
     are_same
 }
 
+fn merge_handle_into(existing: &mut TargetHandle, other: TargetHandle, prefer_other_name: bool) {
+    match (&mut existing.state, other.state) {
+        (
+            TargetState::Product { addrs: existing_addrs, serial: existing_serial },
+            TargetState::Product { addrs: other_addrs, serial: other_serial },
+        ) => {
+            if let Some(other_name) = non_empty_str(other.node_name.as_deref())
+                && (prefer_other_name || non_empty_str(existing.node_name.as_deref()).is_none())
+            {
+                existing.node_name = Some(other_name.to_owned());
+            }
+            existing.manual &= other.manual;
+            if non_empty_str(existing_serial.as_deref()).is_none()
+                && let Some(other_s) = non_empty_str(other_serial.as_deref())
+            {
+                *existing_serial = Some(other_s.to_owned());
+            }
+            for addr in other_addrs {
+                if !existing_addrs.contains(&addr) {
+                    existing_addrs.push(addr);
+                }
+            }
+            existing_addrs.sort_by(TargetAddr::compare_by_priority);
+        }
+        (_, other_state) => {
+            *existing = TargetHandle {
+                node_name: other.node_name,
+                state: other_state,
+                manual: other.manual,
+            };
+        }
+    }
+}
+
 impl TargetSet {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self { targets: vec![] }
     }
-    pub(crate) fn into_targets(self) -> Vec<TargetHandle> {
+
+    pub fn into_targets(self) -> Vec<TargetHandle> {
         self.targets
     }
 
-    pub(crate) fn process_event(&mut self, event: TargetEvent) {
+    pub fn merge_handles(handles: impl IntoIterator<Item = TargetHandle>) -> Vec<TargetHandle> {
+        let mut set = Self::new();
+        for handle in handles {
+            set.process_event(TargetEvent::Added(handle));
+        }
+        set.into_targets()
+    }
+
+    pub fn process_event(&mut self, event: TargetEvent) {
         match event {
             TargetEvent::Added(target_handle) => self.process_add(target_handle),
             TargetEvent::Removed(target_handle) => self.process_remove(target_handle),
@@ -73,18 +120,26 @@ impl TargetSet {
     }
 
     fn process_add(&mut self, added_th: TargetHandle) {
-        for t in &mut self.targets {
-            if is_same_target(&t, &added_th) {
-                *t = added_th;
-                return;
+        let Some(mut idx) = self.targets.iter().position(|t| is_same_target(t, &added_th)) else {
+            self.targets.push(added_th);
+            return;
+        };
+        merge_handle_into(&mut self.targets[idx], added_th, true);
+
+        // Merging may populate a serial or nodename that links `targets[idx]` to another
+        // already-recorded entry; fold any transitive matches into `targets[idx]`.
+        loop {
+            let Some(other_idx) = (0..self.targets.len())
+                .find(|&i| i != idx && is_same_target(&self.targets[idx], &self.targets[i]))
+            else {
+                break;
+            };
+            let other = self.targets.remove(other_idx);
+            if other_idx < idx {
+                idx -= 1;
             }
+            merge_handle_into(&mut self.targets[idx], other, false);
         }
-        // Note that one can imagine a constraint that no two targets in self.targets match with
-        // is_same_target(): but imagine adding th1 with addr A, then th2 with addr B, then th1 gets
-        // updated with addrs [A, B]. Now th1 and th2 _would_ match. The complicated version of this
-        // problem involves merging targets when we discover there is a match. To keep things simple
-        // we won't worry about that for now.
-        self.targets.push(added_th);
     }
 
     fn process_remove(&mut self, removed_th: TargetHandle) {
@@ -198,9 +253,12 @@ mod tests {
         let t2 = create_product_target(Some("b"), vec!["[::2]:22"], Some("123"));
         set.process_event(TargetEvent::Added(t1));
         assert_eq!(set.targets.len(), 1);
-        set.process_event(TargetEvent::Added(t2.clone()));
+        set.process_event(TargetEvent::Added(t2));
         assert_eq!(set.targets.len(), 1);
-        assert_eq!(set.targets[0], t2);
+        assert_eq!(
+            set.targets[0],
+            create_product_target(Some("b"), vec!["[::1]:22", "[::2]:22"], Some("123"))
+        );
     }
 
     #[fuchsia::test]
@@ -226,7 +284,7 @@ mod tests {
     }
 
     #[fuchsia::test]
-    fn test_target_set_does_not_merge_on_update() {
+    fn test_target_set_merges_transitively_on_update() {
         let mut set = TargetSet::new();
         let t1 = create_product_target(Some("a"), vec!["[::1]:22"], None);
         let t2 = create_product_target(Some("b"), vec!["[::2]:22"], None);
@@ -234,25 +292,134 @@ mod tests {
             create_product_target(Some("a-updated"), vec!["[::1]:22", "[::2]:22"], None);
 
         set.process_event(TargetEvent::Added(t1));
-        set.process_event(TargetEvent::Added(t2.clone()));
+        set.process_event(TargetEvent::Added(t2));
         assert_eq!(set.targets.len(), 2);
 
-        // This should update t1, but not merge it with t2, even though they now
-        // share an address.
+        // Updating `t1` with `[::2]:22` links it to `t2`, so both entries fold into one.
         set.process_event(TargetEvent::Added(t1_updated.clone()));
-        assert_eq!(set.targets.len(), 2);
+        assert_eq!(set.targets, vec![t1_updated]);
+    }
 
-        // Find t1_updated and t2 in the list and assert they are the only things.
-        let mut found_t1 = false;
-        let mut found_t2 = false;
-        for target in set.targets.iter() {
-            if target == &t1_updated {
-                found_t1 = true;
-            } else if target == &t2 {
-                found_t2 = true;
-            }
-        }
-        assert!(found_t1);
-        assert!(found_t2);
+    #[fuchsia::test]
+    fn test_target_set_preserves_usb_when_mdns_or_uart_arrives_later() {
+        let usb = TargetAddr::UsbCtx(3);
+        let net: TargetAddr = "192.168.1.50:22".parse().unwrap();
+        let uart = TargetAddr::Uart("/dev/ttyUSB0".to_string());
+
+        let usb_handle = TargetHandle {
+            node_name: Some("dev-a".to_string()),
+            state: TargetState::Product {
+                addrs: vec![usb.clone()],
+                serial: Some("S1".to_string()),
+            },
+            manual: false,
+        };
+        let mdns_handle = TargetHandle {
+            node_name: Some("dev-a".to_string()),
+            state: TargetState::Product { addrs: vec![net.clone()], serial: None },
+            manual: false,
+        };
+        let uart_handle = TargetHandle {
+            node_name: None,
+            state: TargetState::Product {
+                addrs: vec![uart.clone()],
+                serial: Some("S1".to_string()),
+            },
+            manual: false,
+        };
+
+        let merged = TargetSet::merge_handles([usb_handle, mdns_handle, uart_handle]);
+        assert_eq!(
+            merged,
+            vec![TargetHandle {
+                node_name: Some("dev-a".to_string()),
+                state: TargetState::Product {
+                    addrs: vec![usb, net, uart],
+                    serial: Some("S1".to_string()),
+                },
+                manual: false,
+            }]
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_target_set_transitive_three_handle_chain() {
+        let net: TargetAddr = "192.168.1.50:22".parse().unwrap();
+        let usb = TargetAddr::UsbCtx(4);
+        let uart = TargetAddr::Uart("/dev/ttyUSB0".to_string());
+
+        let h1 = TargetHandle {
+            node_name: Some("a".to_string()),
+            state: TargetState::Product { addrs: vec![net.clone()], serial: None },
+            manual: false,
+        };
+        let h2 = TargetHandle {
+            node_name: None,
+            state: TargetState::Product {
+                addrs: vec![usb.clone()],
+                serial: Some("S1".to_string()),
+            },
+            manual: false,
+        };
+        let h3 = TargetHandle {
+            node_name: Some("a".to_string()),
+            state: TargetState::Product {
+                addrs: vec![uart.clone()],
+                serial: Some("S1".to_string()),
+            },
+            manual: false,
+        };
+
+        let merged = TargetSet::merge_handles([h1, h2, h3]);
+        assert_eq!(
+            merged,
+            vec![TargetHandle {
+                node_name: Some("a".to_string()),
+                state: TargetState::Product {
+                    addrs: vec![usb, net, uart],
+                    serial: Some("S1".to_string()),
+                },
+                manual: false,
+            }]
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_target_set_distinct_serials_stay_separate_even_with_shared_nodename() {
+        let dev1 = TargetHandle {
+            node_name: Some("shared-name".to_string()),
+            state: TargetState::Product {
+                addrs: vec![TargetAddr::UsbCtx(1)],
+                serial: Some("S1".to_string()),
+            },
+            manual: false,
+        };
+        let dev2 = TargetHandle {
+            node_name: Some("shared-name".to_string()),
+            state: TargetState::Product {
+                addrs: vec![TargetAddr::UsbCtx(2)],
+                serial: Some("S2".to_string()),
+            },
+            manual: false,
+        };
+        let ambiguous_mdns = TargetHandle {
+            node_name: Some("shared-name".to_string()),
+            state: TargetState::Product {
+                addrs: vec!["192.168.1.50:22".parse().unwrap()],
+                serial: None,
+            },
+            manual: false,
+        };
+
+        let merged = TargetSet::merge_handles([dev1, dev2, ambiguous_mdns]);
+        assert_eq!(merged.len(), 2);
+        let serials: Vec<Option<&str>> = merged
+            .iter()
+            .map(|h| match &h.state {
+                TargetState::Product { serial, .. } => serial.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(serials, vec![Some("S1"), Some("S2")]);
     }
 }

@@ -4,14 +4,26 @@
 
 use crate::discovery_stream::{DiagnosticsResolver, NotifierMessage, SingleTargetResolver};
 use discovery::query::TargetInfoQuery;
-use discovery::{DiscoverySources, TargetHandle};
+use discovery::{DiscoverySources, TargetHandle, TargetState};
 use ffx_config::EnvironmentContext;
 use ffx_diagnostics::{Check, CheckFut, Notifier};
-use ffx_diagnostics_formatting::TargetInfoQueryExt;
+use ffx_diagnostics_analytics::ResultExt;
+use ffx_diagnostics_formatting::{AsDiagnosticMessage, TargetInfoQueryExt};
 use futures::stream::StreamExt;
+use safe_string::TermSafe;
 use std::marker::PhantomData;
 use std::path::PathBuf;
 use termio::Colors;
+
+#[derive(thiserror::Error, Debug)]
+enum ResolveTargetError {
+    #[error("Unable to find any matching devices")]
+    NoMatchingDevices,
+    #[error(
+        "Too many targets. You may need to be more specific in the device you are checking. Found: {targets:?}"
+    )]
+    TooManyMatchingTargets { targets: Vec<TargetHandle> },
+}
 
 pub struct ResolveTarget<'a, N, R = SingleTargetResolver> {
     ctx: &'a EnvironmentContext,
@@ -28,9 +40,9 @@ where
     }
 }
 
-// This may need some tweaking if looking at too many/too few sources for each query type.
-fn sources_from_query(query: &TargetInfoQuery) -> DiscoverySources {
-    match query {
+// Filters base query discovery sources according to enabled connectivity settings.
+fn sources_from_query(query: &TargetInfoQuery, ctx: &EnvironmentContext) -> DiscoverySources {
+    let sources = match query {
         TargetInfoQuery::NodenameOrId(_) | TargetInfoQuery::First | TargetInfoQuery::Id(_) => {
             DiscoverySources::all()
         }
@@ -48,7 +60,8 @@ fn sources_from_query(query: &TargetInfoQuery) -> DiscoverySources {
                 | DiscoverySources::GCE
         }
         TargetInfoQuery::Uart(_) => DiscoverySources::UART,
-    }
+    };
+    ffx_target::TransportConfig::from_context(ctx).filter_discovery_sources(sources, query)
 }
 
 fn notify_for_discovery_sources<N>(
@@ -59,9 +72,26 @@ fn notify_for_discovery_sources<N>(
 where
     N: Notifier + Sized,
 {
-    if sources.contains(DiscoverySources::EMULATOR) {
-        // This isn't an option as it's intended to be part of the default config.
-        let emu_instance_roots: Vec<PathBuf> = ctx.get(ffx_config::keys::EMU_INSTANCE_ROOT_DIR)?;
+    let transport = ffx_target::TransportConfig::from_context(ctx);
+    if !transport.usb {
+        notifier
+            .info(format!("USB discovery is disabled via '{}'.", ffx_config::keys::USB_ENABLED))?;
+    }
+    if !transport.network {
+        notifier.info(format!(
+            "Network discovery is disabled via '{}'.",
+            ffx_config::keys::NETWORK_ENABLED
+        ))?;
+    }
+    if sources.contains(DiscoverySources::USB_VSOCK)
+        && let Ok(path) = ctx.get::<PathBuf, _>(usb_driver_api::CONFIG_USB_SOCKET_PATH)
+    {
+        notifier.info(format!("Checking USB VSOCK driver socket at {}", path.display()))?;
+    }
+    if sources.contains(DiscoverySources::EMULATOR)
+        && let Ok(emu_instance_roots) =
+            ctx.get::<Vec<PathBuf>, _>(ffx_config::keys::EMU_INSTANCE_ROOT_DIR)
+    {
         let mut roots = emu_instance_roots.iter();
         if let Some(root) = roots.next() {
             notifier.info(format!("Searching for emulators at {}", root.display()))?;
@@ -109,15 +139,18 @@ where
         input: &Self::Input,
         notifier: &mut Self::Notifier,
     ) -> anyhow::Result<()> {
-        let sources = sources_from_query(&input);
-        let sources_string =
-            sources.iter_names().map(|(n, _)| n.to_owned()).collect::<Vec<_>>().join(", ");
+        let sources = sources_from_query(input, self.ctx);
+        let sources_string = if sources.is_empty() {
+            "no enabled discovery sources".to_owned()
+        } else {
+            sources.iter_names().map(|(n, _)| n.to_owned()).collect::<Vec<_>>().join(", ")
+        };
         let nodename = match input {
             TargetInfoQuery::NodenameOrId(v) => Some(v),
             _ => None,
         };
         if let Some(nodename) = nodename {
-            let safe_nodename = safe_string::TermSafe::from_str_escaped(nodename);
+            let safe_nodename = TermSafe::from_str_escaped(nodename);
             notifier.info(format!(
                 "Attempting to find device \"{safe_nodename}\" via {sources_string}..."
             ))
@@ -134,7 +167,7 @@ where
         let colors = Colors::current();
         let state_str = ffx_diagnostics_formatting::format_target_state(&output.state);
         if let Some(name) = &output.node_name {
-            let safe_name = safe_string::TermSafe::from_str_escaped(name);
+            let safe_name = TermSafe::from_str_escaped(name);
             notifier.on_success(format!(
                 "Device resolved to node: \"{}{}{}\" {state_str}",
                 colors.green, safe_name, colors.reset
@@ -149,59 +182,51 @@ where
         input: Self::Input,
         notifier: &'a mut Self::Notifier,
     ) -> CheckFut<'a, Self::Output> {
-        // This step, on account of it being the most broad, will have the most potential ways to
-        // fail, meaning that the solution space is quite wide. If this fails and there are no
-        // devices found, then that means there are subsequently a great number of ways to resolve
-        // the device. What we can perhaps do instead of discovering in parallel is to go serially,
-        // with each failure to discover devices leading to a specific error.
-        //
-        // There should also not be certain errors if the device is formatted a given way. For
-        // example: if the device is an IP address, we should not attempt to resolve the device via
-        // mDNS, as we already have the IP address.
         Box::pin(async move {
-            let sources = sources_from_query(&input);
-            // There should be some kind of error here if the device resolves to an empty array.
+            let colors = Colors::current();
+            let sources = sources_from_query(&input, self.ctx);
+
             notify_for_discovery_sources(self.ctx, sources, notifier)?;
-            let (notifier_sender, mut notification_stream) = futures::channel::mpsc::unbounded();
-            let resolver = R::from_sources_and_notifier_sender(sources, notifier_sender);
-            let (targets, ()) =
-                futures::join!(resolver.discovered_targets(input.clone(), self.ctx), async {
-                    while let Some(NotifierMessage { ty, msg }) = notification_stream.next().await {
-                        let _ = notifier.update_status(ty, msg);
-                    }
-                });
-            use ffx_diagnostics_analytics::ResultExt;
-            let mut targets: Vec<discovery::TargetHandle> = targets
-                .or_analytics(ffx_target::analytics::PointOfFailure::DiscoveryFailure {
-                    query: Some(input.to_analytics_tag()),
-                    discovery_sources: sources,
-                })
-                .await?;
+            let mut targets = if sources.is_empty() {
+                Vec::new()
+            } else {
+                let (notifier_sender, mut notification_stream) =
+                    futures::channel::mpsc::unbounded();
+                let resolver = R::from_sources_and_notifier_sender(sources, notifier_sender);
+                let (targets, ()) =
+                    futures::join!(resolver.discovered_targets(input.clone(), self.ctx), async {
+                        while let Some(NotifierMessage { ty, msg }) =
+                            notification_stream.next().await
+                        {
+                            let _ = notifier.update_status(ty, msg);
+                        }
+                    });
+                targets
+                    .or_analytics(ffx_target::analytics::PointOfFailure::DiscoveryFailure {
+                        query: Some(input.to_analytics_tag()),
+                        discovery_sources: sources,
+                    })
+                    .await?
+            };
 
             // If there are no devices and we specify something that can be interpreted as an
             // address, then add it to the discovered list.
-            //
-            // This should include addresses, VSock, USB, and will likely include things that will
-            // be added in the future.
             if targets.is_empty()
                 && let Some(addr) = input.get_target_addr()
             {
                 let handle = TargetHandle {
                     node_name: None,
-                    state: discovery::TargetState::Product { addrs: vec![addr], serial: None },
+                    state: TargetState::Product { addrs: vec![addr], serial: None },
                     manual: true,
                 };
                 targets.push(handle);
             }
 
             if targets.is_empty() {
-                let colors = Colors::current();
                 notifier.info(format!(
-                        "{}{}No matching devices were found.{} Ensure the diagnostics logs don't contain your device before proceeding to debugging.",
-                        colors.bold,
-                        colors.red,
-                        colors.reset
-                    ))?;
+                    "{}{}No matching devices were found.{} Ensure the diagnostics logs don't contain your device before proceeding to debugging.",
+                    colors.bold, colors.red, colors.reset
+                ))?;
                 let doc_link = ffx_diagnostics_formatting::doc_link(
                     "development/tools/ffx/workflows/network-connectivity/",
                 );
@@ -209,15 +234,10 @@ where
                     "The following link contains steps for general network debugging: {doc_link}"
                 ))?;
                 for (name, source) in sources.iter_names() {
-                    // TODO(b/427299969): Style hinting should be supported here to remove the need
-                    // for this caller to implement styling. For certain displays styling should
-                    // be skipped entirely: in an infra environment there will be a lot of
-                    // unreadable gibberish surrounding this message.
                     notifier.info(format!(
                         "{}{} failed to find matching devices.{}",
                         colors.red, name, colors.reset
                     ))?;
-                    use ffx_diagnostics_formatting::AsDiagnosticMessage;
                     let additional_message = source.as_diagnostic_message();
                     if !additional_message.is_empty() {
                         notifier.info(additional_message)?;
@@ -230,7 +250,7 @@ where
                     },
                 )
                 .await;
-                return Err(anyhow::anyhow!("Unable to find any matching devices"));
+                return Err(ResolveTargetError::NoMatchingDevices.into());
             }
             if targets.len() > 1 {
                 ffx_diagnostics_analytics::mark_point_of_failure(
@@ -240,9 +260,7 @@ where
                     },
                 )
                 .await;
-                return Err(anyhow::anyhow!(
-                    "Too many targets. You may need to be more specific in the device you are checking. Found: {targets:?}"
-                ));
+                return Err(ResolveTargetError::TooManyMatchingTargets { targets }.into());
             }
             Ok(targets.pop().unwrap())
         })
@@ -252,7 +270,6 @@ where
 #[cfg(test)]
 mod test {
     use super::*;
-    use discovery::TargetState;
     use futures::channel::mpsc::UnboundedSender;
     use std::sync::{Arc, Mutex};
 
@@ -305,7 +322,10 @@ mod test {
         {
             *MOCK_HANDLES.lock().unwrap() = vec![];
         }
-        let env = ffx_config::test_env().build().unwrap();
+        let env = ffx_config::test_env()
+            .runtime_config(ffx_config::keys::UART_ENABLED, serde_json::json!(true))
+            .build()
+            .unwrap();
         let mut notifier = ffx_diagnostics::StringNotifier::new();
         let mut check = ResolveTarget::<_, MockResolver>::new(&env.context);
         let res = check.check(TargetInfoQuery::First, &mut notifier).await;
@@ -425,7 +445,51 @@ mod test {
 
     #[fuchsia::test]
     async fn test_sources_from_query_uart() {
+        let env = ffx_config::test_env().build().unwrap();
         let query = TargetInfoQuery::Uart("/dev/ttyUSB0".to_string());
-        assert_eq!(sources_from_query(&query), DiscoverySources::UART);
+        assert_eq!(sources_from_query(&query, &env.context), DiscoverySources::UART);
+        assert!(
+            !sources_from_query(&TargetInfoQuery::First, &env.context)
+                .contains(DiscoverySources::UART)
+        );
+
+        let no_uart_env = ffx_config::test_env()
+            .runtime_config(ffx_config::keys::UART_ENABLED, serde_json::json!(false))
+            .build()
+            .unwrap();
+        assert_eq!(sources_from_query(&query, &no_uart_env.context), DiscoverySources::empty());
+
+        let uart_env = ffx_config::test_env()
+            .runtime_config(ffx_config::keys::UART_ENABLED, serde_json::json!(true))
+            .build()
+            .unwrap();
+        assert!(
+            sources_from_query(&TargetInfoQuery::First, &uart_env.context)
+                .contains(DiscoverySources::UART)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_sources_from_query_disabled_network_and_usb() {
+        let no_net_env = ffx_config::test_env()
+            .runtime_config(ffx_config::keys::NETWORK_ENABLED, serde_json::json!(false))
+            .build()
+            .unwrap();
+        let sources = sources_from_query(&TargetInfoQuery::First, &no_net_env.context);
+        assert!(!sources.contains(DiscoverySources::MDNS));
+        assert!(!sources.contains(DiscoverySources::FASTBOOT_FILE));
+        assert!(!sources.contains(DiscoverySources::MANUAL));
+        assert!(!sources.contains(DiscoverySources::GCE));
+        assert!(sources.contains(DiscoverySources::USB_VSOCK));
+        assert!(sources.contains(DiscoverySources::USB_FASTBOOT));
+
+        let no_usb_env = ffx_config::test_env()
+            .runtime_config(ffx_config::keys::USB_ENABLED, serde_json::json!(false))
+            .build()
+            .unwrap();
+        let sources = sources_from_query(&TargetInfoQuery::First, &no_usb_env.context);
+        assert!(!sources.contains(DiscoverySources::USB_VSOCK));
+        assert!(!sources.contains(DiscoverySources::USB_FASTBOOT));
+        assert!(sources.contains(DiscoverySources::MDNS));
     }
 }

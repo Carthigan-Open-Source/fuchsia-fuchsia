@@ -107,10 +107,7 @@ impl InstanceSource for UartSource {
 
 impl UartWatcher {
     /// Creates a new `UartWatcher` that watches the specified `socket_dir`.
-    pub(crate) fn new(
-        socket_dir: PathBuf,
-        sender: UnboundedSender<TargetEvent>,
-    ) -> Result<Self, Error> {
+    pub fn new(socket_dir: PathBuf, sender: UnboundedSender<TargetEvent>) -> Result<Self, Error> {
         let watcher = InstanceWatcher::new(socket_dir, sender, UartSource, |path, err| {
             Error::UartWatcher { path, err }
         })?;

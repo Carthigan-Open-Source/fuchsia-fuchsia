@@ -46,9 +46,10 @@ pub mod fastboot_file_watcher;
 pub mod gce_watcher;
 pub mod instance_watcher;
 mod merge;
+pub use merge::TargetSet;
 pub mod query;
-mod uart_watcher;
-mod usb_vsock_watcher;
+pub mod uart_watcher;
+pub mod usb_vsock_watcher;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(2);
 

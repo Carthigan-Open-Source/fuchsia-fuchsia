@@ -11,7 +11,6 @@ use ffx_target::ssh_connector::SshConnector;
 use ffx_target::{Connection, TargetConnection, TargetConnectionError, TransportConnector};
 use fuchsia_async::TimeoutExt;
 use std::time::Duration;
-use termio::Colors;
 
 const DEFAULT_SSH_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -109,17 +108,7 @@ where
         input: &Self::Input,
         notifier: &mut Self::Notifier,
     ) -> anyhow::Result<()> {
-        let state_str = ffx_diagnostics_formatting::format_target_state(&input.state);
-        if let Some(name) = &input.node_name {
-            let colors = Colors::current();
-            let safe_name = safe_string::TermSafe::from_str_escaped(name);
-            notifier.info(format!(
-                "Attempting to connect ssh to device node: \"{}{}{}\" {state_str}",
-                colors.green, safe_name, colors.reset
-            ))
-        } else {
-            notifier.info(format!("Attempting to connect ssh to device {state_str}"))
-        }
+        crate::write_transport_preamble(self.ctx, "ssh", input, notifier)
     }
 
     fn on_success(

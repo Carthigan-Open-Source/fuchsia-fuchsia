@@ -15,6 +15,7 @@ use usb_driver_api::{ConnectError, DeviceEvent, Driver};
 const IDENTIFY_VSOCK_PORT: u32 = 201;
 
 /// Watches for devices that speak the USB VSOCK protocol.
+#[derive(Debug)]
 pub struct UsbVsockWatcher {
     /// Task for the drain loop
     _drain_task: Task<()>,
@@ -43,7 +44,21 @@ impl From<fidl_rcs::IdentifyHostError> for NodeNameFetchError {
 impl UsbVsockWatcher {
     /// Create a new [`UsbVsockWatcher`]. Starts a task which begins watching
     /// for devices immediately.
-    pub(crate) fn new(socket_path: PathBuf, sender: UnboundedSender<TargetEvent>) -> Self {
+    pub fn new(socket_path: PathBuf, sender: UnboundedSender<TargetEvent>) -> Self {
+        Self::new_with_observer(socket_path, sender, |_, _| {})
+    }
+
+    /// Create a new [`UsbVsockWatcher`] with an event observer callback invoked with each
+    /// [`DeviceEvent`] and its resolved nodename (if any) before emitting the corresponding
+    /// [`TargetEvent`].
+    pub fn new_with_observer<F>(
+        socket_path: PathBuf,
+        sender: UnboundedSender<TargetEvent>,
+        mut on_event: F,
+    ) -> Self
+    where
+        F: FnMut(&DeviceEvent, Option<&str>) + 'static,
+    {
         let _drain_task = Task::local(async move {
             let driver = match Driver::init(&socket_path).await {
                 Ok(d) => d,
@@ -94,6 +109,7 @@ impl UsbVsockWatcher {
                 } else {
                     None
                 };
+                on_event(&event, nodename.as_deref());
                 let _ = sender.unbounded_send(TargetEvent::from_usb_event(event, nodename));
             }
         });

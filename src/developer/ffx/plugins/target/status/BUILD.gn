@@ -2,6 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+group("tests") {
+  testonly = true
+  deps = [ ":ffx_target_status_test($host_toolchain)" ]
+}
+
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -51,4 +56,25 @@ ffx_plugin("ffx_target_status") {
     "//third_party/rust_crates:schemars",
     "//third_party/rust_crates:serde",
   ]
+}
+if (is_host) {
+  rustc_test("ffx_target_status_test") {
+    sources = [ "src/lib.rs" ]
+    edition = "2024"
+    deps = [
+             ":ffx_target_status_args",
+             "//src/developer/ffx/config:lib",
+             "//src/developer/ffx/lib/diagnostics:lib",
+             "//src/developer/ffx/lib/diagnostics/checks:lib",
+             "//src/developer/ffx/lib/fho:lib",
+             "//src/developer/ffx/lib/writer:lib",
+             "//third_party/rust_crates:anyhow",
+             "//third_party/rust_crates:schemars",
+             "//third_party/rust_crates:serde",
+           ] +
+           [
+             "//src/lib/fuchsia",
+             "//third_party/rust_crates:serde_json",
+           ]
+  }
 }

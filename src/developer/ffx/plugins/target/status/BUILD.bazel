@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 load("//src/developer/ffx/build:ffx_plugin.bzl", "ffx_plugin")
 
 package(default_applicable_licenses = ["//:license"])
@@ -27,5 +28,14 @@ ffx_plugin(
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:schemars",
         "//third_party/rust_crates/vendor:serde",
+    ],
+)
+
+host_rustc_test(
+    name = "ffx_target_status_test",
+    crate = ":ffx_target_status",
+    deps = [
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:serde_json",
     ],
 )

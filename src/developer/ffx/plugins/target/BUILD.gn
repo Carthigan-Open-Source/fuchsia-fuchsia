@@ -53,6 +53,7 @@ if (is_host) {
       "show:tests",
       "snapshot:tests",
       "ssh:tests",
+      "status:tests",
       "update:tests",
       "wait:tests",
       "wipe:tests",

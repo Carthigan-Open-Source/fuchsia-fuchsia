@@ -53,9 +53,10 @@ pub use registry::{
     RegisteredTarget, register_targets, targets_file_path, upsert_registered_target,
 };
 pub use resolve::{
-    DefaultTargetResolver, Resolution, TargetResolver, build_discovery,
-    build_discovery_builder_common, build_discovery_from_config, discover_single_default_target,
-    get_discovered_targets, get_discovery_stream, resolve_target_address,
+    DefaultTargetResolver, DiscoveryPaths, Resolution, TargetResolver, TransportConfig,
+    build_discovery, build_discovery_builder_common, build_discovery_from_config,
+    discover_single_default_target, get_discovered_targets, get_discovery_stream,
+    resolve_target_address, short_circuit_events_by_sources, uart_driver_socket_dir,
 };
 pub use target_connector::{
     TargetConnectError, TargetConnector, TargetResolutionError, setup_fake_resolution,

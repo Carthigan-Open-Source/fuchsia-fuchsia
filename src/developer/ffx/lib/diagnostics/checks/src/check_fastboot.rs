@@ -3,15 +3,25 @@
 // found in the LICENSE file.
 
 use discovery::{FastbootConnectionState, TargetHandle, TargetState};
+use ffx_config::EnvironmentContext;
 use ffx_diagnostics::{Check, CheckFut, Notifier};
 use ffx_diagnostics_analytics::{PointOfFailure, ResultExt};
 use ffx_fastboot_connection_factory::{
     ConnectionFactory, FastbootConnectionFactory, FastbootConnectionKind,
 };
-use termio::Colors;
+
+#[derive(thiserror::Error, Debug)]
+enum FastbootStatusError {
+    #[error("received non-fastboot target handle: {handle:?}")]
+    NonFastbootHandle { handle: TargetHandle },
+    #[error(
+        "Fastboot device requires {transport} connectivity, which is disabled in ffx config via '{config_key}=false'."
+    )]
+    TransportDisabled { transport: &'static str, config_key: &'static str },
+}
 
 pub async fn check_fastboot_device<N>(
-    context: &ffx_config::EnvironmentContext,
+    context: &EnvironmentContext,
     notifier: &mut N,
     device: TargetHandle,
 ) -> fho::Result<()>
@@ -19,10 +29,11 @@ where
     N: Notifier + std::marker::Unpin,
 {
     let factory = ConnectionFactory::new(context);
-    check_fastboot_device_impl(&factory, notifier, device).await
+    check_fastboot_device_impl(context, &factory, notifier, device).await
 }
 
 pub(crate) async fn check_fastboot_device_impl<N, F>(
+    context: &EnvironmentContext,
     factory: &F,
     notifier: &mut N,
     device: TargetHandle,
@@ -31,24 +42,25 @@ where
     N: Notifier + std::marker::Unpin,
     F: FastbootConnectionFactory,
 {
-    let (info, notifier) = FastbootDeviceStatus::new(factory)
+    let (info, notifier) = FastbootDeviceStatus::new(context, factory)
         .check_with_notifier(device, notifier)
         .await
         .map_err(|e| fho::Error::User(e.into()))?;
-    let colors = Colors::current();
+    let colors = termio::Colors::current();
     let safe_info = safe_string::TermSafe::from_str_escaped(&info);
     notifier.on_success(format!("Got device info: {}{safe_info}{}", colors.green, colors.reset))?;
     Ok(())
 }
 
 pub struct FastbootDeviceStatus<'a, F, N> {
+    context: &'a EnvironmentContext,
     factory: &'a F,
     _w: std::marker::PhantomData<N>,
 }
 
 impl<'a, F, N> FastbootDeviceStatus<'a, F, N> {
-    pub fn new(factory: &'a F) -> Self {
-        Self { factory, _w: Default::default() }
+    pub fn new(context: &'a EnvironmentContext, factory: &'a F) -> Self {
+        Self { context, factory, _w: Default::default() }
     }
 }
 
@@ -95,11 +107,20 @@ where
                         PointOfFailure::NonFastbootTargetHandle { handle: input.clone() },
                     )
                     .await;
-                    return Err(anyhow::anyhow!("received non-fastboot target handle: {input:?}"));
+                    return Err(FastbootStatusError::NonFastbootHandle { handle: input }.into());
                 }
             };
+            let transport = ffx_target::TransportConfig::from_context(self.context);
+
             let (connection_kind, doc_section) = match &fastboot_state.connection_state {
                 FastbootConnectionState::Usb => {
+                    if !transport.usb {
+                        return Err(FastbootStatusError::TransportDisabled {
+                            transport: "USB",
+                            config_key: ffx_config::keys::USB_ENABLED,
+                        }
+                        .into());
+                    }
                     let discovery::TargetState::Fastboot(discovery::FastbootTargetState {
                         ref serial_number,
                         ..
@@ -116,20 +137,38 @@ where
                 }
                 // This assumes the first address in the array will a.) exist, and b.) be the _most
                 // correct_ address from which we're selecting.
-                FastbootConnectionState::Tcp(v) => (
-                    FastbootConnectionKind::Tcp(
-                        input.node_name.clone().unwrap_or_else(|| "".to_owned()),
-                        v[0].into(),
-                    ),
-                    "fastboot-file-discovery",
-                ),
-                FastbootConnectionState::Udp(v) => (
-                    FastbootConnectionKind::Udp(
-                        input.node_name.clone().unwrap_or_else(|| "".to_owned()),
-                        v[0].into(),
-                    ),
-                    "fastboot-file-discovery",
-                ),
+                FastbootConnectionState::Tcp(v) => {
+                    if !transport.network {
+                        return Err(FastbootStatusError::TransportDisabled {
+                            transport: "network (Fastboot over TCP)",
+                            config_key: ffx_config::keys::NETWORK_ENABLED,
+                        }
+                        .into());
+                    }
+                    (
+                        FastbootConnectionKind::Tcp(
+                            input.node_name.clone().unwrap_or_else(|| "".to_owned()),
+                            v[0].into(),
+                        ),
+                        "fastboot-file-discovery",
+                    )
+                }
+                FastbootConnectionState::Udp(v) => {
+                    if !transport.network {
+                        return Err(FastbootStatusError::TransportDisabled {
+                            transport: "network (Fastboot over UDP)",
+                            config_key: ffx_config::keys::NETWORK_ENABLED,
+                        }
+                        .into());
+                    }
+                    (
+                        FastbootConnectionKind::Udp(
+                            input.node_name.clone().unwrap_or_else(|| "".to_owned()),
+                            v[0].into(),
+                        ),
+                        "fastboot-file-discovery",
+                    )
+                }
             };
             let doc_link = ffx_diagnostics_formatting::doc_link(&format!(
                 "development/tools/ffx/workflows/network-connectivity/device-discovery#{doc_section}"
@@ -158,6 +197,7 @@ mod test {
 
     #[fuchsia::test]
     async fn test_fastboot_check_tcp() {
+        let env = ffx_config::test_env().build().unwrap();
         let (state, factory) = setup_connection_factory();
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1234);
         let handle = TargetHandle {
@@ -171,13 +211,14 @@ mod test {
         let mut notifier = ffx_diagnostics::StringNotifier::new();
         let fake_serial = "fake-serial-number".to_string();
         state.lock().unwrap().set_var("serialno".to_string(), fake_serial.clone());
-        let mut check = FastbootDeviceStatus::new(&factory);
+        let mut check = FastbootDeviceStatus::new(&env.context, &factory);
         let res = check.check(handle, &mut notifier).await.unwrap();
         assert_eq!(res, fake_serial);
     }
 
     #[fuchsia::test]
     async fn test_fastboot_check_udp() {
+        let env = ffx_config::test_env().build().unwrap();
         let (state, factory) = setup_connection_factory();
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1234);
         let handle = TargetHandle {
@@ -191,13 +232,14 @@ mod test {
         let mut notifier = ffx_diagnostics::StringNotifier::new();
         let fake_serial = "fake-serial-number".to_string();
         state.lock().unwrap().set_var("serialno".to_string(), fake_serial.clone());
-        let mut check = FastbootDeviceStatus::new(&factory);
+        let mut check = FastbootDeviceStatus::new(&env.context, &factory);
         let res = check.check(handle, &mut notifier).await.unwrap();
         assert_eq!(res, fake_serial);
     }
 
     #[fuchsia::test]
     async fn test_fastboot_check_usb() {
+        let env = ffx_config::test_env().build().unwrap();
         let (state, factory) = setup_connection_factory();
         let handle = TargetHandle {
             node_name: Some("test-node".to_string()),
@@ -210,13 +252,14 @@ mod test {
         let mut notifier = ffx_diagnostics::StringNotifier::new();
         let fake_serial = "fake-serial-number".to_string();
         state.lock().unwrap().set_var("serialno".to_string(), fake_serial.clone());
-        let mut check = FastbootDeviceStatus::new(&factory);
+        let mut check = FastbootDeviceStatus::new(&env.context, &factory);
         let res = check.check(handle, &mut notifier).await.unwrap();
         assert_eq!(res, fake_serial);
     }
 
     #[fuchsia::test]
     async fn test_fastboot_check_failure() {
+        let env = ffx_config::test_env().build().unwrap();
         let (_state, factory) = setup_connection_factory();
         let handle = TargetHandle {
             node_name: Some("test-node".to_string()),
@@ -224,13 +267,14 @@ mod test {
             manual: false,
         };
         let mut notifier = ffx_diagnostics::StringNotifier::new();
-        let mut check = FastbootDeviceStatus::new(&factory);
+        let mut check = FastbootDeviceStatus::new(&env.context, &factory);
         let res = check.check(handle, &mut notifier).await;
         assert!(res.is_err());
     }
 
     #[fuchsia::test]
     async fn test_fastboot_check_connection_error_doc_links() {
+        let env = ffx_config::test_env().build().unwrap();
         // By default, `setup_connection_factory()` leaves the fake fastboot variable map empty, so
         // `get_var("serialno")` fails with `FastbootError::GetVariableError`.
         let (_state, factory) = setup_connection_factory();
@@ -243,7 +287,7 @@ mod test {
             manual: false,
         };
         let mut notifier = ffx_diagnostics::StringNotifier::new();
-        let mut check = FastbootDeviceStatus::new(&factory);
+        let mut check = FastbootDeviceStatus::new(&env.context, &factory);
         let err = check.check(usb_handle, &mut notifier).await.unwrap_err().to_string();
         assert!(
             err.contains("#usb-fastboot-discovery"),
@@ -282,6 +326,7 @@ mod test {
 
     #[fuchsia::test]
     async fn test_check_fastboot_device_escapes_control_characters() {
+        let env = ffx_config::test_env().build().unwrap();
         let (state, factory) = setup_connection_factory();
         let handle = TargetHandle {
             node_name: Some("test-node".to_string()),
@@ -294,11 +339,76 @@ mod test {
         let mut notifier = ffx_diagnostics::StringNotifier::new();
         let malicious_serial = "serial\x1b[31m_evil\n\0".to_string();
         state.lock().unwrap().set_var("serialno".to_string(), malicious_serial);
-        check_fastboot_device_impl(&factory, &mut notifier, handle).await.unwrap();
+        check_fastboot_device_impl(&env.context, &factory, &mut notifier, handle).await.unwrap();
 
         let output: String = notifier.into();
         assert!(!output.contains('\x1b'));
         assert!(!output.contains('\0'));
         assert!(output.contains("serial\\u{1b}[31m_evil\\n\\u{0}"));
+    }
+
+    #[fuchsia::test]
+    async fn test_fastboot_disabled_network_and_usb() {
+        let no_net_env = ffx_config::test_env()
+            .runtime_config(ffx_config::keys::NETWORK_ENABLED, serde_json::json!(false))
+            .build()
+            .unwrap();
+        let (state, factory) = setup_connection_factory();
+        state.lock().unwrap().set_var("serialno".to_string(), "usb-serial".to_string());
+
+        let usb_handle = TargetHandle {
+            node_name: None,
+            state: TargetState::Fastboot(discovery::FastbootTargetState {
+                serial_number: "usb-serial".to_string(),
+                connection_state: FastbootConnectionState::Usb,
+            }),
+            manual: false,
+        };
+        let mut notifier = ffx_diagnostics::StringNotifier::new();
+        check_fastboot_device_impl(
+            &no_net_env.context,
+            &factory,
+            &mut notifier,
+            usb_handle.clone(),
+        )
+        .await
+        .expect("USB fastboot must still work when network is disabled");
+
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 1234);
+        let tcp_handle = TargetHandle {
+            node_name: None,
+            state: TargetState::Fastboot(discovery::FastbootTargetState {
+                serial_number: "tcp-serial".to_string(),
+                connection_state: FastbootConnectionState::Tcp(vec![TargetIpAddr::from(addr)]),
+            }),
+            manual: false,
+        };
+        let mut tcp_notifier = ffx_diagnostics::StringNotifier::new();
+        let err = check_fastboot_device_impl(
+            &no_net_env.context,
+            &factory,
+            &mut tcp_notifier,
+            tcp_handle,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(ffx_config::keys::NETWORK_ENABLED), "Got: {err}");
+
+        let no_usb_env = ffx_config::test_env()
+            .runtime_config(ffx_config::keys::USB_ENABLED, serde_json::json!(false))
+            .build()
+            .unwrap();
+        let mut usb_notifier = ffx_diagnostics::StringNotifier::new();
+        let err = check_fastboot_device_impl(
+            &no_usb_env.context,
+            &factory,
+            &mut usb_notifier,
+            usb_handle,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains(ffx_config::keys::USB_ENABLED), "Got: {err}");
     }
 }

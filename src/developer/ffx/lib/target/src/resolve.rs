@@ -34,6 +34,7 @@ use crate::vsock_connector::VSockConnector;
 use crate::{TargetInfo, get_target_specifier_with_source, target_source_for_query};
 
 const CONFIG_TARGET_SSH_TIMEOUT: &str = "target.host_pipe_ssh_timeout";
+const SHARED_DATA_CONFIG_KEY: &str = "shared_data";
 
 const TARGET_DEFAULT_PORT: u16 = 22;
 const DEFAULT_SSH_TIMEOUT_MS: u64 = 10000;
@@ -432,50 +433,182 @@ mock! {
     }
 }
 
-pub(crate) fn build_discovery_builder(
+pub const DEFAULT_USB_ENABLED: bool = true;
+pub const DEFAULT_NETWORK_ENABLED: bool = true;
+pub const DEFAULT_VSOCK_ENABLED: bool = false;
+pub const DEFAULT_UART_DISCOVERY_ENABLED: bool = false;
+pub const DEFAULT_UART_CONNECTION_ENABLED: bool = true;
+
+/// Effective transport enablement flags read from `connectivity.enable_*` config keys.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TransportConfig {
+    pub usb: bool,
+    pub network: bool,
+    pub vsock: bool,
+    uart: Option<bool>,
+}
+
+impl TransportConfig {
+    pub fn from_context(ctx: &EnvironmentContext) -> Self {
+        Self {
+            usb: ctx.get(keys::USB_ENABLED).unwrap_or(DEFAULT_USB_ENABLED),
+            network: ctx.get(keys::NETWORK_ENABLED).unwrap_or(DEFAULT_NETWORK_ENABLED),
+            vsock: ctx.get(keys::VSOCK_ENABLED).unwrap_or(DEFAULT_VSOCK_ENABLED),
+            uart: ctx.get::<bool, _>(keys::UART_ENABLED).ok(),
+        }
+    }
+
+    pub fn uart_discovery_enabled(&self) -> bool {
+        self.uart.unwrap_or(DEFAULT_UART_DISCOVERY_ENABLED)
+    }
+
+    pub fn uart_connection_enabled(&self) -> bool {
+        self.uart.unwrap_or(DEFAULT_UART_CONNECTION_ENABLED)
+    }
+
+    pub fn disabled_key_for(&self, addr: &TargetAddr) -> Option<&'static str> {
+        match addr {
+            TargetAddr::UsbCtx(_) if !self.usb => Some(keys::USB_ENABLED),
+            TargetAddr::Net(_) if !self.network => Some(keys::NETWORK_ENABLED),
+            TargetAddr::VSockCtx(_) if !self.vsock => Some(keys::VSOCK_ENABLED),
+            TargetAddr::Uart(_) if !self.uart_connection_enabled() => Some(keys::UART_ENABLED),
+            _ => None,
+        }
+    }
+
+    /// Removes discovery sources disabled by `connectivity.enable_*` settings.
+    ///
+    /// UART discovery defaults to `false` for general queries, while explicit `uart:...` queries
+    /// remain enabled unless `connectivity.enable_uart` is explicitly `false`.
+    pub fn filter_discovery_sources(
+        &self,
+        mut sources: DiscoverySources,
+        query: &TargetInfoQuery,
+    ) -> DiscoverySources {
+        if !self.usb {
+            sources.remove(DiscoverySources::USB_VSOCK | DiscoverySources::USB_FASTBOOT);
+        }
+        if !self.network {
+            sources.remove(
+                DiscoverySources::MDNS
+                    | DiscoverySources::FASTBOOT_FILE
+                    | DiscoverySources::MANUAL
+                    | DiscoverySources::GCE,
+            );
+        }
+        let uart_enabled = match query {
+            TargetInfoQuery::Uart(_) => self.uart_connection_enabled(),
+            _ => self.uart_discovery_enabled(),
+        };
+        if !uart_enabled {
+            sources.remove(DiscoverySources::UART);
+        }
+        sources
+    }
+}
+
+/// Discovery source paths resolved from config for the active [`DiscoverySources`].
+#[derive(Clone, Debug, Default)]
+pub struct DiscoveryPaths {
+    pub emulator_instance_root: Option<Vec<PathBuf>>,
+    pub fastboot_file_path: Option<PathBuf>,
+    pub usb_driver_socket: Option<PathBuf>,
+    pub gce_instance_root: Option<PathBuf>,
+    pub uart_driver_socket_dir: Option<PathBuf>,
+}
+
+impl DiscoveryPaths {
+    pub fn from_context(sources: DiscoverySources, ctx: &EnvironmentContext) -> Self {
+        let mut paths = Self::default();
+        if sources.contains(DiscoverySources::EMULATOR) {
+            // If there is an error getting the config option, it is ignored to prevent
+            // ffx-strict from failing when default configuration is not overridden.
+            paths.emulator_instance_root = ctx.get(keys::EMU_INSTANCE_ROOT_DIR).ok();
+        }
+        if sources.contains(DiscoverySources::FASTBOOT_FILE) {
+            // If there is an error getting the config option, it is ignored to prevent
+            // ffx-strict from failing when default configuration is not overridden.
+            paths.fastboot_file_path = ctx.get(keys::FASTBOOT_FILE_PATH).ok();
+        }
+        if sources.contains(DiscoverySources::USB_VSOCK) {
+            paths.usb_driver_socket = ctx.get(usb_driver_api::CONFIG_USB_SOCKET_PATH).ok();
+            if let Some(path) = &paths.usb_driver_socket {
+                try_daemon_autostart(path, ctx);
+            }
+        }
+        if sources.contains(DiscoverySources::GCE) {
+            paths.gce_instance_root = ctx.get(keys::GCE_INSTANCE_ROOT_DIR).ok();
+        }
+        if sources.contains(DiscoverySources::UART) {
+            paths.uart_driver_socket_dir = uart_driver_socket_dir(ctx);
+        }
+        paths
+    }
+
+    /// Removes transport sources that cannot actually produce discovery events (for example,
+    /// `USB_VSOCK` when no driver is listening on its socket, or `UART` when unconfigured) so
+    /// multi-transport short-circuiting does not wait for a response that cannot arrive.
+    pub fn reachable_short_circuit_sources(
+        &self,
+        mut sources: DiscoverySources,
+    ) -> DiscoverySources {
+        if sources.contains(DiscoverySources::USB_VSOCK)
+            && self
+                .usb_driver_socket
+                .as_ref()
+                .is_none_or(|p| std::os::unix::net::UnixStream::connect(p).is_err())
+        {
+            sources.remove(DiscoverySources::USB_VSOCK);
+        }
+        if sources.contains(DiscoverySources::UART) && self.uart_driver_socket_dir.is_none() {
+            sources.remove(DiscoverySources::UART);
+        }
+        sources
+    }
+}
+
+/// Returns the directory used for UART driver sockets and metadata, if configured.
+pub fn uart_driver_socket_dir(ctx: &EnvironmentContext) -> Option<PathBuf> {
+    ctx.get::<PathBuf, _>(SHARED_DATA_CONFIG_KEY)
+        .ok()
+        .or_else(|| ctx.get_shared_data_path().ok())
+        .map(|p| p.join(uart_driver_api::UART_SHARED_SUBDIR))
+}
+
+pub(crate) fn build_discovery_builder_with_paths(
     sources: DiscoverySources,
+    paths: &DiscoveryPaths,
     ctx: &EnvironmentContext,
 ) -> DiscoveryBuilder {
     let mut builder = DiscoveryBuilder::default()
         .set_source(sources)
-        .with_timeout_msecs(ctx.get(ffx_config::keys::DISCOVERY_TIMEOUT_MS).ok());
+        .with_timeout_msecs(ctx.get(keys::DISCOVERY_TIMEOUT_MS).ok());
 
     if sources.contains(DiscoverySources::EMULATOR) {
-        // If there is an error getting the config option, it is ignored to prevent
-        // ffx-strict from failing when default configuration is not overridden.
-        let emu_instance_root = ctx.get(ffx_config::keys::EMU_INSTANCE_ROOT_DIR).ok();
-        builder = builder.with_emulator_instance_root(emu_instance_root);
+        builder = builder.with_emulator_instance_root(paths.emulator_instance_root.clone());
     }
     if sources.contains(DiscoverySources::FASTBOOT_FILE) {
-        // If there is an error getting the config option, it is ignored to prevent
-        // ffx-strict from failing when default configuration is not overridden.
-        let fastboot_file_path = ctx.get(ffx_config::keys::FASTBOOT_FILE_PATH).ok();
-        builder = builder.with_fastboot_devices_file_path(fastboot_file_path);
+        builder = builder.with_fastboot_devices_file_path(paths.fastboot_file_path.clone());
     }
-
     if sources.contains(DiscoverySources::USB_VSOCK) {
-        let usb_driver_socket = ctx.get(usb_driver_api::CONFIG_USB_SOCKET_PATH).ok();
-        if let Some(path) = &usb_driver_socket {
-            try_daemon_autostart(path, ctx);
-        }
-        builder = builder.with_usb_vsock_driver_socket_path(usb_driver_socket);
+        builder = builder.with_usb_vsock_driver_socket_path(paths.usb_driver_socket.clone());
     }
-
     if sources.contains(DiscoverySources::GCE) {
-        let gce_instance_root = ctx.get(ffx_config::keys::GCE_INSTANCE_ROOT_DIR).ok();
-        builder = builder.with_gce_instance_root(gce_instance_root);
+        builder = builder.with_gce_instance_root(paths.gce_instance_root.clone());
     }
-
     if sources.contains(DiscoverySources::UART) {
-        let uart_driver_socket_dir = ctx
-            .get::<PathBuf, _>("shared_data")
-            .ok()
-            .or_else(|| ctx.get_shared_data_path().ok())
-            .map(|p| p.join(uart_driver_api::UART_SHARED_SUBDIR));
-        builder = builder.with_uart_driver_socket_dir(uart_driver_socket_dir);
+        builder = builder.with_uart_driver_socket_dir(paths.uart_driver_socket_dir.clone());
     }
 
     builder
+}
+
+pub(crate) fn build_discovery_builder(
+    sources: DiscoverySources,
+    ctx: &EnvironmentContext,
+) -> DiscoveryBuilder {
+    let paths = DiscoveryPaths::from_context(sources, ctx);
+    build_discovery_builder_with_paths(sources, &paths, ctx)
 }
 
 pub fn build_discovery(sources: DiscoverySources, ctx: &EnvironmentContext) -> Discovery {
@@ -492,31 +625,39 @@ pub fn build_discovery_builder_common(ctx: &EnvironmentContext) -> DiscoveryBuil
     // Fastboot targets (bootloaders) are not ssh-able and do not support target
     // address resolution, so we exclude them from configuration-based discovery.
     sources.remove(DiscoverySources::USB_FASTBOOT | DiscoverySources::FASTBOOT_FILE);
-    if !ctx.get(ffx_config::keys::USB_ENABLED).unwrap_or(true) {
+    let transport = TransportConfig::from_context(ctx);
+    if !transport.usb {
         sources.remove(DiscoverySources::USB_VSOCK);
     }
-    if !ctx.get(ffx_config::keys::NETWORK_ENABLED).unwrap_or(true) {
+    if !transport.network {
         sources.remove(DiscoverySources::MDNS);
     }
-    if !ctx.get(ffx_config::keys::UART_ENABLED).unwrap_or(false) {
+    if !transport.uart_discovery_enabled() {
         sources.remove(DiscoverySources::UART);
     }
     build_discovery_builder(sources, ctx)
 }
 
-fn handle_transport_sources(th: &TargetHandle) -> DiscoverySources {
+fn handle_transport_sources(th: &TargetHandle, vsock_enabled: bool) -> DiscoverySources {
     match &th.state {
         discovery::TargetState::Product { addrs, .. } => {
+            if addrs.is_empty() {
+                return DiscoverySources::all();
+            }
             let mut seen = DiscoverySources::empty();
             for addr in addrs {
                 match addr {
                     TargetAddr::Net(_) => seen.insert(DiscoverySources::MDNS),
                     TargetAddr::UsbCtx(_) => seen.insert(DiscoverySources::USB_VSOCK),
                     TargetAddr::Uart(_) => seen.insert(DiscoverySources::UART),
-                    TargetAddr::VSockCtx(_) => seen.insert(DiscoverySources::EMULATOR),
+                    TargetAddr::VSockCtx(_) => {
+                        if vsock_enabled {
+                            seen.insert(DiscoverySources::EMULATOR);
+                        }
+                    }
                 }
             }
-            if seen.is_empty() { DiscoverySources::all() } else { seen }
+            seen
         }
         discovery::TargetState::Fastboot(_)
         | discovery::TargetState::Zedboot
@@ -524,11 +665,18 @@ fn handle_transport_sources(th: &TargetHandle) -> DiscoverySources {
     }
 }
 
-fn short_circuit_stream_by_sources(
+/// Short-circuits a discovery [`TargetEvent`] stream once all expected transport sources in
+/// `sources` have reported a match (or immediately for non-symbolic queries).
+///
+/// Only treats [`TargetAddr::VSockCtx`] handles as short-circuitable emulator transports when
+/// `vsock_enabled` is `true`, so a VSOCK-only handle does not short-circuit before mDNS delivers
+/// an SSH address while VSOCK connectivity is disabled.
+pub fn short_circuit_events_by_sources(
     stream: impl Stream<Item = TargetEvent>,
     query: TargetInfoQuery,
     sources: DiscoverySources,
-) -> impl Stream<Item = TargetHandle> {
+    vsock_enabled: bool,
+) -> impl Stream<Item = TargetEvent> {
     let expected_transports =
         sources & (DiscoverySources::MDNS | DiscoverySources::USB_VSOCK | DiscoverySources::UART);
     let wait_for_all_transports =
@@ -540,26 +688,36 @@ fn short_circuit_stream_by_sources(
             if tx.is_none() {
                 return futures::future::ready(None);
             }
-            let th = if let TargetEvent::Added(th) = ev {
-                if !is_first {
-                    seen.insert(handle_transport_sources(&th));
-                    if !wait_for_all_transports
-                        || seen.contains(expected_transports)
-                        || seen.contains(DiscoverySources::EMULATOR)
-                    {
-                        if let Some(tx) = tx.take() {
-                            let _ = tx.send(());
-                        }
+            if let TargetEvent::Added(ref th) = ev
+                && !is_first
+            {
+                seen.insert(handle_transport_sources(th, vsock_enabled));
+                if !wait_for_all_transports
+                    || seen.contains(expected_transports)
+                    || seen.contains(DiscoverySources::EMULATOR)
+                {
+                    if let Some(tx) = tx.take() {
+                        let _ = tx.send(());
                     }
                 }
-                Some(th)
-            } else {
-                None
-            };
-            futures::future::ready(Some(th))
+            }
+            futures::future::ready(Some(ev))
         })
-        .filter_map(futures::future::ready)
         .take_until(single_target_rx)
+}
+
+fn short_circuit_stream_by_sources(
+    stream: impl Stream<Item = TargetEvent>,
+    query: TargetInfoQuery,
+    sources: DiscoverySources,
+    vsock_enabled: bool,
+) -> impl Stream<Item = TargetHandle> {
+    short_circuit_events_by_sources(stream, query, sources, vsock_enabled).filter_map(|ev| {
+        futures::future::ready(match ev {
+            TargetEvent::Added(th) => Some(th),
+            TargetEvent::Removed(_) => None,
+        })
+    })
 }
 
 // Return a stream of TargetHandles that come from the specified sources, and
@@ -571,9 +729,14 @@ fn get_discovery_stream_with_sources(
     sources: DiscoverySources,
     ctx: &EnvironmentContext,
 ) -> std::result::Result<impl Stream<Item = TargetHandle>, crate::FfxTargetCrateError> {
-    let discovery = build_discovery_builder(sources, ctx).with_short_circuit(false).build(ctx);
+    let paths = DiscoveryPaths::from_context(sources, ctx);
+    let discovery = build_discovery_builder_with_paths(sources, &paths, ctx)
+        .with_short_circuit(false)
+        .build(ctx);
     let stream = discovery.discovery_stream(query.clone())?;
-    Ok(short_circuit_stream_by_sources(stream, query, sources))
+    let vsock_enabled = TransportConfig::from_context(ctx).vsock;
+    let short_circuit_sources = paths.reachable_short_circuit_sources(sources);
+    Ok(short_circuit_stream_by_sources(stream, query, short_circuit_sources, vsock_enabled))
 }
 
 // Return a set of TargetHandles that come from the specified sources, and match
@@ -621,6 +784,31 @@ impl DefaultTargetResolver {
     }
 }
 
+fn discovery_sources_for_flags(
+    usb: bool,
+    mdns: bool,
+    ctx: &EnvironmentContext,
+) -> DiscoverySources {
+    let mut sources = DiscoverySources::MANUAL
+        | DiscoverySources::EMULATOR
+        | DiscoverySources::FASTBOOT_FILE
+        | DiscoverySources::GCE;
+    let transport = TransportConfig::from_context(ctx);
+    if usb {
+        sources = sources | DiscoverySources::USB_FASTBOOT;
+        if transport.usb {
+            sources = sources | DiscoverySources::USB_VSOCK;
+        }
+    }
+    if mdns && transport.network {
+        sources = sources | DiscoverySources::MDNS;
+    }
+    if transport.uart_discovery_enabled() {
+        sources = sources | DiscoverySources::UART;
+    }
+    sources
+}
+
 /// Return a stream of handles matching the query. If a target matches the query
 /// exactly (i.e. the query is the full name of the target, not a substring),
 /// return the handle immediately. Otherwise, run until the timeout (default 2
@@ -632,23 +820,7 @@ pub fn get_discovery_stream(
     mdns: bool,
     ctx: &EnvironmentContext,
 ) -> std::result::Result<impl Stream<Item = TargetHandle>, crate::FfxTargetCrateError> {
-    let mut sources = DiscoverySources::MANUAL
-        | DiscoverySources::EMULATOR
-        | DiscoverySources::FASTBOOT_FILE
-        | DiscoverySources::GCE;
-    if usb {
-        sources = sources | DiscoverySources::USB_FASTBOOT;
-
-        if ctx.get(keys::USB_ENABLED).unwrap_or(true) {
-            sources = sources | DiscoverySources::USB_VSOCK;
-        }
-    }
-    if mdns && ctx.get(keys::NETWORK_ENABLED).unwrap_or(true) {
-        sources = sources | DiscoverySources::MDNS;
-    }
-    if ctx.get(keys::UART_ENABLED).unwrap_or(false) {
-        sources = sources | DiscoverySources::UART;
-    }
+    let sources = discovery_sources_for_flags(usb, mdns, ctx);
     Ok(get_discovery_stream_with_sources(query, sources, ctx)?)
 }
 
@@ -663,23 +835,7 @@ pub async fn get_discovered_targets(
     mdns: bool,
     ctx: &EnvironmentContext,
 ) -> std::result::Result<Vec<TargetHandle>, crate::FfxTargetCrateError> {
-    let mut sources = DiscoverySources::MANUAL
-        | DiscoverySources::EMULATOR
-        | DiscoverySources::FASTBOOT_FILE
-        | DiscoverySources::GCE;
-    if usb {
-        sources = sources | DiscoverySources::USB_FASTBOOT;
-
-        if ctx.get(keys::USB_ENABLED).unwrap_or(true) {
-            sources = sources | DiscoverySources::USB_VSOCK;
-        }
-    }
-    if mdns && ctx.get(keys::NETWORK_ENABLED).unwrap_or(true) {
-        sources = sources | DiscoverySources::MDNS;
-    }
-    if ctx.get(keys::UART_ENABLED).unwrap_or(false) {
-        sources = sources | DiscoverySources::UART;
-    }
+    let sources = discovery_sources_for_flags(usb, mdns, ctx);
     // Get nodename, in case we're trying to find an exact match
     Ok(get_discovered_targets_with_sources(query, sources, ctx).await?)
 }
@@ -1158,9 +1314,10 @@ impl Resolution {
         &self,
         context: &EnvironmentContext,
     ) -> std::result::Result<Arc<Connection>, crate::FfxTargetCrateError> {
+        let transport = TransportConfig::from_context(context);
         let conn = match &self.target {
             ResolutionTarget::Addr(socket_addr) => {
-                if !context.get(keys::NETWORK_ENABLED).unwrap_or(true) {
+                if !transport.network {
                     return Err(crate::error::TargetResolutionError::NetworkDisabled.into());
                 }
                 let connector = SshConnector::new(
@@ -1171,7 +1328,7 @@ impl Resolution {
                 Connection::new(connector).await.map_err(crate::KnockError::from)?
             }
             ResolutionTarget::Usb(cid) => {
-                if !context.get(keys::USB_ENABLED).unwrap_or(true) {
+                if !transport.usb {
                     return Err(crate::error::TargetResolutionError::UsbDisabled.into());
                 }
                 let connector = UsbConnector::new(*cid, context).await?;
@@ -1179,7 +1336,7 @@ impl Resolution {
                 Connection::new(connector).await.map_err(crate::KnockError::from)?
             }
             ResolutionTarget::Vsock(cid) => {
-                if !context.get(keys::VSOCK_ENABLED).unwrap_or(false) {
+                if !transport.vsock {
                     return Err(crate::error::TargetResolutionError::VsockDisabled.into());
                 }
                 let connector = VSockConnector::new(*cid);
@@ -2092,7 +2249,7 @@ pub(crate) mod test {
         let sources = DiscoverySources::MDNS | DiscoverySources::USB_VSOCK;
         let query = TargetInfoQuery::NodenameOrId("target-a".to_string());
         let results: Vec<TargetHandle> =
-            short_circuit_stream_by_sources(inner_stream, query, sources).collect().await;
+            short_circuit_stream_by_sources(inner_stream, query, sources, false).collect().await;
         assert_eq!(results, vec![mdns_handle, usb_handle]);
     }
 
@@ -2121,7 +2278,7 @@ pub(crate) mod test {
         let sources = DiscoverySources::USB_VSOCK;
         let query = TargetInfoQuery::NodenameOrId("target-a".to_string());
         let results: Vec<TargetHandle> =
-            short_circuit_stream_by_sources(inner_stream, query, sources).collect().await;
+            short_circuit_stream_by_sources(inner_stream, query, sources, false).collect().await;
         assert_eq!(results, vec![usb_handle1]);
     }
 
@@ -2624,5 +2781,113 @@ pub(crate) mod test {
                 "{err:?}"
             );
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_transport_config_filter_discovery_sources() {
+        let usb_disabled_env = ffx_config::test_env()
+            .runtime_config(keys::USB_ENABLED, serde_json::json!(false))
+            .build()
+            .unwrap();
+        let usb_disabled = TransportConfig::from_context(&usb_disabled_env.context);
+        let filtered = usb_disabled.filter_discovery_sources(
+            DiscoverySources::all(),
+            &TargetInfoQuery::NodenameOrId("dev".to_string()),
+        );
+        assert!(!filtered.contains(DiscoverySources::USB_VSOCK));
+        assert!(!filtered.contains(DiscoverySources::USB_FASTBOOT));
+        assert!(filtered.contains(DiscoverySources::MDNS));
+        assert!(!filtered.contains(DiscoverySources::UART));
+
+        // Explicit `uart:...` queries keep UART active unless `connectivity.enable_uart=false`.
+        let default_env = ffx_config::test_env().build().unwrap();
+        let default_cfg = TransportConfig::from_context(&default_env.context);
+        let uart_query = TargetInfoQuery::Uart("/dev/ttyUSB0".to_string());
+        assert!(
+            default_cfg
+                .filter_discovery_sources(DiscoverySources::UART, &uart_query)
+                .contains(DiscoverySources::UART)
+        );
+
+        let uart_disabled_env = ffx_config::test_env()
+            .runtime_config(keys::UART_ENABLED, serde_json::json!(false))
+            .build()
+            .unwrap();
+        let uart_disabled = TransportConfig::from_context(&uart_disabled_env.context);
+        assert!(
+            !uart_disabled
+                .filter_discovery_sources(DiscoverySources::UART, &uart_query)
+                .contains(DiscoverySources::UART)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_discovery_paths_reachable_short_circuit_sources_ignores_stale_usb_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale_socket = dir.path().join("stale.sock");
+        // Bind a Unix datagram socket so a real socket inode exists on disk without ever
+        // accepting UnixStream connections (immune to parallel fork() FD-inheritance races).
+        let _stale_dgram = std::os::unix::net::UnixDatagram::bind(&stale_socket).unwrap();
+        drop(_stale_dgram);
+        assert!(stale_socket.exists());
+
+        let paths = DiscoveryPaths { usb_driver_socket: Some(stale_socket), ..Default::default() };
+        let reachable = paths
+            .reachable_short_circuit_sources(DiscoverySources::MDNS | DiscoverySources::USB_VSOCK);
+        assert!(reachable.contains(DiscoverySources::MDNS));
+        assert!(!reachable.contains(DiscoverySources::USB_VSOCK));
+
+        let live_socket = dir.path().join("live.sock");
+        let _live_listener = std::os::unix::net::UnixListener::bind(&live_socket).unwrap();
+        let live_paths =
+            DiscoveryPaths { usb_driver_socket: Some(live_socket), ..Default::default() };
+        let live_reachable = live_paths
+            .reachable_short_circuit_sources(DiscoverySources::MDNS | DiscoverySources::USB_VSOCK);
+        assert!(live_reachable.contains(DiscoverySources::MDNS | DiscoverySources::USB_VSOCK));
+    }
+
+    #[fuchsia::test]
+    async fn test_short_circuit_events_vsock_only_waits_for_mdns_when_vsock_disabled() {
+        let vsock_handle = TargetHandle {
+            node_name: Some("emu".to_string()),
+            state: discovery::TargetState::Product {
+                addrs: vec![TargetAddr::VSockCtx(3)],
+                serial: None,
+            },
+            manual: false,
+        };
+        let mdns_handle = TargetHandle {
+            node_name: Some("emu".to_string()),
+            state: discovery::TargetState::Product {
+                addrs: vec!["192.168.1.10:22".parse().unwrap()],
+                serial: None,
+            },
+            manual: false,
+        };
+        let query = TargetInfoQuery::NodenameOrId("emu".to_string());
+        let sources = DiscoverySources::MDNS | DiscoverySources::EMULATOR;
+
+        // With `vsock_enabled = false`, a VSockCtx-only handle must not short-circuit before mDNS.
+        let stream_disabled = futures::stream::iter(vec![
+            TargetEvent::Added(vsock_handle.clone()),
+            TargetEvent::Added(mdns_handle.clone()),
+        ]);
+        let events_disabled: Vec<TargetEvent> =
+            short_circuit_events_by_sources(stream_disabled, query.clone(), sources, false)
+                .collect()
+                .await;
+        assert_eq!(
+            events_disabled,
+            vec![TargetEvent::Added(vsock_handle.clone()), TargetEvent::Added(mdns_handle.clone())]
+        );
+
+        // With `vsock_enabled = true`, the VSockCtx emulator handle short-circuits immediately.
+        let stream_enabled = futures::stream::iter(vec![
+            TargetEvent::Added(vsock_handle.clone()),
+            TargetEvent::Added(mdns_handle),
+        ]);
+        let events_enabled: Vec<TargetEvent> =
+            short_circuit_events_by_sources(stream_enabled, query, sources, true).collect().await;
+        assert_eq!(events_enabled, vec![TargetEvent::Added(vsock_handle)]);
     }
 }
