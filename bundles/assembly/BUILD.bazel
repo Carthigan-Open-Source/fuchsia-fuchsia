@@ -4060,7 +4060,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "location_emergency",
     flexible_packages = [
-        "//bundles/assembly/bazel_inputs/src/connectivity/location/emergency",
+        "//src/connectivity/location/emergency",
     ],
     core_shards = [
         "//src/connectivity/location/emergency:meta/emergency.core_shard.cml",

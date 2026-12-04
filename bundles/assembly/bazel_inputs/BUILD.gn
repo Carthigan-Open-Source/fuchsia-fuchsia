@@ -1272,8 +1272,7 @@ group("wlan_wlanix") {
 }
 
 group("location_emergency") {
-  deps =
-      [ "//bundles/assembly/bazel_inputs/src/connectivity/location/emergency" ]
+  deps = []
 }
 
 group("intel_hda") {

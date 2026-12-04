@@ -2,11 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-fuchsia_package_with_single_component("emergency") {
-  manifest = "meta/emergency.cml"
-  deps = [ ":bin" ]
+# Kept in GN because //src/connectivity/location:location still lists this
+# package.
+bazel_fuchsia_package("emergency") {
+  bazel_config = "fuchsia_platform"
 }
 
 group("tests") {
@@ -186,4 +187,14 @@ fuchsia_test_package("emergency-tests") {
     ":*",
     "//src/connectivity/location:*",
   ]
+}
+
+fuchsia_component_manifest("manifest") {
+  component_name = "emergency"
+  manifest = "meta/emergency.cml"
+}
+
+fuchsia_component("component") {
+  cm_label = ":manifest"
+  deps = [ ":bin" ]
 }
