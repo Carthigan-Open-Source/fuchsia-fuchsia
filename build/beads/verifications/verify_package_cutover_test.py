@@ -2932,6 +2932,231 @@ class RunDetectedTest(unittest.TestCase):
             cu.read_text(os.path.join(self.dir, "src/snap/BUILD.gn")), ""
         )
 
+    def setup_siblings(self) -> None:
+        self.write(
+            "src/snap/BUILD.gn",
+            GN_BUILD + 'fuchsia_package("snapshot") {\n}\n',
+        )
+        self.git("add", "-A")
+        self.git(
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "sibling",
+        )
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.write(
+            "src/snap/BUILD.gn",
+            'bazel_fuchsia_package("snapshot") {\n  bazel_target = ":pkg"\n}\n',
+        )
+
+    def run_siblings(self, sibling: T.Any) -> list[dict[str, T.Any]]:
+        def fake_capture(
+            side: str, checkout: T.Any, label: str, *a: T.Any, **kw: T.Any
+        ) -> T.Any:
+            if side == "bazel":
+                return facts(opt="-O0", merkle="p1"), []
+            return (sibling if label.endswith(":snapshot") else facts()), []
+
+        with mock.patch.object(vpc, "capture", side_effect=fake_capture):
+            return vpc.run_detected(self.args, [])
+
+    def test_identical_sibling_is_covered(self) -> None:
+        # fxr/2029985: GN `:bt-device-id` built the same package as the
+        # primary GN package at the base.
+        self.setup_siblings()
+        findings = self.run_siblings(facts())
+        self.assertEqual(
+            self.categories(findings),
+            [
+                "cutover_diff_cmd_flags",
+                "cutover_info_not_covered",
+                "cutover_summary",
+                "cutover_info_sibling_covered",
+            ],
+        )
+        self.assertTrue(
+            findings[-1]["message"].startswith("[snapshot--pkg--gn-snapshot] ")
+        )
+        self.assertIn("covers it", findings[-1]["message"])
+
+    def test_different_sibling_is_compared_with_the_bazel_package(
+        self,
+    ) -> None:
+        self.setup_siblings()
+        sibling = facts(
+            blobs={
+                "bin/snapshot": {"merkle": "a", "size": 1, "elf": dict(ELF)},
+                "data/extra": {"merkle": "e", "size": 1},
+            }
+        )
+        findings = self.run_siblings(sibling)
+        keys = [
+            f["message"].split("]")[0]
+            for f in findings
+            if f["category"].startswith("cutover_diff_")
+        ]
+        self.assertIn("[snapshot--pkg--gn-snapshot:data/extra", keys)
+        self.assertNotIn(
+            "cutover_info_sibling_covered", self.categories(findings)
+        )
+
+    def test_parallel_phase_does_not_build_siblings(self) -> None:
+        self.setup_siblings()
+        # Keep the primary GN package so phase 1 stays parallel.
+        self.write(
+            "src/snap/BUILD.gn",
+            GN_BUILD
+            + 'bazel_fuchsia_package("snapshot") {\n  bazel_target = ":pkg"\n}\n',
+        )
+        with mock.patch.object(vpc, "BaseSwap") as swap:
+            findings = self.run_with(facts(), facts(opt="-O0", merkle="p1"))
+        swap.assert_not_called()
+        notes = [
+            f for f in findings if f["category"] == "cutover_info_not_compared"
+        ]
+        self.assertEqual(
+            [f["reason"] for f in notes],
+            [
+                "sibling GN package not compared (only checked in the final phase)"
+            ],
+        )
+
+    def test_sibling_cache_rekeys_commands_across_build_cpus(self) -> None:
+        self.setup_siblings()
+        # Final run on x64 caches the sibling on x64.
+        self.run_siblings(facts())
+        # Next final run from an arm64 build dir rekeys both primary and
+        # sibling commands to arm64, so they still match.
+        arm = os.path.join(self.dir, "out-arm")
+        os.makedirs(arm, exist_ok=True)
+        self.write("out-arm/args.json", '{"target_cpu": "arm64"}\n')
+        self.args.build_dir = arm
+        with mock.patch.object(vpc, "BaseSwap") as swap:
+            findings = self.run_siblings(facts())
+        swap.assert_not_called()
+        self.assertEqual(
+            self.categories(findings)[-1], "cutover_info_sibling_covered"
+        )
+
+    def test_sibling_of_a_dual_built_package_gets_a_note(self) -> None:
+        self.setup_siblings()
+        # The primary GN package is kept: only the sibling is bridged.
+        self.write(
+            "src/snap/BUILD.gn",
+            GN_BUILD
+            + 'bazel_fuchsia_package("snapshot") {\n  bazel_target = ":pkg"\n}\n',
+        )
+        findings = self.run_siblings(facts())
+        notes = [
+            f for f in findings if f["category"] == "cutover_info_not_compared"
+        ]
+        self.assertEqual(
+            [f["reason"] for f in notes],
+            [
+                "sibling GN package not compared (the primary GN package is "
+                "still dual-built)"
+            ],
+        )
+
+    def test_failed_sibling_is_not_retried(self) -> None:
+        self.setup_siblings()
+        self.run_siblings(None)  # Base path: records the failure.
+        built: list[str] = []
+
+        def fake_capture(
+            side: str, checkout: T.Any, label: str, *a: T.Any, **kw: T.Any
+        ) -> T.Any:
+            built.append(label)
+            return (
+                facts(opt="-O0", merkle="p1") if side == "bazel" else facts()
+            ), []
+
+        with mock.patch.object(vpc, "capture", side_effect=fake_capture):
+            findings = vpc.run_detected(self.args, [])
+        self.assertEqual(built, ["//src/snap:pkg"])
+        self.assertIn(
+            "sibling GN package not compared (it did not build at the change base)",
+            [f.get("reason") for f in findings],
+        )
+
+    def test_sibling_that_did_not_build_is_not_compared(self) -> None:
+        self.setup_siblings()
+        findings = self.run_siblings(None)
+        (note,) = [
+            f for f in findings if f["category"] == "cutover_info_not_compared"
+        ]
+        self.assertEqual(
+            note["reason"],
+            "sibling GN package not compared (it did not build at the change base)",
+        )
+        self.assertNotIn(
+            "//src/snap:snapshot",
+            [f["message"].split("]")[0][1:] for f in findings],
+        )  # Not reported as an unpaired GN package.
+
+    def test_sibling_after_a_phase_one_record(self) -> None:
+        # Phase 1 can't know which sibling the change will bridge; the
+        # final phase builds it at the base on its own.
+        self.write(
+            "src/snap/BUILD.gn",
+            GN_BUILD + 'fuchsia_package("snapshot") {\n}\n',
+        )
+        self.git("add", "-A")
+        self.git(
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "sibling",
+        )
+        self.write("src/snap/BUILD.bazel", BAZEL_PKG)
+        self.run_with(facts(), facts(opt="-O0", merkle="p1"))
+        self.write(
+            "src/snap/BUILD.gn",
+            'bazel_fuchsia_package("snapshot") {\n  bazel_target = ":pkg"\n}\n',
+        )
+        built: list[tuple[str, T.Optional[str]]] = []
+
+        def fake_capture(
+            side: str, checkout: T.Any, label: str, *a: T.Any, **kw: T.Any
+        ) -> T.Any:
+            built.append(
+                (
+                    label,
+                    cu.read_text(os.path.join(self.dir, "src/snap/BUILD.gn")),
+                )
+            )
+            if side == "bazel":
+                return facts(opt="-O0", merkle="p1"), []
+            return facts(), []
+
+        with mock.patch.object(vpc, "capture", side_effect=fake_capture):
+            findings = vpc.run_detected(self.args, [])
+        self.assertEqual(
+            built[-1],
+            (
+                "//src/snap:snapshot",
+                GN_BUILD + 'fuchsia_package("snapshot") {\n}\n',
+            ),
+        )
+        self.assertEqual(
+            self.categories(findings)[-1], "cutover_info_sibling_covered"
+        )
+        # The record keeps the sibling: a rerun builds only the Bazel side.
+        built.clear()
+        with mock.patch.object(vpc, "capture", side_effect=fake_capture):
+            findings = vpc.run_detected(self.args, [])
+        self.assertEqual([label for label, _ in built], ["//src/snap:pkg"])
+        self.assertEqual(
+            self.categories(findings)[-1], "cutover_info_sibling_covered"
+        )
+
     def test_final_without_record(self) -> None:
         self.args.no_build = True
         self.write(

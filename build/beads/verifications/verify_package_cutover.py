@@ -1590,6 +1590,14 @@ def run_detected(
         phase = select_phase(c, args)
         if phase == "dual_build":
             dual_build.append(c)
+            # A sibling already bridged to the Bazel package is cut over,
+            # even though the primary GN package is not.
+            findings += [
+                sibling_not_compared(
+                    c, s, "the primary GN package is still dual-built"
+                )
+                for s in c.siblings
+            ]
             continue
         if phase == "ambiguous":
             findings += ambiguous_findings(c, base)
@@ -1843,6 +1851,11 @@ def _run_cutover(
                     package_arch=checkout.package_cpu,
                 )
             )
+            # Phase 1 can't know which sibling the change will bridge.
+            findings += [
+                sibling_not_compared(c, s, "only checked in the final phase")
+                for s in c.siblings
+            ]
             return
         diff_findings, applied, counts = compare(
             gn,
@@ -1883,8 +1896,36 @@ def _run_cutover(
                 package_arch=checkout.package_cpu,
             )
         )
+        # Phase 1 can't know which sibling the change will bridge.
+        findings += [
+            sibling_not_compared(c, s, "only checked in the final phase")
+            for s in c.siblings
+        ]
         return
     record = find_record(c, checkout.workdir, rpath)
+
+    def siblings(
+        primary: T.Optional[dict[str, T.Any]],
+        bazel: T.Optional[dict[str, T.Any]],
+    ) -> None:
+        # Siblings built at this base before are kept in the record, so a
+        # final phase that runs again does not revert and build again.
+        built = _compare_siblings(
+            c,
+            args,
+            checkout,
+            base,
+            changed,
+            build,
+            primary,
+            bazel,
+            _cached_siblings(record, base_sha, checkout.build_cpu),
+            normalizations,
+            findings,
+        )
+        if record is not None:
+            _store_siblings(rpath, base_sha, built, checkout.build_cpu)
+
     if record is None:
         if build:
             _final_from_base(
@@ -1936,6 +1977,7 @@ def _run_cutover(
                 package_arch=checkout.package_cpu,
             )
         )
+        siblings(None, None)
         return
     # Rebuild the Bazel package for the same CPU as phase 1. The CPU names an
     # out dir; only accept the CPUs this tool knows.
@@ -1948,6 +1990,7 @@ def _run_cutover(
         _final_from_v1_record(
             c, record, checkout, base_sha, build, findings, phase, repro
         )
+        siblings(None, None)
         return
     try:
         bazel, infos = capture(
@@ -1982,6 +2025,17 @@ def _run_cutover(
                 package_arch=checkout.package_cpu,
             )
         )
+        siblings(
+            dict(
+                recorded_gn,
+                commands=cu.rekey_commands(
+                    recorded_gn.get("commands", {}),
+                    str(record.get("build_cpu") or checkout.build_cpu),
+                    checkout.build_cpu,
+                ),
+            ),
+            None,
+        )
         return
     # Compare the Bazel package as it is now with the recorded GN package,
     # exactly as phase 1 compared them.
@@ -2011,7 +2065,9 @@ def _run_cutover(
         ),
         diff_findings,
     )
-    changed = bazel["meta_far_merkle"] != record.get("bazel_meta_far_merkle")
+    bazel_changed = bazel["meta_far_merkle"] != record.get(
+        "bazel_meta_far_merkle"
+    )
     old_base = str(record.get("change_base") or base_sha)
     if new_keys and old_base != base_sha:
         drift = base_drift(
@@ -2034,7 +2090,7 @@ def _run_cutover(
         )
     else:
         drift = {}
-    if changed and new_keys:
+    if bazel_changed and new_keys:
         findings.append(
             guard_finding(
                 c,
@@ -2064,6 +2120,7 @@ def _run_cutover(
             package_arch=checkout.package_cpu,
         )
     )
+    siblings(gn, bazel)
 
 
 def _write_phase1_record(
@@ -2190,6 +2247,25 @@ def _final_from_base(
         args.tier,
     )
     findings += infos
+
+    def siblings(
+        primary: T.Optional[dict[str, T.Any]],
+        captured: dict[str, T.Optional[dict[str, T.Any]]],
+    ) -> None:
+        _compare_siblings(
+            c,
+            args,
+            checkout,
+            base,
+            changed,
+            True,
+            primary,
+            bazel,
+            captured,
+            normalizations,
+            findings,
+        )
+
     if bazel is None:
         # capture() reported why; nothing to compare the GN package with.
         findings.append(
@@ -2205,9 +2281,16 @@ def _final_from_base(
                 package_arch=checkout.package_cpu,
             )
         )
+        siblings(None, {})
         return
+    # One swap for the GN package and its siblings.
     base_capture = capture_gn_at_base(
-        checkout, base, changed, [c.gn_label], c.bazel_label, args.tier
+        checkout,
+        base,
+        changed,
+        [c.gn_label] + c.siblings,
+        c.bazel_label,
+        args.tier,
     )
     findings += base_capture.infos
     swap_error = base_capture.swap_error
@@ -2251,6 +2334,7 @@ def _final_from_base(
                 package_arch=checkout.package_cpu,
             )
         )
+        siblings(None, base_capture.facts)
         return
     diff_findings, applied, counts = compare(
         gn,
@@ -2264,6 +2348,13 @@ def _final_from_base(
     findings += not_covered_findings(gn, bazel, file, args.tier)
     _write_phase1_record(
         c, checkout, rpath, gn, bazel, diff_findings, applied, counts, base_sha
+    )
+    # As the record path does, so that later runs don't rebuild them.
+    _store_siblings(
+        rpath,
+        base_sha,
+        {s: f for s, f in base_capture.facts.items() if s in c.siblings},
+        checkout.build_cpu,
     )
     findings.append(
         summary_finding(
@@ -2280,6 +2371,169 @@ def _final_from_base(
             package_arch=checkout.package_cpu,
         )
     )
+    siblings(gn, base_capture.facts)
+
+
+def sibling_key(c: cu.Cutover, sibling: str) -> str:
+    """The `[...]` key of a sibling GN package's findings."""
+    return f"{c.package_name}--{c.bazel_target}--gn-{sibling.split(':')[-1]}"
+
+
+# {sibling GN label: facts at the change base, or None if it did not build}.
+SiblingFacts = dict[str, T.Optional[dict[str, T.Any]]]
+
+
+def _cached_siblings(
+    record: T.Optional[dict[str, T.Any]], base_sha: str, build_cpu: str
+) -> SiblingFacts:
+    """The sibling facts a record keeps for `base_sha`, rekeyed for
+    `build_cpu` as the recorded primary GN facts are."""
+    cached = (record or {}).get("sibling_facts") or {}
+    if cached.get("change_base") != base_sha:
+        return {}
+    from_cpu = str(
+        cached.get("build_cpu") or (record or {}).get("build_cpu") or build_cpu
+    )
+    out: SiblingFacts = {}
+    for s, f in (cached.get("facts") or {}).items():
+        if f is None or from_cpu == build_cpu:
+            out[s] = f
+        else:
+            out[s] = dict(
+                f,
+                commands=cu.rekey_commands(
+                    f.get("commands", {}), from_cpu, build_cpu
+                ),
+            )
+    return out
+
+
+def _store_siblings(
+    rpath: str, base_sha: str, facts: SiblingFacts, build_cpu: str
+) -> None:
+    """Adds siblings built at `base_sha` to the record at `rpath`, failures
+    included, so that later runs neither rebuild nor retry them."""
+    record = cu.read_record(rpath) if facts else None
+    if record is None:
+        return
+    kept = {
+        s: None if f is None else {k: v for k, v in f.items() if k != "sources"}
+        for s, f in facts.items()
+    }
+    record["sibling_facts"] = {
+        "change_base": base_sha,
+        "build_cpu": build_cpu,
+        "facts": _cached_siblings(record, base_sha, build_cpu) | kept,
+    }
+    cu.store_record(rpath, record)
+
+
+def sibling_not_compared(
+    c: cu.Cutover, sibling: str, why: str, detail: str = ""
+) -> dict[str, T.Any]:
+    """The unverified note for a sibling GN package that was not compared."""
+    key = sibling_key(c, sibling)
+    return unverified_finding(
+        "cutover_info_not_compared",
+        c.bazel_build_file,
+        key,
+        f"sibling GN package not compared ({why})",
+        f"[{key}] The GN package {sibling} (package `{c.package_name}`) is now a "
+        f"bridge to {c.bazel_label}, and it was not compared: {why}."
+        + (f"\n{detail}" if detail else ""),
+    )
+
+
+def _compare_siblings(
+    c: cu.Cutover,
+    args: argparse.Namespace,
+    checkout: Checkout,
+    base: str,
+    changed: T.Sequence[str],
+    build: bool,
+    primary: T.Optional[dict[str, T.Any]],
+    bazel: T.Optional[dict[str, T.Any]],
+    captured: SiblingFacts,
+    normalizations: list[dict[str, T.Any]],
+    findings: list[dict[str, T.Any]],
+) -> SiblingFacts:
+    """Checks the GN packages folded into the Bazel package (`c.siblings`).
+
+    Each sibling is built at the change base (unless `captured` has it) and
+    compared with the primary GN package. When they build the same package,
+    the primary comparison covers the sibling, and an info note says so.
+    Otherwise the sibling is compared with the Bazel package, and the
+    differences are reported under `sibling_key()`. Returns the siblings
+    built here, for the record.
+    """
+    missing = [s for s in c.siblings if s not in captured]
+    if missing and build and primary is not None:
+        more = capture_gn_at_base(
+            checkout, base, changed, missing, c.bazel_label, args.tier
+        )
+        findings += more.infos
+        built, swap_error, failures = more.facts, more.swap_error, more.failures
+    else:
+        built, swap_error, failures = {}, "", {}
+    known = captured | built
+    file = c.bazel_build_file
+    for s in c.siblings:
+        sib = known.get(s)
+        if primary is None or sib is None:
+            if not build:
+                why = "builds skipped"
+            elif primary is None:
+                why = "the primary GN package was not compared"
+            elif swap_error:
+                why = (
+                    "the changed files could not be reverted to the change base"
+                )
+            else:
+                why = "it did not build at the change base"
+            findings.append(
+                sibling_not_compared(c, s, why, failures.get(s, swap_error))
+            )
+            continue
+        key = sibling_key(c, s)
+        if not cu.compare_facts(primary, sib) and not compare_commands(
+            primary.get("commands", {}), sib.get("commands", {})
+        ):
+            sib_far = str(sib.get("meta_far_merkle", ""))
+            primary_far = str(primary.get("meta_far_merkle", ""))
+            same = (
+                f"the same package as {c.gn_label} (meta.far {sib_far[:16]})"
+                if sib_far == primary_far
+                else f"a package equivalent to {c.gn_label}'s (no difference "
+                f"the comparison reports; meta.far {sib_far[:16]} vs "
+                f"{primary_far[:16]})"
+            )
+            findings.append(
+                _info(
+                    "cutover_info_sibling_covered",
+                    file,
+                    f"[{key}] The GN package {s} is now a bridge to {c.bazel_label}. "
+                    f"At the change base it built {same}, so the comparison "
+                    f"with {c.gn_label} covers it.",
+                )
+            )
+            continue
+        if bazel is None:
+            findings.append(
+                sibling_not_compared(
+                    c, s, "it differs, and the Bazel package did not build"
+                )
+            )
+            continue
+        diff_findings, _, _ = compare(
+            sib,
+            bazel,
+            normalizations,
+            file,
+            key,
+            make_anchor(checkout.workdir, c),
+        )
+        findings += diff_findings
+    return built
 
 
 def _finding_item_key(f: dict[str, T.Any]) -> tuple[str, str, str]:

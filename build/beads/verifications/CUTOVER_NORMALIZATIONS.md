@@ -71,5 +71,6 @@ and `cutover_info_not_compared` mark a cutover that was not verified.
 | `cutover_info_not_compared` | 0 | none: the packages were not compared, so the cutover is unverified |
 | `cutover_info_not_covered` | 0 | none: part of a comparison did not run, so differences there are not detected |
 | `cutover_info_phase1_missing` | 0 | none: there is no phase-1 record, so the cutover is unverified |
+| `cutover_info_sibling_covered` | 0 | none: another GN package with the same package name built the same package as the compared one, so that comparison covers it |
 | `cutover_info_tool_unavailable` | 0 | none: a tool or the check itself failed, so part of the comparison is missing |
 | `cutover_summary` | 0 | none: the per-cutover summary |

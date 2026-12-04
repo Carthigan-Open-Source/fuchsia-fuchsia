@@ -1835,6 +1835,44 @@ class DetectorTest(unittest.TestCase):
         )
         self.assertEqual(cu.flat_package(self.FLAT_GN, "other"), ("", ""))
 
+    def test_sibling_bridged_to_the_bazel_package(self) -> None:
+        # fxr/2029985: two GN packages named `bt-device-id` fold into one
+        # Bazel package; the other one becomes a bridge to it.
+        self.write(
+            "src/bt/BUILD.gn",
+            'fuchsia_package("without-config") {\n'
+            '  package_name = "bt-device-id"\n}\n'
+            'fuchsia_package("bt-device-id") {\n}\n',
+        )
+        self.commit("two")
+        self.write(
+            "src/bt/BUILD.bazel",
+            'fx_package(name = "without-config", package_name = "bt-device-id")\n',
+        )
+        self.write(
+            "src/bt/BUILD.gn",
+            'bazel_fuchsia_package("bt-device-id") {\n'
+            '  bazel_target = ":without-config"\n}\n',
+        )
+        (c,) = self.detect()
+        self.assertEqual(
+            (c.gn_label, c.siblings, c.state),
+            ("//src/bt:without-config", ["//src/bt:bt-device-id"], "final"),
+        )
+        self.assertEqual(self.unpaired(), [])
+        # A bridge to another Bazel package is not folded into this one.
+        self.write(
+            "src/bt/BUILD.gn",
+            'bazel_fuchsia_package("bt-device-id") {\n'
+            '  bazel_target = ":other"\n}\n',
+        )
+        (c,) = self.detect()
+        self.assertEqual(c.siblings, [])
+        self.assertEqual(
+            self.unpaired(),
+            [("bt-device-id", "//src/bt:bt-device-id", "bridge")],
+        )
+
     def test_record_path_rejects_unsafe_package_names(self) -> None:
         for name in (
             "/tmp/evil",

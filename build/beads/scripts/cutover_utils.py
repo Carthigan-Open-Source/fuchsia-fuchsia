@@ -819,6 +819,10 @@ class Cutover:
     bazel_package_label: str = ""
     # With gn_state "ambiguous": the GN package labels it could replace.
     ambiguous: list[str] = dataclasses.field(default_factory=list)
+    # Other GN packages in the GN package's directory with the same package
+    # name that the change replaces with a bridge to this Bazel package
+    # (e.g. a variant with another build setting folded into it).
+    siblings: list[str] = dataclasses.field(default_factory=list)
     # The `[<key>:...]` prefix of findings. The package name, plus
     # `--<Bazel target>` when two cutovers in the change share a name.
     key: str = ""
@@ -1039,6 +1043,17 @@ def detect_cutovers(
                 gn_dir = BAZEL_INPUTS_DIR
                 gn_name, candidates = pair_gn_package(name, flat_targets, {})
                 ambiguous = [f"//{gn_dir}:{t}" for t in candidates]
+            siblings = []
+            if gn_name and gn_dir == pkg_dir:
+                text = now(f"{pkg_dir}/BUILD.gn")
+                siblings = [
+                    f"//{pkg_dir}:{t}"
+                    for t in local
+                    if t != gn_name
+                    and t not in taken
+                    and bridges.get(t) == name
+                    and gn_package_state(text, t, pkg_name) == "bridge"
+                ]
             found[label] = Cutover(
                 package_name=pkg_name,
                 gn_label=f"//{gn_dir}:{gn_name}" if gn_name else "",
@@ -1051,6 +1066,7 @@ def detect_cutovers(
                 triggers=["bazel_package_added"],
                 bazel_package_label=bazel_package_target(label, attrs["rule"]),
                 ambiguous=ambiguous,
+                siblings=siblings,
             )
 
     if ASSEMBLY_BUILD in changed:
@@ -1155,6 +1171,7 @@ def unpaired_gn_packages(
     for c in cutovers:
         paired.add(c.gn_label)
         paired.update(c.ambiguous)
+        paired.update(c.siblings)
     out = []
     for path in sorted(set(changed)):
         if os.path.basename(path) != "BUILD.gn":
