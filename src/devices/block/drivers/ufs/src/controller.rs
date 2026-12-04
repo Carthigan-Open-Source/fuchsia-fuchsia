@@ -1058,6 +1058,33 @@ impl<M: Mmio> UfsController<M> {
         self.send_uic_command(&command).await.map(|_| ())
     }
 
+    /// Runs `DME_SET(PA_PWRMode)` and waits for `IS.UPMS` while holding [`UicBusyGuard`].
+    ///
+    /// Every return drops the guard, so `uic_busy` is free before [`Self::change_power_mode`]
+    /// logs registers on any error.
+    async fn execute_power_mode_change(
+        &self,
+        power_mode: u32,
+        timeout: zx::MonotonicDuration,
+    ) -> Result<(), UfsError> {
+        let command = UicCommand::dme(UicCommandOpcode::DmeSet, PA_PWRMODE, 0, power_mode);
+        let _busy = self
+            .issue_uic_with_guard(&command, timeout, |mmio| {
+                uic::clear_interrupt_status(mmio, |is| is.set_uic_power_mode_status(true));
+            })
+            .await?;
+        self.poll_uic_completion(command.opcode, timeout).await?;
+        self.poll_registers(timeout, |state| {
+            if !InterruptStatusReg::read(state.mmio()).uic_power_mode_status() {
+                return None;
+            }
+            let res = uic::check_power_mode_status(state.mmio(), UicCommandOpcode::DmeSet);
+            uic::clear_interrupt_status(state.mmio_mut(), |is| is.set_uic_power_mode_status(true));
+            Some(res)
+        })
+        .await
+    }
+
     /// Sets `PA_PWRMode` and waits for `IS.UPMS`, then requires `HCS.UPMCRS == PWR_LOCAL`
     /// (UFSHCI 3.0/4.0 section 7.4).
     ///
@@ -1072,46 +1099,31 @@ impl<M: Mmio> UfsController<M> {
         power_mode: u32,
         timeout: zx::MonotonicDuration,
     ) -> Result<(), UfsError> {
-        let command = UicCommand::dme(UicCommandOpcode::DmeSet, PA_PWRMODE, 0, power_mode);
-        let _busy = self
-            .issue_uic_with_guard(&command, timeout, |mmio| {
-                uic::clear_interrupt_status(mmio, |is| is.set_uic_power_mode_status(true));
-            })
-            .await?;
-        self.poll_uic_completion(command.opcode, timeout).await?;
-        if let Err(err) = self
-            .poll_registers(timeout, |state| {
-                if !InterruptStatusReg::read(state.mmio()).uic_power_mode_status() {
-                    return None;
-                }
-                let result = uic::check_power_mode_status(state.mmio(), UicCommandOpcode::DmeSet);
-                uic::clear_interrupt_status(state.mmio_mut(), |is| {
-                    is.set_uic_power_mode_status(true)
-                });
-                Some(result)
-            })
-            .await
-        {
-            if matches!(err, UfsError::Timeout) {
-                let state = self.state.lock();
-                if state.access.is_reachable() {
-                    let mmio = state.mmio();
-                    let hcs = HostControllerStatusReg::read(mmio).0;
-                    let is = InterruptStatusReg::read(mmio).0;
-                    // Log the five UIC error code registers (`UECPA..UECDME`) here. Reading clears
-                    // them on hardware, so the interrupt thread's `IS.UE` handler may see zero.
-                    let (uecpa, uecdl, uecn, uect, uecdme) = state.read_uic_error_regs();
-                    warn!(
-                        hcs,
-                        is,
-                        uecpa,
-                        uecdl,
-                        uecn,
-                        uect,
-                        uecdme;
-                        "Timed out waiting for IS.UPMS after PA_PWRMode"
-                    );
-                }
+        let result = self.execute_power_mode_change(power_mode, timeout).await;
+        if let Err(err) = result {
+            let state = self.state.lock();
+            if state.access.is_reachable() {
+                let mmio = state.mmio();
+                let hcs_reg = HostControllerStatusReg::read(mmio);
+                let hcs = hcs_reg.0;
+                let upmcrs = hcs_reg.uic_power_mode_change_request_status();
+                let is = InterruptStatusReg::read(mmio).0;
+                // Log the five UIC error code registers (`UECPA..UECDME`) here. Reading clears
+                // them on hardware, so the interrupt thread's `IS.UE` handler may see zero.
+                let (uecpa, uecdl, uecn, uect, uecdme) = state.read_uic_error_regs();
+                warn!(
+                    power_mode,
+                    err:%,
+                    hcs,
+                    upmcrs,
+                    is,
+                    uecpa,
+                    uecdl,
+                    uecn,
+                    uect,
+                    uecdme;
+                    "PA_PWRMode power-mode change failed"
+                );
             }
             return Err(err);
         }
@@ -1364,7 +1376,8 @@ mod tests {
     use crate::registers::{PowerModeStatus, UicCommandArgument1Reg, UicCommandReg};
     use crate::testing::fake_ufs::{
         CAP_AUTO_HIBERNATE_SUPPORT, FakeMmio, HCS_ACTIVE_LINK, HCS_DEVICE_PRESENT,
-        complete_uic_command, hcs_power_mode_status, uic_hardware, uic_opcode, wait_until,
+        HCS_UIC_COMMAND_READY, complete_uic_command, hcs_power_mode_status, uic_hardware,
+        uic_opcode, wait_until,
     };
     use diagnostics_assertions::assert_data_tree;
     use std::sync::Barrier;
@@ -1914,5 +1927,59 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
+    }
+
+    #[fuchsia::test]
+    async fn test_change_power_mode_dumps_registers_on_every_failure() {
+        let vmo = zx::Vmo::create(1024).unwrap();
+        let controller = UfsController::new(FakeMmio::new(&vmo, 1024));
+        let mut regs = uic_hardware(&vmo, hcs_power_mode_status(PowerModeStatus::PowerLocal));
+
+        // 1. Synchronous `DME_SET(PA_PWRMode)` rejection (`result_code = 2`) must read and log the
+        //    5 UIC error registers (`UECPA..UECDME`).
+        let hw1 = thread::spawn(move || {
+            assert!(wait_until(|| uic_opcode(&regs) == UicCommandOpcode::DmeSet as u32));
+            regs.store32(HostUicErrorCodePhyAdapterLayerReg::OFFSET, (1 << 31) | 0x05);
+            complete_uic_command(&mut regs, 2, 0, |_| {});
+            regs
+        });
+        assert_eq!(
+            controller.change_power_mode(0x11, HOST_CONTROLLER_TIMEOUT).await,
+            Err(UfsError::UicError { opcode: UicCommandOpcode::DmeSet as u8, code: 2 })
+        );
+        let mut regs = hw1.join().unwrap();
+        assert_eq!(controller.with_mmio(|m| m.uic_error_reads()), 5);
+        assert_eq!(regs.load32(HostUicErrorCodePhyAdapterLayerReg::OFFSET), 0);
+
+        // 2. Asynchronous `IS.UPMS` completion with `UPMCRS = PowerFatalError` (`5`) must also read
+        //    and log the 5 UIC error registers.
+        let hw2 = thread::spawn(move || {
+            assert!(wait_until(|| uic_opcode(&regs) == UicCommandOpcode::DmeSet as u32));
+            regs.store32(
+                HostControllerStatusReg::OFFSET,
+                HCS_UIC_COMMAND_READY | hcs_power_mode_status(PowerModeStatus::PowerFatalError),
+            );
+            regs.store32(HostUicErrorCodeDataLinkLayerReg::OFFSET, (1 << 31) | 0x02);
+            complete_uic_command(&mut regs, 0, 0, |is| is.set_uic_power_mode_status(true));
+            regs
+        });
+        assert_eq!(
+            controller.change_power_mode(0x11, HOST_CONTROLLER_TIMEOUT).await,
+            Err(UfsError::UicError { opcode: UicCommandOpcode::DmeSet as u8, code: 5 })
+        );
+        let mut regs = hw2.join().unwrap();
+        assert_eq!(controller.with_mmio(|m| m.uic_error_reads()), 10);
+        assert_eq!(regs.load32(HostUicErrorCodeDataLinkLayerReg::OFFSET), 0);
+
+        // 3. `issue_uic_with_guard` timeout (`HCS.UCRDY == 0`) must also read and clear the
+        //    five UIC error code registers.
+        regs.store32(HostControllerStatusReg::OFFSET, 0);
+        regs.store32(HostUicErrorCodeNetworkLayerReg::OFFSET, (1 << 31) | 0x03);
+        assert_eq!(
+            controller.change_power_mode(0x11, zx::MonotonicDuration::from_millis(20)).await,
+            Err(UfsError::Timeout)
+        );
+        assert_eq!(controller.with_mmio(|m| m.uic_error_reads()), 15);
+        assert_eq!(regs.load32(HostUicErrorCodeNetworkLayerReg::OFFSET), 0);
     }
 }

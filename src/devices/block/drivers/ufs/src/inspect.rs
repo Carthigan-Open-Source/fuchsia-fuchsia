@@ -523,6 +523,8 @@ pub struct DeviceInspect {
     pub suspend_failures: inspect::UintProperty,
     /// Failed hardware resets in [`crate::power::PowerGuard::resume`].
     pub reset_failures: inspect::UintProperty,
+    /// Hardware reset retries triggered during initial bring-up.
+    pub bring_up_retries: inspect::UintProperty,
     pub needs_reset: inspect::BoolProperty,
     pub runtime_sleep_count: inspect::UintProperty,
     pub link_idle_count: inspect::UintProperty,
@@ -589,6 +591,7 @@ impl DeviceInspect {
             link_idle: ufs_node.create_bool("link_idle", false),
             suspend_failures: ufs_node.create_uint("suspend_failures", 0),
             reset_failures: ufs_node.create_uint("reset_failures", 0),
+            bring_up_retries: ufs_node.create_uint("bring_up_retries", 0),
             needs_reset: ufs_node.create_bool("needs_reset", false),
             runtime_sleep_count: ufs_node.create_uint("runtime_sleep_count", 0),
             link_idle_count: ufs_node.create_uint("link_idle_count", 0),
@@ -852,6 +855,7 @@ mod tests {
                 link_idle: false,
                 suspend_failures: 0u64,
                 reset_failures: 0u64,
+                bring_up_retries: 0u64,
                 needs_reset: false,
                 runtime_sleep_count: 0u64,
                 link_idle_count: 0u64,

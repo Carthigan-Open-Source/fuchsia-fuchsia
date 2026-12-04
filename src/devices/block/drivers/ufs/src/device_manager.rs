@@ -26,12 +26,13 @@ use crate::constants::{
     INTEL_PEER_T_ACTIVATE_INCREMENT, INTEL_POST_POWER_MODE_DELAY, LINK_STARTUP_ATTEMPTS,
     LINK_STARTUP_RETRY_DELAY, LU_ENABLED, LUN_SCAN_COUNT_8, LUN_SCAN_COUNT_32, MAX_NUMBER_LU_8,
     MAX_NUMBER_LU_32, MIN_LOGICAL_BLOCK_SIZE, PA_ACTIVERXDATALANES, PA_ACTIVETXDATALANES,
-    PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_GRANULARITY, PA_HIBERN8TIME, PA_HSSERIES,
-    PA_INITIAL_ADAPT, PA_LOCALVERINFO, PA_MAXRXHSGEAR, PA_PWRMODEUSERDATA0, PA_PWRMODEUSERDATA1,
-    PA_PWRMODEUSERDATA2, PA_PWRMODEUSERDATA3, PA_PWRMODEUSERDATA4, PA_PWRMODEUSERDATA5,
-    PA_REMOTEVERINFO, PA_RXGEAR, PA_RXTERMINATION, PA_TACTIVATE, PA_TXGEAR, PA_TXHSADAPTTYPE,
-    PA_TXTERMINATION, POWER_MODE_CHANGE_TIMEOUT, SEGMENT_SIZE_UNIT, TERMINATION_ON,
-    URGENT_BKOP_THRESHOLD, WRITE_BOOSTER_FLUSH_THRESHOLD, WRITE_BOOSTER_LIFETIME_EXCEEDED,
+    PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_CONNECTEDRXDATALANES, PA_CONNECTEDTXDATALANES,
+    PA_GRANULARITY, PA_HIBERN8TIME, PA_HSSERIES, PA_INITIAL_ADAPT, PA_LOCALVERINFO, PA_MAXRXHSGEAR,
+    PA_PWRMODEUSERDATA0, PA_PWRMODEUSERDATA1, PA_PWRMODEUSERDATA2, PA_PWRMODEUSERDATA3,
+    PA_PWRMODEUSERDATA4, PA_PWRMODEUSERDATA5, PA_REMOTEVERINFO, PA_RXGEAR, PA_RXTERMINATION,
+    PA_TACTIVATE, PA_TXGEAR, PA_TXHSADAPTTYPE, PA_TXTERMINATION, POWER_MODE_CHANGE_TIMEOUT,
+    SEGMENT_SIZE_UNIT, TERMINATION_ON, URGENT_BKOP_THRESHOLD, WRITE_BOOSTER_FLUSH_THRESHOLD,
+    WRITE_BOOSTER_LIFETIME_EXCEEDED,
 };
 use crate::controller::UfsController;
 use crate::descriptors::{
@@ -90,7 +91,7 @@ fn lun_scan_count(max_number_lu: u8) -> Option<u8> {
     }
 }
 
-/// Host and device lane counts and maximum high-speed gears, cached across `PowerDown` resumes.
+/// Host and device lane counts and maximum high-speed gears queried from the trained link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LinkCaps {
     /// Host available TX data lanes (`PA_AvailTxDataLanes`).
@@ -146,7 +147,9 @@ pub struct DeviceManager {
     /// Bound LUNs (including well-known LUNs such as RPMB) whose Unit Attention state is cleared
     /// after a `PowerDown` resume.
     pub bound_luns: Vec<u8>,
-    link_caps: Option<LinkCaps>,
+    /// True after the first high-speed switch succeeds; logs that switch at `INFO` and later
+    /// ones at `DEBUG`.
+    power_mode_logged: bool,
     inspect: DeviceInspect,
     #[cfg(test)]
     pub power_step_stall_warning_count: Arc<AtomicU64>,
@@ -169,7 +172,7 @@ impl DeviceManager {
             link_idle_disabled: false,
             runtime_sleep_disabled: false,
             bound_luns: Vec::new(),
-            link_caps: None,
+            power_mode_logged: false,
             inspect: DeviceInspect::default(),
             #[cfg(test)]
             power_step_stall_warning_count: Arc::new(AtomicU64::new(0)),
@@ -610,18 +613,6 @@ impl DeviceManager {
         Ok(LinkCaps { tx_lanes, rx_lanes, rx_gear, peer_rx_gear })
     }
 
-    /// Returns cached host and device link capabilities, querying them over DME on the first call.
-    async fn link_caps<M: Mmio>(
-        &mut self,
-        controller: &UfsController<M>,
-    ) -> Result<LinkCaps, UfsError> {
-        if let Some(caps) = self.link_caps {
-            return Ok(caps);
-        }
-        let caps = Self::query_link_caps(controller).await?;
-        Ok(*self.link_caps.insert(caps))
-    }
-
     /// Programs active lane counts, high-speed gear, termination, Series B, and data-link timeout
     /// attributes before switching to high-speed mode (enabling initial adaptation at Gear 4+).
     async fn set_power_mode_attributes<M: Mmio>(
@@ -663,9 +654,13 @@ impl DeviceManager {
     /// 1. Hold auto-hibernate off so the link cannot sleep between back-to-back DME commands.
     /// 2. Run `PrePowerModeChange` on the PHY, if attached, so it prepares for high-speed
     ///    signaling.
-    /// 3. Query/cache host and device lane/gear capabilities and program the attributes.
+    /// 3. Query host and device lane/gear capabilities from the trained link and program the
+    ///    attributes.
     /// 4. Commit `Fast_Mode` (`PA_PWRMode`), retrying non-timeout failures up to
     ///    [`LINK_STARTUP_ATTEMPTS`] times.
+    ///
+    /// Logs the first successful switch at `info!` (including a boot reset retry) and subsequent
+    /// switches at `debug!`.
     pub async fn init_uic_power_mode<M: Mmio>(
         &mut self,
         processor: &TransferRequestProcessor<M>,
@@ -694,8 +689,7 @@ impl DeviceManager {
             }
         }
 
-        let first_switch = self.link_caps.is_none();
-        let caps = self.link_caps(controller).await?;
+        let caps = Self::query_link_caps(controller).await?;
         let hs_gear = caps.rx_gear.min(caps.peer_rx_gear);
         Self::set_power_mode_attributes(controller, caps, hs_gear).await?;
 
@@ -709,13 +703,41 @@ impl DeviceManager {
                     warn!(
                         attempt,
                         gear = hs_gear,
+                        tx_lanes = caps.tx_lanes,
+                        rx_lanes = caps.rx_lanes,
                         err:% = e;
                         "High-speed gear switch attempt failed; retrying"
                     );
                     fasync::Timer::new(zx::MonotonicInstant::after(LINK_STARTUP_RETRY_DELAY)).await;
                 }
                 Err(e) => {
-                    warn!(gear = hs_gear, err:% = e; "High-speed gear switch failed");
+                    // Read connected lanes for diagnostics without hiding `e`. A rejection
+                    // can happen when the driver requests an unconnected lane. Skip both
+                    // reads if the switch timed out, and skip RX if the TX read times out.
+                    let (connected_tx, connected_rx) = if e == UfsError::Timeout {
+                        (None, None)
+                    } else {
+                        match controller.dme_get(PA_CONNECTEDTXDATALANES, 0).await {
+                            Ok(tx) => {
+                                let rx = controller.dme_get(PA_CONNECTEDRXDATALANES, 0).await.ok();
+                                (Some(tx), rx)
+                            }
+                            Err(UfsError::Timeout) => (None, None),
+                            Err(_) => {
+                                let rx = controller.dme_get(PA_CONNECTEDRXDATALANES, 0).await.ok();
+                                (None, rx)
+                            }
+                        }
+                    };
+                    warn!(
+                        gear = hs_gear,
+                        tx_lanes = caps.tx_lanes,
+                        rx_lanes = caps.rx_lanes,
+                        connected_tx:?,
+                        connected_rx:?,
+                        err:% = e;
+                        "High-speed gear switch failed"
+                    );
                     return Err(e);
                 }
             }
@@ -735,8 +757,14 @@ impl DeviceManager {
         self.inspect.rx_termination.set(true);
         self.inspect.pa_hs_series.set(u64::from(HS_SERIES_B));
         self.inspect.power_mode.set(u64::from(FAST_PWR_MODE));
+        let level = if self.power_mode_logged {
+            Level::Debug
+        } else {
+            self.power_mode_logged = true;
+            Level::Info
+        };
         log!(
-            if first_switch { Level::Info } else { Level::Debug },
+            level,
             gear = hs_gear,
             tx_lanes = caps.tx_lanes,
             rx_lanes = caps.rx_lanes,
@@ -1101,10 +1129,11 @@ mod tests {
     async fn test_init_uic_power_mode_requires_power_local() {
         let (mmio_vmo, processor) = create_test_processor();
         let hcs = hcs_power_mode_status(PowerModeStatus::PowerOk);
+        // Includes 2 best-effort `PA_Connected{Tx,Rx}DataLanes` reads on final failure.
         let hardware = fake_uic_device(
             &mmio_vmo,
             hcs,
-            POWER_MODE_CHANGE_UIC_COMMANDS_G4 + (LINK_STARTUP_ATTEMPTS as usize - 1),
+            POWER_MODE_CHANGE_UIC_COMMANDS_G4 + (LINK_STARTUP_ATTEMPTS as usize - 1) + 2,
             link_capabilities(4, 4),
         );
         let mut device_manager = DeviceManager::new(HostQuirks::default());
@@ -1112,29 +1141,76 @@ mod tests {
             device_manager.init_uic_power_mode(&processor, None).await,
             Err(UfsError::UicError { .. })
         ));
-        hardware.join().unwrap();
+        assert!(!device_manager.power_mode_logged);
+        let records = hardware.join().unwrap();
+        let diag_attrs: Vec<u16> =
+            records[records.len() - 2..].iter().map(|r| r.attribute).collect();
+        assert_eq!(diag_attrs, vec![PA_CONNECTEDTXDATALANES, PA_CONNECTEDRXDATALANES]);
     }
 
     #[fuchsia::test]
-    async fn test_init_uic_power_mode_reuses_peer_gear_on_resume() {
+    async fn test_init_uic_power_mode_failure_diagnostic_does_not_mask_error() {
         let (mmio_vmo, processor) = create_test_processor();
         let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
-        // Boot: 21 commands (HS-G3 peer, so no PA_TxHsAdaptType) including the 4 capability
-        // reads (`PA_AvailTxDataLanes`, `PA_AvailRxDataLanes`, `PA_MaxRxHSGear`, and peer
-        // `PA_MaxRxHSGear`). Resume: 17, all 4 capabilities are reused from `link_caps`.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hw_done = Arc::clone(&done);
+        let hardware = thread::spawn(move || {
+            let mut regs = uic_hardware(&mmio_vmo, hcs);
+            let answer = link_capabilities(4, 4);
+            let mut connected_reads = 0usize;
+            loop {
+                let opcode = uic_opcode(&regs);
+                if opcode == 0 {
+                    if hw_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_micros(50));
+                    continue;
+                }
+                let attr = UicCommandArgument1Reg::read(&regs).mib_attribute() as u16;
+                let code = if opcode == UicCommandOpcode::DmeSet as u32 && attr == PA_PWRMODE {
+                    2
+                } else if opcode == UicCommandOpcode::DmeGet as u32
+                    && matches!(attr, PA_CONNECTEDTXDATALANES | PA_CONNECTEDRXDATALANES)
+                {
+                    connected_reads += 1;
+                    1
+                } else {
+                    0
+                };
+                complete_uic_command(&mut regs, code, answer(opcode, attr), |_| {});
+            }
+            connected_reads
+        });
+
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        let res = mgr.init_uic_power_mode(&processor, None).await;
+        done.store(true, Ordering::Release);
+        assert_eq!(
+            res,
+            Err(UfsError::UicError { opcode: UicCommandOpcode::DmeSet as u8, code: 2 })
+        );
+        assert!(!mgr.power_mode_logged);
+        assert_eq!(hardware.join().unwrap(), 2);
+    }
+
+    #[fuchsia::test]
+    async fn test_init_uic_power_mode_requeries_capabilities_on_each_switch() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let hcs = hcs_power_mode_status(PowerModeStatus::PowerLocal);
+        // Each switch queries all 4 capability attributes fresh (HS-G3 peer: 21 commands each).
         let hardware = fake_uic_device(
             &mmio_vmo,
             hcs,
-            POWER_MODE_CHANGE_UIC_COMMANDS_G3 + (POWER_MODE_CHANGE_UIC_COMMANDS_G3 - 4),
+            POWER_MODE_CHANGE_UIC_COMMANDS_G3 * 2,
             link_capabilities(4, 3),
         );
         let mut device_manager = DeviceManager::new(HostQuirks::default());
+        assert!(!device_manager.power_mode_logged);
         assert_eq!(device_manager.init_uic_power_mode(&processor, None).await, Ok(()));
-        assert_eq!(
-            device_manager.link_caps,
-            Some(LinkCaps { tx_lanes: 2, rx_lanes: 2, rx_gear: 4, peer_rx_gear: 3 })
-        );
+        assert!(device_manager.power_mode_logged);
         assert_eq!(device_manager.init_uic_power_mode(&processor, None).await, Ok(()));
+        assert!(device_manager.power_mode_logged);
         let records = hardware.join().unwrap();
         let cap_reads: Vec<(usize, u32, u16)> = records
             .iter()
@@ -1145,6 +1221,7 @@ mod tests {
             })
             .map(|(i, r)| (i, r.opcode, r.attribute))
             .collect();
+        let second_start = POWER_MODE_CHANGE_UIC_COMMANDS_G3;
         assert_eq!(
             cap_reads,
             vec![
@@ -1152,8 +1229,12 @@ mod tests {
                 (1, UicCommandOpcode::DmeGet as u32, PA_AVAILRXDATALANES),
                 (2, UicCommandOpcode::DmeGet as u32, PA_MAXRXHSGEAR),
                 (3, UicCommandOpcode::DmePeerGet as u32, PA_MAXRXHSGEAR),
+                (second_start, UicCommandOpcode::DmeGet as u32, PA_AVAILTXDATALANES),
+                (second_start + 1, UicCommandOpcode::DmeGet as u32, PA_AVAILRXDATALANES),
+                (second_start + 2, UicCommandOpcode::DmeGet as u32, PA_MAXRXHSGEAR),
+                (second_start + 3, UicCommandOpcode::DmePeerGet as u32, PA_MAXRXHSGEAR),
             ],
-            "local and peer capability attributes must be read once at boot and reused on resume"
+            "local and peer capability attributes must be queried fresh on every switch"
         );
         // Both power mode changes negotiate symmetric TX and RX gears capped to min(local, peer).
         let tx_gears: Vec<u32> = records
@@ -1309,12 +1390,13 @@ mod tests {
         let (mmio_vmo, processor) = create_test_processor();
         let hcs = hcs_power_mode_status(PowerModeStatus::PowerOk);
         // Only `bRefClkFreq` read and write run before the failed `PA_PWRMode` change aborts
-        // `restore_config` (no `bActiveICCLevel` or `WriteBoosterEn`).
+        // `restore_config` (no `bActiveICCLevel` or `WriteBoosterEn`). Includes 2 best-effort
+        // `PA_Connected{Tx,Rx}DataLanes` reads on final failure.
         let queries = answer_queries(fake_utp(&mmio_vmo, &processor), 2, |_| {});
         let hardware = fake_uic_device(
             &mmio_vmo,
             hcs,
-            POWER_MODE_CHANGE_UIC_COMMANDS_G4 + (LINK_STARTUP_ATTEMPTS as usize - 1),
+            POWER_MODE_CHANGE_UIC_COMMANDS_G4 + (LINK_STARTUP_ATTEMPTS as usize - 1) + 2,
             link_capabilities(4, 4),
         );
         let mut device_manager = DeviceManager::new(HostQuirks::default());
@@ -1348,6 +1430,7 @@ mod tests {
             let mut regs = uic_hardware(&mmio_vmo, hcs);
             let answer = link_capabilities(4, 4);
             let mut pwrmode_sets = 0usize;
+            let mut connected_lane_reads = 0usize;
             loop {
                 let opcode = uic_opcode(&regs);
                 if opcode == 0 {
@@ -1361,10 +1444,15 @@ mod tests {
                 if opcode == UicCommandOpcode::DmeSet as u32 && attribute == PA_PWRMODE {
                     pwrmode_sets += 1;
                 }
+                if opcode == UicCommandOpcode::DmeGet as u32
+                    && matches!(attribute, PA_CONNECTEDTXDATALANES | PA_CONNECTEDRXDATALANES)
+                {
+                    connected_lane_reads += 1;
+                }
                 // Omit `IS.UPMS` so `change_power_mode` times out instead of completing.
                 complete_uic_command(&mut regs, 0, answer(opcode, attribute), |_| {});
             }
-            pwrmode_sets
+            (pwrmode_sets, connected_lane_reads)
         });
 
         let mut mgr = DeviceManager::new(HostQuirks::default());
@@ -1372,7 +1460,7 @@ mod tests {
         let res = mgr.init_uic_power_mode(&processor, None).await;
         done.store(true, Ordering::Release);
         assert_eq!(res, Err(UfsError::Timeout));
-        assert_eq!(hardware.join().unwrap(), 1);
+        assert_eq!(hardware.join().unwrap(), (1, 0));
     }
 
     #[fuchsia::test]

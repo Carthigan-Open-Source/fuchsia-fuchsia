@@ -1196,10 +1196,7 @@ impl UfsDriver {
         check_step("Descriptor read", power.read_descriptors(processor).await)?;
         if !quirks.qemu {
             check_step("UniPro attributes", power.init_unipro_attributes(processor).await)?;
-            // Stay usable in PWM if the HS switch fails.
-            if let Err(e) = power.init_uic_power_mode(processor, phy_proxy).await {
-                warn!(err:% = e; "Failed to switch to HS Fast_Mode, continuing in PWM");
-            }
+            check_step("UIC power mode", power.init_uic_power_mode_or_reset().await)?;
             check_step("UFS power mode", power.init_ufs_power_mode(processor).await)?;
         }
         match power.read_attribute(processor, Attribute::BootLunEn, 0).await {

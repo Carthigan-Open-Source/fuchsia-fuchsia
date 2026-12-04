@@ -118,8 +118,8 @@ deadlock without extra dispatcher threads.
 5. Read UniPro capabilities and apply timing quirks (`PA_TActivate`,
    `PA_Hibern8Time`, `PA_Granularity`, `PA_MaxRxHSGear`), run
    `UfsPhy.PrePowerModeChange`, switch to high-speed `Fast_Mode` via
-   `PA_PWRMode` (continuing in PWM mode on failure), verify `bCurrentPowerMode`
-   is `Active`, and set `bActiveICCLevel`.
+   `PA_PWRMode` (resetting the hardware and retrying once on failure), verify
+   `bCurrentPowerMode` is `Active`, and set `bActiveICCLevel`.
 6. Read `bBootLunEn` and Unit descriptors, enable `fBackgroundOpsEn` and
    WriteBooster (`fWriteBoosterEn`, `fWBBufferFlushDuringHibernate`), and
    configure auto-hibernate (`AHIT`).

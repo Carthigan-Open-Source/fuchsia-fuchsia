@@ -175,6 +175,9 @@ pub const PA_AVAILRXDATALANES: u16 = 0x1540;
 /// `PA_ActiveTxDataLanes`: TX lanes to use after the next power mode change (MIPI UniPro v2.0
 /// section 5.8.1).
 pub const PA_ACTIVETXDATALANES: u16 = 0x1560;
+/// `PA_ConnectedTxDataLanes`: TX lanes discovered by link startup (MIPI UniPro v2.0 section
+/// 5.8.1).
+pub const PA_CONNECTEDTXDATALANES: u16 = 0x1561;
 /// `PA_TxGear`: TX gear requested for the next power mode change (MIPI UniPro v2.0 section
 /// 5.8.1).
 pub const PA_TXGEAR: u16 = 0x1568;
@@ -189,6 +192,9 @@ pub const PA_PWRMODE: u16 = 0x1571;
 /// `PA_ActiveRxDataLanes`: RX lanes to use after the next power mode change (MIPI UniPro v2.0
 /// section 5.8.2).
 pub const PA_ACTIVERXDATALANES: u16 = 0x1580;
+/// `PA_ConnectedRxDataLanes`: RX lanes discovered by link startup (MIPI UniPro v2.0 section
+/// 5.8.2).
+pub const PA_CONNECTEDRXDATALANES: u16 = 0x1581;
 /// `PA_RxGear`: RX gear requested for the next power mode change (MIPI UniPro v2.0 section
 /// 5.8.2).
 pub const PA_RXGEAR: u16 = 0x1583;
