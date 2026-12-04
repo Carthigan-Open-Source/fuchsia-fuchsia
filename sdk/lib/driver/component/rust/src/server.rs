@@ -5,10 +5,10 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::cell::RefCell;
+use std::marker::PhantomData;
 use std::num::NonZero;
 use std::rc::Rc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicPtr, Ordering};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -88,18 +88,17 @@ pub(crate) type Transport = DriverChannel<AsyncDispatcher>;
 /// Lifecycle requests are handled in order. Health checks are the one exception: they are
 /// spawned as tasks on the same thread so that a slow or hung check can never delay `Stop`,
 /// `Suspend` or `Resume`.
+///
+/// The driver itself is deliberately not stored here: `DriverServer` is moved onto the
+/// fuchsia-async thread, so anything it holds must be `Send`, and sharing the driver with health
+/// check tasks (`Arc<T>`) would then require `T: Sync`.
 pub struct DriverServer<T> {
     /// Holds the lifecycle channel until [`Self::message_loop`] hands it to the fidl_next server.
     server_handle: OnceLock<Channel<[fidl_next::Chunk]>>,
     root_dispatcher: DriverDispatcherRef<'static>,
-    /// A pointer to the running driver, which is owned by the [`LifecycleHandler`] on the
-    /// fuchsia-async thread. Published once the driver has started and cleared before it is
-    /// stopped or dropped. Only used by [`Self::testing_get_driver`].
-    ///
-    /// The driver itself is deliberately not stored here: `DriverServer` is moved onto the
-    /// fuchsia-async thread, so anything it holds must be `Send`, and sharing the driver with
-    /// health check tasks (`Arc<T>`) would then require `T: Sync`.
-    driver_for_testing: AtomicPtr<T>,
+    /// The server is generic over the driver type, but only the [`LifecycleHandler`] holds a
+    /// driver. `fn() -> T` keeps `DriverServer` `Send` whatever `T` is.
+    _driver: PhantomData<fn() -> T>,
 }
 
 /// A task sent from a test to run against the driver on the driver's fuchsia-async thread. The
@@ -164,7 +163,7 @@ impl<T: Driver> DriverServer<T> {
         let server_ptr = Box::into_raw(Box::new(Self {
             server_handle,
             root_dispatcher: root_dispatcher.clone(),
-            driver_for_testing: AtomicPtr::new(core::ptr::null_mut()),
+            _driver: PhantomData,
         }));
 
         // Reconstitute the pointer to the `DriverServer` as a mut reference to use it in the main
@@ -308,23 +307,6 @@ impl<T: Driver> DriverServer<T> {
 
         T::start(context).await.map_err(DriverError::log_to_status)
     }
-
-    /// Returns a reference to the driver, if it has been started.
-    /// This is meant to be used only for testing.
-    ///
-    /// # Safety
-    ///
-    /// The returned reference must not be used after the driver has been stopped.
-    pub(crate) unsafe fn testing_get_driver(&self) -> Option<&'_ T>
-    where
-        T: Sync,
-    {
-        let driver = self.driver_for_testing.load(Ordering::Acquire);
-        // SAFETY: `driver_for_testing` is either null or points to the driver owned by the
-        // `LifecycleHandler`, which clears it before stopping or dropping the driver. `T: Sync`
-        // makes it sound to observe the driver from this (possibly different) thread.
-        unsafe { driver.as_ref() }
-    }
 }
 
 /// Runs [`TestTask`]s against the running driver on `driver_tasks`, which is cancelled before the
@@ -373,9 +355,6 @@ impl<T: Driver> LifecycleHandler<'_, T> {
 
     /// Takes the running driver out of the handler.
     fn take_driver(&mut self) -> Option<Rc<T>> {
-        if let Some(server) = self.server.as_deref() {
-            server.driver_for_testing.store(core::ptr::null_mut(), Ordering::Release);
-        }
         self.driver.borrow_mut().take()
     }
 
@@ -395,16 +374,6 @@ impl<T: Driver> LifecycleHandler<'_, T> {
         drop(self.take_driver());
         self.server = None;
         self.fidl_server.close();
-    }
-}
-
-impl<T> Drop for LifecycleHandler<'_, T> {
-    fn drop(&mut self) {
-        // The handler can be dropped without `finish` if the channel fails. Make sure the
-        // server never hands out a reference to a driver that is about to be dropped.
-        if let Some(server) = self.server.as_deref() {
-            server.driver_for_testing.store(core::ptr::null_mut(), Ordering::Release);
-        }
     }
 }
 
@@ -439,9 +408,7 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
             .handle_start(incoming, start_args, self.health_alert_reporter.clone())
             .await
             .map(|driver| {
-                let driver = Rc::new(driver);
-                server.driver_for_testing.store(Rc::as_ptr(&driver).cast_mut(), Ordering::Release);
-                *self.driver.borrow_mut() = Some(driver);
+                *self.driver.borrow_mut() = Some(Rc::new(driver));
             });
         let reply = responder.respond_with(res).await;
         if let Err(e) = reply {

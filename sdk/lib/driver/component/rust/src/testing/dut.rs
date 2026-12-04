@@ -4,7 +4,6 @@
 
 use crate::macros::{DriverRegistration, make_driver_registration};
 use crate::server::{DriverServer, TestTask};
-use crate::testing::get_driver_from_token;
 use crate::testing::harness::TestHarness;
 use crate::testing::node::NodeHandle;
 use crate::{Driver, Incoming};
@@ -170,20 +169,6 @@ impl<'a, D: Driver> DriverUnderTest<'a, D> {
     /// outgoing namespace.
     pub fn driver_outgoing(&self) -> &Incoming {
         &self.driver_outgoing
-    }
-
-    /// Returns a reference to the driver instance.
-    ///
-    /// The driver runs on its own thread, so this requires `D: Sync`. Prefer
-    /// [`Self::run_on_driver`], which does not.
-    pub fn get_driver(&self) -> Option<&'_ D>
-    where
-        D: Sync,
-    {
-        unsafe {
-            // SAFETY: We know that the driver_token is valid and that the driver is of type T.
-            get_driver_from_token(self.token)
-        }
     }
 
     /// Runs `task` against the driver on the driver's own thread and returns its result.
