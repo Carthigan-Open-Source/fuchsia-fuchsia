@@ -11,11 +11,6 @@ from collections.abc import Sequence, Set
 
 from build.beads.scripts import flags_differences, path_normalizer
 
-# TODO(https://fxbug.dev/478707341): Remove this temporary Wave 1 gate once
-# Bazel Rust toolchain default flags (RUST_BACKTRACE=1 and
-# crate-type/response-file linker args) land in parallel branches.
-_DROP_UNWIRED_BY_DEFAULT = True
-
 # List of args to ignore when comparing GN and Bazel commands.
 _ARGS_TO_IGNORE = (
     # Dependency directories and externs are provided by response files in GN,
@@ -161,18 +156,6 @@ _LINT_PREFIXES = ("-A", "-W", "-D", "-F", "--force-warn=")
 # because e.g. `-Dunused -Aunused_imports` is not equivalent to `-Aunused_imports -Dunused`.
 _LINT_GROUP_BARRIERS = flags_differences.RUST_LINT_GROUP_BARRIERS
 
-# Direct linker flags starting with -f/-g/-W that are genuine lld options (not
-# Clang C++ driver flags) and must survive pre-`-Wl,` driver filtering.
-_DIRECT_LLD_FLAGS_EXEMPT_FROM_DRIVER_FILTER = frozenset(
-    {
-        "-gc-sections",
-        "-no-gc-sections",
-        "-fatal-warnings",
-        "-no-fatal-warnings",
-        "-framework",
-    }
-)
-
 # Single-dash ld.lld flag aliases canonicalized to double-dash equivalents.
 _LLD_SINGLE_DASH_ALIASES = types.MappingProxyType(
     {
@@ -314,6 +297,119 @@ _IGNORED_RUSTC_ENV_VARS = frozenset(
 # (`RUSTC_BOOTSTRAP*`, handled differently between GN and @rules_rust wrappers)
 # do not affect parity comparison of build flags.
 _IGNORED_RUSTC_ENV_PREFIXES = ("CARGO_", "RUSTC_BOOTSTRAP")
+
+# Narrow allowlist of benign Clang C++ driver flags injected by Bazel's
+# cc_toolchain into clang++ link invocations (whereas GN links Fuchsia Rust
+# directly with ld.lld and omits C++ driver options). Sanitizer, coverage, and
+# PGO driver flags (`-fsanitize=*`, `-fno-sanitize*`, `-fsanitize-coverage=*`,
+# `-fprofile-*`, `-fcoverage-mapping`) and unknown `-f*` flags are excluded
+# here so variant/runtime/PGO divergences surface (or are gated on active modes
+# in `_normalize_rustc_link_args`). Note that `-flto*` and `-ffat-lto-objects`
+# must stay allowed because Fuchsia's default `balanced` mode uses
+# `size_thinlto_clang`, injecting `thinlto-clang` ldflags into Bazel Rust links
+# (to link ThinLTO C++ dependencies) even when Rust compiles without `-Clto`.
+_BENIGN_CLANG_DRIVER_LINK_EXACT_FLAGS = frozenset(
+    {
+        "-fcolor-diagnostics",
+        "-fno-color-diagnostics",
+        "-fexperimental-call-graph-section",
+        "-fstack-size-section",
+        "-fstack-clash-protection",
+        "-fomit-frame-pointer",
+        "-fno-omit-frame-pointer",
+        "-momit-leaf-frame-pointer",
+        "-mno-omit-leaf-frame-pointer",
+        "-mbranches-within-32B-boundaries",
+        "-moutline-atomics",
+        "-mno-outline-atomics",
+        "-mfix-cortex-a53-835769",
+        "-fdata-sections",
+        "-ffunction-sections",
+        "-fvisibility-inlines-hidden",
+        "-fno-exceptions",
+        "-fexceptions",
+        "-fno-rtti",
+        "-frtti",
+        "-fPIE",
+        "-fPIC",
+        "-fno-pie",
+        "-fno-pic",
+        "-faddrsig",
+        "-fno-addrsig",
+        "-fwhole-program-vtables",
+        "-fno-whole-program-vtables",
+        "-fsplit-lto-unit",
+        "-fno-split-lto-unit",
+        "-flto",
+        "-fno-lto",
+        "-ffat-lto-objects",
+        "-fno-fat-lto-objects",
+        "-ftime-trace",
+        "-moutline",
+        "-mno-outline",
+        "-g",
+        "-g0",
+        "-g1",
+        "-g2",
+        "-g3",
+        "-grecord-gcc-switches",
+        "-gpubnames",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    }
+)
+
+_BENIGN_CLANG_DRIVER_LINK_PREFIXES = (
+    "-fcrash-diagnostics=",
+    "-fcrash-diagnostics-dir=",
+    "-fembed-bitcode=",
+    "-ffuchsia-api-level=",
+    "-fgnuc-version=",
+    "-ffp-contract=",
+    "-ffile-compilation-dir=",
+    "-fdebug-compilation-dir=",
+    "-fmacro-prefix-map=",
+    "-fdebug-prefix-map=",
+    "-fcoverage-prefix-map=",
+    "-fvisibility=",
+    "-fuse-ld=",
+    "-ftemplate-backtrace-limit=",
+    "-flto=",
+    "-fprofile-list=",
+    "-gdwarf-",
+    "-Wno-",
+    "-mabi=",
+    "-mcpu=",
+    "-march=",
+    "-mtune=",
+    "-mharden-sls=",
+    "-msmall-data-limit=",
+    "-mbranch-protection=",
+    "--target=",
+)
+
+# Maps Bazel clang++ linker-driver runtime flags and GN explicit
+# `libclang_rt.*` archive/DSO paths to canonical `<CLANG_RT:*>` tokens so
+# sanitizer/profile runtime linkage is verified across GN and Bazel instead of
+# silently stripped.
+_CLANG_RT_FLAG_MAP = types.MappingProxyType(
+    {
+        "-fsanitize=address": "<CLANG_RT:asan>",
+        "-fsanitize=hwaddress": "<CLANG_RT:hwasan>",
+        "-fsanitize=undefined": "<CLANG_RT:ubsan>",
+        "-fsanitize=thread": "<CLANG_RT:tsan>",
+        "-fprofile-generate": "<CLANG_RT:profile>",
+    }
+)
+
+_CLANG_RT_BASENAME_PREFIX_MAP = (
+    ("libclang_rt.asan", "<CLANG_RT:asan>"),
+    ("libclang_rt.hwasan", "<CLANG_RT:hwasan>"),
+    ("libclang_rt.ubsan_standalone", "<CLANG_RT:ubsan>"),
+    ("libclang_rt.tsan", "<CLANG_RT:tsan>"),
+    ("libclang_rt.profile", "<CLANG_RT:profile>"),
+)
 
 
 def _normalize_path(
@@ -463,14 +559,24 @@ def _is_ignorable_native_lib_arg(arg: str) -> bool:
 
 
 def _is_bare_clang_driver_flag(flag: str) -> bool:
-    """Return True if a non-`-Wl,` linker flag is a Clang C++ driver leak."""
-    if flag in _DIRECT_LLD_FLAGS_EXEMPT_FROM_DRIVER_FILTER:
-        return False
-    if flag.startswith(("-mllvm", "-Wa,", "-Wl,", "-Wp,")):
-        return False
-    if flag == "-gz" or flag.startswith("-gz="):
-        return False
-    return flag.startswith(("-f", "-g", "-W", "-m", "--target="))
+    """Return True if a non-`-Wl,` linker flag is a known benign Clang C++ driver leak."""
+    if flag in _BENIGN_CLANG_DRIVER_LINK_EXACT_FLAGS:
+        return True
+    return flag.startswith(_BENIGN_CLANG_DRIVER_LINK_PREFIXES)
+
+
+def _canonicalize_clang_rt_path(path_tok: str) -> str | None:
+    """Map GN positional `libclang_rt.<variant>.{so,a}` paths to `<CLANG_RT:*>`."""
+    basename = os.path.basename(path_tok)
+    if not basename.startswith("libclang_rt."):
+        return None
+    for prefix, canonical in _CLANG_RT_BASENAME_PREFIX_MAP:
+        if basename.startswith(prefix) and (
+            len(basename) == len(prefix)
+            or basename[len(prefix)] in (".", "_", "-")
+        ):
+            return canonical
+    return None
 
 
 def _linker_exclusive_group_key(tok: str) -> str | None:
@@ -521,10 +627,27 @@ def _linker_exclusive_group_key(tok: str) -> str | None:
     return None
 
 
+def _record_clang_rt(
+    clang_rt: str,
+    *,
+    has_asan_or_hwasan_rt: bool,
+    seen_clang_rts: set[str],
+    out: list[str],
+) -> None:
+    """Append canonical `<CLANG_RT:*>` once, absorbing UBSan under ASan/HWASan."""
+    if clang_rt == "<CLANG_RT:ubsan>" and has_asan_or_hwasan_rt:
+        # ASan/HWASan runtimes already bundle UBSan.
+        return
+    if clang_rt not in seen_clang_rts:
+        seen_clang_rts.add(clang_rt)
+        out.append(f"-Clink-arg={clang_rt}")
+
+
 def _normalize_rustc_link_args(
     link_tokens: Sequence[str],
     normalizer: path_normalizer.PathNormalizer,
     is_fuchsia_target: bool,
+    has_rust_coverage: bool,
 ) -> Sequence[str]:
     # 1. Unwrap -Clink-arg and -Clink-args
     raw_flags: list[str] = []
@@ -710,10 +833,83 @@ def _normalize_rustc_link_args(
             last_group_indices[group_key] = idx
 
     # 4. Canonicalize single-token forms & filter structural/driver flags
+    has_asan_or_hwasan_rt = False
+    has_ubsan_rt = False
+    for tok in canonical:
+        if tok.startswith("-fsanitize="):
+            san_items = set(tok[len("-fsanitize=") :].split(","))
+            if "address" in san_items or "hwaddress" in san_items:
+                has_asan_or_hwasan_rt = True
+            if "undefined" in san_items:
+                has_ubsan_rt = True
+        elif not tok.startswith("-"):
+            rt = _canonicalize_clang_rt_path(tok)
+            if rt in ("<CLANG_RT:asan>", "<CLANG_RT:hwasan>"):
+                has_asan_or_hwasan_rt = True
+            elif rt == "<CLANG_RT:ubsan>":
+                has_ubsan_rt = True
+
+    seen_clang_rts: set[str] = set()
     normalized_link_args: list[str] = []
     for idx, tok in enumerate(canonical):
         group_key = _linker_exclusive_group_key(tok)
         if group_key is not None and last_group_indices.get(group_key) != idx:
+            continue
+        if (
+            tok == "-fno-sanitize=vptr"
+            and not is_fuchsia_target
+            and has_ubsan_rt
+        ):
+            # Bazel's ubsan_feature injects -fno-sanitize=vptr alongside
+            # -fsanitize=undefined into ALL_CC_LINK_ACTION_NAMES on non-Fuchsia
+            # hosts (including asan-ubsan/hwasan-ubsan, never GN rustflags).
+            continue
+        if tok == "-fsanitize-coverage=trace-pc-guard" and (
+            has_asan_or_hwasan_rt or has_ubsan_rt
+        ):
+            # Clang treats -fsanitize-coverage=trace-pc-guard as a no-op when
+            # paired with ASan/HWASan/UBSan; standalone sancov links
+            # libclang_rt.ubsan_standalone and must remain visible.
+            continue
+        if (
+            tok in ("-fprofile-instr-generate", "-fcoverage-mapping")
+            and has_rust_coverage
+        ):
+            # Only absorb Clang instrumentation driver link flags when Rust
+            # itself has `-Cinstrument-coverage` enabled.
+            continue
+        if tok.startswith("-fsanitize="):
+            remaining_items: list[str] = []
+            for item in tok[len("-fsanitize=") :].split(","):
+                if not item:
+                    continue
+                if item == "leak" and has_asan_or_hwasan_rt:
+                    # ASan and HWASan runtimes bundle LSan; only absorb leak
+                    # when paired with ASan/HWASan so standalone leak still fails.
+                    continue
+                clang_rt = _CLANG_RT_FLAG_MAP.get(f"-fsanitize={item}")
+                if clang_rt is not None:
+                    _record_clang_rt(
+                        clang_rt,
+                        has_asan_or_hwasan_rt=has_asan_or_hwasan_rt,
+                        seen_clang_rts=seen_clang_rts,
+                        out=normalized_link_args,
+                    )
+                else:
+                    remaining_items.append(item)
+            if remaining_items:
+                normalized_link_args.append(
+                    f"-Clink-arg=-fsanitize={','.join(remaining_items)}"
+                )
+            continue
+        clang_rt = _CLANG_RT_FLAG_MAP.get(tok.partition("=")[0])
+        if clang_rt is not None:
+            _record_clang_rt(
+                clang_rt,
+                has_asan_or_hwasan_rt=has_asan_or_hwasan_rt,
+                seen_clang_rts=seen_clang_rts,
+                out=normalized_link_args,
+            )
             continue
         if tok in ("-pie", "-no-pie"):
             if is_fuchsia_target and tok == "-pie":
@@ -748,8 +944,18 @@ def _normalize_rustc_link_args(
             ("-Bsymbolic", "-Bno-symbolic")
         ):
             continue
-        # Preserve positional .ld linker scripts, drop other positional artifact inputs
+        # Preserve positional .ld linker scripts and canonicalize libclang_rt
+        # sanitizer/profile runtimes; drop other positional artifact inputs.
         if not tok.startswith("-"):
+            clang_rt_from_path = _canonicalize_clang_rt_path(tok)
+            if clang_rt_from_path is not None:
+                _record_clang_rt(
+                    clang_rt_from_path,
+                    has_asan_or_hwasan_rt=has_asan_or_hwasan_rt,
+                    seen_clang_rts=seen_clang_rts,
+                    out=normalized_link_args,
+                )
+                continue
             if tok.endswith(".ld"):
                 tok = "-T" + _normalize_path(tok, normalizer)
             else:
@@ -864,8 +1070,6 @@ def normalize_rustc_arg(
 def normalize_rustc_cmd(
     cmd: str,
     normalizer: path_normalizer.PathNormalizer,
-    *,
-    drop_unwired: bool = _DROP_UNWIRED_BY_DEFAULT,
 ) -> list[str]:
     """Normalize a full rustc command.
 
@@ -877,8 +1081,6 @@ def normalize_rustc_cmd(
     Args:
         cmd: The command to normalize.
         normalizer: A PathNormalizer instance.
-        drop_unwired: Temporary Wave 1 option to drop RUST_BACKTRACE=1 and
-            `-Clink-arg=` / `-Clink-args=` until default Rust build_flags land.
 
     Returns:
         The normalized command arguments.
@@ -1120,9 +1322,6 @@ def normalize_rustc_cmd(
 
         positional_args.add(norm)
 
-    if drop_unwired and env_vars.get("RUST_BACKTRACE") == "1":
-        del env_vars["RUST_BACKTRACE"]
-
     is_fuchsia_target = any(
         "fuchsia" in f
         for f in non_repeatable_long_flags
@@ -1140,24 +1339,38 @@ def normalize_rustc_cmd(
     if cap_lints_flag is not None:
         unordered_long_flags.add(cap_lints_flag)
 
+    has_rust_coverage = any(
+        f == "-Cinstrument-coverage"
+        or (
+            f.startswith("-Cinstrument-coverage=")
+            and f
+            not in (
+                "-Cinstrument-coverage=no",
+                "-Cinstrument-coverage=0",
+            )
+        )
+        for f in c_flags
+    )
+
     is_linkable = ("--test" in unordered_long_flags) or not (
         crate_types and crate_types.issubset({"rlib", "lib", "staticlib"})
     )
     if is_linkable:
-        if not drop_unwired:
-            c_flags.update(
-                _normalize_rustc_link_args(
-                    link_tokens,
-                    normalizer,
-                    is_fuchsia_target=is_fuchsia_target,
-                )
+        c_flags.update(
+            _normalize_rustc_link_args(
+                link_tokens,
+                normalizer,
+                is_fuchsia_target=is_fuchsia_target,
+                has_rust_coverage=has_rust_coverage,
             )
+        )
     elif explicit_l_link_tokens:
         c_flags.update(
             _normalize_rustc_link_args(
                 explicit_l_link_tokens,
                 normalizer,
                 is_fuchsia_target=is_fuchsia_target,
+                has_rust_coverage=has_rust_coverage,
             )
         )
 

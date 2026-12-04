@@ -23,9 +23,9 @@
         "id": "cmd_rustc_code_rules",
         "comparison": "build_commands",
         "match": {
-            "code": "build/beads/scripts/normalize_rustc_args.py:_ARGS_TO_IGNORE,_IGNORED_NATIVE_LIB_KINDS,_DROP_UNWIRED_BY_DEFAULT"
+            "code": "build/beads/scripts/normalize_rustc_args.py:_ARGS_TO_IGNORE,_IGNORED_NATIVE_LIB_KINDS"
         },
-        "reason": "Extern/-Ldependency, unmodified -l (dylib/static/framework), --emit, output, sysroot, RBE, API-level cfg, incremental, metadata, linker, extra-filename and internal staticlib flags differ by build system or toolchain and are normalized/ignored in code; linkable-target linker flags (-Clink-arg=/-Clink-args=/-llink-arg=) and RUST_BACKTRACE=1 are also ignored while _DROP_UNWIRED_BY_DEFAULT is enabled.",
+        "reason": "Extern/-Ldependency, unmodified -l (dylib/static/framework), --emit, output, sysroot, RBE, API-level cfg, incremental, metadata, linker, extra-filename and internal staticlib flags differ by build system or toolchain and are normalized/ignored in code.",
         "source": "normalize_rustc_args.py",
         "fixture": null
     },
@@ -208,7 +208,7 @@
             "item": "-l((dylib|static|framework)=| ?)[A-Za-z0-9_.+-]+(:[A-Za-z0-9_.+-]+)?|-l",
             "key": ".* rustc( \\w+)?"
         },
-        "reason": "GN passes native libraries to rustc through the {{rustdeps}} response file (@shell:, ignored) and -Clink-arg (ignored); rules_rust puts -l[KIND=]NAME flags from CcInfo on the rustc command line. Only library names with the dylib, static or framework kind (or none) match: other kinds such as link-arg, and link modifiers such as +whole-archive, are still reported. The package content comparison compares the linked shared libraries (DT_NEEDED) only for the package's CPU (the build dir's CPU unless --package-arch), and static libraries are not compared. -Cdefault-linker-libraries is not covered.",
+        "reason": "GN passes native libraries to rustc through the {{rustdeps}} response file (@shell:, ignored) and positional/-l -Clink-arg library flags (ignored); rules_rust puts -l[KIND=]NAME flags from CcInfo on the rustc command line. Only library names with the dylib, static or framework kind (or none) match: other kinds such as link-arg, and link modifiers such as +whole-archive, are still reported. The package content comparison compares the linked shared libraries (DT_NEEDED) only for the package's CPU (the build dir's CPU unless --package-arch), and static libraries are not compared. -Cdefault-linker-libraries is not covered.",
         "source": "fxr/1983119 (src/connectivity/network/testing/netemul/runner)",
         "fixture": {
             "category": "cutover_diff_cmd_flags",

@@ -43,9 +43,7 @@ class TestNormalizeRustcArgs(unittest.TestCase):
         )
         for arg, expected in BASIC_TEST_CASES:
             self.assertSequenceEqual(
-                normalize_rustc_args.normalize_rustc_cmd(
-                    arg, mock_normalizer, drop_unwired=False
-                ),
+                normalize_rustc_args.normalize_rustc_cmd(arg, mock_normalizer),
                 expected,
                 msg=f"For input '{arg}'",
             )
@@ -156,7 +154,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --local-only=--codegen=opt-level=0 -Copt-level=s",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("-Copt-level=s", "rustc"),
         )
@@ -166,7 +163,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --codegen=strip=debuginfo -Cstrip=none",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("rustc",),
         )
@@ -176,7 +172,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc -Cforce-frame-pointers=no -Cforce-frame-pointers=yes",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("-Cforce-frame-pointers", "rustc"),
         )
@@ -184,7 +179,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc -Cdebug-assertions -Cdebug-assertions=false",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("-Cdebug-assertions=no", "rustc"),
         )
@@ -194,7 +188,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc -Ctarget-feature=+v,-crt-static -Ctarget-feature=+m,+crt-static",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "-Ctarget-feature=+crt-static",
@@ -208,7 +201,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc -Cllvm-args=--foo -Cllvm-args=--bar",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("-Cllvm-args=--bar", "-Cllvm-args=--foo", "rustc"),
         )
@@ -220,7 +212,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --target=x86_64-unknown-fuchsia -Cdefault-linker-libraries main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("--target=x86_64-unknown-fuchsia", "main.rs", "rustc"),
         )
@@ -228,7 +219,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --target=x86_64-unknown-fuchsia -Cdefault-linker-libraries -Cdefault-linker-libraries=no main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--target=x86_64-unknown-fuchsia",
@@ -241,7 +231,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --target=x86_64-unknown-linux-gnu -Cdefault-linker-libraries main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--target=x86_64-unknown-linux-gnu",
@@ -352,7 +341,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc -Funused_results -Aunused_results main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("-Funused_results", "main.rs", "rustc"),
         )
@@ -360,7 +348,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc -Fwarnings -Awarnings main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("-Fwarnings", "main.rs", "rustc"),
         )
@@ -368,7 +355,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --force-warn=unused_imports -Dunused_imports main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("--force-warn=unused_imports", "main.rs", "rustc"),
         )
@@ -376,7 +362,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --force-warn=unused_imports -Funused_imports main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("--force-warn=unused_imports", "main.rs", "rustc"),
         )
@@ -384,7 +369,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc -Funused_imports --force-warn=unused_imports main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("-Funused_imports", "main.rs", "rustc"),
         )
@@ -394,7 +378,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc -Dwarnings -Wrust_2018_idioms main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("-Wrust_2018_idioms", "-Dwarnings", "main.rs", "rustc"),
         )
@@ -402,7 +385,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc -Wrust_2018_idioms -Dwarnings main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("-Wrust_2018_idioms", "-Dwarnings", "main.rs", "rustc"),
         )
@@ -410,7 +392,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc -Fwarnings -Wrust_2018_idioms -Awarnings main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("-Wrust_2018_idioms", "-Fwarnings", "main.rs", "rustc"),
         )
@@ -418,7 +399,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc -Wrust_2018_idioms -Fwarnings -Dwarnings main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("-Wrust_2018_idioms", "-Fwarnings", "main.rs", "rustc"),
         )
@@ -426,7 +406,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --force-warn=warnings -Wrust_2018_idioms -Dwarnings main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("-Wrust_2018_idioms", "--force-warn=warnings", "main.rs", "rustc"),
         )
@@ -434,7 +413,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc -Wrust_2018_idioms --force-warn=warnings -Awarnings main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("-Wrust_2018_idioms", "--force-warn=warnings", "main.rs", "rustc"),
         )
@@ -456,9 +434,7 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             "rustc",
         )
         self.assertSequenceEqual(
-            normalize_rustc_args.normalize_rustc_cmd(
-                cmd, mock_normalizer, drop_unwired=False
-            ),
+            normalize_rustc_args.normalize_rustc_cmd(cmd, mock_normalizer),
             expected,
         )
 
@@ -467,7 +443,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=rlib,cdylib -Clink-arg=-Wl,-z,defs main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--crate-type=cdylib",
@@ -504,15 +479,13 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "rustc",
             )
             self.assertSequenceEqual(
-                normalize_rustc_args.normalize_rustc_cmd(
-                    cmd_with_env, gn_norm, drop_unwired=False
-                ),
+                normalize_rustc_args.normalize_rustc_cmd(cmd_with_env, gn_norm),
                 expected_with_env,
             )
             bazel_with_lib = "rustc -Lnative=third_party/rust -Lnative=bazel-out/k8-opt/bin src/main.rs"
             self.assertSequenceEqual(
                 normalize_rustc_args.normalize_rustc_cmd(
-                    bazel_with_lib, bazel_norm, drop_unwired=False
+                    bazel_with_lib, bazel_norm
                 ),
                 (
                     "-Lnative={SOURCE_ROOT}/third_party/rust",
@@ -520,16 +493,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                     "{SOURCE_ROOT}/src/main.rs",
                 ),
             )
-
-    def test_drop_unwired_gate(self) -> None:
-        mock_normalizer = MockPathNormalizer()
-        cmd = "RUST_BACKTRACE=1 OTHER=1 rustc --crate-type=bin -Clink-arg=-Wl,--build-id=md5 main.rs"
-        self.assertSequenceEqual(
-            normalize_rustc_args.normalize_rustc_cmd(
-                cmd, mock_normalizer, drop_unwired=True
-            ),
-            ("--crate-type=bin", "OTHER=1", "main.rs", "rustc"),
-        )
 
     def test_two_token_cfg_and_bsymbolic_preservation(self) -> None:
         mock_normalizer = MockPathNormalizer()
@@ -550,21 +513,17 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             "rustc",
         )
         self.assertSequenceEqual(
-            normalize_rustc_args.normalize_rustc_cmd(
-                cmd, mock_normalizer, drop_unwired=False
-            ),
+            normalize_rustc_args.normalize_rustc_cmd(cmd, mock_normalizer),
             expected,
         )
         self.assertNotEqual(
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=bin -Clink-arg=-Wl,-Bsymbolic,-Bno-symbolic main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=bin -Clink-arg=-Wl,-Bno-symbolic,-Bsymbolic main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
         )
 
@@ -574,9 +533,7 @@ class TestNormalizeRustcArgs(unittest.TestCase):
         # rlib strips all link args
         cmd_rlib = "rustc --crate-type=rlib -Clink-arg=-Wl,--icf=all -Clink-arg=-Wl,--gc-sections main.rs"
         self.assertSequenceEqual(
-            normalize_rustc_args.normalize_rustc_cmd(
-                cmd_rlib, mock_normalizer, drop_unwired=False
-            ),
+            normalize_rustc_args.normalize_rustc_cmd(cmd_rlib, mock_normalizer),
             ("--crate-type=rlib", "main.rs", "rustc"),
         )
 
@@ -584,7 +541,7 @@ class TestNormalizeRustcArgs(unittest.TestCase):
         cmd_staticlib = "rustc --crate-type=staticlib -ldylib=fdio -lstatic=custom -Clink-arg=-Wl,--icf=all main.rs"
         self.assertSequenceEqual(
             normalize_rustc_args.normalize_rustc_cmd(
-                cmd_staticlib, mock_normalizer, drop_unwired=False
+                cmd_staticlib, mock_normalizer
             ),
             ("--crate-type=staticlib", "main.rs", "rustc"),
         )
@@ -623,22 +580,239 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             "-Clink-arg=-Tbuild/config/profile/llvm_profile_counter_bias.ld",
             "-Clink-arg=-dynamic-linker=asan/ld.so.1",
             "-Clink-arg=-zstack-size=0x200000",
+            "-Clink-arg=<CLANG_RT:asan>",
             "main.rs",
             "rustc",
         )
         self.assertSequenceEqual(
-            normalize_rustc_args.normalize_rustc_cmd(
-                cmd_bin, mock_normalizer, drop_unwired=False
-            ),
+            normalize_rustc_args.normalize_rustc_cmd(cmd_bin, mock_normalizer),
             expected_bin,
         )
+
+    def test_clang_rt_and_sanitizer_link_arg_parity(self) -> None:
+        mock_normalizer = MockPathNormalizer()
+        # GN explicit libclang_rt.asan.{so,a} matches Bazel -fsanitize=address
+        # (including paired -fsanitize=leak / -fsanitize=undefined).
+        gn_asan = (
+            "rustc --crate-type=bin "
+            "-Clink-arg=../../prebuilt/clang/lib/libclang_rt.asan.a "
+            "-Clink-arg=../../prebuilt/clang/lib/libclang_rt.asan_cxx.a main.rs"
+        )
+        bazel_asan = (
+            "rustc --crate-type=bin "
+            "-Clink-arg=-fsanitize=address -Clink-arg=-fsanitize=leak main.rs"
+        )
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(gn_asan, mock_normalizer),
+            normalize_rustc_args.normalize_rustc_cmd(
+                bazel_asan, mock_normalizer
+            ),
+        )
+        self.assertIn(
+            "-Clink-arg=<CLANG_RT:asan>",
+            normalize_rustc_args.normalize_rustc_cmd(
+                bazel_asan, mock_normalizer
+            ),
+        )
+
+        # Dropping -fsanitize=address in Bazel (or leaking standalone
+        # -fsanitize=leak / -fno-sanitize=address) must NOT be silently hidden.
+        self.assertNotEqual(
+            normalize_rustc_args.normalize_rustc_cmd(gn_asan, mock_normalizer),
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin main.rs", mock_normalizer
+            ),
+        )
+        self.assertIn(
+            "-Clink-arg=-fsanitize=leak",
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=-fsanitize=leak main.rs",
+                mock_normalizer,
+            ),
+        )
+        self.assertIn(
+            "-Clink-arg=-fno-sanitize=address",
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=-fno-sanitize=address main.rs",
+                mock_normalizer,
+            ),
+        )
+        # GN libclang_rt.profile.a matches Bazel -fprofile-generate (and =<dir>).
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=prebuilt/libclang_rt.profile.a main.rs",
+                mock_normalizer,
+            ),
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=-fprofile-generate main.rs",
+                mock_normalizer,
+            ),
+        )
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=prebuilt/libclang_rt.profile.a main.rs",
+                mock_normalizer,
+            ),
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=-fprofile-generate=/tmp/pgo main.rs",
+                mock_normalizer,
+            ),
+        )
+        # Comma-separated -fsanitize=address,undefined matches libclang_rt.asan.a.
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(gn_asan, mock_normalizer),
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=-fsanitize=address,undefined main.rs",
+                mock_normalizer,
+            ),
+        )
+        # Host ubsan and asan-ubsan absorb -fno-sanitize=vptr from cc_toolchain;
+        # Fuchsia, plain host asan, or non-UBSan invocations keep it visible.
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --target=x86_64-unknown-linux-gnu --crate-type=bin "
+                "-Clink-arg=-fsanitize=undefined -Clink-arg=-fno-sanitize=vptr main.rs",
+                mock_normalizer,
+            ),
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --target=x86_64-unknown-linux-gnu --crate-type=bin "
+                "-Clink-arg=prebuilt/libclang_rt.ubsan_standalone.a main.rs",
+                mock_normalizer,
+            ),
+        )
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --target=x86_64-unknown-linux-gnu --crate-type=bin "
+                "-Clink-arg=-fsanitize=address -Clink-arg=-fsanitize=undefined "
+                "-Clink-arg=-fno-sanitize=vptr main.rs",
+                mock_normalizer,
+            ),
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --target=x86_64-unknown-linux-gnu --crate-type=bin "
+                "-Clink-arg=prebuilt/libclang_rt.asan.a main.rs",
+                mock_normalizer,
+            ),
+        )
+        self.assertIn(
+            "-Clink-arg=-fno-sanitize=vptr",
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --target=x86_64-unknown-fuchsia --crate-type=bin "
+                "-Clink-arg=-fsanitize=undefined -Clink-arg=-fno-sanitize=vptr main.rs",
+                mock_normalizer,
+            ),
+        )
+        self.assertIn(
+            "-Clink-arg=-fno-sanitize=vptr",
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --target=x86_64-unknown-linux-gnu --crate-type=bin "
+                "-Clink-arg=-fsanitize=address -Clink-arg=-fno-sanitize=vptr main.rs",
+                mock_normalizer,
+            ),
+        )
+        self.assertIn(
+            "-Clink-arg=-fno-sanitize=vptr",
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --target=x86_64-unknown-linux-gnu --crate-type=bin "
+                "-Clink-arg=-fno-sanitize=vptr main.rs",
+                mock_normalizer,
+            ),
+        )
+        # Flag tokens whose value path basename starts with libclang_rt.asan*
+        # must not mimic ASan runtime presence and suppress leak/ubsan/vptr.
+        dynamic_list_with_leak = normalize_rustc_args.normalize_rustc_cmd(
+            "rustc --target=x86_64-unknown-linux-gnu --crate-type=bin "
+            "-Clink-arg=--dynamic-list=prebuilt/libclang_rt.asan.a.syms "
+            "-Clink-arg=-fsanitize=leak -Clink-arg=-fsanitize=undefined main.rs",
+            mock_normalizer,
+        )
+        self.assertIn("-Clink-arg=-fsanitize=leak", dynamic_list_with_leak)
+        self.assertIn("-Clink-arg=<CLANG_RT:ubsan>", dynamic_list_with_leak)
+
+        # sancov link flag is absorbed only when paired with ASan/HWASan/UBSan;
+        # standalone sancov links libclang_rt.ubsan_standalone and stays visible.
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=-fsanitize=address "
+                "-Clink-arg=-fsanitize-coverage=trace-pc-guard main.rs",
+                mock_normalizer,
+            ),
+            (
+                "--crate-type=bin",
+                "-Clink-arg=<CLANG_RT:asan>",
+                "main.rs",
+                "rustc",
+            ),
+        )
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=-fsanitize=undefined "
+                "-Clink-arg=-fsanitize-coverage=trace-pc-guard main.rs",
+                mock_normalizer,
+            ),
+            (
+                "--crate-type=bin",
+                "-Clink-arg=<CLANG_RT:ubsan>",
+                "main.rs",
+                "rustc",
+            ),
+        )
+        self.assertIn(
+            "-Clink-arg=-fsanitize-coverage=trace-pc-guard",
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=-fsanitize-coverage=trace-pc-guard main.rs",
+                mock_normalizer,
+            ),
+        )
+        # Coverage instrumentation driver link flags are absorbed only when
+        # -Cinstrument-coverage is active (including excluding =0 alias).
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Cinstrument-coverage=yes "
+                "-Clink-arg=-fprofile-instr-generate -Clink-arg=-fcoverage-mapping main.rs",
+                mock_normalizer,
+            ),
+            ("--crate-type=bin", "-Cinstrument-coverage", "main.rs", "rustc"),
+        )
+        no_cov = normalize_rustc_args.normalize_rustc_cmd(
+            "rustc --crate-type=bin "
+            "-Clink-arg=-fprofile-instr-generate -Clink-arg=-fcoverage-mapping main.rs",
+            mock_normalizer,
+        )
+        self.assertIn("-Clink-arg=-fprofile-instr-generate", no_cov)
+        self.assertIn("-Clink-arg=-fcoverage-mapping", no_cov)
+        for disable_flag in (
+            "-Cinstrument-coverage=no",
+            "-Cinstrument-coverage=0",
+        ):
+            disabled_cov = normalize_rustc_args.normalize_rustc_cmd(
+                f"rustc --crate-type=bin -Cinstrument-coverage {disable_flag} "
+                "-Clink-arg=-fprofile-instr-generate -Clink-arg=-fcoverage-mapping main.rs",
+                mock_normalizer,
+            )
+            self.assertIn("-Clink-arg=-fprofile-instr-generate", disabled_cov)
+            self.assertIn("-Clink-arg=-fcoverage-mapping", disabled_cov)
+
+        # ThinLTO-clang link flags injected on non-LTO Rust targets (e.g.
+        # size_thinlto_clang mode) remain absorbed, while -fprofile-use= stays visible.
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Copt-level=s "
+                "-Clink-arg=-flto=thin -Clink-arg=-ffat-lto-objects main.rs",
+                mock_normalizer,
+            ),
+            ("--crate-type=bin", "-Copt-level=s", "main.rs", "rustc"),
+        )
+        pgo_link = normalize_rustc_args.normalize_rustc_cmd(
+            "rustc --crate-type=bin -Clink-arg=-fprofile-use=pgo.profdata main.rs",
+            mock_normalizer,
+        )
+        self.assertIn("-Clink-arg=-fprofile-use=pgo.profdata", pgo_link)
 
         # Target-conditional -pie handling: dropped on Fuchsia, preserved (last-wins) on host
         self.assertSequenceEqual(
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --target=x86_64-unknown-fuchsia --crate-type=bin -Clink-arg=-pie main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--crate-type=bin",
@@ -651,7 +825,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --target=x86_64-unknown-linux-gnu --crate-type=bin -Clink-arg=-no-pie -Clink-arg=-pie main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--crate-type=bin",
@@ -666,19 +839,16 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=bin -Clink-arg=-Wl,--defsym=foo=1 main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=bin -llink-arg=-Wl,--defsym=foo=1 main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
         )
         self.assertSequenceEqual(
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=bin -Clink-arg=-Bsymbolic -llink-arg=-Bno-symbolic main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--crate-type=bin",
@@ -727,15 +897,11 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "{SOURCE_ROOT}/src/lib.rs",
             )
             self.assertSequenceEqual(
-                normalize_rustc_args.normalize_rustc_cmd(
-                    gn_cmd, gn_norm, drop_unwired=False
-                ),
+                normalize_rustc_args.normalize_rustc_cmd(gn_cmd, gn_norm),
                 expected,
             )
             self.assertSequenceEqual(
-                normalize_rustc_args.normalize_rustc_cmd(
-                    bazel_cmd, bazel_norm, drop_unwired=False
-                ),
+                normalize_rustc_args.normalize_rustc_cmd(bazel_cmd, bazel_norm),
                 expected,
             )
 
@@ -832,9 +998,7 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "--remap-path-prefix=foo=bar"
             )
             self.assertSequenceEqual(
-                normalize_rustc_args.normalize_rustc_cmd(
-                    bazel_cmd, bazel_norm, drop_unwired=False
-                ),
+                normalize_rustc_args.normalize_rustc_cmd(bazel_cmd, bazel_norm),
                 (
                     "--remap-path-scope=debuginfo",
                     "--remap-path-prefix={SOURCE_ROOT}/foo={SOURCE_ROOT}/bar",
@@ -864,7 +1028,7 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             )
             self.assertSequenceEqual(
                 normalize_rustc_args.normalize_rustc_cmd(
-                    cmd_bazel, normalizer=nested_bazel_norm, drop_unwired=False
+                    cmd_bazel, normalizer=nested_bazel_norm
                 ),
                 (
                     "--remap-path-scope=debuginfo",
@@ -893,7 +1057,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc -Cremap-cwd-prefix=. main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("-Cremap-cwd-prefix=.", "main.rs", "rustc"),
         )
@@ -903,12 +1066,10 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc -Aunused_results --force-warn=unused main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --force-warn=unused -Aunused_results main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
         )
 
@@ -957,7 +1118,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "rustc --target=x86_64-unknown-fuchsia --crate-type=bin "
                 "-Clink-arg=--no-pie -Clink-arg=-pie main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--crate-type=bin",
@@ -971,7 +1131,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "rustc --target=x86_64-unknown-fuchsia --crate-type=bin "
                 "-Clink-arg=-pie -Clink-arg=--no-pie main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--crate-type=bin",
@@ -988,7 +1147,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "rustc --target=x86_64-unknown-fuchsia --crate-type=bin "
                 "-Clink-arg=-Wl,--pie main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--crate-type=bin",
@@ -1002,7 +1160,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "rustc --target=x86_64-unknown-fuchsia --crate-type=bin "
                 "-Clink-arg=-Wl,--pie -Clink-arg=-Wl,--no-pie main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--crate-type=bin",
@@ -1017,7 +1174,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "rustc --target=x86_64-unknown-fuchsia --crate-type=bin "
                 "-Clink-arg=--no-pie -Clink-arg=-Wl,--pie main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--crate-type=bin",
@@ -1031,7 +1187,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "rustc --target=x86_64-unknown-linux-gnu --crate-type=bin "
                 "-Clink-arg=-no-pie -Clink-arg=-Wl,--pie main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--crate-type=bin",
@@ -1046,7 +1201,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "rustc --target=x86_64-unknown-linux-gnu --crate-type=bin "
                 "-Clink-arg=-Wl,--pie -Clink-arg=-no-pie main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--crate-type=bin",
@@ -1064,7 +1218,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --cap-lints=allow --cap-lints deny main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("--cap-lints=allow", "main.rs", "rustc"),
         )
@@ -1072,7 +1225,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --cap-lints=deny --cap-lints=allow main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("--cap-lints=deny", "main.rs", "rustc"),
         )
@@ -1081,7 +1233,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --edition=2021 --edition 2024 --color=auto --color=never main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--color=auto",
@@ -1096,7 +1247,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --edition=2021 --edition=2021 main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("--edition=2021", "--edition=2021", "main.rs", "rustc"),
         )
@@ -1107,12 +1257,10 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=bin -Clink-arg=-framework -Clink-arg=CoreFoundation main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=bin -Clink-arg=-framework -Clink-arg=Security main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
         )
         self.assertSequenceEqual(
@@ -1132,7 +1280,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "-Clink-arg=libfoo.so.1 "
                 "main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--crate-type=bin",
@@ -1151,12 +1298,10 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=bin -Clink-arg=-Wl,-plugin-opt,O2 main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=bin -Clink-arg=-Wl,-plugin-opt=O2 main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
         )
 
@@ -1169,7 +1314,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "rustc -Cforce-unwind-tables=yes -Clink-dead-code=y -Crpath=false "
                 "-g -Cdebuginfo=0 main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "-Cdebuginfo=0",
@@ -1184,24 +1328,21 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc -Cdebuginfo=0 -g main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             ("-Cdebuginfo=2", "main.rs", "rustc"),
         )
-        # RUST_BACKTRACE=0 followed by RUST_BACKTRACE=1 drops both under drop_unwired=True.
+        # Env vars resolve with last-wins semantics across repeated keys.
         self.assertSequenceEqual(
             normalize_rustc_args.normalize_rustc_cmd(
                 "RUST_BACKTRACE=0 RUST_BACKTRACE=1 rustc main.rs",
                 mock_normalizer,
-                drop_unwired=True,
             ),
-            ("main.rs", "rustc"),
+            ("RUST_BACKTRACE=1", "main.rs", "rustc"),
         )
         self.assertSequenceEqual(
             normalize_rustc_args.normalize_rustc_cmd(
                 "RUST_BACKTRACE=1 RUST_BACKTRACE=0 rustc main.rs",
                 mock_normalizer,
-                drop_unwired=True,
             ),
             ("RUST_BACKTRACE=0", "main.rs", "rustc"),
         )
@@ -1210,7 +1351,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=rlib --test -Clink-arg=-Wl,--icf=all main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--crate-type=rlib",
@@ -1239,7 +1379,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                     "rustc -L all=third_party/rust -L crate=src/crates "
                     "-Lframework=mac/fw -Lnative=bazel-out/k8-opt/bin src/main.rs",
                     bazel_norm,
-                    drop_unwired=False,
                 ),
                 (
                     "-Lcrate={SOURCE_ROOT}/src/crates",
@@ -1310,7 +1449,7 @@ class TestNormalizeRustcArgs(unittest.TestCase):
         )
         self.assertSequenceEqual(
             normalize_rustc_args.normalize_rustc_cmd(
-                cmd_l_link, mock_normalizer, drop_unwired=False
+                cmd_l_link, mock_normalizer
             ),
             (
                 "--crate-type=bin",
@@ -1322,21 +1461,10 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "rustc",
             ),
         )
-        # Under default drop_unwired=True on linkable targets, -llink-arg= and
-        # -Clink-arg= are gated symmetrically.
         self.assertSequenceEqual(
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=bin -llink-arg=-Bsymbolic -Clink-arg=-Bno-symbolic main.rs",
                 mock_normalizer,
-                drop_unwired=True,
-            ),
-            ("--crate-type=bin", "main.rs", "rustc"),
-        )
-        self.assertSequenceEqual(
-            normalize_rustc_args.normalize_rustc_cmd(
-                "rustc --crate-type=bin -llink-arg=-Bsymbolic -Clink-arg=-Bno-symbolic main.rs",
-                mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--crate-type=bin",
@@ -1391,7 +1519,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "-Clink-arg=-Ttext -Clink-arg=0x1000 "
                 "main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=bin "
@@ -1403,31 +1530,26 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "-Clink-arg=-Ttext=0x1000 "
                 "main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
         )
         self.assertNotEqual(
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=bin -Clink-arg=-Wl,--defsym,foo=1 main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=bin -Clink-arg=-Wl,--defsym,bar=2 main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
         )
         self.assertNotEqual(
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=bin -Clink-arg=-e -Clink-arg=_start main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=bin -Clink-arg=-e -Clink-arg=_alt main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
         )
 
@@ -1436,7 +1558,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=bin -Clink-arg=-export-dynamic -Clink-arg=--eh-frame-hdr main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "--crate-type=bin",
@@ -1467,14 +1588,12 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "-Clink-arg=-Wl,--retain-symbols-file,../../src/keep.syms "
                 "../../src/lib.rs",
                 gn_norm,
-                drop_unwired=False,
             )
             bazel_syms = normalize_rustc_args.normalize_rustc_cmd(
                 "rustc --crate-type=cdylib "
                 "-Clink-arg=--retain-symbols-file=src/keep.syms "
                 "src/lib.rs",
                 bazel_norm,
-                drop_unwired=False,
             )
             self.assertSequenceEqual(gn_syms, bazel_syms)
             self.assertIn(
@@ -1493,7 +1612,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "-Cunsafe-allow-abi-mismatch=target-feature "
                 "main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "-Clinker-features=-lld",
@@ -1513,7 +1631,6 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 "-Cunsafe-allow-abi-mismatch=sanitizer,target-feature "
                 "main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             (
                 "-Clinker-features=-lld",
@@ -1529,12 +1646,10 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc -Clinker-features=+lld -Clinker-features=-lld main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
             normalize_rustc_args.normalize_rustc_cmd(
                 "rustc -Clinker-features=-lld -Clinker-features=+lld main.rs",
                 mock_normalizer,
-                drop_unwired=False,
             ),
         )
 
@@ -1552,12 +1667,10 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 normalize_rustc_args.normalize_rustc_cmd(
                     f"rustc -A{member} -W{group} main.rs",
                     mock_normalizer,
-                    drop_unwired=False,
                 ),
                 normalize_rustc_args.normalize_rustc_cmd(
                     f"rustc -W{group} -A{member} main.rs",
                     mock_normalizer,
-                    drop_unwired=False,
                 ),
                 msg=group,
             )

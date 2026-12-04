@@ -7,7 +7,6 @@
 import collections
 import dataclasses
 import difflib
-import typing as T
 from collections.abc import Sequence
 from typing import Callable, TypeAlias
 
@@ -199,8 +198,8 @@ class FlagsDifferences:
 
     @staticmethod
     def new_from_lists(
-        gn_flags: T.Iterable[str],
-        bazel_flags: T.Iterable[str],
+        gn_flags: Sequence[str],
+        bazel_flags: Sequence[str],
         *,
         is_rust: bool = False,
     ) -> FlagsDifferences:

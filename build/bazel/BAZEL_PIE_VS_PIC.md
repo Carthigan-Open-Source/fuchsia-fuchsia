@@ -178,7 +178,7 @@ Fuchsia and Linux host, executables and their static library dependencies are
 compiled with `-fPIE` across all compilation modes, matching GN.
 
 To achieve this, Fuchsia applies a local patch
-(`//build/bazel/vendor_patches/rules_cc-0.2.19/0001-rules_cc-support-pie-executables-in-dbg-and-fastbuild.patch`)
+(`//build/bazel/vendor_patches/rules_cc-0.2.25/0001-rules_cc-support-pie-executables-in-dbg-and-fastbuild.patch`)
 to `@rules_cc` that removes the `compilation_mode != "opt"` forcing condition.
 As a result:
 - `cc_common.use_pic_for_binaries` is `False` across all compilation modes
@@ -294,8 +294,10 @@ Therefore:
    Bazel target label in the command map without collision.
 
 3. **Link Actions & Rust Parity**:
-   - `beads` does **not** need code modifications for Rust binary link actions:
-     `//build/beads/scripts/normalize_rustc_args.py` intentionally ignores
-     `-Clink-arg=` and `-Clink-args=` when comparing `rustc` command lines.
+   - For Rust binary and library commands, `//build/beads/scripts/normalize_rustc_args.py`
+     compares semantic link arguments (such as `-Clink-arg=-dynamic-linker=...`,
+     `-Clink-arg=--icf=all`, and link scripts) while stripping non-semantic
+     build-system differences (e.g. `-Bdynamic`, Fuchsia `-pie`, `-l*`
+     library flags, and library search paths).
    - For C++ host executables (`beads_cc_example_bin`), Bazel now emits `-fPIE -pie`
      matching GN's `//build/config/linux:default-pie`.
