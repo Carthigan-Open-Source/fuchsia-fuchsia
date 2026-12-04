@@ -2,10 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-fuchsia_package("driver_debug") {
-  deps = [ ":debug" ]
+# Kept in GN because //src/devices/bin still depends on this target.
+bazel_fuchsia_package("driver_debug") {
+  bazel_config = "fuchsia_platform"
 }
 
 group("bootfs") {

@@ -110,3 +110,10 @@ fx_packaged_binary(
     binary = ":debug",
     binary_name = "debug",
 )
+
+fx_package(
+    name = "driver_debug",
+    package_repository_name = "fuchsia.com",
+    resources = [":debug_packaged_bin"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
