@@ -8,16 +8,8 @@
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
-            one_of: [
-                {
-                    banjo: "fuchsia.nand.BIND_PROTOCOL.DEVICE",
-                    rules: { "fuchsia.BIND_AUTOBIND": 0 },
-                },
-                {
-                    banjo: "fuchsia.nand.BIND_PROTOCOL.DEVICE",
-                    nand: "fuchsia.nand.CLASS.BBS",
-                },
-            ],
+            banjo: "fuchsia.nand.BIND_PROTOCOL.DEVICE",
+            nand: "fuchsia.nand.CLASS.BBS",
         },
     },
     capabilities: [
