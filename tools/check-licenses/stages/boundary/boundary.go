@@ -379,6 +379,46 @@ func (g *Grouper) IsBarrierChild(dir, parent string) bool {
 	return g.IsBarrier(parent) && !g.IsBarrierException(dir)
 }
 
+// hasReadmeFile returns true if dir has a physical README.fuchsia or a
+// registered virtual out-of-tree README.fuchsia.
+func (g *Grouper) hasReadmeFile(dir string) bool {
+	if relDir, err := filepath.Rel(g.FuchsiaDir, dir); err == nil {
+		if _, ok := g.Config.OutOfTreeReadmes[relDir]; ok {
+			return true
+		}
+		if relDir == "." || relDir == "" {
+			if _, ok := g.Config.OutOfTreeReadmes["."]; ok {
+				return true
+			}
+			if _, ok := g.Config.OutOfTreeReadmes[""]; ok {
+				return true
+			}
+		}
+	}
+	_, err := os.Stat(filepath.Join(dir, "README.fuchsia"))
+	return err == nil
+}
+
+// hasReadmeAncestor returns true if any non-root ancestor directory of dir
+// (before hitting a barrier) has a physical or virtual README.fuchsia.
+// This matches Stage 2 boundary resolution in Run(), where manifest-only
+// boundaries (Cargo.toml, pubspec.yaml, go.mod) are ignored when an ancestor
+// directory already defines a README.fuchsia.
+func (g *Grouper) hasReadmeAncestor(dir string) bool {
+	for parent := filepath.Dir(dir); parent != "." && parent != "/" && parent != dir; parent = filepath.Dir(parent) {
+		if parent == g.FuchsiaDir {
+			break
+		}
+		if g.IsBarrier(parent) {
+			break
+		}
+		if g.hasReadmeFile(parent) {
+			return true
+		}
+	}
+	return false
+}
+
 // FindProjectReadme walks up the directory tree from targetPath to find the closest
 // physical README.fuchsia or virtual out-of-tree README, stopping at defined barriers.
 func (g *Grouper) FindProjectReadme(targetPath string) (*readme.Readme, string, error) {
@@ -401,6 +441,9 @@ func (g *Grouper) FindProjectReadme(targetPath string) (*readme.Readme, string, 
 
 	for {
 		isBoundary, bestPath, allReadmes, _ := readme.IsProjectBoundary(dir, g.FuchsiaDir, g.Config.OutOfTreeReadmes)
+		if isBoundary && filepath.Base(bestPath) != "README.fuchsia" && g.hasReadmeAncestor(dir) {
+			isBoundary = false
+		}
 		if isBoundary {
 			r := readme.MatchReadme(allReadmes, bestPath, absTarget, g.FuchsiaDir, g.Config.OutOfTreeReadmes)
 			if r != nil {
@@ -467,6 +510,9 @@ func (g *Grouper) ResolveProjectRoot(targetPath string) string {
 
 	for {
 		isBoundary, bestPath, allReadmes, _ := readme.IsProjectBoundary(dir, g.FuchsiaDir, g.Config.OutOfTreeReadmes)
+		if isBoundary && filepath.Base(bestPath) != "README.fuchsia" && g.hasReadmeAncestor(dir) {
+			isBoundary = false
+		}
 		if isBoundary {
 			if len(allReadmes) > 0 {
 				r := readme.MatchReadme(allReadmes, bestPath, absTarget, g.FuchsiaDir, g.Config.OutOfTreeReadmes)

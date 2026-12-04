@@ -512,3 +512,77 @@ func TestGrouper_DartSubpackages(t *testing.T) {
 		t.Errorf("Expected debug_extension/pubspec.yaml to belong to dwds project")
 	}
 }
+
+func TestManifestIgnoredWhenAncestorHasReadme(t *testing.T) {
+	fuchsiaDir := t.TempDir()
+
+	// Create a vendor/google project governed by a virtual README.fuchsia,
+	// with a nested directory containing a fallback manifest (pubspec.yaml).
+	vendorGoogleDir := filepath.Join(fuchsiaDir, "vendor", "google")
+	nestedPkgDir := filepath.Join(vendorGoogleDir, "lib", "testing", "trace_processing")
+	pyTestDir := filepath.Join(nestedPkgDir, "py", "test")
+	if err := os.MkdirAll(pyTestDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedPkgDir, "pubspec.yaml"), []byte(""), 0644); err != nil {
+		t.Fatal(err)
+	}
+	pyTestFile := filepath.Join(pyTestDir, "common_test.py")
+	if err := os.WriteFile(pyTestFile, []byte("# test\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	virtualReadmeDir := filepath.Join(vendorGoogleDir, "tools", "check-licenses", "assets", "readmes", "vendor", "google")
+	if err := os.MkdirAll(virtualReadmeDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	virtualReadmePath := filepath.Join(virtualReadmeDir, "README.fuchsia")
+	if err := os.WriteFile(virtualReadmePath, []byte("Name: vendor-google\nLicense: BSD-3-Clause\nLicense File: LICENSE\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also create a manifest-only project under a barrier with no ancestor README.fuchsia.
+	cargoOnlyDir := filepath.Join(fuchsiaDir, "third_party", "cargo_only")
+	if err := os.MkdirAll(cargoOnlyDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cargoOnlyDir, "Cargo.toml"), []byte("[package]\nname = \"cargo_only\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cargoSrcFile := filepath.Join(cargoOnlyDir, "lib.rs")
+	if err := os.WriteFile(cargoSrcFile, []byte("// rs\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	grouper := NewGrouper(
+		fuchsiaDir,
+		Config{
+			BarrierPaths: map[string]bool{
+				"third_party": true,
+				"vendor":      true,
+			},
+			OutOfTreeReadmes: map[string]string{
+				"vendor/google": virtualReadmePath,
+			},
+		},
+	)
+
+	// pubspec.yaml under vendor/google must defer to vendor/google's virtual README.fuchsia.
+	if gotRoot := grouper.ResolveProjectRoot(pyTestFile); gotRoot != vendorGoogleDir {
+		t.Errorf("ResolveProjectRoot(%q) = %q, want %q", pyTestFile, gotRoot, vendorGoogleDir)
+	}
+	r, readmePath, err := grouper.FindProjectReadme(pyTestFile)
+	if err != nil || r == nil || readmePath != virtualReadmePath {
+		t.Errorf("FindProjectReadme(%q) = (%v, %q, %v), want virtual README %q", pyTestFile, r, readmePath, err, virtualReadmePath)
+	}
+
+	// Manifest-only project under a barrier without an ancestor README.fuchsia must still resolve to itself.
+	if gotRoot := grouper.ResolveProjectRoot(cargoSrcFile); gotRoot != cargoOnlyDir {
+		t.Errorf("ResolveProjectRoot(%q) = %q, want %q", cargoSrcFile, gotRoot, cargoOnlyDir)
+	}
+	r, readmePath, err = grouper.FindProjectReadme(cargoSrcFile)
+	wantCargoToml := filepath.Join(cargoOnlyDir, "Cargo.toml")
+	if err != nil || r == nil || readmePath != wantCargoToml {
+		t.Errorf("FindProjectReadme(%q) = (%v, %q, %v), want %q", cargoSrcFile, r, readmePath, err, wantCargoToml)
+	}
+}
