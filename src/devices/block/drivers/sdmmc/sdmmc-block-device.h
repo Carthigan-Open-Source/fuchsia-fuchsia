@@ -9,7 +9,6 @@
 #include <fidl/fuchsia.hardware.cqhci/cpp/driver/wire.h>
 #include <fidl/fuchsia.hardware.inlineencryption/cpp/driver/wire.h>
 #include <fidl/fuchsia.hardware.sdmmc/cpp/wire.h>
-#include <fidl/fuchsia.power.broker/cpp/fidl.h>
 #include <fidl/fuchsia.storage.block/cpp/wire.h>
 #include <lib/driver/component/cpp/driver_base.h>
 #include <lib/driver/logging/cpp/logger.h>
@@ -265,12 +264,6 @@ class SdmmcBlockDevice : public fdf::WireServer<fuchsia_hardware_cqhci::Cqhci> {
   // hardware. For products that don't support the Power Framework, this method simply returns
   // success.
   zx::result<> ConfigurePowerManagement();
-
-  // Acquires a lease on a power element via the supplied |lessor_client|, returning the resulting
-  // lease control client end.
-  // This method is planned for use in a future change.
-  zx::result<fidl::ClientEnd<fuchsia_power_broker::LeaseControl>> AcquireInitLease(
-      const fidl::WireSyncClient<fuchsia_power_broker::Lessor>& lessor_client);
 
   // Watches the required hardware power level and adjusts it accordingly. Also serves requests that
   // were delayed because they were received during suspended state. Communicates power level
