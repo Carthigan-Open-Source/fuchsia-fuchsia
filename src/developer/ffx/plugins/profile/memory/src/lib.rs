@@ -13,7 +13,6 @@ mod write_human_readable_output;
 use crate::plugin_output::filter_digest_by_process;
 use crate::write_csv_output::write_csv_output;
 use crate::write_human_readable_output::write_human_readable_output;
-use anyhow::Result;
 use digest::{processed, raw};
 use errors::ffx_bail;
 use fdomain_client::fidl::Proxy;
@@ -23,7 +22,7 @@ use ffx_profile_memory_args::{Backend, MemoryCommand};
 use ffx_profile_memory_components::{ComponentProfileResult, MemoryComponentsTool, PluginOutput};
 use ffx_profile_memory_components_args::ComponentsCommand;
 use ffx_writer::{MachineWriter, ToolIO};
-use fho::{FfxMain, FfxTool};
+use fho::{FfxContext, FfxMain, FfxTool};
 use futures::AsyncReadExt;
 use plugin_output::ProfileMemoryOutput;
 use std::io::Write;
@@ -37,7 +36,7 @@ struct ComponentProfileResultWriter {
 }
 
 impl PluginOutput<ComponentProfileResult> for ComponentProfileResultWriter {
-    fn machine(&mut self, output: ComponentProfileResult) -> Result<()> {
+    fn machine(&mut self, output: ComponentProfileResult) -> anyhow::Result<()> {
         match output {
             ComponentProfileResult::Summary(summary) => {
                 self.writer.machine(&ProfileMemoryOutput::ComponentDigest(Box::new(summary)))?;
@@ -132,7 +131,7 @@ pub async fn plugin_entrypoint(
     collector: &CollectorProxy,
     cmd: MemoryCommand,
     mut writer: MachineWriter<ProfileMemoryOutput>,
-) -> Result<()> {
+) -> fho::Result<()> {
     // Either call `print_output` once, or call `print_output` repeatedly every `interval` seconds
     // until the user presses ctrl-C.
     match cmd.interval {
@@ -149,10 +148,10 @@ pub async fn print_output(
     collector: &CollectorProxy,
     cmd: &MemoryCommand,
     writer: &mut MachineWriter<ProfileMemoryOutput>,
-) -> Result<()> {
+) -> fho::Result<()> {
     if cmd.debug_json {
         let raw_data = get_raw_data(collector).await?;
-        writeln!(writer, "{}", String::from_utf8(raw_data)?).map_err(|err| match err.kind() {
+        writeln!(writer, "{raw_data}").map_err(|err| match err.kind() {
             std::io::ErrorKind::BrokenPipe => fho::Error::ExitWithCode(141),
             _ => fho::Error::Unexpected(err.into()),
         })?;
@@ -176,44 +175,49 @@ pub async fn print_output(
             filter_digest_by_process(processed_digest, &process_koids, &cmd.process_names)
         };
         if cmd.csv {
-            write_csv_output(writer, output, cmd.buckets)
+            write_csv_output(writer, output, cmd.buckets)?;
+            Ok(())
+        } else if writer.is_machine() {
+            writer.machine(&output)?;
+            Ok(())
         } else {
-            if writer.is_machine() {
-                writer.machine(&output)?;
-                Ok(())
-            } else {
-                write_human_readable_output(writer, output, cmd.exact_sizes)
-            }
+            write_human_readable_output(writer, output, cmd.exact_sizes)?;
+            Ok(())
         }
     }
 }
 
-/// Returns a buffer containing the data that `CollectorProxy` wrote.
-async fn get_raw_data(collector: &CollectorProxy) -> Result<Vec<u8>> {
+/// Returns the data that `CollectorProxy` wrote, decoded as UTF-8.
+///
+/// `CollectorProxy` may emit non-UTF-8 bytes (for example arbitrary `ZX_PROP_NAME` bytes), so
+/// invalid sequences are replaced with U+FFFD rather than failing the whole command.
+async fn get_raw_data(collector: &CollectorProxy) -> fho::Result<String> {
     // Create a socket.
     let (mut rx_async, tx) = collector.domain().create_stream_socket();
 
     // Ask the collector to fill the socket with the data.
-    collector.collect_json_stats(tx)?;
+    collector.collect_json_stats(tx).bug()?;
 
     // Read all the bytes sent from the other end of the socket.
     let mut buffer = Vec::new();
-    rx_async.read_to_end(&mut buffer).await?;
+    rx_async.read_to_end(&mut buffer).await.bug()?;
 
-    Ok(buffer)
+    Ok(String::from_utf8_lossy_owned(buffer))
 }
 
-/// Returns the `MemoryMonitorOutput` obtained via the `CollectorProxy`. Performs basic schema validation.
-async fn get_output(collector: &CollectorProxy) -> anyhow::Result<raw::MemoryMonitorOutput> {
-    let buffer = get_raw_data(collector).await?;
-    Ok(serde_json::from_slice(&buffer)?)
+/// Returns the `MemoryMonitorOutput` obtained via the `CollectorProxy`. Performs basic schema
+/// validation.
+async fn get_output(collector: &CollectorProxy) -> fho::Result<raw::MemoryMonitorOutput> {
+    let data = get_raw_data(collector).await?;
+    serde_json::from_str(&data).bug()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ffx_writer::TestBuffers;
     use futures::AsyncWriteExt;
-    use target_holders::fake_proxy;
+    use target_holders::fake_async_proxy;
 
     use std::sync::LazyLock;
     static EXPECTED_CAPTURE: LazyLock<raw::Capture> = LazyLock::new(|| raw::Capture {
@@ -262,37 +266,120 @@ mod tests {
 
     fn create_fake_collector_proxy(
         client: std::sync::Arc<fdomain_client::Client>,
+        payload: Vec<u8>,
     ) -> CollectorProxy {
-        fake_proxy(client, move |req| match req {
+        fake_async_proxy(client, async move |req| match req {
             fdomain_fuchsia_memory_inspection::CollectorRequest::CollectJsonStats {
                 socket,
                 ..
             } => {
                 let mut s = socket;
-                fuchsia_async::Task::local(async move {
-                    s.write_all(&DATA_WRITTEN_BY_MEMORY_MONITOR).await.unwrap();
-                })
-                .detach();
+                s.write_all(&payload).await.unwrap();
             }
             _ => panic!("Expected CollectorRequest/CollectJsonStats; got {:?}", req),
         })
+    }
+
+    fn replace_unique_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+        let mut matches = haystack
+            .windows(needle.len())
+            .enumerate()
+            .filter_map(|(index, window)| (window == needle).then_some(index));
+        let start = matches.next().expect("sentinel must exist in payload");
+        assert!(matches.next().is_none(), "sentinel must be unique in payload");
+        let mut output = Vec::with_capacity(haystack.len() - needle.len() + replacement.len());
+        output.extend_from_slice(&haystack[..start]);
+        output.extend_from_slice(replacement);
+        output.extend_from_slice(&haystack[start + needle.len()..]);
+        output
+    }
+
+    fn non_utf8_payload() -> Vec<u8> {
+        let payload = replace_unique_bytes(
+            &DATA_WRITTEN_BY_MEMORY_MONITOR,
+            br#""process1""#,
+            b"\"bad\xffname\"",
+        );
+        let payload = replace_unique_bytes(&payload, br#""process2""#, b"\"trunc\xf0\x9f\x98\"");
+        replace_unique_bytes(&payload, br#""name1""#, b"\"vmo\xfe\xffname\"")
+    }
+
+    /// Asserts that the non-UTF-8 process and VMO names in `non_utf8_payload` were replaced with
+    /// U+FFFD.
+    fn assert_non_utf8_names_replaced(capture: &raw::Capture) {
+        assert_eq!(
+            capture.processes[1],
+            raw::Process::Data(raw::ProcessData {
+                koid: 2,
+                name: "bad\u{FFFD}name".to_string(),
+                vmos: vec![1, 2, 3],
+            })
+        );
+        assert_eq!(
+            capture.processes[2],
+            raw::Process::Data(raw::ProcessData {
+                koid: 3,
+                name: "trunc\u{FFFD}".to_string(),
+                vmos: vec![2, 3, 4],
+            })
+        );
+        assert_eq!(capture.vmo_names, vec!["vmo\u{FFFD}\u{FFFD}name", "name2"]);
     }
 
     /// Tests that `get_raw_data` properly reads data from the memory monitor service.
     #[fuchsia::test]
     async fn get_raw_data_test() {
         let client = fdomain_local::local_client_empty();
-        let collector = create_fake_collector_proxy(client);
+        let collector = create_fake_collector_proxy(client, DATA_WRITTEN_BY_MEMORY_MONITOR.clone());
         let raw_data = get_raw_data(&collector).await.expect("failed to get raw data");
-        assert_eq!(raw_data, *DATA_WRITTEN_BY_MEMORY_MONITOR);
+        assert_eq!(raw_data, std::str::from_utf8(&DATA_WRITTEN_BY_MEMORY_MONITOR).unwrap());
     }
 
     /// Tests that `get_output` properly reads and parses data from the memory monitor service.
     #[fuchsia::test]
     async fn get_output_test() {
         let client = fdomain_local::local_client_empty();
-        let collector = create_fake_collector_proxy(client);
+        let collector = create_fake_collector_proxy(client, DATA_WRITTEN_BY_MEMORY_MONITOR.clone());
         let output = get_output(&collector).await.expect("failed to get output");
         assert_eq!(output, *EXPECTED_OUTPUT);
+    }
+
+    /// Tests that `get_output` replaces invalid UTF-8 bytes in process and VMO names with U+FFFD.
+    #[fuchsia::test]
+    async fn get_output_tolerates_non_utf8_names() {
+        let client = fdomain_local::local_client_empty();
+        let collector = create_fake_collector_proxy(client, non_utf8_payload());
+        let output =
+            get_output(&collector).await.expect("get_output should tolerate non-UTF-8 names");
+        assert_non_utf8_names_replaced(&output.capture);
+    }
+
+    /// Tests that `--debug-json` replaces invalid UTF-8 bytes instead of failing UTF-8 conversion.
+    #[fuchsia::test]
+    async fn print_output_debug_json_tolerates_non_utf8_names() {
+        let client = fdomain_local::local_client_empty();
+        let collector = create_fake_collector_proxy(client, non_utf8_payload());
+        let cmd = MemoryCommand {
+            subcommand: None,
+            debug_json: true,
+            process_koids: vec![],
+            process_names: vec![],
+            interval: None,
+            buckets: false,
+            undigested: false,
+            csv: false,
+            exact_sizes: false,
+            stdin_input: false,
+            backend: Backend::MemoryMonitor1,
+        };
+        let buffers = TestBuffers::default();
+        let mut writer = MachineWriter::new_test(None, &buffers);
+        print_output(&collector, &cmd, &mut writer)
+            .await
+            .expect("print_output --debug-json should tolerate non-UTF-8 names");
+        let stdout = buffers.into_stdout_str();
+        let parsed: raw::MemoryMonitorOutput =
+            serde_json::from_str(stdout.trim_end()).expect("debug JSON output must parse");
+        assert_non_utf8_names_replaced(&parsed.capture);
     }
 }
