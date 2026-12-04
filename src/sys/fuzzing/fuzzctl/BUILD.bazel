@@ -102,6 +102,19 @@ rustc_binary(
     ],
 )
 
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "fuzz_ctl",
+)
+
+fx_package(
+    name = "fuzzctl",
+    package_repository_name = "fuchsia.com",
+    resources = [":bin_packaged"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 rustc_test(
     name = "fuchsia_fuzzctl_lib_test",
     crate = ":lib",
