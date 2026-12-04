@@ -188,6 +188,24 @@ such as `package_label`.
 - `source_label` - The build-system agnostic (either GN or Bazel) label
 corresponding to the test. Used to determine the location of the test's
 source code for determining ownership and other metadata.
+- `isolated` - (Optional) Boolean. When this is set, it specifies that
+the test should be run in its own test shard.
+- `order_sensitive` - (Optional) Boolean. Whether the test should be
+given a fixed ordering relative to others, opting out of test order
+randomization.
+  - Implementation: Tests with this set are put at the start of their
+  test shards by `testsharder` (even when test order randomization is
+  disabled), and they are given a fixed ordering based on their
+  names. This prevents them from being shuffled relative to each other
+  when test order randomization is enabled.
+  - This allows tests with order-dependent failures or flakes to opt
+  out of order randomization without requiring setting `isolated` to
+  `true` (which would be more expensive).
+  - This flag is intended for "victim" tests that fail due to state
+  modified by earlier tests. Setting it on a "polluter" test that
+  messes up state that other tests rely on will make it run before
+  every other test in the shard, so it may be preferable to use
+  `isolated = true` for these "polluter" tests instead.
 - `produces_perf_results` - (Optional) Boolean. True if the test
 produces performance results (`*.fuchsiaperf.json` files).
 This includes correctness tests that also publish performance results.

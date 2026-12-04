@@ -35,6 +35,9 @@ python_perf_test("perf_publish_example") {
     "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
     "//src/performance/lib/perf_publish",
   ]
+
+  # We use this test as a test case for setting order_sensitive.
+  order_sensitive = true
 }
 
 python_perf_test("perftest_trace_events_test") {

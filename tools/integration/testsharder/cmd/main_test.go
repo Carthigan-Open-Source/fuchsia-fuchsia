@@ -925,6 +925,112 @@ func TestRandomizeTestOrder(t *testing.T) {
 	}
 }
 
+func TestRandomizeTestOrderWithOrderSensitive(t *testing.T) {
+	runWithSeed := func(seed uint64, setParams bool) []string {
+		specFixed1 := fuchsiaTestSpec("TestE_fixed_order_1")
+		specFixed1.Test.OrderSensitive = true
+		specFixed2 := fuchsiaTestSpec("TestF_fixed_order_2")
+		specFixed2.Test.OrderSensitive = true
+		tc := testCase{
+			flags: testsharderFlags{
+				randomOrderInShardsSeed: seed,
+			},
+			testSpecs: []build.TestSpec{
+				fuchsiaTestSpec("TestA_random_order_1"),
+				fuchsiaTestSpec("TestB_random_order_2"),
+				fuchsiaTestSpec("TestC_random_order_3"),
+				fuchsiaTestSpec("TestD_random_order_4"),
+				specFixed1,
+				specFixed2,
+			},
+		}
+		if setParams {
+			// Setting TargetDuration triggers shardByTime() which sorts tests
+			// within subshards so that OrderSensitive tests are placed first.
+			tc.params = &proto.Params{
+				TargetDuration:  durationpb.New(30 * time.Minute),
+				MaxShardsPerEnv: 1,
+			}
+		}
+		shards, _ := runTestsharder(t, tc)
+		if len(shards) != 1 {
+			t.Fatalf("expected 1 shard, got %d", len(shards))
+		}
+		var names []string
+		for _, test := range shards[0].Tests {
+			names = append(names, test.Name)
+		}
+		return names
+	}
+
+	const seed1 = 12345
+	const seed2 = 54321
+
+	// Without params and with seed 0, neither shardByTime() nor
+	// RandomizeTestOrder() runs. MakeShards() places OrderSensitive tests
+	// first and sorts each group alphabetically.
+	order0WithoutParams := runWithSeed(0, false)
+	expectedOrder0WithoutParams := []string{
+		packageURL("TestE_fixed_order_1"),
+		packageURL("TestF_fixed_order_2"),
+		packageURL("TestA_random_order_1"),
+		packageURL("TestB_random_order_2"),
+		packageURL("TestC_random_order_3"),
+		packageURL("TestD_random_order_4"),
+	}
+	if diff := cmp.Diff(expectedOrder0WithoutParams, order0WithoutParams); diff != "" {
+		t.Errorf("order for seed 0 without params mismatch (-want +got):\n%s", diff)
+	}
+
+	// With params set, shardByTime() places OrderSensitive tests first, sorted
+	// by hash of test name.
+	order0WithParams := runWithSeed(0, true)
+	expectedOrder0WithParams := []string{
+		packageURL("TestF_fixed_order_2"),
+		packageURL("TestE_fixed_order_1"),
+		packageURL("TestA_random_order_1"),
+		packageURL("TestD_random_order_4"),
+		packageURL("TestB_random_order_2"),
+		packageURL("TestC_random_order_3"),
+	}
+	if diff := cmp.Diff(expectedOrder0WithParams, order0WithParams); diff != "" {
+		t.Errorf("order for seed 0 with params mismatch (-want +got):\n%s", diff)
+	}
+
+	// RandomizeTestOrder() keeps OrderSensitive tests first in the shard and
+	// shuffles the remaining tests based on the seed.
+	order1 := runWithSeed(seed1, true)
+	order2 := runWithSeed(seed2, true)
+
+	if diff := cmp.Diff(order1, order2); diff == "" {
+		t.Fatalf("expected seeds %d and %d to produce different orderings, but both produced: %v", seed1, seed2, order1)
+	}
+
+	expectedOrder1 := []string{
+		packageURL("TestF_fixed_order_2"),
+		packageURL("TestE_fixed_order_1"),
+		packageURL("TestC_random_order_3"),
+		packageURL("TestD_random_order_4"),
+		packageURL("TestA_random_order_1"),
+		packageURL("TestB_random_order_2"),
+	}
+	if diff := cmp.Diff(expectedOrder1, order1); diff != "" {
+		t.Errorf("order for seed %d mismatch (-want +got):\n%s", seed1, diff)
+	}
+
+	expectedOrder2 := []string{
+		packageURL("TestF_fixed_order_2"),
+		packageURL("TestE_fixed_order_1"),
+		packageURL("TestD_random_order_4"),
+		packageURL("TestB_random_order_2"),
+		packageURL("TestC_random_order_3"),
+		packageURL("TestA_random_order_1"),
+	}
+	if diff := cmp.Diff(expectedOrder2, order2); diff != "" {
+		t.Errorf("order for seed %d mismatch (-want +got):\n%s", seed2, diff)
+	}
+}
+
 func TestPerfShards(t *testing.T) {
 	// A default modifier like the one the recipes pass, which allows up to 3
 	// attempts per test within a shard.

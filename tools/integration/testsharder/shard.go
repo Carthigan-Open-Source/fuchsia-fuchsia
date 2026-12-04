@@ -409,6 +409,9 @@ func MakeShards(specs []build.TestSpec, testListEntries map[string]build.TestLis
 		specs := envToSuites[envKey]
 
 		sort.Slice(specs, func(i, j int) bool {
+			if specs[i].Test.OrderSensitive != specs[j].Test.OrderSensitive {
+				return specs[i].Test.OrderSensitive
+			}
 			return specs[i].Test.Name < specs[j].Test.Name
 		})
 

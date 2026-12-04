@@ -752,7 +752,12 @@ func shardByTime(shard *Shard, testDurations TestDurationsMap, numNewShards int)
 		// likely to non-hermetically conflict with each other. Using a
 		// deterministic hash ensures that given tests A and B in the same
 		// shard, A will *always* run before B or vice versa.
+		//
+		// Tests with OrderSensitive=true are placed before all other tests.
 		sort.Slice(subshard.tests, func(i, j int) bool {
+			if subshard.tests[i].OrderSensitive != subshard.tests[j].OrderSensitive {
+				return subshard.tests[i].OrderSensitive
+			}
 			return hash(subshard.tests[i].Name) < hash(subshard.tests[j].Name)
 		})
 		name := shard.Name
@@ -851,15 +856,30 @@ func ApplyTestTimeouts(shards []*Shard, perTestTimeout time.Duration) {
 
 // RandomizeTestOrder randomizes the order of tests within each shard using
 // the given seed.
+//
+// Tests with OrderSensitive=true opt out from randomization and are
+// placed first in the shard.
 func RandomizeTestOrder(shards []*Shard, seed uint32) {
 	for _, shard := range shards {
+		var fixedTests []Test
+		var randomTests []Test
+		for _, test := range shard.Tests {
+			if test.OrderSensitive {
+				fixedTests = append(fixedTests, test)
+			} else {
+				randomTests = append(randomTests, test)
+			}
+		}
+
 		// Mix the main seed with a hash of the shard name so that
 		// each shard has a deterministic and distinct shuffle
 		// sequence.
 		shardSeed := int64(seed) ^ int64(hash(shard.Name))
 		r := rand.New(rand.NewSource(shardSeed))
-		r.Shuffle(len(shard.Tests), func(i, j int) {
-			shard.Tests[i], shard.Tests[j] = shard.Tests[j], shard.Tests[i]
+		r.Shuffle(len(randomTests), func(i, j int) {
+			randomTests[i], randomTests[j] = randomTests[j], randomTests[i]
 		})
+
+		shard.Tests = append(fixedTests, randomTests...)
 	}
 }

@@ -6,12 +6,15 @@ package build
 
 import "strings"
 
+// This file contains Go JSON declarations for the tests.json file
+// format described in docs/reference/testing/tests-json-format.md.
+
 const (
 	componentV2Suffix = ".cm"
 )
 
 // TestSpec is the specification for a single test and the environments it
-// should be executed in.
+// should be executed in. This corresponds to an entry in tests.json.
 type TestSpec struct {
 	// Test is the test that this specification is for.
 	Test `json:"test"`
@@ -100,6 +103,11 @@ type Test struct {
 
 	// Isolated specifies whether the test should run in its own shard.
 	Isolated bool `json:"isolated,omitempty"`
+
+	// OrderSensitive specifies whether the test should be given a
+	// fixed ordering relative to others, opting out of test order
+	// randomization.
+	OrderSensitive bool `json:"order_sensitive,omitempty"`
 
 	// ProducesPerfResults specifies whether the test produces performance
 	// results (*.fuchsiaperf.json files) that are consumed by the Fuchsia

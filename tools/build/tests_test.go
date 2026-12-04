@@ -27,7 +27,8 @@ func TestUnmarshalTest(t *testing.T) {
 			  "package_label": "//garnet/bin/fuchsia:fuchsia_pkg(//build/toolchain/fuchsia:x64)",
 			  "path": "",
 			  "parallel": 2,
-			  "create_no_exception_channel": true
+			  "create_no_exception_channel": true,
+			  "order_sensitive": true
 			}
 		  },
 		  {
@@ -95,6 +96,7 @@ func TestUnmarshalTest(t *testing.T) {
 				Parallel:                 2,
 				CPU:                      "x64",
 				CreateNoExceptionChannel: true,
+				OrderSensitive:           true,
 			},
 			Envs: []Environment{},
 		},

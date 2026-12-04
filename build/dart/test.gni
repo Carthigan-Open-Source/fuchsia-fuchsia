@@ -196,6 +196,7 @@ template("dart_test") {
                              "build_only",
                              "environments",
                              "isolated",
+                             "order_sensitive",
                              "package_deps",
                              "produces_perf_results",
                              "timeout_secs",

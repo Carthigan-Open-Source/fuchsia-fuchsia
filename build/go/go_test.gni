@@ -99,6 +99,8 @@ template("go_test") {
                            [
                              "data_deps",
                              "environments",
+                             "isolated",
+                             "order_sensitive",
                              "package_deps",
                              "public_deps",
                              "visibility",

@@ -90,6 +90,12 @@ the following ways:
     used for running tests in the order that they were passed to `fx
     test-remote` on the command line.
 
+*   Tests may set `order_sensitive` to `true` to opt out from
+    randomization. Whether randomization is enabled or not, these
+    tests are always placed at the start of their shard, and are
+    sorted based on their name (either sorted by name or sorted by a
+    hash of their name, as above).
+
 ### Determinism
 
 Given the inputs (`tests.json`, `test_durations.json`, `-modifiers` file,

@@ -26,6 +26,14 @@ import("//build/testing/test_spec.gni")
 #   target (optional)
 #     [label]: The test target. Defaults to target_name.
 #
+#   isolated (optional)
+#     [bool] Whether the test needs to be run in isolation to other tests.
+#
+#   order_sensitive (optional)
+#     [bool] Whether the test should be given a fixed ordering relative to
+#     others, opting out of test order randomization.  See
+#     docs/reference/testing/tests-json-format.md for more details.
+#
 #   timeout_secs (optional)
 #     [int] The infra timeout in seconds for the test.
 #
@@ -104,6 +112,7 @@ template("host_test") {
                              "name",
                              "visibility",
                              "isolated",
+                             "order_sensitive",
                              "timeout_secs",
                              "package_deps",
                              "product_bundle",

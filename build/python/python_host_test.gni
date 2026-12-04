@@ -187,6 +187,7 @@ template("python_host_test") {
                              "visibility",
                              "timeout_secs",
                              "isolated",
+                             "order_sensitive",
                              "expects_ssh",
                              "produces_perf_results",
                            ])

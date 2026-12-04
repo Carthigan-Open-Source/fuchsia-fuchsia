@@ -227,6 +227,11 @@ import("//build/testing/host_test_data.gni")
 #  isolated (optional)
 #    [bool] Whether the test needs to be run in isolation to other tests.
 #
+#  order_sensitive (optional)
+#    [bool] Whether the test should be given a fixed ordering relative to
+#    others, opting out of test order randomization.  See
+#    docs/reference/testing/tests-json-format.md for more details.
+#
 #  environments
 #    Optional: what environments this test should target. Only applies to
 #    host tests. See //build/testing/test_spec.gni for more details.
@@ -565,6 +570,7 @@ template("python_mobly_test") {
     forward_variables_from(invoker,
                            [
                              "isolated",
+                             "order_sensitive",
                              "needs_package_server",
                              "package_deps",
                              "produces_perf_results",
@@ -733,6 +739,7 @@ template("python_mobly_test") {
       forward_variables_from(invoker,
                              [
                                "isolated",
+                               "order_sensitive",
                                "needs_package_server",
                                "produces_perf_results",
                                "visibility",

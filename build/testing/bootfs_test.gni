@@ -52,6 +52,7 @@ template("bootfs_test") {
                              "environments",
                              "product_bundle",
                              "isolated",
+                             "order_sensitive",
                            ])
     build_rule = "bootfs_test"
     expects_ssh = false
