@@ -1094,18 +1094,11 @@ macro_rules! fs_node_impl_dir_readonly {
             reason: $crate::vfs::CheckAccessReason,
             audit_context: $crate::security::Auditable<'_>,
         ) -> Result<(), starnix_uapi::errors::Errno> {
-            let access = permission_flags.as_access();
-            if access.contains(starnix_uapi::file_mode::Access::WRITE) {
-                return starnix_uapi::error!(
-                    EROFS,
-                    format!("check_access failed: read-only directory")
-                );
-            }
-            node.default_check_access_impl(
+            node.readonly_dir_check_access_impl(
                 current_task,
                 permission_flags,
                 reason,
-                info.read(),
+                info,
                 audit_context,
             )
         }
@@ -2142,6 +2135,36 @@ impl FsNode {
         }
         check_access(self, current_task, permission_flags, node_uid, node_gid, mode)?;
         security::fs_node_permission(current_task, self, permission_flags, audit_context)
+    }
+
+    /// Checks access for a read-only directory node.
+    ///
+    /// For `access(2)` / `faccessat(2)`, defers to DAC and LSM checks so `access(2)` reports the
+    /// DAC and LSM result on writable mounts (read-only mounts already return `EROFS` in
+    /// `FsNode::check_access()`). Retains the early `EROFS` rejection for mutating VFS checks
+    /// (`mkdir`, `mknod`, `open(O_CREAT)`, etc.) so they fail before MAC creation checks.
+    pub fn readonly_dir_check_access_impl(
+        &self,
+        current_task: &CurrentTask,
+        permission_flags: security::PermissionFlags,
+        reason: CheckAccessReason,
+        info: &DynamicLockDepRwLock<FsNodeInfo>,
+        audit_context: Auditable<'_>,
+    ) -> Result<(), Errno> {
+        // TODO(https://fxbug.dev/585101896): Linux reports EPERM or EACCES rather than EROFS for
+        // mutating checks on read-only directories in writable mounts.
+        if reason != CheckAccessReason::Access
+            && permission_flags.as_access().contains(Access::WRITE)
+        {
+            return error!(EROFS, "check_access failed: read-only directory");
+        }
+        self.default_check_access_impl(
+            current_task,
+            permission_flags,
+            reason,
+            info.read(),
+            audit_context,
+        )
     }
 
     /// Check whether the node can be accessed in the current context with the specified access

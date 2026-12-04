@@ -258,14 +258,11 @@ macro_rules! task_dir_impl_readonly {
             if let Some(proc_fs) = node.fs().downcast_ops::<ProcFs>() {
                 proc_fs.check_pid_access(current_task, &self.target, HidePid::NoAccess)?;
             }
-            if permission_flags.as_access().contains(Access::WRITE) {
-                return error!(EROFS, format!("check_access failed: read-only directory"));
-            }
-            node.default_check_access_impl(
+            node.readonly_dir_check_access_impl(
                 current_task,
                 permission_flags,
                 reason,
-                info.read(),
+                info,
                 audit_context,
             )
         }
@@ -2361,10 +2358,11 @@ mod tests {
     };
     use starnix_core::vfs::fs_args::MountParams;
     use starnix_core::vfs::{
-        FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, VecOutputBuffer,
+        AccessCheck, FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, VecOutputBuffer,
     };
     use starnix_types::ownership::Releasable;
     use starnix_uapi::auth::{CAP_DAC_OVERRIDE, Credentials};
+    use starnix_uapi::mount_flags::FileSystemFlags;
     use starnix_uapi::signals::SIGCHLD;
     use starnix_uapi::{CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, SIG_IGN, gid_t, sigaction_t, uid_t};
     use test_case::test_case;
@@ -4099,6 +4097,43 @@ mod tests {
             let expected_unpriv = if reap { errno!(ENOENT) } else { errno!(EACCES) };
             assert_matches!(held_link.readlink(current_task), Err(e) if e == expected_unpriv);
         })
+        .await;
+    }
+
+    #[test_case("/proc/self/task"; "task_list_dir")]
+    #[test_case("/proc/self/fdinfo"; "fdinfo_dir")]
+    #[::fuchsia::test]
+    async fn test_readonly_proc_dir_write_access_returns_eacces_on_rw_and_erofs_on_ro(path: &str) {
+        let path_rw = path.to_string();
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            let dir = lookup_no_follow(current_task, path_rw.as_str()).expect("proc dir");
+            assert_matches!(
+                dir.check_access(current_task, AccessCheck::for_access(Access::WRITE)),
+                Err(e) if e == errno!(EACCES)
+            );
+            assert_matches!(
+                dir.check_access(current_task, AccessCheck::for_internal(Access::WRITE)),
+                Err(e) if e == errno!(EROFS)
+            );
+        })
+        .await;
+
+        let path_ro = path.to_string();
+        let ro_options =
+            FileSystemOptions { flags: FileSystemFlags::RDONLY.into(), ..Default::default() };
+        spawn_kernel_with_procfs_and_options(
+            KernelFeatures::default(),
+            ro_options,
+            async move |current_task| {
+                current_task.set_creds(Credentials::with_ids(1000, 1000));
+                let dir = lookup_no_follow(current_task, path_ro.as_str()).expect("proc dir");
+                assert_matches!(
+                    dir.check_access(current_task, AccessCheck::for_access(Access::WRITE)),
+                    Err(e) if e == errno!(EROFS)
+                );
+            },
+        )
         .await;
     }
 }

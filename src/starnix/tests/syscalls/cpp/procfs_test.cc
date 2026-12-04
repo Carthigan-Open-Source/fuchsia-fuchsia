@@ -4085,4 +4085,24 @@ TEST_F(ProcTest, DeviceTreeSymlinkMatchesSysfs) {
   }
 }
 
+TEST_F(ProcfsTest, ReadOnlyDirWriteAccessReturnsEacces) {
+  if (!test_helper::IsStarnix() &&
+      (!test_helper::HasCapability(CAP_SETUID) || !test_helper::HasCapability(CAP_SETGID))) {
+    GTEST_SKIP() << "Requires CAP_SETUID and CAP_SETGID.";
+  }
+
+  constexpr uid_t kUnprivilegedUid = 1001;
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUnprivilegedUid, kUnprivilegedUid));
+    for (const char* suffix : {"self/task", "self/fdinfo"}) {
+      const std::string path = fxl::StringPrintf("%s/%s", proc_path().c_str(), suffix);
+      SCOPED_TRACE(path);
+      EXPECT_THAT(access(path.c_str(), W_OK), SyscallFailsWithErrno(EACCES));
+    }
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
 }  // namespace
