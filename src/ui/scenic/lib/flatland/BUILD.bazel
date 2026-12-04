@@ -1,0 +1,19 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "image_formats",
+    srcs = ["image_formats.cc"],
+    hdrs = ["image_formats.h"],
+    visibility = [
+        "//src/ui/scenic/lib/flatland/renderer:__pkg__",
+        "//src/ui/scenic/lib/utils:__pkg__",
+    ],
+    deps = ["//src/lib/vulkan"],
+    alwayslink = True,
+)

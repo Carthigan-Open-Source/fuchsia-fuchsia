@@ -2,9 +2,75 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    [
+        "align.h",
+        "alloca.h",
+        "bit_ops.h",
+        "bitmap.h",
+        "block_allocator.cc",
+        "block_allocator.h",
+        "debug_print.h",
+        "enum_flags.h",
+        "enum_utils.h",
+        "enum_utils_internal.h",
+        "epsilon_compare.cc",
+        "epsilon_compare.h",
+        "fuchsia_utils.cc",
+        "fuchsia_utils.h",
+        "hash.h",
+        "hash_cache.h",
+        "hash_fnv_1a.h",
+        "hash_map.h",
+        "hashable.h",
+        "hasher.h",
+        "image_utils.cc",
+        "image_utils.h",
+        "intrusive_list.h",
+        "object_pool.h",
+        "pair_hasher.h",
+        "stack_allocator.h",
+        "string_utils.h",
+        "system_values.h",
+        "trace_macros.h",
+    ],
+    visibility = ["//src/ui/lib/escher:__pkg__"],
+)
+
+fx_cc_library(
+    name = "tracer",
+    srcs = ["tracer.cc"],
+    hdrs = [
+        "stopwatch.h",
+        "tracer.h",
+    ],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/files",
+    ],
+    visibility = ["//src/ui/lib/escher:__pkg__"],
+    deps = ["//src/lib/fxl"],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "trace_macros_impl",
+    srcs = ["impl/trace_macros_impl.cc"],
+    hdrs = ["impl/trace_macros_impl.h"],
+    implementation_deps = ["//sdk/lib/syslog/cpp"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//src/ui/lib/escher:__pkg__"],
+    deps = [
+        ":tracer",
+        "//src/lib/fxl",
+    ],
+    alwayslink = True,
+)
 
 # TODO(https://fxbug.dev/570694755): Preserve GN cflags = [ "-Wno-unknown-warning-option" ]
 # until bazel2gn can map copts to cflags.

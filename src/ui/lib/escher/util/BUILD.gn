@@ -27,6 +27,38 @@
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+source_set("tracer") {
+  sources = [ "tracer.cc" ]
+  public = [
+    "stopwatch.h",
+    "tracer.h",
+  ]
+  deps = [
+    "//sdk/lib/syslog/cpp",
+    "//src/lib/files",
+  ]
+  visibility = [
+    ":*",
+    "//src/ui/lib/escher:*",
+  ]
+  public_deps = [ "//src/lib/fxl" ]
+}
+if (is_host) {
+  source_set("trace_macros_impl") {
+    sources = [ "impl/trace_macros_impl.cc" ]
+    public = [ "impl/trace_macros_impl.h" ]
+    deps = [ "//sdk/lib/syslog/cpp" ]
+    visibility = [
+      ":*",
+      "//src/ui/lib/escher:*",
+    ]
+    public_deps = [
+      ":tracer",
+      "//src/lib/fxl",
+    ]
+  }
+}
+
 source_set("check_vulkan_support") {
   sources = [ "check_vulkan_support.cc" ]
   public = [ "check_vulkan_support.h" ]
