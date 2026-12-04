@@ -761,8 +761,8 @@
     },
     {
         "package": "fuchsia/tools/breakpad/linux-amd64",
-        "version": "git_revision:5dea89f681cba935933194d494461ea75d5df980",
-        "instance_id": "3LQdM7iWMSw0wC46_fV9EMT54NfsdQFeteIjeX-suisC"
+        "version": "git_revision:52baf8cb839dc6eabd5ae859a76218f2e983ce89",
+        "instance_id": "ljqaU5bnYYdJgOHtPTRhcwwLrcqTD9lzYKSWvA3spsEC"
     },
     {
         "package": "fuchsia/tools/buildidtool/linux-amd64",
