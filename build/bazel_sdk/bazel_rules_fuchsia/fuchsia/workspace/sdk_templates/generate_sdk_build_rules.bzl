@@ -366,19 +366,23 @@ def _generate_bind_library_build_rules(
         build_file,
         process_context,
         parent_sdk_contents):
+    ctx = runtime.ctx
     lib_base_path = meta["root"] + "/"
+
+    deps = _find_dep_paths(
+        meta["deps"],
+        "bind/",
+        ctx.attr.parent_sdk,
+        parent_sdk_contents,
+    )
+
     _merge_template(
-        runtime.ctx,
+        ctx,
         build_file,
         _sdk_template_path(runtime, "bind_library"),
         {
-            "{{deps}}": _get_starlark_list(runtime, meta["deps"], "//bind/"),
-            "{{cc_deps}}": _get_starlark_label_list(
-                meta["deps"],
-                "//bind/",
-                "",
-                "_cc",
-            ),
+            "{{deps}}": _get_starlark_list(runtime, deps),
+            "{{cc_deps}}": _get_starlark_label_list(deps, "", "", "_cc"),
             "{{name}}": _get_target_name(meta["name"]),
             "{{sources}}": _get_starlark_list(
                 runtime,
