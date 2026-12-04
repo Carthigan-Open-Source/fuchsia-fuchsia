@@ -84,7 +84,6 @@ def _build_flags_info_init(
 
 BuildFlagsInfo, _ = provider(
     doc = _BUILD_FLAGS_INFO_DOC,
-    # LINT.IfChange(BuildFlagsInfo)
     fields = {
         "label": "(Label) The canonical Label of the build_flags() rule, used for deduplication and debugging.",
         "defines": "(list[string]) A list of macro definitions for C and C++ compile actions (e.g ['FOO=1']).",
@@ -102,10 +101,6 @@ BuildFlagsInfo, _ = provider(
         "rustenv": "(list[string]) A list of strings in the format 'VARNAME=VARVALUE'.",
         "rustflags": "(list[string]) A list of Rust compiler flags.",
     },
-    # LINT.ThenChange(
-    #    //build/bazel/starlark/expand_build_args.cquery:BuildFlagsInfo,
-    #    //build/bazel/starlark/expand_build_args_json.cquery:BuildFlagsInfo,
-    # )
     init = _build_flags_info_init,
 )
 

@@ -4,12 +4,14 @@
 
 """Core logic for expanding and resolving Bazel actions' command lines."""
 
+import collections
 import dataclasses
 import json
 import os
 import re
 import shlex
 import sys
+from collections.abc import Collection, Mapping, Sequence, Set
 from typing import Any
 
 from build.bazel.scripts import build_utils
@@ -80,8 +82,6 @@ def get_bazel_expanded_actions(
     Raises:
         RuntimeError if invoking Bazel failed.
     """
-    # 1. Run a Bazel aquery to get the list of actions with their non-expanded command lines
-    #    and map of response files.
     aquery_args = config_args + ["--output=jsonproto", bazel_target]
     ret = bazel_launcher.run_query("aquery", aquery_args, ignore_errors=False)
     if ret.returncode != 0:
@@ -91,47 +91,49 @@ def get_bazel_expanded_actions(
 
     aquery_result = parse_aquery_output(ret.stdout, filter_mnemonics)
 
-    if aquery_result.uses_bazel_params_file:
-        read_response_files = True
-
+    # Query ResponseFileContentInfo statically only for actions that do not
+    # require disk expansion (i.e. when read_response_files is False and the
+    # individual action does not use a Bazel-generated .params file).
+    static_response_paths: set[str] = set()
+    static_response_path_targets: dict[str, str] = {}
     if not read_response_files:
-        # 1.1 Perform cqueries to extract the BuildFlagsInfo provider values directly,
-        #     without accessing the disk, then use them to expand the response file paths
-        #     in the parsed actions' command lines.
-        build_args_map = query_build_flags_from_bazel(
-            aquery_result.get_final_build_flags_target_labels(),
+        for action in aquery_result.actions:
+            if not action.uses_bazel_params_file:
+                for path in action.build_flags_response_paths:
+                    static_response_paths.add(path)
+                    static_response_path_targets.setdefault(path, action.target)
+
+    response_contents = (
+        query_response_file_contents_from_bazel(
+            static_response_paths,
             bazel_launcher,
             config_args,
+            bazel_target=bazel_target,
+            response_path_targets=static_response_path_targets,
         )
+        if static_response_paths
+        else ResponseFileContentMap()
+    )
 
-        def expand_action_args(
-            action: ParsedAction,
-        ) -> ArgumentsExpansionResult:
-            return expand_args_with_build_args_map(
-                action.args,
-                action.env_vars,
-                aquery_result.response_files_map,
-                build_args_map,
-            )
+    execroot = os.path.realpath(bazel_execroot)
 
-    else:
-        # 1.2 Read the response files directly from the Bazel execroot instead of
-        # performing cqueries. This is required when Bazel decides to use a .params
-        # response file to split command lines that are too long.
-        execroot = os.path.realpath(bazel_execroot)
-
-        def expand_action_args(
-            action: ParsedAction,
-        ) -> ArgumentsExpansionResult:
-            return expand_args_from_disk(action.args, action.env_vars, execroot)
-
-    # 4. Perform Expansion
     expanded_actions: list[ExpandedAction] = []
     for action in aquery_result.actions:
-        expanded_result = expand_action_args(action)
+        if read_response_files or action.uses_bazel_params_file:
+            expanded_result = expand_args_from_disk(
+                action.args,
+                action.env_vars,
+                execroot,
+                action_mnemonic=action.mnemonic,
+            )
+        else:
+            expanded_result = expand_args_with_response_contents(
+                action.args,
+                action.env_vars,
+                response_contents,
+            )
 
-        # Skip actions that don't have any arguments. These are not useful to inspect.
-        # This corresponds to Bazel's creation of symlink trees and runfiles manifests.
+        # Skip actions that don't have any arguments (e.g. symlink trees).
         if not expanded_result.expanded_args:
             continue
 
@@ -171,89 +173,70 @@ CC_ACTION_KINDS = {
 # LINT.ThenChange(//build/bazel_sdk/fuchsia_rules_common/build_flags/cc.bzl:cc_action_kinds)
 
 # LINT.IfChange(rust_action_kinds)
+ACTION_KIND_RUST_DEFAULT_COMPILE = "rust_default_compile"
 ACTION_KIND_RUST_COMPILE = "rust_compile"
 
 RUST_ACTION_KINDS = {
+    ACTION_KIND_RUST_DEFAULT_COMPILE,
     ACTION_KIND_RUST_COMPILE,
 }
 # LINT.ThenChange(//build/bazel_sdk/fuchsia_rules_common/build_flags/rust.bzl:rust_action_kinds)
 
-ACTION_KINDS = CC_ACTION_KINDS | RUST_ACTION_KINDS
+_CC_RESPONSE_FILE_SUFFIXES = tuple(
+    f".{kind}.build_flags" for kind in CC_ACTION_KINDS
+)
+_RUST_RESPONSE_FILE_SUFFIXES = tuple(
+    f".{kind}.build_flags" for kind in RUST_ACTION_KINDS
+)
+_ALL_BUILD_FLAGS_RESPONSE_SUFFIXES = (
+    _CC_RESPONSE_FILE_SUFFIXES + _RUST_RESPONSE_FILE_SUFFIXES
+)
+_RUST_ENV_FILE_SUFFIXES = (".rustc_env_file.build_flags",)
 
-# A map from response file suffixes to their corresponding
-# action kind. See _generate_response_file() in build_flags.bzl.
-_BUILD_FLAGS_RESPONSE_FILE_SUFFIX_MAP = {
-    f".{kind}.build_flags": kind for kind in ACTION_KINDS
-} | {
-    ".rustc_env_file.build_flags": ACTION_KIND_RUST_COMPILE,
-}
+
+def _canonicalize_execroot_path(path: str) -> str:
+    """Strips any leading prefix before `bazel-out/` so execroot paths match `File.path`."""
+    idx = path.find("bazel-out/")
+    return path[idx:] if idx > 0 else path
 
 
 @dataclasses.dataclass(frozen=True)
-class ResolvedBuildArgsFlags:
-    """Models the BuildFlagsInfo values extracted from Bazel cqueries."""
+class ResponseFileContentMap:
+    """Exact response and env file contents keyed by Bazel execroot path.
 
-    label: str
-    cflags: list[str]
-    cflags_c: list[str]
-    cflags_cc: list[str]
-    defines: list[str]
-    include_dirs: list[str]
-    ldflags: list[str]
-    lib_dirs: list[str]
-    rustflags: list[str]
-    rustenv: list[str]
-    extra_cpp_link_flags: list[str] = dataclasses.field(default_factory=list)
+    Populated directly from `ResponseFileContentInfo` providers returned by
+    `expand_build_args_json.cquery`. Because keys are exact execpaths
+    (`bazel-out/<config_dir>/bin/...`), primary, `-exec-`, and `-ST-`
+    transitioned configurations never collide or silently fall back to the
+    wrong configuration.
+    """
 
-    @property
-    def include_flags(self) -> list[str]:
-        return [f"-I{include_dir}" for include_dir in self.include_dirs]
+    files: dict[str, list[str]] = dataclasses.field(default_factory=dict)
+    env_files: dict[str, list[str]] = dataclasses.field(default_factory=dict)
 
-    @property
-    def define_flags(self) -> list[str]:
-        return [f"-D{define}" for define in self.defines]
+    def update_from_json(self, data: Mapping[str, Any]) -> None:
+        for path, args in data.get("files", {}).items():
+            self.files[path] = list(args)
+        for path, env_lines in data.get("env_files", {}).items():
+            self.env_files[path] = list(env_lines)
 
-    def get_flags_for(self, kind: str) -> list[str]:
-        """Return the list of flags for the given action kind."""
-        result: list[str] = []
-        if kind == ACTION_KIND_COMPILE_COMMON:
-            result.extend(self.include_flags)
-            result.extend(self.define_flags)
-            result.extend(self.cflags)
-        elif kind == ACTION_KIND_CPP_COMPILE:
-            result.extend(self.cflags_cc)
-        elif kind == ACTION_KIND_C_COMPILE:
-            result.extend(self.cflags_c)
-        elif kind == ACTION_KIND_RUST_COMPILE:
-            result.extend(self.rustflags)
-            result.extend(f"-Lnative={lib_dir}" for lib_dir in self.lib_dirs)
-        elif kind == ACTION_KIND_CPP_LINK:
-            result.extend(f"-L{lib_dir}" for lib_dir in self.lib_dirs)
-            result.extend(self.ldflags)
-            result.extend(self.extra_cpp_link_flags)
-        else:
-            raise AssertionError(f"Unknown action kind: {kind}")
-        return result
+    def lookup_file(self, path: str) -> Sequence[str] | None:
+        result = self.files.get(path)
+        if result is not None:
+            return result
+        canonical = _canonicalize_execroot_path(path)
+        if canonical != path:
+            return self.files.get(canonical)
+        return None
 
-    @staticmethod
-    def from_json(data: dict[str, Any]) -> "ResolvedBuildArgsFlags":
-        return ResolvedBuildArgsFlags(
-            label=data["label"],
-            cflags=data.get("cflags", []),
-            cflags_c=data.get("cflags_c", []),
-            cflags_cc=data.get("cflags_cc", []),
-            defines=data.get("defines", []),
-            include_dirs=data.get("include_dirs", []),
-            ldflags=data.get("ldflags", []),
-            lib_dirs=data.get("lib_dirs", []),
-            rustflags=data.get("rustflags", []),
-            rustenv=data.get("rustenv", []),
-            extra_cpp_link_flags=data.get("extra_cpp_link_flags", []),
-        )
-
-
-class ResolvedBuildArgsMap(dict[str, ResolvedBuildArgsFlags]):
-    """Map from target labels to their resolved build flags."""
+    def lookup_env_file(self, path: str) -> Sequence[str] | None:
+        result = self.env_files.get(path)
+        if result is not None:
+            return result
+        canonical = _canonicalize_execroot_path(path)
+        if canonical != path:
+            return self.env_files.get(canonical)
+        return None
 
 
 ##############################################################################################
@@ -270,6 +253,132 @@ def _normalize_path(path: str) -> str:
     return path
 
 
+# Matches paths in the Bazel execroot containing bazel-out/<config_dir>/bin/.
+_BAZEL_OUT_BIN_RE = re.compile(r"bazel-out/([^/]+)/bin/")
+
+
+def _has_bazel_bin_suffix(path: str, suffixes: tuple[str, ...]) -> bool:
+    return _BAZEL_OUT_BIN_RE.search(path) is not None and os.path.basename(
+        path
+    ).endswith(suffixes)
+
+
+def is_build_flags_response_path(path: str) -> bool:
+    """Returns True if `path` looks like a generated build_flags response file."""
+    return _has_bazel_bin_suffix(path, _ALL_BUILD_FLAGS_RESPONSE_SUFFIXES)
+
+
+def is_build_flags_env_path(path: str) -> bool:
+    """Returns True if `path` looks like a generated build_flags env file."""
+    return _has_bazel_bin_suffix(path, _RUST_ENV_FILE_SUFFIXES)
+
+
+def _parse_bazel_label(label: str) -> tuple[str, str, str] | None:
+    """Parse a Bazel label into `(repo_name, package, target_name)`.
+
+    Returns None if `label` does not look like a canonical or repo-relative
+    Bazel label containing `//`.
+    """
+    slash_idx = label.find("//")
+    if slash_idx < 0:
+        return None
+
+    repo_part = label[:slash_idx]
+    if repo_part in ("", "@", "@@", "@_main", "@@_main"):
+        repo_name = ""
+    elif repo_part.startswith("@@"):
+        repo_name = repo_part[2:]
+    elif repo_part.startswith("@"):
+        repo_name = repo_part[1:]
+    else:
+        return None
+
+    after_slashes = label[slash_idx + 2 :]
+    if ":" in after_slashes:
+        package, target_name = after_slashes.split(":", 1)
+    else:
+        package = after_slashes
+        target_name = after_slashes.rsplit("/", 1)[-1]
+    return (repo_name, package, target_name)
+
+
+def _split_package_and_target_name(
+    repo_rel_path: str,
+    repo_name: str,
+    target_label: str | None,
+) -> tuple[str, str]:
+    """Splits `repo_rel_path` into `(package, target_full_name)`."""
+    if target_label is not None:
+        parsed_target = _parse_bazel_label(target_label)
+        if parsed_target is not None:
+            t_repo, t_pkg, t_name = parsed_target
+            if t_repo == repo_name and "/" in t_name:
+                t_pkg_prefix = f"{t_pkg}/" if t_pkg else ""
+                t_name_dir_prefix = t_name.rsplit("/", 1)[0] + "/"
+                if repo_rel_path.startswith(t_pkg_prefix + t_name_dir_prefix):
+                    return (t_pkg, repo_rel_path[len(t_pkg_prefix) :])
+
+    rest = repo_rel_path.split("/")
+    return ("/".join(rest[:-1]), rest[-1])
+
+
+def infer_provider_label_from_response_path(
+    path: str,
+    target_label: str | None = None,
+) -> tuple[str, str] | None:
+    """Infer `(label, config_dir)` of the target providing `ResponseFileContentInfo`.
+
+    For C++ response files (`_cc_response_file_internal`), the response file
+    target itself provides `ResponseFileContentInfo`. For Rust response files,
+    the parent `.final_build_flags` target provides `ResponseFileContentInfo`.
+
+    When `target_label` is provided and its target name contains `/` (for
+    example `//pkg:foo.actual/foo`), its package boundary is used to avoid
+    splitting the target name into a nonexistent subpackage.
+
+    Returns None if `path` is not a recognized generated build_flags response file.
+    """
+    match = _BAZEL_OUT_BIN_RE.search(path)
+    if match is None:
+        return None
+
+    config_dir = match.group(1)
+    rel_path = path[match.end() :]
+
+    if rel_path.startswith("external/"):
+        parts = rel_path.split("/")
+        if len(parts) < 3:
+            return None
+        repo_name = parts[1]
+        repo_rel_path = "/".join(parts[2:])
+    else:
+        repo_name = ""
+        repo_rel_path = rel_path
+
+    package, target_full_name = _split_package_and_target_name(
+        repo_rel_path, repo_name, target_label
+    )
+
+    for suffix in _CC_RESPONSE_FILE_SUFFIXES:
+        if target_full_name.endswith(suffix):
+            base = target_full_name.removesuffix(suffix)
+            if not base:
+                return None
+            return (f"@@{repo_name}//{package}:{target_full_name}", config_dir)
+
+    for suffix in _RUST_RESPONSE_FILE_SUFFIXES + _RUST_ENV_FILE_SUFFIXES:
+        if target_full_name.endswith(suffix):
+            base = target_full_name.removesuffix(suffix)
+            if not base:
+                return None
+            return (
+                f"@@{repo_name}//{package}:{base}.final_build_flags",
+                config_dir,
+            )
+
+    return None
+
+
 @dataclasses.dataclass(frozen=True)
 class ParsedAction:
     """Models a single parsed action from aquery."""
@@ -280,150 +389,35 @@ class ParsedAction:
     mnemonic: str
     args: list[str]
     env_vars: dict[str, str]
-
-
-# A regular expression to match paths in the Bazel execroot that contain
-# bazel-out/<config_dir>/bin/
-_BAZEL_OUT_BIN_RE = re.compile(r"bazel-out/[^/]+/bin/")
-
-
-@dataclasses.dataclass(frozen=True)
-class ResponseFileTarget:
-    """Models a build_flags() response file target and its type.
-
-    The build_flags() implementation relies on the following implementation details of
-    its wrapper macros:
-
-    - Creating a _compute_final_build_flags() target that does not generate anything
-      but provides the *final* BuildFlagsInfo values to use for the wrapped target.
-
-    - Creating one or more _generate_response_file() targets, that depend on the previously
-      listed one, but *only* generating response files, whose paths are added to the wrapped
-      target's final command-line.
-
-    This type is used to convert a response file path, as it appears on the action's command
-    line, into the label of the _compute_final_build_flags() target, and the kind of action
-    the response file corresponds to.
-
-    This will allow performing cqueries on the returned target label to extract the final
-    command-line flags, in order to expand the response file without accessing build artifacts.
-    """
-
-    label: str  # Label of the _compute_final_build_flags() target created by a wrapper macro.
-    kind: str  # Type of action, see ACTION_KINDS defined above.
-
-    @staticmethod
-    def from_execroot_path(path: str) -> "None | ResponseFileTarget":
-        """Try to convert a response file path into a ResponseFileTarget instance.
-
-        Check the path of a response file as it appears on an action's command-line.
-        If it happens to be in the Bazel execroot (typically within bazel-out/<config_dir>/bin/)
-        and uses one of the known file extensions implemented for response files in build_flags.bzl,
-        then return a new ResponseFileTarget value.
-
-        Args:
-            path: The response file path string (e.g. a compiler argument starting with '@').
-
-        Result:
-            A ResponseFileTarget instance mapping the path to its cquery label and action kind,
-            or None if the path is not a recognized generated wrapper response file.
-        """
-        match = _BAZEL_OUT_BIN_RE.search(path)
-        if not match:
-            return None
-
-        rel_path = path[match.end() :]
-
-        if rel_path.startswith("external/"):
-            # This artifact is generated by a target defined in an external repository.
-            # Its path begins with external/<repo_canonical_repo_name>/
-            parts = rel_path.split("/")
-            repo_name = parts[1]
-            rest = parts[2:]
-        else:
-            # This artifact is generated by a target from the root workspace.
-            repo_name = ""
-            rest = rel_path.split("/")
-
-        target_full_name = rest[-1]
-        package = "/".join(rest[:-1])
-
-        action_kind = None
-        base_target_name = None
-
-        for suffix, kind in _BUILD_FLAGS_RESPONSE_FILE_SUFFIX_MAP.items():
-            if target_full_name.endswith(suffix):
-                base_target_name = target_full_name.removesuffix(suffix)
-                action_kind = kind
-                break
-
-        if not base_target_name:
-            return None
-
-        label = f"@@{repo_name}//{package}:{base_target_name}.final_build_flags"
-
-        assert action_kind is not None
-        return ResponseFileTarget(label, action_kind)
-
-
-class ResponseFileMap(dict[str, ResponseFileTarget]):
-    """A map from response file path to the corresponding ResponseFileTarget value.
-
-    Used to record the paths of build_flags.bzl response files found in an
-    action's original command-line, then extract the list of targets to use
-    for cqueries later. Usage is:
-
-    1) Create instance
-
-    2) Call try_path() for each response file path that appears in
-       the input action's command-line. If this matches the format of a response
-       file generated by build_flags.bzl wrapper macros, it will be recorded.
-    """
-
-    def try_path(self, response_path: str) -> None:
-        target = ResponseFileTarget.from_execroot_path(response_path)
-        if target:
-            self[response_path] = target
+    build_flags_response_paths: frozenset[str] = frozenset()
+    uses_bazel_params_file: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
 class ParsedAqueryResult:
-    """The result of parsing aquery outputs.
-
-    This provides:
-      - A list of ParsedAction values corresponding to all non-empty actions returned
-        by the aquery command.
-
-      - A dictionary mapping response file paths (as they appear on actions command lines)
-        to the matching ResponseFileTarget. These can be used later to perform cqueries
-        to extract the list of final BuildFlagsInfo values.
-
-      - A flag that will be True if any parsed action uses a Bazel .params file.
-
-        This happens when an action's command-line is too long and is instead written to
-        a response file that is generated internally by Bazel and thus cannot be
-        accessed with queries (it must be read from disk after building the target).
-    """
+    """The result of parsing aquery outputs."""
 
     actions: list[ParsedAction]
-    response_files_map: ResponseFileMap
-    uses_bazel_params_file: bool
 
     @staticmethod
     def new_empty() -> "ParsedAqueryResult":
         """Create a new ParsedAqueryResult with empty values."""
-        return ParsedAqueryResult([], ResponseFileMap(), False)
+        return ParsedAqueryResult([])
 
-    def get_final_build_flags_target_labels(self) -> set[str]:
-        """Return a set of target labels to use for cquery queries."""
-        return {t.label for t in self.response_files_map.values()}
+    @property
+    def response_paths(self) -> Set[str]:
+        """Return all recognized build_flags response file paths across parsed actions."""
+        paths: set[str] = set()
+        for action in self.actions:
+            paths.update(action.build_flags_response_paths)
+        return paths
 
 
 def parse_aquery_output(
     aquery_output: str,
     filter_mnemonics: list[str] | None = None,
 ) -> ParsedAqueryResult:
-    """Parses raw aquery output and extracts commands and response file mappings.
+    """Parses raw aquery output and extracts commands and response file references.
 
     Args:
         aquery_output: The raw string output from a 'bazel aquery --output=jsonproto' command.
@@ -432,13 +426,6 @@ def parse_aquery_output(
     Returns:
         A ParsedAqueryResult value.
     """
-    # The following parses the output of `bazel aquery --format=jsonproto` which should
-    # emit a JSON object that corresponds to the ActionGraphContainer schema from
-    # https://github.com/bazelbuild/bazel/blob/7278be3f9b0c26842ecb8225f0215c1e4aede5a9/src/main/protobuf/analysis_v2.proto#L189
-
-    # Filter out the output from unexpected garbage, for example our main_build.py
-    # wrapper still appends "Lock acquired, proceeding with build." to stdout when performing
-    # `fx bazel aquery --config=host --output=jsonproto //build/bazel/rules/host_tests/tests/cc/... 2>/dev/null`
     start_idx = aquery_output.find("{")
     end_idx = aquery_output.rfind("}")
     if start_idx < 0 or end_idx < 0 or start_idx > end_idx:
@@ -446,14 +433,7 @@ def parse_aquery_output(
 
     try:
         data = json.loads(aquery_output[start_idx : end_idx + 1])
-
-        # data["targets"] is a list of Target dictionaries. Build a map associating
-        # target unique ids to their label.
         targets_map = {t["id"]: t["label"] for t in data.get("targets", [])}
-
-        # data["configuration"] is a list of Configuration dicts. Build a map
-        # association configuration unique ids to the "mnemonic" which is
-        # something like "k8-fastbuild" (not related to action mnemonics).
         configs_map = {
             c["id"]: c["mnemonic"] for c in data.get("configuration", [])
         }
@@ -462,12 +442,8 @@ def parse_aquery_output(
         return ParsedAqueryResult.new_empty()
 
     actions: list[ParsedAction] = []
-    response_files_map = ResponseFileMap()
 
-    uses_bazel_params_file = False
-
-    raw_actions = data.get("actions", [])
-    for action in raw_actions:
+    for action in data.get("actions", []):
         action_mnemonic = action.get("mnemonic", "Unknown Mnemonic")
         if filter_mnemonics and action_mnemonic not in filter_mnemonics:
             continue
@@ -484,20 +460,26 @@ def parse_aquery_output(
         env_vars: dict[str, str] = {
             item["key"]: item["value"]
             for item in action.get("environmentVariables", [])
-            # Sometimes there is no value at all, ignore such entries.
             if "value" in item
         }
 
+        action_response_paths: set[str] = set()
+        action_uses_params = False
         for i, arg in enumerate(cmd_args):
             if arg == "--env-file" and i + 1 < len(cmd_args):
                 env_path = _normalize_path(cmd_args[i + 1])
-                response_files_map.try_path(env_path)
+                if is_build_flags_env_path(env_path):
+                    action_response_paths.add(env_path)
+            elif arg.startswith("--env-file="):
+                env_path = _normalize_path(arg.removeprefix("--env-file="))
+                if is_build_flags_env_path(env_path):
+                    action_response_paths.add(env_path)
             elif arg.startswith("@"):
                 path = _normalize_path(arg[1:])
-                if ".params" in os.path.basename(path):
-                    uses_bazel_params_file = True
-                else:
-                    response_files_map.try_path(path)
+                if is_build_flags_response_path(path):
+                    action_response_paths.add(path)
+                elif ".params" in os.path.basename(path):
+                    action_uses_params = True
 
         actions.append(
             ParsedAction(
@@ -507,14 +489,12 @@ def parse_aquery_output(
                 mnemonic=action_mnemonic,
                 args=cmd_args,
                 env_vars=env_vars,
+                build_flags_response_paths=frozenset(action_response_paths),
+                uses_bazel_params_file=action_uses_params,
             )
         )
 
-    return ParsedAqueryResult(
-        actions=actions,
-        response_files_map=response_files_map,
-        uses_bazel_params_file=uses_bazel_params_file,
-    )
+    return ParsedAqueryResult(actions=actions)
 
 
 ##############################################################################################
@@ -533,105 +513,66 @@ class ArgumentsExpansionResult:
     warnings: list[str]  # Warnings encountered during expansion.
 
 
+_RUST_TOOL_BASENAMES = frozenset(
+    ("rustc", "clippy-driver", "rustdoc", "process_wrapper")
+)
+
+
+def _is_rust_mnemonic(mnemonic: str) -> bool:
+    return mnemonic == "Clippy" or mnemonic.startswith("Rust")
+
+
+def _is_multiline_response_file(
+    normalized_path: str, is_rust_action: bool
+) -> bool:
+    """Returns True if a response file is written in Bazel's multiline format.
+
+    `rustc` always parses `@file` arguments one argument per line verbatim
+    without POSIX shell splitting, while C++ compilers shell-split `@file`.
+    """
+    basename = os.path.basename(normalized_path)
+    if basename.endswith(_CC_RESPONSE_FILE_SUFFIXES):
+        return False
+    if basename.endswith(_RUST_RESPONSE_FILE_SUFFIXES):
+        return True
+    return is_rust_action
+
+
 def expand_args_from_disk(
     args: list[str],
     env_vars: dict[str, str],
     execroot: str,
+    action_mnemonic: str = "",
 ) -> ArgumentsExpansionResult:
     """Recursively expand standard response files and Rust env files from disk iteratively.
-
-    This functions takes a list of command-line arguments and will expand response files
-    that appear in the input to generate a final version. It only works correctly if
-    these files are in the execroot, hence must be called after building the target
-    to give correct results.
 
     Args:
         args: The raw command line arguments list to expand.
         env_vars: The dictionary of environment variables to use for expansion.
         execroot: Absolute path to Bazel's execution root.
+        action_mnemonic: Optional Bazel action mnemonic (used to distinguish Rust
+            multiline `.params` actions from C++ actions cleanly).
 
     Returns:
         An ArgumentsExpansionResult dataclass containing expanded arguments, environment
         variable overrides, and warnings.
     """
-    import collections
-
     expanded: list[str] = []
-    env_list: list[str] = [f"{k}={v}" for k, v in env_vars.items()]
+    env_list = [f"{k}={v}" for k, v in env_vars.items()]
     warnings: list[str] = []
+    is_rust_action = (
+        _is_rust_mnemonic(action_mnemonic)
+        if action_mnemonic
+        else any(
+            os.path.basename(a) in _RUST_TOOL_BASENAMES
+            for a in args
+            if not a.startswith(("-", "@"))
+        )
+    )
 
-    # The implementation below uses a single double-ended queue to parse
-    # the arguments recursively. In particular, it recognizes two special
-    # types of input:
-    #
-    #  - '@<path>': as a response file usage. The code will read the
-    #    content of <path>, shell-unquote it, and inject its content into
-    #    the queue.
-    #
-    #  -'--rust-env', '<path>': as a Rust environment file use. The code
-    #   will read <path> which should be a series of NAME=value definitions,
-    #   one per line, which will be recorded in env_list in the order they
-    #   appear (no deduplication is performed).
-    #
-    # The operation is recursive (a response file can contain other @<path>
-    # arguments) and will properly flatten the final result, however, path
-    # cycles can exist, and the loop below will detect them and generate
-    # a warning then one is detected, and will also keep the corresponding
-    # final '@<path>' argument in the output to help debugging.
-    #
-    # Each item in the queue is either a string, modelling an incoming
-    #
-    # string argument, or a tuple[str, str] which will be ('POP_MARKER', abs_path)
-    # to model the end of a file scropt. These items are used to pop paths
-    # from the stack used for cycle detection.
-    #
-    # A few example will illustrate how this works, consider this input:
-    #
-    #  queue = [ "foo", "@path1", "bar" ]      output = []            paths = []
-    #
-    # The first loop iteration see "foo" and just pulls it to send to the output.
-    #
-    #  queue = [ "@path1", "bar" ]             output = [ "foo" ]     paths = []
-    #
-    # The second loop iteration will see the "@<path>" format, and will
-    # push 'path1' to the `paths` stack, read the content of that file
-    # into a list of unquoted string arguments, followed by a POP_MARKER item,
-    # the following assumed 'path1' contained "qux", "@path2":
-    #
-    #  queue  = [ "qux", "@path2", (POP_MARKER, "path1"), "bar" ]
-    #  output = [ "foo" ]
-    #  paths  = [ "path1" ]
-    #
-    # The third loop iteration moves 'qux' to the output, and the fourth one
-    # will see the new "@path2" statement:
-    #
-    #  queue  = [ "@path2", (POP_MARKER, "path1"), "bar" ]
-    #  output = [ "foo", "qux" ]
-    #  paths  = [ "path1" ]
-    #
-    # the 'path2' will pushed to the top of the stak, its content read, unquoted
-    # and prepended at the start of the queue, followed by its POP_MARKER item:
-    #
-    #  queue  = [ "zoo", (POP_MARKER, "path2"), (POP_MARKER, "path1"), "bar" ]
-    #  output = [ "foo", "qux" ]
-    #  paths  = [ "path1", "path2" ]
-    #
-    # From there, 'zoo' is moved to the output. The first POP_MARKER simply
-    # removes 'path2' from the top of the `paths` stack, the second one
-    # removed "path1", then "bar" is appended to the output:
-    #
-    #  queue  = []
-    #  output = [ "foo", "qux", "zoo", "bar" ]
-    #  paths  = []
-    #
-    # The look also contain special logic to handle "--env-file", "<path>",
-    # even when this crosses a file scope.
-    #
     work_queue: collections.deque[str | tuple[str, str]] = collections.deque(
         args
     )
-
-    # Active circular dependency path stack (mimics the recursive call stack)
     active_path: list[str] = []
 
     def detect_path_cycle(item: str, abs_path: str) -> bool:
@@ -650,11 +591,8 @@ def expand_args_from_disk(
     while work_queue:
         item = work_queue.popleft()
 
-        # Handle pop marker to unwind active path scope
         if isinstance(item, tuple) and item[0] == "POP_MARKER":
             pop_path = item[1]
-
-            # Consistency checks for safety.
             assert (
                 active_path
             ), f"Unexpected POP_MARKER for {item[1]} with empty stack!"
@@ -666,33 +604,31 @@ def expand_args_from_disk(
 
         assert isinstance(item, str)
 
-        # Handle --env-file <path> for Rust actions
-        if item == "--env-file":
-            # If this is the final --env-file, just append it as-is to the output.
-            # The command-line is likely broken, but should be reported.
-            if not work_queue:
-                expanded.append(item)
-                continue
+        # Handle --env-file <path> and --env-file=<path> for Rust actions
+        is_eq_env_file = item.startswith("--env-file=")
+        if item == "--env-file" or is_eq_env_file:
+            if is_eq_env_file:
+                env_path = item.removeprefix("--env-file=")
+                preserved_args: tuple[str, ...] = (item,)
+            else:
+                if not work_queue:
+                    expanded.append(item)
+                    continue
 
-            env_path = work_queue.popleft()
+                raw_env_path = work_queue.popleft()
+                if not isinstance(raw_env_path, str):
+                    work_queue.appendleft(item)
+                    work_queue.appendleft(raw_env_path)
+                    continue
 
-            # If the --env-file is followed by a POP_MARKER, swap them in the
-            # queue and loop again to simplify processing.
-            if not isinstance(env_path, str):
-                # --env-file POP_MARKER ... => POP_MARKER --env-file ...
-                work_queue.appendleft(item)
-                work_queue.appendleft(env_path)
-                continue
+                env_path = raw_env_path
+                preserved_args = (item, env_path)
 
-            assert isinstance(env_path, str)  # for mypy
             normalized_path = _normalize_path(env_path)
             abs_path = os.path.join(execroot, normalized_path)
 
-            # Tricky case: '@path1' where path1 contains '--env-file path1'
-            # This is a path cycle, keep the --env-file <path> in the output
-            # for debugging after the warning (which will include the cycle).
             if detect_path_cycle(env_path, abs_path):
-                expanded += [item, env_path]
+                expanded.extend(preserved_args)
                 continue
 
             if os.path.isfile(abs_path):
@@ -704,20 +640,14 @@ def expand_args_from_disk(
                     warnings.append(
                         f"Failed to read env file {env_path} from disk: {e}"
                     )
-                    expanded += [
-                        item,
-                        env_path,
-                    ]  # Keep --env-file <path> in output.
+                    expanded.extend(preserved_args)
             else:
                 warnings.append(
                     f"Rust environment file {env_path} was not found on disk. "
                     f"This script requires build outputs to expand arguments. "
                     f"Please build the target first (using 'fx build') and re-run this script."
                 )
-                expanded += [
-                    item,
-                    env_path,
-                ]  # Keep --env-file <path> in output.
+                expanded.extend(preserved_args)
             continue
 
         # Handle @path response files recursively
@@ -726,34 +656,33 @@ def expand_args_from_disk(
             normalized_path = _normalize_path(path)
             abs_path = os.path.join(execroot, normalized_path)
 
-            # Detect path cycles, keep the last @path in the output for debugging
             if detect_path_cycle(item, abs_path):
                 expanded.append(item)
                 continue
 
             if os.path.isfile(abs_path):
                 try:
-                    # Read the response file, assume content is shell quoted
-                    # as that's what most tools expect (though there is no
-                    # standard for that), and that it can contain multiple
-                    # arguments per line.
+                    is_multiline = _is_multiline_response_file(
+                        normalized_path, is_rust_action
+                    )
                     with open(abs_path, "r") as f:
                         nested_args = []
-                        for line in f:
-                            line = line.strip()
-                            if line:
-                                nested_args.extend(shlex.split(line))
+                        for raw_line in f:
+                            if is_multiline:
+                                line = raw_line.rstrip("\r\n")
+                                if line:
+                                    nested_args.append(line)
+                            else:
+                                line = raw_line.strip()
+                                if line:
+                                    nested_args.extend(shlex.split(line))
 
-                    # Prepend POP_MARKER and nested args in original order
                     work_queue.appendleft(("POP_MARKER", abs_path))
                     for nested_arg in reversed(nested_args):
                         work_queue.appendleft(nested_arg)
-
-                    # Save path in stack.
                     active_path.append(abs_path)
                     continue
                 except OSError as e:
-                    # Something went wrong, keep @path for debugging.
                     warnings.append(
                         f"Failed to read parameter file {item} from disk: {e}"
                     )
@@ -763,8 +692,6 @@ def expand_args_from_disk(
                     f"This script requires build outputs to expand arguments. "
                     f"Please build the target first (using 'fx build') and re-run this script."
                 )
-        # Either a normal item, or something went wrong in the @path
-        # case, and we keep it for debugging the issue.
         expanded.append(item)
 
     return ArgumentsExpansionResult(
@@ -775,141 +702,315 @@ def expand_args_from_disk(
 ##############################################################################################
 ##############################################################################################
 #####
-#####    C Q U E R I E S   F O R   B U I L D   F L A G S   I N F O
+#####    C Q U E R I E S   F O R   R E S P O N S E   F I L E   C O N T E N T S
 #####
 
-# Path to the .cquery file used by query_build_flags_from_bazel.
+# Path to the .cquery file used by query_response_file_contents_from_bazel.
 _EXPAND_BUILD_ARGS_JSON_CQUERY_PATH = os.path.join(
     _SCRIPT_DIR, "../starlark/expand_build_args_json.cquery"
 )
 
+_AQUERY_ONLY_FUNCS = frozenset(("mnemonic", "inputs", "outputs"))
 
-def query_build_flags_from_bazel(
-    final_build_flags_labels: set[str],
+
+def _skip_quoted(expr: str, idx: int) -> int:
+    """Advance past a single- or double-quoted string literal in `expr`."""
+    quote = expr[idx]
+    idx += 1
+    while idx < len(expr):
+        if expr[idx] == "\\" and idx + 1 < len(expr):
+            idx += 2
+            continue
+        if expr[idx] == quote:
+            return idx + 1
+        idx += 1
+    return idx
+
+
+def _unwrap_aquery_target_expr(expr: str) -> str:
+    """Strips aquery-only `mnemonic`/`inputs`/`outputs` wrappers for cquery."""
+    s = expr.strip()
+    n = len(s)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        ch = s[i]
+        if ch in ("'", '"'):
+            end = _skip_quoted(s, i)
+            out.append(s[i:end])
+            i = end
+            continue
+
+        prev_is_ident = i > 0 and (s[i - 1].isalnum() or s[i - 1] in "_:/-.")
+        arg_start: int | None = None
+        if not prev_is_ident:
+            for func in _AQUERY_ONLY_FUNCS:
+                if s.startswith(func, i):
+                    j = i + len(func)
+                    while j < n and s[j].isspace():
+                        j += 1
+                    if j < n and s[j] == "(":
+                        arg_start = j + 1
+                        break
+
+        if arg_start is None:
+            out.append(ch)
+            i += 1
+            continue
+
+        j = arg_start
+        while j < n and s[j].isspace():
+            j += 1
+
+        if j < n and s[j] in ("'", '"'):
+            j = _skip_quoted(s, j)
+        else:
+            while j < n and s[j] not in (",", ")"):
+                j += 1
+
+        while j < n and s[j].isspace():
+            j += 1
+
+        if j >= n or s[j] != ",":
+            out.append(ch)
+            i += 1
+            continue
+
+        inner_start = j + 1
+        j = inner_start
+        depth = 1
+        while j < n and depth > 0:
+            if s[j] in ("'", '"'):
+                j = _skip_quoted(s, j)
+                continue
+            if s[j] == "(":
+                depth += 1
+            elif s[j] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+
+        if depth != 0:
+            out.append(ch)
+            i += 1
+            continue
+
+        inner_unwrapped = _unwrap_aquery_target_expr(s[inner_start:j])
+        call_end = j + 1
+        if i == 0 and call_end == n:
+            return inner_unwrapped
+        out.append(f"({inner_unwrapped})")
+        i = call_end
+
+    return "".join(out)
+
+
+def _quote_query_label(label: str) -> str:
+    """Quote a label as a single Bazel query word (safe for `+` in names)."""
+    if "'" not in label:
+        return f"'{label}'"
+    if '"' not in label:
+        return f'"{label}"'
+    raise ValueError(
+        f"Cannot quote Bazel label for query, it contains both ' and \": {label}"
+    )
+
+
+def _run_response_content_cquery(
+    cquery_expr: str,
     bazel_launcher: build_utils.BazelLauncher,
-    config_args: list[str],
-) -> ResolvedBuildArgsMap:
-    """Runs cquery to fetch custom build flags statically.
+    config_args: Sequence[str],
+    result: ResponseFileContentMap,
+) -> None:
+    cquery_file = os.path.realpath(_EXPAND_BUILD_ARGS_JSON_CQUERY_PATH)
+    print("Running cquery for response files flags ...", file=sys.stderr)
+    cquery_args = [
+        "--output=starlark",
+        f"--starlark:file={cquery_file}",
+        "--consistent_labels",
+    ]
+    cquery_args.extend(config_args)
+    cquery_args.append(cquery_expr)
 
-    This takes as input a ParseAqueryOutput value and uses it to perform a number
-    of Bazel cqueries to compute ResolvedBuildArgsFlags values.
+    ret = bazel_launcher.run_query("cquery", cquery_args, ignore_errors=False)
+    if ret.returncode != 0:
+        raise RuntimeError(f"Error running bazel cquery:\n\n{ret.stderr}\n")
 
-    Args:
-        final_build_flags_labels: The labels of the _compute_final_build_flags() target that
-            will be queries for their provider information by this function. E.g. the result
-            of ParsedAqueryResult.get_final_build_flags_target_labels().
+    for line in ret.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                data = json.loads(line)
+                if data:
+                    result.update_from_json(data)
+            except json.JSONDecodeError as e:
+                raise RuntimeError(
+                    f"Error parsing JSON line: {line}, error: {e}"
+                ) from e
 
-        bazel_launcher: The BazelLauncher instance used to invoke bazel.
-        config_args: Extra configuration-specific flags (like --config) to pass to cquery.
 
-    Returns:
-        A ResolvedBuildArgsMap value.
-    Raises:
-        RuntimeError if there is a problem calling bazel cquery.
+def _is_non_primary_config_dir(config_dir: str) -> bool:
+    return (
+        "-ST-" in config_dir
+        or "-exec-" in config_dir
+        or config_dir.endswith("-exec")
+    )
+
+
+def query_response_file_contents_from_bazel(
+    response_paths: Collection[str],
+    bazel_launcher: build_utils.BazelLauncher,
+    config_args: Sequence[str],
+    bazel_target: str | None = None,
+    response_path_targets: Mapping[str, str] | None = None,
+) -> ResponseFileContentMap:
+    """Runs cquery to fetch exact `ResponseFileContentInfo` maps statically.
+
+    When all referenced response files belong to the primary (non-transitioned,
+    non-exec) configuration, queries only their direct provider labels via
+    `set(...)`. When any path belongs to a `-ST-` transitioned or `-exec-`
+    configuration (or when direct `set(...)` fails or leaves any path
+    unresolved), queries
+    `filter("[.](build_flags|final_build_flags)$", deps(<target>))` so exact
+    transitioned/exec `File.path` entries are returned without colliding with
+    the primary configuration.
     """
-    flags_map = ResolvedBuildArgsMap()
-    if final_build_flags_labels:
-        cquery_expr = f"set({' '.join(sorted(final_build_flags_labels))})"
-        cquery_file = os.path.realpath(_EXPAND_BUILD_ARGS_JSON_CQUERY_PATH)
+    result = ResponseFileContentMap()
+    if not response_paths:
+        return result
 
-        print("Running cquery for response files flags ...", file=sys.stderr)
-        cquery_args = [
-            "--output=starlark",
-            f"--starlark:file={cquery_file}",
-            "--consistent_labels",
-        ]
-        cquery_args.extend(config_args)
-        cquery_args.append(cquery_expr)
-
-        ret = bazel_launcher.run_query(
-            "cquery", cquery_args, ignore_errors=False
+    direct_labels: set[str] = set()
+    needs_deps_query = False
+    for path in response_paths:
+        target_label = (
+            response_path_targets.get(path)
+            if response_path_targets is not None
+            else None
         )
-        if ret.returncode != 0:
-            raise RuntimeError(f"Error running bazel cquery:\n\n{ret.stderr}\n")
+        inferred = infer_provider_label_from_response_path(
+            path, target_label=target_label
+        )
+        if inferred is None:
+            needs_deps_query = True
+            continue
+        label, config_dir = inferred
+        if _is_non_primary_config_dir(config_dir):
+            needs_deps_query = True
+        else:
+            direct_labels.add(label)
 
-        cquery_output = ret.stdout
+    if needs_deps_query and bazel_target is not None:
+        unwrapped = _unwrap_aquery_target_expr(bazel_target)
+        _run_response_content_cquery(
+            f'filter("[.](build_flags|final_build_flags)$", deps(({unwrapped})))',
+            bazel_launcher,
+            config_args,
+            result,
+        )
+        return result
 
-        for line in cquery_output.splitlines():
-            line = line.strip()
-            if line.startswith("{") and line.endswith("}"):
-                try:
-                    data = json.loads(line)
-                    if data:  # Ignore empty objects returned by the cquery
-                        flags = ResolvedBuildArgsFlags.from_json(data)
-                        flags_map[flags.label] = flags
-                except json.JSONDecodeError as e:
-                    raise RuntimeError(
-                        f"Error parsing JSON line: {line}, error: {e}"
-                    )
-    return flags_map
+    direct_query_failed = False
+    if direct_labels:
+        quoted_labels = " ".join(
+            _quote_query_label(label) for label in sorted(direct_labels)
+        )
+        try:
+            _run_response_content_cquery(
+                f"set({quoted_labels})",
+                bazel_launcher,
+                config_args,
+                result,
+            )
+        except RuntimeError:
+            if bazel_target is None:
+                raise
+            direct_query_failed = True
+
+    # Fallback when direct label inference failed or missed any path (e.g.,
+    # target names containing '/' such as subtarget paths).
+    if bazel_target is not None and (
+        direct_query_failed
+        or any(
+            result.lookup_file(p) is None and result.lookup_env_file(p) is None
+            for p in response_paths
+        )
+    ):
+        unwrapped = _unwrap_aquery_target_expr(bazel_target)
+        _run_response_content_cquery(
+            f'filter("[.](build_flags|final_build_flags)$", deps(({unwrapped})))',
+            bazel_launcher,
+            config_args,
+            result,
+        )
+
+    return result
 
 
-def expand_args_with_build_args_map(
-    args: list[str],
-    env_vars: dict[str, str],
-    response_files_map: ResponseFileMap,
-    build_args_map: ResolvedBuildArgsMap,
+def expand_args_with_response_contents(
+    args: Sequence[str],
+    env_vars: Mapping[str, str],
+    response_contents: ResponseFileContentMap,
 ) -> ArgumentsExpansionResult:
-    """Expand command line arguments without touching the filesystem.
-
-    This function is similar to expand_args_from_disk() except that it will not read any
-    file from disk. Instead, it relies on a BuildArgsMap to provide the collected final
-    BuildFlagsInfo provider values, and map the response files that appear in the input
-    arguments to the corresponding flags.
+    """Expand command line arguments statically using `ResponseFileContentInfo` maps.
 
     Args:
         args: The raw command line arguments list to expand.
         env_vars: The dictionary of environment variables to use for expansion.
-        response_files_map: Pre-computed mapping of argument paths to Starlark targets and kinds.
-        build_args_map: A ResolvedBuildArgsMap value.
+        response_contents: Exact execpath -> flags/env map from cquery.
 
-    Result:
-        A ArgumentsExpansionResult containing:
-        - A new list of arguments with all custom build_flags response files expanded recursively.
-        - A list of resolved environment variables (e.g., "KEY=VALUE") from env files.
-        - A list of warning strings.
+    Returns:
+        An ArgumentsExpansionResult containing expanded args, env vars, and warnings.
     """
-    expanded = []
+    expanded: list[str] = []
     env_list = [f"{k}={v}" for k, v in env_vars.items()]
-    warnings = []
+    warnings: list[str] = []
+
     skip_next = False
     for i, arg in enumerate(args):
         if skip_next:
             skip_next = False
             continue
 
-        if arg == "--env-file" and i + 1 < len(args):
-            env_path = _normalize_path(args[i + 1])
-            res_target = response_files_map.get(env_path)
-            if res_target:
-                data = build_args_map.get(res_target.label)
-                if data is None:
-                    warnings.append(
-                        f"Could not resolve Rust env vars for {env_path} via cquery."
-                    )
-                else:
-                    env_list.extend(data.rustenv)
-            skip_next = True
+        is_eq_env_file = arg.startswith("--env-file=")
+        if is_eq_env_file or (arg == "--env-file" and i + 1 < len(args)):
+            if is_eq_env_file:
+                env_path = _normalize_path(arg.removeprefix("--env-file="))
+                preserved_args: tuple[str, ...] = (arg,)
+            else:
+                env_path = _normalize_path(args[i + 1])
+                preserved_args = (arg, args[i + 1])
+                skip_next = True
+
+            resolved_env = response_contents.lookup_env_file(env_path)
+            if resolved_env is not None:
+                env_list.extend(resolved_env)
+            elif is_build_flags_env_path(env_path):
+                warnings.append(
+                    f"Could not resolve Rust env vars for {env_path} via cquery."
+                )
+                expanded.extend(preserved_args)
+            else:
+                warnings.append(
+                    f"Environment file {env_path} cannot be expanded with queries."
+                )
+                expanded.extend(preserved_args)
             continue
 
         if arg.startswith("@"):
             path = _normalize_path(arg[1:])
-            res_target = response_files_map.get(path)
-            if not res_target:
-                expanded.append(arg)
-                warnings.append(
-                    f"Standard parameter file {arg} cannot be expanded with queries. "
-                )
-                continue
-
-            data = build_args_map.get(res_target.label)
-            if data:
-                flags = data.get_flags_for(res_target.kind)
-                expanded.extend(flags)
-            else:
+            resolved_flags = response_contents.lookup_file(path)
+            if resolved_flags is not None:
+                expanded.extend(resolved_flags)
+            elif is_build_flags_response_path(path):
                 expanded.append(arg)
                 warnings.append(
                     f"Could not resolve flags for custom response file {arg} via cquery."
+                )
+            else:
+                expanded.append(arg)
+                warnings.append(
+                    f"Standard parameter file {arg} cannot be expanded with queries. "
                 )
         else:
             expanded.append(arg)

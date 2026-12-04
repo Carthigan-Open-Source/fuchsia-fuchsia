@@ -668,9 +668,10 @@ consequences across the `build_flags()` implementation:
   - `BuildFlagsListInfo` exposes two representations of those arguments:
     `extra_cpp_link_items` (mixing `str` flags and `File` objects written via
     `Args.add_all()` so Bazel preserves execution-time RBE path mapping) and
-    `extra_cpp_link_flags` (`list[str]` paths exported by
-    `expand_build_args_json.cquery` so `bazel_build_args.py` can reconstruct
-    linker commands statically without reading response files from disk).
+    `extra_cpp_link_flags` (`list[str]` paths used by
+    `_cc_response_file_internal` to populate `ResponseFileContentInfo`, and by
+    analysis tests). Static command reconstruction in `bazel_build_args.py`
+    queries `ResponseFileContentInfo` via `expand_build_args_json.cquery`.
 
 - **Manual `deps` / `dynamic_deps` deduplication (`existing_deps`,
   `existing_dynamic_deps`)**:
