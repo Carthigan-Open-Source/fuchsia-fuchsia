@@ -4,38 +4,50 @@
 
 #include "src/storage/volume_image/serialization/schema.h"
 
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <streambuf>
 #include <string>
+#include <system_error>
 
 #include "src/storage/volume_image/utils/path.h"
 
 namespace storage::volume_image {
 
-// Path to where the schema leaves. Left to be injected by a compile time definition.
+// Path to where the schema lives. Left to be injected by a compile time definition.
 static constexpr char kPath[] = STORAGE_VOLUME_IMAGE_SCHEMA_PATH;
 
 std::string GetSchema(Schema schema) {
-  std::ifstream file;
-  std::string base_path = GetBasePath();
-
+  const char* filename = nullptr;
   switch (schema) {
     case Schema::kVolumeDescriptor:
-      file.open(base_path.append(kPath).append("volume_descriptor.schema.json"));
-      return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+      filename = "volume_descriptor.schema.json";
+      break;
     case Schema::kAddressDescriptor:
-      file.open(base_path.append(kPath).append("address_descriptor.schema.json"));
-      return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+      filename = "address_descriptor.schema.json";
+      break;
     case Schema::kVolumeImage:
-      file.open(base_path.append(kPath).append("volume_image.schema.json"));
-      return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+      filename = "volume_image.schema.json";
+      break;
     case Schema::kBlobManifest:
-      file.open(base_path.append(kPath).append("blob_manifest.schema.json"));
-      return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+      filename = "blob_manifest.schema.json";
+      break;
     default:
       return std::string();
   }
+
+  // Bazel host tests stage host_test_data_files() relative to the current
+  // working directory (the test's runtime directory), whereas GN host tests
+  // place them next to the executable.
+  std::filesystem::path path = std::filesystem::path(kPath) / filename;
+  std::error_code ec;
+  if (!std::filesystem::exists(path, ec)) {
+    path = std::filesystem::path(GetBasePath()) / kPath / filename;
+  }
+
+  std::ifstream file(path);
+  return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
 }
 
 }  // namespace storage::volume_image
