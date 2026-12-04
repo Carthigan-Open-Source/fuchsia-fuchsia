@@ -253,6 +253,20 @@ fx_cc_library(
     visibility = ["//src/lib/android/bionic_compat:__pkg__"],
 )
 
+# Android liblog headers used by //src/lib/android/logging.
+# third_party/android/platform/system/logging has no BUILD.bazel file, so this
+# target is defined in the root package.
+fx_cc_library(
+    name = "android_liblog_headers",
+    hdrs = glob([
+        "third_party/android/platform/system/logging/liblog/include/**/*.h",
+    ]),
+    includes = [
+        "third_party/android/platform/system/logging/liblog/include",
+    ],
+    visibility = ["//src/lib/android/logging:__pkg__"],
+)
+
 # Perfetto .proto files used by //src/starnix/modules/perfetto_consumer/lib/perfetto.
 # third_party/perfetto has no Fuchsia BUILD.bazel file, so these filegroups give
 # Bazel packages root package labels without a slash.
