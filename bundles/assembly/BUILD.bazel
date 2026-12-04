@@ -3948,7 +3948,7 @@ assembly_input_bundle(
     name = "thread_lowpan",
     base_packages = [
         "//bundles/assembly/bazel_inputs/src/connectivity/lowpan/drivers/lowpan-ot-driver",
-        "//bundles/assembly/bazel_inputs/src/connectivity/lowpan/service:lowpanservice",
+        "//src/connectivity/lowpan/service:lowpanservice",
     ],
     core_shards = [
         "//src/connectivity/lowpan/service:meta/lowpanservice.core_shard.cml",

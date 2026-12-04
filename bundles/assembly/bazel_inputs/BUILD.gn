@@ -1253,10 +1253,7 @@ group("network_tun") {
 }
 
 group("thread_lowpan") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/connectivity/lowpan/drivers/lowpan-ot-driver",
-    "//bundles/assembly/bazel_inputs/src/connectivity/lowpan/service:lowpanservice",
-  ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/lowpan/drivers/lowpan-ot-driver" ]
 }
 
 group("wlan_policy") {

@@ -2,15 +2,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-# Kept in GN because `group("service")` (used by `//src/connectivity/lowpan`,
-# `//src/connectivity/lowpan/tests`, and
-# `//src/connectivity/lowpan/tools/lowpanctl/test`) depends on `:lowpanservice`
-# and `:bin` transitively links `rustc_dylib`
-# `//src/storage/lib/vfs/rust:vfs_dylib` via `//src/lib/fuchsia-component`.
-fuchsia_package("lowpanservice") {
-  deps = [ ":lowpanservice-cv2" ]
+# Kept in GN because `group("service")` (used by `//src/connectivity/lowpan`)
+# and
+# `//src/connectivity/lowpan/tests/thread-integration-tests/common/thread_test_package.gni`
+# still depend on `:lowpanservice`.
+bazel_fuchsia_package("lowpanservice") {
+  bazel_config = "fuchsia_platform"
 }
 
 group("service") {

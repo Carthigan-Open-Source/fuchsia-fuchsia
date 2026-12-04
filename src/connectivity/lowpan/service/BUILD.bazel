@@ -95,6 +95,12 @@ fx_component(
     deps = [":bin_packaged"],
 )
 
+fx_package(
+    name = "lowpanservice",
+    components = [":lowpanservice-cv2"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 fx_packaged_binary(
     name = "bin_test_packaged",
     testonly = True,
