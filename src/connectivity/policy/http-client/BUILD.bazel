@@ -12,6 +12,7 @@ load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_rust_lib",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -127,6 +128,13 @@ fx_component(
     deps = [":http_client_packaged_bin"],
 )
 
+fx_package(
+    name = "package",
+    package_name = "http-client",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 # @bazel2gn:raw_attribute:visibility = [ ":*" ]
 fx_component_manifest(
     name = "google_manifest",
@@ -146,6 +154,13 @@ fx_component(
     name = "google_component",
     compiled_manifest = ":google_manifest",
     deps = [":http_client_packaged_bin"],
+)
+
+fx_package(
+    name = "google_package",
+    package_name = "google-http-client",
+    components = [":google_component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 fuchsia_structured_config_rust_lib(
