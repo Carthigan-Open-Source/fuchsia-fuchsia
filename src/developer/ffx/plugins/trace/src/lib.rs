@@ -29,6 +29,7 @@ use term_grid::Grid;
 use termion::{color, style};
 
 mod direct;
+mod dump;
 mod process;
 mod progress_reader;
 mod upload;
@@ -413,6 +414,7 @@ impl FfxMain for TraceTool {
             TraceSubCommand::Stop(ref opts) => self.trace_stop(opts, writer).await,
             TraceSubCommand::Status(_) => self.trace_status(writer).await,
             TraceSubCommand::Upload(ref opts) => self.trace_upload(opts, writer).await,
+            TraceSubCommand::Dump(ref opts) => dump::run(opts, writer),
         }
     }
 }

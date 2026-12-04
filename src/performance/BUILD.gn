@@ -8,7 +8,6 @@ group("tools") {
   deps = [
     "perf-analyze",
     "trace2json",
-    "//src/developer/ffx/plugins/trace:fxtdump($host_toolchain)",
   ]
 }
 

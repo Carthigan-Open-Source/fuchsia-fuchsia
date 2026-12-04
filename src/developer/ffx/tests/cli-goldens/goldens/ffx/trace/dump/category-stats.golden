@@ -1,0 +1,48 @@
+{
+  "name": "category-stats",
+  "description": "Print information about the count and total size of each category",
+  "examples": [
+    "ffx trace dump category-stats trace.fxt"
+  ],
+  "flags": [
+    {
+      "kind": "Switch",
+      "optionality": "optional",
+      "long": "--help",
+      "short": null,
+      "description": "display usage information",
+      "hidden": false
+    },
+    {
+      "kind": "Switch",
+      "optionality": "optional",
+      "long": "--detailed",
+      "short": null,
+      "description": "if set, include a breakdown of the stats by name as well.",
+      "hidden": false
+    },
+    {
+      "kind": {
+        "Option": {
+          "arg_name": "limit"
+        }
+      },
+      "optionality": "optional",
+      "long": "--limit",
+      "short": null,
+      "description": "if set, only include the top `limit` entries.",
+      "hidden": false
+    }
+  ],
+  "notes": [],
+  "commands": [],
+  "positionals": [
+    {
+      "name": "input",
+      "description": "trace file to inspect.",
+      "optionality": "required",
+      "hidden": false
+    }
+  ],
+  "error_codes": []
+}

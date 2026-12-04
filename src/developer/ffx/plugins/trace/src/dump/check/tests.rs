@@ -8,6 +8,11 @@ use super::*;
 use fxt::blob::build_blob_record;
 use serde_json::{Value, json};
 
+/// Renders `report` as pretty-printed JSON (2-space indent).
+fn to_json_string(report: &CheckReport) -> String {
+    serde_json::to_string_pretty(report).unwrap()
+}
+
 // Full verbatim JSON snapshot pinning the complete report schema. Remaining
 // tests assert full-report equality by merging per-test deltas onto
 // `base_report_json()`.
@@ -36,7 +41,7 @@ const GOLDEN_CLEAN_TRACE: &str = r#"{
   }
 }"#;
 
-use crate::test_helpers::{
+use crate::dump::test_helpers::{
     STARNIX_NAME, STARNIX_PROVIDER_ID, buffer_full, magic, named_perfetto_blob, packet, pad,
     perfetto_blob, provider_info, provider_section,
 };
@@ -74,7 +79,7 @@ fn provider(report: &CheckReport, provider_id: u32) -> &ProviderStats {
 /// `schema_version` is not in the Python output, so both are checked
 /// separately.
 fn assert_matches_golden(report: &CheckReport, golden: &str) {
-    let mut actual: Value = serde_json::from_str(&report.to_json_string()).unwrap();
+    let mut actual: Value = serde_json::from_str(&to_json_string(&report)).unwrap();
     let fields = actual.as_object_mut().unwrap();
     assert_eq!(fields.remove("path"), Some(Value::Null));
     assert_eq!(fields.remove("schema_version"), Some(json!(SCHEMA_VERSION)));
@@ -126,7 +131,7 @@ fn merge_json(base: &mut Value, delta: Value) {
 /// Compares the full JSON report against `base_report_json()` with `delta`
 /// merged in, checking `path` and `schema_version` as well.
 fn assert_report_json(report: &CheckReport, delta: Value) {
-    let mut actual: Value = serde_json::from_str(&report.to_json_string()).unwrap();
+    let mut actual: Value = serde_json::from_str(&to_json_string(&report)).unwrap();
     let fields = actual.as_object_mut().unwrap();
     assert_eq!(fields.remove("path"), Some(Value::Null));
     assert_eq!(fields.remove("schema_version"), Some(json!(SCHEMA_VERSION)));
@@ -919,7 +924,7 @@ fn expect_providers_reports_missing_ones_as_unusable() {
 fn unusable_report_has_zeroed_fields_and_single_reason() {
     let path = "/tmp/dir/trace.fxt.gz";
     let report = CheckReport::unusable(path, format!("{path}: cannot read"));
-    let json: Value = serde_json::from_str(&report.to_json_string()).unwrap();
+    let json: Value = serde_json::from_str(&to_json_string(&report)).unwrap();
     assert_eq!(json["verdict"], "UNUSABLE");
     assert_eq!(json["reasons"], json!([format!("{path}: cannot read")]));
     assert_eq!(json["path"], path);
@@ -1657,7 +1662,7 @@ fn blobs_built_by_fxt_crate_split_at_4096_bytes_are_clean() {
 #[test]
 fn json_keys_match_fxt_check_order() {
     let report = check(&trace(&[buffer_full(7), perfetto_blob(&packet(5))]));
-    let json = report.to_json_string();
+    let json = to_json_string(&report);
     assert_eq!(
         keys_at_indent(&json, 2),
         [
@@ -1704,7 +1709,7 @@ fn json_keys_match_fxt_check_order() {
 fn path_is_reported() {
     let report = check_bytes(&trace(&[]), Some("-"), NO_EXPECTED_PROVIDERS);
     assert_eq!(report.path(), Some("-"));
-    let json: Value = serde_json::from_str(&report.to_json_string()).unwrap();
+    let json: Value = serde_json::from_str(&to_json_string(&report)).unwrap();
     assert_eq!(json["path"], "-");
 }
 
@@ -1752,7 +1757,7 @@ fn any_truncation_or_bit_flip_is_handled_without_panic() {
         assert!(report.perfetto().dropped_blobs() <= report.perfetto().malformed_blobs());
         assert!(report.perfetto().corrupt_offsets().len() <= MAX_LISTED_OFFSETS);
         assert_eq!(report.verdict() == Verdict::Clean, report.reasons().is_empty());
-        serde_json::from_str::<Value>(&report.to_json_string()).unwrap();
+        serde_json::from_str::<Value>(&to_json_string(&report)).unwrap();
     };
     for data in &inputs {
         for len in 0..=data.len() {

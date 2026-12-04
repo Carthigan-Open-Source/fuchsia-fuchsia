@@ -1,0 +1,21 @@
+{
+  "name": "dump",
+  "description": "Inspect a trace file on the host.",
+  "examples": [],
+  "flags": [
+    {
+      "kind": "Switch",
+      "optionality": "optional",
+      "long": "--help",
+      "short": null,
+      "description": "display usage information",
+      "hidden": false
+    }
+  ],
+  "notes": [
+    "These commands read a trace file on the host and don't need a target."
+  ],
+  "commands": [],
+  "positionals": [],
+  "error_codes": []
+}

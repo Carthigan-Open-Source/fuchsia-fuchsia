@@ -43,6 +43,7 @@ pub enum TraceSubCommand {
     Status(Status),
     Symbolize(Symbolize),
     Upload(Upload),
+    Dump(Dump),
     // More commands including `record` and `convert` to follow.
 }
 
@@ -159,6 +160,99 @@ pub struct Upload {
     /// GCS bucket to upload the trace file to.
     #[argh(option)]
     pub bucket: Option<String>,
+}
+
+#[derive(ArgsInfo, FromArgs, PartialEq, Clone, Debug)]
+/// Inspect a trace file on the host.
+#[argh(
+    subcommand,
+    name = "dump",
+    note = "These commands read a trace file on the host and don't need a target."
+)]
+pub struct Dump {
+    #[argh(subcommand)]
+    pub sub_cmd: DumpSubCommand,
+}
+
+#[derive(ArgsInfo, FromArgs, PartialEq, Clone, Debug)]
+#[argh(subcommand)]
+pub enum DumpSubCommand {
+    Data(DumpData),
+    CategoryStats(DumpCategoryStats),
+    Fidl(DumpFidl),
+    Check(DumpCheck),
+}
+
+#[derive(ArgsInfo, FromArgs, PartialEq, Clone, Debug)]
+#[argh(
+    subcommand,
+    name = "data",
+    description = "Dump a human readable view of the trace",
+    example = "ffx trace dump data trace.fxt --strict"
+)]
+pub struct DumpData {
+    /// trace file to dump.
+    #[argh(positional)]
+    pub input: String,
+
+    /// if set, report the first invalid record as an error instead of a warning.
+    #[argh(switch)]
+    pub strict: bool,
+}
+
+#[derive(ArgsInfo, FromArgs, PartialEq, Clone, Debug)]
+#[argh(
+    subcommand,
+    name = "category-stats",
+    description = "Print information about the count and total size of each category",
+    example = "ffx trace dump category-stats trace.fxt"
+)]
+pub struct DumpCategoryStats {
+    /// trace file to inspect.
+    #[argh(positional)]
+    pub input: String,
+
+    /// if set, include a breakdown of the stats by name as well.
+    #[argh(switch)]
+    pub detailed: bool,
+
+    /// if set, only include the top `limit` entries.
+    #[argh(option)]
+    pub limit: Option<usize>,
+}
+
+#[derive(ArgsInfo, FromArgs, PartialEq, Clone, Debug)]
+#[argh(
+    subcommand,
+    name = "fidl",
+    description = "Print information about the FIDL messages in the trace",
+    example = "ffx trace dump fidl trace.fxt"
+)]
+pub struct DumpFidl {
+    /// trace file to inspect.
+    #[argh(positional)]
+    pub input: String,
+}
+
+#[derive(ArgsInfo, FromArgs, PartialEq, Clone, Debug)]
+#[argh(
+    subcommand,
+    name = "check",
+    description = "Report trace data that is lost or that trace_processor can't see",
+    example = "ffx trace dump check trace.fxt.zst --expect-providers starnix_kernel.cm",
+    note = "The trace may be a .fxt file, a zstd- or gzip-compressed one, or - for stdin. \
+Put - after `--` (`ffx trace dump check -- -`), since a bare - reads as an option.",
+    error_code(0, "the trace is CLEAN"),
+    error_code(1, "the trace is TRUNCATED or UNUSABLE (including when it can't be read)")
+)]
+pub struct DumpCheck {
+    /// trace file to check, or - to read stdin.
+    #[argh(positional, arg_name = "trace")]
+    pub input: String,
+
+    /// comma-separated provider names that must be present.
+    #[argh(option)]
+    pub expect_providers: Option<String>,
 }
 
 #[derive(ArgsInfo, FromArgs, PartialEq, Clone, Debug)]
@@ -519,5 +613,95 @@ mod tests {
 
         let default_stop = Stop::from_args(&["stop"], &[]).unwrap();
         assert!(!default_stop.compressed);
+    }
+
+    fn parse_dump(args: &[&str]) -> Result<DumpSubCommand, argh::EarlyExit> {
+        Dump::from_args(&["dump"], args).map(|dump| dump.sub_cmd)
+    }
+
+    fn parse_check(args: &[&str]) -> DumpCheck {
+        match parse_dump(args) {
+            Ok(DumpSubCommand::Check(check)) => check,
+            Ok(other) => panic!("{args:?} parsed as {other:?}"),
+            Err(early_exit) => panic!("{args:?}: {}", early_exit.output),
+        }
+    }
+
+    #[test]
+    fn test_dump_data_args() {
+        assert_eq!(
+            parse_dump(&["data", "t.fxt"]),
+            Ok(DumpSubCommand::Data(DumpData { input: "t.fxt".to_owned(), strict: false }))
+        );
+        assert_eq!(
+            parse_dump(&["data", "t.fxt", "--strict"]),
+            Ok(DumpSubCommand::Data(DumpData { input: "t.fxt".to_owned(), strict: true }))
+        );
+    }
+
+    #[test]
+    fn test_dump_category_stats_args() {
+        assert_eq!(
+            parse_dump(&["category-stats", "t.fxt", "--detailed", "--limit", "5"]),
+            Ok(DumpSubCommand::CategoryStats(DumpCategoryStats {
+                input: "t.fxt".to_owned(),
+                detailed: true,
+                limit: Some(5),
+            }))
+        );
+        assert_eq!(
+            parse_dump(&["category-stats", "t.fxt"]),
+            Ok(DumpSubCommand::CategoryStats(DumpCategoryStats {
+                input: "t.fxt".to_owned(),
+                detailed: false,
+                limit: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn test_dump_fidl_args() {
+        assert_eq!(
+            parse_dump(&["fidl", "t.fxt"]),
+            Ok(DumpSubCommand::Fidl(DumpFidl { input: "t.fxt".to_owned() }))
+        );
+    }
+
+    #[test]
+    fn test_dump_check_args() {
+        assert_eq!(
+            parse_check(&["check", "t.fxt"]),
+            DumpCheck { input: "t.fxt".to_owned(), expect_providers: None }
+        );
+        assert_eq!(
+            parse_check(&["check", "--expect-providers", " a, b", "t.fxt"]),
+            DumpCheck { input: "t.fxt".to_owned(), expect_providers: Some(" a, b".to_owned()) }
+        );
+    }
+
+    #[test]
+    fn test_dump_check_reads_stdin_after_double_dash() {
+        assert_eq!(parse_check(&["check", "--", "-"]).input, "-");
+        assert_eq!(parse_check(&["check", "--expect-providers", "a", "--", "-"]).input, "-");
+    }
+
+    #[test]
+    fn test_dump_usage_errors() {
+        for args in [
+            &[][..],
+            &["dump", "t.fxt"],
+            &["data"],
+            &["check"],
+            &["check", "--format", "json", "t.fxt"],
+            &["check", "--bogus-flag", "t.fxt"],
+            &["check", "t.fxt", "t.fxt"],
+            &["check", "t.fxt", "--expect-providers"],
+            &["check", "--expect-providers=a", "t.fxt"],
+            &["check", "--expect-providers", "a", "--expect-providers", "b", "t.fxt"],
+            &["category-stats", "t.fxt", "--limit", "many"],
+        ] {
+            let early_exit = parse_dump(args).expect_err(&format!("{args:?} parsed"));
+            assert_eq!(early_exit.status, Err(()), "{args:?}");
+        }
     }
 }

@@ -372,14 +372,6 @@ impl CheckReport {
         providers
     }
 
-    /// Renders the report as pretty-printed JSON (2-space indent), without a
-    /// trailing newline.
-    pub fn to_json_string(&self) -> String {
-        // Serializing plain structs, strings and integers to a String can't
-        // fail.
-        serde_json::to_string_pretty(self).expect("CheckReport is always serializable")
-    }
-
     fn set_verdict(&mut self) {
         let mut unusable = false;
         let mut truncated = false;

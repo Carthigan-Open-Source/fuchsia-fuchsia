@@ -5,7 +5,6 @@
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
 load("//build/bazel/rules/idk:idk_ffx_tool.bzl", "idk_ffx_tool")
-load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/tools/json_merge:json_merge.bzl", "json_merge")
 
@@ -16,40 +15,6 @@ json_merge(
     srcs = ["data/config.json"],
     minify = True,
     visibility = ["//src/developer/ffx:__pkg__"],
-)
-
-# The fxtdump host tool, which `ffx trace dump` will replace.
-rustc_binary(
-    name = "fxtdump",
-    srcs = [
-        "src/dump/check.rs",
-        "src/dump/check/tests.rs",
-        "src/dump/check_command.rs",
-        "src/dump/records.rs",
-        "src/dump/test_helpers.rs",
-        "src/dump/trace_input.rs",
-    ],
-    crate_root = "src/dump/records.rs",
-    edition = "2024",
-    link_deps = ["//third_party/zstd"],
-    target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = [
-        "//src/performance/lib/fxt/rust",
-        "//third_party/rust_crates/forks/prettytable-rs:prettytable",
-        "//third_party/rust_crates/vendor:anyhow",
-        "//third_party/rust_crates/vendor:argh",
-        "//third_party/rust_crates/vendor:flate2",
-        "//third_party/rust_crates/vendor:serde",
-        "//third_party/rust_crates/vendor:serde_json",
-        "//third_party/rust_crates/vendor:zstd",
-    ],
-)
-
-host_rustc_test(
-    name = "fxtdump_test",
-    crate = ":fxtdump",
-    link_deps = ["//third_party/zstd"],
-    deps = ["//third_party/rust_crates/vendor:tempfile"],
 )
 
 rustc_library(
@@ -69,6 +34,13 @@ rustc_library(
     name = "ffx_trace",
     srcs = [
         "src/direct.rs",
+        "src/dump.rs",
+        "src/dump/check.rs",
+        "src/dump/check/tests.rs",
+        "src/dump/records.rs",
+        "src/dump/report.rs",
+        "src/dump/test_helpers.rs",
+        "src/dump/trace_input.rs",
         "src/lib.rs",
         "src/process.rs",
         "src/progress_reader.rs",
@@ -101,6 +73,7 @@ rustc_library(
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:async-fs",
         "//third_party/rust_crates/vendor:blocking",
+        "//third_party/rust_crates/vendor:flate2",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:hex",
         "//third_party/rust_crates/vendor:log",
@@ -108,6 +81,7 @@ rustc_library(
         "//third_party/rust_crates/vendor:sha2",
         "//third_party/rust_crates/vendor:term_grid",
         "//third_party/rust_crates/vendor:termion",
+        "//third_party/rust_crates/vendor:thiserror",
         "//third_party/rust_crates/vendor:zerocopy",
         "//third_party/rust_crates/vendor:zstd",
     ],

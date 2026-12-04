@@ -45,6 +45,11 @@ pub fn provider_trace(records: &[Vec<u8>]) -> Vec<u8> {
     data
 }
 
+/// A one-word record of reserved type 15, which can't be parsed.
+pub fn invalid_record() -> Vec<u8> {
+    words_bytes(&[(1 << 4) | 15])
+}
+
 /// Metadata record (type 0), provider info (metadata type 1).
 pub fn provider_info(provider_id: u32, name: &str) -> Vec<u8> {
     let body = pad(name.as_bytes());
@@ -123,4 +128,46 @@ pub fn write_temp(dir: &tempfile::TempDir, name: &str, contents: &[u8]) -> PathB
     let path = dir.path().join(name);
     std::fs::write(&path, contents).unwrap();
     path
+}
+
+/// Writes `provider_trace(records)` to `trace.fxt` in `dir` and returns its
+/// path.
+pub fn write_trace(dir: &tempfile::TempDir, records: &[Vec<u8>]) -> String {
+    write_temp(dir, "trace.fxt", &provider_trace(records)).to_str().unwrap().to_owned()
+}
+
+/// Event types for `event`.
+pub const INSTANT: u8 = 0;
+pub const DURATION_BEGIN: u8 = 2;
+
+/// An event record of `event_type` with an inline process, thread, category
+/// and name.
+pub fn event(event_type: u8, category: &str, name: &str) -> Vec<u8> {
+    let mut header = fxt::event::EventHeader::empty();
+    header.set_event_type(event_type);
+    header.set_category_ref(StringRefHeader::inline(category.len() as u16).bits());
+    header.set_name_ref(StringRefHeader::inline(name.len() as u16).bits());
+    let words = fxt::fxt_builder::FxtBuilder::new(header)
+        // Timestamp, process koid and thread koid.
+        .atom(1u64.to_le_bytes())
+        .atom(2u64.to_le_bytes())
+        .atom(3u64.to_le_bytes())
+        .atom(category)
+        .atom(name)
+        .build();
+    words_bytes(&words)
+}
+
+/// Records the parser returns: two `kernel:ipc` duration begins for `Open`,
+/// one for `Read`, a `ChannelMessage` one (which `fidl` ignores), a `gfx`
+/// instant and a buffer-full event.
+pub fn fixture_records() -> Vec<Vec<u8>> {
+    vec![
+        event(DURATION_BEGIN, "kernel:ipc", "Open"),
+        event(DURATION_BEGIN, "kernel:ipc", "Read"),
+        event(DURATION_BEGIN, "kernel:ipc", "Open"),
+        event(DURATION_BEGIN, "kernel:ipc", "ChannelMessage"),
+        event(INSTANT, "gfx", "Present"),
+        buffer_full(STARNIX_PROVIDER_ID),
+    ]
 }

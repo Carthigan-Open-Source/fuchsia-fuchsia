@@ -7,7 +7,7 @@
 use std::io::{self, BufRead, BufReader, Read};
 
 /// The path that selects stdin.
-pub const STDIN_PATH: &str = "-";
+const STDIN_PATH: &str = "-";
 
 /// The first bytes of a zstd frame (RFC 8878, magic number 0xFD2FB528).
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
@@ -232,7 +232,7 @@ fn decode_gzip(mut reader: impl BufRead, initial_cap: usize) -> io::Result<Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_helpers::{gzip, write_temp, zstd};
+    use crate::dump::test_helpers::{gzip, write_temp, zstd};
 
     /// Starts like an FXT trace: the magic number record.
     const FXT_BYTES: &[u8] = &[0x10, 0x00, 0x04, 0x46, 0x78, 0x54, 0x16, 0x00, 1, 2, 3, 4];

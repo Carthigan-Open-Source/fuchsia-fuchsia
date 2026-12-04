@@ -39,7 +39,6 @@ group("tools") {
 _host_tools = [
   "//build/tools/formatjson5",
   "//src/developer/debug/zxdb:zxdb",
-  "//src/developer/ffx/plugins/trace:fxtdump",
   "//src/developer/ffx/tools/speedtest/target:speedtest",
   "//src/diagnostics/triage:install",
   "//src/lib/chunked-compression:chunked-compress",

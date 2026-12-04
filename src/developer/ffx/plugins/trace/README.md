@@ -1,40 +1,57 @@
-A cli tool to inspect .fxt files
+# ffx trace
 
-Usage:
+`ffx trace` records traces on a target. See
+[Record traces](/docs/development/tools/ffx/workflows/record-traces.md).
 
+# ffx trace dump
 
-# Locating invalid records
+`ffx trace dump` inspects a trace file on the host, without a target. It has four
+subcommands: `data`, `check`, `category-stats` and `fidl`. The code is in
+[src/dump.rs](src/dump.rs) and [src/dump/](src/dump/).
+
+`check` reads raw, zstd- or gzip-compressed traces, or stdin. `data`, `category-stats` and
+`fidl` read only a raw .fxt file.
+
+Parse warnings go to stderr. Errors, including the first invalid record with
+`data --strict`, are reported by `ffx` and exit with a nonzero status.
+
+## Locating invalid records
+
 ```
 # e.g. to locate invalid records in a trace
-fx fxtdump dump trace.fxt --strict
+ffx trace dump data trace.fxt --strict
 ...
 ...
 0x0d9ffb40: Event(EventRecord { provider: Some(Provider { id: 61, name: "starnix_kernel.cm" }), timestamp: 935523250156, process: ProcessKoid(46458), thread: ThreadKoid(46460), category: "kmem_stats_a", name: "starnix:pager", args: [Arg { name: "name", value: String("write") }], payload: DurationEnd })
-ERROR couldn't parse string as utf-8
+Failed to read trace: invalid record at offset <offset>: couldn't parse string as utf-8
 ```
-Will get you the offset into the trace directly before where which we encountered a corrupted
-record.
 
-# Checking a trace for lost data
-`fxtdump check` walks the raw FXT records and reports data that was lost, including losses
+The last record printed is the one before the corrupted record, and the error gives the
+corrupted record's offset.
+
+## Checking a trace for lost data
+`ffx trace dump check` walks the raw FXT records and reports data that was lost, including losses
 that trace_processor drops without recording: provider buffer-full events, malformed or
 dropped Perfetto blobs, a corrupt or cut-off joined Perfetto stream, record size errors and
 large records that trace_processor misreads.
 
 ```
-fx fxtdump check <trace.fxt | -> [--format text|json] [--expect-providers a,b]
+ffx trace dump check [--expect-providers a,b] <trace.fxt | -- ->
 ```
 
 - The trace may be raw, zstd- or gzip-compressed. A path whose suffix (as in Python's
   `pathlib`, so not a file named just `.gz`) is `.zst` or `.gz` is always decoded as such;
   other paths and `-` (stdin) are sniffed by their magic bytes. A zstd stream may start with
-  a skippable frame.
-- `--expect-providers` lists provider names that must appear in the trace.
-- The exit status is 0 for CLEAN, 1 for TRUNCATED or UNUSABLE (also when the trace can't be
-  read), and 2 for usage errors.
+  a skippable frame. Put `-` after `--` (`ffx trace dump check -- -`), since a bare `-`
+  reads as an option.
+- `--expect-providers` lists provider names that must appear in the trace. Write it as
+  `--expect-providers a,b` (not `--expect-providers=a,b`) and give it only once; either
+  mistake is a usage error.
+- The exit status is 0 for CLEAN and 1 for TRUNCATED or UNUSABLE (also when the trace can't
+  be read). Usage errors also exit with 1, as for other `ffx` commands.
 
 ```
-$ fx fxtdump check empty_activity_trace.fxt
+$ ffx trace dump check empty_activity_trace.fxt
 ### FXT Check: TRUNCATED
 
 - File: `empty_activity_trace.fxt` (109546048 bytes, 2147374 records)
@@ -57,39 +74,6 @@ $ fx fxtdump check empty_activity_trace.fxt
 | perfetto trailing missing bytes | 9045 |
 ```
 
-`--format json` prints the same report for tools:
-
-```
-$ fx fxtdump check --format json calendar_cold.traced_trace.fxt.zst
-{
-  "path": "calendar_cold.traced_trace.fxt.zst",
-  "schema_version": 1,
-  "verdict": "CLEAN",
-  "reasons": [],
-  "file_bytes": 341552800,
-  "parsed_bytes": 341552800,
-  "records": 5985003,
-  ...
-  "providers": [
-    {
-      "provider_id": 36,
-      "name": "ktrace_provider",
-      "records": 4047715,
-      "bytes": 197298736,
-      "buffer_full_events": 0
-    },
-    ...
-  ],
-  "perfetto": {
-    "blobs": 48843,
-    ...
-    "packets": 33050,
-    ...
-    "status": "OK"
-  }
-}
-```
-
 Checker behavior:
 
 - stops at the first record whose size is zero or runs past the end of the trace (including
@@ -99,13 +83,12 @@ Checker behavior:
 - after a corrupt Perfetto frame, resyncs at the next blob that starts a packet, only to count
   further damage, so a cut-off last packet can be reported along with corruption;
 - rejects gzip headers with reserved flag bits, bad header CRCs (FHCRC), or file names/comments
-  longer than 65535 bytes as UNUSABLE;
-- options must be written `--format json` (not `--format=json`) and may be given only once;
-  either mistake is a usage error (exit 2).
+  longer than 65535 bytes as UNUSABLE.
 
-# Inspecting Trace Size
+## Inspecting trace size
+
 ```
-$ fx fxtdump category_stats trace.fxt
+$ ffx trace dump category-stats trace.fxt
 +-------------------+------------+---------+
 | Category          | Size       | Count   |
 +-------------------+------------+---------+
