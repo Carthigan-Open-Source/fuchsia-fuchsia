@@ -3,66 +3,69 @@
 // found in the LICENSE file.
 
 use crate::errors::FxfsError;
-use crate::lsm_tree::merge::Merger;
 use crate::object_handle::{ObjectHandle, ReadObjectHandle};
-use crate::object_store::data_object_handle::{
-    AllocatedRanges, DataObjectHandle, DataObjectState, FileExtent,
-};
-use crate::object_store::extent_record::{ExtentMode, ExtentValue};
+use crate::object_store::data_object_handle::{AllocatedRanges, DataObjectHandle, DataObjectState};
 use crate::object_store::object_record::{AttributeKey, FsverityMetadata, ObjectKey, ObjectValue};
 use crate::object_store::transaction::{AssocObj, Mutation};
-use crate::object_store::{
-    AttributeId, FxfsDataKey, LocalHandleOwner, RootDigest, VOLUME_DATA_KEY_ID,
-};
-use crate::round::round_down;
+use crate::object_store::{AttributeId, LocalHandleOwner, RootDigest};
+use crate::range::RangeExt;
 use anyhow::{Error, anyhow, bail, ensure};
 use fidl_fuchsia_io as fio;
 use fsverity_merkle::{
     FsVerityDescriptor, FsVerityDescriptorRaw, FsVerityHash, FsVerityHasher, FsVerityHasherOptions,
-    MerkleTreeBuilder, Sha256Hash, Sha512Hash,
+    MerkleTree, MerkleTreeBuilder, Sha256Hash, Sha512Hash,
 };
-use futures::TryStreamExt;
 use fxfs_trace::trace;
-use std::cmp::min;
-use std::ops::Range;
-use std::{fmt, mem};
+use storage_ptr_slice::PtrByteSlice;
 use storage_units::BlockSize;
+use zerocopy::FromBytes;
 
-/// Information needed to register an fsverity-enabled file with the block driver pager.
-pub struct FsverityDriverInfo {
-    /// Logical byte size of the file (`AttributeId::DATA`).
-    pub size: u64,
-    /// Allocated data extents (`AttributeId::DATA`), sorted by logical offset. Any unallocated
-    /// ranges within `0..size` are sparse zero-filled holes.
-    pub data_extents: Vec<FileExtent>,
-    /// Byte length of the on-disk fsverity metadata (`AttributeId::FSVERITY_MERKLE`), which is
-    /// block-aligned and starts at offset 0.
-    pub metadata_size: u64,
-    /// Allocated metadata extents (`AttributeId::FSVERITY_MERKLE`), sorted by logical offset and
-    /// contiguously covering `0..metadata_size`.
-    pub metadata_extents: Vec<FileExtent>,
-    /// Unwrapped 32-byte `FxfsCipher` key if the file is encrypted, or `None` if unencrypted.
-    pub raw_key: Option<[u8; 32]>,
+#[derive(Debug)]
+pub struct FsverityStateInner {
+    root_digest: RootDigest,
+    salt: Vec<u8>,
+    // TODO(b/309656632): This should store the entire merkle tree and not just the leaf nodes.
+    // Potentially store a pager-backed vmo instead of passing around a boxed array.
+    merkle_tree: Box<[u8]>,
 }
 
-impl Drop for FsverityDriverInfo {
-    fn drop(&mut self) {
-        if let Some(key) = &mut self.raw_key {
-            key.fill(0);
-            std::hint::black_box(key);
+impl FsverityStateInner {
+    pub fn new(root_digest: RootDigest, salt: Vec<u8>, merkle_tree: Box<[u8]>) -> Self {
+        Self { root_digest, salt, merkle_tree }
+    }
+
+    fn get_hasher_for_block_size(&self, block_size: BlockSize) -> FsVerityHasher {
+        match self.root_digest {
+            RootDigest::Sha256(_) => FsVerityHasher::Sha256(FsVerityHasherOptions::new(
+                self.salt.clone(),
+                block_size.get() as usize,
+            )),
+            RootDigest::Sha512(_) => FsVerityHasher::Sha512(FsVerityHasherOptions::new(
+                self.salt.clone(),
+                block_size.get() as usize,
+            )),
         }
     }
-}
 
-impl fmt::Debug for FsverityDriverInfo {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FsverityDriverInfo")
-            .field("size", &self.size)
-            .field("data_extents", &self.data_extents)
-            .field("metadata_size", &self.metadata_size)
-            .field("metadata_extents", &self.metadata_extents)
-            .field("encrypted", &self.raw_key.is_some())
-            .finish()
+    fn from_ptr_slice(
+        data: PtrByteSlice<'_>,
+        block_size: BlockSize,
+    ) -> Result<(Self, FsVerityHasher), Error> {
+        let descriptor = FsVerityDescriptor::new(data, block_size.get() as usize)
+            .map_err(|e| anyhow!(FxfsError::IntegrityError).context(e))?;
+
+        let root_digest = match descriptor.digest_algorithm() {
+            fio::HashAlgorithm::Sha256 => {
+                RootDigest::Sha256(descriptor.root_digest().try_into().unwrap())
+            }
+            fio::HashAlgorithm::Sha512 => RootDigest::Sha512(descriptor.root_digest().to_vec()),
+            _ => return Err(anyhow!(FxfsError::NotSupported).context("Unsupported hash algorithm")),
+        };
+        let hasher = descriptor.hasher();
+        let leaves =
+            descriptor.leaf_digests().map_err(|e| anyhow!(FxfsError::IntegrityError).context(e))?;
+
+        Ok((Self::new(root_digest, descriptor.salt().to_vec(), leaves.into_boxed_slice()), hasher))
     }
 }
 
@@ -71,10 +74,10 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         matches!(*self.state.lock(), DataObjectState::Verity(_))
     }
 
-    /// Sets `self.state` to `DataObjectState::VerityStarted`. Called at the top of `enable_verity`.
+    /// Sets `self.state` to DataObjectState::VerityStarted. Called at the top of `enable_verity`.
     /// If another caller has already started but not completed `enable_verity`, returns
-    /// `FxfsError::Unavailable`. If another caller has already completed `enable_verity`, returns
-    /// `FxfsError::AlreadyExists`.
+    /// FxfsError::Unavailable. If another caller has already completed `enable_verity`, returns
+    /// FxfsError::AlreadyExists.
     ///
     /// Note: This is called before `enable_verity` acquires its object transaction lock. Any
     /// ongoing transaction holding the object lock (such as `allocate`) will proceed to commit
@@ -82,12 +85,12 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
     /// will continue to update the preserved `AllocatedRanges` in case `enable_verity` fails.
     pub fn set_fsverity_state_started(&self) -> Result<(), Error> {
         let mut state = self.state.lock();
-        match mem::replace(&mut *state, DataObjectState::Standard(AllocatedRanges::empty())) {
+        match std::mem::replace(&mut *state, DataObjectState::Standard(AllocatedRanges::empty())) {
             DataObjectState::Standard(ranges) => {
                 *state = DataObjectState::VerityStarted(ranges);
                 Ok(())
             }
-            other @ DataObjectState::VerityStarted(_) => {
+            other @ (DataObjectState::VerityStarted(_) | DataObjectState::VerityPending(..)) => {
                 *state = other;
                 Err(anyhow!(FxfsError::Unavailable))
             }
@@ -98,104 +101,192 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         }
     }
 
-    /// Sets `self.state` to `Verity(descriptor)`.
+    /// Sets `self.state` to VerityPending. Must be called before `finalize_fsverity_state()`.
     ///
     /// # Panics
     ///
     /// Panics if the prior state was not `DataObjectState::VerityStarted(_)`.
-    pub fn finalize_fsverity_state(&self, descriptor: FsverityMetadata) {
+    pub fn set_fsverity_state_pending(&self, descriptor: FsverityStateInner) {
         let mut state = self.state.lock();
         let old_state =
-            mem::replace(&mut *state, DataObjectState::Standard(AllocatedRanges::empty()));
+            std::mem::replace(&mut *state, DataObjectState::Standard(AllocatedRanges::empty()));
         match old_state {
-            DataObjectState::VerityStarted(_) => {
-                *state = DataObjectState::Verity(descriptor);
+            DataObjectState::VerityStarted(ranges) => {
+                *state = DataObjectState::VerityPending(ranges, descriptor);
             }
+            _ => panic!("Cannot set verity pending state from {old_state:?}"),
+        }
+    }
+
+    /// Sets `self.state` to Verity.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the prior state was not `DataObjectState::VerityPending(..)`.
+    pub fn finalize_fsverity_state(&self) {
+        let mut state = self.state.lock();
+        let old_state =
+            std::mem::replace(&mut *state, DataObjectState::Standard(AllocatedRanges::empty()));
+        match old_state {
+            DataObjectState::VerityPending(_, inner) => *state = DataObjectState::Verity(inner),
             _ => panic!("Cannot finalize verity state from {old_state:?}"),
         }
     }
 
-    /// Reverts `self.state` from `VerityStarted` back to `Standard` if `enable_verity` fails or is
-    /// cancelled before committing.
+    /// Reverts `self.state` from `VerityStarted` or `VerityPending` back to `Standard` if
+    /// `enable_verity` fails or is cancelled before committing.
     fn reset_fsverity_state(&self) {
         let mut state = self.state.lock();
         let old_state =
-            mem::replace(&mut *state, DataObjectState::Standard(AllocatedRanges::empty()));
+            std::mem::replace(&mut *state, DataObjectState::Standard(AllocatedRanges::empty()));
         match old_state {
-            DataObjectState::VerityStarted(ranges) => {
+            DataObjectState::VerityStarted(ranges) | DataObjectState::VerityPending(ranges, _) => {
                 *state = DataObjectState::Standard(ranges);
             }
             other => *state = other,
         }
     }
 
-    /// Marks this handle as a verified file with `descriptor`.
+    /// Sets `self.state` directly to Verity without going through the entire state machine.
+    /// Used to set `self.state` on open of a verified file. The merkle tree data is
+    /// verified against the root digest here, and will return an error if the tree is not correct.
     ///
     /// # Panics
     ///
     /// Panics if the prior state was not `DataObjectState::Standard(_)`.
-    pub fn set_fsverity_state(&self, descriptor: FsverityMetadata) {
-        let mut state = self.state.lock();
-        assert!(matches!(*state, DataObjectState::Standard(_)));
-        *state = DataObjectState::Verity(descriptor);
-    }
-
-    /// Returns the fsverity `fio::VerificationOptions` and root hash for this file if it is
-    /// verified, or `Ok(None)` if it is not a verified file.
-    pub async fn get_descriptor(
-        &self,
-    ) -> Result<Option<(fio::VerificationOptions, Vec<u8>)>, Error> {
-        let metadata = match &*self.state.lock() {
-            DataObjectState::Verity(metadata) => metadata.clone(),
-            _ => return Ok(None),
-        };
-        match metadata {
+    pub async fn set_fsverity_state_some(&self, descriptor: FsverityMetadata) -> Result<(), Error> {
+        let (metadata, hasher) = match descriptor {
             FsverityMetadata::Internal(root_digest, salt) => {
-                let (hash_algorithm, root_hash) = match root_digest {
-                    RootDigest::Sha256(root_hash) => {
-                        (fio::HashAlgorithm::Sha256, root_hash.to_vec())
-                    }
-                    RootDigest::Sha512(root_hash) => (fio::HashAlgorithm::Sha512, root_hash),
-                };
-                Ok(Some((
-                    fio::VerificationOptions {
-                        hash_algorithm: Some(hash_algorithm),
-                        salt: Some(salt),
-                        ..Default::default()
-                    },
-                    root_hash,
-                )))
+                let merkle_tree = self
+                    .read_attr(AttributeId::FSVERITY_MERKLE)
+                    .await?
+                    .ok_or_else(|| anyhow!(FxfsError::Inconsistent))?;
+                let metadata = FsverityStateInner { root_digest, salt, merkle_tree };
+                let hasher = metadata.get_hasher_for_block_size(self.block_size());
+                (metadata, hasher)
             }
             FsverityMetadata::F2fs(verity_range) => {
-                let block_size = self.block_size();
-                ensure!(
-                    verity_range.end > verity_range.start
-                        && block_size.is_aligned(verity_range.start),
-                    FxfsError::Inconsistent
-                );
-                let descriptor_offset = round_down(verity_range.end - 1, block_size.get());
-                ensure!(descriptor_offset >= verity_range.start, FxfsError::Inconsistent);
-                let slice_end = (verity_range.end - descriptor_offset) as usize;
-                let mut buffer = self.allocate_buffer(block_size.get() as usize).await;
+                let expected_length = verity_range.length()? as usize;
+                let mut buffer = self
+                    .allocate_buffer(
+                        self.block_size().align_up(expected_length as u64).unwrap() as usize
+                    )
+                    .await;
                 let read = self
                     .handle
-                    .read_aligned(AttributeId::FSVERITY_MERKLE, descriptor_offset, buffer.as_mut())
+                    .read_aligned(AttributeId::FSVERITY_MERKLE, verity_range.start, buffer.as_mut())
                     .await?;
-                ensure!(read >= slice_end, FxfsError::Inconsistent);
-                let descriptor = FsVerityDescriptor::new(
-                    buffer.as_ptr_slice().subslice(0..slice_end),
-                    block_size.get() as usize,
-                )
-                .map_err(|e| anyhow!(FxfsError::IntegrityError).context(e))?;
-                Ok(Some((
-                    fio::VerificationOptions {
-                        hash_algorithm: Some(descriptor.digest_algorithm()),
-                        salt: Some(descriptor.salt().to_vec()),
-                        ..Default::default()
-                    },
-                    descriptor.root_digest().to_vec(),
-                )))
+                ensure!(expected_length == read, FxfsError::Inconsistent);
+                let data = buffer.as_ptr_slice().subslice(0..expected_length);
+                FsverityStateInner::from_ptr_slice(data, self.block_size())?
             }
+        };
+        // Validate the merkle tree data against the root before applying it.
+        ensure!(metadata.merkle_tree.len() % hasher.hash_size() == 0, FxfsError::Inconsistent);
+        let leaf_chunks = metadata.merkle_tree.chunks_exact(hasher.hash_size());
+
+        let root_hash = match &metadata.root_digest {
+            RootDigest::Sha256(root_hash) => root_hash.as_slice(),
+            RootDigest::Sha512(root_hash) => root_hash.as_slice(),
+        };
+
+        let tree = match hasher {
+            FsVerityHasher::Sha256(_) => {
+                let mut builder = MerkleTreeBuilder::<Sha256Hash>::new(hasher);
+                for leaf in leaf_chunks {
+                    let hash = Sha256Hash::read_from_bytes(leaf).unwrap();
+                    builder.push_data_hash(hash);
+                }
+                builder.finish()
+            }
+            FsVerityHasher::Sha512(_) => {
+                let mut builder = MerkleTreeBuilder::<Sha512Hash>::new(hasher);
+                for leaf in leaf_chunks {
+                    let hash = Sha512Hash::read_from_bytes(leaf).unwrap();
+                    builder.push_data_hash(hash);
+                }
+                builder.finish()
+            }
+        };
+
+        ensure!(root_hash == tree.root(), FxfsError::IntegrityError);
+
+        let mut state = self.state.lock();
+        assert!(matches!(*state, DataObjectState::Standard(_)));
+        *state = DataObjectState::Verity(metadata);
+
+        Ok(())
+    }
+
+    /// Verifies contents of `buffer` against the corresponding hashes in the stored merkle tree.
+    /// `offset` is the logical offset in the file that `buffer` starts at. Fails on non
+    /// fsverity-enabled files.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `offset` is not block-aligned.
+    pub fn verify_data(&self, mut offset: usize, buffer: PtrByteSlice<'_>) -> Result<(), Error> {
+        let block_size = self.block_size();
+        assert!(block_size.is_aligned(offset as u64));
+        let state = self.state.lock();
+        match &*state {
+            DataObjectState::Standard(_) => {
+                Err(anyhow!("Tried to verify read on a non verity-enabled file"))
+            }
+            DataObjectState::VerityStarted(_) | DataObjectState::VerityPending(..) => {
+                Err(anyhow!("Enable verity has not yet completed, state: {state:?}"))
+            }
+            DataObjectState::Verity(metadata) => {
+                let hasher = metadata.get_hasher_for_block_size(block_size);
+                let leaf_nodes: Vec<&[u8]> =
+                    metadata.merkle_tree.chunks(hasher.hash_size()).collect();
+                fxfs_trace::duration!("fsverity-verify", "len" => buffer.len());
+                // TODO(b/318880297): Consider parallelizing computation.
+                for chunk in buffer.chunks(block_size.get() as usize) {
+                    // SAFETY: Ideally we wouldn't be creating references here as technically this is
+                    // Rust undefined behaviour, but it's difficult for us to fix and mitigated
+                    // because these pointers end up being passed directly to non-Rust code (Mundane).
+                    let b = unsafe { &*chunk.as_raw_slice_ptr() };
+
+                    ensure!(
+                        hasher.hash_block(b) == leaf_nodes[((offset as u64) / block_size) as usize],
+                        anyhow!(FxfsError::Inconsistent).context("Hash mismatch")
+                    );
+                    offset += block_size.get() as usize;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The cached value for `self.fsverity_state` is set either in `open_object` or on
+    /// `enable_verity`. If set, translates `self.fsverity_state.descriptor` into an
+    /// fio::VerificationOptions instance and a root hash. Otherwise, returns None.
+    pub fn get_descriptor(&self) -> Option<(fio::VerificationOptions, Vec<u8>)> {
+        let state = self.state.lock();
+        match &*state {
+            DataObjectState::Verity(metadata) => {
+                let (options, root_hash) = match &metadata.root_digest {
+                    RootDigest::Sha256(root_hash) => (
+                        fio::VerificationOptions {
+                            hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+                            salt: Some(metadata.salt.clone()),
+                            ..Default::default()
+                        },
+                        root_hash.to_vec(),
+                    ),
+                    RootDigest::Sha512(root_hash) => (
+                        fio::VerificationOptions {
+                            hash_algorithm: Some(fio::HashAlgorithm::Sha512),
+                            salt: Some(metadata.salt.clone()),
+                            ..Default::default()
+                        },
+                        root_hash.clone(),
+                    ),
+                };
+                Some((options, root_hash))
+            }
+            _ => None,
         }
     }
 
@@ -204,7 +295,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         hasher: FsVerityHasher,
         hash_alg: fio::HashAlgorithm,
         salt: &[u8],
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<(MerkleTree, Vec<u8>), Error> {
         match hasher {
             FsVerityHasher::Sha256(_) => {
                 self.build_verity_tree_impl::<Sha256Hash>(hasher, hash_alg, salt).await
@@ -220,12 +311,11 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         hasher: FsVerityHasher,
         hash_alg: fio::HashAlgorithm,
         salt: &[u8],
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<(MerkleTree, Vec<u8>), Error> {
         let hash_len = hasher.hash_size();
         let mut builder = MerkleTreeBuilder::<D>::new(hasher);
         let mut offset = 0;
         let size = self.get_size();
-
         // TODO(b/314836822): Consider further tuning the buffer size to optimize
         // performance. Experimentally, most verity-enabled files are <256K.
         let mut buf = self.allocate_buffer(64 * self.block_size().get() as usize).await;
@@ -243,9 +333,7 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
             builder.write(chunk);
             offset += read;
         }
-        drop(buf);
         let tree = builder.finish();
-
         // This will include a block for the root layer, which will be used to house the descriptor.
         let tree_data_len = tree
             .levels()
@@ -253,7 +341,6 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
             .map(|layer| self.block_size().align_up(layer.len() as u64).unwrap() as usize)
             .sum();
         let mut merkle_tree_data = Vec::<u8>::with_capacity(tree_data_len);
-
         // Iterating from the top layers down to the leaves.
         for layer in tree.levels().iter().rev() {
             // Skip the root layer.
@@ -261,7 +348,6 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
                 continue;
             }
             merkle_tree_data.extend_from_slice(layer);
-
             // Pad to the end of the block.
             let padded_size =
                 self.block_size().align_up(merkle_tree_data.len() as u64).unwrap() as usize;
@@ -280,24 +366,21 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         )?;
         descriptor.write_to_slice(&mut merkle_tree_data[descriptor_offset..])?;
 
-        Ok(merkle_tree_data)
+        Ok((tree, merkle_tree_data))
     }
 
     /// Reads the data attribute and computes a merkle tree from the data. The values of the
-    /// parameters required to build the merkle tree are supplied by `options` (i.e. salt,
-    /// hash_algorithm, etc.). Writes the merkle tree and trailing descriptor to
-    /// `AttributeId::FSVERITY_MERKLE`, and replaces the `ObjectValue` of the data attribute with
-    /// `ObjectValue::VerifiedAttribute`.
+    /// parameters required to build the merkle tree are supplied by `descriptor` (i.e. salt,
+    /// hash_algorithm, etc.) Writes the leaf nodes of the merkle tree to an attribute with id
+    /// `AttributeId::FSVERITY_MERKLE`. Updates the root_hash of the `descriptor` according to the
+    /// computed merkle tree and then replaces the ObjectValue of the data attribute with
+    /// ObjectValue::VerifiedAttribute, which stores the `descriptor` inline.
     #[trace]
     pub async fn enable_verity(&self, options: fio::VerificationOptions) -> Result<(), Error> {
-        // Driver-paged fsverity currently requires 4KiB blocks; reject unsupported block sizes
-        // here rather than enabling verity on files that cannot be served by the driver pager.
-        ensure!(self.block_size() == BlockSize::SIZE_4KIB, FxfsError::NotSupported);
         self.set_fsverity_state_started()?;
         let state_guard = scopeguard::guard((), |()| {
             self.reset_fsverity_state();
         });
-
         // If the merkle attribute was tombstoned in the last attempt of `enable_verity`, flushing
         // the graveyard should process the tombstone before we start rewriting the attribute.
         if self
@@ -316,20 +399,33 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         let hash_alg =
             options.hash_algorithm.ok_or_else(|| anyhow!("No hash algorithm provided"))?;
         let salt = options.salt.ok_or_else(|| anyhow!("No salt provided"))?;
-        let block_size = self.block_size().get() as usize;
-        let hasher = match hash_alg {
+        let (root_digest, merkle_tree) = match hash_alg {
             fio::HashAlgorithm::Sha256 => {
-                FsVerityHasher::Sha256(FsVerityHasherOptions::new(salt.clone(), block_size))
+                let hasher = FsVerityHasher::Sha256(FsVerityHasherOptions::new(
+                    salt.clone(),
+                    self.block_size().get() as usize,
+                ));
+                let (tree, merkle_tree_data) =
+                    self.build_verity_tree(hasher, hash_alg, &salt).await?;
+                let root: [u8; 32] = tree.root().try_into().unwrap();
+                (RootDigest::Sha256(root), merkle_tree_data)
             }
             fio::HashAlgorithm::Sha512 => {
-                FsVerityHasher::Sha512(FsVerityHasherOptions::new(salt.clone(), block_size))
+                let hasher = FsVerityHasher::Sha512(FsVerityHasherOptions::new(
+                    salt.clone(),
+                    self.block_size().get() as usize,
+                ));
+                let (tree, merkle_tree_data) =
+                    self.build_verity_tree(hasher, hash_alg, &salt).await?;
+                (RootDigest::Sha512(tree.root().to_vec()), merkle_tree_data)
             }
             _ => {
-                bail!(anyhow!(FxfsError::NotSupported).context("hash algorithm not supported"));
+                bail!(
+                    anyhow!(FxfsError::NotSupported)
+                        .context(format!("hash algorithm not supported"))
+                );
             }
         };
-        let merkle_tree = self.build_verity_tree(hasher, hash_alg, &salt).await?;
-
         // TODO(b/314194485): Eventually want streaming writes.
         // The merkle tree attribute should not require trimming because it should not
         // exist.
@@ -337,196 +433,28 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
             .handle
             .write_new_attr(transaction, AttributeId::FSVERITY_MERKLE, &merkle_tree)
             .await?;
-        let metadata_size = merkle_tree.len() as u64;
-        drop(merkle_tree);
-        let fsverity_metadata = FsverityMetadata::F2fs(0..metadata_size);
+        let descriptor_decoded =
+            FsVerityDescriptor::new(&merkle_tree[..], self.block_size().get() as usize)?;
+        let descriptor = FsverityStateInner {
+            root_digest,
+            salt,
+            merkle_tree: descriptor_decoded.leaf_digests()?.into(),
+        };
+        self.set_fsverity_state_pending(descriptor);
         transaction.add_with_object(
             self.store().store_object_id(),
             Mutation::replace_or_insert_object(
                 ObjectKey::attribute(self.object_id(), AttributeId::DATA, AttributeKey::Attribute),
-                ObjectValue::verified_attribute(self.get_size(), fsverity_metadata),
+                ObjectValue::verified_attribute(
+                    self.get_size(),
+                    FsverityMetadata::F2fs(0..merkle_tree.len() as u64),
+                ),
             ),
             AssocObj::Borrowed(self),
         );
         transaction.commit().await?;
         scopeguard::ScopeGuard::into_inner(state_guard);
         Ok(())
-    }
-
-    /// Returns data and Merkle extent mappings needed to register this verified file with the block
-    /// driver pager, or `Ok(None)` if the file is not verified or uses a configuration unsupported
-    /// by the driver pager (e.g. non-4KiB blocks, empty file, legacy/F2FS-offset verity metadata,
-    /// or inline encryption).
-    pub async fn fsverity_driver_info(&self) -> Result<Option<FsverityDriverInfo>, Error> {
-        // Driver-paged fsverity currently requires 4KiB blocks.
-        let block_size = self.block_size();
-        if block_size != BlockSize::SIZE_4KIB {
-            return Ok(None);
-        }
-
-        // Check `DataObjectState` first. Once a file reaches `Verity`, its size, data extents,
-        // Merkle attribute extents, and encryption key are immutable for the lifetime of the
-        // object, so we can query the LSM tree without acquiring `LockKey::object` (which callers
-        // such as `FxVolume::open_file_by_id` may already hold as a non-reentrant read lock).
-        let metadata_size = {
-            let state = self.state.lock();
-            match &*state {
-                DataObjectState::Verity(FsverityMetadata::F2fs(range))
-                    if range.start == 0 && range.end > 0 && block_size.is_aligned(range.end) =>
-                {
-                    range.end
-                }
-                _ => return Ok(None),
-            }
-        };
-
-        let size = self.get_size();
-        if size == 0 {
-            return Ok(None);
-        }
-
-        let (expected_key_id, raw_key) = match self.handle.unwrap_fxfs_data_key().await? {
-            FxfsDataKey::Unencrypted => (VOLUME_DATA_KEY_ID, None),
-            FxfsDataKey::Encrypted { key_id, key } => (key_id, Some(key)),
-            FxfsDataKey::Unsupported => return Ok(None),
-        };
-
-        let aligned_data_size = block_size.align_up(size).ok_or(FxfsError::OutOfRange)?;
-        let layer_set = self.store().tree.layer_set();
-        let mut merger = layer_set.merger();
-        let Some(data_extents) = self
-            .collect_driver_extents(
-                &mut merger,
-                self.attribute_id(),
-                aligned_data_size,
-                expected_key_id,
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        let Some(metadata_extents) = self
-            .collect_driver_extents(
-                &mut merger,
-                AttributeId::FSVERITY_MERKLE,
-                metadata_size,
-                expected_key_id,
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-
-        // Ensure `AttributeId::FSVERITY_MERKLE` is contiguously backed over `0..metadata_size`.
-        let mut expected_offset = 0;
-        for ext in &metadata_extents {
-            if ext.logical_offset() != expected_offset {
-                return Ok(None);
-            }
-            expected_offset = ext.logical_range().end;
-        }
-        if expected_offset != metadata_size {
-            return Ok(None);
-        }
-
-        Ok(Some(FsverityDriverInfo {
-            size,
-            data_extents,
-            metadata_size,
-            metadata_extents,
-            raw_key,
-        }))
-    }
-
-    /// Collects initialized physical extents for `attribute_id` up to `aligned_limit`, returning
-    /// `Ok(None)` if any extent uses a `key_id` different from `expected_key_id`.
-    async fn collect_driver_extents(
-        &self,
-        merger: &mut Merger<'_, ObjectKey, ObjectValue>,
-        attribute_id: AttributeId,
-        aligned_limit: u64,
-        expected_key_id: u64,
-    ) -> Result<Option<Vec<FileExtent>>, Error> {
-        let stream = self.handle.extent_stream(merger, attribute_id).await?;
-        let mut stream = std::pin::pin!(stream);
-        let mut extents = Vec::new();
-        while let Some((logical_range, extent_value)) = stream.try_next().await? {
-            if logical_range.start >= aligned_limit {
-                break;
-            }
-            if !self.push_driver_extent(
-                &mut extents,
-                &logical_range,
-                &extent_value,
-                aligned_limit,
-                expected_key_id,
-            )? {
-                return Ok(None);
-            }
-        }
-        Ok(Some(extents))
-    }
-
-    /// Validates and appends the initialized physical run(s) of a single extent up to
-    /// `aligned_limit`. Returns `Ok(false)` if the extent uses a `key_id` other than
-    /// `expected_key_id`.
-    fn push_driver_extent(
-        &self,
-        extents: &mut Vec<FileExtent>,
-        logical_range: &Range<u64>,
-        extent_value: &ExtentValue,
-        aligned_limit: u64,
-        expected_key_id: u64,
-    ) -> Result<bool, Error> {
-        let block_size = self.block_size();
-        if let ExtentValue::Some { device_offset, mode, key_id } = extent_value {
-            ensure!(
-                logical_range.start < logical_range.end
-                    && block_size.is_aligned(logical_range)
-                    && block_size.is_aligned(*device_offset),
-                FxfsError::Inconsistent
-            );
-            if *key_id != expected_key_id {
-                return Ok(false);
-            }
-            let logical_start = logical_range.start;
-            let logical_end = min(logical_range.end, aligned_limit);
-            match mode {
-                ExtentMode::OverwritePartial(bitmap) => {
-                    let block_count = ((logical_end - logical_start) / block_size) as usize;
-                    let mut run_start: Option<usize> = None;
-                    for i in 0..=block_count {
-                        let is_init =
-                            if i < block_count { bitmap.get(i).unwrap_or(false) } else { false };
-                        match (run_start, is_init) {
-                            (None, true) => run_start = Some(i),
-                            (Some(start_idx), false) => {
-                                let start_off = start_idx as u64 * block_size.get();
-                                let end_off = i as u64 * block_size.get();
-                                let dev_start = device_offset
-                                    .checked_add(start_off)
-                                    .ok_or(FxfsError::Inconsistent)?;
-                                let dev_end = device_offset
-                                    .checked_add(end_off)
-                                    .ok_or(FxfsError::Inconsistent)?;
-                                extents.push(FileExtent::new(
-                                    logical_start + start_off,
-                                    dev_start..dev_end,
-                                )?);
-                                run_start = None;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                ExtentMode::Raw | ExtentMode::Cow(_) | ExtentMode::Overwrite => {
-                    let len = logical_end - logical_start;
-                    let dev_end = device_offset.checked_add(len).ok_or(FxfsError::Inconsistent)?;
-                    extents.push(FileExtent::new(logical_start, *device_offset..dev_end)?);
-                }
-            }
-        }
-        Ok(true)
     }
 }
 
@@ -535,19 +463,14 @@ mod tests {
     use crate::filesystem::{FxFilesystem, FxFilesystemBuilder, OpenFxFilesystem};
     use crate::fsck::fsck;
     use crate::hooks::Hooks;
-    use crate::object_handle::{ObjectHandle, WriteObjectHandle};
+    use crate::object_handle::{ObjectHandle, ReadObjectHandle, WriteObjectHandle};
     use crate::object_store::data_object_handle::WRITE_ATTR_BATCH_SIZE;
     use crate::object_store::data_object_handle::tests::{TEST_DEVICE_BLOCK_SIZE, test_filesystem};
     use crate::object_store::object_record::{FsverityMetadata, ObjectKey, ObjectValue};
     use crate::object_store::transaction::{Mutation, Options, lock_keys};
-    use crate::object_store::volume::root_volume;
-    use crate::object_store::{
-        AttributeId, AttributeKey, HandleOptions, LockKey, NewChildStoreOptions, ObjectStore,
-        StoreOptions,
-    };
+    use crate::object_store::{AttributeId, AttributeKey, HandleOptions, LockKey, ObjectStore};
     use fidl_fuchsia_io as fio;
     use fsverity_merkle::{FsVerityDescriptor, FsVerityDescriptorRaw};
-    use fxfs_insecure_crypto::new_insecure_crypt;
     use std::sync::Arc;
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
@@ -713,7 +636,7 @@ mod tests {
             handle
                 .read_aligned(offset, buf.as_mut())
                 .await
-                .expect("verification during read should succeed");
+                .expect("verification during read should fail");
             assert_eq!(buf.to_vec(), &[1; WRITE_ATTR_BATCH_SIZE]);
             offset += WRITE_ATTR_BATCH_SIZE as u64;
         }
@@ -819,6 +742,51 @@ mod tests {
         fs.close().await.expect("Close failed");
     }
 
+    #[fuchsia::test]
+    async fn test_verify_data_corrupt_file() {
+        let fs: OpenFxFilesystem = test_filesystem().await;
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let store = fs.root_store();
+        let object = Arc::new(
+            ObjectStore::create_object(&store, &mut transaction, HandleOptions::default(), None)
+                .await
+                .expect("create_object failed"),
+        );
+
+        transaction.commit().await.unwrap();
+
+        let mut buf = object.allocate_buffer(5 * fs.block_size().get() as usize).await;
+        buf.fill(123);
+        object.write_or_append(Some(0), buf.as_ref()).await.expect("write failed");
+
+        object
+            .enable_verity(fio::VerificationOptions {
+                hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+                salt: Some(vec![]),
+                ..Default::default()
+            })
+            .await
+            .expect("set verified file metadata failed");
+
+        // Change file contents and ensure verification fails
+        buf.fill(234);
+        object.write_or_append(Some(0), buf.as_ref()).await.expect("write failed");
+        object
+            .read_aligned(0, buf.as_mut())
+            .await
+            .expect_err("verification during read should fail");
+        object
+            .read_bytes(0..buf.len() as u64)
+            .await
+            .expect_err("verification during read_bytes should fail");
+
+        fs.close().await.expect("Close failed");
+    }
+
     // TODO(https://fxbug.dev/450398331): More tests to be added when this can support writing the
     // f2fs format natively. For now, relying on tests inside of the f2fs_reader to exercise more
     // paths.
@@ -839,6 +807,7 @@ mod tests {
 
         transaction.commit().await.unwrap();
         let file_size = fs.block_size() * 2;
+        // Write over one block to make there be leaf hashes.
         {
             let mut buf = object.allocate_buffer(file_size as usize).await;
             buf.fill(64);
@@ -857,7 +826,7 @@ mod tests {
             })
             .await
             .expect("set verified file metadata failed");
-        let (verity_info, root_hash) = object.get_descriptor().await.unwrap().unwrap();
+        let (verity_info, root_hash) = object.get_descriptor().unwrap();
 
         let mut transaction = fs
             .root_store()
@@ -928,207 +897,75 @@ mod tests {
             .expect("open_object failed");
 
         assert!(handle.is_verified_file());
-        let (reopened_info, reopened_root) = handle.get_descriptor().await.unwrap().unwrap();
-        assert_eq!(reopened_info, verity_info);
-        assert_eq!(reopened_root, root_hash);
+
+        let mut buf = object.allocate_buffer(file_size as usize).await;
+        assert_eq!(
+            handle.read_aligned(0, buf.as_mut()).await.expect("Read whole file."),
+            file_size as usize
+        );
 
         fs.close().await.expect("Close failed");
     }
 
     #[fuchsia::test]
-    async fn test_fsverity_driver_info() {
+    async fn test_verify_data_corrupt_tree() {
         let fs: OpenFxFilesystem = test_filesystem().await;
-        let store = fs.root_store();
-        let block_size = fs.block_size().get();
-
-        // Create a sparse/partially-overwritten verified file with a non-block-aligned tail.
         let object_id = {
-            let mut transaction = store
+            let store = fs.root_store();
+            let mut transaction = fs
+                .root_store()
                 .new_transaction(lock_keys![], Options::default())
                 .await
                 .expect("new_transaction failed");
-            let object = ObjectStore::create_object(
-                &store,
-                &mut transaction,
-                HandleOptions::default(),
-                None,
-            )
-            .await
-            .expect("create_object failed");
-            transaction.commit().await.unwrap();
-
-            object.allocate(0..3 * block_size).await.expect("allocate failed");
-            let mut block_buf = object.allocate_buffer(2 * block_size as usize).await;
-            block_buf.subslice_mut(0..block_size as usize).fill(0x11);
-            block_buf.subslice_mut(block_size as usize..2 * block_size as usize).fill(0x33);
-            let mut transaction = object.new_transaction().await.expect("new_transaction failed");
-            object
-                .multi_overwrite(
+            let object = Arc::new(
+                ObjectStore::create_object(
+                    &store,
                     &mut transaction,
-                    AttributeId::DATA,
-                    &[0..block_size, 2 * block_size..3 * block_size],
-                    block_buf.as_mut(),
+                    HandleOptions::default(),
+                    None,
                 )
                 .await
-                .expect("multi_overwrite failed");
-            transaction.commit().await.expect("commit multi_overwrite failed");
+                .expect("create_object failed"),
+            );
+            let object_id = object.object_id();
 
-            let mut tail_buf = object.allocate_buffer(100).await;
-            tail_buf.fill(0x44);
-            object
-                .write_or_append(Some(3 * block_size), tail_buf.as_ref())
-                .await
-                .expect("write tail failed");
-
-            object
-                .enable_verity(fio::VerificationOptions {
-                    hash_algorithm: Some(fio::HashAlgorithm::Sha256),
-                    salt: Some(vec![1, 2, 3, 4]),
-                    ..Default::default()
-                })
-                .await
-                .expect("enable_verity failed");
-            object.object_id()
-        };
-
-        let reopened = ObjectStore::open_object(&store, object_id, HandleOptions::default())
-            .await
-            .expect("open_object failed");
-        assert!(reopened.is_verified_file());
-
-        let info = reopened
-            .fsverity_driver_info()
-            .await
-            .expect("fsverity_driver_info failed")
-            .expect("expected driver info");
-
-        assert_eq!(info.size, 3 * block_size + 100);
-        assert_eq!(info.metadata_size, 2 * block_size);
-        assert!(info.raw_key.is_none());
-        assert!(reopened.get_descriptor().await.unwrap().is_some());
-
-        let logical_ranges: Vec<_> =
-            info.data_extents.iter().map(|ext| ext.logical_range()).collect();
-        assert!(
-            logical_ranges
-                .iter()
-                .all(|range| range.end <= block_size || range.start >= 2 * block_size),
-            "uninitialized OverwritePartial block in data_extents: {logical_ranges:?}",
-        );
-
-        let enc_store = root_volume(fs.clone())
-            .await
-            .expect("root_volume failed")
-            .new_volume(
-                "enc",
-                NewChildStoreOptions {
-                    options: StoreOptions {
-                        crypt: Some(Arc::new(new_insecure_crypt())),
-                        ..StoreOptions::default()
-                    },
-                    ..NewChildStoreOptions::default()
-                },
-            )
-            .await
-            .expect("new_volume failed");
-        let enc_id = {
-            let mut transaction = enc_store
-                .new_transaction(lock_keys![], Options::default())
-                .await
-                .expect("new_transaction failed");
-            let enc_obj = ObjectStore::create_object(
-                &enc_store,
-                &mut transaction,
-                HandleOptions::default(),
-                None,
-            )
-            .await
-            .expect("create_object failed");
             transaction.commit().await.unwrap();
-            let mut buf = enc_obj.allocate_buffer(block_size as usize).await;
-            buf.fill(0x55);
-            enc_obj.write_or_append(Some(0), buf.as_ref()).await.expect("write failed");
-            enc_obj
-                .enable_verity(fio::VerificationOptions {
-                    hash_algorithm: Some(fio::HashAlgorithm::Sha256),
-                    salt: Some(vec![9, 8, 7, 6]),
-                    ..Default::default()
-                })
-                .await
-                .expect("enable_verity failed");
-            enc_obj.object_id()
-        };
-        enc_store.key_manager.clear();
-        assert!(enc_store.key_manager.get(enc_id).await.unwrap().is_none());
 
-        let enc_reopened = ObjectStore::open_object(&enc_store, enc_id, HandleOptions::default())
-            .await
-            .expect("open_object failed");
-        assert!(enc_reopened.is_verified_file());
-        let enc_info = enc_reopened
-            .fsverity_driver_info()
-            .await
-            .expect("fsverity_driver_info failed")
-            .expect("expected encrypted driver info");
-        assert!(enc_info.raw_key.is_some());
-        assert!(enc_store.key_manager.get(enc_id).await.unwrap().is_none());
+            let mut buf = object.allocate_buffer(5 * fs.block_size().get() as usize).await;
+            buf.fill(123);
+            object.write_or_append(Some(0), buf.as_ref()).await.expect("write failed");
 
-        // Empty verified files have no pages to fault in and return `None`.
-        let empty_id = {
-            let mut transaction = store
-                .new_transaction(lock_keys![], Options::default())
-                .await
-                .expect("new_transaction failed");
-            let empty = ObjectStore::create_object(
-                &store,
-                &mut transaction,
-                HandleOptions::default(),
-                None,
-            )
-            .await
-            .expect("create_object failed");
-            transaction.commit().await.unwrap();
-            empty
+            object
                 .enable_verity(fio::VerificationOptions {
                     hash_algorithm: Some(fio::HashAlgorithm::Sha256),
                     salt: Some(vec![]),
                     ..Default::default()
                 })
                 .await
-                .expect("enable_verity on empty file failed");
-            empty.object_id()
-        };
-        let empty_reopened = ObjectStore::open_object(&store, empty_id, HandleOptions::default())
-            .await
-            .expect("open_object failed");
-        assert!(empty_reopened.fsverity_driver_info().await.unwrap().is_none());
+                .expect("set verified file metadata failed");
+            object.read_aligned(0, buf.as_mut()).await.expect("verified read");
 
-        for unsupported_meta in [
-            FsverityMetadata::Internal(super::RootDigest::Sha256([0u8; 32]), vec![]),
-            FsverityMetadata::F2fs(block_size..2 * block_size),
-        ] {
-            let mut transaction = store
-                .new_transaction(
-                    lock_keys![LockKey::object(store.store_object_id(), object_id)],
-                    Options::default(),
-                )
+            // Corrupt the merkle tree before closing.
+            let mut merkle = object
+                .read_attr(AttributeId::FSVERITY_MERKLE)
                 .await
-                .expect("new_transaction failed");
-            transaction.add(
-                store.store_object_id(),
-                Mutation::replace_or_insert_object(
-                    ObjectKey::attribute(object_id, AttributeId::DATA, AttributeKey::Attribute),
-                    ObjectValue::verified_attribute(3 * block_size + 100, unsupported_meta),
-                ),
-            );
-            transaction.commit().await.unwrap();
-            let reopened_unsupported =
-                ObjectStore::open_object(&store, object_id, HandleOptions::default())
-                    .await
-                    .expect("open_object failed");
-            assert!(reopened_unsupported.fsverity_driver_info().await.unwrap().is_none());
-        }
+                .unwrap()
+                .expect("Reading merkle tree");
+            merkle[0] = merkle[0].wrapping_add(1);
+            object
+                .write_attr(AttributeId::FSVERITY_MERKLE, &*merkle)
+                .await
+                .expect("Overwriting merkle");
 
+            object_id
+        }; // Close object.
+
+        // Reopening the object should complain about the corrupted merkle tree.
+        assert!(
+            ObjectStore::open_object(&fs.root_store(), object_id, HandleOptions::default())
+                .await
+                .is_err()
+        );
         fs.close().await.expect("Close failed");
     }
 
@@ -1230,8 +1067,8 @@ mod tests {
         }
 
         // 2. Cancelled after `write_new_attr` commits Batch 0 and returns (while the transaction's
-        //    abort callback is armed and state is `VerityStarted`), before Commit 2 commits:
-        //    dropping the transaction queues a tombstone and `state_guard` resets `VerityStarted`
+        //    abort callback is armed and state is `VerityPending`), before Commit 2 commits:
+        //    dropping the transaction queues a tombstone and `state_guard` resets `VerityPending`
         //    to `Standard`.
         {
             {

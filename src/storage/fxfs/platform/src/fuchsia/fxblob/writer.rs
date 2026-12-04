@@ -2602,11 +2602,8 @@ mod tests {
         let mut stream = std::pin::pin!(stream);
         let mut raw: Vec<Range<u64>> = Vec::new();
         while let Some(ext) = stream.next().await {
-            let (logical_range, extent_value) = ext.unwrap();
-            let fxfs::object_store::ExtentValue::Some { device_offset, .. } = extent_value else {
-                continue;
-            };
-            let dev = device_offset..device_offset + (logical_range.end - logical_range.start);
+            let ext = ext.unwrap();
+            let dev = ext.device_range().clone();
             if let Some(last) = raw.last_mut()
                 && last.end == dev.start
             {

@@ -25,7 +25,7 @@ use crate::object_store::transaction::{
     TRANSACTION_MAX_JOURNAL_USAGE, Transaction, lock_keys,
 };
 use crate::object_store::{
-    AttributeId, Extent, FSCRYPT_KEY_ID, HandleOptions, HandleOwner, LocalHandleOwner,
+    AttributeId, Extent, FSCRYPT_KEY_ID, FileExtent, HandleOptions, HandleOwner, LocalHandleOwner,
     ObjectStoreTrait, SymlinkTarget, TrimMode, TrimResult, VOLUME_DATA_KEY_ID, resolve_symlink,
 };
 use crate::range::RangeExt;
@@ -35,8 +35,8 @@ use futures::future::try_join_all;
 use futures::stream::{FuturesOrdered, FuturesUnordered, unfold};
 use futures::{Stream, TryStreamExt, try_join};
 use fxfs_crypto::{
-    Cipher, CipherHolder, CipherSet, EncryptionKey, FXFS_KEY_SIZE, FindKeyResult, FxfsCipher,
-    KeyPurpose, MutPtrByteSlice, WrappedKey,
+    Cipher, CipherHolder, CipherSet, EncryptionKey, FindKeyResult, FxfsCipher, KeyPurpose,
+    MutPtrByteSlice,
 };
 use fxfs_trace::{TraceFutureExt, trace, trace_future_args};
 use static_assertions::const_assert;
@@ -102,20 +102,6 @@ impl MaybeChecksums {
             Self::Fletcher(sums) => Some(sums),
         }
     }
-}
-
-/// Result of [`StoreObjectHandle::unwrap_fxfs_data_key`].
-#[derive(Debug, PartialEq, Eq)]
-pub enum FxfsDataKey {
-    /// The object is unencrypted (extents use `VOLUME_DATA_KEY_ID`).
-    Unencrypted,
-
-    /// The object is encrypted with a software-unwrapped 32-byte `FxfsCipher` key.
-    Encrypted { key_id: u64, key: [u8; FXFS_KEY_SIZE] },
-
-    /// The object uses an encryption scheme that cannot be represented as a raw `FxfsCipher`
-    /// key (e.g. `FscryptInoLblk32File` or inline hardware key slots).
-    Unsupported,
 }
 
 /// The mode of operation when setting extended attributes. This is the same as the fidl definition
@@ -973,54 +959,14 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         Ok(result)
     }
 
-    /// Unwraps the raw 32-byte `Fxfs` encryption key for the object's data (`FSCRYPT_KEY_ID` if
-    /// present, otherwise `VOLUME_DATA_KEY_ID`) directly via `Crypt` without caching a cipher in
-    /// `KeyManager`.
-    pub async fn unwrap_fxfs_data_key(&self) -> Result<FxfsDataKey, Error> {
-        if !self.is_encrypted {
-            return Ok(FxfsDataKey::Unencrypted);
-        }
-        let store = self.store();
-        let keys = store.get_keys(self.object_id).await?;
-        let (key_id, fxfs_key) =
-            if let Some((_, key)) = keys.iter().find(|(id, _)| *id == FSCRYPT_KEY_ID) {
-                let EncryptionKey::Fxfs(fxfs_key) = key else {
-                    return Ok(FxfsDataKey::Unsupported);
-                };
-                (FSCRYPT_KEY_ID, fxfs_key)
-            } else if let Some((_, EncryptionKey::Fxfs(fxfs_key))) =
-                keys.iter().find(|(id, _)| *id == VOLUME_DATA_KEY_ID)
-            {
-                (VOLUME_DATA_KEY_ID, fxfs_key)
-            } else {
-                return Ok(FxfsDataKey::Unsupported);
-            };
-        let crypt = store.crypt().ok_or(FxfsError::NoKey)?;
-        let unwrapped = match crypt
-            .unwrap_key(&WrappedKey::Fxfs(fxfs_key.clone().into()), self.object_id)
-            .await
-        {
-            Ok(key) => key,
-            Err(zx_status::Status::UNAVAILABLE) => bail!(FxfsError::NoKey),
-            Err(status) => return Err(status.into()),
-        };
-        if unwrapped.slot().is_some() {
-            return Ok(FxfsDataKey::Unsupported);
-        }
-        let key: [u8; FXFS_KEY_SIZE] =
-            unwrapped.as_slice().try_into().map_err(|_| FxfsError::Inconsistent)?;
-        Ok(FxfsDataKey::Encrypted { key_id, key })
-    }
-
-    /// Returns a stream of extents for the given attribute ID as `(logical_range, ExtentValue)`
-    /// pairs. Extents are sorted by logical offset and non-overlapping. Extents with no physical
-    /// backing (`ExtentValue::None`) are skipped.
+    /// Returns a stream of extents for the given attribute ID, mapping logical offsets to device
+    /// offsets. Extents are sorted by logical offset and non-overlapping. Extents with no physical
+    /// backing are skipped.
     pub async fn extent_stream<'a, 'b>(
-        &self,
+        &'a self,
         merger: &'b mut Merger<'a, ObjectKey, ObjectValue>,
         attribute_id: AttributeId,
-    ) -> Result<impl Stream<Item = Result<(Range<u64>, ExtentValue), Error>> + use<'a, 'b, S>, Error>
-    {
+    ) -> Result<impl Stream<Item = Result<FileExtent, Error>> + 'b, Error> {
         let object_id = self.object_id();
         let iter = merger
             .query(Query::FullRange(&ObjectKey::attribute(
@@ -1047,17 +993,12 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
                             value: ObjectValue::Extent(extent_value),
                             ..
                         }) if *id == object_id && *attr_id == attribute_id => {
-                            let entry = match extent_value {
-                                ExtentValue::Some { .. } => {
-                                    if !extent_key.is_valid() {
-                                        return Some((
-                                            Err(FxfsError::Inconsistent.into()),
-                                            (iter, object_id, attribute_id),
-                                        ));
-                                    }
-                                    Some((extent_key.0.clone(), extent_value.clone()))
+                            let logical_range = extent_key.0.clone();
+                            let device_range = match extent_value {
+                                ExtentValue::Some { device_offset, .. } => {
+                                    let len = logical_range.end - logical_range.start;
+                                    Some(*device_offset..*device_offset + len)
                                 }
-
                                 // Extent with no physical backing (e.g. deleted extent).
                                 ExtentValue::None => None,
                             };
@@ -1068,11 +1009,17 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
                                 return Some((Err(e.into()), (iter, object_id, attribute_id)));
                             }
 
-                            if let Some(entry) = entry {
-                                return Some((Ok(entry), (iter, object_id, attribute_id)));
+                            if let Some(device_range) = device_range {
+                                return Some((
+                                    Ok(FileExtent::new(logical_range.start, device_range).unwrap()),
+                                    (iter, object_id, attribute_id),
+                                ));
+                            } else {
+                                // Skip extents with no physical backing; loop to check the next
+                                // entry.
+                                continue;
                             }
                         }
-
                         // No more entries matching this object_id and attribute_id.
                         _ => return None,
                     }
@@ -2205,7 +2152,7 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
                 .write_new_attr_chunk(
                     &mut transaction,
                     attribute_id,
-                    None,
+                    VOLUME_DATA_KEY_ID,
                     /* encrypt: */ true,
                     start_offset,
                     chunk,
@@ -2261,8 +2208,7 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
             ),
         );
         if !data.is_empty() {
-            self.write_new_attr_chunk(transaction, attribute_id, Some(key_id), encrypt, 0, data)
-                .await?;
+            self.write_new_attr_chunk(transaction, attribute_id, key_id, encrypt, 0, data).await?;
         }
         Ok(())
     }
@@ -2271,7 +2217,7 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
         &self,
         transaction: &mut Transaction<'_>,
         attribute_id: AttributeId,
-        key_id: Option<u64>,
+        key_id: u64,
         encrypt: bool,
         start_offset: u64,
         chunk: &[u8],
@@ -2286,7 +2232,7 @@ impl<S: LocalHandleOwner> StoreObjectHandle<S> {
             .multi_write_internal(
                 transaction,
                 attribute_id,
-                key_id,
+                Some(key_id),
                 encryption,
                 /* preallocation: */ None,
                 &[start_offset..start_offset + rounded_len],
@@ -2857,10 +2803,10 @@ mod tests {
 
         // Expect 2 physical mappings
         assert_eq!(result.len(), 2);
-        assert_eq!(result[0].0, 0..8192);
-        assert!(matches!(result[0].1, ExtentValue::Some { .. }));
-        assert_eq!(result[1].0, 16384..24576);
-        assert!(matches!(result[1].1, ExtentValue::Some { .. }));
+        assert_eq!(result[0].logical_offset(), 0);
+        assert_eq!(result[0].length(), 8192);
+        assert_eq!(result[1].logical_offset(), 16384);
+        assert_eq!(result[1].length(), 8192);
     }
 
     #[fuchsia::test(threads = 3)]
