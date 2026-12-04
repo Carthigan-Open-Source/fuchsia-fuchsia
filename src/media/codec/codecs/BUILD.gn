@@ -55,29 +55,6 @@ config("local_header_include_config") {
   include_dirs = [ "." ]
 }
 
-source_set("chunk_input_stream") {
-  public = [ "chunk_input_stream.h" ]
-  sources = [ "chunk_input_stream.cc" ]
-  public_configs = [ ":local_header_include_config" ]
-  public_deps = [
-    ":timestamp_extrapolator",
-    "//src/media/lib/codec_impl",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-source_set("output_sink") {
-  public = [ "output_sink.h" ]
-  sources = [ "output_sink.cc" ]
-  public_configs = [ ":local_header_include_config" ]
-  public_deps = [
-    "//sdk/lib/fit",
-    "//src/media/lib/blocking_mpsc_queue",
-    "//src/media/lib/codec_impl",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -102,6 +79,40 @@ source_set("output_sink") {
 # rerun bazel2gn.
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
+
+source_set("chunk_input_stream") {
+  sources = [ "chunk_input_stream.cc" ]
+  public = [ "chunk_input_stream.h" ]
+  public_configs = [ ":local_header_include_config" ]
+  visibility = [
+    ":*",
+    "//src/media/codec/codecs/sw/*",
+    "//src/media/codec/codecs/test:*",
+  ]
+  public_deps = [
+    ":timestamp_extrapolator",
+    "//src/media/lib/codec_impl",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+source_set("output_sink") {
+  sources = [ "output_sink.cc" ]
+  public = [ "output_sink.h" ]
+  public_configs = [ ":local_header_include_config" ]
+  visibility = [
+    ":*",
+    "//src/media/codec/codecs/sw/aac:*",
+    "//src/media/codec/codecs/test:*",
+    "//vendor/google/*",
+  ]
+  public_deps = [
+    "//sdk/lib/fit",
+    "//src/media/lib/blocking_mpsc_queue",
+    "//src/media/lib/codec_impl",
+    "//zircon/system/ulib/zx",
+  ]
+}
 
 source_set("timestamp_extrapolator") {
   sources = [ "timestamp_extrapolator.cc" ]
