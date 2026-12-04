@@ -51,7 +51,7 @@ class VmarLoader {
     Relro& operator=(Relro&&) = default;
 
     // This is the only method that can be called, and it must be last.
-    // It makes the RELRO region passed to MmapLoader::Commit read-only.
+    // It makes the RELRO region passed to VmarLoader::Commit read-only.
     template <class Diagnostics>
     [[nodiscard]] bool Commit(Diagnostics& diag) && {
       zx::vmar vmar = std::exchange(vmar_, {});
@@ -247,7 +247,7 @@ class VmarLoader {
       const uint64_t map_offset = segment_vmo.offset();
 
       // The read-only ConstantSegment shares little in common with the others.
-      // The segment.writable() is statically true in the ConstantSegment
+      // segment.writable() is statically false in the ConstantSegment
       // instantiation of the mapper call operator, so the rest of the code
       // will be compiled away.
       if (!segment.writable()) {
@@ -286,19 +286,18 @@ class VmarLoader {
       //   a SINGLE intersecting page exists. It is represented by 'copy_size'
       //   below.
       //
-      // IMPLEMENTATION NOTE: The VmarLoader performs only two mappings.
-      //    * Mapping file pages up to the last full page of file data.
-      //    * Mapping zero-fill pages, including the intersecting page, to the
-      //    * end of the segment.
-      //
-      // After the second mapping, the VmarLoader then reads in the partial
-      // file data into the intersecting page.
-      //
-      // The alternative would be to map filesz page rounded up into memory and
-      // then zero out the zero fill portion of the intersecting page. This
-      // isn't preferable because we would immediately cause a page fault and
-      // spend time zero'ing a page when the OS may already have copied this
-      // page for us.
+      // IMPLEMENTATION NOTE: VmarLoader performs at most two mappings per
+      // writable segment depending on PartialPagePolicy:
+      //  * kProhibited (AlignedRemoteVmarLoader): map_size must already be
+      //    page-aligned (e.g. via SegmentWithVmo::AlignSegments), so file
+      //    pages and any remaining whole zero-fill pages are mapped directly.
+      //  * kCopyInProcess (LocalVmarLoader): map whole file pages up to
+      //    map_size rounded down, map anonymous zero-fill pages covering any
+      //    intersecting page and remaining bss, and zx_vmo_read the partial
+      //    file data into the intersecting page in process.
+      //  * kZeroInVmo (RemoteVmarLoader): map file pages rounded up into a
+      //    writable VMO, zero the trailing partial page via ZX_VMO_OP_ZERO,
+      //    and map anonymous zero-fill pages for any remaining whole pages.
 
       // This is tautologically zero in ZeroFillSegment.
       size_t map_size = segment.filesz();
