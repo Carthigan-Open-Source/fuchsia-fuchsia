@@ -889,9 +889,11 @@ pub fn new_memfd(
         MemFdTmpfs { tmpfs, mount }
     });
 
+    let mode =
+        if seals.contains(SealFlags::NO_EXEC) { mode!(IFREG, 0o666) } else { mode!(IFREG, 0o777) };
     let fs_node = fs.tmpfs.root().node.create_tmpfile_internal(
         current_task,
-        mode!(IFREG, 0o600),
+        mode,
         FsNodeLinkBehavior::Disallowed,
     )?;
 

@@ -109,8 +109,10 @@
                 "LoopTest.BlkGetSize_UnitsAndSafety",
                 "LoopTest.RemoveLoopDeviceFromKernelDeviceRegistry",
 
-                // TODO(https://fxbug.dev/490121956)
-                "MemfdTest.MapExecutableWithNOEXEC",
+                // Machina's pinned Linux 6.6.13 guest kernel expands `F_SEAL_EXEC` to
+                // `F_SEAL_WRITE` after checking active writable mappings, so
+                // `F_ADD_SEALS(F_SEAL_EXEC)` succeeds instead of returning `EBUSY`.
+                "MemfdTest.CreateExecutableAddSealExecWithWritableMappingReturnsBusy",
 
                 // TODO(https://fxbug.dev/448187395)
                 "IpTables.IpTablesAdminCap",

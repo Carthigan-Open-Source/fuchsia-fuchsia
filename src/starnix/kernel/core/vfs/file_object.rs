@@ -1902,17 +1902,9 @@ impl FileObjectState {
         self.flags.load(Ordering::Relaxed).can_write()
     }
 
-    /// Returns false if the file is not allowed to be executed.
+    /// Returns false if the file was opened from a "noexec" mount.
     pub fn can_exec(&self) -> bool {
-        let mounted_no_exec = self.name.to_passive().mount.flags().contains(MountFlags::NOEXEC);
-        let no_exec_seal = self
-            .node()
-            .write_guard_state
-            .lock()
-            .get_seals()
-            .map(|seals| seals.contains(SealFlags::NO_EXEC))
-            .unwrap_or(false);
-        !(mounted_no_exec || no_exec_seal)
+        !self.name.to_passive().mount.flags().contains(MountFlags::NOEXEC)
     }
 
     // Notifies watchers on the current node and its parent about an event.

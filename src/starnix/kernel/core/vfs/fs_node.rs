@@ -2302,11 +2302,8 @@ impl FsNode {
         let mut new_info = info.clone();
         mutator(&mut new_info)?;
 
-        let new_access = new_info.mode.user_access()
-            | new_info.mode.group_access()
-            | new_info.mode.other_access();
-
-        if new_access.intersects(Access::EXEC) {
+        let exec_bits = (FileMode::IXUSR | FileMode::IXGRP | FileMode::IXOTH).bits();
+        if (info.mode.bits() ^ new_info.mode.bits()) & exec_bits != 0 {
             let write_guard_state = self.write_guard_state.lock();
             if let Ok(seals) = write_guard_state.get_seals() {
                 if seals.contains(SealFlags::NO_EXEC) {

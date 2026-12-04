@@ -785,6 +785,75 @@ TEST_F(MMapProcTest, ReadOnlyElfSegmentReportsMayWriteAndSupportsCowMprotect) {
   EXPECT_EQ(*reinterpret_cast<const volatile char*>(&kElfRodataTestBlock[0]), 'E');
 }
 
+TEST_F(MMapProcTest, RemountNoexecPreservesActiveExecMapping) {
+  if (!test_helper::HasSysAdmin()) {
+    if (test_helper::IsStarnix()) {
+      ADD_FAILURE() << "Expected CAP_SYS_ADMIN on Starnix";
+    } else {
+      GTEST_SKIP() << "Test uses mount() but running without sysadmin. Skipping.";
+    }
+    return;
+  }
+
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  test_helper::ScopedTempDir temp_dir;
+  auto mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount("tmpfs", temp_dir.path(), "tmpfs"));
+
+  std::string file_path = temp_dir.path() + "/exec_file";
+  ASSERT_NO_FATAL_FAILURE(CreateExecutableFile(file_path, page_size, 0xCC));
+  fbl::unique_fd fd(open(file_path.c_str(), O_RDONLY));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  auto shared_exec = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_EXEC, MAP_SHARED, fd.get(), /*offset=*/0));
+  auto private_exec = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd.get(), /*offset=*/0));
+
+  ASSERT_THAT(::mount(nullptr, temp_dir.path().c_str(), nullptr, MS_REMOUNT | MS_NOEXEC, nullptr),
+              SyscallSucceeds());
+
+  auto expect_smaps_me = [&](void* addr, bool expected_me) {
+    auto entry = FindMemoryMappingExt(addr);
+    ASSERT_NE(entry, std::nullopt);
+    EXPECT_EQ(entry->ContainsFlag("me"), expected_me);
+  };
+
+  for (void* addr : {shared_exec.mapping(), private_exec.mapping()}) {
+    ASSERT_NO_FATAL_FAILURE(expect_smaps_me(addr, true));
+    ASSERT_THAT(mprotect(addr, page_size, PROT_READ), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(expect_smaps_me(addr, true));
+    ASSERT_THAT(mprotect(addr, page_size, PROT_READ | PROT_EXEC), SyscallSucceeds());
+  }
+
+  // Promoting a private executable mapping onto a copy-on-write child after remounting MS_NOEXEC
+  // must preserve exec eligibility across subsequent PROT_READ -> PROT_READ | PROT_EXEC
+  // transitions.
+  ASSERT_THAT(mprotect(private_exec.mapping(), page_size, PROT_READ | PROT_WRITE),
+              SyscallSucceeds());
+  volatile uint8_t* private_bytes = static_cast<volatile uint8_t*>(private_exec.mapping());
+  EXPECT_EQ(private_bytes[0], 0xCC);
+  private_bytes[0] = 0x90;
+  EXPECT_EQ(private_bytes[0], 0x90);
+  EXPECT_EQ(static_cast<const volatile uint8_t*>(shared_exec.mapping())[0], 0xCC);
+  ASSERT_NO_FATAL_FAILURE(expect_smaps_me(private_exec.mapping(), true));
+  ASSERT_THAT(mprotect(private_exec.mapping(), page_size, PROT_READ), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(expect_smaps_me(private_exec.mapping(), true));
+  ASSERT_THAT(mprotect(private_exec.mapping(), page_size, PROT_READ | PROT_EXEC),
+              SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(expect_smaps_me(private_exec.mapping(), true));
+  EXPECT_EQ(private_bytes[0], 0x90);
+
+  for (int flags : {MAP_SHARED, MAP_PRIVATE}) {
+    SCOPED_TRACE(flags);
+    auto fresh_ro = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, page_size, PROT_READ, flags, fd.get(), /*offset=*/0));
+    ASSERT_NO_FATAL_FAILURE(expect_smaps_me(fresh_ro.mapping(), false));
+    EXPECT_THAT(mprotect(fresh_ro.mapping(), page_size, PROT_READ | PROT_EXEC),
+                SyscallFailsWithErrno(EACCES));
+  }
+}
+
 TEST_F(MMapProcTest, SmapsRssSplitMappings) {
   const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
   const size_t kSize = 5 * page_size;

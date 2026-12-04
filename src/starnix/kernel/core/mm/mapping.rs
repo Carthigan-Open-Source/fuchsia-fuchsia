@@ -131,9 +131,19 @@ impl Mapping {
         if let MappingBacking::Memory(backing) = &self.backing {
             let check_write = access.contains(Access::WRITE)
                 && !self.flags.contains(MappingFlags::LAZY_PRIVATE_FILE);
-            // Only file mappings can upgrade a non-executable backing handle on `mprotect()`.
-            let check_exec = access.contains(Access::EXEC) && !self.name().is_file();
-            if check_write || check_exec {
+            // Non-file mappings cannot upgrade a non-executable backing handle on `mprotect()`.
+            // Non-anonymous file mappings can upgrade on `mprotect()`, and are expected to hold
+            // `zx::Rights::EXECUTE` only after an authorized executable mapping (e.g., via an
+            // executable `mmap()` or an `mprotect(PROT_EXEC)` upgrade). Once their mapped handle
+            // already holds `zx::Rights::EXECUTE` (for example, an active executable mapping whose
+            // mount is later remounted `MS_NOEXEC` or whose passthrough backing fd is closed),
+            // they preserve `Access::EXEC`.
+            let is_file = self.name().is_file();
+            let preserve_file_exec = is_file
+                && !self.flags.contains(MappingFlags::ANONYMOUS)
+                && !access.contains(Access::EXEC);
+            let check_non_file_exec = !is_file && access.contains(Access::EXEC);
+            if check_write || preserve_file_exec || check_non_file_exec {
                 let rights = backing.memory().get_rights();
                 // Note: `RemoteFileObject` `O_RDWR` `MAP_SHARED` `PROT_READ` mappings still fetch a
                 // read-only handle in `default_mmap`, so they also lack `zx::Rights::WRITE` until
@@ -141,7 +151,9 @@ impl Mapping {
                 if check_write && !rights.contains(zx::Rights::WRITE) {
                     access -= Access::WRITE;
                 }
-                if check_exec && !rights.contains(zx::Rights::EXECUTE) {
+                if preserve_file_exec && rights.contains(zx::Rights::EXECUTE) {
+                    access |= Access::EXEC;
+                } else if check_non_file_exec && !rights.contains(zx::Rights::EXECUTE) {
                     access -= Access::EXEC;
                 }
             }
@@ -225,11 +237,14 @@ impl Mapping {
     }
 
     /// Returns whether this mapping is allowed to be executable, as reported by `me` in
-    /// `/proc/[pid]/smaps`. For file mappings, this is false if the file is on a `noexec` mount,
-    /// is sealed against execution, or cannot be mapped executable; for non-file mappings backed
-    /// by a memory object (such as ashmem), this is false if the backing handle lacks
-    /// `zx::Rights::EXECUTE`. Security checks (see `security::file_mprotect()`) may still deny
-    /// making the mapping executable.
+    /// `/proc/[pid]/smaps`. For non-anonymous file mappings whose backing handle lacks
+    /// `zx::Rights::EXECUTE`, this is false if the file is on a `noexec` mount or cannot be mapped
+    /// executable; once a non-anonymous file mapping already holds an executable handle
+    /// (`zx::Rights::EXECUTE`), it preserves `may_exec()`. Anonymous file-named mappings (such as
+    /// `/dev/zero`) continue to follow the file's exec eligibility regardless of their anonymous
+    /// VMO's `zx::Rights::EXECUTE`. For non-file mappings backed by a memory object (such as
+    /// ashmem), this is false if the backing handle lacks `zx::Rights::EXECUTE`. Security checks
+    /// (see `security::file_mprotect()`) may still deny making the mapping executable.
     pub fn may_exec(&self) -> bool {
         self.max_access().contains(Access::EXEC)
     }
@@ -749,6 +764,13 @@ impl MappingKindSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::tmpfs::TmpFs;
+    use crate::testing::spawn_kernel_and_run;
+    use crate::vfs::{Mount, NamespaceNode, WhatToMount};
+    use starnix_uapi::device_id::DeviceId;
+    use starnix_uapi::file_mode::mode;
+    use starnix_uapi::mount_flags::MountpointFlags;
+    use starnix_uapi::open_flags::OpenFlags;
 
     #[::fuchsia::test]
     fn cow_modified_flag_preserves_address_to_offset() {
@@ -805,5 +827,106 @@ mod tests {
             );
             assert!(exec_mapping.may_exec(), "exec handle should allow may_exec");
         }
+    }
+
+    #[::fuchsia::test]
+    async fn file_memory_may_exec_preserves_existing_execute_right() {
+        spawn_kernel_and_run(async |current_task| {
+            let noexec_fs = TmpFs::new_fs(current_task.kernel());
+            let noexec_mount = {
+                let mounts = current_task.kernel().mounts_lock();
+                Mount::new(&mounts, WhatToMount::Fs(noexec_fs.clone()), MountpointFlags::NOEXEC)
+                    .expect("mount noexec tmpfs")
+            };
+            let noexec_root = NamespaceNode::new(noexec_mount, noexec_fs.root().clone());
+            let noexec_node = noexec_root
+                .create_node(current_task, "noexec_map".into(), mode!(IFREG, 0o600), DeviceId::NONE)
+                .expect("create noexec file");
+            let noexec_file = noexec_node.open(current_task, OpenFlags::RDWR).expect("open RDWR");
+            let noexec_ro_file =
+                noexec_node.open(current_task, OpenFlags::RDONLY).expect("open RDONLY");
+            let file_mapping = noexec_file.to_mapping(None).expect("to_mapping");
+            let ro_file_mapping = noexec_ro_file.to_mapping(None).expect("to_mapping ro");
+
+            let non_exec =
+                Arc::new(MemoryObject::from(zx::Vmo::create(0x10000).expect("create VMO")));
+            let exec = Arc::new(MemoryObject::from(
+                zx::Vmo::create(0x10000)
+                    .expect("create VMO")
+                    .replace_as_executable(&crate::mm::VMEX_RESOURCE)
+                    .expect("make executable"),
+            ));
+            let base = UserAddress::from(0x200000u64);
+
+            // Cover both `check_write == true` (`O_RDWR` `MAP_SHARED`) and `check_write == false`
+            // (`O_RDONLY` `MAP_SHARED` and `LAZY_PRIVATE_FILE`) so `preserve_file_exec` enters the
+            // handle-rights check independently.
+            let cases = [
+                (
+                    "rdwr_shared",
+                    Arc::clone(&file_mapping),
+                    MappingFlags::from_access_flags_and_options(
+                        ProtectionFlags::READ,
+                        MappingOptions::SHARED,
+                    ),
+                ),
+                (
+                    "rdonly_shared",
+                    Arc::clone(&ro_file_mapping),
+                    MappingFlags::from_access_flags_and_options(
+                        ProtectionFlags::READ,
+                        MappingOptions::SHARED,
+                    ),
+                ),
+                (
+                    "lazy_private",
+                    Arc::clone(&file_mapping),
+                    MappingFlags::from_access_flags_and_options(
+                        ProtectionFlags::READ,
+                        MappingOptions::LAZY_PRIVATE_FILE,
+                    ),
+                ),
+            ];
+
+            for (label, mapping_file, flags) in cases {
+                // A non-anonymous file mapping without `zx::Rights::EXECUTE` honors `MS_NOEXEC`.
+                let non_exec_file_mapping = Mapping::with_name(
+                    MappingBacking::Memory(MappingBackingMemory::new(
+                        base,
+                        Arc::clone(&non_exec),
+                        0,
+                    )),
+                    flags,
+                    MappingName::File(Arc::clone(&mapping_file)),
+                    MappingMode::Eager,
+                );
+                assert!(!non_exec_file_mapping.may_exec(), "{label}: non-exec should deny");
+
+                // A non-anonymous file mapping that already holds `zx::Rights::EXECUTE` preserves
+                // `may_exec()`.
+                let exec_file_mapping = Mapping::with_name(
+                    MappingBacking::Memory(MappingBackingMemory::new(base, Arc::clone(&exec), 0)),
+                    flags,
+                    MappingName::File(mapping_file),
+                    MappingMode::Eager,
+                );
+                assert!(exec_file_mapping.may_exec(), "{label}: exec handle should preserve");
+            }
+
+            // An anonymous file-named mapping (such as `/dev/zero`) does not gain `may_exec()`
+            // from its anonymous VMO's `zx::Rights::EXECUTE`.
+            let anon_flags = MappingFlags::from_access_flags_and_options(
+                ProtectionFlags::READ,
+                MappingOptions::SHARED | MappingOptions::ANONYMOUS,
+            );
+            let anon_file_mapping = Mapping::with_name(
+                MappingBacking::Memory(MappingBackingMemory::new(base, exec, 0)),
+                anon_flags,
+                MappingName::File(file_mapping),
+                MappingMode::Eager,
+            );
+            assert!(!anon_file_mapping.may_exec());
+        })
+        .await;
     }
 }

@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <lib/fit/defer.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -48,6 +50,14 @@
 #define MFD_EXEC 0x0010U
 #endif
 
+#ifndef F_SEAL_SHRINK
+#define F_SEAL_SHRINK 0x0002
+#endif
+
+#ifndef F_SEAL_GROW
+#define F_SEAL_GROW 0x0004
+#endif
+
 #if !defined(F_SEAL_WRITE)
 #define F_SEAL_WRITE 0x0008
 #endif
@@ -60,6 +70,10 @@
 #define F_ADD_SEALS 1033
 #endif
 
+#ifndef F_GET_SEALS
+#define F_GET_SEALS 1034
+#endif
+
 #if !defined(F_SEAL_EXEC)
 #define F_SEAL_EXEC 0x0020
 #endif
@@ -68,6 +82,17 @@ namespace {
 
 int CreateMemFd() {
   return static_cast<int>(syscall(__NR_memfd_create, "test_memfd", MFD_ALLOW_SEALING));
+}
+
+void ExpectExecveatFails(int fd, int expected_errno) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    char* const argv[] = {const_cast<char*>("memfd"), nullptr};
+    char* const envp[] = {nullptr};
+    EXPECT_THAT(syscall(SYS_execveat, fd, "", argv, envp, AT_EMPTY_PATH),
+                SyscallFailsWithErrno(expected_errno));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
 }
 
 const int kPageSize = 4096;
@@ -136,6 +161,63 @@ TEST_F(MemfdTest, MmapThenSealFutureWrite) {
   ASSERT_EQ(mprotect(addr_, kPageSize, PROT_READ | PROT_WRITE), 0);
 }
 
+TEST_F(MemfdTest, MapExecPrivateThenSealExec) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  int raw_fd = test_helper::MemFdCreate("seal_exec_preserve", MFD_EXEC | MFD_ALLOW_SEALING);
+  if (raw_fd < 0 && errno == EINVAL && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Kernel does not support MFD_EXEC";
+  }
+  ASSERT_THAT(raw_fd, SyscallSucceeds());
+  fbl::unique_fd fd(raw_fd);
+  ASSERT_THAT(ftruncate(fd.get(), static_cast<off_t>(page_size)), SyscallSucceeds());
+
+  struct stat st = {};
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & 0777u, 0777u);
+
+  auto active_exec = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd.get(), 0));
+
+  // Clear execute mode bits before adding `F_SEAL_EXEC`: on Linux, `F_SEAL_EXEC` prevents `chmod`
+  // from modifying execute bits (and only adds write/size seals if execute bits are still set),
+  // without restricting `mmap(PROT_EXEC)`, `/proc/self/smaps` `me`, or `mprotect(PROT_EXEC)`.
+  ASSERT_THAT(fchmod(fd.get(), 0666), SyscallSucceeds());
+  if (fcntl(fd.get(), F_ADD_SEALS, F_SEAL_EXEC) != 0) {
+    if (errno == EINVAL && !test_helper::IsStarnix()) {
+      GTEST_SKIP() << "Kernel does not support F_SEAL_EXEC";
+    }
+    FAIL() << "F_ADD_SEALS(F_SEAL_EXEC) failed: " << strerror(errno);
+  }
+  EXPECT_EQ(fcntl(fd.get(), F_GET_SEALS), F_SEAL_EXEC);
+  EXPECT_THAT(fchmod(fd.get(), 0777), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(fchmod(fd.get(), 0600), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(ExpectExecveatFails(fd.get(), EACCES));
+
+  auto expect_smaps_me = [](void* addr) {
+    std::string smaps;
+    ASSERT_TRUE(files::ReadFileToString("/proc/self/smaps", &smaps));
+    auto entry = test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(addr), smaps);
+    ASSERT_NE(entry, std::nullopt);
+    EXPECT_TRUE(entry->ContainsFlag("me"));
+  };
+
+  ASSERT_NO_FATAL_FAILURE(expect_smaps_me(active_exec.mapping()));
+  ASSERT_THAT(mprotect(active_exec.mapping(), page_size, PROT_READ), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(expect_smaps_me(active_exec.mapping()));
+  ASSERT_THAT(mprotect(active_exec.mapping(), page_size, PROT_READ | PROT_EXEC), SyscallSucceeds());
+
+  for (int flags : {MAP_PRIVATE, MAP_SHARED}) {
+    SCOPED_TRACE(flags);
+    auto fresh_ro = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, flags, fd.get(), 0));
+    ASSERT_NO_FATAL_FAILURE(expect_smaps_me(fresh_ro.mapping()));
+    EXPECT_THAT(mprotect(fresh_ro.mapping(), page_size, PROT_READ | PROT_EXEC), SyscallSucceeds());
+    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_EXEC, flags,
+                                              fd.get(), 0),
+                SyscallResultIsOk());
+  }
+}
+
 // These tests currently test `F_SEAL_FUTURE_WRITE`. `F_SEAL_WRITE` is covered
 // by GVisor tests.
 TEST_F(MemfdTest, MapWritableThenSealFutureWrite) {
@@ -160,8 +242,8 @@ TEST_F(MemfdTest, SealWriteBlocksSharedReadMmap) {
   }
 
   // Depending on Linux kernel version, `F_SEAL_WRITE` either rejects read-only `MAP_SHARED`
-  // mappings on a writable fd with `EPERM`, or permits the mapping while clearing `VM_MAYWRITE`
-  // so `mprotect(PROT_WRITE)` fails with `EACCES`.
+  // mappings on a writable fd with `EPERM`, or permits the mapping while clearing write upgrade
+  // permission so `mprotect(PROT_WRITE)` fails with `EACCES`.
   void* shared_ro = mmap(nullptr, page_size, PROT_READ, MAP_SHARED, fd_.get(), 0);
   if (shared_ro == MAP_FAILED) {
     EXPECT_EQ(errno, EPERM);
@@ -185,27 +267,57 @@ TEST_F(MemfdTest, SealWriteBlocksSharedReadMmap) {
 }
 
 TEST_F(MemfdTest, ChmodWithNOEXEC) {
-  auto fd = fbl::unique_fd(
-      static_cast<int>(syscall(__NR_memfd_create, "memfd_no_exec", MFD_NOEXEC_SEAL)));
+  int raw_fd = test_helper::MemFdCreate("memfd_no_exec", MFD_NOEXEC_SEAL);
+  if (raw_fd < 0 && errno == EINVAL && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Kernel does not support MFD_NOEXEC_SEAL";
+  }
+  ASSERT_THAT(raw_fd, SyscallSucceeds());
+  fbl::unique_fd fd(raw_fd);
 
-  // Setting the memfd that has the exec seal to executable should fail.
-  ASSERT_EQ(fchmod(fd.get(), S_IRWXU | S_IRWXG | S_IRWXO), -1);
+  struct stat st = {};
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & 0777u, 0666u);
+  EXPECT_EQ(fcntl(fd.get(), F_GET_SEALS), F_SEAL_EXEC);
+
+  // Executing an `MFD_NOEXEC_SEAL` memfd fails with `EACCES` because its mode lacks execute bits.
+  ASSERT_NO_FATAL_FAILURE(ExpectExecveatFails(fd.get(), EACCES));
+
+  // Reopening an `MFD_EXEC` memfd `O_RDONLY` and closing the writable fd lets `execveat` pass
+  // permission and write-guard checks and reach format validation (`ENOEXEC` for an empty memfd).
+  int raw_exec_fd = test_helper::MemFdCreate("memfd_exec_check", MFD_EXEC);
+  ASSERT_THAT(raw_exec_fd, SyscallSucceeds());
+  fbl::unique_fd exec_rw_fd(raw_exec_fd);
+  fbl::unique_fd exec_ro_fd(
+      open(("/proc/self/fd/" + std::to_string(exec_rw_fd.get())).c_str(), O_RDONLY));
+  ASSERT_TRUE(exec_ro_fd.is_valid()) << strerror(errno);
+  exec_rw_fd.reset();
+  ASSERT_NO_FATAL_FAILURE(ExpectExecveatFails(exec_ro_fd.get(), ENOEXEC));
+
+  // Setting the memfd that has the exec seal to executable should fail, while non-exec mode
+  // changes still succeed.
+  EXPECT_THAT(fchmod(fd.get(), S_IRWXU | S_IRWXG | S_IRWXO), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(fchmod(fd.get(), 0600), SyscallSucceeds());
 
   // Setting the memfd that does not have the exec seal to executable should succeed.
-  ASSERT_EQ(fchmod(fd_.get(), S_IRWXU | S_IRWXG | S_IRWXO), 0);
+  EXPECT_THAT(fchmod(fd_.get(), S_IRWXU | S_IRWXG | S_IRWXO), SyscallSucceeds());
 }
 
 TEST_F(MemfdTest, MapExecutableWithNOEXEC) {
-  if (!test_helper::IsStarnix()) {
-    GTEST_SKIP() << "This test does not work on host in CQ";
+  EXPECT_THAT(test_helper::MemFdCreate("memfd_both", MFD_NOEXEC_SEAL | MFD_EXEC),
+              SyscallFailsWithErrno(EINVAL));
+
+  int raw_fd = test_helper::MemFdCreate("memfd_no_exec", MFD_NOEXEC_SEAL);
+  if (raw_fd < 0 && errno == EINVAL && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Kernel does not support MFD_NOEXEC_SEAL";
   }
+  ASSERT_THAT(raw_fd, SyscallSucceeds());
+  fbl::unique_fd fd(raw_fd);
 
-  auto fd = fbl::unique_fd(
-      static_cast<int>(syscall(__NR_memfd_create, "memfd_no_exec", MFD_NOEXEC_SEAL)));
-
-  // Map the fd with the noexec seal.
-  addr_ = mmap(0, kPageSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED, fd.get(), 0);
-  ASSERT_EQ(addr_, MAP_FAILED);
+  // On Linux, `MFD_NOEXEC_SEAL` clears execute mode bits and seals `chmod` via `F_SEAL_EXEC`,
+  // without blocking `mmap(PROT_EXEC)`.
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, kPageSize, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                            MAP_SHARED, fd.get(), 0),
+              SyscallResultIsOk());
 
   // Map the default memfd that does not have the exec seal.
   addr_ = mmap(0, kPageSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED, fd_.get(), 0);
@@ -213,27 +325,74 @@ TEST_F(MemfdTest, MapExecutableWithNOEXEC) {
 }
 
 TEST_F(MemfdTest, MapNonExecutableWithNOEXEC) {
-  if (!test_helper::IsStarnix()) {
-    GTEST_SKIP() << "This test does not work on host in CQ";
+  int raw_fd = test_helper::MemFdCreate("memfd_no_exec", MFD_NOEXEC_SEAL);
+  if (raw_fd < 0 && errno == EINVAL && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Kernel does not support MFD_NOEXEC_SEAL";
   }
-  auto fd = fbl::unique_fd(
-      static_cast<int>(syscall(__NR_memfd_create, "memfd_no_exec", MFD_NOEXEC_SEAL)));
+  ASSERT_THAT(raw_fd, SyscallSucceeds());
+  fbl::unique_fd fd(raw_fd);
   addr_ = mmap(0, kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
   ASSERT_NE(addr_, MAP_FAILED);
 }
 
-TEST_F(MemfdTest, CreateExecutableThenSealThenMap) {
-  if (!test_helper::IsStarnix()) {
-    GTEST_SKIP() << "This test does not work on host in CQ";
+TEST_F(MemfdTest, CreateExecutableAddSealExecWithWritableMappingReturnsBusy) {
+  int raw_fd = test_helper::MemFdCreate("memfd_exec_busy", MFD_EXEC | MFD_ALLOW_SEALING);
+  if (raw_fd < 0 && errno == EINVAL && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Kernel does not support MFD_EXEC";
   }
-  auto fd = fbl::unique_fd(
-      static_cast<int>(syscall(__NR_memfd_create, "memfd_no_exec", MFD_EXEC | MFD_ALLOW_SEALING)));
-  ASSERT_EQ(fcntl(fd.get(), F_ADD_SEALS, F_SEAL_EXEC), 0);
+  ASSERT_THAT(raw_fd, SyscallSucceeds());
+  fbl::unique_fd fd(raw_fd);
 
-  addr_ = mmap(0, kPageSize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_SHARED, fd.get(), 0);
-  ASSERT_EQ(addr_, MAP_FAILED);
+  // Adding `F_SEAL_EXEC` while execute bits are set expands to include `F_SEAL_WRITE`, so an
+  // active writable `MAP_SHARED` mapping causes `F_ADD_SEALS(F_SEAL_EXEC)` to fail with `EBUSY`.
+  auto rw_shared = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0));
+  int seal_res = fcntl(fd.get(), F_ADD_SEALS, F_SEAL_EXEC);
+  if (seal_res == -1 && errno == EINVAL && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Kernel does not support F_SEAL_EXEC";
+  }
+  EXPECT_EQ(seal_res, -1);
+  EXPECT_EQ(errno, EBUSY);
+}
 
-  ASSERT_EQ(fchmod(fd.get(), S_IRWXU | S_IRWXG | S_IRWXO), -1);
+TEST_F(MemfdTest, CreateExecutableThenSealThenMap) {
+  int raw_fd = test_helper::MemFdCreate("memfd_exec", MFD_EXEC | MFD_ALLOW_SEALING);
+  if (raw_fd < 0 && errno == EINVAL && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Kernel does not support MFD_EXEC";
+  }
+  ASSERT_THAT(raw_fd, SyscallSucceeds());
+  fbl::unique_fd fd(raw_fd);
+
+  struct stat st = {};
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & 0777u, 0777u);
+
+  if (fcntl(fd.get(), F_ADD_SEALS, F_SEAL_EXEC) != 0) {
+    if (errno == EINVAL && !test_helper::IsStarnix()) {
+      GTEST_SKIP() << "Kernel does not support F_SEAL_EXEC";
+    }
+    FAIL() << "F_ADD_SEALS(F_SEAL_EXEC) failed: " << strerror(errno);
+  }
+  EXPECT_EQ(fcntl(fd.get(), F_GET_SEALS),
+            F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_EXEC);
+
+  // Writable shared mappings fail with `EPERM` due to `F_SEAL_WRITE`, while executable private
+  // mappings and read-only shared mappings still succeed.
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, kPageSize, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                            MAP_SHARED, fd.get(), 0),
+              SyscallResultIsErrno(EPERM));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, kPageSize, PROT_READ | PROT_EXEC, MAP_PRIVATE,
+                                            fd.get(), 0),
+              SyscallResultIsOk());
+  fbl::unique_fd ro_fd(open(("/proc/self/fd/" + std::to_string(fd.get())).c_str(), O_RDONLY));
+  ASSERT_TRUE(ro_fd.is_valid()) << strerror(errno);
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, kPageSize, PROT_READ | PROT_EXEC, MAP_SHARED,
+                                            ro_fd.get(), 0),
+              SyscallResultIsOk());
+
+  // Changing execute bits fails with `EPERM`, while non-exec mode changes succeed.
+  EXPECT_THAT(fchmod(fd.get(), 0666), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(fchmod(fd.get(), 0555), SyscallSucceeds());
 }
 
 INSTANTIATE_TEST_SUITE_P(MemfdFaultTest, FaultFileTest, ::testing::Values(CreateMemFd));

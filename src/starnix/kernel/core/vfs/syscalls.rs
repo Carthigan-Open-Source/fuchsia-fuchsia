@@ -268,8 +268,21 @@ pub fn sys_fcntl(
                 // Cannot add seals if the file is not writable
                 return error!(EPERM);
             }
-            let mut state = file.name.entry.node.write_guard_state.lock();
-            let flags = SealFlags::from_bits_truncate(arg as u32);
+            let node = file.node();
+            let mut flags = SealFlags::from_bits_truncate(arg as u32);
+            // Hold `node.info()` across `node.write_guard_state.lock()` when adding `F_SEAL_EXEC`
+            // so concurrent `chmod` updates serialize with checking execute mode bits.
+            let _info = flags.contains(SealFlags::NO_EXEC).then(|| {
+                let info = node.info();
+                if info.mode.intersects(FileMode::IXUSR | FileMode::IXGRP | FileMode::IXOTH) {
+                    flags |= SealFlags::SHRINK
+                        | SealFlags::GROW
+                        | SealFlags::WRITE
+                        | SealFlags::FUTURE_WRITE;
+                }
+                info
+            });
+            let mut state = node.write_guard_state.lock();
             state.try_add_seal(flags)?;
             Ok(SUCCESS)
         }
@@ -1601,6 +1614,10 @@ pub fn sys_memfd_create(
         != 0
     {
         track_stub!(TODO("https://fxbug.dev/322875665"), "memfd_create unknown flags", flags);
+        return error!(EINVAL);
+    }
+
+    if flags & MFD_NOEXEC_SEAL != 0 && flags & MFD_EXEC != 0 {
         return error!(EINVAL);
     }
 
