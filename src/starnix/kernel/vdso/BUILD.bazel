@@ -120,5 +120,8 @@ linux_resource(
 alias(
     name = "vdso",
     actual = ":vdso_data",
-    visibility = ["//src/starnix:__subpackages__"],
+    visibility = [
+        "//src/starnix:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
 )

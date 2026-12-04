@@ -23,6 +23,7 @@ rustc_library(
         "//src/starnix/kernel/core:__pkg__",
         "//src/starnix/kernel/syscall_loop:__pkg__",
         "//src/starnix/modules:__subpackages__",
+        "//vendor/google:__subpackages__",
     ],
     with_unit_tests = True,
     deps = [

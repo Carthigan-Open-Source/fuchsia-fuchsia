@@ -37,7 +37,10 @@ rustc_library("starnix_kernel_lib") {
     "hwasan",
   ]
 
-  visibility = [ ":*" ]
+  visibility = [
+    ":*",
+    "//vendor/google/*",
+  ]
 
   source_root = "lib.rs"
   deps = [

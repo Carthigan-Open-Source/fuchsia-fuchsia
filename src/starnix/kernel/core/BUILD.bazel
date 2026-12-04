@@ -301,6 +301,7 @@ rustc_library(
         "//src/starnix/runner/lib/kernel_manager:__pkg__",
         "//src/starnix/tests/kernel_core_bench:__pkg__",
         "//src/starnix/tests/selinux/bench:__pkg__",
+        "//vendor/google:__subpackages__",
     ],
     deps = [
         "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_rust",

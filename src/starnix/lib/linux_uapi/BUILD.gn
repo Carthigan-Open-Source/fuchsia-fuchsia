@@ -71,6 +71,7 @@ rustc_library("linux_uapi") {
     "//src/starnix/tests/*",
     "//src/storage/benchmarks/verity:*",
     "//src/storage/crypt/starnix:*",
+    "//vendor/google/*",
   ]
   deps = [
     "//third_party/rust_crates:static_assertions",

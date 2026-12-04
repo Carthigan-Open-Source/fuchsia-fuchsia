@@ -90,6 +90,7 @@ rustc_library("starnix_uapi") {
     "//src/starnix/runner/lib/kernel_manager:*",
     "//src/starnix/tests/selinux/bench:*",
     "//src/storage/crypt/starnix:*",
+    "//vendor/google/*",
   ]
   deps = [
     "//sdk/rust/zx-status",

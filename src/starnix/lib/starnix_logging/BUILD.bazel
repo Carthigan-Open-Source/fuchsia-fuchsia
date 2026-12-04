@@ -29,6 +29,7 @@ rustc_library(
         "//src/starnix/lib:__subpackages__",
         "//src/starnix/modules:__subpackages__",
         "//src/starnix/runner/lib/kernel_manager:__pkg__",
+        "//vendor/google:__subpackages__",
     ],
     deps = [
         "//sdk/rust/zx",

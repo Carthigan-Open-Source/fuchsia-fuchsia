@@ -37,6 +37,7 @@ rustc_library(
         "//src/starnix/kernel/runner:__pkg__",
         "//src/starnix/lib:__subpackages__",
         "//src/starnix/modules:__subpackages__",
+        "//vendor/google:__subpackages__",
     ],
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",

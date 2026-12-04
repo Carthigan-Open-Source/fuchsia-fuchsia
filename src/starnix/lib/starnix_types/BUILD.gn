@@ -58,6 +58,7 @@ rustc_library("starnix_types") {
     "//src/starnix/kernel/runner:*",
     "//src/starnix/lib/*",
     "//src/starnix/modules/*",
+    "//vendor/google/*",
   ]
   deps = [
     "//sdk/fidl/fuchsia.io:fuchsia.io_rust",

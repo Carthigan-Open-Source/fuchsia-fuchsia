@@ -14,7 +14,10 @@ package(default_applicable_licenses = ["//:license"])
 alias(
     name = "kernel_library_config",
     actual = "//src/starnix/config:starnix_clippy_lints",
-    visibility = ["//src/starnix:__subpackages__"],
+    visibility = [
+        "//src/starnix:__subpackages__",
+        "//vendor/google:__subpackages__",
+    ],
 )
 
 py_binary(

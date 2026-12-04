@@ -60,7 +60,10 @@ rustc_library("modules") {
 
   configs += [ "//src/starnix/build:kernel_library_config" ]
 
-  visibility = [ "//src/starnix/kernel/*" ]
+  visibility = [
+    "//src/starnix/kernel/*",
+    "//vendor/google/*",
+  ]
 
   deps = [
     ":registry",
@@ -161,6 +164,7 @@ rustc_library("registry") {
     ":*",
     "//src/starnix/kernel/*",
     "//src/starnix/modules/*",
+    "//vendor/google/*",
   ]
   deps = [
     "//src/lib/diagnostics/inspect/rust",
