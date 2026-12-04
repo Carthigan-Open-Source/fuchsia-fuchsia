@@ -6,6 +6,7 @@ import("//build/bazel/bazel_action.gni")
 import("//build/bazel/bazel_inputs.gni")
 import("//build/bazel/bazel_workspace.gni")
 import("//build/bazel/generate_prebuilt_dir_content_hash.gni")
+import("//build/prebuilt/cipd_prebuilt.gni")
 
 # Generate a Fuchsia Bazel SDK directory at build time from the
 # content of a given IDK export directory. This does not require
@@ -30,8 +31,7 @@ template("generate_fuchsia_bazel_sdk") {
   }
 
   _output_dir = "${target_out_dir}/${_output_name}"
-  _buildifier_tool =
-      "//prebuilt/third_party/buildifier/${host_os}-${host_cpu}/buildifier"
+  _buildifier_tool = "${cipd_prebuilt_root}/prebuilt/third_party/buildifier/${host_platform}/buildifier"
 
   # Use the final version of @rules_fuchsia that can be used OOT.
   _bazel_rules_fuchsia_dep = "//:rules_fuchsia.export"
@@ -64,6 +64,7 @@ template("generate_fuchsia_bazel_sdk") {
     ]
 
     deps = [
+      "//build/prebuilt/third_party/buildifier",
       _bazel_rules_fuchsia_dep,
       invoker.idk_export_target,
     ]

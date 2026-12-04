@@ -283,8 +283,9 @@ generate_bazel_sdk = rule(
             cfg = "exec",
         ),
         "_buildifier_tool": attr.label(
-            default = "//:prebuilt/third_party/buildifier/%s/buildifier" % build_config.host_tag,
+            default = "//build/prebuilt/third_party/buildifier",
             allow_single_file = True,
+            cfg = "exec",
         ),
     },
 )
