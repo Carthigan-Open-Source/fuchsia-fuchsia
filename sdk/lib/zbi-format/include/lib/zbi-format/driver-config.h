@@ -99,7 +99,7 @@ typedef uint32_t zbi_kernel_driver_t;
 // `QRNG`
 #define ZBI_KERNEL_DRIVER_QCOM_RNG ((zbi_kernel_driver_t)(0x474E5251u))
 
-// 'SMMU'
+// 'QMMU' in ASCII (historical spelling; kept as-is for compatibility).
 #define ZBI_KERNEL_DRIVER_ARM_SMMU_V2 ((zbi_kernel_driver_t)(0x554D4D51u))
 
 // 'SMV3'

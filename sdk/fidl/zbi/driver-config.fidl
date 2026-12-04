@@ -89,7 +89,7 @@ type KernelDriver = enum : uint32 {
     /// `QRNG`
     QcomRng = 0x474E5251;
 
-    /// 'SMMU'
+    /// 'QMMU' in ASCII (historical spelling; kept as-is for compatibility).
     ArmSmmuV2 = 0x554D4D51;
 
     /// 'SMV3'
