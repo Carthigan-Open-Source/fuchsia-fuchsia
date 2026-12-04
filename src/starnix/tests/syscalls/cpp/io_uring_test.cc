@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <string>
 
 #include <fbl/unique_fd.h>
@@ -286,6 +287,26 @@ TEST(IoUringTest, MremapCannotExpandRingMappings) {
   EXPECT_THAT(reinterpret_cast<intptr_t>(mremap(sqes_map->mapping(), sizes.sqes_pages_len,
                                                 sizes.sqes_pages_len + page_size, MREMAP_MAYMOVE)),
               SyscallFailsWithErrno(EFAULT));
+}
+
+TEST(IoUringTest, EnterZeroToSubmitDoesNotConsumeSqe) {
+  auto io_uring_res = io_uring_helper::IoUring::Create(4);
+  ASSERT_THAT(io_uring_res, SyscallResultIsOk());
+  auto ring = std::move(io_uring_res.value());
+
+  ring->SubmitSqe([](io_uring_helper::Sqe* sqe) {
+    sqe->opcode = IORING_OP_NOP;
+    sqe->user_data = 42;
+  });
+
+  ASSERT_THAT(io_uring_enter(ring->fd(), /*to_submit=*/0, 0, 0, nullptr),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(ring->cq_tail_ptr()->load(std::memory_order_acquire), 0U);
+
+  ASSERT_THAT(io_uring_enter(ring->fd(), /*to_submit=*/1, 1, IORING_ENTER_GETEVENTS, nullptr),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(ring->cq_tail_ptr()->load(std::memory_order_acquire), 1U);
+  EXPECT_EQ(ring->cqes()[0].user_data, 42U);
 }
 
 }  // namespace

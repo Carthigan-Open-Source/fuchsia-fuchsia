@@ -750,16 +750,16 @@ impl IoUringFileObject {
         _flags: u32,
     ) -> Result<u32, Errno> {
         let mut submitted = 0;
-        while let Some(sq_entry) = self.queue.pop_sq_entry()? {
+        while submitted < to_submit {
+            let Some(sq_entry) = self.queue.pop_sq_entry()? else {
+                break;
+            };
             submitted += 1;
             // We currently act as if every SqEntry has IOSQE_IO_DRAIN.
             let mut complete_flags: u32 = 0;
             let result = self.execute(current_task, &sq_entry, &mut complete_flags);
             let cq_entry = sq_entry.complete(result, complete_flags);
             self.queue.push_cq_entry(&cq_entry)?;
-            if submitted >= to_submit {
-                break;
-            }
         }
         Ok(submitted)
     }
