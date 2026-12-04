@@ -276,6 +276,18 @@ impl<OT: ot::Ip6 + ot::ChannelMonitor> DriverState<OT> {
     }
 }
 
+impl<OT: ot::Thread> DriverState<OT> {
+    /// Applies the configured MLE link mode from [`DriverOptions`].
+    ///
+    /// It overrides the mode OpenThread restored from its settings (set by an earlier config or
+    /// by `ot-ctl mode`).
+    pub fn apply_link_mode(&self) {
+        self.ot_instance
+            .set_link_mode(self.options.link_mode.into())
+            .expect("LinkMode only holds modes that OpenThread accepts");
+    }
+}
+
 impl<OT: ot::BackboneRouter> DriverState<OT> {
     pub fn new(
         ot_instance: OT,

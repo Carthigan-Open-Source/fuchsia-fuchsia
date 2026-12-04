@@ -127,6 +127,12 @@ const OT_RCP_NODE_ID_CONFIG: &str = "fuchsia.openthread.rcp.NodeId";
 /// `lowpan-ot-driver`'s channel monitor config capability.
 const LOWPAN_OT_DRIVER_CHANNEL_MONITOR_CONFIG: &str = "fuchsia.lowpan.driver.ChannelMonitor";
 
+/// `lowpan-ot-driver`'s MLE link mode config capability.
+const LOWPAN_OT_DRIVER_LINK_MODE_CONFIG: &str = "fuchsia.lowpan.driver.LinkMode";
+
+/// The link mode of a router-capable Full Thread Device, in `ot-ctl mode` notation.
+const ROUTER_LINK_MODE: &str = "rdn";
+
 /// The kind of a Thread node.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ThreadNodeKind {
@@ -233,13 +239,23 @@ fn realm_children(
             )),
             // Started by the fixture once the node's interfaces are in place, see `Node::new`.
             eager: Some(false),
-            // Disable OpenThread's periodic channel monitor: its energy scans tune the simulated
-            // radio off-channel across every channel, creating a window where unicast frames are
-            // dropped.
-            config_values: Some(vec![fnetemul::ChildConfigValue {
-                capability: LOWPAN_OT_DRIVER_CHANNEL_MONITOR_CONFIG.to_string(),
-                value: fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Bool(false)),
-            }]),
+            config_values: Some(vec![
+                // Disable OpenThread's periodic channel monitor: its energy scans tune the
+                // simulated radio off-channel across every channel, creating a window where
+                // unicast frames are dropped.
+                fnetemul::ChildConfigValue {
+                    capability: LOWPAN_OT_DRIVER_CHANNEL_MONITOR_CONFIG.to_string(),
+                    value: fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::Bool(false)),
+                },
+                // netemul routes only the config capabilities listed here, and the driver fails
+                // to start if its link mode isn't routed, so every node gets one.
+                fnetemul::ChildConfigValue {
+                    capability: LOWPAN_OT_DRIVER_LINK_MODE_CONFIG.to_string(),
+                    value: fdecl::ConfigValue::Single(fdecl::ConfigSingleValue::String(
+                        ROUTER_LINK_MODE.to_string(),
+                    )),
+                },
+            ]),
             ..Default::default()
         },
     ]

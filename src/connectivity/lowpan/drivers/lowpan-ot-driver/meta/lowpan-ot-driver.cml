@@ -66,6 +66,22 @@
             availability: "optional",
             default: true,
         },
+
+        // MLE link mode, in `ot-ctl mode` notation: any of `r`
+        // (rx-on-when-idle), `d` (Full Thread Device) and `n` (full Network
+        // Data), or `-` for none. Applied each time OpenThread starts,
+        // including after `ot-ctl reset` and `ot-ctl factoryreset`, overriding
+        // any mode OpenThread persisted. Defaults to a router-capable FTD in
+        // production; tests can route `rn` for end devices. The driver fails
+        // to start on an invalid value.
+        {
+            config: "fuchsia.lowpan.driver.LinkMode",
+            key: "link_mode",
+            type: "string",
+            max_size: 3,
+            availability: "optional",
+            default: "rdn",
+        },
     ],
     expose: [
         {

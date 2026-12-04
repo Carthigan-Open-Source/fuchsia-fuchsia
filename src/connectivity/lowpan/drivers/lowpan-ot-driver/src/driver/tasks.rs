@@ -394,7 +394,7 @@ where
     }
 
     /// Initializes OpenThread instance. LOCKS DRIVER STATE.
-    fn init_ot(&self) {
+    pub(super) fn init_ot(&self) {
         let mut driver_state = self.driver_state.lock();
 
         driver_state.ot_instance.ip6_set_address_fn(Some(
@@ -426,15 +426,9 @@ where
             warn!("Unable to start SRP advertising proxy: {:?}", err);
         }
 
-        // Make sure we are a router.
-        driver_state
-            .ot_instance
-            .set_link_mode(
-                ot::LinkModeConfig::IS_FTD
-                    | ot::LinkModeConfig::NETWORK_DATA
-                    | ot::LinkModeConfig::RX_ON_WHEN_IDLE,
-            )
-            .unwrap();
+        // This runs for every new OpenThread instance, so the configured link mode also holds
+        // after `ot-ctl reset` and `ot-ctl factoryreset`.
+        driver_state.apply_link_mode();
 
         // Make sure SLAAC addresses are turned on.
         driver_state.ot_instance.ip6_set_slaac_enabled(true);

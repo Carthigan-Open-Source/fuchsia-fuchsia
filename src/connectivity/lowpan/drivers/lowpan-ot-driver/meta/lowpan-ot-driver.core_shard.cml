@@ -117,6 +117,15 @@
             availability: "optional",
         },
 
+        // Use the component's default, a router-capable FTD. Test realms
+        // that launch the driver can supply another mode instead.
+        {
+            config: "fuchsia.lowpan.driver.LinkMode",
+            from: "void",
+            to: "#lowpan-ot-driver",
+            availability: "optional",
+        },
+
         // offers for lowpan-monitor
         {
             protocol: [ "fuchsia.component.Binder" ],

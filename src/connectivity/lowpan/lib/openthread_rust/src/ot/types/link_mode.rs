@@ -48,6 +48,14 @@ impl LinkModeConfig {
     pub fn full_network_data(&self) -> bool {
         self.contains(Self::NETWORK_DATA)
     }
+
+    /// Returns true if OpenThread accepts this as the device's own mode, which requires a Full
+    /// Thread Device to be rx-on-when-idle.
+    ///
+    /// Functional equivalent of OpenThread's `DeviceMode::IsValid`.
+    pub fn is_valid(&self) -> bool {
+        self.is_mtd() || self.rx_on_while_idle()
+    }
 }
 
 impl From<otLinkModeConfig> for LinkModeConfig {

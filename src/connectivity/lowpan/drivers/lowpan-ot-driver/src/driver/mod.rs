@@ -71,6 +71,65 @@ impl std::fmt::Display for ResetRequested {
 pub struct DriverOptions {
     /// Whether OpenThread's periodic channel monitor runs when the interface is up.
     pub channel_monitor: bool,
+    /// MLE link mode applied each time OpenThread starts.
+    pub link_mode: LinkMode,
+}
+
+/// A valid MLE link mode, parsed from `ot-ctl mode` notation.
+///
+/// The notation lists any of `r` (rx-on-when-idle), `d` (Full Thread Device) and `n` (full
+/// Network Data), each at most once and in any order, or is `-` for none of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkMode(ot::LinkModeConfig);
+
+/// Why a string isn't a valid [`LinkMode`].
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidLinkMode {
+    #[error("empty link mode; use \"-\" for no flags")]
+    Empty,
+    #[error("unknown link mode flag {0:?}; expected any of 'r', 'd' and 'n', or \"-\"")]
+    UnknownFlag(char),
+    #[error("repeated link mode flag {0:?}")]
+    RepeatedFlag(char),
+    #[error("a Full Thread Device ('d') must be rx-on-when-idle ('r')")]
+    FtdWithoutRxOn,
+}
+
+impl std::str::FromStr for LinkMode {
+    type Err = InvalidLinkMode;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.is_empty() {
+            return Err(InvalidLinkMode::Empty);
+        }
+        if s == "-" {
+            return Ok(Self(ot::LinkModeConfig::empty()));
+        }
+        let mut mode = ot::LinkModeConfig::empty();
+        for c in s.chars() {
+            let flag = match c {
+                'r' => ot::LinkModeConfig::RX_ON_WHEN_IDLE,
+                'd' => ot::LinkModeConfig::IS_FTD,
+                'n' => ot::LinkModeConfig::NETWORK_DATA,
+                c => return Err(InvalidLinkMode::UnknownFlag(c)),
+            };
+            if mode.contains(flag) {
+                return Err(InvalidLinkMode::RepeatedFlag(c));
+            }
+            mode |= flag;
+        }
+        // `set_link_mode` rejects a mode that isn't valid, so every `LinkMode` must be valid.
+        if !mode.is_valid() {
+            return Err(InvalidLinkMode::FtdWithoutRxOn);
+        }
+        Ok(Self(mode))
+    }
+}
+
+impl From<LinkMode> for ot::LinkModeConfig {
+    fn from(LinkMode(mode): LinkMode) -> Self {
+        mode
+    }
 }
 
 #[derive(Debug)]

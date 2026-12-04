@@ -23,7 +23,7 @@ use openthread_fuchsia::Platform as OtPlatform;
 use config::Config;
 use fidl::endpoints::{ClientEnd, create_proxy};
 
-use crate::driver::{DriverOptions, OtDriver, ProductMetadata, get_product_metadata};
+use crate::driver::{DriverOptions, LinkMode, OtDriver, ProductMetadata, get_product_metadata};
 use crate::prelude::*;
 use fuchsia as _;
 use futures::channel::mpsc;
@@ -413,9 +413,8 @@ async fn main() -> Result<(), Error> {
     use std::path::Path;
 
     let config = Config::try_new().context("Config::try_new")?;
-    let lowpan_ot_driver_config::Config { channel_monitor } =
+    let lowpan_ot_driver_config::Config { channel_monitor, link_mode } =
         lowpan_ot_driver_config::Config::take_from_startup_handle();
-    let driver_options = DriverOptions { channel_monitor };
 
     // Use the diagnostics_log library directly rather than e.g. the #[fuchsia::main] macro on
     // the main function, so that we can specify the logging severity level at runtime based on a
@@ -427,6 +426,11 @@ async fn main() -> Result<(), Error> {
     // Make sure OpenThread is logging at a similar level as the rest of the system.
     ot::set_logging_level(openthread_fuchsia::logging::ot_log_level_from(config.log_level));
 
+    let link_mode = link_mode
+        .parse::<LinkMode>()
+        .inspect_err(|err| error!(link_mode:?, err:?; "Invalid link_mode config"))
+        .with_context(|| format!("invalid link_mode config {link_mode:?}"))?;
+    let driver_options = DriverOptions { channel_monitor, link_mode };
     info!(driver_options:?; "Driver options");
 
     if Path::new("/config/data/bootstrap_config.json").exists() {

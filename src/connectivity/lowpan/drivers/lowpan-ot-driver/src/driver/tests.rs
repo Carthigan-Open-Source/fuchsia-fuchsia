@@ -45,6 +45,13 @@ static TEST_CREDENTIAL: LazyLock<Credential> = LazyLock::new(|| {
 
 const DEFAULT_TEST_TIMEOUT: MonotonicDuration = MonotonicDuration::from_seconds(45);
 
+/// The link mode that production uses (the CML default `rdn`): a router-capable FTD.
+const ROUTER_LINK_MODE: LinkMode = LinkMode(
+    ot::LinkModeConfig::RX_ON_WHEN_IDLE
+        .union(ot::LinkModeConfig::IS_FTD)
+        .union(ot::LinkModeConfig::NETWORK_DATA),
+);
+
 /// Runs the fake Spinel NCP future on a dedicated background thread so synchronous OpenThread
 /// Spinel initialization and requests cannot deadlock against the test executor.
 struct BackgroundNcp {
@@ -138,7 +145,7 @@ where
         ProductMetadata::default(),
         sender,
         border_agent_sender,
-        DriverOptions { channel_monitor: true },
+        DriverOptions { channel_monitor: true, link_mode: ROUTER_LINK_MODE },
     ));
 
     // Note that we cannot move this into an async block because
@@ -1061,7 +1068,7 @@ async fn test_epskc_callback_captures_intermediate_states_before_async_handling(
         ProductMetadata::default(),
         sender,
         border_agent_sender,
-        DriverOptions { channel_monitor: true },
+        DriverOptions { channel_monitor: true, link_mode: ROUTER_LINK_MODE },
     );
 
     driver.driver_state.lock().setup_border_agent_ephemeral_key_callback();
@@ -1153,7 +1160,7 @@ fn with_ot_driver(
         ProductMetadata::default(),
         sender,
         border_agent_sender,
-        DriverOptions { channel_monitor: true },
+        DriverOptions { channel_monitor: true, link_mode: ROUTER_LINK_MODE },
     );
 
     fun(&driver);
@@ -1265,8 +1272,8 @@ async fn test_set_ip6_enabled_honors_channel_monitor_option() {
         let net_if_id = std::num::NonZeroU64::new(1).unwrap();
 
         // Configured off: bringing up IPv6 disables the auto-started channel monitor.
-        let state =
-            DriverState::new(instance, net_if_id, None, DriverOptions { channel_monitor: false });
+        let options = DriverOptions { channel_monitor: false, link_mode: ROUTER_LINK_MODE };
+        let state = DriverState::new(instance, net_if_id, None, options);
         state.set_ip6_enabled(true).expect("set_ip6_enabled(true)");
         assert!(!state.ot_instance.channel_monitor_is_enabled());
         // Calling again while already up is a no-op.
@@ -1279,11 +1286,99 @@ async fn test_set_ip6_enabled_honors_channel_monitor_option() {
             state.ot_instance,
             net_if_id,
             None,
-            DriverOptions { channel_monitor: true },
+            DriverOptions { channel_monitor: true, link_mode: ROUTER_LINK_MODE },
         );
         state.set_ip6_enabled(true).expect("set_ip6_enabled(true)");
         assert!(state.ot_instance.channel_monitor_is_enabled());
         state.set_ip6_enabled(false).expect("set_ip6_enabled(false)");
         state.ot_instance
     });
+}
+
+#[fuchsia::test]
+fn test_link_mode_from_str() {
+    use ot::LinkModeConfig;
+
+    for (input, expected) in [
+        (
+            "rdn",
+            LinkModeConfig::RX_ON_WHEN_IDLE | LinkModeConfig::IS_FTD | LinkModeConfig::NETWORK_DATA,
+        ),
+        (
+            "ndr",
+            LinkModeConfig::RX_ON_WHEN_IDLE | LinkModeConfig::IS_FTD | LinkModeConfig::NETWORK_DATA,
+        ),
+        ("rd", LinkModeConfig::RX_ON_WHEN_IDLE | LinkModeConfig::IS_FTD),
+        ("rn", LinkModeConfig::RX_ON_WHEN_IDLE | LinkModeConfig::NETWORK_DATA),
+        ("r", LinkModeConfig::RX_ON_WHEN_IDLE),
+        ("n", LinkModeConfig::NETWORK_DATA),
+        ("-", LinkModeConfig::empty()),
+    ] {
+        assert_eq!(
+            input.parse::<LinkMode>().map(LinkModeConfig::from),
+            Ok(expected),
+            "input: {input:?}"
+        );
+    }
+
+    for (input, expected) in [
+        ("", InvalidLinkMode::Empty),
+        ("x", InvalidLinkMode::UnknownFlag('x')),
+        ("R", InvalidLinkMode::UnknownFlag('R')),
+        ("-r", InvalidLinkMode::UnknownFlag('-')),
+        ("r-", InvalidLinkMode::UnknownFlag('-')),
+        ("rr", InvalidLinkMode::RepeatedFlag('r')),
+        ("rnn", InvalidLinkMode::RepeatedFlag('n')),
+        ("d", InvalidLinkMode::FtdWithoutRxOn),
+        ("dn", InvalidLinkMode::FtdWithoutRxOn),
+    ] {
+        assert_eq!(input.parse::<LinkMode>(), Err(expected), "input: {input:?}");
+    }
+}
+
+/// A non-default link mode (`rn`): a rx-on-when-idle Minimal Thread Device with full Network Data.
+const END_DEVICE_LINK_MODE: LinkMode =
+    LinkMode(ot::LinkModeConfig::RX_ON_WHEN_IDLE.union(ot::LinkModeConfig::NETWORK_DATA));
+
+/// `init_ot` applies the configured link mode over the mode OpenThread restored from its
+/// settings, such as one set earlier with `ot-ctl mode`. `main()` builds a new driver with the
+/// same options after every reset, so this also covers `ot-ctl reset` and `ot-ctl factoryreset`.
+#[fuchsia::test(threads = 10)]
+async fn test_init_ot_overrides_persisted_link_mode() {
+    let _singleton_lock = TEST_HARNESS_SINGLETON_LOCK.lock();
+
+    let (sink, stream, ncp_task) = new_fake_spinel_pair();
+    let _ncp = BackgroundNcp::spawn(ncp_task);
+
+    let instance = ot::Instance::new(Platform::build().init(move || (sink, stream)));
+    ot::set_logging_level(ot::LogLevel::Crit);
+
+    // Stands in for the mode `Mle::Restore` reads back when the instance starts.
+    let persisted = ot::LinkModeConfig::RX_ON_WHEN_IDLE;
+    instance.set_link_mode(persisted).expect("set_link_mode");
+
+    let (sender, _receiver) = mpsc::channel(10);
+    let (border_agent_sender, _border_agent_receiver) = mpsc::channel(10);
+    let driver = OtDriver::new(
+        instance,
+        DummyNetworkInterface::default(),
+        DummyBackboneInterface::default(),
+        ProductMetadata::default(),
+        sender,
+        border_agent_sender,
+        DriverOptions { channel_monitor: true, link_mode: END_DEVICE_LINK_MODE },
+    );
+    // `init_ot` starts the multicast routing manager, which opens a socket that the test realm
+    // doesn't allow. Production runs without one when there is no backbone interface.
+    driver.driver_state.lock().multicast_routing_manager = None;
+    // Building the driver leaves the mode alone; `init_ot` applies the configured one.
+    assert_eq!(driver.driver_state.lock().ot_instance.get_link_mode(), persisted);
+
+    driver.init_ot();
+
+    assert_eq!(driver.driver_state.lock().ot_instance.get_link_mode(), END_DEVICE_LINK_MODE.into());
+
+    // Silence the errors OpenThread logs while it shuts down. `driver` still owns the instance
+    // here, and drops before `_ncp`.
+    ot::set_logging_level(ot::LogLevel::None);
 }
