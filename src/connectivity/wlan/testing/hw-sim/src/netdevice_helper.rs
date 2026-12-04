@@ -102,7 +102,7 @@ pub async fn start_session(
     // Wait for the port to come online. Otherwise, tests may attempt to use the data path before
     // the network device is ready to handle frames.
     loop {
-        if let Some(flags) = watcher_proxy.watch_status().await.unwrap().flags {
+        if let Some(flags) = watcher_proxy.watch_status().await.unwrap().0.flags {
             if flags == fidl_fuchsia_hardware_network::StatusFlags::ONLINE {
                 log::info!("Network device port online!");
                 break;

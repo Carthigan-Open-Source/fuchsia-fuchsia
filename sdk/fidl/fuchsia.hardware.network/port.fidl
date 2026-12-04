@@ -4,6 +4,7 @@
 library fuchsia.hardware.network;
 
 using fuchsia.power.broker;
+using fuchsia.power.system;
 using zx;
 
 /// The maximum number of status samples that can be buffered by a
@@ -81,9 +82,12 @@ closed protocol StatusWatcher {
     /// `WatchStatus` may return a queued status change, depending on how many
     /// status changed happened since the last call to `WatchStatus`.
     ///
-    /// - response `device_status` the most recent port status.
-    strict WatchStatus() -> (struct {
+    /// - response `port_status` the most recent port status.
+    /// - response `wake_lease` an optional wake lease to prevent system
+    ///   suspension while the status change is processed.
+    strict WatchStatus() -> (resource struct {
         port_status PortStatus;
+        wake_lease fuchsia.power.system.LeaseToken:optional;
     });
 };
 

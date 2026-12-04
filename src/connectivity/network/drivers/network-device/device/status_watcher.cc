@@ -71,7 +71,9 @@ void StatusWatcher::WatchStatus(WatchStatusCompleter::Sync& completer) {
         // an async transaction.
         WithWireStatus(
             [completer = std::move(std::exchange(pending_txn_, completer.ToAsync()).value())](
-                netdev::wire::PortStatus wire_status) mutable { completer.Reply(wire_status); },
+                netdev::wire::PortStatus wire_status) mutable {
+              completer.Reply(wire_status, zx::eventpair{});
+            },
             last_observed_->flags, last_observed_->mtu);
       } else {
         // If we already have a pending transaction that hasn't been resolved and we don't have a
@@ -87,7 +89,9 @@ void StatusWatcher::WatchStatus(WatchStatusCompleter::Sync& completer) {
     last_observed_ = queue_.front();
     queue_.pop();
     WithWireStatus(
-        [&completer](netdev::wire::PortStatus wire_status) { completer.Reply(wire_status); },
+        [&completer](netdev::wire::PortStatus wire_status) {
+          completer.Reply(wire_status, zx::eventpair{});
+        },
         last_observed_->flags, last_observed_->mtu);
   }
 }
@@ -108,7 +112,9 @@ void StatusWatcher::PushStatus(const fuchsia_hardware_network::wire::PortStatus&
   if (pending_txn_.has_value() && queue_.empty()) {
     WithWireStatus(
         [completer = std::move(std::exchange(pending_txn_, std::nullopt).value())](
-            netdev::wire::PortStatus wire_status) mutable { completer.Reply(wire_status); },
+            netdev::wire::PortStatus wire_status) mutable {
+          completer.Reply(wire_status, zx::eventpair{});
+        },
         status.flags(), status.mtu());
     last_observed_ = PortStatus(status);
   } else {

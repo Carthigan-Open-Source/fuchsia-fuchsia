@@ -37,7 +37,11 @@ pub fn new_port_status_stream(
         .get_status_watcher(watcher_server, buffer.unwrap_or(DEFAULT_PORT_STREAM_BUFFER_SIZE))?;
     Ok(HangingGetStream::new(watcher_proxy, netdev::StatusWatcherProxy::watch_status)
         .err_into()
-        .and_then(|status| futures::future::ready(status.try_into().map_err(Error::PortStatus))))
+        // TODO(https://fxbug.dev/570666759): Expose the wake lease from the status stream so
+        // callers (e.g. Netstack3) can hold it while processing port status updates.
+        .and_then(|(status, _wake_lease)| {
+            futures::future::ready(status.try_into().map_err(Error::PortStatus))
+        }))
 }
 
 impl Client {
