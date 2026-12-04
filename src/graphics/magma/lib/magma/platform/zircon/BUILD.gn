@@ -2,279 +2,15 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//src/graphics/lib/magma/gnbuild/magma.gni")
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:buffer_header, //src/graphics/magma/lib/magma/platform:trace migrate
-source_set("buffer") {
-  configs += [ "..:platform_include_config" ]
-
-  sources = [
-    "zircon_platform_buffer.cc",
-    "zircon_platform_buffer.h",
-  ]
-
-  public_deps = [
-    "..:buffer_header",
-    "//zircon/system/ulib/zx",
-  ]
-
-  deps = [
-    "..:object",
-    "//src/graphics/magma/lib/magma/platform:trace",
-    "//src/graphics/magma/lib/magma/util:macros",
-    "//src/graphics/magma/lib/magma/util:short_macros",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:buffer_header, //src/graphics/magma/lib/magma/platform:bus_mapper_header, //src/graphics/magma/lib/magma/platform:logger, //src/graphics/magma/lib/magma/platform:trace migrate
-source_set("bus_mapper") {
-  configs += [ "..:platform_include_config" ]
-
-  sources = [
-    "zircon_platform_bus_mapper.cc",
-    "zircon_platform_bus_mapper.h",
-  ]
-
-  public_deps = [
-    ":buffer",
-    ":handle",
-    "//src/graphics/magma/lib/magma/platform:bus_mapper_header",
-  ]
-
-  deps = [
-    "..:logger",
-    "..:object",
-    "//src/graphics/magma/lib/magma/platform:trace",
-    "//src/graphics/magma/lib/magma/util:macros",
-    "//src/graphics/magma/lib/magma/util:short_macros",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:mmio_header migrate
-source_set("mmio") {
-  configs += [ "..:platform_include_config" ]
-  sources = [
-    "zircon_platform_mmio.cc",
-    "zircon_platform_mmio.h",
-  ]
-  deps = [
-    "..:mmio_header",
-    "//src/graphics/magma/lib/magma/util:macros",
-    "//src/graphics/magma/lib/magma/util:short_macros",
-  ]
-  public_deps = [ "//sdk/lib/driver/mmio/cpp" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:buffer_header, //src/graphics/magma/lib/magma/platform:bus_mapper_header, //src/graphics/magma/lib/magma/platform:device_header, //src/graphics/magma/lib/magma/platform:logger migrate
-source_set("device_dfv2") {
-  configs += [ "..:platform_include_config" ]
-
-  sources = [
-    "zircon_platform_device_dfv2.cc",
-    "zircon_platform_device_dfv2.h",
-  ]
-
-  public_deps = [
-    ":interrupt",
-    "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
-    "//sdk/lib/driver/mmio/cpp",
-    "//zircon/system/ulib/trace",
-  ]
-
-  deps = [
-    ":bus_mapper",
-    ":handle",
-    ":mmio",
-    "..:device_header",
-    "//src/graphics/magma/lib/magma/util:macros",
-    "//src/graphics/magma/lib/magma/util:short_macros",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:connection_client_header, //src/graphics/magma/lib/magma/platform:trace migrate
-source_set("connection_client") {
-  configs += [ "..:platform_include_config" ]
-
-  sources = [
-    "zircon_platform_connection_client.cc",
-    "zircon_platform_connection_client.h",
-  ]
-
-  public_deps = [
-    ":handle",
-    ":status",
-    "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//src/graphics/magma/lib/magma/platform:connection_client_header",
-    "//src/graphics/magma/lib/magma/platform:trace",
-    "//src/graphics/magma/lib/magma/util:macros",
-    "//zircon/system/ulib/zx",
-  ]
-
-  deps = [ "//src/graphics/magma/lib/magma/util:short_macros" ]
-
-  # Fidl bindings should not introduce a dep on libasync-default.so
-  assert_no_deps = [ "//sdk/lib/async-default" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:device_client_header migrate
-source_set("device_client") {
-  configs += [ "..:platform_include_config" ]
-
-  sources = [ "zircon_platform_device_client.cc" ]
-
-  deps = [
-    "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_cpp",
-    "//src/graphics/magma/lib/magma/platform:device_client_header",
-    "//src/graphics/magma/lib/magma/util:macros",
-    "//src/graphics/magma/lib/magma/util:short_macros",
-    "//src/graphics/magma/lib/magma/util:status",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:buffer_header, //src/graphics/magma/lib/magma/platform:sysmem_connection_header, //src/graphics/magma/lib/magma/platform:trace migrate
-source_set("sysmem_connection") {
-  configs += [ "..:platform_include_config" ]
-
-  sources = [ "zircon_platform_sysmem2_connection.cc" ]
-
-  deps = [
-    ":buffer",
-    "..:sysmem_connection_header",
-    "..:thread",
-    "..:trace",
-    "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
-    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
-    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
-    "//src/graphics/magma/lib/magma/util:short_macros",
-    "//zircon/system/ulib/image-format",
-    "//zircon/system/ulib/zx",
-  ]
-
-  # Fidl bindings should not introduce a dep on libasync-default.so
-  assert_no_deps = [ "//sdk/lib/async-default" ]
-
-  # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
-  # rather than builders.
-  configs += [ "//build/cpp:fidl-wire-deprecated-mutable-tables" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:iommu_header migrate
+# TODO(https://fxbug.dev/592360908): Kept in GN because :iommu has 0 callers
+# and zircon_platform_iommu.cc does not compile (missing short_macros.h
+# include). Remove in a follow-up CL with //src/graphics/OWNERS.
 source_set("iommu") {
   configs += [ "..:platform_include_config" ]
 
   sources = [ "zircon_platform_iommu.cc" ]
 
   deps = [ "//src/graphics/magma/lib/magma/platform:iommu_header" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:trace migrate
-source_set("semaphore") {
-  configs += [ "..:platform_include_config" ]
-
-  sources = [
-    "zircon_counter_semaphore.cc",
-    "zircon_counter_semaphore.h",
-    "zircon_platform_semaphore.cc",
-    "zircon_platform_semaphore.h",
-  ]
-
-  public_deps = [
-    "//src/graphics/magma/lib/magma/platform:semaphore_header",
-    "//src/graphics/magma/lib/magma/platform:trace",
-    "//src/graphics/magma/lib/magma/util:macros",
-    "//src/graphics/magma/lib/magma/util:short_macros",
-    "//zircon/system/ulib/zx",
-  ]
-
-  deps = [
-    ":port",
-    "..:object",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:trace_header migrate
-source_set("trace") {
-  configs += [ "..:platform_include_config" ]
-
-  sources = [ "zircon_platform_trace.cc" ]
-
-  deps = [ "//src/graphics/magma/lib/magma/platform:trace_header" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:trace_provider_header, //zircon/system/ulib/trace-provider:trace-provider-with-static-engine migrate
-source_set("trace_provider") {
-  configs += [ "..:platform_include_config" ]
-
-  sources = [
-    "zircon_platform_trace_provider.cc",
-    "zircon_platform_trace_provider.h",
-  ]
-
-  deps = [
-    "..:trace_provider_header",
-    "//sdk/lib/async:async-cpp",
-    "//src/graphics/magma/lib/magma/util:macros",
-    "//src/graphics/magma/lib/magma/util:short_macros",
-  ]
-
-  public_deps = [
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/fit",
-    "//zircon/system/ulib/trace-provider:trace-provider-with-static-engine",
-  ]
-
-  assert_no_deps = [
-    "//sdk/lib/async-default",
-    "//sdk/lib/fdio",
-  ]
-}
-
-# Like ":trace_provider", but uses the shared libtrace-engine.so instead of the
-# static trace engine, for processes that already use libtrace-engine.so,
-# which must not link a second, static trace engine.
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:trace_provider_header migrate
-source_set("trace_provider_shared_engine") {
-  visibility = [ "..:trace_provider_shared_engine" ]
-
-  configs += [ "..:platform_include_config" ]
-
-  sources = [
-    "zircon_platform_trace_provider.cc",
-    "zircon_platform_trace_provider.h",
-  ]
-
-  deps = [
-    "..:trace_provider_header",
-    "//sdk/lib/async:async-cpp",
-    "//src/graphics/magma/lib/magma/util:macros",
-    "//src/graphics/magma/lib/magma/util:short_macros",
-  ]
-
-  public_deps = [
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/fit",
-    "//zircon/system/ulib/trace-provider",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/graphics/magma/lib/magma/platform:trace_provider_header, //src/graphics/magma/lib/magma/platform:trace_provider_with_fdio_header, //zircon/system/ulib/trace-provider:trace-provider-with-static-engine migrate
-source_set("trace_provider_with_fdio") {
-  configs += [ "..:platform_include_config" ]
-
-  sources = [ "zircon_platform_trace_provider_with_fdio.cc" ]
-
-  deps = [
-    ":trace_provider",
-    "..:trace_provider_with_fdio_header",
-    "//sdk/lib/fdio",
-    "//src/graphics/magma/lib/magma/util:macros",
-    "//src/graphics/magma/lib/magma/util:short_macros",
-  ]
-
-  public_deps = [ "//sdk/lib/fit" ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -302,6 +38,257 @@ source_set("trace_provider_with_fdio") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+if (is_fuchsia) {
+  source_set("buffer") {
+    sources = [ "zircon_platform_buffer.cc" ]
+    public = [ "zircon_platform_buffer.h" ]
+    deps = [ "//src/graphics/magma/lib/magma/platform:trace" ]
+    visibility = [
+      ":*",
+      "//src/graphics/magma/lib/magma/platform:*",
+      "//src/graphics/magma/lib/magma_service/sys_driver/tests:*",
+    ]
+    public_deps = [
+      "//src/graphics/magma/lib/magma/platform:buffer_header",
+      "//src/graphics/magma/lib/magma/platform:object",
+      "//src/graphics/magma/lib/magma/util:macros",
+      "//src/graphics/magma/lib/magma/util:short_macros",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("bus_mapper") {
+    sources = [ "zircon_platform_bus_mapper.cc" ]
+    public = [ "zircon_platform_bus_mapper.h" ]
+    deps = [
+      "//src/graphics/magma/lib/magma/platform:logger",
+      "//src/graphics/magma/lib/magma/platform:object",
+      "//src/graphics/magma/lib/magma/platform:trace",
+      "//src/graphics/magma/lib/magma/util:macros",
+      "//src/graphics/magma/lib/magma/util:short_macros",
+    ]
+    visibility = [
+      ":*",
+      "//src/graphics/magma/lib/magma/platform:*",
+      "//vendor/google/*",
+    ]
+    public_deps = [
+      ":buffer",
+      ":handle",
+      "//src/graphics/magma/lib/magma/platform:bus_mapper_header",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("mmio") {
+    sources = [ "zircon_platform_mmio.cc" ]
+    public = [ "zircon_platform_mmio.h" ]
+    visibility = [
+      ":*",
+      "//src/graphics/drivers/msd-arm-mali/src:*",
+      "//src/graphics/magma/lib/magma/platform:*",
+      "//vendor/google/*",
+    ]
+    public_deps = [
+      "//sdk/lib/driver/mmio/cpp",
+      "//src/graphics/magma/lib/magma/platform:mmio_header",
+      "//src/graphics/magma/lib/magma/util:macros",
+      "//src/graphics/magma/lib/magma/util:short_macros",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("device_dfv2") {
+    sources = [ "zircon_platform_device_dfv2.cc" ]
+    public = [ "zircon_platform_device_dfv2.h" ]
+    deps = [
+      ":bus_mapper",
+      ":handle",
+      ":mmio",
+      "//src/graphics/magma/lib/magma/util:macros",
+      "//src/graphics/magma/lib/magma/util:short_macros",
+      "//zircon/system/ulib/zx",
+    ]
+    visibility = [
+      ":*",
+      "//src/graphics/drivers/msd-arm-mali/src:*",
+      "//src/graphics/drivers/msd-vsi-vip:*",
+      "//src/graphics/drivers/msd-vsi-vip/src:*",
+      "//src/graphics/magma/lib/magma/platform:*",
+      "//vendor/google/*",
+    ]
+    public_deps = [
+      ":interrupt",
+      "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
+      "//sdk/lib/driver/mmio/cpp",
+      "//src/graphics/magma/lib/magma/platform:device_header",
+      "//zircon/system/ulib/trace",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("connection_client") {
+    sources = [ "zircon_platform_connection_client.cc" ]
+    public = [ "zircon_platform_connection_client.h" ]
+    deps = [ "//src/graphics/magma/lib/magma/util:short_macros" ]
+    assert_no_deps = [ "//sdk/lib/async-default" ]
+    visibility = [
+      ":*",
+      "//src/graphics/magma/lib/magma/platform:*",
+    ]
+    public_deps = [
+      ":handle",
+      ":status",
+      "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_cpp",
+      "//sdk/lib/async-loop:async-loop-cpp",
+      "//src/graphics/magma/lib/magma/platform:connection_client_header",
+      "//src/graphics/magma/lib/magma/platform:trace",
+      "//src/graphics/magma/lib/magma/util:macros",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("device_client") {
+    sources = [ "zircon_platform_device_client.cc" ]
+    deps = [
+      "//sdk/fidl/fuchsia.gpu.magma:fuchsia.gpu.magma_cpp",
+      "//src/graphics/magma/lib/magma/platform:device_client_header",
+      "//src/graphics/magma/lib/magma/util:macros",
+      "//src/graphics/magma/lib/magma/util:short_macros",
+      "//src/graphics/magma/lib/magma/util:status",
+      "//zircon/system/ulib/zx",
+    ]
+    visibility = [
+      ":*",
+      "//src/graphics/magma/lib/magma/platform:*",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("sysmem_connection") {
+    sources = [ "zircon_platform_sysmem2_connection.cc" ]
+    configs += [ "//build/cpp:fidl-wire-deprecated-mutable-tables" ]
+    deps = [
+      ":buffer",
+      "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+      "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+      "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+      "//src/graphics/magma/lib/magma/platform:sysmem_connection_header",
+      "//src/graphics/magma/lib/magma/platform:thread",
+      "//src/graphics/magma/lib/magma/platform:trace",
+      "//src/graphics/magma/lib/magma/util:short_macros",
+      "//zircon/system/ulib/image-format",
+      "//zircon/system/ulib/zx",
+    ]
+    assert_no_deps = [ "//sdk/lib/async-default" ]
+    visibility = [
+      ":*",
+      "//src/graphics/magma/lib/magma/platform:*",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("semaphore") {
+    sources = [
+      "zircon_counter_semaphore.cc",
+      "zircon_platform_semaphore.cc",
+    ]
+    public = [
+      "zircon_counter_semaphore.h",
+      "zircon_platform_semaphore.h",
+    ]
+    deps = [
+      ":port",
+      "//src/graphics/magma/lib/magma/platform:object",
+    ]
+    visibility = [
+      ":*",
+      "//src/graphics/magma/lib/magma/platform:*",
+    ]
+    public_deps = [
+      "//src/graphics/magma/lib/magma/platform:semaphore_header",
+      "//src/graphics/magma/lib/magma/platform:trace",
+      "//src/graphics/magma/lib/magma/util:macros",
+      "//src/graphics/magma/lib/magma/util:short_macros",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("trace") {
+    sources = [ "zircon_platform_trace.cc" ]
+    deps = [ "//src/graphics/magma/lib/magma/platform:trace_header" ]
+    visibility = [
+      ":*",
+      "//src/graphics/magma/lib/magma/platform:*",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("trace_provider") {
+    sources = [ "zircon_platform_trace_provider.cc" ]
+    public = [ "zircon_platform_trace_provider.h" ]
+    deps = [
+      "//sdk/lib/async:async-cpp",
+      "//src/graphics/magma/lib/magma/util:macros",
+      "//src/graphics/magma/lib/magma/util:short_macros",
+    ]
+    assert_no_deps = [
+      "//sdk/lib/async-default",
+      "//sdk/lib/fdio",
+    ]
+    visibility = [
+      ":*",
+      "//src/graphics/magma/lib/magma/platform:*",
+    ]
+    public_deps = [
+      "//sdk/lib/async-loop:async-loop-cpp",
+      "//sdk/lib/fit",
+      "//src/graphics/magma/lib/magma/platform:trace_provider_header",
+      "//zircon/system/ulib/trace-provider:trace-provider-with-static-engine",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("trace_provider_shared_engine") {
+    sources = [ "zircon_platform_trace_provider.cc" ]
+    public = [ "zircon_platform_trace_provider.h" ]
+    deps = [
+      "//sdk/lib/async:async-cpp",
+      "//src/graphics/magma/lib/magma/util:macros",
+      "//src/graphics/magma/lib/magma/util:short_macros",
+    ]
+    visibility = [
+      ":*",
+      "//src/graphics/magma/lib/magma/platform:*",
+    ]
+    public_deps = [
+      "//sdk/lib/async-loop:async-loop-cpp",
+      "//sdk/lib/fit",
+      "//src/graphics/magma/lib/magma/platform:trace_provider_header",
+      "//zircon/system/ulib/trace-provider",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("trace_provider_with_fdio") {
+    sources = [ "zircon_platform_trace_provider_with_fdio.cc" ]
+    deps = [
+      ":trace_provider",
+      "//sdk/lib/fdio",
+      "//src/graphics/magma/lib/magma/platform:trace_provider_with_fdio_header",
+      "//src/graphics/magma/lib/magma/util:macros",
+      "//src/graphics/magma/lib/magma/util:short_macros",
+    ]
+    visibility = [
+      ":*",
+      "//src/graphics/magma/lib/magma/platform:*",
+    ]
+    public_deps = [ "//sdk/lib/fit" ]
+  }
+}
 if (is_fuchsia) {
   static_library("interrupt") {
     public = [ "zircon_platform_interrupt.h" ]
