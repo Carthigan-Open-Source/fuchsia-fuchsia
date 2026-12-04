@@ -30,6 +30,8 @@ pub const MAPPINGS_COMMAND: u32 = 1;
 pub const CLOSE_BLOB_COMMAND: u32 = 2;
 pub const CHILD_MAPPINGS_COMMAND: u32 = 3;
 
+const OPCODE_MASK: u32 = 0xffff;
+
 /// Flag indicating that the mapping payload contains an encryption key.
 pub const MAPPINGS_FLAG_ENCRYPTED: u32 = 1 << 16;
 
@@ -71,7 +73,7 @@ pub struct RawMappingCommand {
 impl RawMappingCommand {
     /// Returns the command opcode without flags.
     pub fn opcode(&self) -> u32 {
-        self.opcode & 0xffff
+        self.opcode & OPCODE_MASK
     }
 
     /// Returns whether the command has the encrypted flag set.
@@ -182,9 +184,9 @@ impl TryFrom<RawMappingCommand> for MappingCommand {
     type Error = Error;
 
     fn try_from(cmd: RawMappingCommand) -> Result<Self, Self::Error> {
-        let opcode = cmd.opcode & 0xffff;
-        let encrypted = (cmd.opcode & MAPPINGS_FLAG_ENCRYPTED) != 0;
-        let unknown_flags = cmd.opcode & !(0xffff | MAPPINGS_FLAG_ENCRYPTED);
+        let opcode = cmd.opcode();
+        let encrypted = cmd.is_encrypted();
+        let unknown_flags = cmd.opcode & !(OPCODE_MASK | MAPPINGS_FLAG_ENCRYPTED);
         if unknown_flags != 0 {
             return Err(anyhow!("Unknown flags in opcode: {:#x}", cmd.opcode));
         }

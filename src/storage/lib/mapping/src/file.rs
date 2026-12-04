@@ -20,12 +20,15 @@ use fuchsia_sync::{Mutex, MutexGuard};
 use futures::channel::oneshot;
 use fxfs_crypto::{Cipher, FxfsCipher, UnwrappedKey};
 use std::borrow::Borrow;
-use std::cmp::min;
+use std::cmp::{max, min};
 use std::collections::hash_map::{Entry, HashMap};
+use std::mem::size_of;
 use std::num::NonZero;
 use std::ops::{ControlFlow, Range};
+use std::sync::atomic::{Ordering, compiler_fence};
 use std::sync::{Arc, OnceLock, Weak};
 use storage_profile::{FileMessage, Message as _};
+use storage_ptr_slice::{MutPtrByteSlice, PtrByteSlice};
 use storage_units::{BlockSize, page_size};
 use vmo_fifo::{Message, Receiver, SlotGuard};
 use zx::sys::zx_page_request_command_t::{ZX_PAGER_VMO_COMPLETE, ZX_PAGER_VMO_READ};
@@ -39,6 +42,15 @@ pub const TARGET_READ_AHEAD_SIZE: u64 = 128 * 1024;
 /// Default Merkle verification alignment (32 KiB) for uncompressed blobs, matching standard
 /// compressed blob chunk sizes.
 pub const DEFAULT_VERIFICATION_ALIGNMENT: u64 = 32 * 1024;
+
+/// Fxfs attribute ID for regular file contents (`AttributeId::DATA` in Fxfs).
+///
+/// `FxfsCipher` derives the upper 64 bits of its AES-XTS tweak from `attribute_id`, so file data
+/// blocks and metadata blocks are decrypted with their respective attribute IDs.
+pub const DATA_ATTRIBUTE_ID: u64 = 0;
+
+/// Byte size of each encoded 64-bit extent descriptor in a mapping command payload.
+const EXTENT_DESCRIPTOR_SIZE: usize = size_of::<u64>();
 
 /// Calculates the readahead size for a given `compression_chunk_size`, rounding down
 /// `target_read_ahead_size` to a multiple of `compression_chunk_size`, or returning
@@ -246,10 +258,7 @@ impl File {
     /// with `window_alignment` (`MAX_READ_BUFFER_SIZE` rounded down to a multiple of
     /// `window_alignment`, or `window_alignment` if larger).
     fn max_page_request_window(window_alignment: u64) -> u64 {
-        std::cmp::max(
-            (MAX_READ_BUFFER_SIZE as u64 / window_alignment) * window_alignment,
-            window_alignment,
-        )
+        max((MAX_READ_BUFFER_SIZE as u64 / window_alignment) * window_alignment, window_alignment)
     }
 
     /// Expands `original_range` to `window_alignment` boundaries, clamped to the page-aligned end
@@ -280,6 +289,97 @@ impl File {
             (original_range.start / window_alignment) * window_alignment
                 ..min(original_range.end.next_multiple_of(window_alignment), page_aligned_size),
         )
+    }
+
+    /// Copies or decrypts a block-aligned `src` chunk starting at `chunk_offset` into `dest`,
+    /// preserving zero-filled sparse holes and zeroing any trailing bytes past
+    /// `self.uncompressed_size` (including any extra page-alignment tail in `dest`).
+    fn maybe_decrypt(
+        &self,
+        chunk_offset: u64,
+        src: PtrByteSlice<'_>,
+        mut dest: MutPtrByteSlice<'_>,
+    ) -> Result<(), Error> {
+        let buf_len = src.len();
+        let dest_len = dest.len();
+        debug_assert!(dest_len >= buf_len);
+        let valid_len =
+            min(buf_len as u64, self.uncompressed_size.saturating_sub(chunk_offset)) as usize;
+
+        if let Some(cipher) = self.cipher() {
+            if !self.extents.has_sparse() {
+                cipher.decrypt_to(
+                    0,
+                    DATA_ATTRIBUTE_ID,
+                    0,
+                    chunk_offset,
+                    src,
+                    dest.reborrow().subslice_mut(0..buf_len),
+                )?;
+            } else {
+                // Decrypt contiguous non-sparse runs while keeping sparse holes (which
+                // `read_aligned_range` zero-fills in `src`) as zeros instead of XTS-decrypting
+                // them into non-zero ciphertext.
+                let chunk_end = chunk_offset + buf_len as u64;
+                let mut decrypt_run: Option<Range<u64>> = None;
+                for extent in self
+                    .extents
+                    .iter_extents(chunk_offset)
+                    .take_while(|e| e.logical_range().start < chunk_end)
+                {
+                    let logical = extent.logical_range();
+                    let slice_start = max(logical.start, chunk_offset);
+                    let slice_end = min(logical.end, chunk_end);
+                    if slice_start >= slice_end {
+                        continue;
+                    }
+                    if extent.is_sparse() {
+                        if let Some(run) = decrypt_run.take() {
+                            let rel = (run.start - chunk_offset) as usize
+                                ..(run.end - chunk_offset) as usize;
+                            cipher.decrypt_to(
+                                0,
+                                DATA_ATTRIBUTE_ID,
+                                0,
+                                run.start,
+                                src.subslice(rel.clone()),
+                                dest.reborrow().subslice_mut(rel),
+                            )?;
+                        }
+                        let rel_range = (slice_start - chunk_offset) as usize
+                            ..(slice_end - chunk_offset) as usize;
+                        dest.reborrow().subslice_mut(rel_range).fill(0);
+                    } else if let Some(run) = &mut decrypt_run {
+                        run.end = slice_end;
+                    } else {
+                        decrypt_run = Some(slice_start..slice_end);
+                    }
+                }
+                if let Some(run) = decrypt_run {
+                    let rel =
+                        (run.start - chunk_offset) as usize..(run.end - chunk_offset) as usize;
+                    cipher.decrypt_to(
+                        0,
+                        DATA_ATTRIBUTE_ID,
+                        0,
+                        run.start,
+                        src.subslice(rel.clone()),
+                        dest.reborrow().subslice_mut(rel),
+                    )?;
+                }
+            }
+
+            // Zero any bytes past `uncompressed_size` in the final block/page. In Fxfs, the full
+            // trailing allocated block is encrypted on disk, so we decrypt at block granularity
+            // first (matching XTS sector boundaries) and then zero the post-EOF tail before Merkle
+            // verification or page delivery.
+            dest.subslice_mut(valid_len..dest_len).fill(0);
+        } else {
+            let (mut head, mut tail) = dest.split_at_mut(valid_len);
+            head.copy_from_ptr_slice(src.subslice(0..valid_len));
+            tail.fill(0);
+        }
+        Ok(())
     }
 
     /// Streams and decodes the uncompressed range requested by `page_request`, applying readahead.
@@ -346,7 +446,7 @@ impl File {
         );
     }
 
-    fn read_single_window_for_page_size(
+    pub fn read_single_window_for_page_size(
         self: &Arc<Self>,
         window_alignment: u64,
         page_size: BlockSize,
@@ -368,20 +468,18 @@ impl File {
             "len" => read_range.end - read_range.start
         );
 
-        enum ReadMode<'a> {
+        enum ReadMode {
             Raw(u64),
             Decompress,
-            Decrypt(&'a Arc<dyn Cipher>),
         }
         let mode = (read_range.start < self.uncompressed_size).then(|| match self.transform() {
-            Transform::None => ReadMode::Raw(read_range.start),
+            Transform::None | Transform::Encrypted(_) => ReadMode::Raw(read_range.start),
             Transform::Compressed(info) => {
                 match info.raw_offset_for_uncompressed_range(&read_range, BLOCK_SIZE) {
                     Some(offset) => ReadMode::Raw(offset),
                     None => ReadMode::Decompress,
                 }
             }
-            Transform::Encrypted(cipher) => ReadMode::Decrypt(cipher),
         });
 
         // Only flush intermediate 32 KiB chunks when decompressing LZ4, where decompressing a
@@ -424,192 +522,133 @@ impl File {
         let guarded_service = GuardedBlockService::new(service, self.clone());
         let service = &guarded_service;
 
-        match mode {
-            ReadMode::Raw(raw_offset) => {
-                let uncompressed_size = self.uncompressed_size;
-                let stored_len = min(read_range.end, uncompressed_size)
-                    .saturating_sub(read_range.start)
-                    .next_multiple_of(BLOCK_SIZE);
-                let mut current_offset = read_range.start;
-                let stored_end_offset = read_range.start + stored_len;
-                let stored_range = raw_offset..raw_offset + stored_len;
+        let is_encrypted = self.cipher().is_some();
+        let raw_offset = match mode {
+            ReadMode::Raw(offset) => Some(offset),
+            ReadMode::Decompress => None,
+        };
+        if let Some(raw_offset) = raw_offset {
+            let stored_len = min(read_range.end, self.uncompressed_size)
+                .saturating_sub(read_range.start)
+                .next_multiple_of(BLOCK_SIZE);
+            let mut current_offset = read_range.start;
+            let stored_end_offset = read_range.start + stored_len;
+            let stored_range = raw_offset..raw_offset + stored_len;
+            let this = self.clone();
 
-                read_aligned_range_with_precommit(
-                    &self.extents,
-                    stored_range,
-                    service,
-                    precommit,
-                    move |res| {
-                        let buffer = match res {
-                            Ok(buffer) => buffer,
-                            Err(error) => {
+            read_aligned_range_with_precommit(
+                &self.extents,
+                stored_range,
+                service,
+                precommit,
+                move |res| {
+                    let buffer = match res {
+                        Ok(buffer) => buffer,
+                        Err(error) => {
+                            if is_encrypted {
+                                storage_trace::duration!("storage", "blob-decrypt", "len" => 0u64);
+                            } else {
                                 storage_trace::duration!("storage", "blob-read-raw", "len" => 0u64);
-                                trace_read_callback_flow(trace_flow_id, true);
-                                if !is_cancelled(&error) {
-                                    log::error!(error:?; "Failed to read blocks for mapped file");
-                                }
-                                return ControlFlow::Break(());
                             }
-                        };
+                            trace_read_callback_flow(trace_flow_id, true);
+                            if !is_cancelled(&error) {
+                                log::error!(error:?; "Failed to read blocks for mapped file");
+                            }
+                            page_request.set_failure_status(zx::Status::IO);
+                            return ControlFlow::Break(());
+                        }
+                    };
+                    let buf_len = buffer.len();
+                    if is_encrypted {
+                        storage_trace::duration!("storage", "blob-decrypt", "len" => buf_len as u64);
+                    } else {
                         storage_trace::duration!(
                             "storage",
                             "blob-read-raw",
-                            "len" => buffer.len() as u64
+                            "len" => buf_len as u64
                         );
-                        let is_final_chunk =
-                            current_offset + buffer.len() as u64 >= stored_end_offset;
-                        trace_read_callback_flow(
-                            trace_flow_id,
-                            !forwards_trace_flow && is_final_chunk,
-                        );
-                        let valid_len = min(
-                            buffer.len() as u64,
-                            uncompressed_size.saturating_sub(current_offset),
-                        ) as usize;
-                        current_offset += buffer.len() as u64;
-                        let commit_len = if current_offset == stored_end_offset
-                            && current_offset < read_range.end
-                        {
-                            let total_len =
-                                buffer.len() + (read_range.end - current_offset) as usize;
+                    }
+                    let is_final_chunk = current_offset + buf_len as u64 >= stored_end_offset;
+                    trace_read_callback_flow(trace_flow_id, !forwards_trace_flow && is_final_chunk);
+                    let chunk_offset = current_offset;
+                    current_offset += buf_len as u64;
+                    let commit_len =
+                        if current_offset == stored_end_offset && current_offset < read_range.end {
+                            let total_len = buf_len + (read_range.end - current_offset) as usize;
                             current_offset = read_range.end;
                             total_len
                         } else {
-                            buffer.len()
+                            buf_len
                         };
-                        let dest = page_request.mut_ptr_slice().subslice_mut(0..commit_len);
-                        let (mut head, mut tail) = dest.split_at_mut(valid_len);
-                        head.copy_from_ptr_slice(buffer.as_ptr_slice().subslice(0..valid_len));
-                        drop(buffer);
-                        tail.fill(0);
-                        if page_request.commit(commit_len).is_err() {
-                            return ControlFlow::Break(());
-                        }
-                        ControlFlow::Continue(())
-                    },
-                );
-            }
-            ReadMode::Decompress => {
-                let Ok((mut decompressor, aligned_range)) = StreamingDecompressor::new(
-                    FileCompression(self.clone()),
-                    self.uncompressed_size,
-                    page_request,
-                ) else {
-                    // The range must be out of range. This should be handled when `page_request`
-                    // is dropped.
-                    return;
-                };
-                let mut remaining_compressed = aligned_range.end - aligned_range.start;
+                    let mut dest = page_request.mut_ptr_slice().subslice_mut(0..commit_len);
+                    let decrypt_res =
+                        this.maybe_decrypt(chunk_offset, buffer.as_ptr_slice(), dest.reborrow());
+                    drop(buffer);
+                    if let Err(error) = decrypt_res {
+                        log::error!(error:?; "Failed to decrypt mapped file chunk");
+                        page_request.set_failure_status(zx::Status::IO);
+                        return ControlFlow::Break(());
+                    }
+                    if page_request.commit(commit_len).is_err() {
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
+                },
+            );
+        } else {
+            let Ok((mut decompressor, aligned_range)) = StreamingDecompressor::new(
+                FileCompression(self.clone()),
+                self.uncompressed_size,
+                page_request,
+            ) else {
+                // The range must be out of range. This should be handled when `page_request`
+                // is dropped.
+                return;
+            };
+            let mut remaining_compressed = aligned_range.end - aligned_range.start;
 
-                read_aligned_range_with_precommit(
-                    &self.extents,
-                    aligned_range,
-                    service,
-                    precommit,
-                    move |res| {
-                        let buffer = match res {
-                            Ok(buffer) => buffer,
-                            Err(error) => {
-                                storage_trace::duration!(
-                                    "storage",
-                                    "blob-decompress",
-                                    "len" => 0u64
+            read_aligned_range_with_precommit(
+                &self.extents,
+                aligned_range,
+                service,
+                precommit,
+                move |res| {
+                    let buffer = match res {
+                        Ok(buffer) => buffer,
+                        Err(error) => {
+                            storage_trace::duration!(
+                                "storage",
+                                "blob-decompress",
+                                "len" => 0u64
+                            );
+                            trace_read_callback_flow(trace_flow_id, true);
+                            if !is_cancelled(&error) {
+                                log::error!(
+                                    error:?;
+                                    "Failed to read blocks for compressed mapped file"
                                 );
-                                trace_read_callback_flow(trace_flow_id, true);
-                                if !is_cancelled(&error) {
-                                    log::error!(
-                                        error:?;
-                                        "Failed to read blocks for compressed mapped file"
-                                    );
-                                }
-                                return ControlFlow::Break(());
                             }
-                        };
-                        storage_trace::duration!(
-                            "storage",
-                            "blob-decompress",
-                            "len" => buffer.len() as u64
-                        );
-                        remaining_compressed =
-                            remaining_compressed.saturating_sub(buffer.len() as u64);
-                        trace_read_callback_flow(
-                            trace_flow_id,
-                            !forwards_trace_flow && remaining_compressed == 0,
-                        );
-                        let res = decompressor.push(buffer.as_ptr_slice());
-                        if res.is_err() {
                             return ControlFlow::Break(());
                         }
-                        ControlFlow::Continue(())
-                    },
-                );
-            }
-            ReadMode::Decrypt(cipher) => {
-                let mut current_offset = read_range.start;
-                let end_offset = read_range.end;
-                let uncompressed_size = self.uncompressed_size;
-                let cipher = cipher.clone();
-
-                read_aligned_range_with_precommit(
-                    &self.extents,
-                    read_range,
-                    service,
-                    precommit,
-                    move |res| {
-                        let buffer = match res {
-                            Ok(buffer) => buffer,
-                            Err(error) => {
-                                storage_trace::duration!("storage", "blob-decrypt", "len" => 0u64);
-                                trace_read_callback_flow(trace_flow_id, true);
-                                if !is_cancelled(&error) {
-                                    log::error!(
-                                        error:?;
-                                        "Failed to read blocks for encrypted mapped file"
-                                    );
-                                }
-                                return ControlFlow::Break(());
-                            }
-                        };
-                        let buffer_len = buffer.len();
-                        storage_trace::duration!(
-                            "storage",
-                            "blob-decrypt",
-                            "len" => buffer_len as u64
-                        );
-                        let is_final_chunk = current_offset + buffer_len as u64 >= end_offset;
-                        trace_read_callback_flow(
-                            trace_flow_id,
-                            !forwards_trace_flow && is_final_chunk,
-                        );
-                        let mut dest = page_request.mut_ptr_slice().subslice_mut(0..buffer_len);
-
-                        // Both `buffer` and `dest` are aligned to 64 bytes.
-                        let decrypt_res = cipher.decrypt_to(
-                            0,
-                            0,
-                            0,
-                            current_offset,
-                            buffer.as_ptr_slice(),
-                            dest.reborrow(),
-                        );
-                        drop(buffer);
-                        if let Err(error) = decrypt_res {
-                            log::error!(error:?; "Failed to decrypt buffer");
-                            return ControlFlow::Break(());
-                        }
-                        let valid_len = min(
-                            buffer_len as u64,
-                            uncompressed_size.saturating_sub(current_offset),
-                        ) as usize;
-                        dest.subslice_mut(valid_len..buffer_len).fill(0);
-                        if page_request.commit(buffer_len).is_err() {
-                            return ControlFlow::Break(());
-                        }
-                        current_offset += buffer_len as u64;
-                        ControlFlow::Continue(())
-                    },
-                );
-            }
+                    };
+                    storage_trace::duration!(
+                        "storage",
+                        "blob-decompress",
+                        "len" => buffer.len() as u64
+                    );
+                    remaining_compressed = remaining_compressed.saturating_sub(buffer.len() as u64);
+                    trace_read_callback_flow(
+                        trace_flow_id,
+                        !forwards_trace_flow && remaining_compressed == 0,
+                    );
+                    let push_res = decompressor.push(buffer.as_ptr_slice());
+                    drop(buffer);
+                    if push_res.is_err() {
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
+                },
+            );
         }
     }
 
@@ -1037,7 +1076,7 @@ pub struct Files<S: ?Sized, D: DeliveryHandler> {
 
     // Page requests queued while a file's metadata (or a child file's parent) was still loading,
     // paired with `(key, file, req)` to be dispatched on `PagerThread`.
-    deferred_page_requests: Mutex<Vec<(u64, Arc<File>, D::Request)>>,
+    deferred_page_requests: Mutex<Vec<(u64, D::Request)>>,
 
     // Active profile recording, if one is in progress.
     recording: Mutex<Option<ProfileRecording>>,
@@ -1217,31 +1256,32 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
                     PAGER_SHUTDOWN_KEY => break,
                     PAGER_WAKE_KEY => {
                         let requests = std::mem::take(&mut *self.deferred_page_requests.lock());
-                        for (key, file, req) in requests {
-                            if self.has_parent()
-                                && !self
-                                    .get_file(key)
-                                    .is_some_and(|current| Arc::ptr_eq(&current, &file))
-                            {
-                                continue;
-                            }
-                            let range = req.range();
-                            storage_trace::duration!(
-                                "storage",
-                                "Files::dispatch_deferred_page_request",
-                                "key" => key,
-                                "offset" => range.start,
-                                "len" => range.end - range.start
-                            );
+                        for (key, req) in requests {
                             let trace_flow_id = req.trace_flow_id();
-                            if trace_flow_id != 0 {
-                                storage_trace::flow_step!(
+                            if let Some(current) = self.get_file(key) {
+                                let range = req.range();
+                                storage_trace::duration!(
+                                    "storage",
+                                    "Files::dispatch_deferred_page_request",
+                                    "key" => key,
+                                    "offset" => range.start,
+                                    "len" => range.end - range.start
+                                );
+                                if trace_flow_id != 0 {
+                                    storage_trace::flow_step!(
+                                        "storage",
+                                        "page_fault",
+                                        trace_flow_id.into()
+                                    );
+                                }
+                                self.dispatch_page_request(key, &current, req);
+                            } else if trace_flow_id != 0 {
+                                storage_trace::flow_end!(
                                     "storage",
                                     "page_fault",
                                     trace_flow_id.into()
                                 );
                             }
-                            self.dispatch_page_request(key, &file, req);
                         }
                     }
                     _ => {}
@@ -1383,7 +1423,8 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         drop(dropped_requests);
     }
 
-    #[cfg(test)]
+    /// Marks `key` as currently loading metadata, preserving any page requests that arrived
+    /// prior to the mapping command.
     pub fn begin_loading(&self, key: u64) {
         let _ = self.begin_loading_with_slot_guard(key, None);
     }
@@ -1681,7 +1722,10 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         let removed = {
             let mut state = self.state.lock();
             match state.map.entry(key) {
-                Entry::Occupied(entry) if entry.get().generation == generation => {
+                Entry::Occupied(entry)
+                    if entry.get().generation == generation
+                        && matches!(entry.get().state, FileState::Loading(_)) =>
+                {
                     let removed_entry = entry.remove();
                     let stale_pending = state.pending_children.remove(&key);
                     Some((removed_entry, stale_pending))
@@ -1802,7 +1846,6 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
             }
         }
     }
-
     fn finish_insert(
         &self,
         key: u64,
@@ -1822,9 +1865,7 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
             // complete and free their buffers, which that same thread is responsible for
             // completing. Instead, hand `reqs` to `PagerThread` so the callback can return
             // immediately.
-            self.deferred_page_requests
-                .lock()
-                .extend(reqs.into_iter().map(|req| (key, file.clone(), req)));
+            self.deferred_page_requests.lock().extend(reqs.into_iter().map(|req| (key, req)));
             let packet = zx::Packet::from_user_packet(
                 PAGER_WAKE_KEY,
                 0,
@@ -1902,6 +1943,8 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Files<S, D> {
         key: u64,
         slot_guard: Option<Arc<SlotGuard<RawMappingCommand>>>,
     ) {
+        // Drop any `FileEntry` (and its queued `PageRequest`s) outside the lock before
+        // unregistering `key` from `delivery_handler`.
         let (removed, stale_pending) = {
             let mut state = self.state.lock();
             (state.map.remove(&key), state.pending_children.remove(&key))
@@ -2013,7 +2056,7 @@ fn status_from_error(error: &Error, default: zx::Status) -> zx::Status {
 
 // Returns true if `error` was caused by `zx::Status::CANCELED` (e.g. when a mapper session is
 // closed while a read is pending).
-fn is_cancelled(error: &Error) -> bool {
+pub fn is_cancelled(error: &Error) -> bool {
     extract_status(error) == Some(zx::Status::CANCELED)
 }
 
@@ -2027,6 +2070,22 @@ pub fn read_blob_metadata(
     stored_data_size: u64,
     uncompressed_size: u64,
     callback: impl FnOnce(Result<DecodedBlobMetadata, zx::Status>) + Send + 'static,
+) {
+    read_blob_metadata_boxed(
+        service,
+        metadata_extents,
+        stored_data_size,
+        uncompressed_size,
+        Box::new(callback),
+    );
+}
+
+fn read_blob_metadata_boxed(
+    service: &(impl BlockService + ?Sized),
+    metadata_extents: &Extents,
+    stored_data_size: u64,
+    uncompressed_size: u64,
+    callback: Box<dyn FnOnce(Result<DecodedBlobMetadata, zx::Status>) + Send>,
 ) {
     let total_metadata_len = metadata_extents.logical_len();
     if total_metadata_len == 0 {
@@ -2176,13 +2235,91 @@ impl<S: BlockService + ?Sized + 'static, D: DeliveryHandler> Drop for LoadingFil
     }
 }
 
+struct DecodedMappingsPayload {
+    data_extents: Extents,
+    metadata_extents: Extents,
+    cipher: Option<Arc<dyn Cipher>>,
+}
+
+/// Decodes the shared VMO payload layout used by [`MappingCommand::Mappings`]:
+/// `[data_extents (extent_count * 8B) | metadata_extents (metadata_count * 8B) | optional 32B key]`
+fn decode_mappings_payload(
+    msg: &mut Message<'_, RawMappingCommand>,
+    offset: u32,
+    device_offset: u64,
+    extent_count: u32,
+    metadata_count: u32,
+    encrypted: bool,
+) -> Result<DecodedMappingsPayload, Error> {
+    let extent_bytes_len = (extent_count as usize)
+        .checked_mul(EXTENT_DESCRIPTOR_SIZE)
+        .ok_or_else(|| anyhow!("Overflow calculating extent byte length"))?;
+    let metadata_bytes_len = (metadata_count as usize)
+        .checked_mul(EXTENT_DESCRIPTOR_SIZE)
+        .ok_or_else(|| anyhow!("Overflow calculating metadata extent byte length"))?;
+    let key_bytes_len = if encrypted { ENCRYPTION_KEY_SIZE } else { 0 };
+    let total_bytes_len = extent_bytes_len
+        .checked_add(metadata_bytes_len)
+        .and_then(|len| len.checked_add(key_bytes_len))
+        .ok_or_else(|| anyhow!("Overflow calculating total mapping payload length"))?;
+    let payload_len: u32 =
+        total_bytes_len.try_into().map_err(|_| anyhow!("Mapping payload length exceeds u32"))?;
+
+    // `offset` comes from the client, so validate it before decoding. Extents are read as `u64`s
+    // and the payload region is page aligned, so `offset` must be 8-byte aligned.
+    if !offset.is_multiple_of(std::mem::align_of::<u64>() as u32) {
+        bail!("Payload offset {offset} is not 8-byte aligned");
+    }
+
+    let metadata_end = extent_bytes_len + metadata_bytes_len;
+    let (data_extents, metadata_extents, key_vec) = {
+        let payload_bytes = msg
+            .try_payload_slice(offset, payload_len)
+            .ok_or_else(|| anyhow!("Payload slice is out of bounds"))?;
+        let data_bytes = payload_bytes.subslice(0..extent_bytes_len);
+        let data_extents = Extents::from_encoded(data_bytes.iter_as::<u64>(), device_offset);
+
+        let metadata_bytes = payload_bytes.subslice(extent_bytes_len..metadata_end);
+        let metadata_extents =
+            Extents::from_encoded(metadata_bytes.iter_as::<u64>(), device_offset);
+
+        let key_vec =
+            encrypted.then(|| payload_bytes.subslice(metadata_end..total_bytes_len).to_vec());
+        (data_extents, metadata_extents, key_vec)
+    };
+
+    if encrypted {
+        let key_vmo_offset = offset
+            .checked_add(metadata_end as u32)
+            .ok_or_else(|| anyhow!("Overflow calculating encryption key VMO offset"))?;
+        msg.payload_mut_slice(key_vmo_offset, ENCRYPTION_KEY_SIZE as u32).fill(0);
+        compiler_fence(Ordering::SeqCst);
+    }
+
+    let cipher = if let Some(key_vec) = key_vec {
+        let mut cipher_key = UnwrappedKey::new(key_vec);
+        let cipher = Arc::new(FxfsCipher::new(&cipher_key)) as Arc<dyn Cipher>;
+        cipher_key.fill(0);
+        std::hint::black_box(&mut cipher_key);
+        Some(cipher)
+    } else {
+        None
+    };
+
+    let data_extents = data_extents.ok_or_else(|| anyhow!("Failed to decode data extents"))?;
+    let metadata_extents =
+        metadata_extents.ok_or_else(|| anyhow!("Failed to decode metadata extents"))?;
+
+    Ok(DecodedMappingsPayload { data_extents, metadata_extents, cipher })
+}
+
 enum DecodedMapping {
     Encrypted(Arc<File>),
     Blob { data_extents: Extents, metadata_extents: Extents, max_leaf_bytes: usize },
 }
 
-fn decode_mappings_payload(
-    msg: &Message<'_, RawMappingCommand>,
+fn decode_root_mapping(
+    msg: &mut Message<'_, RawMappingCommand>,
     offset: u32,
     stored_size: u64,
     uncompressed_size: u64,
@@ -2194,50 +2331,28 @@ fn decode_mappings_payload(
     if encrypted && metadata_count > 0 {
         bail!("Encrypted files cannot have blob metadata");
     }
-    let extent_bytes_len = (extent_count as usize)
-        .checked_mul(8)
-        .ok_or_else(|| anyhow!("Overflow calculating extent byte length"))?;
-    let metadata_bytes_len = (metadata_count as usize)
-        .checked_mul(8)
-        .ok_or_else(|| anyhow!("Overflow calculating metadata extent byte length"))?;
-    let key_bytes_len = if encrypted { ENCRYPTION_KEY_SIZE } else { 0 };
-    let total_bytes_len = extent_bytes_len
-        .checked_add(metadata_bytes_len)
-        .and_then(|len| len.checked_add(key_bytes_len))
-        .ok_or_else(|| anyhow!("Overflow calculating total extent byte length"))?;
-    let payload_len: u32 =
-        total_bytes_len.try_into().map_err(|_| anyhow!("Extent byte length exceeds u32"))?;
-
-    // `offset` comes from the client, so validate it before decoding. Extents are read as `u64`s
-    // and the payload region is page aligned, so `offset` must be 8-byte aligned.
-    if !offset.is_multiple_of(std::mem::align_of::<u64>() as u32) {
-        bail!("Payload offset {offset} is not 8-byte aligned");
-    }
-    let payload_bytes = msg
-        .try_payload_slice(offset, payload_len)
-        .ok_or_else(|| anyhow!("Payload slice is out of bounds"))?;
-    let data_bytes = payload_bytes.subslice(0..extent_bytes_len);
-    let data_extents = Extents::from_encoded(data_bytes.iter_as::<u64>(), device_offset)
-        .ok_or_else(|| anyhow!("Failed to decode data extents"))?;
-
-    if encrypted {
+    let payload = decode_mappings_payload(
+        msg,
+        offset,
+        device_offset,
+        extent_count,
+        metadata_count,
+        encrypted,
+    )?;
+    if let Some(cipher) = payload.cipher {
         if uncompressed_size != stored_size {
             bail!(
                 "Uncompressed size ({uncompressed_size}) must match stored size \
                  ({stored_size}) for encrypted files"
             );
         }
-        let key_bytes = payload_bytes.subslice(extent_bytes_len..total_bytes_len);
-        let cipher_key = UnwrappedKey::new(key_bytes.to_vec());
-        let cipher = Arc::new(FxfsCipher::new(&cipher_key)) as Arc<dyn Cipher>;
-        let file = Arc::new(File::new(data_extents, stored_size, Transform::Encrypted(cipher)));
+        let file =
+            Arc::new(File::new(payload.data_extents, stored_size, Transform::Encrypted(cipher)));
         return Ok(DecodedMapping::Encrypted(file));
     }
 
-    let metadata_bytes = payload_bytes.subslice(extent_bytes_len..total_bytes_len);
-    let metadata_extents = Extents::from_encoded(metadata_bytes.iter_as::<u64>(), device_offset)
-        .ok_or_else(|| anyhow!("Failed to decode metadata extents"))?;
-    let max_leaf_bytes: usize = metadata_extents
+    let max_leaf_bytes: usize = payload
+        .metadata_extents
         .logical_len()
         .try_into()
         .map_err(|_| anyhow!("Metadata byte length exceeds usize"))?;
@@ -2247,7 +2362,11 @@ fn decode_mappings_payload(
              ({stored_size}) without blob metadata"
         );
     }
-    Ok(DecodedMapping::Blob { data_extents, metadata_extents, max_leaf_bytes })
+    Ok(DecodedMapping::Blob {
+        data_extents: payload.data_extents,
+        metadata_extents: payload.metadata_extents,
+        max_leaf_bytes,
+    })
 }
 
 fn decode_child_extents(
@@ -2274,7 +2393,7 @@ fn decode_child_extents(
 /// read completes and any replaced or removed [`File`] (including all in-flight block reads on it)
 /// has been dropped.
 pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHandler>(
-    msg: Message<'_, RawMappingCommand>,
+    mut msg: Message<'_, RawMappingCommand>,
     receiver: &Arc<Receiver<RawMappingCommand>>,
     files: &Arc<Files<S, D>>,
 ) -> Result<(), Error> {
@@ -2293,8 +2412,8 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
             if files.has_parent() {
                 bail!("Root Mappings command is not valid on child sessions");
             }
-            let decoded = decode_mappings_payload(
-                &msg,
+            let decoded = decode_root_mapping(
+                &mut msg,
                 offset,
                 stored_size,
                 uncompressed_size,
@@ -2405,11 +2524,11 @@ pub fn process_mapping_command<S: BlockService + ?Sized + 'static, D: DeliveryHa
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::reader::tests::FakeBlockService;
     use crate::reader::{MAX_READ_BUFFER_SIZE, OwnedBuffer};
-    use crate::testing::{TestDeliveryHandler, TestVecBuffer};
+    use crate::testing::{TestDeliveryHandler, TestVecBuffer, TestVecBufferReceiver};
     use crate::{BLOCK_SIZE, Extent};
     use anyhow::Error;
     use bincode::Options;
@@ -2423,7 +2542,6 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
-    use storage_ptr_slice::MutPtrByteSlice;
 
     fn serialize_metadata(metadata: &BlobMetadata) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -2633,6 +2751,7 @@ mod tests {
 
         file.read_range(&FailingBlockService, page_request);
         assert_eq!(rx.commits().len(), 0);
+        assert_eq!(rx.failure_status(), Some(zx::Status::IO));
     }
 
     #[test]
@@ -2898,7 +3017,7 @@ mod tests {
         assert_eq!(files.get_file(100).unwrap().uncompressed_size(), 4096);
     }
 
-    struct DelayedBlockService {
+    pub struct DelayedBlockService {
         device_data: Vec<u8>,
         pending: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
         fail_offsets: Mutex<Vec<(u64, Option<zx::Status>)>>,
@@ -2906,7 +3025,7 @@ mod tests {
     }
 
     impl DelayedBlockService {
-        fn new(device_data: Vec<u8>) -> Arc<Self> {
+        pub fn new(device_data: Vec<u8>) -> Arc<Self> {
             Arc::new(Self {
                 device_data,
                 pending: Mutex::new(Vec::new()),
@@ -2915,7 +3034,7 @@ mod tests {
             })
         }
 
-        fn new_with_pool_capacity(device_data: Vec<u8>, pool_capacity: usize) -> Arc<Self> {
+        pub fn new_with_pool_capacity(device_data: Vec<u8>, pool_capacity: usize) -> Arc<Self> {
             Arc::new(Self {
                 device_data,
                 pending: Mutex::new(Vec::new()),
@@ -2927,7 +3046,7 @@ mod tests {
             })
         }
 
-        fn fail_at_offset(&self, offset: u64) {
+        pub fn fail_at_offset(&self, offset: u64) {
             self.fail_offsets.lock().push((offset, None));
         }
 
@@ -2935,13 +3054,13 @@ mod tests {
             self.fail_offsets.lock().push((offset, Some(status)));
         }
 
-        fn wait_for_pending(&self, min_count: usize) {
+        pub fn wait_for_pending(&self, min_count: usize) {
             while self.pending.lock().len() < min_count {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
 
-        fn wait_and_trigger_sync(&self) {
+        pub fn wait_and_trigger_sync(&self) {
             loop {
                 let callbacks = std::mem::take(&mut *self.pending.lock());
                 if !callbacks.is_empty() {
@@ -4153,11 +4272,24 @@ mod tests {
         };
         sender.reserve_payload(0).unwrap().commit(invalid_cmd).unwrap();
 
-        let receiver =
-            Arc::new(vmo_fifo::Receiver::<crate::RawMappingCommand>::new(vmo, 16).unwrap());
+        let receiver = Arc::new(
+            vmo_fifo::Receiver::<crate::RawMappingCommand>::new(
+                vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                16,
+            )
+            .unwrap(),
+        );
 
         let msg = receiver.claim().unwrap();
+        let key_vmo_offset = msg.payload_region_offset() + msg.offset as usize + 8;
+        let mut before_scrub = [0u8; ENCRYPTION_KEY_SIZE];
+        vmo.read(&mut before_scrub, key_vmo_offset as u64).unwrap();
+        assert_eq!(before_scrub, raw_key);
         process_mapping_command(msg, &receiver, &files).unwrap();
+
+        let mut scrubbed = [0xFFu8; ENCRYPTION_KEY_SIZE];
+        vmo.read(&mut scrubbed, key_vmo_offset as u64).unwrap();
+        assert_eq!(scrubbed, [0u8; ENCRYPTION_KEY_SIZE]);
 
         let invalid_msg = receiver.claim().unwrap();
         assert!(process_mapping_command(invalid_msg, &receiver, &files).is_err());
@@ -4691,6 +4823,146 @@ mod tests {
         let ranges = prepared.lock().clone();
         let mib = MAX_READ_BUFFER_SIZE as u64;
         assert_eq!(ranges, vec![0..mib, mib..2 * mib, 2 * mib..file_size]);
+    }
+
+    #[fuchsia::test]
+    fn test_read_range_encrypted_sparse_hole() {
+        let stored_size = 10000u64;
+        let aligned_size = 3 * BLOCK_SIZE;
+        let mut expected_plaintext = vec![0u8; aligned_size as usize];
+        expected_plaintext[0..4096].fill(0xA5);
+
+        // Block 1 (4096..8192) is a sparse hole and must read back as zeros.
+        expected_plaintext[8192..10000].fill(0x5A);
+
+        let key = UnwrappedKey::new(vec![0x42u8; ENCRYPTION_KEY_SIZE]);
+        let cipher: Arc<dyn Cipher> = Arc::new(FxfsCipher::new(&key));
+
+        let mut device_data = vec![0u8; (2 * BLOCK_SIZE) as usize];
+        device_data[0..4096].copy_from_slice(&expected_plaintext[0..4096]);
+        cipher
+            .encrypt(0, DATA_ATTRIBUTE_ID, 0, 0, MutPtrByteSlice::from(&mut device_data[0..4096]))
+            .unwrap();
+        device_data[4096..8192].copy_from_slice(&expected_plaintext[8192..12288]);
+
+        // Non-zero bytes past `stored_size` before encryption verify post-EOF zeroing.
+        device_data[4096 + (10000 - 8192)..8192].fill(0xEE);
+        cipher
+            .encrypt(
+                0,
+                DATA_ATTRIBUTE_ID,
+                4096,
+                8192,
+                MutPtrByteSlice::from(&mut device_data[4096..8192]),
+            )
+            .unwrap();
+
+        let extents = Extents::try_new(
+            [
+                Extent::new(0..4096, Some(0)),
+                Extent::new(4096..8192, None),
+                Extent::new(8192..12288, Some(4096)),
+            ],
+            0,
+        )
+        .unwrap();
+        let file = Arc::new(File::new(extents, stored_size, cipher.into()));
+        let service = FakeBlockService::new(device_data);
+        let (page_request, rx) = TestVecBuffer::new_with_range(0..aligned_size);
+        file.read_range(&service, page_request);
+        assert_eq!(rx.output(), expected_plaintext);
+    }
+
+    #[fuchsia::test]
+    fn test_remove_drops_queued_page_requests_before_unregistering_file() {
+        struct OrderCheckingRequest {
+            range: Range<u64>,
+            unregistered: Arc<AtomicBool>,
+            dropped_while_registered: Arc<AtomicBool>,
+        }
+        impl Drop for OrderCheckingRequest {
+            fn drop(&mut self) {
+                if !self.unregistered.load(Ordering::SeqCst) {
+                    self.dropped_while_registered.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        impl DataBuffer for OrderCheckingRequest {
+            fn range(&self) -> Range<u64> {
+                self.range.clone()
+            }
+            fn mut_ptr_slice(&mut self) -> MutPtrByteSlice<'_> {
+                MutPtrByteSlice::from(&mut [][..])
+            }
+            fn commit(&mut self, _size: usize) -> Result<(), ChunkedArchiveError> {
+                Ok(())
+            }
+        }
+        impl PageRequest for OrderCheckingRequest {
+            fn prepare(
+                &mut self,
+                _read_range: Range<u64>,
+                _flush_alignment: Option<NonZero<usize>>,
+            ) -> Result<(), ChunkedArchiveError> {
+                Ok(())
+            }
+            fn split_at(&mut self, _mid: u64) -> Self {
+                unreachable!()
+            }
+        }
+
+        struct OrderCheckingHandler {
+            unregistered: Arc<AtomicBool>,
+            dropped_while_registered: Arc<AtomicBool>,
+        }
+        impl DeliveryHandler for OrderCheckingHandler {
+            type Request = OrderCheckingRequest;
+            type BlobRegistration = ();
+            fn get_page_request(
+                self: &Arc<Self>,
+                _key: u64,
+                range: Range<u64>,
+            ) -> OrderCheckingRequest {
+                OrderCheckingRequest {
+                    range,
+                    unregistered: self.unregistered.clone(),
+                    dropped_while_registered: self.dropped_while_registered.clone(),
+                }
+            }
+            fn prepare_register_blob(
+                &self,
+                _key: u64,
+                _max_leaf_bytes: usize,
+            ) -> Result<(), Error> {
+                Ok(())
+            }
+            fn unregister_file(&self, _key: u64) {
+                self.unregistered.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let unregistered = Arc::new(AtomicBool::new(false));
+        let dropped_while_registered = Arc::new(AtomicBool::new(false));
+        let handler = Arc::new(OrderCheckingHandler {
+            unregistered: unregistered.clone(),
+            dropped_while_registered: dropped_while_registered.clone(),
+        });
+        let files = Arc::new(Files::new_with_shared_handler(
+            Arc::new(FakeBlockService::new(vec![0u8; 4096])),
+            handler,
+            zx::Port::create(),
+        ));
+
+        let key = 97u64;
+        files.handle_page_request(key, 0..4096);
+        assert!(files.has_queued_page_requests(key));
+
+        files.remove(key);
+        assert!(
+            dropped_while_registered.load(Ordering::SeqCst),
+            "Queued PageRequest must be dropped before unregister_file runs"
+        );
+        assert!(unregistered.load(Ordering::SeqCst));
     }
 
     #[fuchsia::test]
@@ -7948,5 +8220,54 @@ mod tests {
         child_files.handle_page_request(child_key, 0..BLOCK_SIZE);
         assert_eq!(&*events.lock(), &[Event::FailPageRequest(child_key, zx::Status::BAD_STATE)]);
         service.wait_and_trigger_sync();
+    }
+
+    #[fuchsia::test]
+    fn test_vmo_complete_packet_removes_closed_file_and_skips_deferred() {
+        let receivers = Arc::new(Mutex::new(Vec::<TestVecBufferReceiver>::new()));
+        let receivers_clone = receivers.clone();
+        let handler = TestDeliveryHandler(move |_key, range| {
+            let (buf, rx) = TestVecBuffer::new_with_range(range);
+            receivers_clone.lock().push(rx);
+            buf
+        });
+
+        let pager = zx::Pager::create(zx::PagerOptions::empty()).expect("Pager::create failed");
+        let port = zx::Port::create();
+        let port_for_vmo = port.duplicate_handle(zx::Rights::SAME_RIGHTS).expect("dup port failed");
+        let files = Arc::new(Files::new(
+            Arc::new(FakeBlockService::new(vec![0xABu8; 4096])),
+            handler,
+            port,
+        ));
+
+        let key = 130u64;
+        let vmo = pager
+            .create_vmo(zx::VmoOptions::empty(), &port_for_vmo, key, 4096)
+            .expect("create_vmo failed");
+
+        // Queue a deferred request and then remove `key` before `PagerThread` wakes up; when
+        // `PagerThread` processes `PAGER_WAKE_KEY`, it must skip dispatching the removed key.
+        files.handle_page_request(key, 0..4096);
+        let extents = Extents::try_new([Extent::new(0..4096, Some(0))], 0).unwrap();
+        let file = Arc::new(File::new(extents, 4096, Transform::None));
+        files.insert(key, file);
+        files.remove(key);
+
+        // Simulate a pre-detach `ZX_PAGER_VMO_READ` that created a `Loading` entry before
+        // `ZX_PAGER_VMO_COMPLETE` was processed on `PagerThread`, then detach the VMO so the
+        // kernel queues `ZX_PAGER_VMO_COMPLETE`.
+        files.handle_page_request(key, 0..4096);
+        assert!(files.is_loading(key));
+        pager.detach_vmo(&vmo).expect("detach_vmo failed");
+
+        let pager_thread = files.spawn_pager_thread("pager");
+        drop(pager_thread);
+
+        assert!(!files.is_loading(key));
+        assert!(!files.is_loaded(key));
+        for rx in receivers.lock().iter() {
+            assert!(rx.commits().is_empty());
+        }
     }
 }

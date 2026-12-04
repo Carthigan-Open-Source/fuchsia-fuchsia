@@ -192,12 +192,18 @@ impl<'a> Iterator for ExtentsIterator<'a> {
 pub struct Extents {
     base_device_offset: u64,
     entries: Box<[ExtentEntry]>,
+    has_sparse: bool,
 }
 
 impl Extents {
     /// Returns the base device offset of this container.
     pub fn base_device_offset(&self) -> u64 {
         self.base_device_offset
+    }
+
+    /// Returns whether this container includes at least one sparse (unbacked) extent.
+    pub fn has_sparse(&self) -> bool {
+        self.has_sparse
     }
 
     /// Returns the number of encoded extent entries in this container.
@@ -229,6 +235,7 @@ impl Extents {
         let (lower_bound, _) = iter.size_hint();
         let mut entries: Vec<ExtentEntry> = Vec::with_capacity(lower_bound);
         let mut current_logical_offset = 0u64;
+        let mut has_sparse = false;
 
         for extent in iter {
             let extent = extent.borrow();
@@ -334,6 +341,7 @@ impl Extents {
                     }
                 }
                 DeviceExtent::Sparse => {
+                    has_sparse = true;
                     let mut remaining_blocks = length_blocks;
                     if prev_blocks < MAX_SPARSE_EXTENT_BLOCKS
                         && let Some(last) = entries.last_mut()
@@ -361,7 +369,7 @@ impl Extents {
             }
         }
 
-        Ok(Self { base_device_offset, entries: entries.into_boxed_slice() })
+        Ok(Self { base_device_offset, entries: entries.into_boxed_slice(), has_sparse })
     }
 
     /// Encodes this `Extents` container into 64-bit mapping descriptors relative to its base
@@ -408,6 +416,7 @@ impl Extents {
         let (lower_bound, _) = iter.size_hint();
         let mut entries = Vec::with_capacity(lower_bound);
         let mut current_logical_offset = 0u64;
+        let mut has_sparse = false;
 
         for val in iter {
             let kind = val & TYPE_MASK;
@@ -436,6 +445,7 @@ impl Extents {
             } else if kind == SPARSE {
                 let length_blocks = (val & !TYPE_MASK) as u64;
                 let length_bytes = length_blocks.checked_mul(BLOCK_SIZE)?;
+                has_sparse = true;
                 current_logical_offset = current_logical_offset.checked_add(length_bytes)?;
                 entries.push(ExtentEntry {
                     end_logical_offset: current_logical_offset,
@@ -446,7 +456,7 @@ impl Extents {
             }
         }
 
-        Some(Self { base_device_offset, entries: entries.into_boxed_slice() })
+        Some(Self { base_device_offset, entries: entries.into_boxed_slice(), has_sparse })
     }
 
     /// Returns an iterator over all extents whose logical range ends after `start_offset`,

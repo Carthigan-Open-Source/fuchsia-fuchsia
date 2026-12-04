@@ -60,15 +60,14 @@ impl Ord for BufferedChunk {
     }
 }
 
+type ReadCallback = Box<dyn FnMut(Result<OwnedBuffer, Error>) -> ControlFlow<()> + Send>;
+
 /// Tracks the state of a streaming read operation.
 ///
 /// Ensures out-of-order completions from parallel block read requests across extents and buffer
 /// allocations are delivered to `callback` in strict ascending logical order.
-struct ReadContext<F>
-where
-    F: FnMut(Result<OwnedBuffer, Error>) -> ControlFlow<()> + Send + 'static,
-{
-    callback: Option<F>,
+struct ReadContext {
+    callback: Option<ReadCallback>,
 
     /// Sequence index (`k`) of the next chunk due to be delivered to `callback`.
     next_expected_chunk: usize,
@@ -87,13 +86,10 @@ where
     pending_error: Option<Error>,
 }
 
-impl<F> ReadContext<F>
-where
-    F: FnMut(Result<OwnedBuffer, Error>) -> ControlFlow<()> + Send + 'static,
-{
+impl ReadContext {
     /// Delivers buffered consecutive chunks (`next_expected_chunk, next_expected_chunk + 1, ...`)
     /// in ascending order to `callback`.
-    fn deliver_ready_chunks(guard: &mut MutexGuard<'_, ReadContext<F>>) {
+    fn deliver_ready_chunks(guard: &mut MutexGuard<'_, ReadContext>) {
         while let Some(top) = guard.buffered_chunks.peek()
             && top.0.index == guard.next_expected_chunk
         {
@@ -113,7 +109,7 @@ where
     /// Buffers out-of-order completions and delivers consecutive chunks (`0, 1, 2, ...`) in order
     /// to `callback`. Any error immediately aborts future deliveries and clears buffered chunks.
     fn on_block_read_completed(
-        context: &Mutex<ReadContext<F>>,
+        context: &Mutex<ReadContext>,
         chunk_index: usize,
         res: Result<OwnedBuffer, Error>,
     ) {
@@ -156,10 +152,7 @@ where
     }
 }
 
-impl<F> Drop for ReadContext<F>
-where
-    F: FnMut(Result<OwnedBuffer, Error>) -> ControlFlow<()> + Send + 'static,
-{
+impl Drop for ReadContext {
     fn drop(&mut self) {
         if let Some(mut callback) = self.callback.take() {
             let incomplete = match self.total_chunks {
@@ -196,7 +189,7 @@ pub fn read_aligned_range<F>(
 ) where
     F: FnMut(Result<OwnedBuffer, Error>) -> ControlFlow<()> + Send + 'static,
 {
-    read_aligned_range_with_precommit(extents, range, service, PagePrecommit::default(), callback);
+    read_aligned_range_boxed(extents, range, service, PagePrecommit::default(), Box::new(callback));
 }
 
 /// Reads the specified block-aligned logical `range` (`start..end`) into one or more `OwnedBuffer`
@@ -210,10 +203,20 @@ pub fn read_aligned_range_with_precommit<F>(
     range: Range<u64>,
     service: &(impl BlockService + ?Sized),
     precommit: PagePrecommit,
-    mut callback: F,
+    callback: F,
 ) where
     F: FnMut(Result<OwnedBuffer, Error>) -> ControlFlow<()> + Send + 'static,
 {
+    read_aligned_range_boxed(extents, range, service, precommit, Box::new(callback));
+}
+
+fn read_aligned_range_boxed(
+    extents: &Extents,
+    range: Range<u64>,
+    service: &(impl BlockService + ?Sized),
+    precommit: PagePrecommit,
+    mut callback: ReadCallback,
+) {
     let mut offset = range.start;
     let end = range.end;
     assert_eq!(
