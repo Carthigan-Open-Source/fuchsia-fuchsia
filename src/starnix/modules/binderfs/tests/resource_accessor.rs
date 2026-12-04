@@ -303,3 +303,88 @@ async fn remote_binder_composite_file_descriptors() {
     })
     .await;
 }
+
+#[::fuchsia::test]
+async fn remote_binder_composite_file_descriptors_over_max_handle_count() {
+    let (process_accessor_client_end, process_accessor_server_end) =
+        create_endpoints::<fbinder::ProcessAccessorMarker>();
+
+    let process_accessor_thread = spawn_new_process_accessor_thread(process_accessor_server_end);
+
+    let process_accessor =
+        fbinder::ProcessAccessorSynchronousProxy::new(process_accessor_client_end.into_channel());
+
+    spawn_kernel_and_run(async |task| {
+        let process = fuchsia_runtime::process_self()
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .expect("process");
+        let remote_creds = Credentials::root();
+        let remote_binder_task =
+            Arc::new(RemoteResourceAccessor { process_accessor, process, remote_creds });
+
+        let max_handles = fbinder::MAX_HANDLE_COUNT as usize;
+        let sync_points: Vec<SyncPoint> = (0..(max_handles + 1))
+            .map(|_| SyncPoint::new(Timeline::Hwc, zx::Counter::create()))
+            .collect();
+        let sync_file =
+            SyncFile::new_file(&task, [0; 32], SyncFence { sync_points: sync_points.clone() })
+                .expect("new_file");
+
+        // Transferring a fence with > MAX_HANDLE_COUNT pending sync points over Binder must
+        // succeed, and sending the same SyncFile twice reuses the cached aggregated counter.
+        let fds1 = remote_binder_task
+            .add_files_with_flags(&task, vec![(sync_file.clone(), FdFlags::empty())], &mut |_| {})
+            .expect("first add_files_with_flags");
+        let fds2 = remote_binder_task
+            .add_files_with_flags(&task, vec![(sync_file, FdFlags::empty())], &mut |_| {})
+            .expect("second add_files_with_flags");
+        assert_eq!(fds1.len(), 1);
+        assert_eq!(fds2.len(), 1);
+
+        std::mem::drop(remote_binder_task);
+        let mut remote_fds = process_accessor_thread.join().expect("join").expect("fds");
+        assert_eq!(remote_fds.len(), 2);
+
+        let file_handle1 = remote_fds.remove(&fds1[0].raw()).expect("first remote file handle");
+        let file_handle2 = remote_fds.remove(&fds2[0].raw()).expect("second remote file handle");
+        assert!(file_handle1.handle.is_none());
+        assert!(file_handle2.handle.is_none());
+
+        let mut bag1 = file_handle1.bag.expect("first bag");
+        let bag2 = file_handle2.bag.expect("second bag");
+        assert!(!bag1.is_empty() && bag1.len() <= max_handles);
+        assert_eq!(bag1.len(), 1);
+        assert_eq!(bag2.len(), 1);
+        assert_eq!(bag1[0].koid().unwrap(), bag2[0].koid().unwrap());
+
+        let agg_counter = zx::Counter::from(bag1.remove(0));
+
+        // Signal all but the last input counter; the transferred counter stays unsignaled.
+        for (idx, sp) in sync_points.iter().take(max_handles).enumerate() {
+            sp.counter.write((idx as i64) + 100).expect("counter write");
+            sp.counter
+                .signal(zx::Signals::empty(), zx::Signals::COUNTER_SIGNALED)
+                .expect("counter signal");
+        }
+        assert_eq!(
+            agg_counter
+                .wait_one(zx::Signals::COUNTER_SIGNALED, zx::MonotonicInstant::ZERO)
+                .to_result(),
+            Err(zx::Status::TIMED_OUT)
+        );
+
+        // Signaling the final input counter signals the transferred bag counter with the max
+        // timestamp.
+        let final_ts = 55_555i64;
+        sync_points[max_handles].counter.write(final_ts).expect("final counter write");
+        sync_points[max_handles]
+            .counter
+            .signal(zx::Signals::empty(), zx::Signals::COUNTER_SIGNALED)
+            .expect("final counter signal");
+        fasync::OnSignals::new(&agg_counter, zx::Signals::COUNTER_SIGNALED)
+            .await
+            .expect("transferred aggregated counter signaled");
+        assert_eq!(agg_counter.read().unwrap(), final_ts);
+    })
+    .await;
+}

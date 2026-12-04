@@ -5,8 +5,8 @@
 use crate::fs::fuchsia::RemoteCounter;
 use crate::mm::MemoryAccessorExt;
 use crate::task::{
-    CurrentTask, EventHandler, ManyZxHandleSignalHandler, SignalHandler, SignalHandlerInner,
-    WaitCanceler, Waiter,
+    CurrentTask, EventHandler, Kernel, ManyZxHandleSignalHandler, SignalHandler,
+    SignalHandlerInner, WaitCanceler, Waiter,
 };
 use crate::vfs::buffers::{InputBuffer, OutputBuffer};
 use crate::vfs::{
@@ -14,15 +14,19 @@ use crate::vfs::{
     fileops_impl_noop_sync,
 };
 
+use fidl_fuchsia_starnix_binder as fbinder;
+use fuchsia_async as fasync;
+use once_cell::sync::OnceCell;
 use starnix_lifecycle::AtomicCounter;
 use starnix_logging::{impossible_error, log_warn};
+use starnix_sync::{LockDepMutex, SyncFileAggregationsLock};
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
-    SYNC_IOC_MAGIC, c_char, error, sync_fence_info, sync_file_info, sync_merge_data,
+    EIO, SYNC_IOC_MAGIC, c_char, error, pid_t, sync_fence_info, sync_file_info, sync_merge_data,
 };
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -53,6 +57,25 @@ const TRACE_CATEGORY: &'static str = "gfx";
 /// - `< 0`: signaled with error (negative Linux errno)
 pub const STATUS_ACTIVE: i32 = 0;
 pub const STATUS_SIGNALED: i32 = 1;
+
+/// Maximum number of concurrent in-flight async `sync_file_aggregate` tasks per [`Kernel`].
+///
+/// Bounding active aggregation tasks prevents abandoned or unsignaled user-controlled counters
+/// from retaining unbounded detached futures and `zx::Counter` handles in the kernel. Sized
+/// substantially larger than [`MAX_CONCURRENT_AGGREGATIONS_PER_PROCESS`] so a small number of
+/// processes cannot easily exhaust kernel-wide headroom.
+pub const MAX_CONCURRENT_AGGREGATIONS: usize = 256;
+
+/// Maximum number of concurrent in-flight async `sync_file_aggregate` tasks charged to a single
+/// thread group (process) within a [`Kernel`].
+///
+/// Enforcing a per-process cap alongside [`MAX_CONCURRENT_AGGREGATIONS`] prevents a single process
+/// from pinning all kernel-wide aggregation slots and starving other processes (such as system
+/// compositors). Slots are charged to the thread group that initiates aggregation (e.g., via
+/// `SyncFile::get_handles()`) and outlive that process until every pending input counter asserts
+/// `COUNTER_SIGNALED` or fails to wait, because `zx::Counter` has no peer-closed signal and
+/// exported handles can legitimately outlive the sender.
+pub const MAX_CONCURRENT_AGGREGATIONS_PER_PROCESS: usize = 16;
 
 #[derive(Clone, Debug)]
 pub enum Timeline {
@@ -132,6 +155,36 @@ pub struct SyncFence {
     pub sync_points: Vec<SyncPoint>,
 }
 
+/// Checks whether `sync_point` should be kept as pending (active, not yet signaled with
+/// [`SyncFile::SIGNALS`], or signaled with error).
+///
+/// If `sync_point` has signaled without error and [`SyncFile::SIGNALS`] is asserted, updates
+/// `last_signaled` when its timestamp is at least as recent as the previously recorded signaled
+/// point and returns `false`.
+fn should_retain_sync_point<T>(
+    sync_point: &SyncPoint,
+    last_signaled: &mut Option<(u64, T)>,
+    make_entry: impl FnOnce() -> T,
+) -> bool {
+    let state = sync_point.fence_state();
+    if state.status != STATUS_SIGNALED
+        || sync_point
+            .counter
+            .wait_one(SyncFile::SIGNALS, zx::MonotonicInstant::ZERO)
+            .to_result()
+            .is_err()
+    {
+        // Retain active points (`STATUS_ACTIVE`), signaled errored points (`< 0`), and points
+        // whose timestamp was written before `COUNTER_SIGNALED` has been asserted.
+        return true;
+    }
+
+    if last_signaled.as_ref().is_none_or(|(ts, _)| state.timestamp_ns >= *ts) {
+        *last_signaled = Some((state.timestamp_ns, make_entry()));
+    }
+    false
+}
+
 /// Filters `sync_points` in-place, dropping signaled non-error sync points while retaining active
 /// points and signaled errored points. If all sync points succeeded, retains the single
 /// most-recently-signaled point.
@@ -143,16 +196,7 @@ fn retain_pending_sync_points(sync_points: &mut Vec<SyncPoint>) {
     let mut last_signaled: Option<(u64, SyncPoint)> = None;
 
     sync_points.retain(|sync_point| {
-        let state = sync_point.fence_state();
-        if state.status != STATUS_SIGNALED {
-            // Retain active points (`STATUS_ACTIVE`) and signaled errored points (`< 0`).
-            return true;
-        }
-
-        if last_signaled.as_ref().is_none_or(|(ts, _)| state.timestamp_ns >= *ts) {
-            last_signaled = Some((state.timestamp_ns, sync_point.clone()));
-        }
-        false
+        should_retain_sync_point(sync_point, &mut last_signaled, || sync_point.clone())
     });
 
     if sync_points.is_empty() {
@@ -162,9 +206,252 @@ fn retain_pending_sync_points(sync_points: &mut Vec<SyncPoint>) {
     }
 }
 
+/// Collects the active and errored sync points from `sync_points`, dropping signaled non-error
+/// points (or retaining the most-recently-signaled point if all succeeded).
+///
+/// Whenever `sync_points` is non-empty, the returned vector always contains at least one point.
+fn collect_pending_sync_points(sync_points: &[SyncPoint]) -> Vec<SyncPoint> {
+    let mut result = Vec::with_capacity(sync_points.len());
+    let mut last_signaled: Option<(u64, &SyncPoint)> = None;
+
+    for sync_point in sync_points {
+        if should_retain_sync_point(sync_point, &mut last_signaled, || sync_point) {
+            result.push(sync_point.clone());
+        }
+    }
+
+    if result.is_empty() {
+        if let Some((_, sp)) = last_signaled {
+            result.push(sp.clone());
+        }
+    }
+
+    result
+}
+
+#[derive(Default)]
+struct ActiveSyncAggregationsState {
+    total: usize,
+    per_tgid: HashMap<pid_t, usize>,
+}
+
+/// Tracks the number of in-flight async `sync_file_aggregate` tasks for a [`Kernel`], enforcing
+/// both the kernel-wide [`MAX_CONCURRENT_AGGREGATIONS`] ceiling and the per-thread-group
+/// [`MAX_CONCURRENT_AGGREGATIONS_PER_PROCESS`] cap.
+///
+/// Note: A slot is charged to the thread group that initiates aggregation and outlives that
+/// process until all pending input counters assert `COUNTER_SIGNALED` or return a wait error.
+#[derive(Default)]
+struct ActiveSyncAggregations {
+    state: LockDepMutex<ActiveSyncAggregationsState, SyncFileAggregationsLock>,
+}
+
+struct SyncAggregationGuard {
+    tracker: Arc<ActiveSyncAggregations>,
+    tgid: pid_t,
+}
+
+impl Drop for SyncAggregationGuard {
+    fn drop(&mut self) {
+        let mut state = self.tracker.state.lock();
+        debug_assert!(state.total > 0, "ActiveSyncAggregations total count underflow");
+        state.total -= 1;
+        match state.per_tgid.entry(self.tgid) {
+            Entry::Occupied(mut entry) => {
+                debug_assert!(*entry.get() > 0, "ActiveSyncAggregations per-tgid count underflow");
+                *entry.get_mut() -= 1;
+                if *entry.get() == 0 {
+                    entry.remove();
+                }
+            }
+            Entry::Vacant(_) => {
+                debug_assert!(false, "ActiveSyncAggregations missing per-tgid entry on drop");
+            }
+        }
+    }
+}
+
+impl ActiveSyncAggregations {
+    fn try_acquire(kernel: &Kernel, tgid: pid_t) -> Result<SyncAggregationGuard, Errno> {
+        let tracker = kernel.expando.get::<Self>();
+        let mut state = tracker.state.lock();
+        let tgid_count = state.per_tgid.get(&tgid).copied().unwrap_or(0);
+        if state.total >= MAX_CONCURRENT_AGGREGATIONS
+            || tgid_count >= MAX_CONCURRENT_AGGREGATIONS_PER_PROCESS
+        {
+            return error!(ENOMEM);
+        }
+        state.total += 1;
+        state.per_tgid.insert(tgid, tgid_count + 1);
+        drop(state);
+        Ok(SyncAggregationGuard { tracker, tgid })
+    }
+}
+
+fn record_signaled_sync_point(sp: &SyncPoint, max_timestamp_ns: &mut i64, first_error: &mut i32) {
+    let ts = sp.counter.read().unwrap_or(0);
+    if ts > 0 {
+        *max_timestamp_ns = (*max_timestamp_ns).max(ts);
+    }
+    let err = sp.error();
+    if err < 0 && *first_error == 0 {
+        *first_error = err;
+    }
+}
+
+fn record_wait_error(first_error: &mut i32) {
+    if *first_error == 0 {
+        *first_error = -(EIO as i32);
+    }
+}
+
+fn finish_aggregated_sync_point(
+    agg_counter: &zx::Counter,
+    agg_error: &AtomicI32,
+    first_error: i32,
+    max_timestamp_ns: i64,
+) {
+    if first_error < 0 {
+        agg_error.store(first_error, Ordering::Release);
+    }
+    let timestamp_ns = if max_timestamp_ns > 0 {
+        max_timestamp_ns
+    } else {
+        zx::MonotonicInstant::get().into_nanos().max(1)
+    };
+    let _ = agg_counter.write(timestamp_ns);
+    let _ = agg_counter.signal(zx::Signals::empty(), SyncFile::SIGNALS);
+}
+
+/// Aggregates `sync_points` into a single synthetic [`SyncPoint`] backed by a fresh `zx::Counter`.
+///
+/// If any input sync points do not yet have [`SyncFile::SIGNALS`] asserted, spawns an async
+/// kthread task (bounded by [`MAX_CONCURRENT_AGGREGATIONS_PER_PROCESS`] per thread group and
+/// [`MAX_CONCURRENT_AGGREGATIONS`] per [`Kernel`], returning `ENOMEM` when saturated) that waits
+/// for all of them to signal, propagates the first negative error (if any), writes the maximum
+/// timestamp, and signals the aggregated counter. If all inputs are already signaled (or fail
+/// `wait_one` with an unexpected status), signals the aggregated counter synchronously before
+/// returning.
+pub fn aggregate_sync_points(
+    current_task: &CurrentTask,
+    sync_points: Vec<SyncPoint>,
+) -> Result<SyncPoint, Errno> {
+    fuchsia_trace::duration!(TRACE_CATEGORY, "SyncFileAggregate", "count" => sync_points.len());
+    let timeline = sync_points.first().map(|sp| sp.timeline.clone()).unwrap_or(Timeline::Hwc);
+    let mut first_error = 0i32;
+    let mut max_timestamp_ns = 0i64;
+    let mut pending_indices = Vec::new();
+
+    for (i, sp) in sync_points.iter().enumerate() {
+        match sp.counter.wait_one(SyncFile::SIGNALS, zx::MonotonicInstant::ZERO).to_result() {
+            Ok(_) => {
+                record_signaled_sync_point(sp, &mut max_timestamp_ns, &mut first_error);
+            }
+            Err(zx::Status::TIMED_OUT) => {
+                pending_indices.push(i);
+            }
+            Err(status) => {
+                log_warn!("Unexpected error waiting on sync point counter: {status:?}");
+                record_wait_error(&mut first_error);
+            }
+        }
+    }
+
+    if pending_indices.is_empty() {
+        let agg_error = Arc::new(AtomicI32::new(0));
+        let agg_sp =
+            SyncPoint::new(timeline, zx::Counter::create()).with_error(Arc::clone(&agg_error));
+        finish_aggregated_sync_point(&agg_sp.counter, &agg_error, first_error, max_timestamp_ns);
+        return Ok(agg_sp);
+    }
+
+    let kernel = current_task.kernel();
+    let guard = ActiveSyncAggregations::try_acquire(kernel, current_task.get_pid())?;
+
+    let mut pending_iter = pending_indices.into_iter().peekable();
+    let pending: Vec<SyncPoint> = sync_points
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, sp)| if pending_iter.next_if_eq(&i).is_some() { Some(sp) } else { None })
+        .collect();
+
+    let agg_error = Arc::new(AtomicI32::new(0));
+    let agg_sp = SyncPoint::new(timeline, zx::Counter::create()).with_error(Arc::clone(&agg_error));
+    let agg_counter = Arc::clone(&agg_sp.counter);
+    let flow_id = fuchsia_trace::category_enabled(TRACE_CATEGORY).then(fuchsia_trace::Id::new);
+    if let Some(flow_id) = flow_id {
+        fuchsia_trace::flow_begin!(
+            TRACE_CATEGORY,
+            "SyncFileAggregateFlow",
+            flow_id,
+            "pending_count" => pending.len()
+        );
+    }
+
+    kernel.kthreads.spawn_future(
+        move || async move {
+            for sp in pending {
+                match fasync::OnSignals::new(sp.counter.as_ref(), SyncFile::SIGNALS).await {
+                    Ok(_) => {
+                        record_signaled_sync_point(&sp, &mut max_timestamp_ns, &mut first_error);
+                    }
+                    Err(status) => {
+                        log_warn!(
+                            "Unexpected error awaiting sync point counter signals: {status:?}"
+                        );
+                        record_wait_error(&mut first_error);
+                    }
+                }
+            }
+
+            // Release the concurrency slot before signaling `agg_counter` so waiters woken by
+            // `COUNTER_SIGNALED` immediately observe the freed slot.
+            drop(guard);
+            {
+                fuchsia_trace::duration!(
+                    TRACE_CATEGORY,
+                    "SyncFileAggregateSignal",
+                    "error" => first_error
+                );
+                if let Some(flow_id) = flow_id {
+                    fuchsia_trace::flow_end!(TRACE_CATEGORY, "SyncFileAggregateFlow", flow_id);
+                }
+                finish_aggregated_sync_point(
+                    &agg_counter,
+                    &agg_error,
+                    first_error,
+                    max_timestamp_ns,
+                );
+            }
+        },
+        "sync_file_aggregate",
+    );
+
+    Ok(agg_sp)
+}
+
+fn duplicate_sync_point_handles(
+    sync_points: &[SyncPoint],
+) -> Result<Vec<zx::NullableHandle>, Errno> {
+    let mut handles = Vec::with_capacity(sync_points.len());
+    for sync_point in sync_points {
+        let handle = sync_point
+            .counter
+            .duplicate_handle(zx::Rights::SAME_RIGHTS)
+            .map_err(impossible_error)?
+            .into();
+        handles.push(handle);
+    }
+    Ok(handles)
+}
+
 pub struct SyncFile {
     pub name: [u8; 32],
     pub fence: SyncFence,
+    /// Lazily cached single synthetic [`SyncPoint`] created when `get_handles()` needs to
+    /// aggregate more than `fbinder::MAX_HANDLE_COUNT` pending sync points, so transferring the
+    /// same `SyncFile` to multiple Binder clients reuses one counter and aggregation slot.
+    binder_aggregate: OnceCell<SyncPoint>,
 }
 
 struct FenceState {
@@ -192,7 +479,7 @@ impl SyncFile {
     }
 
     pub fn new(name: [u8; 32], fence: SyncFence) -> SyncFile {
-        SyncFile { name, fence }
+        SyncFile { name, fence, binder_aggregate: OnceCell::new() }
     }
 
     fn combine_fence_status(current: i32, next: i32) -> i32 {
@@ -234,18 +521,39 @@ impl FileOps for SyncFile {
     fn get_handles(
         &self,
         _file: &FileObject,
-        _current_task: &CurrentTask,
+        current_task: &CurrentTask,
     ) -> Result<Vec<zx::NullableHandle>, Errno> {
-        let mut handles = Vec::with_capacity(self.fence.sync_points.len());
-        for sync_point in &self.fence.sync_points {
-            let handle = sync_point
-                .counter
-                .duplicate_handle(zx::Rights::SAME_RIGHTS)
-                .map_err(impossible_error)?
-                .into();
-            handles.push(handle);
+        let max_handles = fbinder::MAX_HANDLE_COUNT as usize;
+
+        // Fast path for empty or single-point fences (the common case on Binder transfers):
+        // filtering and capping always preserve 0 or 1 sync points unchanged.
+        if self.fence.sync_points.len() <= 1 {
+            return duplicate_sync_point_handles(&self.fence.sync_points);
         }
-        Ok(handles)
+
+        // Fences with at most `fbinder::MAX_HANDLE_COUNT` points never need aggregation.
+        if self.fence.sync_points.len() <= max_handles {
+            let pending = collect_pending_sync_points(&self.fence.sync_points);
+            return duplicate_sync_point_handles(&pending);
+        }
+
+        // `RemoteResourceAccessor::add_files_with_flags()` sends these handles in
+        // `fbinder::FileHandle::bag`, which is FIDL-bounded at `fbinder::MAX_HANDLE_COUNT`.
+        // Reuse the lazily cached aggregate once created so transferring the same `SyncFile` to
+        // multiple Binder clients uses at most one task and counter.
+        if let Some(agg_sp) = self.binder_aggregate.get() {
+            return duplicate_sync_point_handles(std::slice::from_ref(agg_sp));
+        }
+
+        let pending = collect_pending_sync_points(&self.fence.sync_points);
+        if pending.len() > max_handles {
+            let agg_sp = self
+                .binder_aggregate
+                .get_or_try_init(|| aggregate_sync_points(current_task, pending))?;
+            duplicate_sync_point_handles(std::slice::from_ref(agg_sp))
+        } else {
+            duplicate_sync_point_handles(&pending)
+        }
     }
 
     fn ioctl(
@@ -514,7 +822,7 @@ mod test {
     use crate::vfs::{FdFlags, FdNumber};
     use starnix_uapi::user_address::UserRef;
     use starnix_uapi::{
-        ECANCELED, EIO, ETIMEDOUT, errno, sync_fence_info, sync_file_info, sync_merge_data,
+        ECANCELED, ETIMEDOUT, errno, sync_fence_info, sync_file_info, sync_merge_data,
     };
 
     fn signal_counter(counter: &zx::Counter, timestamp_ns: i64) {
@@ -1104,5 +1412,700 @@ mod test {
         let err = Arc::new(AtomicI32::new(EIO as i32));
         let sp = SyncPoint::new(Timeline::Hwc, zx::Counter::create()).with_error(err);
         let _ = sp.error();
+    }
+
+    #[::fuchsia::test]
+    fn test_collect_pending_sync_points_drops_signaled_and_keeps_errored() {
+        let sp_ok_signaled = SyncPoint::new(Timeline::Hwc, zx::Counter::create());
+        signal_counter(&sp_ok_signaled.counter, 5_000);
+
+        let err = Arc::new(AtomicI32::new(-(EIO as i32)));
+        let sp_errored = SyncPoint::new(Timeline::Hwc, zx::Counter::create()).with_error(err);
+        signal_counter(&sp_errored.counter, 1_000);
+
+        let sp_active = SyncPoint::new(Timeline::Magma, zx::Counter::create());
+
+        // Mix of active, signaled-ok, and signaled-error: drops signaled-ok, keeps active
+        // and errored.
+        let pending = collect_pending_sync_points(&[
+            sp_ok_signaled.clone(),
+            sp_errored.clone(),
+            sp_active.clone(),
+        ]);
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].koid(), sp_errored.koid());
+        assert_eq!(pending[1].koid(), sp_active.koid());
+
+        // Only signaled-ok (newer timestamp) + signaled-error: keeps only the errored point.
+        let pending = collect_pending_sync_points(&[sp_ok_signaled, sp_errored.clone()]);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].koid(), sp_errored.koid());
+        assert_eq!(pending[0].error(), -(EIO as i32));
+    }
+
+    #[::fuchsia::test]
+    fn test_collect_pending_sync_points_keeps_most_recently_signaled_when_all_succeeded() {
+        let sp1 = SyncPoint::new(Timeline::Hwc, zx::Counter::create());
+        let sp2 = SyncPoint::new(Timeline::Hwc, zx::Counter::create());
+        let sp3 = SyncPoint::new(Timeline::Hwc, zx::Counter::create());
+
+        signal_counter(&sp1.counter, 100);
+        signal_counter(&sp2.counter, 500);
+        signal_counter(&sp3.counter, 300);
+
+        let pending = collect_pending_sync_points(&[sp1, sp2.clone(), sp3]);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].koid(), sp2.koid());
+        assert_eq!(pending[0].counter.read().unwrap(), 500);
+    }
+
+    #[::fuchsia::test]
+    async fn test_sync_file_get_handles_filters_signaled_and_keeps_errored() {
+        spawn_kernel_and_run(async |current_task| {
+            let sp_ok_signaled = SyncPoint::new(Timeline::Hwc, zx::Counter::create());
+            signal_counter(&sp_ok_signaled.counter, 5_000);
+
+            let err = Arc::new(AtomicI32::new(-(EIO as i32)));
+            let sp_errored = SyncPoint::new(Timeline::Hwc, zx::Counter::create()).with_error(err);
+            signal_counter(&sp_errored.counter, 1_000);
+
+            let sp_active = SyncPoint::new(Timeline::Magma, zx::Counter::create());
+
+            // Fast path (`len() <= 1`): empty and single-point fences return handles directly.
+            let empty_file =
+                SyncFile::new_file(&current_task, [0; 32], SyncFence { sync_points: vec![] })
+                    .unwrap();
+            assert!(empty_file.get_handles(&current_task).unwrap().is_empty());
+
+            for single_sp in [&sp_active, &sp_ok_signaled] {
+                let single_file = SyncFile::new_file(
+                    &current_task,
+                    [0; 32],
+                    SyncFence { sync_points: vec![single_sp.clone()] },
+                )
+                .unwrap();
+                let handles = single_file.get_handles(&current_task).unwrap();
+                let koids: Vec<zx::Koid> = handles.iter().map(|h| h.koid().unwrap()).collect();
+                assert_eq!(koids, vec![single_sp.koid()]);
+            }
+
+            // Mix of signaled-ok, signaled-error, and active: drops signaled-ok, keeps errored
+            // and active handles.
+            let file = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence {
+                    sync_points: vec![
+                        sp_ok_signaled.clone(),
+                        sp_errored.clone(),
+                        sp_active.clone(),
+                    ],
+                },
+            )
+            .unwrap();
+            let handles = file.get_handles(&current_task).unwrap();
+            let koids: Vec<zx::Koid> = handles.iter().map(|h| h.koid().unwrap()).collect();
+            assert_eq!(koids, vec![sp_errored.koid(), sp_active.koid()]);
+
+            // Only signaled-ok (newer) + signaled-error (older): keeps only the errored handle.
+            let file = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence { sync_points: vec![sp_ok_signaled.clone(), sp_errored.clone()] },
+            )
+            .unwrap();
+            let handles = file.get_handles(&current_task).unwrap();
+            let koids: Vec<zx::Koid> = handles.iter().map(|h| h.koid().unwrap()).collect();
+            assert_eq!(koids, vec![sp_errored.koid()]);
+
+            // All signaled-ok: keeps only the most-recently-signaled handle.
+            let sp_older_ok = SyncPoint::new(Timeline::Hwc, zx::Counter::create());
+            signal_counter(&sp_older_ok.counter, 1_000);
+            let file = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence { sync_points: vec![sp_older_ok, sp_ok_signaled.clone()] },
+            )
+            .unwrap();
+            let handles = file.get_handles(&current_task).unwrap();
+            let koids: Vec<zx::Koid> = handles.iter().map(|h| h.koid().unwrap()).collect();
+            assert_eq!(koids, vec![sp_ok_signaled.koid()]);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_sync_file_merge_and_get_handles_retain_timestamp_without_signal() {
+        spawn_kernel_and_run(async |current_task| {
+            // Producer wrote a positive timestamp but has not yet asserted COUNTER_SIGNALED.
+            let sp_ts_only = SyncPoint::new(Timeline::Hwc, zx::Counter::create());
+            sp_ts_only.counter.write(12_345).expect("counter write");
+
+            let sp_signaled = SyncPoint::new(Timeline::Hwc, zx::Counter::create());
+            signal_counter(&sp_signaled.counter, 99_999);
+
+            let sp_active = SyncPoint::new(Timeline::Magma, zx::Counter::create());
+
+            // collect_pending_sync_points must retain sp_ts_only and drop fully-signaled sp_signaled.
+            let pending = collect_pending_sync_points(&[sp_ts_only.clone(), sp_signaled.clone()]);
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].koid(), sp_ts_only.koid());
+
+            // SYNC_IOC_MERGE filtering must retain sp_ts_only while dropping fully-signaled points.
+            let merge_file1 = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence { sync_points: vec![sp_ts_only.clone(), sp_active.clone()] },
+            )
+            .unwrap();
+            let merge_file2 = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence { sync_points: vec![sp_signaled.clone()] },
+            )
+            .unwrap();
+            let merged = ioctl_merge(&current_task, &merge_file1, merge_file2);
+            let merged_sf = merged.downcast_file::<SyncFile>().unwrap();
+            let merged_koids: Vec<zx::Koid> =
+                merged_sf.fence.sync_points.iter().map(SyncPoint::koid).collect();
+            assert_eq!(merged_koids, vec![sp_ts_only.koid(), sp_active.koid()]);
+
+            // SyncFile::get_handles() must retain sp_ts_only (both with and without other active
+            // points) until COUNTER_SIGNALED is asserted.
+            let file_with_active = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence {
+                    sync_points: vec![sp_ts_only.clone(), sp_signaled.clone(), sp_active.clone()],
+                },
+            )
+            .unwrap();
+            let handles = file_with_active.get_handles(&current_task).unwrap();
+            let koids: Vec<zx::Koid> = handles.iter().map(|h| h.koid().unwrap()).collect();
+            assert_eq!(koids, vec![sp_ts_only.koid(), sp_active.koid()]);
+
+            let file_ts_and_signaled = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence { sync_points: vec![sp_ts_only.clone(), sp_signaled.clone()] },
+            )
+            .unwrap();
+            let handles = file_ts_and_signaled.get_handles(&current_task).unwrap();
+            let koids: Vec<zx::Koid> = handles.iter().map(|h| h.koid().unwrap()).collect();
+            assert_eq!(koids, vec![sp_ts_only.koid()]);
+
+            // Once COUNTER_SIGNALED is asserted on sp_ts_only, both points are signaled without
+            // error, so get_handles() drops sp_ts_only and keeps the newer sp_signaled.
+            sp_ts_only
+                .counter
+                .signal(zx::Signals::empty(), SyncFile::SIGNALS)
+                .expect("counter signal");
+            let handles = file_ts_and_signaled.get_handles(&current_task).unwrap();
+            let koids: Vec<zx::Koid> = handles.iter().map(|h| h.koid().unwrap()).collect();
+            assert_eq!(koids, vec![sp_signaled.koid()]);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_sync_file_get_handles_caps_at_binder_max_handle_count() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let max_handles = fbinder::MAX_HANDLE_COUNT as usize;
+
+            // Exactly `fbinder::MAX_HANDLE_COUNT` active points: returned directly without
+            // aggregation.
+            let exact_points: Vec<SyncPoint> = (0..max_handles)
+                .map(|_| SyncPoint::new(Timeline::Hwc, zx::Counter::create()))
+                .collect();
+            let exact_koids: Vec<zx::Koid> = exact_points.iter().map(SyncPoint::koid).collect();
+            let exact_file =
+                SyncFile::new_file(&current_task, [0; 32], SyncFence { sync_points: exact_points })
+                    .unwrap();
+            let exact_handles = exact_file.get_handles(&current_task).unwrap();
+            let returned_koids: Vec<zx::Koid> =
+                exact_handles.iter().map(|h| h.koid().unwrap()).collect();
+            assert_eq!(returned_koids, exact_koids);
+
+            // Above `fbinder::MAX_HANDLE_COUNT` total points, but filtering signaled-ok points
+            // brings the pending count to `<= MAX_HANDLE_COUNT`: returned directly without
+            // aggregation or consuming a slot.
+            let mut mixed_points: Vec<SyncPoint> = (0..max_handles)
+                .map(|_| SyncPoint::new(Timeline::Hwc, zx::Counter::create()))
+                .collect();
+            let expected_mixed_koids: Vec<zx::Koid> =
+                mixed_points.iter().map(SyncPoint::koid).collect();
+            for i in 0..3 {
+                let sp = SyncPoint::new(Timeline::Hwc, zx::Counter::create());
+                signal_counter(&sp.counter, (i as i64) + 10);
+                mixed_points.push(sp);
+            }
+            let mixed_file =
+                SyncFile::new_file(&current_task, [0; 32], SyncFence { sync_points: mixed_points })
+                    .unwrap();
+            let mixed_handles = mixed_file.get_handles(&current_task).unwrap();
+            let mixed_koids: Vec<zx::Koid> =
+                mixed_handles.iter().map(|h| h.koid().unwrap()).collect();
+            assert_eq!(mixed_koids, expected_mixed_koids);
+            assert_eq!(kernel.expando.get::<ActiveSyncAggregations>().state.lock().total, 0);
+
+            // Above `fbinder::MAX_HANDLE_COUNT` pending points: lazily aggregated into a single
+            // synthetic counter handle and cached on `SyncFile` so repeated `get_handles()` calls
+            // reuse the same counter and consume only one aggregation slot.
+            let over_points: Vec<SyncPoint> = (0..(max_handles + 1))
+                .map(|_| SyncPoint::new(Timeline::Hwc, zx::Counter::create()))
+                .collect();
+            let over_file = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence { sync_points: over_points.clone() },
+            )
+            .unwrap();
+            assert_eq!(
+                over_file.downcast_file::<SyncFile>().unwrap().fence.sync_points.len(),
+                max_handles + 1
+            );
+
+            let handles1 = over_file.get_handles(&current_task).unwrap();
+            assert_eq!(handles1.len(), 1);
+            let agg_counter = zx::Counter::from(handles1.into_iter().next().unwrap());
+            let agg_koid = agg_counter.koid().unwrap();
+
+            // Subsequent calls (e.g., transferring the same fence to additional Binder clients)
+            // reuse the cached synthetic counter without allocating new counters or slots.
+            let handles2 = over_file.get_handles(&current_task).unwrap();
+            assert_eq!(handles2.len(), 1);
+            assert_eq!(handles2[0].koid().unwrap(), agg_koid);
+
+            let handles3 = over_file.get_handles(&current_task).unwrap();
+            assert_eq!(handles3.len(), 1);
+            assert_eq!(handles3[0].koid().unwrap(), agg_koid);
+
+            {
+                let tracker = kernel.expando.get::<ActiveSyncAggregations>();
+                let state = tracker.state.lock();
+                assert_eq!(state.total, 1);
+                assert_eq!(state.per_tgid.get(&current_task.get_pid()), Some(&1));
+            }
+
+            // Must remain unsignaled until all underlying sync points signal.
+            for (idx, sp) in over_points.iter().take(max_handles).enumerate() {
+                signal_counter(&sp.counter, (idx as i64) + 100);
+            }
+            assert_eq!(
+                agg_counter.wait_one(SyncFile::SIGNALS, zx::MonotonicInstant::ZERO).to_result(),
+                Err(zx::Status::TIMED_OUT)
+            );
+
+            let final_ts = 77_777i64;
+            signal_counter(&over_points[max_handles].counter, final_ts);
+            fasync::OnSignals::new(&agg_counter, SyncFile::SIGNALS)
+                .await
+                .expect("aggregated binder handle signaled");
+            assert_eq!(agg_counter.read().unwrap(), final_ts);
+            assert_eq!(kernel.expando.get::<ActiveSyncAggregations>().state.lock().total, 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_sync_file_merge_preserves_per_fence_info_and_aggregates_lazily_on_get_handles() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let half = 20usize; // 20 + 20 = 40 > fbinder::MAX_HANDLE_COUNT
+            let points1: Vec<SyncPoint> =
+                (0..half).map(|_| SyncPoint::new(Timeline::Magma, zx::Counter::create())).collect();
+            let points2: Vec<SyncPoint> =
+                (0..half).map(|_| SyncPoint::new(Timeline::Hwc, zx::Counter::create())).collect();
+
+            let file1 = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence { sync_points: points1.clone() },
+            )
+            .unwrap();
+            let file2 = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence { sync_points: points2.clone() },
+            )
+            .unwrap();
+
+            // `SYNC_IOC_MERGE` preserves all pending sync points with full `SYNC_IOC_FILE_INFO`
+            // fidelity without eagerly spawning an aggregation task.
+            let merged = ioctl_merge(&current_task, &file1, file2);
+            let merged_sf = merged.downcast_file::<SyncFile>().unwrap();
+            assert_eq!(merged_sf.fence.sync_points.len(), half * 2);
+            assert_eq!(kernel.expando.get::<ActiveSyncAggregations>().state.lock().total, 0);
+
+            let (info, _) = ioctl_file_info(&current_task, &merged, 0);
+            assert_eq!(info.num_fences as usize, half * 2);
+            assert_eq!(info.status, STATUS_ACTIVE);
+
+            // Calling `get_handles()` lazily aggregates all 40 pending points into a single
+            // synthetic counter handle for Binder transfer.
+            let handles = merged.get_handles(&current_task).unwrap();
+            assert_eq!(handles.len(), 1);
+            let agg_counter = zx::Counter::from(handles.into_iter().next().unwrap());
+            assert_eq!(kernel.expando.get::<ActiveSyncAggregations>().state.lock().total, 1);
+
+            for (idx, sp) in points1.iter().enumerate() {
+                signal_counter(&sp.counter, (idx as i64) + 100);
+            }
+            for (idx, sp) in points2.iter().take(half - 1).enumerate() {
+                signal_counter(&sp.counter, (idx as i64) + 200);
+            }
+            assert_eq!(
+                agg_counter.wait_one(SyncFile::SIGNALS, zx::MonotonicInstant::ZERO).to_result(),
+                Err(zx::Status::TIMED_OUT)
+            );
+
+            let final_ts = 999_999i64;
+            signal_counter(&points2[half - 1].counter, final_ts);
+            fasync::OnSignals::new(&agg_counter, SyncFile::SIGNALS)
+                .await
+                .expect("aggregated counter signaled");
+            assert_eq!(agg_counter.read().unwrap(), final_ts);
+            assert_eq!(kernel.expando.get::<ActiveSyncAggregations>().state.lock().total, 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_aggregate_sync_points_propagates_error() {
+        spawn_kernel_and_run(async |current_task| {
+            let total = (fbinder::MAX_HANDLE_COUNT as usize) + 3;
+            let err_idx = 3;
+            let err_atomic = Arc::new(AtomicI32::new(0));
+
+            let sync_points: Vec<SyncPoint> = (0..total)
+                .map(|i| {
+                    let sp = SyncPoint::new(Timeline::Hwc, zx::Counter::create());
+                    if i == err_idx { sp.with_error(Arc::clone(&err_atomic)) } else { sp }
+                })
+                .collect();
+
+            let agg_sp = aggregate_sync_points(&current_task, sync_points.clone()).unwrap();
+            let agg_file = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence { sync_points: vec![agg_sp.clone()] },
+            )
+            .unwrap();
+
+            // Signal every point, recording -ECANCELED on the errored point before signaling it.
+            for (i, sp) in sync_points.iter().enumerate() {
+                if i == err_idx {
+                    err_atomic.store(-(ECANCELED as i32), Ordering::Release);
+                }
+                signal_counter(&sp.counter, (i as i64) + 1_000);
+            }
+
+            fasync::OnSignals::new(agg_sp.counter.as_ref(), SyncFile::SIGNALS)
+                .await
+                .expect("aggregated counter signaled");
+
+            assert_eq!(agg_sp.error(), -(ECANCELED as i32));
+            let (info, fences) = ioctl_file_info(&current_task, &agg_file, 1);
+            assert_eq!(info.status, -(ECANCELED as i32));
+            assert_eq!(fences[0].status, -(ECANCELED as i32));
+            assert_eq!(fences[0].timestamp_ns, (total as u64 - 1) + 1_000);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_aggregate_sync_points_already_signaled_errored() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let total = (fbinder::MAX_HANDLE_COUNT as usize) + 3;
+            let sync_points: Vec<SyncPoint> = (0..total)
+                .map(|i| {
+                    let err = Arc::new(AtomicI32::new(-(EIO as i32)));
+                    let sp = SyncPoint::new(Timeline::Hwc, zx::Counter::create()).with_error(err);
+                    signal_counter(&sp.counter, (i as i64) + 500);
+                    sp
+                })
+                .collect();
+
+            // Direct aggregate_sync_points() completes synchronously when all inputs are signaled.
+            let agg_sp = aggregate_sync_points(&current_task, sync_points.clone()).unwrap();
+            assert_eq!(agg_sp.error(), -(EIO as i32));
+            assert_eq!(agg_sp.counter.read().unwrap(), (total as i64 - 1) + 500);
+
+            // `SyncFile::get_handles()` also aggregates > MAX_HANDLE_COUNT already-signaled
+            // errored points synchronously without taking an async slot.
+            let file =
+                SyncFile::new_file(&current_task, [0; 32], SyncFence { sync_points }).unwrap();
+            let handles = file.get_handles(&current_task).unwrap();
+            assert_eq!(handles.len(), 1);
+            let agg_counter = zx::Counter::from(handles.into_iter().next().unwrap());
+            assert!(
+                agg_counter
+                    .wait_one(SyncFile::SIGNALS, zx::MonotonicInstant::ZERO)
+                    .to_result()
+                    .is_ok()
+            );
+            assert_eq!(agg_counter.read().unwrap(), (total as i64 - 1) + 500);
+            assert_eq!(kernel.expando.get::<ActiveSyncAggregations>().state.lock().total, 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_aggregate_sync_points_waits_for_counter_signaled_even_with_timestamp() {
+        spawn_kernel_and_run(async |current_task| {
+            let sp = SyncPoint::new(Timeline::Hwc, zx::Counter::create());
+            // Write a positive timestamp without asserting COUNTER_SIGNALED yet.
+            sp.counter.write(12_345).expect("counter write");
+
+            let agg_sp = aggregate_sync_points(&current_task, vec![sp.clone()]).unwrap();
+            assert_eq!(
+                agg_sp.counter.wait_one(SyncFile::SIGNALS, zx::MonotonicInstant::ZERO).to_result(),
+                Err(zx::Status::TIMED_OUT)
+            );
+
+            // Asserting COUNTER_SIGNALED allows the aggregation task to complete.
+            sp.counter.signal(zx::Signals::empty(), SyncFile::SIGNALS).expect("counter signal");
+            fasync::OnSignals::new(agg_sp.counter.as_ref(), SyncFile::SIGNALS)
+                .await
+                .expect("aggregated counter signaled");
+            assert_eq!(agg_sp.counter.read().unwrap(), 12_345);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_aggregate_sync_points_wait_error_propagates_negative_error() {
+        spawn_kernel_and_run(async |current_task| {
+            let raw_counter = zx::Counter::create();
+            let rights_without_wait = raw_counter.basic_info().unwrap().rights & !zx::Rights::WAIT;
+            let no_wait_counter = raw_counter.duplicate_handle(rights_without_wait).unwrap();
+            let sp_no_wait = SyncPoint::new(Timeline::Hwc, no_wait_counter);
+
+            // Case 1: Only the unwaitable handle -> wait_one returns ACCESS_DENIED; completes
+            // synchronously with -EIO rather than signaling healthy.
+            let agg_sync = aggregate_sync_points(&current_task, vec![sp_no_wait.clone()]).unwrap();
+            assert!(
+                agg_sync
+                    .counter
+                    .wait_one(SyncFile::SIGNALS, zx::MonotonicInstant::ZERO)
+                    .to_result()
+                    .is_ok()
+            );
+            assert_eq!(agg_sync.error(), -(EIO as i32));
+            let agg_sync_file = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence { sync_points: vec![agg_sync] },
+            )
+            .unwrap();
+            let (info_zero, _) = ioctl_file_info(&current_task, &agg_sync_file, 0);
+            assert_eq!(info_zero.status, -(EIO as i32));
+            let (info, fences) = ioctl_file_info(&current_task, &agg_sync_file, 1);
+            assert_eq!(info.status, -(EIO as i32));
+            assert_eq!(fences[0].status, -(EIO as i32));
+            assert!(fences[0].timestamp_ns > 0);
+
+            // Case 2: Unwaitable handle combined with a valid active handle -> waits for the valid
+            // handle to signal, then finishes with -EIO instead of STATUS_SIGNALED.
+            let sp_active = SyncPoint::new(Timeline::Magma, zx::Counter::create());
+            let agg_async =
+                aggregate_sync_points(&current_task, vec![sp_no_wait.clone(), sp_active.clone()])
+                    .unwrap();
+            assert_eq!(
+                agg_async
+                    .counter
+                    .wait_one(SyncFile::SIGNALS, zx::MonotonicInstant::ZERO)
+                    .to_result(),
+                Err(zx::Status::TIMED_OUT)
+            );
+            signal_counter(&sp_active.counter, 42_000);
+            fasync::OnSignals::new(agg_async.counter.as_ref(), SyncFile::SIGNALS)
+                .await
+                .expect("aggregated counter signaled");
+            assert_eq!(agg_async.error(), -(EIO as i32));
+            assert_eq!(agg_async.counter.read().unwrap(), 42_000);
+
+            // Case 3: Earlier negative error from a signaled point is preserved over -EIO.
+            let earlier_err = Arc::new(AtomicI32::new(-(ECANCELED as i32)));
+            let sp_earlier_err =
+                SyncPoint::new(Timeline::Hwc, zx::Counter::create()).with_error(earlier_err);
+            signal_counter(&sp_earlier_err.counter, 10_000);
+            let agg_preserved =
+                aggregate_sync_points(&current_task, vec![sp_earlier_err, sp_no_wait]).unwrap();
+            assert_eq!(agg_preserved.error(), -(ECANCELED as i32));
+            assert_eq!(agg_preserved.counter.read().unwrap(), 10_000);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_aggregate_sync_points_concurrency_cap_and_per_process_isolation() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let mut in_flight: Vec<(SyncPoint, SyncPoint)> =
+                Vec::with_capacity(MAX_CONCURRENT_AGGREGATIONS);
+
+            // Saturate `current_task`'s per-process cap with unsignaled counters.
+            for _ in 0..MAX_CONCURRENT_AGGREGATIONS_PER_PROCESS {
+                let input = SyncPoint::new(Timeline::Hwc, zx::Counter::create());
+                let agg = aggregate_sync_points(&current_task, vec![input.clone()]).unwrap();
+                in_flight.push((input, agg));
+            }
+
+            // While `current_task` is at its per-process cap, direct async aggregation and Binder
+            // `get_handles()` over `MAX_HANDLE_COUNT` fail with `ENOMEM`.
+            let extra_input = SyncPoint::new(Timeline::Hwc, zx::Counter::create());
+            assert_eq!(
+                aggregate_sync_points(&current_task, vec![extra_input]).err(),
+                Some(errno!(ENOMEM))
+            );
+
+            let retry_binder_points: Vec<SyncPoint> = (0..=(fbinder::MAX_HANDLE_COUNT as usize))
+                .map(|_| SyncPoint::new(Timeline::Hwc, zx::Counter::create()))
+                .collect();
+            let retry_binder_file = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence { sync_points: retry_binder_points.clone() },
+            )
+            .unwrap();
+            assert_eq!(retry_binder_file.get_handles(&current_task).err(), Some(errno!(ENOMEM)));
+
+            // `SyncFile::new_file()` and `SYNC_IOC_MERGE` never consume aggregation slots, so
+            // creating and merging large fences still succeed while slots are saturated.
+            let large_file1 = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence {
+                    sync_points: (0..20)
+                        .map(|_| SyncPoint::new(Timeline::Magma, zx::Counter::create()))
+                        .collect(),
+                },
+            )
+            .unwrap();
+            let large_file2 = SyncFile::new_file(
+                &current_task,
+                [0; 32],
+                SyncFence {
+                    sync_points: (0..20)
+                        .map(|_| SyncPoint::new(Timeline::Hwc, zx::Counter::create()))
+                        .collect(),
+                },
+            )
+            .unwrap();
+            let merged_large = ioctl_merge(&current_task, &large_file1, large_file2);
+            assert_eq!(
+                merged_large.downcast_file::<SyncFile>().unwrap().fence.sync_points.len(),
+                40
+            );
+
+            // Per-process isolation: a separate thread group (e.g. a system compositor) is
+            // unaffected by `current_task` saturating its per-process cap.
+            let other_task = create_task(kernel, "other-process");
+            assert_ne!(other_task.get_pid(), current_task.get_pid());
+
+            let other_binder_points: Vec<SyncPoint> = (0..=(fbinder::MAX_HANDLE_COUNT as usize))
+                .map(|_| SyncPoint::new(Timeline::Hwc, zx::Counter::create()))
+                .collect();
+            let other_binder_file = SyncFile::new_file(
+                &other_task,
+                [0; 32],
+                SyncFence { sync_points: other_binder_points.clone() },
+            )
+            .unwrap();
+            let other_handles = other_binder_file
+                .get_handles(&other_task)
+                .expect("other process must not be starved by current_task");
+            assert_eq!(other_handles.len(), 1);
+            let other_agg_counter = zx::Counter::from(other_handles.into_iter().next().unwrap());
+
+            // Signal `other_binder_points` so `other_task`'s slot is freed cleanly.
+            for (i, sp) in other_binder_points.iter().enumerate() {
+                signal_counter(&sp.counter, (i as i64) + 500);
+            }
+            fasync::OnSignals::new(&other_agg_counter, SyncFile::SIGNALS)
+                .await
+                .expect("other process aggregated handle signaled");
+
+            // Fill remaining global slots across distinct processes up to
+            // `MAX_CONCURRENT_AGGREGATIONS`.
+            let processes_for_global =
+                MAX_CONCURRENT_AGGREGATIONS / MAX_CONCURRENT_AGGREGATIONS_PER_PROCESS;
+            let mut extra_tasks = vec![other_task];
+            for idx in 2..processes_for_global {
+                extra_tasks.push(create_task(kernel, &format!("extra-process-{idx}")));
+            }
+            for task in &extra_tasks {
+                for _ in 0..MAX_CONCURRENT_AGGREGATIONS_PER_PROCESS {
+                    let input = SyncPoint::new(Timeline::Hwc, zx::Counter::create());
+                    let agg = aggregate_sync_points(task, vec![input.clone()]).unwrap();
+                    in_flight.push((input, agg));
+                }
+            }
+            assert_eq!(in_flight.len(), MAX_CONCURRENT_AGGREGATIONS);
+
+            // At the global ceiling, a fresh process gets `ENOMEM` for async aggregation, while
+            // synchronous aggregation (all inputs signaled) still succeeds.
+            let overflow_task = create_task(kernel, "overflow-process");
+            let blocked_input = SyncPoint::new(Timeline::Hwc, zx::Counter::create());
+            assert_eq!(
+                aggregate_sync_points(&overflow_task, vec![blocked_input]).err(),
+                Some(errno!(ENOMEM))
+            );
+            let signaled_sp = SyncPoint::new(Timeline::Hwc, zx::Counter::create());
+            signal_counter(&signaled_sp.counter, 7_777);
+            let sync_agg = aggregate_sync_points(&overflow_task, vec![signaled_sp]).unwrap();
+            assert_eq!(sync_agg.counter.read().unwrap(), 7_777);
+
+            // Release one slot from `current_task` and verify `retry_binder_file.get_handles()`
+            // succeeds on retry (confirming the earlier `ENOMEM` did not poison its cache).
+            let (first_input, first_agg) = in_flight.remove(0);
+            signal_counter(&first_input.counter, 1_000);
+            fasync::OnSignals::new(first_agg.counter.as_ref(), SyncFile::SIGNALS)
+                .await
+                .expect("first aggregated counter signaled");
+
+            let retried_handles = retry_binder_file
+                .get_handles(&current_task)
+                .expect("get_handles should succeed once a slot is released");
+            assert_eq!(retried_handles.len(), 1);
+            let retried_agg_counter =
+                zx::Counter::from(retried_handles.into_iter().next().unwrap());
+
+            // Now `current_task` is saturated again, yet calling `get_handles()` again on
+            // `retry_binder_file` still succeeds from its cache!
+            let cached_handles = retry_binder_file
+                .get_handles(&current_task)
+                .expect("cached binder aggregate must not need another slot");
+            assert_eq!(cached_handles.len(), 1);
+            assert_eq!(cached_handles[0].koid().unwrap(), retried_agg_counter.koid().unwrap());
+
+            // Signal `retry_binder_points` and all remaining in-flight tasks, then verify every
+            // global and per-tgid slot is released.
+            for (idx, sp) in retry_binder_points.iter().enumerate() {
+                signal_counter(&sp.counter, (idx as i64) + 1_500);
+            }
+            fasync::OnSignals::new(&retried_agg_counter, SyncFile::SIGNALS)
+                .await
+                .expect("retried binder aggregate signaled");
+
+            for (idx, (input, _)) in in_flight.iter().enumerate() {
+                signal_counter(&input.counter, (idx as i64) + 2_000);
+            }
+            for (_, agg) in &in_flight {
+                fasync::OnSignals::new(agg.counter.as_ref(), SyncFile::SIGNALS)
+                    .await
+                    .expect("aggregated counter signaled");
+            }
+            {
+                let tracker = kernel.expando.get::<ActiveSyncAggregations>();
+                let state = tracker.state.lock();
+                assert_eq!(state.total, 0);
+                assert!(state.per_tgid.is_empty());
+            }
+        })
+        .await;
     }
 }

@@ -472,6 +472,7 @@ lock_ordering! {
     Terminal(SuspendResumeManagerInnerLock),
     Terminal(SuspendWorkerPoolStateLock),
     Terminal(SuspendWorkerResultsLock),
+    Terminal(SyncFileAggregationsLock),
     Terminal(SyscallLogFiltersLock),
     Terminal(SyslogStateLock),
     Terminal(TaskCommandLevel),
