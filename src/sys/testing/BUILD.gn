@@ -2,20 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-
-# Retained in GN because
-# `//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component`
-# transitively links dual-built `//src/storage/lib/vfs/rust:vfs_dylib`.
-fuchsia_package("testing") {
-  testonly = true
-  package_name = "testing"
-  deps = [
-    ":test_realm",
-    "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -42,13 +28,11 @@ fuchsia_package("testing") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 fuchsia_component_manifest("test_realm_manifest") {
-  testonly = true
   component_name = "test_realm"
   manifest = "meta/test_realm.cml"
 }
 
 fuchsia_component("test_realm") {
-  testonly = true
   cm_label = ":test_realm_manifest"
 }
 

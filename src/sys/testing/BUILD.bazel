@@ -8,6 +8,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -147,7 +148,6 @@ cml_shard(
 
 fx_component_manifest(
     name = "test_realm_manifest",
-    testonly = True,
     component_name = "test_realm",
     includes = [
         ":meta/chromium_test_realm.shard",
@@ -177,8 +177,17 @@ fx_component_manifest(
 
 fx_component(
     name = "test_realm",
-    testonly = True,
     compiled_manifest = ":test_realm_manifest",
+)
+
+fx_package(
+    name = "testing",
+    components = [
+        ":test_realm",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 fx_component_manifest(
