@@ -892,7 +892,7 @@ group("bluetooth_core") {
 }
 
 group("bluetooth_rfcomm") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/profiles/bt-rfcomm" ]
+  deps = []
 }
 
 group("bluetooth_device_id") {

@@ -2694,7 +2694,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "bluetooth_rfcomm",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/profiles/bt-rfcomm",
+        "//src/connectivity/bluetooth/profiles/bt-rfcomm:bt-rfcomm",
     ],
 )
 
