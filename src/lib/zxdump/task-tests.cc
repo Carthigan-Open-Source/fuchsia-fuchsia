@@ -3,6 +3,9 @@
 // found in the LICENSE file.
 
 #include <lib/zxdump/task.h>
+#include <zircon/syscalls.h>
+
+#include <limits>
 
 #include <gtest/gtest.h>
 
@@ -83,6 +86,75 @@ TEST(ZxdumpTests, ReadMemoryFromLiveProcess) {
   ASSERT_TRUE(insert_result.is_ok()) << insert_result.error_value();
 
   ASSERT_NO_FATAL_FAILURE(process.CheckDump(holder));
+}
+
+TEST(ZxdumpTests, ReadMemoryFromLiveProcessCacheEviction) {
+  zxdump::testing::TestProcessForMemory process;
+  ASSERT_NO_FATAL_FAILURE(process.StartChild());
+
+  zxdump::TaskHolder holder;
+  auto insert_result = holder.Insert(process.handle());
+  ASSERT_TRUE(insert_result.is_ok()) << insert_result.error_value();
+
+  auto find_result = holder.root_job().find(process.koid());
+  ASSERT_TRUE(find_result.is_ok()) << find_result.error_value();
+  ASSERT_EQ(find_result->get().type(), ZX_OBJ_TYPE_PROCESS);
+  auto& live_process = static_cast<zxdump::Process&>(find_result->get());
+
+  const size_t page_size = zx_system_get_page_size();
+  const uint64_t base = process.pages_ptr();
+
+  // Repeatedly reading and releasing the same cached page must not leak
+  // cache_size_ or hit eviction assertions when the limit is 1 page.
+  holder.set_memory_cache_limit(page_size);
+  EXPECT_EQ(holder.memory_cache_limit(), page_size);
+  for (int i = 0; i < 16; ++i) {
+    auto page = live_process.read_memory<std::byte>(base, 16);
+    ASSERT_TRUE(page.is_ok()) << page.error_value();
+    EXPECT_EQ(page->size(), 16u);
+  }
+
+  // Populate 3 distinct cached pages, hold one Buffer alive, and shrink the
+  // cache limit to 0 so multiple unreferenced pages must be evicted in one
+  // PruneCache() pass without disturbing the live Buffer.
+  holder.set_memory_cache_limit(4 * page_size);
+  {
+    auto p0 = live_process.read_memory<std::byte>(base, 16);
+    ASSERT_TRUE(p0.is_ok()) << p0.error_value();
+    auto p1 = live_process.read_memory<std::byte>(base + page_size, 16);
+    ASSERT_TRUE(p1.is_ok()) << p1.error_value();
+    auto p2 = live_process.read_memory<std::byte>(process.text_ptr(), 1);
+    ASSERT_TRUE(p2.is_ok()) << p2.error_value();
+
+    // Release p0 and p2 into the cache while keeping p1 referenced.
+    p0 = fit::ok(zxdump::Buffer<std::byte>{});
+    p2 = fit::ok(zxdump::Buffer<std::byte>{});
+
+    holder.set_memory_cache_limit(0);
+    EXPECT_EQ(p1->size(), 16u);
+  }
+
+  // After dropping p1 and with limit == 0, further reads still succeed cleanly.
+  auto again = live_process.read_memory<std::byte>(base, 2 * page_size);
+  ASSERT_TRUE(again.is_ok()) << again.error_value();
+  EXPECT_EQ(again->size(), 2 * page_size);
+
+  // Zero-size and address-wraparound reads must not underflow or overflow.
+  auto empty = live_process.read_memory<std::byte>(base, 0);
+  ASSERT_TRUE(empty.is_ok()) << empty.error_value();
+  EXPECT_TRUE(empty->empty());
+
+  auto wrap = live_process.read_memory<std::byte>(std::numeric_limits<uint64_t>::max() - 4, 16);
+  ASSERT_TRUE(wrap.is_error());
+  EXPECT_EQ(wrap.error_value().status_, ZX_ERR_NO_MEMORY);
+
+  // kLess reads clamp to the first page rather than failing on an oversized
+  // upper bound.
+  auto less_max = live_process.read_memory<std::byte>(base, std::numeric_limits<size_t>::max(),
+                                                      zxdump::ReadMemorySize::kLess);
+  ASSERT_TRUE(less_max.is_ok()) << less_max.error_value();
+  EXPECT_GT(less_max->size(), 0u);
+  EXPECT_LE(less_max->size(), page_size);
 }
 
 TEST(ZxdumpTests, TaskProcessThreads) {

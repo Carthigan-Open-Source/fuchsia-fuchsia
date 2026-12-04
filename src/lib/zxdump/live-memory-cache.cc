@@ -10,6 +10,7 @@
 #include <zircon/syscalls.h>
 
 #include <cinttypes>
+#include <limits>
 #include <span>
 
 #include "buffer-impl.h"
@@ -60,6 +61,12 @@ TaskHolder::LiveMemoryCache::PageRefPtr TaskHolder::LiveMemoryCache::NewPage(
 }
 
 TaskHolder::LiveMemoryCache::PageRefPtr TaskHolder::LiveMemoryCache::Reuse(Page& page) {
+  if (!page.has_refs()) {
+    // The page is leaving the unreferenced cached set.
+    ZX_DEBUG_ASSERT(cache_size_ >= kPagesize);
+    cache_size_ -= kPagesize;
+  }
+
   // Simply slice it out of the list and move it to the end (MRU position).
   cache_.push_back(cache_.erase(page));
 
@@ -75,27 +82,23 @@ void TaskHolder::LiveMemoryCache::OnCachedPage() {
 }
 
 void TaskHolder::LiveMemoryCache::PruneCache() {
-  if (cache_size_ <= cache_limit_) {
-    return;
-  }
-
-  // There are now too many pages cached, so drop the LRU cached page.  The
-  // pages with refs don't count towards the cache size, so there must be a
-  // page with no refs in the list.  But in LRU order there might be pages
-  // with live refs earlier in the list.  They are kept there so that as soon
-  // as their last ref is dropped by the past Process::read_memory caller
-  // later destroying their Buffer, that page is eligible to be reclaimed
-  // before pages from Process::read_memory calls more recent than that one.
+  // Drop LRU cached pages until the unreferenced cached size is within the
+  // limit.  Pages with live refs do not count towards cache_size_, so keep
+  // them in place in LRU order so they become eligible as soon as their last
+  // Buffer is destroyed.
   auto head = cache_.begin();
-  ZX_DEBUG_ASSERT(head != cache_.end());
-  while (head->has_refs()) {
-    ++head;
-    ZX_DEBUG_ASSERT(head != cache_.end());
-  }
+  while (cache_size_ > cache_limit_) {
+    while (head != cache_.end() && head->has_refs()) {
+      ++head;
+    }
+    ZX_ASSERT(head != cache_.end());
 
-  // This returns the std::unique_ptr and so deletes the Page.
-  // The Page destructor removes itself from its owner's cache index.
-  cache_.erase(head++);
+    // This returns the std::unique_ptr and so deletes the Page.
+    // The Page destructor removes itself from its owner's cache index.
+    cache_.erase(head++);
+    ZX_DEBUG_ASSERT(cache_size_ >= kPagesize);
+    cache_size_ -= kPagesize;
+  }
 }
 
 fit::result<Error, Buffer<>> Process::LiveMemory::ReadLiveMemory(
@@ -131,12 +134,13 @@ fit::result<Error, Buffer<>> Process::LiveMemory::ReadLiveMemory(
     return fit::ok(shared_cache_.NewPage(*this, page_vaddr, std::move(contents)));
   };
 
-  uint64_t first_page = vaddr & -kPagesize;
-  uint64_t last_page = (vaddr + size - 1) & -kPagesize;
+  if (size == 0) {
+    return fit::ok(Buffer<>{});
+  }
 
-  // Most reads will fit inside a single page.
-  if (first_page == last_page || size_mode == ReadMemorySize::kLess) {
-    auto result = read_one_page(vaddr & -kPagesize);
+  uint64_t first_page = vaddr & -kPagesize;
+  auto read_single_page = [&]() -> fit::result<Error, Buffer<>> {
+    auto result = read_one_page(first_page);
     if (result.is_error()) {
       return result.take_error();
     }
@@ -147,6 +151,23 @@ fit::result<Error, Buffer<>> Process::LiveMemory::ReadLiveMemory(
     }
     buffer.impl_ = *std::move(result);
     return fit::ok(std::move(buffer));
+  };
+
+  if (size_mode == ReadMemorySize::kLess) {
+    return read_single_page();
+  }
+  if (size - 1 > std::numeric_limits<uint64_t>::max() - vaddr) {
+    return fit::error{Error{
+        .op_ = "zx_process_read_memory",
+        .status_ = ZX_ERR_NO_MEMORY,
+    }};
+  }
+
+  uint64_t last_page = (vaddr + size - 1) & -kPagesize;
+
+  // Most reads will fit inside a single page.
+  if (first_page == last_page) {
+    return read_single_page();
   }
 
   // The request spans multiple pages, so we'll read separate whole
@@ -154,15 +175,14 @@ fit::result<Error, Buffer<>> Process::LiveMemory::ReadLiveMemory(
   const size_t page_count = ((last_page - first_page) / kPagesize) + 1;
   std::vector<PageRefPtr> pages;
   pages.reserve(page_count);
-  while (first_page <= last_page) {
+  for (size_t i = 0; i < page_count; ++i) {
     PageRefPtr page;
-    if (auto result = read_one_page(first_page); result.is_ok()) {
+    if (auto result = read_one_page(first_page + (i * kPagesize)); result.is_ok()) {
       page = *std::move(result);
     } else {
       return result.take_error();
     }
     pages.push_back(std::move(page));
-    first_page += kPagesize;
   }
 
   auto copy = std::make_unique<internal::BufferImplVector>();

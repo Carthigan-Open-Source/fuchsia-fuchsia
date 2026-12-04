@@ -793,6 +793,10 @@ Job& TaskHolder::root_job() const { return tree_->root_job(); }
 
 Resource& TaskHolder::info_resource() const { return tree_->info_resource(); }
 
+size_t TaskHolder::memory_cache_limit() const { return tree_->memory_cache_limit(); }
+
+void TaskHolder::set_memory_cache_limit(size_t limit) { tree_->set_memory_cache_limit(limit); }
+
 Resource& Object::info_resource() { return tree().info_resource(); }
 
 fit::result<Error> TaskHolder::Insert(fbl::unique_fd fd, bool read_memory) {
