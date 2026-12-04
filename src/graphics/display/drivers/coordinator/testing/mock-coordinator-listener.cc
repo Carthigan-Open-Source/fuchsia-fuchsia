@@ -17,10 +17,13 @@ namespace display_coordinator {
 
 MockCoordinatorListener::MockCoordinatorListener(
     OnDisplaysChangedCallback on_displays_changed_callback, OnVsyncCallback on_vsync_callback,
-    OnClientOwnershipChangeCallback on_client_ownership_change_callback)
+    OnClientOwnershipChangeCallback on_client_ownership_change_callback,
+    OnVsync2Callback on_vsync2_callback, OnConfigLatchedCallback on_config_latched_callback)
     : on_displays_changed_callback_(std::move(on_displays_changed_callback)),
       on_vsync_callback_(std::move(on_vsync_callback)),
-      on_client_ownership_change_callback_(std::move(on_client_ownership_change_callback)) {}
+      on_client_ownership_change_callback_(std::move(on_client_ownership_change_callback)),
+      on_vsync2_callback_(std::move(on_vsync2_callback)),
+      on_config_latched_callback_(std::move(on_config_latched_callback)) {}
 
 MockCoordinatorListener::~MockCoordinatorListener() = default;
 
@@ -40,6 +43,22 @@ void MockCoordinatorListener::OnVsync(OnVsyncRequestView request,
   on_vsync_callback_(display::DisplayId(request->display_id), request->timestamp,
                      display::ConfigStamp(request->displayed_config_stamp),
                      display::VsyncAckCookie(request->cookie));
+}
+
+void MockCoordinatorListener::OnVsync2(OnVsync2RequestView request,
+                                       OnVsync2Completer::Sync& completer) {
+  if (on_vsync2_callback_) {
+    on_vsync2_callback_(display::DisplayId(request->display_id), request->timestamp,
+                        display::VsyncAckCookie(request->cookie));
+  }
+}
+
+void MockCoordinatorListener::OnConfigLatched(OnConfigLatchedRequestView request,
+                                              OnConfigLatchedCompleter::Sync& completer) {
+  if (on_config_latched_callback_) {
+    on_config_latched_callback_(display::DisplayId(request->display_id), request->timestamp,
+                                display::ConfigStamp(request->latched_config_stamp));
+  }
 }
 
 void MockCoordinatorListener::OnClientOwnershipChange(

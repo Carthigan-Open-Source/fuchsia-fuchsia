@@ -41,6 +41,9 @@ class DisplayCoordinatorListener final
   void OnDisplaysChanged(OnDisplaysChangedRequest& request,
                          OnDisplaysChangedCompleter::Sync& completer) override;
   void OnVsync(OnVsyncRequest& request, OnVsyncCompleter::Sync& completer) override;
+  void OnVsync2(OnVsync2Request& request, OnVsync2Completer::Sync& completer) override {}
+  void OnConfigLatched(OnConfigLatchedRequest& request,
+                       OnConfigLatchedCompleter::Sync& completer) override {}
   void OnClientOwnershipChange(OnClientOwnershipChangeRequest& request,
                                OnClientOwnershipChangeCompleter::Sync& completer) override;
   void handle_unknown_method(

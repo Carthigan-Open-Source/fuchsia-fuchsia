@@ -450,8 +450,10 @@ impl<'a> AppStrategy for DisplayDirectAppStrategy<'a> {
                     .unbounded_send(MessageInternal::OwnershipChanged(has_ownership))
                     .expect("unbounded_send");
             }
-            CoordinatorListenerRequest::OnVsync { .. } => {
-                panic!("App strategy should not see vsync events");
+            CoordinatorListenerRequest::OnVsync { .. }
+            | CoordinatorListenerRequest::OnVsync2 { .. }
+            | CoordinatorListenerRequest::OnConfigLatched { .. } => {
+                panic!("App strategy should not see vsync/latch events");
             }
             CoordinatorListenerRequest::_UnknownMethod { ordinal, .. } => {
                 panic!("Unknown method #{:}", ordinal);

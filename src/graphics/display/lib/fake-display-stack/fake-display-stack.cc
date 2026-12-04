@@ -6,6 +6,7 @@
 
 #include <fidl/fuchsia.sysmem2/cpp/fidl.h>
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
+#include <lib/zx/vmo.h>
 #include <zircon/assert.h>
 #include <zircon/errors.h>
 #include <zircon/status.h>
@@ -78,6 +79,12 @@ void FakeDisplayStack::ServeCoordinatorToProcessOutgoingDirectory() {
 void FakeDisplayStack::RunDriverRuntimeDispatcherUntil(fit::function<bool()> condition) {
   ZX_ASSERT_MSG(!shutdown_, "RunDriverRuntimeDispatcherUntil() called after SyncShutdown()");
   driver_runtime_->RunUntil(std::move(condition));
+}
+
+zx::vmo FakeDisplayStack::DuplicateCoordinatorInspectorVmoForTesting() {
+  ZX_ASSERT_MSG(!shutdown_,
+                "DuplicateCoordinatorInspectorVmoForTesting() called after SyncShutdown()");
+  return coordinator_harness_.DuplicateInspectorVmoForTesting();
 }
 
 }  // namespace fake_display

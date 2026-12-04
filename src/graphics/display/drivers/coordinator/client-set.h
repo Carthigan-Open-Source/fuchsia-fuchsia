@@ -8,7 +8,7 @@
 #include <fidl/fuchsia.hardware.display/cpp/wire.h>
 #include <lib/inspect/cpp/vmo/types.h>
 #include <lib/zx/result.h>
-#include <zircon/time.h>
+#include <lib/zx/time.h>
 
 #include <list>
 #include <memory>
@@ -45,12 +45,19 @@ class ClientSet {
   void DispatchOnDisplaysChanged(std::span<const display::DisplayId> added_display_ids,
                                  std::span<const display::DisplayId> removed_display_ids);
 
-  // Dispatches the VSync to the client that submitted the configuration.
+  // Finds the client that submitted `driver_config_stamp` (if still connected)
+  // and dispatches legacy `OnVsync` (if `!client.uses_split_vsync_events()`)
+  // or `OnConfigLatched` (if `client.uses_split_vsync_events()` and
+  // `newly_latched` is true), plus `OnVsync2` to the owning split client if
+  // VSync is enabled for `display_id`.
   //
-  // `display_id`, `vsync_config_stamp`, and `client_priority` must be valid.
-  void DispatchOnDisplayVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
-                              display::DriverConfigStamp vsync_config_stamp,
-                              display::ClientPriority client_priority);
+  // Guarantees `OnConfigLatched` is sent before `OnVsync2` when both apply.
+  //
+  // `display_id` must be valid. `driver_config_stamp` may be
+  // `display::kInvalidDriverConfigStamp`.
+  void DispatchLegacyEngineVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
+                                 display::DriverConfigStamp driver_config_stamp,
+                                 bool newly_latched);
 
   // Dispatches the event to all clients.
   void DispatchOnCaptureComplete();
@@ -75,14 +82,6 @@ class ClientSet {
   //
   // This method must be called at most once for a client.
   void OnClientDisconnected(Client* client);
-
-  // Returns the priority of the client that committed the display configuration.
-  //
-  // Returns nullopt if the committed configuration does not belong to any of the
-  // current clients. This happens if the client that committed the configuration
-  // has disconnected.
-  std::optional<display::ClientPriority> FindConfigStampSource(
-      display::DriverConfigStamp driver_config_stamp);
 
   // Removes all clients, closing their connections.
   //

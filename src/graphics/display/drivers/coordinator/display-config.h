@@ -89,6 +89,10 @@ class DisplayConfig : public IdMappable<std::unique_ptr<DisplayConfig>, display:
 
   bool has_draft_nonlayer_config_change_ = false;
 
+  // Whether `CoordinatorListener.OnVsync2` delivery is enabled for this
+  // display. Only used when `Client::uses_split_vsync_events()` is true.
+  bool vsync_enabled_ = false;
+
   friend Client;
 
   inspect::Node node_;

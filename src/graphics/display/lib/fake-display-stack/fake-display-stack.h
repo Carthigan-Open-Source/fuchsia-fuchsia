@@ -11,6 +11,7 @@
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/fit/function.h>
 #include <lib/zx/result.h>
+#include <lib/zx/vmo.h>
 
 #include <memory>
 #include <optional>
@@ -62,6 +63,11 @@ class FakeDisplayStack {
   //
   // Must not be called after `SyncShutdown()`.
   void RunDriverRuntimeDispatcherUntil(fit::function<bool()> condition);
+
+  // Returns a duplicate of the coordinator's Inspect VMO for testing.
+  //
+  // Must not be called after `SyncShutdown()`.
+  zx::vmo DuplicateCoordinatorInspectorVmoForTesting();
 
  private:
   bool shutdown_ = false;

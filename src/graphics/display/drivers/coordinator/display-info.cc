@@ -26,6 +26,7 @@
 
 #include "src/graphics/display/drivers/coordinator/added-display-info.h"
 #include "src/graphics/display/lib/api-types/cpp/display-id.h"
+#include "src/graphics/display/lib/api-types/cpp/driver-config-stamp.h"
 #include "src/graphics/display/lib/api-types/cpp/mode-and-id.h"
 
 namespace display_coordinator {
@@ -49,6 +50,8 @@ DisplayInfo::~DisplayInfo() = default;
 
 void DisplayInfo::InitializeInspect(inspect::Node* parent_node) {
   node = parent_node->CreateChild(fbl::StringPrintf("display-%" PRIu64, id().value()).c_str());
+  latest_latched_driver_config_stamp_property_ = node.CreateUint(
+      "latest_latched_driver_config_stamp", latest_latched_driver_config_stamp_.value());
 
   for (const display::ModeAndId& mode_and_id : preferred_modes) {
     auto child = node.CreateChild(
@@ -168,6 +171,11 @@ std::optional<zx::duration> DisplayInfo::GetModeVsyncInterval(display::ModeId mo
 
 std::optional<zx::duration> DisplayInfo::GetCommittedModeVsyncInterval() const {
   return GetModeVsyncInterval(committed_mode_id);
+}
+
+void DisplayInfo::SetLatestLatchedDriverConfigStamp(display::DriverConfigStamp stamp) {
+  latest_latched_driver_config_stamp_ = stamp;
+  latest_latched_driver_config_stamp_property_.Set(stamp.value());
 }
 
 }  // namespace display_coordinator

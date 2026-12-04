@@ -77,6 +77,11 @@ class DisplayInfo : public IdMappable<std::unique_ptr<DisplayInfo>, display::Dis
   // if no mode has been committed or the mode's refresh rate is invalid.
   std::optional<zx::duration> GetCommittedModeVsyncInterval() const;
 
+  display::DriverConfigStamp latest_latched_driver_config_stamp() const {
+    return latest_latched_driver_config_stamp_;
+  }
+  void SetLatestLatchedDriverConfigStamp(display::DriverConfigStamp stamp);
+
   fbl::Vector<display::ModeAndId> preferred_modes;
   fbl::Vector<fuchsia_hardware_display_types::VrrConfig> mode_vrr_configs;
 
@@ -133,6 +138,10 @@ class DisplayInfo : public IdMappable<std::unique_ptr<DisplayInfo>, display::Dis
   std::queue<ConfigImages> config_image_queue;
 
  private:
+  display::DriverConfigStamp latest_latched_driver_config_stamp_ =
+      display::kInvalidDriverConfigStamp;
+  inspect::UintProperty latest_latched_driver_config_stamp_property_;
+
   inspect::Node node;
   inspect::ValueList properties;
 };

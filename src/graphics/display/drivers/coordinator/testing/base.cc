@@ -9,6 +9,7 @@
 #include <lib/component/incoming/cpp/service_member_watcher.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/zx/result.h>
+#include <lib/zx/vmo.h>
 #include <zircon/compiler.h>
 
 #include <memory>
@@ -60,6 +61,10 @@ void TestBase::WaitUntil(fit::function<bool()> predicate) {
 
 fake_display::FakeDisplay& TestBase::FakeDisplayEngine() {
   return fake_display_stack_->display_engine();
+}
+
+zx::vmo TestBase::DuplicateCoordinatorInspectorVmoForTesting() {
+  return fake_display_stack_->DuplicateCoordinatorInspectorVmoForTesting();
 }
 
 fidl::ClientEnd<fuchsia_sysmem2::Allocator> TestBase::ConnectToSysmemAllocatorV2() {

@@ -11,6 +11,7 @@
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/driver/testing/cpp/driver_runtime.h>
 #include <lib/fdf/cpp/dispatcher.h>
+#include <lib/zx/vmo.h>
 
 #include <memory>
 
@@ -49,6 +50,11 @@ class FakeCoordinatorHarness {
   //
   // Must not be called after `SyncShutdown()`.
   void ServeToProcessOutgoingDirectory();
+
+  // Returns a duplicate of the coordinator's Inspect VMO for testing.
+  //
+  // Must not be called after `SyncShutdown()`.
+  zx::vmo DuplicateInspectorVmoForTesting();
 
  private:
   bool shutdown_ = false;

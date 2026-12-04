@@ -6,6 +6,7 @@
 
 #include <fidl/fuchsia.hardware.display.engine/cpp/wire.h>
 #include <fidl/fuchsia.hardware.display/cpp/wire.h>
+#include <lib/zx/vmo.h>
 #include <zircon/assert.h>
 #include <zircon/status.h>
 
@@ -106,6 +107,14 @@ void FakeCoordinatorHarness::ServeToProcessOutgoingDirectory() {
       outgoing_.SyncCall(&component::OutgoingDirectory::ServeFromStartupInfo);
   ZX_ASSERT_MSG(serve_result.is_ok(), "Failed to serve to process outgoing directory: %s",
                 serve_result.status_string());
+}
+
+zx::vmo FakeCoordinatorHarness::DuplicateInspectorVmoForTesting() {
+  ZX_ASSERT_MSG(!shutdown_, "DuplicateInspectorVmoForTesting() called after SyncShutdown()");
+  return coordinator_controller_.SyncCall(
+      [](std::unique_ptr<display_coordinator::Controller>* controller) {
+        return (*controller)->inspector().DuplicateVmo();
+      });
 }
 
 }  // namespace fake_display

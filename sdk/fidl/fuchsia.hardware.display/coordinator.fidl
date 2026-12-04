@@ -11,6 +11,15 @@ using zx;
 /// Provides updates from a `Coordinator` to one of its clients.
 ///
 /// This protocol solely consists of one-way methods.
+///
+/// Event timestamps are monotonically ordered within each individual event
+/// stream for a given display (`OnVsync`, `OnVsync2`, and `OnConfigLatched`),
+/// but are not guaranteed to be monotonically ordered across the whole set of
+/// events. Flow-controlled events (`OnVsync` and `OnVsync2`) may be buffered by
+/// the coordinator while awaiting [`Coordinator.AcknowledgeVsync`], whereas
+/// unthrottled events (`OnConfigLatched`) are delivered immediately. As a
+/// result, an `OnConfigLatched` event may arrive before an earlier buffered
+/// `OnVsync2` event.
 open protocol CoordinatorListener {
     /// Called when the set of connected displays changes.
     ///
@@ -43,6 +52,12 @@ open protocol CoordinatorListener {
     /// coordinator should prioritize retaining the information for newer
     /// events. In other words, the oldest unreported events should be dropped
     /// first.
+    ///
+    /// Not sent to clients that have called [`Coordinator.SetVsyncEnabled`] on
+    /// this connection. Those clients receive [`CoordinatorListener.OnVsync2`]
+    /// and [`CoordinatorListener.OnConfigLatched`] instead.
+    // TODO(https://fxbug.dev/589034720): Remove once all clients are
+    // migrated.
     strict OnVsync(struct {
         /// The display associated with the VSync event.
         display_id fuchsia.hardware.display.types.DisplayId;
@@ -70,6 +85,78 @@ open protocol CoordinatorListener {
         /// [`Coordinator.AcknowledgeVsync`]. Cookies must be acknowledged even
         /// if the client does not change the display's configuration.
         cookie VsyncAckCookie;
+    });
+
+    /// Called on a display VSync edge while VSync delivery is enabled for
+    /// `display_id` via [`Coordinator.SetVsyncEnabled`].
+    ///
+    /// Only sent to the client that owns the displays (see
+    /// [`CoordinatorListener.OnClientOwnershipChange`]).
+    ///
+    /// Flow-controlled like `OnVsync`: each non-zero `cookie` must be
+    /// acknowledged via [`Coordinator.AcknowledgeVsync`]. Throttled clients may
+    /// miss events. Because disabling VSync delivery is best-effort, a client
+    /// may still receive in-flight or flow-control-buffered `OnVsync2` events
+    /// after disabling delivery; it must still acknowledge their cookies.
+    ///
+    /// May be sent before the client commits its first configuration.
+    ///
+    /// When a configuration latch and a VSync edge are observed on the same
+    /// hardware edge, [`CoordinatorListener.OnConfigLatched`] is delivered
+    /// before [`CoordinatorListener.OnVsync2`].
+    // TODO(https://fxbug.dev/589034720): Rename to `OnVsync` once the legacy
+    // event is removed.
+    flexible OnVsync2(struct {
+        /// The display associated with the VSync event.
+        display_id fuchsia.hardware.display.types.DisplayId;
+
+        /// The time when the VSync edge occurred.
+        ///
+        /// The accuracy of this timestamp depends on the display hardware.
+        timestamp zx.InstantMono;
+
+        /// Used to acknowledge the receipt of VSync events.
+        ///
+        /// A value of zero means no acknowledgement is required.
+        cookie VsyncAckCookie;
+    });
+
+    /// Called when the configuration identified by `latched_config_stamp` is
+    /// latched by the display hardware on `display_id`.
+    ///
+    /// All configurations committed by this client before
+    /// `latched_config_stamp` are retired: images that are not used by the
+    /// latched configuration will not be accessed by the display hardware
+    /// again.
+    ///
+    /// Only sent to clients that have called [`Coordinator.SetVsyncEnabled`],
+    /// regardless of whether VSync delivery is enabled. Sent to the client
+    /// whose configuration was latched. Not flow-controlled: the event rate is
+    /// bounded by the client's [`Coordinator.CommitConfig`] rate, so no
+    /// acknowledgement is needed.
+    ///
+    /// When a configuration latch and a VSync edge are observed on the same
+    /// hardware edge, `OnConfigLatched` is delivered before
+    /// [`CoordinatorListener.OnVsync2`].
+    ///
+    /// `latched_config_stamp` is non-decreasing across events for a display.
+    /// The same stamp may be reported more than once, when a configuration is
+    /// re-submitted to the hardware (for example, after a waiting image
+    /// becomes ready, or after the client regains display ownership).
+    flexible OnConfigLatched(struct {
+        /// The display whose hardware latched the configuration.
+        display_id fuchsia.hardware.display.types.DisplayId;
+
+        /// The time when the configuration was latched by display hardware.
+        ///
+        /// The accuracy of this timestamp depends on the display hardware.
+        timestamp zx.InstantMono;
+
+        /// Identifies the configuration latched by the hardware.
+        ///
+        /// Guaranteed to be a valid (non-zero) stamp previously committed by
+        /// this client via [`Coordinator.CommitConfig`].
+        latched_config_stamp ConfigStamp;
     });
 
     /// Called when the corresponding `Coordinator` client gains or loses
@@ -479,7 +566,8 @@ closed protocol Coordinator {
     /// the client can infer that the image is no longer waiting by:
     ///   - noting the config stamp when the config containing the layer/image is committed
     ///   - watching for that same (or later) config stamp to be returned by
-    ///     `CoordinatorListener.OnVsync()`.
+    ///     [`CoordinatorListener.OnConfigLatched`] (or legacy
+    ///     [`CoordinatorListener.OnVsync`]).
     strict SetLayerImage2(struct {
         layer_id LayerId;
         image_id ImageId;
@@ -526,9 +614,10 @@ closed protocol Coordinator {
         1: stamp ConfigStamp;
     });
 
-    /// Acknowledges the receipt of one `OnVsync` message.
+    /// Acknowledges the receipt of one `OnVsync` or `OnVsync2` message.
     strict AcknowledgeVsync(struct {
-        /// The cookie received in the most recent `OnVsync` message.
+        /// The cookie received in the most recent `OnVsync` or `OnVsync2`
+        /// message.
         ///
         /// Must not be zero. Zero cookies do not require acknowledgement.
         ///
@@ -637,5 +726,43 @@ closed protocol Coordinator {
         display_id fuchsia.hardware.display.types.DisplayId;
         expected_present_time zx.InstantMono;
         frame_interval zx.DurationMono;
+    });
+
+    /// Opts this client connection into split VSync events, and enables or
+    /// disables [`CoordinatorListener.OnVsync2`] delivery for `display_id` on a
+    /// best-effort basis.
+    ///
+    /// This method is idempotent.
+    ///
+    /// The first call on a connection permanently switches it from legacy
+    /// [`CoordinatorListener.OnVsync`] to [`CoordinatorListener.OnVsync2`] +
+    /// [`CoordinatorListener.OnConfigLatched`], even if `display_id` is not
+    /// currently known to the Coordinator. After the switch, VSync delivery is
+    /// disabled for every display (including displays added later) until
+    /// enabled by this method. [`CoordinatorListener.OnConfigLatched`] is
+    /// always delivered.
+    ///
+    /// Clients must ignore (and acknowledge non-zero cookies of) legacy
+    /// [`CoordinatorListener.OnVsync`] events that were queued in the channel
+    /// or buffered for flow control before this call took effect. Similarly,
+    /// clients may still receive in-flight or buffered `OnVsync2` events after
+    /// calling `SetVsyncEnabled(display_id, false)`.
+    ///
+    /// May be called by clients that do not own the displays; the setting
+    /// takes effect when the client gains ownership.
+    ///
+    /// The enabled state persists across [`Coordinator.SetDisplayPowerMode`]
+    /// transitions: powering a display off and back on does not reset the
+    /// client's per-display VSync preference.
+    ///
+    /// If the display engine cannot gate VSync in hardware, the Coordinator
+    /// gates [`CoordinatorListener.OnVsync2`] in software.
+    ///
+    /// After opting the connection into split VSync events, the per-display
+    /// update is ignored if `display_id` does not belong to a display known by
+    /// the Coordinator (for example, if the display was concurrently removed).
+    strict SetVsyncEnabled(struct {
+        display_id fuchsia.hardware.display.types.DisplayId;
+        enabled bool;
     });
 };

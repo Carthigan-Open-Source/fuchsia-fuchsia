@@ -106,6 +106,9 @@ class CoordinatorListener final
       pending_vsync_cookie_ = display::VsyncAckCookie(request->cookie);
     }
   }
+  void OnVsync2(OnVsync2RequestView request, OnVsync2Completer::Sync& completer) override {}
+  void OnConfigLatched(OnConfigLatchedRequestView request,
+                       OnConfigLatchedCompleter::Sync& completer) override {}
   void OnClientOwnershipChange(OnClientOwnershipChangeRequestView request,
                                OnClientOwnershipChangeCompleter::Sync& completer) override {
     has_ownership_ = request->has_ownership;

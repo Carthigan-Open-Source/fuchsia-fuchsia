@@ -10,8 +10,8 @@
 #include <lib/zx/result.h>
 #include <lib/zx/time.h>
 #include <zircon/status.h>
-#include <zircon/time.h>
 
+#include <algorithm>
 #include <memory>
 #include <span>
 
@@ -38,19 +38,41 @@ void ClientSet::DispatchOnDisplaysChanged(std::span<const display::DisplayId> ad
   }
 }
 
-void ClientSet::DispatchOnDisplayVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
-                                       display::DriverConfigStamp vsync_config_stamp,
-                                       display::ClientPriority client_priority) {
+void ClientSet::DispatchLegacyEngineVsync(display::DisplayId display_id,
+                                          zx::time_monotonic timestamp,
+                                          display::DriverConfigStamp driver_config_stamp,
+                                          bool newly_latched) {
   ZX_DEBUG_ASSERT(display_id != display::kInvalidDisplayId);
-  ZX_DEBUG_ASSERT(vsync_config_stamp != display::kInvalidDriverConfigStamp);
-  ZX_DEBUG_ASSERT(client_priority != display::ClientPriority::kInvalid);
 
-  zx_instant_mono_t fidl_timestamp = timestamp.get();
-  for (std::unique_ptr<Client>& client : clients_) {
-    if (client->priority() == client_priority) {
-      client->OnDisplayVsync(display_id, fidl_timestamp, vsync_config_stamp);
+  Client* stamp_client = nullptr;
+  for (const std::unique_ptr<Client>& client : clients_) {
+    if (!newly_latched && client->uses_split_vsync_events()) {
+      continue;
+    }
+    const std::list<Client::ConfigStampPair>& pending_stamps =
+        client->pending_displayed_config_stamps();
+    auto pending_stamps_it =
+        std::ranges::find_if(pending_stamps, [&](const Client::ConfigStampPair& pending_stamp) {
+          return pending_stamp.driver_stamp >= driver_config_stamp;
+        });
+    if (pending_stamps_it != pending_stamps.end() &&
+        pending_stamps_it->driver_stamp == driver_config_stamp) {
+      stamp_client = client.get();
       break;
     }
+  }
+
+  if (stamp_client != nullptr && stamp_client->uses_split_vsync_events() && newly_latched) {
+    stamp_client->OnDisplayConfigLatched(display_id, timestamp, driver_config_stamp);
+  }
+
+  if (client_owning_displays_ != nullptr && client_owning_displays_->uses_split_vsync_events() &&
+      client_owning_displays_->IsVsync2Enabled(display_id)) {
+    client_owning_displays_->OnDisplayVsync2(display_id, timestamp);
+  }
+
+  if (stamp_client != nullptr && !stamp_client->uses_split_vsync_events()) {
+    stamp_client->OnDisplayVsync(display_id, timestamp.get(), driver_config_stamp);
   }
 }
 
@@ -128,25 +150,6 @@ zx::result<> ClientSet::ConnectClient(
   HandleClientOwnershipChanges();
 
   return zx::ok();
-}
-
-std::optional<display::ClientPriority> ClientSet::FindConfigStampSource(
-    display::DriverConfigStamp driver_config_stamp) {
-  for (const std::unique_ptr<Client>& client : clients_) {
-    const std::list<Client::ConfigStampPair>& pending_stamps =
-        client->pending_displayed_config_stamps();
-    auto pending_stamps_it =
-        std::ranges::find_if(pending_stamps, [&](const Client::ConfigStampPair& pending_stamp) {
-          return pending_stamp.driver_stamp >= driver_config_stamp;
-        });
-    if (pending_stamps_it == pending_stamps.end()) {
-      continue;
-    }
-    if (pending_stamps_it->driver_stamp == driver_config_stamp) {
-      return std::make_optional(client->priority());
-    }
-  }
-  return std::nullopt;
 }
 
 void ClientSet::OnClientDisconnected(Client* client) {

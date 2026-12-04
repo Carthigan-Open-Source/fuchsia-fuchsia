@@ -13,20 +13,29 @@
 #include <lib/fdf/dispatcher.h>
 #include <lib/fidl/cpp/wire/array.h>
 #include <lib/fit/result.h>
+#include <lib/fpromise/result.h>
+#include <lib/inspect/cpp/hierarchy.h>
+#include <lib/inspect/cpp/reader.h>
 #include <lib/sysmem-version/sysmem-version.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/result.h>
 #include <lib/zx/time.h>
+#include <lib/zx/vmo.h>
 #include <zircon/assert.h>
 #include <zircon/compiler.h>
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
+#include <array>
 #include <cstdint>
 #include <format>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <fbl/alloc_checker.h>
@@ -103,6 +112,12 @@ TestDisplayInfo TestDisplayInfo::From(
 // This class is thread-safe.
 class TestClientState {
  public:
+  enum class EventKind : uint8_t {
+    kLegacyVsync,
+    kVsync2,
+    kConfigLatched,
+  };
+
   TestClientState() = default;
   TestClientState(const TestClientState&) = delete;
   TestClientState& operator=(const TestClientState&) = delete;
@@ -111,10 +126,15 @@ class TestClientState {
   // The returned count is guaranteed to be monotonically increasing across the
   // instance's lifetime.
   uint64_t vsync_count() const;
+  uint64_t vsync2_count() const;
+  uint64_t config_latched_count() const;
 
   bool has_display_ownership() const;
   display::ConfigStamp last_vsync_config_stamp() const;
   display::VsyncAckCookie last_vsync_ack_cookie() const;
+  display::VsyncAckCookie last_vsync2_ack_cookie() const;
+  display::ConfigStamp last_latched_config_stamp() const;
+  std::vector<EventKind> event_log() const;
 
   bool HasConnectedDisplay() const;
 
@@ -140,6 +160,10 @@ class TestClientState {
   void OnVsync(display::DisplayId display_id, zx::time_monotonic timestamp,
                display::ConfigStamp displayed_config_stamp,
                display::VsyncAckCookie vsync_ack_cookie);
+  void OnVsync2(display::DisplayId display_id, zx::time_monotonic timestamp,
+                display::VsyncAckCookie vsync_ack_cookie);
+  void OnConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
+                       display::ConfigStamp latched_config_stamp);
 
  private:
   // Locks all the state in this class.
@@ -148,14 +172,30 @@ class TestClientState {
   std::vector<TestDisplayInfo> connected_displays_ __TA_GUARDED(mutex_);
   bool has_display_ownership_ __TA_GUARDED(mutex_) = false;
   uint64_t vsync_count_ TA_GUARDED(mutex_) = 0;
+  uint64_t vsync2_count_ __TA_GUARDED(mutex_) = 0;
+  uint64_t config_latched_count_ __TA_GUARDED(mutex_) = 0;
   display::VsyncAckCookie last_vsync_ack_cookie_ __TA_GUARDED(mutex_) =
       display::kInvalidVsyncAckCookie;
+  display::VsyncAckCookie last_vsync2_ack_cookie_ __TA_GUARDED(mutex_) =
+      display::kInvalidVsyncAckCookie;
   display::ConfigStamp last_vsync_config_stamp_ __TA_GUARDED(mutex_);
+  display::ConfigStamp last_latched_config_stamp_ __TA_GUARDED(mutex_);
+  std::vector<EventKind> event_log_ __TA_GUARDED(mutex_);
 };
 
 uint64_t TestClientState::vsync_count() const {
   std::lock_guard lock(mutex_);
   return vsync_count_;
+}
+
+uint64_t TestClientState::vsync2_count() const {
+  std::lock_guard lock(mutex_);
+  return vsync2_count_;
+}
+
+uint64_t TestClientState::config_latched_count() const {
+  std::lock_guard lock(mutex_);
+  return config_latched_count_;
 }
 
 bool TestClientState::has_display_ownership() const {
@@ -171,6 +211,21 @@ display::ConfigStamp TestClientState::last_vsync_config_stamp() const {
 display::VsyncAckCookie TestClientState::last_vsync_ack_cookie() const {
   std::lock_guard lock(mutex_);
   return last_vsync_ack_cookie_;
+}
+
+display::VsyncAckCookie TestClientState::last_vsync2_ack_cookie() const {
+  std::lock_guard lock(mutex_);
+  return last_vsync2_ack_cookie_;
+}
+
+display::ConfigStamp TestClientState::last_latched_config_stamp() const {
+  std::lock_guard lock(mutex_);
+  return last_latched_config_stamp_;
+}
+
+std::vector<TestClientState::EventKind> TestClientState::event_log() const {
+  std::lock_guard lock(mutex_);
+  return event_log_;
 }
 
 bool TestClientState::HasConnectedDisplay() const {
@@ -221,6 +276,25 @@ void TestClientState::OnVsync(display::DisplayId display_id, zx::time_monotonic 
   if (vsync_ack_cookie != display::kInvalidVsyncAckCookie) {
     last_vsync_ack_cookie_ = vsync_ack_cookie;
   }
+  event_log_.push_back(EventKind::kLegacyVsync);
+}
+
+void TestClientState::OnVsync2(display::DisplayId display_id, zx::time_monotonic timestamp,
+                               display::VsyncAckCookie vsync_ack_cookie) {
+  std::lock_guard lock(mutex_);
+  ++vsync2_count_;
+  if (vsync_ack_cookie != display::kInvalidVsyncAckCookie) {
+    last_vsync2_ack_cookie_ = vsync_ack_cookie;
+  }
+  event_log_.push_back(EventKind::kVsync2);
+}
+
+void TestClientState::OnConfigLatched(display::DisplayId display_id, zx::time_monotonic timestamp,
+                                      display::ConfigStamp latched_config_stamp) {
+  std::lock_guard lock(mutex_);
+  ++config_latched_count_;
+  last_latched_config_stamp_ = latched_config_stamp;
+  event_log_.push_back(EventKind::kConfigLatched);
 }
 
 // Convenience method for creating a B8R8G8A8 color.
@@ -285,6 +359,7 @@ class TestFidlClient {
   zx::result<> ImportImage(const display::ImageMetadata& image_metadata,
                            display::BufferCollectionId buffer_collection_id, uint32_t buffer_index,
                            display::ImageId image_id);
+  zx::result<> ReleaseImage(display::ImageId image_id);
   zx::result<> ImportEvent(zx::event event, display::EventId event_id);
   zx::result<> SetBufferCollectionConstraints(display::BufferCollectionId buffer_collection_id,
                                               display::ImageBufferUsage image_buffer_usage);
@@ -309,6 +384,7 @@ class TestFidlClient {
   zx::result<> AcknowledgeVsync(display::VsyncAckCookie vsync_ack_cookie);
   zx::result<> SetMinimumRgb(uint8_t minimum_rgb);
   zx::result<> SetDisplayPowerMode(display::DisplayId display_id, display::PowerMode power_mode);
+  zx::result<> SetVsyncEnabled(display::DisplayId display_id, bool enabled);
   zx::result<display::ConfigStamp> GetLastCommittedConfigStamp();
 
   zx::result<fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>>
@@ -376,7 +452,9 @@ class TestFidlClient {
   MockCoordinatorListener coordinator_listener_{
       fit::bind_member<&TestClientState::OnDisplaysChanged>(&state_),
       fit::bind_member<&TestClientState::OnVsync>(&state_),
-      fit::bind_member<&TestClientState::OnClientOwnershipChange>(&state_)};
+      fit::bind_member<&TestClientState::OnClientOwnershipChange>(&state_),
+      fit::bind_member<&TestClientState::OnVsync2>(&state_),
+      fit::bind_member<&TestClientState::OnConfigLatched>(&state_)};
   async_dispatcher_t* coordinator_listener_dispatcher_ = nullptr;
   std::optional<fidl::ServerBindingRef<fuchsia_hardware_display::CoordinatorListener>>
       coordinator_listener_binding_;
@@ -709,6 +787,30 @@ zx::result<> TestFidlClient::SetDisplayPowerMode(display::DisplayId display_id,
   if (fidl_domain_result.is_error()) {
     fdf::warn("SetDisplayPowerMode failed: {}", zx::make_result(fidl_domain_result.error_value()));
     return zx::error(fidl_domain_result.error_value());
+  }
+  return zx::ok();
+}
+
+zx::result<> TestFidlClient::SetVsyncEnabled(display::DisplayId display_id, bool enabled) {
+  ZX_ASSERT(coordinator_fidl_client_.is_valid());
+
+  fidl::OneWayStatus fidl_transport_status =
+      coordinator_fidl_client_->SetVsyncEnabled(display_id.ToFidl(), enabled);
+  if (!fidl_transport_status.ok()) {
+    fdf::error("FIDL error calling SetVsyncEnabled: {}", fidl_transport_status.error());
+    return zx::error(fidl_transport_status.status());
+  }
+  return zx::ok();
+}
+
+zx::result<> TestFidlClient::ReleaseImage(display::ImageId image_id) {
+  ZX_ASSERT(coordinator_fidl_client_.is_valid());
+
+  fidl::OneWayStatus fidl_transport_status =
+      coordinator_fidl_client_->ReleaseImage(image_id.ToFidl());
+  if (!fidl_transport_status.ok()) {
+    fdf::error("FIDL error calling ReleaseImage: {}", fidl_transport_status.error());
+    return zx::error(fidl_transport_status.status());
   }
   return zx::ok();
 }
@@ -1158,6 +1260,30 @@ class IntegrationTest : public TestBase {
 
   display::DriverConfigStamp DisplayEngineSubmittedConfigStamp() {
     return FakeDisplayEngine().LastSubmittedConfigStamp();
+  }
+
+  inspect::Hierarchy ReadCoordinatorInspect() {
+    zx::vmo vmo = DuplicateCoordinatorInspectorVmoForTesting();
+    fpromise::result<inspect::Hierarchy> result = inspect::ReadFromVmo(vmo);
+    ZX_ASSERT(result.is_ok());
+    return result.take_value();
+  }
+
+  template <typename PropertyType>
+  std::optional<std::decay_t<decltype(std::declval<const PropertyType&>().value())>>
+  ReadCoordinatorInspectProperty(std::span<const std::string_view> path,
+                                 std::string_view property_name) {
+    inspect::Hierarchy hierarchy = ReadCoordinatorInspect();
+    const inspect::Hierarchy* node =
+        hierarchy.GetByPath(std::vector<std::string>(path.begin(), path.end()));
+    if (node == nullptr) {
+      return std::nullopt;
+    }
+    const PropertyType* prop = node->node().get_property<PropertyType>(std::string(property_name));
+    if (prop == nullptr) {
+      return std::nullopt;
+    }
+    return prop->value();
   }
 
   // Sets up a Display Coordinator client connection that delivers VSync events.
@@ -2549,6 +2675,404 @@ TEST_F(IntegrationTest, SetLayerPrimaryAlphaOnUnconfiguredLayerDisconnects) {
   // Issue a synchronous call to verify that the Coordinator closed the channel.
   zx::result<display::ConfigStamp> get_stamp_result = primary_client->GetLastCommittedConfigStamp();
   EXPECT_STATUS(zx::error(ZX_ERR_PEER_CLOSED), get_stamp_result);
+}
+
+TEST_F(IntegrationTest, SplitClientReceivesConfigLatchedOnceAndNoLegacyVsync) {
+  std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
+      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
+  WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
+
+  const display::DisplayId display_id = primary_client->state().display_id();
+  static constexpr std::array<std::string_view, 3> kClientInspectPath = {"display", "clients",
+                                                                         "client-1"};
+  const std::string display_node_name = std::format("display-{}", display_id.value());
+  const std::array<std::string_view, 2> display_inspect_path = {"display", display_node_name};
+
+  EXPECT_EQ(std::optional<bool>(false), ReadCoordinatorInspectProperty<inspect::BoolPropertyValue>(
+                                            kClientInspectPath, "uses_split_vsync_events"));
+  EXPECT_EQ(std::optional<uint64_t>(0u),
+            ReadCoordinatorInspectProperty<inspect::UintPropertyValue>(
+                display_inspect_path, "latest_latched_driver_config_stamp"));
+
+  ASSERT_OK(primary_client->SetVsyncEnabled(display_id, /*enabled=*/false));
+  ASSERT_OK(primary_client->GetLastCommittedConfigStamp());
+  EXPECT_EQ(std::optional<bool>(true), ReadCoordinatorInspectProperty<inspect::BoolPropertyValue>(
+                                           kClientInspectPath, "uses_split_vsync_events"));
+
+  zx::result<display::LayerId> create_layer_result =
+      primary_client->CreateFullscreenColorLayer(kFuchsiaBgra);
+  ASSERT_OK(create_layer_result);
+
+  constexpr display::ConfigStamp kStamp1(1);
+  ASSERT_OK(primary_client->ApplyLayers(kStamp1, {{.layer_id = create_layer_result.value()}}));
+  WaitUntil(
+      [&]() { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
+  const display::DriverConfigStamp stamp1_driver = DisplayEngineSubmittedConfigStamp();
+
+  for (int i = 0; i < 5; ++i) {
+    TriggerDisplayEngineVsync();
+  }
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(std::optional<uint64_t>(stamp1_driver.value()),
+            ReadCoordinatorInspectProperty<inspect::UintPropertyValue>(
+                display_inspect_path, "latest_latched_driver_config_stamp"));
+
+  // Commit a second stamp and wait for its latch to fence all 5 prior VSyncs.
+  constexpr display::ConfigStamp kStamp2(2);
+  ASSERT_OK(primary_client->ApplyLayers(kStamp2, {{.layer_id = create_layer_result.value()}}));
+  WaitUntil([&]() { return DisplayEngineSubmittedConfigStamp() != stamp1_driver; });
+  TriggerDisplayEngineVsync();
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 2; });
+
+  EXPECT_EQ(2u, primary_client->state().config_latched_count());
+  EXPECT_EQ(kStamp2, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(0u, primary_client->state().vsync_count());
+  EXPECT_EQ(0u, primary_client->state().vsync2_count());
+}
+
+TEST_F(IntegrationTest, SplitClientVsyncEnabledReceivesVsync2) {
+  std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
+      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
+  WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
+
+  const display::DisplayId display_id = primary_client->state().display_id();
+  ASSERT_OK(primary_client->SetVsyncEnabled(display_id, /*enabled=*/true));
+
+  zx::result<display::LayerId> create_layer_result =
+      primary_client->CreateFullscreenColorLayer(kFuchsiaBgra);
+  ASSERT_OK(create_layer_result);
+
+  constexpr display::ConfigStamp kStamp1(1);
+  ASSERT_OK(primary_client->ApplyLayers(kStamp1, {{.layer_id = create_layer_result.value()}}));
+  WaitUntil(
+      [&]() { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
+
+  constexpr uint64_t kNumTicks = 4;
+  for (uint64_t i = 0; i < kNumTicks; ++i) {
+    TriggerDisplayEngineVsync();
+  }
+  WaitUntil([&]() { return primary_client->state().vsync2_count() >= kNumTicks; });
+
+  EXPECT_EQ(1u, primary_client->state().config_latched_count());
+  EXPECT_EQ(kStamp1, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(kNumTicks, primary_client->state().vsync2_count());
+  EXPECT_EQ(0u, primary_client->state().vsync_count());
+
+  // Latch must precede the first OnVsync2 of the coinciding edge.
+  std::vector<TestClientState::EventKind> events = primary_client->state().event_log();
+  ASSERT_EQ(1u + kNumTicks, events.size());
+  EXPECT_EQ(TestClientState::EventKind::kConfigLatched, events[0]);
+  for (size_t i = 1; i < events.size(); ++i) {
+    EXPECT_EQ(TestClientState::EventKind::kVsync2, events[i]);
+  }
+
+  // Disabling stops further OnVsync2 events. Fence the one-way
+  // SetVsyncEnabled(false) call before triggering engine VSyncs.
+  ASSERT_OK(primary_client->SetVsyncEnabled(display_id, /*enabled=*/false));
+  ASSERT_OK(primary_client->GetLastCommittedConfigStamp());
+  TriggerDisplayEngineVsync();
+  TriggerDisplayEngineVsync();
+
+  const display::DriverConfigStamp stamp1_driver = DisplayEngineSubmittedConfigStamp();
+  constexpr display::ConfigStamp kStamp2(2);
+  ASSERT_OK(primary_client->ApplyLayers(kStamp2, {{.layer_id = create_layer_result.value()}}));
+  WaitUntil([&]() { return DisplayEngineSubmittedConfigStamp() != stamp1_driver; });
+  TriggerDisplayEngineVsync();
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 2; });
+
+  EXPECT_EQ(kNumTicks, primary_client->state().vsync2_count());
+  EXPECT_EQ(0u, primary_client->state().vsync_count());
+}
+
+TEST_F(IntegrationTest, SetVsyncEnabledUnknownDisplayIgnoredAfterOptIn) {
+  std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
+      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
+  WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
+
+  const display::DisplayId unknown_display_id(primary_client->state().display_id().value() + 999);
+  ASSERT_OK(primary_client->SetVsyncEnabled(unknown_display_id, /*enabled=*/true));
+
+  zx::result<display::LayerId> create_layer_result =
+      primary_client->CreateFullscreenColorLayer(kFuchsiaBgra);
+  ASSERT_OK(create_layer_result);
+
+  constexpr display::ConfigStamp kStamp1(1);
+  ASSERT_OK(primary_client->ApplyLayers(kStamp1, {{.layer_id = create_layer_result.value()}}));
+  WaitUntil(
+      [&]() { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
+  TriggerDisplayEngineVsync();
+
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(1u, primary_client->state().config_latched_count());
+  EXPECT_EQ(kStamp1, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(0u, primary_client->state().vsync_count());
+  EXPECT_EQ(0u, primary_client->state().vsync2_count());
+}
+
+TEST_F(IntegrationTest, SetVsyncEnabledByNonOwnerAppliesOnOwnershipGain) {
+  std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
+      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
+  WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
+
+  std::unique_ptr<TestFidlClient> virtcon_client = OpenCoordinatorTestFidlClient(
+      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kVirtcon);
+  ASSERT_FALSE(virtcon_client->state().has_display_ownership());
+
+  const display::DisplayId display_id = virtcon_client->state().display_id();
+  ASSERT_OK(virtcon_client->SetVsyncEnabled(display_id, /*enabled=*/true));
+  ASSERT_OK(virtcon_client->GetLastCommittedConfigStamp());
+
+  // Primary commits and triggers VSync; non-owning virtcon must NOT receive OnVsync2.
+  zx::result<display::LayerId> primary_layer =
+      primary_client->CreateFullscreenColorLayer(kFuchsiaBgra);
+  ASSERT_OK(primary_layer);
+  ASSERT_OK(
+      primary_client->ApplyLayers(display::ConfigStamp(1), {{.layer_id = primary_layer.value()}}));
+  WaitUntil(
+      [&]() { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
+  TriggerDisplayEngineVsync();
+  WaitUntil([&]() { return primary_client->state().vsync_count() >= 1; });
+  EXPECT_EQ(0u, virtcon_client->state().vsync2_count());
+
+  // When primary disconnects, virtcon gains ownership and immediately receives
+  // OnVsync2 on VSync even before committing its own configuration.
+  primary_client.reset();
+  WaitUntil([&]() { return virtcon_client->state().has_display_ownership(); });
+
+  TriggerDisplayEngineVsync();
+  WaitUntil([&]() { return virtcon_client->state().vsync2_count() >= 1; });
+  EXPECT_EQ(1u, virtcon_client->state().vsync2_count());
+  EXPECT_EQ(0u, virtcon_client->state().config_latched_count());
+  EXPECT_EQ(0u, virtcon_client->state().vsync_count());
+
+  // Virtcon now commits a config and receives OnConfigLatched + OnVsync2.
+  zx::result<display::LayerId> virtcon_layer =
+      virtcon_client->CreateFullscreenColorLayer(kFuchsiaBgra);
+  ASSERT_OK(virtcon_layer);
+  const display::DriverConfigStamp old_driver_stamp = DisplayEngineSubmittedConfigStamp();
+  constexpr display::ConfigStamp kVirtconStamp(10);
+  ASSERT_OK(virtcon_client->ApplyLayers(kVirtconStamp, {{.layer_id = virtcon_layer.value()}}));
+  WaitUntil([&]() { return DisplayEngineSubmittedConfigStamp() != old_driver_stamp; });
+
+  TriggerDisplayEngineVsync();
+  WaitUntil([&]() {
+    return virtcon_client->state().config_latched_count() >= 1 &&
+           virtcon_client->state().vsync2_count() >= 2;
+  });
+  EXPECT_EQ(kVirtconStamp, virtcon_client->state().last_latched_config_stamp());
+  EXPECT_EQ(2u, virtcon_client->state().vsync2_count());
+  EXPECT_EQ(0u, virtcon_client->state().vsync_count());
+}
+
+TEST_F(IntegrationTest, SplitClientReceivesConfigLatchedAfterLosingOwnership) {
+  std::unique_ptr<TestFidlClient> virtcon_client = OpenCoordinatorTestFidlClient(
+      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kVirtcon);
+  WaitUntil([&]() { return virtcon_client->state().has_display_ownership(); });
+
+  const display::DisplayId display_id = virtcon_client->state().display_id();
+  ASSERT_OK(virtcon_client->SetVsyncEnabled(display_id, /*enabled=*/false));
+  ASSERT_OK(virtcon_client->GetLastCommittedConfigStamp());
+
+  zx::result<display::LayerId> virtcon_layer =
+      virtcon_client->CreateFullscreenColorLayer(kFuchsiaBgra);
+  ASSERT_OK(virtcon_layer);
+  constexpr display::ConfigStamp kVirtconStamp(10);
+  ASSERT_OK(virtcon_client->ApplyLayers(kVirtconStamp, {{.layer_id = virtcon_layer.value()}}));
+  WaitUntil(
+      [&]() { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
+
+  // Higher-priority compositor takes ownership before virtcon's config latches.
+  std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
+      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
+  WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
+  WaitUntil([&]() { return !virtcon_client->state().has_display_ownership(); });
+
+  // Latching virtcon's submitted config must still deliver OnConfigLatched to virtcon.
+  TriggerDisplayEngineVsync();
+  WaitUntil([&]() { return virtcon_client->state().config_latched_count() >= 1; });
+  EXPECT_EQ(1u, virtcon_client->state().config_latched_count());
+  EXPECT_EQ(kVirtconStamp, virtcon_client->state().last_latched_config_stamp());
+  EXPECT_EQ(0u, virtcon_client->state().vsync2_count());
+  EXPECT_EQ(0u, virtcon_client->state().vsync_count());
+}
+
+TEST_F(IntegrationTest, LegacyClientUnchangedWithSplitCapableCoordinator) {
+  std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
+      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
+  WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
+
+  zx::result<display::LayerId> create_layer_result =
+      primary_client->CreateFullscreenColorLayer(kFuchsiaBgra);
+  ASSERT_OK(create_layer_result);
+
+  constexpr display::ConfigStamp kStamp1(1);
+  ASSERT_OK(primary_client->ApplyLayers(kStamp1, {{.layer_id = create_layer_result.value()}}));
+  WaitUntil(
+      [&]() { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
+  TriggerDisplayEngineVsync();
+  WaitUntil([&]() { return primary_client->state().vsync_count() >= 1; });
+
+  const display::DriverConfigStamp stamp1_driver = DisplayEngineSubmittedConfigStamp();
+  constexpr display::ConfigStamp kStamp2(2);
+  ASSERT_OK(primary_client->ApplyLayers(kStamp2, {{.layer_id = create_layer_result.value()}}));
+  WaitUntil([&]() { return DisplayEngineSubmittedConfigStamp() != stamp1_driver; });
+  TriggerDisplayEngineVsync();
+  WaitUntil([&]() { return primary_client->state().last_vsync_config_stamp() == kStamp2; });
+
+  EXPECT_EQ(2u, primary_client->state().vsync_count());
+  EXPECT_EQ(kStamp2, primary_client->state().last_vsync_config_stamp());
+  EXPECT_EQ(0u, primary_client->state().vsync2_count());
+  EXPECT_EQ(0u, primary_client->state().config_latched_count());
+}
+
+TEST_F(IntegrationTest, ImagesRetiredOnlyOnLatch) {
+  std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
+      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
+  WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
+
+  const display::DisplayId display_id = primary_client->state().display_id();
+  ASSERT_OK(primary_client->SetVsyncEnabled(display_id, /*enabled=*/false));
+
+  zx::result<display::LayerId> layer_result = primary_client->CreateFullscreenImageLayer();
+  ASSERT_OK(layer_result);
+  const display::LayerId layer_id = layer_result.value();
+
+  zx::result<display::ImageId> image1_result = primary_client->CreateFullscreenImage();
+  ASSERT_OK(image1_result);
+  const display::ImageId image1_id = image1_result.value();
+
+  constexpr display::ConfigStamp kStamp1(1);
+  ASSERT_OK(primary_client->ApplyLayers(kStamp1, {{.layer_id = layer_id, .image_id = image1_id}}));
+  WaitUntil(
+      [&]() { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
+  TriggerDisplayEngineVsync();
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 1; });
+
+  // Client releases image1 while it is still displayed; repeated VSyncs with
+  // the same stamp must not retire it.
+  static constexpr std::array<std::string_view, 2> kVsyncMonitorPath = {"display", "vsync_monitor"};
+  ASSERT_OK(primary_client->ReleaseImage(image1_id));
+  ASSERT_OK(primary_client->GetLastCommittedConfigStamp());
+  TriggerDisplayEngineVsync();
+  TriggerDisplayEngineVsync();
+  WaitUntil([&]() {
+    std::optional<uint64_t> vsync_count =
+        ReadCoordinatorInspectProperty<inspect::UintPropertyValue>(kVsyncMonitorPath,
+                                                                   "vsync_count");
+    return vsync_count.has_value() && *vsync_count >= 3;
+  });
+  EXPECT_EQ(1u, FakeDisplayEngine().ImportedImageCount());
+
+  // Import image2 and commit stamp 2; before stamp 2 latches, both images are held.
+  zx::result<display::ImageId> image2_result = primary_client->CreateFullscreenImage();
+  ASSERT_OK(image2_result);
+  const display::ImageId image2_id = image2_result.value();
+
+  const display::DriverConfigStamp stamp1_driver = DisplayEngineSubmittedConfigStamp();
+  constexpr display::ConfigStamp kStamp2(2);
+  ASSERT_OK(primary_client->ApplyLayers(kStamp2, {{.layer_id = layer_id, .image_id = image2_id}}));
+  WaitUntil([&]() { return DisplayEngineSubmittedConfigStamp() != stamp1_driver; });
+  EXPECT_EQ(2u, FakeDisplayEngine().ImportedImageCount());
+
+  // Latch stamp 2 -> image1 is retired and released from the engine.
+  TriggerDisplayEngineVsync();
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 2; });
+  WaitUntil([&]() { return FakeDisplayEngine().ImportedImageCount() == 1u; });
+  EXPECT_EQ(1u, FakeDisplayEngine().ImportedImageCount());
+}
+
+TEST_F(IntegrationTest, Vsync2AckThrottling) {
+  std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
+      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
+  WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
+
+  const display::DisplayId display_id = primary_client->state().display_id();
+  ASSERT_OK(primary_client->SetVsyncEnabled(display_id, /*enabled=*/true));
+
+  zx::result<display::LayerId> create_layer_result =
+      primary_client->CreateFullscreenColorLayer(kFuchsiaBgra);
+  ASSERT_OK(create_layer_result);
+
+  constexpr display::ConfigStamp kStamp1(1);
+  ASSERT_OK(primary_client->ApplyLayers(kStamp1, {{.layer_id = create_layer_result.value()}}));
+  WaitUntil(
+      [&]() { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
+
+  static constexpr uint64_t kThrottleWatermark = ClientVsyncQueue::kThrottleWatermark;
+  static constexpr uint64_t kThrottleBufferSize = ClientVsyncQueue::kThrottleBufferSize;
+  const uint64_t generated_vsync_count = kThrottleWatermark + kThrottleBufferSize;
+  for (uint64_t i = 0; i < generated_vsync_count; ++i) {
+    TriggerDisplayEngineVsync();
+  }
+
+  WaitUntil([&]() { return primary_client->state().vsync2_count() >= kThrottleWatermark; });
+  EXPECT_EQ(kThrottleWatermark, primary_client->state().vsync2_count());
+  ASSERT_NE(display::kInvalidVsyncAckCookie, primary_client->state().last_vsync2_ack_cookie());
+
+  // While OnVsync2 is throttled, OnConfigLatched must still be delivered immediately.
+  const display::DriverConfigStamp stamp1_driver = DisplayEngineSubmittedConfigStamp();
+  constexpr display::ConfigStamp kStamp2(2);
+  ASSERT_OK(primary_client->ApplyLayers(kStamp2, {{.layer_id = create_layer_result.value()}}));
+  WaitUntil([&]() { return DisplayEngineSubmittedConfigStamp() != stamp1_driver; });
+  TriggerDisplayEngineVsync();
+  WaitUntil([&]() { return primary_client->state().config_latched_count() >= 2; });
+  EXPECT_EQ(kStamp2, primary_client->state().last_latched_config_stamp());
+  EXPECT_EQ(kThrottleWatermark, primary_client->state().vsync2_count());
+
+  // Acknowledge the cookie -> throttled OnVsync2 messages drain.
+  ASSERT_OK(primary_client->AcknowledgeVsync(primary_client->state().last_vsync2_ack_cookie()));
+  WaitUntil([&]() {
+    return primary_client->state().vsync2_count() >= kThrottleWatermark + kThrottleBufferSize;
+  });
+  EXPECT_EQ(0u, primary_client->state().vsync_count());
+}
+
+TEST_F(IntegrationTest, ThrottledLegacyVsyncNotMorphedIntoVsync2AfterOptIn) {
+  std::unique_ptr<TestFidlClient> primary_client = OpenCoordinatorTestFidlClient(
+      &sysmem_client_, DisplayProviderClient(), display::ClientPriority::kCompositor);
+  WaitUntil([&]() { return primary_client->state().has_display_ownership(); });
+
+  zx::result<display::LayerId> create_layer_result =
+      primary_client->CreateFullscreenColorLayer(kFuchsiaBgra);
+  ASSERT_OK(create_layer_result);
+
+  constexpr display::ConfigStamp kStamp1(1);
+  ASSERT_OK(primary_client->ApplyLayers(kStamp1, {{.layer_id = create_layer_result.value()}}));
+  WaitUntil(
+      [&]() { return DisplayEngineSubmittedConfigStamp() != display::kInvalidDriverConfigStamp; });
+
+  static constexpr uint64_t kThrottleWatermark = ClientVsyncQueue::kThrottleWatermark;
+  static constexpr uint64_t kThrottleBufferSize = ClientVsyncQueue::kThrottleBufferSize;
+  for (uint64_t i = 0; i < kThrottleWatermark + kThrottleBufferSize; ++i) {
+    TriggerDisplayEngineVsync();
+  }
+
+  WaitUntil([&]() { return primary_client->state().vsync_count() >= kThrottleWatermark; });
+  ASSERT_NE(display::kInvalidVsyncAckCookie, primary_client->state().last_vsync_ack_cookie());
+
+  // Wait until all ProcessDisplayVsync tasks have run on driver_dispatcher_
+  // (pushing the trailing kThrottleBufferSize legacy messages into vsync_queue_)
+  // before sending SetVsyncEnabled(false) on the separate Coordinator channel.
+  static constexpr std::array<std::string_view, 2> kVsyncMonitorPath = {"display", "vsync_monitor"};
+  WaitUntil([&]() {
+    std::optional<uint64_t> vsync_count =
+        ReadCoordinatorInspectProperty<inspect::UintPropertyValue>(kVsyncMonitorPath,
+                                                                   "vsync_count");
+    return vsync_count.has_value() && *vsync_count >= kThrottleWatermark + kThrottleBufferSize;
+  });
+
+  // Opt into split mode with VSync disabled while legacy messages are buffered.
+  const display::DisplayId display_id = primary_client->state().display_id();
+  ASSERT_OK(primary_client->SetVsyncEnabled(display_id, /*enabled=*/false));
+
+  // Draining the throttled queue must deliver the pre-switch buffered messages
+  // as legacy OnVsync, not morph them into OnVsync2.
+  ASSERT_OK(primary_client->AcknowledgeVsync(primary_client->state().last_vsync_ack_cookie()));
+  WaitUntil([&]() {
+    return primary_client->state().vsync_count() >= kThrottleWatermark + kThrottleBufferSize;
+  });
+  EXPECT_EQ(kThrottleWatermark + kThrottleBufferSize, primary_client->state().vsync_count());
+  EXPECT_EQ(0u, primary_client->state().vsync2_count());
 }
 
 }  // namespace

@@ -123,6 +123,12 @@ class FakeDisplay : public display::DisplayEngineInterface {
   }
 
   // Can be called from any thread.
+  size_t ImportedImageCount() const __TA_EXCLUDES(mutex_) {
+    std::lock_guard lock(mutex_);
+    return imported_images_.size();
+  }
+
+  // Can be called from any thread.
   zx::vmo DuplicateInspectorVmoForTesting() __TA_EXCLUDES(mutex_) {
     return inspector_.DuplicateVmo();
   }

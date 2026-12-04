@@ -11,6 +11,7 @@
 #include <lib/fit/function.h>
 #include <lib/zx/bti.h>
 #include <lib/zx/time.h>
+#include <lib/zx/vmo.h>
 
 #include <memory>
 
@@ -30,6 +31,7 @@ class TestBase : public testing::Test {
   void TearDown() override;
 
   fake_display::FakeDisplay& FakeDisplayEngine();
+  zx::vmo DuplicateCoordinatorInspectorVmoForTesting();
 
   fidl::ClientEnd<fuchsia_sysmem2::Allocator> ConnectToSysmemAllocatorV2();
   fidl::WireSyncClient<fuchsia_hardware_display::Provider> DisplayProviderClient();

@@ -54,10 +54,15 @@ class MockCoordinatorListener
     }
   }
 
+  // TODO(https://fxbug.dev/589034029): Add ClientTest coverage for OnVsync,
+  // OnVsync2, and OnConfigLatched field forwarding.
   void OnVsync(OnVsyncRequestView request, OnVsyncCompleter::Sync& completer) override {
     latest_vsync_timestamp_ = zx::time_monotonic(request->timestamp);
     latest_displayed_config_stamp_ = display::ConfigStamp(request->displayed_config_stamp);
   }
+  void OnVsync2(OnVsync2RequestView request, OnVsync2Completer::Sync& completer) override {}
+  void OnConfigLatched(OnConfigLatchedRequestView request,
+                       OnConfigLatchedCompleter::Sync& completer) override {}
 
   void OnClientOwnershipChange(OnClientOwnershipChangeRequestView request,
                                OnClientOwnershipChangeCompleter::Sync& completer) override {

@@ -44,6 +44,7 @@
 #include "src/graphics/display/drivers/coordinator/client-set.h"
 #include "src/graphics/display/drivers/coordinator/client.h"
 #include "src/graphics/display/drivers/coordinator/display-config.h"
+#include "src/graphics/display/drivers/coordinator/display-info.h"
 #include "src/graphics/display/drivers/coordinator/image.h"
 #include "src/graphics/display/drivers/coordinator/layer.h"
 #include "src/graphics/display/drivers/coordinator/post-display-task.h"
@@ -53,6 +54,7 @@
 #include "src/graphics/display/lib/api-types/cpp/display-id.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-buffer-collection-id.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-capture-image-id.h"
+#include "src/graphics/display/lib/api-types/cpp/driver-config-stamp.h"
 #include "src/graphics/display/lib/api-types/cpp/mode-and-id.h"
 #include "src/graphics/display/lib/api-types/cpp/mode-id.h"
 #include "src/graphics/display/lib/api-types/cpp/pixel-format.h"
@@ -60,6 +62,100 @@
 namespace fidl_display = fuchsia_hardware_display;
 
 namespace display_coordinator {
+
+namespace {
+
+void EmitLegacyVsyncTraceEvents(display::DisplayId display_id) {
+  // TODO(https://fxbug.dev/402445178): This trace event is load bearing for
+  // fps trace processor. Remove it after changing the dependency.
+  // TODO(https://fxbug.dev/589034720): Update VSYNC trace events once trace
+  // processors support split OnConfigLatched / OnVsync2 events.
+  TRACE_INSTANT("gfx", "VSYNC", TRACE_SCOPE_THREAD, "display_id", display_id.value());
+  // Emit a counter called "VSYNC" for visualization in the Trace Viewer.
+  // `vsync_edge_flag` switching between 0 and 1 counts represents one vsync
+  // period.
+  static bool vsync_edge_flag = false;
+  TRACE_COUNTER("gfx", "VSYNC", display_id.value(), "",
+                TA_UINT32(vsync_edge_flag = !vsync_edge_flag));
+}
+
+void RetireConfigsBefore(DisplayInfo& display_info,
+                         display::DriverConfigStamp latched_driver_config_stamp) {
+  // See Controller::SubmitConfig for more explanation of how vsync image
+  // tracking works.
+  //
+  // If there's a pending layer change, don't process any present/retire actions
+  // until the change is complete.
+  if (display_info.pending_layer_change) {
+    bool done =
+        latched_driver_config_stamp >= display_info.pending_layer_change_driver_config_stamp;
+    if (done) {
+      display_info.pending_layer_change = false;
+      display_info.pending_layer_change_driver_config_stamp = display::kInvalidDriverConfigStamp;
+      display_info.switching_client = false;
+    }
+  }
+
+  if (!display_info.pending_layer_change) {
+    // Each image in the `display_info.images` set can fall into one of the
+    // following cases:
+    // - being displayed (its `latest_driver_config_stamp` matches the
+    //   incoming `latched_driver_config_stamp` from display driver);
+    // - older than the current displayed image (its
+    //   `latest_driver_config_stamp` is less than the incoming
+    //   `latched_driver_config_stamp`) and should be removed from
+    //   DisplayInfo::images;
+    // - newer than the current displayed image (its
+    //   `latest_driver_config_stamp` is greater than the incoming
+    //   `latched_driver_config_stamp`) and yet to be presented.
+    for (auto it = display_info.images.begin(); it != display_info.images.end();) {
+      bool image_should_be_removed = it->latest_driver_config_stamp() < latched_driver_config_stamp;
+
+      // Retire any images which are older than whatever is currently in their
+      // layer.
+      if (image_should_be_removed) {
+        fbl::RefPtr<Image> removed_image = display_info.images.erase(it++);
+        // Older images may not be presented. Ending their flows here
+        // ensures the correctness of traces.
+        //
+        // NOTE: If changing this flow name or ID, please also do so in the
+        // corresponding FLOW_BEGIN.
+        TRACE_FLOW_END("gfx", "present_image", removed_image->id().value());
+      } else {
+        it++;
+      }
+    }
+  }
+
+  // Evict retired configurations from the queue.
+  auto& config_image_queue = display_info.config_image_queue;
+  while (!config_image_queue.empty() &&
+         config_image_queue.front().config_stamp < latched_driver_config_stamp) {
+    config_image_queue.pop();
+  }
+
+  // Since the stamps sent from Controller to drivers are in chronological
+  // order, the Vsync signals Controller receives should also be in
+  // chronological order as well.
+  //
+  // Applying empty configs won't create entries in |config_image_queue|.
+  // Otherwise, we'll get the list of images used at SubmitConfig() with
+  // the given `latched_driver_config_stamp`.
+  // TODO(https://fxbug.dev/589034720): Review present_image trace flow
+  // placement once split engine events land.
+  if (!config_image_queue.empty() &&
+      config_image_queue.front().config_stamp == latched_driver_config_stamp) {
+    for (const auto& image : config_image_queue.front().images) {
+      // End of the flow for the image going to be presented.
+      //
+      // NOTE: If changing this flow name or ID, please also do so in the
+      // corresponding FLOW_BEGIN.
+      TRACE_FLOW_END("gfx", "present_image", image.image_id.value());
+    }
+  }
+}
+
+}  // namespace
 
 void Controller::AddDisplay(std::unique_ptr<AddedDisplayInfo> added_display_info) {
   ZX_DEBUG_ASSERT(IsRunningOnDriverDispatcher());
@@ -199,14 +295,7 @@ void Controller::ProcessDisplayVsync(display::DisplayId display_id,
   // TODO(b/475953032): Provide actual timestamp matching `timestamp` above.
   zx::time_boot timestamp_approximate_boot = zx::clock::get_boot();
 
-  // TODO(https://fxbug.dev/402445178): This trace event is load bearing for fps trace processor.
-  // Remove it after changing the dependency.
-  TRACE_INSTANT("gfx", "VSYNC", TRACE_SCOPE_THREAD, "display_id", display_id.value());
-  // Emit a counter called "VSYNC" for visualization in the Trace Viewer. `vsync_edge_flag`
-  // switching between 0 and 1 counts represents one vsync period.
-  static bool vsync_edge_flag = false;
-  TRACE_COUNTER("gfx", "VSYNC", display_id.value(), "",
-                TA_UINT32(vsync_edge_flag = !vsync_edge_flag));
+  EmitLegacyVsyncTraceEvents(display_id);
   TRACE_DURATION("gfx", "Display::Controller::OnDisplayVsync", "display_id", display_id.value());
 
   auto displays_it = displays_.find(display_id);
@@ -222,85 +311,15 @@ void Controller::ProcessDisplayVsync(display::DisplayId display_id,
   }
   DisplayInfo& display_info = *displays_it;
 
-  // See ::SubmitConfig for more explanation of how vsync image tracking works.
-  //
-  // If there's a pending layer change, don't process any present/retire actions
-  // until the change is complete.
-  if (display_info.pending_layer_change) {
-    bool done = driver_config_stamp >= display_info.pending_layer_change_driver_config_stamp;
-    if (done) {
-      display_info.pending_layer_change = false;
-      display_info.pending_layer_change_driver_config_stamp = display::kInvalidDriverConfigStamp;
-      display_info.switching_client = false;
-    }
+  const bool newly_latched =
+      driver_config_stamp > display_info.latest_latched_driver_config_stamp();
+  if (newly_latched) {
+    display_info.SetLatestLatchedDriverConfigStamp(driver_config_stamp);
+    RetireConfigsBefore(display_info, driver_config_stamp);
   }
 
-  // Obsolete stamps will be removed in `Client::OnDisplayVsync()`.
-  std::optional<display::ClientPriority> config_stamp_source =
-      clients_.FindConfigStampSource(driver_config_stamp);
-
-  if (!display_info.pending_layer_change) {
-    // Each image in the `info->images` set can fall into one of the following
-    // cases:
-    // - being displayed (its `latest_controller_config_stamp` matches the
-    //   incoming `controller_config_stamp` from display driver);
-    // - older than the current displayed image (its
-    //   `latest_controller_config_stamp` is less than the incoming
-    //   `controller_config_stamp`) and should be removed from DisplayInfo::images;
-    // - newer than the current displayed image (its
-    //   `latest_controller_config_stamp` is greater than the incoming
-    //   `controller_config_stamp`) and yet to be presented.
-    for (auto it = display_info.images.begin(); it != display_info.images.end();) {
-      bool image_should_be_removed = it->latest_driver_config_stamp() < driver_config_stamp;
-
-      // Retire any images which are older than whatever is currently in their
-      // layer.
-      if (image_should_be_removed) {
-        fbl::RefPtr<Image> removed_image = display_info.images.erase(it++);
-        // Older images may not be presented. Ending their flows here
-        // ensures the correctness of traces.
-        //
-        // NOTE: If changing this flow name or ID, please also do so in the
-        // corresponding FLOW_BEGIN.
-        TRACE_FLOW_END("gfx", "present_image", removed_image->id().value());
-      } else {
-        it++;
-      }
-    }
-  }
-
-  // Evict retired configurations from the queue.
-  auto& config_image_queue = display_info.config_image_queue;
-  while (!config_image_queue.empty() &&
-         config_image_queue.front().config_stamp < driver_config_stamp) {
-    config_image_queue.pop();
-  }
-
-  // Since the stamps sent from Controller to drivers are in chronological
-  // order, the Vsync signals Controller receives should also be in
-  // chronological order as well.
-  //
-  // Applying empty configs won't create entries in |config_image_queue|.
-  // Otherwise, we'll get the list of images used at SubmitConfig() with
-  // the given |config_stamp|.
-  if (!config_image_queue.empty() &&
-      config_image_queue.front().config_stamp == driver_config_stamp) {
-    for (const auto& image : config_image_queue.front().images) {
-      // End of the flow for the image going to be presented.
-      //
-      // NOTE: If changing this flow name or ID, please also do so in the
-      // corresponding FLOW_BEGIN.
-      TRACE_FLOW_END("gfx", "present_image", image.image_id.value());
-    }
-  }
-
-  if (!config_stamp_source.has_value()) {
-    // The config was committed by a client that is no longer connected.
-    fdf::debug("VSync event dropped; the config owner disconnected");
-    return;
-  }
-  clients_.DispatchOnDisplayVsync(display_id, timestamp_mono, driver_config_stamp,
-                                  config_stamp_source.value());
+  clients_.DispatchLegacyEngineVsync(display_id, timestamp_mono, driver_config_stamp,
+                                     newly_latched);
 }
 
 void Controller::SubmitConfig(DisplayConfig& display_config,
