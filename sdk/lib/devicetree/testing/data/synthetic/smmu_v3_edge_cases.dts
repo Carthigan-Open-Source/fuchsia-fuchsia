@@ -1,0 +1,62 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+/dts-v1/;
+
+// Edge cases for ArmDevicetreeSmmuV3Item:
+//  - "combined" before "eventq"/"gerror" takes precedence and leaves gerror_irq zeroed.
+//  - "combined" after "eventq"/"gerror" overrides eventq_irq and clears gerror_irq.
+//  - Invalid/non-SPI IRQ (PPI type = 1, irq.num == 0) is skipped while valid IRQs are kept.
+//  - Undersized < 0x20000 reg frame is rejected (not emitted).
+/ {
+    interrupt-parent = <0x8001>;
+    #address-cells = <0x01>;
+    #size-cells = <0x01>;
+
+    some-interrupt-controller {
+      #interrupt-cells = <0x03>;
+      compatible = "arm,gic-v3";
+      phandle = <0x8001>;
+      interrupt-controller;
+    };
+
+    // "combined" appears before "eventq" and "gerror".
+    test-smmu@10000000 {
+      compatible = "arm,smmu-v3";
+      reg = <0x10000000 0x20000>;
+      interrupt-names = "combined", "eventq", "gerror";
+      interrupts = <0x00 0x60 0x04 0x00 0x4a 0x01 0x00 0x4d 0x01>;
+    };
+
+    // "combined" appears after "eventq" and "gerror".
+    test-smmu@20000000 {
+      compatible = "arm,smmu-v3";
+      reg = <0x20000000 0x20000>;
+      interrupt-names = "eventq", "gerror", "combined";
+      interrupts = <0x00 0x4a 0x01 0x00 0x4d 0x01 0x00 0x61 0x04>;
+    };
+
+    // Invalid (PPI, type 1 -> irq.num == 0) eventq IRQ is skipped; valid gerror SPI is kept.
+    test-smmu@30000000 {
+      compatible = "arm,smmu-v3";
+      reg = <0x30000000 0x20000>;
+      interrupt-names = "eventq", "gerror";
+      interrupts = <0x01 0x05 0x04 0x00 0x50 0x01>;
+    };
+
+    // Undersized 64 KiB reg frame (< 0x20000): must be rejected and omitted.
+    test-smmu@40000000 {
+      compatible = "arm,smmu-v3";
+      reg = <0x40000000 0x10000>;
+    };
+
+    // "combined" with bad trigger flags (0x00 -> irq.flags == 0) is skipped without
+    // clobbering valid separate "eventq" and "gerror" entries.
+    test-smmu@70000000 {
+      compatible = "arm,smmu-v3";
+      reg = <0x70000000 0x20000>;
+      interrupt-names = "combined", "eventq", "gerror";
+      interrupts = <0x00 0x62 0x00 0x00 0x4b 0x01 0x00 0x4e 0x01>;
+    };
+};

@@ -332,6 +332,16 @@ dtb(
 )
 
 dtb(
+    name = "smmu_v3",
+    srcs = ["synthetic/smmu_v3.dts"],
+)
+
+dtb(
+    name = "smmu_v3_edge_cases",
+    srcs = ["synthetic/smmu_v3_edge_cases.dts"],
+)
+
+dtb(
     name = "qcom_msm_watchdog",
     srcs = ["synthetic/qcom_msm_watchdog.dts"],
 )
@@ -417,6 +427,8 @@ host_test_data_files(
         ":smmu_overflow",
         ":smmu_power",
         ":smmu_simple",
+        ":smmu_v3",
+        ":smmu_v3_edge_cases",
     ],
     dest_dir = "test_data/devicetree",
     target_compatible_with = HOST_OS_CONSTRAINTS,
@@ -510,6 +522,8 @@ resource(
         ":smmu_overflow",
         ":smmu_power",
         ":smmu_simple",
+        ":smmu_v3",
+        ":smmu_v3_edge_cases",
     ],
     outputs = ["data/{{source_file_part}}"],
     target_compatible_with = ["@platforms//os:fuchsia"],
