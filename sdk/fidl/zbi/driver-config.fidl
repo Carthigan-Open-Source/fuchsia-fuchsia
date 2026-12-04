@@ -537,6 +537,34 @@ type ArmSmmuV3Flags = bits : uint32 {
     /// The event queue and global error interrupts share one line, which is
     /// described by `eventq_irq`; `gerror_irq` is unused.
     COMBINED_IRQ = 0x1;
+
+    /// The instance has no power when the kernel is entered, and its
+    /// registers must not be accessed until the kernel is told that it has
+    /// been powered.
+    ///
+    /// When `OFF_AT_BOOT` is set without the `EXPECTED_*_VALID` flags, the
+    /// kernel assumes conservative provisional defaults until power-on (and
+    /// probes the hardware once powered).  An unpowered instance cannot have
+    /// active bootloader DMA streams, so `handoff_stream_id_cnt` must be zero
+    /// when `OFF_AT_BOOT` is set (kernels ignore non-zero handoff streams).
+    OFF_AT_BOOT = 0x2;
+
+    /// `expected_stream_id_bits` is valid.  When clear,
+    /// `expected_stream_id_bits` must be zero; kernels reject entries with a
+    /// non-zero inactive value.
+    EXPECTED_STREAM_ID_BITS_VALID = 0x4;
+
+    /// `EXPECTED_ATTR_PERMS_OVR` is valid.  When clear,
+    /// `EXPECTED_ATTR_PERMS_OVR` must be zero; kernels reject entries with a
+    /// non-zero inactive bit.
+    EXPECTED_ATTR_PERMS_OVR_VALID = 0x8;
+
+    /// The value of SMMU_IDR1.ATTR_PERMS_OVR: whether the instance can
+    /// override the privilege attribute of incoming transactions.  Only
+    /// meaningful with `EXPECTED_ATTR_PERMS_OVR_VALID` (must be zero
+    /// otherwise).  See `DcfgArmSmmuV3Driver` for the shared "expected"
+    /// capability semantics.
+    EXPECTED_ATTR_PERMS_OVR = 0x10;
 };
 
 /// The payload of a `ZBI_KERNEL_DRIVER_ARM_SMMU_V3` item is an array of one or
@@ -544,6 +572,16 @@ type ArmSmmuV3Flags = bits : uint32 {
 ///
 /// The payload length is `count * sizeof(zbi_dcfg_arm_smmu_v3_driver_t)`.
 /// At most one `ZBI_KERNEL_DRIVER_ARM_SMMU_V3` item may appear in the ZBI.
+///
+/// The "expected" capability fields (`expected_stream_id_bits`,
+/// `EXPECTED_ATTR_PERMS_OVR`) describe capabilities which the kernel would
+/// otherwise read from the instance's ID registers.  They exist for an
+/// `OFF_AT_BOOT` instance, whose registers cannot be read when the kernel must
+/// first decide which stream IDs exist and which mappings it can enforce.  They
+/// are optional; when omitted on an `OFF_AT_BOOT` instance, the kernel uses
+/// conservative provisional defaults.  The kernel checks any provided expected
+/// capabilities against the hardware once it has power, and an instance which
+/// can do less than was expected of it is a fatal error.
 type DcfgArmSmmuV3Driver = struct {
     /// Base physical address of the SMMU's register frame: register page 0,
     /// which is followed by register page 1.  Each page is 64KB.
@@ -581,6 +619,16 @@ type DcfgArmSmmuV3Driver = struct {
     /// zero.
     handoff_stream_id_cnt uint32;
     handoff_stream_ids array<uint64, KERNEL_DRIVER_SMMU_V3_MAX_HANDOFF_STREAM_IDS>;
+
+    /// The value of SMMU_IDR1.SIDSIZE: the number of stream ID bits the
+    /// instance implements (valid range `0..=32` per ARM IHI 0070 §6.3.2;
+    /// values `33..=63` are architecturally reserved).  Only meaningful when
+    /// `flags` has `EXPECTED_STREAM_ID_BITS_VALID` set; must be zero
+    /// otherwise (kernels reject entries with a non-zero inactive value or an
+    /// out-of-range valid value).  See `DcfgArmSmmuV3Driver` for the shared
+    /// "expected" capability semantics.
+    expected_stream_id_bits uint8;
+    reserved array<uint8, 7>;
 };
 
 const KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS uint32 = 32;

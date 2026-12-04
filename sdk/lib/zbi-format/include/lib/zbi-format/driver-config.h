@@ -568,11 +568,52 @@ typedef uint32_t zbi_arm_smmu_v3_flags_t;
 // described by `eventq_irq`; `gerror_irq` is unused.
 #define ZBI_ARM_SMMU_V3_FLAGS_COMBINED_IRQ ((zbi_arm_smmu_v3_flags_t)((uint32_t)(1u) << 0))
 
+// The instance has no power when the kernel is entered, and its
+// registers must not be accessed until the kernel is told that it has
+// been powered.
+//
+// When `OFF_AT_BOOT` is set without the `EXPECTED_*_VALID` flags, the
+// kernel assumes conservative provisional defaults until power-on (and
+// probes the hardware once powered).  An unpowered instance cannot have
+// active bootloader DMA streams, so `handoff_stream_id_cnt` must be zero
+// when `OFF_AT_BOOT` is set (kernels ignore non-zero handoff streams).
+#define ZBI_ARM_SMMU_V3_FLAGS_OFF_AT_BOOT ((zbi_arm_smmu_v3_flags_t)((uint32_t)(1u) << 1))
+
+// `expected_stream_id_bits` is valid.  When clear,
+// `expected_stream_id_bits` must be zero; kernels reject entries with a
+// non-zero inactive value.
+#define ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_STREAM_ID_BITS_VALID \
+  ((zbi_arm_smmu_v3_flags_t)((uint32_t)(1u) << 2))
+
+// `EXPECTED_ATTR_PERMS_OVR` is valid.  When clear,
+// `EXPECTED_ATTR_PERMS_OVR` must be zero; kernels reject entries with a
+// non-zero inactive bit.
+#define ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_ATTR_PERMS_OVR_VALID \
+  ((zbi_arm_smmu_v3_flags_t)((uint32_t)(1u) << 3))
+
+// The value of SMMU_IDR1.ATTR_PERMS_OVR: whether the instance can
+// override the privilege attribute of incoming transactions.  Only
+// meaningful with `EXPECTED_ATTR_PERMS_OVR_VALID` (must be zero
+// otherwise).  See `DcfgArmSmmuV3Driver` for the shared "expected"
+// capability semantics.
+#define ZBI_ARM_SMMU_V3_FLAGS_EXPECTED_ATTR_PERMS_OVR \
+  ((zbi_arm_smmu_v3_flags_t)((uint32_t)(1u) << 4))
+
 // The payload of a `ZBI_KERNEL_DRIVER_ARM_SMMU_V3` item is an array of one or
 // more `DcfgArmSmmuV3Driver` entries, each describing one Arm SMMUv3 instance.
 //
 // The payload length is `count * sizeof(zbi_dcfg_arm_smmu_v3_driver_t)`.
 // At most one `ZBI_KERNEL_DRIVER_ARM_SMMU_V3` item may appear in the ZBI.
+//
+// The "expected" capability fields (`expected_stream_id_bits`,
+// `EXPECTED_ATTR_PERMS_OVR`) describe capabilities which the kernel would
+// otherwise read from the instance's ID registers.  They exist for an
+// `OFF_AT_BOOT` instance, whose registers cannot be read when the kernel must
+// first decide which stream IDs exist and which mappings it can enforce.  They
+// are optional; when omitted on an `OFF_AT_BOOT` instance, the kernel uses
+// conservative provisional defaults.  The kernel checks any provided expected
+// capabilities against the hardware once it has power, and an instance which
+// can do less than was expected of it is a fatal error.
 typedef struct {
   // Base physical address of the SMMU's register frame: register page 0,
   // which is followed by register page 1.  Each page is 64KB.
@@ -609,6 +650,16 @@ typedef struct {
   // zero.
   uint32_t handoff_stream_id_cnt;
   uint64_t handoff_stream_ids[16];
+
+  // The value of SMMU_IDR1.SIDSIZE: the number of stream ID bits the
+  // instance implements (valid range `0..=32` per ARM IHI 0070 §6.3.2;
+  // values `33..=63` are architecturally reserved).  Only meaningful when
+  // `flags` has `EXPECTED_STREAM_ID_BITS_VALID` set; must be zero
+  // otherwise (kernels reject entries with a non-zero inactive value or an
+  // out-of-range valid value).  See `DcfgArmSmmuV3Driver` for the shared
+  // "expected" capability semantics.
+  uint8_t expected_stream_id_bits;
+  uint8_t reserved[7];
 } zbi_dcfg_arm_smmu_v3_driver_t;
 
 #define ZBI_KERNEL_DRIVER_CPU_ENERGY_MODEL_MAX_OPPS ((uint32_t)(32u))
