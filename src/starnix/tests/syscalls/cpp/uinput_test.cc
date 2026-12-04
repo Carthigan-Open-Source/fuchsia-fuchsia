@@ -441,4 +441,58 @@ TEST_F(UinputTest, WriteEVABS) {
   EXPECT_TRUE(test_helper::WaitForDevicesRemoved(ls_before));
 }
 
+TEST_F(UinputTest, VirtualKeyboardNavigationKeys) {
+  constexpr uint16_t kKeys[] = {KEY_BACK, KEY_APPSELECT, KEY_FULL_SCREEN, KEY_ASSISTANT};
+  ASSERT_EQ(ioctl(uinput_fd_.get(), UI_SET_EVBIT, EV_KEY), 0) << strerror(errno);
+  for (uint16_t key : kKeys) {
+    ASSERT_EQ(ioctl(uinput_fd_.get(), UI_SET_KEYBIT, key), 0) << strerror(errno);
+  }
+
+  uinput_setup usetup{
+      .id = {.bustype = BUS_VIRTUAL, .vendor = 0, .product = 0, .version = 0},
+      .name = "NavigationKeyboard-test",
+  };
+  ASSERT_EQ(ioctl(uinput_fd_.get(), UI_DEV_SETUP, &usetup), 0) << strerror(errno);
+
+  auto ls_before = test_helper::ListDirectory("/dev/input").value_or(std::set<std::string>{});
+  ASSERT_EQ(ioctl(uinput_fd_.get(), UI_DEV_CREATE), 0) << strerror(errno);
+
+  auto diff = test_helper::WaitForDevice(ls_before);
+  ASSERT_EQ(diff.size(), 1u);
+
+  {
+    auto event_fd = fbl::unique_fd(open(("/dev/input/" + diff[0]).c_str(), O_RDONLY));
+    ASSERT_TRUE(event_fd.is_valid()) << strerror(errno);
+
+    uint8_t key_bits[(KEY_MAX / 8) + 1] = {};
+    ASSERT_GE(ioctl(event_fd.get(), EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits), 0)
+        << strerror(errno);
+    for (uint16_t key : kKeys) {
+      EXPECT_NE(static_cast<unsigned int>(key_bits[key / 8]) & (1u << (key % 8u)), 0u)
+          << "missing key bit " << key;
+    }
+  }
+
+  const timeval t = {.tv_sec = 0, .tv_usec = 0};
+  const input_event syn = {.time = t, .type = EV_SYN, .code = SYN_REPORT, .value = 0};
+  for (uint16_t key : kKeys) {
+    input_event press = {.time = t, .type = EV_KEY, .code = key, .value = 1};
+    input_event release = {.time = t, .type = EV_KEY, .code = key, .value = 0};
+
+    EXPECT_EQ(write(uinput_fd_.get(), &press, sizeof(press)), static_cast<ssize_t>(sizeof(press)))
+        << strerror(errno);
+    EXPECT_EQ(write(uinput_fd_.get(), &syn, sizeof(syn)), static_cast<ssize_t>(sizeof(syn)))
+        << strerror(errno);
+    EXPECT_EQ(write(uinput_fd_.get(), &release, sizeof(release)),
+              static_cast<ssize_t>(sizeof(release)))
+        << strerror(errno);
+    EXPECT_EQ(write(uinput_fd_.get(), &syn, sizeof(syn)), static_cast<ssize_t>(sizeof(syn)))
+        << strerror(errno);
+  }
+
+  EXPECT_EQ(ioctl(uinput_fd_.get(), UI_DEV_DESTROY), 0) << strerror(errno);
+  uinput_fd_.reset();
+  EXPECT_TRUE(test_helper::WaitForDevicesRemoved(ls_before));
+}
+
 }  // namespace

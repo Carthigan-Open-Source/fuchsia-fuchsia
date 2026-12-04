@@ -238,7 +238,7 @@ fn init_key_map() -> KeyMap {
     // m.insert(uapi::KEY_MAIL,);
     // m.insert(uapi::KEY_BOOKMARKS,);
     // m.insert(uapi::KEY_COMPUTER,);
-    // m.insert(uapi::KEY_BACK,);
+    m.insert(uapi::KEY_BACK, Key::AcBack);
     // m.insert(uapi::KEY_FORWARD,);
     // m.insert(uapi::KEY_CLOSECD,);
     // m.insert(uapi::KEY_EJECTCD,);
@@ -347,7 +347,7 @@ fn init_key_map() -> KeyMap {
     // m.insert(uapi::KEY_TITLE,);
     // m.insert(uapi::KEY_SUBTITLE,);
     // m.insert(uapi::KEY_ANGLE,);
-    // m.insert(uapi::KEY_FULL_SCREEN,);
+    m.insert(uapi::KEY_FULL_SCREEN, Key::AcFullScreenView);
     // m.insert(uapi::KEY_ZOOM,);
     // m.insert(uapi::KEY_MODE,);
     // m.insert(uapi::KEY_KEYBOARD,);
@@ -497,10 +497,10 @@ fn init_key_map() -> KeyMap {
     // m.insert(uapi::KEY_TASKMANAGER,);
     // m.insert(uapi::KEY_JOURNAL,);
     // m.insert(uapi::KEY_CONTROLPANEL,);
-    // m.insert(uapi::KEY_APPSELECT,);
+    m.insert(uapi::KEY_APPSELECT, Key::AcSelectTaskApplication);
     // m.insert(uapi::KEY_SCREENSAVER,);
     // m.insert(uapi::KEY_VOICECOMMAND,);
-    // m.insert(uapi::KEY_ASSISTANT,);
+    m.insert(uapi::KEY_ASSISTANT, Key::Assistant);
     // m.insert(uapi::KEY_KBD_LAYOUT_NEXT,);
     // m.insert(uapi::KEY_EMOJI_PICKER,);
     // m.insert(uapi::KEY_DICTATE,);
@@ -739,5 +739,19 @@ mod keymap_tests {
         }
 
         assert_eq!(kcs.len(), 0, "{:?}", kcs);
+    }
+
+    #[test]
+    fn navigation_and_action_keys_round_trip() {
+        let km = init_key_map();
+        for (linux_key, fuchsia_key) in [
+            (uapi::KEY_BACK, Key::AcBack),
+            (uapi::KEY_APPSELECT, Key::AcSelectTaskApplication),
+            (uapi::KEY_FULL_SCREEN, Key::AcFullScreenView),
+            (uapi::KEY_ASSISTANT, Key::Assistant),
+        ] {
+            assert_eq!(km.linux_keycode_to_fuchsia_input_key(linux_key), fuchsia_key);
+            assert_eq!(km.fuchsia_input_key_to_linux_keycode(fuchsia_key), linux_key);
+        }
     }
 }

@@ -258,16 +258,16 @@ impl InputDeviceRegistry {
         metadata: SyntheticDeviceMetadata,
     ) -> Result<InputDevice, Error> {
         let (device_information, transport_metadata) = metadata.into_parts();
-        // Generate a `Vec` of all known keys.
-        // * Because there is no direct way to iterate over enum values, we iterate
-        //   over the values corresponding to `Key::A` and `Key::MediaVolumeDecrement`.
-        // * Some values in the range have no corresponding enum value. For example,
-        //   the value 0x00070065 sits between `NonUsBackslash` (0x00070064), and
-        //   `KeypadEquals` (0x00070067). Such primitives are removed by `filter_map()`.
+        // Generate a `Vec` of all standard `Key` values across the USB HID Keyboard (`0x0007`),
+        // Consumer (`0x000c`), and Fuchsia-defined (`0xffff`) usage pages, skipping sparse gaps via
+        // `filter_map()`. Endpoints are numeric min/max values because `keys.fidl` is not declared
+        // in ascending numeric order. Unstable test-only `UNKNOWN_*` keys are excluded.
         //
-        // TODO(https://fxbug.dev/42059900): Extend to include all values of the Key enum.
-        let all_keys: Vec<Key> = (Key::A.into_primitive()
-            ..=Key::MediaVolumeDecrement.into_primitive())
+        // TODO(https://fxbug.dev/42059900): Replace hardcoded range bounds once `Key` exposes all
+        // variants directly (and decide whether to include test-only `UNKNOWN_*` variants).
+        let all_keys: Vec<Key> = (Key::A.into_primitive()..=Key::RightMeta.into_primitive())
+            .chain(Key::BrightnessDown.into_primitive()..=Key::AcFullScreenView.into_primitive())
+            .chain(Key::Assistant.into_primitive()..=Key::Sleep.into_primitive())
             .filter_map(Key::from_primitive)
             .collect();
         self.add_device(
@@ -432,8 +432,9 @@ mod tests {
         InputDeviceRegistryMarker, InputDeviceRegistryRegisterSyntheticDeviceResponse,
         InputDeviceRegistryRequest, RegisterSyntheticDeviceError,
     };
-    use fidl_fuchsia_input_report::InputReportsReaderV2Marker;
+    use fidl_fuchsia_input_report::{InputReportsReaderV2Marker, KEYBOARD_MAX_NUM_KEYS};
     use futures::{FutureExt as _, StreamExt};
+    use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
     use test_case::test_case;
 
@@ -1613,13 +1614,18 @@ mod tests {
                     let descriptor =
                         device_proxy.get_descriptor().await.expect("sm get_descriptor");
                     assert_eq!(descriptor.device_information, Some(custom_info.clone()));
+                    let keys3 = descriptor
+                        .keyboard
+                        .and_then(|k| k.input)
+                        .and_then(|i| i.keys3)
+                        .expect("keyboard keys3");
                     responder
                         .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
                             device_id: Some(77),
                             ..Default::default()
                         }))
                         .unwrap();
-                    device_proxy
+                    (device_proxy, keys3)
                 }
                 _ => panic!("unexpected request"),
             }
@@ -1636,20 +1642,47 @@ mod tests {
                     let descriptor =
                         device_proxy.get_descriptor().await.expect("starnix get_descriptor");
                     assert_eq!(descriptor.device_information, Some(custom_info.clone()));
+                    let keys3 = descriptor
+                        .keyboard
+                        .and_then(|k| k.input)
+                        .and_then(|i| i.keys3)
+                        .expect("starnix keyboard keys3");
                     responder
                         .send(Ok(&InputDeviceRegistryRegisterSyntheticDeviceResponse {
                             device_id: Some(88),
                             ..Default::default()
                         }))
                         .unwrap();
-                    device_proxy
+                    (device_proxy, keys3)
                 }
                 _ => panic!("unexpected request"),
             }
         };
 
-        let (add_res, _sm_device_proxy, _starnix_device_proxy) =
+        let (add_res, (_sm_device_proxy, sm_keys3), (_starnix_device_proxy, starnix_keys3)) =
             futures::join!(add_device_fut, scene_manager_fake, starnix_fake);
+        assert_eq!(starnix_keys3, sm_keys3);
+        assert!(sm_keys3.len() <= KEYBOARD_MAX_NUM_KEYS as usize);
+        let unique_keys: HashSet<Key> = sm_keys3.iter().copied().collect();
+        assert_eq!(unique_keys.len(), sm_keys3.len(), "duplicate keys in keyboard keys3");
+        assert!(!unique_keys.contains(&Key::Unknown));
+        assert!(!unique_keys.contains(&Key::Unknown0055));
+        for legacy in (Key::A.into_primitive()..=Key::MediaVolumeDecrement.into_primitive())
+            .filter_map(Key::from_primitive)
+        {
+            assert!(unique_keys.contains(&legacy), "dropped legacy {legacy:?} from keyboard keys3");
+        }
+        for added in [
+            Key::AcBack,
+            Key::AcRefresh,
+            Key::AcSelectTaskApplication,
+            Key::AcFullScreenView,
+            Key::Assistant,
+            Key::Power,
+            Key::Sleep,
+        ] {
+            assert!(unique_keys.contains(&added), "missing {added:?} in keyboard keys3");
+        }
         let input_device = add_res.expect("add_device should succeed");
         assert_eq!(input_device.device_id, 77);
 
