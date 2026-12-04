@@ -109,7 +109,7 @@ void ContextManagerLoop(std::string_view dir, test_helper::Poker ready) {
 // Returns a value that on destruction kills the process.
 auto ScopedContextManagerProcess(
     std::string_view dir,
-    std::string_view label = "test_u:test_r:binder_context_manager_test_t:s0") {
+    std::string_view label = "test_u:test_r:test_binder_context_manager_t:s0") {
   test_helper::Rendezvous ready = test_helper::MakeRendezvous();
   auto fork_helper = std::make_unique<test_helper::ForkHelper>();
   fork_helper->OnlyWaitForForkedChildren();
@@ -138,23 +138,24 @@ class BinderTest : public ::testing::Test {
   test_helper::ScopedTempDir temp_dir_;
 
   // Runs a domain transition test fixture where:
-  // 1. A target process starts as `binder_context_manager_t`, opens `/dev/binder`, registers as
-  //    the context manager (accepting FDs), and then transitions its security domain to
-  //    `binder_service_provider_t`.
-  // 2. A client process runs as `binder_target_domain_transition_client_t`, opens `/dev/binder`,
-  //    and executes `client_behavior` with its binder descriptor.
+  // 1. A target process starts as `test_binder_service_manager_t`, opens `/dev/binder`,
+  //    registers as the context manager (accepting FDs), and then transitions its security
+  //    domain to `test_binder_service_provider_t`.
+  // 2. A client process runs as `test_binder_target_domain_transition_client_t`, opens
+  //    `/dev/binder`, and executes `client_behavior` with its binder descriptor.
   //
-  // The policy allows `binder_target_domain_transition_client_t` to interact with
-  // `binder_context_manager_t` but disallows interacting with `binder_service_provider_t`.
-  // This allows verifying that binder operations evaluate permissions against the target's
-  // open-time cached credentials rather than its post-transition credentials.
+  // The policy allows `test_binder_target_domain_transition_client_t` to interact with
+  // `test_binder_service_manager_t` but disallows interacting with
+  // `test_binder_service_provider_t`. This allows verifying that binder operations evaluate
+  // permissions against the target's open-time cached credentials rather than its post-transition
+  // credentials.
   template <typename F>
   void RunTargetDomainTransitionTest(F&& client_behavior) {
     auto enforce = ScopedEnforcement::SetEnforcing();
 
-    const char* kTargetInitialLabel = "test_u:test_r:binder_context_manager_t:s0";
-    const char* kTargetPostTransitionLabel = "test_u:test_r:binder_service_provider_t:s0";
-    const char* kClientLabel = "test_u:test_r:binder_target_domain_transition_client_t:s0";
+    const char* kTargetInitialLabel = "test_u:test_r:test_binder_service_manager_t:s0";
+    const char* kTargetPostTransitionLabel = "test_u:test_r:test_binder_service_provider_t:s0";
+    const char* kClientLabel = "test_u:test_r:test_binder_target_domain_transition_client_t:s0";
 
     test_helper::Rendezvous ready = test_helper::MakeRendezvous();
     test_helper::Rendezvous done = test_helper::MakeRendezvous();
@@ -199,7 +200,7 @@ TEST_F(BinderTest, OpenBinderNoTestDomain) {
 // Test opening binder from the test domain.
 TEST_F(BinderTest, OpenBinderWithTestDomain) {
   auto enforce = ScopedEnforcement::SetEnforcing();
-  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:binder_open_test_t:s0", [&] {
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_binder_open_t:s0", [&] {
     fbl::unique_fd binder = OpenBinder(temp_dir_.path());
     EXPECT_TRUE(binder) << strerror(errno);
   }));
@@ -222,8 +223,8 @@ TEST_P(ContextManagerPermission, BecomeServiceManager) {
 }
 
 const auto kContextManagerPermissionValues =
-    ::testing::Values("test_u:test_r:binder_context_manager_test_t:s0",
-                      "test_u:test_r:binder_no_context_manager_test_t:s0");
+    ::testing::Values("test_u:test_r:test_binder_context_manager_t:s0",
+                      "test_u:test_r:test_binder_no_context_manager_t:s0");
 INSTANTIATE_TEST_SUITE_P(BinderTest, ContextManagerPermission, kContextManagerPermissionValues);
 
 class CallPermission : public BinderTest, public testing::WithParamInterface<std::string_view> {};
@@ -275,7 +276,7 @@ TEST_P(CallPermission, DoCall) {
 }
 
 const auto kCallPermissionValues = ::testing::Values(
-    "test_u:test_r:binder_ioctl_call_test_t:s0", "test_u:test_r:binder_ioctl_no_call_test_t:s0");
+    "test_u:test_r:test_binder_ioctl_call_t:s0", "test_u:test_r:test_binder_ioctl_no_call_t:s0");
 INSTANTIATE_TEST_SUITE_P(BinderTest, CallPermission, kCallPermissionValues);
 
 class Impersonation
@@ -288,8 +289,8 @@ TEST_P(Impersonation, ImpersonateViaTransition) {
   bool expect_success = cpp23::contains(pretransition_label, "_allow_") &&
                         cpp23::contains(posttransition_label, "_allow_");
 
-  auto context_manager =
-      ScopedContextManagerProcess(temp_dir_.path(), "test_u:test_r:binder_context_manager_t:s0");
+  auto context_manager = ScopedContextManagerProcess(
+      temp_dir_.path(), "test_u:test_r:test_binder_service_manager_t:s0");
 
   ASSERT_TRUE(RunSubprocessAs(pretransition_label, [&]() {
     auto fd_and_mapping = OpenBinderAndMap(temp_dir_.path());
@@ -380,10 +381,11 @@ TEST_P(Impersonation, ImpersonateViaTransition) {
 }
 
 const auto kImpersonatePermissionValues = ::testing::Combine(
-    ::testing::Values("test_u:test_r:binder_impersonation_allow_call_pretransition_t:s0",
-                      "test_u:test_r:binder_impersonation_deny_call_pretransition_t:s0"),
-    ::testing::Values("test_u:test_r:binder_impersonation_allow_impersonate_posttransition_t:s0",
-                      "test_u:test_r:binder_impersonation_deny_impersonate_posttransition_t:s0"));
+    ::testing::Values("test_u:test_r:test_binder_impersonation_allow_call_pretransition_t:s0",
+                      "test_u:test_r:test_binder_impersonation_deny_call_pretransition_t:s0"),
+    ::testing::Values(
+        "test_u:test_r:test_binder_impersonation_allow_impersonate_posttransition_t:s0",
+        "test_u:test_r:test_binder_impersonation_deny_impersonate_posttransition_t:s0"));
 INSTANTIATE_TEST_SUITE_P(BinderTest, Impersonation, kImpersonatePermissionValues);
 
 // Sends a one-way transaction and reads driver return protocol commands until completion or
@@ -507,22 +509,23 @@ TEST_F(BinderTest, TargetUsesCachedSidTransferFile) {
 class WithSEStarnix : public WithOrWithoutSEStarnix {
  public:
   pid_t SpawnManager(test_helper::ForkHelper& fork_helper, fit::closure manager_behavior) override {
-    return RunInForkedProcessWithLabel(fork_helper, "test_u:test_r:binder_context_manager_t:s0",
-                                       std::move(manager_behavior));
+    return RunInForkedProcessWithLabel(
+        fork_helper, "test_u:test_r:test_binder_service_manager_t:s0", std::move(manager_behavior));
   }
   pid_t SpawnProvider(test_helper::ForkHelper& fork_helper,
                       fit::closure provider_behavior) override {
-    return RunInForkedProcessWithLabel(fork_helper, "test_u:test_r:binder_service_provider_t:s0",
+    return RunInForkedProcessWithLabel(fork_helper,
+                                       "test_u:test_r:test_binder_service_provider_t:s0",
                                        std::move(provider_behavior));
   }
   pid_t SpawnClient(test_helper::ForkHelper& fork_helper, fit::closure client_behavior) override {
-    return RunInForkedProcessWithLabel(fork_helper, "test_u:test_r:binder_service_client_t:s0",
+    return RunInForkedProcessWithLabel(fork_helper, "test_u:test_r:test_binder_service_client_t:s0",
                                        std::move(client_behavior));
   }
   void ValidateClientSecctxSeenByProvider(std::string_view secctx) override {
     // TODO(nathaniel): SELinux Test Suite uses functions from selinux/context.h for this
     // comparison; do we want to be that orthodox?
-    ASSERT_STREQ(std::string(secctx).data(), "test_u:test_r:binder_service_client_t:s0");
+    ASSERT_STREQ(std::string(secctx).data(), "test_u:test_r:test_binder_service_client_t:s0");
   }
   bool SkipEntirely() override { return false; }
 
