@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! Allocator delegating VMO allocation and deletion to an external `fuchsia.hardware.sysmem.Heap`
-//! driver registered via `fuchsia.hardware.sysmem.Sysmem.RegisterHeap`.
+//! driver registered via `fuchsia.hardware.sysmem.Sysmem.RegisterHeap` or `RegisterHeapV2`.
 
 use crate::memory_allocator::{
     DestroyCallbacks, MemoryAllocator, MemoryAllocatorOwner, next_allocator_id,

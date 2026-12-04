@@ -15,7 +15,8 @@ using zx;
 ///
 /// Security model:
 /// This protocol confers high privilege and trusts connected clients:
-/// - `RegisterHeap` allows a client to back allocations for a heap type.
+/// - `RegisterHeap` / `RegisterHeapV2` allow a client to back allocations for a
+///   heap type.
 /// - `RegisterSecureMem` allows a client to specify physical address ranges for
 ///   which sysmem will mint physical VMOs using its MMIO resource capability.
 ///
@@ -33,6 +34,31 @@ closed protocol Sysmem {
     strict RegisterHeap(resource struct {
         heap uint64;
         heap_connection client_end:Heap;
+    });
+
+    /// Same as `RegisterHeap`, but names the heap with a
+    /// [`fuchsia.sysmem2/Heap`] instead of a `fuchsia.sysmem/HeapType` value.
+    ///
+    /// This lets a driver register a heap whose `heap_type` is a bind string
+    /// that has no `fuchsia.sysmem/HeapType` equivalent, for example a heap
+    /// type defined in a board-specific bind library.
+    ///
+    /// `heap` (with both a non-empty `heap.heap_type` and `heap.id`) and
+    /// `heap_connection` must be set, or the `Sysmem` channel is closed with
+    /// `ZX_ERR_INVALID_ARGS`. Attempting to register the system RAM heap closes
+    /// the `Sysmem` channel with `ZX_ERR_ACCESS_DENIED`. Attempting to register
+    /// a secure heap closes `heap_connection` (leaving `Sysmem` open).
+    ///
+    /// Only drivers that legitimately implement an external sysmem heap should
+    /// call this method.
+    strict RegisterHeapV2(resource table {
+        /// The heap identity to register. Must be set, with both a non-empty
+        /// `heap_type` and `id`.
+        1: heap fuchsia.sysmem2.Heap;
+
+        /// The client end of a FIDL connection serving
+        /// [`fuchsia.hardware.sysmem/Heap`]. Must be set.
+        2: heap_connection client_end:Heap;
     });
 
     /// Takes the client end of a FIDL connection that'll serve

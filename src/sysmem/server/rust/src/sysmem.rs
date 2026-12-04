@@ -636,8 +636,8 @@ impl Sysmem {
     ///
     /// `fuchsia.hardware.sysmem.Sysmem` is a privileged backend registration protocol used ONLY by
     /// the securemem driver (`RegisterSecureMem` / `UnregisterSecureMem`) and by external heap
-    /// drivers such as goldfish (`RegisterHeap`). Normal sysmem clients (including almost all
-    /// drivers) use `fuchsia.sysmem2.Allocator` instead.
+    /// drivers such as goldfish (`RegisterHeap` / `RegisterHeapV2`). Normal sysmem clients
+    /// (including almost all drivers) use `fuchsia.sysmem2.Allocator` instead.
     ///
     /// Security model: callers with access to `fuchsia.hardware.sysmem.Sysmem` are trusted. Access
     /// control is enforced via Component Framework capability routing (only drivers that
@@ -685,6 +685,22 @@ impl Sysmem {
                         break;
                     }
                 }
+                fhw_sysmem::SysmemRequest::RegisterHeapV2 { payload, control_handle } => {
+                    let (Some(heap), Some(heap_connection)) =
+                        (payload.heap, payload.heap_connection)
+                    else {
+                        log::warn!("RegisterHeapV2 requires heap and heap_connection");
+                        control_handle.shutdown_with_epitaph(zx::Status::INVALID_ARGS);
+                        break;
+                    };
+                    if let Err(status) =
+                        Self::register_heap_internal(&sysmem, heap, heap_connection)
+                    {
+                        log::warn!("RegisterHeapV2 failed: {status}");
+                        control_handle.shutdown_with_epitaph(status);
+                        break;
+                    }
+                }
                 fhw_sysmem::SysmemRequest::RegisterSecureMem {
                     secure_mem_connection,
                     control_handle,
@@ -714,16 +730,21 @@ impl Sysmem {
         heap: fsysmem2::Heap,
         heap_connection: ClientEnd<fhw_sysmem::HeapMarker>,
     ) -> Result<(), zx::Status> {
-        if heap.heap_type.as_deref() == Some(sysmem_heap::HEAP_TYPE_SYSTEM_RAM) {
+        let Some(heap_key) = HeapKey::try_from_heap(&heap) else {
+            log::warn!("RegisterHeapInternal requires heap_type and id");
+            return Err(zx::Status::INVALID_ARGS);
+        };
+        if heap_key.heap_type().is_empty() {
+            log::warn!("RegisterHeapInternal requires non-empty heap_type");
+            return Err(zx::Status::INVALID_ARGS);
+        }
+        if heap_key.heap_type() == sysmem_heap::HEAP_TYPE_SYSTEM_RAM {
             log::error!(
                 "RegisterHeapInternal attempt to register system ram heap denied: id: {}",
-                heap.id.unwrap_or(0)
+                heap_key.id()
             );
             return Err(zx::Status::ACCESS_DENIED);
         }
-        let Some(heap_key) = HeapKey::try_from_heap(&heap) else {
-            return Err(zx::Status::INVALID_ARGS);
-        };
 
         let weak_sysmem = Rc::downgrade(sysmem);
         sysmem.borrow().scope.spawn_local(async move {
@@ -1706,6 +1727,9 @@ impl SysmemHost for Sysmem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use fake_bti::FakeBti;
     use fidl::encoding::ProxyChannelBox as _;
@@ -3570,5 +3594,242 @@ mod tests {
                 .is_some_and(|a| Rc::ptr_eq(a, &alloc2_ptr)),
             "closing stale heap1 channel must not evict replacement heap2"
         );
+    }
+
+    #[fuchsia::test]
+    async fn hardware_sysmem_register_heap_v2_custom_heap_type_allocates() {
+        const MAX_POLL_ATTEMPTS: usize = 500;
+
+        let env = TestSysmem::new();
+        let (hw_proxy, hw_stream) = create_proxy_and_stream::<fhw_sysmem::SysmemMarker>();
+        Sysmem::spawn_hardware_sysmem_server(Rc::clone(&env.sysmem), hw_stream);
+
+        // A bind-string heap type with no `fuchsia.sysmem/HeapType` equivalent.
+        let heap = sysmem_version::make_heap("fuchsia.test.heap.v2", 7);
+        let heap_key = HeapKey::try_from_heap(&heap).unwrap();
+        let (heap_client, heap_server) = create_endpoints::<fhw_sysmem::HeapMarker>();
+        let deleted = Arc::new(AtomicBool::new(false));
+        let deleted_clone = Arc::clone(&deleted);
+
+        // Serve mock `Heap` on a dedicated thread because `ExternalMemoryAllocator` uses
+        // synchronous FIDL calls on sysmem's single-threaded `LocalExecutor`.
+        let heap_thread = std::thread::spawn(move || {
+            let mut exec = fasync::LocalExecutor::default();
+            exec.run_singlethreaded(async move {
+                let (mut stream, control) = heap_server.into_stream_and_control_handle();
+                let props = fhw_sysmem::HeapProperties {
+                    coherency_domain_support: Some(fhw_sysmem::CoherencyDomainSupport {
+                        cpu_supported: Some(false),
+                        ram_supported: Some(true),
+                        inaccessible_supported: Some(false),
+                        ..Default::default()
+                    }),
+                    need_clear: Some(false),
+                    need_flush: Some(false),
+                    ..Default::default()
+                };
+                control.send_on_register(&props).unwrap();
+                while let Some(Ok(req)) = stream.next().await {
+                    match req {
+                        fhw_sysmem::HeapRequest::AllocateVmo { size, responder, .. } => {
+                            let vmo = zx::Vmo::create(size).unwrap();
+                            responder.send(Ok(vmo)).unwrap();
+                        }
+                        fhw_sysmem::HeapRequest::DeleteVmo { vmo, responder, .. } => {
+                            drop(vmo);
+                            responder.send().unwrap();
+                            deleted_clone.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            });
+        });
+
+        hw_proxy
+            .register_heap_v2(fhw_sysmem::SysmemRegisterHeapV2Request {
+                heap: Some(heap.clone()),
+                heap_connection: Some(heap_client),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Wait until `OnRegister` is processed and the external allocator is installed.
+        for _ in 0..MAX_POLL_ATTEMPTS {
+            if env.sysmem.borrow().allocators.contains_key(&heap_key) {
+                break;
+            }
+            yield_briefly().await;
+        }
+        assert!(
+            env.sysmem.borrow().allocators.contains_key(&heap_key),
+            "expected RegisterHeapV2 external allocator to be installed"
+        );
+
+        {
+            let coll_proxy = env.allocate_non_shared();
+            coll_proxy
+                .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                    constraints: Some(fsysmem2::BufferCollectionConstraints {
+                        min_buffer_count: Some(1),
+                        usage: Some(fsysmem2::BufferUsage {
+                            cpu: Some(fsysmem2::CPU_USAGE_READ),
+                            ..Default::default()
+                        }),
+                        buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                            min_size_bytes: Some(u64::from(zx::system_get_page_size())),
+                            cpu_domain_supported: Some(false),
+                            ram_domain_supported: Some(true),
+                            permitted_heaps: Some(vec![heap.clone()]),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let resp = coll_proxy.wait_for_all_buffers_allocated().await.unwrap().unwrap();
+            let info = resp.buffer_collection_info.unwrap();
+            assert_eq!(info.buffers.as_ref().unwrap().len(), 1);
+            assert_eq!(
+                info.settings.as_ref().unwrap().buffer_settings.as_ref().unwrap().heap.as_ref(),
+                Some(&heap)
+            );
+
+            coll_proxy.release().unwrap();
+        }
+
+        // Sysmem deletes the buffer via `Heap.DeleteVmo` once the collection and VMO handles drop.
+        for _ in 0..MAX_POLL_ATTEMPTS {
+            if deleted.load(Ordering::Acquire) {
+                break;
+            }
+            yield_briefly().await;
+        }
+        assert!(
+            deleted.load(Ordering::Acquire),
+            "expected Heap.DeleteVmo to be called after buffer release"
+        );
+
+        drop(hw_proxy);
+        drop(env);
+        // Yield so the local executor drops the cancelled peer-closed watcher task that holds the
+        // `Heap` client channel, allowing `heap_thread` to observe peer closure and exit.
+        yield_briefly().await;
+        heap_thread.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn hardware_sysmem_register_heap_v2_rejects_invalid_requests() {
+        let cases: &[(&str, Option<fsysmem2::Heap>, bool, zx::Status)] = &[
+            ("missing heap", None, true, zx::Status::INVALID_ARGS),
+            (
+                "missing heap_connection",
+                Some(sysmem_version::make_heap("fuchsia.test.heap.v2", 7)),
+                false,
+                zx::Status::INVALID_ARGS,
+            ),
+            (
+                "missing id",
+                Some(fsysmem2::Heap {
+                    heap_type: Some("fuchsia.test.heap.v2".to_string()),
+                    ..Default::default()
+                }),
+                true,
+                zx::Status::INVALID_ARGS,
+            ),
+            (
+                "missing heap_type",
+                Some(fsysmem2::Heap { id: Some(0), ..Default::default() }),
+                true,
+                zx::Status::INVALID_ARGS,
+            ),
+            (
+                "empty heap_type",
+                Some(sysmem_version::make_heap("", 0)),
+                true,
+                zx::Status::INVALID_ARGS,
+            ),
+            (
+                "system ram heap",
+                Some(sysmem_version::make_heap(sysmem_heap::HEAP_TYPE_SYSTEM_RAM, 0)),
+                true,
+                zx::Status::ACCESS_DENIED,
+            ),
+        ];
+
+        for &(label, ref heap, include_connection, expected_status) in cases {
+            let env = TestSysmem::new();
+            let (hw_proxy, hw_stream) = create_proxy_and_stream::<fhw_sysmem::SysmemMarker>();
+            Sysmem::spawn_hardware_sysmem_server(Rc::clone(&env.sysmem), hw_stream);
+
+            let (_heap_server, heap_connection) = if include_connection {
+                let (client, server) = create_endpoints::<fhw_sysmem::HeapMarker>();
+                (Some(server), Some(client))
+            } else {
+                (None, None)
+            };
+
+            hw_proxy
+                .register_heap_v2(fhw_sysmem::SysmemRegisterHeapV2Request {
+                    heap: heap.clone(),
+                    heap_connection,
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let mut events = hw_proxy.take_event_stream();
+            match events.next().await {
+                Some(Err(fidl::Error::ClientChannelClosed {
+                    epitaph: fidl::Epitaph::Explicit(Err(status)),
+                    ..
+                })) => {
+                    assert_eq!(status, expected_status, "case '{label}'");
+                }
+                other => {
+                    panic!("case '{label}': expected {expected_status} epitaph, got {other:?}")
+                }
+            }
+        }
+    }
+
+    #[fuchsia::test]
+    async fn hardware_sysmem_register_heap_v2_secure_heap_denied() {
+        let env = TestSysmem::new();
+        let heap = sysmem_version::make_heap("amlogic_secure", 0);
+        env.sysmem.borrow_mut().add_secure_allocator_id_for_testing(heap.clone());
+
+        let (hw_proxy, hw_stream) = create_proxy_and_stream::<fhw_sysmem::SysmemMarker>();
+        Sysmem::spawn_hardware_sysmem_server(Rc::clone(&env.sysmem), hw_stream);
+
+        let (heap_client, heap_server) = create_endpoints::<fhw_sysmem::HeapMarker>();
+        hw_proxy
+            .register_heap_v2(fhw_sysmem::SysmemRegisterHeapV2Request {
+                heap: Some(heap.clone()),
+                heap_connection: Some(heap_client),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut stream = heap_server.into_stream();
+        stream
+            .control_handle()
+            .send_on_register(&fhw_sysmem::HeapProperties {
+                coherency_domain_support: Some(fhw_sysmem::CoherencyDomainSupport {
+                    cpu_supported: Some(false),
+                    ram_supported: Some(false),
+                    inaccessible_supported: Some(true),
+                    ..Default::default()
+                }),
+                need_clear: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        // Sysmem must reject and close the Heap channel once `OnRegister` is processed, while
+        // leaving the `Sysmem` channel open.
+        assert!(stream.next().await.is_none());
+        assert!(!hw_proxy.is_closed());
+        assert!(!env.sysmem.borrow().is_allocator_present_for_testing(&heap));
+        assert!(env.sysmem.borrow().is_secure_allocator_present_for_testing(&heap));
     }
 }
