@@ -4,16 +4,26 @@
 
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/vfs.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
+#include <string>
+#include <utility>
 
+#include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
+#include <linux/capability.h>
 #include <linux/fs.h>
 #include <linux/fsverity.h>
 
+#include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
+#include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 constexpr uint32_t kMinfs = 0x6e694d21;
@@ -469,6 +479,342 @@ TEST_F(FsverityTest, EnableVerity) {
     ASSERT_EQ(fd, -1);
     ASSERT_EQ(errno, EACCES);
   }
+}
+
+constexpr uid_t kUnprivilegedUid = 1000;
+constexpr gid_t kUnprivilegedGid = 1000;
+constexpr uid_t kGroupReaderUid = 2000;
+
+fsverity_enable_arg DefaultEnableArg() {
+  return fsverity_enable_arg{
+      .version = 1,
+      .hash_algorithm = FS_VERITY_HASH_ALG_SHA256,
+      .block_size = 4096,
+  };
+}
+
+std::string GetFsverityTestBaseDir() {
+  const char *mutable_storage = getenv("MUTABLE_STORAGE");
+  if (mutable_storage != nullptr && *mutable_storage != '\0') {
+    return mutable_storage;
+  }
+  return test_helper::get_tmp_path();
+}
+
+class FsverityAccessTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_THAT(chmod(temp_dir_.path().c_str(), 0755), SyscallSucceeds());
+
+    // Probe whether the test filesystem supports FS_IOC_ENABLE_VERITY.
+    std::string probe_path = temp_dir_.path() + "/probe";
+    ASSERT_NO_FATAL_FAILURE(CreateRegularFile(probe_path));
+
+    struct statfs64 fs = {};
+    ASSERT_THAT(statfs64(probe_path.c_str(), &fs), SyscallSucceeds());
+    bool is_minfs = std::cmp_equal(fs.f_type, kMinfs);
+
+    fbl::unique_fd probe_fd(open(probe_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(probe_fd.is_valid()) << strerror(errno);
+    fsverity_enable_arg arg = DefaultEnableArg();
+    int res = ioctl(probe_fd.get(), FS_IOC_ENABLE_VERITY, &arg);
+    int saved_errno = errno;
+    probe_fd.reset();
+    ASSERT_THAT(unlink(probe_path.c_str()), SyscallSucceeds());
+
+    if (res == 0) {
+      supports_fsverity_ = true;
+    } else if (!test_helper::IsStarnix() && (saved_errno == ENOTTY || saved_errno == EOPNOTSUPP)) {
+      GTEST_SKIP() << "Filesystem does not support fs-verity: " << strerror(saved_errno);
+    } else if (is_minfs && saved_errno == EOPNOTSUPP) {
+      supports_fsverity_ = false;
+    } else {
+      FAIL() << "FS_IOC_ENABLE_VERITY probe failed unexpectedly: " << strerror(saved_errno) << " ("
+             << saved_errno << ")";
+    }
+  }
+
+  static bool CanSwitchUidGidAndChown() {
+    return geteuid() == 0 && test_helper::HasCapability(CAP_CHOWN) &&
+           test_helper::HasCapability(CAP_SETUID) && test_helper::HasCapability(CAP_SETGID);
+  }
+
+  static void CreateRegularFile(const std::string &path) {
+    fbl::unique_fd fd(open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644));
+    ASSERT_TRUE(fd.is_valid()) << "open(" << path << ") failed: " << strerror(errno);
+    ASSERT_THAT(write(fd.get(), "foo", 3), SyscallSucceedsWithValue(3));
+  }
+
+  static void CreateOwnedFile(const std::string &path, uid_t uid, gid_t gid, mode_t mode) {
+    fbl::unique_fd fd(open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600));
+    ASSERT_TRUE(fd.is_valid()) << "open(" << path << ") failed: " << strerror(errno);
+    ASSERT_THAT(write(fd.get(), "foo", 3), SyscallSucceedsWithValue(3));
+    ASSERT_THAT(fchown(fd.get(), uid, gid), SyscallSucceeds());
+    ASSERT_THAT(fchmod(fd.get(), mode), SyscallSucceeds());
+
+    struct stat st = {};
+    ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+    ASSERT_EQ(st.st_uid, uid);
+    ASSERT_EQ(st.st_gid, gid);
+    ASSERT_EQ(st.st_mode & 07777u, mode);
+  }
+
+  static void ExpectFileRemainsWritable(const std::string &path) {
+    fbl::unique_fd fd(open(path.c_str(), O_RDWR | O_APPEND));
+    ASSERT_TRUE(fd.is_valid()) << "open(" << path << ", O_RDWR) failed: " << strerror(errno);
+
+    uint32_t flags = 0;
+    ASSERT_THAT(ioctl(fd.get(), FS_IOC_GETFLAGS, &flags), SyscallSucceeds());
+    EXPECT_EQ(flags & FS_VERITY_FL, 0u);
+
+    alignas(fsverity_digest) char buf[sizeof(fsverity_digest) + 32] = {};
+    auto *digest = reinterpret_cast<fsverity_digest *>(buf);
+    digest->digest_size = 32;
+    EXPECT_THAT(ioctl(fd.get(), FS_IOC_MEASURE_VERITY, digest), SyscallFailsWithErrno(ENODATA));
+
+    EXPECT_THAT(write(fd.get(), "bar", 3), SyscallSucceedsWithValue(3));
+  }
+
+  const std::string &dir() const { return temp_dir_.path(); }
+  bool supports_fsverity() const { return supports_fsverity_; }
+
+ private:
+  test_helper::ScopedTempDir temp_dir_{GetFsverityTestBaseDir()};
+  bool supports_fsverity_ = false;
+};
+
+class FsverityPrivilegedAccessTest : public FsverityAccessTest {
+ protected:
+  void SetUp() override {
+    FsverityAccessTest::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
+    }
+    if (!test_helper::IsStarnix() && !CanSwitchUidGidAndChown()) {
+      GTEST_SKIP() << "Requires root and CAP_CHOWN/CAP_SETUID/CAP_SETGID";
+    }
+    ASSERT_TRUE(CanSwitchUidGidAndChown()) << "Requires root and CAP_CHOWN/CAP_SETUID/CAP_SETGID";
+  }
+};
+
+TEST_F(FsverityPrivilegedAccessTest, UnprivilegedReaderRejectedWithEacces) {
+  std::string file_path = dir() + "/root_0644";
+  ASSERT_NO_FATAL_FAILURE(CreateOwnedFile(file_path, 0, 0, 0644));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUnprivilegedUid, kUnprivilegedGid));
+
+    fbl::unique_fd fd(open(file_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(fd.is_valid()) << "open(" << file_path << ") failed: " << strerror(errno);
+
+    fsverity_enable_arg arg = DefaultEnableArg();
+    EXPECT_THAT(ioctl(fd.get(), FS_IOC_ENABLE_VERITY, &arg), SyscallFailsWithErrno(EACCES));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  ASSERT_NO_FATAL_FAILURE(ExpectFileRemainsWritable(file_path));
+}
+
+TEST_F(FsverityPrivilegedAccessTest, UnprivilegedGroupReaderInStickyDirRejectedWithEacces) {
+  std::string sticky_dir = dir() + "/sticky";
+  ASSERT_THAT(mkdir(sticky_dir.c_str(), 0777), SyscallSucceeds());
+  ASSERT_THAT(chmod(sticky_dir.c_str(), S_ISVTX | 0777u), SyscallSucceeds());
+
+  struct stat dir_st = {};
+  ASSERT_THAT(stat(sticky_dir.c_str(), &dir_st), SyscallSucceeds());
+  ASSERT_EQ(dir_st.st_mode & 07777u, static_cast<mode_t>(01777u));
+
+  std::string file_path = sticky_dir + "/root_0640";
+  ASSERT_NO_FATAL_FAILURE(CreateOwnedFile(file_path, 0, kUnprivilegedGid, 0640));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kGroupReaderUid, kUnprivilegedGid));
+
+    fbl::unique_fd fd(open(file_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(fd.is_valid()) << "open(" << file_path << ") failed: " << strerror(errno);
+
+    fsverity_enable_arg arg = DefaultEnableArg();
+    EXPECT_THAT(ioctl(fd.get(), FS_IOC_ENABLE_VERITY, &arg), SyscallFailsWithErrno(EACCES));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  ASSERT_NO_FATAL_FAILURE(ExpectFileRemainsWritable(file_path));
+}
+
+TEST_F(FsverityPrivilegedAccessTest, OwnerOnReadOnlyModeFileWithoutDacOverrideRejectedWithEacces) {
+  std::string file_path = dir() + "/owner_0444";
+  ASSERT_NO_FATAL_FAILURE(CreateOwnedFile(file_path, kUnprivilegedUid, kUnprivilegedGid, 0444));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUnprivilegedUid, kUnprivilegedGid));
+
+    fbl::unique_fd fd(open(file_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(fd.is_valid()) << "open(" << file_path << ") failed: " << strerror(errno);
+
+    fsverity_enable_arg arg = DefaultEnableArg();
+    EXPECT_THAT(ioctl(fd.get(), FS_IOC_ENABLE_VERITY, &arg), SyscallFailsWithErrno(EACCES));
+    fd.reset();
+
+    ASSERT_THAT(chmod(file_path.c_str(), 0644), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(ExpectFileRemainsWritable(file_path));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(FsverityPrivilegedAccessTest, UnprivilegedReaderWhileRootHoldsWritableFdRejectedWithEacces) {
+  std::string file_path = dir() + "/root_0644_busy";
+  ASSERT_NO_FATAL_FAILURE(CreateOwnedFile(file_path, 0, 0, 0644));
+
+  fbl::unique_fd rw_fd(open(file_path.c_str(), O_RDWR | O_APPEND));
+  ASSERT_TRUE(rw_fd.is_valid()) << strerror(errno);
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    rw_fd.reset();
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUnprivilegedUid, kUnprivilegedGid));
+
+    fbl::unique_fd ro_fd(open(file_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(ro_fd.is_valid()) << "open(" << file_path << ") failed: " << strerror(errno);
+
+    fsverity_enable_arg arg = DefaultEnableArg();
+    EXPECT_THAT(ioctl(ro_fd.get(), FS_IOC_ENABLE_VERITY, &arg), SyscallFailsWithErrno(EACCES));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  EXPECT_THAT(write(rw_fd.get(), "bar", 3), SyscallSucceedsWithValue(3));
+  rw_fd.reset();
+  ASSERT_NO_FATAL_FAILURE(ExpectFileRemainsWritable(file_path));
+}
+
+TEST_F(FsverityPrivilegedAccessTest, OwnerWithWritePermissionCanEnableVerity) {
+  if (!supports_fsverity()) {
+    GTEST_SKIP() << "Filesystem does not support fs-verity";
+  }
+
+  std::string file_path = dir() + "/owner_0644";
+  ASSERT_NO_FATAL_FAILURE(CreateOwnedFile(file_path, kUnprivilegedUid, kUnprivilegedGid, 0644));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUnprivilegedUid, kUnprivilegedGid));
+
+    fbl::unique_fd fd(open(file_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(fd.is_valid()) << "open(" << file_path << ") failed: " << strerror(errno);
+
+    fsverity_enable_arg arg = DefaultEnableArg();
+    ASSERT_THAT(ioctl(fd.get(), FS_IOC_ENABLE_VERITY, &arg), SyscallSucceeds());
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  EXPECT_THAT(open(file_path.c_str(), O_RDWR), SyscallFailsWithErrno(EACCES));
+}
+
+TEST_F(FsverityAccessTest, ReadOnlyBindMountRejectedWithErofs) {
+  if (!test_helper::IsStarnix() && !test_helper::HasSysAdmin()) {
+    GTEST_SKIP() << "Requires CAP_SYS_ADMIN for bind mount";
+  }
+  ASSERT_TRUE(test_helper::HasSysAdmin()) << "Requires CAP_SYS_ADMIN for bind mount";
+
+  std::string src_dir = dir() + "/rw_src";
+  std::string ro_dir = dir() + "/ro_mnt";
+  ASSERT_THAT(mkdir(src_dir.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(ro_dir.c_str(), 0755), SyscallSucceeds());
+
+  std::string src_file = src_dir + "/file";
+  ASSERT_NO_FATAL_FAILURE(CreateRegularFile(src_file));
+
+  auto bind_mount = test_helper::ScopedMount::Mount(src_dir, ro_dir, "", MS_BIND, nullptr);
+  ASSERT_THAT(bind_mount, SyscallResultIsOk());
+  ASSERT_THAT(mount(nullptr, ro_dir.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+
+  std::string ro_file = ro_dir + "/file";
+  fbl::unique_fd ro_fd(open(ro_file.c_str(), O_RDONLY));
+  ASSERT_TRUE(ro_fd.is_valid()) << strerror(errno);
+
+  fsverity_enable_arg arg = DefaultEnableArg();
+  EXPECT_THAT(ioctl(ro_fd.get(), FS_IOC_ENABLE_VERITY, &arg), SyscallFailsWithErrno(EROFS));
+  ro_fd.reset();
+  bind_mount.value().Unmount();
+
+  ASSERT_NO_FATAL_FAILURE(ExpectFileRemainsWritable(src_file));
+}
+
+TEST_F(FsverityAccessTest, DirectoryRejectedWithEisdir) {
+  std::string subdir = dir() + "/subdir";
+  ASSERT_THAT(mkdir(subdir.c_str(), 0755), SyscallSucceeds());
+
+  fbl::unique_fd dir_fd(open(subdir.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_TRUE(dir_fd.is_valid()) << strerror(errno);
+
+  fsverity_enable_arg arg = DefaultEnableArg();
+  EXPECT_THAT(ioctl(dir_fd.get(), FS_IOC_ENABLE_VERITY, &arg), SyscallFailsWithErrno(EISDIR));
+}
+
+TEST_F(FsverityAccessTest, FifoRejectedWithEnotty) {
+  std::string fifo_path = dir() + "/fifo";
+  ASSERT_THAT(mkfifo(fifo_path.c_str(), 0644), SyscallSucceeds());
+
+  fbl::unique_fd fifo_fd(open(fifo_path.c_str(), O_RDONLY | O_NONBLOCK));
+  ASSERT_TRUE(fifo_fd.is_valid()) << strerror(errno);
+
+  fsverity_enable_arg arg = DefaultEnableArg();
+  EXPECT_THAT(ioctl(fifo_fd.get(), FS_IOC_ENABLE_VERITY, &arg), SyscallFailsWithErrno(ENOTTY));
+}
+
+TEST_F(FsverityAccessTest, WriteOnlyFdRejectedWithEbadf) {
+  std::string file_path = dir() + "/wronly";
+  ASSERT_NO_FATAL_FAILURE(CreateRegularFile(file_path));
+
+  fbl::unique_fd wo_fd(open(file_path.c_str(), O_WRONLY));
+  ASSERT_TRUE(wo_fd.is_valid()) << strerror(errno);
+
+  fsverity_enable_arg arg = DefaultEnableArg();
+  EXPECT_THAT(ioctl(wo_fd.get(), FS_IOC_ENABLE_VERITY, &arg), SyscallFailsWithErrno(EBADF));
+  wo_fd.reset();
+
+  ASSERT_NO_FATAL_FAILURE(ExpectFileRemainsWritable(file_path));
+}
+
+TEST_F(FsverityAccessTest, AccessMode3FdRejectedWithEbadf) {
+  std::string file_path = dir() + "/mode3";
+  ASSERT_NO_FATAL_FAILURE(CreateRegularFile(file_path));
+
+  // Access mode 3 (O_ACCMODE, neither readable nor writable) must fail with EBADF.
+  static_assert(O_ACCMODE == 3);
+  fbl::unique_fd mode3_fd(open(file_path.c_str(), O_ACCMODE));
+  ASSERT_TRUE(mode3_fd.is_valid()) << strerror(errno);
+
+  fsverity_enable_arg arg = DefaultEnableArg();
+  EXPECT_THAT(ioctl(mode3_fd.get(), FS_IOC_ENABLE_VERITY, &arg), SyscallFailsWithErrno(EBADF));
+  mode3_fd.reset();
+
+  ASSERT_NO_FATAL_FAILURE(ExpectFileRemainsWritable(file_path));
+}
+
+TEST_F(FsverityPrivilegedAccessTest, UnprivilegedAccessMode3FdRejectedWithEacces) {
+  std::string file_path = dir() + "/root_0644_mode3";
+  ASSERT_NO_FATAL_FAILURE(CreateOwnedFile(file_path, 0, 0, 0644));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUnprivilegedUid, kUnprivilegedGid));
+
+    // Access mode 3 (O_ACCMODE) opens without read or write access; inode write permission is
+    // checked before the descriptor's read mode, so an unprivileged caller receives EACCES.
+    fbl::unique_fd mode3_fd(open(file_path.c_str(), O_ACCMODE));
+    ASSERT_TRUE(mode3_fd.is_valid())
+        << "open(" << file_path << ", O_ACCMODE) failed: " << strerror(errno);
+
+    fsverity_enable_arg arg = DefaultEnableArg();
+    EXPECT_THAT(ioctl(mode3_fd.get(), FS_IOC_ENABLE_VERITY, &arg), SyscallFailsWithErrno(EACCES));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  ASSERT_NO_FATAL_FAILURE(ExpectFileRemainsWritable(file_path));
 }
 //
 // TODO(https://fxbug.dev/302604990): Test statx.

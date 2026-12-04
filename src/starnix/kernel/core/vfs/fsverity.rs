@@ -136,11 +136,12 @@ pub mod ioctl {
         FsVerityState, HashAlgorithm, MetadataType, fsverity_descriptor_from_enable_arg,
         fsverity_enable_arg, fsverity_measurement, fsverity_read_metadata_arg,
     };
-    use crate::vfs::{FileObject, FileWriteGuardMode};
+    use crate::vfs::{AccessCheck, FileObject, FileWriteGuardMode};
     use num_traits::FromPrimitive;
 
     use starnix_syscalls::{SUCCESS, SyscallResult};
     use starnix_uapi::errors::Errno;
+    use starnix_uapi::file_mode::Access;
     use starnix_uapi::user_address::{UserAddress, UserRef};
     use starnix_uapi::{errno, error, uapi};
     use zerocopy::IntoBytes;
@@ -151,6 +152,21 @@ pub mod ioctl {
         arg: UserAddress,
         file: &FileObject,
     ) -> Result<SyscallResult, Errno> {
+        // Per Linux `Documentation/filesystems/fsverity.rst`, `FS_IOC_ENABLE_VERITY` only applies
+        // to regular files (`EISDIR` for directories, `EINVAL` for other non-regular files).
+        if file.node().is_dir() {
+            return error!(EISDIR);
+        }
+        if !file.node().is_reg() {
+            return error!(EINVAL);
+        }
+        // Enabling fs-verity permanently makes the file read-only, so require a writable mount
+        // (`EROFS`) and write access to the inode (`EACCES` for POSIX DAC and LSM checks), even
+        // though the file descriptor itself must be opened read-only.
+        file.name.check_access(task, AccessCheck::for_internal(Access::WRITE))?;
+        if !file.can_read() {
+            return error!(EBADF);
+        }
         if file.can_write() {
             return error!(ETXTBSY);
         }
@@ -234,5 +250,187 @@ pub mod ioctl {
             }
             MetadataType::Signature => error!(EOPNOTSUPP),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::security;
+    use crate::testing::{spawn_kernel_and_run, spawn_kernel_with_selinux_and_run};
+    use crate::vfs::{LookupContext, OpenAccessCheck, WhatToMount};
+    use starnix_uapi::FS_IOC_ENABLE_VERITY;
+    use starnix_uapi::auth::Credentials;
+    use starnix_uapi::device_id::DeviceId;
+    use starnix_uapi::file_mode::mode;
+    use starnix_uapi::mount_flags::MountpointFlags;
+    use starnix_uapi::open_flags::OpenFlags;
+
+    #[::fuchsia::test]
+    async fn test_enable_verity_checks_file_type() {
+        spawn_kernel_and_run(async |current_task| {
+            let root = current_task.fs().root();
+            root.create_node(current_task, "dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create dir");
+            root.create_node(current_task, "fifo".into(), mode!(IFIFO, 0o644), DeviceId::NONE)
+                .expect("create fifo");
+
+            let dir_file =
+                current_task.open_file("dir".into(), OpenFlags::RDONLY).expect("open dir");
+            assert_eq!(
+                dir_file.ioctl(current_task, FS_IOC_ENABLE_VERITY, UserAddress::NULL.into()),
+                error!(EISDIR)
+            );
+
+            let fifo_file = current_task
+                .open_file("fifo".into(), OpenFlags::RDONLY | OpenFlags::NONBLOCK)
+                .expect("open fifo");
+            assert_eq!(
+                fifo_file.ioctl(current_task, FS_IOC_ENABLE_VERITY, UserAddress::NULL.into()),
+                error!(ENOTTY)
+            );
+            assert_eq!(ioctl::enable(current_task, UserAddress::NULL, &fifo_file), error!(EINVAL));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_enable_verity_checks_dac_and_write_handle_order() {
+        spawn_kernel_and_run(async |current_task| {
+            let root = current_task.fs().root();
+            let file_node = root
+                .create_node(current_task, "file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create file");
+
+            // Root holding a writable FD gets ETXTBSY (after passing write access check).
+            let rw_file = current_task.open_file("file".into(), OpenFlags::RDWR).expect("open rw");
+            assert_eq!(ioctl::enable(current_task, UserAddress::NULL, &rw_file), error!(ETXTBSY));
+
+            // Unprivileged reader on root's 0644 file gets EACCES, even on an open RW handle.
+            let ro_file =
+                current_task.open_file("file".into(), OpenFlags::RDONLY).expect("open ro");
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            assert_eq!(ioctl::enable(current_task, UserAddress::NULL, &ro_file), error!(EACCES));
+            assert_eq!(ioctl::enable(current_task, UserAddress::NULL, &rw_file), error!(EACCES));
+
+            // Owner without CAP_DAC_OVERRIDE on a 0444 file gets EACCES.
+            file_node.entry.node.update_info(|info| {
+                info.uid = 1000;
+                info.gid = 1000;
+                info.mode = mode!(IFREG, 0o444);
+            });
+            assert_eq!(ioctl::enable(current_task, UserAddress::NULL, &ro_file), error!(EACCES));
+
+            // Group reader (uid=2000, gid=1000) on 0640 root:1000 file gets EACCES.
+            file_node.entry.node.update_info(|info| {
+                info.uid = 0;
+                info.gid = 1000;
+                info.mode = mode!(IFREG, 0o640);
+            });
+            current_task.set_creds(Credentials::with_ids(2000, 1000));
+            assert_eq!(ioctl::enable(current_task, UserAddress::NULL, &ro_file), error!(EACCES));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_enable_verity_requires_readable_fd() {
+        spawn_kernel_and_run(async |current_task| {
+            let root = current_task.fs().root();
+            root.create_node(current_task, "file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create file");
+
+            // O_WRONLY must return EBADF before ETXTBSY.
+            let wo_file =
+                current_task.open_file("file".into(), OpenFlags::WRONLY).expect("open wronly");
+            assert_eq!(
+                wo_file.ioctl(current_task, FS_IOC_ENABLE_VERITY, UserAddress::NULL.into()),
+                error!(EBADF)
+            );
+
+            // Access mode 3 (O_ACCMODE) on a writable inode must also return EBADF.
+            let mode3_file =
+                current_task.open_file("file".into(), OpenFlags::ACCESS_MASK).expect("open mode 3");
+            assert_eq!(
+                mode3_file.ioctl(current_task, FS_IOC_ENABLE_VERITY, UserAddress::NULL.into()),
+                error!(EBADF)
+            );
+
+            // An unprivileged caller lacking write access fails `check_access` with EACCES before
+            // the readable-FD check returns EBADF.
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+            let unpriv_mode3_file = current_task
+                .open_file("file".into(), OpenFlags::ACCESS_MASK)
+                .expect("open mode 3 unprivileged");
+            assert_eq!(
+                unpriv_mode3_file.ioctl(
+                    current_task,
+                    FS_IOC_ENABLE_VERITY,
+                    UserAddress::NULL.into()
+                ),
+                error!(EACCES)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_enable_verity_checks_readonly_mount() {
+        spawn_kernel_and_run(async |current_task| {
+            let root = current_task.fs().root();
+            let src_dir = root
+                .create_node(current_task, "src".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create src dir");
+            src_dir
+                .create_node(current_task, "file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create file");
+            let ro_dir = root
+                .create_node(current_task, "ro".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create ro dir");
+
+            ro_dir.mount(WhatToMount::Bind(src_dir), MountpointFlags::empty()).expect("bind mount");
+            let ro_mount = root
+                .lookup_child(current_task, &mut LookupContext::default(), "ro".into())
+                .expect("lookup ro");
+            ro_mount.mount.as_ref().expect("ro mount").update_flags(MountpointFlags::RDONLY);
+
+            let ro_file =
+                current_task.open_file("ro/file".into(), OpenFlags::RDONLY).expect("open ro/file");
+
+            assert_eq!(ioctl::enable(current_task, UserAddress::NULL, &ro_file), error!(EROFS));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_enable_verity_checks_selinux_write_permission() {
+        spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
+            let policy_bytes =
+                include_bytes!("../../../lib/selinux/testdata/micro_policies/hooks_tests_policy")
+                    .to_vec();
+            security_server.set_enforcing(false);
+            security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
+
+            // Create a `0644` regular file owned by root (`kernel_t` -> `unlabeled_file_t`).
+            // Under `hooks_tests_policy`, `kernel_t` has `file { create }` on `unlabeled_file_t`
+            // but lacks `file { write }`.
+            let root = current_task.fs().root();
+            let file_node = root
+                .create_node(current_task, "file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create file");
+            let ro_file = file_node
+                .open(current_task, OpenAccessCheck::skip(OpenFlags::RDONLY))
+                .expect("open ro");
+
+            // In permissive mode, root passes DAC write and SELinux checks and proceeds past
+            // `check_access` to reading the user argument (`EFAULT` for `UserAddress::NULL`).
+            assert_eq!(ioctl::enable(current_task, UserAddress::NULL, &ro_file), error!(EFAULT));
+
+            // In enforcing mode, SELinux denies `file { write }` with `EACCES` even though root
+            // satisfies POSIX DAC write permissions.
+            security_server.set_enforcing(true);
+            assert_eq!(ioctl::enable(current_task, UserAddress::NULL, &ro_file), error!(EACCES));
+        })
+        .await;
     }
 }

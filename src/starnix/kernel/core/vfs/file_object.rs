@@ -1163,7 +1163,7 @@ pub fn default_vfs_ioctl(
 
             Ok(Some(SUCCESS))
         }
-        FS_IOC_ENABLE_VERITY => {
+        FS_IOC_ENABLE_VERITY if file.node().is_reg() || file.node().is_dir() => {
             fsverity::ioctl::enable(current_task, UserAddress::from(arg).into(), file).map(Some)
         }
         FS_IOC_MEASURE_VERITY => {
