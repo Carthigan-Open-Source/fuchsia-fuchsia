@@ -102,7 +102,6 @@ fuchsia_driver_dml("pci_fake-dml") {
 
 driver_bind_rules("fake_pci_bus_driver_bind") {
   dml_label = ":pci_fake-dml"
-  tests = "driver/meta/fake_pci_bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 

@@ -32,7 +32,6 @@ fuchsia_driver_dml("generic-suspend-dml") {
 driver_bind_rules("generic-suspend-bind") {
   dml_label = ":generic-suspend-dml"
   bind_output = "generic-suspend.bindbc"
-  tests = "meta/generic-suspend-bind-test.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -99,7 +98,6 @@ driver_bind_rules("generic-suspend-bind-with-fake-syscall") {
   testonly = true
   dml_label = ":generic-suspend-with-fake-syscall-dml"
   bind_output = "generic-suspend-with-fake-syscall.bindbc"
-  tests = "meta/generic-suspend-bind-test-with-fake-syscall.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 

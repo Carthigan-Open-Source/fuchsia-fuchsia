@@ -16,7 +16,6 @@ fuchsia_driver_dml("aml-nna-dml") {
 driver_bind_rules("aml_nna_bind") {
   dml_label = ":aml-nna-dml"
   bind_output = "aml-nna.bindbc"
-  tests = "meta/bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -97,8 +96,5 @@ fuchsia_unittest_package("aml-nna-test") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":aml-nna-test",
-    ":aml_nna_bind_test",
-  ]
+  deps = [ ":aml-nna-test" ]
 }

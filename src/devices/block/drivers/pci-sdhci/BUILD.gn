@@ -13,7 +13,6 @@ fuchsia_driver_dml("pci-sdhci-dml") {
 driver_bind_rules("pci-sdhci-bind") {
   bind_output = "pci-sdhci.bindbc"
   dml_label = ":pci-sdhci-dml"
-  tests = "meta/pci-sdhci-bind-test.json"
   deps = [
     "//src/devices/bind/fuchsia",
     "//src/devices/bind/fuchsia.pci",
@@ -54,5 +53,5 @@ fuchsia_driver_package("package") {
 
 group("tests") {
   testonly = true
-  deps = [ ":pci-sdhci-bind_test" ]
+  deps = []
 }

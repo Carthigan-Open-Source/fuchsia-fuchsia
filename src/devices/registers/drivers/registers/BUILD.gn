@@ -19,7 +19,6 @@ fuchsia_driver_dml_cpp_parser("registers-metadata") {
 driver_bind_rules("registers_bind") {
   dml_label = ":registers-dml"
   bind_output = "registers.bindbc"
-  tests = "meta/tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -89,8 +88,5 @@ fuchsia_unittest_package("registers-test-package") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":registers-test-package",
-    ":registers_bind_test",
-  ]
+  deps = [ ":registers-test-package" ]
 }

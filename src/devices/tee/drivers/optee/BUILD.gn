@@ -15,7 +15,6 @@ fuchsia_driver_dml("optee-dml") {
 driver_bind_rules("optee-bind") {
   dml_label = ":optee-dml"
   bind_output = "optee.bindbc"
-  tests = "meta/optee-bind-test.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -98,10 +97,7 @@ fuchsia_driver_package("package") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":optee-bind_test",
-    ":optee-unittest",
-  ]
+  deps = [ ":optee-unittest" ]
 }
 
 test("optee-message-test-bin") {

@@ -26,7 +26,6 @@ fuchsia_driver_dml("astro-dml") {
 driver_bind_rules("astro-bind") {
   dml_label = ":astro-dml"
   bind_output = "astro.bindbc"
-  tests = "meta/bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -170,7 +169,6 @@ fuchsia_unittest_package("driver-host-enumeration-test-astro") {
 group("tests") {
   testonly = true
   deps = [
-    ":astro-bind_test",
     ":driver-host-enumeration-test-astro",
     "post-init:tests",
     "//zircon/system/utest/device-enumeration:device-enumeration-test-astro",

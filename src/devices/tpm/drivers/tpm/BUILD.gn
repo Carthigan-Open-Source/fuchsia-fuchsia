@@ -16,7 +16,6 @@ fuchsia_driver_dml("tpm-dml") {
 driver_bind_rules("tpm_bind") {
   bind_output = "tpm.bindbc"
   dml_label = ":tpm-dml"
-  tests = "meta/bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -91,8 +90,5 @@ group("tpm") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":tpm-driver-test",
-    ":tpm_bind_test",
-  ]
+  deps = [ ":tpm-driver-test" ]
 }

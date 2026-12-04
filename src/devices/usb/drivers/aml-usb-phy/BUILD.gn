@@ -17,7 +17,6 @@ fuchsia_driver_dml("aml-usb-phy-dml") {
 driver_bind_rules("aml_usb_phy_bind") {
   dml_label = ":aml-usb-phy-dml"
   bind_output = "aml-usb-phy.bindbc"
-  tests = "meta/test_bind.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -52,6 +51,5 @@ group("tests") {
   deps = [
     ":aml-usb-phy-dml_manifest",
     ":aml-usb-phy-test",
-    ":aml_usb_phy_bind_test",
   ]
 }

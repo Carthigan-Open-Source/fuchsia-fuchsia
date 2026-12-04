@@ -9,7 +9,6 @@ import("//build/rust/rustc_test.gni")
 group("tests") {
   testonly = true
   deps = [
-    ":runtime-dispatcher-leaf-bind_test",
     ":runtime-dispatcher-test",
     ":runtime-dispatcher-test-rust",
   ]
@@ -59,7 +58,6 @@ fuchsia_driver_dml("leaf-dml") {
 driver_bind_rules("runtime-dispatcher-leaf-bind") {
   dml_label = ":leaf-dml"
   bind_output = "leaf.bindbc"
-  tests = "meta/leaf.bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 

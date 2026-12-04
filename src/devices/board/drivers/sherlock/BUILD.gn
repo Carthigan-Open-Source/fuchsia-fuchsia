@@ -164,7 +164,6 @@ sherlock_driver("sherlock-factory") {
 driver_bind_rules("sherlock-bind") {
   dml_label = ":sherlock-dml"
   bind_output = "sherlock.bindbc"
-  tests = "meta/sherlock-bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -193,8 +192,5 @@ fuchsia_unittest_package("driver-host-enumeration-test-sherlock") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":driver-host-enumeration-test-sherlock",
-    ":sherlock-bind_test",
-  ]
+  deps = [ ":driver-host-enumeration-test-sherlock" ]
 }

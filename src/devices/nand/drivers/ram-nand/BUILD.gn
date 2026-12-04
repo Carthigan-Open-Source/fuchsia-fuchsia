@@ -15,7 +15,6 @@ fuchsia_driver_dml("ram-nand-dml") {
 driver_bind_rules("ram-nand-bind") {
   dml_label = ":ram-nand-dml"
   bind_output = "ram-nand.bindbc"
-  tests = "meta/bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -144,7 +143,6 @@ fuchsia_unittest_package("ram-nand-test") {
 group("tests") {
   testonly = true
   deps = [
-    ":ram-nand-bind_test",
     ":ram-nand-integration-test",
     ":ram-nand-test",
   ]

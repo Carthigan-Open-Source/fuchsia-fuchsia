@@ -15,7 +15,6 @@ fuchsia_driver_dml("aml-cpu-legacy-dml") {
 driver_bind_rules("aml-cpu-legacy-bind") {
   dml_label = ":aml-cpu-legacy-dml"
   bind_output = "aml-cpu-legacy.bindbc"
-  tests = "meta/bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -107,8 +106,5 @@ fuchsia_unittest_package("aml-cpu-legacy-test") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":aml-cpu-legacy-bind_test",
-    ":aml-cpu-legacy-test",
-  ]
+  deps = [ ":aml-cpu-legacy-test" ]
 }

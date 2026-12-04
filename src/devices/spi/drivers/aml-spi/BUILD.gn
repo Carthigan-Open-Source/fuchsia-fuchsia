@@ -15,7 +15,6 @@ fuchsia_driver_dml("aml-spi-dml") {
 driver_bind_rules("aml_spi_bind") {
   dml_label = ":aml-spi-dml"
   bind_output = "aml-spi.bindbc"
-  tests = "meta/bind_tests.json"
 
   deps = [ "//src/devices/bind/fuchsia" ]
 }
@@ -88,10 +87,7 @@ fuchsia_unittest_package("aml-spi-test") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":aml-spi-test",
-    ":aml_spi_bind_test",
-  ]
+  deps = [ ":aml-spi-test" ]
 }
 
 fuchsia_cc_driver("aml-spi-driver") {

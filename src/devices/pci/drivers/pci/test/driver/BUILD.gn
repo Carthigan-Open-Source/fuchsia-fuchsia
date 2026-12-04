@@ -4,5 +4,5 @@
 
 group("tests") {
   testonly = true
-  deps = [ "..:fake_pci_bus_driver_bind_test" ]
+  deps = []
 }

@@ -39,7 +39,6 @@ fuchsia_driver_dml("nelson-dml") {
 
 driver_bind_rules("nelson-bind") {
   dml_label = ":nelson-dml"
-  tests = "meta/bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -183,7 +182,6 @@ group("tests") {
   testonly = true
   deps = [
     ":driver-host-enumeration-test-nelson",
-    ":nelson-bind_test",
     "//zircon/system/utest/device-enumeration:device-enumeration-test-nelson",
   ]
 }

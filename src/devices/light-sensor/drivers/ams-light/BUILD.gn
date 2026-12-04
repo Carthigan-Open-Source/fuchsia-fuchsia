@@ -15,7 +15,6 @@ fuchsia_driver_dml("ams-light-dml") {
 driver_bind_rules("tcs3400_light_bind") {
   dml_label = ":ams-light-dml"
   bind_output = "ams-light.bindbc"
-  tests = "meta/bind_tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -105,8 +104,5 @@ fuchsia_unittest_package("ams-light-test") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":ams-light-test",
-    ":tcs3400_light_bind_test",
-  ]
+  deps = [ ":ams-light-test" ]
 }

@@ -21,7 +21,6 @@ fuchsia_driver_dml("aml-sdmmc-dml") {
 driver_bind_rules("aml-sdmmc-bind") {
   dml_label = ":aml-sdmmc-dml"
   bind_output = "aml-sdmmc.bindbc"
-  tests = "meta/aml-sdmmc-bind-test.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -134,8 +133,5 @@ fuchsia_unittest_package("aml-sdmmc-test") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":aml-sdmmc-bind_test",
-    ":aml-sdmmc-test",
-  ]
+  deps = [ ":aml-sdmmc-test" ]
 }

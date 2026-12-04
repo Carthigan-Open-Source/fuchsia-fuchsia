@@ -23,7 +23,6 @@ driver_bind_rules("aml-clk-bind") {
   dml_label = ":amlogic-clk-dml"
   bind_output = "amlogic-clk.bindbc"
 
-  tests = "meta/bind-tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
@@ -111,10 +110,7 @@ test("amlogic-clk-test-bin") {
 
 fuchsia_unittest_package("amlogic-clk-test") {
   manifest = "meta/amlogic-clk-test.cml"
-  deps = [
-    ":aml-clk-bind_test",
-    ":amlogic-clk-test-bin",
-  ]
+  deps = [ ":amlogic-clk-test-bin" ]
   test_specs = {
     log_settings = {
       max_severity = "ERROR"

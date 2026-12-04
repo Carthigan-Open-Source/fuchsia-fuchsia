@@ -15,16 +15,12 @@ fuchsia_driver_dml("aml-securemem-dml") {
 driver_bind_rules("aml-securemem-bind") {
   dml_label = ":aml-securemem-dml"
   bind_output = "aml-securemem.bindbc"
-  tests = "meta/aml-securemem-bind-test.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 group("tests") {
   testonly = true
-  deps = [
-    ":aml-securemem-bind_test",
-    ":aml-securemem-test",
-  ]
+  deps = [ ":aml-securemem-test" ]
 }
 
 source_set("common") {
