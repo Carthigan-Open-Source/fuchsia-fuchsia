@@ -387,13 +387,17 @@ mod tests {
         let buf = [4, 0, 1, 0, 0, 0, 10, 0, 3, 1, 0, 2, 0x41, 0x42];
         assert_eq!(decode_folder_names(&buf), vec!["AB"]);
 
-        // With unknown non-UTF-8 charset ID.
+        // With unsupported charset ID.
         let buf = [4, 0, 1, 0, 0, 0, 10, 0, 55, 1, 0, 2, 0x41, 0x42];
         assert_eq!(decode_folder_names(&buf), vec!["Folder 1"]);
 
-        // With known non-UTF-8 charset ID (Iso8859_1).
-        let buf = [4, 0, 1, 0, 0, 0, 10, 0, 4, 1, 0, 2, 0x41, 0x42];
-        assert_eq!(decode_folder_names(&buf), vec!["Folder 1"]);
+        // With ISO-8859-1 charset ID.
+        let buf = [4, 0, 1, 0, 0, 0, 10, 0, 4, 1, 0, 4, 0x43, 0x61, 0x66, 0xE9];
+        assert_eq!(decode_folder_names(&buf), vec!["Café"]);
+
+        // With UTF-16 charset ID (BE BOM).
+        let buf = [4, 0, 1, 0, 0, 0, 10, 0x03, 0xF7, 1, 0, 6, 0xFE, 0xFF, 0x00, 0x41, 0x00, 0xE9];
+        assert_eq!(decode_folder_names(&buf), vec!["Aé"]);
     }
 
     #[fuchsia::test]

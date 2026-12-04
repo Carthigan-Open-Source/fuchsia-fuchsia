@@ -98,8 +98,28 @@ impl From<Error> for fidl_avrcp::BrowseControllerError {
 
 pub type PacketResult<T> = result::Result<T, Error>;
 
-/// Placeholder used when decoding an attribute or setting value with a non-UTF-8 charset.
+/// Placeholder used when decoding an attribute or setting value with an unsupported charset.
 pub(crate) const UNKNOWN_VALUE_PLACEHOLDER: &str = "Unknown Value";
+
+/// Truncates `value` on a UTF-8 character boundary so its byte length is at most `max_bytes`.
+fn truncate_utf8(mut value: String, max_bytes: usize) -> String {
+    if value.len() > max_bytes {
+        let boundary = value.floor_char_boundary(max_bytes);
+        debug!("Truncating string value from {} to {} UTF-8 bytes", value.len(), boundary);
+        value.truncate(boundary);
+    }
+    value
+}
+
+/// Truncates a displayable name to fit within `fidl_avrcp::MAX_DISPLAYABLE_NAME_LENGTH`.
+pub(crate) fn truncate_displayable_name(value: String) -> String {
+    truncate_utf8(value, fidl_avrcp::MAX_DISPLAYABLE_NAME_LENGTH as usize)
+}
+
+/// Truncates an optional media attribute value to fit within `fidl_avrcp::MAX_ATTRIBUTE_VALUE_LENGTH`.
+pub(crate) fn truncate_media_attribute(value: Option<String>) -> Option<String> {
+    value.map(|s| truncate_utf8(s, fidl_avrcp::MAX_ATTRIBUTE_VALUE_LENGTH as usize))
+}
 
 /// Common charset IDs from the MIB Enum we may see in AVRCP. See:
 /// https://www.iana.org/assignments/character-sets/character-sets.xhtml
@@ -134,22 +154,44 @@ impl CharsetId {
         u16::from(self).to_be_bytes()
     }
 
-    /// Returns true if bytes in this character set are valid UTF-8 (UTF-8 or ASCII).
-    pub fn is_utf8(self) -> bool {
-        matches!(self, Self::Utf8 | Self::Ascii)
-    }
-
-    /// Decodes `bytes` lossily as UTF-8 if this charset is UTF-8 compatible, or returns
-    /// `placeholder` otherwise.
-    // TODO(https://fxbug.dev/587409028): Convert non-UTF-8 charsets to UTF-8.
+    /// Decodes `bytes` into a UTF-8 `String` according to this `CharsetId`, or returns
+    /// `placeholder` if the charset is unsupported.
     pub(crate) fn decode_str(self, bytes: &[u8], placeholder: &str) -> String {
-        if self.is_utf8() {
-            String::from_utf8_lossy(bytes).into_owned()
-        } else {
-            debug!("Unsupported charset ID {self:?}; using placeholder {placeholder:?}");
-            placeholder.to_owned()
+        match self {
+            Self::Utf8 | Self::Ascii => String::from_utf8_lossy(bytes).into_owned(),
+            Self::Iso8859_1 => bytes.iter().map(|&b| char::from(b)).collect(),
+            Self::Utf16be => decode_utf16_lossy(bytes, u16::from_be_bytes),
+            Self::Utf16le => decode_utf16_lossy(bytes, u16::from_le_bytes),
+            // RFC 2781 Section 4.3: UTF-16 strips a leading BOM and defaults to big-endian.
+            // UCS-2 shares this decoder (matching UCS-2 on BMP code points and unpaired surrogates,
+            // while decoding surrogate pairs sent by peers that label UTF-16 as UCS-2).
+            Self::Utf16 | Self::Ucs2 => match bytes {
+                [0xFE, 0xFF, rest @ ..] => decode_utf16_lossy(rest, u16::from_be_bytes),
+                [0xFF, 0xFE, rest @ ..] => decode_utf16_lossy(rest, u16::from_le_bytes),
+                _ => decode_utf16_lossy(bytes, u16::from_be_bytes),
+            },
+            // TODO(https://fxbug.dev/587409028): Support additional IANA charsets if needed.
+            Self::Unknown(_) => {
+                debug!("Unsupported charset ID {self:?}; using placeholder {placeholder:?}");
+                placeholder.to_owned()
+            }
         }
     }
+}
+
+/// Decodes UTF-16 `bytes` into a UTF-8 `String` using `from_bytes` to interpret each 2-byte code
+/// unit. Decoding is lossy in two cases: unpaired or invalid UTF-16 surrogates, and a trailing
+/// odd byte when `bytes.len()` is odd; both are replaced with `U+FFFD`
+/// (`char::REPLACEMENT_CHARACTER`).
+fn decode_utf16_lossy(bytes: &[u8], from_bytes: fn([u8; 2]) -> u16) -> String {
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    let mut out: String = char::decode_utf16(chunks.iter().copied().map(from_bytes))
+        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect();
+    if !remainder.is_empty() {
+        out.push(char::REPLACEMENT_CHARACTER);
+    }
+    out
 }
 
 impl From<u16> for CharsetId {
@@ -840,12 +882,13 @@ impl From<MediaAttributeEntries> for fidl_avrcp::MediaAttributes {
             info!("Default cover art is ignored since it's not supported.");
         }
         Self {
-            title: src.title,
-            artist_name: src.artist_name,
-            album_name: src.album_name,
-            total_number_of_tracks: src.total_number_of_tracks,
-            genre: src.genre,
-            playing_time: src.playing_time,
+            title: truncate_media_attribute(src.title),
+            artist_name: truncate_media_attribute(src.artist_name),
+            album_name: truncate_media_attribute(src.album_name),
+            track_number: truncate_media_attribute(src.track_number),
+            total_number_of_tracks: truncate_media_attribute(src.total_number_of_tracks),
+            genre: truncate_media_attribute(src.genre),
+            playing_time: truncate_media_attribute(src.playing_time),
             ..Default::default()
         }
     }
@@ -892,25 +935,98 @@ mod tests {
     }
 
     #[fuchsia::test]
-    // Tests which CharsetId variants are considered UTF-8 compatible.
-    fn charset_id_is_utf8() {
-        assert!(CharsetId::Utf8.is_utf8());
-        assert!(CharsetId::Ascii.is_utf8());
-        assert!(!CharsetId::Iso8859_1.is_utf8());
-        assert!(!CharsetId::Ucs2.is_utf8());
-        assert!(!CharsetId::Utf16.is_utf8());
-        assert!(!CharsetId::Unknown(0xFFFF).is_utf8());
-    }
-
-    #[fuchsia::test]
-    // Tests lossy UTF-8 decoding and placeholder substitution for non-UTF-8 charsets.
+    // Tests lossy UTF-8 decoding and placeholder substitution for unsupported charsets.
     fn charset_id_decode_str() {
         assert_eq!(CharsetId::Utf8.decode_str(b"hello", "fallback"), "hello");
         assert_eq!(CharsetId::Ascii.decode_str(b"hello", "fallback"), "hello");
         assert_eq!(CharsetId::Utf8.decode_str(&[0xFF, 0xFE], "fallback"), "\u{FFFD}\u{FFFD}");
         assert_eq!(CharsetId::Ascii.decode_str(&[0x41, 0xFF], "fallback"), "A\u{FFFD}");
-        assert_eq!(CharsetId::Iso8859_1.decode_str(b"hello", "fallback"), "fallback");
+        assert_eq!(CharsetId::Unknown(0x0088).decode_str(b"hello", "fallback"), "fallback");
         assert_eq!(CharsetId::Unknown(0xFFFF).decode_str(&[0xFF, 0xFE], "fallback"), "fallback");
+    }
+
+    #[fuchsia::test]
+    fn charset_id_decode_str_iso8859_1() {
+        assert_eq!(CharsetId::Iso8859_1.decode_str(&[], "fallback"), "");
+        assert_eq!(CharsetId::Iso8859_1.decode_str(b"hello", "fallback"), "hello");
+        assert_eq!(
+            CharsetId::Iso8859_1
+                .decode_str(&[b'C', b'a', b'f', 0xE9, b' ', 0xFC, 0xDF], "fallback"),
+            "Café üß"
+        );
+    }
+
+    #[fuchsia::test]
+    fn charset_id_decode_str_utf16be_and_utf16le() {
+        assert_eq!(CharsetId::Utf16be.decode_str(&[], "fallback"), "");
+        assert_eq!(CharsetId::Utf16le.decode_str(&[], "fallback"), "");
+
+        // Non-ASCII BMP ("Café") and surrogate pair ("🎵" = U+1F3B5).
+        assert_eq!(
+            CharsetId::Utf16be.decode_str(
+                &[0x00, 0x43, 0x00, 0x61, 0x00, 0x66, 0x00, 0xE9, 0xD8, 0x3C, 0xDF, 0xB5],
+                "fallback",
+            ),
+            "Café🎵"
+        );
+        assert_eq!(
+            CharsetId::Utf16le.decode_str(
+                &[0x43, 0x00, 0x61, 0x00, 0x66, 0x00, 0xE9, 0x00, 0x3C, 0xD8, 0xB5, 0xDF],
+                "fallback",
+            ),
+            "Café🎵"
+        );
+
+        // Unpaired surrogates and odd trailing bytes are replaced with U+FFFD.
+        assert_eq!(
+            CharsetId::Utf16be.decode_str(&[0xD8, 0x00, 0x00, 0x41, 0x42], "fallback"),
+            "\u{FFFD}A\u{FFFD}"
+        );
+        assert_eq!(
+            CharsetId::Utf16le.decode_str(&[0x00, 0xDC, 0x41, 0x00, 0x42], "fallback"),
+            "\u{FFFD}A\u{FFFD}"
+        );
+        assert_eq!(CharsetId::Utf16be.decode_str(&[0x41], "fallback"), "\u{FFFD}");
+        assert_eq!(CharsetId::Utf16le.decode_str(&[0x41], "fallback"), "\u{FFFD}");
+
+        // RFC 2781 Section 4.3: explicit UTF-16BE / UTF-16LE preserve a leading U+FEFF.
+        assert_eq!(
+            CharsetId::Utf16be.decode_str(&[0xFE, 0xFF, 0x00, 0x41], "fallback"),
+            "\u{FEFF}A"
+        );
+        assert_eq!(
+            CharsetId::Utf16le.decode_str(&[0xFF, 0xFE, 0x41, 0x00], "fallback"),
+            "\u{FEFF}A"
+        );
+    }
+
+    #[fuchsia::test]
+    fn charset_id_decode_str_utf16_and_ucs2() {
+        for charset in [CharsetId::Utf16, CharsetId::Ucs2] {
+            assert_eq!(charset.decode_str(&[], "fallback"), "");
+            assert_eq!(charset.decode_str(&[0xFE, 0xFF], "fallback"), "");
+            assert_eq!(charset.decode_str(&[0xFF, 0xFE], "fallback"), "");
+
+            // Big-endian BOM stripped.
+            assert_eq!(charset.decode_str(&[0xFE, 0xFF, 0x00, 0x43, 0x00, 0xE9], "fallback"), "Cé");
+            // Little-endian BOM stripped.
+            assert_eq!(charset.decode_str(&[0xFF, 0xFE, 0x43, 0x00, 0xE9, 0x00], "fallback"), "Cé");
+            // Without BOM, defaults to big-endian; surrogate pairs decode cleanly.
+            assert_eq!(
+                charset.decode_str(&[0x00, 0xE9, 0xD8, 0x3C, 0xDF, 0xB5], "fallback"),
+                "é🎵"
+            );
+            // Unpaired surrogate and odd trailing byte.
+            assert_eq!(charset.decode_str(&[0x41], "fallback"), "\u{FFFD}");
+            assert_eq!(
+                charset.decode_str(&[0xFF, 0xFE, 0x41, 0x00, 0x42], "fallback"),
+                "A\u{FFFD}"
+            );
+            assert_eq!(
+                charset.decode_str(&[0xD8, 0x00, 0x00, 0x41, 0x42], "fallback"),
+                "\u{FFFD}A\u{FFFD}"
+            );
+        }
     }
 
     #[fuchsia::test]
@@ -1040,6 +1156,37 @@ mod tests {
     }
 
     #[fuchsia::test]
+    fn media_attribute_entries_decode_non_utf8_charsets() {
+        let buf = [
+            0x05, // 5 attributes
+            // Title: ISO-8859-1 (0x0004) "Café"
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x04, 0x00, 0x04, 0x43, 0x61, 0x66, 0xE9,
+            // ArtistName: UTF-16 (0x03F7) LE BOM + "A🎵"
+            0x00, 0x00, 0x00, 0x02, 0x03, 0xF7, 0x00, 0x08, 0xFF, 0xFE, 0x41, 0x00, 0x3C, 0xD8,
+            0xB5, 0xDF, // AlbumName: UCS-2 (0x03E8) BE without BOM "é"
+            0x00, 0x00, 0x00, 0x03, 0x03, 0xE8, 0x00, 0x02, 0x00, 0xE9,
+            // Genre: UTF-16LE (0x03F6) "Rock"
+            0x00, 0x00, 0x00, 0x06, 0x03, 0xF6, 0x00, 0x08, 0x52, 0x00, 0x6F, 0x00, 0x63, 0x00,
+            0x6B, 0x00, // TrackNumber: Unsupported charset (0x0088)
+            0x00, 0x00, 0x00, 0x04, 0x00, 0x88, 0x00, 0x02, 0x00, 0x01,
+        ];
+        let (attrs, decoded_len) =
+            MediaAttributeEntries::try_decode(&buf, false).expect("should succeed");
+        assert_eq!(decoded_len, buf.len());
+        assert_eq!(
+            attrs,
+            MediaAttributeEntries {
+                title: Some("Café".to_string()),
+                artist_name: Some("A🎵".to_string()),
+                album_name: Some("é".to_string()),
+                genre: Some("Rock".to_string()),
+                track_number: Some(UNKNOWN_VALUE_PLACEHOLDER.to_string()),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[fuchsia::test]
     fn get_item_attributes_command_decode_fail() {
         // Invalid number of attributes.
         let buf = vec![0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x6A, 0x00, 0x01, 'a' as u8];
@@ -1112,6 +1259,65 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(expected, attributes.into());
+    }
+
+    #[fuchsia::test]
+    fn truncate_utf8_char_boundaries() {
+        // Under limit and exact limit are preserved verbatim.
+        assert_eq!(truncate_utf8("hello".to_string(), 10), "hello");
+        assert_eq!(truncate_utf8("hello".to_string(), 5), "hello");
+        assert_eq!(truncate_utf8("éé".to_string(), 4), "éé");
+        assert_eq!(truncate_utf8("hello".to_string(), 0), "");
+        assert_eq!(truncate_utf8("🎵".to_string(), 0), "");
+
+        // 2-byte UTF-8 characters (e.g. ISO-8859-1 'é' = U+00E9).
+        assert_eq!(truncate_utf8("aé".to_string(), 2), "a");
+        assert_eq!(truncate_utf8("éé".to_string(), 3), "é");
+
+        // 3-byte UTF-8 characters (CJK and U+FFFD replacement).
+        assert_eq!(truncate_utf8("a中".to_string(), 3), "a");
+        assert_eq!(truncate_utf8("\u{FFFD}\u{FFFD}".to_string(), 5), "\u{FFFD}");
+
+        // 4-byte UTF-8 characters (emoji).
+        assert_eq!(truncate_utf8("a🎵".to_string(), 4), "a");
+        assert_eq!(truncate_utf8("🎵🎵".to_string(), 7), "🎵");
+    }
+
+    #[fuchsia::test]
+    fn media_attribute_entries_to_fidl_truncates_oversized_values() {
+        // Decode an ISO-8859-1 attribute whose wire length (32,768 bytes) fits in u16,
+        // but expands 2x to 65,536 UTF-8 bytes (> 65,535).
+        let mut wire_buf = vec![0x01]; // 1 attribute
+        wire_buf.extend_from_slice(&u32::from(&MediaAttributeId::Title).to_be_bytes());
+        wire_buf.extend_from_slice(&CharsetId::Iso8859_1.to_be_bytes());
+        wire_buf.extend_from_slice(&32_768u16.to_be_bytes());
+        wire_buf.extend(std::iter::repeat_n(0xE9, 32_768));
+
+        let (mut entries, decoded_len) =
+            MediaAttributeEntries::try_decode(&wire_buf, false).expect("decode should succeed");
+        assert_eq!(decoded_len, wire_buf.len());
+        assert_eq!(entries.title.as_deref().map(str::len), Some(65_536));
+
+        // Populate all other FIDL-mapped attribute fields with values exceeding 65,535 bytes.
+        entries.artist_name = Some("中".repeat(21_846)); // 65,538 bytes -> 65,535 bytes
+        entries.album_name = Some("🎵".repeat(16_384)); // 65,536 bytes -> 65,532 bytes
+        entries.track_number = Some("a".repeat(65_536)); // 65,536 bytes -> 65,535 bytes
+        entries.total_number_of_tracks = Some("é".repeat(32_768)); // 65,536 bytes -> 65,534 bytes
+        entries.genre = Some("\u{FFFD}".repeat(21_846)); // 65,538 bytes -> 65,535 bytes
+        entries.playing_time = Some(format!("a{}", "🎵".repeat(16_384))); // 65,537 bytes -> 65,533 bytes
+
+        let converted: fidl::MediaAttributes = entries.into();
+        assert_eq!(converted.title.as_deref().map(str::len), Some(65_534));
+        assert_eq!(converted.artist_name.as_deref().map(str::len), Some(65_535));
+        assert_eq!(converted.album_name.as_deref().map(str::len), Some(65_532));
+        assert_eq!(converted.track_number.as_deref().map(str::len), Some(65_535));
+        assert_eq!(converted.total_number_of_tracks.as_deref().map(str::len), Some(65_534));
+        assert_eq!(converted.genre.as_deref().map(str::len), Some(65_535));
+        assert_eq!(converted.playing_time.as_deref().map(str::len), Some(65_533));
+
+        // Must encode via FIDL without `fidl::Error::StringTooLong`.
+        let encoded = ::fidl::persist(&converted).expect("FIDL encoding should succeed");
+        assert!(!encoded.is_empty());
     }
 
     #[fuchsia::test]

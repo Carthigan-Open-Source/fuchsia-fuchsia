@@ -366,14 +366,16 @@ mod tests {
     }
 
     #[fuchsia::test]
-    // Test GetPlayerApplicationSettingValueTextResponse decoding gracefully handles
-    // non-UTF-8 and unknown CharsetIds by substituting a placeholder description.
+    // Test GetPlayerApplicationSettingValueTextResponse decoding decodes supported non-UTF-8
+    // charsets and substitutes a placeholder description for unknown CharsetIds.
     fn test_get_player_application_setting_value_text_response_decode_non_utf8_charset() {
         #[rustfmt::skip]
         let command = [
-            0x03,
-            // Known non-UTF-8 charset (UTF-16 = 0x03F7).
-            0x10, 0x03, 0xF7, 0x05, 0x61, 0x62, 0x63, 0x64, 0x65,
+            0x04,
+            // Known non-UTF-8 charset (UTF-16 = 0x03F7, LE BOM + "On").
+            0x10, 0x03, 0xF7, 0x06, 0xFF, 0xFE, 0x4F, 0x00, 0x6E, 0x00,
+            // Known non-UTF-8 charset (ISO-8859-1 = 0x0004, "Café").
+            0x11, 0x00, 0x04, 0x04, 0x43, 0x61, 0x66, 0xE9,
             // Unknown / out-of-range charset (0xFFFF) with non-UTF-8 bytes.
             0x02, 0xFF, 0xFF, 0x02, 0xFF, 0xFE,
             // Valid UTF-8 entry in the same response.
@@ -382,7 +384,8 @@ mod tests {
         assert_eq!(
             decode_infos(&command),
             vec![
-                ValueInfo::new(0x10, UNKNOWN_VALUE_PLACEHOLDER),
+                ValueInfo::new(0x10, "On"),
+                ValueInfo::new(0x11, "Café"),
                 ValueInfo::new(0x02, UNKNOWN_VALUE_PLACEHOLDER),
                 ValueInfo::new(0x03, "Off"),
             ]

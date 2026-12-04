@@ -97,7 +97,7 @@ pub struct AttributeInfo {
 }
 
 impl AttributeInfo {
-    /// Placeholder description used when the charset ID is not UTF-8 compatible.
+    /// Placeholder description used when the charset ID is unsupported.
     const UNKNOWN_ATTRIBUTE_PLACEHOLDER: &str = "Unknown Attribute";
 
     pub fn new(
@@ -345,14 +345,16 @@ mod tests {
     }
 
     #[fuchsia::test]
-    // Test GetPlayerApplicationSettingAttributeTextResponse decoding gracefully handles
-    // non-UTF-8 and unknown CharsetIds by substituting a placeholder description.
+    // Test GetPlayerApplicationSettingAttributeTextResponse decoding decodes supported non-UTF-8
+    // charsets and substitutes a placeholder description for unknown CharsetIds.
     fn test_get_player_application_setting_attribute_text_response_decode_non_utf8_charset() {
         #[rustfmt::skip]
         let command = [
-            0x03,
+            0x04,
             // Known non-UTF-8 charset (ISO-8859-1 = 0x0004).
-            0x02, 0x00, 0x04, 0x02, 0x62, 0x78,
+            0x02, 0x00, 0x04, 0x02, 0x62, 0xE9,
+            // Known non-UTF-8 charset (UCS-2 = 0x03E8).
+            0x03, 0x03, 0xE8, 0x04, 0x00, 0x41, 0x00, 0xE9,
             // Unknown / out-of-range charset (0xFFFF) with non-UTF-8 bytes.
             0x01, 0xFF, 0xFF, 0x02, 0xFF, 0xFE,
             // Valid UTF-8 entry in the same response.
@@ -361,10 +363,8 @@ mod tests {
         assert_eq!(
             decode_infos(&command),
             vec![
-                AttributeInfo::new(
-                    PlayerApplicationSettingAttributeId::RepeatStatusMode,
-                    AttributeInfo::UNKNOWN_ATTRIBUTE_PLACEHOLDER,
-                ),
+                AttributeInfo::new(PlayerApplicationSettingAttributeId::RepeatStatusMode, "bé"),
+                AttributeInfo::new(PlayerApplicationSettingAttributeId::ShuffleMode, "Aé"),
                 AttributeInfo::new(
                     PlayerApplicationSettingAttributeId::Equalizer,
                     AttributeInfo::UNKNOWN_ATTRIBUTE_PLACEHOLDER,

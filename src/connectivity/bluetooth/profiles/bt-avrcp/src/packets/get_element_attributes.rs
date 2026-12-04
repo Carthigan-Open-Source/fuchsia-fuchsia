@@ -302,6 +302,23 @@ mod tests {
     }
 
     #[test]
+    fn test_get_element_attributes_response_decode_non_utf8() {
+        let b = GetElementAttributesResponse::decode(&[
+            0x03, // count
+            // Title: ISO-8859-1 (0x0004) "Café"
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x04, 0x00, 0x04, 0x43, 0x61, 0x66, 0xE9,
+            // ArtistName: UTF-16 (0x03F7) with BE BOM "Aé"
+            0x00, 0x00, 0x00, 0x02, 0x03, 0xF7, 0x00, 0x06, 0xFE, 0xFF, 0x00, 0x41, 0x00, 0xE9,
+            // AlbumName: UCS-2 (0x03E8) without BOM "ü"
+            0x00, 0x00, 0x00, 0x03, 0x03, 0xE8, 0x00, 0x02, 0x00, 0xFC,
+        ])
+        .expect("unable to decode packet");
+        assert_eq!(b.0.title.as_deref(), Some("Café"));
+        assert_eq!(b.0.artist_name.as_deref(), Some("Aé"));
+        assert_eq!(b.0.album_name.as_deref(), Some("ü"));
+    }
+
+    #[test]
     fn test_encode_packets() {
         let b = GetElementAttributesResponse(MediaAttributeEntries {
             title: Some(String::from(

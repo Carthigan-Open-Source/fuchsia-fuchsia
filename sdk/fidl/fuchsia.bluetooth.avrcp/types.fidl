@@ -435,6 +435,9 @@ type PlayerFeatureBitsExt = strict bits : uint64 {
     // Octet 0 bits 5 onwards are reserved.
 };
 
+/// The maximum length of a displayable name for browseable items.
+const MAX_DISPLAYABLE_NAME_LENGTH uint64 = 255;
+
 /// Response data for the browseable items associated with a media player.
 /// Defined by AVRCP 1.6.2 section 6.10.2.1.
 type MediaPlayerItem = table {
@@ -442,7 +445,7 @@ type MediaPlayerItem = table {
     2: major_type MajorPlayerType;
     3: sub_type PlayerSubType;
     4: playback_status PlaybackStatus;
-    5: displayable_name string:255;
+    5: displayable_name string:MAX_DISPLAYABLE_NAME_LENGTH;
     6: feature_bits PlayerFeatureBits;
     7: feature_bits_ext PlayerFeatureBitsExt;
 };
@@ -452,7 +455,7 @@ type MediaPlayerItem = table {
 type MediaElementItem = table {
     1: media_element_uid uint64;
     2: media_type MediaType;
-    3: displayable_name string:255;
+    3: displayable_name string:MAX_DISPLAYABLE_NAME_LENGTH;
     4: attributes MediaAttributes;
 };
 
@@ -462,7 +465,7 @@ type FolderItem = table {
     1: folder_uid uint64;
     2: folder_type FolderType;
     3: is_playable bool;
-    4: displayable_name string:255;
+    4: displayable_name string:MAX_DISPLAYABLE_NAME_LENGTH;
 };
 
 /// Items returned from GetFolderItems(Filesystem) may be either a folder or media element.

@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use crate::packets::{
     ATTRIBUTE_ID_LEN, AdvancedDecodable, CharsetId, Error, FolderType, ItemType,
     MediaAttributeEntries, MediaAttributeId, MediaType, PacketResult, PlaybackStatus, Scope,
-    StatusCode, adjust_byte_size,
+    StatusCode, adjust_byte_size, truncate_displayable_name,
 };
 
 const DEFAULT_PLAYER_FEATURE_BITS: fidl_avrcp::PlayerFeatureBits =
@@ -433,7 +433,7 @@ impl From<MediaPlayerItem> for fidl_avrcp::MediaPlayerItem {
             major_type: fidl_avrcp::MajorPlayerType::from_bits(src.major_player_type),
             sub_type: fidl_avrcp::PlayerSubType::from_bits(src.player_sub_type),
             playback_status: Some(src.play_status.into()),
-            displayable_name: Some(src.name),
+            displayable_name: Some(truncate_displayable_name(src.name)),
             feature_bits: Some(fidl_avrcp::PlayerFeatureBits::from_bits_truncate(
                 src.feature_bit_mask[0],
             )),
@@ -560,7 +560,7 @@ impl From<FolderItem> for fidl_avrcp::FileSystemItem {
             folder_uid: Some(src.folder_uid),
             folder_type: Some(src.folder_type.into()),
             is_playable: Some(src.is_playable),
-            displayable_name: Some(src.name),
+            displayable_name: Some(truncate_displayable_name(src.name)),
             ..Default::default()
         })
     }
@@ -656,7 +656,7 @@ impl From<MediaElementItem> for fidl_avrcp::FileSystemItem {
         Self::MediaElement(fidl_avrcp::MediaElementItem {
             media_element_uid: Some(src.element_uid),
             media_type: Some(src.media_type.into()),
-            displayable_name: Some(src.name),
+            displayable_name: Some(truncate_displayable_name(src.name)),
             attributes: Some(src.attributes.into()),
             ..Default::default()
         })
@@ -1676,12 +1676,12 @@ mod tests {
             }
         );
 
-        // Non-UTF-8 charset ID falls back to "Media Element", and invalid UTF-8 bytes are replaced
-        // lossily.
-        let non_utf8_buf = [0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 5, 0, 2, 0x61, 0x62, 0];
-        let (item, decoded_len) =
-            MediaElementItem::try_decode(&non_utf8_buf[..], false).expect("should have succeeded");
-        assert_eq!(decoded_len, non_utf8_buf.len());
+        // Unsupported charset ID falls back to "Media Element", and invalid UTF-8 bytes are
+        // replaced lossily.
+        let unsupported_charset_buf = [0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 5, 0, 2, 0x61, 0x62, 0];
+        let (item, decoded_len) = MediaElementItem::try_decode(&unsupported_charset_buf[..], false)
+            .expect("should have succeeded");
+        assert_eq!(decoded_len, unsupported_charset_buf.len());
         assert_eq!(item.name, "Media Element");
 
         let invalid_utf8_buf = [0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 106, 0, 2, 0xFF, 0xFE, 0];
@@ -1689,6 +1689,17 @@ mod tests {
             .expect("should have succeeded");
         assert_eq!(decoded_len, invalid_utf8_buf.len());
         assert_eq!(item.name, "\u{FFFD}\u{FFFD}");
+
+        // Non-UTF-8 displayable name (ISO-8859-1) and attribute (UTF-16) decode properly.
+        let non_utf8_buf = [
+            0, 0, 0, 0, 0, 0, 0, 5, 0, 0x00, 0x04, 0, 4, 0x43, 0x61, 0x66, 0xE9, 1, 0, 0, 0, 1,
+            0x03, 0xF7, 0, 4, 0x00, 0x41, 0x00, 0xE9,
+        ];
+        let (item, decoded_len) =
+            MediaElementItem::try_decode(&non_utf8_buf[..], false).expect("should have succeeded");
+        assert_eq!(decoded_len, non_utf8_buf.len());
+        assert_eq!(item.name, "Café");
+        assert_eq!(item.attributes.title.as_deref(), Some("Aé"));
     }
 
     /// Tests decoding a MediaElementItem succeeds.
@@ -1870,5 +1881,88 @@ mod tests {
                 ..Default::default()
             })
         );
+    }
+
+    /// Appends a `(charset_id, u16 length, bytes)` AVRCP string field to `buf`.
+    fn append_encoded_str(buf: &mut Vec<u8>, charset: CharsetId, bytes: &[u8]) {
+        buf.extend_from_slice(&charset.to_be_bytes());
+        buf.extend_from_slice(
+            &u16::try_from(bytes.len()).expect("string length fits in u16").to_be_bytes(),
+        );
+        buf.extend_from_slice(bytes);
+    }
+
+    #[fuchsia::test]
+    fn test_media_player_item_to_fidl_truncates_oversized_displayable_name() {
+        // 200 ISO-8859-1 bytes of 0xE9 ('é') decode to 400 UTF-8 bytes, which must truncate to
+        // 254 bytes (127 'é' chars) to respect MAX_DISPLAYABLE_NAME_LENGTH (255).
+        let mut player_buf =
+            vec![0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        append_encoded_str(&mut player_buf, CharsetId::Iso8859_1, &vec![0xE9; 200]);
+
+        let (player_item, decoded_len) =
+            MediaPlayerItem::try_decode(&player_buf, false).expect("decode should succeed");
+        assert_eq!(decoded_len, player_buf.len());
+        assert_eq!(player_item.name.len(), 400);
+
+        let fidl_player: fidl_avrcp::MediaPlayerItem = player_item.into();
+        let player_name = fidl_player.displayable_name.as_deref().expect("name should be set");
+        assert_eq!(player_name.len(), 254);
+        assert!(player_name.chars().all(|c| c == 'é'));
+        let _ = fidl::persist(&fidl_player).expect("FIDL encoding should succeed");
+    }
+
+    #[fuchsia::test]
+    fn test_folder_item_to_fidl_truncates_oversized_displayable_name() {
+        // UTF-16BE 'a' + 64 surrogate-pair emojis ('🎵') = 257 UTF-8 bytes, which must truncate on
+        // a char boundary to 1 + 63 * 4 = 253 bytes.
+        let mut folder_buf = vec![0, 0, 0, 0, 0, 0, 0, 1, 3, 1];
+        let mut folder_name_bytes = vec![0x00, 0x61];
+        folder_name_bytes.extend(std::iter::repeat_n([0xD8, 0x3C, 0xDF, 0xB5], 64).flatten());
+        append_encoded_str(&mut folder_buf, CharsetId::Utf16be, &folder_name_bytes);
+
+        let (folder_item, decoded_len) =
+            FolderItem::try_decode(&folder_buf, false).expect("decode should succeed");
+        assert_eq!(decoded_len, folder_buf.len());
+        assert_eq!(folder_item.name.len(), 257);
+
+        let fidl_folder: fidl_avrcp::FileSystemItem = folder_item.into();
+        let fidl_avrcp::FileSystemItem::Folder(ref folder) = fidl_folder else {
+            panic!("expected Folder variant");
+        };
+        let folder_name = folder.displayable_name.as_deref().expect("name should be set");
+        assert_eq!(folder_name.len(), 253);
+        assert!(folder_name.starts_with('a'));
+        assert!(folder_name[1..].chars().all(|c| c == '🎵'));
+        let _ = fidl::persist(&fidl_folder).expect("FIDL encoding should succeed");
+    }
+
+    #[fuchsia::test]
+    fn test_media_element_item_to_fidl_truncates_oversized_displayable_name() {
+        // UTF-16LE 86 CJK chars ('中' = U+4E2D) = 258 UTF-8 bytes -> 255 bytes, plus an oversized
+        // ISO-8859-1 title attribute (32,768 * 0xE9 -> 65,536 bytes -> 65,534 bytes).
+        let mut element_buf = vec![0, 0, 0, 0, 0, 0, 0, 2, 0];
+        let element_name_bytes: Vec<u8> = std::iter::repeat_n([0x2D, 0x4E], 86).flatten().collect();
+        append_encoded_str(&mut element_buf, CharsetId::Utf16le, &element_name_bytes);
+        element_buf.push(1); // 1 attribute
+        element_buf.extend_from_slice(&u32::from(&MediaAttributeId::Title).to_be_bytes());
+        append_encoded_str(&mut element_buf, CharsetId::Iso8859_1, &vec![0xE9; 32_768]);
+
+        let (element_item, decoded_len) =
+            MediaElementItem::try_decode(&element_buf, false).expect("decode should succeed");
+        assert_eq!(decoded_len, element_buf.len());
+        assert_eq!(element_item.name.len(), 258);
+
+        let fidl_element: fidl_avrcp::FileSystemItem = element_item.into();
+        let fidl_avrcp::FileSystemItem::MediaElement(ref elem) = fidl_element else {
+            panic!("expected MediaElement variant");
+        };
+        let elem_name = elem.displayable_name.as_deref().expect("name should be set");
+        assert_eq!(elem_name.len(), 255);
+        assert!(elem_name.chars().all(|c| c == '中'));
+        let elem_title =
+            elem.attributes.as_ref().and_then(|a| a.title.as_deref()).expect("title should be set");
+        assert_eq!(elem_title.len(), 65_534);
+        let _ = fidl::persist(&fidl_element).expect("FIDL encoding should succeed");
     }
 }

@@ -134,16 +134,7 @@ impl Controller {
         let buf = self.peer.send_vendor_dependent_command(&cmd).await?;
         let response = GetElementAttributesResponse::decode(&buf[..])?;
         debug!("get_media_attributes received response {:?}", response);
-        Ok(fidl_avrcp::MediaAttributes {
-            title: response.0.title.clone(),
-            artist_name: response.0.artist_name.clone(),
-            album_name: response.0.album_name.clone(),
-            track_number: response.0.track_number.clone(),
-            total_number_of_tracks: response.0.total_number_of_tracks.clone(),
-            genre: response.0.genre.clone(),
-            playing_time: response.0.playing_time,
-            ..Default::default()
-        })
+        Ok(response.0.into())
     }
 
     /// Send a GetCapabilities command requesting all supported events by the peer.
@@ -857,5 +848,101 @@ pub mod tests {
             .expect("should have succeeded");
 
         assert_matches!(exec.run_until_stalled(&mut play_fut).expect("should be ready"), Err(_));
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn get_media_attributes_truncates_oversized_values(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+
+        let (controller, remote_avc_peer, remote_avctp_peer) = set_up(transport);
+        let mut avctp_cmd_stream = remote_avctp_peer.take_command_stream();
+        let mut avc_cmd_stream = remote_avc_peer.take_command_stream();
+        expect_outgoing_commands(&mut exec, &mut avc_cmd_stream, &mut avctp_cmd_stream);
+
+        let get_attrs_fut = controller.get_media_attributes();
+        let mut get_attrs_fut = pin!(get_attrs_fut);
+        exec.run_until_stalled(&mut get_attrs_fut).expect_pending("result not ready");
+
+        let mut command = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+        assert!(command.is_vendor_dependent());
+        let (pdu_id, _) = decode_avc_vendor_command(&command).expect("should succeed");
+        assert_eq!(pdu_id, PduId::GetElementAttributes);
+
+        // Build a GetElementAttributes response payload containing all 7 FIDL-mapped attributes,
+        // each expanding beyond fidl_avrcp::MAX_ATTRIBUTE_VALUE_LENGTH (65,535 bytes).
+        let mut payload = vec![7u8]; // 7 attributes
+        let push_attr =
+            |buf: &mut Vec<u8>, id: MediaAttributeId, charset: CharsetId, data: &[u8]| {
+                buf.extend_from_slice(&u32::from(&id).to_be_bytes());
+                buf.extend_from_slice(&charset.to_be_bytes());
+                buf.extend_from_slice(&(u16::try_from(data.len()).unwrap()).to_be_bytes());
+                buf.extend_from_slice(data);
+            };
+        // Title: ISO-8859-1 32,768 * 'é' -> 65,536 UTF-8 bytes -> 65,534 bytes
+        push_attr(&mut payload, MediaAttributeId::Title, CharsetId::Iso8859_1, &vec![0xE9; 32_768]);
+        // ArtistName: UTF-16BE 21,846 * '中' -> 65,538 UTF-8 bytes -> 65,535 bytes
+        let cjk_be: Vec<u8> = std::iter::repeat_n([0x4E, 0x2D], 21_846).flatten().collect();
+        push_attr(&mut payload, MediaAttributeId::ArtistName, CharsetId::Utf16be, &cjk_be);
+        // AlbumName: UTF-16LE 'a' + 21,845 * '中' (43,692 wire bytes) -> 65,536 UTF-8 bytes -> 65,533 bytes
+        let mut album_le = vec![0x61, 0x00];
+        album_le.extend(std::iter::repeat_n([0x2D, 0x4E], 21_845).flatten());
+        push_attr(&mut payload, MediaAttributeId::AlbumName, CharsetId::Utf16le, &album_le);
+        // TrackNumber: invalid UTF-8 21,846 * 0xFF -> 65,538 UTF-8 bytes of U+FFFD -> 65,535 bytes
+        push_attr(
+            &mut payload,
+            MediaAttributeId::TrackNumber,
+            CharsetId::Utf8,
+            &vec![0xFF; 21_846],
+        );
+        // TotalNumberOfTracks: UCS-2 "ab" + 21,845 * '中' (43,694 wire bytes) -> 65,537 UTF-8 bytes -> 65,534 bytes
+        let mut total_tracks_ucs2 = vec![0x00, 0x61, 0x00, 0x62];
+        total_tracks_ucs2.extend(std::iter::repeat_n([0x4E, 0x2D], 21_845).flatten());
+        push_attr(
+            &mut payload,
+            MediaAttributeId::TotalNumberOfTracks,
+            CharsetId::Ucs2,
+            &total_tracks_ucs2,
+        );
+        // Genre: UTF-16 (no BOM, defaults BE) 21,846 * '中' -> 65,538 UTF-8 bytes -> 65,535 bytes
+        push_attr(&mut payload, MediaAttributeId::Genre, CharsetId::Utf16, &cjk_be);
+        // PlayingTime: ISO-8859-1 'a' + 32,768 * 'é' -> 65,537 UTF-8 bytes -> 65,535 bytes
+        let mut playing_time = vec![b'a'];
+        playing_time.extend(std::iter::repeat_n(0xE9, 32_768));
+        push_attr(&mut payload, MediaAttributeId::PlayingTime, CharsetId::Iso8859_1, &playing_time);
+
+        let fragments = RawVendorDependentPacket::new(PduId::GetElementAttributes, &payload)
+            .encode_packets()
+            .expect("fragmentation should succeed");
+        for (i, fragment) in fragments.iter().enumerate() {
+            command
+                .send_response(bt_avctp::AvcResponseType::ImplementedStable, fragment)
+                .expect("send fragment");
+            drop(command);
+            if i + 1 < fragments.len() {
+                exec.run_until_stalled(&mut get_attrs_fut).expect_pending("awaiting continuation");
+                command = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+                let (cont_pdu, _) = decode_avc_vendor_command(&command).expect("decode cont");
+                assert_eq!(cont_pdu, PduId::RequestContinuingResponse);
+            } else {
+                break;
+            }
+        }
+
+        let attrs = exec
+            .run_until_stalled(&mut get_attrs_fut)
+            .expect("result ready")
+            .expect("get_media_attributes should succeed");
+
+        assert_eq!(attrs.title.as_deref().map(str::len), Some(65_534));
+        assert_eq!(attrs.artist_name.as_deref().map(str::len), Some(65_535));
+        assert_eq!(attrs.album_name.as_deref().map(str::len), Some(65_533));
+        assert_eq!(attrs.track_number.as_deref().map(str::len), Some(65_535));
+        assert_eq!(attrs.total_number_of_tracks.as_deref().map(str::len), Some(65_534));
+        assert_eq!(attrs.genre.as_deref().map(str::len), Some(65_535));
+        assert_eq!(attrs.playing_time.as_deref().map(str::len), Some(65_535));
+
+        let _ = fidl::persist(&attrs).expect("FIDL encoding should succeed");
     }
 }
