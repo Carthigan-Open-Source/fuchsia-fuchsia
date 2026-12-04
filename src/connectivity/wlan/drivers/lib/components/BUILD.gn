@@ -49,11 +49,13 @@ source_set("cpp") {
     "cpp/include/wlan/drivers/components/priority.h",
     "cpp/include/wlan/drivers/components/priority_queue.h",
   ]
+  deps = [ "//sdk/lib/fidl/cpp:cpp_base" ]
   public_configs = [ ":wlan_drivers_components_cpp_config" ]
   visibility = [
     ":*",
     "//src/connectivity/wlan/drivers/lib/components/cpp/test:*",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:*",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:*",
   ]
   public_deps = [
     "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",

@@ -50,6 +50,15 @@ fuchsia_driver_package("package") {
 }
 
 source_set("common") {
+  # Transitively #includes headers from //src/lib/ddktl:ddktl without a direct
+  # dependency.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+  check_includes = false
+
+  # Allow dependents to #include transitive public_deps headers without
+  # declaring direct dependencies on them.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
   sources = [
     "bt_transport_usb.cc",
     "bt_transport_usb.h",
@@ -65,6 +74,7 @@ source_set("common") {
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/component/outgoing/cpp",
+    "//sdk/lib/stdcompat",
     "//src/devices/bind/fuchsia.usb:fuchsia.usb_cpp",
     "//src/devices/lib/driver",
     "//src/devices/lib/driver:driver_runtime",
@@ -72,6 +82,10 @@ source_set("common") {
     "//src/lib/listnode",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/sync",
+  ]
+  deps = [
+    "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
   ]
 }
 
@@ -87,13 +101,16 @@ cc_test_executable("tests_executable") {
 
   deps = [
     ":common",
+    "//sdk/fidl/fuchsia.hardware.bluetooth:fuchsia.hardware.bluetooth_cpp",
     "//sdk/lib/fdio",
     "//sdk/lib/fit",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/testing/mock-ddk",
     "//src/devices/usb/testing/descriptor-builder",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
     "//third_party/googletest:gtest",
+    "//zircon/system/ulib/sync",
   ]
 }
 

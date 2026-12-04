@@ -102,6 +102,7 @@ source_set("dfv2") {
   public_deps = [
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/stdcompat",
+    "//sdk/lib/syslog/structured_backend",
     "//zircon/system/ulib/trace",
   ]
   public_deps += [ "//sdk/lib/driver/compat/cpp" ]

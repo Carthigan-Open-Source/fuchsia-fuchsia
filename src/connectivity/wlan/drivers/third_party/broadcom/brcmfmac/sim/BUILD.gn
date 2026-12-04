@@ -48,23 +48,33 @@ source_set("sim_common") {
     "sim_utils.h",
   ]
   deps = [
+    "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
     "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_env_cpp",
+    "//src/connectivity/wlan/drivers/lib/log/cpp:dfv2",
     "//src/devices/lib/broadcom",
     "//third_party/bcmdhd/crossdriver:bcmdhd_crossdriver",
-    "//zircon/system/public",
   ]
   public_deps = [
+    "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_cpp",
     "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
     "//sdk/lib/async",
     "//sdk/lib/async_patterns/testing/cpp",
+    "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/driver/testing/cpp",
+    "//sdk/lib/stdcompat",
+    "//src/connectivity/wlan/drivers/lib/components:cpp",
     "//src/connectivity/wlan/drivers/lib/components/cpp/test:support",
+    "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/testing/lib/sim-env",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:bcdc",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:debug",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/inspect",
+    "//src/connectivity/wlan/lib/common/cpp:common",
+    "//zircon/system/public",
+    "//zircon/system/ulib/sync:sync-cpp",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -75,9 +85,17 @@ source_set("sim") {
   testonly = true
   sources = [ "sim_fw.cc" ]
   deps = [
+    "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
+    "//src/connectivity/wlan/drivers/lib/log/cpp:dfv2",
+    "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/testing/lib/sim-env",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:debug",
+    "//src/connectivity/wlan/lib/common/cpp:common",
+    "//src/devices/lib/broadcom",
+    "//third_party/bcmdhd/crossdriver:bcmdhd_crossdriver",
     "//zircon/system/public",
+    "//zircon/system/ulib/zx",
   ]
   public_deps = [ ":sim_common" ]
   public_configs = [ ":config_sim" ]
@@ -91,10 +109,17 @@ source_set("sim_mfg") {
   testonly = true
   sources = [ "sim_fw.cc" ]
   deps = [
+    "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
+    "//src/connectivity/wlan/drivers/lib/log/cpp:dfv2",
+    "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/testing/lib/sim-env",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:debug",
+    "//src/connectivity/wlan/lib/common/cpp:common",
+    "//src/devices/lib/broadcom",
+    "//third_party/bcmdhd/crossdriver:bcmdhd_crossdriver",
     "//zircon/system/public",
+    "//zircon/system/ulib/zx",
   ]
   public_deps = [ ":sim_common" ]
   public_configs = [ ":config_sim_mfg" ]

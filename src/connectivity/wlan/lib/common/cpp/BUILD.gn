@@ -60,7 +60,9 @@ source_set("common") {
   ]
   public_deps = []
   public_deps += [
+    "//sdk/lib/stdcompat",
     "//src/connectivity/wlan/drivers/lib/macaddr",
+    "//src/zircon/lib/zircon",
     "//zircon/system/ulib/zx",
   ]
   public_deps += [ "//zircon/system/ulib/fbl" ]
@@ -79,6 +81,7 @@ cc_test_executable("mcs_rate_lookup_test") {
   deps = [
     ":common",
     "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_cpp",
+    "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
     "//src/lib/fxl/test:gtest_main",
   ]
   testonly = true

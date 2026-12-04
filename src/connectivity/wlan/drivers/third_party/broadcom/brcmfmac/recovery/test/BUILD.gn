@@ -21,12 +21,16 @@ cc_test_executable("recovery_trigger_test") {
   testonly = true
   sources = [ "recovery_trigger_test.cc" ]
   deps = [
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/driver/testing/cpp:scoped_global_logger",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:linuxisms",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/recovery",
     "//src/connectivity/wlan/lib/common/cpp:common",
     "//src/lib/fxl/test:gtest_main",
+    "//zircon/system/public",
     "//zircon/system/ulib/sync",
   ]
 }

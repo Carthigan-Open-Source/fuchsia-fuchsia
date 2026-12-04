@@ -12,6 +12,8 @@ test("firmware_test") {
     "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/driver/testing/cpp:scoped_global_logger",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/chipset",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/public",
     "//zircon/system/ulib/zxtest",
   ]
 }

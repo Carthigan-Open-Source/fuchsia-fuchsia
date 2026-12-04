@@ -42,16 +42,24 @@ source_set("support") {
     "network_device_client.h",
     "test_network_device_ifc.h",
   ]
+  deps = [
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/driver/logging/cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
+  ]
   visibility = [
     ":*",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:*",
   ]
   public_deps = [
     "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
     "//sdk/lib/async_patterns/testing/cpp",
     "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/fidl",
+    "//sdk/lib/fidl_driver",
   ]
+  check_includes = false
 }
 
 cc_test_executable("components_test") {
@@ -68,8 +76,10 @@ cc_test_executable("components_test") {
   deps = [
     ":support",
     "//sdk/lib/async:async-cpp",
+    "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/driver/testing/cpp:minimal_compat_environment",
+    "//sdk/lib/stdcompat",
     "//src/connectivity/wlan/drivers/lib/components:cpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
@@ -77,6 +87,7 @@ cc_test_executable("components_test") {
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 fuchsia_unittest_package("wlan-drivers-components-tests") {

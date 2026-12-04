@@ -23,6 +23,9 @@ source_set("sim_test") {
   public = [ "sim_test.h" ]
   public_deps = [
     "//sdk/fidl/fuchsia.wlan.phy:fuchsia.wlan.phy_cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async_patterns/testing/cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
     "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/fdio",
     "//src/connectivity/wlan/drivers/lib/macaddr",
@@ -37,6 +40,15 @@ source_set("sim_test") {
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
   configs += [ "//build/config:Wno-conversion" ]
+  deps = [
+    "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_cpp",
+    "//sdk/fidl/fuchsia.wlan.fullmac:fuchsia.wlan.fullmac_cpp",
+    "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
+    "//sdk/lib/driver/outgoing/cpp",
+    "//sdk/lib/driver/runtime:driver_runtime",
+    "//src/connectivity/wlan/lib/common/cpp:common",
+    "//zircon/system/ulib/fbl",
+  ]
 }
 
 cc_test_executable("active_scan_test") {
@@ -49,7 +61,10 @@ cc_test_executable("active_scan_test") {
     "//src/connectivity/wlan/drivers/testing/lib/sim-env",
     "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -67,7 +82,10 @@ cc_test_executable("arp_test") {
     "//src/connectivity/wlan/drivers/testing/lib/sim-env",
     "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -84,7 +102,9 @@ cc_test_executable("auth_test") {
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//zircon/system/public",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -98,6 +118,8 @@ cc_test_executable("bad_entropy_test") {
   deps = [
     ":sim_test",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -113,7 +135,9 @@ cc_test_executable("beacon_lost_test") {
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//zircon/system/public",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -128,6 +152,8 @@ cc_test_executable("bootloader_mac_addr_test") {
     ":sim_test",
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -138,7 +164,11 @@ cc_test_executable("call_after_del_iface_test") {
   output_name = "call_after_del_iface_test"
   testonly = true
   sources = [ "call_after_del_iface_test.cc" ]
-  deps = [ ":sim_test" ]
+  deps = [
+    ":sim_test",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zxtest",
+  ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
   configs += [ "//build/config:Wno-conversion" ]
@@ -150,8 +180,12 @@ cc_test_executable("cc_test") {
   sources = [ "cc_test.cc" ]
   deps = [
     ":sim_test",
+    "//sdk/fidl/fuchsia.wlan.phy:fuchsia.wlan.phy_cpp",
     "//src/connectivity/wlan/drivers/testing/lib/sim-env",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -165,6 +199,8 @@ cc_test_executable("factory_device_test") {
   deps = [
     ":sim_test",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
+    "//zircon/system/ulib/zxtest",
   ]
 }
 
@@ -176,7 +212,9 @@ cc_test_executable("channel_switch_test") {
     ":sim_test",
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//zircon/system/public",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -194,6 +232,11 @@ cc_test_executable("connect_test") {
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
+    "//src/connectivity/wlan/lib/common/cpp:common",
+    "//src/devices/lib/broadcom",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -206,12 +249,16 @@ cc_test_executable("crash_recovery_test") {
   sources = [ "crash_recovery_test.cc" ]
   deps = [
     ":sim_test",
+    "//sdk/lib/async:async-cpp",
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/testing/lib/sim-env",
     "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/test:device_inspect_utils",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//zircon/system/ulib/inspect",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -228,8 +275,13 @@ cc_test_executable("create_softap_test") {
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/testing/lib/sim-env",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/test:device_inspect_utils",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//src/devices/lib/broadcom",
+    "//zircon/system/public",
+    "//zircon/system/ulib/inspect",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -244,8 +296,11 @@ cc_test_executable("data_frame_test") {
     ":sim_test",
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/test:device_inspect_utils",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//zircon/system/public",
+    "//zircon/system/ulib/inspect",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -258,10 +313,13 @@ cc_test_executable("disconnect_test") {
   sources = [ "disconnect_test.cc" ]
   deps = [
     ":sim_test",
+    "//sdk/fidl/fuchsia.wlan.fullmac:fuchsia.wlan.fullmac_cpp",
     "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -275,10 +333,14 @@ cc_test_executable("dynamic_if_test") {
   deps = [
     ":sim_test",
     "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
+    "//sdk/lib/fidl/cpp/wire",
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//src/devices/lib/broadcom",
+    "//zircon/system/public",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -294,6 +356,9 @@ cc_test_executable("err_inject_test") {
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//src/devices/lib/broadcom",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -304,7 +369,11 @@ cc_test_executable("escan_params_test") {
   output_name = "escan_params_test"
   testonly = true
   sources = [ "escan_params_test.cc" ]
-  deps = [ ":sim_test" ]
+  deps = [
+    ":sim_test",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zxtest",
+  ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
   configs += [ "//build/config:Wno-conversion" ]
@@ -320,6 +389,8 @@ cc_test_executable("firmware_config_test") {
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim",
     "//zircon/system/public",
+    "//zircon/system/ulib/sync:sync-cpp",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -334,6 +405,8 @@ cc_test_executable("ifc_query_test") {
     ":sim_test",
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -348,6 +421,8 @@ cc_test_executable("ifc_query_feature_support_test") {
     ":sim_test",
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -364,6 +439,8 @@ cc_test_executable("iovar_test") {
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:bcdc",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim",
+    "//src/devices/lib/broadcom",
+    "//zircon/system/public",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -374,7 +451,11 @@ cc_test_executable("lifecycle_test") {
   output_name = "lifecycle_test"
   testonly = true
   sources = [ "lifecycle_test.cc" ]
-  deps = [ ":sim_test" ]
+  deps = [
+    ":sim_test",
+    "//sdk/fidl/fuchsia.wlan.phy:fuchsia.wlan.phy_cpp",
+    "//zircon/system/public",
+  ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
   configs += [ "//build/config:Wno-conversion" ]
@@ -386,13 +467,22 @@ cc_test_executable("phy_reset_test") {
   sources = [ "phy_reset_test.cc" ]
   deps = [
     ":sim_test",
+    "//sdk/lib/fit",
     "//src/connectivity/wlan/drivers/testing/lib/sim-env",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/public",
+    "//zircon/system/ulib/sync",
     "//zircon/system/ulib/sync:sync-cpp",
   ]
 }
 
 cc_test_executable("mfg_test") {
+  # Exposes public = [ "sim_test.h" ] which includes transitive headers and
+  # zxtest.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+  check_includes = false
   output_name = "mfg_test"
   testonly = true
   sources = [
@@ -401,13 +491,25 @@ cc_test_executable("mfg_test") {
   ]
   public = [ "sim_test.h" ]
   deps = [
+    "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_cpp",
+    "//sdk/fidl/fuchsia.wlan.fullmac:fuchsia.wlan.fullmac_cpp",
     "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
+    "//sdk/fidl/fuchsia.wlan.phy:fuchsia.wlan.phy_cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async_patterns/testing/cpp",
+    "//sdk/lib/driver/outgoing/cpp",
+    "//sdk/lib/driver/runtime:driver_runtime",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    "//sdk/lib/driver/testing/cpp",
+    "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/testing/lib/sim-env",
     "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_mfg",
+    "//src/connectivity/wlan/lib/common/cpp:common",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//zircon/system/public",
+    "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/zxtest",
   ]
 
@@ -422,6 +524,7 @@ cc_test_executable("no_random_mac_test") {
   deps = [
     ":sim_test",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -438,7 +541,10 @@ cc_test_executable("passive_scan_test") {
     "//src/connectivity/wlan/drivers/testing/lib/sim-env",
     "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//zircon/system/ulib/zx",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -453,6 +559,10 @@ cc_test_executable("phy_ps_mode_test") {
     ":sim_test",
     "//src/connectivity/wlan/drivers/testing/lib/sim-env",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
+    "//src/devices/lib/broadcom",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -467,6 +577,8 @@ cc_test_executable("phy_mac_roles_test") {
     ":sim_test",
     "//src/connectivity/wlan/drivers/testing/lib/sim-env",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -481,6 +593,9 @@ cc_test_executable("phy_power_test") {
     ":sim_test",
     "//src/connectivity/wlan/drivers/testing/lib/sim-env",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -493,8 +608,14 @@ cc_test_executable("reassoc_test") {
   sources = [ "reassoc_test.cc" ]
   deps = [
     ":sim_test",
+    "//sdk/fidl/fuchsia.wlan.fullmac:fuchsia.wlan.fullmac_cpp",
     "//src/connectivity/wlan/drivers/lib/macaddr",
+    "//src/connectivity/wlan/drivers/testing/lib/sim-env",
+    "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//src/devices/lib/broadcom",
+    "//zircon/system/public",
   ]
 }
 
@@ -507,6 +628,8 @@ cc_test_executable("scan_dwell_time_test") {
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//zircon/system/ulib/zx",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -533,6 +656,8 @@ cc_test_executable("set_keys_test") {
   deps = [
     ":sim_test",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -547,6 +672,7 @@ cc_test_executable("start_ap_while_scanning_test") {
     ":sim_test",
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/devices/lib/broadcom",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -561,8 +687,10 @@ cc_test_executable("timeout_test") {
     ":sim_test",
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
     "//src/connectivity/wlan/lib/common/cpp:common",
     "//src/devices/lib/broadcom",
+    "//zircon/system/public",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -616,7 +744,10 @@ cc_test_executable("wmm_status_test") {
   sources = [ "wmm_status_test.cc" ]
   deps = [
     ":sim_test",
+    "//src/connectivity/wlan/drivers/testing/lib/sim-env",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/sim:sim_common",
+    "//zircon/system/ulib/zxtest",
   ]
 
   # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
@@ -630,7 +761,12 @@ cc_test_executable("wnm_test") {
   deps = [
     ":sim_test",
     "//src/connectivity/wlan/drivers/lib/macaddr",
+    "//src/connectivity/wlan/drivers/testing/lib/sim-env",
+    "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap",
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zxtest",
   ]
 }
 

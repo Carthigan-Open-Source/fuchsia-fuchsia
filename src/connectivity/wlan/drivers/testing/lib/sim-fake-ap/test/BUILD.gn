@@ -60,6 +60,7 @@ cc_test_executable("beacon_unittests") {
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/drivers/testing/lib/sim-env",
     "//src/connectivity/wlan/drivers/testing/lib/sim-fake-ap",
+    "//src/connectivity/wlan/lib/common/cpp:common",
     "//src/lib/fxl/test:gtest_main",
     "//third_party/googletest:gtest",
   ]

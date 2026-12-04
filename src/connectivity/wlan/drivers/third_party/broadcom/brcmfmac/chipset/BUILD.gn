@@ -11,6 +11,7 @@ source_set("chipset") {
   deps = [
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:debug",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//src/zircon/lib/zircon",
   ]
   public_deps = [
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",

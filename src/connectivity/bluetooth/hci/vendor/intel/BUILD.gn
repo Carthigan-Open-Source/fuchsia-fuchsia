@@ -55,18 +55,20 @@ source_set("common") {
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/driver/compat/cpp",
-    "//sdk/lib/driver/component/cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/sync",
-    "//zircon/system/ulib/sync:sync-cpp",
-    "//zircon/system/ulib/zx",
   ]
 
   public_deps = [
     ":emboss",
     "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
     "//sdk/fidl/fuchsia.hardware.bluetooth:fuchsia.hardware.bluetooth_cpp",
+    "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/driver/logging/cpp",
+    "//zircon/system/ulib/sync:sync-cpp",
+    "//zircon/system/ulib/zx",
   ]
 }
 
@@ -129,8 +131,12 @@ cc_test_executable("tests_executable") {
     "$dir_pw_span",
     "$dir_pw_string",
     "$dir_pw_third_party/fuchsia:fit",
+    "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+    "//sdk/fidl/fuchsia.hardware.bluetooth:fuchsia.hardware.bluetooth_cpp",
+    "//sdk/lib/async_patterns/testing/cpp",
     "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/driver/compat/cpp",
+    "//sdk/lib/driver/outgoing/cpp",
     "//sdk/lib/driver/runtime:driver_runtime_cpp",
     "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/driver/testing/cpp:scoped_global_logger",

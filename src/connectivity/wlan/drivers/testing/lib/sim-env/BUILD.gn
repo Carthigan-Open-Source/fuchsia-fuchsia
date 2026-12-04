@@ -50,7 +50,9 @@ static_library("sim-env") {
     "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_cpp",
     "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
     "//sdk/lib/async",
+    "//sdk/lib/stdcompat",
     "//src/connectivity/wlan/drivers/lib/macaddr",
     "//src/connectivity/wlan/lib/common/cpp:common",
+    "//zircon/system/ulib/zx",
   ]
 }

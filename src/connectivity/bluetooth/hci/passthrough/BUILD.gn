@@ -24,11 +24,12 @@ source_set("passthrough_sources") {
     "passthrough.cc",
     "passthrough.h",
   ]
-
-  deps = [
-    ":bt_hci_passthrough_bind",
+  public_deps = [
     "//sdk/fidl/fuchsia.hardware.bluetooth:fuchsia.hardware.bluetooth_cpp",
     "//sdk/lib/driver/component/cpp",
+  ]
+  deps = [
+    ":bt_hci_passthrough_bind",
     "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/fidl",
     "//src/devices/lib/driver",

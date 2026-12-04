@@ -37,7 +37,9 @@ fx_cc_library(
         "//vendor/google:__subpackages__",
     ],
     deps = [
+        "//sdk/lib/stdcompat",
         "//src/connectivity/wlan/drivers/lib/macaddr",
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/zx",
     ] + select({
         # Drivers built with the Bazel SDK rules use the SDK copy of fbl.
@@ -74,6 +76,7 @@ fx_cc_test_binary(
     deps = [
         ":common",
         "//sdk/fidl/fuchsia.wlan.common:fuchsia.wlan.common_cpp",
+        "//sdk/fidl/fuchsia.wlan.ieee80211:fuchsia.wlan.ieee80211_cpp",
         "//src/lib/fxl/test:gtest_main",
     ],
 )

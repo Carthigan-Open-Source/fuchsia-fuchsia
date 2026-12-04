@@ -28,14 +28,15 @@ source_set("sdio") {
   ]
   public = [ "sdio_device.h" ]
   deps = [
+    "//sdk/banjo/fuchsia.hardware.sdio:fuchsia.hardware.sdio_banjo_c",
     "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
     "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
     "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
     "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+    "//sdk/fidl/fuchsia.wlan.fullmac:fuchsia.wlan.fullmac_cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/compat/cpp:symbols",
-    "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/devfs/cpp",
     "//sdk/lib/driver/metadata/cpp",
     "//sdk/lib/fit",
@@ -50,6 +51,7 @@ source_set("sdio") {
     "//src/devices/lib/driver:driver_runtime",
     "//zircon/system/public",
     "//zircon/system/ulib/sync",
+    "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/trace",
     "//zircon/system/ulib/zircon-internal",
     "//zircon/system/ulib/zx",
@@ -58,6 +60,8 @@ source_set("sdio") {
     "//sdk/banjo/fuchsia.hardware.sdio:fuchsia.hardware.sdio_banjo_cpp",
     "//sdk/lib/async",
     "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/driver/outgoing/cpp",
     "//sdk/lib/driver/platform-device/cpp",
     "//sdk/lib/driver/runtime:driver_runtime",
     "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
@@ -66,4 +70,13 @@ source_set("sdio") {
   ]
   public_configs = [ ":config_sdio" ]
   friend = [ "test/*" ]
+
+  # Allow dependents to #include transitive public_deps headers without
+  # declaring direct dependencies on them.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
+
+  # Includes headers from visibility-restricted internal targets or transitive
+  # public_deps.
+  check_includes = false
 }
