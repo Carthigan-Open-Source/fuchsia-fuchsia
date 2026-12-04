@@ -19,7 +19,6 @@ use crate::fuchsia::volume::{MemoryPressureConfig, READ_AHEAD_SIZE, get_store_vo
 use crate::fuchsia::volumes_directory::VolumesDirectory;
 use anyhow::{Error, anyhow};
 use async_trait::async_trait;
-use fidl::endpoints::ServerEnd;
 use fidl_fuchsia_fxfs as ffxfs;
 use fidl_fuchsia_io as fio;
 use fs_inspect::{FsInspectVolume, VolumeData};
@@ -35,7 +34,7 @@ use fxfs::future_with_guard::FutureWithGuard;
 use fxfs::log::{error, warn};
 use fxfs::object_handle::{INVALID_OBJECT_ID, ObjectHandle as _, ReadObjectHandle as _};
 use fxfs::object_store::object_record::{
-    AttributeId, AttributeKey, EncryptionKey, ObjectKey, ObjectKind, ObjectValue,
+    AttributeId, AttributeKey, ObjectKey, ObjectKind, ObjectValue,
 };
 use fxfs::object_store::transaction::{LockKey, Options, lock_keys};
 use fxfs::object_store::{
@@ -54,10 +53,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Poll, Waker};
 use storage_device::buffer;
-use vfs::directory::entry::{EntryInfo, GetEntryInfo};
 use vfs::execution_scope::{ActiveGuard, ExecutionScope};
-use vfs::file::{File, FileOptions, GetVmo, ReplacementConnection, StreamIoConnection, SyncMode};
-use vfs::{ObjectRequest, attributes};
 
 pub type UnmountFn = Box<dyn FnOnce() -> BoxFuture<'static, Result<(), Error>> + Send>;
 
@@ -124,50 +120,6 @@ impl RemoteVmo {
     fn get_child_vmo(&self, flags: fio::VmoFlags) -> Result<zx::Vmo, zx::Status> {
         create_child_vmo(self, flags, self.is_read_only())
     }
-
-    // TODO(https://fxbug.dev/581829884): Remove `fscrypt_policy` once `OpenFile` is removed.
-    async fn fscrypt_policy(&self) -> Result<Option<fio::FscryptPolicy>, zx::Status> {
-        if self.handle.store().is_encrypted() {
-            if let Some(key) = self
-                .handle
-                .store()
-                .get_keys(self.object_id())
-                .await
-                .map_err(map_to_status)?
-                .get(FSCRYPT_KEY_ID)
-            {
-                match key {
-                    EncryptionKey::Fxfs(fxfs_key) => {
-                        return Ok(Some(fio::FscryptPolicy {
-                            key_identifier: fxfs_key.wrapping_key_id,
-                            flags: fio::FscryptPolicyFlags::PAD_16,
-                        }));
-                    }
-                    EncryptionKey::FscryptInoLblk32File { key_identifier } => {
-                        return Ok(Some(fio::FscryptPolicy {
-                            key_identifier: *key_identifier,
-                            flags: fio::FscryptPolicyFlags::PAD_16
-                                | fio::FscryptPolicyFlags::IV_INO_LBLK_32,
-                        }));
-                    }
-                    EncryptionKey::FscryptInoLblk64File { key_identifier } => {
-                        return Ok(Some(fio::FscryptPolicy {
-                            key_identifier: *key_identifier,
-                            flags: fio::FscryptPolicyFlags::PAD_16
-                                | fio::FscryptPolicyFlags::IV_INO_LBLK_64,
-                        }));
-                    }
-                    EncryptionKey::FscryptInoLblk32Dir { .. }
-                    | EncryptionKey::FscryptInoLblk64Dir { .. } => {
-                        error!("Unexpected key type for file: {:?}", key);
-                        return Ok(None);
-                    }
-                    EncryptionKey::LegacyFxfs(_) => unreachable!(),
-                }
-            }
-        }
-        Ok(None)
-    }
 }
 
 impl Drop for RemoteVmo {
@@ -176,7 +128,7 @@ impl Drop for RemoteVmo {
     }
 }
 
-// Required by `PagerBacked` (along with `OpenedNode`), independent of `OpenFile`.
+// Required by `PagerBacked` (along with `OpenedNode`).
 impl FxNode for RemoteVmo {
     fn object_id(&self) -> u64 {
         self.handle.object_id()
@@ -294,189 +246,6 @@ impl PagerBacked for RemoteVmo {
     #[trace("len" => (range.end - range.start))]
     async fn aligned_read(&self, range: Range<u64>) -> Result<buffer::Buffer<'_>, Error> {
         self.handle.read_uncached(range).await
-    }
-}
-
-// TODO(https://fxbug.dev/581829884): Remove the VFS trait impls (`GetEntryInfo`, `Node`, `GetVmo`,
-// `File`) on `RemoteVmo` along with `OpenFile` and `handle_open_file` once `remote_volume` migrates
-// to the stateless VMO RPCs.
-impl GetEntryInfo for RemoteVmo {
-    fn entry_info(&self) -> EntryInfo {
-        EntryInfo::new(self.object_id(), fio::DirentType::File)
-    }
-}
-
-impl vfs::node::Node for RemoteVmo {
-    async fn get_attributes(
-        &self,
-        requested_attributes: fio::NodeAttributesQuery,
-    ) -> Result<fio::NodeAttributes2, zx::Status> {
-        let needs_props = requested_attributes.intersects(
-            !(fio::NodeAttributesQuery::PROTOCOLS
-                | fio::NodeAttributesQuery::ABILITIES
-                | fio::NodeAttributesQuery::ID),
-        );
-        let mut props = if needs_props {
-            Some(self.handle.get_properties().await.map_err(map_to_status)?)
-        } else {
-            None
-        };
-        let link_count = props.as_ref().map(|p| p.refs);
-
-        if requested_attributes.contains(fio::NodeAttributesQuery::PENDING_ACCESS_TIME_UPDATE)
-            && !self.handle.store().filesystem().options().read_only
-        {
-            self.handle
-                .store()
-                .update_access_time(self.handle.object_id(), props.as_mut().unwrap(), || true)
-                .await
-                .map_err(map_to_status)?;
-        }
-
-        let (verification_options, root_hash) = if requested_attributes.intersects(
-            fio::NodeAttributesQuery::OPTIONS.union(fio::NodeAttributesQuery::ROOT_HASH),
-        ) {
-            self.handle.uncached_handle().get_descriptor().await.map_err(map_to_status)?.unzip()
-        } else {
-            (None, None)
-        };
-
-        let is_verified = self.handle.uncached_handle().is_verified_file();
-        let mut abilities = fio::Operations::GET_ATTRIBUTES | fio::Operations::READ_BYTES;
-        if !self.is_read_only() {
-            abilities |= fio::Operations::UPDATE_ATTRIBUTES | fio::Operations::WRITE_BYTES;
-        }
-
-        Ok(attributes!(
-            requested_attributes,
-            Mutable {
-                creation_time: props.as_ref().map(|p| p.creation_time.as_nanos()),
-                modification_time: props.as_ref().map(|p| p.modification_time.as_nanos()),
-                access_time: props.as_ref().map(|p| p.access_time.as_nanos()),
-                mode: props.as_ref().and_then(|p| p.posix_attributes.map(|a| a.mode)),
-                uid: props.as_ref().and_then(|p| p.posix_attributes.map(|a| a.uid)),
-                gid: props.as_ref().and_then(|p| p.posix_attributes.map(|a| a.gid)),
-                rdev: props.as_ref().and_then(|p| p.posix_attributes.map(|a| a.rdev)),
-                selinux_context: self
-                    .handle
-                    .uncached_handle()
-                    .get_inline_selinux_context()
-                    .await
-                    .map_err(map_to_status)?,
-                encryption_policy: self.fscrypt_policy().await?,
-            },
-            Immutable {
-                protocols: fio::NodeProtocolKinds::FILE,
-                abilities: abilities,
-                content_size: self.handle.get_size(),
-                storage_size: props.as_ref().map(|p| p.allocated_size),
-                link_count: link_count,
-                id: self.handle.object_id(),
-                change_time: props.as_ref().map(|p| p.change_time.as_nanos()),
-                options: verification_options,
-                root_hash: root_hash,
-                verity_enabled: is_verified,
-            }
-        ))
-    }
-
-    fn will_clone(&self) {
-        self.open_count_add_one();
-    }
-
-    fn close(self: Arc<Self>) {
-        self.open_count_sub_one();
-    }
-}
-
-impl GetVmo for RemoteVmo {
-    const PAGER_ON_FIDL_EXECUTOR: bool = true;
-
-    fn get_vmo(&self) -> &zx::Vmo {
-        self.vmo()
-    }
-}
-
-impl File for RemoteVmo {
-    fn writable(&self) -> bool {
-        !self.is_read_only()
-    }
-
-    async fn open_file(&self, _options: &FileOptions) -> Result<(), zx::Status> {
-        Ok(())
-    }
-
-    async fn truncate(&self, length: u64) -> Result<(), zx::Status> {
-        if self.is_read_only() {
-            return Err(zx::Status::ACCESS_DENIED);
-        }
-        if length > MAX_FILE_SIZE {
-            return Err(zx::Status::INVALID_ARGS);
-        }
-        self.handle.truncate(length).await.map_err(map_to_status)?;
-        Ok(())
-    }
-
-    async fn enable_verity(
-        &self,
-        options: fio::VerificationOptions,
-    ) -> Result<Option<ReplacementConnection>, zx::Status> {
-        if self.handle.store().filesystem().options().read_only {
-            return Err(zx::Status::ACCESS_DENIED);
-        }
-        self.handle.enable_verity(options).await.map_err(map_to_status)?;
-        Ok(None)
-    }
-
-    async fn get_backing_memory(&self, flags: fio::VmoFlags) -> Result<zx::Vmo, zx::Status> {
-        self.get_child_vmo(flags)
-    }
-
-    async fn get_size(&self) -> Result<u64, zx::Status> {
-        Ok(self.handle.get_size())
-    }
-
-    async fn update_attributes(
-        &self,
-        attributes: fio::MutableNodeAttributes,
-    ) -> Result<(), zx::Status> {
-        if self.is_read_only() {
-            return Err(zx::Status::ACCESS_DENIED);
-        }
-        if attributes == fio::MutableNodeAttributes::default() {
-            return Ok(());
-        }
-        self.handle.update_attributes(&attributes).await.map_err(map_to_status)?;
-        Ok(())
-    }
-
-    async fn allocate(
-        &self,
-        offset: u64,
-        length: u64,
-        _mode: fio::AllocateMode,
-    ) -> Result<(), zx::Status> {
-        if self.is_read_only() {
-            return Err(zx::Status::ACCESS_DENIED);
-        }
-        let range = offset..offset.checked_add(length).ok_or(zx::Status::FILE_BIG)?;
-        self.handle.allocate(range).await.map_err(map_to_status)
-    }
-
-    async fn sync(&self, mode: SyncMode) -> Result<(), zx::Status> {
-        if self.handle.store().filesystem().options().read_only {
-            return Ok(());
-        }
-        self.handle.flush(FlushType::Sync).await.map_err(map_to_status)?;
-        if mode == SyncMode::Normal {
-            self.handle
-                .store()
-                .filesystem()
-                .sync(SyncOptions::default())
-                .await
-                .map_err(map_to_status)?;
-        }
-        Ok(())
     }
 }
 
@@ -1082,70 +851,6 @@ impl FxRemoteVolume {
         }
     }
 
-    // TODO(https://fxbug.dev/581829884): Remove `OpenFile` and `handle_open_file` once
-    // `remote_volume` migrates to the stateless VMO RPCs.
-    async fn handle_open_file(
-        self: &Arc<Self>,
-        object_id: u64,
-        file: ServerEnd<fio::FileMarker>,
-    ) -> Result<fio::FileInfo, zx::Status> {
-        self.validate_remote_object_id(object_id)?;
-        let Some(_scope_guard) = self.pager_scope.try_active_guard() else {
-            return Err(zx::Status::BAD_STATE);
-        };
-        let fs = self.store.filesystem();
-        let read_lock = fs
-            .clone()
-            .lock_manager()
-            .read_lock(lock_keys![LockKey::object(self.store.store_object_id(), object_id)])
-            .await
-            .into_owned(fs);
-        if matches!(
-            self.store
-                .tree()
-                .find_value(&ObjectKey::graveyard_entry(
-                    self.store.graveyard_directory_object_id(),
-                    object_id,
-                ))
-                .await
-                .map_err(map_to_status)?,
-            Some(ObjectValue::Some)
-        ) {
-            return Err(zx::Status::NOT_FOUND);
-        }
-        let vmo = self.get_or_load_vmo_locked(object_id).await?;
-        let read_only = vmo.is_read_only();
-        let stream_options = if read_only {
-            zx::StreamOptions::MODE_READ
-        } else {
-            zx::StreamOptions::MODE_READ | zx::StreamOptions::MODE_WRITE
-        };
-        let stream = zx::Stream::create(stream_options, vmo.handle.vmo(), 0)?;
-        let client_stream = stream.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
-        if let Some(fut) = vmo.handle.pre_fetch_keys() {
-            self.pager_scope.spawn(
-                FutureWithGuard::new(read_lock, fut)
-                    .trace(trace_future_args!("RemoteVmo::pre_fetch_keys")),
-            );
-        } else {
-            drop(read_lock);
-        }
-        let mut flags = fio::Flags::PROTOCOL_FILE | fio::PERM_READABLE;
-        if !read_only {
-            flags |= fio::PERM_WRITABLE;
-        }
-        let mut request = ObjectRequest::new(flags, &fio::Options::default(), file.into_channel());
-        StreamIoConnection::create_with_stream(
-            self.pager_scope.clone(),
-            vmo.take(),
-            stream,
-            flags,
-            (&mut request).into(),
-        )
-        .await?;
-        Ok(fio::FileInfo { stream: Some(client_stream), ..Default::default() })
-    }
-
     /// Opens `object_id`'s cached data VMO for a mutating RPC (`Truncate`, `Allocate`,
     /// `EnableVerity`), returning an `ActiveGuard` on `self.pager_scope` that the caller must hold
     /// across the mutation and `OpenedNode<RemoteVmo>` drop.
@@ -1563,14 +1268,6 @@ impl FxRemoteVolume {
         let mut unmounted = false;
         while let Some(request) = stream.next().await {
             match request {
-                Ok(ffxfs::RemoteVolumeRequest::OpenFile { object_id, file, responder }) => {
-                    self.spawn_rpc(
-                        move |res| {
-                            let _ = responder.send(res);
-                        },
-                        move |this| async move { this.handle_open_file(object_id, file).await },
-                    );
-                }
                 Ok(ffxfs::RemoteVolumeRequest::GetBackingMemory {
                     object_id,
                     flags,
@@ -1735,6 +1432,7 @@ mod tests {
     use fxfs::lsm_tree::persistent_layer::SyncPersistentLayer;
     use fxfs::lsm_tree::types::{Layer, LayerIterator};
     use fxfs::object_handle::{LayerObject, ObjectHandle, WriteObjectHandle};
+    use fxfs::object_store::object_record::EncryptionKey;
     use fxfs::object_store::transaction::{LockKeys, Mutation, Options};
     use fxfs::object_store::volume::root_volume;
     use fxfs::object_store::{
@@ -1808,208 +1506,6 @@ mod tests {
         assert!(unmounted.load(Ordering::Relaxed));
 
         remote_vol.terminate().await;
-        fs.close().await.expect("close failed");
-    }
-
-    #[fuchsia::test(threads = 4)]
-    async fn test_remote_volume_open_file() {
-        const WRAPPING_KEY_ID: [u8; 16] = [1; 16];
-
-        let device = DeviceHolder::new(FakeDevice::new(16384, 512));
-        let fs = new_test_fs_builder().format(device).await.unwrap();
-        let crypt = Arc::new(new_insecure_crypt());
-        crypt.add_wrapping_key(WRAPPING_KEY_ID, [1; 32].into()).unwrap();
-
-        let root_vol = root_volume(fs.clone()).await.unwrap();
-        let store = root_vol
-            .new_volume(
-                "test_remote_vol",
-                fxfs::object_store::NewChildStoreOptions {
-                    options: fxfs::object_store::StoreOptions {
-                        crypt: Some(crypt.clone()),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-
-        let mut transaction = store
-            .new_transaction(
-                fxfs::object_store::transaction::LockKeys::default(),
-                Options::default(),
-            )
-            .await
-            .unwrap();
-        let fscrypt_file = ObjectStore::create_object(
-            &store,
-            &mut transaction,
-            fxfs::object_store::HandleOptions::default(),
-            Some(WRAPPING_KEY_ID.into()),
-        )
-        .await
-        .unwrap();
-        let fscrypt_file_id = fscrypt_file.object_id();
-        transaction.commit().await.unwrap();
-
-        let payload = b"encrypted file read test";
-        {
-            let mut buf = fscrypt_file.allocate_buffer(payload.len()).await;
-            buf.as_mut_ptr_slice().copy_from_slice(payload);
-            fscrypt_file.write_or_append(Some(0), buf.as_ref()).await.unwrap();
-        }
-        // Drop the creation handle before `open_file` opens the cached `RemoteVmo`.
-        drop(fscrypt_file);
-
-        let remote_vol = FxRemoteVolume::new(store.clone(), None).unwrap();
-        let (proxy, server_end) = create_proxy::<ffxfs::RemoteVolumeMarker>();
-        remote_vol.serve(server_end.into_stream());
-
-        let (file_proxy_1, file_server_1) = create_proxy::<fio::FileMarker>();
-        let info_1 = proxy
-            .open_file(fscrypt_file_id, file_server_1)
-            .await
-            .unwrap()
-            .map_err(zx::Status::err_from_raw)
-            .expect("open_file #1 failed");
-        let stream_1 = info_1.stream.expect("Stream expected in FileInfo");
-
-        let (file_proxy_2, file_server_2) = create_proxy::<fio::FileMarker>();
-        let info_2 = proxy
-            .open_file(fscrypt_file_id, file_server_2)
-            .await
-            .unwrap()
-            .map_err(zx::Status::err_from_raw)
-            .expect("open_file #2 failed");
-        let stream_2 = info_2.stream.expect("Stream expected in FileInfo");
-
-        assert_eq!(stream_1.seek(std::io::SeekFrom::End(0)), Ok(payload.len() as u64));
-        let read_1 = fasync::unblock({
-            let s = stream_1.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
-            move || s.read_at_to_vec(zx::StreamReadOptions::empty(), 0, payload.len()).unwrap()
-        })
-        .await;
-        assert_eq!(&read_1, payload);
-
-        // Closing the first connection preserves the shared `RemoteVmo` and key for the second.
-        drop(stream_1);
-        drop(file_proxy_1);
-
-        let read_2 = fasync::unblock({
-            let s = stream_2.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
-            move || s.read_at_to_vec(zx::StreamReadOptions::empty(), 0, payload.len()).unwrap()
-        })
-        .await;
-        assert_eq!(&read_2, payload);
-
-        let child_vmo = file_proxy_2
-            .get_backing_memory(fio::VmoFlags::READ)
-            .await
-            .unwrap()
-            .map_err(zx::Status::err_from_raw)
-            .expect("get_backing_memory failed");
-        let mut vmo_bytes = vec![0u8; payload.len()];
-        child_vmo.read(&mut vmo_bytes, 0).unwrap();
-        assert_eq!(&vmo_bytes, payload);
-        assert_eq!(child_vmo.write(&[0], 0), Err(zx::Status::ACCESS_DENIED));
-        assert_eq!(
-            file_proxy_2.get_backing_memory(fio::VmoFlags::EXECUTE).await.unwrap(),
-            Err(zx::Status::ACCESS_DENIED.into_raw())
-        );
-
-        let (_, dir_server) = create_proxy::<fio::FileMarker>();
-        assert_eq!(
-            proxy
-                .open_file(store.root_directory_object_id(), dir_server)
-                .await
-                .unwrap()
-                .map_err(zx::Status::err_from_raw),
-            Err(zx::Status::NOT_SUPPORTED)
-        );
-        let (_, missing_server) = create_proxy::<fio::FileMarker>();
-        assert_eq!(
-            proxy
-                .open_file(999_999, missing_server)
-                .await
-                .unwrap()
-                .map_err(zx::Status::err_from_raw),
-            Err(zx::Status::NOT_FOUND)
-        );
-
-        let verity_options = fio::VerificationOptions {
-            hash_algorithm: Some(fio::HashAlgorithm::Sha256),
-            salt: Some(vec![0x42; 8]),
-            ..Default::default()
-        };
-        file_proxy_2.enable_verity(&verity_options).await.unwrap().expect("enable_verity failed");
-        assert_eq!(
-            file_proxy_2.enable_verity(&verity_options).await.unwrap(),
-            Err(zx::Status::ALREADY_EXISTS.into_raw())
-        );
-        assert_eq!(
-            file_proxy_2
-                .update_attributes(&fio::MutableNodeAttributes {
-                    mode: Some(0o600),
-                    ..Default::default()
-                })
-                .await
-                .unwrap(),
-            Err(zx::Status::ACCESS_DENIED.into_raw())
-        );
-        assert_eq!(
-            file_proxy_2
-                .get_backing_memory(fio::VmoFlags::READ | fio::VmoFlags::WRITE)
-                .await
-                .unwrap(),
-            Err(zx::Status::ACCESS_DENIED.into_raw())
-        );
-
-        let (verity_proxy, verity_server) = create_proxy::<fio::FileMarker>();
-        let verity_info = proxy
-            .open_file(fscrypt_file_id, verity_server)
-            .await
-            .unwrap()
-            .map_err(zx::Status::err_from_raw)
-            .expect("open_file on verified file failed");
-        let verity_stream = verity_info.stream.expect("Stream expected in FileInfo");
-        let verity_read = fasync::unblock({
-            let s = verity_stream.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
-            move || s.read_at_to_vec(zx::StreamReadOptions::empty(), 0, payload.len()).unwrap()
-        })
-        .await;
-        assert_eq!(&verity_read, payload);
-        assert_eq!(
-            verity_stream.write_at(zx::StreamWriteOptions::empty(), 0, b"nope"),
-            Err(zx::Status::ACCESS_DENIED)
-        );
-        assert_eq!(
-            verity_proxy
-                .update_attributes(&fio::MutableNodeAttributes {
-                    mode: Some(0o600),
-                    ..Default::default()
-                })
-                .await
-                .unwrap(),
-            Err(zx::Status::BAD_HANDLE.into_raw())
-        );
-        assert_eq!(verity_proxy.write(b"x").await.unwrap(), Err(zx::Status::BAD_HANDLE.into_raw()));
-        assert_eq!(verity_proxy.resize(0).await.unwrap(), Err(zx::Status::BAD_HANDLE.into_raw()));
-        let (_, verity_immutable) = verity_proxy
-            .get_attributes(
-                fio::NodeAttributesQuery::ABILITIES | fio::NodeAttributesQuery::VERITY_ENABLED,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(verity_immutable.verity_enabled, Some(true));
-        let abilities = verity_immutable.abilities.unwrap();
-        assert!(!abilities.contains(fio::Operations::WRITE_BYTES));
-        assert!(!abilities.contains(fio::Operations::UPDATE_ATTRIBUTES));
-
-        drop((child_vmo, stream_2, file_proxy_2, verity_stream, verity_proxy));
-        proxy.close().await.unwrap().unwrap();
-        remote_vol.wait().await;
         fs.close().await.expect("close failed");
     }
 
@@ -2598,19 +2094,40 @@ mod tests {
         txn.commit().await.unwrap();
 
         let payload = b"encrypted file read test";
-        let mut buf = fscrypt_file.allocate_buffer(payload.len()).await;
-        buf.as_mut_ptr_slice().copy_from_slice(payload);
-        fscrypt_file.write_or_append(Some(0), buf.as_ref()).await.unwrap();
-
-        let vmo = env
-            .get_vmo(fscrypt_file_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE)
-            .await
-            .expect("get_backing_memory failed");
-        assert_eq!(stream_read(&vmo, 0, payload.len()).await, payload);
-
-        drop(buf);
+        {
+            let mut buf = fscrypt_file.allocate_buffer(payload.len()).await;
+            buf.as_mut_ptr_slice().copy_from_slice(payload);
+            fscrypt_file.write_or_append(Some(0), buf.as_ref()).await.unwrap();
+        }
+        // Drop the creation handle before `get_backing_memory` opens the cached `RemoteVmo`.
         drop(fscrypt_file);
-        drop(vmo);
+
+        let vmo_1 = env
+            .get_vmo(fscrypt_file_id, fio::VmoFlags::READ)
+            .await
+            .expect("get_backing_memory #1 failed");
+        let vmo_2 = env
+            .get_vmo(fscrypt_file_id, fio::VmoFlags::READ)
+            .await
+            .expect("get_backing_memory #2 failed");
+        assert_eq!(stream_read(&vmo_1, 0, payload.len()).await, payload);
+        assert_eq!(vmo_1.write(&[0], 0), Err(zx::Status::ACCESS_DENIED));
+
+        // Dropping the first child VMO preserves the shared `RemoteVmo` and key for the second.
+        drop(vmo_1);
+        assert_eq!(stream_read(&vmo_2, 0, payload.len()).await, payload);
+        drop(vmo_2);
+
+        assert_eq!(
+            env.get_vmo(fscrypt_file_id, fio::VmoFlags::EXECUTE).await,
+            Err(zx::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            env.get_vmo(env.store.root_directory_object_id(), fio::VmoFlags::READ).await,
+            Err(zx::Status::NOT_SUPPORTED)
+        );
+        assert_eq!(env.get_vmo(999_999, fio::VmoFlags::READ).await, Err(zx::Status::NOT_FOUND));
+
         env.close().await;
     }
 

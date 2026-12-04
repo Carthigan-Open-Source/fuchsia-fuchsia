@@ -258,8 +258,8 @@ struct RemoteObjectStore {
     filesystem: Arc<RemoteFilesystem>,
     store_object_id: u64,
     tree: LSMTree<ObjectKey, ObjectValue>,
-    // Files are opened through this connection. It also keeps the server-side mount alive for as
-    // long as the store or any node handle exists.
+    // File VMOs are fetched through this connection. It also keeps the server-side mount alive for
+    // as long as the store or any node handle exists.
     remote_volume: ffxfs::RemoteVolumeSynchronousProxy,
 }
 
@@ -2495,7 +2495,7 @@ mod tests {
         assert_eq!(first.io().read_partial(0, 100), Ok((contents[..100].to_vec(), false)));
         assert_eq!(second.io().read_partial(100, 100), Ok((contents[100..200].to_vec(), false)));
         assert_eq!(first.io().read_partial(200, 100), Ok((contents[200..300].to_vec(), false)));
-        // Each handle has its own connection to Fxfs, so closing one doesn't affect the other.
+        // Each handle has its own VMO handle and stream, so closing one doesn't affect the other.
         drop(first);
         assert_eq!(second.io().read_partial(0, contents.len() + 1), Ok((contents, true)));
     }
@@ -2572,8 +2572,7 @@ mod tests {
             let mut data = vec![0; contents.len()];
             vmo.read(&mut data, 0).expect("read failed");
             assert_eq!(data, contents, "{path}");
-            // Fxfs opens the file connection with `PERM_WRITABLE`, so verify the returned VMO is
-            // still read-only.
+            // Verify the returned VMO is read-only.
             assert_eq!(vmo.write(&[0], 0), Err(zx::Status::ACCESS_DENIED), "{path}");
         }
     }
@@ -2648,7 +2647,7 @@ mod tests {
                 "{flags:?}"
             );
         }
-        // Path continuation, trailing slash, and protocol checks run before calling `OpenFile`.
+        // Path continuation, trailing slash, and protocol checks run before `GetBackingMemory`.
         assert_eq!(
             open(&root, &format!("{MISTYPED_FILE_PATH}/child")).err(),
             Some(zx::Status::NOT_DIR)

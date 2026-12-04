@@ -468,17 +468,6 @@ type AttributeTarget = strict enum {
 ///   extended attribute) before publishing the object or attribute to concurrent readers
 ///   (`ReadAttribute`).
 closed protocol RemoteVolume {
-    // TODO(https://fxbug.dev/581829884): Remove OpenFile once remote_volume migrates to the
-    // stateless VMO RPCs.
-    /// Opens a FIDL fuchsia.io.File connection to an object in the volume,
-    /// returning FileInfo (including the stream) for direct I/O.
-    strict OpenFile(resource struct {
-        object_id uint64;
-        file server_end:fuchsia.io.File;
-    }) -> (resource struct {
-        info fuchsia.io.FileInfo;
-    }) error zx.Status;
-
     /// Returns a pager-backed VMO handle for the primary data attribute (`AttributeId::DATA`)
     /// of regular file `object_id`.
     ///

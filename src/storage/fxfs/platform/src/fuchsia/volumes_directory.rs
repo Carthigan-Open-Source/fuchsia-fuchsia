@@ -4952,17 +4952,13 @@ mod tests {
                 .await
                 .unwrap();
 
-            let (file_proxy, file_server) = create_proxy::<fio::FileMarker>();
-            let info = remote_proxy.open_file(file_id, file_server).await.unwrap().unwrap();
-            file_proxy.resize((page_size() * 2).into()).await.unwrap().unwrap();
-            file_proxy.sync().await.unwrap().unwrap();
-            let child_vmo = file_proxy
-                .get_backing_memory(fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+            remote_proxy.truncate(file_id, (page_size() * 2).into()).await.unwrap().unwrap();
+            remote_proxy.sync(file_id).await.unwrap().unwrap();
+            let child_vmo = remote_proxy
+                .get_backing_memory(file_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE)
                 .await
                 .unwrap()
                 .unwrap();
-            drop(info.stream);
-            drop(file_proxy);
 
             volumes_directory.max_dirty_bytes_when_critical.store(1, Ordering::Relaxed);
             let mut mount_guard = volumes_directory.lock().await;
@@ -4980,15 +4976,11 @@ mod tests {
                 .await
                 .unwrap();
 
-            let (file_proxy, file_server) = create_proxy::<fio::FileMarker>();
-            let info = remote_proxy.open_file(file_id, file_server).await.unwrap().unwrap();
-            let child_vmo = file_proxy
-                .get_backing_memory(fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+            let child_vmo = remote_proxy
+                .get_backing_memory(file_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE)
                 .await
                 .unwrap()
                 .unwrap();
-            drop(info.stream);
-            drop(file_proxy);
 
             let (write_res, close_res) = join!(
                 unblock(move || child_vmo.write(&[0xcd], page_size().get())),
@@ -5187,17 +5179,13 @@ mod tests {
         };
         let (remote_proxy, remote_server) = create_proxy::<ffxfs::RemoteVolumeMarker>();
         volumes_directory.mount_remote_volume("crit_trigger", None, remote_server).await.unwrap();
-        let (file_proxy, file_server) = create_proxy::<fio::FileMarker>();
-        let info = remote_proxy.open_file(remote_file_id, file_server).await.unwrap().unwrap();
-        file_proxy.resize((page_size() * 4).into()).await.unwrap().unwrap();
-        file_proxy.sync().await.unwrap().unwrap();
-        let remote_child_vmo = file_proxy
-            .get_backing_memory(fio::VmoFlags::READ | fio::VmoFlags::WRITE)
+        remote_proxy.truncate(remote_file_id, (page_size() * 4).into()).await.unwrap().unwrap();
+        remote_proxy.sync(remote_file_id).await.unwrap().unwrap();
+        let remote_child_vmo = remote_proxy
+            .get_backing_memory(remote_file_id, fio::VmoFlags::READ | fio::VmoFlags::WRITE)
             .await
             .unwrap()
             .unwrap();
-        drop(info.stream);
-        drop(file_proxy);
 
         // Encrypted local sibling volume with dirty data in cache so `minimize_memory()` works on
         // it while `unmount()` awaits its scope and locks its encrypted store.

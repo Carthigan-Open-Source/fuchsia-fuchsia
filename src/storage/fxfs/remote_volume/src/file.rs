@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::RemoteObjectStore;
-use anyhow::{Error, anyhow};
+use anyhow::Error;
 use fidl_fuchsia_io as fio;
 use futures::executor::block_on;
 use fxfs::errors::FxfsError;
@@ -23,24 +23,23 @@ pub struct RemoteFile {
     handle: StoreObjectHandle<RemoteObjectStore>,
     /// The file's data. Reads use `read_at`, so the seek position is available for `content_size`.
     stream: zx::Stream,
-    /// The connection to the file in Fxfs, used for `get_backing_memory`.
-    file: fio::FileSynchronousProxy,
+    /// The read-only VMO handle backing `stream`, returned by `RemoteVolume.GetBackingMemory`.
+    vmo: zx::Vmo,
 }
 
 impl RemoteFile {
-    /// Opens the file in Fxfs with `RemoteVolume.OpenFile`, which returns the stream that reads go
-    /// through.
+    /// Opens the file in Fxfs with `RemoteVolume.GetBackingMemory` and creates a read-only
+    /// `zx::Stream` over the returned VMO.
     pub fn open(store: Arc<RemoteObjectStore>, object_id: u64) -> Result<Arc<Self>, Error> {
-        // TODO(https://fxbug.dev/570053552): Avoid eagerly opening the file/stream on open (for
+        // TODO(https://fxbug.dev/570053552): Avoid eagerly opening the VMO/stream on open (for
         // example, for node-protocol opens and stat).
-        let (file, server_end) = fidl::endpoints::create_sync_proxy::<fio::FileMarker>();
         // Like `RemoteIo`, report a broken connection as an I/O error.
-        let info = store
+        let vmo = store
             .remote_volume
-            .open_file(object_id, server_end, zx::MonotonicInstant::INFINITE)
+            .get_backing_memory(object_id, fio::VmoFlags::READ, zx::MonotonicInstant::INFINITE)
             .map_err(|_| zx::Status::IO)?
             .map_err(zx::Status::err_from_raw)?;
-        let stream = info.stream.ok_or_else(|| anyhow!("OpenFile returned no stream"))?;
+        let stream = zx::Stream::create(zx::StreamOptions::MODE_READ, &vmo, 0)?;
         Ok(Arc::new(Self {
             handle: StoreObjectHandle::new(
                 store,
@@ -49,7 +48,7 @@ impl RemoteFile {
                 /* trace: */ false,
             ),
             stream,
-            file,
+            vmo,
         }))
     }
 
@@ -79,24 +78,21 @@ impl RemoteFile {
         unsafe { self.stream.readv_at(zx::StreamReadOptions::empty(), offset, iovecs) }
     }
 
-    /// Returns the VMO backing the file, mapping `flags` to `fio::VmoFlags` like
-    /// `RemoteIo::vmo_get` does. Asking for write access fails like the other mutating operations,
-    /// because the volume is read-only.
+    /// Returns a duplicate of the VMO backing the file with rights matching `flags`. Asking for
+    /// write access fails like the other mutating operations, because the volume is read-only.
     pub fn get_backing_memory(&self, flags: zx::VmarFlags) -> Result<zx::Vmo, zx::Status> {
         if flags.contains(zx::VmarFlags::PERM_WRITE) {
             return Err(zx::Status::NOT_SUPPORTED);
         }
-        let mut vmo_flags = fio::VmoFlags::empty();
-        if flags.contains(zx::VmarFlags::PERM_READ) {
-            vmo_flags |= fio::VmoFlags::READ;
-        }
         if flags.contains(zx::VmarFlags::PERM_EXECUTE) {
-            vmo_flags |= fio::VmoFlags::EXECUTE;
+            return Err(zx::Status::ACCESS_DENIED);
         }
-        self.file
-            .get_backing_memory(vmo_flags, zx::MonotonicInstant::INFINITE)
-            .map_err(|_| zx::Status::IO)?
-            .map_err(zx::Status::err_from_raw)
+        let rights = if flags.contains(zx::VmarFlags::PERM_READ) {
+            zx::Rights::SAME_RIGHTS
+        } else {
+            zx::Rights::BASIC | zx::Rights::MAP | zx::Rights::GET_PROPERTY
+        };
+        self.vmo.duplicate_handle(rights)
     }
 
     pub fn get_attributes(
