@@ -70,8 +70,10 @@ codebase and diff:
     path, or automated formatter (`fx format-code` / `clang-format` /
     `rustfmt`)?
 1.  **Speculative or low-signal nitpick**: Is the comment speculative ("make
-    sure...", "if a future caller..."), pure formatting trivia, or personal
-    preference not backed by `AGENTS.md` or the cited skill rule?
+    sure...", "if a future caller..."), asking for defensive boilerplate or
+    redundant tests on unreachable or already-tested paths, pure formatting
+    trivia, or personal preference not backed by `AGENTS.md` or the cited skill
+    rule?
 1.  **Unreachable peer behavior**: Does the failure only happen if an external
     peer (firmware, hardware, a remote component or service) behaves a certain
     way, such as sending an unexpected message, repeating a handshake,

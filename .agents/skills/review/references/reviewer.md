@@ -106,7 +106,8 @@ For a skill that reviews commit messages:
   the literal commit message text rather than conversation context in the
   intent summary.
 - Confirm each finding against the post-change code. Drop speculative findings
-  ("make sure that ...") and issues already handled elsewhere.
+  ("make sure that ..."), defensive boilerplate, redundant test requests, and
+  issues already handled elsewhere.
 - If a finding depends on an external peer (firmware, hardware, a remote
   component) behaving a certain way, confirm that the peer can do so before
   reporting it. Use a domain skill's contract or source pointers when one is
@@ -189,30 +190,49 @@ Write a single JSON object to your output file:
 - `revision`: the commit hash the finding applies to. Omit `revision` in both
   `findings[]` and `reviewed_files[]` for uncommitted changes.
 - `suggested_diff`: optional; `-` and `+` lines only, no file headers or code
-  fences.
+  fences. Include it for direct 1 to 5 line mechanical fixes (typos, simple
+  guards, API renames, missing imports) instead of spelling out code syntax in
+  `action`.
 
 ### Writing style
 
-Follow these rules in `headline`, `why`, `details`, `action`, and `trace`:
+Apply these rules inline as you write `headline`, `why`, `details`, `action`,
+and `trace` (do not add a separate rewrite pass):
 
-1. Write short, direct sentences with no em dashes or en dashes as clause
-   connectors and no AI filler.
-2. Use at most 2 inline backticked `` `code` `` spans per sentence. Refer to
-   internal types, fields, and parameters by their plain-English role first,
-   and reserve backticks for the 1 to 2 symbols the author needs to locate or
-   edit.
-3. Do not repeat exact code expressions, parameter types, or `#include` lines
-   in `action` when `suggested_diff` follows. State the intent in plain words
-   and let the diff carry the syntax.
-4. Format supporting file and doc citations as proportional
-   `[basename:line](file:///...)` Markdown links at the end of a clause rather
-   than mid-sentence monospace paths, and do not echo line numbers already
-   anchored by the finding header or diff.
-5. Put CLI reproduction or sync commands (such as `fx build` or `fx test`) and
-   multi-step symbol ownership chains into `trace` items instead of prose
-   sentences. Apply all technical checks from loaded domain skills while keeping
-   this concise plain-English output format even if a domain skill suggests
-   long-form teaching prose.
+1. **Target concise plain-English length and grade**: Keep standard inline
+   findings (`headline` + `why` + `action`) to 15 to 45 prose words (under 20
+   words for minor nits), with at most 20 words per sentence and Flesch-Kincaid
+   grade 8.5 or below. Exempt architectural or cross-module design findings
+   from the 45-word cap: open with one short plain-English sentence (at most 20
+   words) stating the core problem, then put concise reasoning in `details` or
+   `trace`.
+2. **Write in direct active voice with no AI slop or filler**: Lead with the
+   defect or impact. Never use praise preambles ("Great catch", "Looks good"),
+   setup narration ("While reviewing...", "Looking at this function..."), weak
+   hedges ("You might want to...", "Perhaps...",
+   "`would <verb>`", "Make sure to..."), vague adverbs ("properly", "cleanly",
+   "appropriately"), or embedded bold headers (`**Why:**`, `**Suggestion:**`)
+   inside field text. State defects as facts rather than rhetorical questions
+   (reserve `question` for genuine ambiguity), and avoid em dashes or en dashes
+   as connectors.
+3. **Limit inline code tokens**: Use at most 2 inline backticked `` `code` ``
+   spans per sentence. Refer to types, fields, and parameters by their
+   plain-English role first, and reserve backticks for the 1 to 2 symbols the
+   author needs to locate or edit.
+4. **Let `suggested_diff` carry code edits**: When `suggested_diff` handles a 1
+   to 5 line fix, do not repeat exact code expressions, parameter types, or
+   `#include` lines in `action`. State the intent in plain words and let the
+   diff carry the syntax.
+5. **Avoid location echoes and heavy citations**: Never start or pad `headline`,
+   `why`, or `action` with the finding's own file path or line numbers already
+   anchored by the header or diff. Format supporting file and doc citations as
+   proportional `[basename:line](file:///...)` Markdown links at the end of a
+   clause rather than mid-sentence paths.
+6. **Offload commands and symbol chains to `trace`**: Put CLI reproduction or
+   sync commands (such as `fx build` or `fx test`) and multi-step symbol
+   ownership chains into `trace` items instead of prose sentences. Apply all
+   technical checks from loaded domain skills while keeping this concise format
+   even if a domain skill uses long-form teaching prose.
 
 ## Step 5: Report back
 
