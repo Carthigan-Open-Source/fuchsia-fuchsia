@@ -64,7 +64,6 @@ rustc_library(
         "//src/developer/ffx/lib/profiler:__pkg__",
         "//src/developer/ffx/plugins/trace:__pkg__",
         "//src/developer/ffx/tools/profiler:__pkg__",
-        "//src/performance/fxtdump:__pkg__",
         "//src/performance/lib/fxt/rust/tests:__subpackages__",
         "//src/starnix/kernel/core:__pkg__",
         "//src/starnix/modules/perfetto_consumer:__pkg__",

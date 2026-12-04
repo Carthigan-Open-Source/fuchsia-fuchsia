@@ -39,6 +39,7 @@ group("tools") {
 _host_tools = [
   "//build/tools/formatjson5",
   "//src/developer/debug/zxdb:zxdb",
+  "//src/developer/ffx/plugins/trace:fxtdump",
   "//src/developer/ffx/tools/speedtest/target:speedtest",
   "//src/diagnostics/triage:install",
   "//src/lib/chunked-compression:chunked-compress",
@@ -46,7 +47,6 @@ _host_tools = [
   "//src/memory/tools/dupefinder",
   "//src/performance/lib/trace_processing:run_cpu_breakdown",
   "//src/performance/lib/trace_processing:run_graphics_metrics",
-  "//src/performance/fxtdump",
   "//src/performance/trace2json",
   "//src/storage:host_tools",
   "//src/sys/pkg/bin/far:bin",

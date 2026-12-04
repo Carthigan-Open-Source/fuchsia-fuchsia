@@ -6,9 +6,9 @@ import("//build/bazel/bazel_test_suite.gni")
 
 group("tools") {
   deps = [
-    "fxtdump",
     "perf-analyze",
     "trace2json",
+    "//src/developer/ffx/plugins/trace:fxtdump($host_toolchain)",
   ]
 }
 
