@@ -615,6 +615,7 @@ pub fn prepare_dml_devices(
         let mut irq_controllers = Vec::new();
         let mut bti_list = Vec::new();
         let mut smc_list = Vec::new();
+        let mut iommu_list = Vec::new();
         let mut boot_metadata_list = Vec::new();
 
         if let Some(&pdev_dict) = pdev_constraints_by_node.get(dev_name) {
@@ -665,6 +666,13 @@ pub fn prepare_dml_devices(
                     ..Default::default()
                 });
             }
+            for iommu in crate::iommu_list(pdev_dict)? {
+                iommu_list.push(fpbus::NodeIommu {
+                    iommu_id: Some(iommu.iommu_id),
+                    name: iommu.name,
+                    ..Default::default()
+                });
+            }
             for bm in crate::boot_metadata_list(pdev_dict) {
                 boot_metadata_list.push(fpbus::BootMetadata {
                     zbi_type: Some(bm.zbi_type),
@@ -685,6 +693,9 @@ pub fn prepare_dml_devices(
         }
         if !smc_list.is_empty() {
             node.smc = Some(smc_list);
+        }
+        if !iommu_list.is_empty() {
+            node.iommu = Some(iommu_list);
         }
         if !boot_metadata_list.is_empty() {
             node.boot_metadata = Some(boot_metadata_list);

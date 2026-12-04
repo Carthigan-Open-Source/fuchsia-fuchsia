@@ -44,6 +44,12 @@ pub struct Smc {
     pub name: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeIommu {
+    pub iommu_id: u32,
+    pub name: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BootMetadata {
     pub zbi_type: u32,
@@ -158,6 +164,23 @@ pub fn smc_list(dict: &fdr::Dictionary) -> Vec<Smc> {
         }
     }
     list
+}
+
+pub fn iommu_list(dict: &fdr::Dictionary) -> anyhow::Result<Vec<NodeIommu>> {
+    let mut list = Vec::new();
+    let entries = dict.entries.as_deref().unwrap_or(&[]);
+    for i in 0.. {
+        let prefix = format!("iommus.{i}.");
+        if !entries.iter().any(|e| e.key.starts_with(&prefix)) {
+            break;
+        }
+
+        let iommu_id = get_uint32(dict, &format!("iommus.{i}.iommu_id"))
+            .with_context(|| format!("IOMMU at index {i} is missing required \"iommu_id\""))?;
+        let name = get_string(dict, &format!("iommus.{i}.name"));
+        list.push(NodeIommu { iommu_id, name });
+    }
+    Ok(list)
 }
 
 pub fn boot_metadata_list(dict: &fdr::Dictionary) -> Vec<BootMetadata> {
@@ -328,5 +351,40 @@ mod tests {
             ..Default::default()
         };
         assert!(bti_list(&dict_missing_id).is_err());
+    }
+
+    #[test]
+    fn test_iommu_list() {
+        let dict = fdr::Dictionary {
+            entries: Some(vec![
+                fdr::DictionaryEntry {
+                    key: "iommus.0.iommu_id".to_string(),
+                    value: fdr::DictionaryValue::Int64(1),
+                },
+                fdr::DictionaryEntry {
+                    key: "iommus.0.name".to_string(),
+                    value: fdr::DictionaryValue::Str("dpu-smmu".to_string()),
+                },
+                fdr::DictionaryEntry {
+                    key: "iommus.1.iommu_id".to_string(),
+                    value: fdr::DictionaryValue::Int64(2),
+                },
+            ]),
+            ..Default::default()
+        };
+
+        let iommus = iommu_list(&dict).unwrap();
+        assert_eq!(iommus.len(), 2);
+        assert_eq!(iommus[0], NodeIommu { iommu_id: 1, name: Some("dpu-smmu".to_string()) });
+        assert_eq!(iommus[1], NodeIommu { iommu_id: 2, name: None });
+
+        let dict_missing_id = fdr::Dictionary {
+            entries: Some(vec![fdr::DictionaryEntry {
+                key: "iommus.0.name".to_string(),
+                value: fdr::DictionaryValue::Str("dpu-smmu".to_string()),
+            }]),
+            ..Default::default()
+        };
+        assert!(iommu_list(&dict_missing_id).is_err());
     }
 }

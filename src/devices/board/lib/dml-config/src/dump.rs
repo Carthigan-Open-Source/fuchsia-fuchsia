@@ -300,6 +300,19 @@ fn stringify_pbus_node(
         }
     }
 
+    if let Some(iommus) = node.iommu.as_deref() {
+        for iommu in iommus {
+            let _ = writeln!(out, "    iommu {{");
+            if let Some(iommu_id) = iommu.iommu_id {
+                let _ = writeln!(out, "      iommu_id = {iommu_id}");
+            }
+            if let Some(name) = &iommu.name {
+                let _ = writeln!(out, "      name = \"{name}\"");
+            }
+            let _ = writeln!(out, "    }}");
+        }
+    }
+
     if let Some(boot_metadata) = node.boot_metadata.as_deref() {
         for bm in boot_metadata {
             let _ = writeln!(out, "    boot_metadata {{");
@@ -535,6 +548,14 @@ mod tests {
                                 key: "interrupts.0.mode".to_string(),
                                 value: fdr::DictionaryValue::Str("LevelHigh".to_string()),
                             },
+                            fdr::DictionaryEntry {
+                                key: "iommus.0.iommu_id".to_string(),
+                                value: fdr::DictionaryValue::Int64(2),
+                            },
+                            fdr::DictionaryEntry {
+                                key: "iommus.0.name".to_string(),
+                                value: fdr::DictionaryValue::Str("smmu".to_string()),
+                            },
                         ]),
                         ..Default::default()
                     }),
@@ -567,6 +588,10 @@ platform_bus_nodes {
         channels[].name = \"console\"
         enabled = true
       }
+    }
+    iommu {
+      iommu_id = 2
+      name = \"smmu\"
     }
     property { fuchsia.COMPATIBLE = \"google,Steppe-uart\" }
     driver_host = \"boot\"

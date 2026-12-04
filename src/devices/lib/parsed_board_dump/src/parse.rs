@@ -141,6 +141,12 @@ mod tests {
           name: "smc_call"
         }
       ],
+      iommus: [
+        {
+          iommu_id: 93,
+          name: "dpu-smmu"
+        }
+      ],
       metadata: [
         {
           id: "fuchsia.hardware.ethernet.Metadata",
@@ -211,6 +217,8 @@ mod tests {
         assert_eq!(node.irqs[0].number, Some(42));
         assert_eq!(node.btis[0].iommu_id, Some(93));
         assert_eq!(node.smcs[0].base, Some(0x1111));
+        assert_eq!(node.iommus[0].iommu_id, Some(93));
+        assert_eq!(node.iommus[0].name.as_deref(), Some("dpu-smmu"));
         assert_eq!(node.metadata[0].id, "fuchsia.hardware.ethernet.Metadata");
         assert_eq!(node.boot_metadata[0].zbi_type, Some(1128353133));
 

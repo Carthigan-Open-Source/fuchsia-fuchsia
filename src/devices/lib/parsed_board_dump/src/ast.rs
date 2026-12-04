@@ -125,6 +125,14 @@ pub struct SmcResource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+pub struct IommuResource {
+    #[serde(default)]
+    pub iommu_id: Option<u32>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 pub struct BootMetadataResource {
     #[serde(default)]
     pub zbi_type: Option<u32>,
@@ -162,6 +170,8 @@ pub struct PlatformBusNode {
     pub btis: Vec<BtiResource>,
     #[serde(default)]
     pub smcs: Vec<SmcResource>,
+    #[serde(default)]
+    pub iommus: Vec<IommuResource>,
     #[serde(default)]
     pub boot_metadata: Vec<BootMetadataResource>,
     #[serde(default)]
@@ -207,5 +217,6 @@ pub type PbusMmio = MmioResource;
 pub type PbusIrq = IrqResource;
 pub type PbusBti = BtiResource;
 pub type PbusSmc = SmcResource;
+pub type PbusIommu = IommuResource;
 pub type PbusBootMetadata = BootMetadataResource;
 pub type InterceptedBoardDump = ParsedBoardDump;

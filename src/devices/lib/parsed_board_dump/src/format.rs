@@ -192,6 +192,17 @@ pub fn format_platform_bus_node(node: &PlatformBusNode) -> String {
         out.push_str("    }\n");
     }
 
+    for iommu in &node.iommus {
+        out.push_str("    iommu {\n");
+        if let Some(iommu_id) = iommu.iommu_id {
+            out.push_str(&format!("      iommu_id = {}\n", iommu_id));
+        }
+        if let Some(n) = &iommu.name {
+            out.push_str(&format!("      name = \"{}\"\n", n));
+        }
+        out.push_str("    }\n");
+    }
+
     for bm in &node.boot_metadata {
         out.push_str("    boot_metadata {\n");
         if let Some(t) = bm.zbi_type {

@@ -248,6 +248,7 @@ pub fn compare_board_dumps(candidate: &ParsedBoardDump, golden: &ParsedBoardDump
                 diff_arrays("irqs", &cand.irqs, &gold.irqs, &mut diffs);
                 diff_arrays("btis", &cand.btis, &gold.btis, &mut diffs);
                 diff_arrays("smcs", &cand.smcs, &gold.smcs, &mut diffs);
+                diff_arrays("iommus", &cand.iommus, &gold.iommus, &mut diffs);
                 if cand.driver_host != gold.driver_host {
                     diffs.push(format!(
                         "    driver_host: got {:?}, want {:?}",

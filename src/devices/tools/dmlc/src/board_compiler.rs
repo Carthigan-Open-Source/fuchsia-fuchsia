@@ -438,6 +438,7 @@ fn process_service_offer(
     auto_incrementer.apply(service_name, &provider, &mut constraint_val)?;
     resolve_interrupt_controllers(&mut constraint_val, devices)?;
     resolve_bti_iommus(&mut constraint_val, iommu_map)?;
+    resolve_node_iommus(&mut constraint_val, iommu_map)?;
 
     if let Some(obj) = constraint_val.as_object_mut() {
         let id_is_mappable = service_to_metadata_id.contains_key(service_name.as_str());
@@ -564,36 +565,111 @@ fn resolve_single_bti_iommu(
     bti_obj: &mut serde_json::Map<String, Value>,
     iommu_map: &IommuMap,
 ) -> Result<(), anyhow::Error> {
-    if bti_obj.contains_key("iommu_id") {
+    // Default to platform bus built-in stub IOMMU (ID 0).
+    let iommu_id =
+        resolve_iommu_reference(bti_obj, "BTI constraint", iommu_map)?.map_or(0, |(id, _)| id);
+    bti_obj.insert("iommu_id".to_string(), Value::Number(iommu_id.into()));
+    Ok(())
+}
+
+/// Removes the `iommu` reference, such as `"#dpu-smmu"`, from `obj` and returns
+/// the `(id, name)` of the declared IOMMU it names, or `None` if `obj` has no
+/// `iommu` reference. `context` names the constraint in error messages.
+fn resolve_iommu_reference(
+    obj: &mut serde_json::Map<String, Value>,
+    context: &str,
+    iommu_map: &IommuMap,
+) -> Result<Option<(u32, String)>, anyhow::Error> {
+    if obj.contains_key("iommu_id") {
         anyhow::bail!(
             "Explicit \"iommu_id\" definition not allowed: Use `iommu: #<iommu-name>` instead"
         );
     }
+    let iommu_reference = match obj.remove("iommu") {
+        None => return Ok(None),
+        Some(Value::String(iommu_reference)) => iommu_reference,
+        Some(other) => anyhow::bail!(
+            "Invalid iommu value in {context}: expected string reference starting with '#', got {other:?}"
+        ),
+    };
+    let iommu_name = iommu_reference.strip_prefix('#').with_context(|| {
+        format!(
+            "IOMMU reference {iommu_reference:?} in {context} must start with '#' (e.g. \"#{iommu_reference}\")"
+        )
+    })?;
+    let iommu_id = iommu_map
+        .get_id(iommu_name)
+        .with_context(|| format!("Referenced IOMMU {iommu_name:?} not found in declared iommus"))?;
+    Ok(Some((iommu_id, iommu_name.to_string())))
+}
 
-    match bti_obj.remove("iommu") {
-        Some(Value::String(iommu_reference)) => {
-            let iommu_name = iommu_reference.strip_prefix('#').with_context(|| {
-                format!(
-                    "IOMMU reference {iommu_reference:?} in BTI constraint must start with '#' (e.g. \"#{iommu_reference}\")"
-                )
-            })?;
-            let iommu_id = iommu_map.get_id(iommu_name).with_context(|| {
-                format!("Referenced IOMMU {iommu_name:?} not found in declared iommus")
-            })?;
-            bti_obj.insert("iommu_id".to_string(), Value::Number(iommu_id.into()));
-        }
-        Some(other) => {
-            anyhow::bail!(
-                "Invalid iommu value in BTI constraint: expected string reference starting with '#', got {:?}",
-                other
-            );
-        }
-        None => {
-            // Default to platform bus built-in stub IOMMU (ID 0).
-            bti_obj.insert("iommu_id".to_string(), Value::Number(0.into()));
+/// Replaces IOMMU references in the per-node `iommus` constraints of `constraint_val`
+/// with resolved numeric `iommu_id` values using `iommu_map`. If an entry omits `name`,
+/// it defaults to the referenced IOMMU's name.
+///
+/// ```json
+/// // Constraints before.
+/// {
+///   "iommus": [
+///     { "iommu": "#dpu-smmu", "name": "custom-dpu" },
+///     { "iommu": "#gpu-smmu" }
+///   ]
+/// }
+///
+/// // Constraints after (assuming dpu-smmu -> 1, gpu-smmu -> 2).
+/// {
+///   "iommus": [
+///     { "iommu_id": 1, "name": "custom-dpu" },
+///     { "iommu_id": 2, "name": "gpu-smmu" }
+///   ]
+/// }
+/// ```
+///
+/// Returns an error if:
+/// - `iommus` is present but is not an array.
+/// - An entry in `iommus` is not an object.
+/// - An entry defines `iommu_id` explicitly.
+/// - An entry omits `iommu` or its value is not a `#<iommu-name>` string reference.
+/// - A referenced IOMMU is not found in `iommu_map`.
+fn resolve_node_iommus(
+    constraint_val: &mut Value,
+    iommu_map: &IommuMap,
+) -> Result<(), anyhow::Error> {
+    let Some(obj) = constraint_val.as_object_mut() else {
+        return Ok(());
+    };
+
+    let iommus = match obj.get_mut("iommus") {
+        None => return Ok(()),
+        Some(Value::Array(iommus)) => iommus,
+        Some(other) => anyhow::bail!(
+            "Invalid iommus constraint: expected array of {{ iommu: \"#<iommu-name>\", name?: \"...\" }}, got {:?}",
+            other
+        ),
+    };
+    for iommu_val in iommus.iter_mut() {
+        match iommu_val.as_object_mut() {
+            Some(iommu_obj) => resolve_single_node_iommu(iommu_obj, iommu_map)?,
+            None => anyhow::bail!(
+                "Invalid entry in iommus constraint: expected object {{ iommu: \"#<iommu-name>\", name?: \"...\" }}, got {:?}",
+                iommu_val
+            ),
         }
     }
 
+    Ok(())
+}
+
+fn resolve_single_node_iommu(
+    iommu_obj: &mut serde_json::Map<String, Value>,
+    iommu_map: &IommuMap,
+) -> Result<(), anyhow::Error> {
+    let (iommu_id, iommu_name) =
+        resolve_iommu_reference(iommu_obj, "iommus constraint", iommu_map)?.context(
+            "Missing required \"iommu\" field in iommus constraint: expected `iommu: \"#<iommu-name>\"`",
+        )?;
+    iommu_obj.insert("iommu_id".to_string(), Value::Number(iommu_id.into()));
+    iommu_obj.entry("name").or_insert_with(|| Value::String(iommu_name));
     Ok(())
 }
 
@@ -3107,6 +3183,190 @@ mod tests {
 
         // Clean up
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_node_iommus_resolution() {
+        let temp_dir = std::env::temp_dir().join("test_temp_node_iommus_resolution");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let main_file = temp_dir.join("main.dml");
+        fs::write(
+            &main_file,
+            r##"{
+                "name": "test_board",
+                "iommus": [
+                    {
+                        "name": "dpu-smmu",
+                        "arm_smmu": {
+                            "base_address": 0x0c600001
+                        }
+                    },
+                    {
+                        "name": "stub-iommu",
+                        "stub_iommu": {}
+                    }
+                ],
+                "children": [
+                    {
+                        "name": "cpm_dev",
+                        "compatible": "fuchsia,test"
+                    }
+                ],
+                "offers": [
+                    {
+                        "from": "parent",
+                        "service": "fuchsia.hardware.platform.device.Service",
+                        "name": "pdev",
+                        "to": "#cpm_dev",
+                        "constraints": {
+                            "iommus": [
+                                {
+                                    "iommu": "#dpu-smmu",
+                                    "name": "custom-dpu"
+                                },
+                                {
+                                    "iommu": "#stub-iommu"
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }"##,
+        )
+        .unwrap();
+
+        let fidl_out = temp_dir.join("board-config.fidl");
+        let bind_out = temp_dir.join("board.bind");
+        let cml_out = temp_dir.join("board.cml");
+
+        let args = CompileBoardArgs {
+            input_file: main_file.to_str().unwrap().to_string(),
+            fidl_output: fidl_out.to_str().unwrap().to_string(),
+            bind_output: bind_out.to_str().unwrap().to_string(),
+            cml_output: cml_out.to_str().unwrap().to_string(),
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
+        };
+
+        compile_board(&args, "2026").unwrap();
+
+        let fidl_bytes = fs::read(&fidl_out).unwrap();
+        let board_config: fbdc::BoardConfig = fidl::unpersist(&fidl_bytes).unwrap();
+
+        let aggregates = board_config.aggregates.as_ref().unwrap();
+        let pdev_agg = aggregates.iter().find(|a| a.provider.as_deref() == Some("pdev")).unwrap();
+        let resource = &pdev_agg.resources.as_ref().unwrap()[0];
+        let dict = resource.constraint.as_ref().unwrap();
+
+        let node_iommus = fbdc::iommu_list(dict).unwrap();
+        assert_eq!(node_iommus.len(), 2);
+        assert_eq!(node_iommus[0].iommu_id, 1);
+        assert_eq!(node_iommus[0].name.as_deref(), Some("custom-dpu"));
+        assert_eq!(node_iommus[1].iommu_id, 2);
+        assert_eq!(node_iommus[1].name.as_deref(), Some("stub-iommu"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_node_iommus_validation_errors() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "non_array",
+                r##"{"iommu": "#dpu-smmu"}"##,
+                "Invalid iommus constraint: expected array",
+            ),
+            (
+                "manual_id",
+                r##"[{"iommu_id": 1, "name": "bad"}]"##,
+                "Explicit \"iommu_id\" definition not allowed",
+            ),
+            (
+                "missing_iommu",
+                r##"[{"name": "bad"}]"##,
+                "Missing required \"iommu\" field in iommus constraint",
+            ),
+            (
+                "non_string_iommu",
+                r##"[{"iommu": 1}]"##,
+                "Invalid iommu value in iommus constraint: expected string",
+            ),
+            ("missing_hash", r##"[{"iommu": "dpu-smmu"}]"##, "must start with '#'"),
+            (
+                "unknown_iommu",
+                r##"[{"iommu": "#unknown-smmu"}]"##,
+                "Referenced IOMMU \"unknown-smmu\" not found in declared iommus",
+            ),
+            (
+                "non_object",
+                r##"["#dpu-smmu"]"##,
+                "Invalid entry in iommus constraint: expected object",
+            ),
+        ];
+
+        for (case_name, iommus_json, expected_substr) in cases {
+            let temp_dir =
+                std::env::temp_dir().join(format!("test_temp_node_iommus_err_{case_name}"));
+            let _ = fs::remove_dir_all(&temp_dir);
+            fs::create_dir_all(&temp_dir).unwrap();
+
+            let main_file = temp_dir.join("main.dml");
+            fs::write(
+                &main_file,
+                format!(
+                    r##"{{
+                        "name": "test_board",
+                        "iommus": [
+                            {{
+                                "name": "dpu-smmu",
+                                "stub_iommu": {{}}
+                            }}
+                        ],
+                        "children": [
+                            {{
+                                "name": "cpm_dev",
+                                "compatible": "fuchsia,test"
+                            }}
+                        ],
+                        "offers": [
+                            {{
+                                "from": "parent",
+                                "service": "fuchsia.hardware.platform.device.Service",
+                                "name": "pdev",
+                                "to": "#cpm_dev",
+                                "constraints": {{
+                                    "iommus": {iommus_json}
+                                }}
+                            }}
+                        ]
+                    }}"##
+                ),
+            )
+            .unwrap();
+
+            let args = CompileBoardArgs {
+                input_file: main_file.to_str().unwrap().to_string(),
+                fidl_output: temp_dir.join("board-config.fidl").to_str().unwrap().to_string(),
+                bind_output: temp_dir.join("board.bind").to_str().unwrap().to_string(),
+                cml_output: temp_dir.join("board.cml").to_str().unwrap().to_string(),
+                includeroot: None,
+                includepath: vec![],
+                depfile: None,
+            };
+
+            let err =
+                compile_board(&args, "2026").expect_err(&format!("case {case_name} should fail"));
+            let err_msg = format!("{err:#}");
+            assert!(
+                err_msg.contains(expected_substr),
+                "case {case_name}: expected error containing {expected_substr:?}, got: {err_msg}"
+            );
+
+            let _ = fs::remove_dir_all(&temp_dir);
+        }
     }
 
     #[test]

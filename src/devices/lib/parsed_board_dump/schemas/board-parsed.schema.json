@@ -298,6 +298,27 @@
             },
             "additionalProperties": false
         },
+        "IommuResource": {
+            "type": "object",
+            "description": "Power-only IOMMU handle reference exposed to a platform device node.",
+            "properties": {
+                "iommu_id": {
+                    "type": [
+                        "integer",
+                        "null"
+                    ],
+                    "description": "ID of the registered IOMMU."
+                },
+                "name": {
+                    "type": [
+                        "string",
+                        "null"
+                    ],
+                    "description": "Optional IOMMU resource name."
+                }
+            },
+            "additionalProperties": false
+        },
         "BootMetadataResource": {
             "type": "object",
             "description": "ZBI boot metadata item attached to a platform node.",
@@ -419,6 +440,13 @@
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/SmcResource"
+                    },
+                    "default": []
+                },
+                "iommus": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/IommuResource"
                     },
                     "default": []
                 },
