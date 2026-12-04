@@ -17,6 +17,11 @@ group("tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/bringup/..." ]
+  exclude_tests = [
+    # Packaged into bringup bootfs via GN //src/bringup/tests:bootfs-tests,
+    # not core/minimal images.
+    "//src/bringup/bin/console-launcher:shell-permissions-bootfs-test",
+  ]
 }
 
 group("boot_tests") {

@@ -1157,7 +1157,7 @@ assembly_input_bundle(
     name = "console",
     bootfs_packages = [
         "//bundles/assembly/bazel_inputs/src/bringup/bin/console:package",
-        "//bundles/assembly/bazel_inputs/src/bringup/bin/console-launcher:package",
+        "//src/bringup/bin/console-launcher:package",
     ],
     bootstrap_shards = [
         "//src/bringup/bin/console:meta/console.shard.cml",
@@ -1172,7 +1172,7 @@ assembly_input_bundle(
     ],
     bootfs_packages = [
         "//bundles/assembly/bazel_inputs/src/bringup/bin/console:package",
-        "//bundles/assembly/bazel_inputs/src/bringup/bin/console-launcher:package-eng",
+        "//src/bringup/bin/console-launcher:package-eng",
     ],
     bootstrap_shards = [
         "//src/bringup/bin/console:meta/console.shard.cml",

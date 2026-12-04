@@ -545,17 +545,11 @@ group("paver_shards_core") {
 }
 
 group("console") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/bringup/bin/console:package",
-    "//bundles/assembly/bazel_inputs/src/bringup/bin/console-launcher:package",
-  ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/bringup/bin/console:package" ]
 }
 
 group("console-eng") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/bringup/bin/console:package",
-    "//bundles/assembly/bazel_inputs/src/bringup/bin/console-launcher:package-eng",
-  ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/bringup/bin/console:package" ]
 }
 
 group("ptysvc") {
