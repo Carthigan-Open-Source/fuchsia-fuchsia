@@ -64,6 +64,7 @@ class BtHciBroadcom final : public fdf::DriverBase2,
 
   void set_test_dispatcher(async_dispatcher_t* dispatcher) { dispatcher_ = dispatcher; }
   bool is_drop_task_pending_for_testing() const { return drop_level_task_.is_pending(); }
+  bool has_level_lease_for_testing() const { return level_lease_.is_valid(); }
 
   void Start(fdf::DriverContext context, fdf::StartCompleter completer) override;
   void Stop(fdf::StopCompleter completer) override;
@@ -196,15 +197,16 @@ class BtHciBroadcom final : public fdf::DriverBase2,
       this};
 
   zx::event assertive_token_;
+  fidl::ClientEnd<fuchsia_power_broker::Topology> topology_client_;
   fidl::ClientEnd<fuchsia_power_broker::ElementControl> element_control_client_end_;
-  fidl::ClientEnd<fuchsia_power_broker::Lessor> element_lessor_client_;
   std::optional<fidl::ServerBinding<fuchsia_power_broker::ElementRunner>>
       element_runner_server_binding_;
 
   // A lease on our power element is kept when we are asserting our level.
   // It's kept at Boot level until we are done initializing the controller, then
   // asserted at On when we are transmitting or expecting to receive.
-  std::optional<fidl::WireClient<fuchsia_power_broker::LeaseControl>> level_lease_client_;
+  fuchsia_power_broker::LeaseToken level_lease_;
+  std::optional<async::WaitOnce> lease_satisfied_wait_;
 
   std::optional<inspect::ComponentInspector> component_inspector_;
   inspect::UintProperty core_dump_count_;

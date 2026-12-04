@@ -28,6 +28,7 @@
 #include <threads.h>
 #include <zircon/assert.h>
 #include <zircon/errors.h>
+#include <zircon/rights.h>
 #include <zircon/status.h>
 #include <zircon/threads.h>
 
@@ -51,6 +52,9 @@ constexpr size_t kMaxHciCommandSize =
 constexpr uint8_t kDefaultBrPowerCap = 72;
 constexpr uint8_t kDefaultEdrPowerCap = 60;
 constexpr uint8_t kDefaultBlePowerCap = 28;
+
+constexpr zx_signals_t kLeaseSatisfiedSignal =
+    static_cast<zx_signals_t>(fuchsia_power_broker::kLeaseSignalSatisfied);
 
 template <typename Container>
 SetPowerCapCommandView MakeDefaultPowerCapCommand(Container* container) {
@@ -378,6 +382,11 @@ void BtHciBroadcom::Start(fdf::DriverContext context, fdf::StartCompleter comple
 
 void BtHciBroadcom::Stop(fdf::StopCompleter completer) {
   drop_level_task_.Cancel();
+  lease_satisfied_wait_.reset();
+  level_lease_.reset();
+  // Make AssertLevel() a no-op for any activity handled before dispatcher shutdown.
+  topology_client_.reset();
+  power_level_ = PowerLevel::kOff;
   completer(zx::ok());
 }
 
@@ -663,7 +672,8 @@ zx::result<> BtHciBroadcom::InitPowerManagement() {
       fdf::error("Converting power element config failed: {}", converted);
       return converted.take_error();
     }
-    element_configs.push_back(converted.value());
+    converted->initial_level = PowerLevel::kBoot;
+    element_configs.push_back(std::move(converted.value()));
   }
 
   zx::result<fdf_power::ElementDesc> element_desc =
@@ -671,24 +681,22 @@ zx::result<> BtHciBroadcom::InitPowerManagement() {
   if (element_desc.is_error()) {
     return element_desc.take_error();
   }
+  // initial_level != 0, so ElementDescBuilder::Build() always creates the client token.
+  ZX_ASSERT(element_desc->initial_lease_token_client.has_value());
 
+  zx::result topology_client = incoming_->Connect<fuchsia_power_broker::Topology>();
+  if (topology_client.is_error()) {
+    fdf::error("Failed to connect to Topology: {}", topology_client);
+    return topology_client.take_error();
+  }
+
+  topology_client_ = std::move(*topology_client);
   assertive_token_ = std::move(element_desc->assertive_token);
   element_control_client_end_ = *std::move(element_desc->element_control_client);
   element_runner_server_binding_.emplace(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
                                          std::move(element_desc->element_runner_server.value()),
                                          this, fidl::kIgnoreBindingClosure);
-  element_lessor_client_ = std::move(*element_desc->lessor_client);
-
-  fidl::WireResult lease = fidl::WireCall(element_lessor_client_)->Lease(PowerLevel::kBoot);
-  if (!lease.ok()) {
-    fdf::error("Call to Lease failed: {}", lease.error().FormatDescription());
-    return zx::error(lease.error().status());
-  }
-  if (lease->is_error()) {
-    fdf::error("Failed to acquire lease: {}", fdf_power::LeaseErrorToString(lease->error_value()));
-    return fdf_power::LeaseErrorToZxError(lease->error_value());
-  }
-  level_lease_client_.emplace(std::move(lease->value()->lease_control), dispatcher());
+  level_lease_ = *std::move(element_desc->initial_lease_token_client);
   return zx::ok();
 }
 
@@ -740,7 +748,8 @@ void BtHciBroadcom::SetLevel(fuchsia_power_broker::wire::ElementRunnerSetLevelRe
 
   if (power_level_ == PowerLevel::kBoot) {
     if (request->level == PowerLevel::kOff) {
-      fdf::debug("Initial powerlevel off request (but we are trying to boot), ignoring..");
+      // Not expected: the initial kBoot lease suppresses lower levels until dropped.
+      fdf::debug("Unexpected SetLevel(OFF) while holding the boot lease, ignoring..");
       completer.Reply();
       return;
     }
@@ -770,19 +779,37 @@ void BtHciBroadcom::handle_unknown_method(
 }
 
 fpromise::promise<void, zx_status_t> BtHciBroadcom::AssertLevel(PowerLevel requested_level) {
-  if (!element_lessor_client_.is_valid()) {
+  if (!topology_client_.is_valid()) {
     // We are not using power framework
     return fpromise::make_promise(
         []() { return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok()); });
   }
   if (requested_level == power_level_) {
-    // We don't need to change our power level, but we may need to bump the timeout.
-    if (requested_level != PowerLevel::kOff) {
+    if (requested_level == PowerLevel::kOff) {
+      return fpromise::make_promise(
+          []() { return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok()); });
+    }
+    zx_signals_t observed = 0;
+    zx_status_t wait_status =
+        level_lease_.is_valid()
+            ? level_lease_.wait_one(kLeaseSatisfiedSignal | ZX_EVENTPAIR_PEER_CLOSED,
+                                    zx::time::infinite_past(), &observed)
+            : ZX_ERR_BAD_HANDLE;
+    if (wait_status == ZX_OK && (observed & ZX_EVENTPAIR_PEER_CLOSED) == 0 &&
+        (observed & kLeaseSatisfiedSignal) != 0) {
+      // We don't need to change our power level, just bump the idle timeout.
       drop_level_task_.Cancel();
       drop_level_task_.PostDelayed(dispatcher_, 2 * kDefaultHostIdleThreshold);
+      return fpromise::make_promise(
+          []() { return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok()); });
     }
-    return fpromise::make_promise(
-        []() { return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok()); });
+    drop_level_task_.Cancel();
+    lease_satisfied_wait_.reset();
+    // Keep the old token alive across the synchronous AcquireLease RPC so Power Broker never
+    // observes a lease-free gap when only satisfaction was cleared.
+    fuchsia_power_broker::LeaseToken old_lease = std::move(level_lease_);
+    power_level_ = PowerLevel::kOff;
+    return AcquirePowerElementLease();
   }
   switch (requested_level) {
     case PowerLevel::kOn:
@@ -790,15 +817,12 @@ fpromise::promise<void, zx_status_t> BtHciBroadcom::AssertLevel(PowerLevel reque
       return AcquirePowerElementLease();
     case PowerLevel::kOff:
       drop_level_task_.Cancel();
-      if (level_lease_client_) {
-        // We are not asserting anymore, release any lease we have.
-        auto result = level_lease_client_->UnbindMaybeGetEndpoint();
-        if (result.is_error()) {
-          fdf::error("Tried to unbind when we have a pending call?!");
-        }
-        level_lease_client_.reset();
+      lease_satisfied_wait_.reset();
+      if (level_lease_.is_valid()) {
+        // We are not asserting anymore, drop any lease we have.
+        level_lease_.reset();
       } else {
-        fdf::warn("Would have unbound, but we don't have a valid cilent");
+        fdf::warn("Would have dropped lease, but we don't have a valid lease");
       }
       break;
     default:
@@ -812,37 +836,62 @@ fpromise::promise<void, zx_status_t> BtHciBroadcom::AssertLevel(PowerLevel reque
 }
 
 fpromise::promise<void, zx_status_t> BtHciBroadcom::AcquirePowerElementLease() {
-  if (level_lease_client_) {
-    fdf::debug("Not acquiring a lease due to already having a lease");
-    return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
+  if (level_lease_.is_valid()) {
+    if (level_lease_.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), nullptr) ==
+        ZX_ERR_TIMED_OUT) {
+      fdf::debug("Not acquiring a lease due to already having a lease");
+      return fpromise::make_result_promise<void, zx_status_t>(fpromise::ok());
+    }
+    lease_satisfied_wait_.reset();
+    level_lease_.reset();
   }
 
-  // Request dependent power nodes rise to kPowerLevelOn
-  fidl::WireResult lease = fidl::WireCall(element_lessor_client_)->Lease(kOn);
-  if (!lease.ok()) {
-    fdf::error("Call to Lease failed: {}", lease.error().FormatDescription());
-    return fpromise::make_result_promise<void, zx_status_t>(fpromise::error(ZX_ERR_IO));
+  zx::event dependency_token;
+  if (zx_status_t status = assertive_token_.duplicate(ZX_RIGHT_SAME_RIGHTS, &dependency_token);
+      status != ZX_OK) {
+    fdf::error("Failed to duplicate assertive token: {}", zx_status_get_string(status));
+    return fpromise::make_result_promise<void, zx_status_t>(fpromise::error(status));
   }
-  if (lease->is_error()) {
-    fdf::error("Failed to acquire lease: {}", fdf_power::LeaseErrorToString(lease->error_value()));
+
+  fuchsia_power_broker::LeaseToken client_token, broker_token;
+  if (zx_status_t status =
+          fuchsia_power_broker::LeaseToken::create(0, &client_token, &broker_token);
+      status != ZX_OK) {
+    fdf::error("Failed to create lease token: {}", zx_status_get_string(status));
+    return fpromise::make_result_promise<void, zx_status_t>(fpromise::error(status));
+  }
+
+  // Request dependent power nodes rise to kOn.
+  if (fit::result<fdf_power::Error> result = fdf_power::AcquireLease(
+          topology_client_.borrow(), std::move(dependency_token), PowerLevel::kOn,
+          "bt-hci-broadcom-on", /*should_return_pending_lease=*/true, std::move(broker_token));
+      result.is_error()) {
+    fdf::error("Failed to acquire lease: {}", fdf_power::ErrorToString(result.error_value()));
     return fpromise::make_result_promise<void, zx_status_t>(fpromise::error(ZX_ERR_IO));
   }
 
-  level_lease_client_.emplace(std::move(lease->value()->lease_control), dispatcher());
+  level_lease_ = std::move(client_token);
 
   fpromise::bridge<void, zx_status_t> bridge;
-  (*level_lease_client_)
-      ->WatchStatus(fuchsia_power_broker::wire::LeaseStatus::kPending)
-      .Then([this, completer = std::move(bridge.completer)](auto& lease_satisfied_result) mutable {
-        if (!lease_satisfied_result.ok()) {
-          fdf::error("Call to Lease WatchStatus failed: {}",
-                     lease_satisfied_result.error().FormatDescription());
-          completer.complete_error(ZX_ERR_INTERNAL);
+  lease_satisfied_wait_.emplace(level_lease_.get(),
+                                kLeaseSatisfiedSignal | ZX_EVENTPAIR_PEER_CLOSED);
+  zx_status_t wait_status = lease_satisfied_wait_->Begin(
+      dispatcher(), [this, completer = std::move(bridge.completer)](
+                        async_dispatcher_t*, async::WaitOnce*, zx_status_t status,
+                        const zx_packet_signal_t* signal) mutable {
+        if (status != ZX_OK) {
+          if (status != ZX_ERR_CANCELED) {
+            fdf::error("Waiting for lease satisfaction failed: {}", zx_status_get_string(status));
+          }
+          level_lease_.reset();
+          completer.complete_error(status);
           return;
         }
-        if (lease_satisfied_result->status != fuchsia_power_broker::LeaseStatus::kSatisfied) {
-          fdf::error("Call to Lease WatchStatus did not result in kSatisfied!?");
-          completer.complete_error(ZX_ERR_BAD_STATE);
+        if ((signal->observed & ZX_EVENTPAIR_PEER_CLOSED) != 0 ||
+            (signal->observed & kLeaseSatisfiedSignal) == 0) {
+          fdf::error("Lease peer closed before satisfaction");
+          level_lease_.reset();
+          completer.complete_error(ZX_ERR_PEER_CLOSED);
           return;
         }
         fdf::debug("Lease is satisfied");
@@ -851,8 +900,13 @@ fpromise::promise<void, zx_status_t> BtHciBroadcom::AcquirePowerElementLease() {
         drop_level_task_.Cancel();
         drop_level_task_.PostDelayed(dispatcher_, 2 * kDefaultHostIdleThreshold);
         completer.complete_ok();
-        return;
       });
+  if (wait_status != ZX_OK) {
+    fdf::error("Failed to begin lease wait: {}", zx_status_get_string(wait_status));
+    lease_satisfied_wait_.reset();
+    level_lease_.reset();
+    return fpromise::make_result_promise<void, zx_status_t>(fpromise::error(wait_status));
+  }
   return bridge.consumer.promise();
 }
 

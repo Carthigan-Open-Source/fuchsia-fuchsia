@@ -83,8 +83,6 @@ using fuchsia_power_system::LeaseToken;
 constexpr zx::duration kDefaultHostIdleThreshold = zx::usec(12500);
 
 class FakePowerBroker : public fidl::Server<fuchsia_power_broker::Topology>,
-                        public fidl::Server<fuchsia_power_broker::Lessor>,
-                        public fidl::Server<fuchsia_power_broker::LeaseControl>,
                         public fidl::testing::TestBase<fuchsia_power_broker::ElementControl> {
  public:
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) {
@@ -97,56 +95,49 @@ class FakePowerBroker : public fidl::Server<fuchsia_power_broker::Topology>,
 
   zx::unowned_event dependency_token() const { return dependency_token_.borrow(); }
 
-  fidl::ServerEnd<fuchsia_power_broker::LeaseControl> TakeLeaseControlServerEnd() {
-    return std::move(lease_control_server_end_);
+  fuchsia_power_broker::LeaseToken TakeLeaseToken() {
+    lease_power_level_.reset();
+    return std::move(lease_token_);
   }
+
+  void set_fail_lease(bool fail_lease) { fail_lease_ = fail_lease; }
+  void set_satisfy_and_close_immediately(bool value) { satisfy_and_close_immediately_ = value; }
+  size_t lease_attempts() const { return lease_attempts_; }
 
   void SatisfyLease() {
-    ASSERT_TRUE(lease_control_server_end_.is_valid());
-    lease_control_bindings_.AddBinding(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
-                                       std::move(lease_control_server_end_), this,
-                                       fidl::kIgnoreBindingClosure);
+    ASSERT_TRUE(lease_token_.is_valid());
+    ASSERT_EQ(lease_token_.signal_peer(
+                  0, static_cast<zx_signals_t>(fuchsia_power_broker::kLeaseSignalSatisfied)),
+              ZX_OK);
   }
 
-  bool IsLeaseControlClosed() {
-    if (!lease_control_server_end_.is_valid()) {
+  void DropLease() {
+    lease_token_.reset();
+    lease_power_level_.reset();
+  }
+
+  bool IsLeaseClosed() const {
+    if (!lease_token_.is_valid()) {
       return true;
     }
     zx_signals_t observed{};
-    auto result = lease_control_server_end_.channel().wait_one(
-        ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(), &observed);
-    return (result == ZX_OK && (observed & ZX_CHANNEL_PEER_CLOSED));
+    auto result =
+        lease_token_.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &observed);
+    return (result == ZX_OK && (observed & ZX_EVENTPAIR_PEER_CLOSED));
   }
 
-  bool IsLeaseControlReadable() {
-    if (!lease_control_server_end_.is_valid()) {
-      return false;
-    }
-    zx_signals_t observed{};
-    auto result = lease_control_server_end_.channel().wait_one(
-        ZX_CHANNEL_READABLE, zx::time::infinite_past(), &observed);
-    return (result == ZX_OK && (observed & ZX_CHANNEL_READABLE));
-  }
-
-  bool IsLeaseBound() {
-    bool has_bindings = false;
-    lease_control_bindings_.ForEachBinding([&](const auto& binding) { has_bindings = true; });
-    return has_bindings;
-  }
-
-  // Verify that the lease has been released at this point (and reset lease power level)
+  // Verify that the lease has been dropped at this point (and reset lease power level).
   void ExpectLeaseReleased() {
-    EXPECT_TRUE(lease_control_server_end_.is_valid());
-    if (!lease_control_server_end_.is_valid()) {
+    EXPECT_TRUE(lease_token_.is_valid());
+    if (!lease_token_.is_valid()) {
       return;
     }
     zx_signals_t observed{};
-    EXPECT_EQ(lease_control_server_end_.channel().wait_one(ZX_CHANNEL_PEER_CLOSED,
-                                                           zx::time::infinite_past(), &observed),
+    EXPECT_EQ(lease_token_.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &observed),
               ZX_OK);
-    EXPECT_TRUE(observed & ZX_CHANNEL_PEER_CLOSED);
-    if (observed & ZX_CHANNEL_PEER_CLOSED) {
-      lease_control_server_end_.reset();
+    EXPECT_TRUE(observed & ZX_EVENTPAIR_PEER_CLOSED);
+    if (observed & ZX_EVENTPAIR_PEER_CLOSED) {
+      lease_token_.reset();
       lease_power_level_.reset();
     }
   }
@@ -158,14 +149,19 @@ class FakePowerBroker : public fidl::Server<fuchsia_power_broker::Topology>,
   // fuchsia.power.broker/Topology
   void AddElement(fuchsia_power_broker::ElementSchema& req,
                   AddElementCompleter::Sync& completer) override {
-    if (!req.lessor_channel() || !req.element_control() || !req.element_runner()) {
+    if (!req.element_control() || !req.element_runner() || !req.initial_current_level() ||
+        !req.initial_lease_token()) {
       completer.Reply(fit::error(fuchsia_power_broker::AddElementError::kInvalid));
       return;
     }
 
-    lessor_bindings_.AddBinding(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
-                                *std::move(req.lessor_channel()), this,
-                                fidl::kIgnoreBindingClosure);
+    if (req.lessor_channel()) {
+      lessor_servers_.push_back(*std::move(req.lessor_channel()));
+    }
+    EXPECT_FALSE(lease_power_level_);
+    lease_power_level_ = *req.initial_current_level();
+    lease_token_ = *std::move(req.initial_lease_token());
+
     element_control_bindings_.AddBinding(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
                                          *std::move(req.element_control()), this,
                                          fidl::kIgnoreBindingClosure);
@@ -176,37 +172,46 @@ class FakePowerBroker : public fidl::Server<fuchsia_power_broker::Topology>,
   void Lease(
       fidl::Server<fuchsia_power_broker::Topology>::LeaseRequest& req,
       fidl::Server<fuchsia_power_broker::Topology>::LeaseCompleter::Sync& completer) override {
+    lease_attempts_++;
+    if (fail_lease_) {
+      completer.Reply(fit::error(fuchsia_power_broker::LeaseError::kInternal));
+      return;
+    }
+    if (!req.lease_token() || !req.dependencies() || req.dependencies()->size() != 1 ||
+        !req.dependencies()->at(0).requires_level() ||
+        !req.dependencies()->at(0).requires_token()) {
+      completer.Reply(fit::error(fuchsia_power_broker::LeaseError::kInvalidArgument));
+      return;
+    }
+    EXPECT_TRUE(req.should_return_pending_lease().value_or(false));
+    EXPECT_EQ(req.lease_name(), "bt-hci-broadcom-on");
+    zx_info_handle_basic_t req_token_info{}, dep_token_info{};
+    EXPECT_EQ(req.dependencies()->at(0).requires_token()->get_info(
+                  ZX_INFO_HANDLE_BASIC, &req_token_info, sizeof(req_token_info), nullptr, nullptr),
+              ZX_OK);
+    EXPECT_EQ(dependency_token_.get_info(ZX_INFO_HANDLE_BASIC, &dep_token_info,
+                                         sizeof(dep_token_info), nullptr, nullptr),
+              ZX_OK);
+    EXPECT_EQ(req_token_info.koid, dep_token_info.koid);
+
+    EXPECT_TRUE(IsLeaseClosed());
+    lease_power_level_ = *req.dependencies()->at(0).requires_level();
+    if (satisfy_and_close_immediately_) {
+      fuchsia_power_broker::LeaseToken token = *std::move(req.lease_token());
+      EXPECT_EQ(token.signal_peer(
+                    0, static_cast<zx_signals_t>(fuchsia_power_broker::kLeaseSignalSatisfied)),
+                ZX_OK);
+      // Drop `token` before replying so both kLeaseSignalSatisfied and ZX_EVENTPAIR_PEER_CLOSED
+      // are asserted on the client token before it starts waiting.
+      token.reset();
+      completer.Reply(fit::success());
+      return;
+    }
+    lease_token_ = *std::move(req.lease_token());
     completer.Reply(fit::success());
   }
 
   void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_power_broker::Topology> md,
-                             fidl::UnknownMethodCompleter::Sync& completer) override {
-    FAIL();
-  }
-
-  // fuchsia.power.broker/Lessor
-  void Lease(fidl::Server<fuchsia_power_broker::Lessor>::LeaseRequest& request,
-             fidl::Server<fuchsia_power_broker::Lessor>::LeaseCompleter::Sync& completer) override {
-    EXPECT_FALSE(lease_power_level_);
-    lease_power_level_ = request.level();
-
-    auto [lease_control_client_end, lease_control_server_end] =
-        fidl::Endpoints<fuchsia_power_broker::LeaseControl>::Create();
-    lease_control_server_end_ = std::move(lease_control_server_end);
-    completer.Reply(fit::ok(std::move(lease_control_client_end)));
-  }
-
-  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_power_broker::Lessor> md,
-                             fidl::UnknownMethodCompleter::Sync& completer) override {
-    FAIL();
-  }
-
-  // fuchsia.power.broker/LeaseControl
-  void WatchStatus(WatchStatusRequest& request, WatchStatusCompleter::Sync& completer) override {
-    completer.Reply(fuchsia_power_broker::LeaseStatus::kSatisfied);
-  }
-
-  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_power_broker::LeaseControl> md,
                              fidl::UnknownMethodCompleter::Sync& completer) override {
     FAIL();
   }
@@ -234,13 +239,15 @@ class FakePowerBroker : public fidl::Server<fuchsia_power_broker::Topology>,
  private:
   fidl::ServerBindingGroup<fuchsia_power_broker::Topology> topology_bindings_;
 
-  fidl::ServerBindingGroup<fuchsia_power_broker::Lessor> lessor_bindings_;
+  std::vector<fidl::ServerEnd<fuchsia_power_broker::Lessor>> lessor_servers_;
   fidl::ServerBindingGroup<fuchsia_power_broker::ElementControl> element_control_bindings_;
-  fidl::ServerBindingGroup<fuchsia_power_broker::LeaseControl> lease_control_bindings_;
   fidl::ClientEnd<fuchsia_power_broker::ElementRunner> element_runner_client_end_;
 
+  bool fail_lease_ = false;
+  bool satisfy_and_close_immediately_ = false;
+  size_t lease_attempts_ = 0;
   std::optional<uint8_t> lease_power_level_;
-  fidl::ServerEnd<fuchsia_power_broker::LeaseControl> lease_control_server_end_;
+  fuchsia_power_broker::LeaseToken lease_token_;
   zx::event dependency_token_;
 };
 
@@ -552,8 +559,17 @@ class BtHciBroadcomTest : public ::gtest::TestLoopFixture {
   }
 
   void TearDown() override {
+    if (!driver_stopped_) {
+      zx::result<> result = driver_test().StopDriver();
+      ASSERT_EQ(ZX_OK, result.status_value());
+    }
+  }
+
+  void StopDriverForTesting() {
+    ASSERT_FALSE(driver_stopped_);
     zx::result<> result = driver_test().StopDriver();
     ASSERT_EQ(ZX_OK, result.status_value());
+    driver_stopped_ = true;
   }
 
   fdf_testing::BackgroundDriverTest<FixtureConfig>& driver_test() { return driver_test_; }
@@ -631,6 +647,7 @@ class BtHciBroadcomTest : public ::gtest::TestLoopFixture {
   fidl::WireSyncClient<fhbt::HciTransport> hci_transport_client_;
 
   bool enable_suspend_ = false;
+  bool driver_stopped_ = false;
 };
 
 class BtHciBroadcomInitializedTest : public BtHciBroadcomTest {
@@ -1077,19 +1094,15 @@ TEST_F(BtHciBroadcomInitializedWithPowerTest, InitPowerManagement) {
   EXPECT_EQ(*lease_power_level, BtHciBroadcom::kBoot);
 
   // But after startup firmware load, the lease should be dropped already.
-  fidl::ServerEnd<fuchsia_power_broker::LeaseControl> lease_control_server_end =
-      driver_test().RunInEnvironmentTypeContext(
-          fit::callback<fidl::ServerEnd<fuchsia_power_broker::LeaseControl>(TestEnvironment&)>(
-              [](TestEnvironment& env) {
-                return env.fake_power_broker().TakeLeaseControlServerEnd();
-              }));
-  EXPECT_TRUE(lease_control_server_end.is_valid());
+  fuchsia_power_broker::LeaseToken lease_token = driver_test().RunInEnvironmentTypeContext(
+      fit::callback<fuchsia_power_broker::LeaseToken(TestEnvironment&)>(
+          [](TestEnvironment& env) { return env.fake_power_broker().TakeLeaseToken(); }));
+  EXPECT_TRUE(lease_token.is_valid());
 
   zx_signals_t observed{};
-  EXPECT_EQ(lease_control_server_end.channel().wait_one(ZX_CHANNEL_PEER_CLOSED,
-                                                        zx::time::infinite_past(), &observed),
+  EXPECT_EQ(lease_token.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &observed),
             ZX_OK);
-  EXPECT_TRUE(observed & ZX_CHANNEL_PEER_CLOSED);
+  EXPECT_TRUE(observed & ZX_EVENTPAIR_PEER_CLOSED);
 
   // SetLevel should be kOff, and respond as fine.
   // Do the initial SetLevel call to make sure that the element responds.
@@ -1161,12 +1174,12 @@ TEST_F(BtHciBroadcomInitializedWithPowerTest, ActivityAcquiresAndExtendsLease) {
   // Flush any AssertLevel(kOff) task the idle timer may have scheduled on the driver executor.
   driver_test().RunInDriverContext<void>([](BtHciBroadcom&) {});
 
-  // Verify lease is STILL ACTIVE (still bound and idle timer still pending).
+  // Verify lease is STILL ACTIVE (not closed and idle timer still pending).
   EXPECT_TRUE(driver_test().RunInDriverContext<bool>(
       [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); }));
-  bool bound = driver_test().RunInEnvironmentTypeContext<bool>(
-      [](TestEnvironment& env) { return env.fake_power_broker().IsLeaseBound(); });
-  EXPECT_TRUE(bound);
+  bool closed = driver_test().RunInEnvironmentTypeContext<bool>(
+      [](TestEnvironment& env) { return env.fake_power_broker().IsLeaseClosed(); });
+  EXPECT_FALSE(closed);
 
   fdf::info("Sending another packet to extend lease");
   auto result2 = hci_transport_client()->Send(
@@ -1183,12 +1196,12 @@ TEST_F(BtHciBroadcomInitializedWithPowerTest, ActivityAcquiresAndExtendsLease) {
       [this](BtHciBroadcom& driver) { RunLoopFor(kDefaultHostIdleThreshold); });
   driver_test().RunInDriverContext<void>([](BtHciBroadcom&) {});
 
-  // Verify lease is STILL ACTIVE.
+  // Verify lease is STILL ACTIVE (not closed and idle timer still pending).
   EXPECT_TRUE(driver_test().RunInDriverContext<bool>(
       [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); }));
-  bound = driver_test().RunInEnvironmentTypeContext<bool>(
-      [](TestEnvironment& env) { return env.fake_power_broker().IsLeaseBound(); });
-  EXPECT_TRUE(bound);
+  closed = driver_test().RunInEnvironmentTypeContext<bool>(
+      [](TestEnvironment& env) { return env.fake_power_broker().IsLeaseClosed(); });
+  EXPECT_FALSE(closed);
 
   // Wait another 2 * kDefaultHostIdleThreshold. Total time since second packet is 3 *
   // kDefaultHostIdleThreshold (should expire).
@@ -1198,7 +1211,7 @@ TEST_F(BtHciBroadcomInitializedWithPowerTest, ActivityAcquiresAndExtendsLease) {
   // Verify lease IS DROPPED.
   driver_test().runtime().RunUntil([&]() {
     return driver_test().RunInEnvironmentTypeContext<bool>(
-        [](TestEnvironment& env) { return !env.fake_power_broker().IsLeaseBound(); });
+        [](TestEnvironment& env) { return env.fake_power_broker().IsLeaseClosed(); });
   });
 }
 
@@ -1240,16 +1253,11 @@ TEST_F(BtHciBroadcomInitializedWithPowerTest, LeasePendingVeryLong) {
 
   // Verify lease is STILL ACTIVE (not closed) and no idle drop timer is pending.
   bool closed = driver_test().RunInEnvironmentTypeContext<bool>(
-      [](TestEnvironment& env) { return env.fake_power_broker().IsLeaseControlClosed(); });
+      [](TestEnvironment& env) { return env.fake_power_broker().IsLeaseClosed(); });
   EXPECT_FALSE(closed);
   bool drop_pending = driver_test().RunInDriverContext<bool>(
       [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); });
   EXPECT_FALSE(drop_pending);
-
-  // Verify that WatchStatus hasn't been satisfied yet (it should be readable).
-  bool readable = driver_test().RunInEnvironmentTypeContext<bool>(
-      [](TestEnvironment& env) { return env.fake_power_broker().IsLeaseControlReadable(); });
-  EXPECT_TRUE(readable);
 
   fdf::info("Satisfying lease after timeout");
   // Now satisfy the lease.
@@ -1267,8 +1275,261 @@ TEST_F(BtHciBroadcomInitializedWithPowerTest, LeasePendingVeryLong) {
       [this](BtHciBroadcom& driver) { RunLoopFor(2 * kDefaultHostIdleThreshold); });
   driver_test().runtime().RunUntil([&]() {
     return driver_test().RunInEnvironmentTypeContext<bool>(
-        [](TestEnvironment& env) { return !env.fake_power_broker().IsLeaseBound(); });
+        [](TestEnvironment& env) { return env.fake_power_broker().IsLeaseClosed(); });
   });
+}
+
+TEST_F(BtHciBroadcomInitializedWithPowerTest, LeasePeerClosedBeforeSatisfiedReacquires) {
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.fake_power_broker().ExpectLeaseReleased(); });
+
+  OpenHciTransportClient();
+  fidl::Arena arena;
+  auto result = hci_transport_client()->Send(
+      fhbt::wire::SentPacket::WithCommand(arena, std::vector<uint8_t>{0x1A, 0xFD}));
+  ASSERT_EQ(result.status(), ZX_OK);
+
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInEnvironmentTypeContext<bool>([](TestEnvironment& env) {
+      return env.fake_power_broker().lease_power_level() == BtHciBroadcom::kOn;
+    });
+  });
+
+  // Close the broker lease token before signaling satisfaction.
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.fake_power_broker().DropLease(); });
+
+  // The driver should clear its local lease handle on peer closure without arming the idle timer.
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInDriverContext<bool>(
+        [](BtHciBroadcom& driver) { return !driver.has_level_lease_for_testing(); });
+  });
+  EXPECT_FALSE(driver_test().RunInDriverContext<bool>(
+      [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); }));
+
+  // Subsequent activity should acquire a fresh kOn lease that can be satisfied and dropped.
+  auto result2 = hci_transport_client()->Send(
+      fhbt::wire::SentPacket::WithCommand(arena, std::vector<uint8_t>{0x1A, 0xFD}));
+  ASSERT_EQ(result2.status(), ZX_OK);
+
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInEnvironmentTypeContext<bool>([](TestEnvironment& env) {
+      return env.fake_power_broker().lease_power_level() == BtHciBroadcom::kOn;
+    });
+  });
+
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.fake_power_broker().SatisfyLease(); });
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInDriverContext<bool>(
+        [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); });
+  });
+  driver_test().RunInDriverContext<void>(
+      [this](BtHciBroadcom& driver) { RunLoopFor(2 * kDefaultHostIdleThreshold); });
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](TestEnvironment& env) { return env.fake_power_broker().IsLeaseClosed(); });
+  });
+}
+
+TEST_F(BtHciBroadcomInitializedWithPowerTest, LeaseAcquisitionFailureRecoversOnRetry) {
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.fake_power_broker().ExpectLeaseReleased();
+    env.fake_power_broker().set_fail_lease(true);
+  });
+
+  OpenHciTransportClient();
+  fidl::Arena arena;
+  auto result = hci_transport_client()->Send(
+      fhbt::wire::SentPacket::WithCommand(arena, std::vector<uint8_t>{0x1A, 0xFD}));
+  ASSERT_EQ(result.status(), ZX_OK);
+
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](TestEnvironment& env) { return env.fake_power_broker().lease_attempts() >= 1; });
+  });
+  driver_test().RunInDriverContext<void>([](BtHciBroadcom&) {});
+
+  EXPECT_FALSE(driver_test().RunInDriverContext<bool>(
+      [](BtHciBroadcom& driver) { return driver.has_level_lease_for_testing(); }));
+  EXPECT_FALSE(driver_test().RunInDriverContext<bool>(
+      [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); }));
+
+  // Clear the injected failure; subsequent activity should acquire a fresh kOn lease.
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.fake_power_broker().set_fail_lease(false); });
+  auto result2 = hci_transport_client()->Send(
+      fhbt::wire::SentPacket::WithCommand(arena, std::vector<uint8_t>{0x1A, 0xFD}));
+  ASSERT_EQ(result2.status(), ZX_OK);
+
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInEnvironmentTypeContext<bool>([](TestEnvironment& env) {
+      return env.fake_power_broker().lease_power_level() == BtHciBroadcom::kOn;
+    });
+  });
+}
+
+TEST_F(BtHciBroadcomInitializedWithPowerTest, StopDropsActiveLeaseAndCancelsIdleTimer) {
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.fake_power_broker().ExpectLeaseReleased(); });
+
+  OpenHciTransportClient();
+  fidl::Arena arena;
+  auto result = hci_transport_client()->Send(
+      fhbt::wire::SentPacket::WithCommand(arena, std::vector<uint8_t>{0x1A, 0xFD}));
+  ASSERT_EQ(result.status(), ZX_OK);
+
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInEnvironmentTypeContext<bool>([](TestEnvironment& env) {
+      return env.fake_power_broker().lease_power_level() == BtHciBroadcom::kOn;
+    });
+  });
+
+  auto lease_token = driver_test().RunInEnvironmentTypeContext(
+      fit::callback<fuchsia_power_broker::LeaseToken(TestEnvironment&)>(
+          [](TestEnvironment& env) { return env.fake_power_broker().TakeLeaseToken(); }));
+  ASSERT_TRUE(lease_token.is_valid());
+
+  ASSERT_EQ(lease_token.signal_peer(
+                0, static_cast<zx_signals_t>(fuchsia_power_broker::kLeaseSignalSatisfied)),
+            ZX_OK);
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInDriverContext<bool>(
+        [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); });
+  });
+
+  // Stop should drop the active lease and cancel the idle timer immediately before destruction.
+  StopDriverForTesting();
+  zx_signals_t observed{};
+  EXPECT_EQ(lease_token.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &observed),
+            ZX_OK);
+  EXPECT_TRUE(observed & ZX_EVENTPAIR_PEER_CLOSED);
+  // Advance fake time past the idle timeout to verify the canceled timer does not fire.
+  EXPECT_FALSE(RunLoopFor(3 * kDefaultHostIdleThreshold));
+}
+
+TEST_F(BtHciBroadcomInitializedWithPowerTest, LeaseSatisfiedAndPeerClosedPrefersPeerClosed) {
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.fake_power_broker().ExpectLeaseReleased();
+    env.fake_power_broker().set_satisfy_and_close_immediately(true);
+  });
+
+  OpenHciTransportClient();
+  fidl::Arena arena;
+  auto result = hci_transport_client()->Send(
+      fhbt::wire::SentPacket::WithCommand(arena, std::vector<uint8_t>{0x1A, 0xFD}));
+  ASSERT_EQ(result.status(), ZX_OK);
+
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInEnvironmentTypeContext<bool>(
+        [](TestEnvironment& env) { return env.fake_power_broker().lease_attempts() >= 1; });
+  });
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInDriverContext<bool>(
+        [](BtHciBroadcom& driver) { return !driver.has_level_lease_for_testing(); });
+  });
+  EXPECT_FALSE(driver_test().RunInDriverContext<bool>(
+      [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); }));
+}
+
+TEST_F(BtHciBroadcomInitializedWithPowerTest, ActivityReacquiresLeaseWhenSatisfactionLost) {
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.fake_power_broker().ExpectLeaseReleased(); });
+
+  OpenHciTransportClient();
+  fidl::Arena arena;
+  auto result = hci_transport_client()->Send(
+      fhbt::wire::SentPacket::WithCommand(arena, std::vector<uint8_t>{0x1A, 0xFD}));
+  ASSERT_EQ(result.status(), ZX_OK);
+
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInEnvironmentTypeContext<bool>([](TestEnvironment& env) {
+      return env.fake_power_broker().lease_power_level() == BtHciBroadcom::kOn;
+    });
+  });
+
+  auto first_lease_token = driver_test().RunInEnvironmentTypeContext(
+      fit::callback<fuchsia_power_broker::LeaseToken(TestEnvironment&)>(
+          [](TestEnvironment& env) { return env.fake_power_broker().TakeLeaseToken(); }));
+  ASSERT_TRUE(first_lease_token.is_valid());
+
+  constexpr zx_signals_t kLeaseSatisfiedSignal =
+      static_cast<zx_signals_t>(fuchsia_power_broker::kLeaseSignalSatisfied);
+  ASSERT_EQ(first_lease_token.signal_peer(0, kLeaseSatisfiedSignal), ZX_OK);
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInDriverContext<bool>(
+        [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); });
+  });
+
+  // Simulate Power Broker clearing LEASE_SIGNAL_SATISFIED without closing the token.
+  ASSERT_EQ(first_lease_token.signal_peer(kLeaseSatisfiedSignal, 0), ZX_OK);
+
+  // Subsequent activity should drop the unsatisfied lease and acquire a fresh kOn lease.
+  auto result2 = hci_transport_client()->Send(
+      fhbt::wire::SentPacket::WithCommand(arena, std::vector<uint8_t>{0x1A, 0xFD}));
+  ASSERT_EQ(result2.status(), ZX_OK);
+
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInEnvironmentTypeContext<bool>([](TestEnvironment& env) {
+      return env.fake_power_broker().lease_power_level() == BtHciBroadcom::kOn;
+    });
+  });
+  // Flush the driver dispatcher so AssertLevel() finishes dropping `old_lease` and canceling
+  // `drop_level_task_` after AcquireLease returns.
+  EXPECT_FALSE(driver_test().RunInDriverContext<bool>(
+      [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); }));
+  zx_signals_t observed{};
+  EXPECT_EQ(
+      first_lease_token.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), &observed),
+      ZX_OK);
+  EXPECT_TRUE(observed & ZX_EVENTPAIR_PEER_CLOSED);
+}
+
+TEST_F(BtHciBroadcomInitializedWithPowerTest, ActivityReacquiresLeaseWhenPeerClosedAfterSatisfied) {
+  driver_test().RunInEnvironmentTypeContext(
+      [](TestEnvironment& env) { env.fake_power_broker().ExpectLeaseReleased(); });
+
+  OpenHciTransportClient();
+  fidl::Arena arena;
+  auto result = hci_transport_client()->Send(
+      fhbt::wire::SentPacket::WithCommand(arena, std::vector<uint8_t>{0x1A, 0xFD}));
+  ASSERT_EQ(result.status(), ZX_OK);
+
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInEnvironmentTypeContext<bool>([](TestEnvironment& env) {
+      return env.fake_power_broker().lease_power_level() == BtHciBroadcom::kOn;
+    });
+  });
+
+  auto first_lease_token = driver_test().RunInEnvironmentTypeContext(
+      fit::callback<fuchsia_power_broker::LeaseToken(TestEnvironment&)>(
+          [](TestEnvironment& env) { return env.fake_power_broker().TakeLeaseToken(); }));
+  ASSERT_TRUE(first_lease_token.is_valid());
+
+  constexpr zx_signals_t kLeaseSatisfiedSignal =
+      static_cast<zx_signals_t>(fuchsia_power_broker::kLeaseSignalSatisfied);
+  ASSERT_EQ(first_lease_token.signal_peer(0, kLeaseSatisfiedSignal), ZX_OK);
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInDriverContext<bool>(
+        [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); });
+  });
+
+  // Close the broker peer while LEASE_SIGNAL_SATISFIED remains asserted on the client handle.
+  first_lease_token.reset();
+
+  // Subsequent activity must notice ZX_EVENTPAIR_PEER_CLOSED, cancel the old idle timer, and
+  // acquire a fresh kOn lease.
+  auto result2 = hci_transport_client()->Send(
+      fhbt::wire::SentPacket::WithCommand(arena, std::vector<uint8_t>{0x1A, 0xFD}));
+  ASSERT_EQ(result2.status(), ZX_OK);
+
+  driver_test().runtime().RunUntil([&]() {
+    return driver_test().RunInEnvironmentTypeContext<bool>([](TestEnvironment& env) {
+      return env.fake_power_broker().lease_power_level() == BtHciBroadcom::kOn;
+    });
+  });
+  EXPECT_FALSE(driver_test().RunInDriverContext<bool>(
+      [](BtHciBroadcom& driver) { return driver.is_drop_task_pending_for_testing(); }));
 }
 
 }  // namespace
