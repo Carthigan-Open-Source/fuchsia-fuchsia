@@ -90,6 +90,7 @@ lock_ordering! {
     EpollStateLock => MemoryPressureMonitor,
     EpollStateLock => PipeLock,
     EpollStateLock => SuspendResumeManagerInnerLock,
+    EpollStateLock => SyslogSubscriptionLock,
     EpollStateLock => TimerFileInfoLock,
     EpollStateLock => UnixSocketInnerLock,
     EpollStateLock => VsockSocketInnerLock,

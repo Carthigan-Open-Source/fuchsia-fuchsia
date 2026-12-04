@@ -7,12 +7,16 @@
 #include <lib/stdcompat/string_view.h>
 #include <poll.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/klog.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <chrono>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <fbl/unique_fd.h>
@@ -62,6 +66,22 @@ ssize_t ReadDevKmsgRecord(int fd, char *buf, size_t buf_size) {
     ++attempts;
   }
   return -1;
+}
+
+std::string MakeUniqueTag(std::string_view prefix) {
+  const auto unique_tag = std::chrono::steady_clock::now().time_since_epoch().count();
+  return std::string(prefix) + "-" + std::to_string(getpid()) + "-" + std::to_string(unique_tag);
+}
+
+void WriteKmsg(int fd, std::string_view msg) {
+  ASSERT_THAT(write(fd, msg.data(), msg.size()),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(msg.size())));
+}
+
+int RemainingTimeoutMs(std::chrono::steady_clock::time_point deadline) {
+  auto now = std::chrono::steady_clock::now();
+  auto remaining_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+  return static_cast<int>(std::max<int64_t>(1, remaining_ms));
 }
 
 class SyslogTest : public ::testing::Test {
@@ -282,6 +302,87 @@ TEST_F(SyslogTest, ProcKmsgPoll) {
 
   close(kmsg_fd);
   close(proc_kmsg_fd);
+}
+
+TEST_F(SyslogTest, ProcKmsgEpoll) {
+  fbl::unique_fd kmsg_fd(open("/dev/kmsg", O_WRONLY));
+  ASSERT_TRUE(kmsg_fd.is_valid()) << strerror(errno);
+  fbl::unique_fd proc_kmsg_fd(open("/proc/kmsg", O_RDONLY | O_NONBLOCK));
+  ASSERT_TRUE(proc_kmsg_fd.is_valid()) << strerror(errno);
+  fbl::unique_fd epfd(epoll_create1(EPOLL_CLOEXEC));
+  ASSERT_TRUE(epfd.is_valid()) << strerror(errno);
+
+  struct epoll_event ev = {
+      .events = EPOLLIN,
+      .data = {.u64 = 77},
+  };
+  ASSERT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_ADD, proc_kmsg_fd.get(), &ev), SyscallSucceeds());
+
+  // Drain any unread records left by earlier tests so `EPOLL_CTL_MOD` and `epoll_wait` below
+  // arm `LogSubscription`'s `WaitQueue` and wake on the new write rather than `do_recheck`.
+  char buf[4096];
+  const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  bool drained = false;
+  while (std::chrono::steady_clock::now() < drain_deadline) {
+    struct epoll_event drain_ev = {};
+    int ready = HANDLE_EINTR(epoll_wait(epfd.get(), &drain_ev, 1, 0));
+    ASSERT_THAT(ready, SyscallSucceeds());
+    if (ready == 0) {
+      drained = true;
+      break;
+    }
+    while (std::chrono::steady_clock::now() < drain_deadline) {
+      ssize_t n = HANDLE_EINTR(read(proc_kmsg_fd.get(), buf, sizeof(buf)));
+      if (n < 0) {
+        ASSERT_THAT(n, SyscallFailsWithErrno(EAGAIN));
+        break;
+      }
+      ASSERT_GT(n, 0);
+    }
+  }
+  ASSERT_TRUE(drained);
+
+  // Exercise `EpollFileObject::modify` (`EpollStateLock => SyslogSubscriptionLock`).
+  ev.events = EPOLLIN | EPOLLPRI;
+  ev.data.u64 = 78;
+  ASSERT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_MOD, proc_kmsg_fd.get(), &ev), SyscallSucceeds());
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  const std::string token = MakeUniqueTag("ProcKmsgEpoll");
+  ASSERT_NO_FATAL_FAILURE(WriteKmsg(kmsg_fd.get(), "<6>" + token + "\n"));
+
+  bool saw_marker = false;
+  while (!saw_marker && std::chrono::steady_clock::now() < deadline) {
+    struct epoll_event out_ev = {};
+    int ready = epoll_wait(epfd.get(), &out_ev, 1, RemainingTimeoutMs(deadline));
+    if (ready < 0 && errno == EINTR) {
+      continue;
+    }
+    ASSERT_THAT(ready, SyscallSucceedsWithValue(::testing::Gt(0)));
+    EXPECT_EQ(out_ev.data.u64, 78u);
+    EXPECT_NE(out_ev.events & EPOLLIN, 0u);
+    while (!saw_marker && std::chrono::steady_clock::now() < deadline) {
+      ssize_t n = HANDLE_EINTR(read(proc_kmsg_fd.get(), buf, sizeof(buf)));
+      if (n < 0) {
+        ASSERT_THAT(n, SyscallFailsWithErrno(EAGAIN));
+        break;
+      }
+      ASSERT_GT(n, 0);
+      if (cpp23::contains(std::string_view(buf, static_cast<size_t>(n)), token)) {
+        saw_marker = true;
+      }
+    }
+  }
+  ASSERT_TRUE(saw_marker);
+
+  // Exercise explicit `EPOLL_CTL_DEL` as well as closing `/proc/kmsg` while registered
+  // (`FileEpollFilesLock => EpollStateLock`).
+  ASSERT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_DEL, proc_kmsg_fd.get(), nullptr), SyscallSucceeds());
+  ASSERT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_ADD, proc_kmsg_fd.get(), &ev), SyscallSucceeds());
+  proc_kmsg_fd.reset();
+  struct epoll_event after_close_ev = {};
+  ASSERT_THAT(HANDLE_EINTR(epoll_wait(epfd.get(), &after_close_ev, 1, 0)),
+              SyscallSucceedsWithValue(0));
 }
 
 TEST_F(SyslogTest, DevKmsgSeekSet) {
