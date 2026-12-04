@@ -1052,6 +1052,8 @@ struct TimestampRingBuffer<T: Copy> {
     data: Vec<T>,
     /// Number of times the buffer has been reset (due to max delta exceeded).
     reset_count: u32,
+    /// Maximum number of elements stored in the ring buffer.
+    max_capacity: u32,
     /// Timestamp of the last buffer reset
     last_reset_ms: i64,
 }
@@ -1073,15 +1075,24 @@ impl<T: Copy> TimestampRingBuffer<T> {
             start_timestamp_ms: now_ms,
             last_timestamp_ms: now_ms,
             next_index: 0,
-            offset_ms: Vec::with_capacity(capacity),
-            data: Vec::with_capacity(capacity),
+            offset_ms: Vec::new(),
+            data: Vec::new(),
             reset_count: 0,
+            max_capacity: u32::try_from(capacity).expect("ring buffer capacity exceeds u32::MAX"),
             last_reset_ms: now_ms,
         }
     }
 
+    fn reserve_bounded<U>(vec: &mut Vec<U>, max_capacity: usize) {
+        if vec.len() == vec.capacity() {
+            let target = vec.capacity().saturating_mul(2).max(4).min(max_capacity);
+            vec.reserve_exact(target.saturating_sub(vec.len()));
+        }
+    }
+
     fn insert(&mut self, timestamp_ns: i64, value: T) {
-        if self.offset_ms.capacity() == 0 {
+        let max_capacity = self.max_capacity as usize;
+        if max_capacity == 0 {
             return;
         }
         let timestamp_ms = ns_to_ms(timestamp_ns);
@@ -1100,8 +1111,10 @@ impl<T: Copy> TimestampRingBuffer<T> {
                 0
             }
         };
-        if self.offset_ms.len() < self.offset_ms.capacity() {
-            // Buffer isn't full yet, just append.
+        if self.offset_ms.len() < max_capacity {
+            // Buffer isn't full yet, grow lazily up to `max_capacity` and append.
+            Self::reserve_bounded(&mut self.offset_ms, max_capacity);
+            Self::reserve_bounded(&mut self.data, max_capacity);
             self.offset_ms.push(offset_ms);
             self.data.push(value);
         } else {
@@ -1112,7 +1125,7 @@ impl<T: Copy> TimestampRingBuffer<T> {
             self.data[self.next_index] = value;
         }
         self.last_timestamp_ms = timestamp_ms;
-        self.next_index = (self.next_index + 1) % self.offset_ms.capacity();
+        self.next_index = (self.next_index + 1) % max_capacity;
     }
 
     /// Returns the reset count, and the timestamp of the last reset in nanoseconds.
@@ -1328,6 +1341,37 @@ mod tests {
         buffer.insert(t3.0, t3.1);
         assert_eq!(vec![t3], buffer.iter().collect::<Vec<_>>());
         assert_eq!((1, t3.0), buffer.get_reset_info());
+    }
+
+    #[fuchsia::test]
+    async fn test_timestamp_ring_buffer_lazy_bounded_growth() {
+        let mut zero_buf = TimestampRingBuffer::<i32>::with_capacity(0);
+        zero_buf.insert(ms_to_ns(zero_buf.start_timestamp_ms + 100), 1);
+        assert_eq!(zero_buf.offset_ms.capacity(), 0);
+        assert_eq!(zero_buf.iter().next(), None);
+
+        let mut buffer = TimestampRingBuffer::<u64>::with_capacity(10);
+        assert_eq!(buffer.offset_ms.capacity(), 0);
+        assert_eq!(buffer.data.capacity(), 0);
+
+        let start_ms = buffer.start_timestamp_ms;
+        let mut expected = Vec::new();
+        for i in 0..13u64 {
+            let entry = (ms_to_ns(start_ms + ((i as i64 + 1) * 100)), i);
+            buffer.insert(entry.0, entry.1);
+            if expected.len() == 10 {
+                expected.remove(0);
+            }
+            expected.push(entry);
+            let expected_cap = match i {
+                0..4 => 4,
+                4..8 => 8,
+                _ => 10,
+            };
+            assert_eq!(buffer.offset_ms.capacity(), expected_cap);
+            assert_eq!(buffer.data.capacity(), expected_cap);
+            assert_eq!(expected, buffer.iter().collect::<Vec<_>>());
+        }
     }
 
     #[test_case(false; "eager")]
