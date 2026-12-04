@@ -345,6 +345,10 @@ unsafe extern "C" {
         out: *mut zx_handle_t,
     ) -> zx_status_t;
 
+    pub fn zx_iommu_resume(handle: zx_handle_t, options: u32) -> zx_status_t;
+
+    pub fn zx_iommu_suspend(handle: zx_handle_t, options: u32) -> zx_status_t;
+
     pub fn zx_ioports_release(resource: zx_handle_t, io_addr: u16, len: u32) -> zx_status_t;
 
     pub fn zx_ioports_request(resource: zx_handle_t, io_addr: u16, len: u32) -> zx_status_t;

@@ -66,6 +66,8 @@
     "zx_iob_create_shared_region",
     "zx_iob_writev",
     "zx_iommu_create",
+    "zx_iommu_resume",
+    "zx_iommu_suspend",
     "zx_ioports_release",
     "zx_ioports_request",
     "zx_job_create",

@@ -69,6 +69,8 @@ Symbols:
   - { Name: _zx_iob_create_shared_region, Type: Func }
   - { Name: _zx_iob_writev, Type: Func }
   - { Name: _zx_iommu_create, Type: Func }
+  - { Name: _zx_iommu_resume, Type: Func }
+  - { Name: _zx_iommu_suspend, Type: Func }
   - { Name: _zx_ioports_release, Type: Func }
   - { Name: _zx_ioports_request, Type: Func }
   - { Name: _zx_job_create, Type: Func }
@@ -288,6 +290,8 @@ Symbols:
   - { Name: zx_iob_create_shared_region, Type: Func, Weak: true }
   - { Name: zx_iob_writev, Type: Func, Weak: true }
   - { Name: zx_iommu_create, Type: Func, Weak: true }
+  - { Name: zx_iommu_resume, Type: Func, Weak: true }
+  - { Name: zx_iommu_suspend, Type: Func, Weak: true }
   - { Name: zx_ioports_release, Type: Func, Weak: true }
   - { Name: zx_ioports_request, Type: Func, Weak: true }
   - { Name: zx_job_create, Type: Func, Weak: true }
