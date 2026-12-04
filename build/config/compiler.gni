@@ -15,17 +15,72 @@ optimize_build_argument = optimize
 
 # Compute the actual "optimize" value to use for each toolchain based on its
 # environment.
+#
+# Low-level environments (`is_kernel`, `user.basic`, `user.libc`) share two
+# policies for the global `optimize` build argument that differ from general
+# userland and host toolchains:
+#  * Except for `kernel` itself (whose `kernel_switchset()` selects `optimize`
+#    directly), global `optimize` overrides are restricted to a subset of modes
+#    so these environments stay optimized.
+#  * When an uninstrumented variant is selected, an explicit `optimize`
+#    override meant for instrumentation (`coverage`, `profile`, `sanitizer`) is
+#    ignored so the environment keeps its `compilation_mode` setting
+#    (`compilation_settings.{kernel,user}_optimize`).
+
+_restrict_optimize_override = false
+_ignore_instrumentation_optimize = false
 
 # Kernel and related toolchains
-if (toolchain_environment == "kernel") {
-  assert(optimize != false, "kernel_switchset() always sets optimize")
-  _optimize = optimize
-} else if (is_kernel) {
+if (is_kernel) {
   _optimize = compilation_settings.kernel_optimize
+  if (toolchain_environment == "kernel") {
+    assert(optimize != false, "kernel_switchset() always sets optimize")
+    # `kernel_switchset()` sets `optimize` directly; applied below.
+  } else {
+    _restrict_optimize_override = true
+  }
+  _ignore_instrumentation_optimize = true
 
-  # Apply the global override for the optimization level to use, if set.
-  if (optimize != false) {
-    # Only use the following optimize modes with the kernel toolchain(s)
+  # The low-level `user.*` toolchains need to optimize for performance over size
+  # and so are separately controlled vs. the default toolchain.
+} else if (toolchain_environment == "user.libc" ||
+           toolchain_environment == "user.basic") {
+  _optimize = compilation_settings.user_optimize
+  _restrict_optimize_override = true
+  _ignore_instrumentation_optimize = true
+
+  # Host and linux toolchains
+} else if (is_host || toolchain_environment == "linux") {
+  _optimize = compilation_settings.host_optimize
+  # Fuchsia
+} else if (is_fuchsia || toolchain_environment == "bionic") {
+  _optimize = compilation_settings.fuchsia_optimize
+  # Anything else isn't categorized correctly, and should be a failure.
+} else {
+  assert(
+      false,
+      "uncategorized toolchain: $current_toolchain environment: $toolchain_environment")
+}
+
+# Apply the global override for the optimization level to use, if set.  For
+# `toolchain_environment == "kernel"`, `kernel_switchset()` always sets
+# `optimize` directly (leaving `_restrict_optimize_override` false).
+_apply_optimize_override = optimize != false
+
+# When an uninstrumented variant is selected for a low-level environment
+# (`is_kernel`, `user.basic`, `user.libc`), ignore an explicit `optimize`
+# override meant for instrumentation (`coverage`, `profile`, `sanitizer`) so
+# the environment keeps its `compilation_mode` setting.
+if (_ignore_instrumentation_optimize && !toolchain_variant.instrumented &&
+    (optimize == "coverage" || optimize == "profile" ||
+     optimize == "sanitizer")) {
+  _apply_optimize_override = false
+}
+
+if (_apply_optimize_override) {
+  if (_restrict_optimize_override) {
+    # Only use the following optimize modes with restricted low-level
+    # environments (non-`kernel` `is_kernel`, `user.basic`, `user.libc`).
     if (optimize == "coverage" || optimize == "minimal" ||
         optimize == "profile" || optimize == "sanitizer" ||
         optimize == "size_lto" || optimize == "size_thinlto") {
@@ -33,58 +88,9 @@ if (toolchain_environment == "kernel") {
     } else {
       _optimize = "moderate"
     }
-  }
-
-  # The low-level `user.*` toolchains need to optimize for performance over size
-  # and so are separately controlled vs. the default toolchain.
-} else if (toolchain_environment == "user.libc" ||
-           toolchain_environment == "user.basic") {
-  _optimize = compilation_settings.user_optimize
-
-  # Apply the global override for the optimization level to use, if set.
-  if (optimize != false) {
-    # but only with the following optimize modes
-    if (optimize == "size_lto" || optimize == "size_thinlto" ||
-        optimize == "minimal" || optimize == "sanitizer" ||
-        optimize == "profile") {
-      _optimize = optimize
-    } else {
-      _optimize = "moderate"
-    }
-  }
-
-  # When an uninstrumented variant is selected for user.basic or user.libc,
-  # don't let an optimize mode meant for instrumentation take effect (whether
-  # from compilation_mode or an explicit optimize override).
-  if ((_optimize == "sanitizer" || _optimize == "profile") &&
-      toolchain_variant.tags + [ "instrumented" ] - [ "instrumented" ] ==
-      toolchain_variant.tags) {
-    _optimize = "moderate"
-  }
-
-  # Host and linux toolchains
-} else if (is_host || toolchain_environment == "linux") {
-  _optimize = compilation_settings.host_optimize
-
-  # Apply the global override for the optimization level to use, if set.
-  if (optimize != false) {
+  } else {
     _optimize = optimize
   }
-
-  # Fuchsia
-} else if (is_fuchsia || toolchain_environment == "bionic") {
-  _optimize = compilation_settings.fuchsia_optimize
-
-  # Apply the global override for the optimization level to use, if set.
-  if (optimize != false) {
-    _optimize = optimize
-  }
-
-  # Anything else isn't categorized correctly, and should be a failure.
-} else {
-  assert(
-      false,
-      "uncategorized toolchain: $current_toolchain environment: $toolchain_environment")
 }
 
 # Now set the value that will actually be used in GN
