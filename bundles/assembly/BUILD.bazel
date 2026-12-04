@@ -2715,7 +2715,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "bluetooth_hfp_ag",
     flexible_packages = [
-        "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/profiles/bt-hfp-audio-gateway:without-config",
+        "//src/connectivity/bluetooth/profiles/bt-hfp-audio-gateway:without-config",
     ],
     core_shards = [
         "//src/connectivity/bluetooth/profiles/bt-hfp-audio-gateway:meta/bt-hfp-audio-gateway.core_shard.cml",

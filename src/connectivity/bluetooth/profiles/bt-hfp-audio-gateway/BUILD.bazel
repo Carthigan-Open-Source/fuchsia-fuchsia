@@ -142,6 +142,15 @@ fx_component(
     deps = [":bin_packaged_bin"],
 )
 
+fx_package(
+    name = "without-config",
+    package_name = "bt-hfp-audio-gateway",
+    components = [":component"],
+    package_repository_name = "fuchsia.com",
+    validate_structured_config = False,
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 rustc_test(
     name = "bt_hfp_audio_gateway_bin_test",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],

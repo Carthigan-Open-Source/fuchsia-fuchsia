@@ -899,8 +899,10 @@ group("bluetooth_device_id") {
   deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/profiles/bt-device-id:without-config" ]
 }
 
+# Kept empty because `group("platform_inputs")` depends on `:${aib}` for every
+# entry in `platform_aib_names`.
 group("bluetooth_hfp_ag") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/profiles/bt-hfp-audio-gateway:without-config" ]
+  deps = []
 }
 
 group("bluetooth_hfp_hf") {

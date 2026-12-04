@@ -8,12 +8,6 @@ fuchsia_package("bt-hfp-audio-gateway-default") {
   deps = [ ":component" ]
 }
 
-fuchsia_package("without-config") {
-  package_name = "bt-hfp-audio-gateway"
-  validate_structured_config = false
-  deps = [ ":component" ]
-}
-
 group("bt-hfp-audio-gateway") {
   deps = [ ":bt-hfp-audio-gateway-default" ]
 }
