@@ -39,21 +39,25 @@ def _make_keymint_json_bytes(
     return json.dumps(payload).encode("utf-8")
 
 
-def _make_mock_channel(take_value: int | None = None) -> mock.MagicMock:
+def _make_mock_channel(
+    take_value: int | None = None,
+) -> mock.NonCallableMock:
     channel = mock.create_autospec(
         fuchsia_controller_py.Channel,
         instance=True,
         spec_set=True,
     )
+    assert isinstance(channel, mock.NonCallableMock)
     if take_value is not None:
         channel.take.return_value = take_value
     return channel
 
 
-def _make_mock_ctx() -> mock.MagicMock:
+def _make_mock_ctx() -> mock.NonCallableMock:
     fc_ctx = mock.create_autospec(
         fuchsia_controller_py.Context, instance=True, spec_set=True
     )
+    assert isinstance(fc_ctx, mock.NonCallableMock)
     fc_ctx.connect_device_proxy.return_value = _make_mock_channel()
     channels = tuple(_make_mock_channel(take_value=idx) for idx in range(1, 7))
     fc_ctx.channel_create.side_effect = (
