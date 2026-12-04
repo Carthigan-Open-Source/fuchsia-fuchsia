@@ -7,6 +7,7 @@ use crate::fs::fuchsia::RemoteFs;
 use crate::task::CurrentTask;
 use crate::task::container_namespace::{NamespaceNodePurpose, NsMountLease};
 use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
+use crate::vfs::fs_args::MountParams;
 use crate::vfs::{
     CacheMode, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsStr, RenameContext,
 };
@@ -18,6 +19,7 @@ use fidl_fuchsia_io as fio;
 use starnix_crypt::CryptService;
 use starnix_logging::{Level, log, log_error};
 use starnix_uapi::errors::Errno;
+use starnix_uapi::mount_flags::FileSystemFlags;
 use starnix_uapi::{errno, error, from_status_like_fdio, statfs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -119,6 +121,16 @@ impl<I: SyncIo> FileSystemOps for RemoteVolume<I> {
 
     fn manages_timestamps(&self) -> bool {
         self.remotefs.manages_timestamps()
+    }
+
+    fn reconfigure(
+        &self,
+        fs: &FileSystem,
+        current_task: &CurrentTask,
+        flags: FileSystemFlags,
+        params: &MountParams,
+    ) -> Result<(), Errno> {
+        self.remotefs.reconfigure(fs, current_task, flags, params)
     }
 
     fn unmount(&self) {
@@ -495,7 +507,6 @@ mod test {
     use crate::testing::{spawn_kernel_and_run, spawn_kernel_with_namespace_and_run};
     use crate::vfs::Namespace;
     use crate::vfs::buffers::VecInputBuffer;
-    use crate::vfs::fs_args::MountParams;
     use fidl::endpoints::Proxy;
     use fidl_fuchsia_component_runner as frunner;
     use fidl_fuchsia_fshost::{StarnixVolumeProviderRequest, StarnixVolumeProviderRequestStream};
@@ -508,14 +519,17 @@ mod test {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{OnceLock, Weak};
 
-    fn new_test_remote_volume(current_task: &CurrentTask, client: zx::Channel) -> FileSystemHandle {
-        let (remotefs, root_node, info, node_id) = RemoteFs::new(
-            client,
-            fio::PERM_READABLE | fio::PERM_WRITABLE,
-            &FileSystemOptions::default(),
-            "remotevol",
-        )
-        .expect("RemoteFs::new failed");
+    fn new_test_remote_volume_with_rights(
+        current_task: &CurrentTask,
+        client: zx::Channel,
+        rights: fio::Flags,
+    ) -> FileSystemHandle {
+        let options = FileSystemOptions::default();
+        if !rights.contains(fio::PERM_WRITABLE) {
+            options.flags.fetch_or(FileSystemFlags::RDONLY, Ordering::Relaxed);
+        }
+        let (remotefs, root_node, info, node_id) =
+            RemoteFs::new(client, rights, &options, "remotevol").expect("RemoteFs::new failed");
         let remotevol = RemoteVolume {
             remotefs,
             volume: MountedVolume::new(fio::DirectorySynchronousProxy::new(
@@ -525,15 +539,18 @@ mod test {
             supports_hw_wrapped_keys: false,
             _ns_lease: None,
         };
-        let fs = FileSystem::new(
-            current_task.kernel(),
-            CacheMode::Uncached,
-            remotevol,
-            Default::default(),
-        )
-        .expect("FileSystem::new failed");
+        let fs = FileSystem::new(current_task.kernel(), CacheMode::Uncached, remotevol, options)
+            .expect("FileSystem::new failed");
         fs.create_root_with_info(node_id, root_node, info);
         fs
+    }
+
+    fn new_test_remote_volume(current_task: &CurrentTask, client: zx::Channel) -> FileSystemHandle {
+        new_test_remote_volume_with_rights(
+            current_task,
+            client,
+            fio::PERM_READABLE | fio::PERM_WRITABLE,
+        )
     }
 
     #[::fuchsia::test(threads = 2)]
@@ -621,6 +638,41 @@ mod test {
             };
             assert_eq!(ctime_after_write_refresh, mtime_after_write_refresh);
             assert!(ctime_after_write_refresh > ctime_before_write);
+        })
+        .await;
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test(threads = 2)]
+    async fn test_reconfigure_preserves_readonly() {
+        let fixture = TestFixture::new().await;
+        let (ro_server, ro_client) = zx::Channel::create();
+        fixture.root().clone(ro_server.into()).expect("clone failed");
+        let (rw_server, rw_client) = zx::Channel::create();
+        fixture.root().clone(rw_server.into()).expect("clone failed");
+
+        spawn_kernel_and_run(async move |current_task| {
+            let ro_fs =
+                new_test_remote_volume_with_rights(&current_task, ro_client, fio::PERM_READABLE);
+            assert_eq!(ro_fs.options.flags.load(Ordering::Relaxed), FileSystemFlags::RDONLY);
+            ro_fs
+                .reconfigure(&current_task, FileSystemFlags::LAZYTIME, &MountParams::default())
+                .expect("reconfigure failed");
+            assert_eq!(
+                ro_fs.options.flags.load(Ordering::Relaxed),
+                FileSystemFlags::LAZYTIME | FileSystemFlags::RDONLY
+            );
+
+            let rw_fs = new_test_remote_volume(&current_task, rw_client);
+            rw_fs
+                .reconfigure(&current_task, FileSystemFlags::RDONLY, &MountParams::default())
+                .expect("reconfigure failed");
+            assert_eq!(rw_fs.options.flags.load(Ordering::Relaxed), FileSystemFlags::RDONLY);
+
+            rw_fs
+                .reconfigure(&current_task, FileSystemFlags::empty(), &MountParams::default())
+                .expect("reconfigure failed");
+            assert_eq!(rw_fs.options.flags.load(Ordering::Relaxed), FileSystemFlags::empty());
         })
         .await;
         fixture.close().await;
