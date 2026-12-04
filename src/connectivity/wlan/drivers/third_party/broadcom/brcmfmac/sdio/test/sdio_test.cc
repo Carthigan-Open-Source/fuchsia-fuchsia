@@ -34,7 +34,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include <sdk/lib/driver/testing/cpp/driver_runtime.h>
+#include <lib/driver/testing/cpp/driver_runtime.h>
 #include <zxtest/zxtest.h>
 
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/brcm_hw_ids.h"

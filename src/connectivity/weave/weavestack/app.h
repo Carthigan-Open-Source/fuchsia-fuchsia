@@ -17,11 +17,10 @@
 #pragma GCC diagnostic push
 #include <Weave/Core/WeaveError.h>
 #pragma GCC diagnostic pop
-#include <src/lib/fsl/tasks/fd_waiter.h>
-
 #include "fidl/bootstrap_impl.h"
 #include "fidl/stack_impl.h"
 #include "fidl/stack_provider_impl.h"
+#include "src/lib/fsl/tasks/fd_waiter.h"
 
 namespace weavestack {
 

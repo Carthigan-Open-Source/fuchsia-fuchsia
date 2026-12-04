@@ -13,7 +13,7 @@
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/vmo_store/vmo_store.h>
-#include <zircon/system/public/zircon/compiler.h>
+#include <zircon/compiler.h>
 
 #include <queue>
 #include <span>

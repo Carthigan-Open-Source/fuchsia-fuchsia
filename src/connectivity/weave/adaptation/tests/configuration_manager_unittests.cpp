@@ -17,15 +17,14 @@
 
 #include <lib/sys/cpp/testing/component_context_provider.h>
 
-#include <src/lib/files/file.h>
-#include <src/lib/files/path.h>
-
 #include "configuration_manager_delegate_impl.h"
 #include "fake_buildinfo_provider.h"
 #include "fake_factory_weave_factory_store_provider.h"
 #include "fake_hwinfo_device.h"
 #include "fake_hwinfo_product.h"
 #include "fake_weave_factory_data_manager.h"
+#include "src/lib/files/file.h"
+#include "src/lib/files/path.h"
 #include "test_config.h"
 #include "test_configuration_manager.h"
 #include "test_thread_stack_manager.h"

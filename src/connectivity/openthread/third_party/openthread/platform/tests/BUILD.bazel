@@ -88,11 +88,9 @@ fx_cc_test_binary(
         "bootstrap_fidl_impl_tests.cc",
         "dummy_plat_impl.cc",
     ],
-    # bootstrap_fidl_impl_tests.cc uses angled workspace-root `#include <src/...>`
-    # and includes "bootstrap_fidl_impl.h" directly from
+    # bootstrap_fidl_impl_tests.cc includes "bootstrap_fidl_impl.h" directly from
     # //src/connectivity/openthread/third_party/openthread/platform.
     copts = [
-        "-I.",
         "-Isrc/connectivity/openthread/third_party/openthread/platform",
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],

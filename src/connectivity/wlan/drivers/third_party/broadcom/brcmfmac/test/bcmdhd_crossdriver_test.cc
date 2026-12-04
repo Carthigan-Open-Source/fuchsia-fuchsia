@@ -16,9 +16,9 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include <third_party/bcmdhd/crossdriver/bcmwifi_channels.h>
-#include <third_party/bcmdhd/crossdriver/dhd.h>
-#include <third_party/bcmdhd/crossdriver/wl_cfg80211.h>
+#include "third_party/bcmdhd/crossdriver/bcmwifi_channels.h"
+#include "third_party/bcmdhd/crossdriver/dhd.h"
+#include "third_party/bcmdhd/crossdriver/wl_cfg80211.h"
 
 #include "third_party/bcmdhd/include/devctrl_if/wlioctl_defs.h"
 

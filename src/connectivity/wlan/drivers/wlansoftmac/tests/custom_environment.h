@@ -6,6 +6,7 @@
 #define SRC_CONNECTIVITY_WLAN_DRIVERS_WLANSOFTMAC_TESTS_CUSTOM_ENVIRONMENT_H_
 
 #include <fidl/fuchsia.wlan.softmac/cpp/driver/fidl.h>
+#include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/outgoing/cpp/handlers.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 

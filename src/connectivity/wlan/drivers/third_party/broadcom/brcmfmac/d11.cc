@@ -20,8 +20,8 @@
 #include <fidl/fuchsia.wlan.ieee80211/cpp/wire.h>
 #include <zircon/assert.h>
 
-#include <third_party/bcmdhd/crossdriver/bcmwifi_channels.h>
-#include <third_party/bcmdhd/crossdriver/wl_cfg80211.h>
+#include "third_party/bcmdhd/crossdriver/bcmwifi_channels.h"
+#include "third_party/bcmdhd/crossdriver/wl_cfg80211.h"
 
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/brcmu_d11.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/debug.h"

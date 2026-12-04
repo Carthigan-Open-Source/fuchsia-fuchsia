@@ -11,7 +11,7 @@
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/defer.h>
 #include <lib/zircon-internal/align.h>
-#include <zircon/system/public/zircon/assert.h>
+#include <zircon/assert.h>
 
 #include <algorithm>
 #include <cinttypes>

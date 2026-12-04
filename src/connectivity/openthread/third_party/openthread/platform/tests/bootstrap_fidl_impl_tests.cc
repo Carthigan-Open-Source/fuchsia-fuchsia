@@ -6,8 +6,8 @@
 #include <unordered_map>
 
 #include <gtest/gtest.h>
-#include <src/lib/files/file.h>
-#include <src/lib/fsl/vmo/strings.h>
+#include "src/lib/files/file.h"
+#include "src/lib/fsl/vmo/strings.h"
 
 #include "bootstrap_fidl_impl.h"
 #include "src/lib/testing/loop_fixture/test_loop_fixture.h"

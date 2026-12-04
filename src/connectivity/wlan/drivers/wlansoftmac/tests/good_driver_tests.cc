@@ -11,10 +11,10 @@
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <gtest/gtest.h>
-#include <src/connectivity/wlan/drivers/wlansoftmac/softmac_driver.h>
 
 #include "custom_environment.h"
 #include "fake_wlansoftmac_server.h"
+#include "src/connectivity/wlan/drivers/wlansoftmac/softmac_driver.h"
 
 namespace wlan::drivers::wlansoftmac {
 namespace {

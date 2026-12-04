@@ -4,7 +4,7 @@
 #ifndef SRC_CONNECTIVITY_WLAN_DRIVERS_LIB_COMPONENTS_CPP_LOG_H_
 #define SRC_CONNECTIVITY_WLAN_DRIVERS_LIB_COMPONENTS_CPP_LOG_H_
 
-#include <sdk/lib/driver/logging/cpp/logger.h>
+#include <lib/driver/logging/cpp/logger.h>
 
 #define LOGF(flag, msg...) FDF_LOG(flag, msg)
 

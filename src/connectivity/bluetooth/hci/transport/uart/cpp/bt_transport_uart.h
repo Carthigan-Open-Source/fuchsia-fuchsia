@@ -19,6 +19,7 @@
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/driver/component/cpp/node_add_args.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/metadata/cpp/metadata_server.h>
 #include <lib/driver/outgoing/cpp/outgoing_directory.h>
 #include <lib/fdf/cpp/dispatcher.h>
@@ -26,8 +27,6 @@
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/event.h>
 #include <threads.h>
-
-#include <sdk/lib/driver/logging/cpp/logger.h>
 
 namespace bt_transport_uart {
 

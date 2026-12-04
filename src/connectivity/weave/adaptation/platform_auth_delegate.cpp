@@ -6,11 +6,11 @@
 
 #include <fuchsia/weave/cpp/fidl.h>
 #include <lib/fit/defer.h>
+#include <lib/syslog/cpp/macros.h>
 #include <lib/zx/clock.h>
 #include <zircon/utc.h>
 
 #include <Weave/Profiles/security/WeaveSig.h>
-#include <sdk/lib/syslog/cpp/macros.h>
 
 #include "src/connectivity/weave/adaptation/weave_device_platform_error.h"
 #include "utils.h"

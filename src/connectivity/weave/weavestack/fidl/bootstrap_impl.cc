@@ -7,10 +7,9 @@
 #include <lib/syslog/cpp/macros.h>
 #include <zircon/status.h>
 
-#include <src/lib/files/file.h>
-#include <src/lib/fsl/vmo/strings.h>
-
 #include "src/connectivity/weave/adaptation/weave_config_manager.h"
+#include "src/lib/files/file.h"
+#include "src/lib/fsl/vmo/strings.h"
 
 namespace weavestack {
 namespace {

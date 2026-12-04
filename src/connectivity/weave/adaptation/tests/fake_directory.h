@@ -11,8 +11,9 @@
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <src/lib/fsl/vmo/sized_vmo.h>
-#include <src/lib/fsl/vmo/strings.h>
+
+#include "src/lib/fsl/vmo/sized_vmo.h"
+#include "src/lib/fsl/vmo/strings.h"
 
 namespace weave::adaptation::testing {
 

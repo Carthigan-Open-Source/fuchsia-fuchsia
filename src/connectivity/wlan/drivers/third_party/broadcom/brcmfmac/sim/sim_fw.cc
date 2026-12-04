@@ -27,8 +27,8 @@
 #include <memory>
 #include <optional>
 
-#include <third_party/bcmdhd/crossdriver/dhd.h>
-#include <third_party/bcmdhd/crossdriver/wlioctl.h>
+#include "third_party/bcmdhd/crossdriver/dhd.h"
+#include "third_party/bcmdhd/crossdriver/wlioctl.h"
 #include <wlan/common/mac_frame.h>
 #include <wlan/drivers/macaddr.h>
 

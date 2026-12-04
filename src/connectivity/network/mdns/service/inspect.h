@@ -6,9 +6,8 @@
 
 #include <lib/inspect/component/cpp/component.h>
 
-#include <src/connectivity/network/mdns/service/common/bounded_queue.h>
-
 #include "lib/async/default.h"
+#include "src/connectivity/network/mdns/service/common/bounded_queue.h"
 
 namespace mdns {
 

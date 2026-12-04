@@ -15,7 +15,7 @@
 #include <lib/ddk/io-buffer.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
 #include <lib/driver/pci/cpp/pci.h>
-#include <sdk/lib/driver/logging/cpp/logger.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>

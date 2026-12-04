@@ -26,7 +26,7 @@
 #include <string>
 #include <utility>
 
-#include <third_party/bcmdhd/crossdriver/dhd.h>
+#include "third_party/bcmdhd/crossdriver/dhd.h"
 
 /*
  * Spin at most 'us' microseconds while 'exp' is true.

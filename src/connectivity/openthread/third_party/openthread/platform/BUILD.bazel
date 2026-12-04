@@ -43,13 +43,10 @@ fx_cc_library(
         "thread_config_manager.h",
         "url.h",
     ],
-    # bootstrap_fidl_impl.h and bootstrap_fidl_impl.cc use angled workspace-root
-    # `#include <src/...>` (//build/config:default_include_dirs is empty in Bazel),
-    # and radio_url.h requires -Wno-extra-semi (propagated in GN via
+    # radio_url.h requires -Wno-extra-semi (propagated in GN via
     # //third_party/openthread:openthread_config).
     # @bazel2gn:skip
     copts = [
-        "-I.",
         "-Wno-extra-semi",
     ],
     visibility = [
