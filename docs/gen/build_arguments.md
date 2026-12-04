@@ -81,7 +81,7 @@ It will be set below and passed to other toolchains through toolchain_args
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:815
+From //build/config/BUILDCONFIG.gn:816
 
 ### allowed_test_device_types
 
@@ -334,16 +334,6 @@ Supported options:
 **Current value (from the default):** `"remote"`
 
 From //build/bazel/remote_services.gni:25
-
-### blobfs_page_in_metrics_recording
-
-Set this to true when configuring gn args to enable blobfs page-in metrics
-recording. This will also increase the inspect VMO size for blobfs to 2 MiB,
-to accommodate the large number of metrics entries.
-
-**Current value (from the default):** `false`
-
-From //src/storage/blobfs/BUILD.gn:11
 
 ### board_configuration_label
 
@@ -1638,7 +1628,7 @@ Makes clippy targets fail to build when any "deny" lints are found
 
 **Current value (from the default):** `true`
 
-From //build/rust/config.gni:91
+From //build/rust/config.gni:87
 
 ### clippy_force_warn_all
 
@@ -1648,7 +1638,7 @@ should only be used to collect stats about clippy lints in our source tree.
 
 **Current value (from the default):** `false`
 
-From //build/rust/config.gni:88
+From //build/rust/config.gni:84
 
 ### clippy_ignore_rustc
 
@@ -1661,7 +1651,7 @@ clippy lints, they just wont show up in ninja's stderr
 
 **Current value (from the default):** `false`
 
-From //build/rust/config.gni:108
+From //build/rust/config.gni:104
 
 ### clippy_warn_all
 
@@ -1670,7 +1660,7 @@ Note: setting lint levels in source takes precedence over this.
 
 **Current value (from the default):** `false`
 
-From //build/rust/config.gni:83
+From //build/rust/config.gni:79
 
 ### cmpct_debug
 
@@ -3109,7 +3099,7 @@ created at "$pw_external_chre".
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/chre/src"`
 
-From //.gn:152
+From //.gn:153
 
 **Overridden from the default:** `""`
 
@@ -3117,7 +3107,7 @@ From //third_party/pigweed/src/third_party/chre/chre.gni:19
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/chre/src"`
 
-From //.gn:152
+From //.gn:153
 
 **Overridden from the default:** `""`
 
@@ -3125,7 +3115,7 @@ From //third_party/pigweed/src/third_party/chre/chre.gni:19
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/chre/src"`
 
-From //.gn:152
+From //.gn:153
 
 **Overridden from the default:** `""`
 
@@ -3138,7 +3128,7 @@ source code.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/github.com/google/emboss/src"`
 
-From //.gn:119
+From //.gn:120
 
 **Overridden from the default:** `""`
 
@@ -3146,7 +3136,7 @@ From //third_party/pigweed/src/third_party/emboss/emboss.gni:20
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/github.com/google/emboss/src"`
 
-From //.gn:119
+From //.gn:120
 
 **Overridden from the default:** `""`
 
@@ -3154,7 +3144,7 @@ From //third_party/pigweed/src/third_party/emboss/emboss.gni:20
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/github.com/google/emboss/src"`
 
-From //.gn:119
+From //.gn:120
 
 **Overridden from the default:** `""`
 
@@ -3167,7 +3157,7 @@ mirror of the few Fuchsia source files it uses.
 
 **Current value for `target_cpu = "arm64"`:** `"//"`
 
-From //.gn:113
+From //.gn:114
 
 **Overridden from the default:** `"//third_party/pigweed/src/third_party/fuchsia/repo"`
 
@@ -3175,7 +3165,7 @@ From //third_party/pigweed/src/third_party/fuchsia/fuchsia.gni:20
 
 **Current value for `target_cpu = "riscv64"`:** `"//"`
 
-From //.gn:113
+From //.gn:114
 
 **Overridden from the default:** `"//third_party/pigweed/src/third_party/fuchsia/repo"`
 
@@ -3183,7 +3173,7 @@ From //third_party/pigweed/src/third_party/fuchsia/fuchsia.gni:20
 
 **Current value for `target_cpu = "x64"`:** `"//"`
 
-From //.gn:113
+From //.gn:114
 
 **Overridden from the default:** `"//third_party/pigweed/src/third_party/fuchsia/repo"`
 
@@ -3224,7 +3214,7 @@ protobuf library is created at "$pw_external_protobuf".
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/protobuf/src"`
 
-From //.gn:140
+From //.gn:141
 
 **Overridden from the default:** `""`
 
@@ -3232,7 +3222,7 @@ From //third_party/pigweed/src/third_party/protobuf/protobuf.gni:19
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/protobuf/src"`
 
-From //.gn:140
+From //.gn:141
 
 **Overridden from the default:** `""`
 
@@ -3240,7 +3230,7 @@ From //third_party/pigweed/src/third_party/protobuf/protobuf.gni:19
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/protobuf/src"`
 
-From //.gn:140
+From //.gn:141
 
 **Overridden from the default:** `""`
 
@@ -4064,7 +4054,7 @@ This is just added to [`known_variants`](#known_variants).
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:575
+From //build/config/BUILDCONFIG.gn:576
 
 ### fat_lto_objects
 
@@ -4666,7 +4656,7 @@ LINT.IfChange(in_default_toolchain)
 
 **Current value (from the default):** `true`
 
-From //build/config/BUILDCONFIG.gn:62
+From //build/config/BUILDCONFIG.gn:63
 
 ### include_clippy
 
@@ -4758,7 +4748,7 @@ and the analysis overhead turned off by default.
 
 **Current value (from the default):** `false`
 
-From //build/config/BUILDCONFIG.gn:35
+From //build/config/BUILDCONFIG.gn:36
 
 ### is_multi_product_build
 
@@ -5089,7 +5079,7 @@ Each element of the list is one variant, which is a scope defining:
 }]
 ```
 
-From //build/config/BUILDCONFIG.gn:321
+From //build/config/BUILDCONFIG.gn:322
 
 ### link_rbe_check
 
@@ -5228,14 +5218,6 @@ From //build/config/sanitizers/sanitizer_default_options.gni:38
 
 From //src/graphics/magma/lib/magma/util/BUILD.gn:6
 
-### magma_enable_tracing
-
-Enable this to include fuchsia tracing capability
-
-**Current value (from the default):** `true`
-
-From //src/graphics/lib/magma/gnbuild/magma.gni:12
-
 ### main_pb_label
 
 Label pointing to the main product bundle to work with if the default
@@ -5259,7 +5241,7 @@ An explicit -j on the command line is always honored as-is.
 
 **Current value (from the default):** `0`
 
-From //build/config/BUILDCONFIG.gn:52
+From //build/config/BUILDCONFIG.gn:53
 
 ### mbedtls_config_file
 
@@ -5926,7 +5908,7 @@ Sets if we should output breakpad symbols for Fuchsia binaries.
 
 **Current value (from the default):** `false`
 
-From //build/config/BUILDCONFIG.gn:38
+From //build/config/BUILDCONFIG.gn:39
 
 ### output_gsym
 
@@ -5934,7 +5916,7 @@ Controls whether we should output GSYM files for Fuchsia binaries.
 
 **Current value (from the default):** `false`
 
-From //build/config/BUILDCONFIG.gn:41
+From //build/config/BUILDCONFIG.gn:42
 
 ### perfetto_amalgamated_sdk
 
@@ -6217,7 +6199,7 @@ Backend for the pw_assert module's CHECK facade.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/backends/pw_assert"`
 
-From //.gn:85
+From //.gn:86
 
 **Overridden from the default:** `""`
 
@@ -6225,7 +6207,7 @@ From //third_party/pigweed/src/pw_assert/backend.gni:19
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/backends/pw_assert"`
 
-From //.gn:85
+From //.gn:86
 
 **Overridden from the default:** `""`
 
@@ -6233,7 +6215,7 @@ From //third_party/pigweed/src/pw_assert/backend.gni:19
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/backends/pw_assert"`
 
-From //.gn:85
+From //.gn:86
 
 **Overridden from the default:** `""`
 
@@ -6387,7 +6369,7 @@ libraries such as pw_assert.
 
 **Current value for `target_cpu = "arm64"`:** `["//third_party/pigweed/src/pw_assert:impl", "//third_party/pigweed/src/pw_log:impl"]`
 
-From //.gn:107
+From //.gn:108
 
 **Overridden from the default:** `[]`
 
@@ -6395,7 +6377,7 @@ From //third_party/pigweed/src/pw_build/gn_internal/build_target.gni:26
 
 **Current value for `target_cpu = "riscv64"`:** `["//third_party/pigweed/src/pw_assert:impl", "//third_party/pigweed/src/pw_log:impl"]`
 
-From //.gn:107
+From //.gn:108
 
 **Overridden from the default:** `[]`
 
@@ -6403,7 +6385,7 @@ From //third_party/pigweed/src/pw_build/gn_internal/build_target.gni:26
 
 **Current value for `target_cpu = "x64"`:** `["//third_party/pigweed/src/pw_assert:impl", "//third_party/pigweed/src/pw_log:impl"]`
 
-From //.gn:107
+From //.gn:108
 
 **Overridden from the default:** `[]`
 
@@ -6437,7 +6419,7 @@ Default gn build virtualenv target.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed:fuchsia_pigweed_python_venv"`
 
-From //.gn:135
+From //.gn:136
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_env_setup:pigweed_build_venv"`
 
@@ -6445,7 +6427,7 @@ From //third_party/pigweed/src/pw_build/python_gn_args.gni:23
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed:fuchsia_pigweed_python_venv"`
 
-From //.gn:135
+From //.gn:136
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_env_setup:pigweed_build_venv"`
 
@@ -6453,7 +6435,7 @@ From //third_party/pigweed/src/pw_build/python_gn_args.gni:23
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed:fuchsia_pigweed_python_venv"`
 
-From //.gn:135
+From //.gn:136
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_env_setup:pigweed_build_venv"`
 
@@ -6606,7 +6588,7 @@ The configuration for building CHRE.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/chre:chre_config"`
 
-From //.gn:153
+From //.gn:154
 
 **Overridden from the default:** `"//third_party/chre:default_chre_config"`
 
@@ -6614,7 +6596,7 @@ From //third_party/pigweed/src/third_party/chre/chre.gni:22
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/chre:chre_config"`
 
-From //.gn:153
+From //.gn:154
 
 **Overridden from the default:** `"//third_party/chre:default_chre_config"`
 
@@ -6622,7 +6604,7 @@ From //third_party/pigweed/src/third_party/chre/chre.gni:22
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/chre:chre_config"`
 
-From //.gn:153
+From //.gn:154
 
 **Overridden from the default:** `"//third_party/chre:default_chre_config"`
 
@@ -6634,7 +6616,7 @@ CHRE's platform backend implementation. The default is the Pigweed backend.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_chre:chre_backend"`
 
-From //.gn:154
+From //.gn:155
 
 **Overridden from the default:** `"//pw_chre:chre_backend"`
 
@@ -6642,7 +6624,7 @@ From //third_party/pigweed/src/third_party/chre/chre.gni:28
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_chre:chre_backend"`
 
-From //.gn:154
+From //.gn:155
 
 **Overridden from the default:** `"//pw_chre:chre_backend"`
 
@@ -6650,7 +6632,7 @@ From //third_party/pigweed/src/third_party/chre/chre.gni:28
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_chre:chre_backend"`
 
-From //.gn:154
+From //.gn:155
 
 **Overridden from the default:** `"//pw_chre:chre_backend"`
 
@@ -6662,7 +6644,7 @@ CHRE's platform backend headers. The default is the Pigweed backend.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_chre:chre_backend_headers"`
 
-From //.gn:156
+From //.gn:157
 
 **Overridden from the default:** `"//pw_chre:chre_backend_headers"`
 
@@ -6670,7 +6652,7 @@ From //third_party/pigweed/src/third_party/chre/chre.gni:25
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_chre:chre_backend_headers"`
 
-From //.gn:156
+From //.gn:157
 
 **Overridden from the default:** `"//pw_chre:chre_backend_headers"`
 
@@ -6678,7 +6660,7 @@ From //third_party/pigweed/src/third_party/chre/chre.gni:25
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_chre:chre_backend_headers"`
 
-From //.gn:156
+From //.gn:157
 
 **Overridden from the default:** `"//pw_chre:chre_backend_headers"`
 
@@ -6690,7 +6672,7 @@ Backend for the pw_chrono module's system_clock.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_chrono_stl:system_clock"`
 
-From //.gn:87
+From //.gn:88
 
 **Overridden from the default:** `""`
 
@@ -6698,7 +6680,7 @@ From //third_party/pigweed/src/pw_chrono/backend.gni:17
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_chrono_stl:system_clock"`
 
-From //.gn:87
+From //.gn:88
 
 **Overridden from the default:** `""`
 
@@ -6706,7 +6688,7 @@ From //third_party/pigweed/src/pw_chrono/backend.gni:17
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_chrono_stl:system_clock"`
 
-From //.gn:87
+From //.gn:88
 
 **Overridden from the default:** `""`
 
@@ -6718,7 +6700,7 @@ Backend for the pw_chrono module's system_timer.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_chrono_stl:system_timer"`
 
-From //.gn:89
+From //.gn:90
 
 **Overridden from the default:** `""`
 
@@ -6726,7 +6708,7 @@ From //third_party/pigweed/src/pw_chrono/backend.gni:20
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_chrono_stl:system_timer"`
 
-From //.gn:89
+From //.gn:90
 
 **Overridden from the default:** `""`
 
@@ -6734,7 +6716,7 @@ From //third_party/pigweed/src/pw_chrono/backend.gni:20
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_chrono_stl:system_timer"`
 
-From //.gn:89
+From //.gn:90
 
 **Overridden from the default:** `""`
 
@@ -7022,7 +7004,7 @@ Backend for the pw_log module.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/backends/pw_log"`
 
-From //.gn:90
+From //.gn:91
 
 **Overridden from the default:** `""`
 
@@ -7030,7 +7012,7 @@ From //third_party/pigweed/src/pw_log/backend.gni:17
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/backends/pw_log"`
 
-From //.gn:90
+From //.gn:91
 
 **Overridden from the default:** `""`
 
@@ -7038,7 +7020,7 @@ From //third_party/pigweed/src/pw_log/backend.gni:17
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/backends/pw_log"`
 
-From //.gn:90
+From //.gn:91
 
 **Overridden from the default:** `""`
 
@@ -7115,7 +7097,7 @@ to be available on the PATH.
 
 **Current value for `target_cpu = "arm64"`:** `false`
 
-From //.gn:149
+From //.gn:150
 
 **Overridden from the default:** `true`
 
@@ -7123,7 +7105,7 @@ From //third_party/pigweed/src/pw_protobuf_compiler/toolchain.gni:40
 
 **Current value for `target_cpu = "riscv64"`:** `false`
 
-From //.gn:149
+From //.gn:150
 
 **Overridden from the default:** `true`
 
@@ -7131,7 +7113,7 @@ From //third_party/pigweed/src/pw_protobuf_compiler/toolchain.gni:40
 
 **Current value for `target_cpu = "x64"`:** `false`
 
-From //.gn:149
+From //.gn:150
 
 **Overridden from the default:** `true`
 
@@ -7162,7 +7144,7 @@ root_build_dir, to the protoc binary.
 
 **Current value for `target_cpu = "arm64"`:** `"host_x64/protoc"`
 
-From //.gn:139
+From //.gn:140
 
 **Overridden from the default:** `""`
 
@@ -7170,7 +7152,7 @@ From //third_party/pigweed/src/pw_protobuf_compiler/proto.gni:59
 
 **Current value for `target_cpu = "riscv64"`:** `"host_x64/protoc"`
 
-From //.gn:139
+From //.gn:140
 
 **Overridden from the default:** `""`
 
@@ -7178,7 +7160,7 @@ From //third_party/pigweed/src/pw_protobuf_compiler/proto.gni:59
 
 **Current value for `target_cpu = "x64"`:** `"host_x64/protoc"`
 
-From //.gn:139
+From //.gn:140
 
 **Overridden from the default:** `""`
 
@@ -7190,7 +7172,7 @@ Optional Python package dependencies to include when running protoc.
 
 **Current value for `target_cpu = "arm64"`:** `["//third_party/pigweed/backends/pw_protobuf_compiler:protoc_python_package"]`
 
-From //.gn:143
+From //.gn:144
 
 **Overridden from the default:** `[]`
 
@@ -7198,7 +7180,7 @@ From //third_party/pigweed/src/pw_protobuf_compiler/proto.gni:42
 
 **Current value for `target_cpu = "riscv64"`:** `["//third_party/pigweed/backends/pw_protobuf_compiler:protoc_python_package"]`
 
-From //.gn:143
+From //.gn:144
 
 **Overridden from the default:** `[]`
 
@@ -7206,7 +7188,7 @@ From //third_party/pigweed/src/pw_protobuf_compiler/proto.gni:42
 
 **Current value for `target_cpu = "x64"`:** `["//third_party/pigweed/backends/pw_protobuf_compiler:protoc_python_package"]`
 
-From //.gn:143
+From //.gn:144
 
 **Overridden from the default:** `[]`
 
@@ -7219,7 +7201,7 @@ the protobuf compiler.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/protobuf:protoc"`
 
-From //.gn:138
+From //.gn:139
 
 **Overridden from the default:** `""`
 
@@ -7227,7 +7209,7 @@ From //third_party/pigweed/src/pw_protobuf_compiler/proto.gni:39
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/protobuf:protoc"`
 
-From //.gn:138
+From //.gn:139
 
 **Overridden from the default:** `""`
 
@@ -7235,7 +7217,7 @@ From //third_party/pigweed/src/pw_protobuf_compiler/proto.gni:39
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/protobuf:protoc"`
 
-From //.gn:138
+From //.gn:139
 
 **Overridden from the default:** `""`
 
@@ -7327,7 +7309,7 @@ Backend for the pw_sync module's binary semaphore.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_sync_stl:binary_semaphore_backend"`
 
-From //.gn:92
+From //.gn:93
 
 **Overridden from the default:** `""`
 
@@ -7335,7 +7317,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:17
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_sync_stl:binary_semaphore_backend"`
 
-From //.gn:92
+From //.gn:93
 
 **Overridden from the default:** `""`
 
@@ -7343,7 +7325,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:17
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_sync_stl:binary_semaphore_backend"`
 
-From //.gn:92
+From //.gn:93
 
 **Overridden from the default:** `""`
 
@@ -7371,7 +7353,7 @@ Backend for the pw_sync module's interrupt spin lock.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_sync_stl:interrupt_spin_lock"`
 
-From //.gn:94
+From //.gn:95
 
 **Overridden from the default:** `""`
 
@@ -7379,7 +7361,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:35
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_sync_stl:interrupt_spin_lock"`
 
-From //.gn:94
+From //.gn:95
 
 **Overridden from the default:** `""`
 
@@ -7387,7 +7369,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:35
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_sync_stl:interrupt_spin_lock"`
 
-From //.gn:94
+From //.gn:95
 
 **Overridden from the default:** `""`
 
@@ -7399,7 +7381,7 @@ Backend for the pw_sync module's mutex.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_sync_stl:mutex_backend"`
 
-From //.gn:95
+From //.gn:96
 
 **Overridden from the default:** `""`
 
@@ -7407,7 +7389,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:26
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_sync_stl:mutex_backend"`
 
-From //.gn:95
+From //.gn:96
 
 **Overridden from the default:** `""`
 
@@ -7415,7 +7397,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:26
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_sync_stl:mutex_backend"`
 
-From //.gn:95
+From //.gn:96
 
 **Overridden from the default:** `""`
 
@@ -7445,7 +7427,7 @@ Backend for the pw_sync module's thread notification.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_sync:binary_semaphore_thread_notification_backend"`
 
-From //.gn:96
+From //.gn:97
 
 **Overridden from the default:** `""`
 
@@ -7453,7 +7435,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:38
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_sync:binary_semaphore_thread_notification_backend"`
 
-From //.gn:96
+From //.gn:97
 
 **Overridden from the default:** `""`
 
@@ -7461,7 +7443,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:38
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_sync:binary_semaphore_thread_notification_backend"`
 
-From //.gn:96
+From //.gn:97
 
 **Overridden from the default:** `""`
 
@@ -7481,7 +7463,7 @@ Backend for the pw_sync module's timed thread notification.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_sync:binary_semaphore_timed_thread_notification_backend"`
 
-From //.gn:97
+From //.gn:98
 
 **Overridden from the default:** `""`
 
@@ -7489,7 +7471,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:41
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_sync:binary_semaphore_timed_thread_notification_backend"`
 
-From //.gn:97
+From //.gn:98
 
 **Overridden from the default:** `""`
 
@@ -7497,7 +7479,7 @@ From //third_party/pigweed/src/pw_sync/backend.gni:41
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_sync:binary_semaphore_timed_thread_notification_backend"`
 
-From //.gn:97
+From //.gn:98
 
 **Overridden from the default:** `""`
 
@@ -7512,7 +7494,7 @@ use Pigweed's boringssl exclusively.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/boringssl"`
 
-From //.gn:116
+From //.gn:117
 
 **Overridden from the default:** `""`
 
@@ -7520,7 +7502,7 @@ From //third_party/pigweed/src/third_party/boringssl/boringssl.gni:25
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/boringssl"`
 
-From //.gn:116
+From //.gn:117
 
 **Overridden from the default:** `""`
 
@@ -7528,7 +7510,7 @@ From //third_party/pigweed/src/third_party/boringssl/boringssl.gni:25
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/boringssl"`
 
-From //.gn:116
+From //.gn:117
 
 **Overridden from the default:** `""`
 
@@ -7549,7 +7531,7 @@ TODO(b/449017056): Remove this flag when downstream users have migrated.
 
 **Current value for `target_cpu = "arm64"`:** `"true"`
 
-From //.gn:120
+From //.gn:121
 
 **Overridden from the default:** `"false"`
 
@@ -7557,7 +7539,7 @@ From //third_party/pigweed/src/third_party/emboss/emboss.gni:30
 
 **Current value for `target_cpu = "riscv64"`:** `"true"`
 
-From //.gn:120
+From //.gn:121
 
 **Overridden from the default:** `"false"`
 
@@ -7565,7 +7547,7 @@ From //third_party/pigweed/src/third_party/emboss/emboss.gni:30
 
 **Current value for `target_cpu = "x64"`:** `"true"`
 
-From //.gn:120
+From //.gn:121
 
 **Overridden from the default:** `"false"`
 
@@ -7578,7 +7560,7 @@ to its label. Incompatible with dir_pw_third_party_googletest definition.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/googletest:gmock_no_testonly"`
 
-From //.gn:165
+From //.gn:166
 
 **Overridden from the default:** `""`
 
@@ -7586,7 +7568,7 @@ From //third_party/pigweed/src/third_party/googletest/googletest.gni:24
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/googletest:gmock_no_testonly"`
 
-From //.gn:165
+From //.gn:166
 
 **Overridden from the default:** `""`
 
@@ -7594,7 +7576,7 @@ From //third_party/pigweed/src/third_party/googletest/googletest.gni:24
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/googletest:gmock_no_testonly"`
 
-From //.gn:165
+From //.gn:166
 
 **Overridden from the default:** `""`
 
@@ -7648,7 +7630,7 @@ Backend for the pw_thread module's pw::thread::sleep_{for,until}.
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_thread_stl:sleep"`
 
-From //.gn:99
+From //.gn:100
 
 **Overridden from the default:** `""`
 
@@ -7656,7 +7638,7 @@ From //third_party/pigweed/src/pw_thread/backend.gni:22
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_thread_stl:sleep"`
 
-From //.gn:99
+From //.gn:100
 
 **Overridden from the default:** `""`
 
@@ -7664,7 +7646,7 @@ From //third_party/pigweed/src/pw_thread/backend.gni:22
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_thread_stl:sleep"`
 
-From //.gn:99
+From //.gn:100
 
 **Overridden from the default:** `""`
 
@@ -7894,7 +7876,7 @@ Usage: toolchain-controlled only
 
 **Current value for `target_cpu = "arm64"`:** `"//third_party/pigweed/src/pw_unit_test:googletest"`
 
-From //.gn:160
+From //.gn:161
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_unit_test:light"`
 
@@ -7902,7 +7884,7 @@ From //third_party/pigweed/src/pw_unit_test/test.gni:31
 
 **Current value for `target_cpu = "riscv64"`:** `"//third_party/pigweed/src/pw_unit_test:googletest"`
 
-From //.gn:160
+From //.gn:161
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_unit_test:light"`
 
@@ -7910,7 +7892,7 @@ From //third_party/pigweed/src/pw_unit_test/test.gni:31
 
 **Current value for `target_cpu = "x64"`:** `"//third_party/pigweed/src/pw_unit_test:googletest"`
 
-From //.gn:160
+From //.gn:161
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_unit_test:light"`
 
@@ -7952,7 +7934,7 @@ Usage: toolchain-controlled only
 
 **Current value for `target_cpu = "arm64"`:** `"//src/lib/fxl/test:gtest_main"`
 
-From //.gn:158
+From //.gn:159
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_unit_test:simple_printing_main"`
 
@@ -7960,7 +7942,7 @@ From //third_party/pigweed/src/pw_unit_test/test.gni:38
 
 **Current value for `target_cpu = "riscv64"`:** `"//src/lib/fxl/test:gtest_main"`
 
-From //.gn:158
+From //.gn:159
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_unit_test:simple_printing_main"`
 
@@ -7968,7 +7950,7 @@ From //third_party/pigweed/src/pw_unit_test/test.gni:38
 
 **Current value for `target_cpu = "x64"`:** `"//src/lib/fxl/test:gtest_main"`
 
-From //.gn:158
+From //.gn:159
 
 **Overridden from the default:** `"//third_party/pigweed/src/pw_unit_test:simple_printing_main"`
 
@@ -8015,7 +7997,7 @@ compatibility.
 
 **Current value for `target_cpu = "arm64"`:** `true`
 
-From //.gn:161
+From //.gn:162
 
 **Overridden from the default:** `false`
 
@@ -8023,7 +8005,7 @@ From //third_party/pigweed/src/pw_unit_test/test.gni:107
 
 **Current value for `target_cpu = "riscv64"`:** `true`
 
-From //.gn:161
+From //.gn:162
 
 **Overridden from the default:** `false`
 
@@ -8031,7 +8013,7 @@ From //third_party/pigweed/src/pw_unit_test/test.gni:107
 
 **Current value for `target_cpu = "x64"`:** `true`
 
-From //.gn:161
+From //.gn:162
 
 **Overridden from the default:** `false`
 
@@ -8122,7 +8104,7 @@ From //src/virtualization/bin/args.gni:11
 
 **Current value for `target_cpu = "arm64"`:** `["//third_party/pigweed/src/pw_build:reduced_size"]`
 
-From //.gn:174
+From //.gn:175
 
 **Overridden from the default:** `[]`
 
@@ -8130,7 +8112,7 @@ From //third_party/pigweed/src/pw_build/gn_internal/defaults.gni:36
 
 **Current value for `target_cpu = "riscv64"`:** `["//third_party/pigweed/src/pw_build:reduced_size"]`
 
-From //.gn:174
+From //.gn:175
 
 **Overridden from the default:** `[]`
 
@@ -8138,7 +8120,7 @@ From //third_party/pigweed/src/pw_build/gn_internal/defaults.gni:36
 
 **Current value for `target_cpu = "x64"`:** `["//third_party/pigweed/src/pw_build:reduced_size"]`
 
-From //.gn:174
+From //.gn:175
 
 **Overridden from the default:** `[]`
 
@@ -8207,10 +8189,11 @@ From //build/config/riscv64/riscv64.gni:11
 Sets a custom base directory for `bindgen`. This is used to compile Fuchsia
 with custom bindgen binaries, in order to test upstream bindgen changes or
 locally created patches.
+LINT.IfChange
 
 **Current value (from the default):** `"//prebuilt/third_party/rust_bindgen/linux-x64"`
 
-From //build/rust/config.gni:28
+From //build/rust/config.gni:24
 
 ### rust_cap_lints
 
@@ -8220,7 +8203,7 @@ LINT.IfChange
 
 **Current value (from the default):** `"deny"`
 
-From //build/rust/config.gni:77
+From //build/rust/config.gni:73
 
 ### rust_debug_assertions
 
@@ -8228,7 +8211,7 @@ Enable debug assertions, e.g. for overflow checking.
 
 **Current value (from the default):** `false`
 
-From //build/rust/config.gni:31
+From //build/rust/config.gni:27
 
 ### rust_incremental
 
@@ -8245,7 +8228,7 @@ Sets the default LTO type for rustc builds.
 
 **Current value (from the default):** `""`
 
-From //build/rust/config.gni:72
+From //build/rust/config.gni:68
 
 ### rust_one_rlib_per_dir
 
@@ -8264,7 +8247,7 @@ Enable the rust parallel front-end with N threads
 
 **Current value (from the default):** `false`
 
-From //build/rust/config.gni:34
+From //build/rust/config.gni:30
 
 ### rust_rbe_check
 
@@ -8346,6 +8329,28 @@ One of:
 
 From //build/toolchain/rbe.gni:123
 
+### rust_toolchain_info
+
+A scope that contains information about the current Rust toolchain.
+This should never be set as a build argument.
+
+**Current value (from the default):**
+
+```none
+{
+  channel = "nightly"
+  description = "rustc 1.102.0-nightly (058c70105 2026-11-24)"
+  minor = 102
+  nightly_day = 24
+  nightly_month = 11
+  nightly_year = 2026
+  patch = 0
+  version_expr_lines = ["crate::version::Version {", "    minor: 102,", "    patch: 0,", "    channel: crate::version::Channel::Nightly(", "        crate::date::Date {", "            year: 2026,", "            month: 11,", "            day: 24,", "        },", "    ),", "}"]
+}
+```
+
+From //build/config/rust/rust_toolchain_info.gni:43
+
 ### rust_v0_symbol_mangling
 
 Controls whether the rust compiler uses v0 symbol mangling scheme
@@ -8353,7 +8358,7 @@ Controls whether the rust compiler uses v0 symbol mangling scheme
 
 **Current value (from the default):** `true`
 
-From //build/rust/config.gni:38
+From //build/rust/config.gni:34
 
 ### rust_virtio_net
 
@@ -8372,7 +8377,7 @@ LINT.IfChange
 
 **Current value (from the default):** `"//prebuilt/third_party/rust/linux-x64"`
 
-From //build/rust/config.gni:23
+From //build/config/rust/rust_prefix.gni:11
 
 ### rustc_timeout
 
@@ -8403,7 +8408,7 @@ e.g., clang_version_description = read_file("$_rustc_lib_dir/VERSION")
 
 **Current value (from the default):** `""`
 
-From //build/rust/config.gni:69
+From //build/rust/config.gni:65
 
 ### rustc_version_string
 
@@ -8416,13 +8421,13 @@ prebuilt is used.
 
 **Current value (from the default):** `"bj7QN_IlAihn091rADazpaIrpwmIa8kD6-5Vod74VTIC"`
 
-From //build/rust/config.gni:63
+From //build/rust/config.gni:59
 
 ### rustdoc_extern_html_root_url_base
 
 **Current value (from the default):** `"https://fuchsia-docs.firebaseapp.com/rust"`
 
-From //build/rust/config.gni:100
+From //build/rust/config.gni:96
 
 ### scenic_enable_vulkan_validation
 
@@ -8676,7 +8681,7 @@ is satisfied if any of the strings matches against the candidate string.
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:805
+From //build/config/BUILDCONFIG.gn:806
 
 ### select_variant_canonical
 
@@ -8686,7 +8691,7 @@ See //build/toolchain/clang_toolchain.gni for details.
 
 **Current value (from the default):** `[]`
 
-From //build/config/BUILDCONFIG.gn:810
+From //build/config/BUILDCONFIG.gn:811
 
 ### select_variant_shortcuts
 
@@ -8763,7 +8768,7 @@ a list that can be spliced into [`select_variant`](#select_variant).
 }]
 ```
 
-From //build/config/BUILDCONFIG.gn:582
+From //build/config/BUILDCONFIG.gn:583
 
 ### skip_buildtools_check
 
@@ -9048,7 +9053,7 @@ for details and documentation for each field.
 }
 ```
 
-From //build/config/BUILDCONFIG.gn:1006
+From //build/config/BUILDCONFIG.gn:1007
 
 ### truncate_build_info_commit_date
 
@@ -9444,7 +9449,7 @@ This allows testing for a Zircon-specific toolchain with:
 
 **Current value (from the default):** `false`
 
-From //build/config/BUILDCONFIG.gn:1023
+From //build/config/BUILDCONFIG.gn:1024
 
 ### zx_assert_level
 
