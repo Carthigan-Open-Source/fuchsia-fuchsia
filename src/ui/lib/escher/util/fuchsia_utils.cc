@@ -4,8 +4,7 @@
 
 #include "src/ui/lib/escher/util/fuchsia_utils.h"
 
-#include <fuchsia/sysmem/cpp/fidl.h>
-#include <zircon/compiler.h>
+#include <fidl/fuchsia.images2/cpp/fidl.h>
 
 #include "src/ui/lib/escher/impl/naive_image.h"
 #include "src/ui/lib/escher/util/image_utils.h"
@@ -131,22 +130,6 @@ std::pair<escher::GpuMemPtr, escher::ImagePtr> GenerateExportableMemImage(
   return std::make_pair(mem, image);
 }
 
-vk::Format SysmemPixelFormatTypeToVkFormat(fuchsia::sysmem::PixelFormatType pixel_format) {
-  switch (pixel_format) {
-    case fuchsia::sysmem::PixelFormatType::BGRA32:
-      return vk::Format::eB8G8R8A8Srgb;
-    case fuchsia::sysmem::PixelFormatType::R8G8B8A8:
-      return vk::Format::eR8G8B8A8Srgb;
-    case fuchsia::sysmem::PixelFormatType::NV12:
-      return vk::Format::eG8B8R82Plane420Unorm;
-    case fuchsia::sysmem::PixelFormatType::I420:
-      return vk::Format::eG8B8R83Plane420Unorm;
-    default:
-      break;
-  }
-  return vk::Format::eUndefined;
-}
-
 namespace {
 
 // Image formats supported by Escher / Scenic in a priority order.
@@ -160,13 +143,13 @@ const vk::Format kPreferredImageFormats[] = {vk::Format::eR8G8B8A8Srgb, vk::Form
 // spaces, which will cause inaccurate color presentation when using non-BT709
 // images. Escher should support sampling such images as well.
 const vk::SysmemColorSpaceFUCHSIA kPreferredRgbColorSpace = {
-    static_cast<uint32_t>(fuchsia::sysmem::ColorSpaceType::SRGB)};
+    static_cast<uint32_t>(fuchsia_images2::ColorSpace::kSrgb)};
 const vk::SysmemColorSpaceFUCHSIA kPreferredYuvColorSpaces[] = {
-    {static_cast<uint32_t>(fuchsia::sysmem::ColorSpaceType::REC709)},
-    {static_cast<uint32_t>(fuchsia::sysmem::ColorSpaceType::REC601_NTSC)},
-    {static_cast<uint32_t>(fuchsia::sysmem::ColorSpaceType::REC601_NTSC_FULL_RANGE)},
-    {static_cast<uint32_t>(fuchsia::sysmem::ColorSpaceType::REC601_PAL)},
-    {static_cast<uint32_t>(fuchsia::sysmem::ColorSpaceType::REC601_PAL_FULL_RANGE)},
+    {static_cast<uint32_t>(fuchsia_images2::ColorSpace::kRec709)},
+    {static_cast<uint32_t>(fuchsia_images2::ColorSpace::kRec601Ntsc)},
+    {static_cast<uint32_t>(fuchsia_images2::ColorSpace::kRec601NtscFullRange)},
+    {static_cast<uint32_t>(fuchsia_images2::ColorSpace::kRec601Pal)},
+    {static_cast<uint32_t>(fuchsia_images2::ColorSpace::kRec601PalFullRange)},
 };
 
 }  // namespace
@@ -212,34 +195,36 @@ ImageConstraintsInfo GetDefaultImageConstraintsInfo(const vk::ImageCreateInfo& c
   return result;
 }
 
-// Converts sysmem ColorSpace enum to Escher ColorSpace enum.
-ColorSpace FromSysmemColorSpace(fuchsia::sysmem::ColorSpaceType sysmem_color_space) {
+// Converts a `fuchsia_images2::ColorSpace` enum to an Escher `ColorSpace` enum, returning
+// `ColorSpace::kInvalid` for unknown ordinals.
+ColorSpace FromSysmemColorSpace(fuchsia_images2::ColorSpace sysmem_color_space) {
   switch (sysmem_color_space) {
-    case fuchsia::sysmem::ColorSpaceType::INVALID:
+    case fuchsia_images2::ColorSpace::kInvalid:
       return ColorSpace::kInvalid;
-    case fuchsia::sysmem::ColorSpaceType::SRGB:
+    case fuchsia_images2::ColorSpace::kSrgb:
       return ColorSpace::kSrgb;
-    case fuchsia::sysmem::ColorSpaceType::REC601_NTSC:
+    case fuchsia_images2::ColorSpace::kRec601Ntsc:
       return ColorSpace::kRec601Ntsc;
-    case fuchsia::sysmem::ColorSpaceType::REC601_NTSC_FULL_RANGE:
+    case fuchsia_images2::ColorSpace::kRec601NtscFullRange:
       return ColorSpace::kRec601NtscFullRange;
-    case fuchsia::sysmem::ColorSpaceType::REC601_PAL:
+    case fuchsia_images2::ColorSpace::kRec601Pal:
       return ColorSpace::kRec601Pal;
-    case fuchsia::sysmem::ColorSpaceType::REC601_PAL_FULL_RANGE:
+    case fuchsia_images2::ColorSpace::kRec601PalFullRange:
       return ColorSpace::kRec601PalFullRange;
-    case fuchsia::sysmem::ColorSpaceType::REC709:
+    case fuchsia_images2::ColorSpace::kRec709:
       return ColorSpace::kRec709;
-    case fuchsia::sysmem::ColorSpaceType::REC2020:
+    case fuchsia_images2::ColorSpace::kRec2020:
       return ColorSpace::kRec2020;
-    case fuchsia::sysmem::ColorSpaceType::REC2100:
+    case fuchsia_images2::ColorSpace::kRec2100:
       return ColorSpace::kRec2100;
-    case fuchsia::sysmem::ColorSpaceType::PASS_THROUGH:
+    case fuchsia_images2::ColorSpace::kPassthrough:
       return ColorSpace::kPassThrough;
-    case fuchsia::sysmem::ColorSpaceType::DO_NOT_CARE:
+    case fuchsia_images2::ColorSpace::kDoNotCare:
       return ColorSpace::kDoNotCare;
+    default:
+      // `fuchsia_images2::ColorSpace` is a flexible enum, so map unknown ordinals to `kInvalid`.
+      return ColorSpace::kInvalid;
   }
-  __UNREACHABLE;
-  return ColorSpace::kInvalid;
 }
 
 }  // namespace escher

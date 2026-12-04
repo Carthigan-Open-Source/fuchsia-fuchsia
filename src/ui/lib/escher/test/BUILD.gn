@@ -101,6 +101,7 @@ if (is_linux && !has_prebuilt_vulkan_runtime) {
         "flib/util.h",
         "fs/spirv_file_util_unittest.cc",
         "impl/semaphore_pool_unittest.cc",
+        "util/fuchsia_utils_unittest.cc",
       ]
       deps += [
         "//sdk/lib/async:async-cpp",

@@ -6,7 +6,6 @@
 #define SRC_UI_SCENIC_LIB_FLATLAND_RENDERER_VK_RENDERER_H_
 
 #include <fidl/fuchsia.images2/cpp/fidl.h>
-#include <fuchsia/images/cpp/fidl.h>
 
 #include <memory>
 #include <memory_resource>

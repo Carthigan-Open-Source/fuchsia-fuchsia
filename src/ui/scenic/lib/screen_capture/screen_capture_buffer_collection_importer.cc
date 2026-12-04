@@ -8,7 +8,6 @@
 #include <lib/fit/defer.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/trace/event.h>
-#include <zircon/status.h>
 
 #include <cstdint>
 #include <optional>
@@ -77,18 +76,17 @@ std::vector<fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>> CreateChild
   return tokens;
 }
 
-// Consumes |token| to create a BufferCollectionSyncPtr and sets empty constraints on it.
-std::optional<fuchsia::sysmem2::BufferCollectionSyncPtr>
-CreateBufferCollectionSyncPtrAndSetEmptyConstraints(
+// Consumes |token| to create a BufferCollection SyncClient and sets empty constraints on it.
+std::optional<fidl::SyncClient<fuchsia_sysmem2::BufferCollection>>
+CreateBufferCollectionSyncClientAndSetEmptyConstraints(
     fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
     fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token) {
-  fuchsia::sysmem2::BufferCollectionSyncPtr local_buffer_collection;
+  auto [client_end, server_end] = fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
   fidl::Arena arena;
   fidl::OneWayStatus result = sysmem_allocator->BindSharedCollection(
       fuchsia_sysmem2::wire::AllocatorBindSharedCollectionRequest::Builder(arena)
           .token(std::move(token))
-          .buffer_collection_request(fidl::ServerEnd<fuchsia_sysmem2::BufferCollection>(
-              local_buffer_collection.NewRequest().TakeChannel()))
+          .buffer_collection_request(std::move(server_end))
           .Build());
   if (!result.ok()) {
     FX_LOGS(WARNING) << __func__
@@ -96,21 +94,23 @@ CreateBufferCollectionSyncPtrAndSetEmptyConstraints(
     return std::nullopt;
   }
 
-  fuchsia::sysmem2::Node_Sync_Result sync_result;
-  zx_status_t status = local_buffer_collection->Sync(&sync_result);
-  if (status != ZX_OK) {
-    FX_LOGS(WARNING) << __func__ << " failed, could not bind buffer collection: " << status;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> local_buffer_collection(
+      std::move(client_end));
+  auto sync_result = local_buffer_collection->Sync();
+  if (sync_result.is_error()) {
+    FX_LOGS(WARNING) << __func__ << " failed, could not bind buffer collection: "
+                     << sync_result.error_value().FormatDescription();
     return std::nullopt;
   }
 
-  fuchsia::sysmem2::BufferCollectionSetConstraintsRequest request;
-  request.set_constraints({});
-  status = local_buffer_collection->SetConstraints(std::move(request));
-  if (status != ZX_OK) {
-    FX_LOGS(WARNING) << __func__ << " failed, could not set constraints: " << status;
+  if (auto set_constraints_result = local_buffer_collection->SetConstraints(
+          fuchsia_sysmem2::BufferCollectionSetConstraintsRequest{});
+      set_constraints_result.is_error()) {
+    FX_LOGS(WARNING) << __func__ << " failed, could not set constraints: "
+                     << set_constraints_result.error_value().FormatDescription();
     return std::nullopt;
   }
-  return std::move(local_buffer_collection);
+  return local_buffer_collection;
 }
 
 }  // anonymous namespace
@@ -164,7 +164,7 @@ fpromise::promise<> ScreenCaptureBufferCollectionImporter::ImportBufferCollectio
   }
 
   auto local_buffer_collection =
-      CreateBufferCollectionSyncPtrAndSetEmptyConstraints(sysmem_allocator, std::move(token));
+      CreateBufferCollectionSyncClientAndSetEmptyConstraints(sysmem_allocator, std::move(token));
   if (!local_buffer_collection) {
     return fpromise::make_error_promise();
   }
@@ -195,7 +195,7 @@ fpromise::promise<> ScreenCaptureBufferCollectionImporter::ImportBufferCollectio
             result.is_error() || protected_result.is_error()) {
           return fpromise::error();
         }
-        buffer_collection_sync_ptrs_[collection_id] = std::move(*local_buffer_collection);
+        buffer_collection_sync_clients_[collection_id] = std::move(*local_buffer_collection);
         buffer_collections_.insert(collection_id);
         return fpromise::ok();
       });
@@ -214,8 +214,9 @@ void ScreenCaptureBufferCollectionImporter::ReleaseBufferCollection(
   buffer_collections_.erase(collection_id);
   reset_render_targets_.erase(collection_id);
 
-  if (buffer_collection_sync_ptrs_.find(collection_id) != buffer_collection_sync_ptrs_.end()) {
-    buffer_collection_sync_ptrs_.erase(collection_id);
+  if (buffer_collection_sync_clients_.find(collection_id) !=
+      buffer_collection_sync_clients_.end()) {
+    buffer_collection_sync_clients_.erase(collection_id);
   };
 
   if (buffer_collection_buffer_counts_.find(collection_id) !=
@@ -316,62 +317,47 @@ void ScreenCaptureBufferCollectionImporter::ReleaseBufferImage(allocation::Globa
 
 std::optional<BufferCount> ScreenCaptureBufferCollectionImporter::GetBufferCollectionBufferCount(
     allocation::GlobalBufferCollectionId collection_id) {
-  // If the collection info has not been retrieved before, wait for the buffers to be allocated
-  // and populate the map/delete the reference to the |collection_id| from
-  // |collection_id_sync_ptrs_|.
+  // If the collection info has not been retrieved before, poll CheckAllBuffersAllocated()
+  // (returning std::nullopt when unallocated), wait for the allocation info, and populate the
+  // map while removing |collection_id| from |buffer_collection_sync_clients_|.
   if (auto it = buffer_collection_buffer_counts_.find(collection_id);
       it != buffer_collection_buffer_counts_.end()) {
     return it->second;
   }
 
-  auto it = buffer_collection_sync_ptrs_.find(collection_id);
-  if (it == buffer_collection_sync_ptrs_.end()) {
+  auto it = buffer_collection_sync_clients_.find(collection_id);
+  if (it == buffer_collection_sync_clients_.end()) {
     FX_LOGS(WARNING) << "Collection with id " << collection_id << " does not exist.";
     return std::nullopt;
   }
-  fuchsia::sysmem2::BufferCollectionSyncPtr buffer_collection = std::move(it->second);
+  auto& buffer_collection = it->second;
 
-  fuchsia::sysmem2::BufferCollection_CheckAllBuffersAllocated_Result check_allocated_result;
-  zx_status_t status = buffer_collection->CheckAllBuffersAllocated(&check_allocated_result);
-  if (status != ZX_OK) {
-    FX_LOGS(WARNING) << __func__ << " failed, no buffers allocated - status: " << status;
-    return std::nullopt;
-  }
-
-  if (check_allocated_result.is_framework_err()) {
-    FX_LOGS(WARNING) << __func__ << " failed, no buffers allocated - framework_err: "
-                     << fidl::ToUnderlying(check_allocated_result.framework_err());
-    return std::nullopt;
-  }
-  if (check_allocated_result.is_err()) {
-    ZX_DEBUG_ASSERT(check_allocated_result.is_err());
-    FX_LOGS(WARNING) << __func__ << " failed, no buffers allocated - err: "
-                     << static_cast<uint32_t>(check_allocated_result.err());
+  auto check_allocated_result = buffer_collection->CheckAllBuffersAllocated();
+  if (check_allocated_result.is_error()) {
+    FX_LOGS(WARNING) << __func__ << " failed, no buffers allocated - "
+                     << check_allocated_result.error_value().FormatDescription();
     return std::nullopt;
   }
 
-  fuchsia::sysmem2::BufferCollection_WaitForAllBuffersAllocated_Result wait_result;
-  status = buffer_collection->WaitForAllBuffersAllocated(&wait_result);
-  if (status != ZX_OK) {
-    FX_LOGS(WARNING) << __func__ << " failed, waiting on no buffers allocated - status: " << status;
+  auto wait_result = buffer_collection->WaitForAllBuffersAllocated();
+  if (wait_result.is_error()) {
+    FX_LOGS(WARNING) << __func__ << " failed, waiting on no buffers allocated - "
+                     << wait_result.error_value().FormatDescription();
     return std::nullopt;
   }
-  if (wait_result.is_framework_err()) {
-    FX_LOGS(WARNING) << __func__ << " failed, waiting on no buffers allocated - framework_err: "
-                     << fidl::ToUnderlying(wait_result.framework_err());
+  if (!wait_result->buffer_collection_info().has_value() ||
+      !wait_result->buffer_collection_info()->buffers().has_value()) {
+    FX_LOGS(WARNING) << __func__ << " failed, missing buffer_collection_info or buffers";
     return std::nullopt;
   }
-  if (wait_result.is_err()) {
-    FX_LOGS(WARNING) << __func__ << " failed, waiting on no buffers allocated - err: "
-                     << static_cast<uint32_t>(wait_result.framework_err());
-    return std::nullopt;
-  }
-  auto buffer_collection_info = std::move(*wait_result.response().mutable_buffer_collection_info());
 
-  buffer_collection_sync_ptrs_.erase(it);
-  buffer_collection->Release();
+  const size_t buffer_count = wait_result->buffer_collection_info()->buffers()->size();
+  if (auto release_result = buffer_collection->Release(); release_result.is_error()) {
+    FX_LOGS(WARNING) << __func__ << " failed to release buffer collection: "
+                     << release_result.error_value().FormatDescription();
+  }
+  buffer_collection_sync_clients_.erase(it);
 
-  const size_t buffer_count = buffer_collection_info.buffers().size();
   buffer_collection_buffer_counts_[collection_id] = buffer_count;
   return buffer_count;
 }
@@ -393,46 +379,47 @@ fpromise::promise<> ScreenCaptureBufferCollectionImporter::ResetRenderTargetsFor
         renderer->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback);
       });
 
-  fuchsia::sysmem2::BufferCollectionTokenSyncPtr fallback_render_target_sync_token;
+  auto [token_client_end, token_server_end] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
   fidl::Arena arena;
   fidl::OneWayStatus result = sysmem_allocator_->AllocateSharedCollection(
       fuchsia_sysmem2::wire::AllocatorAllocateSharedCollectionRequest::Builder(arena)
-          .token_request(fidl::ServerEnd<fuchsia_sysmem2::BufferCollectionToken>(
-              fallback_render_target_sync_token.NewRequest().TakeChannel()))
+          .token_request(std::move(token_server_end))
           .Build());
   if (!result.ok()) {
     FX_LOGS(WARNING) << "Cannot allocate fallback render target sync token: "
                      << result.status_string();
     return fpromise::make_error_promise();
   }
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollectionToken> fallback_render_target_sync_token(
+      std::move(token_client_end));
 
-  fuchsia::sysmem2::BufferCollectionTokenHandle fallback_render_target_token;
-  fuchsia::sysmem2::BufferCollectionTokenDuplicateRequest dup_request;
-  dup_request.set_rights_attenuation_mask(ZX_RIGHT_SAME_RIGHTS);
-  dup_request.set_token_request(fallback_render_target_token.NewRequest());
-  zx_status_t status = fallback_render_target_sync_token->Duplicate(std::move(dup_request));
-  if (status != ZX_OK) {
+  auto [dup_client_end, dup_server_end] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+  fuchsia_sysmem2::BufferCollectionTokenDuplicateRequest dup_request;
+  dup_request.rights_attenuation_mask(ZX_RIGHT_SAME_RIGHTS);
+  dup_request.token_request(std::move(dup_server_end));
+  if (auto dup_result = fallback_render_target_sync_token->Duplicate(std::move(dup_request));
+      dup_result.is_error()) {
     FX_LOGS(ERROR) << "Cannot duplicate fallback render target sync token: "
-                   << zx_status_get_string(status);
+                   << dup_result.error_value().FormatDescription();
     return fpromise::make_error_promise();
   }
 
-  fuchsia::sysmem2::BufferCollectionSyncPtr buffer_collection;
+  auto [bc_client_end, bc_server_end] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
   result = sysmem_allocator_->BindSharedCollection(
       fuchsia_sysmem2::wire::AllocatorBindSharedCollectionRequest::Builder(arena)
-          .token(fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>(
-              fallback_render_target_sync_token.Unbind().TakeChannel()))
-          .buffer_collection_request(fidl::ServerEnd<fuchsia_sysmem2::BufferCollection>(
-              buffer_collection.NewRequest().TakeChannel()))
+          .token(fallback_render_target_sync_token.TakeClientEnd())
+          .buffer_collection_request(std::move(bc_server_end))
           .Build());
   if (!result.ok()) {
     return fpromise::make_error_promise();
   }
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> buffer_collection(std::move(bc_client_end));
 
   return renderer_
-      ->ImportBufferCollection(metadata.collection_id, sysmem_allocator_,
-                               fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken>{
-                                   fallback_render_target_token.TakeChannel()},
+      ->ImportBufferCollection(metadata.collection_id, sysmem_allocator_, std::move(dup_client_end),
                                BufferCollectionUsage::kRenderTarget,
                                {{metadata.width, metadata.height}})
       .or_else([] {
@@ -442,42 +429,30 @@ fpromise::promise<> ScreenCaptureBufferCollectionImporter::ResetRenderTargetsFor
       .and_then([this, collection_id = metadata.collection_id, buffer_count,
                  deregister_collection = std::move(deregister_collection),
                  buffer_collection = std::move(buffer_collection)]() mutable -> fpromise::result<> {
-        fuchsia::sysmem2::BufferCollectionSetConstraintsRequest set_constraints_request;
-        auto& constraints = *set_constraints_request.mutable_constraints();
-        constraints.set_min_buffer_count(buffer_count);
-        constraints.mutable_usage()->set_none(fuchsia::sysmem2::NONE_USAGE);
-        zx_status_t status = buffer_collection->SetConstraints(std::move(set_constraints_request));
-        if (status != ZX_OK) {
+        fuchsia_sysmem2::BufferCollectionSetConstraintsRequest set_constraints_request;
+        fuchsia_sysmem2::BufferCollectionConstraints constraints;
+        constraints.min_buffer_count(buffer_count);
+        fuchsia_sysmem2::BufferUsage usage;
+        usage.none(fuchsia_sysmem2::kNoneUsage);
+        constraints.usage(std::move(usage));
+        set_constraints_request.constraints(std::move(constraints));
+        if (auto set_result = buffer_collection->SetConstraints(std::move(set_constraints_request));
+            set_result.is_error()) {
           FX_LOGS(WARNING) << "Cannot set constraints on fallback render target collection: "
-                           << zx_status_get_string(status);
+                           << set_result.error_value().FormatDescription();
           return fpromise::error();
         }
 
-        fuchsia::sysmem2::BufferCollection_WaitForAllBuffersAllocated_Result wait_result;
-        status = buffer_collection->WaitForAllBuffersAllocated(&wait_result);
-        if (status != ZX_OK) {
-          FX_LOGS(WARNING)
-              << "Could not wait on allocation for fallback render target collection - status: "
-              << zx_status_get_string(status);
-          return fpromise::error();
-        }
-        if (wait_result.is_framework_err()) {
-          FX_LOGS(WARNING)
-              << "Could not wait on allocation for fallback render target collection - framework_err: "
-              << fidl::ToUnderlying(wait_result.framework_err());
-          return fpromise::error();
-        }
-        if (wait_result.is_err()) {
-          FX_LOGS(WARNING)
-              << "Could not wait on allocation for fallback render target collection - err: "
-              << static_cast<uint32_t>(wait_result.err());
+        auto wait_result = buffer_collection->WaitForAllBuffersAllocated();
+        if (wait_result.is_error()) {
+          FX_LOGS(WARNING) << "Could not wait on allocation for fallback render target collection: "
+                           << wait_result.error_value().FormatDescription();
           return fpromise::error();
         }
 
-        status = buffer_collection->Release();
-        if (status != ZX_OK) {
+        if (auto release_result = buffer_collection->Release(); release_result.is_error()) {
           FX_LOGS(WARNING) << "Could not close fallback render target collection: "
-                           << zx_status_get_string(status);
+                           << release_result.error_value().FormatDescription();
           return fpromise::error();
         }
 

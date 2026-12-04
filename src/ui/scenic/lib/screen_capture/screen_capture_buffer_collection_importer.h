@@ -5,7 +5,7 @@
 #ifndef SRC_UI_SCENIC_LIB_SCREEN_CAPTURE_SCREEN_CAPTURE_BUFFER_COLLECTION_IMPORTER_H_
 #define SRC_UI_SCENIC_LIB_SCREEN_CAPTURE_SCREEN_CAPTURE_BUFFER_COLLECTION_IMPORTER_H_
 
-#include <fuchsia/sysmem/cpp/fidl.h>
+#include <fidl/fuchsia.sysmem2/cpp/fidl.h>
 #include <lib/async/cpp/executor.h>
 
 #include <unordered_map>
@@ -68,13 +68,13 @@ class ScreenCaptureBufferCollectionImporter : public allocation::BufferCollectio
 
   std::shared_ptr<flatland::Renderer> renderer_;
 
-  // |buffer_collection_sync_ptrs_| is populated during the call to ImportBufferCollection().
+  // |buffer_collection_sync_clients_| is populated during the call to ImportBufferCollection().
   // |buffer_collection_buffer_counts_| is lazily populated after buffers are allocated, during a
   // call to GetBufferCollectionBufferCount() or ImportBufferImage(). If the
   // |GlobalBufferCollectionId| key exists in one map, it does not exist in the other.
   std::unordered_map<allocation::GlobalBufferCollectionId,
-                     fuchsia::sysmem2::BufferCollectionSyncPtr>
-      buffer_collection_sync_ptrs_;
+                     fidl::SyncClient<fuchsia_sysmem2::BufferCollection>>
+      buffer_collection_sync_clients_;
   std::unordered_map<allocation::GlobalBufferCollectionId, BufferCount>
       buffer_collection_buffer_counts_;
 

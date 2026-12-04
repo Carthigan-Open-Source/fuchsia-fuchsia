@@ -4,7 +4,6 @@
 
 #include "src/ui/scenic/lib/flatland/global_topology_data.h"
 
-#include <fuchsia/math/cpp/fidl.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/trace/event.h>
 

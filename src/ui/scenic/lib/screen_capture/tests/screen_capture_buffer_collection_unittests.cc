@@ -11,11 +11,13 @@
 
 #include <cstddef>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "src/ui/lib/escher/test/common/gtest_vulkan.h"
 #include "src/ui/scenic/lib/allocation/id.h"
 #include "src/ui/scenic/lib/flatland/buffers/util.h"
+#include "src/ui/scenic/lib/flatland/renderer/mock_renderer.h"
 #include "src/ui/scenic/lib/flatland/renderer/tests/common.h"
 #include "src/ui/scenic/lib/flatland/renderer/vk_renderer.h"
 #include "src/ui/scenic/lib/screen_capture/screen_capture_buffer_collection_importer.h"
@@ -312,11 +314,260 @@ VK_TEST_P(ScreenCaptureBCTestParameterized, GetBufferCollectionBufferCount_Buffe
           .Build());
   EXPECT_TRUE(result.ok());
 
-  // CheckForBuffersAllocated will return false
-  std::optional<uint32_t> info = importer_->GetBufferCollectionBufferCount(collection_id);
-  EXPECT_EQ(info, std::nullopt);
+  // Repeated calls before allocation must return std::nullopt without closing or asserting on the
+  // SyncClient so a subsequent retry succeeds once buffers are allocated.
+  EXPECT_EQ(importer_->GetBufferCollectionBufferCount(collection_id), std::nullopt);
+  EXPECT_EQ(importer_->GetBufferCollectionBufferCount(collection_id), std::nullopt);
+
+  const auto pixel_format = GetParam();
+  const uint32_t kWidth = 32;
+  const uint32_t kHeight = 32;
+  const uint32_t buffer_count = 2;
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> buffer_collection(std::move(client_end));
+  fuchsia_sysmem2::BufferCollectionSetConstraintsRequest set_constraints_request;
+  set_constraints_request.constraints(
+      utils::CreateDefaultConstraints(buffer_count, kWidth, kHeight, pixel_format));
+  EXPECT_TRUE(buffer_collection->SetConstraints(std::move(set_constraints_request)).is_ok());
+
+  auto wait_result = buffer_collection->WaitForAllBuffersAllocated();
+  EXPECT_TRUE(wait_result.is_ok());
+  EXPECT_TRUE(buffer_collection->Release().is_ok());
+
+  std::optional<BufferCount> info = importer_->GetBufferCollectionBufferCount(collection_id);
+  ASSERT_TRUE(info.has_value());
+  EXPECT_EQ(info.value(), buffer_count);
 
   // Cleanup.
+  importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+}
+
+class ScreenCaptureBufferCollectionMockTest : public testing::Test {
+ public:
+  void SetUp() override {
+    sysmem_allocator_ =
+        utils::CreateSysmemAllocatorClient(loop_.dispatcher(), "SCBCMockTest::Setup");
+    mock_renderer_ = std::make_shared<flatland::MockRenderer>();
+    importer_ = std::make_unique<ScreenCaptureBufferCollectionImporter>(
+        utils::CreateSysmemAllocatorClient(loop_.dispatcher(), "SCBCMockTest::Importer"),
+        mock_renderer_);
+  }
+
+  void TearDown() override {
+    for (auto& collection : renderer_collections_) {
+      if (collection.is_valid()) {
+        EXPECT_TRUE(collection->Release().is_ok());
+      }
+    }
+    renderer_collections_.clear();
+  }
+
+ protected:
+  bool RunPromise(fpromise::promise<> promise) {
+    bool done = false;
+    return integration_tests::RunPromise(
+        loop_.dispatcher(),
+        [this, &done] {
+          while (!done) {
+            loop_.RunUntilIdle();
+          }
+        },
+        promise.then([&done](fpromise::result<>& result) {
+          done = true;
+          return result;
+        }));
+  }
+
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> BindWithConstraints(
+      fidl::WireClient<fuchsia_sysmem2::Allocator>& sysmem_allocator,
+      fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
+      std::optional<fuchsia_sysmem2::BufferCollectionConstraints> constraints) {
+    // Sync the token before binding so sysmem2 has processed any pending Duplicate() on its
+    // parent token (e.g. from ResetRenderTargetsForReadback()).
+    fidl::SyncClient<fuchsia_sysmem2::BufferCollectionToken> sync_token(std::move(token));
+    EXPECT_TRUE(sync_token->Sync().is_ok());
+
+    auto [client_end, server_end] = fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
+    fidl::Arena arena;
+    fidl::OneWayStatus result = sysmem_allocator->BindSharedCollection(
+        fuchsia_sysmem2::wire::AllocatorBindSharedCollectionRequest::Builder(arena)
+            .token(sync_token.TakeClientEnd())
+            .buffer_collection_request(std::move(server_end))
+            .Build());
+    EXPECT_TRUE(result.ok());
+
+    fidl::SyncClient<fuchsia_sysmem2::BufferCollection> collection(std::move(client_end));
+    fuchsia_sysmem2::BufferCollectionSetConstraintsRequest set_constraints_request;
+    if (constraints.has_value()) {
+      set_constraints_request.constraints(std::move(*constraints));
+    }
+    EXPECT_TRUE(collection->SetConstraints(std::move(set_constraints_request)).is_ok());
+    return collection;
+  }
+
+  void ImportCollectionWithMockRenderer(allocation::GlobalBufferCollectionId collection_id,
+                                        uint32_t buffer_count, uint32_t width, uint32_t height) {
+    EXPECT_CALL(*mock_renderer_, ImportBufferCollection(collection_id, testing::_, testing::_,
+                                                        BufferCollectionUsage::kRenderTarget,
+                                                        testing::Eq(std::nullopt)))
+        .WillOnce([this](allocation::GlobalBufferCollectionId,
+                         fidl::WireClient<fuchsia_sysmem2::Allocator>& allocator,
+                         fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
+                         allocation::BufferCollectionUsage, std::optional<fuchsia_math::SizeU>) {
+          renderer_collections_.push_back(
+              BindWithConstraints(allocator, std::move(token), std::nullopt));
+          return fpromise::make_ok_promise();
+        });
+    EXPECT_CALL(*mock_renderer_,
+                ImportBufferCollection(collection_id, testing::_, testing::_,
+                                       BufferCollectionUsage::kReadback, testing::Eq(std::nullopt)))
+        .WillOnce([this](allocation::GlobalBufferCollectionId,
+                         fidl::WireClient<fuchsia_sysmem2::Allocator>& allocator,
+                         fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
+                         allocation::BufferCollectionUsage, std::optional<fuchsia_math::SizeU>) {
+          renderer_collections_.push_back(
+              BindWithConstraints(allocator, std::move(token), std::nullopt));
+          return fpromise::make_ok_promise();
+        });
+
+    auto [local_token, dup_token] = flatland::SysmemTokens::Create(sysmem_allocator_);
+    EXPECT_TRUE(RunPromise(
+        importer_->ImportBufferCollection(collection_id, sysmem_allocator_, std::move(dup_token),
+                                          BufferCollectionUsage::kRenderTarget)));
+
+    auto client_collection = BindWithConstraints(
+        sysmem_allocator_, std::move(local_token),
+        utils::CreateDefaultConstraints(buffer_count, width, height, PixelFormat::kB8G8R8A8));
+    auto wait_result = client_collection->WaitForAllBuffersAllocated();
+    ASSERT_TRUE(wait_result.is_ok());
+    EXPECT_TRUE(client_collection->Release().is_ok());
+  }
+
+  async::Loop loop_{&kAsyncLoopConfigAttachToCurrentThread};
+  fidl::WireClient<fuchsia_sysmem2::Allocator> sysmem_allocator_;
+  std::shared_ptr<flatland::MockRenderer> mock_renderer_;
+  std::unique_ptr<ScreenCaptureBufferCollectionImporter> importer_;
+  std::vector<fidl::SyncClient<fuchsia_sysmem2::BufferCollection>> renderer_collections_;
+};
+
+TEST_F(ScreenCaptureBufferCollectionMockTest,
+       ResetRenderTargetsForReadback_FallbackSuccessAndReuse) {
+  const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+  const uint32_t kWidth = 32;
+  const uint32_t kHeight = 32;
+  const uint32_t buffer_count = 2;
+  ImportCollectionWithMockRenderer(collection_id, buffer_count, kWidth, kHeight);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  allocation::ImageMetadata metadata1;
+  metadata1.collection_id = collection_id;
+  metadata1.identifier = display::ImageId(1);
+  metadata1.vmo_index = 0;
+  metadata1.width = kWidth;
+  metadata1.height = kHeight;
+
+  fidl::SyncClient<fuchsia_sysmem2::BufferCollection> fallback_collection;
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(*mock_renderer_, ImportBufferImage(metadata1, BufferCollectionUsage::kRenderTarget))
+        .WillOnce(integration_tests::ReturnPromise(fpromise::error()));
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget));
+    EXPECT_CALL(*mock_renderer_,
+                ImportBufferCollection(collection_id, testing::_, testing::_,
+                                       BufferCollectionUsage::kRenderTarget,
+                                       testing::Optional(fuchsia_math::SizeU{kWidth, kHeight})))
+        .WillOnce([this, &fallback_collection](
+                      allocation::GlobalBufferCollectionId,
+                      fidl::WireClient<fuchsia_sysmem2::Allocator>& allocator,
+                      fidl::ClientEnd<fuchsia_sysmem2::BufferCollectionToken> token,
+                      allocation::BufferCollectionUsage, std::optional<fuchsia_math::SizeU>) {
+          // Set min_buffer_count(1) so WaitForAllBuffersAllocated() only produces |buffer_count|
+          // buffers if ResetRenderTargetsForReadback() supplies the client buffer count.
+          fallback_collection =
+              BindWithConstraints(allocator, std::move(token),
+                                  utils::CreateDefaultConstraints(/*buffer_count=*/1, kWidth,
+                                                                  kHeight, PixelFormat::kB8G8R8A8));
+          return fpromise::make_ok_promise();
+        });
+    EXPECT_CALL(*mock_renderer_, ImportBufferImage(metadata1, BufferCollectionUsage::kReadback))
+        .WillOnce(integration_tests::ReturnPromise(fpromise::ok()));
+    EXPECT_CALL(*mock_renderer_, ImportBufferImage(metadata1, BufferCollectionUsage::kRenderTarget))
+        .WillOnce(integration_tests::ReturnPromise(fpromise::ok()));
+  }
+
+  EXPECT_TRUE(RunPromise(importer_->ImportBufferImage(metadata1)));
+
+  ASSERT_TRUE(fallback_collection.is_valid());
+  auto wait_result = fallback_collection->WaitForAllBuffersAllocated();
+  ASSERT_TRUE(wait_result.is_ok());
+  ASSERT_TRUE(wait_result->buffer_collection_info().has_value());
+  ASSERT_TRUE(wait_result->buffer_collection_info()->buffers().has_value());
+  EXPECT_EQ(wait_result->buffer_collection_info()->buffers()->size(), buffer_count);
+  EXPECT_TRUE(fallback_collection->Release().is_ok());
+
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  // Importing a second image from the same collection should reuse the fallback render targets
+  // without calling ImportBufferCollection() again.
+  allocation::ImageMetadata metadata2;
+  metadata2.collection_id = collection_id;
+  metadata2.identifier = display::ImageId(2);
+  metadata2.vmo_index = 1;
+  metadata2.width = kWidth;
+  metadata2.height = kHeight;
+
+  EXPECT_CALL(*mock_renderer_,
+              ImportBufferCollection(testing::_, testing::_, testing::_, testing::_, testing::_))
+      .Times(0);
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(*mock_renderer_, ImportBufferImage(metadata2, BufferCollectionUsage::kRenderTarget))
+        .WillOnce(integration_tests::ReturnPromise(fpromise::ok()));
+    EXPECT_CALL(*mock_renderer_, ImportBufferImage(metadata2, BufferCollectionUsage::kReadback))
+        .WillOnce(integration_tests::ReturnPromise(fpromise::ok()));
+  }
+
+  EXPECT_TRUE(RunPromise(importer_->ImportBufferImage(metadata2)));
+
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget));
+  importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
+}
+
+TEST_F(ScreenCaptureBufferCollectionMockTest, ResetRenderTargetsForReadback_FallbackFailure) {
+  const auto collection_id = allocation::GenerateUniqueBufferCollectionId();
+  const uint32_t kWidth = 32;
+  const uint32_t kHeight = 32;
+  const uint32_t buffer_count = 2;
+  ImportCollectionWithMockRenderer(collection_id, buffer_count, kWidth, kHeight);
+  testing::Mock::VerifyAndClearExpectations(mock_renderer_.get());
+
+  allocation::ImageMetadata metadata;
+  metadata.collection_id = collection_id;
+  metadata.identifier = display::ImageId(1);
+  metadata.vmo_index = 0;
+  metadata.width = kWidth;
+  metadata.height = kHeight;
+
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(*mock_renderer_, ImportBufferImage(metadata, BufferCollectionUsage::kRenderTarget))
+        .WillOnce(integration_tests::ReturnPromise(fpromise::error()));
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget));
+    EXPECT_CALL(*mock_renderer_,
+                ImportBufferCollection(collection_id, testing::_, testing::_,
+                                       BufferCollectionUsage::kRenderTarget,
+                                       testing::Optional(fuchsia_math::SizeU{kWidth, kHeight})))
+        .WillOnce(integration_tests::ReturnPromise(fpromise::error()));
+    EXPECT_CALL(*mock_renderer_,
+                ReleaseBufferCollection(collection_id, BufferCollectionUsage::kReadback));
+  }
+
+  EXPECT_FALSE(RunPromise(importer_->ImportBufferImage(metadata)));
+
+  EXPECT_CALL(*mock_renderer_,
+              ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget));
   importer_->ReleaseBufferCollection(collection_id, BufferCollectionUsage::kRenderTarget);
 }
 

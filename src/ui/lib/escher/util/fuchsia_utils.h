@@ -9,7 +9,7 @@
 #error "This file is Fuchsia-only."
 #endif
 
-#include <fuchsia/sysmem/cpp/fidl.h>
+#include <fidl/fuchsia.images2/cpp/fidl.h>
 #include <lib/zx/event.h>
 #include <lib/zx/vmo.h>
 
@@ -46,9 +46,6 @@ zx::vmo ExportMemoryAsVmo(escher::Escher* escher, const escher::GpuMemPtr& mem);
 std::pair<escher::GpuMemPtr, escher::ImagePtr> GenerateExportableMemImage(
     vk::Device device, escher::ResourceManager* resource_manager,
     const escher::ImageInfo& image_info);
-
-// Converts sysmem pixel format to equivalent vk::Format.
-vk::Format SysmemPixelFormatTypeToVkFormat(fuchsia::sysmem::PixelFormatType pixel_format);
 
 // Given a VkImageCreateInfo with a specific format, this returns the default
 // VkImageFormatConstraintsInfoFUCHSIA which could be used in
@@ -92,8 +89,9 @@ struct ImageConstraintsInfo {
 ImageConstraintsInfo GetDefaultImageConstraintsInfo(const vk::ImageCreateInfo& create_info,
                                                     bool allow_protected_memory = false);
 
-// Converts sysmem ColorSpace enum to Escher ColorSpace enum.
-ColorSpace FromSysmemColorSpace(fuchsia::sysmem::ColorSpaceType sysmem_color_space);
+// Converts a `fuchsia_images2::ColorSpace` enum to an Escher `ColorSpace` enum, returning
+// `ColorSpace::kInvalid` for unknown ordinals.
+ColorSpace FromSysmemColorSpace(fuchsia_images2::ColorSpace sysmem_color_space);
 
 }  // namespace escher
 

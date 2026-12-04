@@ -4,7 +4,6 @@
 
 #include "src/ui/scenic/lib/flatland/renderer/vk_renderer.h"
 
-#include <fuchsia/sysmem/cpp/fidl.h>
 #include <lib/async/cpp/wait.h>
 #include <lib/async/default.h>
 #include <lib/fit/defer.h>
@@ -523,7 +522,7 @@ fit::result<ImportImageError, std::unique_ptr<Renderer::GpuImage>> VkRenderer::C
                                                 : vk::MemoryPropertyFlagBits::eDeviceLocal;
   escher_image_info.is_external = true;
   escher_image_info.color_space = escher::FromSysmemColorSpace(
-      static_cast<fuchsia::sysmem::ColorSpaceType>(properties.sysmemColorSpaceIndex.colorSpace));
+      static_cast<fuchsia_images2::ColorSpace>(properties.sysmemColorSpaceIndex.colorSpace));
 
   destroy_image_on_error.cancel();
   return fit::ok(std::make_unique<VkGpuImage>(vk_device_, metadata.identifier, main_dispatcher_,
@@ -1015,7 +1014,7 @@ escher::ImagePtr VkRenderer::ExtractImage(const allocation::ImageMetadata& metad
   }
   escher_image_info.is_external = true;
   escher_image_info.color_space = escher::FromSysmemColorSpace(
-      static_cast<fuchsia::sysmem::ColorSpaceType>(properties.sysmemColorSpaceIndex.colorSpace));
+      static_cast<fuchsia_images2::ColorSpace>(properties.sysmemColorSpaceIndex.colorSpace));
   // TODO(https://fxbug.dev/580156981): Bind memory directly and adopt via AdoptBoundVkImage().
   return escher::impl::NaiveImage::AdoptVkImage(escher_->resource_recycler(), escher_image_info,
                                                 image, std::move(gpu_mem),
