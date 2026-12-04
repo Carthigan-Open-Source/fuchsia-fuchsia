@@ -1998,6 +1998,15 @@ pub const EPOLL_CTL_ADD: u32 = 1;
 pub const EPOLL_CTL_DEL: u32 = 2;
 pub const EPOLL_CTL_MOD: u32 = 3;
 pub const EPOLL_IOC_TYPE: u32 = 138;
+pub const F2FS_IOCTL_MAGIC: u32 = 245;
+pub const F2FS_GOING_DOWN_FULLSYNC: u32 = 0;
+pub const F2FS_GOING_DOWN_METASYNC: u32 = 1;
+pub const F2FS_GOING_DOWN_NOSYNC: u32 = 2;
+pub const F2FS_GOING_DOWN_METAFLUSH: u32 = 3;
+pub const F2FS_GOING_DOWN_NEED_FSCK: u32 = 4;
+pub const F2FS_TRIM_FILE_DISCARD: u32 = 1;
+pub const F2FS_TRIM_FILE_ZEROOUT: u32 = 2;
+pub const F2FS_TRIM_FILE_MASK: u32 = 3;
 pub const POSIX_FADV_NORMAL: u32 = 0;
 pub const POSIX_FADV_RANDOM: u32 = 1;
 pub const POSIX_FADV_SEQUENTIAL: u32 = 2;
@@ -6823,6 +6832,7 @@ pub const SPLICE_F_MOVE: u32 = 1;
 pub const SPLICE_F_NONBLOCK: u32 = 2;
 pub const SPLICE_F_MORE: u32 = 4;
 pub const SPLICE_F_GIFT: u32 = 8;
+pub const F2FS_FEATURE_ATOMIC_WRITE: u32 = 4;
 pub type size_t = crate::types::c_ulong;
 pub type wchar_t = crate::types::c_int;
 #[repr(C)]
@@ -8577,6 +8587,48 @@ pub struct epoll_params {
     pub busy_poll_budget: __u16,
     pub prefer_busy_poll: __u8,
     pub __pad: __u8,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct f2fs_gc_range {
+    pub sync: __u32,
+    pub __bindgen_padding_0: [u8; 4usize],
+    pub start: __u64,
+    pub len: __u64,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct f2fs_defragment {
+    pub start: __u64,
+    pub len: __u64,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct f2fs_move_range {
+    pub dst_fd: __u32,
+    pub __bindgen_padding_0: [u8; 4usize],
+    pub pos_in: __u64,
+    pub pos_out: __u64,
+    pub len: __u64,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct f2fs_flush_device {
+    pub dev_num: __u32,
+    pub segments: __u32,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct f2fs_sectrim_range {
+    pub start: __u64,
+    pub len: __u64,
+    pub flags: __u64,
+}
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
+pub struct f2fs_comp_option {
+    pub algorithm: __u8,
+    pub log_cluster_size: __u8,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
@@ -25214,6 +25266,10 @@ pub const USBDEVFS_GET_SPEED: __u32 = 21791;
 pub const USBDEVFS_FORBID_SUSPEND: __u32 = 21793;
 pub const USBDEVFS_ALLOW_SUSPEND: __u32 = 21794;
 pub const USBDEVFS_WAIT_FOR_RESUME: __u32 = 21795;
+pub const F2FS_IOC_START_ATOMIC_WRITE: __u32 = 62721;
+pub const F2FS_IOC_COMMIT_ATOMIC_WRITE: __u32 = 62722;
+pub const F2FS_IOC_ABORT_ATOMIC_WRITE: __u32 = 62725;
+pub const F2FS_IOC_GET_FEATURES: __u32 = 2147808524;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone, IntoBytes, FromBytes, KnownLayout, Immutable)]
 pub struct xt_match {
@@ -25319,6 +25375,7 @@ pub struct xt_target {
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/elf.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/errno.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/eventpoll.h |
+//    //third_party/android/platform/bionic/libc/kernel/uapi/linux/f2fs.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/fadvise.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/falloc.h |
 //    //third_party/android/platform/bionic/libc/kernel/uapi/linux/fb.h |

@@ -30,6 +30,7 @@
 #include <linux/elf.h>
 #include <linux/errno.h>
 #include <linux/eventpoll.h>
+#include <linux/f2fs.h>
 #include <linux/fadvise.h>
 #include <linux/falloc.h>
 #include <linux/fb.h>
