@@ -12,7 +12,7 @@ use crate::object_handle::{
 use crate::object_store::extent_record::{ExtentMode, ExtentValue};
 use crate::object_store::object_manager::ObjectManager;
 use crate::object_store::object_record::{
-    AttributeKey, ObjectItem, ObjectKey, ObjectKeyData, ObjectValue, Timestamp,
+    AttributeKey, FsverityMetadata, ObjectItem, ObjectKey, ObjectKeyData, ObjectValue, Timestamp,
 };
 use crate::object_store::store_object_handle::{MaybeChecksums, NeedsTrim};
 use crate::object_store::transaction::{
@@ -43,7 +43,7 @@ use storage_units::BlockSize;
 mod allocated_ranges;
 pub use allocated_ranges::{AllocatedRanges, RangeType};
 mod fsverity;
-pub use fsverity::FsverityStateInner;
+pub use fsverity::FsverityDriverInfo;
 
 /// How much data each transaction will cover when writing an attribute across batches. Pulled from
 /// `FLUSH_BATCH_SIZE` in paged_object_handle.rs.
@@ -104,8 +104,7 @@ impl FileExtent {
 pub enum DataObjectState {
     Standard(AllocatedRanges),
     VerityStarted(AllocatedRanges),
-    VerityPending(AllocatedRanges, FsverityStateInner),
-    Verity(FsverityStateInner),
+    Verity(FsverityMetadata),
 }
 
 #[derive(Debug, Default)]
@@ -1597,7 +1596,21 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
         let layer_set = tree.layer_set();
         let mut merger = layer_set.merger();
         let stream = self.handle.extent_stream(&mut merger, self.attribute_id()).await?;
-        let extents: Vec<FileExtent> = stream.try_collect().await?;
+        let extents: Vec<FileExtent> = stream
+            .try_filter_map(|(logical_range, extent_value)| async move {
+                match extent_value {
+                    ExtentValue::Some { device_offset, .. } => {
+                        let len = logical_range.end - logical_range.start;
+                        Ok(Some(FileExtent::new(
+                            logical_range.start,
+                            device_offset..device_offset + len,
+                        )?))
+                    }
+                    ExtentValue::None => Ok(None),
+                }
+            })
+            .try_collect()
+            .await?;
         Ok(extents)
     }
 
@@ -1669,8 +1682,10 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
     ///
     /// Returns the number of bytes read up to the object's size (or 0 if `offset >= size`). Holes/
     /// sparse extents within the read range are zero-filled. Callers should not make any
-    /// assumptions about the contents of the buffer past the returned read amount. If this is a
-    /// verified file (fs-verity), the data is validated against the Merkle tree before returning.
+    /// assumptions about the contents of the buffer past the returned read amount.
+    ///
+    /// Note: For fs-verity files, this reads raw file data without Merkle tree verification
+    /// (verification is performed by the block mapping driver).
     async fn read_aligned_locked(
         &self,
         offset: u64,
@@ -1709,9 +1724,6 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
                 guard,
             )
             .await?;
-        if self.is_verified_file() {
-            self.verify_data(offset as usize, buf.subslice(0..length).as_ptr_slice())?;
-        }
         Ok(length)
     }
 
@@ -1722,9 +1734,6 @@ impl<S: LocalHandleOwner> DataObjectHandle<S> {
     /// Returns the number of bytes read. If `offset >= size`, returns 0. Holes/sparse extents
     /// within the read range are zero-filled. Callers should not make any assumptions about the
     /// contents of the buffer past the returned read amount.
-    ///
-    /// If the object is a verified file (fs-verity), the read data is validated against the Merkle
-    /// tree before returning.
     ///
     /// This is an inherent version of the `ReadObjectHandle::read_aligned` trait method which
     /// avoids boxing the returned `Future`.
@@ -1792,7 +1801,10 @@ impl<S: LocalHandleOwner> AssociatedObject for DataObjectHandle<S> {
                 }
             }
             Mutation::ObjectStore(ObjectStoreMutation {
-                item: ObjectItem { value: ObjectValue::VerifiedAttribute { size, .. }, .. },
+                item:
+                    ObjectItem {
+                        value: ObjectValue::VerifiedAttribute { size, fsverity_metadata }, ..
+                    },
                 ..
             }) => {
                 debug_assert_eq!(
@@ -1800,7 +1812,7 @@ impl<S: LocalHandleOwner> AssociatedObject for DataObjectHandle<S> {
                     *size,
                     "size should be set when verity is enabled and must not change"
                 );
-                self.finalize_fsverity_state()
+                self.finalize_fsverity_state(fsverity_metadata.clone());
             }
             Mutation::ObjectStore(ObjectStoreMutation {
                 item:

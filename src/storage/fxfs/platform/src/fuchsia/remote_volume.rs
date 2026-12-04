@@ -336,7 +336,7 @@ impl vfs::node::Node for RemoteVmo {
         let (verification_options, root_hash) = if requested_attributes.intersects(
             fio::NodeAttributesQuery::OPTIONS.union(fio::NodeAttributesQuery::ROOT_HASH),
         ) {
-            self.handle.uncached_handle().get_descriptor().unzip()
+            self.handle.uncached_handle().get_descriptor().await.map_err(map_to_status)?.unzip()
         } else {
             (None, None)
         };

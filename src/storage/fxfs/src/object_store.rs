@@ -26,7 +26,7 @@ mod tree_cache;
 pub mod volume;
 
 pub use data_object_handle::{
-    DataObjectHandle, DataObjectState, DirectWriter, FileExtent, FsverityStateInner, RangeType,
+    DataObjectHandle, DataObjectState, DirectWriter, FileExtent, FsverityDriverInfo, RangeType,
 };
 pub use directory::{Directory, MAX_INLINE_SYMLINK_SIZE};
 pub use key_manager::KeyManager;
@@ -35,8 +35,8 @@ pub use object_record::{
     ObjectDescriptor, PosixAttributes, Timestamp,
 };
 pub use store_object_handle::{
-    MAX_INLINE_XATTR_SIZE, MAX_XATTR_VALUE_SIZE, SetExtendedAttributeMode, StoreObjectHandle,
-    enable_watchdog_backtrace,
+    FxfsDataKey, MAX_INLINE_XATTR_SIZE, MAX_XATTR_VALUE_SIZE, SetExtendedAttributeMode,
+    StoreObjectHandle, enable_watchdog_backtrace,
 };
 
 use crate::errors::FxfsError;
@@ -244,9 +244,6 @@ pub struct HandleOptions {
     /// stored in the extent records.  Checksums are still recorded in the journal when barriers
     /// are disabled, since they are required to detect torn writes during replay.
     pub skip_checksums: bool,
-    /// If true, any files using fsverity will not attempt to perform any verification. This is
-    /// useful to open an object without the correct encryption keys to look at the metadata.
-    pub skip_fsverity: bool,
 }
 
 /// Parameters for encrypting a newly created object.
@@ -1269,9 +1266,7 @@ impl ObjectStore {
         let (size, track_overwrite_extents) = match value {
             ObjectValue::Attribute { size, has_overwrite_extents } => (size, has_overwrite_extents),
             ObjectValue::VerifiedAttribute { size, fsverity_metadata } => {
-                if !options.skip_fsverity {
-                    fsverity_descriptor = Some(fsverity_metadata);
-                }
+                fsverity_descriptor = Some(fsverity_metadata);
                 // We only track the overwrite extents in memory for writes, reads handle them
                 // implicitly, which means verified files (where the data won't change anymore)
                 // don't need to track them.
@@ -1352,10 +1347,7 @@ impl ObjectStore {
             &overwrite_ranges,
         );
         if let Some(descriptor) = fsverity_descriptor {
-            data_object_handle
-                .set_fsverity_state_some(descriptor)
-                .await
-                .context("Invalid or mismatched merkle tree")?;
+            data_object_handle.set_fsverity_state(descriptor);
         }
         Ok(data_object_handle)
     }

@@ -789,15 +789,10 @@ pub async fn verify(
                     stack.push((entry.ino, dir));
                 }
                 FileType::RegularFile => {
-                    let handle = ObjectStore::open_object(
-                        &dir.owner(),
-                        object_id,
-                        // Don't attempt to check verity settings if we're not checking contents.
-                        // We need encryption keys to check contents, but also to open verity files.
-                        HandleOptions { skip_fsverity: !check_file_contents, ..Default::default() },
-                    )
-                    .await
-                    .context("open object")?;
+                    let handle =
+                        ObjectStore::open_object(&dir.owner(), object_id, HandleOptions::default())
+                            .await
+                            .context("open object")?;
 
                     for xattr in &inode.xattr {
                         match xattr.index {
@@ -897,8 +892,11 @@ pub async fn verify(
                         // be done with encryption keys, so only include when checking file
                         // contents.
                         if inode.header.advise_flags.contains(AdviseFlags::Verity) {
-                            let (fxfs_descriptor, fxfs_root) =
-                                handle.get_descriptor().with_context(|| {
+                            let (fxfs_descriptor, fxfs_root) = handle
+                                .get_descriptor()
+                                .await
+                                .context("read fxfs verity descriptor")?
+                                .with_context(|| {
                                     format!("fsverity on f2fs but not fxfs for ino {object_id}")
                                 })?;
                             let extent = inode
