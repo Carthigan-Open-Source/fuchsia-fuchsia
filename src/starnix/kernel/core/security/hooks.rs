@@ -2630,7 +2630,7 @@ mod tests {
         create_task, create_task_with_security_context, spawn_kernel_and_run,
         spawn_kernel_with_features_and_run, spawn_kernel_with_selinux_and_run,
     };
-    use crate::vfs::FdNumber;
+    use crate::vfs::{FdNumber, Mount, MountInfo, WhatToMount};
     use linux_uapi::{XATTR_NAME_CAPS, XATTR_NAME_SELINUX};
     use selinux::InitialSid;
     use starnix_uapi::auth::{
@@ -2639,6 +2639,7 @@ mod tests {
     };
     use starnix_uapi::file_mode::mode;
     use starnix_uapi::gid_t;
+    use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::signals::SIGTERM;
     use std::ffi::CString;
     use std::sync::atomic::Ordering;
@@ -3215,6 +3216,103 @@ mod tests {
             assert_eq!(
                 node.remove_xattr(current_task, mount, XATTR_NAME_SELINUX.to_bytes().into()),
                 error!(EACCES)
+            );
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn set_and_remove_selinux_xattr_fail_on_readonly_mount() {
+        spawn_kernel_with_selinux_hooks_test_policy_and_run(|current_task, security_server| {
+            let expected_sid = security_server
+                .security_context_to_sid(VALID_SECURITY_CONTEXT.into())
+                .expect("no SID for VALID_SECURITY_CONTEXT");
+            let node = &testing::create_test_file(current_task).entry.node;
+            let rw_mount = &current_task.fs().root().mount;
+
+            node.set_xattr(
+                current_task,
+                rw_mount,
+                XATTR_NAME_SELINUX.to_bytes().into(),
+                VALID_SECURITY_CONTEXT,
+                XattrOp::Set,
+            )
+            .expect("initial set_xattr(security.selinux)");
+            assert_eq!(Some(expected_sid), selinux_hooks::get_cached_sid(node));
+
+            let ro_mount: MountInfo = {
+                let mounts_guard = current_task.kernel().mounts_lock();
+                Some(
+                    Mount::new(&mounts_guard, WhatToMount::Fs(node.fs()), MountpointFlags::RDONLY)
+                        .expect("create read-only mount"),
+                )
+                .into()
+            };
+
+            // Privileged task cannot set or remove security.selinux on a read-only mount.
+            assert_eq!(
+                node.set_xattr(
+                    current_task,
+                    &ro_mount,
+                    XATTR_NAME_SELINUX.to_bytes().into(),
+                    DIFFERENT_VALID_SECURITY_CONTEXT,
+                    XattrOp::Set,
+                ),
+                error!(EROFS)
+            );
+            assert_eq!(
+                node.remove_xattr(current_task, &ro_mount, XATTR_NAME_SELINUX.to_bytes().into()),
+                error!(EROFS)
+            );
+
+            // Unprivileged non-owner task without capabilities gets EROFS on the read-only mount
+            // rather than the EPERM/EACCES it gets on the writable mount.
+            let mut creds = Credentials::with_ids(1, 1);
+            creds.security_state = current_task.current_creds().security_state.clone();
+            current_task.set_creds(creds);
+            assert_eq!(
+                node.set_xattr(
+                    current_task,
+                    rw_mount,
+                    XATTR_NAME_SELINUX.to_bytes().into(),
+                    DIFFERENT_VALID_SECURITY_CONTEXT,
+                    XattrOp::Set,
+                ),
+                error!(EPERM)
+            );
+            assert_eq!(
+                node.remove_xattr(current_task, rw_mount, XATTR_NAME_SELINUX.to_bytes().into()),
+                error!(EACCES)
+            );
+            assert_eq!(
+                node.set_xattr(
+                    current_task,
+                    &ro_mount,
+                    XATTR_NAME_SELINUX.to_bytes().into(),
+                    DIFFERENT_VALID_SECURITY_CONTEXT,
+                    XattrOp::Set,
+                ),
+                error!(EROFS)
+            );
+            assert_eq!(
+                node.remove_xattr(current_task, &ro_mount, XATTR_NAME_SELINUX.to_bytes().into()),
+                error!(EROFS)
+            );
+
+            // Both the cached SID and stored security.selinux xattr remain unchanged.
+            assert_eq!(Some(expected_sid), selinux_hooks::get_cached_sid(node));
+            assert_eq!(
+                fs_node_getsecurity(current_task, node, XATTR_NAME_SELINUX.to_bytes().into(), 4096),
+                Ok(ValueOrSize::Value(VALID_SECURITY_CONTEXT_WITH_NUL.into()))
+            );
+            assert_eq!(
+                node.ops().get_xattr(
+                    node,
+                    current_task,
+                    XATTR_NAME_SELINUX.to_bytes().into(),
+                    4096
+                ),
+                Ok(ValueOrSize::Value(VALID_SECURITY_CONTEXT.into()))
             );
         })
         .await;

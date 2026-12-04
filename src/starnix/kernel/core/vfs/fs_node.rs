@@ -2729,6 +2729,8 @@ impl FsNode {
         value: &[u8],
         op: XattrOp,
     ) -> Result<(), Errno> {
+        mount.check_readonly_filesystem()?;
+
         // Perform discretionary capability & access checks appropriate to the xattr prefix.
         self.check_xattr_access(current_task, mount, name, Access::WRITE)?;
 
@@ -2742,7 +2744,7 @@ impl FsNode {
             // request, or to delegate to `FsNodeOps::set_xattr()`.
             security::fs_node_setsecurity(current_task, self, name, value, op)
         } else {
-            // If the attribute is outside security.*, delegate the read to the `FsNodeOps`.
+            // If the attribute is outside security.*, delegate the write to the `FsNodeOps`.
             self.ops().set_xattr(self, current_task, name, value, op)
         }
     }
@@ -2753,6 +2755,8 @@ impl FsNode {
         mount: &MountInfo,
         name: &FsStr,
     ) -> Result<(), Errno> {
+        mount.check_readonly_filesystem()?;
+
         // Perform discretionary capability & access checks appropriate to the xattr prefix.
         self.check_xattr_access(current_task, mount, name, Access::WRITE)?;
 
@@ -3133,9 +3137,17 @@ mod tests {
     use crate::device::mem::mem_device_init;
     use crate::testing::*;
     use crate::vfs::buffers::VecOutputBuffer;
-    use crate::vfs::{CacheMode, FileSystemOps, FileSystemOptions};
-    use starnix_uapi::auth::Credentials;
+    use crate::vfs::{CacheMode, FileSystemOps, FileSystemOptions, Mount, WhatToMount};
+    use linux_uapi::{
+        VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_REVISION_2, XATTR_NAME_SELINUX, vfs_cap_data,
+        vfs_cap_data__bindgen_ty_1,
+    };
+    use starnix_uapi::auth::{
+        CAP_NET_BIND_SERVICE, CAP_NET_RAW, CAP_SETFCAP, Capabilities, Credentials,
+    };
     use starnix_uapi::file_mode::mode;
+    use starnix_uapi::mount_flags::MountpointFlags;
+    use zerocopy::IntoBytes;
 
     #[::fuchsia::test]
     async fn open_device_file() {
@@ -3469,6 +3481,106 @@ mod tests {
                 node.get_xattr(&current_task, &MountInfo::detached(), "security.name".into(), 4096),
                 Ok(ValueOrSize::Value(b"security_label"[..].into()))
             );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn set_and_remove_xattr_fail_on_readonly_mount() {
+        spawn_kernel_and_run(async |current_task| {
+            let root = current_task.fs().root();
+            let node = &root
+                .create_node(&current_task, "foo".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create_node")
+                .entry
+                .node;
+            let rw_mount = &root.mount;
+
+            let make_v2_file_cap = |cap: Capabilities| {
+                let (permitted_low, permitted_high) = cap.as_abi_v3();
+                vfs_cap_data {
+                    magic_etc: (VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE).to_le(),
+                    data: [
+                        vfs_cap_data__bindgen_ty_1 {
+                            permitted: permitted_low.to_le(),
+                            inheritable: 0,
+                        },
+                        vfs_cap_data__bindgen_ty_1 {
+                            permitted: permitted_high.to_le(),
+                            inheritable: 0,
+                        },
+                    ],
+                }
+            };
+            let initial_cap_data = make_v2_file_cap(CAP_NET_BIND_SERVICE);
+            let new_cap_data = make_v2_file_cap(CAP_NET_RAW);
+            let initial_cap_bytes = initial_cap_data.as_bytes();
+            let new_cap_bytes = new_cap_data.as_bytes();
+
+            // Populate extended attributes while writable.
+            let initial_attrs: [(&FsStr, &[u8]); 6] = [
+                ("user.test".into(), b"user_orig"),
+                ("trusted.test".into(), b"trusted_orig"),
+                ("system.test".into(), b"system_orig"),
+                (XATTR_NAME_CAPS.to_bytes().into(), initial_cap_bytes),
+                (XATTR_NAME_SELINUX.to_bytes().into(), b"u:object_r:unlabeled:s0"),
+                ("security.custom".into(), b"security_orig"),
+            ];
+            for (name, value) in initial_attrs {
+                node.set_xattr(&current_task, rw_mount, name, value, XattrOp::Create)
+                    .expect("initial set_xattr");
+            }
+
+            let ro_mount: MountInfo = {
+                let mounts_guard = current_task.kernel().mounts_lock();
+                Some(
+                    Mount::new(&mounts_guard, WhatToMount::Fs(node.fs()), MountpointFlags::RDONLY)
+                        .expect("create read-only mount"),
+                )
+                .into()
+            };
+
+            let all_attrs: [(&FsStr, &[u8]); 8] = [
+                ("user.test".into(), b"user_new"),
+                ("trusted.test".into(), b"trusted_new"),
+                ("system.test".into(), b"system_new"),
+                (XATTR_NAME_CAPS.to_bytes().into(), new_cap_bytes),
+                (XATTR_NAME_SELINUX.to_bytes().into(), b"u:object_r:new_t:s0"),
+                ("security.custom".into(), b"security_new"),
+                ("unknown.attr".into(), b"unknown_val"),
+                ("user.".into(), b"empty_suffix"),
+            ];
+
+            let root_creds = Credentials::with_ids(0, 0);
+            let mut setfcap_only_creds = Credentials::with_ids(1, 1);
+            setfcap_only_creds.cap_effective = CAP_SETFCAP.into();
+            let unprivileged_creds = Credentials::with_ids(1, 1);
+
+            for creds in [root_creds, setfcap_only_creds, unprivileged_creds] {
+                current_task.set_creds(creds);
+                for (name, value) in all_attrs {
+                    assert_eq!(
+                        node.set_xattr(&current_task, &ro_mount, name, value, XattrOp::Set),
+                        error!(EROFS),
+                        "set_xattr({name:?}) should fail with EROFS"
+                    );
+                    assert_eq!(
+                        node.remove_xattr(&current_task, &ro_mount, name),
+                        error!(EROFS),
+                        "remove_xattr({name:?}) should fail with EROFS"
+                    );
+                }
+            }
+
+            // Reading attributes on the read-only mount still succeeds with unchanged values.
+            current_task.set_creds(Credentials::with_ids(0, 0));
+            for (name, expected) in initial_attrs {
+                assert_eq!(
+                    node.get_xattr(&current_task, &ro_mount, name, 4096),
+                    Ok(ValueOrSize::Value(expected.into())),
+                    "get_xattr({name:?}) value changed after EROFS mutations"
+                );
+            }
         })
         .await;
     }

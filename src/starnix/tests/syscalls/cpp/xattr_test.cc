@@ -2,12 +2,18 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <endian.h>
 #include <fcntl.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include <cstdint>
+#include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <fbl/unique_fd.h>
@@ -23,6 +29,15 @@
 namespace {
 
 constexpr char kAttrName[] = "user.test";
+
+bool IsSelinuxEnabled() {
+  if (access("/sys/fs/selinux/enforce", F_OK) == 0) {
+    return true;
+  }
+  test_helper::ScopedTempDir selinuxfs_dir;
+  return test_helper::ScopedMount::Mount("none", selinuxfs_dir.path(), "selinuxfs", 0, nullptr)
+      .is_ok();
+}
 
 class XattrTest : public ::testing::Test {
  protected:
@@ -126,10 +141,7 @@ TEST_F(XattrTest, SetxattrNameLengthLimits) {
 }
 
 TEST_F(XattrTest, SecuritySelinuxRequiresCapSysAdminWhenSelinuxDisabled) {
-  test_helper::ScopedTempDir selinuxfs_dir;
-  if (access("/sys/fs/selinux/enforce", F_OK) == 0 ||
-      test_helper::ScopedMount::Mount("none", selinuxfs_dir.path(), "selinuxfs", 0, nullptr)
-          .is_ok()) {
+  if (IsSelinuxEnabled()) {
     GTEST_SKIP() << "Requires SELinux to be disabled in the kernel.";
   }
 
@@ -162,6 +174,19 @@ TEST_F(XattrTest, SecuritySelinuxRequiresCapSysAdminWhenSelinuxDisabled) {
   EXPECT_THAT(removexattr(path().c_str(), kSelinuxAttr), SyscallSucceeds());
 }
 
+void ExpectSetAndRemoveFailWithErrno(int fd, const std::string& path, const char* name,
+                                     int expected_errno) {
+  SCOPED_TRACE(path);
+  SCOPED_TRACE(name);
+  EXPECT_THAT(setxattr(path.c_str(), name, "v", 1, 0), SyscallFailsWithErrno(expected_errno));
+  EXPECT_THAT(fsetxattr(fd, name, "v", 1, 0), SyscallFailsWithErrno(expected_errno));
+  EXPECT_THAT(lsetxattr(path.c_str(), name, "v", 1, 0), SyscallFailsWithErrno(expected_errno));
+
+  EXPECT_THAT(removexattr(path.c_str(), name), SyscallFailsWithErrno(expected_errno));
+  EXPECT_THAT(fremovexattr(fd, name), SyscallFailsWithErrno(expected_errno));
+  EXPECT_THAT(lremovexattr(path.c_str(), name), SyscallFailsWithErrno(expected_errno));
+}
+
 void ExpectAllXattrOpsFailWithErrno(int fd, const std::string& path, const char* name,
                                     int expected_errno) {
   SCOPED_TRACE(name);
@@ -172,13 +197,7 @@ void ExpectAllXattrOpsFailWithErrno(int fd, const std::string& path, const char*
   EXPECT_THAT(lgetxattr(path.c_str(), name, buf, sizeof(buf)),
               SyscallFailsWithErrno(expected_errno));
 
-  EXPECT_THAT(setxattr(path.c_str(), name, "v", 1, 0), SyscallFailsWithErrno(expected_errno));
-  EXPECT_THAT(fsetxattr(fd, name, "v", 1, 0), SyscallFailsWithErrno(expected_errno));
-  EXPECT_THAT(lsetxattr(path.c_str(), name, "v", 1, 0), SyscallFailsWithErrno(expected_errno));
-
-  EXPECT_THAT(removexattr(path.c_str(), name), SyscallFailsWithErrno(expected_errno));
-  EXPECT_THAT(fremovexattr(fd, name), SyscallFailsWithErrno(expected_errno));
-  EXPECT_THAT(lremovexattr(path.c_str(), name), SyscallFailsWithErrno(expected_errno));
+  ExpectSetAndRemoveFailWithErrno(fd, path, name, expected_errno);
 }
 
 void DropXattrAccessCapabilities() {
@@ -235,25 +254,476 @@ INSTANTIATE_TEST_SUITE_P(
                     XattrInvalidNameParam{"EmptySuffixUserPrefix", "user.", EINVAL}),
     [](const testing::TestParamInfo<XattrInvalidNameParam>& info) { return info.param.test_name; });
 
-TEST_F(XattrTest, RemovexattrOnFifo) {
-  std::string fifo_path = dir() + "/xattr_test_fifo";
+vfs_cap_data MakeV2FileCap(uint64_t permitted) {
+  vfs_cap_data data{};
+  data.magic_etc = htole32(static_cast<uint32_t>(VFS_CAP_REVISION_2) |
+                           static_cast<uint32_t>(VFS_CAP_FLAGS_EFFECTIVE));
+  data.data[0].permitted = htole32(static_cast<uint32_t>(permitted & 0xffffffffu));
+  data.data[1].permitted = htole32(static_cast<uint32_t>(permitted >> 32u));
+  return data;
+}
+
+void ExpectGetxattrEquals(const std::string& path, const char* name, const void* expected,
+                          size_t expected_size) {
+  SCOPED_TRACE(name);
+  std::vector<char> buf(expected_size + 16);
+  ASSERT_THAT(getxattr(path.c_str(), name, buf.data(), buf.size()),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(expected_size)));
+  EXPECT_EQ(std::memcmp(buf.data(), expected, expected_size), 0);
+}
+
+void ExpectSetAndRemoveFailWithErofs(int fd, const std::string& path, const char* name,
+                                     const void* value, size_t size) {
+  SCOPED_TRACE(path);
+  SCOPED_TRACE(name);
+  EXPECT_THAT(setxattr(path.c_str(), name, value, size, 0), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(setxattr(path.c_str(), name, value, size, XATTR_CREATE),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(setxattr(path.c_str(), name, value, size, XATTR_REPLACE),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(fsetxattr(fd, name, value, size, 0), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(lsetxattr(path.c_str(), name, value, size, 0), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(removexattr(path.c_str(), name), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(fremovexattr(fd, name), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(lremovexattr(path.c_str(), name), SyscallFailsWithErrno(EROFS));
+}
+
+TEST_F(XattrTest, SpecialFileXattrAccessAndErrorOrdering) {
+  std::vector<std::pair<std::string, fbl::unique_fd>> special_files;
+
+  std::string fifo_path = dir() + "/fifo";
   ASSERT_THAT(mkfifo(fifo_path.c_str(), 0644), SyscallSucceeds());
+  fbl::unique_fd fifo_fd(open(fifo_path.c_str(), O_RDONLY | O_NONBLOCK));
+  ASSERT_TRUE(fifo_fd.is_valid()) << strerror(errno);
+  special_files.emplace_back(fifo_path, std::move(fifo_fd));
 
-  // With CAP_SYS_ADMIN, trusted.* xattrs can be set and removed on a FIFO.
-  constexpr char kTrustedAttr[] = "trusted.test";
-  ASSERT_THAT(setxattr(fifo_path.c_str(), kTrustedAttr, "val", 3, 0), SyscallSucceeds());
-  EXPECT_THAT(removexattr(fifo_path.c_str(), kTrustedAttr), SyscallSucceeds());
-  char buf[16];
-  EXPECT_THAT(getxattr(fifo_path.c_str(), kTrustedAttr, buf, sizeof(buf)),
-              SyscallFailsWithErrno(ENODATA));
+  std::string chr_path = dir() + "/chr";
+  if (mknod(chr_path.c_str(), S_IFCHR | 0644, makedev(1, 3)) == 0) {
+    fbl::unique_fd chr_fd(open(chr_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(chr_fd.is_valid()) << strerror(errno);
+    special_files.emplace_back(chr_path, std::move(chr_fd));
+  } else {
+    ASSERT_FALSE(test_helper::IsStarnix())
+        << "mknod(S_IFCHR) unexpectedly failed on Starnix: " << strerror(errno);
+    ASSERT_EQ(errno, EPERM) << strerror(errno);
+  }
 
-  // user.* xattrs remain disallowed on FIFOs with EPERM.
-  EXPECT_THAT(removexattr(fifo_path.c_str(), kAttrName), SyscallFailsWithErrno(EPERM));
+  for (const auto& [special_path, special_fd] : special_files) {
+    SCOPED_TRACE(special_path);
 
-  // Empty name fails with ERANGE before prefix/type checks.
-  EXPECT_THAT(removexattr(fifo_path.c_str(), ""), SyscallFailsWithErrno(ERANGE));
+    // Empty name returns ERANGE before special-file user.* EPERM checks.
+    ExpectSetAndRemoveFailWithErrno(special_fd.get(), special_path, "", ERANGE);
 
-  EXPECT_THAT(unlink(fifo_path.c_str()), SyscallSucceeds());
+    // user.* is rejected with EPERM on special files per xattr(7).
+    ExpectSetAndRemoveFailWithErrno(special_fd.get(), special_path, kAttrName, EPERM);
+
+    // Non-user.* namespaces remain writable and removable on writable special files.
+    for (const char* name : {"security.custom", "trusted.test"}) {
+      SCOPED_TRACE(name);
+      char buf[16];
+      EXPECT_THAT(removexattr(special_path.c_str(), name), SyscallFailsWithErrno(ENODATA));
+      EXPECT_THAT(fremovexattr(special_fd.get(), name), SyscallFailsWithErrno(ENODATA));
+      EXPECT_THAT(lremovexattr(special_path.c_str(), name), SyscallFailsWithErrno(ENODATA));
+
+      ASSERT_THAT(setxattr(special_path.c_str(), name, "v1", 2, 0), SyscallSucceeds());
+      EXPECT_THAT(removexattr(special_path.c_str(), name), SyscallSucceeds());
+      EXPECT_THAT(getxattr(special_path.c_str(), name, buf, sizeof(buf)),
+                  SyscallFailsWithErrno(ENODATA));
+
+      ASSERT_THAT(fsetxattr(special_fd.get(), name, "v2", 2, 0), SyscallSucceeds());
+      EXPECT_THAT(fremovexattr(special_fd.get(), name), SyscallSucceeds());
+      EXPECT_THAT(fgetxattr(special_fd.get(), name, buf, sizeof(buf)),
+                  SyscallFailsWithErrno(ENODATA));
+
+      ASSERT_THAT(lsetxattr(special_path.c_str(), name, "v3", 2, 0), SyscallSucceeds());
+      EXPECT_THAT(lremovexattr(special_path.c_str(), name), SyscallSucceeds());
+      EXPECT_THAT(lgetxattr(special_path.c_str(), name, buf, sizeof(buf)),
+                  SyscallFailsWithErrno(ENODATA));
+
+      EXPECT_THAT(removexattr(special_path.c_str(), name), SyscallFailsWithErrno(ENODATA));
+    }
+  }
+}
+
+enum class ReadOnlyMountKind : uint8_t {
+  kRemountedTmpfs,
+  kReadOnlyBindMount,
+  kReadOnlyOverlayFs,
+};
+
+const char* ReadOnlyMountKindName(const testing::TestParamInfo<ReadOnlyMountKind>& info) {
+  switch (info.param) {
+    case ReadOnlyMountKind::kRemountedTmpfs:
+      return "RemountedTmpfs";
+    case ReadOnlyMountKind::kReadOnlyBindMount:
+      return "ReadOnlyBindMount";
+    case ReadOnlyMountKind::kReadOnlyOverlayFs:
+      return "ReadOnlyOverlayFs";
+  }
+}
+
+class XattrReadOnlyMountTest : public ::testing::TestWithParam<ReadOnlyMountKind> {
+ protected:
+  static constexpr uid_t kOwnerUid = 12345;
+  static constexpr gid_t kOwnerGid = 12345;
+  static constexpr char kUserAttr[] = "user.test";
+  static constexpr char kTrustedAttr[] = "trusted.test";
+  static constexpr char kSystemAttr[] = "system.test";
+  static constexpr char kCapAttr[] = "security.capability";
+  static constexpr char kSelinuxAttr[] = "security.selinux";
+  static constexpr char kSecurityCustomAttr[] = "security.custom";
+  static constexpr char kUserOrigVal[] = "user_orig";
+  static constexpr char kTrustedOrigVal[] = "trusted_orig";
+  static constexpr char kSecurityOrigVal[] = "security_orig";
+  static constexpr char kSelinuxOrigVal[] = "u:object_r:unlabeled:s0";
+  static constexpr char kSelinuxNewVal[] = "u:object_r:new_label:s0";
+
+  void SetUp() override {
+    if (!test_helper::HasSysAdmin()) {
+      GTEST_SKIP() << "Requires CAP_SYS_ADMIN to mount filesystems.";
+    }
+
+    ASSERT_THAT(chmod(temp_dir_.path().c_str(), 0755), SyscallSucceeds());
+
+    std::string base_dir = temp_dir_.path() + "/base";
+    ASSERT_THAT(mkdir(base_dir.c_str(), 0755), SyscallSucceeds());
+    auto base_mount = test_helper::ScopedMount::Mount("none", base_dir, "tmpfs", 0, nullptr);
+    ASSERT_THAT(base_mount, SyscallResultIsOk()) << "Failed to mount tmpfs";
+    base_mount_ = std::move(base_mount.value());
+    ASSERT_THAT(chmod(base_dir.c_str(), 0755), SyscallSucceeds());
+
+    std::string backing_dir = base_dir;
+    if (GetParam() == ReadOnlyMountKind::kReadOnlyOverlayFs) {
+      backing_dir = base_dir + "/lower";
+      upper_dir_ = base_dir + "/upper";
+      std::string work_dir = base_dir + "/work";
+      ro_dir_ = base_dir + "/merged";
+      ASSERT_THAT(mkdir(backing_dir.c_str(), 0755), SyscallSucceeds());
+      ASSERT_THAT(mkdir(upper_dir_.c_str(), 0755), SyscallSucceeds());
+      ASSERT_THAT(mkdir(work_dir.c_str(), 0755), SyscallSucceeds());
+      ASSERT_THAT(mkdir(ro_dir_.c_str(), 0755), SyscallSucceeds());
+    }
+
+    std::string backing_file = backing_dir + "/file";
+    std::string backing_owned_file = backing_dir + "/owned_file";
+    std::string backing_fifo = backing_dir + "/fifo";
+    std::string backing_chr = backing_dir + "/chr";
+    std::string backing_symlink = backing_dir + "/symlink";
+
+    {
+      fbl::unique_fd f(open(backing_file.c_str(), O_CREAT | O_RDWR, 0644));
+      ASSERT_TRUE(f.is_valid()) << strerror(errno);
+      fbl::unique_fd owned_f(open(backing_owned_file.c_str(), O_CREAT | O_RDWR, 0644));
+      ASSERT_TRUE(owned_f.is_valid()) << strerror(errno);
+    }
+    ASSERT_THAT(chown(backing_owned_file.c_str(), kOwnerUid, kOwnerGid), SyscallSucceeds());
+    ASSERT_THAT(chmod(backing_owned_file.c_str(), 0644), SyscallSucceeds());
+    ASSERT_THAT(mkfifo(backing_fifo.c_str(), 0644), SyscallSucceeds());
+    if (mknod(backing_chr.c_str(), S_IFCHR | 0644, makedev(1, 3)) == 0) {
+      has_chr_ = true;
+    } else {
+      ASSERT_FALSE(test_helper::IsStarnix())
+          << "mknod(S_IFCHR) unexpectedly failed on Starnix: " << strerror(errno);
+      ASSERT_EQ(errno, EPERM) << strerror(errno);
+    }
+    ASSERT_THAT(symlink("file", backing_symlink.c_str()), SyscallSucceeds());
+
+    initial_cap_ = MakeV2FileCap(1ULL << CAP_NET_BIND_SERVICE);
+    has_initial_cap_ = test_helper::HasCapabilityEffective(CAP_SETFCAP);
+    has_initial_selinux_ = !IsSelinuxEnabled();
+
+    for (const std::string& p : {backing_file, backing_owned_file}) {
+      ASSERT_THAT(setxattr(p.c_str(), kUserAttr, kUserOrigVal, std::strlen(kUserOrigVal), 0),
+                  SyscallSucceeds());
+      ASSERT_THAT(
+          setxattr(p.c_str(), kTrustedAttr, kTrustedOrigVal, std::strlen(kTrustedOrigVal), 0),
+          SyscallSucceeds());
+      ASSERT_THAT(setxattr(p.c_str(), kSecurityCustomAttr, kSecurityOrigVal,
+                           std::strlen(kSecurityOrigVal), 0),
+                  SyscallSucceeds());
+      if (has_initial_cap_) {
+        ASSERT_THAT(setxattr(p.c_str(), kCapAttr, &initial_cap_, sizeof(initial_cap_), 0),
+                    SyscallSucceeds());
+      }
+      if (has_initial_selinux_) {
+        ASSERT_THAT(setxattr(p.c_str(), kSelinuxAttr, kSelinuxOrigVal, sizeof(kSelinuxOrigVal), 0),
+                    SyscallSucceeds());
+      }
+    }
+
+    switch (GetParam()) {
+      case ReadOnlyMountKind::kRemountedTmpfs: {
+        ASSERT_THAT(mount(nullptr, base_dir.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+                    SyscallSucceeds());
+        ro_dir_ = base_dir;
+        break;
+      }
+      case ReadOnlyMountKind::kReadOnlyBindMount: {
+        ro_dir_ = temp_dir_.path() + "/ro_bind";
+        ASSERT_THAT(mkdir(ro_dir_.c_str(), 0755), SyscallSucceeds());
+        auto bind_mount = test_helper::ScopedMount::Mount(base_dir, ro_dir_, "", MS_BIND, nullptr);
+        ASSERT_THAT(bind_mount, SyscallResultIsOk()) << "Failed to bind-mount tmpfs";
+        ro_mount_ = std::move(bind_mount.value());
+        ASSERT_THAT(
+            mount(nullptr, ro_dir_.c_str(), nullptr, MS_REMOUNT | MS_BIND | MS_RDONLY, nullptr),
+            SyscallSucceeds());
+        break;
+      }
+      case ReadOnlyMountKind::kReadOnlyOverlayFs: {
+        std::string options = "lowerdir=" + backing_dir + ",upperdir=" + upper_dir_ +
+                              ",workdir=" + base_dir + "/work";
+        auto overlay_mount = test_helper::ScopedMount::Mount("overlay", ro_dir_, "overlay",
+                                                             MS_RDONLY, options.c_str());
+        ASSERT_THAT(overlay_mount, SyscallResultIsOk()) << "Failed to mount read-only overlayfs";
+        ro_mount_ = std::move(overlay_mount.value());
+        break;
+      }
+    }
+
+    ro_file_path_ = ro_dir_ + "/file";
+    ro_owned_file_path_ = ro_dir_ + "/owned_file";
+    ro_fifo_path_ = ro_dir_ + "/fifo";
+    ro_chr_path_ = ro_dir_ + "/chr";
+    ro_symlink_path_ = ro_dir_ + "/symlink";
+
+    ro_fd_ = fbl::unique_fd(open(ro_file_path_.c_str(), O_RDONLY));
+    ASSERT_TRUE(ro_fd_.is_valid()) << strerror(errno);
+    ro_owned_fd_ = fbl::unique_fd(open(ro_owned_file_path_.c_str(), O_RDONLY));
+    ASSERT_TRUE(ro_owned_fd_.is_valid()) << strerror(errno);
+    ro_fifo_fd_ = fbl::unique_fd(open(ro_fifo_path_.c_str(), O_RDONLY | O_NONBLOCK));
+    ASSERT_TRUE(ro_fifo_fd_.is_valid()) << strerror(errno);
+    if (has_chr_) {
+      ro_chr_fd_ = fbl::unique_fd(open(ro_chr_path_.c_str(), O_RDONLY));
+      ASSERT_TRUE(ro_chr_fd_.is_valid()) << strerror(errno);
+    }
+  }
+
+  void VerifyInitialXattrsUnchanged(const std::string& path) const {
+    ExpectGetxattrEquals(path, kUserAttr, kUserOrigVal, std::strlen(kUserOrigVal));
+    ExpectGetxattrEquals(path, kTrustedAttr, kTrustedOrigVal, std::strlen(kTrustedOrigVal));
+    ExpectGetxattrEquals(path, kSecurityCustomAttr, kSecurityOrigVal,
+                         std::strlen(kSecurityOrigVal));
+    if (has_initial_cap_) {
+      ExpectGetxattrEquals(path, kCapAttr, &initial_cap_, sizeof(initial_cap_));
+    }
+    if (has_initial_selinux_) {
+      ExpectGetxattrEquals(path, kSelinuxAttr, kSelinuxOrigVal, sizeof(kSelinuxOrigVal));
+    }
+  }
+
+  int ro_fd() const { return ro_fd_.get(); }
+  int ro_owned_fd() const { return ro_owned_fd_.get(); }
+  int ro_fifo_fd() const { return ro_fifo_fd_.get(); }
+  int ro_chr_fd() const { return ro_chr_fd_.get(); }
+  const std::string& ro_file_path() const { return ro_file_path_; }
+  const std::string& ro_owned_file_path() const { return ro_owned_file_path_; }
+  const std::string& ro_fifo_path() const { return ro_fifo_path_; }
+  const std::string& ro_chr_path() const { return ro_chr_path_; }
+  const std::string& ro_symlink_path() const { return ro_symlink_path_; }
+  const std::string& upper_dir() const { return upper_dir_; }
+  const vfs_cap_data& initial_cap() const { return initial_cap_; }
+  bool has_initial_cap() const { return has_initial_cap_; }
+  bool has_chr() const { return has_chr_; }
+
+ private:
+  test_helper::ScopedTempDir temp_dir_;
+  test_helper::ScopedMount base_mount_;
+  test_helper::ScopedMount ro_mount_;
+  std::string ro_dir_;
+  std::string upper_dir_;
+  std::string ro_file_path_;
+  std::string ro_owned_file_path_;
+  std::string ro_fifo_path_;
+  std::string ro_chr_path_;
+  std::string ro_symlink_path_;
+  fbl::unique_fd ro_fd_;
+  fbl::unique_fd ro_owned_fd_;
+  fbl::unique_fd ro_fifo_fd_;
+  fbl::unique_fd ro_chr_fd_;
+  vfs_cap_data initial_cap_{};
+  bool has_initial_cap_ = false;
+  bool has_initial_selinux_ = false;
+  bool has_chr_ = false;
+};
+
+TEST_P(XattrReadOnlyMountTest, SetAndRemoveAllNamespacesFailWithErofs) {
+  vfs_cap_data new_cap = MakeV2FileCap(1ULL << CAP_NET_RAW);
+
+  ExpectSetAndRemoveFailWithErofs(ro_fd(), ro_file_path(), kUserAttr, "new_user", 8);
+  ExpectSetAndRemoveFailWithErofs(ro_fd(), ro_file_path(), "user.created", "val", 3);
+  ExpectSetAndRemoveFailWithErofs(ro_fd(), ro_file_path(), kTrustedAttr, "new_trusted", 11);
+  ExpectSetAndRemoveFailWithErofs(ro_fd(), ro_file_path(), "trusted.created", "val", 3);
+  ExpectSetAndRemoveFailWithErofs(ro_fd(), ro_file_path(), kSystemAttr, "new_system", 10);
+  ExpectSetAndRemoveFailWithErofs(ro_fd(), ro_file_path(), kCapAttr, &new_cap, sizeof(new_cap));
+  ExpectSetAndRemoveFailWithErofs(ro_fd(), ro_file_path(), kSelinuxAttr, kSelinuxNewVal,
+                                  sizeof(kSelinuxNewVal));
+  ExpectSetAndRemoveFailWithErofs(ro_fd(), ro_file_path(), kSecurityCustomAttr, "new_sec", 7);
+  ExpectSetAndRemoveFailWithErofs(ro_fd(), ro_file_path(), "security.created", "val", 3);
+  ExpectSetAndRemoveFailWithErofs(ro_fd(), ro_file_path(), "unknown.attr", "val", 3);
+  ExpectSetAndRemoveFailWithErofs(ro_fd(), ro_file_path(), "user.", "val", 3);
+
+  // Special files and symlinks on a read-only mount also fail with EROFS.
+  ExpectSetAndRemoveFailWithErofs(ro_fifo_fd(), ro_fifo_path(), kUserAttr, "val", 3);
+  ExpectSetAndRemoveFailWithErofs(ro_fifo_fd(), ro_fifo_path(), kSecurityCustomAttr, "val", 3);
+  if (has_chr()) {
+    ExpectSetAndRemoveFailWithErofs(ro_chr_fd(), ro_chr_path(), kUserAttr, "val", 3);
+    ExpectSetAndRemoveFailWithErofs(ro_chr_fd(), ro_chr_path(), kSecurityCustomAttr, "val", 3);
+  }
+  EXPECT_THAT(lsetxattr(ro_symlink_path().c_str(), kSecurityCustomAttr, "val", 3, 0),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(lremovexattr(ro_symlink_path().c_str(), kSecurityCustomAttr),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(lsetxattr(ro_symlink_path().c_str(), kUserAttr, "val", 3, 0),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(lremovexattr(ro_symlink_path().c_str(), kUserAttr), SyscallFailsWithErrno(EROFS));
+
+  // Verify initial attributes remain readable and unchanged.
+  VerifyInitialXattrsUnchanged(ro_file_path());
+  char buf[32];
+  EXPECT_THAT(lgetxattr(ro_file_path().c_str(), kUserAttr, buf, sizeof(buf)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(std::strlen(kUserOrigVal))));
+
+  // On a read-only overlayfs mount, rejected mutations must not trigger copy-up.
+  if (GetParam() == ReadOnlyMountKind::kReadOnlyOverlayFs) {
+    EXPECT_THAT(access((upper_dir() + "/file").c_str(), F_OK), SyscallFailsWithErrno(ENOENT));
+  }
+}
+
+TEST_P(XattrReadOnlyMountTest, InvalidArgumentsFailBeforeErofs) {
+  if (!test_helper::IsStarnix() && !test_helper::IsKernelVersionAtLeast(6, 13)) {
+    GTEST_SKIP() << "Validating xattr arguments before EROFS requires Linux >= 6.13.";
+  }
+
+  constexpr int kInvalidFlags =
+      static_cast<int>(~static_cast<unsigned int>(XATTR_CREATE | XATTR_REPLACE));
+  std::string oversized_val(XATTR_SIZE_MAX + 1, 'x');
+  std::string oversized_name = "user." + std::string(XATTR_NAME_MAX - 4, 'n');
+  ASSERT_EQ(oversized_name.size(), static_cast<size_t>(XATTR_NAME_MAX + 1));
+
+  // Empty name and oversized name fail with ERANGE before EROFS.
+  for (const char* bad_name : {"", oversized_name.c_str()}) {
+    ExpectSetAndRemoveFailWithErrno(ro_fd(), ro_file_path(), bad_name, ERANGE);
+  }
+
+  // Empty name also fails with ERANGE before EROFS on special files and symlinks.
+  ExpectSetAndRemoveFailWithErrno(ro_fifo_fd(), ro_fifo_path(), "", ERANGE);
+  if (has_chr()) {
+    ExpectSetAndRemoveFailWithErrno(ro_chr_fd(), ro_chr_path(), "", ERANGE);
+  }
+  EXPECT_THAT(lsetxattr(ro_symlink_path().c_str(), "", "v", 1, 0), SyscallFailsWithErrno(ERANGE));
+  EXPECT_THAT(lremovexattr(ro_symlink_path().c_str(), ""), SyscallFailsWithErrno(ERANGE));
+
+  // Invalid flags fail with EINVAL before EROFS.
+  EXPECT_THAT(setxattr(ro_file_path().c_str(), kUserAttr, "v", 1, kInvalidFlags),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(fsetxattr(ro_fd(), kUserAttr, "v", 1, kInvalidFlags), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(lsetxattr(ro_file_path().c_str(), kUserAttr, "v", 1, kInvalidFlags),
+              SyscallFailsWithErrno(EINVAL));
+
+  // Oversized values fail with E2BIG before EROFS.
+  EXPECT_THAT(
+      setxattr(ro_file_path().c_str(), kUserAttr, oversized_val.data(), oversized_val.size(), 0),
+      SyscallFailsWithErrno(E2BIG));
+  EXPECT_THAT(fsetxattr(ro_fd(), kUserAttr, oversized_val.data(), oversized_val.size(), 0),
+              SyscallFailsWithErrno(E2BIG));
+  EXPECT_THAT(
+      lsetxattr(ro_file_path().c_str(), kUserAttr, oversized_val.data(), oversized_val.size(), 0),
+      SyscallFailsWithErrno(E2BIG));
+
+  VerifyInitialXattrsUnchanged(ro_file_path());
+}
+
+TEST_P(XattrReadOnlyMountTest, SecurityCapabilityWithCapSetfcapWithoutCapSysAdminFailsWithErofs) {
+  if (!has_initial_cap()) {
+    GTEST_SKIP() << "Requires CAP_SETFCAP.";
+  }
+
+  vfs_cap_data new_cap = MakeV2FileCap(1ULL << CAP_NET_RAW);
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+    ASSERT_TRUE(test_helper::HasCapabilityEffective(CAP_SETFCAP));
+    ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_SYS_ADMIN));
+
+    ExpectSetAndRemoveFailWithErofs(ro_fd(), ro_file_path(), kCapAttr, &new_cap, sizeof(new_cap));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  ExpectGetxattrEquals(ro_file_path(), kCapAttr, &initial_cap(), sizeof(initial_cap()));
+}
+
+TEST_P(XattrReadOnlyMountTest, UnprivilegedOwnerFailsWithErofsAcrossNamespaces) {
+  vfs_cap_data new_cap = MakeV2FileCap(1ULL << CAP_NET_RAW);
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kOwnerUid, kOwnerGid));
+
+    ExpectSetAndRemoveFailWithErofs(ro_owned_fd(), ro_owned_file_path(), kUserAttr, "new_user", 8);
+    ExpectSetAndRemoveFailWithErofs(ro_owned_fd(), ro_owned_file_path(), kTrustedAttr,
+                                    "new_trusted", 11);
+    ExpectSetAndRemoveFailWithErofs(ro_owned_fd(), ro_owned_file_path(), kSystemAttr, "new_system",
+                                    10);
+    ExpectSetAndRemoveFailWithErofs(ro_owned_fd(), ro_owned_file_path(), kCapAttr, &new_cap,
+                                    sizeof(new_cap));
+    ExpectSetAndRemoveFailWithErofs(ro_owned_fd(), ro_owned_file_path(), kSelinuxAttr,
+                                    kSelinuxNewVal, sizeof(kSelinuxNewVal));
+    ExpectSetAndRemoveFailWithErofs(ro_owned_fd(), ro_owned_file_path(), kSecurityCustomAttr,
+                                    "new_sec", 7);
+    ExpectSetAndRemoveFailWithErofs(ro_owned_fd(), ro_owned_file_path(), "unknown.attr", "val", 3);
+
+    // EROFS also takes precedence over DAC EACCES for a non-owner on a root-owned 0644 file.
+    ExpectSetAndRemoveFailWithErofs(ro_fd(), ro_file_path(), kUserAttr, "new_user", 8);
+
+    // Reading user and security xattrs still succeeds as an unprivileged owner.
+    ExpectGetxattrEquals(ro_owned_file_path(), kUserAttr, kUserOrigVal, std::strlen(kUserOrigVal));
+    ExpectGetxattrEquals(ro_owned_file_path(), kSecurityCustomAttr, kSecurityOrigVal,
+                         std::strlen(kSecurityOrigVal));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  VerifyInitialXattrsUnchanged(ro_owned_file_path());
+  VerifyInitialXattrsUnchanged(ro_file_path());
+}
+
+INSTANTIATE_TEST_SUITE_P(XattrReadOnlyMounts, XattrReadOnlyMountTest,
+                         testing::Values(ReadOnlyMountKind::kRemountedTmpfs,
+                                         ReadOnlyMountKind::kReadOnlyBindMount,
+                                         ReadOnlyMountKind::kReadOnlyOverlayFs),
+                         ReadOnlyMountKindName);
+
+TEST_F(XattrTest, ReadOnlyBindMountRejectsMutationsWhileWritableMountSucceeds) {
+  test_helper::ScopedTempDir bind_dir;
+  auto bind_mount = test_helper::ScopedMount::Mount(dir(), bind_dir.path(), "", MS_BIND, nullptr);
+  ASSERT_THAT(bind_mount, SyscallResultIsOk()) << "Failed to bind-mount tmpfs";
+  ASSERT_THAT(
+      mount(nullptr, bind_dir.path().c_str(), nullptr, MS_REMOUNT | MS_BIND | MS_RDONLY, nullptr),
+      SyscallSucceeds());
+
+  std::string ro_path = bind_dir.path() + "/xattr_test_file";
+  fbl::unique_fd ro_fd(open(ro_path.c_str(), O_RDONLY));
+  ASSERT_TRUE(ro_fd.is_valid()) << strerror(errno);
+
+  fbl::unique_fd rw_rdonly_fd(open(path().c_str(), O_RDONLY));
+  ASSERT_TRUE(rw_rdonly_fd.is_valid()) << strerror(errno);
+
+  // Mutations via the writable mount succeed and are visible through the read-only bind mount.
+  ASSERT_THAT(setxattr(path().c_str(), "user.rw", "v1", 2, 0), SyscallSucceeds());
+  ASSERT_THAT(fsetxattr(rw_rdonly_fd.get(), "trusted.rw", "v2", 2, 0), SyscallSucceeds());
+  ASSERT_THAT(setxattr(path().c_str(), "security.custom", "v3", 2, 0), SyscallSucceeds());
+
+  ExpectGetxattrEquals(ro_path, "user.rw", "v1", 2);
+  ExpectGetxattrEquals(ro_path, "trusted.rw", "v2", 2);
+  ExpectGetxattrEquals(ro_path, "security.custom", "v3", 2);
+
+  // Mutations via the read-only bind mount path or fd fail with EROFS across namespaces.
+  ExpectSetAndRemoveFailWithErofs(ro_fd.get(), ro_path, "user.rw", "bad", 3);
+  ExpectSetAndRemoveFailWithErofs(ro_fd.get(), ro_path, "trusted.rw", "bad", 3);
+  ExpectSetAndRemoveFailWithErofs(ro_fd.get(), ro_path, "security.custom", "bad", 3);
+
+  // Removal via the writable mount still succeeds.
+  EXPECT_THAT(removexattr(path().c_str(), "user.rw"), SyscallSucceeds());
+  EXPECT_THAT(removexattr(path().c_str(), "trusted.rw"), SyscallSucceeds());
+  EXPECT_THAT(removexattr(path().c_str(), "security.custom"), SyscallSucceeds());
 }
 
 }  // namespace
