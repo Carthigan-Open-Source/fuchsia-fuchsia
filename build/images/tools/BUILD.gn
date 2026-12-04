@@ -4,6 +4,7 @@
 
 import("//build/board.gni")
 import("//build/images/tools/fastboot.gni")
+import("//build/prebuilt/cipd_prebuilt.gni")
 
 _board_tools_deps = []
 foreach(tool_path, board_tools) {
@@ -37,6 +38,7 @@ group("board_tools") {
 
 if (is_host) {
   copy("fastboot") {
+    deps = prebuilt_fastboot_deps
     sources = [ "${prebuilt_fastboot}" ]
     host_out_dir = get_label_info(":anything($host_toolchain)", "root_out_dir")
     outputs = [ "$host_out_dir/fastboot" ]
@@ -65,7 +67,8 @@ if (is_host) {
   }
 
   copy("adb") {
-    sources = [ "//prebuilt/third_party/adb/adb" ]
+    deps = [ "//build/prebuilt/third_party/adb" ]
+    sources = [ "${cipd_prebuilt_root}/prebuilt/third_party/adb/adb" ]
     host_out_dir = get_label_info(":anything($host_toolchain)", "root_out_dir")
     outputs = [ "$host_out_dir/adb" ]
 

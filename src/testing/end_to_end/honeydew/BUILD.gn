@@ -4,6 +4,7 @@
 
 import("//build/fidl/toolchain.gni")
 import("//build/images/tools/fastboot.gni")
+import("//build/prebuilt/cipd_prebuilt.gni")
 import("//build/python/python_library.gni")
 import("//build/testing/host_test_data.gni")
 import("//sdk/categories/compatibility.gni")
@@ -254,12 +255,21 @@ python_library("honeydew_no_testonly") {
   ]
 
   data_package_name = "data"
-  data_sources = [
-    "${prebuilt_fastboot}",
-    "//prebuilt/third_party/adb/adb",
-  ]
+  deps = []
+  data_sources = []
+  if (host_os == "linux" && host_cpu == "x64") {
+    deps += prebuilt_fastboot_deps + [ "//build/prebuilt/third_party/adb" ]
+    data_sources += [
+      "${cipd_prebuilt_root}/prebuilt/third_party/adb/adb",
+      "${prebuilt_fastboot}",
+    ]
+  } else if (prebuilt_fastboot_deps == []) {
+    # Honor explicit user overrides of `prebuilt_fastboot` on non-linux-x64
+    # hosts.
+    data_sources += [ "${prebuilt_fastboot}" ]
+  }
   if (_has_adb_keys) {
-    deps = [ ":adb_keys_tar" ]
+    deps += [ ":adb_keys_tar" ]
     data_sources += [ "$root_out_dir/data/honeydew/adb/adb_keys.tar" ]
   }
 
