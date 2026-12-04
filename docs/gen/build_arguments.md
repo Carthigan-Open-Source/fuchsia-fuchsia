@@ -606,7 +606,7 @@ Point this to the location of external image files to be included as extras
 
 **Current value (from the default):** `[]`
 
-From //src/lib/ui/carnelian/BUILD.gn:12
+From //src/lib/ui/carnelian/BUILD.gn:13
 
 ### carnelian_static_rives_extras
 
@@ -614,7 +614,7 @@ Point this to the location of external rive files to be included as extras
 
 **Current value (from the default):** `[]`
 
-From //src/lib/ui/carnelian/BUILD.gn:15
+From //src/lib/ui/carnelian/BUILD.gn:16
 
 ### carnelian_static_txts_extras
 
@@ -622,7 +622,7 @@ Point this to the location of external txt files to be included as extras
 
 **Current value (from the default):** `[]`
 
-From //src/lib/ui/carnelian/BUILD.gn:18
+From //src/lib/ui/carnelian/BUILD.gn:19
 
 ### channel_message_body_tracing_enabled
 
@@ -1756,7 +1756,7 @@ Enable compression of debug sections.
 
 **Current value (from the default):** `"zstd"`
 
-From //build/config/compiler.gni:145
+From //build/config/compiler.gni:151
 
 ### config_have_heap
 
@@ -1970,7 +1970,7 @@ From //src/storage/fshost/generated_fshost_config.gni:12
 
 **Current value (from the default):** `"debug"`
 
-From //build/config/compiler.gni:98
+From //build/config/compiler.gni:104
 
 ### default_configs
 
@@ -3236,6 +3236,18 @@ From //.gn:141
 
 From //third_party/pigweed/src/third_party/protobuf/protobuf.gni:19
 
+### dir_pw_third_party_tf_psa_crypto
+
+If compiling backends with TF-PSA-Crypto, set this variable to the path to
+a TF-PSA-Crypto 1.1.2+ release tarball (or a checkout with generated files
+such as core/psa_crypto_driver_wrappers_no_static.c pre-built), not a raw
+git checkout. When set, a pw_source_set for TF-PSA-Crypto is created at
+"$pw_external_tf_psa_crypto".
+
+**Current value (from the default):** `""`
+
+From //third_party/pigweed/src/third_party/tf_psa_crypto/tf_psa_crypto.gni:33
+
 ### dir_pw_thread
 
 **Current value (from the default):** `"//third_party/pigweed/src/pw_thread"`
@@ -3433,7 +3445,7 @@ Explicitly specify DWARF version used.
 
 **Current value (from the default):** `5`
 
-From //build/config/compiler.gni:119
+From //build/config/compiler.gni:125
 
 ### e2e_test_labels
 
@@ -3873,31 +3885,6 @@ TODO(https://fxbug.dev/510724670): Remove this flag when the prebuilts are avail
 
 From //src/starnix/build/args.gni:14
 
-### escher_test_for_glsl_spirv_mismatch
-
-If true, this enables the |SpirvNotChangedTest| to check if the precompiled
-shaders on disk are up to date and reflect the current shader source code
-compiled with the latest shaderc tools/optimizations. People on the Scenic
-team should build with this flag turned on to make sure that any shader
-changes that were not run through the precompiler have their updated spirv
-written to disk. Other teams and CQ do not need to worry about this flag.
-
-**Current value (from the default):** `false`
-
-From //src/ui/lib/escher/build_args.gni:19
-
-### escher_use_runtime_glsl
-
-Determines whether or not escher will build with the glslang and shaderc
-libraries. When false, these libraries will not be included in the scenic/
-escher binary and as a result shaders will not be able to be compiled at
-runtime. Precompiled spirv code will be loaded into memory from disk
-instead.
-
-**Current value (from the default):** `false`
-
-From //src/ui/lib/escher/build_args.gni:11
-
 ### exclude_testonly_syscalls
 
 LINT.IfChange(exclude_testonly_syscalls)
@@ -4078,14 +4065,6 @@ If true, generates API coverage comments inside FIDL bindings.
 **Current value (from the default):** `false`
 
 From //build/fidl/toolchain.gni:11
-
-### flatland_verbose_logging
-
-If true, Flatland will log an excruciating amount of data.  For debugging.
-
-**Current value (from the default):** `false`
-
-From //src/ui/scenic/lib/utils/build_args.gni:7
 
 ### focaltech_driver_flavor
 
@@ -6093,9 +6072,12 @@ From //build/dart/dart.gni:8
 
 ### prebuilt_fastboot
 
-**Current value (from the default):** `"//prebuilt/third_party/fastboot/fastboot"`
+Path to a custom `fastboot` host binary. If empty, the default CIPD
+prebuilt binary is used.
 
-From //build/images/tools/fastboot.gni:6
+**Current value (from the default):** `""`
+
+From //build/images/tools/fastboot.gni:10
 
 ### product_assembly_overrides
 
@@ -6610,6 +6592,42 @@ From //.gn:154
 
 From //third_party/pigweed/src/third_party/chre/chre.gni:22
 
+### pw_chre_MESSAGE_ROUTER_ENABLED
+
+**Current value (from the default):** `false`
+
+From //third_party/pigweed/src/third_party/chre/chre.gni:30
+
+### pw_chre_MESSAGE_ROUTER_MAX_HOST_ENDPOINTS
+
+**Current value (from the default):** `16`
+
+From //third_party/pigweed/src/third_party/chre/chre.gni:35
+
+### pw_chre_MESSAGE_ROUTER_MAX_HOST_HUBS
+
+**Current value (from the default):** `3`
+
+From //third_party/pigweed/src/third_party/chre/chre.gni:34
+
+### pw_chre_MESSAGE_ROUTER_MAX_MESSAGE_HUBS
+
+**Current value (from the default):** `6`
+
+From //third_party/pigweed/src/third_party/chre/chre.gni:32
+
+### pw_chre_MESSAGE_ROUTER_MAX_SESSIONS
+
+**Current value (from the default):** `40`
+
+From //third_party/pigweed/src/third_party/chre/chre.gni:33
+
+### pw_chre_MESSAGE_ROUTER_RESERVED_SESSION_ID
+
+**Current value (from the default):** `32768`
+
+From //third_party/pigweed/src/third_party/chre/chre.gni:36
+
 ### pw_chre_PLATFORM_BACKEND
 
 CHRE's platform backend implementation. The default is the Pigweed backend.
@@ -6665,6 +6683,12 @@ From //.gn:157
 **Overridden from the default:** `"//pw_chre:chre_backend_headers"`
 
 From //third_party/pigweed/src/third_party/chre/chre.gni:25
+
+### pw_chre_PLATFORM_ID
+
+**Current value (from the default):** `1`
+
+From //third_party/pigweed/src/third_party/chre/chre.gni:31
 
 ### pw_chrono_SYSTEM_CLOCK_BACKEND
 
@@ -6986,17 +7010,23 @@ From //third_party/pigweed/src/modules.gni:73
 
 From //third_party/pigweed/src/modules.gni:75
 
+### pw_external_tf_psa_crypto
+
+**Current value (from the default):** `"//third_party/pigweed/src/third_party/tf_psa_crypto"`
+
+From //third_party/pigweed/src/modules.gni:77
+
 ### pw_external_threadx
 
 **Current value (from the default):** `"//third_party/pigweed/src/third_party/threadx"`
 
-From //third_party/pigweed/src/modules.gni:76
+From //third_party/pigweed/src/modules.gni:78
 
 ### pw_external_tinyusb
 
 **Current value (from the default):** `"//third_party/pigweed/src/third_party/tinyusb"`
 
-From //third_party/pigweed/src/modules.gni:77
+From //third_party/pigweed/src/modules.gni:79
 
 ### pw_log_BACKEND
 
@@ -7606,6 +7636,22 @@ public config (which may -include a file or add defines directly).
 
 From //third_party/pigweed/src/third_party/nanopb/nanopb.gni:27
 
+### pw_third_party_tf_psa_crypto_ALIAS
+
+Create a "$pw_external_tf_psa_crypto" target that aliases an existing
+target. This can be used when a downstream project provides its own PSA
+Crypto provider target.
+
+**Current value (from the default):** `""`
+
+From //third_party/pigweed/src/third_party/tf_psa_crypto/tf_psa_crypto.gni:38
+
+### pw_third_party_tf_psa_crypto_CONFIG_HEADER
+
+**Current value (from the default):** `"//third_party/pigweed/src/third_party/tf_psa_crypto/configs/config_pigweed.h"`
+
+From //third_party/pigweed/src/third_party/tf_psa_crypto/tf_psa_crypto.gni:40
+
 ### pw_thread_ID_BACKEND
 
 Backend for the pw_thread module's pw::Thread::id.
@@ -7784,6 +7830,15 @@ by the generate_toolchain template. This should NOT be manually modified.
 
 From //third_party/pigweed/src/pw_toolchain/toolchain_args.gni:18
 
+### pw_toolchain_STATIC_ANALYSIS_INCLUDE_CLEANER_EXCEPTIONS
+
+Optional GN path to an exception list for misc-include-cleaner. When set,
+clang_tidy.py enables misc-include-cleaner on all non-exempt sources.
+
+**Current value (from the default):** `""`
+
+From //third_party/pigweed/src/pw_toolchain/static_analysis_toolchain.gni:53
+
 ### pw_toolchain_STATIC_ANALYSIS_SKIP_INCLUDE_PATHS
 
 Disable clang-tidy for specific include paths. In the clang-tidy command,
@@ -7802,7 +7857,7 @@ While the following ignores all third-party header files:
 
 **Current value (from the default):** `[]`
 
-From //third_party/pigweed/src/pw_toolchain/static_analysis_toolchain.gni:48
+From //third_party/pigweed/src/pw_toolchain/static_analysis_toolchain.gni:49
 
 ### pw_toolchain_STATIC_ANALYSIS_SKIP_SOURCES_RES
 
@@ -7817,7 +7872,7 @@ third_party directory:
 
 **Current value (from the default):** `[]`
 
-From //third_party/pigweed/src/pw_toolchain/static_analysis_toolchain.gni:33
+From //third_party/pigweed/src/pw_toolchain/static_analysis_toolchain.gni:34
 
 ### pw_toolchain_USE_RBE
 
@@ -8092,14 +8147,6 @@ provided value for 'board_configuration_label'
 
 From //build/board.gni:42
 
-### redirect_guest_serial_logs
-
-If true, redirects guest serial output to the system log.
-
-**Current value (from the default):** `false`
-
-From //src/virtualization/bin/args.gni:11
-
 ### remove_default_configs
 
 **Current value for `target_cpu = "arm64"`:** `["//third_party/pigweed/src/pw_build:reduced_size"]`
@@ -8360,15 +8407,6 @@ Controls whether the rust compiler uses v0 symbol mangling scheme
 
 From //build/rust/config.gni:34
 
-### rust_virtio_net
-
-If true, uses the new Rust virtio-net device instead of the legacy C++
-device.
-
-**Current value (from the default):** `true`
-
-From //src/virtualization/bin/args.gni:8
-
 ### rustc_prefix
 
 Sets a custom base directory for `rustc` and `cargo`.
@@ -8428,14 +8466,6 @@ From //build/rust/config.gni:59
 **Current value (from the default):** `"https://fuchsia-docs.firebaseapp.com/rust"`
 
 From //build/rust/config.gni:96
-
-### scenic_enable_vulkan_validation
-
-Include the vulkan validation layers in scenic.
-
-**Current value (from the default):** `false`
-
-From //src/ui/scenic/lib/utils/build_args.gni:10
 
 ### scheduler_extra_invariant_validation
 
@@ -8966,15 +8996,21 @@ From //build/config/sysroot.gni:14
 
 ### terminal_bold_font_path
 
-**Current value (from the default):** `"//prebuilt/third_party/fonts/robotomono/RobotoMono-Bold.ttf"`
+Path to file to use for bold font. If empty, the default RobotoMono Bold
+CIPD prebuilt is used.
 
-From //src/ui/bin/terminal/terminal_args.gni:12
+**Current value (from the default):** `""`
+
+From //src/ui/bin/terminal/terminal_args.gni:14
 
 ### terminal_bold_italic_font_path
 
-**Current value (from the default):** `"//prebuilt/third_party/fonts/robotomono/RobotoMono-BoldItalic.ttf"`
+Path to file to use for bold italic font. If empty, the default RobotoMono
+BoldItalic CIPD prebuilt is used.
 
-From //src/ui/bin/terminal/terminal_args.gni:20
+**Current value (from the default):** `""`
+
+From //src/ui/bin/terminal/terminal_args.gni:22
 
 ### terminal_fallback_font_paths
 
@@ -8982,19 +9018,25 @@ Paths to files to use for fallback fonts
 
 **Current value (from the default):** `[]`
 
-From //src/ui/bin/terminal/terminal_args.gni:23
+From //src/ui/bin/terminal/terminal_args.gni:25
 
 ### terminal_font_path
 
-**Current value (from the default):** `"//prebuilt/third_party/fonts/robotomono/RobotoMono-Regular.ttf"`
+Path to file to use for font. If empty, the default RobotoMono Regular CIPD
+prebuilt is used.
 
-From //src/ui/bin/terminal/terminal_args.gni:8
+**Current value (from the default):** `""`
+
+From //src/ui/bin/terminal/terminal_args.gni:10
 
 ### terminal_italic_font_path
 
-**Current value (from the default):** `"//prebuilt/third_party/fonts/robotomono/RobotoMono-Italic.ttf"`
+Path to file to use for italic font. If empty, the default RobotoMono
+Italic CIPD prebuilt is used.
 
-From //src/ui/bin/terminal/terminal_args.gni:16
+**Current value (from the default):** `""`
+
+From //src/ui/bin/terminal/terminal_args.gni:18
 
 ### test_durations_file
 
@@ -9149,7 +9191,7 @@ direct.
 
 **Current value (from the default):** `false`
 
-From //src/lib/ui/carnelian/BUILD.gn:22
+From //src/lib/ui/carnelian/BUILD.gn:23
 
 ### use_llvm_libc_string_functions
 
