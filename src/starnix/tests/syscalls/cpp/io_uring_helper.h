@@ -18,8 +18,16 @@
 
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
+#ifndef IORING_SETUP_CQSIZE
+#define IORING_SETUP_CQSIZE (1U << 3)
+#endif
+
 #ifndef IORING_SETUP_COOP_TASKRUN
 #define IORING_SETUP_COOP_TASKRUN (1U << 8)
+#endif
+
+#ifndef IORING_FEAT_NODROP
+#define IORING_FEAT_NODROP (1U << 1)
 #endif
 
 #ifndef IORING_SETUP_SINGLE_ISSUER
@@ -39,6 +47,10 @@
 #endif
 
 namespace io_uring_helper {
+
+// Opcode values missing from the ubuntu20.04 sysroot <linux/io_uring.h> enum.
+inline constexpr __u8 kOpRead = 22;
+inline constexpr __u8 kOpWrite = 23;
 
 int io_uring_setup(uint32_t entries, io_uring_params* params);
 int io_uring_enter(int fd, int to_submit, int min_complete, int flags, sigset_t* sigset);
@@ -141,6 +153,7 @@ class IoUring {
   std::atomic<uint32_t>* sq_tail_ptr() const { return sq_tail_ptr_; }
   std::atomic<uint32_t>* cq_head_ptr() const { return cq_head_ptr_; }
   std::atomic<uint32_t>* cq_tail_ptr() const { return cq_tail_ptr_; }
+  std::atomic<uint32_t>* cq_overflow_ptr() const { return cq_overflow_ptr_; }
 
   // Prepares and submits an SQE using the provided callback to populate it.
   void SubmitSqe(fit::function<void(Sqe*)> fill_request);
@@ -150,7 +163,7 @@ class IoUring {
           test_helper::ScopedMMap cqe_mapping, test_helper::ScopedMMap sqe_mapping,
           io_uring_sqe* sqes, uint32_t* sq_array, std::atomic<uint32_t>* sq_tail_ptr,
           std::atomic<uint32_t>* cq_head_ptr, std::atomic<uint32_t>* cq_tail_ptr,
-          io_uring_cqe* cqes);
+          std::atomic<uint32_t>* cq_overflow_ptr, io_uring_cqe* cqes);
 
   fbl::unique_fd ring_fd_;
   io_uring_params params_;
@@ -163,6 +176,7 @@ class IoUring {
   std::atomic<uint32_t>* sq_tail_ptr_ = nullptr;
   std::atomic<uint32_t>* cq_head_ptr_ = nullptr;
   std::atomic<uint32_t>* cq_tail_ptr_ = nullptr;
+  std::atomic<uint32_t>* cq_overflow_ptr_ = nullptr;
 };
 
 }  // namespace io_uring_helper

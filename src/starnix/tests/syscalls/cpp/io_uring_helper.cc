@@ -65,18 +65,21 @@ fit::result<int, std::unique_ptr<IoUring>> IoUring::Create(uint32_t entries,
       reinterpret_cast<std::atomic<uint32_t>*>(cqe_ptr + params.cq_off.head);
   std::atomic<uint32_t>* cq_tail_ptr =
       reinterpret_cast<std::atomic<uint32_t>*>(cqe_ptr + params.cq_off.tail);
+  std::atomic<uint32_t>* cq_overflow_ptr =
+      reinterpret_cast<std::atomic<uint32_t>*>(cqe_ptr + params.cq_off.overflow);
   io_uring_cqe* cqes_ptr = reinterpret_cast<io_uring_cqe*>(cqe_ptr + params.cq_off.cqes);
 
-  return fit::ok(std::unique_ptr<IoUring>(new IoUring(
-      std::move(ring_fd), params, std::move(sq_mapping), std::move(cqe_mapping),
-      std::move(sqe_mapping), sqes, sq_array, sq_tail_ptr, cq_head_ptr, cq_tail_ptr, cqes_ptr)));
+  return fit::ok(std::unique_ptr<IoUring>(
+      new IoUring(std::move(ring_fd), params, std::move(sq_mapping), std::move(cqe_mapping),
+                  std::move(sqe_mapping), sqes, sq_array, sq_tail_ptr, cq_head_ptr, cq_tail_ptr,
+                  cq_overflow_ptr, cqes_ptr)));
 }
 
 IoUring::IoUring(fbl::unique_fd ring_fd, io_uring_params params, test_helper::ScopedMMap sq_mapping,
                  test_helper::ScopedMMap cqe_mapping, test_helper::ScopedMMap sqe_mapping,
                  io_uring_sqe* sqes, uint32_t* sq_array, std::atomic<uint32_t>* sq_tail_ptr,
                  std::atomic<uint32_t>* cq_head_ptr, std::atomic<uint32_t>* cq_tail_ptr,
-                 io_uring_cqe* cqes)
+                 std::atomic<uint32_t>* cq_overflow_ptr, io_uring_cqe* cqes)
     : ring_fd_(std::move(ring_fd)),
       params_(params),
       sq_mapping_(std::move(sq_mapping)),
@@ -87,7 +90,8 @@ IoUring::IoUring(fbl::unique_fd ring_fd, io_uring_params params, test_helper::Sc
       sq_array_(sq_array),
       sq_tail_ptr_(sq_tail_ptr),
       cq_head_ptr_(cq_head_ptr),
-      cq_tail_ptr_(cq_tail_ptr) {}
+      cq_tail_ptr_(cq_tail_ptr),
+      cq_overflow_ptr_(cq_overflow_ptr) {}
 
 void IoUring::SubmitSqe(fit::function<void(Sqe*)> fill_request) {
   uint32_t tail = sq_tail_ptr_->load(std::memory_order_acquire);

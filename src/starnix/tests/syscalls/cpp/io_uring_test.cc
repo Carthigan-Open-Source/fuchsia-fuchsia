@@ -11,7 +11,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cstring>
+#include <latch>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gmock/gmock.h>
@@ -307,6 +312,288 @@ TEST(IoUringTest, EnterZeroToSubmitDoesNotConsumeSqe) {
               SyscallSucceedsWithValue(1));
   EXPECT_EQ(ring->cq_tail_ptr()->load(std::memory_order_acquire), 1U);
   EXPECT_EQ(ring->cqes()[0].user_data, 42U);
+}
+
+void RunConcurrentEnters(int ring_fd, uint32_t num_threads, int per_thread_submit, int min_complete,
+                         int flags, uint32_t wait_cqes = 0) {
+  std::latch start_latch(num_threads);
+  std::latch entered_latch(num_threads + 1);
+  std::latch finish_latch(1);
+  std::atomic<uint32_t> total_submitted{0};
+  std::atomic<int> enter_errno{0};
+  std::vector<std::thread> threads;
+  threads.reserve(num_threads);
+  auto cleanup_threads = fit::defer([&] {
+    finish_latch.count_down();
+    for (auto& thread : threads) {
+      if (thread.joinable()) {
+        thread.join();
+      }
+    }
+  });
+  for (uint32_t t = 0; t < num_threads; ++t) {
+    threads.emplace_back([&] {
+      start_latch.arrive_and_wait();
+      int ret = io_uring_enter(ring_fd, per_thread_submit, min_complete, flags, nullptr);
+      if (ret < 0) {
+        int expected = 0;
+        enter_errno.compare_exchange_strong(expected, errno, std::memory_order_relaxed);
+      } else {
+        EXPECT_EQ(ret, per_thread_submit);
+        total_submitted.fetch_add(static_cast<uint32_t>(ret), std::memory_order_relaxed);
+      }
+      entered_latch.arrive_and_wait();
+      finish_latch.wait();
+    });
+  }
+  entered_latch.arrive_and_wait();
+
+  int err = enter_errno.load(std::memory_order_relaxed);
+  if (err == 0 && wait_cqes > 0) {
+    // Keep submitting worker threads alive until all in-flight operations complete so Linux
+    // does not cancel queued `io-wq` requests with `-ECANCELED` on thread exit.
+    EXPECT_THAT(io_uring_enter(ring_fd, 0, wait_cqes, IORING_ENTER_GETEVENTS, nullptr),
+                SyscallSucceeds());
+  }
+  cleanup_threads.call();
+
+  ASSERT_EQ(err, 0) << "io_uring_enter failed: " << strerror(err);
+  EXPECT_EQ(total_submitted.load(std::memory_order_relaxed),
+            num_threads * static_cast<uint32_t>(per_thread_submit));
+}
+
+TEST(IoUringTest, ConcurrentIoUringEnter) {
+  constexpr uint32_t kNumEntries = 64;
+  constexpr uint32_t kNumThreads = 8;
+  constexpr uint32_t kPerThreadSubmit = kNumEntries / kNumThreads;
+  constexpr uint32_t kNumRounds = 4;
+
+  auto io_uring_res = io_uring_helper::IoUring::Create(kNumEntries);
+  ASSERT_THAT(io_uring_res, SyscallResultIsOk());
+  auto ring = std::move(io_uring_res.value());
+  const auto& params = ring->params();
+
+  for (uint32_t round = 0; round < kNumRounds; ++round) {
+    const uint64_t base_id = static_cast<uint64_t>(round) * kNumEntries + 1;
+    for (uint32_t i = 0; i < kNumEntries; ++i) {
+      ring->SubmitSqe([id = base_id + i](io_uring_helper::Sqe* sqe) {
+        sqe->opcode = IORING_OP_NOP;
+        sqe->user_data = id;
+      });
+    }
+
+    ASSERT_NO_FATAL_FAILURE(RunConcurrentEnters(ring->fd(), kNumThreads, kPerThreadSubmit, 0, 0));
+
+    uint32_t cq_head = ring->cq_head_ptr()->load(std::memory_order_relaxed);
+    uint32_t cq_tail = ring->cq_tail_ptr()->load(std::memory_order_acquire);
+    ASSERT_EQ(cq_tail - cq_head, kNumEntries);
+
+    std::vector<uint32_t> seen(kNumEntries, 0);
+    for (uint32_t i = 0; i < kNumEntries; ++i) {
+      const io_uring_cqe& cqe = ring->cqes()[(cq_head + i) & (params.cq_entries - 1)];
+      ASSERT_GE(cqe.user_data, base_id);
+      ASSERT_LT(cqe.user_data, base_id + kNumEntries);
+      EXPECT_EQ(cqe.res, 0);
+      seen[static_cast<size_t>(cqe.user_data - base_id)]++;
+    }
+    for (uint32_t i = 0; i < kNumEntries; ++i) {
+      EXPECT_EQ(seen[i], 1U) << "missing or duplicate CQE for user_data=" << (base_id + i);
+    }
+    ring->cq_head_ptr()->store(cq_tail, std::memory_order_release);
+  }
+}
+
+TEST(IoUringTest, ConcurrentIoUringEnterOverflow) {
+  constexpr uint32_t kNumEntries = 32;
+  constexpr uint32_t kNumThreads = 8;
+  constexpr uint32_t kPerThreadSubmit = kNumEntries / kNumThreads;
+
+  io_uring_params setup_params = {};
+  setup_params.flags = IORING_SETUP_CQSIZE;
+  setup_params.cq_entries = kNumEntries;
+  auto io_uring_res = io_uring_helper::IoUring::Create(kNumEntries, setup_params);
+  ASSERT_THAT(io_uring_res, SyscallResultIsOk());
+  auto ring = std::move(io_uring_res.value());
+  const auto& params = ring->params();
+  ASSERT_EQ(params.sq_entries, kNumEntries);
+  ASSERT_EQ(params.cq_entries, kNumEntries);
+
+  auto run_concurrent_wave = [&](uint64_t base_id) {
+    for (uint32_t i = 0; i < kNumEntries; ++i) {
+      ring->SubmitSqe([id = base_id + i](io_uring_helper::Sqe* sqe) {
+        sqe->opcode = IORING_OP_NOP;
+        sqe->user_data = id;
+      });
+    }
+    ASSERT_NO_FATAL_FAILURE(RunConcurrentEnters(ring->fd(), kNumThreads, kPerThreadSubmit, 0, 0));
+  };
+
+  // Wave 1 fills the CQ exactly to capacity without draining `cq_head`.
+  ASSERT_NO_FATAL_FAILURE(run_concurrent_wave(1));
+  EXPECT_EQ(ring->cq_tail_ptr()->load(std::memory_order_acquire) -
+                ring->cq_head_ptr()->load(std::memory_order_relaxed),
+            kNumEntries);
+  EXPECT_EQ(ring->cq_overflow_ptr()->load(std::memory_order_acquire), 0U);
+
+  // Wave 2 submits another concurrent batch while the CQ remains full, racing on overflow updates.
+  ASSERT_NO_FATAL_FAILURE(run_concurrent_wave(kNumEntries + 1));
+  EXPECT_EQ(ring->cq_tail_ptr()->load(std::memory_order_acquire), kNumEntries);
+
+  std::vector<uint32_t> seen_wave1(kNumEntries, 0);
+  for (uint32_t i = 0; i < kNumEntries; ++i) {
+    const io_uring_cqe& cqe = ring->cqes()[i];
+    ASSERT_GE(cqe.user_data, 1U);
+    ASSERT_LE(cqe.user_data, kNumEntries);
+    EXPECT_EQ(cqe.res, 0);
+    seen_wave1[static_cast<size_t>(cqe.user_data - 1)]++;
+  }
+  for (uint32_t i = 0; i < kNumEntries; ++i) {
+    EXPECT_EQ(seen_wave1[i], 1U) << "missing or corrupted wave 1 CQE for user_data=" << (i + 1);
+  }
+
+  if ((params.features & static_cast<uint32_t>(IORING_FEAT_NODROP)) == 0) {
+    EXPECT_EQ(ring->cq_overflow_ptr()->load(std::memory_order_acquire), kNumEntries);
+  } else {
+    ring->cq_head_ptr()->store(kNumEntries, std::memory_order_release);
+    ASSERT_THAT(io_uring_enter(ring->fd(), 0, kNumEntries, IORING_ENTER_GETEVENTS, nullptr),
+                SyscallSucceeds());
+    EXPECT_EQ(ring->cq_tail_ptr()->load(std::memory_order_acquire), 2 * kNumEntries);
+  }
+}
+
+TEST(IoUringTest, ConcurrentIoUringEnterRealIo) {
+  // Part A: Submit a blocking `IORING_OP_READ` and an unblocking `IORING_OP_WRITE` on a pipe
+  // from two concurrent `io_uring_enter(2)` threads. Holding `IoUringStateLock` across
+  // `execute()` would deadlock when the reader blocks on the empty pipe.
+  {
+    int pipe_fds[2] = {-1, -1};
+    ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
+    auto close_pipe = fit::defer([&] {
+      close(pipe_fds[0]);
+      close(pipe_fds[1]);
+    });
+
+    auto io_uring_res = io_uring_helper::IoUring::Create(4);
+    ASSERT_THAT(io_uring_res, SyscallResultIsOk());
+    auto ring = std::move(io_uring_res.value());
+
+    constexpr char kPayload[] = "concurrent_pipe_io";
+    char read_buf[sizeof(kPayload)] = {};
+
+    ring->SubmitSqe([&](io_uring_helper::Sqe* sqe) {
+      sqe->opcode = io_uring_helper::kOpRead;
+      sqe->fd = pipe_fds[0];
+      sqe->addr = reinterpret_cast<uint64_t>(read_buf);
+      sqe->len = sizeof(read_buf);
+      sqe->off = static_cast<uint64_t>(-1);
+      sqe->user_data = 1;
+    });
+    ring->SubmitSqe([&](io_uring_helper::Sqe* sqe) {
+      sqe->opcode = io_uring_helper::kOpWrite;
+      sqe->fd = pipe_fds[1];
+      sqe->addr = reinterpret_cast<uint64_t>(kPayload);
+      sqe->len = sizeof(kPayload);
+      sqe->off = static_cast<uint64_t>(-1);
+      sqe->user_data = 2;
+    });
+
+    ASSERT_NO_FATAL_FAILURE(RunConcurrentEnters(ring->fd(), /*num_threads=*/2,
+                                                /*per_thread_submit=*/1, /*min_complete=*/1,
+                                                IORING_ENTER_GETEVENTS, /*wait_cqes=*/2));
+
+    uint32_t cq_head = ring->cq_head_ptr()->load(std::memory_order_relaxed);
+    uint32_t cq_tail = ring->cq_tail_ptr()->load(std::memory_order_acquire);
+    ASSERT_EQ(cq_tail - cq_head, 2U);
+    uint32_t mask = ring->params().cq_entries - 1;
+    bool saw_read = false;
+    bool saw_write = false;
+    for (uint32_t i = 0; i < 2; ++i) {
+      const io_uring_cqe& cqe = ring->cqes()[(cq_head + i) & mask];
+      EXPECT_EQ(cqe.res, static_cast<int32_t>(sizeof(kPayload)));
+      if (cqe.user_data == 1) {
+        saw_read = true;
+      } else if (cqe.user_data == 2) {
+        saw_write = true;
+      }
+    }
+    EXPECT_TRUE(saw_read);
+    EXPECT_TRUE(saw_write);
+    ring->cq_head_ptr()->store(cq_tail, std::memory_order_release);
+    EXPECT_EQ(memcmp(read_buf, kPayload, sizeof(kPayload)), 0);
+  }
+
+  // Part B: Exercise concurrent `IORING_OP_READ_FIXED` / `IORING_OP_WRITE_FIXED` operations with
+  // registered buffers so worker threads re-acquire `IoUringStateLock` inside `execute()`.
+  {
+    constexpr uint32_t kNumThreads = 4;
+    constexpr size_t kChunkSize = 16;
+    test_helper::ScopedTempFD temp_fd;
+    ASSERT_TRUE(temp_fd.fd() >= 0);
+
+    auto io_uring_res = io_uring_helper::IoUring::Create(16);
+    ASSERT_THAT(io_uring_res, SyscallResultIsOk());
+    auto ring = std::move(io_uring_res.value());
+
+    char write_bufs[kNumThreads][kChunkSize] = {};
+    char read_bufs[kNumThreads][kChunkSize] = {};
+    struct iovec reg_iovs[2 * kNumThreads];
+    for (uint32_t i = 0; i < kNumThreads; ++i) {
+      snprintf(write_bufs[i], kChunkSize, "slot_%u_data", i);
+      reg_iovs[i] = {.iov_base = write_bufs[i], .iov_len = kChunkSize};
+      reg_iovs[kNumThreads + i] = {.iov_base = read_bufs[i], .iov_len = kChunkSize};
+    }
+    ASSERT_THAT(io_uring_register(ring->fd(), IORING_REGISTER_BUFFERS, reg_iovs, 2 * kNumThreads),
+                SyscallSucceeds());
+
+    for (uint32_t i = 0; i < kNumThreads; ++i) {
+      ring->SubmitSqe([&, i](io_uring_helper::Sqe* sqe) {
+        sqe->opcode = IORING_OP_WRITE_FIXED;
+        sqe->fd = temp_fd.fd();
+        sqe->addr = reinterpret_cast<uint64_t>(write_bufs[i]);
+        sqe->len = kChunkSize;
+        sqe->off = static_cast<uint64_t>(i) * kChunkSize;
+        sqe->buf_index = static_cast<uint16_t>(i);
+        sqe->user_data = i + 1;
+      });
+    }
+
+    auto verify_wave_cqes = [&]() {
+      uint32_t cq_head = ring->cq_head_ptr()->load(std::memory_order_relaxed);
+      uint32_t cq_tail = ring->cq_tail_ptr()->load(std::memory_order_acquire);
+      ASSERT_EQ(cq_tail - cq_head, kNumThreads);
+      uint32_t mask = ring->params().cq_entries - 1;
+      for (uint32_t i = 0; i < kNumThreads; ++i) {
+        const io_uring_cqe& cqe = ring->cqes()[(cq_head + i) & mask];
+        EXPECT_EQ(cqe.res, static_cast<int32_t>(kChunkSize));
+      }
+      ring->cq_head_ptr()->store(cq_tail, std::memory_order_release);
+    };
+
+    ASSERT_NO_FATAL_FAILURE(RunConcurrentEnters(ring->fd(), kNumThreads, /*per_thread_submit=*/1,
+                                                /*min_complete=*/1, IORING_ENTER_GETEVENTS,
+                                                /*wait_cqes=*/kNumThreads));
+    ASSERT_NO_FATAL_FAILURE(verify_wave_cqes());
+
+    for (uint32_t i = 0; i < kNumThreads; ++i) {
+      ring->SubmitSqe([&, i](io_uring_helper::Sqe* sqe) {
+        sqe->opcode = IORING_OP_READ_FIXED;
+        sqe->fd = temp_fd.fd();
+        sqe->addr = reinterpret_cast<uint64_t>(read_bufs[i]);
+        sqe->len = kChunkSize;
+        sqe->off = static_cast<uint64_t>(i) * kChunkSize;
+        sqe->buf_index = static_cast<uint16_t>(kNumThreads + i);
+        sqe->user_data = kNumThreads + i + 1;
+      });
+    }
+    ASSERT_NO_FATAL_FAILURE(RunConcurrentEnters(ring->fd(), kNumThreads, /*per_thread_submit=*/1,
+                                                /*min_complete=*/1, IORING_ENTER_GETEVENTS,
+                                                /*wait_cqes=*/kNumThreads));
+    ASSERT_NO_FATAL_FAILURE(verify_wave_cqes());
+
+    for (uint32_t i = 0; i < kNumThreads; ++i) {
+      EXPECT_EQ(memcmp(read_bufs[i], write_bufs[i], kChunkSize), 0);
+    }
+  }
 }
 
 }  // namespace

@@ -339,6 +339,7 @@ const CQES_OFFSET: usize = std::mem::size_of::<ControlHeader>();
 fn align_ring_field(offset: usize) -> usize {
     offset.next_multiple_of(RING_ALIGNMENT)
 }
+#[derive(Debug)]
 struct IoUringMetadata {
     /// The number of entries in the submission queue.
     sq_entries: u32,
@@ -464,6 +465,7 @@ fn write_object<T: IntoBytes + Immutable>(
 }
 
 /// The memory the IoUring shares with userspace.
+#[derive(Debug)]
 struct IoUringQueue {
     /// Metadata about the layout of this memory.
     metadata: IoUringMetadata,
@@ -507,7 +509,7 @@ impl IoUringQueue {
         })
     }
 
-    fn write_header(&self, header: ControlHeader) -> Result<(), Errno> {
+    fn write_header(&mut self, header: ControlHeader) -> Result<(), Errno> {
         write_object(&self.ring_buffer, 0, &header).map_err(|_| errno!(ENOMEM))
     }
 
@@ -515,7 +517,7 @@ impl IoUringQueue {
         read_object(&self.ring_buffer, std::mem::offset_of!(ControlHeader, sq_head) as u64)
     }
 
-    fn write_sq_head(&self, value: u32) -> Result<(), Errno> {
+    fn write_sq_head(&mut self, value: u32) -> Result<(), Errno> {
         write_object(&self.ring_buffer, std::mem::offset_of!(ControlHeader, sq_head) as u64, &value)
     }
 
@@ -535,7 +537,7 @@ impl IoUringQueue {
         read_object(&self.ring_buffer, std::mem::offset_of!(ControlHeader, cq_tail) as u64)
     }
 
-    fn write_cq_tail(&self, value: u32) -> Result<(), Errno> {
+    fn write_cq_tail(&mut self, value: u32) -> Result<(), Errno> {
         // TODO(https://fxbug.dev/297431387): Writing the tail field should be atomic with ordering
         // release once we map these buffers into kernel memory.
         write_object(&self.ring_buffer, std::mem::offset_of!(ControlHeader, cq_tail) as u64, &value)
@@ -550,11 +552,11 @@ impl IoUringQueue {
         read_object(&self.sq_entries, self.metadata.sq_entry_offset(sqe_index))
     }
 
-    fn write_cq_entry(&self, index: u32, entry: &CqEntry) -> Result<(), Errno> {
+    fn write_cq_entry(&mut self, index: u32, entry: &CqEntry) -> Result<(), Errno> {
         write_object(&self.ring_buffer, self.metadata.cq_entry_offset(index), entry)
     }
 
-    fn increment_overflow(&self) -> Result<(), Errno> {
+    fn increment_overflow(&mut self) -> Result<(), Errno> {
         // TODO(https://fxbug.dev/297431387): Incrementing the overflow count should be an atomic
         // operation.
         let offset = std::mem::offset_of!(ControlHeader, cq_overflow) as u64;
@@ -567,7 +569,7 @@ impl IoUringQueue {
     /// entries.
     ///
     /// Returns `None` if the submission queue is empty.
-    fn pop_sq_entry(&self) -> Result<Option<SqEntry>, Errno> {
+    fn pop_sq_entry(&mut self) -> Result<Option<SqEntry>, Errno> {
         let tail = self.read_sq_tail()?;
         let head = self.read_sq_head()?;
         if head != tail {
@@ -584,7 +586,7 @@ impl IoUringQueue {
     ///
     /// If there is no room in the completion queue, this function will increment the overflow
     /// counter.
-    fn push_cq_entry(&self, entry: &CqEntry) -> Result<(), Errno> {
+    fn push_cq_entry(&mut self, entry: &CqEntry) -> Result<(), Errno> {
         let head = self.read_cq_head()?;
         let tail = self.read_cq_tail()?;
         // Check that the offset for the tail location doesn't collide with the head of the queue.
@@ -602,13 +604,17 @@ impl IoUringQueue {
 }
 
 pub struct IoUringFileObject {
-    queue: IoUringQueue,
+    ring_buffer: Arc<MemoryObject>,
+    ring_buffer_size: usize,
+    sq_entries: Arc<MemoryObject>,
+    sq_entries_size: usize,
     state: LockDepMutex<IoUringFileMutableState, IoUringStateLock>,
     _flags: IoRingSetupFlags,
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 struct IoUringFileMutableState {
+    queue: IoUringQueue,
     registered_buffers: UserBuffers,
     registered_iobuffers: Vec<IoUringProviderRingBuffer>,
 }
@@ -633,7 +639,7 @@ impl IoUringFileObject {
             sq_entries * 2
         };
 
-        let queue =
+        let mut queue =
             IoUringQueue::new(IoUringMetadata { sq_entries: sq_entries, cq_entries: cq_entries })?;
 
         queue.write_header(ControlHeader {
@@ -668,8 +674,22 @@ impl IoUringFileObject {
             ..Default::default()
         };
 
-        let object =
-            Box::new(IoUringFileObject { queue, state: Default::default(), _flags: flags });
+        let ring_buffer = queue.ring_buffer.clone();
+        let ring_buffer_size = queue.metadata.ring_buffer_size();
+        let sq_entries = queue.sq_entries.clone();
+        let sq_entries_size = queue.metadata.sq_entries_size();
+        let object = Box::new(IoUringFileObject {
+            ring_buffer,
+            ring_buffer_size,
+            sq_entries,
+            sq_entries_size,
+            state: LockDepMutex::new(IoUringFileMutableState {
+                queue,
+                registered_buffers: Default::default(),
+                registered_iobuffers: Default::default(),
+            }),
+            _flags: flags,
+        });
         Anon::new_file(current_task, object, OpenFlags::RDWR, "[io_uring]")
     }
 
@@ -751,15 +771,21 @@ impl IoUringFileObject {
     ) -> Result<u32, Errno> {
         let mut submitted = 0;
         while submitted < to_submit {
-            let Some(sq_entry) = self.queue.pop_sq_entry()? else {
+            // Serialize ring pops and pushes under `IoUringStateLock`, releasing the lock across
+            // `self.execute(...)` because I/O syscalls acquire `FileObjectOffset` and
+            // `UninterruptibleLock` (which precede `IoUringStateLock` in LockDep) and re-enter
+            // `self.state` for registered buffers.
+            let Some(sq_entry) = self.state.lock().queue.pop_sq_entry()? else {
                 break;
             };
             submitted += 1;
-            // We currently act as if every SqEntry has IOSQE_IO_DRAIN.
+            // Entries execute sequentially within a single `enter()` call while
+            // `IoUringStateLock` is released; concurrent `io_uring_enter(2)` calls can still
+            // execute popped entries concurrently and push CQEs in completion order.
             let mut complete_flags: u32 = 0;
             let result = self.execute(current_task, &sq_entry, &mut complete_flags);
             let cq_entry = sq_entry.complete(result, complete_flags);
-            self.queue.push_cq_entry(&cq_entry)?;
+            self.state.lock().queue.push_cq_entry(&cq_entry)?;
         }
         Ok(submitted)
     }
@@ -1127,10 +1153,8 @@ impl FileOps for IoUringFileObject {
         }
         let magic_offset: u32 = memory_offset.try_into().map_err(|_| errno!(EINVAL))?;
         let (memory, region_size) = match magic_offset {
-            IORING_OFF_SQ_RING | IORING_OFF_CQ_RING => {
-                (&self.queue.ring_buffer, self.queue.metadata.ring_buffer_size())
-            }
-            IORING_OFF_SQES => (&self.queue.sq_entries, self.queue.metadata.sq_entries_size()),
+            IORING_OFF_SQ_RING | IORING_OFF_CQ_RING => (&self.ring_buffer, self.ring_buffer_size),
+            IORING_OFF_SQES => (&self.sq_entries, self.sq_entries_size),
             _ => return error!(EINVAL),
         };
         if length > region_size.next_multiple_of(*PAGE_SIZE as usize) {
