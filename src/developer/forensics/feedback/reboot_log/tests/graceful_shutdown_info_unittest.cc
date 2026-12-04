@@ -6,7 +6,10 @@
 
 #include <fidl/fuchsia.hardware.power.statecontrol/cpp/fidl.h>
 
+#include <cstdint>
 #include <format>
+#include <limits>
+#include <unordered_set>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -24,12 +27,18 @@ namespace {
 
 using ::fuchsia_hardware_power_statecontrol::ShutdownAction;
 using ::fuchsia_hardware_power_statecontrol::ShutdownOptions;
+using ::fuchsia_hardware_power_statecontrol::ShutdownReason;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
+using ::testing::IsEmpty;
+using ::testing::TestParamInfo;
+using ::testing::TestWithParam;
+using ::testing::ValuesIn;
 
 constexpr char kFilename[] = "graceful_shutdown_info.json";
 constexpr zx::duration kDefaultUptime = zx::msec(65487494);
 constexpr zx::duration kDefaultRuntime = zx::msec(64208920);
+constexpr uint32_t kMaxFidlEnumOrdinal = std::numeric_limits<uint16_t>::max();
 
 std::string BuildJsonWithEmptyReasons(const std::string_view action,
                                       const zx::duration uptime = kDefaultUptime,
@@ -435,6 +444,197 @@ TEST_P(ToGracefulShutdownActionTest, ToGracefulShutdownAction) {
 
 TEST(GracefulShutdownInfoDeathTest, ToGracefulShutdownActionRequiresAction) {
   ASSERT_DEATH(ToGracefulShutdownAction(ShutdownOptions()), "");
+}
+
+struct ToGracefulShutdownReasonsTestParam {
+  std::string test_name;
+  ShutdownReason input_reason;
+  GracefulShutdownReason expected_reason;
+};
+
+class ToGracefulShutdownReasonsTest : public TestWithParam<ToGracefulShutdownReasonsTestParam> {};
+
+std::vector<ToGracefulShutdownReasonsTestParam> ToGracefulShutdownReasonsTestCases() {
+  return {
+      {
+          .test_name = "UserRequest",
+          .input_reason = ShutdownReason::kUserRequest,
+          .expected_reason = GracefulShutdownReason::kUserRequest,
+      },
+      {
+          .test_name = "DeveloperRequest",
+          .input_reason = ShutdownReason::kDeveloperRequest,
+          .expected_reason = GracefulShutdownReason::kDeveloperRequest,
+      },
+      {
+          .test_name = "SystemUpdate",
+          .input_reason = ShutdownReason::kSystemUpdate,
+          .expected_reason = GracefulShutdownReason::kSystemUpdate,
+      },
+      {
+          .test_name = "RetrySystemUpdate",
+          .input_reason = ShutdownReason::kRetrySystemUpdate,
+          .expected_reason = GracefulShutdownReason::kRetrySystemUpdate,
+      },
+      {
+          .test_name = "HighTemperature",
+          .input_reason = ShutdownReason::kHighTemperature,
+          .expected_reason = GracefulShutdownReason::kHighTemperature,
+      },
+      {
+          .test_name = "FactoryDataReset",
+          .input_reason = ShutdownReason::kFactoryDataReset,
+          .expected_reason = GracefulShutdownReason::kFdr,
+      },
+      {
+          .test_name = "SessionFailure",
+          .input_reason = ShutdownReason::kSessionFailure,
+          .expected_reason = GracefulShutdownReason::kSessionFailure,
+      },
+      {
+          .test_name = "CriticalComponentFailure",
+          .input_reason = ShutdownReason::kCriticalComponentFailure,
+          .expected_reason = GracefulShutdownReason::kCriticalComponentFailure,
+      },
+      {
+          .test_name = "ZbiSwap",
+          .input_reason = ShutdownReason::kZbiSwap,
+          .expected_reason = GracefulShutdownReason::kZbiSwap,
+      },
+      {
+          .test_name = "OutOfMemory",
+          .input_reason = ShutdownReason::kOutOfMemory,
+          .expected_reason = GracefulShutdownReason::kOutOfMemory,
+      },
+      {
+          .test_name = "NetstackMigration",
+          .input_reason = ShutdownReason::kNetstackMigration,
+          .expected_reason = GracefulShutdownReason::kNetstackMigration,
+      },
+      {
+          .test_name = "AndroidUnexpectedReason",
+          .input_reason = ShutdownReason::kAndroidUnexpectedReason,
+          .expected_reason = GracefulShutdownReason::kAndroidUnexpectedReason,
+      },
+      {
+          .test_name = "AndroidRescueParty",
+          .input_reason = ShutdownReason::kAndroidRescueParty,
+          .expected_reason = GracefulShutdownReason::kAndroidRescueParty,
+      },
+      {
+          .test_name = "AndroidCriticalProcessFailure",
+          .input_reason = ShutdownReason::kAndroidCriticalProcessFailure,
+          .expected_reason = GracefulShutdownReason::kAndroidCriticalProcessFailure,
+      },
+      {
+          .test_name = "StarnixContainerNoReason",
+          .input_reason = ShutdownReason::kStarnixContainerNoReason,
+          .expected_reason = GracefulShutdownReason::kAndroidNoReason,
+      },
+      {
+          .test_name = "UserRequestDeviceStuck",
+          .input_reason = ShutdownReason::kUserRequestDeviceStuck,
+          .expected_reason = GracefulShutdownReason::kUserRequestDeviceStuck,
+      },
+      {
+          .test_name = "BatteryDrained",
+          .input_reason = ShutdownReason::kBatteryDrained,
+          .expected_reason = GracefulShutdownReason::kBatteryDrained,
+      },
+      {
+          .test_name = "SuspensionFailure",
+          .input_reason = ShutdownReason::kSuspensionFailure,
+          .expected_reason = GracefulShutdownReason::kSuspensionFailure,
+      },
+      {
+          .test_name = "CriticalDriverFailure",
+          .input_reason = ShutdownReason::kCriticalDriverFailure,
+          .expected_reason = GracefulShutdownReason::kCriticalDriverFailure,
+      },
+      {
+          .test_name = "PowerLevelTransitionStuck",
+          .input_reason = ShutdownReason::kPowerLevelTransitionStuck,
+          .expected_reason = GracefulShutdownReason::kPowerLevelTransitionStuck,
+      },
+      {
+          .test_name = "NotSupported",
+          .input_reason = ShutdownReason::Unknown(),
+          .expected_reason = GracefulShutdownReason::kNotSupported,
+      },
+  };
+}
+
+INSTANTIATE_TEST_SUITE_P(WithVariousShutdownReasons, ToGracefulShutdownReasonsTest,
+                         ValuesIn(ToGracefulShutdownReasonsTestCases()),
+                         [](const TestParamInfo<ToGracefulShutdownReasonsTestParam>& info) {
+                           return info.param.test_name;
+                         });
+
+TEST_P(ToGracefulShutdownReasonsTest, ConvertsReason) {
+  const ToGracefulShutdownReasonsTestParam& param = GetParam();
+
+  ShutdownOptions options;
+  options.reasons(std::vector<ShutdownReason>{param.input_reason});
+  EXPECT_THAT(ToGracefulShutdownReasons(options), ElementsAre(param.expected_reason));
+}
+
+TEST(GracefulShutdownInfoTest, ToGracefulShutdownReasonsMissingReasons) {
+  EXPECT_THAT(ToGracefulShutdownReasons(ShutdownOptions()), IsEmpty());
+}
+
+TEST(GracefulShutdownInfoTest, ToGracefulShutdownReasonsEmptyReasons) {
+  ShutdownOptions options;
+  options.reasons(std::vector<ShutdownReason>{});
+  EXPECT_THAT(ToGracefulShutdownReasons(options), IsEmpty());
+}
+
+TEST(GracefulShutdownInfoTest, ToGracefulShutdownReasonsMultipleReasons) {
+  ShutdownOptions options;
+  options.reasons(std::vector<ShutdownReason>{
+      ShutdownReason::kSystemUpdate,
+      ShutdownReason::kNetstackMigration,
+      ShutdownReason::Unknown(),
+  });
+  EXPECT_THAT(
+      ToGracefulShutdownReasons(options),
+      ElementsAre(GracefulShutdownReason::kSystemUpdate, GracefulShutdownReason::kNetstackMigration,
+                  GracefulShutdownReason::kNotSupported));
+}
+
+TEST(GracefulShutdownInfoTest, ToGracefulShutdownReasonsHandlesAllKnownReasons) {
+  std::unordered_set<uint32_t> tested_reasons;
+  for (const ToGracefulShutdownReasonsTestParam& param : ToGracefulShutdownReasonsTestCases()) {
+    const uint32_t ordinal = fidl::ToUnderlying(param.input_reason);
+    EXPECT_TRUE(tested_reasons.insert(ordinal).second)
+        << "Duplicate ToGracefulShutdownReasonsTest case for ordinal " << ordinal;
+  }
+
+  std::unordered_set<GracefulShutdownReason> seen_reasons;
+
+  // ShutdownReason is a flexible FIDL enum with a uint32_t underlying type, so switch statements
+  // require a default branch. Check every known ordinal up to kMaxFidlEnumOrdinal so adding a new
+  // ShutdownReason without updating ToGracefulShutdownReasons() or its parameterized suite fails
+  // this test.
+  for (uint32_t i = 0; i <= kMaxFidlEnumOrdinal; ++i) {
+    const ShutdownReason reason(i);
+    if (reason.IsUnknown()) {
+      continue;
+    }
+
+    SCOPED_TRACE(std::format("ShutdownReason ordinal {}", i));
+    EXPECT_TRUE(tested_reasons.contains(i));
+
+    ShutdownOptions options;
+    options.reasons(std::vector<ShutdownReason>{reason});
+
+    const std::vector<GracefulShutdownReason> converted = ToGracefulShutdownReasons(options);
+    ASSERT_EQ(converted.size(), 1u);
+    EXPECT_NE(converted[0], GracefulShutdownReason::kNotSet);
+    EXPECT_NE(converted[0], GracefulShutdownReason::kNotSupported);
+    EXPECT_NE(converted[0], GracefulShutdownReason::kNotParseable);
+    EXPECT_TRUE(seen_reasons.insert(converted[0]).second);
+  }
+  EXPECT_FALSE(seen_reasons.empty());
 }
 
 struct ReasonTestParam {
