@@ -79,7 +79,7 @@ class BlobVerifierTest : public testing::TestWithParam<BlobLayoutFormat> {
   }
 
  private:
-  std::shared_ptr<BlobfsMetrics> metrics_ = std::make_shared<BlobfsMetrics>(false);
+  std::shared_ptr<BlobfsMetrics> metrics_ = std::make_shared<BlobfsMetrics>();
 };
 
 void FillWithRandom(uint8_t* buf, size_t len) {

@@ -9,13 +9,8 @@
 
 #include <lib/inspect/cpp/inspector.h>
 #include <lib/inspect/cpp/vmo/types.h>
-#include <zircon/compiler.h>
 
 #include <cstdint>
-#include <map>
-#include <mutex>
-
-#include <fbl/string.h>
 
 #include "src/storage/blobfs/blob_layout.h"
 #include "src/storage/blobfs/metrics/read_metrics.h"
@@ -24,21 +19,15 @@
 
 namespace blobfs {
 
-// This struct holds the inspect node for a blob and a map from block index to page-in frequency.
-struct BlobPageInFrequencies {
-  inspect::Node blob_root_node;
-  std::map<uint64_t, inspect::UintProperty> offset_map;
-};
-
 // Encapsulates Blobfs-specific metrics available via Inspect.
 //
-// TODO(https://fxbug.dev/42160612): Make this properly thread-safe.  IncrementPageIn(),
-// paged_read_metrics(), unpaged_read_metrics(), and verification_metrics() are not thread safe.
+// TODO(https://fxbug.dev/42160612): Make this properly thread-safe. paged_read_metrics(),
+// unpaged_read_metrics(), and verification_metrics() are not thread safe.
 // TODO(https://fxbug.dev/42160612): Make this class encapsulate all Blobfs-specific metrics, and
 // have BlobfsInspectTree take ownership of it.
 class BlobfsMetrics final {
  public:
-  explicit BlobfsMetrics(bool should_record_page_in, inspect::Inspector inspector = {});
+  explicit BlobfsMetrics(inspect::Inspector inspector = {});
   ~BlobfsMetrics() = default;
 
   // Updates aggregate information about the total number of created blobs since mounting.
@@ -51,12 +40,6 @@ class BlobfsMetrics final {
   void UpdateClientWrite(uint64_t data_size, uint64_t merkle_size,
                          const fs::Duration& enqueue_duration,
                          const fs::Duration& generate_duration);
-
-  // Increments the frequency count for blocks in the range [|offset|, |offset| + |length|). This
-  // method must only be called from the pager thread.
-  // NOTE: This method is a NOP unless |BLOBFS_ENABLE_PAGE_IN_METRICS| compiler flag
-  // has been set in the BUILD.gn
-  void IncrementPageIn(const fbl::String& merkle_hash, uint64_t offset, uint64_t length);
 
   // Add 1 blob for the given layout. Call on blob write completion.
   void IncrementBlobLayoutCount(BlobLayoutFormat layout);
@@ -89,7 +72,6 @@ class BlobfsMetrics final {
   inspect::Node lookup_stats_ = root_.CreateChild("lookup_stats");
   inspect::Node paged_read_stats_ = root_.CreateChild("paged_read_stats");
   inspect::Node unpaged_read_stats_ = root_.CreateChild("unpaged_read_stats");
-  inspect::Node page_in_frequency_stats_ = root_.CreateChild("page_in_frequency_stats");
   inspect::Node blob_layout_stats_ = root_.CreateChild("blob_layout_stats");
 
   // Allocation properties
@@ -122,12 +104,6 @@ class BlobfsMetrics final {
       blob_layout_stats_.CreateUint("padded_layout_blobs", 0);
   inspect::UintProperty compact_layout_blobs_ =
       blob_layout_stats_.CreateUint("compact_layout_blobs", 0);
-
-  // PAGE-IN FREQUENCY STATS
-  const bool should_record_page_in_ = false;
-  std::mutex frequencies_lock_;
-  std::map<fbl::String, BlobPageInFrequencies> all_page_in_frequencies_
-      __TA_GUARDED(frequencies_lock_);
 
   // VERIFICATION STATS
   VerificationMetrics verification_metrics_;

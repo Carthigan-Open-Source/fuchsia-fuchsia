@@ -2,28 +2,21 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <fidl/fuchsia.inspect/cpp/fidl.h>
-#include <lib/async-loop/default.h>
-#include <lib/async-loop/loop.h>
-#include <lib/async/cpp/executor.h>
 #include <lib/fzl/time.h>
-#include <lib/inspect/component/cpp/service.h>
-#include <lib/inspect/component/cpp/testing.h>
-#include <lib/inspect/cpp/hierarchy.h>
-#include <lib/inspect/cpp/inspect.h>
 #include <lib/inspect/cpp/vmo/types.h>
-#include <unistd.h>
-#include <zircon/time.h>
+#include <lib/zx/time.h>
 #include <zircon/types.h>
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <thread>
 
 #include <gtest/gtest.h>
 
-#include "src/lib/testing/loop_fixture/real_loop_fixture.h"
-#include "src/storage/blobfs/blobfs_metrics.h"
-#include "src/storage/blobfs/format.h"
+#include "src/storage/blobfs/compression_settings.h"
+#include "src/storage/blobfs/metrics/read_metrics.h"
+#include "src/storage/blobfs/metrics/verification_metrics.h"
 
 namespace blobfs {
 namespace {
@@ -103,56 +96,6 @@ TEST(VerificationMetricsTest, MerkleVerifyMultithreaded) {
   EXPECT_EQ(stats.data_size, kDataBytes * kNumThreads);
   EXPECT_EQ(stats.merkle_size, kMerkleBytes * kNumThreads);
   EXPECT_EQ(stats.verification_time, static_cast<zx_ticks_t>(kDuration * kNumThreads));
-}
-
-class MetricsTest : public gtest::RealLoopFixture {
- public:
-  MetricsTest() : executor_(dispatcher()) {}
-
-  inspect::Hierarchy TakeSnapshot(inspect::testing::TreeClient tree) {
-    bool done = false;
-    inspect::Hierarchy hierarchy;
-
-    executor_.schedule_task(inspect::testing::ReadFromTree(tree, dispatcher())
-                                .and_then([&](inspect::Hierarchy& result) {
-                                  hierarchy = std::move(result);
-                                  done = true;
-                                }));
-
-    RunLoopUntil([&] { return done; });
-
-    return hierarchy;
-  }
-
-  async::Executor executor_;
-};
-
-TEST_F(MetricsTest, PageInMetrics) {
-  // Create the Metrics object (with page-in recording enabled) and record a page-in
-  BlobfsMetrics metrics{true};
-  metrics.IncrementPageIn("0123456789", 8192, 100);
-
-  // Setup a connection to the Inspect VMO
-  auto endpoints = fidl::CreateEndpoints<fuchsia_inspect::Tree>();
-  inspect::TreeServer::StartSelfManagedServer(
-      *metrics.inspector(),
-      inspect::TreeHandlerSettings{.snapshot_behavior = inspect::TreeServerSendPreference::Frozen(
-                                       inspect::TreeServerSendPreference::Type::DeepCopy)},
-      dispatcher(), std::move(endpoints->server));
-
-  // Take a snapshot of the tree and verify the hierarchy
-  const inspect::Hierarchy hierarchy =
-      TakeSnapshot(inspect::testing::TreeClient{std::move(endpoints->client), dispatcher()});
-
-  const inspect::Hierarchy* blob_frequencies =
-      hierarchy.GetByPath({"page_in_frequency_stats", "0123456789"});
-  EXPECT_NE(blob_frequencies, nullptr);
-
-  // Block index is counted in multiples of 8192
-  const inspect::UintPropertyValue* frequency =
-      blob_frequencies->node().get_property<inspect::UintPropertyValue>("1");
-  EXPECT_NE(frequency, nullptr);
-  EXPECT_EQ(frequency->value(), 1ul);
 }
 
 }  // namespace

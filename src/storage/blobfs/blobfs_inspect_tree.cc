@@ -18,29 +18,10 @@
 #include "src/storage/lib/vfs/cpp/inspect/inspect_data.h"
 #include "src/storage/lib/vfs/cpp/inspect/inspect_tree.h"
 
-namespace {
-
-inspect::Inspector CreateInspector() {
-#ifdef BLOBFS_ENABLE_LARGE_INSPECT_VMO
-  // When recording page-in frequencies, a much larger Inspect VMO is required (>512KB).
-  //
-  // TODO(https://fxbug.dev/42137068): Inspect should print warnings about overflowing the maximum
-  // size of a VMO.
-  const size_t kMaxInspectVmoSize = 2UL * 1024UL * 1024UL;
-  return inspect::Inspector(inspect::InspectSettings{.maximum_size = kMaxInspectVmoSize});
-#else
-  // Use default inspect settings (currently sets the Inspect VMO size to 256KiB).
-  return inspect::Inspector();
-#endif
-}
-
-}  // namespace
-
 namespace blobfs {
 
 BlobfsInspectTree::BlobfsInspectTree()
-    : inspector_(CreateInspector()),
-      opstats_node_(inspector_.GetRoot().CreateChild("fs.opstats")),
+    : opstats_node_(inspector_.GetRoot().CreateChild("fs.opstats")),
       node_operations_(opstats_node_),
       detail_node_(inspector_.GetRoot().CreateChild(fs_inspect::kDetailNodeName)),
       fragmentation_metrics_node_(detail_node_.CreateChild("fragmentation_metrics")),
@@ -81,21 +62,18 @@ void BlobfsInspectTree::UpdateFvmData(const block_client::BlockDevice& device, b
 
 fs_inspect::NodeCallbacks BlobfsInspectTree::CreateCallbacks() {
   return {
-      .info_callback =
-          [this] {
-            std::lock_guard guard(info_mutex_);
-            return info_;
-          },
-      .usage_callback =
-          [this] {
-            std::lock_guard guard(usage_mutex_);
-            return usage_;
-          },
-      .fvm_callback =
-          [this] {
-            std::lock_guard guard(fvm_mutex_);
-            return fvm_;
-          },
+      .info_callback = [this] {
+        std::lock_guard guard(info_mutex_);
+        return info_;
+      },
+      .usage_callback = [this] {
+        std::lock_guard guard(usage_mutex_);
+        return usage_;
+      },
+      .fvm_callback = [this] {
+        std::lock_guard guard(fvm_mutex_);
+        return fvm_;
+      },
   };
 }
 

@@ -101,7 +101,7 @@ class MockTransactionManager : public TransactionManager, public block_client::B
   zx_status_t VolumeShrink(uint64_t offset, uint64_t length) final { return ZX_ERR_NOT_SUPPORTED; }
 
  private:
-  std::shared_ptr<BlobfsMetrics> metrics_ = std::make_shared<BlobfsMetrics>(false);
+  std::shared_ptr<BlobfsMetrics> metrics_ = std::make_shared<BlobfsMetrics>();
   Superblock superblock_{};
   std::vector<std::optional<zx::vmo>> attached_vmos_ __TA_GUARDED(lock_);
   TransactionCallback transaction_callback_ __TA_GUARDED(lock_);

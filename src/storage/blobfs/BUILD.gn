@@ -4,13 +4,6 @@
 
 import("//build/components.gni")
 
-declare_args() {
-  # Set this to true when configuring gn args to enable blobfs page-in metrics
-  # recording. This will also increase the inspect VMO size for blobfs to 2 MiB,
-  # to accommodate the large number of metrics entries.
-  blobfs_page_in_metrics_recording = false
-}
-
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/fvm:client, //src/storage/lib/vfs/cpp/inspect:inspect, //src/storage/lib/vfs/cpp/journal:journal migrate
 static_library("blobfs") {
   friend = [
@@ -224,19 +217,6 @@ static_library("blobfs") {
       "allocator/host_allocator.h",
       "fsck_host.cc",
       "host.cc",
-    ]
-  }
-
-  defines = []
-
-  if (blobfs_page_in_metrics_recording) {
-    defines += [
-      # Enable blobfs page-in metrics.
-      "BLOBFS_ENABLE_PAGE_IN_METRICS",
-
-      # The page-in metrics feature requires a large Inspect VMO (>512KB) for
-      # blobfs.
-      "BLOBFS_ENABLE_LARGE_INSPECT_VMO",
     ]
   }
 }

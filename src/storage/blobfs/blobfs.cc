@@ -116,14 +116,6 @@ zx_status_t LoadSuperblock(const fuchsia_storage_block::wire::BlockInfo& block_i
   return CheckSuperblock(superblock, blocks, /*quiet=*/false);
 }
 
-std::shared_ptr<BlobfsMetrics> CreateBlobfsMetrics(inspect::Inspector inspector) {
-  bool enable_page_in_metrics = false;
-#ifdef BLOBFS_ENABLE_PAGE_IN_METRICS
-  enable_page_in_metrics = true;
-#endif
-  return std::make_shared<BlobfsMetrics>(enable_page_in_metrics, std::move(inspector));
-}
-
 }  // namespace
 
 zx::result<std::unique_ptr<Blobfs>> Blobfs::Create(async_dispatcher_t* dispatcher,
@@ -566,13 +558,12 @@ void Blobfs::WriteInfo(BlobTransaction& transaction, bool write_backup) {
   memcpy(info_mapping_.start(), &info_, sizeof(info_));
   storage::UnbufferedOperation operation = {
       .vmo = zx::unowned_vmo(info_mapping_.vmo().get()),
-      .op =
-          {
-              .type = storage::OperationType::kWrite,
-              .vmo_offset = 0,
-              .dev_offset = 0,
-              .length = 1,
-          },
+      .op = {
+          .type = storage::OperationType::kWrite,
+          .vmo_offset = 0,
+          .dev_offset = 0,
+          .length = 1,
+      },
   };
   transaction.AddOperation(operation);
   if (write_backup) {
@@ -700,13 +691,12 @@ zx_status_t Blobfs::AddInodes(Allocator* allocator) {
   if (zeroed_nodes_blocks > 0) {
     transaction.AddOperation({
         .vmo = zx::unowned_vmo(allocator->GetNodeMapVmo().get()),
-        .op =
-            {
-                .type = storage::OperationType::kWrite,
-                .vmo_offset = inoblks_old,
-                .dev_offset = NodeMapStartBlock(info_) + inoblks_old,
-                .length = zeroed_nodes_blocks,
-            },
+        .op = {
+            .type = storage::OperationType::kWrite,
+            .vmo_offset = inoblks_old,
+            .dev_offset = NodeMapStartBlock(info_) + inoblks_old,
+            .length = zeroed_nodes_blocks,
+        },
     });
   }
   transaction.Commit(*journal_);
@@ -765,13 +755,12 @@ zx_status_t Blobfs::AddBlocks(size_t nblocks, RawBitmap* block_map) {
   if (zeroed_bitmap_blocks > 0) {
     storage::UnbufferedOperation operation = {
         .vmo = zx::unowned_vmo(block_map->StorageUnsafe()->GetVmo().get()),
-        .op =
-            {
-                .type = storage::OperationType::kWrite,
-                .vmo_offset = abmblks_old,
-                .dev_offset = BlockMapStartBlock(info_) + abmblks_old,
-                .length = zeroed_bitmap_blocks,
-            },
+        .op = {
+            .type = storage::OperationType::kWrite,
+            .vmo_offset = abmblks_old,
+            .dev_offset = BlockMapStartBlock(info_) + abmblks_old,
+            .length = zeroed_bitmap_blocks,
+        },
     };
     transaction.AddOperation(operation);
   }
@@ -874,7 +863,7 @@ Blobfs::Blobfs(async_dispatcher_t* dispatcher, std::unique_ptr<BlockDevice> devi
       dispatcher_(dispatcher),
       block_device_(std::move(device)),
       writability_(writable),
-      metrics_(CreateBlobfsMetrics(inspect_tree_.inspector())),
+      metrics_(std::make_shared<BlobfsMetrics>(inspect_tree_.inspector())),
       decompression_connector_(decompression_connector) {
   ZX_ASSERT(vfs_);
 

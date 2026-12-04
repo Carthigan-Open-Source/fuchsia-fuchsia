@@ -30,7 +30,6 @@
 #include <vector>
 
 #include <fbl/algorithm.h>
-#include <fbl/string.h>
 
 #include "src/storage/blobfs/blobfs_metrics.h"
 #include "src/storage/blobfs/compression/external_decompressor.h"
@@ -273,9 +272,6 @@ PagerErrorStatus PageLoader::Worker::TransferUncompressedPages(
     offset += length;
   }
 
-  fbl::String merkle_root_hash = info.verifier->digest().ToString();
-  metrics_->IncrementPageIn(merkle_root_hash, start_offset, total_length);
-
   return PagerErrorStatus::kOK;
 }
 
@@ -304,8 +300,6 @@ PagerErrorStatus PageLoader::Worker::TransferChunkedPages(
   const auto [offset, length] = GetBlockAlignedReadRange(info, requested_offset, requested_length);
 
   TRACE_DURATION("blobfs", "PageLoader::TransferChunkedPages", "offset", offset, "length", length);
-
-  fbl::String merkle_root_hash = info.verifier->digest().ToString();
 
   size_t current_decompressed_offset = offset;
   size_t desired_decompressed_end = offset + length;
@@ -377,8 +371,6 @@ PagerErrorStatus PageLoader::Worker::TransferChunkedPages(
     // All of the pages were transferred out of the sandbox buffer, they no longer need to be
     // decommitted.
     decommit_sandbox.cancel();
-
-    metrics_->IncrementPageIn(merkle_root_hash, read_offset, read_len);
 
     // Advance the required decompressed offset based on how much has already been populated.
     current_decompressed_offset = mapping.decompressed_offset + mapping.decompressed_length;
@@ -460,9 +452,6 @@ PagerErrorStatus PageLoader::Worker::TransferDriverDecompressedPages(
 
     offset = mapping.decompressed_offset + mapping.decompressed_length;
   }
-
-  fbl::String merkle_root_hash = info.verifier->digest().ToString();
-  metrics_->IncrementPageIn(merkle_root_hash, start_offset, total_length);
 
   return PagerErrorStatus::kOK;
 }
