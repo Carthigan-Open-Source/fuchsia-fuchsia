@@ -34,6 +34,8 @@ rustc_binary(
         "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_rust",
         "//sdk/rust/zx",
         "//src/connectivity/bluetooth/lib/battery-client",
+        "//src/lib/diagnostics/inspect/runtime/rust",
+        "//src/lib/diagnostics/inspect/rust",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fidl_table_validation",
         "//src/lib/fuchsia",
@@ -56,7 +58,10 @@ fx_packaged_binary(
 fx_component_manifest(
     name = "manifest",
     component_name = "bt-avrcp-target",
-    includes = ["//sdk/lib/syslog:client.shard"],
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
     manifest = "meta/bt-avrcp-target.cml",
     target_compatible_with = ["@platforms//os:fuchsia"],
 )

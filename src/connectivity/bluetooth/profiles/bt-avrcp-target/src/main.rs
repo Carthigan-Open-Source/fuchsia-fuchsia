@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use anyhow::Error;
-use futures::{try_join, FutureExt};
+use futures::{FutureExt, try_join};
 use std::sync::Arc;
 
 mod avrcp_handler;
@@ -20,6 +20,10 @@ use crate::media::media_sessions::MediaSessions;
 
 #[fuchsia::main(logging_tags = ["bt-avrcp-tg"])]
 async fn main() -> Result<(), Error> {
+    let inspector = fuchsia_inspect::Inspector::default();
+    let _inspect_server_task =
+        inspect_runtime::publish(&inspector, inspect_runtime::PublishOptions::default());
+
     // Shared state between AVRCP and MediaSession.
     // The current view of the media world.
     let media_state: Arc<MediaSessions> = Arc::new(MediaSessions::create());
