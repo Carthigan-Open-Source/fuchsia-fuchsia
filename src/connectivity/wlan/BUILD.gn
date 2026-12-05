@@ -96,10 +96,6 @@ group("tests_e2e") {
   ]
 }
 
-group("tools") {
-  deps = [ "wlancfg/tool:donut" ]
-}
-
 # (https://fxbug.dev/42078127) Remove after transition that includes WLAN in assembly for most builds.
 group("wlan-bundle-for-transition") {
   deps = []

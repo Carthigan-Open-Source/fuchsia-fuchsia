@@ -661,7 +661,6 @@ group("network_realm_packages") {
 group("core_realm_eng") {
   testonly = true
   deps = [
-    "//bundles/assembly/bazel_inputs/src/connectivity/wlan/wlancfg/tool:donut",
     "//bundles/assembly/bazel_inputs/src/storage/fs_realm",
     "//bundles/assembly/bazel_inputs/src/sys/tools/debug-dash-launcher",
   ]
@@ -759,9 +758,7 @@ group("development_support_tools_connectivity_networking") {
 }
 
 group("development_support_tools_connectivity_wlan") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/connectivity/wlan/wlancfg/tool:donut",
-  ]
+  deps = []
 }
 
 group("development_support_tools_connectivity_thread") {
