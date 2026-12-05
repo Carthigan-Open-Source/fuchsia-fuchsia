@@ -533,6 +533,14 @@ closed protocol RemoteVolume {
         options fuchsia.io.VerificationOptions;
     }) -> () error zx.Status;
 
+    /// Returns filesystem information for the volume, matching what
+    /// `fuchsia.io/Node.QueryFilesystem` returns for a node in a locally mounted volume. If the
+    /// volume has a byte limit, `total_bytes` and `used_bytes` report the volume's limit and usage
+    /// rather than the whole filesystem's.
+    strict QueryFilesystem() -> (struct {
+        info fuchsia.io.FilesystemInfo;
+    }) error zx.Status;
+
     /// Shuts down the remote volume server and unmounts the volume in Fxfs
     /// so that it can be safely remounted.
     strict Close() -> () error zx.Status;

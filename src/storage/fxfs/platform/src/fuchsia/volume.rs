@@ -237,18 +237,7 @@ impl FxVolume {
     /// Reports the filesystem info, but if the volume has a space limit applied then the space
     /// available and space used are reported based on the volume instead.
     pub fn filesystem_info_for_volume(&self) -> fio::FilesystemInfo {
-        let allocator = self.store.filesystem().ensure_local().allocator();
-        let info =
-            if let Some(limit) = allocator.get_owner_bytes_limit(self.store.store_object_id()) {
-                filesystem::Info {
-                    used_bytes: allocator.get_owner_bytes_used(self.store.store_object_id()),
-                    total_bytes: limit,
-                }
-            } else {
-                self.store.filesystem().get_info()
-            };
-
-        info_to_filesystem_info(info, self.store.block_size(), self.store.object_count(), self.id())
+        filesystem_info_for_store(&self.store, self.id())
     }
 
     /// Stop profiling, recover resources from it and finalize recordings.
@@ -1136,6 +1125,21 @@ const FXFS_INFO_NAME_FIDL: [i8; 32] = [
     0x66, 0x78, 0x66, 0x73, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0,
 ];
+
+/// Reports the filesystem info for `store`, using the volume's space limit if one is applied.
+pub(super) fn filesystem_info_for_store(store: &ObjectStore, fs_id: u64) -> fio::FilesystemInfo {
+    let allocator = store.filesystem().ensure_local().allocator();
+    let info = if let Some(limit) = allocator.get_owner_bytes_limit(store.store_object_id()) {
+        filesystem::Info {
+            used_bytes: allocator.get_owner_bytes_used(store.store_object_id()),
+            total_bytes: limit,
+        }
+    } else {
+        store.filesystem().get_info()
+    };
+
+    info_to_filesystem_info(info, store.block_size(), store.object_count(), fs_id)
+}
 
 fn info_to_filesystem_info(
     info: filesystem::Info,

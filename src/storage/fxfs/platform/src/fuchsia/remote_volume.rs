@@ -15,7 +15,9 @@ use crate::fuchsia::pager::{
     MarkDirtyRange, PageInRange, Pager, PagerBacked, PagerPacketReceiverRegistration,
     create_child_vmo, default_page_in,
 };
-use crate::fuchsia::volume::{MemoryPressureConfig, READ_AHEAD_SIZE, get_store_volume_data};
+use crate::fuchsia::volume::{
+    MemoryPressureConfig, READ_AHEAD_SIZE, filesystem_info_for_store, get_store_volume_data,
+};
 use crate::fuchsia::volumes_directory::VolumesDirectory;
 use anyhow::{Error, anyhow};
 use async_trait::async_trait;
@@ -612,6 +614,12 @@ impl FxRemoteVolume {
 
     pub fn id(&self) -> u64 {
         self.fs_id
+    }
+
+    /// Reports the filesystem info, but if the volume has a space limit applied then the space
+    /// available and space used are reported based on the volume instead.
+    pub fn filesystem_info_for_volume(&self) -> fio::FilesystemInfo {
+        filesystem_info_for_store(&self.store, self.id())
     }
 
     pub fn pager(&self) -> &Pager {
@@ -1353,6 +1361,10 @@ impl FxRemoteVolume {
                         },
                     );
                 }
+                Ok(ffxfs::RemoteVolumeRequest::QueryFilesystem { responder }) => {
+                    let info = self.filesystem_info_for_volume();
+                    let _ = responder.send(Ok(&info));
+                }
                 Ok(ffxfs::RemoteVolumeRequest::Close { responder }) => {
                     let res = self.finish_and_unmount().await;
                     let _ = responder.send(res.map_err(|e| map_to_status(e).into_raw()));
@@ -1505,6 +1517,32 @@ mod tests {
         // Verify unmount callback was invoked.
         assert!(unmounted.load(Ordering::Relaxed));
 
+        remote_vol.terminate().await;
+        fs.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_remote_volume_query_filesystem() {
+        let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+        let fs = new_test_fs_builder().format(device).await.unwrap();
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        let store = root_vol.new_volume("test_remote_vol", Default::default()).await.unwrap();
+
+        let remote_vol = FxRemoteVolume::new(store.clone(), None).unwrap();
+        let (proxy, server_end) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+        remote_vol.serve(server_end.into_stream());
+
+        let info = proxy
+            .query_filesystem()
+            .await
+            .expect("query_filesystem FIDL failed")
+            .map_err(zx::Status::err_from_raw)
+            .expect("query_filesystem failed");
+        assert_eq!(info, remote_vol.filesystem_info_for_volume());
+        assert_eq!(info.fs_id, remote_vol.id());
+        assert_eq!(info.block_size, store.block_size().get() as u32);
+
+        drop(proxy);
         remote_vol.terminate().await;
         fs.close().await.expect("close failed");
     }

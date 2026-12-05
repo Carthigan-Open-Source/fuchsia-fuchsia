@@ -4483,6 +4483,62 @@ mod tests {
     }
 
     #[fuchsia::test]
+    async fn test_mount_remote_volume_query_filesystem() {
+        const BYTES_LIMIT: u64 = 1_234_567;
+        let (filesystem, volumes_directory) = test_setup().await;
+
+        let store_id = volumes_directory
+            .root_volume
+            .new_volume("query_fs_vol", NewChildStoreOptions::default())
+            .await
+            .expect("new_volume failed")
+            .store_object_id();
+        // With a byte limit set, the volume's space accounting differs from the filesystem's,
+        // which shows that the remote side reports the volume's view.
+        volumes_directory.handle_set_limit(store_id, BYTES_LIMIT).await.expect("set_limit failed");
+
+        let (remote_proxy, remote_server_end) =
+            fidl::endpoints::create_proxy::<ffxfs::RemoteVolumeMarker>();
+        volumes_directory
+            .mount_remote_volume("query_fs_vol", None, remote_server_end)
+            .await
+            .expect("mount_remote_volume failed");
+
+        let remote_info = remote_proxy
+            .query_filesystem()
+            .await
+            .expect("query_filesystem FIDL failed")
+            .map_err(Status::err_from_raw)
+            .expect("query_filesystem failed");
+
+        let expected_remote_info = {
+            let mounted = volumes_directory.mounted_volumes.lock();
+            match &mounted.get(&store_id).expect("volume not mounted").kind {
+                super::MountedVolumeKind::Remote(remote) => remote.filesystem_info_for_volume(),
+                super::MountedVolumeKind::Local(_) => panic!("expected remote volume mount"),
+            }
+        };
+        assert_eq!(remote_info, expected_remote_info);
+        assert_eq!(remote_info.total_bytes, BYTES_LIMIT);
+
+        let close_res = remote_proxy.close().await.expect("close FIDL failed");
+        assert!(close_res.is_ok());
+
+        // Remount locally and verify the remote query matches what local
+        // `fuchsia.io/Node.QueryFilesystem` reports (modulo the per-mount `fs_id`).
+        let local_vol = volumes_directory
+            .mount_volume("query_fs_vol", None, false)
+            .await
+            .expect("mount_volume failed");
+        let local_info = local_vol.volume().filesystem_info_for_volume();
+        assert_ne!(remote_info.fs_id, local_info.fs_id);
+        assert_eq!(remote_info, fio::FilesystemInfo { fs_id: remote_info.fs_id, ..local_info });
+
+        volumes_directory.terminate().await;
+        filesystem.close().await.expect("close failed");
+    }
+
+    #[fuchsia::test]
     async fn test_mount_remote_volume_prevents_duplicate_mounts() {
         let (filesystem, volumes_directory) = test_setup().await;
 
