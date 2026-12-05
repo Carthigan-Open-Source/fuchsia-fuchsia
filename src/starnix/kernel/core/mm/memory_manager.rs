@@ -640,6 +640,27 @@ impl MadviseAdvice {
     }
 }
 
+/// Controls whether [`MemoryManager::get_contiguous_mapping_memory`] accepts mappings backed by
+/// [`MappingBacking::PrivateAnonymous`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PrivateAnonymousBehavior {
+    /// Reject [`MappingBacking::PrivateAnonymous`] mappings with `ENOTSUP`.
+    Disallow,
+    /// Allow [`MappingBacking::PrivateAnonymous`] mappings, returning the shared
+    /// private-anonymous backing [`MemoryObject`].
+    Allow,
+}
+
+/// Result of validating a contiguous mapping range for
+/// [`MemoryManager::get_contiguous_mapping_memory`].
+enum ContiguousMappingMemory {
+    /// The range is already backed by a single contiguous memory object and needs no promotion.
+    Ready(Arc<MemoryObject>, u64),
+    /// One or more intersecting mappings require copy-on-write promotion or recording a private
+    /// file write under the state write lock.
+    NeedsPromotion,
+}
+
 /// Returns the file and the memory of `mapping`, if `mapping` is a file mapping that may be
 /// executable but whose memory handle lacks `Rights::EXECUTE`.
 ///
@@ -3800,6 +3821,203 @@ impl MemoryManagerState {
         }
     }
 
+    /// Returns the memory object backing `mapping` and the offset of `addr` into it.
+    fn mapping_memory_at(
+        context: &MappingContext,
+        mapping: &Mapping,
+        addr: UserAddress,
+    ) -> (Arc<MemoryObject>, u64) {
+        (Arc::clone(Self::mapping_memory(context, mapping)), mapping.address_to_offset(addr))
+    }
+
+    /// Returns whether returning the backing memory of `mapping` for `perms` requires acquiring
+    /// the write lock to promote a writable `LAZY_PRIVATE_FILE` mapping or record copy-on-write
+    /// modification.
+    fn mapping_needs_cow_promotion(mapping: &Mapping, perms: ProtectionFlags) -> bool {
+        let needs_promotion = mapping.can_write() && Self::can_promote_lazy_private(mapping);
+        let needs_cow_modified =
+            perms.contains(ProtectionFlags::WRITE) && mapping.is_unmodified_private_file();
+        needs_promotion || needs_cow_modified
+    }
+
+    /// Promotes a writable `LAZY_PRIVATE_FILE` mapping at `addr` onto a private copy-on-write
+    /// child if needed, records copy-on-write modification when `perms` includes `WRITE`, and
+    /// returns the resulting backing memory and offset of `addr` into it.
+    ///
+    /// Callers must validate that `addr` is mapped with `perms` while holding the state write lock
+    /// before calling this method.
+    fn promote_and_get_mapping_memory(
+        &mut self,
+        context: &MappingContext,
+        addr: UserAddress,
+        perms: ProtectionFlags,
+        released_mappings: &mut ReleasedMappings,
+    ) -> Result<(Arc<MemoryObject>, u64), Errno> {
+        self.promote_lazy_private_for_write(context, addr, released_mappings)?;
+        if perms.contains(ProtectionFlags::WRITE) {
+            self.set_private_file_cow_modified(context, addr)?;
+        }
+        let (_, mapping) = self
+            .mappings
+            .get(addr)
+            .expect("mapping remains present while holding the state write lock");
+        Ok(Self::mapping_memory_at(context, mapping, addr))
+    }
+
+    /// Validates that `[addr, addr + length)` is fully covered by contiguous, non-UFFD mappings
+    /// granting `perms` over contiguous offsets of the same VMO-backed [`MemoryObject`],
+    /// returning either the backing memory or indicating that one or more intersecting mappings
+    /// require copy-on-write promotion or recording under the write lock.
+    fn resolve_contiguous_mapping_memory(
+        &self,
+        context: &MappingContext,
+        addr: UserAddress,
+        length: usize,
+        perms: ProtectionFlags,
+        private_anonymous: PrivateAnonymousBehavior,
+    ) -> Result<ContiguousMappingMemory, Errno> {
+        debug_assert!(length > 0);
+        let mut cur_addr = addr;
+        let mut covered = 0usize;
+        let mut access_denied = false;
+        let mut unsupported = false;
+        let mut needs_cow_promotion = false;
+        let mut first: Option<(&Arc<MemoryObject>, u64)> = None;
+
+        for (mapping, seg_len) in self.get_contiguous_mappings_at(addr, length, context)? {
+            if !mapping.flags().access_flags().contains(perms) {
+                access_denied = true;
+            }
+
+            if mapping.flags().contains(MappingFlags::UFFD)
+                || (private_anonymous == PrivateAnonymousBehavior::Disallow
+                    && matches!(
+                        self.get_mapping_backing(mapping),
+                        MappingBacking::PrivateAnonymous
+                    ))
+            {
+                unsupported = true;
+            }
+
+            let seg_memory = Self::mapping_memory(context, mapping);
+            if seg_memory.as_vmo().is_none() {
+                unsupported = true;
+            }
+            let seg_offset = mapping.address_to_offset(cur_addr);
+
+            match first {
+                None => first = Some((seg_memory, seg_offset)),
+                Some((first_memory, first_offset)) => {
+                    let expected_offset = first_offset.checked_add(covered as u64);
+                    if !Arc::ptr_eq(first_memory, seg_memory) || expected_offset != Some(seg_offset)
+                    {
+                        unsupported = true;
+                    }
+                }
+            }
+
+            if Self::mapping_needs_cow_promotion(mapping, perms) {
+                needs_cow_promotion = true;
+            }
+
+            covered += seg_len;
+            cur_addr = (cur_addr + seg_len)?;
+        }
+
+        if covered != length {
+            return error!(EFAULT);
+        }
+        if access_denied {
+            return error!(EACCES);
+        }
+        if unsupported {
+            return error!(ENOTSUP);
+        }
+
+        if needs_cow_promotion {
+            Ok(ContiguousMappingMemory::NeedsPromotion)
+        } else {
+            let (memory, offset) =
+                first.expect("covered == length > 0 implies at least one mapping");
+            Ok(ContiguousMappingMemory::Ready(Arc::clone(memory), offset))
+        }
+    }
+
+    /// Promotes any writable `LAZY_PRIVATE_FILE` mappings in `[addr, addr + length)` onto private
+    /// copy-on-write children, records copy-on-write modification when `perms` includes `WRITE`,
+    /// re-validates `[addr, addr + length)`, and returns the resulting backing memory and starting
+    /// offset of `addr` into it.
+    ///
+    /// Callers must first validate via [`Self::resolve_contiguous_mapping_memory`] under the state
+    /// write lock that `[addr, addr + length)` has no coverage, permission, or unsupported-backing
+    /// errors and requires copy-on-write promotion or recording.
+    fn promote_and_get_contiguous_mapping_memory(
+        &mut self,
+        context: &MappingContext,
+        addr: UserAddress,
+        length: usize,
+        perms: ProtectionFlags,
+        private_anonymous: PrivateAnonymousBehavior,
+        released_mappings: &mut ReleasedMappings,
+    ) -> Result<(Arc<MemoryObject>, u64), Errno> {
+        // Walk the full span without stopping at non-writable mappings so `READ` requests spanning
+        // mixed read-only and writable `mprotect`-split `LAZY_PRIVATE_FILE` pieces still promote
+        // the writable pieces (along with contiguous `LAZY_PRIVATE_FILE` neighbors in their run).
+        let mut promote_addrs = SmallVec::<[UserAddress; 1]>::new();
+        let mut cur_addr = addr;
+        for (mapping, seg_len) in self.get_contiguous_mappings_at(addr, length, context)? {
+            if mapping.can_write() && Self::can_promote_lazy_private(mapping) {
+                promote_addrs.push(cur_addr);
+            }
+            cur_addr = (cur_addr + seg_len)?;
+        }
+        for start_addr in promote_addrs {
+            self.promote_lazy_private_for_write(context, start_addr, released_mappings)?;
+        }
+
+        if perms.contains(ProtectionFlags::WRITE) {
+            // Re-validate contiguity after promotion before recording CoW modifications so we never
+            // mark mappings modified if promotion leaves segments on distinct backing objects.
+            match self.resolve_contiguous_mapping_memory(
+                context,
+                addr,
+                length,
+                perms - ProtectionFlags::WRITE,
+                private_anonymous,
+            )? {
+                ContiguousMappingMemory::Ready(_, _) => {}
+                ContiguousMappingMemory::NeedsPromotion => {
+                    unreachable!("all writable lazy private mappings in range were promoted");
+                }
+            }
+
+            let mut cow_addrs = SmallVec::<[UserAddress; 1]>::new();
+            let mut cur_addr = addr;
+            for (mapping, seg_len) in self.get_contiguous_mappings_at(addr, length, context)? {
+                if mapping.is_unmodified_private_file() {
+                    cow_addrs.push(cur_addr);
+                }
+                cur_addr = (cur_addr + seg_len)?;
+            }
+            for start_addr in cow_addrs {
+                self.set_private_file_cow_modified(context, start_addr)?;
+            }
+        }
+
+        match self.resolve_contiguous_mapping_memory(
+            context,
+            addr,
+            length,
+            perms,
+            private_anonymous,
+        )? {
+            ContiguousMappingMemory::Ready(memory, offset) => Ok((memory, offset)),
+            ContiguousMappingMemory::NeedsPromotion => {
+                unreachable!("all required CoW promotions and modifications were applied");
+            }
+        }
+    }
+
     /// Returns the VMO backing `mapping`, or `EFAULT` if it isn't backed by a VMO.
     fn mapping_vmo<'a>(
         context: &'a MappingContext,
@@ -6381,12 +6599,12 @@ impl MemoryManager {
             if !mapping.flags().access_flags().contains(perms) {
                 return error!(EACCES);
             }
-            let needs_promotion =
-                mapping.can_write() && MemoryManagerState::can_promote_lazy_private(mapping);
-            let needs_cow_modified =
-                perms.contains(ProtectionFlags::WRITE) && mapping.is_unmodified_private_file();
-            if !needs_promotion && !needs_cow_modified {
-                return Ok(self.mapping_memory_at(&state, mapping, addr));
+            if !MemoryManagerState::mapping_needs_cow_promotion(mapping, perms) {
+                return Ok(MemoryManagerState::mapping_memory_at(
+                    &self.mapping_context,
+                    mapping,
+                    addr,
+                ));
             }
         }
 
@@ -6397,41 +6615,101 @@ impl MemoryManager {
             if !mapping.flags().access_flags().contains(perms) {
                 return error!(EACCES);
             }
-            if mapping.can_write() && MemoryManagerState::can_promote_lazy_private(mapping) {
-                state.promote_lazy_private_for_write(
-                    &self.mapping_context,
-                    addr,
-                    &mut released_mappings,
-                )?;
-            }
-            if perms.contains(ProtectionFlags::WRITE) {
-                state.set_private_file_cow_modified(&self.mapping_context, addr)?;
-            }
-            let (_, mapping) = state
-                .mappings
-                .get(addr)
-                .expect("mapping remains present while holding the state write lock");
-            Ok(self.mapping_memory_at(&state, mapping, addr))
+            state.promote_and_get_mapping_memory(
+                &self.mapping_context,
+                addr,
+                perms,
+                &mut released_mappings,
+            )
         })();
         released_mappings.finalize(state);
         res
     }
 
-    /// Returns the memory object backing `mapping` and the offset of `addr` into it.
-    fn mapping_memory_at(
+    /// Returns the memory object backing the contiguous mapped range `[addr, addr + length)` and
+    /// the starting offset of `addr` into it, if every mapping intersecting the range grants
+    /// `perms`, is not `userfaultfd`-registered, and maps contiguous offsets of the same
+    /// VMO-backed `Arc<MemoryObject>` handle (checked via [`Arc::ptr_eq`]).
+    ///
+    /// If any mapping in the range requires copy-on-write promotion of a writable
+    /// `LAZY_PRIVATE_FILE` mapping or recording a private file write (`ProtectionFlags::WRITE` on
+    /// an unmodified private file mapping), this acquires the state write lock, re-validates
+    /// `[addr, addr + length)`, promotes any writable `LAZY_PRIVATE_FILE` mappings (together with
+    /// contiguous `LAZY_PRIVATE_FILE` neighbors in their run), records copy-on-write modification
+    /// when `perms` includes `ProtectionFlags::WRITE`, and re-validates that `[addr, addr + length)`
+    /// resolves to a single contiguous backing `MemoryObject` (returning `ENOTSUP` otherwise).
+    ///
+    /// # Errors
+    ///
+    /// Validation errors are evaluated across the entire requested range in the following
+    /// precedence order:
+    ///
+    /// - `EINVAL`: `length == 0`.
+    /// - `EFAULT`: `addr + length` overflows, extends past the end of the user VMAR, or
+    ///   `[addr, addr + length)` is not completely covered by contiguous mappings (unmapped start,
+    ///   tail, or internal gap).
+    /// - `EACCES`: any intersecting mapping does not grant all requested `perms`.
+    /// - `ENOTSUP`: any intersecting mapping is registered with `userfaultfd`
+    ///   ([`MappingFlags::UFFD`], even when `private_anonymous` is
+    ///   [`PrivateAnonymousBehavior::Allow`]); any intersecting mapping is backed by
+    ///   [`MappingBacking::PrivateAnonymous`] when `private_anonymous` is
+    ///   [`PrivateAnonymousBehavior::Disallow`]; any intersecting mapping is backed by a non-VMO
+    ///   [`MemoryObject`] ([`MemoryObject::as_vmo`] returns `None`, such as [`MemoryObject::RingBuf`]
+    ///   or [`MemoryObject::MemoryMappedClock`]); or intersecting mappings do not share the same
+    ///   `Arc<MemoryObject>` handle ([`Arc::ptr_eq`], even if distinct handles reference the same
+    ///   VMO KOID) or do not map contiguous offsets (including if copy-on-write promotion leaves
+    ///   segments on distinct backing objects).
+    ///
+    /// On the promotion path, errors from copy-on-write promotion or VMAR protection updates
+    /// (such as `ENOMEM`) are also propagated.
+    pub fn get_contiguous_mapping_memory(
         &self,
-        state: &MemoryManagerState,
-        mapping: &Mapping,
         addr: UserAddress,
-    ) -> (Arc<MemoryObject>, u64) {
-        match state.get_mapping_backing(mapping) {
-            MappingBacking::Memory(backing) => {
-                (Arc::clone(backing.memory()), mapping.address_to_offset(addr))
-            }
-            MappingBacking::PrivateAnonymous => {
-                (Arc::clone(&self.mapping_context.private_anonymous.backing), addr.ptr() as u64)
+        length: usize,
+        perms: ProtectionFlags,
+        private_anonymous: PrivateAnonymousBehavior,
+    ) -> Result<(Arc<MemoryObject>, u64), Errno> {
+        if length == 0 {
+            return error!(EINVAL);
+        }
+
+        {
+            let state = self.state.read();
+            if let ContiguousMappingMemory::Ready(memory, offset) = state
+                .resolve_contiguous_mapping_memory(
+                    &self.mapping_context,
+                    addr,
+                    length,
+                    perms,
+                    private_anonymous,
+                )?
+            {
+                return Ok((memory, offset));
             }
         }
+
+        let mut state = self.state.write();
+        let mut released_mappings = ReleasedMappings::default();
+        let res = (|| match state.resolve_contiguous_mapping_memory(
+            &self.mapping_context,
+            addr,
+            length,
+            perms,
+            private_anonymous,
+        )? {
+            ContiguousMappingMemory::Ready(memory, offset) => Ok((memory, offset)),
+            ContiguousMappingMemory::NeedsPromotion => state
+                .promote_and_get_contiguous_mapping_memory(
+                    &self.mapping_context,
+                    addr,
+                    length,
+                    perms,
+                    private_anonymous,
+                    &mut released_mappings,
+                ),
+        })();
+        released_mappings.finalize(state);
+        res
     }
 
     /// Does a rough check that the given address is plausibly in the address space of the
@@ -7057,6 +7335,7 @@ fn generate_random_offset_for_aslr() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mm::UserFaultFeatures;
     use crate::mm::memory_accessor::{MemoryAccessor, MemoryAccessorExt};
     use crate::mm::syscalls::do_mmap;
     use crate::signals::compute_vdso_sigreturn_address;
@@ -11839,6 +12118,1361 @@ mod tests {
                 assert_eq!(range.end - range.start, clock_size);
             }
             mm.unmap(raw_clock_addr, clock_size).unwrap();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_get_contiguous_mapping_memory_single_and_split() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let vmo = Arc::new(MemoryObject::from(
+                zx::Vmo::create((4 * page_size) as u64).expect("create VMO"),
+            ));
+
+            // Zero length returns EINVAL even on an unmapped address.
+            let base = (mm.base_addr + 10 * page_size).unwrap();
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    base,
+                    0,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EINVAL)
+            );
+            // Overflow and past-max-address ranges return EFAULT.
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    UserAddress::from(100),
+                    usize::MAX,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EFAULT)
+            );
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    mm.mapping_context.max_address(),
+                    page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EFAULT)
+            );
+            // Unmapped range returns EFAULT.
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    base,
+                    page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EFAULT)
+            );
+
+            // Map a single 2-page region starting at a non-zero VMO offset.
+            let mapped = mm
+                .map_memory(
+                    DesiredAddress::Fixed(base),
+                    Arc::clone(&vmo),
+                    page_size as u64,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    MappingOptions::SHARED,
+                    MappingName::None,
+                )
+                .expect("map single memory");
+            assert_eq!(mapped, base);
+
+            // Zero length on a mapped address still returns EINVAL.
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    base,
+                    0,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EINVAL)
+            );
+
+            // Full single-mapping range succeeds with expected VMO and offset.
+            let (ret_mem, ret_offset) = mm
+                .get_contiguous_mapping_memory(
+                    base,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                )
+                .expect("single contiguous mapping");
+            assert!(Arc::ptr_eq(&ret_mem, &vmo));
+            assert_eq!(ret_offset, page_size as u64);
+
+            // Unaligned sub-range within the single mapping succeeds.
+            let unaligned = (base + 128usize).unwrap();
+            let (ret_mem, ret_offset) = mm
+                .get_contiguous_mapping_memory(
+                    unaligned,
+                    page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                )
+                .expect("unaligned single mapping");
+            assert!(Arc::ptr_eq(&ret_mem, &vmo));
+            assert_eq!(ret_offset, (page_size + 128) as u64);
+
+            // Extending past the mapped span into unmapped memory returns EFAULT.
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    base,
+                    3 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EFAULT)
+            );
+
+            // Split contiguous mappings over the same VMO at contiguous offsets: use distinct
+            // VMA names so RangeMap keeps them as two separate mapping entries.
+            let split_base = (mm.base_addr + 20 * page_size).unwrap();
+            let split_second = (split_base + page_size).unwrap();
+            mm.map_memory(
+                DesiredAddress::Fixed(split_base),
+                Arc::clone(&vmo),
+                page_size as u64,
+                page_size,
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::SHARED,
+                MappingName::Vma("part1".into()),
+            )
+            .expect("map first split segment");
+            mm.map_memory(
+                DesiredAddress::Fixed(split_second),
+                Arc::clone(&vmo),
+                (2 * page_size) as u64,
+                page_size,
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::SHARED,
+                MappingName::Vma("part2".into()),
+            )
+            .expect("map second split segment");
+            assert_eq!(
+                mm.state
+                    .read()
+                    .mappings
+                    .range(split_base..(split_base + 2 * page_size).unwrap())
+                    .count(),
+                2
+            );
+
+            let (ret_mem, ret_offset) = mm
+                .get_contiguous_mapping_memory(
+                    split_base,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                )
+                .expect("split contiguous mappings");
+            assert!(Arc::ptr_eq(&ret_mem, &vmo));
+            assert_eq!(ret_offset, page_size as u64);
+
+            // Unaligned range crossing the boundary between the two split mappings succeeds.
+            let cross_addr = (split_base + page_size / 2).unwrap();
+            let (ret_mem, ret_offset) = mm
+                .get_contiguous_mapping_memory(
+                    cross_addr,
+                    page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                )
+                .expect("cross-boundary split mappings");
+            assert!(Arc::ptr_eq(&ret_mem, &vmo));
+            assert_eq!(ret_offset, (page_size + page_size / 2) as u64);
+
+            // An internal unmapped gap `[mapped, hole, mapped]` over the same VMO returns EFAULT.
+            let hole_base = (mm.base_addr + 30 * page_size).unwrap();
+            mm.map_memory(
+                DesiredAddress::Fixed(hole_base),
+                Arc::clone(&vmo),
+                0,
+                3 * page_size,
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::SHARED,
+                MappingName::None,
+            )
+            .expect("map 3 pages before punching hole");
+            mm.unmap((hole_base + page_size).unwrap(), page_size).expect("unmap middle hole");
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    hole_base,
+                    3 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EFAULT)
+            );
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    hole_base,
+                    2 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EFAULT)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_get_contiguous_mapping_memory_permissions() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let vmo = Arc::new(MemoryObject::from(
+                zx::Vmo::create((2 * page_size) as u64).expect("create VMO"),
+            ));
+
+            let base = (mm.base_addr + 10 * page_size).unwrap();
+            let second = (base + page_size).unwrap();
+            mm.map_memory(
+                DesiredAddress::Fixed(base),
+                Arc::clone(&vmo),
+                0,
+                page_size,
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::SHARED,
+                MappingName::None,
+            )
+            .expect("map first rw segment");
+            mm.map_memory(
+                DesiredAddress::Fixed(second),
+                Arc::clone(&vmo),
+                page_size as u64,
+                page_size,
+                ProtectionFlags::READ,
+                MappingOptions::SHARED,
+                MappingName::None,
+            )
+            .expect("map second ro segment");
+
+            // Requesting WRITE on the read-only mapping alone returns EACCES.
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    second,
+                    page_size,
+                    ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EACCES)
+            );
+            // Requesting READ | WRITE across RW + R segments returns EACCES.
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    base,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EACCES)
+            );
+            // An unmapped tail takes precedence over an earlier permission failure (EFAULT before
+            // EACCES).
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    second,
+                    2 * page_size,
+                    ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EFAULT)
+            );
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    base,
+                    3 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EFAULT)
+            );
+            // Requesting READ across both segments succeeds.
+            let (ret_mem, ret_offset) = mm
+                .get_contiguous_mapping_memory(
+                    base,
+                    2 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                )
+                .expect("read across rw + r");
+            assert!(Arc::ptr_eq(&ret_mem, &vmo));
+            assert_eq!(ret_offset, 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_get_contiguous_mapping_memory_disjoint_and_non_contiguous() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+            let vmo_a = Arc::new(MemoryObject::from(
+                zx::Vmo::create((3 * page_size) as u64).expect("create VMO A"),
+            ));
+            let vmo_b = Arc::new(MemoryObject::from(
+                zx::Vmo::create(page_size as u64).expect("create VMO B"),
+            ));
+
+            // Adjacent mappings backed by two different VMOs return ENOTSUP.
+            let disjoint_base = (mm.base_addr + 10 * page_size).unwrap();
+            mm.map_memory(
+                DesiredAddress::Fixed(disjoint_base),
+                Arc::clone(&vmo_a),
+                0,
+                page_size,
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::SHARED,
+                MappingName::None,
+            )
+            .expect("map vmo_a");
+            mm.map_memory(
+                DesiredAddress::Fixed((disjoint_base + page_size).unwrap()),
+                Arc::clone(&vmo_b),
+                0,
+                page_size,
+                ProtectionFlags::READ,
+                MappingOptions::SHARED,
+                MappingName::None,
+            )
+            .expect("map vmo_b");
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    disjoint_base,
+                    2 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(ENOTSUP)
+            );
+            // Permission checks take precedence over disjoint-VMO ENOTSUP, and unmapped tail
+            // takes precedence over both.
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    disjoint_base,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    disjoint_base,
+                    3 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EFAULT)
+            );
+
+            // Adjacent mappings backed by the same VMO with non-contiguous offsets (a gap,
+            // repeated offset, or reversed offset order) return ENOTSUP.
+            for (label, page_offset, first_vmo_offset, second_vmo_offset) in [
+                ("gap", 20usize, 0u64, (2 * page_size) as u64),
+                ("duplicate", 30usize, 0u64, 0u64),
+                ("reversed", 40usize, page_size as u64, 0u64),
+            ] {
+                let base = (mm.base_addr + page_offset * page_size).unwrap();
+                mm.map_memory(
+                    DesiredAddress::Fixed(base),
+                    Arc::clone(&vmo_a),
+                    first_vmo_offset,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::SHARED,
+                    MappingName::None,
+                )
+                .unwrap_or_else(|e| panic!("map first {label} segment: {e:?}"));
+                mm.map_memory(
+                    DesiredAddress::Fixed((base + page_size).unwrap()),
+                    Arc::clone(&vmo_a),
+                    second_vmo_offset,
+                    page_size,
+                    ProtectionFlags::READ,
+                    MappingOptions::SHARED,
+                    MappingName::None,
+                )
+                .unwrap_or_else(|e| panic!("map second {label} segment: {e:?}"));
+                assert_eq!(
+                    mm.get_contiguous_mapping_memory(
+                        base,
+                        2 * page_size,
+                        ProtectionFlags::READ,
+                        PrivateAnonymousBehavior::Disallow,
+                    ),
+                    error!(ENOTSUP),
+                    "expected ENOTSUP for {label} offsets"
+                );
+            }
+
+            // Adjacent mappings of the same underlying VMO KOID at contiguous offsets held through
+            // distinct Arc<MemoryObject> handles return ENOTSUP.
+            let vmo_a_ro = Arc::new(
+                vmo_a
+                    .duplicate_handle(vmo_a.get_rights() - zx::Rights::WRITE)
+                    .expect("duplicate VMO handle with reduced rights"),
+            );
+            assert_eq!(vmo_a_ro.get_koid(), vmo_a.get_koid());
+            assert!(!Arc::ptr_eq(&vmo_a, &vmo_a_ro));
+            let dup_handle_base = (mm.base_addr + 50 * page_size).unwrap();
+            mm.map_memory(
+                DesiredAddress::Fixed(dup_handle_base),
+                Arc::clone(&vmo_a),
+                0,
+                page_size,
+                ProtectionFlags::READ,
+                MappingOptions::SHARED,
+                MappingName::None,
+            )
+            .expect("map original VMO handle");
+            mm.map_memory(
+                DesiredAddress::Fixed((dup_handle_base + page_size).unwrap()),
+                vmo_a_ro,
+                page_size as u64,
+                page_size,
+                ProtectionFlags::READ,
+                MappingOptions::SHARED,
+                MappingName::None,
+            )
+            .expect("map duplicated VMO handle");
+            assert_eq!(
+                mm.state
+                    .read()
+                    .mappings
+                    .range(dup_handle_base..(dup_handle_base + 2 * page_size).unwrap())
+                    .count(),
+                2
+            );
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    dup_handle_base,
+                    2 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(ENOTSUP)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_get_contiguous_mapping_memory_private_anonymous() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+
+            let anon_base = (mm.base_addr + 10 * page_size).unwrap();
+            mm.map_anonymous(
+                DesiredAddress::Fixed(anon_base),
+                2 * page_size,
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::ANONYMOUS,
+                MappingName::None,
+            )
+            .expect("map private anonymous");
+
+            // Disallowed when PrivateAnonymousBehavior::Disallow is passed.
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    anon_base,
+                    2 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(ENOTSUP)
+            );
+            // Coverage (EFAULT) and permissions (EACCES) take precedence over disallowed
+            // PrivateAnonymous (ENOTSUP).
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    anon_base,
+                    3 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EFAULT)
+            );
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    anon_base,
+                    2 * page_size,
+                    ProtectionFlags::EXEC,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EACCES)
+            );
+
+            // Succeeds when PrivateAnonymousBehavior::Allow is passed.
+            let (ret_mem, ret_offset) = mm
+                .get_contiguous_mapping_memory(
+                    anon_base,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Allow,
+                )
+                .expect("private anonymous allowed");
+            assert!(Arc::ptr_eq(&ret_mem, &mm.mapping_context.private_anonymous.backing));
+            assert_eq!(ret_offset, anon_base.ptr() as u64);
+
+            // Split private anonymous mappings via MADV_DONTFORK still share the same backing at
+            // contiguous offsets.
+            mm.madvise(current_task, (anon_base + page_size).unwrap(), page_size, MADV_DONTFORK)
+                .expect("madvise MADV_DONTFORK");
+            assert_eq!(
+                mm.state
+                    .read()
+                    .mappings
+                    .range(anon_base..(anon_base + 2 * page_size).unwrap())
+                    .count(),
+                2
+            );
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    anon_base,
+                    2 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(ENOTSUP)
+            );
+            let (ret_mem, ret_offset) = mm
+                .get_contiguous_mapping_memory(
+                    anon_base,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Allow,
+                )
+                .expect("split private anonymous allowed");
+            assert!(Arc::ptr_eq(&ret_mem, &mm.mapping_context.private_anonymous.backing));
+            assert_eq!(ret_offset, anon_base.ptr() as u64);
+
+            // Permission check applies for both PrivateAnonymousBehavior::Allow and Disallow.
+            let ro_anon = (mm.base_addr + 20 * page_size).unwrap();
+            mm.map_anonymous(
+                DesiredAddress::Fixed(ro_anon),
+                page_size,
+                ProtectionFlags::READ,
+                MappingOptions::ANONYMOUS,
+                MappingName::None,
+            )
+            .expect("map ro private anonymous");
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    ro_anon,
+                    page_size,
+                    ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Allow,
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    ro_anon,
+                    page_size,
+                    ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EACCES)
+            );
+
+            // Mixing a Memory-backed mapping and a PrivateAnonymous mapping returns ENOTSUP even
+            // when PrivateAnonymousBehavior::Allow is passed.
+            let vmo = Arc::new(MemoryObject::from(
+                zx::Vmo::create(page_size as u64).expect("create VMO"),
+            ));
+            mm.map_memory(
+                DesiredAddress::Fixed((ro_anon + page_size).unwrap()),
+                vmo,
+                0,
+                page_size,
+                ProtectionFlags::READ,
+                MappingOptions::SHARED,
+                MappingName::None,
+            )
+            .expect("map adjacent memory");
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    ro_anon,
+                    2 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Allow,
+                ),
+                error!(ENOTSUP)
+            );
+
+            // An RW PrivateAnonymous prefix followed by an RO Memory segment returns EACCES for
+            // WRITE even when PrivateAnonymousBehavior::Disallow is passed, and EFAULT if
+            // extending into an unmapped tail.
+            let mixed_base = (mm.base_addr + 30 * page_size).unwrap();
+            mm.map_anonymous(
+                DesiredAddress::Fixed(mixed_base),
+                page_size,
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::ANONYMOUS,
+                MappingName::None,
+            )
+            .expect("map rw private anonymous prefix");
+            let ro_vmo = Arc::new(MemoryObject::from(
+                zx::Vmo::create(page_size as u64).expect("create RO VMO"),
+            ));
+            mm.map_memory(
+                DesiredAddress::Fixed((mixed_base + page_size).unwrap()),
+                ro_vmo,
+                0,
+                page_size,
+                ProtectionFlags::READ,
+                MappingOptions::SHARED,
+                MappingName::None,
+            )
+            .expect("map ro memory suffix");
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    mixed_base,
+                    2 * page_size,
+                    ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EACCES)
+            );
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    mixed_base,
+                    3 * page_size,
+                    ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EFAULT)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_get_contiguous_mapping_memory_cow_write_promotion() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+
+            // 1. Single LAZY_PRIVATE_FILE writable mapping (2 mapped pages followed by a
+            // guaranteed unmapped tail page): READ promotes first, then WRITE records CoW
+            // modification.
+            let (fd, addr) = map_private_writable_memfd(current_task);
+            let file_koid = file_memory_koid(current_task, fd);
+            mm.unmap((addr + 2 * page_size).unwrap(), page_size)
+                .expect("unmap third page to guarantee an unmapped tail");
+            assert!(is_lazy_private_file(&mm, addr));
+
+            // Extending past the mapping into the unmapped tail page fails with EFAULT without
+            // promoting.
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    addr,
+                    3 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EFAULT)
+            );
+            assert!(is_lazy_private_file(&mm, addr));
+
+            // Disallowed permissions fail with EACCES without promoting.
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    addr,
+                    2 * page_size,
+                    ProtectionFlags::EXEC,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EACCES)
+            );
+            assert!(is_lazy_private_file(&mm, addr));
+
+            // Single-mapping READ promotes onto a private CoW child without marking CoW-modified.
+            let (child_mem, offset) = mm
+                .get_contiguous_mapping_memory(
+                    addr,
+                    2 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                )
+                .expect("single lazy private read promotion");
+            assert_eq!(offset, 0);
+            assert!(!is_lazy_private_file(&mm, addr));
+            assert_ne!(child_mem.get_koid(), file_koid);
+            assert!(!mm.state.read().mappings.get(addr).unwrap().1.has_cow_modifications());
+
+            // Single-mapping WRITE on an already-promoted, unmodified private file mapping records
+            // CoW modification under the state write lock.
+            let (child_mem_w, offset_w) = mm
+                .get_contiguous_mapping_memory(
+                    (addr + 128usize).unwrap(),
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                )
+                .expect("single promoted private write");
+            assert!(Arc::ptr_eq(&child_mem_w, &child_mem));
+            assert_eq!(offset_w, 128);
+            assert!(mm.state.read().mappings.get(addr).unwrap().1.has_cow_modifications());
+            check_file_unmodified(current_task, fd);
+
+            // 2. Direct READ | WRITE on an unpromoted single LAZY_PRIVATE_FILE writable mapping
+            // promotes onto a private CoW child and marks it CoW-modified in one call.
+            let (fd_direct, addr_direct) = map_private_writable_memfd(current_task);
+            let file_koid_direct = file_memory_koid(current_task, fd_direct);
+            assert!(is_lazy_private_file(&mm, addr_direct));
+
+            let (direct_mem, direct_offset) = mm
+                .get_contiguous_mapping_memory(
+                    (addr_direct + 128usize).unwrap(),
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                )
+                .expect("direct read+write on unpromoted lazy private mapping");
+            assert_eq!(direct_offset, 128);
+            assert!(!is_lazy_private_file(&mm, addr_direct));
+            assert_ne!(direct_mem.get_koid(), file_koid_direct);
+            assert_eq!(direct_mem.get_koid(), mapping_memory_koid(&mm, addr_direct));
+            assert!(mm.state.read().mappings.get(addr_direct).unwrap().1.has_cow_modifications());
+            check_file_unmodified(current_task, fd_direct);
+
+            // 3. Read-only (`!can_write()`) LAZY_PRIVATE_FILE mapping with READ stays unpromoted
+            // on the file VMO.
+            let (fd_ro, addr_ro) = map_private_read_only_memfd(current_task);
+            let file_koid_ro = file_memory_koid(current_task, fd_ro);
+            assert!(is_lazy_private_file(&mm, addr_ro));
+            assert!(!mm.state.read().mappings.get(addr_ro).unwrap().1.can_write());
+
+            let (ro_mem, ro_offset) = mm
+                .get_contiguous_mapping_memory(
+                    addr_ro,
+                    3 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                )
+                .expect("read on read-only lazy private mapping");
+            assert_eq!(ro_offset, 0);
+            assert_eq!(ro_mem.get_koid(), file_koid_ro);
+            assert!(is_lazy_private_file(&mm, addr_ro));
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    addr_ro,
+                    3 * page_size,
+                    ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EACCES)
+            );
+            assert!(is_lazy_private_file(&mm, addr_ro));
+
+            // Splitting the read-only LAZY_PRIVATE_FILE mapping still allows READ across both
+            // segments without promoting.
+            mm.madvise(current_task, (addr_ro + page_size).unwrap(), page_size, MADV_DONTFORK)
+                .expect("split read-only lazy private mapping");
+            let (ro_split_mem, ro_split_offset) = mm
+                .get_contiguous_mapping_memory(
+                    addr_ro,
+                    2 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                )
+                .expect("read across split read-only lazy private mappings");
+            assert!(Arc::ptr_eq(&ro_split_mem, &ro_mem));
+            assert_eq!(ro_split_offset, 0);
+            assert!(is_lazy_private_file(&mm, addr_ro));
+            assert!(is_lazy_private_file(&mm, (addr_ro + page_size).unwrap()));
+
+            // 4. Multi-mapping LAZY_PRIVATE_FILE writable span: EFAULT and EACCES fail without
+            // promoting, then READ promotes all segments in the run onto a single CoW child VMO
+            // and subsequent WRITE marks all segments CoW-modified.
+            let (fd2, addr2) = map_private_writable_memfd(current_task);
+            let file_koid2 = file_memory_koid(current_task, fd2);
+            mm.unmap((addr2 + 2 * page_size).unwrap(), page_size)
+                .expect("unmap third page to guarantee an unmapped tail");
+            mm.madvise(current_task, (addr2 + page_size).unwrap(), page_size, MADV_DONTFORK)
+                .expect("split lazy private mapping");
+            assert_eq!(
+                mm.state.read().mappings.range(addr2..(addr2 + 2 * page_size).unwrap()).count(),
+                2
+            );
+            assert!(is_lazy_private_file(&mm, addr2));
+            assert!(is_lazy_private_file(&mm, (addr2 + page_size).unwrap()));
+
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    addr2,
+                    3 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EFAULT)
+            );
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    addr2,
+                    2 * page_size,
+                    ProtectionFlags::EXEC,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EACCES)
+            );
+            assert!(is_lazy_private_file(&mm, addr2));
+            assert!(is_lazy_private_file(&mm, (addr2 + page_size).unwrap()));
+
+            let (promoted_mem, promoted_offset) = mm
+                .get_contiguous_mapping_memory(
+                    addr2,
+                    2 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                )
+                .expect("read across unpromoted split writable mappings");
+            assert_eq!(promoted_offset, 0);
+            assert_ne!(promoted_mem.get_koid(), file_koid2);
+            assert!(!is_lazy_private_file(&mm, addr2));
+            assert!(!is_lazy_private_file(&mm, (addr2 + page_size).unwrap()));
+            assert_eq!(mapping_memory_koid(&mm, addr2), promoted_mem.get_koid());
+            assert_eq!(
+                mapping_memory_koid(&mm, (addr2 + page_size).unwrap()),
+                promoted_mem.get_koid()
+            );
+            assert!(!mm.state.read().mappings.get(addr2).unwrap().1.has_cow_modifications());
+            assert!(
+                !mm.state
+                    .read()
+                    .mappings
+                    .get((addr2 + page_size).unwrap())
+                    .unwrap()
+                    .1
+                    .has_cow_modifications()
+            );
+
+            // Extending into the unmapped tail or requesting EXEC on already-promoted unmodified
+            // split mappings fails without marking CoW-modified.
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    addr2,
+                    3 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EFAULT)
+            );
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    addr2,
+                    2 * page_size,
+                    ProtectionFlags::EXEC,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EACCES)
+            );
+            assert!(!mm.state.read().mappings.get(addr2).unwrap().1.has_cow_modifications());
+            assert!(
+                !mm.state
+                    .read()
+                    .mappings
+                    .get((addr2 + page_size).unwrap())
+                    .unwrap()
+                    .1
+                    .has_cow_modifications()
+            );
+
+            // Requesting READ | WRITE across already-promoted unmodified split mappings marks both
+            // CoW-modified and returns the same child VMO.
+            let (ret_mem, ret_offset) = mm
+                .get_contiguous_mapping_memory(
+                    addr2,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                )
+                .expect("write across promoted unmodified split mappings");
+            assert!(Arc::ptr_eq(&ret_mem, &promoted_mem));
+            assert_eq!(ret_offset, 0);
+            assert!(mm.state.read().mappings.get(addr2).unwrap().1.has_cow_modifications());
+            assert!(
+                mm.state
+                    .read()
+                    .mappings
+                    .get((addr2 + page_size).unwrap())
+                    .unwrap()
+                    .1
+                    .has_cow_modifications()
+            );
+            check_file_unmodified(current_task, fd2);
+
+            // 5. Direct READ | WRITE on a fresh unpromoted 3-segment split writable
+            // LAZY_PRIVATE_FILE span promotes all segments onto one CoW child VMO and marks all
+            // segments CoW-modified in one call.
+            let (fd3, addr3) = map_private_writable_memfd(current_task);
+            let file_koid3 = file_memory_koid(current_task, fd3);
+            mm.madvise(current_task, (addr3 + page_size).unwrap(), page_size, MADV_DONTFORK)
+                .expect("split middle page of 3-page lazy private mapping");
+            assert_eq!(
+                mm.state.read().mappings.range(addr3..(addr3 + 3 * page_size).unwrap()).count(),
+                3
+            );
+
+            let (split_direct_mem, split_direct_offset) = mm
+                .get_contiguous_mapping_memory(
+                    addr3,
+                    3 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                )
+                .expect("direct read+write across unpromoted 3-way split lazy private mapping");
+            assert_eq!(split_direct_offset, 0);
+            assert_ne!(split_direct_mem.get_koid(), file_koid3);
+            for page_idx in 0..3 {
+                let page_addr = (addr3 + page_idx * page_size).unwrap();
+                assert!(!is_lazy_private_file(&mm, page_addr));
+                assert_eq!(mapping_memory_koid(&mm, page_addr), split_direct_mem.get_koid());
+                assert!(mm.state.read().mappings.get(page_addr).unwrap().1.has_cow_modifications());
+            }
+            // Userspace writes across the split boundary land in the returned CoW child VMO without
+            // modifying the underlying file.
+            let cross_boundary = (addr3 + (page_size - 2)).unwrap();
+            current_task.write_memory(cross_boundary, b"abCD").expect("write across boundary");
+            let mut vmo_bytes = [0u8; 4];
+            split_direct_mem
+                .read(&mut vmo_bytes, (page_size - 2) as u64)
+                .expect("read from CoW child VMO");
+            assert_eq!(&vmo_bytes, b"abCD");
+            check_file_unmodified(current_task, fd3);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_get_contiguous_mapping_memory_mixed_cow_split() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE as usize;
+            let mm = current_task.mm().unwrap();
+
+            // 1. Read-only prefix followed by writable suffix (`[RO, RW]` via `mprotect(PROT_READ)`):
+            // `READ | WRITE` returns EACCES without promoting, while `READ` does not stop at the
+            // leading non-writable mapping and promotes both pieces together onto one CoW child.
+            let (fd_ro_rw, addr_ro_rw) = map_private_writable_memfd(current_task);
+            let file_koid_ro_rw = file_memory_koid(current_task, fd_ro_rw);
+            mm.unmap((addr_ro_rw + 2 * page_size).unwrap(), page_size).expect("unmap third page");
+            mm.protect(current_task, addr_ro_rw, page_size, ProtectionFlags::READ)
+                .expect("mprotect first page read-only");
+            let second_page = (addr_ro_rw + page_size).unwrap();
+            assert_eq!(
+                mm.state
+                    .read()
+                    .mappings
+                    .range(addr_ro_rw..(addr_ro_rw + 2 * page_size).unwrap())
+                    .count(),
+                2
+            );
+            assert!(is_lazy_private_file(&mm, addr_ro_rw));
+            assert!(is_lazy_private_file(&mm, second_page));
+            assert!(!mm.state.read().mappings.get(addr_ro_rw).unwrap().1.can_write());
+            assert!(mm.state.read().mappings.get(second_page).unwrap().1.can_write());
+
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    addr_ro_rw,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EACCES)
+            );
+            assert!(is_lazy_private_file(&mm, addr_ro_rw));
+            assert!(is_lazy_private_file(&mm, second_page));
+
+            let (ro_rw_mem, ro_rw_offset) = mm
+                .get_contiguous_mapping_memory(
+                    addr_ro_rw,
+                    2 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                )
+                .expect("read across [RO, RW] split lazy private mapping");
+            assert_eq!(ro_rw_offset, 0);
+            assert_ne!(ro_rw_mem.get_koid(), file_koid_ro_rw);
+            assert!(!is_lazy_private_file(&mm, addr_ro_rw));
+            assert!(!is_lazy_private_file(&mm, second_page));
+            assert_eq!(mapping_memory_koid(&mm, addr_ro_rw), ro_rw_mem.get_koid());
+            assert_eq!(mapping_memory_koid(&mm, second_page), ro_rw_mem.get_koid());
+            assert!(!mm.state.read().mappings.get(addr_ro_rw).unwrap().1.has_cow_modifications());
+            assert!(!mm.state.read().mappings.get(second_page).unwrap().1.has_cow_modifications());
+            assert!(!mm.state.read().mappings.get(addr_ro_rw).unwrap().1.can_write());
+            assert!(mm.state.read().mappings.get(second_page).unwrap().1.can_write());
+
+            // Requesting WRITE across both still fails with EACCES without marking CoW-modified,
+            // while WRITE on the writable suffix marks CoW-modified on the same child VMO.
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    addr_ro_rw,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EACCES)
+            );
+            assert!(!mm.state.read().mappings.get(second_page).unwrap().1.has_cow_modifications());
+
+            let (rw_suffix_mem, rw_suffix_offset) = mm
+                .get_contiguous_mapping_memory(
+                    second_page,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                )
+                .expect("write on writable suffix of promoted [RO, RW] split");
+            assert!(Arc::ptr_eq(&rw_suffix_mem, &ro_rw_mem));
+            assert_eq!(rw_suffix_offset, page_size as u64);
+            assert!(mm.state.read().mappings.get(second_page).unwrap().1.has_cow_modifications());
+            check_file_unmodified(current_task, fd_ro_rw);
+
+            // 2. Writable, read-only middle, writable suffix (`[RW, RO, RW]` via `mprotect`):
+            // `READ` across all 3 pages promotes all 3 pieces onto one CoW child VMO.
+            let (fd_rw_ro_rw, addr_rw_ro_rw) = map_private_writable_memfd(current_task);
+            let file_koid_rw_ro_rw = file_memory_koid(current_task, fd_rw_ro_rw);
+            mm.protect(
+                current_task,
+                (addr_rw_ro_rw + page_size).unwrap(),
+                page_size,
+                ProtectionFlags::READ,
+            )
+            .expect("mprotect middle page read-only");
+            assert_eq!(
+                mm.state
+                    .read()
+                    .mappings
+                    .range(addr_rw_ro_rw..(addr_rw_ro_rw + 3 * page_size).unwrap())
+                    .count(),
+                3
+            );
+
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    addr_rw_ro_rw,
+                    3 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(EACCES)
+            );
+
+            let (tri_mem, tri_offset) = mm
+                .get_contiguous_mapping_memory(
+                    addr_rw_ro_rw,
+                    3 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                )
+                .expect("read across [RW, RO, RW] split lazy private mapping");
+            assert_eq!(tri_offset, 0);
+            assert_ne!(tri_mem.get_koid(), file_koid_rw_ro_rw);
+            for page_idx in 0..3 {
+                let page_addr = (addr_rw_ro_rw + page_idx * page_size).unwrap();
+                assert!(!is_lazy_private_file(&mm, page_addr));
+                assert_eq!(mapping_memory_koid(&mm, page_addr), tri_mem.get_koid());
+                assert!(
+                    !mm.state.read().mappings.get(page_addr).unwrap().1.has_cow_modifications()
+                );
+            }
+            check_file_unmodified(current_task, fd_rw_ro_rw);
+
+            // 3. Locked read-only prefix followed by unlocked writable suffix (`[LOCKED RO, RW]`):
+            // `collect_lazy_private_run` excludes the `LOCKED` prefix when promoting without a
+            // `Kernel`, leaving the two segments on distinct backing objects so re-validation
+            // returns ENOTSUP.
+            let (_fd_locked, addr_locked) = map_private_writable_memfd(current_task);
+            mm.unmap((addr_locked + 2 * page_size).unwrap(), page_size).expect("unmap third page");
+            mm.protect(current_task, addr_locked, page_size, ProtectionFlags::READ)
+                .expect("mprotect first page read-only");
+            mm.mlock(current_task, addr_locked, page_size, false).expect("mlock read-only prefix");
+            assert!(is_lazy_private_file(&mm, addr_locked));
+            assert!(is_lazy_private_file(&mm, (addr_locked + page_size).unwrap()));
+
+            assert_eq!(
+                mm.get_contiguous_mapping_memory(
+                    addr_locked,
+                    2 * page_size,
+                    ProtectionFlags::READ,
+                    PrivateAnonymousBehavior::Disallow,
+                ),
+                error!(ENOTSUP)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_get_contiguous_mapping_memory_uffd() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+
+            let uffd_base = mm
+                .state
+                .read()
+                .find_next_unused_range(3 * page_size)
+                .expect("unused range for uffd test");
+            let uffd_page = (uffd_base + page_size).unwrap();
+            mm.map_anonymous(
+                DesiredAddress::Fixed(uffd_base),
+                2 * page_size,
+                ProtectionFlags::READ | ProtectionFlags::WRITE,
+                MappingOptions::ANONYMOUS,
+                MappingName::None,
+            )
+            .expect("map private anonymous");
+
+            // Before UFFD registration, PrivateAnonymousBehavior::Allow succeeds.
+            let (ret_mem, ret_offset) = mm
+                .get_contiguous_mapping_memory(
+                    uffd_base,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Allow,
+                )
+                .expect("private anonymous before uffd registration");
+            assert!(Arc::ptr_eq(&ret_mem, &mm.mapping_context.private_anonymous.backing));
+            assert_eq!(ret_offset, uffd_base.ptr() as u64);
+
+            // Register the second page with userfaultfd.
+            let uffd = Arc::new(UserFault::new(Arc::downgrade(&mm)));
+            mm.register_uffd(&uffd);
+            uffd.initialize(UserFaultFeatures::SIGBUS);
+            uffd.op_register(uffd_page, page_size as u64, FaultRegisterMode::MISSING)
+                .expect("register uffd");
+            assert!(
+                mm.state
+                    .read()
+                    .mappings
+                    .get(uffd_page)
+                    .unwrap()
+                    .1
+                    .flags()
+                    .contains(MappingFlags::UFFD)
+            );
+
+            // Any range intersecting a UFFD-registered mapping returns ENOTSUP even when
+            // PrivateAnonymousBehavior::Allow is passed, while EACCES and EFAULT still take
+            // precedence.
+            for private_anonymous in
+                [PrivateAnonymousBehavior::Disallow, PrivateAnonymousBehavior::Allow]
+            {
+                assert_eq!(
+                    mm.get_contiguous_mapping_memory(
+                        uffd_page,
+                        page_size,
+                        ProtectionFlags::READ | ProtectionFlags::WRITE,
+                        private_anonymous,
+                    ),
+                    error!(ENOTSUP)
+                );
+                assert_eq!(
+                    mm.get_contiguous_mapping_memory(
+                        uffd_base,
+                        2 * page_size,
+                        ProtectionFlags::READ,
+                        private_anonymous,
+                    ),
+                    error!(ENOTSUP)
+                );
+                assert_eq!(
+                    mm.get_contiguous_mapping_memory(
+                        uffd_page,
+                        page_size,
+                        ProtectionFlags::EXEC,
+                        private_anonymous,
+                    ),
+                    error!(EACCES)
+                );
+                assert_eq!(
+                    mm.get_contiguous_mapping_memory(
+                        uffd_page,
+                        2 * page_size,
+                        ProtectionFlags::READ,
+                        private_anonymous,
+                    ),
+                    error!(EFAULT)
+                );
+            }
+
+            // The unregistered first page still succeeds when PrivateAnonymousBehavior::Allow is
+            // passed.
+            let (ret_mem, ret_offset) = mm
+                .get_contiguous_mapping_memory(
+                    uffd_base,
+                    page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Allow,
+                )
+                .expect("unregistered first page");
+            assert!(Arc::ptr_eq(&ret_mem, &mm.mapping_context.private_anonymous.backing));
+            assert_eq!(ret_offset, uffd_base.ptr() as u64);
+
+            // Unregistering UFFD restores access when PrivateAnonymousBehavior::Allow is passed.
+            uffd.op_unregister(uffd_page, page_size as u64).expect("unregister uffd");
+            let (ret_mem, ret_offset) = mm
+                .get_contiguous_mapping_memory(
+                    uffd_base,
+                    2 * page_size,
+                    ProtectionFlags::READ | ProtectionFlags::WRITE,
+                    PrivateAnonymousBehavior::Allow,
+                )
+                .expect("private anonymous after uffd unregistration");
+            assert!(Arc::ptr_eq(&ret_mem, &mm.mapping_context.private_anonymous.backing));
+            assert_eq!(ret_offset, uffd_base.ptr() as u64);
+            uffd.cleanup();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_get_contiguous_mapping_memory_non_vmo_backing() {
+        spawn_kernel_and_run(async |current_task| {
+            let mm = current_task.mm().unwrap();
+            let page_size = *PAGE_SIZE as usize;
+
+            // MemoryObject::RingBuf has as_vmo() == None and mirrored offsets past vmo_size.
+            let ringbuf_vmo = zx::Vmo::create((3 * page_size) as u64).expect("create ringbuf VMO");
+            let ringbuf_ro_slice = ringbuf_vmo
+                .create_child(
+                    zx::VmoChildOptions::SLICE | zx::VmoChildOptions::NO_WRITE,
+                    0,
+                    (3 * page_size) as u64,
+                )
+                .expect("create ringbuf slice");
+            let ringbuf_mem = Arc::new(MemoryObject::RingBuf(ringbuf_ro_slice.into()));
+            assert!(ringbuf_mem.as_vmo().is_none());
+
+            let ringbuf_base = mm
+                .state
+                .read()
+                .find_next_unused_range(5 * page_size)
+                .expect("unused range for ringbuf");
+            mm.map_memory(
+                DesiredAddress::Fixed(ringbuf_base),
+                ringbuf_mem,
+                0,
+                4 * page_size,
+                ProtectionFlags::READ,
+                MappingOptions::SHARED,
+                MappingName::None,
+            )
+            .expect("map ringbuf");
+
+            for private_anonymous in
+                [PrivateAnonymousBehavior::Disallow, PrivateAnonymousBehavior::Allow]
+            {
+                assert_eq!(
+                    mm.get_contiguous_mapping_memory(
+                        ringbuf_base,
+                        page_size,
+                        ProtectionFlags::READ,
+                        private_anonymous,
+                    ),
+                    error!(ENOTSUP)
+                );
+                assert_eq!(
+                    mm.get_contiguous_mapping_memory(
+                        ringbuf_base,
+                        4 * page_size,
+                        ProtectionFlags::READ,
+                        private_anonymous,
+                    ),
+                    error!(ENOTSUP)
+                );
+                assert_eq!(
+                    mm.get_contiguous_mapping_memory(
+                        ringbuf_base,
+                        4 * page_size,
+                        ProtectionFlags::WRITE,
+                        private_anonymous,
+                    ),
+                    error!(EACCES)
+                );
+                assert_eq!(
+                    mm.get_contiguous_mapping_memory(
+                        ringbuf_base,
+                        5 * page_size,
+                        ProtectionFlags::READ,
+                        private_anonymous,
+                    ),
+                    error!(EFAULT)
+                );
+            }
+
+            // MemoryObject::MemoryMappedClock has as_vmo() == None.
+            let clock = fuchsia_runtime::UtcClock::create(
+                zx::ClockOpts::MAPPABLE | zx::ClockOpts::MONOTONIC,
+                None,
+            )
+            .expect("create mappable clock");
+            let clock_mem = Arc::new(MemoryObject::from(clock));
+            let clock_size = clock_mem.get_size() as usize;
+            assert!(clock_mem.as_vmo().is_none());
+
+            let clock_base = mm
+                .state
+                .read()
+                .find_next_unused_range(2 * clock_size)
+                .expect("unused range for clock");
+            mm.map_memory(
+                DesiredAddress::Fixed(clock_base),
+                clock_mem,
+                0,
+                clock_size,
+                ProtectionFlags::READ,
+                MappingOptions::DONT_EXPAND | MappingOptions::DONT_SPLIT,
+                MappingName::Vvar,
+            )
+            .expect("map clock");
+
+            for private_anonymous in
+                [PrivateAnonymousBehavior::Disallow, PrivateAnonymousBehavior::Allow]
+            {
+                assert_eq!(
+                    mm.get_contiguous_mapping_memory(
+                        clock_base,
+                        clock_size,
+                        ProtectionFlags::READ,
+                        private_anonymous,
+                    ),
+                    error!(ENOTSUP)
+                );
+                assert_eq!(
+                    mm.get_contiguous_mapping_memory(
+                        clock_base,
+                        clock_size,
+                        ProtectionFlags::WRITE,
+                        private_anonymous,
+                    ),
+                    error!(EACCES)
+                );
+                assert_eq!(
+                    mm.get_contiguous_mapping_memory(
+                        clock_base,
+                        2 * clock_size,
+                        ProtectionFlags::READ,
+                        private_anonymous,
+                    ),
+                    error!(EFAULT)
+                );
+            }
         })
         .await;
     }
