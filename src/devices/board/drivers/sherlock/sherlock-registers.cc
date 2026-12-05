@@ -25,6 +25,7 @@ namespace {
 
 enum MmioMetadataIdx {
   RESET_MMIO,
+  HIU_MMIO,
 #ifdef FACTORY_BUILD
   USB_FACTORY_MMIO,
 #endif  // FACTORY_BUILD
@@ -36,6 +37,10 @@ const std::vector<fpbus::Mmio> registers_mmios = {
     {{
         .base = T931_RESET_BASE,
         .length = T931_RESET_LENGTH,
+    }},
+    {{
+        .base = T931_HIU_BASE,
+        .length = T931_HIU_LENGTH,
     }},
 #ifdef FACTORY_BUILD
     []() {

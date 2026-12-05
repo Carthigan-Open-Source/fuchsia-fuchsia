@@ -46,14 +46,6 @@ static const std::vector<fpbus::Mmio> sd_emmc_mmios{
         .base = S905D3_EMMC_A_SDIO_BASE,
         .length = S905D3_EMMC_A_SDIO_LENGTH,
     }},
-    {{
-        .base = S905D3_GPIO_BASE,
-        .length = S905D3_GPIO_LENGTH,
-    }},
-    {{
-        .base = S905D3_HIU_BASE,
-        .length = S905D3_HIU_LENGTH,
-    }},
 };
 
 static const std::vector<fpbus::Irq> sd_emmc_irqs{

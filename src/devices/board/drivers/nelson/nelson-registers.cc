@@ -26,6 +26,7 @@ namespace {
 
 enum MmioMetadataIdx {
   RESET_MMIO,
+  HIU_MMIO,
 
   MMIO_COUNT,
 };
@@ -34,6 +35,10 @@ static const std::vector<fpbus::Mmio> registers_mmios{
     {{
         .base = S905D3_RESET_BASE,
         .length = S905D3_RESET_LENGTH,
+    }},
+    {{
+        .base = S905D3_HIU_BASE,
+        .length = S905D3_HIU_LENGTH,
     }},
 };
 
