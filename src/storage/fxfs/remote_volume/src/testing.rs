@@ -625,6 +625,10 @@ impl MountedVolume {
     pub fn volume(&self) -> &Volume {
         self.volume.as_ref().unwrap()
     }
+
+    pub fn take_volume(&mut self) -> Volume {
+        self.volume.take().unwrap()
+    }
 }
 
 impl Drop for MountedVolume {
@@ -665,6 +669,10 @@ impl TestVolume {
 
     pub fn volume(&self) -> &Volume {
         self.mounted.volume()
+    }
+
+    pub fn take_volume(&mut self) -> Volume {
+        self.mounted.take_volume()
     }
 
     /// The object ID of the volume's root directory.

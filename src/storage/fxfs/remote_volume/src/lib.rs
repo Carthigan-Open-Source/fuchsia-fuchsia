@@ -36,6 +36,7 @@ use fxfs::object_store::{
 use fxfs_crypto::CipherHolder;
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use storage_units::BlockSize;
 use sync_io_client::{
     AllocateMode, Factory, SyncIo, SyncIoDirectory, XattrSetMode, zxio_fsverity_descriptor_t,
@@ -129,6 +130,19 @@ impl Volume {
     /// Returns a `SyncIo` handle to the root directory.
     pub fn root(&self) -> LocalFxIo {
         LocalFxIo { kind: NodeKind::Directory(self.root_directory.clone()) }
+    }
+
+    /// Marks the volume closed, resets the local LSM tree to drop layer VMO mappings so subsequent
+    /// local operations fail with `zx::Status::IO`, and flushes and unmounts the remote volume in
+    /// Fxfs synchronously so it can be safely remounted.
+    pub fn close(self) -> Result<(), zx::Status> {
+        self.store.closed.store(true, Ordering::Release);
+        self.store.tree.reset();
+        self.store
+            .remote_volume
+            .close(zx::MonotonicInstant::INFINITE)
+            .map_err(|_| zx::Status::IO)?
+            .map_err(zx::Status::err_from_raw)
     }
 }
 
@@ -258,6 +272,9 @@ struct RemoteObjectStore {
     filesystem: Arc<RemoteFilesystem>,
     store_object_id: u64,
     tree: LSMTree<ObjectKey, ObjectValue>,
+    // Set by `Volume::close` before resetting `tree` and closing in Fxfs so subsequent local
+    // operations on surviving node handles fail with `zx::Status::IO`.
+    closed: AtomicBool,
     // File VMOs are fetched through this connection. It also keeps the server-side mount alive for
     // as long as the store or any node handle exists.
     remote_volume: ffxfs::RemoteVolumeSynchronousProxy,
@@ -288,8 +305,13 @@ impl RemoteObjectStore {
             filesystem,
             store_object_id,
             tree,
+            closed: AtomicBool::new(false),
             remote_volume: remote_volume.into_sync_proxy(),
         }))
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Acquires a read lock on `object_id` in this store, blocking the calling thread until the
@@ -466,6 +488,9 @@ pub(crate) fn validate_open_protocol(
 
 /// Opens `path` relative to `directory`, making the checks fuchsia.io's `Directory.Open` makes.
 fn open_node(directory: &NodeKind, path: &str, flags: fio::Flags) -> Result<NodeKind, zx::Status> {
+    if directory.store().is_closed() {
+        return Err(zx::Status::IO);
+    }
     if flags.intersects(MUTATING_OPEN_FLAGS) {
         return Err(zx::Status::NOT_SUPPORTED);
     }
@@ -547,6 +572,9 @@ impl SyncIo for LocalFxIo {
         &self,
         query: fio::NodeAttributesQuery,
     ) -> Result<(fio::MutableNodeAttributes, fio::ImmutableNodeAttributes), zx::Status> {
+        if self.kind.store().is_closed() {
+            return Err(zx::Status::IO);
+        }
         let attributes = self.kind.get_attributes(query).map_err(map_to_status)?;
         Ok((attributes.mutable_attributes, attributes.immutable_attributes))
     }
@@ -560,6 +588,9 @@ impl SyncIo for LocalFxIo {
     /// in Fxfs's allocator, which the client can't see. Every node in the volume returns the same
     /// information. Blocks until Fxfs replies.
     fn query_filesystem(&self) -> Result<fio::FilesystemInfo, zx::Status> {
+        if self.kind.store().is_closed() {
+            return Err(zx::Status::IO);
+        }
         self.kind
             .store()
             .remote_volume
@@ -706,6 +737,9 @@ impl SyncIo for LocalFxIo {
     }
 
     fn xattr_get(&self, name: &[u8]) -> Result<Vec<u8>, zx::Status> {
+        if self.kind.store().is_closed() {
+            return Err(zx::Status::IO);
+        }
         self.kind.get_extended_attribute(name.to_vec()).map_err(map_to_status)
     }
 
@@ -725,10 +759,16 @@ impl SyncIo for LocalFxIo {
     }
 
     fn xattr_list(&self) -> Result<Vec<Vec<u8>>, zx::Status> {
+        if self.kind.store().is_closed() {
+            return Err(zx::Status::IO);
+        }
         self.kind.list_extended_attributes().map_err(map_to_status)
     }
 
     fn open_directory(&self) -> Result<Self::Directory, zx::Status> {
+        if self.kind.store().is_closed() {
+            return Err(zx::Status::IO);
+        }
         // Other nodes fail the way opening them as a directory does.
         match &self.kind {
             NodeKind::Directory(directory) => {
@@ -749,6 +789,9 @@ pub struct LocalFxIoDirectory {
 
 impl SyncIoDirectory for LocalFxIoDirectory {
     fn seek(&self, new_index: u64) -> Result<u64, zx::Status> {
+        if self.directory.store().is_closed() {
+            return Err(zx::Status::IO);
+        }
         let mut cursor = self.cursor.lock();
         if new_index < cursor.index() {
             *cursor = ReaddirCursor::default();
@@ -781,6 +824,9 @@ impl SyncIoDirectory for LocalFxIoDirectory {
         &self,
         sink: S,
     ) -> Result<Option<B>, zx::Status> {
+        if self.directory.store().is_closed() {
+            return Err(zx::Status::IO);
+        }
         self.directory.readdir(&mut self.cursor.lock(), sink).map_err(map_to_status)
     }
 
@@ -3513,6 +3559,86 @@ mod tests {
         let node = node_with_remote_volume(client_end);
         assert_eq!(node.query_filesystem(), Ok(expected_info));
         assert_eq!(node.query_filesystem(), Err(zx::Status::NOT_SUPPORTED));
+        server_thread.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    fn volume_close_unmounts_synchronously() {
+        let mut test_volume = TestVolume::new();
+        let store = test_volume.volume().store.clone();
+        assert!(store.tree().immutable_layer_count() > 0);
+        let root = test_volume.volume().root();
+        let subdir = open(&root, SUBDIR_PATH).expect("open subdir failed");
+        let file = open(&root, FILE_PATH).expect("open file failed");
+        let symlink = open(&root, SYMLINK_PATH).expect("open symlink failed");
+        let dir_iter = root.open_directory().expect("open_directory failed");
+
+        assert_eq!(test_volume.take_volume().close(), Ok(()));
+        assert_eq!(store.tree().immutable_layer_count(), 0);
+
+        // Both RPC-backed and local tree-backed operations fail with `IO` after close.
+        assert_eq!(root.query_filesystem(), Err(zx::Status::IO));
+        assert_eq!(root.attr_get(BASIC_ATTRIBUTES), Err(zx::Status::IO));
+        assert_eq!(root.attr_get(fio::NodeAttributesQuery::empty()), Err(zx::Status::IO));
+        assert_eq!(subdir.io().attr_get(BASIC_ATTRIBUTES), Err(zx::Status::IO));
+        assert_eq!(subdir.io().attr_get(fio::NodeAttributesQuery::empty()), Err(zx::Status::IO));
+        assert_eq!(file.io().attr_get(BASIC_ATTRIBUTES), Err(zx::Status::IO));
+        assert_eq!(file.io().attr_get(fio::NodeAttributesQuery::empty()), Err(zx::Status::IO));
+        assert_eq!(symlink.io().attr_get(BASIC_ATTRIBUTES), Err(zx::Status::IO));
+        assert_eq!(symlink.io().attr_get(fio::NodeAttributesQuery::empty()), Err(zx::Status::IO));
+        assert_eq!(open(&root, FILE_PATH).unwrap_err(), zx::Status::IO);
+        assert_eq!(open(&root, NESTED_FILE_PATH).unwrap_err(), zx::Status::IO);
+        assert_eq!(open(&root, ".").unwrap_err(), zx::Status::IO);
+        assert_eq!(
+            root.open_pipelined(
+                &[SUBDIR_PATH, FILE_PATH],
+                fio::PERM_READABLE,
+                BASIC_ATTRIBUTES,
+                || TestFactory,
+            )
+            .map(|r| r.map(|_| ()))
+            .collect::<Vec<_>>(),
+            vec![Err(zx::Status::IO)],
+        );
+        assert_eq!(root.open_directory().unwrap_err(), zx::Status::IO);
+        assert_eq!(subdir.io().xattr_get(SUBDIR_XATTR_NAME), Err(zx::Status::IO));
+        assert_eq!(subdir.io().xattr_list(), Err(zx::Status::IO));
+        assert_eq!(file.io().xattr_get(FILE_XATTR_NAME), Err(zx::Status::IO));
+        assert_eq!(file.io().xattr_list(), Err(zx::Status::IO));
+        assert_eq!(symlink.io().xattr_get(SYMLINK_XATTR_NAME), Err(zx::Status::IO));
+        assert_eq!(symlink.io().xattr_list(), Err(zx::Status::IO));
+        assert_eq!(dir_iter.seek(1), Err(zx::Status::IO));
+        assert_eq!(
+            dir_iter.readdir(|_, _, _| ControlFlow::<()>::Continue(())),
+            Err(zx::Status::IO)
+        );
+    }
+
+    #[fuchsia::test]
+    fn volume_close_propagates_server_error() {
+        let test_volume = TestVolume::new();
+        let (client_end, server_end) =
+            fidl::endpoints::create_endpoints::<ffxfs::RemoteVolumeMarker>();
+        let server_thread = std::thread::spawn(move || {
+            fasync::LocalExecutor::default().run_singlethreaded(async move {
+                let mut stream = server_end.into_stream();
+                if let Some(Ok(ffxfs::RemoteVolumeRequest::Close { responder })) =
+                    stream.next().await
+                {
+                    responder.send(Err(zx::Status::BAD_STATE.into_raw())).unwrap();
+                }
+            });
+        });
+        let filesystem = super::RemoteFilesystem::new(storage_units::BlockSize::SIZE_4KIB);
+        let store = super::RemoteObjectStore::new(
+            filesystem,
+            test_volume.volume().store.store_object_id(),
+            ffxfs::LayerSet { layers: vec![] },
+            client_end,
+        )
+        .expect("RemoteObjectStore::new failed");
+        let volume = Volume { store, root_directory: test_volume.volume().root_directory.clone() };
+        assert_eq!(volume.close(), Err(zx::Status::BAD_STATE));
         server_thread.join().unwrap();
     }
 }
