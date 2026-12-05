@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <utility>
@@ -506,6 +507,12 @@ class Process : public Task {
     if (vaddr % alignof(T) != 0) {
       return fit::error{Error{
           .op_ = "vaddr misaligned for type",
+          .status_ = ZX_ERR_INVALID_ARGS,
+      }};
+    }
+    if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+      return fit::error{Error{
+          .op_ = "read_memory size overflow",
           .status_ = ZX_ERR_INVALID_ARGS,
       }};
     }

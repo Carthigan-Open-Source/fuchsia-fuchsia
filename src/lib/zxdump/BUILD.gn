@@ -55,6 +55,7 @@ test("zxdump-unittests") {
     "fd-writer-tests.cc",
     "gcore-tests.cc",
     "piped-command-tests.cc",
+    "read-memory-tests.cc",
     "test-file.h",
     "writer-tests.h",
     "zstd-writer-tests.cc",
