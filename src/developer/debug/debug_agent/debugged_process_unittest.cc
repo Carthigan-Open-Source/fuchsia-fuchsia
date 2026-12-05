@@ -14,6 +14,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -31,6 +32,7 @@
 #include "src/developer/debug/debug_agent/mock_thread_handle.h"
 #include "src/developer/debug/debug_agent/software_breakpoint.h"
 #include "src/developer/debug/debug_agent/test_utils.h"
+#include "src/developer/debug/debug_agent/time.h"
 #include "src/developer/debug/debug_agent/zircon_binary_launcher.h"
 #include "src/developer/debug/ipc/protocol.h"
 #include "src/developer/debug/ipc/records.h"
@@ -760,8 +762,19 @@ TEST(DebuggedProcess, ClientSuspendAllThreadsFallbackCoalescesAndSkipsUnsuspenda
         }
       });
 
+  DebuggedProcess::PendingProcessSuspend pending =
+      process->BeginClientSuspendAllThreads(kExceptThread);
+  EXPECT_EQ(live_thread.suspend_calls(), 1);
+  EXPECT_EQ(live_thread.wait_for_suspension_calls(), 0);
+  ASSERT_NE(process->GetThread(kLiveThread), nullptr);
+  EXPECT_TRUE(process->GetThread(kLiveThread)->is_client_suspended());
+  EXPECT_EQ(dying_thread.suspend_calls(), 1);
+  EXPECT_EQ(dying_thread.wait_for_suspension_calls(), 0);
+  ASSERT_NE(process->GetThread(kDyingThread), nullptr);
+  EXPECT_FALSE(process->GetThread(kDyingThread)->is_client_suspended());
+
   std::vector<debug_ipc::ProcessThreadId> suspended =
-      process->ClientSuspendAllThreads(kExceptThread, TickTimePoint::max());
+      process->FinishClientSuspendAllThreads(std::move(pending), TickTimePoint::max());
 
   // Pass 0 suspends spawned_live and observes spawned_dying fail; pass 1 runs and exits without
   // retrying either dying thread or spinning through all coalesce passes.
@@ -1335,6 +1348,39 @@ TEST_F(DebuggedProcessLoopTest, BreakpointHitDefersClearStateOnWriteError) {
 
   ExpectDeferredQuitNow(loop());
   EXPECT_EQ(setup.agent->GetDebuggedProcess(kProcessKoid), nullptr);
+}
+
+TEST(DebuggedProcess, FinishClientSuspendAllThreadsExitsOnExpiredDeadline) {
+  for (bool fail_process_suspend : {false, true}) {
+    zx_koid_t next_tid = fail_process_suspend ? 900 : 800;
+    size_t enum_calls = 0;
+    ProcessTestHarness test;
+    MockProcess* process = test.process;
+    process->mock_process_handle().set_suspend_fails(fail_process_suspend);
+    process->mock_process_handle().set_on_get_child_threads(
+        [&](std::vector<MockThreadHandle>& threads) {
+          ++enum_calls;
+          threads.emplace_back(next_tid++, "churn");
+        });
+
+    DebuggedProcess::PendingProcessSuspend pending =
+        process->BeginClientSuspendAllThreads(ZX_KOID_INVALID);
+    EXPECT_EQ(pending.process_suspend == nullptr, fail_process_suspend);
+
+    std::vector<debug_ipc::ProcessThreadId> suspended =
+        process->FinishClientSuspendAllThreads(std::move(pending), TickTimePoint());
+    // On the process-suspend path, WaitForThreadsSuspended exits after 1 pass on the expired
+    // deadline, followed by 1 post-loop discovery call before releasing the process-level token.
+    const size_t expected_calls = fail_process_suspend ? 1u : 2u;
+    EXPECT_EQ(enum_calls, expected_calls);
+    EXPECT_EQ(suspended.size(), expected_calls);
+    EXPECT_EQ(process->mock_process_handle().suspend_count(), 0);
+    for (const auto& id : suspended) {
+      DebuggedThread* thread = process->GetThread(id.thread);
+      ASSERT_NE(thread, nullptr);
+      EXPECT_EQ(AsMockThreadHandle(thread).wait_for_suspension_calls(), 0);
+    }
+  }
 }
 
 }  // namespace

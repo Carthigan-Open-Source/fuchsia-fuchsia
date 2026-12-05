@@ -13,6 +13,7 @@
 #include <zircon/types.h>
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string>
@@ -46,6 +47,7 @@ namespace debug_agent {
 namespace {
 
 constexpr size_t kMegabyte = size_t{1024} * 1024;
+constexpr auto kBatchSuspendTimeout = std::chrono::milliseconds(500);
 
 std::string LogResumeRequest(const debug_ipc::ResumeRequest& request) {
   std::stringstream ss;
@@ -692,15 +694,33 @@ std::vector<debug_ipc::ProcessThreadId> DebugAgent::ClientSuspendAll(zx_koid_t e
   FX_DCHECK((except_process == ZX_KOID_INVALID) == (except_thread == ZX_KOID_INVALID));
 
   std::vector<debug_ipc::ProcessThreadId> affected;
+  if (procs_.empty()) {
+    return affected;
+  }
 
+  // Issue kernel suspends across all attached processes before waiting so the kernel suspends
+  // their threads concurrently. Stream errors disconnect synchronously and defer ClearState() to
+  // the message loop, so DebuggedProcess pointers remain valid across the loop.
+  struct PendingEntry {
+    DebuggedProcess* process = nullptr;
+    DebuggedProcess::PendingProcessSuspend pending;
+  };
+  std::vector<PendingEntry> pending_entries;
+  pending_entries.reserve(procs_.size());
   for (const auto& [process_koid, process] : procs_) {
-    std::vector<debug_ipc::ProcessThreadId> proc_threads;
-    if (process_koid == except_process) {
-      proc_threads = process->ClientSuspendAllThreads(except_thread);
-    } else {
-      proc_threads = process->ClientSuspendAllThreads();
-    }
+    zx_koid_t proc_except_thread = process_koid == except_process ? except_thread : ZX_KOID_INVALID;
+    pending_entries.push_back(PendingEntry{
+        .process = process.get(),
+        .pending = process->BeginClientSuspendAllThreads(proc_except_thread),
+    });
+  }
 
+  TickTimePoint deadline = procs_.size() == 1
+                               ? DebuggedThread::DefaultSuspendDeadline()
+                               : std::chrono::steady_clock::now() + kBatchSuspendTimeout;
+  for (auto& entry : pending_entries) {
+    std::vector<debug_ipc::ProcessThreadId> proc_threads =
+        entry.process->FinishClientSuspendAllThreads(std::move(entry.pending), deadline);
     affected.insert(affected.end(), proc_threads.begin(), proc_threads.end());
   }
 

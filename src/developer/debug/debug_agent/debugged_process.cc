@@ -770,37 +770,52 @@ void DebuggedProcess::NotifyNewThreads(const std::vector<zx_koid_t>& thread_koid
   }
 }
 
-std::vector<debug_ipc::ProcessThreadId> DebuggedProcess::ClientSuspendAllThreads(
-    zx_koid_t except_thread, TickTimePoint deadline) {
-  DEBUG_LOG(Process) << LogPreamble(this) << "DebuggedProcess::ClientSuspendAllThreads";
+DebuggedProcess::PendingProcessSuspend DebuggedProcess::BeginClientSuspendAllThreads(
+    zx_koid_t except_thread) {
+  DEBUG_LOG(Process) << LogPreamble(this) << "DebuggedProcess::BeginClientSuspendAllThreads";
   suspend_new_threads_ = true;
 
+  PendingProcessSuspend pending;
   if (except_thread == ZX_KOID_INVALID) {
     // Acquiring a temporary process-level token suspends all existing threads atomically in the
     // kernel and ensures newly created threads start suspended until we hand off to per-thread
     // client suspend tokens.
-    if (std::unique_ptr<SuspendHandle> process_suspend = process_handle_->Suspend()) {
-      std::set<zx_koid_t> waited_koids;
-      std::vector<zx_koid_t> newly_discovered_koids;
-      if (process_handle_->SupportsSuspendTimeThreadDiscovery()) {
-        waited_koids = process_handle_->WaitForThreadsSuspended(deadline).waited_koids;
-        newly_discovered_koids = DiscoverSuspendableThreads();
-      }
-
-      // Hand off suspension to per-thread client suspend handles before releasing the temporary
-      // process token so individual threads can still be resumed or stepped over breakpoints.
-      std::vector<debug_ipc::ProcessThreadId> suspended_thread_ids =
-          SuspendAllTrackedThreads(ZX_KOID_INVALID);
-      WaitForThreadsSuspension(suspended_thread_ids, deadline, &waited_koids);
-
-      process_suspend.reset();
-      NotifyNewThreads(newly_discovered_koids);
-      return suspended_thread_ids;
+    pending.process_suspend = process_handle_->Suspend();
+    if (pending.process_suspend) {
+      return pending;
     }
   }
 
+  pending.newly_suspended_threads = SuspendAllTrackedThreads(except_thread);
+  return pending;
+}
+
+std::vector<debug_ipc::ProcessThreadId> DebuggedProcess::FinishClientSuspendAllThreads(
+    PendingProcessSuspend pending, TickTimePoint deadline) {
+  if (pending.process_suspend) {
+    std::set<zx_koid_t> waited_koids;
+    std::vector<zx_koid_t> newly_discovered_koids;
+    if (process_handle_->SupportsSuspendTimeThreadDiscovery()) {
+      // Wait for every live thread in the process to settle while the temporary process token holds
+      // the process frozen, re-enumerating to catch threads created before the initial suspend IPIs
+      // landed.
+      waited_koids = process_handle_->WaitForThreadsSuspended(deadline).waited_koids;
+      newly_discovered_koids = DiscoverSuspendableThreads();
+    }
+
+    // Hand off suspension to per-thread client suspend handles before releasing the temporary
+    // process token so individual threads can still be resumed or stepped over breakpoints.
+    std::vector<debug_ipc::ProcessThreadId> suspended_thread_ids =
+        SuspendAllTrackedThreads(ZX_KOID_INVALID);
+    WaitForThreadsSuspension(suspended_thread_ids, deadline, &waited_koids);
+
+    pending.process_suspend.reset();
+    NotifyNewThreads(newly_discovered_koids);
+    return suspended_thread_ids;
+  }
+
   std::vector<debug_ipc::ProcessThreadId> suspended_thread_ids =
-      SuspendAllTrackedThreads(except_thread);
+      std::move(pending.newly_suspended_threads);
   WaitForThreadsSuspension(suspended_thread_ids, deadline);
 
   if (!process_handle_->SupportsSuspendTimeThreadDiscovery()) {
@@ -826,6 +841,13 @@ std::vector<debug_ipc::ProcessThreadId> DebuggedProcess::ClientSuspendAllThreads
   }
 
   return suspended_thread_ids;
+}
+
+std::vector<debug_ipc::ProcessThreadId> DebuggedProcess::ClientSuspendAllThreads(
+    zx_koid_t except_thread, TickTimePoint deadline) {
+  DEBUG_LOG(Process) << LogPreamble(this) << "DebuggedProcess::ClientSuspendAllThreads";
+  PendingProcessSuspend pending = BeginClientSuspendAllThreads(except_thread);
+  return FinishClientSuspendAllThreads(std::move(pending), deadline);
 }
 
 void DebuggedProcess::SetStdout(OwnedStdioHandle handle) {

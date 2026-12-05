@@ -19,6 +19,7 @@
 #include "src/developer/debug/debug_agent/process_handle.h"
 #include "src/developer/debug/debug_agent/process_handle_observer.h"
 #include "src/developer/debug/debug_agent/stdio_handles.h"
+#include "src/developer/debug/debug_agent/suspend_handle.h"
 #include "src/developer/debug/debug_agent/time.h"
 #include "src/developer/debug/ipc/protocol.h"
 #include "src/developer/debug/shared/message_loop.h"
@@ -101,6 +102,25 @@ class DebuggedProcess : public ProcessHandleObserver {
                       debug_ipc::SaveMinidumpReply* reply);
 
   void InjectThreadForTest(std::unique_ptr<DebuggedThread> thread);
+
+  // Holds the in-flight state between BeginClientSuspendAllThreads and
+  // FinishClientSuspendAllThreads so callers suspending multiple processes can issue kernel
+  // suspends concurrently before waiting for threads to stop.
+  struct PendingProcessSuspend {
+    std::unique_ptr<SuspendHandle> process_suspend;
+    std::vector<debug_ipc::ProcessThreadId> newly_suspended_threads;
+  };
+
+  // Begins suspending all threads in the process without waiting for them to stop. When
+  // except_thread is ZX_KOID_INVALID and the platform supports process-level suspension, this
+  // acquires a temporary process suspend token that FinishClientSuspendAllThreads converts to
+  // per-thread suspend tokens after coalescing newly spawned threads.
+  PendingProcessSuspend BeginClientSuspendAllThreads(zx_koid_t except_thread);
+
+  // Completes a suspend started by BeginClientSuspendAllThreads against the given shared deadline,
+  // coalescing any threads spawned while the process was stopping.
+  std::vector<debug_ipc::ProcessThreadId> FinishClientSuspendAllThreads(
+      PendingProcessSuspend pending, TickTimePoint deadline);
 
   // Synchronously pauses all threads in the process from the perspective of the client, waiting up
   // to |deadline| for each thread to settle. When |except_thread| is ZX_KOID_INVALID and the

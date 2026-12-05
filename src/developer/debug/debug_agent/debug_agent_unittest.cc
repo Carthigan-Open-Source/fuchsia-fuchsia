@@ -14,8 +14,10 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -124,6 +126,14 @@ void InstallFilter(DebugAgent* debug_agent, debug_ipc::Filter::Type type, std::s
 
   debug_ipc::UpdateFilterReply reply;
   debug_agent->OnUpdateFilter(request, &reply);
+}
+
+MockProcess* AddProcessWithThreads(MockDebugAgentHarness& harness, zx_koid_t koid,
+                                   std::vector<MockThreadHandle> threads) {
+  MockProcess* proc = harness.AddProcess(koid);
+  proc->mock_process_handle().set_threads(std::move(threads));
+  proc->PopulateCurrentThreads();
+  return proc;
 }
 
 const debug_ipc::ThreadRecord* FindThreadStartRecord(
@@ -1363,6 +1373,107 @@ TEST_F(DebugAgentTests, StreamErrorDoesNotQuitLoopAfterAgentDestroyed) {
   EXPECT_TRUE(sentinel_ran);
 }
 
+TEST_F(DebugAgentTests, ClientSuspendAllRespectsExceptProcessAndThread) {
+  constexpr zx_koid_t kChild1Koid = 200;
+  constexpr zx_koid_t kChild2Koid = 300;
+  constexpr zx_koid_t kExceptThread = 201;
+  constexpr zx_koid_t kSiblingThread = 202;
+  constexpr zx_koid_t kOtherThread = 301;
+
+  MockThreadHandle except_thread(kExceptThread, "except");
+  MockThreadHandle sibling_thread(kSiblingThread, "sibling");
+  MockThreadHandle other_thread(kOtherThread, "other");
+  bool proc2_suspended_before_wait = false;
+  MockDebugAgentHarness harness;
+
+  MockProcess* proc1 = AddProcessWithThreads(harness, kChild1Koid, {except_thread, sibling_thread});
+  MockProcess* proc2 = AddProcessWithThreads(harness, kChild2Koid, {other_thread});
+  proc2->mock_process_handle().set_on_suspend([&](zx_koid_t) {
+    proc2_suspended_before_wait = sibling_thread.wait_for_suspension_calls() == 0;
+  });
+
+  std::vector<debug_ipc::ProcessThreadId> paused =
+      harness.debug_agent()->ClientSuspendAll(kChild1Koid, kExceptThread);
+
+  EXPECT_TRUE(proc2_suspended_before_wait);
+  EXPECT_EQ(except_thread.wait_for_suspension_calls(), 0);
+  EXPECT_EQ(sibling_thread.wait_for_suspension_calls(), 1);
+  EXPECT_EQ(other_thread.wait_for_suspension_calls(), 1);
+  EXPECT_EQ(proc2->mock_process_handle().suspend_count(), 0);
+  ASSERT_NE(proc1->GetThread(kExceptThread), nullptr);
+  ASSERT_NE(proc1->GetThread(kSiblingThread), nullptr);
+  ASSERT_NE(proc2->GetThread(kOtherThread), nullptr);
+  EXPECT_FALSE(proc1->GetThread(kExceptThread)->is_client_suspended());
+  EXPECT_TRUE(proc1->GetThread(kSiblingThread)->is_client_suspended());
+  EXPECT_TRUE(proc2->GetThread(kOtherThread)->is_client_suspended());
+
+  std::set<std::pair<zx_koid_t, zx_koid_t>> paused_ids;
+  for (const auto& id : paused) {
+    paused_ids.emplace(id.process, id.thread);
+  }
+  EXPECT_EQ(paused_ids, (std::set<std::pair<zx_koid_t, zx_koid_t>>{
+                            {kChild1Koid, kSiblingThread},
+                            {kChild2Koid, kOtherThread},
+                        }));
+}
+
+TEST_F(DebugAgentTests, ClientSuspendAllSuspendsProcessesConcurrentlyBeforeWaiting) {
+  constexpr zx_koid_t kChild1Koid = 200;
+  constexpr zx_koid_t kChild2Koid = 300;
+  constexpr zx_koid_t kThread1 = 201;
+  constexpr zx_koid_t kThread2 = 301;
+
+  MockThreadHandle thread1(kThread1, "t1");
+  MockThreadHandle thread2(kThread2, "t2");
+  std::vector<std::string> events;
+  bool both_suspended_during_wait = false;
+  bool no_waits_when_proc2_suspended = false;
+  MockDebugAgentHarness harness;
+
+  MockProcess* proc1 = AddProcessWithThreads(harness, kChild1Koid, {thread1});
+  MockProcess* proc2 = AddProcessWithThreads(harness, kChild2Koid, {thread2});
+
+  proc1->mock_process_handle().set_on_suspend([&](zx_koid_t) { events.push_back("suspend_1"); });
+  proc1->mock_process_handle().set_on_resume([&](zx_koid_t) { events.push_back("resume_1"); });
+  proc1->mock_process_handle().set_on_get_child_threads([&](std::vector<MockThreadHandle>&) {
+    if (proc1->mock_process_handle().suspend_count() == 1 &&
+        proc2->mock_process_handle().suspend_count() == 1) {
+      both_suspended_during_wait = true;
+    }
+  });
+
+  proc2->mock_process_handle().set_on_suspend([&](zx_koid_t) {
+    events.push_back("suspend_2");
+    no_waits_when_proc2_suspended =
+        thread1.wait_for_suspension_calls() == 0 && thread2.wait_for_suspension_calls() == 0;
+  });
+  proc2->mock_process_handle().set_on_resume([&](zx_koid_t) { events.push_back("resume_2"); });
+
+  std::vector<debug_ipc::ProcessThreadId> paused =
+      harness.debug_agent()->ClientSuspendAll(ZX_KOID_INVALID, ZX_KOID_INVALID);
+
+  EXPECT_EQ(events, (std::vector<std::string>{"suspend_1", "suspend_2", "resume_1", "resume_2"}));
+  EXPECT_TRUE(no_waits_when_proc2_suspended);
+  EXPECT_TRUE(both_suspended_during_wait);
+  EXPECT_EQ(thread1.wait_for_suspension_calls(), 1);
+  EXPECT_EQ(thread2.wait_for_suspension_calls(), 1);
+  EXPECT_EQ(proc1->mock_process_handle().suspend_count(), 0);
+  EXPECT_EQ(proc2->mock_process_handle().suspend_count(), 0);
+
+  ASSERT_NE(proc1->GetThread(kThread1), nullptr);
+  ASSERT_NE(proc2->GetThread(kThread2), nullptr);
+  EXPECT_TRUE(proc1->GetThread(kThread1)->is_client_suspended());
+  EXPECT_TRUE(proc2->GetThread(kThread2)->is_client_suspended());
+
+  std::set<std::pair<zx_koid_t, zx_koid_t>> paused_ids;
+  for (const auto& id : paused) {
+    paused_ids.emplace(id.process, id.thread);
+  }
+  EXPECT_EQ(paused_ids, (std::set<std::pair<zx_koid_t, zx_koid_t>>{
+                            {kChild1Koid, kThread1},
+                            {kChild2Koid, kThread2},
+                        }));
+}
 }  // namespace
 
 // DebugAgent declares FRIEND_TEST for Kill and MonitorRootJobOption in namespace debug_agent, so
