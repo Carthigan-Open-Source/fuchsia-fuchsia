@@ -96,8 +96,8 @@ static constexpr meson_clk_gate_t a5_clk_gates[] = {
     {.reg = kA5ClkctrlPwmClkGHCtrl, .bit = 24},     // CLK_PWM_H
     {.reg = kA5ClkctrlSarClkCtrl0, .bit = 8},       // CLK_ADC
     {.reg = kA5ClkctrlGenClkCtrl, .bit = 11},       // CLK_GEN
-    {.reg = kA5ClkctrlNnaClkCtrl, .bit = 8},        // CLK_NNA_CORE
-    {.reg = kA5ClkctrlNnaClkCtrl, .bit = 24},       // CLK_NNA_AXI
+    {.reg = kA5ClkctrlNnaClkCtrl, .bit = HhiVipnanoqClkCntl::kCoreClkEnBit},  // CLK_NNA_CORE
+    {.reg = kA5ClkctrlNnaClkCtrl, .bit = HhiVipnanoqClkCntl::kAxiClkEnBit},   // CLK_NNA_AXI
     {.reg = kA5ClkctrlTimestampCtrl, .bit = 9},     // CLK_TIMESTAMP
 };
 

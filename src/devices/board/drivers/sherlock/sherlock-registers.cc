@@ -124,6 +124,22 @@ static const fidl_metadata::registers::Register<uint32_t> kRegisters[]{
         },
     },
 
+    {
+        .name = aml_registers::REGISTER_NNA_MEMORY_PD,
+        .mmio_id = HIU_MMIO,
+        .masks =
+            {
+                {
+                    .value = aml_registers::NNA_MEM_PD_MASK,
+                    .mmio_offset = aml_registers::T931_HHI_NANOQ_MEM_PD_REG0_OFFSET,
+                },
+                {
+                    .value = aml_registers::NNA_MEM_PD_MASK,
+                    .mmio_offset = aml_registers::T931_HHI_NANOQ_MEM_PD_REG1_OFFSET,
+                },
+            },
+    },
+
 #ifdef FACTORY_BUILD
     {
         .name = aml_registers::REGISTER_USB_PHY_FACTORY,

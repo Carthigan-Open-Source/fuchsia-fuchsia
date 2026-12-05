@@ -67,7 +67,7 @@ class TestEnvironment : public fdf_testing::Environment {
     EXPECT_TRUE(incoming.AddService<fpdev::Service>(pdev_.GetInstanceHandler(dispatcher)).is_ok());
 
 #if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
-    fclockimpl::ClockIdsMetadata metadata{{.clock_nodes {} }};
+    fclockimpl::ClockIdsMetadata metadata{{.clock_nodes{}}};
     EXPECT_EQ(ZX_OK, pdev_.AddFidlMetadata(fclockimpl::ClockIdsMetadata::kSerializableName,
                                            std::move(metadata)));
 #else
@@ -81,6 +81,7 @@ class TestEnvironment : public fdf_testing::Environment {
 
   void ClearHiu() { ClearMmioBuffer(hiu_regs_); }
   void ClearDos() { ClearMmioBuffer(dos_regs_); }
+  void SetHiuReg(uint32_t offset, uint32_t value) { hiu_regs_.values()[offset / kRegSize] = value; }
   bool IsHiuDirty() { return IsMmioBufferDirty(hiu_regs_); }
   bool IsDosDirty() { return IsMmioBufferDirty(dos_regs_); }
   uint32_t GetHiuReg(uint32_t offset) const {
@@ -341,4 +342,69 @@ TEST_F(DriverTest, DisableNotEnabledMesonGate) {
       [](TestEnvironment& env) { EXPECT_EQ(env.GetDosReg(kG12bDosGclkEn0) & 0x3ffu, 0u); });
 }
 
+TEST_F(DriverTest, ClkTestNnaRegRegion) {
+  fdf::Arena arena('TEST');
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.ClearDos();
+    env.ClearHiu();
+    env.SetHiuReg(HhiVipnanoqClkCntl::Get().addr(), HhiVipnanoqClkCntl::Get()
+                                                        .FromValue(0)
+                                                        .set_core_clk_sel(2)
+                                                        .set_core_clk_div(5)
+                                                        .set_axi_clk_sel(2)
+                                                        .set_axi_clk_div(7)
+                                                        .reg_value());
+  });
+
+  auto enable_core = client_.buffer(arena)->Enable(g12b_clk::G12B_CLK_NNA_CORE);
+  ASSERT_TRUE(enable_core.ok());
+  ASSERT_TRUE(enable_core->is_ok());
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.GetHiuReg(HhiVipnanoqClkCntl::Get().addr()),
+              HhiVipnanoqClkCntl::Get()
+                  .FromValue(0)
+                  .set_core_clk_en(1)
+                  .set_core_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5)
+                  .set_core_clk_div(0)
+                  .set_axi_clk_sel(2)
+                  .set_axi_clk_div(7)
+                  .reg_value());
+  });
+
+  auto enable_axi = client_.buffer(arena)->Enable(g12b_clk::G12B_CLK_NNA_AXI);
+  ASSERT_TRUE(enable_axi.ok());
+  ASSERT_TRUE(enable_axi->is_ok());
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.GetHiuReg(HhiVipnanoqClkCntl::Get().addr()),
+              HhiVipnanoqClkCntl::Get()
+                  .FromValue(0)
+                  .set_core_clk_en(1)
+                  .set_core_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5)
+                  .set_axi_clk_en(1)
+                  .set_axi_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5)
+                  .reg_value());
+  });
+
+  auto disable_core = client_.buffer(arena)->Disable(g12b_clk::G12B_CLK_NNA_CORE);
+  ASSERT_TRUE(disable_core.ok());
+  ASSERT_TRUE(disable_core->is_ok());
+
+  auto disable_axi = client_.buffer(arena)->Disable(g12b_clk::G12B_CLK_NNA_AXI);
+  ASSERT_TRUE(disable_axi.ok());
+  ASSERT_TRUE(disable_axi->is_ok());
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.GetHiuReg(HhiVipnanoqClkCntl::Get().addr()),
+              HhiVipnanoqClkCntl::Get()
+                  .FromValue(0)
+                  .set_core_clk_en(0)
+                  .set_core_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5)
+                  .set_axi_clk_en(0)
+                  .set_axi_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5)
+                  .reg_value());
+  });
+}
 }  // namespace vim3_clock

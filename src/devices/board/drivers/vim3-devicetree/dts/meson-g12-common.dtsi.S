@@ -405,14 +405,23 @@
 				iommus = <&stub_iommu MALI_BTI>;
 			};
 		};
+
+		hiu_registers: register-controller@ff63c000 {
+			compatible = "fuchsia,registers";
+			reg = <0x0 A311D_HIU_BASE 0x0 A311D_HIU_LENGTH>;
+			#register-cells = <4>;
+		};
 	};
 
 	nna@ff100000 {
 		compatible = "amlogic,nna";
-		reg = <0x0 A311D_NNA_BASE 0x0 A311D_NNA_LENGTH>, <0x0 A311D_HIU_BASE 0x0 A311D_HIU_LENGTH>, <0x0 A311D_POWER_DOMAIN_BASE 0x0 A311D_POWER_DOMAIN_LENGTH>, <0x0 A311D_MEMORY_PD_BASE 0x0 A311D_MEMORY_PD_LENGTH>, <0x0 A311D_NNA_SRAM_BASE 0x0 A311D_NNA_SRAM_LENGTH>;
+		reg = <0x0 A311D_NNA_BASE 0x0 A311D_NNA_LENGTH>, <0x0 A311D_POWER_DOMAIN_BASE 0x0 A311D_POWER_DOMAIN_LENGTH>, <0x0 A311D_NNA_SRAM_BASE 0x0 A311D_NNA_SRAM_LENGTH>;
 		interrupts = <GIC_SPI 147 GIC_IRQ_MODE_LEVEL_HIGH>;
 		iommus = <&stub_iommu NNA_BTI>;
-		registers = <&reset A311D_RESET2_LEVEL 4 0x0 0x1000>;
+		registers = <&reset A311D_RESET2_LEVEL 4 0x0 0x1000>, <&hiu_registers 0x10c 4 0x0 0xffffffff>, <&hiu_registers 0x110 4 0x0 0xffffffff>;
+		register-names = "nna-reset", "register-memory-pd", "register-memory-pd";
+		clocks = <&clock 0x1000e &clock 0x1000f>;
+		clock-names = "clock-core", "clock-axi";
 	};
 
 	thermal-zones {

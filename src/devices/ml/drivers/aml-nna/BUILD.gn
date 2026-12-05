@@ -37,6 +37,7 @@ source_set("common") {
     "//zircon/system/ulib/ddk-platform-defs",
   ]
   public_deps = [
+    "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
     "//sdk/fidl/fuchsia.hardware.registers:fuchsia.hardware.registers_cpp",
     "//sdk/fidl/fuchsia.hardware.vsi:fuchsia.hardware.vsi_cpp",
     "//sdk/lib/driver/compat/cpp",
@@ -44,6 +45,7 @@ source_set("common") {
     "//sdk/lib/driver/mmio/cpp",
     "//sdk/lib/driver/platform-device/cpp",
     "//src/devices/lib/amlogic",
+    "//src/devices/registers/lib/registers-io",
     "//zircon/system/ulib/hwreg",
   ]
 }
@@ -77,9 +79,10 @@ test("aml-nna-test-bin") {
   sources = [ "aml-nna-test.cc" ]
   deps = [
     ":common",
+    "//sdk/lib/driver/fake-clock/cpp",
     "//sdk/lib/driver/fake-platform-device/cpp",
     "//sdk/lib/driver/testing/cpp",
-    "//src/devices/registers/testing/mock-registers",
+    "//src/devices/registers/testing/fake-registers",
     "//src/devices/testing/mock-mmio-reg",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
@@ -91,6 +94,9 @@ fuchsia_unittest_package("aml-nna-test") {
   deps = [ ":aml-nna-test-bin" ]
   test_specs = {
     environments = basic_envs
+    log_settings = {
+      max_severity = "ERROR"
+    }
   }
 }
 

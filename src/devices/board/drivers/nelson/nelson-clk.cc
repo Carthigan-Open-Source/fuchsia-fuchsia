@@ -64,6 +64,10 @@ zx_status_t Nelson::ClkInit() {
 
            // For GPU
            fclkimpl::ClockNodeDescriptor{{.clock_id = sm1_clk::CLK_GP0_PLL}},
+
+           // For NNA
+           fclkimpl::ClockNodeDescriptor{{.clock_id = sm1_clk::CLK_NNA_CORE}},
+           fclkimpl::ClockNodeDescriptor{{.clock_id = sm1_clk::CLK_NNA_AXI}},
        }}};
 
   const fit::result encoded_clock_ids_metadata = fidl::Persist(kClockIdsMetadata);

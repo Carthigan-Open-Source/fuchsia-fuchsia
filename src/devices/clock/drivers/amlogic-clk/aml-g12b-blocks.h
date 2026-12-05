@@ -76,6 +76,9 @@ inline constexpr meson_clk_gate_t g12b_clk_gates[] = {
     {.reg = kG12bHhiGclkMpeg0, .bit = 26},  // G12B_CLK_EMMC_C
 
     {.reg = kG12bHhiTsClkCntl, .bit = 8},  // For Temperature Sensors
+
+    {.reg = kHhiVipnanoqClkCntl, .bit = HhiVipnanoqClkCntl::kCoreClkEnBit},  // G12B_CLK_NNA_CORE
+    {.reg = kHhiVipnanoqClkCntl, .bit = HhiVipnanoqClkCntl::kAxiClkEnBit},   // G12B_CLK_NNA_AXI
 };
 
 static_assert(g12b_clk::CLK_G12B_COUNT == std::size(g12b_clk_gates),

@@ -111,13 +111,15 @@ inline constexpr meson_clk_gate_t sm1_clk_gates[] = {
     },  // CLK_DOS_GCLK_VDEC
 
     // SM1 Specific Clock Gates.
-    {.reg = kHhiGclkMpeg1, .bit = 18},  // CLK_CSI_DIG
-    {.reg = kHhiGclkMpeg1, .bit = 19},  // CLK_NNA
-    {.reg = kHhiGclkMpeg1, .bit = 28},  // CLK_PARSER1
-    {.reg = kHhiGclkMpeg2, .bit = 16},  // CLK_CSI_HOST
-    {.reg = kHhiGclkMpeg2, .bit = 17},  // CLK_CSI_ADPAT
-    {.reg = kHhiGclkMpeg2, .bit = 22},  // CLK_TEMP_SENSOR
-    {.reg = kHhiGclkMpeg2, .bit = 29},  // CLK_CSI_PHY
+    {.reg = kHhiGclkMpeg1, .bit = 18},                                       // CLK_CSI_DIG
+    {.reg = kHhiGclkMpeg1, .bit = 19},                                       // CLK_NNA
+    {.reg = kHhiGclkMpeg1, .bit = 28},                                       // CLK_PARSER1
+    {.reg = kHhiGclkMpeg2, .bit = 16},                                       // CLK_CSI_HOST
+    {.reg = kHhiGclkMpeg2, .bit = 17},                                       // CLK_CSI_ADPAT
+    {.reg = kHhiGclkMpeg2, .bit = 22},                                       // CLK_TEMP_SENSOR
+    {.reg = kHhiGclkMpeg2, .bit = 29},                                       // CLK_CSI_PHY
+    {.reg = kHhiVipnanoqClkCntl, .bit = HhiVipnanoqClkCntl::kCoreClkEnBit},  // CLK_NNA_CORE
+    {.reg = kHhiVipnanoqClkCntl, .bit = HhiVipnanoqClkCntl::kAxiClkEnBit},   // CLK_NNA_AXI
 };
 
 static_assert(sm1_clk::CLK_SM1_GATE_COUNT == std::size(sm1_clk_gates),

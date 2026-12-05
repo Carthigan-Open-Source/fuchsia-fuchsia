@@ -9,6 +9,11 @@
             url: "fuchsia-pkg://fuchsia.com/registers#meta/registers.cm",
             compatible: "fuchsia,registers",
         },
+        {
+            name: "register-controller-ff63c000",
+            url: "fuchsia-pkg://fuchsia.com/registers#meta/registers.cm",
+            compatible: "fuchsia,registers",
+        },
     ],
     offer: [
         {
@@ -22,6 +27,21 @@
                         name: "registers",
                         address: "a311d_hw.RESET_BASE",
                         size: "a311d_hw.RESET_LENGTH",
+                    },
+                ],
+            },
+        },
+        {
+            name: "pdev",
+            service: "fuchsia.hardware.platform.device.Service",
+            from: "parent",
+            to: "#register-controller-ff63c000",
+            constraints: {
+                mmio: [
+                    {
+                        name: "registers",
+                        address: "a311d_hw.HIU_BASE",
+                        size: "a311d_hw.HIU_LENGTH",
                     },
                 ],
             },

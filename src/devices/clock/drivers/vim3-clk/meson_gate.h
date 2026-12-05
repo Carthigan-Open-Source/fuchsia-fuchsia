@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <optional>
 
+#include <hwreg/bitfields.h>
+
 namespace vim3_clock {
 
 enum class RegisterBank { Hiu, Dos };
@@ -72,7 +74,24 @@ constexpr uint32_t kG12bHhiGclkMpeg0 = (0x50 << 2);
 constexpr uint32_t kG12bHhiGclkMpeg1 = (0x51 << 2);
 constexpr uint32_t kG12bHhiGclkMpeg2 = (0x52 << 2);
 constexpr uint32_t kHhiSysCpuClkCntl0 = (0x67 << 2);
+constexpr uint32_t kG12bHhiVipnanoqClkCntl = (0x72u << 2u);
 constexpr uint32_t kG12bHhiVdecClkCntl = (0x78u << 2u);
+
+class HhiVipnanoqClkCntl : public hwreg::RegisterBase<HhiVipnanoqClkCntl, uint32_t> {
+ public:
+  static constexpr uint32_t kClkSrcFclkDiv2p5 = 3;
+  static constexpr uint32_t kCoreClkEnMask = 1u << 8u;
+  static constexpr uint32_t kAxiClkEnMask = 1u << 24u;
+
+  DEF_FIELD(27, 25, axi_clk_sel);
+  DEF_BIT(24, axi_clk_en);
+  DEF_FIELD(22, 16, axi_clk_div);
+  DEF_FIELD(11, 9, core_clk_sel);
+  DEF_BIT(8, core_clk_en);
+  DEF_FIELD(6, 0, core_clk_div);
+
+  static auto Get() { return hwreg::RegisterAddr<HhiVipnanoqClkCntl>(kG12bHhiVipnanoqClkCntl); }
+};
 
 // Bitfield definitions for HhiVdecClkCntl (HIU 0x78 << 2)
 constexpr uint32_t kHhiVdecClkCntlVdecDivMask = (0x7Fu << 0u);
@@ -126,6 +145,9 @@ inline constexpr meson_gate_descriptor_t kGateDescriptors[] = {
   // Temp Sensors
   {.id = 13,  .offset = kG12bHhiTsClkCntl,       .mask=(1 << 8),         .bank=RegisterBank::Hiu},
 
+  // NNA Clocks
+  {.id = 14,  .offset = kG12bHhiVipnanoqClkCntl, .mask = HhiVipnanoqClkCntl::kCoreClkEnMask, .bank=RegisterBank::Hiu},
+  {.id = 15,  .offset = kG12bHhiVipnanoqClkCntl, .mask = HhiVipnanoqClkCntl::kAxiClkEnMask,  .bank=RegisterBank::Hiu},
 };
 // clang-format on
 

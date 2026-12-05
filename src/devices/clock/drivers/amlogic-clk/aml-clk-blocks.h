@@ -7,7 +7,28 @@
 
 #include <zircon/types.h>
 
+#include <hwreg/bitfields.h>
 #include <soc/aml-s905d2/s905d2-hiu.h>
+
+// HHI_VIPNANOQ_CLK_CNTL (HIU 0x72 << 2)
+class HhiVipnanoqClkCntl : public hwreg::RegisterBase<HhiVipnanoqClkCntl, uint32_t> {
+ public:
+  static constexpr uint32_t kClkSrcFclkDiv2p5 = 3;
+  static constexpr uint32_t kA5ClkSrcFclkDiv2p5 = 1;
+  static constexpr uint32_t kCoreClkEnBit = 8;
+  static constexpr uint32_t kAxiClkEnBit = 24;
+
+  DEF_FIELD(27, 25, axi_clk_sel);
+  DEF_BIT(24, axi_clk_en);
+  DEF_FIELD(22, 16, axi_clk_div);
+  DEF_FIELD(11, 9, core_clk_sel);
+  DEF_BIT(8, core_clk_en);
+  DEF_FIELD(6, 0, core_clk_div);
+
+  static auto Get(uint32_t offset = 0x72u << 2u) {
+    return hwreg::RegisterAddr<HhiVipnanoqClkCntl>(offset);
+  }
+};
 
 // MMIO ranges that can contain clock gates.
 enum meson_register_sets {

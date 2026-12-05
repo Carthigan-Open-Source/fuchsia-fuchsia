@@ -274,6 +274,23 @@ void AmlClock::ClkToggleHw(const meson_clk_gate_t* gate, bool enable) {
       ZX_PANIC("Unsupported register set: %d", gate->register_set);
   }
 
+  if (gate->register_set == kMesonRegisterSetHiu && gate->reg == HhiVipnanoqClkCntl::Get().addr()) {
+    auto reg = HhiVipnanoqClkCntl::Get(gate->reg).ReadFrom(mmio);
+    if (gate->bit == HhiVipnanoqClkCntl::kCoreClkEnBit) {
+      if (enable) {
+        reg.set_core_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5).set_core_clk_div(0);
+      }
+      reg.set_core_clk_en(enable ? 1 : 0);
+    } else if (gate->bit == HhiVipnanoqClkCntl::kAxiClkEnBit) {
+      if (enable) {
+        reg.set_axi_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5).set_axi_clk_div(0);
+      }
+      reg.set_axi_clk_en(enable ? 1 : 0);
+    }
+    reg.WriteTo(mmio);
+    return;
+  }
+
   if (enable) {
     if (gate->hiu_mask) {
       ZX_ASSERT(hiu_mmio_.has_value());

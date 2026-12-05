@@ -66,6 +66,10 @@ zx_status_t Sherlock::ClkInit() {
            fclkimpl::ClockNodeDescriptor{{.clock_id = g12b_clk::G12B_CLK_DOS_GCLK_VDEC}},
            fclkimpl::ClockNodeDescriptor{{.clock_id = g12b_clk::G12B_CLK_DOS_GCLK_HCODEC}},
            fclkimpl::ClockNodeDescriptor{{.clock_id = g12b_clk::G12B_CLK_DOS}},
+
+           // For NNA
+           fclkimpl::ClockNodeDescriptor{{.clock_id = g12b_clk::G12B_CLK_NNA_CORE}},
+           fclkimpl::ClockNodeDescriptor{{.clock_id = g12b_clk::G12B_CLK_NNA_AXI}},
        }}};
   const fit::result encoded_clock_ids_metadata = fidl::Persist(kClockIdsMetadata);
   if (!encoded_clock_ids_metadata.is_ok()) {

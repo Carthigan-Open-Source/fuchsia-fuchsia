@@ -18,6 +18,7 @@ inline constexpr char REGISTER_SPICC0_RESET[] = "spicc0_reset";
 inline constexpr char REGISTER_SPICC1_RESET[] = "spicc1_reset";
 inline constexpr char REGISTER_USB_PHY_FACTORY[] = "usb_phy_factory";
 inline constexpr char REGISTER_USB_PHY_POWER[] = "usb_phy_power";
+inline constexpr char REGISTER_NNA_MEMORY_PD[] = "nna_memory_pd";
 
 // REGISTER_USB_PHY_V2_RESET constants
 constexpr uint32_t USB_RESET1_REGISTER_UNKNOWN_1_MASK = 0x4;
@@ -38,6 +39,13 @@ constexpr uint32_t USB_PHY_POWER_MEM_PD_MASK = USB_COMB_PD_MASK | GE2D_PD_MASK;
 // REGISTER_NNA_RESET_LEVEL2 constants
 constexpr uint32_t NNA_RESET2_LEVEL_MASK = 0x1000;
 constexpr uint32_t A5_NNA_RESET1_LEVEL_MASK = 0x8000;
+
+// REGISTER_NNA_MEMORY_PD constants
+constexpr uint32_t S905D3_HHI_NANOQ_MEM_PD_REG0_OFFSET = 0x46u << 2;
+constexpr uint32_t S905D3_HHI_NANOQ_MEM_PD_REG1_OFFSET = 0x47u << 2;
+constexpr uint32_t T931_HHI_NANOQ_MEM_PD_REG0_OFFSET = 0x43u << 2;
+constexpr uint32_t T931_HHI_NANOQ_MEM_PD_REG1_OFFSET = 0x44u << 2;
+constexpr uint32_t NNA_MEM_PD_MASK = 0xFFFF'FFFF;
 
 // REGISTER_MALI_RESET constants
 constexpr uint32_t MALI_RESET0_MASK = 0x100000;

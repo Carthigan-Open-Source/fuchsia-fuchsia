@@ -230,6 +230,19 @@ TEST_F(AmlClockTest, Sm1EnableDisableAll) {
     const uint32_t bit = (1u << sm1_clk_gates[i].bit);
     uint32_t* ptr = reinterpret_cast<uint32_t*>(&expected[reg]);
     (*ptr) |= bit;
+    if (reg == kHhiVipnanoqClkCntl) {
+      if (sm1_clk_gates[i].bit == HhiVipnanoqClkCntl::kCoreClkEnBit) {
+        *ptr = HhiVipnanoqClkCntl::Get()
+                   .FromValue(*ptr)
+                   .set_core_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5)
+                   .reg_value();
+      } else if (sm1_clk_gates[i].bit == HhiVipnanoqClkCntl::kAxiClkEnBit) {
+        *ptr = HhiVipnanoqClkCntl::Get()
+                   .FromValue(*ptr)
+                   .set_axi_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5)
+                   .reg_value();
+      }
+    }
 
     const uint32_t clk_i = aml_clk_common::AmlClkId(i, aml_clk_common::aml_clk_type::kMesonGate);
     EnableClock(clk_i);
@@ -325,6 +338,64 @@ TEST_F(AmlClockTest, G12bEnableEmmcC) {
 
   constexpr uint32_t kHhiGclkMpeg0Offset = 0x50;
   EXPECT_EQ(0x1u << 26, actual.Read32(kHhiGclkMpeg0Offset * sizeof(uint32_t)));
+}
+
+TEST_F(AmlClockTest, G12bEnableNnaClocks) {
+  auto buffer = fdf_testing::CreateMmioBuffer(A311D_HIU_LENGTH);
+  buffer.Write32(HhiVipnanoqClkCntl::Get()
+                     .FromValue(0)
+                     .set_core_clk_sel(2)
+                     .set_core_clk_div(5)
+                     .set_axi_clk_sel(2)
+                     .set_axi_clk_div(7)
+                     .reg_value(),
+                 kHhiVipnanoqClkCntl);
+  auto actual = buffer.View(0);
+
+  InitDriver(std::move(buffer), "sherlock");
+
+  EnableClock(g12b_clk::G12B_CLK_NNA_CORE);
+  EXPECT_EQ(HhiVipnanoqClkCntl::Get()
+                .FromValue(0)
+                .set_core_clk_en(1)
+                .set_core_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5)
+                .set_core_clk_div(0)
+                .set_axi_clk_sel(2)
+                .set_axi_clk_div(7)
+                .reg_value(),
+            actual.Read32(kHhiVipnanoqClkCntl));
+
+  EnableClock(g12b_clk::G12B_CLK_NNA_AXI);
+  EXPECT_EQ(HhiVipnanoqClkCntl::Get()
+                .FromValue(0)
+                .set_core_clk_en(1)
+                .set_core_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5)
+                .set_core_clk_div(0)
+                .set_axi_clk_en(1)
+                .set_axi_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5)
+                .set_axi_clk_div(0)
+                .reg_value(),
+            actual.Read32(kHhiVipnanoqClkCntl));
+
+  DisableClock(g12b_clk::G12B_CLK_NNA_CORE);
+  EXPECT_EQ(HhiVipnanoqClkCntl::Get()
+                .FromValue(0)
+                .set_core_clk_en(0)
+                .set_core_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5)
+                .set_axi_clk_en(1)
+                .set_axi_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5)
+                .reg_value(),
+            actual.Read32(kHhiVipnanoqClkCntl));
+
+  DisableClock(g12b_clk::G12B_CLK_NNA_AXI);
+  EXPECT_EQ(HhiVipnanoqClkCntl::Get()
+                .FromValue(0)
+                .set_core_clk_en(0)
+                .set_core_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5)
+                .set_axi_clk_en(0)
+                .set_axi_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5)
+                .reg_value(),
+            actual.Read32(kHhiVipnanoqClkCntl));
 }
 
 TEST_F(AmlClockTest, G12aSetRate) { TestPlls("astro"); }

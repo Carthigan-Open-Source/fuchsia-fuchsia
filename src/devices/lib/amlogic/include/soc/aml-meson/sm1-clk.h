@@ -98,7 +98,9 @@ constexpr uint32_t CLK_CSI_HOST = AmlClkId(77, clk_type::kMesonGate);
 constexpr uint32_t CLK_CSI_ADPAT = AmlClkId(78, clk_type::kMesonGate);
 constexpr uint32_t CLK_TEMP_SENSOR = AmlClkId(79, clk_type::kMesonGate);
 constexpr uint32_t CLK_CSI_PHY = AmlClkId(80, clk_type::kMesonGate);
-constexpr uint32_t CLK_SM1_GATE_COUNT = 81;
+constexpr uint32_t CLK_NNA_CORE = AmlClkId(81, clk_type::kMesonGate);
+constexpr uint32_t CLK_NNA_AXI = AmlClkId(82, clk_type::kMesonGate);
+constexpr uint32_t CLK_SM1_GATE_COUNT = 83;
 
 // Muxes
 constexpr uint32_t CLK_GEN_CLK_SEL = AmlClkId(0, clk_type::kMesonMux);

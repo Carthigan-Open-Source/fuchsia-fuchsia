@@ -50,8 +50,8 @@ constexpr uint32_t CLK_PWM_G = AmlClkId(31, clk_type::kMesonGate);
 constexpr uint32_t CLK_PWM_H = AmlClkId(32, clk_type::kMesonGate);
 constexpr uint32_t CLK_ADC = AmlClkId(33, clk_type::kMesonGate);
 constexpr uint32_t CLK_GEN = AmlClkId(34, clk_type::kMesonGate);
-constexpr uint32_t CLK_NNA_AXI = AmlClkId(35, clk_type::kMesonGate);
-constexpr uint32_t CLK_NNA_CORE = AmlClkId(36, clk_type::kMesonGate);
+constexpr uint32_t CLK_NNA_CORE = AmlClkId(35, clk_type::kMesonGate);
+constexpr uint32_t CLK_NNA_AXI = AmlClkId(36, clk_type::kMesonGate);
 constexpr uint32_t CLK_TIMESTAMP = AmlClkId(37, clk_type::kMesonGate);
 constexpr uint32_t CLK_A5_GATE_COUNT = 38;
 

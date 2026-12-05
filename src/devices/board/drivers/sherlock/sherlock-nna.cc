@@ -11,6 +11,7 @@
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <soc/aml-common/aml-registers.h>
+#include <soc/aml-meson/g12b-clk.h>
 #include <soc/aml-t931/t931-hw.h>
 
 #include "sherlock.h"
@@ -24,16 +25,8 @@ static const std::vector<fpbus::Mmio> sherlock_nna_mmios{
         .length = T931_NNA_LENGTH,
     }},
     {{
-        .base = T931_HIU_BASE,
-        .length = T931_HIU_LENGTH,
-    }},
-    {{
         .base = T931_POWER_DOMAIN_BASE,
         .length = T931_POWER_DOMAIN_LENGTH,
-    }},
-    {{
-        .base = T931_MEMORY_PD_BASE,
-        .length = T931_MEMORY_PD_LENGTH,
     }},
     {{
         .base = T931_NNA_SRAM_BASE,
@@ -92,13 +85,57 @@ zx_status_t Sherlock::NnaInit() {
       .properties =
           {
               fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
-              fdf::MakeProperty2(bind_fuchsia::NAME, "register-reset"),
+              fdf::MakeProperty2(bind_fuchsia::NAME, "nna-reset"),
+          },
+  }};
+
+  auto aml_nna_register_memory_pd_node = fuchsia_driver_framework::ParentSpec2{{
+      .bind_rules =
+          {
+              fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+              fdf::MakeAcceptBindRule(bind_fuchsia::NAME, aml_registers::REGISTER_NNA_MEMORY_PD),
+          },
+      .properties =
+          {
+              fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+              fdf::MakeProperty2(bind_fuchsia::NAME, "register-memory-pd"),
+          },
+  }};
+
+  auto aml_nna_clock_core_node = fuchsia_driver_framework::ParentSpec2{{
+      .bind_rules =
+          {
+              fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.clock.Service"),
+              fdf::MakeAcceptBindRule(bind_fuchsia::ID, g12b_clk::G12B_CLK_NNA_CORE),
+          },
+      .properties =
+          {
+              fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.clock.Service"),
+              fdf::MakeProperty2(bind_fuchsia::NAME, "clock-core"),
+          },
+  }};
+
+  auto aml_nna_clock_axi_node = fuchsia_driver_framework::ParentSpec2{{
+      .bind_rules =
+          {
+              fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.clock.Service"),
+              fdf::MakeAcceptBindRule(bind_fuchsia::ID, g12b_clk::G12B_CLK_NNA_AXI),
+          },
+      .properties =
+          {
+              fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.clock.Service"),
+              fdf::MakeProperty2(bind_fuchsia::NAME, "clock-axi"),
           },
   }};
 
   auto aml_nna_composite_spec = fuchsia_driver_framework::CompositeNodeSpec{{
       .name = "aml-nna",
-      .parents2 = {{aml_nna_register_reset_node}},
+      .parents2 = {{
+          aml_nna_register_reset_node,
+          aml_nna_register_memory_pd_node,
+          aml_nna_clock_core_node,
+          aml_nna_clock_axi_node,
+      }},
   }};
 
   fdf::WireUnownedResult result = pbus_.buffer(arena)->AddCompositeNodeSpec(

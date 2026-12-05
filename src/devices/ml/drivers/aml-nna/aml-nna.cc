@@ -6,6 +6,7 @@
 
 #include <lib/driver/component/cpp/driver_export.h>
 #include <lib/driver/component/cpp/node_add_args.h>
+#include <lib/fit/defer.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <zircon/errors.h>
@@ -14,6 +15,8 @@
 #include <memory>
 
 #include <bind/fuchsia/cpp/bind.h>
+#include <hwreg/bitfields.h>
+#include <soc/aml-common/aml-registers.h>
 
 #include "s905d3-nna-regs.h"
 #include "t931-nna-regs.h"
@@ -40,30 +43,20 @@ zx::result<> AmlNnaDriver::Reset() {
     return zx::error(ZX_ERR_NOT_SUPPORTED);
   }
 
-  // set bit[12]=0
-  auto clear_result = reset_register_->WriteRegister32(nna_block_.nna_regs.reset_level2_offset,
-                                                       aml_registers::NNA_RESET2_LEVEL_MASK, 0);
-  if (!clear_result.ok()) {
-    fdf::error("Failed to send request to clear reset register: {}", clear_result.status_string());
-    return zx::error(clear_result.status());
+  if (!reset_registers_.has_value()) {
+    return zx::error(ZX_ERR_BAD_STATE);
   }
-  if (clear_result->is_error()) {
-    fdf::error("Failed to clear reset register: {}",
-               zx_status_get_string(clear_result->error_value()));
-    return clear_result->take_error();
-  }
+  registers::RegistersIo reset_regs(*reset_registers_);
 
-  // set bit[12]=1
-  auto set_result = reset_register_->WriteRegister32(nna_block_.nna_regs.reset_level2_offset,
-                                                     aml_registers::NNA_RESET2_LEVEL_MASK,
-                                                     aml_registers::NNA_RESET2_LEVEL_MASK);
-  if (!set_result.ok()) {
-    fdf::error("Failed to send request to set reset register: {}", set_result.status_string());
-    return zx::error(set_result.status());
-  }
-  if (set_result->is_error()) {
-    fdf::error("Failed to set reset register: {}", zx_status_get_string(set_result->error_value()));
-    return set_result->take_error();
+  Reset2LevelReg::Get(nna_block_.nna_regs.reset_level2_offset)
+      .FromValue(0)
+      .set_nna(0)
+      .WriteTo(&reset_regs)
+      .set_nna(1)
+      .WriteTo(&reset_regs);
+  if (zx::result status = reset_regs.status(); status.is_error()) {
+    fdf::error("Failed to reset NNA: {}", status);
+    return status.take_error();
   }
 
   return zx::ok();
@@ -90,8 +83,21 @@ zx::result<> AmlNnaDriver::Start(fdf::DriverContext context) {
     return reset_register_client_end.take_error();
   }
 
-  reset_register_ = fidl::WireSyncClient<fuchsia_hardware_registers::Device>(
-      std::move(reset_register_client_end.value()));
+  zx::result core_clock_client_end =
+      incoming->Connect<fuchsia_hardware_clock::Service::Clock>(kCoreClockParentName);
+  if (core_clock_client_end.is_error()) {
+    fdf::error("Failed to connect to core clock: {}", core_clock_client_end);
+    return core_clock_client_end.take_error();
+  }
+  core_clock_.Bind(std::move(core_clock_client_end.value()));
+
+  zx::result axi_clock_client_end =
+      incoming->Connect<fuchsia_hardware_clock::Service::Clock>(kAxiClockParentName);
+  if (axi_clock_client_end.is_error()) {
+    fdf::error("Failed to connect to axi clock: {}", axi_clock_client_end);
+    return axi_clock_client_end.take_error();
+  }
+  axi_clock_.Bind(std::move(axi_clock_client_end.value()));
 
   zx::result pdev_client_end = incoming->Connect<fuchsia_hardware_platform_device::Service::Device>(
       kPlatformDeviceParentName);
@@ -100,27 +106,6 @@ zx::result<> AmlNnaDriver::Start(fdf::DriverContext context) {
     return pdev_client_end.take_error();
   }
   fdf::PDev pdev{std::move(pdev_client_end.value())};
-
-  zx::result hiu_mmio = pdev.MapMmio(kHiuMmioIndex);
-  if (hiu_mmio.is_error()) {
-    fdf::error("Failed to map hiu mmio: {}", hiu_mmio);
-    return hiu_mmio.take_error();
-  }
-  hiu_mmio_.emplace(std::move(hiu_mmio.value()));
-
-  zx::result power_mmio = pdev.MapMmio(kPowerDomainMmioIndex);
-  if (power_mmio.is_error()) {
-    fdf::error("Failed to map power domain mmio: {}", power_mmio);
-    return power_mmio.take_error();
-  }
-  power_mmio_.emplace(std::move(power_mmio.value()));
-
-  zx::result memory_pd_mmio = pdev.MapMmio(kMemoryDomainMmioIndex);
-  if (memory_pd_mmio.is_error()) {
-    fdf::error("Failed to map memory domain mmio: {}", memory_pd_mmio);
-    return memory_pd_mmio.take_error();
-  }
-  memory_pd_mmio_.emplace(std::move(memory_pd_mmio.value()));
 
   zx::result info_result = pdev.GetBoardInfo();
   if (info_result.is_error()) {
@@ -148,49 +133,101 @@ zx::result<> AmlNnaDriver::Start(fdf::DriverContext context) {
       return zx::error(status);
     }
   } else {
-    power_mmio_->ClearBits32(nna_block_.nna_regs.domain_power_sleep_bits,
-                             nna_block_.nna_regs.domain_power_sleep_offset);
-
-    memory_pd_mmio_->Write32(0, nna_block_.nna_regs.hhi_mem_pd_reg0_offset);
-
-    memory_pd_mmio_->Write32(0, nna_block_.nna_regs.hhi_mem_pd_reg1_offset);
-
-    // set bit[12]=0
-    auto clear_result = reset_register_->WriteRegister32(nna_block_.nna_regs.reset_level2_offset,
-                                                         aml_registers::NNA_RESET2_LEVEL_MASK, 0);
-    if (!clear_result.ok()) {
-      fdf::error("Failed to send request to clear reset register: {}",
-                 clear_result.status_string());
-      return zx::error(clear_result.status());
-    }
-    if (clear_result->is_error()) {
-      fdf::error("Failed to clear reset register: {}",
-                 zx_status_get_string(clear_result->error_value()));
-      return clear_result->take_error();
+    zx::result power_mmio = pdev.MapMmio(kPowerDomainMmioIndex);
+    if (power_mmio.is_error()) {
+      fdf::error("Failed to map power domain mmio: {}", power_mmio);
+      return power_mmio.take_error();
     }
 
-    power_mmio_->ClearBits32(nna_block_.nna_regs.domain_power_iso_bits,
-                             nna_block_.nna_regs.domain_power_iso_offset);
-
-    // set bit[12]=1
-    auto set_result = reset_register_->WriteRegister32(nna_block_.nna_regs.reset_level2_offset,
-                                                       aml_registers::NNA_RESET2_LEVEL_MASK,
-                                                       aml_registers::NNA_RESET2_LEVEL_MASK);
-    if (!set_result.ok()) {
-      fdf::error("Failed to send request to set reset register: {}", set_result.status_string());
-      return zx::error(set_result.status());
+    zx::result reset_regs =
+        registers::Registers::Create(std::move(reset_register_client_end.value()));
+    if (reset_regs.is_error()) {
+      fdf::error("Failed to create reset registers: {}", reset_regs);
+      return reset_regs.take_error();
     }
-    if (set_result->is_error()) {
-      fdf::error("Failed to set reset register: {}",
-                 zx_status_get_string(set_result->error_value()));
-      return set_result->take_error();
+    reset_registers_ = std::move(*reset_regs);
+
+    zx::result memory_pd_client_end =
+        incoming->Connect<fuchsia_hardware_registers::Service::Device>(kMemoryPdRegisterParentName);
+    if (memory_pd_client_end.is_error()) {
+      fdf::error("Failed to connect to memory pd register: {}", memory_pd_client_end);
+      return memory_pd_client_end.take_error();
+    }
+    zx::result memory_pd_regs =
+        registers::Registers::Create(std::move(memory_pd_client_end.value()));
+    if (memory_pd_regs.is_error()) {
+      fdf::error("Failed to create memory pd registers: {}", memory_pd_regs);
+      return memory_pd_regs.take_error();
+    }
+
+    power_mmio->ClearBits32(nna_block_.nna_regs.domain_power_sleep_bits,
+                            nna_block_.nna_regs.domain_power_sleep_offset);
+
+    registers::RegistersIo memory_pd_io(*memory_pd_regs);
+    HhiNanoqMemPdReg::Get(nna_block_.nna_regs.hhi_mem_pd_reg0_offset)
+        .FromValue(0)
+        .set_mem_pd(0)
+        .WriteTo(&memory_pd_io);
+    HhiNanoqMemPdReg::Get(nna_block_.nna_regs.hhi_mem_pd_reg1_offset)
+        .FromValue(0)
+        .set_mem_pd(0)
+        .WriteTo(&memory_pd_io);
+    if (zx::result status = memory_pd_io.status(); status.is_error()) {
+      fdf::error("Failed to power on NNA memory PD: {}", status);
+      return status.take_error();
+    }
+
+    registers::RegistersIo reset_io(*reset_registers_);
+    Reset2LevelReg::Get(nna_block_.nna_regs.reset_level2_offset)
+        .FromValue(0)
+        .set_nna(0)
+        .WriteTo(&reset_io);
+    if (zx::result status = reset_io.status(); status.is_error()) {
+      fdf::error("Failed to clear reset register: {}", status);
+      return status.take_error();
+    }
+
+    power_mmio->ClearBits32(nna_block_.nna_regs.domain_power_iso_bits,
+                            nna_block_.nna_regs.domain_power_iso_offset);
+
+    Reset2LevelReg::Get(nna_block_.nna_regs.reset_level2_offset)
+        .FromValue(0)
+        .set_nna(1)
+        .WriteTo(&reset_io);
+    if (zx::result status = reset_io.status(); status.is_error()) {
+      fdf::error("Failed to set reset register: {}", status);
+      return status.take_error();
     }
   }
   // Setup Clocks.
   // VIPNANOQ Core clock
-  hiu_mmio_->SetBits32(nna_block_.clock_core_control_bits, nna_block_.clock_control_offset);
+  {
+    fidl::WireResult result = core_clock_->Enable();
+    if (!result.ok()) {
+      fdf::error("Failed to send request to enable core clock: {}", result.status_string());
+      return zx::error(result.status());
+    }
+    if (result->is_error()) {
+      fdf::error("Failed to enable core clock: {}", zx_status_get_string(result->error_value()));
+      return result->take_error();
+    }
+    core_clock_enabled_ = true;
+  }
+  auto disable_clocks = fit::defer([this] { DisableClocks(); });
+
   // VIPNANOQ Axi clock
-  hiu_mmio_->SetBits32(nna_block_.clock_axi_control_bits, nna_block_.clock_control_offset);
+  {
+    fidl::WireResult result = axi_clock_->Enable();
+    if (!result.ok()) {
+      fdf::error("Failed to send request to enable axi clock: {}", result.status_string());
+      return zx::error(result.status());
+    }
+    if (result->is_error()) {
+      fdf::error("Failed to enable axi clock: {}", zx_status_get_string(result->error_value()));
+      return result->take_error();
+    }
+    axi_clock_enabled_ = true;
+  }
 
   zx::result result = outgoing()->AddService<fuchsia_hardware_platform_device::Service>(
       fuchsia_hardware_platform_device::Service::InstanceHandler({
@@ -236,8 +273,35 @@ zx::result<> AmlNnaDriver::Start(fdf::DriverContext context) {
     return child.take_error();
   }
   child_ = std::move(child.value());
+  disable_clocks.cancel();
 
   return zx::ok();
+}
+
+void AmlNnaDriver::Stop(fdf::StopCompleter completer) {
+  DisableClocks();
+  completer(zx::ok());
+}
+
+void AmlNnaDriver::DisableClocks() {
+  if (axi_clock_enabled_) {
+    fidl::WireResult result = axi_clock_->Disable();
+    if (!result.ok()) {
+      fdf::error("Failed to send request to disable axi clock: {}", result.status_string());
+    } else if (result->is_error()) {
+      fdf::error("Failed to disable axi clock: {}", zx_status_get_string(result->error_value()));
+    }
+    axi_clock_enabled_ = false;
+  }
+  if (core_clock_enabled_) {
+    fidl::WireResult result = core_clock_->Disable();
+    if (!result.ok()) {
+      fdf::error("Failed to send request to disable core clock: {}", result.status_string());
+    } else if (result->is_error()) {
+      fdf::error("Failed to disable core clock: {}", zx_status_get_string(result->error_value()));
+    }
+    core_clock_enabled_ = false;
+  }
 }
 
 }  // namespace aml_nna

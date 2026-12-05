@@ -35,10 +35,34 @@ void MesonGate::EnableHw() {
   if (hiu_mask_ != 0) {
     hiu_mmio_.ModifyBits32(hiu_enable_val_, hiu_mask_, hiu_reg_);
   }
+  if (offset_ == kG12bHhiVipnanoqClkCntl) {
+    auto reg = HhiVipnanoqClkCntl::Get().ReadFrom(&mmio_);
+    if (mask_ == HhiVipnanoqClkCntl::kCoreClkEnMask) {
+      reg.set_core_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5)
+          .set_core_clk_div(0)
+          .set_core_clk_en(1);
+    } else if (mask_ == HhiVipnanoqClkCntl::kAxiClkEnMask) {
+      reg.set_axi_clk_sel(HhiVipnanoqClkCntl::kClkSrcFclkDiv2p5)
+          .set_axi_clk_div(0)
+          .set_axi_clk_en(1);
+    }
+    reg.WriteTo(&mmio_);
+    return;
+  }
   mmio_.SetBits32(mask_, offset_);
 }
 
 void MesonGate::DisableHw() {
+  if (offset_ == kG12bHhiVipnanoqClkCntl) {
+    auto reg = HhiVipnanoqClkCntl::Get().ReadFrom(&mmio_);
+    if (mask_ == HhiVipnanoqClkCntl::kCoreClkEnMask) {
+      reg.set_core_clk_en(0);
+    } else if (mask_ == HhiVipnanoqClkCntl::kAxiClkEnMask) {
+      reg.set_axi_clk_en(0);
+    }
+    reg.WriteTo(&mmio_);
+    return;
+  }
   mmio_.ClearBits32(mask_, offset_);
   if (hiu_mask_ != 0) {
     hiu_mmio_.ModifyBits32(hiu_disable_val_, hiu_mask_, hiu_reg_);

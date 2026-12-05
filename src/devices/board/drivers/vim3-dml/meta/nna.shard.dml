@@ -27,19 +27,9 @@
                         size: "a311d_hw.NNA_LENGTH",
                     },
                     {
-                        name: "hiu",
-                        address: "a311d_hw.HIU_BASE",
-                        size: "a311d_hw.HIU_LENGTH",
-                    },
-                    {
                         name: "power",
                         address: "a311d_hw.POWER_DOMAIN_BASE",
                         size: "a311d_hw.POWER_DOMAIN_LENGTH",
-                    },
-                    {
-                        name: "memory-pd",
-                        address: "a311d_hw.MEMORY_PD_BASE",
-                        size: "a311d_hw.MEMORY_PD_LENGTH",
                     },
                     {
                         name: "sram",
@@ -63,7 +53,7 @@
             },
         },
         {
-            name: "register-reset",
+            name: "nna-reset",
             service: "fuchsia.hardware.registers.Service",
             from: "#register-controller-1000",
             to: "#nna-ff100000",
@@ -77,6 +67,41 @@
                     },
                 ],
             },
+        },
+        {
+            name: "register-memory-pd",
+            service: "fuchsia.hardware.registers.Service",
+            from: "#register-controller-ff63c000",
+            to: "#nna-ff100000",
+            constraints: {
+                mmio_id: 0,
+                masks: [
+                    {
+                        offset: 0x10c,
+                        size: 0x4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x110,
+                        size: 0x4,
+                        mask: 0xffffffff,
+                    },
+                ],
+            },
+        },
+        {
+            name: "clock-core",
+            service: "fuchsia.hardware.clock.Service",
+            from: "#clock-controller-ff63c000",
+            to: "#nna-ff100000",
+            constraints: { clock_id: 65550 },
+        },
+        {
+            name: "clock-axi",
+            service: "fuchsia.hardware.clock.Service",
+            from: "#clock-controller-ff63c000",
+            to: "#nna-ff100000",
+            constraints: { clock_id: 65551 },
         },
     ],
 }

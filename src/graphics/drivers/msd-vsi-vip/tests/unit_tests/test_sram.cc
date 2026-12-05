@@ -11,12 +11,12 @@ TEST(Sram, AxiSramSize) {
   ASSERT_TRUE(platform_device);
 
   uint32_t mmio_count = platform_device->GetMmioCount();
-  ASSERT_GE(mmio_count, 4u);
-  if (mmio_count < 5) {
+  ASSERT_GE(mmio_count, 2u);
+  if (mmio_count < 3) {
     // Some devices do not have an AXI SRAM.
     GTEST_SKIP();
   }
-  const uint32_t kAxiSramMmioIndex = 4;
+  const uint32_t kAxiSramMmioIndex = 2;
   auto buffer = platform_device->GetMmioBuffer(kAxiSramMmioIndex);
   ASSERT_TRUE(buffer);
 
