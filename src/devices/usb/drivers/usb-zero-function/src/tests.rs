@@ -5,18 +5,28 @@
 use super::*;
 use fdf_component::PropertyValue;
 use fidl::endpoints::{RequestStream, create_endpoints};
+use usb::EndpointNumber;
+use usb::descriptors::InterfaceDescriptor;
 
-const TEST_EP_IN_ADDR: u8 = 0x81;
-const TEST_EP_OUT_ADDR: u8 = 0x01;
-const TEST_EP_INTR_IN_ADDR: u8 = 0x82;
-const TEST_EP_INTR_OUT_ADDR: u8 = 0x02;
+const TEST_INTERFACE_NUM: InterfaceNumber = InterfaceNumber::new(0);
 
-const USB_TYPE_VENDOR_OUT: u8 = fusb_descriptor::EndpointDirection::Out.into_primitive()
-    | fusb_descriptor::RequestType::Vendor.into_primitive()
-    | fusb_descriptor::RequestRecipient::Device.into_primitive();
-const USB_TYPE_VENDOR_IN: u8 = fusb_descriptor::EndpointDirection::In.into_primitive()
-    | fusb_descriptor::RequestType::Vendor.into_primitive()
-    | fusb_descriptor::RequestRecipient::Device.into_primitive();
+const TEST_EP_IN_ADDR: EndpointAddress = EndpointAddress::new_in(EndpointNumber::new(1).unwrap());
+const TEST_EP_OUT_ADDR: EndpointAddress = EndpointAddress::new_out(EndpointNumber::new(1).unwrap());
+const TEST_EP_INTR_IN_ADDR: EndpointAddress =
+    EndpointAddress::new_in(EndpointNumber::new(2).unwrap());
+const TEST_EP_INTR_OUT_ADDR: EndpointAddress =
+    EndpointAddress::new_out(EndpointNumber::new(2).unwrap());
+
+const USB_TYPE_VENDOR_OUT: SetupRequestType = SetupRequestType::new(
+    fusb_descriptor::EndpointDirection::Out,
+    fusb_descriptor::RequestType::Vendor,
+    fusb_descriptor::RequestRecipient::Device,
+);
+const USB_TYPE_VENDOR_IN: SetupRequestType = SetupRequestType::new(
+    fusb_descriptor::EndpointDirection::In,
+    fusb_descriptor::RequestType::Vendor,
+    fusb_descriptor::RequestRecipient::Device,
+);
 
 use futures::channel::mpsc;
 use std::collections::HashMap;
@@ -214,7 +224,7 @@ async fn test_loopback() {
         ep_in_proxy,
         ep_out_proxy,
         &mut vmos_registered,
-        u64::from(USB_MAX_PACKET_SIZE_HIGH_SPEED),
+        u64::from(MaxPacketSize::HIGH_SPEED_BULK.max_packet_bytes()),
         Rc::new(RefCell::new(ScatterGatherConfig::default())),
         PipeType::Bulk,
     )
@@ -232,7 +242,7 @@ async fn test_loopback() {
         let state = state_out.lock().unwrap();
         state
             .vmos
-            .get(&USB_ZERO_OUT_VMO_ID)
+            .get(&USB_ZERO_OUT_VMO_ID.get())
             .unwrap()
             .duplicate_handle(zx::Rights::SAME_RIGHTS)
             .unwrap()
@@ -243,7 +253,7 @@ async fn test_loopback() {
         let state = state_in.lock().unwrap();
         state
             .vmos
-            .get(&USB_ZERO_IN_VMO_ID)
+            .get(&USB_ZERO_IN_VMO_ID.get())
             .unwrap()
             .duplicate_handle(zx::Rights::SAME_RIGHTS)
             .unwrap()
@@ -343,7 +353,7 @@ async fn test_vendor_requests() {
             func_client_proxy,
             bulk_eps(ep_in_proxy, ep_out_proxy),
             Some(intr_eps),
-            0,
+            TEST_INTERFACE_NUM,
             TestMode::SourceSink,
         );
         zero_function.handle_requests(iface_server.into_stream()).await;
@@ -353,9 +363,9 @@ async fn test_vendor_requests() {
 
     // Test VendorRequest::SetStall (0x50)
     let setup_set_stall = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::SetStall as u8,
-        w_value: TEST_EP_IN_ADDR as u16,
+        w_value: u16::from(TEST_EP_IN_ADDR.get()),
         w_index: 0,
         w_length: 0,
     };
@@ -364,7 +374,7 @@ async fn test_vendor_requests() {
 
     // Test VendorRequest::SetStall with invalid w_value (> 0xFF)
     let setup_invalid_w_value = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::SetStall as u8,
         w_value: 0x100,
         w_index: 0,
@@ -375,9 +385,9 @@ async fn test_vendor_requests() {
 
     // Test VendorRequest::SetStall with invalid direction bit (0xC0)
     let setup_invalid_dir = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_IN,
+        bm_request_type: USB_TYPE_VENDOR_IN.get(),
         b_request: VendorRequest::SetStall as u8,
-        w_value: TEST_EP_IN_ADDR as u16,
+        w_value: u16::from(TEST_EP_IN_ADDR.get()),
         w_index: 0,
         w_length: 0,
     };
@@ -386,9 +396,9 @@ async fn test_vendor_requests() {
 
     // Test VendorRequest::ClearStall (0x51)
     let setup_clear_stall = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::ClearStall as u8,
-        w_value: TEST_EP_IN_ADDR as u16,
+        w_value: u16::from(TEST_EP_IN_ADDR.get()),
         w_index: 0,
         w_length: 0,
     };
@@ -397,9 +407,9 @@ async fn test_vendor_requests() {
 
     // Test VendorRequest::ConfigureEndpoint (0x52)
     let setup_config_ep = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::ConfigureEndpoint as u8,
-        w_value: TEST_EP_IN_ADDR as u16,
+        w_value: u16::from(TEST_EP_IN_ADDR.get()),
         w_index: 0,
         w_length: 0,
     };
@@ -408,9 +418,9 @@ async fn test_vendor_requests() {
 
     // Test VendorRequest::DisableEndpoint (0x53)
     let setup_disable_ep = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::DisableEndpoint as u8,
-        w_value: TEST_EP_IN_ADDR as u16,
+        w_value: u16::from(TEST_EP_IN_ADDR.get()),
         w_index: 0,
         w_length: 0,
     };
@@ -419,9 +429,9 @@ async fn test_vendor_requests() {
 
     // Test VendorRequest::ConnectEndpoint (0x54)
     let setup_connect_ep = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::ConnectEndpoint as u8,
-        w_value: TEST_EP_IN_ADDR as u16,
+        w_value: u16::from(TEST_EP_IN_ADDR.get()),
         w_index: 0,
         w_length: 0,
     };
@@ -430,7 +440,7 @@ async fn test_vendor_requests() {
 
     // Test VendorRequest::Deconfigure (0x55)
     let setup_deconfig = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::Deconfigure as u8,
         w_value: 0,
         w_index: 0,
@@ -441,7 +451,7 @@ async fn test_vendor_requests() {
 
     // Test VendorRequest::WritePayload (0x56 - valid data)
     let setup_write = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::WritePayload as u8,
         w_value: 0,
         w_index: 0,
@@ -457,7 +467,7 @@ async fn test_vendor_requests() {
 
     // Test VendorRequest::WritePayload (0x56 - w_length mismatch)
     let setup_write_mismatch = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::WritePayload as u8,
         w_value: 0,
         w_index: 0,
@@ -468,7 +478,7 @@ async fn test_vendor_requests() {
 
     // Test VendorRequest::ReadPayload (0x57 - valid)
     let setup_read = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_IN,
+        bm_request_type: USB_TYPE_VENDOR_IN.get(),
         b_request: VendorRequest::ReadPayload as u8,
         w_value: 0,
         w_index: 0,
@@ -483,7 +493,7 @@ async fn test_vendor_requests() {
 
     // Test VendorRequest::SetTestMode (0x58 - rejected for now, mode is fixed per configuration)
     let setup_set_mode_loopback = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::SetTestMode as u8,
         w_value: TestMode::Loopback as u16,
         w_index: 0,
@@ -495,7 +505,7 @@ async fn test_vendor_requests() {
     // Test VendorRequest::ControlLoopbackOut (0x5b) and ControlLoopbackIn (0x5c)
     let payload = vec![1, 2, 3, 4, 5];
     let setup_control_loopback_out = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::ControlLoopbackOut as u8,
         w_value: 0,
         w_index: 0,
@@ -505,7 +515,7 @@ async fn test_vendor_requests() {
     assert_eq!(res_cl_out, Ok(vec![]));
 
     let setup_control_loopback_in = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_IN,
+        bm_request_type: USB_TYPE_VENDOR_IN.get(),
         b_request: VendorRequest::ControlLoopbackIn as u8,
         w_value: 0,
         w_index: 0,
@@ -516,7 +526,7 @@ async fn test_vendor_requests() {
 
     // Test VendorRequest::GetTestMode (0x59)
     let setup_get_test_mode = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_IN,
+        bm_request_type: USB_TYPE_VENDOR_IN.get(),
         b_request: VendorRequest::GetTestMode as u8,
         w_value: 0,
         w_index: 0,
@@ -527,7 +537,7 @@ async fn test_vendor_requests() {
 
     // Test invalid vendor request (opcode 0x00 with bm_request_type = 0x40)
     let setup_invalid_vendor = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: 0x00,
         w_value: 0,
         w_index: 0,
@@ -538,7 +548,7 @@ async fn test_vendor_requests() {
 
     // Test unsupported request
     let setup_unsupported = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: 0xff,
         w_value: 0,
         w_index: 0,
@@ -596,14 +606,14 @@ async fn test_source_sink() {
     // Verify OUT VMO was registered
     let read_req = {
         let mut state = state_out.lock().unwrap();
-        assert!(state.vmos.contains_key(&USB_ZERO_OUT_VMO_ID));
+        assert!(state.vmos.contains_key(&USB_ZERO_OUT_VMO_ID.get()));
         state.requests.pop().unwrap()
     };
 
     // Verify IN VMO was registered
     let write_req = {
         let mut state = state_in.lock().unwrap();
-        assert!(state.vmos.contains_key(&USB_ZERO_IN_VMO_ID));
+        assert!(state.vmos.contains_key(&USB_ZERO_IN_VMO_ID.get()));
         state.requests.pop().unwrap()
     };
 
@@ -680,7 +690,7 @@ async fn test_set_configured_source_sink_queues_full_vmo_requests() {
             f_p,
             bulk_eps(ep_i, ep_o),
             Some(intr_eps),
-            0,
+            TEST_INTERFACE_NUM,
             TestMode::SourceSink,
         )
         .handle_requests(iface_s.into_stream())
@@ -719,12 +729,15 @@ async fn test_endpoint_stall_state() {
         func_client.into_proxy(),
         bulk_eps(ep_in_client.into_proxy(), ep_out_client.into_proxy()),
         Some(spawn_dummy_intr_eps(&scope)),
-        0,
+        TEST_INTERFACE_NUM,
         TestMode::SourceSink,
     );
 
     // Initial state: no stalled endpoints
     assert!(device.stalled_endpoints.is_empty());
+
+    let ep0_out = EndpointAddress::new_out(EndpointNumber::CONTROL);
+    let ep0_in = EndpointAddress::new_in(EndpointNumber::CONTROL);
 
     // Stall IN endpoint
     device.set_endpoint_stall(TEST_EP_IN_ADDR).await.unwrap();
@@ -738,8 +751,8 @@ async fn test_endpoint_stall_state() {
     assert_eq!(device.stalled_endpoints.len(), 2);
 
     // Stall EP0 (invalid)
-    assert_eq!(device.set_endpoint_stall(0).await, Err(Status::INVALID_ARGS));
-    assert_eq!(device.set_endpoint_stall(0x80).await, Err(Status::INVALID_ARGS));
+    assert_eq!(device.set_endpoint_stall(ep0_out).await, Err(Status::INVALID_ARGS));
+    assert_eq!(device.set_endpoint_stall(ep0_in).await, Err(Status::INVALID_ARGS));
 
     // Clear IN endpoint stall
     device.clear_endpoint_stall(TEST_EP_IN_ADDR).await.unwrap();
@@ -748,8 +761,8 @@ async fn test_endpoint_stall_state() {
     assert_eq!(device.stalled_endpoints.len(), 1);
 
     // Clear EP0 stall (should be no-op and succeed)
-    device.clear_endpoint_stall(0).await.unwrap();
-    device.clear_endpoint_stall(0x80).await.unwrap();
+    device.clear_endpoint_stall(ep0_out).await.unwrap();
+    device.clear_endpoint_stall(ep0_in).await.unwrap();
     assert!(device.stalled_endpoints.contains(&TEST_EP_OUT_ADDR));
     assert_eq!(device.stalled_endpoints.len(), 1);
 
@@ -760,7 +773,7 @@ async fn test_endpoint_stall_state() {
 
 #[fuchsia::test]
 async fn test_standard_endpoint_halt() {
-    let in_ep = TEST_EP_IN_ADDR as u16;
+    let in_ep = u16::from(TEST_EP_IN_ADDR.get());
     let (iface_c, iface_s) = create_endpoints::<fusb_function::UsbFunctionInterfaceMarker>();
     let (func_c, func_s) = create_endpoints::<fusb_function::UsbFunctionMarker>();
     let (ep_in_c, _) = create_endpoints::<fusb_endpoint::EndpointMarker>();
@@ -771,15 +784,16 @@ async fn test_standard_endpoint_halt() {
         func_c.into_proxy(),
         bulk_eps(ep_in_c.into_proxy(), ep_out_c.into_proxy()),
         Some(spawn_dummy_intr_eps(&scope)),
-        0, // interface_num
+        TEST_INTERFACE_NUM, // interface_num
         TestMode::SourceSink,
     );
 
     // EP0 (Control Endpoint) stall management is handled by hardware / driver stack
     // and cannot be stalled via this vendor request. Return INVALID_ARGS for EP0.
-    assert_eq!(dev.set_endpoint_stall(0).await, Err(Status::INVALID_ARGS));
+    let ep0 = EndpointAddress::new_out(EndpointNumber::CONTROL);
+    assert_eq!(dev.set_endpoint_stall(ep0).await, Err(Status::INVALID_ARGS));
     // Clearing stall on EP0 is a no-op because EP0 stall status automatically resets upon the next setup packet.
-    assert_eq!(dev.clear_endpoint_stall(0).await, Ok(()));
+    assert_eq!(dev.clear_endpoint_stall(ep0).await, Ok(()));
 
     scope.spawn_local(async move {
         dev.handle_requests(iface_s.into_stream()).await;
@@ -933,7 +947,7 @@ async fn test_loopback_mode_and_set_interface() {
             f_p,
             bulk_eps(ep_i, ep_o),
             Some(intr_eps),
-            0,
+            TEST_INTERFACE_NUM,
             TestMode::Loopback,
         )
         .handle_requests(iface_s.into_stream())
@@ -942,7 +956,7 @@ async fn test_loopback_mode_and_set_interface() {
 
     let proxy = iface_c.into_proxy();
     let setup = fusb_descriptor::UsbSetup {
-        bm_request_type: 0x81,
+        bm_request_type: fusb_descriptor::STANDARD_INTERFACE_REQUEST_IN,
         b_request: fusb_descriptor::StandardRequest::GetInterface.into_primitive(),
         w_value: 0,
         w_index: 0,
@@ -972,7 +986,7 @@ async fn test_loopback_mode_and_set_interface() {
 
     // Test Chapter 9 SET_INTERFACE control request (alt 0 succeeds)
     let setup_set_interface_0 = fusb_descriptor::UsbSetup {
-        bm_request_type: 0x01,
+        bm_request_type: fusb_descriptor::STANDARD_INTERFACE_REQUEST_OUT,
         b_request: fusb_descriptor::StandardRequest::SetInterface.into_primitive(),
         w_value: 0,
         w_index: 0,
@@ -982,18 +996,18 @@ async fn test_loopback_mode_and_set_interface() {
     assert_eq!(proxy.control(&setup, &[]).await.unwrap(), Ok(vec![0x00]));
 
     // USB 2.0 §9.4.10: SET_INTERFACE resets halt state on all interface endpoints
-    let set_halt = |ep_addr: u8| fusb_descriptor::UsbSetup {
-        bm_request_type: 0x02, // OUT, Standard, Endpoint
+    let set_halt = |ep_addr: EndpointAddress| fusb_descriptor::UsbSetup {
+        bm_request_type: fusb_descriptor::STANDARD_ENDPOINT_REQUEST_OUT,
         b_request: fusb_descriptor::StandardRequest::SetFeature.into_primitive(),
         w_value: fusb_descriptor::FeatureSelector::EndpointHalt.into_primitive() as u16,
-        w_index: ep_addr as u16,
+        w_index: u16::from(ep_addr.get()),
         w_length: 0,
     };
-    let get_ep_status = |ep_addr: u8| fusb_descriptor::UsbSetup {
-        bm_request_type: 0x82, // IN, Standard, Endpoint
+    let get_ep_status = |ep_addr: EndpointAddress| fusb_descriptor::UsbSetup {
+        bm_request_type: fusb_descriptor::STANDARD_ENDPOINT_REQUEST_IN,
         b_request: fusb_descriptor::StandardRequest::GetStatus.into_primitive(),
         w_value: 0,
-        w_index: ep_addr as u16,
+        w_index: u16::from(ep_addr.get()),
         w_length: 2,
     };
 
@@ -1035,7 +1049,7 @@ async fn test_loopback_mode_and_set_interface() {
 
     // Test Chapter 9 SET_INTERFACE control request (alt 1 fails)
     let setup_set_interface_1 = fusb_descriptor::UsbSetup {
-        bm_request_type: 0x01,
+        bm_request_type: fusb_descriptor::STANDARD_INTERFACE_REQUEST_OUT,
         b_request: fusb_descriptor::StandardRequest::SetInterface.into_primitive(),
         w_value: 1,
         w_index: 0,
@@ -1048,7 +1062,7 @@ async fn test_loopback_mode_and_set_interface() {
 
     // Verify integer truncation protection (> 255 does not truncate to 0)
     let setup_trunc_val = fusb_descriptor::UsbSetup {
-        bm_request_type: 0x01,
+        bm_request_type: fusb_descriptor::STANDARD_INTERFACE_REQUEST_OUT,
         b_request: fusb_descriptor::StandardRequest::SetInterface.into_primitive(),
         w_value: 0x0100, // 256
         w_index: 0,
@@ -1060,7 +1074,7 @@ async fn test_loopback_mode_and_set_interface() {
     );
 
     let setup_trunc_idx = fusb_descriptor::UsbSetup {
-        bm_request_type: 0x01,
+        bm_request_type: fusb_descriptor::STANDARD_INTERFACE_REQUEST_OUT,
         b_request: fusb_descriptor::StandardRequest::SetInterface.into_primitive(),
         w_value: 0,
         w_index: 0x0100, // 256
@@ -1073,7 +1087,7 @@ async fn test_loopback_mode_and_set_interface() {
 
     // Test VendorRequest::SetTestMode is rejected
     let setup_set_mode = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::SetTestMode as u8,
         w_value: TestMode::SourceSink as u16,
         w_index: 0,
@@ -1086,7 +1100,7 @@ async fn test_loopback_mode_and_set_interface() {
 
     // Test VendorRequest::GetTestMode returns Loopback
     let setup_get_mode = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_IN,
+        bm_request_type: USB_TYPE_VENDOR_IN.get(),
         b_request: VendorRequest::GetTestMode as u8,
         w_value: 0,
         w_index: 0,
@@ -1209,7 +1223,7 @@ async fn test_loopback_cancellation() {
         ep_in_proxy,
         ep_out_proxy,
         &mut vmos_registered,
-        u64::from(USB_MAX_PACKET_SIZE_HIGH_SPEED),
+        u64::from(MaxPacketSize::HIGH_SPEED_BULK.max_packet_bytes()),
         Rc::new(RefCell::new(ScatterGatherConfig::default())),
         PipeType::Bulk,
     )
@@ -1351,7 +1365,9 @@ async fn test_register_vmos_out_of_order_and_mismatch() {
     });
 
     let ep_proxy = ep_client.into_proxy();
-    let vmos = register_vmos(&ep_proxy, 100, 4, 4096).await.expect("register_vmos should sort");
+    let vmos = register_vmos(&ep_proxy, VmoId::new(100), 4, 4096)
+        .await
+        .expect("register_vmos should sort");
     assert_eq!(vmos.len(), 4);
 
     // Test mismatched ID
@@ -1380,7 +1396,7 @@ async fn test_register_vmos_out_of_order_and_mismatch() {
     });
 
     let ep_proxy2 = ep_client2.into_proxy();
-    let res = register_vmos(&ep_proxy2, 100, 1, 4096).await;
+    let res = register_vmos(&ep_proxy2, VmoId::new(100), 1, 4096).await;
     assert_eq!(res.err(), Some(Status::INTERNAL));
 }
 
@@ -1394,8 +1410,16 @@ fn test_test_mode_try_from() {
 
 #[fuchsia::test]
 fn test_control_request_parsing_and_types() {
-    let type_standard = fusb_descriptor::RequestType::Standard.into_primitive();
-    let type_vendor = fusb_descriptor::RequestType::Vendor.into_primitive();
+    let type_standard = SetupRequestType::new(
+        fusb_descriptor::EndpointDirection::Out,
+        fusb_descriptor::RequestType::Standard,
+        fusb_descriptor::RequestRecipient::Device,
+    );
+    let type_vendor = SetupRequestType::new(
+        fusb_descriptor::EndpointDirection::Out,
+        fusb_descriptor::RequestType::Vendor,
+        fusb_descriptor::RequestRecipient::Device,
+    );
     assert_eq!(
         ControlRequest::parse(
             type_standard,
@@ -1454,8 +1478,14 @@ fn test_control_request_parsing_and_types() {
     );
     assert_eq!(VendorRequest::ControlLoopbackIn as u8, 0x5c);
     assert_eq!(ControlRequest::parse(type_vendor, 0x99), Err(Status::NOT_SUPPORTED));
-    assert_eq!(ControlRequest::parse(0x20, 0), Err(Status::NOT_SUPPORTED));
-    assert_eq!(ControlRequest::parse(0x60, 0), Err(Status::NOT_SUPPORTED));
+    assert_eq!(
+        ControlRequest::parse(SetupRequestType::from_raw(0x20), 0),
+        Err(Status::NOT_SUPPORTED)
+    );
+    assert_eq!(
+        ControlRequest::parse(SetupRequestType::from_raw(0x60), 0),
+        Err(Status::NOT_SUPPORTED)
+    );
 }
 
 #[fuchsia::test]
@@ -1473,30 +1503,30 @@ fn test_get_usb_protocol_non_int_and_unknown_properties() {
 fn test_max_packet_size_for_speed_all_speeds() {
     assert_eq!(
         PipeType::Bulk.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::Full),
-        USB_MAX_PACKET_SIZE_FULL_SPEED
+        MaxPacketSize::FULL_SPEED_BULK
     );
     assert_eq!(
         PipeType::Bulk.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::High),
-        USB_MAX_PACKET_SIZE_HIGH_SPEED
+        MaxPacketSize::HIGH_SPEED_BULK
     );
     assert_eq!(
         PipeType::Bulk.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::Super),
-        USB_MAX_PACKET_SIZE_SUPER_SPEED
+        MaxPacketSize::SUPER_SPEED_BULK
     );
     assert_eq!(
         PipeType::Bulk.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::EnhancedSuper),
-        USB_MAX_PACKET_SIZE_SUPER_SPEED
+        MaxPacketSize::SUPER_SPEED_BULK
     );
     assert_eq!(
         PipeType::Bulk.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::Low),
-        USB_MAX_PACKET_SIZE_HIGH_SPEED
+        MaxPacketSize::HIGH_SPEED_BULK
     );
 }
 
 #[fuchsia::test]
 fn test_validate_vendor_out_request_errors() {
     let setup_in = fusb_descriptor::UsbSetup {
-        bm_request_type: 0xC0,
+        bm_request_type: USB_TYPE_VENDOR_IN.get(),
         b_request: VendorRequest::SetStall as u8,
         w_value: 1,
         w_index: 0,
@@ -1505,7 +1535,7 @@ fn test_validate_vendor_out_request_errors() {
     assert_eq!(validate_vendor_out_request(&setup_in, &[]), Err(Status::INVALID_ARGS));
 
     let setup_nonzero_len = fusb_descriptor::UsbSetup {
-        bm_request_type: 0x40,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::SetStall as u8,
         w_value: 1,
         w_index: 0,
@@ -1514,7 +1544,7 @@ fn test_validate_vendor_out_request_errors() {
     assert_eq!(validate_vendor_out_request(&setup_nonzero_len, &[]), Err(Status::INVALID_ARGS));
 
     let setup_out = fusb_descriptor::UsbSetup {
-        bm_request_type: 0x40,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::SetStall as u8,
         w_value: 1,
         w_index: 0,
@@ -1523,7 +1553,7 @@ fn test_validate_vendor_out_request_errors() {
     assert_eq!(validate_vendor_out_request(&setup_out, &[0x01]), Err(Status::INVALID_ARGS));
 
     let setup_large_val = fusb_descriptor::UsbSetup {
-        bm_request_type: 0x40,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::SetStall as u8,
         w_value: 0x0100,
         w_index: 0,
@@ -1613,7 +1643,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
             f_p,
             bulk_eps(ep_i, ep_o),
             Some(intr_eps),
-            0,
+            TEST_INTERFACE_NUM,
             TestMode::SourceSink,
         )
         .handle_requests(iface_s.into_stream())
@@ -1624,7 +1654,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
 
     // 1. VendorRequest::SetStall on EP0 should fail with INVALID_ARGS
     let setup_stall_ep0 = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::SetStall as u8,
         w_value: 0, // EP0
         w_index: 0,
@@ -1637,7 +1667,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
 
     // 2. VendorRequest::ClearStall on EP0 should succeed (no-op)
     let setup_clear_ep0 = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::ClearStall as u8,
         w_value: 0, // EP0
         w_index: 0,
@@ -1647,7 +1677,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
 
     // 3. VendorRequest::WritePayload with invalid payloads or directions
     let setup_write_payload_in = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_IN,
+        bm_request_type: USB_TYPE_VENDOR_IN.get(),
         b_request: VendorRequest::WritePayload as u8,
         w_value: 0,
         w_index: 0,
@@ -1659,7 +1689,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
     );
 
     let setup_write_payload_bad = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::WritePayload as u8,
         w_value: 0,
         w_index: 0,
@@ -1672,7 +1702,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
 
     // 4. VendorRequest::ReadPayload with invalid direction or small length
     let setup_read_payload_out = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::ReadPayload as u8,
         w_value: 0,
         w_index: 0,
@@ -1684,7 +1714,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
     );
 
     let setup_read_payload_short = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_IN,
+        bm_request_type: USB_TYPE_VENDOR_IN.get(),
         b_request: VendorRequest::ReadPayload as u8,
         w_value: 0,
         w_index: 0,
@@ -1697,7 +1727,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
 
     // 5. VendorRequest::GetTestMode invalid cases
     let setup_get_mode_bad_val = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_IN,
+        bm_request_type: USB_TYPE_VENDOR_IN.get(),
         b_request: VendorRequest::GetTestMode as u8,
         w_value: 1, // Must be 0
         w_index: 0,
@@ -1709,7 +1739,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
     );
 
     let setup_get_mode_bad_len = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_IN,
+        bm_request_type: USB_TYPE_VENDOR_IN.get(),
         b_request: VendorRequest::GetTestMode as u8,
         w_value: 0,
         w_index: 0,
@@ -1723,7 +1753,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
     // 6. VendorRequest::ControlLoopback partial/truncation read
     let cl_payload = vec![10, 20, 30, 40, 50, 60];
     let setup_cl_out = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::ControlLoopbackOut as u8,
         w_value: 0,
         w_index: 0,
@@ -1732,7 +1762,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
     assert_eq!(proxy.control(&setup_cl_out, &cl_payload).await.unwrap(), Ok(vec![]));
 
     let setup_cl_in_trunc = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_IN,
+        bm_request_type: USB_TYPE_VENDOR_IN.get(),
         b_request: VendorRequest::ControlLoopbackIn as u8,
         w_value: 0,
         w_index: 0,
@@ -1742,7 +1772,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
 
     // 7. VendorRequest::Deconfigure invalid args
     let setup_deconfig_in = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_IN,
+        bm_request_type: USB_TYPE_VENDOR_IN.get(),
         b_request: VendorRequest::Deconfigure as u8,
         w_value: 0,
         w_index: 0,
@@ -1754,7 +1784,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
     );
 
     let setup_deconfig_bad_len = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::Deconfigure as u8,
         w_value: 0,
         w_index: 0,
@@ -1768,7 +1798,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
     // 8. Standard GetStatus invalid conditions
     // Out request instead of In
     let setup_status_out = fusb_descriptor::UsbSetup {
-        bm_request_type: 0x00,
+        bm_request_type: fusb_descriptor::STANDARD_DEVICE_REQUEST_OUT,
         b_request: fusb_descriptor::StandardRequest::GetStatus.into_primitive(),
         w_value: 0,
         w_index: 0,
@@ -1781,7 +1811,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
 
     // Length != 2
     let setup_status_len = fusb_descriptor::UsbSetup {
-        bm_request_type: 0x80,
+        bm_request_type: fusb_descriptor::STANDARD_DEVICE_REQUEST_IN,
         b_request: fusb_descriptor::StandardRequest::GetStatus.into_primitive(),
         w_value: 0,
         w_index: 0,
@@ -1794,7 +1824,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
 
     // Unknown endpoint status
     let setup_status_bad_ep = fusb_descriptor::UsbSetup {
-        bm_request_type: 0x82, // IN | ENDPOINT
+        bm_request_type: fusb_descriptor::STANDARD_ENDPOINT_REQUEST_IN,
         b_request: fusb_descriptor::StandardRequest::GetStatus.into_primitive(),
         w_value: 0,
         w_index: 0x05, // Unknown endpoint
@@ -1807,7 +1837,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
 
     // 9. Standard GetInterface invalid conditions
     let setup_get_iface_bad_idx = fusb_descriptor::UsbSetup {
-        bm_request_type: 0x81,
+        bm_request_type: fusb_descriptor::STANDARD_INTERFACE_REQUEST_IN,
         b_request: fusb_descriptor::StandardRequest::GetInterface.into_primitive(),
         w_value: 0,
         w_index: 99, // Wrong interface number
@@ -1820,7 +1850,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
 
     // 10. Standard SetInterface invalid conditions
     let setup_set_iface_bad_idx = fusb_descriptor::UsbSetup {
-        bm_request_type: 0x01,
+        bm_request_type: fusb_descriptor::STANDARD_INTERFACE_REQUEST_OUT,
         b_request: fusb_descriptor::StandardRequest::SetInterface.into_primitive(),
         w_value: 0,
         w_index: 99, // Wrong interface number
@@ -1833,7 +1863,7 @@ async fn test_vendor_and_standard_control_request_edge_cases() {
 
     // 11. Unhandled standard request (e.g. 0x09 SetConfiguration)
     let setup_set_config = fusb_descriptor::UsbSetup {
-        bm_request_type: 0x00,
+        bm_request_type: fusb_descriptor::STANDARD_DEVICE_REQUEST_OUT,
         b_request: 0x09,
         w_value: 1,
         w_index: 0,
@@ -1886,7 +1916,7 @@ async fn test_loopback_scatter_gather() {
             f_p,
             bulk_eps(ep_i, ep_o),
             Some(intr_eps),
-            0,
+            TEST_INTERFACE_NUM,
             TestMode::Loopback,
         )
         .handle_requests(iface_s.into_stream())
@@ -1920,7 +1950,7 @@ async fn test_loopback_scatter_gather() {
     }
 
     let setup_sg = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::ConfigureScatterGather as u8,
         w_value: 1, // in_short_zlp = true
         w_index: 0,
@@ -1944,7 +1974,7 @@ async fn test_loopback_scatter_gather() {
         assert_eq!(regions[1].size, Some(724));
         let vmo = state
             .vmos
-            .get(&USB_ZERO_OUT_VMO_ID)
+            .get(&USB_ZERO_OUT_VMO_ID.get())
             .unwrap()
             .duplicate_handle(zx::Rights::SAME_RIGHTS)
             .unwrap();
@@ -1955,7 +1985,7 @@ async fn test_loopback_scatter_gather() {
         let state = state_in.lock().unwrap();
         state
             .vmos
-            .get(&USB_ZERO_IN_VMO_ID)
+            .get(&USB_ZERO_IN_VMO_ID.get())
             .unwrap()
             .duplicate_handle(zx::Rights::SAME_RIGHTS)
             .unwrap()
@@ -2037,7 +2067,7 @@ async fn test_loopback_scatter_gather() {
         bad_payload.extend_from_slice(&size.to_le_bytes());
     }
     let setup_bad_sg = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::ConfigureScatterGather as u8,
         w_value: 0,
         w_index: 0,
@@ -2053,7 +2083,7 @@ async fn test_loopback_scatter_gather() {
 async fn test_cleanup_endpoints_cancels_and_disables_before_unregistering_vmos() {
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     enum TeardownStep {
-        ClearStall(u8),
+        ClearStall(EndpointAddress),
         QueueIn,
         QueueOut,
         QueueIntrIn,
@@ -2062,7 +2092,7 @@ async fn test_cleanup_endpoints_cancels_and_disables_before_unregistering_vmos()
         CancelOut,
         CancelIntrIn,
         CancelIntrOut,
-        DisableEndpoint(u8),
+        DisableEndpoint(EndpointAddress),
         UnregisterIn,
         UnregisterOut,
         UnregisterIntrIn,
@@ -2098,20 +2128,22 @@ async fn test_cleanup_endpoints_cancels_and_disables_before_unregistering_vmos()
                     endpoint_address,
                     responder,
                 } => {
-                    function_steps
-                        .lock()
-                        .expect("steps mutex")
-                        .push(TeardownStep::DisableEndpoint(endpoint_address));
+                    function_steps.lock().expect("steps mutex").push(
+                        TeardownStep::DisableEndpoint(
+                            EndpointAddress::try_from(endpoint_address)
+                                .expect("valid endpoint address"),
+                        ),
+                    );
                     let _ = responder.send(Ok(()));
                 }
                 fusb_function::UsbFunctionRequest::EndpointClearStall {
                     endpoint_address,
                     responder,
                 } => {
-                    function_steps
-                        .lock()
-                        .expect("steps mutex")
-                        .push(TeardownStep::ClearStall(endpoint_address));
+                    function_steps.lock().expect("steps mutex").push(TeardownStep::ClearStall(
+                        EndpointAddress::try_from(endpoint_address)
+                            .expect("valid endpoint address"),
+                    ));
                     let _ = responder.send(Ok(()));
                 }
                 fusb_function::UsbFunctionRequest::Deconfigure { responder } => {
@@ -2230,7 +2262,7 @@ async fn test_cleanup_endpoints_cancels_and_disables_before_unregistering_vmos()
             function_proxy,
             bulk_pair,
             Some(intr_pair),
-            0,
+            TEST_INTERFACE_NUM,
             TestMode::SourceSink,
         )
         .handle_requests(interface_server.into_stream())
@@ -2311,7 +2343,7 @@ async fn test_cleanup_endpoints_cancels_and_disables_before_unregistering_vmos()
 
     *record_queues.lock().expect("record_queues mutex") = true;
     let vendor_deconfigure_setup = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::Deconfigure as u8,
         w_value: 0,
         w_index: 0,
@@ -2387,7 +2419,7 @@ async fn test_loopback_reconfigure_drains_stale_cancel_completions() {
             function_proxy,
             bulk_pair,
             Some(intr_pair),
-            0,
+            TEST_INTERFACE_NUM,
             TestMode::Loopback,
         )
         .handle_requests(interface_server.into_stream())
@@ -2434,7 +2466,7 @@ async fn test_loopback_reconfigure_drains_stale_cancel_completions() {
         sg_payload.extend_from_slice(&size.to_le_bytes());
     }
     let sg_setup = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::ConfigureScatterGather as u8,
         w_value: 0,
         w_index: 0,
@@ -2495,16 +2527,25 @@ async fn test_loopback_reconfigure_drains_stale_cancel_completions() {
 
 #[fuchsia::test]
 fn test_interrupt_max_packet_size_for_speed_all_speeds() {
-    assert_eq!(PipeType::Interrupt.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::Low), 8);
-    assert_eq!(PipeType::Interrupt.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::Full), 64);
-    assert_eq!(PipeType::Interrupt.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::High), 512);
+    assert_eq!(
+        PipeType::Interrupt.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::Low),
+        MaxPacketSize::LOW_SPEED_MAX
+    );
+    assert_eq!(
+        PipeType::Interrupt.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::Full),
+        MaxPacketSize::FULL_SPEED_BULK
+    );
+    assert_eq!(
+        PipeType::Interrupt.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::High),
+        MaxPacketSize::HIGH_SPEED_BULK
+    );
     assert_eq!(
         PipeType::Interrupt.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::Super),
-        512
+        MaxPacketSize::HIGH_SPEED_BULK
     );
     assert_eq!(
         PipeType::Interrupt.max_packet_size_for_speed(fusb_descriptor::UsbSpeed::EnhancedSuper),
-        512
+        MaxPacketSize::HIGH_SPEED_BULK
     );
 
     let ss_bulk = PipeType::Bulk.endpoint_configuration(fusb_descriptor::UsbSpeed::Super);
@@ -2514,7 +2555,7 @@ fn test_interrupt_max_packet_size_for_speed_all_speeds() {
 
     let ss_intr = PipeType::Interrupt.endpoint_configuration(fusb_descriptor::UsbSpeed::Super);
     assert_eq!(ss_intr.descriptor.as_ref().unwrap().w_max_packet_size, 512);
-    assert_eq!(ss_intr.descriptor.as_ref().unwrap().b_interval, USB_ZERO_INTERRUPT_B_INTERVAL);
+    assert_eq!(ss_intr.descriptor.as_ref().unwrap().b_interval, USB_ZERO_INTERRUPT_INTERVAL.get());
     assert_eq!(ss_intr.super_speed_companion.as_ref().unwrap().w_bytes_per_interval, 512);
 }
 
@@ -2679,9 +2720,15 @@ async fn test_interrupt_loopback_scatter_gather() {
     };
     let f_p = func_c.into_proxy();
     scope.spawn_local(async move {
-        UsbZeroFunctionDevice::new(f_p, bulk_pair, Some(intr_pair), 0, TestMode::Loopback)
-            .handle_requests(iface_s.into_stream())
-            .await;
+        UsbZeroFunctionDevice::new(
+            f_p,
+            bulk_pair,
+            Some(intr_pair),
+            TEST_INTERFACE_NUM,
+            TestMode::Loopback,
+        )
+        .handle_requests(iface_s.into_stream())
+        .await;
     });
 
     let proxy = iface_c.into_proxy();
@@ -2695,7 +2742,7 @@ async fn test_interrupt_loopback_scatter_gather() {
 
     // Reject invalid w_index (2).
     let setup_bad_target = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::ConfigureScatterGather as u8,
         w_value: 0,
         w_index: 2,
@@ -2716,7 +2763,10 @@ async fn test_interrupt_loopback_scatter_gather() {
         let regions = req.data.as_ref().unwrap();
         assert_eq!(regions.len(), 1);
         assert_eq!(regions[0].offset, Some(0));
-        assert_eq!(regions[0].size, Some(u64::from(USB_ZERO_DEFAULT_MAX_PACKET_SIZE)));
+        assert_eq!(
+            regions[0].size,
+            Some(u64::from(USB_ZERO_DEFAULT_MAX_PACKET_SIZE.max_packet_bytes()))
+        );
     }
 
     // Interrupt scatter-gather regions must fit within the smaller interrupt VMOs.
@@ -2727,7 +2777,7 @@ async fn test_interrupt_loopback_scatter_gather() {
     payload.extend_from_slice(&past_end_offset.to_le_bytes());
     payload.extend_from_slice(&512u32.to_le_bytes());
     let setup_intr_sg_too_large = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::ConfigureScatterGather as u8,
         w_value: 0,
         w_index: SG_TARGET_INTERRUPT,
@@ -2749,7 +2799,7 @@ async fn test_interrupt_loopback_scatter_gather() {
         payload.extend_from_slice(&size.to_le_bytes());
     }
     let setup_intr_sg = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::ConfigureScatterGather as u8,
         w_value: SG_IN_SHORT_ZLP_FLAG,
         w_index: SG_TARGET_INTERRUPT,
@@ -2768,7 +2818,10 @@ async fn test_interrupt_loopback_scatter_gather() {
         let regions = req.data.as_ref().unwrap();
         assert_eq!(regions.len(), 1);
         assert_eq!(regions[0].offset, Some(0));
-        assert_eq!(regions[0].size, Some(u64::from(USB_MAX_PACKET_SIZE_SUPER_SPEED)));
+        assert_eq!(
+            regions[0].size,
+            Some(u64::from(MaxPacketSize::SUPER_SPEED_BULK.max_packet_bytes()))
+        );
     }
 
     let (read_req, vmo_out) = {
@@ -2784,7 +2837,7 @@ async fn test_interrupt_loopback_scatter_gather() {
         assert_eq!(regions[1].size, Some(312));
         let vmo = state
             .vmos
-            .get(&USB_ZERO_OUT_VMO_ID)
+            .get(&USB_ZERO_OUT_VMO_ID.get())
             .unwrap()
             .duplicate_handle(zx::Rights::SAME_RIGHTS)
             .unwrap();
@@ -2795,7 +2848,7 @@ async fn test_interrupt_loopback_scatter_gather() {
         let state = state_intr_in.lock().unwrap();
         state
             .vmos
-            .get(&USB_ZERO_IN_VMO_ID)
+            .get(&USB_ZERO_IN_VMO_ID.get())
             .unwrap()
             .duplicate_handle(zx::Rights::SAME_RIGHTS)
             .unwrap()
@@ -2847,10 +2900,10 @@ async fn test_interrupt_endpoint_halt_configure_and_partial_activation_rollback(
 
     #[derive(Default)]
     struct RecordedFunctionCalls {
-        configured: Vec<(u8, fusb_function::EndpointConfiguration)>,
-        disabled: Vec<u8>,
-        cleared_stalls: Vec<u8>,
-        fail_ep_addr: Option<u8>,
+        configured: Vec<(EndpointAddress, fusb_function::EndpointConfiguration)>,
+        disabled: Vec<EndpointAddress>,
+        cleared_stalls: Vec<EndpointAddress>,
+        fail_ep_addr: Option<EndpointAddress>,
     }
 
     let recorded = Arc::new(Mutex::new(RecordedFunctionCalls::default()));
@@ -2866,11 +2919,13 @@ async fn test_interrupt_endpoint_halt_configure_and_partial_activation_rollback(
                     endpoint_configuration,
                     responder,
                 } => {
+                    let ep_addr = EndpointAddress::try_from(endpoint_address)
+                        .expect("valid endpoint address");
                     let mut rec = recorded_clone.lock().unwrap();
-                    if rec.fail_ep_addr == Some(endpoint_address) {
+                    if rec.fail_ep_addr == Some(ep_addr) {
                         let _ = responder.send(Err(Status::NO_RESOURCES.into_raw()));
                     } else {
-                        rec.configured.push((endpoint_address, endpoint_configuration));
+                        rec.configured.push((ep_addr, endpoint_configuration));
                         let _ = responder.send(Ok(()));
                     }
                 }
@@ -2878,7 +2933,10 @@ async fn test_interrupt_endpoint_halt_configure_and_partial_activation_rollback(
                     endpoint_address,
                     responder,
                 } => {
-                    recorded_clone.lock().unwrap().disabled.push(endpoint_address);
+                    recorded_clone.lock().unwrap().disabled.push(
+                        EndpointAddress::try_from(endpoint_address)
+                            .expect("valid endpoint address"),
+                    );
                     let _ = responder.send(Ok(()));
                 }
                 fusb_function::UsbFunctionRequest::EndpointSetStall { responder, .. } => {
@@ -2888,7 +2946,10 @@ async fn test_interrupt_endpoint_halt_configure_and_partial_activation_rollback(
                     endpoint_address,
                     responder,
                 } => {
-                    recorded_clone.lock().unwrap().cleared_stalls.push(endpoint_address);
+                    recorded_clone.lock().unwrap().cleared_stalls.push(
+                        EndpointAddress::try_from(endpoint_address)
+                            .expect("valid endpoint address"),
+                    );
                     let _ = responder.send(Ok(()));
                 }
                 _ => {}
@@ -2914,9 +2975,15 @@ async fn test_interrupt_endpoint_halt_configure_and_partial_activation_rollback(
     let f_p = func_c.into_proxy();
     let bulk_pair = bulk_eps(ep_in_c.into_proxy(), ep_out_c.into_proxy());
     scope.spawn_local(async move {
-        UsbZeroFunctionDevice::new(f_p, bulk_pair, Some(intr_eps), 0, TestMode::SourceSink)
-            .handle_requests(iface_s.into_stream())
-            .await;
+        UsbZeroFunctionDevice::new(
+            f_p,
+            bulk_pair,
+            Some(intr_eps),
+            TEST_INTERFACE_NUM,
+            TestMode::SourceSink,
+        )
+        .handle_requests(iface_s.into_stream())
+        .await;
     });
 
     let proxy = iface_c.into_proxy();
@@ -2931,7 +2998,7 @@ async fn test_interrupt_endpoint_halt_configure_and_partial_activation_rollback(
         let desc = intr_in_cfg.descriptor.as_ref().unwrap();
         assert_eq!(desc.bm_attributes, fusb_descriptor::EndpointType::Interrupt.into_primitive());
         assert_eq!(desc.w_max_packet_size, 512);
-        assert_eq!(desc.b_interval, USB_ZERO_INTERRUPT_B_INTERVAL);
+        assert_eq!(desc.b_interval, USB_ZERO_INTERRUPT_INTERVAL.get());
         let ss = intr_in_cfg.super_speed_companion.as_ref().unwrap();
         assert_eq!(ss.w_bytes_per_interval, 512);
     }
@@ -2942,21 +3009,21 @@ async fn test_interrupt_endpoint_halt_configure_and_partial_activation_rollback(
             bm_request_type: fusb_descriptor::STANDARD_ENDPOINT_REQUEST_OUT,
             b_request: fusb_descriptor::StandardRequest::SetFeature.into_primitive(),
             w_value: fusb_descriptor::FeatureSelector::EndpointHalt.into_primitive() as u16,
-            w_index: u16::from(ep_addr),
+            w_index: u16::from(ep_addr.get()),
             w_length: 0,
         };
         let get_status = fusb_descriptor::UsbSetup {
             bm_request_type: fusb_descriptor::STANDARD_ENDPOINT_REQUEST_IN,
             b_request: fusb_descriptor::StandardRequest::GetStatus.into_primitive(),
             w_value: 0,
-            w_index: u16::from(ep_addr),
+            w_index: u16::from(ep_addr.get()),
             w_length: 2,
         };
         let clear_halt = fusb_descriptor::UsbSetup {
             bm_request_type: fusb_descriptor::STANDARD_ENDPOINT_REQUEST_OUT,
             b_request: fusb_descriptor::StandardRequest::ClearFeature.into_primitive(),
             w_value: fusb_descriptor::FeatureSelector::EndpointHalt.into_primitive() as u16,
-            w_index: u16::from(ep_addr),
+            w_index: u16::from(ep_addr.get()),
             w_length: 0,
         };
         assert_eq!(proxy.control(&set_halt, &[]).await.unwrap(), Ok(vec![]));
@@ -2976,9 +3043,9 @@ async fn test_interrupt_endpoint_halt_configure_and_partial_activation_rollback(
     // VendorRequest::ConfigureEndpoint on TEST_EP_INTR_IN_ADDR at SuperSpeed uses Interrupt + 512.
     recorded.lock().unwrap().configured.clear();
     let vendor_cfg = fusb_descriptor::UsbSetup {
-        bm_request_type: USB_TYPE_VENDOR_OUT,
+        bm_request_type: USB_TYPE_VENDOR_OUT.get(),
         b_request: VendorRequest::ConfigureEndpoint as u8,
-        w_value: u16::from(TEST_EP_INTR_IN_ADDR),
+        w_value: u16::from(TEST_EP_INTR_IN_ADDR.get()),
         w_index: 0,
         w_length: 0,
     };
@@ -2989,7 +3056,7 @@ async fn test_interrupt_endpoint_halt_configure_and_partial_activation_rollback(
         let desc = rec.configured[0].1.descriptor.as_ref().unwrap();
         assert_eq!(desc.bm_attributes, fusb_descriptor::EndpointType::Interrupt.into_primitive());
         assert_eq!(desc.w_max_packet_size, 512);
-        assert_eq!(desc.b_interval, USB_ZERO_INTERRUPT_B_INTERVAL);
+        assert_eq!(desc.b_interval, USB_ZERO_INTERRUPT_INTERVAL.get());
     }
 
     // Partial activation failure on 4th endpoint rolls back the first 3 configured endpoints.
@@ -3013,11 +3080,11 @@ async fn test_interrupt_endpoint_halt_configure_and_partial_activation_rollback(
 async fn test_interrupt_register_vmos_failure_rolls_back_bulk() {
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum Step {
-        Register(u8),
-        RegisterFailed(u8),
-        Cancel(u8),
-        Disable(u8),
-        Unregister(u8),
+        Register(EndpointAddress),
+        RegisterFailed(EndpointAddress),
+        Cancel(EndpointAddress),
+        Disable(EndpointAddress),
+        Unregister(EndpointAddress),
     }
 
     let steps = Arc::new(Mutex::new(Vec::<Step>::new()));
@@ -3036,7 +3103,10 @@ async fn test_interrupt_register_vmos_failure_rolls_back_bulk() {
                     endpoint_address,
                     responder,
                 } => {
-                    function_steps.lock().unwrap().push(Step::Disable(endpoint_address));
+                    function_steps.lock().unwrap().push(Step::Disable(
+                        EndpointAddress::try_from(endpoint_address)
+                            .expect("valid endpoint address"),
+                    ));
                     let _ = responder.send(Ok(()));
                 }
                 _ => {}
@@ -3044,7 +3114,7 @@ async fn test_interrupt_register_vmos_failure_rolls_back_bulk() {
         }
     });
 
-    let spawn_endpoint = |addr: u8, fail_register: bool| {
+    let spawn_endpoint = |addr: EndpointAddress, fail_register: bool| {
         let (client, server) = create_endpoints::<fusb_endpoint::EndpointMarker>();
         let endpoint_steps = steps.clone();
         scope.spawn_local(async move {
@@ -3107,7 +3177,7 @@ async fn test_interrupt_register_vmos_failure_rolls_back_bulk() {
         func_c.into_proxy(),
         bulk,
         Some(interrupt),
-        0,
+        TEST_INTERFACE_NUM,
         TestMode::SourceSink,
     );
 
@@ -3151,7 +3221,7 @@ async fn test_interrupt_register_vmos_failure_rolls_back_bulk() {
 fn spawn_alloc_resources_server(
     scope: &Arc<fasync::Scope>,
     func_s: fidl::endpoints::ServerEnd<fusb_function::UsbFunctionMarker>,
-    replies: Vec<Result<Vec<u8>, Status>>,
+    replies: Vec<Result<Vec<EndpointAddress>, Status>>,
 ) -> Arc<Mutex<Vec<usize>>> {
     let requested = Arc::new(Mutex::new(Vec::new()));
     let requested_clone = requested.clone();
@@ -3165,7 +3235,11 @@ fn spawn_alloc_resources_server(
             {
                 requested_clone.lock().unwrap().push(endpoints.len());
                 let _ = match replies.next().expect("unexpected AllocResources call") {
-                    Ok(ep_addrs) => responder.send(Ok((&[3], &ep_addrs, &[5]))),
+                    Ok(ep_addrs) => {
+                        let raw_ep_addrs: Vec<u8> =
+                            ep_addrs.into_iter().map(EndpointAddress::get).collect();
+                        responder.send(Ok((&[3], &raw_ep_addrs, &[5])))
+                    }
                     Err(status) => responder.send(Err(status.into_raw())),
                 };
             }
@@ -3192,14 +3266,14 @@ async fn test_alloc_resources_with_interrupt_endpoints() {
     let resources =
         alloc_resources_with_fallback(&func_c.into_proxy(), "source and sink data").await.unwrap();
     assert_eq!(*requested.lock().unwrap(), vec![4]);
-    assert_eq!(resources.interface_num, 3);
-    assert_eq!(resources.interface_str_idx, 5);
+    assert_eq!(resources.interface_num, InterfaceNumber::new(3));
+    assert_eq!(resources.interface_str_idx, StringDescriptorIndex::new(5));
     assert_eq!(
         [resources.bulk.ep_in_addr, resources.bulk.ep_out_addr],
         [TEST_EP_IN_ADDR, TEST_EP_OUT_ADDR]
     );
     let intr = resources.interrupt.as_ref().unwrap();
-    assert_eq!([intr.ep_in_addr, intr.ep_out_addr], [TEST_EP_INTR_IN_ADDR, TEST_EP_INTR_OUT_ADDR]);
+    assert_eq!([intr.ep_in_addr, intr.ep_out_addr], [TEST_EP_INTR_IN_ADDR, TEST_EP_INTR_OUT_ADDR,]);
 }
 
 #[fuchsia::test]
@@ -3237,7 +3311,7 @@ async fn test_alloc_resources_does_not_retry_other_errors() {
 
 #[fuchsia::test]
 async fn test_interface_descriptor_with_and_without_interrupt() {
-    let dummy_pair = |ep_in_addr, ep_out_addr| {
+    let dummy_pair = |ep_in_addr: EndpointAddress, ep_out_addr: EndpointAddress| {
         let (ep_in, _) = create_endpoints::<fusb_endpoint::EndpointMarker>();
         let (ep_out, _) = create_endpoints::<fusb_endpoint::EndpointMarker>();
         EndpointPair {
@@ -3249,41 +3323,55 @@ async fn test_interface_descriptor_with_and_without_interrupt() {
     };
     let bulk_type = fusb_descriptor::EndpointType::Bulk.into_primitive();
     let intr_type = fusb_descriptor::EndpointType::Interrupt.into_primitive();
-    let [mps_lo, mps_hi] = USB_ZERO_DEFAULT_MAX_PACKET_SIZE.to_le_bytes();
+    let [mps_lo, mps_hi] = USB_ZERO_DEFAULT_MAX_PACKET_SIZE.get().to_le_bytes();
+    let intf_desc_size = size_of::<InterfaceDescriptor>();
+    let ep_desc_size = size_of::<EndpointDescriptor>();
 
     let mut resources = AllocatedResources {
-        interface_num: 3,
-        interface_str_idx: 5,
+        interface_num: InterfaceNumber::new(3),
+        interface_str_idx: StringDescriptorIndex::new(5),
         bulk: dummy_pair(TEST_EP_IN_ADDR, TEST_EP_OUT_ADDR),
         interrupt: Some(dummy_pair(TEST_EP_INTR_IN_ADDR, TEST_EP_INTR_OUT_ADDR)),
     };
     let desc = interface_descriptor(&resources, 2);
-    assert_eq!(desc.len(), usize::from(USB_INTERFACE_DESC_SIZE + 4 * USB_ENDPOINT_DESC_SIZE));
+    assert_eq!(desc.len(), intf_desc_size + 4 * ep_desc_size);
     // bInterfaceNumber, bNumEndpoints, bInterfaceProtocol, and iInterface.
     assert_eq!([desc[2], desc[4], desc[7], desc[8]], [3, 4, 2, 5]);
-    let ep_descs: Vec<&[u8]> = desc[usize::from(USB_INTERFACE_DESC_SIZE)..]
-        .chunks(usize::from(USB_ENDPOINT_DESC_SIZE))
-        .collect();
-    assert_eq!(ep_descs[0], &[7, 5, TEST_EP_IN_ADDR, bulk_type, mps_lo, mps_hi, 0]);
-    assert_eq!(ep_descs[1], &[7, 5, TEST_EP_OUT_ADDR, bulk_type, mps_lo, mps_hi, 0]);
+    let ep_descs: Vec<&[u8]> = desc[intf_desc_size..].chunks(ep_desc_size).collect();
+    assert_eq!(ep_descs[0], &[7, 5, TEST_EP_IN_ADDR.get(), bulk_type, mps_lo, mps_hi, 0]);
+    assert_eq!(ep_descs[1], &[7, 5, TEST_EP_OUT_ADDR.get(), bulk_type, mps_lo, mps_hi, 0]);
     assert_eq!(
         ep_descs[2],
-        &[7, 5, TEST_EP_INTR_IN_ADDR, intr_type, mps_lo, mps_hi, USB_ZERO_INTERRUPT_B_INTERVAL]
+        &[
+            7,
+            5,
+            TEST_EP_INTR_IN_ADDR.get(),
+            intr_type,
+            mps_lo,
+            mps_hi,
+            USB_ZERO_INTERRUPT_INTERVAL.get()
+        ]
     );
     assert_eq!(
         ep_descs[3],
-        &[7, 5, TEST_EP_INTR_OUT_ADDR, intr_type, mps_lo, mps_hi, USB_ZERO_INTERRUPT_B_INTERVAL]
+        &[
+            7,
+            5,
+            TEST_EP_INTR_OUT_ADDR.get(),
+            intr_type,
+            mps_lo,
+            mps_hi,
+            USB_ZERO_INTERRUPT_INTERVAL.get()
+        ]
     );
 
     resources.interrupt = None;
     let desc = interface_descriptor(&resources, 2);
-    assert_eq!(desc.len(), usize::from(USB_INTERFACE_DESC_SIZE + 2 * USB_ENDPOINT_DESC_SIZE));
+    assert_eq!(desc.len(), intf_desc_size + 2 * ep_desc_size);
     assert_eq!(desc[4], 2); // bNumEndpoints
-    let ep_descs: Vec<&[u8]> = desc[usize::from(USB_INTERFACE_DESC_SIZE)..]
-        .chunks(usize::from(USB_ENDPOINT_DESC_SIZE))
-        .collect();
-    assert_eq!(ep_descs[0], &[7, 5, TEST_EP_IN_ADDR, bulk_type, mps_lo, mps_hi, 0]);
-    assert_eq!(ep_descs[1], &[7, 5, TEST_EP_OUT_ADDR, bulk_type, mps_lo, mps_hi, 0]);
+    let ep_descs: Vec<&[u8]> = desc[intf_desc_size..].chunks(ep_desc_size).collect();
+    assert_eq!(ep_descs[0], &[7, 5, TEST_EP_IN_ADDR.get(), bulk_type, mps_lo, mps_hi, 0]);
+    assert_eq!(ep_descs[1], &[7, 5, TEST_EP_OUT_ADDR.get(), bulk_type, mps_lo, mps_hi, 0]);
 }
 
 #[fuchsia::test]
@@ -3296,9 +3384,9 @@ async fn test_bulk_only_device() {
 
     #[derive(Default)]
     struct RecordedFunctionCalls {
-        configured: Vec<u8>,
-        disabled: Vec<u8>,
-        cleared_stalls: Vec<u8>,
+        configured: Vec<EndpointAddress>,
+        disabled: Vec<EndpointAddress>,
+        cleared_stalls: Vec<EndpointAddress>,
     }
     let recorded = Arc::new(Mutex::new(RecordedFunctionCalls::default()));
     let recorded_clone = recorded.clone();
@@ -3311,21 +3399,30 @@ async fn test_bulk_only_device() {
                     responder,
                     ..
                 } => {
-                    recorded_clone.lock().unwrap().configured.push(endpoint_address);
+                    recorded_clone.lock().unwrap().configured.push(
+                        EndpointAddress::try_from(endpoint_address)
+                            .expect("valid endpoint address"),
+                    );
                     let _ = responder.send(Ok(()));
                 }
                 fusb_function::UsbFunctionRequest::DisableEndpoint {
                     endpoint_address,
                     responder,
                 } => {
-                    recorded_clone.lock().unwrap().disabled.push(endpoint_address);
+                    recorded_clone.lock().unwrap().disabled.push(
+                        EndpointAddress::try_from(endpoint_address)
+                            .expect("valid endpoint address"),
+                    );
                     let _ = responder.send(Ok(()));
                 }
                 fusb_function::UsbFunctionRequest::EndpointClearStall {
                     endpoint_address,
                     responder,
                 } => {
-                    recorded_clone.lock().unwrap().cleared_stalls.push(endpoint_address);
+                    recorded_clone.lock().unwrap().cleared_stalls.push(
+                        EndpointAddress::try_from(endpoint_address)
+                            .expect("valid endpoint address"),
+                    );
                     let _ = responder.send(Ok(()));
                 }
                 _ => {}
@@ -3344,7 +3441,7 @@ async fn test_bulk_only_device() {
     let f_p = func_c.into_proxy();
     let bulk_pair = bulk_eps(ep_in_c.into_proxy(), ep_out_c.into_proxy());
     scope.spawn_local(async move {
-        UsbZeroFunctionDevice::new(f_p, bulk_pair, None, 0, TestMode::Loopback)
+        UsbZeroFunctionDevice::new(f_p, bulk_pair, None, TEST_INTERFACE_NUM, TestMode::Loopback)
             .handle_requests(iface_s.into_stream())
             .await;
     });
@@ -3362,7 +3459,7 @@ async fn test_bulk_only_device() {
         [(SG_TARGET_INTERRUPT, Err(Status::NOT_SUPPORTED.into_raw())), (SG_TARGET_BULK, Ok(vec![]))]
     {
         let reset_sg = fusb_descriptor::UsbSetup {
-            bm_request_type: USB_TYPE_VENDOR_OUT,
+            bm_request_type: USB_TYPE_VENDOR_OUT.get(),
             b_request: VendorRequest::ConfigureScatterGather as u8,
             w_value: 0,
             w_index,

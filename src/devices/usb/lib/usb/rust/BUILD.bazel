@@ -37,6 +37,7 @@ rustc_library(
     ],
 )
 
+# @bazel2gn:skip
 rustc_test(
     name = "usb_rust_test",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
@@ -46,11 +47,13 @@ rustc_test(
     tags = ["manual"],
 )
 
+# @bazel2gn:skip
 wrap_host_rust_test(
     name = "usb_rust_host_test",
     binary_name = "usb_rust_test",
 )
 
+# @bazel2gn:skip
 fx_unittest_package(
     name = "usb_rust_tests_test",
     package_name = "usb-rust-tests",
