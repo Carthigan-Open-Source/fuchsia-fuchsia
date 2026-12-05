@@ -24,6 +24,7 @@ fx_cc_source_library_zx(
     ],
     implementation_deps = ["//zircon/system/ulib/zx"],
     includes = ["include"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
         "//src/connectivity/wlan/drivers/wlansoftmac:__pkg__",
@@ -54,6 +55,7 @@ fx_cc_source_library_zx(
     implementation_deps = ["//zircon/system/ulib/zx"],
     includes = ["include"],
     public_configs = [":enable-dfv2-compat-logging"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration:__pkg__",
         "//src/connectivity/ethernet/drivers/virtio:__pkg__",

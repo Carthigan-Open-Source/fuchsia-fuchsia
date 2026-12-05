@@ -25,6 +25,7 @@ fx_cc_library(
     srcs = ["metadata-getter-dfv1.cc"],
     hdrs = ["metadata-getter-dfv1.h"],
     implementation_deps = ["//zircon/system/ulib/fbl"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":metadata-getter",
         "//src/lib/ddk",

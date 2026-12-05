@@ -35,6 +35,7 @@ fx_cc_library(
         "//zircon/system/ulib/zx",
         "//zircon/system/ulib/zxtest",
     ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//:__subpackages__"],
     deps = [":headers"],
     alwayslink = True,

@@ -12,6 +12,7 @@ fx_cc_library(
     name = "iommu-x86",
     srcs = ["iommu-x86.cc"],
     hdrs = ["iommu-x86.h"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//src/devices/board/drivers/x86:__pkg__"],
     deps = [
         ":iommu",

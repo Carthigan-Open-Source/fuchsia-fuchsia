@@ -36,58 +36,61 @@ config("enable-dfv2-compat-logging") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
-zx_library("dev-operation") {
-  sources = [ "alloc_checker.cc" ]
-  public = [
-    "include/lib/operation/helpers/algorithm.h",
-    "include/lib/operation/helpers/alloc_checker.h",
-    "include/lib/operation/helpers/intrusive_container_node_utils.h",
-    "include/lib/operation/helpers/intrusive_container_utils.h",
-    "include/lib/operation/helpers/intrusive_double_list.h",
-    "include/lib/operation/helpers/intrusive_pointer_traits.h",
-    "include/lib/operation/helpers/macros.h",
-    "include/lib/operation/nand.h",
-    "include/lib/operation/operation.h",
-  ]
-  deps = [ "//zircon/system/ulib/zx" ]
-  includes = [ "include" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/ethernet/drivers/asix-88179:*",
-    "//src/connectivity/wlan/drivers/wlansoftmac:*",
-    "//src/devices/block/drivers/sdmmc:*",
-    "//src/devices/lib:*",
-    "//src/devices/nand/drivers/*",
-    "//src/devices/usb/lib/usb:*",
-  ]
-  public_deps = [ "//src/lib/ddk" ]
-  sdk = "source"
+if (is_fuchsia) {
+  zx_library("dev-operation") {
+    sources = [ "alloc_checker.cc" ]
+    public = [
+      "include/lib/operation/helpers/algorithm.h",
+      "include/lib/operation/helpers/alloc_checker.h",
+      "include/lib/operation/helpers/intrusive_container_node_utils.h",
+      "include/lib/operation/helpers/intrusive_container_utils.h",
+      "include/lib/operation/helpers/intrusive_double_list.h",
+      "include/lib/operation/helpers/intrusive_pointer_traits.h",
+      "include/lib/operation/helpers/macros.h",
+      "include/lib/operation/nand.h",
+      "include/lib/operation/operation.h",
+    ]
+    deps = [ "//zircon/system/ulib/zx" ]
+    includes = [ "include" ]
+    visibility = [
+      ":*",
+      "//src/connectivity/ethernet/drivers/asix-88179:*",
+      "//src/connectivity/wlan/drivers/wlansoftmac:*",
+      "//src/devices/block/drivers/sdmmc:*",
+      "//src/devices/lib:*",
+      "//src/devices/nand/drivers/*",
+      "//src/devices/usb/lib/usb:*",
+    ]
+    public_deps = [ "//src/lib/ddk" ]
+    sdk = "source"
+  }
 }
-
-zx_library("dev-operation-dfv2-compat-logging") {
-  sources = [ "alloc_checker.cc" ]
-  public = [
-    "include/lib/operation/helpers/algorithm.h",
-    "include/lib/operation/helpers/alloc_checker.h",
-    "include/lib/operation/helpers/intrusive_container_node_utils.h",
-    "include/lib/operation/helpers/intrusive_container_utils.h",
-    "include/lib/operation/helpers/intrusive_double_list.h",
-    "include/lib/operation/helpers/intrusive_pointer_traits.h",
-    "include/lib/operation/helpers/macros.h",
-    "include/lib/operation/operation.h",
-  ]
-  deps = [ "//zircon/system/ulib/zx" ]
-  includes = [ "include" ]
-  public_configs = [ ":enable-dfv2-compat-logging" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration:*",
-    "//src/connectivity/ethernet/drivers/virtio:*",
-    "//src/devices/usb/lib/usb:*",
-    "//src/media/audio/drivers/usb-audio:*",
-  ]
-  public_deps = [ "//sdk/lib/driver/compat/cpp:logging" ]
-  sdk = "source"
+if (is_fuchsia) {
+  zx_library("dev-operation-dfv2-compat-logging") {
+    sources = [ "alloc_checker.cc" ]
+    public = [
+      "include/lib/operation/helpers/algorithm.h",
+      "include/lib/operation/helpers/alloc_checker.h",
+      "include/lib/operation/helpers/intrusive_container_node_utils.h",
+      "include/lib/operation/helpers/intrusive_container_utils.h",
+      "include/lib/operation/helpers/intrusive_double_list.h",
+      "include/lib/operation/helpers/intrusive_pointer_traits.h",
+      "include/lib/operation/helpers/macros.h",
+      "include/lib/operation/operation.h",
+    ]
+    deps = [ "//zircon/system/ulib/zx" ]
+    includes = [ "include" ]
+    public_configs = [ ":enable-dfv2-compat-logging" ]
+    visibility = [
+      ":*",
+      "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration:*",
+      "//src/connectivity/ethernet/drivers/virtio:*",
+      "//src/devices/usb/lib/usb:*",
+      "//src/media/audio/drivers/usb-audio:*",
+    ]
+    public_deps = [ "//sdk/lib/driver/compat/cpp:logging" ]
+    sdk = "source"
+  }
 }
 
 cc_test_executable("operation-test-bin") {

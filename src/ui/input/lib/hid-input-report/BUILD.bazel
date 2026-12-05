@@ -79,6 +79,7 @@ fx_cc_test_binary(
     build_flags = ["//build/cpp:fidl-wire-deprecated-mutable-tables"],
     # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
     copts = ["-Wno-conversion"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.input:fuchsia.input_cpp",
         "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",

@@ -54,6 +54,7 @@ fx_cc_library(
         "//src/lib/ddk",
         "//zircon/system/public",
     ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//src/devices/bus/lib/virtio:__pkg__",
         "//src/devices/lib/goldfish/pipe_io:__pkg__",

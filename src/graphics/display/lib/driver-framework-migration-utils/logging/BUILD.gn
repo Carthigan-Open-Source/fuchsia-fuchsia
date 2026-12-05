@@ -50,19 +50,20 @@ source_set("zxlogf") {
   ]
   public_deps = [ ":logging" ]
 }
-
-source_set("logging-dfv1") {
-  sources = [ "logging-dfv1.cc" ]
-  deps = [
-    "//src/lib/ddk",
-    "//zircon/system/public",
-  ]
-  visibility = [
-    ":*",
-    "//src/devices/bus/lib/virtio:*",
-    "//src/devices/lib/goldfish/pipe_io:*",
-  ]
-  public_deps = [ ":logging" ]
+if (is_fuchsia) {
+  source_set("logging-dfv1") {
+    sources = [ "logging-dfv1.cc" ]
+    deps = [
+      "//src/lib/ddk",
+      "//zircon/system/public",
+    ]
+    visibility = [
+      ":*",
+      "//src/devices/bus/lib/virtio:*",
+      "//src/devices/lib/goldfish/pipe_io:*",
+    ]
+    public_deps = [ ":logging" ]
+  }
 }
 
 source_set("logging-dfv2") {

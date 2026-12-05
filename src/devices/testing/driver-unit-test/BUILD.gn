@@ -42,18 +42,19 @@ library_headers("headers") {
     "//zircon/system/ulib/fbl",
   ]
 }
-
-source_set("driver-unit-test") {
-  sources = [
-    "logger.cc",
-    "utils.cc",
-  ]
-  deps = [
-    "//sdk/lib/fidl",
-    "//src/lib/ddk",
-    "//zircon/system/ulib/zx",
-    "//zircon/system/ulib/zxtest",
-  ]
-  visibility = [ "//*" ]
-  public_deps = [ ":headers" ]
+if (is_fuchsia) {
+  source_set("driver-unit-test") {
+    sources = [
+      "logger.cc",
+      "utils.cc",
+    ]
+    deps = [
+      "//sdk/lib/fidl",
+      "//src/lib/ddk",
+      "//zircon/system/ulib/zx",
+      "//zircon/system/ulib/zxtest",
+    ]
+    visibility = [ "//*" ]
+    public_deps = [ ":headers" ]
+  }
 }

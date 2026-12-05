@@ -43,22 +43,30 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 source_set("ddktl") {
   sources = [ "fidl.cc" ]
-  public = [
+  public = []
+  public += [
     "include/ddktl/composite-node-spec.h",
-    "include/ddktl/device-internal.h",
-    "include/ddktl/device.h",
     "include/ddktl/fidl.h",
     "include/ddktl/init-txn.h",
     "include/ddktl/metadata.h",
-    "include/ddktl/metadata_server.h",
-    "include/ddktl/protocol/empty-protocol.h",
     "include/ddktl/suspend-txn.h",
     "include/ddktl/unbind-txn.h",
   ]
-  deps = []
-  deps += [ "//sdk/lib/driver/runtime:driver_runtime_cpp" ]
   if (is_fuchsia) {
-    deps += [ "//zircon/system/ulib/sync" ]
+    public += [
+      "include/ddktl/device-internal.h",
+      "include/ddktl/device.h",
+      "include/ddktl/metadata_server.h",
+      "include/ddktl/protocol/empty-protocol.h",
+    ]
+  }
+  if (is_fuchsia) {
+    deps = [
+      "//sdk/lib/driver/runtime:driver_runtime_cpp",
+      "//zircon/system/ulib/sync",
+    ]
+  } else {
+    deps = []
   }
   public_configs = [ ":include" ]
   visibility = [ "//*" ]

@@ -36,21 +36,23 @@ bootfs_test("iommu-bootfs-test") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
-source_set("iommu-x86") {
-  sources = [ "iommu-x86.cc" ]
-  public = [ "iommu-x86.h" ]
-  visibility = [
-    ":*",
-    "//src/devices/board/drivers/x86:*",
-  ]
-  public_deps = [
-    ":iommu",
-    "//sdk/lib/fit",
-    "//src/lib/ddk",
-    "//third_party/acpica",
-    "//zircon/system/ulib/fbl",
-    "//zircon/system/ulib/zx",
-  ]
+if (is_fuchsia) {
+  source_set("iommu-x86") {
+    sources = [ "iommu-x86.cc" ]
+    public = [ "iommu-x86.h" ]
+    visibility = [
+      ":*",
+      "//src/devices/board/drivers/x86:*",
+    ]
+    public_deps = [
+      ":iommu",
+      "//sdk/lib/fit",
+      "//src/lib/ddk",
+      "//third_party/acpica",
+      "//zircon/system/ulib/fbl",
+      "//zircon/system/ulib/zx",
+    ]
+  }
 }
 
 source_set("iommu-arm") {
