@@ -4,7 +4,6 @@
 
 """Defines the zircon library for the current configuration."""
 
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
 load("//build/bazel/rules/idk:idk_atom.bzl", "idk_noop_atom")
@@ -42,13 +41,6 @@ cc_link_stub_from_ifs_file(
     system_provided = True,
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//visibility:private"],
-    deps = [":headers"],
-)
-
-fx_cc_library(
-    name = "zircon.as-needed",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//:__subpackages__"],
     deps = [":headers"],
 )
 

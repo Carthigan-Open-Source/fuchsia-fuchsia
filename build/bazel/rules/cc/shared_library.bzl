@@ -5,6 +5,9 @@
 """Shared library rules for Fuchsia."""
 
 load("@rules_cc//cc:defs.bzl", "cc_import")
+load("@rules_cc//cc:find_cc_toolchain.bzl", "CC_TOOLCHAIN_ATTRS", "find_cc_toolchain", "use_cc_toolchain")
+load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
+load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 load("@rules_cc//cc/common:cc_shared_library_info.bzl", "CcSharedLibraryInfo")
 load(
     "//build/bazel/rules:current_platform_info.bzl",
@@ -420,7 +423,7 @@ def _link_stub_from_ifs_file_impl(ctx):
             stub_name = "lib" + stub_name
     link_stub_file_name = stub_name + ".so"
 
-    link_stub_output = ctx.actions.declare_file(link_stub_file_name)
+    link_stub_output = ctx.actions.declare_file(ctx.label.name + "/" + link_stub_file_name)
 
     current_cpu = get_current_platform_info(ctx).cpu
     clang_cpu = _to_clang_cpu(current_cpu)
@@ -471,10 +474,91 @@ link_stub_from_ifs_file = rule(
     } | CURRENT_PLATFORM_INFO_ATTRS,
 )
 
+def _cc_as_needed_link_stub_impl(ctx):
+    link_stub = ctx.file.link_stub
+    script = ctx.actions.declare_file(ctx.label.name + ".as_needed/" + link_stub.basename)
+
+    # Bazel symlinks interface libraries into `_solib_<cpu>/<mangled>/`, so a
+    # path relative to the script's own output directory would not resolve when
+    # opened via `_solib_*`. Using the execroot-relative `link_stub.path` works
+    # regardless of how the script is opened, because `ld.lld` falls back from
+    # the script's directory to the link action's working directory (execroot),
+    # where `additional_inputs` stages `link_stub`.
+    ctx.actions.write(
+        output = script,
+        content = "\n".join([
+            "/* " + str(ctx.label),
+            " * uses this to link in the shared library only if referenced.",
+            " */",
+            'INPUT(AS_NEEDED("' + link_stub.path + '"))',
+            "",
+        ]),
+    )
+
+    cc_toolchain = find_cc_toolchain(ctx)
+    feature_configuration = cc_common.configure_features(
+        ctx = ctx,
+        cc_toolchain = cc_toolchain,
+        requested_features = ctx.features,
+        unsupported_features = ctx.disabled_features,
+    )
+    library_to_link = cc_common.create_library_to_link(
+        actions = ctx.actions,
+        feature_configuration = feature_configuration,
+        cc_toolchain = cc_toolchain,
+        interface_library = script,
+    )
+    linker_input = cc_common.create_linker_input(
+        owner = ctx.label,
+        libraries = depset([library_to_link]),
+        additional_inputs = depset([link_stub]),
+    )
+    own_cc_info = CcInfo(
+        linking_context = cc_common.create_linking_context(
+            linker_inputs = depset([linker_input]),
+        ),
+    )
+    cc_info = cc_common.merge_cc_infos(
+        direct_cc_infos = [own_cc_info] + [dep[CcInfo] for dep in ctx.attr.deps],
+    )
+    runfiles = ctx.runfiles().merge_all([
+        dep[DefaultInfo].default_runfiles
+        for dep in ctx.attr.deps
+    ])
+    return [
+        DefaultInfo(
+            files = depset([script, link_stub]),
+            runfiles = runfiles,
+        ),
+        cc_info,
+    ]
+
+_cc_as_needed_link_stub = rule(
+    doc = "Wraps a generated link stub `.so` in an `INPUT(AS_NEEDED(...))` linker script and exposes it as a system-provided interface library.",
+    implementation = _cc_as_needed_link_stub_impl,
+    attrs = {
+        "deps": attr.label_list(
+            doc = "Standard meaning.",
+            providers = [CcInfo],
+            default = [],
+        ),
+        "link_stub": attr.label(
+            doc = "The generated ELF link stub `.so` file in the same package.",
+            allow_single_file = True,
+            mandatory = True,
+        ),
+    } | CC_TOOLCHAIN_ATTRS,
+    fragments = ["cpp"],
+    provides = [CcInfo],
+    toolchains = use_cc_toolchain(),
+)
+
 def _cc_link_stub_from_ifs_file_impl(
         name,
         deps,
+        dynamic_link_for_side_effects,
         system_provided,
+        tags,
         target_compatible_with,
         testonly,
         visibility,
@@ -482,26 +566,43 @@ def _cc_link_stub_from_ifs_file_impl(
     stub_rule_name = name + ".link_stub"
     link_stub_from_ifs_file(
         name = stub_rule_name,
+        tags = tags,
         target_compatible_with = target_compatible_with,
         testonly = testonly,
         visibility = visibility,
         **kwargs
     )
 
-    cc_import(
-        name = name,
-        deps = deps,
-        shared_library = stub_rule_name if not system_provided else None,
-        interface_library = stub_rule_name if system_provided else None,
-        system_provided = system_provided,
-        target_compatible_with = target_compatible_with,
-        testonly = testonly,
-        visibility = visibility,
-    )
+    if not dynamic_link_for_side_effects:
+        if not system_provided:
+            fail("`system_provided = False` requires `dynamic_link_for_side_effects = True`")
+        _cc_as_needed_link_stub(
+            name = name,
+            deps = deps,
+            link_stub = stub_rule_name,
+            tags = tags,
+            target_compatible_with = target_compatible_with,
+            testonly = testonly,
+            visibility = visibility,
+        )
+    else:
+        cc_import(
+            name = name,
+            deps = deps,
+            shared_library = stub_rule_name if not system_provided else None,
+            interface_library = stub_rule_name if system_provided else None,
+            system_provided = system_provided,
+            tags = tags,
+            target_compatible_with = target_compatible_with,
+            testonly = testonly,
+            visibility = visibility,
+        )
 
 cc_link_stub_from_ifs_file = macro(
-    doc = "Generates link stub `.so` file from an `.ifs` file and imports it for use in cc rules. " +
-          "See `link_stub_from_ifs_file()` for how the stub file is named.",
+    doc = """Generates link stub `.so` file from an `.ifs` file and imports it for use in cc rules.
+
+    See `link_stub_from_ifs_file()` for how the stub file is named.
+    """,
     inherit_attrs = link_stub_from_ifs_file,
     implementation = _cc_link_stub_from_ifs_file_impl,
     attrs = {
@@ -509,9 +610,18 @@ cc_link_stub_from_ifs_file = macro(
             doc = "Standard meaning.",
             default = [],
         ),
+        "dynamic_link_for_side_effects": attr.bool(
+            doc = """By default (False), wrap the link stub in an `INPUT(AS_NEEDED(...))` linker script so DT_NEEDED is only emitted when a symbol is referenced.
+
+            Set to True only for unusual cases that require eager DT_NEEDED linking even without symbol references (e.g. dynamic linker tests or libraries linked for initializer or weak-override side effects), and include a comment explaining why.
+            """,
+            default = False,
+            configurable = False,
+        ),
         "system_provided": attr.bool(
             doc = "See `cc_import()`.",
-            default = False,
+            mandatory = True,
+            configurable = False,
         ),
         "target_compatible_with": attr.label_list(
             doc = "Standard meaning.",

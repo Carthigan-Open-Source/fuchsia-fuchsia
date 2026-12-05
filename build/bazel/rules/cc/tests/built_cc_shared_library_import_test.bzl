@@ -113,12 +113,14 @@ def _built_cc_shared_library_import_info_test_impl(ctx):
 
     linked_dynamic_basenames = []
     linked_interface_only_basenames = []
+    additional_input_basenames = []
 
     # `to_list()` traverses `linker_inputs` in its declared `"topological"`
     # order (dependents before their dependencies).
     for linker_input in cc_info.linking_context.linker_inputs.to_list():
         asserts.equals(env, [], linker_input.user_link_flags)
-        asserts.equals(env, [], linker_input.additional_inputs)
+        for additional_input in linker_input.additional_inputs:
+            additional_input_basenames.append(additional_input.basename)
         for lib in linker_input.libraries:
             asserts.equals(env, None, lib.static_library)
             asserts.equals(env, None, lib.pic_static_library)
@@ -146,6 +148,11 @@ def _built_cc_shared_library_import_info_test_impl(ctx):
         ctx.attr.expected_linked_interface_only_libs,
         linked_interface_only_basenames,
     )
+    asserts.equals(
+        env,
+        sorted(ctx.attr.expected_additional_inputs),
+        sorted(additional_input_basenames),
+    )
 
     return analysistest.end(env)
 
@@ -153,6 +160,10 @@ built_cc_shared_library_import_info_test = analysistest.make(
     _built_cc_shared_library_import_info_test_impl,
     doc = "Verifies `DefaultInfo`, `CcInfo`, `InstrumentedFilesInfo`, `CcSharedLibraryHintInfo`, and `aspect_hints` of a `built_cc_shared_library_import()` target.",
     attrs = {
+        "expected_additional_inputs": attr.string_list(
+            doc = "Expected `additional_inputs` basenames preserved on purely dynamic `LinkerInput`s.",
+            default = [],
+        ),
         "expected_aspect_hints": attr.label_list(
             doc = "Expected labels forwarded via `aspect_hints`.",
             default = [],

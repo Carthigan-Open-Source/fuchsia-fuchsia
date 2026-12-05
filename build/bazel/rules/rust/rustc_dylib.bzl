@@ -24,14 +24,20 @@ load(
 load("//build/bazel/rules/rust:generate_unit_tests.bzl", "generate_unit_tests")
 
 def _nonstatic_linker_inputs(linker_inputs):
-    """Drops static libraries, user link flags, and additional inputs, keeping shared libraries."""
+    """Drops static libraries and user link flags, keeping shared libraries and dynamic-only additional inputs."""
     result = []
     for linker_input in linker_inputs:
         dylibs = [lib for lib in linker_input.libraries if not (lib.static_library or lib.pic_static_library)]
         if dylibs:
+            dynamic_only_input = (
+                len(dylibs) == len(linker_input.libraries) and
+                not linker_input.user_link_flags and
+                all([not (lib.objects or lib.pic_objects) for lib in dylibs])
+            )
             result.append(cc_common.create_linker_input(
                 owner = linker_input.owner,
                 libraries = depset(dylibs),
+                additional_inputs = depset(linker_input.additional_inputs) if dynamic_only_input else depset(),
             ))
     return result
 

@@ -382,6 +382,10 @@ provided at runtime by something else:
     propagate to dependents like the `deps` of `cc_import()`.
 *   `system_provided = True` is required, because GN never ships the stub as the
     runtime library.
+*   `dynamic_link_for_side_effects` defaults to `False` in Bazel and `false` in
+    GN (wrapping the stub in an `INPUT(AS_NEEDED(...))` linker script) and
+    passes through directly when set explicitly (e.g.
+    `dynamic_link_for_side_effects = True`).
 *   The stub is named `lib<output_name>.so` in GN. In Bazel, it is named
     `<stub_name>.so` if `stub_name` is set, and `lib<name>.so` otherwise, where
     `<name>` is the `.ifs` file's base name without any `lib` prefix. So

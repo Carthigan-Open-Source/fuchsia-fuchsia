@@ -1588,8 +1588,11 @@ foreach(test, [ "" ] + per_test_suffices) {
   }
 
   # A stub for cyclic-dep-parent so has-cyclic-dep can have a DT_NEEDED for it
-  # without a GN dependency cycle.
+  # without a GN dependency cycle.  has-cyclic-dep does not reference any
+  # symbol from cyclic-dep-parent, so eager DT_NEEDED linking is required to
+  # form the cyclic dependency under test.
   test_ifs_shared_library("cyclic-dep-parent$suffix.ifs") {
+    dynamic_link_for_side_effects = true
     soname = "cyclic-dep-parent$suffix.module.so"
     symbols = [
       {
@@ -1628,8 +1631,9 @@ foreach(test, [ "" ] + per_test_suffices) {
   }
 
   # A stub for foo-filename, to guarantee that GN will insert libfoo-filename as
-  # a DT_NEEDED.
+  # a DT_NEEDED even though no symbols are referenced.
   test_ifs_shared_library("foo-filename$suffix.ifs") {
+    dynamic_link_for_side_effects = true
     soname = "libfoo-filename$suffix.so"
     symbols = []
 

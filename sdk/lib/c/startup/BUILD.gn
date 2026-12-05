@@ -250,7 +250,7 @@ libc_source_set("startup-random-impl") {
   deps = [
     ":startup-random",
     "//sdk/lib/ld:headers",
-    "//src/zircon/lib/zircon:zircon.as-needed",
+    "//src/zircon/lib/zircon",
   ]
 }
 

@@ -576,7 +576,9 @@ def wrap_rust_macro_args_with_build_flags(
     # @rules_rust's rust_proc_macro rule explicitly omits link_deps from _COMMON_ATTRS.
     # For rust_shared_library targets: @rules_rust's establish_cc_info() filters
     # cdylib (rustc_cdylib) deps with include_final_link_requirements = False
-    # (dropping static archives, user_link_flags, and additional_inputs), and
+    # (dropping static archives, user_link_flags, and non-dynamic-only
+    # additional_inputs while preserving additional_inputs on purely dynamic
+    # flag-free LinkerInputs such as AS_NEEDED stub wrappers), and
     # _rustc_dylib_link_boundary matches that filtering for rustc_dylib
     # dependents.
     if effective_target_type in ("rust_executable", "rust_shared_library"):

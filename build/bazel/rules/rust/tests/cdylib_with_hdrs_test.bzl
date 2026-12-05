@@ -9,6 +9,8 @@ load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_shared_library.bzl", "cc_shared_library")
+load("@rules_cc//cc:find_cc_toolchain.bzl", "CC_TOOLCHAIN_ATTRS", "find_cc_toolchain", "use_cc_toolchain")
+load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 load("@rules_rust//rust:defs.bzl", "rust_common")
 load("//build/bazel/rules/rust:rustc_cdylib.bzl", "rustc_cdylib")
@@ -125,6 +127,78 @@ _cdylib_cargo_pkg_name_test = analysistest.make(
     },
 )
 
+def _cdylib_dynamic_only_additional_input_dep_impl(ctx):
+    cc_toolchain = find_cc_toolchain(ctx)
+    feature_configuration = cc_common.configure_features(
+        ctx = ctx,
+        cc_toolchain = cc_toolchain,
+        requested_features = ctx.features,
+        unsupported_features = ctx.disabled_features,
+    )
+    lib_to_link = cc_common.create_library_to_link(
+        actions = ctx.actions,
+        feature_configuration = feature_configuration,
+        cc_toolchain = cc_toolchain,
+        interface_library = ctx.file.interface_library,
+    )
+    linker_input = cc_common.create_linker_input(
+        owner = ctx.label,
+        libraries = depset([lib_to_link]),
+        additional_inputs = depset([ctx.file.additional_input]),
+    )
+    return [
+        CcInfo(
+            linking_context = cc_common.create_linking_context(
+                linker_inputs = depset([linker_input]),
+            ),
+        ),
+    ]
+
+_cdylib_dynamic_only_additional_input_dep = rule(
+    doc = "Provides a purely dynamic CcInfo LinkerInput with an additional_input (modeling an AS_NEEDED stub wrapper).",
+    implementation = _cdylib_dynamic_only_additional_input_dep_impl,
+    attrs = {
+        "additional_input": attr.label(
+            allow_single_file = True,
+            mandatory = True,
+        ),
+        "interface_library": attr.label(
+            allow_single_file = True,
+            mandatory = True,
+        ),
+    } | CC_TOOLCHAIN_ATTRS,
+    fragments = ["cpp"],
+    provides = [CcInfo],
+    toolchains = use_cc_toolchain(),
+)
+
+def _cdylib_dynamic_additional_inputs_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+
+    cc_additional_inputs = [
+        f.basename
+        for li in target[CcInfo].linking_context.linker_inputs.to_list()
+        for f in li.additional_inputs
+    ]
+    asserts.equals(
+        env,
+        [ctx.attr.expected_additional_input],
+        cc_additional_inputs,
+        "Expected purely-dynamic additional_inputs to be preserved in rustc_cdylib CcInfo, got {}.".format(cc_additional_inputs),
+    )
+
+    if env.failures:
+        fail("\n".join(env.failures))
+    return analysistest.end(env)
+
+_cdylib_dynamic_additional_inputs_test = analysistest.make(
+    _cdylib_dynamic_additional_inputs_test_impl,
+    attrs = {
+        "expected_additional_input": attr.string(mandatory = True),
+    },
+)
+
 def cdylib_with_hdrs_test_suite(name):
     """Defines fixtures and analysis tests for rustc_cdylib(hdrs = ...).
 
@@ -205,10 +279,58 @@ def cdylib_with_hdrs_test_suite(name):
         target_under_test = ":cdylib_with_hdrs_custom_pkg_name",
     )
 
+    _cdylib_dynamic_only_additional_input_dep(
+        name = "cdylib_as_needed_stub_dep",
+        additional_input = "staticlib_shared_dep.cc",
+        interface_library = ":cdylib_shared_public_so",
+        visibility = ["//visibility:private"],
+    )
+
+    rustc_cdylib(
+        name = "cdylib_with_dynamic_additional_inputs",
+        srcs = ["lib.rs"],
+        edition = "2024",
+        link_deps = [
+            ":cdylib_as_needed_stub_dep",
+            ":cdylib_static_public_dep",
+        ],
+        rustc_flags = ["-Aunused-crate-dependencies"],
+        visibility = ["//visibility:private"],
+    )
+
+    rustc_cdylib(
+        name = "cdylib_with_hdrs_and_dynamic_additional_inputs",
+        srcs = ["lib.rs"],
+        hdrs = [":cdylib_with_hdrs_header"],
+        edition = "2024",
+        public_deps = [
+            ":cdylib_as_needed_stub_dep",
+            ":cdylib_static_public_dep",
+        ],
+        rustc_flags = ["-Aunused-crate-dependencies"],
+        visibility = ["//visibility:private"],
+    )
+
+    _cdylib_dynamic_additional_inputs_test(
+        name = "cdylib_dynamic_additional_inputs_test",
+        expected_additional_input = "staticlib_shared_dep.cc",
+        target_under_test = ":cdylib_with_dynamic_additional_inputs",
+        visibility = ["//visibility:private"],
+    )
+
+    _cdylib_dynamic_additional_inputs_test(
+        name = "cdylib_with_hdrs_dynamic_additional_inputs_test",
+        expected_additional_input = "staticlib_shared_dep.cc",
+        target_under_test = ":cdylib_with_hdrs_and_dynamic_additional_inputs",
+        visibility = ["//visibility:private"],
+    )
+
     native.test_suite(
         name = name,
         tests = [
+            ":cdylib_dynamic_additional_inputs_test",
             ":cdylib_with_hdrs_default_cargo_pkg_name_test",
+            ":cdylib_with_hdrs_dynamic_additional_inputs_test",
             ":cdylib_with_hdrs_override_cargo_pkg_name_test",
             ":cdylib_with_hdrs_providers_test",
         ],

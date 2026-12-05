@@ -80,7 +80,7 @@ libc_source_set("ld-fini") {
   sources = [ "ld-fini.cc" ]
   libc_deps = [ ":ld-abi" ]
   deps = [
-    "//sdk/lib/ld:ld.as-needed",
+    "//sdk/lib/ld",
     "//zircon/third_party/ulib/musl:musl_internal",
   ]
 }
@@ -118,7 +118,7 @@ libc_source_set("log") {
   sources = [ "log.cc" ]
   libc_deps = [ ":ld-abi" ]
   deps = [
-    "//sdk/lib/ld:ld.as-needed",
+    "//sdk/lib/ld",
     "//src/lib/symbolizer-markup",
   ]
 }

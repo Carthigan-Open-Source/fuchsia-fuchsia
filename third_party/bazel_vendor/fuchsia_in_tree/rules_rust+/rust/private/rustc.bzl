@@ -2458,7 +2458,18 @@ def _collect_nonstatic_linker_inputs(cc_info, include_final_link_requirements):
             if _is_dylib(lib)
         ]
         user_link_flags = linker_input.user_link_flags if include_final_link_requirements else []
-        additional_inputs = linker_input.additional_inputs if include_final_link_requirements else []
+        # Fuchsia: Preserve additional_inputs for purely dynamic flag-free
+        # LinkerInputs (such as default cc_link_stub_from_ifs_file()
+        # INPUT(AS_NEEDED(...)) wrapper scripts referencing a companion ELF
+        # stub via additional_inputs) even when include_final_link_requirements
+        # is False (e.g. cdylib).
+        dynamic_only_input = (
+            bool(dylibs) and
+            len(dylibs) == len(linker_input.libraries) and
+            not linker_input.user_link_flags and
+            all([not (lib.objects or lib.pic_objects) for lib in dylibs])
+        )
+        additional_inputs = linker_input.additional_inputs if (include_final_link_requirements or dynamic_only_input) else []
         if dylibs or user_link_flags or additional_inputs:
             nonstatic_linker_inputs.append(cc_common.create_linker_input(
                 owner = linker_input.owner,

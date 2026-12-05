@@ -128,6 +128,7 @@ template("remote_perfect_symbol_filter") {
   ifs_shared_library(stub_target) {
     forward_variables_from(invoker,
                            [
+                             "dynamic_link_for_side_effects",
                              "testonly",
                              "visibility",
                            ])

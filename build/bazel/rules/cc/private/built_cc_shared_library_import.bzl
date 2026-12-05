@@ -46,10 +46,14 @@ def _extract_shared_library_linking_context(deps):
 
     Static libraries and object files in `deps` are already linked into the
     built shared library, so forwarding them would link second copies into
-    dependents. `user_link_flags` and `additional_inputs` in `deps` applied to
-    linking the shared library itself and are intentionally dropped. Only
-    dynamic/shared library `LibraryToLink` entries are forwarded so dependents
-    link against public shared-library dependencies.
+    dependents. `user_link_flags` in `deps` applied to linking the shared
+    library itself and are intentionally dropped. `additional_inputs` are
+    preserved only for purely dynamic, flag-free `LinkerInput`s (such as
+    default `cc_link_stub_from_ifs_file()` targets whose
+    `INPUT(AS_NEEDED(...))` wrapper script references the underlying ELF stub
+    via `additional_inputs`). Only dynamic/shared library `LibraryToLink`
+    entries are forwarded so dependents link against public shared-library
+    dependencies.
     """
     deps_linking_context = cc_common.merge_linking_contexts(
         linking_contexts = [dep[CcInfo].linking_context for dep in deps],
@@ -62,10 +66,15 @@ def _extract_shared_library_linking_context(deps):
             if _is_dynamic_only(library)
         ]
         if shared_libraries:
+            dynamic_only_input = (
+                len(shared_libraries) == len(linker_input.libraries) and
+                not linker_input.user_link_flags
+            )
             linker_inputs.append(
                 cc_common.create_linker_input(
                     owner = linker_input.owner,
                     libraries = depset(shared_libraries),
+                    additional_inputs = depset(linker_input.additional_inputs) if dynamic_only_input else depset(),
                 ),
             )
     return cc_common.create_linking_context(

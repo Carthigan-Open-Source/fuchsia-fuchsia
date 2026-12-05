@@ -35,7 +35,10 @@ def _rustc_staticlib_shared_link_deps_impl(ctx):
                     cc_infos.append(variant.cc_info)
 
     # Static archives (C/C++ and rlibs) are bundled into the staticlib by
-    # rustc, so only shared libraries need to reach the final link.
+    # rustc, so only shared libraries need to reach the final link. Preserve
+    # `additional_inputs` for purely dynamic `LinkerInput`s (such as default
+    # `cc_link_stub_from_ifs_file()` targets whose `INPUT(AS_NEEDED(...))`
+    # wrapper script references the underlying ELF stub via `additional_inputs`).
     linker_inputs = []
     for linker_input in cc_common.merge_cc_infos(cc_infos = cc_infos).linking_context.linker_inputs.to_list():
         dylibs = [
@@ -44,9 +47,15 @@ def _rustc_staticlib_shared_link_deps_impl(ctx):
             if not (lib.static_library or lib.pic_static_library)
         ]
         if dylibs:
+            dynamic_only_input = (
+                len(dylibs) == len(linker_input.libraries) and
+                not linker_input.user_link_flags and
+                all([not (lib.objects or lib.pic_objects) for lib in dylibs])
+            )
             linker_inputs.append(cc_common.create_linker_input(
                 owner = ctx.label,
                 libraries = depset(dylibs),
+                additional_inputs = depset(linker_input.additional_inputs) if dynamic_only_input else depset(),
             ))
 
     return [

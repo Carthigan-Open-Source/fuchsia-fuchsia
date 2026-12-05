@@ -315,7 +315,8 @@ template("hermetic_source_set") {
   }
 
   # This will provide the ET_DYN files (via AS_NEEDED wrapper input linker
-  # scripts) from `.as-needed` targets in the deps graph to the outer link.
+  # scripts) from ifs_shared_library() targets in the deps graph to the outer
+  # link.
   ifs_shared_library_libs(libs_target) {
     visibility = [ ":$export_target" ]
     forward_variables_from(invoker,

@@ -26,10 +26,6 @@ if (is_fuchsia && toolchain_base_environment != "kernel") {
   group("zircon") {
     public_deps = [ ":headers" ]
   }
-
-  group("zircon.as-needed") {
-    public_deps = [ ":headers" ]
-  }
 }
 
 group("headers") {

@@ -36,5 +36,5 @@ libc_source_set("musl-processargs") {
 
   sources = [ "processargs.c" ]
 
-  deps = [ "//src/zircon/lib/zircon:zircon.as-needed" ]
+  deps = [ "//src/zircon/lib/zircon" ]
 }

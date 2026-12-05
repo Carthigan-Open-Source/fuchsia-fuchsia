@@ -1761,9 +1761,10 @@ config("Wsystem-headers") {
 }
 
 # Adding this config directly to a linking target ensures that any deps on
-# ifs_shared_library() `.as-needed` targets don't bring link stubs into the
-# link.  This should be used for a relocatable link, along with a metadata
-# collection across ifs_shared_library_ldscript as an input linker script.
+# ifs_shared_library() targets (using default `AS_NEEDED` semantics) don't bring
+# link stubs into the link. This should be used for a relocatable link, along
+# with a metadata collection across ifs_shared_library_ldscript as an input
+# linker script.
 config("ifs-as-needed") {
   lib_dirs = [ ifs_shared_library_as_needed_dir ]
 }

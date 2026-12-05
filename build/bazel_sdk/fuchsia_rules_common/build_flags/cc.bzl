@@ -72,6 +72,64 @@ CC_ACTION_KINDS = [
 #####    _cc_response_file()
 #####
 
+_DynamicDepAdditionalInputsInfo = provider(
+    doc = "Transitive `additional_inputs` for dynamic-only libraries exported by `cc_shared_library` targets.",
+    fields = {
+        "files": "depset[File]: Additional linker input files needed by dynamic-only libraries.",
+    },
+)
+
+def _is_dynamic_only_linker_input(linker_input):
+    if not linker_input.libraries or linker_input.user_link_flags:
+        return False
+    for lib in linker_input.libraries:
+        if not ((lib.interface_library or lib.dynamic_library) and not (
+            lib.static_library or lib.pic_static_library or lib.objects or lib.pic_objects
+        )):
+            return False
+    return True
+
+def _collect_dynamic_dep_additional_inputs_aspect_impl(target, ctx):
+    direct_files = []
+    transitive_depsets = []
+    if CcSharedLibraryInfo in target and target[CcSharedLibraryInfo].linker_input:
+        direct_files.extend(target[CcSharedLibraryInfo].linker_input.additional_inputs)
+    linker_input_depsets = [
+        dep[CcInfo].linking_context.linker_inputs
+        for attr_name in ("deps", "roots")
+        for dep in getattr(ctx.rule.attr, attr_name, [])
+        if CcInfo in dep
+    ]
+    for li in depset(transitive = linker_input_depsets).to_list():
+        if li.additional_inputs and _is_dynamic_only_linker_input(li):
+            direct_files.extend(li.additional_inputs)
+    for attr_name in ("dynamic_deps", "actual"):
+        val = getattr(ctx.rule.attr, attr_name, None)
+        if type(val) == "list":
+            for dep in val:
+                if _DynamicDepAdditionalInputsInfo in dep:
+                    transitive_depsets.append(dep[_DynamicDepAdditionalInputsInfo].files)
+        elif val != None and _DynamicDepAdditionalInputsInfo in val:
+            transitive_depsets.append(val[_DynamicDepAdditionalInputsInfo].files)
+    return [_DynamicDepAdditionalInputsInfo(
+        files = depset(direct = direct_files, transitive = transitive_depsets),
+    )]
+
+_collect_dynamic_dep_additional_inputs_aspect = aspect(
+    implementation = _collect_dynamic_dep_additional_inputs_aspect_impl,
+    attr_aspects = ["dynamic_deps", "actual"],
+    doc = """Collects `additional_inputs` of dynamic-only libraries exported via `CcSharedLibraryInfo`.
+
+    Works around Bazel's `cc_shared_library` dropping `additional_inputs` when copying
+    `precompiled_only_dynamic_libraries` into `CcSharedLibraryInfo.linker_input`.
+    This lives in `build_flags/cc.bzl` rather than a `@rules_cc` vendor patch so it
+    remains compatible with out-of-tree `@fuchsia_rules_common` / Bazel SDK consumers
+    that do not carry Fuchsia's in-tree `@rules_cc` patches; note that it therefore
+    covers only `build_flags`-wrapped targets, not raw `cc_binary` or
+    `cc_shared_library` `dynamic_deps` consumers.
+    """,
+)
+
 def _final_cc_build_flags_impl(ctx):
     # Compute the default build_flags + the target-specific ones first.
     build_flags_infos = []
@@ -155,7 +213,12 @@ def _final_cc_build_flags_impl(ctx):
         else:
             extra_cpp_link_items = []
             extra_cpp_link_flags = []
-        link_inputs = depset(all_link_files)
+        dynamic_dep_additional_inputs = [
+            dep[_DynamicDepAdditionalInputsInfo].files
+            for dep in ctx.attr.existing_dynamic_deps
+            if _DynamicDepAdditionalInputsInfo in dep
+        ]
+        link_inputs = depset(all_link_files, transitive = dynamic_dep_additional_inputs)
         cc_info = CcInfo(linking_context = merged_cc_info.linking_context)
         runfiles = ctx.runfiles().merge_all(runfiles_list)
     else:
@@ -196,11 +259,14 @@ _final_cc_build_flags = rule(
             mandatory = True,
             values = list(BUILD_FLAGS_CC_TARGET_TYPES),
         ),
-        # The three attributes below exist only because cc_shared_library cannot
-        # accept :<name>.final_build_flags in `deps`, requiring manual
-        # link-response-file serialization and deduplication against `deps` and
-        # `dynamic_deps` (see "Supporting `cc_shared_library()` targets" in
-        # build_flags/README.md).
+        # `include_link_deps` and `existing_deps` exist because
+        # cc_shared_library cannot accept :<name>.final_build_flags in `deps`,
+        # requiring manual link-response-file serialization and deduplication
+        # against `deps` and `dynamic_deps` (see "Supporting
+        # `cc_shared_library()` targets" in build_flags/README.md).
+        # `existing_dynamic_deps` is also populated for all linking targets so
+        # `_collect_dynamic_dep_additional_inputs_aspect` stages dynamic-only
+        # stub `additional_inputs` dropped by `cc_shared_library`.
         "include_link_deps": attr.bool(
             doc = "Whether to serialize BuildFlagsInfo.link_deps into extra_cpp_link_items/extra_cpp_link_flags and DefaultInfo.files (for cc_shared_library, where :<name>.final_build_flags cannot be passed in deps).",
             default = False,
@@ -211,8 +277,9 @@ _final_cc_build_flags = rule(
             default = [],
         ),
         "existing_dynamic_deps": attr.label_list(
-            doc = "Existing dynamic_deps on the wrapped cc_shared_library target so manually serialized link_deps do not re-bundle libraries exported via dynamic_deps.",
+            doc = "Existing dynamic_deps on the wrapped linking target so manually serialized link_deps do not re-bundle libraries exported via dynamic_deps, and so additional_inputs of dynamic-only stubs exported by cc_shared_library are staged in the link sandbox.",
             providers = [CcSharedLibraryInfo],
+            aspects = [_collect_dynamic_dep_additional_inputs_aspect],
             default = [],
         ),
         "_use_default_build_flags": attr.label(
@@ -545,6 +612,7 @@ def wrap_cc_macro_args_with_build_flags(
     # Compute the final set of build flags for this target.
     final_build_flags_name = name + ".final_build_flags"
     is_cc_shared_library = (cc_rule_name == "cc_shared_library")
+    dynamic_deps = kwargs.get("dynamic_deps")
     _final_cc_build_flags(
         name = final_build_flags_name,
         build_flags = build_flags,
@@ -552,7 +620,7 @@ def wrap_cc_macro_args_with_build_flags(
         target_type = target_type,
         include_link_deps = is_cc_shared_library,
         existing_deps = (kwargs.get("deps") or []) if is_cc_shared_library else [],
-        existing_dynamic_deps = (kwargs.get("dynamic_deps") or []) if is_cc_shared_library else [],
+        existing_dynamic_deps = [] if (target_type == "cxx_common" or dynamic_deps == None) else dynamic_deps,
         tags = ["manual"],
         testonly = testonly,
     )

@@ -102,6 +102,22 @@ cc_link_stub_from_ifs_file(
 	abi = "ld.ifs"
 }`,
 		},
+		{
+			name: "eager linking with dynamic_link_for_side_effects = True",
+			bazel: `load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
+
+cc_link_stub_from_ifs_file(
+    name = "eager_stub",
+    dynamic_link_for_side_effects = True,
+    ifs_file = "libeager_stub.ifs",
+    system_provided = True,
+)
+`,
+			wantGN: `ifs_shared_library("eager_stub") {
+	dynamic_link_for_side_effects = true
+	abi = "libeager_stub.ifs"
+}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := toSyntaxFile(t, tc.bazel)
