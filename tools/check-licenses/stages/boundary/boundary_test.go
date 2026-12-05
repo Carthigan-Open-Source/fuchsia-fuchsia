@@ -585,4 +585,77 @@ func TestManifestIgnoredWhenAncestorHasReadme(t *testing.T) {
 	if err != nil || r == nil || readmePath != wantCargoToml {
 		t.Errorf("FindProjectReadme(%q) = (%v, %q, %v), want %q", cargoSrcFile, r, readmePath, err, wantCargoToml)
 	}
+
+	// Physical README.fuchsia above a nested manifest exercises the os.Stat path in hasReadmeFile.
+	parentPkgDir := filepath.Join(fuchsiaDir, "third_party", "parent_pkg")
+	subPkgDir := filepath.Join(parentPkgDir, "sub_pkg")
+	if err := os.MkdirAll(subPkgDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	parentReadmePath := filepath.Join(parentPkgDir, "README.fuchsia")
+	if err := os.WriteFile(parentReadmePath, []byte("Name: parent_pkg\nLicense: MIT\nLicense File: LICENSE\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subPkgDir, "Cargo.toml"), []byte("[package]\nname = \"sub_pkg\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	subPkgSrc := filepath.Join(subPkgDir, "lib.rs")
+	if err := os.WriteFile(subPkgSrc, []byte("// rs\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if gotRoot := grouper.ResolveProjectRoot(subPkgSrc); gotRoot != parentPkgDir {
+		t.Errorf("ResolveProjectRoot(%q) = %q, want %q", subPkgSrc, gotRoot, parentPkgDir)
+	}
+	r, readmePath, err = grouper.FindProjectReadme(subPkgSrc)
+	if err != nil || r == nil || readmePath != parentReadmePath {
+		t.Errorf("FindProjectReadme(%q) = (%v, %q, %v), want physical README %q", subPkgSrc, r, readmePath, err, parentReadmePath)
+	}
+
+	// A README.fuchsia on a barrier directory (third_party) must not cause
+	// hasReadmeAncestor to ignore a manifest-only project beneath that barrier.
+	barrierReadmePath := filepath.Join(fuchsiaDir, "third_party", "README.fuchsia")
+	if err := os.WriteFile(barrierReadmePath, []byte("Name: third_party\nLicense: BSD-3-Clause\nLicense File: LICENSE\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if gotRoot := grouper.ResolveProjectRoot(cargoSrcFile); gotRoot != cargoOnlyDir {
+		t.Errorf("ResolveProjectRoot(%q) with barrier README = %q, want %q", cargoSrcFile, gotRoot, cargoOnlyDir)
+	}
+	r, readmePath, err = grouper.FindProjectReadme(cargoSrcFile)
+	if err != nil || r == nil || readmePath != wantCargoToml {
+		t.Errorf("FindProjectReadme(%q) with barrier README = (%v, %q, %v), want %q", cargoSrcFile, r, readmePath, err, wantCargoToml)
+	}
+
+	// A root README.fuchsia at FuchsiaDir must not cause hasReadmeAncestor to
+	// ignore an unbarriered manifest under vendor/ (IsManifestSubpackage only
+	// treats manifests under third_party/ or vendor/ as standalone boundaries).
+	rootReadmePath := filepath.Join(fuchsiaDir, "README.fuchsia")
+	if err := os.WriteFile(rootReadmePath, []byte("Name: fuchsia\nLicense: BSD-3-Clause\nLicense File: LICENSE\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	unbarrieredDir := filepath.Join(fuchsiaDir, "vendor", "unbarriered_pkg")
+	if err := os.MkdirAll(unbarrieredDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	unbarrieredCargo := filepath.Join(unbarrieredDir, "Cargo.toml")
+	if err := os.WriteFile(unbarrieredCargo, []byte("[package]\nname = \"unbarriered_pkg\"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	unbarrieredSrc := filepath.Join(unbarrieredDir, "lib.rs")
+	if err := os.WriteFile(unbarrieredSrc, []byte("// rs\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	unbarrieredGrouper := NewGrouper(
+		fuchsiaDir,
+		Config{
+			BarrierPaths:     map[string]bool{},
+			OutOfTreeReadmes: map[string]string{},
+		},
+	)
+	if gotRoot := unbarrieredGrouper.ResolveProjectRoot(unbarrieredSrc); gotRoot != unbarrieredDir {
+		t.Errorf("ResolveProjectRoot(%q) with root README = %q, want %q", unbarrieredSrc, gotRoot, unbarrieredDir)
+	}
+	r, readmePath, err = unbarrieredGrouper.FindProjectReadme(unbarrieredSrc)
+	if err != nil || r == nil || readmePath != unbarrieredCargo {
+		t.Errorf("FindProjectReadme(%q) with root README = (%v, %q, %v), want %q", unbarrieredSrc, r, readmePath, err, unbarrieredCargo)
+	}
 }
