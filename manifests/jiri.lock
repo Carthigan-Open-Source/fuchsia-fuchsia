@@ -786,13 +786,13 @@
     },
     {
         "package": "fuchsia/tools/jiri/linux-amd64",
-        "version": "git_revision:b5635b48ab01ef03da2280c9077f8a5a9b66844f",
-        "instance_id": "JJiWzLfYmOQqW2ofGgv4ExM6C1yXJhdyqVA6GWdBtGgC"
+        "version": "git_revision:d12f0101c26184df40e71f90c835ab8f033163a3",
+        "instance_id": "okhd05oZqudOQXXIq2RykLN_A-QZndwQcRWe7zSAjGsC"
     },
     {
         "package": "fuchsia/tools/jiri/linux-arm64",
-        "version": "git_revision:b5635b48ab01ef03da2280c9077f8a5a9b66844f",
-        "instance_id": "3KirLEsSmHBuNGfotwXWhA2t-DrcNIHcxYXyabgkypwC"
+        "version": "git_revision:d12f0101c26184df40e71f90c835ab8f033163a3",
+        "instance_id": "wcJONHZKqMwrEuR4fDryVyK6jv6iqPjrw7hDJmqJ0HwC"
     },
     {
         "package": "fuchsia/tools/ninjatrace/linux-amd64",
