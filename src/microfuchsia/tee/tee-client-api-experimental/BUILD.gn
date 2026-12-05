@@ -58,7 +58,7 @@ if (is_fuchsia) {
     visibility = [
       ":*",
       "//src/tee/tee-client-api-experimental:*",
-      "//vendor/*",
+      "//vendor/third_party/*",
     ]
     deps = [ ":tee-client-api-experimental-impl" ]
   }

@@ -39,6 +39,7 @@ _VENDOR_PACKAGES_ALLOWED_IN_FUCHSIA_GIT: tuple[str, ...] = (
     "//vendor/google/sdk",
     "//vendor/google/storage",
     "//vendor/google/tools",
+    "//vendor/third_party",
     # keep-sorted end
 )
 

@@ -51,7 +51,7 @@ fx_cc_shared_library(
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//src/tee/tee-client-api-experimental:__pkg__",
-        "//vendor:__subpackages__",
+        "//vendor/third_party:__subpackages__",
     ],
     deps = [":tee-client-api-experimental-impl"],
 )

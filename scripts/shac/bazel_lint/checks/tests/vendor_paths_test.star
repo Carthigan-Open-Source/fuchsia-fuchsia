@@ -303,6 +303,8 @@ package_group(
         "//vendor/google/storage/...",
         "//vendor/google/tools",
         "//vendor/google/tools/...",
+        "//vendor/third_party",
+        "//vendor/third_party/...",
     ],
 )
 
@@ -325,6 +327,8 @@ ALLOWED_VIS = [
     "//vendor/google/storage:__subpackages__",
     "//vendor/google/tools:__pkg__",
     "//vendor/google/tools:__subpackages__",
+    "//vendor/third_party:__pkg__",
+    "//vendor/third_party:__subpackages__",
 ]
 
 filegroup(
@@ -349,6 +353,8 @@ filegroup(
         "//vendor/google/storage:__subpackages__",
         "//vendor/google/tools:__pkg__",
         "//vendor/google/tools:__subpackages__",
+        "//vendor/third_party:__pkg__",
+        "//vendor/third_party:__subpackages__",
     ],
 )
 
@@ -380,6 +386,8 @@ visibility([
     "//vendor/google/storage/...",
     "//vendor/google/tools",
     "//vendor/google/tools/...",
+    "//vendor/third_party",
+    "//vendor/third_party/...",
 ])
 
 def my_macro(package_path):
