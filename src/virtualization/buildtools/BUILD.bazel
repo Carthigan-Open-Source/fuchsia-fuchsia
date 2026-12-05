@@ -1,0 +1,12 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host:defs.bzl", "cc_binary_host_tool")
+
+package(default_applicable_licenses = ["//:license"])
+
+cc_binary_host_tool(
+    name = "mkromfs",
+    srcs = ["mkromfs.cc"],
+)
