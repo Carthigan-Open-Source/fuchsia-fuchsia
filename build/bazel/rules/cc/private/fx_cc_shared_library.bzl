@@ -41,7 +41,7 @@ def _fx_cc_shared_library_common_impl(
         allow_use_in_gn,
         shared_lib_name,
         deps,
-        linkopts,
+        user_link_flags,
         additional_linker_inputs,
         aspect_hints,
         build_flags,
@@ -88,7 +88,7 @@ def _fx_cc_shared_library_common_impl(
 
     # The following attributes are intentionally not passed to `fx_cc_library()`
     # (named parameters above exclude them from `**kwargs`):
-    # - `linkopts` and `additional_linker_inputs` apply only to linking the `.so`.
+    # - `user_link_flags` and `additional_linker_inputs` apply only to linking the `.so`.
     # - `disable_instrumentation` is rejected above until `fx_cc_library()`
     #   supports it.
     # - `transitive_features` is applied by `fx_cc_shared_library_only()` (when
@@ -131,10 +131,9 @@ def _fx_cc_shared_library_common_impl(
         name = cc_shared_library_name,
         shared_lib_name = shared_lib_name,
         deps = [":" + cc_library_name],
-        # `fx_cc_shared_library_only()` inherits `user_link_flags` from
-        # `cc_shared_library()`; forward `linkopts` and
-        # `additional_linker_inputs` here so they apply to linking the `.so`.
-        user_link_flags = linkopts,
+        # Forward `user_link_flags` and `additional_linker_inputs` here so they
+        # apply only to linking the `.so` (and do not propagate to dependents).
+        user_link_flags = user_link_flags,
         additional_linker_inputs = additional_linker_inputs,
         aspect_hints = cc_shared_library_aspect_hints,
         build_flags = build_flags,
@@ -184,7 +183,7 @@ _FX_CC_SHARED_LIBRARY_COMMON_ATTRS = {
         `-Wl,-soname=<soname>` is automatically passed using the basename
         of `shared_lib_name`.
 
-        Warning: Any `-Wl,-soname=...` flag in `linkopts` or
+        Warning: Any `-Wl,-soname=...` flag in `user_link_flags` or
         `build_flags` will override this default `DT_SONAME` without
         changing the output filename, causing them to mismatch. Use
         `shared_lib_name` rather than `-Wl,-soname=` flags unless a mismatch
@@ -193,10 +192,22 @@ _FX_CC_SHARED_LIBRARY_COMMON_ATTRS = {
         default = "",
         configurable = False,
     ),
+    "user_link_flags": attr.string_list(
+        doc = """Linker flags passed only when linking the shared library (not propagated to dependents).
+
+        Unlike `cc_library()`'s `linkopts`, these flags apply only to linking
+        the `.so` itself and are not propagated via `CcInfo`.
+        """,
+        default = [],
+    ),
     # Static-archive-only attributes from `fx_cc_library()` are not
     # meaningful on shared libraries; `@rules_cc`'s `cc_shared_library()`
     # automatically links its direct `deps` with whole-archive semantics.
     "alwayslink": None,
+    # Suppress `linkopts` in favor of `user_link_flags` to make it explicit
+    # that linker flags apply only to linking the `.so` and do not propagate
+    # to dependents.
+    "linkopts": None,
     "linkstatic": None,
     # `BUILD_FLAGS_CC_MACRO_ATTRS` attributes are already inherited from
     # `fx_cc_library()`.
@@ -221,12 +232,32 @@ fx_cc_shared_library_no_import = macro(
     setting `DT_SONAME` to the basename of `shared_lib_name` (unlike
     `@rules_cc`'s `cc_shared_library()`).
 
-    Linker flags and extra linker inputs (such as version scripts) should be
-    passed via `linkopts` and `additional_linker_inputs`, which are forwarded
-    only to the shared-library link step (as `user_link_flags` and
-    `additional_linker_inputs`, respectively, not to `{name}.cc_library`).
-    `cc_shared_library()`'s `user_link_flags` attribute is not supported; use
-    `linkopts` instead.
+    Linking and dependencies:
+      * Pass linker flags and extra linker inputs (such as version scripts) via
+        `user_link_flags` and `additional_linker_inputs`, which are forwarded
+        only to the shared-library link step (not to `{name}.cc_library` or
+        dependents). `cc_library()`'s `linkopts` is not supported; use
+        `user_link_flags` instead.
+        TODO(https://fxbug.dev/590592070): Consider which (or both) of the
+        linking-related attributes (`user_link_flags` and `linkopts`) should be
+        exposed (`cc_driver_common()` and `bazel2gn` may also need updates
+        depending on this decision).
+      * `cc_shared_library()`'s `dynamic_deps` is not supported because it is
+        unnecessary as long as all (direct and indirect) shared library
+        dependencies are defined with `fx_cc_shared_library()`, which ensures
+        such dependencies are propagated. List direct shared library
+        dependencies in `deps` or `implementation_deps`. Since this macro does
+        not expose `CcInfo`, nothing is re-exported to dependents.
+      * `@rules_cc`'s `cc_shared_library()` links only its direct `deps`
+        (`{name}.cc_library`) with whole-archive semantics, not transitive
+        `deps` or `implementation_deps`. Pass sources directly via `srcs`
+        rather than wrapping a static `fx_cc_library()` with no `srcs` (an
+        existing `fx_cc_library()` wrapped without `srcs` requires
+        `alwayslink = True` or unreferenced objects will be dropped).
+        TODO(https://fxbug.dev/590592070): Consider whether to support wrapping
+        a static library without `srcs` directly.
+      * `implementation_deps` is only used when compiling `{name}.cc_library`
+        (and linking the `.so`).
 
     Use this macro only for shared objects that are referenced as files and
     never depended on via `CcInfo` in C++ `deps` or Rust `link_deps` (such as
@@ -274,12 +305,34 @@ fx_cc_shared_library = macro(
         unstripped `.so`, link stub, and `.ifs` file for `bazel_shared_library()`
         in GN.
 
-    Linker flags and extra linker inputs (such as version scripts) should be
-    passed via `linkopts` and `additional_linker_inputs`, which are forwarded
-    only to `{name}.cc_shared_library` (as `user_link_flags` and
-    `additional_linker_inputs`, respectively, rather than to
-    `{name}.cc_library`). `cc_shared_library()`'s `user_link_flags` attribute is
-    not supported; use `linkopts` instead.
+    Linking and dependencies:
+      * Pass linker flags and extra linker inputs (such as version scripts) via
+        `user_link_flags` and `additional_linker_inputs`, which are forwarded
+        only to `{name}.cc_shared_library` (not to `{name}.cc_library` or
+        dependents via `CcInfo`). `cc_library()`'s `linkopts` is not supported;
+        use `user_link_flags` instead.
+        TODO(https://fxbug.dev/590592070): Consider which (or both) of the
+        linking-related attributes (`user_link_flags` and `linkopts`) should be
+        exposed (`cc_driver_common()` and `bazel2gn` may also need updates
+        depending on this decision).
+      * `cc_shared_library()`'s `dynamic_deps` is not supported because it is
+        unnecessary as long as all (direct and indirect) shared library
+        dependencies are defined with `fx_cc_shared_library()`, which ensures
+        such dependencies are propagated. List direct shared library
+        dependencies in `deps` (re-exported in `CcInfo`) or
+        `implementation_deps` (private to this library's compilation and
+        linking, with runtime `.so`s propagated via
+        `DefaultInfo.default_runfiles`).
+      * `@rules_cc`'s `cc_shared_library()` links only its direct `deps`
+        (`{name}.cc_library`) with whole-archive semantics, not transitive
+        `deps` or `implementation_deps`. Pass sources directly via `srcs`
+        rather than wrapping a static `fx_cc_library()` with no `srcs` (an
+        existing `fx_cc_library()` wrapped without `srcs` requires
+        `alwayslink = True` or unreferenced objects will be dropped).
+        TODO(https://fxbug.dev/590592070): Consider whether to support wrapping
+        a static library without `srcs` directly.
+      * `implementation_deps` is only used when compiling `{name}.cc_library`
+        (and linking the `.so`); it is not exposed in `CcInfo` to dependents.
 
     Toolchain overrides can be specified using `build_flags` and
     `disable_build_flags` (applied to compilation and linking of this library,

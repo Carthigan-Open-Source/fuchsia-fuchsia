@@ -66,7 +66,7 @@ def _fx_cc_shared_library_link_actions_test_impl(ctx):
 
 fx_cc_shared_library_link_actions_test = analysistest.make(
     _fx_cc_shared_library_link_actions_test_impl,
-    doc = "Verifies `linkopts` and `additional_linker_inputs` reach the `CppLink` action of an `fx_cc_shared_library()` or `fx_cc_shared_library_no_import()` target.",
+    doc = "Verifies `user_link_flags` and `additional_linker_inputs` reach the `CppLink` action of an `fx_cc_shared_library()` or `fx_cc_shared_library_no_import()` target.",
     attrs = {
         "expected_link_flag_substrings": attr.string_list(
             doc = "Substrings that must appear in at least one `CppLink` argv element.",

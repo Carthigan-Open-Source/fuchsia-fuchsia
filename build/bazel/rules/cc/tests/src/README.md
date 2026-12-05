@@ -13,7 +13,7 @@ directory exercises cross-package header and `includes` propagation across
   defined with `private:fx_cc_shared_library.bzl`, exercising `srcs` (including
   an internal header and a separate unreferenced translation unit), `hdrs`,
   `includes`, `defines`, `local_defines`, `build_flags`, a linker version
-  script via `linkopts` and `additional_linker_inputs`, `allow_use_in_gn = True`,
+  script via `user_link_flags` and `additional_linker_inputs`, `allow_use_in_gn = True`,
   public `deps`, and private `implementation_deps`.
 * [`fx_shlib_consumer/`](./fx_shlib_consumer/): Executable (`fx_cc_binary`) that
   depends on `fx_shlib` and calls its exported, unreferenced-TU, and inline

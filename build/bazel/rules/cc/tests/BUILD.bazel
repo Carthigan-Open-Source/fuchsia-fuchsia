@@ -71,6 +71,7 @@ fx_cc_shared_library(
 fx_cc_shared_library_no_import(
     name = "test_no_import_shared_library",
     shared_lib_name = "libtest_no_import_shlib.so",
+    user_link_flags = ["-Wl,-z,defs"],
 )
 
 fx_cc_shared_library_only(
@@ -327,6 +328,13 @@ fx_cc_shared_library_link_actions_test(
     target_under_test = "//build/bazel/rules/cc/tests/src/fx_shlib",
 )
 
+fx_cc_shared_library_link_actions_test(
+    name = "no_import_shlib_link_actions_test",
+    expected_link_flag_substrings = ["-Wl,-z,defs"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_no_import_shared_library",
+)
+
 # Analysis tests to be run in the Fuchsia configuration.
 test_suite(
     name = "analysis_tests",
@@ -336,6 +344,7 @@ test_suite(
         ":fx_shlib_link_actions_test",
         ":headers_overlap_propagation_test",
         ":no_import_shlib_info_test",
+        ":no_import_shlib_link_actions_test",
         ":platform_overlap_propagation_test",
         ":raw_cc_import_dep_shlib_info_test",
         ":subdir_fx_shlib_info_test",

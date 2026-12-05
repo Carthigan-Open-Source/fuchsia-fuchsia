@@ -40,8 +40,8 @@ fx_cc_shared_library(
     defines = ["FX_SHLIB_PUBLIC_DEFINE=10"],
     implementation_deps = ["//build/bazel/rules/cc/tests/src/mid_shlib"],
     includes = ["include"],
-    linkopts = ["-Wl,--version-script=$(execpath fx_shlib.ld)"],
     local_defines = ["FX_SHLIB_LOCAL_DEFINE=20"],
+    user_link_flags = ["-Wl,--version-script=$(execpath fx_shlib.ld)"],
     visibility = ["//build/bazel/rules/cc/tests:__subpackages__"],
     deps = [
         "//build/bazel/rules/cc/tests/src/shared_lib",

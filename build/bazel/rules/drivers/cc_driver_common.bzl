@@ -48,7 +48,7 @@ def _cc_driver_common_impl(
         additional_linker_inputs = [linker_script] + (
             additional_linker_inputs if additional_linker_inputs != None else []
         ),
-        linkopts = [
+        user_link_flags = [
             "-Wl,--version-script=$(execpath {})".format(linker_script),
         ] + (linkopts if linkopts != None else []),
         tags = shlib_tags,
@@ -100,6 +100,13 @@ cc_driver_common = macro(
             mandatory = True,
             configurable = False,
         ),
+        # Keep existing driver API using `linkopts` until the
+        # `fx_cc_shared_library*()` linking attribute decision is made.
+        "linkopts": attr.string_list(
+            doc = "Additional linker flags when linking the driver shared library.",
+            default = [],
+        ),
+        "user_link_flags": None,
         # Not used for drivers.
         "public_configs": None,
         # Set internally.
