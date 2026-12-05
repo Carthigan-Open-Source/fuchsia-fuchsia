@@ -429,8 +429,7 @@ group("bootstrap_eng") {
 }
 
 group("hrtimer-ctl") {
-  deps =
-      [ "//bundles/assembly/bazel_inputs/src/devices/hrtimer/bin:hrtimer-ctl" ]
+  deps = []
 }
 
 fuchsia_package("bootstrap_eng.bootfs_files_package") {
