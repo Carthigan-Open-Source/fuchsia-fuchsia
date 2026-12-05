@@ -58,6 +58,7 @@ rustc_test(
     crate = ":remote_volume",
     edition = "2024",
     deps = [
+        "//sdk/fidl/fuchsia.fs:fuchsia.fs_rust",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",
         "//src/memory/attribution/refaults_vmo",

@@ -384,6 +384,14 @@ enum NodeKind {
 }
 
 impl NodeKind {
+    fn store(&self) -> &Arc<RemoteObjectStore> {
+        match self {
+            Self::Directory(dir) => dir.store(),
+            Self::File(file) => file.store(),
+            Self::Symlink(symlink) => symlink.store(),
+        }
+    }
+
     fn get_attributes(
         &self,
         query: fio::NodeAttributesQuery,
@@ -548,9 +556,19 @@ impl SyncIo for LocalFxIo {
         Err(zx::Status::NOT_SUPPORTED)
     }
 
+    /// Asks Fxfs with `RemoteVolume.QueryFilesystem`, because the volume's space accounting lives
+    /// in Fxfs's allocator, which the client can't see. Every node in the volume returns the same
+    /// information. Blocks until Fxfs replies.
     fn query_filesystem(&self) -> Result<fio::FilesystemInfo, zx::Status> {
-        // TODO(https://fxbug.dev/570053552): Implement query_filesystem for remote volumes.
-        Err(zx::Status::NOT_SUPPORTED)
+        self.kind
+            .store()
+            .remote_volume
+            .query_filesystem(zx::MonotonicInstant::INFINITE)
+            .map_err(|error| {
+                log::warn!("RemoteVolume.QueryFilesystem failed: {error:?}");
+                zx::Status::IO
+            })?
+            .map_err(zx::Status::err_from_raw)
     }
 
     fn open<F: Factory<Self>>(
@@ -796,8 +814,11 @@ mod tests {
         corrupt_readdir_volume, large_file_contents, many_dir_deleted_names, many_dir_names,
         multi_layer_readdir_volume,
     };
+    use fidl_fuchsia_fxfs as ffxfs;
     use fidl_fuchsia_io as fio;
+    use fuchsia_async as fasync;
     use fuchsia_async::LocalExecutor;
+    use futures::StreamExt;
     use futures::executor::block_on;
     use fxfs::errors::FxfsError;
     use fxfs::filesystem::{Filesystem, SyncOptions};
@@ -1077,13 +1098,6 @@ mod tests {
         let err =
             block_on(store.get_fscrypt_key(root_id)).err().expect("get_fscrypt_key should fail");
         assert!(FxfsError::NotSupported.matches(&err));
-    }
-
-    #[fuchsia::test]
-    fn unimplemented_op_returns_not_supported() {
-        let test_volume = TestVolume::new();
-        let root = test_volume.volume().root();
-        assert_eq!(root.query_filesystem().err(), Some(zx::Status::NOT_SUPPORTED));
     }
 
     #[fuchsia::test]
@@ -3405,5 +3419,100 @@ mod tests {
             opened.attributes().unwrap().immutable_attributes.id,
             Some(test_volume.file_object_id()),
         );
+    }
+
+    #[fuchsia::test]
+    fn query_filesystem() {
+        let test_volume = TestVolume::new();
+        let root = test_volume.volume().root();
+        let info = root.query_filesystem().expect("query_filesystem failed");
+        // Starnix reads the type to decide whether to use node IDs as inode numbers and whether
+        // directories can be casefolded.
+        assert_eq!(info.fs_type, fidl_fuchsia_fs::VfsType::Fxfs.into_primitive());
+        assert_eq!(
+            u64::from(info.block_size),
+            test_volume.volume().store.filesystem.block_size().get()
+        );
+        assert_eq!(info.max_filename_size, fio::MAX_NAME_LENGTH as u32);
+        assert_ne!(info.fs_id, 0);
+        let name: Vec<u8> = info.name.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+        assert_eq!(name, b"fxfs");
+        assert!(info.used_bytes > 0, "{info:?}");
+        assert!(info.used_bytes <= info.total_bytes, "{info:?}");
+        assert!(info.used_nodes > 0, "{info:?}");
+        assert!(info.used_nodes <= info.total_nodes, "{info:?}");
+
+        // Nothing modifies the volume, so every node reports the same information.
+        for path in [SUBDIR_PATH, FILE_PATH, SYMLINK_PATH] {
+            let opened = open(&root, path).expect("open failed");
+            assert_eq!(opened.io().query_filesystem(), Ok(info), "{path}");
+        }
+    }
+
+    fn node_with_remote_volume(
+        client_end: fidl::endpoints::ClientEnd<ffxfs::RemoteVolumeMarker>,
+    ) -> LocalFxIo {
+        let filesystem = super::RemoteFilesystem::new(storage_units::BlockSize::SIZE_4KIB);
+        let store = super::RemoteObjectStore::new(
+            filesystem,
+            1,
+            ffxfs::LayerSet { layers: vec![] },
+            client_end,
+        )
+        .expect("RemoteObjectStore::new failed");
+        LocalFxIo { kind: super::NodeKind::Symlink(super::RemoteSymlink::new(store, 3)) }
+    }
+
+    #[fuchsia::test]
+    fn query_filesystem_without_fxfs_returns_io() {
+        let (client_end, server_end) =
+            fidl::endpoints::create_endpoints::<ffxfs::RemoteVolumeMarker>();
+        drop(server_end);
+        let node = node_with_remote_volume(client_end);
+        assert_eq!(node.query_filesystem(), Err(zx::Status::IO));
+    }
+
+    #[fuchsia::test]
+    fn query_filesystem_forwards_info_and_errors() {
+        let mut expected_name = [0i8; fio::MAX_FS_NAME_BUFFER as usize];
+        for (dst, &src) in expected_name.iter_mut().zip(b"fxfs".iter()) {
+            *dst = src as i8;
+        }
+        let expected_info = fio::FilesystemInfo {
+            total_bytes: 111,
+            used_bytes: 22,
+            total_nodes: 333,
+            used_nodes: 44,
+            free_shared_pool_bytes: 55,
+            fs_id: 666,
+            block_size: 4096,
+            max_filename_size: 255,
+            fs_type: fidl_fuchsia_fs::VfsType::Fxfs.into_primitive(),
+            padding: 0,
+            name: expected_name,
+        };
+
+        let (client_end, server_end) =
+            fidl::endpoints::create_endpoints::<ffxfs::RemoteVolumeMarker>();
+        let server_thread = std::thread::spawn(move || {
+            fasync::LocalExecutor::default().run_singlethreaded(async move {
+                let mut stream = server_end.into_stream();
+                if let Some(Ok(ffxfs::RemoteVolumeRequest::QueryFilesystem { responder })) =
+                    stream.next().await
+                {
+                    responder.send(Ok(&expected_info)).unwrap();
+                }
+                if let Some(Ok(ffxfs::RemoteVolumeRequest::QueryFilesystem { responder })) =
+                    stream.next().await
+                {
+                    responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw())).unwrap();
+                }
+            });
+        });
+
+        let node = node_with_remote_volume(client_end);
+        assert_eq!(node.query_filesystem(), Ok(expected_info));
+        assert_eq!(node.query_filesystem(), Err(zx::Status::NOT_SUPPORTED));
+        server_thread.join().unwrap();
     }
 }

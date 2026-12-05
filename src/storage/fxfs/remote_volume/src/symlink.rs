@@ -37,6 +37,10 @@ impl RemoteSymlink {
         })
     }
 
+    pub fn store(&self) -> &Arc<RemoteObjectStore> {
+        self.handle.owner()
+    }
+
     /// Returns the target, like the local-only `StoreObjectHandle::read_symlink`.
     pub fn target(&self) -> Result<Vec<u8>, Error> {
         let _guard = self.handle.store().read_lock(self.handle.object_id());

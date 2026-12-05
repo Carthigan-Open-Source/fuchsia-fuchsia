@@ -52,6 +52,10 @@ impl RemoteFile {
         }))
     }
 
+    pub fn store(&self) -> &Arc<RemoteObjectStore> {
+        self.handle.owner()
+    }
+
     /// Reads up to `max` bytes at `offset`. Like `RemoteIo::read_partial`, the result is at EOF if
     /// it's shorter than `max`.
     pub fn read_partial(&self, offset: u64, max: usize) -> Result<(Vec<u8>, bool), zx::Status> {

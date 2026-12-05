@@ -98,6 +98,10 @@ impl RemoteDirectory {
         Ok(Arc::new(Self { directory: block_on(Directory::open(store, object_id))? }))
     }
 
+    pub fn store(&self) -> &Arc<RemoteObjectStore> {
+        self.directory.owner()
+    }
+
     fn lookup_directory(&self, name: &str) -> Result<Arc<Self>, Error> {
         let store = self.directory.owner();
         let _guard = store.read_lock(self.directory.object_id());
