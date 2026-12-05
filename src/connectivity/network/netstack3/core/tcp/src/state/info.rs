@@ -252,6 +252,7 @@ impl<I: Instant> TcpSocketInfo<I> {
                 device_mss: _,
                 default_mss: _,
                 user_timeout: _,
+                rcv_wnd_scale: _,
             }) => {
                 (netstack3_base::TcpSocketState::Listen, SendInfo::default(), RecvInfo::default())
             }
@@ -424,6 +425,7 @@ mod tests {
             device_mss: Mss::new(1460).unwrap(),
             default_mss: Mss::new(536).unwrap(),
             user_timeout: None,
+            rcv_wnd_scale: WindowScale::default(),
         });
 
         let counters = TcpCountersWithSocketInner::new_for_test(5, 10, 20);

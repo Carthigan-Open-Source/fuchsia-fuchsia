@@ -61,7 +61,7 @@ use netstack3_base::{
     ReferenceNotifiers, ReferenceNotifiersExt as _, RemoveResourceResultWithContext,
     ResourceCounterContext as _, RngContext, Segment, SeqNum, SettingsContext,
     SocketDiagnosticsSeed, StrongDeviceIdentifier, TimerBindingsTypes, TimerContext,
-    TxMetadataBindingsTypes, WeakDeviceIdentifier, ZonedAddressError,
+    TxMetadataBindingsTypes, WeakDeviceIdentifier, WindowScale, ZonedAddressError,
 };
 use netstack3_filter::{
     DynTransportSerializer, FilterIpExt, SocketOpsFilterBindingContext, TransportTuple, Tuple,
@@ -5114,13 +5114,21 @@ enum SendBufferSize {}
 enum ReceiveBufferSize {}
 
 trait AccessBufferSize<R, S> {
-    fn set_buffer_size(buffers: BuffersRefMut<'_, R, S>, new_size: usize);
+    fn set_buffer_size(
+        buffers: BuffersRefMut<'_, R, S>,
+        rcv_wnd_scale: Option<WindowScale>,
+        new_size: usize,
+    );
     fn get_buffer_size(buffers: BuffersRefMut<'_, R, S>) -> Option<usize>;
     fn allowed_range(settings: &TcpSettings) -> (usize, usize);
 }
 
 impl<R: Buffer, S: Buffer> AccessBufferSize<R, S> for SendBufferSize {
-    fn set_buffer_size(buffers: BuffersRefMut<'_, R, S>, new_size: usize) {
+    fn set_buffer_size(
+        buffers: BuffersRefMut<'_, R, S>,
+        _rcv_wnd_scale: Option<WindowScale>,
+        new_size: usize,
+    ) {
         match buffers {
             BuffersRefMut::NoBuffers | BuffersRefMut::RecvOnly { .. } => {}
             BuffersRefMut::Both { send, recv: _ } | BuffersRefMut::SendOnly(send) => {
@@ -5146,7 +5154,15 @@ impl<R: Buffer, S: Buffer> AccessBufferSize<R, S> for SendBufferSize {
 }
 
 impl<R: Buffer, S: Buffer> AccessBufferSize<R, S> for ReceiveBufferSize {
-    fn set_buffer_size(buffers: BuffersRefMut<'_, R, S>, new_size: usize) {
+    fn set_buffer_size(
+        buffers: BuffersRefMut<'_, R, S>,
+        rcv_wnd_scale: Option<WindowScale>,
+        new_size: usize,
+    ) {
+        // Never shrink a connected socket's receive buffer below one scaled
+        // window unit (`1 << rcv_wnd_scale`), or an empty buffer would
+        // quantize to a zero advertised window and stall the connection.
+        let new_size = rcv_wnd_scale.map_or(new_size, |scale| new_size.max(1usize << scale.get()));
         match buffers {
             BuffersRefMut::NoBuffers | BuffersRefMut::SendOnly(_) => {}
             BuffersRefMut::Both { recv, send: _ } | BuffersRefMut::RecvOnly(recv) => {
@@ -5171,10 +5187,10 @@ impl<R: Buffer, S: Buffer> AccessBufferSize<R, S> for ReceiveBufferSize {
     }
 }
 
-fn get_buffers_mut<I, CC, BC>(
+fn get_buffers_mut_and_rcv_wnd_scale<I, CC, BC>(
     state: &mut TcpSocketState<I, CC::WeakDeviceId, BC>,
     converter: MaybeDualStack<CC::DualStackConverter, CC::SingleStackConverter>,
-) -> BuffersRefMut<'_, BC::ReceiveBuffer, BC::SendBuffer>
+) -> (BuffersRefMut<'_, BC::ReceiveBuffer, BC::SendBuffer>, Option<WindowScale>)
 where
     I: DualStackIpExt,
     CC: TcpContext<I, BC>,
@@ -5184,7 +5200,7 @@ where
         TcpSocketStateInner::Unbound(Unbound { buffer_sizes, .. })
         | TcpSocketStateInner::Bound(BoundState { buffer_sizes, .. })
         | TcpSocketStateInner::Listener(Listener { buffer_sizes, .. }) => {
-            BuffersRefMut::Sizes(buffer_sizes)
+            (BuffersRefMut::Sizes(buffer_sizes), None)
         }
         TcpSocketStateInner::Connected { conn, .. } => {
             let state = match converter {
@@ -5197,9 +5213,24 @@ where
                     EitherStack::OtherStack((conn, _addr)) => &mut conn.state,
                 },
             };
-            state.buffers_mut()
+            let rcv_wnd_scale = state.rcv_wnd_scale();
+            (state.buffers_mut(), rcv_wnd_scale)
         }
     }
+}
+
+fn get_buffers_mut<I, CC, BC>(
+    state: &mut TcpSocketState<I, CC::WeakDeviceId, BC>,
+    converter: MaybeDualStack<CC::DualStackConverter, CC::SingleStackConverter>,
+) -> BuffersRefMut<'_, BC::ReceiveBuffer, BC::SendBuffer>
+where
+    I: DualStackIpExt,
+    CC: TcpContext<I, BC>,
+    BC: TcpBindingsContext<CC::DeviceId>,
+{
+    let (buffers, _rcv_wnd_scale) =
+        get_buffers_mut_and_rcv_wnd_scale::<I, CC, BC>(state, converter);
+    buffers
 }
 
 fn set_buffer_size<
@@ -5216,7 +5247,9 @@ fn set_buffer_size<
     let (min, max) = Which::allowed_range(&*bindings_ctx.settings());
     let size = size.clamp(min, max);
     core_ctx.with_socket_mut_and_converter(id, |state, converter| {
-        Which::set_buffer_size(get_buffers_mut::<I, CC, BC>(state, converter), size)
+        let (buffers, rcv_wnd_scale) =
+            get_buffers_mut_and_rcv_wnd_scale::<I, CC, BC>(state, converter);
+        Which::set_buffer_size(buffers, rcv_wnd_scale, size)
     })
 }
 
@@ -5653,6 +5686,7 @@ where
     // No more errors can occur after here, because we're taking active_open
     // buffers out. Use a closure to guard against bad evolution.
     let active_open = active_open.take();
+    let max_receive_buffer_size = bindings_ctx.settings().receive_buffer.max();
     Ok((move || {
         let (syn_sent, syn) = Closed::<Initial>::connect(
             isn,
@@ -5660,6 +5694,7 @@ where
             now,
             active_open,
             buffer_sizes,
+            max_receive_buffer_size,
             mss,
             Mss::default::<WireI>(),
             socket_options,
@@ -5979,7 +6014,7 @@ mod tests {
         Icmpv4ErrorCode, Icmpv6ErrorCode, Instant as _, InstantContext, LinkDevice, Mark,
         MarkDomain, MatcherBindingsTypes, Mms, MssSizeLimiters, NetworkSerializationContext,
         ReferenceNotifiers, ResourceCounterContext, StrongDeviceIdentifier, Uninstantiable,
-        UninstantiableWrapper,
+        UninstantiableWrapper, WindowSize,
     };
     use netstack3_filter::testutil::NoOpSocketOpsFilter;
     use netstack3_filter::{SocketOpsFilter, TransportPacketSerializer, Tuple};
@@ -8895,6 +8930,39 @@ mod tests {
     }
 
     #[ip_test(I)]
+    fn clamp_connected_receive_buffer_size_to_window_scale_quantum<I: TcpTestIpExt>()
+    where
+        TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<
+                I,
+                TcpBindingsCtx<FakeDeviceId>,
+                SingleStackConverter = I::SingleStackConverter,
+                DualStackConverter = I::DualStackConverter,
+            > + TcpContext<I::OtherVersion, TcpBindingsCtx<FakeDeviceId>>,
+    {
+        set_logger_for_test();
+        let mut ctx = TcpCtx::with_core_ctx(TcpCoreCtx::new::<I>(
+            I::TEST_ADDRS.local_ip,
+            I::TEST_ADDRS.remote_ip,
+        ));
+        let (min, max) =
+            SettingsContext::<TcpSettings>::settings(&ctx.bindings_ctx).receive_buffer.min_max();
+        let mut api = ctx.tcp_api::<I>();
+        let socket = api.create(Default::default());
+        let initial = api.receive_buffer_size(&socket).unwrap();
+        let scale = BufferSizes { send: 0, receive: initial }.rwnd_scale(max);
+        let quantum = 1usize << scale.get();
+        // Verify the test exercises the case where the negotiated window scale
+        // quantum exceeds `receive_buffer.min()`.
+        assert!(quantum > min.get());
+
+        // Enter SynSent (where `rcv_wnd_scale` has been sent in the SYN).
+        api.connect(&socket, Some(ZonedAddr::Unzoned(I::TEST_ADDRS.remote_ip)), PORT_1)
+            .expect("connect succeeds");
+        api.set_receive_buffer_size(&socket, min.get());
+        assert_eq!(api.receive_buffer_size(&socket), Some(quantum));
+    }
+
+    #[ip_test(I)]
     fn set_reuseaddr_unbound<I: TcpTestIpExt>()
     where
         TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>:
@@ -10670,11 +10738,22 @@ mod tests {
             0.0,
         );
 
-        let accepted_rcv_bufsize = net
-            .with_context(REMOTE, |ctx| ctx.tcp_api::<I>().receive_buffer_size(&accepted).unwrap());
+        let (accepted_rcv_bufsize, rcv_wnd_scale) = net.with_context(REMOTE, |ctx| {
+            let bufsize = ctx.tcp_api::<I>().receive_buffer_size(&accepted).unwrap();
+            let max_rcv =
+                SettingsContext::<TcpSettings>::settings(&ctx.bindings_ctx).receive_buffer.max();
+            let scale = BufferSizes { send: 0, receive: bufsize }.rwnd_scale(max_rcv);
+            (bufsize, scale)
+        });
+        // Account for window scale quantization: the receiver can only
+        // advertise a multiple of `1 << rcv_wnd_scale`, so once the remaining
+        // space falls below `1 << rcv_wnd_scale` the advertised window reaches
+        // zero.
+        let advertised_rcv_wnd = WindowSize::new(accepted_rcv_bufsize).unwrap() >> rcv_wnd_scale;
+        let fillable_rcv_window = usize::from(advertised_rcv_wnd << rcv_wnd_scale);
 
-        // Send enough data to the server to fill up its receive buffer.
-        client_snd_end.lock().extend(core::iter::repeat(0xAB).take(accepted_rcv_bufsize));
+        // Send enough data to the server to fill up its advertised receive window.
+        client_snd_end.lock().extend(core::iter::repeat(0xAB).take(fillable_rcv_window));
         net.with_context(LOCAL, |ctx| {
             ctx.tcp_api().do_send(&client);
         });
@@ -10713,7 +10792,7 @@ mod tests {
                     })
                 })
                 .unwrap();
-            assert_eq!(nread, accepted_rcv_bufsize);
+            assert_eq!(nread, fillable_rcv_window);
 
             // The server sends a window update because the window went from 0 to
             // larger than MSS.
@@ -10787,7 +10866,7 @@ mod tests {
                     // is being sent or ACKed.
                     assert_eq!(packet_seq, u32::from(server_snd_max));
                     assert_eq!(packet_ack, u32::from(server_acknum));
-                    assert_eq!(window_size, 65535);
+                    assert_eq!(window_size, u16::from(advertised_rcv_wnd));
                     assert_eq!(body_len, 0);
 
                     Some((meta, frame))

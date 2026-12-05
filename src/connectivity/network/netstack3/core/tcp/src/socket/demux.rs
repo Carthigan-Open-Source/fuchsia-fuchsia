@@ -1185,10 +1185,12 @@ where
     let Some(device_mss) = Mss::from_mms(device_mms) else {
         return ListenerIncomingSegmentDisposition::FoundSocket;
     };
+    let max_receive_buffer_size = bindings_ctx.settings().receive_buffer.max();
     let mut state = State::Listen(Closed::<Initial>::listen(
         isn,
         timestamp_offset,
         buffer_sizes.clone(),
+        max_receive_buffer_size,
         device_mss,
         Mss::default::<WireI>(),
         &socket_options,

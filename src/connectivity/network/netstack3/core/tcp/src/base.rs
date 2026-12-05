@@ -4,7 +4,7 @@
 
 //! The Transmission Control Protocol (TCP).
 
-use core::num::NonZeroU8;
+use core::num::{NonZeroU8, NonZeroUsize};
 use core::time::Duration;
 
 use derivative::Derivative;
@@ -12,7 +12,7 @@ use net_types::SpecifiedAddr;
 use net_types::ip::{GenericOverIp, Ip, IpVersion, Ipv4, Ipv6, Mtu};
 use netstack3_base::{
     ChecksumOffloadResult, IcmpErrorCode, Icmpv4ErrorCode, Icmpv6ErrorCode, IpExt, Marks, Mms, Mss,
-    UnscaledWindowSize, WeakDeviceIdentifier, WindowSize,
+    UnscaledWindowSize, WeakDeviceIdentifier, WindowScale, WindowSize,
 };
 use netstack3_ip::path_mtu;
 use netstack3_ip::socket::{RouteResolutionOptions, SendOptions};
@@ -290,6 +290,25 @@ impl BufferSizes {
     pub(crate) fn rwnd(&self) -> WindowSize {
         let Self { send: _, receive } = *self;
         WindowSize::new(receive).unwrap_or(WindowSize::MAX)
+    }
+
+    /// Computes the receive window scale needed to express receive buffer
+    /// growth up to `max_receive_buffer_size` (or the initial receive buffer
+    /// size, if larger), bounded so that `1 << scale <= self.receive` when
+    /// `self.receive > 0`.
+    ///
+    /// Bounding the scale by `self.receive` ensures that an empty receive
+    /// buffer never quantizes to a zero scaled window
+    /// (`self.receive >> scale == 0`).
+    pub(crate) fn rwnd_scale(&self, max_receive_buffer_size: NonZeroUsize) -> WindowScale {
+        let Self { send: _, receive } = *self;
+        let desired = WindowSize::new(receive.max(max_receive_buffer_size.get()))
+            .unwrap_or(WindowSize::MAX)
+            .scale();
+        let max_for_initial = receive.checked_ilog2().map_or(WindowScale::ZERO, |bits| {
+            u8::try_from(bits).ok().and_then(WindowScale::new).unwrap_or(WindowScale::MAX)
+        });
+        if desired.get() <= max_for_initial.get() { desired } else { max_for_initial }
     }
 
     pub(crate) fn rwnd_unscaled(&self) -> UnscaledWindowSize {
