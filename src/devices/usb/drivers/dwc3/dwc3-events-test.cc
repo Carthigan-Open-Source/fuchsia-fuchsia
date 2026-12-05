@@ -711,4 +711,52 @@ TEST_F(Dwc3EventsTest, HandleOverflowAndErraticErrorEventsRecordMetrics) {
   TearDownAndPowerOffDriver();
 }
 
+TEST_F(Dwc3EventsTest, FailedCmdCmpltEventDoesNotDoubleCountOrDispatchTransferState) {
+  SetUpAndPowerOnDriver();
+
+  auto ep0_dependxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+  dut_.RunInEnvironmentTypeContext([ep0_dependxfer_count](Environment& env) {
+    auto& reg = env.reg_region()[DEPCMD::Get(0).addr()];
+    reg.SetReadCallback([]() -> uint32_t { return 0; });
+    reg.SetWriteCallback([ep0_dependxfer_count](uint64_t val) {
+      if (DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val)).CMDTYP() == DEPCMD::DEPENDXFER) {
+        ep0_dependxfer_count->fetch_add(1);
+      }
+    });
+  });
+
+  // Construct DEPEVT_CMD_CMPLT events with non-zero status (bit 12..15 = 1).
+  auto make_cmd_cmplt = [](uint8_t ep_num, uint32_t cmd_type, uint32_t status, uint32_t rsrc_id) {
+    return ((ep_num & 0x1fu) << 1u) | (DEPEVT_CMD_CMPLT << 6u) | ((status & 0xfu) << 12u) |
+           ((rsrc_id & 0x7fu) << 16u) | ((cmd_type & 0xfu) << 24u);
+  };
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::SetControllerStarted(drv, true);
+
+    // 1. Failed DEPSTRTXFER completion on EP0 OUT (idle after synchronous rollback):
+    // must NOT increment command_failures a second time or issue a spurious DEPENDXFER.
+    Dwc3TestHelper::SetEpTransferState(drv, 0, Dwc3TestHelper::TransferState::kIdle);
+    const uint64_t ep0_failures_before = Dwc3TestHelper::GetEpCommandFailures(drv, 0);
+    Dwc3TestHelper::HandleEvent(drv, make_cmd_cmplt(0, DEPCMD::DEPSTRTXFER, /*status=*/1, 0));
+    EXPECT_EQ(Dwc3TestHelper::GetEpCommandFailures(drv, 0), ep0_failures_before);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), Dwc3TestHelper::TransferState::kIdle);
+
+    // 2. Failed DEPENDXFER completion on a user EP that is currently kCanceling:
+    // must NOT increment command_failures or prematurely end the active cancellation.
+    auto* uep = Dwc3TestHelper::GetUserEndpoint(drv, 2);
+    ASSERT_NE(uep, nullptr);
+    uep->ep.transfer_state = Endpoint::TransferState::kCanceling;
+    const uint64_t ep2_failures_before = uep->ep.command_failures;
+    Dwc3TestHelper::HandleEvent(drv, make_cmd_cmplt(2, DEPCMD::DEPENDXFER, /*status=*/1, 0));
+    EXPECT_EQ(uep->ep.command_failures, ep2_failures_before);
+    EXPECT_EQ(uep->ep.transfer_state, Endpoint::TransferState::kCanceling);
+    uep->ep.transfer_state = Endpoint::TransferState::kIdle;
+  });
+  EXPECT_EQ(ep0_dependxfer_count->load(), 0u);
+
+  TearDownAndPowerOffDriver();
+}
+
 }  // namespace dwc3

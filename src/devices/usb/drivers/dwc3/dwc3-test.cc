@@ -22,6 +22,7 @@
 #include <lib/inspect/cpp/reader.h>
 #include <lib/sync/cpp/completion.h>
 
+#include <array>
 #include <atomic>
 #include <initializer_list>
 #include <optional>
@@ -3658,6 +3659,613 @@ TEST_F(UnmanagedTestFixture, ConnectionWatcherTransientDomainErrorThenPeerClosed
   EXPECT_EQ(DCTL::Get().FromValue(Read_DCTL()).RUN_STOP(), 0u);
   dut_.RunInDriverContext(
       [](Dwc3& drv) { EXPECT_FALSE(Dwc3TestHelper::IsPeripheralStarted(drv)); });
+
+  EXPECT_OK(dut_.StopDriver().status_value());
+}
+
+TEST_F(UnmanagedTestFixture, StartPeripheralModeRefusesRunStopWhenEp0StartTransferFails) {
+  struct ProbeState {
+    std::atomic<uint32_t> run_stop_set_count{0};
+    std::atomic<uint32_t> csftrst_count{0};
+    std::atomic<uint32_t> ep0_start_xfer_count{0};
+    std::atomic<uint32_t> last_ep0_cmdtyp{0};
+    std::array<std::atomic<uint32_t>, 4> csftrst_at_attempt{};
+  };
+  auto state = std::make_shared<ProbeState>();
+
+  auto cleanup_dctl = fit::defer([this]() {
+    dut_.RunInEnvironmentTypeContext([this](Environment& env) {
+      env.reg_region()[DCTL::Get().addr()].SetWriteCallback(
+          [this](uint64_t val) { Write_DCTL(static_cast<uint32_t>(val)); });
+    });
+  });
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+
+  dut_.RunInEnvironmentTypeContext([this, state](Environment& env) {
+    env.usb_phy().set_connection_status_observer_called(true);
+    env.reg_region()[DCTL::Get().addr()].SetWriteCallback([this, state](uint64_t val) {
+      const auto dctl = DCTL::Get().FromValue(static_cast<uint32_t>(val));
+      if (dctl.RUN_STOP() == 1) {
+        state->run_stop_set_count.fetch_add(1);
+      }
+      if (dctl.CSFTRST() == 1) {
+        state->csftrst_count.fetch_add(1);
+      }
+      Write_DCTL(static_cast<uint32_t>(val));
+    });
+    env.reg_region()[DEPCMD::Get(0).addr()].SetWriteCallback([state](uint64_t val) {
+      const auto cmd = DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val));
+      state->last_ep0_cmdtyp.store(cmd.CMDTYP());
+      if (cmd.CMDTYP() == DEPCMD::DEPSTRTXFER) {
+        const uint32_t attempt = state->ep0_start_xfer_count.fetch_add(1);
+        if (attempt < state->csftrst_at_attempt.size()) {
+          state->csftrst_at_attempt[attempt].store(state->csftrst_count.load());
+        }
+      }
+    });
+    env.reg_region()[DEPCMD::Get(0).addr()].SetReadCallback([state]() -> uint32_t {
+      if (state->last_ep0_cmdtyp.load() == DEPCMD::DEPSTRTXFER) {
+        return DEPCMD::Get(0).FromValue(0).set_CMDACT(0).set_CMDSTATUS(1).reg_value();
+      }
+      return 0;
+    });
+  });
+
+  ASSERT_OK(StartDriverWithoutPlatformExtension());
+  dut_.runtime().RunUntilIdle();
+  WaitForPhy();
+
+  // Order 1: PHY connect arrives first, then StartController() triggers
+  // StartPeripheralModeWithRetry.
+  dut_.RunInEnvironmentTypeContext([](Environment& env) {
+    env.usb_phy().completion()->Reset();
+    env.usb_phy().TriggerConnection(true);
+  });
+  dut_.runtime().RunUntilIdle();
+  WaitForPhy();
+  dut_.runtime().RunUntil([&]() {
+    size_t reports = 0;
+    dut_.RunInEnvironmentTypeContext(
+        [&](Environment& env) { reports = env.usb_phy().connected_reports(); });
+    return reports == 1u;
+  });
+
+  auto dci_service = dut_.Connect<fuchsia_hardware_usb_dci::UsbDciService::Device>();
+  ASSERT_OK(dci_service.status_value());
+  fidl::WireSyncClient<fuchsia_hardware_usb_dci::UsbDci> dci{std::move(*dci_service)};
+
+  auto start_res = dci->StartController();
+  ASSERT_OK(start_res.status());
+  ASSERT_TRUE(start_res.value().is_ok());
+
+  dut_.runtime().RunUntil([&]() {
+    size_t reports = 0;
+    dut_.RunInEnvironmentTypeContext(
+        [&](Environment& env) { reports = env.usb_phy().disconnected_reports(); });
+    return reports == 1u;
+  });
+  WaitForPhy();
+
+  EXPECT_EQ(state->run_stop_set_count.load(), 0u);
+  EXPECT_EQ(DCTL::Get().FromValue(Read_DCTL()).RUN_STOP(), 0u);
+  EXPECT_EQ(state->ep0_start_xfer_count.load(), 2u);
+  EXPECT_GT(state->csftrst_at_attempt[1].load(), state->csftrst_at_attempt[0].load());
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    EXPECT_FALSE(Dwc3TestHelper::GetPowerOn(drv));
+    EXPECT_FALSE(Dwc3TestHelper::GetLinkConnected(drv));
+    EXPECT_FALSE(Dwc3TestHelper::IsPeripheralStarted(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetConnectFailures(drv), 1u);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::None);
+    EXPECT_TRUE(Dwc3TestHelper::IsSharedFifoEmpty(drv));
+  });
+
+  // Order 2: With controller_started_ already true, a subsequent TriggerConnection(true) exercises
+  // the ApplyConnectStatusChanged(true) -> StartPeripheralModeWithRetry() -> FailConnect() path.
+  zx::eventpair lease_client, lease_peer;
+  ASSERT_OK(zx::eventpair::create(0, &lease_client, &lease_peer));
+  dut_.RunInEnvironmentTypeContext([&](Environment& env) {
+    env.usb_phy().completion()->Reset();
+    env.usb_phy().TriggerConnection(true, std::move(lease_client));
+  });
+  dut_.runtime().RunUntilIdle();
+  WaitForPhy();
+  dut_.runtime().RunUntil([&]() {
+    size_t reports = 0;
+    dut_.RunInEnvironmentTypeContext(
+        [&](Environment& env) { reports = env.usb_phy().disconnected_reports(); });
+    return reports == 2u;
+  });
+
+  EXPECT_EQ(state->run_stop_set_count.load(), 0u);
+  EXPECT_EQ(DCTL::Get().FromValue(Read_DCTL()).RUN_STOP(), 0u);
+  EXPECT_EQ(state->ep0_start_xfer_count.load(), 4u);
+  EXPECT_GT(state->csftrst_at_attempt[3].load(), state->csftrst_at_attempt[2].load());
+  dut_.RunInEnvironmentTypeContext([](Environment& env) {
+    EXPECT_EQ(env.usb_phy().connected_reports(), 1u);
+    EXPECT_EQ(env.usb_phy().disconnected_reports(), 2u);
+  });
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    EXPECT_FALSE(Dwc3TestHelper::GetPowerOn(drv));
+    EXPECT_FALSE(Dwc3TestHelper::GetLinkConnected(drv));
+    EXPECT_FALSE(Dwc3TestHelper::IsPeripheralStarted(drv));
+    EXPECT_FALSE(Dwc3TestHelper::HasConnectionLease(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetConnectFailures(drv), 2u);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::None);
+    EXPECT_TRUE(Dwc3TestHelper::IsSharedFifoEmpty(drv));
+  });
+
+  zx_signals_t observed = 0;
+  EXPECT_OK(lease_peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite(), &observed));
+  EXPECT_NE(observed & ZX_EVENTPAIR_PEER_CLOSED, 0u);
+
+  EXPECT_OK(dut_.StopDriver().status_value());
+}
+
+TEST_F(UnmanagedTestFixture, StartPeripheralModeRefusesRunStopWhenEp0StartTransferFailsOnConnect) {
+  struct ProbeState {
+    std::atomic<uint32_t> run_stop_set_count{0};
+    std::atomic<uint32_t> csftrst_count{0};
+    std::atomic<uint32_t> ep0_start_xfer_count{0};
+    std::atomic<uint32_t> last_ep0_cmdtyp{0};
+    std::array<std::atomic<uint32_t>, 2> csftrst_at_attempt{};
+  };
+  auto state = std::make_shared<ProbeState>();
+
+  auto cleanup_dctl = fit::defer([this]() {
+    dut_.RunInEnvironmentTypeContext([this](Environment& env) {
+      env.reg_region()[DCTL::Get().addr()].SetWriteCallback(
+          [this](uint64_t val) { Write_DCTL(static_cast<uint32_t>(val)); });
+    });
+  });
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+
+  dut_.RunInEnvironmentTypeContext([this, state](Environment& env) {
+    env.usb_phy().set_connection_status_observer_called(true);
+    env.reg_region()[DCTL::Get().addr()].SetWriteCallback([this, state](uint64_t val) {
+      const auto dctl = DCTL::Get().FromValue(static_cast<uint32_t>(val));
+      if (dctl.RUN_STOP() == 1) {
+        state->run_stop_set_count.fetch_add(1);
+      }
+      if (dctl.CSFTRST() == 1) {
+        state->csftrst_count.fetch_add(1);
+      }
+      Write_DCTL(static_cast<uint32_t>(val));
+    });
+    env.reg_region()[DEPCMD::Get(0).addr()].SetWriteCallback([state](uint64_t val) {
+      const auto cmd = DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val));
+      state->last_ep0_cmdtyp.store(cmd.CMDTYP());
+      if (cmd.CMDTYP() == DEPCMD::DEPSTRTXFER) {
+        const uint32_t attempt = state->ep0_start_xfer_count.fetch_add(1);
+        if (attempt < state->csftrst_at_attempt.size()) {
+          state->csftrst_at_attempt[attempt].store(state->csftrst_count.load());
+        }
+      }
+    });
+    env.reg_region()[DEPCMD::Get(0).addr()].SetReadCallback([state]() -> uint32_t {
+      if (state->last_ep0_cmdtyp.load() == DEPCMD::DEPSTRTXFER) {
+        return DEPCMD::Get(0).FromValue(0).set_CMDACT(0).set_CMDSTATUS(1).reg_value();
+      }
+      return 0;
+    });
+  });
+
+  ASSERT_OK(StartDriverWithoutPlatformExtension());
+  dut_.runtime().RunUntilIdle();
+  WaitForPhy();
+
+  auto dci_service = dut_.Connect<fuchsia_hardware_usb_dci::UsbDciService::Device>();
+  ASSERT_OK(dci_service.status_value());
+  fidl::WireSyncClient<fuchsia_hardware_usb_dci::UsbDci> dci{std::move(*dci_service)};
+
+  // StartController() first (before any connect notification), then TriggerConnection(true).
+  auto start_res = dci->StartController();
+  ASSERT_OK(start_res.status());
+  ASSERT_TRUE(start_res.value().is_ok());
+
+  EXPECT_EQ(state->ep0_start_xfer_count.load(), 0u);
+  EXPECT_EQ(state->run_stop_set_count.load(), 0u);
+
+  zx::eventpair lease_client, lease_peer;
+  ASSERT_OK(zx::eventpair::create(0, &lease_client, &lease_peer));
+  dut_.RunInEnvironmentTypeContext([&](Environment& env) {
+    env.usb_phy().completion()->Reset();
+    env.usb_phy().TriggerConnection(true, std::move(lease_client));
+  });
+  dut_.runtime().RunUntilIdle();
+  WaitForPhy();
+  dut_.runtime().RunUntil([&]() {
+    size_t reports = 0;
+    dut_.RunInEnvironmentTypeContext(
+        [&](Environment& env) { reports = env.usb_phy().disconnected_reports(); });
+    return reports == 1u;
+  });
+
+  EXPECT_EQ(state->run_stop_set_count.load(), 0u);
+  EXPECT_EQ(DCTL::Get().FromValue(Read_DCTL()).RUN_STOP(), 0u);
+  EXPECT_EQ(state->ep0_start_xfer_count.load(), 2u);
+  EXPECT_GT(state->csftrst_at_attempt[1].load(), state->csftrst_at_attempt[0].load());
+  dut_.RunInEnvironmentTypeContext([](Environment& env) {
+    EXPECT_EQ(env.usb_phy().connected_reports(), 0u);
+    EXPECT_EQ(env.usb_phy().disconnected_reports(), 1u);
+  });
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    EXPECT_FALSE(Dwc3TestHelper::GetPowerOn(drv));
+    EXPECT_FALSE(Dwc3TestHelper::GetLinkConnected(drv));
+    EXPECT_FALSE(Dwc3TestHelper::IsPeripheralStarted(drv));
+    EXPECT_FALSE(Dwc3TestHelper::HasConnectionLease(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetConnectFailures(drv), 1u);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::None);
+    EXPECT_TRUE(Dwc3TestHelper::IsSharedFifoEmpty(drv));
+  });
+
+  zx_signals_t observed = 0;
+  EXPECT_OK(lease_peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite(), &observed));
+  EXPECT_NE(observed & ZX_EVENTPAIR_PEER_CLOSED, 0u);
+
+  EXPECT_OK(dut_.StopDriver().status_value());
+}
+
+TEST_F(UnmanagedTestFixture, StartPeripheralModeSucceedsOnRetryAfterTransientEp0Failure) {
+  struct ProbeState {
+    std::atomic<uint32_t> run_stop_set_count{0};
+    std::atomic<uint32_t> csftrst_count{0};
+    std::atomic<uint32_t> ep0_start_xfer_count{0};
+    std::atomic<bool> fail_current_cmd{false};
+  };
+  auto state = std::make_shared<ProbeState>();
+
+  auto cleanup_dctl = fit::defer([this]() {
+    dut_.RunInEnvironmentTypeContext([this](Environment& env) {
+      env.reg_region()[DCTL::Get().addr()].SetWriteCallback(
+          [this](uint64_t val) { Write_DCTL(static_cast<uint32_t>(val)); });
+    });
+  });
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+
+  dut_.RunInEnvironmentTypeContext([this, state](Environment& env) {
+    env.usb_phy().set_connection_status_observer_called(true);
+    env.reg_region()[DCTL::Get().addr()].SetWriteCallback([this, state](uint64_t val) {
+      const auto dctl = DCTL::Get().FromValue(static_cast<uint32_t>(val));
+      if (dctl.RUN_STOP() == 1) {
+        state->run_stop_set_count.fetch_add(1);
+      }
+      if (dctl.CSFTRST() == 1) {
+        state->csftrst_count.fetch_add(1);
+      }
+      Write_DCTL(static_cast<uint32_t>(val));
+    });
+    env.reg_region()[DEPCMD::Get(0).addr()].SetWriteCallback([state](uint64_t val) {
+      const auto cmd = DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val));
+      if (cmd.CMDTYP() == DEPCMD::DEPSTRTXFER) {
+        const uint32_t attempt = state->ep0_start_xfer_count.fetch_add(1);
+        // Fail only the first DEPSTRTXFER attempt; allow the retry to succeed.
+        state->fail_current_cmd.store(attempt == 0);
+      } else {
+        state->fail_current_cmd.store(false);
+      }
+    });
+    env.reg_region()[DEPCMD::Get(0).addr()].SetReadCallback([state]() -> uint32_t {
+      if (state->fail_current_cmd.load()) {
+        return DEPCMD::Get(0).FromValue(0).set_CMDACT(0).set_CMDSTATUS(1).reg_value();
+      }
+      return 0;
+    });
+  });
+
+  ASSERT_OK(StartDriverWithoutPlatformExtension());
+  dut_.runtime().RunUntilIdle();
+  WaitForPhy();
+
+  auto dci_service = dut_.Connect<fuchsia_hardware_usb_dci::UsbDciService::Device>();
+  ASSERT_OK(dci_service.status_value());
+  fidl::WireSyncClient<fuchsia_hardware_usb_dci::UsbDci> dci{std::move(*dci_service)};
+
+  auto start_res = dci->StartController();
+  ASSERT_OK(start_res.status());
+  ASSERT_TRUE(start_res.value().is_ok());
+
+  const uint32_t csftrst_before_connect = state->csftrst_count.load();
+
+  dut_.RunInEnvironmentTypeContext([](Environment& env) {
+    env.usb_phy().completion()->Reset();
+    env.usb_phy().TriggerConnection(true);
+  });
+  dut_.runtime().RunUntilIdle();
+  WaitForPhy();
+  dut_.runtime().RunUntil([&]() {
+    size_t reports = 0;
+    dut_.RunInEnvironmentTypeContext(
+        [&](Environment& env) { reports = env.usb_phy().connected_reports(); });
+    return reports == 1u;
+  });
+
+  EXPECT_EQ(state->ep0_start_xfer_count.load(), 2u);
+  EXPECT_EQ(state->csftrst_count.load(), csftrst_before_connect + 1u);
+  EXPECT_EQ(state->run_stop_set_count.load(), 1u);
+  EXPECT_EQ(DCTL::Get().FromValue(Read_DCTL()).RUN_STOP(), 1u);
+  dut_.RunInEnvironmentTypeContext([](Environment& env) {
+    EXPECT_EQ(env.usb_phy().connected_reports(), 1u);
+    EXPECT_EQ(env.usb_phy().disconnected_reports(), 0u);
+  });
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    EXPECT_TRUE(Dwc3TestHelper::GetPowerOn(drv));
+    EXPECT_TRUE(Dwc3TestHelper::GetLinkConnected(drv));
+    EXPECT_TRUE(Dwc3TestHelper::IsPeripheralStarted(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetConnectFailures(drv), 0u);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0),
+              Dwc3TestHelper::TransferState::kStartingSingle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 1u);
+  });
+
+  EXPECT_OK(dut_.StopDriver().status_value());
+}
+
+TEST_F(UnmanagedTestFixture, StartPeripheralModeRefusesRunStopWhenEp0ConfigFails) {
+  struct ProbeState {
+    std::atomic<uint32_t> run_stop_set_count{0};
+    std::atomic<uint32_t> csftrst_count{0};
+    std::atomic<uint32_t> ep0_start_xfer_count{0};
+    std::atomic<uint32_t> ep1_depcfg_count{0};
+    std::atomic<uint32_t> last_ep1_cmdtyp{0};
+    std::array<std::atomic<uint32_t>, 2> csftrst_at_attempt{};
+  };
+  auto state = std::make_shared<ProbeState>();
+
+  auto cleanup_dctl = fit::defer([this]() {
+    dut_.RunInEnvironmentTypeContext([this](Environment& env) {
+      env.reg_region()[DCTL::Get().addr()].SetWriteCallback(
+          [this](uint64_t val) { Write_DCTL(static_cast<uint32_t>(val)); });
+    });
+  });
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+  auto cleanup_depcmd1 = DeferClearDepcmdCallbacks(1);
+
+  dut_.RunInEnvironmentTypeContext([this, state](Environment& env) {
+    env.usb_phy().set_connection_status_observer_called(true);
+    env.reg_region()[DCTL::Get().addr()].SetWriteCallback([this, state](uint64_t val) {
+      const auto dctl = DCTL::Get().FromValue(static_cast<uint32_t>(val));
+      if (dctl.RUN_STOP() == 1) {
+        state->run_stop_set_count.fetch_add(1);
+      }
+      if (dctl.CSFTRST() == 1) {
+        state->csftrst_count.fetch_add(1);
+      }
+      Write_DCTL(static_cast<uint32_t>(val));
+    });
+    env.reg_region()[DEPCMD::Get(0).addr()].SetReadCallback([]() -> uint32_t { return 0; });
+    env.reg_region()[DEPCMD::Get(0).addr()].SetWriteCallback([state](uint64_t val) {
+      if (DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val)).CMDTYP() == DEPCMD::DEPSTRTXFER) {
+        state->ep0_start_xfer_count.fetch_add(1);
+      }
+    });
+    env.reg_region()[DEPCMD::Get(1).addr()].SetWriteCallback([state](uint64_t val) {
+      const auto cmd = DEPCMD::Get(1).FromValue(static_cast<uint32_t>(val));
+      state->last_ep1_cmdtyp.store(cmd.CMDTYP());
+      if (cmd.CMDTYP() == DEPCMD::DEPCFG) {
+        const uint32_t attempt = state->ep1_depcfg_count.fetch_add(1);
+        if (attempt < state->csftrst_at_attempt.size()) {
+          state->csftrst_at_attempt[attempt].store(state->csftrst_count.load());
+        }
+      }
+    });
+    env.reg_region()[DEPCMD::Get(1).addr()].SetReadCallback([state]() -> uint32_t {
+      if (state->last_ep1_cmdtyp.load() == DEPCMD::DEPCFG) {
+        return DEPCMD::Get(1).FromValue(0).set_CMDACT(0).set_CMDSTATUS(1).reg_value();
+      }
+      return 0;
+    });
+  });
+
+  ASSERT_OK(StartDriverWithoutPlatformExtension());
+  dut_.runtime().RunUntilIdle();
+  WaitForPhy();
+
+  auto dci_service = dut_.Connect<fuchsia_hardware_usb_dci::UsbDciService::Device>();
+  ASSERT_OK(dci_service.status_value());
+  fidl::WireSyncClient<fuchsia_hardware_usb_dci::UsbDci> dci{std::move(*dci_service)};
+
+  auto start_res = dci->StartController();
+  ASSERT_OK(start_res.status());
+  ASSERT_TRUE(start_res.value().is_ok());
+
+  dut_.RunInEnvironmentTypeContext([](Environment& env) {
+    env.usb_phy().completion()->Reset();
+    env.usb_phy().TriggerConnection(true);
+  });
+  dut_.runtime().RunUntilIdle();
+  WaitForPhy();
+  dut_.runtime().RunUntil([&]() {
+    size_t reports = 0;
+    dut_.RunInEnvironmentTypeContext(
+        [&](Environment& env) { reports = env.usb_phy().disconnected_reports(); });
+    return reports == 1u;
+  });
+
+  EXPECT_EQ(state->run_stop_set_count.load(), 0u);
+  EXPECT_EQ(DCTL::Get().FromValue(Read_DCTL()).RUN_STOP(), 0u);
+  EXPECT_EQ(state->ep1_depcfg_count.load(), 2u);
+  EXPECT_EQ(state->ep0_start_xfer_count.load(), 0u);
+  EXPECT_GT(state->csftrst_at_attempt[1].load(), state->csftrst_at_attempt[0].load());
+  dut_.RunInEnvironmentTypeContext([](Environment& env) {
+    EXPECT_EQ(env.usb_phy().connected_reports(), 0u);
+    EXPECT_EQ(env.usb_phy().disconnected_reports(), 1u);
+  });
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    EXPECT_FALSE(Dwc3TestHelper::GetPowerOn(drv));
+    EXPECT_FALSE(Dwc3TestHelper::GetLinkConnected(drv));
+    EXPECT_FALSE(Dwc3TestHelper::IsPeripheralStarted(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetConnectFailures(drv), 1u);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::None);
+    EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, 0));
+    EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, 1));
+  });
+
+  EXPECT_OK(dut_.StopDriver().status_value());
+}
+
+TEST_F(UnmanagedTestFixture, StartControllerFailureOrder1NotifiesDciAndNoWatcherReturnsError) {
+  auto last_ep0_cmdtyp = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+
+  dut_.RunInEnvironmentTypeContext([last_ep0_cmdtyp](Environment& env) {
+    env.usb_phy().set_connection_status_observer_called(true);
+    env.reg_region()[DEPCMD::Get(0).addr()].SetWriteCallback([last_ep0_cmdtyp](uint64_t val) {
+      last_ep0_cmdtyp->store(DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val)).CMDTYP());
+    });
+    env.reg_region()[DEPCMD::Get(0).addr()].SetReadCallback([last_ep0_cmdtyp]() -> uint32_t {
+      if (last_ep0_cmdtyp->load() == DEPCMD::DEPSTRTXFER) {
+        return DEPCMD::Get(0).FromValue(0).set_CMDACT(0).set_CMDSTATUS(1).reg_value();
+      }
+      return 0;
+    });
+  });
+
+  ASSERT_OK(StartDriverWithoutPlatformExtension());
+  dut_.runtime().RunUntilIdle();
+  WaitForPhy();
+
+  FakeUsbDciInterface fake_dci;
+  auto set_connected_true_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto set_connected_false_count = std::make_shared<std::atomic<uint32_t>>(0);
+  fake_dci.SetSetConnectedCallback(
+      [set_connected_true_count, set_connected_false_count](bool connected) {
+        if (connected) {
+          set_connected_true_count->fetch_add(1);
+        } else {
+          set_connected_false_count->fetch_add(1);
+        }
+      });
+
+  auto dci_intf_eps = fidl::CreateEndpoints<fuchsia_hardware_usb_dci::UsbDciInterface>();
+  ASSERT_OK(dci_intf_eps.status_value());
+  std::optional<fidl::ServerBindingRef<fuchsia_hardware_usb_dci::UsbDciInterface>> binding;
+  auto unbind_dci = fit::defer([&]() {
+    if (binding.has_value()) {
+      dut_.RunInDriverContext([&](Dwc3&) { binding->Unbind(); });
+      dut_.runtime().RunUntilIdle();
+    }
+  });
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    binding = fidl::BindServer(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                               std::move(dci_intf_eps->server), &fake_dci);
+    Dwc3TestHelper::BindDciInterface(drv, std::move(dci_intf_eps->client));
+  });
+
+  // Order 1: connect arrives first (sending SetConnected(true)), then StartController() fails
+  // and must call FailConnect(), which notifies SetConnected(false) and kNotAttached.
+  dut_.RunInEnvironmentTypeContext([](Environment& env) {
+    env.usb_phy().completion()->Reset();
+    env.usb_phy().TriggerConnection(true);
+  });
+  dut_.runtime().RunUntilIdle();
+  WaitForPhy();
+  dut_.runtime().RunUntil([&]() { return set_connected_true_count->load() == 1u; });
+
+  auto dci_service = dut_.Connect<fuchsia_hardware_usb_dci::UsbDciService::Device>();
+  ASSERT_OK(dci_service.status_value());
+  fidl::WireSyncClient<fuchsia_hardware_usb_dci::UsbDci> dci{std::move(*dci_service)};
+
+  auto start_res = dci->StartController();
+  ASSERT_OK(start_res.status());
+  ASSERT_TRUE(start_res.value().is_ok());
+
+  dut_.runtime().RunUntil([&]() { return set_connected_false_count->load() == 1u; });
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    EXPECT_FALSE(Dwc3TestHelper::GetPowerOn(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetDeviceState(drv),
+              fuchsia_hardware_usb_policy::wire::DeviceState::kNotAttached);
+  });
+
+  // Without a ConnectionWatcher, StartController() failure must return zx::error without setting
+  // power_on_ = false.
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    Dwc3TestHelper::ResetConnectionWatcher(drv);
+    Dwc3TestHelper::SetPowerOn(drv, true);
+    Dwc3TestHelper::SetControllerStarted(drv, false);
+  });
+
+  auto no_watcher_res = dci->StartController();
+  ASSERT_OK(no_watcher_res.status());
+  ASSERT_TRUE(no_watcher_res.value().is_error());
+  EXPECT_EQ(no_watcher_res.value().error_value(), ZX_ERR_NO_RESOURCES);
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    EXPECT_TRUE(Dwc3TestHelper::GetPowerOn(drv));
+    EXPECT_FALSE(Dwc3TestHelper::GetControllerStarted(drv));
+    EXPECT_FALSE(Dwc3TestHelper::IsPeripheralStarted(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetConnectFailures(drv), 2u);
+  });
+
+  unbind_dci.call();
+  EXPECT_OK(dut_.StopDriver().status_value());
+}
+
+TEST_F(UnmanagedTestFixture, ConnectionWatcherFallbackStartFailureRefusesRunStop) {
+  auto run_stop_set_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto last_ep0_cmdtyp = std::make_shared<std::atomic<uint32_t>>(0);
+
+  auto cleanup_dctl = fit::defer([this]() {
+    dut_.RunInEnvironmentTypeContext([this](Environment& env) {
+      env.reg_region()[DCTL::Get().addr()].SetWriteCallback(
+          [this](uint64_t val) { Write_DCTL(static_cast<uint32_t>(val)); });
+    });
+  });
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+
+  dut_.RunInEnvironmentTypeContext([this, run_stop_set_count, last_ep0_cmdtyp](Environment& env) {
+    env.usb_phy().set_connection_status_observer_called(true);
+    env.reg_region()[DCTL::Get().addr()].SetWriteCallback([this, run_stop_set_count](uint64_t val) {
+      if (DCTL::Get().FromValue(static_cast<uint32_t>(val)).RUN_STOP() == 1) {
+        run_stop_set_count->fetch_add(1);
+      }
+      Write_DCTL(static_cast<uint32_t>(val));
+    });
+    env.reg_region()[DEPCMD::Get(0).addr()].SetWriteCallback([last_ep0_cmdtyp](uint64_t val) {
+      last_ep0_cmdtyp->store(DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val)).CMDTYP());
+    });
+    env.reg_region()[DEPCMD::Get(0).addr()].SetReadCallback([last_ep0_cmdtyp]() -> uint32_t {
+      if (last_ep0_cmdtyp->load() == DEPCMD::DEPSTRTXFER) {
+        return DEPCMD::Get(0).FromValue(0).set_CMDACT(0).set_CMDSTATUS(1).reg_value();
+      }
+      return 0;
+    });
+  });
+
+  ASSERT_OK(StartDriverWithoutPlatformExtension());
+  dut_.runtime().RunUntilIdle();
+  WaitForPhy();
+
+  auto dci_service = dut_.Connect<fuchsia_hardware_usb_dci::UsbDciService::Device>();
+  ASSERT_OK(dci_service.status_value());
+  fidl::WireSyncClient<fuchsia_hardware_usb_dci::UsbDci> dci{std::move(*dci_service)};
+
+  auto start_res = dci->StartController();
+  ASSERT_OK(start_res.status());
+  ASSERT_TRUE(start_res.value().is_ok());
+
+  // Initial probe PEER_CLOSED transitions kProbing -> kAbsent and retries StartPeripheralMode().
+  // Because EP0 DEPSTRTXFER keeps failing, DCTL.RUN_STOP must remain 0, controller_started_ must
+  // be cleared, power_on_ must stay true (no watcher to power back up), and a connect failure must
+  // be recorded.
+  dut_.RunInEnvironmentTypeContext([](Environment& env) {
+    env.usb_phy().set_expect_connection_status_observer_call(false);
+    env.usb_phy().CloseConnectionWatcherBindings();
+  });
+  dut_.runtime().RunUntil([&]() {
+    uint64_t failures = 0;
+    dut_.RunInDriverContext([&](Dwc3& drv) { failures = Dwc3TestHelper::GetConnectFailures(drv); });
+    return failures == 1u;
+  });
+
+  EXPECT_EQ(run_stop_set_count->load(), 0u);
+  EXPECT_EQ(DCTL::Get().FromValue(Read_DCTL()).RUN_STOP(), 0u);
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    EXPECT_EQ(Dwc3TestHelper::GetConnectionWatcherState(drv),
+              Dwc3TestHelper::ConnectionWatcherState::kAbsent);
+    EXPECT_TRUE(Dwc3TestHelper::GetPowerOn(drv));
+    EXPECT_FALSE(Dwc3TestHelper::GetControllerStarted(drv));
+    EXPECT_FALSE(Dwc3TestHelper::IsPeripheralStarted(drv));
+  });
 
   EXPECT_OK(dut_.StopDriver().status_value());
 }

@@ -166,7 +166,9 @@ class Dwc3 : public fdf::DriverBase2,
   // Largest base wMaxPacketSize permitted by USB 2.0 and USB 3.x (§9.6.6).
   static inline constexpr uint16_t kMaxPacketSizeLimit = 1024;
 
-  static inline constexpr zx::duration kHwResetTimeout{zx::msec(50)};
+  // Per Synopsys DWC_usb31 >= 1.90a (and Linux dwc3_core_soft_reset), DCTL.CSFTRST synchronization
+  // across clock domains can exceed 50 ms; budget 200 ms.
+  static inline constexpr zx::duration kHwResetTimeout{zx::msec(200)};
   static inline constexpr zx::duration kEndpointDeadline{zx::sec(10)};
 
   struct UserEndpoint;
@@ -294,6 +296,9 @@ class Dwc3 : public fdf::DriverBase2,
     uint64_t command_failures{0};
     uint32_t stale_starts_to_end{0};
     uint32_t stale_cancels_to_ignore{0};
+    // Number of DEPSTRTXFER commands synchronously rejected (CMDSTATUS != 0) and rolled back in
+    // WaitForCmdAct() whose DEPEVT_CMD_CMPLT(status != 0) event has not yet drained from the ring.
+    uint32_t sync_failed_start_events{0};
     // Latched when hardware DMA quiescence on this endpoint cannot be confirmed (for example,
     // CmdEpEndTransfer timed out, or StopEvents discarded unconsumed stale start/cancel
     // completions before a core reset or power-down). While true, deferred VMO unpinning is
@@ -500,13 +505,15 @@ class Dwc3 : public fdf::DriverBase2,
   void HandleEpTransferInProgressEvent(uint8_t ep_num);
   void HandleEpTransferNotReadyEvent(uint8_t ep_num, uint32_t stage);
   void HandleEpTransferStartedEvent(uint8_t ep_num, uint32_t rsrc_id);
+  void HandleEpTransferStartFailedEvent(uint8_t ep_num, uint32_t cmd_status);
   void HandleEpTransferEndedEvent(uint8_t ep_num);
+  void FinishCancelledTransfer(UserEndpoint& uep, zx_status_t default_reason);
   void UserEpCompleteTransfers(UserEndpoint& uep);
 
   [[nodiscard]] zx_status_t CheckHwVersion();
   [[nodiscard]] zx_status_t ResetHw();
   void ConfigureCoreRegisters();
-  void StartEvents();
+  [[nodiscard]] zx_status_t StartEvents();
   void StopEvents();
   void SetDeviceAddress(uint32_t address);
 
@@ -518,12 +525,14 @@ class Dwc3 : public fdf::DriverBase2,
   // DCTL.RUN_STOP remains asserted, keeping DALEPENA[1:0] enabled and preserving an already-armed
   // SETUP TRB (or immediately re-arming one) without issuing DEPSTARTCFG(0).
   void Ep0ResetToSetup();
-  void Ep0Start();
-  void Ep0QueueSetup();
-  void Ep0StartEndpoints();
+  [[nodiscard]] zx_status_t Ep0Start();
+  zx_status_t Ep0QueueSetup();
+  [[nodiscard]] zx_status_t Ep0StartEndpoints();
   // Starts the EP0 IN status TRB (STATUS_2 or STATUS_3) and enters Ep0::State::Status, or stalls
-  // and re-arms SETUP if Control() is still in flight.
-  void Ep0StartStatusIn();
+  // and re-arms SETUP if Control() is still in flight or DEPSTRTXFER is synchronously rejected.
+  // Returns true if the status stage was armed (or left pending on ZX_ERR_TIMED_OUT), and false if
+  // it was stalled/aborted.
+  bool Ep0StartStatusIn();
   void HandleEp0Setup(size_t length);
   void DoControlCall(fuchsia_hardware_usb_descriptor::wire::UsbSetup setup, size_t length);
   void HandleEp0TransferCompleteEvent(uint8_t ep_num);
@@ -536,10 +545,10 @@ class Dwc3 : public fdf::DriverBase2,
 
   // General EP stuff
   void EpEnable(Endpoint& ep, bool enable);
-  void EpSetConfig(Endpoint& ep, bool enable);
+  zx_status_t EpSetConfig(Endpoint& ep, bool enable);
   zx_status_t EpSetStall(Endpoint& ep, bool stall);
-  void EpStartSingleTransfer(Endpoint& ep, TrbFifo& fifo, uint32_t type, zx_paddr_t buffer,
-                             size_t length);
+  zx_status_t EpStartSingleTransfer(Endpoint& ep, TrbFifo& fifo, uint32_t type, zx_paddr_t buffer,
+                                    size_t length);
   // This method is safe to call with the core powered down.
   void EpReset(Endpoint& ep);
 
@@ -560,7 +569,7 @@ class Dwc3 : public fdf::DriverBase2,
   void NotifyEndpointIdle(UserEndpoint& uep);
   void CancelAllEndpointIdleCallbacks();
   void FlushAllHardwareIdleCallbacks();
-  void ApplyEndpointStall(Endpoint& ep, bool stall);
+  [[nodiscard]] zx_status_t ApplyEndpointStall(Endpoint& ep, bool stall);
   template <typename Completer>
   void SetOrClearEndpointStall(uint8_t ep_address, bool stall, Completer& completer);
 
@@ -592,20 +601,25 @@ class Dwc3 : public fdf::DriverBase2,
   void InitHardwareInfo();
 
   // Commands
-  bool CmdStartNewConfig(const Endpoint& ep, uint32_t rsrc_id_base);
-  void CmdEpSetConfig(const Endpoint& ep, bool modify);
-  void CmdEpTransferConfig(const Endpoint& ep);
-  void CmdEpStartTransfer(const Endpoint& ep, zx_paddr_t trb_phys);
+  [[nodiscard]] zx_status_t CmdStartNewConfig(const Endpoint& ep, uint32_t rsrc_id_base);
+  [[nodiscard]] zx_status_t CmdEpSetConfig(const Endpoint& ep, bool modify);
+  [[nodiscard]] zx_status_t CmdEpTransferConfig(const Endpoint& ep);
+  [[nodiscard]] zx_status_t CmdEpStartTransfer(const Endpoint& ep, zx_paddr_t trb_phys);
   // Returns false if the command was not issued, timed out or was rejected by the controller.
   bool CmdEpUpdateTransfer(const Endpoint& ep);
   // These methods are safe to call with the core powered down.
   bool CmdEpEndTransfer(Endpoint& ep, bool cmd_ioc = true);
   bool CmdEpEndTransfer(Endpoint& ep, uint32_t rsrc_id, bool cmd_ioc);
-  void CmdEpSetStall(const Endpoint& ep);
-  void CmdEpClearStall(const Endpoint& ep);
+  [[nodiscard]] zx_status_t CmdEpSetStall(const Endpoint& ep);
+  [[nodiscard]] zx_status_t CmdEpClearStall(const Endpoint& ep);
 
-  // Start to operate in peripheral mode.
-  void StartPeripheralMode();
+  // Start to operate in peripheral mode. Refuses to assert DCTL.RUN_STOP unless the event ring
+  // and EP0 SETUP TRB are armed cleanly.
+  [[nodiscard]] zx_status_t StartPeripheralMode();
+  // Attempts StartPeripheralMode(), resetting and retrying once on transient failure.
+  [[nodiscard]] zx_status_t StartPeripheralModeWithRetry();
+  // Records a connect failure, powers down the core, and notifies the PHY that the core is down.
+  void FailConnect();
   void ResetConfiguration();
 
   bool HasUncertainDma() const;
@@ -766,7 +780,10 @@ class Dwc3 : public fdf::DriverBase2,
   void SetDeviceState(fuchsia_hardware_usb_policy::DeviceState state);
   void SetDeviceState(fuchsia_hardware_usb_policy::DeviceState state, uint8_t address);
 
-  bool WaitForCmdAct(const char* caller_name, const uint8_t ep_num);
+  static zx_status_t CmdStatusToZxStatus(uint32_t cmd_status);
+  [[nodiscard]] zx_status_t WaitForCmdAct(const char* caller_name, const uint8_t ep_num);
+  void RecordEpCommandFailure(uint8_t ep_num, const char* caller_name,
+                              std::optional<uint32_t> cmd_status, bool skipped_active = false);
 };
 
 }  // namespace dwc3

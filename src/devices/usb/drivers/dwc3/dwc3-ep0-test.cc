@@ -3721,6 +3721,376 @@ TEST_F(ControlWriteStatusInterlockTest, WaitsForHostNotReadyWhenFidlRepliesFirst
   EXPECT_EQ(ep0_in_start_xfer_count_.load(), 1u);
 }
 
+TEST_F(ControlWriteStatusInterlockTest, SetConfigurationStallsWhenEp0StartEndpointsFails) {
+  auto last_cmdtyp = std::make_shared<std::atomic<uint32_t>>(0);
+  auto depstartcfg_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto stall_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+
+  dut_.RunInEnvironmentTypeContext([last_cmdtyp, depstartcfg_count, stall_count](Environment& env) {
+    auto& reg = env.reg_region()[DEPCMD::Get(0).addr()];
+    reg.SetWriteCallback([last_cmdtyp, depstartcfg_count, stall_count](uint64_t val_raw) {
+      const uint32_t cmdtyp = DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
+      last_cmdtyp->store(cmdtyp);
+      if (cmdtyp == DEPCMD::DEPSTARTCFG) {
+        depstartcfg_count->fetch_add(1);
+      } else if (cmdtyp == DEPCMD::DEPSSTALL) {
+        stall_count->fetch_add(1);
+      }
+    });
+    reg.SetReadCallback([last_cmdtyp]() -> uint32_t {
+      if (last_cmdtyp->load() == DEPCMD::DEPSTARTCFG) {
+        return DEPCMD::Get(0).FromValue(0).set_CMDACT(0).set_CMDSTATUS(1).reg_value();
+      }
+      return 0;
+    });
+  });
+
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    auto set_cfg = MakeSetupPacket(
+        kStandardDeviceOut, fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration), 1,
+        0, 0);
+    Dwc3TestHelper::SimulateSetupReceived(drv, set_cfg);
+
+    EXPECT_TRUE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+  });
+
+  EXPECT_EQ(depstartcfg_count->load(), 1u);
+  EXPECT_EQ(stall_count->load(), 1u);
+  EXPECT_EQ(ep0_in_start_xfer_count_.load(), 0u);
+  EXPECT_FALSE(fake_dci_.control_called());
+}
+
+TEST_F(ControlWriteStatusInterlockTest,
+       SetConfigurationDoesNotStallOrRearmWhenEp0StartEndpointsTimesOut) {
+  const uint64_t timeouts_before = dut_.RunInDriverContext<uint64_t>(
+      [](Dwc3& drv) { return Dwc3TestHelper::GetCmdActTimeouts(drv); });
+
+  auto depstartcfg_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto stall_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto depstartxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(false);
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+
+  dut_.RunInEnvironmentTypeContext(
+      [depstartcfg_count, stall_count, depstartxfer_count, cmdact_stuck](Environment& env) {
+        auto& reg = env.reg_region()[DEPCMD::Get(0).addr()];
+        reg.SetWriteCallback([depstartcfg_count, stall_count, depstartxfer_count,
+                              cmdact_stuck](uint64_t val_raw) {
+          const uint32_t cmdtyp = DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
+          if (cmdtyp == DEPCMD::DEPSTARTCFG) {
+            depstartcfg_count->fetch_add(1);
+            cmdact_stuck->store(true);
+          } else if (cmdtyp == DEPCMD::DEPSSTALL) {
+            stall_count->fetch_add(1);
+          } else if (cmdtyp == DEPCMD::DEPSTRTXFER) {
+            depstartxfer_count->fetch_add(1);
+          }
+        });
+        reg.SetReadCallback([cmdact_stuck]() -> uint32_t {
+          return DEPCMD::Get(0).FromValue(0).set_CMDACT(cmdact_stuck->load() ? 1 : 0).reg_value();
+        });
+      });
+
+  dut_.RunInDriverContext([timeouts_before](Dwc3& drv) {
+    auto set_cfg = MakeSetupPacket(
+        kStandardDeviceOut, fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration), 1,
+        0, 0);
+    Dwc3TestHelper::SimulateSetupReceived(drv, set_cfg);
+
+    EXPECT_FALSE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::TwoStage);
+    EXPECT_EQ(Dwc3TestHelper::GetDeviceState(drv),
+              fuchsia_hardware_usb_policy::wire::DeviceState::kPowered);
+    EXPECT_EQ(Dwc3TestHelper::GetCmdActTimeouts(drv), timeouts_before + 1);
+  });
+  dut_.runtime().RunUntilIdle();
+
+  EXPECT_EQ(depstartcfg_count->load(), 1u);
+  EXPECT_EQ(stall_count->load(), 0u);
+  EXPECT_EQ(depstartxfer_count->load(), 0u);
+  EXPECT_EQ(ep0_in_start_xfer_count_.load(), 0u);
+  EXPECT_FALSE(fake_dci_.control_called());
+
+  cmdact_stuck->store(false);
+}
+
+TEST_F(ControlWriteStatusInterlockTest,
+       SetConfigurationInWaitFidlDoesNotAdvanceDeviceStateWhenStatusInFails) {
+  auto fail_ep0_in_start_xfer = std::make_shared<std::atomic<bool>>(false);
+  auto last_ep0_in_cmd_failed = std::make_shared<std::atomic<bool>>(false);
+  auto cleanup_depcmd1 = DeferClearDepcmdCallbacks(1);
+
+  dut_.RunInEnvironmentTypeContext([this, fail_ep0_in_start_xfer,
+                                    last_ep0_in_cmd_failed](Environment& env) {
+    auto& reg = env.reg_region()[DEPCMD::Get(1).addr()];
+    reg.SetWriteCallback([this, fail_ep0_in_start_xfer, last_ep0_in_cmd_failed](uint64_t val_raw) {
+      const uint32_t cmdtyp = DEPCMD::Get(1).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
+      if (cmdtyp == DEPCMD::DEPSTRTXFER) {
+        ep0_in_start_xfer_count_.fetch_add(1);
+        last_ep0_in_cmd_failed->store(fail_ep0_in_start_xfer->load());
+      } else {
+        last_ep0_in_cmd_failed->store(false);
+      }
+    });
+    reg.SetReadCallback([last_ep0_in_cmd_failed]() -> uint32_t {
+      if (last_ep0_in_cmd_failed->load()) {
+        return DEPCMD::Get(1).FromValue(0).set_CMDACT(0).set_CMDSTATUS(1).reg_value();
+      }
+      return 0;
+    });
+  });
+
+  control_deferred_.Reset();
+  dut_.RunInDriverContext([this](Dwc3& drv) {
+    Dwc3TestHelper::SetDeviceState(drv, fuchsia_hardware_usb_policy::DeviceState::kAddress);
+    fake_dci_.SetDeferControl(true, &control_deferred_);
+    gen_after_setup_ = Dwc3TestHelper::GetEp0SetupGeneration(drv);
+
+    auto set_cfg = MakeSetupPacket(
+        kStandardDeviceOut, fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration), 1,
+        0, 0);
+    Dwc3TestHelper::SimulateSetupReceived(drv, set_cfg);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::TwoStage);
+  });
+  control_deferred_.Wait();
+  ep0_out_stall_count_.store(0);
+  ep0_in_start_xfer_count_.store(0);
+
+  // Host polls for Status while Control() is pending, transitioning EP0 into WaitFidl.
+  dut_.RunInDriverContext([this](Dwc3& drv) {
+    ASSERT_TRUE(fake_dci_.has_deferred_control());
+    Dwc3TestHelper::HandleEp0TransferNotReadyEvent(drv, 1, DEPEVT_XFER_NOT_READY_STAGE_STATUS);
+    ASSERT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::WaitFidl);
+  });
+
+  // Synchronous CMDSTATUS=1 rejection of EP0 IN Status TRB must stall, re-arm SETUP, and NOT
+  // advance DeviceState to kConfigured.
+  fail_ep0_in_start_xfer->store(true);
+  dut_.RunInDriverContext([this](Dwc3&) { fake_dci_.CompleteDeferredControl(ZX_OK); });
+  WaitForEp0State(dut_, Dwc3TestHelper::State::Setup);
+
+  EXPECT_EQ(ep0_in_start_xfer_count_.load(), 1u);
+  EXPECT_EQ(ep0_out_stall_count_.load(), 1u);
+  dut_.RunInDriverContext([this](Dwc3& drv) {
+    EXPECT_TRUE(Dwc3TestHelper::IsEp0OutStalled(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0),
+              Dwc3TestHelper::TransferState::kStartingSingle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 1u);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0SetupGeneration(drv), gen_after_setup_ + 1);
+    EXPECT_EQ(Dwc3TestHelper::GetDeviceState(drv),
+              fuchsia_hardware_usb_policy::wire::DeviceState::kAddress);
+  });
+}
+
+TEST_F(ControlWriteStatusInterlockTest,
+       Ep0SetupTimeoutThenDelayedFailureMarksUnarmedAndResetRearms) {
+  // Retire the initial Setup TRB armed by SetUp() so Ep0QueueSetup() starts from an idle EP0 OUT.
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
+    Dwc3TestHelper::Ep0Reset(drv);
+    Dwc3TestHelper::SetEp0OutEnabled(drv, true);
+    Dwc3TestHelper::SetEp0InEnabled(drv, true);
+    ASSERT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), Dwc3TestHelper::TransferState::kIdle);
+    ASSERT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 0u);
+    ASSERT_EQ(Dwc3TestHelper::GetEpStaleStartsToEnd(drv, 0), 0u);
+    ASSERT_TRUE(Dwc3TestHelper::IsSharedFifoEmpty(drv));
+  });
+
+  auto depstartxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto dependxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(true);
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+
+  dut_.RunInEnvironmentTypeContext(
+      [depstartxfer_count, dependxfer_count, cmdact_stuck](Environment& env) {
+        auto& reg = env.reg_region()[DEPCMD::Get(0).addr()];
+        reg.SetWriteCallback([depstartxfer_count, dependxfer_count](uint64_t val_raw) {
+          const uint32_t cmdtyp = DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
+          if (cmdtyp == DEPCMD::DEPSTRTXFER) {
+            depstartxfer_count->fetch_add(1);
+          } else if (cmdtyp == DEPCMD::DEPENDXFER) {
+            dependxfer_count->fetch_add(1);
+          }
+        });
+        reg.SetReadCallback([cmdact_stuck]() -> uint32_t {
+          return DEPCMD::Get(0).FromValue(0).set_CMDACT(cmdact_stuck->load() ? 1 : 0).reg_value();
+        });
+      });
+
+  uint64_t failures_before = 0;
+  dut_.RunInDriverContext([&failures_before](Dwc3& drv) {
+    failures_before = Dwc3TestHelper::GetEpCommandFailures(drv, 0);
+    EXPECT_EQ(Dwc3TestHelper::Ep0QueueSetup(drv), ZX_ERR_TIMED_OUT);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0),
+              Dwc3TestHelper::TransferState::kStartingSingle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 1u);
+    EXPECT_FALSE(Dwc3TestHelper::IsSharedFifoEmpty(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetEpCommandFailures(drv, 0), failures_before + 1);
+  });
+  EXPECT_EQ(depstartxfer_count->load(), 1u);
+
+  // Delayed DEPEVT_CMD_CMPLT(DEPSTRTXFER, status=1) clears State::Setup -> State::None and retires
+  // the rejected TRB without double-counting command_failures.
+  cmdact_stuck->store(false);
+  dut_.RunInDriverContext([failures_before](Dwc3& drv) {
+    Dwc3TestHelper::HandleEvent(
+        drv, Dwc3TestHelper::MakeDepCmdCmpltEvent(0, DEPCMD::DEPSTRTXFER, /*status=*/1));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::None);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), Dwc3TestHelper::TransferState::kIdle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpRsrcId(drv, 0), Endpoint::kInvalidResourceId);
+    EXPECT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 0u);
+    EXPECT_TRUE(Dwc3TestHelper::IsSharedFifoEmpty(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetEpCommandFailures(drv, 0), failures_before + 1);
+  });
+  EXPECT_EQ(dependxfer_count->load(), 0u);
+  EXPECT_EQ(depstartxfer_count->load(), 1u);
+
+  // A subsequent bus reset must see EP0 unarmed and re-arm SETUP via Ep0ResetToSetup().
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    Dwc3TestHelper::HandleResetEvent(drv);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0),
+              Dwc3TestHelper::TransferState::kStartingSingle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 1u);
+    EXPECT_FALSE(Dwc3TestHelper::IsSharedFifoEmpty(drv));
+  });
+  EXPECT_EQ(depstartxfer_count->load(), 2u);
+  EXPECT_EQ(dependxfer_count->load(), 0u);
+}
+
+TEST_F(ControlWriteStatusInterlockTest,
+       Ep0StaleStartTimeoutThenDelayedFailureRearmsSetupWithoutEndTransfer) {
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
+    Dwc3TestHelper::Ep0Reset(drv);
+    Dwc3TestHelper::SetEp0OutEnabled(drv, true);
+    Dwc3TestHelper::SetEp0InEnabled(drv, true);
+    ASSERT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), Dwc3TestHelper::TransferState::kIdle);
+    ASSERT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 0u);
+    ASSERT_EQ(Dwc3TestHelper::GetEpStaleStartsToEnd(drv, 0), 0u);
+    ASSERT_TRUE(Dwc3TestHelper::IsSharedFifoEmpty(drv));
+  });
+
+  auto depstartxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto dependxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(true);
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+
+  dut_.RunInEnvironmentTypeContext(
+      [depstartxfer_count, dependxfer_count, cmdact_stuck](Environment& env) {
+        auto& reg = env.reg_region()[DEPCMD::Get(0).addr()];
+        reg.SetWriteCallback([depstartxfer_count, dependxfer_count](uint64_t val_raw) {
+          const uint32_t cmdtyp = DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
+          if (cmdtyp == DEPCMD::DEPSTRTXFER) {
+            depstartxfer_count->fetch_add(1);
+          } else if (cmdtyp == DEPCMD::DEPENDXFER) {
+            dependxfer_count->fetch_add(1);
+          }
+        });
+        reg.SetReadCallback([cmdact_stuck]() -> uint32_t {
+          return DEPCMD::Get(0).FromValue(0).set_CMDACT(cmdact_stuck->load() ? 1 : 0).reg_value();
+        });
+      });
+
+  uint64_t failures_before = 0;
+  dut_.RunInDriverContext([&failures_before](Dwc3& drv) {
+    failures_before = Dwc3TestHelper::GetEpCommandFailures(drv, 0);
+    EXPECT_EQ(Dwc3TestHelper::Ep0QueueSetup(drv), ZX_ERR_TIMED_OUT);
+    // Re-invoking Ep0QueueSetup() while kStartingSingle records stale_starts_to_end == 1 and defers
+    // arming the new SETUP TRB until the in-flight DEPSTRTXFER completion arrives.
+    EXPECT_OK(Dwc3TestHelper::Ep0QueueSetup(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetEpStaleStartsToEnd(drv, 0), 1u);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), Dwc3TestHelper::TransferState::kIdle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 1u);
+  });
+  EXPECT_EQ(depstartxfer_count->load(), 1u);
+  EXPECT_EQ(dependxfer_count->load(), 0u);
+
+  // Delayed failure drains stale_starts_to_end without issuing DEPENDXFER and immediately re-arms
+  // SETUP.
+  cmdact_stuck->store(false);
+  dut_.RunInDriverContext([failures_before](Dwc3& drv) {
+    Dwc3TestHelper::HandleEvent(
+        drv, Dwc3TestHelper::MakeDepCmdCmpltEvent(0, DEPCMD::DEPSTRTXFER, /*status=*/1));
+    EXPECT_EQ(Dwc3TestHelper::GetEpStaleStartsToEnd(drv, 0), 0u);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::Setup);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0),
+              Dwc3TestHelper::TransferState::kStartingSingle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 1u);
+    EXPECT_FALSE(Dwc3TestHelper::IsSharedFifoEmpty(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetEpCommandFailures(drv, 0), failures_before + 1);
+  });
+  EXPECT_EQ(dependxfer_count->load(), 0u);
+  EXPECT_EQ(depstartxfer_count->load(), 2u);
+}
+
+TEST_F(ControlWriteStatusInterlockTest, Ep0DataOutStartTimeoutKeepsStartingStateAndDoesNotStall) {
+  auto depstartxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto stall_count = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(true);
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+
+  dut_.RunInEnvironmentTypeContext(
+      [depstartxfer_count, stall_count, cmdact_stuck](Environment& env) {
+        auto& reg = env.reg_region()[DEPCMD::Get(0).addr()];
+        reg.SetWriteCallback([depstartxfer_count, stall_count](uint64_t val_raw) {
+          const uint32_t cmdtyp = DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
+          if (cmdtyp == DEPCMD::DEPSTRTXFER) {
+            depstartxfer_count->fetch_add(1);
+          } else if (cmdtyp == DEPCMD::DEPSSTALL) {
+            stall_count->fetch_add(1);
+          }
+        });
+        reg.SetReadCallback([cmdact_stuck]() -> uint32_t {
+          return DEPCMD::Get(0).FromValue(0).set_CMDACT(cmdact_stuck->load() ? 1 : 0).reg_value();
+        });
+      });
+
+  // On ZX_ERR_TIMED_OUT during EpStartSingleTransfer for DataOut, CMDACT is still set: the driver
+  // must not call Ep0EndAndStall() / Ep0QueueSetup() (no DEPSSTALL or second DEPSTRTXFER), and
+  // must keep kStartingSingle and the TRB in ep0_.shared_fifo intact.
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    auto setup =
+        MakeSetupPacket(fdescriptor::EndpointDirection::kOut | fdescriptor::RequestType::kVendor |
+                            fdescriptor::RequestRecipient::kDevice,
+                        0x5d, 0, 0, 8);
+    Dwc3TestHelper::SimulateSetupReceived(drv, setup);
+
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::DataOut);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0),
+              Dwc3TestHelper::TransferState::kStartingSingle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 1u);
+    EXPECT_FALSE(Dwc3TestHelper::IsSharedFifoEmpty(drv));
+    EXPECT_FALSE(Dwc3TestHelper::IsEp0OutStalled(drv));
+  });
+
+  EXPECT_EQ(depstartxfer_count->load(), 1u);
+  EXPECT_EQ(stall_count->load(), 0u);
+
+  // If the delayed DEPSTRTXFER eventually starts and completes DataOut, the control transfer
+  // proceeds normally to WaitNrdyIn and dispatches Control().
+  cmdact_stuck->store(false);
+  control_deferred_.Reset();
+  dut_.RunInDriverContext([this](Dwc3& drv) {
+    fake_dci_.SetDeferControl(true, &control_deferred_);
+    Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0),
+              Dwc3TestHelper::TransferState::kActiveSingle);
+
+    const uint8_t payload[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    Dwc3TestHelper::WriteEp0Buffer(drv, payload, 0, sizeof(payload));
+    Dwc3TestHelper::SimulateDataOutPhase(drv, sizeof(payload));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::WaitNrdyIn);
+  });
+  control_deferred_.Wait();
+  EXPECT_TRUE(fake_dci_.control_called());
+}
+
 TEST_F(ControlWriteStatusInterlockTest, StallsWhenFidlFailsAfterHostNotReady) {
   ASSERT_NO_FATAL_FAILURE(StartDeferredVendorControlWrite());
 

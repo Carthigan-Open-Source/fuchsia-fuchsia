@@ -57,20 +57,33 @@ zx_status_t Dwc3::Ep0Init() {
   return ZX_OK;
 }
 
-void Dwc3::Ep0Start() {
+zx_status_t Dwc3::Ep0Start() {
   TRACE_DURATION("dwc3", "Dwc3::Ep0Start");
-  if (!CmdStartNewConfig(ep0_.out, 0)) {
-    fdf::error("CmdStartNewConfig failed");
+  if (zx_status_t status = CmdStartNewConfig(ep0_.out, 0); status != ZX_OK) {
+    fdf::error("CmdStartNewConfig failed: {}", zx_status_get_string(status));
     ResetEndpoints();
-    return;
+    return status;
   }
-  EpSetConfig(ep0_.out, true);
-  EpSetConfig(ep0_.in, true);
+  if (zx_status_t status = EpSetConfig(ep0_.out, true); status != ZX_OK) {
+    fdf::error("EpSetConfig(ep0_.out) failed: {}", zx_status_get_string(status));
+    ResetEndpoints();
+    return status;
+  }
+  if (zx_status_t status = EpSetConfig(ep0_.in, true); status != ZX_OK) {
+    fdf::error("EpSetConfig(ep0_.in) failed: {}", zx_status_get_string(status));
+    ResetEndpoints();
+    return status;
+  }
 
-  Ep0QueueSetup();
+  if (zx_status_t status = Ep0QueueSetup(); status != ZX_OK) {
+    fdf::error("Ep0QueueSetup failed: {}", zx_status_get_string(status));
+    ResetEndpoints();
+    return status;
+  }
+  return ZX_OK;
 }
 
-void Dwc3::Ep0QueueSetup() {
+zx_status_t Dwc3::Ep0QueueSetup() {
   TRACE_DURATION("dwc3", "Dwc3::Ep0QueueSetup");
   ep0_.setup_generation++;
   ep0_.control_in_flight = false;
@@ -84,31 +97,50 @@ void Dwc3::Ep0QueueSetup() {
   ep0_.test_mode = 0;
   ep0_.state = Ep0::State::Setup;
   if (ep0_.out.stale_starts_to_end > 0 || ep0_.in.stale_starts_to_end > 0) {
-    return;
+    // Deferred arming: HandleEpTransferStartedEvent() will re-invoke Ep0QueueSetup() once all
+    // stale starts have drained.
+    return ZX_OK;
   }
   if (auto status = ep0_.buffer->CacheFlushInvalidate(0, sizeof(fdescriptor::wire::UsbSetup));
       status.is_error()) {
     fdf::error("CacheFlushInvalidate failed: {}", status);
     ep0_.state = Ep0::State::None;
-    return;
+    return status.status_value();
   }
-  EpStartSingleTransfer(ep0_.out, ep0_.shared_fifo, TRB_TRBCTL_SETUP, ep0_.buffer->phys(),
-                        sizeof(fdescriptor::wire::UsbSetup));
+  if (zx_status_t status =
+          EpStartSingleTransfer(ep0_.out, ep0_.shared_fifo, TRB_TRBCTL_SETUP, ep0_.buffer->phys(),
+                                sizeof(fdescriptor::wire::UsbSetup));
+      status != ZX_OK) {
+    fdf::error("Ep0QueueSetup: EpStartSingleTransfer failed: {}", zx_status_get_string(status));
+    if (status != ZX_ERR_TIMED_OUT) {
+      ep0_.state = Ep0::State::None;
+    }
+    return status;
+  }
+  return ZX_OK;
 }
 
-void Dwc3::Ep0StartEndpoints() {
+zx_status_t Dwc3::Ep0StartEndpoints() {
   TRACE_DURATION("dwc3", "Dwc3::Ep0StartEndpoints");
   fdf::debug("Dwc3::Ep0StartEndpoints");
 
   ep0_.in.type = fdescriptor::EndpointType::kControl;
   ep0_.in.interval = 0;
-  CmdEpSetConfig(ep0_.in, true);
+  if (zx_status_t status = CmdEpSetConfig(ep0_.in, true); status != ZX_OK) {
+    fdf::error("Ep0StartEndpoints: CmdEpSetConfig(ep0_.in) failed: {}",
+               zx_status_get_string(status));
+    return status;
+  }
 
   // The hard-coded value of '2' here is required by specification, see 'Start
   // New Configuration (DEPSTARTCFG)' in the programming guide. We call this
   // function upon receiving a SetConfiguration call, prior to setting up
   // endpoints > 1.
-  CmdStartNewConfig(ep0_.out, 2);
+  if (zx_status_t status = CmdStartNewConfig(ep0_.out, 2); status != ZX_OK) {
+    fdf::error("Ep0StartEndpoints: CmdStartNewConfig(2) failed: {}", zx_status_get_string(status));
+    return status;
+  }
+  return ZX_OK;
 }
 
 void Dwc3::HandleEp0TransferCompleteEvent(uint8_t ep_num) {
@@ -227,8 +259,17 @@ void Dwc3::HandleEp0TransferCompleteEvent(uint8_t ep_num) {
         ep0_.cur_transfer_len =
             fbl::round_up<size_t>(ep0_.cur_setup.w_length, ep0_.out.max_packet_size);
         ZX_DEBUG_ASSERT(ep0_.cur_transfer_len <= ep0_.buffer->size());
-        EpStartSingleTransfer(ep0_.out, ep0_.shared_fifo, TRB_TRBCTL_CONTROL_DATA,
-                              ep0_.buffer->phys(), ep0_.cur_transfer_len);
+        if (zx_status_t status =
+                EpStartSingleTransfer(ep0_.out, ep0_.shared_fifo, TRB_TRBCTL_CONTROL_DATA,
+                                      ep0_.buffer->phys(), ep0_.cur_transfer_len);
+            status != ZX_OK) {
+          fdf::error("EP0 DataOut start failed: {}", zx_status_get_string(status));
+          if (status != ZX_ERR_TIMED_OUT) {
+            Ep0EndAndStall();
+            static_cast<void>(Ep0QueueSetup());
+            break;
+          }
+        }
         ep0_.state = Ep0::State::DataOut;
       } else {
         ep0_.state = Ep0::State::DataIn;
@@ -298,9 +339,18 @@ void Dwc3::HandleEp0TransferCompleteEvent(uint8_t ep_num) {
 
       if (transferred < ep0_.cur_setup.w_length && (transferred % ep0_.in.max_packet_size) == 0 &&
           transferred > 0) {
-        ep0_.state = Ep0::State::WaitZlpIn;
         ep0_.cur_transfer_len = 0;
-        EpStartSingleTransfer(ep0_.in, ep0_.shared_fifo, TRB_TRBCTL_CONTROL_DATA, 0, 0);
+        if (zx_status_t status =
+                EpStartSingleTransfer(ep0_.in, ep0_.shared_fifo, TRB_TRBCTL_CONTROL_DATA, 0, 0);
+            status != ZX_OK) {
+          fdf::error("EP0 WaitZlpIn start failed: {}", zx_status_get_string(status));
+          if (status != ZX_ERR_TIMED_OUT) {
+            Ep0EndAndStall();
+            static_cast<void>(Ep0QueueSetup());
+            break;
+          }
+        }
+        ep0_.state = Ep0::State::WaitZlpIn;
         break;
       }
 
@@ -396,7 +446,16 @@ void Dwc3::HandleEp0TransferNotReadyEvent(uint8_t ep_num, uint32_t stage) {
       break;
     case Ep0::State::WaitNrdyOut:
       if (ep_num == kEp0Out) {
-        EpStartSingleTransfer(ep0_.out, ep0_.shared_fifo, TRB_TRBCTL_STATUS_3, 0, 0);
+        if (zx_status_t status =
+                EpStartSingleTransfer(ep0_.out, ep0_.shared_fifo, TRB_TRBCTL_STATUS_3, 0, 0);
+            status != ZX_OK) {
+          fdf::error("EP0 StatusOut start failed: {}", zx_status_get_string(status));
+          if (status != ZX_ERR_TIMED_OUT) {
+            Ep0EndAndStall();
+            static_cast<void>(Ep0QueueSetup());
+            break;
+          }
+        }
         ep0_.state = Ep0::State::Status;
       }
       break;
@@ -447,7 +506,7 @@ void Dwc3::Ep0EndAndStall() {
   EpSetStall(ep0_.out, true);
 }
 
-void Dwc3::Ep0StartStatusIn() {
+bool Dwc3::Ep0StartStatusIn() {
   if (ep0_.control_in_flight) {
     const std::string detail = std::format(
         "Control([type=0x{:02x} req=0x{:02x} val=0x{:04x} idx=0x{:04x} len={}]) "
@@ -457,13 +516,22 @@ void Dwc3::Ep0StartStatusIn() {
     fdf::error("Refusing EP0 IN status stage while {}", detail);
     metrics_.RecordEvent(std::format("ep0: Aborted status stage with {}", detail));
     Ep0EndAndStall();
-    Ep0QueueSetup();
-    return;
+    static_cast<void>(Ep0QueueSetup());
+    return false;
   }
   const uint32_t trb_control =
       (ep0_.cur_setup.w_length == 0) ? TRB_TRBCTL_STATUS_2 : TRB_TRBCTL_STATUS_3;
-  EpStartSingleTransfer(ep0_.in, ep0_.shared_fifo, trb_control, 0, 0);
+  if (zx_status_t status = EpStartSingleTransfer(ep0_.in, ep0_.shared_fifo, trb_control, 0, 0);
+      status != ZX_OK) {
+    fdf::error("EP0 StatusIn start failed: {}", zx_status_get_string(status));
+    if (status != ZX_ERR_TIMED_OUT) {
+      Ep0EndAndStall();
+      static_cast<void>(Ep0QueueSetup());
+      return false;
+    }
+  }
   ep0_.state = Ep0::State::Status;
+  return true;
 }
 
 void Dwc3::HandleEp0Setup(size_t length) {
@@ -499,7 +567,13 @@ void Dwc3::HandleEp0Setup(size_t length) {
               (ep0_.state != Ep0::State::TwoStage && ep0_.state != Ep0::State::WaitFidl)) {
             return;
           }
-          Ep0StartEndpoints();
+          if (zx_status_t status = Ep0StartEndpoints(); status != ZX_OK) {
+            if (status != ZX_ERR_TIMED_OUT) {
+              Ep0EndAndStall();
+              static_cast<void>(Ep0QueueSetup());
+            }
+            return;
+          }
           DoControlCall(setup, length);
         });
         return;
@@ -634,7 +708,9 @@ void Dwc3::DoControlCall(fdescriptor::wire::UsbSetup setup, size_t length) {
             ep0_.state = Ep0::State::WaitHost;
             break;
           case Ep0::State::WaitFidl:
-            Ep0StartStatusIn();
+            if (!Ep0StartStatusIn()) {
+              return;
+            }
             break;
           case Ep0::State::WaitHost:
             // Nonsensical case that should never happen. See state commentary.
@@ -663,8 +739,16 @@ void Dwc3::DoControlCall(fdescriptor::wire::UsbSetup setup, size_t length) {
               fdf::debug("HandleSetup success: actual {}", read_data.size_bytes());
               // queue a write for the data phase
               ep0_.cur_transfer_len = read_data.size_bytes();
-              EpStartSingleTransfer(ep0_.in, ep0_.shared_fifo, TRB_TRBCTL_CONTROL_DATA,
-                                    ep0_.buffer->phys(), read_data.size_bytes());
+              if (zx_status_t status =
+                      EpStartSingleTransfer(ep0_.in, ep0_.shared_fifo, TRB_TRBCTL_CONTROL_DATA,
+                                            ep0_.buffer->phys(), read_data.size_bytes());
+                  status != ZX_OK) {
+                fdf::error("EP0 DataIn start failed: {}", zx_status_get_string(status));
+                if (status != ZX_ERR_TIMED_OUT) {
+                  fail();
+                  return;
+                }
+              }
             }
         }
 

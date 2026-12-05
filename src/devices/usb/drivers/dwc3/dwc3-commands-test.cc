@@ -2,7 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/inspect/cpp/reader.h>
+
 #include <atomic>
+#include <memory>
 
 #include <gtest/gtest.h>
 
@@ -434,7 +437,7 @@ TEST_F(Dwc3CommandsTest, CmdEpSetStall) {
     ASSERT_NE(uep, nullptr);
     auto& ep = uep->ep;
 
-    Dwc3TestHelper::CmdEpSetStall(drv, ep);
+    EXPECT_EQ(Dwc3TestHelper::CmdEpSetStall(drv, ep), ZX_OK);
   });
 
   ASSERT_TRUE(cmd_written_.load());
@@ -455,14 +458,14 @@ TEST_F(Dwc3CommandsTest, CmdEpClearStall) {
     ASSERT_NE(in_uep, nullptr);
 
     Dwc3TestHelper::SetConnectionSpeed(drv, fdescriptor::UsbSpeed::kSuper);
-    Dwc3TestHelper::CmdEpClearStall(drv, in_uep->ep);
+    EXPECT_EQ(Dwc3TestHelper::CmdEpClearStall(drv, in_uep->ep), ZX_OK);
     const auto ss_in_cmd = DEPCMD::Get(3).FromValue(last_depcmd_raw_.load());
     EXPECT_EQ(ss_in_cmd.CMDTYP(), DEPCMD::DEPCSTALL);
     EXPECT_EQ(ss_in_cmd.CMDACT(), 1u);
     EXPECT_EQ(ss_in_cmd.CMDIOC(), 0u);
     EXPECT_EQ(ss_in_cmd.CLEARPENDIN(), 1u);
 
-    Dwc3TestHelper::CmdEpClearStall(drv, out_uep->ep);
+    EXPECT_EQ(Dwc3TestHelper::CmdEpClearStall(drv, out_uep->ep), ZX_OK);
     const auto ss_out_cmd = DEPCMD::Get(2).FromValue(last_depcmd_raw_.load());
     EXPECT_EQ(ss_out_cmd.CMDTYP(), DEPCMD::DEPCSTALL);
     EXPECT_EQ(ss_out_cmd.CMDACT(), 1u);
@@ -470,14 +473,14 @@ TEST_F(Dwc3CommandsTest, CmdEpClearStall) {
     EXPECT_EQ(ss_out_cmd.CLEARPENDIN(), 0u);
 
     Dwc3TestHelper::SetConnectionSpeed(drv, fdescriptor::UsbSpeed::kEnhancedSuper);
-    Dwc3TestHelper::CmdEpClearStall(drv, in_uep->ep);
+    EXPECT_EQ(Dwc3TestHelper::CmdEpClearStall(drv, in_uep->ep), ZX_OK);
     EXPECT_EQ(DEPCMD::Get(3).FromValue(last_depcmd_raw_.load()).CLEARPENDIN(), 1u);
 
-    Dwc3TestHelper::CmdEpClearStall(drv, out_uep->ep);
+    EXPECT_EQ(Dwc3TestHelper::CmdEpClearStall(drv, out_uep->ep), ZX_OK);
     EXPECT_EQ(DEPCMD::Get(2).FromValue(last_depcmd_raw_.load()).CLEARPENDIN(), 0u);
 
     Dwc3TestHelper::SetConnectionSpeed(drv, fdescriptor::UsbSpeed::kHigh);
-    Dwc3TestHelper::CmdEpClearStall(drv, in_uep->ep);
+    EXPECT_EQ(Dwc3TestHelper::CmdEpClearStall(drv, in_uep->ep), ZX_OK);
     EXPECT_EQ(DEPCMD::Get(3).FromValue(last_depcmd_raw_.load()).CLEARPENDIN(), 0u);
   });
 
@@ -536,6 +539,101 @@ TEST_F(Dwc3CommandsTest, WaitForCmdActTimeout) {
   });
 
   EXPECT_TRUE(cmd_written_.load());
+}
+
+TEST_F(Dwc3CommandsTest, WaitForCmdActReportsCmdStatusErrors) {
+  auto mock_cmd_status = std::make_shared<std::atomic<uint32_t>>(0);
+  auto mock_timeout = std::make_shared<std::atomic<bool>>(false);
+  auto depcmd_val = std::make_shared<std::atomic<uint32_t>>(0);
+
+  auto cleanup_depcmd2 = DeferClearDepcmdCallbacks(2);
+
+  dut_.RunInEnvironmentTypeContext([mock_cmd_status, mock_timeout, depcmd_val](Environment& env) {
+    auto& depcmd = env.reg_region()[DEPCMD::Get(2).addr()];
+    depcmd.SetReadCallback([depcmd_val]() -> uint32_t { return depcmd_val->load(); });
+    depcmd.SetWriteCallback([mock_cmd_status, mock_timeout, depcmd_val](uint64_t val_raw) {
+      auto reg = DEPCMD::Get(2).FromValue(static_cast<uint32_t>(val_raw));
+      if (mock_timeout->load()) {
+        reg.set_CMDACT(1);
+      } else {
+        reg.set_CMDACT(0).set_CMDSTATUS(mock_cmd_status->load());
+      }
+      depcmd_val->store(reg.reg_value());
+    });
+  });
+
+  struct StatusCase {
+    const char* name;
+    bool timeout;
+    uint32_t cmd_status;
+    zx_status_t expected_status;
+    bool expects_failure_increment;
+    bool expects_timeout_increment;
+  };
+  constexpr StatusCase kCases[] = {
+      {"Success", false, 0, ZX_OK, false, false},
+      {"NoTransferResource", false, 1, ZX_ERR_NO_RESOURCES, true, false},
+      {"BusExpiry", false, 2, ZX_ERR_SHOULD_WAIT, true, false},
+      {"OtherError", false, 3, ZX_ERR_IO, true, false},
+      {"CmdActTimeout", true, 0, ZX_ERR_TIMED_OUT, true, true},
+  };
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    auto* uep = Dwc3TestHelper::GetUserEndpoint(drv, 2);
+    ASSERT_NE(uep, nullptr);
+    auto& ep = uep->ep;
+    ep.type = fdescriptor::EndpointType::kBulk;
+    ep.max_packet_size = 512;
+    ep.interval = 0;
+
+    uint64_t expected_failures = ep.command_failures;
+    uint64_t expected_timeouts = Dwc3TestHelper::GetCmdActTimeouts(drv);
+
+    for (const StatusCase& test_case : kCases) {
+      SCOPED_TRACE(test_case.name);
+      mock_timeout->store(test_case.timeout);
+      mock_cmd_status->store(test_case.cmd_status);
+
+      auto verify_command = [&](const char* cmd_name, zx_status_t status) {
+        SCOPED_TRACE(cmd_name);
+        EXPECT_EQ(status, test_case.expected_status);
+        if (test_case.expects_failure_increment) {
+          expected_failures++;
+        }
+        if (test_case.expects_timeout_increment) {
+          expected_timeouts++;
+        }
+        EXPECT_EQ(ep.command_failures, expected_failures);
+        EXPECT_EQ(Dwc3TestHelper::GetCmdActTimeouts(drv), expected_timeouts);
+      };
+
+      verify_command("CmdEpStartTransfer", Dwc3TestHelper::CmdEpStartTransfer(drv, ep, 0x1000));
+      verify_command("CmdEpSetConfig", Dwc3TestHelper::CmdEpSetConfig(drv, ep, false));
+      verify_command("CmdStartNewConfig", Dwc3TestHelper::CmdStartNewConfig(drv, ep, 2));
+      verify_command("CmdEpSetStall", Dwc3TestHelper::CmdEpSetStall(drv, ep));
+      verify_command("CmdEpClearStall", Dwc3TestHelper::CmdEpClearStall(drv, ep));
+    }
+
+    inspect::Inspector inspector = Dwc3TestHelper::RecordMetrics(drv);
+    auto hierarchy = inspect::ReadFromVmo(inspector.DuplicateVmo()).take_value();
+    const auto* history = hierarchy.GetByPath({"event_history"});
+    ASSERT_NE(history, nullptr);
+    bool saw_timeout_msg = false;
+    bool saw_bogus_cmdstatus_0 = false;
+    for (const auto& child : history->children()) {
+      const auto* msg = child.node().get_property<inspect::StringPropertyValue>("event");
+      if (msg != nullptr) {
+        if (msg->value().find("timed out waiting for CMDACT") != std::string::npos) {
+          saw_timeout_msg = true;
+        }
+        if (msg->value().find("CMDSTATUS=0") != std::string::npos) {
+          saw_bogus_cmdstatus_0 = true;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_timeout_msg);
+    EXPECT_FALSE(saw_bogus_cmdstatus_0);
+  });
 }
 
 }  // namespace dwc3

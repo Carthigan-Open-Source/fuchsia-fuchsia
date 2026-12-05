@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <format>
 
 #include "src/devices/usb/drivers/dwc3/dwc3-regs.h"
 #include "src/devices/usb/drivers/dwc3/dwc3.h"
@@ -82,8 +83,38 @@ class ScopedUsb2PhyClockUngate {
 
 static constexpr uint32_t kEarlyLoopExitCount = 100000;
 
-// Spin wait for a command to complete with an early exit if stuck.
-bool Dwc3::WaitForCmdAct(const char* caller_name, const uint8_t ep_num) {
+void Dwc3::RecordEpCommandFailure(uint8_t ep_num, const char* caller_name,
+                                  std::optional<uint32_t> cmd_status, bool skipped_active) {
+  if (is_ep0_num(ep_num)) {
+    ((ep_num == kEp0Out) ? ep0_.out : ep0_.in).command_failures++;
+  } else if (UserEndpoint* const uep = get_user_endpoint(ep_num); uep != nullptr) {
+    uep->ep.command_failures++;
+  }
+  if (skipped_active) {
+    metrics_.RecordEvent(
+        std::format("{} for ep{} skipped: previous command still active", caller_name, ep_num));
+  } else if (cmd_status.has_value()) {
+    metrics_.RecordEvent(
+        std::format("{} for ep{} failed with CMDSTATUS={}", caller_name, ep_num, *cmd_status));
+  } else {
+    metrics_.RecordEvent(
+        std::format("{} for ep{} timed out waiting for CMDACT", caller_name, ep_num));
+  }
+}
+
+zx_status_t Dwc3::CmdStatusToZxStatus(uint32_t cmd_status) {
+  switch (cmd_status) {
+    case 1:  // No Transfer Resource
+      return ZX_ERR_NO_RESOURCES;
+    case 2:  // Bus Expiry (isochronous)
+      return ZX_ERR_SHOULD_WAIT;
+    default:
+      return ZX_ERR_IO;
+  }
+}
+
+// Spin wait for a command to complete with an early exit if stuck, then check DEPCMD.CMDSTATUS.
+zx_status_t Dwc3::WaitForCmdAct(const char* caller_name, const uint8_t ep_num) {
   TRACE_DURATION("dwc3", "Dwc3::WaitForCmdAct", "caller", caller_name);
 
   auto* mmio = get_mmio();
@@ -95,15 +126,24 @@ bool Dwc3::WaitForCmdAct(const char* caller_name, const uint8_t ep_num) {
       fdf::error("Dwc3::WaitForCmdAct() Forced exit from spin loop for {:s} for ep{}", caller_name,
                  ep_num);
       metrics_.RecordCmdActTimeout();
-      return false;
+      RecordEpCommandFailure(ep_num, caller_name, std::nullopt);
+      return ZX_ERR_TIMED_OUT;
     }
-    if (!DEPCMD::Get(ep_num).ReadFrom(mmio).CMDACT()) {
-      return true;
+    const auto cmd = DEPCMD::Get(ep_num).ReadFrom(mmio);
+    if (!cmd.CMDACT()) {
+      const uint32_t cmd_status = cmd.CMDSTATUS();
+      if (cmd_status == 0) {
+        return ZX_OK;
+      }
+      fdf::error("Dwc3::WaitForCmdAct() {:s} for ep{} failed with CMDSTATUS={}", caller_name,
+                 ep_num, cmd_status);
+      RecordEpCommandFailure(ep_num, caller_name, cmd_status);
+      return CmdStatusToZxStatus(cmd_status);
     }
   }
 }
 
-bool Dwc3::CmdStartNewConfig(const Endpoint& ep, uint32_t rsrc_id_base) {
+zx_status_t Dwc3::CmdStartNewConfig(const Endpoint& ep, uint32_t rsrc_id_base) {
   TRACE_DURATION("dwc3", "Dwc3::CmdStartNewConfig", "ep_num", ep.ep_num, "rsrc_id_base",
                  rsrc_id_base);
 
@@ -130,7 +170,7 @@ bool Dwc3::CmdStartNewConfig(const Endpoint& ep, uint32_t rsrc_id_base) {
   return WaitForCmdAct(__func__, ep_num);
 }
 
-void Dwc3::CmdEpSetConfig(const Endpoint& ep, bool modify) {
+zx_status_t Dwc3::CmdEpSetConfig(const Endpoint& ep, bool modify) {
   TRACE_DURATION("dwc3", "Dwc3::CmdEpSetConfig", "ep_num", ep.ep_num, "modify", modify);
   auto* mmio = get_mmio();
   const uint8_t ep_num = ep.ep_num;
@@ -160,10 +200,10 @@ void Dwc3::CmdEpSetConfig(const Endpoint& ep, bool modify) {
   DEPCMDPAR2::Get(ep_num).FromValue(0).WriteTo(mmio);
   DEPCMD::Get(ep_num).FromValue(0).set_CMDTYP(DEPCMD::DEPCFG).set_CMDACT(1).WriteTo(mmio);
 
-  WaitForCmdAct(__func__, ep_num);
+  return WaitForCmdAct(__func__, ep_num);
 }
 
-void Dwc3::CmdEpTransferConfig(const Endpoint& ep) {
+zx_status_t Dwc3::CmdEpTransferConfig(const Endpoint& ep) {
   TRACE_DURATION("dwc3", "Dwc3::CmdEpTransferConfig", "ep_num", ep.ep_num);
   auto* mmio = get_mmio();
   const uint8_t ep_num = ep.ep_num;
@@ -173,10 +213,10 @@ void Dwc3::CmdEpTransferConfig(const Endpoint& ep) {
   DEPCMDPAR2::Get(ep_num).FromValue(0).WriteTo(mmio);
   DEPCMD::Get(ep_num).FromValue(0).set_CMDTYP(DEPCMD::DEPXFERCFG).set_CMDACT(1).WriteTo(mmio);
 
-  WaitForCmdAct(__func__, ep_num);
+  return WaitForCmdAct(__func__, ep_num);
 }
 
-void Dwc3::CmdEpStartTransfer(const Endpoint& ep, zx_paddr_t trb_phys) {
+zx_status_t Dwc3::CmdEpStartTransfer(const Endpoint& ep, zx_paddr_t trb_phys) {
   TRACE_DURATION("dwc3", "Dwc3::CmdEpStartTransfer", "ep_num", ep.ep_num, "trb_phys", trb_phys);
   auto* mmio = get_mmio();
   const uint8_t ep_num = ep.ep_num;
@@ -204,7 +244,7 @@ void Dwc3::CmdEpStartTransfer(const Endpoint& ep, zx_paddr_t trb_phys) {
       .set_CMDIOC(1)
       .WriteTo(mmio);
 
-  WaitForCmdAct(__func__, ep_num);
+  return WaitForCmdAct(__func__, ep_num);
 }
 
 bool Dwc3::CmdEpUpdateTransfer(const Endpoint& ep) {
@@ -231,6 +271,7 @@ bool Dwc3::CmdEpUpdateTransfer(const Endpoint& ep) {
   if (DEPCMD::Get(ep_num).ReadFrom(mmio).CMDACT()) {
     fdf::error("Dwc3::CmdEpUpdateTransfer ep{}: previous command still active, not issuing",
                ep_num);
+    RecordEpCommandFailure(ep_num, __func__, std::nullopt, /*skipped_active=*/true);
     return false;
   }
 
@@ -248,13 +289,7 @@ bool Dwc3::CmdEpUpdateTransfer(const Endpoint& ep) {
       .set_CMDIOC(0)
       .WriteTo(mmio);
 
-  if (!WaitForCmdAct(__func__, ep_num)) {
-    return false;
-  }
-
-  if (const uint32_t status = DEPCMD::Get(ep_num).ReadFrom(mmio).CMDSTATUS(); status != 0) {
-    fdf::error("Dwc3::CmdEpUpdateTransfer ep{} (rsrc_id={}): rejected with CMDSTATUS {}", ep_num,
-               ep.rsrc_id, status);
+  if (WaitForCmdAct(__func__, ep_num) != ZX_OK) {
     return false;
   }
   return true;
@@ -295,7 +330,7 @@ bool Dwc3::CmdEpEndTransfer(Endpoint& ep, uint32_t rsrc_id, bool cmd_ioc) {
       .set_HIPRI_FORCERM(1)
       .WriteTo(mmio);
 
-  const bool ok = WaitForCmdAct(__func__, ep_num);
+  const bool ok = (WaitForCmdAct(__func__, ep_num) == ZX_OK);
   if (!ok && !is_ep0_num(ep_num)) {
     ep.dma_quiesce_uncertain = true;
     fdf::warn(
@@ -312,7 +347,7 @@ bool Dwc3::CmdEpEndTransfer(Endpoint& ep, uint32_t rsrc_id, bool cmd_ioc) {
   return ok;
 }
 
-void Dwc3::CmdEpSetStall(const Endpoint& ep) {
+zx_status_t Dwc3::CmdEpSetStall(const Endpoint& ep) {
   TRACE_DURATION("dwc3", "Dwc3::CmdEpSetStall", "ep_num", ep.ep_num);
   auto* mmio = get_mmio();
 
@@ -328,10 +363,10 @@ void Dwc3::CmdEpSetStall(const Endpoint& ep) {
       .set_CMDIOC(0)
       .WriteTo(mmio);
 
-  WaitForCmdAct(__func__, ep_num);
+  return WaitForCmdAct(__func__, ep_num);
 }
 
-void Dwc3::CmdEpClearStall(const Endpoint& ep) {
+zx_status_t Dwc3::CmdEpClearStall(const Endpoint& ep) {
   TRACE_DURATION("dwc3", "Dwc3::CmdEpClearStall", "ep_num", ep.ep_num);
   auto* mmio = get_mmio();
 
@@ -353,7 +388,7 @@ void Dwc3::CmdEpClearStall(const Endpoint& ep) {
       .set_CMDIOC(0)
       .WriteTo(mmio);
 
-  WaitForCmdAct(__func__, ep_num);
+  return WaitForCmdAct(__func__, ep_num);
 }
 
 }  // namespace dwc3

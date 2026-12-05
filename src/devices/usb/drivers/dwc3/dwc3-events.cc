@@ -106,16 +106,15 @@ void Dwc3::HandleEpEvent(uint32_t event) {
       fdf::debug("ep[{}] DEPEVT_CMD_COMPLETE: type {} rsrc_id {} status {}", ep_num, cmd_type,
                  rsrc_id, status);
       if (status != 0) {
-        if (is_ep0_num(ep_num)) {
-          ((ep_num == kEp0Out) ? ep0_.out : ep0_.in).command_failures++;
-        } else {
-          UserEndpoint* const uep = get_user_endpoint(ep_num);
-          if (uep) {
-            uep->ep.command_failures++;
-          }
-        }
+        // WaitForCmdAct() already incremented command_failures (either via CMDSTATUS != 0 or on
+        // ZX_ERR_TIMED_OUT). Do not double-count, and for DEPSTRTXFER roll back only completions
+        // whose WaitForCmdAct() timed out rather than commands already rolled back synchronously.
         metrics_.RecordEvent(
             std::format("ep[{}] command {} failed with status {}", ep_num, cmd_type, status));
+        if (cmd_type == DEPCMD::DEPSTRTXFER) {
+          HandleEpTransferStartFailedEvent(ep_num, status);
+        }
+        break;
       }
       switch (cmd_type) {
         case DEPCMD::DEPSTRTXFER:
@@ -320,13 +319,15 @@ void Dwc3::HandleIrq(async_dispatcher_t* dispatcher, async::IrqBase* irq, zx_sta
   }
 }
 
-void Dwc3::StartEvents() {
+zx_status_t Dwc3::StartEvents() {
   TRACE_DURATION("dwc3", "Dwc3::StartEvents");
   // StartEvents() is private and only called by StartPeripheralMode() before setting
   // peripheral_started_ = true; it must not re-run while DCTL.RUN_STOP is already asserted.
   ZX_DEBUG_ASSERT(!peripheral_started_);
   ep0_.out.stale_starts_to_end = 0;
   ep0_.in.stale_starts_to_end = 0;
+  ep0_.out.sync_failed_start_events = 0;
+  ep0_.in.sync_failed_start_events = 0;
   if (ep0_.shared_fifo.TotalSlots() > 0) {
     ep0_.shared_fifo.SkipTrbs(ep0_.out.queued_trbs + ep0_.in.queued_trbs);
     ep0_.out.queued_trbs = 0;
@@ -335,11 +336,12 @@ void Dwc3::StartEvents() {
   for (UserEndpoint& uep : user_endpoints_) {
     uep.ep.stale_starts_to_end = 0;
     uep.ep.stale_cancels_to_ignore = 0;
+    uep.ep.sync_failed_start_events = 0;
   }
   zx::result result = event_fifo_.Init(bti_, /*cached=*/true);
   if (result.is_error()) {
     fdf::error("Failed to init event fifo {}", result);
-    return;
+    return result.status_value();
   }
 
   auto* mmio = get_mmio();
@@ -371,6 +373,7 @@ void Dwc3::StartEvents() {
       .WriteTo(mmio);
 
   GEVNTSIZ::Get(0).FromValue(0).set_EVENTSIZ(kBufferSize).set_EVNTINTRPTMASK(0).WriteTo(mmio);
+  return ZX_OK;
 }
 
 void Dwc3::StopEvents() {
@@ -438,6 +441,7 @@ void Dwc3::StopEvents() {
   for (Endpoint* ep : {&ep0_.out, &ep0_.in}) {
     const bool had_stale = ep->stale_starts_to_end > 0;
     ep->stale_starts_to_end = 0;
+    ep->sync_failed_start_events = 0;
     if (had_stale && !ep->enabled) {
       EpEnable(*ep, false);
     }
@@ -449,6 +453,7 @@ void Dwc3::StopEvents() {
     }
     uep.ep.stale_starts_to_end = 0;
     uep.ep.stale_cancels_to_ignore = 0;
+    uep.ep.sync_failed_start_events = 0;
     if (had_stale && !uep.ep.enabled) {
       EpEnable(uep.ep, false);
     }

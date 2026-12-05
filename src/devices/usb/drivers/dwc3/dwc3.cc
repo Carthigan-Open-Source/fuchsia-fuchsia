@@ -922,6 +922,7 @@ zx_status_t Dwc3::ResetHw() {
   zx::time start = zx::clock::get_monotonic();
   while (DCTL::Get().ReadFrom(mmio).CSFTRST()) {
     if ((zx::clock::get_monotonic() - start) >= kHwResetTimeout) {
+      metrics_.RecordResetTimeout();
       metrics_.RecordEvent("Error: Hardware reset timed out!");
       for (const UserEndpoint& uep : user_endpoints_) {
         if (uep.server.has_value() && uep.server->HasDeferredUnpinVmos()) {
@@ -936,6 +937,7 @@ zx_status_t Dwc3::ResetHw() {
       }
       return ZX_ERR_TIMED_OUT;
     }
+    zx::nanosleep(zx::deadline_after(zx::msec(1)));
   }
 
   // Fuchsia's dwc3.cc currently only supports device/peripheral mode.
@@ -950,6 +952,7 @@ zx_status_t Dwc3::ResetHw() {
 
   for (Endpoint* ep : {&ep0_.out, &ep0_.in}) {
     ep->stale_starts_to_end = 0;
+    ep->sync_failed_start_events = 0;
     if (ep0_.shared_fifo.TotalSlots() > 0 && ep->queued_trbs > 0) {
       ep0_.shared_fifo.SkipTrbs(ep->queued_trbs);
       ep->queued_trbs = 0;
@@ -958,6 +961,7 @@ zx_status_t Dwc3::ResetHw() {
   for (UserEndpoint& uep : user_endpoints_) {
     uep.ep.stale_starts_to_end = 0;
     uep.ep.stale_cancels_to_ignore = 0;
+    uep.ep.sync_failed_start_events = 0;
     uep.ep.dma_quiesce_uncertain = false;
     if (uep.server.has_value()) {
       uep.server->OnEndpointIdle();
@@ -1018,7 +1022,7 @@ void Dwc3::SetDeviceAddress(uint32_t address) {
   }
 }
 
-void Dwc3::StartPeripheralMode() {
+zx_status_t Dwc3::StartPeripheralMode() {
   TRACE_DURATION("dwc3", "Dwc3::StartPeripheralMode");
   ZX_DEBUG_ASSERT(!peripheral_started_);
   auto* mmio = get_mmio();
@@ -1066,14 +1070,86 @@ void Dwc3::StartPeripheralMode() {
       .WriteTo(mmio);
 
   // Program the location of the event buffer, then enable event delivery.
-  StartEvents();
+  if (zx_status_t status = StartEvents(); status != ZX_OK) {
+    fdf::error("StartPeripheralMode: StartEvents failed ({}); refusing to assert DCTL.RUN_STOP",
+               zx_status_get_string(status));
+    StopEvents();
+    return status;
+  }
 
-  Ep0Start();
+  if (zx_status_t status = Ep0Start(); status != ZX_OK) {
+    fdf::error("StartPeripheralMode: Ep0Start failed ({}); refusing to assert DCTL.RUN_STOP",
+               zx_status_get_string(status));
+    StopEvents();
+    Ep0Reset();
+    return status;
+  }
+
+  // Per Synopsys DWC_usb31 Databook §4.1.1 / §8.1.1, never assert DCTL.RUN_STOP unless EP0 OUT
+  // has an armed SETUP TRB.
+  if (ep0_.state != Ep0::State::Setup ||
+      ep0_.out.transfer_state != Endpoint::TransferState::kStartingSingle) {
+    fdf::error(
+        "StartPeripheralMode: EP0 not armed after Ep0Start (state={}, xfer_state={}); "
+        "refusing to assert DCTL.RUN_STOP",
+        ep0_.state, ep0_.out.transfer_state);
+    StopEvents();
+    Ep0Reset();
+    return ZX_ERR_BAD_STATE;
+  }
 
   // Set the run/stop bit to start the controller, masking write-trigger ULSTCHNGREQ and KeepConnect
   // bits to 0 so RMW does not trigger unintended link-state transitions.
   peripheral_started_ = true;
   DCTL::Get().ReadFrom(mmio).set_ULSTCHNGREQ(0).set_KeepConnect(0).set_RUN_STOP(1).WriteTo(mmio);
+  return ZX_OK;
+}
+
+zx_status_t Dwc3::StartPeripheralModeWithRetry() {
+  zx_status_t status = StartPeripheralMode();
+  if (status == ZX_OK) {
+    return ZX_OK;
+  }
+  fdf::warn("StartPeripheralMode failed ({}); resetting controller and retrying once",
+            zx_status_get_string(status));
+  metrics_.RecordEvent("StartPeripheralMode failed; resetting controller and retrying once");
+  if (zx_status_t reset_status = ResetHw(); reset_status != ZX_OK) {
+    fdf::error("ResetHw failed during StartPeripheralMode retry: {}",
+               zx_status_get_string(reset_status));
+    return reset_status;
+  }
+  status = StartPeripheralMode();
+  if (status != ZX_OK) {
+    static_cast<void>(ResetHw());
+  }
+  return status;
+}
+
+void Dwc3::FailConnect() {
+  metrics_.RecordConnectFailure();
+  link_connected_ = false;
+  connection_speed_ = fdescriptor::UsbSpeed::kUndefined;
+  // PowerDownCore() returns early without suspending the platform extension when !power_on_.
+  // Ensure it runs full teardown if ApplyConnectStatusChanged(true) failed during ResetHw() before
+  // setting power_on_ = true.
+  power_on_ = true;
+  PowerDownCore();
+  SetDeviceState(fpolicy::DeviceState::kNotAttached, 0);
+  if (dci_intf_.is_valid()) {
+    fidl::Arena arena;
+    dci_intf_.buffer(arena)->SetConnected(false).Then(
+        [](fidl::WireUnownedResult<fuchsia_hardware_usb_dci::UsbDciInterface::SetConnected>&
+               result) {
+          if (!result.ok()) {
+            fdf::error("(framework) SetConnected(false) (FailConnect): {}",
+                       result.FormatDescription());
+          } else if (result->is_error()) {
+            fdf::error("SetConnected(false) (FailConnect): {}",
+                       zx_status_get_string(result->error_value()));
+          }
+        });
+  }
+  NotifyPhyConnectStatus(false);
 }
 
 void Dwc3::ResetConfiguration() {
@@ -1176,7 +1252,10 @@ void Dwc3::HandleConnectionDoneEvent() {
         ep->type = fdescriptor::EndpointType::kControl;
         ep->interval = 0;
         ep->max_packet_size = ep0_max_packet;
-        CmdEpSetConfig(*ep, true);
+        if (zx_status_t status = CmdEpSetConfig(*ep, true); status != ZX_OK) {
+          fdf::error("HandleConnectionDoneEvent: CmdEpSetConfig(ep{}) failed: {}", ep->ep_num,
+                     zx_status_get_string(status));
+        }
       }
     }
   };
@@ -1188,16 +1267,33 @@ void Dwc3::HandleConnectionDoneEvent() {
         ep0_.out.transfer_state == Endpoint::TransferState::kIdle &&
         ep0_.in.transfer_state == Endpoint::TransferState::kIdle &&
         ep0_.out.stale_starts_to_end == 0 && ep0_.in.stale_starts_to_end == 0) {
-      Ep0QueueSetup();
+      if (zx_status_t status = Ep0QueueSetup(); status != ZX_OK) {
+        fdf::error("HandleConnectionDoneEvent: recovery Ep0QueueSetup failed: {}",
+                   zx_status_get_string(status));
+      }
     }
   } else {
     // Defensive fallback if EP0 was disabled (requires DEPSTARTCFG(0) after user EPs idle).
-    WaitForAllUserEndpointsIdle([this, apply_ep0_max_packet](bool idle) {
+    WaitForAllUserEndpointsIdle([this, apply_ep0_max_packet, new_speed, ep0_max_packet](bool idle) {
       if (!idle || !power_on_) {
         return;
       }
       if (!ep0_.out.enabled || !ep0_.in.enabled) {
-        Ep0Start();
+        auto* mmio = get_mmio();
+        if (DEPCMD::Get(kEp0Out).ReadFrom(mmio).CMDACT() ||
+            DEPCMD::Get(kEp0In).ReadFrom(mmio).CMDACT()) {
+          fdf::error(
+              "HandleConnectionDoneEvent: skipping fallback Ep0Start while EP0 CMDACT is set");
+          return;
+        }
+        if (zx_status_t status = Ep0Start(); status != ZX_OK) {
+          fdf::error("HandleConnectionDoneEvent: fallback Ep0Start failed: {}",
+                     zx_status_get_string(status));
+          return;
+        }
+        if (ep0_max_packet) {
+          ep0_.cur_speed = new_speed;
+        }
       }
       apply_ep0_max_packet();
     });
@@ -1601,7 +1697,21 @@ void Dwc3::StartController(StartControllerCompleter::Sync& completer) {
   // `StartPeripheralMode()` if already started. A connect that arrives later starts it through
   // `ApplyConnectStatusChanged(true)`.
   if (CanStartPeripheralMode()) {
-    StartPeripheralMode();
+    if (zx_status_t status = StartPeripheralModeWithRetry(); status != ZX_OK) {
+      fdf::error("StartController: StartPeripheralMode failed after retry: {}",
+                 zx_status_get_string(status));
+      if (connection_watcher_state_ == ConnectionWatcherState::kActive) {
+        FailConnect();
+        completer.Reply(zx::ok());
+        return;
+      }
+      // Without a ConnectionWatcher to drive a future power-up, keep power_on_ intact and surface
+      // the failure directly to usb-peripheral.
+      controller_started_ = false;
+      metrics_.RecordConnectFailure();
+      completer.Reply(zx::error(status));
+      return;
+    }
   }
 
   completer.Reply(zx::ok());
@@ -1739,7 +1849,12 @@ void Dwc3::ConfigureEndpoint(ConfigureEndpointRequest& request,
     uep->ep.got_not_ready = false;
     // TODO(voydanoff) USB3 support
 
-    EpSetConfig(uep->ep, true);
+    if (zx_status_t status = EpSetConfig(uep->ep, true); status != ZX_OK) {
+      fdf::error("ConfigureEndpoint ep {} EpSetConfig failed: {}", uep->ep.ep_num,
+                 zx_status_get_string(status));
+      async_completer.Reply(zx::error(status));
+      return;
+    }
     UserEpQueueNext(*uep);
 
     async_completer.Reply(zx::ok());
@@ -1784,15 +1899,20 @@ void Dwc3::DisableEndpoint(DisableEndpointRequest& request,
       *uep, [async_completer = completer.ToAsync()] mutable { async_completer.Reply(zx::ok()); });
 }
 
-void Dwc3::ApplyEndpointStall(Endpoint& ep, bool stall) {
+zx_status_t Dwc3::ApplyEndpointStall(Endpoint& ep, bool stall) {
   if (stall) {
     if (!ep.stalled) {
-      CmdEpSetStall(ep);
+      if (zx_status_t status = CmdEpSetStall(ep); status != ZX_OK) {
+        return status;
+      }
     }
   } else {
-    CmdEpClearStall(ep);
+    if (zx_status_t status = CmdEpClearStall(ep); status != ZX_OK) {
+      return status;
+    }
   }
   ep.stalled = stall;
+  return ZX_OK;
 }
 
 template <typename Completer>
@@ -1842,13 +1962,19 @@ void Dwc3::SetOrClearEndpointStall(uint8_t ep_address, bool stall, Completer& co
       // UserEpQueueNext() will not start a new transfer while stalled. When clearing (`!stall`),
       // HandleEpTransferEndedEvent / HandleEpTransferCompleteEvent invokes UserEpQueueNext() after
       // all NotifyEndpointIdle() callbacks complete so subsequent callbacks still observe kIdle.
-      ApplyEndpointStall(uep->ep, stall);
+      if (zx_status_t status = ApplyEndpointStall(uep->ep, stall); status != ZX_OK) {
+        async_completer.Reply(zx::error(status));
+        return;
+      }
       async_completer.Reply(zx::ok());
     });
     return;
   }
 
-  ApplyEndpointStall(uep->ep, stall);
+  if (zx_status_t status = ApplyEndpointStall(uep->ep, stall); status != ZX_OK) {
+    completer.Reply(zx::error(status));
+    return;
+  }
   if (!stall) {
     UserEpQueueNext(*uep);
   }
@@ -2066,7 +2192,9 @@ void Dwc3::Ep0ResetToSetup() {
   ep0_.in.got_not_ready = false;
 
   if (!ep0_.out.enabled || !ep0_.in.enabled) {
-    Ep0Start();
+    if (zx_status_t status = Ep0Start(); status != ZX_OK) {
+      fdf::error("Ep0ResetToSetup: fallback Ep0Start failed: {}", zx_status_get_string(status));
+    }
     return;
   }
 
@@ -2083,7 +2211,9 @@ void Dwc3::Ep0ResetToSetup() {
   // Mid-transfer (Data/Status/WaitFidl/etc.) or idle: cancel any active EP0 transfer without
   // disabling DALEPENA[1:0] and immediately re-arm the SETUP TRB (or defer via stale_starts_to_end
   // if a prior DEPSTRTXFER completion is still in flight).
-  Ep0QueueSetup();
+  if (zx_status_t status = Ep0QueueSetup(); status != ZX_OK) {
+    fdf::error("Ep0ResetToSetup: Ep0QueueSetup failed: {}", zx_status_get_string(status));
+  }
 }
 
 bool Dwc3::IsEndpointIdle(const UserEndpoint& uep) const {
@@ -2216,7 +2346,10 @@ void Dwc3::ResetEndpointsForBusTransition() {
     Ep0Reset();
     WaitForAllUserEndpointsIdle([this](bool idle) {
       if (idle && power_on_ && (!ep0_.out.enabled || !ep0_.in.enabled)) {
-        Ep0Start();
+        if (zx_status_t status = Ep0Start(); status != ZX_OK) {
+          fdf::error("ResetEndpointsForBusTransition: Ep0Start failed: {}",
+                     zx_status_get_string(status));
+        }
       }
     });
   }
@@ -2250,7 +2383,12 @@ void Dwc3::OnConnectStatusChanged(
         // implemented); fall back to unwatched peripheral startup.
         connection_watcher_state_ = ConnectionWatcherState::kAbsent;
         if (CanStartPeripheralMode()) {
-          StartPeripheralMode();
+          if (zx_status_t status = StartPeripheralModeWithRetry(); status != ZX_OK) {
+            fdf::error("OnConnectStatusChanged: StartPeripheralMode failed after retry: {}",
+                       zx_status_get_string(status));
+            controller_started_ = false;
+            metrics_.RecordConnectFailure();
+          }
         }
       } else {
         // Once a PHY watcher has replied (or during shutdown), losing the channel must not fall
@@ -2345,11 +2483,7 @@ void Dwc3::ApplyConnectStatusChanged(bool connected, fit::callback<void()> on_do
     if (core_stayed_powered) {
       if (zx_status_t status = ResetHw(); status != ZX_OK) {
         fdf::error("Failed to reset hardware on connect: {}", zx_status_get_string(status));
-        metrics_.RecordConnectFailure();
-        link_connected_ = false;
-        power_on_ = true;
-        PowerDownCore();
-        NotifyPhyConnectStatus(false);
+        FailConnect();
         if (on_done) {
           on_done();
         }
@@ -2363,7 +2497,15 @@ void Dwc3::ApplyConnectStatusChanged(bool connected, fit::callback<void()> on_do
     SetDeviceState(fpolicy::DeviceState::kPowered);
 
     if (CanStartPeripheralMode()) {
-      StartPeripheralMode();
+      if (zx_status_t status = StartPeripheralModeWithRetry(); status != ZX_OK) {
+        fdf::error("ApplyConnectStatusChanged: StartPeripheralMode failed after retry: {}",
+                   zx_status_get_string(status));
+        FailConnect();
+        if (on_done) {
+          on_done();
+        }
+        return;
+      }
     }
 
     if (dci_intf_.is_valid()) {

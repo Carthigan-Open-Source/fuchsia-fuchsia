@@ -67,8 +67,8 @@ class Dwc3TestHelper {
   }
   static void SetEp0State(Dwc3& drv, Dwc3::Ep0::State state) { drv.ep0_.state = state; }
   static void Ep0Reset(Dwc3& drv) { drv.Ep0Reset(); }
-  static void Ep0Start(Dwc3& drv) { drv.Ep0Start(); }
-  static void Ep0QueueSetup(Dwc3& drv) { drv.Ep0QueueSetup(); }
+  static zx_status_t Ep0Start(Dwc3& drv) { return drv.Ep0Start(); }
+  static zx_status_t Ep0QueueSetup(Dwc3& drv) { return drv.Ep0QueueSetup(); }
   static Dwc3::Ep0::State GetEp0State(Dwc3& drv) { return drv.ep0_.state; }
   static fuchsia_hardware_usb_descriptor::wire::UsbSpeed GetEp0CurSpeed(const Dwc3& drv) {
     return drv.ep0_.cur_speed;
@@ -129,11 +129,11 @@ class Dwc3TestHelper {
     return drv.platform_extension_.get();
   }
   static void HandleEvent(Dwc3& drv, uint32_t event) { drv.HandleEvent(event); }
-  static void CmdEpSetConfig(Dwc3& drv, Dwc3::Endpoint& ep, bool modify) {
-    drv.CmdEpSetConfig(ep, modify);
+  static zx_status_t CmdEpSetConfig(Dwc3& drv, Dwc3::Endpoint& ep, bool modify) {
+    return drv.CmdEpSetConfig(ep, modify);
   }
-  static void CmdEpStartTransfer(Dwc3& drv, Dwc3::Endpoint& ep, zx_paddr_t trb_phys) {
-    drv.CmdEpStartTransfer(ep, trb_phys);
+  static zx_status_t CmdEpStartTransfer(Dwc3& drv, Dwc3::Endpoint& ep, zx_paddr_t trb_phys) {
+    return drv.CmdEpStartTransfer(ep, trb_phys);
   }
   static bool CmdEpUpdateTransfer(Dwc3& drv, Dwc3::Endpoint& ep) {
     return drv.CmdEpUpdateTransfer(ep);
@@ -141,17 +141,21 @@ class Dwc3TestHelper {
   static bool CmdEpEndTransfer(Dwc3& drv, Dwc3::Endpoint& ep, bool cmd_ioc = true) {
     return drv.CmdEpEndTransfer(ep, cmd_ioc);
   }
-  static void CmdEpSetStall(Dwc3& drv, Dwc3::Endpoint& ep) { drv.CmdEpSetStall(ep); }
-  static void CmdEpClearStall(Dwc3& drv, Dwc3::Endpoint& ep) { drv.CmdEpClearStall(ep); }
-  static void CmdStartNewConfig(Dwc3& drv, Dwc3::Endpoint& ep, uint32_t rsrc_id_base) {
-    drv.CmdStartNewConfig(ep, rsrc_id_base);
+  static zx_status_t CmdEpSetStall(Dwc3& drv, Dwc3::Endpoint& ep) { return drv.CmdEpSetStall(ep); }
+  static zx_status_t CmdEpClearStall(Dwc3& drv, Dwc3::Endpoint& ep) {
+    return drv.CmdEpClearStall(ep);
   }
-  static void CmdEpTransferConfig(Dwc3& drv, Dwc3::Endpoint& ep) { drv.CmdEpTransferConfig(ep); }
+  static zx_status_t CmdStartNewConfig(Dwc3& drv, Dwc3::Endpoint& ep, uint32_t rsrc_id_base) {
+    return drv.CmdStartNewConfig(ep, rsrc_id_base);
+  }
+  static zx_status_t CmdEpTransferConfig(Dwc3& drv, Dwc3::Endpoint& ep) {
+    return drv.CmdEpTransferConfig(ep);
+  }
   static void SetInterruptModeration(Dwc3& drv, uint32_t imodi) {
     drv.interrupt_moderation_ = imodi;
   }
   static uint32_t GetInterruptModeration(Dwc3& drv) { return drv.interrupt_moderation_; }
-  static void StartEvents(Dwc3& drv) { drv.StartEvents(); }
+  static zx_status_t StartEvents(Dwc3& drv) { return drv.StartEvents(); }
   static zx::result<> PushEventToFifo(Dwc3& drv, uint32_t event) {
     if (drv.event_fifo_.TotalSlots() == 0) {
       if (zx::result res = drv.event_fifo_.Init(drv.bti_, /*cached=*/true); res.is_error()) {
@@ -267,6 +271,17 @@ class Dwc3TestHelper {
       }
     }
   }
+  static uint64_t GetEpCommandFailures(Dwc3& drv, uint8_t ep_num) {
+    if (ep_num < 2) {
+      return ((ep_num == 0) ? drv.ep0_.out : drv.ep0_.in).command_failures;
+    }
+    auto* uep = drv.get_user_endpoint(ep_num);
+    return uep ? uep->ep.command_failures : 0;
+  }
+  static void ResetConnectionWatcher(Dwc3& drv) {
+    drv.connection_watcher_ = {};
+    drv.connection_watcher_state_ = Dwc3::ConnectionWatcherState::kAbsent;
+  }
 
   static uint32_t GetEpRsrcId(Dwc3& drv, uint8_t ep_num) {
     if (ep_num < 2) {
@@ -283,6 +298,19 @@ class Dwc3TestHelper {
     }
     auto* uep = drv.get_user_endpoint(ep_num);
     return uep ? uep->ep.transfer_state == dwc3::Dwc3::Endpoint::TransferState::kIdle : true;
+  }
+
+  static bool IsEndpointIdle(const Dwc3& drv, uint8_t ep_num) {
+    const auto* uep = const_cast<Dwc3&>(drv).get_user_endpoint(ep_num);
+    return uep ? drv.IsEndpointIdle(*uep) : true;
+  }
+
+  static constexpr uint32_t MakeDepCmdCmpltEvent(uint8_t ep_num, uint32_t cmd_type, uint32_t status,
+                                                 uint32_t rsrc_id = 0) {
+    return ((ep_num & 0x1fu) << DEPEVT_PHYS_EP_START) | (DEPEVT_CMD_CMPLT << DEPEVT_TYPE_START) |
+           ((status & 0xfu) << DEPEVT_STATUS_START) |
+           ((rsrc_id & 0x7fu) << DEPEVT_CMD_CMPLT_RSRC_ID_START) |
+           ((cmd_type & 0xfu) << DEPEVT_CMD_CMPLT_CMD_TYPE_START);
   }
 
   static bool IsEpEnabled(Dwc3& drv, uint8_t ep_num) {
@@ -345,6 +373,7 @@ class Dwc3TestHelper {
   static void EpEnable(Dwc3& drv, Dwc3::Endpoint& ep, bool enable) { drv.EpEnable(ep, enable); }
   static async_dispatcher_t* GetDispatcher(Dwc3& drv) { return drv.dispatcher(); }
   static void SetControllerStarted(Dwc3& drv, bool started) { drv.controller_started_ = started; }
+  static bool GetControllerStarted(const Dwc3& drv) { return drv.controller_started_; }
   static inspect::Inspector RecordMetrics(Dwc3& drv) {
     return drv.metrics_.RecordMetrics(nullptr, &drv);
   }

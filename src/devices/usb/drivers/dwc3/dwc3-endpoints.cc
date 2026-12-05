@@ -31,17 +31,22 @@ void Dwc3::EpEnable(Endpoint& ep, bool enable) {
   }
 }
 
-void Dwc3::EpSetConfig(Endpoint& ep, bool enable) {
+zx_status_t Dwc3::EpSetConfig(Endpoint& ep, bool enable) {
   TRACE_DURATION("dwc3", "Dwc3::EpSetConfig", "ep_num", ep.ep_num, "enable", enable);
   fdf::debug("Dwc3::EpSetConfig {}", ep.ep_num);
 
   if (enable) {
-    CmdEpSetConfig(ep, false);
-    CmdEpTransferConfig(ep);
+    if (zx_status_t status = CmdEpSetConfig(ep, false); status != ZX_OK) {
+      return status;
+    }
+    if (zx_status_t status = CmdEpTransferConfig(ep); status != ZX_OK) {
+      return status;
+    }
     EpEnable(ep, true);
   } else {
     EpEnable(ep, false);
   }
+  return ZX_OK;
 }
 
 zx_status_t Dwc3::EpSetStall(Endpoint& ep, bool stall) {
@@ -52,19 +57,23 @@ zx_status_t Dwc3::EpSetStall(Endpoint& ep, bool stall) {
   }
 
   if (stall && !ep.stalled) {
-    CmdEpSetStall(ep);
+    if (zx_status_t status = CmdEpSetStall(ep); status != ZX_OK) {
+      return status;
+    }
   } else if (!stall && ep.stalled && ep.ep_num > kEp0In) {
     // DWC3 hardware clears control endpoint stalls automatically upon receiving the next SETUP
     // token and forbids issuing DEPCSTALL to control endpoints.
-    CmdEpClearStall(ep);
+    if (zx_status_t status = CmdEpClearStall(ep); status != ZX_OK) {
+      return status;
+    }
   }
 
   ep.stalled = stall;
   return ZX_OK;
 }
 
-void Dwc3::EpStartSingleTransfer(Endpoint& ep, TrbFifo& fifo, uint32_t type, zx_paddr_t buffer,
-                                 size_t length) {
+zx_status_t Dwc3::EpStartSingleTransfer(Endpoint& ep, TrbFifo& fifo, uint32_t type,
+                                        zx_paddr_t buffer, size_t length) {
   TRACE_DURATION("dwc3", "Dwc3::EpStartSingleTransfer", "ep_num", ep.ep_num, "type", type, "length",
                  length);
   fdf::debug("Dwc3::EpStartSingleTransfer ep {} type {} length {}", ep.ep_num, type, length);
@@ -82,7 +91,23 @@ void Dwc3::EpStartSingleTransfer(Endpoint& ep, TrbFifo& fifo, uint32_t type, zx_
 
   ep.queued_trbs++;
   ep.transfer_state = Endpoint::TransferState::kStartingSingle;
-  CmdEpStartTransfer(ep, trb_phys);
+  if (zx_status_t status = CmdEpStartTransfer(ep, trb_phys); status != ZX_OK) {
+    if (status != ZX_ERR_TIMED_OUT) {
+      // Hardware synchronously rejected DEPSTRTXFER; roll back software TRB/state tracking and
+      // record the pending DEPEVT_CMD_CMPLT(status != 0) so HandleEpTransferStartFailedEvent()
+      // ignores it without disturbing any subsequently issued DEPSTRTXFER.
+      // On ZX_ERR_TIMED_OUT, CMDACT is still set and hardware may still fetch the TRB, so keep
+      // kStartingSingle and leave the TRB intact until canceled or reset.
+      ep.sync_failed_start_events++;
+      ep.transfer_state = Endpoint::TransferState::kIdle;
+      ep.rsrc_id = Endpoint::kInvalidResourceId;
+      ep.queued_trbs--;
+      ZX_DEBUG_ASSERT(fifo.GetActiveCount() == 1);
+      fifo.SkipTrbs(1);
+    }
+    return status;
+  }
+  return ZX_OK;
 }
 
 void Dwc3::EpServer::FlushCancelCompleters(zx_status_t status) {
@@ -441,7 +466,19 @@ void Dwc3::UserEpQueueNextSingle(UserEndpoint& uep) {
     fit::result result = QueueNextRequest(uep, /*is_single=*/true);
     if (result.is_ok()) {
       uep.ep.transfer_state = Endpoint::TransferState::kStartingSingle;
-      CmdEpStartTransfer(uep.ep, result.value());
+      if (zx_status_t status = CmdEpStartTransfer(uep.ep, result.value()); status != ZX_OK) {
+        fdf::error("UserEpQueueNextSingle ep {} CmdEpStartTransfer failed: {}", uep.ep.ep_num,
+                   zx_status_get_string(status));
+        if (status != ZX_ERR_TIMED_OUT) {
+          // Clear transfer_state before RemoveRequests() so it does not record a stale start for
+          // a command that hardware synchronously rejected, and track its pending failure event.
+          // On ZX_ERR_TIMED_OUT, keep kStartingSingle and leave the active request/TRBs owned by
+          // hardware until the start completes, is canceled, or the controller resets.
+          uep.ep.sync_failed_start_events++;
+          uep.ep.transfer_state = Endpoint::TransferState::kIdle;
+          uep.server->RemoveRequests(status);
+        }
+      }
       return;
     }
     switch (result.error_value()) {
@@ -511,10 +548,24 @@ void Dwc3::UserEpQueueNextOngoing(UserEndpoint& uep, bool start_transfer) {
   if (start_transfer) {
     fdf::debug("Dwc3::UserEpQueueNext ep {} starting transfer {}/{}", uep.ep.ep_num, enqueued,
                uep.server->active_reqs.size());
-    CmdEpStartTransfer(uep.ep, first_trb_phys);
     uep.ep.transfer_state = Endpoint::TransferState::kStartingOngoing;
-  } else if (!CmdEpUpdateTransfer(uep.ep)) {
-    uep.ep.command_failures++;
+    if (zx_status_t status = CmdEpStartTransfer(uep.ep, first_trb_phys); status != ZX_OK) {
+      fdf::error("UserEpQueueNextOngoing ep {} CmdEpStartTransfer failed: {}", uep.ep.ep_num,
+                 zx_status_get_string(status));
+      if (status != ZX_ERR_TIMED_OUT) {
+        // Clear transfer_state before RemoveRequests() so it does not record a stale start for a
+        // command that hardware synchronously rejected, and track its pending failure event.
+        // On ZX_ERR_TIMED_OUT, keep kStartingOngoing and leave active requests/TRBs owned by
+        // hardware.
+        uep.ep.sync_failed_start_events++;
+        uep.ep.transfer_state = Endpoint::TransferState::kIdle;
+        uep.server->RemoveRequests(status);
+      }
+      return;
+    }
+  } else {
+    // CmdEpUpdateTransfer() records command_failures on active-command skip, timeout, or CMDSTATUS.
+    (void)CmdEpUpdateTransfer(uep.ep);
   }
 }
 
@@ -718,6 +769,140 @@ void Dwc3::HandleEpTransferStartedEvent(uint8_t ep_num, uint32_t rsrc_id) {
   UserEpQueueNext(*uep);
 }
 
+void Dwc3::HandleEpTransferStartFailedEvent(uint8_t ep_num, uint32_t cmd_status) {
+  TRACE_DURATION("dwc3", "Dwc3::HandleEpTransferStartFailedEvent", "ep_num", ep_num, "cmd_status",
+                 cmd_status);
+  if (is_ep0_num(ep_num)) {
+    Endpoint& ep0_dir = (ep_num == kEp0Out) ? ep0_.out : ep0_.in;
+    if (ep0_dir.sync_failed_start_events > 0) {
+      ep0_dir.sync_failed_start_events--;
+      return;
+    }
+    if (ep0_dir.stale_starts_to_end > 0) {
+      // Hardware rejected the timed-out DEPSTRTXFER, so no transfer resource was allocated and no
+      // DEPENDXFER is needed; retire its TRB and re-arm SETUP once all stale starts drain.
+      ep0_dir.stale_starts_to_end--;
+      ep0_.shared_fifo.SkipTrbs(1);
+      ZX_DEBUG_ASSERT(ep0_dir.queued_trbs > 0);
+      ep0_dir.queued_trbs--;
+      if (ep0_dir.stale_starts_to_end == 0 && !ep0_dir.enabled) {
+        EpEnable(ep0_dir, false);
+      }
+      if (ep0_.out.stale_starts_to_end == 0 && ep0_.in.stale_starts_to_end == 0) {
+        for (Endpoint* ep0 : {&ep0_.out, &ep0_.in}) {
+          const size_t live_trbs = (ep0->transfer_state == Endpoint::TransferState::kIdle) ? 0 : 1;
+          ZX_DEBUG_ASSERT(ep0->queued_trbs >= live_trbs);
+          ep0_.shared_fifo.SkipTrbs(ep0->queued_trbs - live_trbs);
+          ep0->queued_trbs = live_trbs;
+        }
+        if (ep0_.out.enabled && ep0_.state == Ep0::State::Setup &&
+            ep0_.out.transfer_state == Endpoint::TransferState::kIdle) {
+          static_cast<void>(Ep0QueueSetup());
+        }
+      }
+      return;
+    }
+    if (ep0_dir.transfer_state != Endpoint::TransferState::kStartingSingle) {
+      return;
+    }
+    ep0_dir.transfer_state = Endpoint::TransferState::kIdle;
+    ep0_dir.rsrc_id = Endpoint::kInvalidResourceId;
+    ZX_DEBUG_ASSERT(ep0_dir.queued_trbs > 0);
+    ep0_dir.queued_trbs--;
+    ZX_DEBUG_ASSERT(ep0_.shared_fifo.GetActiveCount() >= 1);
+    ep0_.shared_fifo.SkipTrbs(1);
+    if (ep0_.state == Ep0::State::Setup) {
+      // Mark EP0 unarmed so subsequent bus reset / ConnectionDone recovery re-arms SETUP rather
+      // than preserving a rejected TRB in Ep0ResetToSetup().
+      ep0_.state = Ep0::State::None;
+    } else if (ep0_.state != Ep0::State::None) {
+      Ep0EndAndStall();
+      static_cast<void>(Ep0QueueSetup());
+    }
+    return;
+  }
+
+  UserEndpoint* const uep = get_user_endpoint(ep_num);
+  if (uep == nullptr) {
+    return;
+  }
+  if (uep->ep.sync_failed_start_events > 0) {
+    uep->ep.sync_failed_start_events--;
+    return;
+  }
+  if (uep->ep.stale_starts_to_end > 0) {
+    uep->ep.stale_starts_to_end--;
+    if (uep->ep.stale_starts_to_end == 0 && !uep->ep.enabled) {
+      EpEnable(uep->ep, false);
+    }
+    NotifyEndpointIdle(*uep);
+    return;
+  }
+  switch (uep->ep.transfer_state) {
+    case Endpoint::TransferState::kStartingSingle:
+    case Endpoint::TransferState::kStartingOngoing:
+      uep->ep.transfer_state = Endpoint::TransferState::kIdle;
+      uep->ep.rsrc_id = Endpoint::kInvalidResourceId;
+      if (uep->server.has_value()) {
+        uep->server->RemoveRequests(CmdStatusToZxStatus(cmd_status));
+      } else {
+        NotifyEndpointIdle(*uep);
+      }
+      break;
+    case Endpoint::TransferState::kPendingCancel:
+      FinishCancelledTransfer(*uep, ZX_ERR_CANCELED);
+      break;
+    case Endpoint::TransferState::kIdle:
+    case Endpoint::TransferState::kActiveSingle:
+    case Endpoint::TransferState::kActiveOngoing:
+    case Endpoint::TransferState::kCanceling:
+      break;
+  }
+}
+
+void Dwc3::FinishCancelledTransfer(UserEndpoint& uep, zx_status_t default_reason) {
+  size_t pending_trbs = 0;
+  if (uep.server) {
+    zx_status_t reason = uep.server->pending_cancel_reason.value_or(default_reason);
+    uep.server->pending_cancel_reason.reset();
+    while (!uep.server->active_reqs.empty()) {
+      auto& request_state = uep.server->active_reqs.front();
+      pending_trbs += request_state.total_trbs - request_state.completed_trbs;
+      uep.server->RequestComplete(reason, 0, std::move(request_state.request), /*send_now=*/false);
+      uep.server->active_reqs.pop();
+    }
+    if (reason == ZX_ERR_IO_NOT_PRESENT) {
+      while (!uep.server->queued_reqs.empty()) {
+        uep.server->RequestComplete(reason, 0, std::move(uep.server->queued_reqs.front()),
+                                    /*send_now=*/false);
+        uep.server->queued_reqs.pop();
+      }
+    }
+    uep.server->SendCompletions();
+    size_t active_count = uep.fifo.GetActiveCount();
+    ZX_ASSERT_MSG(active_count == pending_trbs, "%zu == %zu", active_count, pending_trbs);
+    ZX_DEBUG_ASSERT_MSG(uep.ep.queued_trbs == pending_trbs,
+                        "queued_trbs (%zu) != pending_trbs (%zu) on ep %u", uep.ep.queued_trbs,
+                        pending_trbs, uep.ep.ep_num);
+
+    uep.server->FlushCancelCompleters(ZX_OK);
+  }
+  uep.fifo.SkipTrbs(pending_trbs);
+  uep.ep.queued_trbs = 0;
+  ZX_ASSERT_MSG(uep.fifo.IsEmpty(),
+                "Endpoint %u FIFO leaked %zu active TRBs after FinishCancelledTransfer",
+                uep.ep.ep_num, uep.fifo.GetActiveCount());
+  uep.ep.transfer_state = Endpoint::TransferState::kIdle;
+  uep.ep.rsrc_id = Endpoint::kInvalidResourceId;
+  if (!uep.ep.enabled) {
+    EpEnable(uep.ep, false);
+  }
+  NotifyEndpointIdle(uep);
+  if (uep.server) {
+    UserEpQueueNext(uep);
+  }
+}
+
 void Dwc3::HandleEpTransferEndedEvent(uint8_t ep_num) {
   TRACE_DURATION("dwc3", "Dwc3::HandleEpTransferEndedEvent", "ep_num", ep_num);
   if (is_ep0_num(ep_num)) {
@@ -746,46 +931,8 @@ void Dwc3::HandleEpTransferEndedEvent(uint8_t ep_num) {
   }
   fdf::debug("Dwc3::HandleEpTransferEndedEvent ep {}", ep_num);
 
-  size_t pending_trbs = 0;
-  if (uep->server) {
-    // Reason may not be set if the endpoint is reset/halted from under us, fallback to
-    // IO_REFUSED.
-    zx_status_t reason = uep->server->pending_cancel_reason.value_or(ZX_ERR_IO_REFUSED);
-    uep->server->pending_cancel_reason.reset();
-    while (!uep->server->active_reqs.empty()) {
-      auto& request_state = uep->server->active_reqs.front();
-      pending_trbs += request_state.total_trbs - request_state.completed_trbs;
-      uep->server->RequestComplete(reason, 0, std::move(request_state.request), /*send_now=*/false);
-      uep->server->active_reqs.pop();
-    }
-    if (reason == ZX_ERR_IO_NOT_PRESENT) {
-      while (!uep->server->queued_reqs.empty()) {
-        uep->server->RequestComplete(reason, 0, std::move(uep->server->queued_reqs.front()),
-                                     /*send_now=*/false);
-        uep->server->queued_reqs.pop();
-      }
-    }
-    uep->server->SendCompletions();
-    size_t active_count = uep->fifo.GetActiveCount();
-    ZX_ASSERT_MSG(active_count == pending_trbs, "%ld == %ld", active_count, pending_trbs);
-    ZX_DEBUG_ASSERT_MSG(uep->ep.queued_trbs == pending_trbs,
-                        "queued_trbs (%zu) != pending_trbs (%zu) on ep %u", uep->ep.queued_trbs,
-                        pending_trbs, uep->ep.ep_num);
-
-    uep->server->FlushCancelCompleters(ZX_OK);
-  }
-  uep->fifo.SkipTrbs(pending_trbs);
-  uep->ep.queued_trbs = 0;
-  ZX_ASSERT_MSG(uep->fifo.IsEmpty(),
-                "Endpoint %u FIFO leaked %zu active TRBs after HandleEpTransferEndedEvent", ep_num,
-                uep->fifo.GetActiveCount());
-  uep->ep.transfer_state = Endpoint::TransferState::kIdle;
-  uep->ep.rsrc_id = Endpoint::kInvalidResourceId;
-  if (!uep->ep.enabled) {
-    EpEnable(uep->ep, false);
-  }
-  NotifyEndpointIdle(*uep);
-  UserEpQueueNext(*uep);
+  // Reason may not be set if the endpoint is reset/halted from under us, fallback to IO_REFUSED.
+  FinishCancelledTransfer(*uep, ZX_ERR_IO_REFUSED);
 }
 
 }  // namespace dwc3
