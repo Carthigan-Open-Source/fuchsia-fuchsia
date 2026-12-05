@@ -2,6 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+// TODO(https://fxbug.dev/502205225): Remove once the control plane and datapath wire up `cdc`.
+#[expect(dead_code, unused_imports)]
+mod cdc;
+
 use fdf_component::{
     Driver, DriverContext, DriverError, Incoming, Node, NodeBuilder, driver_register,
 };
