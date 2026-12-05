@@ -9350,7 +9350,7 @@ Valid values: "cpp", "rust"
 
 **Current value (from the default):** `"rust"`
 
-From //src/graphics/display/drivers/virtio-gpu-display/BUILD.gn:15
+From //src/graphics/display/drivers/virtio-gpu-display/BUILD.gn:12
 
 ### vm_tracing_level
 
