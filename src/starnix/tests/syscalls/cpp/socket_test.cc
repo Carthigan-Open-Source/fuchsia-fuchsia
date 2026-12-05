@@ -329,6 +329,259 @@ TEST(UnixSocket, ReadConnResetAndShutdown) {
   EXPECT_EQ(errno, ECONNRESET);
 }
 
+int GetSoError(int fd) {
+  int err = -1;
+  socklen_t err_len = sizeof(err);
+  EXPECT_THAT(getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &err_len), SyscallSucceeds());
+  EXPECT_EQ(err_len, sizeof(err));
+  return err;
+}
+
+int16_t PollImmediate(int fd, int16_t events) {
+  struct pollfd pfd = {.fd = fd, .events = events, .revents = 0};
+  EXPECT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  return pfd.revents;
+}
+
+void ExpectBlockingPollEventsOnPeerClose(int socket_type, bool with_unread_data,
+                                         int16_t expected_revents) {
+  test_helper::ScopedSocketPair fds(socket_type);
+  ASSERT_TRUE(fds);
+
+  test_helper::Rendezvous ready = test_helper::MakeRendezvous();
+  std::atomic<pid_t> waiter_tid{0};
+  int16_t observed_revents = 0;
+  int poll_result = 0;
+
+  std::thread poller([fd = fds[1].get(), poker = std::move(ready.poker), &waiter_tid,
+                      &observed_revents, &poll_result] mutable {
+    waiter_tid.store(static_cast<pid_t>(syscall(SYS_gettid)), std::memory_order_release);
+    poker.poke();
+    struct pollfd pfd = {.fd = fd, .events = POLLRDHUP, .revents = 0};
+    poll_result = HANDLE_EINTR(poll(&pfd, 1, -1));
+    observed_revents = pfd.revents;
+  });
+  auto cleanup = fit::defer([&] {
+    fds[0].reset();
+    if (poller.joinable()) {
+      poller.join();
+    }
+  });
+
+  ready.holder.hold();
+  ASSERT_TRUE(test_helper::WaitForTaskState(getpid(), waiter_tid.load(std::memory_order_acquire),
+                                            [](std::string_view s) { return s == "S"; }));
+
+  if (with_unread_data) {
+    ASSERT_THAT(write(fds[1].get(), "A", 1), SyscallSucceedsWithValue(1));
+  }
+  ASSERT_EQ(0, fds[0].reset());
+  poller.join();
+
+  EXPECT_EQ(poll_result, 1);
+  EXPECT_EQ(observed_revents, expected_revents);
+}
+
+class UnixConnectionOrientedSocketTest : public testing::TestWithParam<int> {};
+
+INSTANTIATE_TEST_SUITE_P(
+    UnixSocket, UnixConnectionOrientedSocketTest, testing::Values(SOCK_STREAM, SOCK_SEQPACKET),
+    [](const testing::TestParamInfo<UnixConnectionOrientedSocketTest::ParamType>& info) {
+      return info.param == SOCK_STREAM ? "SOCK_STREAM" : "SOCK_SEQPACKET";
+    });
+
+TEST_P(UnixConnectionOrientedSocketTest, PeerCloseWithUnreadDataSetsPollErrAndSoError) {
+  test_helper::ScopedSocketPair fds(GetParam());
+  ASSERT_TRUE(fds);
+
+  fbl::unique_fd epfd(epoll_create1(0));
+  ASSERT_TRUE(epfd.is_valid()) << strerror(errno);
+  epoll_event add_ev = {.events = 0, .data = {.u64 = 1}};
+  ASSERT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_ADD, fds[1].get(), &add_ev), SyscallSucceeds());
+
+  // Enqueue unread data on fds[0] and close it to trigger a peer reset on fds[1].
+  ASSERT_THAT(write(fds[1].get(), "A", 1), SyscallSucceedsWithValue(1));
+  ASSERT_EQ(0, fds[0].reset());
+
+  EXPECT_EQ(PollImmediate(fds[1].get(), POLLIN | POLLOUT | POLLRDHUP),
+            POLLIN | POLLOUT | POLLERR | POLLHUP | POLLRDHUP);
+  EXPECT_EQ(PollImmediate(fds[1].get(), 0), POLLERR | POLLHUP);
+
+  epoll_event out_ev = {};
+  ASSERT_THAT(epoll_wait(epfd.get(), &out_ev, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(out_ev.events, EPOLLERR | EPOLLHUP);
+
+  // getsockopt(SO_ERROR) returns ECONNRESET and clears the pending error.
+  EXPECT_EQ(GetSoError(fds[1].get()), ECONNRESET);
+  EXPECT_EQ(GetSoError(fds[1].get()), 0);
+
+  // Clearing SO_ERROR clears POLLERR and causes subsequent recv() to return EOF instead of
+  // ECONNRESET.
+  EXPECT_EQ(PollImmediate(fds[1].get(), POLLIN | POLLOUT | POLLRDHUP),
+            POLLIN | POLLOUT | POLLHUP | POLLRDHUP);
+
+  out_ev = {};
+  ASSERT_THAT(epoll_wait(epfd.get(), &out_ev, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(out_ev.events, EPOLLHUP);
+
+  char buf[4] = {};
+  EXPECT_THAT(recv(fds[1].get(), buf, sizeof(buf), MSG_DONTWAIT), SyscallSucceedsWithValue(0));
+}
+
+TEST_P(UnixConnectionOrientedSocketTest, PeerCloseWithUnreadDataRecvClearsPollErrAndSoError) {
+  test_helper::ScopedSocketPair fds(GetParam());
+  ASSERT_TRUE(fds);
+
+  ASSERT_THAT(write(fds[1].get(), "A", 1), SyscallSucceedsWithValue(1));
+  ASSERT_EQ(0, fds[0].reset());
+
+  char buf[4] = {};
+  ASSERT_THAT(recv(fds[1].get(), buf, sizeof(buf), MSG_DONTWAIT),
+              SyscallFailsWithErrno(ECONNRESET));
+
+  EXPECT_EQ(PollImmediate(fds[1].get(), POLLIN | POLLOUT | POLLRDHUP),
+            POLLIN | POLLOUT | POLLHUP | POLLRDHUP);
+  EXPECT_EQ(GetSoError(fds[1].get()), 0);
+  EXPECT_THAT(recv(fds[1].get(), buf, sizeof(buf), MSG_DONTWAIT), SyscallSucceedsWithValue(0));
+}
+
+TEST_P(UnixConnectionOrientedSocketTest, PeerCloseWithUnreadDataMsgPeekClearsError) {
+  test_helper::ScopedSocketPair fds(GetParam());
+  ASSERT_TRUE(fds);
+
+  ASSERT_THAT(write(fds[1].get(), "A", 1), SyscallSucceedsWithValue(1));
+  ASSERT_EQ(0, fds[0].reset());
+
+  char buf[4] = {};
+  ASSERT_THAT(recv(fds[1].get(), buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT),
+              SyscallFailsWithErrno(ECONNRESET));
+
+  EXPECT_EQ(PollImmediate(fds[1].get(), 0), POLLHUP);
+  EXPECT_EQ(GetSoError(fds[1].get()), 0);
+  EXPECT_THAT(recv(fds[1].get(), buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT),
+              SyscallSucceedsWithValue(0));
+}
+
+TEST_P(UnixConnectionOrientedSocketTest, PeerCleanCloseDoesNotSetPollErrOrSoError) {
+  test_helper::ScopedSocketPair fds(GetParam());
+  ASSERT_TRUE(fds);
+
+  ASSERT_EQ(0, fds[0].reset());
+
+  EXPECT_EQ(PollImmediate(fds[1].get(), POLLIN | POLLOUT | POLLRDHUP),
+            POLLIN | POLLOUT | POLLHUP | POLLRDHUP);
+  EXPECT_EQ(GetSoError(fds[1].get()), 0);
+
+  char buf[4] = {};
+  EXPECT_THAT(recv(fds[1].get(), buf, sizeof(buf), MSG_DONTWAIT), SyscallSucceedsWithValue(0));
+}
+
+TEST_P(UnixConnectionOrientedSocketTest, SoErrorClearedBeforeDrainingLocalBufferedData) {
+  test_helper::ScopedSocketPair fds(GetParam());
+  ASSERT_TRUE(fds);
+
+  ASSERT_THAT(write(fds[1].get(), "A", 1), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(write(fds[0].get(), "B", 1), SyscallSucceedsWithValue(1));
+  ASSERT_EQ(0, fds[0].reset());
+
+  EXPECT_EQ(PollImmediate(fds[1].get(), 0), POLLERR | POLLHUP);
+  EXPECT_EQ(GetSoError(fds[1].get()), ECONNRESET);
+  EXPECT_EQ(PollImmediate(fds[1].get(), 0), POLLHUP);
+
+  char buf[4] = {};
+  ASSERT_THAT(recv(fds[1].get(), buf, sizeof(buf), MSG_DONTWAIT), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(buf[0], 'B');
+  EXPECT_THAT(recv(fds[1].get(), buf, sizeof(buf), MSG_DONTWAIT), SyscallSucceedsWithValue(0));
+}
+
+TEST_P(UnixConnectionOrientedSocketTest, BlockingPollNotifiesPollErrOnPeerReset) {
+  ExpectBlockingPollEventsOnPeerClose(GetParam(), /*with_unread_data=*/true,
+                                      POLLERR | POLLHUP | POLLRDHUP);
+}
+
+TEST_P(UnixConnectionOrientedSocketTest, BlockingPollCleanCloseDoesNotNotifyPollErr) {
+  ExpectBlockingPollEventsOnPeerClose(GetParam(), /*with_unread_data=*/false, POLLHUP | POLLRDHUP);
+}
+
+TEST(UnixSocket, StreamPeerResetDrainsBeforeErrorAndSendPreservesSoError) {
+  test_helper::ScopedSocketPair fds(SOCK_STREAM);
+  ASSERT_TRUE(fds);
+
+  ASSERT_THAT(write(fds[1].get(), "A", 1), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(write(fds[0].get(), "B", 1), SyscallSucceedsWithValue(1));
+  ASSERT_EQ(0, fds[0].reset());
+
+  // Sending on a stream socket fails with EPIPE without clearing the pending ECONNRESET, while an
+  // explicit destination address still fails with EISCONN ahead of EPIPE.
+  EXPECT_THAT(send(fds[1].get(), "x", 1, MSG_NOSIGNAL), SyscallFailsWithErrno(EPIPE));
+  struct sockaddr_un dest = {};
+  dest.sun_family = AF_UNIX;
+  memcpy(dest.sun_path, "\0dest", 5);
+  EXPECT_THAT(sendto(fds[1].get(), "x", 1, MSG_NOSIGNAL, reinterpret_cast<struct sockaddr*>(&dest),
+                     static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 5)),
+              SyscallFailsWithErrno(EISCONN));
+  EXPECT_EQ(PollImmediate(fds[1].get(), 0), POLLERR | POLLHUP);
+
+  // Reading drains buffered data before surfacing ECONNRESET.
+  char buf[4] = {};
+  ASSERT_THAT(recv(fds[1].get(), buf, sizeof(buf), MSG_DONTWAIT), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(buf[0], 'B');
+  EXPECT_EQ(PollImmediate(fds[1].get(), 0), POLLERR | POLLHUP);
+
+  ASSERT_THAT(recv(fds[1].get(), buf, sizeof(buf), MSG_DONTWAIT),
+              SyscallFailsWithErrno(ECONNRESET));
+  EXPECT_EQ(PollImmediate(fds[1].get(), 0), POLLHUP);
+  EXPECT_EQ(GetSoError(fds[1].get()), 0);
+  EXPECT_THAT(recv(fds[1].get(), buf, sizeof(buf), MSG_DONTWAIT), SyscallSucceedsWithValue(0));
+}
+
+TEST(UnixSocket, SeqPacketPeerResetReportsErrorBeforeBufferedDataAndOnSend) {
+  {
+    test_helper::ScopedSocketPair fds(SOCK_SEQPACKET);
+    ASSERT_TRUE(fds);
+
+    ASSERT_THAT(write(fds[1].get(), "A", 1), SyscallSucceedsWithValue(1));
+    ASSERT_THAT(write(fds[0].get(), "B", 1), SyscallSucceedsWithValue(1));
+    ASSERT_EQ(0, fds[0].reset());
+
+    // SOCK_SEQPACKET surfaces and clears ECONNRESET before dequeuing buffered messages.
+    char buf[4] = {};
+    ASSERT_THAT(recv(fds[1].get(), buf, sizeof(buf), MSG_DONTWAIT),
+                SyscallFailsWithErrno(ECONNRESET));
+    EXPECT_EQ(PollImmediate(fds[1].get(), 0), POLLHUP);
+    EXPECT_EQ(GetSoError(fds[1].get()), 0);
+
+    ASSERT_THAT(recv(fds[1].get(), buf, sizeof(buf), MSG_DONTWAIT), SyscallSucceedsWithValue(1));
+    EXPECT_EQ(buf[0], 'B');
+    EXPECT_THAT(recv(fds[1].get(), buf, sizeof(buf), MSG_DONTWAIT), SyscallSucceedsWithValue(0));
+  }
+
+  {
+    test_helper::ScopedSocketPair fds(SOCK_SEQPACKET);
+    ASSERT_TRUE(fds);
+
+    ASSERT_THAT(write(fds[1].get(), "A", 1), SyscallSucceedsWithValue(1));
+    ASSERT_EQ(0, fds[0].reset());
+
+    // SOCK_SEQPACKET also consumes and reports ECONNRESET on send before falling back to EPIPE.
+    EXPECT_THAT(send(fds[1].get(), "x", 1, MSG_NOSIGNAL), SyscallFailsWithErrno(ECONNRESET));
+    EXPECT_EQ(PollImmediate(fds[1].get(), 0), POLLHUP);
+    EXPECT_EQ(GetSoError(fds[1].get()), 0);
+    EXPECT_THAT(send(fds[1].get(), "x", 1, MSG_NOSIGNAL), SyscallFailsWithErrno(EPIPE));
+  }
+}
+
+TEST(UnixSocket, DgramPeerCloseWithUnreadDataDoesNotSetPollErrOrSoError) {
+  test_helper::ScopedSocketPair fds(SOCK_DGRAM);
+  ASSERT_TRUE(fds);
+
+  ASSERT_THAT(write(fds[1].get(), "A", 1), SyscallSucceedsWithValue(1));
+  ASSERT_EQ(0, fds[0].reset());
+
+  EXPECT_EQ(PollImmediate(fds[1].get(), POLLIN | POLLOUT | POLLRDHUP), POLLOUT);
+  EXPECT_EQ(GetSoError(fds[1].get()), 0);
+}
+
 struct read_info_spec {
   unsigned char* mem;
   size_t length;

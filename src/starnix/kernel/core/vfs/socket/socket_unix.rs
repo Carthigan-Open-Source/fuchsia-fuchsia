@@ -30,9 +30,11 @@ use ebpf_api::{
 };
 use rustc_hash::FxHashSet;
 use starnix_logging::track_stub;
-use starnix_sync::{LockDepGuard, LockDepMutex, UnixSocketInnerLock, allow_subclass, ordered_lock};
+use starnix_sync::{LockDepGuard, LockDepMutex, UnixSocketInnerLock, ordered_lock};
 use starnix_syscalls::{SUCCESS, SyscallArg, SyscallResult};
-use starnix_uapi::errors::{EACCES, EAGAIN, ECONNREFUSED, EINTR, EPERM, Errno};
+use starnix_uapi::errors::{
+    EACCES, EAGAIN, ECONNREFUSED, ECONNRESET, EINTR, EPERM, EPIPE, Errno, ErrnoCode,
+};
 use starnix_uapi::file_mode::Access;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::user_address::{UserAddress, UserRef};
@@ -154,9 +156,19 @@ struct UnixSocketInner {
     /// Whether this end of the socket has been shut down and can no longer send messages.
     is_write_shutdown: bool,
 
-    /// Whether the peer had unread data when it was closed. In this case, reads should return
-    /// ECONNRESET instead of 0 (eof).
-    peer_closed_with_unread_data: bool,
+    /// Whether the connected peer of a connection-oriented socket has closed.
+    ///
+    /// Updated atomically alongside `is_read_shutdown`, `is_write_shutdown`, and `pending_error`
+    /// under `ordered_lock` in `close()` so concurrent `query_events` cannot observe peer closure
+    /// before `POLLERR` or `SO_ERROR` is published.
+    peer_closed: bool,
+
+    /// Pending socket error reported by `SO_ERROR`, `POLLERR`, and I/O operations.
+    ///
+    /// Set to `ECONNRESET` when a connection-oriented peer closes with unread data in its receive
+    /// queue, and cleared once retrieved via `getsockopt(SOL_SOCKET, SO_ERROR)` or consumed by an
+    /// I/O operation.
+    pending_error: Option<ErrnoCode>,
 
     /// See SO_LINGER.
     linger: uapi::linger,
@@ -241,7 +253,8 @@ impl UnixSocket {
                 fs_node: None,
                 is_read_shutdown: false,
                 is_write_shutdown: false,
-                peer_closed_with_unread_data: false,
+                peer_closed: false,
+                pending_error: None,
                 linger: uapi::linger::default(),
                 passcred: PasscredMode::Disabled,
                 passsec: false,
@@ -317,31 +330,26 @@ impl UnixSocket {
         current_task: &CurrentTask,
         peer: &SocketHandle,
     ) -> Result<(), Errno> {
-        // Only hold one lock at a time until we make sure the lock ordering
-        // is right: client before listener
-        match downcast_socket_to_unix(peer).lock().state {
-            UnixSocketState::Listening(_) => {}
-            _ => return error!(ECONNREFUSED),
+        let unix_socket_peer = downcast_socket_to_unix(peer);
+        if std::ptr::eq(self, unix_socket_peer) {
+            return match self.lock().state {
+                UnixSocketState::Listening(_) => error!(EINVAL),
+                _ => error!(ECONNREFUSED),
+            };
         }
 
-        let mut client = downcast_socket_to_unix(socket).lock();
-        match client.state {
-            UnixSocketState::Disconnected => {}
-            UnixSocketState::Connected(_) => return error!(EISCONN),
-            _ => return error!(EINVAL),
-        };
-
-        let unix_socket_peer = downcast_socket_to_unix(peer);
         {
-            // Lock ordering is client before listener.
-            let _token = allow_subclass();
-            let mut listener = unix_socket_peer.lock();
-
-            // Must check this again because we released the listener lock for a moment
+            let (mut client, mut listener) = ordered_lock(&self.inner, &unix_socket_peer.inner);
             let queue = match &listener.state {
                 UnixSocketState::Listening(queue) => queue,
                 _ => return error!(ECONNREFUSED),
             };
+
+            match client.state {
+                UnixSocketState::Disconnected => {}
+                UnixSocketState::Connected(_) => return error!(EISCONN),
+                _ => return error!(EINVAL),
+            }
 
             self.check_type_for_connect(socket, peer, &listener.address)?;
 
@@ -349,28 +357,28 @@ impl UnixSocket {
                 return error!(EAGAIN);
             }
 
-            let server = Socket::new(
-                current_task,
+            // Configure the unshared `UnixSocket` via `get_mut()` before wrapping it in `Socket`
+            // so we never acquire `server.inner` while holding `client` and `listener` (which
+            // would record a non-address-ordered dependency edge against `ordered_lock` in
+            // `close`).
+            let mut server_ops = UnixSocket::new(peer.socket_type);
+            {
+                let server_inner = server_ops.inner.get_mut();
+                server_inner.state = UnixSocketState::Connected(socket.clone());
+                server_inner.address = listener.address.clone();
+                server_inner.credentials = Some(current_task.current_ucred());
+                server_inner.passcred = listener.passcred;
+                server_inner.passsec = listener.passsec;
+            }
+            let server = Socket::new_with_ops_and_info(
+                Box::new(server_ops),
                 peer.domain,
                 peer.socket_type,
                 SocketProtocol::default(),
-                /* kernel_private = */ true,
-            )?;
+            );
             security::unix_stream_connect(current_task, socket, peer, &server)?;
             client.state = UnixSocketState::Connected(server.clone());
             client.credentials = listener.credentials.clone();
-            {
-                // This allow_subclass is safe because `server` is a newly created socket
-                // that hasn't been added to any public table or returned to the user yet.
-                // It is unreachable by other threads, making lock ordering cycles impossible.
-                let _token = allow_subclass();
-                let mut server = downcast_socket_to_unix(&server).lock();
-                server.state = UnixSocketState::Connected(socket.clone());
-                server.address = listener.address.clone();
-                server.credentials = Some(current_task.current_ucred());
-                server.passcred = listener.passcred;
-                server.passsec = listener.passsec;
-            }
 
             // We already checked that the socket is in Listening state...but the borrow checker cannot
             // be convinced that it's ok to combine these checks
@@ -606,8 +614,13 @@ impl UnixSocket {
         Ok(())
     }
 
-    fn notify_shutdown(&self) {
-        self.waiters.notify_fd_events(FdEvents::POLLIN | FdEvents::POLLOUT | FdEvents::POLLHUP);
+    fn notify_shutdown(&self, has_error: bool) {
+        let mut events =
+            FdEvents::POLLIN | FdEvents::POLLOUT | FdEvents::POLLHUP | FdEvents::POLLRDHUP;
+        if has_error {
+            events |= FdEvents::POLLERR;
+        }
+        self.waiters.notify_fd_events(events);
     }
 
     fn notify_write_space(&self, targets: WriteSpaceTargets) {
@@ -667,31 +680,56 @@ impl UnixSocket {
     /// When `mode` is [`CloseMode::ResetPeer`], the connected peer is unconditionally marked for
     /// `ECONNRESET` even when no unread messages are queued.
     fn close_internal(&self, socket: &Socket, mode: CloseMode) {
+        if socket.socket_type.is_connection_oriented() {
+            let peer = self.lock().peer().cloned();
+            if let Some(peer) = peer {
+                let peer_socket = downcast_socket_to_unix(&peer);
+                debug_assert!(!std::ptr::eq(self, peer_socket));
+                // Keep `drained_messages` and `_maybe_fs_node` alive until after the locks are
+                // dropped so releasing queued `SCM_RIGHTS` `FileHandle`s or dropping a bound
+                // `FsNode` never re-enters `UnixSocketInnerLock` or inverts lock order.
+                let (self_has_error, peer_has_error, drained_messages, _maybe_fs_node) = {
+                    // Lock both endpoints in a deterministic order so peer closure, peer shutdown
+                    // flags, and any pending `ECONNRESET` become visible atomically to concurrent
+                    // `query_events`, `SO_ERROR`, and `SOCK_SEQPACKET` I/O.
+                    let (mut inner, mut peer_inner) = ordered_lock(&self.inner, &peer_socket.inner);
+                    let has_unread = inner.has_readable_messages(socket.socket_type);
+                    let drained_messages = inner.messages.drain_all();
+                    let self_has_error = inner.pending_error.is_some();
+                    inner.is_read_shutdown = true;
+                    inner.state = UnixSocketState::Closed;
+
+                    if mode == CloseMode::ResetPeer || has_unread {
+                        peer_inner.pending_error = Some(ECONNRESET);
+                    }
+                    peer_inner.peer_closed = true;
+                    peer_inner.is_read_shutdown = true;
+                    peer_inner.is_write_shutdown = true;
+                    let peer_has_error = peer_inner.pending_error.is_some();
+
+                    (self_has_error, peer_has_error, drained_messages, inner.fs_node.take())
+                };
+                self.notify_shutdown(self_has_error);
+                peer_socket.notify_shutdown(peer_has_error);
+                std::mem::drop(drained_messages);
+                return;
+            }
+        }
+
         // Keep `old_state`, `drained_messages`, and `_maybe_fs_node` alive until after `self.lock()`
         // is dropped so releasing queued `SCM_RIGHTS` `FileHandle`s, closing unaccepted sockets,
         // or dropping a bound `FsNode` never re-enters `UnixSocketInnerLock` or inverts lock order.
-        let (old_state, drained_messages, has_unread, write_waiters, _maybe_fs_node) = {
+        let (old_state, drained_messages, self_has_error, write_waiters, _maybe_fs_node) = {
             let mut inner = self.lock();
             inner.is_read_shutdown = true;
             let old_state = std::mem::replace(&mut inner.state, UnixSocketState::Closed);
-            let has_unread = inner.has_readable_messages(socket.socket_type);
             let drained_messages = inner.messages.drain_all();
+            let self_has_error = inner.pending_error.is_some();
             let write_waiters = inner.take_write_waiters();
-            (old_state, drained_messages, has_unread, write_waiters, inner.fs_node.take())
+            (old_state, drained_messages, self_has_error, write_waiters, inner.fs_node.take())
         };
-        self.notify_shutdown();
+        self.notify_shutdown(self_has_error);
         match old_state {
-            UnixSocketState::Connected(peer) if socket.socket_type.is_connection_oriented() => {
-                let unix_socket = downcast_socket_to_unix(&peer);
-                {
-                    let mut peer_inner = unix_socket.lock();
-                    if mode == CloseMode::ResetPeer || has_unread {
-                        peer_inner.peer_closed_with_unread_data = true;
-                    }
-                    peer_inner.is_read_shutdown = true;
-                }
-                unix_socket.notify_shutdown();
-            }
             UnixSocketState::Listening(accept_queue) => {
                 for unaccepted in accept_queue.sockets {
                     unaccepted.set_bpf_state(SocketBpfState::Close);
@@ -863,7 +901,15 @@ impl SocketOps for UnixSocket {
         waiter: Option<BlockingOpWaiter<'_>>,
     ) -> Result<usize, Errno> {
         let (connected_peer, local_address, local_passcred, is_write_shutdown) = {
-            let inner = self.lock();
+            let mut inner = self.lock();
+            // On Linux, `SOCK_SEQPACKET` sends report and clear any pending socket error before
+            // checking write-shutdown or peer closure, whereas `SOCK_STREAM` sends report `EPIPE`
+            // without consuming the pending error.
+            if socket.socket_type == SocketType::SeqPacket {
+                if let Some(error_code) = inner.pending_error.take() {
+                    return Err(Errno::new(error_code));
+                }
+            }
             (
                 inner.peer().map(|p| p.clone()),
                 inner.address.clone(),
@@ -872,24 +918,27 @@ impl SocketOps for UnixSocket {
             )
         };
 
+        if socket.socket_type == SocketType::Stream && dest_address.is_some() {
+            return if connected_peer.is_some() { error!(EISCONN) } else { error!(EOPNOTSUPP) };
+        }
+        if socket.socket_type.is_connection_oriented() && connected_peer.is_none() {
+            return error!(ENOTCONN);
+        }
         if is_write_shutdown {
             return error!(EPIPE);
         }
 
-        let peer = match (connected_peer, dest_address, socket.socket_type) {
-            (Some(peer), None, _) => peer,
-            (Some(peer), Some(_), SocketType::SeqPacket) => peer,
-            (None, Some(_), SocketType::Stream) => return error!(EOPNOTSUPP),
-            (None, Some(_), SocketType::SeqPacket) => return error!(ENOTCONN),
-            (Some(_), Some(_), SocketType::Stream) => return error!(EISCONN),
-            (_, Some(SocketAddress::Unix(name)), _) => {
+        let peer = match (connected_peer, dest_address) {
+            (Some(peer), None) => peer,
+            (Some(peer), Some(_)) if socket.socket_type == SocketType::SeqPacket => peer,
+            (_, Some(SocketAddress::Unix(name))) => {
                 if name.is_empty() {
                     return error!(EINVAL);
                 }
                 resolve_unix_socket_address(current_task, name.as_ref())?
             }
-            (_, Some(_), _) => return error!(EINVAL),
-            (None, None, _) => return error!(ENOTCONN),
+            (_, Some(_)) => return error!(EINVAL),
+            (None, None) => return error!(ENOTCONN),
         };
 
         let dgram_security = if socket.socket_type == SocketType::Datagram {
@@ -948,6 +997,13 @@ impl SocketOps for UnixSocket {
                 if disconnected {
                     self.waiters.notify_fd_events(FdEvents::POLLOUT);
                 }
+            } else if err.code == EPIPE && socket.socket_type == SocketType::SeqPacket {
+                // If the peer closed with unread data after `self.lock()` was released above,
+                // `close()` has already published `pending_error` atomically with `peer.state` via
+                // `ordered_lock`. Consume and report that error instead of `EPIPE`.
+                if let Some(error_code) = self.lock().pending_error.take() {
+                    return Err(Errno::new(error_code));
+                }
             }
         }
 
@@ -983,21 +1039,22 @@ impl SocketOps for UnixSocket {
         socket: &Socket,
         _current_task: &CurrentTask,
     ) -> Result<FdEvents, Errno> {
+        let connection_oriented = socket.socket_type.is_connection_oriented();
+
         // Note that self.lock() must be dropped before acquiring peer.inner.lock() to avoid
         // potential deadlocks.
-        let (
-            mut events,
-            peer,
-            local_is_read_shutdown,
-            local_is_write_shutdown,
-            is_closed,
-            is_disconnected,
-        ) = {
+        let (mut events, peer, read_dead, write_dead) = {
             let inner = self.lock();
 
             let mut events = FdEvents::empty();
             if inner.has_readable_messages(socket.socket_type) {
                 events |= FdEvents::POLLIN;
+            }
+
+            // Per `poll(2)`:
+            // > `POLLERR`: Error condition (only returned in `revents`; ignored in `events`).
+            if inner.pending_error.is_some() {
+                events |= FdEvents::POLLERR;
             }
 
             // Listening socket gets POLLIN when there are pending connections.
@@ -1007,59 +1064,41 @@ impl SocketOps for UnixSocket {
                 }
             }
 
+            let is_closed = matches!(inner.state, UnixSocketState::Closed);
+            let is_disconnected = matches!(inner.state, UnixSocketState::Disconnected);
+            if is_closed || is_disconnected || inner.peer_closed {
+                events |= FdEvents::POLLOUT;
+            }
+            if connection_oriented && is_disconnected {
+                events |= FdEvents::POLLHUP;
+            }
+
             (
                 events,
-                inner.peer().cloned(),
-                inner.is_read_shutdown,
-                inner.is_write_shutdown,
-                matches!(inner.state, UnixSocketState::Closed),
-                matches!(inner.state, UnixSocketState::Disconnected),
+                (!inner.peer_closed).then(|| inner.peer().cloned()).flatten(),
+                inner.is_read_shutdown || is_closed,
+                inner.is_write_shutdown || is_closed,
             )
         };
-
-        let connection_oriented = socket.socket_type.is_connection_oriented();
-
-        let mut read_dead = local_is_read_shutdown || is_closed;
-        let mut write_dead = local_is_write_shutdown || is_closed;
-        let mut force_pollout = is_closed || is_disconnected;
-        let mut force_pollhup = false;
-
-        if connection_oriented && is_disconnected {
-            force_pollhup = true;
-            write_dead = true;
-        }
 
         if let Some(peer) = peer {
             let unix_socket = downcast_socket_to_unix(&peer);
             let peer_inner = unix_socket.lock();
 
-            if connection_oriented {
-                if peer_inner.is_read_shutdown {
-                    write_dead = true;
-                }
-                if matches!(peer_inner.state, UnixSocketState::Closed) {
-                    read_dead = true;
-                    write_dead = true;
-                    force_pollout = true;
-                }
-            } else if matches!(peer_inner.state, UnixSocketState::Closed) {
-                force_pollout = true;
-            }
-
-            let peer_events = peer_inner.messages.query_events();
-            if peer_events.contains(FdEvents::POLLOUT) {
+            // Connection-oriented sockets mirror peer shutdown and closure onto local flags
+            // atomically with `pending_error`. For datagram sockets, a closed peer becomes
+            // immediately writable (producing `ECONNREFUSED` on send) without asserting `POLLHUP`.
+            if (!connection_oriented && matches!(peer_inner.state, UnixSocketState::Closed))
+                || peer_inner.messages.available_capacity() > 0
+            {
                 events |= FdEvents::POLLOUT;
             }
-        }
-
-        if force_pollout {
-            events |= FdEvents::POLLOUT;
         }
 
         if read_dead {
             events |= FdEvents::POLLIN | FdEvents::POLLRDHUP;
         }
-        if (read_dead && write_dead) || force_pollhup {
+        if read_dead && write_dead {
             events |= FdEvents::POLLHUP;
         }
 
@@ -1082,9 +1121,9 @@ impl SocketOps for UnixSocket {
         if let Some(peer) = &peer {
             if socket.socket_type.is_connection_oriented() {
                 // For a connected `AF_UNIX` pair `(self, peer)`, the two unidirectional
-                // channels are:
-                //   - `self -> peer`: controlled by `(self.is_write_shutdown, peer.is_read_shutdown)`
-                //   - `peer -> self`: controlled by `(peer.is_write_shutdown, self.is_read_shutdown)`
+                // channels are controlled by:
+                //   - `self -> peer`: `(self.is_write_shutdown, peer.is_read_shutdown)`
+                //   - `peer -> self`: `(peer.is_write_shutdown, self.is_read_shutdown)`
                 //
                 // Transposing `READ` <-> `WRITE` on `peer` ensures that `SHUT_WR` on `self` shuts
                 // down reads on `peer` (`peer_inner.is_read_shutdown`) and `SHUT_RD` on `self`
@@ -1112,19 +1151,17 @@ impl SocketOps for UnixSocket {
         Ok(())
     }
 
-    /// Close this socket.
+    /// Closes this socket.
     ///
-    /// Called by SocketFile when the file descriptor that is holding this
-    /// socket is closed.
+    /// Called by `SocketFile` when the file descriptor holding this socket is closed.
     ///
-    /// Close differs from shutdown in two ways. First, close marks the peer
-    /// with `peer_closed_with_unread_data` if this socket has unread data,
-    /// which changes how read() behaves on that socket. Second, close drains
-    /// queued messages (releasing any queued `SCM_RIGHTS` file handles), closes
-    /// unaccepted connections on listening sockets (marking their peers for
-    /// `ECONNRESET`), transitions the internal state to `Closed`, and releases
-    /// any bound filesystem node, breaking reference cycles in the connected,
-    /// listening, and bound states.
+    /// Differs from `shutdown` in two ways:
+    /// 1. On connection-oriented sockets, closing with unread data in the receive queue sets a
+    ///    pending `ECONNRESET` error on the peer (surfaced via `POLLERR`, `SO_ERROR`, and I/O).
+    /// 2. Drains queued messages (releasing any queued `SCM_RIGHTS` file handles), closes
+    ///    unaccepted connections on listening sockets (resetting their peers with `ECONNRESET`),
+    ///    transitions the socket to `Closed`, and releases any bound filesystem node, breaking
+    ///    reference cycles in the connected, listening, and bound states.
     fn close(&self, _current_task: &CurrentTask, socket: &Socket) {
         self.close_internal(socket, CloseMode::Normal);
     }
@@ -1259,7 +1296,14 @@ impl SocketOps for UnixSocket {
                 SO_REUSEADDR => Ok((self.get_reuseaddr() as u32).as_bytes().to_vec()),
                 SO_REUSEPORT => Ok((self.get_reuseport() as u32).as_bytes().to_vec()),
                 SO_KEEPALIVE => Ok((self.get_keepalive() as u32).as_bytes().to_vec()),
-                SO_ERROR => Ok((0u32).as_bytes().to_vec()),
+                // Per `socket(7)`:
+                // > `SO_ERROR`: Get and clear the pending socket error. This socket option is
+                // > read-only. Expects an integer.
+                SO_ERROR => {
+                    let error =
+                        self.lock().pending_error.take().map_or(0u32, |code| code.error_code());
+                    Ok(error.to_ne_bytes().to_vec())
+                }
                 _ => error!(ENOPROTOOPT),
             },
             _ => error!(ENOPROTOOPT),
@@ -1409,6 +1453,13 @@ impl UnixSocketInner {
         socket_type: SocketType,
         flags: SocketMessageFlags,
     ) -> Result<MessageReadInfo, Errno> {
+        // On Linux, `SOCK_SEQPACKET` reports and clears any pending socket error before
+        // dequeuing buffered messages, whereas `SOCK_STREAM` drains buffered data first.
+        if socket_type == SocketType::SeqPacket {
+            if let Some(error_code) = self.pending_error.take() {
+                return Err(Errno::new(error_code));
+            }
+        }
         let (mut info, has_message) = if socket_type == SocketType::Stream {
             if flags.contains(SocketMessageFlags::PEEK) {
                 self.messages.peek_stream(data, self.passcred)?
@@ -1421,10 +1472,8 @@ impl UnixSocketInner {
             self.messages.read_datagram(data)?
         };
         if !has_message {
-            if self.peer_closed_with_unread_data {
-                // Reset the flag
-                self.peer_closed_with_unread_data = false;
-                return error!(ECONNRESET);
+            if let Some(error_code) = self.pending_error.take() {
+                return Err(Errno::new(error_code));
             }
             if !self.is_read_shutdown {
                 return error!(EAGAIN);
