@@ -2827,8 +2827,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        CloseFreeSafe, FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE, FSCRYPT_MIN_KEY_SIZE, FileObject, FileOps,
-        ProxyFileOps, SeekTarget,
+        AES256_KEY_SIZE, CloseFreeSafe, FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE, FSCRYPT_MIN_KEY_SIZE,
+        FileObject, FileOps, ProxyFileOps, SeekTarget,
     };
     use crate::device::mem::{DevNull, mem_device_init, new_null_file};
     use crate::fs::tmpfs::TmpFs;
@@ -3584,6 +3584,14 @@ mod tests {
         }
     }
 
+    fn mock_derive_raw_secret(wrapped_key: &[u8]) -> [u8; AES256_KEY_SIZE] {
+        let mut derived = [0u8; AES256_KEY_SIZE];
+        for (i, &byte) in wrapped_key.iter().enumerate() {
+            derived[i % AES256_KEY_SIZE] ^= byte;
+        }
+        derived
+    }
+
     fn spawn_mock_inline_crypto_proxy()
     -> (InlineEncryptionDeviceSynchronousProxy, std::sync::mpsc::Receiver<Vec<u8>>) {
         let (client, server) = fidl::endpoints::create_sync_proxy::<InlineEncryptionDeviceMarker>();
@@ -3599,7 +3607,8 @@ mod tests {
                             responder,
                         } => {
                             let _ = key_tx.send(wrapped_key.clone());
-                            let _ = responder.send(Ok(&wrapped_key));
+                            let derived_secret = mock_derive_raw_secret(&wrapped_key);
+                            let _ = responder.send(Ok(&derived_secret));
                         }
                         InlineEncryptionDeviceRequest::ProgramKey {
                             wrapped_key,
@@ -3955,8 +3964,9 @@ mod tests {
             assert_eq!(hw_key_rx.try_recv(), Ok(hw_raw_key.clone()));
             assert!(hw_key_rx.try_recv().is_err());
 
+            let expected_hw_secret = mock_derive_raw_secret(&hw_raw_key);
             let expected_hw_id = CryptService::new(&[0; 32], &[1; 32], None)
-                .add_wrapping_key(&hw_raw_key, 0)
+                .add_wrapping_key(&expected_hw_secret, 0)
                 .expect("derive expected hw key id");
             let written_hw_arg: fscrypt_add_key_arg =
                 current_task.read_object(flush_hw_arg_addr.into()).expect("read written hw arg");
