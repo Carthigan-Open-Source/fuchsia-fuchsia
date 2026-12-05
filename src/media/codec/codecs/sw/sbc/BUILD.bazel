@@ -1,0 +1,43 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "codec_adapter_sbc",
+    srcs = [
+        "codec_adapter_sbc_decoder.cc",
+        "codec_adapter_sbc_encoder.cc",
+    ],
+    hdrs = [
+        "codec_adapter_sbc_decoder.h",
+        "codec_adapter_sbc_encoder.h",
+    ],
+    visibility = ["//src/media/codec/codecs/test:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.media:fuchsia.media_cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/media/codec/codecs:chunk_input_stream",
+        "//src/media/codec/codecs:timestamp_extrapolator",
+        "//src/media/codec/codecs/sw:codec_adapter_sw",
+        "//src/media/lib/codec_impl",
+        "//third_party/android/platform/packages/modules/Bluetooth:sbc_decoder",
+        "//third_party/android/platform/packages/modules/Bluetooth:sbc_encoder",
+        "//zircon/system/ulib/trace",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_binary(
+    name = "codec_runner_sw_sbc",
+    srcs = ["main.cc"],
+    visibility = ["//src/media/codec:__pkg__"],
+    deps = [
+        ":codec_adapter_sbc",
+        "//src/media/codec/codecs/sw:codec_runner_sw",
+    ],
+)
