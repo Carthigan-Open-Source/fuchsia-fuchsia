@@ -16,6 +16,10 @@ struct TopLevelArgs {
     #[argh(option, default = "10")]
     duration_secs: u64,
 
+    /// optional output path for 1 Hz per-worker time-series CSV
+    #[argh(option)]
+    timeseries_csv: Option<String>,
+
     #[argh(subcommand)]
     subcommand: WorkloadSubcommand,
 }
@@ -27,7 +31,9 @@ struct FakeParent {
     subcommand: WorkloadSubcommand,
 }
 
-pub fn parse_chained_workloads(args: &[String]) -> Result<(u64, Vec<WorkloadSubcommand>)> {
+pub fn parse_chained_workloads(
+    args: &[String],
+) -> Result<(u64, Option<String>, Vec<WorkloadSubcommand>)> {
     if args.is_empty() || args.len() == 1 {
         anyhow::bail!(
             "Error: No workload subcommand specified! (e.g. 'fx test io-stress-test -- random')"
@@ -48,6 +54,7 @@ pub fn parse_chained_workloads(args: &[String]) -> Result<(u64, Vec<WorkloadSubc
         .map_err(|err| anyhow::anyhow!("Failed to parse first subcommand: {:?}", err))?;
 
     let duration_secs = top_args.duration_secs;
+    let timeseries_csv = top_args.timeseries_csv;
     let mut subcommands = vec![top_args.subcommand];
 
     for chunk in &chunks[1..] {
@@ -57,7 +64,7 @@ pub fn parse_chained_workloads(args: &[String]) -> Result<(u64, Vec<WorkloadSubc
         subcommands.push(parent.subcommand);
     }
 
-    Ok((duration_secs, subcommands))
+    Ok((duration_secs, timeseries_csv, subcommands))
 }
 
 pub fn validate_workloads(subcommands: &[WorkloadSubcommand]) -> Result<()> {
@@ -109,8 +116,9 @@ mod tests {
             "--op-size-bytes".to_string(),
             "1024".to_string(),
         ];
-        let (duration, subcmds) = parse_chained_workloads(&args).unwrap();
+        let (duration, timeseries_csv, subcmds) = parse_chained_workloads(&args).unwrap();
         assert_eq!(duration, 10);
+        assert_eq!(timeseries_csv, None);
         assert_eq!(subcmds.len(), 1);
         match &subcmds[0] {
             WorkloadSubcommand::Random(a) => assert_eq!(a.op_size_bytes, 1024),
@@ -124,14 +132,17 @@ mod tests {
             "io_stress".to_string(),
             "--duration-secs".to_string(),
             "20".to_string(),
+            "--timeseries-csv".to_string(),
+            "/custom_artifacts/ts.csv".to_string(),
             "random".to_string(),
             "+".to_string(),
             "sequential".to_string(),
             "--op-size-bytes".to_string(),
             "2048".to_string(),
         ];
-        let (duration, subcmds) = parse_chained_workloads(&args).unwrap();
+        let (duration, timeseries_csv, subcmds) = parse_chained_workloads(&args).unwrap();
         assert_eq!(duration, 20);
+        assert_eq!(timeseries_csv.as_deref(), Some("/custom_artifacts/ts.csv"));
         assert_eq!(subcmds.len(), 2);
         match &subcmds[0] {
             WorkloadSubcommand::Random(_) => {}

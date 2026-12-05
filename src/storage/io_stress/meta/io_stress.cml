@@ -12,6 +12,10 @@
     },
     use: [
         {
+            storage: "custom_artifacts",
+            path: "/custom_artifacts",
+        },
+        {
             storage: "data",
             path: "/data",
         },

@@ -10,9 +10,10 @@ use fuchsia_trace as trace;
 use fuchsiaperf::{Direction, FuchsiaPerfBenchmarkResult, Unit};
 use rand::RngExt as _;
 use std::fs::OpenOptions;
+use std::io::{BufWriter, Write as _};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,42 @@ pub const NS_PER_MS: f64 = 1_000_000.0;
 
 pub const RANDOM_IO_WRITE_PATTERN: u8 = 0xBB;
 pub const BURST_IO_WRITE_PATTERN: u8 = 0xCC;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LiveWindow {
+    read_bytes: u64,
+    write_bytes: u64,
+    max_op_ns: u64,
+    max_fsync_ns: u64,
+}
+
+impl LiveWindow {
+    fn is_empty(&self) -> bool {
+        self.read_bytes == 0
+            && self.write_bytes == 0
+            && self.max_op_ns == 0
+            && self.max_fsync_ns == 0
+    }
+}
+
+#[derive(Default, Debug)]
+struct LiveCounters {
+    read_bytes: AtomicU64,
+    write_bytes: AtomicU64,
+    max_op_ns: AtomicU64,
+    max_fsync_ns: AtomicU64,
+}
+
+impl LiveCounters {
+    fn take_window(&self) -> LiveWindow {
+        LiveWindow {
+            read_bytes: self.read_bytes.swap(0, Ordering::Relaxed),
+            write_bytes: self.write_bytes.swap(0, Ordering::Relaxed),
+            max_op_ns: self.max_op_ns.swap(0, Ordering::Relaxed),
+            max_fsync_ns: self.max_fsync_ns.swap(0, Ordering::Relaxed),
+        }
+    }
+}
 
 #[derive(Default, Debug, Clone)]
 pub struct Metrics {
@@ -42,15 +79,24 @@ pub struct Metrics {
     pub total_fsync_latency_ns: u64,
     pub op_latencies_ns: Vec<u64>,
     pub fsync_latencies_ns: Vec<u64>,
+    live: Option<Arc<LiveCounters>>,
 }
 
 impl Metrics {
+    fn with_live(live: Option<Arc<LiveCounters>>) -> Self {
+        Self { live, ..Default::default() }
+    }
+
     pub fn record_read(&mut self, bytes_read: u64, elapsed_ns: u64) {
         self.read_ops += 1;
         self.read_bytes += bytes_read;
         self.max_read_latency_ns = std::cmp::max(self.max_read_latency_ns, elapsed_ns);
         self.total_read_latency_ns += elapsed_ns;
         self.op_latencies_ns.push(elapsed_ns);
+        if let Some(live) = &self.live {
+            live.read_bytes.fetch_add(bytes_read, Ordering::Relaxed);
+            live.max_op_ns.fetch_max(elapsed_ns, Ordering::Relaxed);
+        }
     }
 
     pub fn record_write(&mut self, bytes_written: u64, elapsed_ns: u64) {
@@ -59,6 +105,10 @@ impl Metrics {
         self.max_write_latency_ns = std::cmp::max(self.max_write_latency_ns, elapsed_ns);
         self.total_write_latency_ns += elapsed_ns;
         self.op_latencies_ns.push(elapsed_ns);
+        if let Some(live) = &self.live {
+            live.write_bytes.fetch_add(bytes_written, Ordering::Relaxed);
+            live.max_op_ns.fetch_max(elapsed_ns, Ordering::Relaxed);
+        }
     }
 
     pub fn record_fsync(&mut self, elapsed_ns: u64) {
@@ -66,6 +116,9 @@ impl Metrics {
         self.max_fsync_latency_ns = std::cmp::max(self.max_fsync_latency_ns, elapsed_ns);
         self.total_fsync_latency_ns += elapsed_ns;
         self.fsync_latencies_ns.push(elapsed_ns);
+        if let Some(live) = &self.live {
+            live.max_fsync_ns.fetch_max(elapsed_ns, Ordering::Relaxed);
+        }
     }
 
     pub fn merge(&mut self, other: &Metrics) {
@@ -625,15 +678,113 @@ fn calc_percentile(mut vals: Vec<u64>, pct: f64) -> f64 {
     vals[std::cmp::min(idx, vals.len() - 1)] as f64
 }
 
+pub const TIMESERIES_HEADER: &str =
+    "run,t_ms,worker,write_mibs,read_mibs,max_op_ms,max_fsync_ms,mem_pressure";
+
+const TIMESERIES_INTERVAL: Duration = Duration::from_secs(1);
+
+pub fn compute_streaming_file_size(physmem_bytes: u64, free_bytes: u64) -> u64 {
+    let target = physmem_bytes.saturating_mul(2);
+    let max_safe = (free_bytes / 2) & !(PAGE_SIZE - 1);
+    std::cmp::min(target, max_safe)
+}
+
+pub fn query_data_free_bytes() -> anyhow::Result<u64> {
+    let dir = std::fs::File::open("/data").context("Failed to open /data")?;
+    let channel = fdio::clone_channel(&dir).context("Failed to clone /data channel")?;
+    let proxy = fio::DirectorySynchronousProxy::new(channel);
+    let deadline = zx::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(5));
+    let (status, info) =
+        proxy.query_filesystem(deadline).context("Failed to query /data filesystem")?;
+    zx::Status::ok(status).context("query_filesystem returned error")?;
+    let info = info.ok_or_else(|| anyhow::anyhow!("query_filesystem returned no info"))?;
+    Ok(info.total_bytes.saturating_sub(info.used_bytes))
+}
+
+fn write_timeseries_sample(
+    writer: &mut impl std::io::Write,
+    run_label: &str,
+    start_time: Instant,
+    prev: Instant,
+    now: Instant,
+    live_workers: &[(String, Arc<LiveCounters>)],
+    mem_level: crate::stress::MemoryLevel,
+    skip_empty: bool,
+) -> std::io::Result<()> {
+    let dt = now.duration_since(prev).as_secs_f64();
+    let t_ms = now.duration_since(start_time).as_millis() as u64;
+    let mut wrote_any = false;
+    for (name, counters) in live_workers {
+        let window = counters.take_window();
+        if skip_empty && window.is_empty() {
+            continue;
+        }
+        let row = format_timeseries_row(run_label, t_ms, name, dt, &window, mem_level);
+        writeln!(writer, "{}", row)?;
+        wrote_any = true;
+    }
+    if wrote_any {
+        writer.flush()?;
+    }
+    Ok(())
+}
+
+fn format_timeseries_row(
+    run_name: &str,
+    t_ms: u64,
+    worker: &str,
+    elapsed_secs: f64,
+    window: &LiveWindow,
+    mem_level: crate::stress::MemoryLevel,
+) -> String {
+    let write_mibs = if elapsed_secs > 0.0 {
+        window.write_bytes as f64 / (MB as f64 * elapsed_secs)
+    } else {
+        0.0
+    };
+    let read_mibs = if elapsed_secs > 0.0 {
+        window.read_bytes as f64 / (MB as f64 * elapsed_secs)
+    } else {
+        0.0
+    };
+    format!(
+        "{},{},{},{:.2},{:.2},{:.3},{:.3},{:?}",
+        run_name,
+        t_ms,
+        worker,
+        write_mibs,
+        read_mibs,
+        window.max_op_ns as f64 / NS_PER_MS,
+        window.max_fsync_ns as f64 / NS_PER_MS,
+        mem_level
+    )
+}
+
+fn open_timeseries_csv(path: &Path) -> anyhow::Result<std::fs::File> {
+    let needs_header = std::fs::metadata(path).map(|m| m.len() == 0).unwrap_or(true);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("Failed to open timeseries CSV at {}", path.display()))?;
+    if needs_header {
+        writeln!(file, "{}", TIMESERIES_HEADER)?;
+    }
+    Ok(file)
+}
+
 pub async fn run_workloads(
     run_name: &str,
     subcommands: Vec<WorkloadSubcommand>,
     duration_secs: u64,
     mem_stats: Arc<MemoryPressureStats>,
+    timeseries_csv: Option<&Path>,
 ) -> anyhow::Result<Vec<FuchsiaPerfBenchmarkResult>> {
     let stop_signal = Arc::new(AtomicBool::new(false));
     let _stop_guard = StopSignalGuard(stop_signal.clone());
     let mut created_file_paths = Vec::new();
+    let mut csv_file = timeseries_csv.map(open_timeseries_csv).transpose()?;
+    let collect_ts = csv_file.is_some();
 
     let _timer_task = if duration_secs > 0 {
         let stop_signal_clone = stop_signal.clone();
@@ -647,6 +798,7 @@ pub async fn run_workloads(
     };
 
     let mut thread_handles = Vec::new();
+    let mut live_workers: Vec<(String, Arc<LiveCounters>)> = Vec::new();
     let mut persona_counters = std::collections::HashMap::new();
 
     for sub in subcommands {
@@ -657,6 +809,13 @@ pub async fn run_workloads(
         let entry = persona_counters.entry(persona).or_insert(0);
         *entry += 1;
         let display_name = format!("{}_{}", persona, entry);
+        let live = if collect_ts {
+            let counters = Arc::new(LiveCounters::default());
+            live_workers.push((display_name.clone(), counters.clone()));
+            Some(counters)
+        } else {
+            None
+        };
 
         let handle = match &sub_clone {
             WorkloadSubcommand::Transfer(args) => {
@@ -669,7 +828,7 @@ pub async fn run_workloads(
                 thread::Builder::new()
                     .name(display_name.clone())
                     .spawn(move || -> anyhow::Result<Metrics> {
-                        let mut metrics = Metrics::default();
+                        let mut metrics = Metrics::with_live(live);
                         let op_size = get_effective_op_size(args_clone.op_size_bytes);
                         let (_src_proxy, src_vmo) = setup_backing_vmo(
                             Path::new(&src_path_str),
@@ -704,7 +863,7 @@ pub async fn run_workloads(
                 thread::Builder::new()
                     .name(display_name.clone())
                     .spawn(move || -> anyhow::Result<Metrics> {
-                        let mut metrics = Metrics::default();
+                        let mut metrics = Metrics::with_live(live);
                         let file_path = Path::new(&file_path_str);
                         let op_size = get_effective_op_size(args_clone.op_size_bytes);
                         let (file_proxy, zx_vmo) =
@@ -733,7 +892,7 @@ pub async fn run_workloads(
                 thread::Builder::new()
                     .name(display_name.clone())
                     .spawn(move || -> anyhow::Result<Metrics> {
-                        let mut metrics = Metrics::default();
+                        let mut metrics = Metrics::with_live(live);
                         let file_path = Path::new(&file_path_str);
                         let op_size = get_effective_op_size(args_clone.op_size_bytes);
                         let (file_proxy, zx_vmo) =
@@ -761,7 +920,7 @@ pub async fn run_workloads(
                 thread::Builder::new()
                     .name(display_name.clone())
                     .spawn(move || -> anyhow::Result<Metrics> {
-                        let mut metrics = Metrics::default();
+                        let mut metrics = Metrics::with_live(live);
                         let file_path = Path::new(&file_path_str);
                         let op_size = get_effective_op_size(args_clone.op_size_bytes);
                         let (file_proxy, zx_vmo) =
@@ -790,6 +949,59 @@ pub async fn run_workloads(
     let _file_guard = FileCleanupGuard { paths: created_file_paths };
 
     let start_time = Instant::now();
+    let (ts_stop_tx, ts_thread) = if let Some(csv_file) = csv_file.take() {
+        let mut csv_writer = BufWriter::new(csv_file);
+        let (tx, rx) = mpsc::channel::<()>();
+        let mem_stats_clone = mem_stats.clone();
+        let run_label = run_name.to_string();
+        let handle = thread::Builder::new()
+            .name("timeseries_sampler".to_string())
+            .spawn(move || {
+                let mut prev = start_time;
+                loop {
+                    match rx.recv_timeout(TIMESERIES_INTERVAL) {
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let now = Instant::now();
+                            if let Err(e) = write_timeseries_sample(
+                                &mut csv_writer,
+                                &run_label,
+                                start_time,
+                                prev,
+                                now,
+                                &live_workers,
+                                mem_stats_clone.current_level(),
+                                false,
+                            ) {
+                                log::warn!("Failed writing timeseries sample: {:?}", e);
+                                return;
+                            }
+                            prev = now;
+                        }
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            let now = Instant::now();
+                            if let Err(e) = write_timeseries_sample(
+                                &mut csv_writer,
+                                &run_label,
+                                start_time,
+                                prev,
+                                now,
+                                &live_workers,
+                                mem_stats_clone.current_level(),
+                                true,
+                            ) {
+                                log::warn!("Failed writing final timeseries sample: {:?}", e);
+                            }
+                            return;
+                        }
+                    }
+                }
+            })
+            .context("Failed to spawn timeseries sampler thread")?;
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
+
     let mut results: Vec<(&'static str, Metrics)> = Vec::new();
     let mut first_error = None;
 
@@ -810,6 +1022,12 @@ pub async fn run_workloads(
                 }
             }
         }
+    }
+    if let Some(tx) = ts_stop_tx {
+        let _ = tx.send(());
+    }
+    if let Some(handle) = ts_thread {
+        let _ = fuchsia_async::unblock(move || handle.join()).await;
     }
     if let Some(err) = first_error {
         return Err(err);
@@ -904,4 +1122,99 @@ pub async fn run_workloads(
     perf_results.sort_by(|a, b| a.label.cmp(&b.label));
 
     Ok(perf_results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stress::MemoryLevel;
+
+    #[test]
+    fn test_compute_streaming_file_size() {
+        const GIB: u64 = 1024 * MB;
+        // Normal large device: 2x RAM when disk has ample room.
+        assert_eq!(compute_streaming_file_size(12 * GIB, 100 * GIB), 24 * GIB);
+        // Disk-constrained device: clamped to half of free space, page-aligned.
+        assert_eq!(compute_streaming_file_size(12 * GIB, 10 * GIB + 123), 5 * GIB);
+        // Tiny disk: still returns half of free space.
+        assert_eq!(compute_streaming_file_size(4 * GIB, 32 * MB), 16 * MB);
+        // Zero free space.
+        assert_eq!(compute_streaming_file_size(4 * GIB, 0), 0);
+    }
+
+    #[test]
+    fn test_live_counters_and_csv_formatting() {
+        let live = Arc::new(LiveCounters::default());
+        let mut metrics = Metrics::with_live(Some(live.clone()));
+        metrics.record_write(4 * MB, 2_500_000);
+        metrics.record_write(4 * MB, 12_000_000);
+        metrics.record_read(2 * MB, 500_000);
+        metrics.record_fsync(8_000_000);
+
+        let window = live.take_window();
+        assert_eq!(
+            window,
+            LiveWindow {
+                read_bytes: 2 * MB,
+                write_bytes: 8 * MB,
+                max_op_ns: 12_000_000,
+                max_fsync_ns: 8_000_000,
+            }
+        );
+        // Second drain resets counters to zero.
+        assert_eq!(live.take_window(), LiveWindow::default());
+
+        let row = format_timeseries_row(
+            "streaming_max",
+            1000,
+            "Download_1",
+            1.0,
+            &window,
+            MemoryLevel::Normal,
+        );
+        assert_eq!(row, "streaming_max,1000,Download_1,8.00,2.00,12.000,8.000,Normal");
+    }
+
+    #[test]
+    fn test_write_timeseries_sample_skip_empty() {
+        let active = Arc::new(LiveCounters::default());
+        let idle = Arc::new(LiveCounters::default());
+        let mut metrics = Metrics::with_live(Some(active.clone()));
+        metrics.record_fsync(15_000_000);
+
+        let workers = vec![("Download_1".to_string(), active), ("Database_1".to_string(), idle)];
+        let start = Instant::now();
+        let now = start + Duration::from_millis(500);
+        let mut out = Vec::new();
+        write_timeseries_sample(
+            &mut out,
+            "streaming_max",
+            start,
+            start,
+            now,
+            &workers,
+            MemoryLevel::Warning,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "streaming_max,500,Download_1,0.00,0.00,0.000,15.000,Warning\n"
+        );
+
+        // Second drain with skip_empty emits nothing.
+        let mut out2 = Vec::new();
+        write_timeseries_sample(
+            &mut out2,
+            "streaming_max",
+            start,
+            now,
+            now + Duration::from_millis(100),
+            &workers,
+            MemoryLevel::Warning,
+            true,
+        )
+        .unwrap();
+        assert!(out2.is_empty());
+    }
 }

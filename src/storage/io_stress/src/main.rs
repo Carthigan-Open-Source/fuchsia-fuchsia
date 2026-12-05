@@ -9,6 +9,7 @@
 use anyhow::Result;
 use io_stress::stress::{MemoryPressureStats, watch_memory_pressure};
 use io_stress::workloads::run_workloads;
+use std::path::Path;
 use std::sync::Arc;
 
 #[fuchsia::main(logging_tags = ["io_stress"])]
@@ -18,7 +19,8 @@ async fn main() -> Result<()> {
 
     // 2. Parse and Validate CLI Arguments
     let args_vec: Vec<String> = std::env::args().collect();
-    let (duration_secs, subcommands) = io_stress::parser::parse_chained_workloads(&args_vec)?;
+    let (duration_secs, timeseries_csv, subcommands) =
+        io_stress::parser::parse_chained_workloads(&args_vec)?;
     io_stress::parser::validate_workloads(&subcommands)?;
 
     // 4. Monitor memory pressure level changes concurrently in the background
@@ -31,7 +33,14 @@ async fn main() -> Result<()> {
     });
 
     // 5. Run the configured workloads
-    let _ = run_workloads("manual", subcommands, duration_secs, mem_stats).await?;
+    let _ = run_workloads(
+        "manual",
+        subcommands,
+        duration_secs,
+        mem_stats,
+        timeseries_csv.as_deref().map(Path::new),
+    )
+    .await?;
 
     Ok(())
 }

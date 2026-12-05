@@ -6,8 +6,10 @@ use anyhow::Result;
 use argh::FromArgs;
 use io_stress::stress::{self, MemoryPressureStats, watch_memory_pressure};
 use io_stress::workloads::{
-    RandomArgs, SequentialArgs, TransferArgs, WorkloadSubcommand, run_workloads,
+    RandomArgs, SequentialArgs, TransferArgs, WorkloadSubcommand, compute_streaming_file_size,
+    query_data_free_bytes, run_workloads,
 };
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,13 +20,18 @@ struct SuiteArgs {
     #[argh(option, default = "10")]
     duration_secs: u64,
 
-    /// evaluation track to run: "fairness", "correctness", "stress", or "all" (default: "all")
+    /// evaluation track to run: "fairness", "correctness", "stress", "streaming", or "all"
+    /// ("all" excludes "streaming"; default: "all")
     #[argh(option, default = "String::from(\"all\")")]
     track: String,
 
     /// output path for fuchsiaperf json results
     #[argh(option)]
     output_fuchsiaperf: Option<String>,
+
+    /// optional output path for 1 Hz per-worker time-series CSV
+    #[argh(option)]
+    timeseries_csv: Option<String>,
 }
 
 #[fuchsia::main(logging_tags = ["io_stress_suite"])]
@@ -56,6 +63,7 @@ async fn main(args: SuiteArgs) -> Result<()> {
         args.duration_secs,
         &args.track,
         args.output_fuchsiaperf.as_deref(),
+        args.timeseries_csv.as_deref().map(Path::new),
         mem_stats,
     )
     .await?;
@@ -67,6 +75,7 @@ async fn run_orchestrated_suite(
     duration_secs: u64,
     track: &str,
     output_fuchsiaperf: Option<&str>,
+    timeseries_csv: Option<&Path>,
     mem_stats: Arc<MemoryPressureStats>,
 ) -> Result<()> {
     let num_cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
@@ -76,6 +85,7 @@ async fn run_orchestrated_suite(
     let run_correctness =
         track.eq_ignore_ascii_case("all") || track.eq_ignore_ascii_case("correctness");
     let run_stress = track.eq_ignore_ascii_case("all") || track.eq_ignore_ascii_case("stress");
+    let run_streaming = track.eq_ignore_ascii_case("streaming");
 
     let mut all_perf_results = Vec::new();
 
@@ -90,7 +100,14 @@ async fn run_orchestrated_suite(
         println!("------------------------------------------------------------------------");
         let run_1_1_subs = make_fairness_light(15, 1);
         all_perf_results.extend(
-            run_workloads("fairness_light", run_1_1_subs, duration_secs, mem_stats.clone()).await?,
+            run_workloads(
+                "fairness_light",
+                run_1_1_subs,
+                duration_secs,
+                mem_stats.clone(),
+                timeseries_csv,
+            )
+            .await?,
         );
         stress::wait_for_cooldown(&mem_stats, Duration::from_secs(60)).await?;
 
@@ -101,7 +118,14 @@ async fn run_orchestrated_suite(
         println!("------------------------------------------------------------------------");
         let run_1_2_subs = make_fairness_heavy(15, 1);
         all_perf_results.extend(
-            run_workloads("fairness_heavy", run_1_2_subs, duration_secs, mem_stats.clone()).await?,
+            run_workloads(
+                "fairness_heavy",
+                run_1_2_subs,
+                duration_secs,
+                mem_stats.clone(),
+                timeseries_csv,
+            )
+            .await?,
         );
         stress::wait_for_cooldown(&mem_stats, Duration::from_secs(60)).await?;
     }
@@ -117,8 +141,14 @@ async fn run_orchestrated_suite(
         println!("------------------------------------------------------------------------");
         let run_2_1_subs = make_correctness_light();
         all_perf_results.extend(
-            run_workloads("correctness_light", run_2_1_subs, duration_secs, mem_stats.clone())
-                .await?,
+            run_workloads(
+                "correctness_light",
+                run_2_1_subs,
+                duration_secs,
+                mem_stats.clone(),
+                timeseries_csv,
+            )
+            .await?,
         );
         stress::wait_for_cooldown(&mem_stats, Duration::from_secs(60)).await?;
 
@@ -129,8 +159,14 @@ async fn run_orchestrated_suite(
         println!("------------------------------------------------------------------------");
         let run_2_2_subs = make_correctness_heavy();
         all_perf_results.extend(
-            run_workloads("correctness_heavy", run_2_2_subs, duration_secs, mem_stats.clone())
-                .await?,
+            run_workloads(
+                "correctness_heavy",
+                run_2_2_subs,
+                duration_secs,
+                mem_stats.clone(),
+                timeseries_csv,
+            )
+            .await?,
         );
         stress::wait_for_cooldown(&mem_stats, Duration::from_secs(60)).await?;
     }
@@ -148,8 +184,14 @@ async fn run_orchestrated_suite(
             let _cpu_stressor = stress::CpuStressor::start(cpu_load_cores);
             let run_3_1_subs = make_fairness_light(15, 1);
             all_perf_results.extend(
-                run_workloads("stress_light", run_3_1_subs, duration_secs, mem_stats.clone())
-                    .await?,
+                run_workloads(
+                    "stress_light",
+                    run_3_1_subs,
+                    duration_secs,
+                    mem_stats.clone(),
+                    timeseries_csv,
+                )
+                .await?,
             );
         }
         stress::wait_for_cooldown(&mem_stats, Duration::from_secs(60)).await?;
@@ -165,10 +207,57 @@ async fn run_orchestrated_suite(
                 stress::MemoryPressureGuard::new(fidl_fuchsia_memorypressure::Level::Warning)?;
             let run_3_2_subs = make_fairness_heavy(15, 1);
             all_perf_results.extend(
-                run_workloads("stress_heavy", run_3_2_subs, duration_secs, mem_stats.clone())
-                    .await?,
+                run_workloads(
+                    "stress_heavy",
+                    run_3_2_subs,
+                    duration_secs,
+                    mem_stats.clone(),
+                    timeseries_csv,
+                )
+                .await?,
             );
         }
+        stress::wait_for_cooldown(&mem_stats, Duration::from_secs(60)).await?;
+    }
+
+    // Track 4: Streaming (opt-in; excluded from "all" to keep CI perf metric names unchanged)
+    if run_streaming {
+        println!("=========================================================================");
+        println!("TRACK 4: Streaming");
+        println!("=========================================================================");
+
+        println!("------------------------------------------------------------------------");
+        println!("Run 4.1: Streaming (Max) - Unthrottled Sequential Writer");
+        println!("------------------------------------------------------------------------");
+        let run_4_1_subs = make_streaming_max()?;
+        all_perf_results.extend(
+            run_workloads(
+                "streaming_max",
+                run_4_1_subs,
+                duration_secs,
+                mem_stats.clone(),
+                timeseries_csv,
+            )
+            .await?,
+        );
+        stress::wait_for_cooldown(&mem_stats, Duration::from_secs(60)).await?;
+
+        println!("------------------------------------------------------------------------");
+        println!(
+            "Run 4.2: Streaming (Contended) - Unthrottled Sequential Writer + Random Fsync + Random Reader"
+        );
+        println!("------------------------------------------------------------------------");
+        let run_4_2_subs = make_streaming_contended()?;
+        all_perf_results.extend(
+            run_workloads(
+                "streaming_contended",
+                run_4_2_subs,
+                duration_secs,
+                mem_stats.clone(),
+                timeseries_csv,
+            )
+            .await?,
+        );
         stress::wait_for_cooldown(&mem_stats, Duration::from_secs(60)).await?;
     }
 
@@ -204,9 +293,11 @@ fn db_worker(size: u64, rate: u64, read_pct: u32) -> WorkloadSubcommand {
     })
 }
 
+const DOWNLOAD_OP_SIZE: u64 = 131_072;
+
 fn download_worker(size: u64, rate: u64) -> WorkloadSubcommand {
     WorkloadSubcommand::Sequential(SequentialArgs {
-        op_size_bytes: 131072,
+        op_size_bytes: DOWNLOAD_OP_SIZE,
         file_size_bytes: size,
         rate_mibs: rate,
         fsync_every_n_ops: 0,
@@ -300,4 +391,46 @@ fn make_correctness_heavy() -> Vec<WorkloadSubcommand> {
         db_worker(rand_size, 1, 0),
         db_worker(rand_size, 1, 100),
     ]
+}
+
+fn get_streaming_file_size() -> Result<u64> {
+    let (default_seq, _) = get_file_sizes();
+    match query_data_free_bytes() {
+        Ok(free) => {
+            let computed = compute_streaming_file_size(zx::system_get_physmem(), free);
+            if computed >= DOWNLOAD_OP_SIZE {
+                Ok(computed)
+            } else {
+                anyhow::bail!(
+                    "Free /data space ({} B) too small for streaming workload (computed {} B < {} B op size)",
+                    free,
+                    computed,
+                    DOWNLOAD_OP_SIZE
+                );
+            }
+        }
+        Err(e) => {
+            log::warn!(
+                "Failed to query /data free space ({:#}); falling back to default streaming size {} B",
+                e,
+                default_seq
+            );
+            Ok(default_seq)
+        }
+    }
+}
+
+fn make_streaming_max() -> Result<Vec<WorkloadSubcommand>> {
+    let stream_size = get_streaming_file_size()?;
+    Ok(vec![download_worker(stream_size, 0)])
+}
+
+fn make_streaming_contended() -> Result<Vec<WorkloadSubcommand>> {
+    let (_, rand_size) = get_file_sizes();
+    let stream_size = get_streaming_file_size()?;
+    Ok(vec![
+        download_worker(stream_size, 0),
+        db_worker(rand_size, 1, 0),
+        db_worker(rand_size, 1, 100),
+    ])
 }
