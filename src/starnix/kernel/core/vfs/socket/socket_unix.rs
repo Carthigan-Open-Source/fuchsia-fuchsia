@@ -4,6 +4,7 @@
 
 use crate::bpf::context::EbpfRunContextImpl;
 use crate::bpf::fs::get_bpf_object;
+use crate::bpf::map::LinkedBpfMap;
 use crate::mm::MemoryAccessorExt;
 use crate::security;
 use crate::task::{CurrentTask, EventHandler, WaitCanceler, WaitQueue, Waiter, WeakWaitQueue};
@@ -24,7 +25,7 @@ use ebpf::{
     BpfProgramContext, BpfValue, CbpfConfig, DataWidth, EbpfProgram, Packet, ProgramArgument, Type,
 };
 use ebpf_api::{
-    LoadBytesBase, PacketWithLoadBytes, PinnedMap, ProgramType, SOCKET_FILTER_CBPF_CONFIG,
+    LoadBytesBase, PacketWithLoadBytes, ProgramType, SOCKET_FILTER_CBPF_CONFIG,
     SOCKET_FILTER_SK_BUF_TYPE, SocketFilterProgramContext, SocketRef,
 };
 use rustc_hash::FxHashSet;
@@ -1604,7 +1605,7 @@ pub struct UnixSocketEbpfContext {}
 impl BpfProgramContext for UnixSocketEbpfContext {
     type RunContext<'a> = EbpfRunContextImpl<'a>;
     type Packet<'a> = &'a mut SkBuf;
-    type Map = PinnedMap;
+    type Map = LinkedBpfMap;
     const CBPF_CONFIG: &'static CbpfConfig = &SOCKET_FILTER_CBPF_CONFIG;
 }
 

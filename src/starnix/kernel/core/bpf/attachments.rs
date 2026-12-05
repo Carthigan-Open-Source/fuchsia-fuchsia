@@ -8,6 +8,7 @@
 use crate::bpf::check_cap_or_sys_admin;
 use crate::bpf::context::EbpfRunContextImpl;
 use crate::bpf::fs::{BpfHandle, get_bpf_object};
+use crate::bpf::map::LinkedBpfMap;
 use crate::bpf::program::ProgramHandle;
 use crate::mm::PAGE_SIZE;
 use crate::task::CurrentTask;
@@ -20,7 +21,7 @@ use ebpf::{BpfValue, EbpfProgram, EbpfProgramContext, EbpfPtr, ProgramArgument, 
 use ebpf_api::{
     AttachType, BPF_SOCK_ADDR_TYPE, BPF_SOCK_TYPE, BpfSockContext, CgroupSockAddrProgramContext,
     CgroupSockOptProgramContext, CgroupSockProgramContext, CurrentTaskContext, Map, MapValueRef,
-    MapsContext, PinnedMap, ProgramType, ReturnValueContext, SocketRef,
+    MapsContext, ProgramType, ReturnValueContext, SocketRef,
 };
 use fidl_fuchsia_net_filter as fnet_filter;
 use fuchsia_component::client::connect_to_protocol_sync;
@@ -181,7 +182,7 @@ impl EbpfProgramContext for SockAddrProgram {
     type Arg4<'a> = ();
     type Arg5<'a> = ();
 
-    type Map = PinnedMap;
+    type Map = LinkedBpfMap;
 }
 
 ebpf_api::ebpf_program_context_type!(SockAddrProgram, CgroupSockAddrProgramContext);
@@ -314,7 +315,7 @@ impl EbpfProgramContext for SockProgram {
     type Arg4<'a> = ();
     type Arg5<'a> = ();
 
-    type Map = PinnedMap;
+    type Map = LinkedBpfMap;
 }
 
 ebpf_api::ebpf_program_context_type!(SockProgram, CgroupSockProgramContext);
@@ -494,7 +495,7 @@ impl EbpfProgramContext for SockOptProgram {
     type Arg4<'a> = ();
     type Arg5<'a> = ();
 
-    type Map = PinnedMap;
+    type Map = LinkedBpfMap;
 }
 
 ebpf_api::ebpf_program_context_type!(SockOptProgram, CgroupSockOptProgramContext);
@@ -1257,7 +1258,9 @@ impl EbpfAttachments {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bpf::map::BpfMap;
     use crate::bpf::program::{Program, ProgramInfo};
+    use crate::security;
     use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use crate::testing::{PanickingFile, PanickingFsNode, spawn_kernel_and_run};
     use crate::vfs::buffers::VecOutputBuffer;
@@ -1419,7 +1422,8 @@ mod tests {
 
             // Attach a program holding both a VMAR-backed ringbuf map (AllocatedVmar) and an
             // array map (MapBuffer) to verify synchronous writer-thread drop on replacement.
-            let ringbuf_map = Map::new(
+            let ringbuf_map = BpfMap::new(
+                current_task,
                 MapSchema {
                     map_type: bpf_map_type_BPF_MAP_TYPE_RINGBUF,
                     key_size: 0,
@@ -1428,9 +1432,11 @@ mod tests {
                     flags: MapFlags::empty(),
                 },
                 "test_ringbuf_vmar",
+                security::bpf_map_alloc(current_task),
             )
             .expect("create ringbuf map with AllocatedVmar");
-            let array_map = Map::new(
+            let array_map = BpfMap::new(
+                current_task,
                 MapSchema {
                     map_type: bpf_map_type_BPF_MAP_TYPE_ARRAY,
                     key_size: 4,
@@ -1439,6 +1445,7 @@ mod tests {
                     flags: MapFlags::empty(),
                 },
                 "test_array_map",
+                security::bpf_map_alloc(current_task),
             )
             .expect("create array map");
             let code = vec![
@@ -1448,13 +1455,22 @@ mod tests {
             let calling_context = ProgramType::CgroupSock
                 .create_calling_context(
                     AttachType::CgroupInetSockCreate,
-                    vec![ringbuf_map.schema, array_map.schema],
+                    vec![*ringbuf_map.schema(), *array_map.schema()],
                 )
                 .expect("calling context");
             let verified = verify_program(code, calling_context, &mut NullVerifierLogger)
                 .expect("verify program");
-            let linked =
-                link_program::<SockProgram>(&verified, vec![ringbuf_map, array_map]).expect("link");
+            let linked = link_program::<SockProgram>(
+                &verified,
+                vec![ringbuf_map.linked_map(), array_map.linked_map()],
+            )
+            .expect("link");
+            // Drop the `BpfMapHandle`s and drain delayed releases so the attached `SockProgram`
+            // holds the sole remaining reference to each underlying `PinnedMap` on replacement.
+            drop(ringbuf_map);
+            drop(array_map);
+            current_task.trigger_delayed_releaser();
+            fuchsia_rcu::rcu_run_callbacks();
             let handle = make_cgroup_program(
                 current_task,
                 ProgramType::CgroupSock,

@@ -4,6 +4,7 @@
 
 use crate::bpf::context::EbpfRunContextImpl;
 use crate::bpf::fs::get_bpf_object;
+use crate::bpf::map::LinkedBpfMap;
 use crate::bpf::{BpfMapHandle, check_cap_or_sys_admin};
 use crate::mm::{MemoryAccessor, MemoryAccessorExt};
 use crate::security;
@@ -18,8 +19,7 @@ use ebpf::{
     VerifierError, VerifierLogger, verify_program,
 };
 use ebpf_api::{
-    AttachType, EbpfApiError, MapsContext, PinnedMap, ProgramType, TraceEvent,
-    TracepointProgramContext,
+    AttachType, EbpfApiError, MapsContext, ProgramType, TraceEvent, TracepointProgramContext,
 };
 use fidl_fuchsia_ebpf as febpf;
 use futures::StreamExt as _;
@@ -162,7 +162,7 @@ impl Program {
         let maps = link_maps_fds(current_task, &mut code)?;
         let allow_ptr_leaks = check_cap_or_sys_admin(current_task, CAP_PERFMON).is_ok();
         let program = verify_with_logger(code, info.log_level, logger, || {
-            let maps_schema = maps.iter().map(|m| m.schema).collect();
+            let maps_schema = maps.iter().map(|m| *m.schema()).collect();
             let mut calling_context = info
                 .program_type
                 .create_calling_context(info.expected_attach_type, maps_schema)
@@ -199,7 +199,7 @@ impl Program {
         self.id
     }
 
-    pub fn link<C: EbpfProgramContext<Map = PinnedMap> + StaticHelperSet>(
+    pub fn link<C: EbpfProgramContext<Map = LinkedBpfMap> + StaticHelperSet>(
         &self,
         program_type: ProgramType,
     ) -> Result<EbpfProgram<C>, Errno>
@@ -210,7 +210,7 @@ impl Program {
             return error!(EINVAL);
         }
 
-        let maps: Vec<PinnedMap> = self.maps.iter().map(|map| map.get_inner()).collect();
+        let maps: Vec<LinkedBpfMap> = self.maps.iter().map(|map| map.linked_map()).collect();
         let _ = <ebpf::StaticTypeChecker as ebpf::ArgumentTypeChecker<C>>::link(&self.program)
             .map_err(map_ebpf_error)?;
         let linkage = ebpf::collect_program_linkage::<C>(&maps);
@@ -609,8 +609,16 @@ impl VerifierLogger for BufferVerifierLogger<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bpf::fs::BpfHandle;
+    use crate::bpf::map::BpfMap;
     use crate::vfs::buffers::VecOutputBuffer;
-    use ebpf::{BPF_ADD, BPF_ALU64, BPF_EXIT, BPF_JMP, BPF_K, BPF_MOV};
+    use crate::vfs::{Anon, FdFlags};
+    use ebpf::{
+        BPF_ADD, BPF_ALU64, BPF_CALL, BPF_EXIT, BPF_JEQ, BPF_JMP, BPF_K, BPF_LDX, BPF_MEM, BPF_MOV,
+        BPF_ST, BPF_W, BPF_X, MapFlags, MapSchema,
+    };
+    use starnix_uapi::bpf_map_type_BPF_MAP_TYPE_HASH;
+    use starnix_uapi::open_flags::OpenFlags;
 
     #[::fuchsia::test]
     fn test_buffer_verifier_logger_batches_and_nul_terminates() {
@@ -731,7 +739,7 @@ mod tests {
         type Arg3<'a> = ();
         type Arg4<'a> = ();
         type Arg5<'a> = ();
-        type Map = PinnedMap;
+        type Map = LinkedBpfMap;
     }
 
     ebpf_api::ebpf_program_context_type!(
@@ -798,7 +806,7 @@ mod tests {
             //    the interpreter in both `Program::link` and `spawn_program_linker`.
             let fallback_code = vec![
                 EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 7),
-                EbpfInstruction::new(BPF_JMP | ebpf::BPF_JEQ | BPF_K, 0, 0, 10, 0),
+                EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 10, 0),
                 EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
             ];
             let mut logger = VecOutputBuffer::new(0);
@@ -827,6 +835,98 @@ mod tests {
         })
         .await;
     }
+
+    #[::fuchsia::test]
+    async fn test_program_link_with_bpf_map() {
+        crate::testing::spawn_kernel_and_run(async |current_task| {
+            let map = BpfMap::new(
+                current_task,
+                MapSchema {
+                    map_type: bpf_map_type_BPF_MAP_TYPE_HASH,
+                    key_size: 4,
+                    value_size: 4,
+                    max_entries: 4,
+                    flags: MapFlags::empty(),
+                },
+                "test_prog_map",
+                security::bpf_map_alloc(current_task),
+            )
+            .expect("create hash map");
+
+            let key = 0u32.to_ne_bytes();
+            let mut val = 0x1234_5678u32.to_ne_bytes();
+            {
+                let suspend_lock =
+                    current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
+                map.locked(&suspend_lock)
+                    .update(&key, (&mut val[..]).into(), 0)
+                    .expect("insert value");
+            }
+
+            let map_file = Anon::new_private_file(
+                current_task,
+                Box::new(BpfHandle::from(map.clone())),
+                OpenFlags::RDWR,
+                "bpf-map",
+            );
+            let map_fd = current_task.add_file(map_file, FdFlags::CLOEXEC).expect("add map fd");
+
+            let code = vec![
+                // *(u32 *)(r10 - 4) = 0
+                EbpfInstruction::new(BPF_ST | BPF_MEM | BPF_W, 10, 0, -4, 0),
+                // r1 = map_fd (LDDW, 2 instructions)
+                EbpfInstruction::new(BPF_LDDW, 1, BPF_PSEUDO_MAP_FD, 0, map_fd.raw()),
+                EbpfInstruction::new(0, 0, 0, 0, 0),
+                // r2 = r10 - 4
+                EbpfInstruction::new(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0),
+                EbpfInstruction::new(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4),
+                // r0 = bpf_map_lookup_elem(r1, r2)
+                EbpfInstruction::new(
+                    BPF_JMP | BPF_CALL,
+                    0,
+                    0,
+                    0,
+                    linux_uapi::bpf_func_id_BPF_FUNC_map_lookup_elem as i32,
+                ),
+                // if r0 == 0 goto +1
+                EbpfInstruction::new(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1, 0),
+                // r0 = *(u32 *)r0
+                EbpfInstruction::new(BPF_LDX | BPF_MEM | BPF_W, 0, 0, 0, 0),
+                // exit
+                EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+            ];
+            let info = ProgramInfo {
+                program_type: ProgramType::SocketFilter,
+                expected_attach_type: AttachType::Unspecified,
+                log_level: VerifierLogLevel::empty(),
+            };
+            let mut logger = VecOutputBuffer::new(0);
+            let program =
+                Program::new(current_task, info, &mut logger, code).expect("load map-using prog");
+
+            // Link via `LinkedBpfMap` and run; `EbpfRunContextImpl::on_map_access` acquires
+            // `ebpf_suspend_lock` during `bpf_map_lookup_elem`.
+            let linked: EbpfProgram<TestSocketFilterContext> =
+                program.link(ProgramType::SocketFilter).expect("link map-using prog");
+            let skb = TestSkBuff::default();
+            {
+                let mut run_ctx = EbpfRunContextImpl::new(current_task);
+                assert_eq!(linked.run_with_1_argument(&mut run_ctx, &skb), 0x1234_5678);
+            }
+
+            // Sharing the program over FIDL uses lock-free `BpfMap::share`.
+            let fidl_prog = febpf::VerifiedProgram::try_from(&**program).expect("VerifiedProgram");
+            assert_eq!(fidl_prog.maps.as_ref().map(Vec::len), Some(1));
+
+            drop(linked);
+            drop(program);
+            drop(map);
+            let _ = current_task.files().close(map_fd);
+            current_task.trigger_delayed_releaser();
+            fuchsia_rcu::rcu_run_callbacks();
+        })
+        .await;
+    }
 }
 
 struct TracepointEbpfContext {}
@@ -839,7 +939,7 @@ impl EbpfProgramContext for TracepointEbpfContext {
     type Arg3<'a> = ();
     type Arg4<'a> = ();
     type Arg5<'a> = ();
-    type Map = PinnedMap;
+    type Map = LinkedBpfMap;
 }
 
 ebpf_api::ebpf_program_context_type!(TracepointEbpfContext, TracepointProgramContext);

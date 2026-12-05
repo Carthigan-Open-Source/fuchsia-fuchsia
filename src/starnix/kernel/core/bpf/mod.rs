@@ -98,14 +98,13 @@ impl EbpfState {
         if self.maps.is_empty() {
             return;
         }
-        let _suspend_lock =
-            current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
+        let suspend_lock = current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
         let scope = RcuReadScope::new();
         for weak_map in self.maps.values(&scope) {
             if let Some(map) = weak_map.upgrade()
-                && map.schema.map_type == bpf_map_type_BPF_MAP_TYPE_SK_STORAGE
+                && map.schema().map_type == bpf_map_type_BPF_MAP_TYPE_SK_STORAGE
             {
-                let _ = map.delete(cookie.as_bytes());
+                let _ = map.locked(&suspend_lock).delete(cookie.as_bytes());
             }
         }
     }
@@ -121,16 +120,16 @@ impl EbpfState {
         if self.maps.is_empty() {
             return;
         }
-        let _suspend_lock =
-            current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
+        let suspend_lock = current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
         let scope = RcuReadScope::new();
         for weak_map in self.maps.values(&scope) {
             if let Some(map) = weak_map.upgrade()
-                && map.schema.map_type == bpf_map_type_BPF_MAP_TYPE_SK_STORAGE
-                && map.schema.flags.contains(MapFlags::Clone)
+                && map.schema().map_type == bpf_map_type_BPF_MAP_TYPE_SK_STORAGE
+                && map.schema().flags.contains(MapFlags::Clone)
             {
-                if let Some(mut val) = map.load(parent_cookie.as_bytes()) {
-                    let _ = map.update(child_cookie.as_bytes(), (&mut val[..]).into(), 0);
+                let locked_map = map.locked(&suspend_lock);
+                if let Some(mut val) = locked_map.load(parent_cookie.as_bytes()) {
+                    let _ = locked_map.update(child_cookie.as_bytes(), (&mut val[..]).into(), 0);
                 }
             }
         }
@@ -203,12 +202,18 @@ mod tests {
             let mut val1 = 0xdeadbeef_u64.to_ne_bytes();
             let mut val2 = 0xcafebabe_u64.to_ne_bytes();
 
-            cloneable_map
-                .update(parent_cookie.as_bytes(), (&mut val1[..]).into(), 0)
-                .expect("insert parent in cloneable_map");
-            non_cloneable_map
-                .update(parent_cookie.as_bytes(), (&mut val2[..]).into(), 0)
-                .expect("insert parent in non_cloneable_map");
+            {
+                let suspend_lock =
+                    current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
+                cloneable_map
+                    .locked(&suspend_lock)
+                    .update(parent_cookie.as_bytes(), (&mut val1[..]).into(), 0)
+                    .expect("insert parent in cloneable_map");
+                non_cloneable_map
+                    .locked(&suspend_lock)
+                    .update(parent_cookie.as_bytes(), (&mut val2[..]).into(), 0)
+                    .expect("insert parent in non_cloneable_map");
+            }
 
             // Hold `ebpf_state.maps.lock()` on another thread while invoking
             // `clone_sk_storage_entries` and `remove_sk_storage_entries` to verify that neither
@@ -236,15 +241,38 @@ mod tests {
                 ebpf_state.clone_sk_storage_entries(current_task, parent_cookie, child_cookie);
             });
 
-            assert_eq!(cloneable_map.load(child_cookie.as_bytes()).as_deref(), Some(&val1[..]));
-            assert!(non_cloneable_map.load(child_cookie.as_bytes()).is_none());
+            {
+                let suspend_lock =
+                    current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
+                assert_eq!(
+                    cloneable_map.locked(&suspend_lock).load(child_cookie.as_bytes()).as_deref(),
+                    Some(&val1[..])
+                );
+                assert!(
+                    non_cloneable_map.locked(&suspend_lock).load(child_cookie.as_bytes()).is_none()
+                );
+            }
 
             run_while_maps_locked(ebpf_state, || {
                 ebpf_state.remove_sk_storage_entries(current_task, parent_cookie);
             });
-            assert!(cloneable_map.load(parent_cookie.as_bytes()).is_none());
-            assert!(non_cloneable_map.load(parent_cookie.as_bytes()).is_none());
-            assert_eq!(cloneable_map.load(child_cookie.as_bytes()).as_deref(), Some(&val1[..]));
+            {
+                let suspend_lock =
+                    current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
+                assert!(
+                    cloneable_map.locked(&suspend_lock).load(parent_cookie.as_bytes()).is_none()
+                );
+                assert!(
+                    non_cloneable_map
+                        .locked(&suspend_lock)
+                        .load(parent_cookie.as_bytes())
+                        .is_none()
+                );
+                assert_eq!(
+                    cloneable_map.locked(&suspend_lock).load(child_cookie.as_bytes()).as_deref(),
+                    Some(&val1[..])
+                );
+            }
 
             drop(array_map);
             drop(cloneable_map);
@@ -308,9 +336,14 @@ mod tests {
                 .expect("create array map");
 
                 let mut value = 1234u64.to_ne_bytes();
-                for reader_idx in 0..STRESS_READER_THREADS {
-                    let parent_cookie = PARENT_COOKIE_BASE + reader_idx;
-                    let _ = sk_map.update(parent_cookie.as_bytes(), (&mut value[..]).into(), 0);
+                {
+                    let suspend_lock =
+                        current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
+                    let locked = sk_map.locked(&suspend_lock);
+                    for reader_idx in 0..STRESS_READER_THREADS {
+                        let parent_cookie = PARENT_COOKIE_BASE + reader_idx;
+                        let _ = locked.update(parent_cookie.as_bytes(), (&mut value[..]).into(), 0);
+                    }
                 }
 
                 drop(array_map);

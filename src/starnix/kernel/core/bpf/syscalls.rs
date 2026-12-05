@@ -121,11 +121,11 @@ fn read_map_key(
     addr: UserAddress,
     map: &BpfMapHandle,
 ) -> Result<MapKey, Errno> {
-    let key_size = map.schema.key_size as usize;
+    let key_size = map.schema().key_size as usize;
     let mut key = current_task.read_objects_to_smallvec(UserRef::<u8>::new(addr), key_size)?;
 
     // With sk_storage maps the key is interpreted as a socket file descriptor.
-    if map.schema.map_type == bpf_map_type_BPF_MAP_TYPE_SK_STORAGE {
+    if map.schema().map_type == bpf_map_type_BPF_MAP_TYPE_SK_STORAGE {
         let fd = FdNumber::from_raw(
             i32::read_from_bytes(&key[..]).expect("invalid key size in sk_storage map"),
         );
@@ -204,7 +204,7 @@ pub fn sys_bpf(
             let map = get_bpf_object(current_task, map_fd)?;
             let map = map.as_map()?;
 
-            if map.schema.flags.contains(MapFlags::SyscallWriteOnly) {
+            if map.schema().flags.contains(MapFlags::SyscallWriteOnly) {
                 return error!(EPERM);
             }
 
@@ -215,9 +215,9 @@ pub fn sys_bpf(
             let user_value = UserAddress::from(unsafe { elem_attr.__bindgen_anon_1.value });
 
             let value = {
-                let _suspend_lock =
+                let suspend_lock =
                     current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
-                map.load(&key).ok_or_else(|| errno!(ENOENT))?
+                map.locked(&suspend_lock).load(&key).ok_or_else(|| errno!(ENOENT))?
             };
             current_task.write_memory(user_value, &value)?;
 
@@ -236,7 +236,7 @@ pub fn sys_bpf(
             // Get the frozen state and keep the lock to prevent a race.
             let frozen = map.frozen();
 
-            if *frozen || map.schema.flags.contains(MapFlags::SyscallReadOnly) {
+            if *frozen || map.schema().flags.contains(MapFlags::SyscallReadOnly) {
                 return error!(EPERM);
             }
 
@@ -247,12 +247,13 @@ pub fn sys_bpf(
             // variant because all variants must be valid with all bit patterns.
             let user_value = UserAddress::from(unsafe { elem_attr.__bindgen_anon_1.value });
             let mut value =
-                current_task.read_memory_to_vec(user_value, map.schema.value_size as usize)?;
+                current_task.read_memory_to_vec(user_value, map.schema().value_size as usize)?;
 
-            let _suspend_lock =
+            let suspend_lock =
                 current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
 
-            map.update(&key[..], value.as_mut_bytes().into(), flags)
+            map.locked(&suspend_lock)
+                .update(&key[..], value.as_mut_bytes().into(), flags)
                 .map_err(map::map_error_to_errno)?;
             Ok(SUCCESS)
         }
@@ -268,16 +269,16 @@ pub fn sys_bpf(
             // Get the frozen state and keep the lock to prevent a race.
             let frozen = map.frozen();
 
-            if *frozen || map.schema.flags.contains(MapFlags::SyscallReadOnly) {
+            if *frozen || map.schema().flags.contains(MapFlags::SyscallReadOnly) {
                 return error!(EPERM);
             }
 
             let key = read_map_key(current_task, UserAddress::from(elem_attr.key), map)?;
 
-            let _suspend_lock =
+            let suspend_lock =
                 current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
 
-            map.delete(&key).map_err(map::map_error_to_errno)?;
+            map.locked(&suspend_lock).delete(&key).map_err(map::map_error_to_errno)?;
             Ok(SUCCESS)
         }
 
@@ -291,7 +292,7 @@ pub fn sys_bpf(
             let map = get_bpf_object(current_task, map_fd)?;
             let map = map.as_map()?;
 
-            if map.schema.flags.contains(MapFlags::SyscallWriteOnly) {
+            if map.schema().flags.contains(MapFlags::SyscallWriteOnly) {
                 return error!(EPERM);
             }
 
@@ -302,9 +303,11 @@ pub fn sys_bpf(
             };
 
             let next_key = {
-                let _suspend_lock =
+                let suspend_lock =
                     current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
-                map.get_next_key(key.as_ref().map(|k| &k[..])).map_err(map::map_error_to_errno)?
+                map.locked(&suspend_lock)
+                    .get_next_key(key.as_ref().map(|k| &k[..]))
+                    .map_err(map::map_error_to_errno)?
             };
 
             // SAFETY: this union object was created with FromBytes so it's safe to access any
@@ -471,17 +474,20 @@ pub fn sys_bpf(
             let object = get_bpf_object(current_task, bpf_fd)?;
 
             let mut info = match object {
-                BpfHandle::Map(map) => bpf_map_info {
-                    type_: map.schema.map_type,
-                    id: map.id(),
-                    key_size: map.schema.key_size,
-                    value_size: map.schema.value_size,
-                    max_entries: map.schema.max_entries,
-                    map_flags: map.schema.flags.bits(),
-                    ..Default::default()
+                BpfHandle::Map(map) => {
+                    let schema = map.schema();
+                    bpf_map_info {
+                        type_: schema.map_type,
+                        id: map.id(),
+                        key_size: schema.key_size,
+                        value_size: schema.value_size,
+                        max_entries: schema.max_entries,
+                        map_flags: schema.flags.bits(),
+                        ..Default::default()
+                    }
+                    .as_bytes()
+                    .to_owned()
                 }
-                .as_bytes()
-                .to_owned(),
                 BpfHandle::Program(prog) => {
                     #[allow(unknown_lints, clippy::unnecessary_struct_initialization)]
                     bpf_prog_info {

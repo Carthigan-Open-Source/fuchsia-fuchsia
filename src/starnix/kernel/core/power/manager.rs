@@ -226,7 +226,18 @@ impl SuspendResumeManager {
     }
 }
 
-pub type EbpfSuspendGuard<'a> = LockDepReadGuard<'a, ()>;
+/// Guard holding the read side of `ebpf_suspend_lock`, preventing container suspension while a
+/// Starnix thread may acquire shared-VMO eBPF map locks.
+#[must_use]
+pub struct EbpfSuspendGuard<'a> {
+    _guard: LockDepReadGuard<'a, ()>,
+}
+
+impl fmt::Debug for EbpfSuspendGuard<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EbpfSuspendGuard").finish_non_exhaustive()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub enum SuspendEvent {
@@ -732,7 +743,7 @@ impl SuspendResumeManager {
     }
 
     pub fn acquire_ebpf_suspend_lock<'a>(&'a self) -> EbpfSuspendGuard<'a> {
-        self.ebpf_suspend_lock.read()
+        EbpfSuspendGuard { _guard: self.ebpf_suspend_lock.read() }
     }
 }
 

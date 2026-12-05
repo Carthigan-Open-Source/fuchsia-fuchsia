@@ -89,7 +89,7 @@ impl BpfHandle {
             Self::Map(bpf_map) => security::check_bpf_map_access(
                 current_task,
                 &bpf_map.security_state,
-                permission_flags.unwrap_or_else(|| bpf_map.schema.flags.into()),
+                permission_flags.unwrap_or_else(|| bpf_map.schema().flags.into()),
             ),
             Self::Program(program) => {
                 security::check_bpf_prog_access(current_task, &program.security_state)
@@ -202,7 +202,7 @@ impl FileOps for BpfHandle {
         };
 
         // Only ringbuffers can be polled for POLLIN.
-        if bpf_map.schema.map_type != bpf_map_type_BPF_MAP_TYPE_RINGBUF
+        if bpf_map.schema().map_type != bpf_map_type_BPF_MAP_TYPE_RINGBUF
             || !events.contains(FdEvents::POLLIN)
         {
             return Some(WaitCanceler::new_noop());
@@ -237,9 +237,9 @@ impl FileOps for BpfHandle {
     ) -> Result<FdEvents, Errno> {
         match self {
             Self::Map(map) => {
-                let _suspend_lock =
+                let suspend_lock =
                     current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
-                let events = match map.can_read() {
+                let events = match map.locked(&suspend_lock).can_read() {
                     Some(true) => FdEvents::POLLIN,
                     Some(false) => FdEvents::empty(),
                     None => FdEvents::POLLERR,
