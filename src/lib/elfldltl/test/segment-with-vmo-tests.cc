@@ -351,4 +351,37 @@ TEST(ElfldltlSegmentWithVmoTests, VmarLoaderSetVmoName) {
   }
 }
 
+TEST(ElfldltlSegmentWithVmoTests, VmarLoaderMoveAssignment) {
+  const size_type page_size = elfldltl::VmarLoader::page_size();
+  auto diag = elfldltl::testing::ExpectOkDiagnostics();
+
+  zx::vmo file_vmo;
+  ASSERT_EQ(zx::vmo::create(page_size, 0, &file_vmo), ZX_OK);
+
+  DirectVmoLoadInfo info;
+  ASSERT_TRUE(info.AddSegment(diag, page_size,
+                              Phdr{
+                                  .type = elfldltl::ElfPhdrType::kLoad,
+                                  .flags = Phdr::kRead | Phdr::kWrite,
+                                  .offset = 0,
+                                  .vaddr = 0,
+                                  .filesz = page_size,
+                                  .memsz = page_size,
+                              }));
+
+  // Verify LocalVmarLoader move-assignment destroys an existing uncommitted VMAR.
+  elfldltl::LocalVmarLoader loader;
+  ASSERT_TRUE(loader.Load(diag, info, file_vmo.borrow()));
+  constexpr uint64_t kMarker = 0xfeedface00000001ull;
+  ASSERT_TRUE(loader.memory().Store<uint64_t>(0, kMarker));
+  auto* old_ptr = loader.memory().GetPointer<uint64_t>(0);
+  ASSERT_NE(old_ptr, nullptr);
+  EXPECT_EQ(*old_ptr, kMarker);
+
+  elfldltl::LocalVmarLoader empty_loader;
+  loader = std::move(empty_loader);
+  EXPECT_TRUE(loader.memory().image().empty());
+  EXPECT_DEATH({ [[maybe_unused]] volatile uint64_t v = *old_ptr; }, "");
+}
+
 }  // namespace

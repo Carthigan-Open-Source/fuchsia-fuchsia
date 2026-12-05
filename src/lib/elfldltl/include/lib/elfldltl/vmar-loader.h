@@ -13,6 +13,7 @@
 
 #include <span>
 #include <type_traits>
+#include <utility>
 
 #include "diagnostics.h"
 #include "memory.h"
@@ -126,9 +127,22 @@ class VmarLoader {
 
   explicit VmarLoader(const zx::vmar& vmar) : vmar_(vmar.borrow()) {}
 
-  VmarLoader(VmarLoader&& other) = default;
+  VmarLoader(VmarLoader&& other) noexcept
+      : load_image_vmar_(std::move(other.load_image_vmar_)),
+        vmar_(std::exchange(other.vmar_, {})),
+        load_bias_(std::exchange(other.load_bias_, 0)) {}
 
-  VmarLoader& operator=(VmarLoader&& other) = default;
+  VmarLoader& operator=(VmarLoader&& other) noexcept {
+    if (this != &other) {
+      if (load_image_vmar_) {
+        load_image_vmar_.destroy();
+      }
+      load_image_vmar_ = std::move(other.load_image_vmar_);
+      vmar_ = std::exchange(other.vmar_, {});
+      load_bias_ = std::exchange(other.load_bias_, 0);
+    }
+    return *this;
+  }
 
   ~VmarLoader() {
     if (load_image_vmar_) {
@@ -455,14 +469,18 @@ class LocalVmarLoader : public VmarLoader {
   LocalVmarLoader(LocalVmarLoader&& other) noexcept
       : VmarLoader(static_cast<VmarLoader&&>(other)),
         memory_(other.memory_.image(), other.memory_.base()) {
-    other.memory().set_image({});
+    other.memory_.set_image({});
+    other.memory_.set_base(0);
   }
 
   LocalVmarLoader& operator=(LocalVmarLoader&& other) noexcept {
-    memory_.set_image(other.memory_.image());
-    memory_.set_base(other.memory_.base());
-    VmarLoader::operator=(static_cast<VmarLoader&&>(other));
-    other.memory_.set_image({});
+    if (this != &other) {
+      VmarLoader::operator=(static_cast<VmarLoader&&>(other));
+      memory_.set_image(other.memory_.image());
+      memory_.set_base(other.memory_.base());
+      other.memory_.set_image({});
+      other.memory_.set_base(0);
+    }
     return *this;
   }
 
