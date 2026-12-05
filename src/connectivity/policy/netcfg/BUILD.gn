@@ -2,27 +2,14 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-# Kept in GN for
-# `//bundles/assembly/bazel_inputs/src/connectivity/policy/netcfg` because
-# `netcfg` transitively links the dual-built `rustc_dylib`
-# `//src/storage/lib/vfs/rust:vfs_dylib`, which would ship a duplicate shared
-# library in BlobFS if assembled as an `fx_package`.
-fuchsia_package("package") {
-  package_name = "netcfg"
-  deps = [ ":component" ]
-  visibility = [ "//bundles/assembly/*" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/connectivity/policy/tests/integration:netcfg-netemul-configs migrate
-fuchsia_package("package-for-tests") {
+# TODO(https://fxbug.dev/570694755): Remove once remaining GN integration test
+# consumers migrate to Bazel.
+bazel_fuchsia_package("package-for-tests") {
   testonly = true
   package_name = "netcfg"
-  deps = [
-    ":component",
-    "//src/connectivity/policy/tests/integration/management:netcfg-netemul-configs",
-  ]
+  bazel_config = "fuchsia_platform"
 }
 
 group("tests") {
@@ -261,8 +248,8 @@ fuchsia_test_package("netcfg-tests-package") {
 
 rustc_binary("bin") {
   sources = [ "src/main.rs" ]
-  output_name = "netcfg"
   configs += [ "//build/config/rust/lints:deny_unused_results" ]
+  output_name = "netcfg"
   edition = "2024"
   deps = [
     ":lib",

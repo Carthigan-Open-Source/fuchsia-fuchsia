@@ -173,8 +173,8 @@ fx_test(
 rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],
-    binary_name = "netcfg",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_name = "netcfg",
     edition = "2024",
     deps = [
         ":lib",
@@ -207,4 +207,21 @@ fx_component(
     name = "component",
     compiled_manifest = ":manifest",
     deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "netcfg",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_package(
+    name = "package-for-tests",
+    package_name = "netcfg",
+    testonly = True,
+    components = [":component"],
+    resources = [
+        "//src/connectivity/policy/tests/integration/management:netcfg-netemul-configs",
+    ],
 )
