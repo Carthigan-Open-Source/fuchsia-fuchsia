@@ -7,7 +7,8 @@ description: >
   Fuchsia checkout (including `/review quick`, `/review deep`, and `/review
   simplify`). Supports `quick`, `standard`, `deep`, and `simplify` modes, up-
   front skip globs, a `code-simplification` pass (in `deep` and `simplify`),
-  an adversarial challenger pass, and `[Pre-existing]` tagging.
+  an adversarial challenger pass, `[Pre-existing]` tagging, and opt-in safe
+  auto-fixing of working-copy findings.
 ---
 
 # Fuchsia code review
@@ -47,9 +48,12 @@ It is named `review` so that `/review` in a Fuchsia checkout runs it.
     findings that depend on peer firmware or hardware behavior the peer cannot
     produce), and tag exposed legacy bugs as `[Pre-existing]` non-blocking
     suggestions.
-1.  **Merge & Render**: Writes verified findings, `effort`, and `skipped_files`
-    to `review.json` and renders the Markdown report via `render_report.py`
-    (read-only by default unless the user explicitly asks to apply fixes).
+1.  **Merge, Render & Optional Autofix**: Writes verified findings, `effort`,
+    and `skipped_files` to `review.json` and renders the Markdown report via
+    `render_report.py`. All modes are read-only by default; when `--autofix`
+    (alias `--auto-fix`) is passed, applies only unambiguous, high-confidence
+    working-copy `blocking` fixes after presenting the report and verifies with
+    `fx format-code`, `fx lint`, and scoped `fx build` / `fx test`.
 
 ## Step 1: Determine the scope and effort level
 
@@ -69,6 +73,11 @@ It is named `review` so that `/review` in a Fuchsia checkout runs it.
       `code-simplification` pass per repository followed by the Round-2
       adversarial challenger (`confidence >= 80`), emitting non-blocking
       `suggestion` findings.
+1.  Check whether the user requested autofix (`--autofix` or `--auto-fix`) or
+    explicitly asked to apply fixes. Autofix is orthogonal to the effort level
+    (for example `/review --autofix` or `/review deep --autofix`) and runs only
+    in Step 5 after the report is rendered; Round-1 reviewers and the Round-2
+    challenger always remain strictly read-only.
 1.  Check each repository in the checkout separately: the fuchsia.git root, and
     `vendor/google` inside it if that directory exists. Detect the VCS at each
     repository's root (`jj` if a `.jj` directory exists there, otherwise `git`).
@@ -206,11 +215,51 @@ Once the selected mode profile finishes, proceed to Step 5.
       it to the caller's requested scratch path) along with the decision,
       finding counts, and evaluated `agent_skills` instead of only printing the
       report and ending.
-1.  All modes (including `simplify`) are read-only by default: never edit files
-    unless the user explicitly asked to apply/fix findings. If the user asked to
-    fix the findings, apply the fixes in each repository with its VCS after
-    presenting the report and verify with `fx build` (and affected `fx test`
-    targets when applicable).
+1.  **Read-only default & opt-in `--autofix`**: All modes (including `simplify`)
+    are read-only by default: never edit files unless the user passed
+    `--autofix` (alias `--auto-fix`) or explicitly asked to apply/fix findings.
+    - **When `--autofix` / `--auto-fix` is passed** (single pass after
+      presenting the rendered report; never silently loop review-fix-review
+      rounds):
+      - **Working copy only**: Only edit repositories whose reviewed target is
+        the uncommitted working copy (`jj diff -r @` or `git diff HEAD`). If a
+        repository's target is a committed revision, range, branch, or Gerrit
+        change, do not edit files or amend commits; report findings read-only
+        and ask before modifying history.
+      - **Safe subset only**: Auto-apply only **local, unambiguous `blocking`
+        findings with `confidence >= 90`** where `pre_existing` is not `true`
+        (accepting both `false` and omitted) and `file_path` is not a
+        commit-message label (`COMMIT_MSG`, `/COMMIT_MSG`, or
+        `vendor/google/COMMIT_MSG`). Never auto-apply `suggestion` findings
+        (including `code-simplification` and `[Pre-existing]` items), `blocking`
+        findings with `confidence < 90`, commit-message findings (`COMMIT_MSG`,
+        `/COMMIT_MSG`, `vendor/google/COMMIT_MSG`), or multi-file architectural,
+        FIDL, or syscall ABI refactors.
+      - **Pre-autofix baseline**: Before editing any file, capture a baseline of
+        the dirty working copy (record the `jj op log` ID, or save `git diff
+        HEAD` and pre-edit copies of target files in `<out_dir>`) so broken
+        autofix edits can be rolled back without losing the user's uncommitted
+        changes. Never run whole-file VCS restores (`git checkout --`, `git
+        restore`, or `jj restore`) to revert an autofix edit.
+      - **Report applied vs. deferred**: After the rendered report, print a
+        short **Autofix summary** referencing the report's finding numbers: list
+        which findings were **Applied** (with modified files) and which were
+        **Deferred (needs approval)** with a one-line fix-vs-decline note so the
+        user can approve specific numbers.
+      - **Verify**: For each repository edited, run `fx format-code` and `fx
+        lint` from that repository root scoped to only the files edited by
+        `--autofix` (pass the edited paths directly or via `--files`; never run
+        unscoped or with `--all`), plus scoped `fx build` on affected targets
+        and affected `fx test` targets when applicable. If an autofix edit
+        breaks a build, lint, or test and cannot be trivially corrected, undo
+        only that autofix edit using the pre-autofix baseline (never a
+        whole-file VCS restore) and mark the finding **Deferred (reverted)** in
+        the summary.
+    - **When the user explicitly asks to fix findings** (for example "fix #1 and
+      #3" or "apply all findings"): apply the requested fixes in each repository
+      after presenting the report and verify with `fx format-code` and `fx lint`
+      scoped to the edited files (via explicit paths or `--files`), scoped `fx
+      build`, and affected `fx test` targets when applicable.
 
 ## Notes
 
