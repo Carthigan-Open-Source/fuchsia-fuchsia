@@ -30,8 +30,8 @@ register driver).
 
 When a register is "shared" (may be accessed) by multiple drivers, we need
 a global coordinator to avoid races. The register driver can act as this
-global coordinator, when each driver only needs to access a disjoint subset
-of the register's bits. The global coordinator will provide the needed
+global coordinator, when each driver only needs to access a non-overlapping
+subset of the register's bits. The global coordinator will provide the needed
 synchronization between reads/writes of a register.
 
 ### Isolation
@@ -52,20 +52,23 @@ to bind to the corresponding device.
 
 Within the registers driver, a lock for each register is used to ensure
 that only one read/write can access the register at once. The interface of
-the registers driver is defined by [registers-util.fidl][registers-util.fidl].
+the registers driver is defined by [register-util.fidl][register-util.fidl].
 
 ## How to use
 
-Currently the [Reset registers](#reset-registers) are the only registers
-that are migrated to use the registers driver. This section will use them
-as an example on how to use the registers driver.
+On Amlogic platforms, shared [reset registers](#reset-registers) and
+[Host Interface Unit (HIU) registers](#hiu-registers) route through the
+registers driver. The steps below walk through configuring a shared register in
+the board driver, connecting to it from a client driver with
+[`Registers` and `RegistersIo`][registers-io], and testing it with
+[`FakeRegisters`][fake-registers].
 
-1. Board driver changes
+1. Board configuration
 
    Metadata format is declared in [metadata.fidl][metadata.fidl].
 
-   In the board driver (i.e. [nelson-registers][nelson-registers]), make the
-   following changes.
+   In a C++ board driver (such as [nelson-registers][nelson-registers]), declare
+   the shared MMIO regions and per-client bitmasks:
 
    a. MMIO
 
@@ -74,28 +77,35 @@ as an example on how to use the registers driver.
 
       ```c++ {:.devsite-disable-click-to-copy}
       enum MmioMetadataIdx {
-        kResetMmio,
+        RESET_MMIO,
+        HIU_MMIO,
 
-        kMmioCount,
+        MMIO_COUNT,
       };
 
       static const std::vector<fpbus::Mmio> registers_mmios{
           {
             {
-              .base = A311D_RESET_BASE,
-              .length = A311D_RESET_LENGTH,
+              .base = S905D3_RESET_BASE,
+              .length = S905D3_RESET_LENGTH,
+            },
+          },
+          {
+            {
+              .base = S905D3_HIU_BASE,
+              .length = S905D3_HIU_LENGTH,
             },
           },
       };
       ```
 
-      Note that the `MmioMetadataIndex` must correspond to the MMIO's
-      index in `registers_mmios`.
+      Note that each `MmioMetadataIdx` enumerator must match its MMIO's index in
+      `registers_mmios`.
 
    b. Declare bitfields
 
       The [`RegistersMetadataToFidl`][fidl_metadata::registers] helper
-      function can be used to declare bitfields:
+      function converts a table of `Register` entries into `Metadata`:
 
       ```c++ {:.devsite-disable-click-to-copy}
       {% verbatim %}
@@ -121,23 +131,18 @@ as an example on how to use the registers driver.
       {% endverbatim %}
       ```
 
-      where the bitfields are defined in the `kRegisters` field:
+      where the bitfields are defined in `kRegisters`:
 
       ```c++ {:.devsite-disable-click-to-copy}
       static const fidl_metadata::registers::Register<uint32_t> kRegisters[]{
           {
-              .name = aml_registers::REGISTER_USB_PHY_V2_RESET,
-              .mmio_id = kResetMmio,
+              .name = aml_registers::REGISTER_NNA_RESET_LEVEL2,
+              .mmio_id = RESET_MMIO,
               .masks =
                   {
                       {
-                          .value = aml_registers::USB_RESET1_REGISTER_UNKNOWN_1_MASK |
-                                   aml_registers::USB_RESET1_REGISTER_UNKNOWN_2_MASK,
-                          .mmio_offset = A311D_RESET1_REGISTER,
-                      },
-                      {
-                          .value = aml_registers::USB_RESET1_LEVEL_MASK,
-                          .mmio_offset = A311D_RESET1_LEVEL,
+                          .value = aml_registers::NNA_RESET2_LEVEL_MASK,
+                          .mmio_offset = S905D3_RESET2_LEVEL,
                       },
                   },
           },
@@ -158,43 +163,153 @@ as an example on how to use the registers driver.
           register device and the lower 16 are not.
         * `mmio_offset`: The starting offset from the start of the MMIO
           identified by `mmio_id` that these bitfields define.
-        * `count`: The number of register address this bitfield mask
-          applies to following `mmio_offset`. Defaults to `1`.
+        * `count`: The number of consecutive register addresses following
+          `mmio_offset` that share this bitfield mask. Defaults to `1`.
         * `overlap_check_on`: If `true`, the registers driver will
           verify that these bitfields do not overlap with any other
           defined bitfields. Otherwise, the check is skipped. Defaults
           to `true`.
 
-   The registers driver will create a device that serves [registers-util.fidl][registers-util.fidl]
-   with bind properties:
-   ``` {:.devsite-disable-click-to-copy}
-   bind_fuchsia::NAME == name
+      On DML boards (such as [vim3-dml registers][vim3-registers-dml] and
+      [vim3-dml gpu][vim3-gpu-dml]), the board shard declares a `registers`
+      child with its MMIO constraint and offers
+      `fuchsia.hardware.registers.Service` to each consumer with `mmio_id` and
+      `masks` constraints directly in DML.
+
+   For each entry, the registers driver publishes a child node offering
+   `fuchsia.hardware.registers.Service` (serving
+   [register-util.fidl][register-util.fidl]) with bind properties:
+
+   ```none {:.devsite-disable-click-to-copy}
+   fuchsia.Service == "fuchsia.hardware.registers.Service"
+   fuchsia.NAME == name
    ```
 
-1. Binding to the registers driver
+   (plus `fuchsia.ID` when mapped on DML boards).
 
-   The driver that wishes to access these bitfields must then bind to
-   the device created above.
+1. Binding and connecting in the client driver
 
-1. Using the registers driver interface
-
-   After successfully connecting to the registers device, say through
-   `fidl::WireSyncClient<fuchsia_hardware_registers::Device> register`,
-   you may call the corresponding FIDL read/write according to the FIDL
-   interface defined in [registers-util.fidl][registers-util.fidl].
-   E.g., for 32-bit registers,
+   Add the `fuchsia.hardware.registers.Service` parent to the client driver's
+   bind rules (or `.dml` file) and `use` declaration in its `.cml` manifest,
+   then connect to `fuchsia_hardware_registers::Service::Device` in
+   `Start(fdf::DriverContext context)`:
 
    ```c++ {:.devsite-disable-click-to-copy}
-   auto result =
-       reset_register_->WriteRegister32(RESET1_LEVEL_OFFSET, aml_registers::USB_RESET1_LEVEL_MASK,
-                                        aml_registers::USB_RESET1_LEVEL_MASK);
-   if ((result.status() != ZX_OK) || result->is_error()) {
-     zxlogf(ERROR, "Write failed\n");
-     return ZX_ERR_INTERNAL;
+   zx::result client_end =
+       context.incoming().Connect<fuchsia_hardware_registers::Service::Device>("register-reset");
+   if (client_end.is_error()) {
+     fdf::error("Failed to connect to reset register: {}", client_end);
+     return client_end.take_error();
    }
    ```
 
-1. Enjoy isolated synchronized registers!
+1. Reading and writing registers
+
+   **Using `Registers` and `RegistersIo` with `hwreg`**
+
+   Drivers that model register bitfields with `hwreg` can depend on
+   `//src/devices/registers/lib/registers-io`
+   (`#include <lib/registers/registers-io.h>`) instead of repeating board masks
+   and FIDL boilerplate at each call site. `registers::Registers::Create` calls
+   `GetMasks()` once to cache the client's granted bitmasks and checks that
+   every read and write stays within those grants.
+
+   Because each register operation (as well as `GetMasks()` in `Create`)
+   performs a synchronous FIDL call, `Registers` and `RegistersIo` are intended
+   for slow-path initialization, reset, and power configuration on a dispatcher
+   that allows synchronous calls, and must not be used in interrupt or data
+   paths.
+
+   Store `registers::Registers` on the driver during initialization:
+
+   ```c++ {:.devsite-disable-click-to-copy}
+   zx::result reset_registers = registers::Registers::Create(std::move(*client_end));
+   if (reset_registers.is_error()) {
+     fdf::error("Failed to initialize reset registers: {}", reset_registers);
+     return reset_registers.take_error();
+   }
+   reset_registers_ = std::move(*reset_registers);
+   ```
+
+   For each register sequence, construct a stack-scoped `registers::RegistersIo`
+   and check `status()` before it goes out of scope:
+
+   ```c++ {:.devsite-disable-click-to-copy}
+   registers::RegistersIo reset_regs(*reset_registers_);
+   Reset2LevelReg::Get()
+       .ReadFrom(&reset_regs)
+       .set_nna(1)
+       .WriteTo(&reset_regs);
+   if (zx::result status = reset_regs.status(); status.is_error()) {
+     fdf::error("Failed to update reset register: {}", status);
+     return status.take_error();
+   }
+   ```
+
+   Keep three rules in mind when using `Registers` and `RegistersIo`:
+
+   * **Error latching:** `hwreg`'s `ReadFrom` and `WriteTo` can't return a
+     status, so `RegistersIo` latches the first failed read or write, skips
+     remaining accesses on that instance, and asserts in debug builds if
+     destroyed with an unchecked access.
+   * **Avoiding extra reads on full-grant writes:** When a write sets every bit
+     granted at that offset (for example, pulsing a single-bit reset grant),
+     start from `FromValue(0)` instead of `ReadFrom(&io)` to save a synchronous
+     `ReadRegister*` round-trip. The `registers` driver still preserves
+     ungranted bits in hardware, while `Registers::WriteRegister` rejects values
+     that set bits outside the grant.
+   * **Thread safety:** `Registers::ReadRegister` and `Registers::WriteRegister`
+     hold no per-call state, so separate threads can construct their own stack
+     `RegistersIo` instances and access different registers concurrently.
+     Callers performing read-modify-write sequences on the same register must
+     synchronize externally.
+
+   **Calling the FIDL protocol directly**
+
+   Drivers that don't use `hwreg` for a register can bind a
+   `fidl::WireSyncClient<fuchsia_hardware_registers::Device>` and call the
+   width-specific methods in [register-util.fidl][register-util.fidl] directly:
+
+   ```c++ {:.devsite-disable-click-to-copy}
+   fidl::WireResult result =
+       reset_register_->WriteRegister32(RESET1_LEVEL_OFFSET, aml_registers::USB_RESET1_LEVEL_MASK,
+                                        aml_registers::USB_RESET1_LEVEL_MASK);
+   if (!result.ok()) {
+     fdf::error("Write failed: {}", result.FormatDescription());
+     return zx::error(result.status());
+   }
+   if (result->is_error()) {
+     fdf::error("Write failed: {}", zx_status_get_string(result->error_value()));
+     return result->take_error();
+   }
+   ```
+
+1. Unit testing
+
+   Drivers using `Registers` and `RegistersIo` can test against
+   [`fake_registers::FakeRegisters`][fake-registers]
+   (`//src/devices/registers/testing/fake-registers`,
+   `#include <lib/fake-registers/fake-registers.h>`), which implements
+   `GetMasks()` and stateful masked read-modify-write matching the production
+   `registers` driver:
+
+   ```c++ {:.devsite-disable-click-to-copy}
+   // Seed the granted mask (and any initial or hardware read-only bits).
+   fake_regs.SetMask<uint32_t>(kResetLevel2Offset, kNnaResetMask);
+   fake_regs.SetRegister<uint32_t>(kResetLevel2Offset, 0);
+
+   // Serve fuchsia_hardware_registers::Service in the test environment, or
+   // obtain a direct client channel via fake_regs.Connect().
+   EXPECT_EQ(fake_regs.GetRegister<uint32_t>(kResetLevel2Offset), kNnaResetMask);
+   ```
+
+   `FakeRegisters` also provides `SetReadOnlyMask` for hardware status bits
+   (such as PLL lock bits) and `InjectNextReadError`, `InjectNextWriteError`,
+   and `InjectGetMasksError` for testing error paths, plus `reads()` and
+   `writes()` logs. Tests that prefer per-register `ExpectRead` and
+   `ExpectWrite` queues can use
+   [`mock_registers::MockRegisters`][mock-registers]
+   (`//src/devices/registers/testing/mock-registers`).
 
 ## Examples {:#examples}
 
@@ -213,11 +328,9 @@ value it expects as it was previously written.
 
 ### AMLogic SoCs
 
-This section gives some examples of where the registers driver should and
-should not be used. The registers driver definitely should be used when it
-is needed for synchronization between multiple drivers, and may or may not be
-used only for isolation of resources. Note that the following is not a complete
-list of shared registers in the AMLogic SoCs.
+On Amlogic SoCs, shared writable registers must go through a single owner such
+as the registers driver for synchronization, while shared read-only registers
+only need the registers driver when resource isolation is desired.
 
 #### Reset registers {:#reset-registers}
 
@@ -228,33 +341,49 @@ controlled by bit 2 and SD_EMMC by bits 12-14. The hardware design forces
 us to share `RESET1_REGISTER` among multiple drivers including the EMMC
 driver and the USB driver.
 
-See [nelson-registers][nelson-registers] for the board file changes made for reset
-registers and [nelson-usb][nelson-usb] - `aml_usb_phy` device for adding reset
-register fragments. `AmlUsbPhy::InitPhy()` of [aml-usb-phy][aml-usb-phy] uses
-the FIDL client to write to the reset register.
+See [nelson-registers][nelson-registers] for the board file changes made for
+reset registers, [aml-nna][aml-nna] (`AmlNnaDriver::Reset`) for a client using
+`RegistersIo`, and [nelson-usb][nelson-usb] and [aml-usb-phy][aml-usb-phy]
+(`AmlUsbPhy::InitPhy2`) for a client calling `WriteRegister32` directly.
 
-#### Power Registers
+#### HIU registers {:#hiu-registers}
 
-Similar to the reset registers described above, `AO_RTI_GEN_PWR_SLEEP0`
+The Amlogic Host Interface Unit (HIU, at `0xff63c000` on G12A/G12B/SM1)
+places peripheral clock gates, muxes, video/display PLLs, and SRAM memory
+power-down bits (`HHI_MEM_PD_REG0`, `HHI_NANOQ_MEM_PD_REG0/1`) in the same
+register block as the system PLLs managed by the clock driver. On Astro,
+Sherlock, Nelson, and VIM3, peripheral drivers (`aml-usb-phy`, `aml-nna`,
+`aml-gpu`, `amlogic_decoder`, and `amlogic-display`) receive only their granted
+HIU bitmasks from the registers driver and access them with `RegistersIo` (see
+[nelson-registers][nelson-registers] and
+[vim3-dml registers][vim3-registers-dml]).
+
+#### Power registers
+
+Similar to the reset and HIU registers above, `AO_RTI_GEN_PWR_SLEEP0`
 ([S905D3][S905D3] Table 6-17) and `AO_RTI_GEN_PWR_ISO0` ([S905D3][S905D3] Table
-6-18) are shared by multiple drivers, including display, USB, and ML, and should
-be managed by the registers driver because they are writable and need
-coordination. This migration is currently in progress.
+6-18) pack power-domain sleep and isolation bits for display, USB, video, and
+NNA into shared writable registers that require coordination across domains.
 
 On the other hand, although `AO_RTI_GEN_PWR_ACK0` ([S905D3][S905D3] Table 6-19)
-will be shared by multiple drivers (PCIE, USB, display, etc.), it is readonly.
-Data from this register can be accessed concurrently without any risk of races,
-so it is not required to use the registers driver for synchronization. If
-desired, we may still use the registers driver for isolation of resources.
+is shared by multiple drivers, it is read-only. Concurrent reads cannot race on
+register updates, so using the registers driver is only necessary if resource
+isolation is desired.
 
 <!-- Reference links -->
 
+[aml-nna]: /src/devices/ml/drivers/aml-nna/aml-nna.cc
 [aml-usb-phy]: /src/devices/usb/drivers/aml-usb-phy/aml-usb-phy.cc
 [board-driver]: /docs/glossary/README.md#board-driver
+[fake-registers]: /src/devices/registers/testing/fake-registers/include/lib/fake-registers/fake-registers.h
 [fidl_metadata::registers]: /src/devices/lib/fidl-metadata/registers.h
 [metadata.fidl]: /sdk/fidl/fuchsia.hardware.registers/metadata.fidl
-[registers-driver]: /src/devices/registers/drivers/registers
-[registers-util.fidl]: /sdk/fidl/fuchsia.hardware.registers/register-util.fidl
-[S905D3]: https://dl.khadas.com/products/vim3l/datasheet/s905d3_datasheet_0.2_wesion.pdf
+[mock-registers]: /src/devices/registers/testing/mock-registers/mock-registers.h
 [nelson-registers]: /src/devices/board/drivers/nelson/nelson-registers.cc
 [nelson-usb]: /src/devices/board/drivers/nelson/nelson-usb.cc
+[register-util.fidl]: /sdk/fidl/fuchsia.hardware.registers/register-util.fidl
+[registers-driver]: /src/devices/registers/drivers/registers
+[registers-io]: /src/devices/registers/lib/registers-io/include/lib/registers/registers-io.h
+[S905D3]: https://dl.khadas.com/products/vim3l/datasheet/s905d3_datasheet_0.2_wesion.pdf
+[vim3-gpu-dml]: /src/devices/board/drivers/vim3-dml/meta/gpu.shard.dml
+[vim3-registers-dml]: /src/devices/board/drivers/vim3-dml/meta/registers.shard.dml
