@@ -98,6 +98,7 @@ _fx() {
     return 1
   fi
   # LINT.ThenChange(
+  #   //scripts/fuchsia-vendored-python3.14,
   #   //scripts/fx,
   #   //scripts/hermetic-env,
   #   //src/developer/ffx/scripts/ffx,

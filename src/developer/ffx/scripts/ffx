@@ -57,6 +57,7 @@ if [[ "${script_dir}/" != "${fuchsia_dir}/"* && "${script_dir}/" != "$(realpath 
   exit 1
 fi
 # LINT.ThenChange(
+#   //scripts/fuchsia-vendored-python3.14,
 #   //scripts/fx,
 #   //scripts/hermetic-env,
 #   //scripts/zsh-completion/_fx,
