@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.hardware.power.statecontrol/cpp/fidl.h>
 #include <lib/zx/time.h>
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -19,7 +20,7 @@ namespace feedback {
 //
 // These values should not be used to understand why a device has shutdown outside of this
 // component.
-enum class GracefulShutdownReason {
+enum class GracefulShutdownReason : std::uint8_t {
   kNotSet,
   kUserRequest,
   kSystemUpdate,

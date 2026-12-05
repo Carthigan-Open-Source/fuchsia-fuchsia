@@ -54,51 +54,70 @@ std::string BuildJsonWithEmptyReasons(const std::string_view action,
       action, uptime.to_msecs(), runtime.to_msecs());
 }
 
+std::vector<GracefulShutdownReason> AllPersistableGracefulShutdownReasons() {
+  std::vector<GracefulShutdownReason> reasons;
+
+  // Looping to uint8_t::max() over an exhaustive switch ensures that adding a new
+  // GracefulShutdownReason requires updating this list and exercises
+  // GracefulShutdownReasonFromString() in the round-trip tests below.
+  for (uint32_t i = 0; i <= static_cast<uint32_t>(std::numeric_limits<std::uint8_t>::max()); ++i) {
+    const auto reason = static_cast<GracefulShutdownReason>(i);
+    switch (reason) {
+      case GracefulShutdownReason::kUserRequest:
+      case GracefulShutdownReason::kSystemUpdate:
+      case GracefulShutdownReason::kRetrySystemUpdate:
+      case GracefulShutdownReason::kHighTemperature:
+      case GracefulShutdownReason::kSessionFailure:
+      case GracefulShutdownReason::kSysmgrFailure:
+      case GracefulShutdownReason::kCriticalComponentFailure:
+      case GracefulShutdownReason::kFdr:
+      case GracefulShutdownReason::kZbiSwap:
+      case GracefulShutdownReason::kOutOfMemory:
+      case GracefulShutdownReason::kNetstackMigration:
+      case GracefulShutdownReason::kAndroidUnexpectedReason:
+      case GracefulShutdownReason::kAndroidNoReason:
+      case GracefulShutdownReason::kAndroidRescueParty:
+      case GracefulShutdownReason::kAndroidCriticalProcessFailure:
+      case GracefulShutdownReason::kDeveloperRequest:
+      case GracefulShutdownReason::kUserRequestDeviceStuck:
+      case GracefulShutdownReason::kSuspensionFailure:
+      case GracefulShutdownReason::kBatteryDrained:
+      case GracefulShutdownReason::kCriticalDriverFailure:
+      case GracefulShutdownReason::kPowerLevelTransitionStuck:
+      case GracefulShutdownReason::kNotSupported:
+        reasons.push_back(reason);
+        break;
+      case GracefulShutdownReason::kNotSet:
+      case GracefulShutdownReason::kNotParseable:
+        // These values are not persisted as themselves; ToReasonStrings() translates them to
+        // kNotSupported.
+        break;
+    }
+  }
+
+  return reasons;
+}
+
 TEST(GracefulShutdownInfoTest, VerifyLegacyContentConversion) {
   // ToLegacyFileContentForTesting() & FromLegacyTxtFile() for shutdown reasons from
   // |power::statecontrol::ShutdownReason| should be reversible.
-
-  const std::vector<GracefulShutdownReason> reasons = {
-      GracefulShutdownReason::kUserRequest,
-      GracefulShutdownReason::kSystemUpdate,
-      GracefulShutdownReason::kRetrySystemUpdate,
-      GracefulShutdownReason::kHighTemperature,
-      GracefulShutdownReason::kSessionFailure,
-      GracefulShutdownReason::kSysmgrFailure,
-      GracefulShutdownReason::kCriticalComponentFailure,
-      GracefulShutdownReason::kFdr,
-      GracefulShutdownReason::kZbiSwap,
-      GracefulShutdownReason::kNotSupported,
-      GracefulShutdownReason::kNetstackMigration,
-  };
+  const std::vector<GracefulShutdownReason> reasons = AllPersistableGracefulShutdownReasons();
+  ASSERT_FALSE(reasons.empty());
 
   for (const GracefulShutdownReason reason : reasons) {
-    EXPECT_THAT(FromLegacyTxtFile(ToLegacyFileContentForTesting({reason})),
-                testing::ElementsAre(reason));
+    EXPECT_THAT(FromLegacyTxtFile(ToLegacyFileContentForTesting({reason})), ElementsAre(reason))
+        << ToString(reason);
   }
 }
 
 TEST(GracefulShutdownInfoTest, VerifyLegacyContentConversionWithMultipleReasons) {
   // ToLegacyFileContentForTesting() & FromLegacyTxtFile() for shutdown reasons from
   // |power::statecontrol::ShutdownReason| should be reversible when there are multiple reasons.
-
-  const std::vector<GracefulShutdownReason> reasons = {
-      GracefulShutdownReason::kUserRequest,
-      GracefulShutdownReason::kSystemUpdate,
-      GracefulShutdownReason::kRetrySystemUpdate,
-      GracefulShutdownReason::kHighTemperature,
-      GracefulShutdownReason::kSessionFailure,
-      GracefulShutdownReason::kSysmgrFailure,
-      GracefulShutdownReason::kCriticalComponentFailure,
-      GracefulShutdownReason::kFdr,
-      GracefulShutdownReason::kZbiSwap,
-      GracefulShutdownReason::kNotSupported,
-      GracefulShutdownReason::kNetstackMigration,
-  };
+  const std::vector<GracefulShutdownReason> reasons = AllPersistableGracefulShutdownReasons();
+  ASSERT_FALSE(reasons.empty());
 
   // Verify all reasons at once.
-  EXPECT_THAT(FromLegacyTxtFile(ToLegacyFileContentForTesting(reasons)),
-              testing::ElementsAreArray(reasons));
+  EXPECT_THAT(FromLegacyTxtFile(ToLegacyFileContentForTesting(reasons)), ElementsAreArray(reasons));
 }
 
 TEST(GracefulShutdownInfoTest, VerifyLegacyContentConversionWithNoReasons) {
@@ -110,70 +129,41 @@ TEST(GracefulShutdownInfoTest, VerifyLegacyContentConversionWithNoReasons) {
 TEST(GracefulShutdownInfoTest, VerifyContentConversion) {
   // ToJson() & FromJson() for shutdown reasons from
   // |power::statecontrol::ShutdownReason| should be reversible.
-  const std::vector<GracefulShutdownReason> reasons = {
-      GracefulShutdownReason::kUserRequest,
-      GracefulShutdownReason::kSystemUpdate,
-      GracefulShutdownReason::kRetrySystemUpdate,
-      GracefulShutdownReason::kHighTemperature,
-      GracefulShutdownReason::kSessionFailure,
-      GracefulShutdownReason::kSysmgrFailure,
-      GracefulShutdownReason::kCriticalComponentFailure,
-      GracefulShutdownReason::kFdr,
-      GracefulShutdownReason::kZbiSwap,
-      GracefulShutdownReason::kNotSupported,
-      GracefulShutdownReason::kNetstackMigration,
-      GracefulShutdownReason::kAndroidUnexpectedReason,
-      GracefulShutdownReason::kAndroidNoReason,
-      GracefulShutdownReason::kAndroidRescueParty,
-      GracefulShutdownReason::kAndroidCriticalProcessFailure,
-      GracefulShutdownReason::kDeveloperRequest,
-      GracefulShutdownReason::kUserRequestDeviceStuck,
-      GracefulShutdownReason::kBatteryDrained,
-      GracefulShutdownReason::kSuspensionFailure,
-      GracefulShutdownReason::kCriticalDriverFailure,
-      GracefulShutdownReason::kPowerLevelTransitionStuck,
-  };
+  const std::vector<GracefulShutdownReason> reasons = AllPersistableGracefulShutdownReasons();
+  ASSERT_FALSE(reasons.empty());
 
   for (const GracefulShutdownReason reason : reasons) {
     EXPECT_THAT(
         FromJson(ToJson(GracefulShutdownAction::kReboot, {reason}, kDefaultUptime, kDefaultRuntime))
             .reasons,
-        ElementsAre(reason));
+        ElementsAre(reason))
+        << ToString(reason);
   }
 }
 
 TEST(GracefulShutdownInfoTest, VerifyContentConversionWithMultipleReasons) {
   // ToJson() & FromJson() for shutdown reasons from
   // |power::statecontrol::ShutdownReason| should be reversible when there are multiple reasons.
-  const std::vector<GracefulShutdownReason> reasons = {
-      GracefulShutdownReason::kUserRequest,
-      GracefulShutdownReason::kSystemUpdate,
-      GracefulShutdownReason::kRetrySystemUpdate,
-      GracefulShutdownReason::kHighTemperature,
-      GracefulShutdownReason::kSessionFailure,
-      GracefulShutdownReason::kSysmgrFailure,
-      GracefulShutdownReason::kCriticalComponentFailure,
-      GracefulShutdownReason::kFdr,
-      GracefulShutdownReason::kZbiSwap,
-      GracefulShutdownReason::kNotSupported,
-      GracefulShutdownReason::kNetstackMigration,
-      GracefulShutdownReason::kAndroidUnexpectedReason,
-      GracefulShutdownReason::kAndroidNoReason,
-      GracefulShutdownReason::kAndroidRescueParty,
-      GracefulShutdownReason::kAndroidCriticalProcessFailure,
-      GracefulShutdownReason::kDeveloperRequest,
-      GracefulShutdownReason::kUserRequestDeviceStuck,
-      GracefulShutdownReason::kBatteryDrained,
-      GracefulShutdownReason::kSuspensionFailure,
-      GracefulShutdownReason::kCriticalDriverFailure,
-      GracefulShutdownReason::kPowerLevelTransitionStuck,
-  };
+  const std::vector<GracefulShutdownReason> reasons = AllPersistableGracefulShutdownReasons();
+  ASSERT_FALSE(reasons.empty());
 
   // Verify all reasons at once.
   EXPECT_THAT(
       FromJson(ToJson(GracefulShutdownAction::kReboot, reasons, kDefaultUptime, kDefaultRuntime))
           .reasons,
       ElementsAreArray(reasons));
+}
+
+TEST(GracefulShutdownInfoTest, NonPersistableReasonsConvertToNotSupported) {
+  EXPECT_THAT(FromJson(ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kNotSet},
+                              kDefaultUptime, kDefaultRuntime))
+                  .reasons,
+              ElementsAre(GracefulShutdownReason::kNotSupported));
+  EXPECT_THAT(
+      FromJson(ToJson(GracefulShutdownAction::kReboot, {GracefulShutdownReason::kNotParseable},
+                      kDefaultUptime, kDefaultRuntime))
+          .reasons,
+      ElementsAre(GracefulShutdownReason::kNotSupported));
 }
 
 struct ReadActionTestParam {
