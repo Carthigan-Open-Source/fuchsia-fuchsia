@@ -8,18 +8,13 @@
 #include <fidl/fuchsia.storage.block/cpp/wire.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fdf/cpp/dispatcher.h>
-#include <lib/fit/function.h>
 #include <lib/zx/result.h>
 #include <zircon/assert.h>
-#include <zircon/compiler.h>
 
-#include <atomic>
 #include <memory>
-#include <mutex>
-#include <optional>
 #include <source_location>
 #include <span>
-#include <vector>
+#include <string_view>
 
 #include "src/storage/lib/block_server/block_server_c.h"
 
@@ -151,101 +146,80 @@ class BlockServer {
   // Destroys the server.  This will trigger termination and then block until:
   //
   //   1. `Thread::Run()` returns.
-  //   2. All `Session` objects have been destroyed i.e. `Session::Run` has returned
-  //      *and* `Session` has been destroyed.
+  //   2. All `Session` objects (and Mapper sessions) have been destroyed.
   //
+  // Callers may still invoke `SendReply()` for in-flight requests concurrently with synchronous
+  // `~BlockServer()` until shutdown completes, but must not invoke any other method concurrently
+  // with `~BlockServer()`, and must not invoke `~BlockServer()` while `DestroyAsync()` is still in
+  // flight (before its callback runs).
   // Once this returns, there will be no subsequent calls via `Interface`.
   ~BlockServer();
 
   // Destroys the server asynchronously and calls `callback` when complete.
   //
-  // Once the callback is invoked, it is guaranteed that all sessions will have terminated, and no
-  // new sessions wil start.  The server can be deleted at any point after the callback is invoked
-  // (including in the callback itself).
+  // While `DestroyAsync()` is in flight, active streams and draining sessions may still invoke
+  // `OnNewSession()` and `OnRequests()`; once `callback` runs, all sessions and in-flight
+  // requests have terminated and no further `OnNewSession()` or `OnRequests()` calls will arrive.
+  // `Serve()`, `ServeMapper()`, `RegisterKeySlot()`, and `RevokeKeySlots()` may still be called
+  // before `~BlockServer()`: `Serve()`/`ServeMapper()` drop the channel, `RegisterKeySlot()`
+  // returns `ZX_ERR_CANCELED`, and `RevokeKeySlots()` revokes and defers `on_drained` on the
+  // global epoch. Neither `DestroyAsync()` nor `~BlockServer()` waits for `RevokeKeySlots()`
+  // callbacks to finish. Callers must not invoke `SendReply()` after `callback` fires (doing so
+  // panics), and must not call any other method concurrently with `~BlockServer()`.
+  // The server can be deleted at any point after `callback` is invoked (including in `callback`
+  // itself).
   template <typename Callback>
   void DestroyAsync(Callback callback) {
-    internal::BlockServer* server;
-    {
-      std::scoped_lock lock(mutex_);
-      ZX_ASSERT_MSG(server_ && !shutdown_, "DestroyAsync called multiple times!");
-      shutdown_ = true;
-      destroy_async_pending_ = true;
-      server = server_;
-    }
-
-    struct State {
-      BlockServer* self;
-      Callback callback;
-    };
-
-    auto state = std::make_unique<State>(State{this, std::move(callback)});
+    auto cb = std::make_unique<Callback>(std::move(callback));
 
     internal::block_server_shutdown_async(
-        server,
+        server_,
         [](void* arg) {
-          auto state = std::unique_ptr<State>(reinterpret_cast<State*>(arg));
-          state->self->FinishShutdown();
-          state->callback();
+          std::unique_ptr<Callback> cb(static_cast<Callback*>(arg));
+          (*cb)();
         },
-        state.release());
+        cb.release());
   }
 
   // Serves a new connection.  The FIDL handling is multiplexed onto a single per-server thread.
   void Serve(fidl::ServerEnd<fuchsia_storage_block::Block>);
   void ServeMapper(fidl::ServerEnd<fuchsia_storage_block::Mapper>);
 
+  // Completes an in-flight request. Must only be called before `DestroyAsync()`'s callback fires
+  // (or before `~BlockServer()` returns); calling `SendReply()` after shutdown completes panics.
   void SendReply(RequestId, zx::result<>) const;
 
   // Registers a hardware inline encryption key slot with this server and returns a token
   // (client end of an eventpair) that clients can pass to
   // `fuchsia.storage.block/Session.RegisterKey` to obtain a session-scoped slot for FIFO requests.
+  // Returns `ZX_ERR_CANCELED` once shutdown has started.
   zx::result<zx::eventpair> RegisterKeySlot(uint8_t hw_slot) const;
 
-  // Revokes authorization for `hw_slots` across all sessions and the key registry (or defers
-  // teardown until `DestroyAsync` finishes terminating sessions if shutdown is already in
-  // progress), invoking `on_drained` once all prior in-flight requests (or `DestroyAsync`) have
-  // completed, including synchronously before returning if none are in flight or the server has
-  // already terminated.
+  // Immediately revokes authorization for `hw_slots` across all sessions and the key registry
+  // before returning, and schedules `on_drained` to run once all prior in-flight requests have
+  // completed.
   //
-  // NOTE: `on_drained` may execute synchronously inside `RevokeKeySlots()` or `SendReply()` while
-  // `BlockServer`'s internal mutex is held; it must not call `BlockServer` methods, destroy
-  // `BlockServer`, or acquire locks held across `RevokeKeySlots()` or `SendReply()`.
+  // NOTE: `on_drained` may run synchronously inside `RevokeKeySlots()` or `SendReply()`, or
+  // asynchronously on another thread (including after `DestroyAsync()` or `~BlockServer()`
+  // completes). It must not destroy `BlockServer` (synchronously, or by triggering
+  // `DestroyAsync()` whose callback destroys it before `RevokeKeySlots()` returns), must not
+  // acquire locks held across `RevokeKeySlots()` or `SendReply()`, and must manage the lifetime
+  // of any state it captures independently of `BlockServer`.
   template <typename Callback>
   void RevokeKeySlots(std::span<const uint8_t> hw_slots, Callback on_drained) const {
-    bool invoke_now = false;
-    {
-      std::scoped_lock lock(mutex_);
-      if (!server_) {
-        invoke_now = true;
-      } else if (shutdown_) {
-        shutdown_callbacks_.emplace_back(std::move(on_drained));
-        return;
-      } else {
-        auto* raw_cb = new Callback(std::move(on_drained));
-        internal::block_server_revoke_key_slots_async(
-            server_, hw_slots.data(), hw_slots.size(),
-            [](void* arg) {
-              std::unique_ptr<Callback> cb(static_cast<Callback*>(arg));
-              (*cb)();
-            },
-            raw_cb);
-        return;
-      }
-    }
-    if (invoke_now) {
-      on_drained();
-    }
+    auto* raw_cb = new Callback(std::move(on_drained));
+    internal::block_server_revoke_key_slots_async(
+        server_, hw_slots.data(), hw_slots.size(),
+        [](void* arg) {
+          std::unique_ptr<Callback> cb(static_cast<Callback*>(arg));
+          (*cb)();
+        },
+        raw_cb);
   }
 
  private:
-  void FinishShutdown();
-
   Interface* interface_ = nullptr;
-  mutable std::mutex mutex_;
-  internal::BlockServer* server_ __TA_GUARDED(mutex_) = nullptr;
-  bool shutdown_ __TA_GUARDED(mutex_) = false;
-  bool destroy_async_pending_ __TA_GUARDED(mutex_) = false;
-  mutable std::vector<fit::callback<void()>> shutdown_callbacks_ __TA_GUARDED(mutex_);
+  internal::BlockServer* server_ = nullptr;
 };
 
 // Splits the request at `block_offset` returning the head and leaving the tail in `request`.

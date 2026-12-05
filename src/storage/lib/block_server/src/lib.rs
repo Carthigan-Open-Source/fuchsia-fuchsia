@@ -188,6 +188,7 @@ struct RegisteredHwKey {
 
 #[derive(Default)]
 struct KeyRegistryInner {
+    closed: bool,
     tokens: HashMap<zx::Koid, RegisteredHwKey>,
     authorized_sessions: HashMap<u8, Vec<Weak<SessionKeySlots>>>,
 }
@@ -202,10 +203,13 @@ pub struct KeyRegistry {
 impl KeyRegistry {
     /// Mints a new `zx::EventPair` key token for `hw_slot` and records it in the registry.
     pub fn register_key_slot(&self, hw_slot: u8) -> Result<zx::EventPair, zx::Status> {
+        let mut inner = self.inner.lock();
+        if inner.closed {
+            return Err(zx::Status::CANCELED);
+        }
         let (server_ep, client_ep) = zx::EventPair::create();
         let server_koid = server_ep.koid()?;
         let key = RegisteredHwKey { hw_slot, server_ep };
-        let mut inner = self.inner.lock();
         // Opportunistically prune entries whose client tokens have all been closed, or any existing
         // entry for `hw_slot` in case the hardware key slot was reclaimed and re-registered.
         inner.tokens.retain(|_, k| {
@@ -225,6 +229,19 @@ impl KeyRegistry {
         }
         inner.tokens.insert(server_koid, key);
         Ok(client_ep)
+    }
+
+    /// Closes the registry so future [`Self::register_key_slot`] calls return
+    /// [`zx::Status::CANCELED`], and drops minted key tokens so no further sessions can authorize
+    /// new key slots.
+    ///
+    /// Existing session authorizations remain intact while sessions drain so buffered encrypted
+    /// FIFO requests follow the same shutdown path as unencrypted requests (and concurrent
+    /// [`Self::revoke_key_slots`] calls can still revoke individual slots).
+    pub fn close(&self) {
+        let mut inner = self.inner.lock();
+        inner.closed = true;
+        inner.tokens.clear();
     }
 
     /// Validates `related_koid` against the registry and atomically authorizes `session_keys`
@@ -685,13 +702,14 @@ impl<SM: SessionManager> BlockServer<SM> {
         self.session_manager().key_registry().register_key_slot(hw_slot)
     }
 
-    /// Immediately revokes `hw_slots` from `KeyRegistry` and all open sessions, invoking
-    /// `callback` once all in-flight requests decoded prior to revocation have completed.
+    /// Immediately revokes `hw_slots` from `KeyRegistry` and all open sessions, scheduling
+    /// `callback` to run once all prior in-flight requests have completed.
     ///
-    /// NOTE: If no prior requests are in flight, `callback` is invoked synchronously on the calling
-    /// thread before `revoke_key_slots_when_idle` returns; callers must not hold locks required by
-    /// `callback` across this call. Otherwise, `callback` runs asynchronously on whichever thread
-    /// completes the last prior in-flight request.
+    /// NOTE: `callback` may run synchronously on the calling thread before
+    /// `revoke_key_slots_when_idle` returns (if no guards are held on the global epoch), or
+    /// asynchronously on whichever thread drops the last prior guard (potentially after this
+    /// server has been shut down and dropped). Callers must not hold locks required by `callback`
+    /// across this call.
     pub fn revoke_key_slots_when_idle(
         &self,
         hw_slots: &[u8],
@@ -5388,5 +5406,36 @@ mod tests {
         };
 
         futures::join!(server_fut, client_fut);
+    }
+
+    #[fuchsia::test]
+    fn test_key_registry_close_preserves_authorized_sessions() {
+        let registry = super::KeyRegistry::default();
+        let token = registry.register_key_slot(3).expect("register_key_slot failed");
+        let related_koid = token.basic_info().unwrap().related_koid;
+
+        let session_keys = Arc::new(super::SessionKeySlots::default());
+        assert_eq!(registry.authorize_session(related_koid, &session_keys), Ok(3));
+        assert!(session_keys.contains(3));
+
+        registry.close();
+
+        // Future registrations are rejected with CANCELED, minted tokens are closed, and new
+        // session authorizations fail with ACCESS_DENIED.
+        assert_eq!(registry.register_key_slot(4), Err(zx::Status::CANCELED));
+        assert!(matches!(
+            token.wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(_)
+        ));
+        let other_session_keys = Arc::new(super::SessionKeySlots::default());
+        assert_eq!(
+            registry.authorize_session(related_koid, &other_session_keys),
+            Err(zx::Status::ACCESS_DENIED)
+        );
+
+        // Already-authorized sessions retain their slots while draining and remain revocable.
+        assert!(session_keys.contains(3));
+        registry.revoke_key_slots(&[3]);
+        assert!(!session_keys.contains(3));
     }
 }

@@ -207,16 +207,25 @@ void block_server_thread(const void *arg);
 void block_server_thread_release(const void *arg);
 
 /// Shuts down `block_server` (if not already shut down via [`block_server_shutdown_async`]) and
-/// frees it.  No concurrent calls may access `block_server` while or after this runs.
+/// frees it.
 ///
 /// # Safety
 ///
-/// `block_server` must be valid and `block_server_delete` may only be called once.
+/// `block_server` must be valid, `block_server_delete` may only be called once, and callers must
+/// not invoke any other `block_server_*` entry point concurrently with or after
+/// `block_server_delete`, except [`block_server_send_reply`] for in-flight requests while
+/// synchronous shutdown is draining (or the unwinding tail of the final [`block_server_send_reply`]
+/// after [`block_server_shutdown_async`]'s callback destroys the server).
+///
+/// # Panics
+///
+/// Panics if [`block_server_shutdown_async`] is currently in flight and its callback has not yet
+/// run.
 void block_server_delete(const BlockServer *block_server);
 
 /// Asynchronously shuts down `block_server` and invokes `callback(arg)` on the server thread once
-/// shutdown is complete.  Does not free `block_server`; the callback (or caller after the callback)
-/// must still call [`block_server_delete`] once no concurrent calls can access it.
+/// shutdown is complete.  Does not free `block_server`; the caller must still call
+/// [`block_server_delete`] (either inside `callback` or after it returns).
 ///
 /// # Safety
 ///
@@ -251,7 +260,8 @@ void block_server_session_release(const Session *session);
 
 /// # Safety
 ///
-/// `block_server` must be valid.
+/// `block_server` must be valid, and this must only be called for an in-flight request before
+/// shutdown completes.
 void block_server_send_reply(const BlockServer *block_server, RequestId request_id,
                              zx_status_t status);
 
@@ -267,15 +277,17 @@ zx_status_t block_server_register_key_slot(const BlockServer *block_server, uint
                                            zx_handle_t *out_handle);
 
 /// Immediately revokes `hw_slots` (`slots_count` elements at `hw_slots`) from `block_server`,
-/// invoking `callback(arg)` once any in-flight requests decoded prior to revocation have completed
-/// (or synchronously if none are in flight).
+/// scheduling `callback(arg)` to run once any in-flight requests decoded prior to revocation have
+/// completed.
 ///
 /// # Safety
 ///
 /// `block_server` must be a valid reference. If `slots_count > 0`, `hw_slots` must point to
 /// `slots_count` valid bytes for the duration of this call. `callback` must be safe to invoke
-/// once with `arg` either synchronously on the calling thread or on any thread completing an active
-/// request.
+/// once with `arg` either synchronously on the calling thread or asynchronously on another thread
+/// (including after `block_server_shutdown_async` or `block_server_delete` completes), and must
+/// not destroy `block_server` (synchronously via `block_server_delete`, or by triggering
+/// `block_server_shutdown_async` whose callback destroys it before this function returns).
 void block_server_revoke_key_slots_async(const BlockServer *block_server, const uint8_t *hw_slots,
                                          uintptr_t slots_count, ShutdownCallback callback,
                                          void *arg);

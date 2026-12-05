@@ -10,8 +10,11 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <span>
 #include <thread>
@@ -174,10 +177,9 @@ TEST(BlockServer, Basic) {
   storage::OwnedVmoid owned_vmoid(std::move(vmoid), (*client).get());
 
   BlockFifoRequest request = {
-      .command =
-          {
-              .opcode = BLOCK_OPCODE_WRITE,
-          },
+      .command = {
+          .opcode = BLOCK_OPCODE_WRITE,
+      },
       .vmoid = owned_vmoid.get(),
       .length = 1,
       .vmo_offset = 1,
@@ -325,10 +327,9 @@ TEST(BlockServer, FullFifo) {
   zx::fifo fifo = std::move(response->fifo);
 
   BlockFifoRequest request = {
-      .command =
-          {
-              .opcode = BLOCK_OPCODE_WRITE,
-          },
+      .command = {
+          .opcode = BLOCK_OPCODE_WRITE,
+      },
       .vmoid = 1,  // Invalid, but doesn't matter.
       .length = 1,
       .vmo_offset = 1,
@@ -411,11 +412,10 @@ TEST(BlockServer, Group) {
   }
 
   BlockFifoRequest request = {
-      .command =
-          {
-              .opcode = BLOCK_OPCODE_READ,
-              .flags = BLOCK_IO_FLAG_GROUP_ITEM,
-          },
+      .command = {
+          .opcode = BLOCK_OPCODE_READ,
+          .flags = BLOCK_IO_FLAG_GROUP_ITEM,
+      },
       .group = 1234,
       .vmoid = vmo_id,
       .length = 1,
@@ -507,11 +507,10 @@ TEST(BlockServer, SimulatedBarrierFlushFailure) {
   storage::OwnedVmoid owned_vmoid(std::move(vmoid), (*client).get());
 
   BlockFifoRequest request = {
-      .command =
-          {
-              .opcode = BLOCK_OPCODE_WRITE,
-              .flags = BLOCK_IO_FLAG_PRE_BARRIER,
-          },
+      .command = {
+          .opcode = BLOCK_OPCODE_WRITE,
+          .flags = BLOCK_IO_FLAG_PRE_BARRIER,
+      },
       .vmoid = owned_vmoid.get(),
       .length = 1,
       .vmo_offset = 1,
@@ -559,11 +558,10 @@ TEST(BlockServer, SimulatedBarrierWriteFailure) {
   storage::OwnedVmoid owned_vmoid(std::move(vmoid), (*client).get());
 
   BlockFifoRequest request = {
-      .command =
-          {
-              .opcode = BLOCK_OPCODE_WRITE,
-              .flags = BLOCK_IO_FLAG_PRE_BARRIER,
-          },
+      .command = {
+          .opcode = BLOCK_OPCODE_WRITE,
+          .flags = BLOCK_IO_FLAG_PRE_BARRIER,
+      },
       .vmoid = owned_vmoid.get(),
       .length = 1,
       .vmo_offset = 1,
@@ -611,11 +609,10 @@ TEST(BlockServer, SimulatedFuaFlushFailure) {
   storage::OwnedVmoid owned_vmoid(std::move(vmoid), (*client).get());
 
   BlockFifoRequest request = {
-      .command =
-          {
-              .opcode = BLOCK_OPCODE_WRITE,
-              .flags = BLOCK_IO_FLAG_FORCE_ACCESS,
-          },
+      .command = {
+          .opcode = BLOCK_OPCODE_WRITE,
+          .flags = BLOCK_IO_FLAG_FORCE_ACCESS,
+      },
       .vmoid = owned_vmoid.get(),
       .length = 1,
       .vmo_offset = 1,
@@ -663,11 +660,10 @@ TEST(BlockServer, SimulatedFuaWriteFailure) {
   storage::OwnedVmoid owned_vmoid(std::move(vmoid), (*client).get());
 
   BlockFifoRequest request = {
-      .command =
-          {
-              .opcode = BLOCK_OPCODE_WRITE,
-              .flags = BLOCK_IO_FLAG_FORCE_ACCESS,
-          },
+      .command = {
+          .opcode = BLOCK_OPCODE_WRITE,
+          .flags = BLOCK_IO_FLAG_FORCE_ACCESS,
+      },
       .vmoid = owned_vmoid.get(),
       .length = 1,
       .vmo_offset = 1,
@@ -737,11 +733,10 @@ TEST(BlockServer, GroupWithSimulatedFua) {
   }
 
   BlockFifoRequest request = {
-      .command =
-          {
-              .opcode = BLOCK_OPCODE_WRITE,
-              .flags = BLOCK_IO_FLAG_GROUP_ITEM,
-          },
+      .command = {
+          .opcode = BLOCK_OPCODE_WRITE,
+          .flags = BLOCK_IO_FLAG_GROUP_ITEM,
+      },
       .group = 1234,
       .vmoid = vmo_id,
       .length = 1,
@@ -835,11 +830,10 @@ TEST(BlockServer, GroupWithSimulatedBarrierAndFailedFlush) {
   }
 
   BlockFifoRequest request = {
-      .command =
-          {
-              .opcode = BLOCK_OPCODE_WRITE,
-              .flags = BLOCK_IO_FLAG_GROUP_ITEM,
-          },
+      .command = {
+          .opcode = BLOCK_OPCODE_WRITE,
+          .flags = BLOCK_IO_FLAG_GROUP_ITEM,
+      },
       .group = 1234,
       .vmoid = vmo_id,
       .length = 1,
@@ -930,11 +924,10 @@ TEST(BlockServer, GroupWithSimulatedFuaAndFailedFlush) {
   }
 
   BlockFifoRequest request = {
-      .command =
-          {
-              .opcode = BLOCK_OPCODE_WRITE,
-              .flags = BLOCK_IO_FLAG_GROUP_ITEM,
-          },
+      .command = {
+          .opcode = BLOCK_OPCODE_WRITE,
+          .flags = BLOCK_IO_FLAG_GROUP_ITEM,
+      },
       .group = 1234,
       .vmoid = vmo_id,
       .length = 1,
@@ -1201,6 +1194,22 @@ TEST(BlockServer, ServeAfterDestroyAsync) {
     EXPECT_TRUE(signals & ZX_CHANNEL_PEER_CLOSED);
 
     runtime.RunUntil([&] { return server_destroyed.load(); });
+
+    // `Serve()` and `ServeMapper()` must still safely reject new connections after `DestroyAsync()`
+    // completes (after the server thread's executor has dropped) and before `~BlockServer()`.
+    auto [block_client3, server_end3] = fidl::Endpoints<fblock::Block>::Create();
+    server.Serve(std::move(server_end3));
+    EXPECT_EQ(
+        block_client3.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), &signals),
+        ZX_OK);
+    EXPECT_TRUE(signals & ZX_CHANNEL_PEER_CLOSED);
+
+    auto [mapper_client, mapper_server_end] = fidl::Endpoints<fblock::Mapper>::Create();
+    server.ServeMapper(std::move(mapper_server_end));
+    EXPECT_EQ(
+        mapper_client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), &signals),
+        ZX_OK);
+    EXPECT_TRUE(signals & ZX_CHANNEL_PEER_CLOSED);
   }
 }
 
@@ -1231,7 +1240,7 @@ TEST(BlockServer, RevokeKeySlotsRevokesSessionAndDrainsInFlightRequests) {
   ASSERT_EQ(client->BlockAttachVmo(vmo, &vmoid), ZX_OK);
   storage::OwnedVmoid owned_vmoid(std::move(vmoid), (*client).get());
 
-  // 1. Registering and revoking when idle invokes the callback synchronously.
+  // 1. Registering and revoking when idle runs the callback and blocks subsequent encrypted I/O.
   zx::result token0 = test_interface.server().RegisterKeySlot(0);
   ASSERT_EQ(token0.status_value(), ZX_OK);
   zx::result slot0 = client->RegisterKey(std::move(*token0));
@@ -1239,9 +1248,10 @@ TEST(BlockServer, RevokeKeySlotsRevokesSessionAndDrainsInFlightRequests) {
   EXPECT_EQ(*slot0, 0u);
 
   std::array<uint8_t, 1> slots_to_revoke = {0};
-  bool callback_called = false;
-  test_interface.server().RevokeKeySlots(slots_to_revoke, [&] { callback_called = true; });
-  EXPECT_TRUE(callback_called);
+  sync_completion_t callback_called;
+  test_interface.server().RevokeKeySlots(slots_to_revoke,
+                                         [&] { sync_completion_signal(&callback_called); });
+  ASSERT_EQ(sync_completion_wait(&callback_called, ZX_TIME_INFINITE), ZX_OK);
 
   BlockFifoRequest req = {
       .command = {.opcode = BLOCK_OPCODE_READ, .flags = BLOCK_IO_FLAG_INLINE_ENCRYPTION_ENABLED},
@@ -1426,9 +1436,10 @@ TEST(BlockServer, RevokeKeySlotsDuringDestroyAsyncWaitsForActiveIo) {
     shutdown_cv.wait(lock, [&] { return drained && destroyed; });
   }
 
-  bool post_shutdown_called = false;
-  test_interface.server().RevokeKeySlots(slots, [&] { post_shutdown_called = true; });
-  EXPECT_TRUE(post_shutdown_called);
+  sync_completion_t post_shutdown_called;
+  test_interface.server().RevokeKeySlots(slots,
+                                         [&] { sync_completion_signal(&post_shutdown_called); });
+  ASSERT_EQ(sync_completion_wait(&post_shutdown_called, ZX_TIME_INFINITE), ZX_OK);
 
   (*client).reset();
   test_interface.ResetServer();
@@ -1450,103 +1461,220 @@ TEST(BlockServerHelpersTest, IsBlockIoError) {
   EXPECT_TRUE(IsBlockIoError(ZX_ERR_INTERNAL));
 }
 
-TEST(BlockServer, ConcurrentSendReplyDuringDestroyAsync) {
-  class MinimalInterface : public Interface {
-   public:
-    void StartThread(std::unique_ptr<Thread> thread) override {
-      std::thread([thread = std::move(thread)]() mutable { thread->Run(); }).detach();
-    }
-    void OnNewSession(std::unique_ptr<Session> session) override {
-      std::thread([session = std::move(session)]() mutable { session->Run(); }).detach();
-    }
-    void OnRequests(std::span<Request> requests) override {}
+PartitionInfo DefaultPartitionInfo() {
+  return PartitionInfo{
+      .device_flags = 0,
+      .start_block = 0,
+      .block_count = kBlocks,
+      .block_size = kBlockSize,
+      .type_guid = {1, 2, 3, 4},
+      .instance_guid = {5, 6, 7, 8},
+      .name = "partition",
+      .flags = 0,
+      .max_transfer_size = 0,
   };
+}
 
-  constexpr int kIterations = 100;
-  for (int i = 0; i < kIterations; ++i) {
-    MinimalInterface interface;
-    block_server::BlockServer server(
-        PartitionInfo{
-            .start_block = 0,
-            .block_count = kBlocks,
-            .block_size = kBlockSize,
-            .type_guid = {1, 2, 3, 4},
-            .instance_guid = {5, 6, 7, 8},
-            .name = "partition",
-        },
-        &interface);
+class BlockingRequestInterface : public Interface {
+ public:
+  ~BlockingRequestInterface() override {
+    if (reply_thread_.joinable()) {
+      reply_thread_.join();
+    }
+  }
 
-    // Hammer `SendReply` with an internal request ID across `DestroyAsync` to exercise the
-    // teardown window where `server_` is cleared under `mutex_` before the Rust `BlockServer`
-    // allocation is freed.
-    std::atomic<bool> started = false;
-    std::atomic<bool> stop = false;
-    std::thread reply_thread([&] {
-      started.store(true, std::memory_order_release);
-      while (!stop.load(std::memory_order_acquire)) {
-        server.SendReply(std::numeric_limits<RequestId>::max(), zx::error(ZX_ERR_CANCELED));
-      }
+  void StartThread(std::unique_ptr<Thread> thread) override {
+    std::thread([thread = std::move(thread)]() mutable { thread->Run(); }).detach();
+  }
+  void OnNewSession(std::unique_ptr<Session> session) override {
+    std::thread([session = std::move(session)]() mutable { session->Run(); }).detach();
+  }
+  void OnRequests(std::span<Request> requests) override {
+    ASSERT_EQ(requests.size(), 1u);
+    reply_thread_ = std::thread([this, request_id = requests[0].request_id] {
+      sync_completion_signal(&request_received_);
+      sync_completion_wait(&allow_complete_, ZX_TIME_INFINITE);
+      server_->SendReply(request_id, zx::ok());
+    });
+  }
+
+  void set_server(BlockServer* server) { server_ = server; }
+  sync_completion_t& request_received() { return request_received_; }
+  sync_completion_t& allow_complete() { return allow_complete_; }
+
+ private:
+  BlockServer* server_ = nullptr;
+  sync_completion_t request_received_;
+  sync_completion_t allow_complete_;
+  std::thread reply_thread_;
+};
+
+// Drives a single hooked 1-block FIFO read on a `TestInterface` and holds it in flight until
+// `Unblock()` or `Finish()` is called.
+class BlockedRead {
+ public:
+  ~BlockedRead() { Finish(); }
+
+  void Start(TestInterface& test_interface) {
+    test_interface.SetHook([this](const Request&) -> zx::result<> {
+      std::unique_lock lock(hook_mutex_);
+      in_flight_ = true;
+      hook_cv_.notify_all();
+      hook_cv_.wait(lock, [this] { return allow_finish_; });
+      return zx::ok();
     });
 
-    while (!started.load(std::memory_order_acquire)) {
-      std::this_thread::yield();
+    fidl::ServerEnd<fblock::Block> server_end;
+    zx::result client_end = fidl::CreateEndpoints(&server_end);
+    ASSERT_EQ(client_end.status_value(), ZX_OK);
+    test_interface.server().Serve(std::move(server_end));
+
+    zx::result client = block_client::RemoteBlockDevice::Create(*std::move(client_end));
+    ASSERT_EQ(client.status_value(), ZX_OK);
+    client_ = std::move(*client);
+
+    zx::vmo vmo;
+    ASSERT_EQ(zx::vmo::create(kBlockSize, 0, &vmo), ZX_OK);
+    storage::Vmoid vmoid;
+    ASSERT_EQ(client_->BlockAttachVmo(vmo, &vmoid), ZX_OK);
+    owned_vmoid_.emplace(std::move(vmoid), client_.get());
+
+    io_thread_ = std::thread([this] {
+      BlockFifoRequest req = {
+          .command = {.opcode = BLOCK_OPCODE_READ},
+          .vmoid = owned_vmoid_->get(),
+          .length = 1,
+          .vmo_offset = 0,
+          .dev_offset = 0,
+      };
+      EXPECT_EQ(client_->FifoTransaction(&req, 1), ZX_OK);
+    });
+
+    std::unique_lock lock(hook_mutex_);
+    hook_cv_.wait(lock, [this] { return in_flight_; });
+  }
+
+  void Unblock() {
+    std::scoped_lock lock(hook_mutex_);
+    allow_finish_ = true;
+    hook_cv_.notify_all();
+  }
+
+  void Finish() {
+    Unblock();
+    if (io_thread_.joinable()) {
+      io_thread_.join();
     }
+    if (owned_vmoid_.has_value()) {
+      owned_vmoid_->Reset();
+      owned_vmoid_.reset();
+    }
+    client_.reset();
+  }
+
+ private:
+  std::mutex hook_mutex_;
+  std::condition_variable hook_cv_;
+  bool in_flight_ = false;
+  bool allow_finish_ = false;
+  std::unique_ptr<block_client::RemoteBlockDevice> client_;
+  std::optional<storage::OwnedVmoid> owned_vmoid_;
+  std::thread io_thread_;
+};
+
+TEST(BlockServer, DestroyAsyncCallbackCanImmediatelyDestroyBlockServerWhileLastReplyUnwinds) {
+  constexpr int kIterations = 20;
+  for (int i = 0; i < kIterations; ++i) {
+    BlockingRequestInterface interface;
+    auto server = std::make_unique<BlockServer>(DefaultPartitionInfo(), &interface);
+    interface.set_server(server.get());
+
+    fidl::ServerEnd<fblock::Block> server_end;
+    zx::result client_end = fidl::CreateEndpoints(&server_end);
+    ASSERT_EQ(client_end.status_value(), ZX_OK);
+    server->Serve(std::move(server_end));
+
+    auto client = block_client::RemoteBlockDevice::Create(*std::move(client_end));
+    ASSERT_EQ(client.status_value(), ZX_OK);
+
+    zx::vmo vmo;
+    ASSERT_EQ(zx::vmo::create(kBlockSize, 0, &vmo), ZX_OK);
+    storage::Vmoid vmoid;
+    ASSERT_EQ((*client)->BlockAttachVmo(vmo, &vmoid), ZX_OK);
+    storage::OwnedVmoid owned_vmoid(std::move(vmoid), (*client).get());
+
+    std::thread io_thread([&] {
+      BlockFifoRequest req = {
+          .command = {.opcode = BLOCK_OPCODE_READ},
+          .vmoid = owned_vmoid.get(),
+          .length = 1,
+          .vmo_offset = 0,
+          .dev_offset = 0,
+      };
+      EXPECT_EQ((*client)->FifoTransaction(&req, 1), ZX_OK);
+    });
+
+    ASSERT_EQ(sync_completion_wait(&interface.request_received(), ZX_TIME_INFINITE), ZX_OK);
 
     sync_completion_t destroyed;
-    server.DestroyAsync([&] { sync_completion_signal(&destroyed); });
-    sync_completion_wait(&destroyed, ZX_TIME_INFINITE);
+    server->DestroyAsync([&] {
+      server.reset();
+      sync_completion_signal(&destroyed);
+    });
 
-    stop.store(true, std::memory_order_release);
-    reply_thread.join();
+    sync_completion_signal(&interface.allow_complete());
+    sync_completion_wait(&destroyed, ZX_TIME_INFINITE);
+    io_thread.join();
+
+    owned_vmoid.Reset();
+    (*client).reset();
   }
 }
 
+TEST(BlockServer, RegisterKeySlotDuringAndAfterDestroyAsyncReturnsCanceled) {
+  TestInterface test_interface(DefaultPartitionInfo());
+  BlockedRead blocked_read;
+  ASSERT_NO_FATAL_FAILURE(blocked_read.Start(test_interface));
+
+  sync_completion_t destroyed;
+  test_interface.server().DestroyAsync([&] { sync_completion_signal(&destroyed); });
+
+  // Immediately after `DestroyAsync()` initiates shutdown, key registration must fail with
+  // `ZX_ERR_CANCELED`.
+  EXPECT_EQ(test_interface.server().RegisterKeySlot(0).status_value(), ZX_ERR_CANCELED);
+
+  blocked_read.Unblock();
+  sync_completion_wait(&destroyed, ZX_TIME_INFINITE);
+
+  // After shutdown completes (before `~BlockServer()`), key registration still returns
+  // `ZX_ERR_CANCELED`.
+  EXPECT_EQ(test_interface.server().RegisterKeySlot(1).status_value(), ZX_ERR_CANCELED);
+
+  blocked_read.Finish();
+  test_interface.ResetServer();
+  EXPECT_EQ(test_interface.threads_running(), 0);
+}
+
+TEST(BlockServer, ReentrantBlockServerCallsFromRevokeCallbackDoNotDeadlock) {
+  TestInterface test_interface(DefaultPartitionInfo());
+
+  ASSERT_EQ(test_interface.server().RegisterKeySlot(0).status_value(), ZX_OK);
+
+  sync_completion_t callback_ran;
+  std::array<uint8_t, 1> slots = {0};
+  test_interface.server().RevokeKeySlots(slots, [&] {
+    EXPECT_EQ(test_interface.server().RegisterKeySlot(1).status_value(), ZX_OK);
+    sync_completion_signal(&callback_ran);
+  });
+  ASSERT_EQ(sync_completion_wait(&callback_ran, ZX_TIME_INFINITE), ZX_OK);
+
+  test_interface.ResetServer();
+  EXPECT_EQ(test_interface.threads_running(), 0);
+}
+
 TEST(BlockServer, SyncDestructionWaitsForInflightRequest) {
-  class BlockingRequestInterface : public Interface {
-   public:
-    ~BlockingRequestInterface() override {
-      if (reply_thread_.joinable()) {
-        reply_thread_.join();
-      }
-    }
-
-    void StartThread(std::unique_ptr<Thread> thread) override {
-      std::thread([thread = std::move(thread)]() mutable { thread->Run(); }).detach();
-    }
-    void OnNewSession(std::unique_ptr<Session> session) override {
-      std::thread([session = std::move(session)]() mutable { session->Run(); }).detach();
-    }
-    void OnRequests(std::span<Request> requests) override {
-      ASSERT_EQ(requests.size(), 1u);
-      reply_thread_ = std::thread([this, request_id = requests[0].request_id] {
-        sync_completion_signal(&request_received_);
-        sync_completion_wait(&allow_complete_, ZX_TIME_INFINITE);
-        server_->SendReply(request_id, zx::ok());
-      });
-    }
-
-    void set_server(BlockServer* server) { server_ = server; }
-    sync_completion_t& request_received() { return request_received_; }
-    sync_completion_t& allow_complete() { return allow_complete_; }
-
-   private:
-    BlockServer* server_ = nullptr;
-    sync_completion_t request_received_;
-    sync_completion_t allow_complete_;
-    std::thread reply_thread_;
-  };
-
   BlockingRequestInterface interface;
-  auto server = std::make_unique<BlockServer>(
-      PartitionInfo{
-          .start_block = 0,
-          .block_count = kBlocks,
-          .block_size = kBlockSize,
-          .type_guid = {1, 2, 3, 4},
-          .instance_guid = {5, 6, 7, 8},
-          .name = "partition",
-      },
-      &interface);
+  auto server = std::make_unique<BlockServer>(DefaultPartitionInfo(), &interface);
   BlockServer* raw_server = server.get();
   interface.set_server(raw_server);
 
@@ -1556,7 +1684,7 @@ TEST(BlockServer, SyncDestructionWaitsForInflightRequest) {
   raw_server->Serve(std::move(server_end));
 
   // Open a second Block connection whose closure signals that `~BlockServer()` has entered
-  // `block_server_shutdown_async` and cancelled the FIDL scope.
+  // `block_server_delete` and cancelled the FIDL scope.
   auto [probe_client, probe_server] = fidl::Endpoints<fblock::Block>::Create();
   raw_server->Serve(std::move(probe_server));
 

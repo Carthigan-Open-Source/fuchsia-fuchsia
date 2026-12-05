@@ -322,12 +322,16 @@ pub unsafe extern "C" fn block_server_thread(arg: *const c_void) {
         }
     }
 
+    // Transition the session manager to ShuttingDown before cancelling so no new sessions or key
+    // registrations can start during teardown.
+    orchestrator.session_manager.begin_shutdown();
+
     // Synchronously cancel the scope which is processing FIDL requests.
     let _ = executor.run_singlethreaded(scope.cancel());
 
-    // No more sessions can be created.  Before we drop the `BlockServer` instance we must make
-    // sure there are no sessions running because otherwise there could be outstanding responses
-    // that would result in `block_server_send_reply` being called.
+    // No more sessions can be created.  Before we signal shutdown completion we must make sure
+    // there are no sessions running because otherwise there could be outstanding responses that
+    // would result in `block_server_send_reply` being called.
     orchestrator.session_manager.terminate();
 }
 
@@ -360,44 +364,62 @@ pub unsafe extern "C" fn block_server_thread_release(arg: *const c_void) {
 }
 
 /// Shuts down `block_server` (if not already shut down via [`block_server_shutdown_async`]) and
-/// frees it.  No concurrent calls may access `block_server` while or after this runs.
+/// frees it.
 ///
 /// # Safety
 ///
-/// `block_server` must be valid and `block_server_delete` may only be called once.
+/// `block_server` must be valid, `block_server_delete` may only be called once, and callers must
+/// not invoke any other `block_server_*` entry point concurrently with or after
+/// `block_server_delete`, except [`block_server_send_reply`] for in-flight requests while
+/// synchronous shutdown is draining (or the unwinding tail of the final [`block_server_send_reply`]
+/// after [`block_server_shutdown_async`]'s callback destroys the server).
+///
+/// # Panics
+///
+/// Panics if [`block_server_shutdown_async`] is currently in flight and its callback has not yet
+/// run.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn block_server_delete(block_server: *const BlockServer) {
     {
         // SAFETY: The caller asserts that `block_server` is valid.
         let server = unsafe { &*block_server };
-
-        // NOTE: The order here is important.  We must terminate the server's main thread first
-        // before terminating sessions to avoid races that can happen when a session has been just
-        // created.
-
-        // Start by terminating the main server thread.
-        server.abort_handle.abort();
-        {
-            let mbox = &server.orchestrator.mbox;
-            let mut mail = mbox.0.lock();
-            mbox.1.wait_while(&mut mail, |mbox| !matches!(mbox, Mail::Finished));
+        let needs_sync_shutdown = {
+            let mail = server.orchestrator.mbox.0.lock();
+            match &*mail {
+                Mail::Finished => false,
+                Mail::None => true,
+                Mail::AsyncShutdown(..) | Mail::ThreadFinished(..) => {
+                    panic!("BlockServer destroyed while DestroyAsync is in flight!");
+                }
+                Mail::Initialized(..) => {
+                    unreachable!("Mail::Initialized is consumed by block_server_new");
+                }
+            }
+        };
+        if needs_sync_shutdown {
+            // NOTE: Close the scope and session manager before terminating the main server thread
+            // and draining sessions so no new tasks, sessions, or key registrations can race with
+            // shutdown.
+            server.scope.close();
+            server.orchestrator.session_manager.begin_shutdown();
+            server.abort_handle.abort();
+            {
+                let mbox = &server.orchestrator.mbox;
+                let mut mail = mbox.0.lock();
+                mbox.1.wait_while(&mut mail, |mbox| !matches!(mbox, Mail::Finished));
+            }
         }
-
-        // Now that is done, no more sessions can be created, so now we can terminate all sessions.
-        Borrow::<callback_interface::SessionManager<InterfaceAdapter>>::borrow(
-            server.orchestrator.as_ref(),
-        )
-        .terminate();
     }
 
-    // SAFETY: No other threads are running and the caller guarantees exclusive access, so we can
-    // drop the `BlockServer` instance.
+    // SAFETY: Shutdown is complete (no active threads or sessions remain, and any unwinding
+    // `block_server_send_reply` already dropped its reference to `block_server` after cloning
+    // `orchestrator`), so the caller has exclusive ownership and we can drop `BlockServer`.
     let _ = unsafe { Box::from_raw(block_server as *mut BlockServer) };
 }
 
 /// Asynchronously shuts down `block_server` and invokes `callback(arg)` on the server thread once
-/// shutdown is complete.  Does not free `block_server`; the callback (or caller after the callback)
-/// must still call [`block_server_delete`] once no concurrent calls can access it.
+/// shutdown is complete.  Does not free `block_server`; the caller must still call
+/// [`block_server_delete`] (either inside `callback` or after it returns).
 ///
 /// # Safety
 ///
@@ -413,12 +435,19 @@ pub unsafe extern "C" fn block_server_shutdown_async(
         // SAFETY: The caller asserts that `block_server` is valid.
         let server = unsafe { &*block_server };
 
+        // Synchronously close the scope and key registry before waking the server thread so
+        // subsequent `Serve`, `ServeMapper`, and `RegisterKeySlot` calls are rejected immediately.
+        server.scope.close();
+        server.orchestrator.session_manager.begin_shutdown();
+
         // We must post to the mailbox before we call abort to ensure that the callback is correctly
         // called.
-        assert!(!matches!(
-            server.orchestrator.mbox.post(Mail::AsyncShutdown(callback, arg)),
-            Mail::Finished
-        ));
+        {
+            let mut mail = server.orchestrator.mbox.0.lock();
+            assert!(matches!(*mail, Mail::None), "DestroyAsync called multiple times!");
+            *mail = Mail::AsyncShutdown(callback, arg);
+            server.orchestrator.mbox.1.notify_all();
+        }
 
         server.abort_handle.clone()
     };
@@ -490,14 +519,21 @@ pub unsafe extern "C" fn block_server_session_release(session: &Session) {
 
 /// # Safety
 ///
-/// `block_server` must be valid.
+/// `block_server` must be valid, and this must only be called for an in-flight request before
+/// shutdown completes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn block_server_send_reply(
-    block_server: &BlockServer,
+    block_server: *const BlockServer,
     request_id: RequestId,
     status: zx_status_t,
 ) {
-    block_server.orchestrator.session_manager.complete_request(request_id, zx::Status::ok(status));
+    // SAFETY: `block_server` remains valid until `block_server_delete` (`~BlockServer()`). While
+    // this request is in flight, `SessionManager::terminate()` cannot finish and `DestroyAsync`'s
+    // callback cannot run `~BlockServer()`. Cloning `orchestrator` releases the borrow of
+    // `block_server` before `complete_request()` can unblock shutdown/deletion while keeping
+    // `SessionManager` alive through the unwinding tail of the last reply.
+    let orchestrator = unsafe { (*block_server).orchestrator.clone() };
+    orchestrator.session_manager.complete_request(request_id, zx::Status::ok(status));
 }
 
 /// Registers a hardware inline encryption key slot `hw_slot` with `block_server`, writing the
@@ -529,15 +565,17 @@ pub unsafe extern "C" fn block_server_register_key_slot(
 }
 
 /// Immediately revokes `hw_slots` (`slots_count` elements at `hw_slots`) from `block_server`,
-/// invoking `callback(arg)` once any in-flight requests decoded prior to revocation have completed
-/// (or synchronously if none are in flight).
+/// scheduling `callback(arg)` to run once any in-flight requests decoded prior to revocation have
+/// completed.
 ///
 /// # Safety
 ///
 /// `block_server` must be a valid reference. If `slots_count > 0`, `hw_slots` must point to
 /// `slots_count` valid bytes for the duration of this call. `callback` must be safe to invoke
-/// once with `arg` either synchronously on the calling thread or on any thread completing an active
-/// request.
+/// once with `arg` either synchronously on the calling thread or asynchronously on another thread
+/// (including after `block_server_shutdown_async` or `block_server_delete` completes), and must
+/// not destroy `block_server` (synchronously via `block_server_delete`, or by triggering
+/// `block_server_shutdown_async` whose callback destroys it before this function returns).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn block_server_revoke_key_slots_async(
     block_server: &BlockServer,
@@ -766,7 +804,7 @@ mod tests {
             if let Some(server) = guard.as_ref() {
                 // SAFETY: `server.0` remains live while `server_slot` is locked.
                 unsafe {
-                    block_server_send_reply(&*server.0, request_id, raw_status);
+                    block_server_send_reply(server.0, request_id, raw_status);
                 }
             }
         }
@@ -844,7 +882,9 @@ mod tests {
 
         let shutdown_thread = std::thread::spawn(move || {
             let server_ptr = server_slot.lock().as_ref().unwrap().0;
-            // SAFETY: `server_ptr` stays valid until `block_server_delete` finishes.
+            // SAFETY: `server_ptr` stays valid while the in-flight Mapper read keeps
+            // `SessionManager::terminate()` blocked, and `block_server_send_reply` clones
+            // `orchestrator` before completing it.
             unsafe {
                 block_server_delete(server_ptr);
             }

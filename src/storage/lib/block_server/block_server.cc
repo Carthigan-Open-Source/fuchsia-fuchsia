@@ -6,7 +6,6 @@
 
 #include <lib/async/cpp/task.h>
 #include <lib/driver/logging/cpp/logger.h>
-#include <lib/sync/cpp/completion.h>
 #include <zircon/assert.h>
 
 #include <utility>
@@ -18,33 +17,29 @@ namespace block_server {
 BlockServer::BlockServer(const PartitionInfo& info, Interface* interface)
     : interface_(interface),
       server_(block_server_new(
-          &info,
-          internal::Callbacks{
-              .context = this,
-              .start_thread =
-                  [](void* context, const void* arg) {
-                    reinterpret_cast<BlockServer*>(context)->interface_->StartThread(
-                        std::unique_ptr<Thread>(new Thread(arg)));
-                  },
-              .on_new_session =
-                  [](void* context, const internal::Session* session) {
-                    reinterpret_cast<BlockServer*>(context)->interface_->OnNewSession(
-                        std::unique_ptr<Session>(new Session(session)));
-                  },
-              .on_requests =
-                  [](void* context, Request* requests, uintptr_t request_count) {
-                    reinterpret_cast<BlockServer*>(context)->interface_->OnRequests(
-                        std::span<Request>(requests, request_count));
-                  },
-              .log =
-                  [](void* context, internal::LogSeverity severity, const char* msg, size_t len) {
-                    fdf::LogSeverity fdf_severity = severity == internal::LogSeverity::Warn
-                                                        ? fdf::LogSeverity::WARN
-                                                        : fdf::LogSeverity::INFO;
-                    reinterpret_cast<BlockServer*>(context)->interface_->Log(
-                        fdf_severity, std::string_view(msg, len));
-                  },
-          })) {
+          &info, internal::Callbacks{
+                     .context = this,
+                     .start_thread = [](void* context, const void* arg) {
+                       reinterpret_cast<BlockServer*>(context)->interface_->StartThread(
+                           std::unique_ptr<Thread>(new Thread(arg)));
+                     },
+                     .on_new_session = [](void* context, const internal::Session* session) {
+                       reinterpret_cast<BlockServer*>(context)->interface_->OnNewSession(
+                           std::unique_ptr<Session>(new Session(session)));
+                     },
+                     .on_requests = [](void* context, Request* requests, uintptr_t request_count) {
+                       reinterpret_cast<BlockServer*>(context)->interface_->OnRequests(
+                           std::span<Request>(requests, request_count));
+                     },
+                     .log = [](void* context, internal::LogSeverity severity, const char* msg,
+                               size_t len) {
+                       fdf::LogSeverity fdf_severity = severity == internal::LogSeverity::Warn
+                                                           ? fdf::LogSeverity::WARN
+                                                           : fdf::LogSeverity::INFO;
+                       reinterpret_cast<BlockServer*>(context)->interface_->Log(
+                           fdf_severity, std::string_view(msg, len));
+                     },
+                 })) {
   ZX_ASSERT_MSG(server_, "Failed to create block server");
 }
 
@@ -66,70 +61,28 @@ Session::~Session() {
 
 void Session::Run() { block_server_session_run(session_); }
 
-void BlockServer::FinishShutdown() {
-  internal::BlockServer* server = nullptr;
-  std::vector<fit::callback<void()>> shutdown_callbacks;
-  {
-    std::scoped_lock lock(mutex_);
-    server = std::exchange(server_, nullptr);
-    ZX_ASSERT(server);
-    shutdown_callbacks.swap(shutdown_callbacks_);
-  }
-  internal::block_server_delete(server);
-  for (auto& cb : shutdown_callbacks) {
-    cb();
-  }
-  {
-    std::scoped_lock lock(mutex_);
-    destroy_async_pending_ = false;
-  }
-}
-
 BlockServer::~BlockServer() {
-  {
-    std::scoped_lock lock(mutex_);
-    ZX_ASSERT_MSG(!destroy_async_pending_,
-                  "BlockServer destroyed while DestroyAsync is in flight!");
-    if (!server_) {
-      ZX_ASSERT(shutdown_callbacks_.empty());
-      return;
-    }
+  if (server_) {
+    internal::block_server_delete(server_);
+    server_ = nullptr;
   }
-  libsync::Completion completion;
-  DestroyAsync([&completion] { completion.Signal(); });
-  completion.Wait();
 }
 
 void BlockServer::Serve(fidl::ServerEnd<fuchsia_storage_block::Block> server_end) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (shutdown_ || !server_) {
-    return;
-  }
-  block_server_serve(server_, server_end.TakeChannel().release());
+  internal::block_server_serve(server_, server_end.TakeChannel().release());
 }
 
 void BlockServer::ServeMapper(fidl::ServerEnd<fuchsia_storage_block::Mapper> server_end) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (shutdown_ || !server_) {
-    return;
-  }
-  block_server_serve_mapper(server_, server_end.TakeChannel().release());
+  internal::block_server_serve_mapper(server_, server_end.TakeChannel().release());
 }
 
 void BlockServer::SendReply(RequestId request_id, zx::result<> result) const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (server_) {
-    block_server_send_reply(server_, request_id, result.status_value());
-  }
+  internal::block_server_send_reply(server_, request_id, result.status_value());
 }
 
 zx::result<zx::eventpair> BlockServer::RegisterKeySlot(uint8_t hw_slot) const {
-  std::scoped_lock lock(mutex_);
-  if (!server_ || shutdown_) {
-    return zx::error(ZX_ERR_BAD_STATE);
-  }
   zx_handle_t handle = ZX_HANDLE_INVALID;
-  zx_status_t status = block_server_register_key_slot(server_, hw_slot, &handle);
+  zx_status_t status = internal::block_server_register_key_slot(server_, hw_slot, &handle);
   if (status != ZX_OK) {
     return zx::error(status);
   }

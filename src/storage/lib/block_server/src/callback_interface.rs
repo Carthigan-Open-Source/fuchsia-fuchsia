@@ -133,7 +133,15 @@ impl<I: Interface + ?Sized> ActiveSession<I> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutdownState {
+    Running,
+    ShuttingDown,
+    Shutdown,
+}
+
 struct SessionManagerInner<I: Interface + ?Sized> {
+    state: ShutdownState,
     open_sessions: HashMap<usize, OpenSession<I>>,
 }
 
@@ -153,6 +161,7 @@ pub struct SessionManager<I: Interface + ?Sized> {
     key_registry: KeyRegistry,
     inflight_requests: Mutex<InflightRequests>,
     inner: Mutex<SessionManagerInner<I>>,
+    is_shutdown: AtomicBool,
     no_open_sessions_condvar: Condvar,
     block_service: OnceLock<Arc<dyn BlockService>>,
 }
@@ -197,10 +206,16 @@ impl<I: Interface + ?Sized> super::SessionManager for SessionManager<I> {
             close_callback: Mutex::new(None),
         });
         let sm = orchestrator.as_ref().borrow();
-        sm.inner
-            .lock()
-            .open_sessions
-            .insert(Arc::as_ptr(&session) as usize, OpenSession::Fifo(Arc::downgrade(&session)));
+        {
+            let mut inner = sm.inner.lock();
+            if inner.state != ShutdownState::Running {
+                return Err(zx::Status::CANCELED.into());
+            }
+            inner.open_sessions.insert(
+                Arc::as_ptr(&session) as usize,
+                OpenSession::Fifo(Arc::downgrade(&session)),
+            );
+        }
 
         sm.interface.spawn_session(session.clone());
 
@@ -242,10 +257,16 @@ impl<I: Interface + ?Sized> super::SessionManager for SessionManager<I> {
             terminated: AtomicBool::new(false),
             abort_handle,
         });
-        sm.inner.lock().open_sessions.insert(
-            Arc::as_ptr(&mapper_session) as usize,
-            OpenSession::Mapper(Arc::downgrade(&mapper_session)),
-        );
+        {
+            let mut inner = sm.inner.lock();
+            if inner.state != ShutdownState::Running {
+                return Err(zx::Status::CANCELED);
+            }
+            inner.open_sessions.insert(
+                Arc::as_ptr(&mapper_session) as usize,
+                OpenSession::Mapper(Arc::downgrade(&mapper_session)),
+            );
+        }
         let service = Arc::new(GuardedMapperService {
             inner: sm.into_block_service(&orchestrator),
             session: mapper_session.clone(),
@@ -297,7 +318,11 @@ impl<I: Interface + ?Sized> SessionManager<I> {
             active_requests: ActiveRequests::default(),
             key_registry: KeyRegistry::default(),
             inflight_requests: Mutex::new(InflightRequests::default()),
-            inner: Mutex::new(SessionManagerInner { open_sessions: HashMap::new() }),
+            inner: Mutex::new(SessionManagerInner {
+                state: ShutdownState::Running,
+                open_sessions: HashMap::new(),
+            }),
+            is_shutdown: AtomicBool::new(false),
             no_open_sessions_condvar: Condvar::new(),
             block_service: OnceLock::new(),
         }
@@ -307,8 +332,28 @@ impl<I: Interface + ?Sized> SessionManager<I> {
         self.block_size
     }
 
+    /// Transitions the session manager out of `Running`, rejecting any new sessions and closing
+    /// the key registry so future key registrations fail with `ZX_ERR_CANCELED`.
+    pub fn begin_shutdown(&self) {
+        {
+            let mut inner = self.inner.lock();
+            if inner.state == ShutdownState::Running {
+                inner.state = ShutdownState::ShuttingDown;
+            }
+        }
+        self.key_registry.close();
+    }
+
     /// Reports the given task as complete with a given status.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called after [`Self::terminate`] has finished shutting down this server.
     pub fn complete_request(&self, request_id: RequestId, status: Result<(), zx::Status>) {
+        assert!(
+            !self.is_shutdown.load(Ordering::Acquire),
+            "complete_request called after BlockServer shutdown completed (request_id={request_id:?})"
+        );
         if request_id.0 & INTERNAL_REQUEST_FLAG != 0 {
             let callback = self.inflight_requests.lock().callbacks.remove(&request_id);
             if let Some(callback) = callback {
@@ -351,8 +396,7 @@ impl<I: Interface + ?Sized> SessionManager<I> {
     fn remove_session(&self, key: usize) {
         let notify = {
             let mut inner = self.inner.lock();
-            inner.open_sessions.remove(&key);
-            inner.open_sessions.is_empty()
+            inner.open_sessions.remove(&key).is_some() && inner.open_sessions.is_empty()
         };
         if notify {
             self.no_open_sessions_condvar.notify_all();
@@ -362,23 +406,31 @@ impl<I: Interface + ?Sized> SessionManager<I> {
     const SHUTDOWN_WAIT_WARN_INTERVAL: Duration = Duration::from_secs(10);
 
     /// Terminates the session manager.  Blocks until all sessions have terminated.
+    ///
+    /// This method is idempotent: once shutdown completes, subsequent calls return immediately.
     pub fn terminate(&self) {
         self.terminate_with_warn_interval(Self::SHUTDOWN_WAIT_WARN_INTERVAL);
     }
 
     pub(crate) fn terminate_with_warn_interval(&self, warn_interval: Duration) {
-        {
-            // We must drop references to sessions whilst we're not holding the lock for
-            // `open_sessions` because `Session::drop` needs to take that same lock.
-            #[allow(clippy::collection_is_never_read)]
-            let mut terminated_sessions = Vec::new();
-            for (_, session) in &self.inner.lock().open_sessions {
-                if let Some(session) = session.upgrade() {
-                    session.terminate_async();
-                    terminated_sessions.push(session);
-                }
+        let terminated_sessions = {
+            let mut inner = self.inner.lock();
+            if inner.state == ShutdownState::Shutdown {
+                return;
             }
+            if inner.state == ShutdownState::Running {
+                inner.state = ShutdownState::ShuttingDown;
+            }
+            // Collect strong references so we can terminate and drop them outside the
+            // `open_sessions` lock (`Session::drop` acquires that same lock).
+            inner.open_sessions.values().filter_map(|session| session.upgrade()).collect::<Vec<_>>()
+        };
+        self.key_registry.close();
+        for session in &terminated_sessions {
+            session.terminate_async();
         }
+        drop(terminated_sessions);
+
         let mut guard = self.inner.lock();
         while !guard.open_sessions.is_empty() {
             if self.no_open_sessions_condvar.wait_for(&mut guard, warn_interval).timed_out()
@@ -396,6 +448,8 @@ impl<I: Interface + ?Sized> SessionManager<I> {
                 guard = self.inner.lock();
             }
         }
+        guard.state = ShutdownState::Shutdown;
+        self.is_shutdown.store(true, Ordering::Release);
     }
 }
 
@@ -2176,5 +2230,65 @@ mod tests {
         session_manager.complete_request(req.request_id, Err(zx::Status::IO));
         term_thread.join().unwrap();
         assert_eq!(reader_thread.join().unwrap(), Err(zx::Status::IO));
+    }
+
+    #[fuchsia::test]
+    async fn test_terminate_rejects_subsequent_sessions_and_key_registration() {
+        let (tx, _rx) = mpsc::channel();
+        let interface = Arc::new(MockInterface::new(tx));
+        let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
+
+        assert!(session_manager.key_registry.register_key_slot(0).is_ok());
+
+        let sm_for_term = session_manager.clone();
+        fasync::unblock(move || sm_for_term.terminate()).await;
+
+        // Second `terminate()` call must be an idempotent no-op.
+        let sm_for_term2 = session_manager.clone();
+        fasync::unblock(move || sm_for_term2.terminate()).await;
+
+        // Key registration after shutdown must return `ZX_ERR_CANCELED`.
+        assert_eq!(session_manager.key_registry.register_key_slot(1), Err(zx::Status::CANCELED));
+
+        // New Mapper sessions after shutdown must be rejected with `ZX_ERR_CANCELED`.
+        let (_session_proxy, session_server) = create_proxy::<fblock::MapperSessionMarker>();
+        let mapping_vmo = zx::Vmo::create(65536).unwrap();
+        let mapper_res =
+            <SessionManager<MockInterface> as crate::SessionManager>::open_mapper_session(
+                session_manager.clone(),
+                session_server,
+                mapping_vmo,
+                BLOCK_SIZE,
+                None,
+                None,
+            );
+        assert_eq!(mapper_res.err(), Some(zx::Status::CANCELED));
+
+        // New FIFO sessions after shutdown must fail with `ZX_ERR_CANCELED`.
+        let (_fifo_proxy, fifo_stream) = create_proxy_and_stream::<fblock::SessionMarker>();
+        let fifo_res = <SessionManager<MockInterface> as crate::SessionManager>::open_session(
+            session_manager.clone(),
+            fifo_stream,
+            OffsetMap::empty(),
+            BLOCK_SIZE,
+        )
+        .await;
+        assert_eq!(
+            fifo_res.unwrap_err().root_cause().downcast_ref::<zx::Status>().copied(),
+            Some(zx::Status::CANCELED)
+        );
+    }
+
+    #[fuchsia::test]
+    #[should_panic(expected = "complete_request called after BlockServer shutdown completed")]
+    async fn test_complete_request_after_terminate_panics() {
+        let (tx, _rx) = mpsc::channel();
+        let interface = Arc::new(MockInterface::new(tx));
+        let session_manager = Arc::new(SessionManager::new(interface, BLOCK_SIZE));
+
+        let sm_for_term = session_manager.clone();
+        fasync::unblock(move || sm_for_term.terminate()).await;
+
+        session_manager.complete_request(RequestId(0), Ok(()));
     }
 }
