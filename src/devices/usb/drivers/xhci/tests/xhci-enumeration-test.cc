@@ -23,6 +23,7 @@
 #include <fuchsia/hardware/usb/descriptor/c/banjo.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
 #include <lib/driver/mmio/testing/cpp/test-helper.h>
+#include <lib/fit/defer.h>
 #include <lib/fpromise/bridge.h>
 #include <lib/fpromise/promise.h>
 #include <lib/mmio-ptr/fake.h>
@@ -79,12 +80,29 @@ struct TestState {
   usb_speed_t speeds[32] = {};
   bool inspect_nodes_created[32] = {};
 
+  static void DisposeOp(TRBContext& op, zx_status_t status = ZX_ERR_CANCELED) {
+    if (op.completer.has_value()) {
+      auto completer = std::move(*op.completer);
+      op.completer.reset();
+      if (completer) {
+        completer.complete_error(status);
+      }
+    }
+    if (op.request.has_value() && std::holds_alternative<Request>(*op.request)) {
+      auto req = std::move(std::get<Request>(*op.request));
+      op.request.reset();
+      req.Complete(status, 0);
+    }
+    if (op.trb != nullptr) {
+      FakeTRB::FromTRB(op.trb);
+      op.trb = nullptr;
+    }
+  }
+
   ~TestState() {
     while (!pending_operations.is_empty()) {
       auto op = pending_operations.pop_front();
-      if (op->completer.has_value()) {
-        op->completer->complete_error(ZX_ERR_IO_NOT_PRESENT);
-      }
+      DisposeOp(*op, ZX_ERR_IO_NOT_PRESENT);
     }
   }
 };
@@ -144,28 +162,20 @@ class EnumerationTests : public ::testing::Test {
     return ::testing::AssertionSuccess();
   }
 
-  static void DisposeUnexpectedOp(TRBContext& op) {
-    if (op.request.has_value() && std::holds_alternative<Request>(*op.request)) {
-      std::get<Request>(*op.request).Complete(ZX_ERR_CANCELED, 0);
-    }
-    if (op.trb != nullptr) {
-      FakeTRB::FromTRB(op.trb);
-      op.trb = nullptr;
-    }
-  }
-
-  ::testing::AssertionResult CompletePendingCommand(decltype(FakeTRB::Op) expected_op,
-                                                    uint32_t completion_code,
-                                                    CommandExpectations expected = {}) {
+  ::testing::AssertionResult PopPendingOp(decltype(FakeTRB::Op) expected_op,
+                                          std::unique_ptr<TRBContext>* out_op,
+                                          std::unique_ptr<FakeTRB>* out_trb,
+                                          const CommandExpectations& expected = {}) {
     if (state_.pending_operations.is_empty()) {
       return ::testing::AssertionFailure() << "Expected pending operation";
     }
     auto op = state_.pending_operations.pop_front();
+    auto dispose_op = fit::defer([&] { TestState::DisposeOp(*op); });
     if (op->trb == nullptr) {
-      DisposeUnexpectedOp(*op);
       return ::testing::AssertionFailure() << "Expected non-null TRB on pending command";
     }
     auto trb = FakeTRB::FromTRB(op->trb);
+    op->trb = nullptr;
     if (trb->Op != expected_op) {
       return ::testing::AssertionFailure() << "Expected Op " << std::to_underlying(expected_op)
                                            << ", got " << std::to_underlying(trb->Op);
@@ -185,12 +195,27 @@ class EnumerationTests : public ::testing::Test {
       return ::testing::AssertionFailure()
              << "Expected bsr=" << *expected.expected_bsr << ", got " << trb->bsr;
     }
+    dispose_op.cancel();
+    *out_op = std::move(op);
+    *out_trb = std::move(trb);
+    return ::testing::AssertionSuccess();
+  }
+
+  ::testing::AssertionResult CompletePendingCommand(decltype(FakeTRB::Op) expected_op,
+                                                    uint32_t completion_code,
+                                                    CommandExpectations expected = {}) {
+    std::unique_ptr<TRBContext> op;
+    std::unique_ptr<FakeTRB> trb;
+    if (::testing::AssertionResult res = PopPendingOp(expected_op, &op, &trb, expected); !res) {
+      return res;
+    }
     auto* event = reinterpret_cast<CommandCompletionEvent*>(trb.get());
     event->set_CompletionCode(completion_code);
     if (expected.completion_slot_id.has_value()) {
       event->set_SlotID(*expected.completion_slot_id);
     }
     if (!op->completer.has_value()) {
+      TestState::DisposeOp(*op);
       return ::testing::AssertionFailure() << "Expected completer on pending command";
     }
     op->completer->complete_ok(trb.get());
@@ -198,39 +223,44 @@ class EnumerationTests : public ::testing::Test {
     return ::testing::AssertionSuccess();
   }
 
-  ::testing::AssertionResult PopDeviceInformation(uint8_t expected_slot) {
-    if (state_.pending_operations.is_empty()) {
-      return ::testing::AssertionFailure() << "Expected SetDeviceInformation operation";
+  ::testing::AssertionResult FailPendingCommand(decltype(FakeTRB::Op) expected_op,
+                                                zx_status_t error_status,
+                                                CommandExpectations expected = {}) {
+    std::unique_ptr<TRBContext> op;
+    std::unique_ptr<FakeTRB> trb;
+    if (::testing::AssertionResult res = PopPendingOp(expected_op, &op, &trb, expected); !res) {
+      return res;
     }
-    auto op = state_.pending_operations.pop_front();
-    if (op->trb == nullptr) {
-      DisposeUnexpectedOp(*op);
-      return ::testing::AssertionFailure() << "Expected non-null TRB on SetDeviceInformation";
+    if (!op->completer.has_value()) {
+      TestState::DisposeOp(*op);
+      return ::testing::AssertionFailure() << "Expected completer on pending command";
     }
-    auto trb = FakeTRB::FromTRB(op->trb);
-    if (trb->Op != FakeTRB::Op::SetDeviceInformation || trb->slot != expected_slot) {
-      return ::testing::AssertionFailure()
-             << "Expected SetDeviceInformation for slot " << static_cast<int>(expected_slot);
-    }
+    op->completer->complete_error(error_status);
+    driver_test_.driver()->RunUntilIdle(0);
     return ::testing::AssertionSuccess();
   }
 
+  ::testing::AssertionResult PopDeviceInformation(uint8_t expected_slot) {
+    std::unique_ptr<TRBContext> op;
+    std::unique_ptr<FakeTRB> trb;
+    return PopPendingOp(FakeTRB::Op::SetDeviceInformation, &op, &trb,
+                        {.expected_slot = expected_slot});
+  }
+
   ::testing::AssertionResult CompleteTimeout() {
-    if (state_.pending_operations.is_empty()) {
-      return ::testing::AssertionFailure() << "Expected Timeout operation";
+    std::unique_ptr<TRBContext> op;
+    std::unique_ptr<FakeTRB> trb;
+    if (::testing::AssertionResult res = PopPendingOp(FakeTRB::Op::Timeout, &op, &trb); !res) {
+      return res;
     }
-    auto op = state_.pending_operations.pop_front();
-    if (op->trb == nullptr) {
-      DisposeUnexpectedOp(*op);
-      return ::testing::AssertionFailure() << "Expected non-null TRB on Timeout";
-    }
-    auto trb = FakeTRB::FromTRB(op->trb);
-    if (trb->Op != FakeTRB::Op::Timeout || !trb->deadline.get()) {
+    auto dispose_op = fit::defer([&] { TestState::DisposeOp(*op); });
+    if (!trb->deadline.get()) {
       return ::testing::AssertionFailure() << "Expected Timeout TRB with non-zero deadline";
     }
     if (!op->completer.has_value()) {
       return ::testing::AssertionFailure() << "Expected completer on Timeout";
     }
+    dispose_op.cancel();
     op->completer->complete_ok(nullptr);
     driver_test_.driver()->RunUntilIdle(0);
     return ::testing::AssertionSuccess();
@@ -244,7 +274,7 @@ class EnumerationTests : public ::testing::Test {
     }
     auto op = state_.pending_operations.pop_front();
     if (!op->request.has_value() || !std::holds_alternative<Request>(*op->request)) {
-      DisposeUnexpectedOp(*op);
+      TestState::DisposeOp(*op);
       return ::testing::AssertionFailure() << "Expected USB Request in pending operation";
     }
     auto req = std::move(std::get<Request>(*op->request));
@@ -272,14 +302,18 @@ class EnumerationTests : public ::testing::Test {
     return ::testing::AssertionSuccess();
   }
 
-  ::testing::AssertionResult StartEnumeration(uint8_t port, uint8_t slot_id,
-                                              zx_status_t* completion_code) {
+  void ScheduleEnumeration(uint8_t port, zx_status_t* completion_code) {
     auto task = EnumerateDevice(driver_test_.driver(), port, std::nullopt)
                     .then([completion_code](fpromise::result<void, zx_status_t>& result) {
                       *completion_code = result.is_ok() ? ZX_OK : result.error();
                       return result;
                     });
     driver_test_.driver()->ScheduleTask(0, std::move(task));
+  }
+
+  ::testing::AssertionResult StartEnumeration(uint8_t port, uint8_t slot_id,
+                                              zx_status_t* completion_code) {
+    ScheduleEnumeration(port, completion_code);
     if (::testing::AssertionResult res =
             CompletePendingCommand(FakeTRB::Op::EnableSlot, CommandCompletionEvent::Success,
                                    {.completion_slot_id = slot_id});
@@ -337,19 +371,14 @@ class EnumerationTests : public ::testing::Test {
     if (slot_id == 0 || slot_id > std::size(state_.inspect_nodes_created)) {
       return ::testing::AssertionFailure() << "slot_id out of range: " << static_cast<int>(slot_id);
     }
-    if (state_.pending_operations.is_empty()) {
-      return ::testing::AssertionFailure() << "Expected OnlineDevice operation";
+    std::unique_ptr<TRBContext> op;
+    std::unique_ptr<FakeTRB> online_trb;
+    if (::testing::AssertionResult res =
+            PopPendingOp(FakeTRB::Op::OnlineDevice, &op, &online_trb, {.expected_slot = slot_id});
+        !res) {
+      return res;
     }
-    auto op = state_.pending_operations.pop_front();
-    if (op->trb == nullptr) {
-      DisposeUnexpectedOp(*op);
-      return ::testing::AssertionFailure() << "Expected non-null TRB on OnlineDevice";
-    }
-    auto online_trb = FakeTRB::FromTRB(op->trb);
-    if (online_trb->Op != FakeTRB::Op::OnlineDevice) {
-      return ::testing::AssertionFailure() << "Expected Op::OnlineDevice";
-    }
-    if (online_trb->slot != slot_id || online_trb->port != port || online_trb->speed != speed) {
+    if (online_trb->port != port || online_trb->speed != speed) {
       return ::testing::AssertionFailure()
              << "OnlineDevice mismatch: slot=" << online_trb->slot << " port=" << online_trb->port
              << " speed=" << online_trb->speed;
@@ -368,12 +397,28 @@ class EnumerationTests : public ::testing::Test {
     return ::testing::AssertionSuccess();
   }
 
+  ::testing::AssertionResult RunBadStateEnableSlot(zx_status_t* completion_code) {
+    ScheduleEnumeration(/*port=*/5, completion_code);
+    return FailPendingCommand(FakeTRB::Op::EnableSlot, ZX_ERR_BAD_STATE);
+  }
+
  private:
   fdf_testing::ForegroundDriverTest<EmptyTestConfig> driver_test_;
   TestState state_;
 };
 
 // EventRing Methods
+zx_status_t EventRing::Init(size_t page_size, const zx::bti& bti, fdf::MmioBuffer* buffer,
+                            bool is_32bit, uint32_t erst_max, ERSTSZ erst_size, ERDP erdp_reg,
+                            IMAN iman_reg, uint8_t cap_length, HCSPARAMS1 hcs_params_1,
+                            CommandRing* command_ring, DoorbellOffset doorbell_offset, UsbXhci* hci,
+                            HCCPARAMS1 hcc_params_1, uint64_t* dcbaa, uint16_t interrupter,
+                            inspect::Node* interrupter_node) {
+  hci_ = hci;
+  interrupter_ = interrupter;
+  return ZX_OK;
+}
+
 void EventRing::ScheduleTask(fpromise::promise<void, zx_status_t> promise) {
   SchedulePromiseWithXhciExecutorPolicy(executor_, hci_, std::move(promise));
 }
@@ -385,8 +430,11 @@ zx_status_t Interrupter::Init(uint16_t interrupter, size_t page_size, fdf::MmioB
                               const RuntimeRegisterOffset& offset, uint32_t erst_max,
                               DoorbellOffset doorbell_offset, UsbXhci* hci, HCCPARAMS1 hcc_params_1,
                               uint64_t* dcbaa) {
+  interrupter_ = interrupter;
   hci_ = hci;
-  return ZX_OK;
+  return event_ring_.Init(page_size, kFakeBti, buffer, /*is_32bit=*/false, erst_max, {}, {}, {},
+                          /*cap_length=*/0, {}, /*command_ring=*/nullptr, doorbell_offset, hci,
+                          hcc_params_1, dcbaa, interrupter, /*interrupter_node=*/nullptr);
 }
 
 zx_status_t Interrupter::Start(const RuntimeRegisterOffset& offset,
@@ -466,6 +514,7 @@ zx_status_t UsbXhci::DeviceOnline(uint32_t slot, uint16_t port, usb_speed_t spee
 bool UsbXhci::Running() const { return running_; }
 
 void UsbXhci::Shutdown(zx_status_t status) {
+  running_ = false;
   auto& state = GetTestHarness<EnumerationTests>()->state();
   auto context = state.trb_context_allocator_.New();
   FakeTRB* trb = new FakeTRB();
@@ -594,8 +643,15 @@ zx::result<> UsbXhci::Init(std::unique_ptr<dma_buffer::BufferFactory> buffer_fac
   buffer_factory_ = std::move(buffer_factory);
 
   interrupters_ = fbl::MakeArray<Interrupter>(1);
-  interrupters_[0].Init(0, 0, nullptr, {}, 0, {}, this, {}, nullptr);
-  interrupters_[0].Start(RuntimeRegisterOffset::Get().FromValue(0), kInterruptorMmio.View(0));
+  if (zx_status_t status = interrupters_[0].Init(0, 0, nullptr, {}, 0, {}, this, {}, nullptr);
+      status != ZX_OK) {
+    return zx::error(status);
+  }
+  if (zx_status_t status = interrupters_[0].Start(RuntimeRegisterOffset::Get().FromValue(0),
+                                                  kInterruptorMmio.View(0));
+      status != ZX_OK) {
+    return zx::error(status);
+  }
   max_slots_ = 32;
   InitDeviceState(fbl::MakeArray<fbl::RefPtr<DeviceState>>(max_slots_));
   return zx::ok();
@@ -1346,20 +1402,8 @@ TEST_F(EnumerationTests, EnumerateFullSpeedPropagatesRejectedSetMaxPacketSizePro
                                      {.expected_slot = 1}));
   ASSERT_TRUE(CompleteTimeout());
   ASSERT_TRUE(CompleteDescriptorRead(/*expected_length=*/8, /*b_max_packet_size0=*/32));
-
-  ASSERT_FALSE(state().pending_operations.is_empty());
-  auto set_mps_op = state().pending_operations.pop_front();
-  if (set_mps_op->trb == nullptr) {
-    DisposeUnexpectedOp(*set_mps_op);
-    FAIL() << "Expected non-null TRB on SetMaxPacketSize";
-  }
-  auto set_mps_trb = FakeTRB::FromTRB(set_mps_op->trb);
-  ASSERT_EQ(set_mps_trb->Op, FakeTRB::Op::SetMaxPacketSize);
-  EXPECT_EQ(set_mps_trb->slot, 1u);
-  EXPECT_EQ(set_mps_trb->max_packet_size, 32);
-  ASSERT_TRUE(set_mps_op->completer.has_value());
-  set_mps_op->completer->complete_error(ZX_ERR_IO_NOT_PRESENT);
-  driver_test().driver()->RunUntilIdle(0);
+  ASSERT_TRUE(FailPendingCommand(FakeTRB::Op::SetMaxPacketSize, ZX_ERR_IO_NOT_PRESENT,
+                                 {.expected_max_packet_size = 32, .expected_slot = 1}));
 
   EXPECT_EQ(completion_code, ZX_ERR_IO_NOT_PRESENT);
   ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
@@ -1453,6 +1497,34 @@ TEST_F(EnumerationTests,
   EXPECT_EQ(completion_code, ZX_ERR_IO_NOT_PRESENT);
   ASSERT_TRUE(CompletePendingCommand(FakeTRB::Op::DisableSlot, CommandCompletionEvent::Success,
                                      {.expected_slot = 1}));
+  EXPECT_TRUE(state().pending_operations.is_empty());
+}
+
+TEST_F(EnumerationTests, ScheduledBadStateTaskShutsDownRunningController) {
+  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  ASSERT_TRUE(RunBadStateEnableSlot(&completion_code));
+
+  EXPECT_EQ(completion_code, ZX_ERR_BAD_STATE);
+  EXPECT_FALSE(driver_test().driver()->Running());
+  std::unique_ptr<TRBContext> shutdown_op;
+  std::unique_ptr<FakeTRB> shutdown_trb;
+  ASSERT_TRUE(PopPendingOp(FakeTRB::Op::ShutdownController, &shutdown_op, &shutdown_trb));
+  EXPECT_EQ(shutdown_trb->status, ZX_ERR_BAD_STATE);
+  EXPECT_TRUE(state().pending_operations.is_empty());
+
+  // Subsequent fatal errors once Running() is false must not queue duplicate shutdowns.
+  zx_status_t second_completion_code = ZX_ERR_INTERNAL;
+  ASSERT_TRUE(RunBadStateEnableSlot(&second_completion_code));
+  EXPECT_EQ(second_completion_code, ZX_ERR_BAD_STATE);
+  EXPECT_TRUE(state().pending_operations.is_empty());
+}
+
+TEST_F(EnumerationTests, ScheduledBadStateTaskIgnoredWhenControllerNotRunning) {
+  driver_test().driver()->SetRunningForTesting(false);
+  zx_status_t completion_code = ZX_ERR_INTERNAL;
+  ASSERT_TRUE(RunBadStateEnableSlot(&completion_code));
+
+  EXPECT_EQ(completion_code, ZX_ERR_BAD_STATE);
   EXPECT_TRUE(state().pending_operations.is_empty());
 }
 
