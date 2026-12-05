@@ -21,6 +21,12 @@
         {
             name: "register-reset",
             service: "fuchsia.hardware.registers.Service",
+            bind: { match_name: true },
+        },
+        {
+            name: "register-hiu",
+            service: "fuchsia.hardware.registers.Service",
+            bind: { match_name: true },
         },
         {
             name: "clock-gp0-pll",

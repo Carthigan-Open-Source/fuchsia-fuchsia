@@ -23,7 +23,6 @@
 #include <zircon/syscalls/smc.h>
 
 #include <bind/fuchsia/cpp/bind.h>
-#include <soc/aml-common/aml-registers.h>
 
 #include "s905d2-gpu.h"
 #include "src/devices/tee/drivers/optee/tee-smc.h"
@@ -35,59 +34,84 @@ AmlGpu::AmlGpu() : fdf::DriverBase2("aml-gpu") {}
 
 AmlGpu::~AmlGpu() {}
 
-void AmlGpu::SetClkFreqSource(int32_t clk_source) {
+zx::result<> AmlGpu::SetClkFreqSource(int32_t clk_source) {
   if (current_clk_source_ == clk_source) {
-    return;
+    return zx::ok();
   }
 
+  ZX_ASSERT(hiu_registers_.has_value());
+  registers::RegistersIo hiu_regs(*hiu_registers_);
+
   fdf::info("Setting clock source to {}: {}", clk_source, gpu_block_->gpu_clk_freq[clk_source]);
-  uint32_t current_clk_cntl = hiu_buffer_->Read32(4 * gpu_block_->hhi_clock_cntl_offset);
-  uint32_t enabled_mux = current_clk_cntl & (1 << kFinalMuxBitShift);
+  auto clk_cntl = HhiMaliClkCntl::Get(gpu_block_->hhi_clock_cntl_offset).ReadFrom(&hiu_regs);
+  uint32_t enabled_mux = clk_cntl.final_mux_sel();
   uint32_t new_mux = enabled_mux == 0;
-  uint32_t mux_shift = new_mux ? 16 : 0;
+  uint32_t mux_val = CalculateClockMux(true, gpu_block_->gpu_clk_freq[clk_source], 1);
+  if (new_mux) {
+    clk_cntl.set_clk1_mux(mux_val);
+  } else {
+    clk_cntl.set_clk0_mux(mux_val);
+  }
 
-  // clear existing values
-  current_clk_cntl &= ~(kClockMuxMask << mux_shift);
-  // set the divisor, enable & source for the unused mux
-  current_clk_cntl |= CalculateClockMux(true, gpu_block_->gpu_clk_freq[clk_source], 1) << mux_shift;
-
-  // Write the new values to the unused mux
-  hiu_buffer_->Write32(current_clk_cntl, 4 * gpu_block_->hhi_clock_cntl_offset);
+  // Write the new values to the unused mux.
+  clk_cntl.WriteTo(&hiu_regs);
+  if (zx::result status = hiu_regs.status(); status.is_error()) {
+    fdf::error("Failed to configure clock source mux: {}", status);
+    return status.take_error();
+  }
   zx_nanosleep(zx_deadline_after(ZX_USEC(10)));
 
-  // Toggle current mux selection
-  current_clk_cntl ^= (1 << kFinalMuxBitShift);
-
-  // Select the unused input mux
-  hiu_buffer_->Write32(current_clk_cntl, 4 * gpu_block_->hhi_clock_cntl_offset);
+  // Switch the final mux only after the unused mux has settled on the new source so the GPU clock
+  // changes without a glitch.
+  clk_cntl.set_final_mux_sel(new_mux).WriteTo(&hiu_regs);
+  if (zx::result status = hiu_regs.status(); status.is_error()) {
+    fdf::error("Failed to set clock source: {}", status);
+    return status.take_error();
+  }
 
   current_clk_source_ = clk_source;
   UpdateClockProperties();
+  return zx::ok();
 }
 
-void AmlGpu::SetInitialClkFreqSource(int32_t clk_source) {
-  uint32_t current_clk_cntl = hiu_buffer_->Read32(4 * gpu_block_->hhi_clock_cntl_offset);
-  uint32_t enabled_mux = (current_clk_cntl & (1 << kFinalMuxBitShift)) != 0;
-  uint32_t mux_shift = enabled_mux ? 16 : 0;
+zx::result<> AmlGpu::SetInitialClkFreqSource(int32_t clk_source) {
+  ZX_ASSERT(hiu_registers_.has_value());
+  registers::RegistersIo hiu_regs(*hiu_registers_);
 
-  if (current_clk_cntl & (1 << (mux_shift + kClkEnabledBitShift))) {
-    SetClkFreqSource(clk_source);
-  } else {
-    fdf::info("Setting initial clock source to {}: {}", clk_source,
-              gpu_block_->gpu_clk_freq[clk_source]);
-    // Switching the final dynamic mux from a disabled source to an enabled
-    // source doesn't work. If the current clock source is disabled, then
-    // enable it instead of switching.
-    current_clk_cntl &= ~(kClockMuxMask << mux_shift);
-    current_clk_cntl |= CalculateClockMux(true, gpu_block_->gpu_clk_freq[clk_source], 1)
-                        << mux_shift;
-
-    // Write the new values to the existing mux.
-    hiu_buffer_->Write32(current_clk_cntl, 4 * gpu_block_->hhi_clock_cntl_offset);
-    zx_nanosleep(zx_deadline_after(ZX_USEC(10)));
-    current_clk_source_ = clk_source;
-    UpdateClockProperties();
+  auto clk_cntl = HhiMaliClkCntl::Get(gpu_block_->hhi_clock_cntl_offset).ReadFrom(&hiu_regs);
+  if (zx::result status = hiu_regs.status(); status.is_error()) {
+    fdf::error("Failed to read initial clock source: {}", status);
+    return status.take_error();
   }
+  uint32_t enabled_mux = clk_cntl.final_mux_sel();
+  bool is_enabled = enabled_mux ? clk_cntl.clk1_en() : clk_cntl.clk0_en();
+
+  if (is_enabled) {
+    return SetClkFreqSource(clk_source);
+  }
+
+  fdf::info("Setting initial clock source to {}: {}", clk_source,
+            gpu_block_->gpu_clk_freq[clk_source]);
+  // Switching the final dynamic mux from a disabled source to an enabled
+  // source doesn't work. If the current clock source is disabled, then
+  // enable it instead of switching.
+  uint32_t mux_val = CalculateClockMux(true, gpu_block_->gpu_clk_freq[clk_source], 1);
+  if (enabled_mux) {
+    clk_cntl.set_clk1_mux(mux_val);
+  } else {
+    clk_cntl.set_clk0_mux(mux_val);
+  }
+
+  // Write the new values to the existing mux.
+  clk_cntl.WriteTo(&hiu_regs);
+  if (zx::result status = hiu_regs.status(); status.is_error()) {
+    fdf::error("Failed to set initial clock source: {}", status);
+    return status.take_error();
+  }
+  zx_nanosleep(zx_deadline_after(ZX_USEC(10)));
+  current_clk_source_ = clk_source;
+  UpdateClockProperties();
+  return zx::ok();
 }
 
 void AmlGpu::UpdateClockProperties() {
@@ -140,37 +164,15 @@ zx_status_t AmlGpu::Gp0Init(const fdf::Namespace& incoming) {
   return ZX_OK;
 }
 
-void AmlGpu::InitClock() {
-  {
-    auto result = reset_register_->WriteRegister32(gpu_block_->reset0_mask_offset,
-                                                   aml_registers::MALI_RESET0_MASK, 0);
-    if ((result.status() != ZX_OK) || result->is_error()) {
-      fdf::error("Reset0 Mask Clear failed");
-    }
-  }
-
-  {
-    auto result = reset_register_->WriteRegister32(gpu_block_->reset0_level_offset,
-                                                   aml_registers::MALI_RESET0_MASK, 0);
-    if ((result.status() != ZX_OK) || result->is_error()) {
-      fdf::error("Reset0 Level Clear failed");
-    }
-  }
-
-  {
-    auto result = reset_register_->WriteRegister32(gpu_block_->reset2_mask_offset,
-                                                   aml_registers::MALI_RESET2_MASK, 0);
-    if ((result.status() != ZX_OK) || result->is_error()) {
-      fdf::error("Reset2 Mask Clear failed");
-    }
-  }
-
-  {
-    auto result = reset_register_->WriteRegister32(gpu_block_->reset2_level_offset,
-                                                   aml_registers::MALI_RESET2_MASK, 0);
-    if ((result.status() != ZX_OK) || result->is_error()) {
-      fdf::error("Reset2 Level Clear failed");
-    }
+zx::result<> AmlGpu::InitClock() {
+  registers::RegistersIo reset_io(*reset_registers_);
+  Reset0Reg::Get(gpu_block_->reset0_mask_offset).FromValue(0).set_mali(0).WriteTo(&reset_io);
+  Reset0Reg::Get(gpu_block_->reset0_level_offset).FromValue(0).set_mali(0).WriteTo(&reset_io);
+  Reset2Reg::Get(gpu_block_->reset2_mask_offset).FromValue(0).set_mali(0).WriteTo(&reset_io);
+  Reset2Reg::Get(gpu_block_->reset2_level_offset).FromValue(0).set_mali(0).WriteTo(&reset_io);
+  if (zx::result status = reset_io.status(); status.is_error()) {
+    fdf::error("Failed to clear reset registers: {}", status);
+    return status.take_error();
   }
 
   uint32_t initial_clock_index = gpu_block_->initial_clock_index;
@@ -178,28 +180,21 @@ void AmlGpu::InitClock() {
     initial_clock_index = gpu_block_->non_gp0_index;
   }
 
-  SetInitialClkFreqSource(static_cast<int32_t>(initial_clock_index));
-
-  {
-    auto result = reset_register_->WriteRegister32(gpu_block_->reset0_level_offset,
-                                                   aml_registers::MALI_RESET0_MASK,
-                                                   aml_registers::MALI_RESET0_MASK);
-    if ((result.status() != ZX_OK) || result->is_error()) {
-      fdf::error("Reset0 Level Set failed");
-    }
+  if (zx::result status = SetInitialClkFreqSource(static_cast<int32_t>(initial_clock_index));
+      status.is_error()) {
+    return status.take_error();
   }
 
-  {
-    auto result = reset_register_->WriteRegister32(gpu_block_->reset2_level_offset,
-                                                   aml_registers::MALI_RESET2_MASK,
-                                                   aml_registers::MALI_RESET2_MASK);
-    if ((result.status() != ZX_OK) || result->is_error()) {
-      fdf::error("Reset2 Level Set failed");
-    }
+  Reset0Reg::Get(gpu_block_->reset0_level_offset).FromValue(0).set_mali(1).WriteTo(&reset_io);
+  Reset2Reg::Get(gpu_block_->reset2_level_offset).FromValue(0).set_mali(1).WriteTo(&reset_io);
+  if (zx::result status = reset_io.status(); status.is_error()) {
+    fdf::error("Failed to set reset level registers: {}", status);
+    return status.take_error();
   }
 
   gpu_buffer_->Write32(0x2968A819, 4 * kPwrKey);
   gpu_buffer_->Write32(0xfff | (0x20 << 16), 4 * kPwrOverride1);
+  return zx::ok();
 }
 
 void AmlGpu::GetProperties(fdf::Arena& arena, GetPropertiesCompleter::Sync& completer) {
@@ -331,13 +326,6 @@ zx::result<> AmlGpu::Start(fdf::DriverContext context) {
   }
   gpu_buffer_ = std::move(gpu_buffer.value());
 
-  zx::result hiu_buffer = pdev.MapMmio(kMmioHiuIndex);
-  if (hiu_buffer.is_error()) {
-    fdf::error("Failed to map hiu buffer: {}", hiu_buffer);
-    return hiu_buffer.take_error();
-  }
-  hiu_buffer_ = std::move(hiu_buffer.value());
-
   zx::result board_info_result = pdev.GetBoardInfo();
   if (board_info_result.is_error()) {
     fdf::error("Failed to get board info: {}", board_info_result);
@@ -362,7 +350,27 @@ zx::result<> AmlGpu::Start(fdf::DriverContext context) {
     return zx::error(ZX_ERR_NO_RESOURCES);
   }
 
-  reset_register_ = fidl::WireSyncClient(std::move(reset_register_client.value()));
+  zx::result reset_registers =
+      registers::Registers::Create(std::move(reset_register_client.value()));
+  if (reset_registers.is_error()) {
+    fdf::error("Failed to create reset registers: {}", reset_registers);
+    return reset_registers.take_error();
+  }
+  reset_registers_ = std::move(*reset_registers);
+
+  zx::result hiu_register_client =
+      context.incoming().Connect<fuchsia_hardware_registers::Service::Device>("register-hiu");
+  if (hiu_register_client.is_error()) {
+    fdf::error("Failed to connect to register-hiu: {}", hiu_register_client);
+    return hiu_register_client.take_error();
+  }
+
+  zx::result hiu_registers = registers::Registers::Create(std::move(hiu_register_client.value()));
+  if (hiu_registers.is_error()) {
+    fdf::error("Failed to create hiu registers: {}", hiu_registers);
+    return hiu_registers.take_error();
+  }
+  hiu_registers_ = std::move(*hiu_registers);
 
   if (board_name == "nelson" && builder.supports_protected_mode()) {
     // S905D3 needs to use an SMC into the TEE to do protected mode switching.
@@ -386,7 +394,9 @@ zx::result<> AmlGpu::Start(fdf::DriverContext context) {
 
   properties_ = builder.Build();
 
-  InitClock();
+  if (zx::result status = InitClock(); status.is_error()) {
+    return status.take_error();
+  }
 
   auto protocol = [this](fdf::ServerEnd<fuchsia_hardware_gpu_mali::ArmMali> server_end) mutable {
     fdf::BindServer(loop_dispatcher_.get(), std::move(server_end), this);

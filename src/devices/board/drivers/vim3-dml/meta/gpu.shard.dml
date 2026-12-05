@@ -31,11 +31,6 @@
                         address: "a311d_hw.MALI_BASE",
                         size: "a311d_hw.MALI_LENGTH",
                     },
-                    {
-                        name: "hiu",
-                        address: "a311d_hw.HIU_BASE",
-                        size: "a311d_hw.HIU_LENGTH",
-                    },
                 ],
             },
         },
@@ -66,6 +61,22 @@
                         offset: "a311d_hw.RESET2_LEVEL",
                         size: 0x4,
                         mask: 0x4000,
+                    },
+                ],
+            },
+        },
+        {
+            name: "register-hiu",
+            service: "fuchsia.hardware.registers.Service",
+            from: "#register-controller-ff63c000",
+            to: "#gpu-ffe40000",
+            constraints: {
+                mmio_id: 0,
+                masks: [
+                    {
+                        offset: 0x1b0,
+                        size: 0x4,
+                        mask: 0x8fff0fff,
                     },
                 ],
             },

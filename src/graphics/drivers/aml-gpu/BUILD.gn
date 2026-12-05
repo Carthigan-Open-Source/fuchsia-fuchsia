@@ -55,7 +55,9 @@ source_set("common") {
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/amlogic",
     "//src/devices/lib/driver:driver_runtime",
+    "//src/devices/registers/lib/registers-io",
     "//src/devices/tee/drivers/optee:tee_smc",
+    "//zircon/system/ulib/hwreg",
     "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/sync",
     "//zircon/system/ulib/sync:sync-cpp",
@@ -92,6 +94,7 @@ cc_test_executable("aml-gpu-test-bin") {
     "//sdk/lib/driver/runtime/testing/cpp",
     "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+    "//src/devices/registers/testing/fake-registers",
     "//src/devices/registers/testing/mock-registers",
     "//src/lib/fxl/test:gtest_main",
     "//third_party/googletest:gtest",
@@ -100,4 +103,9 @@ cc_test_executable("aml-gpu-test-bin") {
 
 fuchsia_unittest_package("aml-gpu-test") {
   deps = [ ":aml-gpu-test-bin" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }

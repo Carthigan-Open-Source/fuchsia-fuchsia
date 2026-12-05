@@ -7,6 +7,7 @@
 #include <fidl/fuchsia.hardware.gpu.amlogic/cpp/wire.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
+#include <lib/fake-registers/fake-registers.h>
 #include <lib/fdf/cpp/dispatcher.h>
 #include <lib/zx/vmo.h>
 
@@ -20,49 +21,66 @@ namespace aml_gpu {
 
 class TestAmlGpu {
  public:
-  void TestSetClkFreq() {
+  TestAmlGpu() {
     aml_gpu_.gpu_block_ = &s905d2_gpu_blocks;
-    zx::vmo vmo;
-    constexpr uint32_t kHiuRegisterSize = 1024 * 16;
-    ASSERT_EQ(ZX_OK, zx::vmo::create(kHiuRegisterSize, 0, &vmo));
-    zx::result<fdf::MmioBuffer> result =
-        fdf::MmioBuffer::Create(0, kHiuRegisterSize, std::move(vmo), ZX_CACHE_POLICY_CACHED);
-    ASSERT_TRUE(result.is_ok());
-    aml_gpu_.hiu_buffer_ = std::move(result.value());
+    loop_.StartThread();
+    hiu_fake_.SetMask<uint32_t>(aml_registers::HHI_MALI_CLK_CNTL_OFFSET,
+                                aml_registers::MALI_HIU_CLK_CNTL_MASK);
+  }
 
-    aml_gpu_.SetClkFreqSource(1);
-    uint32_t value = aml_gpu_.hiu_buffer_->Read32(0x6c << 2);
+  ~TestAmlGpu() { loop_.Shutdown(); }
+
+  void InitHiuRegisters() {
+    zx::result hiu_client = hiu_fake_.Connect();
+    ASSERT_TRUE(hiu_client.is_ok());
+    zx::result hiu_registers = registers::Registers::Create(std::move(*hiu_client));
+    ASSERT_TRUE(hiu_registers.is_ok());
+    aml_gpu_.hiu_registers_ = std::move(*hiu_registers);
+  }
+
+  void InitResetRegisters(mock_registers::MockRegisters& reset_mock) {
+    auto [client, server] = fidl::Endpoints<fuchsia_hardware_registers::Device>::Create();
+    reset_mock.Init(std::move(server));
+    zx::result reset_registers = registers::Registers::Create(std::move(client));
+    ASSERT_TRUE(reset_registers.is_ok());
+    aml_gpu_.reset_registers_ = std::move(*reset_registers);
+  }
+
+  void TestSetClkFreq() {
+    ASSERT_NO_FATAL_FAILURE(InitHiuRegisters());
+
+    ASSERT_EQ(ZX_OK, aml_gpu_.SetClkFreqSource(1).status_value());
+    auto clk_cntl =
+        HhiMaliClkCntl::Get(s905d2_gpu_blocks.hhi_clock_cntl_offset)
+            .FromValue(hiu_fake_.GetRegister<uint32_t>(aml_registers::HHI_MALI_CLK_CNTL_OFFSET));
     // Mux should be set to 1.
-    EXPECT_EQ(1u, value >> kFinalMuxBitShift);
-    uint32_t parent_mux_value = (value >> 16) & 0xfff;
-    uint32_t source = parent_mux_value >> 9;
-    bool enabled = (parent_mux_value >> kClkEnabledBitShift) & 1;
-    uint32_t divisor = (parent_mux_value & 0xff) + 1;
-    EXPECT_EQ(S905D2_FCLK_DIV5, source);
-    EXPECT_TRUE(enabled);
-    EXPECT_EQ(1u, divisor);
+    EXPECT_TRUE(clk_cntl.final_mux_sel());
+    EXPECT_EQ(S905D2_FCLK_DIV5, clk_cntl.clk1_sel());
+    EXPECT_TRUE(clk_cntl.clk1_en());
+    EXPECT_EQ(0u, clk_cntl.clk1_div());
+    EXPECT_EQ(CalculateClockMux(true, S905D2_FCLK_DIV5, 1), clk_cntl.clk1_mux());
   }
 
   void TestInitialClkFreq() {
-    aml_gpu_.gpu_block_ = &s905d2_gpu_blocks;
     zx::vmo vmo;
-    constexpr uint32_t kHiuRegisterSize = 1024 * 16;
-    ASSERT_EQ(ZX_OK, zx::vmo::create(kHiuRegisterSize, 0, &vmo));
-    zx::result<fdf::MmioBuffer> hiu_result =
-        fdf::MmioBuffer::Create(0, kHiuRegisterSize, std::move(vmo), ZX_CACHE_POLICY_CACHED);
-    ASSERT_TRUE(hiu_result.is_ok());
-    aml_gpu_.hiu_buffer_ = std::move(hiu_result.value());
-    ASSERT_EQ(ZX_OK, zx::vmo::create(kHiuRegisterSize, 0, &vmo));
+    constexpr uint32_t kGpuRegisterSize = 1024 * 16;
+    ASSERT_EQ(ZX_OK, zx::vmo::create(kGpuRegisterSize, 0, &vmo));
     zx::result<fdf::MmioBuffer> gpu_result =
-        fdf::MmioBuffer::Create(0, kHiuRegisterSize, std::move(vmo), ZX_CACHE_POLICY_CACHED);
+        fdf::MmioBuffer::Create(0, kGpuRegisterSize, std::move(vmo), ZX_CACHE_POLICY_CACHED);
     ASSERT_TRUE(gpu_result.is_ok());
     aml_gpu_.gpu_buffer_ = std::move(gpu_result.value());
-    async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
-    loop.StartThread();
-    mock_registers::MockRegisters reset_mock(loop.dispatcher());
-    auto endpoints = fidl::CreateEndpoints<fuchsia_hardware_registers::Device>();
-    reset_mock.Init(std::move(endpoints->server));
-    aml_gpu_.reset_register_ = fidl::WireSyncClient(std::move(endpoints->client));
+    ASSERT_NO_FATAL_FAILURE(InitHiuRegisters());
+
+    mock_registers::MockRegisters reset_mock(loop_.dispatcher());
+    reset_mock.SetMask<uint32_t>(aml_gpu_.gpu_block_->reset0_mask_offset,
+                                 aml_registers::MALI_RESET0_MASK);
+    reset_mock.SetMask<uint32_t>(aml_gpu_.gpu_block_->reset0_level_offset,
+                                 aml_registers::MALI_RESET0_MASK);
+    reset_mock.SetMask<uint32_t>(aml_gpu_.gpu_block_->reset2_mask_offset,
+                                 aml_registers::MALI_RESET2_MASK);
+    reset_mock.SetMask<uint32_t>(aml_gpu_.gpu_block_->reset2_level_offset,
+                                 aml_registers::MALI_RESET2_MASK);
+    ASSERT_NO_FATAL_FAILURE(InitResetRegisters(reset_mock));
     reset_mock.ExpectWrite<uint32_t>(aml_gpu_.gpu_block_->reset0_mask_offset,
                                      aml_registers::MALI_RESET0_MASK, 0);
     reset_mock.ExpectWrite<uint32_t>(aml_gpu_.gpu_block_->reset0_level_offset,
@@ -78,27 +96,79 @@ class TestAmlGpu {
                                      aml_registers::MALI_RESET2_MASK,
                                      aml_registers::MALI_RESET2_MASK);
     aml_gpu_.gp0_init_succeeded_ = true;
-    aml_gpu_.InitClock();
-    uint32_t value = aml_gpu_.hiu_buffer_->Read32(0x6c << 2);
+    ASSERT_EQ(ZX_OK, aml_gpu_.InitClock().status_value());
+    auto clk_cntl =
+        HhiMaliClkCntl::Get(s905d2_gpu_blocks.hhi_clock_cntl_offset)
+            .FromValue(hiu_fake_.GetRegister<uint32_t>(aml_registers::HHI_MALI_CLK_CNTL_OFFSET));
     // Glitch-free mux should stay unchanged.
-    EXPECT_EQ(0u, value >> kFinalMuxBitShift);
-    uint32_t parent_mux_value = value & 0xfff;
-    uint32_t source = parent_mux_value >> 9;
-    bool enabled = (parent_mux_value >> kClkEnabledBitShift) & 1;
-    uint32_t divisor = (parent_mux_value & 0xff) + 1;
+    EXPECT_FALSE(clk_cntl.final_mux_sel());
     // S905D2 starts at the highest frequency by default.
-    EXPECT_EQ(S905D2_GP0, source);
-    EXPECT_TRUE(enabled);
-    EXPECT_EQ(1u, divisor);
+    EXPECT_EQ(S905D2_GP0, clk_cntl.clk0_sel());
+    EXPECT_TRUE(clk_cntl.clk0_en());
+    EXPECT_EQ(0u, clk_cntl.clk0_div());
+    EXPECT_EQ(CalculateClockMux(true, S905D2_GP0, 1), clk_cntl.clk0_mux());
     EXPECT_EQ(ZX_OK, reset_mock.VerifyAll());
   }
 
-  fdf_testing::ScopedGlobalLogger logger_;
+  void TestInitClockMissingGrant() {
+    ASSERT_NO_FATAL_FAILURE(InitHiuRegisters());
 
+    mock_registers::MockRegisters reset_mock(loop_.dispatcher());
+    reset_mock.SetMask<uint32_t>(aml_gpu_.gpu_block_->reset0_mask_offset,
+                                 aml_registers::MALI_RESET0_MASK);
+    ASSERT_NO_FATAL_FAILURE(InitResetRegisters(reset_mock));
+    reset_mock.ExpectWrite<uint32_t>(aml_gpu_.gpu_block_->reset0_mask_offset,
+                                     aml_registers::MALI_RESET0_MASK, 0);
+
+    EXPECT_EQ(ZX_ERR_OUT_OF_RANGE, aml_gpu_.InitClock().status_value());
+    EXPECT_EQ(ZX_OK, reset_mock.VerifyAll());
+  }
+
+  void TestInitialClkFreqStartsEnabled() {
+    // Pre-seed clk0 as enabled on division 1 of FCLK_DIV3, final mux selecting clk0.
+    uint32_t initial_val = CalculateClockMux(true, S905D2_FCLK_DIV3, 1);
+    hiu_fake_.SetRegister(aml_registers::HHI_MALI_CLK_CNTL_OFFSET, initial_val);
+    ASSERT_NO_FATAL_FAILURE(InitHiuRegisters());
+
+    // Initial clock source 1 should switch glitch-free onto clk1.
+    ASSERT_EQ(ZX_OK, aml_gpu_.SetInitialClkFreqSource(1).status_value());
+    auto clk_cntl =
+        HhiMaliClkCntl::Get(s905d2_gpu_blocks.hhi_clock_cntl_offset)
+            .FromValue(hiu_fake_.GetRegister<uint32_t>(aml_registers::HHI_MALI_CLK_CNTL_OFFSET));
+    // Final mux should now select clk1.
+    EXPECT_TRUE(clk_cntl.final_mux_sel());
+    EXPECT_EQ(S905D2_FCLK_DIV5, clk_cntl.clk1_sel());
+    EXPECT_TRUE(clk_cntl.clk1_en());
+    EXPECT_EQ(0u, clk_cntl.clk1_div());
+    EXPECT_EQ(CalculateClockMux(true, S905D2_FCLK_DIV5, 1), clk_cntl.clk1_mux());
+  }
+
+  void TestHiuWriteError() {
+    ASSERT_NO_FATAL_FAILURE(InitHiuRegisters());
+
+    hiu_fake_.InjectNextWriteError(ZX_ERR_IO);
+    EXPECT_EQ(ZX_ERR_IO, aml_gpu_.SetClkFreqSource(1).status_value());
+  }
+
+  fdf_testing::ScopedGlobalLogger logger_;
+  async::Loop loop_{&kAsyncLoopConfigNeverAttachToThread};
+  fake_registers::FakeRegisters hiu_fake_{loop_.dispatcher()};
   aml_gpu::AmlGpu aml_gpu_;
 };
 }  // namespace aml_gpu
 
+namespace {
+
 TEST(AmlGpu, SetClkFreq) { aml_gpu::TestAmlGpu().TestSetClkFreq(); }
 
 TEST(AmlGpu, InitialClkFreq) { aml_gpu::TestAmlGpu().TestInitialClkFreq(); }
+
+TEST(AmlGpu, InitClockMissingGrant) { aml_gpu::TestAmlGpu().TestInitClockMissingGrant(); }
+
+TEST(AmlGpu, InitialClkFreqStartsEnabled) {
+  aml_gpu::TestAmlGpu().TestInitialClkFreqStartsEnabled();
+}
+
+TEST(AmlGpu, HiuWriteError) { aml_gpu::TestAmlGpu().TestHiuWriteError(); }
+
+}  // namespace

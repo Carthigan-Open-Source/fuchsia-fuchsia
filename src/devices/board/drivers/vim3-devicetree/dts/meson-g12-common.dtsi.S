@@ -387,12 +387,12 @@
 		/*
 		 * Registers:
 		 * - MALI GPU: 0xffe40000
-		 * - HUI:      0xff63c000
 		 */
 		aml_gpu: gpu@ffe40000 {
 			compatible = "amlogic,gpu";
-			reg = <0x0 0xffe40000 0x0 0x40000>, <0x0 0xff63c000 0x0 0x2000>;
-			registers = <&reset A311D_RESET0_MASK 4 0x0 0x100000>, <&reset A311D_RESET0_LEVEL 4 0x0 0x100000>, <&reset A311D_RESET2_MASK 4 0x0 0x4000>, <&reset A311D_RESET2_LEVEL 4 0x0 0x4000>;
+			reg = <0x0 0xffe40000 0x0 0x40000>;
+			registers = <&reset A311D_RESET0_MASK 4 0x0 0x100000>, <&reset A311D_RESET0_LEVEL 4 0x0 0x100000>, <&reset A311D_RESET2_MASK 4 0x0 0x4000>, <&reset A311D_RESET2_LEVEL 4 0x0 0x4000>, <&hiu_registers 0x1b0 4 0x0 0x8fff0fff>;
+			register-names = "register-reset", "register-reset", "register-reset", "register-reset", "register-hiu";
 			#address-cells = <2>;
 			#size-cells = <2>;
 			ranges = <0x0 0x0 0x0 0xffe40000 0x0 0x40000>;

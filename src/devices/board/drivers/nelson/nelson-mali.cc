@@ -26,10 +26,6 @@ static const std::vector<fpbus::Mmio> aml_gpu_mmios{
         .base = S905D3_MALI_BASE,
         .length = S905D3_MALI_LENGTH,
     }},
-    {{
-        .base = S905D3_HIU_BASE,
-        .length = S905D3_HIU_LENGTH,
-    }},
 };
 
 static const std::vector<fpbus::Mmio> mali_mmios{
@@ -117,6 +113,19 @@ zx_status_t Nelson::MaliInit() {
                 fdf::MakeProperty2(bind_fuchsia::NAME, "register-reset"),
             },
     }};
+    auto aml_gpu_register_hiu_node = fuchsia_driver_framework::ParentSpec2{{
+        .bind_rules =
+            {
+                fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE,
+                                        "fuchsia.hardware.registers.Service"),
+                fdf::MakeAcceptBindRule(bind_fuchsia::NAME, aml_registers::REGISTER_MALI_HIU),
+            },
+        .properties =
+            {
+                fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+                fdf::MakeProperty2(bind_fuchsia::NAME, "register-hiu"),
+            },
+    }};
     auto aml_gpu_clock_node = fuchsia_driver_framework::ParentSpec2{{
         .bind_rules =
             {
@@ -130,8 +139,8 @@ zx_status_t Nelson::MaliInit() {
             },
     }};
 
-    auto parents = std::vector<fuchsia_driver_framework::ParentSpec2>{aml_gpu_register_reset_node,
-                                                                      aml_gpu_clock_node};
+    auto parents = std::vector<fuchsia_driver_framework::ParentSpec2>{
+        aml_gpu_register_reset_node, aml_gpu_register_hiu_node, aml_gpu_clock_node};
 
     auto composite_node_spec =
         fuchsia_driver_framework::CompositeNodeSpec({.name = "aml_gpu", .parents2 = parents});

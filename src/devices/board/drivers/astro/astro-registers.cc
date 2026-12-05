@@ -83,6 +83,17 @@ static const fidl_metadata::registers::Register<uint32_t> kRegisters[]{
             },
         },
     },
+    {
+        .name = aml_registers::REGISTER_MALI_HIU,
+        .mmio_id = HIU_MMIO,
+        .masks =
+            {
+                {
+                    .value = aml_registers::MALI_HIU_CLK_CNTL_MASK,
+                    .mmio_offset = aml_registers::HHI_MALI_CLK_CNTL_OFFSET,
+                },
+            },
+    },
 };
 
 }  // namespace

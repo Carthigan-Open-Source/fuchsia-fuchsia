@@ -771,11 +771,6 @@ platform_bus_nodes {
         length = 0x40000
         name = "mali"
       }
-      mmio {
-        base = 0xff63c000
-        length = 0x2000
-        name = "hiu"
-      }
     }
     property { fuchsia.COMPATIBLE = "amlogic,gpu" }
   }
@@ -1211,6 +1206,12 @@ platform_bus_nodes {
       id = "fuchsia.hardware.registers.Metadata"
       data {
         provider = 0
+        registers[].mmio_id = 0
+        registers[].masks[].offset = 432
+        registers[].masks[].size = 4
+        registers[].masks[].mask = 2415857663
+        registers[].id = 454514060
+        registers[].name = "gpu-ffe40000"
         registers[].mmio_id = 0
         registers[].masks[].offset = 268
         registers[].masks[].size = 4
@@ -2013,6 +2014,16 @@ composite_node_specs {
       properties {
         property { fuchsia.Service = "fuchsia.hardware.registers.Service" }
         property { fuchsia.NAME = "register-reset" }
+      }
+    }
+    parent {
+      bind_rules {
+        Accept(fuchsia.Service, ["fuchsia.hardware.registers.Service"])
+        Accept(fuchsia.ID, [454514060])
+      }
+      properties {
+        property { fuchsia.Service = "fuchsia.hardware.registers.Service" }
+        property { fuchsia.NAME = "register-hiu" }
       }
     }
   }

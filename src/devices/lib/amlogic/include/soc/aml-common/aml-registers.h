@@ -19,6 +19,7 @@ inline constexpr char REGISTER_SPICC1_RESET[] = "spicc1_reset";
 inline constexpr char REGISTER_USB_PHY_FACTORY[] = "usb_phy_factory";
 inline constexpr char REGISTER_USB_PHY_POWER[] = "usb_phy_power";
 inline constexpr char REGISTER_NNA_MEMORY_PD[] = "nna_memory_pd";
+inline constexpr char REGISTER_MALI_HIU[] = "mali_hiu";
 
 // REGISTER_USB_PHY_V2_RESET constants
 constexpr uint32_t USB_RESET1_REGISTER_UNKNOWN_1_MASK = 0x4;
@@ -50,6 +51,10 @@ constexpr uint32_t NNA_MEM_PD_MASK = 0xFFFF'FFFF;
 // REGISTER_MALI_RESET constants
 constexpr uint32_t MALI_RESET0_MASK = 0x100000;
 constexpr uint32_t MALI_RESET2_MASK = 0x4000;
+
+// REGISTER_MALI_HIU constants
+constexpr uint32_t HHI_MALI_CLK_CNTL_OFFSET = 0x6cu << 2u;
+constexpr uint32_t MALI_HIU_CLK_CNTL_MASK = 0x8fff'0fff;
 
 // REGISTER_ISP_RESET constants
 constexpr uint32_t ISP_RESET4_MASK = 0x2;
