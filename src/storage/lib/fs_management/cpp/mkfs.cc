@@ -65,13 +65,4 @@ zx_status_t Mkfs(fidl::ClientEnd<fuchsia_storage_block::Block> device, FsCompone
   return MkfsComponentFs(*exposed_dir, std::move(device), options).status_value();
 }
 
-__EXPORT
-zx_status_t Mkfs(const char* device_path, FsComponent& component, const MkfsOptions& options) {
-  zx::result device = component::Connect<fuchsia_storage_block::Block>(device_path);
-  if (device.is_error()) {
-    return device.status_value();
-  }
-  return Mkfs(std::move(*device), component, options);
-}
-
 }  // namespace fs_management

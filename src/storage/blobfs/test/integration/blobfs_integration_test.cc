@@ -512,9 +512,9 @@ TEST_P(BlobfsIntegrationTest, ReadOnly) {
   ASSERT_NE(blob_creator().Create(blob2.digest()).status_value(), ZX_OK);
 }
 
-void OpenBlockDevice(const std::string& path,
+void OpenBlockDevice(const fs_test::TestFilesystem& fs,
                      std::unique_ptr<block_client::RemoteBlockDevice>* block_device) {
-  zx::result channel = component::Connect<fuchsia_storage_block::Block>(path);
+  zx::result channel = fs.ConnectBlock();
   ASSERT_TRUE(channel.is_ok()) << channel.status_string();
   zx::result device = block_client::RemoteBlockDevice::Create(std::move(channel.value()));
   ASSERT_TRUE(device.is_ok()) << device.status_string();
@@ -551,7 +551,7 @@ TEST_P(BlobfsIntegrationTest, BlobLargerThanAvailableSpaceTest) {
 void GetSliceRange(const BlobfsWithFvmTest& test, const std::vector<uint64_t>& slices,
                    std::vector<SliceRange>* ranges) {
   std::unique_ptr<block_client::RemoteBlockDevice> block_device;
-  ASSERT_NO_FATAL_FAILURE(OpenBlockDevice(test.fs().DevicePath().value(), &block_device));
+  ASSERT_NO_FATAL_FAILURE(OpenBlockDevice(test.fs(), &block_device));
 
   size_t ranges_count;
   SliceRange range_array[fuchsia_storage_block::wire::kMaxSliceRequests];
@@ -593,15 +593,15 @@ TEST_F(BlobfsWithFvmTest, ResizePartition) {
   EXPECT_GT(slices[1].count, old_slices[1].count);
 }
 
-void FvmShrink(const std::string& path, uint64_t offset, uint64_t length) {
+void FvmShrink(const fs_test::TestFilesystem& fs, uint64_t offset, uint64_t length) {
   std::unique_ptr<block_client::RemoteBlockDevice> block_device;
-  ASSERT_NO_FATAL_FAILURE(OpenBlockDevice(path, &block_device));
+  ASSERT_NO_FATAL_FAILURE(OpenBlockDevice(fs, &block_device));
   ASSERT_OK(block_device->VolumeShrink(offset, length));
 }
 
-void FvmExtend(const std::string& path, uint64_t offset, uint64_t length) {
+void FvmExtend(const fs_test::TestFilesystem& fs, uint64_t offset, uint64_t length) {
   std::unique_ptr<block_client::RemoteBlockDevice> block_device;
-  ASSERT_NO_FATAL_FAILURE(OpenBlockDevice(path, &block_device));
+  ASSERT_NO_FATAL_FAILURE(OpenBlockDevice(fs, &block_device));
   ASSERT_OK(block_device->VolumeExtend(offset, length));
 }
 
@@ -616,12 +616,12 @@ TEST_F(BlobfsWithFvmTest, CorruptAtMount) {
   ASSERT_EQ(slices.size(), 1ul);
   uint64_t len = slices[0].count;
   ASSERT_GT(len, 0ul);
-  ASSERT_NO_FATAL_FAILURE(FvmShrink(fs().DevicePath().value(), offset + len - 1, 1));
+  ASSERT_NO_FATAL_FAILURE(FvmShrink(fs(), offset + len - 1, 1));
 
   ASSERT_NE(fs().Mount().status_value(), ZX_OK);
 
   // Grow slice count with one extra slice.
-  ASSERT_NO_FATAL_FAILURE(FvmExtend(fs().DevicePath().value(), offset + len - 1, 2));
+  ASSERT_NO_FATAL_FAILURE(FvmExtend(fs(), offset + len - 1, 2));
 
   EXPECT_OK(fs().Mount());
   EXPECT_OK(fs().Unmount());

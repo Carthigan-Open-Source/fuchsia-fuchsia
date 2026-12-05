@@ -90,7 +90,9 @@ zx::result<> TestFilesystem::Unmount() {
 
 zx::result<> TestFilesystem::Fsck() { return filesystem_->Fsck(); }
 
-zx::result<std::string> TestFilesystem::DevicePath() const { return filesystem_->DevicePath(); }
+zx::result<fidl::ClientEnd<fuchsia_storage_block::Block>> TestFilesystem::ConnectBlock() const {
+  return filesystem_->ConnectBlock();
+}
 
 zx::result<fuchsia_io::wire::FilesystemInfo> TestFilesystem::GetFsInfo() const {
   fbl::unique_fd root_fd = fbl::unique_fd(open(mount_path().c_str(), O_RDONLY | O_DIRECTORY));

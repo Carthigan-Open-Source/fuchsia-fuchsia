@@ -129,11 +129,7 @@ class MinfsFvmTest : public BaseFilesystemTest {
 
   // Returns the GUID associated with the minfs partition inside FVM.
   zx::result<fuchsia_storage_block::wire::Guid> GetMinfsPartitionGuid() {
-    zx::result<std::string> device_path = fs().DevicePath();
-    if (device_path.is_error()) {
-      return device_path.take_error();
-    }
-    zx::result partition = component::Connect<fuchsia_storage_block::Block>(device_path.value());
+    zx::result partition = fs().ConnectBlock();
     if (partition.is_error()) {
       return partition.take_error();
     }
@@ -147,11 +143,7 @@ class MinfsFvmTest : public BaseFilesystemTest {
   }
 
   zx::result<fuchsia_storage_block::wire::VolumeManagerInfo> GetVolumeManagerInfo() {
-    zx::result<std::string> device_path = fs().DevicePath();
-    if (device_path.is_error()) {
-      return device_path.take_error();
-    }
-    zx::result volume = component::Connect<fuchsia_storage_block::Block>(device_path.value());
+    zx::result volume = fs().ConnectBlock();
     if (volume.is_error()) {
       return volume.take_error();
     }

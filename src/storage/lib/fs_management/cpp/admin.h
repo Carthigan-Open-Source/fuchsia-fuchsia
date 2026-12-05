@@ -6,6 +6,7 @@
 #define SRC_STORAGE_LIB_FS_MANAGEMENT_CPP_ADMIN_H_
 
 #include <fidl/fuchsia.io/cpp/wire.h>
+#include <fidl/fuchsia.storage.block/cpp/wire.h>
 #include <lib/fidl/cpp/wire/channel.h>
 #include <lib/zx/channel.h>
 #include <zircon/types.h>
@@ -25,12 +26,12 @@ inline constexpr std::string_view kPathFactory = "/factory";
 inline constexpr std::string_view kPathVolume = "/volume";
 
 // Format the provided device with a requested disk format.
-zx_status_t Mkfs(const char* device_path, FsComponent& component, const MkfsOptions& options);
-zx_status_t Mkfs(fidl::ClientEnd<fuchsia_storage_block::Block>, FsComponent& component,
+zx_status_t Mkfs(fidl::ClientEnd<fuchsia_storage_block::Block> device, FsComponent& component,
                  const MkfsOptions& options);
 
 // Check and repair a device with a requested disk format.
-zx_status_t Fsck(std::string_view device_path, FsComponent& component, const FsckOptions& options);
+zx_status_t Fsck(fidl::ClientEnd<fuchsia_storage_block::Block> device, FsComponent& component,
+                 const FsckOptions& options);
 
 // Get a connection to the root of the filesystem, given a filesystem outgoing directory.
 zx::result<fidl::ClientEnd<fuchsia_io::Directory>> FsRootHandle(

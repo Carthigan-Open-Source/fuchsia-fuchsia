@@ -30,18 +30,14 @@ namespace fs_management {
 namespace {
 
 zx::result<> FsckComponentFs(fidl::UnownedClientEnd<fuchsia_io::Directory> exposed_dir,
-                             std::string_view device_path, const FsckOptions& options) {
-  std::string device_path_str(device_path);
-  auto device = component::Connect<fuchsia_storage_block::Block>(device_path);
-  if (device.is_error())
-    return device.take_error();
-
+                             fidl::ClientEnd<fuchsia_storage_block::Block> device,
+                             const FsckOptions& options) {
   auto startup_client_end = component::ConnectAt<fuchsia_fs_startup::Startup>(exposed_dir);
   if (startup_client_end.is_error())
     return startup_client_end.take_error();
   fidl::WireSyncClient startup_client{std::move(*startup_client_end)};
 
-  auto res = startup_client->Check(std::move(*device), options.as_check_options());
+  auto res = startup_client->Check(std::move(device), options.as_check_options());
   if (!res.ok())
     return zx::error(res.status());
   if (res->is_error())
@@ -53,12 +49,13 @@ zx::result<> FsckComponentFs(fidl::UnownedClientEnd<fuchsia_io::Directory> expos
 }  // namespace
 
 __EXPORT
-zx_status_t Fsck(std::string_view device_path, FsComponent& component, const FsckOptions& options) {
+zx_status_t Fsck(fidl::ClientEnd<fuchsia_storage_block::Block> device, FsComponent& component,
+                 const FsckOptions& options) {
   auto exposed_dir = component.Connect();
   if (exposed_dir.is_error()) {
     return exposed_dir.status_value();
   }
-  return FsckComponentFs(*exposed_dir, device_path, options).status_value();
+  return FsckComponentFs(*exposed_dir, std::move(device), options).status_value();
 }
 
 }  // namespace fs_management

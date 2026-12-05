@@ -15,7 +15,6 @@
 #include <lib/component/incoming/cpp/directory_watcher.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/component/incoming/cpp/service_member_watcher.h>
-#include <lib/device-watcher/cpp/device-watcher.h>
 #include <lib/fdio/namespace.h>
 #include <lib/fidl/cpp/wire/arena.h>
 #include <lib/fidl/cpp/wire/channel.h>
@@ -63,9 +62,8 @@ namespace {
 /// Amount of time to wait for a given device to be available.
 constexpr zx::duration kDeviceWaitTime = zx::sec(30);
 
-// Creates a ram-disk with an optional FVM partition. Returns the ram-disk and the device path.
-zx::result<std::pair<ramdevice_client::Ramdisk, std::string>> CreateRamDisk(
-    const TestFilesystemOptions& options) {
+// Creates a ram-disk.
+zx::result<ramdevice_client::Ramdisk> CreateRamDisk(const TestFilesystemOptions& options) {
   if (options.use_ram_nand) {
     return zx::error(ZX_ERR_NOT_SUPPORTED);
   }
@@ -121,13 +119,12 @@ zx::result<std::pair<ramdevice_client::Ramdisk, std::string>> CreateRamDisk(
     }
   }
 
-  std::string device_path = ramdisk->path();
-  return zx::ok(std::make_pair(std::move(*ramdisk), std::move(device_path)));
+  return zx::ok(std::move(*ramdisk));
 }
 
 // Creates a ram-nand device.  It does not create an FVM partition; that is left to the caller.
-zx::result<std::pair<ramdevice_client::RamNand, std::string>> CreateRamNand(
-    const TestFilesystemOptions& options) {
+zx::result<std::pair<ramdevice_client::RamNand, fidl::ClientEnd<fuchsia_io::Directory>>>
+CreateRamNand(const TestFilesystemOptions& options) {
   uint32_t page_size = options.nand_page_size ? options.nand_page_size : 4096;
   uint32_t pages_per_block = options.nand_pages_per_block ? options.nand_pages_per_block : 64;
   uint32_t oob_size = options.nand_oob_size ? options.nand_oob_size : 8;
@@ -172,15 +169,14 @@ zx::result<std::pair<ramdevice_client::RamNand, std::string>> CreateRamNand(
   std::optional<ramdevice_client::RamNand> ram_nand;
   fuchsia_hardware_nand::wire::RamNandInfo config = {
       .vmo = std::move(vmo),
-      .nand_info =
-          {
-              .page_size = static_cast<uint32_t>(page_size),
-              .pages_per_block = static_cast<uint32_t>(pages_per_block),
-              .num_blocks = block_count,
-              .ecc_bits = 8,
-              .oob_size = static_cast<uint32_t>(oob_size),
-              .nand_class = fuchsia_hardware_nand::wire::Class::kFtl,
-          },
+      .nand_info = {
+          .page_size = static_cast<uint32_t>(page_size),
+          .pages_per_block = static_cast<uint32_t>(pages_per_block),
+          .num_blocks = block_count,
+          .ecc_bits = 8,
+          .oob_size = static_cast<uint32_t>(oob_size),
+          .nand_class = fuchsia_hardware_nand::wire::Class::kFtl,
+      },
       .fail_after = options.fail_after,
       .wear_vmo = std::move(wear_vmo),
   };
@@ -201,11 +197,25 @@ zx::result<std::pair<ramdevice_client::RamNand, std::string>> CreateRamNand(
   if (result.is_error()) {
     return result.take_error();
   }
-  std::string ftl_path = std::string("/svc/") + kServiceName + "/" + result.value() + "/volume";
-  return zx::ok(std::make_pair(*std::move(ram_nand), std::move(ftl_path)));
+  zx::result ftl_dir = component::OpenDirectoryAt(svc_root.value().borrow(),
+                                                  std::string(kServiceName) + "/" + result.value());
+  if (ftl_dir.is_error()) {
+    return ftl_dir.take_error();
+  }
+  return zx::ok(std::make_pair(*std::move(ram_nand), *std::move(ftl_dir)));
 }
 
 }  // namespace
+
+zx::result<fidl::ClientEnd<fuchsia_storage_block::Block>> RamDevice::ConnectBlock() const {
+  if (fvm_partition_) {
+    return fvm_partition_->Connect();
+  }
+  if (const auto* ram_disk = std::get_if<ramdevice_client::Ramdisk>(&device_)) {
+    return ram_disk->ConnectBlock();
+  }
+  return component::ConnectAt<fuchsia_storage_block::Block>(ftl_dir_, "volume");
+}
 
 std::string StripTrailingSlash(const std::string& in) {
   if (!in.empty() && in.back() == '/') {
@@ -236,30 +246,37 @@ zx::result<RamDevice> CreateRamDevice(const TestFilesystemOptions& options) {
     if (ram_nand_or.is_error()) {
       return ram_nand_or.take_error();
     }
-    auto [ram_nand, nand_device_path] = std::move(ram_nand_or).value();
-    ram_device.emplace(std::move(ram_nand), nand_device_path);
+    auto [ram_nand, ftl_dir] = std::move(ram_nand_or).value();
+    ram_device.emplace(std::move(ram_nand), std::move(ftl_dir));
   } else {
     auto ram_disk_or = CreateRamDisk(options);
     if (ram_disk_or.is_error()) {
       return ram_disk_or.take_error();
     }
-    auto [device, ram_disk_path] = std::move(ram_disk_or).value();
-    ram_device.emplace(std::move(device), ram_disk_path);
+    ram_device.emplace(std::move(ram_disk_or).value());
   }
 
   // Create an FVM partition if requested.
   if (options.use_existing_fvm) {
+    zx::result block = ram_device->ConnectBlock();
+    if (block.is_error()) {
+      return block.take_error();
+    }
     storage::FvmOptions fvm_options = {.initial_fvm_slice_count = options.initial_fvm_slice_count};
-    auto fvm_partition = storage::OpenFvmPartition(ram_device->path(), fvm_options.name);
+    auto fvm_partition = storage::OpenFvmPartition(*std::move(block), fvm_options.name);
     if (fvm_partition.is_error()) {
       return fvm_partition.take_error();
     }
 
     ram_device->set_fvm_partition(*std::move(fvm_partition));
   } else if (options.use_fvm) {
+    zx::result block = ram_device->ConnectBlock();
+    if (block.is_error()) {
+      return block.take_error();
+    }
     storage::FvmOptions fvm_options = {.initial_fvm_slice_count = options.initial_fvm_slice_count};
     auto fvm_partition = storage::CreateFvmPartition(
-        ram_device->path(), static_cast<int>(options.fvm_slice_size), fvm_options);
+        *std::move(block), static_cast<size_t>(options.fvm_slice_size), fvm_options);
     if (fvm_partition.is_error()) {
       return fvm_partition.take_error();
     }
@@ -287,17 +304,21 @@ zx::result<RamDevice> CreateRamDevice(const TestFilesystemOptions& options) {
   return zx::ok(*std::move(ram_device));
 }
 
-zx::result<> FsFormat(const std::string& device_path, fs_management::FsComponent& component,
+zx::result<> FsFormat(const RamDevice& device, fs_management::FsComponent& component,
                       const fs_management::MkfsOptions& options, bool create_default_volume) {
   zx::result<> status;
   if (create_default_volume) {
     zx::result crypt_client = InitializeCryptService();
     if (crypt_client.is_error())
       return crypt_client.take_error();
-    status = fs_management::MkfsWithDefault(device_path.c_str(), component, options,
-                                            *std::move(crypt_client));
+    status = fs_management::MkfsWithDefault([&device] { return device.ConnectBlock(); }, component,
+                                            options, *std::move(crypt_client));
   } else {
-    status = zx::make_result(fs_management::Mkfs(device_path.c_str(), component, options));
+    zx::result block = device.ConnectBlock();
+    if (block.is_error()) {
+      return block.take_error();
+    }
+    status = zx::make_result(fs_management::Mkfs(*std::move(block), component, options));
   }
   if (status.is_error()) {
     std::cout << "Could not format file system: " << status.status_string() << std::endl;
@@ -308,15 +329,8 @@ zx::result<> FsFormat(const std::string& device_path, fs_management::FsComponent
 
 zx::result<std::pair<std::unique_ptr<fs_management::SingleVolumeFilesystemInterface>,
                      fs_management::NamespaceBinding>>
-FsMount(const std::string& device_path, const std::string& mount_path,
+FsMount(const RamDevice& device, const std::string& mount_path,
         fs_management::FsComponent& component, const fs_management::MountOptions& options) {
-  zx::result device = component::Connect<fuchsia_storage_block::Block>(device_path);
-  if (device.is_error()) {
-    std::cout << "Could not open device: " << device_path << ": " << device.status_string()
-              << std::endl;
-    return device.take_error();
-  }
-
   // Uncomment the following line to force an fsck at the end of every transaction (where
   // supported).
   // options.fsck_after_every_transaction = true;
@@ -325,10 +339,16 @@ FsMount(const std::string& device_path, const std::string& mount_path,
     std::cout << "Could not mount file system: " << error.status_string() << std::endl;
   };
 
+  zx::result block = device.ConnectBlock();
+  if (block.is_error()) {
+    LogMountError(block);
+    return block.take_error();
+  }
+
   std::unique_ptr<fs_management::SingleVolumeFilesystemInterface> fs;
   if (component.is_multi_volume()) {
-    auto result = fs_management::MountMultiVolumeWithDefault(std::move(device.value()), component,
-                                                             options, kDefaultVolumeName);
+    auto result = fs_management::MountMultiVolumeWithDefault(*std::move(block), component, options,
+                                                             kDefaultVolumeName);
     if (result.is_error()) {
       LogMountError(result);
       return result.take_error();
@@ -336,7 +356,7 @@ FsMount(const std::string& device_path, const std::string& mount_path,
     fs = std::make_unique<fs_management::StartedSingleVolumeMultiVolumeFilesystem>(
         std::move(*result));
   } else {
-    auto result = fs_management::Mount(std::move(device.value()), component, options);
+    auto result = fs_management::Mount(*std::move(block), component, options);
     if (result.is_error()) {
       LogMountError(result);
       return result.take_error();
@@ -370,34 +390,30 @@ zx::result<RamDevice> OpenRamDevice(const TestFilesystemOptions& options) {
     if (ram_nand_or.is_error()) {
       return ram_nand_or.take_error();
     }
-    auto [ram_nand, ftl_device_path] = std::move(ram_nand_or).value();
-    ram_device.emplace(std::move(ram_nand), std::move(ftl_device_path));
+    auto [ram_nand, ftl_dir] = std::move(ram_nand_or).value();
+    ram_device.emplace(std::move(ram_nand), std::move(ftl_dir));
   } else {
     auto ram_disk_or = CreateRamDisk(options);
     if (ram_disk_or.is_error()) {
       std::cout << "Unable to create ram-disk" << std::endl;
+      return ram_disk_or.take_error();
     }
 
-    auto [device, ram_disk_path] = std::move(ram_disk_or).value();
-    ram_device.emplace(std::move(device), std::move(ram_disk_path));
+    ram_device.emplace(std::move(ram_disk_or).value());
   }
 
   if (options.use_fvm) {
+    zx::result block = ram_device->ConnectBlock();
+    if (block.is_error()) {
+      return block.take_error();
+    }
     // Now bind FVM to it.
-    zx::result fvm_partition = storage::OpenFvmPartition(ram_device->path());
+    zx::result fvm_partition = storage::OpenFvmPartition(*std::move(block));
     if (fvm_partition.is_error()) {
       std::cout << "Unable to bind FVM: " << fvm_partition.status_string() << std::endl;
       return fvm_partition.take_error();
     }
     ram_device->set_fvm_partition(*std::move(fvm_partition));
-  }
-
-  if (zx::result channel =
-          device_watcher::RecursiveWaitForFile(ram_device->path().c_str(), kDeviceWaitTime);
-      channel.is_error()) {
-    std::cout << "Failed waiting for " << ram_device->path()
-              << " to appear: " << channel.status_string() << std::endl;
-    return channel.take_error();
   }
 
   return zx::ok(*std::move(ram_device));
@@ -530,13 +546,13 @@ class BlobfsInstance : public FilesystemInstance {
     mkfs_options.deprecated_padded_blobfs_format =
         options.blob_layout_format == blobfs::BlobLayoutFormat::kDeprecatedPaddedMerkleTreeAtStart;
     mkfs_options.num_inodes = options.num_inodes;
-    return FsFormat(device_.path(), component_, mkfs_options,
+    return FsFormat(device_, component_, mkfs_options,
                     /*create_default_volume=*/false);
   }
 
   zx::result<> Mount(const std::string& mount_path,
                      const fs_management::MountOptions& options) override {
-    auto res = FsMount(device_.path(), mount_path, component_, options);
+    auto res = FsMount(device_, mount_path, component_, options);
     if (res.is_error()) {
       // We can't reuse the component in the face of errors.
       component_ = fs_management::FsComponent::FromDiskFormat(fs_management::kDiskFormatBlobfs);
@@ -561,7 +577,11 @@ class BlobfsInstance : public FilesystemInstance {
         .always_modify = false,
         .force = true,
     };
-    return zx::make_result(fs_management::Fsck(device_.path(), component_, options));
+    zx::result block = device_.ConnectBlock();
+    if (block.is_error()) {
+      return block.take_error();
+    }
+    return zx::make_result(fs_management::Fsck(*std::move(block), component_, options));
   }
 
   RamDevice* GetRamDevice() override { return &device_; }

@@ -82,14 +82,12 @@ class JsonInstance : public FilesystemInstance {
   zx::result<> Format(const TestFilesystemOptions& options) override {
     fs_management::MkfsOptions mkfs_options;
     mkfs_options.sectors_per_cluster = filesystem_.sectors_per_cluster();
-    return FsFormat(device_.path(), component_, mkfs_options,
-                    filesystem_.GetTraits().is_multi_volume);
+    return FsFormat(device_, component_, mkfs_options, filesystem_.GetTraits().is_multi_volume);
   }
 
   zx::result<> Mount(const std::string& mount_path,
                      const fs_management::MountOptions& options) override {
-    fs_management::MountOptions mount_options = options;
-    auto fs = FsMount(device_.path(), mount_path, component_, mount_options);
+    auto fs = FsMount(device_, mount_path, component_, options);
     if (fs.is_error()) {
       // We can't reuse the component in the face of errors.
       component_ = GetComponent(filesystem_);
@@ -115,7 +113,12 @@ class JsonInstance : public FilesystemInstance {
         .force = true,
     };
 
-    auto status = zx::make_result(fs_management::Fsck(device_.path().c_str(), component_, options));
+    zx::result fsck_device = device_.ConnectBlock();
+    if (fsck_device.is_error()) {
+      return fsck_device.take_error();
+    }
+    auto status =
+        zx::make_result(fs_management::Fsck(*std::move(fsck_device), component_, options));
     if (status.is_error()) {
       return status.take_error();
     }
@@ -127,7 +130,7 @@ class JsonInstance : public FilesystemInstance {
     if (filesystem_.GetTraits().uses_crypt) {
       mount_options.crypt_client = InitializeCryptService;
     }
-    zx::result device = component::Connect<fuchsia_storage_block::Block>(device_.path());
+    zx::result device = device_.ConnectBlock();
     if (device.is_error()) {
       return device.take_error();
     }

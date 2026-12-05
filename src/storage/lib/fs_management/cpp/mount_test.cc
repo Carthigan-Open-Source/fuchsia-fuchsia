@@ -62,10 +62,14 @@ class RamdiskTestFixture : public testing::Test {
     ramdisk_ = std::move(*ramdisk);
 
     auto component = FsComponent::FromDiskFormat(kDiskFormatMinfs);
-    ASSERT_EQ(Mkfs(ramdisk_path().c_str(), component, {}), ZX_OK);
+    zx::result device = ConnectBlock();
+    ASSERT_EQ(device.status_value(), ZX_OK);
+    ASSERT_EQ(Mkfs(*std::move(device), component, {}), ZX_OK);
   }
 
-  std::string ramdisk_path() const { return ramdisk_.path(); }
+  zx::result<fidl::ClientEnd<fuchsia_storage_block::Block>> ConnectBlock() const {
+    return ramdisk_.ConnectBlock();
+  }
 
   struct MountResult {
     FsComponent component;
@@ -77,8 +81,7 @@ class RamdiskTestFixture : public testing::Test {
   zx::result<MountResult> MountMinfs(bool read_only) {
     MountOptions options{.readonly = read_only};
 
-    zx::result<fidl::ClientEnd<fuchsia_storage_block::Block>> block_client =
-        component::Connect<fuchsia_storage_block::Block>(ramdisk_path());
+    zx::result block_client = ConnectBlock();
     if (block_client.is_error()) {
       return block_client.take_error();
     }
@@ -133,7 +136,9 @@ TEST_F(MountTest, MountFsck) {
 
   // Fsck shouldn't require any user input for a newly mkfs'd filesystem.
   auto component = FsComponent::FromDiskFormat(kDiskFormatMinfs);
-  ASSERT_EQ(Fsck(ramdisk_path(), component, FsckOptions()), ZX_OK);
+  zx::result device = ConnectBlock();
+  ASSERT_EQ(device.status_value(), ZX_OK);
+  ASSERT_EQ(Fsck(*std::move(device), component, FsckOptions()), ZX_OK);
 }
 
 // Tests that setting read-only on the mount options works as expected.
@@ -239,7 +244,9 @@ void GetPartitionSliceCount(fidl::UnownedClientEnd<fuchsia_storage_block::Block>
 
 class PartitionOverFvmWithRamdiskFixture : public testing::Test {
  public:
-  const char* partition_path() const { return fvm_partition_->path().c_str(); }
+  zx::result<fidl::ClientEnd<fuchsia_storage_block::Block>> ConnectPartition() const {
+    return fvm_partition_->Connect();
+  }
 
  protected:
   static constexpr uint64_t kBlockSize = 512;
@@ -250,8 +257,11 @@ class PartitionOverFvmWithRamdiskFixture : public testing::Test {
     ASSERT_EQ(ramdisk.status_value(), ZX_OK);
     ramdisk_ = std::move(*ramdisk);
 
+    zx::result block = ramdisk_.ConnectBlock();
+    ASSERT_EQ(block.status_value(), ZX_OK);
     uint64_t slice_size = kBlockSize * (2 << 10);
-    auto partition = storage::CreateFvmPartition(ramdisk_.path(), static_cast<size_t>(slice_size));
+    auto partition =
+        storage::CreateFvmPartition(*std::move(block), static_cast<size_t>(slice_size));
     ASSERT_TRUE(partition.is_ok()) << partition.status_string();
     fvm_partition_.emplace(*std::move(partition));
   }
@@ -269,18 +279,24 @@ TEST_F(PartitionOverFvmWithRamdiskCase, MkfsMinfsWithMinFvmSlices) {
   size_t base_slices = 0;
   auto component = fs_management::FsComponent::FromDiskFormat(kDiskFormatMinfs);
   MkfsOptions options;
-  ASSERT_EQ(Mkfs(partition_path(), component, options), ZX_OK);
-  zx::result volume = component::Connect<fuchsia_storage_block::Block>(partition_path());
+  zx::result mkfs_device = ConnectPartition();
+  ASSERT_TRUE(mkfs_device.is_ok()) << mkfs_device.status_string();
+  ASSERT_EQ(Mkfs(*std::move(mkfs_device), component, options), ZX_OK);
+  zx::result volume = ConnectPartition();
   ASSERT_TRUE(volume.is_ok()) << volume.status_string();
   GetPartitionSliceCount(volume.value(), &base_slices);
   options.fvm_data_slices += 10;
 
-  ASSERT_EQ(Mkfs(partition_path(), component, options), ZX_OK);
+  zx::result remkfs_device = ConnectPartition();
+  ASSERT_TRUE(remkfs_device.is_ok()) << remkfs_device.status_string();
+  ASSERT_EQ(Mkfs(*std::move(remkfs_device), component, options), ZX_OK);
   size_t allocated_slices = 0;
   GetPartitionSliceCount(volume.value(), &allocated_slices);
   EXPECT_GE(allocated_slices, base_slices + 10);
 
-  ASSERT_EQ(Fsck(partition_path(), component, FsckOptions()), ZX_OK);
+  zx::result fsck_device = ConnectPartition();
+  ASSERT_TRUE(fsck_device.is_ok()) << fsck_device.status_string();
+  ASSERT_EQ(Fsck(*std::move(fsck_device), component, FsckOptions()), ZX_OK);
 }
 
 TEST(FvmTest, Basic) {

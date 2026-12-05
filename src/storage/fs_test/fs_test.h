@@ -7,6 +7,7 @@
 
 #include <fcntl.h>
 #include <fidl/fuchsia.io/cpp/markers.h>
+#include <fidl/fuchsia.storage.block/cpp/markers.h>
 #include <lib/fidl/cpp/wire/channel.h>
 #include <lib/zx/channel.h>
 #include <lib/zx/result.h>
@@ -45,18 +46,15 @@ class Filesystem;
 // Holds the ram disk or nand and additional required drivers (e.g. FVM).
 class RamDevice {
  public:
-  RamDevice(ramdevice_client::Ramdisk ram_disk, std::string_view path)
-      : device_(std::move(ram_disk)), path_(path) {}
-  RamDevice(ramdevice_client::RamNand ram_nand, std::string_view path)
-      : device_(std::move(ram_nand)), path_(path) {}
+  explicit RamDevice(ramdevice_client::Ramdisk ram_disk) : device_(std::move(ram_disk)) {}
+  RamDevice(ramdevice_client::RamNand ram_nand, fidl::ClientEnd<fuchsia_io::Directory> ftl_dir)
+      : device_(std::move(ram_nand)), ftl_dir_(std::move(ftl_dir)) {}
 
   void set_fvm_partition(storage::FvmPartition fvm_partition) {
-    path_ = fvm_partition.path();
     fvm_partition_ = std::move(fvm_partition);
   }
 
-  void set_path(std::string_view path) { path_ = path; }
-  const std::string& path() const { return path_; }
+  zx::result<fidl::ClientEnd<fuchsia_storage_block::Block>> ConnectBlock() const;
 
   ramdevice_client::Ramdisk* ram_disk() { return std::get_if<ramdevice_client::Ramdisk>(&device_); }
   ramdevice_client::RamNand* ram_nand() { return std::get_if<ramdevice_client::RamNand>(&device_); }
@@ -65,7 +63,7 @@ class RamDevice {
 
  private:
   std::variant<ramdevice_client::Ramdisk, ramdevice_client::RamNand> device_;
-  std::string path_;
+  fidl::ClientEnd<fuchsia_io::Directory> ftl_dir_;
   std::optional<storage::FvmPartition> fvm_partition_;
 };
 
@@ -161,14 +159,13 @@ class [[clang::lto_visibility_public]] FilesystemInstance {
   // disk or nand device plus any additional drivers that might be required (e.g. FVM).
   virtual RamDevice* GetRamDevice() { return nullptr; }
 
-  // Returns path of the device on which the filesystem is created. For filesystem that are not
-  // block device based, like memfs, the function returns an error.
-  virtual zx::result<std::string> DevicePath() {
+  // Connects to the block device on which the filesystem is created. For filesystems that are not
+  // block device based, like memfs, this returns an error.
+  virtual zx::result<fidl::ClientEnd<fuchsia_storage_block::Block>> ConnectBlock() {
     if (RamDevice* device = GetRamDevice(); device) {
-      return zx::ok(std::string(device->path()));
-    } else {
-      return zx::error(ZX_ERR_BAD_STATE);
+      return device->ConnectBlock();
     }
+    return zx::error(ZX_ERR_BAD_STATE);
   }
   virtual ramdevice_client::Ramdisk* GetRamDisk() {
     RamDevice* device = GetRamDevice();
@@ -260,12 +257,12 @@ class FilesystemImplWithDefaultMake : public FilesystemImpl<T> {
 
 // -- Default implementations that use fs-management --
 
-zx::result<> FsFormat(const std::string& device_path, fs_management::FsComponent& component,
+zx::result<> FsFormat(const RamDevice& device, fs_management::FsComponent& component,
                       const fs_management::MkfsOptions& options, bool create_default_volume);
 
 zx::result<std::pair<std::unique_ptr<fs_management::SingleVolumeFilesystemInterface>,
                      fs_management::NamespaceBinding>>
-FsMount(const std::string& device_path, const std::string& mount_path,
+FsMount(const RamDevice& device, const std::string& mount_path,
         fs_management::FsComponent& component, const fs_management::MountOptions& mount_options);
 
 zx::result<RamDevice> OpenRamDevice(const TestFilesystemOptions& options);

@@ -46,7 +46,7 @@ class TestFilesystem {
   // Formats a file system instance.
   zx::result<> Format() { return filesystem_->Format(options_); }
 
-  zx::result<std::string> DevicePath() const;
+  zx::result<fidl::ClientEnd<fuchsia_storage_block::Block>> ConnectBlock() const;
 
   const Filesystem::Traits& GetTraits() const { return options_.filesystem->GetTraits(); }
 

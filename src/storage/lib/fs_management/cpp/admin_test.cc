@@ -81,15 +81,19 @@ class OutgoingDirectoryFixture : public testing::Test {
       if (format_ == kDiskFormatFxfs) {
         zx::result service = fs_test::InitializeCryptService();
         ASSERT_TRUE(service.is_ok());
-        zx::result status =
-            MkfsWithDefault(ramdisk_.path().c_str(), *component_, {}, *std::move(service));
+        zx::result status = MkfsWithDefault([this] { return ramdisk_.ConnectBlock(); }, *component_,
+                                            {}, *std::move(service));
         ASSERT_TRUE(status.is_ok()) << status.status_string();
       } else {
-        ASSERT_EQ(status = Mkfs(ramdisk_.path().c_str(), *component_, {}), ZX_OK)
+        zx::result device = ramdisk_.ConnectBlock();
+        ASSERT_EQ(device.status_value(), ZX_OK);
+        ASSERT_EQ(status = Mkfs(*std::move(device), *component_, {}), ZX_OK)
             << zx_status_get_string(status);
       }
 
-      ASSERT_EQ(status = Fsck(ramdisk_.path().c_str(), *component_, {}), ZX_OK)
+      zx::result fsck_device = ramdisk_.ConnectBlock();
+      ASSERT_EQ(fsck_device.status_value(), ZX_OK);
+      ASSERT_EQ(status = Fsck(*std::move(fsck_device), *component_, {}), ZX_OK)
           << zx_status_get_string(status);
     }
 

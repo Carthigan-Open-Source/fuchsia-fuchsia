@@ -69,6 +69,7 @@ test("minfs-integration") {
     "//src/storage/fs_test",
     "//src/storage/fvm",
     "//src/storage/lib/background_loop",
+    "//src/storage/lib/block_client/cpp",
     "//src/storage/lib/fs_management",
     "//src/storage/minfs",
     "//third_party/googletest:gmock",

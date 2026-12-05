@@ -66,12 +66,13 @@ class MountTestTemplate : public testing::Test {
     ramdisk_ =
         ramdevice_client::Ramdisk::Create(/*block_size=*/512, /*block_count=*/1 << 16).value();
 
-    ramdisk_path_ = ramdisk_.path();
     auto component = fs_management::FsComponent::FromDiskFormat(fs_management::kDiskFormatMinfs);
-    ASSERT_EQ(fs_management::Mkfs(ramdisk_path_.c_str(), component, fs_management::MkfsOptions()),
-              0);
+    zx::result mkfs_channel = ramdisk_.ConnectBlock();
+    ASSERT_TRUE(mkfs_channel.is_ok()) << mkfs_channel.status_string();
+    ASSERT_EQ(
+        fs_management::Mkfs(*std::move(mkfs_channel), component, fs_management::MkfsOptions()), 0);
 
-    zx::result device_channel = component::Connect<fuchsia_storage_block::Block>(ramdisk_path_);
+    zx::result device_channel = ramdisk_.ConnectBlock();
     ASSERT_TRUE(device_channel.is_ok()) << device_channel.status_string();
     zx::result device = block_client::RemoteBlockDevice::Create(std::move(device_channel.value()));
     ASSERT_TRUE(device.is_ok()) << device.status_string();
@@ -87,11 +88,11 @@ class MountTestTemplate : public testing::Test {
   }
 
   void ReadSuperblock(minfs::Superblock* out) {
-    fbl::unique_fd fd(open(ramdisk_path_.c_str(), O_RDONLY));
-    EXPECT_TRUE(fd);
-
-    EXPECT_EQ(pread(fd.get(), out, sizeof(*out), minfs::kSuperblockStart * minfs::kMinfsBlockSize),
-              static_cast<ssize_t>(sizeof(*out)));
+    zx::result device = ramdisk_.ConnectBlock();
+    ASSERT_TRUE(device.is_ok()) << device.status_string();
+    EXPECT_EQ(block_client::SingleReadBytes(*device, out, sizeof(*out),
+                                            minfs::kSuperblockStart * minfs::kMinfsBlockSize),
+              ZX_OK);
   }
 
   void Unmount() {
@@ -108,8 +109,6 @@ class MountTestTemplate : public testing::Test {
   void TearDown() final { Unmount(); }
 
  protected:
-  const char* ramdisk_path() const { return ramdisk_path_.c_str(); }
-
   std::unique_ptr<minfs::Bcache> bcache() { return std::move(bcache_); }
 
   minfs::MountOptions mount_options() const {
@@ -162,7 +161,6 @@ class MountTestTemplate : public testing::Test {
  private:
   bool unmounted_ = false;
   ramdevice_client::Ramdisk ramdisk_;
-  std::string ramdisk_path_;
   std::unique_ptr<minfs::Bcache> bcache_ = nullptr;
   fidl::ClientEnd<fuchsia_io::Directory> root_client_end_;
   fidl::ServerEnd<fuchsia_io::Directory> root_server_end_;

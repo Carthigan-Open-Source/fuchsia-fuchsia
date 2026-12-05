@@ -117,7 +117,9 @@ TEST(FvmSparseImageReaderTest, PartitionsInImagePassFsck) {
 
   // Attempt to fsck minfs.
   {
-    zx::result instance = storage::OpenFvmPartition(ram_disk_or.value().path(), "data");
+    zx::result block = ram_disk_or.value().ConnectBlock();
+    ASSERT_OK(block);
+    zx::result instance = storage::OpenFvmPartition(*std::move(block), "data");
     ASSERT_OK(instance);
 
     // And finally run fsck on the volume.
@@ -128,12 +130,16 @@ TEST(FvmSparseImageReaderTest, PartitionsInImagePassFsck) {
         .force = true,
     };
     auto component = fs_management::FsComponent::FromDiskFormat(fs_management::kDiskFormatMinfs);
-    EXPECT_OK(fs_management::Fsck(instance->path(), component, options));
+    zx::result fsck_device = instance->Connect();
+    ASSERT_OK(fsck_device);
+    EXPECT_OK(fs_management::Fsck(*std::move(fsck_device), component, options));
   }
 
   // Attempt to fsck blobfs.
   {
-    zx::result instance = storage::OpenFvmPartition(ram_disk_or.value().path(), "blobfs");
+    zx::result block = ram_disk_or.value().ConnectBlock();
+    ASSERT_OK(block);
+    zx::result instance = storage::OpenFvmPartition(*std::move(block), "blobfs");
     ASSERT_OK(instance);
 
     // And finally run fsck on the volume.
@@ -144,7 +150,9 @@ TEST(FvmSparseImageReaderTest, PartitionsInImagePassFsck) {
         .force = true,
     };
     auto component = fs_management::FsComponent::FromDiskFormat(fs_management::kDiskFormatBlobfs);
-    EXPECT_OK(fs_management::Fsck(instance->path(), component, options));
+    zx::result fsck_device = instance->Connect();
+    ASSERT_OK(fsck_device);
+    EXPECT_OK(fs_management::Fsck(*std::move(fsck_device), component, options));
   }
 }
 

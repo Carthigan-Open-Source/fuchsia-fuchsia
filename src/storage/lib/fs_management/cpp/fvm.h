@@ -5,22 +5,10 @@
 #ifndef SRC_STORAGE_LIB_FS_MANAGEMENT_CPP_FVM_H_
 #define SRC_STORAGE_LIB_FS_MANAGEMENT_CPP_FVM_H_
 
-#include <fidl/fuchsia.device/cpp/wire.h>
-#include <fidl/fuchsia.io/cpp/wire.h>
 #include <fidl/fuchsia.storage.block/cpp/wire.h>
-#include <lib/zx/result.h>
+#include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <zircon/types.h>
-
-#include <cstdint>
-#include <string_view>
-#include <vector>
-
-#include <fbl/unique_fd.h>
-
-#include "src/lib/uuid/uuid.h"
-#include "src/storage/lib/fs_management/cpp/format.h"
 
 namespace fs_management {
 

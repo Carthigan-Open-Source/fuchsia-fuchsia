@@ -34,8 +34,8 @@ void FsyncFilesystem(fs_test::TestFilesystem& fs) {
   ASSERT_EQ(fsync(fd_mount.get()), 0) << strerror(errno);
 }
 
-void ReadSuperblock(const std::string& device_path, Superblock& superblock) {
-  zx::result device = component::Connect<fuchsia_storage_block::Block>(device_path);
+void ReadSuperblock(const fs_test::TestFilesystem& fs, Superblock& superblock) {
+  zx::result device = fs.ConnectBlock();
   ASSERT_TRUE(device.is_ok()) << device.status_string();
   zx_status_t status =
       block_client::SingleReadBytes(device.value(), &superblock, sizeof(superblock), 0);
@@ -46,11 +46,9 @@ TEST_P(SuperblockTest, CheckDirtyBitOnMount) {
   Superblock info;
 
   ASSERT_NO_FATAL_FAILURE(FsyncFilesystem(fs()));
-  zx::result device_path = fs().DevicePath();
-  ASSERT_TRUE(device_path.is_ok()) << device_path.status_string();
 
   // Check if clean bit is unset.
-  ReadSuperblock(device_path.value(), info);
+  ReadSuperblock(fs(), info);
   ASSERT_EQ(info.flags & kBlobFlagClean, 0u);
 
   // Unmount and check if clean bit is set.
@@ -59,7 +57,7 @@ TEST_P(SuperblockTest, CheckDirtyBitOnMount) {
     ASSERT_TRUE(result.is_ok()) << result.status_string();
   }
 
-  ReadSuperblock(device_path.value(), info);
+  ReadSuperblock(fs(), info);
   ASSERT_EQ(kBlobFlagClean, info.flags & kBlobFlagClean);
 }
 

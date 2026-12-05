@@ -16,6 +16,7 @@
 #include <fbl/unique_fd.h>
 #include <ramdevice-client/ramdisk.h>
 
+#include "src/lib/uuid/uuid.h"
 #include "src/storage/lib/block_server/fake_server.h"
 #include "src/storage/lib/fs_management/cpp/fvm.h"
 #include "src/storage/lib/fs_management/cpp/mount.h"

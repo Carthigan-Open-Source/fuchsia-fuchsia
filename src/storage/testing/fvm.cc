@@ -4,18 +4,9 @@
 
 #include "src/storage/testing/fvm.h"
 
-#include <fcntl.h>
-#include <fidl/fuchsia.device/cpp/wire.h>
 #include <fidl/fuchsia.storage.block/cpp/wire.h>
 #include <lib/component/incoming/cpp/protocol.h>
-#include <lib/device-watcher/cpp/device-watcher.h>
-#include <lib/fdio/cpp/caller.h>
-#include <lib/fdio/directory.h>
-#include <lib/fdio/fdio.h>
 #include <lib/syslog/cpp/macros.h>
-
-#include <fbl/unique_fd.h>
-#include <ramdevice-client/ramdisk.h>
 
 #include "src/storage/lib/fs_management/cpp/format.h"
 #include "src/storage/lib/fs_management/cpp/fvm.h"
@@ -24,14 +15,10 @@ namespace storage {
 namespace {
 
 // If `slice_size` is set, formats the device.
-zx::result<FvmInstance> CreateFvmInstance(const std::string& device_path,
+zx::result<FvmInstance> CreateFvmInstance(fidl::ClientEnd<fuchsia_storage_block::Block> device,
                                           std::optional<size_t> slice_size) {
-  zx::result device = component::Connect<fuchsia_storage_block::Block>(device_path);
-  if (device.is_error()) {
-    return device.take_error();
-  }
   if (slice_size) {
-    if (zx::result status = zx::make_result(fs_management::FvmInit(device.value(), *slice_size));
+    if (zx::result status = zx::make_result(fs_management::FvmInit(device, *slice_size));
         status.is_error()) {
       FX_LOGS(ERROR) << "Could not format disk with FVM";
       return status.take_error();
@@ -41,21 +28,19 @@ zx::result<FvmInstance> CreateFvmInstance(const std::string& device_path,
   // Start the FVM filesystem.
   auto component = fs_management::FsComponent::FromDiskFormat(fs_management::kDiskFormatFvm);
 
-  auto fs = MountMultiVolume(*std::move(device), component, fs_management::MountOptions());
+  auto fs = MountMultiVolume(std::move(device), component, fs_management::MountOptions());
   if (fs.is_error())
     return fs.take_error();
   return zx::ok(FvmInstance(std::move(component), *std::move(fs)));
 }
 
-namespace fio = fuchsia_io;
-
 constexpr std::array<uint8_t, 16> kTestPartGUID = {0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
                                                    0xFF, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
 }  // namespace
 
-zx::result<FvmPartition> OpenFvmPartition(const std::string& device_path,
+zx::result<FvmPartition> OpenFvmPartition(fidl::ClientEnd<fuchsia_storage_block::Block> device,
                                           std::string_view partition_name) {
-  zx::result fvm = CreateFvmInstance(device_path, std::nullopt);
+  zx::result fvm = CreateFvmInstance(std::move(device), std::nullopt);
   if (fvm.is_error()) {
     return fvm.take_error();
   }
@@ -66,30 +51,13 @@ zx::result<FvmPartition> OpenFvmPartition(const std::string& device_path,
     return volume.take_error();
   }
 
-  static std::atomic<int> counter(0);
-  std::string path = "/test-fvm-" + std::to_string(++counter);
-
-  auto [client, server] = fidl::Endpoints<fio::Directory>::Create();
-  if (fidl::OneWayStatus status =
-          fidl::WireCall<fuchsia_io::Directory>(volume->ExportRoot())
-              ->Clone(fidl::ServerEnd<fuchsia_unknown::Cloneable>(server.TakeChannel()));
-      !status.ok()) {
-    return zx::error(status.status());
-  }
-
-  auto binding = fs_management::NamespaceBinding::Create(path.c_str(), std::move(client));
-  if (binding.is_error())
-    return binding.take_error();
-
-  path += "/svc/fuchsia.storage.block.Block";
-
-  return zx::ok(FvmPartition(*std::move(fvm), *std::move(binding), partition_name, path));
+  return zx::ok(FvmPartition(*std::move(fvm), partition_name));
 }
 
-zx::result<FvmPartition> CreateFvmPartition(const std::string& device_path, size_t slice_size,
-                                            const FvmOptions& options) {
+zx::result<FvmPartition> CreateFvmPartition(fidl::ClientEnd<fuchsia_storage_block::Block> device,
+                                            size_t slice_size, const FvmOptions& options) {
   // Format the raw device to support FVM, and bind the FVM driver to it.
-  zx::result fvm = CreateFvmInstance(device_path, slice_size);
+  zx::result fvm = CreateFvmInstance(std::move(device), slice_size);
   if (fvm.is_error()) {
     return fvm.take_error();
   }
@@ -108,24 +76,7 @@ zx::result<FvmPartition> CreateFvmPartition(const std::string& device_path, size
   if (volume.is_error())
     return volume.take_error();
 
-  static std::atomic<int> counter(0);
-  std::string path = "/test-fvm-" + std::to_string(++counter);
-
-  auto [client, server] = fidl::Endpoints<fio::Directory>::Create();
-  if (fidl::OneWayStatus status =
-          fidl::WireCall<fuchsia_io::Directory>(volume->ExportRoot())
-              ->Clone(fidl::ServerEnd<fuchsia_unknown::Cloneable>(server.TakeChannel()));
-      !status.ok()) {
-    return zx::error(status.status());
-  }
-
-  auto binding = fs_management::NamespaceBinding::Create(path.c_str(), std::move(client));
-  if (binding.is_error())
-    return binding.take_error();
-
-  path += "/svc/fuchsia.storage.block.Block";
-
-  return zx::ok(FvmPartition(*std::move(fvm), *std::move(binding), options.name, path));
+  return zx::ok(FvmPartition(*std::move(fvm), options.name));
 }
 
 zx::result<> FvmPartition::SetLimit(uint64_t limit) {
@@ -146,13 +97,13 @@ zx::result<> FvmPartition::SetLimit(uint64_t limit) {
 }
 
 zx::result<fidl::ClientEnd<fuchsia_storage_block::Block>> FvmPartition::Connect() const {
-  auto [client, server] = fidl::Endpoints<fuchsia_storage_block::Block>::Create();
-  if (zx_status_t status =
-          fdio_service_connect(path_.c_str(), std::move(server).TakeHandle().release());
-      status != ZX_OK) {
-    return zx::error(status);
+  const fs_management::MountedVolume* volume = fvm_.fs().GetVolume(partition_name_);
+  if (!volume) {
+    return zx::error(ZX_ERR_NOT_FOUND);
   }
-  return zx::ok(std::move(client));
+  return component::ConnectAt<fuchsia_storage_block::Block>(
+      volume->ExportRoot(),
+      std::string("svc/") + fidl::DiscoverableProtocolName<fuchsia_storage_block::Block>);
 }
 
 }  // namespace storage

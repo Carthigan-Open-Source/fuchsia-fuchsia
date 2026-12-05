@@ -5,24 +5,26 @@
 #include "src/storage/lib/fs_management/cpp/mkfs_with_default.h"
 
 #include <fidl/fuchsia.fxfs/cpp/wire.h>
-#include <lib/component/incoming/cpp/protocol.h>
 
 #include <iostream>
-
-#include <fbl/unique_fd.h>
 
 #include "src/storage/lib/fs_management/cpp/admin.h"
 #include "src/storage/lib/fs_management/cpp/mount.h"
 
 namespace fs_management {
 
-zx::result<> MkfsWithDefault(const char* device_path, FsComponent& component,
-                             const MkfsOptions& options,
-                             fidl::ClientEnd<fuchsia_fxfs::Crypt> crypt_client) {
-  auto status = zx::make_result(Mkfs(device_path, component, options));
+zx::result<> MkfsWithDefault(
+    const std::function<zx::result<fidl::ClientEnd<fuchsia_storage_block::Block>>()>& connect_block,
+    FsComponent& component, const MkfsOptions& options,
+    fidl::ClientEnd<fuchsia_fxfs::Crypt> crypt_client) {
+  zx::result mkfs_device = connect_block();
+  if (mkfs_device.is_error()) {
+    return mkfs_device.take_error();
+  }
+  auto status = zx::make_result(Mkfs(std::move(*mkfs_device), component, options));
   if (status.is_error())
     return status.take_error();
-  zx::result device = component::Connect<fuchsia_storage_block::Block>(device_path);
+  zx::result device = connect_block();
   if (device.is_error()) {
     return device.take_error();
   }

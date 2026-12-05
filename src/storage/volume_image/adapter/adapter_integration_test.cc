@@ -213,7 +213,9 @@ fpromise::result<ramdevice_client::Ramdisk, std::string> LaunchRamdisk(zx::vmo& 
 void CheckPartitionsInRamdisk(const ramdevice_client::Ramdisk& ramdisk,
                               const FvmDescriptor& fvm_descriptor) {
   for (const auto& partition : fvm_descriptor.partitions()) {
-    zx::result instance = OpenFvmPartition(ramdisk.path(), partition.volume().name);
+    zx::result block = ramdisk.ConnectBlock();
+    ASSERT_EQ(block.status_value(), ZX_OK);
+    zx::result instance = OpenFvmPartition(*std::move(block), partition.volume().name);
     ASSERT_EQ(instance.status_value(), ZX_OK);
 
     if (partition.volume().name == "my-empty-partition") {
@@ -278,7 +280,9 @@ void CheckPartitionsInRamdisk(const ramdevice_client::Ramdisk& ramdisk,
     auto component = fs_management::FsComponent::FromDiskFormat(
         partition.volume().name == "blobfs" ? fs_management::kDiskFormatBlobfs
                                             : fs_management::kDiskFormatMinfs);
-    EXPECT_EQ(fs_management::Fsck(instance->path(), component, fsck_options), ZX_OK);
+    zx::result fsck_device = instance->Connect();
+    ASSERT_EQ(fsck_device.status_value(), ZX_OK);
+    EXPECT_EQ(fs_management::Fsck(*std::move(fsck_device), component, fsck_options), ZX_OK);
   }
 }
 

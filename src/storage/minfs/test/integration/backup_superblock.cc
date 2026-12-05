@@ -7,6 +7,7 @@
 #include <fbl/unique_fd.h>
 
 #include "src/storage/fs_test/fs_test_fixture.h"
+#include "src/storage/lib/block_client/cpp/remote_block_device.h"
 #include "src/storage/minfs/format.h"
 
 namespace minfs {
@@ -14,37 +15,40 @@ namespace {
 
 using SuperblockTest = fs_test::FilesystemTest;
 
-void ReadSuperblock(const std::string& device_path, uint64_t block_num, Superblock* info) {
-  fbl::unique_fd device(open(device_path.c_str(), O_RDWR));
-  ASSERT_TRUE(device);
-  ASSERT_EQ(kMinfsBlockSize,
-            pread(device.get(), info, kMinfsBlockSize, block_num * kMinfsBlockSize));
+void ReadSuperblock(const fs_test::TestFilesystem& fs, uint64_t block_num, Superblock* info) {
+  zx::result device = fs.ConnectBlock();
+  ASSERT_TRUE(device.is_ok()) << device.status_string();
+  ASSERT_EQ(
+      block_client::SingleReadBytes(*device, info, kMinfsBlockSize, block_num * kMinfsBlockSize),
+      ZX_OK);
 }
 
-void WriteSuperblock(const std::string& device_path, const Superblock& info) {
-  fbl::unique_fd device(open(device_path.c_str(), O_RDWR));
-  ASSERT_TRUE(device);
-  ASSERT_EQ(kMinfsBlockSize,
-            pwrite(device.get(), &info, kMinfsBlockSize, kSuperblockStart * kMinfsBlockSize));
+void WriteSuperblock(const fs_test::TestFilesystem& fs, const Superblock& info) {
+  zx::result device = fs.ConnectBlock();
+  ASSERT_TRUE(device.is_ok()) << device.status_string();
+  Superblock copy = info;
+  ASSERT_EQ(block_client::SingleWriteBytes(*device, &copy, kMinfsBlockSize,
+                                           kSuperblockStart * kMinfsBlockSize),
+            ZX_OK);
 }
 
 TEST_P(SuperblockTest, RepairCorruptSuperblock) {
   ASSERT_EQ(fs().Unmount().status_value(), ZX_OK);
 
   Superblock info;
-  ReadSuperblock(fs().DevicePath().value(), kSuperblockStart, &info);
+  ReadSuperblock(fs(), kSuperblockStart, &info);
   ASSERT_EQ(kMinfsMagic0, info.magic0);
 
   // Corrupt superblock, by erasing it completely from disk.
   memset(&info, 0, sizeof(info));
-  WriteSuperblock(fs().DevicePath().value(), info);
+  WriteSuperblock(fs(), info);
 
   // Running mount to repair the filesystem.
   ASSERT_EQ(fs().Mount().status_value(), ZX_OK);
   ASSERT_EQ(fs().Unmount().status_value(), ZX_OK);
 
   // Confirm that the corrupted superblock is repaired by backup superblock.
-  ReadSuperblock(fs().DevicePath().value(), kSuperblockStart, &info);
+  ReadSuperblock(fs(), kSuperblockStart, &info);
   ASSERT_EQ(kMinfsMagic0, info.magic0);
 }
 
@@ -59,12 +63,11 @@ enum class Comparison {
 
 void CompareSuperblockAndBackupAllocCounts(const fs_test::TestFilesystem& fs, Comparison value) {
   Superblock info;
-  ASSERT_NO_FATAL_FAILURE(ReadSuperblock(fs.DevicePath().value(), kSuperblockStart, &info));
+  ASSERT_NO_FATAL_FAILURE(ReadSuperblock(fs, kSuperblockStart, &info));
   ASSERT_EQ(kMinfsMagic0, info.magic0);
 
   Superblock backup_info;
-  ASSERT_NO_FATAL_FAILURE(
-      ReadSuperblock(fs.DevicePath().value(), kNonFvmSuperblockBackup, &backup_info));
+  ASSERT_NO_FATAL_FAILURE(ReadSuperblock(fs, kNonFvmSuperblockBackup, &backup_info));
   ASSERT_EQ(kMinfsMagic0, backup_info.magic0);
 
   if (value == Comparison::kSame) {
