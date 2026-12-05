@@ -409,7 +409,7 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
             // Drop the decoded request before replying so its handles are closed before the
             // client observes `BAD_STATE`.
             drop(request);
-            log_reply("Start", responder.respond_err(Status::BAD_STATE).await);
+            log_reply("Start", responder.respond_err(Status::BAD_STATE).send_immediately());
             return;
         }
         let (incoming, log_sink, start_args) =
@@ -420,7 +420,7 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
             .map(|driver| {
                 *self.driver.borrow_mut() = Some(Rc::new(driver));
             });
-        let reply = responder.respond_with(res).await;
+        let reply = responder.respond_with(res).send_immediately();
         if let Err(e) = reply {
             error!("Failed to reply to Start: {e}, exiting main loop.");
             self.finish().await;
@@ -460,7 +460,7 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
             Some(driver) => driver.system_suspend().await.map_err(DriverError::log_to_status),
             None => Err(Status::BAD_STATE),
         };
-        log_reply("Suspend", responder.respond_with(res).await);
+        log_reply("Suspend", responder.respond_with(res).send_immediately());
     }
 
     async fn resume(
@@ -477,7 +477,7 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
             Some(driver) => driver.system_resume(lease).await.map_err(DriverError::log_to_status),
             None => Err(Status::BAD_STATE),
         };
-        log_reply("Resume", responder.respond_with(res).await);
+        log_reply("Resume", responder.respond_with(res).send_immediately());
     }
 
     async fn health_check(
@@ -489,7 +489,8 @@ impl<T: Driver> DriverLocalServerHandler<Transport> for LifecycleHandler<'_, T> 
         let (Some(server), Some(driver), Some(driver_tasks)) =
             (self.server.as_deref(), self.running_driver(), &self.driver_tasks)
         else {
-            if let Err(e) = responder.respond_err(HealthCheckError::InvalidState).await {
+            if let Err(e) = responder.respond_err(HealthCheckError::InvalidState).send_immediately()
+            {
                 debug!("Failed to reply to HealthCheck: {e}");
             }
             return;
@@ -519,7 +520,7 @@ mod tests {
         HealthDiagnosticValue, HealthStatus,
     };
 
-    use fdf::{CurrentDispatcher, OnDispatcher};
+    use fdf::{CurrentDispatcher, OnDispatcher, OnDriverDispatcher};
     use fdf_env::test::spawn_in_driver;
     use fidl::endpoints::{ControlHandle as _, RequestStream as _};
     use fidl_fuchsia_logger::{LogSinkOnInitRequest, LogSinkRequest, LogSinkRequestStream};
@@ -567,12 +568,12 @@ mod tests {
 
     #[derive(Debug)]
     struct DriverClient;
-    impl DriverClientHandler for DriverClient {
+    impl<T: fidl_next::Transport> DriverClientHandler<T> for DriverClient {
         async fn on_health_alert(
             &mut self,
             _request: fidl_next::Request<
                 fidl_next_fuchsia_driver_framework::driver::OnHealthAlert,
-                fdf_fidl::DriverChannel,
+                T,
             >,
         ) {
         }
@@ -1652,5 +1653,149 @@ mod tests {
             "incoming LogSink should close after driver stops"
         );
         drop(responder);
+    }
+
+    #[test]
+    fn test_lifecycle_replies_do_not_deadlock_on_peer_close() {
+        #[derive(Clone, Copy)]
+        enum Case {
+            StartOk,
+            StartErr,
+            DuplicateStart,
+            SuspendOk,
+            SuspendErr,
+            ResumeOk,
+            ResumeErr,
+            HealthCheckBeforeStart,
+        }
+
+        fdf_env::test::with_driver_dispatcher(
+            "lifecycle replies peer close",
+            |_env, builder| builder,
+            |_dut_driver, root_dispatcher| {
+                let (raw_tx, raw_rx) = std::sync::mpsc::channel();
+                root_dispatcher
+                    .post_task_sync(move |_| {
+                        // SAFETY: Running on `root_dispatcher`.
+                        let ptr = unsafe { fdf_dispatcher_get_current_dispatcher() } as usize;
+                        raw_tx.send(ptr).unwrap();
+                    })
+                    .unwrap();
+                // SAFETY: `root_dispatcher` outlives every `DriverServer` created in this closure.
+                let root_ref = unsafe {
+                    DriverDispatcherRef::from_raw(
+                        NonNull::new(raw_rx.recv().unwrap() as *mut _).unwrap(),
+                    )
+                };
+                let always_on_ref = root_ref.always_on_dispatcher();
+
+                // Share one LocalExecutor so the client synchronously queues each request and
+                // closes its end before `server_task` reads the request and attempts to reply.
+                for case in [
+                    Case::StartOk,
+                    Case::StartErr,
+                    Case::DuplicateStart,
+                    Case::SuspendOk,
+                    Case::SuspendErr,
+                    Case::ResumeOk,
+                    Case::ResumeErr,
+                    Case::HealthCheckBeforeStart,
+                ] {
+                    let (server_chan, client_chan) = Channel::<[fidl_next::Chunk]>::create();
+                    let root_dispatcher_ref = root_ref.clone();
+                    let always_on_loop = always_on_ref.clone();
+                    let always_on_async = root_dispatcher.always_on_dispatcher();
+                    let mut executor = fuchsia_async::LocalExecutor::default();
+                    executor.run_singlethreaded(async move {
+                        let server_task = match case {
+                            Case::StartErr => {
+                                let mut driver_server = DriverServer::<TestDriverAnyhowFailure> {
+                                    server_handle: OnceLock::from(server_chan),
+                                    root_dispatcher: root_dispatcher_ref,
+                                    _driver: PhantomData,
+                                };
+                                fuchsia_async::Task::local(async move {
+                                    driver_server.message_loop(always_on_loop, None).await;
+                                })
+                            }
+                            _ => {
+                                let mut driver_server = DriverServer::<TestDriverAnyhowSuccess> {
+                                    server_handle: OnceLock::from(server_chan),
+                                    root_dispatcher: root_dispatcher_ref,
+                                    _driver: PhantomData,
+                                };
+                                fuchsia_async::Task::local(async move {
+                                    driver_server.message_loop(always_on_loop, None).await;
+                                })
+                            }
+                        };
+                        let client_end: ClientEnd<DriverProtocol, Transport> =
+                            ClientEnd::from_untyped(DriverChannel::new_with_dispatcher(
+                                always_on_async.clone(),
+                                client_chan,
+                            ));
+                        let client_dispatcher = ClientDispatcher::new(client_end);
+                        let client = client_dispatcher.client();
+                        let mut client_run = Box::pin(client_dispatcher.run(DriverClient));
+
+                        if matches!(case, Case::DuplicateStart | Case::SuspendOk | Case::ResumeOk) {
+                            let futures::future::Either::Left((start_res, _)) =
+                                futures::future::select(
+                                    std::pin::pin!(client.start(DriverStartArgs::default())),
+                                    &mut client_run,
+                                )
+                                .await
+                            else {
+                                panic!("client exited before Start completed");
+                            };
+                            start_res.unwrap().unwrap();
+                        }
+
+                        match case {
+                            Case::StartOk | Case::StartErr | Case::DuplicateStart => {
+                                drop(
+                                    client
+                                        .start(DriverStartArgs::default())
+                                        .send()
+                                        .send_immediately()
+                                        .unwrap(),
+                                );
+                            }
+                            Case::SuspendOk | Case::SuspendErr => {
+                                drop(client.suspend().send().send_immediately().unwrap());
+                            }
+                            Case::ResumeOk | Case::ResumeErr => {
+                                drop(
+                                    client
+                                        .resume(None::<zx::EventPair>)
+                                        .send()
+                                        .send_immediately()
+                                        .unwrap(),
+                                );
+                            }
+                            Case::HealthCheckBeforeStart => {
+                                drop(
+                                    client
+                                        .health_check(HealthCheckRequest::Ping)
+                                        .send()
+                                        .send_immediately()
+                                        .unwrap(),
+                                );
+                            }
+                        }
+                        drop(client);
+                        drop(client_run);
+
+                        // Drain async read-wait cancellation so `client_chan` is closed before
+                        // `server_task` runs and attempts to reply.
+                        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+                        always_on_async.post_task_sync(move |_| _ = closed_tx.send(())).unwrap();
+                        closed_rx.recv().unwrap();
+
+                        server_task.await;
+                    });
+                }
+            },
+        );
     }
 }
