@@ -3966,7 +3966,7 @@ assembly_input_bundle(
     name = "wlan_policy",
     base_packages = [
         "//src/connectivity/location/regulatory_region",
-        "//bundles/assembly/bazel_inputs/src/connectivity/wlan/wlancfg",
+        "//src/connectivity/wlan/wlancfg:wlancfg",
     ],
     core_shards = [
         "//src/connectivity/wlan/wlancfg:meta/wlancfg.core_shard.cml",

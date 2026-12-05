@@ -1232,7 +1232,7 @@ group("thread_lowpan") {
 }
 
 group("wlan_policy") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/wlan/wlancfg" ]
+  deps = []
 }
 
 group("wlan_development") {

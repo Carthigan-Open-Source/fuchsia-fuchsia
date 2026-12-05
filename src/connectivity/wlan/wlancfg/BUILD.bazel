@@ -6,10 +6,15 @@ load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
     "fx_component_manifest",
+    "fx_test_component",
 )
 load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_rust_lib",
+)
+load(
+    "//build/bazel/rules/packages:fx_package.bzl",
+    "fx_package",
 )
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
@@ -18,6 +23,8 @@ load(
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
 load("//third_party/cobalt:metrics_registry.bzl", "metrics_registry")
 
 package(default_applicable_licenses = ["//:license"])
@@ -137,17 +144,17 @@ rustc_library(
     ],
 )
 
-# `wlancfg_lib_test`, `wlancfg_bin_test`, and `wlancfg-tests` remain in
-# `BUILD.gn` above the sentinel because `wlancfg-tests` packages
-# `//src/sys/stash:stash_secure_v2`, which is not built by Bazel yet.
 rustc_test(
     name = "lib_test",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     crate = ":lib",
+    # Matches `program.binary` in meta/wlancfg_lib_test.cml.
     crate_name = "wlancfg_lib_lib_test",
     proc_macro_deps = [
         "//src/connectivity/wlan/wlancfg/src/util/testing/macros:proc_macros",
     ],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
         "//sdk/fidl/fuchsia.stash:fuchsia.stash_rust",
@@ -168,6 +175,8 @@ rustc_binary(
     srcs = ["src/main.rs"],
     binary_name = "wlancfg",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    # Match GN's implicit --crate-name=wlancfg; bazel2gn already maps binary_name to output_name.
+    crate_name = "wlancfg",  # @bazel2gn:skip
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     deps = [
@@ -203,14 +212,62 @@ rustc_test(
     name = "bin_test",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     crate = ":bin",
+    # Used by bazel2gn for GN output_name (wlancfg_bin_test is the GN component name).
     crate_name = "wlancfg_bin_test",
     proc_macro_deps = [
         "//third_party/rust_crates/vendor:async-trait",
     ],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//src/connectivity/wlan/lib/ieee80211",
         "//third_party/rust_crates/vendor:assert_matches",
     ],
+)
+
+fx_unittest_component(
+    name = "wlancfg_bin_test",
+    binary = ":bin_test",
+)
+
+fx_packaged_binary(
+    name = "wlancfg_lib_test_packaged_bin",
+    testonly = True,
+    binary = ":lib_test",
+    binary_name = "wlancfg_lib_lib_test",
+)
+
+fx_component_manifest(
+    name = "wlancfg_lib_test_manifest",
+    testonly = True,
+    component_name = "wlancfg_lib_test",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/wlancfg_lib_test.cml",
+)
+
+fx_test_component(
+    name = "wlancfg_lib_test",
+    compiled_manifest = ":wlancfg_lib_test_manifest",
+    deps = [":wlancfg_lib_test_packaged_bin"],
+)
+
+fx_package(
+    name = "wlancfg-tests",
+    components = ["//src/sys/stash:stash_secure_v2"],
+    test_components = [
+        ":wlancfg_bin_test",
+        ":wlancfg_lib_test",
+    ],
+)
+
+fx_test(
+    name = "wlancfg-tests_test",
+    max_log_severity = "ERROR",
+    package = ":wlancfg-tests",
 )
 
 fx_packaged_binary(
@@ -237,7 +294,14 @@ fuchsia_structured_config_rust_lib(
 fx_component(
     name = "service",
     compiled_manifest = ":wlancfg-manifest",
+    visibility = ["//src/connectivity/wlan/tests/helpers/realm-factory:__pkg__"],
     deps = [":wlancfg_packaged_bin"],
+)
+
+fx_package(
+    name = "wlancfg",
+    components = [":service"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 metrics_registry(

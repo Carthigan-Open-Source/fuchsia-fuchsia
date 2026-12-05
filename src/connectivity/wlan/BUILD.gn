@@ -24,10 +24,7 @@ group("drivers") {
 }
 
 group("packages") {
-  deps = [
-    "wlancfg",
-    "//src/connectivity/location/regulatory_region",
-  ]
+  deps = [ "//src/connectivity/location/regulatory_region" ]
 }
 
 group("tests") {
