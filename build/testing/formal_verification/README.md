@@ -99,3 +99,34 @@ via Charon + Aeneas, builds the Lake package, audits `#print axioms`, and
 replays `Contract` with `leanchecker --fresh` (or `lean4checker --fresh`). When
 toolchains are not configured locally, `fx test --host` runs static Lean
 construct checks and reports `SKIPPED` (exit code `77`), never `PASSED`.
+
+## Anneal Verification (Migration)
+
+[Anneal](https://github.com/google/anneal) verifies the same
+pure-Rust core crates without Charon/Aeneas extraction: `cargo-anneal` captures
+the crate's MIR with a pinned `rustc` and checks a Lean 4 proof against the
+reviewed specification under Anneal's trusted MIR semantics. Verification
+packages migrate to it one unit at a time, alongside their Charon/Aeneas tests,
+so proof coverage never drops.
+
+`anneal_verification_test.bzl` defines `anneal_verification_test(...)`. Its
+specification files live under package-local `spec/` and its proof files under
+package-local `proof/`; Anneal derives Lean module names from those paths and
+enforces at verification time that specifications never depend on proofs.
+Anneal also runs Lean elaboration inside an OS sandbox (`linux_bwrap` or
+`linux_landlock_seccomp`), checks that the proof's type is exactly the
+generated claim, and rejects `sorry` and axioms beyond `propext`,
+`Classical.choice`, and `Quot.sound`.
+
+For staged Lean specifications and proofs not yet wired to
+`anneal_verification_test`, `lean_source_audit_test.bzl` defines
+`lean_source_audit_test(...)`, which runs `lean_source_audit_cli.py`
+unconditionally whenever reached by CQ or `fx test --host` (never
+skipping) to reject forbidden Lean constructs in package-local
+`spec/` and `proof/` files.
+
+Like the Charon/Aeneas runner, `anneal_verify.py` uses developer-installed
+toolchains. When none is configured, or the host cannot run Anneal (only
+linux-x64 with `bwrap` or Landlock is supported), it runs static Lean construct
+checks and exits with code `77` locally (`SKIPPED` under `fx test`) or `0` on
+CQ. See the Anneal section of [`TOOLCHAIN_SETUP.md`](./TOOLCHAIN_SETUP.md).

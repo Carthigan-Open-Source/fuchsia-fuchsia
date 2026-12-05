@@ -15,9 +15,10 @@ import pathlib
 import re
 import subprocess
 import sys
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 
 import extraction
+import lean_source_audit
 
 ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 
@@ -26,18 +27,6 @@ ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 # `<Decl>._native.bv_decide.ax_<N>` (optionally suffixed with Lean's `✝` hygiene mark).
 _BV_DECIDE_AXIOM_RE = re.compile(
     r"^[A-Za-z0-9_.'✝]+\._native\.bv_decide\.ax_[0-9_]+✝?$"
-)
-
-_SPEC_FORBIDDEN_CONSTRUCT_RE = re.compile(
-    r"(?<![A-Za-z0-9_.'])(?:axiom|opaque|unsafe|implemented_by|extern|native_decide|partial|admit|sorry|sorryAx|debug_sorry)(?![A-Za-z0-9_'])"
-)
-
-_PROOF_FORBIDDEN_CONSTRUCT_RE = re.compile(
-    r"(?<![A-Za-z0-9_.'])(?:axiom|opaque|unsafe|implemented_by|extern|native_decide|partial)(?![A-Za-z0-9_'])"
-)
-
-_PROOF_SORRY_CONSTRUCT_RE = re.compile(
-    r"(?<![A-Za-z0-9_.'])(?:admit|sorry|sorryAx|debug_sorry)(?![A-Za-z0-9_'])"
 )
 
 _DEPENDS_ON_AXIOMS_RE = re.compile(
@@ -63,112 +52,7 @@ _THEOREM_DECL_RE = re.compile(
 
 def strip_lean_comments_and_strings(source: str) -> str:
     """Replaces Lean comments (`-- ...`, nested `/- ... -/`) and string literals with spaces, preserving newlines."""
-    out: list[str] = []
-    i = 0
-    n = len(source)
-    block_depth = 0
-    in_line_comment = False
-    in_string = False
-
-    while i < n:
-        ch = source[i]
-        nxt = source[i + 1] if i + 1 < n else ""
-
-        if in_line_comment:
-            if ch == "\n":
-                in_line_comment = False
-                out.append("\n")
-            else:
-                out.append(" ")
-            i += 1
-            continue
-
-        if block_depth > 0:
-            if ch == "/" and nxt == "-":
-                block_depth += 1
-                out.append("  ")
-                i += 2
-            elif ch == "-" and nxt == "/":
-                block_depth -= 1
-                out.append("  ")
-                i += 2
-            elif ch == "\n":
-                out.append("\n")
-                i += 1
-            else:
-                out.append(" ")
-                i += 1
-            continue
-
-        if in_string:
-            if ch == "\\" and i + 1 < n:
-                out.append("\n" if nxt == "\n" else "  ")
-                i += 2
-            elif ch == '"':
-                in_string = False
-                out.append(" ")
-                i += 1
-            elif ch == "\n":
-                out.append("\n")
-                i += 1
-            else:
-                out.append(" ")
-                i += 1
-            continue
-
-        if ch == "/" and nxt == "-":
-            block_depth = 1
-            out.append("  ")
-            i += 2
-        elif ch == "-" and nxt == "-":
-            in_line_comment = True
-            out.append("  ")
-            i += 2
-        elif ch == '"':
-            in_string = True
-            out.append(" ")
-            i += 1
-        else:
-            out.append(ch)
-            i += 1
-
-    return "".join(out)
-
-
-def _check_lean_files(
-    spec_files: Collection[tuple[str, pathlib.Path]],
-    proof_files: Collection[tuple[str, pathlib.Path]],
-    allow_sorry: bool = False,
-) -> None:
-    """Scans `spec_files` and `proof_files` for forbidden Lean constructs."""
-    for rel_path, lean_file in spec_files:
-        stripped = strip_lean_comments_and_strings(
-            lean_file.read_text(encoding="utf-8")
-        )
-        m = _SPEC_FORBIDDEN_CONSTRUCT_RE.search(stripped)
-        if m:
-            line_no = stripped[: m.start()].count("\n") + 1
-            raise ValueError(
-                f"Forbidden construct `{m.group(0)}` found in `{rel_path}:{line_no}`."
-            )
-
-    for rel_path, lean_file in proof_files:
-        stripped = strip_lean_comments_and_strings(
-            lean_file.read_text(encoding="utf-8")
-        )
-        m = _PROOF_FORBIDDEN_CONSTRUCT_RE.search(stripped)
-        if m:
-            line_no = stripped[: m.start()].count("\n") + 1
-            raise ValueError(
-                f"Forbidden construct `{m.group(0)}` found in `{rel_path}:{line_no}`."
-            )
-        if lean_file.name == "Extracted.lean" or not allow_sorry:
-            m_sorry = _PROOF_SORRY_CONSTRUCT_RE.search(stripped)
-            if m_sorry:
-                line_no = stripped[: m_sorry.start()].count("\n") + 1
-                raise ValueError(
-                    f"Forbidden `{m_sorry.group(0)}` found in `{rel_path}:{line_no}`."
-                )
+    return lean_source_audit.strip_lean_comments_and_strings(source)
 
 
 def check_forbidden_lean_constructs(
@@ -176,25 +60,25 @@ def check_forbidden_lean_constructs(
     allow_sorry: bool = False,
 ) -> None:
     """Rejects forbidden Lean declarations/tactics (`axiom`, `opaque`, `unsafe`, `native_decide`, etc.) in `spec/` and `proof/`."""
+    spec_files: list[tuple[str, pathlib.Path]] = []
+    proof_files: list[tuple[str, pathlib.Path]] = []
     spec_dir = overlay_dir / "spec"
-    spec_files = (
-        tuple(
-            (str(lean_file.relative_to(overlay_dir)), lean_file)
-            for lean_file in sorted(spec_dir.rglob("*.lean"))
-        )
-        if spec_dir.is_dir()
-        else ()
-    )
+    if spec_dir.is_dir():
+        for lean_file in sorted(spec_dir.rglob("*.lean")):
+            spec_files.append(
+                (str(lean_file.relative_to(overlay_dir)), lean_file)
+            )
     proof_dir = overlay_dir / "proof"
-    proof_files = (
-        tuple(
-            (str(lean_file.relative_to(overlay_dir)), lean_file)
-            for lean_file in sorted(proof_dir.rglob("*.lean"))
-        )
-        if proof_dir.is_dir()
-        else ()
+    if proof_dir.is_dir():
+        for lean_file in sorted(proof_dir.rglob("*.lean")):
+            entry = (str(lean_file.relative_to(overlay_dir)), lean_file)
+            if lean_file.name == "Extracted.lean":
+                spec_files.append(entry)
+            else:
+                proof_files.append(entry)
+    lean_source_audit.check_lean_files(
+        spec_files, proof_files, allow_sorry=allow_sorry
     )
-    _check_lean_files(spec_files, proof_files, allow_sorry=allow_sorry)
 
 
 def check_forbidden_lean_source_files(
@@ -203,9 +87,9 @@ def check_forbidden_lean_source_files(
     allow_sorry: bool = False,
 ) -> None:
     """Rejects forbidden Lean constructs directly in source spec and proof paths."""
-    _check_lean_files(
-        spec_files=tuple((str(p), p) for p in spec_paths),
-        proof_files=tuple((str(p), p) for p in proof_paths),
+    lean_source_audit.check_forbidden_lean_source_files(
+        spec_paths=spec_paths,
+        proof_paths=proof_paths,
         allow_sorry=allow_sorry,
     )
 

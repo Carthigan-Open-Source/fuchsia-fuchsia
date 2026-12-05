@@ -8,14 +8,81 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-_VERIFICATION_LIB_SRCS = [
-    "extraction.py",
-    "lake_audit.py",
-]
+# Runner for `anneal_verification_test`. Uses developer-installed toolchains
+# and skips when none is configured; see TOOLCHAIN_SETUP.md.
+py_binary(
+    name = "anneal_verify",
+    srcs = [
+        "anneal_verify.py",
+        "lean_source_audit.py",
+    ],
+    imports = ["."],
+    main = "anneal_verify.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//:__subpackages__"],
+)
+
+host_py_test(
+    name = "anneal_verify_test",
+    srcs = [
+        "anneal_verify.py",
+        "anneal_verify_test.py",
+        "lean_source_audit.py",
+    ],
+    imports = ["."],
+    main = "anneal_verify_test.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build:__pkg__"],
+)
+
+host_py_test(
+    name = "lean_source_audit_unit_test",
+    srcs = [
+        "lean_source_audit.py",
+        "lean_source_audit_test.py",
+    ],
+    imports = ["."],
+    main = "lean_source_audit_test.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build:__pkg__"],
+)
 
 py_binary(
+    name = "lean_source_audit_cli",
+    srcs = [
+        "lean_source_audit.py",
+        "lean_source_audit_cli.py",
+    ],
+    imports = ["."],
+    main = "lean_source_audit_cli.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//:__subpackages__"],
+)
+
+host_py_test(
+    name = "lean_source_audit_cli_test",
+    srcs = [
+        "lean_source_audit.py",
+        "lean_source_audit_cli.py",
+        "lean_source_audit_cli_test.py",
+    ],
+    imports = ["."],
+    main = "lean_source_audit_cli_test.py",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build:__pkg__"],
+)
+
+# Legacy Charon/Aeneas verification runner and tests. Retained alongside the
+# Anneal targets above so existing verification packages can migrate
+# crate-by-crate without a proof-coverage gap until a follow-up cleanup CL.
+py_binary(
     name = "verify",
-    srcs = ["verify.py"] + _VERIFICATION_LIB_SRCS,
+    srcs = [
+        "extraction.py",
+        "lake_audit.py",
+        "lean_source_audit.py",
+        "verify.py",
+    ],
     imports = ["."],
     main = "verify.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
@@ -40,6 +107,7 @@ host_py_test(
         "extraction.py",
         "lake_audit.py",
         "lake_audit_test.py",
+        "lean_source_audit.py",
     ],
     imports = ["."],
     main = "lake_audit_test.py",
@@ -52,6 +120,7 @@ host_py_test(
     srcs = [
         "extraction.py",
         "lake_audit.py",
+        "lean_source_audit.py",
         "verify.py",
         "verify_test.py",
     ],
