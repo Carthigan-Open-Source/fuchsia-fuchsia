@@ -13,10 +13,10 @@ if (is_host) {
     install_host_tool = true
   }
 
-  # Users of `${host_tools_dir}/bindc`, such as bind_host_test(), depend on this
-  # target in their own host toolchain, which can be a variant toolchain (e.g.
-  # host_x64-asan-ubsan). bazel_host_tool() only installs the tool in the base
-  # host toolchain, so redirect there, like install_host_tools() does.
+  # Users of `${host_tools_dir}/bindc`, such as _bind_host_test(), depend on
+  # this target in their own host toolchain, which can be a variant toolchain
+  # (e.g. host_x64-asan-ubsan). bazel_host_tool() only installs the tool in the
+  # base host toolchain, so redirect there, like install_host_tools() does.
   group("host") {
     public_deps = [ ":bin(${toolchain_variant.base})" ]
   }

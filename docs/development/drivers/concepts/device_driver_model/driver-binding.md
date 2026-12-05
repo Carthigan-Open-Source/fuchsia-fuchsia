@@ -229,9 +229,10 @@ device specification and an expected result, i.e. bind or abort. Test cases are 
 compiler in the form of JSON specification files and the compiler executes each test case by
 running the debugger.
 
-Note: Bind tests are only intended (and enforced at build time by `bindc`) for non-trivial bind
-rules that use branching or negation (`if`/`else` or `!=`). Do not add bind tests for rules that
-consist solely of unconditional `==` conditions, `accept` lists, or standalone `true;`/`false;`.
+Note: Bind tests are only intended (and enforced at build time by `bindc` error `E502`) for
+non-trivial bind rules that use branching or negation (`if`/`else` or `!=`). Trivial rules that
+consist solely of unconditional `==` conditions, `accept` lists, or standalone `true;`/`false;` are
+rejected by `bindc` `E502`.
 
 The JSON specification must be a list of test case objects, where each object contains:
 
@@ -251,12 +252,20 @@ list of node objects instead. Each node object contains:
 
 ### Example
 
-This is an example test case, the full set of tests is at `//tools/bindc/examples/test.json`. This
-case checks that the bind rules match a device with the listed properties, i.e. an Intel USB audio
-device.
+This example test specification checks both an expected abort and an expected match against the
+non-trivial branching rules in
+[//tools/bindc/examples/gizmo.bind](/tools/bindc/examples/gizmo.bind):
 
-```
+```json
 [
+  {
+    "name": "Vendor",
+    "expected": "abort",
+    "device": {
+      "fuchsia.BIND_PROTOCOL": "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
+      "fuchsia.usb.VID": "fuchsia.usb.VID.GOOGLE"
+    }
+  },
   {
     "name": "Intel",
     "expected": "match",
@@ -269,11 +278,11 @@ device.
 ]
 ```
 
-Here is an example of a composite bind node with test cases. The full set of tests is located in
-``//tools/bindc/examples/composite-tests.json`. Each test case checks if the node’s
-bind rules match a device with the listed properties.
+Here is an example test specification for composite bind rules such as
+[//tools/bindc/examples/composite-gizmo.bind](/tools/bindc/examples/composite-gizmo.bind). Each
+test case checks if the node's bind rules match a device with the listed properties:
 
-```
+```json
 [
     {
         "node": "pci",
@@ -320,24 +329,14 @@ bind rules match a device with the listed properties.
 
 ### Build
 
-Define a test build target like so
+Add a `tests` argument to your `driver_bind_rules` target to generate a bind test target. Its name
+will be the original target's name plus `_test`. For example, the following generates
+`example_bind_test`:
 
-```
-bind_test("example_bind_test") {
-  rules = <bind rules filename>
-  tests = <test specification filename>
-  deps = [ <list of bind library targets> ]
-}
-```
-
-Alternatively, you can simply add a `tests` argument to your existing `bind_rules` to generate a
-test target. It’s name will be the original target’s name plus `_test`. For example, the following
-would generate `example_bind_test`.
-
-```
+```gn
 driver_bind_rules("example_bind") {
   rules = "meta/gizmo.bind"
-  bind_output = “gizmo.bindbc”
+  bind_output = "gizmo.bindbc"
   tests = "meta/tests.json"
   deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
@@ -355,9 +354,9 @@ Otherwise you can run the bind tool directly. For example:
 
 ```
 fx bindc test \
-  tools/bindc/examples/gizmo.bind \
-  --test-spec tools/bindc/examples/tests.json \
-  --include src/devices/bind/fuchsia.usb/fuchsia.usb.bind
+  <path/to/rules.bind> \
+  --test-spec <path/to/tests.json> \
+  --include <path/to/library.bind>
 ```
 
 ## Bind libraries {#bind-libraries}

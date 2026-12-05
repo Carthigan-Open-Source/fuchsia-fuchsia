@@ -81,11 +81,10 @@ template("_bind_library_sdk") {
   }
 }
 
-# Declares a suite of tests for a driver's bind rules.
+# Internal helper declaring a host test suite for a driver's bind rules.
 #
-# The tests run as host tests by invoking the compiler. To avoid specifying the
-# rules and bind library dependencies twice use the `tests` parameter on the
-# bind_rules template to generate this target with the appropriate parameters.
+# Use the `tests` parameter on `driver_bind_rules()` instead of calling this
+# template directly.
 #
 # Parameters
 #
@@ -106,7 +105,7 @@ template("_bind_library_sdk") {
 #   applicable_licenses, visibility
 #     Forwarded from invoker.
 #
-template("bind_host_test") {
+template("_bind_host_test") {
   assert(defined(invoker.rules), "Need a bind rules source")
   assert(defined(invoker.tests), "Need a test specification")
 
@@ -221,10 +220,8 @@ template("bind_host_test") {
   }
 }
 
-# Declares a suite of tests for a driver's bind rules.
-#
-# This template is provided for convenience. It handles redirect bind_host_test
-# to the host toolchain.
+# Internal helper for `driver_bind_rules(tests = ...)` that redirects
+# `_bind_host_test()` to the host toolchain.
 #
 # Parameters
 #
@@ -245,7 +242,7 @@ template("bind_host_test") {
 #   applicable_licenses, visibility
 #     Forwarded from invoker.
 #
-template("bind_test") {
+template("_bind_test") {
   assert(defined(invoker.rules), "Need a bind rules source")
   assert(defined(invoker.tests), "Need a test specification")
   test_target = "${target_name}_test"
@@ -262,7 +259,7 @@ template("bind_test") {
     deps = [ ":${test_target}($host_toolchain)" ]
   }
 
-  bind_host_test(test_target) {
+  _bind_host_test(test_target) {
     if (defined(invoker.target)) {
       target = invoker.target
     } else {
@@ -424,7 +421,7 @@ template("bindc") {
 #
 #   tests (optional)
 #     [path]: Path to a test specification. If this parameter is set then the template will
-#     create an additional bind_test target with the name "${target_name}_test". This allows you
+#     create an additional host test target with the name "${target_name}_test". This allows you
 #     to define tests without specifying the bind library dependencies and rules file twice.
 #     Disallowed for trivial bind rules that consist solely of unconditional `==`, `accept`, or
 #     standalone `true;`/`false;` statements (without `if`/`else` or `!=`).
@@ -506,7 +503,7 @@ template("driver_bind_rules") {
   }
 
   if (defined(invoker.tests)) {
-    bind_test("${target_name}_test") {
+    _bind_test("${target_name}_test") {
       forward_variables_from(invoker,
                              [
                                "applicable_licenses",
@@ -796,7 +793,7 @@ template("bind_library") {
       # Adds metadata for test_spec().
       test_runtime_deps = get_target_outputs(":${test_data_target}")
 
-      # Adds metadata for bind_test().
+      # Adds metadata for _bind_test().
       test_sources = rebase_path(get_target_outputs(":${test_data_target}"),
                                  root_build_dir)
     }

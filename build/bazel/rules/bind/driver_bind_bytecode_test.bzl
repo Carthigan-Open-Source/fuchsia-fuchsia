@@ -147,8 +147,7 @@ driver_bind_bytecode_test = macro(
     `if`/`else` or `!=`).
 
     Not converted by bazel2gn; reaches CI through `bazel_test_suite()`.
-    GN equivalent: `driver_bind_rules(tests = ...)` / `bind_test()` in
-    //build/bind/bind.gni.
+    GN equivalent: `driver_bind_rules(tests = ...)` in //build/bind/bind.gni.
     """,
     implementation = _driver_bind_bytecode_test_impl,
     inherit_attrs = host_test,
@@ -162,7 +161,7 @@ driver_bind_bytecode_test = macro(
         ),
         "test_specification": attr.label(
             doc = """The JSON bind test specification file.
-            GN equivalent: `tests` on `driver_bind_rules()` / `bind_test()`
+            GN equivalent: `tests` on `driver_bind_rules()`
             """,
             mandatory = True,
             allow_single_file = [".json"],

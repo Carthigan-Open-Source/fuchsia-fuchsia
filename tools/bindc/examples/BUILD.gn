@@ -7,19 +7,19 @@ import("//build/bind/bind.gni")
 group("tests") {
   testonly = true
   deps = [
-    ":example_bind_test",
-    ":example_composite_bind_test",
+    ":example_bind",
+    ":example_composite_bind",
   ]
 }
 
-bind_test("example_bind_test") {
+driver_bind_rules("example_bind") {
+  testonly = true
   rules = "gizmo.bind"
-  tests = "tests.json"
   deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
-bind_test("example_composite_bind_test") {
+driver_bind_rules("example_composite_bind") {
+  testonly = true
   rules = "composite-gizmo.bind"
-  tests = "composite-tests.json"
   deps = [ "//src/devices/bind/fuchsia" ]
 }
