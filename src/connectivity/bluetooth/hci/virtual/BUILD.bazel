@@ -1,0 +1,40 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules:cipd_prebuilt.bzl", "cipd_prebuilt_file")
+load("//build/bazel/rules/packages:prebuilt_package.bzl", "prebuilt_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+# The out-of-tree built bt-hci-virtual package, taken directly from the CIPD prebuilt.
+# Note that the archive does not have a `.far` extension.
+cipd_prebuilt_file(
+    name = "virtual_archive_arm64",
+    path = "//prebuilt/connectivity/bluetooth/bt-hci-virtual/arm64/virtual",
+    visibility = ["//visibility:private"],
+)
+
+cipd_prebuilt_file(
+    name = "virtual_archive_riscv64",
+    path = "//prebuilt/connectivity/bluetooth/bt-hci-virtual/riscv64/virtual",
+    visibility = ["//visibility:private"],
+)
+
+cipd_prebuilt_file(
+    name = "virtual_archive_x64",
+    path = "//prebuilt/connectivity/bluetooth/bt-hci-virtual/x64/virtual",
+    visibility = ["//visibility:private"],
+)
+
+prebuilt_package(
+    name = "virtual",
+    archive = select({
+        "//build/bazel/platforms:is_fuchsia_arm64": ":virtual_archive_arm64",
+        "//build/bazel/platforms:is_fuchsia_riscv64": ":virtual_archive_riscv64",
+        "//build/bazel/platforms:is_fuchsia_x64": ":virtual_archive_x64",
+    }),
+    visibility = [
+        "//src/connectivity/bluetooth:__subpackages__",
+    ],
+)
