@@ -8,11 +8,28 @@
 #include <zircon/assert.h>
 #include <zircon/status.h>
 
+#include <utility>
 #include <vector>
 
 #include "piped-command.h"
 
 namespace zxdump {
+
+PipedCommand::PipedCommand(PipedCommand&& other) noexcept = default;
+
+PipedCommand& PipedCommand::operator=(PipedCommand&& other) noexcept {
+  if (this != &other) {
+    {
+      // Wait on any currently started child process before replacing state.
+      PipedCommand old = std::move(*this);
+    }
+    redirect_ = std::move(other.redirect_);
+    process_ = std::move(other.process_);
+    spawn_flags_ = std::exchange(other.spawn_flags_, FDIO_SPAWN_CLONE_ALL);
+    spawn_actions_ = std::move(other.spawn_actions_);
+  }
+  return *this;
+}
 
 fit::result<std::string> PipedCommand::StartArgv(std::span<const char*> argv) {
   ZX_DEBUG_ASSERT(!process_);
@@ -24,6 +41,7 @@ fit::result<std::string> PipedCommand::StartArgv(std::span<const char*> argv) {
     actions.push_back({.action = FDIO_SPAWN_ACTION_TRANSFER_FD,
                        .fd = {.local_fd = fd.release(), .target_fd = number}});
   }
+  redirect_.clear();
 
   char err_msg[FDIO_SPAWN_ERR_MSG_MAX_LENGTH];
   zx_status_t status =

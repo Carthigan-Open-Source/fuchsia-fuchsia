@@ -38,9 +38,10 @@ namespace {
 
 constexpr std::string_view kStdinoutFilename = "-";
 
-constexpr char kOptString[] = "c:e:m:M:o:p:t:w:x:dDC:";
+constexpr char kOptString[] = "c:f:e:m:M:o:p:t:w:x:dDC:";
 constexpr option kLongOpts[] = {
     {"cat-from", required_argument, nullptr, 'c'},      //
+    {"cat-from-fd", required_argument, nullptr, 'f'},   //
     {"cat-to", required_argument, nullptr, 'o'},        //
     {"echo", required_argument, nullptr, 'e'},          //
     {"memory", required_argument, nullptr, 'm'},        //
@@ -57,7 +58,7 @@ constexpr option kLongOpts[] = {
 int Usage() {
   fprintf(stderr,
           "Usage: test-child [--echo=STRING] [--memory=STRING] [--memory-ints=INT,...] "
-          "[--cat-from=FILE] [--cat-to=FILE] "
+          "[--cat-from=FILE] [--cat-from-fd=FD] [--cat-to=FILE] "
           "[--threads=N]\n");
   return 1;
 }
@@ -176,6 +177,10 @@ int main(int argc, char** argv) {
 
       case 'c':
         CatFrom(optarg);
+        continue;
+
+      case 'f':
+        Cat(fbl::unique_fd{atoi(optarg)}, STDOUT_FILENO);
         continue;
 
       case 'o':

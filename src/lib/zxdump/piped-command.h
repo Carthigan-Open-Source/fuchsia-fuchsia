@@ -28,7 +28,8 @@ class PipedCommand {
  public:
   PipedCommand() = default;
   PipedCommand(const PipedCommand&) = delete;
-  PipedCommand(PipedCommand&&) = default;
+  PipedCommand(PipedCommand&& other) noexcept;
+  PipedCommand& operator=(PipedCommand&& other) noexcept;
 
   ~PipedCommand();
 

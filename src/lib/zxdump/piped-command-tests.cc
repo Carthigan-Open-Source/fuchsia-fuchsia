@@ -4,8 +4,10 @@
 
 #include <fcntl.h>
 #include <lib/fit/defer.h>
+#include <unistd.h>
 
 #include <cerrno>
+#include <cstring>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -79,6 +81,122 @@ TEST(ZxdumpTests, PipedCommandProcessOwnership) {
   int status;
   ASSERT_NO_FATAL_FAILURE(WaitFor(std::move(process), status));
   EXPECT_EQ(status, 42);
+}
+
+TEST(ZxdumpTests, PipedCommandMove) {
+  ASSERT_TRUE(NoChildren());
+  decltype(zxdump::PipedCommand().process()) process;
+  {
+    zxdump::PipedCommand moved_assigned;
+    ASSERT_TRUE(moved_assigned.Start(TestChildPath(), {"-x", "0"}).is_ok());
+    {
+      zxdump::PipedCommand moved_constructed = [] {
+        zxdump::PipedCommand orig;
+        auto result = orig.Start(TestChildPath(), {"-x", "17"});
+        EXPECT_TRUE(result.is_ok()) << result.error_value();
+        EXPECT_TRUE(IsProcess(orig.process()));
+        zxdump::PipedCommand dest(std::move(orig));
+        EXPECT_FALSE(IsProcess(orig.process()));  // NOLINT(bugprone-use-after-move)
+        EXPECT_TRUE(IsProcess(dest.process()));
+        return dest;
+      }();
+      ASSERT_TRUE(IsProcess(moved_constructed.process()));
+      moved_assigned = std::move(moved_constructed);
+      EXPECT_FALSE(IsProcess(moved_constructed.process()));  // NOLINT(bugprone-use-after-move)
+    }
+    ASSERT_TRUE(IsProcess(moved_assigned.process()));
+    process = std::move(moved_assigned).process();
+    EXPECT_FALSE(IsProcess(moved_assigned.process()));  // NOLINT(bugprone-use-after-move)
+  }
+  int status;
+  // On Fuchsia, `process` is a move-only zx::process.
+  ASSERT_NO_FATAL_FAILURE(
+      WaitFor(std::move(process), status));  // NOLINT(performance-move-const-arg)
+  EXPECT_EQ(status, 17);
+  ASSERT_TRUE(NoChildren());
+}
+
+TEST(ZxdumpTests, PipedCommandRedirectClosesParentAndPreservesSameFd) {
+  auto make_pipe = [](std::string_view payload, fbl::unique_fd& read_end) {
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0) << strerror(errno);
+    read_end.reset(fds[0]);
+    fbl::unique_fd write_end{fds[1]};
+    ASSERT_EQ(write(write_end.get(), payload.data(), payload.size()),
+              static_cast<ssize_t>(payload.size()));
+  };
+
+  auto read_all = [](int fd, std::string& out) {
+    out.clear();
+    char buf[64];
+    while (true) {
+      ssize_t n = read(fd, buf, sizeof(buf));
+      ASSERT_GE(n, 0) << strerror(errno);
+      if (n == 0) {
+        break;
+      }
+      out.append(buf, static_cast<size_t>(n));
+    }
+  };
+
+  // Same-fd redirection with FD_CLOEXEC set must clear FD_CLOEXEC without
+  // closing the descriptor, and parent must close its copy of redirected fds.
+  {
+    constexpr std::string_view kPayload = "same-fd-ok";
+
+    fbl::unique_fd in_read;
+    ASSERT_NO_FATAL_FAILURE(make_pipe(kPayload, in_read));
+    const int self_fd = in_read.get();
+    ASSERT_EQ(fcntl(self_fd, F_SETFD, FD_CLOEXEC), 0) << strerror(errno);
+
+    int out_pipe[2];
+    ASSERT_EQ(pipe(out_pipe), 0) << strerror(errno);
+    fbl::unique_fd out_read{out_pipe[0]};
+    fbl::unique_fd out_write{out_pipe[1]};
+
+    zxdump::PipedCommand child;
+    child.Redirect(self_fd, std::move(in_read));
+    child.Redirect(STDOUT_FILENO, std::move(out_write));
+
+    auto result = child.Start(TestChildPath(), {"-f", std::to_string(self_fd), "-x", "0"});
+    ASSERT_TRUE(result.is_ok()) << result.error_value();
+
+    // Read to EOF while `child` is still alive: this would deadlock if the
+    // parent kept its copy of out_pipe[1] open in redirect_, and would fail if
+    // self_fd was closed or kept FD_CLOEXEC after the no-op dup2(self_fd, self_fd).
+    std::string output;
+    ASSERT_NO_FATAL_FAILURE(read_all(out_read.get(), output));
+    EXPECT_EQ(output, kPayload);
+  }
+
+  // Swapped/overlapping target and source descriptors must not clobber each
+  // other before dup2 completes.
+  {
+    fbl::unique_fd a_read;
+    fbl::unique_fd b_read;
+    ASSERT_NO_FATAL_FAILURE(make_pipe("alpha-", a_read));
+    ASSERT_NO_FATAL_FAILURE(make_pipe("omega", b_read));
+    const int fd_a = a_read.get();
+    const int fd_b = b_read.get();
+
+    int out_pipe[2];
+    ASSERT_EQ(pipe(out_pipe), 0) << strerror(errno);
+    fbl::unique_fd out_read{out_pipe[0]};
+    fbl::unique_fd out_write{out_pipe[1]};
+
+    zxdump::PipedCommand child;
+    child.Redirect(fd_a, std::move(b_read));
+    child.Redirect(fd_b, std::move(a_read));
+    child.Redirect(STDOUT_FILENO, std::move(out_write));
+
+    auto result = child.Start(TestChildPath(),
+                              {"-f", std::to_string(fd_a), "-f", std::to_string(fd_b), "-x", "0"});
+    ASSERT_TRUE(result.is_ok()) << result.error_value();
+
+    std::string output;
+    ASSERT_NO_FATAL_FAILURE(read_all(out_read.get(), output));
+    EXPECT_EQ(output, "omegaalpha-");
+  }
 }
 
 TEST(ZxdumpTests, PipedCommandRedirect) {
