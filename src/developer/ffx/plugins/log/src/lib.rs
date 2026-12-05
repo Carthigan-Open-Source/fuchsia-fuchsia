@@ -143,8 +143,21 @@ struct DeviceConnection {
 
 async fn connect_to_rcs(
     rcs_connector: &RetryConnector<RemoteControlProxyHolder>,
+    disable_reconnect: bool,
 ) -> fho::Result<RemoteControlProxyHolder> {
-    rcs_connector.try_connect_indefinitely(|_target, _err| Ok(())).await
+    if disable_reconnect {
+        rcs_connector
+            .try_connect(|target, err| {
+                let target = target.as_deref().unwrap_or("target");
+                match err {
+                    Some(err) => fho::return_user_error!("Failed to connect to {target}: {err}"),
+                    None => fho::return_user_error!("Failed to connect to {target}"),
+                }
+            })
+            .await
+    } else {
+        rcs_connector.try_connect_indefinitely(|_target, _err| Ok(())).await
+    }
 }
 
 trait ArchiveAccessorConnector: fdomain_client::fidl::DiscoverableProtocolMarker {
@@ -191,9 +204,10 @@ async fn connect_to_target(
     stream_mode: &mut fdomain_fuchsia_diagnostics::StreamMode,
     prev_boot_id: Option<u64>,
     rcs_connector: &RetryConnector<RemoteControlProxyHolder>,
+    disable_reconnect: bool,
 ) -> Result<DeviceConnection, LogError> {
     // Connect to device
-    let rcs_client = connect_to_rcs(rcs_connector).await?;
+    let rcs_client = connect_to_rcs(rcs_connector, disable_reconnect).await?;
     let host_id = rcs_client.identify_host().await??;
 
     let boot_timestamp = host_id.boot_timestamp_nanos.ok_or(LogError::NoBootTimestamp)?;
@@ -293,31 +307,34 @@ where
     let mut prev_boot_id = None;
     let is_ai = is_invoked_by_agent(&env);
     loop {
-        let connection;
-        let mut backoff = 0;
-        let mut last_error = None;
-        if disable_reconnect && prev_boot_id.is_some() {
-            return Ok(());
-        }
-        loop {
-            if matches!(stream_mode, fdomain_fuchsia_diagnostics::StreamMode::Snapshot) && is_ai {
-                let connection_fut =
-                    pin!(connect_to_target(&mut stream_mode, prev_boot_id, &rcs_connector));
-                let timeout_fut = pin!(clock.sleep(std::time::Duration::from_secs(10)));
-                match select(connection_fut, timeout_fut).await {
-                    futures::future::Either::Left((Ok(a), _)) => {
-                        connection = a;
-                        break;
-                    }
-                    _ => return Err(LogError::AIAgentTimedOut),
+        let is_ai_snapshot =
+            matches!(stream_mode, fdomain_fuchsia_diagnostics::StreamMode::Snapshot) && is_ai;
+        let connection = if is_ai_snapshot {
+            let connection_fut = pin!(connect_to_target(
+                &mut stream_mode,
+                prev_boot_id,
+                &rcs_connector,
+                disable_reconnect,
+            ));
+            let timeout_fut = pin!(clock.sleep(std::time::Duration::from_secs(10)));
+            match select(connection_fut, timeout_fut).await {
+                futures::future::Either::Left((Ok(a), _)) => a,
+                futures::future::Either::Left((Err(err), _)) if disable_reconnect => {
+                    return Err(err);
                 }
-            } else {
+                _ => return Err(LogError::AIAgentTimedOut),
+            }
+        } else if disable_reconnect {
+            connect_to_target(&mut stream_mode, prev_boot_id, &rcs_connector, true).await?
+        } else {
+            let mut backoff = 0;
+            let mut last_error = None;
+            loop {
                 let err =
-                    match connect_to_target(&mut stream_mode, prev_boot_id, &rcs_connector).await {
-                        Ok(connected) => {
-                            connection = connected;
-                            break;
-                        }
+                    match connect_to_target(&mut stream_mode, prev_boot_id, &rcs_connector, false)
+                        .await
+                    {
+                        Ok(connected) => break connected,
                         Err(err) => err,
                     };
                 backoff = (backoff + 1).min(10);
@@ -336,7 +353,7 @@ where
                 }
                 clock.sleep(std::time::Duration::from_secs(backoff)).await;
             }
-        }
+        };
         let prev_boot_id_for_logging = prev_boot_id;
         prev_boot_id = connection.boot_id;
 
@@ -413,6 +430,9 @@ where
                 writeln!(formatter.writer().stderr(), "{err}")?;
             }
         }
+        if disable_reconnect {
+            break;
+        }
     }
     Ok(())
 }
@@ -445,9 +465,11 @@ mod tests {
     use assert_matches::assert_matches;
     use chrono::{Local, TimeZone};
     use diagnostics_data::{BuilderArgs, LogsDataBuilder, Severity, Timestamp};
+    use fdomain_fuchsia_developer_remotecontrol::IdentifyHostError;
     use fdomain_fuchsia_diagnostics::StreamMode;
     use ffx_log_command_output::CommandOutput;
     use ffx_writer::{Format, TestBuffers, VerifiedMachineWriter};
+    use fho::TryFromEnv;
     use fuchsia_async as fasync;
     use futures::StreamExt;
     use log_command_fdomain::{
@@ -457,6 +479,7 @@ mod tests {
     };
     use moniker::Moniker;
     use selectors::parse_log_interest_selector;
+    use test_case::test_case;
 
     const TEST_STR: &str = "[1980-01-01 00:00:03.000][ffx] INFO: Hello world!\u{1b}[m\n";
     const RECONNECT_STR: &str = "[1970-01-01 00:00:00.000][ffx] INFO: Target device rebooted current_boot_id=42 previous_boot_id=1\u{1b}[m\n[1980-01-01 00:00:03.000][ffx] INFO: Hello world!\u{1b}[m\n";
@@ -879,10 +902,16 @@ ffx log --force-set-severity.
         .await;
     }
 
+    #[test_case(Some(1), Some(42); "with boot id")]
+    #[test_case(None, None; "without boot id")]
     #[fuchsia::test]
-    async fn logger_does_not_reconnect_if_disable_reconnect_flag_passed() {
+    async fn logger_does_not_reconnect_if_disable_reconnect_flag_passed(
+        boot_id: Option<u64>,
+        new_boot_id: Option<u64>,
+    ) {
         let selectors = vec![OneOrMany::One(parse_log_interest_selector("core/foo#INFO").unwrap())];
         let mut environment = TestEnvironment::new(TestEnvironmentConfig {
+            boot_id,
             send_connected_event: true,
             ..Default::default()
         })
@@ -923,9 +952,11 @@ ffx log --force-set-severity.
             Some(TestEvent::SetInterest(selectors.clone().into_iter().flatten().collect()))
         );
 
-        environment.reboot_target(Some(42));
+        environment.reboot_target(new_boot_id);
         // If reconnect is disabled, we should return Ok(())
         assert!(result.await.is_ok());
+        // The connection to the target is closed.
+        assert_matches!(event_stream.next().await, Some(TestEvent::LogSettingsClosed));
     }
 
     #[fuchsia::test]
@@ -1689,5 +1720,133 @@ ffx log --force-set-severity.
         );
         assert_eq!(lines[1], "Error connecting to device, retrying in 2 seconds.");
         assert_eq!(lines[2], "Error connecting to device, retrying in 3 seconds.");
+    }
+
+    /// Clock for the `--disable-reconnect` tests, where nothing may wait for a retry.
+    enum TestClock {
+        /// Panics on any sleep.
+        PanicOnSleep,
+        /// Never wakes up, so a timeout cannot fire.
+        Pending,
+    }
+
+    impl Clock for TestClock {
+        async fn sleep(&self, duration: std::time::Duration) {
+            match self {
+                Self::PanicOnSleep => {
+                    panic!("unexpected retry sleep of {duration:?} with disable_reconnect")
+                }
+                Self::Pending => futures::future::pending::<()>().await,
+            }
+        }
+    }
+
+    /// Runs `ffx log --disable-reconnect` to completion and checks that nothing, such as a retry
+    /// message, was written to stderr.
+    async fn run_disable_reconnect(
+        sub_command: LogSubCommand,
+        rcs_connector: RetryConnector<RemoteControlProxyHolder>,
+        clock: TestClock,
+        env: FakeEnv,
+    ) -> Result<(), LogError> {
+        let buffers = TestBuffers::default();
+        let writer = CommandOutputMachineWriter::new_test(None, &buffers);
+        let cmd = LogCommand {
+            sub_command: Some(sub_command),
+            filters: LogFilterArgs {
+                symbolize: Some(SymbolizeMode::Off),
+                disable_reconnect: true,
+                ..Default::default()
+            },
+            ..LogCommand::default()
+        };
+        let result =
+            log_main(writer, cmd, None::<NoOpSymbolizer>, rcs_connector, false, clock, env).await;
+        assert_eq!(buffers.into_stderr_str(), "");
+        result
+    }
+
+    #[fuchsia::test]
+    async fn logger_fails_fast_on_target_not_found_with_disable_reconnect() {
+        let test_env = ffx_config::test_env()
+            .user_config(ffx_config::keys::NETWORK_ENABLED, false)
+            .user_config(ffx_config::keys::USB_ENABLED, false)
+            .user_config(ffx_config::keys::DISCOVERY_TIMEOUT_MS, 100)
+            .build()
+            .unwrap();
+        let fho_env = fho::FhoEnvironment::new_with_args(&test_env.context, &["some", "test"]);
+        let rcs_connector = RetryConnector::try_from_env(&fho_env).await.unwrap();
+
+        let result = Box::pin(run_disable_reconnect(
+            LogSubCommand::Watch(RawWatchCommand::default()),
+            rcs_connector,
+            TestClock::PanicOnSleep,
+            FakeEnv::default(),
+        ))
+        .await;
+
+        assert_matches!(result, Err(LogError::Internal(fho::Error::User(_))));
+    }
+
+    #[fuchsia::test]
+    async fn logger_fails_fast_on_non_fatal_connect_error_with_disable_reconnect() {
+        let test_env = ffx_config::test_env().build().unwrap();
+        let fho_env = fho::FhoEnvironment::new_with_args(&test_env.context, &["some", "test"]);
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_clone = std::sync::Arc::clone(&attempts);
+        let resolution = ffx_target::Resolution::mock(move || {
+            attempts_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(fho::NonFatalError(anyhow::anyhow!("connection refused")).into())
+        });
+        target_holders::target_interface(&fho_env).set_connector_for_test(
+            ffx_target::TargetConnector::from_resolution_for_test(resolution),
+        );
+        let rcs_connector = RetryConnector::try_from_env(&fho_env).await.unwrap();
+
+        let result = Box::pin(run_disable_reconnect(
+            LogSubCommand::Watch(RawWatchCommand::default()),
+            rcs_connector,
+            TestClock::PanicOnSleep,
+            FakeEnv::default(),
+        ))
+        .await;
+
+        assert_matches!(result, Err(LogError::Internal(fho::Error::User(err))) => {
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("mock_target") && msg.contains("connection refused"),
+                "unexpected error message: {msg}"
+            );
+        });
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[fuchsia::test]
+    async fn logger_fails_fast_on_identify_host_error_with_disable_reconnect() {
+        let environment = TestEnvironment::new(TestEnvironmentConfig {
+            fail_device_connection: true,
+            ..Default::default()
+        })
+        .await;
+        let watch = LogSubCommand::Watch(RawWatchCommand::default());
+        let dump = LogSubCommand::Dump(RawDumpCommand::default());
+        let agent_env = FakeEnv {
+            vars: std::collections::HashMap::from([("ANTIGRAVITY_AGENT".into(), "1".into())]),
+        };
+        // An AI agent's dump races the connection against a timeout: the real error must
+        // surface, not AIAgentTimedOut.
+        let cases = [
+            (watch, TestClock::PanicOnSleep, FakeEnv::default()),
+            (dump, TestClock::Pending, agent_env),
+        ];
+        for (sub_command, clock, env) in cases {
+            let rcs_connector = environment.rcs_connector().await;
+            let result =
+                Box::pin(run_disable_reconnect(sub_command, rcs_connector, clock, env)).await;
+            assert_matches!(
+                result,
+                Err(LogError::IdentifyHostError(IdentifyHostError::ProxyConnectionFailed))
+            );
+        }
     }
 }

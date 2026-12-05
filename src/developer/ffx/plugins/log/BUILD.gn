@@ -205,6 +205,7 @@ if (is_host) {
              "//third_party/rust_crates:assert_matches",
              "//third_party/rust_crates:chrono",
              "//third_party/rust_crates:serde_json",
+             "//third_party/rust_crates:test-case",
              "//third_party/rust_crates:zerocopy",
            ]
   }
