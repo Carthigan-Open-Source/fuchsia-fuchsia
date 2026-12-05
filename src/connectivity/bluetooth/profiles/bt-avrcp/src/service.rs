@@ -63,8 +63,17 @@ where
                         })
                         .await
                     {
-                        warn!(peer_id:%, e:?; "Browse connection timeout");
-                        let _ = responder.send(Err(zx::Status::TIMED_OUT.into_raw()));
+                        let status = match e {
+                            PeerError::CommandNotSupported => {
+                                info!(peer_id:%; "Peer target does not support browsing");
+                                zx::Status::NOT_SUPPORTED
+                            }
+                            e => {
+                                warn!(peer_id:%, e:?; "Browse connection timeout");
+                                zx::Status::TIMED_OUT
+                            }
+                        };
+                        let _ = responder.send(Err(status.into_raw()));
                         return;
                     }
 
@@ -254,6 +263,31 @@ mod tests {
         }
     }
 
+    fn handle_get_controller_with<T>(
+        exec: &mut fasync::TestExecutor,
+        profile_proxy: ProfileProxy,
+        request: ServiceRequest,
+        transport: Transport,
+        configure_peer: impl FnOnce(&RemotePeerHandle) -> T,
+    ) -> (Channel, T, RemotePeerHandle) {
+        match request {
+            ServiceRequest::GetController { peer_id, reply } => {
+                let peer = RemotePeerHandle::spawn_peer(
+                    peer_id,
+                    Arc::new(TargetDelegate::new()),
+                    profile_proxy,
+                );
+                let (local, remote_control) = create_test_channels(transport);
+                peer.set_control_connection(AvcPeer::new(local));
+                let extra = configure_peer(&peer);
+                let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+                reply.send(Controller::new(peer.clone())).expect("reply should succeed");
+                (remote_control, extra, peer)
+            }
+            x => panic!("Unexpected request: {:?}", x),
+        }
+    }
+
     /// Tests that a request to register a target handler responds correctly.
     #[fuchsia::test]
     fn spawn_avrcp_target() {
@@ -367,6 +401,145 @@ mod tests {
 
         // The handler should end when the client is closed.
         assert_matches!(exec.run_until_stalled(&mut handler_fut).expect("should be ready"), Ok(()));
+    }
+
+    /// Tests that `GetBrowseControllerForTarget` fails immediately with `NOT_SUPPORTED` when the
+    /// peer's AVRCP Target service descriptor is already known and lacks `SUPPORTSBROWSING`.
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn get_browse_controller_unsupported_when_target_sdp_known(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let (peer_manager_proxy, peer_manager_requests) =
+            create_proxy_and_stream::<PeerManagerMarker>();
+        let (client_sender, mut service_request_receiver) = mpsc::channel(512);
+        let (profile_proxy, _profile_requests) = create_proxy_and_stream::<ProfileMarker>();
+
+        let mut handler_fut =
+            pin!(handle_peer_manager_requests(peer_manager_requests, client_sender));
+
+        let (_bc_proxy, bcontroller_server) = create_proxy();
+        let mut request_fut = pin!(
+            peer_manager_proxy
+                .get_browse_controller_for_target(&PeerId(123).into(), bcontroller_server)
+        );
+        exec.run_until_stalled(&mut request_fut).expect_pending("should be pending");
+        exec.run_until_stalled(&mut handler_fut).expect_pending("should be pending");
+
+        let req = service_request_receiver.try_recv().expect("controller request should be made");
+        let (_remote_control, (), _peer) =
+            handle_get_controller_with(&mut exec, profile_proxy, req, transport, |peer| {
+                peer.set_target_descriptor(AvrcpService::Target {
+                    features: AvrcpTargetFeatures::CATEGORY1 | AvrcpTargetFeatures::PLAYERSETTINGS,
+                    psm: Psm::AVCTP,
+                    protocol_version: AvrcpProtocolVersion(1, 6),
+                });
+            });
+
+        exec.run_until_stalled(&mut handler_fut).expect_pending("should be pending");
+        // Without advancing fake time, the request should fail immediately with NOT_SUPPORTED.
+        assert_eq!(
+            exec.run_until_stalled(&mut request_fut)
+                .expect("should fail immediately without waiting for timeout")
+                .expect("FIDL call should succeed"),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
+    }
+
+    /// Tests that `GetBrowseControllerForTarget` aborts immediately with `NOT_SUPPORTED` if the
+    /// peer's AVRCP Target service descriptor is discovered without `SUPPORTSBROWSING` while
+    /// waiting for a browse connection.
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn get_browse_controller_unsupported_when_target_sdp_discovered_while_waiting(
+        transport: Transport,
+    ) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let (peer_manager_proxy, peer_manager_requests) =
+            create_proxy_and_stream::<PeerManagerMarker>();
+        let (client_sender, mut service_request_receiver) = mpsc::channel(512);
+        let (profile_proxy, _profile_requests) = create_proxy_and_stream::<ProfileMarker>();
+
+        let mut handler_fut =
+            pin!(handle_peer_manager_requests(peer_manager_requests, client_sender));
+
+        let (_bc_proxy, bcontroller_server) = create_proxy();
+        let mut request_fut = pin!(
+            peer_manager_proxy
+                .get_browse_controller_for_target(&PeerId(456).into(), bcontroller_server)
+        );
+        exec.run_until_stalled(&mut request_fut).expect_pending("should be pending");
+        exec.run_until_stalled(&mut handler_fut).expect_pending("should be pending");
+
+        let req = service_request_receiver.try_recv().expect("controller request should be made");
+        let (_remote_control, (), peer) =
+            handle_get_controller_with(&mut exec, profile_proxy, req, transport, |_| {});
+
+        exec.run_until_stalled(&mut handler_fut).expect_pending("should be pending");
+        // Still waiting because target SDP descriptor has not been discovered yet.
+        exec.run_until_stalled(&mut request_fut).expect_pending("should wait while SDP unknown");
+
+        // Now discover target descriptor without SUPPORTSBROWSING; wait should abort immediately.
+        peer.set_target_descriptor(AvrcpService::Target {
+            features: AvrcpTargetFeatures::CATEGORY1,
+            psm: Psm::AVCTP,
+            protocol_version: AvrcpProtocolVersion(1, 6),
+        });
+        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        assert_eq!(
+            exec.run_until_stalled(&mut request_fut)
+                .expect("should fail immediately once non-browsing descriptor is discovered")
+                .expect("FIDL call should succeed"),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
+    }
+
+    /// Tests that `GetBrowseControllerForTarget` fails immediately with `NOT_SUPPORTED` on a
+    /// dual-role peer whose shared browse channel is already connected (for example, opened by the
+    /// peer's Controller) when its Target descriptor lacks `SUPPORTSBROWSING`.
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn get_browse_controller_unsupported_on_dual_role_peer(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let (peer_manager_proxy, peer_manager_requests) =
+            create_proxy_and_stream::<PeerManagerMarker>();
+        let (client_sender, mut service_request_receiver) = mpsc::channel(512);
+        let (profile_proxy, _profile_requests) = create_proxy_and_stream::<ProfileMarker>();
+
+        let mut handler_fut =
+            pin!(handle_peer_manager_requests(peer_manager_requests, client_sender));
+
+        let (_bc_proxy, bcontroller_server) = create_proxy();
+        let mut request_fut = pin!(
+            peer_manager_proxy
+                .get_browse_controller_for_target(&PeerId(789).into(), bcontroller_server)
+        );
+        exec.run_until_stalled(&mut request_fut).expect_pending("should be pending");
+        exec.run_until_stalled(&mut handler_fut).expect_pending("should be pending");
+
+        let req = service_request_receiver.try_recv().expect("controller request should be made");
+        let (_remote_control, _remote_browse, peer) =
+            handle_get_controller_with(&mut exec, profile_proxy, req, transport, |peer| {
+                let (local_browse, remote_browse) = create_test_channels(transport);
+                peer.set_browse_connection(local_browse);
+                peer.set_target_descriptor(AvrcpService::Target {
+                    features: AvrcpTargetFeatures::CATEGORY1,
+                    psm: Psm::AVCTP,
+                    protocol_version: AvrcpProtocolVersion(1, 6),
+                });
+                remote_browse
+            });
+        assert!(peer.is_browse_connected());
+
+        exec.run_until_stalled(&mut handler_fut).expect_pending("should be pending");
+        assert_eq!(
+            exec.run_until_stalled(&mut request_fut)
+                .expect("should reject target without browsing even when browse channel is open")
+                .expect("FIDL call should succeed"),
+            Err(zx::Status::NOT_SUPPORTED.into_raw())
+        );
     }
 
     #[test_case(Transport::Socket ; "socket")]

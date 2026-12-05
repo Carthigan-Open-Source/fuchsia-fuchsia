@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use anyhow::Error;
+use bt_avctp::Error as AvctpError;
 use fidl::endpoints::RequestStream;
 use fidl_fuchsia_bluetooth_avrcp::*;
 use fidl_fuchsia_bluetooth_avrcp_test::*;
@@ -20,6 +21,7 @@ impl From<PeerError> for ControllerError {
     fn from(e: PeerError) -> Self {
         match e {
             PeerError::PacketError(_) => ControllerError::PacketEncoding,
+            PeerError::AvctpError(AvctpError::Timeout) => ControllerError::TimedOut,
             PeerError::AvctpError(_) => ControllerError::ProtocolError,
             PeerError::RemoteNotFound => ControllerError::RemoteNotConnected,
             PeerError::CommandNotSupported => ControllerError::CommandNotImplemented,
@@ -716,5 +718,91 @@ mod tests {
             let command = get_next_avctp_command(&mut exec, &mut avctp_cmd_stream);
             let _ = decode_avctp_command(&command, PduId::GetItemAttributes);
         }
+    }
+
+    /// Tests that an unanswered vendor-dependent command times out with `TimedOut`,
+    /// frees its AVCTP transaction label, and does not wedge subsequent requests on
+    /// `ControllerService`.
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn vendor_dependent_command_timeout_recovers(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (controller, remote_avc_peer, remote_avctp_peer) = set_up(transport);
+        let mut avc_cmd_stream = remote_avc_peer.take_command_stream();
+        let mut avctp_cmd_stream = remote_avctp_peer.take_command_stream();
+        expect_outgoing_commands(&mut exec, &mut avc_cmd_stream, &mut avctp_cmd_stream);
+
+        let (proxy, server) = create_proxy_and_stream::<ControllerMarker>();
+        let mut client = ControllerService::new(controller, server);
+        let mut run_fut = pin!(client.run());
+        exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+
+        // Issue 16 unanswered requests (matching bt-avctp's MAX_TRANSACTIONS = 16) to verify
+        // both timeout recovery and AVCTP transaction label cleanup.
+        let mut unanswered_commands = Vec::new();
+        for _ in 0..16 {
+            let mut request_fut = proxy.get_media_attributes();
+            exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+            exec.run_until_stalled(&mut request_fut).expect_pending("should be pending");
+
+            let command = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            let (pdu_id, _) = decode_avc_vendor_command(&command).expect("should decode");
+            assert_eq!(pdu_id, PduId::GetElementAttributes);
+            // Hold onto the command without replying so the channel stays open.
+            unanswered_commands.push(command);
+
+            // Before the timeout expires, the request should still be pending.
+            exec.set_fake_time(fasync::MonotonicInstant::after(
+                zx::MonotonicDuration::from_millis(500),
+            ));
+            let _ = exec.wake_expired_timers();
+            exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+            exec.run_until_stalled(&mut request_fut).expect_pending("should still be pending");
+
+            // Advance past the command response timeout.
+            exec.set_fake_time(fasync::MonotonicInstant::after(
+                zx::MonotonicDuration::from_seconds(2),
+            ));
+            let _ = exec.wake_expired_timers();
+            exec.run_until_stalled(&mut run_fut).expect_pending("service should keep running");
+            assert_matches!(
+                exec.run_until_stalled(&mut request_fut).expect("timed-out request should finish"),
+                Ok(Err(ControllerError::TimedOut))
+            );
+        }
+
+        // A 17th request should still succeed once the peer responds.
+        let mut play_status_fut = proxy.get_play_status();
+        exec.run_until_stalled(&mut run_fut).expect_pending("should be pending");
+        exec.run_until_stalled(&mut play_status_fut).expect_pending("should be pending");
+
+        let command = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+        let (pdu_id, _) = decode_avc_vendor_command(&command).expect("should decode");
+        assert_eq!(pdu_id, PduId::GetPlayStatus);
+        let resp = GetPlayStatusResponse {
+            song_length: 100,
+            song_position: SONG_POSITION_NOT_SUPPORTED,
+            playback_status: crate::packets::PlaybackStatus::Playing,
+        }
+        .encode_packet()
+        .expect("should encode");
+        let _ = command
+            .send_response(bt_avctp::AvcResponseType::ImplementedStable, &resp[..])
+            .expect("should send response");
+
+        exec.run_until_stalled(&mut run_fut).expect_pending("service should keep running");
+        let status = exec
+            .run_until_stalled(&mut play_status_fut)
+            .expect("follow-up request should finish")
+            .expect("FIDL call should succeed")
+            .expect("play status should succeed");
+        assert_eq!(status.song_length, Some(100));
+        assert_eq!(
+            status.playback_status,
+            Some(fidl_fuchsia_bluetooth_avrcp::PlaybackStatus::Playing)
+        );
     }
 }

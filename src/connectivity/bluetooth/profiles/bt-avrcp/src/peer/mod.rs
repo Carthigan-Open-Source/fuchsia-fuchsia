@@ -2,11 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use bt_avctp::{AvcCommandResponse, AvcCommandType, AvcPeer, AvcResponseType, AvctpPeer};
+use bt_avctp::{
+    AvcCommandResponse, AvcCommandType, AvcPeer, AvcResponseType, AvctpPeer, Error as AvctpError,
+};
 use derivative::Derivative;
 use fidl_fuchsia_bluetooth as fidl_bt;
 use fidl_fuchsia_bluetooth_bredr as bredr;
-use fuchsia_async as fasync;
+use fuchsia_async::{self as fasync, TimeoutExt};
 use fuchsia_bluetooth::profile::Psm;
 use fuchsia_bluetooth::types::{Channel, PeerId};
 use fuchsia_inspect::Property;
@@ -64,6 +66,12 @@ const CONNECTION_THRESHOLD: zx::MonotonicDuration = zx::MonotonicDuration::from_
 /// size. The local RX MTU is configured by L2CAP to the stack maximum when
 /// `ChannelParameters::max_rx_packet_size` is left unset.
 pub(crate) const MIN_BROWSE_TX_SDU_SIZE: usize = 335;
+
+/// Maximum time to wait for a response to an outgoing vendor-dependent or browse command.
+/// Set to 2x `T_MTP` (1000ms, AVRCP 1.6.2 Section 15) to accommodate sniff-mode exit and
+/// link retransmissions while preventing unresponsive peers from wedging controllers or
+/// leaking AVCTP transaction labels.
+const COMMAND_RESPONSE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(2);
 
 #[derive(PartialEq)]
 pub enum PeerChannelState<T> {
@@ -683,9 +691,13 @@ impl RemotePeer {
 
     fn set_target_descriptor(&mut self, service: AvrcpService) {
         debug!("Set target descriptor for {}", self.peer_id);
+        let supports_browsing = service.supports_browsing();
         self.target_descriptor = Some(service);
         // Record inspect target features.
         self.inspect.record_target_features(service);
+        if !supports_browsing && !self.browse_connected() {
+            self.handle_new_connection_event(AVCTPConnectionType::Browse, false);
+        }
         self.wake_state_watcher();
     }
 
@@ -775,8 +787,13 @@ async fn send_vendor_dependent_command_internal(
     );
 
     loop {
+        let deadline = fasync::MonotonicInstant::after(COMMAND_RESPONSE_TIMEOUT);
         let response = loop {
-            let response = stream.next().await.ok_or(Error::CommandFailed)??;
+            let response = stream
+                .next()
+                .on_timeout(deadline, || Some(Err(AvctpError::Timeout)))
+                .await
+                .ok_or(Error::CommandFailed)??;
             trace!("vendor response {:?}", response);
             match (response.response_type(), command.command_type()) {
                 (AvcResponseType::Interim, _) => continue,
@@ -792,6 +809,14 @@ async fn send_vendor_dependent_command_internal(
 
         match VendorDependentPreamble::decode(&response[..]) {
             Ok(preamble) => {
+                if preamble.pdu_id != command.raw_pdu_id() {
+                    warn!(
+                        "Received mismatched vendor dependent PDU ID: expected {:#x}, got {:#x}",
+                        command.raw_pdu_id(),
+                        preamble.pdu_id
+                    );
+                    return Err(Error::UnexpectedResponse);
+                }
                 buf.extend_from_slice(&response[preamble.encoded_len()..]);
                 match preamble.packet_type() {
                     PacketType::Single | PacketType::Stop => {
@@ -832,8 +857,12 @@ async fn send_browse_command_internal(
         .record_command_sent(LoggedCommand::browse_from_raw(pdu_id), fasync::BootInstant::now());
 
     // Wait for result.
-    let result = stream.next().await.ok_or(Error::CommandFailed)?;
-    let response = result.map_err(|e| Error::AvctpError(e))?;
+    let result = stream
+        .next()
+        .on_timeout(COMMAND_RESPONSE_TIMEOUT, || Some(Err(AvctpError::Timeout)))
+        .await
+        .ok_or(Error::CommandFailed)?;
+    let response = result.map_err(Error::AvctpError)?;
     trace!("AVRCP response {:?}", response);
 
     match BrowsePreamble::decode(response.body()) {
@@ -931,6 +960,12 @@ impl RemotePeerHandle {
         self.peer.read().browse_connected()
     }
 
+    /// Returns whether the peer's discovered AVRCP Target service descriptor supports browsing,
+    /// or `None` if the Target service descriptor has not been discovered yet.
+    pub fn target_supports_browsing(&self) -> Option<bool> {
+        self.peer.read().target_descriptor.map(|desc| desc.supports_browsing())
+    }
+
     pub fn get_browsable_player(&self) -> Option<BrowsablePlayer> {
         self.peer.read().browsable_player.clone()
     }
@@ -966,6 +1001,10 @@ impl RemotePeerHandle {
                 Ok(AvcCommandResponse(AvcResponseType::Rejected, _)) => {
                     info!("Command rejected for {:?}: {:?}", peer_id, response);
                     Err(Error::CommandNotSupported)
+                }
+                Err(AvctpError::Timeout) => {
+                    warn!("Timeout sending avc command to {:?}", peer_id);
+                    Err(Error::AvctpError(AvctpError::Timeout))
                 }
                 Err(e) => {
                     warn!("Error sending avc command to {:?}: {:?}", peer_id, e);
@@ -2972,7 +3011,7 @@ pub(crate) mod tests {
         let _ = exec.wake_expired_timers();
         assert_matches!(
             exec.run_until_stalled(&mut unknown_fut),
-            Poll::Ready(Err(Error::CommandFailed))
+            Poll::Ready(Err(Error::AvctpError(AvctpError::Timeout)))
         );
 
         // 4. Vendor-dependent Control command (`SetAbsoluteVolume`), recorded before response.
@@ -3248,5 +3287,155 @@ pub(crate) mod tests {
             },
             metrics: contains {},
         });
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn vendor_dependent_command_interim_does_not_reset_timeout(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (peer_handle, _target_delegate, _profile_requests) = setup_remote_peer(PeerId(843));
+        let remote_control = set_incoming_control_connection(&peer_handle, transport);
+        let remote_avc = AvcPeer::new(remote_control);
+        let mut avc_cmd_stream = remote_avc.take_command_stream();
+
+        let cmd = GetPlayStatusCommand::new();
+        let mut cmd_fut = pin!(peer_handle.send_vendor_dependent_command(&cmd));
+        exec.run_until_stalled(&mut cmd_fut).expect_pending("waiting for response");
+
+        let command = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+
+        // Send an Interim response 1.5s into the 2s deadline.
+        exec.set_fake_time(zx::MonotonicDuration::from_millis(1500).after_now());
+        let _ = exec.wake_expired_timers();
+        let _ = command.send_response(AvcResponseType::Interim, &[]).expect("send interim");
+        exec.run_until_stalled(&mut cmd_fut).expect_pending("interim must not finish command");
+
+        // Advancing 600ms (2.1s total) must expire the original deadline despite the Interim frame.
+        exec.set_fake_time(zx::MonotonicDuration::from_millis(600).after_now());
+        let _ = exec.wake_expired_timers();
+        assert_matches!(
+            exec.run_until_stalled(&mut cmd_fut).expect("command should time out"),
+            Err(Error::AvctpError(AvctpError::Timeout))
+        );
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn vendor_dependent_command_continuation_gets_fresh_timeout(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (peer_handle, _target_delegate, _profile_requests) = setup_remote_peer(PeerId(846));
+        let remote_control = set_incoming_control_connection(&peer_handle, transport);
+        let remote_avc = AvcPeer::new(remote_control);
+        let mut avc_cmd_stream = remote_avc.take_command_stream();
+
+        let cmd = GetElementAttributesCommand::all_attributes();
+        let mut cmd_fut = pin!(peer_handle.send_vendor_dependent_command(&cmd));
+        exec.run_until_stalled(&mut cmd_fut).expect_pending("waiting for start fragment");
+
+        let first_req = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+
+        // Reply with a Start fragment 1.5s into the initial 2s deadline.
+        exec.set_fake_time(zx::MonotonicDuration::from_millis(1500).after_now());
+        let _ = exec.wake_expired_timers();
+        let start_preamble = VendorDependentPreamble::new(
+            u8::from(&PduId::GetElementAttributes),
+            PacketType::Start,
+            1,
+        );
+        let mut start_resp = vec![0u8; start_preamble.encoded_len()];
+        start_preamble.encode(&mut start_resp[..]).expect("encode start preamble");
+        start_resp.push(0x00);
+        first_req
+            .send_response(AvcResponseType::ImplementedStable, &start_resp)
+            .expect("send start fragment");
+        drop(first_req);
+
+        // Receive the RequestContinuingResponse and hold it unanswered.
+        exec.run_until_stalled(&mut cmd_fut).expect_pending("waiting for continuation");
+        let cont_req = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+        let (cont_pdu, _) = decode_avc_vendor_command(&cont_req).expect("decode continuation");
+        assert_eq!(cont_pdu, PduId::RequestContinuingResponse);
+
+        // Advancing 1.0s (2.5s total, past the initial 2s deadline) must stay pending because the
+        // continuation request received a fresh 2s deadline.
+        exec.set_fake_time(zx::MonotonicDuration::from_millis(1000).after_now());
+        let _ = exec.wake_expired_timers();
+        exec.run_until_stalled(&mut cmd_fut)
+            .expect_pending("continuation should have its own deadline");
+
+        // Advancing another 1.1s (2.1s since continuation request) must time out.
+        exec.set_fake_time(zx::MonotonicDuration::from_millis(1100).after_now());
+        let _ = exec.wake_expired_timers();
+        assert_matches!(
+            exec.run_until_stalled(&mut cmd_fut).expect("continuation should time out"),
+            Err(Error::AvctpError(AvctpError::Timeout))
+        );
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn vendor_dependent_command_rejects_mismatched_pdu_id(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (peer_handle, _target_delegate, _profile_requests) = setup_remote_peer(PeerId(844));
+        let remote_control = set_incoming_control_connection(&peer_handle, transport);
+        let remote_avc = AvcPeer::new(remote_control);
+        let mut avc_cmd_stream = remote_avc.take_command_stream();
+
+        let status_cmd = GetPlayStatusCommand::new();
+        let mut status_fut = pin!(peer_handle.send_vendor_dependent_command(&status_cmd));
+        exec.run_until_stalled(&mut status_fut).expect_pending("waiting for play status");
+        let status_command = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+
+        // Deliver a GetElementAttributes response on GetPlayStatus's TxLabel without relying on
+        // bt-avctp's TxLabel allocation order.
+        let mismatched_resp = GetElementAttributesResponse(MediaAttributeEntries {
+            title: Some("a".to_string()),
+            ..Default::default()
+        })
+        .encode_packet()
+        .expect("should encode");
+        status_command
+            .send_response(AvcResponseType::ImplementedStable, &mismatched_resp[..])
+            .expect("send mismatched response");
+
+        assert_matches!(
+            exec.run_until_stalled(&mut status_fut).expect("should reject mismatched PDU"),
+            Err(Error::UnexpectedResponse)
+        );
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn avc_passthrough_timeout_preserves_avctp_timeout_error(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (peer_handle, _target_delegate, _profile_requests) = setup_remote_peer(PeerId(845));
+        let remote_control = set_incoming_control_connection(&peer_handle, transport);
+        let remote_avc = AvcPeer::new(remote_control);
+        let mut avc_cmd_stream = remote_avc.take_command_stream();
+
+        let payload = [0x44, 0x00]; // Play key press.
+        let mut cmd_fut = pin!(peer_handle.send_avc_passthrough(&payload));
+        exec.run_until_stalled(&mut cmd_fut).expect_pending("waiting for passthrough response");
+        let _unanswered = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+
+        // Advance past bt-avctp's 1000ms passthrough timeout.
+        exec.set_fake_time(zx::MonotonicDuration::from_millis(1010).after_now());
+        let _ = exec.wake_expired_timers();
+        assert_matches!(
+            exec.run_until_stalled(&mut cmd_fut).expect("passthrough should time out"),
+            Err(Error::AvctpError(AvctpError::Timeout))
+        );
     }
 }

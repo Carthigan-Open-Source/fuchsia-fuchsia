@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use anyhow::format_err;
+use bt_avctp::Error as AvctpError;
 use fidl_fuchsia_bluetooth_avrcp as fidl_avrcp;
 use futures::channel::mpsc;
 use futures::{Future, StreamExt};
@@ -30,6 +31,7 @@ impl From<Error> for fidl_avrcp::BrowseControllerError {
     fn from(e: Error) -> Self {
         match e {
             Error::PacketError(_) => fidl_avrcp::BrowseControllerError::PacketEncoding,
+            Error::AvctpError(AvctpError::Timeout) => fidl_avrcp::BrowseControllerError::TimedOut,
             Error::AvctpError(_) => fidl_avrcp::BrowseControllerError::ProtocolError,
             Error::RemoteNotFound => fidl_avrcp::BrowseControllerError::RemoteNotConnected,
             Error::CommandNotSupported => fidl_avrcp::BrowseControllerError::CommandNotImplemented,
@@ -82,6 +84,9 @@ impl Controller {
 
     // Waits for the underlying peer browse connection to be established for this controller.
     pub async fn wait_for_browse_connection(&self) -> Result<(), Error> {
+        if self.peer.target_supports_browsing() == Some(false) {
+            return Err(Error::CommandNotSupported);
+        }
         if self.peer.is_browse_connected() {
             return Ok(());
         }
@@ -92,6 +97,11 @@ impl Controller {
 
         while let Some(connection) = receiver.next().await {
             match connection {
+                (AVCTPConnectionType::Browse, _)
+                    if self.peer.target_supports_browsing() == Some(false) =>
+                {
+                    return Err(Error::CommandNotSupported);
+                }
                 (AVCTPConnectionType::Browse, true) => return Ok(()),
                 _ => {}
             }
@@ -944,5 +954,55 @@ pub mod tests {
         assert_eq!(attrs.playing_time.as_deref().map(str::len), Some(65_535));
 
         let _ = fidl::persist(&attrs).expect("FIDL encoding should succeed");
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn browse_command_timeout_recovers(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(5_000_000_000));
+
+        let (mut controller, remote_avc_peer, remote_avctp_peer) = set_up(transport);
+        let mut avctp_cmd_stream = remote_avctp_peer.take_command_stream();
+        let mut avc_cmd_stream = remote_avc_peer.take_command_stream();
+        expect_outgoing_commands(&mut exec, &mut avc_cmd_stream, &mut avctp_cmd_stream);
+
+        {
+            let get_players_fut = controller.get_media_player_items(0, 5, false);
+            let mut get_players_fut = pin!(get_players_fut);
+            exec.run_until_stalled(&mut get_players_fut).expect_pending("result not ready");
+
+            // Read command on browse channel and hold it without replying.
+            let _unanswered_cmd = get_next_avctp_command(&mut exec, &mut avctp_cmd_stream);
+
+            exec.set_fake_time(fasync::MonotonicInstant::after(
+                zx::MonotonicDuration::from_millis(500),
+            ));
+            let _ = exec.wake_expired_timers();
+            exec.run_until_stalled(&mut get_players_fut).expect_pending("should still be pending");
+
+            exec.set_fake_time(fasync::MonotonicInstant::after(
+                zx::MonotonicDuration::from_seconds(2),
+            ));
+            let _ = exec.wake_expired_timers();
+            assert_matches!(
+                exec.run_until_stalled(&mut get_players_fut)
+                    .expect("timed-out browse command should finish"),
+                Err(fidl_avrcp::BrowseControllerError::TimedOut)
+            );
+        }
+
+        // Subsequent browse commands should still work once the peer responds.
+        let get_players_fut = controller.get_media_player_items(0, 5, false);
+        let mut get_players_fut = pin!(get_players_fut);
+        exec.run_until_stalled(&mut get_players_fut).expect_pending("result not ready");
+        let command = get_next_avctp_command(&mut exec, &mut avctp_cmd_stream);
+        let resp = GetFolderItemsResponse::new_success(1, vec![]);
+        send_avctp_response(PduId::GetFolderItems, &resp, &command);
+        assert_matches!(
+            exec.run_until_stalled(&mut get_players_fut).expect("follow-up should finish"),
+            Ok(items) if items.is_empty()
+        );
     }
 }
