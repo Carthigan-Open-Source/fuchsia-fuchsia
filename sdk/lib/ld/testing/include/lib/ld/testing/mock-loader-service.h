@@ -7,8 +7,10 @@
 
 #include <fidl/fuchsia.ldsvc/cpp/wire.h>
 #include <lib/zx/result.h>
+#include <lib/zx/time.h>
 
 #include <filesystem>
+#include <memory>
 #include <string_view>
 
 #include <gmock/gmock.h>
@@ -37,9 +39,26 @@ namespace ld::testing {
 //
 // If there are multiple Expect* handles set for the MockLoaderService, the
 // test will verify the requests are made in the order of the Expect* calls.
+//
+// By default (kSynchronous), each request is answered immediately.  With a
+// nonzero async_delay, the server instead holds replies until that long after
+// the last request arrived, so that pipelined requests accumulate into a
+// batch, and then sends the batch's replies in a pseudo-random order.  The
+// permutation comes from a PRNG seeded with gtest's random seed, so it can be
+// reproduced with --gtest_random_seed.  A client making one synchronous call
+// at a time still gets each reply after async_delay rather than hanging.
 class MockLoaderService {
  public:
-  MockLoaderService();
+  // This async_delay value (the default) means replies are sent immediately
+  // and in order.
+  static constexpr zx::duration kSynchronous = zx::duration{0};
+
+  // This is a reasonable async_delay for a pipelining client: long enough for
+  // a few back-to-back requests to land in one batch, but short enough not to
+  // slow tests down much.
+  static constexpr zx::duration kDefaultAsyncDelay = zx::msec(20);
+
+  explicit MockLoaderService(zx::duration async_delay = kSynchronous);
 
   MockLoaderService(const MockLoaderService&) = delete;
 
@@ -53,6 +72,8 @@ class MockLoaderService {
 
   // Returns true if Init() has been called and succeeded.
   bool Ready() const { return static_cast<bool>(mock_server_); }
+
+  zx::duration async_delay() const { return async_delay_; }
 
   // Tell the mock server to expect a LoadObject request for a VMO with `name`
   // and to return the `expected_result`.
@@ -75,19 +96,21 @@ class MockLoaderService {
   // made in the order that Expect* functions are called, without interfering
   // with other mock objects as ::testing::InSequence would.
   ::testing::Sequence sequence_;
+  zx::duration async_delay_ = kSynchronous;
 };
 
-// MockLoaderForTest is used by tests to manage an instance of the
+// MockLoaderServiceForTest is used by tests to manage an instance of the
 // MockLoaderService. This class provides the public test API to prime the mock
 // loader with FIDL request expectations and the responses the mock loader
 // should return when receiving the request.
 //
-// MockLoaderForTest lazily initializes its mock_loader_ member, so tests must
-// call Init() before interacting with the mock loader service:
+// MockLoaderServiceForTest lazily initializes its mock_loader_ member when
+// expectations are added, or when client(), CallWithLdsvcInstalled(), or
+// LoadObject() is called.  TakeLdsvc() and BorrowLdsvc() do not start it and
+// return an invalid channel until it has been initialized:
 //
 // ```
 // MockLoaderServiceForTest mock_;
-// ASSERT_NO_FATAL_FAILURE(mock_.Init());
 // mock_.ExpectLoadObject("foo.so", zx::ok(zx::vmo()));
 // ...
 // ```
@@ -96,6 +119,13 @@ class MockLoaderServiceForTest {
   MockLoaderServiceForTest() = default;
   MockLoaderServiceForTest(const MockLoaderServiceForTest&) = delete;
   MockLoaderServiceForTest(MockLoaderServiceForTest&&) = delete;
+
+  // Set the reply delay (see MockLoaderService) for the mock loader service
+  // started lazily when expectations are added or client(),
+  // CallWithLdsvcInstalled(), or LoadObject() is called.  This must be called
+  // before any of those, and inside ASSERT_NO_FATAL_FAILURE(...).  Until the
+  // mock is started, TakeLdsvc() and BorrowLdsvc() return an invalid channel.
+  void set_async_delay(zx::duration async_delay);
 
   // Set the prefix used on names to look up using the ambient loader service.
   template <typename T>
@@ -187,6 +217,7 @@ class MockLoaderServiceForTest {
 
   std::unique_ptr<MockLoaderService> mock_loader_;
   std::filesystem::path path_prefix_;
+  zx::duration async_delay_ = MockLoaderService::kSynchronous;
 };
 
 }  // namespace ld::testing

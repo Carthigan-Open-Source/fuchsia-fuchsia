@@ -98,6 +98,7 @@ static_library("ld-testing") {
       "//sdk/lib/async-loop:async-loop-cpp",
       "//sdk/lib/async-loop:async-loop-default",
       "//sdk/lib/fdio",
+      "//sdk/lib/fit",
       "//src/storage/lib/vfs/cpp",
       "//third_party/googletest:gtest",
       "//zircon/system/ulib/zx",

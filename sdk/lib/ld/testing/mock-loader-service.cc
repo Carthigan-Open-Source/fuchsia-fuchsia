@@ -6,20 +6,37 @@
 
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
+#include <lib/async/cpp/task.h>
 #include <lib/async/dispatcher.h>
 #include <lib/elfldltl/testing/get-test-data.h>
 #include <lib/fit/defer.h>
+#include <lib/fit/function.h>
 #include <zircon/dlfcn.h>
+#include <zircon/status.h>
 
+#include <algorithm>
 #include <filesystem>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
+#include <gtest/gtest.h>
 
 namespace ld::testing {
 namespace {
 
 using ::testing::Mock;
 using ::testing::Return;
+
+// gtest chooses a fresh seed for each run unless --gtest_random_seed fixes it,
+// and prints the seed when shuffling test order (as the usual gtest_main in
+// this tree always does), so any permutation can be reproduced.
+std::default_random_engine::result_type GtestRandomSeed() {
+  return static_cast<std::default_random_engine::result_type>(
+      ::testing::UnitTest::GetInstance()->random_seed());
+}
 
 }  // namespace
 
@@ -31,13 +48,17 @@ class MockLoaderService::MockServer : public fidl::WireServer<fuchsia_ldsvc::Loa
  public:
   MockServer() = default;
 
-  ~MockServer() {
+  ~MockServer() override {
     if (backing_loop_) {
       backing_loop_->Shutdown();
     }
   }
 
-  void Init(fidl::ServerEnd<fuchsia_ldsvc::Loader> server) {
+  // This must be called exactly once, before any requests can arrive.
+  void Init(fidl::ServerEnd<fuchsia_ldsvc::Loader> server, zx::duration async_delay) {
+    ASSERT_FALSE(backing_loop_) << "MockServer::Init called twice";
+    ASSERT_GE(async_delay.get(), 0) << "negative async_delay";
+    async_delay_ = async_delay;
     backing_loop_.emplace(&kAsyncLoopConfigNoAttachToCurrentThread);
     zx_status_t status = backing_loop_->StartThread("MockLoaderService");
     ASSERT_EQ(status, ZX_OK) << zx_status_get_string(status);
@@ -54,6 +75,38 @@ class MockLoaderService::MockServer : public fidl::WireServer<fuchsia_ldsvc::Loa
   MOCK_METHOD(zx::result<>, MockConfig, (std::string));
 
  private:
+  // In synchronous mode, just send the reply now.  Otherwise, queue it and
+  // (re)start the timer so the whole batch is flushed async_delay_ after the
+  // last request arrived.  This and FlushReplies run on the backing loop's
+  // thread, where all the requests are dispatched.
+  template <class SyncCompleter, typename SendReply>
+  void Reply(SyncCompleter& completer, SendReply&& send_reply) {
+    if (async_delay_ == kSynchronous) {
+      std::forward<SendReply>(send_reply)(completer);
+      return;
+    }
+    pending_replies_.emplace_back([async_completer = completer.ToAsync(),
+                                   send_reply = std::forward<SendReply>(send_reply)]() mutable {
+      send_reply(async_completer);
+    });
+    flush_task_.Cancel();
+    zx_status_t status = flush_task_.PostDelayed(backing_loop_->dispatcher(), async_delay_);
+    // ZX_ERR_BAD_STATE means ~MockServer() is shutting down the loop, so
+    // pending_replies_ will be dropped once the worker thread exits.
+    if (status != ZX_OK && status != ZX_ERR_BAD_STATE) {
+      ADD_FAILURE() << "async::TaskBase::PostDelayed: " << zx_status_get_string(status);
+      FlushReplies();
+    }
+  }
+
+  void FlushReplies() {
+    std::vector<fit::callback<void()>> replies = std::exchange(pending_replies_, {});
+    std::ranges::shuffle(replies, random_engine_);
+    for (auto& reply : replies) {
+      reply();
+    }
+  }
+
   // The fidl::WireServer<fuchsia_ldsvc::Loader> implementation, each FIDL
   // method will call into its associated gMock method when invoked.
 
@@ -62,12 +115,16 @@ class MockLoaderService::MockServer : public fidl::WireServer<fuchsia_ldsvc::Loa
 
   void LoadObject(LoadObjectRequestView request, LoadObjectCompleter::Sync& completer) override {
     auto result = MockLoadObject(std::string(request->object_name.get()));
-    completer.Reply(result.status_value(), std::move(result).value_or(zx::vmo()));
+    zx_status_t status = result.status_value();
+    zx::vmo vmo = std::move(result).value_or(zx::vmo());
+    Reply(completer, [status, vmo = std::move(vmo)](auto& completer) mutable {
+      completer.Reply(status, std::move(vmo));
+    });
   }
 
   void Config(ConfigRequestView request, ConfigCompleter::Sync& completer) override {
     auto result = MockConfig(std::string(request->config.get()));
-    completer.Reply(result.status_value());
+    Reply(completer, [result](auto& completer) { completer.Reply(result.status_value()); });
   }
 
   // Clone is not used in ld tests.
@@ -75,17 +132,23 @@ class MockLoaderService::MockServer : public fidl::WireServer<fuchsia_ldsvc::Loa
     ADD_FAILURE() << "unexpected Clone call";
   }
 
+  zx::duration async_delay_ = kSynchronous;
+  std::default_random_engine random_engine_{GtestRandomSeed()};
+  std::vector<fit::callback<void()>> pending_replies_;
+  async::TaskClosureMethod<MockServer, &MockServer::FlushReplies> flush_task_{this};
   std::optional<async::Loop> backing_loop_;
 };
 
-MockLoaderService::MockLoaderService() = default;
+MockLoaderService::MockLoaderService(zx::duration async_delay) : async_delay_(async_delay) {}
 
 MockLoaderService::~MockLoaderService() = default;
 
 void MockLoaderService::Init() {
-  mock_server_ = std::make_unique<::testing::StrictMock<MockServer>>();
+  ASSERT_FALSE(mock_server_) << "MockLoaderService::Init called twice";
+  auto mock_server = std::make_unique<::testing::StrictMock<MockServer>>();
   auto endpoints = fidl::Endpoints<fuchsia_ldsvc::Loader>::Create();
-  ASSERT_NO_FATAL_FAILURE(mock_server_->Init(std::move(endpoints.server)));
+  ASSERT_NO_FATAL_FAILURE(mock_server->Init(std::move(endpoints.server), async_delay_));
+  mock_server_ = std::move(mock_server);
   mock_client_ = std::move(endpoints.client);
 
   // Provide protocol-valid default responses for unexpected calls.  These will
@@ -120,6 +183,12 @@ void MockLoaderService::ExpectConfig(std::string_view name, zx::result<> expecte
   EXPECT_CALL(*mock_server_, MockConfig(std::string{name}))
       .InSequence(sequence_)
       .WillOnce(Return(expected_result));
+}
+
+void MockLoaderServiceForTest::set_async_delay(zx::duration async_delay) {
+  ASSERT_FALSE(mock_loader_) << "set_async_delay called after mock loader service started";
+  ASSERT_GE(async_delay.get(), 0) << "negative async_delay";
+  async_delay_ = async_delay;
 }
 
 void MockLoaderServiceForTest::Needed(std::initializer_list<std::string_view> names) {
@@ -216,7 +285,9 @@ zx::vmo MockLoaderServiceForTest::GetVmo(std::string_view name) {
 
 void MockLoaderServiceForTest::ReadyMock() {
   if (!mock_loader_) {
-    mock_loader_ = std::make_unique<MockLoaderService>();
+    mock_loader_ = std::make_unique<MockLoaderService>(async_delay_);
+  }
+  if (!mock_loader_->Ready()) {
     ASSERT_NO_FATAL_FAILURE(mock_loader_->Init());
   }
 }
