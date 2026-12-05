@@ -6,12 +6,12 @@
 #define SRC_GRAPHICS_DISPLAY_DRIVERS_AMLOGIC_DISPLAY_CLOCK_H_
 
 #include <fidl/fuchsia.hardware.platform.device/cpp/wire.h>
+#include <lib/driver/incoming/cpp/namespace.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
+#include <lib/registers/registers-io.h>
 #include <lib/zx/result.h>
 
 #include <cstdint>
-
-#include <hwreg/mmio.h>
 
 #include "src/graphics/display/drivers/amlogic-display/dsi.h"
 #include "src/graphics/display/drivers/amlogic-display/panel-config.h"
@@ -28,6 +28,7 @@ class Clock {
   // Creating a Clock instance doesn't change the hardware state, and is
   // therefore safe to use when adopting a bootloader initialized device.
   static zx::result<std::unique_ptr<Clock>> Create(
+      fdf::Namespace& incoming,
       fidl::UnownedClientEnd<fuchsia_hardware_platform_device::Device> platform_device,
       bool already_enabled);
 
@@ -35,12 +36,11 @@ class Clock {
   //
   // `vpu_mmio` is the VPU MMIO register region. It must be a valid MMIO buffer.
   //
-  // `hhi_mmio` is the HHI (HIU) MMIO register region. It must be a valid MMIO
-  // buffer.
+  // `hhi_registers` provides mediated access to the HHI (HIU) register region.
   //
   // The VPU and HIU register regions are defined in Section 8.1 "Memory Map"
   // of the AMLogic A311D datasheet.
-  Clock(fdf::MmioBuffer vpu_mmio, fdf::MmioBuffer hhi_mmio, bool clock_enabled);
+  Clock(fdf::MmioBuffer vpu_mmio, registers::Registers hhi_registers, bool clock_enabled);
 
   zx::result<> Enable(const PanelConfig& panel_config);
   void Disable();
@@ -63,7 +63,7 @@ class Clock {
   zx::result<> WaitForHdmiPllToLock();
 
   fdf::MmioBuffer vpu_mmio_;
-  fdf::MmioBuffer hhi_mmio_;
+  registers::Registers hhi_registers_;
 
   HdmiPllConfigForMipiDsi pll_cfg_ = {};
   LcdTiming lcd_timing_ = {};

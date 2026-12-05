@@ -6,7 +6,9 @@
 #define SRC_GRAPHICS_DISPLAY_DRIVERS_AMLOGIC_DISPLAY_BOARD_RESOURCES_H_
 
 #include <fidl/fuchsia.hardware.platform.device/cpp/wire.h>
+#include <lib/driver/incoming/cpp/namespace.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
+#include <lib/registers/registers-io.h>
 #include <lib/zx/bti.h>
 #include <lib/zx/interrupt.h>
 #include <lib/zx/result.h>
@@ -48,8 +50,8 @@ constexpr std::string_view kMmioNameDsiPhy = "dsi-phy";
 // DesignWare Cores MIPI DSI Host Controller IP block.
 constexpr std::string_view kMmioNameDsiController = "dsi-controller";
 
-// HIU (Host Interface Unit) / HHI.
-constexpr std::string_view kMmioNameHhi = "hhi";
+// HIU (Host Interface Unit) / HHI register service parent.
+constexpr std::string_view kRegistersNameDisplayHiu = "display-hiu";
 
 // RTI registers of the AO (Always-On) power domain.
 // Also known as AO_RTI / AOBUS_RTI.
@@ -75,6 +77,11 @@ constexpr std::string_view kMmioNameHdmiTxTop = "hdmitx-top";
 zx::result<fdf::MmioBuffer> MapMmio(
     std::string_view mmio_name,
     fidl::UnownedClientEnd<fuchsia_hardware_platform_device::Device> platform_device);
+
+// Connects to the `fuchsia.hardware.registers/Service` instance `register_name`
+// in `incoming` and creates a `registers::Registers` for it.
+zx::result<registers::Registers> ConnectAndCreateRegisters(std::string_view register_name,
+                                                           fdf::Namespace& incoming);
 
 // The interrupt names are defined in the board driver's `display_irqs` table,
 // or in the board devicetree's display node.

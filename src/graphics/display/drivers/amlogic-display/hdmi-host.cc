@@ -173,10 +173,10 @@ zx::result<std::unique_ptr<HdmiTransmitter>> CreateHdmiTransmitter(
 }  // namespace
 
 HdmiHost::HdmiHost(std::unique_ptr<HdmiTransmitter> hdmi_transmitter, fdf::MmioBuffer vpu_mmio,
-                   fdf::MmioBuffer hhi_mmio, fdf::MmioBuffer gpio_mux_mmio)
+                   registers::Registers hhi_registers, fdf::MmioBuffer gpio_mux_mmio)
     : hdmi_transmitter_(std::move(hdmi_transmitter)),
       vpu_mmio_(std::move(vpu_mmio)),
-      hhi_mmio_(std::move(hhi_mmio)),
+      hhi_registers_(std::move(hhi_registers)),
       gpio_mux_mmio_(std::move(gpio_mux_mmio)) {
   ZX_DEBUG_ASSERT(hdmi_transmitter_ != nullptr);
 }
@@ -203,9 +203,10 @@ zx::result<std::unique_ptr<HdmiHost>> HdmiHost::Create(fdf::Namespace& incoming)
     return vpu_mmio_result.take_error();
   }
 
-  zx::result<fdf::MmioBuffer> hhi_mmio_result = MapMmio(kMmioNameHhi, platform_device);
-  if (hhi_mmio_result.is_error()) {
-    return hhi_mmio_result.take_error();
+  zx::result<registers::Registers> hhi_registers_result =
+      ConnectAndCreateRegisters(kRegistersNameDisplayHiu, incoming);
+  if (hhi_registers_result.is_error()) {
+    return hhi_registers_result.take_error();
   }
 
   zx::result<fdf::MmioBuffer> gpio_mux_mmio_result = MapMmio(kMmioNameGpioMux, platform_device);
@@ -224,7 +225,7 @@ zx::result<std::unique_ptr<HdmiHost>> HdmiHost::Create(fdf::Namespace& incoming)
   fbl::AllocChecker alloc_checker;
   std::unique_ptr<HdmiHost> hdmi_host = fbl::make_unique_checked<HdmiHost>(
       &alloc_checker, std::move(hdmi_transmitter).value(), std::move(vpu_mmio_result).value(),
-      std::move(hhi_mmio_result).value(), std::move(gpio_mux_mmio_result).value());
+      std::move(hhi_registers_result).value(), std::move(gpio_mux_mmio_result).value());
   if (!alloc_checker.check()) {
     fdf::error("Could not allocate memory for the HdmiHost instance.");
     return zx::error(ZX_ERR_NO_MEMORY);
@@ -234,6 +235,7 @@ zx::result<std::unique_ptr<HdmiHost>> HdmiHost::Create(fdf::Namespace& incoming)
 }
 
 zx_status_t HdmiHost::HostOn() {
+  registers::RegistersIo hhi_io(hhi_registers_);
   /* Step 1: Initialize various clocks related to the HDMI Interface*/
   gpio_mux_mmio_.Write32(
       SetFieldValue32(gpio_mux_mmio_.Read32(PAD_PULL_UP_EN_REG3), /*field_begin_bit=*/0,
@@ -254,20 +256,20 @@ zx_status_t HdmiHost::HostOn() {
 
   // enable clocks
   HdmiClockControl::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .SetHdmiTxSystemClockDivider(1)
       .set_hdmi_tx_system_clock_enabled(true)
       .set_hdmi_tx_system_clock_selection(
           HdmiClockControl::HdmiTxSystemClockSource::kExternalOscillator24Mhz)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
 
   // enable clk81 (needed for HDMI module and a bunch of other modules)
-  HhiGclkMpeg2Reg::Get().ReadFrom(&hhi_mmio_).set_clk81_en(1).WriteTo(&hhi_mmio_);
+  HhiGclkMpeg2Reg::Get().ReadFrom(&hhi_io).set_clk81_en(1).WriteTo(&hhi_io);
 
   // TODO(fxbug.com/132123): HDMI memory was supposed to be powered on during
   // the VPU power sequence. The AMLogic-supplied bringup code pauses for 5us
   // between each bit flip.
-  auto memory_power0 = MemoryPower0::Get().ReadFrom(&hhi_mmio_);
+  auto memory_power0 = MemoryPower0::Get().ReadFrom(&hhi_io);
   memory_power0.set_hdmi_memory0_powered_off(false);
   memory_power0.set_hdmi_memory1_powered_off(false);
   memory_power0.set_hdmi_memory2_powered_off(false);
@@ -276,7 +278,12 @@ zx_status_t HdmiHost::HostOn() {
   memory_power0.set_hdmi_memory5_powered_off(false);
   memory_power0.set_hdmi_memory6_powered_off(false);
   memory_power0.set_hdmi_memory7_powered_off(false);
-  memory_power0.WriteTo(&hhi_mmio_);
+  memory_power0.WriteTo(&hhi_io);
+  zx::result<> hhi_result = hhi_io.status();
+  if (hhi_result.is_error()) {
+    fdf::error("Failed to configure HDMI HIU registers: {}", hhi_result);
+    return hhi_result.status_value();
+  }
 
   zx::result<> reset_result = hdmi_transmitter_->Reset();  // only supports 1 display for now
   if (reset_result.is_error()) {
@@ -287,16 +294,21 @@ zx_status_t HdmiHost::HostOn() {
 }
 
 void HdmiHost::HostOff() {
+  registers::RegistersIo hhi_io(hhi_registers_);
   /* Close HDMITX PHY */
-  hhi_mmio_.Write32(0, HHI_HDMI_PHY_CNTL0);
-  hhi_mmio_.Write32(0, HHI_HDMI_PHY_CNTL3);
+  hhi_io.Write<uint32_t>(0, HHI_HDMI_PHY_CNTL0);
+  hhi_io.Write<uint32_t>(0, HHI_HDMI_PHY_CNTL3);
   /* Disable HPLL */
   HdmiPllControl0::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_hdmi_clock_out2_enabled(false)
       .set_hdmi_clock_out_enabled(false)
       .set_pll_enabled(false)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
+  zx::result<> hhi_result = hhi_io.status();
+  if (hhi_result.is_error()) {
+    fdf::error("Failed to disable HDMI HIU registers: {}", hhi_result);
+  }
 }
 
 zx_status_t HdmiHost::ModeSet(const display::DisplayTiming& timing) {
@@ -308,7 +320,10 @@ zx_status_t HdmiHost::ModeSet(const display::DisplayTiming& timing) {
   }
 
   pll_param clock_params = CalculateClockParameters(timing);
-  ConfigurePll(clock_params);
+  zx::result<> pll_result = ConfigurePll(clock_params);
+  if (pll_result.is_error()) {
+    return pll_result.status_value();
+  }
 
   vpu_mmio_.Write32(0, VPU_ENCP_VIDEO_EN);
   vpu_mmio_.Write32(0, VPU_ENCI_VIDEO_EN);
@@ -325,8 +340,14 @@ zx_status_t HdmiHost::ModeSet(const display::DisplayTiming& timing) {
   ConfigEncoder(timing);
 
   // Configure VDAC
-  hhi_mmio_.Write32(0, HHI_VDAC_CNTL0_G12A);
-  hhi_mmio_.Write32(8, HHI_VDAC_CNTL1_G12A);  // set Cdac_pwd [whatever that is]
+  registers::RegistersIo hhi_io(hhi_registers_);
+  hhi_io.Write<uint32_t>(0, HHI_VDAC_CNTL0_G12A);
+  hhi_io.Write<uint32_t>(8, HHI_VDAC_CNTL1_G12A);  // set Cdac_pwd [whatever that is]
+  zx::result<> hhi_result = hhi_io.status();
+  if (hhi_result.is_error()) {
+    fdf::error("Failed to configure VDAC HIU registers: {}", hhi_result);
+    return hhi_result.status_value();
+  }
 
   static constexpr designware_hdmi::ColorParam kColorParams{
       .input_color_format = designware_hdmi::ColorFormat::kCf444,
@@ -385,7 +406,10 @@ zx_status_t HdmiHost::ModeSet(const display::DisplayTiming& timing) {
   VpuHdmiSettingReg::Get().ReadFrom(&vpu_mmio_).set_src_sel(2).WriteTo(&vpu_mmio_);
 
   // setup hdmi phy
-  ConfigPhy();
+  zx::result<> phy_result = ConfigPhy();
+  if (phy_result.is_error()) {
+    return phy_result.status_value();
+  }
 
   fdf::info("done!!");
   return ZX_OK;
@@ -696,10 +720,11 @@ void HdmiHost::ConfigEncoder(const display::DisplayTiming& timing) {
   fdf::info("done");
 }
 
-void HdmiHost::ConfigPhy() {
-  HhiHdmiPhyCntl0Reg::Get().FromValue(0).WriteTo(&hhi_mmio_);
+zx::result<> HdmiHost::ConfigPhy() {
+  registers::RegistersIo hhi_io(hhi_registers_);
+  HhiHdmiPhyCntl0Reg::Get().FromValue(0).WriteTo(&hhi_io);
   HhiHdmiPhyCntl1Reg::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_hdmi_tx_phy_soft_reset(0)
       .set_hdmi_tx_phy_clk_en(0)
       .set_hdmi_fifo_enable(0)
@@ -714,39 +739,39 @@ void HdmiHost::ConfigPhy() {
       .set_new_prbs_sel(0)
       .set_new_prbs_prbsmode(0)
       .set_new_prbs_mode(0)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
 
   HhiHdmiPhyCntl1Reg::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_hdmi_tx_phy_soft_reset(1)
       .set_hdmi_tx_phy_clk_en(1)
       .set_hdmi_fifo_enable(1)
       .set_hdmi_fifo_wr_enable(1)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
   usleep(2);
   HhiHdmiPhyCntl1Reg::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_hdmi_tx_phy_soft_reset(0)
       .set_hdmi_tx_phy_clk_en(1)
       .set_hdmi_fifo_enable(1)
       .set_hdmi_fifo_wr_enable(1)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
   usleep(2);
   HhiHdmiPhyCntl1Reg::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_hdmi_tx_phy_soft_reset(1)
       .set_hdmi_tx_phy_clk_en(1)
       .set_hdmi_fifo_enable(1)
       .set_hdmi_fifo_wr_enable(1)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
   usleep(2);
   HhiHdmiPhyCntl1Reg::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_hdmi_tx_phy_soft_reset(0)
       .set_hdmi_tx_phy_clk_en(1)
       .set_hdmi_fifo_enable(1)
       .set_hdmi_fifo_wr_enable(1)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
   usleep(2);
 
   // The following configuration for HDMI PHY control register 0, 3 and 5 only
@@ -757,12 +782,18 @@ void HdmiHost::ConfigPhy() {
   // TODO(https://fxbug.dev/42075808): Set the PHY control registers properly if the
   // display uses a 4k resolution (3840 x 2160 or higher).
   HhiHdmiPhyCntl0Reg::Get().FromValue(0).set_hdmi_ctl1(0x33eb).set_hdmi_ctl2(0x4242).WriteTo(
-      &hhi_mmio_);
-  HhiHdmiPhyCntl3Reg::Get().FromValue(0x2ab0ff3b).WriteTo(&hhi_mmio_);
-  HhiHdmiPhyCntl5Reg::Get().FromValue(0x00000003).WriteTo(&hhi_mmio_);
+      &hhi_io);
+  HhiHdmiPhyCntl3Reg::Get().FromValue(0x2ab0ff3b).WriteTo(&hhi_io);
+  HhiHdmiPhyCntl5Reg::Get().FromValue(0x00000003).WriteTo(&hhi_io);
+  zx::result<> hhi_result = hhi_io.status();
+  if (hhi_result.is_error()) {
+    fdf::error("Failed to configure HDMI PHY registers: {}", hhi_result);
+    return hhi_result;
+  }
 
   usleep(20);
   fdf::info("done!");
+  return zx::ok();
 }
 
 }  // namespace amlogic_display

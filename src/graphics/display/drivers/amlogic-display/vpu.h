@@ -6,7 +6,9 @@
 #define SRC_GRAPHICS_DISPLAY_DRIVERS_AMLOGIC_DISPLAY_VPU_H_
 
 #include <fidl/fuchsia.hardware.platform.device/cpp/wire.h>
+#include <lib/driver/incoming/cpp/namespace.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
+#include <lib/registers/registers-io.h>
 #include <lib/zx/result.h>
 #include <zircon/compiler.h>
 #include <zircon/types.h>
@@ -38,6 +40,7 @@ class Vpu {
   //
   // `platform_device` must be valid.
   static zx::result<std::unique_ptr<Vpu>> Create(
+      fdf::Namespace& incoming,
       fidl::UnownedClientEnd<fuchsia_hardware_platform_device::Device> platform_device);
 
   // Production code should prefer the `Create()` factory method.
@@ -45,15 +48,15 @@ class Vpu {
   // `vpu_mmio` is the region documented as "VPU" in Section 8.1 "Memory Map"
   // of the AMLogic A311D datasheet. It must be valid.
   //
-  // `hhi_mmio` is the region documented as "HIU" in Section 8.1 "Memory Map"
-  // of the AMLogic A311D datasheet. It must be valid.
+  // `hhi_registers` provides mediated access to the "HIU" region in Section
+  // 8.1 "Memory Map" of the AMLogic A311D datasheet.
   //
   // `aobus_mmio` is the region documented as "RTI" in Section 8.1 "Memory Map"
   // of the AMLogic A311D datasheet. It must be valid.
   //
   // `reset_mmio` is the region documented as "RESET" in Section 8.1
   // "Memory Map" of the AMLogic A311D datasheet. It must be valid.
-  Vpu(fdf::MmioBuffer vpu_mmio, fdf::MmioBuffer hhi_mmio, fdf::MmioBuffer aobus_mmio,
+  Vpu(fdf::MmioBuffer vpu_mmio, registers::Registers hhi_registers, fdf::MmioBuffer aobus_mmio,
       fdf::MmioBuffer reset_mmio);
 
   ~Vpu() = default;
@@ -65,10 +68,10 @@ class Vpu {
   Vpu& operator=(Vpu&&) = delete;
 
   // Powers on the hardware.
-  void PowerOn();
+  zx::result<> PowerOn();
 
   // Powers off the hardware.
-  void PowerOff();
+  zx::result<> PowerOff();
 
   // Sets up video post processor (VPP) output interfaces.
   // The hardware must be powered on.
@@ -87,7 +90,7 @@ class Vpu {
 
   // Powers on/off AFBC Engine.
   // The main power of the Video Processing Unit must be powered on.
-  void AfbcPower(bool power_on);
+  zx::result<> AfbcPower(bool power_on);
 
   zx_status_t CaptureInit(uint8_t canvas_idx, uint32_t height, uint32_t stride);
   zx_status_t CaptureStart();
@@ -102,10 +105,10 @@ class Vpu {
  private:
   // This function configures the VPU-related clocks. It contains undocumented registers
   // and/or clock initialization sequences
-  void ConfigureClock();
+  zx::result<> ConfigureClock();
 
   fdf::MmioBuffer vpu_mmio_;
-  fdf::MmioBuffer hhi_mmio_;
+  registers::Registers hhi_registers_;
   fdf::MmioBuffer aobus_mmio_;
   fdf::MmioBuffer reset_mmio_;
 

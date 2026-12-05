@@ -27,6 +27,11 @@
             service: "fuchsia.hardware.amlogiccanvas.Service",
         },
         {
+            name: "display-hiu",
+            service: "fuchsia.hardware.registers.Service",
+            bind: { match_name: true },
+        },
+        {
             name: "gpio-lcd-reset",
             service: "fuchsia.hardware.gpio.Service",
         },

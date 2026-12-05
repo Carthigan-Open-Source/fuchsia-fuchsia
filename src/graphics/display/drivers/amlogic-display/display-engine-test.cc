@@ -15,9 +15,11 @@
 #include <lib/driver/incoming/cpp/namespace.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
+#include <lib/fake-registers/fake-registers.h>
 #include <lib/fdf/cpp/dispatcher.h>
 #include <lib/fdf/dispatcher.h>
 #include <lib/inspect/cpp/inspect.h>
+#include <lib/registers/registers-io.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/zx/bti.h>
 #include <lib/zx/interrupt.h>
@@ -39,6 +41,7 @@
 #include <fake-mmio-reg/fake-mmio-reg.h>
 #include <fbl/algorithm.h>
 #include <gtest/gtest.h>
+#include <soc/aml-common/aml-registers.h>
 
 #include "src/graphics/display/drivers/amlogic-display/board-resources.h"
 #include "src/graphics/display/drivers/amlogic-display/common.h"
@@ -1020,9 +1023,17 @@ class AfbcAndCaptureEngineTest : public FakeSysmemTest {
 
   void SetUp() override {
     FakeSysmemTest::SetUp();
-    display_engine_->SetVpuForTesting(
-        std::make_unique<Vpu>(vpu_mmio_.GetMmioBuffer(), hhi_mmio_.GetMmioBuffer(),
-                              aobus_mmio_.GetMmioBuffer(), reset_mmio_.GetMmioBuffer()));
+    for (const auto& entry : aml_registers::kDisplayHiuMasks) {
+      hhi_registers_.SetMask<uint32_t>(entry.mmio_offset, entry.value, entry.count);
+    }
+    ASSERT_OK(hhi_loop_.StartThread("hhi-registers"));
+    zx::result hhi_client = hhi_registers_.Connect();
+    ASSERT_OK(hhi_client);
+    zx::result hhi_regs = registers::Registers::Create(std::move(*hhi_client));
+    ASSERT_OK(hhi_regs);
+    display_engine_->SetVpuForTesting(std::make_unique<Vpu>(
+        vpu_mmio_.GetMmioBuffer(), std::move(*hhi_regs), aobus_mmio_.GetMmioBuffer(),
+        reset_mmio_.GetMmioBuffer()));
 
     zx::bti dma_bti;
     ASSERT_OK(display_engine_->bti_for_testing().duplicate(ZX_RIGHT_SAME_RIGHTS, &dma_bti));
@@ -1058,6 +1069,7 @@ class AfbcAndCaptureEngineTest : public FakeSysmemTest {
       driver_test_.runtime().RunUntil([this]() { return rdma_dispatcher_shutdown_.signaled(); });
     }
     display_engine_.reset();
+    hhi_loop_.Shutdown();
     vpu_mmio_[VPU_RDMA_ACCESS_AUTO3].SetWriteCallback([](uint64_t) {});
     FakeSysmemTest::TearDown();
   }
@@ -1143,7 +1155,8 @@ class AfbcAndCaptureEngineTest : public FakeSysmemTest {
   std::vector<display::DriverLayer> linear_layers_;
   std::vector<display::DriverLayer> afbc_layers_;
 
-  ddk_fake::FakeMmioRegRegion hhi_mmio_{/*reg_size=*/4, /*reg_count=*/0x1000};
+  async::Loop hhi_loop_{&kAsyncLoopConfigNeverAttachToThread};
+  fake_registers::FakeRegisters hhi_registers_{hhi_loop_.dispatcher()};
   ddk_fake::FakeMmioRegRegion aobus_mmio_{/*reg_size=*/4, /*reg_count=*/0x1000};
   ddk_fake::FakeMmioRegRegion reset_mmio_{/*reg_size=*/4, /*reg_count=*/0x1000};
   inspect::Inspector inspector_;

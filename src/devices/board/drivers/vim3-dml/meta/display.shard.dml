@@ -74,11 +74,6 @@
                         size: "a311d_hw.MIPI_DSI_LENGTH",
                     },
                     {
-                        name: "hhi",
-                        address: "a311d_hw.HIU_BASE",
-                        size: "a311d_hw.HIU_LENGTH",
-                    },
-                    {
                         name: "always-on-rti",
                         address: "a311d_hw.AOBUS_BASE",
                         size: 0x1000,
@@ -129,6 +124,124 @@
                         service_call_num_base: 0x02,
                         count: 1,
                         exclusive: false,
+                    },
+                ],
+            },
+        },
+        {
+            name: "display-hiu",
+            service: "fuchsia.hardware.registers.Service",
+            from: "#register-controller-ff63c000",
+            to: "#display-ff900000",
+            constraints: {
+                mmio_id: 0,
+                masks: [
+                    {
+                        offset: 0x0,
+                        size: 4,
+                        mask: 0xffffffff,
+                        count: 3,
+                    },
+                    {
+                        offset: 0x100,
+                        size: 4,
+                        mask: 0xff00,
+                    },
+                    {
+                        offset: 0x104,
+                        size: 4,
+                        mask: 0xffffffff,
+                        count: 2,
+                    },
+                    {
+                        offset: 0x128,
+                        size: 4,
+                        mask: 0xffffffff,
+                        count: 2,
+                    },
+                    {
+                        offset: 0x134,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x148,
+                        size: 4,
+                        mask: 0x10,
+                    },
+                    {
+                        offset: 0x164,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x17c,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x194,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x1a0,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x1bc,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x1cc,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x1f4,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x20c,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x250,
+                        size: 4,
+                        mask: 0xffffffff,
+                        count: 2,
+                    },
+                    {
+                        offset: 0x2ec,
+                        size: 4,
+                        mask: 0xffffffff,
+                        count: 2,
+                    },
+                    {
+                        offset: 0x320,
+                        size: 4,
+                        mask: 0xffffffff,
+                        count: 7,
+                    },
+                    {
+                        offset: 0x3a0,
+                        size: 4,
+                        mask: 0xffffffff,
+                        count: 2,
+                    },
+                    {
+                        offset: 0x3ac,
+                        size: 4,
+                        mask: 0xffffffff,
+                    },
+                    {
+                        offset: 0x3b4,
+                        size: 4,
+                        mask: 0xffffffff,
                     },
                 ],
             },

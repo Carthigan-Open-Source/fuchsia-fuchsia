@@ -176,12 +176,20 @@ zx::result<> DisplayEngine::ResetDisplayEngine() {
     fdf::error("Failed to power off Vout before VPU reset: {}", result);
   }
 
-  vpu_->PowerOff();
-  vpu_->PowerOn();
+  if (zx::result<> power_off_result = vpu_->PowerOff(); power_off_result.is_error()) {
+    fdf::error("Failed to power off VPU before reset: {}", power_off_result);
+  }
+  if (zx::result<> power_on_result = vpu_->PowerOn(); power_on_result.is_error()) {
+    fdf::error("Failed to power on VPU during reset: {}", power_on_result);
+    return power_on_result.take_error();
+  }
 
   // TODO(https://fxbug.dev/42082920): Instead of enabling it ad-hoc here, make
   // `Vpu::PowerOn()` idempotent and always enable the AFBC in `Vpu::PowerOn()`.
-  vpu_->AfbcPower(/*power_on=*/true);
+  if (zx::result<> afbc_result = vpu_->AfbcPower(/*power_on=*/true); afbc_result.is_error()) {
+    fdf::error("Failed to enable AFBC power during reset: {}", afbc_result);
+    return afbc_result.take_error();
+  }
 
   const ColorSpaceConversionMode color_conversion_mode = GetColorSpaceConversionMode(vout_->type());
   vpu_->SetupPostProcessorColorConversion(color_conversion_mode);
@@ -637,7 +645,7 @@ void DisplayEngine::Deinitialize() {
     video_input_unit_->Release();
   }
   if (vpu_) {
-    vpu_->PowerOff();
+    (void)vpu_->PowerOff();
   }
 
   capture_.reset();
@@ -1222,7 +1230,7 @@ zx_status_t DisplayEngine::Initialize() {
   }
   video_input_unit_ = std::move(video_input_unit_create_result).value();
 
-  zx::result<std::unique_ptr<Vpu>> vpu_result = Vpu::Create(pdev_.client_end());
+  zx::result<std::unique_ptr<Vpu>> vpu_result = Vpu::Create(*incoming_, pdev_.client_end());
   if (vpu_result.is_error()) {
     fdf::error("Failed to initialize VPU object: {}", vpu_result);
     return vpu_result.status_value();
@@ -1250,7 +1258,10 @@ zx_status_t DisplayEngine::Initialize() {
     // TODO(https://fxbug.dev/42082920): Instead of enabling it ad-hoc here, make
     // `Vpu::PowerOn()` idempotent and always call it when initializing the
     // driver.
-    vpu_->AfbcPower(true);
+    if (zx::result<> afbc_result = vpu_->AfbcPower(true); afbc_result.is_error()) {
+      fdf::error("Failed to enable AFBC power during initialization: {}", afbc_result);
+      return afbc_result.status_value();
+    }
   }
 
   status = InitializeSysmemAllocator();

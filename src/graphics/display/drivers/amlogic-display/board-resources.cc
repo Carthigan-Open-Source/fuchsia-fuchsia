@@ -5,8 +5,11 @@
 #include "src/graphics/display/drivers/amlogic-display/board-resources.h"
 
 #include <fidl/fuchsia.hardware.platform.device/cpp/wire.h>
+#include <fidl/fuchsia.hardware.registers/cpp/wire.h>
+#include <lib/driver/incoming/cpp/namespace.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
+#include <lib/registers/registers-io.h>
 #include <lib/zx/interrupt.h>
 #include <lib/zx/result.h>
 #include <zircon/assert.h>
@@ -70,6 +73,23 @@ zx::result<fdf::MmioBuffer> MapMmio(
     return create_mmio_result.take_error();
   }
   return zx::ok(std::move(create_mmio_result).value());
+}
+
+zx::result<registers::Registers> ConnectAndCreateRegisters(std::string_view register_name,
+                                                           fdf::Namespace& incoming) {
+  zx::result<fidl::ClientEnd<fuchsia_hardware_registers::Device>> client_result =
+      incoming.Connect<fuchsia_hardware_registers::Service::Device>(register_name);
+  if (client_result.is_error()) {
+    fdf::error("Failed to connect to register service '{}': {}", register_name, client_result);
+    return client_result.take_error();
+  }
+  zx::result<registers::Registers> io_result =
+      registers::Registers::Create(std::move(client_result).value());
+  if (io_result.is_error()) {
+    fdf::error("Failed to create registers for '{}': {}", register_name, io_result);
+    return io_result.take_error();
+  }
+  return zx::ok(std::move(io_result).value());
 }
 
 zx::result<zx::interrupt> GetInterrupt(

@@ -174,6 +174,12 @@ static const fidl_metadata::registers::Register<uint32_t> kRegisters[]{
                 },
             },
     },
+    {
+        .name = aml_registers::REGISTER_DISPLAY_HIU,
+        .mmio_id = HIU_MMIO,
+        .masks = {std::begin(aml_registers::kDisplayHiuMasks),
+                  std::end(aml_registers::kDisplayHiuMasks)},
+    },
 };
 
 }  // namespace

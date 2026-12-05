@@ -26,9 +26,9 @@
 
 namespace amlogic_display {
 
-Clock::Clock(fdf::MmioBuffer vpu_mmio, fdf::MmioBuffer hhi_mmio, bool clock_enabled)
+Clock::Clock(fdf::MmioBuffer vpu_mmio, registers::Registers hhi_registers, bool clock_enabled)
     : vpu_mmio_(std::move(vpu_mmio)),
-      hhi_mmio_(std::move(hhi_mmio)),
+      hhi_registers_(std::move(hhi_registers)),
       clock_enabled_(clock_enabled) {}
 
 // static
@@ -63,6 +63,7 @@ LcdTiming Clock::CalculateLcdTiming(const display::DisplayTiming& d) {
 }
 
 zx::result<> Clock::WaitForHdmiPllToLock() {
+  registers::RegistersIo hhi_io(hhi_registers_);
   uint32_t pll_lock;
 
   constexpr int kMaxPllLockAttempt = 3;
@@ -72,7 +73,7 @@ zx::result<> Clock::WaitForHdmiPllToLock() {
     // The configurations used in retries are from Amlogic-provided code which
     // is undocumented.
     if (lock_attempts == 1) {
-      HdmiPllControl3::Get().ReadFrom(&hhi_mmio_).set_afc_bypass(true).WriteTo(&hhi_mmio_);
+      HdmiPllControl3::Get().ReadFrom(&hhi_io).set_afc_bypass(true).WriteTo(&hhi_io);
     } else if (lock_attempts == 2) {
       auto control6 = HdmiPllControl6::Get()
                           .FromValue(0)
@@ -87,18 +88,23 @@ zx::result<> Clock::WaitForHdmiPllToLock() {
                           .set_data_sel(0)
                           .set_sdmnc_ulms(0)
                           .set_sdmnc_power(0)
-                          .WriteTo(&hhi_mmio_);
+                          .WriteTo(&hhi_io);
       ZX_DEBUG_ASSERT_MSG(control6.reg_value() == 0x55540000,
                           "HDMI PLL Control Register 6 value (0x%08x)", control6.reg_value());
     }
 
     int retries = 1000;
-    while ((pll_lock = HdmiPllControl0::Get().ReadFrom(&hhi_mmio_).is_locked()) != true &&
-           retries--) {
+    while (retries--) {
+      pll_lock = HdmiPllControl0::Get().ReadFrom(&hhi_io).is_locked();
+      zx::result<> hhi_result = hhi_io.status();
+      if (hhi_result.is_error()) {
+        fdf::error("Failed to access HIU registers while locking HDMI PLL: {}", hhi_result);
+        return hhi_result.take_error();
+      }
+      if (pll_lock) {
+        return zx::ok();
+      }
       zx_nanosleep(zx_deadline_after(ZX_USEC(50)));
-    }
-    if (pll_lock) {
-      return zx::ok();
     }
   }
 
@@ -218,22 +224,24 @@ void Clock::Disable() {
   }
   vpu_mmio_.Write32(0, ENCL_VIDEO_EN);
 
-  VideoClockOutputControl::Get()
-      .ReadFrom(&hhi_mmio_)
-      .set_encoder_lvds_enabled(false)
-      .WriteTo(&hhi_mmio_);
+  registers::RegistersIo hhi_io(hhi_registers_);
+  VideoClockOutputControl::Get().ReadFrom(&hhi_io).set_encoder_lvds_enabled(false).WriteTo(&hhi_io);
   VideoClock2Control::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_div1_enabled(false)
       .set_div2_enabled(false)
       .set_div4_enabled(false)
       .set_div6_enabled(false)
       .set_div12_enabled(false)
-      .WriteTo(&hhi_mmio_);
-  VideoClock2Control::Get().ReadFrom(&hhi_mmio_).set_clock_enabled(false).WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
+  VideoClock2Control::Get().ReadFrom(&hhi_io).set_clock_enabled(false).WriteTo(&hhi_io);
 
   // disable pll
-  HdmiPllControl0::Get().ReadFrom(&hhi_mmio_).set_pll_enabled(false).WriteTo(&hhi_mmio_);
+  HdmiPllControl0::Get().ReadFrom(&hhi_io).set_pll_enabled(false).WriteTo(&hhi_io);
+  zx::result<> hhi_result = hhi_io.status();
+  if (hhi_result.is_error()) {
+    fdf::error("Failed to disable HIU clocks: {}", hhi_result);
+  }
   clock_enabled_ = false;
 }
 
@@ -253,6 +261,7 @@ zx::result<> Clock::Enable(const PanelConfig& panel_config) {
   }
   pll_cfg_ = std::move(pll_result).value();
 
+  registers::RegistersIo hhi_io(hhi_registers_);
   const bool use_fraction = pll_cfg_.pll_multiplier_fraction != 0;
 
   HdmiPllControl0::Get()
@@ -265,13 +274,13 @@ zx::result<> Clock::Enable(const PanelConfig& panel_config) {
       .SetOutputDivider2(pll_cfg_.output_divider2)
       .SetOutputDivider3(pll_cfg_.output_divider3)
       .set_numerator_fraction_enabled(use_fraction)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
 
   HdmiPllControl1::Get()
       .FromValue(0)
       .set_numerator_fraction_is_negative(false)
       .set_numerator_fraction_u1_17(pll_cfg_.pll_multiplier_fraction)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
 
   // The HdmiPllControl{2-6} register values are from Amlogic-provided code.
   auto control2 = HdmiPllControl2::Get()
@@ -282,7 +291,7 @@ zx::result<> Clock::Enable(const PanelConfig& panel_config) {
                       .set_spread_spectrum_clocking_enabled(false)
                       .set_spread_range_selection(0)
                       .set_spread_spectrum_mode(0)
-                      .WriteTo(&hhi_mmio_);
+                      .WriteTo(&hhi_io);
   ZX_DEBUG_ASSERT_MSG(control2.reg_value() == 0x00000000,
                       "HDMI PLL Control Register 2 value (0x%08x)", control2.reg_value());
 
@@ -334,8 +343,8 @@ zx::result<> Clock::Enable(const PanelConfig& panel_config) {
     ZX_DEBUG_ASSERT_MSG(control4.reg_value() == 0x33771290,
                         "HDMI PLL Control Register 4 value (0x%08x)", control4.reg_value());
   }
-  control3.WriteTo(&hhi_mmio_);
-  control4.WriteTo(&hhi_mmio_);
+  control3.WriteTo(&hhi_io);
+  control4.WriteTo(&hhi_io);
 
   auto control5 = HdmiPllControl5::Get()
                       .FromValue(0)
@@ -343,7 +352,7 @@ zx::result<> Clock::Enable(const PanelConfig& panel_config) {
                       .set_lm_w(0x9)
                       .set_lm_s(0x27)
                       .set_reve(0x2000)
-                      .WriteTo(&hhi_mmio_);
+                      .WriteTo(&hhi_io);
   ZX_DEBUG_ASSERT_MSG(control5.reg_value() == 0x39272000,
                       "HDMI PLL Control Register 5 value (0x%08x)", control5.reg_value());
 
@@ -360,15 +369,20 @@ zx::result<> Clock::Enable(const PanelConfig& panel_config) {
                       .set_data_sel(0)
                       .set_sdmnc_ulms(0)
                       .set_sdmnc_power(0)
-                      .WriteTo(&hhi_mmio_);
+                      .WriteTo(&hhi_io);
   ZX_DEBUG_ASSERT_MSG(control6.reg_value() == 0x56540000,
                       "HDMI PLL Control Register 6 value (0x%08x)", control6.reg_value());
 
   // reset dpll
-  HdmiPllControl0::Get().ReadFrom(&hhi_mmio_).set_reset(true).WriteTo(&hhi_mmio_);
+  HdmiPllControl0::Get().ReadFrom(&hhi_io).set_reset(true).WriteTo(&hhi_io);
   zx_nanosleep(zx_deadline_after(ZX_USEC(100)));
   // release from reset
-  HdmiPllControl0::Get().ReadFrom(&hhi_mmio_).set_reset(false).WriteTo(&hhi_mmio_);
+  HdmiPllControl0::Get().ReadFrom(&hhi_io).set_reset(false).WriteTo(&hhi_io);
+  zx::result<> hhi_pll_result = hhi_io.status();
+  if (hhi_pll_result.is_error()) {
+    fdf::error("Failed to configure HDMI PLL registers: {}", hhi_pll_result);
+    return hhi_pll_result.take_error();
+  }
 
   zx_nanosleep(zx_deadline_after(ZX_USEC(50)));
   zx::result<> wait_for_pll_lock_result = WaitForHdmiPllToLock();
@@ -378,81 +392,78 @@ zx::result<> Clock::Enable(const PanelConfig& panel_config) {
   }
 
   // Disable Video Clock mux 2 since we are changing its input selection.
-  VideoClock2Control::Get().ReadFrom(&hhi_mmio_).set_clock_enabled(false).WriteTo(&hhi_mmio_);
+  VideoClock2Control::Get().ReadFrom(&hhi_io).set_clock_enabled(false).WriteTo(&hhi_io);
   zx_nanosleep(zx_deadline_after(ZX_USEC(5)));
 
   // Sets the HDMI clock tree frequency division ratio to 1.
 
   // Disable the HDMI clock tree output
-  HdmiClockTreeControl hdmi_clock_tree_control = HdmiClockTreeControl::Get().ReadFrom(&hhi_mmio_);
-  hdmi_clock_tree_control.set_clock_output_enabled(false).WriteTo(&hhi_mmio_);
+  HdmiClockTreeControl hdmi_clock_tree_control = HdmiClockTreeControl::Get().ReadFrom(&hhi_io);
+  hdmi_clock_tree_control.set_clock_output_enabled(false).WriteTo(&hhi_io);
 
-  hdmi_clock_tree_control.set_preset_pattern_update_enabled(false).WriteTo(&hhi_mmio_);
-  hdmi_clock_tree_control.SetFrequencyDividerRatio(ToU28_4(1.0)).WriteTo(&hhi_mmio_);
+  hdmi_clock_tree_control.set_preset_pattern_update_enabled(false).WriteTo(&hhi_io);
+  hdmi_clock_tree_control.SetFrequencyDividerRatio(ToU28_4(1.0)).WriteTo(&hhi_io);
 
   // Enable the final output clock
-  hdmi_clock_tree_control.set_clock_output_enabled(true).WriteTo(&hhi_mmio_);
+  hdmi_clock_tree_control.set_clock_output_enabled(true).WriteTo(&hhi_io);
 
   // Enable DSI measure clocks.
   VideoInputMeasureClockControl::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_dsi_measure_clock_selection(
           VideoInputMeasureClockControl::ClockSource::kExternalOscillator24Mhz)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
+  VideoInputMeasureClockControl::Get().ReadFrom(&hhi_io).SetDsiMeasureClockDivider(1).WriteTo(
+      &hhi_io);
   VideoInputMeasureClockControl::Get()
-      .ReadFrom(&hhi_mmio_)
-      .SetDsiMeasureClockDivider(1)
-      .WriteTo(&hhi_mmio_);
-  VideoInputMeasureClockControl::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_dsi_measure_clock_enabled(true)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
 
   // Use Video PLL (vid_pll) as MIPI_DSY PHY clock source.
   MipiDsiPhyClockControl::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_clock_source(MipiDsiPhyClockControl::ClockSource::kVideoPll)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
   // Enable MIPI-DSY PHY clock.
-  MipiDsiPhyClockControl::Get().ReadFrom(&hhi_mmio_).set_enabled(true).WriteTo(&hhi_mmio_);
+  MipiDsiPhyClockControl::Get().ReadFrom(&hhi_io).set_enabled(true).WriteTo(&hhi_io);
   // Set divider to 1.
   // TODO(https://fxbug.dev/42082049): This should occur before enabling the clock.
-  MipiDsiPhyClockControl::Get().ReadFrom(&hhi_mmio_).SetDivider(1).WriteTo(&hhi_mmio_);
+  MipiDsiPhyClockControl::Get().ReadFrom(&hhi_io).SetDivider(1).WriteTo(&hhi_io);
 
   // Set the Video clock 2 divider.
-  VideoClock2Divider::Get()
-      .ReadFrom(&hhi_mmio_)
-      .SetDivider2(pll_cfg_.clock_factor)
-      .WriteTo(&hhi_mmio_);
+  VideoClock2Divider::Get().ReadFrom(&hhi_io).SetDivider2(pll_cfg_.clock_factor).WriteTo(&hhi_io);
   zx_nanosleep(zx_deadline_after(ZX_USEC(5)));
 
   VideoClock2Control::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_mux_source(VideoClockMuxSource::kVideoPll)
-      .WriteTo(&hhi_mmio_);
-  VideoClock2Control::Get().ReadFrom(&hhi_mmio_).set_clock_enabled(true).WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
+  VideoClock2Control::Get().ReadFrom(&hhi_io).set_clock_enabled(true).WriteTo(&hhi_io);
   zx_nanosleep(zx_deadline_after(ZX_USEC(2)));
 
   // Select video clock 2 for ENCL clock.
   VideoClock2Divider::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_encl_clock_selection(EncoderClockSource::kVideoClock2)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
   // Enable video clock 2 divider.
-  VideoClock2Divider::Get().ReadFrom(&hhi_mmio_).set_divider_enabled(true).WriteTo(&hhi_mmio_);
+  VideoClock2Divider::Get().ReadFrom(&hhi_io).set_divider_enabled(true).WriteTo(&hhi_io);
   zx_nanosleep(zx_deadline_after(ZX_USEC(5)));
 
-  VideoClock2Control::Get().ReadFrom(&hhi_mmio_).set_div1_enabled(true).WriteTo(&hhi_mmio_);
-  VideoClock2Control::Get().ReadFrom(&hhi_mmio_).set_soft_reset(true).WriteTo(&hhi_mmio_);
+  VideoClock2Control::Get().ReadFrom(&hhi_io).set_div1_enabled(true).WriteTo(&hhi_io);
+  VideoClock2Control::Get().ReadFrom(&hhi_io).set_soft_reset(true).WriteTo(&hhi_io);
   zx_nanosleep(zx_deadline_after(ZX_USEC(10)));
-  VideoClock2Control::Get().ReadFrom(&hhi_mmio_).set_soft_reset(false).WriteTo(&hhi_mmio_);
+  VideoClock2Control::Get().ReadFrom(&hhi_io).set_soft_reset(false).WriteTo(&hhi_io);
   zx_nanosleep(zx_deadline_after(ZX_USEC(5)));
 
   // Enable ENCL clock output.
-  VideoClockOutputControl::Get()
-      .ReadFrom(&hhi_mmio_)
-      .set_encoder_lvds_enabled(true)
-      .WriteTo(&hhi_mmio_);
+  VideoClockOutputControl::Get().ReadFrom(&hhi_io).set_encoder_lvds_enabled(true).WriteTo(&hhi_io);
+  zx::result<> hhi_clock_tree_result = hhi_io.status();
+  if (hhi_clock_tree_result.is_error()) {
+    fdf::error("Failed to configure video clock tree registers: {}", hhi_clock_tree_result);
+    return hhi_clock_tree_result.take_error();
+  }
 
   zx_nanosleep(zx_deadline_after(ZX_MSEC(10)));
 
@@ -520,6 +531,7 @@ void Clock::SetVideoOn(bool on) { vpu_mmio_.Write32(on, ENCL_VIDEO_EN); }
 
 // static
 zx::result<std::unique_ptr<Clock>> Clock::Create(
+    fdf::Namespace& incoming,
     fidl::UnownedClientEnd<fuchsia_hardware_platform_device::Device> platform_device,
     bool already_enabled) {
   ZX_DEBUG_ASSERT(platform_device.is_valid());
@@ -530,15 +542,16 @@ zx::result<std::unique_ptr<Clock>> Clock::Create(
   }
   fdf::MmioBuffer vpu_mmio = std::move(vpu_mmio_result).value();
 
-  zx::result<fdf::MmioBuffer> hhi_mmio_result = MapMmio(kMmioNameHhi, platform_device);
-  if (hhi_mmio_result.is_error()) {
-    return hhi_mmio_result.take_error();
+  zx::result<registers::Registers> hhi_registers_result =
+      ConnectAndCreateRegisters(kRegistersNameDisplayHiu, incoming);
+  if (hhi_registers_result.is_error()) {
+    return hhi_registers_result.take_error();
   }
-  fdf::MmioBuffer hhi_mmio = std::move(hhi_mmio_result).value();
+  registers::Registers hhi_registers = std::move(hhi_registers_result).value();
 
   fbl::AllocChecker alloc_checker;
   auto clock =
-      fbl::make_unique_checked<Clock>(&alloc_checker, std::move(vpu_mmio), std::move(hhi_mmio),
+      fbl::make_unique_checked<Clock>(&alloc_checker, std::move(vpu_mmio), std::move(hhi_registers),
                                       /*clock_enabled=*/already_enabled);
   if (!alloc_checker.check()) {
     fdf::error("Failed to allocate memory for Clock");

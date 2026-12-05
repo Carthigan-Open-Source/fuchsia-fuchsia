@@ -7,6 +7,7 @@
 
 #include <lib/driver/incoming/cpp/namespace.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
+#include <lib/registers/registers-io.h>
 #include <lib/zx/result.h>
 #include <zircon/types.h>
 
@@ -61,8 +62,7 @@ class HdmiHost {
   //
   // `vpu_mmio` is the VPU MMIO register region. It must be a valid MMIO buffer.
   //
-  // `hhi_mmio` is the HHI (HIU) MMIO register region. It must be a valid MMIO
-  // buffer.
+  // `hhi_registers` provides mediated access to the HHI (HIU) register region.
   //
   // `gpio_mux_mmio` is the GPIO Multiplexer (PERIPHS_REGS) MMIO register
   // region. It must be a valid MMIO buffer.
@@ -70,7 +70,7 @@ class HdmiHost {
   // The VPU, HIU and PERIPHS_REGS register regions are defined in Section 8.1
   // "Memory Map" of the AMLogic A311D datasheet.
   HdmiHost(std::unique_ptr<HdmiTransmitter> hdmi_transmitter, fdf::MmioBuffer vpu_mmio,
-           fdf::MmioBuffer hhi_mmio, fdf::MmioBuffer gpio_mux_mmio);
+           registers::Registers hhi_registers, fdf::MmioBuffer gpio_mux_mmio);
 
   HdmiHost(const HdmiHost&) = delete;
   HdmiHost(HdmiHost&&) = delete;
@@ -99,19 +99,19 @@ class HdmiHost {
   void ReplaceEncoderPixelColorWithColor(bool enabled, YCbCrColor color);
 
  private:
-  void ConfigurePll(const pll_param& pll_params);
+  zx::result<> ConfigurePll(const pll_param& pll_params);
   void ConfigEncoder(const display::DisplayTiming& timings);
-  void ConfigPhy();
+  zx::result<> ConfigPhy();
 
-  void ConfigureHpllClkOut(int64_t hdmi_pll_vco_output_frequency_hz);
+  zx::result<> ConfigureHpllClkOut(int64_t hdmi_pll_vco_output_frequency_hz);
   // TODO(https://fxbug.dev/320616654): Support fractional divider ratios.
-  void ConfigureHdmiClockTree(int divider_ratio);
-  void WaitForPllLocked();
+  zx::result<> ConfigureHdmiClockTree(int divider_ratio);
+  zx::result<> WaitForPllLocked();
 
   std::unique_ptr<HdmiTransmitter> hdmi_transmitter_;
 
   fdf::MmioBuffer vpu_mmio_;
-  fdf::MmioBuffer hhi_mmio_;
+  registers::Registers hhi_registers_;
   fdf::MmioBuffer gpio_mux_mmio_;
 };
 

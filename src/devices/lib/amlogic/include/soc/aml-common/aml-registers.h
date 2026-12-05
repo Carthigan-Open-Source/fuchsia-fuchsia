@@ -21,7 +21,25 @@ inline constexpr char REGISTER_USB_PHY_POWER[] = "usb_phy_power";
 inline constexpr char REGISTER_NNA_MEMORY_PD[] = "nna_memory_pd";
 inline constexpr char REGISTER_MALI_HIU[] = "mali_hiu";
 inline constexpr char REGISTER_VDEC_HIU[] = "vdec_hiu";
+inline constexpr char REGISTER_DISPLAY_HIU[] = "display_hiu";
 
+struct MaskEntry32 {
+  uint32_t value;
+  uint64_t mmio_offset;
+  uint32_t count = 1;
+
+  template <typename MaskType>
+    requires requires(uint32_t v, uint64_t o, uint32_t c) {
+      MaskType{.value = v, .mmio_offset = o, .count = c};
+    }
+  constexpr operator MaskType() const {
+    return MaskType{
+        .value = value,
+        .mmio_offset = mmio_offset,
+        .count = count,
+    };
+  }
+};
 // REGISTER_USB_PHY_V2_RESET constants
 constexpr uint32_t USB_RESET1_REGISTER_UNKNOWN_1_MASK = 0x4;
 constexpr uint32_t USB_RESET1_REGISTER_UNKNOWN_2_MASK = 0x1'0000;
@@ -64,6 +82,63 @@ constexpr uint32_t HHI_HEVC_CLK_CNTL_OFFSET = 0x79u << 2u;
 constexpr uint32_t VDEC_GCLK_MPEG1_MASK = 0x0200'3fd4;
 constexpr uint32_t VDEC_GCLK_MPEG2_MASK = 0x0200'0000;
 constexpr uint32_t VDEC_HEVC_CLK_CNTL_MASK = 0x0f7f'0f7f;
+
+// REGISTER_DISPLAY_HIU constants
+constexpr uint32_t HHI_MIPI_CNTL0_OFFSET = 0x00u << 2u;
+constexpr uint32_t HHI_VPU_MEM_PD_REG0_OFFSET = 0x41u << 2u;
+constexpr uint32_t HHI_VIID_CLK_DIV_OFFSET = 0x4au << 2u;
+constexpr uint32_t HHI_VPU_MEM_PD_REG2_OFFSET = 0x4du << 2u;
+constexpr uint32_t HHI_VID_CLK_DIV_OFFSET = 0x59u << 2u;
+constexpr uint32_t HHI_VID_CLK_CNTL_OFFSET = 0x5fu << 2u;
+constexpr uint32_t HHI_VID_CLK_CNTL2_OFFSET = 0x65u << 2u;
+constexpr uint32_t HHI_VID_PLL_CLK_DIV_OFFSET = 0x68u << 2u;
+constexpr uint32_t HHI_VPU_CLK_CNTL_OFFSET = 0x6fu << 2u;
+constexpr uint32_t HHI_HDMI_CLK_CNTL_OFFSET = 0x73u << 2u;
+constexpr uint32_t HHI_VAPBCLK_CNTL_OFFSET = 0x7du << 2u;
+constexpr uint32_t HHI_VPU_CLKB_CNTL_OFFSET = 0x83u << 2u;
+constexpr uint32_t HHI_VDIN_MEAS_CLK_CNTL_OFFSET = 0x94u << 2u;
+constexpr uint32_t HHI_VDAC_CNTL0_G12A_OFFSET = 0xbbu << 2u;
+constexpr uint32_t HHI_HDMI_PLL_CNTL0_OFFSET = 0xc8u << 2u;
+constexpr uint32_t HHI_HDMI_PHY_CNTL0_OFFSET = 0xe8u << 2u;
+constexpr uint32_t HHI_HDMI_PHY_CNTL3_OFFSET = 0xebu << 2u;
+constexpr uint32_t HHI_HDMI_PHY_CNTL5_OFFSET = 0xedu << 2u;
+constexpr uint32_t DISPLAY_MIPI_CNTL_MASK = 0xffff'ffff;
+constexpr uint32_t DISPLAY_MEM_PD_REG0_HDMI_MASK = 0x0000'ff00;
+constexpr uint32_t DISPLAY_VPU_MEM_PD_MASK = 0xffff'ffff;
+constexpr uint32_t DISPLAY_VIID_CLK_MASK = 0xffff'ffff;
+constexpr uint32_t DISPLAY_GCLK_MPEG2_CLK81_MASK = 0x0000'0010;
+constexpr uint32_t DISPLAY_VID_CLK_MASK = 0xffff'ffff;
+constexpr uint32_t DISPLAY_VID_PLL_CLK_DIV_MASK = 0xffff'ffff;
+constexpr uint32_t DISPLAY_VPU_CLK_MASK = 0xffff'ffff;
+constexpr uint32_t DISPLAY_HDMI_CLK_MASK = 0xffff'ffff;
+constexpr uint32_t DISPLAY_VAPBCLK_MASK = 0xffff'ffff;
+constexpr uint32_t DISPLAY_DSI_CLK_MASK = 0xffff'ffff;
+constexpr uint32_t DISPLAY_VDAC_CNTL_MASK = 0xffff'ffff;
+constexpr uint32_t DISPLAY_HDMI_PLL_MASK = 0xffff'ffff;
+constexpr uint32_t DISPLAY_HDMI_PHY_MASK = 0xffff'ffff;
+
+inline constexpr MaskEntry32 kDisplayHiuMasks[] = {
+    {.value = DISPLAY_MIPI_CNTL_MASK, .mmio_offset = HHI_MIPI_CNTL0_OFFSET, .count = 3},
+    {.value = DISPLAY_MEM_PD_REG0_HDMI_MASK, .mmio_offset = HHI_MEM_PD_REG0_OFFSET},
+    {.value = DISPLAY_VPU_MEM_PD_MASK, .mmio_offset = HHI_VPU_MEM_PD_REG0_OFFSET, .count = 2},
+    {.value = DISPLAY_VIID_CLK_MASK, .mmio_offset = HHI_VIID_CLK_DIV_OFFSET, .count = 2},
+    {.value = DISPLAY_VPU_MEM_PD_MASK, .mmio_offset = HHI_VPU_MEM_PD_REG2_OFFSET},
+    {.value = DISPLAY_GCLK_MPEG2_CLK81_MASK, .mmio_offset = HHI_GCLK_MPEG2_OFFSET},
+    {.value = DISPLAY_VID_CLK_MASK, .mmio_offset = HHI_VID_CLK_DIV_OFFSET},
+    {.value = DISPLAY_VID_CLK_MASK, .mmio_offset = HHI_VID_CLK_CNTL_OFFSET},
+    {.value = DISPLAY_VID_CLK_MASK, .mmio_offset = HHI_VID_CLK_CNTL2_OFFSET},
+    {.value = DISPLAY_VID_PLL_CLK_DIV_MASK, .mmio_offset = HHI_VID_PLL_CLK_DIV_OFFSET},
+    {.value = DISPLAY_VPU_CLK_MASK, .mmio_offset = HHI_VPU_CLK_CNTL_OFFSET},
+    {.value = DISPLAY_HDMI_CLK_MASK, .mmio_offset = HHI_HDMI_CLK_CNTL_OFFSET},
+    {.value = DISPLAY_VAPBCLK_MASK, .mmio_offset = HHI_VAPBCLK_CNTL_OFFSET},
+    {.value = DISPLAY_VPU_CLK_MASK, .mmio_offset = HHI_VPU_CLKB_CNTL_OFFSET},
+    {.value = DISPLAY_DSI_CLK_MASK, .mmio_offset = HHI_VDIN_MEAS_CLK_CNTL_OFFSET, .count = 2},
+    {.value = DISPLAY_VDAC_CNTL_MASK, .mmio_offset = HHI_VDAC_CNTL0_G12A_OFFSET, .count = 2},
+    {.value = DISPLAY_HDMI_PLL_MASK, .mmio_offset = HHI_HDMI_PLL_CNTL0_OFFSET, .count = 7},
+    {.value = DISPLAY_HDMI_PHY_MASK, .mmio_offset = HHI_HDMI_PHY_CNTL0_OFFSET, .count = 2},
+    {.value = DISPLAY_HDMI_PHY_MASK, .mmio_offset = HHI_HDMI_PHY_CNTL3_OFFSET},
+    {.value = DISPLAY_HDMI_PHY_MASK, .mmio_offset = HHI_HDMI_PHY_CNTL5_OFFSET},
+};
 
 // REGISTER_ISP_RESET constants
 constexpr uint32_t ISP_RESET4_MASK = 0x2;

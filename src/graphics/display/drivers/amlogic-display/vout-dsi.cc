@@ -52,7 +52,7 @@ zx::result<std::unique_ptr<VoutDsi>> VoutDsi::Create(fdf::Namespace& incoming,
   }
 
   zx::result<std::unique_ptr<Clock>> clock_result =
-      Clock::Create(platform_device, kBootloaderDisplayEnabled);
+      Clock::Create(incoming, platform_device, kBootloaderDisplayEnabled);
   if (clock_result.is_error()) {
     fdf::error("Could not create Clock: {}", clock_result);
     return clock_result.take_error();

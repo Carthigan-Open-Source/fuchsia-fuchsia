@@ -55,24 +55,24 @@
 #define VPP_OUT_SATURATE (1 << 0)
 
 // HHI_MIPI_CNTL0 Register Bit Def
-#define MIPI_CNTL0_CMN_REF_GEN_CTRL(x) (x << 26)
-#define MIPI_CNTL0_VREF_SEL(x) (x << 25)
+#define MIPI_CNTL0_CMN_REF_GEN_CTRL(x) (uint32_t{x} << 26)
+#define MIPI_CNTL0_VREF_SEL(x) (uint32_t{x} << 25)
 #define VREF_SEL_VR 0
 #define VREF_SEL_VBG 1
-#define MIPI_CNTL0_LREF_SEL(x) (x << 24)
+#define MIPI_CNTL0_LREF_SEL(x) (uint32_t{x} << 24)
 #define LREF_SEL_L_ROUT 0
 #define LREF_SEL_LBG 1
-#define MIPI_CNTL0_LBG_EN (1 << 23)
-#define MIPI_CNTL0_VR_TRIM_CNTL(x) (x << 16)
-#define MIPI_CNTL0_VR_GEN_FROM_LGB_EN (1 << 3)
-#define MIPI_CNTL0_VR_GEN_BY_AVDD18_EN (1 << 2)
+#define MIPI_CNTL0_LBG_EN (1u << 23)
+#define MIPI_CNTL0_VR_TRIM_CNTL(x) (uint32_t{x} << 16)
+#define MIPI_CNTL0_VR_GEN_FROM_LGB_EN (1u << 3)
+#define MIPI_CNTL0_VR_GEN_BY_AVDD18_EN (1u << 2)
 
 // HHI_MIPI_CNTL1 Register Bit Def
-#define MIPI_CNTL1_DSI_VBG_EN (1 << 16)
-#define MIPI_CNTL1_CTL (0x2e << 0)
+#define MIPI_CNTL1_DSI_VBG_EN (1u << 16)
+#define MIPI_CNTL1_CTL (0x2eu << 0)
 
 // HHI_MIPI_CNTL2 Register Bit Def
-#define MIPI_CNTL2_DEFAULT_VAL (0x2680fc5a)  // 4-lane DSI LINK
+#define MIPI_CNTL2_DEFAULT_VAL (0x2680fc5au)  // 4-lane DSI LINK
 
 // clang-format on
 

@@ -54,12 +54,12 @@ zx::result<std::unique_ptr<designware_dsi::DsiHostController>> CreateDesignwareD
 }  // namespace
 
 DsiHost::DsiHost(display::PanelType panel_type, const PanelConfig* panel_config,
-                 fdf::MmioBuffer mipi_dsi_top_mmio, fdf::MmioBuffer hhi_mmio,
+                 fdf::MmioBuffer mipi_dsi_top_mmio, registers::Registers hhi_registers,
                  fidl::ClientEnd<fuchsia_hardware_gpio::Gpio> lcd_reset_gpio,
                  std::unique_ptr<designware_dsi::DsiHostController> designware_dsi_host_controller,
                  std::unique_ptr<Lcd> lcd, std::unique_ptr<MipiPhy> phy, bool enabled)
     : mipi_dsi_top_mmio_(std::move(mipi_dsi_top_mmio)),
-      hhi_mmio_(std::move(hhi_mmio)),
+      hhi_registers_(std::move(hhi_registers)),
       lcd_reset_gpio_(std::move(lcd_reset_gpio)),
       panel_type_(std::move(panel_type)),
       panel_config_(*panel_config),
@@ -106,11 +106,12 @@ zx::result<std::unique_ptr<DsiHost>> DsiHost::Create(fdf::Namespace& incoming,
   }
   fdf::MmioBuffer mipi_dsi_top_mmio = std::move(dsi_top_mmio_result).value();
 
-  zx::result<fdf::MmioBuffer> hhi_mmio_result = MapMmio(kMmioNameHhi, platform_device);
-  if (hhi_mmio_result.is_error()) {
-    return hhi_mmio_result.take_error();
+  zx::result<registers::Registers> hhi_registers_result =
+      ConnectAndCreateRegisters(kRegistersNameDisplayHiu, incoming);
+  if (hhi_registers_result.is_error()) {
+    return hhi_registers_result.take_error();
   }
-  fdf::MmioBuffer hhi_mmio = std::move(hhi_mmio_result).value();
+  registers::Registers hhi_registers = std::move(hhi_registers_result).value();
 
   zx::result<std::unique_ptr<designware_dsi::DsiHostController>>
       designware_dsi_host_controller_result = CreateDesignwareDsiHostController(platform_device);
@@ -141,9 +142,9 @@ zx::result<std::unique_ptr<DsiHost>> DsiHost::Create(fdf::Namespace& incoming,
 
   fbl::AllocChecker alloc_checker;
   auto dsi_host = fbl::make_unique_checked<DsiHost>(
-      &alloc_checker, panel_type, panel_config, std::move(mipi_dsi_top_mmio), std::move(hhi_mmio),
-      std::move(lcd_reset_gpio), std::move(designware_dsi_host_controller), std::move(lcd),
-      std::move(phy),
+      &alloc_checker, panel_type, panel_config, std::move(mipi_dsi_top_mmio),
+      std::move(hhi_registers), std::move(lcd_reset_gpio),
+      std::move(designware_dsi_host_controller), std::move(lcd), std::move(phy),
       /*enabled=*/kBootloaderDisplayEnabled);
   if (!alloc_checker.check()) {
     fdf::error("Failed to allocate memory for DsiHost");
@@ -315,19 +316,31 @@ zx::result<> DsiHost::ConfigureDsiHostController(int64_t d_phy_data_lane_bitrate
   return zx::ok();
 }
 
-void DsiHost::PhyEnable() {
-  hhi_mmio_.Write32(MIPI_CNTL0_CMN_REF_GEN_CTRL(0x29) | MIPI_CNTL0_VREF_SEL(VREF_SEL_VR) |
-                        MIPI_CNTL0_LREF_SEL(LREF_SEL_L_ROUT) | MIPI_CNTL0_LBG_EN |
-                        MIPI_CNTL0_VR_TRIM_CNTL(0x7) | MIPI_CNTL0_VR_GEN_FROM_LGB_EN,
-                    HHI_MIPI_CNTL0);
-  hhi_mmio_.Write32(MIPI_CNTL1_DSI_VBG_EN | MIPI_CNTL1_CTL, HHI_MIPI_CNTL1);
-  hhi_mmio_.Write32(MIPI_CNTL2_DEFAULT_VAL, HHI_MIPI_CNTL2);  // 4 lane
+zx::result<> DsiHost::PhyEnable() {
+  registers::RegistersIo hhi_io(hhi_registers_);
+  hhi_io.Write<uint32_t>(MIPI_CNTL0_CMN_REF_GEN_CTRL(0x29) | MIPI_CNTL0_VREF_SEL(VREF_SEL_VR) |
+                             MIPI_CNTL0_LREF_SEL(LREF_SEL_L_ROUT) | MIPI_CNTL0_LBG_EN |
+                             MIPI_CNTL0_VR_TRIM_CNTL(0x7) | MIPI_CNTL0_VR_GEN_FROM_LGB_EN,
+                         HHI_MIPI_CNTL0);
+  hhi_io.Write<uint32_t>(MIPI_CNTL1_DSI_VBG_EN | MIPI_CNTL1_CTL, HHI_MIPI_CNTL1);
+  hhi_io.Write<uint32_t>(MIPI_CNTL2_DEFAULT_VAL, HHI_MIPI_CNTL2);  // 4 lane
+  zx::result<> hhi_result = hhi_io.status();
+  if (hhi_result.is_error()) {
+    fdf::error("Failed to enable MIPI PHY HIU registers: {}", hhi_result);
+    return hhi_result;
+  }
+  return zx::ok();
 }
 
 void DsiHost::PhyDisable() {
-  hhi_mmio_.Write32(0, HHI_MIPI_CNTL0);
-  hhi_mmio_.Write32(0, HHI_MIPI_CNTL1);
-  hhi_mmio_.Write32(0, HHI_MIPI_CNTL2);
+  registers::RegistersIo hhi_io(hhi_registers_);
+  hhi_io.Write<uint32_t>(0, HHI_MIPI_CNTL0);
+  hhi_io.Write<uint32_t>(0, HHI_MIPI_CNTL1);
+  hhi_io.Write<uint32_t>(0, HHI_MIPI_CNTL2);
+  zx::result<> hhi_result = hhi_io.status();
+  if (hhi_result.is_error()) {
+    fdf::error("Failed to disable MIPI PHY HIU registers: {}", hhi_result);
+  }
 }
 
 void DsiHost::Disable() {
@@ -364,7 +377,10 @@ zx::result<> DsiHost::Enable(int64_t dphy_data_lane_bits_per_second) {
 
   fit::callback<zx::result<>()> power_on = [&]() -> zx::result<> {
     // Enable MIPI PHY
-    PhyEnable();
+    zx::result<> phy_enable_result = PhyEnable();
+    if (phy_enable_result.is_error()) {
+      return phy_enable_result;
+    }
 
     // Load Phy configuration
     zx::result<> phy_config_load_result = phy_->PhyCfgLoad(dphy_data_lane_bits_per_second);

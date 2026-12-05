@@ -74,6 +74,7 @@ constexpr VideoInputModuleId kVideoInputModuleId = VideoInputModuleId::kVideoInp
 
 // static
 zx::result<std::unique_ptr<Vpu>> Vpu::Create(
+    fdf::Namespace& incoming,
     fidl::UnownedClientEnd<fuchsia_hardware_platform_device::Device> platform_device) {
   ZX_DEBUG_ASSERT(platform_device.is_valid());
 
@@ -84,11 +85,12 @@ zx::result<std::unique_ptr<Vpu>> Vpu::Create(
   }
   fdf::MmioBuffer vpu_mmio = std::move(vpu_mmio_result).value();
 
-  zx::result<fdf::MmioBuffer> hhi_mmio_result = MapMmio(kMmioNameHhi, platform_device);
-  if (hhi_mmio_result.is_error()) {
-    return hhi_mmio_result.take_error();
+  zx::result<registers::Registers> hhi_registers_result =
+      ConnectAndCreateRegisters(kRegistersNameDisplayHiu, incoming);
+  if (hhi_registers_result.is_error()) {
+    return hhi_registers_result.take_error();
   }
-  fdf::MmioBuffer hhi_mmio = std::move(hhi_mmio_result).value();
+  registers::Registers hhi_registers = std::move(hhi_registers_result).value();
 
   zx::result<fdf::MmioBuffer> aobus_mmio_result = MapMmio(kMmioNameAlwaysOnRti, platform_device);
   if (aobus_mmio_result.is_error()) {
@@ -103,8 +105,9 @@ zx::result<std::unique_ptr<Vpu>> Vpu::Create(
   fdf::MmioBuffer reset_mmio = std::move(reset_mmio_result).value();
 
   fbl::AllocChecker alloc_checker;
-  auto vpu = fbl::make_unique_checked<Vpu>(&alloc_checker, std::move(vpu_mmio), std::move(hhi_mmio),
-                                           std::move(aobus_mmio), std::move(reset_mmio));
+  auto vpu =
+      fbl::make_unique_checked<Vpu>(&alloc_checker, std::move(vpu_mmio), std::move(hhi_registers),
+                                    std::move(aobus_mmio), std::move(reset_mmio));
   if (!alloc_checker.check()) {
     fdf::error("Failed to allocate memory for Vpu");
     return zx::error(ZX_ERR_NO_MEMORY);
@@ -113,10 +116,10 @@ zx::result<std::unique_ptr<Vpu>> Vpu::Create(
   return zx::ok(std::move(vpu));
 }
 
-Vpu::Vpu(fdf::MmioBuffer vpu_mmio, fdf::MmioBuffer hhi_mmio, fdf::MmioBuffer aobus_mmio,
+Vpu::Vpu(fdf::MmioBuffer vpu_mmio, registers::Registers hhi_registers, fdf::MmioBuffer aobus_mmio,
          fdf::MmioBuffer reset_mmio)
     : vpu_mmio_(std::move(vpu_mmio)),
-      hhi_mmio_(std::move(hhi_mmio)),
+      hhi_registers_(std::move(hhi_registers)),
       aobus_mmio_(std::move(aobus_mmio)),
       reset_mmio_(std::move(reset_mmio)),
       capture_state_(CAPTURE_RESET) {}
@@ -193,14 +196,15 @@ void Vpu::SetupPostProcessorColorConversion(ColorSpaceConversionMode mode) {
       VPP_POST2_MATRIX_EN_CTRL);
 }
 
-void Vpu::ConfigureClock() {
+zx::result<> Vpu::ConfigureClock() {
+  registers::RegistersIo hhi_io(hhi_registers_);
   // vpu clock
   auto vpu_clock_control = VpuClockControl::Get().FromValue(0);
   vpu_clock_control.set_final_mux_selection(VpuClockControl::FinalMuxSource::kBranch0)
       .set_branch0_mux_source(VpuClockControl::ClockSource::kFixed666Mhz)
       .SetBranch0MuxDivider(1)
-      .WriteTo(&hhi_mmio_);
-  vpu_clock_control.ReadFrom(&hhi_mmio_).set_branch0_mux_enabled(true).WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
+  vpu_clock_control.ReadFrom(&hhi_io).set_branch0_mux_enabled(true).WriteTo(&hhi_io);
 
   // vpu clkb
   // bit 0 is set since kVpuClkFrequency > clkB max frequency (350MHz)
@@ -208,7 +212,7 @@ void Vpu::ConfigureClock() {
       .FromValue(0)
       .set_clock_source(VpuClockBControl::ClockSource::kFixed500Mhz)
       .SetDivider2(2)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
 
   // vapb clk
   // turn on ge2d clock since kVpuClkFrequency > 250MHz
@@ -218,14 +222,14 @@ void Vpu::ConfigureClock() {
       .set_ge2d_clock_enabled(true)
       .set_branch0_mux_source(VideoAdvancedPeripheralBusClockControl::ClockSource::kFixed500Mhz)
       .SetBranch0MuxDivider(2)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
   VideoAdvancedPeripheralBusClockControl::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_branch0_mux_enabled(true)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
 
   VideoClockOutputControl::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_encoder_interlaced_enabled(false)
       .set_encoder_tv_enabled(false)
       .set_encoder_progressive_enabled(false)
@@ -234,19 +238,26 @@ void Vpu::ConfigureClock() {
       .set_hdmi_tx_pixel_clock_enabled(false)
       .set_lcd_analog_clock_phy3_enabled(false)
       .set_lcd_analog_clock_phy2_enabled(false)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
+  zx::result<> hhi_result = hhi_io.status();
+  if (hhi_result.is_error()) {
+    fdf::error("Failed to configure VPU HIU clocks: {}", hhi_result);
+    return hhi_result.take_error();
+  }
 
   // dmc_arb_config
   vpu_mmio_.Write32(0x0, VPU_RDARB_MODE_L1C1);
   vpu_mmio_.Write32(0x10000, VPU_RDARB_MODE_L1C2);
   vpu_mmio_.Write32(0x900000, VPU_RDARB_MODE_L2C1);
   vpu_mmio_.Write32(0x20000, VPU_WRARB_MODE_L2C1);
+  return zx::ok();
 }
 
 namespace {
 
 template <typename RegisterType>
-void SetPowerBits(fdf::MmioBuffer& mmio, bool powered_on, int begin_bit_index, int end_bit_index) {
+void SetPowerBits(registers::RegistersIo& mmio, bool powered_on, int begin_bit_index,
+                  int end_bit_index) {
   // TODO(fxbug.com/132123): AMLogic-supplied software flips each bit
   // individually, with a 5us delay between flips. The power sequences in the
   // datasheets have no mention of individual bits, and seem to suggest setting
@@ -263,7 +274,7 @@ void SetPowerBits(fdf::MmioBuffer& mmio, bool powered_on, int begin_bit_index, i
 }
 
 template <typename RegisterType>
-void SetPowerUnits(fdf::MmioBuffer& mmio, bool powered_on, int begin_unit_index,
+void SetPowerUnits(registers::RegistersIo& mmio, bool powered_on, int begin_unit_index,
                    int end_unit_index) {
   // TODO(fxbug.com/132123): AMLogic-supplied software flips each unit
   // individually, with a 5us delay between flips. The power sequences in the
@@ -283,7 +294,8 @@ void SetPowerUnits(fdf::MmioBuffer& mmio, bool powered_on, int begin_unit_index,
 
 }  // namespace
 
-void Vpu::PowerOn() {
+zx::result<> Vpu::PowerOn() {
+  registers::RegistersIo hhi_io(hhi_registers_);
   // Implements the power sequences documented below.
   //
   // A311D datasheet Section 8.2.3 "EE Top Level Power Modes", Table 8-6 "Power
@@ -301,8 +313,8 @@ void Vpu::PowerOn() {
   // wait for bit 8 in the same register. AMLogic-supplied bringup code uses a
   // hard-coded 20us timeout instead.
 
-  SetPowerUnits<VpuMemoryPower0>(hhi_mmio_, /*powered_on=*/true, 0, 16);
-  SetPowerUnits<VpuMemoryPower1>(hhi_mmio_, /*powered_on=*/true, 0, 16);
+  SetPowerUnits<VpuMemoryPower0>(hhi_io, /*powered_on=*/true, 0, 16);
+  SetPowerUnits<VpuMemoryPower1>(hhi_io, /*powered_on=*/true, 0, 16);
 
   // The S905D2 power sequence does not include `VpuMemoryPower2`. However, the
   // datasheet has a register-level reference for it, which indicates that all
@@ -314,16 +326,21 @@ void Vpu::PowerOn() {
 
   // TODO(fxbug.com/132123): The S905D3 power sequence and AMLogic-supplied
   // bringup code flips bits 0-31 of `VpuMemoryPower2`.
-  SetPowerUnits<VpuMemoryPower2>(hhi_mmio_, /*powered_on=*/true, 0, 1);
-  SetPowerUnits<VpuMemoryPower2>(hhi_mmio_, /*powered_on=*/true, 2, 9);
-  SetPowerUnits<VpuMemoryPower2>(hhi_mmio_, /*powered_on=*/true, 15, 16);
+  SetPowerUnits<VpuMemoryPower2>(hhi_io, /*powered_on=*/true, 0, 1);
+  SetPowerUnits<VpuMemoryPower2>(hhi_io, /*powered_on=*/true, 2, 9);
+  SetPowerUnits<VpuMemoryPower2>(hhi_io, /*powered_on=*/true, 15, 16);
 
   // TODO(fxbug.com/132123): The S905D3 power sequence also flips bits 0-31 of
   // registers `VpuMemoryPower3` and `VpuMemoryPower4`. The AMLogic-supplied
   // bringup code flips bits 0-31 of `VpuMemoryPower3` and bits 0-3 of
   // `VpuMemoryPower4`.
 
-  SetPowerBits<MemoryPower0>(hhi_mmio_, /*powered_on=*/true, 8, 16);
+  SetPowerBits<MemoryPower0>(hhi_io, /*powered_on=*/true, 8, 16);
+  zx::result<> hhi_result = hhi_io.status();
+  if (hhi_result.is_error()) {
+    fdf::error("Failed to power on VPU memory domains: {}", hhi_result);
+    return hhi_result.take_error();
+  }
   zx::nanosleep(zx::deadline_after(zx::usec(20)));
 
   // Reset VIU + VENC
@@ -362,10 +379,11 @@ void Vpu::PowerOn() {
       RESET4_LEVEL);
   reset_mmio_.Write32(reset_mmio_.Read32(RESET7_LEVEL) | (1 << 7), RESET7_LEVEL);
 
-  ConfigureClock();
+  return ConfigureClock();
 }
 
-void Vpu::PowerOff() {
+zx::result<> Vpu::PowerOff() {
+  registers::RegistersIo hhi_io(hhi_registers_);
   // Implements the steps in Table 8-6 "Power Sequence of VPU" in A311D
   // datasheet Section 8.2.3 "EE Top Level Power Modes", in reverse order.
 
@@ -376,19 +394,19 @@ void Vpu::PowerOff() {
   // TODO(fxbug.com/132123): The memories are powered down in exactly the same
   // order as powering up. If the order doesn't matter, we can unify the code.
 
-  SetPowerUnits<VpuMemoryPower0>(hhi_mmio_, /*powered_on=*/false, 0, 16);
-  SetPowerUnits<VpuMemoryPower1>(hhi_mmio_, /*powered_on=*/false, 0, 16);
+  SetPowerUnits<VpuMemoryPower0>(hhi_io, /*powered_on=*/false, 0, 16);
+  SetPowerUnits<VpuMemoryPower1>(hhi_io, /*powered_on=*/false, 0, 16);
 
   // The S905D2 power sequence does not include `VpuMemoryPower2`. However, the
   // datasheet has a register-level reference for it, which indicates that all
   // fields outside of `vpp_watermark_power` are unused. So, the sequence below
   // is harmless on S905D2.
 
-  SetPowerUnits<VpuMemoryPower2>(hhi_mmio_, /*powered_on=*/false, 0, 1);
-  SetPowerUnits<VpuMemoryPower2>(hhi_mmio_, /*powered_on=*/false, 2, 9);
-  SetPowerUnits<VpuMemoryPower2>(hhi_mmio_, /*powered_on=*/false, 15, 16);
+  SetPowerUnits<VpuMemoryPower2>(hhi_io, /*powered_on=*/false, 0, 1);
+  SetPowerUnits<VpuMemoryPower2>(hhi_io, /*powered_on=*/false, 2, 9);
+  SetPowerUnits<VpuMemoryPower2>(hhi_io, /*powered_on=*/false, 15, 16);
 
-  SetPowerBits<MemoryPower0>(hhi_mmio_, /*powered_on=*/false, 8, 16);
+  SetPowerBits<MemoryPower0>(hhi_io, /*powered_on=*/false, 8, 16);
   zx::nanosleep(zx::deadline_after(zx::usec(20)));
 
   // TODO(fxbug.com/132123): The A311D power sequence waits for bits 9-8 in
@@ -398,18 +416,31 @@ void Vpu::PowerOff() {
   general_power.set_vpu_hdmi_powered_off(true).WriteTo(&aobus_mmio_);
 
   VideoAdvancedPeripheralBusClockControl::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_branch0_mux_enabled(false)
-      .WriteTo(&hhi_mmio_);
-  VpuClockControl::Get().ReadFrom(&hhi_mmio_).set_branch0_mux_enabled(false).WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
+  VpuClockControl::Get().ReadFrom(&hhi_io).set_branch0_mux_enabled(false).WriteTo(&hhi_io);
+  zx::result<> hhi_result = hhi_io.status();
+  if (hhi_result.is_error()) {
+    fdf::error("Failed to power off VPU HIU domains and clocks: {}", hhi_result);
+    return hhi_result.take_error();
+  }
+  return zx::ok();
 }
 
-void Vpu::AfbcPower(bool power_on) {
-  auto vpu_memory_power2 = VpuMemoryPower2::Get().ReadFrom(&hhi_mmio_);
+zx::result<> Vpu::AfbcPower(bool power_on) {
+  registers::RegistersIo hhi_io(hhi_registers_);
+  auto vpu_memory_power2 = VpuMemoryPower2::Get().ReadFrom(&hhi_io);
   vpu_memory_power2.set_mali_afbc_decoder_power(power_on ? MemoryPowerDomainMode::kPoweredOn
                                                          : MemoryPowerDomainMode::kPoweredOff);
-  vpu_memory_power2.WriteTo(&hhi_mmio_);
+  vpu_memory_power2.WriteTo(&hhi_io);
+  zx::result<> hhi_result = hhi_io.status();
+  if (hhi_result.is_error()) {
+    fdf::error("Failed to set AFBC power: {}", hhi_result);
+    return hhi_result.take_error();
+  }
   zx::nanosleep(zx::deadline_after(zx::usec(5)));
+  return zx::ok();
 }
 
 zx_status_t Vpu::CaptureInit(uint8_t canvas_idx, uint32_t height, uint32_t stride) {
@@ -544,8 +575,14 @@ zx_status_t Vpu::CaptureInit(uint8_t canvas_idx, uint32_t height, uint32_t strid
   // TODO(fxbug.com/132123): This seems unnecessary. Vpu::PowerOn() already
   // enables both `vdin0_memory_power` and `vdin1_memory_power`. The
   // AMLogic-supplied bringup code waits 5us after flipping a power gate.
-  auto vpu_memory_power0 = VpuMemoryPower0::Get().ReadFrom(&hhi_mmio_);
-  vpu_memory_power0.set_vdin1_memory_power(MemoryPowerDomainMode::kPoweredOn).WriteTo(&hhi_mmio_);
+  registers::RegistersIo hhi_io(hhi_registers_);
+  auto vpu_memory_power0 = VpuMemoryPower0::Get().ReadFrom(&hhi_io);
+  vpu_memory_power0.set_vdin1_memory_power(MemoryPowerDomainMode::kPoweredOn).WriteTo(&hhi_io);
+  zx::result<> hhi_result = hhi_io.status();
+  if (hhi_result.is_error()) {
+    fdf::error("Failed to power on VDIN1 memory: {}", hhi_result);
+    return hhi_result.status_value();
+  }
 
   // Capture state is now in IDLE mode
   capture_state_ = CAPTURE_IDLE;

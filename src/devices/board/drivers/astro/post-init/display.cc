@@ -10,6 +10,7 @@
 #include <lib/driver/component/cpp/node_add_args.h>
 
 #include <bind/fuchsia/cpp/bind.h>
+#include <soc/aml-common/aml-registers.h>
 #include <soc/aml-s905d2/s905d2-gpio.h>
 #include <soc/aml-s905d2/s905d2-hw.h>
 
@@ -43,12 +44,6 @@ static const std::vector<fpbus::Mmio> display_mmios{
         .base = S905D2_MIPI_DSI_BASE,
         .length = S905D2_MIPI_DSI_LENGTH,
         .name = "dsi-controller",
-    }},
-    {{
-        // HIU / HHI
-        .base = S905D2_HIU_BASE,
-        .length = S905D2_HIU_LENGTH,
-        .name = "hhi",
     }},
     {{
         // AOBUS
@@ -146,6 +141,16 @@ zx::result<> PostInit::InitDisplay() {
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.amlogiccanvas.Service"),
   };
 
+  std::vector<fuchsia_driver_framework::BindRule2> hiu_bind_rules{
+      fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+      fdf::MakeAcceptBindRule(bind_fuchsia::NAME, aml_registers::REGISTER_DISPLAY_HIU),
+  };
+
+  std::vector<fuchsia_driver_framework::NodeProperty2> hiu_properties{
+      fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+      fdf::MakeProperty2(bind_fuchsia::NAME, "display-hiu"),
+  };
+
   std::vector<fuchsia_driver_framework::ParentSpec2> parents = {
       {{
           .bind_rules = gpio_bind_rules,
@@ -154,6 +159,10 @@ zx::result<> PostInit::InitDisplay() {
       {{
           .bind_rules = canvas_bind_rules,
           .properties = canvas_properties,
+      }},
+      {{
+          .bind_rules = hiu_bind_rules,
+          .properties = hiu_properties,
       }},
   };
 

@@ -16,27 +16,33 @@
 
 namespace amlogic_display {
 
-void HdmiHost::WaitForPllLocked() {
-  bool err = false;
-  do {
-    unsigned int st = 0;
-    int cnt = 10000;
-    while (cnt--) {
-      usleep(5);
-      auto reg = HdmiPllControl0::Get().ReadFrom(&hhi_mmio_);
-      st = (reg.is_locked() == 1) && (reg.is_locked_a() == 1);
-      if (st) {
-        err = false;
-        break;
-      } else { /* reset hpll */
-        HdmiPllControl0::Get().ReadFrom(&hhi_mmio_).set_reset(true).WriteTo(&hhi_mmio_);
-        HdmiPllControl0::Get().ReadFrom(&hhi_mmio_).set_reset(false).WriteTo(&hhi_mmio_);
-      }
+zx::result<> HdmiHost::WaitForPllLocked() {
+  registers::RegistersIo hhi_io(hhi_registers_);
+  unsigned int st = 0;
+  int cnt = 10000;
+  while (cnt--) {
+    usleep(5);
+    auto reg = HdmiPllControl0::Get().ReadFrom(&hhi_io);
+    zx::result<> hhi_result = hhi_io.status();
+    if (hhi_result.is_error()) {
+      fdf::error("Failed to read HDMI PLL lock status: {}", hhi_result);
+      return hhi_result.take_error();
     }
-    fdf::info("HDMI PLL reset {} times", 10000 - cnt);
-    if (cnt <= 0)
-      err = true;
-  } while (err);
+    st = (reg.is_locked() == 1) && (reg.is_locked_a() == 1);
+    if (st) {
+      fdf::info("HDMI PLL reset {} times", 10000 - cnt);
+      return zx::ok();
+    }
+    HdmiPllControl0::Get().ReadFrom(&hhi_io).set_reset(true).WriteTo(&hhi_io);
+    HdmiPllControl0::Get().ReadFrom(&hhi_io).set_reset(false).WriteTo(&hhi_io);
+    zx::result<> pll_reset_result = hhi_io.status();
+    if (pll_reset_result.is_error()) {
+      fdf::error("Failed to reset HDMI PLL: {}", pll_reset_result);
+      return pll_reset_result.take_error();
+    }
+  }
+  fdf::error("HDMI PLL failed to lock after 10000 resets");
+  return zx::error(ZX_ERR_TIMED_OUT);
 }
 
 namespace {
@@ -58,7 +64,8 @@ VideoInputUnitEncoderMuxControl::Encoder EncoderSelectionFromViuType(viu_type ty
 
 }  // namespace
 
-void HdmiHost::ConfigurePll(const pll_param& pll_params) {
+zx::result<> HdmiHost::ConfigurePll(const pll_param& pll_params) {
+  registers::RegistersIo hhi_io(hhi_registers_);
   // Set VIU Mux Ctrl
   if (pll_params.viu_channel == 1) {
     VideoInputUnitEncoderMuxControl::Get()
@@ -76,76 +83,92 @@ void HdmiHost::ConfigurePll(const pll_param& pll_params) {
         .WriteTo(&vpu_mmio_);
   }
   HdmiClockControl::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_hdmi_tx_system_clock_selection(
           HdmiClockControl::HdmiTxSystemClockSource::kExternalOscillator24Mhz)
       .SetHdmiTxSystemClockDivider(1)
       .set_hdmi_tx_system_clock_enabled(true)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
+  if (zx::result<> clock_control_result = hhi_io.status(); clock_control_result.is_error()) {
+    fdf::error("Failed to configure HDMI TX system clock: {}", clock_control_result);
+    return clock_control_result;
+  }
 
-  ConfigureHpllClkOut(pll_params.hdmi_pll_vco_output_frequency_hz);
+  zx::result<> hpll_result = ConfigureHpllClkOut(pll_params.hdmi_pll_vco_output_frequency_hz);
+  if (hpll_result.is_error()) {
+    return hpll_result;
+  }
 
   HdmiPllControl0::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .SetOutputDivider1(pll_params.output_divider1)
       .SetOutputDivider2(pll_params.output_divider2)
       .SetOutputDivider3(pll_params.output_divider3)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
+  if (zx::result<> divider_result = hhi_io.status(); divider_result.is_error()) {
+    fdf::error("Failed to configure HDMI PLL output dividers: {}", divider_result);
+    return divider_result;
+  }
 
-  ConfigureHdmiClockTree(pll_params.hdmi_clock_tree_vid_pll_divider);
+  zx::result<> clock_tree_result =
+      ConfigureHdmiClockTree(pll_params.hdmi_clock_tree_vid_pll_divider);
+  if (clock_tree_result.is_error()) {
+    return clock_tree_result;
+  }
 
   VideoClock1Control::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_mux_source(VideoClockMuxSource::kVideoPll)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
   VideoClock1Divider::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .SetDivider0((pll_params.video_clock1_divider == 0) ? 1 : (pll_params.video_clock1_divider))
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
   VideoClock1Control::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_div4_enabled(true)
       .set_div2_enabled(true)
       .set_div1_enabled(true)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
 
   HdmiClockControl::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_hdmi_tx_pixel_clock_selection(HdmiClockControl::HdmiTxPixelClockSource::kVideoClock1)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
 
-  VideoClockOutputControl::Get()
-      .ReadFrom(&hhi_mmio_)
-      .set_hdmi_tx_pixel_clock_enabled(true)
-      .WriteTo(&hhi_mmio_);
+  VideoClockOutputControl::Get().ReadFrom(&hhi_io).set_hdmi_tx_pixel_clock_enabled(true).WriteTo(
+      &hhi_io);
 
   if (pll_params.encp_clock_divider != -1) {
     VideoClock1Divider::Get()
-        .ReadFrom(&hhi_mmio_)
+        .ReadFrom(&hhi_io)
         .set_encp_clock_selection(EncoderClockSource::kVideoClock1)
-        .WriteTo(&hhi_mmio_);
-    VideoClockOutputControl::Get()
-        .ReadFrom(&hhi_mmio_)
-        .set_encoder_progressive_enabled(true)
-        .WriteTo(&hhi_mmio_);
-    VideoClock1Control::Get().ReadFrom(&hhi_mmio_).set_divider0_enabled(true).WriteTo(&hhi_mmio_);
+        .WriteTo(&hhi_io);
+    VideoClockOutputControl::Get().ReadFrom(&hhi_io).set_encoder_progressive_enabled(true).WriteTo(
+        &hhi_io);
+    VideoClock1Control::Get().ReadFrom(&hhi_io).set_divider0_enabled(true).WriteTo(&hhi_io);
   }
   if (pll_params.enci_clock_divider != -1) {
     VideoClock1Divider::Get()
-        .ReadFrom(&hhi_mmio_)
+        .ReadFrom(&hhi_io)
         .set_enci_clock_selection(EncoderClockSource::kVideoClock1)
-        .WriteTo(&hhi_mmio_);
-    VideoClockOutputControl::Get()
-        .ReadFrom(&hhi_mmio_)
-        .set_encoder_interlaced_enabled(true)
-        .WriteTo(&hhi_mmio_);
-    VideoClock1Control::Get().ReadFrom(&hhi_mmio_).set_divider0_enabled(true).WriteTo(&hhi_mmio_);
+        .WriteTo(&hhi_io);
+    VideoClockOutputControl::Get().ReadFrom(&hhi_io).set_encoder_interlaced_enabled(true).WriteTo(
+        &hhi_io);
+    VideoClock1Control::Get().ReadFrom(&hhi_io).set_divider0_enabled(true).WriteTo(&hhi_io);
   }
+  zx::result<> hhi_result = hhi_io.status();
+  if (hhi_result.is_error()) {
+    fdf::error("Failed to configure HDMI PLL and video clock 1 registers: {}", hhi_result);
+    return hhi_result;
+  }
+  return zx::ok();
 }
 
 // TODO(https://fxbug.dev/328135383): Unify the PLL configuration logic for
 // HDMI and MIPI-DSI output.
-void HdmiHost::ConfigureHpllClkOut(int64_t expected_hdmi_pll_vco_output_frequency_hz) {
+zx::result<> HdmiHost::ConfigureHpllClkOut(int64_t expected_hdmi_pll_vco_output_frequency_hz) {
+  registers::RegistersIo hhi_io(hhi_registers_);
   static constexpr int64_t kExternalOscillatorFrequencyHz = 24'000'000;
 
   static constexpr int32_t kMinHdmiPllMultiplierInteger = 1;
@@ -178,7 +201,7 @@ void HdmiHost::ConfigureHpllClkOut(int64_t expected_hdmi_pll_vco_output_frequenc
 
   // The HdmiPllControl{0-6} register values are from Amlogic-provided code.
   HdmiPllControl0::Get()
-      .ReadFrom(&hhi_mmio_)
+      .ReadFrom(&hhi_io)
       .set_reset(false)
       .set_pll_enabled(false)
       .set_numerator_fraction_enabled(true)
@@ -194,20 +217,16 @@ void HdmiHost::ConfigureHpllClkOut(int64_t expected_hdmi_pll_vco_output_frequenc
       .SetOutputDivider3(4)
       .SetDenominator(1)
       .SetNumeratorInteger(pll_multiplier_integer)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
 
   /* Enable and reset */
-  HdmiPllControl0::Get()
-      .ReadFrom(&hhi_mmio_)
-      .set_pll_enabled(true)
-      .set_reset(true)
-      .WriteTo(&hhi_mmio_);
+  HdmiPllControl0::Get().ReadFrom(&hhi_io).set_pll_enabled(true).set_reset(true).WriteTo(&hhi_io);
 
   HdmiPllControl1::Get()
       .FromValue(0)
       .set_numerator_fraction_is_negative(false)
       .set_numerator_fraction_u1_17(pll_multiplier_fraction)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
 
   auto control2 = HdmiPllControl2::Get()
                       .FromValue(0)
@@ -217,7 +236,7 @@ void HdmiHost::ConfigureHpllClkOut(int64_t expected_hdmi_pll_vco_output_frequenc
                       .set_spread_spectrum_clocking_enabled(false)
                       .set_spread_range_selection(0)
                       .set_spread_spectrum_mode(0)
-                      .WriteTo(&hhi_mmio_);
+                      .WriteTo(&hhi_io);
   ZX_DEBUG_ASSERT_MSG(control2.reg_value() == 0x00000000,
                       "HDMI PLL Control Register 2 value (0x%08x)", control2.reg_value());
 
@@ -274,8 +293,8 @@ void HdmiHost::ConfigureHpllClkOut(int64_t expected_hdmi_pll_vco_output_frequenc
     ZX_DEBUG_ASSERT_MSG(control4.reg_value() == 0x33771290,
                         "HDMI PLL Control Register 4 value (0x%08x)", control4.reg_value());
   }
-  control3.WriteTo(&hhi_mmio_);
-  control4.WriteTo(&hhi_mmio_);
+  control3.WriteTo(&hhi_io);
+  control4.WriteTo(&hhi_io);
 
   auto control5 = HdmiPllControl5::Get()
                       .FromValue(0)
@@ -283,21 +302,27 @@ void HdmiHost::ConfigureHpllClkOut(int64_t expected_hdmi_pll_vco_output_frequenc
                       .set_lm_w(0x09)
                       .set_lm_s(0x27)
                       .set_reve(0x2000)
-                      .WriteTo(&hhi_mmio_);
+                      .WriteTo(&hhi_io);
   ZX_DEBUG_ASSERT_MSG(control5.reg_value() == 0x39272000,
                       "HDMI PLL Control Register 5 value (0x%08x)", control5.reg_value());
 
   /* Reset PLL */
-  HdmiPllControl0::Get().ReadFrom(&hhi_mmio_).set_reset(true).WriteTo(&hhi_mmio_);
+  HdmiPllControl0::Get().ReadFrom(&hhi_io).set_reset(true).WriteTo(&hhi_io);
 
   /* UN-Reset PLL */
-  HdmiPllControl0::Get().ReadFrom(&hhi_mmio_).set_reset(false).WriteTo(&hhi_mmio_);
+  HdmiPllControl0::Get().ReadFrom(&hhi_io).set_reset(false).WriteTo(&hhi_io);
+  zx::result<> hhi_result = hhi_io.status();
+  if (hhi_result.is_error()) {
+    fdf::error("Failed to configure HDMI PLL VCO registers: {}", hhi_result);
+    return hhi_result;
+  }
 
   /* Poll for lock bits */
-  WaitForPllLocked();
+  return WaitForPllLocked();
 }
 
-void HdmiHost::ConfigureHdmiClockTree(int divider_ratio) {
+zx::result<> HdmiHost::ConfigureHdmiClockTree(int divider_ratio) {
+  registers::RegistersIo hhi_io(hhi_registers_);
   ZX_DEBUG_ASSERT_MSG(std::find(HdmiClockTreeControl::kSupportedFrequencyDividerRatios.begin(),
                                 HdmiClockTreeControl::kSupportedFrequencyDividerRatios.end(),
                                 ToU28_4(divider_ratio)) !=
@@ -312,8 +337,8 @@ void HdmiHost::ConfigureHdmiClockTree(int divider_ratio) {
   // Currently fractional divider ratios are not supported; this needs to
   // be addressed once we add fraction divider ratio support.
 
-  HdmiClockTreeControl hdmi_clock_tree_control = HdmiClockTreeControl::Get().ReadFrom(&hhi_mmio_);
-  hdmi_clock_tree_control.set_clock_output_enabled(false).WriteTo(&hhi_mmio_);
+  HdmiClockTreeControl hdmi_clock_tree_control = HdmiClockTreeControl::Get().ReadFrom(&hhi_io);
+  hdmi_clock_tree_control.set_clock_output_enabled(false).WriteTo(&hhi_io);
 
   // This implementation deviates from the Amlogic-provided code.
   //
@@ -321,16 +346,21 @@ void HdmiHost::ConfigureHdmiClockTree(int divider_ratio) {
   // selection and the state in different register writes, while the current
   // implementation changes all of them at the same time. Experiments on Khadas
   // VIM3 (A311D) show that our implementation works correctly.
-  hdmi_clock_tree_control.ReadFrom(&hhi_mmio_)
+  hdmi_clock_tree_control.ReadFrom(&hhi_io)
       .SetFrequencyDividerRatio(ToU28_4(divider_ratio))
       .set_preset_pattern_update_enabled(true)
-      .WriteTo(&hhi_mmio_);
+      .WriteTo(&hhi_io);
 
-  hdmi_clock_tree_control.ReadFrom(&hhi_mmio_)
-      .set_preset_pattern_update_enabled(false)
-      .WriteTo(&hhi_mmio_);
+  hdmi_clock_tree_control.ReadFrom(&hhi_io).set_preset_pattern_update_enabled(false).WriteTo(
+      &hhi_io);
 
-  hdmi_clock_tree_control.ReadFrom(&hhi_mmio_).set_clock_output_enabled(true).WriteTo(&hhi_mmio_);
+  hdmi_clock_tree_control.ReadFrom(&hhi_io).set_clock_output_enabled(true).WriteTo(&hhi_io);
+  zx::result<> hhi_result = hhi_io.status();
+  if (hhi_result.is_error()) {
+    fdf::error("Failed to configure HDMI clock tree: {}", hhi_result);
+    return hhi_result;
+  }
+  return zx::ok();
 }
 
 }  // namespace amlogic_display

@@ -10,6 +10,7 @@
 #include <lib/driver/incoming/cpp/namespace.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
 #include <lib/fit/function.h>
+#include <lib/registers/registers-io.h>
 #include <lib/zx/result.h>
 
 #include <cstdint>
@@ -43,15 +44,14 @@ class DsiHost {
   // `panel_config` must be non-null and must outlive the `DsiHost` instance.
   // `mipi_dsi_top_mmio` is the MIPI-DSI top-level control MMIO register
   // region. It must be a valid MMIO buffer.
-  // `hhi_mmio` is the HHI (HIU) MMIO register region. It must be a valid
-  // MMIO buffer.
+  // `hhi_registers` provides mediated access to the HHI (HIU) register region.
   // `lcd_reset_gpio` is the LCD RESET GPIO pin and must be valid.
   // `designware_dsi_host_controller` must not be nullptr.
   // `lcd` must not be nullptr. It may depend on `designware_dsi_host_controller`.
   // `phy` must not be nullptr. It may depend on `designware_dsi_host_controller`.
   explicit DsiHost(
       display::PanelType panel_type, const PanelConfig* panel_config,
-      fdf::MmioBuffer mipi_dsi_top_mmio, fdf::MmioBuffer hhi_mmio,
+      fdf::MmioBuffer mipi_dsi_top_mmio, registers::Registers hhi_registers,
       fidl::ClientEnd<fuchsia_hardware_gpio::Gpio> lcd_reset_gpio,
       std::unique_ptr<designware_dsi::DsiHostController> designware_dsi_host_controller,
       std::unique_ptr<Lcd> lcd, std::unique_ptr<MipiPhy> phy, bool enabled);
@@ -81,7 +81,9 @@ class DsiHost {
   display::PanelType panel_type() const { return panel_type_; }
 
  private:
-  void PhyEnable();
+  // Configures the MIPI D-PHY analog front-end registers in HIU.
+  zx::result<> PhyEnable();
+  // Disables the MIPI D-PHY analog front-end registers in HIU.
   void PhyDisable();
 
   // Configures the MIPI DSI Host controller (transmitter) hardware for video
@@ -102,7 +104,7 @@ class DsiHost {
                                       fit::callback<zx::result<>()> power_on);
 
   fdf::MmioBuffer mipi_dsi_top_mmio_;
-  fdf::MmioBuffer hhi_mmio_;
+  registers::Registers hhi_registers_;
 
   fidl::WireSyncClient<fuchsia_hardware_gpio::Gpio> lcd_reset_gpio_;
 
