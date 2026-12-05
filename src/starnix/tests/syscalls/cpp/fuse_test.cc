@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <lib/fit/defer.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/epoll.h>
 #include <sys/mount.h>
@@ -26,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -45,6 +47,17 @@
 #ifndef FUSE_SUPER_MAGIC
 #define FUSE_SUPER_MAGIC 0x65735546
 #endif  // FUSE_SUPER_MAGIC
+
+#ifndef FUSE_SETXATTR_EXT
+#define FUSE_SETXATTR_EXT (1u << 29)
+#endif  // FUSE_SETXATTR_EXT
+
+#ifndef FUSE_COMPAT_SETXATTR_IN_SIZE
+#define FUSE_COMPAT_SETXATTR_IN_SIZE 8
+#endif  // FUSE_COMPAT_SETXATTR_IN_SIZE
+
+constexpr uint32_t kFuseSetXAttrExt = static_cast<uint32_t>(FUSE_SETXATTR_EXT);
+constexpr size_t kFuseExtSetXAttrInSize = 16;
 
 #define OK_OR_RETURN(x) \
   {                     \
@@ -424,6 +437,10 @@ class FuseServer {
   const fbl::unique_fd& fuse_fd() { return fuse_fd_; }
   uint32_t init_flags2() const { return init_flags2_; }
   uint32_t want_init_flags() const { return want_init_flags_; }
+  uint32_t kernel_init_flags() const { return kernel_init_flags_.load(std::memory_order_acquire); }
+  uint32_t negotiated_init_flags() const {
+    return negotiated_init_flags_.load(std::memory_order_acquire);
+  }
 
   testing::AssertionResult Mount(const std::string& path) {
     OK_OR_RETURN(OpenFuseDevice());
@@ -454,6 +471,8 @@ class FuseServer {
 
   testing::AssertionResult SendInitResponse(const fuse_in_header& in_header, uint32_t flags,
                                             uint32_t flags2 = 0) {
+    negotiated_init_flags_.store(kernel_init_flags_.load(std::memory_order_acquire) & flags,
+                                 std::memory_order_release);
     fuse_init_out init_out = {
         .major = FUSE_KERNEL_VERSION,
         .minor = FUSE_KERNEL_MINOR_VERSION,
@@ -478,11 +497,11 @@ class FuseServer {
     const void* in_payload = message.data() + sizeof(in_header);
 
     std::shared_ptr<Node> node;
-    // Attempt node lookup, as it is necessary for most operations. If lookup fails, we will reply
-    // with ENOENT for the request. However, for init and forget operations, we can expect the node
-    // to be nonexistent and therefore skip the lookup.
+    // Attempt node lookup, as it is necessary for most operations, replying with ENOENT if lookup
+    // fails. For init, forget, and interrupt operations, the node may be nonexistent, so skip the
+    // lookup.
     if (in_header.opcode != FUSE_INIT && in_header.opcode != FUSE_FORGET &&
-        in_header.opcode != FUSE_BATCH_FORGET) {
+        in_header.opcode != FUSE_BATCH_FORGET && in_header.opcode != FUSE_INTERRUPT) {
       node = fs_.Lookup(in_header.nodeid);
       if (!node) {
         return WriteDataFreeResponse(in_header, -ENOENT);
@@ -492,8 +511,13 @@ class FuseServer {
     switch (in_header.opcode) {
       case FUSE_INIT: {
         struct fuse_init_in init_in = {};
-        memcpy(&init_in, in_payload, sizeof(init_in));
-        if (message.size() >= sizeof(fuse_in_header) + 20) {
+        const size_t payload_size = message.size() - sizeof(fuse_in_header);
+        if (payload_size < offsetof(fuse_init_in, flags) + sizeof(init_in.flags)) {
+          return WriteDataFreeResponse(in_header, -EINVAL);
+        }
+        memcpy(&init_in, in_payload, std::min(payload_size, sizeof(init_in)));
+        kernel_init_flags_.store(init_in.flags, std::memory_order_release);
+        if (payload_size >= 20) {
           uint32_t flags2 = 0;
           memcpy(&flags2, reinterpret_cast<const char*>(in_payload) + 16, sizeof(flags2));
           init_flags2_ = flags2;
@@ -586,9 +610,53 @@ class FuseServer {
         OK_OR_RETURN(HandleRelease(node, in_header, &release_in));
         break;
       }
-      case FUSE_GETXATTR:
-      case FUSE_SETXATTR:
-      case FUSE_REMOVEXATTR:
+      case FUSE_GETXATTR: {
+        if (message.size() < sizeof(fuse_in_header) + sizeof(fuse_getxattr_in)) {
+          return WriteDataFreeResponse(in_header, -EINVAL);
+        }
+        struct fuse_getxattr_in getxattr_in = {};
+        memcpy(&getxattr_in, in_payload, sizeof(getxattr_in));
+        const char* name = reinterpret_cast<const char*>(in_payload) + sizeof(getxattr_in);
+        const size_t remaining = message.size() - sizeof(fuse_in_header) - sizeof(getxattr_in);
+        if (strnlen(name, remaining) == remaining) {
+          return WriteDataFreeResponse(in_header, -EINVAL);
+        }
+        OK_OR_RETURN(HandleGetXAttr(node, in_header, &getxattr_in, name));
+        break;
+      }
+      case FUSE_SETXATTR: {
+        const size_t setxattr_hdr_size =
+            (negotiated_init_flags_.load(std::memory_order_acquire) & kFuseSetXAttrExt) != 0
+                ? kFuseExtSetXAttrInSize
+                : FUSE_COMPAT_SETXATTR_IN_SIZE;
+        if (message.size() < sizeof(fuse_in_header) + setxattr_hdr_size) {
+          return WriteDataFreeResponse(in_header, -EINVAL);
+        }
+        struct fuse_setxattr_in setxattr_in = {};
+        memcpy(&setxattr_in, in_payload, std::min(setxattr_hdr_size, sizeof(setxattr_in)));
+        const char* name = reinterpret_cast<const char*>(in_payload) + setxattr_hdr_size;
+        const size_t remaining = message.size() - sizeof(fuse_in_header) - setxattr_hdr_size;
+        const size_t name_len = strnlen(name, remaining);
+        if (name_len == remaining) {
+          return WriteDataFreeResponse(in_header, -EINVAL);
+        }
+        const size_t remaining_after_name = remaining - name_len - 1;
+        if (remaining_after_name < setxattr_in.size) {
+          return WriteDataFreeResponse(in_header, -EINVAL);
+        }
+        const void* value = name + name_len + 1;
+        OK_OR_RETURN(HandleSetXAttr(node, in_header, &setxattr_in, name, value));
+        break;
+      }
+      case FUSE_REMOVEXATTR: {
+        const char* name = reinterpret_cast<const char*>(in_payload);
+        const size_t remaining = message.size() - sizeof(fuse_in_header);
+        if (strnlen(name, remaining) == remaining) {
+          return WriteDataFreeResponse(in_header, -EINVAL);
+        }
+        OK_OR_RETURN(HandleRemoveXAttr(node, in_header, name));
+        break;
+      }
       case FUSE_LISTXATTR: {
         OK_OR_RETURN(HandleXAttr(node, in_header));
         break;
@@ -596,6 +664,17 @@ class FuseServer {
       case FUSE_BATCH_FORGET:
         // no-op; these don't expect a response.
         break;
+      case FUSE_INTERRUPT: {
+        if (message.size() < sizeof(fuse_in_header) + sizeof(fuse_interrupt_in)) {
+          return testing::AssertionFailure()
+                 << "FUSE_INTERRUPT message too small; got " << message.size() << ", want at least "
+                 << sizeof(fuse_in_header) + sizeof(fuse_interrupt_in);
+        }
+        struct fuse_interrupt_in interrupt_in = {};
+        memcpy(&interrupt_in, in_payload, sizeof(interrupt_in));
+        OK_OR_RETURN(HandleInterrupt(in_header, &interrupt_in));
+        break;
+      }
       case FUSE_FORGET: {
         struct fuse_forget_in forget_in = {};
         memcpy(&forget_in, in_payload, sizeof(forget_in));
@@ -770,6 +849,26 @@ class FuseServer {
     return WriteDataFreeResponse(in_header, -ENOSYS);
   }
 
+  virtual testing::AssertionResult HandleGetXAttr(const std::shared_ptr<Node>& node,
+                                                  const struct fuse_in_header& in_header,
+                                                  const struct fuse_getxattr_in* getxattr_in,
+                                                  const char* name) {
+    return HandleXAttr(node, in_header);
+  }
+
+  virtual testing::AssertionResult HandleSetXAttr(const std::shared_ptr<Node>& node,
+                                                  const struct fuse_in_header& in_header,
+                                                  const struct fuse_setxattr_in* setxattr_in,
+                                                  const char* name, const void* value) {
+    return HandleXAttr(node, in_header);
+  }
+
+  virtual testing::AssertionResult HandleRemoveXAttr(const std::shared_ptr<Node>& node,
+                                                     const struct fuse_in_header& in_header,
+                                                     const char* name) {
+    return HandleXAttr(node, in_header);
+  }
+
   virtual testing::AssertionResult HandleFallocate(const std::shared_ptr<Node>& node,
                                                    const struct fuse_in_header& in_header,
                                                    const struct fuse_fallocate_in* fallocate_in) {
@@ -814,6 +913,11 @@ class FuseServer {
 
   virtual testing::AssertionResult HandleForget(const struct fuse_in_header& in_header,
                                                 const struct fuse_forget_in* forget_in) {
+    return testing::AssertionSuccess();
+  }
+
+  virtual testing::AssertionResult HandleInterrupt(const struct fuse_in_header& in_header,
+                                                   const struct fuse_interrupt_in* interrupt_in) {
     return testing::AssertionSuccess();
   }
 
@@ -964,6 +1068,8 @@ class FuseServer {
 
   uint32_t want_init_flags_;
   uint32_t init_flags2_ = 0;
+  std::atomic<uint32_t> kernel_init_flags_ = 0;
+  std::atomic<uint32_t> negotiated_init_flags_ = 0;
 
   FileSystem fs_;
 
@@ -1445,17 +1551,15 @@ TEST_F(FuseServerTest, ShortReadAndMalformedWriteErrorPreserveQueue) {
     fuse_out_header header;
     fuse_init_out init_out;
   } valid_reply = {
-      .header =
-          {
-              .len = sizeof(valid_reply),
-              .error = 0,
-              .unique = in_header.unique,
-          },
-      .init_out =
-          {
-              .major = FUSE_KERNEL_VERSION,
-              .minor = FUSE_KERNEL_MINOR_VERSION,
-          },
+      .header = {
+          .len = sizeof(valid_reply),
+          .error = 0,
+          .unique = in_header.unique,
+      },
+      .init_out = {
+          .major = FUSE_KERNEL_VERSION,
+          .minor = FUSE_KERNEL_MINOR_VERSION,
+      },
   };
   EXPECT_EQ(write(fuse_fd.get(), &valid_reply, sizeof(valid_reply)),
             static_cast<ssize_t>(sizeof(valid_reply)))
@@ -1833,10 +1937,9 @@ INSTANTIATE_TEST_SUITE_P(FuseServerPermissionCheck, FuseServerPermissionCheck,
                              PermissionCheckTestCase{
                                  .want_init_flags = 0,
                                  .file_type = S_IFREG,
-                                 .fn =
-                                     [](const std::string& path) {
-                                       ASSERT_NO_FATAL_FAILURE(TestOpenWithFlags(path, O_RDWR));
-                                     },
+                                 .fn = [](const std::string& path) {
+                                   ASSERT_NO_FATAL_FAILURE(TestOpenWithFlags(path, O_RDWR));
+                                 },
                                  .expected_lookup_count = 1,
                                  .expected_access_count = 0,
                                  .expected_non_root_getattr_count = 0,
@@ -1844,10 +1947,9 @@ INSTANTIATE_TEST_SUITE_P(FuseServerPermissionCheck, FuseServerPermissionCheck,
                              PermissionCheckTestCase{
                                  .want_init_flags = 0,
                                  .file_type = S_IFDIR,
-                                 .fn =
-                                     [](const std::string& path) {
-                                       ASSERT_NO_FATAL_FAILURE(TestOpenWithFlags(path, O_RDONLY));
-                                     },
+                                 .fn = [](const std::string& path) {
+                                   ASSERT_NO_FATAL_FAILURE(TestOpenWithFlags(path, O_RDONLY));
+                                 },
                                  .expected_lookup_count = 1,
                                  .expected_access_count = 0,
                                  .expected_non_root_getattr_count = 0,
@@ -1873,10 +1975,9 @@ INSTANTIATE_TEST_SUITE_P(FuseServerPermissionCheck, FuseServerPermissionCheck,
                              PermissionCheckTestCase{
                                  .want_init_flags = FUSE_POSIX_ACL,
                                  .file_type = S_IFREG,
-                                 .fn =
-                                     [](const std::string& path) {
-                                       ASSERT_NO_FATAL_FAILURE(TestOpenWithFlags(path, O_RDWR));
-                                     },
+                                 .fn = [](const std::string& path) {
+                                   ASSERT_NO_FATAL_FAILURE(TestOpenWithFlags(path, O_RDWR));
+                                 },
                                  .expected_lookup_count = 1,
                                  .expected_access_count = 0,
                                  .expected_non_root_getattr_count = 1,
@@ -1884,10 +1985,9 @@ INSTANTIATE_TEST_SUITE_P(FuseServerPermissionCheck, FuseServerPermissionCheck,
                              PermissionCheckTestCase{
                                  .want_init_flags = FUSE_POSIX_ACL,
                                  .file_type = S_IFDIR,
-                                 .fn =
-                                     [](const std::string& path) {
-                                       ASSERT_NO_FATAL_FAILURE(TestOpenWithFlags(path, O_RDONLY));
-                                     },
+                                 .fn = [](const std::string& path) {
+                                   ASSERT_NO_FATAL_FAILURE(TestOpenWithFlags(path, O_RDONLY));
+                                 },
                                  .expected_lookup_count = 1,
                                  .expected_access_count = 0,
                                  .expected_non_root_getattr_count = 1,
@@ -2063,6 +2163,256 @@ TEST_F(FuseServerTest, BypassUnsupportedXAttr) {
     EXPECT_THAT(listxattr(file.c_str(), nullptr, 0), SyscallFailsWithErrno(EOPNOTSUPP));
     EXPECT_EQ(server->XAttrCount(), 4u);
   }
+}
+
+class FuseServerXAttrHooksTest : public FuseServerTest,
+                                 public ::testing::WithParamInterface<uint32_t> {};
+
+TEST_P(FuseServerXAttrHooksTest, RoundTrip) {
+  static constexpr char kAttrName[] = "user.hook_test";
+
+  class XAttrRoundTripServer : public FuseServer {
+   public:
+    explicit XAttrRoundTripServer(uint32_t want_init_flags) : FuseServer(want_init_flags) {}
+
+    uint32_t LastSetFlags() const { return last_set_flags_.load(std::memory_order_acquire); }
+    uint32_t LastSetSize() const { return last_set_size_.load(std::memory_order_acquire); }
+    uint32_t LastGetSize() const { return last_get_size_.load(std::memory_order_acquire); }
+
+   protected:
+    testing::AssertionResult HandleInit(const struct fuse_in_header& in_header,
+                                        const struct fuse_init_in* init_in) override {
+      OK_OR_RETURN(SendInitResponse(in_header, want_init_flags() & init_in->flags));
+      NotifyInitWaiters();
+      return testing::AssertionSuccess();
+    }
+
+    testing::AssertionResult HandleSetXAttr(const std::shared_ptr<Node>& node,
+                                            const struct fuse_in_header& in_header,
+                                            const struct fuse_setxattr_in* setxattr_in,
+                                            const char* name, const void* value) override {
+      if (std::string_view(name) != kAttrName) {
+        return WriteDataFreeResponse(in_header, -ENODATA);
+      }
+      last_set_flags_.store(setxattr_in->flags, std::memory_order_release);
+      last_set_size_.store(setxattr_in->size, std::memory_order_release);
+      std::scoped_lock guard(mtx_);
+      bool exists = xattrs_.contains(name);
+      if ((setxattr_in->flags & XATTR_CREATE) != 0 && exists) {
+        return WriteDataFreeResponse(in_header, -EEXIST);
+      }
+      if ((setxattr_in->flags & XATTR_REPLACE) != 0 && !exists) {
+        return WriteDataFreeResponse(in_header, -ENODATA);
+      }
+      const auto* bytes = reinterpret_cast<const char*>(value);
+      xattrs_[name] = std::string(bytes, setxattr_in->size);
+      return WriteAckResponse(in_header);
+    }
+
+    testing::AssertionResult HandleGetXAttr(const std::shared_ptr<Node>& node,
+                                            const struct fuse_in_header& in_header,
+                                            const struct fuse_getxattr_in* getxattr_in,
+                                            const char* name) override {
+      if (std::string_view(name) != kAttrName) {
+        return WriteDataFreeResponse(in_header, -ENODATA);
+      }
+      last_get_size_.store(getxattr_in->size, std::memory_order_release);
+      std::scoped_lock guard(mtx_);
+      auto it = xattrs_.find(name);
+      if (it == xattrs_.end()) {
+        return WriteDataFreeResponse(in_header, -ENODATA);
+      }
+      const std::string& val = it->second;
+      if (getxattr_in->size == 0) {
+        fuse_getxattr_out out = {.size = static_cast<uint32_t>(val.size())};
+        return WriteStructResponse(in_header, out);
+      }
+      if (getxattr_in->size < val.size()) {
+        return WriteDataFreeResponse(in_header, -ERANGE);
+      }
+      return WriteDataResponse(in_header, val.data(), val.size());
+    }
+
+    testing::AssertionResult HandleRemoveXAttr(const std::shared_ptr<Node>& node,
+                                               const struct fuse_in_header& in_header,
+                                               const char* name) override {
+      if (std::string_view(name) != kAttrName) {
+        return WriteDataFreeResponse(in_header, -ENODATA);
+      }
+      std::scoped_lock guard(mtx_);
+      if (xattrs_.erase(name) == 0) {
+        return WriteDataFreeResponse(in_header, -ENODATA);
+      }
+      return WriteAckResponse(in_header);
+    }
+
+   private:
+    std::mutex mtx_;
+    std::unordered_map<std::string, std::string> xattrs_ __TA_GUARDED(mtx_);
+    std::atomic<uint32_t> last_set_flags_ = 0;
+    std::atomic<uint32_t> last_set_size_ = 0;
+    std::atomic<uint32_t> last_get_size_ = 0;
+  };
+
+  const uint32_t want_init_flags = GetParam();
+  auto server = std::make_shared<XAttrRoundTripServer>(want_init_flags);
+  ASSERT_TRUE(server->fs().AddFileAtRoot("xattr_file"));
+  ASSERT_TRUE(Mount(server));
+  server->WaitForInit();
+
+  EXPECT_EQ(server->negotiated_init_flags(), server->kernel_init_flags() & want_init_flags);
+  if ((server->negotiated_init_flags() & want_init_flags) != want_init_flags) {
+    ASSERT_FALSE(test_helper::IsStarnix());
+    GTEST_SKIP() << "Kernel does not advertise requested FUSE init flags: "
+                 << fxl::StringPrintf("0x%x", want_init_flags);
+  }
+
+  const std::string file_path = GetMountDir() + "/xattr_file";
+  constexpr std::string_view kInitialValue = "hello";
+  constexpr std::string_view kUpdatedValue = "world!";
+
+  ASSERT_THAT(setxattr(file_path.c_str(), kAttrName, kInitialValue.data(), kInitialValue.size(),
+                       XATTR_CREATE),
+              SyscallSucceeds());
+  EXPECT_EQ(server->LastSetFlags(), static_cast<uint32_t>(XATTR_CREATE));
+  EXPECT_EQ(server->LastSetSize(), kInitialValue.size());
+  EXPECT_THAT(setxattr(file_path.c_str(), kAttrName, kInitialValue.data(), kInitialValue.size(),
+                       XATTR_CREATE),
+              SyscallFailsWithErrno(EEXIST));
+
+  EXPECT_THAT(getxattr(file_path.c_str(), kAttrName, nullptr, 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(kInitialValue.size())));
+  EXPECT_EQ(server->LastGetSize(), 0u);
+
+  char small_buf[2] = {};
+  EXPECT_THAT(getxattr(file_path.c_str(), kAttrName, small_buf, sizeof(small_buf)),
+              SyscallFailsWithErrno(ERANGE));
+  EXPECT_EQ(server->LastGetSize(), sizeof(small_buf));
+
+  char buf[16] = {};
+  ASSERT_THAT(getxattr(file_path.c_str(), kAttrName, buf, sizeof(buf)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(kInitialValue.size())));
+  EXPECT_EQ(server->LastGetSize(), sizeof(buf));
+  EXPECT_EQ(std::string_view(buf, kInitialValue.size()), kInitialValue);
+
+  ASSERT_THAT(setxattr(file_path.c_str(), kAttrName, kUpdatedValue.data(), kUpdatedValue.size(),
+                       XATTR_REPLACE),
+              SyscallSucceeds());
+  EXPECT_EQ(server->LastSetFlags(), static_cast<uint32_t>(XATTR_REPLACE));
+  EXPECT_EQ(server->LastSetSize(), kUpdatedValue.size());
+
+  ASSERT_THAT(getxattr(file_path.c_str(), kAttrName, buf, sizeof(buf)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(kUpdatedValue.size())));
+  EXPECT_EQ(std::string_view(buf, kUpdatedValue.size()), kUpdatedValue);
+
+  ASSERT_THAT(removexattr(file_path.c_str(), kAttrName), SyscallSucceeds());
+  EXPECT_THAT(getxattr(file_path.c_str(), kAttrName, nullptr, 0), SyscallFailsWithErrno(ENODATA));
+  EXPECT_THAT(setxattr(file_path.c_str(), kAttrName, kUpdatedValue.data(), kUpdatedValue.size(),
+                       XATTR_REPLACE),
+              SyscallFailsWithErrno(ENODATA));
+}
+
+INSTANTIATE_TEST_SUITE_P(FuseServerXAttrHooksTest, FuseServerXAttrHooksTest,
+                         testing::Values(0u, kFuseSetXAttrExt));
+
+TEST_F(FuseServerTest, InterruptDeferredRequest) {
+  static constexpr char kAttrName[] = "user.interrupt_test";
+  static constexpr std::string_view kAttrValue = "ok";
+
+  class InterruptServer : public FuseServer {
+   public:
+    fuse_in_header WaitForDeferredGetXAttr() {
+      std::unique_lock guard(mtx_);
+      cv_.wait(guard, [&] { return has_deferred_hdr_; });
+      return deferred_hdr_;
+    }
+
+    uint64_t WaitForInterrupt() {
+      std::unique_lock guard(mtx_);
+      cv_.wait(guard, [&] { return has_interrupt_; });
+      return interrupted_unique_;
+    }
+
+    testing::AssertionResult CompleteGetXAttr(const fuse_in_header& in_header,
+                                              std::string_view value) {
+      return WriteDataResponse(in_header, value.data(), value.size());
+    }
+
+   protected:
+    testing::AssertionResult HandleGetXAttr(const std::shared_ptr<Node>& node,
+                                            const struct fuse_in_header& in_header,
+                                            const struct fuse_getxattr_in* getxattr_in,
+                                            const char* name) override {
+      if (std::string_view(name) != kAttrName) {
+        return WriteDataFreeResponse(in_header, -ENODATA);
+      }
+      std::scoped_lock guard(mtx_);
+      deferred_hdr_ = in_header;
+      has_deferred_hdr_ = true;
+      cv_.notify_all();
+      return testing::AssertionSuccess();
+    }
+
+    testing::AssertionResult HandleInterrupt(
+        const struct fuse_in_header& in_header,
+        const struct fuse_interrupt_in* interrupt_in) override {
+      {
+        std::scoped_lock guard(mtx_);
+        interrupted_unique_ = interrupt_in->unique;
+        has_interrupt_ = true;
+        cv_.notify_all();
+      }
+      return FuseServer::HandleInterrupt(in_header, interrupt_in);
+    }
+
+   private:
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    fuse_in_header deferred_hdr_ = {};
+    bool has_deferred_hdr_ = false;
+    uint64_t interrupted_unique_ = 0;
+    bool has_interrupt_ = false;
+  };
+
+  test_helper::ScopedSigAction scoped_sigusr1(SIGUSR1, +[](int) {});
+
+  auto server = std::make_shared<InterruptServer>();
+  ASSERT_TRUE(server->fs().AddFileAtRoot("interrupt_file"));
+  ASSERT_TRUE(Mount(server));
+  server->WaitForInit();
+
+  const std::string file_path = GetMountDir() + "/interrupt_file";
+  fbl::unique_fd fd(open(file_path.c_str(), O_RDONLY));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  char buf[16] = {};
+  ssize_t read_len = -1;
+  int client_errno = 0;
+  std::thread client_thread([&] {
+    read_len = fgetxattr(fd.get(), kAttrName, buf, sizeof(buf));
+    client_errno = errno;
+  });
+  std::optional<fuse_in_header> pending_reply;
+  auto cleanup = fit::defer([&] {
+    if (pending_reply.has_value()) {
+      EXPECT_TRUE(server->CompleteGetXAttr(*pending_reply, kAttrValue));
+    }
+    if (client_thread.joinable()) {
+      client_thread.join();
+    }
+  });
+
+  pending_reply = server->WaitForDeferredGetXAttr();
+  ASSERT_EQ(pthread_kill(client_thread.native_handle(), SIGUSR1), 0);
+  EXPECT_EQ(server->WaitForInterrupt(), pending_reply->unique);
+
+  const fuse_in_header reply = *pending_reply;
+  pending_reply.reset();
+  ASSERT_TRUE(server->CompleteGetXAttr(reply, kAttrValue));
+  client_thread.join();
+
+  ASSERT_EQ(read_len, static_cast<ssize_t>(kAttrValue.size())) << strerror(client_errno);
+  EXPECT_EQ(std::string_view(buf, static_cast<size_t>(read_len)), kAttrValue);
 }
 
 enum class ExpectedGetAttrBehaviour {
@@ -3023,17 +3373,15 @@ TEST_F(FuseServerTest, EpollDevFuse) {
     fuse_out_header header;
     fuse_init_out init_out;
   } init_reply = {
-      .header =
-          {
-              .len = sizeof(init_reply),
-              .error = 0,
-              .unique = in_header.unique,
-          },
-      .init_out =
-          {
-              .major = FUSE_KERNEL_VERSION,
-              .minor = FUSE_KERNEL_MINOR_VERSION,
-          },
+      .header = {
+          .len = sizeof(init_reply),
+          .error = 0,
+          .unique = in_header.unique,
+      },
+      .init_out = {
+          .major = FUSE_KERNEL_VERSION,
+          .minor = FUSE_KERNEL_MINOR_VERSION,
+      },
   };
   ASSERT_EQ(write(fuse_fd.get(), &init_reply, sizeof(init_reply)),
             static_cast<ssize_t>(sizeof(init_reply)))
