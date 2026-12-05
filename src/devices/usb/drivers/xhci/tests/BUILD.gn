@@ -59,6 +59,7 @@ test("xhci-core-unittest-bin") {
   deps = [
     ":test-libs",
     "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+    "//sdk/lib/async:async-cpp",
     "//src/devices/lib/driver:driver_runtime",
   ]
   defines = [ "TEST_SKIP_INIT" ]
@@ -133,6 +134,7 @@ fuchsia_unittest_package("xhci-unittest") {
 }
 
 fuchsia_unittest_package("xhci-core-unittest") {
+  manifest = "meta/xhci-core-unittest.cml"
   deps = [ ":xhci-core-unittest-bin" ]
   test_specs = {
     environments = basic_envs

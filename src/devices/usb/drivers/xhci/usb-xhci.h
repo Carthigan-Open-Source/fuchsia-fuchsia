@@ -29,7 +29,10 @@
 #include <lib/zx/profile.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 #include <fbl/array.h>
@@ -81,9 +84,13 @@ class UsbXhci : public fdf::DriverBase2,
   void Stop(fdf::StopCompleter completer) override;
   ~UsbXhci() override;
 
-  // Forces an immediate shutdown of the HCI
-  // This should only be called for critical errors that cannot
-  // be recovered from.
+  // Forces an immediate shutdown of the HCI for unrecoverable errors.
+  // Blocking callers wait up to kHaltTimeout for USBSTS.HCHalted, drain pending rings if halted,
+  // and schedule controller node removal on dispatcher(). Non-blocking dispatchers (e.g.
+  // interrupters) initiate the halt without sleeping and, if HCHalted is still 0, return
+  // immediately while offloading polling, draining, and node removal onto dispatcher(). Both
+  // blocking and deferred Shutdown() self-terminate to quarantine pinned DMA pages if HCHalted
+  // times out with active hardware state.
   void Shutdown(zx_status_t status);
 
   // fuchsia_hardware_usb_new.UsbHciNew protocol implementation.
@@ -403,12 +410,16 @@ class UsbXhci : public fdf::DriverBase2,
   }
 
   bool IsControllerHalted() const {
-    return !mmio_.has_value() || USBSTS::Get(cap_length_).ReadFrom(&mmio_.value()).HCHalted();
+    return stopped_cleanly_.load(std::memory_order_acquire) || !mmio_.has_value() ||
+           USBSTS::Get(cap_length_).ReadFrom(&mmio_.value()).HCHalted();
   }
 
   bool IsHaltedOrStopping() const {
-    return !running_ || !mmio_.has_value() ||
-           !USBCMD::Get(cap_length_).ReadFrom(&mmio_.value()).ENABLE() ||
+    if (!running_ || stopped_cleanly_.load(std::memory_order_acquire) || !mmio_.has_value()) {
+      return true;
+    }
+    const USBCMD cmd = USBCMD::Get(cap_length_).ReadFrom(&mmio_.value());
+    return cmd.reg_value() == std::numeric_limits<uint32_t>::max() || !cmd.ENABLE() ||
            USBSTS::Get(cap_length_).ReadFrom(&mmio_.value()).HCHalted();
   }
 
@@ -489,8 +500,24 @@ class UsbXhci : public fdf::DriverBase2,
   uint16_t irq_count() const { return irq_count_; }
 
   void SetRunningForTesting(bool running) { running_ = running; }
+  void SetRuntimeOffsetForTesting(uint32_t offset) { runtime_offset_.set_reg_value(offset); }
+  void SetHaltTimeoutForTesting(zx::duration timeout) {
+    halt_timeout_ns_.store(timeout.get(), std::memory_order_release);
+  }
+  uint32_t HaltWaitEntriesForTesting() const {
+    return halt_wait_entries_.load(std::memory_order_acquire);
+  }
+  uint32_t HaltPollEntriesForTesting() const {
+    return halt_poll_entries_.load(std::memory_order_acquire);
+  }
+  bool IsDeferredHaltPollActiveForTesting() const {
+    return halt_poll_state_ == DeferredHaltPollState::kPolling;
+  }
+  void SetDeferredHaltDoneCallbackForTesting(fit::closure callback) {
+    deferred_halt_done_for_testing_ = std::move(callback);
+  }
   void SignalBringupForTesting() { sync_completion_signal(&bringup_); }
-  zx_status_t FlushDdkCallbacksForTesting(zx::duration timeout = zx::sec(5)) {
+  zx_status_t FlushDdkCallbacksForTesting(zx::duration timeout = zx::duration::infinite()) {
     auto done = std::make_shared<libsync::Completion>();
     if (!PostCallback([signal = fit::defer([done] { done->Signal(); })] {})) {
       return ZX_OK;
@@ -506,6 +533,7 @@ class UsbXhci : public fdf::DriverBase2,
     return bus_.is_valid();
   }
   bool HasPhyClientForTesting() const { return phy_.is_valid(); }
+  bool HasControllerNodeForTesting() const { return controller_.is_valid(); }
   void SetHubRemoveEnqueuedCompletionForTesting(std::shared_ptr<libsync::Completion> completion) {
     fbl::AutoLock _(&ddk_interaction_lock_);
     hub_remove_enqueued_for_testing_ = std::move(completion);
@@ -538,14 +566,32 @@ class UsbXhci : public fdf::DriverBase2,
   }
 
  private:
-  void HaltController(std::string_view phase);
+  static constexpr zx::duration kHaltTimeout = zx::msec(50);
+  static constexpr zx::duration kHaltPollInterval = zx::usec(250);
+
+  static bool CanBlockCurrentThread();
+  void InitiateControllerHalt();
+  void WaitForControllerHalt(std::string_view caller);
+  bool AssertControllerHaltedOrTerminate(std::string_view caller) const;
+  void StartDeferredShutdownOnDispatcher(bool was_running, zx_status_t status);
+  void PollControllerHaltOnDispatcher();
+  void ScheduleDeferredHaltPoll(std::string_view action);
+  void FinishDeferredShutdownOnDispatcher();
+  void CancelDeferredHaltPollOnDispatcher();
+  void NotifyDeferredHaltDoneForTesting();
+  void TeardownHardwareAndDispatchers(std::string_view caller, bool wait_for_halt,
+                                      bool remask_after_stop);
+  void ScheduleRemoveControllerOnError(zx_status_t status);
+  void RemoveControllerOnError(zx_status_t status);
+  bool DrainAllDeviceTransferRings() const;
   bool DrainPendingOnce();
   void DrainUntilQuiescent();
   void DisconnectAllDevices() const;
   void ResetAllDevices() const;
   void ShutdownDdkInteractionDispatcher();
   std::vector<fbl::RefPtr<DeviceState>> CollectDisconnectSubtree(fbl::RefPtr<DeviceState> root);
-  static void DrainAndResetDeviceOnInterrupter(const fbl::RefPtr<DeviceState>& state);
+  static bool DrainDeviceTransferRings(const fbl::RefPtr<DeviceState>& state);
+  void DrainAndResetDeviceOnInterrupter(const fbl::RefPtr<DeviceState>& state, bool clear_dcbaa);
   bool DrainDisabledSubtree(
       const std::vector<fbl::RefPtr<DeviceState>>& targets,
       const fpromise::result<std::vector<fpromise::result<void, zx_status_t>>>& results,
@@ -620,11 +666,14 @@ class UsbXhci : public fdf::DriverBase2,
   // Declared before mmio_ and DMA members so non-clean teardown (~UsbXhci)
   // closes phy_ only after hardware/DMA resources are released. Accessed only
   // on the default driver dispatcher (InitMmio(), ResetController(), Stop());
-  // intentionally retained on halt-timeout Stop() until ~UsbXhci().
+  // halt-timeout Stop() self-terminates before closing phy_.
   fidl::SyncClient<fuchsia_hardware_usb_phy::UsbPhy> phy_;
-  // Set on clean Stop() right before closing phy_ so ~UsbXhci() skips further
-  // MMIO reads once the PHY has been signaled that host teardown is complete.
-  bool stopped_cleanly_ = false;
+  // Set on clean Stop() after child drivers have stopped (per DFv2 stop order)
+  // and all internal dispatchers (interrupters_, halt_poll_task_, and
+  // ddk_interaction_dispatcher_) have stopped, right before closing phy_.
+  // Guards subsequent post-Stop() calls (such as ~UsbXhci() or Shutdown()) so
+  // no further MMIO accesses occur once host teardown has been signaled.
+  std::atomic<bool> stopped_cleanly_{false};
 
   // MMIO buffer for communicating with the physical hardware
   // Must be optional to allow for asynchronous initialization,
@@ -729,6 +778,10 @@ class UsbXhci : public fdf::DriverBase2,
   std::shared_ptr<libsync::Completion> hub_remove_enqueued_for_testing_
       __TA_GUARDED(ddk_interaction_lock_);
 
+  std::atomic<zx_duration_t> halt_timeout_ns_{kHaltTimeout.get()};
+  std::atomic<uint32_t> halt_wait_entries_{0};
+  std::atomic<uint32_t> halt_poll_entries_{0};
+
   // Whether or not the HCI instance is currently active
   std::atomic_bool running_ = true;
 
@@ -765,6 +818,22 @@ class UsbXhci : public fdf::DriverBase2,
 
   std::string node_name_;
   std::optional<inspect::ComponentInspector> inspector_;
+
+  // Deferred HCHalted poll state used when Shutdown() is invoked from a non-blocking dispatcher.
+  // Accessed only on the default driver dispatcher() (serialized with Stop()).
+  enum class DeferredHaltPollState : uint8_t {
+    kIdle,
+    kPolling,
+    kStopped,
+  };
+  DeferredHaltPollState halt_poll_state_ = DeferredHaltPollState::kIdle;
+  zx::time halt_poll_deadline_ = zx::time::infinite_past();
+  std::optional<zx_status_t> deferred_shutdown_remove_status_;
+  fit::closure deferred_halt_done_for_testing_;
+  // Use async::TaskClosure (handler bound in usb-xhci.cc) rather than TaskClosureMethod so test
+  // targets compiling tests/test-xhci.cc without usb-xhci.cc do not reference
+  // PollControllerHaltOnDispatcher().
+  async::TaskClosure halt_poll_task_;
 };
 
 }  // namespace usb_xhci

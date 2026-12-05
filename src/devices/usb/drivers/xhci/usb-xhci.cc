@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
@@ -181,15 +182,15 @@ std::vector<fbl::RefPtr<DeviceState>> UsbXhci::CollectDisconnectSubtree(
   return targets;
 }
 
-void UsbXhci::DrainAndResetDeviceOnInterrupter(const fbl::RefPtr<DeviceState>& state) {
-  for (uint8_t i = 0; i < kMaxEndpoints; ++i) {
+bool UsbXhci::DrainDeviceTransferRings(const fbl::RefPtr<DeviceState>& state) {
+  auto drain_endpoint = [&](std::optional<uint8_t> ep_index) {
     fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
     Endpoint* ep = nullptr;
     {
       fbl::AutoLock _(&state->transaction_lock());
-      ep = state->TryGetEndpoint(i);
+      ep = ep_index.has_value() ? state->TryGetEndpoint(*ep_index) : &state->GetEndpoint();
       if (!ep) {
-        continue;
+        return false;
       }
       trbs = ep->transfer_ring().TakePendingTRBs();
     }
@@ -198,19 +199,25 @@ void UsbXhci::DrainAndResetDeviceOnInterrupter(const fbl::RefPtr<DeviceState>& s
         ep->RequestComplete(ZX_ERR_IO_NOT_PRESENT, 0, std::move(*trb.request));
       }
     }
+    return !trbs.is_empty();
+  };
+  bool drained = false;
+  for (uint8_t i = 0; i < kMaxEndpoints; ++i) {
+    drained |= drain_endpoint(i);
   }
-  fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> trbs;
-  Endpoint* ep0 = nullptr;
-  {
+  drained |= drain_endpoint(std::nullopt);
+  return drained;
+}
+
+void UsbXhci::DrainAndResetDeviceOnInterrupter(const fbl::RefPtr<DeviceState>& state,
+                                               bool clear_dcbaa) {
+  if (clear_dcbaa && dcbaa_) {
     fbl::AutoLock _(&state->transaction_lock());
-    ep0 = &state->GetEndpoint();
-    trbs = ep0->transfer_ring().TakePendingTRBs();
-  }
-  for (auto& trb : trbs) {
-    if (trb.request.has_value()) {
-      ep0->RequestComplete(ZX_ERR_IO_NOT_PRESENT, 0, std::move(*trb.request));
+    if (const uint8_t slot = state->GetSlot(); IsValidSlotId(slot)) {
+      dcbaa_[slot] = 0;
     }
   }
+  (void)DrainDeviceTransferRings(state);
   state->ResetHci();
 }
 
@@ -219,21 +226,46 @@ bool UsbXhci::DrainDisabledSubtree(
     const fpromise::result<std::vector<fpromise::result<void, zx_status_t>>>& results,
     std::string_view context, std::vector<fbl::RefPtr<DeviceState>>* removable_downstream,
     zx_status_t* root_error) {
-  if (results.is_ok()) {
-    for (const auto& r : results.value()) {
-      if (r.is_error() && r.error() != ZX_ERR_IO_NOT_PRESENT && r.error() != ZX_OK) {
-        fdf::warn("DisableSlotCommand failed during {}: {}", context,
-                  zx_status_get_string(r.error()));
-      }
+  auto disable_status = [&](size_t i) -> zx_status_t {
+    if (!results.is_ok() || i >= results.value().size()) {
+      return ZX_ERR_IO;
+    }
+    return results.value()[i].is_ok() ? ZX_OK : results.value()[i].error();
+  };
+  auto get_slot = [](const fbl::RefPtr<DeviceState>& state) -> uint8_t {
+    fbl::AutoLock _(&state->transaction_lock());
+    return state->GetSlot();
+  };
+
+  for (size_t i = 0; i < targets.size(); ++i) {
+    const zx_status_t err = disable_status(i);
+    if (err == ZX_OK) {
+      continue;
+    }
+    const uint8_t slot = get_slot(targets[i]);
+    if (err == ZX_ERR_IO_NOT_PRESENT && running_ && IsHaltedOrStopping()) {
+      // Hardware stopped or was surprise-removed while the driver is still active; transition
+      // through Shutdown() so pending requests drain once HCHalted asserts and the controller node
+      // is removed.
+      fdf::warn(
+          "DisableSlotCommand aborted during {} for device {} (slot {}) because controller "
+          "stopped ({}); shutting down",
+          context, targets[i]->device_id(), slot, zx_status_get_string(err));
+      Shutdown(ZX_ERR_IO_NOT_PRESENT);
+    } else if (err != ZX_ERR_IO_NOT_PRESENT) {
+      fdf::warn("DisableSlotCommand failed during {} for device {} (slot {}): {}", context,
+                targets[i]->device_id(), slot, zx_status_get_string(err));
     }
   }
+
   bool root_drained = false;
   *root_error = ZX_OK;
+  const bool controller_halted = IsControllerHalted();
   for (size_t i = 0; i < targets.size(); ++i) {
-    const bool slot_disabled = results.is_ok() && i < results.value().size() &&
-                               (results.value()[i].is_ok() || results.value()[i].error() == ZX_OK);
-    if (IsControllerHalted() || slot_disabled) {
-      DrainAndResetDeviceOnInterrupter(targets[i]);
+    const zx_status_t err = disable_status(i);
+    const bool slot_disabled = err == ZX_OK;
+    if (controller_halted || slot_disabled) {
+      DrainAndResetDeviceOnInterrupter(targets[i], /*clear_dcbaa=*/!slot_disabled);
       ClearDeviceStateIfMatches(targets[i]->device_id(), targets[i].get());
       if (i == 0) {
         root_drained = true;
@@ -241,14 +273,18 @@ bool UsbXhci::DrainDisabledSubtree(
         removable_downstream->push_back(targets[i]);
       }
     } else {
-      const zx_status_t err =
-          (results.is_ok() && i < results.value().size() && results.value()[i].is_error())
-              ? results.value()[i].error()
-              : ZX_ERR_IO;
-      fdf::error(
-          "Skipping drain and bus RemoveDevice for device {} during {}: controller is still "
-          "running after DisableSlotCommand failed ({})",
-          targets[i]->device_id(), context, zx_status_get_string(err));
+      const uint8_t slot = get_slot(targets[i]);
+      if (running_) {
+        fdf::error(
+            "Skipping drain and bus RemoveDevice for device {} (slot {}) during {}: controller is "
+            "still running after DisableSlotCommand failed ({})",
+            targets[i]->device_id(), slot, context, zx_status_get_string(err));
+      } else {
+        fdf::warn(
+            "Deferring drain for device {} (slot {}) during {}: controller has not halted after "
+            "DisableSlotCommand failed ({})",
+            targets[i]->device_id(), slot, context, zx_status_get_string(err));
+      }
       if (i == 0) {
         *root_error = err;
       }
@@ -361,7 +397,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(
     }
   }
   if (!running_) {
-    if (dcbaa_) {
+    if (dcbaa_ && IsValidSlotId(slot) && IsControllerHalted()) {
       dcbaa_[slot] = 0;
     }
     state.CompleteSlotDisable(ZX_ERR_IO_NOT_PRESENT);
@@ -390,7 +426,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::DisableSlotCommand(
           auto* completion_event = static_cast<CommandCompletionEvent*>(trb);
           if (completion_event->CompletionCode() == CommandCompletionEvent::Success ||
               completion_event->CompletionCode() == CommandCompletionEvent::SlotNotEnabledError) {
-            if (dcbaa_) {
+            if (dcbaa_ && IsValidSlotId(slot)) {
               dcbaa_[slot] = 0;
             }
           } else {
@@ -812,7 +848,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::ConfigureHubAsync(uint32_t device_
   std::unique_ptr<TRBContext> context;
   {
     fbl::AutoLock _(&state->transaction_lock());
-    if (state->IsDisconnecting()) {
+    if (state->IsDisconnecting() || IsHaltedOrStopping()) {
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
     }
     prev_hub = state->GetHubLocked();
@@ -873,11 +909,12 @@ fpromise::promise<void, zx_status_t> UsbXhci::ConfigureHubAsync(uint32_t device_
   return SubmitCommand(cmd, std::move(context))
       .then([=, this](fpromise::result<TRB*, zx_status_t>& result)
                 -> fpromise::promise<void, zx_status_t> {
-        auto rollback_hub = fit::defer([=]() {
+        bool restore_dma_context = true;
+        auto rollback_hub = fit::defer([=, &restore_dma_context] {
           fbl::AutoLock _(&state->transaction_lock());
           if (!state->IsDisconnecting()) {
             state->GetHubLocked() = prev_hub;
-            if (state->GetInputContext()) {
+            if (restore_dma_context && state->GetInputContext()) {
               control[0] = 0;
               control[1] = 0;
               slot_context->set_CONTEXT_ENTRIES(prev_context_entries)
@@ -890,6 +927,9 @@ fpromise::promise<void, zx_status_t> UsbXhci::ConfigureHubAsync(uint32_t device_
           }
         });
         if (result.is_error()) {
+          // Leave InputContext unmodified if hardware has not asserted HCHalted, while still
+          // rolling back pure software state on DeviceState.
+          restore_dma_context = result.error() != ZX_ERR_IO_NOT_PRESENT || IsControllerHalted();
           return fpromise::make_error_promise<zx_status_t>(result.error());
         }
         auto completion = reinterpret_cast<CommandCompletionEvent*>(result.value());
@@ -971,49 +1011,170 @@ void UsbXhci::ShutdownDdkInteractionDispatcher() {
   }
 }
 
-void UsbXhci::HaltController(std::string_view phase) {
-  if (!mmio_.has_value()) {
+bool UsbXhci::CanBlockCurrentThread() {
+  const std::optional<uint32_t> options = fdf::Dispatcher::GetCurrent()->options();
+  return !options.has_value() || (*options & FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS) != 0;
+}
+
+void UsbXhci::InitiateControllerHalt() {
+  if (stopped_cleanly_.load(std::memory_order_acquire) || !mmio_.has_value()) {
     return;
   }
-  auto usbcmd = USBCMD::Get(cap_length_).ReadFrom(&mmio_.value());
-  if (usbcmd.reg_value() == UINT32_MAX) {
-    fdf::warn("USBCMD read 0xFFFFFFFF during {}; skipping controller halt", phase);
+  USBCMD cmd = USBCMD::Get(cap_length_).ReadFrom(&mmio_.value());
+  if (cmd.reg_value() == std::numeric_limits<uint32_t>::max()) {
+    // On PCIe surprise removal MMIO reads return all-ones (0xFFFFFFFF); skip RMW writes so we do
+    // not write RESET=1 (HCRST) or touch IMAN registers on a removed controller.
+    fdf::warn("USBCMD read 0xFFFFFFFF; skipping controller halt");
     return;
   }
-  // Clear USBCMD.ENABLE (RS), USBCMD.INTE, and USBCMD.HSEE and mask IMAN(i).IE across all
-  // interrupters before tearing down interrupters so no further hardware interrupts fire.
-  usbcmd.set_ENABLE(0).set_INTE(0).set_HSEE(0).WriteTo(&mmio_.value());
-  for (size_t i = 0; i < interrupters_.size(); i++) {
-    IMAN::Get(runtime_offset_, static_cast<uint16_t>(i))
-        .ReadFrom(&mmio_.value())
-        .set_IE(0)
-        .WriteTo(&mmio_.value());
+  // Clear USBCMD.ENABLE (RS), USBCMD.RESET (never trigger HCRST on halt), USBCMD.INTE, and
+  // USBCMD.HSEE and mask IMAN(i).IE across all interrupters before tearing down interrupters so
+  // no further hardware interrupts fire.
+  cmd.set_ENABLE(0).set_RESET(0).set_INTE(0).set_HSEE(0).WriteTo(&mmio_.value());
+  if (runtime_offset_.reg_value() != 0 &&
+      runtime_offset_.reg_value() != std::numeric_limits<uint32_t>::max()) {
+    for (size_t i = 0; i < interrupters_.size(); ++i) {
+      // Per Intel xHCI 1.2 Section 5.5.2.1, IMAN.IP (bit 0) is RW1C; clear IP to 0 before writing
+      // so RsvdP bits are preserved without unintentionally clearing a pending interrupt bit.
+      IMAN iman = IMAN::Get(runtime_offset_, static_cast<uint16_t>(i)).ReadFrom(&mmio_.value());
+      if (iman.reg_value() != std::numeric_limits<uint32_t>::max()) {
+        iman.set_IP(0).set_IE(0).WriteTo(&mmio_.value());
+      }
+    }
   }
-  constexpr zx::duration kStopTimeout = zx::msec(50);
-  constexpr zx::duration kPollInterval = zx::usec(250);
-  const zx::time deadline = zx::deadline_after(kStopTimeout);
-  while (!USBSTS::Get(cap_length_).ReadFrom(&mmio_.value()).HCHalted()) {
+}
+
+void UsbXhci::WaitForControllerHalt(std::string_view caller) {
+  InitiateControllerHalt();
+  halt_wait_entries_.fetch_add(1, std::memory_order_release);
+  if (IsControllerHalted()) {
+    return;
+  }
+  halt_poll_entries_.fetch_add(1, std::memory_order_release);
+  const zx::duration timeout(halt_timeout_ns_.load(std::memory_order_acquire));
+  const zx::time deadline = zx::deadline_after(timeout);
+  while (!IsControllerHalted()) {
     if (zx::clock::get_monotonic() >= deadline) {
       fdf::error(
           "Timed out waiting for xHCI controller to halt during {}; keeping active DMA buffers "
           "pinned",
-          phase);
+          caller);
       break;
     }
-    zx::nanosleep(zx::deadline_after(kPollInterval));
+    zx::nanosleep(zx::deadline_after(kHaltPollInterval));
   }
 }
 
-void UsbXhci::Stop(fdf::StopCompleter completer) {
-  fdf::info("xhci: Stop() entered, signaling bringup_ and stopping interrupters");
-  running_ = false;
-  sync_completion_signal(&bringup_);
-  const bool has_hardware = HasDeviceState() && mmio_.has_value();
-  if (has_hardware) {
-    HaltController("Stop");
+bool UsbXhci::AssertControllerHaltedOrTerminate(std::string_view caller) const {
+  const bool halted = IsControllerHalted();
+  if (HasDeviceState() && mmio_.has_value() && !halted) {
+    fdf::error(
+        "xHCI controller did not halt during {}; self-terminating to quarantine pinned DMA pages",
+        caller);
+    ZX_ASSERT_MSG(false, "xHCI controller failed to halt with DMA buffers pinned");
+  }
+  return halted;
+}
+
+void UsbXhci::NotifyDeferredHaltDoneForTesting() {
+  if (fit::closure cb = std::move(deferred_halt_done_for_testing_)) {
+    cb();
+  }
+}
+
+void UsbXhci::ScheduleDeferredHaltPoll(std::string_view action) {
+  const zx_status_t post_status = halt_poll_task_.PostDelayed(dispatcher(), kHaltPollInterval);
+  if (post_status != ZX_OK) {
+    // Do not invoke FinishDeferredShutdownOnDispatcher() while !IsControllerHalted(): hardware may
+    // still be within its 16 ms halt window, and Stop() / ~UsbXhci() will perform the bounded wait.
+    fdf::warn("Failed to {} deferred halt poll: {}", action, zx_status_get_string(post_status));
+    halt_poll_state_ = DeferredHaltPollState::kIdle;
+    deferred_shutdown_remove_status_.reset();
+    NotifyDeferredHaltDoneForTesting();
+  }
+}
+
+void UsbXhci::StartDeferredShutdownOnDispatcher(bool was_running, zx_status_t status) {
+  if (halt_poll_state_ == DeferredHaltPollState::kStopped) {
+    deferred_shutdown_remove_status_.reset();
+    return;
+  }
+  if (was_running && status != ZX_OK && !deferred_shutdown_remove_status_.has_value()) {
+    deferred_shutdown_remove_status_ = status;
+  }
+  if (halt_poll_state_ == DeferredHaltPollState::kPolling) {
+    return;
+  }
+  if (IsControllerHalted()) {
+    FinishDeferredShutdownOnDispatcher();
+    return;
+  }
+  halt_poll_entries_.fetch_add(1, std::memory_order_release);
+  halt_poll_state_ = DeferredHaltPollState::kPolling;
+  const zx::duration timeout(halt_timeout_ns_.load(std::memory_order_acquire));
+  halt_poll_deadline_ = zx::deadline_after(timeout);
+  if (!halt_poll_task_.has_handler()) {
+    halt_poll_task_.set_handler([this] { PollControllerHaltOnDispatcher(); });
+  }
+  ScheduleDeferredHaltPoll("schedule");
+}
+
+void UsbXhci::PollControllerHaltOnDispatcher() {
+  if (halt_poll_state_ != DeferredHaltPollState::kPolling) {
+    return;
+  }
+  if (IsControllerHalted()) {
+    FinishDeferredShutdownOnDispatcher();
+    return;
+  }
+  if (zx::clock::get_monotonic() >= halt_poll_deadline_) {
+    fdf::error(
+        "Timed out waiting for xHCI controller to halt during Shutdown; keeping active DMA buffers "
+        "pinned");
+    FinishDeferredShutdownOnDispatcher();
+    return;
+  }
+  ScheduleDeferredHaltPoll("reschedule");
+}
+
+void UsbXhci::FinishDeferredShutdownOnDispatcher() {
+  if (halt_poll_state_ == DeferredHaltPollState::kPolling) {
+    halt_poll_state_ = DeferredHaltPollState::kIdle;
+  }
+  // Self-terminate rather than calling controller_->Remove() while active DMA remains pinned:
+  // controller_->Remove() removes the child usb-bus node, which can hang trying to stop while
+  // bus.AddDevice() is blocked on an undrained EP0 transfer (leaving xhci alive with pinned DMA
+  // and blocking any subsequent Stop()).
+  if (AssertControllerHaltedOrTerminate("Shutdown")) {
+    (void)DrainPendingOnce();
+  }
+  if (deferred_shutdown_remove_status_.has_value()) {
+    const zx_status_t status = *deferred_shutdown_remove_status_;
+    deferred_shutdown_remove_status_.reset();
+    RemoveControllerOnError(status);
+  }
+  NotifyDeferredHaltDoneForTesting();
+}
+
+void UsbXhci::CancelDeferredHaltPollOnDispatcher() {
+  halt_poll_state_ = DeferredHaltPollState::kStopped;
+  halt_poll_task_.Cancel();
+  deferred_shutdown_remove_status_.reset();
+  NotifyDeferredHaltDoneForTesting();
+}
+
+void UsbXhci::TeardownHardwareAndDispatchers(std::string_view caller, bool wait_for_halt,
+                                             bool remask_after_stop) {
+  if (wait_for_halt) {
+    WaitForControllerHalt(caller);
   }
   for (auto& it : interrupters_) {
     it.Stop();
+  }
+  if (remask_after_stop) {
+    // Re-mask USBCMD/IMAN after all interrupter dispatchers have stopped so an in-flight
+    // EventRing::HandleIRQ() exit cannot leave IMAN(i).IE re-enabled.
+    InitiateControllerHalt();
   }
   for (auto& it : interrupters_) {
     it.ring().ClearPendingPortStatusChanges();
@@ -1022,18 +1183,34 @@ void UsbXhci::Stop(fdf::StopCompleter completer) {
   // request queue call can enqueue new TRBs once teardown draining starts.
   DisconnectAllDevices();
   DrainUntilQuiescent();
+  // Deliberately terminate the driver host before ShutdownDdkInteractionDispatcher() or returning
+  // to DriverServer2::Stop() if hardware failed to halt: DriverServer2::Stop() ignores
+  // StopCompleter errors and closes the driver binding, after which driver_host waits indefinitely
+  // for all driver dispatchers (including ddk_interaction_dispatcher_, which may be blocked in
+  // bus.AddDevice() on an unhalted EP0 transfer) before invoking ~UsbXhci(). Self-terminating here
+  // guarantees Zircon closes the BTI and quarantines all pinned DMA pages instead of hanging
+  // driver_host or unpinning active DMA in destructors.
+  (void)AssertControllerHaltedOrTerminate(caller);
+  if (HasDeviceState() && mmio_.has_value()) {
+    // Re-drain before ShutdownDdkInteractionDispatcher() in case hardware asserted USBSTS.HCHalted
+    // after the first DrainUntilQuiescent() skipped transfer rings, so any in-flight
+    // bus.AddDevice() waiting on EP0 is unblocked first.
+    DrainUntilQuiescent();
+  }
   ShutdownDdkInteractionDispatcher();
   DrainUntilQuiescent();
-  if (has_hardware && !IsControllerHalted()) {
-    fdf::error(
-        "xhci: Stop() timed out waiting for controller halt; active DMA buffers remain pinned");
-    completer(zx::error(ZX_ERR_TIMED_OUT));
-    return;
-  }
-  if (IsControllerHalted()) {
-    ResetAllDevices();
-  }
-  stopped_cleanly_ = true;
+  ResetAllDevices();
+}
+
+void UsbXhci::Stop(fdf::StopCompleter completer) {
+  fdf::info("xhci: Stop() entered, signaling bringup_ and stopping interrupters");
+  running_ = false;
+  sync_completion_signal(&bringup_);
+  CancelDeferredHaltPollOnDispatcher();
+  const bool has_hardware = HasDeviceState() && mmio_.has_value();
+  TeardownHardwareAndDispatchers("Stop", /*wait_for_halt=*/has_hardware,
+                                 /*remask_after_stop=*/has_hardware);
+  stopped_cleanly_.store(true, std::memory_order_release);
   phy_ = {};
   fdf::info("xhci: Stop() completed cleanly");
   completer(zx::ok());
@@ -1045,6 +1222,22 @@ void UsbXhci::Stop(fdf::StopCompleter completer) {
 // clearing R/S stops the xHC within 16 ms after pending pipelined USB transactions finish,
 // asserting HCH = 1. Only complete/unpin endpoint Transfer Ring requests once HCH = 1 is confirmed;
 // if a halt timed out, leave active transfer rings and client DMA buffers pinned (quarantined).
+bool UsbXhci::DrainAllDeviceTransferRings() const {
+  if (!HasDeviceState() || !IsControllerHalted()) {
+    return false;
+  }
+  bool pending = false;
+  const size_t slot_count = DeviceStateCount();
+  for (size_t i = 0; i < slot_count; i++) {
+    auto state = GetDeviceState(static_cast<uint32_t>(i));
+    if (!state) {
+      continue;
+    }
+    pending |= DrainDeviceTransferRings(state);
+  }
+  return pending;
+}
+
 bool UsbXhci::DrainPendingOnce() {
   auto trbs = command_ring_.TakePendingTRBs();
   bool pending = !trbs.is_empty();
@@ -1053,47 +1246,7 @@ bool UsbXhci::DrainPendingOnce() {
       trb.completer.value().complete_error(ZX_ERR_IO_NOT_PRESENT);
     }
   }
-  if (!HasDeviceState() || !IsHaltedOrStopping() || !IsControllerHalted()) {
-    return pending;
-  }
-  const size_t slot_count = DeviceStateCount();
-  for (size_t i = 0; i < slot_count; i++) {
-    auto state = GetDeviceState(static_cast<uint32_t>(i));
-    if (!state) {
-      continue;
-    }
-    fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> ep0_trbs;
-    Endpoint* ep0 = nullptr;
-    {
-      fbl::AutoLock _(&state->transaction_lock());
-      ep0 = &state->GetEndpoint();
-      ep0_trbs = ep0->transfer_ring().TakePendingTRBs();
-    }
-    pending |= !ep0_trbs.is_empty();
-    for (auto& trb : ep0_trbs) {
-      if (trb.request.has_value()) {
-        ep0->RequestComplete(ZX_ERR_IO_NOT_PRESENT, 0, std::move(*trb.request));
-      }
-    }
-    for (uint8_t c = 0; c < kMaxEndpoints; c++) {
-      fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> ep_trbs;
-      Endpoint* ep = nullptr;
-      {
-        fbl::AutoLock _(&state->transaction_lock());
-        ep = state->TryGetEndpoint(c);
-        if (!ep) {
-          continue;
-        }
-        ep_trbs = ep->transfer_ring().TakePendingTRBs();
-      }
-      pending |= !ep_trbs.is_empty();
-      for (auto& trb : ep_trbs) {
-        if (trb.request.has_value()) {
-          ep->RequestComplete(ZX_ERR_IO_NOT_PRESENT, 0, std::move(*trb.request));
-        }
-      }
-    }
-  }
+  pending |= DrainAllDeviceTransferRings();
   return pending;
 }
 
@@ -1122,7 +1275,7 @@ UsbXhci::~UsbXhci() {
     ShutdownDdkInteractionDispatcher();
     return;
   }
-  if (stopped_cleanly_) {
+  if (stopped_cleanly_.load(std::memory_order_acquire)) {
     // Stop() already halted the controller, drained pending work, and closed
     // phy_ to signal host teardown; skip further MMIO accesses because the PHY
     // may already have gated clocks or powered down the controller.
@@ -1132,32 +1285,12 @@ UsbXhci::~UsbXhci() {
     return;
   }
 
-  if (USBCMD::Get(cap_length_).ReadFrom(&mmio_.value()).ENABLE()) {
-    HaltController("destruction");
-  }
-  // Disable all interrupters
-  for (auto& it : interrupters_) {
-    it.Stop();
-  }
-  for (auto& it : interrupters_) {
-    it.ring().ClearPendingPortStatusChanges();
-  }
-  DisconnectAllDevices();
-  DrainUntilQuiescent();
-  ShutdownDdkInteractionDispatcher();
-  DrainUntilQuiescent();
-
-  if (!IsControllerHalted()) {
-    // Deliberately terminate the driver host if hardware failed to halt so Zircon closes the BTI
-    // and quarantines all pinned DMA pages (DCBAA, scratchpads, command/event rings, and active
-    // device transfer rings) instead of unpinning them in destructors while hardware may still DMA.
-    fdf::error(
-        "xHCI controller did not halt before destruction; self-terminating to quarantine pinned "
-        "DMA pages");
-    ZX_ASSERT_MSG(false, "xHCI controller failed to halt with DMA buffers pinned");
-  }
-
-  ResetAllDevices();
+  const USBCMD cmd = USBCMD::Get(cap_length_).ReadFrom(&mmio_.value());
+  const bool hardware_removed = cmd.reg_value() == std::numeric_limits<uint32_t>::max();
+  TeardownHardwareAndDispatchers(
+      "destruction",
+      /*wait_for_halt=*/!hardware_removed && (cmd.ENABLE() || !IsControllerHalted()),
+      /*remask_after_stop=*/!hardware_removed);
   (void)TakeAllDeviceStates();
   interrupters_.reset();
 }
@@ -1353,7 +1486,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciEnableEndpoint(
   uint8_t index;
   {
     fbl::AutoLock _(&state->transaction_lock());
-    if (state->IsDisconnecting()) {
+    if (state->IsDisconnecting() || IsHaltedOrStopping()) {
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
     }
     control = reinterpret_cast<uint32_t*>(state->GetInputContext()->virt());
@@ -1427,35 +1560,41 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciEnableEndpoint(
   // TODO(https://fxbug.dev/42109415): Implement async support
   DataMemoryBarrier();
   return SubmitCommand(trb, std::move(context))
-      .then(
-          [=](fpromise::result<TRB*, zx_status_t>& result) -> fpromise::result<void, zx_status_t> {
-            auto free_buffers = fit::defer([=]() {
-              fbl::AutoLock _(&state->transaction_lock());
-              if (!state->IsDisconnecting()) {
-                control[0] = 0;
-                control[1] = 0;
-                endpoint_context->Deinit();
-                slot_context->set_CONTEXT_ENTRIES(context_entries);
-              }
-              state->GetEndpoint(index - 1).transfer_ring().Deinit();
-            });
-            if (result.is_error()) {
-              return fpromise::error(result.error());
-            }
-            auto completion = static_cast<CommandCompletionEvent*>(result.value());
-            if (completion->CompletionCode() == CommandCompletionEvent::BandwidthError) {
-              // TODO(https://fxbug.dev/42068887): We could handle this by implementing bandwidth
-              // negotiation (see Section 4.16.1). For now just return an error to the client.
-              return fpromise::error(ZX_ERR_NO_RESOURCES);
-            }
-            if (completion->CompletionCode() != CommandCompletionEvent::Success) {
-              fdf::error("Failed to configure endpoint: CompletionCode() == {}",
-                         completion->CompletionCode());
-              return fpromise::error(ZX_ERR_IO);
-            }
+      .then([=, this](fpromise::result<TRB*, zx_status_t>& result)
+                -> fpromise::result<void, zx_status_t> {
+        auto free_buffers = fit::defer([=] {
+          fbl::AutoLock _(&state->transaction_lock());
+          if (!state->IsDisconnecting()) {
+            control[0] = 0;
+            control[1] = 0;
+            endpoint_context->Deinit();
+            slot_context->set_CONTEXT_ENTRIES(context_entries);
+          }
+          state->GetEndpoint(index - 1).transfer_ring().Deinit();
+        });
+        if (result.is_error()) {
+          if (result.error() == ZX_ERR_IO_NOT_PRESENT && !IsControllerHalted()) {
+            // Leave InputContext and TransferRing pinned when stopping or unable to submit
+            // commands on an unhalted controller; ResetAllDevices() / ~DeviceState() tear them
+            // down once halted (or BTI quarantine on self-termination).
             free_buffers.cancel();
-            return fpromise::ok();
-          })
+          }
+          return fpromise::error(result.error());
+        }
+        auto completion = static_cast<CommandCompletionEvent*>(result.value());
+        if (completion->CompletionCode() == CommandCompletionEvent::BandwidthError) {
+          // TODO(https://fxbug.dev/42068887): We could handle this by implementing bandwidth
+          // negotiation (see Section 4.16.1). For now just return an error to the client.
+          return fpromise::error(ZX_ERR_NO_RESOURCES);
+        }
+        if (completion->CompletionCode() != CommandCompletionEvent::Success) {
+          fdf::error("Failed to configure endpoint: CompletionCode() == {}",
+                     completion->CompletionCode());
+          return fpromise::error(ZX_ERR_IO);
+        }
+        free_buffers.cancel();
+        return fpromise::ok();
+      })
       .box();
 }
 
@@ -1486,7 +1625,7 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciDisableEndpoint(uint32_t dev
   uint32_t* control;
   {
     fbl::AutoLock _(&state->transaction_lock());
-    if (state->IsDisconnecting()) {
+    if (state->IsDisconnecting() || IsHaltedOrStopping()) {
       return fpromise::make_error_promise<zx_status_t>(ZX_ERR_IO_NOT_PRESENT);
     }
     control = reinterpret_cast<uint32_t*>(state->GetInputContext()->virt());
@@ -1531,7 +1670,11 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciDisableEndpoint(uint32_t dev
           }
         });
         if (result.is_error()) {
-          return fpromise::error(ZX_ERR_BAD_STATE);
+          if (result.error() == ZX_ERR_IO_NOT_PRESENT && !IsControllerHalted()) {
+            // Leave InputContext unmodified if hardware has not asserted HCHalted.
+            restore_context_entries.cancel();
+          }
+          return fpromise::error(result.error());
         }
         auto completion = reinterpret_cast<CommandCompletionEvent*>(result.value());
         if (completion->CompletionCode() != CommandCompletionEvent::Success) {
@@ -1970,29 +2113,100 @@ fpromise::promise<void, zx_status_t> UsbXhci::UsbHciCancelAllAsync(uint32_t devi
 
 size_t UsbXhci::UsbHciGetRequestSize() { return Request::RequestSize(sizeof(usb_request_t)); }
 
-void UsbXhci::Shutdown(zx_status_t status) {
-  if (!running_.exchange(false)) {
+void UsbXhci::RemoveControllerOnError(zx_status_t status) {
+  if (status == ZX_OK) {
     return;
   }
-  if (mmio_.has_value()) {
-    HaltController("Shutdown");
+  // If we're shutting down due to an error (not just regular unbind)
+  // ensure that we remove the device.
+  if (status == ZX_ERR_IO_NOT_PRESENT) {
+    fdf::warn("xHCI surprise-removed or unplugged, shutting down: {}",
+              zx_status_get_string(status));
+  } else {
+    fdf::error("Internal xhci error, shutting down with error: {}", zx_status_get_string(status));
   }
-  if (status != ZX_OK) {
-    // If we're shutting down due to an error (not just regular unbind)
-    // ensure that we remove the device.
-    if (status == ZX_ERR_IO_NOT_PRESENT) {
-      fdf::warn("xHCI surprise-removed or unplugged, shutting down: {}",
-                zx_status_get_string(status));
-    } else {
-      fdf::error("Internal xhci error, shutting down with error: {}", zx_status_get_string(status));
+  if (controller_.is_valid()) {
+    auto result = controller_->Remove();
+    if (!result.ok()) {
+      fdf::error("Failed to remove node {}", result.FormatDescription().c_str());
     }
-    if (controller_.is_valid()) {
-      auto result = controller_->Remove();
-      if (!result.ok()) {
-        fdf::error("Failed to remove node {}", result.FormatDescription().c_str());
-      }
-    }
+    controller_ = {};
   }
+}
+
+void UsbXhci::ScheduleRemoveControllerOnError(zx_status_t status) {
+  if (status == ZX_OK) {
+    return;
+  }
+  async_dispatcher_t* driver_dispatcher = dispatcher();
+  if (driver_dispatcher == nullptr) {
+    fdf::warn("Failed to schedule controller node removal ({}): driver dispatcher unavailable",
+              zx_status_get_string(status));
+    return;
+  }
+  const fdf::UnownedDispatcher current_dispatcher = fdf::Dispatcher::GetCurrent();
+  if (current_dispatcher->get() != nullptr &&
+      current_dispatcher->async_dispatcher() == driver_dispatcher) {
+    if (halt_poll_state_ != DeferredHaltPollState::kStopped) {
+      RemoveControllerOnError(status);
+    }
+    return;
+  }
+  const zx_status_t post_status = async::PostTask(driver_dispatcher, [this, status] {
+    if (halt_poll_state_ != DeferredHaltPollState::kStopped) {
+      RemoveControllerOnError(status);
+    }
+  });
+  if (post_status != ZX_OK) {
+    fdf::warn("Failed to schedule controller node removal ({}): {}", zx_status_get_string(status),
+              zx_status_get_string(post_status));
+  }
+}
+
+void UsbXhci::Shutdown(zx_status_t status) {
+  const bool was_running = running_.exchange(false);
+  if (stopped_cleanly_.load(std::memory_order_acquire)) {
+    return;
+  }
+  auto finish_shutdown = [this, was_running, status] {
+    if (AssertControllerHaltedOrTerminate("Shutdown")) {
+      (void)DrainPendingOnce();
+    }
+    if (was_running) {
+      ScheduleRemoveControllerOnError(status);
+    }
+  };
+  if (CanBlockCurrentThread()) {
+    WaitForControllerHalt("Shutdown");
+    finish_shutdown();
+    return;
+  }
+  InitiateControllerHalt();
+  if (IsControllerHalted()) {
+    finish_shutdown();
+    return;
+  }
+  // Offload the bounded USBSTS.HCHalted poll, command/transfer-ring drain, and
+  // controller_->Remove() onto the default driver dispatcher() via a delayed async::TaskClosure
+  // poll loop (canceled in Stop()) so we never stall kPrimaryInterrupter, never deadlock behind an
+  // in-flight bus.AddDevice() waiting on EP0 transfers on ddk_interaction_dispatcher_, and never
+  // begin unbinding usb-bus / child class drivers before hardware halts and active transfer rings
+  // are drained.
+  if (async_dispatcher_t* driver_dispatcher = dispatcher(); driver_dispatcher != nullptr) {
+    const zx_status_t post_status = async::PostTask(driver_dispatcher, [this, was_running, status] {
+      StartDeferredShutdownOnDispatcher(was_running, status);
+    });
+    if (post_status == ZX_OK) {
+      return;
+    }
+    fdf::warn("Failed to offload Shutdown halt poll (driver dispatcher unavailable: {})",
+              zx_status_get_string(post_status));
+  } else {
+    fdf::warn("Failed to offload Shutdown halt poll (driver dispatcher unavailable)");
+  }
+  // Do not invoke finish_shutdown() while !IsControllerHalted(): hardware may still be within its
+  // 16 ms halt window, and Stop() / ~UsbXhci() will perform the bounded wait before deciding
+  // whether to self-terminate.
 }
 
 zx_status_t UsbXhci::InitQuirks() {
@@ -2505,9 +2719,7 @@ void UsbXhci::ConnectToEndpoint(ConnectToEndpointRequest& request,
 }
 
 TRBPromise UsbXhci::SubmitCommand(const TRB& command, std::unique_ptr<TRBContext> trb_context) {
-  if (!running_ || !mmio_.has_value() ||
-      !USBCMD::Get(cap_length_).ReadFrom(&mmio_.value()).ENABLE() ||
-      USBSTS::Get(cap_length_).ReadFrom(&mmio_.value()).HCHalted()) {
+  if (IsHaltedOrStopping()) {
     return fpromise::make_result_promise(
                fpromise::result<TRB*, zx_status_t>(fpromise::error(ZX_ERR_IO_NOT_PRESENT)))
         .box();

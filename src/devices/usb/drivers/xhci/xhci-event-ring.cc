@@ -914,8 +914,8 @@ zx_status_t EventRing::HandleIRQ() {
 
   auto update_inspect_data = fit::defer([&processed_trbs, this] {
     // Only restore IMAN.IE=1 while active so it stays masked once running_ is
-    // cleared on Stop()/Shutdown() (any narrow race with HaltController()'s
-    // IMAN write is benign because HaltController() first clears INTE=0).
+    // cleared on Stop()/Shutdown() (any narrow race with InitiateControllerHalt()'s
+    // IMAN write is benign because InitiateControllerHalt() first clears INTE=0).
     if (hci_->Running()) {
       iman_reg_.set_IP(0).set_IE(1).WriteTo(mmio_);
     }
