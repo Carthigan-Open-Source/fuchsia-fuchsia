@@ -117,14 +117,14 @@ class DumpFile {
   // is conveniently at hand.
   virtual fit::result<Error, Buffer<>> ReadMemory(FileRange fr) = 0;
 
- private:
-  // This is used by both Stdio and Zstd.
-  using ByteVector = std::vector<std::byte>;
-
   // These are the different implementation subclasses.
   class Stdio;
   class Mmap;
   class Zstd;
+
+ protected:
+  // This is used by both Stdio and Zstd.
+  using ByteVector = std::vector<std::byte>;
 };
 
 // Helpers for some common errors.

@@ -13,7 +13,9 @@ fit::result<Error, ByteView> DumpFile::Mmap::ReadPermanent(FileRange where) {
   auto result = ReadEphemeral(where);
   if (result.is_ok()) {
     const size_t bytes_read = result.value().size();
-    read_limit_ = std::max(read_limit_, where.offset + bytes_read);
+    if (bytes_read > 0) {
+      read_limit_ = std::max(read_limit_, where.offset + bytes_read);
+    }
   }
   return result;
 }
@@ -22,18 +24,19 @@ fit::result<Error, ByteView> DumpFile::Mmap::ReadPermanent(FileRange where) {
 // fact, it stays valid possibly for the life of the Mmap and at
 // least until shrink_to_fit is called.
 fit::result<Error, ByteView> DumpFile::Mmap::ReadEphemeral(FileRange where) {
-  ByteView data{reinterpret_cast<std::byte*>(data_), size_};
-  data = data.subspan(where.offset, std::min(data.size() - where.offset, where.size));
-  if (data.empty()) {
+  if (where.offset > size_ || size_ - where.offset < where.size) {
     return TruncatedDump();
   }
-  return fit::ok(data);
+  ByteView data{reinterpret_cast<std::byte*>(data_), size_};
+  return fit::ok(data.subspan(where.offset, where.size));
 }
 
-// This never allows EOF since the size is always known and reading past
-// EOF should never be attempted.
 fit::result<Error, ByteView> DumpFile::Mmap::ReadProbe(FileRange where) {
-  return ReadEphemeral(where);
+  if (where.offset >= size_) {
+    return fit::ok(ByteView{});
+  }
+  ByteView data{reinterpret_cast<std::byte*>(data_), size_};
+  return fit::ok(data.subspan(where.offset, std::min<uint64_t>(size_ - where.offset, where.size)));
 }
 
 fit::result<Error, Buffer<>> DumpFile::Mmap::ReadMemory(FileRange where) {
@@ -49,13 +52,15 @@ fit::result<Error, Buffer<>> DumpFile::Mmap::ReadMemory(FileRange where) {
 
 // All the data that will be read has been read.
 void DumpFile::Mmap::shrink_to_fit() {
+  if (size_ == 0) {
+    return;
+  }
   const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-  const size_t last_page = size_ & -page_size;
-  if (read_limit_ <= last_page) {
+  const size_t mapped_size = (size_ + page_size - 1) & -page_size;
+  const size_t limit_page = (read_limit_ + page_size - 1) & -page_size;
+  if (limit_page < mapped_size) {
     // Unmap the file pages we never looked at with ReadPermanent.
-    const size_t limit_page = (read_limit_ + page_size - 1) & -page_size;
-    const size_t trim = last_page + page_size - limit_page;
-    munmap(static_cast<std::byte*>(data_) + limit_page, trim);
+    munmap(static_cast<std::byte*>(data_) + limit_page, mapped_size - limit_page);
     size_ = limit_page;
   }
 }

@@ -40,8 +40,7 @@ class DumpFile::Mmap : public DumpFile {
   // least until shrink_to_fit is called.
   fit::result<Error, ByteView> ReadEphemeral(FileRange where) override;
 
-  // This never allows EOF since the size is always known and reading past
-  // EOF should never be attempted.
+  // Returns the available prefix of the requested range without failing on EOF.
   fit::result<Error, ByteView> ReadProbe(FileRange where) override;
 
   // The returned Buffer object is valid for the lifetime of the Mmap.
@@ -54,8 +53,8 @@ class DumpFile::Mmap : public DumpFile {
 
  private:
   uint64_t read_limit_ = 0;
-  void* data_;
-  size_t size_;
+  void* data_ = nullptr;
+  size_t size_ = 0;
 };
 
 }  // namespace zxdump::internal

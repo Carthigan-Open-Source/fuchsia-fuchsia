@@ -50,7 +50,12 @@ class DumpFile::Stdio : public DumpFile {
   // Use the Buffer object to own the data returned.
   fit::result<Error, Buffer<>> ReadMemory(FileRange where) override;
 
-  void shrink_to_fit() override { stream_.reset(); }
+  void shrink_to_fit() override {
+    stream_.reset();
+    ephemeral_buffer_.clear();
+    ephemeral_buffer_.shrink_to_fit();
+    ephemeral_buffer_range_ = {};
+  }
 
  private:
   struct StdioCloser {

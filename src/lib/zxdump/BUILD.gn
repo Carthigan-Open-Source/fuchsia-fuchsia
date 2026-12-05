@@ -50,6 +50,7 @@ test_children_data("zstd-for-test") {
 
 test("zxdump-unittests") {
   sources = [
+    "dump-file-edge-tests.cc",
     "dump-file-tests.cc",
     "error-tests.cc",
     "fd-writer-tests.cc",

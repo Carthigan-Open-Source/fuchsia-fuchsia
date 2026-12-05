@@ -117,7 +117,7 @@ TEST(ZxdumpTests, DumpFileZstd) {
   auto file = zxdump::internal::DumpFile::Open(zstd_file.OpenOutput());
   ASSERT_TRUE(file.is_ok()) << zstd.FilePathForRunner(zstd_file) << ": " << file.error_value();
 
-  auto header = file->ReadEphemeral({0, zxdump::internal::kHeaderProbeSize});
+  auto header = file->ReadProbe({0, zxdump::internal::kHeaderProbeSize});
   ASSERT_TRUE(header.is_ok()) << header.error_value();
 
   ASSERT_FALSE(header->empty());
