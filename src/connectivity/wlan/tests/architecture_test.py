@@ -28,6 +28,13 @@ _RUNTIME_SKIP_ALLOWLIST = frozenset(
             "src/connectivity/wlan/tests/wlancfg/RebootTest.py",
             "RebootTest.run_reboot_test",
         ),
+        # TODO(https://fxbug.dev/593107327): Remove once `ffx target shell`
+        # supports detached execution without a stopper across USB disconnect
+        # during suspend.
+        (
+            "src/connectivity/wlan/tests/wlanix/power/odpm_power_test.py",
+            "OdpmPowerTest.test_connected_suspend_traffic_power",
+        ),
     }
 )
 

@@ -90,7 +90,7 @@ class SuspendResumeTestCases(fuchsia_base_test.FuchsiaTestCases):
             device.device_name,
         )
         try:
-            device.ffx.run_ssh_cmd(f"display-tweak panel --power {state}")
+            device.ffx.run_shell_cmd(f"display-tweak panel --power {state}")
         except Exception as e:  # pylint: disable=broad-except
             _LOGGER.warning("Failed to power %s display panel: %s", state, e)
 

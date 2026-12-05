@@ -22,6 +22,8 @@ from typing import Any, List
 import fidl_fuchsia_wlan_wlanix as fidl_wlanix
 import fuchsia_wlan_base_test
 import wlanix_testing
+from honeydew.transports.ffx.types import MachineFormat
+from honeydew.typing import custom_types
 from honeydew.utils import power
 from honeydew.utils.deadline import Deadline
 from legacy_access_point.access_point import AccessPoint, setup_ap
@@ -99,7 +101,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         """Helper to power the display panel on or off."""
         state = "on" if power_on else "off"
         try:
-            self.dut.ffx.run_ssh_cmd(f"display-tweak panel --power {state}")
+            self.dut.ffx.run_shell_cmd(f"display-tweak panel --power {state}")
         except Exception as e:
             _LOGGER.warning(f"Failed to set display power {state}: {e}")
 
@@ -375,7 +377,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
 
             # Run iperf3 Tx on the device (async to prevent blocking tracing loop)
             await asyncio.to_thread(
-                self.dut.ffx.run_ssh_cmd,
+                self.dut.ffx.run_shell_cmd,
                 f"iperf3 -c {iperf_server_addr} -u -b 50M -t {DURATION_WLAN_TX_SEC}",
             )
 
@@ -426,7 +428,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         finally:
             # Explicitly kill iperf3 on the device to avoid hanging tests
             try:
-                self.dut.ffx.run_ssh_cmd("pkill iperf3")
+                self.dut.ffx.run_shell_cmd("pkill iperf3")
             except Exception:
                 pass
 
@@ -446,6 +448,19 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
         if not self.openwrt_ap and not self.access_point:
             raise signals.TestError("No Access Point available in environment.")
 
+        # TODO(https://fxbug.dev/593107327): Switch to
+        # `ffx target shell --detach` (no stopper) once supported and remove
+        # this skip so background `iperf3` survives `power.suspend_resume()`
+        # USB disconnect on both IP and USB targets.
+        if not isinstance(
+            self.dut.ffx.get_target_address(), custom_types.IpPort
+        ):
+            raise signals.TestSkip(
+                "Skipping connected suspend traffic test on non-IP FFX "
+                "targets: `ffx target ssh` requires an IP target and `ffx "
+                "target shell` terminates the remote job on USB disconnect."
+            )
+
         # Connect to the AP using the wlanix Supplicant interface
         ssid, password = self._setup_ap_and_get_credentials()
         await self._connect_via_wlanix(ssid, password)
@@ -461,10 +476,21 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             # Start traffic in the background
             _LOGGER.info("Starting background iperf3 traffic...")
             traffic_duration = DURATION_SUSPEND_SEC + 60
+            # TODO(https://fxbug.dev/593107327): Switch to
+            # `ffx target shell --detach` (no stopper) once supported.
+            # `ffx target shell` passes a `stopper` eventpair that kills the
+            # remote `iperf3` job as soon as `power.suspend_resume()`
+            # disconnects USB, whereas `target ssh` runs under `sshd-host`'s
+            # process-wide stopper.
             traffic_task = asyncio.create_task(
                 asyncio.to_thread(
-                    self.dut.ffx.run_ssh_cmd,
-                    f"iperf3 -c {iperf_server_addr} -u -b 50M -t {traffic_duration}",
+                    self.dut.ffx.run,
+                    [
+                        "target",
+                        "ssh",
+                        f"iperf3 -c {iperf_server_addr} -u -b 50M -t {traffic_duration}",
+                    ],
+                    machine=MachineFormat.RAW,
                 )
             )
             # Wait for traffic to start
@@ -494,7 +520,7 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             if traffic_task is not None and not traffic_task.done():
                 traffic_task.cancel()
             try:
-                self.dut.ffx.run_ssh_cmd("pkill iperf3")
+                self.dut.ffx.run_shell_cmd("pkill iperf3")
             except Exception:
                 pass
             iperf_server.stop()

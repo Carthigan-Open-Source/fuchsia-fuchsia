@@ -20,6 +20,7 @@ from honeydew import errors
 from honeydew.affordances.connectivity.netstack.types import PortClass
 from honeydew.transports.adb import errors as adb_errors
 from honeydew.transports.ffx import errors as ffx_errors
+from honeydew.typing import custom_types
 from mobly import asserts, signals, test_runner
 from usb_lib.dwc3_irq_metrics import (
     Dwc3IrqSnapshot,
@@ -151,6 +152,7 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
     _consecutive_failures: int = 0
     _initial_boot_id: str | None = None
     _require_adb: bool = True
+    _is_ip_target: bool = True
     _epoch_history: list[dict[str, Any]] = []
     _epoch_failures: list[tuple[int, str]] = []
 
@@ -159,6 +161,15 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
         await super().setup_class()
         self._initial_boot_id = await self.dut.boot_id()
         self._require_adb = bool(self.user_params.get("require_adb", True))
+        target_addr = self.dut.ffx.get_target_address()
+        self._is_ip_target = isinstance(target_addr, custom_types.IpPort)
+        if not self._is_ip_target:
+            _LOGGER.info(
+                "FFX target address (%s) is not IP; _exercise_cdc_network "
+                "will verify CDC Ethernet interface enumeration and skip "
+                "IP-based CDC round-trip commands.",
+                target_addr,
+            )
         _LOGGER.info(
             "Starting USB Soak Test. Initial Boot ID: %s, require_adb: %s",
             self._initial_boot_id,
@@ -228,14 +239,16 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
             "Pre-flight check failed: No active CDC Ethernet interface "
             "detected.",
         )
-        ssh_out = await asyncio.to_thread(
-            self.dut.ffx.run_ssh_cmd,
+        if not self._is_ip_target:
+            return
+        shell_out = await asyncio.to_thread(
+            self.dut.ffx.run_shell_cmd,
             cmd="echo usb_soak_cdc_ok",
         )
         asserts.assert_in(
             "usb_soak_cdc_ok",
-            ssh_out,
-            f"CDC network round-trip command failed: {ssh_out}",
+            shell_out,
+            f"CDC network round-trip command failed: {shell_out}",
         )
 
     async def _exercise_adb_transfer(

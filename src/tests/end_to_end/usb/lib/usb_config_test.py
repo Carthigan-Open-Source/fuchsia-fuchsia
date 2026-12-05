@@ -25,7 +25,7 @@ class UsbConfigTest(unittest.TestCase):
         self.assertIn(
             "Failed to dispatch USB config 'sourcesink'", str(ctx.exception)
         )
-        dut.ffx.run_ssh_cmd.assert_not_called()
+        dut.ffx.run_shell_cmd.assert_not_called()
 
     def test_set_usb_config_dispatch_failure_raises_without_reboot(
         self,
@@ -39,7 +39,7 @@ class UsbConfigTest(unittest.TestCase):
             "Failed to dispatch USB config 'cdc,adb'", str(ctx.exception)
         )
         dut.reboot.assert_not_called()
-        dut.ffx.run_ssh_cmd.assert_not_called()
+        dut.ffx.run_shell_cmd.assert_not_called()
 
     def test_set_usb_config_success(self) -> None:
         dut = mock.MagicMock()
@@ -52,7 +52,7 @@ class UsbConfigTest(unittest.TestCase):
             timeout_sec=8.0,
         )
         dut.reboot.assert_not_called()
-        dut.ffx.run_ssh_cmd.assert_not_called()
+        dut.ffx.run_shell_cmd.assert_not_called()
 
     def test_notify_intentional_disconnect_notifies_all_transports(
         self,
@@ -100,7 +100,7 @@ class UsbConfigTest(unittest.TestCase):
             stop_tokens=("[usb-cli:DONE]", "[usb-cli:ERROR]"),
             timeout_sec=5.0,
         )
-        dut.ffx.run_ssh_cmd.assert_not_called()
+        dut.ffx.run_shell_cmd.assert_not_called()
 
     def test_get_usb_config_missing_serial_raises(self) -> None:
         dut = mock.MagicMock()
@@ -108,7 +108,7 @@ class UsbConfigTest(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             usb_config.get_usb_config(dut)
-        dut.ffx.run_ssh_cmd.assert_not_called()
+        dut.ffx.run_shell_cmd.assert_not_called()
 
     def test_get_usb_config_strips_klog_only_noise(self) -> None:
         dut = mock.MagicMock()

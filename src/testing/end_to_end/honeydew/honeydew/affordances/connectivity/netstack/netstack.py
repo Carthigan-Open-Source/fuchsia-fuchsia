@@ -246,7 +246,7 @@ class Netstack(Affordance):
         stdout_str = ""
 
         try:
-            stdout_str = self.ffx.run_ssh_cmd(cmd_str, capture_output=True)
+            stdout_str = self.ffx.run_shell_cmd(cmd_str, capture_output=True)
         except ffx_errors.FfxCommandError as e:
             cause = e.__cause__
             while cause is not None and not isinstance(
@@ -266,7 +266,7 @@ class Netstack(Affordance):
                     f"Failed to execute ping command '{cmd_str}': {e}"
                 ) from e
         except honeydew_errors.HoneydewError as e:
-            # Other errors from `run_ssh_cmd()`, e.g. `DeviceNotConnectedError`.
+            # Other errors from `run_shell_cmd()`, e.g. `DeviceNotConnectedError`.
             raise HoneydewNetstackError(
                 f"Unexpected error executing ping '{cmd_str}': {e}"
             ) from e

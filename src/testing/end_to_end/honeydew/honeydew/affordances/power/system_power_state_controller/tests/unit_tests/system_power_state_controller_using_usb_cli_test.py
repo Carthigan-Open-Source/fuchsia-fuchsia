@@ -209,7 +209,7 @@ class SystemPowerStateControllerUsingUsbCliTests(
             ),
         )
         mock_perform_suspend_resume.assert_called_once()
-        self.mock_ffx.run_ssh_cmd.assert_has_calls(
+        self.mock_ffx.run_shell_cmd.assert_has_calls(
             [
                 mock.call("display-tweak panel --power off"),
                 mock.call("display-tweak panel --power on"),
@@ -218,8 +218,8 @@ class SystemPowerStateControllerUsingUsbCliTests(
 
     def test_pre_post_suspend_helpers_log_warnings_on_error(self) -> None:
         """Test display and session lease helpers log warnings on FFX errors."""
-        self.mock_ffx.run_ssh_cmd.side_effect = ffx_errors.FfxCommandError(
-            "ssh error"
+        self.mock_ffx.run_shell_cmd.side_effect = ffx_errors.FfxCommandError(
+            "shell error"
         )
         self.mock_ffx.run.side_effect = ffx_errors.FfxCommandError("ffx error")
 
@@ -231,7 +231,7 @@ class SystemPowerStateControllerUsingUsbCliTests(
     ) -> None:
         """Test display and session lease helpers propagate unexpected
         exceptions (e.g. Mobly signals)."""
-        self.mock_ffx.run_ssh_cmd.side_effect = signals.TestAbortAll("abort")
+        self.mock_ffx.run_shell_cmd.side_effect = signals.TestAbortAll("abort")
         self.mock_ffx.run.side_effect = signals.TestAbortAll("abort")
 
         with self.assertRaises(signals.TestAbortAll):
