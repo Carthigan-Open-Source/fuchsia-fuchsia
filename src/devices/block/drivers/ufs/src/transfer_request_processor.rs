@@ -40,7 +40,7 @@ use crate::constants::{
     REGISTER_POLL_INTERVAL, SCSI_RETRIES, SCSI_RETRY_DELAY, SDB_SLOTS,
     SENSE_DESCRIPTOR_FORMAT_CURRENT, SENSE_DESCRIPTOR_FORMAT_DEFERRED, SENSE_EOM, SENSE_FILEMARK,
     SENSE_FIXED_FORMAT_CURRENT, SENSE_FIXED_FORMAT_DEFERRED, SENSE_ILI, SENSE_RESPONSE_CODE_MASK,
-    SMALL_TRANSFER_PAGES, TEST_UNIT_READY_ATTEMPTS,
+    SMALL_TRANSFER_PAGES,
 };
 use crate::controller::UfsController;
 use crate::dma_buffer::ContiguousDmaBuffer;
@@ -941,9 +941,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
 
     /// Reserves a data slot (`0..ADMIN_SLOT`) for an async request, waiting until one is free.
     ///
-    /// Does not check client IO admission directly: client callers go through
-    /// [`ClientTransactionGuard`]; bring-up calls [`Self::send_test_unit_ready`] before client IO
-    /// starts.
+    /// Does not check client IO admission directly: callers go through [`ClientTransactionGuard`].
     async fn reserve_io_slot(&self) -> Result<ReservedSlot<'_, M>, UfsError> {
         poll_fn(|cx| {
             let mut list = self.request_list.lock();
@@ -1945,27 +1943,6 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             }
         }
     }
-
-    /// Sends TEST UNIT READY to `lun`, retrying up to [`TEST_UNIT_READY_ATTEMPTS`] times to clear
-    /// any initial Unit Attention condition after reset.
-    pub async fn send_test_unit_ready(&self, lun: u8) -> Result<(), UfsError> {
-        let mut result = Ok(());
-        for attempt in 1..=TEST_UNIT_READY_ATTEMPTS {
-            let cdb = ScsiOpcode::build_test_unit_ready_cdb();
-            result = self.send_scsi_command(lun, cdb, None).await;
-            match &result {
-                Ok(()) => break,
-                Err(e) => info!(
-                    lun,
-                    attempt,
-                    max_attempts = TEST_UNIT_READY_ATTEMPTS,
-                    err:% = e;
-                    "TEST UNIT READY attempt failed"
-                ),
-            }
-        }
-        result
-    }
 }
 
 impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
@@ -2674,6 +2651,42 @@ mod tests {
             processor.send_scsi_command(0, cdb, None).await.unwrap_err(),
             UfsError::CheckCondition
         );
+        hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_send_admin_test_unit_ready_retries_transient_statuses_on_admin_slot() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+
+        let hardware = thread::spawn(move || {
+            // Recover after `UNIT ATTENTION` and `NOT READY` on `ADMIN_SLOT`.
+            for sense_key in [SenseKey::UnitAttention, SenseKey::NotReady] {
+                let slot = wait_for_any_doorbell(&utp);
+                assert_eq!(slot, ADMIN_SLOT);
+                let response = check_condition(slot, sense_key.as_u8());
+                utp.complete(slot, response.as_bytes(), OCS_SUCCESS);
+            }
+            let slot = wait_for_any_doorbell(&utp);
+            assert_eq!(slot, ADMIN_SLOT);
+            utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
+
+            // Exhaust `SCSI_RETRIES + 1` consecutive `NOT READY` responses on `ADMIN_SLOT`.
+            for _ in 0..(SCSI_RETRIES + 1) {
+                let slot = wait_for_any_doorbell(&utp);
+                assert_eq!(slot, ADMIN_SLOT);
+                let response = check_condition(slot, SenseKey::NotReady.as_u8());
+                utp.complete(slot, response.as_bytes(), OCS_SUCCESS);
+            }
+        });
+
+        let start = zx::MonotonicInstant::get();
+        assert_eq!(processor.send_admin_test_unit_ready(0).await, Ok(()));
+        assert!(zx::MonotonicInstant::get() - start >= SCSI_RETRY_DELAY);
+        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
+
+        assert_eq!(processor.send_admin_test_unit_ready(0).await, Err(UfsError::CheckCondition));
+        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
         hardware.join().unwrap();
     }
 

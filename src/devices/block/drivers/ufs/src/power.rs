@@ -1562,9 +1562,9 @@ pub mod tests {
         answer_link_startup_and_nop_out, answer_runtime_sleep_entry, answer_sleep_resume,
         answer_start_stop_unit, answer_system_suspend, answer_uic, complete_power_down_reinit,
         create_test_processor, create_test_processor_with_power_domain,
-        create_unstarted_test_processor, expire_deadline, fake_phy, fake_phy_on_set_power,
-        fake_phy_with_set_power, fake_utp, io_callback, reject_admin_query, scsi_response,
-        slot_state, ufs_histogram_samples, wait_async, wait_for_any_doorbell,
+        create_unstarted_test_processor, delivered, expire_deadline, fake_phy,
+        fake_phy_on_set_power, fake_phy_with_set_power, fake_utp, io_callback, reject_admin_query,
+        scsi_response, slot_state, ufs_histogram_samples, wait_async, wait_for_any_doorbell,
     };
     use crate::transfer_request_processor::DataTransfer;
     use crate::uic::UicCommandOpcode;
@@ -2216,8 +2216,9 @@ pub mod tests {
         // 1. Ring data slot 0 and expire its stall deadline: slot 0 stays `Scheduled` (data slots
         //    are never aborted on elapsed time), and system suspend refuses with
         //    `Err(UfsError::Timeout)` while reopening client IO.
-        let mut send_fut = Box::pin(processor.send_test_unit_ready(0));
-        assert_eq!(poll!(&mut send_fut), Poll::Pending);
+        let (completion, mut rx) = io_callback();
+        processor.submit_io(0, ScsiOpcode::build_test_unit_ready_cdb(), None, completion);
+        assert!(utp.wait_for_doorbell(0));
         expire_deadline(&processor, 0);
         processor.handle_expired_slots().await;
         assert_eq!(processor.request_list().lock().slot(0).unwrap().state, SlotState::Scheduled);
@@ -2233,7 +2234,7 @@ pub mod tests {
         assert!(p.power().allows_client_io());
 
         utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
-        assert_eq!(send_fut.await, Ok(()));
+        assert_eq!(delivered(&mut rx), Ok(()));
 
         // 2. Ring the admin slot with `UTRLDBR[31]` stuck at `1` and expire it -> transitions to
         //    `SlotState::Timeout`; system suspend then fails.
@@ -2518,8 +2519,8 @@ pub mod tests {
 
         let hardware = thread::spawn(move || {
             answer_system_suspend(&mut utp, &mut uic_regs, StartStopPowerCondition::PowerDown);
-            // Attempt 1: reject every `PA_PWRMode` `DME_SET` with BUSY (0x09) so
-            // `restore_config` fails attempt 1 inside `resume()`.
+            // Attempt 1: reject the `PA_PWRMode` `DME_SET` with BUSY (0x09) so `restore_config`
+            // fails attempt 1 inside `resume()`.
             answer_link_startup_and_nop_out(&mut utp, &mut uic_regs);
             answer_admin_query(&mut utp, QueryOpcode::SetFlag, Flag::DeviceInit as u8);
             answer_admin_query(&mut utp, QueryOpcode::ReadFlag, Flag::DeviceInit as u8);
@@ -2530,7 +2531,6 @@ pub mod tests {
                 Attribute::RefClkFreq as u8,
                 RefClkFreq::Freq38_4MHz as u32,
             );
-            let mut pwr_mode_failures = 0;
             loop {
                 assert!(
                     wait_until(|| uic_opcode(&uic_regs) != 0),
@@ -2547,14 +2547,9 @@ pub mod tests {
                     PA_MAXRXHSGEAR => 4,
                     _ => 0,
                 };
-                let code = if is_pwr_mode {
-                    pwr_mode_failures += 1;
-                    0x09
-                } else {
-                    0
-                };
+                let code = if is_pwr_mode { 0x09 } else { 0 };
                 complete_uic_command(&mut uic_regs, code, value, |_| {});
-                if pwr_mode_failures == LINK_STARTUP_ATTEMPTS {
+                if is_pwr_mode {
                     break;
                 }
             }

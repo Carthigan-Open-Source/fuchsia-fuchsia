@@ -118,7 +118,7 @@ pub fn fake_utp(vmo: &zx::Vmo, processor: &Arc<TestProcessor>) -> FakeUtp {
 }
 
 /// Returns the state of `slot`.
-pub fn slot_state(processor: &TestProcessor, slot: u8) -> SlotState {
+pub fn slot_state<M: mmio::Mmio>(processor: &TransferRequestProcessor<M>, slot: u8) -> SlotState {
     processor.request_list().lock().slot(slot).unwrap().state
 }
 
@@ -128,7 +128,7 @@ pub fn slot_pinned(processor: &TestProcessor, slot: u8) -> bool {
 }
 
 /// Moves `slot`'s deadline into the past so the timeout watchdog inspects it on its next pass.
-pub fn expire_deadline(processor: &TestProcessor, slot: u8) {
+pub fn expire_deadline<M: mmio::Mmio>(processor: &TransferRequestProcessor<M>, slot: u8) {
     let now = std::panic::catch_unwind(|| fasync::MonotonicInstant::now().into_zx())
         .unwrap_or_else(|_| zx::MonotonicInstant::get());
     processor.request_list().lock().slot_mut(slot).unwrap().deadline =

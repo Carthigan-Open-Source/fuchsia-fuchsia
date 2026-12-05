@@ -23,16 +23,15 @@ use crate::constants::{
     DME_LOCAL_AFC0_REQ_TIMEOUT_VAL, DME_LOCAL_FC0_PROTECTION_TIMEOUT_VAL,
     DME_LOCAL_TC0_REPLAY_TIMEOUT_VAL, DRAIN_INFLIGHT_MARGIN, EXTENDED_FEATURE_WRITE_BOOSTER,
     FAST_PWR_MODE, GEOMETRY_SIZE_UNIT, HIGHEST_ACTIVE_ICC_LEVEL, HS_GEAR_ADAPT_MIN, HS_SERIES_B,
-    INTEL_PEER_T_ACTIVATE_INCREMENT, INTEL_POST_POWER_MODE_DELAY, LINK_STARTUP_ATTEMPTS,
-    LINK_STARTUP_RETRY_DELAY, LU_ENABLED, LUN_SCAN_COUNT_8, LUN_SCAN_COUNT_32, MAX_NUMBER_LU_8,
-    MAX_NUMBER_LU_32, MIN_LOGICAL_BLOCK_SIZE, PA_ACTIVERXDATALANES, PA_ACTIVETXDATALANES,
-    PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_CONNECTEDRXDATALANES, PA_CONNECTEDTXDATALANES,
-    PA_GRANULARITY, PA_HIBERN8TIME, PA_HSSERIES, PA_INITIAL_ADAPT, PA_LOCALVERINFO, PA_MAXRXHSGEAR,
-    PA_PWRMODEUSERDATA0, PA_PWRMODEUSERDATA1, PA_PWRMODEUSERDATA2, PA_PWRMODEUSERDATA3,
-    PA_PWRMODEUSERDATA4, PA_PWRMODEUSERDATA5, PA_REMOTEVERINFO, PA_RXGEAR, PA_RXTERMINATION,
-    PA_TACTIVATE, PA_TXGEAR, PA_TXHSADAPTTYPE, PA_TXTERMINATION, POWER_MODE_CHANGE_TIMEOUT,
-    SEGMENT_SIZE_UNIT, TERMINATION_ON, URGENT_BKOP_THRESHOLD, WRITE_BOOSTER_FLUSH_THRESHOLD,
-    WRITE_BOOSTER_LIFETIME_EXCEEDED,
+    INTEL_PEER_T_ACTIVATE_INCREMENT, INTEL_POST_POWER_MODE_DELAY, LU_ENABLED, LUN_SCAN_COUNT_8,
+    LUN_SCAN_COUNT_32, MAX_NUMBER_LU_8, MAX_NUMBER_LU_32, MIN_LOGICAL_BLOCK_SIZE,
+    PA_ACTIVERXDATALANES, PA_ACTIVETXDATALANES, PA_AVAILRXDATALANES, PA_AVAILTXDATALANES,
+    PA_CONNECTEDRXDATALANES, PA_CONNECTEDTXDATALANES, PA_GRANULARITY, PA_HIBERN8TIME, PA_HSSERIES,
+    PA_INITIAL_ADAPT, PA_LOCALVERINFO, PA_MAXRXHSGEAR, PA_PWRMODEUSERDATA0, PA_PWRMODEUSERDATA1,
+    PA_PWRMODEUSERDATA2, PA_PWRMODEUSERDATA3, PA_PWRMODEUSERDATA4, PA_PWRMODEUSERDATA5,
+    PA_REMOTEVERINFO, PA_RXGEAR, PA_RXTERMINATION, PA_TACTIVATE, PA_TXGEAR, PA_TXHSADAPTTYPE,
+    PA_TXTERMINATION, POWER_MODE_CHANGE_TIMEOUT, SEGMENT_SIZE_UNIT, TERMINATION_ON,
+    URGENT_BKOP_THRESHOLD, WRITE_BOOSTER_FLUSH_THRESHOLD, WRITE_BOOSTER_LIFETIME_EXCEEDED,
 };
 use crate::controller::{AutoHibernateHoldGuard, UfsController};
 use crate::descriptors::{
@@ -875,8 +874,8 @@ impl DeviceManager {
     ///    Table 9.2 note).
     /// 3. Read local and peer max high-speed gears (fail if zero), run PHY `PrePowerModeChange`
     ///    if attached, and write active lanes, gear, termination, Series B, and DL timeouts.
-    /// 4. Commit `Fast_Mode` (`PA_PWRMode`) in up to [`LINK_STARTUP_ATTEMPTS`] attempts. Retry
-    ///    only non-timeout errors. Fail fast on [`UfsError::Timeout`] so bring-up resets.
+    /// 4. Commit `Fast_Mode` (`PA_PWRMode`, UFSHCI 4.0 section 7.4) once. On failure, the caller
+    ///    decides whether to reset the controller and retry.
     /// 5. Record Inspect properties and log the first success at `INFO` and later ones at `DEBUG`.
     ///
     /// # Errors
@@ -943,39 +942,24 @@ impl DeviceManager {
         let hs_gear = caps.rx_gear.min(caps.peer_rx_gear);
         Self::set_power_mode_attributes(controller, caps, hs_gear).await?;
 
-        for attempt in 1..=LINK_STARTUP_ATTEMPTS {
-            match controller.change_power_mode(FAST_PWR_MODE, self.power_mode_change_timeout).await
-            {
-                Ok(()) => break,
-                // A timeout means the local UniPro stack is stuck, which only a controller reset
-                // clears.
-                Err(e) if attempt < LINK_STARTUP_ATTEMPTS && e != UfsError::Timeout => {
-                    warn!(
-                        attempt,
-                        gear = hs_gear,
-                        tx_lanes = caps.active_lanes,
-                        rx_lanes = caps.active_lanes,
-                        connected_tx = lanes.tx,
-                        connected_rx = lanes.rx,
-                        err:% = e;
-                        "High-speed gear switch attempt failed; retrying"
-                    );
-                    fasync::Timer::new(zx::MonotonicInstant::after(LINK_STARTUP_RETRY_DELAY)).await;
-                }
-                Err(e) => {
-                    warn!(
-                        gear = hs_gear,
-                        tx_lanes = caps.active_lanes,
-                        rx_lanes = caps.active_lanes,
-                        connected_tx = lanes.tx,
-                        connected_rx = lanes.rx,
-                        err:% = e;
-                        "High-speed gear switch failed"
-                    );
-                    return Err(e);
-                }
-            }
-        }
+        // A host `PA_PWRMode` change ends in `PWR_LOCAL`, `PWR_ERROR_CAP`, or `PWR_FATAL_ERROR`,
+        // never `PWR_BUSY` (UFSHCI 4.0 section 7.4). No failure result asks the host to try again,
+        // so the driver sends the command once. The caller decides whether to reset the controller
+        // and retry.
+        controller
+            .change_power_mode(FAST_PWR_MODE, self.power_mode_change_timeout)
+            .await
+            .inspect_err(|e| {
+                warn!(
+                    gear = hs_gear,
+                    tx_lanes = caps.active_lanes,
+                    rx_lanes = caps.active_lanes,
+                    connected_tx = lanes.tx,
+                    connected_rx = lanes.rx,
+                    err:% = e;
+                    "High-speed gear switch failed"
+                );
+            })?;
 
         if self.quirks.intel {
             // Intel workaround: settle the link and clear pending DME errors via a probe.
@@ -1230,7 +1214,8 @@ impl DeviceManager {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
     use std::{mem, thread};
 
     use diagnostics_assertions::assert_data_tree;
@@ -1367,7 +1352,7 @@ mod tests {
         let hardware = fake_uic_device(
             &mmio_vmo,
             hcs,
-            POWER_MODE_CHANGE_UIC_COMMANDS_G4 + (LINK_STARTUP_ATTEMPTS as usize - 1),
+            POWER_MODE_CHANGE_UIC_COMMANDS_G4,
             link_capabilities(4, 4),
         );
         let mut device_manager = DeviceManager::new(HostQuirks::default());
@@ -1585,7 +1570,7 @@ mod tests {
         let hardware = fake_uic_device(
             &mmio_vmo,
             hcs,
-            POWER_MODE_CHANGE_UIC_COMMANDS_G4 + (LINK_STARTUP_ATTEMPTS as usize - 1),
+            POWER_MODE_CHANGE_UIC_COMMANDS_G4,
             link_capabilities(4, 4),
         );
         let mut device_manager = DeviceManager::new(HostQuirks::default());
@@ -1610,47 +1595,69 @@ mod tests {
     }
 
     #[fuchsia::test]
-    async fn test_init_uic_power_mode_does_not_retry_on_timeout() {
-        let (mmio_vmo, processor) = create_test_processor();
-        let hcs = hcs_power_mode_status(PowerModeStatus::PowerOk);
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let hw_done = Arc::clone(&done);
-        let hardware = thread::spawn(move || {
-            let mut regs = uic_hardware(&mmio_vmo, hcs);
-            let answer = link_capabilities(4, 4);
-            let mut pwrmode_sets = 0usize;
-            let mut connected_lane_reads = 0usize;
-            loop {
-                let opcode = uic_opcode(&regs);
-                if opcode == 0 {
-                    if hw_done.load(Ordering::Acquire) {
-                        break;
+    async fn test_init_uic_power_mode_does_not_retry_on_timeout_or_error() {
+        for (reject_first_pwrmode, expected_err) in [
+            (false, UfsError::Timeout),
+            (true, UfsError::UicError { opcode: UicCommandOpcode::DmeSet as u8, code: 2 }),
+        ] {
+            let (mmio_vmo, processor) = create_test_processor();
+            let hcs = if reject_first_pwrmode {
+                hcs_power_mode_status(PowerModeStatus::PowerLocal)
+            } else {
+                hcs_power_mode_status(PowerModeStatus::PowerOk)
+            };
+            let done = Arc::new(AtomicBool::new(false));
+            let hw_done = Arc::clone(&done);
+            let hardware = thread::spawn(move || {
+                let mut regs = uic_hardware(&mmio_vmo, hcs);
+                let answer = link_capabilities(4, 4);
+                let mut pwrmode_sets = 0usize;
+                let mut connected_lane_reads = 0usize;
+                loop {
+                    let opcode = uic_opcode(&regs);
+                    if opcode == 0 {
+                        if hw_done.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_micros(50));
+                        continue;
                     }
-                    thread::sleep(std::time::Duration::from_micros(50));
-                    continue;
+                    let attribute = UicCommandArgument1Reg::read(&regs).mib_attribute() as u16;
+                    if opcode == UicCommandOpcode::DmeGet as u32
+                        && matches!(attribute, PA_CONNECTEDTXDATALANES | PA_CONNECTEDRXDATALANES)
+                    {
+                        connected_lane_reads += 1;
+                    }
+                    if opcode == UicCommandOpcode::DmeSet as u32 && attribute == PA_PWRMODE {
+                        pwrmode_sets += 1;
+                        if reject_first_pwrmode {
+                            // Reject only the first write; a second would succeed if retried.
+                            let code = if pwrmode_sets == 1 { 2 } else { 0 };
+                            complete_uic_command(&mut regs, code, 0, |is| {
+                                if code == 0 {
+                                    is.set_uic_power_mode_status(true);
+                                }
+                            });
+                        } else {
+                            // Omit `IS.UPMS` so `change_power_mode` times out instead of
+                            // completing.
+                            complete_uic_command(&mut regs, 0, answer(opcode, attribute), |_| {});
+                        }
+                    } else {
+                        complete_uic_command(&mut regs, 0, answer(opcode, attribute), |_| {});
+                    }
                 }
-                let attribute = UicCommandArgument1Reg::read(&regs).mib_attribute() as u16;
-                if opcode == UicCommandOpcode::DmeSet as u32 && attribute == PA_PWRMODE {
-                    pwrmode_sets += 1;
-                }
-                if opcode == UicCommandOpcode::DmeGet as u32
-                    && matches!(attribute, PA_CONNECTEDTXDATALANES | PA_CONNECTEDRXDATALANES)
-                {
-                    connected_lane_reads += 1;
-                }
-                // Omit `IS.UPMS` so `change_power_mode` times out instead of completing.
-                complete_uic_command(&mut regs, 0, answer(opcode, attribute), |_| {});
-            }
-            (pwrmode_sets, connected_lane_reads)
-        });
+                (pwrmode_sets, connected_lane_reads)
+            });
 
-        let mut mgr = DeviceManager::new(HostQuirks::default());
-        mgr.power_mode_change_timeout = zx::MonotonicDuration::from_millis(50);
-        let res = mgr.init_uic_power_mode(&processor, None).await;
-        done.store(true, Ordering::Release);
-        assert_eq!(res, Err(UfsError::Timeout));
-        // 1 `PA_PWRMode` attempt and 2 upfront `PA_Connected*` reads (0 post-timeout reads).
-        assert_eq!(hardware.join().unwrap(), (1, 2));
+            let mut mgr = DeviceManager::new(HostQuirks::default());
+            mgr.power_mode_change_timeout = zx::MonotonicDuration::from_millis(50);
+            let res = mgr.init_uic_power_mode(&processor, None).await;
+            done.store(true, Ordering::Release);
+            assert_eq!(res, Err(expected_err));
+            // 1 `PA_PWRMode` attempt and 2 upfront `PA_Connected*` reads (0 post-failure reads).
+            assert_eq!(hardware.join().unwrap(), (1, 2));
+        }
     }
 
     /// Serves UIC commands until `done` is set, recording every command seen.

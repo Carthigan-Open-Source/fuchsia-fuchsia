@@ -31,10 +31,6 @@ pub const PHY_INSTANCE: &str = "phy";
 pub const INTERCONNECT_INSTANCE: &str = "ufs-interconnect";
 /// Composite parent instance name of the PCI device service.
 pub const PCI_INSTANCE: &str = "pci";
-/// Number of `TEST UNIT READY` attempts per LU during bring-up. The first command after a reset
-/// or power-on fails with `UNIT ATTENTION`, which the retry clears (UFS 4.0 section 10.8.9,
-/// Table 10.67 and section 11.3.11).
-pub const TEST_UNIT_READY_ATTEMPTS: u32 = 3;
 /// Power level of the framework-managed UFS power element that keeps the device fully on;
 /// registered with `CpuElementManager` so the CPU execution state depends on it.
 pub const POWER_LEVEL_ON: u8 = 1;

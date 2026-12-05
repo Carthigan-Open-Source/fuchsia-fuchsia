@@ -669,8 +669,16 @@ impl UfsDriver {
                 "Discovered LUN"
             );
 
-            if let Err(e) = processor.send_test_unit_ready(lun).await {
-                warn!(lun, err:% = e; "TEST UNIT READY failed");
+            match processor.send_admin_test_unit_ready(lun).await {
+                Ok(()) => {}
+                Err(UfsError::Timeout) => {
+                    // A timeout quarantines the admin slot, blocking future queries and suspend.
+                    error!(lun; "TEST UNIT READY timed out during bring-up");
+                    return Err(DriverError::from(zx::Status::TIMED_OUT));
+                }
+                Err(e) => {
+                    warn!(lun, err:% = e; "TEST UNIT READY failed");
+                }
             }
 
             let device_flags = UfsBlockDevice::<DriverMmio>::device_flags(unit);
@@ -731,22 +739,34 @@ impl UfsDriver {
     ///
     /// If `add_owned_child` fails, a warning is logged and `(Some(rpmb_server), None)` is still
     /// returned so `OutgoingService::Rpmb` remains served on the driver's outgoing directory.
-    async fn init_rpmb(
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriverError`] if probing the RPMB LU or reading its device info times out and
+    /// leaves the admin slot quarantined, which would block later queries and power transitions.
+    async fn init_rpmb<H: PowerHooks>(
         parent_node: &Node,
         service_fs: &mut ServiceFs<ServiceObj<'static, OutgoingService>>,
-        device_manager: &DeviceManager,
+        power: &PowerGuard<'_, DriverMmio, H>,
         processor: &Arc<TransferRequestProcessor<DriverMmio>>,
-    ) -> (Option<Arc<UfsRpmbServer>>, Option<RpmbNode>) {
-        if !UfsRpmbServer::probe_rpmb_lun(processor).await {
-            return (None, None);
+    ) -> Result<(Option<Arc<UfsRpmbServer>>, Option<RpmbNode>), DriverError> {
+        if !UfsRpmbServer::probe_rpmb_lun(processor)
+            .await
+            .map_err(|err| DriverError::from(zx::Status::from(err)))?
+        {
+            return Ok((None, None));
         }
-        let rpmb_server = match UfsRpmbServer::new(device_manager, Arc::clone(processor)).await {
+        let rpmb_server = match UfsRpmbServer::new(power, Arc::clone(processor)).await {
             Ok(server) => Arc::new(server),
             Err(status) => {
                 warn!(status:%; "Failed to create RPMB server");
-                return (None, None);
+                return Ok((None, None));
             }
         };
+        if power.is_admin_slot_timed_out() {
+            error!("Admin slot timed out while initializing RPMB; aborting driver start");
+            return Err(DriverError::from(zx::Status::TIMED_OUT));
+        }
 
         let rpmb_offer = ServiceOffer::<frpmb::ServiceMarker>::new()
             .add_default_named(service_fs, "default", OutgoingService::Rpmb)
@@ -762,7 +782,7 @@ impl UfsDriver {
                 None
             }
         };
-        (Some(rpmb_server), rpmb_node)
+        Ok((Some(rpmb_server), rpmb_node))
     }
 
     /// Publishes the outgoing directory and serves the `ufs`, per-LUN `volume`, `rpmb`, and devfs
@@ -1158,11 +1178,7 @@ impl UfsDriver {
         let block_servers = Arc::new(block_servers);
 
         let (rpmb_server, rpmb_node) =
-            Self::init_rpmb(&parent_node, &mut service_fs, power, processor).await;
-        if power.is_admin_slot_timed_out() {
-            error!("Admin slot timed out while initializing RPMB; aborting driver start");
-            return Err(DriverError::from(zx::Status::TIMED_OUT));
-        }
+            Self::init_rpmb(&parent_node, &mut service_fs, power, processor).await?;
         if rpmb_server.is_some() {
             bound_luns.push(RPMB_LUN);
         }
@@ -1542,31 +1558,46 @@ mod testing;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants::RPMB_LUN;
+    use crate::descriptors::{
+        DescriptorType, DeviceDescriptor, GeometryDescriptor, UnitDescriptor,
+    };
     use crate::power::{PowerControl, PowerState};
     use crate::registers::{
-        HostControllerEnableReg, HostControllerIdentificationReg, InterruptEnableReg,
-        InterruptStatusReg, PowerModeStatus,
+        HostControllerEnableReg, HostControllerIdentificationReg, HostControllerStatusReg,
+        InterruptEnableReg, InterruptStatusReg, PowerModeStatus,
     };
+    use crate::request_list::SlotState;
     use crate::scsi::{ScsiOpcode, StartStopPowerCondition};
     use crate::testing::fake_ufs::{
-        HCS_ACTIVE_LINK, HCS_DEVICE_PRESENT, complete_uic_command, hcs_power_mode_status,
-        uic_hardware, uic_opcode, wait_until,
+        FakeUtp, HCS_ACTIVE_LINK, HCS_DEVICE_PRESENT, complete_uic_command, hcs_power_mode_status,
+        map_vmo, uic_hardware, uic_opcode, wait_until,
     };
     use crate::testing::{
-        ADMIN_SLOT, OCS_SUCCESS, PAGE_SIZE, answer_system_suspend, create_test_processor,
-        create_unstarted_test_processor, fake_utp, io_callback, scsi_response, slot_pinned,
-        wait_async, wait_for_any_doorbell,
+        ADMIN_SLOT, MMIO_SIZE, OCS_SUCCESS, PAGE_SIZE, answer_system_suspend,
+        create_test_processor, create_unstarted_test_processor, expire_deadline, fake_utp,
+        io_callback, scsi_response, slot_pinned, slot_state, wait_async, wait_for_any_doorbell,
     };
     use crate::transfer_request_processor::DataTransfer;
     use crate::uic::UicCommandOpcode;
+    use crate::upiu::CommandUpiu;
     use fidl::endpoints::create_proxy_and_stream;
+    use fidl_next::fuchsia::create_channel;
+    use fidl_next::{Request, Responder, ServerDispatcher};
+    use fidl_next_fuchsia_driver_framework::{
+        Node as FidlNextNode, NodeServerHandler, node as fdf_node,
+    };
     use fuchsia_sync::Mutex;
     use futures::channel::oneshot;
+    use futures::poll;
     use mmio::{ReadableRegister, Register, WritableRegister};
+    use std::mem::size_of;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc as sync_mpsc;
     use std::thread;
     use std::time::Duration;
     use zerocopy::IntoBytes;
+    use zerocopy::byteorder::big_endian::U64;
 
     #[fuchsia::test]
     fn test_ufs_error_to_status() {
@@ -1625,27 +1656,244 @@ mod tests {
         );
     }
 
-    #[fuchsia::test]
-    async fn test_test_unit_ready_retries() {
-        let (mmio_vmo, processor) = create_test_processor();
-        let mut utp = fake_utp(&mmio_vmo, &processor);
+    fn make_driver_processor() -> (zx::Vmo, Arc<TransferRequestProcessor<DriverMmio>>) {
+        let bti = fake_bti::FakeBti::create().unwrap();
+        let vmo = zx::Vmo::create(MMIO_SIZE as u64).unwrap();
+        vmo.write(&HCS_ACTIVE_LINK.to_le_bytes(), HostControllerStatusReg::OFFSET as u64).unwrap();
+        let mmio = map_vmo(&vmo, MMIO_SIZE);
+        let controller = Arc::new(UfsController::new(mmio));
+        let processor = Arc::new(TransferRequestProcessor::new(&bti, controller).unwrap());
+        processor.init().unwrap();
+        (vmo, processor)
+    }
 
-        let hardware = thread::spawn(move || {
-            // First call: one target failure, then success.
-            // Second call: target failure on every attempt.
-            for succeed in [false, true, false, false, false] {
-                let slot = wait_for_any_doorbell(&utp);
-                let mut response = scsi_response(slot, 0);
-                response.header.response = if succeed { 0 } else { 1 };
-                utp.complete(slot, response.as_bytes(), OCS_SUCCESS);
+    /// Minimal `fidl_next` `Node` server for unit tests; accepts `AddChild` requests (including
+    /// on owned child nodes) and optionally counts `AddChild` calls on the root node.
+    struct FakeNodeServer {
+        add_child_calls: Option<Arc<AtomicUsize>>,
+        child_tasks: Vec<fasync::Task<()>>,
+    }
+
+    impl NodeServerHandler for FakeNodeServer {
+        async fn add_child(
+            &mut self,
+            request: Request<fdf_node::AddChild>,
+            responder: Responder<fdf_node::AddChild>,
+        ) {
+            if let Some(calls) = &self.add_child_calls {
+                calls.fetch_add(1, Ordering::AcqRel);
             }
-            utp
-        });
+            if let Some(child_server) = request.payload().node {
+                let dispatcher = ServerDispatcher::new(child_server);
+                self.child_tasks.push(fasync::Task::local(async move {
+                    let _: Result<_, _> = dispatcher
+                        .run(FakeNodeServer { add_child_calls: None, child_tasks: Vec::new() })
+                        .await;
+                }));
+            }
+            let _: Result<(), _> = responder.respond(()).await;
+        }
 
-        assert_eq!(processor.send_test_unit_ready(0).await, Ok(()));
-        assert_eq!(processor.send_test_unit_ready(0).await, Err(UfsError::IoError));
-        let utp = hardware.join().unwrap();
-        assert_eq!(utp.doorbell(), 0);
+        async fn provide_resource(
+            &mut self,
+            _request: Request<fdf_node::ProvideResource>,
+            responder: Responder<fdf_node::ProvideResource>,
+        ) {
+            let _: Result<(), _> = responder.respond(()).await;
+        }
+    }
+
+    fn spawn_fake_node(add_child_calls: Option<Arc<AtomicUsize>>) -> (Node, fasync::Task<()>) {
+        let (client, server) = create_channel::<FidlNextNode>();
+        let dispatcher = ServerDispatcher::new(server);
+        let task = fasync::Task::local(async move {
+            let _: Result<_, _> =
+                dispatcher.run(FakeNodeServer { add_child_calls, child_tasks: Vec::new() }).await;
+        });
+        (Node::from(client), task)
+    }
+
+    #[fuchsia::test]
+    async fn test_register_logical_units_uses_admin_slot_and_fails_on_timeout() {
+        fn make_device_manager_and_unit() -> (DeviceManager, Vec<DiscoveredUnit>) {
+            let mut mgr = DeviceManager::new(HostQuirks::default());
+            mgr.set_descriptors(
+                DeviceDescriptor::default(),
+                GeometryDescriptor {
+                    min_addr_block_size: 8,
+                    max_in_buffer_size: 64,
+                    max_out_buffer_size: 64,
+                    ..Default::default()
+                },
+            );
+            let unit = UnitDescriptor {
+                length: size_of::<UnitDescriptor>() as u8,
+                descriptor_idn: DescriptorType::Unit as u8,
+                lu_enable: LU_ENABLED,
+                logical_block_size: 12,
+                logical_block_count: U64::new(1024),
+                ..Default::default()
+            };
+            (mgr, vec![DiscoveredUnit { lun: 0, descriptor: unit }])
+        }
+
+        // A non-timeout `TEST UNIT READY` error runs once on `ADMIN_SLOT`, warns, and still
+        // registers the LUN.
+        {
+            let (mmio_vmo, processor) = make_driver_processor();
+            let mut utp = FakeUtp::new(&mmio_vmo, MMIO_SIZE, &processor);
+            let hardware = thread::spawn(move || {
+                let slot = wait_for_any_doorbell(&utp);
+                assert_eq!(slot, ADMIN_SLOT);
+                let mut resp = scsi_response(slot, 0);
+                resp.header.response = 1;
+                utp.complete(slot, resp.as_bytes(), OCS_SUCCESS);
+                utp
+            });
+            let (parent_node, node_task) = spawn_fake_node(None);
+            let (mgr, units) = make_device_manager_and_unit();
+            let mut service_fs = ServiceFs::new();
+            let registered = UfsDriver::register_logical_units(
+                &mgr,
+                &units,
+                &processor,
+                &parent_node,
+                &mut service_fs,
+            )
+            .await
+            .expect("non-timeout TUR error should warn and still register LUN");
+            assert_eq!(registered.len(), 1);
+            assert_eq!(registered[0].lun, 0);
+            let utp = hardware.join().unwrap();
+            assert_eq!(utp.doorbell(), 0);
+            drop(registered);
+            drop(parent_node);
+            node_task.await;
+        }
+
+        // A `TEST UNIT READY` timeout quarantines `ADMIN_SLOT` and fails registration with
+        // `TIMED_OUT`.
+        {
+            let (_mmio_vmo, processor) = make_driver_processor();
+            processor.set_timeout(zx::MonotonicDuration::from_millis(5));
+            let (node_client, _node_server) = create_channel::<FidlNextNode>();
+            let parent_node = Node::from(node_client);
+            let (mgr, units) = make_device_manager_and_unit();
+            let mut service_fs = ServiceFs::new();
+            let mut reg_fut = Box::pin(UfsDriver::register_logical_units(
+                &mgr,
+                &units,
+                &processor,
+                &parent_node,
+                &mut service_fs,
+            ));
+            assert!(poll!(reg_fut.as_mut()).is_pending());
+            expire_deadline(&processor, ADMIN_SLOT);
+            processor.handle_expired_slots().await;
+            let err = reg_fut.await.err().expect("timeout must fail register_logical_units");
+            assert!(matches!(err, DriverError::Status(zx::Status::TIMED_OUT)));
+            assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_init_rpmb_admin_timeout_quarantine_and_late_reclaim() {
+        #[derive(Clone, Copy)]
+        enum RpmbTimeoutCase {
+            ProbeTimeout,
+            DescriptorTimeout,
+            DescriptorLateReclaim,
+        }
+
+        for case in [
+            RpmbTimeoutCase::ProbeTimeout,
+            RpmbTimeoutCase::DescriptorTimeout,
+            RpmbTimeoutCase::DescriptorLateReclaim,
+        ] {
+            let (vmo, processor) = make_driver_processor();
+            processor.set_timeout(zx::MonotonicDuration::from_millis(5));
+
+            let mut utp = FakeUtp::new(&vmo, MMIO_SIZE, &processor);
+            let stalled_ringed = Arc::new(AtomicBool::new(false));
+            let stalled_ringed_hw = Arc::clone(&stalled_ringed);
+            let hardware = thread::spawn(move || {
+                // Wait for `probe_rpmb_lun`'s `TEST UNIT READY` on `ADMIN_SLOT`.
+                let slot = wait_for_any_doorbell(&utp);
+                assert_eq!(slot, ADMIN_SLOT);
+                let cmd: CommandUpiu = utp.request(slot);
+                assert_eq!(cmd.header.lun, RPMB_LUN);
+                assert_eq!(cmd.cdb[0], ScsiOpcode::TestUnitReady as u8);
+                if matches!(case, RpmbTimeoutCase::ProbeTimeout) {
+                    stalled_ringed_hw.store(true, Ordering::Release);
+                    return utp;
+                }
+                utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
+
+                // Wait for `UfsRpmbServer::read_device_info`'s `RpmbUnitDescriptor` query on
+                // `ADMIN_SLOT`, then leave it pending so it times out.
+                assert!(utp.wait_for_doorbell(ADMIN_SLOT));
+                stalled_ringed_hw.store(true, Ordering::Release);
+                utp
+            });
+
+            let add_child_calls = Arc::new(AtomicUsize::new(0));
+            let (parent_node, node_task) = spawn_fake_node(Some(Arc::clone(&add_child_calls)));
+            let power = PowerControl::new(
+                DeviceManager::new(HostQuirks::default()),
+                Arc::clone(&processor),
+                None,
+                (),
+            );
+            let power_guard = power.lock().await;
+            let mut service_fs = ServiceFs::new();
+            let mut init_fut = Box::pin(UfsDriver::init_rpmb(
+                &parent_node,
+                &mut service_fs,
+                &power_guard,
+                &processor,
+            ));
+            // Poll until the stalled admin command (`probe_rpmb_lun` or `read_device_info`)
+            // rings `ADMIN_SLOT`.
+            while !stalled_ringed.load(Ordering::Acquire) {
+                assert!(poll!(init_fut.as_mut()).is_pending());
+                fasync::Timer::new(zx::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+            assert!(poll!(init_fut.as_mut()).is_pending());
+
+            let mut utp = hardware.join().unwrap();
+            expire_deadline(&processor, ADMIN_SLOT);
+            processor.handle_expired_slots().await;
+            assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
+
+            if matches!(case, RpmbTimeoutCase::DescriptorLateReclaim) {
+                // The device completes the command late, before `init_rpmb` checks whether the
+                // admin slot timed out.
+                utp.clear_doorbell(ADMIN_SLOT);
+                let (server, node) = init_fut.await.expect(
+                    "a late completion before the admin-slot check must not fail init_rpmb",
+                );
+                assert!(server.is_some());
+                assert!(node.is_some());
+                assert!(!power_guard.is_admin_slot_timed_out());
+                assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
+                assert_eq!(add_child_calls.load(Ordering::Acquire), 1);
+                drop(node);
+            } else {
+                let err = init_fut.await.err().expect("RPMB admin timeout must fail init_rpmb");
+                assert!(matches!(err, DriverError::Status(zx::Status::TIMED_OUT)));
+                assert!(power_guard.is_admin_slot_timed_out());
+                assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
+                assert_eq!(add_child_calls.load(Ordering::Acquire), 0);
+            }
+
+            drop(power_guard);
+            drop(power);
+            drop(parent_node);
+            node_task.await;
+        }
     }
 
     #[fuchsia::test]

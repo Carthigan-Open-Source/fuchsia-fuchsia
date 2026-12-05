@@ -8,7 +8,6 @@
 //! (`0xB5`) command and receiving `rx_frames` in a single `SECURITY PROTOCOL IN` (`0xA2`,
 //! protocol `0xEC`, specific `0x0001`) command.
 
-use crate::DriverMmio;
 use crate::constants::{
     COPY_CHUNK_SIZE, DEFAULT_RPMB_SIZE_UNITS, MAX_FRAMES_PER_TRANSFER,
     MAX_RPMB_LOGICAL_BLOCK_SIZE_SHIFT, MAX_RPMB_RELIABLE_WRITE_SECTORS, MAX_RPMB_TRANSFER_SIZE,
@@ -20,10 +19,11 @@ use crate::device_manager::DeviceManager;
 use crate::request_list::DataDirection;
 use crate::scsi::ScsiOpcode;
 use crate::transfer_request_processor::{DataTransfer, TransferRequestProcessor};
+use crate::{DriverMmio, UfsError};
 use fidl_fuchsia_hardware_rpmb as frpmb;
 use futures::StreamExt;
 use futures::lock::Mutex as AsyncMutex;
-use log::{info, warn};
+use log::{error, info, warn};
 use mmio::Mmio;
 use std::sync::Arc;
 use std::{cmp, fmt};
@@ -71,17 +71,28 @@ impl<M: Mmio> UfsRpmbServer<M> {
         })
     }
 
-    /// Sends TEST UNIT READY to the RPMB well-known LU, retrying to clear any pending Unit
-    /// Attention. Returns whether the LU is ready.
-    pub async fn probe_rpmb_lun(processor: &TransferRequestProcessor<M>) -> bool {
-        match processor.send_test_unit_ready(RPMB_LUN).await {
+    /// Sends `TEST UNIT READY` on the admin slot to the RPMB well-known LU, retrying transient
+    /// `UNIT ATTENTION` and `NOT READY` statuses.
+    ///
+    /// Returns `Ok(true)` if the LU is ready and `Ok(false)` on a non-timeout error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UfsError::Timeout`] if the command times out, because a timeout quarantines the
+    /// admin slot and blocks later queries and power transitions.
+    pub async fn probe_rpmb_lun(processor: &TransferRequestProcessor<M>) -> Result<bool, UfsError> {
+        match processor.send_admin_test_unit_ready(RPMB_LUN).await {
             Ok(()) => {
                 info!(lun = RPMB_LUN; "UFS RPMB well-known LU ready");
-                true
+                Ok(true)
+            }
+            Err(UfsError::Timeout) => {
+                error!(lun = RPMB_LUN; "UFS RPMB well-known LU TEST UNIT READY timed out");
+                Err(UfsError::Timeout)
             }
             Err(e) => {
                 warn!(lun = RPMB_LUN, err:? = e; "UFS RPMB well-known LU not ready");
-                false
+                Ok(false)
             }
         }
     }
@@ -303,11 +314,12 @@ mod tests {
     use super::*;
     use crate::power::{PowerControl, PowerState};
     use crate::query::QueryUpiu;
+    use crate::request_list::SlotState;
     use crate::scsi::ScsiStatus;
     use crate::testing::fake_ufs::{FakeMmio, FakeUfs};
     use crate::testing::{
-        OCS_SUCCESS, PAGE_SIZE, create_test_device_manager, create_test_processor, fake_utp,
-        scsi_response, wait_async, wait_for_any_doorbell,
+        ADMIN_SLOT, OCS_SUCCESS, PAGE_SIZE, create_test_device_manager, create_test_processor,
+        expire_deadline, fake_utp, scsi_response, slot_state, wait_async, wait_for_any_doorbell,
     };
     use crate::upiu::{CommandUpiu, UpiuTransactionCode};
     use fidl::endpoints::create_proxy_and_stream;
@@ -359,8 +371,9 @@ mod tests {
 
         let hardware = thread::spawn(move || {
             let mut utp = utp;
-            // 1. probe_rpmb_lun issues TEST UNIT READY on RPMB_LUN.
+            // 1. probe_rpmb_lun issues TEST UNIT READY on RPMB_LUN over the admin slot.
             let slot = wait_for_any_doorbell(&utp);
+            assert_eq!(slot, ADMIN_SLOT);
             let cmd: CommandUpiu = utp.request(slot);
             assert_eq!(cmd.header.lun, RPMB_LUN);
             assert_eq!(cmd.cdb[0], ScsiOpcode::TestUnitReady as u8);
@@ -410,7 +423,7 @@ mod tests {
             (out_lens, in_len)
         });
 
-        assert!(UfsRpmbServer::probe_rpmb_lun(&processor).await);
+        assert_eq!(UfsRpmbServer::probe_rpmb_lun(&processor).await, Ok(true));
         let server = Arc::new(UfsRpmbServer::new(&device_manager, processor).await.unwrap());
         let (proxy, stream) = create_proxy_and_stream::<frpmb::RpmbMarker>();
         let server_task = fasync::Task::local(server.serve(stream));
@@ -553,5 +566,34 @@ mod tests {
 
         server_task.await;
         hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_rpmb_probe_returns_timeout_and_ok_false_on_non_timeout_error() {
+        // A non-timeout target failure on `ADMIN_SLOT` returns `Ok(false)` after one submit.
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let hardware = thread::spawn(move || {
+            let slot = wait_for_any_doorbell(&utp);
+            assert_eq!(slot, ADMIN_SLOT);
+            let mut resp = scsi_response(slot, ScsiStatus::Good.as_u8());
+            resp.header.response = 1;
+            utp.complete(slot, resp.as_bytes(), OCS_SUCCESS);
+            utp
+        });
+        assert_eq!(UfsRpmbServer::probe_rpmb_lun(&processor).await, Ok(false));
+        let utp = hardware.join().unwrap();
+        assert_eq!(utp.doorbell(), 0);
+        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
+
+        // A timeout quarantines `ADMIN_SLOT` and propagates `Err(UfsError::Timeout)`.
+        let (_mmio_vmo2, processor2) = create_test_processor();
+        processor2.set_timeout(zx::MonotonicDuration::from_millis(5));
+        let mut probe_fut = Box::pin(UfsRpmbServer::probe_rpmb_lun(&processor2));
+        assert!(poll!(probe_fut.as_mut()).is_pending());
+        expire_deadline(&processor2, ADMIN_SLOT);
+        processor2.handle_expired_slots().await;
+        assert_eq!(probe_fut.await, Err(UfsError::Timeout));
+        assert_eq!(slot_state(&processor2, ADMIN_SLOT), SlotState::Timeout);
     }
 }

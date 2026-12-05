@@ -365,6 +365,11 @@ pub struct UfsController<M: Mmio> {
     missed_interrupt_count: AtomicU64,
     #[cfg(test)]
     host_controller_timeout_ns: AtomicU64,
+    // Separate from `host_controller_timeout_ns`: tests that shorten the HCE timeout to 5 ms must
+    // not also shorten `link_startup`, whose fake hardware thread can run late under parallel test
+    // load.
+    #[cfg(test)]
+    link_startup_timeout_ns: AtomicU64,
 }
 
 impl<M: Mmio> fmt::Debug for UfsController<M> {
@@ -401,6 +406,8 @@ impl<M: Mmio> UfsController<M> {
             missed_interrupt_count: AtomicU64::new(0),
             #[cfg(test)]
             host_controller_timeout_ns: AtomicU64::new(0),
+            #[cfg(test)]
+            link_startup_timeout_ns: AtomicU64::new(0),
         }
     }
 
@@ -799,10 +806,27 @@ impl<M: Mmio> UfsController<M> {
         self.host_controller_timeout_ns.store(timeout.into_nanos() as u64, Ordering::SeqCst);
     }
 
+    /// Overrides [`HOST_CONTROLLER_TIMEOUT`] for `link_startup` in unit tests.
+    #[cfg(test)]
+    pub fn set_link_startup_timeout(&self, timeout: zx::MonotonicDuration) {
+        self.link_startup_timeout_ns.store(timeout.into_nanos() as u64, Ordering::SeqCst);
+    }
+
     fn host_controller_timeout(&self) -> zx::MonotonicDuration {
         #[cfg(test)]
         {
             let ns = self.host_controller_timeout_ns.load(Ordering::SeqCst);
+            if ns != 0 {
+                return zx::MonotonicDuration::from_nanos(ns as i64);
+            }
+        }
+        HOST_CONTROLLER_TIMEOUT
+    }
+
+    fn link_startup_timeout(&self) -> zx::MonotonicDuration {
+        #[cfg(test)]
+        {
+            let ns = self.link_startup_timeout_ns.load(Ordering::SeqCst);
             if ns != 0 {
                 return zx::MonotonicDuration::from_nanos(ns as i64);
             }
@@ -995,14 +1019,20 @@ impl<M: Mmio> UfsController<M> {
     /// Runs `DME_LINKSTARTUP` up to [`LINK_STARTUP_ATTEMPTS`] times until it succeeds and
     /// `HCS.DP` reads 1, then clears `UECPA`, `UECDL`, and `IS.UE` left over from link training.
     ///
+    /// Repeats the command without a controller reset only when `DME_LINKSTARTUP` completes with
+    /// `UicError`, or completes with `HCS.DP == 0` (UFSHCI 4.0 section 7.1.1 step 9). `Timeout` and
+    /// other errors return immediately because only a host controller reset clears a stuck local
+    /// DME.
+    ///
     /// # Errors
     ///
-    /// Returns the last UIC error, or `IoError` if the device never became present.
+    /// Returns `Timeout`, the last `UicError`, or `IoError` if the device never became present.
     async fn link_startup(&self) -> Result<(), UfsError> {
         let mut last_error = UfsError::IoError;
         let command = UicCommand::new(UicCommandOpcode::DmeLinkStartup);
+        let timeout = self.link_startup_timeout();
         for attempt in 1..=LINK_STARTUP_ATTEMPTS {
-            match self.send_uic_command(&command).await {
+            match self.send_uic_command_with_timeout(&command, timeout).await {
                 Ok(_) => {
                     let mut state = self.state.lock();
                     if HostControllerStatusReg::read(state.mmio()).device_present() {
@@ -1016,10 +1046,23 @@ impl<M: Mmio> UfsController<M> {
                     }
                     drop(state);
                     warn!(attempt; "UFS device not present after link startup");
+                    last_error = UfsError::IoError;
                 }
-                Err(e) => {
-                    warn!(attempt, err:? = e; "UFS link startup attempt failed");
+                Err(e @ UfsError::UicError { .. }) => {
+                    warn!(attempt, err:% = e; "UFS link startup attempt failed");
                     last_error = e;
+                }
+                Err(
+                    e @ (UfsError::Timeout
+                    | UfsError::PowerModeError { .. }
+                    | UfsError::PhyError(_)
+                    | UfsError::IoError
+                    | UfsError::InvalidParameter
+                    | UfsError::InvalidSlot(_)
+                    | UfsError::CheckCondition),
+                ) => {
+                    warn!(attempt, err:% = e; "UFS link startup failed");
+                    return Err(e);
                 }
             }
             if attempt < LINK_STARTUP_ATTEMPTS {
@@ -1429,9 +1472,13 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
     /// Runs `DME_LINKSTARTUP` up to [`LINK_STARTUP_ATTEMPTS`] times until it succeeds and
     /// `HCS.DP` reads 1, then clears `UECPA`, `UECDL`, and `IS.UE` left over from link training.
     ///
+    /// Repeats the command without a controller reset only on `UicError`, or on `HCS.DP == 0`
+    /// (UFSHCI 4.0 section 7.1.1 step 9). `Timeout` and other errors return immediately so the
+    /// caller can reset the controller.
+    ///
     /// # Errors
     ///
-    /// Returns the last UIC error, or `IoError` if the device never became present.
+    /// Returns `Timeout`, the last `UicError`, or `IoError` if the device never became present.
     pub async fn link_startup(&mut self) -> Result<(), UfsError> {
         self.controller().link_startup().await
     }
@@ -1448,9 +1495,12 @@ mod tests {
         uic_opcode, wait_until,
     };
     use diagnostics_assertions::assert_data_tree;
+    use std::pin::pin;
     use std::sync::Barrier;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::task::Poll;
     use std::thread;
+    use std::time::Duration;
 
     async fn test_power_for(
         controller: Arc<UfsController<FakeMmio>>,
@@ -1488,6 +1538,105 @@ mod tests {
         guard.link_startup().await.unwrap();
         assert!(controller.device_present());
         hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_link_startup_returns_timeout_without_retry() {
+        // A stalled `DME_LINKSTARTUP` (`IS.UCCS` never set) returns `Timeout` immediately after
+        // one command instead of repeating three times in place.
+        let vmo = zx::Vmo::create(1024).unwrap();
+        let mut regs = uic_hardware(&vmo, 0);
+        let started = Arc::new(AtomicBool::new(false));
+        let hw_started = Arc::clone(&started);
+        let done = Arc::new(AtomicBool::new(false));
+        let hw_done = Arc::clone(&done);
+        let hardware = thread::spawn(move || {
+            let mut issued = 0usize;
+            hw_started.store(true, Ordering::Release);
+            while !hw_done.load(Ordering::Acquire) {
+                if uic_opcode(&regs) == UicCommandOpcode::DmeLinkStartup as u32 {
+                    issued += 1;
+                    // Clear `UICCMD` without setting `IS.UCCS` so each retry write is counted
+                    // while the command still times out.
+                    regs.store32(UicCommandReg::OFFSET, 0);
+                }
+                thread::sleep(Duration::from_micros(50));
+            }
+            if uic_opcode(&regs) == UicCommandOpcode::DmeLinkStartup as u32 {
+                issued += 1;
+            }
+            issued
+        });
+
+        let controller = Arc::new(UfsController::new(FakeMmio::new(&vmo, 1024)));
+        controller.set_link_startup_timeout(zx::MonotonicDuration::from_millis(20));
+        let power = test_power_for(Arc::clone(&controller)).await;
+        let mut guard = power.lock().await;
+        assert!(wait_until(|| started.load(Ordering::Acquire)));
+        assert_eq!(guard.link_startup().await, Err(UfsError::Timeout));
+        done.store(true, Ordering::Release);
+        assert_eq!(hardware.join().unwrap(), 1);
+
+        // A `UicError` completion still retries in place and recovers on the next attempt.
+        let vmo2 = zx::Vmo::create(1024).unwrap();
+        let mut regs2 = uic_hardware(&vmo2, 0);
+        let hardware2 = thread::spawn(move || {
+            assert!(wait_until(|| uic_opcode(&regs2) == UicCommandOpcode::DmeLinkStartup as u32));
+            complete_uic_command(&mut regs2, 1, 0, |_| {});
+            assert!(wait_until(|| uic_opcode(&regs2) == UicCommandOpcode::DmeLinkStartup as u32));
+            let hcs = regs2.load32(HostControllerStatusReg::OFFSET);
+            regs2.store32(HostControllerStatusReg::OFFSET, hcs | HCS_DEVICE_PRESENT);
+            complete_uic_command(&mut regs2, 0, 0, |_| {});
+        });
+
+        let controller2 = Arc::new(UfsController::new(FakeMmio::new(&vmo2, 1024)));
+        let power2 = test_power_for(Arc::clone(&controller2)).await;
+        let mut guard2 = power2.lock().await;
+        assert_eq!(guard2.link_startup().await, Ok(()));
+        assert!(controller2.device_present());
+        hardware2.join().unwrap();
+
+        // A `UicError` followed by `HCS.DP == 0` completions reports the final `IoError`, not
+        // the stale `UicError` from attempt 1.
+        let vmo3 = zx::Vmo::create(1024).unwrap();
+        let mut regs3 = uic_hardware(&vmo3, 0);
+        let hardware3 = thread::spawn(move || {
+            assert!(wait_until(|| uic_opcode(&regs3) == UicCommandOpcode::DmeLinkStartup as u32));
+            complete_uic_command(&mut regs3, 1, 0, |_| {});
+            for _ in 1..LINK_STARTUP_ATTEMPTS {
+                assert!(wait_until(
+                    || uic_opcode(&regs3) == UicCommandOpcode::DmeLinkStartup as u32
+                ));
+                complete_uic_command(&mut regs3, 0, 0, |_| {});
+            }
+        });
+
+        let controller3 = Arc::new(UfsController::new(FakeMmio::new(&vmo3, 1024)));
+        let power3 = test_power_for(Arc::clone(&controller3)).await;
+        let mut guard3 = power3.lock().await;
+        assert_eq!(guard3.link_startup().await, Err(UfsError::IoError));
+        hardware3.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    fn test_link_startup_returns_io_error_without_retry() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_zx(zx::MonotonicInstant::get()));
+        let vmo = zx::Vmo::create(1024).unwrap();
+        let controller = Arc::new(UfsController::new(FakeMmio::new(&vmo, 1024)));
+        let power = match exec.run_until_stalled(&mut pin!(test_power_for(Arc::clone(&controller))))
+        {
+            Poll::Ready(power) => power,
+            Poll::Pending => panic!("test_power_for should complete immediately"),
+        };
+        let mut guard = match exec.run_until_stalled(&mut pin!(power.lock())) {
+            Poll::Ready(guard) => guard,
+            Poll::Pending => panic!("power lock should be uncontended"),
+        };
+        guard.block_register_access();
+        let mut link_fut = pin!(guard.link_startup());
+        assert_eq!(exec.run_until_stalled(&mut link_fut), Poll::Ready(Err(UfsError::IoError)));
+        assert_eq!(fasync::TestExecutor::next_timer(), None);
     }
 
     #[fuchsia::test]

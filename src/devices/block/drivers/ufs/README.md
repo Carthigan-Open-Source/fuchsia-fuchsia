@@ -130,8 +130,8 @@ deadlock without extra dispatcher threads.
 5. Read `bBootLunEn`, enable `fBackgroundOpsEn` and WriteBooster
    (`fWriteBoosterEn`, `fWBBufferFlushDuringHibernate`), and configure
    auto-hibernate (`AHIT`).
-6. Send `TEST UNIT READY` to each enabled LUN, add `scsi-block-device-0-<lun>`,
-   `block`, and `ufs.rpmb` child nodes, and serve
+6. Send `TEST UNIT READY` on the admin slot to each enabled LUN and RPMB, add
+   `scsi-block-device-0-<lun>`, `block`, and `ufs.rpmb` child nodes, and serve
    `fuchsia.hardware.ufs.Service`.
 
 For the reverse teardown order, see `Driver::stop` in `src/lib.rs`.
