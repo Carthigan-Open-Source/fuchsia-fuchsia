@@ -18,6 +18,7 @@ group("tests") {
     "benchmarks:tests",
     "blackout:tests",
     "blobfs:tests",
+    "block_adapter:tests",
     "conformance:tests",
     "crypt:tests",
     "erofs:tests",
