@@ -11,6 +11,7 @@ use once_cell::sync::OnceCell;
 use starnix_core::mm::ProtectionFlags;
 use starnix_core::mm::memory::MemoryObject;
 use starnix_core::task::CurrentTask;
+use starnix_core::vfs::fs_args::MountParams;
 use starnix_core::vfs::pipe::Pipe;
 use starnix_core::vfs::{
     CacheMode, DEFAULT_BYTES_PER_BLOCK, DirEntry, DirectoryEntryType, DirentSink, FileObject,
@@ -53,6 +54,23 @@ impl FileSystemOps for ExtFilesystem {
     fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
         Ok(default_statfs(EXT4_SUPER_MAGIC))
     }
+
+    fn reconfigure(
+        &self,
+        fs: &FileSystem,
+        _current_task: &CurrentTask,
+        new_flags: FileSystemFlags,
+        params: &MountParams,
+    ) -> Result<(), Errno> {
+        if !new_flags.contains(FileSystemFlags::RDONLY) {
+            return error!(EROFS);
+        }
+        if !params.is_empty() {
+            track_stub!(TODO("https://fxbug.dev/322875506"), "MS_REMOUNT: Updating data");
+        }
+        fs.options.flags.store(new_flags, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 struct ExtNode {
@@ -66,18 +84,23 @@ impl ExtFilesystem {
         current_task: &CurrentTask,
         options: FileSystemOptions,
     ) -> Result<FileSystemHandle, Errno> {
-        let mut open_flags = OpenFlags::RDWR;
-        let mut prot_flags = ProtectionFlags::READ | ProtectionFlags::WRITE | ProtectionFlags::EXEC;
-        if options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY) {
-            open_flags = OpenFlags::RDONLY;
-            prot_flags ^= ProtectionFlags::WRITE;
-        }
-
-        let source_device = current_task.open_file(options.source.as_ref(), open_flags)?;
+        let source_device = current_task.open_file(options.source.as_ref(), OpenFlags::RDONLY)?;
 
         // Note that we *require* get_memory to work here for performance reasons.  Fallback to
         // FIDL-based read/write API is not an option.
-        let memory = source_device.get_memory(current_task, None, prot_flags)?;
+        let memory = source_device.get_memory(
+            current_task,
+            None,
+            ProtectionFlags::READ | ProtectionFlags::EXEC,
+        )?;
+
+        // Starnix's ext4 implementation is strictly read-only. Check `RDONLY` after validating
+        // the source device so nonexistent or non-mappable sources (such as `/dev/null` or
+        // `/dev/zero` used by filesystem-support probes) report `ENOENT`/`ENODEV` rather than
+        // `EROFS`.
+        if !options.flags.load(Ordering::Relaxed).contains(FileSystemFlags::RDONLY) {
+            return error!(EROFS);
+        }
         let pager_vmo = memory
             .as_vmo()
             .ok_or_else(|| errno!(EINVAL))?

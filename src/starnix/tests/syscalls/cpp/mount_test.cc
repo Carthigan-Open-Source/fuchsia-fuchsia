@@ -351,6 +351,37 @@ TEST_F(MountTest, Ext4ReadOnlySmokeTest) {
   ASSERT_EQ(expected_contents, observed_contents);
 }
 
+TEST_F(MountTest, Ext4RequiresReadOnly) {
+  if (!test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Starnix ext4 is read-only.";
+  }
+
+  fbl::unique_fd ext_image(open("data/mount_ext4.img", O_RDONLY));
+  ASSERT_TRUE(ext_image.is_valid());
+  auto loop_res = test_helper::ScopedLoopDevice::Create(ext_image.get());
+  ASSERT_THAT(loop_res, SyscallResultIsOk());
+  auto scoped_loop_device = std::move(loop_res.value());
+
+  ASSERT_SUCCESS(MakeDir("basic_ext4"));
+  const std::string mount_path = TestPath("basic_ext4");
+
+  EXPECT_THAT(mount("/dev/null", mount_path.c_str(), "ext4", 0, nullptr),
+              SyscallFailsWithErrno(ENODEV));
+  EXPECT_THAT(mount(scoped_loop_device.path().c_str(), mount_path.c_str(), "ext4", 0, nullptr),
+              SyscallFailsWithErrno(EROFS));
+
+  auto mount_res = test_helper::ScopedMount::Mount(scoped_loop_device.path(), mount_path, "ext4",
+                                                   MS_RDONLY, nullptr);
+  ASSERT_THAT(mount_res, SyscallResultIsOk());
+  auto scoped_mount = std::move(mount_res.value());
+
+  EXPECT_THAT(access(mount_path.c_str(), W_OK), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(mount(nullptr, mount_path.c_str(), nullptr, MS_REMOUNT, nullptr),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(mount(nullptr, mount_path.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+}
+
 TEST_F(MountTest, ErofsReadOnlySmokeTest) {
   std::string expected_contents;
   EXPECT_TRUE(files::ReadFileToString("data/file1", &expected_contents));
