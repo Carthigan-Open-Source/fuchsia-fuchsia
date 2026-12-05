@@ -46,6 +46,7 @@ template("gtest_escher_library") {
       "test_with_vk_validation_layer.h",
       "test_with_vk_validation_layer_macros.h",
       "test_with_vk_validation_layer_macros_internal.h",
+      "vk/render_pass_test_utils.h",
       "vk/vk_debug_utils_message_callback_registry.cc",
       "vk/vk_debug_utils_message_callback_registry.h",
       "vk/vk_debug_utils_message_collector.cc",

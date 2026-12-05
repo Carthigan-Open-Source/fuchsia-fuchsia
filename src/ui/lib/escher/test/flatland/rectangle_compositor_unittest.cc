@@ -4,6 +4,8 @@
 
 #include "src/ui/lib/escher/flatland/rectangle_compositor.h"
 
+#include <optional>
+
 #include <gtest/gtest.h>
 
 #include "src/ui/lib/escher/defaults/default_shader_program_factory.h"
@@ -15,8 +17,14 @@
 #include "src/ui/lib/escher/resources/resource_manager.h"
 #include "src/ui/lib/escher/test/common/gtest_escher.h"
 #include "src/ui/lib/escher/test/common/readback_test.h"
+#include "src/ui/lib/escher/test/common/vk/render_pass_test_utils.h"
+#include "src/ui/lib/escher/test/common/vk/vk_debug_utils_message_callback_registry.h"
+#include "src/ui/lib/escher/test/common/vk/vk_debug_utils_message_collector.h"
+#include "src/ui/lib/escher/third_party/granite/vk/render_pass.h"
 #include "src/ui/lib/escher/types/color.h"
 #include "src/ui/lib/escher/types/color_histogram.h"
+#include "src/ui/lib/escher/util/image_utils.h"
+#include "src/ui/lib/escher/vk/image_factory.h"
 #include "src/ui/lib/escher/vk/image_view.h"
 #include "src/ui/lib/escher/vk/impl/framebuffer.h"
 #include "src/ui/lib/escher/vk/texture.h"
@@ -69,11 +77,30 @@ TexturePtr CreateDepthBuffer(Escher* escher, const ImagePtr& output_image) {
   return depth_buffer;
 }
 
-// Extends ReadbackTest to allow for quick testing of RectangleCompositor.
+// Extends ReadbackTest to allow for quick testing of RectangleCompositor. Every test expects zero
+// Vulkan validation errors and warnings. Like `TestWithVkValidationLayer::TearDown()`, performance
+// warnings are logged rather than failing the test, because they vary across GPUs, drivers, and
+// validation-layer versions (for example, on `ReadbackTest`'s blits and `eAllCommands` barriers).
 class RectangleCompositorTest : public ReadbackTest {
  protected:
+  RectangleCompositorTest()
+      : vk_debug_utils_message_callback_registry_(
+            VK_TESTS_SUPPRESSED()
+                ? nullptr
+                : test::EscherEnvironment::GetGlobalTestEnvironment()->GetVulkanInstance(),
+            std::make_optional<VulkanInstance::DebugUtilsMessengerCallback>(
+                test::impl::VkDebugUtilsMessageCollector::HandleDebugUtilsMessage,
+                &vk_debug_utils_message_collector_),
+            {}) {}
+
+  // Used by the `EXPECT_NO_VULKAN_VALIDATION_*()` macros.
+  test::impl::VkDebugUtilsMessageCollector& vk_debug_utils_message_collector() {
+    return vk_debug_utils_message_collector_;
+  }
+
   // |ReadbackTest|
   void SetUp() override {
+    vk_debug_utils_message_callback_registry_.RegisterDebugUtilsMessengerCallbacks();
     ReadbackTest::SetUp();
     ren_ = std::make_unique<RectangleCompositor>(escher()->GetWeakPtr());
     frame_setup();
@@ -97,10 +124,24 @@ class RectangleCompositorTest : public ReadbackTest {
   // |ReadbackTest|
   void TearDown() override {
     frame_data_.frame->EndFrame(SemaphorePtr(), []() {});
-    EXPECT_VK_SUCCESS(escher()->vk_device().waitIdle());
-    ASSERT_TRUE(escher()->Cleanup());
+    // `ReadbackTest::TearDown()` resets `escher()`, so keep a pointer for the checks below.
+    auto escher = test::GetEscher();
+    // Release the test's resources before checking, so validation also covers their destruction.
+    default_texture_ = nullptr;
+    frame_data_ = {};
     ren_.reset();
     ReadbackTest::TearDown();
+    // Waiting for idle first makes the validation layer report on all submitted work.
+    EXPECT_VK_SUCCESS(escher->vk_device().waitIdle());
+    EXPECT_TRUE(escher->Cleanup());
+    EXPECT_NO_VULKAN_VALIDATION_ERRORS();
+    EXPECT_NO_VULKAN_VALIDATION_WARNINGS();
+    if (vk_debug_utils_message_collector().PrintDebugUtilsMessagesWithFlags(
+            vk::DebugUtilsMessageSeverityFlagBitsEXT::eWarning,
+            vk::DebugUtilsMessageTypeFlagBitsEXT::ePerformance, __FILE__, __LINE__)) {
+      FX_LOGS(WARNING) << "Performance warning occurred in test, see above for details.";
+    }
+    vk_debug_utils_message_callback_registry_.DeregisterDebugUtilsMessengerCallbacks();
   }
 
   // Sets up the environment.
@@ -132,6 +173,10 @@ class RectangleCompositorTest : public ReadbackTest {
   static constexpr ColorBgra kGreen = ColorBgra(0, 255, 0, 255);
   static constexpr ColorBgra kBlue = ColorBgra(0, 0, 255, 255);
   static constexpr ColorBgra kBlack = ColorBgra(0, 0, 0, 0);
+
+ private:
+  test::impl::VkDebugUtilsMessageCollector vk_debug_utils_message_collector_;
+  test::impl::VkDebugUtilsMessengerCallbackRegistry vk_debug_utils_message_callback_registry_;
 };
 
 // Render a single renderable using the RectangleCompositor. It should
@@ -297,6 +342,188 @@ VK_TEST_F(RectangleCompositorTest, ColorConversionTransientImageSharingTest) {
   ASSERT_TRUE(fb2);
   auto transient2 = RectangleCompositor::GetTransientImage(fb2);
   EXPECT_EQ(transient1, transient2);
+}
+
+// Verifies that two back-to-back color-conversion batches that share the same `transient_image`
+// but render to different outputs, as different render targets do in `VkRenderer`, each produce
+// only their own pixels.
+VK_TEST_F(RectangleCompositorTest, SharedTransientImageBackToBackBatchesDoNotLeakPixels) {
+  frame_setup();
+
+  // A second output image for Batch 1, so that Batch 2 cannot overwrite Batch 1's output.
+  ImageFactoryAdapter image_factory(escher()->gpu_allocator(), escher()->resource_recycler());
+  ImagePtr output_image1 = image_utils::NewImage(
+      &image_factory, kColorFormat, kColorSpace, kFramebufferWidth, kFramebufferHeight,
+      vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc);
+  ASSERT_TRUE(output_image1);
+  output_image1->set_swapchain_layout(vk::ImageLayout::eColorAttachmentOptimal);
+
+  auto depth_texture1 = CreateDepthBuffer(escher().get(), output_image1);
+  auto fb1 = ren_->CreateColorConversionFramebuffer(ImageView::New(output_image1), depth_texture1);
+  ASSERT_TRUE(fb1);
+  auto transient1 = RectangleCompositor::GetTransientImage(fb1);
+  ASSERT_TRUE(transient1);
+
+  auto depth_texture2 = CreateDepthBuffer(escher().get(), frame_data_.color_attachment);
+  auto fb2 = ren_->CreateColorConversionFramebuffer(ImageView::New(frame_data_.color_attachment),
+                                                    depth_texture2, transient1);
+  ASSERT_TRUE(fb2);
+  ASSERT_EQ(RectangleCompositor::GetTransientImage(fb2), transient1);
+
+  auto cmd_buf = frame_data_.frame->cmds();
+  // The render pass expects swapchain-layout outputs to already be in `eColorAttachmentOptimal`.
+  cmd_buf->ImageBarrier(
+      output_image1, vk::ImageLayout::eUndefined, vk::ImageLayout::eColorAttachmentOptimal,
+      vk::PipelineStageFlagBits::eTopOfPipe, vk::AccessFlags(),
+      vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::AccessFlagBits::eColorAttachmentWrite);
+  ren_->SetColorConversionParams({glm::mat4(1), glm::vec4(0), glm::vec4(0)});
+
+  // Batch 1 writes white to every pixel of `transient1`, and so of `output_image1`.
+  Rectangle2D full_screen_rect(vec2(0, 0), vec2(kFramebufferWidth, kFramebufferHeight));
+  RectangleCompositor::ColorData white_data(vec4(1, 1, 1, 1), RectangleCompositor::Opacity::Opaque);
+  ren_->DrawBatch(cmd_buf, {full_screen_rect}, {default_texture_}, {white_data}, fb1);
+
+  // Batch 2 only covers 100x300 pixels. A missing dependency can leak pixels in either direction
+  // (Batch 1's white into Batch 2's output, or Batch 2's clear into Batch 1's output) only if the
+  // GPU overlaps the two batches, so these checks catch it only on GPUs that do;
+  // `ColorConversionRenderPassOrdersTransientImageAccesses` checks the dependencies on any GPU.
+  Rectangle2D partial_rect(vec2(0, 0), vec2(100, 300));
+  RectangleCompositor::ColorData green_data(vec4(0, 1, 0, 1), RectangleCompositor::Opacity::Opaque);
+  ren_->DrawBatch(cmd_buf, {partial_rect}, {default_texture_}, {green_data}, fb2);
+
+  auto bytes1 =
+      ReadbackFromImage(frame_data_.frame, output_image1, vk::ImageLayout::eColorAttachmentOptimal,
+                        vk::ImageLayout::eColorAttachmentOptimal);
+  auto bytes2 = ReadbackFromColorAttachment(frame_data_.frame,
+                                            frame_data_.color_attachment->swapchain_layout(),
+                                            vk::ImageLayout::eColorAttachmentOptimal);
+
+  const ColorHistogram<ColorBgra> histogram1(bytes1.data(), kNumFramebufferPixels);
+  EXPECT_EQ(1U, histogram1.size());
+  EXPECT_EQ(histogram1[kWhite], kNumFramebufferPixels);
+
+  constexpr uint32_t kPartialPixels = 100U * 300U;
+  const ColorHistogram<ColorBgra> histogram2(bytes2.data(), kNumFramebufferPixels);
+  EXPECT_EQ(2U, histogram2.size());
+  EXPECT_EQ(histogram2[kGreen], kPartialPixels);
+  EXPECT_EQ(histogram2[kBlack], kNumFramebufferPixels - kPartialPixels);
+}
+
+// Verifies that when the same color-conversion framebuffer is reused across batches (where
+// `transient_image` ends Batch 1 in `eShaderReadOnlyOptimal`), Batch 2's output contains only
+// Batch 2's own pixels. On every GPU, this guards the per-batch clear and verifies that a second
+// `BeginRenderPass()` accepts `transient_image` left in `eShaderReadOnlyOptimal` without a manual
+// barrier. A missing dependency leaks pixels only on GPUs that overlap back-to-back batches;
+// `ColorConversionRenderPassOrdersTransientImageAccesses` checks the dependencies on any GPU.
+VK_TEST_F(RectangleCompositorTest, ReusedColorConversionFramebufferDoesNotLeakPixels) {
+  frame_setup();
+
+  auto depth_texture = CreateDepthBuffer(escher().get(), frame_data_.color_attachment);
+  auto fb = CreateFramebuffer(depth_texture, /*apply_color_conversion=*/true);
+  ASSERT_TRUE(fb);
+  auto transient_image = RectangleCompositor::GetTransientImage(fb);
+  ASSERT_TRUE(transient_image);
+
+  ren_->SetColorConversionParams({glm::mat4(1), glm::vec4(0), glm::vec4(0)});
+  auto cmd_buf = frame_data_.frame->cmds();
+
+  // Batch 1: Full-screen red rectangle into `fb`.
+  Rectangle2D full_screen_rect(vec2(0, 0), vec2(kFramebufferWidth, kFramebufferHeight));
+  RectangleCompositor::ColorData red_data(vec4(1, 0, 0, 1), RectangleCompositor::Opacity::Opaque);
+  ren_->DrawBatch(cmd_buf, {full_screen_rect}, {default_texture_}, {red_data}, fb);
+  EXPECT_EQ(transient_image->layout(), vk::ImageLayout::eShaderReadOnlyOptimal);
+
+  // Batch 2: Smaller (100x300) blue rectangle into the same `fb`.
+  Rectangle2D partial_rect(vec2(0, 0), vec2(100, 300));
+  RectangleCompositor::ColorData blue_data(vec4(0, 0, 1, 1), RectangleCompositor::Opacity::Opaque);
+  ren_->DrawBatch(cmd_buf, {partial_rect}, {default_texture_}, {blue_data}, fb);
+  EXPECT_EQ(transient_image->layout(), vk::ImageLayout::eShaderReadOnlyOptimal);
+
+  auto bytes = ReadbackFromColorAttachment(frame_data_.frame,
+                                           frame_data_.color_attachment->swapchain_layout(),
+                                           vk::ImageLayout::eColorAttachmentOptimal);
+
+  constexpr uint32_t kPartialPixels = 100U * 300U;
+  const ColorHistogram<ColorBgra> histogram(bytes.data(), kNumFramebufferPixels);
+  EXPECT_EQ(2U, histogram.size());
+  EXPECT_EQ(histogram[kBlue], kPartialPixels);
+  EXPECT_EQ(histogram[kBlack], kNumFramebufferPixels - kPartialPixels);
+}
+
+// Checks the dependencies the color-conversion render pass declares, so that a regression fails on
+// any GPU, not only on GPUs that overlap back-to-back batches. Each batch's transition and clear of
+// the transient color image must wait for earlier batches' color writes and subpass 1
+// input-attachment reads of it; the depth attachment's transition and clear must wait for earlier
+// depth-test accesses; and subpass 1 must see subpass 0's writes to the transient image.
+VK_TEST_F(RectangleCompositorTest, ColorConversionRenderPassOrdersTransientImageAccesses) {
+  frame_setup();
+
+  auto depth_texture = CreateDepthBuffer(escher().get(), frame_data_.color_attachment);
+  auto fb = CreateFramebuffer(depth_texture, /*apply_color_conversion=*/true);
+  ASSERT_TRUE(fb);
+  const impl::RenderPass::CreateInfo& create_info = fb->render_pass()->create_info_for_test();
+
+  ASSERT_GT(create_info.attachments.size(), RectangleCompositor::kTransientTargetAttachmentIndex);
+  EXPECT_EQ(
+      create_info.attachments[RectangleCompositor::kTransientTargetAttachmentIndex].initialLayout,
+      vk::ImageLayout::eUndefined);
+
+  constexpr vk::PipelineStageFlags kColorOutputStage =
+      vk::PipelineStageFlagBits::eColorAttachmentOutput;
+  constexpr vk::PipelineStageFlags kDepthTestStages =
+      vk::PipelineStageFlagBits::eEarlyFragmentTests |
+      vk::PipelineStageFlagBits::eLateFragmentTests;
+
+  // `eFragmentShader` and `eInputAttachmentRead` are not required here: `eColorAttachmentOutput` in
+  // `srcStageMask` also covers the logically earlier `eFragmentShader` stage where earlier batches'
+  // input-attachment reads run, and a write after a read needs no `srcAccessMask` bit.
+  const vk::SubpassDependency* external_color_to_0 =
+      test::FindSubpassDependency(create_info, VK_SUBPASS_EXTERNAL, 0, kColorOutputStage);
+  ASSERT_TRUE(external_color_to_0);
+  EXPECT_TRUE(test::ContainsAll(external_color_to_0->srcStageMask, kColorOutputStage))
+      << vk::to_string(external_color_to_0->srcStageMask);
+  EXPECT_TRUE(test::ContainsAll(external_color_to_0->srcAccessMask,
+                                vk::AccessFlags(vk::AccessFlagBits::eColorAttachmentWrite)))
+      << vk::to_string(external_color_to_0->srcAccessMask);
+  EXPECT_TRUE(test::ContainsAll(
+      external_color_to_0->dstAccessMask,
+      vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite))
+      << vk::to_string(external_color_to_0->dstAccessMask);
+  // The depth attachment's synchronization is declared in its own dependency, separate from the
+  // color one.
+  EXPECT_FALSE(external_color_to_0->dstStageMask & kDepthTestStages)
+      << vk::to_string(external_color_to_0->dstStageMask);
+
+  const vk::SubpassDependency* external_depth_to_0 =
+      test::FindSubpassDependency(create_info, VK_SUBPASS_EXTERNAL, 0, kDepthTestStages);
+  ASSERT_TRUE(external_depth_to_0);
+  EXPECT_TRUE(test::ContainsAll(external_depth_to_0->srcStageMask, kDepthTestStages))
+      << vk::to_string(external_depth_to_0->srcStageMask);
+  EXPECT_TRUE(test::ContainsAll(external_depth_to_0->srcAccessMask,
+                                vk::AccessFlags(vk::AccessFlagBits::eDepthStencilAttachmentWrite)))
+      << vk::to_string(external_depth_to_0->srcAccessMask);
+  EXPECT_TRUE(test::ContainsAll(external_depth_to_0->dstAccessMask,
+                                vk::AccessFlagBits::eDepthStencilAttachmentRead |
+                                    vk::AccessFlagBits::eDepthStencilAttachmentWrite))
+      << vk::to_string(external_depth_to_0->dstAccessMask);
+  EXPECT_FALSE(external_depth_to_0->srcStageMask & kColorOutputStage)
+      << vk::to_string(external_depth_to_0->srcStageMask);
+
+  const vk::SubpassDependency* subpass_0_to_1 = test::FindSubpassDependency(create_info, 0, 1);
+  ASSERT_TRUE(subpass_0_to_1);
+  EXPECT_TRUE(
+      test::ContainsAll(subpass_0_to_1->srcStageMask,
+                        vk::PipelineStageFlags(vk::PipelineStageFlagBits::eColorAttachmentOutput)))
+      << vk::to_string(subpass_0_to_1->srcStageMask);
+  EXPECT_TRUE(test::ContainsAll(subpass_0_to_1->srcAccessMask,
+                                vk::AccessFlags(vk::AccessFlagBits::eColorAttachmentWrite)))
+      << vk::to_string(subpass_0_to_1->srcAccessMask);
+  EXPECT_TRUE(test::ContainsAll(subpass_0_to_1->dstStageMask,
+                                vk::PipelineStageFlags(vk::PipelineStageFlagBits::eFragmentShader)))
+      << vk::to_string(subpass_0_to_1->dstStageMask);
+  EXPECT_TRUE(test::ContainsAll(subpass_0_to_1->dstAccessMask,
+                                vk::AccessFlags(vk::AccessFlagBits::eInputAttachmentRead)))
+      << vk::to_string(subpass_0_to_1->dstAccessMask);
 }
 
 // Render a single full-screen renderable with a texture that has 4 colors but

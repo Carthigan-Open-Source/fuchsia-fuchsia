@@ -51,15 +51,44 @@ namespace escher {
 struct RenderPassInfo {
   enum OpFlagBits {
     // Clear the depth/stencil image before it is used in the render pass.
+    // Depth/stencil attachments that are not loaded (see `kLoadDepthStencilOp`)
+    // start in `eUndefined`, which accepts any prior layout and may discard
+    // pixels outside `render_area`; the render pass orders their layout
+    // transition and accesses after earlier same-queue depth/stencil writes
+    // and graphics-pipeline reads. Earlier transfer or compute accesses still
+    // need caller barriers.
     kClearDepthStencilOp = 1 << 0,
     // Use the existing contents of the depth/stencil image in the render pass.
+    // For formats with a depth component, the image must already be in the
+    // layout selected by `kOptimalDepthStencilLayoutOp` or
+    // `kDepthStencilReadOnlyLayoutOp` (`eGeneral` if neither is set), which
+    // must match the layout its first subpass uses (an explicit external
+    // dependency for another attachment replaces Vulkan's implicit external
+    // dependency, so nothing orders an initial layout transition for a loaded
+    // attachment), and the caller orders earlier writes to it. Loading is not
+    // supported for stencil-only formats (their contents are discarded).
     kLoadDepthStencilOp = 1 << 1,
     // Store the contents of the depth/stencil image when the render pass is
     // finished.
     kStoreDepthStencilOp = 1 << 2,
     // Use most efficient layout for blending fragments into color attachments.
-    // Does not apply to attachment images that have a swapchain_layout()
-    // specified.
+    // Does not apply to attachment images that have a `swapchain_layout()`
+    // specified. Non-loaded color attachments (`eClear` or `eDontCare`) start
+    // in `eUndefined`, which accepts any prior layout and may discard pixels
+    // outside `render_area`; the render pass orders their layout transition
+    // and color-attachment accesses after earlier same-queue color-attachment
+    // writes and graphics-pipeline reads (such as input-attachment or sampled
+    // reads). Earlier transfer or compute accesses still need caller barriers.
+    // Loaded color attachments (see `load_attachments`) must already be in
+    // `eColorAttachmentOptimal`, and the caller orders earlier writes to them.
+    // Loading a color attachment whose first use is as an input attachment is
+    // not supported with `kOptimalColorLayoutOp` (it sets `initialLayout` to
+    // `eColorAttachmentOptimal` while the subpass uses
+    // `eShaderReadOnlyOptimal`, with nothing ordering that transition); omit
+    // `kOptimalColorLayoutOp` to keep it in `eGeneral` throughout instead.
+    // Without `kOptimalColorLayoutOp`, color attachments use `eGeneral`
+    // throughout and must already be in `eGeneral` (only `eUndefined` accepts
+    // any prior layout); non-loaded ones get the same external dependency.
     kOptimalColorLayoutOp = 1 << 3,
     // Use most efficient for read/write depth/stencil attachment.
     kOptimalDepthStencilLayoutOp = 1 << 4,
@@ -124,8 +153,11 @@ struct RenderPassInfo {
   RenderPassInfo::OpFlags op_flags = 0;
 
   // Bits that describe the clear/load/store behavior for each of the images
-  // in |color_attachments|; the bit for a particular attachment index is given
-  // by "1u << index".
+  // in `color_attachments`; the bit for a particular attachment index is given
+  // by "1u << index". Any loaded attachment must start in the layout its first
+  // subpass uses, because an explicit external dependency for another
+  // attachment replaces Vulkan's implicit external dependency and leaves no
+  // dependency ordering an internal layout transition.
   uint32_t clear_attachments = 0;
   uint32_t load_attachments = 0;
   uint32_t store_attachments = 0;

@@ -700,19 +700,6 @@ VK_TEST_F(ShaderProgramTest, GeneratePipelines) {
                                                              vk::Filter::eNearest)
                               : TexturePtr();
 
-  // TODO(https://fxbug.dev/42151125): add support for setting an initial image layout (is there
-  // already a bug for this?  If not, add one).  Then, use this so we don't need
-  // to immediately set a barrier on the new color attachment.
-  // Alternately/additionally, note that we don't need to do this for the depth
-  // attachment (because we aren't loading it we can treat it as initially
-  // eUndefined)... there's no reason that we shouldn't be able to do this for
-  // the color attachment too.
-  cb->ImageBarrier(
-      color_attachment->image(), vk::ImageLayout::eUndefined,
-      vk::ImageLayout::eColorAttachmentOptimal, vk::PipelineStageFlagBits::eTopOfPipe,
-      vk::AccessFlags(), vk::PipelineStageFlagBits::eColorAttachmentOutput,
-      vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite);
-
   RenderPassInfo render_pass_info;
   render_pass_info.color_attachments[0] = color_attachment;
   render_pass_info.num_color_attachments = 1;

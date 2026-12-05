@@ -27,6 +27,9 @@
 
 #include <lib/syslog/cpp/macros.h>
 
+#include <utility>
+#include <vector>
+
 #include "src/ui/lib/escher/impl/vulkan_utils.h"
 #include "src/ui/lib/escher/resources/resource_recycler.h"
 #include "src/ui/lib/escher/util/bit_ops.h"
@@ -58,9 +61,9 @@ const RenderPassInfo::Subpass* GetPointerToFirstSubpass(const RenderPassInfo& in
   return info.subpasses.data();
 }
 
-// Helper function for constructor.  Return true if the attachment requires
-// an implicit layout transition (because it is a swapchain image or transient
-// attachment), and false otherwise.
+// Helper function for constructor.  Return true if the first subpass that uses
+// the attachment needs an explicit `VK_SUBPASS_EXTERNAL` dependency (the
+// attachment is a swapchain image or is not loaded), and false otherwise.
 bool FillColorAttachmentDescription(const RenderPassInfo& rpi,
                                     vk::AttachmentDescription* attachment_descriptions,
                                     uint32_t index) {
@@ -104,22 +107,34 @@ bool FillColorAttachmentDescription(const RenderPassInfo& rpi,
     desc.finalLayout = color_info.swapchain_layout;
     return true;
   } else if (rpi.op_flags & RenderPassInfo::kOptimalColorLayoutOp) {
-    desc.initialLayout = vk::ImageLayout::eColorAttachmentOptimal;
+    // A non-loaded attachment's prior contents are not needed, so accept any prior layout (for
+    // example, an intermediate attachment left in `eShaderReadOnlyOptimal` by a previous render
+    // pass). Returning `true` requests a `VK_SUBPASS_EXTERNAL` dependency, required so the
+    // implicit layout transition and clear wait for earlier color-attachment writes and
+    // graphics-pipeline reads (such as input-attachment reads) of the image. Its
+    // `eColorAttachmentOutput` source stage also covers those reads: a source stage mask includes
+    // every logically earlier stage, and a write after a read needs only an execution dependency.
+    const bool loaded = load_op == vk::AttachmentLoadOp::eLoad;
+    desc.initialLayout =
+        loaded ? vk::ImageLayout::eColorAttachmentOptimal : vk::ImageLayout::eUndefined;
     // This will be filled in later with the layout of the last subpass that
     // uses this attachment, in order to avoid an unnecessary transition at
     // the end of the render pass.
     desc.finalLayout = vk::ImageLayout::eUndefined;
-    return false;
+    return !loaded;
   } else {
     desc.initialLayout = vk::ImageLayout::eGeneral;
     desc.finalLayout = vk::ImageLayout::eGeneral;
-    return false;
+    // Keep `eGeneral` throughout so subpass references stay in `eGeneral`, while still requesting
+    // an external dependency for non-loaded attachments so clears and writes wait for earlier
+    // color-attachment accesses.
+    return load_op != vk::AttachmentLoadOp::eLoad;
   }
 }
 
-// Helper function for constructor.  Return true if the attachment requires
-// an implicit layout transition (because it is a swapchain image or transient
-// attachment), and false otherwise.
+// Helper function for constructor.  Return true if the first subpass that uses
+// the attachment needs an explicit `VK_SUBPASS_EXTERNAL` dependency (its
+// `initialLayout` is `eUndefined`), and false otherwise.
 bool FillDepthStencilAttachmentDescription(const RenderPassInfo& rpi,
                                            vk::AttachmentDescription* desc) {
   desc->flags = vk::AttachmentDescriptionFlags();
@@ -166,10 +181,10 @@ bool FillDepthStencilAttachmentDescription(const RenderPassInfo& rpi,
     layout = vk::ImageLayout::eDepthStencilReadOnlyOptimal;
   }
 
-  // Since the attachment is not being loaded, we make the render pass more
-  // more flexible regarding the attachments it will accept by setting the
-  // layout to eUndefined.  This should incur no additional
-  // performance cost.
+  // When the attachment is not loaded, make the render pass more flexible
+  // regarding the attachments it will accept by setting the initial layout to
+  // `eUndefined`. The layout choice itself costs nothing, but it makes this
+  // function request the external dependency described below.
   desc->initialLayout =
       desc->loadOp == vk::AttachmentLoadOp::eLoad ? layout : vk::ImageLayout::eUndefined;
 
@@ -181,7 +196,11 @@ bool FillDepthStencilAttachmentDescription(const RenderPassInfo& rpi,
   // |current_layout|).
   desc->finalLayout = layout;
 
-  return false;
+  // A non-loaded depth-stencil attachment starts in `eUndefined`, so its layout transition and
+  // clear write the image. Request an explicit `VK_SUBPASS_EXTERNAL` dependency so they wait for
+  // earlier same-queue depth-test reads and writes; the implicit dependency has an `eTopOfPipe`
+  // source stage, so it waits for nothing.
+  return desc->initialLayout == vk::ImageLayout::eUndefined;
 }
 
 // Find and return the vk::AttachmentReference that references the specified
@@ -503,14 +522,10 @@ RenderPass::RenderPass(ResourceRecycler* recycler, const RenderPassInfo& info)
           current_layout = vk::ImageLayout::eShaderReadOnlyOptimal;
         }
 
-        // If the attachment is first used as an input attachment, the initial
-        // layout should actually be vk::ImageLayout::eShaderReadOnlyOptimal.
-        if (!used &&
-            attachments[attachment].initialLayout == vk::ImageLayout::eColorAttachmentOptimal) {
-          attachments[attachment].initialLayout = current_layout;
-        }
-
         input->layout = current_layout;
+        // Makes the dependency into this subpass wait for, and make visible, earlier subpasses'
+        // writes before this subpass's fragment shader reads the input attachment.
+        input_attachment_read |= 1u << subpass;
       } else {
         FX_DCHECK(false) << "Unhandled attachment usage.";
       }
@@ -565,9 +580,10 @@ RenderPass::RenderPass(ResourceRecycler* recycler, const RenderPassInfo& info)
   // vs. sampled as a texture.  Revisit this at some point to decide whether we
   // can be more efficient (perhaps this can be addressed as part of the future
   // "frame graph" design).
+  // Note that any explicit `VK_SUBPASS_EXTERNAL` dependency targeting a subpass replaces Vulkan's
+  // implicit external dependency for every attachment first used in that subpass.
   ForEachBitIndex(
-      external_color_dependencies | external_depth_dependencies | external_input_dependencies,
-      [&](uint32_t subpass_index) {
+      external_color_dependencies | external_input_dependencies, [&](uint32_t subpass_index) {
         vk_subpass_dependencies.emplace_back();
         auto& dep = vk_subpass_dependencies.back();
         dep.srcSubpass = VK_SUBPASS_EXTERNAL;
@@ -581,16 +597,6 @@ RenderPass::RenderPass(ResourceRecycler* recycler, const RenderPassInfo& info)
               vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite;
         }
 
-        if (external_depth_dependencies & (1u << subpass_index)) {
-          dep.srcStageMask |= vk::PipelineStageFlagBits::eEarlyFragmentTests |
-                              vk::PipelineStageFlagBits::eLateFragmentTests;
-          dep.dstStageMask |= vk::PipelineStageFlagBits::eEarlyFragmentTests |
-                              vk::PipelineStageFlagBits::eLateFragmentTests;
-          dep.srcAccessMask |= vk::AccessFlagBits::eDepthStencilAttachmentWrite;
-          dep.dstAccessMask |= vk::AccessFlagBits::eDepthStencilAttachmentWrite |
-                               vk::AccessFlagBits::eDepthStencilAttachmentRead;
-        }
-
         if (external_input_dependencies & (1u << subpass_index)) {
           dep.srcStageMask |= vk::PipelineStageFlagBits::eColorAttachmentOutput;
           dep.dstStageMask |= vk::PipelineStageFlagBits::eFragmentShader;
@@ -599,6 +605,29 @@ RenderPass::RenderPass(ResourceRecycler* recycler, const RenderPassInfo& info)
           dep.dstAccessMask |= vk::AccessFlagBits::eInputAttachmentRead;
         }
       });
+
+  // Non-loaded depth-stencil attachments get their own external dependency, which orders this
+  // pass's layout transition, clear, and depth tests after all earlier same-queue depth-test work,
+  // independent of which color attachments that work targeted.
+  //
+  // Performance note: Vulkan specifies that an attachment's automatic layout transition away from
+  // `initialLayout` happens after the availability operations of every external dependency into
+  // its first subpass, so when a color or input dependency targets the same subpass, a depth
+  // attachment starting in `eUndefined` still waits through that transition for earlier
+  // color-attachment output.
+  ForEachBitIndex(external_depth_dependencies, [&](uint32_t subpass_index) {
+    vk_subpass_dependencies.emplace_back();
+    auto& dep = vk_subpass_dependencies.back();
+    dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+    dep.dstSubpass = subpass_index;
+    dep.srcStageMask =
+        vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests;
+    dep.dstStageMask =
+        vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests;
+    dep.srcAccessMask = vk::AccessFlagBits::eDepthStencilAttachmentWrite;
+    dep.dstAccessMask = vk::AccessFlagBits::eDepthStencilAttachmentWrite |
+                        vk::AccessFlagBits::eDepthStencilAttachmentRead;
+  });
 
   // We previously identified subpasses where an input attachment depends on
   // color/depth data generated by a previous subpass.  For each of these, we
@@ -736,6 +765,9 @@ RenderPass::RenderPass(ResourceRecycler* recycler, const RenderPassInfo& info)
   render_pass_create_info.pDependencies =
       vk_subpass_dependencies.empty() ? nullptr : vk_subpass_dependencies.data();
   render_pass_ = ESCHER_CHECKED_VK_RESULT(vk_device().createRenderPass(render_pass_create_info));
+
+  create_info_.attachments.assign(attachments, attachments + num_attachments);
+  create_info_.dependencies = std::move(vk_subpass_dependencies);
 }
 
 bool RenderPass::SubpassHasDepth(uint32_t subpass) const {

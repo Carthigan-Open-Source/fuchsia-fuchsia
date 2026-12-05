@@ -26,6 +26,8 @@
 #ifndef SRC_UI_LIB_ESCHER_THIRD_PARTY_GRANITE_VK_RENDER_PASS_H_
 #define SRC_UI_LIB_ESCHER_THIRD_PARTY_GRANITE_VK_RENDER_PASS_H_
 
+#include <vector>
+
 #include "src/ui/lib/escher/forward_declarations.h"
 #include "src/ui/lib/escher/resources/resource.h"
 #include "src/ui/lib/escher/vk/vulkan_limits.h"
@@ -103,6 +105,16 @@ class RenderPass : public Resource {
   bool SubpassHasDepth(uint32_t subpass_index) const;
   bool SubpassHasStencil(uint32_t subpass_index) const;
 
+  // The attachment descriptions and subpass dependencies that were passed to
+  // `vkCreateRenderPass()`. Kept so tests can check the layouts and synchronization that the render
+  // pass declares; a render pass is created once per `RenderPassCache` miss, so the copy adds no
+  // per-frame work.
+  struct CreateInfo {
+    std::vector<vk::AttachmentDescription> attachments;
+    std::vector<vk::SubpassDependency> dependencies;
+  };
+  const CreateInfo& create_info_for_test() const { return create_info_; }
+
  private:
   vk::RenderPass render_pass_;
   uint32_t num_color_attachments_ = 0;
@@ -114,6 +126,8 @@ class RenderPass : public Resource {
   vk::ImageLayout depth_stencil_final_layout_;
 
   std::vector<SubpassInfo> subpasses_;
+
+  CreateInfo create_info_;
 };
 
 // Inline method definitions.

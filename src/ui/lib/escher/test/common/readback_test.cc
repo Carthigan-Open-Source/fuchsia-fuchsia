@@ -94,14 +94,26 @@ ReadbackTest::FrameData ReadbackTest::NewFrame(vk::ImageLayout framebuffer_layou
 std::vector<uint8_t> ReadbackTest::ReadbackFromColorAttachment(const FramePtr& frame,
                                                                vk::ImageLayout current_image_layout,
                                                                vk::ImageLayout final_image_layout) {
+  return ReadbackFromImage(frame, color_attachment_, current_image_layout, final_image_layout);
+}
+
+std::vector<uint8_t> ReadbackTest::ReadbackFromImage(const FramePtr& frame, const ImagePtr& image,
+                                                     vk::ImageLayout current_image_layout,
+                                                     vk::ImageLayout final_image_layout) {
+  // The copy and `readback_buffer_` are sized for the color attachment that `SetUp()` creates.
+  FX_CHECK(image);
+  FX_CHECK(image->format() == kColorFormat);
+  FX_CHECK(image->width() == kFramebufferWidth);
+  FX_CHECK(image->height() == kFramebufferHeight);
+
   CommandBuffer* cb = frame->cmds();
 
   cb->KeepAlive(readback_buffer_);
-  cb->KeepAlive(color_attachment_);
+  cb->KeepAlive(image);
 
-  // Allow previous cmds to finish modifying the color attachment.  Also,
+  // Allow previous cmds to finish modifying the image.  Also,
   // transition to eTransferSrcOptimal before copying the bytes.
-  cb->ImageBarrier(color_attachment_, current_image_layout, vk::ImageLayout::eTransferSrcOptimal,
+  cb->ImageBarrier(image, current_image_layout, vk::ImageLayout::eTransferSrcOptimal,
                    vk::PipelineStageFlagBits::eAllCommands,
                    vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eTransferWrite,
                    vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferRead);
@@ -115,12 +127,12 @@ std::vector<uint8_t> ReadbackTest::ReadbackFromColorAttachment(const FramePtr& f
   readback_cmd.imageExtent.width = kFramebufferWidth;
   readback_cmd.imageExtent.height = kFramebufferHeight;
   readback_cmd.imageExtent.depth = 1;
-  cb->vk().copyImageToBuffer(color_attachment_->vk(), vk::ImageLayout::eTransferSrcOptimal,
+  cb->vk().copyImageToBuffer(image->vk(), vk::ImageLayout::eTransferSrcOptimal,
                              readback_buffer_->vk(), 1, &readback_cmd);
 
   // Since we call waitIdle() below, this is not about synchronization, only
   // changing to the image layout requested by the caller.
-  cb->ImageBarrier(color_attachment_, vk::ImageLayout::eTransferSrcOptimal, final_image_layout,
+  cb->ImageBarrier(image, vk::ImageLayout::eTransferSrcOptimal, final_image_layout,
                    vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferRead,
                    vk::PipelineStageFlagBits::eAllCommands,
                    vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eTransferRead |

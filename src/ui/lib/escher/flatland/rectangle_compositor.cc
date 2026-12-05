@@ -370,13 +370,14 @@ void RectangleCompositor::DrawBatch(CommandBuffer* cmd_buf, std::span<const Rect
     TraverseBatch(cmd_buf, bounds, standard_program_, rectangles, textures, color_data);
     cmd_buf->EndRenderPass();
   } else {
-    const auto& transient_image =
-        render_pass_info.color_attachments[kTransientTargetAttachmentIndex]->image();
-    if (transient_image->layout() != vk::ImageLayout::eColorAttachmentOptimal) {
-      cmd_buf->impl()->TransitionImageLayout(transient_image, vk::ImageLayout::eUndefined,
-                                             vk::ImageLayout::eColorAttachmentOptimal);
-    }
-
+    // This batch's synchronization for the transient image (`kTransientTargetAttachmentIndex`)
+    // lives in the render pass rather than in a barrier here. The image is cleared from
+    // `eUndefined`, so the render pass's `VK_SUBPASS_EXTERNAL` dependency orders this batch's
+    // layout transition and clear after earlier color writes, and after an earlier batch's
+    // subpass 1 input-attachment reads of a shared transient image. Today the image is a regular
+    // image rather than a Vulkan transient attachment (https://fxbug.dev/42176127), so
+    // `FillColorAttachmentDescription()` requests that dependency in its non-loaded
+    // `kOptimalColorLayoutOp` branch; its `is_transient` branch requests the same dependency.
     cmd_buf->BeginRenderPass(framebuffer);
     TraverseBatch(cmd_buf, bounds, standard_program_, rectangles, textures, color_data);
     cmd_buf->NextSubpass();

@@ -66,7 +66,9 @@ class RectangleCompositor {
 
   // Creates a 2-subpass Framebuffer for color conversion. If |transient_image| is provided, it is
   // reused as the intermediate color attachment for the first subpass; if null, a new transient
-  // image matching |output_image_view| is allocated.
+  // image matching |output_image_view| is allocated. Framebuffers sharing a transient image may be
+  // drawn back to back on the same queue without extra barriers, and the transient image is
+  // cleared at the start of every batch.
   impl::FramebufferPtr CreateColorConversionFramebuffer(ImageViewPtr output_image_view,
                                                         TexturePtr depth_texture,
                                                         ImagePtr transient_image = nullptr);

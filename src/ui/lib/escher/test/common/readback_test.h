@@ -51,6 +51,12 @@ class ReadbackTest : public ::testing::Test {
                                                    vk::ImageLayout current_image_layout,
                                                    vk::ImageLayout final_image_layout);
 
+  // Same as `ReadbackFromColorAttachment()`, but reads back `image`, which must have the color
+  // attachment's format and size.
+  std::vector<uint8_t> ReadbackFromImage(const FramePtr& frame, const ImagePtr& image,
+                                         vk::ImageLayout current_image_layout,
+                                         vk::ImageLayout final_image_layout);
+
   const EscherWeakPtr& escher() const { return escher_; }
 
   // |::testing::Test|
