@@ -5403,7 +5403,14 @@ impl MemoryManager {
 
         // Hold the lock throughout the operation to uphold memory manager's invariants.
         // See mm/README.md.
-        let (private_anonymous, target_state, dumpable, has_lazy_mappings, has_aio_contexts) = {
+        let (
+            private_anonymous,
+            target_state,
+            dumpable,
+            has_lazy_mappings,
+            has_aio_contexts,
+            cached_stats,
+        ) = {
             let state = source_mm.state.write();
             debug_assert_eq!(source_mm.mapping_context.user_vmar_info, user_vmar_info);
 
@@ -5542,7 +5549,21 @@ impl MemoryManager {
                 forkable_state: state.forkable_state.clone(),
             };
             let dumpable = source_mm.dumpable.load();
-            (private_anonymous, target_state, dumpable, has_lazy_mappings, has_aio_contexts)
+            // Read the parent's entry under the state lock, which changes that invalidate it also
+            // hold, so the seed cannot include such a change made after the mappings were copied.
+            let cached_stats = seed_child_cached_stats(
+                *source_mm.cached_stats.lock(),
+                target_state.mappings.total_usage,
+                zx::MonotonicInstant::get(),
+            );
+            (
+                private_anonymous,
+                target_state,
+                dumpable,
+                has_lazy_mappings,
+                has_aio_contexts,
+                cached_stats,
+            )
         };
 
         let target = Arc::new(MemoryManager {
@@ -5556,7 +5577,7 @@ impl MemoryManager {
             ),
             inflight_vmspliced_payloads: Default::default(),
             drop_notifier: DropNotifier::default(),
-            cached_stats: LockDepMutex::default(),
+            cached_stats: LockDepMutex::new(cached_stats),
             membarrier_registrations: Default::default(),
             cached_stats_invalidations: LockGuarded::new(AtomicU64::new(0)),
             has_lazy_mappings,
@@ -6554,7 +6575,9 @@ impl MemoryManager {
     ///
     /// Computing resident stats requires an expensive Zircon `ZX_INFO_VMAR_MAPS` walk, so results
     /// are cached in `self.cached_stats`. `cache_mode` sets how old a cached entry may be; see
-    /// [`StatsCacheMode`]. When returning cached stats:
+    /// [`StatsCacheMode`]. A large forked child starts with its parent's entry, which only other
+    /// readers of `/proc/<pid>/{stat,status}` use (see `seed_child_cached_stats`). When returning
+    /// cached stats:
     /// - `vm_size` and `vm_stack` are always exact (`O(1)` from `Mappings::{total_usage,
     ///   stack_usage}`), and so is `vm_lck` (from `Mappings::locked_usage`).
     /// - `MAP_POPULATE` (when `!prot_flags.is_empty()`, since `PROT_NONE` does not populate
@@ -6926,6 +6949,42 @@ const STATS_CACHE_TTL: zx::MonotonicDuration = zx::MonotonicDuration::from_secon
 /// walk on most polls. Resident stats in those files can be this stale, since page faults do not
 /// invalidate the cache.
 const OTHER_READER_STATS_CACHE_TTL: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(30);
+
+// `seed_child_cached_stats` relies on an entry older than `STATS_CACHE_TTL` still being usable
+// under `OTHER_READER_STATS_CACHE_TTL`, which needs the latter to be strictly longer.
+const _: () = assert!(STATS_CACHE_TTL.into_nanos() < OTHER_READER_STATS_CACHE_TTL.into_nanos());
+
+/// Minimum child address-space size (`vm_size`, including reservations) for seeding the child's
+/// `cached_stats` from its parent on fork. Children of large runtime processes are well above it
+/// and are often read by other processes right after fork, while most native fork children are
+/// below it and get exact first reads.
+const MIN_FORK_SEED_TOTAL_USAGE: usize = 1 << 30;
+
+/// Returns the `cached_stats` entry that a forked child with `child_total_usage` bytes of mappings
+/// starts with, given its parent's entry.
+///
+/// The seed's timestamp is at least `STATS_CACHE_TTL` before `now`, so the child's own reads and
+/// `/proc/<pid>/{statm,smaps_rollup}` ignore it. Other readers of `/proc/<pid>/{stat,status}` use
+/// it no longer than they would use the parent's entry. Until it expires or is replaced, they see
+/// the parent's resident stats instead of the child's.
+fn seed_child_cached_stats(
+    parent: Option<(zx::MonotonicInstant, MemoryStats)>,
+    child_total_usage: usize,
+    now: zx::MonotonicInstant,
+) -> Option<(zx::MonotonicInstant, MemoryStats)> {
+    if child_total_usage < MIN_FORK_SEED_TOTAL_USAGE {
+        return None;
+    }
+    let (timestamp, mut stats) = parent?;
+    // `get_stats` would never use an entry that is expired for every reader, or that has more
+    // resident memory than the child has mappings.
+    if now - timestamp >= OTHER_READER_STATS_CACHE_TTL || stats.vm_rss > child_total_usage {
+        return None;
+    }
+    // Memory locks are not inherited across fork.
+    stats.rss_locked = 0;
+    Some((timestamp.min(now - STATS_CACHE_TTL), stats))
+}
 
 /// How old a `cached_stats` entry `MemoryManager::get_stats` may return. A read is a self-read
 /// when the reader shares the address space, and otherwise comes from another process or a
@@ -10679,6 +10738,81 @@ mod tests {
         )
         .await;
     }
+
+    #[::fuchsia::test]
+    fn test_seed_child_cached_stats() {
+        let now = zx::MonotonicInstant::get();
+        let large = MIN_FORK_SEED_TOTAL_USAGE;
+        let stats = MemoryStats { vm_rss: 4096, rss_locked: 4096, ..Default::default() };
+
+        // Small children and parents without an entry are not seeded.
+        assert!(seed_child_cached_stats(Some((now, stats)), large - 1, now).is_none());
+        assert!(seed_child_cached_stats(None, large, now).is_none());
+        // Nor are entries that `get_stats` would not use.
+        let expired = now - OTHER_READER_STATS_CACHE_TTL;
+        assert!(seed_child_cached_stats(Some((expired, stats)), large, now).is_none());
+        let too_resident = MemoryStats { vm_rss: large + 1, ..stats };
+        assert!(seed_child_cached_stats(Some((now, too_resident)), large, now).is_none());
+
+        // A fresh entry is backdated past the self-read TTL, without locked memory.
+        let (timestamp, seeded) = seed_child_cached_stats(Some((now, stats)), large, now).unwrap();
+        assert_eq!(timestamp, now - STATS_CACHE_TTL);
+        assert_eq!((seeded.vm_rss, seeded.rss_locked), (4096, 0));
+        // An entry older than the backdating target keeps its timestamp, so fork chains cannot
+        // extend it.
+        let older = now - STATS_CACHE_TTL - zx::MonotonicDuration::from_seconds(1);
+        let (timestamp, _) = seed_child_cached_stats(Some((older, stats)), large, now).unwrap();
+        assert_eq!(timestamp, older);
+    }
+
+    #[::fuchsia::test]
+    async fn test_snapshot_of_seeds_cached_stats_for_other_readers() {
+        spawn_kernel_with_features_and_run(
+            async |current_task| {
+                let page_size = *PAGE_SIZE as usize;
+                let mm = current_task.mm().unwrap();
+                let addr = map_memory(&current_task, UserAddress::default(), 2 * *PAGE_SIZE);
+                current_task.write_memory(addr, &[7u8; 8]).unwrap();
+                let parent_stats = MemoryStats {
+                    vm_rss: 2 * page_size,
+                    rss_locked: page_size,
+                    ..Default::default()
+                };
+                *mm.cached_stats.lock() = Some((zx::MonotonicInstant::get(), parent_stats));
+
+                let small_child = current_task.clone_task_for_test(0, None);
+                assert!(small_child.mm().unwrap().cached_stats.lock().is_none());
+
+                let _reservation = mm
+                    .map_anonymous(
+                        DesiredAddress::Any,
+                        MIN_FORK_SEED_TOTAL_USAGE,
+                        ProtectionFlags::empty(),
+                        MappingOptions::ANONYMOUS,
+                        MappingName::None,
+                    )
+                    .unwrap();
+                let large_child = current_task.clone_task_for_test(0, None);
+                let child_mm = large_child.mm().unwrap();
+
+                // Other processes reading `/proc/<pid>/{stat,status}` get the parent's resident
+                // stats.
+                let other_stats =
+                    child_mm.get_stats(&current_task, StatsCacheMode::AllowStaleForOthers);
+                assert_eq!(other_stats.vm_rss, 2 * page_size);
+                // Memory locks are not inherited, so the seed drops `rss_locked` and stays usable.
+                assert_eq!(other_stats.rss_locked, 0);
+
+                // The child itself gets live stats. Its forked mappings are not yet in its VMAR.
+                let self_stats =
+                    child_mm.get_stats(&large_child, StatsCacheMode::AllowStaleForOthers);
+                assert_eq!(self_stats.vm_rss, 0);
+            },
+            KernelFeatures { cached_zx_map_info_bytes: 4096, ..Default::default() },
+        )
+        .await;
+    }
+
     #[::fuchsia::test]
     async fn test_get_stats_without_map_info_cache() {
         use crate::task::KernelFeatures;
