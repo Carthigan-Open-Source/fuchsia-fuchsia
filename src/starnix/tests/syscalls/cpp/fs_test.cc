@@ -25,6 +25,7 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -34,6 +35,8 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -1548,6 +1551,60 @@ TEST_P(FsMountTest, ChownOnSGIDFileDropsSGIDBit) {
   });
 
   EXPECT_TRUE(helper.WaitForChildren());
+}
+
+// Verify that no-op `fchown()` (all combinations of `-1` and current UID/GID) and same-mode
+// `fchmod()` advance `st_ctim`.
+// Regression test for https://fxbug.dev/591938580.
+TEST_P(FsMountTest, NoOpChownAndChmodUpdateCtime) {
+  std::string path = files::JoinPath(mount_path_, "noop_ctime_file");
+  fbl::unique_fd fd(open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0644));
+  ASSERT_TRUE(fd.is_valid()) << "open: " << std::strerror(errno);
+
+  auto wait_for_ctime_tick = [](const struct timespec &prev) {
+    struct timespec now{};
+    for (int i = 0; i < 1000; ++i) {
+      ASSERT_THAT(clock_gettime(CLOCK_REALTIME_COARSE, &now), SyscallSucceeds());
+      if (std::tie(now.tv_sec, now.tv_nsec) > std::tie(prev.tv_sec, prev.tv_nsec)) {
+        return;
+      }
+      struct timespec req = {.tv_sec = 0, .tv_nsec = 1'000'000};
+      struct timespec rem{};
+      while (nanosleep(&req, &rem) == -1) {
+        ASSERT_EQ(errno, EINTR);
+        req = rem;
+      }
+    }
+    FAIL() << "CLOCK_REALTIME_COARSE did not advance past previous ctime";
+  };
+
+  struct stat prev{};
+  ASSERT_THAT(fstat(fd.get(), &prev), SyscallSucceeds());
+
+  auto expect_ctime_advances = [&](auto op) {
+    ASSERT_NO_FATAL_FAILURE(wait_for_ctime_tick(prev.st_ctim));
+    ASSERT_THAT(op(), SyscallSucceeds());
+    struct stat after{};
+    ASSERT_THAT(fstat(fd.get(), &after), SyscallSucceeds());
+    EXPECT_GT(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+              std::tie(prev.st_ctim.tv_sec, prev.st_ctim.tv_nsec));
+    prev = after;
+  };
+
+  const std::pair<uid_t, gid_t> noop_chown_cases[] = {
+      {static_cast<uid_t>(-1), static_cast<gid_t>(-1)},
+      {prev.st_uid, static_cast<gid_t>(-1)},
+      {static_cast<uid_t>(-1), prev.st_gid},
+      {prev.st_uid, prev.st_gid},
+  };
+  for (const auto [uid, gid] : noop_chown_cases) {
+    SCOPED_TRACE(fxl::StringPrintf("fchown(%d, %d)", static_cast<int>(uid), static_cast<int>(gid)));
+    ASSERT_NO_FATAL_FAILURE(expect_ctime_advances([&] { return fchown(fd.get(), uid, gid); }));
+  }
+
+  SCOPED_TRACE("fchmod(same_mode)");
+  ASSERT_NO_FATAL_FAILURE(expect_ctime_advances(
+      [&] { return fchmod(fd.get(), prev.st_mode & static_cast<mode_t>(07777)); }));
 }
 
 TEST_P(FsMountTest, OpenWithTruncAndCreatOnReadOnlyFsReturnsEROFS) {

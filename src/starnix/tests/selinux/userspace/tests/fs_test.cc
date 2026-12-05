@@ -12,6 +12,8 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include <utility>
+
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 #include <linux/capability.h>
@@ -331,6 +333,90 @@ TEST(FsTest, WriteAllowedWithoutSetattrClearsPrivileges) {
   EXPECT_EQ(file_stat.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID), 0u);
   EXPECT_THAT(fgetxattr(test_file.fd(), "security.capability", nullptr, 0),
               SyscallFailsWithErrno(ENODATA));
+}
+
+// Verify that `fchown(fd, -1, -1)` by an unprivileged non-owner on a non-SUID/SGID file requires
+// `file { write }` (not `file { setattr }`), preserving `security.capability` when denied and
+// clearing it when allowed.
+// Regression test for https://fxbug.dev/591938580.
+TEST(FsTest, ChownNoOpRequiresWriteAndPreservesCapabilities) {
+  auto test_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(test_file.is_valid());
+  ASSERT_THAT(fchown(test_file.fd(), 1, 1), SyscallSucceeds());
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(test_file.name(), 1ULL << CAP_NET_RAW),
+              SyscallSucceeds());
+
+  test_helper::UnsetCapability(CAP_CHOWN);
+  auto restore_chown = fit::defer([] { test_helper::SetCapabilityEffective(CAP_CHOWN); });
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_test_setattr_only_t:s0", [&] {
+    EXPECT_THAT(fchown(test_file.fd(), -1, -1), SyscallFailsWithErrno(EACCES));
+  }));
+  EXPECT_THAT(fgetxattr(test_file.fd(), "security.capability", nullptr, 0), SyscallSucceeds());
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&] {
+    EXPECT_THAT(fchown(test_file.fd(), -1, -1), SyscallSucceeds());
+  }));
+  EXPECT_THAT(fgetxattr(test_file.fd(), "security.capability", nullptr, 0),
+              SyscallFailsWithErrno(ENODATA));
+}
+
+// Verify that same-UID/GID `fchown()` (both fields and each field individually) by an unprivileged
+// owner on a non-SUID/SGID file requires `file { setattr }` (not `file { write }`), preserving
+// `security.capability` when denied and clearing it when allowed.
+// Regression test for https://fxbug.dev/591938580.
+TEST(FsTest, ChownSameOwnerRequiresSetattrAndPreservesCapabilities) {
+  auto test_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(test_file.is_valid());
+  struct stat st{};
+  ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
+
+  test_helper::UnsetCapability(CAP_CHOWN);
+  auto restore_chown = fit::defer([] { test_helper::SetCapabilityEffective(CAP_CHOWN); });
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  const std::pair<uid_t, gid_t> kSameOwnerCases[] = {
+      {st.st_uid, st.st_gid},
+      {st.st_uid, static_cast<gid_t>(-1)},
+      {static_cast<uid_t>(-1), st.st_gid},
+  };
+  for (const auto [uid, gid] : kSameOwnerCases) {
+    ASSERT_THAT(test_helper::SetFileCapabilitiesV2(test_file.name(), 1ULL << CAP_NET_RAW),
+                SyscallSucceeds());
+
+    EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&] {
+      EXPECT_THAT(fchown(test_file.fd(), uid, gid), SyscallFailsWithErrno(EACCES));
+    }));
+    EXPECT_THAT(fgetxattr(test_file.fd(), "security.capability", nullptr, 0), SyscallSucceeds());
+
+    EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_test_setattr_only_t:s0", [&] {
+      EXPECT_THAT(fchown(test_file.fd(), uid, gid), SyscallSucceeds());
+    }));
+    EXPECT_THAT(fgetxattr(test_file.fd(), "security.capability", nullptr, 0),
+                SyscallFailsWithErrno(ENODATA));
+  }
+}
+
+// Verify that `fchmod()` to the file's existing mode still enforces `file { setattr }`.
+// Regression test for https://fxbug.dev/591938580.
+TEST(FsTest, ChmodSameModeRequiresSetattr) {
+  auto test_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(test_file.is_valid());
+  struct stat st{};
+  ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
+  const mode_t mode = st.st_mode & static_cast<mode_t>(07777);
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&] {
+    EXPECT_THAT(fchmod(test_file.fd(), mode), SyscallFailsWithErrno(EACCES));
+  }));
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_test_setattr_only_t:s0", [&] {
+    EXPECT_THAT(fchmod(test_file.fd(), mode), SyscallSucceeds());
+  }));
 }
 
 // Verify that renaming a directory across parent directories checks `reparent` on the moving

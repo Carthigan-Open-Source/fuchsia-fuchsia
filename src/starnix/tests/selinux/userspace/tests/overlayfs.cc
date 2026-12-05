@@ -538,4 +538,95 @@ TEST_F(OverlayFsTest, FtruncateDeniedIfMounterLacksWrite) {
   EXPECT_NE(st.st_mode & S_ISGID, 0u);
 }
 
+// Verify that no-op `chown()` (`(-1, -1)` and same UID/GID) on a lower file carrying
+// `security.capability` is denied before copy-up or capability stripping when the caller lacks
+// `file { write }` and `file { setattr }`.
+// Regression test for https://fxbug.dev/591938580.
+TEST_F(OverlayFsTest, ChownNoOpDeniedBeforeCopyUp) {
+  ASSERT_TRUE(files::WriteFile(lower_ + "/file", "lower_data"));
+  ASSERT_THAT(chmod((lower_ + "/file").c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(lower_ + "/file", 1ULL << CAP_NET_RAW),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      SetLabel(lower_ + "/file", "test_u:object_r:test_overlayfs_caller_read_only_file_t:s0"),
+      SyscallResultIsOk());
+
+  struct stat lower_st{};
+  ASSERT_THAT(stat((lower_ + "/file").c_str(), &lower_st), SyscallSucceeds());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
+    EXPECT_THAT(chown((overlay_ + "/file").c_str(), -1, -1), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(chown((overlay_ + "/file").c_str(), lower_st.st_uid, lower_st.st_gid),
+                SyscallFailsWithErrno(EACCES));
+  }));
+
+  EXPECT_FALSE(files::IsFile(upper_ + "/file"));
+  EXPECT_THAT(getxattr((lower_ + "/file").c_str(), "security.capability", nullptr, 0),
+              SyscallSucceeds());
+}
+
+// Verify that no-op `chown()` on an upper file enforces the mounter's `file { setattr }` (for
+// same-UID/GID `chown`) and `file { write }` (for `chown(-1, -1)`) checks even when the file has
+// no `security.capability`.
+// Regression test for https://fxbug.dev/591938580.
+TEST_F(OverlayFsTest, ChownNoOpEnforcesMounterAccessOnUpper) {
+  ASSERT_TRUE(files::WriteFile(upper_ + "/no_setattr", "upper_data"));
+  ASSERT_THAT(SetLabel(upper_ + "/no_setattr",
+                       "test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0"),
+              SyscallResultIsOk());
+  ASSERT_TRUE(files::WriteFile(upper_ + "/no_write", "upper_data"));
+  ASSERT_THAT(SetLabel(upper_ + "/no_write",
+                       "test_u:object_r:test_overlayfs_mounter_append_only_file_t:s0"),
+              SyscallResultIsOk());
+
+  struct stat no_setattr_st{};
+  ASSERT_THAT(stat((upper_ + "/no_setattr").c_str(), &no_setattr_st), SyscallSucceeds());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
+    EXPECT_THAT(
+        chown((overlay_ + "/no_setattr").c_str(), no_setattr_st.st_uid, no_setattr_st.st_gid),
+        SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(chown((overlay_ + "/no_write").c_str(), -1, -1), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+// Verify that `chown()` on an upper file carrying `security.capability` fails with `EPERM` when
+// the mounter lacks SELinux `capability { setfcap }`, leaving both ownership and
+// `security.capability` unchanged.
+// Regression test for https://fxbug.dev/591938580.
+TEST_F(OverlayFsTest, ChownUpperWithCapsDeniedIfMounterLacksSetfcap) {
+  ASSERT_TRUE(files::WriteFile(upper_ + "/file", "upper_data"));
+  ASSERT_THAT(chown((upper_ + "/file").c_str(), 0, 1), SyscallSucceeds());
+  ASSERT_THAT(chmod((upper_ + "/file").c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(upper_ + "/file", 1ULL << CAP_NET_RAW),
+              SyscallSucceeds());
+  ASSERT_THAT(SetLabel(upper_ + "/file", "test_u:object_r:test_overlayfs_file_t:s0"),
+              SyscallResultIsOk());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_NO_FATAL_FAILURE(MountWith("test_u:test_r:test_overlayfs_mounter_no_setfcap_t:s0"));
+
+  // Caller (uid 0, gid 0) owns the file and belongs to gid 0, so changing the group to 0 does not
+  // require `CAP_CHOWN`, isolating the mounter `capability { setfcap }` check during privilege
+  // revocation.
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
+    EXPECT_THAT(chown((overlay_ + "/file").c_str(), -1, 0), SyscallFailsWithErrno(EPERM));
+  }));
+
+  for (const std::string& base : {overlay_, upper_}) {
+    std::string path = base + "/file";
+    struct stat st{};
+    ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_uid, 0u);
+    EXPECT_EQ(st.st_gid, 1u);
+    EXPECT_THAT(getxattr(path.c_str(), "security.capability", nullptr, 0), SyscallSucceeds());
+  }
+}
+
 }  // namespace

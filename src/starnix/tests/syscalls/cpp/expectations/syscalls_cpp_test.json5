@@ -163,6 +163,11 @@
                 // TODO(https://fxbug.dev/588509211): Netstack/Starnix currently support
                 // SO_ATTACH_FILTER only on AF_PACKET sockets.
                 "SocketAttachFilter/SocketAttachFilterTest.AttachValidFilter/*",
+
+                // TODO(https://fxbug.dev/591938580): Update `ctime` on no-op `chown`/`chmod` and
+                // revoke privileges before committing ownership changes.
+                "*/FsMountTest.NoOpChownAndChmodUpdateCtime/*",
+                "OverlayFsAccessTest.ChownUpperWithCapsFailsWhenMounterLacksCapSetfcap",
             ],
         },
     ],

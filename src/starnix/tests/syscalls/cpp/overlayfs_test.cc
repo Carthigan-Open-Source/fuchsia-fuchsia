@@ -23,6 +23,7 @@
 #include <fstream>
 #include <string_view>
 #include <tuple>
+#include <utility>
 
 #include <gtest/gtest.h>
 #include <linux/capability.h>
@@ -1845,6 +1846,48 @@ TEST_F(OverlayFsAccessTest, ModifyUpperWithCapsFailsWhenMounterLacksCapSetfcap) 
   ASSERT_THAT(stat(upper_path.c_str(), &st), SyscallSucceeds());
   EXPECT_EQ(st.st_size, 7);
   EXPECT_THAT(getxattr(upper_path.c_str(), "security.capability", nullptr, 0), SyscallSucceeds());
+}
+
+// Verify that `chown()` on an upper file carrying `security.capability` fails with `EPERM` when
+// the mounter lacked `CAP_SETFCAP`, leaving ownership and `security.capability` unchanged.
+// Regression test for https://fxbug.dev/591938580.
+TEST_F(OverlayFsAccessTest, ChownUpperWithCapsFailsWhenMounterLacksCapSetfcap) {
+  if (!test_helper::IsStarnix() && (!test_helper::HasCapabilityEffective(CAP_SETFCAP) ||
+                                    !test_helper::HasCapabilityEffective(CAP_CHOWN))) {
+    GTEST_SKIP() << "Caller lacks CAP_SETFCAP or CAP_CHOWN, skipping test.";
+  }
+
+  std::string upper_path = upper_ + "/upper_caps";
+  ASSERT_TRUE(files::WriteFile(upper_path, "initial"));
+  ASSERT_THAT(chmod(upper_path.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(upper_path, 1ULL << CAP_NET_RAW),
+              SyscallSucceeds());
+
+  // Mount the overlay without `CAP_SETFCAP` in the mounter's credentials.
+  test_helper::ForkHelper mount_helper;
+  mount_helper.RunInForkedProcess([&] {
+    test_helper::UnsetCapabilityEffective(CAP_SETFCAP);
+    ASSERT_NO_FATAL_FAILURE(Mount());
+  });
+  ASSERT_TRUE(mount_helper.WaitForChildren());
+
+  const std::pair<uid_t, gid_t> kOwnershipChanges[] = {
+      {kOtherUid, kOtherGid},
+      {kOtherUid, static_cast<gid_t>(-1)},
+      {static_cast<uid_t>(-1), kOtherGid},
+  };
+  for (const auto [uid, gid] : kOwnershipChanges) {
+    EXPECT_THAT(chown((overlay_ + "/upper_caps").c_str(), uid, gid), SyscallFailsWithErrno(EPERM));
+  }
+
+  for (const std::string& base : {overlay_, upper_}) {
+    std::string path = base + "/upper_caps";
+    struct stat st{};
+    ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_uid, 0u);
+    EXPECT_EQ(st.st_gid, 0u);
+    EXPECT_THAT(getxattr(path.c_str(), "security.capability", nullptr, 0), SyscallSucceeds());
+  }
 }
 
 // Verify that `security.capability` is honored on `execve()` for binaries in `lower_` and

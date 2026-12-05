@@ -727,6 +727,26 @@
             ]
         },
         {
+            "name": "FsTest.ChmodSameModeRequiresSetattr",
+            "audit_expectations": [
+                "avc:  denied  { setattr } for name=\"proc_test_file_PeQMoM\" dev=\"tmpfs\" ino=13 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "FsTest.ChownNoOpRequiresWriteAndPreservesCapabilities",
+            "audit_expectations": [
+                "avc:  denied  { write } for name=\"proc_test_file_QepXPv\" dev=\"tmpfs\" ino=11 scontext=test_u:test_r:test_fs_test_setattr_only_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "FsTest.ChownSameOwnerRequiresSetattrAndPreservesCapabilities",
+            "audit_expectations": [
+                "avc:  denied  { setattr } for name=\"proc_test_file_OKH7gJ\" dev=\"tmpfs\" ino=12 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"proc_test_file_OKH7gJ\" dev=\"tmpfs\" ino=12 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"proc_test_file_OKH7gJ\" dev=\"tmpfs\" ino=12 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
             "name": "FsTest.FallocateDenied",
             "audit_expectations": [
                 "avc:  denied  { write } for path=\"/tmp/proc_test_file_MdJDk7\" dev=\"tmpfs\" ino=5 scontext=test_u:test_r:test_fs_no_write_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0"
@@ -1636,6 +1656,26 @@
             "name": "OverlayFsTest.CallerAccessIsCheckedBeforeCopyUp",
             "audit_expectations": [
                 "avc:  denied  { write } for name=\"file\" dev=\"overlay\" ino=39 scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:object_r:test_overlayfs_read_only_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "OverlayFsTest.ChownNoOpDeniedBeforeCopyUp",
+            "audit_expectations": [
+                "avc:  denied  { write } for name=\"file\" dev=\"overlay\" ino=252 scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:object_r:test_overlayfs_caller_read_only_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"file\" dev=\"overlay\" ino=252 scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:object_r:test_overlayfs_caller_read_only_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "OverlayFsTest.ChownNoOpEnforcesMounterAccessOnUpper",
+            "audit_expectations": [
+                "avc:  denied  { setattr } for name=\"no_setattr\" dev=\"tmpfs\" ino=263 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { write } for name=\"no_write\" dev=\"tmpfs\" ino=264 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_append_only_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "OverlayFsTest.ChownUpperWithCapsDeniedIfMounterLacksSetfcap",
+            "audit_expectations": [
+                "avc:  denied  { setfcap } for capability=31  scontext=test_u:test_r:test_overlayfs_mounter_no_setfcap_t:s0 tcontext=test_u:test_r:test_overlayfs_mounter_no_setfcap_t:s0 tclass=capability permissive=0"
             ]
         },
         {
