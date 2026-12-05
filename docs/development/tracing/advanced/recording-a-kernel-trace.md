@@ -102,5 +102,5 @@ system, see [Fuchsia tracing system][tracing-concepts].
 [kernel-cmd-ref]: /docs/reference/kernel/kernel_cmdline.md
 [tracing-concepts]: /docs/concepts/kernel/tracing-system.md
 [ffx-trace-guide]: /docs/development/tools/ffx/workflows/record-traces.md
-[`ktrace.bufsize`]: /docs/gen/boot-options.md#ktracebufsizeuint32_t
+[`ktrace.bufsize`]: /docs/gen/boot-options.md#ktracebufsizeu32
 [`ui.perfetto.dev`]: https://ui.perfetto.dev/

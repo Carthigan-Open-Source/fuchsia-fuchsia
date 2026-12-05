@@ -95,7 +95,7 @@ fn generate_send_recv_bufs(size: usize) -> (Vec<u8>, Vec<u8>) {
         // where the benchmark results are collected, but there is no harm
         // in doing this to be extra safe).
         //
-        // [zero page scanner]: https://fuchsia.dev/fuchsia-src/gen/boot-options?hl=en#kernelpage-scannerzero-page-scans-per-seconduint64_t
+        // [zero page scanner]: https://fuchsia.dev/fuchsia-src/gen/boot-options?hl=en#kernelpage-scannerzero-page-scans-per-secondu64
         vec![255; size],
     )
 }

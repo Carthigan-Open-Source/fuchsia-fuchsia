@@ -14,7 +14,7 @@
 If this option is set, the system will not use Address Space Layout
 Randomization.
 
-### aslr.entropy_bits=\<uint8_t>
+### aslr.entropy_bits=\<u8>
 
 **Default:** `0x1e`
 
@@ -22,7 +22,7 @@ For address spaces that use ASLR this controls the number of bits of entropy in
 the randomization. Higher entropy results in a sparser address space and uses
 more memory for page tables. Valid values range from 0-36.
 
-### kernel.bufferchain.reserve-pages=\<uint64_t>
+### kernel.bufferchain.reserve-pages=\<u64>
 
 **Default:** `0x20`
 
@@ -54,7 +54,7 @@ This option controls whether page compression should be performed in response to
 For this option to have any effect kernel.page-scanner.enable-eviction needs to be enabled and both
 kernel.compression.strategy and kernel.compression.storage-strategy need to be set.
 
-### kernel.compression.lz4.acceleration=\<uint32_t>
+### kernel.compression.lz4.acceleration=\<u32>
 
 **Default:** `0xb`
 
@@ -110,7 +110,7 @@ This option selects the desired compression strategy to be used when a page need
 If `none` is set then `kernel.compression.storage-strategy` must also be `none`. Selecting `none`
 effectively disables compression.
 
-### kernel.compression.threshold=\<uint32_t>
+### kernel.compression.threshold=\<u32>
 
 **Default:** `0x46`
 
@@ -224,7 +224,7 @@ string of lowercase hexadecimal digits.
 The original value will be scrubbed from memory as soon as possible and will be
 redacted from all diagnostic output.
 
-### kernel.entropy-test.len=\<uint64_t>
+### kernel.entropy-test.len=\<u64>
 
 **Default:** `0x100000`
 
@@ -276,9 +276,9 @@ boot since a kernel panic occurred.
 It is not "sticky" -- if you reboot cleanly, it will be gone, and if you crash
 again it will be replaced.
 
-### kernel.heap.alloc-fill-threshold=\<uint64_t>
+### kernel.heap.alloc-fill-threshold=\<u64>
 
-**Default:** `0x0`
+**Default:** `0`
 
 When set, the kernel heap will zero-fill allocations below this size (in bytes).
 
@@ -290,14 +290,14 @@ If set to true, enables the use of a virtually managed kernel heap instead of on
 out of the physmap. The virtual heap may have some performance and memory usage overheads, but will
 not exhaust due to fragmentation.
 
-### kernel.heap.max-size-mb=\<uint64_t>
+### kernel.heap.max-size-mb=\<u64>
 
 **Default:** `0x800`
 
 This option configures the maximum size of the heap. Only has effect if kernel
 has been compiled to use a virtual heap.
 
-### kernel.jitterentropy.bc=\<uint32_t>
+### kernel.jitterentropy.bc=\<u32>
 
 **Default:** `0x200`
 
@@ -308,7 +308,7 @@ controls how many blocks (of size `kernel.jitterentropy.bs`) are accessed.
 These defaults should generally not be used, and need to be tuned specifically
 for each CPU as per go/fuchsia-per-device:jitter.
 
-### kernel.jitterentropy.bs=\<uint32_t>
+### kernel.jitterentropy.bs=\<u32>
 
 **Default:** `0x40`
 
@@ -319,7 +319,7 @@ will be accessed in blocks of this size.
 These defaults should generally not be used, and need to be tuned specifically
 for each CPU as per go/fuchsia-per-device:jitter.
 
-### kernel.jitterentropy.entropy_per_1000_bytes=\<uint32_t>
+### kernel.jitterentropy.entropy_per_1000_bytes=\<u32>
 
 **Default:** `0x32`
 
@@ -335,7 +335,7 @@ bytes of data.
 These defaults should generally not be used, and need to be tuned specifically
 for each CPU as per go/fuchsia-per-device:jitter.
 
-### kernel.jitterentropy.ll=\<uint32_t>
+### kernel.jitterentropy.ll=\<u32>
 
 **Default:** `0x1`
 
@@ -349,7 +349,7 @@ jitterentropy chooses the number of loops is a random-ish way.
 These defaults should generally not be used, and need to be tuned specifically
 for each CPU as per go/fuchsia-per-device:jitter.
 
-### kernel.jitterentropy.ml=\<uint32_t>
+### kernel.jitterentropy.ml=\<u32>
 
 **Default:** `0x20`
 
@@ -373,7 +373,7 @@ jitterentropy, producing output data that looks closer to uniformly random. Note
 that even when set to false, the CPRNG will re-process the samples, so the
 processing inside of jitterentropy is somewhat redundant.
 
-### kernel.lockup-detector.critical-section-fatal-threshold-ms=\<uint64_t>
+### kernel.lockup-detector.critical-section-fatal-threshold-ms=\<u64>
 
 **Default:** `0x2710`
 
@@ -389,7 +389,7 @@ When 0, critical section crashlog generation and reboot is disabled.
 When kernel.lockup-detector.heartbeat-period-ms is 0, critical section lockup
 detection is disabled.
 
-### kernel.lockup-detector.critical-section-threshold-ms=\<uint64_t>
+### kernel.lockup-detector.critical-section-threshold-ms=\<u64>
 
 **Default:** `0xbb8`
 
@@ -404,7 +404,7 @@ When 0, critical section lockup detection is disabled.
 When kernel.lockup-detector.heartbeat-period-ms is 0, critical section lockup
 detection is disabled.
 
-### kernel.lockup-detector.diagnostic-query-timeout-ms=\<uint64_t>
+### kernel.lockup-detector.diagnostic-query-timeout-ms=\<u64>
 
 **Default:** `0x64`
 
@@ -425,9 +425,9 @@ exception handling records where the thread was executing.  A report that names
 no thread raises no exception.  crashsvc prints the thread and resumes it.  If
 nothing handles the exception, the thread's process is terminated.
 
-### kernel.lockup-detector.fair-starvation-relief-ms=\<uint64_t>
+### kernel.lockup-detector.fair-starvation-relief-ms=\<u64>
 
-**Default:** `0x0`
+**Default:** `0`
 
 After a fair starvation report (see
 `kernel.lockup-detector.fair-starvation-threshold-ms`), the reporting CPU
@@ -442,7 +442,7 @@ threshold is reached, so that the starvation remains visible.
 
 When 0, starvation is reported but not relieved.
 
-### kernel.lockup-detector.fair-starvation-relief-percent=\<uint32_t>
+### kernel.lockup-detector.fair-starvation-relief-percent=\<u32>
 
 **Default:** `0x5`
 
@@ -452,7 +452,7 @@ measured over windows of
 `kernel.lockup-detector.fair-starvation-relief-window-ms`.  Values are clamped
 to the range 1 to 50.
 
-### kernel.lockup-detector.fair-starvation-relief-window-ms=\<uint64_t>
+### kernel.lockup-detector.fair-starvation-relief-window-ms=\<u64>
 
 **Default:** `0x14`
 
@@ -468,9 +468,9 @@ deadline threads run.  A shorter window spreads the same share into shorter
 delays, at the cost of more context switches.  Values are clamped to the range
 1 to 1000.
 
-### kernel.lockup-detector.fair-starvation-threshold-ms=\<uint64_t>
+### kernel.lockup-detector.fair-starvation-threshold-ms=\<u64>
 
-**Default:** `0x0`
+**Default:** `0`
 
 When a CPU has run only deadline threads for longer than this threshold while
 fair threads were queued on it, the lockup detector reports a fair starvation
@@ -497,7 +497,7 @@ When 0, fair starvation detection is disabled.
 When kernel.lockup-detector.heartbeat-period-ms is 0, fair starvation detection
 is disabled.
 
-### kernel.lockup-detector.heartbeat-age-fatal-threshold-ms=\<uint64_t>
+### kernel.lockup-detector.heartbeat-age-fatal-threshold-ms=\<u64>
 
 **Default:** `0x2710`
 
@@ -509,7 +509,7 @@ See also [lockup detector](/zircon/kernel/lib/lockup_detector/README.md).
 
 When 0, heartbeat crashlog generation and reboot is disabled.
 
-### kernel.lockup-detector.heartbeat-age-threshold-ms=\<uint64_t>
+### kernel.lockup-detector.heartbeat-age-threshold-ms=\<u64>
 
 **Default:** `0xbb8`
 
@@ -521,7 +521,7 @@ See also [lockup detector](/zircon/kernel/lib/lockup_detector/README.md).
 
 When 0, heartbeat detection is disabled.
 
-### kernel.lockup-detector.heartbeat-period-ms=\<uint64_t>
+### kernel.lockup-detector.heartbeat-period-ms=\<u64>
 
 **Default:** `0x3e8`
 
@@ -539,9 +539,9 @@ When 0, heartbeat detection is disabled.
 
 This option enables verbose logging from the memory limit library.
 
-### kernel.memory-limit-mb=\<uint64_t>
+### kernel.memory-limit-mb=\<u64>
 
-**Default:** `0x0`
+**Default:** `0`
 
 This option sets an upper-bound in megabytes for the system memory.
 If set to zero, then no upper-bound is set.
@@ -566,14 +566,14 @@ system. The length of the wait period is set by the
 `kernel.oom.reboot-timeout-ms` boot option, and the expectation is that during this wait period,
 userspace will trigger a shutdown upon receiving the OOM signal.
 
-### kernel.oom.critical-mb=\<uint64_t>
+### kernel.oom.critical-mb=\<u64>
 
 **Default:** `0x96`
 
 This option specifies the free memory threshold at which the kernel will signal a Critical memory
 pressure event, signaling that processes should free up memory.
 
-### kernel.oom.debounce-mb=\<uint64_t>
+### kernel.oom.debounce-mb=\<u64>
 
 **Default:** `0x1`
 
@@ -635,7 +635,7 @@ This option specifies whether the kernel should also evict a minimum amount of m
 trying to meet the target free memory goal. If userspace also frees memory in response to memory
 pressure, this ensures some fairness by having kernel eviction share the load.
 
-### kernel.oom.eviction-delay-ms=\<uint64_t>
+### kernel.oom.eviction-delay-ms=\<u64>
 
 **Default:** `0x1388`
 
@@ -644,7 +644,7 @@ eviction is required by a change in memory pressure state. This delay allows use
 responding to memory pressure to reclaim memory first, avoiding thrash due to interference with
 kernel eviction.
 
-### kernel.oom.eviction-delta-at-oom-mb=\<uint64_t>
+### kernel.oom.eviction-delta-at-oom-mb=\<u64>
 
 **Default:** `0xa`
 
@@ -660,7 +660,7 @@ When true, expands memory stall measurements to include decompression time and
 time spent waiting for user pagers. This brings Zircon's stall metrics closer to
 Linux's PSI (Pressure Stall Information) semantics.
 
-### kernel.oom.hysteresis-seconds=\<uint64_t>
+### kernel.oom.hysteresis-seconds=\<u64>
 
 **Default:** `0xa`
 
@@ -669,7 +669,7 @@ pressure state transitions. Note that hysteresis is only applicable for
 transitions from a state with less free memory to a state with more free memory;
 transitions in the opposite direction are not delayed.
 
-### kernel.oom.imminent-oom-delta-mb=\<uint64_t>
+### kernel.oom.imminent-oom-delta-mb=\<u64>
 
 **Default:** `0xa`
 
@@ -684,7 +684,7 @@ free memory, while out-of-memory will be signaled at 50MB free memory.
 
 Setting this value to 0 will disable the imminent-out-of-memory event.
 
-### kernel.oom.outofmemory-mb=\<uint64_t>
+### kernel.oom.outofmemory-mb=\<u64>
 
 **Default:** `0x32`
 
@@ -692,7 +692,7 @@ This option specifies the free memory threshold at which the kernel will signal 
 event and take action as specified by `kernel.oom.behavior`, if there is no reclaimable memory that
 can be freed up.
 
-### kernel.oom.reboot-timeout-ms=\<uint32_t>
+### kernel.oom.reboot-timeout-ms=\<u32>
 
 **Default:** `0xc350`
 
@@ -707,14 +707,14 @@ only relevant when `kernel.oom.behavior` is set to `reboot`.
 This option controls whether potentially user-visible PMM allocation failures due to running out of
 memory trigger an OOM response.
 
-### kernel.oom.warning-mb=\<uint64_t>
+### kernel.oom.warning-mb=\<u64>
 
 **Default:** `0x12c`
 
 This option specifies the free memory threshold at which the kernel will signal a Warning memory
 pressure event, signaling that processes should slow down memory allocations.
 
-### kernel.page-scanner.accessed-scan-interval-ms=\<uint32_t>
+### kernel.page-scanner.accessed-scan-interval-ms=\<u32>
 
 **Default:** `0xbb8`
 
@@ -725,7 +725,7 @@ increased CPU time spent harvesting.
 There is no benefit to setting this to be lower than the
 `kernel.page-scanner.min-aging-interval-ms`.
 
-### kernel.page-scanner.active-ratio-multiplier=\<uint32_t>
+### kernel.page-scanner.active-ratio-multiplier=\<u32>
 
 **Default:** `0x2`
 
@@ -761,7 +761,7 @@ Supported actions are:
 - `compress_only`
 - `evict_and_compress`
 
-### kernel.page-scanner.max-aging-interval-ms=\<uint32_t>
+### kernel.page-scanner.max-aging-interval-ms=\<u32>
 
 **Default:** `0x3a98`
 
@@ -773,7 +773,7 @@ chance that when reclamation happens a sub-optimal page is chosen.
 
 This value should be greater than or equal to `kernel.page-scanner.min-aging-interval-ms`.
 
-### kernel.page-scanner.min-aging-interval-ms=\<uint32_t>
+### kernel.page-scanner.min-aging-interval-ms=\<u32>
 
 **Default:** `0x7d0`
 
@@ -784,7 +784,7 @@ opportunities for reclamation.
 
 This value should be less than or equal to `kernel.page-scanner.max-aging-interval-ms`.
 
-### kernel.page-scanner.page-table-eviction-period-ms=\<uint32_t>
+### kernel.page-scanner.page-table-eviction-period-ms=\<u32>
 
 **Default:** `0x2710`
 
@@ -793,7 +793,7 @@ two successive scans are candidates for eviction.
 
 This option only has an effect if `kernel.page-scanner.page-table-eviction-policy=always`.
 
-### kernel.page-scanner.page-table-eviction-policy=\[always | never | on_request\]
+### kernel.page-scanner.page-table-eviction-policy=\[on_request | never | always\]
 
 **Default:** `always`
 
@@ -819,7 +819,7 @@ predictability since it removes time based and background memory reclamation.
 Every action the scanner performs can be individually configured and disabled.
 If all actions are disabled then enabling the scanner has no effect.
 
-### kernel.page-scanner.zero-page-scans-per-second=\<uint64_t>
+### kernel.page-scanner.zero-page-scans-per-second=\<u64>
 
 **Default:** `0x4e20`
 
@@ -836,9 +836,9 @@ This value was chosen to consume, in the worst case, 5% CPU on a lower-end
 arm device. Individual configurations may wish to tune this higher (or lower)
 as needed.
 
-### kernel.persistent-dlog.target-size=\<uint32_t>
+### kernel.persistent-dlog.target-size=\<u32>
 
-**Default:** `0x0`
+**Default:** `0`
 
 Sets the target size in bytes for the persistent debuglog in persistent RAM
 (passed to the kernel as `ZBI_TYPE_NVRAM` by the bootloader or boot shim). The
@@ -858,7 +858,7 @@ earlier kernel debuglog entries, and start recording new entries.
 
 This option currently takes effect only on the generic ARM platform.
 
-### kernel.phys.backtrace-max=\<uint32_t>
+### kernel.phys.backtrace-max=\<u32>
 
 **Default:** `0x40`
 
@@ -870,7 +870,7 @@ many frames.  (Most backtraces will end with the outermost frame before hitting
 the limit.)  Setting the limit to zero prints unlimited frames, which for the
 frame-pointers backtrace can get into an infinite loop with some bugs.
 
-### kernel.phys.print-stack-max=\<uint32_t>
+### kernel.phys.print-stack-max=\<u32>
 
 **Default:** `0x400`
 
@@ -918,7 +918,7 @@ development builds. Values must be one of:
      characteristics. Running under a hypervisor is one factor taken into consideration.
 See also "k pmm checker".
 
-### kernel.pmm-checker.fill-size=\[auto | \<uint64>\]
+### kernel.pmm-checker.fill-size=\[auto | \<u64>\]
 
 **Default:** `auto`
 
@@ -935,7 +935,7 @@ ZX_ERR_SHOULD_WAIT, regardless of the current memory level. This is intended to 
 of the waiting paths without needing to put the system into a low memory state. It is an error to
 enable this option if the kernel is not built with debugging assertions enabled.
 
-### kernel.port.max-observers=\<uint64_t>
+### kernel.port.max-observers=\<u64>
 
 **Default:** `0xc350`
 
@@ -944,7 +944,7 @@ Zircon exception is raised in the process that crosses the limit. This value sho
 that well behaved programs will not hit the limit, but low enough to terminate misbehaving programs
 before they impact the system.
 
-### kernel.portobserver.reserve-pages=\<uint64_t>
+### kernel.portobserver.reserve-pages=\<u64>
 
 **Default:** `0x8`
 
@@ -952,7 +952,7 @@ Specifies the number of pages per CPU to reserve for port observer (async
 wait) allocations. Higher values reduce contention on the PMM when the system
 is under load at the cost of using more memory when the system is idle.
 
-### kernel.portpacket.reserve-pages=\<uint64_t>
+### kernel.portpacket.reserve-pages=\<u64>
 
 **Default:** `0x1`
 
@@ -1249,7 +1249,7 @@ capabilities for the initial process itself and for the system.
 
 ### kernel.serial=\[none | legacy | qemu | \<type>,\<base>,\<irq>\]
 
-**Default:** _from ZBI item_
+**Default:** `none`
 
 This controls what serial port is used.  The kernel debug serial port is
 a reserved resource and may not be used outside of the kernel.
@@ -1296,7 +1296,7 @@ with arguments, and `;` characters can separate commands in the script.
 
 This option specifies whether the HyperThreading (HT) logical CPUs should be enabled or not.
 
-### kernel.smp.maxcpus=\[auto | \<uint32>\]
+### kernel.smp.maxcpus=\[auto | \<u32>\]
 
 **Default:** `auto`
 
@@ -1305,9 +1305,9 @@ for a specific architecture.
 
 The default "auto" value represents an architecture-specific default.
 
-### kernel.stack.canary-percent-free=\<uint64_t>
+### kernel.stack.canary-percent-free=\<u64>
 
-**Default:** `0x0`
+**Default:** `0`
 
 This controls the offset at which a canary will be placed on the kernel stacks. If the canary is
 corrupted this indicates that the stack reached at least that depth during usage, and this can be
@@ -1319,7 +1319,7 @@ overflows.
 Canary detection is performed on stack free, i.e. thread termination, and will generate a kernel
 OOPS if the canary is corrupted.
 
-### kernel.test.ram.reserve=\<stdbind::optional<RamReservation>>
+### kernel.test.ram.reserve=\[\<size> | \<size>,\<address>\]
 
 
 Specifies a range of physical RAM to be reserved for testing purposes.
@@ -1339,7 +1339,7 @@ Values must be one of:
  * `panic`
    - Detected undefined behavior causes a fatal kernel panic.
 
-### kernel.userpager.overtime_printout_limit=\<uint32_t>
+### kernel.userpager.overtime_printout_limit=\<u32>
 
 **Default:** `0x4`
 
@@ -1347,7 +1347,7 @@ This options configures the maximum number of outstanding requests to emit to th
 reporting an overtime condition. If there are a large number of outstanding requests, the details of
 all of them may not be useful, and can overload the debuglog.
 
-### kernel.userpager.overtime_timeout_seconds=\<uint64_t>
+### kernel.userpager.overtime_timeout_seconds=\<u64>
 
 **Default:** `0x12c`
 
@@ -1357,7 +1357,7 @@ fatal page fault exception. For a software page fault triggered by a syscall,
 the syscall will fail with `ZX_ERR_TIMED_OUT`. A value of 0 indicates a page
 fault is never aborted due to a time out.
 
-### kernel.userpager.overtime_wait_seconds=\<uint64_t>
+### kernel.userpager.overtime_wait_seconds=\<u64>
 
 **Default:** `0x14`
 
@@ -1373,15 +1373,15 @@ overtime.
 If this option is set, the kernel will supply userspace with the "next" vDSO
 rather than the "stable" vDSO as the default vDSO.
 
-### ktrace.bufsize=\<uint32_t>
+### ktrace.bufsize=\<u32>
 
 **Default:** `0x20`
 
 This option specifies the number of megabytes allocated for ktrace records.
 
-### ktrace.grpmask=\<uint32_t>
+### ktrace.grpmask=\<u32>
 
-**Default:** `0x0`
+**Default:** `0`
 
 This option specifies what ktrace records are emitted.
 The value is a bitmask of KTRACE\_GRP\_\* values from lib/zircon-internal/ktrace.h.
@@ -1490,7 +1490,7 @@ When enabled, each ARM cpu will enable an event stream generator, which per-cpu
 sets the hidden event flag at a particular rate. This has the effect of kicking
 cpus out of any WFE states they may be sitting in.
 
-### kernel.arm64.event-stream.freq-hz=\<uint32_t>
+### kernel.arm64.event-stream.freq-hz=\<u32>
 
 **Default:** `0x2710`
 
