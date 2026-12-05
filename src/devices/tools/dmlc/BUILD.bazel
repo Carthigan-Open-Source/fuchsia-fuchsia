@@ -3,8 +3,9 @@
 # found in the LICENSE file.
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules:compiled_action.bzl", "compiled_action")
 load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
-load("//build/bazel/rules/rust:defs.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:defs.bzl", "rustc_binary", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -58,5 +59,47 @@ host_rustc_test(
         "//third_party/rust_crates/vendor:serde",
         "//third_party/rust_crates/vendor:serde_json",
         "//third_party/rust_crates/vendor:serde_json5",
+    ],
+)
+
+compiled_action(
+    name = "generate_strict_parser_test",
+    testonly = True,
+    srcs = ["tests/strict_parser_test.dml"],
+    outs = ["strict_parser_test_generated.rs"],
+    args = [
+        "compile-driver",
+        "$(execpath tests/strict_parser_test.dml)",
+        "--rs-output",
+        "$(execpath :strict_parser_test_generated.rs)",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    tool = ":dmlc",
+)
+
+rustc_library(
+    name = "strict_parser_test_lib",
+    testonly = True,
+    srcs = [":strict_parser_test_generated.rs"],
+    crate_name = "strict_parser_test_generated",
+    crate_root = ":strict_parser_test_generated.rs",
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_production",
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
+        "//src/lib/fidl/rust/fidl",
+    ],
+)
+
+host_rustc_test(
+    name = "strict_parser_runtime_test",
+    srcs = ["tests/strict_parser_test.rs"],
+    crate_root = "tests/strict_parser_test.rs",
+    edition = "2024",
+    deps = [
+        ":strict_parser_test_lib",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
+        "//src/lib/fidl/rust/fidl",
     ],
 )

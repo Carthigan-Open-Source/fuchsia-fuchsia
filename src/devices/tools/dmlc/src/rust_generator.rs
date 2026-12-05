@@ -130,6 +130,468 @@ fn make_key(prefix: &str, field: &str) -> String {
     }
 }
 
+fn value_kind(v: &fdr::DictionaryValue) -> &'static str {
+    match v {
+        fdr::DictionaryValue::Int64(_) => "int64",
+        fdr::DictionaryValue::Int64Vec(_) => "int64_vec",
+        fdr::DictionaryValue::Str(_) => "string",
+        fdr::DictionaryValue::StrVec(_) => "str_vec",
+        fdr::DictionaryValue::Boolean(_) => "bool",
+        _ => "unknown",
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn err_duplicate_key(key: &str) -> String {
+    format!("duplicate key '{key}'")
+}
+
+#[cold]
+#[inline(never)]
+fn err_unexpected_key(key: &str) -> String {
+    format!("unexpected key '{key}'")
+}
+
+#[cold]
+#[inline(never)]
+fn err_missing_key(prefix: &str, field: &str) -> String {
+    let key = make_key(prefix, field);
+    format!("missing required key '{key}'")
+}
+
+#[cold]
+#[inline(never)]
+fn err_missing_struct(key: &str) -> String {
+    format!("missing required struct '{key}'")
+}
+
+#[cold]
+#[inline(never)]
+fn err_missing_struct_field(prefix: &str, field: &str) -> String {
+    let key = make_key(prefix, field);
+    err_missing_struct(&key)
+}
+
+#[cold]
+#[inline(never)]
+fn err_expected(expected: &str, key: &str, got: &fdr::DictionaryValue) -> String {
+    let got_kind = value_kind(got);
+    format!("expected {expected} for '{key}', got {got_kind}")
+}
+
+#[cold]
+#[inline(never)]
+fn err_int_range(val: i64, ty: &str, key: &str) -> String {
+    format!("integer {val} out of range for {ty} at '{key}'")
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_enum_str(val: &str, key: &str) -> String {
+    format!("invalid enum value '{val}' for '{key}'")
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_enum_int(val: i64, key: &str) -> String {
+    format!("invalid enum value {val} for '{key}'")
+}
+
+#[cold]
+#[inline(never)]
+fn err_conflicting_keys(a: &str, b: &str) -> String {
+    format!("conflicting '{a}' and '{b}'")
+}
+
+#[cold]
+#[inline(never)]
+fn err_conflicting_struct_marker(sub_prefix: &str) -> String {
+    format!("conflicting '{sub_prefix}' marker and '{sub_prefix}.*' subkeys")
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_marker(key: &str, got: &fdr::DictionaryValue) -> String {
+    let got_kind = match got {
+        fdr::DictionaryValue::Boolean(false) => "bool(false)",
+        other => value_kind(other),
+    };
+    format!("invalid marker for '{key}': expected bool(true), got {got_kind}")
+}
+
+#[cold]
+#[inline(never)]
+fn err_invalid_count(count: i64, key: &str) -> String {
+    format!("invalid count {count} for '{key}'")
+}
+
+#[cold]
+#[inline(never)]
+fn err_unpersist(e: fidl::Error) -> String {
+    format!("failed to unpersist dictionary: {e}")
+}
+
+fn sift_down_entries(
+    entries: &mut [(&str, &fdr::DictionaryValue, bool)],
+    mut root: usize,
+    end: usize,
+) {
+    loop {
+        let mut child = root * 2 + 1;
+        if child >= end {
+            break;
+        }
+        if child + 1 < end && entries[child].0 < entries[child + 1].0 {
+            child += 1;
+        }
+        if entries[root].0 < entries[child].0 {
+            entries.swap(root, child);
+            root = child;
+        } else {
+            break;
+        }
+    }
+}
+
+struct StrictDict<'a> {
+    entries: Vec<(&'a str, &'a fdr::DictionaryValue, bool)>,
+}
+
+impl<'a> StrictDict<'a> {
+    fn new(dict: &'a fdr::Dictionary) -> Result<Self, String> {
+        let raw = dict.entries.as_deref().unwrap_or(&[]);
+        let mut entries = Vec::with_capacity(raw.len());
+        for e in raw {
+            entries.push((e.key.as_str(), &e.value, false));
+        }
+        let n = entries.len();
+        if n > 1 {
+            let mut start = n / 2;
+            while start > 0 {
+                start -= 1;
+                sift_down_entries(&mut entries, start, n);
+            }
+            let mut end = n;
+            while end > 1 {
+                end -= 1;
+                entries.swap(0, end);
+                sift_down_entries(&mut entries, 0, end);
+            }
+            let mut prev = entries[0].0;
+            for &(key, _, _) in &entries[1..] {
+                if key == prev {
+                    return Err(err_duplicate_key(key));
+                }
+                prev = key;
+            }
+        }
+        Ok(Self { entries })
+    }
+
+    fn lower_bound(&self, key: &str) -> usize {
+        let mut lo = 0;
+        let mut hi = self.entries.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.entries[mid].0 < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn take(&mut self, key: &str) -> Option<&'a fdr::DictionaryValue> {
+        let idx = self.lower_bound(key);
+        let entry = self.entries.get_mut(idx)?;
+        if entry.0 != key {
+            return None;
+        }
+        entry.2 = true;
+        Some(entry.1)
+    }
+
+    fn has_prefix(&self, prefix: &str) -> bool {
+        if prefix.is_empty() {
+            return !self.entries.is_empty();
+        }
+        let dot_prefix = format!("{prefix}.");
+        let idx = self.lower_bound(&dot_prefix);
+        self.entries.get(idx).is_some_and(|e| e.0.starts_with(dot_prefix.as_str()))
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        for &(key, _, used) in &self.entries {
+            if !used {
+                return Err(err_unexpected_key(key));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn require<T>(val: Option<T>, prefix: &str, field: &str) -> Result<T, String> {
+    match val {
+        Some(v) => Ok(v),
+        None => Err(err_missing_key(prefix, field)),
+    }
+}
+
+fn require_struct<T>(val: Option<T>, prefix: &str, field: &str) -> Result<T, String> {
+    match val {
+        Some(v) => Ok(v),
+        None => Err(err_missing_struct_field(prefix, field)),
+    }
+}
+
+fn strict_bool(
+    sd: &mut StrictDict<'_>,
+    prefix: &str,
+    field: &str,
+) -> Result<Option<bool>, String> {
+    let key = make_key(prefix, field);
+    match sd.take(&key) {
+        None => Ok(None),
+        Some(fdr::DictionaryValue::Boolean(b)) => Ok(Some(*b)),
+        Some(other) => Err(err_expected("bool", &key, other)),
+    }
+}
+
+fn strict_int64_at(sd: &mut StrictDict<'_>, key: &str) -> Result<Option<i64>, String> {
+    match sd.take(key) {
+        None => Ok(None),
+        Some(fdr::DictionaryValue::Int64(i)) => Ok(Some(*i)),
+        Some(other) => Err(err_expected("int64", key, other)),
+    }
+}
+
+fn strict_int64(
+    sd: &mut StrictDict<'_>,
+    prefix: &str,
+    field: &str,
+) -> Result<Option<i64>, String> {
+    let key = make_key(prefix, field);
+    strict_int64_at(sd, &key)
+}
+
+fn strict_int<T: TryFrom<i64>>(
+    sd: &mut StrictDict<'_>,
+    prefix: &str,
+    field: &str,
+    ty: &str,
+) -> Result<Option<T>, String> {
+    let key = make_key(prefix, field);
+    match strict_int64_at(sd, &key)? {
+        None => Ok(None),
+        Some(i) => T::try_from(i).map(Some).map_err(|_| err_int_range(i, ty, &key)),
+    }
+}
+
+fn strict_string(
+    sd: &mut StrictDict<'_>,
+    prefix: &str,
+    field: &str,
+) -> Result<Option<String>, String> {
+    let key = make_key(prefix, field);
+    match sd.take(&key) {
+        None => Ok(None),
+        Some(fdr::DictionaryValue::Str(s)) => Ok(Some(s.clone())),
+        Some(other) => Err(err_expected("string", &key, other)),
+    }
+}
+
+fn strict_enum<T>(
+    sd: &mut StrictDict<'_>,
+    prefix: &str,
+    field: &str,
+    from_str: fn(&str) -> Option<T>,
+    from_u8: fn(u8) -> Option<T>,
+) -> Result<Option<T>, String> {
+    let key = make_key(prefix, field);
+    match sd.take(&key) {
+        None => Ok(None),
+        Some(fdr::DictionaryValue::Str(s)) => {
+            from_str(s).map(Some).ok_or_else(|| err_invalid_enum_str(s, &key))
+        }
+        Some(fdr::DictionaryValue::Int64(i)) => {
+            u8::try_from(*i)
+                .ok()
+                .and_then(from_u8)
+                .map(Some)
+                .ok_or_else(|| err_invalid_enum_int(*i, &key))
+        }
+        Some(other) => Err(err_expected("enum string or int64", &key, other)),
+    }
+}
+
+enum VecEntry<'a> {
+    Absent,
+    Empty,
+    Present(&'a fdr::DictionaryValue),
+}
+
+fn take_vec_entry<'a>(sd: &mut StrictDict<'a>, key: &str) -> Result<VecEntry<'a>, String> {
+    let count_key = format!("{key}._count");
+    match (sd.take(key), sd.take(&count_key)) {
+        (Some(_), Some(_)) => Err(err_conflicting_keys(key, &count_key)),
+        (Some(v), None) => Ok(VecEntry::Present(v)),
+        (None, Some(fdr::DictionaryValue::Int64(0))) => Ok(VecEntry::Empty),
+        (None, Some(fdr::DictionaryValue::Int64(n))) => Err(err_invalid_count(*n, &count_key)),
+        (None, Some(other)) => Err(err_expected("int64(0)", &count_key, other)),
+        (None, None) => Ok(VecEntry::Absent),
+    }
+}
+
+fn strict_int64_slice<'a>(
+    sd: &mut StrictDict<'a>,
+    key: &str,
+) -> Result<Option<&'a [i64]>, String> {
+    match take_vec_entry(sd, key)? {
+        VecEntry::Absent => Ok(None),
+        VecEntry::Empty => Ok(Some(&[])),
+        VecEntry::Present(fdr::DictionaryValue::Int64Vec(v)) => Ok(Some(v.as_slice())),
+        VecEntry::Present(other) => Err(err_expected("int64_vec", key, other)),
+    }
+}
+
+fn strict_int64_vec(
+    sd: &mut StrictDict<'_>,
+    prefix: &str,
+    field: &str,
+) -> Result<Option<Vec<i64>>, String> {
+    let key = make_key(prefix, field);
+    Ok(strict_int64_slice(sd, &key)?.map(<[i64]>::to_vec))
+}
+
+fn strict_int_vec<T: TryFrom<i64>>(
+    sd: &mut StrictDict<'_>,
+    prefix: &str,
+    field: &str,
+    ty: &str,
+) -> Result<Option<Vec<T>>, String> {
+    let key = make_key(prefix, field);
+    let Some(slice) = strict_int64_slice(sd, &key)? else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(slice.len());
+    for &i in slice {
+        out.push(T::try_from(i).map_err(|_| err_int_range(i, ty, &key))?);
+    }
+    Ok(Some(out))
+}
+
+fn strict_str_vec(
+    sd: &mut StrictDict<'_>,
+    prefix: &str,
+    field: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let key = make_key(prefix, field);
+    match take_vec_entry(sd, &key)? {
+        VecEntry::Absent => Ok(None),
+        VecEntry::Empty => Ok(Some(Vec::new())),
+        VecEntry::Present(fdr::DictionaryValue::StrVec(v)) => Ok(Some(v.clone())),
+        VecEntry::Present(other) => Err(err_expected("str_vec", &key, other)),
+    }
+}
+
+fn strict_enum_vec<T>(
+    sd: &mut StrictDict<'_>,
+    prefix: &str,
+    field: &str,
+    from_str: fn(&str) -> Option<T>,
+    from_u8: fn(u8) -> Option<T>,
+) -> Result<Option<Vec<T>>, String> {
+    let key = make_key(prefix, field);
+    match take_vec_entry(sd, &key)? {
+        VecEntry::Absent => Ok(None),
+        VecEntry::Empty => Ok(Some(Vec::new())),
+        VecEntry::Present(fdr::DictionaryValue::StrVec(v)) => {
+            let mut out = Vec::with_capacity(v.len());
+            for s in v {
+                out.push(from_str(s).ok_or_else(|| err_invalid_enum_str(s, &key))?);
+            }
+            Ok(Some(out))
+        }
+        VecEntry::Present(fdr::DictionaryValue::Int64Vec(v)) => {
+            let mut out = Vec::with_capacity(v.len());
+            for &i in v {
+                let val = u8::try_from(i)
+                    .ok()
+                    .and_then(from_u8)
+                    .ok_or_else(|| err_invalid_enum_int(i, &key))?;
+                out.push(val);
+            }
+            Ok(Some(out))
+        }
+        VecEntry::Present(other) => Err(err_expected("enum str_vec or int64_vec", &key, other)),
+    }
+}
+
+fn check_struct_present(sd: &mut StrictDict<'_>, sub_prefix: &str) -> Result<bool, String> {
+    let marker = sd.take(sub_prefix);
+    let has_subkeys = sd.has_prefix(sub_prefix);
+    match (marker, has_subkeys) {
+        (Some(_), true) => Err(err_conflicting_struct_marker(sub_prefix)),
+        (Some(fdr::DictionaryValue::Boolean(true)), false) | (None, true) => Ok(true),
+        (Some(other), false) => Err(err_invalid_marker(sub_prefix, other)),
+        (None, false) => Ok(false),
+    }
+}
+
+fn strict_struct<T>(
+    sd: &mut StrictDict<'_>,
+    prefix: &str,
+    field: &str,
+    parse: fn(&mut StrictDict<'_>, &str) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    let sub_prefix = make_key(prefix, field);
+    if check_struct_present(sd, &sub_prefix)? {
+        Ok(Some(parse(sd, &sub_prefix)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn take_struct_vec_count(
+    sd: &mut StrictDict<'_>,
+    key: &str,
+) -> Result<Option<usize>, String> {
+    let count_key = format!("{key}._count");
+    let Some(count_val) = sd.take(&count_key) else {
+        return Ok(None);
+    };
+    let count_i64 = match count_val {
+        fdr::DictionaryValue::Int64(i) => *i,
+        other => return Err(err_expected("int64", &count_key, other)),
+    };
+    usize::try_from(count_i64)
+        .map(Some)
+        .map_err(|_| err_invalid_count(count_i64, &count_key))
+}
+
+fn strict_struct_vec<T>(
+    sd: &mut StrictDict<'_>,
+    prefix: &str,
+    field: &str,
+    parse: fn(&mut StrictDict<'_>, &str) -> Result<T, String>,
+) -> Result<Option<Vec<T>>, String> {
+    let key = make_key(prefix, field);
+    let Some(count) = take_struct_vec_count(sd, &key)? else {
+        return Ok(None);
+    };
+    let mut items = Vec::with_capacity(count.min(sd.entries.len()));
+    for i in 0..count {
+        let item_prefix = format!("{key}.{i}");
+        if !check_struct_present(sd, &item_prefix)? {
+            return Err(err_missing_struct(&item_prefix));
+        }
+        items.push(parse(sd, &item_prefix)?);
+    }
+    Ok(Some(items))
+}
+
 "#);
 
     let mut all_enums: HashMap<String, &EnumDef> = HashMap::new();
@@ -189,6 +651,7 @@ pub enum {name} {{
             rs_code.push_str("        }\n");
             rs_code.push_str("    }\n\n");
 
+            rs_code.push_str("    #[allow(clippy::should_implement_trait)]\n");
             rs_code.push_str("    pub fn from_str(s: &str) -> Option<Self> {\n");
             rs_code.push_str("        match s {\n");
             for variant in &enum_def.variants {
@@ -286,8 +749,15 @@ pub struct {name} {{
         rs_code.push_str("}\n\n");
 
         rs_code.push_str(&format!("impl {name} {{\n"));
-        rs_code
-            .push_str("    pub fn parse(dict: &fdr::Dictionary, prefix: &str) -> Option<Self> {\n");
+        if sorted_fields.is_empty() {
+            rs_code.push_str(
+                "    pub fn parse(_dict: &fdr::Dictionary, _prefix: &str) -> Option<Self> {\n",
+            );
+        } else {
+            rs_code.push_str(
+                "    pub fn parse(dict: &fdr::Dictionary, prefix: &str) -> Option<Self> {\n",
+            );
+        }
         rs_code.push_str("        Some(Self {\n");
         for field in &sorted_fields {
             let val_getter = get_value_getter(
@@ -305,11 +775,54 @@ pub struct {name} {{
         }
         rs_code.push_str("        })\n");
         rs_code.push_str("    }\n");
+
+        rs_code.push_str("\n");
+        if sorted_fields.is_empty() {
+            rs_code.push_str(
+                "    fn parse_strict_inner(_sd: &mut StrictDict<'_>, _prefix: &str) -> Result<Self, String> {\n",
+            );
+        } else {
+            rs_code.push_str(
+                "    fn parse_strict_inner(sd: &mut StrictDict<'_>, prefix: &str) -> Result<Self, String> {\n",
+            );
+        }
+        rs_code.push_str("        Ok(Self {\n");
+        for field in &sorted_fields {
+            let strict_getter = get_strict_value_getter(
+                &field.ty,
+                &field.name,
+                field.optional,
+                item.schema,
+                &all_enums,
+                &all_struct_names,
+            )?;
+            rs_code.push_str(&format!("            {}: {},\n", field.name, strict_getter));
+        }
+        rs_code.push_str("        })\n");
+        rs_code.push_str("    }\n\n");
+
+        rs_code.push_str(
+            "    pub fn parse_strict(dict: &fdr::Dictionary) -> Result<Self, String> {\n",
+        );
+        rs_code.push_str("        let mut sd = StrictDict::new(dict)?;\n");
+        rs_code.push_str("        let val = Self::parse_strict_inner(&mut sd, \"\")?;\n");
+        rs_code.push_str("        sd.finish()?;\n");
+        rs_code.push_str("        Ok(val)\n");
+        rs_code.push_str("    }\n");
+
         if item.is_root {
             rs_code.push_str("\n");
             rs_code.push_str("    pub fn parse_bytes(bytes: &[u8]) -> Option<Self> {\n");
             rs_code.push_str("        let dict: fdr::Dictionary = fidl::unpersist(bytes).ok()?;\n");
             rs_code.push_str("        Self::parse(&dict, \"\")\n");
+            rs_code.push_str("    }\n\n");
+            rs_code.push_str(
+                "    pub fn parse_bytes_strict(bytes: &[u8]) -> Result<Self, String> {\n",
+            );
+            rs_code.push_str(
+                "        let dict: fdr::Dictionary = fidl::unpersist(bytes).map_err(err_unpersist)?;\n",
+            );
+            rs_code.push_str("        Self::parse_strict(&dict)\n");
             rs_code.push_str("    }\n");
         }
         rs_code.push_str("}\n\n");
@@ -406,6 +919,111 @@ fn get_value_getter(
         },
     };
     Ok(expr)
+}
+
+fn get_strict_value_getter(
+    ty: &Type,
+    field_name: &str,
+    optional: bool,
+    schema: &Schema,
+    all_enums: &HashMap<String, &EnumDef>,
+    all_struct_names: &HashSet<String>,
+) -> Result<String, anyhow::Error> {
+    let key_name = match ty {
+        Type::ProviderId => crate::workarounds::provider_id_key(),
+        _ => field_name,
+    };
+
+    let (opt_expr, is_struct) = match ty {
+        Type::Bool => (format!("strict_bool(sd, prefix, \"{key_name}\")?"), false),
+        Type::Uint8 => (format!("strict_int::<u8>(sd, prefix, \"{key_name}\", \"u8\")?"), false),
+        Type::Uint16 => (format!("strict_int::<u16>(sd, prefix, \"{key_name}\", \"u16\")?"), false),
+        Type::Uint32 | Type::ProviderId => {
+            (format!("strict_int::<u32>(sd, prefix, \"{key_name}\", \"u32\")?"), false)
+        }
+        Type::Uint64 => (format!("strict_int::<u64>(sd, prefix, \"{key_name}\", \"u64\")?"), false),
+        Type::Int8 => (format!("strict_int::<i8>(sd, prefix, \"{key_name}\", \"i8\")?"), false),
+        Type::Int16 => (format!("strict_int::<i16>(sd, prefix, \"{key_name}\", \"i16\")?"), false),
+        Type::Int32 => (format!("strict_int::<i32>(sd, prefix, \"{key_name}\", \"i32\")?"), false),
+        Type::Int64 => (format!("strict_int64(sd, prefix, \"{key_name}\")?"), false),
+        Type::String => (format!("strict_string(sd, prefix, \"{key_name}\")?"), false),
+        Type::Enum(name) => {
+            if !schema.enums.contains_key(name) && !all_enums.contains_key(name) {
+                anyhow::bail!("Enum '{}' not found in schema", name);
+            }
+            (
+                format!(
+                    "strict_enum(sd, prefix, \"{key_name}\", {name}::from_str, {name}::from_u8)?"
+                ),
+                false,
+            )
+        }
+        Type::Struct(name) => {
+            if !all_struct_names.contains(name) {
+                anyhow::bail!("Struct '{}' not found in schema", name);
+            }
+            (
+                format!("strict_struct(sd, prefix, \"{key_name}\", {name}::parse_strict_inner)?"),
+                true,
+            )
+        }
+        Type::Vector(inner) => match &**inner {
+            Type::Enum(name) => {
+                if !schema.enums.contains_key(name) && !all_enums.contains_key(name) {
+                    anyhow::bail!("Enum '{}' not found in schema", name);
+                }
+                (
+                    format!(
+                        "strict_enum_vec(sd, prefix, \"{key_name}\", {name}::from_str, {name}::from_u8)?"
+                    ),
+                    false,
+                )
+            }
+            Type::Struct(name) => {
+                if !all_struct_names.contains(name) {
+                    anyhow::bail!("Struct {} referenced in vector not found in schema", name);
+                }
+                (
+                    format!(
+                        "strict_struct_vec(sd, prefix, \"{key_name}\", {name}::parse_strict_inner)?"
+                    ),
+                    false,
+                )
+            }
+            Type::Int8 => {
+                (format!("strict_int_vec::<i8>(sd, prefix, \"{key_name}\", \"i8\")?"), false)
+            }
+            Type::Int16 => {
+                (format!("strict_int_vec::<i16>(sd, prefix, \"{key_name}\", \"i16\")?"), false)
+            }
+            Type::Int32 => {
+                (format!("strict_int_vec::<i32>(sd, prefix, \"{key_name}\", \"i32\")?"), false)
+            }
+            Type::Int64 => (format!("strict_int64_vec(sd, prefix, \"{key_name}\")?"), false),
+            Type::Uint8 => {
+                (format!("strict_int_vec::<u8>(sd, prefix, \"{key_name}\", \"u8\")?"), false)
+            }
+            Type::Uint16 => {
+                (format!("strict_int_vec::<u16>(sd, prefix, \"{key_name}\", \"u16\")?"), false)
+            }
+            Type::Uint32 => {
+                (format!("strict_int_vec::<u32>(sd, prefix, \"{key_name}\", \"u32\")?"), false)
+            }
+            Type::Uint64 => {
+                (format!("strict_int_vec::<u64>(sd, prefix, \"{key_name}\", \"u64\")?"), false)
+            }
+            Type::String => (format!("strict_str_vec(sd, prefix, \"{key_name}\")?"), false),
+            _ => anyhow::bail!("Unsupported vector element type for Rust generation: {:?}", inner),
+        },
+    };
+
+    if optional {
+        Ok(opt_expr)
+    } else if is_struct {
+        Ok(format!("require_struct({opt_expr}, prefix, \"{key_name}\")?"))
+    } else {
+        Ok(format!("require({opt_expr}, prefix, \"{key_name}\")?"))
+    }
 }
 
 fn get_dependencies(struct_def: &StructDef) -> HashSet<String> {
@@ -562,6 +1180,18 @@ mod tests {
             code.contains("pub fn parse(dict: &fdr::Dictionary, prefix: &str) -> Option<Self>")
         );
         assert!(code.contains("pub fn parse_bytes(bytes: &[u8]) -> Option<Self>"));
+        assert!(
+            code.contains("pub fn parse_strict(dict: &fdr::Dictionary) -> Result<Self, String>")
+        );
+        assert!(code.contains("pub fn parse_bytes_strict(bytes: &[u8]) -> Result<Self, String>"));
+        assert!(code.contains("struct StrictDict<'a>"));
+        assert!(
+            code.contains("strict_enum(sd, prefix, \"mode\", MyEnum::from_str, MyEnum::from_u8)?")
+        );
+        assert!(code.contains(
+            "strict_struct_vec(sd, prefix, \"children\", ChildStruct::parse_strict_inner)?"
+        ));
+        assert!(code.contains("strict_int_vec::<u32>(sd, prefix, \"numbers\", \"u32\")?"));
     }
 
     #[test]
@@ -816,5 +1446,122 @@ mod tests {
 
         let err = generate_rust_parser(&[schema1, schema2], "test", "2026").unwrap_err();
         assert!(err.to_string().contains("Circular dependency detected"));
+    }
+
+    #[test]
+    fn test_generate_strict_parser_all_types() {
+        let mut enums = HashMap::new();
+        enums.insert(
+            "Mode".to_string(),
+            EnumDef {
+                name: "Mode".to_string(),
+                variants: vec!["Off".to_string(), "On".to_string()],
+            },
+        );
+
+        let mut structs = HashMap::new();
+        structs.insert(
+            "ResetConfig".to_string(),
+            StructDef {
+                name: "ResetConfig".to_string(),
+                fields: vec![
+                    Field { name: "timeout_ms".to_string(), ty: Type::Uint32, optional: true },
+                    Field {
+                        name: "ignored_error_codes".to_string(),
+                        ty: Type::Vector(Box::new(Type::Int64)),
+                        optional: true,
+                    },
+                ],
+            },
+        );
+        structs.insert(
+            "EmptyStruct".to_string(),
+            StructDef { name: "EmptyStruct".to_string(), fields: vec![] },
+        );
+
+        let root = StructDef {
+            name: "Root".to_string(),
+            fields: vec![
+                Field { name: "provider_id".to_string(), ty: Type::ProviderId, optional: false },
+                Field { name: "enabled".to_string(), ty: Type::Bool, optional: false },
+                Field { name: "count".to_string(), ty: Type::Int64, optional: true },
+                Field {
+                    name: "modes".to_string(),
+                    ty: Type::Vector(Box::new(Type::Enum("Mode".to_string()))),
+                    optional: false,
+                },
+                Field {
+                    name: "names".to_string(),
+                    ty: Type::Vector(Box::new(Type::String)),
+                    optional: true,
+                },
+                Field {
+                    name: "resets".to_string(),
+                    ty: Type::Struct("ResetConfig".to_string()),
+                    optional: true,
+                },
+                Field {
+                    name: "req_empty".to_string(),
+                    ty: Type::Struct("EmptyStruct".to_string()),
+                    optional: false,
+                },
+            ],
+        };
+
+        let schema = Schema {
+            id: "google.hardware.cpm.Config".to_string(),
+            enums,
+            structs,
+            root_layout: root,
+        };
+
+        let code = generate_rust_parser(&[schema], "google-cpm", "2026").unwrap();
+
+        // Backwards-compatible non-strict APIs remain intact.
+        assert!(
+            code.contains("pub fn parse(dict: &fdr::Dictionary, prefix: &str) -> Option<Self>")
+        );
+        assert!(code.contains("pub fn parse_bytes(bytes: &[u8]) -> Option<Self>"));
+
+        // Strict APIs and helper infrastructure.
+        assert!(code.contains("struct StrictDict<'a>"));
+        assert!(code.contains("fn sift_down_entries("));
+        assert!(code.contains("fn lower_bound(&self, key: &str) -> usize"));
+        assert!(code.contains("fn check_struct_present("));
+        assert!(code.contains("fn take_struct_vec_count("));
+        assert!(code.contains("fn strict_int64_slice<'a>("));
+        assert!(code.contains("fn take_vec_entry<'a>"));
+        assert!(code.contains("fn strict_struct<T>"));
+        assert!(code.contains("fn strict_struct_vec<T>"));
+        assert!(
+            code.contains("pub fn parse_strict(dict: &fdr::Dictionary) -> Result<Self, String>")
+        );
+        assert!(code.contains("pub fn parse_bytes_strict(bytes: &[u8]) -> Result<Self, String>"));
+
+        // ProviderId uses provider workaround key.
+        assert!(code.contains("strict_int::<u32>(sd, prefix, \"provider\", \"u32\")?"));
+        // Enum vector and string vector helpers.
+        assert!(
+            code.contains("strict_enum_vec(sd, prefix, \"modes\", Mode::from_str, Mode::from_u8)?")
+        );
+        assert!(code.contains("strict_str_vec(sd, prefix, \"names\")?"));
+        // Optional vs required nested struct.
+        assert!(
+            code.contains(
+                "strict_struct(sd, prefix, \"resets\", ResetConfig::parse_strict_inner)?"
+            )
+        );
+        assert!(code.contains(
+            "require_struct(strict_struct(sd, prefix, \"req_empty\", EmptyStruct::parse_strict_inner)?, prefix, \"req_empty\")?"
+        ));
+        // Empty struct avoids unused parameter warnings in both parse and parse_strict_inner.
+        assert!(
+            code.contains("pub fn parse(_dict: &fdr::Dictionary, _prefix: &str) -> Option<Self>")
+        );
+        assert!(code.contains(
+            "fn parse_strict_inner(_sd: &mut StrictDict<'_>, _prefix: &str) -> Result<Self, String>"
+        ));
+        // Only root struct gets parse_bytes_strict.
+        assert_eq!(code.matches("pub fn parse_bytes_strict").count(), 1);
     }
 }

@@ -1,0 +1,166 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+{
+    name: "strict-parser-test",
+    capabilities: [
+        {
+            driver_config: "fuchsia.test.StrictConfig",
+            defs: {
+                Mode: {
+                    type: "string",
+                    enum: [
+                        "Off",
+                        "Low",
+                        "High",
+                    ],
+                },
+                EmptyMarker: {
+                    type: "object",
+                    properties: {},
+                },
+                ResetConfig: {
+                    type: "object",
+                    properties: {
+                        timeout_ms: { type: "uint32" },
+                        ignored_error_codes: {
+                            type: "vector",
+                            element: { type: "int64" },
+                            max_count: "MAX",
+                        },
+                    },
+                },
+                RequiredBox: {
+                    type: "object",
+                    properties: {
+                        id: { type: "uint32" },
+                        label: {
+                            type: "string",
+                            max_size: 64,
+                        },
+                    },
+                    required: [ "id" ],
+                },
+                ItemSpec: {
+                    type: "object",
+                    properties: {
+                        id: { type: "uint32" },
+                        mode: { ref: "#/Mode" },
+                        reset: { ref: "#/ResetConfig" },
+                    },
+                    required: [ "id" ],
+                },
+            },
+            properties: {
+                provider_id: { type: "provider_id" },
+                enabled: { type: "bool" },
+                opt_flag: { type: "bool" },
+                u8_val: { type: "uint8" },
+                u16_val: { type: "uint16" },
+                u32_val: { type: "uint32" },
+                u64_val: { type: "uint64" },
+                i8_val: { type: "int8" },
+                i16_val: { type: "int16" },
+                i32_val: { type: "int32" },
+                i64_val: { type: "int64" },
+                name: {
+                    type: "string",
+                    max_size: 64,
+                },
+                opt_name: {
+                    type: "string",
+                    max_size: 64,
+                },
+                mode: { ref: "#/Mode" },
+                opt_mode: { ref: "#/Mode" },
+                i8_vec: {
+                    type: "vector",
+                    element: { type: "int8" },
+                    max_count: "MAX",
+                },
+                i16_vec: {
+                    type: "vector",
+                    element: { type: "int16" },
+                    max_count: "MAX",
+                },
+                i32_vec: {
+                    type: "vector",
+                    element: { type: "int32" },
+                    max_count: "MAX",
+                },
+                i64_vec: {
+                    type: "vector",
+                    element: { type: "int64" },
+                    max_count: "MAX",
+                },
+                u8_vec: {
+                    type: "vector",
+                    element: { type: "uint8" },
+                    max_count: "MAX",
+                },
+                u16_vec: {
+                    type: "vector",
+                    element: { type: "uint16" },
+                    max_count: "MAX",
+                },
+                u32_vec: {
+                    type: "vector",
+                    element: { type: "uint32" },
+                    max_count: "MAX",
+                },
+                u64_vec: {
+                    type: "vector",
+                    element: { type: "uint64" },
+                    max_count: "MAX",
+                },
+                str_vec: {
+                    type: "vector",
+                    element: {
+                        type: "string",
+                        max_size: 64,
+                    },
+                    max_count: "MAX",
+                },
+                modes: {
+                    type: "vector",
+                    element: { ref: "#/Mode" },
+                    max_count: "MAX",
+                },
+                opt_modes: {
+                    type: "vector",
+                    element: { ref: "#/Mode" },
+                    max_count: "MAX",
+                },
+                reset: { ref: "#/ResetConfig" },
+                req_box: { ref: "#/RequiredBox" },
+                opt_box: { ref: "#/RequiredBox" },
+                req_empty: { ref: "#/EmptyMarker" },
+                opt_empty: { ref: "#/EmptyMarker" },
+                items: {
+                    type: "vector",
+                    element: { ref: "#/ItemSpec" },
+                    max_count: "MAX",
+                },
+                opt_items: {
+                    type: "vector",
+                    element: { ref: "#/ItemSpec" },
+                    max_count: "MAX",
+                },
+                empty_items: {
+                    type: "vector",
+                    element: { ref: "#/EmptyMarker" },
+                    max_count: "MAX",
+                },
+            },
+            required: [
+                "enabled",
+                "name",
+                "mode",
+                "modes",
+                "req_box",
+                "req_empty",
+                "items",
+            ],
+        },
+    ],
+}
