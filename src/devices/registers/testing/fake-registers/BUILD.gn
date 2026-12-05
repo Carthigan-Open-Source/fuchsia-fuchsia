@@ -1,0 +1,18 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+config("include") {
+  include_dirs = [ "include" ]
+}
+
+source_set("fake-registers") {
+  testonly = true
+  public = [ "include/lib/fake-registers/fake-registers.h" ]
+  public_configs = [ ":include" ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.hardware.registers:fuchsia.hardware.registers_cpp",
+    "//sdk/lib/async",
+    "//zircon/system/ulib/zx",
+  ]
+}
