@@ -14,7 +14,6 @@
 #define VDEC_CBUS_DEMUX_LENGTH 0x1000
 #define VDEC_CBUS_PARSER_OFFSET 0xe000
 #define VDEC_CBUS_PARSER_LENGTH 0x1000
-#define VDEC_HIUBUS_LENGTH 0x1000
 #define VDEC_AOBUS_LENGTH 0x1000
 
 / {
@@ -38,12 +37,11 @@
 
 		video-decoder@ffd00000 {
 			compatible = "amlogic,g12b-vdec";
-			/* Map separate page-aligned regions for CBUS Reset, Demux, Parser, HIU, and AOBUS to limit MMIO access privilege */
+			/* Map separate page-aligned regions for CBUS Reset, Demux, Parser, and AOBUS to limit MMIO access privilege */
 			reg = <0x0 (A311D_FULL_CBUS_BASE + VDEC_CBUS_RESET_OFFSET) 0x0 VDEC_CBUS_RESET_LENGTH>,
 				<0x0 (A311D_FULL_CBUS_BASE + VDEC_CBUS_DEMUX_OFFSET) 0x0 VDEC_CBUS_DEMUX_LENGTH>,
 				<0x0 (A311D_FULL_CBUS_BASE + VDEC_CBUS_PARSER_OFFSET) 0x0 VDEC_CBUS_PARSER_LENGTH>,
 				<0x0 A311D_DOS_BASE 0x0 A311D_DOS_LENGTH>,
-				<0x0 A311D_HIU_BASE 0x0 VDEC_HIUBUS_LENGTH>,
 				<0x0 A311D_AOBUS_BASE 0x0 VDEC_AOBUS_LENGTH>,
 				<0x0 A311D_DMC_BASE 0x0 A311D_DMC_LENGTH>;
 			iommus = <&stub_iommu VDEC_BTI>;
@@ -51,6 +49,8 @@
 			amlogic,canvas = <&canvas>;
 			clocks = <&clock 0x10005>, <&clock 0x10007>;
 			clock-names = "clock-dos-vdec", "clock-dos";
+			registers = <&hiu_registers 0x144 4 0x0 0x02003fd4>, <&hiu_registers 0x148 4 0x0 0x02000000>, <&hiu_registers 0x1e4 4 0x0 0x0f7f0f7f>;
+			register-names = "vdec-hiu", "vdec-hiu", "vdec-hiu";
 		};
 
 		ethmac: ethernet-phy@ff634000 {

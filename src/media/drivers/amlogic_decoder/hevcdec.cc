@@ -126,16 +126,6 @@ zx_status_t HevcDec::PowerOn() {
     kGxmMp2 = 5,
     kGxmGp0 = 6,
     kGxmXtal = 7,  // 24 MHz
-
-    // G12B has the same clock inputs as G12A.
-    kG12xFclkDiv2p5 = 0,  // 800 MHz
-    kG12xFclkDiv3 = 1,    // 666 MHz
-    kG12xFclkDiv4 = 2,    // 500 MHz
-    kG12xFclkDiv5 = 3,    // 400 MHz
-    kG12xFclkDiv7 = 4,    // 285.7 MHz
-    kG12xHifi = 5,
-    kG12xGp0 = 6,
-    kG12xXtal = 7,  // 24 MHz
   };
 
   // Pick 285.7 MHz for now.
@@ -175,7 +165,7 @@ zx_status_t HevcDec::PowerOn() {
     case DeviceType::kG12A:
     case DeviceType::kG12B:
     case DeviceType::kSM1:
-      clock_sel = kG12xFclkDiv7;
+      clock_sel = HhiHevcClkCntl::kG12xFclkDiv7;
       break;
     case DeviceType::kGXM:
       clock_sel = kGxmFclkDiv7;
@@ -187,7 +177,18 @@ zx_status_t HevcDec::PowerOn() {
   if (IsDeviceAtLeast(owner_->device_type(), DeviceType::kG12A)) {
     clock_cntl.set_front_enable(true).set_front_sel(clock_sel);
   }
-  clock_cntl.WriteTo(mmio()->hiubus);
+  HiuRegisterIo hiu(*mmio()->hiubus);
+  clock_cntl.WriteTo(&hiu);
+  if (zx::result status = hiu.status(); status.is_error()) {
+    DECODE_ERROR("Failed to enable HEVC clock: %s", status.status_string());
+    {
+      auto temp = AoRtiGenPwrSleep0::Get().ReadFrom(mmio()->aobus);
+      temp.set_reg_value(temp.reg_value() | hevc_sleep_bits());
+      temp.WriteTo(mmio()->aobus);
+    }
+    owner_->GateClocks();
+    return status.status_value();
+  }
   DosGclkEn3::Get().FromValue(0xffffffff).WriteTo(mmio()->dosbus);
   DosMemPdHevc::Get().FromValue(0).WriteTo(mmio()->dosbus);
   {
@@ -216,13 +217,18 @@ zx_status_t HevcDec::PowerOff() {
   DosMemPdHevc::Get().FromValue(0xffffffffu).WriteTo(mmio()->dosbus);
 
   // Disable clocks
+  HiuRegisterIo hiu(*mmio()->hiubus);
   HhiHevcClkCntl::Get()
       .FromValue(0)
       .set_vdec_en(false)
-      .set_vdec_sel(3)
+      .set_vdec_sel(HhiHevcClkCntl::kG12xFclkDiv5)
       .set_front_enable(false)
-      .set_front_sel(3)
-      .WriteTo(mmio()->hiubus);
+      .set_front_sel(HhiHevcClkCntl::kG12xFclkDiv5)
+      .WriteTo(&hiu);
+  zx::result hiu_status = hiu.status();
+  if (hiu_status.is_error()) {
+    DECODE_ERROR("Failed to disable HEVC clock: %s", hiu_status.status_string());
+  }
   // Turn off power gates
   {
     auto temp = AoRtiGenPwrSleep0::Get().ReadFrom(mmio()->aobus);
@@ -236,7 +242,7 @@ zx_status_t HevcDec::PowerOff() {
     return status;
   }
 
-  return ZX_OK;
+  return hiu_status.status_value();
 }
 
 void HevcDec::StartDecoding() {

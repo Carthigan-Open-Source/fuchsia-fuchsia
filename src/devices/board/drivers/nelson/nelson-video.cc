@@ -12,6 +12,7 @@
 #include <zircon/syscalls/smc.h>
 
 #include <bind/fuchsia/cpp/bind.h>
+#include <soc/aml-common/aml-registers.h>
 #include <soc/aml-meson/sm1-clk.h>
 #include <soc/aml-s905d3/s905d3-hw.h>
 
@@ -26,7 +27,6 @@ constexpr uint64_t kCbusDemuxOffset = 0x6000;
 constexpr uint64_t kCbusDemuxLength = 0x1000;
 constexpr uint64_t kCbusParserOffset = 0xe000;
 constexpr uint64_t kCbusParserLength = 0x1000;
-constexpr uint64_t kHiubusLength = 0x1000;
 constexpr uint64_t kAobusLength = 0x1000;
 
 static const std::vector<fpbus::Mmio> nelson_video_mmios{
@@ -48,10 +48,6 @@ static const std::vector<fpbus::Mmio> nelson_video_mmios{
     {{
         .base = S905D3_DOS_BASE,
         .length = S905D3_DOS_LENGTH,
-    }},
-    {{
-        .base = S905D3_HIU_BASE,
-        .length = kHiubusLength,
     }},
     {{
         .base = S905D3_AOBUS_BASE,
@@ -115,10 +111,9 @@ static const fpbus::Node video_dev = []() {
 }();
 
 zx_status_t Nelson::VideoInit() {
-  // We only map the specific pages needed of the HIU, AOBUS, and CBUS register blocks to limit MMIO
+  // We only map the specific pages needed of the AOBUS and CBUS register blocks to limit MMIO
   // access privilege. Assert that our mapped ranges do not exceed the hardware register block
   // lengths.
-  static_assert(kHiubusLength <= S905D3_HIU_LENGTH);
   static_assert(kAobusLength <= S905D3_AOBUS_LENGTH);
   static_assert(kCbusResetOffset + kCbusResetLength <= S905D3_CBUS_LENGTH);
   static_assert(kCbusDemuxOffset + kCbusDemuxLength <= S905D3_CBUS_LENGTH);
@@ -174,9 +169,23 @@ zx_status_t Nelson::VideoInit() {
           },
   }};
 
+  auto video_vdec_hiu = fuchsia_driver_framework::ParentSpec2{{
+      .bind_rules =
+          {
+              fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+              fdf::MakeAcceptBindRule(bind_fuchsia::NAME, aml_registers::REGISTER_VDEC_HIU),
+          },
+      .properties =
+          {
+              fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+              fdf::MakeProperty2(bind_fuchsia::NAME, "vdec-hiu"),
+          },
+  }};
+
   auto video_spec = fuchsia_driver_framework::CompositeNodeSpec{{
       .name = "aml_video",
-      .parents2 = {{video_canvas, video_clock_dos_vdec, video_clock_dos, video_tee}},
+      .parents2 = {{video_canvas, video_clock_dos_vdec, video_clock_dos, video_tee,
+                    video_vdec_hiu}},
   }};
 
   auto result = pbus_.buffer(arena)->AddCompositeNodeSpec(fidl::ToWire(fidl_arena, video_dev),

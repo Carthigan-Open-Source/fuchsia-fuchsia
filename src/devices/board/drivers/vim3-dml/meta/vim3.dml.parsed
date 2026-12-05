@@ -1221,6 +1221,18 @@ platform_bus_nodes {
         registers[].masks[].mask = 4294967295
         registers[].id = 3140346689
         registers[].name = "nna-ff100000"
+        registers[].mmio_id = 0
+        registers[].masks[].offset = 324
+        registers[].masks[].size = 4
+        registers[].masks[].mask = 33570772
+        registers[].masks[].offset = 328
+        registers[].masks[].size = 4
+        registers[].masks[].mask = 33554432
+        registers[].masks[].offset = 484
+        registers[].masks[].size = 4
+        registers[].masks[].mask = 259985279
+        registers[].id = 3832177152
+        registers[].name = "video-decoder-ffd00000"
       }
     }
     property { fuchsia.COMPATIBLE = "fuchsia,registers" }
@@ -1430,11 +1442,6 @@ platform_bus_nodes {
         base = 0xff620000
         length = 0x10000
         name = "dos"
-      }
-      mmio {
-        base = 0xff63c000
-        length = 0x1000
-        name = "hiu"
       }
       mmio {
         base = 0xff800000
@@ -2698,6 +2705,16 @@ composite_node_specs {
       properties {
         property { fuchsia.Service = "fuchsia.hardware.clock.Service" }
         property { fuchsia.NAME = "clock-dos-vdec" }
+      }
+    }
+    parent {
+      bind_rules {
+        Accept(fuchsia.Service, ["fuchsia.hardware.registers.Service"])
+        Accept(fuchsia.ID, [3832177152])
+      }
+      properties {
+        property { fuchsia.Service = "fuchsia.hardware.registers.Service" }
+        property { fuchsia.NAME = "vdec-hiu" }
       }
     }
   }

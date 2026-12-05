@@ -493,6 +493,11 @@ constexpr uint32_t kAuxBufSuffixSize = 0;
 
 zx_status_t H264MultiDecoder::InitializeBuffers() {
   TRACE_DURATION("media", "H264MultiDecoder::InitializeBuffers");
+  if (!power_ref_->is_valid()) {
+    LogEvent(media_metrics::StreamProcessorEvents2MigratedMetricDimensionEvent_InitializationError);
+    LOG(ERROR, "Failed to acquire power reference: %s", power_ref_->status().status_string());
+    return power_ref_->status().status_value();
+  }
 
   const uint32_t kBufferAlignShift = 16;
   const uint32_t kBufferAlignment = 1 << kBufferAlignShift;

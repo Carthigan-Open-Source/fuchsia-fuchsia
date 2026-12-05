@@ -77,6 +77,10 @@ void Mpeg12Decoder::ResetHardware() {
 void Mpeg12Decoder::InitializedFrames(std::vector<CodecFrame> frames, uint32_t width,
                                       uint32_t height, uint32_t stride) {}
 zx_status_t Mpeg12Decoder::Initialize() {
+  if (!power_ref_->is_valid()) {
+    DECODE_ERROR("Failed to acquire power reference: %s", power_ref_->status().status_string());
+    return power_ref_->status().status_value();
+  }
   uint8_t* data;
   uint32_t firmware_size;
   zx_status_t status =

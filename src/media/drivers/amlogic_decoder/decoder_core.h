@@ -8,6 +8,8 @@
 #include <lib/ddk/io-buffer.h>
 #include <lib/memory_barriers/memory_barriers.h>
 #include <lib/zx/handle.h>
+#include <lib/zx/result.h>
+#include <zircon/assert.h>
 #include <zircon/status.h>
 
 #include <mutex>
@@ -22,7 +24,7 @@ struct MmioRegisters {
   DosRegisterIo* dosbus;
   AoRegisterIo* aobus;
   DmcRegisterIo* dmc;
-  HiuRegisterIo* hiubus;
+  const registers::Registers* hiubus;
   ResetRegisterIo* reset;
   ParserRegisterIo* parser;
   DemuxRegisterIo* demux;
@@ -120,6 +122,7 @@ class DecoderCore {
     if (power_ref_count_++ == 0) {
       zx_status_t status = PowerOn();
       if (status != ZX_OK) {
+        power_ref_count_--;
         DECODE_ERROR("Failed to power on: %s", zx_status_get_string(status));
         return status;
       }
@@ -129,6 +132,7 @@ class DecoderCore {
 
   zx_status_t DecrementPowerRef() {
     std::lock_guard<std::mutex> lock(power_ref_lock_);
+    ZX_ASSERT(power_ref_count_ > 0);
     if (--power_ref_count_ == 0) {
       zx_status_t status = PowerOff();
       if (status != ZX_OK) {
@@ -153,13 +157,22 @@ class DecoderCore {
 // This is an RAII struct used to ensure the core is powered up as long as a client is using it.
 class PowerReference {
  public:
-  explicit PowerReference(DecoderCore* core) : core_(core) { core_->IncrementPowerRef(); }
+  explicit PowerReference(DecoderCore* core)
+      : core_(core), status_(zx::make_result(core_->IncrementPowerRef())) {}
   PowerReference(const PowerReference& ref) = delete;
 
-  ~PowerReference() { core_->DecrementPowerRef(); }
+  ~PowerReference() {
+    if (is_valid()) {
+      core_->DecrementPowerRef();
+    }
+  }
+
+  [[nodiscard]] bool is_valid() const { return status_.is_ok(); }
+  [[nodiscard]] zx::result<> status() const { return status_; }
 
  private:
   DecoderCore* core_;
+  zx::result<> status_;
 };
 
 }  // namespace amlogic_decoder

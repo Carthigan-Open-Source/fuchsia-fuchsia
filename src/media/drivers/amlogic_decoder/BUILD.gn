@@ -131,6 +131,7 @@ if (target_cpu == "arm64") {
       "//sdk/fidl/fuchsia.hardware.amlogiccanvas:fuchsia.hardware.amlogiccanvas_cpp",
       "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
       "//sdk/fidl/fuchsia.hardware.mediacodec:fuchsia.hardware.mediacodec_cpp",
+      "//sdk/fidl/fuchsia.hardware.registers:fuchsia.hardware.registers_cpp",
       "//sdk/fidl/fuchsia.hardware.sysmem:fuchsia.hardware.sysmem_cpp",
       "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
       "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
@@ -146,6 +147,7 @@ if (target_cpu == "arm64") {
       "//sdk/lib/fit-promise",
       "//sdk/lib/memory_barriers",
       "//src/devices/lib/driver",
+      "//src/devices/registers/lib/registers-io",
       "//src/lib/ddk",
       "//src/lib/ddktl",
       "//src/media/lib/codec_impl",
@@ -171,6 +173,7 @@ if (target_cpu == "arm64") {
       "//sdk/lib/driver/platform-device/cpp",
       "//sdk/lib/fdio",
       "//src/devices/bind/fuchsia:fuchsia_cpp",
+      "//src/devices/lib/amlogic",
       "//src/lib/ddktl",
       "//src/lib/metrics_buffer",
     ]

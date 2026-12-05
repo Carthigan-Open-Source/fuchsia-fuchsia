@@ -94,6 +94,25 @@ static const fidl_metadata::registers::Register<uint32_t> kRegisters[]{
                 },
             },
     },
+    {
+        .name = aml_registers::REGISTER_VDEC_HIU,
+        .mmio_id = HIU_MMIO,
+        .masks =
+            {
+                {
+                    .value = aml_registers::VDEC_GCLK_MPEG1_MASK,
+                    .mmio_offset = aml_registers::HHI_GCLK_MPEG1_OFFSET,
+                },
+                {
+                    .value = aml_registers::VDEC_GCLK_MPEG2_MASK,
+                    .mmio_offset = aml_registers::HHI_GCLK_MPEG2_OFFSET,
+                },
+                {
+                    .value = aml_registers::VDEC_HEVC_CLK_CNTL_MASK,
+                    .mmio_offset = aml_registers::HHI_HEVC_CLK_CNTL_OFFSET,
+                },
+            },
+    },
 };
 
 }  // namespace

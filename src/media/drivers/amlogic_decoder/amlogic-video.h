@@ -155,9 +155,6 @@ class AmlogicVideo final : public VideoDecoder::Owner,
 
   [[nodiscard]] Parser* parser() override { return parser_.get(); }
 
-  void UngateParserClock();
-  void GateParserClock();
-
   [[nodiscard]] zx_status_t ProcessVideoNoParser(const void* data, uint32_t len,
                                                  uint32_t* written_out = nullptr) override;
 
@@ -217,6 +214,8 @@ class AmlogicVideo final : public VideoDecoder::Owner,
                                                          uint32_t current_offset,
                                                          uint32_t* written_out = nullptr);
 
+  zx::result<> UngateParserClock() __TA_REQUIRES(video_decoder_lock_);
+  zx::result<> GateParserClock() __TA_REQUIRES(video_decoder_lock_);
   zx_status_t PreloadFirmwareViaTee();
   void InitializeInterrupts();
   void SwapOutCurrentInstance() __TA_REQUIRES(video_decoder_lock_);
@@ -262,11 +261,15 @@ class AmlogicVideo final : public VideoDecoder::Owner,
 
   DeviceType device_type_ = {};
   zx::resource secure_monitor_;
+  std::mutex video_decoder_lock_;
   std::optional<fdf::MmioBuffer> cbus_reset_;
   std::optional<fdf::MmioBuffer> cbus_demux_;
   std::optional<fdf::MmioBuffer> cbus_parser_;
   std::optional<DosRegisterIo> dosbus_;
-  std::optional<HiuRegisterIo> hiubus_;
+  // Guarded by video_decoder_lock_ to serialize HhiGclkMpeg1 RMWs and clock gating sequences;
+  // accesses after InitRegisters() via MmioRegisters::hiubus must also hold video_decoder_lock_.
+  __TA_GUARDED(video_decoder_lock_)
+  std::optional<registers::Registers> hiubus_;
   std::optional<AoRegisterIo> aobus_;
   std::optional<DmcRegisterIo> dmc_;
   // These are views and must destruct before the buffers:
@@ -295,7 +298,6 @@ class AmlogicVideo final : public VideoDecoder::Owner,
   std::unique_ptr<DecoderCore> hevc_core_;
   std::unique_ptr<DecoderCore> vdec1_core_;
 
-  std::mutex video_decoder_lock_;
   // This is the video decoder that's currently attached to the hardware.
   __TA_GUARDED(video_decoder_lock_)
   VideoDecoder* video_decoder_ = nullptr;

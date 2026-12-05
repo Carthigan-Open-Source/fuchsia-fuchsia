@@ -9,6 +9,7 @@
 #include <lib/ddk/device.h>
 #include <lib/ddk/driver.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
+#include <lib/fit/defer.h>
 #include <lib/media/codec_impl/codec_diagnostics.h>
 #include <lib/memory_barriers/memory_barriers.h>
 #include <lib/trace/event.h>
@@ -31,7 +32,7 @@
 
 #include <fbl/algorithm.h>
 #include <hwreg/bitfields.h>
-#include <hwreg/mmio.h>
+#include <soc/aml-common/aml-registers.h>
 
 #include "src/media/drivers/amlogic_decoder/device_ctx.h"
 #include "src/media/drivers/amlogic_decoder/device_fidl.h"
@@ -71,9 +72,8 @@ enum MmioRegion {
   kCbusDemux = 1,
   kCbusParser = 2,
   kDosbus = 3,
-  kHiubus = 4,
-  kAobus = 5,
-  kDmc = 6,
+  kAobus = 4,
+  kDmc = 5,
 };
 
 enum Interrupt {
@@ -134,28 +134,62 @@ void AmlogicVideo::AddNewDecoderInstance(std::unique_ptr<DecoderInstance> instan
 zx_status_t AmlogicVideo::UngateClocks() {
   TRACE_DURATION("media", "AmlogicVideo::UngateClocks");
   ++clock_ungate_ref_;
+  auto decrement_ref = fit::defer([this] {
+    AssertVideoDecoderLockHeld();
+    --clock_ungate_ref_;
+  });
   if (clock_ungate_ref_ == 1) {
     zx_status_t status = ToggleClock(ClockType::kClkDos, true);
     if (status != ZX_OK) {
       zxlogf(ERROR, "Failed to toggle clock: %s", zx_status_get_string(status));
       return status;
     }
-    HhiGclkMpeg1::Get()
-        .ReadFrom(&*hiubus_)
-        .set_aiu(0xff)
-        .set_demux(true)
-        .set_audio_in(true)
-        .WriteTo(&*hiubus_);
-    HhiGclkMpeg2::Get().ReadFrom(&*hiubus_).set_vpu_interrupt(true).WriteTo(&*hiubus_);
-    UngateParserClock();
+    auto disable_clk_dos = fit::defer([this] { ToggleClock(ClockType::kClkDos, false); });
+
+    HiuRegisterIo hiu(*hiubus_);
+    HhiGclkMpeg1::Get().ReadFrom(&hiu).set_aiu(0xff).set_demux(true).set_audio_in(true).WriteTo(
+        &hiu);
+    if (zx::result status = hiu.status(); status.is_error()) {
+      zxlogf(ERROR, "Failed to ungate HIU MPEG1 clocks: %s", status.status_string());
+      return status.status_value();
+    }
+    auto regate_mpeg1 = fit::defer([this] {
+      AssertVideoDecoderLockHeld();
+      HiuRegisterIo hiu(*hiubus_);
+      HhiGclkMpeg1::Get().ReadFrom(&hiu).set_aiu(0).set_demux(false).set_audio_in(false).WriteTo(
+          &hiu);
+      if (zx::result status = hiu.status(); status.is_error()) {
+        zxlogf(ERROR, "Failed to re-gate HIU MPEG1 clocks: %s", status.status_string());
+      }
+    });
+
+    static_assert((1u << HhiGclkMpeg2::kVpuInterruptBit) == aml_registers::VDEC_GCLK_MPEG2_MASK);
+    HhiGclkMpeg2::Get().FromValue(0).set_vpu_interrupt(true).WriteTo(&hiu);
+    if (zx::result status = hiu.status(); status.is_error()) {
+      zxlogf(ERROR, "Failed to ungate HIU MPEG2 clock: %s", status.status_string());
+      return status.status_value();
+    }
+    if (zx::result status = UngateParserClock(); status.is_error()) {
+      return status.status_value();
+    }
+
+    regate_mpeg1.cancel();
+    disable_clk_dos.cancel();
   }
+  decrement_ref.cancel();
   return ZX_OK;
 }
 
-void AmlogicVideo::UngateParserClock() {
+zx::result<> AmlogicVideo::UngateParserClock() {
   TRACE_DURATION("media", "AmlogicVideo::UngateParserClock");
+  HiuRegisterIo hiu(*hiubus_);
+  HhiGclkMpeg1::Get().ReadFrom(&hiu).set_u_parser_top(true).WriteTo(&hiu);
+  if (zx::result status = hiu.status(); status.is_error()) {
+    zxlogf(ERROR, "Failed to ungate parser clock: %s", status.status_string());
+    return status.take_error();
+  }
   is_parser_gated_ = false;
-  HhiGclkMpeg1::Get().ReadFrom(&*hiubus_).set_u_parser_top(true).WriteTo(&*hiubus_);
+  return zx::ok();
 }
 
 // video_decoder_lock_ held
@@ -165,27 +199,35 @@ zx_status_t AmlogicVideo::GateClocks() {
   --clock_ungate_ref_;
   if (clock_ungate_ref_ == 0) {
     // Keep VPU interrupt enabled, as it's used for vsync by the display.
-    HhiGclkMpeg1::Get()
-        .ReadFrom(&*hiubus_)
-        .set_u_parser_top(false)
-        .set_aiu(0)
-        .set_demux(false)
-        .set_audio_in(false)
-        .WriteTo(&*hiubus_);
+    // Keep u_parser_top enabled until GateParserClock() runs after disabling kClkDos.
+    HiuRegisterIo hiu(*hiubus_);
+    HhiGclkMpeg1::Get().ReadFrom(&hiu).set_aiu(0).set_demux(false).set_audio_in(false).WriteTo(
+        &hiu);
+    if (zx::result status = hiu.status(); status.is_error()) {
+      zxlogf(ERROR, "Failed to gate HIU clocks: %s", status.status_string());
+      ++clock_ungate_ref_;
+      return status.status_value();
+    }
     zx_status_t status = ToggleClock(ClockType::kClkDos, false);
     if (status != ZX_OK) {
       zxlogf(ERROR, "Failed to toggle clock: %s", zx_status_get_string(status));
       return status;
     }
-    GateParserClock();
+    return GateParserClock().status_value();
   }
   return ZX_OK;
 }
 
-void AmlogicVideo::GateParserClock() {
+zx::result<> AmlogicVideo::GateParserClock() {
   TRACE_DURATION("media", "AmlogicVideo::GateParserClock");
+  HiuRegisterIo hiu(*hiubus_);
+  HhiGclkMpeg1::Get().ReadFrom(&hiu).set_u_parser_top(false).WriteTo(&hiu);
+  if (zx::result status = hiu.status(); status.is_error()) {
+    zxlogf(ERROR, "Failed to gate parser clock: %s", status.status_string());
+    return status.take_error();
+  }
   is_parser_gated_ = true;
-  HhiGclkMpeg1::Get().ReadFrom(&*hiubus_).set_u_parser_top(false).WriteTo(&*hiubus_);
+  return zx::ok();
 }
 
 void AmlogicVideo::ClearDecoderInstance() {
@@ -1043,12 +1085,17 @@ zx_status_t AmlogicVideo::InitRegisters(zx_device_t* parent) {
   }
   dosbus_.emplace(std::move(dosbus_mmio.value()));
 
-  zx::result hiubus_mmio = pdev.MapMmio(kHiubus);
-  if (hiubus_mmio.is_error()) {
-    DECODE_ERROR("Failed to map hiubus mmio: %s", hiubus_mmio.status_string());
-    return hiubus_mmio.status_value();
+  zx::result hiu_regs_client = ddk::Device<void>::DdkConnectFragmentFidlProtocol<
+      fuchsia_hardware_registers::Service::Device>(parent, "vdec-hiu");
+  if (hiu_regs_client.is_error()) {
+    DECODE_ERROR("Failed to connect to vdec-hiu registers: %s", hiu_regs_client.status_string());
+    return hiu_regs_client.status_value();
   }
-  hiubus_.emplace(std::move(hiubus_mmio.value()));
+  zx::result hiu_io = registers::Registers::Create(std::move(hiu_regs_client.value()));
+  if (hiu_io.is_error()) {
+    DECODE_ERROR("Failed to initialize vdec-hiu registers: %s", hiu_io.status_string());
+    return hiu_io.status_value();
+  }
 
   zx::result aobus_mmio = pdev.MapMmio(kAobus);
   if (aobus_mmio.is_error()) {
@@ -1095,8 +1142,12 @@ zx_status_t AmlogicVideo::InitRegisters(zx_device_t* parent) {
   reset_.emplace(*cbus_reset_, 0);
   parser_regs_.emplace(*cbus_parser_, 0);
   demux_.emplace(*cbus_demux_, 0);
-  registers_ = std::unique_ptr<MmioRegisters>(new MmioRegisters{
-      &*dosbus_, &*aobus_, &*dmc_, &*hiubus_, &*reset_, &*parser_regs_, &*demux_});
+  {
+    std::lock_guard<std::mutex> lock(video_decoder_lock_);
+    hiubus_.emplace(std::move(hiu_io.value()));
+    registers_ = std::unique_ptr<MmioRegisters>(new MmioRegisters{
+        &*dosbus_, &*aobus_, &*dmc_, &*hiubus_, &*reset_, &*parser_regs_, &*demux_});
+  }
 
   firmware_ = std::make_unique<FirmwareBlob>(device_type_);
   status = firmware_->LoadFirmware(parent_);

@@ -20,6 +20,7 @@ inline constexpr char REGISTER_USB_PHY_FACTORY[] = "usb_phy_factory";
 inline constexpr char REGISTER_USB_PHY_POWER[] = "usb_phy_power";
 inline constexpr char REGISTER_NNA_MEMORY_PD[] = "nna_memory_pd";
 inline constexpr char REGISTER_MALI_HIU[] = "mali_hiu";
+inline constexpr char REGISTER_VDEC_HIU[] = "vdec_hiu";
 
 // REGISTER_USB_PHY_V2_RESET constants
 constexpr uint32_t USB_RESET1_REGISTER_UNKNOWN_1_MASK = 0x4;
@@ -55,6 +56,14 @@ constexpr uint32_t MALI_RESET2_MASK = 0x4000;
 // REGISTER_MALI_HIU constants
 constexpr uint32_t HHI_MALI_CLK_CNTL_OFFSET = 0x6cu << 2u;
 constexpr uint32_t MALI_HIU_CLK_CNTL_MASK = 0x8fff'0fff;
+
+// REGISTER_VDEC_HIU constants
+constexpr uint32_t HHI_GCLK_MPEG1_OFFSET = 0x51u << 2u;
+constexpr uint32_t HHI_GCLK_MPEG2_OFFSET = 0x52u << 2u;
+constexpr uint32_t HHI_HEVC_CLK_CNTL_OFFSET = 0x79u << 2u;
+constexpr uint32_t VDEC_GCLK_MPEG1_MASK = 0x0200'3fd4;
+constexpr uint32_t VDEC_GCLK_MPEG2_MASK = 0x0200'0000;
+constexpr uint32_t VDEC_HEVC_CLK_CNTL_MASK = 0x0f7f'0f7f;
 
 // REGISTER_ISP_RESET constants
 constexpr uint32_t ISP_RESET4_MASK = 0x2;

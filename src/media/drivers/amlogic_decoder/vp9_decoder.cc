@@ -325,6 +325,11 @@ uint64_t Vp9Decoder::GetMpredBufferSize(uint32_t width, uint32_t height) {
 
 zx_status_t Vp9Decoder::InitializeBuffers() {
   TRACE_DURATION("media", "Vp9Decoder::InitializeBuffers");
+  if (!power_ref_->is_valid()) {
+    LogEvent(media_metrics::StreamProcessorEvents2MigratedMetricDimensionEvent_InitializationError);
+    LOG(ERROR, "Failed to acquire power reference: %s", power_ref_->status().status_string());
+    return power_ref_->status().status_value();
+  }
 
   //
   // working buffers

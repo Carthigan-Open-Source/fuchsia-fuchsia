@@ -74,7 +74,6 @@ class FakeOwner : public DecoderCore::Owner {
 constexpr uint32_t kDosbusMemorySize = 0x10000;
 constexpr uint32_t kAobusMemorySize = 0x10000;
 constexpr uint32_t kDmcMemorySize = 0x10000;
-constexpr uint32_t kHiuBusMemorySize = 0x10000;
 }  // namespace
 
 class Vdec1UnitTest : public testing::Test {
@@ -83,18 +82,16 @@ class Vdec1UnitTest : public testing::Test {
     dosbus_ = fdf_testing::CreateMmioBuffer(kDosbusMemorySize, ZX_CACHE_POLICY_UNCACHED);
     aobus_ = fdf_testing::CreateMmioBuffer(kAobusMemorySize, ZX_CACHE_POLICY_UNCACHED);
     dmc_ = fdf_testing::CreateMmioBuffer(kDmcMemorySize, ZX_CACHE_POLICY_UNCACHED);
-    hiubus_ = fdf_testing::CreateMmioBuffer(kHiuBusMemorySize, ZX_CACHE_POLICY_UNCACHED);
 
     mmio_ = std::unique_ptr<MmioRegisters>(
-        new MmioRegisters{&*dosbus_, &*aobus_, &*dmc_, &*hiubus_, /*reset*/ nullptr,
-                          /*parser*/ nullptr, /*demux*/ nullptr});
+        new MmioRegisters{&*dosbus_, &*aobus_, &*dmc_, /*hiubus=*/nullptr, /*reset=*/nullptr,
+                          /*parser=*/nullptr, /*demux=*/nullptr});
   }
 
  protected:
   std::optional<DosRegisterIo> dosbus_;
   std::optional<AoRegisterIo> aobus_;
   std::optional<DmcRegisterIo> dmc_;
-  std::optional<HiuRegisterIo> hiubus_;
 
   std::unique_ptr<MmioRegisters> mmio_;
 };
@@ -103,14 +100,15 @@ TEST_F(Vdec1UnitTest, PowerOn) {
   FakeOwner fake_owner(mmio_.get());
   auto decoder = std::make_unique<Vdec1>(&fake_owner);
 
-  HhiVdecClkCntl::Get().FromValue(0xffff0000).WriteTo(fake_owner.mmio()->hiubus);
-  DosGclkEn::Get().FromValue(0xfffffc00).WriteTo(fake_owner.mmio()->dosbus);
+  const uint32_t non_vdec_dos_gclk_bits =
+      DosGclkEn::Get().FromValue(0xffffffff).set_vdec_en(0).reg_value();
+  DosGclkEn::Get().FromValue(non_vdec_dos_gclk_bits).WriteTo(fake_owner.mmio()->dosbus);
   {  // scope power_ref
     PowerReference power_ref(decoder.get());
+    ASSERT_TRUE(power_ref.is_valid());
     // confirm non vdec bits weren't touched
-    EXPECT_EQ(0xffff0000,
-              HhiVdecClkCntl::Get().ReadFrom(fake_owner.mmio()->hiubus).reg_value() & 0xffff0000);
-    EXPECT_EQ(0xfffffc00, DosGclkEn::Get().ReadFrom(fake_owner.mmio()->dosbus).reg_value());
+    EXPECT_EQ(non_vdec_dos_gclk_bits,
+              DosGclkEn::Get().ReadFrom(fake_owner.mmio()->dosbus).reg_value());
     EXPECT_TRUE(fake_owner.enable_clock_state(ClockType::kGclkVdec));
     EXPECT_FALSE(fake_owner.clocks_gated());
   }  // ~power_ref
@@ -126,17 +124,18 @@ TEST_F(Vdec1UnitTest, PowerOnSm1) {
 
   AoRtiGenPwrIso0::Get().FromValue(0xffffffff).WriteTo(fake_owner.mmio()->aobus);
   AoRtiGenPwrSleep0::Get().FromValue(0xffffffff).WriteTo(fake_owner.mmio()->aobus);
-  HhiVdecClkCntl::Get().FromValue(0xffff0000).WriteTo(fake_owner.mmio()->hiubus);
-  DosGclkEn::Get().FromValue(0xfffffc00).WriteTo(fake_owner.mmio()->dosbus);
+  const uint32_t non_vdec_dos_gclk_bits =
+      DosGclkEn::Get().FromValue(0xffffffff).set_vdec_en(0).reg_value();
+  DosGclkEn::Get().FromValue(non_vdec_dos_gclk_bits).WriteTo(fake_owner.mmio()->dosbus);
   {  // scope power_ref
     PowerReference power_ref(decoder.get());
+    ASSERT_TRUE(power_ref.is_valid());
     // confirm non vdec bits weren't touched
-    EXPECT_EQ(0xffff0000,
-              HhiVdecClkCntl::Get().ReadFrom(fake_owner.mmio()->hiubus).reg_value() & 0xffff0000);
-    EXPECT_EQ(0xfffffc00, DosGclkEn::Get().ReadFrom(fake_owner.mmio()->dosbus).reg_value());
-    EXPECT_EQ(0xffffffffu & ~2,
+    EXPECT_EQ(non_vdec_dos_gclk_bits,
+              DosGclkEn::Get().ReadFrom(fake_owner.mmio()->dosbus).reg_value());
+    EXPECT_EQ(AoRtiGenPwrIso0::Get().FromValue(0xffffffff).set_dos_vdec1_sm1(0).reg_value(),
               AoRtiGenPwrIso0::Get().ReadFrom(fake_owner.mmio()->aobus).reg_value());
-    EXPECT_EQ(0xffffffffu & ~2,
+    EXPECT_EQ(AoRtiGenPwrSleep0::Get().FromValue(0xffffffff).set_dos_vdec1_sm1(0).reg_value(),
               AoRtiGenPwrSleep0::Get().ReadFrom(fake_owner.mmio()->aobus).reg_value());
 
     EXPECT_TRUE(fake_owner.enable_clock_state(ClockType::kGclkVdec));

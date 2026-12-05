@@ -13,6 +13,7 @@
 #include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/driver/fake-clock/cpp/fake-clock.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
+#include <lib/fake-registers/fake-registers.h>
 #include <lib/media/codec_impl/codec_buffer.h>
 #include <lib/media/codec_impl/codec_packet.h>
 #include <lib/sync/cpp/completion.h>
@@ -27,6 +28,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <soc/aml-common/aml-registers.h>
 
 #include "src/devices/testing/mock-ddk/mock-device.h"
 #include "src/media/drivers/amlogic_decoder/codec_adapter_h264_multi.h"
@@ -150,6 +152,8 @@ struct IncomingNamespace {
   component::OutgoingDirectory outgoing_gclk_vdec{async_get_default_dispatcher()};
   fdf_fake::FakeClock fake_clk_dos{async_get_default_dispatcher()};
   component::OutgoingDirectory outgoing_clk_dos{async_get_default_dispatcher()};
+  fake_registers::FakeRegisters fake_hiu_regs{async_get_default_dispatcher()};
+  component::OutgoingDirectory outgoing_hiu_regs{async_get_default_dispatcher()};
 };
 
 constexpr uint32_t kBufferLifetimeOrdinal = 1;
@@ -202,10 +206,13 @@ class BindingTest : public testing::Test {
   void SetUp() override { ASSERT_EQ(ZX_OK, incoming_loop_.StartThread("incoming-ns-thread")); }
 
   void TearDown() override {
+    root_.reset();
     stop_fake_dma_thread_ = true;
     if (fake_dma_thread_.joinable()) {
       fake_dma_thread_.join();
     }
+    incoming_.reset();
+    incoming_loop_.Shutdown();
   }
 
   void InitPdev() {
@@ -214,7 +221,7 @@ class BindingTest : public testing::Test {
     config.use_fake_irq = true;
 
     config.device_info = {
-        .mmio_count = 7,
+        .mmio_count = 6,
         .irq_count = 4,
     };
     for (uint32_t i = 0; i < config.device_info->mmio_count; i++) {
@@ -303,6 +310,26 @@ class BindingTest : public testing::Test {
                           std::move(outgoing_endpoints.client), "clock-dos");
   }
 
+  void InitHiuRegs() {
+    auto outgoing_endpoints = fidl::Endpoints<fuchsia_io::Directory>::Create();
+    incoming_.SyncCall(
+        [server = std::move(outgoing_endpoints.server)](IncomingNamespace* infra) mutable {
+          infra->fake_hiu_regs.SetMask<uint32_t>(aml_registers::HHI_GCLK_MPEG1_OFFSET,
+                                                 aml_registers::VDEC_GCLK_MPEG1_MASK);
+          infra->fake_hiu_regs.SetMask<uint32_t>(aml_registers::HHI_GCLK_MPEG2_OFFSET,
+                                                 aml_registers::VDEC_GCLK_MPEG2_MASK);
+          infra->fake_hiu_regs.SetMask<uint32_t>(aml_registers::HHI_HEVC_CLK_CNTL_OFFSET,
+                                                 aml_registers::VDEC_HEVC_CLK_CNTL_MASK);
+          ASSERT_EQ(ZX_OK, infra->outgoing_hiu_regs
+                               .AddService<fuchsia_hardware_registers::Service>(
+                                   infra->fake_hiu_regs.GetInstanceHandler())
+                               .status_value());
+          ASSERT_EQ(ZX_OK, infra->outgoing_hiu_regs.Serve(std::move(server)).status_value());
+        });
+    root_->AddFidlService(fuchsia_hardware_registers::Service::Name,
+                          std::move(outgoing_endpoints.client), "vdec-hiu");
+  }
+
   void InitFirmware() {
     struct PackageEntryHeader {
       char name[32];
@@ -379,6 +406,7 @@ class BindingTest : public testing::Test {
     InitCanvas();
     InitGclkVdec();
     InitClkDos();
+    InitHiuRegs();
     InitFirmware();
     auto device = std::make_unique<DeviceCtx>(&driver_ctx_, root_.get());
     amlogic_decoder::AmlogicVideo* video = device->video();
@@ -390,6 +418,12 @@ class BindingTest : public testing::Test {
 
     // The root device has taken ownership of the device.
     return device.release();
+  }
+
+  void RemoveDevice(DeviceCtx* device) {
+    device->DdkAsyncRemove();
+    mock_ddk::ReleaseFlaggedDevices(root_.get());
+    root_.reset();
   }
 
   zx::vmo dosbus_vmo_;
@@ -499,6 +533,179 @@ TEST_F(BindingTest, CodecFactoryAndDecoderLifecycle) {
   device->DdkAsyncRemove();
   mock_ddk::ReleaseFlaggedDevices(root_.get());
   root_.reset();
+}
+
+TEST_F(BindingTest, HiuClocksAndHevcPowerViaRegistersIo) {
+  auto device = Init();
+  amlogic_decoder::AmlogicVideo* video = device->video();
+
+  constexpr uint32_t kMpeg1NonOwnedBits = ~aml_registers::VDEC_GCLK_MPEG1_MASK;
+  constexpr uint32_t kMpeg2NonOwnedBits = ~aml_registers::VDEC_GCLK_MPEG2_MASK;
+  constexpr uint32_t kHevcNonOwnedBits = ~aml_registers::VDEC_HEVC_CLK_CNTL_MASK;
+  incoming_.SyncCall([=](IncomingNamespace* infra) {
+    infra->fake_hiu_regs.SetRegister<uint32_t>(HhiGclkMpeg1::Get().addr(), kMpeg1NonOwnedBits);
+    infra->fake_hiu_regs.SetRegister<uint32_t>(HhiGclkMpeg2::Get().addr(), kMpeg2NonOwnedBits);
+    infra->fake_hiu_regs.SetRegister<uint32_t>(HhiHevcClkCntl::Get().addr(), kHevcNonOwnedBits);
+  });
+
+  EXPECT_EQ(ZX_OK, video->hevc_core()->IncrementPowerRef());
+  incoming_.SyncCall([=](IncomingNamespace* infra) {
+    EXPECT_EQ(kMpeg1NonOwnedBits | aml_registers::VDEC_GCLK_MPEG1_MASK,
+              infra->fake_hiu_regs.GetRegister<uint32_t>(HhiGclkMpeg1::Get().addr()));
+    EXPECT_EQ(kMpeg2NonOwnedBits | aml_registers::VDEC_GCLK_MPEG2_MASK,
+              infra->fake_hiu_regs.GetRegister<uint32_t>(HhiGclkMpeg2::Get().addr()));
+    EXPECT_EQ(kHevcNonOwnedBits | HhiHevcClkCntl::Get()
+                                      .FromValue(0)
+                                      .set_vdec_en(true)
+                                      .set_vdec_sel(HhiHevcClkCntl::kG12xFclkDiv7)
+                                      .set_front_enable(true)
+                                      .set_front_sel(HhiHevcClkCntl::kG12xFclkDiv7)
+                                      .reg_value(),
+              infra->fake_hiu_regs.GetRegister<uint32_t>(HhiHevcClkCntl::Get().addr()));
+  });
+
+  EXPECT_EQ(ZX_OK, video->hevc_core()->DecrementPowerRef());
+  incoming_.SyncCall([=](IncomingNamespace* infra) {
+    EXPECT_EQ(kMpeg1NonOwnedBits,
+              infra->fake_hiu_regs.GetRegister<uint32_t>(HhiGclkMpeg1::Get().addr()));
+    EXPECT_EQ(kMpeg2NonOwnedBits | aml_registers::VDEC_GCLK_MPEG2_MASK,
+              infra->fake_hiu_regs.GetRegister<uint32_t>(HhiGclkMpeg2::Get().addr()));
+    EXPECT_EQ(kHevcNonOwnedBits | HhiHevcClkCntl::Get()
+                                      .FromValue(0)
+                                      .set_vdec_en(false)
+                                      .set_vdec_sel(HhiHevcClkCntl::kG12xFclkDiv5)
+                                      .set_front_enable(false)
+                                      .set_front_sel(HhiHevcClkCntl::kG12xFclkDiv5)
+                                      .reg_value(),
+              infra->fake_hiu_regs.GetRegister<uint32_t>(HhiHevcClkCntl::Get().addr()));
+  });
+
+  device->DdkAsyncRemove();
+  mock_ddk::ReleaseFlaggedDevices(root_.get());
+  root_.reset();
+}
+
+TEST_F(BindingTest, UngateClocksMpeg1WriteErrorDisablesClkDos) {
+  auto* device = Init();
+  amlogic_decoder::AmlogicVideo* video = device->video();
+
+  incoming_.SyncCall(
+      [](IncomingNamespace* infra) { infra->fake_hiu_regs.InjectNextWriteError(ZX_ERR_IO); });
+
+  {
+    PowerReference failed_ref(video->hevc_core());
+    EXPECT_FALSE(failed_ref.is_valid());
+    EXPECT_EQ(ZX_ERR_IO, failed_ref.status().status_value());
+  }
+
+  incoming_.SyncCall([](IncomingNamespace* infra) { EXPECT_FALSE(infra->fake_clk_dos.enabled()); });
+
+  // A subsequent IncrementPowerRef succeeds because clock_ungate_ref_ was decremented on error.
+  EXPECT_EQ(ZX_OK, video->hevc_core()->IncrementPowerRef());
+  incoming_.SyncCall([](IncomingNamespace* infra) { EXPECT_TRUE(infra->fake_clk_dos.enabled()); });
+  EXPECT_EQ(ZX_OK, video->hevc_core()->DecrementPowerRef());
+
+  RemoveDevice(device);
+}
+
+TEST_F(BindingTest, UngateClocksMpeg2WriteErrorRegatesMpeg1AndDisablesClkDos) {
+  auto* device = Init();
+  amlogic_decoder::AmlogicVideo* video = device->video();
+
+  constexpr uint32_t kMpeg1NonOwnedBits = ~aml_registers::VDEC_GCLK_MPEG1_MASK;
+  incoming_.SyncCall([=](IncomingNamespace* infra) {
+    infra->fake_hiu_regs.SetRegister<uint32_t>(HhiGclkMpeg1::Get().addr(), kMpeg1NonOwnedBits);
+    infra->fake_hiu_regs.SetMask<uint32_t>(aml_registers::HHI_GCLK_MPEG2_OFFSET, 0);
+  });
+
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS, video->hevc_core()->IncrementPowerRef());
+  incoming_.SyncCall([=](IncomingNamespace* infra) {
+    EXPECT_FALSE(infra->fake_clk_dos.enabled());
+    EXPECT_EQ(kMpeg1NonOwnedBits,
+              infra->fake_hiu_regs.GetRegister<uint32_t>(HhiGclkMpeg1::Get().addr()));
+  });
+
+  RemoveDevice(device);
+}
+
+TEST_F(BindingTest, HevcPowerOnWriteErrorRollsBackClocksAndRef) {
+  auto* device = Init();
+  amlogic_decoder::AmlogicVideo* video = device->video();
+
+  constexpr uint32_t kMpeg1NonOwnedBits = ~aml_registers::VDEC_GCLK_MPEG1_MASK;
+  incoming_.SyncCall([=](IncomingNamespace* infra) {
+    infra->fake_hiu_regs.SetRegister<uint32_t>(HhiGclkMpeg1::Get().addr(), kMpeg1NonOwnedBits);
+    infra->fake_hiu_regs.SetMask<uint32_t>(aml_registers::HHI_HEVC_CLK_CNTL_OFFSET, 0);
+  });
+
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS, video->hevc_core()->IncrementPowerRef());
+  EXPECT_NE(0u, AoRtiGenPwrSleep0::Get().ReadFrom(video->mmio()->aobus).reg_value());
+  incoming_.SyncCall([=](IncomingNamespace* infra) {
+    EXPECT_FALSE(infra->fake_clk_dos.enabled());
+    EXPECT_EQ(kMpeg1NonOwnedBits,
+              infra->fake_hiu_regs.GetRegister<uint32_t>(HhiGclkMpeg1::Get().addr()));
+    infra->fake_hiu_regs.SetMask<uint32_t>(aml_registers::HHI_HEVC_CLK_CNTL_OFFSET,
+                                           aml_registers::VDEC_HEVC_CLK_CNTL_MASK);
+  });
+
+  EXPECT_EQ(ZX_OK, video->hevc_core()->IncrementPowerRef());
+  incoming_.SyncCall([](IncomingNamespace* infra) { EXPECT_TRUE(infra->fake_clk_dos.enabled()); });
+  EXPECT_EQ(ZX_OK, video->hevc_core()->DecrementPowerRef());
+
+  RemoveDevice(device);
+}
+
+TEST_F(BindingTest, HevcPowerOffWriteErrorStillGatesClocks) {
+  auto* device = Init();
+  amlogic_decoder::AmlogicVideo* video = device->video();
+
+  EXPECT_EQ(ZX_OK, video->hevc_core()->IncrementPowerRef());
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    EXPECT_TRUE(infra->fake_clk_dos.enabled());
+    infra->fake_hiu_regs.InjectNextWriteError(ZX_ERR_IO);
+  });
+
+  EXPECT_EQ(ZX_ERR_IO, video->hevc_core()->DecrementPowerRef());
+  incoming_.SyncCall([](IncomingNamespace* infra) { EXPECT_FALSE(infra->fake_clk_dos.enabled()); });
+
+  RemoveDevice(device);
+}
+
+TEST_F(BindingTest, GateClocksWriteErrorKeepsClocksUngatedAndRefBalanced) {
+  auto* device = Init();
+  amlogic_decoder::AmlogicVideo* video = device->video();
+
+  EXPECT_EQ(ZX_OK, video->vdec1_core()->IncrementPowerRef());
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    EXPECT_EQ(std::optional<bool>(true), infra->fake_clk_dos.take_enabled());
+    infra->fake_hiu_regs.InjectNextWriteError(ZX_ERR_IO);
+  });
+
+  // Vdec1::PowerOff does not touch HIU before calling GateClocks, so the injected error fails the
+  // HhiGclkMpeg1 write inside GateClocks and restores clock_ungate_ref_.
+  EXPECT_EQ(ZX_ERR_IO, video->vdec1_core()->DecrementPowerRef());
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    EXPECT_TRUE(infra->fake_clk_dos.enabled());
+    EXPECT_EQ(std::nullopt, infra->fake_clk_dos.take_enabled());
+    EXPECT_EQ(aml_registers::VDEC_GCLK_MPEG1_MASK,
+              infra->fake_hiu_regs.GetRegister<uint32_t>(HhiGclkMpeg1::Get().addr()) &
+                  aml_registers::VDEC_GCLK_MPEG1_MASK);
+  });
+
+  // Because clock_ungate_ref_ remained 1, another power-on does not send a duplicate kClkDos vote.
+  EXPECT_EQ(ZX_OK, video->vdec1_core()->IncrementPowerRef());
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    EXPECT_EQ(std::nullopt, infra->fake_clk_dos.take_enabled());
+  });
+  EXPECT_EQ(ZX_OK, video->vdec1_core()->DecrementPowerRef());
+
+  {
+    std::lock_guard lock(*video->video_decoder_lock());
+    EXPECT_EQ(ZX_OK, video->GateClocks());
+  }
+  incoming_.SyncCall([](IncomingNamespace* infra) { EXPECT_FALSE(infra->fake_clk_dos.enabled()); });
+
+  RemoveDevice(device);
 }
 
 TEST_F(BindingTest, H264AdapterAvccParsing) {

@@ -6,6 +6,7 @@
 #define SRC_MEDIA_DRIVERS_AMLOGIC_DECODER_REGISTERS_H_
 
 #include <lib/driver/mmio/cpp/mmio.h>
+#include <lib/registers/registers-io.h>
 
 #include <hwreg/bitfields.h>
 
@@ -23,12 +24,10 @@ class TypedRegisterBase : public hwreg::RegisterBase<DerivedType, IntType, Print
   using Mmio = MmioType;
   using AddrType = TypedRegisterAddr<SelfType>;
   SelfType& ReadFrom(MmioType* reg_io) {
-    return hwreg::RegisterBase<DerivedType, IntType, PrinterState>::ReadFrom(
-        static_cast<fdf::MmioBuffer*>(reg_io));
+    return hwreg::RegisterBase<DerivedType, IntType, PrinterState>::ReadFrom(reg_io);
   }
   SelfType& WriteTo(MmioType* reg_io) {
-    return hwreg::RegisterBase<DerivedType, IntType, PrinterState>::WriteTo(
-        static_cast<fdf::MmioBuffer*>(reg_io));
+    return hwreg::RegisterBase<DerivedType, IntType, PrinterState>::WriteTo(reg_io);
   }
 };
 
@@ -65,9 +64,10 @@ class AoRegisterIo : public fdf::MmioBuffer {
 };
 
 // Hiubus mainly seems to handle clock control and gating.
-class HiuRegisterIo : public fdf::MmioBuffer {
+class HiuRegisterIo : public registers::RegistersIo {
  public:
-  HiuRegisterIo(fdf::MmioBuffer mmio) : fdf::MmioBuffer(std::move(mmio)) {}
+  explicit HiuRegisterIo(const registers::Registers& registers)
+      : registers::RegistersIo(registers) {}
 };
 
 // The DMC is the DDR memory controller.
@@ -518,14 +518,15 @@ DEFINE_REGISTER(HevcMdecPicDcCtrl, DosRegisterIo, 0x398e);
 DEFINE_REGISTER(HevcMdecPicDcStatus, DosRegisterIo, 0x398f);
 DEFINE_REGISTER(HevcDcacDmaCtrl, DosRegisterIo, 0x3e12);
 
-DEFINE_REGISTER(AoRtiGenPwrSleep0, AoRegisterIo, 0x3a);
-DEFINE_REGISTER(AoRtiGenPwrIso0, AoRegisterIo, 0x3b);
-REGISTER_NAME(AoRtiGenPwrAck0, AoRegisterIo, 0x3c)
-  DEF_BIT(1, dos_vdec1);
+REGISTER_NAME(AoRtiGenPwrSleep0, AoRegisterIo, 0x3a)
+  DEF_BIT(1, dos_vdec1_sm1);
 };
 
-REGISTER_NAME(HhiGclkMpeg0, HiuRegisterIo, 0x50)
-  DEF_BIT(1, dos);
+REGISTER_NAME(AoRtiGenPwrIso0, AoRegisterIo, 0x3b)
+  DEF_BIT(1, dos_vdec1_sm1);
+};
+REGISTER_NAME(AoRtiGenPwrAck0, AoRegisterIo, 0x3c)
+  DEF_BIT(1, dos_vdec1);
 };
 
 REGISTER_NAME(HhiGclkMpeg1, HiuRegisterIo, 0x51)
@@ -536,16 +537,22 @@ REGISTER_NAME(HhiGclkMpeg1, HiuRegisterIo, 0x51)
 };
 
 REGISTER_NAME(HhiGclkMpeg2, HiuRegisterIo, 0x52)
-  DEF_BIT(25, vpu_interrupt);
-};
-
-REGISTER_NAME(HhiVdecClkCntl, HiuRegisterIo, 0x78)
-  DEF_BIT(8, vdec_en);
-  DEF_FIELD(11, 9, vdec_sel);
-  DEF_FIELD(6, 0, vdec_div);
+  static constexpr uint32_t kVpuInterruptBit = 25;
+  DEF_BIT(kVpuInterruptBit, vpu_interrupt);
 };
 
 REGISTER_NAME(HhiHevcClkCntl, HiuRegisterIo, 0x79)
+  // G12B has the same clock inputs as G12A.
+  enum ClockSource {
+    kG12xFclkDiv2p5 = 0,  // 800 MHz
+    kG12xFclkDiv3 = 1,    // 666 MHz
+    kG12xFclkDiv4 = 2,    // 500 MHz
+    kG12xFclkDiv5 = 3,    // 400 MHz
+    kG12xFclkDiv7 = 4,    // 285.7 MHz
+    kG12xHifi = 5,
+    kG12xGp0 = 6,
+    kG12xXtal = 7,        // 24 MHz
+  };
   DEF_BIT(24, vdec_en);
   DEF_FIELD(27, 25, vdec_sel);
   DEF_FIELD(22, 16, vdec_div);

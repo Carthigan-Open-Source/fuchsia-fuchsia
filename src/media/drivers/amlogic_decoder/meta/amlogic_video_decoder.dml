@@ -48,5 +48,10 @@
             name: "clock-dos",
             service: "fuchsia.hardware.clock.Service",
         },
+        {
+            name: "vdec-hiu",
+            service: "fuchsia.hardware.registers.Service",
+            bind: { match_name: true },
+        },
     ],
 }
