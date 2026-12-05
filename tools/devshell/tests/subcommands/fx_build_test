@@ -37,6 +37,7 @@ BT_FILE_DEPS=(
 
     # Python modules directly imported by main_build.py
     # LINT.IfChange(main_build_python_imports)
+    "build/api/debug_symbols.py"
     "build/auth/auth_env.py"
     "build/bazel/scripts/bazel_invocation.py"
     "build/profile/procfs.py"

@@ -95,6 +95,7 @@ if (is_host) {
       ":*",
       "//build:*",
       "//build/bazel/scripts:*",
+      "//build/scripts:*",
     ]
     enable_mypy = false
   }

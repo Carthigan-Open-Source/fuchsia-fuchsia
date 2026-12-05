@@ -39,6 +39,7 @@ from typing import Any, Self, TextIO
 
 # Expects FUCHSIA_DIR to be present in sys.path (via PYTHONPATH).
 # LINT.IfChange(main_build_python_imports)
+from build.api import debug_symbols
 from build.auth import auth_env
 from build.auth.auth_env import AuthType
 from build.bazel.scripts import bazel_invocation as bazel_inv
@@ -1990,6 +1991,16 @@ class BuildCommandExecution(object):
                 f"Build command execution completed with status {return_code}",
                 config.verbose,
             )
+
+        if self.is_build and return_code == 0:
+            pruned_count = debug_symbols.prune_unreferenced_build_id_files(
+                self.invocation.context.build_dir / ".build-id"
+            )
+            if pruned_count > 0:
+                ts_msg(
+                    f"Pruned {pruned_count} unreferenced file(s) from .build-id",
+                    config.verbose,
+                )
 
         return BuildResult(return_code=return_code)
 

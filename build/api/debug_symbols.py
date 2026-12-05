@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import shutil
+import stat
 import subprocess
 import time
 import typing as T
@@ -48,6 +49,46 @@ def _hardlink_file_atomic(src_path: Path | str, dst_path: Path | str) -> None:
         # inode, os.replace() is a no-op and leaves tmp_path behind. Also
         # cleans up tmp_path if an exception occurred before os.replace().
         tmp_path.unlink(missing_ok=True)
+
+
+def prune_unreferenced_build_id_files(build_id_dir: Path | str) -> int:
+    """Remove unreferenced regular files (st_nlink == 1) from a .build-id dir.
+
+    Because both GN (buildidtool) and Bazel (_hardlink_file_atomic) populate
+    <outdir>/.build-id strictly via hardlinks to build outputs elsewhere in
+    <outdir>, any regular file whose link count has dropped to 1 has had its
+    canonical output replaced or deleted.
+
+    Args:
+        build_id_dir: Path to the .build-id directory.
+    Returns:
+        The number of unreferenced files removed.
+    """
+    build_id_path = Path(build_id_dir)
+    if not build_id_path.is_dir():
+        return 0
+
+    removed_count = 0
+    with os.scandir(build_id_path) as bucket_entries:
+        for bucket in bucket_entries:
+            if not bucket.is_dir(follow_symlinks=False):
+                continue
+            with os.scandir(bucket.path) as file_entries:
+                for entry in file_entries:
+                    try:
+                        entry_stat = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if (
+                        stat.S_ISREG(entry_stat.st_mode)
+                        and entry_stat.st_nlink == 1
+                    ):
+                        try:
+                            os.unlink(entry.path)
+                            removed_count += 1
+                        except FileNotFoundError:
+                            pass
+    return removed_count
 
 
 def _find_build_id_in_notes(data: bytes, align: int = 4) -> str:

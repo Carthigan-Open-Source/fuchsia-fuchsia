@@ -145,6 +145,7 @@ py_library(
         ":python_subprocess",
         ":signal_utils",
         ":top_build_wrap",
+        "//build/api:debug_symbols",
         "//build/auth:auth_env",
         "//build/bazel/scripts:bazel_invocation",
         "//build/profile:procfs",

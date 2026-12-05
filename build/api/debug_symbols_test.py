@@ -1679,6 +1679,50 @@ with open(args.out_file, "wt") as f:
             ),
         )
 
+    def test_prune_unreferenced_build_id_files(self) -> None:
+        build_id_dir = self._root / "out" / ".build-id"
+        # Missing directory is a clean no-op.
+        self.assertEqual(
+            debug_symbols.prune_unreferenced_build_id_files(build_id_dir), 0
+        )
+
+        # Populate a mix of hardlinked (live), unreferenced (nlink == 1),
+        # symlinked, and top-level entries.
+        live_src = self._root / "debug_1.so"
+        live_dst = build_id_dir / "42" / "0000000000.debug"
+        debug_symbols._hardlink_file_atomic(live_src, live_dst)
+
+        stale_debug = build_id_dir / "42" / "stale_entry.debug"
+        stale_debug.write_bytes(b"stale-debug")
+        stale_stripped = build_id_dir / "ab" / "stale_stripped"
+        stale_stripped.parent.mkdir(parents=True, exist_ok=True)
+        stale_stripped.write_bytes(b"stale-stripped")
+
+        symlink_entry = build_id_dir / "42" / "symlink.debug"
+        symlink_entry.symlink_to(live_src)
+
+        top_level_marker = build_id_dir / ".empty-on-purpose"
+        top_level_marker.write_text("")
+
+        self.assertEqual(
+            debug_symbols.prune_unreferenced_build_id_files(build_id_dir), 2
+        )
+        self.assertTrue(live_dst.is_file())
+        self.assertEqual(live_dst.stat().st_nlink, 2)
+        self.assertFalse(stale_debug.exists())
+        self.assertFalse(stale_stripped.exists())
+        self.assertTrue(symlink_entry.is_symlink())
+        self.assertTrue(top_level_marker.is_file())
+
+        # Once the live source is unlinked, its .build-id entry drops to
+        # nlink == 1 and is pruned on the next sweep.
+        live_src.unlink()
+        self.assertEqual(live_dst.stat().st_nlink, 1)
+        self.assertEqual(
+            debug_symbols.prune_unreferenced_build_id_files(build_id_dir), 1
+        )
+        self.assertFalse(live_dst.exists())
+
     def test_verify_elf_sizes_clean_pass_and_exemptions(self) -> None:
         fuchsia_dir = self._root / "fuchsia"
         build_dir = fuchsia_dir / "out" / "default"

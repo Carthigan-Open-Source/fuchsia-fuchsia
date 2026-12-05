@@ -2300,6 +2300,73 @@ class BuildCommandExecutionTest(MainBuildTestBase):
             ["[main_build.py] Running: VAR=VAL cmd arg", "cmd arg"],
         )
 
+    @mock.patch.object(signal_utils, "SignalManagedProcess")
+    def test_run_prunes_unreferenced_build_id_files_on_success(
+        self, mock_managed: mock.Mock
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            build_dir = pathlib.Path(td)
+            context = self.create_context(build_dir=build_dir)
+            with self.mock_invocation_context():
+                invocation = main_build.BuildInvocation(context)
+
+            build_id_dir = build_dir / ".build-id"
+            live_src = build_dir / "live_bin.unstripped"
+            live_src.write_bytes(b"live")
+            live_dst = build_id_dir / "aa" / "1111.debug"
+            live_dst.parent.mkdir(parents=True, exist_ok=True)
+            os.link(live_src, live_dst)
+
+            stale_dst = build_id_dir / "bb" / "2222.debug"
+            stale_dst.parent.mkdir(parents=True, exist_ok=True)
+            stale_dst.write_bytes(b"stale")
+
+            mock_managed.return_value.run.return_value = 0
+            exec_info = main_build.BuildCommandExecution(
+                full_command=["cmd", "arg"],
+                env={"VAR": "VAL"},
+                invocation=invocation,
+                is_build=True,
+            )
+            self.assertEqual(exec_info._run_without_locking().return_code, 0)
+            self.assertTrue(live_dst.is_file())
+            self.assertFalse(stale_dst.exists())
+
+    @mock.patch.object(signal_utils, "SignalManagedProcess")
+    def test_run_skips_build_id_prune_on_failure_dry_run_or_non_build(
+        self, mock_managed: mock.Mock
+    ) -> None:
+        for dry_run, is_build, rc in (
+            (False, True, 1),
+            (True, True, 0),
+            (False, False, 0),
+        ):
+            with self.subTest(dry_run=dry_run, is_build=is_build, rc=rc):
+                with tempfile.TemporaryDirectory() as td:
+                    build_dir = pathlib.Path(td)
+                    context = self.create_context(
+                        build_dir=build_dir, dry_run=dry_run
+                    )
+                    with self.mock_invocation_context():
+                        invocation = main_build.BuildInvocation(context)
+
+                    stale_dst = build_dir / ".build-id" / "bb" / "2222.debug"
+                    stale_dst.parent.mkdir(parents=True, exist_ok=True)
+                    stale_dst.write_bytes(b"stale")
+
+                    mock_managed.return_value.run.return_value = rc
+                    exec_info = main_build.BuildCommandExecution(
+                        full_command=["cmd", "arg"],
+                        env={"VAR": "VAL"},
+                        invocation=invocation,
+                        is_build=is_build,
+                    )
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(
+                            exec_info._run_without_locking().return_code, rc
+                        )
+                    self.assertTrue(stale_dst.is_file())
+
 
 class BuildLockTest(unittest.TestCase):
     @mock.patch.object(os, "getpid", return_value=1234, autospec=True)

@@ -48,6 +48,7 @@ py_library(
     visibility = [
         "//build:__pkg__",
         "//build/bazel/scripts:__pkg__",
+        "//build/scripts:__pkg__",
     ],
 )
 
