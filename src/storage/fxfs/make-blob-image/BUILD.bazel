@@ -42,9 +42,6 @@ rustc_library(
 rustc_test(
     name = "make-blob-image_test",
     srcs = _SRCS,
-    # Propagates `tmp_storage.shard.cml` to `fx_unittest_component` in Bazel
-    # and maps to `deps` in GN via bazel2gn.
-    aspect_hints = ["//src/sys/test_runners:tmp_storage"],
     crate_name = "fxfs_make_blob_image_lib_test",
     edition = "2024",
     visibility = ["//src/storage/fxfs:__subpackages__"],

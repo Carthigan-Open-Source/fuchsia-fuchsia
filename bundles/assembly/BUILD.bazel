@@ -3481,7 +3481,7 @@ assembly_input_bundle(
     memory_buckets = ["//src/memory/buckets:fxfs_buckets.json5"],
     bootfs_packages = [
         "//bundles/assembly/bazel_inputs/src/storage/gpt/component:package",
-        "//src/storage/fxfs:package",
+        "//bundles/assembly/bazel_inputs/src/storage/fxfs:package",
         "//src/storage/crypt/fxfs:package",
     ],
 )

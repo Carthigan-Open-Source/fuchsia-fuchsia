@@ -78,5 +78,4 @@ rustc_test("make-blob-image_test") {
            "//src/lib/fuchsia",
            "//third_party/rust_crates:assert_matches",
          ]
-  deps += [ "//src/sys/test_runners:tmp_storage" ]
 }
