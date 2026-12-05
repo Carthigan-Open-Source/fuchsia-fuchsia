@@ -22,8 +22,14 @@ pub struct VmoMapping {
 pub type VmoMemory = Memory<VmoMapping>;
 
 impl VmoMapping {
-    /// Map the specified memory range of the given Vmo in the root Vmar for this process and
-    /// return an object that maintains the mapping for its lifetime.
+    /// Maps the specified memory range of the given Vmo in the root Vmar for this process with
+    /// [`CachePolicy::UnCachedDevice`] and returns an object that maintains the mapping for its
+    /// lifetime.
+    ///
+    /// `CachePolicy::UnCachedDevice` maps to `Device-nGnRE` on AArch64, `UC` on x86-64, and
+    /// `PBMT_IO` on RISC-V with Svpbmt. On AArch64, `Device-nGnRE` permits early write
+    /// acknowledgement; see [`crate::Mmio::write_barrier`] and [`crate::MmioExt::read_back`] when
+    /// a later access to a different peripheral (register block) depends on prior stores.
     ///
     /// Errors:
     /// - [Status::OUT_OF_RANGE]: if `size > isize::MAX`.
@@ -35,11 +41,21 @@ impl VmoMapping {
 
     /// Like [`VmoMapping::map`] but specifying a `cache_policy`.
     ///
-    /// *NOTE*: Code targeting a real MMIO mapped region must *always* use
-    /// [`CachePolicy::UnCachedDevice`] and production code should prefer to use
-    /// [`VmoMapping::map`]. This is exposed *exclusively* to allow test code to
-    /// pick a different cache policy when `vmo` is not in fact backed by an
-    /// actual MMIO VMO.
+    /// Production code accessing MMIO registers with read or write side effects should normally
+    /// prefer [`VmoMapping::map`], which uses [`CachePolicy::UnCachedDevice`] (`Device-nGnRE` on
+    /// AArch64, `UC` on x86-64, and `PBMT_IO` on RISC-V with Svpbmt) paired with
+    /// [`crate::MmioExt::read_back`] when prior stores must reach one peripheral (register block)
+    /// before accessing another.
+    ///
+    /// Other cache policies apply in specific situations:
+    /// - [`CachePolicy::Cached`]: unit tests where `vmo` is backed by ordinary RAM rather than
+    ///   device memory.
+    /// - [`CachePolicy::WriteCombining`]: prefetchable device memory that tolerates speculative
+    ///   reads and write combining or reordering, such as framebuffers.
+    /// - [`CachePolicy::UnCached`]: selects `Device-nGnRnE` (disabling early write
+    ///   acknowledgement) on AArch64 and `UC` on x86-64, but maps to `PBMT_NC` (idempotent, weakly
+    ///   ordered normal memory) on RISC-V with Svpbmt. Do not use `CachePolicy::UnCached` for
+    ///   portable MMIO register mappings.
     pub fn map_with_cache_policy(
         offset: usize,
         size: usize,
@@ -175,5 +191,30 @@ mod tests {
 
         // The mapping should have been unmapped by now.
         assert_eq!(vmo_read_handle.info().unwrap().num_mappings, 0);
+    }
+
+    #[test]
+    fn test_map_with_cache_policy() {
+        const TEST_LEN: usize = 256;
+
+        let default_vmo = Vmo::create(TEST_LEN as u64).unwrap();
+        let default_dup = default_vmo.duplicate_handle(Rights::SAME_RIGHTS).unwrap();
+        let _default_mmio = VmoMapping::map(0, TEST_LEN, default_vmo).unwrap();
+        assert_eq!(default_dup.info().unwrap().cache_policy(), CachePolicy::UnCachedDevice);
+        // Changing cache policy while already mapped must fail with BAD_STATE.
+        assert_eq!(
+            VmoMapping::map_with_cache_policy(0, TEST_LEN, default_dup, CachePolicy::UnCached)
+                .err(),
+            Some(Status::BAD_STATE)
+        );
+
+        for policy in [CachePolicy::Cached, CachePolicy::UnCached, CachePolicy::WriteCombining] {
+            let vmo = Vmo::create(TEST_LEN as u64).unwrap();
+            let dup = vmo.duplicate_handle(Rights::READ).unwrap();
+            let mut mmio = VmoMapping::map_with_cache_policy(0, TEST_LEN, vmo, policy).unwrap();
+            assert_eq!(dup.info().unwrap().cache_policy(), policy);
+            mmio.store32(0, 0x1234_5678);
+            assert_eq!(mmio.load32(0), 0x1234_5678);
+        }
     }
 }
