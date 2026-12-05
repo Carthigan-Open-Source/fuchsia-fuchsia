@@ -43,6 +43,7 @@ from datetime import timedelta
 import fuchsia_base_test
 import utils
 from honeydew import errors as honeydew_errors
+from honeydew.affordances.drivers.battery import battery as battery_affordance
 from honeydew.device_classes import android_device
 from honeydew.transports.ffx import types as ffx_types
 from honeydew.utils import control_flows
@@ -74,7 +75,22 @@ class CompositeBatteryRestartTest(fuchsia_base_test.FuchsiaBaseTest):
         except honeydew_errors.NotSupportedError:
             pass
 
-        moniker = utils.discover_battery_moniker(self.dut)
+        moniker = next(
+            (
+                m
+                for m in self.dut.component.find_capability_monikers(
+                    battery_affordance.BATTERY_SERVICE
+                )
+                if "devfs_driver" not in m
+            ),
+            None,
+        )
+        asserts.assert_is_not_none(
+            moniker,
+            f"No component declaring `{battery_affordance.BATTERY_SERVICE}` "
+            f"found on {self.dut.device_name}",
+        )
+        assert moniker is not None
         driver_url = utils.resolve_driver_url(self.dut, moniker)
         _LOGGER.info(
             "Discovered battery driver moniker=%s, url=%s", moniker, driver_url

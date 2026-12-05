@@ -11,6 +11,7 @@ import fuchsia_base_test
 import utils
 from honeydew import errors as honeydew_errors
 from honeydew.affordances.drivers.battery import types as battery_types
+from honeydew.affordances.drivers.charger import types as charger_types
 from honeydew.utils import control_flows
 from honeydew.utils.deadline import Deadline
 from mobly import asserts, test_runner
@@ -34,7 +35,16 @@ class BatteryTest(fuchsia_base_test.FuchsiaBaseTest):
         self.dut.fuchsia_controller.create_context()
         # `DebugService` overrides are sticky across channel close per
         # `charger.fidl`; clear any stale override from an interrupted prior run.
-        await utils.clear_charger_debug_control(self.dut, check=False)
+        try:
+            await self.dut.charger.clear_overrides()
+        except honeydew_errors.NotSupportedError:
+            pass
+        except honeydew_errors.HoneydewError as err:
+            _LOGGER.warning(
+                "Best-effort charger clear_overrides failed on %s: %s",
+                self.dut.device_name,
+                err,
+            )
 
     async def setup_test(self) -> None:
         await super().setup_test()
@@ -45,7 +55,6 @@ class BatteryTest(fuchsia_base_test.FuchsiaBaseTest):
         self._skip_reboot_test: bool = utils.parse_bool_param(
             self.user_params, "skip_reboot_test", default=False
         )
-        self._charger_override_active: bool = False
         self.fake_battery = None
         try:
             self.fake_battery = self.dut.fake_battery
@@ -67,9 +76,6 @@ class BatteryTest(fuchsia_base_test.FuchsiaBaseTest):
                 _LOGGER.warning(
                     "Failed to reset fake battery state in teardown: %s", err
                 )
-        if self._charger_override_active:
-            await utils.clear_charger_debug_control(self.dut, check=False)
-            self._charger_override_active = False
         await super().teardown_test()
 
     async def test_battery_get_spec(self) -> None:
@@ -140,16 +146,14 @@ class BatteryTest(fuchsia_base_test.FuchsiaBaseTest):
                 "without a physical cell can brown out VSYS."
             )
 
-        if (
-            utils.try_discover_service_moniker(
-                self.dut, utils.CHARGER_DEBUG_SERVICE_CAPABILITY
-            )
-            is None
-        ):
+        try:
+            debug_supported = self.dut.charger.is_debug_supported()
+        except honeydew_errors.NotSupportedError:
+            debug_supported = False
+        if not debug_supported:
             asserts.skip(
-                f"Skipping discharging test: "
-                f"`{utils.CHARGER_DEBUG_SERVICE_CAPABILITY}` is not available "
-                f"on {self.dut.device_name} (e.g. non-eng build)."
+                f"Skipping discharging test: charger DebugService is not "
+                f"available on {self.dut.device_name} (e.g. non-eng build)."
             )
 
         pre_status = await self.battery.get_status()
@@ -189,9 +193,12 @@ class BatteryTest(fuchsia_base_test.FuchsiaBaseTest):
             self.dut.device_name,
             pre_status,
         )
-        self._charger_override_active = True
         try:
-            await utils.set_charger_discharging(self.dut)
+            await self.dut.charger.set_override(
+                charger_types.ControlOptions(
+                    operating_mode=charger_types.OperatingMode.DISCHARGING
+                )
+            )
             status = await control_flows.retry_until_deadline(
                 task=self._poll_discharging_status,
                 deadline=Deadline.from_timeout(_DISCHARGE_POLL_TIMEOUT),
@@ -205,8 +212,7 @@ class BatteryTest(fuchsia_base_test.FuchsiaBaseTest):
                 f"Expected negative discharging current_ua, got {status.current_ua}",
             )
         finally:
-            await utils.clear_charger_debug_control(self.dut, check=True)
-            self._charger_override_active = False
+            await self.dut.charger.clear_overrides()
 
     async def test_battery_status_across_reboot(self) -> None:
         """Verify battery spec and persistent status fields across a reboot."""
