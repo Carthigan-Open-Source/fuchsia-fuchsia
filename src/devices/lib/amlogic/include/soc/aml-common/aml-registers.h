@@ -17,6 +17,7 @@ inline constexpr char REGISTER_ISP_RESET[] = "isp_reset";
 inline constexpr char REGISTER_SPICC0_RESET[] = "spicc0_reset";
 inline constexpr char REGISTER_SPICC1_RESET[] = "spicc1_reset";
 inline constexpr char REGISTER_USB_PHY_FACTORY[] = "usb_phy_factory";
+inline constexpr char REGISTER_USB_PHY_POWER[] = "usb_phy_power";
 
 // REGISTER_USB_PHY_V2_RESET constants
 constexpr uint32_t USB_RESET1_REGISTER_UNKNOWN_1_MASK = 0x4;
@@ -27,6 +28,12 @@ constexpr uint32_t A5_USB_RESET0_LEVEL_MASK = 0x100;
 constexpr uint32_t A1_USB_RESET1_MASK = 0x10;
 constexpr uint32_t A1_USB_RESET1_LEVEL_MASK = 0x40;
 constexpr uint32_t USB_RESET1_LEVEL_UNKNOWN_MASK = 0xF << 26;
+
+// REGISTER_USB_PHY_POWER constants
+constexpr uint32_t HHI_MEM_PD_REG0_OFFSET = 0x40u << 2;
+constexpr uint32_t USB_COMB_PD_MASK = 0x3u << 30;
+constexpr uint32_t GE2D_PD_MASK = 0xFFu << 18;
+constexpr uint32_t USB_PHY_POWER_MEM_PD_MASK = USB_COMB_PD_MASK | GE2D_PD_MASK;
 
 // REGISTER_NNA_RESET_LEVEL2 constants
 constexpr uint32_t NNA_RESET2_LEVEL_MASK = 0x1000;

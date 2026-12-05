@@ -44,6 +44,11 @@ bazel_driver_package("bazel_package") {
 bazel_fuchsia_test_package("aml-usb-phy-test") {
   bazel_target = ":aml-usb-phy-test-package"
   test_component_names = [ "aml-usb-phy-test-bin" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }
 
 group("tests") {

@@ -9,6 +9,7 @@
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
+#include <lib/registers/registers-io.h>
 
 #include <mutex>
 
@@ -86,14 +87,23 @@ fuchsia_hardware_usb_phy::Metadata ConvertMetadata(
   DUMP_REG(A0_RTI_GEN_PWR_ISO0, mmio)
 }
 
-[[maybe_unused]] void dump_hhi_mem_pd_regs(const fdf::MmioBuffer& mmio){
-    DUMP_REG(HHI_MEM_PD_REG0, mmio)}
+[[maybe_unused]] void dump_hhi_mem_pd_regs(registers::RegistersIo& power_regs) {
+  DUMP_REG(HHI_MEM_PD_REG0, power_regs)
+  if (zx::result status = power_regs.status(); status.is_error()) {
+    fdf::error("Failed to read HHI_MEM_PD_REG0: {}", status);
+  }
+}
 
-zx_status_t
-    PowerOn(fidl::ClientEnd<fuchsia_hardware_registers::Device>& reset_register,
-            fdf::MmioBuffer& power_mmio, fdf::MmioBuffer& sleep_mmio, bool dump_regs = false) {
+zx::result<> PowerOn(fidl::ClientEnd<fuchsia_hardware_registers::Device>& reset_register,
+                     const registers::Registers& power_registers, fdf::MmioBuffer& sleep_mmio,
+                     bool dump_regs = false) {
+  registers::RegistersIo power_regs(power_registers);
   A0_RTI_GEN_PWR_SLEEP0::Get().ReadFrom(&sleep_mmio).set_usb_comb_power_off(0).WriteTo(&sleep_mmio);
-  HHI_MEM_PD_REG0::Get().ReadFrom(&power_mmio).set_usb_comb_pd(0).WriteTo(&power_mmio);
+  HHI_MEM_PD_REG0::Get().ReadFrom(&power_regs).set_usb_comb_pd(0).WriteTo(&power_regs);
+  if (zx::result status = power_regs.status(); status.is_error()) {
+    fdf::error("Failed to power on USB combo memory PD: {}", status);
+    return status.take_error();
+  }
   zx::nanosleep(zx::deadline_after(zx::usec(100)));
 
   fidl::Arena<> arena;
@@ -102,7 +112,7 @@ zx_status_t
   if (!register_result1.ok() || register_result1->is_error()) {
     fdf::error("Reset Register Write on 1 << 2 failed: {}",
                register_result1.FormatDescription().c_str());
-    return ZX_ERR_INTERNAL;
+    return zx::error(ZX_ERR_INTERNAL);
   }
   zx::nanosleep(zx::deadline_after(zx::usec(100)));
   A0_RTI_GEN_PWR_ISO0::Get()
@@ -115,7 +125,7 @@ zx_status_t
   if (!register_result2.ok() || register_result2->is_error()) {
     fdf::error("Reset Register Write on 1 << 2 failedd: {}",
                register_result2.FormatDescription().c_str());
-    return ZX_ERR_INTERNAL;
+    return zx::error(ZX_ERR_INTERNAL);
   }
   zx::nanosleep(zx::deadline_after(zx::usec(100)));
   A0_RTI_GEN_PWR_SLEEP0::Get().ReadFrom(&sleep_mmio).set_pci_comb_power_off(0).WriteTo(&sleep_mmio);
@@ -127,7 +137,7 @@ zx_status_t
   if (!register_result3.ok() || register_result3->is_error()) {
     fdf::error("Reset Register Write on 1 << 2 failed: {}",
                register_result3.FormatDescription().c_str());
-    return ZX_ERR_INTERNAL;
+    return zx::error(ZX_ERR_INTERNAL);
   }
 
   A0_RTI_GEN_PWR_ISO0::Get()
@@ -136,7 +146,11 @@ zx_status_t
       .WriteTo(&sleep_mmio);
   A0_RTI_GEN_PWR_SLEEP0::Get().ReadFrom(&sleep_mmio).set_ge2d_power_off(0).WriteTo(&sleep_mmio);
 
-  HHI_MEM_PD_REG0::Get().ReadFrom(&power_mmio).set_ge2d_pd(0).WriteTo(&power_mmio);
+  HHI_MEM_PD_REG0::Get().ReadFrom(&power_regs).set_ge2d_pd(0).WriteTo(&power_regs);
+  if (zx::result status = power_regs.status(); status.is_error()) {
+    fdf::error("Failed to power on GE2D memory PD: {}", status);
+    return status.take_error();
+  }
 
   A0_RTI_GEN_PWR_ISO0::Get()
       .ReadFrom(&sleep_mmio)
@@ -147,14 +161,18 @@ zx_status_t
       .set_ge2d_isolation_enable(1)
       .WriteTo(&sleep_mmio);
 
-  HHI_MEM_PD_REG0::Get().ReadFrom(&power_mmio).set_ge2d_pd(0xFF).WriteTo(&power_mmio);
+  HHI_MEM_PD_REG0::Get().ReadFrom(&power_regs).set_ge2d_pd(0xFF).WriteTo(&power_regs);
+  if (zx::result status = power_regs.status(); status.is_error()) {
+    fdf::error("Failed to power off GE2D memory PD: {}", status);
+    return status.take_error();
+  }
   A0_RTI_GEN_PWR_SLEEP0::Get().ReadFrom(&sleep_mmio).set_ge2d_power_off(1).WriteTo(&sleep_mmio);
 
   if (dump_regs) {
     dump_power_regs(sleep_mmio);
-    dump_hhi_mem_pd_regs(power_mmio);
+    dump_hhi_mem_pd_regs(power_regs);
   }
-  return ZX_OK;
+  return zx::ok();
 }
 
 }  // namespace
@@ -269,17 +287,23 @@ zx::result<> AmlUsbPhyDevice::Start(fdf::DriverContext context) {
     return interrupt.take_error();
   }
 
-  // Optional MMIOs
-  {
-    auto power_mmio = MapMmio(pdev, idx++);
-    auto sleep_mmio = MapMmio(pdev, idx++);
-    if (power_mmio.is_ok() && sleep_mmio.is_ok()) {
-      fdf::info("Found power and sleep MMIO.");
-      auto status = PowerOn(reset_register, *power_mmio, *sleep_mmio);
-      if (status != ZX_OK) {
-        fdf::error("Failed to power on: {}", zx_status_get_string(status));
-        return zx::error(status);
-      }
+  // Optional sleep MMIO and power register.
+  if (zx::result sleep_mmio = MapMmio(pdev, idx++); sleep_mmio.is_ok()) {
+    zx::result power_register =
+        incoming->Connect<fuchsia_hardware_registers::Service::Device>("register-power");
+    if (power_register.is_error()) {
+      fdf::error("Failed to open power register service: {}", power_register);
+      return power_register.take_error();
+    }
+    zx::result power_regs = registers::Registers::Create(std::move(*power_register));
+    if (power_regs.is_error()) {
+      fdf::error("Failed to initialize power register I/O: {}", power_regs);
+      return power_regs.take_error();
+    }
+    fdf::info("Found power register and sleep MMIO.");
+    if (zx::result status = PowerOn(reset_register, *power_regs, *sleep_mmio); status.is_error()) {
+      fdf::error("Failed to power on: {}", status);
+      return status.take_error();
     }
   }
 

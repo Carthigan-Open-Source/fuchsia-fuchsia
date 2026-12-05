@@ -8,6 +8,7 @@
 #include <zircon/types.h>
 
 #include <hwreg/bitfields.h>
+#include <soc/aml-common/aml-registers.h>
 
 namespace aml_usb_phy {
 
@@ -40,17 +41,29 @@ class A0_RTI_GEN_PWR_ISO0 : public hwreg::RegisterBase<A0_RTI_GEN_PWR_ISO0, uint
 // TODO: See https://fxbug.dev/42120085
 class HHI_MEM_PD_REG0 : public hwreg::RegisterBase<HHI_MEM_PD_REG0, uint32_t> {
  public:
+  static constexpr uint32_t kGe2dPdShift = 18;
+  static constexpr uint32_t kGe2dPdBits = 8;
+  static constexpr uint32_t kUsbCombPdShift = 30;
+  static constexpr uint32_t kUsbCombPdBits = 2;
+
   DEF_FIELD(3, 2, __reserved_ethernet_memory_pd);
   DEF_FIELD(5, 4, __reserved_audio_memory_pd);
   DEF_FIELD(15, 8, __reserved_hdmi_memory_pd);
   DEF_FIELD(17, 16, __reserved_ddr_memory_pd);
 
-  DEF_FIELD(25, 18, ge2d_pd);
+  DEF_FIELD(kGe2dPdShift + kGe2dPdBits - 1, kGe2dPdShift, ge2d_pd);
   DEF_FIELD(29, 26, pcie_comb_pd);
-  DEF_FIELD(31, 30, usb_comb_pd);
+  DEF_FIELD(kUsbCombPdShift + kUsbCombPdBits - 1, kUsbCombPdShift, usb_comb_pd);
 
-  static auto Get() { return hwreg::RegisterAddr<HHI_MEM_PD_REG0>(0x0); }
+  static auto Get() {
+    return hwreg::RegisterAddr<HHI_MEM_PD_REG0>(aml_registers::HHI_MEM_PD_REG0_OFFSET);
+  }
 };
+
+static_assert(aml_registers::GE2D_PD_MASK ==
+              (((1u << HHI_MEM_PD_REG0::kGe2dPdBits) - 1u) << HHI_MEM_PD_REG0::kGe2dPdShift));
+static_assert(aml_registers::USB_COMB_PD_MASK ==
+              (((1u << HHI_MEM_PD_REG0::kUsbCombPdBits) - 1u) << HHI_MEM_PD_REG0::kUsbCombPdShift));
 
 }  // namespace aml_usb_phy
 

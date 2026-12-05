@@ -11,7 +11,6 @@
 #include <lib/ddk/metadata.h>
 #include <lib/driver/component/cpp/composite_node_spec.h>
 #include <lib/driver/component/cpp/node_add_args.h>
-#include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/zbi-format/zbi.h>
 #include <lib/zircon-internal/align.h>
 #include <stdlib.h>
@@ -86,10 +85,6 @@ static const std::vector<fpbus::Mmio> usb_phy_mmios{
         .length = S905D3_USBPHY21_LENGTH,
     }},
     {{
-        .base = S905D3_POWER_BASE,
-        .length = S905D3_POWER_LENGTH,
-    }},
-    {{
         .base = S905D3_SLEEP_BASE,
         .length = S905D3_SLEEP_LENGTH,
     }},
@@ -152,8 +147,20 @@ zx_status_t AddUsbPhyComposite(fdf::WireSyncClient<fpbus::PlatformBus>& pbus,
       fdf::MakeProperty2(bind_fuchsia::NAME, "register-reset"),
   };
 
+  const std::vector<fuchsia_driver_framework::BindRule2> kPowerRegisterRules = std::vector{
+      fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+      fdf::MakeAcceptBindRule(bind_fuchsia::NAME, aml_registers::REGISTER_USB_PHY_POWER),
+  };
+
+  const std::vector<fuchsia_driver_framework::NodeProperty2> kPowerRegisterProperties = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+      fdf::MakeProperty2(bind_fuchsia::NAME, "register-power"),
+  };
+
   std::vector<fuchsia_driver_framework::ParentSpec2> parents{
-      {kResetRegisterRules, kResetRegisterProperties}};
+      {kResetRegisterRules, kResetRegisterProperties},
+      {kPowerRegisterRules, kPowerRegisterProperties},
+  };
   auto result = pbus.buffer(arena)->AddCompositeNodeSpec(
       fidl::ToWire(fidl_arena, usb_phy_dev),
       fidl::ToWire(fidl_arena, fuchsia_driver_framework::CompositeNodeSpec{

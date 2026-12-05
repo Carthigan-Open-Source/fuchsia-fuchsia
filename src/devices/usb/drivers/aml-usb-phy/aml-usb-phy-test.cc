@@ -9,6 +9,7 @@
 #include <lib/driver/fake-mmio-reg/cpp/fake-mmio-reg.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
 #include <lib/driver/testing/cpp/driver_test.h>
+#include <lib/fake-registers/fake-registers.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/interrupt.h>
 
@@ -20,14 +21,19 @@
 
 #include "src/devices/registers/testing/mock-registers/mock-registers.h"
 #include "src/devices/usb/drivers/aml-usb-phy/aml-usb-phy-device.h"
+#include "src/devices/usb/drivers/aml-usb-phy/power-regs.h"
 #include "src/devices/usb/drivers/aml-usb-phy/usb-phy-regs.h"
 #include "src/devices/usb/drivers/aml-usb-phy/usb-phy3-regs.h"
 #include "src/lib/testing/predicates/status.h"
 
 namespace aml_usb_phy {
 
-constexpr auto kRegisterBanks = 4;
+constexpr auto kRegisterBanks = 5;
 constexpr auto kRegisterCount = 2048;
+
+// Number of MMIO banks the test driver exposes. Boards without the sleep MMIO (Astro, Sherlock,
+// and VIM3) provide one fewer bank than Nelson.
+uint32_t g_mmio_bank_count = kRegisterBanks;
 
 class FakeMmio {
  public:
@@ -77,7 +83,7 @@ class TestAmlUsbPhyDevice : public AmlUsbPhyDevice {
 
  private:
   zx::result<fdf::MmioBuffer> MapMmio(fdf::PDev& pdev, uint32_t idx) override {
-    if (idx >= kRegisterBanks) {
+    if (idx >= g_mmio_bank_count) {
       return zx::error(ZX_ERR_OUT_OF_RANGE);
     }
     return zx::ok(mmio_[idx].mmio());
@@ -89,8 +95,10 @@ class TestAmlUsbPhyDevice : public AmlUsbPhyDevice {
 class AmlUsbPhyTestEnvironment : public fdf_testing::Environment {
  public:
   // If `dml_metadata` is true, provides the metadata that DML boards generate instead of the
-  // legacy FIDL table.
-  void Init(const zx::interrupt& interrupt, bool dml_metadata = false) {
+  // legacy FIDL table. If `has_sleep_mmio` is false, configures the environment like boards that
+  // provide neither the sleep MMIO nor the `register-power` parent.
+  void Init(const zx::interrupt& interrupt, bool dml_metadata = false, bool has_sleep_mmio = true) {
+    has_sleep_mmio_ = has_sleep_mmio;
     zx::interrupt duplicate;
     ASSERT_OK(interrupt.duplicate(ZX_RIGHT_SAME_RIGHTS, &duplicate));
     std::map<uint32_t, zx::interrupt> irqs;
@@ -122,6 +130,16 @@ class AmlUsbPhyTestEnvironment : public fdf_testing::Environment {
           pdev_.AddFidlMetadata(fuchsia_hardware_usb_phy::Metadata::kSerializableName, kMetadata));
     }
 
+    if (has_sleep_mmio) {
+      // Reset writes issued by PowerOn().
+      registers_.ExpectWrite<uint32_t>(RESET1_LEVEL_OFFSET,
+                                       aml_registers::USB_RESET1_REGISTER_UNKNOWN_1_MASK, 0);
+      registers_.ExpectWrite<uint32_t>(RESET1_LEVEL_OFFSET,
+                                       aml_registers::USB_RESET1_REGISTER_UNKNOWN_1_MASK,
+                                       aml_registers::USB_RESET1_REGISTER_UNKNOWN_1_MASK);
+      registers_.ExpectWrite<uint32_t>(RESET1_LEVEL_OFFSET,
+                                       aml_registers::USB_RESET1_LEVEL_UNKNOWN_MASK, 0);
+    }
     registers_.ExpectWrite<uint32_t>(RESET1_LEVEL_OFFSET, aml_registers::USB_RESET1_LEVEL_MASK,
                                      aml_registers::USB_RESET1_LEVEL_MASK);
     registers_.ExpectWrite<uint32_t>(RESET1_REGISTER_OFFSET,
@@ -131,6 +149,10 @@ class AmlUsbPhyTestEnvironment : public fdf_testing::Environment {
                                      ~aml_registers::USB_RESET1_LEVEL_MASK);
     registers_.ExpectWrite<uint32_t>(RESET1_LEVEL_OFFSET, aml_registers::USB_RESET1_LEVEL_MASK,
                                      aml_registers::USB_RESET1_LEVEL_MASK);
+
+    power_registers_.SetMask<uint32_t>(aml_registers::HHI_MEM_PD_REG0_OFFSET,
+                                       aml_registers::USB_PHY_POWER_MEM_PD_MASK);
+    power_registers_.SetRegister<uint32_t>(aml_registers::HHI_MEM_PD_REG0_OFFSET, 0xffff'ffff);
   }
 
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
@@ -150,10 +172,19 @@ class AmlUsbPhyTestEnvironment : public fdf_testing::Environment {
       }
     }
 
+    if (has_sleep_mmio_) {
+      zx::result result = to_driver_vfs.AddService<fuchsia_hardware_registers::Service>(
+          power_registers_.GetInstanceHandler(), "register-power");
+      if (result.is_error()) {
+        return result.take_error();
+      }
+    }
+
     return zx::ok();
   }
 
   mock_registers::MockRegisters& registers() { return registers_; }
+  fake_registers::FakeRegisters& power_registers() { return power_registers_; }
 
   static constexpr uint32_t kXhciGlobalId = 0x12345678;
   static constexpr uint32_t kDwc2GlobalId = 0x9abcdef0;
@@ -189,7 +220,9 @@ class AmlUsbPhyTestEnvironment : public fdf_testing::Environment {
   }
 
   fdf_fake::FakePDev pdev_;
+  bool has_sleep_mmio_ = true;
   mock_registers::MockRegisters registers_{fdf::Dispatcher::GetCurrent()->async_dispatcher()};
+  fake_registers::FakeRegisters power_registers_{fdf::Dispatcher::GetCurrent()->async_dispatcher()};
 };
 
 class AmlUsbPhyTestConfig {
@@ -220,7 +253,8 @@ class AmlUsbPhyTest : public testing::Test {
 
   void TearDown() override {
     ASSERT_OK(driver_test_.StopDriver());
-    driver_test_.RunInEnvironmentTypeContext([](auto& env) { env.registers().VerifyAll(); });
+    driver_test_.RunInEnvironmentTypeContext(
+        [](AmlUsbPhyTestEnvironment& env) { EXPECT_OK(env.registers().VerifyAll()); });
     ASSERT_NO_FATAL_FAILURE();
   }
 
@@ -380,6 +414,84 @@ TEST_F(AmlUsbPhyDmlTest, GlobalId) {
     EXPECT_EQ(GetIdProperty(children.at("xhci")), AmlUsbPhyTestEnvironment::kXhciGlobalId);
     EXPECT_EQ(GetIdProperty(children.at("dwc2-phy")), AmlUsbPhyTestEnvironment::kDwc2GlobalId);
   });
+}
+
+TEST_F(AmlUsbPhyTest, PowerOnSequencesMemPd) {
+  driver_test().RunInEnvironmentTypeContext([](AmlUsbPhyTestEnvironment& env) {
+    const auto writes = env.power_registers().writes();
+    ASSERT_EQ(writes.size(), 3u);
+
+    EXPECT_EQ(writes[0].offset, HHI_MEM_PD_REG0::Get().addr());
+    EXPECT_EQ(writes[0].mask, aml_registers::USB_PHY_POWER_MEM_PD_MASK);
+    EXPECT_EQ(writes[0].value,
+              HHI_MEM_PD_REG0::Get().FromValue(0).set_usb_comb_pd(0).set_ge2d_pd(0xff).reg_value());
+
+    EXPECT_EQ(writes[1].offset, HHI_MEM_PD_REG0::Get().addr());
+    EXPECT_EQ(writes[1].mask, aml_registers::USB_PHY_POWER_MEM_PD_MASK);
+    EXPECT_EQ(writes[1].value,
+              HHI_MEM_PD_REG0::Get().FromValue(0).set_usb_comb_pd(0).set_ge2d_pd(0).reg_value());
+
+    EXPECT_EQ(writes[2].offset, HHI_MEM_PD_REG0::Get().addr());
+    EXPECT_EQ(writes[2].mask, aml_registers::USB_PHY_POWER_MEM_PD_MASK);
+    EXPECT_EQ(writes[2].value,
+              HHI_MEM_PD_REG0::Get().FromValue(0).set_usb_comb_pd(0).set_ge2d_pd(0xff).reg_value());
+
+    auto final_mem_pd = HHI_MEM_PD_REG0::Get().FromValue(
+        env.power_registers().GetRegister<uint32_t>(HHI_MEM_PD_REG0::Get().addr()));
+    EXPECT_EQ(final_mem_pd.usb_comb_pd(), 0u);
+    EXPECT_EQ(final_mem_pd.ge2d_pd(), 0xffu);
+    EXPECT_EQ(final_mem_pd.reg_value(),
+              HHI_MEM_PD_REG0::Get().FromValue(0xffff'ffff).set_usb_comb_pd(0).reg_value());
+  });
+}
+
+TEST(AmlUsbPhyPowerFailureTest, PowerRegistersGetMasksErrorFailsStart) {
+  fdf_testing::BackgroundDriverTest<AmlUsbPhyTestConfig> driver_test;
+  zx::interrupt interrupt;
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupt));
+  driver_test.RunInEnvironmentTypeContext([&](AmlUsbPhyTestEnvironment& env) {
+    env.Init(interrupt);
+    env.power_registers().InjectGetMasksError(ZX_ERR_INTERNAL);
+  });
+  EXPECT_STATUS(driver_test.StartDriver(), ZX_ERR_INTERNAL);
+}
+
+class AmlUsbPhyNoSleepMmioTest : public testing::Test {
+ public:
+  void SetUp() override { g_mmio_bank_count = kRegisterBanks - 1; }
+  void TearDown() override { g_mmio_bank_count = kRegisterBanks; }
+};
+
+TEST_F(AmlUsbPhyNoSleepMmioTest, StartsWithoutPowerRegister) {
+  fdf_testing::BackgroundDriverTest<AmlUsbPhyTestConfig> driver_test;
+  zx::interrupt interrupt;
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupt));
+  driver_test.RunInEnvironmentTypeContext([&](AmlUsbPhyTestEnvironment& env) {
+    env.Init(interrupt, /*dml_metadata=*/false, /*has_sleep_mmio=*/false);
+  });
+  ASSERT_OK(driver_test.StartDriver());
+
+  driver_test.runtime().RunUntil([&]() {
+    return driver_test.RunInNodeContext<bool>(
+        [](auto& node) { return node.children().size() == 1; });
+  });
+
+  ASSERT_OK(driver_test.StopDriver());
+  driver_test.RunInEnvironmentTypeContext([](AmlUsbPhyTestEnvironment& env) {
+    EXPECT_OK(env.registers().VerifyAll());
+    EXPECT_TRUE(env.power_registers().writes().empty());
+  });
+}
+
+TEST(AmlUsbPhyPowerFailureTest, PowerRegistersWriteErrorFailsStart) {
+  fdf_testing::BackgroundDriverTest<AmlUsbPhyTestConfig> driver_test;
+  zx::interrupt interrupt;
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupt));
+  driver_test.RunInEnvironmentTypeContext([&](AmlUsbPhyTestEnvironment& env) {
+    env.Init(interrupt);
+    env.power_registers().InjectNextWriteError(ZX_ERR_IO);
+  });
+  EXPECT_STATUS(driver_test.StartDriver(), ZX_ERR_IO);
 }
 
 }  // namespace aml_usb_phy

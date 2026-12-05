@@ -3,6 +3,9 @@
 // found in the LICENSE file.
 {
     name: "aml-usb-phy",
+    program: {
+        default_dispatcher_opts: [ "allow_sync_calls" ],
+    },
     capabilities: [
         {
             service: "fuchsia.hardware.usb.phy.Service",
@@ -86,6 +89,15 @@
         {
             name: "register-reset",
             service: "fuchsia.hardware.registers.Service",
+            bind: {
+                node_name: { neq: "register-power" },
+            },
+        },
+        {
+            name: "register-power",
+            service: "fuchsia.hardware.registers.Service",
+            availability: "optional",
+            bind: { match_name: true },
         },
         {
             name: "gpio-init-0",

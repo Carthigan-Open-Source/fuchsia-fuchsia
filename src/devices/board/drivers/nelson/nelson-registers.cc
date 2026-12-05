@@ -116,6 +116,18 @@ static const fidl_metadata::registers::Register<uint32_t> kRegisters[]{
             },
         },
     },
+
+    {
+        .name = aml_registers::REGISTER_USB_PHY_POWER,
+        .mmio_id = HIU_MMIO,
+        .masks =
+            {
+                {
+                    .value = aml_registers::USB_PHY_POWER_MEM_PD_MASK,
+                    .mmio_offset = aml_registers::HHI_MEM_PD_REG0_OFFSET,
+                },
+            },
+    },
 };
 
 }  // namespace

@@ -61,6 +61,7 @@ fx_cc_library(
     deps = [
         ":aml-usb-phy-metadata",
         "//src/devices/lib/amlogic",
+        "//src/devices/registers/lib/registers-io",
         "@fuchsia_sdk//bind/fuchsia:fuchsia_cc",
         "@fuchsia_sdk//fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
         "@fuchsia_sdk//fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
@@ -110,6 +111,7 @@ fuchsia_cc_test(
     ],
     deps = [
         ":common",
+        "//src/devices/registers/testing/fake-registers",
         "//src/lib/testing/predicates",
         "@com_google_googletest//:gtest_main",
         "@fuchsia_sdk//bind/fuchsia:fuchsia_cc",
