@@ -5,6 +5,7 @@
 use crate::error::FfxFastbootError;
 type Result<T> = std::result::Result<T, FfxFastbootError>;
 use ffx_fastboot_interface::fastboot_interface::{FastbootInterface, Variable};
+use safe_string::TermSafe;
 use std::io::Write;
 use tokio::sync::mpsc::{Receiver, Sender};
 
@@ -16,7 +17,12 @@ pub async fn handle_variables_for_fastboot<W: Write>(
     loop {
         match var_server.recv().await {
             Some(Variable { name, value, .. }) => {
-                writeln!(writer, "{}: {}", name, value)?;
+                writeln!(
+                    writer,
+                    "{}: {}",
+                    TermSafe::from_str_escaped(&name),
+                    TermSafe::from_str_escaped(&value),
+                )?;
             }
             None => return Ok(()),
         }
@@ -41,6 +47,9 @@ mod test {
     use ffx_fastboot_interface::test::setup;
     use tokio::sync::mpsc;
 
+    const INJECTED_VAR_NAME: &str = "var\x1b[31m\u{009B}";
+    const INJECTED_VAR_VALUE: &str = "val\x1b[2J\x1b]0;title\x07\r\n";
+
     #[fuchsia::test]
     async fn test_showing_variables() -> Result<()> {
         let (_, mut proxy) = setup();
@@ -49,5 +58,34 @@ mod test {
         let e = server.recv().await.unwrap();
         assert_eq!(e, Variable { name: "test".to_string(), value: "test".to_string() });
         Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_handle_variables_for_fastboot_escapes_control_chars() {
+        let (client, server) = mpsc::channel(4);
+        client
+            .send(Variable {
+                name: INJECTED_VAR_NAME.to_string(),
+                value: INJECTED_VAR_VALUE.to_string(),
+            })
+            .await
+            .unwrap();
+        client
+            .send(Variable { name: "product".to_string(), value: "astro".to_string() })
+            .await
+            .unwrap();
+        drop(client);
+
+        let mut buf = Vec::new();
+        handle_variables_for_fastboot(&mut buf, server).await.unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        assert!(!output.contains('\x1b'));
+        assert!(!output.contains('\x07'));
+        assert!(!output.contains('\r'));
+        assert!(!output.contains('\u{009B}'));
+        assert_eq!(
+            output,
+            "var\\u{1b}[31m\\u{9b}: val\\u{1b}[2J\\u{1b}]0;title\\u{7}\\r\\n\nproduct: astro\n"
+        );
     }
 }

@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use safe_string::TermSafe;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -38,8 +39,11 @@ pub enum FfxFastbootError {
             false => format!("hw-revision {expected} / product {attempted_products:?}")
         },
         match attempted_products.is_empty() {
-            true => found.to_string(),
-            false => format!("hw-revision {found} / product {found_product:?}")
+            true => TermSafe::from_str_escaped(found).into_inner(),
+            false => format!(
+                "hw-revision {} / product {found_product:?}",
+                TermSafe::from_str_escaped(found),
+            ),
         }
     )]
     HardwareMismatch {

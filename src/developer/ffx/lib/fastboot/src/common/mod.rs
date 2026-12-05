@@ -29,6 +29,7 @@ use ffx_flash_manifest::{ManifestParams, OemFile, SSH_OEM_COMMAND};
 use futures::prelude::*;
 use futures::try_join;
 use pbms::is_local_product_bundle;
+use safe_string::TermSafe;
 use sdk::SdkVersion;
 use sparse::reader::SparseReader;
 use sparse::{build_sparse_writers_streaming, resparse_sparse_img_writers};
@@ -439,8 +440,9 @@ async fn get_hex_int<T: FromHexStr>(
     T::from_hex_str(value.as_str())
         .inspect_err(|_| {
             log::error!(
-                "Fastboot {variable} var was not a valid {}: {value}",
-                std::any::type_name::<T>()
+                "Fastboot {variable} var was not a valid {}: {}",
+                std::any::type_name::<T>(),
+                TermSafe::from_str_escaped(&value),
             )
         })
         .map_err(|e| e.into())
@@ -1106,7 +1108,10 @@ pub async fn verify_hardware(
                 found_product = Some(product);
             }
             Err(e) => {
-                log::warn!("Failed to get product variable from device: {e}");
+                log::warn!(
+                    "Failed to get product variable from device: {}",
+                    TermSafe::from_str_escaped(e.to_string()),
+                );
             }
         }
     }
@@ -1789,6 +1794,10 @@ mod test {
     use std::io::{Seek, SeekFrom, Write};
     use tempfile::NamedTempFile;
     use tokio::sync::mpsc;
+
+    const INJECTED_HW_REV: &str = "rev\x1b[2J\x1b]0;spoof\x07\u{009B}31m";
+    const ESCAPED_HW_REV: &str = "rev\\u{1b}[2J\\u{1b}]0;spoof\\u{7}\\u{9b}31m";
+    const INJECTED_PRODUCT: &str = "prod\x1b[31m\"a\\b\u{009B}";
 
     #[derive(Default, Debug, Clone)]
     struct TestTransportFactory {}
@@ -3920,5 +3929,82 @@ mod test {
         .await?;
         assert_eq!(async_sizes.into_iter().sum::<u64>(), STREAM_INITIAL_CHUNK_BYTES + 4096);
         Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_verify_hardware_escapes_mismatch_when_no_products() {
+        let (state, mut mock) = setup();
+        state.lock().unwrap().set_var(REVISION_VAR.to_string(), INJECTED_HW_REV.to_string());
+
+        let err = verify_hardware(&"expected-rev".to_string(), &[], &mut mock).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains('\x1b'));
+        assert!(!msg.contains('\x07'));
+        assert!(!msg.contains('\u{009B}'));
+        assert_eq!(
+            msg,
+            format!(
+                "Hardware mismatch! Trying to flash images built for 'expected-rev' but found '{ESCAPED_HW_REV}'"
+            )
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_verify_hardware_escapes_mismatch_with_products() {
+        let (state, mut mock) = setup();
+        {
+            let mut state = state.lock().unwrap();
+            state.set_var(REVISION_VAR.to_string(), INJECTED_HW_REV.to_string());
+            state.set_var(PRODUCT_VAR.to_string(), INJECTED_PRODUCT.to_string());
+        }
+
+        let err =
+            verify_hardware(&"expected-rev".to_string(), &["expected-prod".to_string()], &mut mock)
+                .await
+                .unwrap_err();
+        let msg = err.to_string();
+        assert!(!msg.contains('\x1b'));
+        assert!(!msg.contains('\x07'));
+        assert!(!msg.contains('\u{009B}'));
+        assert_eq!(
+            msg,
+            format!(
+                "Hardware mismatch! Trying to flash images built for 'hw-revision expected-rev / product [\"expected-prod\"]' but found 'hw-revision {ESCAPED_HW_REV} / product Some(\"prod\\u{{1b}}[31m\\\"a\\\\b\\u{{9b}}\")'"
+            )
+        );
+
+        let (state_none, mut mock_none) = setup();
+        state_none.lock().unwrap().set_var(REVISION_VAR.to_string(), INJECTED_HW_REV.to_string());
+        let err_none = verify_hardware(
+            &"expected-rev".to_string(),
+            &["expected-prod".to_string()],
+            &mut mock_none,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err_none.to_string(),
+            format!(
+                "Hardware mismatch! Trying to flash images built for 'hw-revision expected-rev / product [\"expected-prod\"]' but found 'hw-revision {ESCAPED_HW_REV} / product None'"
+            )
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_verify_hardware_preserves_clean_mismatch_output() {
+        let (state, mut mock) = setup();
+        {
+            let mut state = state.lock().unwrap();
+            state.set_var(REVISION_VAR.to_string(), "rev-1.0".to_string());
+            state.set_var(PRODUCT_VAR.to_string(), "astro".to_string());
+        }
+
+        let err = verify_hardware(&"rev-2.0".to_string(), &["sherlock".to_string()], &mut mock)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Hardware mismatch! Trying to flash images built for 'hw-revision rev-2.0 / product [\"sherlock\"]' but found 'hw-revision rev-1.0 / product Some(\"astro\")'"
+        );
     }
 }

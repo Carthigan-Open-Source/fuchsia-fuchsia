@@ -49,6 +49,7 @@ rustc_library(
         "//src/developer/ffx/lib/fastboot/interface:lib",
         "//src/developer/ffx/lib/futures:lib",
         "//src/developer/ffx/lib/pbms:lib",
+        "//src/developer/ffx/lib/safe_string:lib",
         "//src/developer/ffx/lib/sdk:lib",
         "//src/lib/assembly/partitions_config",
         "//src/lib/assembly/product_bundle",
