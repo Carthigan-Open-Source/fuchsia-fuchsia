@@ -284,6 +284,11 @@ open protocol Profile {
     /// `protocol_descriptor` or `alternative_protocol_descriptors` in the services advertised.
     /// The receiver will be closed if there are any errors advertising.
     ///
+    /// PSMs that have been pre-registered with [`fuchsia.bluetooth.bredr/Profile.ClaimSharedPsm`]
+    /// may be referenced by multiple advertisements for the `Profile` instance. Inbound
+    /// connections on those PSMs are handled with the options and receiver registered there
+    /// instead.
+    ///
     /// The `ConnectionReceiver::OnRevoke` event can be used to synchronize revoking the
     /// advertisement, if necessary. Closing the `ConnectionReceiver` protocol will also stop
     /// advertising these services.
@@ -373,4 +378,31 @@ open protocol Profile {
         /// Required.
         4: connection server_end:ScoConnection;
     });
+
+    /// Claim exclusive L2CAP ownership of a fixed PSM (such as `PSM_RFCOMM`) without registering
+    /// an SDP record.
+    ///
+    /// While claimed, `Advertise` calls on this same `Profile` connection may reference `psm` in
+    /// their SDP records without colliding; inbound connections on `psm` route to `receiver` using
+    /// `parameters` rather than `Advertise.parameters`. Other `Profile` connections advertising
+    /// `psm` still fail with `ALREADY_BOUND`.
+    ///
+    /// Closing `receiver`, closing `Profile`, or sending `ConnectionReceiver2.OnRevoke` releases
+    /// the claim without closing open channels or blocking re-claim from this connection's SDP
+    /// records. On error, `receiver` is closed and one of the following statuses is returned:
+    /// * `ZX_ERR_INVALID_ARGS`: Missing `psm`/`receiver`, invalid or dynamic-range `psm`
+    ///   (`0x1001..=0xFEFF` or `PSM_DYNAMIC`), or invalid `parameters`.
+    /// * `ZX_ERR_ALREADY_BOUND`: `psm` is reserved (e.g. `PSM_SDP`), already claimed, or bound by
+    ///   an active `Advertise`.
+    /// * `ZX_ERR_NOT_SUPPORTED`: Not supported by this server.
+    @available(added=NEXT)
+    flexible ClaimSharedPsm(resource table {
+        /// Required. Fixed L2CAP PSM to claim (see defined PSMs in `service.fidl`).
+        1: psm uint16;
+        /// Required. Receives inbound L2CAP connections on `psm`.
+        2: receiver client_end:ConnectionReceiver2;
+        /// Optional. Default parameters used to configure inbound L2CAP connections on `psm`.
+        /// See `ChannelParameters` for defaults.
+        3: parameters ChannelParameters;
+    }) -> () error zx.Status;
 };

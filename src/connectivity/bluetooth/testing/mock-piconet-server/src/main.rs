@@ -187,6 +187,10 @@ impl MockPiconetServer {
                 );
                 error!("ConnectSco not implemented");
             }
+            bredr::ProfileRequest::ClaimSharedPsm { responder, .. } => {
+                error!("ClaimSharedPsm not implemented");
+                let _ = responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()));
+            }
             bredr::ProfileRequest::_UnknownMethod { .. } => {
                 error!("ProfileRequest: unknown method received");
             }

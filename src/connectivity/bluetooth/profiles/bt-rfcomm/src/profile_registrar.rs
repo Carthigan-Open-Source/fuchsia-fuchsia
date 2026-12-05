@@ -552,6 +552,10 @@ impl ProfileRegistrar {
             bredr::ProfileRequest::ConnectSco { payload, .. } => {
                 let _ = self.profile_upstream.connect_sco(payload);
             }
+            bredr::ProfileRequest::ClaimSharedPsm { responder, .. } => {
+                warn!("ProfileRequest::ClaimSharedPsm not supported");
+                let _ = responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()));
+            }
             bredr::ProfileRequest::_UnknownMethod { .. } => {
                 warn!("ProfileRequest: received unknown method");
             }
@@ -1634,6 +1638,31 @@ mod tests {
         // The connect SCO request should be relayed directly to the upstream Profile server.
         let result = expect_stream_item(&mut exec, &mut profile_requests);
         assert_matches!(result, Ok(bredr::ProfileRequest::ConnectSco { .. }));
+    }
+
+    #[fuchsia::test]
+    fn handle_claim_shared_psm_request() {
+        let (mut exec, mut server, mut profile_requests) = setup_server();
+
+        let (profile_proxy, mut client_requests) =
+            fidl::endpoints::create_proxy_and_stream::<bredr::ProfileMarker>();
+        let (receiver, _receiver_stream) =
+            fidl::endpoints::create_request_stream::<bredr::ConnectionReceiver2Marker>();
+        let mut claim_fut = profile_proxy.claim_shared_psm(bredr::ProfileClaimSharedPsmRequest {
+            psm: Some(bredr::PSM_RFCOMM),
+            receiver: Some(receiver),
+            ..Default::default()
+        });
+        let request = expect_stream_item(&mut exec, &mut client_requests).expect("request");
+
+        let handle_fut = server.handle_profile_request(request);
+        let mut handle_fut = pin!(handle_fut);
+        let handle_result = exec.run_until_stalled(&mut handle_fut).expect("processed request");
+        assert!(handle_result.is_none());
+
+        let result = exec.run_until_stalled(&mut claim_fut).expect("claim response");
+        assert_matches!(result, Ok(Err(s)) if s == zx::Status::NOT_SUPPORTED.into_raw());
+        let _ = exec.run_until_stalled(&mut profile_requests.next()).expect_pending("not relayed");
     }
 
     /// Validates that a stale termination event (Epitaph) from a previously

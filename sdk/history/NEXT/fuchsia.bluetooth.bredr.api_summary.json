@@ -853,6 +853,16 @@
     },
     {
         "kind": "protocol/member",
+        "name": "fuchsia.bluetooth.bredr/Profile.ClaimSharedPsm",
+        "strictness": "flexible",
+        "ordinal": "651677236464531072",
+        "direction": "two_way",
+        "request": "fuchsia.bluetooth.bredr/ProfileClaimSharedPsmRequest",
+        "response": "fuchsia.bluetooth.bredr/Profile_ClaimSharedPsm_Response",
+        "error": "int32"
+    },
+    {
+        "kind": "protocol/member",
         "name": "fuchsia.bluetooth.bredr/Profile.Connect",
         "strictness": "flexible",
         "ordinal": "769816231159013299",
@@ -904,6 +914,29 @@
     {
         "kind": "table",
         "name": "fuchsia.bluetooth.bredr/ProfileAdvertiseRequest",
+        "resourceness": "resource"
+    },
+    {
+        "kind": "table/member",
+        "name": "fuchsia.bluetooth.bredr/ProfileClaimSharedPsmRequest.parameters",
+        "ordinal": "3",
+        "type": "fuchsia.bluetooth/ChannelParameters"
+    },
+    {
+        "kind": "table/member",
+        "name": "fuchsia.bluetooth.bredr/ProfileClaimSharedPsmRequest.psm",
+        "ordinal": "1",
+        "type": "uint16"
+    },
+    {
+        "kind": "table/member",
+        "name": "fuchsia.bluetooth.bredr/ProfileClaimSharedPsmRequest.receiver",
+        "ordinal": "2",
+        "type": "client_end:fuchsia.bluetooth.bredr/ConnectionReceiver2"
+    },
+    {
+        "kind": "table",
+        "name": "fuchsia.bluetooth.bredr/ProfileClaimSharedPsmRequest",
         "resourceness": "resource"
     },
     {
