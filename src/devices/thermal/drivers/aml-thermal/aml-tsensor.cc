@@ -24,7 +24,6 @@ namespace {
 // MMIO indexes.
 constexpr uint32_t kSensorMmio = 0;
 constexpr uint32_t kTrimMmio = 1;
-constexpr uint32_t kHiuMmio = 2;
 
 // Thermal calibration magic numbers from uboot.
 constexpr int32_t kCalA_ = 324;
@@ -380,13 +379,6 @@ zx_status_t AmlTSensor::Create(zx_device_t* parent,
   }
   trim_mmio_ = std::move(trim_mmio.value());
 
-  zx::result hiu_mmio = pdev.MapMmio(kHiuMmio);
-  if (hiu_mmio.is_error()) {
-    zxlogf(ERROR, "Failed to map hiu mmio: %s", hiu_mmio.status_string());
-    return hiu_mmio.status_value();
-  }
-  hiu_mmio_ = std::move(hiu_mmio.value());
-
   // Map tsensor interrupt.
   zx::result irq = pdev.GetInterrupt(0);
   if (irq.is_error()) {
@@ -406,8 +398,6 @@ zx_status_t AmlTSensor::InitSensor(fuchsia_hardware_thermal::ThermalDeviceInfo t
       board_name == "vim3") {
     // Get the trim info.
     trim_info_ = trim_mmio_->Read32(0);
-    // Set the clk.
-    hiu_mmio_->Write32(AML_HHI_TS_CLK_ENABLE, AML_HHI_TS_CLK_CNTL);
   } else {
     zxlogf(ERROR, "Unsupported board: %.*s", static_cast<int>(board_name.size()),
            board_name.data());

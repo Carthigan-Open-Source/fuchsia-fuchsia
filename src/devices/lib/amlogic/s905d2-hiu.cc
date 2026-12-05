@@ -44,24 +44,6 @@ static inline uint32_t hiu_get_pll_offs(aml_pll_dev_t* pll_dev) {
   return 0;
 }
 
-zx_status_t s905d2_hiu_init(zx_handle_t mmio_resource, fdf::MmioBuffer* device) {
-  const size_t vmo_size = fbl::round_up<size_t>(S905D2_HIU_LENGTH, zx_system_get_page_size());
-  zx::vmo vmo;
-  zx_status_t status =
-      zx::vmo::create_physical(zx::resource(mmio_resource), S905D2_HIU_BASE, vmo_size, &vmo);
-  if (status != ZX_OK) {
-    return status;
-  }
-  zx::result<fdf::MmioBuffer> mmio = fdf::MmioBuffer::Create(0, S905D2_HIU_LENGTH, std::move(vmo),
-                                                             ZX_CACHE_POLICY_UNCACHED_DEVICE);
-  if (mmio.is_error()) {
-    return mmio.status_value();
-  }
-
-  *device = std::move(*mmio);
-  return ZX_OK;
-}
-
 zx_status_t s905d2_hiu_init_etc(std::optional<fdf::MmioView>* device,
                                 const fdf::MmioView& hiubase) {
   device->emplace(hiubase);
@@ -146,18 +128,6 @@ void s905d2_pll_init_etc(fdf::MmioBuffer* device, aml_pll_dev_t* pll_dev, hhi_pl
 
   ZX_DEBUG_ASSERT(pll_dev->rate_table);
   ZX_DEBUG_ASSERT(pll_dev->rate_count);
-}
-
-zx_status_t s905d2_pll_init(fdf::MmioBuffer* device, aml_pll_dev_t* pll_dev, hhi_plls_t pll_num) {
-  ZX_DEBUG_ASSERT(device);
-  ZX_DEBUG_ASSERT(pll_dev);
-
-  s905d2_pll_init_etc(device, pll_dev, pll_num);
-
-  // Disable and reset the pll
-  s905d2_pll_disable(pll_dev);
-  // Write configuration registers
-  return s905d2_pll_init_regs(pll_dev);
 }
 
 bool s905d2_pll_disable(aml_pll_dev_t* pll_dev) {

@@ -33,8 +33,6 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
     srcs = [
         "aml-cpufreq.cc",
         "aml-cpufreq.h",
-        "aml-fclk.h",
-        "aml-fclk-rates.c",
         "aml-thermal.cc",
         "aml-thermal.h",
         "aml-tsensor.cc",
@@ -42,7 +40,6 @@ deprecated_do_not_use_legacy_dfv1_cc_driver(
         "aml-tsensor-regs.h",
         "aml-voltage.cc",
         "aml-voltage.h",
-        "hiu-registers.h",
     ],
     build_flags = [
         "//build/config:all_source",
@@ -98,8 +95,6 @@ fx_cc_test_binary(
     srcs = [
         "aml-cpufreq.cc",
         "aml-cpufreq.h",
-        "aml-fclk.h",
-        "aml-fclk-rates.c",
         "aml-thermal.cc",
         "aml-thermal.h",
         "aml-thermal-test.cc",
@@ -108,13 +103,12 @@ fx_cc_test_binary(
         "aml-tsensor-regs.h",
         "aml-voltage.cc",
         "aml-voltage.h",
-        "hiu-registers.h",
     ],
     build_flags = ["//build/config:all_source"],
     gn_output_name = "aml-thermal-s905d2g-legacy-test",
     tags = ["manual"],
     deps = [
-        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp_testing",
         "//sdk/fidl/fuchsia.hardware.pwm:fuchsia.hardware.pwm_cpp_testing",
         "//sdk/fidl/fuchsia.hardware.thermal:fuchsia.hardware.thermal_cpp",
         "//sdk/lib/async-default",

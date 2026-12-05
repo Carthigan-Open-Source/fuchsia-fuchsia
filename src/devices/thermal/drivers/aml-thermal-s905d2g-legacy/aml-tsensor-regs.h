@@ -12,7 +12,6 @@
 // clang-format off
 
 // Register offset
-#define AML_HHI_TS_CLK_CNTL     0x64 << 2
 #define AML_TS_CFG_REG1         (0x1 << 2)
 #define AML_TS_CFG_REG2         (0x2 << 2)
 #define AML_TS_CFG_REG3         (0x3 << 2)
@@ -32,7 +31,6 @@
 #define AML_TEMP_CAL            1
 #define AML_TS_TEMP_MASK        0xfff
 #define AML_TS_CH_SEL           0x3 /* set 3'b011 for work */
-#define AML_HHI_TS_CLK_ENABLE   0x130U /* u-boot */
 #define AML_TS_VALUE_CONT       0x10
 #define AML_TS_REBOOT_TIME      0xff
 

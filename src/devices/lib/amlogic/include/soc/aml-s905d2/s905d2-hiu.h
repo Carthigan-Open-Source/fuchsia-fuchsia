@@ -36,22 +36,10 @@ typedef struct aml_pll_dev {
 __BEGIN_CDECLS
 
 /*
-    Maps the hiu register block (containing all the pll controls).
-*/
-zx_status_t s905d2_hiu_init(zx_handle_t mmio_resource, fdf::MmioBuffer* device);
-
-/*
     Initializes the fdf::MmioView assuming the register block is already
     mapped
 */
 zx_status_t s905d2_hiu_init_etc(std::optional<fdf::MmioView>* device, const fdf::MmioView& hiubase);
-
-/*
-    Initializes the selected pll. This resetting the pll and writing initial
-    values to control registers.  When exiting init the PLL will be in a
-    halted (de-enabled) state.
-*/
-zx_status_t s905d2_pll_init(fdf::MmioBuffer* device, aml_pll_dev_t* pll, hhi_plls_t pll_num);
 
 /*
     Sets up the PLLs internal data structures without manipulating the hardware.

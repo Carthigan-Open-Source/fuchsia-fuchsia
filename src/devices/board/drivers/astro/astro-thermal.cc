@@ -13,6 +13,7 @@
 #include <lib/driver/component/cpp/node_add_args.h>
 
 #include <bind/fuchsia/cpp/bind.h>
+#include <soc/aml-meson/g12a-clk.h>
 #include <soc/aml-s905d2/s905d2-hw.h>
 
 #include "astro.h"
@@ -20,6 +21,17 @@
 namespace {
 
 namespace fpbus = fuchsia_hardware_platform_bus;
+
+const fuchsia_driver_framework::ParentSpec2 kClockInitParent{{
+    .bind_rules =
+        {
+            fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.clock.Init"),
+        },
+    .properties =
+        {
+            fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.clock.Init"),
+        },
+}};
 
 fuchsia_hardware_thermal::ThermalTemperatureInfo TripPoint(float temp_c, uint16_t cpu_opp,
                                                            uint16_t gpu_opp) {
@@ -45,10 +57,6 @@ zx::result<> CreateThermalPllNode(
       {{
           .base = S905D2_TEMP_SENSOR_PLL_TRIM,
           .length = S905D2_TEMP_SENSOR_TRIM_LENGTH,
-      }},
-      {{
-          .base = S905D2_HIU_BASE,
-          .length = S905D2_HIU_LENGTH,
       }},
   };
 
@@ -101,8 +109,9 @@ zx::result<> CreateThermalPllNode(
   fdf::Arena arena('THER');
   auto result = pbus.buffer(arena)->AddCompositeNodeSpec(
       fidl::ToWire(fidl_arena, node),
-      fidl::ToWire(fidl_arena, fuchsia_driver_framework::CompositeNodeSpec{
-                                   {.name = "temperature-sensor-ff634800", .parents2 = {}}}));
+      fidl::ToWire(fidl_arena,
+                   fuchsia_driver_framework::CompositeNodeSpec{
+                       {.name = "temperature-sensor-ff634800", .parents2 = {{kClockInitParent}}}}));
   if (!result.ok()) {
     zxlogf(ERROR, "Failed to send AddCompositeNodeSpec request: %s",
            result.FormatDescription().data());
@@ -126,10 +135,6 @@ zx::result<> CreateThermalDdrNode(
       {{
           .base = S905D2_TEMP_SENSOR_DDR_TRIM,
           .length = S905D2_TEMP_SENSOR_TRIM_LENGTH,
-      }},
-      {{
-          .base = S905D2_HIU_BASE,
-          .length = S905D2_HIU_LENGTH,
       }},
   };
 
@@ -182,8 +187,9 @@ zx::result<> CreateThermalDdrNode(
   fdf::Arena arena('THER');
   auto result = pbus.buffer(arena)->AddCompositeNodeSpec(
       fidl::ToWire(fidl_arena, node),
-      fidl::ToWire(fidl_arena, fuchsia_driver_framework::CompositeNodeSpec{
-                                   {.name = "temperature-sensor-ff634c00", .parents2 = {}}}));
+      fidl::ToWire(fidl_arena,
+                   fuchsia_driver_framework::CompositeNodeSpec{
+                       {.name = "temperature-sensor-ff634c00", .parents2 = {{kClockInitParent}}}}));
   if (!result.ok()) {
     zxlogf(ERROR, "Failed to send AddCompositeNodeSpec request: %s",
            result.FormatDescription().data());
@@ -202,6 +208,8 @@ zx::result<> CreateThermalDdrNode(
 namespace astro {
 
 zx_status_t Astro::ThermalInit() {
+  clock_init_steps_.push_back(ClockEnable(g12a_clk::CLK_TS_CLK));
+
   if (zx::result result = CreateThermalPllNode(pbus_); result.is_error()) {
     zxlogf(ERROR, "Failed to create thermal pll platform node: %s", result.status_string());
     return result.status_value();

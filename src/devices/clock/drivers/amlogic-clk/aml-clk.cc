@@ -76,6 +76,13 @@ zx_status_t AmlClock::PopulateRegisterBlocks(std::string_view board_name) {
     mux_count_ = std::size(sm1_muxes);
 
     InitHiu();
+
+    constexpr size_t cpu_clk_count = std::size(sm1_cpu_clks);
+    cpu_clks_.reserve(cpu_clk_count);
+    for (const auto& sm1_cpu_clk : sm1_cpu_clks) {
+      cpu_clks_.emplace_back(&hiu_mmio_.value(), sm1_cpu_clk.reg, &pllclk_[sm1_cpu_clk.pll],
+                             sm1_cpu_clk.initial_hz);
+    }
   } else {
     fdf::error("Unsupported board: {}", board_name);
     return ZX_ERR_INVALID_ARGS;
@@ -272,6 +279,15 @@ void AmlClock::ClkToggleHw(const meson_clk_gate_t* gate, bool enable) {
       break;
     default:
       ZX_PANIC("Unsupported register set: %d", gate->register_set);
+  }
+
+  if (gate->register_set == kMesonRegisterSetHiu && gate->reg == HhiTsClkCntl::Get().addr()) {
+    auto reg = HhiTsClkCntl::Get(gate->reg).ReadFrom(mmio);
+    if (enable) {
+      reg.set_clk_div(HhiTsClkCntl::kDefaultDiv);
+    }
+    reg.set_clk_en(enable ? 1 : 0).WriteTo(mmio);
+    return;
   }
 
   if (gate->register_set == kMesonRegisterSetHiu && gate->reg == HhiVipnanoqClkCntl::Get().addr()) {

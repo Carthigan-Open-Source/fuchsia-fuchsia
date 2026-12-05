@@ -188,6 +188,10 @@ inline constexpr meson_clk_msr_t sm1_clk_msr = {
     .reg2_offset = (0x3 << 2),
 };
 
+inline constexpr meson_cpu_clk_t sm1_cpu_clks[] = {
+    {.reg = kHhiSysCpuClkCntl0, .pll = SYS_PLL, .initial_hz = 1'200'000'000},
+};
+
 inline constexpr const char* const sm1_clk_table[] = {
     "am_ring_osc_clk_out_ee[0]",
     "am_ring_osc_clk_out_ee[1]",

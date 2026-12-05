@@ -24,7 +24,6 @@ namespace {
 // MMIO indexes.
 constexpr uint32_t kPllMmio = 0;
 constexpr uint32_t kTrimMmio = 1;
-constexpr uint32_t kHiuMmio = 2;
 
 // Thermal calibration magic numbers from uboot.
 constexpr int32_t kCalA_ = 324;
@@ -367,13 +366,6 @@ zx_status_t AmlTSensor::Create(zx_device_t* parent,
   }
   trim_mmio_.emplace(std::move(trim_mmio.value()));
 
-  zx::result hiu_mmio = pdev.MapMmio(kHiuMmio);
-  if (hiu_mmio.is_error()) {
-    zxlogf(ERROR, "Failed to map hiu mmio: %s", hiu_mmio.status_string());
-    return hiu_mmio.status_value();
-  }
-  hiu_mmio_.emplace(std::move(hiu_mmio.value()));
-
   // Map tsensor interrupt.
   zx::result tsensor_irq = pdev.GetInterrupt(0);
   if (tsensor_irq.is_error()) {
@@ -393,9 +385,6 @@ zx_status_t AmlTSensor::InitSensor(
 
   // Get the trim info.
   trim_info_ = trim_mmio_->Read32(0);
-
-  // Set the clk.
-  hiu_mmio_->Write32(AML_HHI_TS_CLK_ENABLE, AML_HHI_TS_CLK_CNTL);
 
   // Not setting IRQ's here.
   auto sensor_ctl = TsCfgReg1::Get().ReadFrom(&*pll_mmio_);

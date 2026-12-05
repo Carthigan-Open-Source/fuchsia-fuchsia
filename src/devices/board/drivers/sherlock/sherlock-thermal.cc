@@ -33,6 +33,17 @@ namespace {
 
 constexpr uint32_t kPwmDFn = 3;
 
+const fuchsia_driver_framework::ParentSpec2 kClockInitParent{{
+    .bind_rules =
+        {
+            fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.clock.Init"),
+        },
+    .properties =
+        {
+            fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.clock.Init"),
+        },
+}};
+
 const std::vector<fpbus::Mmio> thermal_mmios_pll{
     {{
         .base = T931_TEMP_SENSOR_PLL_BASE,
@@ -41,10 +52,6 @@ const std::vector<fpbus::Mmio> thermal_mmios_pll{
     {{
         .base = T931_TEMP_SENSOR_PLL_TRIM,
         .length = T931_TEMP_SENSOR_TRIM_LENGTH,
-    }},
-    {{
-        .base = T931_HIU_BASE,
-        .length = T931_HIU_LENGTH,
     }},
 };
 
@@ -56,10 +63,6 @@ const std::vector<fpbus::Mmio> thermal_mmios_ddr{
     {{
         .base = T931_TEMP_SENSOR_DDR_TRIM,
         .length = T931_TEMP_SENSOR_TRIM_LENGTH,
-    }},
-    {{
-        .base = T931_HIU_BASE,
-        .length = T931_HIU_LENGTH,
     }},
 };
 
@@ -131,6 +134,8 @@ const std::map<uint32_t, std::string> kClockFunctionMap = {
     {g12b_clk::G12B_CLK_SYS_PLLB_DIV16, "sys-pllb-div16"},
     {g12b_clk::G12B_CLK_SYS_CPU_CLK_DIV16, "sys-cpu-div16"},
     {g12b_clk::G12B_CLK_SYS_CPUB_CLK_DIV16, "sys-cpub-div16"},
+    {g12b_clk::CLK_SYS_CPU_BIG_CLK, "sys-cpu-big-clk"},
+    {g12b_clk::CLK_SYS_CPU_LITTLE_CLK, "sys-cpu-little-clk"},
 };
 
 zx::result<> CreateThermalPllNode(
@@ -270,7 +275,7 @@ zx::result<> CreateThermalPllNode(
   fdf::Arena arena('SHER');
 
   std::vector<fuchsia_driver_framework::ParentSpec2> parents;
-  parents.reserve(kClockFunctionMap.size() + kPwmIdMap.size() + 1);
+  parents.reserve(kClockFunctionMap.size() + kPwmIdMap.size() + 2);
   parents.push_back(fuchsia_driver_framework::ParentSpec2{{
       .bind_rules =
           {
@@ -281,6 +286,7 @@ zx::result<> CreateThermalPllNode(
               fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.gpio.Init"),
           },
   }});
+  parents.push_back(kClockInitParent);
 
   for (auto& [pwm_id, function] : kPwmIdMap) {
     auto rules = std::vector{
@@ -365,8 +371,10 @@ zx::result<> CreateThermalDdrNode(
   // The DDR sensor is controlled by a non-legacy thermal device, which only reads temperature.
   auto result = pbus.buffer(arena)->AddCompositeNodeSpec(
       fidl::ToWire(fidl_arena, node),
-      fidl::ToWire(fidl_arena, fuchsia_driver_framework::CompositeNodeSpec{
-                                   {.name = "temperature-sensor-ff634c00", .parents2 = {}}}));
+      fidl::ToWire(fidl_arena, fuchsia_driver_framework::CompositeNodeSpec{{
+                                   .name = "temperature-sensor-ff634c00",
+                                   .parents2 = {{kClockInitParent}},
+                               }}));
   if (!result.ok()) {
     zxlogf(ERROR, "Failed to send AddCompositeNodeSpec request: %s",
            result.FormatDescription().data());
@@ -383,6 +391,8 @@ zx::result<> CreateThermalDdrNode(
 }  // namespace
 
 zx_status_t Sherlock::ThermalInit() {
+  clock_init_steps_.push_back(ClockEnable(g12b_clk::G12B_CLK_TSENSOR));
+
   // Configure the GPIO to be Output & set it to alternate
   // function 3 which puts in PWM_D mode. A53 cluster (Small)
   gpio_init_steps_.push_back(GpioFunction(T931_GPIOE(1), kPwmDFn));

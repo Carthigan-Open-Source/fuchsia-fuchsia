@@ -10,6 +10,20 @@
 #include <hwreg/bitfields.h>
 #include <soc/aml-s905d2/s905d2-hiu.h>
 
+// HHI_TS_CLK_CNTL (HIU 0x64 << 2)
+class HhiTsClkCntl : public hwreg::RegisterBase<HhiTsClkCntl, uint32_t> {
+ public:
+  static constexpr uint32_t kDefaultDiv = 0x30;
+  static constexpr uint32_t kA1A5DefaultDiv = 0x2f;
+
+  DEF_BIT(8, clk_en);
+  DEF_FIELD(7, 0, clk_div);
+
+  static auto Get(uint32_t offset = 0x64u << 2u) {
+    return hwreg::RegisterAddr<HhiTsClkCntl>(offset);
+  }
+};
+
 // HHI_VIPNANOQ_CLK_CNTL (HIU 0x72 << 2)
 class HhiVipnanoqClkCntl : public hwreg::RegisterBase<HhiVipnanoqClkCntl, uint32_t> {
  public:

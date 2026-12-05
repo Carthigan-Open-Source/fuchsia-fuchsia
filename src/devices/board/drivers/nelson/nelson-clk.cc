@@ -57,6 +57,7 @@ zx_status_t Nelson::ClkInit() {
            fclkimpl::ClockNodeDescriptor{{.clock_id = sm1_clk::CLK_HIFI_PLL}},
            fclkimpl::ClockNodeDescriptor{{.clock_id = sm1_clk::CLK_SYS_PLL_DIV16}},
            fclkimpl::ClockNodeDescriptor{{.clock_id = sm1_clk::CLK_SYS_CPU_CLK_DIV16}},
+           fclkimpl::ClockNodeDescriptor{{.clock_id = sm1_clk::CLK_SYS_CPU_CLK}},
 
            // For video decoder
            fclkimpl::ClockNodeDescriptor{{.clock_id = sm1_clk::CLK_DOS_GCLK_VDEC}},

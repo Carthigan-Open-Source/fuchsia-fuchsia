@@ -77,6 +77,16 @@ constexpr uint32_t kHhiSysCpuClkCntl0 = (0x67 << 2);
 constexpr uint32_t kG12bHhiVipnanoqClkCntl = (0x72u << 2u);
 constexpr uint32_t kG12bHhiVdecClkCntl = (0x78u << 2u);
 
+class HhiTsClkCntl : public hwreg::RegisterBase<HhiTsClkCntl, uint32_t> {
+ public:
+  static constexpr uint32_t kDefaultDiv = 0x30;
+
+  DEF_BIT(8, clk_en);
+  DEF_FIELD(7, 0, clk_div);
+
+  static auto Get() { return hwreg::RegisterAddr<HhiTsClkCntl>(kG12bHhiTsClkCntl); }
+};
+
 class HhiVipnanoqClkCntl : public hwreg::RegisterBase<HhiVipnanoqClkCntl, uint32_t> {
  public:
   static constexpr uint32_t kClkSrcFclkDiv2p5 = 3;

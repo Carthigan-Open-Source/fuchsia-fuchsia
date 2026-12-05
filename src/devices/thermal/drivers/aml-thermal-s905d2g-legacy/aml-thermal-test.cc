@@ -4,6 +4,7 @@
 
 #include "aml-thermal.h"
 
+#include <fidl/fuchsia.hardware.clock/cpp/wire_test_base.h>
 #include <fidl/fuchsia.hardware.pwm/cpp/wire_test_base.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
@@ -11,20 +12,23 @@
 #include <lib/async_patterns/testing/cpp/dispatcher_bound.h>
 #include <lib/ddk/debug.h>
 #include <lib/ddk/device.h>
+#include <lib/ddk/platform-defs.h>
 #include <lib/driver/mmio/cpp/mmio-buffer.h>
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/driver/mmio/testing/cpp/test-helper.h>
 #include <stdint.h>
+#include <string.h>
 #include <zircon/assert.h>
 #include <zircon/errors.h>
 #include <zircon/syscalls.h>
-#include <string.h>
 #include <zircon/syscalls/port.h>
 #include <zircon/types.h>
 
 #include <cstddef>
 #include <list>
 #include <memory>
+#include <optional>
+#include <utility>
 
 #include <fbl/alloc_checker.h>
 #include <fbl/array.h>
@@ -272,11 +276,11 @@ namespace thermal {
 class FakeAmlTSensor : public AmlTSensor {
  public:
   static std::unique_ptr<FakeAmlTSensor> Create(fdf::MmioBuffer pll_mmio, fdf::MmioBuffer trim_mmio,
-                                                fdf::MmioBuffer hiu_mmio, bool less) {
+                                                bool less) {
     fbl::AllocChecker ac;
 
-    auto test = fbl::make_unique_checked<FakeAmlTSensor>(&ac, std::move(pll_mmio),
-                                                         std::move(trim_mmio), std::move(hiu_mmio));
+    auto test =
+        fbl::make_unique_checked<FakeAmlTSensor>(&ac, std::move(pll_mmio), std::move(trim_mmio));
     if (!ac.check()) {
       return nullptr;
     }
@@ -291,9 +295,8 @@ class FakeAmlTSensor : public AmlTSensor {
     return test;
   }
 
-  explicit FakeAmlTSensor(fdf::MmioBuffer pll_mmio, fdf::MmioBuffer trim_mmio,
-                          fdf::MmioBuffer hiu_mmio)
-      : AmlTSensor(std::move(pll_mmio), std::move(trim_mmio), std::move(hiu_mmio)) {}
+  explicit FakeAmlTSensor(fdf::MmioBuffer pll_mmio, fdf::MmioBuffer trim_mmio)
+      : AmlTSensor(std::move(pll_mmio), std::move(trim_mmio)) {}
 };
 
 class AmlTSensorTest : public zxtest::Test {
@@ -315,15 +318,7 @@ class AmlTSensorTest : public zxtest::Test {
       return;
     }
 
-    mock_hiu_mmio_ =
-        fbl::make_unique_checked<ddk_mock::MockMmioRegRegion>(&ac, sizeof(uint32_t), kRegSize);
-    if (!ac.check()) {
-      zxlogf(ERROR, "AmlTSensorTest::SetUp: mock_hiu_mmio_ alloc failed");
-      return;
-    }
-
     (*mock_trim_mmio_)[0].ExpectRead(0x00000000);                             // trim_info_
-    (*mock_hiu_mmio_)[(0x64 << 2)].ExpectWrite(0x130U);                       // set clock
     (*mock_pll_mmio_)[(0x1 << 2)].ExpectRead(0x00000000).ExpectWrite(0x63B);  // sensor ctl
   }
 
@@ -377,9 +372,7 @@ class AmlTSensorTest : public zxtest::Test {
 
     fdf::MmioBuffer pll_mmio(mock_pll_mmio_->GetMmioBuffer());
     fdf::MmioBuffer trim_mmio(mock_trim_mmio_->GetMmioBuffer());
-    fdf::MmioBuffer hiu_mmio(mock_hiu_mmio_->GetMmioBuffer());
-    tsensor_ = FakeAmlTSensor::Create(std::move(pll_mmio), std::move(trim_mmio),
-                                      std::move(hiu_mmio), less);
+    tsensor_ = FakeAmlTSensor::Create(std::move(pll_mmio), std::move(trim_mmio), less);
     ASSERT_TRUE(tsensor_ != nullptr);
   }
 
@@ -387,7 +380,6 @@ class AmlTSensorTest : public zxtest::Test {
     // Verify
     mock_pll_mmio_->VerifyAll();
     mock_trim_mmio_->VerifyAll();
-    mock_hiu_mmio_->VerifyAll();
   }
 
  protected:
@@ -395,7 +387,6 @@ class AmlTSensorTest : public zxtest::Test {
 
   std::unique_ptr<ddk_mock::MockMmioRegRegion> mock_pll_mmio_;
   std::unique_ptr<ddk_mock::MockMmioRegRegion> mock_trim_mmio_;
-  std::unique_ptr<ddk_mock::MockMmioRegRegion> mock_hiu_mmio_;
 };
 
 TEST_F(AmlTSensorTest, ReadTemperatureCelsiusTest0) {
@@ -700,16 +691,55 @@ TEST_F(AmlVoltageRegulatorTest, AstroUnsupportedDomainTest) {
 }
 
 // CPU Frequency and Scaling
+class FakeClockServer final : public fidl::testing::WireTestBase<fuchsia_hardware_clock::Clock> {
+ public:
+  void SetRate(SetRateRequestView request, SetRateCompleter::Sync& completer) override {
+    if (set_rate_result_.is_error()) {
+      completer.ReplyError(set_rate_result_.error_value());
+      return;
+    }
+    rate_ = request->hz;
+    completer.ReplySuccess();
+  }
+
+  void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) override {
+    completer.Close(ZX_ERR_NOT_SUPPORTED);
+  }
+
+  fidl::WireSyncClient<fuchsia_hardware_clock::Clock> BindServer() {
+    auto endpoints = fidl::Endpoints<fuchsia_hardware_clock::Clock>::Create();
+    fidl::BindServer(async_get_default_dispatcher(), std::move(endpoints.server), this);
+    return fidl::WireSyncClient<fuchsia_hardware_clock::Clock>(std::move(endpoints.client));
+  }
+
+  std::optional<uint64_t> take_rate() { return std::exchange(rate_, std::nullopt); }
+  void set_set_rate_result(zx::result<> result) { set_rate_result_ = result; }
+
+ private:
+  std::optional<uint64_t> rate_;
+  zx::result<> set_rate_result_ = zx::ok();
+};
+
+fidl::WireSyncClient<fuchsia_hardware_clock::Clock> ConnectClock(
+    async_patterns::TestDispatcherBound<FakeClockServer>& clock) {
+  return clock.SyncCall(&FakeClockServer::BindServer);
+}
+
+std::optional<uint64_t> TakeRate(async_patterns::TestDispatcherBound<FakeClockServer>& clock) {
+  return clock.SyncCall(&FakeClockServer::take_rate);
+}
+
 class FakeAmlCpuFrequency : public AmlCpuFrequency {
  public:
-  static std::unique_ptr<FakeAmlCpuFrequency> Create(fdf::MmioBuffer hiu_mmio,
-                                                     fdf::MmioBuffer mock_hiu_internal_mmio,
-                                                     uint32_t pid) {
+  static std::unique_ptr<FakeAmlCpuFrequency> Create(
+      fidl::WireSyncClient<fuchsia_hardware_clock::Clock> big_cluster_clock,
+      fidl::WireSyncClient<fuchsia_hardware_clock::Clock> little_cluster_clock, uint32_t pid) {
     const auto& config = (pid == 4 ? sherlock_thermal_config : astro_thermal_config);
 
     fbl::AllocChecker ac;
-    auto test = fbl::make_unique_checked<FakeAmlCpuFrequency>(
-        &ac, std::move(hiu_mmio), std::move(mock_hiu_internal_mmio), config, fake_thermal_info);
+    auto test = fbl::make_unique_checked<FakeAmlCpuFrequency>(&ac, std::move(big_cluster_clock),
+                                                              std::move(little_cluster_clock),
+                                                              config, fake_thermal_info);
     if (!ac.check()) {
       return nullptr;
     }
@@ -718,96 +748,49 @@ class FakeAmlCpuFrequency : public AmlCpuFrequency {
     return test;
   }
 
-  FakeAmlCpuFrequency(fdf::MmioBuffer hiu_mmio, fdf::MmioBuffer hiu_internal_mmio,
+  FakeAmlCpuFrequency(fidl::WireSyncClient<fuchsia_hardware_clock::Clock> big_cluster_clock,
+                      fidl::WireSyncClient<fuchsia_hardware_clock::Clock> little_cluster_clock,
                       const fuchsia_hardware_thermal::wire::ThermalDeviceInfo& thermal_config,
                       const aml_thermal_info_t& thermal_info)
-      : AmlCpuFrequency(std::move(hiu_mmio), std::move(hiu_internal_mmio), thermal_config,
-                        thermal_info) {}
+      : AmlCpuFrequency(std::move(big_cluster_clock), std::move(little_cluster_clock),
+                        thermal_config, thermal_info) {}
 };
 
 class AmlCpuFrequencyTest : public zxtest::Test {
  public:
-  void SetUp() override {
-    fbl::AllocChecker ac;
+  void SetUp() override { EXPECT_OK(clock_loop_.StartThread("clock-servers")); }
 
-    mock_hiu_mmio_ =
-        fbl::make_unique_checked<ddk_mock::MockMmioRegRegion>(&ac, sizeof(uint32_t), kRegSize);
-    if (!ac.check()) {
-      zxlogf(ERROR, "AmlCpuFrequencyTest::SetUp: mock_hiu_mmio_ alloc failed");
-      return;
-    }
-
-    hiu_internal_mmio_ = fdf_testing::CreateMmioBuffer(kRegSize * sizeof(uint32_t));
-    if (!ac.check()) {
-      zxlogf(ERROR, "AmlCpuFrequencyTest::SetUp: hiu_internal_mmio_ alloc failed");
-      return;
-    }
-
-    mock_hiu_internal_mmio_ = hiu_internal_mmio_->View(0);
-    InitHiuInternalMmio();
-  }
-
-  void TearDown() override {
-    // Verify
-    mock_hiu_mmio_->VerifyAll();
-  }
+  void TearDown() override { clock_loop_.Shutdown(); }
 
   void Create(uint32_t pid) {
-    switch (pid) {
-      case 4: {  // Sherlock
-        // Big
-        (*mock_hiu_mmio_)[520].ExpectRead(0x00000000).ExpectRead(0x00000000);  // WaitForBusyCpu
-        (*mock_hiu_mmio_)[520]
-            .ExpectRead(0x00000000)
-            .ExpectWrite(0x00010400);  // Dynamic mux 0 is in use
-        // Little
-        (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectRead(0x00000000);  // WaitForBusyCpu
-        (*mock_hiu_mmio_)[412]
-            .ExpectRead(0x00000000)
-            .ExpectWrite(0x00010400);  // Dynamic mux 0 is in use
-        break;
-      }
-      case 3: {  // Astro
-        // Big
-        (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectRead(0x00000000);  // WaitForBusyCpu
-        (*mock_hiu_mmio_)[412]
-            .ExpectRead(0x00000000)
-            .ExpectWrite(0x00010400);  // Dynamic mux 0 is in use
-        break;
-      }
-      default:
-        zxlogf(ERROR, "AmlCpuFrequencyTest::Create: unsupported SOC PID %u", pid);
-        return;
-    }
-
-    fdf::MmioBuffer hiu_mmio(mock_hiu_mmio_->GetMmioBuffer());
-    cpufreq_scaling_ =
-        FakeAmlCpuFrequency::Create(std::move(hiu_mmio), mock_hiu_internal_mmio_->View(0), pid);
+    cpufreq_scaling_ = FakeAmlCpuFrequency::Create(ConnectClock(big_cluster_clock_),
+                                                   ConnectClock(little_cluster_clock_), pid);
     ASSERT_TRUE(cpufreq_scaling_ != nullptr);
-  }
 
-  void InitHiuInternalMmio() {
-    for (uint32_t i = 0; i < hiu_internal_mmio_->get_size(); i += sizeof(uint32_t)) {
-      hiu_internal_mmio_->Write32((1 << 31), i);
+    // Init() sets every cluster to 1 GHz. Astro has no little cluster.
+    EXPECT_EQ(TakeRate(big_cluster_clock_), 1'000'000'000u);
+    if (pid == 4) {  // Sherlock
+      EXPECT_EQ(TakeRate(little_cluster_clock_), 1'000'000'000u);
+    } else {
+      EXPECT_FALSE(TakeRate(little_cluster_clock_).has_value());
     }
   }
 
  protected:
   std::unique_ptr<FakeAmlCpuFrequency> cpufreq_scaling_;
 
-  // Mmio Regs and Regions
-  std::optional<fdf::MmioBuffer> hiu_internal_mmio_;
-  std::unique_ptr<ddk_mock::MockMmioRegRegion> mock_hiu_mmio_;
-  std::optional<fdf::MmioBuffer> mock_hiu_internal_mmio_;
+  async::Loop clock_loop_{&kAsyncLoopConfigNoAttachToCurrentThread};
+  async_patterns::TestDispatcherBound<FakeClockServer> big_cluster_clock_{clock_loop_.dispatcher(),
+                                                                          std::in_place};
+  async_patterns::TestDispatcherBound<FakeClockServer> little_cluster_clock_{
+      clock_loop_.dispatcher(), std::in_place};
 };
 
 TEST_F(AmlCpuFrequencyTest, SherlockGetFrequencyTest) {
   Create(4);
-  InitHiuInternalMmio();
   uint32_t val = cpufreq_scaling_->GetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kBigClusterPowerDomain);
   EXPECT_EQ(val, 1000000000);
-  InitHiuInternalMmio();
   val = cpufreq_scaling_->GetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kLittleClusterPowerDomain);
   EXPECT_EQ(val, 1000000000);
@@ -815,7 +798,6 @@ TEST_F(AmlCpuFrequencyTest, SherlockGetFrequencyTest) {
 
 TEST_F(AmlCpuFrequencyTest, AstroGetFrequencyTest) {
   Create(3);
-  InitHiuInternalMmio();
   uint32_t val = cpufreq_scaling_->GetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kBigClusterPowerDomain);
   EXPECT_EQ(val, 1000000000);
@@ -824,23 +806,17 @@ TEST_F(AmlCpuFrequencyTest, AstroGetFrequencyTest) {
 TEST_F(AmlCpuFrequencyTest, SherlockSetFrequencyTest0) {
   Create(4);
   // Big
-  (*mock_hiu_mmio_)[520].ExpectRead(0x00000000).ExpectRead(0x00000000);
-  (*mock_hiu_mmio_)[520].ExpectRead(0x00000000).ExpectWrite(0x00350400);
-  InitHiuInternalMmio();
   EXPECT_OK(cpufreq_scaling_->SetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kBigClusterPowerDomain, 250000000));
-  InitHiuInternalMmio();
+  EXPECT_EQ(TakeRate(big_cluster_clock_), 250000000u);
   uint32_t val = cpufreq_scaling_->GetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kBigClusterPowerDomain);
   EXPECT_EQ(val, 250000000);
 
   // Little
-  (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectRead(0x00000000);
-  (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectWrite(0x00350400);
-  InitHiuInternalMmio();
   EXPECT_OK(cpufreq_scaling_->SetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kLittleClusterPowerDomain, 250000000));
-  InitHiuInternalMmio();
+  EXPECT_EQ(TakeRate(little_cluster_clock_), 250000000u);
   val = cpufreq_scaling_->GetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kLittleClusterPowerDomain);
   EXPECT_EQ(val, 250000000);
@@ -849,47 +825,31 @@ TEST_F(AmlCpuFrequencyTest, SherlockSetFrequencyTest0) {
 TEST_F(AmlCpuFrequencyTest, SherlockSetFrequencyTest1) {
   Create(4);
   // Big
-  (*mock_hiu_mmio_)[520].ExpectRead(0x00000000).ExpectRead(0x00000000);
-  (*mock_hiu_mmio_)[520].ExpectRead(0x00000000).ExpectWrite(0x00000800);
-  InitHiuInternalMmio();
   EXPECT_OK(cpufreq_scaling_->SetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kBigClusterPowerDomain, 1536000000));
-  InitHiuInternalMmio();
+  EXPECT_EQ(TakeRate(big_cluster_clock_), 1536000000u);
   uint32_t val = cpufreq_scaling_->GetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kBigClusterPowerDomain);
   EXPECT_EQ(val, 1536000000);
 
-  (*mock_hiu_mmio_)[520].ExpectRead(0x00000000).ExpectRead(0x00000000);
-  (*mock_hiu_mmio_)[520].ExpectRead(0x00000000).ExpectWrite(0x00010400);
-  (*mock_hiu_mmio_)[520].ExpectRead(0x00000000).ExpectRead(0x00000000);
-  (*mock_hiu_mmio_)[520].ExpectRead(0x00000000).ExpectWrite(0x00000800);
-  InitHiuInternalMmio();
   EXPECT_OK(cpufreq_scaling_->SetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kBigClusterPowerDomain, 1494000000));
-  InitHiuInternalMmio();
+  EXPECT_EQ(TakeRate(big_cluster_clock_), 1494000000u);
   val = cpufreq_scaling_->GetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kBigClusterPowerDomain);
   EXPECT_EQ(val, 1494000000);
 
   // Little
-  (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectRead(0x00000000);
-  (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectWrite(0x00000800);
-  InitHiuInternalMmio();
   EXPECT_OK(cpufreq_scaling_->SetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kLittleClusterPowerDomain, 1200000000));
-  InitHiuInternalMmio();
+  EXPECT_EQ(TakeRate(little_cluster_clock_), 1200000000u);
   val = cpufreq_scaling_->GetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kLittleClusterPowerDomain);
   EXPECT_EQ(val, 1200000000);
 
-  (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectRead(0x00000000);
-  (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectWrite(0x00010400);
-  (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectRead(0x00000000);
-  (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectWrite(0x00000800);
-  InitHiuInternalMmio();
   EXPECT_OK(cpufreq_scaling_->SetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kLittleClusterPowerDomain, 1398000000));
-  InitHiuInternalMmio();
+  EXPECT_EQ(TakeRate(little_cluster_clock_), 1398000000u);
   val = cpufreq_scaling_->GetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kLittleClusterPowerDomain);
   EXPECT_EQ(val, 1398000000);
@@ -897,12 +857,9 @@ TEST_F(AmlCpuFrequencyTest, SherlockSetFrequencyTest1) {
 
 TEST_F(AmlCpuFrequencyTest, AstroSetFrequencyTest0) {
   Create(3);
-  (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectRead(0x00000000);
-  (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectWrite(0x00350400);
-  InitHiuInternalMmio();
   EXPECT_OK(cpufreq_scaling_->SetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kBigClusterPowerDomain, 250000000));
-  InitHiuInternalMmio();
+  EXPECT_EQ(TakeRate(big_cluster_clock_), 250000000u);
   uint32_t val = cpufreq_scaling_->GetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kBigClusterPowerDomain);
   EXPECT_EQ(val, 250000000);
@@ -910,27 +867,40 @@ TEST_F(AmlCpuFrequencyTest, AstroSetFrequencyTest0) {
 
 TEST_F(AmlCpuFrequencyTest, AstroSetFrequencyTest1) {
   Create(3);
-  (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectRead(0x00000000);
-  (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectWrite(0x00000800);
-  InitHiuInternalMmio();
   EXPECT_OK(cpufreq_scaling_->SetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kBigClusterPowerDomain, 1536000000));
-  InitHiuInternalMmio();
+  EXPECT_EQ(TakeRate(big_cluster_clock_), 1536000000u);
   uint32_t val = cpufreq_scaling_->GetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kBigClusterPowerDomain);
   EXPECT_EQ(val, 1536000000);
 
-  (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectRead(0x00000000);
-  (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectWrite(0x10400);
-  (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectRead(0x00000000);
-  (*mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectWrite(0x00000800);
-  InitHiuInternalMmio();
   EXPECT_OK(cpufreq_scaling_->SetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kBigClusterPowerDomain, 1494000000));
-  InitHiuInternalMmio();
+  EXPECT_EQ(TakeRate(big_cluster_clock_), 1494000000u);
   val = cpufreq_scaling_->GetFrequency(
       fuchsia_hardware_thermal::wire::PowerDomain::kBigClusterPowerDomain);
   EXPECT_EQ(val, 1494000000);
+}
+
+TEST_F(AmlCpuFrequencyTest, SetFrequencyErrorKeepsPreviousRate) {
+  Create(4);
+  big_cluster_clock_.SyncCall(
+      [](FakeClockServer* clock) { clock->set_set_rate_result(zx::error(ZX_ERR_IO)); });
+  EXPECT_STATUS(
+      cpufreq_scaling_->SetFrequency(
+          fuchsia_hardware_thermal::wire::PowerDomain::kBigClusterPowerDomain, 1536000000),
+      ZX_ERR_IO);
+  EXPECT_EQ(cpufreq_scaling_->GetFrequency(
+                fuchsia_hardware_thermal::wire::PowerDomain::kBigClusterPowerDomain),
+            1000000000);
+}
+
+TEST_F(AmlCpuFrequencyTest, InitSetRateErrorFails) {
+  big_cluster_clock_.SyncCall(
+      [](FakeClockServer* clock) { clock->set_set_rate_result(zx::error(ZX_ERR_IO)); });
+  FakeAmlCpuFrequency cpufreq(ConnectClock(big_cluster_clock_), ConnectClock(little_cluster_clock_),
+                              sherlock_thermal_config, fake_thermal_info);
+  EXPECT_STATUS(cpufreq.Init(), ZX_ERR_IO);
 }
 
 // Thermal
@@ -938,11 +908,10 @@ class FakeAmlThermal : public AmlThermal {
  public:
   static std::unique_ptr<FakeAmlThermal> Create(
       fdf::MmioBuffer tsensor_pll_mmio, fdf::MmioBuffer tsensor_trim_mmio,
-      fdf::MmioBuffer tsensor_hiu_mmio,
       fidl::WireSyncClient<fuchsia_hardware_pwm::Pwm> big_cluster_pwm,
       fidl::WireSyncClient<fuchsia_hardware_pwm::Pwm> little_cluster_pwm,
-      fdf::MmioBuffer cpufreq_scaling_hiu_mmio,
-      fdf::MmioBuffer cpufreq_scaling_mock_hiu_internal_mmio, uint32_t pid) {
+      fidl::WireSyncClient<fuchsia_hardware_clock::Clock> big_cluster_clock,
+      fidl::WireSyncClient<fuchsia_hardware_clock::Clock> little_cluster_clock, uint32_t pid) {
     fbl::AllocChecker ac;
 
     const auto& config = (pid == 4 ? sherlock_thermal_config
@@ -951,8 +920,7 @@ class FakeAmlThermal : public AmlThermal {
 
     // Temperature Sensor
     auto tsensor = fbl::make_unique_checked<AmlTSensor>(&ac, std::move(tsensor_pll_mmio),
-                                                        std::move(tsensor_trim_mmio),
-                                                        std::move(tsensor_hiu_mmio));
+                                                        std::move(tsensor_trim_mmio));
     if (!ac.check()) {
       return nullptr;
     }
@@ -969,8 +937,8 @@ class FakeAmlThermal : public AmlThermal {
 
     // CPU Frequency and Scaling
     auto cpufreq_scaling = fbl::make_unique_checked<AmlCpuFrequency>(
-        &ac, std::move(cpufreq_scaling_hiu_mmio), std::move(cpufreq_scaling_mock_hiu_internal_mmio),
-        config, fake_thermal_info);
+        &ac, std::move(big_cluster_clock), std::move(little_cluster_clock), config,
+        fake_thermal_info);
     if (!ac.check()) {
       return nullptr;
     }
@@ -1022,14 +990,7 @@ class AmlThermalTest : public zxtest::Test {
       zxlogf(ERROR, "AmlThermalTest::SetUp: mock_trim_mmio_ alloc failed");
       return;
     }
-    tsensor_mock_hiu_mmio_ =
-        fbl::make_unique_checked<ddk_mock::MockMmioRegRegion>(&ac, sizeof(uint32_t), kRegSize);
-    if (!ac.check()) {
-      zxlogf(ERROR, "AmlThermalTest::SetUp: mock_hiu_mmio_ alloc failed");
-      return;
-    }
     (*tsensor_mock_trim_mmio_)[0].ExpectRead(0x00000000);                             // trim_info_
-    (*tsensor_mock_hiu_mmio_)[(0x64 << 2)].ExpectWrite(0x130U);                       // set clock
     (*tsensor_mock_pll_mmio_)[(0x1 << 2)].ExpectRead(0x00000000).ExpectWrite(0x63B);  // sensor ctl
     (*tsensor_mock_pll_mmio_)[(0x1 << 2)]
         .ExpectRead(0x00000000)  // clear IRQs
@@ -1041,17 +1002,6 @@ class AmlThermalTest : public zxtest::Test {
         .ExpectRead(0x00000000)  // enable IRQs
         .ExpectWrite(0x0F008000);
 
-    // CPU Frequency and Scaling
-    cpufreq_scaling_mock_hiu_mmio_ =
-        fbl::make_unique_checked<ddk_mock::MockMmioRegRegion>(&ac, sizeof(uint32_t), kRegSize);
-    if (!ac.check()) {
-      zxlogf(ERROR, "AmlThermalTest::SetUp: cpufreq_scaling_mock_hiu_mmio_ alloc failed");
-      return;
-    }
-    cpufreq_scaling_hiu_internal_mmio_ = fdf_testing::CreateMmioBuffer(kRegSize * sizeof(uint32_t));
-    cpufreq_scaling_mock_hiu_internal_mmio_ = cpufreq_scaling_hiu_internal_mmio_->View(0);
-    InitHiuInternalMmio();
-
     EXPECT_OK(pwm_loop_.StartThread("pwm-servers"));
   }
 
@@ -1059,11 +1009,9 @@ class AmlThermalTest : public zxtest::Test {
     // Verify
     tsensor_mock_pll_mmio_->VerifyAll();
     tsensor_mock_trim_mmio_->VerifyAll();
-    tsensor_mock_hiu_mmio_->VerifyAll();
 
     big_cluster_pwm_.SyncCall(&MockPwmServer::VerifyAndClear);
     little_cluster_pwm_.SyncCall(&MockPwmServer::VerifyAndClear);
-    cpufreq_scaling_mock_hiu_mmio_->VerifyAll();
 
     pwm_loop_.Shutdown();
 
@@ -1089,28 +1037,6 @@ class AmlThermalTest : public zxtest::Test {
         cfg.duty_cycle = 3;
         little_cluster_pwm_.SyncCall(&MockPwmServer::ExpectSetConfig, cfg);
 
-        // CPU Frequency and Scaling
-        // Big
-        (*cpufreq_scaling_mock_hiu_mmio_)[520]
-            .ExpectRead(0x00000000)
-            .ExpectRead(0x00000000);  // WaitForBusyCpu
-        (*cpufreq_scaling_mock_hiu_mmio_)[520]
-            .ExpectRead(0x00000000)
-            .ExpectWrite(0x00010400);  // Dynamic mux 0 is in use
-        // Little
-        (*cpufreq_scaling_mock_hiu_mmio_)[412]
-            .ExpectRead(0x00000000)
-            .ExpectRead(0x00000000);  // WaitForBusyCpu
-        (*cpufreq_scaling_mock_hiu_mmio_)[412]
-            .ExpectRead(0x00000000)
-            .ExpectWrite(0x00010400);  // Dynamic mux 0 is in use
-
-        // SetTarget
-        (*cpufreq_scaling_mock_hiu_mmio_)[520].ExpectRead(0x00000000).ExpectRead(0x00000000);
-        (*cpufreq_scaling_mock_hiu_mmio_)[520].ExpectRead(0x00000000).ExpectWrite(0x00000800);
-        (*cpufreq_scaling_mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectRead(0x00000000);
-        (*cpufreq_scaling_mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectWrite(0x00000800);
-
         // InitTripPoints
         tsensor_mmio[(0x5 << 2)].ExpectWrite(0x00027E);  // set thresholds 4, rise
         tsensor_mmio[(0x7 << 2)].ExpectWrite(0x000272);  // set thresholds 4, fall
@@ -1128,18 +1054,6 @@ class AmlThermalTest : public zxtest::Test {
         big_cluster_pwm_.SyncCall(&MockPwmServer::ExpectEnable);
         cfg.duty_cycle = 13;
         big_cluster_pwm_.SyncCall(&MockPwmServer::ExpectSetConfig, cfg);
-
-        // CPU Frequency and Scaling
-        (*cpufreq_scaling_mock_hiu_mmio_)[412]
-            .ExpectRead(0x00000000)
-            .ExpectRead(0x00000000);  // WaitForBusyCpu
-        (*cpufreq_scaling_mock_hiu_mmio_)[412]
-            .ExpectRead(0x00000000)
-            .ExpectWrite(0x00010400);  // Dynamic mux 0 is in use
-
-        // SetTarget
-        (*cpufreq_scaling_mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectRead(0x00000000);
-        (*cpufreq_scaling_mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectWrite(0x00000800);
 
         // InitTripPoints
         tsensor_mmio[(0x5 << 2)].ExpectWrite(0x000272);  // set thresholds 4, rise
@@ -1159,18 +1073,6 @@ class AmlThermalTest : public zxtest::Test {
         cfg.duty_cycle = 23;
         big_cluster_pwm_.SyncCall(&MockPwmServer::ExpectSetConfig, cfg);
 
-        // CPU Frequency and Scaling
-        (*cpufreq_scaling_mock_hiu_mmio_)[412]
-            .ExpectRead(0x00000000)
-            .ExpectRead(0x00000000);  // WaitForBusyCpu
-        (*cpufreq_scaling_mock_hiu_mmio_)[412]
-            .ExpectRead(0x00000000)
-            .ExpectWrite(0x00010400);  // Dynamic mux 0 is in use
-
-        // SetTarget
-        (*cpufreq_scaling_mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectRead(0x00000000);
-        (*cpufreq_scaling_mock_hiu_mmio_)[412].ExpectRead(0x00000000).ExpectWrite(0x00000800);
-
         // InitTripPoints
         tsensor_mmio[(0x5 << 2)].ExpectWrite(0x00029D);  // set thresholds 4, rise
         tsensor_mmio[(0x7 << 2)].ExpectWrite(0x000299);  // set thresholds 4, fall
@@ -1189,20 +1091,28 @@ class AmlThermalTest : public zxtest::Test {
 
     fdf::MmioBuffer tsensor_pll_mmio(tsensor_mock_pll_mmio_->GetMmioBuffer());
     fdf::MmioBuffer tsensor_trim_mmio(tsensor_mock_trim_mmio_->GetMmioBuffer());
-    fdf::MmioBuffer tsensor_hiu_mmio(tsensor_mock_hiu_mmio_->GetMmioBuffer());
     auto big_cluster_pwm_client = big_cluster_pwm_.SyncCall(&MockPwmServer::BindServer);
     auto little_cluster_pwm_client = little_cluster_pwm_.SyncCall(&MockPwmServer::BindServer);
-    fdf::MmioBuffer cpufreq_scaling_hiu_mmio(cpufreq_scaling_mock_hiu_mmio_->GetMmioBuffer());
     thermal_device_ = FakeAmlThermal::Create(
-        std::move(tsensor_pll_mmio), std::move(tsensor_trim_mmio), std::move(tsensor_hiu_mmio),
+        std::move(tsensor_pll_mmio), std::move(tsensor_trim_mmio),
         std::move(big_cluster_pwm_client), std::move(little_cluster_pwm_client),
-        std::move(cpufreq_scaling_hiu_mmio), cpufreq_scaling_mock_hiu_internal_mmio_->View(0), pid);
+        ConnectClock(big_cluster_clock_), ConnectClock(little_cluster_clock_), pid);
     ASSERT_TRUE(thermal_device_ != nullptr);
-  }
 
-  void InitHiuInternalMmio() {
-    for (uint32_t i = 0; i < kRegSize; i += sizeof(uint32_t)) {
-      cpufreq_scaling_hiu_internal_mmio_->Write32((1 << 31), i);
+    // SetTarget leaves each cluster at the rate of the initial operating point.
+    switch (pid) {
+      case 4:  // Sherlock
+        EXPECT_EQ(TakeRate(big_cluster_clock_), 1'704'000'000u);
+        EXPECT_EQ(TakeRate(little_cluster_clock_), 1'896'000'000u);
+        break;
+      case 3:  // Astro
+        EXPECT_EQ(TakeRate(big_cluster_clock_), 1'896'000'000u);
+        EXPECT_FALSE(TakeRate(little_cluster_clock_).has_value());
+        break;
+      case 5:  // Nelson
+        EXPECT_EQ(TakeRate(big_cluster_clock_), 1'908'000'000u);
+        EXPECT_FALSE(TakeRate(little_cluster_clock_).has_value());
+        break;
     }
   }
 
@@ -1212,7 +1122,6 @@ class AmlThermalTest : public zxtest::Test {
   // Temperature Sensor
   std::unique_ptr<ddk_mock::MockMmioRegRegion> tsensor_mock_pll_mmio_;
   std::unique_ptr<ddk_mock::MockMmioRegRegion> tsensor_mock_trim_mmio_;
-  std::unique_ptr<ddk_mock::MockMmioRegRegion> tsensor_mock_hiu_mmio_;
 
   // Voltage Regulator
   async::Loop pwm_loop_{&kAsyncLoopConfigNoAttachToCurrentThread};
@@ -1222,21 +1131,22 @@ class AmlThermalTest : public zxtest::Test {
                                                                          std::in_place};
 
   // CPU Frequency and Scaling
-  std::optional<fdf::MmioBuffer> cpufreq_scaling_hiu_internal_mmio_;
-  std::unique_ptr<ddk_mock::MockMmioRegRegion> cpufreq_scaling_mock_hiu_mmio_;
-  std::optional<fdf::MmioBuffer> cpufreq_scaling_mock_hiu_internal_mmio_;
+  async_patterns::TestDispatcherBound<FakeClockServer> big_cluster_clock_{pwm_loop_.dispatcher(),
+                                                                          std::in_place};
+  async_patterns::TestDispatcherBound<FakeClockServer> little_cluster_clock_{pwm_loop_.dispatcher(),
+                                                                             std::in_place};
 };
 
 TEST_F(AmlThermalTest, SherlockInitTest) {
-  Create(4);
+  Create(PDEV_PID_AMLOGIC_T931);
   ASSERT_TRUE(true);
 }
 
 TEST_F(AmlThermalTest, AstroInitTest) {
-  Create(3);
+  Create(PDEV_PID_AMLOGIC_S905D2);
   ASSERT_TRUE(true);
 }
 
-TEST_F(AmlThermalTest, NelsonInitTest) { Create(5); }
+TEST_F(AmlThermalTest, NelsonInitTest) { Create(PDEV_PID_AMLOGIC_S905D3); }
 
 }  // namespace thermal

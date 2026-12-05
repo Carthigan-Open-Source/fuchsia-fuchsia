@@ -100,11 +100,6 @@ board_input_bundle("main_bundle") {
       driver_components = [ "meta/aml-uart.cm" ]
     },
     {
-      package_target = "//src/devices/thermal/drivers/aml-thermal:package"
-      package_set = "bootfs"
-      driver_components = [ "meta/aml-thermal.cm" ]
-    },
-    {
       package_target = "//src/devices/temperature/drivers/aml-trip:package"
       package_set = "bootfs"
       driver_components = [ "meta/aml-trip.cm" ]
@@ -240,7 +235,6 @@ group("vim3-release") {
     "//src/devices/serial/drivers/aml-uart:package-archive",
     "//src/devices/suspend/drivers/generic-suspend:package-archive",
     "//src/devices/temperature/drivers/aml-trip:package-archive",
-    "//src/devices/thermal/drivers/aml-thermal:package-archive",
     "//src/devices/usb/drivers/aml-usb-phy:bazel_package-archive",
     "//src/devices/usb/drivers/xhci:package-archive",
     "//src/graphics/display/drivers/aml-canvas:package-archive",

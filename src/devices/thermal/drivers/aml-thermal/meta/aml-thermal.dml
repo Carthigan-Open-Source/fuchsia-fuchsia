@@ -15,5 +15,9 @@
             primary: true,
             bind: { compat: "amlogic,g12a-thermal" },
         },
+        {
+            name: "clock-init",
+            service: "fuchsia.clock.Init",
+        },
     ],
 }

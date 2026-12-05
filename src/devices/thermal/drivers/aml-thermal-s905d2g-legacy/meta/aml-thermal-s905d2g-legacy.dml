@@ -12,7 +12,6 @@
         { service: "fuchsia.hardware.thermal.Service" },
     ],
     use: [
-        { protocol: "fuchsia.kernel.MmioResource" },
         {
             name: "pdev",
             service: "fuchsia.hardware.platform.device.Service",
@@ -22,6 +21,11 @@
         {
             name: "gpio-init",
             service: "fuchsia.gpio.Init",
+            availability: "optional",
+        },
+        {
+            name: "clock-init",
+            service: "fuchsia.clock.Init",
             availability: "optional",
         },
         {
@@ -48,6 +52,15 @@
         },
         {
             name: "sys-cpub-div16",
+            service: "fuchsia.hardware.clock.Service",
+            availability: "optional",
+        },
+        {
+            name: "sys-cpu-big-clk",
+            service: "fuchsia.hardware.clock.Service",
+        },
+        {
+            name: "sys-cpu-little-clk",
             service: "fuchsia.hardware.clock.Service",
             availability: "optional",
         },

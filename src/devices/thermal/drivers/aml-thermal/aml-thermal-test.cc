@@ -51,8 +51,7 @@ namespace thermal {
 class FakeAmlTSensor : public AmlTSensor {
  public:
   static std::unique_ptr<FakeAmlTSensor> Create(fdf::MmioBuffer sensor_base_mmio,
-                                                fdf::MmioBuffer trim_mmio, fdf::MmioBuffer hiu_mmio,
-                                                bool less) {
+                                                fdf::MmioBuffer trim_mmio, bool less) {
     const fht::ThermalDeviceInfo
         kSherlockThermalConfig{
             {.active_cooling = false,
@@ -138,7 +137,7 @@ class FakeAmlTSensor : public AmlTSensor {
     fbl::AllocChecker ac;
 
     auto test = fbl::make_unique_checked<FakeAmlTSensor>(&ac, std::move(sensor_base_mmio),
-                                                         std::move(trim_mmio), std::move(hiu_mmio));
+                                                         std::move(trim_mmio));
     if (!ac.check()) {
       return nullptr;
     }
@@ -153,9 +152,8 @@ class FakeAmlTSensor : public AmlTSensor {
     return test;
   }
 
-  explicit FakeAmlTSensor(fdf::MmioBuffer sensor_base_mmio, fdf::MmioBuffer trim_mmio,
-                          fdf::MmioBuffer hiu_mmio)
-      : AmlTSensor(std::move(sensor_base_mmio), std::move(trim_mmio), std::move(hiu_mmio)) {}
+  explicit FakeAmlTSensor(fdf::MmioBuffer sensor_base_mmio, fdf::MmioBuffer trim_mmio)
+      : AmlTSensor(std::move(sensor_base_mmio), std::move(trim_mmio)) {}
 };
 
 class AmlTSensorTest : public zxtest::Test {
@@ -177,15 +175,7 @@ class AmlTSensorTest : public zxtest::Test {
       return;
     }
 
-    mock_hiu_mmio_ =
-        fbl::make_unique_checked<ddk_mock::MockMmioRegRegion>(&ac, sizeof(uint32_t), kRegSize);
-    if (!ac.check()) {
-      zxlogf(ERROR, "AmlTSensorTest::SetUp: mock_hiu_mmio_ alloc failed");
-      return;
-    }
-
     (*mock_trim_mmio_)[0].ExpectRead(0x00000000);                                     // trim_info_
-    (*mock_hiu_mmio_)[(0x64 << 2)].ExpectWrite(0x130U);                               // set clock
     (*mock_sensor_base_mmio_)[(0x1 << 2)].ExpectRead(0x00000000).ExpectWrite(0x63B);  // sensor ctl
   }
 
@@ -239,9 +229,7 @@ class AmlTSensorTest : public zxtest::Test {
 
     fdf::MmioBuffer sensor_base_mmio(mock_sensor_base_mmio_->GetMmioBuffer());
     fdf::MmioBuffer trim_mmio(mock_trim_mmio_->GetMmioBuffer());
-    fdf::MmioBuffer hiu_mmio(mock_hiu_mmio_->GetMmioBuffer());
-    tsensor_ = FakeAmlTSensor::Create(std::move(sensor_base_mmio), std::move(trim_mmio),
-                                      std::move(hiu_mmio), less);
+    tsensor_ = FakeAmlTSensor::Create(std::move(sensor_base_mmio), std::move(trim_mmio), less);
     ASSERT_TRUE(tsensor_ != nullptr);
   }
 
@@ -249,7 +237,6 @@ class AmlTSensorTest : public zxtest::Test {
     // Verify
     mock_sensor_base_mmio_->VerifyAll();
     mock_trim_mmio_->VerifyAll();
-    mock_hiu_mmio_->VerifyAll();
   }
 
  protected:
@@ -258,7 +245,6 @@ class AmlTSensorTest : public zxtest::Test {
   // Mmio Regs and Regions
   std::unique_ptr<ddk_mock::MockMmioRegRegion> mock_sensor_base_mmio_;
   std::unique_ptr<ddk_mock::MockMmioRegRegion> mock_trim_mmio_;
-  std::unique_ptr<ddk_mock::MockMmioRegRegion> mock_hiu_mmio_;
 };
 
 TEST_F(AmlTSensorTest, ReadTemperatureCelsiusTest0) {

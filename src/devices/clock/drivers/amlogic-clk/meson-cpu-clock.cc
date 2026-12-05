@@ -88,6 +88,12 @@ zx_status_t MesonCpuClock::ConfigureSysPLL(uint32_t new_rate) {
     return status;
   }
 
+  status = sys_pll_->Toggle(true);
+  if (status != ZX_OK) {
+    fdf::error("Failed to enable SYS_PLL: {}", zx_status_get_string(status));
+    return status;
+  }
+
   // Now we need to change the final mux to select input as SYS_PLL.
   status = WaitForBusyCpu();
   if (status != ZX_OK) {

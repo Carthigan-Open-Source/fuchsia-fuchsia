@@ -64,6 +64,10 @@ int Astro::Thread() {
     zxlogf(ERROR, "ButtonsInit failed: %d", status);
   }
 
+  if ((status = ThermalInit()) != ZX_OK) {
+    zxlogf(ERROR, "ThermalInit failed: %d", status);
+  }
+
   // ClkInit() must be called after other subsystems that bind to clock have had a chance to add
   // their init steps.
   if ((status = ClkInit()) != ZX_OK) {
@@ -109,10 +113,6 @@ int Astro::Thread() {
 
   if ((status = VideoInit()) != ZX_OK) {
     zxlogf(ERROR, "VideoInit failed: %d", status);
-  }
-
-  if ((status = ThermalInit()) != ZX_OK) {
-    zxlogf(ERROR, "ThermalInit failed: %d", status);
   }
 
   if (auto result = AdcInit(); result.is_error()) {

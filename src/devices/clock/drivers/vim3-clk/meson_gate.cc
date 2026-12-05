@@ -35,6 +35,14 @@ void MesonGate::EnableHw() {
   if (hiu_mask_ != 0) {
     hiu_mmio_.ModifyBits32(hiu_enable_val_, hiu_mask_, hiu_reg_);
   }
+  if (offset_ == kG12bHhiTsClkCntl) {
+    HhiTsClkCntl::Get()
+        .ReadFrom(&mmio_)
+        .set_clk_div(HhiTsClkCntl::kDefaultDiv)
+        .set_clk_en(1)
+        .WriteTo(&mmio_);
+    return;
+  }
   if (offset_ == kG12bHhiVipnanoqClkCntl) {
     auto reg = HhiVipnanoqClkCntl::Get().ReadFrom(&mmio_);
     if (mask_ == HhiVipnanoqClkCntl::kCoreClkEnMask) {
@@ -53,6 +61,10 @@ void MesonGate::EnableHw() {
 }
 
 void MesonGate::DisableHw() {
+  if (offset_ == kG12bHhiTsClkCntl) {
+    HhiTsClkCntl::Get().ReadFrom(&mmio_).set_clk_en(0).WriteTo(&mmio_);
+    return;
+  }
   if (offset_ == kG12bHhiVipnanoqClkCntl) {
     auto reg = HhiVipnanoqClkCntl::Get().ReadFrom(&mmio_);
     if (mask_ == HhiVipnanoqClkCntl::kCoreClkEnMask) {

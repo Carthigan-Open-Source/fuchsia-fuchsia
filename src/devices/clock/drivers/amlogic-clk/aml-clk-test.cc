@@ -17,9 +17,14 @@
 #include <soc/aml-meson/aml-clk-common.h>
 #include <soc/aml-meson/g12a-clk.h>
 #include <soc/aml-meson/sm1-clk.h>
+#include <soc/aml-s905d2/s905d2-hiu-regs.h>
 #include <soc/aml-s905d2/s905d2-hw.h>
 #include <soc/aml-s905d3/s905d3-hw.h>
-#include <soc/aml-s912/s912-hw.h>
+
+// S912 register definitions in s912-hw.h conflict with s905d2-hiu-regs.h.
+// Only S912_HIU_LENGTH and S912_DOS_LENGTH are needed from S912.
+constexpr size_t S912_HIU_LENGTH = 0x8000;
+constexpr size_t S912_DOS_LENGTH = 0x10000;
 
 #include "aml-g12a-blocks.h"
 #include "aml-g12b-blocks.h"
@@ -185,6 +190,9 @@ TEST_F(AmlClockTest, G12aEnableDisableAll) {
     const uint32_t bit = (1u << g12a_clk_gates[i].bit);
     uint32_t* ptr = reinterpret_cast<uint32_t*>(&expected[reg]);
     (*ptr) |= bit;
+    if (reg == kHhiTsClkCntl) {
+      *ptr = HhiTsClkCntl::Get().FromValue(*ptr).set_clk_div(HhiTsClkCntl::kDefaultDiv).reg_value();
+    }
 
     const uint32_t clk_i = aml_clk_common::AmlClkId(i, aml_clk_common::aml_clk_type::kMesonGate);
     EnableClock(clk_i);
@@ -230,7 +238,9 @@ TEST_F(AmlClockTest, Sm1EnableDisableAll) {
     const uint32_t bit = (1u << sm1_clk_gates[i].bit);
     uint32_t* ptr = reinterpret_cast<uint32_t*>(&expected[reg]);
     (*ptr) |= bit;
-    if (reg == kHhiVipnanoqClkCntl) {
+    if (reg == kHhiTsClkCntl) {
+      *ptr = HhiTsClkCntl::Get().FromValue(*ptr).set_clk_div(HhiTsClkCntl::kDefaultDiv).reg_value();
+    } else if (reg == kHhiVipnanoqClkCntl) {
       if (sm1_clk_gates[i].bit == HhiVipnanoqClkCntl::kCoreClkEnBit) {
         *ptr = HhiVipnanoqClkCntl::Get()
                    .FromValue(*ptr)
@@ -470,11 +480,16 @@ TEST_F(AmlClockTest, TestCpuClkSetRate) {
 
   auto regs = std::make_unique<uint8_t[]>(S905D2_HIU_LENGTH);
   auto buffer = fdf_testing::CreateMmioBuffer(S905D2_HIU_LENGTH);
+  auto actual = buffer.View(0);
+  buffer.Write32(HHI_PLL_LOCK, HHI_SYS_PLL_CNTL0);
 
   InitDriver(std::move(buffer), "astro");
 
   for (unsigned int kCpuClkSupportedFrequency : kCpuClkSupportedFrequencies) {
     SetClockRate(kTestCpuClk, kCpuClkSupportedFrequency);
+    if (kCpuClkSupportedFrequency > gigahertz(1)) {
+      EXPECT_NE(actual.Read32(HHI_SYS_PLL_CNTL0) & HHI_PLL_CNTL0_EN, 0u);
+    }
 
     fdf::WireUnownedResult result =
         clock_impl()->SetRate(kTestCpuClk, kCpuClkSupportedFrequency + 1);
@@ -504,6 +519,7 @@ TEST_F(AmlClockTest, TestCpuClkGetRate) {
 
   auto regs = std::make_unique<uint8_t[]>(S905D2_HIU_LENGTH);
   auto buffer = fdf_testing::CreateMmioBuffer(S905D2_HIU_LENGTH);
+  buffer.Write32(HHI_PLL_LOCK, HHI_SYS_PLL_CNTL0);
 
   InitDriver(std::move(buffer), "astro");
 
@@ -523,6 +539,9 @@ TEST_F(AmlClockTest, TestCpuClkG12b) {
 
   auto regs = std::make_unique<uint8_t[]>(S905D2_HIU_LENGTH);
   auto buffer = fdf_testing::CreateMmioBuffer(S905D2_HIU_LENGTH);
+  auto actual = buffer.View(0);
+  buffer.Write32(HHI_PLL_LOCK, HHI_SYS_PLL_CNTL0);
+  buffer.Write32(HHI_PLL_LOCK, HHI_SYS1_PLL_CNTL0);
 
   InitDriver(std::move(buffer), "vim3");
 
@@ -534,11 +553,46 @@ TEST_F(AmlClockTest, TestCpuClkG12b) {
   EXPECT_EQ(rate.value()->hz, kBigClockTestFreq);
 
   SetClockRate(kTestCpuLittleClk, kLittleClockTestFreq);
+  EXPECT_NE(actual.Read32(HHI_SYS1_PLL_CNTL0) & HHI_PLL_CNTL0_EN, 0u);
 
   rate = clock_impl()->GetRate(kTestCpuLittleClk);
   ASSERT_TRUE(rate.ok()) << rate.FormatDescription();
   ASSERT_TRUE(rate->is_ok()) << rate.FormatDescription();
   EXPECT_EQ(rate.value()->hz, kLittleClockTestFreq);
+}
+
+TEST_F(AmlClockTest, TestCpuClkSm1) {
+  constexpr uint32_t kTestCpuClk = sm1_clk::CLK_SYS_CPU_CLK;
+  constexpr uint32_t kClockTestFreq = megahertz(1800);
+
+  auto buffer = fdf_testing::CreateMmioBuffer(S905D3_HIU_LENGTH);
+  auto actual = buffer.View(0);
+  buffer.Write32(HHI_PLL_LOCK, HHI_SYS_PLL_CNTL0);
+
+  InitDriver(std::move(buffer), "nelson");
+
+  SetClockRate(kTestCpuClk, kClockTestFreq);
+  EXPECT_NE(actual.Read32(HHI_SYS_PLL_CNTL0) & HHI_PLL_CNTL0_EN, 0u);
+
+  fdf::WireUnownedResult rate = clock_impl()->GetRate(kTestCpuClk);
+  ASSERT_TRUE(rate.ok()) << rate.FormatDescription();
+  ASSERT_TRUE(rate->is_ok()) << rate.FormatDescription();
+  EXPECT_EQ(rate.value()->hz, kClockTestFreq);
+}
+
+TEST_F(AmlClockTest, TestCpuClkSysPllLockTimeout) {
+  constexpr uint32_t kTestCpuClk = sm1_clk::CLK_SYS_CPU_CLK;
+  constexpr uint32_t kClockTestFreq = megahertz(1800);
+
+  auto buffer = fdf_testing::CreateMmioBuffer(S905D3_HIU_LENGTH);
+  auto actual = buffer.View(0);
+
+  InitDriver(std::move(buffer), "nelson");
+
+  fdf::WireUnownedResult result = clock_impl()->SetRate(kTestCpuClk, kClockTestFreq);
+  ASSERT_TRUE(result.ok()) << result.FormatDescription();
+  EXPECT_STATUS(result.value(), ZX_ERR_TIMED_OUT);
+  EXPECT_NE(actual.Read32(HHI_SYS_PLL_CNTL0) & HHI_PLL_CNTL0_EN, 0u);
 }
 
 TEST_F(AmlClockTest, DisableRefZero) {

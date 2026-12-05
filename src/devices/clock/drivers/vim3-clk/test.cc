@@ -407,4 +407,38 @@ TEST_F(DriverTest, ClkTestNnaRegRegion) {
                   .reg_value());
   });
 }
+
+TEST_F(DriverTest, ClkTestTsensorRegRegion) {
+  fdf::Arena arena('TEST');
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    env.ClearDos();
+    env.ClearHiu();
+  });
+
+  auto enable_result = client_.buffer(arena)->Enable(g12b_clk::G12B_CLK_TSENSOR);
+  ASSERT_TRUE(enable_result.ok());
+  ASSERT_TRUE(enable_result->is_ok());
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.GetHiuReg(HhiTsClkCntl::Get().addr()), HhiTsClkCntl::Get()
+                                                             .FromValue(0)
+                                                             .set_clk_en(1)
+                                                             .set_clk_div(HhiTsClkCntl::kDefaultDiv)
+                                                             .reg_value());
+  });
+
+  auto disable_result = client_.buffer(arena)->Disable(g12b_clk::G12B_CLK_TSENSOR);
+  ASSERT_TRUE(disable_result.ok());
+  ASSERT_TRUE(disable_result->is_ok());
+
+  driver_test().RunInEnvironmentTypeContext([](TestEnvironment& env) {
+    EXPECT_EQ(env.GetHiuReg(HhiTsClkCntl::Get().addr()), HhiTsClkCntl::Get()
+                                                             .FromValue(0)
+                                                             .set_clk_en(0)
+                                                             .set_clk_div(HhiTsClkCntl::kDefaultDiv)
+                                                             .reg_value());
+  });
+}
+
 }  // namespace vim3_clock

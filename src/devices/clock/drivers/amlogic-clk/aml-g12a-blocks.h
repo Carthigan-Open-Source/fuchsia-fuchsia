@@ -235,6 +235,8 @@ inline constexpr meson_clk_gate_t g12a_clk_gates[] = {
         .hiu_enable_val = kHhiVdecClkCntlVdecEnableVal,
         .hiu_disable_val = kHhiVdecClkCntlVdecDisableVal,
     },  // CLK_DOS_GCLK_VDEC
+
+    {.reg = kHhiTsClkCntl, .bit = 8},  // CLK_TS_CLK
 };
 
 static_assert(g12a_clk::CLK_G12A_COUNT == std::size(g12a_clk_gates),
