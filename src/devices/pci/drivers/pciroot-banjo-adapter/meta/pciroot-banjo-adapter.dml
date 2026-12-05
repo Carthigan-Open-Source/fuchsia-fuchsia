@@ -6,7 +6,7 @@
     program: {
         // banjo ops and context pointers are only valid in the parent's process.
         colocate: "true",
-        bind: { banjo: "fuchsia.pci.BIND_PROTOCOL.ROOT" },
+        bind: { protocol: "fuchsia.pci.BIND_PROTOCOL.ROOT" },
     },
     capabilities: [
         { service: "fuchsia.hardware.pci.root.RootService" },

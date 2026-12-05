@@ -5,10 +5,7 @@
     name: "i2c",
     program: {
         default_dispatcher_scheduler_role: "fuchsia.devices.i2c.drivers.i2c.bus",
-        bind: {
-            service: "fuchsia.hardware.i2cimpl.Service",
-            transport: "Driver",
-        },
+        bind: { service: "fuchsia.hardware.i2cimpl.Service" },
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
     },
@@ -48,10 +45,7 @@
             default: false,
         },
         { service: "fuchsia.hardware.i2c.businfo.I2CBusMetadata" },
-        {
-            service: "fuchsia.hardware.i2cimpl.Service",
-            transport: "Driver",
-        },
+        { service: "fuchsia.hardware.i2cimpl.Service" },
         { service: "fuchsia.hardware.power.PowerTokenService" },
     ],
     expose: [

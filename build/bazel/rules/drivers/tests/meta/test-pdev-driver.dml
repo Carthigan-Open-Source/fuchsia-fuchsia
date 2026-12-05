@@ -9,10 +9,7 @@
     ],
     program: {
         binary: "driver/test_driver.so",
-        bind: {
-            service: "fuchsia.hardware.adcimpl.Service",
-            transport: "Driver",
-        },
+        bind: { service: "fuchsia.hardware.adcimpl.Service" },
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
     },

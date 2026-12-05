@@ -4,10 +4,7 @@
 {
     name: "adc",
     program: {
-        bind: {
-            service: "fuchsia.hardware.adcimpl.Service",
-            transport: "Driver",
-        },
+        bind: { service: "fuchsia.hardware.adcimpl.Service" },
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
     },
@@ -37,10 +34,7 @@
         },
     ],
     use: [
-        {
-            service: "fuchsia.hardware.adcimpl.Service",
-            transport: "Driver",
-        },
+        { service: "fuchsia.hardware.adcimpl.Service" },
         { service: "fuchsia.hardware.adcimpl.Metadata" },
     ],
     expose: [

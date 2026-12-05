@@ -27,25 +27,21 @@
             name: "adc-0",
             service: "fuchsia.hardware.adc.Service",
             availability: "optional",
-            bind: { match_name: true },
         },
         {
             name: "adc-1",
             service: "fuchsia.hardware.adc.Service",
             availability: "optional",
-            bind: { match_name: true },
         },
         {
             name: "adc-2",
             service: "fuchsia.hardware.adc.Service",
             availability: "optional",
-            bind: { match_name: true },
         },
         {
             name: "adc-3",
             service: "fuchsia.hardware.adc.Service",
             availability: "optional",
-            bind: { match_name: true },
         },
     ],
 }

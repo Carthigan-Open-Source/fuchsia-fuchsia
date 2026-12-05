@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 {
     name: "virtio-pmem",
-    composite_name: "virtio_pmem",
     include: [
         "driver/dml/pci.constants.dml",
         "driver_component/driver.shard.cml",

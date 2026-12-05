@@ -4,10 +4,7 @@
 {
     name: "pwm",
     program: {
-        bind: {
-            service: "fuchsia.hardware.pwmimpl.Service",
-            transport: "Driver",
-        },
+        bind: { service: "fuchsia.hardware.pwmimpl.Service" },
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
     },

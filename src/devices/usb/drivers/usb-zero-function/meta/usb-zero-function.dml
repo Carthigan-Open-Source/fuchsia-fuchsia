@@ -7,7 +7,7 @@
     program: {
         colocate: "true",
         bind: {
-            banjo: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
+            protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
                 class: "usb.CLASS.VENDOR_SPECIFIC",
                 subclass: 0,

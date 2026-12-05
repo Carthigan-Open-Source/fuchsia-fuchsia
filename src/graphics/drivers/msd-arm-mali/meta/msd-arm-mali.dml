@@ -16,7 +16,6 @@
             name: "mali",
             service: "fuchsia.hardware.gpu.mali.Service",
             primary: true,
-            transport: "Driver",
         },
         {
             name: "pdev",

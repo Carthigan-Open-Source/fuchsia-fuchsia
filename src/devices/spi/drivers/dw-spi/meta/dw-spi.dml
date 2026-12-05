@@ -82,7 +82,7 @@
         {
             name: "interrupt-controller-0",
             availability: "optional",
-            bind: { match_name: true },
+            bind: { node_name: "interrupt-controller-0" },
         },
         {
             name: "pin-states-0",

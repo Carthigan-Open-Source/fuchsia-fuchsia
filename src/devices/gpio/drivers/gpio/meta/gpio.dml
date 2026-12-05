@@ -10,10 +10,7 @@
             "fuchsia.devices.gpio.drivers.aml-gpio.gpioh",
             "fuchsia.devices.gpio.drivers.gpio.pinctrl-B400000",
         ],
-        bind: {
-            service: "fuchsia.hardware.pinimpl.Service",
-            transport: "Driver",
-        },
+        bind: { service: "fuchsia.hardware.pinimpl.Service" },
         default_dispatcher_opts: [ "allow_sync_calls" ],
         colocate: "true",
     },
@@ -201,10 +198,7 @@
             availability: "optional",
             default: false,
         },
-        {
-            service: "fuchsia.hardware.pinimpl.Service",
-            transport: "Driver",
-        },
+        { service: "fuchsia.hardware.pinimpl.Service" },
         { service: "fuchsia.hardware.pinimpl.Metadata" },
         { service: "fuchsia.hardware.power.PowerTokenService" },
         { service: "fuchsia.scheduler.RoleName" },

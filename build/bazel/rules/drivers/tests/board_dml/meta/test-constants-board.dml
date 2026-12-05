@@ -6,10 +6,7 @@
     include: [ "test-constants.dml" ],
     program: {
         driver_name: "test_constants_board",
-        bind: {
-            service: "board.BUS_SERVICE",
-            transport: "Driver",
-        },
+        bind: { service: "board.BUS_SERVICE" },
     },
     children: [
         {

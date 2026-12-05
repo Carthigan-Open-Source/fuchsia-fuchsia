@@ -13,7 +13,7 @@
         compat: "driver/ftdi.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
-            banjo: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
+            protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
             usb: {
                 vid: "usb.VID.FTDI",
                 pid: [

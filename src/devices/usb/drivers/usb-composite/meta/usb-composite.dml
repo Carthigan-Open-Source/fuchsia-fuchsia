@@ -8,7 +8,7 @@
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         fallback: "true",
-        bind: { banjo: "fuchsia.usb.BIND_PROTOCOL.DEVICE" },
+        bind: { protocol: "fuchsia.usb.BIND_PROTOCOL.DEVICE" },
     },
     capabilities: [
         { service: "fuchsia.hardware.usb.UsbService" },

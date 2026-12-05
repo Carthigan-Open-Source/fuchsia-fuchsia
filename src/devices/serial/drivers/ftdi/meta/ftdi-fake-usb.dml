@@ -10,7 +10,7 @@
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
-            banjo: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
+            protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
             usb: {
                 class: "usb.CLASS.VENDOR_SPECIFIC",
                 subclass: "usb.SUBCLASS.VENDOR_SPECIFIC",

@@ -6,10 +6,7 @@
     include: [ "clock.shard.dml" ],
     program: {
         driver_name: "test_board",
-        bind: {
-            service: "fuchsia.hardware.platform.bus.Service",
-            transport: "Driver",
-        },
+        bind: { service: "fuchsia.hardware.platform.bus.Service" },
     },
     offer: [
         {

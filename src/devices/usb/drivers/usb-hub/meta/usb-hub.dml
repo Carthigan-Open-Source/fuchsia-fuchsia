@@ -9,7 +9,7 @@
         compat: "driver/usb-hub.so",
         default_dispatcher_opts: [ "allow_sync_calls" ],
         bind: {
-            banjo: "fuchsia.usb.BIND_PROTOCOL.DEVICE",
+            protocol: "fuchsia.usb.BIND_PROTOCOL.DEVICE",
             usb: { class: "usb.CLASS.HUB" },
         },
     },

@@ -36,7 +36,6 @@
         driver_name: "vim3-dml",
         bind: {
             service: "fuchsia.hardware.platform.bus.Service",
-            transport: "Driver",
             compat: "khadas,vim3",
         },
     },

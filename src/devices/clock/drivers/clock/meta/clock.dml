@@ -4,10 +4,7 @@
 {
     name: "clock",
     program: {
-        bind: {
-            service: "fuchsia.hardware.clockimpl.Service",
-            transport: "Driver",
-        },
+        bind: { service: "fuchsia.hardware.clockimpl.Service" },
         default_dispatcher_opts: [ "allow_sync_calls" ],
         colocate: "true",
     },
@@ -37,10 +34,7 @@
         },
     ],
     use: [
-        {
-            service: "fuchsia.hardware.clockimpl.Service",
-            transport: "Driver",
-        },
+        { service: "fuchsia.hardware.clockimpl.Service" },
         { service: "fuchsia.hardware.clockimpl.ClockIdsMetadata" },
         { service: "fuchsia.hardware.clockimpl.InitMetadata" },
     ],

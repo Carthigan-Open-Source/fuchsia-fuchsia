@@ -8,9 +8,6 @@
         "test-constants.dml",
     ],
     program: {
-        bind: {
-            service: "test.SERVICE",
-            transport: "test.TRANSPORT",
-        },
+        bind: { service: "test.SERVICE" },
     },
 }
