@@ -23,7 +23,10 @@ const MAX_CHARGE_STATUS_MEASUREMENTS: usize = 20;
 const MAX_FAULT_MEASUREMENTS: usize = 20;
 const MAX_HEALTH_MEASUREMENTS: usize = 20;
 const MAX_POWER_CONSUMPTION_MEASUREMENTS: usize = 20;
-const STALE_DATA_TIMER: zx::Duration<zx::MonotonicTimeline> = zx::Duration::from_minutes(10);
+// How long the battery level may stay unchanged, in awake (monotonic) time, before the
+// `NoUpdate` fault is recorded. A driver that only reports the level in 1% steps can go about an
+// hour between reports while the system is awake and idle, so the timeout has to exceed that.
+const STALE_DATA_TIMER: zx::Duration<zx::MonotonicTimeline> = zx::Duration::from_minutes(90);
 
 #[derive(Copy, Clone, Debug, Display, EnumIter, Eq, PartialEq, Hash, FromRepr)]
 #[repr(u8)]
