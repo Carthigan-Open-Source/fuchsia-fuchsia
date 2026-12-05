@@ -1223,21 +1223,21 @@ impl CurrentTask {
         // before `ETXTBSY` and `security::file_open()` checks complete; truncation is performed
         // explicitly below via `truncate_after_open()`.
         let open_flags = flags - OpenFlags::TRUNC;
-        let open_access_check = if created || open_check.skip_checks() {
-            OpenAccessCheck::skip(open_flags)
-        } else {
-            let mut access_check = open_check.access_check();
-            if should_truncate
-                && !access_check.permission_flags().contains(security::PermissionFlags::WRITE)
-            {
-                // Require write access during open-time permission checks even for non-writable
-                // opens such as `O_RDONLY | O_TRUNC` (see `OpenTest.CanTruncateReadOnly`), while
-                // preserving `APPEND` on `O_WRONLY | O_APPEND | O_TRUNC` so open-time `append`
-                // checks still run before creating a file handle (with full `write` checked below
-                // via `check_truncate_access()`).
-                access_check = access_check.with_permissions(security::PermissionFlags::WRITE);
+        let open_access_check = match open_check.access_check() {
+            Some(mut access_check) if !created => {
+                if should_truncate
+                    && !access_check.permission_flags().contains(security::PermissionFlags::WRITE)
+                {
+                    // Require write access during open-time permission checks even for non-writable
+                    // opens such as `O_RDONLY | O_TRUNC` (see `OpenTest.CanTruncateReadOnly`), while
+                    // preserving `APPEND` on `O_WRONLY | O_APPEND | O_TRUNC` so open-time `append`
+                    // checks still run before creating a file handle (with full `write` checked below
+                    // via `check_truncate_access()`).
+                    access_check = access_check.with_permissions(security::PermissionFlags::WRITE);
+                }
+                OpenAccessCheck::new(open_flags, access_check)
             }
-            OpenAccessCheck::new(open_flags, access_check)
+            _ => OpenAccessCheck::skip(open_flags),
         };
         let file = name.open(self, open_access_check)?;
 
@@ -1256,7 +1256,7 @@ impl CurrentTask {
             // Run `check_truncate_access()` with `Some(&file)` so LSM `setattr(SIZE)` `write`
             // checks still run for `O_WRONLY | O_APPEND | O_TRUNC`, OverlayFS mounter checks, and
             // filesystems like FUSE without `default_permissions` that skip `FsNode::check_access`.
-            if !open_check.skip_checks() {
+            if open_check.access_check().is_some() {
                 name.entry.node.check_truncate_access(self, Some(&file), (&name.entry).into())?;
             }
             // You might think we should check `file.can_write()` at this point, which is what the

@@ -1486,20 +1486,24 @@ impl FsNode {
             return Ok((Box::new(OPathOps::new()), None));
         }
 
-        let access_check = open_check.access_check();
-        let permission_flags = access_check.permission_flags();
-        if !permission_flags.is_empty() {
+        if let Some(access_check) = open_check.access_check() {
+            // Per open(2), `O_NOATIME` requires the caller to own the file or hold `CAP_FOWNER`
+            // on all non-`O_PATH` opens, even when `permission_flags` is empty (e.g., access mode
+            // 3 / `O_ACCMODE`).
             if flags.contains(OpenFlags::NOATIME) {
                 self.check_o_noatime_allowed(current_task)?;
             }
 
-            self.check_access(
-                current_task,
-                &namespace_node.mount,
-                permission_flags,
-                access_check.reason(),
-                namespace_node,
-            )?;
+            let permission_flags = access_check.permission_flags();
+            if !permission_flags.is_empty() {
+                self.check_access(
+                    current_task,
+                    &namespace_node.mount,
+                    permission_flags,
+                    access_check.reason(),
+                    namespace_node,
+                )?;
+            }
         }
 
         let (mode, rdev) = {
@@ -4143,6 +4147,78 @@ mod tests {
                 .create_write_guard(FileWriteGuardMode::ExecMapping)
                 .expect("exec guard after failed open_anonymous");
             std::mem::drop(exec_guard);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_open_access_mode_3_noatime() {
+        const OWNER_UID: uid_t = 1000;
+        const OWNER_GID: gid_t = 1000;
+        const NON_OWNER_UID: uid_t = 2000;
+        const NON_OWNER_GID: gid_t = 2000;
+
+        spawn_kernel_and_run(async |current_task| {
+            let namespace_node = current_task
+                .fs()
+                .root()
+                .create_node(
+                    &current_task,
+                    "noatime_mode3".into(),
+                    mode!(IFREG, 0o666),
+                    DeviceId::NONE,
+                )
+                .expect("create_node");
+            namespace_node.entry.node.update_info(|info| {
+                info.uid = OWNER_UID;
+                info.gid = OWNER_GID;
+            });
+
+            // Non-owner without CAP_FOWNER is rejected with EPERM for access mode 3 + O_NOATIME.
+            current_task.set_creds(Credentials::with_ids(NON_OWNER_UID, NON_OWNER_GID));
+            assert_eq!(
+                namespace_node
+                    .open(&current_task, OpenFlags::ACCESS_MASK | OpenFlags::NOATIME)
+                    .err(),
+                Some(errno!(EPERM))
+            );
+
+            // Access mode 3 without O_NOATIME, O_PATH + O_NOATIME, and explicit skip all succeed.
+            assert!(namespace_node.open(&current_task, OpenFlags::ACCESS_MASK).is_ok());
+            assert!(
+                namespace_node
+                    .open(
+                        &current_task,
+                        OpenFlags::ACCESS_MASK | OpenFlags::PATH | OpenFlags::NOATIME,
+                    )
+                    .is_ok()
+            );
+            assert!(
+                namespace_node
+                    .open(
+                        &current_task,
+                        OpenAccessCheck::skip(OpenFlags::ACCESS_MASK | OpenFlags::NOATIME),
+                    )
+                    .is_ok()
+            );
+
+            // Owner without CAP_FOWNER is allowed.
+            current_task.set_creds(Credentials::with_ids(OWNER_UID, OWNER_GID));
+            assert!(
+                namespace_node
+                    .open(&current_task, OpenFlags::ACCESS_MASK | OpenFlags::NOATIME)
+                    .is_ok()
+            );
+
+            // Non-owner with CAP_FOWNER is allowed.
+            let mut fowner_creds = Credentials::with_ids(NON_OWNER_UID, NON_OWNER_GID);
+            fowner_creds.cap_effective = CAP_FOWNER;
+            current_task.set_creds(fowner_creds);
+            assert!(
+                namespace_node
+                    .open(&current_task, OpenFlags::ACCESS_MASK | OpenFlags::NOATIME)
+                    .is_ok()
+            );
         })
         .await;
     }

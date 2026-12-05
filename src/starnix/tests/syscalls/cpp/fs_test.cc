@@ -1810,6 +1810,112 @@ TEST_P(FsMountTest, FailedOpenNoAtimeTruncByNonOwnerDoesNotTruncateOrClearSuid) 
             static_cast<mode_t>(S_ISUID | S_ISGID));
 }
 
+TEST_P(FsMountTest, OpenAccessMode3NoAtimeDeniedForNonOwner) {
+  std::string path = mount_path_ + "/accmode3_non_owner";
+  {
+    fbl::unique_fd fd(open(path.c_str(), O_CREAT | O_RDWR, 0666));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+  }
+  ASSERT_THAT(chown(path.c_str(), kUser1Uid, kUser1Gid), SyscallSucceeds());
+  ASSERT_THAT(chmod(path.c_str(), 0666), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([path] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUser2Uid, kUser2Gid, /*keep_caps=*/false));
+    test_helper::DropAllCapabilities();
+
+    // Access mode 3 (O_ACCMODE) succeeds without O_NOATIME when read and write permissions are
+    // granted, returning a descriptor that cannot be read from or written to.
+    {
+      fbl::unique_fd fd(open(path.c_str(), O_ACCMODE));
+      ASSERT_THAT(fd.get(), SyscallSucceeds());
+      char byte = 0;
+      EXPECT_THAT(read(fd.get(), &byte, 1), SyscallFailsWithErrno(EBADF));
+      EXPECT_THAT(write(fd.get(), &byte, 1), SyscallFailsWithErrno(EBADF));
+    }
+
+    // O_NOATIME must still be enforced for access mode 3, including with O_CREAT on an existing
+    // file.
+    {
+      fbl::unique_fd fd(open(path.c_str(), O_ACCMODE | O_NOATIME));
+      EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EPERM));
+    }
+    {
+      fbl::unique_fd fd(open(path.c_str(), O_ACCMODE | O_CREAT | O_NOATIME, 0600));
+      EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EPERM));
+    }
+
+    // O_PATH ignores both access mode and O_NOATIME.
+    {
+      fbl::unique_fd fd(open(path.c_str(), O_ACCMODE | O_PATH | O_NOATIME));
+      EXPECT_THAT(fd.get(), SyscallSucceeds());
+    }
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST_P(FsMountTest, OpenAccessMode3NoAtimeAllowedForOwner) {
+  std::string path = mount_path_ + "/accmode3_owner";
+  {
+    fbl::unique_fd fd(open(path.c_str(), O_CREAT | O_RDWR, 0600));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+  }
+  ASSERT_THAT(chown(path.c_str(), kUser1Uid, kUser1Gid), SyscallSucceeds());
+  ASSERT_THAT(chmod(path.c_str(), 0600), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([path] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUser1Uid, kUser1Gid, /*keep_caps=*/false));
+    test_helper::DropAllCapabilities();
+
+    fbl::unique_fd fd(open(path.c_str(), O_ACCMODE | O_NOATIME));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+
+    int raw_flags = fcntl(fd.get(), F_GETFL);
+    ASSERT_THAT(raw_flags, SyscallSucceeds());
+    unsigned int flags = static_cast<unsigned int>(raw_flags);
+    EXPECT_EQ(flags & static_cast<unsigned int>(O_ACCMODE), static_cast<unsigned int>(O_ACCMODE));
+    EXPECT_EQ(flags & static_cast<unsigned int>(O_NOATIME), static_cast<unsigned int>(O_NOATIME));
+
+    char byte = 0;
+    EXPECT_THAT(read(fd.get(), &byte, 1), SyscallFailsWithErrno(EBADF));
+    EXPECT_THAT(write(fd.get(), &byte, 1), SyscallFailsWithErrno(EBADF));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST_P(FsMountTest, OpenAccessMode3NoAtimeAllowedWithCapFowner) {
+  if (!test_helper::HasCapability(CAP_FOWNER) && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Not running with CAP_FOWNER, skipping.";
+  }
+
+  std::string path = mount_path_ + "/accmode3_cap_fowner";
+  {
+    fbl::unique_fd fd(open(path.c_str(), O_CREAT | O_RDWR, 0666));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+  }
+  ASSERT_THAT(chown(path.c_str(), kUser1Uid, kUser1Gid), SyscallSucceeds());
+  ASSERT_THAT(chmod(path.c_str(), 0666), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([path] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUser2Uid, kUser2Gid, /*keep_caps=*/true));
+    test_helper::SetCapabilityEffective(CAP_FOWNER);
+    ASSERT_TRUE(test_helper::HasCapabilityEffective(CAP_FOWNER));
+    ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_DAC_OVERRIDE));
+
+    fbl::unique_fd fd(open(path.c_str(), O_ACCMODE | O_NOATIME));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+
+    int raw_flags = fcntl(fd.get(), F_GETFL);
+    ASSERT_THAT(raw_flags, SyscallSucceeds());
+    unsigned int flags = static_cast<unsigned int>(raw_flags);
+    EXPECT_EQ(flags & static_cast<unsigned int>(O_ACCMODE), static_cast<unsigned int>(O_ACCMODE));
+    EXPECT_EQ(flags & static_cast<unsigned int>(O_NOATIME), static_cast<unsigned int>(O_NOATIME));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
 TEST_P(FsMountTest, CreateAndRenameDirectory) {
   std::string old_name = mount_path_ + "/old";
   std::string new_name = mount_path_ + "/new";
