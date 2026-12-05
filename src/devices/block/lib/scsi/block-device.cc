@@ -62,9 +62,11 @@ ScsiRequest& ScsiRequest::operator=(ScsiRequest&& other) {
 
 // `Complete` can be called from any thread (such as an interrupt handler, a controller driver
 // worker/dispatcher thread, or synchronously within `ExecuteCommandsAsync`).
-// `BlockServer::SendReply` is internally synchronized and thread-safe. During device shutdown,
-// `ShutdownAsync` invokes `BlockServer::DestroyAsync`, which waits for all sessions to terminate
-// before executing its completion callback where `block_server_.reset()` is called.
+// `block_server_` is emplaced once in `AddDevice()` (after `AddChild()` succeeds) and destroyed
+// only in `~BlockDevice()`, so reading `block_server_` without `shutdown_mutex_` is race-free as
+// long as every `Complete()` happens-before `~BlockDevice()`. `BlockServer::DestroyAsync()` drains
+// all FIFO and Mapper requests before its callback fires, so every `Complete()` finishes before
+// `ShutdownAsync()` completes and before `~BlockDevice()`.
 void ScsiRequest::Complete(zx_status_t status) {
   ZX_ASSERT(parent_);
   ZX_ASSERT(!completed_);
@@ -75,19 +77,60 @@ void ScsiRequest::Complete(zx_status_t status) {
 }
 
 BlockDevice::~BlockDevice() {
-  ZX_ASSERT(!block_server_);
+  ZX_DEBUG_ASSERT(!dispatcher_ || fdf_dispatcher_get_current_dispatcher() == dispatcher_);
+  {
+    std::scoped_lock lock(shutdown_mutex_);
+    ZX_ASSERT(!block_server_ || shutdown_state_ == ShutdownState::kComplete);
+  }
   RemoveDevice();
 }
 
 void BlockDevice::ShutdownAsync(fit::callback<void()> callback) {
-  if (block_server_) {
-    block_server_->DestroyAsync([this, callback = std::move(callback)]() mutable {
-      block_server_.reset();
-      if (callback) {
-        callback();
-      }
-    });
-  } else if (callback) {
+  bool invoke_immediately = false;
+  {
+    std::scoped_lock lock(shutdown_mutex_);
+    switch (shutdown_state_) {
+      case ShutdownState::kComplete:
+        invoke_immediately = true;
+        break;
+      case ShutdownState::kShuttingDown:
+        if (callback) {
+          shutdown_callbacks_.push_back(std::move(callback));
+        }
+        return;
+      case ShutdownState::kRunning:
+        if (!block_server_) {
+          shutdown_state_ = ShutdownState::kComplete;
+          invoke_immediately = true;
+          break;
+        }
+        shutdown_state_ = ShutdownState::kShuttingDown;
+        if (callback) {
+          shutdown_callbacks_.push_back(std::move(callback));
+        }
+        // Start DestroyAsync under shutdown_mutex_ so the kShuttingDown transition and DestroyAsync
+        // initiation are serialized against Serve()/ServeMapper()/RegisterKeySlot() and overlapping
+        // ShutdownAsync() calls. Lock order is strictly shutdown_mutex_ -> BlockServer::mutex_.
+        block_server_->DestroyAsync([this] {
+          std::vector<fit::callback<void()>> callbacks;
+          {
+            std::scoped_lock lock(shutdown_mutex_);
+            // Keep block_server_ emplaced until ~BlockDevice() so ScsiRequest::Complete() can
+            // access it without acquiring shutdown_mutex_. DestroyAsync() has already drained all
+            // FIFO and Mapper requests, so every Complete() has finished and ~BlockServer() in
+            // ~BlockDevice() is O(1) and non-blocking.
+            shutdown_state_ = ShutdownState::kComplete;
+            callbacks.swap(shutdown_callbacks_);
+          }
+          for (auto& cb : callbacks) {
+            cb();
+          }
+        });
+        return;
+    }
+  }
+
+  if (invoke_immediately && callback) {
     callback();
   }
 }
@@ -110,6 +153,9 @@ zx::result<std::unique_ptr<BlockDevice>> BlockDevice::Bind(Controller* controlle
 }
 
 zx_status_t BlockDevice::AddDevice(uint32_t max_transfer_bytes) {
+  dispatcher_ = fdf_dispatcher_get_current_dispatcher();
+  ZX_ASSERT(dispatcher_ != nullptr);
+
   zx::result inquiry_data = controller_->Inquiry(target_, lun_);
   if (inquiry_data.is_error()) {
     return inquiry_data.status_value();
@@ -196,6 +242,10 @@ zx_status_t BlockDevice::AddDevice(uint32_t max_transfer_bytes) {
   if (status != ZX_OK) {
     return status;
   }
+  if (block_size_bytes_ == 0) {
+    logger().log(fdf::ERROR, "Invalid zero block size for target {}, lun {}.", target_, lun_);
+    return ZX_ERR_INVALID_ARGS;
+  }
   logger().log(fdf::INFO, "{} blocks of {} bytes", block_count_, block_size_bytes_);
 
   zx::result<VPDBlockLimits> block_limits = controller_->InquiryBlockLimits(target_, lun_);
@@ -253,50 +303,28 @@ zx_status_t BlockDevice::AddDevice(uint32_t max_transfer_bytes) {
     }
   }
 
-  fbl::String partition_name = LunName();
-  const block_server::PartitionInfo info = {
-      .device_flags =
-          (write_protected_
-               ? static_cast<uint32_t>(fuchsia_storage_block::wire::DeviceFlag::kReadonly)
-               : 0u) |
-          (removable_ ? static_cast<uint32_t>(fuchsia_storage_block::wire::DeviceFlag::kRemovable)
-                      : 0u) |
-          (dpo_fua_available_
-               ? static_cast<uint32_t>(fuchsia_storage_block::wire::DeviceFlag::kFuaSupport)
-               : 0u),
-      .start_block = 0,
-      .block_count = block_count_,
-      .block_size = block_size_bytes_,
-      .type_guid = {},
-      .instance_guid = {},
-      .name = partition_name.c_str(),
-      .flags = 0,
-      .max_transfer_size = max_transfer_bytes_,
-  };
-  block_server_.emplace(info, this);
-
   auto handlers = fuchsia_hardware_block_volume::Service::InstanceHandler({
-      .volume =
-          [this](fidl::ServerEnd<fuchsia_storage_block::Block> server_end) {
-            if (block_server_) {
-              block_server_->Serve(std::move(server_end));
-            }
-          },
-      .mapper =
-          [this](fidl::ServerEnd<fuchsia_storage_block::Mapper> server_end) {
-            if (block_server_) {
-              block_server_->ServeMapper(std::move(server_end));
-            }
-          },
-      .token =
-          [this](fidl::ServerEnd<fuchsia_driver_token::NodeToken> server_end) {
-            fidl::BindServer(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
-                             std::move(server_end), this);
-          },
+      .volume = [this](fidl::ServerEnd<fuchsia_storage_block::Block> server_end) {
+        std::scoped_lock lock(shutdown_mutex_);
+        if (shutdown_state_ == ShutdownState::kRunning && block_server_) {
+          block_server_->Serve(std::move(server_end));
+        }
+      },
+      .mapper = [this](fidl::ServerEnd<fuchsia_storage_block::Mapper> server_end) {
+        std::scoped_lock lock(shutdown_mutex_);
+        if (shutdown_state_ == ShutdownState::kRunning && block_server_) {
+          block_server_->ServeMapper(std::move(server_end));
+        }
+      },
+      .token = [this](fidl::ServerEnd<fuchsia_driver_token::NodeToken> server_end) {
+        AddGuardedBinding(token_bindings_, std::move(server_end));
+      },
   });
   if (controller_->SupportsInlineEncryption()) {
-    auto result = handlers.add_inline_encryption(inline_encryption_bindings_.CreateHandler(
-        this, fdf::Dispatcher::GetCurrent()->async_dispatcher(), fidl::kIgnoreBindingClosure));
+    auto result = handlers.add_inline_encryption(
+        [this](fidl::ServerEnd<fuchsia_hardware_inlineencryption::Device> server_end) {
+          AddGuardedBinding(inline_encryption_bindings_, std::move(server_end));
+        });
     ZX_ASSERT(result.is_ok());
   }
 
@@ -307,11 +335,10 @@ zx_status_t BlockDevice::AddDevice(uint32_t max_transfer_bytes) {
     logger().log(fdf::ERROR, "Failed to add volume service: {}", add_svc_result.status_string());
     return add_svc_result.status_value();
   }
+  service_added_ = true;
 
   auto [controller_client_end, controller_server_end] =
       fidl::Endpoints<fuchsia_driver_framework::NodeController>::Create();
-
-  node_controller_.Bind(std::move(controller_client_end));
 
   fidl::Arena arena;
   std::vector<fuchsia_driver_framework::wire::Offer> offers = compat_server_.CreateOffers2(arena);
@@ -337,6 +364,33 @@ zx_status_t BlockDevice::AddDevice(uint32_t max_transfer_bytes) {
     logger().log(fdf::ERROR, "AddChild returned failure: {}", static_cast<uint32_t>(node_error));
     return ZX_ERR_INTERNAL;
   }
+
+  node_controller_.Bind(std::move(controller_client_end));
+
+  // Emplace block_server_ after AddChild() succeeds so any failed bind destroys cleanly without
+  // tripping ~BlockDevice()'s shutdown assert. Service handlers run on this same synchronized
+  // driver dispatcher, so no connection can execute before AddDevice() returns.
+  fbl::String partition_name = LunName();
+  const block_server::PartitionInfo info = {
+      .device_flags =
+          (write_protected_
+               ? static_cast<uint32_t>(fuchsia_storage_block::wire::DeviceFlag::kReadonly)
+               : 0u) |
+          (removable_ ? static_cast<uint32_t>(fuchsia_storage_block::wire::DeviceFlag::kRemovable)
+                      : 0u) |
+          (dpo_fua_available_
+               ? static_cast<uint32_t>(fuchsia_storage_block::wire::DeviceFlag::kFuaSupport)
+               : 0u),
+      .start_block = 0,
+      .block_count = block_count_,
+      .block_size = block_size_bytes_,
+      .type_guid = {},
+      .instance_guid = {},
+      .name = partition_name.c_str(),
+      .flags = 0,
+      .max_transfer_size = max_transfer_bytes_,
+  };
+  block_server_.emplace(info, this);
   return ZX_OK;
 }
 
@@ -482,6 +536,10 @@ void BlockDevice::OnRequests(std::span<block_server::Request> requests) {
 }
 
 void BlockDevice::Get(GetCompleter::Sync& completer) {
+  if (IsShuttingDown()) {
+    completer.Reply(zx::error(ZX_ERR_BAD_STATE));
+    return;
+  }
   zx::event token = controller_->node_token();
   if (token.is_valid()) {
     completer.Reply(zx::ok(std::move(token)));
@@ -491,7 +549,7 @@ void BlockDevice::Get(GetCompleter::Sync& completer) {
 }
 
 void BlockDevice::ProgramKey(ProgramKeyRequestView request, ProgramKeyCompleter::Sync& completer) {
-  if (!block_server_) {
+  if (IsShuttingDown()) {
     completer.ReplyError(ZX_ERR_BAD_STATE);
     return;
   }
@@ -501,7 +559,13 @@ void BlockDevice::ProgramKey(ProgramKeyRequestView request, ProgramKeyCompleter:
     completer.ReplyError(slot.error_value());
     return;
   }
-  zx::result<zx::eventpair> key_token = block_server_->RegisterKeySlot(*slot);
+  zx::result<zx::eventpair> key_token = zx::error(ZX_ERR_BAD_STATE);
+  {
+    std::scoped_lock lock(shutdown_mutex_);
+    if (shutdown_state_ == ShutdownState::kRunning && block_server_) {
+      key_token = block_server_->RegisterKeySlot(*slot);
+    }
+  }
   if (key_token.is_error()) {
     completer.ReplyError(key_token.error_value());
     return;
@@ -511,6 +575,10 @@ void BlockDevice::ProgramKey(ProgramKeyRequestView request, ProgramKeyCompleter:
 
 void BlockDevice::DeriveRawSecret(DeriveRawSecretRequestView request,
                                   DeriveRawSecretCompleter::Sync& completer) {
+  if (IsShuttingDown()) {
+    completer.ReplyError(ZX_ERR_BAD_STATE);
+    return;
+  }
   zx::result<std::vector<uint8_t>> secret = controller_->DeriveRawSecret(request->wrapped_key);
   if (secret.is_error()) {
     completer.ReplyError(secret.error_value());

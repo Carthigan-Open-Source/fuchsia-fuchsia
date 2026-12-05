@@ -9,12 +9,16 @@
 #include <fidl/fuchsia.hardware.block.volume/cpp/wire.h>
 #include <lib/driver/compat/cpp/compat.h>
 #include <lib/driver/component/cpp/driver_base.h>
+#include <lib/fdf/dispatcher.h>
 #include <lib/fit/function.h>
 #include <lib/scsi/controller.h>
 #include <lib/sync/cpp/completion.h>
 #include <stdint.h>
 
+#include <mutex>
 #include <optional>
+#include <utility>
+#include <vector>
 
 #include <fbl/string_printf.h>
 
@@ -41,6 +45,12 @@ struct DeviceOptions {
 
 // |BlockDevice| represents a single SCSI direct access block device.
 // |BlockDevice| bridges between the Zircon block protocol and SCSI commands/responses.
+//
+// Threading and lifetime:
+// - `Bind()` and `~BlockDevice()` must run on the same synchronized driver dispatcher, which owns
+//   `RemoveDevice()`, `driver_outgoing()`, and all FIDL `ServerBindingGroup` members.
+// - Every request passed to `OnRequests()` must eventually be completed via
+//   `ScsiRequest::Complete()`, and every `Complete()` call must happen-before `~BlockDevice()`.
 class BlockDevice : public block_server::DriverInterface,
                     public fidl::Server<fuchsia_driver_token::NodeToken>,
                     public fidl::WireServer<fuchsia_hardware_inlineencryption::Device> {
@@ -57,20 +67,45 @@ class BlockDevice : public block_server::DriverInterface,
   // A |max_transfer_bytes| value of fuchsia_storage_block::wire::kMaxTransferUnbounded implies
   // there is no limit on the transfer size.
   // Returns a BlockDevice* to allow for removal of removable media disks.
+  // If `Bind()` fails, the temporary `BlockDevice` is destroyed cleanly without requiring
+  // `ShutdownAsync()`. Note that a controller whose `Start()` fails after binding earlier logical
+  // units must still call `ShutdownAsync()` on each bound `BlockDevice` before destroying them;
+  // TODO(https://fxbug.dev/515114942): handle partial-bind cleanup across multiple LUNs in
+  // `Controller::ScanAndBindLogicalUnits()` / driver `Start()`.
   static zx::result<std::unique_ptr<BlockDevice>> Bind(Controller* controller, uint8_t target,
                                                        uint16_t lun, uint32_t max_transfer_bytes,
                                                        DeviceOptions device_options);
 
   virtual ~BlockDevice();
 
-  // Asynchronously shut down the block server, invoking `callback` upon completion.
-  // This must be called before the `BlockDevice` is deleted.
+  // Asynchronously shuts down the block server and invokes `callback` upon completion.
+  // This must be called (and its callback waited on) before destroying a bound `BlockDevice`.
+  //
+  // Callback threading and destruction:
+  // - When `block_server_` is active, `callback` may run on a `BlockServer` thread. `BlockDevice`
+  //   must be destroyed on the driver dispatcher that ran `AddDevice()` (for example, via
+  //   `async::PostTask`), because `~BlockDevice()` runs `RemoveDevice()`, touches
+  //   `driver_outgoing()`, and destroys all FIDL `ServerBindingGroup` members. `ShutdownAsync()`
+  //   does not automatically post `callback` to that dispatcher because callers such as
+  //   `usb-mass-storage` block the driver dispatcher while waiting for `callback`, which would
+  //   deadlock.
+  // - When `!block_server_` or shutdown is already complete, `callback` runs synchronously inline
+  //   on the caller's thread. Callers must not hold any lock that `callback` acquires.
+  //
+  // Request-completion contract:
+  // - Every request passed to `OnRequests()` must eventually be completed via
+  //   `ScsiRequest::Complete()`, and every `Complete()` call must happen-before `~BlockDevice()`.
+  // - The controller must keep completing accepted requests during shutdown (rejecting them with an
+  //   error status is fine) and must quiesce its workers before destroying the `BlockDevice`.
   virtual void ShutdownAsync(fit::callback<void()> callback);
 
   // Remove this block device.
   void RemoveDevice() {
-    if (auto& outgoing = controller_->driver_outgoing()) {
-      (void)outgoing->RemoveService<fuchsia_hardware_block_volume::Service>(DeviceName().c_str());
+    if (service_added_) {
+      service_added_ = false;
+      if (auto& outgoing = controller_->driver_outgoing()) {
+        (void)outgoing->RemoveService<fuchsia_hardware_block_volume::Service>(DeviceName().c_str());
+      }
     }
     if (node_controller_.is_valid()) {
       auto result = node_controller_->Remove();
@@ -118,7 +153,7 @@ class BlockDevice : public block_server::DriverInterface,
   DeviceOptions& GetDeviceOptions() { return device_options_; }
 
   // Exposed for testing
-  std::optional<block_server::BlockServer>& block_server() { return block_server_; }
+  const std::optional<block_server::BlockServer>& block_server() const { return block_server_; }
   static std::unique_ptr<BlockDevice> CreateForTesting(Controller* controller, uint8_t target,
                                                        uint16_t lun, DeviceOptions device_options,
                                                        uint64_t block_count = 1024,
@@ -130,7 +165,31 @@ class BlockDevice : public block_server::DriverInterface,
   }
 
  private:
+  friend class BlockDeviceTest;
+
+  enum class ShutdownState : uint8_t {
+    kRunning,
+    kShuttingDown,
+    kComplete,
+  };
+
   zx_status_t AddDevice(uint32_t max_transfer_bytes);
+  bool IsShuttingDown() {
+    std::scoped_lock lock(shutdown_mutex_);
+    return shutdown_state_ != ShutdownState::kRunning;
+  }
+
+  template <typename Protocol>
+  void AddGuardedBinding(fidl::ServerBindingGroup<Protocol>& bindings,
+                         fidl::ServerEnd<Protocol> server_end) {
+    std::scoped_lock lock(shutdown_mutex_);
+    if (shutdown_state_ != ShutdownState::kRunning) {
+      return;
+    }
+    ZX_ASSERT(dispatcher_ != nullptr);
+    bindings.AddBinding(fdf_dispatcher_get_async_dispatcher(dispatcher_), std::move(server_end),
+                        this, fidl::kIgnoreBindingClosure);
+  }
 
   Controller* const controller_;
   const uint8_t target_;
@@ -151,9 +210,29 @@ class BlockDevice : public block_server::DriverInterface,
   DeviceOptions device_options_;
 
   fidl::WireSyncClient<fuchsia_driver_framework::NodeController> node_controller_;
+  bool service_added_ = false;
 
+  // Synchronized driver dispatcher captured once in `AddDevice()`. Used for FIDL binding
+  // registration and debug-asserted in `~BlockDevice()`. Null for `CreateForTesting()` instances.
+  fdf_dispatcher_t* dispatcher_ = nullptr;
+
+  // Set once in `AddDevice()` on the driver dispatcher (after `AddChild()` succeeds, before
+  // `AddDevice()` returns). Destroyed only in `~BlockDevice()`. Internally synchronized; never
+  // mutated or reset between `AddDevice()` and `~BlockDevice()`. Every `ScsiRequest::Complete()`
+  // must happen-before `~BlockDevice()`.
   std::optional<block_server::BlockServer> block_server_;
 
+  // Protects `shutdown_state_` and `shutdown_callbacks_`, and serializes `ShutdownAsync()` against
+  // `Serve()`/`ServeMapper()`/`RegisterKeySlot()` and guarded FIDL binding registration. Hot-path
+  // `ScsiRequest::Complete()` does not acquire this lock because `block_server_` is never mutated
+  // between `AddDevice()` and `~BlockDevice()`, and `BlockServer::DestroyAsync()` drains all FIFO
+  // and Mapper requests before its callback fires.
+  // Lock order: shutdown_mutex_ -> BlockServer::mutex_.
+  std::mutex shutdown_mutex_;
+  ShutdownState shutdown_state_ TA_GUARDED(shutdown_mutex_) = ShutdownState::kRunning;
+  std::vector<fit::callback<void()>> shutdown_callbacks_ TA_GUARDED(shutdown_mutex_);
+
+  fidl::ServerBindingGroup<fuchsia_driver_token::NodeToken> token_bindings_;
   fidl::ServerBindingGroup<fuchsia_hardware_inlineencryption::Device> inline_encryption_bindings_;
 
   compat::SyncInitializedDeviceServer compat_server_;

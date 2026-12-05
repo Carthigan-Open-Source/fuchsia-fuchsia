@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <dirent.h>
 #include <endian.h>
 #include <fidl/fuchsia.storage.block/cpp/fidl.h>
 #include <lib/driver/component/cpp/driver_base2.h>
@@ -10,20 +11,27 @@
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/driver/testing/cpp/minimal_compat_environment.h>
 #include <lib/fdf/dispatcher.h>
+#include <lib/fdio/directory.h>
+#include <lib/fdio/fd.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
 #include <lib/scsi/block-device.h>
 #include <lib/scsi/controller.h>
 #include <lib/sync/cpp/completion.h>
 #include <sys/types.h>
+#include <unistd.h>
 
+#include <atomic>
+#include <future>
 #include <map>
 #include <memory>
 #include <optional>
 #include <queue>
+#include <string_view>
 
 #include <fbl/auto_lock.h>
 #include <fbl/condition_variable.h>
+#include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 
 #include "src/lib/testing/predicates/status.h"
@@ -32,6 +40,36 @@
 namespace scsi {
 namespace {
 constexpr uint32_t kBlockSize = 512;
+
+size_t CountServiceInstances(fidl::ClientEnd<fuchsia_io::Directory> svc_dir,
+                             const char* service_name) {
+  auto [client, server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+  if (fdio_open3_at(svc_dir.handle()->get(), service_name,
+                    static_cast<uint64_t>(fuchsia_io::wire::kPermReadable),
+                    server.TakeChannel().release()) != ZX_OK) {
+    return 0;
+  }
+  fbl::unique_fd fd;
+  if (fdio_fd_create(client.TakeChannel().release(), fd.reset_and_get_address()) != ZX_OK) {
+    return 0;
+  }
+  int raw_fd = fd.release();
+  DIR* dir = fdopendir(raw_fd);
+  if (dir == nullptr) {
+    close(raw_fd);
+    return 0;
+  }
+  const auto closer = fit::defer([dir] { closedir(dir); });
+  size_t count = 0;
+  struct dirent* de = nullptr;
+  while ((de = readdir(dir)) != nullptr) {
+    std::string_view entry(de->d_name);
+    if (entry != "." && entry != "..") {
+      ++count;
+    }
+  }
+  return count;
+}
 }  // namespace
 
 // Controller for test; allows us to set expectations and fakes command responses.
@@ -175,10 +213,62 @@ class TestController : public fdf::DriverBase2, public Controller {
     return last_session_dispatcher_role_;
   }
 
+  bool SupportsInlineEncryption() const override { return supports_inline_encryption_; }
+  void SetSupportsInlineEncryption(bool supports) { supports_inline_encryption_ = supports; }
+  void SetProgramKeySlotHook(fit::function<void()> hook) {
+    program_key_slot_hook_ = std::move(hook);
+  }
+  uint32_t program_key_slot_calls() const {
+    return program_key_slot_calls_.load(std::memory_order_acquire);
+  }
+  uint32_t derive_raw_secret_calls() const {
+    return derive_raw_secret_calls_.load(std::memory_order_acquire);
+  }
+
+  zx::result<uint8_t> ProgramKeySlot(fidl::VectorView<uint8_t> wrapped_key,
+                                     uint32_t data_unit_size) override {
+    program_key_slot_calls_.fetch_add(1, std::memory_order_acq_rel);
+    if (program_key_slot_hook_) {
+      program_key_slot_hook_();
+    }
+    return zx::ok(static_cast<uint8_t>(0));
+  }
+
+  zx::result<std::vector<uint8_t>> DeriveRawSecret(fidl::VectorView<uint8_t> wrapped_key) override {
+    derive_raw_secret_calls_.fetch_add(1, std::memory_order_acq_rel);
+    return zx::ok(std::vector<uint8_t>{1, 2, 3, 4});
+  }
+
+  void WaitForQueuedIoCount(size_t expected_count) {
+    fbl::AutoLock lock(&lock_);
+    while (queued_ios_.size() < expected_count) {
+      cv_.Wait(&lock_);
+    }
+  }
+
+  void CompleteQueuedIos(zx_status_t status) {
+    std::queue<std::unique_ptr<QueuedIo>> pending;
+    {
+      fbl::AutoLock lock(&lock_);
+      pending.swap(queued_ios_);
+    }
+    while (!pending.empty()) {
+      std::unique_ptr<QueuedIo> io = std::move(pending.front());
+      pending.pop();
+      if (io && io->scsi_req.has_value()) {
+        io->scsi_req->Complete(status);
+      }
+    }
+  }
+
  private:
   IOCallbackType do_io_;
   int times_ = 0;
   std::string session_scheduler_role_;
+  bool supports_inline_encryption_ = false;
+  fit::function<void()> program_key_slot_hook_;
+  std::atomic<uint32_t> program_key_slot_calls_{0};
+  std::atomic<uint32_t> derive_raw_secret_calls_{0};
 
   int WorkerThread() {
     while (true) {
@@ -306,6 +396,14 @@ class BlockDeviceTest : public ::testing::Test {
     });
     completion.Wait();
     driver_test().RunInDriverContext([&](TestController& controller) { dev.reset(); });
+  }
+
+  template <typename ServiceMember>
+  void ExpectPeerClosed(std::string_view instance_name) {
+    zx::result client = driver_test().Connect<ServiceMember>(instance_name);
+    ASSERT_OK(client);
+    zx_signals_t signals = 0;
+    EXPECT_OK(client->channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), &signals));
   }
 
   void SetUpCommands(uint64_t block_count = kFakeBlocks) {
@@ -1498,6 +1596,363 @@ TEST_F(BlockDeviceTest, SessionSchedulerRole) {
 
   driver_test().RunInDriverContext([&](TestController& controller) {
     EXPECT_EQ(controller.LastSessionDispatcherRole(), kTestRole);
+  });
+}
+
+TEST_F(BlockDeviceTest, ShutdownAsyncDrainsAndQueuesOverlappingCallbacks) {
+  TestController* raw_controller = nullptr;
+  driver_test().RunInDriverContext([&](TestController& controller) {
+    raw_controller = &controller;
+    controller.SetSupportsInlineEncryption(true);
+    auto result =
+        BlockDevice::Bind(&controller, kTarget, kLun, kTransferSize,
+                          DeviceOptions(/*check_unmap_support=*/true, /*use_mode_sense_6=*/true,
+                                        /*use_read_write_12=*/true));
+    ASSERT_OK(result);
+    device_ = std::move(result.value());
+  });
+  std::string instance_name(device_->DeviceName().c_str());
+
+  zx::result inline_encryption_end =
+      driver_test().Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>(
+          instance_name);
+  ASSERT_OK(inline_encryption_end);
+  fidl::WireSyncClient<fuchsia_hardware_inlineencryption::Device> inline_encryption(
+      std::move(*inline_encryption_end));
+
+  uint8_t key_bytes[32] = {0};
+  fidl::VectorView<uint8_t> wrapped_key =
+      fidl::VectorView<uint8_t>::FromExternal(key_bytes, sizeof(key_bytes));
+
+  // Verify inline encryption works before shutdown.
+  {
+    const fidl::WireResult pk_res = inline_encryption->ProgramKey(wrapped_key, 512);
+    ASSERT_OK(pk_res.status());
+    EXPECT_TRUE(pk_res->is_ok());
+    EXPECT_EQ(raw_controller->program_key_slot_calls(), 1u);
+
+    const fidl::WireResult ds_res = inline_encryption->DeriveRawSecret(wrapped_key);
+    ASSERT_OK(ds_res.status());
+    EXPECT_TRUE(ds_res->is_ok());
+    EXPECT_EQ(raw_controller->derive_raw_secret_calls(), 1u);
+  }
+
+  // Hold an in-flight block read uncompleted so BlockServer::DestroyAsync stays pending after
+  // ShutdownAsync() starts.
+  zx::result volume_end =
+      driver_test().Connect<fuchsia_hardware_block_volume::Service::Volume>(instance_name);
+  ASSERT_OK(volume_end);
+  auto block_client = block_client::RemoteBlockDevice::Create(std::move(*volume_end));
+  ASSERT_OK(block_client);
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+  storage::Vmoid owned_vmoid;
+  ASSERT_OK((*block_client)->BlockAttachVmo(vmo, &owned_vmoid));
+
+  BlockFifoRequest read_req = {
+      .command = {.opcode = BLOCK_OPCODE_READ},
+      .vmoid = owned_vmoid.get(),
+      .length = 1,
+      .vmo_offset = 0,
+      .dev_offset = 0,
+  };
+  libsync::Completion shutdown_done;
+  libsync::Completion second_shutdown_done;
+  bool first_shutdown_started = false;
+  bool second_shutdown_started = false;
+  std::future<zx_status_t> tx_future = std::async(
+      std::launch::async, [&]() { return (*block_client)->FifoTransaction(&read_req, 1); });
+  auto cleanup_inflight = fit::defer([&]() {
+    raw_controller->CompleteQueuedIos(ZX_ERR_CANCELED);
+    if (tx_future.valid()) {
+      tx_future.wait();
+    }
+    (void)owned_vmoid.TakeId();
+    if (block_client.is_ok()) {
+      block_client.value().reset();
+    }
+    if (first_shutdown_started) {
+      shutdown_done.Wait();
+    }
+    if (second_shutdown_started) {
+      second_shutdown_done.Wait();
+    }
+  });
+  raw_controller->WaitForQueuedIoCount(1);
+
+  driver_test().RunInDriverContext([&](TestController& controller) {
+    first_shutdown_started = true;
+    device_->ShutdownAsync([&shutdown_done] { shutdown_done.Signal(); });
+  });
+  EXPECT_FALSE(shutdown_done.signaled());
+
+  // Overlapping ShutdownAsync while BlockServer::DestroyAsync is still draining must queue the
+  // second callback without racing on block_server_, panicking, or signaling prematurely.
+  driver_test().RunInDriverContext([&](TestController& controller) {
+    second_shutdown_started = true;
+    device_->ShutdownAsync([&second_shutdown_done]() { second_shutdown_done.Signal(); });
+  });
+  EXPECT_FALSE(shutdown_done.signaled());
+  EXPECT_FALSE(second_shutdown_done.signaled());
+
+  // In-flight ShutdownAsync window: InlineEncryption must immediately fail with ZX_ERR_BAD_STATE
+  // without invoking the controller, and new volume/mapper/token sessions must close cleanly.
+  {
+    const fidl::WireResult pk_res = inline_encryption->ProgramKey(wrapped_key, 512);
+    ASSERT_OK(pk_res.status());
+    ASSERT_TRUE(pk_res->is_error());
+    EXPECT_EQ(pk_res->error_value(), ZX_ERR_BAD_STATE);
+    EXPECT_EQ(raw_controller->program_key_slot_calls(), 1u);
+
+    const fidl::WireResult ds_res = inline_encryption->DeriveRawSecret(wrapped_key);
+    ASSERT_OK(ds_res.status());
+    ASSERT_TRUE(ds_res->is_error());
+    EXPECT_EQ(ds_res->error_value(), ZX_ERR_BAD_STATE);
+    EXPECT_EQ(raw_controller->derive_raw_secret_calls(), 1u);
+
+    zx::result new_vol =
+        driver_test().Connect<fuchsia_hardware_block_volume::Service::Volume>(instance_name);
+    ASSERT_OK(new_vol);
+    const fidl::WireResult name_res = fidl::WireCall(*new_vol)->GetName();
+    EXPECT_FALSE(name_res.ok());
+    EXPECT_EQ(name_res.status(), ZX_ERR_PEER_CLOSED);
+
+    ExpectPeerClosed<fuchsia_hardware_block_volume::Service::Mapper>(instance_name);
+    ExpectPeerClosed<fuchsia_hardware_block_volume::Service::Token>(instance_name);
+    ExpectPeerClosed<fuchsia_hardware_block_volume::Service::InlineEncryption>(instance_name);
+  }
+
+  // Complete the held I/O while the client handle is still open so BlockServer::DestroyAsync
+  // drains the in-flight request and signals both shutdown callbacks.
+  raw_controller->CompleteQueuedIos(ZX_OK);
+  EXPECT_EQ(tx_future.get(), ZX_OK);
+  shutdown_done.Wait();
+  second_shutdown_done.Wait();
+  (void)owned_vmoid.TakeId();
+  block_client.value().reset();
+  cleanup_inflight.cancel();
+
+  // block_server_ stays emplaced until ~BlockDevice() so Complete() never takes shutdown_mutex_.
+  EXPECT_TRUE(device_->block_server().has_value());
+
+  // Post-ShutdownAsync window: existing inline encryption bindings continue returning
+  // ZX_ERR_BAD_STATE without invoking the controller, and new token/inline-encryption connections
+  // close with PEER_CLOSED.
+  {
+    const fidl::WireResult pk_res = inline_encryption->ProgramKey(wrapped_key, 512);
+    ASSERT_OK(pk_res.status());
+    ASSERT_TRUE(pk_res->is_error());
+    EXPECT_EQ(pk_res->error_value(), ZX_ERR_BAD_STATE);
+    EXPECT_EQ(raw_controller->program_key_slot_calls(), 1u);
+
+    const fidl::WireResult ds_res = inline_encryption->DeriveRawSecret(wrapped_key);
+    ASSERT_OK(ds_res.status());
+    ASSERT_TRUE(ds_res->is_error());
+    EXPECT_EQ(ds_res->error_value(), ZX_ERR_BAD_STATE);
+    EXPECT_EQ(raw_controller->derive_raw_secret_calls(), 1u);
+
+    ExpectPeerClosed<fuchsia_hardware_block_volume::Service::Token>(instance_name);
+    ExpectPeerClosed<fuchsia_hardware_block_volume::Service::InlineEncryption>(instance_name);
+  }
+
+  // A third ShutdownAsync call on already completed shutdown invokes callback immediately.
+  libsync::Completion third_shutdown_done;
+  driver_test().RunInDriverContext([&](TestController& controller) {
+    device_->ShutdownAsync([&third_shutdown_done]() { third_shutdown_done.Signal(); });
+  });
+  third_shutdown_done.Wait();
+}
+
+TEST_F(BlockDeviceTest, ShutdownAsyncWithoutBlockServerSelfDestruct) {
+  driver_test().RunInDriverContext([&](TestController& controller) {
+    controller.ExpectCall(nullptr, 0);
+    auto test_dev =
+        BlockDevice::CreateForTesting(&controller, kTarget, kLun, DeviceOptions::Default());
+    ASSERT_NE(test_dev, nullptr);
+    ASSERT_FALSE(test_dev->block_server().has_value());
+
+    bool callback_fired = false;
+    BlockDevice* raw_dev = test_dev.get();
+    raw_dev->ShutdownAsync([&test_dev, &callback_fired]() {
+      callback_fired = true;
+      // Destroying the BlockDevice from inside its own completion callback must not cause
+      // Use-After-Free or data races.
+      test_dev.reset();
+    });
+    EXPECT_TRUE(callback_fired);
+    EXPECT_EQ(test_dev, nullptr);
+  });
+}
+
+TEST_F(BlockDeviceTest, ShutdownAsyncConcurrentWithInflightProgramKey) {
+  libsync::Completion entered_program_key;
+  libsync::Completion release_program_key;
+  driver_test().RunInDriverContext([&](TestController& controller) {
+    controller.SetSupportsInlineEncryption(true);
+    controller.SetProgramKeySlotHook([&]() {
+      entered_program_key.Signal();
+      release_program_key.Wait();
+    });
+    auto result =
+        BlockDevice::Bind(&controller, kTarget, kLun, kTransferSize,
+                          DeviceOptions(/*check_unmap_support=*/true, /*use_mode_sense_6=*/true,
+                                        /*use_read_write_12=*/true));
+    ASSERT_OK(result);
+    device_ = std::move(result.value());
+  });
+  std::string instance_name(device_->DeviceName().c_str());
+
+  zx::result inline_encryption_end =
+      driver_test().Connect<fuchsia_hardware_block_volume::Service::InlineEncryption>(
+          instance_name);
+  ASSERT_OK(inline_encryption_end);
+  fidl::WireSyncClient<fuchsia_hardware_inlineencryption::Device> inline_encryption(
+      std::move(*inline_encryption_end));
+
+  uint8_t key_bytes[32] = {0};
+  std::future<zx_status_t> pk_future = std::async(std::launch::async, [&]() {
+    fidl::VectorView<uint8_t> wrapped_key =
+        fidl::VectorView<uint8_t>::FromExternal(key_bytes, sizeof(key_bytes));
+    const fidl::WireResult pk_res = inline_encryption->ProgramKey(wrapped_key, 512);
+    if (!pk_res.ok()) {
+      return pk_res.status();
+    }
+    return pk_res->is_error() ? pk_res->error_value() : ZX_OK;
+  });
+  auto release_guard = fit::defer([&]() {
+    release_program_key.Signal();
+    if (pk_future.valid()) {
+      pk_future.wait();
+    }
+  });
+
+  entered_program_key.Wait();
+
+  // Trigger ShutdownAsync from off the driver dispatcher while ProgramKey is blocked in
+  // controller_->ProgramKeySlot(). With zero active block sessions, DestroyAsync completes and
+  // transitions shutdown_state_ to kComplete before ProgramKey resumes to call RegisterKeySlot().
+  libsync::Completion shutdown_done;
+  device_->ShutdownAsync([&shutdown_done]() { shutdown_done.Signal(); });
+  shutdown_done.Wait();
+
+  release_program_key.Signal();
+  EXPECT_EQ(pk_future.get(), ZX_ERR_BAD_STATE);
+  release_guard.cancel();
+}
+
+TEST_F(BlockDeviceTest, BindFailureInAddServiceDestroysCleanly) {
+  const fbl::String instance_name = fbl::StringPrintf("scsi-block-device-%u-%u", kTarget, kLun);
+  std::atomic<bool> dummy_handler_called{false};
+  driver_test().RunInDriverContext([&](TestController& controller) {
+    // Pre-register the service instance name so AddDevice()'s AddService() fails.
+    auto dummy_handlers = fuchsia_hardware_block_volume::Service::InstanceHandler({
+        .volume = [&dummy_handler_called](fidl::ServerEnd<fuchsia_storage_block::Block>) {
+          dummy_handler_called.store(true, std::memory_order_release);
+        },
+    });
+    ASSERT_OK(controller.driver_outgoing()->AddService<fuchsia_hardware_block_volume::Service>(
+        std::move(dummy_handlers), instance_name.c_str()));
+
+    zx::result result =
+        BlockDevice::Bind(&controller, kTarget, kLun, kTransferSize,
+                          DeviceOptions(/*check_unmap_support=*/true, /*use_mode_sense_6=*/true,
+                                        /*use_read_write_12=*/true));
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.error_value(), ZX_ERR_ALREADY_EXISTS);
+  });
+
+  // Destroying the failed BlockDevice must not remove the pre-registered service instance.
+  EXPECT_EQ(CountServiceInstances(driver_test().ConnectToDriverSvcDir(),
+                                  fuchsia_hardware_block_volume::Service::Name),
+            1u);
+  zx::result volume_end =
+      driver_test().Connect<fuchsia_hardware_block_volume::Service::Volume>(instance_name.c_str());
+  ASSERT_OK(volume_end);
+  zx_signals_t observed = 0;
+  ASSERT_OK(
+      volume_end->channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), &observed));
+  EXPECT_TRUE(dummy_handler_called.load(std::memory_order_acquire));
+}
+
+TEST_F(BlockDeviceTest, BindFailureInAddChildDestroysCleanly) {
+  const fbl::String instance_name = fbl::StringPrintf("scsi-block-device-%u-%u", kTarget, kLun);
+  driver_test().RunInDriverContext([&](TestController& controller) {
+    // Pre-add a child node with the same name so AddService() succeeds but AddChild() fails.
+    auto [controller_client_end, controller_server_end] =
+        fidl::Endpoints<fuchsia_driver_framework::NodeController>::Create();
+    fidl::Arena arena;
+    const auto args = fuchsia_driver_framework::wire::NodeAddArgs::Builder(arena)
+                          .name(arena, instance_name)
+                          .Build();
+    fidl::WireResult add_result =
+        controller.root_node()->AddChild(args, std::move(controller_server_end), {});
+    ASSERT_OK(add_result.status());
+    ASSERT_TRUE(add_result->is_ok());
+
+    zx::result result =
+        BlockDevice::Bind(&controller, kTarget, kLun, kTransferSize,
+                          DeviceOptions(/*check_unmap_support=*/true, /*use_mode_sense_6=*/true,
+                                        /*use_read_write_12=*/true));
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.error_value(), ZX_ERR_INTERNAL);
+  });
+
+  // Destroying the failed BlockDevice must remove the volume service instance it published before
+  // AddChild() failed.
+  EXPECT_EQ(CountServiceInstances(driver_test().ConnectToDriverSvcDir(),
+                                  fuchsia_hardware_block_volume::Service::Name),
+            0u);
+  zx::result volume_end =
+      driver_test().Connect<fuchsia_hardware_block_volume::Service::Volume>(instance_name.c_str());
+  ASSERT_OK(volume_end);
+  zx_signals_t observed = 0;
+  ASSERT_OK(
+      volume_end->channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), &observed));
+}
+
+TEST_F(BlockDeviceTest, BindFailsOnZeroBlockSize) {
+  int seq = 0;
+  driver_test().RunInDriverContext([&](TestController& controller) {
+    controller.ExpectCall(
+        [&seq](uint8_t target, uint16_t lun, iovec cdb, bool is_write, iovec data) -> zx_status_t {
+          switch (seq++) {
+            case 0:  // INQUIRY
+            case 1:  // TEST_UNIT_READY
+              return ZX_OK;
+            case 2: {  // MODE_SENSE_6 (all pages)
+              Mode6ParameterHeader header = {};
+              memcpy(data.iov_base, &header, sizeof(header));
+              return ZX_OK;
+            }
+            case 3: {  // MODE_SENSE_6 (caching page)
+              Mode6ParameterHeader header = {};
+              memcpy(data.iov_base, &header, sizeof(header));
+              CachingModePage response = {};
+              response.set_page_code(static_cast<uint8_t>(PageCode::kCachingPageCode));
+              memcpy(static_cast<char*>(data.iov_base) + sizeof(header), &response,
+                     sizeof(response));
+              return ZX_OK;
+            }
+            case 4: {  // READ_CAPACITY_10 returning block size 0
+              ReadCapacity10ParameterData response = {};
+              response.returned_logical_block_address = htobe32(1023);
+              response.block_length_in_bytes = 0;
+              memcpy(data.iov_base, &response, sizeof(response));
+              return ZX_OK;
+            }
+            default:
+              return ZX_ERR_INTERNAL;
+          }
+        },
+        /*times=*/5);
+
+    zx::result result = BlockDevice::Bind(
+        &controller, kTarget, kLun, fuchsia_storage_block::wire::kMaxTransferUnbounded,
+        DeviceOptions(/*check_unmap_support=*/false, /*use_mode_sense_6=*/true,
+                      /*use_read_write_12=*/false));
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.error_value(), ZX_ERR_INVALID_ARGS);
   });
 }
 

@@ -28,5 +28,6 @@ fx_cc_test_binary(
 
 fx_unittest_package(
     name = "block-device-test",
+    max_log_severity = "ERROR",
     unit_tests = [":block-device-test-bin"],
 )
