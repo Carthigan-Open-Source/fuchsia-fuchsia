@@ -750,85 +750,78 @@ INSTANTIATE_TEST_SUITE_P(
     testing::Values(
         RouteNetlinkSocketGetNeighParam{
             .test_case_name = "invalid_state",
-            .header =
-                ndmsg{
-                    .ndm_family = AF_INET,
-                    .ndm_ifindex = static_cast<int32_t>(if_nametoindex("lo")),
-                    .ndm_state = NUD_REACHABLE,
-                    .ndm_type = RTN_UNSPEC,
-                },
+            .header = ndmsg{
+                .ndm_family = AF_INET,
+                .ndm_ifindex = static_cast<int32_t>(if_nametoindex("lo")),
+                .ndm_state = NUD_REACHABLE,
+                .ndm_type = RTN_UNSPEC,
+            },
             .addr_and_family = std::optional(std::make_pair("192.0.2.1", AF_INET)),
             .expected_err = -EINVAL,
         },
         RouteNetlinkSocketGetNeighParam{
             .test_case_name = "invalid_type",
-            .header =
-                ndmsg{
-                    .ndm_family = AF_INET,
-                    .ndm_ifindex = static_cast<int32_t>(if_nametoindex("lo")),
-                    .ndm_state = NUD_NONE,
-                    .ndm_type = RTN_BROADCAST,
-                },
+            .header = ndmsg{
+                .ndm_family = AF_INET,
+                .ndm_ifindex = static_cast<int32_t>(if_nametoindex("lo")),
+                .ndm_state = NUD_NONE,
+                .ndm_type = RTN_BROADCAST,
+            },
             .addr_and_family = std::optional(std::make_pair("192.0.2.1", AF_INET)),
             .expected_err = -EINVAL,
         },
         RouteNetlinkSocketGetNeighParam{
             .test_case_name = "missing_address",
-            .header =
-                ndmsg{
-                    .ndm_family = AF_INET,
-                    .ndm_ifindex = static_cast<int32_t>(if_nametoindex("lo")),
-                    .ndm_state = NUD_NONE,
-                    .ndm_type = RTN_UNSPEC,
-                },
+            .header = ndmsg{
+                .ndm_family = AF_INET,
+                .ndm_ifindex = static_cast<int32_t>(if_nametoindex("lo")),
+                .ndm_state = NUD_NONE,
+                .ndm_type = RTN_UNSPEC,
+            },
             .addr_and_family = std::nullopt,
             .expected_err = -EINVAL,
         },
         RouteNetlinkSocketGetNeighParam{
             .test_case_name = "invalid_address_family",
-            .header =
-                ndmsg{
-                    .ndm_family = AF_LOCAL,
-                    .ndm_ifindex = static_cast<int32_t>(if_nametoindex("lo")),
-                    .ndm_state = NUD_NONE,
-                    .ndm_type = RTN_UNSPEC,
-                },
+            .header = ndmsg{
+                .ndm_family = AF_LOCAL,
+                .ndm_ifindex = static_cast<int32_t>(if_nametoindex("lo")),
+                .ndm_state = NUD_NONE,
+                .ndm_type = RTN_UNSPEC,
+            },
             .addr_and_family = std::optional(std::make_pair("192.0.2.1", AF_INET)),
             .expected_err = -EAFNOSUPPORT,
         },
         RouteNetlinkSocketGetNeighParam{
             .test_case_name = "address_family_mismatch",
-            .header =
-                ndmsg{
-                    .ndm_family = AF_INET6,
-                    .ndm_ifindex = static_cast<int32_t>(if_nametoindex("lo")),
-                    .ndm_state = NUD_NONE,
-                    .ndm_type = RTN_UNSPEC,
-                },
+            .header = ndmsg{
+                .ndm_family = AF_INET6,
+                .ndm_ifindex = static_cast<int32_t>(if_nametoindex("lo")),
+                .ndm_state = NUD_NONE,
+                .ndm_type = RTN_UNSPEC,
+            },
             .addr_and_family = std::optional(std::make_pair("192.0.2.1", AF_INET)),
             .expected_err = -EINVAL,
         },
         RouteNetlinkSocketGetNeighParam{
             .test_case_name = "interface_not_found",
-            .header =
-                ndmsg{
-                    .ndm_family = AF_INET,
-                    .ndm_ifindex = 99999,
-                    .ndm_state = NUD_NONE,
-                    .ndm_type = RTN_UNSPEC,
-                },
+            .header = ndmsg{
+                .ndm_family = AF_INET,
+                .ndm_ifindex = 99999,
+                .ndm_state = NUD_NONE,
+                .ndm_type = RTN_UNSPEC,
+            },
             .addr_and_family = std::optional(std::make_pair("192.0.2.1", AF_INET)),
             .expected_err = -ENODEV,
         },
         RouteNetlinkSocketGetNeighParam{
             .test_case_name = "neighbor_not_found",
-            .header =
-                ndmsg{
-                    .ndm_family = AF_INET,
-                    .ndm_ifindex = static_cast<int32_t>(if_nametoindex("lo")),
-                    .ndm_state = NUD_NONE,
-                    .ndm_type = RTN_UNSPEC,
-                },
+            .header = ndmsg{
+                .ndm_family = AF_INET,
+                .ndm_ifindex = static_cast<int32_t>(if_nametoindex("lo")),
+                .ndm_state = NUD_NONE,
+                .ndm_type = RTN_UNSPEC,
+            },
             .addr_and_family = std::optional(std::make_pair("192.0.2.1", AF_INET)),
             .expected_err = -ENOENT,
         }),
@@ -1340,6 +1333,17 @@ TEST_F(NetlinkRouteTest, ShortNduseroptMessage) {
     }
   }
   CheckNetlinkAlive();
+}
+
+TEST(NetlinkSocket, UnsupportedProtocol) {
+  constexpr int kUnregisteredProtocol = MAX_LINKS - 1;
+  for (int type : {SOCK_RAW, SOCK_DGRAM}) {
+    for (int protocol : {-1, NETLINK_UNUSED, kUnregisteredProtocol, MAX_LINKS, MAX_LINKS + 1}) {
+      SCOPED_TRACE(std::format("type={} protocol={}", type, protocol));
+      fbl::unique_fd fd(socket(AF_NETLINK, type, protocol));
+      EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EPROTONOSUPPORT));
+    }
+  }
 }
 
 }  // namespace

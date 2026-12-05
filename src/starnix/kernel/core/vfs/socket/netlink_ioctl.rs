@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use super::{NetlinkFamily, SocketDomain, SocketFile, SocketProtocol, SocketType};
+use super::{SocketDomain, SocketFile, SocketProtocol, SocketType};
 use crate::mm::MemoryAccessorExt;
 use crate::security;
 use crate::task::CurrentTask;
@@ -25,8 +25,9 @@ use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::union::struct_with_union_into_bytes;
 use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::{
-    IFNAMSIZ, SIOCGIFADDR, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMTU, SIOCGIFNAME,
-    SIOCGIFNETMASK, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFNETMASK, c_char, errno, error, uapi,
+    IFNAMSIZ, NETLINK_ROUTE, SIOCGIFADDR, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMTU,
+    SIOCGIFNAME, SIOCGIFNETMASK, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFNETMASK, c_char, errno, error,
+    uapi,
 };
 use static_assertions::const_assert;
 use std::ffi::CStr;
@@ -626,7 +627,7 @@ fn new_route_socket(current_task: &CurrentTask) -> Result<FileHandle, Errno> {
             SocketDomain::Netlink,
             SocketType::Datagram,
             OpenFlags::RDWR,
-            SocketProtocol::from_raw(NetlinkFamily::Route.as_raw()),
+            SocketProtocol::from_raw(NETLINK_ROUTE),
             /* kernel_private=*/ true,
         )
     })

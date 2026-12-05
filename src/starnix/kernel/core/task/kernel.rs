@@ -27,7 +27,7 @@ use crate::vdso::vdso_loader::Vdso;
 use crate::vfs::fs_args::MountParams;
 use crate::vfs::socket::{
     GenericMessage, GenericNetlink, NetlinkAccessControl, NetlinkContextImpl,
-    NetlinkToClientSender, SocketAddress, SocketTokensStore,
+    NetlinkProtocolRegistry, NetlinkToClientSender, SocketAddress, SocketTokensStore,
 };
 use crate::vfs::{CacheConfig, FileOps, FsNodeHandle, FsString, Mounts, NamespaceNode};
 use bstr::{BString, ByteSlice};
@@ -951,6 +951,11 @@ impl Kernel {
     /// This function follows the lazy initialization pattern.
     pub fn audit_logger(&self) -> Arc<AuditLogger> {
         self.expando.get_or_init(|| AuditLogger::new(self))
+    }
+
+    /// Return a reference to the per-kernel Netlink protocol registry.
+    pub fn netlink_protocols(&self) -> Arc<NetlinkProtocolRegistry> {
+        self.expando.get::<NetlinkProtocolRegistry>()
     }
 
     /// Return a reference to the GenericNetlink implementation.

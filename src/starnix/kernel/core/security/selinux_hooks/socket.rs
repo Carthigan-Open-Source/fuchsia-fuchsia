@@ -10,8 +10,8 @@ use super::{
 };
 use crate::task::CurrentTask;
 use crate::vfs::socket::{
-    NetlinkFamily, Socket, SocketAddress, SocketDomain, SocketPeer, SocketProtocol,
-    SocketShutdownFlags, SocketType,
+    Socket, SocketAddress, SocketDomain, SocketPeer, SocketProtocol, SocketShutdownFlags,
+    SocketType,
 };
 use selinux::permission_check::PermissionCheck;
 use selinux::{
@@ -20,8 +20,13 @@ use selinux::{
     UnixStreamSocketPermission,
 };
 use starnix_logging::track_stub;
-use starnix_uapi::errno;
 use starnix_uapi::errors::Errno;
+use starnix_uapi::{
+    NETLINK_AUDIT, NETLINK_CONNECTOR, NETLINK_CRYPTO, NETLINK_DNRTMSG, NETLINK_FIB_LOOKUP,
+    NETLINK_FIREWALL, NETLINK_GENERIC, NETLINK_IP6_FW, NETLINK_ISCSI, NETLINK_KOBJECT_UEVENT,
+    NETLINK_NETFILTER, NETLINK_NFLOG, NETLINK_RDMA, NETLINK_ROUTE, NETLINK_SCSITRANSPORT,
+    NETLINK_SELINUX, NETLINK_SOCK_DIAG, NETLINK_XFRM, errno,
+};
 
 /// Checks that `current_task` has the specified `permission` for the `socket_node`.
 pub(super) fn has_socket_permission(
@@ -101,31 +106,30 @@ fn compute_socket_security_class(
                 SocketClass::RawIpSocket
             }
         },
-        SocketDomain::Netlink => match NetlinkFamily::from_raw(protocol.as_raw()) {
-            NetlinkFamily::Route => SocketClass::NetlinkRouteSocket,
-            NetlinkFamily::Firewall => SocketClass::NetlinkFirewallSocket,
-            NetlinkFamily::SockDiag => SocketClass::NetlinkTcpDiagSocket,
-            NetlinkFamily::Nflog => SocketClass::NetlinkNflogSocket,
-            NetlinkFamily::Xfrm => SocketClass::NetlinkXfrmSocket,
-            NetlinkFamily::Selinux => SocketClass::NetlinkSelinuxSocket,
-            NetlinkFamily::Iscsi => SocketClass::NetlinkIscsiSocket,
-            NetlinkFamily::Audit => SocketClass::NetlinkAuditSocket,
-            NetlinkFamily::FibLookup => SocketClass::NetlinkFibLookupSocket,
-            NetlinkFamily::Connector => SocketClass::NetlinkConnectorSocket,
-            NetlinkFamily::Netfilter => SocketClass::NetlinkNetfilterSocket,
-            NetlinkFamily::Ip6Fw => SocketClass::NetlinkIp6FwSocket,
-            NetlinkFamily::Dnrtmsg => SocketClass::NetlinkDnrtSocket,
-            NetlinkFamily::KobjectUevent => SocketClass::NetlinkKobjectUeventSocket,
-            NetlinkFamily::Generic => SocketClass::NetlinkGenericSocket,
-            NetlinkFamily::Scsitransport => SocketClass::NetlinkScsitransportSocket,
-            NetlinkFamily::Rdma => SocketClass::NetlinkRdmaSocket,
-            NetlinkFamily::Crypto => SocketClass::NetlinkCryptoSocket,
+        SocketDomain::Netlink => match protocol.as_raw() {
+            NETLINK_ROUTE => SocketClass::NetlinkRouteSocket,
+            NETLINK_FIREWALL => SocketClass::NetlinkFirewallSocket,
+            NETLINK_SOCK_DIAG => SocketClass::NetlinkTcpDiagSocket,
+            NETLINK_NFLOG => SocketClass::NetlinkNflogSocket,
+            NETLINK_XFRM => SocketClass::NetlinkXfrmSocket,
+            NETLINK_SELINUX => SocketClass::NetlinkSelinuxSocket,
+            NETLINK_ISCSI => SocketClass::NetlinkIscsiSocket,
+            NETLINK_AUDIT => SocketClass::NetlinkAuditSocket,
+            NETLINK_FIB_LOOKUP => SocketClass::NetlinkFibLookupSocket,
+            NETLINK_CONNECTOR => SocketClass::NetlinkConnectorSocket,
+            NETLINK_NETFILTER => SocketClass::NetlinkNetfilterSocket,
+            NETLINK_IP6_FW => SocketClass::NetlinkIp6FwSocket,
+            NETLINK_DNRTMSG => SocketClass::NetlinkDnrtSocket,
+            NETLINK_KOBJECT_UEVENT => SocketClass::NetlinkKobjectUeventSocket,
+            NETLINK_GENERIC => SocketClass::NetlinkGenericSocket,
+            NETLINK_SCSITRANSPORT => SocketClass::NetlinkScsitransportSocket,
+            NETLINK_RDMA => SocketClass::NetlinkRdmaSocket,
+            NETLINK_CRYPTO => SocketClass::NetlinkCryptoSocket,
 
-            // No specific netlink security class equivalent.
-            NetlinkFamily::Ecryptfs
-            | NetlinkFamily::Smc
-            | NetlinkFamily::Usersock
-            | NetlinkFamily::Invalid => SocketClass::NetlinkSocket,
+            // Other Netlink protocols (such as NETLINK_ECRYPTFS, NETLINK_SMC, NETLINK_USERSOCK,
+            // dynamically registered custom protocols, and unknown values) have no specific
+            // netlink security class equivalent.
+            _ => SocketClass::NetlinkSocket,
         },
         SocketDomain::Vsock if use_extended_classes() => SocketClass::VsockSocket,
         SocketDomain::Qipcrtr if use_extended_classes() => SocketClass::QipcrtrSocket,
@@ -656,6 +660,31 @@ mod tests {
                     SocketProtocol::IP,
                     /* kernel_private= */ false,
                 ), Err(errno) if errno == EACCES);
+        })
+        .await;
+    }
+
+    #[fuchsia::test]
+    async fn compute_socket_security_class_netlink() {
+        spawn_kernel_with_selinux_hooks_test_policy_and_run(|_current_task, security_server| {
+            assert_eq!(
+                compute_socket_security_class(
+                    &security_server,
+                    SocketDomain::Netlink,
+                    SocketType::Raw,
+                    SocketProtocol::from_raw(NETLINK_ROUTE),
+                ),
+                SocketClass::NetlinkRouteSocket
+            );
+            assert_eq!(
+                compute_socket_security_class(
+                    &security_server,
+                    SocketDomain::Netlink,
+                    SocketType::Raw,
+                    SocketProtocol::from_raw(29),
+                ),
+                SocketClass::NetlinkSocket
+            );
         })
         .await;
     }

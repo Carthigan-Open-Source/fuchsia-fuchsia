@@ -3,9 +3,9 @@
 // found in the LICENSE file.
 
 use super::{
-    NetlinkFamily, QipcrtrSocket, SocketAddress, SocketBpfState, SocketDomain, SocketFile,
-    SocketMessageFlags, SocketProtocol, SocketShutdownFlags, SocketType, UnixSocket, VsockSocket,
-    ZxioBackedSocket, new_netlink_socket,
+    QipcrtrSocket, SocketAddress, SocketBpfState, SocketDomain, SocketFile, SocketMessageFlags,
+    SocketProtocol, SocketShutdownFlags, SocketType, UnixSocket, VsockSocket, ZxioBackedSocket,
+    new_netlink_socket,
 };
 use crate::mm::MemoryAccessorExt;
 use crate::security;
@@ -317,10 +317,7 @@ fn create_socket_ops(
             }
             Ok(Box::new(ZxioBackedSocket::new(current_task, domain, socket_type, protocol)?))
         }
-        SocketDomain::Netlink => {
-            let netlink_family = NetlinkFamily::from_raw(protocol.as_raw());
-            new_netlink_socket(current_task.kernel(), socket_type, netlink_family)
-        }
+        SocketDomain::Netlink => new_netlink_socket(current_task.kernel(), socket_type, protocol),
         SocketDomain::Packet => {
             // Follow Linux, and require CAP_NET_RAW to create packet sockets.
             // See https://man7.org/linux/man-pages/man7/packet.7.html.
