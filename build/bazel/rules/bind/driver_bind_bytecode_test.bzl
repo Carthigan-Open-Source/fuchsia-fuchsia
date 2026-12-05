@@ -52,6 +52,22 @@ def _driver_bind_bytecode_test_runner_impl(ctx):
         is_executable = True,
     )
 
+    lint_stamp = ctx.actions.declare_file(ctx.label.name + ".lint.stamp")
+    lint_args = ctx.actions.args()
+    lint_args.add("test")
+    lint_args.add("--lint")
+    lint_args.add("--lint-only")
+    lint_args.add("--stamp", lint_stamp)
+    lint_args.add(info.src)
+    ctx.actions.run(
+        executable = bindc,
+        arguments = [lint_args],
+        inputs = [info.src],
+        outputs = [lint_stamp],
+        mnemonic = "BindcLintTest",
+        progress_message = "Linting bind test rules for %{label}",
+    )
+
     # This rule is `executable = True` and passed directly to `host_test(binary = ...)`
     # rather than wrapped in `sh_binary()` because `info.src` and
     # `info.bind_library_sources` are only available at analysis time from
@@ -60,7 +76,10 @@ def _driver_bind_bytecode_test_runner_impl(ctx):
         files = [bindc, info.src, ctx.file.test_specification] + bind_library_sources,
     )
     runfiles = runfiles.merge(ctx.attr._bindc[DefaultInfo].default_runfiles)
-    return [DefaultInfo(executable = script, runfiles = runfiles)]
+    return [
+        DefaultInfo(executable = script, runfiles = runfiles),
+        OutputGroupInfo(_validation = depset([lint_stamp])),
+    ]
 
 _driver_bind_bytecode_test_runner = rule(
     doc = "Generates an executable `bindc test` runner with runfiles from `DriverBindBytecodeInfo`.",
@@ -122,6 +141,10 @@ driver_bind_bytecode_test = macro(
     `FuchsiaHostTestInfo` for `fx test` and `tests.json` as well as running
     under `fx bazel test --config=host`. Add the test to the package's
     `host_tests` `test_suite()`.
+
+    Fails at build time if the bind rules are trivial (only unconditional `==`
+    conditions, `accept` lists, or standalone `true;`/`false;`, without
+    `if`/`else` or `!=`).
 
     Not converted by bazel2gn; reaches CI through `bazel_test_suite()`.
     GN equivalent: `driver_bind_rules(tests = ...)` / `bind_test()` in

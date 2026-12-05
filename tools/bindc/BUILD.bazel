@@ -48,4 +48,5 @@ host_rustc_test(
     ],
     crate = ":bin",
     visibility = ["//tools:__pkg__"],
+    deps = ["//third_party/rust_crates/vendor:tempfile"],
 )

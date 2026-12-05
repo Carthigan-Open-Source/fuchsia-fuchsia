@@ -32,7 +32,8 @@ capabilities, and binding rules.
   location in the topology.
 * **`[driver_name]-info.json`**: Metadata about the driver (name, description,
   etc.).
-* **`bind-tests.json`**: Defines tests for the bind rules (optional).
+* **`bind-tests.json`**: Defines tests for non-trivial bind rules (optional;
+  only allowed when bind rules contain `if`/`else` or `!=`).
 
 ### Create the Source Files
 

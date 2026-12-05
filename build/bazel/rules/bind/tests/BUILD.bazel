@@ -88,6 +88,14 @@ driver_bind_bytecode(
 )
 
 driver_bind_bytecode(
+    name = "test_nontrivial_driver_bind",
+    testonly = True,
+    src = "test-nontrivial-driver.bind",
+    bind_output = "test_nontrivial_driver.bindbc",
+    deps = [":test.bindlib.parent"],
+)
+
+driver_bind_bytecode(
     name = "autobind_disabled_bind_without_src",
     testonly = True,
     disable_autobind = True,
@@ -101,10 +109,10 @@ driver_bind_bytecode(
     deps = [":test.bindlib.parent"],
 )
 
-# Runs `bindc test` on the rules of `:test_driver_bind`.
+# Runs `bindc test` on the rules of `:test_nontrivial_driver_bind`.
 driver_bind_bytecode_test(
     name = "test_driver_bind_host_test",
-    bytecode = ":test_driver_bind",
+    bytecode = ":test_nontrivial_driver_bind",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_specification = "test_driver_bind_tests.json",
 )
@@ -155,6 +163,7 @@ filegroup(
         ":bind_cpp_test",
         ":bind_rust_test",
         ":test_driver_bind",
+        ":test_nontrivial_driver_bind",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )

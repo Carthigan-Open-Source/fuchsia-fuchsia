@@ -1,16 +1,26 @@
 [
     {
         "device": {
-            "test.bindlib.parent.Flavor": "test.bindlib.parent.Flavor.VANILLA"
+            "test.bindlib.parent.Flavor": "test.bindlib.parent.Flavor.VANILLA",
+            "test.bindlib.parent.Size": "test.bindlib.parent.Size.SMALL"
         },
         "expected": "match",
-        "name": "Vanilla"
+        "name": "VanillaSmall"
     },
     {
         "device": {
-            "test.bindlib.parent.Flavor": "\"chocolate\""
+            "test.bindlib.parent.Flavor": "test.bindlib.parent.Flavor.VANILLA",
+            "test.bindlib.parent.Size": "test.bindlib.parent.Size.LARGE"
         },
         "expected": "abort",
-        "name": "Chocolate"
+        "name": "VanillaLarge"
+    },
+    {
+        "device": {
+            "test.bindlib.parent.Flavor": "\"chocolate\"",
+            "test.bindlib.parent.Size": "test.bindlib.parent.Size.SMALL"
+        },
+        "expected": "abort",
+        "name": "ChocolateSmall"
     }
 ]

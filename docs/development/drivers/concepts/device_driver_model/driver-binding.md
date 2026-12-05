@@ -229,6 +229,10 @@ device specification and an expected result, i.e. bind or abort. Test cases are 
 compiler in the form of JSON specification files and the compiler executes each test case by
 running the debugger.
 
+Note: Bind tests are only intended (and enforced at build time by `bindc`) for non-trivial bind
+rules that use branching or negation (`if`/`else` or `!=`). Do not add bind tests for rules that
+consist solely of unconditional `==` conditions, `accept` lists, or standalone `true;`/`false;`.
+
 The JSON specification must be a list of test case objects, where each object contains:
 
  - `name` A string for the name of the test case.

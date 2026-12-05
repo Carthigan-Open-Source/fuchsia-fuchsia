@@ -6,8 +6,8 @@ use crate::compiler::{Symbol, SymbolTable, SymbolicInstructionInfo, compiler};
 use crate::debugger::device_specification::DeviceSpecification;
 use crate::debugger::offline_debugger::{self, debug_from_device_specification};
 use crate::errors::UserError;
-use crate::parser;
 use crate::parser::common::Value;
+use crate::{linter, parser};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt;
@@ -61,12 +61,15 @@ pub enum TestError {
     InvalidJsonError,
 }
 
-pub fn run(rules: &str, libraries: &[String], tests: &str) -> Result<bool, TestError> {
-    TestSuite::try_from(tests).and_then(|t| t.run(rules, libraries))
+pub fn run(rules: &str, libraries: &[String], tests: &str, lint: bool) -> Result<bool, TestError> {
+    TestSuite::try_from(tests).and_then(|t| t.run(rules, libraries, lint))
 }
 
 impl TestSuite {
-    fn run(&self, rules: &str, libraries: &[String]) -> Result<bool, TestError> {
+    fn run(&self, rules: &str, libraries: &[String], lint: bool) -> Result<bool, TestError> {
+        if lint {
+            linter::lint_test_rules(rules).map_err(TestError::CompilerError)?;
+        }
         match &self.specs {
             TestSpec::Bind(test_specs) => {
                 let bind_rules =
@@ -493,7 +496,7 @@ mod test {
 
         assert_eq!(
             Err(TestError::CompositeParentMissing("tyrant".to_string())),
-            test_suite.run(composite_bind_rules, &[])
+            test_suite.run(composite_bind_rules, &[], false)
         );
     }
 
@@ -542,7 +545,7 @@ mod test {
         )
         .unwrap();
 
-        assert_eq!(Ok(true), test_suite.run(composite_bind_rules, &[]));
+        assert_eq!(Ok(true), test_suite.run(composite_bind_rules, &[], false));
 
         let mismatched_expect_match = TestSuite::try_from(
             r#"
@@ -564,6 +567,88 @@ mod test {
         )
         .unwrap();
 
-        assert_eq!(Ok(false), mismatched_expect_match.run(composite_bind_rules, &[]));
+        assert_eq!(Ok(false), mismatched_expect_match.run(composite_bind_rules, &[], false));
+    }
+
+    #[test]
+    fn test_lint_rejects_trivial_rules_and_accepts_nontrivial() {
+        let trivial_rules = "fuchsia.BIND_PROTOCOL == 1;";
+        let nontrivial_rules = "fuchsia.BIND_PROTOCOL != 1;";
+        let spec = r#"
+            [
+                {
+                    "name": "Match",
+                    "expected": "match",
+                    "device": {
+                        "fuchsia.BIND_PROTOCOL": "2"
+                    }
+                }
+            ]"#;
+
+        assert_eq!(
+            run(trivial_rules, &[], spec, true),
+            Err(TestError::CompilerError(compiler::CompilerError::LinterError(
+                linter::LinterError::TrivialBindRulesForTest
+            )))
+        );
+        assert_eq!(run(nontrivial_rules, &[], spec, true), Ok(true));
+        // Without lint enabled, trivial rules still run.
+        assert_eq!(run(trivial_rules, &[], spec, false), Ok(false));
+    }
+
+    #[test]
+    fn test_lint_does_not_enable_library_name_lint() {
+        let lib_with_underscore = "library test_with_underscore; enum Mode { A, B };".to_string();
+        let nontrivial_rules =
+            "using test_with_underscore; test_with_underscore.Mode != test_with_underscore.Mode.A;";
+        let trivial_rules =
+            "using test_with_underscore; test_with_underscore.Mode == test_with_underscore.Mode.B;";
+        let spec = r#"
+            [
+                {
+                    "name": "Match",
+                    "expected": "match",
+                    "device": {
+                        "test_with_underscore.Mode": "test_with_underscore.Mode.B"
+                    }
+                }
+            ]"#;
+
+        // `bindc test --lint` enforces E502 (trivial rules) without enabling E501 (library
+        // underscore names), matching bind rule compilation when `--lint` is not passed there.
+        assert_eq!(run(nontrivial_rules, &[lib_with_underscore.clone()], spec, true), Ok(true));
+        assert_eq!(
+            run(trivial_rules, &[lib_with_underscore.clone()], spec, true),
+            Err(TestError::CompilerError(compiler::CompilerError::LinterError(
+                linter::LinterError::TrivialBindRulesForTest
+            )))
+        );
+
+        let composite_nontrivial = r#"
+            composite foo;
+            using test_with_underscore;
+            primary parent "p" {
+                test_with_underscore.Mode != test_with_underscore.Mode.A;
+            }
+        "#;
+        let composite_spec = r#"
+            [
+                {
+                    "parent": "p",
+                    "tests": [
+                        {
+                            "name": "Match",
+                            "expected": "match",
+                            "device": {
+                                "test_with_underscore.Mode": "test_with_underscore.Mode.B"
+                            }
+                        }
+                    ]
+                }
+            ]"#;
+        assert_eq!(
+            run(composite_nontrivial, &[lib_with_underscore], composite_spec, true),
+            Ok(true)
+        );
     }
 }

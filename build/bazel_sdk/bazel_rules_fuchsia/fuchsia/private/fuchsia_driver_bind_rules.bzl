@@ -100,6 +100,22 @@ def _fuchsia_driver_bind_bytecode_test_impl(ctx):
         ctx.file.tests.path,
         *args["include_filepaths"]
     )
+    lint_stamp = ctx.actions.declare_file(ctx.label.name + ".lint.stamp")
+    lint_args = ctx.actions.args()
+    lint_args.add("test")
+    lint_args.add("--lint")
+    lint_args.add("--lint-only")
+    lint_args.add("--stamp", lint_stamp)
+    lint_args.add(ctx.file.rules)
+    ctx.actions.run(
+        executable = sdk.bindc,
+        arguments = [lint_args],
+        inputs = [ctx.file.rules],
+        outputs = [lint_stamp],
+        mnemonic = "BindcLintTest",
+        progress_message = "Linting bind test rules for %{label}",
+        toolchain = FUCHSIA_TOOLCHAIN_DEFINITION,
+    )
     return [
         DefaultInfo(
             executable = executable,
@@ -110,6 +126,7 @@ def _fuchsia_driver_bind_bytecode_test_impl(ctx):
                 ],
             ).merge(runfiles),
         ),
+        OutputGroupInfo(_validation = depset([lint_stamp])),
     ]
 
 fuchsia_driver_bind_bytecode_test = rule(

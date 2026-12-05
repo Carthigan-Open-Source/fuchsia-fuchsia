@@ -560,6 +560,17 @@ impl From<LinterError> for UserError {
                 None,
                 false,
             ),
+            LinterError::TrivialBindRulesForTest => UserError::new(
+                "E502",
+                "Bind tests are not allowed for trivial bind rules that contain only unconditional \
+                 `==` conditions, `accept` lists, or standalone `true;`/`false;` without `if`/`else` \
+                 or `!=`. Remove `tests = ...` from `driver_bind_rules()` (GN), remove the \
+                 standalone `bind_test()` target (GN), or remove the `driver_bind_bytecode_test()` \
+                 or `fuchsia_driver_bind_bytecode_test()` target (Bazel), and delete the test \
+                 specification JSON.",
+                None,
+                false,
+            ),
         }
     }
 }

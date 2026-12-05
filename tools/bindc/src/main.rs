@@ -10,8 +10,9 @@ mod rust_generator;
 use std::fmt::Write;
 
 use anyhow::{Context, Error, anyhow};
-use bind::compiler::{self, CompiledBindRules};
+use bind::compiler::{self, CompiledBindRules, CompilerError};
 use bind::debugger::offline_debugger;
+use bind::linter::{self, LinterError};
 use bind::test;
 use clap::{Args, Parser, Subcommand};
 use std::fs::File;
@@ -66,6 +67,11 @@ enum Command {
         /// request.
         #[arg(short = 'a', long = "disable-autobind")]
         disable_autobind: bool,
+
+        /// Reject trivial bind rules (without `if`/`else` or `!=`) when a test
+        /// specification is attached in the build rule.
+        #[arg(long = "check-nontrivial-for-test")]
+        check_nontrivial_for_test: bool,
     },
     #[command(name = "debug")]
     Debug {
@@ -83,9 +89,17 @@ enum Command {
         options: SharedOptions,
 
         // TODO(https://fxbug.dev/42134547): Refer to documentation for bind testing.
-        /// A file containing the test specification.
+        /// A file containing the test specification. Required unless `--lint-only` is set.
         #[arg(short = 't', long = "test-spec")]
-        test_spec: PathBuf,
+        test_spec: Option<PathBuf>,
+
+        /// Only validate bind test lint checks without executing test cases.
+        #[arg(long = "lint-only")]
+        lint_only: bool,
+
+        /// Optional stamp file written when `--lint-only` succeeds.
+        #[arg(long = "stamp", requires = "lint_only")]
+        stamp: Option<PathBuf>,
     },
     /// Generate a C++ header file based on the input Bind Library file.
     #[command(name = "generate-cpp")]
@@ -212,21 +226,45 @@ fn handle_command(command: Command) -> Result<(), Error> {
             }
             Ok(())
         }
-        Command::Test { options, test_spec } => {
+        Command::Test { options, test_spec, lint_only, stamp } => {
             let input =
                 options.input.ok_or_else(|| anyhow!("The test command requires an input."))?;
             let rules = read_file(&input)?;
+            if lint_only {
+                linter::lint_test_rules(&rules)?;
+                if let Some(stamp_path) = stamp {
+                    File::create(&stamp_path).context("Failed to create stamp file.")?;
+                }
+                return Ok(());
+            }
+            let test_spec = test_spec.ok_or_else(|| {
+                anyhow!("The test command requires --test-spec unless --lint-only is set.")
+            })?;
             let includes = handle_includes(options.include, options.include_file)?;
             let includes = includes.iter().map(read_file).collect::<Result<Vec<String>, _>>()?;
             let test_spec = read_file(&test_spec)?;
-            if !test::run(&rules, &includes, &test_spec)? {
+            if !test::run(&rules, &includes, &test_spec, options.lint)? {
                 return Err(anyhow!("Test failed"));
             }
             Ok(())
         }
-        Command::Compile { options, output, depfile, disable_autobind } => {
+        Command::Compile {
+            options,
+            output,
+            depfile,
+            disable_autobind,
+            check_nontrivial_for_test,
+        } => {
             let includes = handle_includes(options.include, options.include_file)?;
-            handle_compile(options.input, includes, disable_autobind, options.lint, output, depfile)
+            handle_compile(
+                options.input,
+                includes,
+                disable_autobind,
+                options.lint,
+                check_nontrivial_for_test,
+                output,
+                depfile,
+            )
         }
         Command::GenerateCpp { input, lint, output } => {
             handle_code_generate(GeneratedBindingType::Cpp, input, lint, output)
@@ -259,6 +297,7 @@ fn handle_compile(
     includes: Vec<PathBuf>,
     disable_autobind: bool,
     lint: bool,
+    check_nontrivial_for_test: bool,
     output: Option<PathBuf>,
     depfile: Option<PathBuf>,
 ) -> Result<(), Error> {
@@ -281,15 +320,26 @@ fn handle_compile(
             input.ok_or_else(|| anyhow!("An input is required when disable_autobind is false."))?;
         rules_str = read_file(&input)?;
         let includes = includes.iter().map(read_file).collect::<Result<Vec<String>, _>>()?;
-        compiler::compile(&rules_str, &includes, lint, disable_autobind, true, false)?
+        let compiled =
+            compiler::compile(&rules_str, &includes, lint, disable_autobind, true, false)?;
+        if check_nontrivial_for_test {
+            linter::lint_test_rules(&rules_str)?;
+        }
+        compiled
     } else if let Some(input) = input {
         // Autobind is disabled but there are some bind rules for manual binding.
         rules_str = read_file(&input)?;
         let includes = includes.iter().map(read_file).collect::<Result<Vec<String>, _>>()?;
         let compiled_bind_rules =
             compiler::compile(&rules_str, &includes, lint, disable_autobind, true, false)?;
+        if check_nontrivial_for_test {
+            linter::lint_test_rules(&rules_str)?;
+        }
         compiled_bind_rules
     } else {
+        if check_nontrivial_for_test {
+            return Err(CompilerError::LinterError(LinterError::TrivialBindRulesForTest).into());
+        }
         CompiledBindRules::empty_bind_rules(disable_autobind, true, false)
     };
 
@@ -370,5 +420,111 @@ mod tests {
         assert!(result.contains("/a/input"));
         assert!(result.contains("/a/include"));
         assert!(result.contains("/b/include"));
+    }
+
+    #[test]
+    fn stamp_requires_lint_only() {
+        let err = Opts::try_parse_from([
+            "bindc",
+            "test",
+            "--stamp",
+            "out.stamp",
+            "--test-spec",
+            "spec.json",
+            "rules.bind",
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("--lint-only"), "Unexpected error: {err}");
+    }
+
+    #[test]
+    fn check_nontrivial_for_test_on_compile_and_lint_only() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp_dir = tmp.path();
+
+        let trivial_path = tmp_dir.join("trivial.bind");
+        let trivial_composite_path = tmp_dir.join("trivial_composite.bind");
+        let nontrivial_path = tmp_dir.join("nontrivial.bind");
+        let out_path = tmp_dir.join("out.bindbc");
+        let stamp_path = tmp_dir.join("out.stamp");
+        std::fs::write(&trivial_path, "fuchsia.BIND_PROTOCOL == 1;\n").unwrap();
+        std::fs::write(
+            &trivial_composite_path,
+            "composite foo;\nprimary parent \"pdev\" { fuchsia.BIND_PROTOCOL == 1; }\noptional parent \"gpio\" { fuchsia.BIND_PROTOCOL == 2; }\n",
+        )
+        .unwrap();
+        std::fs::write(&nontrivial_path, "fuchsia.BIND_PROTOCOL != 1;\n").unwrap();
+
+        // compile --check-nontrivial-for-test rejects trivial rules, trivial composites,
+        // and empty disable-autobind.
+        let err = handle_compile(
+            Some(trivial_path.clone()),
+            vec![],
+            false,
+            true,
+            true,
+            Some(out_path.clone()),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("[E502]"), "Unexpected error: {err}");
+
+        let err = handle_compile(
+            Some(trivial_composite_path),
+            vec![],
+            false,
+            true,
+            true,
+            Some(out_path.clone()),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("[E502]"), "Unexpected error: {err}");
+
+        let err = handle_compile(None, vec![], true, true, true, Some(out_path.clone()), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("[E502]"), "Unexpected error: {err}");
+
+        // compile --check-nontrivial-for-test accepts non-trivial rules.
+        handle_compile(
+            Some(nontrivial_path.clone()),
+            vec![],
+            false,
+            true,
+            true,
+            Some(out_path.clone()),
+            None,
+        )
+        .unwrap();
+
+        // test --lint --lint-only rejects trivial rules and creates stamp for non-trivial rules.
+        let err = handle_command(Command::Test {
+            options: SharedOptions {
+                include: vec![],
+                include_file: None,
+                input: Some(trivial_path),
+                lint: true,
+            },
+            test_spec: None,
+            lint_only: true,
+            stamp: Some(stamp_path.clone()),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("[E502]"), "Unexpected error: {err}");
+        assert!(!stamp_path.exists());
+
+        handle_command(Command::Test {
+            options: SharedOptions {
+                include: vec![],
+                include_file: None,
+                input: Some(nontrivial_path),
+                lint: true,
+            },
+            test_spec: None,
+            lint_only: true,
+            stamp: Some(stamp_path.clone()),
+        })
+        .unwrap();
+        assert!(stamp_path.exists());
     }
 }

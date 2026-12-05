@@ -127,8 +127,31 @@ template("bind_host_test") {
   if (is_host) {
     response_file_target = "_${target_name}_response_file"
     response_file = "${target_gen_dir}/${target_name}.rsp"
+    lint_target = "_${target_name}_lint"
+    lint_stamp = "${target_gen_dir}/${target_name}.lint.stamp"
     test_data_dir = "${root_out_dir}/test_data/bind-tests/${target_name}"
     test_data_target = "_${target_name}_test_data"
+
+    compiled_action(lint_target) {
+      visibility = [ ":*" ]
+      testonly = true
+      tool = "//tools/bindc:bin"
+      tool_output_name = "bindc"
+      mnemonic = "BINDC_LINT_TEST"
+      sources = [ invoker.rules ]
+      outputs = [ lint_stamp ]
+      args = [
+        "test",
+        "--lint",
+        "--lint-only",
+        "--stamp",
+        rebase_path(lint_stamp, root_build_dir),
+        rebase_path(invoker.rules, root_build_dir),
+      ]
+      if (defined(invoker.deps)) {
+        deps = invoker.deps
+      }
+    }
 
     generated_file(response_file_target) {
       visibility = [ ":*" ]
@@ -179,6 +202,7 @@ template("bind_host_test") {
                     root_build_dir),
       ]
       deps = [
+        ":${lint_target}",
         ":${response_file_target}",
         ":${test_data_target}",
         "//tools/bindc:bin($host_toolchain)",
@@ -281,6 +305,11 @@ template("bind_test") {
 #     TODO(https://fxbug.dev/42119701): Eventually this option should be removed when we can define this
 #     configuration in the driver's component manifest.
 #
+#   check_nontrivial_for_test (optional)
+#     [bool]: If true, fail compilation if the bind rules are trivial (only unconditional `==`,
+#     `accept`, or standalone `true;`/`false;`, without `if`/`else` or `!=`) and therefore
+#     disallowed from having a bind test. Defaults to false.
+#
 #   applicable_licenses, testonly, visibility
 #     Forwarded from invoker.
 #
@@ -340,6 +369,10 @@ template("bindc") {
     if (defined(invoker.disable_autobind) && invoker.disable_autobind) {
       args += [ "--disable-autobind" ]
     }
+    if (defined(invoker.check_nontrivial_for_test) &&
+        invoker.check_nontrivial_for_test) {
+      args += [ "--check-nontrivial-for-test" ]
+    }
     if (defined(invoker.rules)) {
       args += [ rebase_path(invoker.rules, root_build_dir) ]
     }
@@ -393,6 +426,8 @@ template("bindc") {
 #     [path]: Path to a test specification. If this parameter is set then the template will
 #     create an additional bind_test target with the name "${target_name}_test". This allows you
 #     to define tests without specifying the bind library dependencies and rules file twice.
+#     Disallowed for trivial bind rules that consist solely of unconditional `==`, `accept`, or
+#     standalone `true;`/`false;` statements (without `if`/`else` or `!=`).
 #
 #   disable_autobind (optional)
 #     [bool]: Configure the bind compiler to disable autobind, so that the driver must be bound on
@@ -452,6 +487,7 @@ template("driver_bind_rules") {
                              "visibility",
                            ])
     disable_autobind = _disable_autobind
+    check_nontrivial_for_test = defined(invoker.tests)
     if (_invoker_rules != "") {
       rules = _invoker_rules
     }
