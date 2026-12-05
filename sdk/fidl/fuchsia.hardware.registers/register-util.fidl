@@ -6,6 +6,33 @@ library fuchsia.hardware.registers;
 
 using zx;
 
+/// A contiguous range of registers and the bit mask granted to a
+/// [`fuchsia.hardware.registers/Device`] at each register in that range.
+///
+/// Every entry returned by [`fuchsia.hardware.registers/Device.GetMasks`] sets `offset`, `mask`,
+/// and `count`, with `count` > 0 and `offset` aligned to the register byte width indicated by
+/// `mask`.
+type RegisterMask = table {
+    /// Offset from base of MMIO to the beginning of the register range.
+    /// Required.
+    1: offset uint64;
+    /// Mask of bits accessible to this `Device` at each register in the range.
+    /// Required.
+    2: mask Mask;
+    /// Number of consecutive registers in the range that share this `mask`. Most entries cover a
+    /// single register (`count` = 1); counts greater than 1 primarily represent contiguous blocks
+    /// of registers where a client owns the full register width across the block.
+    /// Required; must be > 0.
+    3: count uint32;
+};
+
+/// Provides bit-masked access to an assigned subset of registers within a shared MMIO region.
+///
+/// The registers driver configures each `Device` instance from a
+/// [`fuchsia.hardware.registers/RegistersMetadataEntry`], which grants that `Device` access to
+/// specific bit masks across one or more register ranges. `ReadRegister*` and `WriteRegister*`
+/// only permit accesses where `offset` falls within a granted range and every bit in the requested
+/// `mask` is set in the mask granted at that offset.
 closed protocol Device {
     /// Reads from the register from the specified MMIO offset in register width equal to 8, 16, 32, and
     /// 64 bit variants.
@@ -68,6 +95,15 @@ closed protocol Device {
         mask uint64;
         value uint64;
     }) -> () error zx.Status;
+
+    /// Returns the run-length encoded register masks granted to this `Device`, ordered by
+    /// ascending `offset`. Returned entries share the same [`fuchsia.hardware.registers/Mask`]
+    /// register width and cover non-overlapping [`offset`, `offset` + `count` * width) register
+    /// ranges, so each register offset appears in at most one entry for this `Device`. No
+    /// non-overlap guarantee is made across separate `Device` instances.
+    strict GetMasks() -> (struct {
+        masks vector<RegisterMask>:MAX;
+    }) error zx.Status;
 };
 
 service Service {

@@ -6,6 +6,8 @@
 
 #include <lib/async-loop/cpp/loop.h>
 
+#include <span>
+
 #include <zxtest/zxtest.h>
 
 namespace mock_registers {
@@ -138,5 +140,267 @@ TEST_F(MockRegistersTest, WriteTest) {
   EXPECT_TRUE(res5.ok());
   EXPECT_TRUE(res5->is_ok());
 }
+
+namespace {
+
+template <typename T>
+struct ExpectedMask {
+  uint64_t offset;
+  T mask;
+  uint32_t count;
+};
+
+template <typename T>
+void ExpectMasks(const fidl::WireSyncClient<fuchsia_hardware_registers::Device>& client,
+                 std::span<const ExpectedMask<T>> expected) {
+  auto result = client->GetMasks();
+  ASSERT_TRUE(result.ok());
+  ASSERT_TRUE(result->is_ok());
+
+  const auto& masks = result->value()->masks;
+  ASSERT_EQ(expected.size(), masks.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    ASSERT_TRUE(masks[i].has_offset(), "width=%zu idx=%zu", sizeof(T), i);
+    EXPECT_EQ(expected[i].offset, masks[i].offset(), "width=%zu idx=%zu", sizeof(T), i);
+    ASSERT_TRUE(masks[i].has_count(), "width=%zu idx=%zu", sizeof(T), i);
+    EXPECT_EQ(expected[i].count, masks[i].count(), "width=%zu idx=%zu", sizeof(T), i);
+    ASSERT_TRUE(masks[i].has_mask(), "width=%zu idx=%zu", sizeof(T), i);
+    if constexpr (std::is_same_v<T, uint8_t>) {
+      ASSERT_TRUE(masks[i].mask().is_r8(), "width=%zu idx=%zu", sizeof(T), i);
+      EXPECT_EQ(expected[i].mask, masks[i].mask().r8(), "width=%zu idx=%zu", sizeof(T), i);
+    } else if constexpr (std::is_same_v<T, uint16_t>) {
+      ASSERT_TRUE(masks[i].mask().is_r16(), "width=%zu idx=%zu", sizeof(T), i);
+      EXPECT_EQ(expected[i].mask, masks[i].mask().r16(), "width=%zu idx=%zu", sizeof(T), i);
+    } else if constexpr (std::is_same_v<T, uint32_t>) {
+      ASSERT_TRUE(masks[i].mask().is_r32(), "width=%zu idx=%zu", sizeof(T), i);
+      EXPECT_EQ(expected[i].mask, masks[i].mask().r32(), "width=%zu idx=%zu", sizeof(T), i);
+    } else if constexpr (std::is_same_v<T, uint64_t>) {
+      ASSERT_TRUE(masks[i].mask().is_r64(), "width=%zu idx=%zu", sizeof(T), i);
+      EXPECT_EQ(expected[i].mask, masks[i].mask().r64(), "width=%zu idx=%zu", sizeof(T), i);
+    }
+  }
+}
+
+struct IsolatedMock {
+  IsolatedMock() {
+    loop.StartThread();
+    auto [client_end, server_end] = fidl::Endpoints<fuchsia_hardware_registers::Device>::Create();
+    mock.Init(std::move(server_end));
+    client.Bind(std::move(client_end));
+  }
+
+  ~IsolatedMock() { loop.Shutdown(); }
+
+  async::Loop loop{&kAsyncLoopConfigNeverAttachToThread};
+  MockRegisters mock{loop.dispatcher()};
+  fidl::WireSyncClient<fuchsia_hardware_registers::Device> client;
+};
+
+template <typename T>
+void VerifyGetMasksForWidth() {
+  constexpr T kMask = static_cast<T>(0xFEDC'BA98'7654'3210ULL);
+  constexpr uint64_t kOffset = 2 * sizeof(T);
+  constexpr uint32_t kCount = 3;
+
+  IsolatedMock env;
+  env.mock.SetMask<T>(kOffset, kMask, kCount);
+
+  const ExpectedMask<T> kExpected[] = {
+      {.offset = kOffset, .mask = kMask, .count = kCount},
+  };
+  ASSERT_NO_FATAL_FAILURE(ExpectMasks<T>(env.client, kExpected));
+}
+
+template <typename WrongT>
+void ExpectMismatchedWidthRejected(
+    const fidl::WireSyncClient<fuchsia_hardware_registers::Device>& client, uint64_t offset,
+    uint64_t mask, uint64_t value) {
+  if constexpr (std::is_same_v<WrongT, uint8_t>) {
+    auto r = client->ReadRegister8(offset, static_cast<uint8_t>(mask));
+    ASSERT_TRUE(r.ok());
+    ASSERT_TRUE(r->is_error());
+    EXPECT_EQ(r->error_value(), ZX_ERR_NOT_SUPPORTED);
+
+    auto w =
+        client->WriteRegister8(offset, static_cast<uint8_t>(mask), static_cast<uint8_t>(value));
+    ASSERT_TRUE(w.ok());
+    ASSERT_TRUE(w->is_error());
+    EXPECT_EQ(w->error_value(), ZX_ERR_NOT_SUPPORTED);
+  } else if constexpr (std::is_same_v<WrongT, uint16_t>) {
+    auto r = client->ReadRegister16(offset, static_cast<uint16_t>(mask));
+    ASSERT_TRUE(r.ok());
+    ASSERT_TRUE(r->is_error());
+    EXPECT_EQ(r->error_value(), ZX_ERR_NOT_SUPPORTED);
+
+    auto w =
+        client->WriteRegister16(offset, static_cast<uint16_t>(mask), static_cast<uint16_t>(value));
+    ASSERT_TRUE(w.ok());
+    ASSERT_TRUE(w->is_error());
+    EXPECT_EQ(w->error_value(), ZX_ERR_NOT_SUPPORTED);
+  } else if constexpr (std::is_same_v<WrongT, uint32_t>) {
+    auto r = client->ReadRegister32(offset, static_cast<uint32_t>(mask));
+    ASSERT_TRUE(r.ok());
+    ASSERT_TRUE(r->is_error());
+    EXPECT_EQ(r->error_value(), ZX_ERR_NOT_SUPPORTED);
+
+    auto w =
+        client->WriteRegister32(offset, static_cast<uint32_t>(mask), static_cast<uint32_t>(value));
+    ASSERT_TRUE(w.ok());
+    ASSERT_TRUE(w->is_error());
+    EXPECT_EQ(w->error_value(), ZX_ERR_NOT_SUPPORTED);
+  } else if constexpr (std::is_same_v<WrongT, uint64_t>) {
+    auto r = client->ReadRegister64(offset, mask);
+    ASSERT_TRUE(r.ok());
+    ASSERT_TRUE(r->is_error());
+    EXPECT_EQ(r->error_value(), ZX_ERR_NOT_SUPPORTED);
+
+    auto w = client->WriteRegister64(offset, mask, value);
+    ASSERT_TRUE(w.ok());
+    ASSERT_TRUE(w->is_error());
+    EXPECT_EQ(w->error_value(), ZX_ERR_NOT_SUPPORTED);
+  }
+}
+
+template <typename T>
+void ExpectMatchingWidthSucceeded(
+    const fidl::WireSyncClient<fuchsia_hardware_registers::Device>& client, uint64_t offset, T mask,
+    T value) {
+  if constexpr (std::is_same_v<T, uint8_t>) {
+    auto r = client->ReadRegister8(offset, mask);
+    ASSERT_TRUE(r.ok());
+    ASSERT_TRUE(r->is_ok());
+    EXPECT_EQ(r->value()->value, value);
+
+    auto w = client->WriteRegister8(offset, mask, value);
+    ASSERT_TRUE(w.ok());
+    ASSERT_TRUE(w->is_ok());
+  } else if constexpr (std::is_same_v<T, uint16_t>) {
+    auto r = client->ReadRegister16(offset, mask);
+    ASSERT_TRUE(r.ok());
+    ASSERT_TRUE(r->is_ok());
+    EXPECT_EQ(r->value()->value, value);
+
+    auto w = client->WriteRegister16(offset, mask, value);
+    ASSERT_TRUE(w.ok());
+    ASSERT_TRUE(w->is_ok());
+  } else if constexpr (std::is_same_v<T, uint32_t>) {
+    auto r = client->ReadRegister32(offset, mask);
+    ASSERT_TRUE(r.ok());
+    ASSERT_TRUE(r->is_ok());
+    EXPECT_EQ(r->value()->value, value);
+
+    auto w = client->WriteRegister32(offset, mask, value);
+    ASSERT_TRUE(w.ok());
+    ASSERT_TRUE(w->is_ok());
+  } else if constexpr (std::is_same_v<T, uint64_t>) {
+    auto r = client->ReadRegister64(offset, mask);
+    ASSERT_TRUE(r.ok());
+    ASSERT_TRUE(r->is_ok());
+    EXPECT_EQ(r->value()->value, value);
+
+    auto w = client->WriteRegister64(offset, mask, value);
+    ASSERT_TRUE(w.ok());
+    ASSERT_TRUE(w->is_ok());
+  }
+}
+
+template <typename T>
+void VerifyWidthIsolation() {
+  constexpr T kMask = static_cast<T>(0xFEDC'BA98'7654'3210ULL);
+  constexpr T kValue = static_cast<T>(0xCAFE'BABE'DEAD'BEEFULL);
+  constexpr uint64_t kOffset = 0x00;
+
+  IsolatedMock env;
+  env.mock.ExpectRead<T>(kOffset, kMask, kValue);
+  env.mock.ExpectWrite<T>(kOffset, kMask, kValue);
+
+  if constexpr (!std::is_same_v<T, uint8_t>) {
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectMismatchedWidthRejected<uint8_t>(env.client, kOffset, kMask, kValue));
+  }
+  if constexpr (!std::is_same_v<T, uint16_t>) {
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectMismatchedWidthRejected<uint16_t>(env.client, kOffset, kMask, kValue));
+  }
+  if constexpr (!std::is_same_v<T, uint32_t>) {
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectMismatchedWidthRejected<uint32_t>(env.client, kOffset, kMask, kValue));
+  }
+  if constexpr (!std::is_same_v<T, uint64_t>) {
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectMismatchedWidthRejected<uint64_t>(env.client, kOffset, kMask, kValue));
+  }
+
+  // Queue must still contain T's expectation.
+  EXPECT_EQ(ZX_ERR_INTERNAL, env.mock.VerifyAll());
+
+  // Consume T's read & write.
+  ASSERT_NO_FATAL_FAILURE(ExpectMatchingWidthSucceeded<T>(env.client, kOffset, kMask, kValue));
+
+  EXPECT_OK(env.mock.VerifyAll());
+}
+
+TEST(MockRegistersGetMasksTest, ReturnsTypedMaskForEachWidth) {
+  ASSERT_NO_FATAL_FAILURE(VerifyGetMasksForWidth<uint8_t>());
+  ASSERT_NO_FATAL_FAILURE(VerifyGetMasksForWidth<uint16_t>());
+  ASSERT_NO_FATAL_FAILURE(VerifyGetMasksForWidth<uint32_t>());
+  ASSERT_NO_FATAL_FAILURE(VerifyGetMasksForWidth<uint64_t>());
+}
+
+TEST_F(MockRegistersTest, GetMasksSortsOffsetsAndDefaultsCountToOne) {
+  registers_->SetMask<uint32_t>(0x20, 0xFFFF'0000);
+  registers_->SetMask<uint32_t>(0x08, 0x0000'FFFF, 3);
+
+  const ExpectedMask<uint32_t> kExpected[] = {
+      {.offset = 0x08, .mask = 0x0000'FFFF, .count = 3},
+      {.offset = 0x20, .mask = 0xFFFF'0000, .count = 1},
+  };
+  ASSERT_NO_FATAL_FAILURE(ExpectMasks<uint32_t>(client_, kExpected));
+}
+
+TEST(MockRegistersWidthQueueTest, MismatchedWidthCallsFailWithoutConsumingQueuedExpectation) {
+  ASSERT_NO_FATAL_FAILURE(VerifyWidthIsolation<uint8_t>());
+  ASSERT_NO_FATAL_FAILURE(VerifyWidthIsolation<uint16_t>());
+  ASSERT_NO_FATAL_FAILURE(VerifyWidthIsolation<uint32_t>());
+  ASSERT_NO_FATAL_FAILURE(VerifyWidthIsolation<uint64_t>());
+}
+
+TEST_F(MockRegistersTest, SixtyFourBitExpectationsPreserveUpper32Bits) {
+  constexpr uint64_t kOffset = 0x00;
+  constexpr uint64_t kMask = 0xFEDC'BA98'7654'3210ULL;
+  constexpr uint64_t kValue = 0xCAFE'BABE'DEAD'BEEFULL;
+
+  // Queue two 64-bit reads and two 64-bit writes.
+  registers_->ExpectRead<uint64_t>(kOffset, kMask, kValue);
+  registers_->ExpectRead<uint64_t>(kOffset, kMask, kValue);
+  registers_->ExpectWrite<uint64_t>(kOffset, kMask, kValue);
+  registers_->ExpectWrite<uint64_t>(kOffset, kMask, kValue);
+
+  // Calls with upper 32 bits zeroed fail with ZX_ERR_INVALID_ARGS, consuming the first expectation.
+  auto r_mismatch = client_->ReadRegister64(kOffset, 0x0000'0000'7654'3210ULL);
+  ASSERT_TRUE(r_mismatch.ok());
+  ASSERT_TRUE(r_mismatch->is_error());
+  EXPECT_EQ(r_mismatch->error_value(), ZX_ERR_INVALID_ARGS);
+
+  auto w_mismatch =
+      client_->WriteRegister64(kOffset, 0x0000'0000'7654'3210ULL, 0x0000'0000'DEAD'BEEFULL);
+  ASSERT_TRUE(w_mismatch.ok());
+  ASSERT_TRUE(w_mismatch->is_error());
+  EXPECT_EQ(w_mismatch->error_value(), ZX_ERR_INVALID_ARGS);
+
+  // Calls with full 64-bit mask and value succeed, consuming the second expectation.
+  auto r_match = client_->ReadRegister64(kOffset, kMask);
+  ASSERT_TRUE(r_match.ok());
+  ASSERT_TRUE(r_match->is_ok());
+  EXPECT_EQ(r_match->value()->value, kValue);
+
+  auto w_match = client_->WriteRegister64(kOffset, kMask, kValue);
+  ASSERT_TRUE(w_match.ok());
+  ASSERT_TRUE(w_match->is_ok());
+
+  EXPECT_OK(registers_->VerifyAll());
+}
+
+}  // namespace
 
 }  // namespace mock_registers

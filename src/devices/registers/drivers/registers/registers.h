@@ -15,6 +15,9 @@
 #include <list>
 #include <map>
 #include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include <fbl/auto_lock.h>
 
@@ -116,6 +119,29 @@ class Register : public fidl::WireServer<fuchsia_hardware_registers::Device> {
   void WriteRegister64(WriteRegister64RequestView request,
                        WriteRegister64Completer::Sync& completer) override {
     WriteRegister(request->offset, request->mask, request->value, completer);
+  }
+  void GetMasks(GetMasksCompleter::Sync& completer) override {
+    fidl::Arena arena;
+    fidl::VectorView<fuchsia_hardware_registers::wire::RegisterMask> masks(arena, masks_.size());
+    size_t i = 0;
+    for (const auto& [offset, mask_and_count] : masks_) {
+      fuchsia_hardware_registers::wire::Mask wire_mask;
+      if constexpr (std::is_same_v<T, uint8_t>) {
+        wire_mask = fuchsia_hardware_registers::wire::Mask::WithR8(mask_and_count.first);
+      } else if constexpr (std::is_same_v<T, uint16_t>) {
+        wire_mask = fuchsia_hardware_registers::wire::Mask::WithR16(mask_and_count.first);
+      } else if constexpr (std::is_same_v<T, uint32_t>) {
+        wire_mask = fuchsia_hardware_registers::wire::Mask::WithR32(mask_and_count.first);
+      } else if constexpr (std::is_same_v<T, uint64_t>) {
+        wire_mask = fuchsia_hardware_registers::wire::Mask::WithR64(arena, mask_and_count.first);
+      }
+      masks[i++] = fuchsia_hardware_registers::wire::RegisterMask::Builder(arena)
+                       .offset(offset)
+                       .mask(wire_mask)
+                       .count(mask_and_count.second)
+                       .Build();
+    }
+    completer.ReplySuccess(masks);
   }
 
   template <typename Ty, typename Completer>

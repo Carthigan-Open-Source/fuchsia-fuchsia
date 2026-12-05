@@ -7,6 +7,7 @@
 
 #include <fidl/fuchsia.hardware.registers/cpp/wire.h>
 
+#include <cstdint>
 #include <map>
 #include <queue>
 
@@ -41,6 +42,27 @@ class MockRegisters : public fidl::WireServer<fuchsia_hardware_registers::Device
     static_assert(std::is_same_v<T, uint8_t> || std::is_same_v<T, uint16_t> ||
                   std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t>);
     GetExpectWrite<T>()[offset].push(std::pair<T, T>(mask, value));
+  }
+
+  template <typename T>
+  void SetMask(uint64_t offset, T mask, uint32_t count = 1) {
+    static_assert(std::is_same_v<T, uint8_t> || std::is_same_v<T, uint16_t> ||
+                  std::is_same_v<T, uint32_t> || std::is_same_v<T, uint64_t>);
+    fuchsia_hardware_registers::wire::Mask::Tag tag;
+    if constexpr (std::is_same_v<T, uint8_t>) {
+      tag = fuchsia_hardware_registers::wire::Mask::Tag::kR8;
+    } else if constexpr (std::is_same_v<T, uint16_t>) {
+      tag = fuchsia_hardware_registers::wire::Mask::Tag::kR16;
+    } else if constexpr (std::is_same_v<T, uint32_t>) {
+      tag = fuchsia_hardware_registers::wire::Mask::Tag::kR32;
+    } else if constexpr (std::is_same_v<T, uint64_t>) {
+      tag = fuchsia_hardware_registers::wire::Mask::Tag::kR64;
+    }
+    masks_[offset] = ConfiguredMask{
+        .tag = tag,
+        .mask = static_cast<uint64_t>(mask),
+        .count = count,
+    };
   }
 
   inline zx_status_t VerifyAll();
@@ -79,6 +101,37 @@ class MockRegisters : public fidl::WireServer<fuchsia_hardware_registers::Device
                        WriteRegister64Completer::Sync& completer) override {
     WriteRegister(request->offset, request->mask, request->value, completer);
   }
+  void GetMasks(GetMasksCompleter::Sync& completer) override {
+    fidl::Arena arena;
+    fidl::VectorView<fuchsia_hardware_registers::wire::RegisterMask> masks(arena, masks_.size());
+    size_t i = 0;
+    for (const auto& [offset, entry] : masks_) {
+      fuchsia_hardware_registers::wire::Mask wire_mask;
+      switch (entry.tag) {
+        case fuchsia_hardware_registers::wire::Mask::Tag::kR8:
+          wire_mask =
+              fuchsia_hardware_registers::wire::Mask::WithR8(static_cast<uint8_t>(entry.mask));
+          break;
+        case fuchsia_hardware_registers::wire::Mask::Tag::kR16:
+          wire_mask =
+              fuchsia_hardware_registers::wire::Mask::WithR16(static_cast<uint16_t>(entry.mask));
+          break;
+        case fuchsia_hardware_registers::wire::Mask::Tag::kR32:
+          wire_mask =
+              fuchsia_hardware_registers::wire::Mask::WithR32(static_cast<uint32_t>(entry.mask));
+          break;
+        case fuchsia_hardware_registers::wire::Mask::Tag::kR64:
+          wire_mask = fuchsia_hardware_registers::wire::Mask::WithR64(arena, entry.mask);
+          break;
+      }
+      masks[i++] = fuchsia_hardware_registers::wire::RegisterMask::Builder(arena)
+                       .offset(offset)
+                       .mask(wire_mask)
+                       .count(entry.count)
+                       .Build();
+    }
+    completer.ReplySuccess(masks);
+  }
 
   // Helper functions for FIDL
   template <typename T, typename Completer>
@@ -116,32 +169,40 @@ class MockRegisters : public fidl::WireServer<fuchsia_hardware_registers::Device
   // Helper functions to get queues.
   template <typename T>
   auto& GetExpectRead() {
-    if constexpr (!std::is_same_v<T, uint64_t>) {
+    if constexpr (std::is_same_v<T, uint64_t>) {
       return expect_read64;
-    } else if constexpr (!std::is_same_v<T, uint32_t>) {
+    } else if constexpr (std::is_same_v<T, uint32_t>) {
       return expect_read32;
-    } else if constexpr (!std::is_same_v<T, uint16_t>) {
+    } else if constexpr (std::is_same_v<T, uint16_t>) {
       return expect_read16;
-    } else if constexpr (!std::is_same_v<T, uint8_t>) {
+    } else if constexpr (std::is_same_v<T, uint8_t>) {
       return expect_read8;
     }
   }
 
   template <typename T>
   auto& GetExpectWrite() {
-    if constexpr (!std::is_same_v<T, uint64_t>) {
+    if constexpr (std::is_same_v<T, uint64_t>) {
       return expect_write64;
-    } else if constexpr (!std::is_same_v<T, uint32_t>) {
+    } else if constexpr (std::is_same_v<T, uint32_t>) {
       return expect_write32;
-    } else if constexpr (!std::is_same_v<T, uint16_t>) {
+    } else if constexpr (std::is_same_v<T, uint16_t>) {
       return expect_write16;
-    } else if constexpr (!std::is_same_v<T, uint8_t>) {
+    } else if constexpr (std::is_same_v<T, uint8_t>) {
       return expect_write8;
     }
   }
 
+  struct ConfiguredMask {
+    fuchsia_hardware_registers::wire::Mask::Tag tag;
+    uint64_t mask;
+    uint32_t count;
+  };
+
   async_dispatcher_t* dispatcher_;
   fidl::ServerBindingGroup<fuchsia_hardware_registers::Device> binding_group_;
+
+  std::map<uint64_t, ConfiguredMask> masks_;
 
   std::map<uint64_t, std::queue<std::pair<uint8_t, uint8_t>>> expect_read8;
   std::map<uint64_t, std::queue<std::pair<uint16_t, uint16_t>>> expect_read16;

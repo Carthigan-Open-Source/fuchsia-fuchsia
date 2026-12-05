@@ -9,7 +9,10 @@
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
 
+#include <algorithm>
+#include <limits>
 #include <string>
+#include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <fbl/auto_lock.h>
@@ -40,65 +43,110 @@ uint64_t GetMask(const fuchsia_hardware_registers::Mask& mask) {
   return static_cast<uint64_t>(mask.r64().value());
 }
 
-template <typename T>
-zx::result<> CheckOverlappingBits(const fuchsia_hardware_registers::Metadata& metadata,
-                                  const std::map<uint32_t, std::shared_ptr<MmioInfo>>& mmios) {
-  std::map<uint32_t, std::map<size_t, T>> overlap;
-  for (const auto& reg : metadata.registers().value()) {
-    if (!reg.name().has_value() || !reg.mmio_id().has_value() || !reg.masks().has_value()) {
-      // Doesn't have to have all Register IDs.
-      continue;
-    }
+zx::result<> ValidateMaskEntry(const fuchsia_hardware_registers::MaskEntry& mask,
+                               fuchsia_hardware_registers::Mask::Tag expected_tag, size_t reg_index,
+                               size_t mask_index) {
+  const size_t reg_size = SWITCH_BY_TAG(expected_tag, GetSize);
+  if (!mask.mask().has_value()) {
+    fdf::error("Mask {} of register {} missing mask field", mask_index, reg_index);
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  if (!mask.mmio_offset().has_value()) {
+    fdf::error("Mask {} of register {} missing mmio_offset field", mask_index, reg_index);
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  if (!mask.count().has_value()) {
+    fdf::error("Mask {} of register {} missing count field", mask_index, reg_index);
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
 
-    auto mmio_id = reg.mmio_id().value();
-    if (!mmios.contains(mmio_id)) {
-      fdf::error("Invalid MMIO ID {} for Register {}", mmio_id, reg.name().value().c_str());
-      return zx::error(ZX_ERR_INTERNAL);
-    }
+  if (mask.count().value() == 0) {
+    fdf::error("Invalid mask count 0.");
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
 
-    for (const auto& m : reg.masks().value()) {
-      auto mmio_offset = m.mmio_offset().value();
-      if (mmio_offset / sizeof(T) >= mmios.at(mmio_id)->locks_.size()) {
-        fdf::error("Invalid offset");
-        return zx::error(ZX_ERR_INTERNAL);
-      }
+  if (mask.mask().value().Which() != expected_tag) {
+    fdf::error("Width of registers don't match up.");
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
 
-      if (!m.mask().has_value()) {
-        fdf::error("Makse missing mask property");
-        return zx::error(ZX_ERR_INVALID_ARGS);
-      }
+  const uint64_t offset = mask.mmio_offset().value();
+  if (offset % reg_size != 0) {
+    fdf::error("Mask with offset 0x{:x} is not aligned", offset);
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
 
-      if (!m.overlap_check_on()) {
-        continue;
-      }
+  const uint32_t count = mask.count().value();
+  const uint64_t byte_len = static_cast<uint64_t>(count) * reg_size;
+  if (offset > std::numeric_limits<uint64_t>::max() - byte_len) {
+    fdf::error("Mask offset 0x{:x} and count {} overflow", offset, count);
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
 
-      if (overlap.find(mmio_id) == overlap.end()) {
-        overlap[mmio_id] = {};
-      }
+  return zx::ok();
+}
 
-      for (int i = 0; i < m.count(); i++) {
-        auto idx = mmio_offset / sizeof(T) + i;
-        if (overlap[mmio_id].find(idx) == overlap[mmio_id].end()) {
-          overlap[mmio_id][idx] = 0;
-        }
+zx::result<> ValidateNoOverlappingMaskRanges(
+    const std::vector<fuchsia_hardware_registers::MaskEntry>& masks,
+    fuchsia_hardware_registers::Mask::Tag tag, size_t reg_index) {
+  const size_t reg_size = SWITCH_BY_TAG(tag, GetSize);
+  std::vector<std::pair<uint64_t, uint64_t>> ranges;
+  ranges.reserve(masks.size());
 
-        auto& bits = overlap[mmio_id][idx];
-        auto mask = GetMask<T>(m.mask().value());
-        if (bits & mask) {
-          fdf::error("Overlapping bits in MMIO ID {}, Register No. {}, Bit mask 0x{:x}", mmio_id,
-                     idx, static_cast<uint64_t>(bits & mask));
-          return zx::error(ZX_ERR_INTERNAL);
-        }
-        bits |= mask;
-      }
+  for (const auto& mask : masks) {
+    const uint64_t offset = mask.mmio_offset().value();
+    const uint32_t count = mask.count().value();
+    const uint64_t byte_len = static_cast<uint64_t>(count) * reg_size;
+    ranges.emplace_back(offset, offset + byte_len);
+  }
+
+  std::sort(ranges.begin(), ranges.end());
+  for (size_t j = 1; j < ranges.size(); ++j) {
+    if (ranges[j].first < ranges[j - 1].second) {
+      fdf::error("Overlapping mask ranges in register {}: [0x{:x}, 0x{:x}) and [0x{:x}, 0x{:x})",
+                 reg_index, ranges[j - 1].first, ranges[j - 1].second, ranges[j].first,
+                 ranges[j].second);
+      return zx::error(ZX_ERR_INVALID_ARGS);
     }
   }
 
   return zx::ok();
 }
 
-zx::result<> ValidateMetadata(const fuchsia_hardware_registers::Metadata& metadata,
-                              const std::map<uint32_t, std::shared_ptr<MmioInfo>>& mmios) {
+zx::result<> ValidateRegisterEntry(const fuchsia_hardware_registers::RegistersMetadataEntry& reg,
+                                   fuchsia_hardware_registers::Mask::Tag expected_tag,
+                                   size_t reg_index) {
+  if (!reg.name().has_value()) {
+    fdf::error("Register {} missing name field", reg_index);
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  if (!reg.mmio_id().has_value()) {
+    fdf::error("Register {} missing mmio_id field", reg_index);
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  if (!reg.masks().has_value()) {
+    fdf::error("Register {} missing masks field", reg_index);
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+
+  const auto& masks = reg.masks().value();
+  if (masks.empty()) {
+    fdf::error("Register {} has no masks", reg_index);
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+
+  for (size_t mask_index = 0; mask_index < masks.size(); ++mask_index) {
+    zx::result<> status = ValidateMaskEntry(masks[mask_index], expected_tag, reg_index, mask_index);
+    if (status.is_error()) {
+      return status;
+    }
+  }
+
+  return ValidateNoOverlappingMaskRanges(masks, expected_tag, reg_index);
+}
+
+zx::result<fuchsia_hardware_registers::Mask::Tag> ValidateMetadata(
+    const fuchsia_hardware_registers::Metadata& metadata) {
   if (!metadata.registers().has_value()) {
     fdf::error("Metadata missing registers field");
     return zx::error(ZX_ERR_INVALID_ARGS);
@@ -109,66 +157,80 @@ zx::result<> ValidateMetadata(const fuchsia_hardware_registers::Metadata& metada
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
 
-  bool begin = true;
-  fuchsia_hardware_registers::Mask::Tag tag = fuchsia_hardware_registers::Mask::Tag::kR32;
+  if (!registers[0].masks().has_value() || registers[0].masks().value().empty()) {
+    fdf::error("First register missing masks or masks list is empty");
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  if (!registers[0].masks().value()[0].mask().has_value()) {
+    fdf::error("First mask of first register missing mask value");
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+
+  const fuchsia_hardware_registers::Mask::Tag tag =
+      registers[0].masks().value()[0].mask().value().Which();
+
   for (size_t i = 0; i < registers.size(); ++i) {
-    const auto& reg = registers[i];
-    if (!reg.name().has_value()) {
-      fdf::error("Register {} missing name field", i);
-      return zx::error(ZX_ERR_INVALID_ARGS);
+    zx::result<> status = ValidateRegisterEntry(registers[i], tag, i);
+    if (status.is_error()) {
+      return status.take_error();
     }
-    if (!reg.mmio_id().has_value()) {
-      fdf::error("Register {} missing mmio_id field", i);
-      return zx::error(ZX_ERR_INVALID_ARGS);
-    }
-    if (!reg.masks().has_value()) {
-      fdf::error("Register {} missing masks field", i);
-      return zx::error(ZX_ERR_INVALID_ARGS);
-    }
+  }
 
-    const auto& masks = reg.masks().value();
-    if (masks.empty()) {
-      fdf::error("Register {} has no masks", i);
-      return zx::error(ZX_ERR_INVALID_ARGS);
-    }
+  return zx::ok(tag);
+}
 
-    if (begin) {
-      if (!masks.begin()->mask().has_value()) {
-        fdf::error("First mask of first register missing mask value");
-        return zx::error(ZX_ERR_INVALID_ARGS);
-      }
-      tag = masks.begin()->mask().value().Which();
-      begin = false;
+zx::result<> ValidateMmioBounds(const fuchsia_hardware_registers::Metadata& metadata,
+                                fuchsia_hardware_registers::Mask::Tag tag,
+                                const std::map<uint32_t, std::shared_ptr<MmioInfo>>& mmios) {
+  const size_t reg_size = SWITCH_BY_TAG(tag, GetSize);
+  for (const auto& reg : metadata.registers().value()) {
+    const uint32_t mmio_id = reg.mmio_id().value();
+    auto mmio_it = mmios.find(mmio_id);
+    if (mmio_it == mmios.end()) {
+      fdf::error("Invalid MMIO ID {} for Register {}", mmio_id, reg.name().value().c_str());
+      return zx::error(ZX_ERR_INTERNAL);
     }
 
-    for (size_t j = 0; j < masks.size(); ++j) {
-      const auto& mask = masks[j];
-      if (!mask.mask().has_value()) {
-        fdf::error("Mask {} of register {} missing mask field", j, i);
-        return zx::error(ZX_ERR_INVALID_ARGS);
-      }
-      if (!mask.mmio_offset().has_value()) {
-        fdf::error("Mask {} of register {} missing mmio_offset field", j, i);
-        return zx::error(ZX_ERR_INVALID_ARGS);
-      }
-      if (!mask.count().has_value()) {
-        fdf::error("Mask {} of register {} missing count field", j, i);
-        return zx::error(ZX_ERR_INVALID_ARGS);
-      }
-
-      if (mask.mask().value().Which() != tag) {
-        fdf::error("Width of registers don't match up.");
-        return zx::error(ZX_ERR_INVALID_ARGS);
-      }
-
-      if (mask.mmio_offset().value() % SWITCH_BY_TAG(tag, GetSize)) {
-        fdf::error("Mask with offset 0x{:x} is not aligned", mask.mmio_offset().value());
-        return zx::error(ZX_ERR_INVALID_ARGS);
+    const size_t lock_count = mmio_it->second->locks_.size();
+    for (const auto& m : reg.masks().value()) {
+      const uint64_t start_reg = m.mmio_offset().value() / reg_size;
+      const uint32_t count = m.count().value();
+      if (start_reg >= lock_count || count > lock_count - start_reg) {
+        fdf::error("Register mask exceeds MMIO bounds in MMIO ID {}", mmio_id);
+        return zx::error(ZX_ERR_INTERNAL);
       }
     }
   }
 
-  return SWITCH_BY_TAG(tag, CheckOverlappingBits, metadata, mmios);
+  return zx::ok();
+}
+
+template <typename T>
+zx::result<> ValidateNoOverlappingBits(const fuchsia_hardware_registers::Metadata& metadata) {
+  std::map<uint32_t, std::map<size_t, T>> overlap;
+  for (const auto& reg : metadata.registers().value()) {
+    const uint32_t mmio_id = reg.mmio_id().value();
+    for (const auto& m : reg.masks().value()) {
+      if (!m.overlap_check_on().value_or(true)) {
+        continue;
+      }
+
+      const size_t start_reg = m.mmio_offset().value() / sizeof(T);
+      const T mask = GetMask<T>(m.mask().value());
+      for (uint32_t i = 0; i < m.count().value(); ++i) {
+        const size_t reg_idx = start_reg + i;
+        T& bits = overlap[mmio_id][reg_idx];
+        if ((bits & mask) != 0) {
+          fdf::error("Overlapping bits in MMIO ID {}, Register No. {}, Bit mask 0x{:x}", mmio_id,
+                     reg_idx, static_cast<uint64_t>(bits & mask));
+          return zx::error(ZX_ERR_INTERNAL);
+        }
+        bits |= mask;
+      }
+    }
+  }
+
+  return zx::ok();
 }
 
 }  // namespace
@@ -403,43 +465,42 @@ zx::result<> RegistersDevice::Start(fdf::DriverContext context) {
     }
   }
 
-  if (!metadata.registers().has_value() || metadata.registers().value().empty()) {
-    fdf::error("Metadata missing registers or registers list is empty");
-    return zx::error(ZX_ERR_INVALID_ARGS);
+  zx::result<fuchsia_hardware_registers::Mask::Tag> tag = ValidateMetadata(metadata);
+  if (tag.is_error()) {
+    fdf::error("Failed to validate metadata: {}", tag);
+    return tag.take_error();
   }
-  if (!metadata.registers().value()[0].masks().has_value() ||
-      metadata.registers().value()[0].masks().value().empty()) {
-    fdf::error("First register missing masks or masks list is empty");
-    return zx::error(ZX_ERR_INVALID_ARGS);
-  }
-  if (!metadata.registers().value()[0].masks().value()[0].mask().has_value()) {
-    fdf::error("First mask missing mask value");
-    return zx::error(ZX_ERR_INVALID_ARGS);
-  }
-
-  auto tag = metadata.registers().value()[0].masks().value()[0].mask().value().Which();
 
   // Get mmio.
   {
-    auto result = MapMmio(tag);
+    auto result = MapMmio(*tag);
     if (result.is_error()) {
       fdf::error("Failed to map MMIOs: {}", result);
       return result.take_error();
     }
   }
 
-  // Validate metadata.
+  // Bounds are checked against the mapped MMIO sizes, so this follows MapMmio.
   {
-    auto result = ValidateMetadata(metadata, mmios_);
+    auto result = ValidateMmioBounds(metadata, *tag, mmios_);
     if (result.is_error()) {
-      fdf::error("Failed to validate metadata: {}", result);
+      fdf::error("Failed to validate MMIO bounds: {}", result);
+      return result.take_error();
+    }
+  }
+
+  // Check overlapping bits across devices.
+  {
+    auto result = SWITCH_BY_TAG(*tag, ValidateNoOverlappingBits, metadata);
+    if (result.is_error()) {
+      fdf::error("Failed to check overlapping bits: {}", result);
       return result.take_error();
     }
   }
 
   // Create devices.
   for (const auto& reg : metadata.registers().value()) {
-    auto result = SWITCH_BY_TAG(tag, Create, reg);
+    auto result = SWITCH_BY_TAG(*tag, Create, reg);
     if (result.is_error()) {
       fdf::error("Failed to create device for {}: {}", reg.name().value().c_str(),
                  result.status_string());

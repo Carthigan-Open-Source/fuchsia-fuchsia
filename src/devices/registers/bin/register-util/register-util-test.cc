@@ -52,6 +52,9 @@ class PhyServer : public fidl::WireServer<fuchsia_hardware_registers::Device> {
                        WriteRegister64Completer::Sync& completer) override {
     completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
   }
+  void GetMasks(GetMasksCompleter::Sync& completer) override {
+    completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  }
   fidl::ClientEnd<fuchsia_hardware_registers::Device> TakeChannel() { return std::move(channel_); }
   uint64_t address() const { return address_; }
 
