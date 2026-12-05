@@ -47,6 +47,7 @@ fx_cc_library(
         "include/soc/aml-a5/a5-pwm.h",
         "include/soc/aml-common/aml-audio.h",
         "include/soc/aml-common/aml-audio-regs.h",
+        "include/soc/aml-common/aml-cpu-metadata.h",
         "include/soc/aml-common/aml-g12-reset.h",
         "include/soc/aml-common/aml-guid.h",
         "include/soc/aml-common/aml-loopback-audio.h",
