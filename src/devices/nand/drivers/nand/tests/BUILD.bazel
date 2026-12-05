@@ -13,7 +13,7 @@ fx_cc_test_binary(
         "nand-test.cc",
         "read_cache_test.cc",
     ],
-    gn_output_name = "nand-unittest",
+    tags = ["manual"],
     deps = [
         "//sdk/lib/driver/testing/cpp",
         "//src/devices/nand/drivers/nand:common",

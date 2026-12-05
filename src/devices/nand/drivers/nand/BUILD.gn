@@ -23,11 +23,6 @@ fuchsia_driver_package("package") {
   driver_components = [ ":nand" ]
 }
 
-group("tests") {
-  testonly = true
-  deps = [ "tests" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________

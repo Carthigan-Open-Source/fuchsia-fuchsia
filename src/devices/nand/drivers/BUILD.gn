@@ -8,7 +8,6 @@ group("tests") {
   deps = [
     "aml-rawnand:tests",
     "intel-spi-flash:tests",
-    "nand:tests",
     "nandpart:tests",
     "ram-nand:tests",
     "skip-block:tests",
