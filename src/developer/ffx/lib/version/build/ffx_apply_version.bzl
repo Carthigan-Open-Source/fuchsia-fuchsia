@@ -18,10 +18,7 @@ binary is not produced, if that's needed, it should be produced in a separate
 action, and this rule used with the resultant stripped binary.
 """
 
-load("@rules_cc//cc:find_cc_toolchain.bzl", "CC_TOOLCHAIN_ATTRS", "find_cc_toolchain", "use_cc_toolchain")
-
 def _ffx_apply_version_impl(ctx):
-    cc_toolchain = find_cc_toolchain(ctx)
     unversioned = ctx.file.unversioned_binary
     output_name = ctx.attr.output_name or ctx.attr.name
     versioned = ctx.actions.declare_file(output_name)
@@ -37,11 +34,10 @@ def _ffx_apply_version_impl(ctx):
     args.add(versioned)
 
     ctx.actions.run(
-        executable = cc_toolchain.objcopy_executable,
+        executable = ctx.executable._llvm_objcopy,
         arguments = [args],
         inputs = [unversioned, ctx.file._version_info, ctx.file._build_version],
         outputs = [versioned],
-        tools = cc_toolchain.all_files,
         mnemonic = "FfxApplyVersion",
         progress_message = "Applying version to %s" % ctx.label,
     )
@@ -60,7 +56,6 @@ def _ffx_apply_version_impl(ctx):
 
 ffx_apply_version = rule(
     implementation = _ffx_apply_version_impl,
-    toolchains = use_cc_toolchain(),
     attrs = {
         "unversioned_binary": attr.label(
             doc = "Unversioned binary",
@@ -86,6 +81,12 @@ ffx_apply_version = rule(
             default = "//src/developer/ffx/lib/version/build:build_version.bin",
             allow_single_file = True,
         ),
-    } | CC_TOOLCHAIN_ATTRS,  # Needed by find_cc_toolchain
+        "_llvm_objcopy": attr.label(
+            default = "@prebuilt_clang//:bin/llvm-objcopy",
+            allow_single_file = True,
+            executable = True,
+            cfg = "exec",
+        ),
+    },
     executable = True,
 )
