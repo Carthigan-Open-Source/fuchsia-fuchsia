@@ -5,6 +5,7 @@
 #include <lib/zxdump/task.h>
 
 #include <cinttypes>
+#include <limits>
 
 namespace zxdump {
 
@@ -27,23 +28,21 @@ fit::result<Error, std::basic_string<CharT>> Process::read_memory_basic_string(u
     }
 
     if (result->empty()) {
-      return fit::error{Error{str.empty()  // No data at all.
-                                  ? "memory elided from dump"sv
-                                  : "string partially elided from dump"sv,
-                              ZX_ERR_NOT_SUPPORTED}};
+      return fit::error{Error{
+          .op_ = str.empty()  // No data at all.
+                     ? "memory elided from dump"sv
+                     : "string partially elided from dump"sv,
+          .status_ = ZX_ERR_NOT_SUPPORTED,
+      }};
     }
 
     StringView chars{result->data(), result->size()};
     if (chars.size() > limit - str.size()) {
       chars = chars.substr(0, limit - str.size());
     }
-    size_t pos = chars.find_first_of('\0');
+    size_t pos = chars.find(CharT{0});
     if (pos != StringView::npos) {
       chars = chars.substr(0, pos);
-    }
-
-    if (limit - str.size() < chars.size()) {
-      break;
     }
 
     str += chars;
@@ -51,9 +50,19 @@ fit::result<Error, std::basic_string<CharT>> Process::read_memory_basic_string(u
     if (pos != StringView::npos) {
       return fit::ok(std::move(str));
     }
+
+    if (str.size() == limit) {
+      break;
+    }
+
+    const size_t bytes = chars.size() * sizeof(CharT);
+    if (bytes > std::numeric_limits<uint64_t>::max() - vaddr) {
+      return fit::error{Error{.op_ = "no such memory"sv, .status_ = ZX_ERR_NO_MEMORY}};
+    }
+    vaddr += bytes;
   }
 
-  return fit::error{Error{"unterminated string"sv, ZX_ERR_OUT_OF_RANGE}};
+  return fit::error{Error{.op_ = "unterminated string"sv, .status_ = ZX_ERR_OUT_OF_RANGE}};
 }
 
 // Only these instantiations are actually defined in the library.

@@ -323,4 +323,60 @@ TEST(ZxdumpTests, ReadMemoryMisalignedLessCopy) {
   }
 }
 
+TEST(ZxdumpTests, ReadMemoryStringAcrossSegmentBoundaries) {
+  using namespace std::literals;
+
+  // Place a UTF-8 string across the boundary of two non-file-contiguous
+  // segments, a UTF-16 string across a second non-file-contiguous boundary,
+  // and a partially elided string crossing into an elided segment.
+  std::vector<std::byte> seg1(kPageSize, std::byte{'A'});
+  std::vector<std::byte> seg2(kPageSize, std::byte{'B'});
+  std::vector<std::byte> seg3(kPageSize, std::byte{'C'});
+
+  constexpr std::string_view kCrossText = "hello across segments";
+  constexpr size_t kTextPrefix = 6;
+  std::memcpy(seg1.data() + kPageSize - kTextPrefix, kCrossText.data(), kTextPrefix);
+  std::memcpy(seg2.data(), kCrossText.data() + kTextPrefix, kCrossText.size() - kTextPrefix + 1);
+
+  constexpr std::u16string_view kCrossU16 = u"wide_across_boundary";
+  constexpr size_t kU16PrefixChars = 5;
+  constexpr size_t kU16PrefixBytes = kU16PrefixChars * sizeof(char16_t);
+  std::memcpy(seg2.data() + kPageSize - kU16PrefixBytes, kCrossU16.data(), kU16PrefixBytes);
+  std::memcpy(seg3.data(), kCrossU16.data() + kU16PrefixChars,
+              (kCrossU16.size() - kU16PrefixChars + 1) * sizeof(char16_t));
+
+  // Unterminated string at end of seg3 runs into elided seg4.
+  constexpr std::string_view kPartial = "part";
+  std::memcpy(seg3.data() + kPageSize - kPartial.size(), kPartial.data(), kPartial.size());
+
+  const SegmentSpec segments[] = {
+      {.vaddr = 0x60000, .memsz = kPageSize, .data = std::move(seg1)},
+      {.vaddr = 0x61000, .memsz = kPageSize, .data = std::move(seg2), .extra_file_gap = kPageSize},
+      {.vaddr = 0x62000, .memsz = kPageSize, .data = std::move(seg3), .extra_file_gap = kPageSize},
+      {.vaddr = 0x63000, .memsz = kPageSize, .data = {}},
+  };
+  auto core = MakeMemoryCore(600, segments);
+  zxdump::TaskHolder holder;
+  zxdump::Process& proc = InsertCore(holder, core, 600);
+
+  {
+    auto res = proc.read_memory_string(0x60000 + kPageSize - kTextPrefix);
+    ASSERT_TRUE(res.is_ok()) << res.error_value();
+    EXPECT_EQ(*res, kCrossText);
+  }
+
+  {
+    auto res = proc.read_memory_u16string(0x61000 + kPageSize - kU16PrefixBytes);
+    ASSERT_TRUE(res.is_ok()) << res.error_value();
+    EXPECT_EQ(*res, kCrossU16);
+  }
+
+  {
+    auto res = proc.read_memory_string(0x62000 + kPageSize - kPartial.size());
+    ASSERT_TRUE(res.is_error());
+    EXPECT_EQ(res.error_value().status_, ZX_ERR_NOT_SUPPORTED);
+    EXPECT_EQ(res.error_value().op_, "string partially elided from dump"sv);
+  }
+}
+
 }  // namespace
