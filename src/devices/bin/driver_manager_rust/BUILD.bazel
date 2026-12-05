@@ -177,6 +177,7 @@ fx_packaged_binary(
     name = "driver_manager_rust_packaged",
     binary = ":driver_manager_rust",
     binary_name = "driver_manager_rust",
+    visibility = ["//sdk/lib/driver_test_realm:__pkg__"],
 )
 
 fx_packaged_binary(

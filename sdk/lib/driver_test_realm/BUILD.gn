@@ -4,8 +4,7 @@
 
 import("//build/bazel/export_fuchsia_package_to_bazel.gni")
 import("//build/components.gni")
-import("//build/cpp/sdk_source_set.gni")
-import("//build/drivers.gni")
+import("//build/packages/exported_fuchsia_package_archive.gni")
 import("//tools/cmc/build/expect_includes.gni")
 
 # WARNING: Prefer to use the realm-builder variants, unless you have a very
@@ -79,203 +78,6 @@ group("tests") {
   ]
 }
 
-sdk_source_set("internal_server_cpp") {
-  sdk_name = "driver_test_internal_server_cpp"
-  category = "partner"
-  stable = false
-
-  sources = [ "src/internal_server.cc" ]
-  public = [ "src/internal_server.h" ]
-  include_base = "//sdk"
-  deps = [ "//sdk/lib/component/incoming/cpp" ]
-  public_deps = [
-    "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_cpp",
-    "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
-  ]
-}
-
-executable("bin") {
-  output_name = "driver_test_realm"
-  sources = [
-    "driver_test_realm.cc",
-    "src/boot_items.cc",
-    "src/boot_items.h",
-    "src/root_job.cc",
-    "src/root_job.h",
-    "src/system_state.h",
-  ]
-  deps = [
-    ":driver_test_realm_config",
-    ":internal_server_cpp",
-    "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
-    "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
-    "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
-    "//sdk/fidl/fuchsia.system.state:fuchsia.system.state_cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/component/incoming/cpp",
-    "//sdk/lib/component/outgoing/cpp",
-    "//sdk/lib/sys/component/cpp/testing:cpp",
-    "//sdk/lib/syslog/cpp",
-    "//sdk/lib/zbi-format",
-    "//src/lib/ddk",
-    "//src/lib/ddk:ddk-metadata-headers",
-  ]
-}
-
-executable("dtr_support_bin") {
-  output_name = "dtr_support"
-  sources = [
-    "src/boot_items.cc",
-    "src/boot_items.h",
-    "src/dtr_support_main.cc",
-    "src/root_job.cc",
-    "src/root_job.h",
-    "src/system_state.h",
-  ]
-  deps = [
-    ":dtr_support_config",
-    "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
-    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
-    "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_cpp",
-    "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
-    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
-    "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
-    "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
-    "//sdk/fidl/fuchsia.pkg:fuchsia.pkg_cpp",
-    "//sdk/fidl/fuchsia.system.state:fuchsia.system.state_cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/component/incoming/cpp",
-    "//sdk/lib/component/outgoing/cpp",
-    "//sdk/lib/syslog/cpp",
-    "//sdk/lib/zbi-format",
-    "//src/lib/ddk",
-    "//src/lib/ddk:ddk-metadata-headers",
-    "//src/lib/files",
-    "//third_party/rapidjson",
-  ]
-}
-
-fuchsia_component_manifest("manifest") {
-  component_name = "driver_test_realm"
-  manifest = "meta/driver_test_realm.cml"
-}
-
-fuchsia_component_manifest("dtr_support_manifest") {
-  component_name = "dtr_support"
-  manifest = "meta/dtr_support.cml"
-}
-
-fuchsia_structured_config_cpp_elf_lib("driver_test_realm_config") {
-  cm_label = ":manifest"
-}
-
-fuchsia_structured_config_cpp_elf_lib("dtr_support_config") {
-  cm_label = ":dtr_support_manifest"
-}
-
-fuchsia_component("driver_test_realm_component") {
-  cm_label = ":manifest"
-  deps = [ ":bin" ]
-}
-
-fuchsia_component("dtr_support_component") {
-  cm_label = ":dtr_support_manifest"
-  deps = [ ":dtr_support_bin" ]
-}
-
-executable("fake_resolver_bin") {
-  output_name = "fake_resolver"
-  sources = [ "fake_resolver.cc" ]
-  data_deps = [ "//sdk/lib/driver_test_realm/fake_driver:component" ]
-  deps = [
-    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
-    "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_cpp",
-    "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
-    "//sdk/fidl/fuchsia.pkg:fuchsia.pkg_cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/component/incoming/cpp",
-    "//sdk/lib/component/outgoing/cpp",
-    "//sdk/lib/syslog/cpp",
-    "//src/lib/files",
-    "//third_party/rapidjson",
-  ]
-}
-
-fuchsia_component("fake_resolver") {
-  manifest = "meta/fake_resolver.cml"
-  deps = [ ":fake_resolver_bin" ]
-}
-
-executable("manifest_provider_bin") {
-  output_name = "manifest_provider"
-  sources = [ "manifest_provider.cc" ]
-  deps = [
-    "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
-    "//sdk/lib/async-default",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/component/incoming/cpp",
-    "//sdk/lib/component/outgoing/cpp",
-    "//sdk/lib/syslog/cpp",
-  ]
-}
-
-fuchsia_component("manifest_provider") {
-  manifest = "meta/manifest_provider.cml"
-  deps = [
-    ":driver_test_realm_base_no_subpackage",
-    ":driver_test_realm_base_subpackage",
-    ":manifest_provider_bin",
-  ]
-}
-
-fuchsia_component_manifest("driver_manager_manifest") {
-  component_name = "driver_manager_test"
-  manifest = "meta/driver_manager_test.cml"
-}
-
-fuchsia_component_manifest("driver_manager_manifest_rust") {
-  component_name = "driver_manager_test"
-  manifest = "meta/driver_manager_test_rust.cml"
-}
-
-fuchsia_component("driver_manager_test") {
-  cm_label = ":driver_manager_manifest"
-  deps = [ "//src/devices/bin/driver_manager" ]
-}
-
-fuchsia_component("driver_manager_test_rust") {
-  component_name = "driver_manager_test"
-  cm_label = ":driver_manager_manifest_rust"
-  deps = [ "//src/devices/bin/driver_manager_rust" ]
-}
-
-fuchsia_component_manifest("test_realm_manifest") {
-  component_name = "test_realm"
-  manifest = "meta/test_realm.cml"
-  restricted_features = [ "allow_long_names" ]
-}
-
-fuchsia_component_manifest("driver_test_realm_base_no_subpackage") {
-  component_name = "driver_test_realm_base_no_subpackage"
-  manifest = "meta/driver_test_realm_base_no_subpackage.cml"
-  restricted_features = [ "allow_long_names" ]
-}
-
-fuchsia_component_manifest("driver_test_realm_base_subpackage") {
-  component_name = "driver_test_realm_base_subpackage"
-  manifest = "meta/driver_test_realm_base_subpackage.cml"
-  restricted_features = [ "allow_long_names" ]
-}
-
-expect_includes("client_includes") {
-  includes = [ "meta/client.shard.cml" ]
-}
-
 fuchsia_package("static_package") {
   testonly = true
   package_name = "static_driver_test_realm"
@@ -302,4 +104,280 @@ exported_fuchsia_package_archive("package-archive") {
 export_fuchsia_package_to_bazel("package-bazel") {
   package = ":package"
   package_name = "driver_test_realm"
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+sdk_source_set("internal_server_cpp") {
+  sources = [ "src/internal_server.cc" ]
+  public = [ "src/internal_server.h" ]
+  sdk_area = "Driver SDK"
+  category = "partner"
+  sdk_name = "driver_test_internal_server_cpp"
+  deps = [ "//sdk/lib/component/incoming/cpp" ]
+  include_base = "//sdk"
+  stable = false
+  visibility = [ "//*" ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_cpp",
+    "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+  ]
+}
+
+fuchsia_component_manifest("manifest") {
+  component_name = "driver_test_realm"
+  manifest = "meta/driver_test_realm.cml"
+}
+
+fuchsia_component_manifest("dtr_support_manifest") {
+  component_name = "dtr_support"
+  manifest = "meta/dtr_support.cml"
+}
+
+fuchsia_structured_config_cpp_elf_lib("driver_test_realm_config") {
+  cm_label = ":manifest"
+}
+
+fuchsia_structured_config_cpp_elf_lib("dtr_support_config") {
+  cm_label = ":dtr_support_manifest"
+}
+
+executable("bin") {
+  sources = [
+    "driver_test_realm.cc",
+    "src/boot_items.cc",
+    "src/boot_items.h",
+    "src/root_job.cc",
+    "src/root_job.h",
+    "src/system_state.h",
+  ]
+  output_name = "driver_test_realm"
+  deps = [
+    ":driver_test_realm_config",
+    ":internal_server_cpp",
+    "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+    "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+    "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+    "//sdk/fidl/fuchsia.system.state:fuchsia.system.state_cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/component/outgoing/cpp",
+    "//sdk/lib/sys/component/cpp/testing:cpp",
+    "//sdk/lib/syslog/cpp",
+    "//sdk/lib/zbi-format",
+    "//src/lib/ddk",
+    "//src/lib/ddk:ddk-metadata-headers",
+  ]
+}
+
+executable("dtr_support_bin") {
+  sources = [
+    "src/boot_items.cc",
+    "src/boot_items.h",
+    "src/dtr_support_main.cc",
+    "src/root_job.cc",
+    "src/root_job.h",
+    "src/system_state.h",
+  ]
+  output_name = "dtr_support"
+  deps = [
+    ":dtr_support_config",
+    "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
+    "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_cpp",
+    "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+    "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+    "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+    "//sdk/fidl/fuchsia.pkg:fuchsia.pkg_cpp",
+    "//sdk/fidl/fuchsia.system.state:fuchsia.system.state_cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/component/outgoing/cpp",
+    "//sdk/lib/syslog/cpp",
+    "//sdk/lib/zbi-format",
+    "//src/lib/ddk",
+    "//src/lib/ddk:ddk-metadata-headers",
+    "//src/lib/files",
+    "//third_party/rapidjson",
+  ]
+}
+
+fuchsia_component("driver_test_realm_component") {
+  cm_label = ":manifest"
+  visibility = [
+    ":*",
+    "//sdk/lib/driver_test_realm/realm_builder/cpp:*",
+    "//sdk/lib/driver_test_realm/realm_builder/rust:*",
+    "//src/connectivity/wlan/tests/helpers/realm-factory:*",
+    "//src/devices/tests/*",
+    "//src/sys/component_manager/tests/structured_config/client_integration/cpp_driver:*",
+  ]
+  deps = [ ":bin" ]
+}
+
+fuchsia_component("dtr_support_component") {
+  cm_label = ":dtr_support_manifest"
+  visibility = [
+    ":*",
+    "//sdk/lib/driver_test_realm/realm_builder/cpp:*",
+    "//sdk/lib/driver_test_realm/realm_builder/rust:*",
+  ]
+  deps = [ ":dtr_support_bin" ]
+}
+
+executable("fake_resolver_bin") {
+  sources = [ "fake_resolver.cc" ]
+  data_deps = [ "//sdk/lib/driver_test_realm/fake_driver:component" ]
+  output_name = "fake_resolver"
+  deps = [
+    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
+    "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_cpp",
+    "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+    "//sdk/fidl/fuchsia.pkg:fuchsia.pkg_cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/component/outgoing/cpp",
+    "//sdk/lib/syslog/cpp",
+    "//src/lib/files",
+    "//third_party/rapidjson",
+  ]
+}
+
+fuchsia_component_manifest("fake_resolver_manifest") {
+  component_name = "fake_resolver"
+  manifest = "meta/fake_resolver.cml"
+}
+
+fuchsia_component("fake_resolver") {
+  cm_label = ":fake_resolver_manifest"
+  visibility = [
+    ":*",
+    "//sdk/lib/driver_test_realm/realm_builder/cpp:*",
+    "//sdk/lib/driver_test_realm/realm_builder/rust:*",
+    "//src/devices/tests/ddk-firmware-test:*",
+    "//src/devices/usb/drivers/usb-virtual-bus/tests:*",
+    "//src/devices/usb/testing/usb-function-fidl-test:*",
+  ]
+  deps = [ ":fake_resolver_bin" ]
+}
+
+executable("manifest_provider_bin") {
+  sources = [ "manifest_provider.cc" ]
+  output_name = "manifest_provider"
+  deps = [
+    "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+    "//sdk/lib/async-default",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/component/outgoing/cpp",
+    "//sdk/lib/syslog/cpp",
+  ]
+}
+
+fuchsia_component_manifest("manifest_provider_manifest") {
+  component_name = "manifest_provider"
+  manifest = "meta/manifest_provider.cml"
+}
+
+fuchsia_component_manifest("driver_test_realm_base_no_subpackage") {
+  component_name = "driver_test_realm_base_no_subpackage"
+  manifest = "meta/driver_test_realm_base_no_subpackage.cml"
+  restricted_features = [ "allow_long_names" ]
+}
+
+fuchsia_component_manifest("driver_test_realm_base_subpackage") {
+  component_name = "driver_test_realm_base_subpackage"
+  manifest = "meta/driver_test_realm_base_subpackage.cml"
+  restricted_features = [ "allow_long_names" ]
+}
+
+fuchsia_component("manifest_provider") {
+  cm_label = ":manifest_provider_manifest"
+  visibility = [
+    ":*",
+    "//sdk/lib/driver_test_realm/realm_builder/cpp:*",
+    "//sdk/lib/driver_test_realm/realm_builder/rust:*",
+    "//src/devices/tests/generic-board/tests:*",
+  ]
+  deps = [
+    ":driver_test_realm_base_no_subpackage",
+    ":driver_test_realm_base_subpackage",
+    ":manifest_provider_bin",
+  ]
+}
+
+fuchsia_component_manifest("driver_manager_manifest") {
+  component_name = "driver_manager_test"
+  manifest = "meta/driver_manager_test.cml"
+}
+
+fuchsia_component_manifest("driver_manager_manifest_rust") {
+  component_name = "driver_manager_test"
+  manifest = "meta/driver_manager_test_rust.cml"
+}
+
+fuchsia_component("driver_manager_test") {
+  cm_label = ":driver_manager_manifest"
+  visibility = [
+    ":*",
+    "//sdk/lib/driver_test_realm/realm_builder/cpp:*",
+    "//sdk/lib/driver_test_realm/realm_builder/rust:*",
+    "//src/devices/tests/*",
+    "//src/devices/usb/drivers/usb-virtual-bus/tests:*",
+    "//src/devices/usb/testing/usb-function-fidl-test:*",
+  ]
+  deps = [ "//src/devices/bin/driver_manager" ]
+}
+
+fuchsia_component("driver_manager_test_rust") {
+  cm_label = ":driver_manager_manifest_rust"
+  visibility = [
+    ":*",
+    "//src/devices/tests/*",
+  ]
+  deps = [ "//src/devices/bin/driver_manager_rust" ]
+}
+
+fuchsia_component_manifest("test_realm_manifest") {
+  component_name = "test_realm"
+  manifest = "meta/test_realm.cml"
+  restricted_features = [ "allow_long_names" ]
+  visibility = [
+    ":*",
+    "//sdk/lib/driver_test_realm/realm_builder/cpp:*",
+    "//sdk/lib/driver_test_realm/realm_builder/rust:*",
+  ]
+}
+
+expect_includes("client_includes") {
+  includes = [ "meta/client.shard.cml" ]
 }

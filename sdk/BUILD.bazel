@@ -195,6 +195,8 @@ filegroup(
                 "//sdk/lib/driver/resource-vote/cpp:cpp_idk",
                 "//sdk/lib/driver/testing/cpp:cpp_idk",
                 "//sdk/lib/driver/testing/cpp:scoped_global_logger_idk",
+                # Uses fuchsia.driver.test.Internal, which is only available at HEAD.
+                "//sdk/lib/driver_test_realm:internal_server_cpp_idk",
             ]
         ],
         "//conditions:default": [],

@@ -24,7 +24,10 @@ package(default_applicable_licenses = ["//:license"])
 cml_shard(
     name = "meta/driver-manager-base.shard",
     shard = "meta/driver-manager-base.shard.cml",
-    visibility = ["//src/devices/bin/driver_manager_rust:__pkg__"],
+    visibility = [
+        "//sdk/lib/driver_test_realm:__pkg__",
+        "//src/devices/bin/driver_manager_rust:__pkg__",
+    ],
 )
 
 fx_component_manifest(
@@ -244,6 +247,7 @@ fx_packaged_binary(
     name = "driver_manager_packaged",
     binary = ":driver_manager",
     binary_name = "driver_manager",
+    visibility = ["//sdk/lib/driver_test_realm:__pkg__"],
 )
 
 fx_packaged_binary(

@@ -52,6 +52,7 @@ cml_shard(
     shard = "client.shard.cml",
     visibility = [
         "//examples:__subpackages__",
+        "//sdk/lib/driver_test_realm:__pkg__",
         "//src/camera/bin/device_watcher:__pkg__",
         "//src/connectivity:__subpackages__",
         "//src/devices/testing:__pkg__",

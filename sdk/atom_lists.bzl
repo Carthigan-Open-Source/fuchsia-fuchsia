@@ -97,6 +97,7 @@ UNSTABLE_CC_SOURCE_LIBRARY_ATOMS = [
     "//sdk/lib/driver/platform-device/cpp:cpp_idk",
     "//sdk/lib/driver/power/cpp:cpp_idk",
     "//sdk/lib/driver/resource-vote/cpp:cpp_idk",
+    "//sdk/lib/driver_test_realm:internal_server_cpp_idk",
     "//sdk/lib/memory_barriers:memory_barriers_idk",
     "//sdk/lib/power/state_recorder/cpp:cpp_idk",
     # TODO(https://fxbug.dev/444521390): Stabilize or remove `vmo_store`.
