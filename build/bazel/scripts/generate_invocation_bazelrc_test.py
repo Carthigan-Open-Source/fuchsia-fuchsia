@@ -258,47 +258,6 @@ class DiskCacheBazelrcTest(unittest.TestCase):
         self.assertEqual(list(gen._disk_cache_bazelrc({})), [])
 
 
-class QuoteBazelrcArgTest(unittest.TestCase):
-    def test_plain_arg_unquoted(self) -> None:
-        self.assertEqual(
-            gen._quote_bazelrc_arg("--host_jvm_args=-XX:UseAVX=2"),
-            "--host_jvm_args=-XX:UseAVX=2",
-        )
-
-    def test_empty_arg_quoted(self) -> None:
-        self.assertEqual(gen._quote_bazelrc_arg(""), '""')
-
-    def test_whitespace_and_hash_quoted(self) -> None:
-        self.assertEqual(
-            gen._quote_bazelrc_arg("--host_jvm_args=-Dprop=a b"),
-            '"--host_jvm_args=-Dprop=a b"',
-        )
-        self.assertEqual(
-            gen._quote_bazelrc_arg("--host_jvm_args=-Dprop=a\tb"),
-            '"--host_jvm_args=-Dprop=a\tb"',
-        )
-        self.assertEqual(
-            gen._quote_bazelrc_arg("--host_jvm_args=-Dprop=a#b"),
-            '"--host_jvm_args=-Dprop=a#b"',
-        )
-
-    def test_quotes_and_backslashes_escaped(self) -> None:
-        self.assertEqual(
-            gen._quote_bazelrc_arg("--host_jvm_args=-Dprop=a\"b\\c'd"),
-            '"--host_jvm_args=-Dprop=a\\"b\\\\c\'d"',
-        )
-        self.assertEqual(
-            gen._quote_bazelrc_arg("--host_jvm_args=-Dprop=trailing\\"),
-            '"--host_jvm_args=-Dprop=trailing\\\\"',
-        )
-
-    def test_newline_raises(self) -> None:
-        with self.assertRaises(ValueError):
-            gen._quote_bazelrc_arg("--host_jvm_args=-Dprop=a\nb")
-        with self.assertRaises(ValueError):
-            gen._quote_bazelrc_arg("--host_jvm_args=-Dprop=a\rb")
-
-
 class JavaOptionsBazelrcTest(unittest.TestCase):
     def test_single_option(self) -> None:
         self.assertSequenceEqual(

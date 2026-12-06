@@ -131,22 +131,6 @@ def _disk_cache_bazelrc(env: Mapping[str, str]) -> Iterable[str]:
         yield f"build --experimental_disk_cache_gc_max_size={cache_size}"
 
 
-def _quote_bazelrc_arg(arg: str) -> str:
-    """Quotes and escapes a single argument for Bazel's .bazelrc tokenizer.
-
-    Bazel's .bazelrc reader splits lines before tokenizing, treats unquoted
-    `#` as a comment delimiter, splits unquoted whitespace, and interprets
-    `\\` as an escape character even inside single quotes. Double-quoting and
-    escaping `\\` and `"` preserves arbitrary single-line arguments safely.
-    """
-    if "\n" in arg or "\r" in arg:
-        raise ValueError(f"Cannot encode newline in .bazelrc argument: {arg!r}")
-    if not arg or any(ch.isspace() or ch in "#\"'\\" for ch in arg):
-        escaped = arg.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{escaped}"'
-    return arg
-
-
 def _java_options_bazelrc(env: Mapping[str, str]) -> Iterator[str]:
     """Translates _JAVA_OPTIONS into Bazel --host_jvm_args startup flags.
 
@@ -166,7 +150,7 @@ def _java_options_bazelrc(env: Mapping[str, str]) -> Iterator[str]:
         ) from e
     for token in tokens:
         yield startup_config_option(
-            _quote_bazelrc_arg(f"--host_jvm_args={token}")
+            bazel_inv.quote_bazelrc_arg(f"--host_jvm_args={token}")
         )
 
 

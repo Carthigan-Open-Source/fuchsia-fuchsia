@@ -102,6 +102,22 @@ def resultstore_bazel_config(
     return CONFIG_RESULTSTORE_INFRA
 
 
+def quote_bazelrc_arg(arg: str) -> str:
+    """Quotes and escapes a single argument for Bazel's .bazelrc tokenizer.
+
+    Bazel's .bazelrc reader splits lines before tokenizing, treats unquoted
+    `#` as a comment delimiter, splits unquoted whitespace, and interprets
+    `\\` as an escape character even inside single quotes. Double-quoting and
+    escaping `\\` and `"` preserves arbitrary single-line arguments safely.
+    """
+    if "\n" in arg or "\r" in arg:
+        raise ValueError(f"Cannot encode newline in .bazelrc argument: {arg!r}")
+    if not arg or any(ch.isspace() or ch in "#\"'\\" for ch in arg):
+        escaped = arg.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return arg
+
+
 def build_config_option(config: str, option: str) -> str:
     """Formats a bazelrc command that maps an option into a config definition."""
     return f"build:{config} {option}"
