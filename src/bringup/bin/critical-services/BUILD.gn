@@ -18,7 +18,6 @@ group("tests") {
     ":critical-services-unittests",
     "crashsvc:tests",
     "storage-watchdog:tests",
-    "test:critical-services-integration-test",
   ]
 }
 

@@ -24,6 +24,11 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["meta/critical-services.cml"],
+    visibility = ["//src/bringup/bin/critical-services/test:__pkg__"],
+)
+
 fx_component_manifest(
     name = "manifest",
     component_name = "critical-services",
