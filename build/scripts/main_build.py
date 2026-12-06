@@ -1059,6 +1059,10 @@ class FuchsiaBuildContext(object):
             # one, so Bazel sees the same value here as in commands that don't
             # run through this script, like `fx gen`'s tests.json queries.
             rbe_profile.ENV_PROFILE_NAME,
+            # Forward the caller's ResultStore profile selection if set,
+            # matching rbe_profile.ENV_PROFILE_NAME since to_env_dict() does
+            # not export it.
+            rs_profile.ENV_PROFILE_NAME,
         ]
         for var in forward_vars:
             if var in self.env:

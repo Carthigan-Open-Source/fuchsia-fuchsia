@@ -23,7 +23,12 @@ _ENV_RESULTS_URL = "RS_results_url"
 
 # FX_BUILD_INTERNAL_* variables are internal to Fuchsia build orchestration scripts.
 _ENV_AUTH_TYPE = "FX_BUILD_INTERNAL_RS_AUTH_TYPE"
-_ENV_PROFILE_NAME = "FX_BUILD_RS_PROFILE"
+# Internal serialization key for passing the resolved profile name to child
+# processes without setting the user override variable ENV_PROFILE_NAME.
+_ENV_INTERNAL_PROFILE_NAME = "FX_BUILD_INTERNAL_RS_PROFILE_NAME"
+# Lets users pick a ResultStore profile for one command. Unlike the variables
+# above, this is not set by to_env_dict(), matching rbe_profile.ENV_PROFILE_NAME.
+ENV_PROFILE_NAME = "FX_BUILD_RS_PROFILE"
 
 # Environment variable controlling ResultStore enablement in Ninja build wrappers.
 ENV_RESULTSTORE_NINJA = "FX_INTERNAL_RESULTSTORE_NINJA"
@@ -73,7 +78,7 @@ class RsProfile:
             _ENV_CAS_INSTANCE: self.cas_instance,
             _ENV_RESULTS_URL: self.results_url,
             _ENV_AUTH_TYPE: self.auth_type,
-            _ENV_PROFILE_NAME: self.profile_name,
+            _ENV_INTERNAL_PROFILE_NAME: self.profile_name,
         }
 
     @classmethod
@@ -103,7 +108,7 @@ class RsProfile:
                 f"{_ENV_RESULTS_URL} must be present in environment"
             )
         auth_type = environ.get(_ENV_AUTH_TYPE, "google")
-        profile_name = environ.get(_ENV_PROFILE_NAME, "default")
+        profile_name = environ.get(_ENV_INTERNAL_PROFILE_NAME, "default")
         return cls(
             rs_instance=rs_instance,
             cas_instance=cas_instance,
@@ -155,7 +160,7 @@ def fake(**overrides: Any) -> RsProfile:
 
 _SPEC = service_profile.ServiceProfileSpec(
     service_name="resultstore",
-    env_profile_var=_ENV_PROFILE_NAME,
+    env_profile_var=ENV_PROFILE_NAME,
     profiles_relpath=_PROFILES_DIR,
     config_relpath=_CONFIG_PATH,
     description="Manage ResultStore configuration profiles.",

@@ -1654,6 +1654,25 @@ class BuildInvocationTest(MainBuildTestBase):
                         caller_env.get("FX_BUILD_RBE_PROFILE"),
                     )
 
+    def test_configured_env_rs_profile_matches_caller(self) -> None:
+        caller_envs: tuple[dict[str, str], ...] = (
+            {},
+            {"FX_BUILD_RS_PROFILE": ""},
+            {"FX_BUILD_RS_PROFILE": "user-rs-profile"},
+        )
+        for resultstore in ("all", "none"):
+            for caller_env in caller_envs:
+                with self.subTest(
+                    resultstore=resultstore, caller_env=caller_env
+                ):
+                    env = self.create_context(
+                        env=caller_env, resultstore=resultstore
+                    ).configured_env
+                    self.assertEqual(
+                        env.get("FX_BUILD_RS_PROFILE"),
+                        caller_env.get("FX_BUILD_RS_PROFILE"),
+                    )
+
     def test_build_service_env_custom_overrides(self) -> None:
         context = self.create_context(
             rbe=True,

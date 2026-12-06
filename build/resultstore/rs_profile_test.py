@@ -127,9 +127,10 @@ class RsProfileTest(unittest.TestCase):
                 rs_profile._ENV_CAS_INSTANCE: "projects/test-cas/instances/default",
                 rs_profile._ENV_RESULTS_URL: "http://fake-results-url",
                 rs_profile._ENV_AUTH_TYPE: "fake-auth",
-                rs_profile._ENV_PROFILE_NAME: "default",
+                rs_profile._ENV_INTERNAL_PROFILE_NAME: "default",
             },
         )
+        self.assertNotIn(rs_profile.ENV_PROFILE_NAME, env_dict)
 
         # Test direct from_env_dict deserialization
         reconstructed = rs_profile.RsProfile.from_env_dict(env_dict)
