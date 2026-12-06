@@ -6,6 +6,7 @@
 """Unit-tests for rbe_profile.py."""
 
 import pathlib
+import tempfile
 import unittest
 from unittest import mock
 
@@ -275,6 +276,35 @@ class RbeProfileTest(unittest.TestCase):
         self.assertEqual(loaded, expected)
         mock_load.assert_called_once_with(pathlib.Path("/fake"), {}, name=None)
 
+    @mock.patch.object(
+        rbe_profile._MANAGER, "load_if_present", autospec=True, spec_set=True
+    )
+    @mock.patch.object(
+        rbe_profile._MANAGER, "load", autospec=True, spec_set=True
+    )
+    def test_load_standalone_rbe_instance_delegates_to_manager(
+        self, mock_load: mock.Mock, mock_load_if_present: mock.Mock
+    ) -> None:
+        expected = rbe_profile.fake()
+        mock_load.return_value = expected
+        mock_load_if_present.return_value = expected
+        standalone_env = {
+            rbe_profile._ENV_RBE_INSTANCE: "projects/override/instances/custom",
+        }
+        self.assertEqual(
+            rbe_profile.load(pathlib.Path("/fake"), standalone_env), expected
+        )
+        self.assertEqual(
+            rbe_profile.load_if_present(pathlib.Path("/fake"), standalone_env),
+            expected,
+        )
+        mock_load.assert_called_once_with(
+            pathlib.Path("/fake"), standalone_env, name=None
+        )
+        mock_load_if_present.assert_called_once_with(
+            pathlib.Path("/fake"), standalone_env
+        )
+
     def test_fake(self) -> None:
         # Default fake
         p = rbe_profile.fake()
@@ -458,6 +488,38 @@ class RbeProfileTest(unittest.TestCase):
         self.assertIn("/tmp/buildbox-*", msg)
         self.assertIn("buildgrid", msg)
         self.assertIn("recursive '**' wildcards are not supported", msg)
+
+    def test_serialized_env_vars_and_profile_override_helpers(self) -> None:
+        ambient_env = rbe_profile.fake().to_env_dict() | {"KEEP": "1"}
+        self.assertTrue(
+            set(rbe_profile.fake().to_env_dict().keys()).issubset(
+                rbe_profile._SERIALIZED_ENV_VARS
+            )
+        )
+        self.assertEqual(rbe_profile.strip_env(ambient_env), {"KEEP": "1"})
+        overridden = rbe_profile.apply_profile_override(ambient_env, "custom")
+        self.assertEqual(
+            overridden,
+            {"KEEP": "1", rbe_profile.ENV_PROFILE_NAME: "custom"},
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            fuchsia_dir = pathlib.Path(td)
+            profiles_dir = fuchsia_dir / rbe_profile._PROFILES_DIR
+            profiles_dir.mkdir(parents=True)
+            (profiles_dir / "custom.json").write_text("{}", encoding="utf-8")
+            self.assertTrue(rbe_profile.has_profile(fuchsia_dir, "custom"))
+            self.assertFalse(rbe_profile.has_profile(fuchsia_dir, "missing"))
+            self.assertFalse(rbe_profile.has_profile(fuchsia_dir, "../custom"))
+            self.assertIsNone(rbe_profile.load_if_present(fuchsia_dir, {}))
+            with self.assertRaises(ValueError):
+                rbe_profile.load_if_present(
+                    fuchsia_dir, {rbe_profile.ENV_PROFILE_NAME: "missing"}
+                )
+            self.assertEqual(
+                rbe_profile.load_if_present(fuchsia_dir, ambient_env),
+                rbe_profile.fake(),
+            )
 
 
 if __name__ == "__main__":

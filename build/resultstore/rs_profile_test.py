@@ -5,6 +5,7 @@
 
 """Unit-tests for rs_profile.py."""
 
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -148,6 +149,7 @@ class RsProfileTest(unittest.TestCase):
     def test_load_with_missing_cas_or_url_raises(self) -> None:
         env_dict = {
             rs_profile._ENV_RS_INSTANCE: "projects/env-project/instances/env-rs",
+            rs_profile._ENV_INTERNAL_PROFILE_NAME: "default",
         }
         with self.assertRaises(ValueError) as ctx:
             rs_profile.load(Path("/fake"), env_dict)
@@ -160,6 +162,48 @@ class RsProfileTest(unittest.TestCase):
         loaded = rs_profile.load(Path("/fake"), {})
         self.assertEqual(loaded, expected)
         mock_load.assert_called_once_with(Path("/fake"), {}, name=None)
+
+    @mock.patch.object(
+        rs_profile._MANAGER, "load_if_present", autospec=True, spec_set=True
+    )
+    @mock.patch.object(
+        rs_profile._MANAGER, "load", autospec=True, spec_set=True
+    )
+    def test_load_standalone_rs_instance_delegates_to_manager(
+        self, mock_load: mock.Mock, mock_load_if_present: mock.Mock
+    ) -> None:
+        expected = rs_profile.fake()
+        mock_load.return_value = expected
+        mock_load_if_present.return_value = expected
+        standalone_env = {
+            rs_profile._ENV_RS_INSTANCE: "projects/override/instances/custom",
+        }
+        self.assertEqual(
+            rs_profile.load(Path("/fake"), standalone_env), expected
+        )
+        self.assertEqual(
+            rs_profile.load_if_present(Path("/fake"), standalone_env),
+            expected,
+        )
+        mock_load.assert_called_once_with(
+            Path("/fake"), standalone_env, name=None
+        )
+        mock_load_if_present.assert_called_once_with(
+            Path("/fake"), standalone_env
+        )
+
+    def test_load_with_rs_triple_deserializes_from_env(self) -> None:
+        loaded = rs_profile.load(
+            Path("/nonexistent"),
+            {
+                rs_profile._ENV_RS_INSTANCE: "projects/env-proj/instances/rs",
+                rs_profile._ENV_CAS_INSTANCE: "projects/env-proj/instances/cas",
+                rs_profile._ENV_RESULTS_URL: "http://env-results/",
+            },
+        )
+        self.assertEqual(loaded.rs_instance, "projects/env-proj/instances/rs")
+        self.assertEqual(loaded.cas_instance, "projects/env-proj/instances/cas")
+        self.assertEqual(loaded.results_url, "http://env-results")
 
     def test_fake(self) -> None:
         # Default fake
@@ -186,6 +230,78 @@ class RsProfileTest(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             rs_profile.fake(nonexistent_key=True)
         self.assertIn("nonexistent_key", str(ctx.exception))
+
+    def test_serialized_env_vars_and_profile_override_helpers(self) -> None:
+        ambient_env = rs_profile.fake().to_env_dict() | {"KEEP": "1"}
+        self.assertTrue(
+            set(rs_profile.fake().to_env_dict().keys()).issubset(
+                rs_profile._SERIALIZED_ENV_VARS
+            )
+        )
+        self.assertEqual(rs_profile.strip_env(ambient_env), {"KEEP": "1"})
+        overridden = rs_profile.apply_profile_override(ambient_env, "custom")
+        self.assertEqual(
+            overridden,
+            {"KEEP": "1", rs_profile.ENV_PROFILE_NAME: "custom"},
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            fuchsia_dir = Path(td)
+            profiles_dir = fuchsia_dir / rs_profile._PROFILES_DIR
+            profiles_dir.mkdir(parents=True)
+            (profiles_dir / "custom.json").write_text("{}", encoding="utf-8")
+            self.assertTrue(rs_profile.has_profile(fuchsia_dir, "custom"))
+            self.assertFalse(rs_profile.has_profile(fuchsia_dir, "missing"))
+            self.assertFalse(rs_profile.has_profile(fuchsia_dir, "../custom"))
+            self.assertIsNone(rs_profile.load_if_present(fuchsia_dir, {}))
+            with self.assertRaises(ValueError):
+                rs_profile.load_if_present(
+                    fuchsia_dir, {rs_profile.ENV_PROFILE_NAME: "missing"}
+                )
+            self.assertEqual(
+                rs_profile.load_if_present(fuchsia_dir, ambient_env),
+                rs_profile.fake(),
+            )
+
+    def test_is_fx_resultstore_enabled(self) -> None:
+        self.assertFalse(rs_profile.is_fx_resultstore_enabled({}))
+        for disabled in ("none", "NONE", "false", "0", "no"):
+            self.assertFalse(
+                rs_profile.is_fx_resultstore_enabled(
+                    {"CONFIG_RESULTSTORE_ENABLED": disabled}
+                )
+            )
+            self.assertFalse(
+                rs_profile.is_fx_resultstore_enabled(
+                    {
+                        "CONFIG_RESULTSTORE_ENABLED": "all",
+                        "FX_BUILD_RESULTSTORE_OVERRIDE": disabled,
+                    }
+                )
+            )
+        for enabled in ("all", "ninja", "bazel", "ALL"):
+            self.assertTrue(
+                rs_profile.is_fx_resultstore_enabled(
+                    {"CONFIG_RESULTSTORE_ENABLED": enabled}
+                )
+            )
+            self.assertTrue(
+                rs_profile.is_fx_resultstore_enabled(
+                    {
+                        "CONFIG_RESULTSTORE_ENABLED": "none",
+                        "FX_BUILD_RESULTSTORE_OVERRIDE": enabled,
+                    }
+                )
+            )
+        # Empty override falls back to CONFIG_RESULTSTORE_ENABLED.
+        self.assertTrue(
+            rs_profile.is_fx_resultstore_enabled(
+                {
+                    "FX_BUILD_RESULTSTORE_OVERRIDE": "",
+                    "CONFIG_RESULTSTORE_ENABLED": "all",
+                }
+            )
+        )
 
 
 if __name__ == "__main__":

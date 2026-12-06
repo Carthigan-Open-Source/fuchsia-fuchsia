@@ -33,6 +33,32 @@ ENV_PROFILE_NAME = "FX_BUILD_RS_PROFILE"
 # Environment variable controlling ResultStore enablement in Ninja build wrappers.
 ENV_RESULTSTORE_NINJA = "FX_INTERNAL_RESULTSTORE_NINJA"
 
+# Environment variables set by `fx` (tools/devshell/build, tools/devshell/lib/vars.sh)
+# indicating whether ResultStore uploads are enabled for a build command.
+_ENV_FX_RESULTSTORE_OVERRIDE = "FX_BUILD_RESULTSTORE_OVERRIDE"
+_ENV_CONFIG_RESULTSTORE_ENABLED = "CONFIG_RESULTSTORE_ENABLED"
+_DISABLED_RS_VALUES = frozenset({"none", "false", "0", "no"})
+
+# All profile-derived environment variables cleared by strip_env() /
+# apply_profile_override() so ambient serialized state cannot shadow a new
+# profile selection.
+_SERIALIZED_ENV_VARS = frozenset(
+    {
+        _ENV_RS_INSTANCE,
+        _ENV_CAS_INSTANCE,
+        _ENV_RESULTS_URL,
+        _ENV_AUTH_TYPE,
+        _ENV_INTERNAL_PROFILE_NAME,
+    }
+)
+
+# Internal FX_BUILD_INTERNAL_* variables uniquely emitted by to_env_dict().
+# Used to detect a serialized profile environment without misinterpreting
+# standalone tool-native RS_* overrides (e.g. RS_rs_instance).
+_INTERNAL_SERIALIZED_ENV_VARS = frozenset(
+    v for v in _SERIALIZED_ENV_VARS if v.startswith("FX_BUILD_INTERNAL_")
+)
+
 # Path relative to fuchsia directory for ResultStore profiles directory
 _PROFILES_DIR = Path("build/resultstore/profiles")
 
@@ -71,8 +97,9 @@ class RsProfile:
         """Returns the GCP quota project ID for this ResultStore profile."""
         return self.rs_project
 
-    def to_env_dict(self) -> dict[str, str]:
+    def to_env_dict(self, *, fuchsia_dir: Path | None = None) -> dict[str, str]:
         """Serializes properties to standard environment variables for subprocesses."""
+        _ = fuchsia_dir
         return {
             _ENV_RS_INSTANCE: self.rs_instance,
             _ENV_CAS_INSTANCE: self.cas_instance,
@@ -118,19 +145,51 @@ class RsProfile:
         )
 
 
+def _has_serialized_profile_env(environ: Mapping[str, str]) -> bool:
+    """Returns True if `environ` carries serialized profile variables.
+
+    Recognizes either any internal FX_BUILD_INTERNAL_RS_* variable or the
+    complete RS_* triple required by from_env_dict(), so a standalone
+    RS_rs_instance override does not break on-disk profile loading.
+    """
+    return any(k in environ for k in _INTERNAL_SERIALIZED_ENV_VARS) or (
+        _ENV_RS_INSTANCE in environ
+        and _ENV_CAS_INSTANCE in environ
+        and _ENV_RESULTS_URL in environ
+    )
+
+
 def load(
     fuchsia_dir: Path,
     environ: Mapping[str, str],
     name: str | None = None,
 ) -> RsProfile:
     """Loads the active ResultStore profile, prioritizing env variables over on-disk files."""
-    if _ENV_RS_INSTANCE in environ and name is None:
+    if _has_serialized_profile_env(environ) and name is None:
         return RsProfile.from_env_dict(environ)
 
     try:
         return _MANAGER.load(fuchsia_dir, environ, name=name)
     except FileNotFoundError as e:
         raise ValueError(f"Unknown ResultStore profile '{name}': {e}")
+
+
+def load_if_present(
+    fuchsia_dir: Path,
+    environ: Mapping[str, str],
+) -> RsProfile | None:
+    """Loads the active ResultStore profile, or returns None if no default profile exists.
+
+    Still raises ValueError for malformed serialized environment variables,
+    invalid profile JSON, or an unknown ENV_PROFILE_NAME override.
+    """
+    if _has_serialized_profile_env(environ):
+        return RsProfile.from_env_dict(environ)
+
+    try:
+        return _MANAGER.load_if_present(fuchsia_dir, environ)
+    except FileNotFoundError as e:
+        raise ValueError(f"Unknown ResultStore profile: {e}") from e
 
 
 def fake(**overrides: Any) -> RsProfile:
@@ -142,20 +201,24 @@ def fake(**overrides: Any) -> RsProfile:
         "profile_name": "fake-profile",
         "auth_type": "fake-auth",
     }
-    valid_keys = {
-        "rs_instance",
-        "cas_instance",
-        "results_url",
-        "profile_name",
-        "auth_type",
-    }
+    valid_keys = frozenset(defaults.keys())
     for k in overrides:
         if k not in valid_keys:
             raise ValueError(
-                f"Unknown override '{k}'. Expected one of {valid_keys}"
+                f"Unknown override '{k}'. Expected one of {sorted(valid_keys)}"
             )
     defaults.update(overrides)
     return RsProfile(**defaults)
+
+
+def is_fx_resultstore_enabled(environ: Mapping[str, str]) -> bool:
+    """Returns True if ResultStore is enabled in an `fx` command environment."""
+    rs_mode = (
+        environ.get(_ENV_FX_RESULTSTORE_OVERRIDE, "").strip()
+        or environ.get(_ENV_CONFIG_RESULTSTORE_ENABLED, "").strip()
+        or "none"
+    ).lower()
+    return rs_mode not in _DISABLED_RS_VALUES
 
 
 _SPEC = service_profile.ServiceProfileSpec(
@@ -164,11 +227,15 @@ _SPEC = service_profile.ServiceProfileSpec(
     profiles_relpath=_PROFILES_DIR,
     config_relpath=_CONFIG_PATH,
     description="Manage ResultStore configuration profiles.",
+    serialized_env_vars=_SERIALIZED_ENV_VARS,
 )
 
 _MANAGER = service_profile.ServiceProfileManager(RsProfile, _SPEC)
 
 resolve_paths = _MANAGER.resolve_paths
+has_profile = _MANAGER.has_profile
+strip_env = _MANAGER.strip_env
+apply_profile_override = _MANAGER.apply_profile_override
 main = _MANAGER.main
 
 

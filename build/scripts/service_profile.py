@@ -122,11 +122,15 @@ class ServiceProfile(typing.Protocol):
         """
         ...
 
-    def to_env_dict(self) -> dict[str, str]:
+    def to_env_dict(self, *, fuchsia_dir: Path | None = None) -> dict[str, str]:
         """Serializes profile properties to standard environment variables.
 
         Used by `run` subcommands and child build tools to inject service parameters
         into subprocess execution environments.
+
+        Args:
+            fuchsia_dir: Optional Fuchsia checkout root for resolving
+                checkout-relative paths (such as TLS CA certificate bundles).
 
         Returns:
             Dictionary mapping environment variable names to string values.
@@ -145,6 +149,23 @@ DEFAULT_PROFILE_NAME = "default"
 PROFILE_NAME_KEY = "profile_name"
 
 
+def _is_valid_profile_name(name: str) -> bool:
+    """Returns True if `name` is a safe single-segment profile identifier."""
+    return (
+        bool(name)
+        and "/" not in name
+        and "\\" not in name
+        and name not in (".", "..")
+    )
+
+
+def _validate_profile_name(name: str) -> str:
+    """Validates a profile name, rejecting empty values and path traversal."""
+    if not _is_valid_profile_name(name):
+        raise ValueError(f"Invalid profile name '{name}'.")
+    return name
+
+
 @dataclasses.dataclass(frozen=True)
 class ServiceProfileSpec:
     """Static configuration and metadata defining a service's profile system.
@@ -159,6 +180,10 @@ class ServiceProfileSpec:
         config_relpath: Path relative to the Fuchsia checkout root where the active selected
             profile JSON is stored (e.g., `Path(".fx/config/rbe_profile.json")`).
         description: Description of the service profile tool displayed in CLI help output.
+        serialized_env_vars: Environment variable names serialized by
+            `ServiceProfile.to_env_dict()` (or derived from a profile) that
+            should be stripped when overriding an active profile in an
+            execution environment.
     """
 
     service_name: str
@@ -166,6 +191,7 @@ class ServiceProfileSpec:
     profiles_relpath: Path
     config_relpath: Path
     description: str = ""
+    serialized_env_vars: frozenset[str] = frozenset()
 
 
 @dataclasses.dataclass
@@ -239,6 +265,10 @@ class ServiceProfileManager(Generic[T]):
         profiles_dir = fuchsia_dir / self.spec.profiles_relpath
         config_path = fuchsia_dir / self.spec.config_relpath
 
+        env_override_check = environ.get(self.spec.env_profile_var)
+        if env_override_check:
+            _validate_profile_name(env_override_check)
+
         # LINT.IfChange(service_profile_resolution)
         # 1. Environment variable override has highest precedence
         env_override = environ.get(self.spec.env_profile_var)
@@ -284,6 +314,34 @@ class ServiceProfileManager(Generic[T]):
         """Returns the active profile name."""
         return self.resolve_paths(fuchsia_dir, environ).active_name
 
+    def has_profile(self, fuchsia_dir: Path, name: str) -> bool:
+        """Returns True if a named profile template exists on disk."""
+        if not _is_valid_profile_name(name):
+            return False
+        return (
+            fuchsia_dir / self.spec.profiles_relpath / f"{name}.json"
+        ).is_file()
+
+    def strip_env(self, environ: Mapping[str, str]) -> dict[str, str]:
+        """Returns a copy of `environ` without serialized profile variables."""
+        return {
+            k: v
+            for k, v in environ.items()
+            if k not in self.spec.serialized_env_vars
+        }
+
+    def apply_profile_override(
+        self, environ: Mapping[str, str], name: str
+    ) -> dict[str, str]:
+        """Applies a named profile override to `environ`.
+
+        Strips serialized profile environment variables so downstream loaders
+        resolve the newly selected profile instead of reusing stale ambient
+        serialized state.
+        """
+        _validate_profile_name(name)
+        return self.strip_env(environ) | {self.spec.env_profile_var: name}
+
     def select(self, fuchsia_dir: Path, name: str) -> None:
         """Selects a profile by copying its template and recording the name into the single JSON config.
 
@@ -293,8 +351,9 @@ class ServiceProfileManager(Generic[T]):
 
         Raises:
             FileNotFoundError: If the requested profile template does not exist.
-            ValueError: If the profile template contains invalid JSON.
+            ValueError: If the profile name is invalid or template contains invalid JSON.
         """
+        _validate_profile_name(name)
         template_path = (
             fuchsia_dir / self.spec.profiles_relpath / f"{name}.json"
         )
@@ -343,7 +402,8 @@ class ServiceProfileManager(Generic[T]):
             FileNotFoundError: If the target profile file does not exist.
             ValueError: If profile parsing fails or required fields are invalid.
         """
-        if name:
+        if name is not None:
+            _validate_profile_name(name)
             template_path = (
                 fuchsia_dir / self.spec.profiles_relpath / f"{name}.json"
             )
@@ -374,6 +434,21 @@ class ServiceProfileManager(Generic[T]):
 
         return self.profile_cls.from_dict(data)
 
+    def load_if_present(
+        self, fuchsia_dir: Path, environ: Mapping[str, str]
+    ) -> T | None:
+        """Loads the active profile, or returns None when no default profile exists.
+
+        Returns None only when no explicit environment override or sticky config
+        file is configured and the fallback `default.json` template does not
+        exist on disk (e.g. minimal temporary checkouts in unit tests). Explicit
+        missing overrides and malformed/invalid profile files still raise.
+        """
+        paths = self.resolve_paths(fuchsia_dir, environ)
+        if not paths.active_json.is_file():
+            return None
+        return self.load(fuchsia_dir, environ)
+
     def _cmd_list(
         self, args: argparse.Namespace, environ: Mapping[str, str]
     ) -> int:
@@ -389,7 +464,7 @@ class ServiceProfileManager(Generic[T]):
     def _cmd_select(
         self, args: argparse.Namespace, environ: Mapping[str, str]
     ) -> int:
-        if not args.name or "/" in args.name or "\\" in args.name:
+        if not _is_valid_profile_name(args.name):
             print(
                 f"Error: Invalid profile name '{args.name}'.", file=sys.stderr
             )
@@ -448,12 +523,13 @@ class ServiceProfileManager(Generic[T]):
         self, args: argparse.Namespace, environ: Mapping[str, str]
     ) -> int:
         prof = self.load(args.fuchsia_dir, environ, name=args.profile)
-        new_env = dict(environ)
-        new_env.update(prof.to_env_dict())
         if args.profile:
             # Also select the profile for anything in the command that
             # resolves it from scratch, like Bazel repository rules.
-            new_env[self.spec.env_profile_var] = args.profile
+            base_env = self.apply_profile_override(environ, args.profile)
+        else:
+            base_env = self.strip_env(environ)
+        new_env = base_env | prof.to_env_dict(fuchsia_dir=args.fuchsia_dir)
 
         cmd = args.cmd_args
         if cmd and cmd[0] == "--":

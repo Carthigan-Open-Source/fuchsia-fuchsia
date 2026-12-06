@@ -37,6 +37,29 @@ ENV_PROFILE_NAME = "FX_BUILD_RBE_PROFILE"
 # RBE_platform is read directly by reclient's rewrapper tool to select default platform properties.
 _ENV_RBE_PLATFORM = "RBE_platform"
 
+# All profile-derived environment variables cleared by strip_env() /
+# apply_profile_override() so ambient serialized state cannot shadow a new
+# profile selection.
+_SERIALIZED_ENV_VARS = frozenset(
+    {
+        _ENV_RBE_INSTANCE,
+        _ENV_EXEC_ROOT,
+        _ENV_CONTAINER_IMAGE,
+        _ENV_OS_FAMILY,
+        _ENV_WORKER_POOLS,
+        _ENV_AUTH_TYPE,
+        _ENV_INTERNAL_PROFILE_NAME,
+        _ENV_RBE_PLATFORM,
+    }
+)
+
+# Internal FX_BUILD_INTERNAL_* variables uniquely emitted by to_env_dict().
+# Used to detect a serialized profile environment without misinterpreting
+# standalone tool-native RBE_* overrides (e.g. RBE_instance).
+_INTERNAL_SERIALIZED_ENV_VARS = frozenset(
+    v for v in _SERIALIZED_ENV_VARS if v.startswith("FX_BUILD_INTERNAL_")
+)
+
 # Mandatory pool entries that must be present in worker_pools.
 _REQUIRED_WORKER_POOLS = frozenset({"default", "large"})
 
@@ -223,8 +246,11 @@ class RbeProfile:
                 return parts[1]
         return ""
 
-    def to_env_dict(self) -> dict[str, str]:
+    def to_env_dict(
+        self, *, fuchsia_dir: pathlib.Path | None = None
+    ) -> dict[str, str]:
         """Serializes properties to standard environment variables for subprocesses."""
+        _ = fuchsia_dir
         default_pool = self.worker_pools.get("default")
         if not default_pool:
             raise ValueError(
@@ -302,19 +328,42 @@ class RbeProfile:
         )
 
 
+def _has_serialized_profile_env(environ: Mapping[str, str]) -> bool:
+    """Returns True if `environ` carries internal serialized profile variables."""
+    return any(k in environ for k in _INTERNAL_SERIALIZED_ENV_VARS)
+
+
 def load(
     fuchsia_dir: pathlib.Path,
     environ: Mapping[str, str],
     name: str | None = None,
 ) -> RbeProfile:
     """Loads the active RBE profile, prioritizing env variables over on-disk files."""
-    if _ENV_RBE_INSTANCE in environ and name is None:
+    if _has_serialized_profile_env(environ) and name is None:
         return RbeProfile.from_env_dict(environ)
 
     try:
         return _MANAGER.load(fuchsia_dir, environ, name=name)
     except FileNotFoundError as e:
         raise ValueError(f"Unknown RBE profile '{name}': {e}")
+
+
+def load_if_present(
+    fuchsia_dir: pathlib.Path,
+    environ: Mapping[str, str],
+) -> RbeProfile | None:
+    """Loads the active RBE profile, or returns None if no default profile exists.
+
+    Still raises ValueError for malformed serialized environment variables,
+    invalid profile JSON, or an unknown ENV_PROFILE_NAME override.
+    """
+    if _has_serialized_profile_env(environ):
+        return RbeProfile.from_env_dict(environ)
+
+    try:
+        return _MANAGER.load_if_present(fuchsia_dir, environ)
+    except FileNotFoundError as e:
+        raise ValueError(f"Unknown RBE profile: {e}") from e
 
 
 def fake(**overrides: Any) -> RbeProfile:
@@ -331,19 +380,11 @@ def fake(**overrides: Any) -> RbeProfile:
         "os_family": "fake-os",
         "auth_type": "fake-auth",
     }
-    valid_keys = {
-        "rbe_instance",
-        "remote_exec_root",
-        "container_image",
-        "worker_pools",
-        "profile_name",
-        "os_family",
-        "auth_type",
-    }
+    valid_keys = frozenset(defaults.keys())
     for k in overrides:
         if k not in valid_keys:
             raise ValueError(
-                f"Unknown override '{k}'. Expected one of {valid_keys}"
+                f"Unknown override '{k}'. Expected one of {sorted(valid_keys)}"
             )
     defaults.update(overrides)
     if isinstance(defaults["remote_exec_root"], (str, pathlib.PurePath)):
@@ -359,11 +400,15 @@ _SPEC = service_profile.ServiceProfileSpec(
     profiles_relpath=_PROFILES_DIR,
     config_relpath=_CONFIG_PATH,
     description="Manage RBE (Remote Build Execution) configuration profiles.",
+    serialized_env_vars=_SERIALIZED_ENV_VARS,
 )
 
 _MANAGER = service_profile.ServiceProfileManager(RbeProfile, _SPEC)
 
 resolve_paths = _MANAGER.resolve_paths
+has_profile = _MANAGER.has_profile
+strip_env = _MANAGER.strip_env
+apply_profile_override = _MANAGER.apply_profile_override
 main = _MANAGER.main
 
 
