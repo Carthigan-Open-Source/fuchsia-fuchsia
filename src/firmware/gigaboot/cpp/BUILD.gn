@@ -319,10 +319,15 @@ template("gigaboot_esp") {
 
     cflags = [ "-DAVB_COMPILATION" ]
 
+    assert(gigaboot_fastboot_timeout_seconds >= 0,
+           "gigaboot_fastboot_timeout_seconds must be non-negative")
+
     _stop_in_fastboot =
         defined(invoker.stop_in_fastboot) && invoker.stop_in_fastboot
 
-    defines = []
+    defines = [
+      "GIGABOOT_FASTBOOT_TIMEOUT_SECONDS=$gigaboot_fastboot_timeout_seconds",
+    ]
 
     # TODO(b/368647237): This is a temporary switch for enabling GBL boot in
     # Gigaboot for test and development. It will be removed once we fully

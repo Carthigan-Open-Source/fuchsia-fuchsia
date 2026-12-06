@@ -31,8 +31,10 @@ class InputReceiver {
   // return the first valid key pressed before the timeout expired,
   // or std::nullopt if no valid key was pressed before the end of the timeout.
   //
-  // If the prompt string is not empty, it is printed once every second with a countdown
-  // of the remaining timeout in seconds.
+  // If timeout is <= 0, performs a single non-blocking key poll without printing
+  // the prompt or modifying cursor state. Otherwise, if the prompt string is not
+  // empty, it is printed once every second with a countdown of the remaining
+  // timeout in seconds.
   std::optional<char> GetKeyPrompt(std::string_view valid_keys, zx::duration timeout,
                                    std::string_view prompt = "");
 

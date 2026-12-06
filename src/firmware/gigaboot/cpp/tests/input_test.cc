@@ -288,4 +288,75 @@ TEST_F(InputReceiverTest, GetKeyPromptTimeout) {
   EXPECT_EQ(receiver.GetKeyPrompt("f", zx::sec(5)), std::nullopt);
 }
 
+TEST_F(InputReceiverTest, GetKeyPromptZeroTimeoutNoKey) {
+  SetupXefi(mock_services_, nullptr, mock_input_.protocol(), mock_output_.protocol());
+  EXPECT_CALL(mock_output_, EnableCursor).Times(0);
+  EXPECT_CALL(mock_output_, SetCursorPosition).Times(0);
+  EXPECT_CALL(mock_services_, CreateEvent).Times(0);
+  EXPECT_CALL(mock_services_, SetTimer).Times(0);
+  EXPECT_CALL(mock_services_, CheckEvent).Times(0);
+  EXPECT_CALL(mock_input_, ReadKeyStroke).WillOnce(::testing::Return(EFI_NOT_READY));
+
+  InputReceiver receiver(&system_table_);
+  EXPECT_EQ(receiver.GetKeyPrompt("f", zx::sec(0), "Auto boot in"), std::nullopt);
+}
+
+TEST_F(InputReceiverTest, GetKeyPromptZeroTimeoutValidKey) {
+  SetupXefi(mock_services_, nullptr, mock_input_.protocol(), mock_output_.protocol());
+  EXPECT_CALL(mock_output_, EnableCursor).Times(0);
+  EXPECT_CALL(mock_output_, SetCursorPosition).Times(0);
+  EXPECT_CALL(mock_services_, CreateEvent).Times(0);
+  EXPECT_CALL(mock_services_, SetTimer).Times(0);
+  mock_input_.ExpectReadKeyStroke('f');
+
+  InputReceiver receiver(&system_table_);
+  EXPECT_EQ(receiver.GetKeyPrompt("f", zx::sec(0), "Auto boot in"), 'f');
+}
+
+TEST_F(InputReceiverTest, GetKeyPromptZeroTimeoutWrongKey) {
+  SetupXefi(mock_services_, nullptr, mock_input_.protocol(), mock_output_.protocol());
+  EXPECT_CALL(mock_output_, EnableCursor).Times(0);
+  EXPECT_CALL(mock_output_, SetCursorPosition).Times(0);
+  EXPECT_CALL(mock_services_, CreateEvent).Times(0);
+  EXPECT_CALL(mock_services_, SetTimer).Times(0);
+  mock_input_.ExpectReadKeyStroke('z');
+
+  InputReceiver receiver(&system_table_);
+  EXPECT_EQ(receiver.GetKeyPrompt("f", zx::sec(0), "Auto boot in"), std::nullopt);
+}
+
+TEST_F(InputReceiverTest, GetKeyPromptNegativeTimeoutPollsOnce) {
+  SetupXefi(mock_services_, nullptr, mock_input_.protocol(), mock_output_.protocol());
+  EXPECT_CALL(mock_output_, EnableCursor).Times(0);
+  EXPECT_CALL(mock_output_, SetCursorPosition).Times(0);
+  EXPECT_CALL(mock_services_, CreateEvent).Times(0);
+  EXPECT_CALL(mock_services_, SetTimer).Times(0);
+  EXPECT_CALL(mock_input_, ReadKeyStroke).WillOnce(::testing::Return(EFI_NOT_READY));
+
+  InputReceiver receiver(&system_table_);
+  EXPECT_EQ(receiver.GetKeyPrompt("f", zx::sec(-1), "Auto boot in"), std::nullopt);
+}
+
+TEST_F(InputReceiverTest, GetKeyPromptSubSecondTimeout) {
+  SetupXefi(mock_services_, nullptr, mock_input_.protocol(), mock_output_.protocol());
+  {
+    ::testing::InSequence s;
+    EXPECT_CALL(mock_output_, EnableCursor(false)).WillOnce(::testing::Return(EFI_SUCCESS));
+    EXPECT_CALL(mock_output_, EnableCursor(true)).WillOnce(::testing::Return(EFI_SUCCESS));
+  }
+  EXPECT_CALL(mock_input_, ReadKeyStroke).WillOnce(::testing::Return(EFI_NOT_READY));
+  EXPECT_CALL(mock_services_, CreateEvent(EVT_TIMER, 0, nullptr, nullptr, ::testing::_))
+      .WillOnce(::testing::DoAll(::testing::SetArgPointee<4>(&event_payload_),
+                                 ::testing::Return(EFI_SUCCESS)));
+  // 250ms in UEFI 100ns timer ticks.
+  EXPECT_CALL(mock_services_, SetTimer(&event_payload_, TimerRelative, uint64_t{250} * 1000 * 10))
+      .WillOnce(::testing::Return(EFI_SUCCESS));
+  EXPECT_CALL(mock_services_, CheckEvent(&event_payload_)).WillOnce(::testing::Return(EFI_SUCCESS));
+  EXPECT_CALL(mock_services_, CloseEvent(&event_payload_)).WillOnce(::testing::Return(EFI_SUCCESS));
+  EXPECT_CALL(mock_output_, SetCursorPosition(0, 0)).WillRepeatedly(::testing::Return(EFI_SUCCESS));
+
+  InputReceiver receiver(&system_table_);
+  EXPECT_EQ(receiver.GetKeyPrompt("f", zx::msec(250)), std::nullopt);
+}
+
 }  // namespace gigaboot

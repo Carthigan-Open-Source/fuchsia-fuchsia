@@ -163,6 +163,19 @@ std::optional<char> InputReceiver::GetKeyPrompt(std::string_view valid_keys, zx:
     return std::nullopt;
   }
 
+  auto poll_valid_key = [&](zx::duration wait) -> std::optional<char> {
+    fit::result<efi_status, char> key = GetKey(wait);
+    if (key.is_ok() &&
+        std::find(valid_keys.cbegin(), valid_keys.cend(), *key) != valid_keys.cend()) {
+      return *key;
+    }
+    return std::nullopt;
+  };
+
+  if (timeout <= zx::duration(0)) {
+    return poll_valid_key(zx::duration(0));
+  }
+
   Cursor cursor(sys_, (sys_->ConOut->Mode) ? *sys_->ConOut->Mode : simple_text_output_mode());
   cursor.SetVisibility(false);
 
@@ -176,10 +189,8 @@ std::optional<char> InputReceiver::GetKeyPrompt(std::string_view valid_keys, zx:
       }
     }
 
-    fit::result<efi_status, char> key = GetKey(zx::sec(1));
-    if (key.is_ok() &&
-        std::find(valid_keys.cbegin(), valid_keys.cend(), *key) != valid_keys.cend()) {
-      return *key;
+    if (std::optional<char> key = poll_valid_key(std::min(timeout, zx::sec(1)))) {
+      return key;
     }
 
     cursor.ResetPosition();

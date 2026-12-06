@@ -107,10 +107,18 @@ void SetSerial() {
   gEfiSystemTable->ConOut = conn_out;
 }
 
+#ifndef GIGABOOT_FASTBOOT_TIMEOUT_SECONDS
+#define GIGABOOT_FASTBOOT_TIMEOUT_SECONDS 2
+#endif
+static_assert(GIGABOOT_FASTBOOT_TIMEOUT_SECONDS >= 0,
+              "GIGABOOT_FASTBOOT_TIMEOUT_SECONDS must be non-negative");
+
 bool CheckFastbootKey() {
-  constexpr zx::duration timeout = zx::sec(2);
+  constexpr zx::duration timeout = zx::sec(GIGABOOT_FASTBOOT_TIMEOUT_SECONDS);
   gigaboot::InputReceiver receiver(gEfiSystemTable);
-  printf("Press f to enter fastboot.\n");
+  if constexpr (GIGABOOT_FASTBOOT_TIMEOUT_SECONDS > 0) {
+    printf("Press f to enter fastboot.\n");
+  }
   std::optional<char> key = receiver.GetKeyPrompt("f", timeout, "Auto boot in");
   return key == 'f';
 }
