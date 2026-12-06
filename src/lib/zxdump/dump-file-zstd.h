@@ -6,6 +6,8 @@
 #define SRC_LIB_ZXDUMP_DUMP_FILE_ZSTD_H_
 
 #include <forward_list>
+#include <limits>
+#include <optional>
 
 #include <zstd/zstd.h>
 
@@ -21,7 +23,12 @@ class DumpFile::Zstd : public DumpFile {
   Zstd() = delete;
 
   Zstd(DumpFile& file, FileRange where)
-      : file_{&file}, file_pos_{where.offset, 0}, ctx_{ZSTD_createDCtx()} {}
+      : file_{&file},
+        file_pos_{.offset = where.offset, .size = 0},
+        file_end_(where.size > std::numeric_limits<uint64_t>::max() - where.offset
+                      ? std::numeric_limits<uint64_t>::max()
+                      : where.offset + where.size),
+        ctx_{ZSTD_createDCtx()} {}
 
   Zstd(Zstd&&) = default;
   Zstd& operator=(Zstd&&) = default;
@@ -38,8 +45,13 @@ class DumpFile::Zstd : public DumpFile {
 
   void shrink_to_fit() override;
 
+  struct PumpResult {
+    size_t consumed = 0;
+    size_t produced = 0;
+  };
+
   // Put some data through the decompressor.
-  fit::result<Error, bool> Pump(ByteView compressed, size_t skip);
+  fit::result<Error, PumpResult> Pump(ByteView compressed, size_t skip);
 
  private:
   struct FreeCtx {
@@ -54,8 +66,10 @@ class DumpFile::Zstd : public DumpFile {
   // more to read.
   DumpFile* file_;
   FileRange file_pos_{};
+  uint64_t file_end_ = 0;
 
   std::unique_ptr<ZSTD_DCtx, FreeCtx> ctx_;  // Decompressor state.
+  std::optional<Error> error_;               // Sticky decompression failure.
 
   // Decompression writes into this buffer, corresponding to a range of the
   // uncompressed file image.  This acts as the ephemeral buffer too.

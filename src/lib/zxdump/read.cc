@@ -209,18 +209,27 @@ class TaskHolder::JobTree {
 
   // Insert any number of dumps by reading a core file or an archive.
   fit::result<Error> Insert(fbl::unique_fd fd, bool read_memory) {
+    auto old_front = dumps_.begin();
     if (auto result = DumpFile::Open(std::move(fd)); result.is_error()) {
       return result.take_error();
     } else {
       dumps_.push_front(std::move(result).value());
     }
     auto& file = *dumps_.front();
-    auto result = Read(file, read_memory, {0, file.size()});
-    if (!read_memory) {
-      file.shrink_to_fit();
-    }
-    if (file.size() == 0) {
-      dumps_.pop_front();
+    auto result = Read(file, read_memory, {.offset = 0, .size = file.size()});
+    // Shrink and prune any newly pushed DumpFiles (including streaming
+    // decompressors pushed ahead of the underlying file) in reverse creation
+    // order so decompressors release their parent reference before empty
+    // underlying files are erased.
+    for (auto prev = dumps_.before_begin(), it = dumps_.begin(); it != old_front;) {
+      if (!read_memory) {
+        (*it)->shrink_to_fit();
+      }
+      if ((*it)->size() == 0) {
+        it = dumps_.erase_after(prev);
+      } else {
+        prev = it++;
+      }
     }
     return result;
   }
