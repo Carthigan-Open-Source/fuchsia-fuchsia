@@ -311,16 +311,21 @@ def resolve_build_auth_type(
     env: Mapping[str, str] | None = None,
     fuchsia_dir: Path | None = None,
     service_env_var: str = ENV_RBE_AUTH_TYPE,
+    profile_auth_type: str | None = None,
 ) -> AuthType:
     """Resolves effective build authentication type (loas, oauth, machine, none).
 
     Precedence:
-      1. use_machine_credentials -> machine
-      2. auth_type != AUTO -> explicit auth_type
-      3. env.get(service_env_var) -> inherited parent wrapper environment
-      4. cached_auth_type() -> auth type cached by `fx rbe`
-      5. detect_system_auth_type() -> host system detection (cached when env is None)
+      1. profile_auth_type == "none" -> unauthenticated service profile
+      2. use_machine_credentials -> machine
+      3. auth_type != AUTO -> explicit auth_type
+      4. env.get(service_env_var) -> inherited parent wrapper environment
+      5. cached_auth_type() -> auth type cached by `fx rbe`
+      6. detect_system_auth_type() -> host system detection (cached when env is None)
     """
+    if profile_auth_type == AuthType.NONE.value:
+        return AuthType.NONE
+
     if use_machine_credentials:
         return AuthType.MACHINE
 

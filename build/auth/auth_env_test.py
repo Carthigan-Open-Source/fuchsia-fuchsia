@@ -774,6 +774,84 @@ class ResolveBuildAuthTypeTest(unittest.TestCase):
                 env={auth_env.ENV_RBE_AUTH_TYPE: "bogus_type"},
             )
 
+    @mock.patch.object(
+        auth_env,
+        "cached_auth_type",
+        autospec=True,
+        spec_set=True,
+        return_value=auth_env.AuthType.LOAS,
+    )
+    @mock.patch.object(
+        select_auth_method,
+        "select_auth_method",
+        autospec=True,
+        spec_set=True,
+    )
+    def test_profile_auth_type_none_precedence(
+        self, mock_select: mock.Mock, mock_cached: mock.Mock
+    ) -> None:
+        # profile_auth_type="none" takes highest precedence (matching
+        # main_build.py) so credentials are never sent to unauthenticated
+        # endpoints even under machine mode, explicit flags, or ambient env.
+        self.assertEqual(
+            auth_env.resolve_build_auth_type(
+                auth_type=auth_env.AuthType.AUTO,
+                env={},
+                fuchsia_dir=Path("/fuchsia"),
+                profile_auth_type="none",
+            ),
+            auth_env.AuthType.NONE,
+        )
+        self.assertEqual(
+            auth_env.resolve_build_auth_type(
+                auth_type=auth_env.AuthType.AUTO,
+                use_machine_credentials=True,
+                env={},
+                profile_auth_type="none",
+            ),
+            auth_env.AuthType.NONE,
+        )
+        self.assertEqual(
+            auth_env.resolve_build_auth_type(
+                auth_type=auth_env.AuthType.OAUTH,
+                env={},
+                profile_auth_type="none",
+            ),
+            auth_env.AuthType.NONE,
+        )
+        self.assertEqual(
+            auth_env.resolve_build_auth_type(
+                auth_type=auth_env.AuthType.AUTO,
+                env={auth_env.ENV_RBE_AUTH_TYPE: "loas"},
+                profile_auth_type="none",
+            ),
+            auth_env.AuthType.NONE,
+        )
+        mock_cached.assert_not_called()
+        mock_select.assert_not_called()
+
+        # Non-"none" profile auth (e.g. "google") honors env overrides and
+        # falls through to cached auth.
+        self.assertEqual(
+            auth_env.resolve_build_auth_type(
+                auth_type=auth_env.AuthType.AUTO,
+                env={auth_env.ENV_RBE_AUTH_TYPE: "oauth"},
+                fuchsia_dir=Path("/fuchsia"),
+                profile_auth_type="google",
+            ),
+            auth_env.AuthType.OAUTH,
+        )
+        self.assertEqual(
+            auth_env.resolve_build_auth_type(
+                auth_type=auth_env.AuthType.AUTO,
+                env={},
+                fuchsia_dir=Path("/fuchsia"),
+                profile_auth_type="google",
+            ),
+            auth_env.AuthType.LOAS,
+        )
+        mock_cached.assert_called_once_with(Path("/fuchsia"))
+
 
 class ResolveRbeAuthEnvTest(unittest.TestCase):
     @mock.patch.object(
