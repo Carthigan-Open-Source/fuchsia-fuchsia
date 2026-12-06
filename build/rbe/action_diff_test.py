@@ -28,16 +28,14 @@ class ActionDifferTests(unittest.TestCase):
         right_log_dump = log_pb2.LogDump()
         left = reproxy_logs.ReproxyLog(left_log_dump)
         right = reproxy_logs.ReproxyLog(right_log_dump)
-        cfg: dict[str, str] = dict()
-        action_diff.ActionDiffer(left, right, cfg)
+        action_diff.ActionDiffer(left, right)
 
     def test_trace_output_not_in_record(self) -> None:
         left_log_dump = log_pb2.LogDump()
         right_log_dump = log_pb2.LogDump()
         left = reproxy_logs.ReproxyLog(left_log_dump)
         right = reproxy_logs.ReproxyLog(right_log_dump)
-        cfg: dict[str, str] = dict()
-        diff = action_diff.ActionDiffer(left, right, cfg)
+        diff = action_diff.ActionDiffer(left, right)
         path = Path("does/not/exist.txt")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -63,8 +61,7 @@ class ActionDifferTests(unittest.TestCase):
         right_log_dump = log_pb2.LogDump(records=[right_record])
         left = reproxy_logs.ReproxyLog(left_log_dump)
         right = reproxy_logs.ReproxyLog(right_log_dump)
-        cfg: dict[str, str] = dict()
-        diff = action_diff.ActionDiffer(left, right, cfg)
+        diff = action_diff.ActionDiffer(left, right)
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -88,8 +85,7 @@ class ActionDifferTests(unittest.TestCase):
         right_log_dump = log_pb2.LogDump(records=[right_record])
         left = reproxy_logs.ReproxyLog(left_log_dump)
         right = reproxy_logs.ReproxyLog(right_log_dump)
-        cfg: dict[str, str] = dict()
-        diff = action_diff.ActionDiffer(left, right, cfg)
+        diff = action_diff.ActionDiffer(left, right)
 
         left_action = remotetool.ShowActionResult(
             command=["twiddle", "dum"],
@@ -134,8 +130,7 @@ class ActionDifferTests(unittest.TestCase):
         right_log_dump = log_pb2.LogDump(records=[right_record])
         left = reproxy_logs.ReproxyLog(left_log_dump)
         right = reproxy_logs.ReproxyLog(right_log_dump)
-        cfg: dict[str, str] = dict()
-        diff = action_diff.ActionDiffer(left, right, cfg)
+        diff = action_diff.ActionDiffer(left, right)
 
         left_action = remotetool.ShowActionResult(
             command=["twiddle"],
@@ -180,8 +175,7 @@ class ActionDifferTests(unittest.TestCase):
         right_log_dump = log_pb2.LogDump(records=[right_record])
         left = reproxy_logs.ReproxyLog(left_log_dump)
         right = reproxy_logs.ReproxyLog(right_log_dump)
-        cfg: dict[str, str] = dict()
-        diff = action_diff.ActionDiffer(left, right, cfg)
+        diff = action_diff.ActionDiffer(left, right)
 
         left_action = remotetool.ShowActionResult(
             command=["twiddle"],
@@ -228,8 +222,7 @@ class ActionDifferTests(unittest.TestCase):
         right_log_dump = log_pb2.LogDump(records=[right_record])
         left = reproxy_logs.ReproxyLog(left_log_dump)
         right = reproxy_logs.ReproxyLog(right_log_dump)
-        cfg: dict[str, str] = dict()
-        diff = action_diff.ActionDiffer(left, right, cfg)
+        diff = action_diff.ActionDiffer(left, right)
 
         left_action = remotetool.ShowActionResult(
             command=["twiddle"],
@@ -283,8 +276,7 @@ class ActionDifferTests(unittest.TestCase):
         right_log_dump = log_pb2.LogDump(records=[right_record])
         left = reproxy_logs.ReproxyLog(left_log_dump)
         right = reproxy_logs.ReproxyLog(right_log_dump)
-        cfg: dict[str, str] = dict()
-        diff = action_diff.ActionDiffer(left, right, cfg)
+        diff = action_diff.ActionDiffer(left, right)
 
         # actions for the outer call to trace_artifact()
         outer_left_action = remotetool.ShowActionResult(
@@ -377,8 +369,7 @@ class ActionDifferTests(unittest.TestCase):
         )
         left = reproxy_logs.ReproxyLog(left_log_dump)
         right = reproxy_logs.ReproxyLog(right_log_dump)
-        cfg: dict[str, str] = dict()
-        diff = action_diff.ActionDiffer(left, right, cfg)
+        diff = action_diff.ActionDiffer(left, right)
 
         # actions for the outer call to trace_artifact()
         outer_left_action = remotetool.ShowActionResult(
@@ -451,8 +442,7 @@ class ActionDifferTests(unittest.TestCase):
         right_log_dump = log_pb2.LogDump(records=[right_record])
         left = reproxy_logs.ReproxyLog(left_log_dump)
         right = reproxy_logs.ReproxyLog(right_log_dump)
-        cfg: dict[str, str] = dict()
-        diff = action_diff.ActionDiffer(left, right, cfg)
+        diff = action_diff.ActionDiffer(left, right)
 
         left_action = remotetool.ShowActionResult(
             command=["twiddle", "dum"],
@@ -488,8 +478,7 @@ class ActionDifferTests(unittest.TestCase):
         right_log_dump = log_pb2.LogDump(records=[right_record])
         left = reproxy_logs.ReproxyLog(left_log_dump)
         right = reproxy_logs.ReproxyLog(right_log_dump)
-        cfg: dict[str, str] = dict()
-        diff = action_diff.ActionDiffer(left, right, cfg)
+        diff = action_diff.ActionDiffer(left, right)
 
         left_action = remotetool.ShowActionResult(
             command=["twiddle", "dum"],
@@ -562,8 +551,7 @@ class ActionDifferTests(unittest.TestCase):
         )
         left = reproxy_logs.ReproxyLog(left_log_dump)
         right = reproxy_logs.ReproxyLog(right_log_dump)
-        cfg: dict[str, str] = dict()
-        diff = action_diff.ActionDiffer(left, right, cfg)
+        diff = action_diff.ActionDiffer(left, right)
 
         # actions for the outer call to trace_artifact()
         outer_left_action = remotetool.ShowActionResult(
@@ -627,20 +615,31 @@ class ActionDifferTests(unittest.TestCase):
             )
         )
 
-    @mock.patch.object(reproxy_logs, "parse_logs")
-    @mock.patch.object(remotetool, "configure")
+    @mock.patch.object(reproxy_logs, "parse_logs", autospec=True)
+    @mock.patch.object(remotetool, "configure", autospec=True)
+    @mock.patch.object(
+        action_diff,
+        "ActionDiffer",
+        wraps=action_diff.ActionDiffer,
+        autospec=True,
+    )
     def test_main_uses_configure_remotetool(
-        self, mock_configure: mock.Mock, mock_parse_logs: mock.Mock
+        self,
+        mock_differ: mock.Mock,
+        mock_configure: mock.Mock,
+        mock_parse_logs: mock.Mock,
     ) -> None:
         left = reproxy_logs.ReproxyLog(log_pb2.LogDump())
         right = reproxy_logs.ReproxyLog(log_pb2.LogDump())
         mock_parse_logs.return_value = [left, right]
-        mock_configure.return_value = remotetool.RemoteTool(
+        configured_tool = remotetool.RemoteTool(
             {
                 "service": "remotebuildexecution.googleapis.com:443",
                 "instance": "projects/profile-proj/instances/default",
-            }
+            },
+            auth_type="none",
         )
+        mock_configure.return_value = configured_tool
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc = action_diff.main(
@@ -655,6 +654,9 @@ class ActionDifferTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         mock_configure.assert_called_once_with(
             remotetool._REPROXY_CFG, env=os.environ
+        )
+        mock_differ.assert_called_once_with(
+            left=left, right=right, rtool=configured_tool
         )
 
 

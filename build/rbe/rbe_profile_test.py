@@ -343,6 +343,24 @@ class RbeProfileTest(unittest.TestCase):
             rbe_profile.fake(nonexistent_key=True)
         self.assertIn("nonexistent_key", str(ctx.exception))
 
+    def test_rbe_instance_validation_depends_on_auth_type(self) -> None:
+        with self.assertRaises(ValueError) as ctx:
+            rbe_profile.fake(rbe_instance="main", auth_type="google")
+        self.assertIn("projects/", str(ctx.exception))
+
+        for non_gcp_instance in ("", "main", "default"):
+            with self.subTest(instance=non_gcp_instance):
+                profile = rbe_profile.fake(
+                    rbe_instance=non_gcp_instance,
+                    auth_type="none",
+                )
+                self.assertEqual(profile.rbe_instance, non_gcp_instance)
+                self.assertEqual(profile.quota_project, "")
+                reconstructed = rbe_profile.load(
+                    pathlib.Path("/nonexistent"), profile.to_env_dict()
+                )
+                self.assertEqual(reconstructed, profile)
+
     def test_validate_remote_exec_root(self) -> None:
         for raw_root, expected_norm in (
             ("/", pathlib.PurePosixPath("/")),

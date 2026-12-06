@@ -27,8 +27,13 @@ build:_remote_analysis --define=EXECUTOR=remote
 # Setup remote build (RBE)
 build:_remote_common --remote_instance_name={remote_instance_name}
 build:_remote_common --incompatible_strict_action_env=true
-build:_remote_common --google_default_credentials=true
-# Only accept outputs from remote execution on the back-end (remote workers).
+# --google_default_credentials is a single global Bazel flag (default: false)
+# shared by both RBE (--config=_remote_common) and BES (--config=_bes_common).
+# When a service disables auth (auth_type="none"), we omit the flag instead of
+# emitting =false so a mixed build (e.g., unauthenticated RBE with Google
+# ResultStore via `--config=resultstore --config=remote`) does not clobber the
+# other service's =true depending on --config evaluation order.
+{rbe_google_default_credentials_config}# Only accept outputs from remote execution on the back-end (remote workers).
 build:_remote_common --noremote_upload_local_results
 # --remote_proxy may be passed at run time, with a pointer to a temporary socket.
 # Tell bazel to download (all,minimal,toplevel) remote build artifacts.
@@ -54,8 +59,7 @@ build:nocache --noremote_accept_cached
 
 # Build event protocol (BEP) streaming
 build:_bes_common --google_auth_scopes=https://www.googleapis.com/auth/cloud-platform
-build:_bes_common --google_default_credentials=true
-build:_bes_common --bes_instance_name={rs_project}
+{rs_google_default_credentials_config}build:_bes_common --bes_instance_name={rs_project}
 build:_bes_common --bes_header=X-Goog-User-Project={rs_project}
 build:_bes_common --bes_keywords=fuchsia
 

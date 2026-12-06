@@ -87,11 +87,13 @@ class ActionDiffer(object):
         self,
         left: reproxy_logs.ReproxyLog,
         right: reproxy_logs.ReproxyLog,
-        reproxy_cfg: dict[str, str],
+        rtool: remotetool.RemoteTool | None = None,
     ):
         self._left = left
         self._right = right
-        self._remotetool = remotetool.RemoteTool(reproxy_cfg)
+        self._remotetool = (
+            rtool if rtool is not None else remotetool.RemoteTool({})
+        )
 
     @property
     def left(self) -> reproxy_logs.ReproxyLog:
@@ -338,12 +340,10 @@ def main(argv: Sequence[str]) -> int:
     logs = reproxy_logs.parse_logs(main_args.reproxy_logs)
     # len(logs) == 2, enforced by _MAIN_ARG_PARSER.
 
-    reproxy_cfg = remotetool.configure(
-        remotetool._REPROXY_CFG, env=os.environ
-    ).config
+    rtool = remotetool.configure(remotetool._REPROXY_CFG, env=os.environ)
 
     left, right = logs
-    differ = ActionDiffer(left=left, right=right, reproxy_cfg=reproxy_cfg)
+    differ = ActionDiffer(left=left, right=right, rtool=rtool)
 
     if main_args.output_file:
         # Compare starting with an artifact produced in both reproxy logs.

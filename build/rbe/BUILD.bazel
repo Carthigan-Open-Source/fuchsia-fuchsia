@@ -545,6 +545,7 @@ py_library(
     visibility = ["//build/scripts:__pkg__"],
     deps = [
         ":build_summary",
+        ":rbe_profile",
         "//build/auth:auth_env",
         "//build/scripts:python_subprocess",
         "//build/scripts:signal_utils",

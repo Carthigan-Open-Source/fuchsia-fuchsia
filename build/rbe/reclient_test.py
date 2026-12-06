@@ -43,6 +43,17 @@ class ReclientFlagsTests(unittest.TestCase):
             ["--use_application_default_credentials=true"],
         )
 
+    def test_no_auth_flags(self) -> None:
+        self.assertSequenceEqual(
+            reclient.no_auth_flags(),
+            (
+                "--service_no_auth=true",
+                "--use_application_default_credentials=false",
+                "--use_gce_credentials=false",
+                "--credentials_helper=",
+            ),
+        )
+
 
 class CanonicalWorkingDirTests(unittest.TestCase):
     def test_empty(self) -> None:

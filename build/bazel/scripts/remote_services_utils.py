@@ -78,9 +78,11 @@ def generate_rbe_config(
                 input_files.add(path)
 
     config["rbe_instance"] = rbe_prof.rbe_instance
+    config["rbe_auth_type"] = rbe_prof.auth_type
     config["container_image"] = rbe_prof.container_image
     config["rs_instance"] = rs_prof.rs_instance
     config["rs_project"] = rs_prof.rs_project
+    config["rs_auth_type"] = rs_prof.auth_type
     config["cas_instance"] = rs_prof.cas_instance
     config["results_url"] = rs_prof.results_url
 
@@ -107,11 +109,24 @@ def generate_rbe_template_substitutions(
         k, _, v = pv.partition("=")
         platform_vars[k] = v
 
+    rbe_auth_type = config_dict.get("rbe_auth_type", "google")
+    rs_auth_type = config_dict.get("rs_auth_type", "google")
+
     return {
         "remote_download_outputs": remote_download_outputs,
         "remote_instance_name": config_dict["rbe_instance"],
+        "rbe_google_default_credentials_config": (
+            "build:_remote_common --google_default_credentials=true\n"
+            if rbe_auth_type == "google"
+            else ""
+        ),
         "rs_instance": config_dict["rs_instance"],
         "rs_project": config_dict["rs_project"],
+        "rs_google_default_credentials_config": (
+            "build:_bes_common --google_default_credentials=true\n"
+            if rs_auth_type == "google"
+            else ""
+        ),
         "cas_instance": config_dict["cas_instance"],
         "results_url": config_dict["results_url"],
         "container_image": config_dict.get("container_image")

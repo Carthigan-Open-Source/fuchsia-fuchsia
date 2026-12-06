@@ -342,6 +342,52 @@ class RemotetoolRunTests(unittest.TestCase):
         cmd = mock_call.call_args.args[0]
         self.assertIn("--fake_gce_flag", cmd)
 
+    @mock.patch.object(
+        reclient,
+        "no_auth_flags",
+        return_value=("--use_application_default_credentials=false",),
+        autospec=True,
+    )
+    @mock.patch.object(
+        cl_utils,
+        "subprocess_call",
+        return_value=cl_utils.SubprocessResult(0),
+        autospec=True,
+    )
+    def test_run_none_disables_adc_credentials(
+        self, mock_call: mock.Mock, mock_no_auth_flags: mock.Mock
+    ) -> None:
+        self.mock_resolve_auth.return_value = auth_env.AuthType.NONE
+        self.tool.run(args=["--operation", "show_action"], env={})
+        mock_no_auth_flags.assert_called_once_with()
+        cmd = mock_call.call_args.args[0]
+        self.assertIn("--use_application_default_credentials=false", cmd)
+
+    @mock.patch.object(
+        auth_env,
+        "_probe_system_auth_type",
+        autospec=True,
+        spec_set=True,
+    )
+    @mock.patch.object(
+        cl_utils,
+        "subprocess_call",
+        return_value=cl_utils.SubprocessResult(0),
+        autospec=True,
+    )
+    def test_run_profile_auth_none_skips_auth_probe(
+        self, mock_call: mock.Mock, mock_probe: mock.Mock
+    ) -> None:
+        self._resolve_auth_patcher.stop()
+        tool = remotetool.RemoteTool(reproxy_cfg=_TEST_CFG, auth_type="none")
+        tool.run(args=["--operation", "show_action"], env={})
+        mock_probe.assert_not_called()
+        cmd = mock_call.call_args.args[0]
+        self.assertIn("--service_no_auth=true", cmd)
+        self.assertIn("--use_application_default_credentials=false", cmd)
+        self.assertIn("--use_gce_credentials=false", cmd)
+        self.assertIn("--credentials_helper=", cmd)
+
     def test_run_failure(self) -> None:
         exit_code = 1
         with mock.patch.object(

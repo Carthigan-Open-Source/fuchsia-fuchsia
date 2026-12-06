@@ -124,9 +124,11 @@ class RbeProfile:
     """Represents a validated Remote Build Execution (RBE) profile configuration.
 
     Attributes:
-        rbe_instance: The fully-qualified RBE instance name. Must match the
-            standard format: `projects/{project_id}/instances/{instance_name}`
-            (e.g., `projects/rbe-fuchsia-prod/instances/default`).
+        rbe_instance: The RBE instance name. When `auth_type` is `"google"`,
+            must match the GCP format `projects/{project_id}/instances/{instance_name}`
+            (e.g., `projects/rbe-fuchsia-prod/instances/default`). Non-Google
+            RBE backends (`auth_type != "google"`) may use any REAPI instance
+            name (including `""` or `"default"`).
         remote_exec_root: The absolute root path (or fixed-depth single-segment
             glob pattern, such as `/tmp/buildbox-*` or `/`) of the execution
             workspace on remote workers (typically `/b/f/w`). Recursive `**`
@@ -161,9 +163,11 @@ class RbeProfile:
     auth_type: str = "google"
 
     def __post_init__(self) -> None:
-        if not self.rbe_instance.startswith("projects/"):
+        if self.auth_type == "google" and not self.rbe_instance.startswith(
+            "projects/"
+        ):
             raise ValueError(
-                f"rbe_instance must start with 'projects/', got '{self.rbe_instance}'"
+                f"rbe_instance must start with 'projects/' when auth_type is 'google', got '{self.rbe_instance}'"
             )
         # object.__setattr__ is required to normalize fields on a frozen dataclass.
         object.__setattr__(

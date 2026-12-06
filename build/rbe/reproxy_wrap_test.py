@@ -6,13 +6,15 @@
 
 import contextlib
 import io
+import json
 import pathlib
 import tempfile
 import unittest
+from collections.abc import Mapping
 from unittest import mock
 
 from build.auth import auth_env, select_auth_method
-from build.rbe import reproxy_wrap
+from build.rbe import rbe_profile, reproxy_wrap
 
 
 class ReproxyArtifactsTest(unittest.TestCase):
@@ -101,6 +103,83 @@ class ResolveAuthTypeTest(unittest.TestCase):
             )
             self.assertEqual(auth, auth_env.AuthType.LOAS)
 
+    def test_auto_uses_none_when_rbe_profile_disables_auth(self) -> None:
+        unauthenticated_env = rbe_profile.fake(
+            rbe_instance="main",
+            remote_exec_root="/b/f/w",
+            auth_type="none",
+        ).to_env_dict()
+        for env_rbe_auth in (None, "", "auto"):
+            with self.subTest(env_rbe_auth=env_rbe_auth):
+                if env_rbe_auth is not None:
+                    test_env = unauthenticated_env | {
+                        auth_env.ENV_RBE_AUTH_TYPE: env_rbe_auth
+                    }
+                else:
+                    test_env = unauthenticated_env
+                with mock.patch.object(
+                    select_auth_method, "select_auth_method", autospec=True
+                ) as mock_select:
+                    auth = reproxy_wrap._resolve_auth_type(
+                        auth_type=auth_env.AuthType.AUTO,
+                        use_machine_credentials=False,
+                        env=test_env,
+                        fuchsia_dir=self.fuchsia_dir,
+                    )
+                self.assertEqual(auth, auth_env.AuthType.NONE)
+                mock_select.assert_not_called()
+
+    def test_standalone_rbe_instance_override_loads_on_disk_profile(
+        self,
+    ) -> None:
+        config_path = self.fuchsia_dir / rbe_profile._CONFIG_PATH
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(
+            json.dumps(
+                {
+                    "rbe_instance": "projects/disk/instances/default",
+                    "remote_exec_root": "/b/f/w",
+                    "container_image": "docker://gcr.io/fake/image",
+                    "worker_pools": {
+                        "default": "Pool=default",
+                        "large": "Pool=large",
+                    },
+                    "os_family": "linux",
+                    "auth_type": "none",
+                }
+            ),
+            encoding="utf-8",
+        )
+        caller_env = {
+            reproxy_wrap._ENV_RECLIENT_INSTANCE: "projects/caller/instances/custom",
+        }
+        profile = rbe_profile.load_if_present(self.fuchsia_dir, caller_env)
+        self.assertIsNotNone(profile)
+        with mock.patch.object(
+            select_auth_method,
+            "select_auth_method",
+            autospec=True,
+            spec_set=True,
+        ) as mock_select:
+            auth = reproxy_wrap._resolve_auth_type(
+                auth_type=auth_env.AuthType.AUTO,
+                use_machine_credentials=False,
+                env=caller_env,
+                fuchsia_dir=self.fuchsia_dir,
+                profile=profile,
+            )
+        self.assertEqual(auth, auth_env.AuthType.NONE)
+        mock_select.assert_not_called()
+        boot_env = _make_bootstrap_env(
+            auth_type=auth,
+            base_env=caller_env,
+            profile=profile,
+        )
+        self.assertEqual(
+            boot_env[reproxy_wrap._ENV_RECLIENT_INSTANCE],
+            "projects/caller/instances/custom",
+        )
+
     def test_invalid_auth_type_raises(self) -> None:
         with self.assertRaises(ValueError):
             reproxy_wrap._resolve_auth_type(
@@ -110,26 +189,95 @@ class ResolveAuthTypeTest(unittest.TestCase):
                 fuchsia_dir=self.fuchsia_dir,
             )
 
+    def test_invalid_profile_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            reproxy_wrap._resolve_auth_type(
+                auth_type=auth_env.AuthType.AUTO,
+                use_machine_credentials=False,
+                env={rbe_profile.ENV_PROFILE_NAME: "nonexistent"},
+                fuchsia_dir=self.fuchsia_dir,
+            )
+
+
+class ParseBootstrapCliFlagsTest(unittest.TestCase):
+    def test_parses_equals_and_space_separated_service(self) -> None:
+        eq_flags = reproxy_wrap._parse_bootstrap_cli_flags(
+            ["--service=unix:///tmp/proxy.sock", "--instance=foo"]
+        )
+        self.assertEqual(
+            eq_flags.present, frozenset({"--service", "--instance"})
+        )
+        self.assertEqual(eq_flags.effective_service, "unix:///tmp/proxy.sock")
+
+        sp_flags = reproxy_wrap._parse_bootstrap_cli_flags(
+            ["--service", "unix:///tmp/proxy.sock", "--instance", "foo"]
+        )
+        self.assertEqual(
+            sp_flags.present, frozenset({"--service", "--instance"})
+        )
+        self.assertEqual(sp_flags.effective_service, "unix:///tmp/proxy.sock")
+
+    def test_repeated_service_uses_last_value(self) -> None:
+        flags = reproxy_wrap._parse_bootstrap_cli_flags(
+            [
+                "--service=unix:///tmp/proxy.sock",
+                "--service",
+                "rbe.example.com:443",
+            ]
+        )
+        self.assertEqual(flags.effective_service, "rbe.example.com:443")
+
+        flags_reversed = reproxy_wrap._parse_bootstrap_cli_flags(
+            [
+                "--service=rbe.example.com:443",
+                "--service",
+                "unix:///tmp/proxy.sock",
+            ]
+        )
+        self.assertEqual(
+            flags_reversed.effective_service, "unix:///tmp/proxy.sock"
+        )
+
+
+def _make_bootstrap_env(
+    *,
+    auth_type: auth_env.AuthType = auth_env.AuthType.OAUTH,
+    casfs_virtualize: bool = False,
+    base_env: Mapping[str, str] | None = None,
+    profile: rbe_profile.RbeProfile | None = None,
+    cli_flags: reproxy_wrap._CliBootstrapFlags | None = None,
+) -> dict[str, str]:
+    return reproxy_wrap._generate_bootstrap_env(
+        server_address="unix:///tmp/sock",
+        log_dir=pathlib.Path("/tmp/reproxy_logs"),
+        tmp_dir=pathlib.Path("/tmp/reproxy_tmpdirs"),
+        cache_dir=pathlib.Path("/tmp/cache"),
+        auth_type=auth_type,
+        casfs_virtualize=casfs_virtualize,
+        base_env={} if base_env is None else base_env,
+        profile=profile,
+        cli_flags=(
+            reproxy_wrap._CliBootstrapFlags()
+            if cli_flags is None
+            else cli_flags
+        ),
+    )
+
 
 class GenerateBootstrapEnvTest(unittest.TestCase):
     def test_bootstrap_env(self) -> None:
-        log_dir = pathlib.Path("/tmp/reproxy_logs")
-        tmp_dir = pathlib.Path("/tmp/reproxy_tmpdirs")
-        cache_dir = pathlib.Path("/tmp/cache")
-        env = reproxy_wrap._generate_bootstrap_env(
-            server_address="unix:///tmp/sock",
-            log_dir=log_dir,
-            tmp_dir=tmp_dir,
-            cache_dir=cache_dir,
-            use_machine_credentials=True,
-            is_unix_socket=True,
+        env = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.MACHINE,
             casfs_virtualize=True,
-            base_env={"CUSTOM_VAR": "value"},
+            base_env={
+                "CUSTOM_VAR": "value",
+                reproxy_wrap._ENV_RECLIENT_SERVICE: "unix:///tmp/proxy.sock",
+            },
         )
         self.assertEqual(env["CUSTOM_VAR"], "value")
-        self.assertEqual(env["TMPDIR"], str(tmp_dir))
+        self.assertEqual(env["TMPDIR"], "/tmp/reproxy_tmpdirs")
         self.assertEqual(
-            env[reproxy_wrap._ENV_RECLIENT_PROXY_LOG_DIR], str(log_dir)
+            env[reproxy_wrap._ENV_RECLIENT_PROXY_LOG_DIR], "/tmp/reproxy_logs"
         )
         self.assertEqual(
             env[reproxy_wrap._ENV_RECLIENT_SERVER_ADDRESS], "unix:///tmp/sock"
@@ -147,6 +295,86 @@ class GenerateBootstrapEnvTest(unittest.TestCase):
         )
         self.assertEqual(
             env[reproxy_wrap._ENV_RECLIENT_XATTR_DIGEST], "casfs.rbe_ari_hash"
+        )
+
+    def test_bootstrap_env_disable_credentials(self) -> None:
+        env = _make_bootstrap_env(auth_type=auth_env.AuthType.NONE)
+        self.assertEqual(
+            env[reproxy_wrap._ENV_RECLIENT_SERVICE_NO_AUTH], "true"
+        )
+        self.assertEqual(
+            env[reproxy_wrap._ENV_RECLIENT_USE_APPLICATION_DEFAULT_CREDENTIALS],
+            "false",
+        )
+        self.assertEqual(
+            env[reproxy_wrap._ENV_RECLIENT_USE_GCE_CREDENTIALS], "false"
+        )
+        self.assertEqual(env[reproxy_wrap._ENV_RECLIENT_CREDENTIALS_HELPER], "")
+
+        # Authenticated builds clear stale no-auth and credential-disabling vars.
+        authed_env = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.OAUTH,
+            base_env={
+                reproxy_wrap._ENV_RECLIENT_SERVICE_NO_AUTH: "true",
+                reproxy_wrap._ENV_RECLIENT_USE_APPLICATION_DEFAULT_CREDENTIALS: "false",
+                reproxy_wrap._ENV_RECLIENT_USE_GCE_CREDENTIALS: "false",
+                reproxy_wrap._ENV_RECLIENT_CREDENTIALS_HELPER: "",
+            },
+        )
+        self.assertNotIn(reproxy_wrap._ENV_RECLIENT_SERVICE_NO_AUTH, authed_env)
+        self.assertNotIn(
+            reproxy_wrap._ENV_RECLIENT_USE_APPLICATION_DEFAULT_CREDENTIALS,
+            authed_env,
+        )
+        self.assertNotIn(
+            reproxy_wrap._ENV_RECLIENT_USE_GCE_CREDENTIALS, authed_env
+        )
+        self.assertNotIn(
+            reproxy_wrap._ENV_RECLIENT_CREDENTIALS_HELPER, authed_env
+        )
+
+    def test_bootstrap_env_populates_rbe_instance_from_profile(self) -> None:
+        profile = rbe_profile.fake(
+            rbe_instance="",
+            remote_exec_root="/b/f/w",
+            auth_type="none",
+        )
+        env = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.NONE,
+            profile=profile,
+        )
+        self.assertEqual(env[reproxy_wrap._ENV_RECLIENT_INSTANCE], "")
+
+        # Caller-provided RBE_instance in env takes precedence.
+        env_with_override = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.NONE,
+            base_env={reproxy_wrap._ENV_RECLIENT_INSTANCE: "custom-instance"},
+            profile=profile,
+        )
+        self.assertEqual(
+            env_with_override[reproxy_wrap._ENV_RECLIENT_INSTANCE],
+            "custom-instance",
+        )
+
+        # Explicit --instance CLI flag suppresses env injection.
+        env_with_cli = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.NONE,
+            profile=profile,
+            cli_flags=reproxy_wrap._parse_bootstrap_cli_flags(
+                ["--instance", "cli-instance"]
+            ),
+        )
+        self.assertNotIn(reproxy_wrap._ENV_RECLIENT_INSTANCE, env_with_cli)
+
+    def test_bootstrap_env_space_separated_unix_socket_sets_sni(self) -> None:
+        env = _make_bootstrap_env(
+            cli_flags=reproxy_wrap._parse_bootstrap_cli_flags(
+                ["--service", "unix:///tmp/proxy.sock"]
+            ),
+        )
+        self.assertEqual(
+            env[reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME],
+            "remotebuildexecution.googleapis.com",
         )
 
 

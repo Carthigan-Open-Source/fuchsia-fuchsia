@@ -194,10 +194,9 @@ def _get_rbe_config(repo_ctx):
 
     # LINT.ThenChange(//build/scripts/service_profile.py:service_profile_resolution)
 
-    # LINT.IfChange(rbe_worker_pools)
     profile_json = json.decode(repo_ctx.read(profile_path))
     instance_name = profile_json.get("rbe_instance")
-    if not instance_name and repo_ctx.path(reproxy_config_path).exists:
+    if instance_name == None and repo_ctx.path(reproxy_config_path).exists:
         for line in repo_ctx.read(reproxy_config_path).splitlines():
             line = line.strip()
             if line.startswith(instance_prefix):
@@ -211,6 +210,7 @@ def _get_rbe_config(repo_ctx):
     if not os_family:
         fail("ERROR: Missing 'os_family' in active RBE profile %s" % profile_path)
 
+    # LINT.IfChange(rbe_worker_pools)
     worker_pools = profile_json.get("worker_pools", {})
     default_pool_spec = worker_pools.get("default", "")
     if not default_pool_spec or "=" not in default_pool_spec:
@@ -223,7 +223,7 @@ def _get_rbe_config(repo_ctx):
     large_exec_properties = _cfg_values_to_dict(large_pool_spec)
     # LINT.ThenChange(//build/rbe/rbe_profile.py:rbe_worker_pools)
 
-    if not instance_name:
+    if instance_name == None:
         fail("ERROR: Missing instance name from %s or active RBE profile" % reproxy_config_path)
 
     return struct(

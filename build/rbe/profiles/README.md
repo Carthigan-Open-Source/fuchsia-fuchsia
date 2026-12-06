@@ -14,8 +14,11 @@ select these profiles via the `fx rbe profile` CLI subcommand.
 
 Each profile JSON file supports the following fields:
 
-- `rbe_instance` (string, required): The target RBE instance URI
-  (e.g., `projects/<project-id>/instances/<instance-name>`).
+- `rbe_instance` (string, required): The target RBE instance name. When
+  `auth_type` is `"google"`, this must use the GCP resource format
+  `projects/<project-id>/instances/<instance-name>`. Non-Google RBE services
+  (such as `"auth_type": "none"`) may use any REAPI v2 instance name (including
+  `""` or `"default"`).
 - `remote_exec_root` (string, required): The absolute root path (or fixed-depth
   single-segment glob pattern) of the execution workspace on remote workers
   (typically `"/b/f/w"`). Single-segment wildcards such as `"/tmp/buildbox-*"`

@@ -6,6 +6,7 @@
 """Fuchsia-specific wrapper for reclient's reproxy daemon."""
 
 import argparse
+import dataclasses
 import datetime
 import os
 import shutil
@@ -14,6 +15,10 @@ import sys
 import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+
+from build.auth import auth_env
+from build.rbe import rbe_profile
+from build.scripts import python_subprocess, signal_utils
 
 _SCRIPT_PATH = Path(__file__)
 _SCRIPT_NAME = _SCRIPT_PATH.name
@@ -27,9 +32,6 @@ REPROXY_WRAP: Path = _SCRIPT_RELPATH
 # Configuration file written by `fx build-metrics enable`
 _BUILD_METRICS_CONFIG: Path = Path(".fx/config/build-metrics")
 
-from build.auth import auth_env
-from build.scripts import python_subprocess, signal_utils
-
 LOGS_SUBDIR: str = "reproxy_logs"
 TMPDIRS_SUBDIR: str = ".reproxy_tmpdirs"
 METRICS_TXT_NAME: str = "rbe_metrics.txt"
@@ -37,6 +39,8 @@ RRPL_NAME: str = "reproxy.rrpl"
 
 # Environment variables defined by upstream reclient (reproxy and rewrapper).
 # These control daemon lifecycle, IPC socket paths, and authentication.
+_ENV_RECLIENT_INSTANCE = "RBE_instance"
+_ENV_RECLIENT_SERVICE = "RBE_service"
 _ENV_RECLIENT_SERVER_ADDRESS = "RBE_server_address"
 _ENV_RECLIENT_LOG_DIR = "RBE_log_dir"
 _ENV_RECLIENT_PROXY_LOG_DIR = "RBE_proxy_log_dir"
@@ -44,6 +48,7 @@ _ENV_RECLIENT_OUTPUT_DIR = "RBE_output_dir"
 _ENV_RECLIENT_CACHE_DIR = "RBE_cache_dir"
 _ENV_RECLIENT_INVOCATION_ID = "RBE_invocation_id"
 _ENV_RECLIENT_TLS_SERVER_NAME = "RBE_tls_server_name"
+_ENV_RECLIENT_SERVICE_NO_AUTH = "RBE_service_no_auth"
 _ENV_RECLIENT_USE_APPLICATION_DEFAULT_CREDENTIALS = (
     "RBE_use_application_default_credentials"
 )
@@ -145,31 +150,76 @@ def _reproxy_cache_dir(env: Mapping[str, str]) -> Path:
     return Path("/tmp/.cache/reproxy/deps")
 
 
+@dataclasses.dataclass(frozen=True)
+class _CliBootstrapFlags:
+    """Summary of relevant CLI flags forwarded to reproxy bootstrap."""
+
+    present: frozenset[str] = frozenset()
+    effective_service: str | None = None
+
+
+def _parse_bootstrap_cli_flags(opts: Sequence[str]) -> _CliBootstrapFlags:
+    """Parses forwarded bootstrap CLI flags in a single pass."""
+    present: set[str] = set()
+    effective_service: str | None = None
+    i = 0
+    while i < len(opts):
+        opt = opts[i]
+        if opt.startswith("--service="):
+            present.add("--service")
+            effective_service = opt.partition("=")[2]
+        elif opt == "--service":
+            present.add("--service")
+            if i + 1 < len(opts):
+                i += 1
+                effective_service = opts[i]
+            else:
+                effective_service = None
+        elif opt.startswith("--"):
+            present.add(opt.partition("=")[0])
+        i += 1
+    return _CliBootstrapFlags(
+        present=frozenset(present),
+        effective_service=effective_service,
+    )
+
+
 def _resolve_auth_type(
     auth_type: auth_env.AuthType,
     use_machine_credentials: bool,
     env: Mapping[str, str],
     fuchsia_dir: Path,
+    profile: rbe_profile.RbeProfile | None = None,
 ) -> auth_env.AuthType:
     """Resolves the effective auth type for reproxy."""
+    active_profile = (
+        profile
+        if profile is not None
+        else rbe_profile.load_if_present(fuchsia_dir, env)
+    )
     return auth_env.resolve_build_auth_type(
         auth_type=auth_type,
         use_machine_credentials=use_machine_credentials,
         env=env,
         fuchsia_dir=fuchsia_dir,
         service_env_var=auth_env.ENV_RBE_AUTH_TYPE,
+        profile_auth_type=(
+            active_profile.auth_type if active_profile is not None else None
+        ),
     )
 
 
 def _generate_bootstrap_env(
+    *,
     server_address: str,
     log_dir: Path,
     tmp_dir: Path,
     cache_dir: Path,
-    use_machine_credentials: bool,
-    is_unix_socket: bool,
+    auth_type: auth_env.AuthType,
     casfs_virtualize: bool,
     base_env: Mapping[str, str],
+    profile: rbe_profile.RbeProfile | None,
+    cli_flags: _CliBootstrapFlags,
 ) -> dict[str, str]:
     """Assembles the environment variables passed to the reproxy bootstrap command."""
     env = dict(base_env)
@@ -180,12 +230,41 @@ def _generate_bootstrap_env(
     env[_ENV_RECLIENT_OUTPUT_DIR] = str(log_dir)
     env[_ENV_RECLIENT_CACHE_DIR] = str(cache_dir)
 
-    if use_machine_credentials:
+    if (
+        profile is not None
+        and _ENV_RECLIENT_INSTANCE not in env
+        and "--instance" not in cli_flags.present
+    ):
+        env[_ENV_RECLIENT_INSTANCE] = profile.rbe_instance
+
+    if auth_type == auth_env.AuthType.MACHINE:
+        # Clear any stale RBE_service_no_auth from the caller environment so
+        # authenticated profiles do not accidentally run unauthenticated.
+        env.pop(_ENV_RECLIENT_SERVICE_NO_AUTH, None)
         env[_ENV_RECLIENT_USE_APPLICATION_DEFAULT_CREDENTIALS] = "false"
         env[_ENV_RECLIENT_USE_GCE_CREDENTIALS] = "true"
         env[_ENV_RECLIENT_CREDENTIALS_HELPER] = ""
+    elif auth_type == auth_env.AuthType.NONE:
+        # service_no_auth=true is required for TLS (grpcs://) backends with no
+        # authentication; plaintext grpc:// implies it via service_no_security.
+        env[_ENV_RECLIENT_SERVICE_NO_AUTH] = "true"
+        env[_ENV_RECLIENT_USE_APPLICATION_DEFAULT_CREDENTIALS] = "false"
+        env[_ENV_RECLIENT_USE_GCE_CREDENTIALS] = "false"
+        env[_ENV_RECLIENT_CREDENTIALS_HELPER] = ""
+    else:
+        # Clear stale no-auth credential overrides from caller environments so
+        # .cfg files control LOAS / OAuth authentication cleanly.
+        env.pop(_ENV_RECLIENT_SERVICE_NO_AUTH, None)
+        env.pop(_ENV_RECLIENT_USE_APPLICATION_DEFAULT_CREDENTIALS, None)
+        env.pop(_ENV_RECLIENT_USE_GCE_CREDENTIALS, None)
+        env.pop(_ENV_RECLIENT_CREDENTIALS_HELPER, None)
 
-    if is_unix_socket:
+    effective_service = (
+        cli_flags.effective_service
+        if cli_flags.effective_service is not None
+        else base_env.get(_ENV_RECLIENT_SERVICE, "")
+    )
+    if effective_service.startswith("unix://"):
         env[
             _ENV_RECLIENT_TLS_SERVER_NAME
         ] = "remotebuildexecution.googleapis.com"
@@ -438,11 +517,13 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     bootstrap_bin = bindir / "bootstrap"
     reproxy_bin = bindir / "reproxy"
 
+    profile = rbe_profile.load_if_present(fuchsia_dir, env)
     auth_type = _resolve_auth_type(
         auth_type=auth_env.AuthType(args.auth_type),
         use_machine_credentials=args.use_machine_credentials,
         env=env,
         fuchsia_dir=fuchsia_dir,
+        profile=profile,
     )
 
     now_str = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -483,24 +564,19 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     else:
         bootstrap_cfg = cfg_files[0]
 
-    is_unix_socket = env.get("RBE_service", "").startswith("unix://") or any(
-        opt.startswith("--service=unix://") for opt in extra_bootstrap_opts
-    )
-
+    cli_flags = _parse_bootstrap_cli_flags(extra_bootstrap_opts)
     casfs_virtualize = env.get("FX_BUILD_INTERNAL_RBE_CASFS_VIRTUALIZE") == "1"
-    use_machine_credentials = (
-        args.use_machine_credentials or auth_type == auth_env.AuthType.MACHINE
-    )
 
     boot_env = _generate_bootstrap_env(
         server_address=server_address,
         log_dir=log_dir,
         tmp_dir=tmp_dir,
         cache_dir=cache_dir,
-        use_machine_credentials=use_machine_credentials,
-        is_unix_socket=is_unix_socket,
+        auth_type=auth_type,
         casfs_virtualize=casfs_virtualize,
         base_env=env,
+        profile=profile,
+        cli_flags=cli_flags,
     )
 
     boot_status = _bootstrap_start(

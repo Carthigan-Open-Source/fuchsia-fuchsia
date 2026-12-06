@@ -88,9 +88,11 @@ class RemoteServicesUtilsTest(unittest.TestCase):
             {
                 "instance": "projects/test_project_name/instances/test_instance_name",
                 "rbe_instance": "projects/test_project_name/instances/test_instance_name",
+                "rbe_auth_type": "google",
                 "container_image": "docker://gcr.io/fake/image",
                 "rs_instance": "projects/test_rs_project/instances/test_rs_instance",
                 "rs_project": "test_rs_project",
+                "rs_auth_type": "google",
                 "cas_instance": "projects/test_cas_project/instances/test_cas_instance",
                 "results_url": "http://fake-results-url",
                 "platform": "container-image=docker://gcr.io/test_project/debian11,something_else",
@@ -120,9 +122,11 @@ class RemoteServicesUtilsTest(unittest.TestCase):
             {
                 "instance": "projects/test_project_name/instances/test_instance_name",
                 "rbe_instance": "projects/env-project/instances/env-rbe",
+                "rbe_auth_type": "google",
                 "container_image": "docker://gcr.io/fake/image",
                 "rs_instance": "projects/env-project/instances/env-rs",
                 "rs_project": "env-project",
+                "rs_auth_type": "google",
                 "cas_instance": "projects/env-project/instances/env-cas",
                 "results_url": "http://env-results",
                 "platform": "container-image=docker://gcr.io/test_project/debian11,something_else",
@@ -145,11 +149,37 @@ class RemoteServicesUtilsTest(unittest.TestCase):
                 "expected": {
                     "remote_download_outputs": "all",
                     "remote_instance_name": "projects/test_project1/instances/1",
+                    "rbe_google_default_credentials_config": "build:_remote_common --google_default_credentials=true\n",
                     "rs_instance": "projects/test_rs_project/instances/1",
                     "rs_project": "test_rs_project",
+                    "rs_google_default_credentials_config": "build:_bes_common --google_default_credentials=true\n",
                     "cas_instance": "projects/test_cas_project/instances/1",
                     "results_url": "http://fake-results-url",
                     "container_image": "docker://something/else",
+                },
+            },
+            {
+                "name": "unauthenticated_rbe_and_rs",
+                "config_dict": {
+                    "rbe_instance": "main",
+                    "rbe_auth_type": "none",
+                    "rs_instance": "",
+                    "rs_project": "",
+                    "rs_auth_type": "none",
+                    "cas_instance": "",
+                    "results_url": "http://local-results",
+                },
+                "remote_download_outputs": "minimal",
+                "expected": {
+                    "remote_download_outputs": "minimal",
+                    "remote_instance_name": "main",
+                    "rbe_google_default_credentials_config": "",
+                    "rs_instance": "",
+                    "rs_project": "",
+                    "rs_google_default_credentials_config": "",
+                    "cas_instance": "",
+                    "results_url": "http://local-results",
+                    "container_image": "",
                 },
             },
         ]
@@ -185,9 +215,9 @@ class RemoteServicesUtilsTest(unittest.TestCase):
             r"""# AUTO-GENERATED
 my_download_outputs={remote_download_outputs}
 my_remote_instance_name={remote_instance_name}
-my_rs_instance={rs_instance}
+{rbe_google_default_credentials_config}my_rs_instance={rs_instance}
 my_rs_project={rs_project}
-my_cas_instance={cas_instance}
+{rs_google_default_credentials_config}my_cas_instance={cas_instance}
 my_results_url={results_url}
 my_container_image={container_image}
 """
@@ -208,8 +238,10 @@ my_container_image={container_image}
             """# AUTO-GENERATED
 my_download_outputs=find-me
 my_remote_instance_name=projects/test_project_name/instances/test_instance_name
+build:_remote_common --google_default_credentials=true
 my_rs_instance=projects/test_rs_project/instances/test_rs_instance
 my_rs_project=test_rs_project
+build:_bes_common --google_default_credentials=true
 my_cas_instance=projects/test_cas_project/instances/test_cas_instance
 my_results_url=http://fake-results-url
 my_container_image=docker://gcr.io/fake/image

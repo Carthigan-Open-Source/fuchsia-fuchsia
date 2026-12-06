@@ -233,13 +233,18 @@ def parse_show_action_output(lines: Iterable[str]) -> ShowActionResult:
 
 
 class RemoteTool(object):
-    def __init__(self, reproxy_cfg: dict[str, str]):
+    def __init__(
+        self, reproxy_cfg: dict[str, str], *, auth_type: str = "google"
+    ):
         self._reproxy_cfg = reproxy_cfg
+        self._auth_type = auth_type
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, RemoteTool):
             return False
-        return self.config == other.config
+        return (
+            self.config == other.config and self._auth_type == other._auth_type
+        )
 
     @property
     def config(self) -> dict[str, str]:
@@ -272,13 +277,20 @@ class RemoteTool(object):
             f"--instance={instance}",
         ]
 
-        resolved_env = auth_env.resolve_rbe_auth_env(
-            env=env, fuchsia_dir=PROJECT_ROOT
-        )
-        if auth_env.is_loas(resolved_env):
+        try:
+            resolved_auth = auth_env.resolve_build_auth_type(
+                env=env,
+                fuchsia_dir=PROJECT_ROOT,
+                profile_auth_type=self._auth_type,
+            )
+        except (RuntimeError, ValueError):
+            resolved_auth = auth_env.AuthType.OAUTH
+        if resolved_auth == auth_env.AuthType.LOAS:
             auto_args.extend(reclient.gcert_auth_flags())
-        elif auth_env.is_machine(resolved_env):
+        elif resolved_auth == auth_env.AuthType.MACHINE:
             auto_args.extend(reclient.gce_auth_flags())
+        elif resolved_auth == auth_env.AuthType.NONE:
+            auto_args.extend(reclient.no_auth_flags())
         else:
             auto_args.extend(reclient.adc_auth_flags())
 
@@ -421,7 +433,8 @@ def configure(
         {
             "service": service,
             "instance": prof.rbe_instance,
-        }
+        },
+        auth_type=prof.auth_type,
     )
 
 

@@ -5,7 +5,7 @@
 """Common configuration, flags, and canonical path helpers for reclient."""
 
 import posixpath
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path, PurePath
 
 from build.rbe import cl_utils
@@ -40,6 +40,16 @@ def gce_auth_flags() -> list[str]:
 def adc_auth_flags() -> list[str]:
     """Returns reclient command-line flags for Application Default Credentials."""
     return ["--use_application_default_credentials=true"]
+
+
+def no_auth_flags() -> Sequence[str]:
+    """Returns reclient command-line flags when authentication is disabled."""
+    return (
+        "--service_no_auth=true",
+        "--use_application_default_credentials=false",
+        "--use_gce_credentials=false",
+        "--credentials_helper=",
+    )
 
 
 def _canonical_working_dir_components(
