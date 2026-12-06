@@ -10,6 +10,7 @@
 #include <lib/sys/component/cpp/testing/realm_builder.h>
 #include <lib/syslog/cpp/macros.h>
 #include <sys/socket.h>
+#include <zircon/rights.h>
 
 #include <utility>
 
@@ -30,6 +31,12 @@ using component_testing::Protocol;
 using component_testing::RealmBuilder;
 using component_testing::Route;
 
+// Rights sufficient to walk the job tree and read process names, but missing
+// ZX_RIGHT_MANAGE_PROCESS | ZX_RIGHT_MANAGE_THREAD required by ZX_INFO_HANDLE_TABLE.
+constexpr zx_rights_t kRestrictedJobRights = ZX_RIGHT_TRANSFER | ZX_RIGHT_DUPLICATE |
+                                             ZX_RIGHT_ENUMERATE | ZX_RIGHT_INSPECT |
+                                             ZX_RIGHT_GET_PROPERTY;
+
 zx::job CreateJob() {
   zx_handle_t default_job = zx_job_default();
   zx_handle_t job;
@@ -39,12 +46,14 @@ zx::job CreateJob() {
   return zx::job(job);
 }
 
-class RealmBuilderTest : public gtest::RealLoopFixture {};
-
 class LocalRootJobImpl : public fidl::Server<fuchsia_kernel::RootJob>, public LocalCppComponent {
  public:
-  explicit LocalRootJobImpl(fit::closure quit_loop, async_dispatcher_t* dispatcher)
-      : quit_loop_(std::move(quit_loop)), dispatcher_(dispatcher), called_(false) {}
+  explicit LocalRootJobImpl(fit::closure quit_loop, async_dispatcher_t* dispatcher,
+                            bool with_restricted_job_rights)
+      : quit_loop_(std::move(quit_loop)),
+        dispatcher_(dispatcher),
+        with_restricted_job_rights_(with_restricted_job_rights),
+        called_(false) {}
 
   // Override `Get` from `RootJob` protocol.
   void Get(GetCompleter::Sync& completer) override {
@@ -54,7 +63,14 @@ class LocalRootJobImpl : public fidl::Server<fuchsia_kernel::RootJob>, public Lo
     LaunchProcess(job_, "MockProcess1", {"/pkg/bin/mock_process"});
     LaunchProcess(job_, "MockProcess2", {"/pkg/bin/mock_process"});
 
-    completer.Reply({{.job = std::move(job_)}});
+    zx::job reply_job;
+    if (with_restricted_job_rights_) {
+      EXPECT_EQ(job_.replace(kRestrictedJobRights, &reply_job), ZX_OK);
+    } else {
+      reply_job = std::move(job_);
+    }
+
+    completer.Reply({{.job = std::move(reply_job)}});
     called_ = true;
     quit_loop_();
   }
@@ -73,10 +89,14 @@ class LocalRootJobImpl : public fidl::Server<fuchsia_kernel::RootJob>, public Lo
         json.append(",\"peer_owner_koid\":").append(std::to_string(object.peer_owner_koid));
         json.append("},");
       }
-      json.pop_back();
+      if (!process.objects.empty()) {
+        json.pop_back();
+      }
       json.append("]},");
     }
-    json.pop_back();
+    if (!processes_.empty()) {
+      json.pop_back();
+    }
     json.append("]}");
 
     for (const auto& stdin : processes_stdin_) {
@@ -108,21 +128,19 @@ class LocalRootJobImpl : public fidl::Server<fuchsia_kernel::RootJob>, public Lo
     fbl::unique_fd stdin_fd(pipes[0]);
     actions.push_back({
         .action = FDIO_SPAWN_ACTION_TRANSFER_FD,
-        .fd =
-            {
-                .local_fd = pipes[1],
-                .target_fd = STDIN_FILENO,
-            },
+        .fd = {
+            .local_fd = pipes[1],
+            .target_fd = STDIN_FILENO,
+        },
     });
     pipe2(pipes, 0);
     fbl::unique_fd stdout_fd(pipes[0]);
     actions.push_back({
         .action = FDIO_SPAWN_ACTION_TRANSFER_FD,
-        .fd =
-            {
-                .local_fd = pipes[1],
-                .target_fd = STDOUT_FILENO,
-            },
+        .fd = {
+            .local_fd = pipes[1],
+            .target_fd = STDOUT_FILENO,
+        },
     });
 
     char err_msg[FDIO_SPAWN_ERR_MSG_MAX_LENGTH];
@@ -150,9 +168,17 @@ class LocalRootJobImpl : public fidl::Server<fuchsia_kernel::RootJob>, public Lo
     }
 
     std::vector<zx_info_handle_extended_t> handles;
-    if (auto status = GetHandles(process->borrow(), &handles); status != ZX_OK) {
-      FX_LOGS(ERROR) << "Unable to get handles for process: " << zx_status_get_string(status);
+    zx::process restricted_process;
+    zx::unowned_process query_process = process->borrow();
+    zx_status_t expected_handles_status = ZX_OK;
+    if (with_restricted_job_rights_) {
+      EXPECT_EQ(process->duplicate(kRestrictedJobRights, &restricted_process), ZX_OK);
+      query_process = restricted_process.borrow();
+      expected_handles_status = ZX_ERR_ACCESS_DENIED;
     }
+
+    const zx_status_t status = GetHandles(std::move(query_process), &handles);
+    EXPECT_EQ(status, expected_handles_status) << zx_status_get_string(status);
 
     std::vector<KernelObject> process_objects;
     process_objects.reserve(handles.size());
@@ -174,57 +200,82 @@ class LocalRootJobImpl : public fidl::Server<fuchsia_kernel::RootJob>, public Lo
   fit::closure quit_loop_;
   async_dispatcher_t* dispatcher_;
   fidl::ServerBindingGroup<fuchsia_kernel::RootJob> bindings_;
+  bool with_restricted_job_rights_;
   bool called_;
 };
 
+class RealmBuilderTest : public gtest::RealLoopFixture {
+ protected:
+  void RunWriteJsonProcessesData(bool with_restricted_job_rights, std::string* out_json,
+                                 std::string* out_expected_json) {
+    auto builder = RealmBuilder::Create();
+    builder.AddChild("process_explorer", "#meta/process_explorer.cm");
+    LocalRootJobImpl* mock_root_job = nullptr;
+    builder.AddLocalChild("root_job",
+                          [this, &root_job = mock_root_job, with_restricted_job_rights] {
+                            EXPECT_FALSE(root_job);
+                            auto new_root_job = std::make_unique<LocalRootJobImpl>(
+                                QuitLoopClosure(), dispatcher(), with_restricted_job_rights);
+                            root_job = new_root_job.get();
+                            return new_root_job;
+                          });
+
+    builder.AddRoute(Route{
+        .capabilities = {Protocol{.name = fidl::DiscoverableProtocolName<fuchsia_kernel::RootJob>}},
+        .source = ChildRef{"root_job"},
+        .targets = {ChildRef{"process_explorer"}},
+    });
+    builder.AddRoute(Route{
+        .capabilities = {Protocol{.name = fidl::DiscoverableProtocolName<fuchsia_logger::LogSink>}},
+        .source = ParentRef(),
+        .targets = {ChildRef{"process_explorer"}},
+    });
+    builder.AddRoute(Route{
+        .capabilities = {
+            Protocol{.name = fidl::DiscoverableProtocolName<fuchsia_process_explorer::Query>}},
+        .source = ChildRef{"process_explorer"},
+        .targets = {ParentRef()},
+    });
+
+    auto realm = builder.Build(dispatcher());
+    auto cleanup = fit::defer([&] {
+      bool complete = false;
+      realm.Teardown([&](auto result) { complete = true; });
+      RunLoopUntil([&] { return complete; });
+    });
+    zx::result client_end = realm.component().Connect<fuchsia_process_explorer::Query>();
+    ASSERT_TRUE(client_end.is_ok()) << client_end.status_string();
+    fidl::Client explorer(std::move(*client_end), dispatcher());
+    zx::socket socket[2];
+    ASSERT_EQ(zx::socket::create(0u, &socket[0], &socket[1]), ZX_OK);
+    fit::result<fidl::OneWayError> result =
+        explorer->WriteJsonProcessesData({{.socket = std::move(socket[0])}});
+    ASSERT_TRUE(result.is_ok()) << result.error_value();
+    RunLoop();
+
+    ASSERT_TRUE(fsl::BlockingCopyToString(std::move(socket[1]), out_json));
+    ASSERT_NE(mock_root_job, nullptr);
+    EXPECT_TRUE(mock_root_job->WasCalled());
+    *out_expected_json = mock_root_job->ProcessesDataAsJson();
+  }
+};
+
 TEST_F(RealmBuilderTest, RouteServiceToComponent) {
-  auto builder = RealmBuilder::Create();
-  builder.AddChild("process_explorer", "#meta/process_explorer.cm");
-  LocalRootJobImpl* mock_root_job = nullptr;
-  builder.AddLocalChild("root_job", [this, &root_job = mock_root_job] {
-    EXPECT_FALSE(root_job);
-    auto new_root_job = std::make_unique<LocalRootJobImpl>(QuitLoopClosure(), dispatcher());
-    root_job = new_root_job.get();
-    return new_root_job;
-  });
-
-  builder.AddRoute(Route{
-      .capabilities = {Protocol{.name = fidl::DiscoverableProtocolName<fuchsia_kernel::RootJob>}},
-      .source = ChildRef{"root_job"},
-      .targets = {ChildRef{"process_explorer"}},
-  });
-  builder.AddRoute(Route{
-      .capabilities = {Protocol{.name = fidl::DiscoverableProtocolName<fuchsia_logger::LogSink>}},
-      .source = ParentRef(),
-      .targets = {ChildRef{"process_explorer"}},
-  });
-  builder.AddRoute(Route{
-      .capabilities = {Protocol{
-          .name = fidl::DiscoverableProtocolName<fuchsia_process_explorer::Query>}},
-      .source = ChildRef{"process_explorer"},
-      .targets = {ParentRef()},
-  });
-
-  auto realm = builder.Build(dispatcher());
-  auto cleanup = fit::defer([&] {
-    bool complete = false;
-    realm.Teardown([&](auto result) { complete = true; });
-    RunLoopUntil([&] { return complete; });
-  });
-  zx::result client_end = realm.component().Connect<fuchsia_process_explorer::Query>();
-  ASSERT_TRUE(client_end.is_ok()) << client_end.status_string();
-  fidl::Client explorer(std::move(*client_end), dispatcher());
-  zx::socket socket[2];
-  ASSERT_EQ(zx::socket::create(0u, &socket[0], &socket[1]), ZX_OK);
-  fit::result<fidl::OneWayError> result =
-      explorer->WriteJsonProcessesData({{.socket = std::move(socket[0])}});
-  ASSERT_TRUE(result.is_ok()) << result.error_value();
-  RunLoop();
-
   std::string s;
-  fsl::BlockingCopyToString(std::move(socket[1]), &s);
-  ASSERT_EQ(s, mock_root_job->ProcessesDataAsJson());
-  EXPECT_TRUE(mock_root_job->WasCalled());
+  std::string expected;
+  ASSERT_NO_FATAL_FAILURE(
+      RunWriteJsonProcessesData(/*with_restricted_job_rights=*/false, &s, &expected));
+  ASSERT_EQ(s, expected);
+}
+
+TEST_F(RealmBuilderTest, HandleReadErrorDoesNotAbortDump) {
+  std::string s;
+  std::string expected;
+  ASSERT_NO_FATAL_FAILURE(
+      RunWriteJsonProcessesData(/*with_restricted_job_rights=*/true, &s, &expected));
+  ASSERT_EQ(s, expected);
+  EXPECT_NE(s.find("\"name\":\"MockProcess1\",\"objects\":[]"), std::string::npos) << s;
+  EXPECT_NE(s.find("\"name\":\"MockProcess2\",\"objects\":[]"), std::string::npos) << s;
 }
 
 }  // namespace

@@ -50,8 +50,8 @@ struct Process {
 */
 std::string WriteProcessesDataAsJson(std::vector<Process> processes_data);
 
-// Returns an array of zx_info_handle_extended_t one for each handle in the Process at the moment of
-// the call.
+// Populates `out` with a zx_info_handle_extended_t entry for each handle in `process` at the moment
+// of the call. On any non-ZX_OK status, `out` is cleared.
 zx_status_t GetHandles(zx::unowned_process process, std::vector<zx_info_handle_extended_t>* out);
 
 // Finds the peer_owner_koid field for objects that have two ends (such as channels or sockets).
