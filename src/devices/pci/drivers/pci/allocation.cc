@@ -11,19 +11,28 @@
 #include <lib/zx/vmo.h>
 #include <zircon/rights.h>
 #include <zircon/status.h>
+#include <zircon/syscalls.h>
 #include <zircon/syscalls/resource.h>
 
 #include <cassert>
 #include <cstring>
 #include <memory>
+#include <optional>
 
 #include <fbl/algorithm.h>
 
 namespace pci {
 
-zx::result<zx::vmo> PciAllocation::CreateVmo() const {
+zx::result<zx::vmo> PciAllocation::CreateVmo(size_t length) const {
+  if (length == 0) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  if (length > size()) {
+    return zx::error(ZX_ERR_OUT_OF_RANGE);
+  }
+
   zx::vmo vmo;
-  const size_t rounded_size = fbl::round_up<size_t>(size(), zx_system_get_page_size());
+  const size_t rounded_size = fbl::round_up<size_t>(length, zx_system_get_page_size());
   zx_status_t status = zx::vmo::create_physical(resource(), base(), rounded_size, &vmo);
   if (status != ZX_OK) {
     return zx::error(status);

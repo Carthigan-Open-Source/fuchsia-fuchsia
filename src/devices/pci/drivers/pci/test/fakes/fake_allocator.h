@@ -9,11 +9,14 @@
 #include <lib/fake-resource/resource.h>
 #include <lib/zx/result.h>
 #include <lib/zx/vmo.h>
+#include <zircon/syscalls.h>
 #include <zircon/types.h>
 
 #include <memory>
 #include <optional>
 #include <vector>
+
+#include <fbl/algorithm.h>
 
 #include "src/devices/pci/drivers/pci/allocation.h"
 
@@ -31,9 +34,17 @@ class FakeAllocation : public PciAllocation {
   }
   zx_paddr_t base() const final { return base_; }
   size_t size() const final { return size_; }
-  zx::result<zx::vmo> CreateVmo() const final {
+  using PciAllocation::CreateVmo;
+  zx::result<zx::vmo> CreateVmo(size_t length) const final {
+    if (length == 0) {
+      return zx::error(ZX_ERR_INVALID_ARGS);
+    }
+    if (length > size_) {
+      return zx::error(ZX_ERR_OUT_OF_RANGE);
+    }
     zx::vmo vmo;
-    const zx_status_t status = zx::vmo::create(size_, 0, &vmo);
+    const size_t rounded_size = fbl::round_up<size_t>(length, zx_system_get_page_size());
+    const zx_status_t status = zx::vmo::create(rounded_size, 0, &vmo);
     if (status != ZX_OK) {
       return zx::error(status);
     }

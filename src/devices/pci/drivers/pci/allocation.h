@@ -68,10 +68,10 @@ class PciAllocation {
   virtual ~PciAllocation() = default;
   virtual zx_paddr_t base() const = 0;
   virtual size_t size() const = 0;
-  // Create a VMO bounded by the base/size of this allocation using the
-  // provided resource. This is used to provide VMOs for device BAR
-  // allocations.
-  virtual zx::result<zx::vmo> CreateVmo() const;
+  zx::result<zx::vmo> CreateVmo() const { return CreateVmo(size()); }
+  // Create a VMO covering the first |length| bytes of this allocation, rounded
+  // up to a whole page.
+  virtual zx::result<zx::vmo> CreateVmo(size_t length) const;
   // Create a resource for use with zx_ioports_request in the device driver.
   virtual zx::result<zx::resource> CreateResource() const;
   fuchsia_hardware_pci_root::AddressSpace type() const { return type_; }

@@ -22,7 +22,9 @@
 
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -96,7 +98,16 @@ class FakeConfigServer : public fidl::testing::WireTestBase<fuchsia_hardware_pci
       completer.buffer(arena).ReplyError(ZX_ERR_OUT_OF_RANGE);
       return;
     }
-    ecam_->get_config_view(request->address).Write<uint32_t>(request->value, request->offset);
+    auto view = ecam_->get_config_view(request->address);
+    std::optional<uint32_t> bar_id = FakeBarIdForOffset(request->offset);
+    auto sizes = bar_sizes_.find(BdfKey(request->address));
+    if (request->value == UINT32_MAX && bar_id && sizes != bar_sizes_.end()) {
+      view.Write<uint32_t>(
+          FakeProbedBarValue(*bar_id, view.Read<uint32_t>(request->offset), sizes->second[*bar_id]),
+          request->offset);
+    } else {
+      view.Write<uint32_t>(request->value, request->offset);
+    }
     completer.buffer(arena).ReplySuccess();
   }
 
@@ -105,8 +116,20 @@ class FakeConfigServer : public fidl::testing::WireTestBase<fuchsia_hardware_pci
     fdf::BindServer(dispatcher, std::move(server_end), this);
   }
 
+  // Emulates BAR size probing for the device at |bdf|, treating every BAR as a 32-bit BAR of the
+  // given size. Devices without BAR sizes keep plain register semantics for probe writes.
+  void SetBarSizes(fuchsia_hardware_pci::wire::Bdf bdf, FakeBarSizes sizes) {
+    bar_sizes_[BdfKey(bdf)] = sizes;
+  }
+
  private:
+  using BdfTuple = std::tuple<uint8_t, uint8_t, uint8_t>;
+  static BdfTuple BdfKey(fuchsia_hardware_pci::wire::Bdf bdf) {
+    return {bdf.bus_id, bdf.device_id, bdf.function_id};
+  }
+
   FakeEcam* ecam_;
+  std::map<BdfTuple, FakeBarSizes> bar_sizes_;
 };
 
 class FakeRootServer : public fidl::testing::WireTestBase<fuchsia_hardware_pci_root::Root> {

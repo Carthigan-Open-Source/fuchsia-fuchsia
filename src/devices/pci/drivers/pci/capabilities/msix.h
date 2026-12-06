@@ -10,6 +10,9 @@
 #include <lib/zx/vmo.h>
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <utility>
@@ -61,6 +64,12 @@ class MsixCapability : public Capability {
   MsixCapability(const Config& cfg, uint8_t base);
 
   zx_status_t Init(std::span<const std::optional<Bar>> bars);
+  // Returns the prefix size of bar that a driver may map without exposing pages
+  // containing the MSI-X vector table.
+  zx::result<size_t> GetBarDataSize(const Bar& bar) const;
+  // Returns true if [offset, offset + size) (or offset when size is zero) falls
+  // within any host page containing the MSI-X vector table or pending bit array.
+  bool OverlapsProtectedBarPages(uint8_t bar_id, size_t offset, size_t size) const;
   hwreg::RegisterAddr<MsixControlReg> ctrl() const { return ctrl_; }
   hwreg::RegisterAddr<MsixTableReg> table() const { return table_reg_; }
   hwreg::RegisterAddr<MsixPbaReg> pba() const { return pba_reg_; }
@@ -72,6 +81,21 @@ class MsixCapability : public Capability {
   uint32_t pba_offset() const { return pba_offset_; }
 
  private:
+  struct BarSection {
+    uint8_t bar_id;
+    size_t page_start;
+    size_t page_end;
+  };
+
+  size_t TableByteSize() const { return static_cast<size_t>(table_size_) * sizeof(MsixTable); }
+  // The PBA packs one pending bit per table entry into QWORDs, so it spans
+  // ceil(N / 64) QWORDs with the last partly filled (PCIe Base Spec 7.7.2, 7.7.2.9).
+  size_t PbaByteSize() const {
+    return ((static_cast<size_t>(table_size_) + (kMsixPbaBitsPerEntry - 1)) /
+            kMsixPbaBitsPerEntry) *
+           sizeof(uint64_t);
+  }
+  std::array<BarSection, 2> ProtectedBarSections() const;
   // MSI-X supports up to 2048 vectors, but our system only processes vectors on
   // the bootstrap cpu. There is a real risk that a given device function can
   // exhaust our IRQ pool, though it's unlikely outside of server class

@@ -137,6 +137,43 @@ TEST_F(PciAllocationTests, VmoCreationFailure) {
   EXPECT_OK(alloc->CreateVmo().status_value());
 }
 
+TEST_F(PciAllocationTests, CreateVmoPrefix) {
+  const size_t page_size = zx_system_get_page_size();
+  PciRootAllocator root(root_client(), fuchsia_hardware_pci_root::AddressSpace::kMemory, false);
+  auto alloc = root.Allocate(std::nullopt, 4 * page_size);
+  ASSERT_OK(alloc);
+
+  {
+    zx::result<zx::vmo> full_vmo = alloc->CreateVmo();
+    ASSERT_OK(full_vmo);
+    uint64_t vmo_size = 0;
+    ASSERT_OK(full_vmo->get_size(&vmo_size));
+    EXPECT_EQ(vmo_size, 4 * page_size);
+    EXPECT_OK(full_vmo->set_cache_policy(ZX_CACHE_POLICY_UNCACHED_DEVICE));
+  }
+
+  {
+    zx::result<zx::vmo> prefix_vmo = alloc->CreateVmo(2 * page_size);
+    ASSERT_OK(prefix_vmo);
+    uint64_t vmo_size = 0;
+    ASSERT_OK(prefix_vmo->get_size(&vmo_size));
+    EXPECT_EQ(vmo_size, 2 * page_size);
+    EXPECT_OK(prefix_vmo->set_cache_policy(ZX_CACHE_POLICY_UNCACHED_DEVICE));
+  }
+
+  {
+    // A length that isn't page aligned rounds up to a whole page.
+    zx::result<zx::vmo> partial_vmo = alloc->CreateVmo(128);
+    ASSERT_OK(partial_vmo);
+    uint64_t vmo_size = 0;
+    ASSERT_OK(partial_vmo->get_size(&vmo_size));
+    EXPECT_EQ(vmo_size, page_size);
+  }
+
+  EXPECT_STATUS(alloc->CreateVmo(0), ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(alloc->CreateVmo(5 * page_size), ZX_ERR_OUT_OF_RANGE);
+}
+
 // Ensure that all allocator and allocation types report the correct address
 // space type even as they're passed to downstream allocators.
 TEST_F(PciAllocationTests, IoType) {

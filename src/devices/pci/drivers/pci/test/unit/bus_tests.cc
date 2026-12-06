@@ -24,8 +24,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
@@ -1631,5 +1633,113 @@ TEST_F(PciBusTests, DebugGetDevicesPaginationAndConfig) {
   }
 }
 
+TEST_F(PciBusTests, DebugReadBarMsixPageProtection) {
+  const size_t page_size = zx_system_get_page_size();
+  // 00:00.0 has a 4-page MMIO BAR 0 with the MSI-X table on page 1 and the PBA on page 2, plus an
+  // I/O BAR 1.
+  driver_test().RunInEnvironmentTypeContext([&](PciBusTestEnvironment& env) {
+    env.root_server().set_enable_cam(false);
+    constexpr fuchsia_hardware_pci::wire::Bdf kBdf = {
+        .bus_id = 0,
+        .device_id = 0,
+        .function_id = 0,
+    };
+    constexpr uint8_t kMsixCapOffset = 0x80;
+    auto& ecam = env.ecam();
+    ecam.get_device(kBdf)
+        ->set_vendor_id(0x8086)
+        .set_device_id(0x1234)
+        .set_capabilities_list(1)
+        .set_capabilities_ptr(kMsixCapOffset);
+    auto view = ecam.get_config_view(kBdf);
+    auto cfg = ecam.CreateMmioConfig(kBdf);
+    config::BaseAddress(1).FromValue(0).io().set_is_io_space(1).WriteTo(cfg.get());
+    view.Write<uint8_t>(std::to_underlying(Capability::Id::kMsiX), kMsixCapOffset);
+    view.Write<uint8_t>(0, kMsixCapOffset + 1);
+    hwreg::RegisterAddr<MsixControlReg>(
+        static_cast<uint16_t>(kMsixCapOffset + MsixCapability::kMsixControlRegisterOffset))
+        .FromValue(0)
+        .set_table_size(7)
+        .WriteTo(cfg.get());
+    hwreg::RegisterAddr<MsixTableReg>(
+        static_cast<uint16_t>(kMsixCapOffset + MsixCapability::kMsixTableRegisterOffset))
+        .FromValue(0)
+        .set_offset(static_cast<uint32_t>(page_size + 0x80))
+        .set_bir(0)
+        .WriteTo(cfg.get());
+    hwreg::RegisterAddr<MsixPbaReg>(
+        static_cast<uint16_t>(kMsixCapOffset + MsixCapability::kMsixPbaRegisterOffset))
+        .FromValue(0)
+        .set_offset(static_cast<uint32_t>((2 * page_size) + 0x40))
+        .set_bir(0)
+        .WriteTo(cfg.get());
+    env.config_server().SetBarSizes(kBdf, {static_cast<uint32_t>(4 * page_size), 128, 0, 0, 0, 0});
+  });
+
+  ASSERT_OK(StartDriver());
+  ASSERT_EQ(bus()->GetDeviceCount(), 1u);
+
+  zx::result debug_client_end = driver_test().Connect<fuchsia_hardware_pci::DebugService::Debug>();
+  ASSERT_OK(debug_client_end);
+
+  zx::result run_result = driver_test().RunOnBackgroundDispatcherSync([&] {
+    fidl::SyncClient debug_client(std::move(*debug_client_end));
+    const fuchsia_hardware_pci::Bdf bdf{{.bus_id = 0, .device_id = 0, .function_id = 0}};
+
+    auto expect_read_ok = [&](uint8_t bar_id, uint64_t offset, uint64_t size) {
+      auto res = debug_client->ReadBar({{
+          .device = bdf,
+          .bar_id = bar_id,
+          .offset = offset,
+          .size = size,
+      }});
+      ASSERT_TRUE(res.is_ok()) << "offset=" << offset << " size=" << size << ": "
+                               << res.error_value().FormatDescription();
+      EXPECT_EQ(res->buffer().size(), size);
+    };
+
+    auto expect_read_err = [&](uint8_t bar_id, uint64_t offset, uint64_t size,
+                               zx_status_t expected) {
+      auto res = debug_client->ReadBar({{
+          .device = bdf,
+          .bar_id = bar_id,
+          .offset = offset,
+          .size = size,
+      }});
+      ASSERT_TRUE(res.is_error()) << "offset=" << offset << " size=" << size;
+      ASSERT_TRUE(res.error_value().is_domain_error()) << res.error_value().FormatDescription();
+      EXPECT_STATUS(res.error_value().domain_error(), expected);
+    };
+
+    // Pages before and after the table and PBA stay readable.
+    expect_read_ok(0, 0, 64);
+    expect_read_ok(0, 3 * page_size, 64);
+
+    // Oversized reads clamp to kReadbarMaxSize before checking protected pages, so a read starting
+    // at 0 stays within page 0 while one whose clamped range crosses into page 1 is still denied.
+    {
+      constexpr size_t kClampedReadMax = fuchsia_hardware_pci::wire::kReadbarMaxSize;
+      auto res = debug_client->ReadBar({{
+          .device = bdf,
+          .bar_id = 0,
+          .offset = 0,
+          .size = 2 * page_size,
+      }});
+      ASSERT_TRUE(res.is_ok()) << res.error_value().FormatDescription();
+      EXPECT_EQ(res->buffer().size(), kClampedReadMax);
+
+      expect_read_err(0, page_size - (kClampedReadMax / 2), 2 * page_size, ZX_ERR_ACCESS_DENIED);
+    }
+
+    // Reads of the table and PBA pages are denied.
+    expect_read_err(0, page_size, 16, ZX_ERR_ACCESS_DENIED);
+    expect_read_err(0, 2 * page_size, 16, ZX_ERR_ACCESS_DENIED);
+
+    // I/O BARs can't be read, and an offset + size that overflows is rejected.
+    expect_read_err(1, 0, 16, ZX_ERR_NOT_SUPPORTED);
+    expect_read_err(0, 64, std::numeric_limits<uint64_t>::max(), ZX_ERR_INVALID_ARGS);
+  });
+  ASSERT_OK(run_result);
+}
 }  // namespace
 }  // namespace pci

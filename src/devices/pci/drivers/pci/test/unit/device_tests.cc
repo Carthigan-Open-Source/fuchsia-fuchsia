@@ -2,9 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <fidl/fuchsia.hardware.pci/cpp/wire.h>
+#include <lib/async-loop/cpp/loop.h>
+#include <lib/async-loop/default.h>
+#include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/zx/clock.h>
+#include <lib/zx/result.h>
 #include <lib/zx/time.h>
+#include <lib/zx/vmo.h>
 #include <unistd.h>
 #include <zircon/limits.h>
 #include <zircon/syscalls/object.h>
@@ -849,6 +855,121 @@ TEST_F(PciDeviceTestsExtendedCam, CommandRegister) {
   EXPECT_FALSE(cmd.memory_space());
   EXPECT_FALSE(cmd.bus_master());
   EXPECT_TRUE(cmd.interrupt_disable());
+}
+
+void CreateMsixDeviceWithBar(FakeBus& bus, FakeUpstreamNode& upstream,
+                             fuchsia_hardware_pci::wire::Bdf bdf, uint32_t bar_id, size_t bar_size,
+                             uint32_t table_offset, uint32_t pba_offset) {
+  // The fake device's capability list points to a single MSI-X capability at kMsixCapOffset in
+  // ECAM config space, where CapabilityHeaderReg sets the MSI-X ID with a zero next_ptr.
+  // MsixControlReg encodes the table size as kMsixVectors - 1 per PCIe Base Spec 7.7.2.2.
+  constexpr uint16_t kTestVendorId = 0x8086;
+  constexpr uint16_t kTestDeviceId = 0x1234;
+  constexpr uint8_t kMsixCapOffset = 0x80;
+  constexpr uint16_t kMsixVectors = 8;
+
+  auto& ecam = bus.ecam();
+  ecam.get_device(bdf)
+      ->set_vendor_id(kTestVendorId)
+      .set_device_id(kTestDeviceId)
+      .set_capabilities_list(1)
+      .set_capabilities_ptr(kMsixCapOffset);
+  auto mmio_cfg = ecam.CreateMmioConfig(bdf);
+  CapabilityHeaderReg::Get(kMsixCapOffset)
+      .FromValue(0)
+      .set_id(std::to_underlying(Capability::Id::kMsiX))
+      .WriteTo(mmio_cfg.get());
+  hwreg::RegisterAddr<MsixControlReg>(
+      static_cast<uint16_t>(kMsixCapOffset + MsixCapability::kMsixControlRegisterOffset))
+      .FromValue(0)
+      .set_table_size(kMsixVectors - 1)
+      .WriteTo(mmio_cfg.get());
+  hwreg::RegisterAddr<MsixTableReg>(
+      static_cast<uint16_t>(kMsixCapOffset + MsixCapability::kMsixTableRegisterOffset))
+      .FromValue(0)
+      .set_offset(table_offset)
+      .set_bir(bar_id)
+      .WriteTo(mmio_cfg.get());
+  hwreg::RegisterAddr<MsixPbaReg>(
+      static_cast<uint16_t>(kMsixCapOffset + MsixCapability::kMsixPbaRegisterOffset))
+      .FromValue(0)
+      .set_offset(pba_offset)
+      .set_bir(bar_id)
+      .WriteTo(mmio_cfg.get());
+
+  zx::result view = mmio_cfg->get_view();
+  ASSERT_OK(view);
+  FakeBarSizes bar_sizes = {};
+  bar_sizes[bar_id] = static_cast<uint32_t>(bar_size);
+  auto cfg = std::make_unique<FakeMmioConfig>(bdf, std::move(view.value()), bar_sizes);
+  ASSERT_OK(Device::Create(std::move(cfg), &upstream, &bus,
+                           /*has_acpi=*/false, /*has_devicetree=*/false));
+  upstream.ConfigureDownstreamDevices();
+}
+
+TEST_F(PciDeviceTestsExtendedCam, GetBarRestrictsSharedMsixBarVmoSize) {
+  // Within the 4-page BAR 1, the vector table starts on page 2 and the PBA starts on page 3, so
+  // GetBar exposes only the first 2 pages.
+  constexpr uint32_t kSharedBarId = 1;
+  constexpr size_t kBarPageCount = 4;
+  constexpr size_t kSafePrefixPages = 2;
+  constexpr uint32_t kTableInPageOffset = 0x80;
+  constexpr size_t kPbaPageIndex = 3;
+
+  const size_t page_size = zx_system_get_page_size();
+  const size_t expected_bar_size = kSafePrefixPages * page_size;
+  const uint32_t table_offset =
+      static_cast<uint32_t>((kSafePrefixPages * page_size) + kTableInPageOffset);
+  const uint32_t pba_offset = static_cast<uint32_t>(kPbaPageIndex * page_size);
+
+  ASSERT_NO_FATAL_FAILURE(CreateMsixDeviceWithBar(
+      bus(), upstream(), bdf(), kSharedBarId, kBarPageCount * page_size, table_offset, pba_offset));
+
+  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  ASSERT_OK(loop.StartThread("pci-device-fidl"));
+  auto endpoints = fidl::Endpoints<fuchsia_hardware_pci::Device>::Create();
+  fidl::BindServer(loop.dispatcher(), std::move(endpoints.server), &bus().get_device(bdf()));
+  fidl::WireSyncClient<fuchsia_hardware_pci::Device> client(std::move(endpoints.client));
+
+  auto call = client->GetBar(kSharedBarId);
+  ASSERT_TRUE(call.ok());
+  ASSERT_TRUE(call->is_ok()) << zx_status_get_string(call->error_value());
+  auto& bar = call->value()->result;
+  EXPECT_EQ(bar.bar_id, kSharedBarId);
+  EXPECT_EQ(bar.size, expected_bar_size);
+  ASSERT_TRUE(bar.result.is_vmo());
+
+  zx::vmo& vmo = bar.result.vmo();
+  uint64_t vmo_size = 0;
+  ASSERT_OK(vmo.get_size(&vmo_size));
+  EXPECT_EQ(vmo_size, expected_bar_size);
+
+  zx::result<fdf::MmioBuffer> mmio = fdf::MmioBuffer::Create(0, expected_bar_size, std::move(vmo),
+                                                             ZX_CACHE_POLICY_UNCACHED_DEVICE);
+  ASSERT_OK(mmio);
+  EXPECT_EQ(mmio->get_size(), expected_bar_size);
+}
+
+TEST_F(PciDeviceTestsExtendedCam, GetBarDeniesMsixInPageZero) {
+  constexpr uint32_t kSharedBarId = 1;
+  constexpr size_t kBarPageCount = 4;
+  constexpr uint32_t kTableInPageOffset = 0x80;
+
+  const size_t page_size = zx_system_get_page_size();
+  ASSERT_NO_FATAL_FAILURE(CreateMsixDeviceWithBar(bus(), upstream(), bdf(), kSharedBarId,
+                                                  kBarPageCount * page_size, kTableInPageOffset,
+                                                  static_cast<uint32_t>(page_size)));
+
+  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  ASSERT_OK(loop.StartThread("pci-device-fidl"));
+  auto endpoints = fidl::Endpoints<fuchsia_hardware_pci::Device>::Create();
+  fidl::BindServer(loop.dispatcher(), std::move(endpoints.server), &bus().get_device(bdf()));
+  fidl::WireSyncClient<fuchsia_hardware_pci::Device> client(std::move(endpoints.client));
+
+  auto call = client->GetBar(kSharedBarId);
+  ASSERT_TRUE(call.ok());
+  ASSERT_TRUE(call->is_error());
+  EXPECT_STATUS(call->error_value(), ZX_ERR_ACCESS_DENIED);
 }
 
 }  // namespace

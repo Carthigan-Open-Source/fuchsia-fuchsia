@@ -10,6 +10,12 @@
 #include <lib/driver/mmio/testing/cpp/test-helper.h>
 #include <lib/pci/constants.h>
 #include <lib/pci/hw.h>
+#include <zircon/assert.h>
+
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <optional>
 
 #include <hwreg/bitfields.h>
 
@@ -280,5 +286,48 @@ class FakeEcam {
   const size_t config_size_;
   fdf::MmioBuffer mmio_;
 };
+
+namespace pci {
+
+// Per-BAR sizes in bytes for a fake device. A size of 0 marks the BAR as unimplemented.
+using FakeBarSizes = std::array<uint32_t, kMaxBarCount>;
+
+// Returns the BAR index for a 32-bit config space write at |offset|, or std::nullopt if the
+// offset isn't the start of a BAR register.
+inline std::optional<uint32_t> FakeBarIdForOffset(uint16_t offset) {
+  constexpr uint32_t kBarRegSize = sizeof(uint32_t);
+  const uint32_t off = offset;
+  if (off < kConfigBaseAddresses || off >= kConfigBaseAddresses + (kMaxBarCount * kBarRegSize) ||
+      (off - kConfigBaseAddresses) % kBarRegSize != 0) {
+    return std::nullopt;
+  }
+  return (off - kConfigBaseAddresses) / kBarRegSize;
+}
+
+// Returns the value BAR |bar_id| reads back after a probe write of all 1s, given its value
+// |current| before the probe and its |size|.
+//
+// When probing a BAR, the hardware writes a 0 in every valid bit used for an address. The least
+// significant address bit set represents the size of the BAR. For example, if our size was 1M we
+// would have an unmanipulated 0x00100000
+//
+// 0x00100000 - 1 = 0x000FFFFF
+//  ~(0x000FFFFF) = 0xFFF00000
+inline uint32_t FakeProbedBarValue(uint32_t bar_id, uint32_t current, uint32_t size) {
+  if (size == 0) {
+    return 0;
+  }
+  ZX_ASSERT(std::has_single_bit(size));
+  const uint32_t mask = ~(size - 1);
+  auto reg = config::BaseAddress(bar_id).FromValue(current);
+  if (reg.is_io_space()) {
+    reg.set_reg_value(reg.io().set_base_address(mask).reg_value());
+  } else {
+    reg.set_reg_value(reg.mmio().set_base_address(mask).reg_value());
+  }
+  return reg.reg_value();
+}
+
+}  // namespace pci
 
 #endif  // SRC_DEVICES_PCI_DRIVERS_PCI_TEST_FAKES_FAKE_ECAM_H_

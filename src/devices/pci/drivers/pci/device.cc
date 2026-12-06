@@ -722,17 +722,31 @@ void Device::GetBar(GetBarRequestView request, GetBarCompleter::Sync& completer)
   }
 
   size_t bar_size = bar->size;
+  if (caps_.msix) {
+    zx::result<size_t> result = caps_.msix->GetBarDataSize(*bar);
+    if (result.is_error()) {
+      fdf::warn(
+          "[{}] Denying GetBar({}): MSI-X vector table overlaps page 0 "
+          "(table BAR {} @ {:#x}, PBA BAR {} @ {:#x})",
+          cfg_->addr(), request->bar_id, caps_.msix->table_bar(), caps_.msix->table_offset(),
+          caps_.msix->pba_bar(), caps_.msix->pba_offset());
+      completer.ReplyError(result.status_value());
+      RETURN_DEBUG(result.status_value(), "{}", request->bar_id);
+    }
+    bar_size = result.value();
+  }
 
   ZX_DEBUG_ASSERT(bar->allocation);
   switch (bar->allocation->type()) {
     case fuchsia_hardware_pci_root::AddressSpace::kMemory: {
-      zx::result<zx::vmo> result = bar->allocation->CreateVmo();
+      zx::result<zx::vmo> result = bar->allocation->CreateVmo(bar_size);
       if (result.is_ok()) {
-        completer.ReplySuccess(
-            {.bar_id = request->bar_id,
-             .size = bar_size,
-             .address = bar->address,
-             .result = fpci::wire::BarResult::WithVmo(std::move(result.value()))});
+        completer.ReplySuccess({
+            .bar_id = request->bar_id,
+            .size = bar_size,
+            .address = bar->address,
+            .result = fpci::wire::BarResult::WithVmo(std::move(result.value())),
+        });
         RETURN_DEBUG(ZX_OK, "{}", request->bar_id);
       }
     } break;
@@ -740,13 +754,16 @@ void Device::GetBar(GetBarRequestView request, GetBarCompleter::Sync& completer)
       zx::result<zx::resource> result = bar->allocation->CreateResource();
       if (result.is_ok()) {
         fidl::Arena arena;
-        completer.ReplySuccess(
-            {.bar_id = request->bar_id,
-             .size = bar_size,
-             .address = bar->address,
-             .result = fpci::wire::BarResult::WithIo(
-                 arena, fuchsia_hardware_pci::wire::IoBar{.address = bar->address,
-                                                          .resource = std::move(result.value())})});
+        completer.ReplySuccess({
+            .bar_id = request->bar_id,
+            .size = bar_size,
+            .address = bar->address,
+            .result = fpci::wire::BarResult::WithIo(arena,
+                                                    fuchsia_hardware_pci::wire::IoBar{
+                                                        .address = bar->address,
+                                                        .resource = std::move(result.value()),
+                                                    }),
+        });
         RETURN_DEBUG(ZX_OK, "{}", request->bar_id);
       }
     } break;

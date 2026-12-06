@@ -351,6 +351,8 @@ static constexpr struct test_bar_info_t {
 } kTestDeviceBars[6] = {
     { .is_mmio = true, .address_type = fuchsia_hardware_pci_root::AddressSpace::kMemory, .is_upper_half = false, .address = UINT16_MAX, .size = 16 * 1024 * 1024 },
     { .is_mmio = true, .address_type = fuchsia_hardware_pci_root::AddressSpace::kMemory, .is_upper_half = false, .address = UINT16_MAX, .size = 256 * 1024 * 1024 },
+    // BAR 2 backs the MSI-X table at offset 0 and PBA at offset 0x2000, so
+    // GetBar denies it and driver_tests.rs omits BAR_2_SIZE.
     { .is_mmio = true, .address_type = fuchsia_hardware_pci_root::AddressSpace::kMemory, .is_upper_half = false, .address = UINT16_MAX, .size = 1 * 1024 * 1024  },
     { .is_mmio = true, .address_type = fuchsia_hardware_pci_root::AddressSpace::kMemory, .is_upper_half = false, .address = UINT16_MAX, .size = 32 * 1024 * 1024 },
     { .is_mmio = true, .address_type = fuchsia_hardware_pci_root::AddressSpace::kMemory, .is_upper_half = true,  .address = UINT16_MAX, .size = 0 },

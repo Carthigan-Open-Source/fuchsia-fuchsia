@@ -46,6 +46,8 @@ closed protocol Debug {
     /// read is |READBAR_MAX_SIZE|.
     ///
     /// Errors:
+    /// |ZX_ERR_ACCESS_DENIED|: The requested range overlaps a host page holding
+    /// the MSI-X vector table or pending bit array.
     /// |ZX_ERR_NOT_FOUND|: |device| was not found, or |bar_id| did not exist in |device|.
     /// |ZX_ERR_INVALID_ARGS|: |bar_id| is invalid,  or offset / size combined
     /// are invalid for the given BAR's size.

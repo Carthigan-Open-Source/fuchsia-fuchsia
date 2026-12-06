@@ -145,6 +145,14 @@ void Bus::ReadBar(ReadBarRequestView request, ReadBarCompleter::Sync& completer)
     return;
   }
 
+  const size_t size = std::min<uint64_t>(request->size, PciFidl::wire::kReadbarMaxSize);
+
+  if (device->capabilities().msix &&
+      device->capabilities().msix->OverlapsProtectedBarPages(bar_id, request->offset, size)) {
+    completer.ReplyError(ZX_ERR_ACCESS_DENIED);
+    return;
+  }
+
   // Unallocated BARs have no backing address space.
   if (!bar->allocation) {
     fdf::error("BAR {} is not allocated", bar_id);
@@ -165,8 +173,6 @@ void Bus::ReadBar(ReadBarRequestView request, ReadBarCompleter::Sync& completer)
     completer.ReplyError(result.error_value());
     return;
   }
-
-  const size_t size = std::min<uint64_t>(request->size, PciFidl::wire::kReadbarMaxSize);
 
   zx::result<fdf::MmioBuffer> mmio = fdf::MmioBuffer::Create(
       request->offset, size, std::move(result.value()), ZX_CACHE_POLICY_UNCACHED_DEVICE);

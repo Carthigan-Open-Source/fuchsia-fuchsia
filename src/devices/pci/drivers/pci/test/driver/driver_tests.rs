@@ -45,7 +45,6 @@ const MAX_BAR_COUNT: u32 = 6;
 const BAR_0_ADDRESS: u64 = 0x800000;
 const BAR_0_SIZE: u64 = 16 * 1024 * 1024;
 const BAR_1_SIZE: u64 = 256 * 1024 * 1024;
-const BAR_2_SIZE: u64 = 1024 * 1024;
 const BAR_3_SIZE: u64 = 32 * 1024 * 1024;
 #[cfg(target_arch = "x86_64")]
 const BAR_5_ADDRESS: u64 = 0x2000;
@@ -389,11 +388,12 @@ async fn get_bar_1() {
     get_bar_test_helper(&fixture, 1, BAR_1_SIZE, None).await;
 }
 
-// BAR 2: 32-bit MMIO backing the MSI-X table and PBA (1 MiB).
+// BAR 2: 32-bit MMIO backing the MSI-X table at offset 0x0 and PBA at offset 0x2000; denied
+// because page 0 contains the MSI-X table.
 #[fuchsia::test]
 async fn get_bar_2() {
     let fixture = TestFixture::new().await;
-    get_bar_test_helper(&fixture, 2, BAR_2_SIZE, None).await;
+    assert_eq!(fixture.get_bar(2).await, Err(zx::Status::ACCESS_DENIED));
 }
 
 // BAR 3: 64-bit prefetchable MMIO spanning slots 3 and 4 (32 MiB).
@@ -411,7 +411,8 @@ async fn get_bar_4() {
 }
 
 // BAR 5: 128-byte I/O port BAR at 0x2000 (returns an IOPORT resource on x86_64 and an MMIO VMO
-// on other architectures).
+// on other architectures). The fake Quadro keeps its MSI-X table and PBA in BAR 2, so this also
+// covers an I/O BAR on an MSI-X device, which GetBar must not truncate or deny.
 #[fuchsia::test]
 async fn get_bar_5() {
     let fixture = TestFixture::new().await;
