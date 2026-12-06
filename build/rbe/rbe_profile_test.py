@@ -520,6 +520,8 @@ class RbeProfileTest(unittest.TestCase):
                 rbe_profile.load_if_present(fuchsia_dir, ambient_env),
                 rbe_profile.fake(),
             )
+            with self.assertRaises(AttributeError):
+                setattr(rbe_profile.fake(), "rbe_instance", "mutated")
 
 
 if __name__ == "__main__":

@@ -365,5 +365,160 @@ class TestServiceProfileManager(unittest.TestCase):
         )
 
 
+class TestGrpcEndpointAndTlsHelpers(unittest.TestCase):
+    def test_parse_grpc_uri_valid(self) -> None:
+        cases = (
+            (
+                "grpcs://remotebuildexecution.googleapis.com:443",
+                None,
+                service_profile.GrpcEndpoint(
+                    uri="grpcs://remotebuildexecution.googleapis.com:443",
+                    host="remotebuildexecution.googleapis.com",
+                    port=443,
+                    host_port="remotebuildexecution.googleapis.com:443",
+                    no_security=False,
+                    tls_server_name=None,
+                ),
+            ),
+            (
+                "GRPCS://My-Host.Example.com/",
+                "sni.example.com",
+                service_profile.GrpcEndpoint(
+                    uri="grpcs://my-host.example.com",
+                    host="my-host.example.com",
+                    port=443,
+                    host_port="my-host.example.com:443",
+                    no_security=False,
+                    tls_server_name="sni.example.com",
+                ),
+            ),
+            (
+                "grpc://localhost:50051",
+                None,
+                service_profile.GrpcEndpoint(
+                    uri="grpc://localhost:50051",
+                    host="localhost",
+                    port=50051,
+                    host_port="localhost:50051",
+                    no_security=True,
+                    tls_server_name=None,
+                ),
+            ),
+            (
+                "grpc://[::1]:50051",
+                None,
+                service_profile.GrpcEndpoint(
+                    uri="grpc://[::1]:50051",
+                    host="::1",
+                    port=50051,
+                    host_port="[::1]:50051",
+                    no_security=True,
+                    tls_server_name=None,
+                ),
+            ),
+            (
+                "grpc://buildgrid.local",
+                "",
+                service_profile.GrpcEndpoint(
+                    uri="grpc://buildgrid.local",
+                    host="buildgrid.local",
+                    port=80,
+                    host_port="buildgrid.local:80",
+                    no_security=True,
+                    tls_server_name=None,
+                ),
+            ),
+        )
+        for raw_uri, sni, expected in cases:
+            with self.subTest(raw_uri=raw_uri, sni=sni):
+                got = service_profile.parse_grpc_uri(
+                    raw_uri, field_name="test_service", tls_server_name=sni
+                )
+                self.assertEqual(got, expected)
+                self.assertEqual(got.use_tls, not expected.no_security)
+                self.assertEqual(
+                    got.effective_tls_server_name,
+                    expected.tls_server_name or expected.host,
+                )
+
+    def test_parse_grpc_uri_invalid(self) -> None:
+        bad_uris = (
+            "",
+            "grpcs://host :443",
+            "host:443",
+            "https://host:443",
+            "grpcs://",
+            "grpc://:50051",
+            "grpc://localhost:0",
+            "grpc://localhost:99999",
+            "grpc://localhost:abc",
+            "grpcs://host:443/v2",
+            "grpcs://user@host:443",
+            "grpcs://@host:443",
+            "grpcs://:@host:443",
+            "grpcs://host:443?tls=1",
+            "grpcs://host:443#frag",
+        )
+        for raw_uri in bad_uris:
+            with self.subTest(raw_uri=raw_uri):
+                with self.assertRaises(ValueError):
+                    service_profile.parse_grpc_uri(
+                        raw_uri, field_name="test_service"
+                    )
+
+    def test_tls_ca_cert_and_server_name_helpers(self) -> None:
+        self.assertIsNone(
+            service_profile.validate_tls_ca_cert(None, allow_tls=False)
+        )
+        self.assertIsNone(
+            service_profile.validate_tls_ca_cert("", allow_tls=False)
+        )
+        self.assertEqual(
+            service_profile.validate_tls_ca_cert(
+                "certs/my ca.pem", allow_tls=True
+            ),
+            "certs/my ca.pem",
+        )
+        for bad in ("   ", "a\nb.pem", "a\rb.pem"):
+            with self.assertRaises(ValueError):
+                service_profile.validate_tls_ca_cert(bad, allow_tls=True)
+        with self.assertRaises(ValueError):
+            service_profile.validate_tls_ca_cert(
+                "certs/ca.pem", allow_tls=False
+            )
+
+        fuchsia_dir = Path("/fake/fuchsia")
+        self.assertIsNone(
+            service_profile.resolve_tls_ca_cert(None, fuchsia_dir)
+        )
+        self.assertEqual(
+            service_profile.resolve_tls_ca_cert("certs/ca.pem", fuchsia_dir),
+            Path("/fake/fuchsia/certs/ca.pem"),
+        )
+        self.assertEqual(
+            service_profile.resolve_tls_ca_cert("/etc/ssl/ca.pem", fuchsia_dir),
+            Path("/etc/ssl/ca.pem"),
+        )
+
+        self.assertIsNone(
+            service_profile.validate_tls_server_name("", allow_tls=False)
+        )
+        self.assertEqual(
+            service_profile.validate_tls_server_name(
+                "rbe.example.com", allow_tls=True
+            ),
+            "rbe.example.com",
+        )
+        for bad_sni in ("bad host", "host:443", "host/path"):
+            with self.assertRaises(ValueError):
+                service_profile.validate_tls_server_name(
+                    bad_sni, allow_tls=True
+                )
+        with self.assertRaises(ValueError):
+            service_profile.validate_tls_server_name(
+                "rbe.example.com", allow_tls=False
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

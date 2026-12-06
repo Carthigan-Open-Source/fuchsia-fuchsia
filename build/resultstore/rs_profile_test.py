@@ -262,6 +262,8 @@ class RsProfileTest(unittest.TestCase):
                 rs_profile.load_if_present(fuchsia_dir, ambient_env),
                 rs_profile.fake(),
             )
+            with self.assertRaises(AttributeError):
+                setattr(rs_profile.fake(), "rs_instance", "mutated")
 
     def test_is_fx_resultstore_enabled(self) -> None:
         self.assertFalse(rs_profile.is_fx_resultstore_enabled({}))

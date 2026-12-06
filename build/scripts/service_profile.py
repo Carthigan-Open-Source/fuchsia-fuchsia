@@ -94,6 +94,7 @@ import json
 import os
 import sys
 import typing
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Generic, TypeVar
@@ -147,6 +148,163 @@ JSONArray = list[JSONValue]
 
 DEFAULT_PROFILE_NAME = "default"
 PROFILE_NAME_KEY = "profile_name"
+
+_SUPPORTED_GRPC_SCHEMES = frozenset({"grpcs", "grpc"})
+
+
+@dataclasses.dataclass(frozen=True)
+class GrpcEndpoint:
+    """Normalized gRPC service endpoint URI and derived connection metadata."""
+
+    uri: str
+    host: str
+    port: int
+    host_port: str
+    no_security: bool
+    tls_server_name: str | None = None
+
+    @property
+    def use_tls(self) -> bool:
+        """Returns True if this endpoint uses TLS (`grpcs://`)."""
+        return not self.no_security
+
+    @property
+    def effective_tls_server_name(self) -> str:
+        """Returns the TLS SNI hostname (explicit override or endpoint host)."""
+        return (
+            self.tls_server_name
+            if self.tls_server_name is not None
+            else self.host
+        )
+
+
+def validate_tls_ca_cert(
+    ca_cert: str | None,
+    *,
+    allow_tls: bool,
+    field_name: str = "tls_ca_cert",
+) -> str | None:
+    """Normalizes and validates an optional TLS CA certificate bundle path."""
+    if ca_cert is None or ca_cert == "":
+        return None
+    if not ca_cert.strip():
+        raise ValueError(f"{field_name} must not be whitespace-only")
+    if "\n" in ca_cert or "\r" in ca_cert:
+        raise ValueError(f"{field_name} must not contain newline characters")
+    if not allow_tls:
+        raise ValueError(
+            f"{field_name} cannot be set with plaintext 'grpc://' endpoints"
+        )
+    return ca_cert
+
+
+def resolve_tls_ca_cert(ca_cert: str | None, fuchsia_dir: Path) -> Path | None:
+    """Resolves an optional TLS CA cert path relative to `fuchsia_dir`."""
+    if ca_cert is None:
+        return None
+    try:
+        cert_path = Path(ca_cert).expanduser()
+    except RuntimeError as e:
+        raise ValueError(
+            f"Failed to expand TLS CA cert path '{ca_cert}': {e}"
+        ) from e
+    if not cert_path.is_absolute():
+        cert_path = fuchsia_dir / cert_path
+    return cert_path.absolute()
+
+
+def validate_tls_server_name(
+    server_name: str | None,
+    *,
+    allow_tls: bool,
+    field_name: str = "tls_server_name",
+) -> str | None:
+    """Normalizes and validates an optional TLS SNI server hostname override."""
+    if server_name is None or server_name == "":
+        return None
+    if (
+        any(c.isspace() for c in server_name)
+        or ":" in server_name
+        or "/" in server_name
+    ):
+        raise ValueError(
+            f"{field_name} must be a hostname without whitespace, port, or "
+            f"path, got '{server_name}'"
+        )
+    if not allow_tls:
+        raise ValueError(
+            f"{field_name} cannot be set with plaintext 'grpc://' endpoints"
+        )
+    return server_name
+
+
+def parse_grpc_uri(
+    raw_uri: str,
+    *,
+    field_name: str,
+    tls_server_name: str | None = None,
+    tls_server_name_field: str = "tls_server_name",
+) -> GrpcEndpoint:
+    """Validates and normalizes a gRPC service URI (`grpcs://` or `grpc://`)."""
+    if not raw_uri or any(c.isspace() for c in raw_uri):
+        raise ValueError(
+            f"{field_name} must be a non-empty URI without whitespace, got '{raw_uri}'"
+        )
+    parsed = urllib.parse.urlsplit(raw_uri)
+    scheme = parsed.scheme.lower()
+    if scheme not in _SUPPORTED_GRPC_SCHEMES:
+        raise ValueError(
+            f"{field_name} must use 'grpcs://' or 'grpc://' scheme, got '{raw_uri}'"
+        )
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in ("", "/")
+    ):
+        raise ValueError(
+            f"{field_name} must not contain credentials, path, query, or fragment, got '{raw_uri}'"
+        )
+    host = parsed.hostname
+    if not host:
+        raise ValueError(
+            f"{field_name} must specify a hostname, got '{raw_uri}'"
+        )
+    try:
+        explicit_port = parsed.port
+    except ValueError as e:
+        raise ValueError(
+            f"Invalid port in {field_name} '{raw_uri}': {e}"
+        ) from e
+    if explicit_port is not None and explicit_port == 0:
+        raise ValueError(f"{field_name} must not use port 0, got '{raw_uri}'")
+    no_security = scheme == "grpc"
+    port = (
+        explicit_port
+        if explicit_port is not None
+        else (80 if no_security else 443)
+    )
+    formatted_host = f"[{host}]" if ":" in host else host
+    host_port = f"{formatted_host}:{port}"
+    normalized_uri = (
+        f"{scheme}://{formatted_host}:{explicit_port}"
+        if explicit_port is not None
+        else f"{scheme}://{formatted_host}"
+    )
+    validated_sni = validate_tls_server_name(
+        tls_server_name,
+        allow_tls=not no_security,
+        field_name=tls_server_name_field,
+    )
+    return GrpcEndpoint(
+        uri=normalized_uri,
+        host=host,
+        port=port,
+        host_port=host_port,
+        no_security=no_security,
+        tls_server_name=validated_sni,
+    )
 
 
 def _is_valid_profile_name(name: str) -> bool:

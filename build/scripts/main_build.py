@@ -1142,7 +1142,9 @@ class FuchsiaBuildContext(object):
             prof = rbe_profile.load(self.source_dir, self.env)
             # Apply user CLI overrides if present
             if self.config.rbe_instance:
-                prof.rbe_instance = self.config.rbe_instance
+                prof = dataclasses.replace(
+                    prof, rbe_instance=self.config.rbe_instance
+                )
             return prof
         except (ValueError, FileNotFoundError) as e:
             raise BuildConfigurationError(str(e))
@@ -1152,10 +1154,13 @@ class FuchsiaBuildContext(object):
         try:
             prof = rs_profile.load(self.source_dir, self.env)
             # Apply user CLI overrides if present
+            overrides: dict[str, str] = {}
             if self.config.resultstore_instance:
-                prof.rs_instance = self.config.resultstore_instance
+                overrides["rs_instance"] = self.config.resultstore_instance
             if self.config.cas_instance:
-                prof.cas_instance = self.config.cas_instance
+                overrides["cas_instance"] = self.config.cas_instance
+            if overrides:
+                prof = dataclasses.replace(prof, **overrides)
             return prof
         except (ValueError, FileNotFoundError) as e:
             raise BuildConfigurationError(str(e))

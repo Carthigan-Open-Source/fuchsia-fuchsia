@@ -119,7 +119,7 @@ def _validate_remote_exec_root(
     return _normalize_posix_abspath(root)
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True)
 class RbeProfile:
     """Represents a validated Remote Build Execution (RBE) profile configuration.
 
@@ -165,8 +165,11 @@ class RbeProfile:
             raise ValueError(
                 f"rbe_instance must start with 'projects/', got '{self.rbe_instance}'"
             )
-        self.remote_exec_root = _validate_remote_exec_root(
-            self.remote_exec_root
+        # object.__setattr__ is required to normalize fields on a frozen dataclass.
+        object.__setattr__(
+            self,
+            "remote_exec_root",
+            _validate_remote_exec_root(self.remote_exec_root),
         )
         missing_pools = _REQUIRED_WORKER_POOLS - set(self.worker_pools.keys())
         if missing_pools:

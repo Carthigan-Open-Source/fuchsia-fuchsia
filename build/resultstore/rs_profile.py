@@ -70,7 +70,7 @@ JSONValue = _JSONPrimitive | dict[str, Any] | list[Any]
 JSONObject = dict[str, JSONValue]
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(frozen=True)
 class RsProfile:
     """Represents a validated ResultStore profile configuration."""
 
@@ -81,7 +81,8 @@ class RsProfile:
     auth_type: str = "google"
 
     def __post_init__(self) -> None:
-        self.results_url = self.results_url.rstrip("/")
+        # object.__setattr__ is required to normalize fields on a frozen dataclass.
+        object.__setattr__(self, "results_url", self.results_url.rstrip("/"))
 
     @property
     def rs_project(self) -> str:
