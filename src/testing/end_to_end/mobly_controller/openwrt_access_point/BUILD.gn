@@ -25,6 +25,7 @@ python_library("openwrt_access_point") {
     "lib/profiles/netgear.py",
     "lib/profiles/securifi.py",
     "lib/profiles/tplink.py",
+    "lib/syslog.py",
     "lib/uci_bss_options.py",
     "lib/uci_commands.py",
     "lib/uci_dhcp_options.py",

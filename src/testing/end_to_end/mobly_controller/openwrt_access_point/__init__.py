@@ -24,7 +24,7 @@ from libs.ssh import connection, settings
 from libs.types import ControllerConfig, Json
 from libs.validation import MapValidator
 from mobly import logger, utils
-from openwrt_access_point.lib import capabilities
+from openwrt_access_point.lib import capabilities, syslog
 from openwrt_access_point.lib.access_point_config import (
     AccessPointConfig,
     Band,
@@ -1028,7 +1028,7 @@ class OpenWrtAP:
             logger.epoch_to_log_line_timestamp(utils.get_current_epoch_time())
         )
 
-        logread_out = self.ssh.run("logread").stdout.decode("utf-8")
+        logread_out = syslog.read_syslog(self.ssh)
         hostname = self.ssh_settings.hostname.replace(".", "_")
         logread_path = os.path.join(
             path, f"openwrt_{hostname}_logread_{timestamp}.log"

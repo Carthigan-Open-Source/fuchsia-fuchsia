@@ -3,9 +3,11 @@
 # found in the LICENSE file.
 """Unit tests for openwrt_access_point.lib.dhcp_controller."""
 
+import subprocess
 import unittest
 from unittest import mock
 
+from libs.ssh import connection
 from openwrt_access_point import DhcpConfig, Dnsmasq, Lan
 from openwrt_access_point.lib.dhcp_controller import DhcpController
 from openwrt_access_point.lib.uci_dhcp_options import UciSection
@@ -93,6 +95,62 @@ class DhcpControllerTest(unittest.TestCase):
                 )
             ),
         )
+
+    def test_get_dhcp_logs_filters_after_last_test_start_marker(self) -> None:
+        ssh = mock.create_autospec(connection.SshConnection, instance=True)
+        ssh.run.return_value = subprocess.CompletedProcess(
+            args=("logread",),
+            returncode=0,
+            stdout=(
+                b"12:40:50 dnsmasq-dhcp[1]: DHCPDISCOVER old\n"
+                b"12:40:51 root: dnsmasq-dhcp: TEST_START\n"
+                b"12:40:54 dnsmasq-dhcp[1]: DHCPDISCOVER first_run\n"
+                b"12:40:58 root: dnsmasq-dhcp: TEST_START\n"
+                b"12:41:01 hostapd: phy0-ap0: STA associated\n"
+                b"12:41:05 dnsmasq-dhcp[1]: DHCPDISCOVER(br-lan) aa:bb\n"
+                b"12:41:05 dnsmasq-dhcp[1]: DHCPOFFER(br-lan) 192.168.1.100\n"
+            ),
+            stderr=b"",
+        )
+        controller = DhcpController(ssh)
+
+        dhcp_logs = controller.get_dhcp_logs_since_last_dhcp_start()
+
+        self.assertSequenceEqual(
+            ssh.run.call_args_list, (mock.call("logread", log_output=False),)
+        )
+        self.assertEqual(
+            dhcp_logs,
+            "12:41:05 dnsmasq-dhcp[1]: DHCPDISCOVER(br-lan) aa:bb\n"
+            "12:41:05 dnsmasq-dhcp[1]: DHCPOFFER(br-lan) 192.168.1.100",
+        )
+
+    def test_get_dhcp_logs_handles_missing_marker_and_no_matches(self) -> None:
+        ssh = mock.create_autospec(connection.SshConnection, instance=True)
+        ssh.run.side_effect = (
+            subprocess.CompletedProcess(
+                args=("logread",),
+                returncode=0,
+                stdout=(
+                    b"12:41:01 hostapd: unrelated\n"
+                    b"12:41:05 dnsmasq-dhcp[1]: DHCPACK(br-lan) 192.168.1.100\n"
+                ),
+                stderr=b"",
+            ),
+            subprocess.CompletedProcess(
+                args=("logread",),
+                returncode=0,
+                stdout=b"12:41:01 hostapd: unrelated\n",
+                stderr=b"",
+            ),
+        )
+        controller = DhcpController(ssh)
+
+        self.assertEqual(
+            controller.get_dhcp_logs_since_last_dhcp_start(),
+            "12:41:05 dnsmasq-dhcp[1]: DHCPACK(br-lan) 192.168.1.100",
+        )
+        self.assertEqual(controller.get_dhcp_logs_since_last_dhcp_start(), "")
 
 
 if __name__ == "__main__":

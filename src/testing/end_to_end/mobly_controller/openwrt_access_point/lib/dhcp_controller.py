@@ -4,6 +4,7 @@
 import logging
 
 from libs.ssh import connection
+from openwrt_access_point.lib import syslog
 from openwrt_access_point.lib.dhcp_config import DhcpConfig
 from openwrt_access_point.lib.uci_commands import (
     build_custom_uci_commands,
@@ -67,14 +68,21 @@ class DhcpController:
 
     def get_dhcp_logs_since_last_dhcp_start(self) -> str:
         """Get DHCP logs for this AP object since the last DHCP start."""
-        result = self.ssh.run("logread | grep dnsmasq-dhcp")
-        logs = result.stdout.decode("utf-8")
+        syslog_output = syslog.read_syslog(self.ssh)
+        if self._test_start_marker in syslog_output:
+            # Extract only the logs following the custom start marker.
+            relevant_logs = syslog_output.rsplit(
+                self._test_start_marker, maxsplit=1
+            )[-1]
+        else:
+            relevant_logs = syslog_output
 
-        if self._test_start_marker in logs:
-            # Extract only the logs following the custom start marker
-            logs = logs.split(self._test_start_marker)[-1]
-
-        return logs
+        dhcp_lines = tuple(
+            line
+            for line in relevant_logs.splitlines()
+            if "dnsmasq-dhcp" in line
+        )
+        return "\n".join(dhcp_lines)
 
     def reset_dhcp_config(self) -> None:
         """Resets DHCP configuration to system defaults if modified or stopped."""
