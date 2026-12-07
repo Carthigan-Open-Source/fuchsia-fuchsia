@@ -270,6 +270,14 @@
             ]
         },
         {
+            "name": "BpfPinCreationTest.ObjPinChecksDirAndFileCreatePermissions",
+            "audit_expectations": [
+                "avc:  denied  { write } for name=\"/\" dev=\"bpf\" ino=1 scontext=test_u:test_r:test_bpf_pin_no_dir_write_t:s0 tcontext=system_u:object_r:unconfined_t:s0 tclass=dir permissive=0",
+                "avc:  denied  { add_name } for name=\"pin_create_test\" scontext=test_u:test_r:test_bpf_pin_no_dir_add_name_t:s0 tcontext=system_u:object_r:unconfined_t:s0 tclass=dir permissive=0",
+                "avc:  denied  { create } for name=\"pin_create_test\" scontext=test_u:test_r:test_bpf_pin_no_file_create_t:s0 tcontext=test_u:object_r:unconfined_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
             "name": "BpfPinTestSuite/BpfPinTest.PinnedMap/no_map_read_RO",
             "audit_expectations": [
                 "avc:  denied  { map_read } for scontext=test_u:test_r:test_bpf_pin_no_map_read_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=bpf permissive=0"

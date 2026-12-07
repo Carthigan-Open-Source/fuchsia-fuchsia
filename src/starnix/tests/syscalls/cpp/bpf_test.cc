@@ -544,11 +544,13 @@ class BpfMapTest : public BpfTestBase {
     EXPECT_EQ(map_info->map_flags, 0u);
   }
 
-  int TryPin(int fd, const char* pin_path) {
+  int TryPin(int fd, const char* pin_path, uint32_t file_flags = 0, int32_t path_fd = 0) {
     bpf_attr attr;
     memset(&attr, 0, sizeof(attr));
     attr.pathname = reinterpret_cast<uintptr_t>(pin_path);
     attr.bpf_fd = static_cast<uint32_t>(fd);
+    attr.file_flags = file_flags;
+    attr.path_fd = path_fd;
     return bpf(BPF_OBJ_PIN, &attr);
   }
 
@@ -1788,6 +1790,105 @@ TEST_F(BpfTestBase, CreateMapRespectsOpenFlags) {
               SyscallFailsWithErrno(EINVAL));
   EXPECT_THAT(TryCreateSkStorageMap(btf_fd.get(), BPF_F_NO_PREALLOC | BPF_F_WRONLY).get(),
               SyscallFailsWithErrno(EINVAL));
+}
+
+class BpfPinTest : public BpfMapTest {
+ protected:
+  void SetUp() override {
+    BpfMapTest::SetUp();
+    if (IsSkipped()) {
+      return;
+    }
+    auto mount_res = test_helper::ScopedMount::Mount("bpf", bpffs_dir_.path(), "bpf");
+    ASSERT_TRUE(mount_res.is_ok()) << strerror(mount_res.error_value());
+    bpffs_mount_ = std::move(mount_res.value());
+  }
+
+  const std::string& bpffs_path() const { return bpffs_dir_.path(); }
+
+ private:
+  // Declare `bpffs_dir_` before `bpffs_mount_` so the mount unmounts before removing the directory.
+  test_helper::ScopedTempDir bpffs_dir_;
+  test_helper::ScopedMount bpffs_mount_;
+};
+
+TEST_F(BpfPinTest, PinOnReadOnlyMountReturnsErofs) {
+  std::string existing_pin = bpffs_path() + "/ro_mount_existing";
+  ASSERT_NO_FATAL_FAILURE(Pin(map_fd(), existing_pin.c_str()));
+
+  test_helper::ScopedTempDir ro_mount_dir;
+  auto ro_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount(bpffs_path(), ro_mount_dir.path(), "", MS_BIND));
+  ASSERT_THAT(mount(nullptr, ro_mount_dir.path().c_str(), nullptr, MS_REMOUNT | MS_BIND | MS_RDONLY,
+                    nullptr),
+              SyscallSucceeds());
+
+  std::string new_ro_pin = ro_mount_dir.path() + "/ro_mount_new";
+  std::string existing_ro_pin = ro_mount_dir.path() + "/ro_mount_existing";
+  EXPECT_THAT(TryPin(map_fd(), new_ro_pin.c_str()), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(TryPin(map_fd(), existing_ro_pin.c_str()), SyscallFailsWithErrno(EEXIST));
+}
+
+TEST_F(BpfPinTest, PinChecksParentDirWritePermission) {
+  // Make the mount root 0755 so unprivileged children can traverse it while lacking write
+  // permission on it.
+  ASSERT_THAT(chmod(bpffs_path().c_str(), 0755), SyscallSucceeds());
+
+  std::string pin_path = bpffs_path() + "/blocked";
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(1000, 1000));
+
+    EXPECT_THAT(TryPin(map_fd(), pin_path.c_str()), SyscallFailsWithErrno(EACCES));
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+}
+
+TEST_F(BpfPinTest, PinAppliesUmaskAndInheritsSetgidGroup) {
+  ASSERT_THAT(chmod(bpffs_path().c_str(), 0755), SyscallSucceeds());
+
+  std::string dir_path = bpffs_path() + "/pin_sgid_dir";
+  std::string pin_path = dir_path + "/child_pin";
+  ASSERT_THAT(mkdir(dir_path.c_str(), 0777), SyscallSucceeds());
+  ASSERT_THAT(chown(dir_path.c_str(), 0, 2000), SyscallSucceeds());
+  ASSERT_THAT(chmod(dir_path.c_str(), 02777), SyscallSucceeds());
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([&] {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(1000, 1000));
+    umask(0200);
+
+    ASSERT_THAT(TryPin(map_fd(), pin_path.c_str()), SyscallSucceeds());
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+
+  struct stat st = {};
+  ASSERT_THAT(stat(pin_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_uid, 1000u);
+  EXPECT_EQ(st.st_gid, 2000u);
+  EXPECT_EQ(st.st_mode & 07777, 0400u);
+}
+
+TEST_F(BpfPinTest, PinRejectsNonZeroFileFlagsAndPathFd) {
+  std::string flags_pin_path = bpffs_path() + "/pin_invalid_flags";
+  EXPECT_THAT(TryPin(map_fd(), flags_pin_path.c_str(), BPF_F_RDONLY),
+              SyscallFailsWithErrno(EINVAL));
+
+  std::string path_fd_pin_path = bpffs_path() + "/pin_invalid_path_fd";
+  EXPECT_THAT(TryPin(map_fd(), path_fd_pin_path.c_str(), /*file_flags=*/0, /*path_fd=*/1),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_F(BpfPinTest, PinRejectsInvalidPaths) {
+  EXPECT_THAT(TryPin(map_fd(), ""), SyscallFailsWithErrno(ENOENT));
+
+  std::string trailing_slash = bpffs_path() + "/trailing_slash/";
+  EXPECT_THAT(TryPin(map_fd(), trailing_slash.c_str()), SyscallFailsWithErrno(ENOENT));
+
+  std::string existing_pin = bpffs_path() + "/existing_file";
+  ASSERT_NO_FATAL_FAILURE(Pin(map_fd(), existing_pin.c_str()));
+  std::string under_file = existing_pin + "/child";
+  EXPECT_THAT(TryPin(map_fd(), under_file.c_str()), SyscallFailsWithErrno(ENOTDIR));
 }
 
 TEST_F(BpfMapTest, ObjGetInfoByFdOnlyWritesRequestedSize) {

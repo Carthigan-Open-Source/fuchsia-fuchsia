@@ -324,11 +324,9 @@ impl BpfFsDir {
         name: &FsStr,
         object: BpfHandle,
     ) -> Result<(), Errno> {
-        node.entry.create_entry(current_task, &node.mount, name, |dir, _mount, _name| {
-            Ok(dir.fs().create_node_and_allocate_node_id(
-                BpfFsObject::new(object),
-                FsNodeInfo::new(mode!(IFREG, 0o600), current_task.current_fscred()),
-            ))
+        let mode = current_task.fs().apply_umask(mode!(IFREG, 0o600));
+        node.entry.create_entry(current_task, &node.mount, name, |dir, mount, name| {
+            dir.create_file_with_ops(current_task, mount, name, BpfFsObject::new(object), mode)
         })?;
         Ok(())
     }

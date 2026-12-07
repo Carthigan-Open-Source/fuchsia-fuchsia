@@ -586,6 +586,34 @@ TEST(BpfAttrSizeTest, ExcessiveAttrSizeRejectedBeforeSelinux) {
   }));
 }
 
+TEST(BpfPinCreationTest, ObjPinChecksDirAndFileCreatePermissions) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  fbl::unique_fd map_fd = CreateArrayMap();
+  ASSERT_THAT(map_fd.get(), SyscallSucceeds());
+
+  const char* created_pin_path = "/sys/fs/bpf/pin_create_test";
+  unlink(created_pin_path);
+
+  auto try_pin = [&]() {
+    bpf_attr pin_attr;
+    memset(&pin_attr, 0, sizeof(pin_attr));
+    pin_attr.pathname = reinterpret_cast<uint64_t>(created_pin_path);
+    pin_attr.bpf_fd = static_cast<uint32_t>(map_fd.get());
+    return bpf(BPF_OBJ_PIN, &pin_attr);
+  };
+
+  EXPECT_TRUE(
+      RunSubprocessAs(MakePinLabel("create"), [&] { EXPECT_THAT(try_pin(), SyscallSucceeds()); }));
+  EXPECT_THAT(unlink(created_pin_path), SyscallSucceeds());
+
+  for (const char* denied_domain : {"no_dir_write", "no_dir_add_name", "no_file_create"}) {
+    SCOPED_TRACE(denied_domain);
+    auto cleanup_pin = fit::defer([&] { unlink(created_pin_path); });
+    EXPECT_TRUE(RunSubprocessAs(MakePinLabel(denied_domain),
+                                [&] { EXPECT_THAT(try_pin(), SyscallFailsWithErrno(EACCES)); }));
+  }
+}
+
 }  // namespace
 
 extern std::string GetTestPolicyName() { return "bpf_policy"; }

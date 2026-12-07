@@ -14,7 +14,9 @@ use crate::mm::{MemoryAccessor, MemoryAccessorExt, PAGE_SIZE};
 use crate::security::{self, PermissionFlags};
 use crate::task::CurrentTask;
 use crate::vfs::socket::{Socket, ZxioBackedSocket};
-use crate::vfs::{Anon, FdFlags, FdNumber, LookupContext, OutputBuffer, UserBuffersOutputBuffer};
+use crate::vfs::{
+    Anon, DirectoryMode, FdFlags, FdNumber, LookupContext, OutputBuffer, UserBuffersOutputBuffer,
+};
 use ebpf::{EbpfInstruction, MapFlags, MapSchema};
 use ebpf_api::{MapKey, ProgramType};
 use smallvec::smallvec;
@@ -26,7 +28,7 @@ use starnix_uapi::errors::Errno;
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::user_address::{UserAddress, UserCString, UserRef};
 use starnix_uapi::{
-    BPF_F_RDONLY, BPF_F_WRONLY, bpf_attr__bindgen_ty_1, bpf_attr__bindgen_ty_2,
+    BPF_F_PATH_FD, BPF_F_RDONLY, BPF_F_WRONLY, bpf_attr__bindgen_ty_1, bpf_attr__bindgen_ty_2,
     bpf_attr__bindgen_ty_4, bpf_attr__bindgen_ty_5, bpf_attr__bindgen_ty_7, bpf_attr__bindgen_ty_8,
     bpf_attr__bindgen_ty_9, bpf_attr__bindgen_ty_10, bpf_attr__bindgen_ty_12, bpf_cmd,
     bpf_cmd_BPF_BTF_GET_FD_BY_ID, bpf_cmd_BPF_BTF_GET_NEXT_ID, bpf_cmd_BPF_BTF_LOAD,
@@ -447,15 +449,31 @@ pub fn sys_bpf(
             let pin_attr: bpf_attr__bindgen_ty_5 = read_attr(current_task, attr_addr, attr_size)?;
             log_trace!("BPF_OBJ_PIN {:?}", pin_attr);
             security::check_bpf_access(current_task, cmd, &pin_attr, attr_size)?;
+            if pin_attr.file_flags == BPF_F_PATH_FD {
+                track_stub!(TODO("https://fxbug.dev/322874055"), "BPF_OBJ_PIN BPF_F_PATH_FD");
+            }
+            if pin_attr.file_flags != 0 || pin_attr.path_fd != 0 {
+                return error!(EINVAL);
+            }
             let bpf_fd = FdNumber::from_raw(pin_attr.bpf_fd as i32);
             let object = get_bpf_object(current_task, bpf_fd)?;
             let path_addr = UserCString::new(UserAddress::from(pin_attr.pathname));
             let pathname = current_task.read_path(path_addr)?;
+            if pathname.is_empty() {
+                return error!(ENOENT);
+            }
+            let mut context = LookupContext::default();
             let (parent, basename) = current_task.lookup_parent_at(
-                &mut LookupContext::default(),
+                &mut context,
                 FdNumber::AT_FDCWD,
                 pathname.as_ref(),
             )?;
+            if !parent.entry.node.is_dir() {
+                return error!(ENOTDIR);
+            }
+            if context.directory_mode == DirectoryMode::MustBeDirectory {
+                return error!(ENOENT);
+            }
             let bpf_dir =
                 parent.entry.node.downcast_ops::<BpfFsDir>().ok_or_else(|| errno!(EINVAL))?;
             bpf_dir.register_pin(current_task, &parent, basename, object)?;

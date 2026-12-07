@@ -1553,7 +1553,7 @@ impl FsNode {
         mode: FileMode,
         dev: DeviceId,
     ) -> Result<FsNodeHandle, Errno> {
-        self.create_node_internal(
+        self.create_node_via_dir_ops(
             current_task,
             mount,
             name,
@@ -1577,13 +1577,75 @@ impl FsNode {
         mode: FileMode,
         dev: DeviceId,
     ) -> Result<FsNodeHandle, Errno> {
-        self.create_node_internal(
+        self.create_node_via_dir_ops(
             current_task,
             mount,
             name,
             mode,
             dev,
             /* apply_umask = */ true,
+        )
+    }
+
+    /// Creates a regular file node with the given `ops` and verbatim `mode` (without applying
+    /// `current_task.fs().umask()`), running standard directory write/create access checks, child
+    /// metadata inheritance, and LSM security initialization.
+    ///
+    /// Only sound for in-memory virtual filesystems that allocate node IDs internally via
+    /// [`FileSystem::create_node_and_allocate_node_id`], as this bypasses `FsNodeOps::mknod`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `mode` does not have the regular file type (`FileMode::IFREG`), or if the
+    /// filesystem uses externally assigned node IDs (e.g., `RemoteFs`, `OverlayFs`).
+    pub(crate) fn create_file_with_ops(
+        &self,
+        current_task: &CurrentTask,
+        mount: &MountInfo,
+        name: &FsStr,
+        ops: impl Into<Box<dyn FsNodeOps>>,
+        mode: FileMode,
+    ) -> Result<FsNodeHandle, Errno> {
+        assert!(mode.is_reg(), "create_file_with_ops requires a regular file mode");
+        if !self.is_dir() {
+            return error!(ENOTDIR);
+        }
+        self.create_node_internal(
+            current_task,
+            mount,
+            name,
+            mode,
+            DeviceId::NONE,
+            /* apply_umask = */ false,
+            |dir, mode, owner| {
+                Ok(dir.fs().create_node_and_allocate_node_id(ops, FsNodeInfo::new(mode, owner)))
+            },
+        )
+    }
+
+    fn create_node_via_dir_ops(
+        &self,
+        current_task: &CurrentTask,
+        mount: &MountInfo,
+        name: &FsStr,
+        mode: FileMode,
+        dev: DeviceId,
+        apply_umask: bool,
+    ) -> Result<FsNodeHandle, Errno> {
+        self.create_node_internal(
+            current_task,
+            mount,
+            name,
+            mode,
+            dev,
+            apply_umask,
+            |dir, mode, owner| {
+                if mode.is_dir() {
+                    dir.ops().mkdir(dir, current_task, name, mode, owner)
+                } else {
+                    dir.ops().mknod(dir, current_task, name, mode, dev, owner)
+                }
+            },
         )
     }
 
@@ -1595,6 +1657,7 @@ impl FsNode {
         mut mode: FileMode,
         dev: DeviceId,
         apply_umask: bool,
+        make_node: impl FnOnce(&Self, FileMode, FsCred) -> Result<FsNodeHandle, Errno>,
     ) -> Result<FsNodeHandle, Errno> {
         assert!(
             !matches!(mode.fmt(), FileMode::EMPTY | FileMode::IFLNK),
@@ -1644,12 +1707,7 @@ impl FsNode {
         let mut owner = current_task.current_fscred();
         self.update_metadata_for_child(current_task, &mut mode, &mut owner);
 
-        // Delegate to the `ops` implementation to actually create the node.
-        let new_node = if mode.is_dir() {
-            self.ops().mkdir(self, current_task, name, mode, owner)?
-        } else {
-            self.ops().mknod(self, current_task, name, mode, dev, owner)?
-        };
+        let new_node = make_node(self, mode, owner)?;
 
         // Newly created nodes do not have pre-existing file capabilities.
         new_node.set_has_no_privileges_if_not_suid_or_sgid();
