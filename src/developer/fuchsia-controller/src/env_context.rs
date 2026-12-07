@@ -606,6 +606,38 @@ mod tests {
         assert!(unflatten_json(input).is_err());
     }
 
+    struct FailingTransport<F>(F);
+
+    impl<F: FnMut() + Send + Unpin> fdomain_client::FDomainTransport for FailingTransport<F> {
+        fn poll_send_message(
+            mut self: std::pin::Pin<&mut Self>,
+            _msg: &[u8],
+            _ctx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::result::Result<(), Option<std::io::Error>>> {
+            (self.0)();
+            std::task::Poll::Ready(Err(Some(std::io::Error::from(std::io::ErrorKind::BrokenPipe))))
+        }
+    }
+
+    impl<F: Unpin> futures_lite::Stream for FailingTransport<F> {
+        type Item = std::result::Result<Box<[u8]>, std::io::Error>;
+
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _ctx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    fn failing_fdomain_client(
+        on_send: impl FnMut() + Send + Unpin + 'static,
+    ) -> Arc<fdomain_client::Client> {
+        let (client, fut) = fdomain_client::Client::new(FailingTransport(on_send));
+        fuchsia_async::Task::spawn(fut).detach();
+        client
+    }
+
     #[fuchsia_async::run_singlethreaded(test)]
     async fn test_connect_remote_control_helper_clears_stale_connection() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -626,9 +658,8 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_clone = Arc::clone(&calls);
         let stale_conn =
-            Arc::new(Connection::from_fdomain_client(fdomain_local::local_client(move || {
+            Arc::new(Connection::from_fdomain_client(failing_fdomain_client(move || {
                 calls_clone.fetch_add(1, Ordering::SeqCst);
-                Err(zx_status::Status::PEER_CLOSED)
             })));
         assert!(!stale_conn.is_terminated());
         *env_ctx.device_connection.lock().await = Some(stale_conn);
@@ -661,10 +692,9 @@ mod tests {
         let env_ctx_clone = Arc::clone(&env_ctx);
         let healthy_conn_clone = Arc::clone(&healthy_conn);
         let stale_conn =
-            Arc::new(Connection::from_fdomain_client(fdomain_local::local_client(move || {
+            Arc::new(Connection::from_fdomain_client(failing_fdomain_client(move || {
                 *env_ctx_clone.device_connection.lock_blocking() =
                     Some(Arc::clone(&healthy_conn_clone));
-                Err(zx_status::Status::PEER_CLOSED)
             })));
         *env_ctx.device_connection.lock().await = Some(stale_conn);
         let res = env_ctx.connect_remote_control_helper(|_| async { Ok(42) }).await.unwrap();

@@ -16,13 +16,17 @@ rustc_library(
     visibility = ["//visibility:public"],
     with_unit_tests = True,
     deps = [
-        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//src/lib/fdomain/client",
         "//src/lib/fdomain/container",
-        "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-async",
         "//third_party/rust_crates/vendor:futures",
-    ],
+    ] + select({
+        "@platforms//os:fuchsia": [
+            "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+            "//src/lib/fidl/rust/fidl",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 rustc_library(

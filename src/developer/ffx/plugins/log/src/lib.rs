@@ -1651,10 +1651,7 @@ ffx log --force-set-severity.
         // Drop the server end of the namespace directory so every `identify_host`
         // attempt fails immediately with `ClientChannelClosed` (`PEER_CLOSED`),
         // matching a cached-but-broken pass-through `Connection`.
-        let client = fdomain_local::local_client(|| {
-            let (client_end, _dropped_server_end) = fidl::endpoints::create_endpoints();
-            Ok(client_end)
-        });
+        let client = fdomain_local::local_client(|_dropped_server_end| {});
         let fho_env = fho::FhoEnvironment::new_with_args(
             &ffx_config::EnvironmentContext::no_context(
                 ffx_config::environment::ExecutableKind::Test,

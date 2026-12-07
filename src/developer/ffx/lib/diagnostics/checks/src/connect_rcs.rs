@@ -241,9 +241,9 @@ where
 mod test {
     use super::*;
     use fdomain_client::fidl::DiscoverableProtocolMarker;
+    use fdomain_fuchsia_developer_remotecontrol as rcs;
     use fdomain_fuchsia_developer_remotecontrol::RemoteControlMarker;
-    use fidl_fuchsia_developer_remotecontrol as rcs;
-    use fidl_fuchsia_hwinfo::{ProductInfo, ProductMarker, ProductRequest};
+    use fdomain_fuchsia_hwinfo::{ProductInfo, ProductMarker, ProductRequest};
     use fuchsia_async::{Scope, Task};
     use futures_lite::stream::StreamExt;
     use std::sync::Arc;
@@ -260,7 +260,7 @@ mod test {
             panic!("unexpected request: {req:?}");
         };
         let res = if capability_name.contains("hwinfo") {
-            let server = fidl::endpoints::ServerEnd::<ProductMarker>::new(server_channel);
+            let server = fdomain_client::fidl::ServerEnd::<ProductMarker>::new(server_channel);
             Task::spawn(async move {
                 let mut stream = server.into_stream();
                 while let Ok(Some(req)) = stream.try_next().await {
@@ -288,16 +288,17 @@ mod test {
     fn fdomain_remote_control_server(
         handler: impl FnOnce(rcs::RemoteControlRequest) + Send + Copy + 'static,
     ) -> Arc<fdomain_client::Client> {
-        fdomain_local::local_client(move || {
-            let (client, server) =
-                fidl::endpoints::create_endpoints::<fidl_fuchsia_io::DirectoryMarker>();
+        fdomain_local::local_client(move |channel| {
             Task::spawn(async move {
-                let mut stream = server.into_stream();
+                let mut stream = fdomain_client::fidl::ServerEnd::<
+                    fdomain_fuchsia_io::DirectoryMarker,
+                >::new(channel)
+                .into_stream();
                 while let Ok(Some(req)) = stream.try_next().await {
-                    if let fidl_fuchsia_io::DirectoryRequest::Open { path, object, .. } = req {
+                    if let fdomain_fuchsia_io::DirectoryRequest::Open { path, object, .. } = req {
                         assert_eq!(path, RemoteControlMarker::PROTOCOL_NAME);
                         let server =
-                            fidl::endpoints::ServerEnd::<rcs::RemoteControlMarker>::new(object);
+                            fdomain_client::fidl::ServerEnd::<RemoteControlMarker>::new(object);
                         Task::spawn(async move {
                             let mut stream = server.into_stream();
                             while let Ok(Some(req)) = stream.try_next().await {
@@ -311,7 +312,6 @@ mod test {
                 }
             })
             .detach();
-            Ok(client)
         })
     }
 
@@ -320,18 +320,21 @@ mod test {
         handler: impl Fn(rcs::RemoteControlRequest) + Send + Sync + Clone + 'static,
     ) -> Arc<fdomain_client::Client> {
         let dir_scope = scope.to_handle();
-        fdomain_local::local_client(move || {
-            let (client, server) =
-                fidl::endpoints::create_endpoints::<fidl_fuchsia_io::DirectoryMarker>();
+        fdomain_local::local_client(move |channel| {
             let req_scope = dir_scope.clone();
             let handler = handler.clone();
             dir_scope.spawn(async move {
-                let mut stream = server.into_stream();
+                let mut stream = fdomain_client::fidl::ServerEnd::<
+                    fdomain_fuchsia_io::DirectoryMarker,
+                >::new(channel)
+                .into_stream();
                 while let Ok(Some(req)) = stream.try_next().await {
-                    if let fidl_fuchsia_io::DirectoryRequest::Open { path, object, .. } = req {
+                    if let fdomain_fuchsia_io::DirectoryRequest::Open { path, object, .. } = req {
                         assert_eq!(path, RemoteControlMarker::PROTOCOL_NAME);
                         let server =
-                            fidl::endpoints::ServerEnd::<rcs::RemoteControlMarker>::new(object);
+                            fdomain_client::fidl::ServerEnd::<rcs::RemoteControlMarker>::new(
+                                object,
+                            );
                         let handler = handler.clone();
                         req_scope.spawn(async move {
                             let mut stream = server.into_stream();
@@ -344,7 +347,6 @@ mod test {
                     }
                 }
             });
-            Ok(client)
         })
     }
 

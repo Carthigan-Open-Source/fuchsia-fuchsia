@@ -47,8 +47,8 @@ host_rustc_test(
     crate = ":ffx_target_echo",
     visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
-        "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_rust",
-        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_rust_fdomain",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust_fdomain",
         # These dependencies are host-only and will cause assertion failures
         # if evaluated for target toolchains.
         "//src/developer/ffx/config:lib",

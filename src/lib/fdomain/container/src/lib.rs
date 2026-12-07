@@ -26,6 +26,7 @@ mod test;
 
 pub type Result<T, E = proto::Error> = std::result::Result<T, E>;
 
+pub use handles::handle::Channel as RawChannel;
 use handles::{AnyHandle, HandleType as _, IsDatagramSocket};
 
 /// A queue. Wraps a `VecDeque` but insures we are waking a waker when we push
@@ -824,6 +825,7 @@ impl CloseAction {
 
 enum Namespace {
     Native(Box<dyn Fn() -> Result<ClientEnd<fio::DirectoryMarker>, fidl::Status> + Send>),
+    RawChannel(Box<dyn Fn(RawChannel) + Send>),
     Channel(Box<dyn Fn(proto::HandleId) + Send>),
 }
 
@@ -853,6 +855,18 @@ impl FDomain {
     ) -> Self {
         FDomain {
             namespace: Namespace::Native(Box::new(namespace)),
+            handles: HashMap::new(),
+            closing_handles: Vec::new(),
+            event_queue: VecDeque::new(),
+            waker: Waker::noop().clone(),
+        }
+    }
+
+    /// Create a new FDomain with a callback that receives the server end of a
+    /// raw channel pair to serve the namespace.
+    pub fn new_with_namespace_raw_channel(namespace: impl Fn(RawChannel) + Send + 'static) -> Self {
+        FDomain {
+            namespace: Namespace::RawChannel(Box::new(namespace)),
             handles: HashMap::new(),
             closing_handles: Vec::new(),
             event_queue: VecDeque::new(),
@@ -975,6 +989,12 @@ impl FDomain {
         }
     }
 
+    /// Insert an external channel handle into this FDomain and return its handle ID.
+    pub fn insert_channel(&mut self, channel: RawChannel) -> proto::HandleId {
+        self.alloc_fdomain_handle(AnyHandle::Channel(channel))
+            .expect("Channel handle state allocation is infallible")
+    }
+
     /// If a handle exists in this FDomain, remove it.
     fn take_handle(&mut self, handle: proto::HandleId) -> Result<HandleState, proto::Error> {
         self.handles
@@ -1007,6 +1027,14 @@ impl FDomain {
                     ),
                     Err(e) => Err(proto::Error::TargetError(e.into_raw())),
                 }
+            }
+            Namespace::RawChannel(_) => {
+                let (client_chan, server_chan) = RawChannel::create();
+                self.alloc_client_handles([request.new_handle], [AnyHandle::Channel(client_chan)])?;
+                if let Namespace::RawChannel(callback) = &self.namespace {
+                    callback(server_chan);
+                }
+                Ok(())
             }
             Namespace::Channel(_) => {
                 let (client_chan, server_chan) = fidl::Channel::create();

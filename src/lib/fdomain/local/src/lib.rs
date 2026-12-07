@@ -4,8 +4,11 @@
 
 use fdomain_client::{Channel, Client, FDomainTransport};
 use fdomain_container::FDomain;
+pub use fdomain_container::RawChannel;
 use fdomain_container::wire::FDomainCodec;
+#[cfg(target_os = "fuchsia")]
 use fidl::endpoints::ClientEnd;
+#[cfg(target_os = "fuchsia")]
 use fidl_fuchsia_io as fio;
 use futures::stream::Stream;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, FutureExt, StreamExt, select};
@@ -20,6 +23,7 @@ struct LocalFDomain(FDomainCodec);
 
 impl LocalFDomain {
     /// Create a new FDomain client that points to a new local FDomain.
+    #[cfg(target_os = "fuchsia")]
     fn new_client(
         namespace: impl Fn() -> Result<ClientEnd<fio::DirectoryMarker>, fidl::Status> + Send + 'static,
     ) -> Arc<Client> {
@@ -28,13 +32,23 @@ impl LocalFDomain {
         client
     }
 
-    /// Create a new FDomain client that points to a new local FDomain with an
-    /// FDomain channel callback for the namespace.
-    fn new_client_fdomain(namespace: impl Fn(Channel) + Send + 'static) -> Arc<Client> {
+    /// Create a new empty FDomain client.
+    fn new_client_empty() -> Arc<Client> {
+        let (client, fut) = Client::new(LocalFDomain(FDomainCodec::new(FDomain::new_empty())));
+        fuchsia_async::Task::spawn(fut).detach();
+        client
+    }
+
+    /// Create a new FDomain client with an FDomain channel callback for the namespace
+    /// and an optional pre-inserted external channel.
+    fn new_client_fdomain_inner(
+        raw_channel: Option<RawChannel>,
+        namespace: impl Fn(Channel) + Send + 'static,
+    ) -> (Arc<Client>, Option<Channel>) {
         let (sender, mut receiver) = futures::channel::mpsc::unbounded();
         let client_holder = Arc::new(OnceLock::<Weak<Client>>::new());
         let client_holder_clone = Arc::clone(&client_holder);
-        let fdomain = FDomain::new_with_namespace_channel(move |server_hid| {
+        let mut fdomain = FDomain::new_with_namespace_channel(move |server_hid| {
             if let Some(client_weak) = client_holder_clone.get() {
                 if let Some(client) = client_weak.upgrade() {
                     let channel = client.channel_from_handle_id(server_hid);
@@ -42,6 +56,7 @@ impl LocalFDomain {
                 }
             }
         });
+        let hid = raw_channel.map(|raw| fdomain.insert_channel(raw));
         let (client, fut) = Client::new(LocalFDomain(FDomainCodec::new(fdomain)));
         let _ = client_holder.set(Arc::downgrade(&client));
         fuchsia_async::Task::spawn(fut).detach();
@@ -51,7 +66,14 @@ impl LocalFDomain {
             }
         })
         .detach();
-        client
+        let channel = hid.map(|hid| client.channel_from_handle_id(hid));
+        (client, channel)
+    }
+
+    /// Create a new FDomain client that points to a new local FDomain with an
+    /// FDomain channel callback for the namespace.
+    fn new_client_fdomain(namespace: impl Fn(Channel) + Send + 'static) -> Arc<Client> {
+        Self::new_client_fdomain_inner(None, namespace).0
     }
 }
 
@@ -74,10 +96,18 @@ impl Stream for LocalFDomain {
 }
 
 /// Create a new FDomain client that points to a new local FDomain.
+#[cfg(target_os = "fuchsia")]
 pub fn local_client(
     namespace: impl Fn() -> Result<ClientEnd<fio::DirectoryMarker>, fidl::Status> + Send + 'static,
 ) -> Arc<Client> {
     LocalFDomain::new_client(namespace)
+}
+
+/// Create a new FDomain client that points to a new local FDomain using a pure
+/// FDomain channel callback to serve the namespace.
+#[cfg(not(target_os = "fuchsia"))]
+pub fn local_client(namespace: impl Fn(Channel) + Send + 'static) -> Arc<Client> {
+    LocalFDomain::new_client_fdomain(namespace)
 }
 
 /// Create a new FDomain client that points to a new local FDomain using a pure
@@ -87,7 +117,27 @@ pub fn local_client_fdomain(namespace: impl Fn(Channel) + Send + 'static) -> Arc
 }
 
 pub fn local_client_empty() -> Arc<Client> {
-    local_client(|| Err(fidl::Status::NOT_SUPPORTED))
+    LocalFDomain::new_client_empty()
+}
+
+/// Create a new FDomain client that imports `raw_channel` and uses a pure
+/// FDomain channel callback to serve the namespace.
+pub fn local_client_with_channel(
+    raw_channel: RawChannel,
+    namespace: impl Fn(Channel) + Send + 'static,
+) -> (Arc<Client>, Channel) {
+    let (client, channel) = LocalFDomain::new_client_fdomain_inner(Some(raw_channel), namespace);
+    (client, channel.expect("channel was inserted"))
+}
+
+/// Create a new empty FDomain client that imports `raw_channel`.
+pub fn local_client_from_channel(raw_channel: RawChannel) -> (Arc<Client>, Channel) {
+    let mut fdomain = FDomain::new_empty();
+    let hid = fdomain.insert_channel(raw_channel);
+    let (client, fut) = Client::new(LocalFDomain(FDomainCodec::new(fdomain)));
+    fuchsia_async::Task::spawn(fut).detach();
+    let channel = client.channel_from_handle_id(hid);
+    (client, channel)
 }
 
 async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>> {
@@ -123,12 +173,8 @@ async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &[u8]) -> std
     Ok(())
 }
 
-/// Serves an in-process FDomain instance over a length-prefixed async byte stream.
-///
-/// Each message on `reader` and `writer` is framed with a 4-byte little-endian `u32` byte length
-/// prefix, matching the framing expected by `ffx_target`'s FDomain stream transport.
-pub async fn serve_stream<R, W>(
-    namespace: impl Fn() -> Result<ClientEnd<fio::DirectoryMarker>, fidl::Status> + Send + 'static,
+async fn serve_stream_inner<R, W>(
+    fdomain: FDomain,
     mut reader: R,
     mut writer: W,
 ) -> std::io::Result<()>
@@ -156,7 +202,7 @@ where
     };
 
     let codec_fut = async move {
-        let mut codec = FDomainCodec::new(FDomain::new(namespace));
+        let mut codec = FDomainCodec::new(fdomain);
         loop {
             select! {
                 inbound = inbound_rx.next() => {
@@ -184,6 +230,72 @@ where
     };
 
     futures::try_join!(read_fut, write_fut, codec_fut)?;
+    Ok(())
+}
+
+/// Serves an in-process FDomain instance over a length-prefixed async byte stream.
+///
+/// Each message on `reader` and `writer` is framed with a 4-byte little-endian `u32` byte length
+/// prefix, matching the framing expected by `ffx_target`'s FDomain stream transport.
+#[cfg(target_os = "fuchsia")]
+pub async fn serve_stream<R, W>(
+    namespace: impl Fn() -> Result<ClientEnd<fio::DirectoryMarker>, fidl::Status> + Send + 'static,
+    reader: R,
+    writer: W,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    serve_stream_inner(FDomain::new(namespace), reader, writer).await
+}
+
+/// Serves an in-process FDomain instance over a length-prefixed async byte stream using a pure
+/// FDomain channel callback to serve the namespace.
+///
+/// Each message on `reader` and `writer` is framed with a 4-byte little-endian `u32` byte length
+/// prefix, matching the framing expected by `ffx_target`'s FDomain stream transport.
+#[cfg(not(target_os = "fuchsia"))]
+pub async fn serve_stream<R, W>(
+    namespace: impl Fn(Channel) + Send + 'static,
+    reader: R,
+    writer: W,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    serve_stream_fdomain(namespace, reader, writer).await
+}
+
+/// Serves an in-process FDomain instance over a length-prefixed async byte stream using a pure
+/// FDomain channel callback to serve the namespace.
+pub async fn serve_stream_fdomain<R, W>(
+    namespace: impl Fn(Channel) + Send + 'static,
+    reader: R,
+    writer: W,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let (ns_tx, mut ns_rx) = futures::channel::mpsc::unbounded::<RawChannel>();
+    let fdomain = FDomain::new_with_namespace_raw_channel(move |server_chan| {
+        let _ = ns_tx.unbounded_send(server_chan);
+    });
+    let ns_fut = async move {
+        // Keep each local FDomain client alive until the stream finishes.
+        #[allow(clippy::collection_is_never_read)]
+        let mut _clients = Vec::new();
+        while let Some(raw_chan) = ns_rx.next().await {
+            let (client, chan) = local_client_from_channel(raw_chan);
+            _clients.push(client);
+            namespace(chan);
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    let stream_fut = serve_stream_inner(fdomain, reader, writer);
+    futures::try_join!(stream_fut, ns_fut)?;
     Ok(())
 }
 
@@ -359,6 +471,7 @@ mod tests {
         assert!(client.namespace().await.is_err());
     }
 
+    #[cfg(target_os = "fuchsia")]
     #[fuchsia::test]
     async fn test_local_client_native() {
         let client = local_client(|| {
@@ -410,9 +523,48 @@ mod tests {
         let reply = stream.next().await.unwrap().unwrap();
         assert_eq!(&reply.bytes, b"hello");
     }
-
     #[fuchsia::test]
     async fn test_serve_stream() {
+        let scope = fuchsia_async::Scope::new();
+        let (c2s_reader, c2s_writer) = make_pipe();
+        let (s2c_reader, s2c_writer) = make_pipe();
+
+        let ns_scope = scope.to_handle();
+        let server_fut = serve_stream_fdomain(
+            move |channel| {
+                ns_scope.spawn(async move {
+                    if let Ok((mut stream, writer)) = channel.stream() {
+                        while let Some(Ok(msg)) = stream.next().await {
+                            let _ = writer.write(&msg.bytes, vec![]);
+                        }
+                    }
+                });
+            },
+            c2s_reader,
+            s2c_writer,
+        );
+
+        let (client, client_fut) = Client::new(FramedPipeTransport::new(s2c_reader, c2s_writer));
+        scope.spawn(client_fut);
+
+        let (server_res, ()) = futures::future::join(server_fut, async move {
+            let ns = client.namespace().await.unwrap();
+            assert!(!ns.is_invalid());
+            ns.write(b"ping", vec![]).unwrap();
+            let (mut stream, _) = ns.stream().unwrap();
+            let reply = stream.next().await.unwrap().unwrap();
+            assert_eq!(&reply.bytes, b"ping");
+            drop(stream);
+            drop(client);
+        })
+        .await;
+        server_res.unwrap();
+        scope.join().await;
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    #[fuchsia::test]
+    async fn test_serve_stream_native() {
         let scope = fuchsia_async::Scope::new();
         let (c2s_reader, c2s_writer) = make_pipe();
         let (s2c_reader, s2c_writer) = make_pipe();
@@ -444,5 +596,20 @@ mod tests {
         .await;
         server_res.unwrap();
         scope.join().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_local_client_from_channel() {
+        let (raw_a, raw_b) = RawChannel::create();
+        let (_client_a, chan_a) = local_client_from_channel(raw_a);
+        let (_client_b, chan_b) = local_client_from_channel(raw_b);
+
+        chan_a.write(b"hello", vec![]).unwrap();
+        let msg = chan_b.recv_msg().await.unwrap();
+        assert_eq!(&msg.bytes, b"hello");
+
+        chan_b.write(b"world", vec![]).unwrap();
+        let reply = chan_a.recv_msg().await.unwrap();
+        assert_eq!(&reply.bytes, b"world");
     }
 }

@@ -134,7 +134,7 @@ mod tests {
     #[fuchsia::test]
     async fn test_get_nodes_populates_disambiguator() {
         #[cfg(feature = "fdomain")]
-        let client = fdomain_local::local_client(|| Err(zx_status::Status::NOT_SUPPORTED));
+        let client = fdomain_local::local_client_empty();
         #[cfg(not(feature = "fdomain"))]
         let (proxy, mut stream) =
             flex_client::fidl::create_proxy_and_stream::<fdd::ManagerMarker>();

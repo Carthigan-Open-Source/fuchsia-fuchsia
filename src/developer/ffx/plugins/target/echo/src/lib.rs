@@ -151,33 +151,36 @@ async fn echo_impl(
 mod test {
     use super::*;
     use anyhow::Result;
+    use fdomain_client::fidl::DiscoverableProtocolMarker;
     use ffx_target::TargetConnector;
     use ffx_writer::{Format, TestBuffers};
     use fho::{FhoEnvironment, TryFromEnv};
-    use fidl::endpoints::DiscoverableProtocolMarker;
     use serde_json::json;
     use std::sync::Arc;
     use target_holders::target_interface;
 
     fn setup_fake_client(
-        rcs_handler: impl Fn(fidl_fuchsia_developer_remotecontrol::RemoteControlRequest)
+        rcs_handler: impl Fn(fdomain_fuchsia_developer_remotecontrol::RemoteControlRequest)
         + Send
         + Sync
         + 'static,
     ) -> Arc<fdomain_client::Client> {
         let rcs_handler = Arc::new(rcs_handler);
-        fdomain_local::local_client(move || {
-            let (client_end, mut stream) =
-                fidl::endpoints::create_request_stream::<fidl_fuchsia_io::DirectoryMarker>();
+        fdomain_local::local_client(move |channel| {
+            let mut stream =
+                fdomain_client::fidl::ServerEnd::<fdomain_fuchsia_io::DirectoryMarker>::new(
+                    channel,
+                )
+                .into_stream();
             let rcs_handler = Arc::clone(&rcs_handler);
             fuchsia_async::Task::local(async move {
                 use futures::StreamExt;
                 while let Some(Ok(req)) = stream.next().await {
                     match req {
-                        fidl_fuchsia_io::DirectoryRequest::Open { path, object, .. } => {
-                            if path == fidl_fuchsia_developer_remotecontrol::RemoteControlMarker::PROTOCOL_NAME {
-                                let mut rcs_stream = fidl::endpoints::ServerEnd::<
-                                    fidl_fuchsia_developer_remotecontrol::RemoteControlMarker,
+                        fdomain_fuchsia_io::DirectoryRequest::Open { path, object, .. } => {
+                            if path == fdomain_fuchsia_developer_remotecontrol::RemoteControlMarker::PROTOCOL_NAME {
+                                let mut rcs_stream = fdomain_client::fidl::ServerEnd::<
+                                    fdomain_fuchsia_developer_remotecontrol::RemoteControlMarker,
                                 >::new(object)
                                 .into_stream();
                                 let rcs_handler = Arc::clone(&rcs_handler);
@@ -193,13 +196,12 @@ mod test {
                     }
                 }
             }).detach();
-            Ok(client_end)
         })
     }
 
     async fn run_echo_test(cmd: EchoCommand) -> Result<String> {
         let client = setup_fake_client(|req| match req {
-            fidl_fuchsia_developer_remotecontrol::RemoteControlRequest::EchoString {
+            fdomain_fuchsia_developer_remotecontrol::RemoteControlRequest::EchoString {
                 value,
                 responder,
             } => {
@@ -250,7 +252,7 @@ mod test {
     #[fuchsia::test]
     async fn test_echo_with_machine() -> Result<()> {
         let client = setup_fake_client(|req| match req {
-            fidl_fuchsia_developer_remotecontrol::RemoteControlRequest::EchoString {
+            fdomain_fuchsia_developer_remotecontrol::RemoteControlRequest::EchoString {
                 value,
                 responder,
             } => {
@@ -328,7 +330,7 @@ mod test {
     async fn test_echo_capability_failure() -> Result<()> {
         let cmd = EchoCommand { text: Some("test".to_string()), repeat: false };
         let client = setup_fake_client(|req| match req {
-            fidl_fuchsia_developer_remotecontrol::RemoteControlRequest::EchoString {
+            fdomain_fuchsia_developer_remotecontrol::RemoteControlRequest::EchoString {
                 responder,
                 ..
             } => {

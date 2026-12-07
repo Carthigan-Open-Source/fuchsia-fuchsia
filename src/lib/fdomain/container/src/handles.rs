@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+pub use fidl as handle;
 use fidl::{AsHandleRef, Peered, SocketOpts};
 use fidl_fuchsia_fdomain_common as proto;
 

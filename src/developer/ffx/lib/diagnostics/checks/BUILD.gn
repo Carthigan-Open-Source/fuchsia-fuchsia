@@ -117,10 +117,9 @@ if (is_host) {
              "//third_party/rust_crates:futures",
              "//third_party/rust_crates:log",
              "//third_party/rust_crates:thiserror",
-           ] + [
-             "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_rust",
-             "//sdk/fidl/fuchsia.hwinfo:fuchsia.hwinfo_rust",
-             "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+           ] +
+           [
+             "//sdk/fidl/fuchsia.io:fuchsia.io_rust_fdomain",
              "//src/developer/ffx/lib/usb_vsock_host",
              "//src/developer/ffx/tools/usb_driver/impl:lib",
              "//src/lib/fdomain/local",

@@ -327,10 +327,10 @@ where
 
 #[cfg(test)]
 pub(crate) mod test_utils {
-    use fidl::endpoints::DiscoverableProtocolMarker;
-    use fidl_fuchsia_developer_remotecontrol as fidl_rcs;
-    use fidl_fuchsia_hwinfo as fidl_hwinfo;
-    use fidl_fuchsia_io as fidl_io;
+    use fdomain_client::fidl::{DiscoverableProtocolMarker, ServerEnd};
+    use fdomain_fuchsia_developer_remotecontrol as fidl_rcs;
+    use fdomain_fuchsia_hwinfo as fidl_hwinfo;
+    use fdomain_fuchsia_io as fidl_io;
     use fuchsia_async::{Scope, ScopeHandle};
     use futures::{AsyncReadExt, StreamExt, TryStreamExt};
     use std::path::PathBuf;
@@ -418,13 +418,12 @@ pub(crate) mod test_utils {
     fn serve_fake_rcs_namespace(
         scope: &ScopeHandle,
         options: FakeUsbTargetOptions,
-    ) -> Result<fidl::endpoints::ClientEnd<fidl_io::DirectoryMarker>, fidl::Status> {
-        let (client_end, server_end) =
-            fidl::endpoints::create_endpoints::<fidl_io::DirectoryMarker>();
+        channel: fdomain_client::Channel,
+    ) {
         let rcs_scope = scope.clone();
         let hwinfo_scope = scope.clone();
         scope.spawn_local(async move {
-            let mut dir_stream = server_end.into_stream();
+            let mut dir_stream = ServerEnd::<fidl_io::DirectoryMarker>::new(channel).into_stream();
             while let Ok(Some(req)) = dir_stream.try_next().await {
                 let fidl_io::DirectoryRequest::Open { path, object, .. } = req else {
                     continue;
@@ -432,8 +431,7 @@ pub(crate) mod test_utils {
                 if path != fidl_rcs::RemoteControlMarker::PROTOCOL_NAME {
                     continue;
                 }
-                let server =
-                    fidl::endpoints::ServerEnd::<fidl_rcs::RemoteControlMarker>::new(object);
+                let server = ServerEnd::<fidl_rcs::RemoteControlMarker>::new(object);
                 let options = options.clone();
                 let hwinfo_scope = hwinfo_scope.clone();
                 rcs_scope.spawn_local(async move {
@@ -450,10 +448,8 @@ pub(crate) mod test_utils {
                                     && let Some(product_name) = options.hwinfo_product_name.clone()
                                 {
                                     let model = options.hwinfo_model.clone();
-                                    let prod_server = fidl::endpoints::ServerEnd::<
-                                        fidl_hwinfo::ProductMarker,
-                                    >::new(
-                                        server_channel
+                                    let prod_server = ServerEnd::<fidl_hwinfo::ProductMarker>::new(
+                                        server_channel,
                                     );
                                     hwinfo_scope.spawn_local(async move {
                                         let mut prod_stream = prod_server.into_stream();
@@ -499,7 +495,6 @@ pub(crate) mod test_utils {
                 });
             }
         });
-        Ok(client_end)
     }
 
     pub(crate) fn spawn_fake_usb_target(
@@ -553,7 +548,9 @@ pub(crate) mod test_utils {
                             let _state = state;
                             let (reader, writer) = FuturesUnixStream(dev_stream).split();
                             let _ = fdomain_local::serve_stream(
-                                move || serve_fake_rcs_namespace(&ns_scope, opts.clone()),
+                                move |channel| {
+                                    serve_fake_rcs_namespace(&ns_scope, opts.clone(), channel)
+                                },
                                 reader,
                                 writer,
                             )
@@ -572,7 +569,7 @@ pub(crate) mod test_utils {
 #[cfg(test)]
 mod test {
     use super::*;
-    use fidl_fuchsia_developer_remotecontrol as fidl_rcs;
+    use fdomain_fuchsia_developer_remotecontrol as fidl_rcs;
     use test_utils::{FakeUsbTargetOptions, spawn_fake_usb_target};
 
     #[fuchsia::test]

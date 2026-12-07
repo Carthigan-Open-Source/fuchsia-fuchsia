@@ -85,11 +85,7 @@ host_rustc_test(
     name = "ffx_log_test",
     crate = ":ffx_log",
     deps = [
-        "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_rust",
-        "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
-        "//sdk/fidl/fuchsia.diagnostics.host:fuchsia.diagnostics.host_rust",
-        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
-        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust_fdomain",
         "//src/developer/ffx/lib/target:lib",
         "//src/lib/diagnostics/log/encoding/rust",
         "//src/lib/diagnostics/selectors",

@@ -100,8 +100,8 @@ if (is_host) {
              "//third_party/rust_crates:serde",
              "//third_party/rust_crates:thiserror",
            ] + [
-             "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_rust",
-             "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+             "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_rust_fdomain",
+             "//sdk/fidl/fuchsia.io:fuchsia.io_rust_fdomain",
              "//src/developer/ffx/config:lib",
              "//src/developer/ffx/lib/target:lib",
              "//src/lib/fdomain/client",

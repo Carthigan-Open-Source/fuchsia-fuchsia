@@ -1483,8 +1483,8 @@ impl TryFromEnvContext for Resolution {
 pub(crate) mod test {
     use super::*;
     use fdomain_client::fidl::Proxy as _;
+    use fdomain_fuchsia_developer_remotecontrol as rcs_fidl;
     use ffx_config::environment::ExecutableKind;
-    use fidl_fuchsia_developer_remotecontrol as rcs_fidl;
     use std::cmp::Ordering;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
@@ -2366,20 +2366,23 @@ pub(crate) mod test {
         let open_counter = Arc::clone(&opens);
         let identify_counter = Arc::clone(&identify_calls);
         let scope = fuchsia_async::Scope::new();
-        let client = fdomain_local::local_client(move || {
-            let (namespace, mut open_reqs) =
-                fidl::endpoints::create_request_stream::<fidl_fuchsia_io::DirectoryMarker>();
+        let client = fdomain_local::local_client(move |channel| {
             let (identify, open_counter, identify_counter) =
                 (identify.clone(), Arc::clone(&open_counter), Arc::clone(&identify_counter));
             let conn_scope = scope.to_handle();
             scope.spawn(async move {
-                while let Some(Ok(fidl_fuchsia_io::DirectoryRequest::Open { object, .. })) =
+                let mut open_reqs = fdomain_client::fidl::ServerEnd::<
+                    fdomain_fuchsia_io::DirectoryMarker,
+                >::new(channel)
+                .into_stream();
+                while let Some(Ok(fdomain_fuchsia_io::DirectoryRequest::Open { object, .. })) =
                     open_reqs.next().await
                 {
                     open_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let mut requests =
-                        fidl::endpoints::ServerEnd::<rcs_fidl::RemoteControlMarker>::new(object)
-                            .into_stream();
+                    let mut requests = fdomain_client::fidl::ServerEnd::<
+                        rcs_fidl::RemoteControlMarker,
+                    >::new(object)
+                    .into_stream();
                     let (identify, identify_counter) =
                         (identify.clone(), Arc::clone(&identify_counter));
                     conn_scope.spawn(async move {
@@ -2400,7 +2403,6 @@ pub(crate) mod test {
                     });
                 }
             });
-            Ok(namespace)
         });
         (Connection::from_fdomain_client(client), FakeRcsCounts { opens, identify_calls })
     }

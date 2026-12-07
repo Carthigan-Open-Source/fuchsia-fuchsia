@@ -433,19 +433,22 @@ async fn try_rcs_proxy_connection(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use ffx_config::TestEnv;
-    use ffx_target::{TargetConnector, TargetInfoQuery};
-    use fho::{FhoEnvironment, TryFromEnv as _};
-    use fidl::endpoints::DiscoverableProtocolMarker;
-    use fidl_fuchsia_developer_remotecontrol::{ConnectCapabilityError, RemoteControlRequest};
-    use fidl_fuchsia_pkg::{
+    use fdomain_client::fidl::DiscoverableProtocolMarker;
+    use fdomain_fuchsia_developer_remotecontrol::{
+        ConnectCapabilityError, RemoteControlMarker, RemoteControlRequest,
+    };
+    use fdomain_fuchsia_io as fio;
+    use fdomain_fuchsia_pkg::{
         RepositoryConfig, RepositoryIteratorRequest, RepositoryManagerMarker,
         RepositoryManagerRequest, RepositoryManagerRequestStream,
     };
-    use fidl_fuchsia_pkg_rewrite::{
+    use fdomain_fuchsia_pkg_rewrite::{
         EditTransactionRequest, EngineMarker, EngineRequest, EngineRequestStream,
         RuleIteratorRequest,
     };
+    use ffx_config::TestEnv;
+    use ffx_target::{TargetConnector, TargetInfoQuery};
+    use fho::{FhoEnvironment, TryFromEnv as _};
     use futures::channel::mpsc;
     use futures::{SinkExt as _, StreamExt as _, TryStreamExt as _};
     use std::assert_matches;
@@ -453,17 +456,17 @@ pub(crate) mod tests {
     use target_holders::{HostAddrHolder, RemoteControlProxyHolder, target_interface};
 
     fn setup_fake_client() -> Arc<fdomain_client::Client> {
-        fdomain_local::local_client(move || {
-            let (client_end, mut stream) =
-                fidl::endpoints::create_request_stream::<fidl_fuchsia_io::DirectoryMarker>();
+        fdomain_local::local_client(move |channel| {
+            let mut stream =
+                fdomain_client::fidl::ServerEnd::<fio::DirectoryMarker>::new(channel).into_stream();
             fuchsia_async::Task::local(async move {
                 use futures::StreamExt;
                 while let Some(Ok(req)) = stream.next().await {
                     match req {
-                        fidl_fuchsia_io::DirectoryRequest::Open { path, object, .. } => {
-                            if path == fidl_fuchsia_developer_remotecontrol::RemoteControlMarker::PROTOCOL_NAME {
-                                let mut rcs_stream = fidl::endpoints::ServerEnd::<
-                                    fidl_fuchsia_developer_remotecontrol::RemoteControlMarker,
+                        fio::DirectoryRequest::Open { path, object, .. } => {
+                            if path == RemoteControlMarker::PROTOCOL_NAME {
+                                let mut rcs_stream = fdomain_client::fidl::ServerEnd::<
+                                    RemoteControlMarker,
                                 >::new(object)
                                 .into_stream();
                                 fuchsia_async::Task::local(async move {
@@ -471,14 +474,15 @@ pub(crate) mod tests {
                                     while let Ok(Some(req)) = rcs_stream.try_next().await {
                                         handle_rcs_proxy_request(req);
                                     }
-                                }).detach();
+                                })
+                                .detach();
                             }
                         }
                         _ => {}
                     }
                 }
-            }).detach();
-            Ok(client_end)
+            })
+            .detach();
         })
     }
 
@@ -661,7 +665,7 @@ pub(crate) mod tests {
                 match capability_name {
                     RepositoryManagerMarker::PROTOCOL_NAME => {
                         repo_manager.spawn(
-                            fidl::endpoints::ServerEnd::<RepositoryManagerMarker>::new(
+                            fdomain_client::fidl::ServerEnd::<RepositoryManagerMarker>::new(
                                 server_channel,
                             )
                             .into_stream(),
@@ -670,7 +674,7 @@ pub(crate) mod tests {
                     }
                     EngineMarker::PROTOCOL_NAME => {
                         engine.spawn(
-                            fidl::endpoints::ServerEnd::<EngineMarker>::new(server_channel)
+                            fdomain_client::fidl::ServerEnd::<EngineMarker>::new(server_channel)
                                 .into_stream(),
                         );
                         responder.send(Ok(())).expect("Could not send response")

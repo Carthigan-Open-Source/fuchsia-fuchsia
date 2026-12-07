@@ -39,14 +39,19 @@ rustc_library("local") {
   test_deps = [ "//src/lib/fuchsia" ]
   visibility = [ "*" ]
   with_unit_tests = true
-  deps = [
-    "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+  deps = []
+  deps += [
     "//src/lib/fdomain/client",
     "//src/lib/fdomain/container",
-    "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",
     "//third_party/rust_crates:futures",
   ]
+  if (is_fuchsia) {
+    deps += [
+      "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+      "//src/lib/fidl/rust/fidl",
+    ]
+  }
 }
 
 rustc_library("local_fdomain_flex") {

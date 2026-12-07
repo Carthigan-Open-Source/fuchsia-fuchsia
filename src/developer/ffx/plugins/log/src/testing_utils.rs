@@ -3,22 +3,22 @@
 // found in the LICENSE file.
 
 use diagnostics_data::{BuilderArgs, LogsData, LogsDataBuilder, Severity, Timestamp};
-use fdomain_client::fidl::DiscoverableProtocolMarker as _;
-use ffx_config::EnvironmentContext;
-use ffx_target::TargetConnector;
-use fho::{FhoEnvironment, TryFromEnv};
-use fidl::endpoints::{DiscoverableProtocolMarker as _, Responder as _};
-use fidl_fuchsia_developer_remotecontrol::{
+use fdomain_client::fidl::{DiscoverableProtocolMarker as _, Responder as _};
+use fdomain_fuchsia_developer_remotecontrol::{
     ConnectCapabilityError, IdentifyHostError, IdentifyHostResponse, RemoteControlMarker,
     RemoteControlRequest,
 };
-use fidl_fuchsia_diagnostics::{
+use fdomain_fuchsia_diagnostics::{
     ArchiveAccessorMarker, ArchiveAccessorRequest, ArchiveAccessorRequestStream,
     LogInterestSelector, LogSettingsMarker, LogSettingsRequest, LogSettingsRequestStream,
     StreamMode, StreamParameters,
 };
-use fidl_fuchsia_diagnostics_host as fhost;
-use fidl_fuchsia_sys2 as fsys;
+use fdomain_fuchsia_diagnostics_host as fhost;
+use fdomain_fuchsia_io as fio;
+use fdomain_fuchsia_sys2 as fsys;
+use ffx_config::EnvironmentContext;
+use ffx_target::TargetConnector;
+use fho::{FhoEnvironment, TryFromEnv};
 use fuchsia_async as fasync;
 use futures::channel::{mpsc, oneshot};
 use futures::{AsyncWriteExt as _, Stream, StreamExt, TryStreamExt};
@@ -27,6 +27,7 @@ use moniker::Moniker;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use target_connector::RetryConnector;
 use target_holders::{RemoteControlProxyHolder, target_interface};
 
@@ -197,14 +198,13 @@ impl TestEnvironment {
         let (disconnect_snd, disconnect_rcv) = oneshot::channel();
 
         let (open_snd, mut open_rcv) = mpsc::unbounded();
-        let client = fdomain_local::local_client(move || {
-            let (client_end, dir_stream) =
-                fidl::endpoints::create_request_stream::<fidl_fuchsia_io::DirectoryMarker>();
+        let client = fdomain_local::local_client(move |channel| {
+            let dir_stream =
+                fdomain_client::fidl::ServerEnd::<fio::DirectoryMarker>::new(channel).into_stream();
             open_snd.unbounded_send(dir_stream).unwrap();
-            Ok(client_end)
         });
 
-        let state = Rc::new(State::new(config, event_snd, disconnect_rcv));
+        let state = Rc::new(State::new(config, event_snd, disconnect_rcv, client.clone()));
 
         let state_clone = state.clone();
         fasync::Task::local(async move {
@@ -212,15 +212,13 @@ impl TestEnvironment {
                 let state = state_clone.clone();
                 fasync::Task::local(async move {
                     while let Ok(Some(req)) = dir_stream.try_next().await {
-                        if let fidl_fuchsia_io::DirectoryRequest::Open { path, object, .. } = req {
+                        if let fio::DirectoryRequest::Open { path, object, .. } = req {
                             let path = path.strip_prefix("./").unwrap_or(&path);
                             let path = path.strip_prefix("svc/").unwrap_or(path);
-                            if path == RemoteControlMarker::PROTOCOL_NAME
-                                || path
-                                    == fdomain_fuchsia_developer_remotecontrol::RemoteControlMarker::PROTOCOL_NAME
-                            {
-                                let server_end =
-                                    fidl::endpoints::ServerEnd::<RemoteControlMarker>::new(object);
+                            if path == RemoteControlMarker::PROTOCOL_NAME {
+                                let server_end = fdomain_client::fidl::ServerEnd::<
+                                    RemoteControlMarker,
+                                >::new(object);
                                 let state = state.clone();
                                 fasync::Task::local(async move {
                                     let mut stream = server_end.into_stream();
@@ -295,6 +293,7 @@ impl TestEnvironment {
 }
 
 struct State {
+    client: Arc<fdomain_client::Client>,
     messages: Vec<LogsData>,
     instances: Vec<Moniker>,
     send_connected_event: bool,
@@ -310,8 +309,10 @@ impl State {
         config: TestEnvironmentConfig,
         snd: mpsc::UnboundedSender<TestEvent>,
         disconnect_rcv: oneshot::Receiver<()>,
+        client: Arc<fdomain_client::Client>,
     ) -> Self {
         Self {
+            client,
             messages: config.messages,
             instances: config.instances,
             send_connected_event: config.send_connected_event,
@@ -375,18 +376,20 @@ async fn handle_remote_control_fidl(req: RemoteControlRequest, state: Rc<State>)
                     })
                     .collect();
                 let server_end =
-                    fidl::endpoints::ServerEnd::<fsys::RealmQueryMarker>::new(server_channel);
+                    fdomain_client::fidl::ServerEnd::<fsys::RealmQueryMarker>::new(server_channel);
+                let state = state.clone();
                 fasync::Task::local(async move {
-                    handle_realm_query(instances, server_end).await;
+                    handle_realm_query(instances, server_end, state).await;
                 })
                 .detach();
                 let _ = responder.send(Ok(()));
             }
             ArchiveAccessorMarker::PROTOCOL_NAME => {
                 if !state.use_legacy_archive_accessor {
-                    let stream =
-                        fidl::endpoints::ServerEnd::<ArchiveAccessorMarker>::new(server_channel)
-                            .into_stream();
+                    let stream = fdomain_client::fidl::ServerEnd::<ArchiveAccessorMarker>::new(
+                        server_channel,
+                    )
+                    .into_stream();
                     let state = state.clone();
                     fasync::Task::local(async move {
                         handle_archive_accessor(stream, state).await;
@@ -397,10 +400,11 @@ async fn handle_remote_control_fidl(req: RemoteControlRequest, state: Rc<State>)
             }
             fhost::ArchiveAccessorMarker::PROTOCOL_NAME => {
                 if state.use_legacy_archive_accessor {
-                    let stream = fidl::endpoints::ServerEnd::<fhost::ArchiveAccessorMarker>::new(
-                        server_channel,
-                    )
-                    .into_stream();
+                    let stream =
+                        fdomain_client::fidl::ServerEnd::<fhost::ArchiveAccessorMarker>::new(
+                            server_channel,
+                        )
+                        .into_stream();
                     let state = state.clone();
                     fasync::Task::local(async move {
                         handle_archive_accessor(stream, state).await;
@@ -412,8 +416,9 @@ async fn handle_remote_control_fidl(req: RemoteControlRequest, state: Rc<State>)
                 }
             }
             LogSettingsMarker::PROTOCOL_NAME => {
-                let stream = fidl::endpoints::ServerEnd::<LogSettingsMarker>::new(server_channel)
-                    .into_stream();
+                let stream =
+                    fdomain_client::fidl::ServerEnd::<LogSettingsMarker>::new(server_channel)
+                        .into_stream();
                 let state = state.clone();
                 fasync::Task::local(async move {
                     handle_log_settings(stream, state).await;
@@ -431,7 +436,8 @@ async fn handle_remote_control_fidl(req: RemoteControlRequest, state: Rc<State>)
 
 async fn handle_realm_query(
     instances: Vec<fsys::Instance>,
-    server_end: fidl::endpoints::ServerEnd<fsys::RealmQueryMarker>,
+    server_end: fdomain_client::fidl::ServerEnd<fsys::RealmQueryMarker>,
+    state: Rc<State>,
 ) {
     let mut stream = server_end.into_stream();
     let mut instance_map = HashMap::new();
@@ -453,7 +459,7 @@ async fn handle_realm_query(
             }
             fsys::RealmQueryRequest::GetAllInstances { responder } => {
                 let instances = instance_map.values().cloned().collect();
-                let iterator = serve_instance_iterator(instances);
+                let iterator = serve_instance_iterator(&state.client, instances);
                 let _ = responder.send(Ok(iterator));
             }
             _ => panic!("Unexpected RealmQuery request"),
@@ -462,10 +468,10 @@ async fn handle_realm_query(
 }
 
 fn serve_instance_iterator(
+    client: &Arc<fdomain_client::Client>,
     instances: Vec<fsys::Instance>,
-) -> fidl::endpoints::ClientEnd<fsys::InstanceIteratorMarker> {
-    let (client, mut stream) =
-        fidl::endpoints::create_request_stream::<fsys::InstanceIteratorMarker>();
+) -> fdomain_client::fidl::ClientEnd<fsys::InstanceIteratorMarker> {
+    let (client_end, mut stream) = client.create_request_stream::<fsys::InstanceIteratorMarker>();
     fasync::Task::local(async move {
         let Some(Ok(fsys::InstanceIteratorRequest::Next { responder })) = stream.next().await
         else {
@@ -479,12 +485,12 @@ fn serve_instance_iterator(
         let _ = responder.send(&[]);
     })
     .detach();
-    client
+    client_end
 }
 
 struct ArchiveIteratorRequest {
     parameters: StreamParameters,
-    stream: fidl::Socket,
+    stream: fdomain_client::Socket,
 }
 
 trait ArchiveAccessorTranslator {
@@ -516,7 +522,7 @@ impl ArchiveAccessorTranslator for ArchiveAccessorRequestStream {
                     stream,
                     responder,
                 })) => {
-                    if stream_parameters.format == Some(fidl_fuchsia_diagnostics::Format::Fxt)
+                    if stream_parameters.format == Some(fdomain_fuchsia_diagnostics::Format::Fxt)
                         && !state.support_fxt
                     {
                         drop(responder);
@@ -541,8 +547,8 @@ async fn handle_archive_accessor(mut stream: impl ArchiveAccessorTranslator, sta
                 .event_snd
                 .unbounded_send(TestEvent::Connected(parameters.stream_mode.unwrap()));
         }
-        let mut socket = fidl::AsyncSocket::from_socket(stream);
-        if parameters.format == Some(fidl_fuchsia_diagnostics::Format::Fxt) {
+        let mut socket = stream;
+        if parameters.format == Some(fdomain_fuchsia_diagnostics::Format::Fxt) {
             let _ = socket.write_all(&state.fxt_bytes).await;
         } else {
             let _ =
