@@ -2,23 +2,26 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use packet_encoding::{decodable_enum, Decodable, Encodable};
+use packet_encoding::{Decodable, Encodable, decodable_enum};
 
 use crate::{Error, Result};
 
 /// An AVCTP Transaction Label
 /// Not used outside the library. Public as part of some internal Error variants.
-/// See Section 6.1.1
+/// See AVCTP 1.4 Section 6.1.1.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TxLabel(u8);
 
-// Transaction labels are only 4 bits.
-const MAX_TX_LABEL: u8 = 0xF;
+impl TxLabel {
+    /// Total number of 4-bit AVCTP transaction labels (0x0..=0xF).
+    /// See AVCTP 1.4 Section 6.1.1 (Non-Fragmented AVCTP Message, Transaction label field).
+    pub(crate) const NUM_LABELS: usize = 16;
+}
 
 impl TryFrom<u8> for TxLabel {
     type Error = Error;
     fn try_from(value: u8) -> Result<Self> {
-        if value > MAX_TX_LABEL {
+        if usize::from(value) >= Self::NUM_LABELS {
             Err(Error::OutOfRange)
         } else {
             Ok(TxLabel(value))

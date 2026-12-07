@@ -314,3 +314,119 @@ fn invalid_profile_id_response(transport_mode: Transport) {
         &mut socket,
     ); // receive invalid profile response
 }
+
+#[test_case(Transport::Socket ; "socket")]
+#[test_case(Transport::Fidl ; "fidl")]
+#[fuchsia::test]
+fn tx_labels_allocated_round_robin_and_late_response_ignored(transport_mode: Transport) {
+    let (mut exec, _stream, peer, mut socket) = setup_stream_test(transport_mode);
+
+    // Send first command (TxLabel 0) and drop it to simulate timeout/cancellation.
+    let cmd1 = peer.send_command(&[0xAA]).expect("send cmd1");
+    expect_remote_recv(&mut exec, &[0x00, 0x11, 0x0e, 0xAA], &mut socket);
+    drop(cmd1);
+
+    // Next command must advance to TxLabel 1 rather than immediately reusing TxLabel 0.
+    let mut cmd2 = peer.send_command(&[0xBB]).expect("send cmd2");
+    expect_remote_recv(&mut exec, &[0x10, 0x11, 0x0e, 0xBB], &mut socket);
+
+    // A late response for TxLabel 0 must be dropped, not delivered to cmd2.
+    exec.run_until_stalled(&mut socket.send(vec![0x02, 0x11, 0x0e, 0x01]))
+        .expect("write")
+        .expect("write ok");
+    let mut resp_fut = cmd2.next();
+    assert!(exec.run_until_stalled(&mut resp_fut).is_pending());
+
+    // The actual response for TxLabel 1 is delivered to cmd2.
+    exec.run_until_stalled(&mut socket.send(vec![0x12, 0x11, 0x0e, 0x02]))
+        .expect("write")
+        .expect("write ok");
+    let Poll::Ready(Some(Ok(packet))) = exec.run_until_stalled(&mut resp_fut) else {
+        panic!("expected response packet for TxLabel 1");
+    };
+    assert_eq!(packet.header().label(), &TxLabel::try_from(1).unwrap());
+    assert_eq!(packet.body(), &[0x02]);
+}
+
+#[fuchsia::test]
+fn response_waiters_round_robin_skips_active_and_exhausts() {
+    let mut waiters = ResponseWaiters::default();
+
+    // Allocate all 16 labels in order 0..=15.
+    let labels: Vec<TxLabel> =
+        (0..TxLabel::NUM_LABELS).map(|_| waiters.try_add().unwrap()).collect();
+    for (i, label) in labels.iter().enumerate() {
+        assert_eq!(usize::from(label), i);
+    }
+
+    // 17th allocation fails while all 16 are active.
+    assert_eq!(waiters.try_add(), Err(Error::OutOfTransactionLabels));
+
+    // Free labels 0, 5, and 12; next allocations should wrap and skip occupied slots.
+    assert!(waiters.remove(&labels[5]).is_some());
+    assert!(waiters.remove(&labels[12]).is_some());
+    assert!(waiters.remove(&labels[0]).is_some());
+
+    // next_label is 0, so we allocate 0, then 5, then 12, then exhaust again.
+    assert_eq!(waiters.try_add().unwrap(), labels[0]);
+    assert_eq!(waiters.try_add().unwrap(), labels[5]);
+    assert_eq!(waiters.try_add().unwrap(), labels[12]);
+    assert_eq!(waiters.try_add(), Err(Error::OutOfTransactionLabels));
+
+    // Freeing label 5 when next_label is 13 wraps past 15 and picks 5.
+    assert!(waiters.remove(&labels[5]).is_some());
+    assert_eq!(waiters.try_add().unwrap(), labels[5]);
+}
+
+#[test_case(Transport::Socket ; "socket")]
+#[test_case(Transport::Fidl ; "fidl")]
+#[fuchsia::test]
+fn send_command_write_error_releases_tx_label(transport_mode: Transport) {
+    let (mut exec, _stream, peer, socket) = setup_stream_test(transport_mode);
+
+    // Close the remote end so sending fails with a write error.
+    drop(socket);
+    let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+    assert!(matches!(peer.send_command(&[0xAA]), Err(Error::PeerWrite(_))));
+    assert_eq!(peer.inner.response_waiters.lock().iter().count(), 0);
+}
+
+#[test_case(Transport::Socket ; "socket")]
+#[test_case(Transport::Fidl ; "fidl")]
+#[fuchsia::test]
+fn concurrent_commands_receive_out_of_order_responses(transport_mode: Transport) {
+    let (mut exec, _stream, peer, mut socket) = setup_stream_test(transport_mode);
+
+    let mut cmd1 = peer.send_command(&[0xAA]).expect("send cmd1");
+    expect_remote_recv(&mut exec, &[0x00, 0x11, 0x0e, 0xAA], &mut socket);
+
+    let mut cmd2 = peer.send_command(&[0xBB]).expect("send cmd2");
+    expect_remote_recv(&mut exec, &[0x10, 0x11, 0x0e, 0xBB], &mut socket);
+
+    let mut resp1_fut = cmd1.next();
+    let mut resp2_fut = cmd2.next();
+    assert!(exec.run_until_stalled(&mut resp1_fut).is_pending());
+    assert!(exec.run_until_stalled(&mut resp2_fut).is_pending());
+
+    // Peer responds to cmd2 (TxLabel 1) before cmd1 (TxLabel 0).
+    exec.run_until_stalled(&mut socket.send(vec![0x12, 0x11, 0x0e, 0x02]))
+        .expect("write")
+        .expect("write ok");
+    assert!(exec.run_until_stalled(&mut resp1_fut).is_pending());
+    let Poll::Ready(Some(Ok(packet2))) = exec.run_until_stalled(&mut resp2_fut) else {
+        panic!("expected response packet for TxLabel 1");
+    };
+    assert_eq!(packet2.header().label(), &TxLabel::try_from(1).unwrap());
+    assert_eq!(packet2.body(), &[0x02]);
+
+    // Peer then responds to cmd1 (TxLabel 0).
+    exec.run_until_stalled(&mut socket.send(vec![0x02, 0x11, 0x0e, 0x01]))
+        .expect("write")
+        .expect("write ok");
+    let Poll::Ready(Some(Ok(packet1))) = exec.run_until_stalled(&mut resp1_fut) else {
+        panic!("expected response packet for TxLabel 0");
+    };
+    assert_eq!(packet1.header().label(), &TxLabel::try_from(0).unwrap());
+    assert_eq!(packet1.body(), &[0x01]);
+}

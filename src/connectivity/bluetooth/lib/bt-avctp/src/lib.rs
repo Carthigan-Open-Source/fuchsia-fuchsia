@@ -77,6 +77,10 @@ pub enum Error {
     #[error("Response command type is unexpected")]
     UnexpectedResponse,
 
+    /// All 16 AVCTP transaction labels are currently in use.
+    #[error("All AVCTP transaction labels are in use")]
+    OutOfTransactionLabels,
+
     #[doc(hidden)]
     #[error("__Nonexhaustive error should never be created.")]
     __Nonexhaustive,

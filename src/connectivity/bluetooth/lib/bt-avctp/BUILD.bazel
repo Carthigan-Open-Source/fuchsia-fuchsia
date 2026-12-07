@@ -35,7 +35,6 @@ rustc_library(
         "//src/lib/fuchsia-sync",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
-        "//third_party/rust_crates/vendor:slab",
         "//third_party/rust_crates/vendor:thiserror",
     ],
 )

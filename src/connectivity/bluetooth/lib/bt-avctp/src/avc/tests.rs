@@ -204,8 +204,11 @@ fn start_avc_passthrough_writes_synchronously_and_checks_tx_labels(transport_mod
         pending.push(peer.start_avc_passthrough_command(&[69, 0]).expect("send succeeds"));
     }
 
-    // The 17th concurrent command must fail synchronously with `Error::OutOfRange`.
-    assert_eq!(peer.start_avc_passthrough_command(&[69, 0]).err(), Some(Error::OutOfRange));
+    // The 17th concurrent command must fail synchronously with `Error::OutOfTransactionLabels`.
+    assert_eq!(
+        peer.start_avc_passthrough_command(&[69, 0]).err(),
+        Some(Error::OutOfTransactionLabels)
+    );
 
     // Dropping one pending future releases its transaction label so a new send succeeds.
     drop(pending.pop());

@@ -10,7 +10,6 @@ use futures::stream::{FusedStream, Stream, StreamExt};
 use futures::task::{Context, Poll, Waker};
 use log::{info, trace, warn};
 use packet_encoding::{Decodable, Encodable};
-use slab::Slab;
 use std::collections::VecDeque;
 use std::mem;
 use std::pin::Pin;
@@ -46,8 +45,8 @@ struct PeerInner {
     /// been received and/or processed yet.
     ///
     /// Waiters are added with `add_response_waiter` and get removed when they are
-    /// polled or they are removed with `remove_waiter`
-    response_waiters: Mutex<Slab<ResponseWaiter>>,
+    /// polled or they are removed with `remove_response_interest`.
+    response_waiters: Mutex<ResponseWaiters>,
 
     /// A queue of requests that have been received and are waiting to
     /// be responded to, along with the waker for the task that has
@@ -81,10 +80,10 @@ impl Peer {
     pub fn send_command(&self, payload: &[u8]) -> Result<CommandResponseStream> {
         let id = self.inner.add_response_waiter()?;
         let avctp_header = Header::new(id, AV_REMOTE_PROFILE.clone(), MessageType::Command, false);
-        {
-            self.inner.send_packet(&avctp_header, payload)?;
+        if let Err(e) = self.inner.send_packet(&avctp_header, payload) {
+            self.inner.remove_response_interest(avctp_header.label());
+            return Err(e);
         }
-
         Ok(CommandResponseStream::new(avctp_header.label().clone(), self.inner.clone()))
     }
 }
@@ -94,7 +93,7 @@ impl PeerInner {
         Self {
             channel: Mutex::new(channel),
             channel_closed: AtomicBool::new(false),
-            response_waiters: Mutex::new(Slab::<ResponseWaiter>::new()),
+            response_waiters: Mutex::<ResponseWaiters>::default(),
             incoming_requests: Mutex::<CommandQueue>::default(),
         }
     }
@@ -102,21 +101,13 @@ impl PeerInner {
     /// Add a response waiter, and return a id that can be used to send the
     /// transaction.  Responses then can be received using poll_recv_response
     fn add_response_waiter(&self) -> Result<TxLabel> {
-        let key = self.response_waiters.lock().insert(ResponseWaiter::default());
-        let id = TxLabel::try_from(key as u8);
-        if id.is_err() {
-            warn!("Transaction IDs are exhausted");
-            let _ = self.response_waiters.lock().remove(key);
-        }
-        id
+        self.response_waiters.lock().try_add()
     }
 
     /// When a waiter isn't interested in the response anymore, we need to just
     /// throw it out.  This is called when the response future is dropped.
     fn remove_response_interest(&self, id: &TxLabel) {
-        let mut lock = self.response_waiters.lock();
-        let idx = usize::from(id);
-        let _ = lock.remove(idx);
+        let _ = self.response_waiters.lock().remove(id);
     }
 
     /// Attempts to receive a new request by processing all packets on the socket.
@@ -150,10 +141,9 @@ impl PeerInner {
         let is_closed = self.recv_all(cx)?;
 
         let mut waiters = self.response_waiters.lock();
-        let idx = usize::from(label);
         // We expect() below because the label above came from an internally-created object,
         // so the waiters should always exist in the map.
-        let waiter = waiters.get_mut(idx).expect("Polled unregistered waiter");
+        let waiter = waiters.get_mut(label).expect("Polled unregistered waiter");
         if waiter.has_response() {
             // We got our response.
             let packet = waiter.pop_received();
@@ -234,9 +224,8 @@ impl PeerInner {
                 MessageType::Response => {
                     // Should be a response to a command we sent.
                     let mut waiters = self.response_waiters.lock();
-                    let idx = usize::from(avctp_header.label());
 
-                    if let Some(waiter) = waiters.get_mut(idx) {
+                    if let Some(waiter) = waiters.get_mut(avctp_header.label()) {
                         waiter.queue.push_back(Packet { header: avctp_header, body });
                         let old_entry = mem::replace(&mut waiter.listener, ResponseListener::New);
                         if let ResponseListener::Some(waker) = old_entry {
@@ -258,14 +247,8 @@ impl PeerInner {
         // The event listener is a stream, and so could be between poll_nexts,
         // Response waiters should always be actively polled once
         // they've begun being polled on a task.
-        {
-            let lock = self.response_waiters.lock();
-            for (_, response_waiter) in lock.iter() {
-                if let ResponseListener::Some(ref waker) = response_waiter.listener {
-                    waker.wake_by_ref();
-                    return;
-                }
-            }
+        if self.response_waiters.lock().wake_one() {
+            return;
         }
         {
             let lock = self.incoming_requests.lock();
@@ -397,6 +380,55 @@ enum CommandListener {
 impl Default for CommandListener {
     fn default() -> Self {
         CommandListener::None
+    }
+}
+
+/// Tracks active outgoing AVCTP command response waiters indexed by their 4-bit `TxLabel`.
+/// Labels are allocated round-robin via `next_label` to avoid immediately reusing recently freed
+/// labels.
+#[derive(Debug, Default)]
+struct ResponseWaiters {
+    slots: [Option<ResponseWaiter>; TxLabel::NUM_LABELS],
+    next_label: usize,
+}
+
+impl ResponseWaiters {
+    /// Allocates the next available transaction label round-robin to avoid
+    /// immediately reusing a recently freed label.
+    fn try_add(&mut self) -> Result<TxLabel> {
+        for offset in 0..TxLabel::NUM_LABELS {
+            let idx = (self.next_label + offset) % TxLabel::NUM_LABELS;
+            if self.slots[idx].is_none() {
+                self.slots[idx] = Some(ResponseWaiter::default());
+                self.next_label = (idx + 1) % TxLabel::NUM_LABELS;
+                return TxLabel::try_from(idx as u8);
+            }
+        }
+        warn!("Transaction IDs are exhausted");
+        Err(Error::OutOfTransactionLabels)
+    }
+
+    fn get_mut(&mut self, label: &TxLabel) -> Option<&mut ResponseWaiter> {
+        self.slots[usize::from(label)].as_mut()
+    }
+
+    fn remove(&mut self, label: &TxLabel) -> Option<ResponseWaiter> {
+        self.slots[usize::from(label)].take()
+    }
+
+    fn wake_one(&self) -> bool {
+        for waiter in self.slots.iter().flatten() {
+            if let ResponseListener::Some(ref waker) = waiter.listener {
+                waker.wake_by_ref();
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &ResponseWaiter> {
+        self.slots.iter().flatten()
     }
 }
 
