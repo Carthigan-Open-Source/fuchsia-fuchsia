@@ -1610,6 +1610,7 @@ _BAZEL_CLANG_SYSROOT_VARIANTS = frozenset(
         "asan-ubsan",
         "coverage",
         "coverage-rust",
+        "heapdump",
         "hwasan",
         "hwasan-ubsan",
         "profile",
@@ -1620,14 +1621,13 @@ _BAZEL_CLANG_SYSROOT_VARIANTS = frozenset(
 )
 # LINT.ThenChange(//build/bazel/toolchains/clang/BUILD.bazel:sysroot_variants)
 
-# Temporarily skip the 4 sysroot variants added in
+# Temporarily skip the remaining sysroot variants added in
 # //sdk/lib/c/sysroot_entries.gni whose
 # `@@//build/bazel/toolchains/clang:<variant>_variant` aliases are wired in a
 # follow-up commit; this special case will be removed by that commit.
 _PENDING_BAZEL_CLANG_SYSROOT_VARIANTS = frozenset(
     {
         "coverage-cts",
-        "heapdump",
         "profile-use",
         "profile-use-rust",
     }

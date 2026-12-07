@@ -572,6 +572,37 @@ def compute_clang_features(
         ],
     )
 
+    heapdump_feature = feature(
+        name = "heapdump",
+        enabled = "heapdump" in enabled_features,
+        flag_sets = [
+            flag_set(
+                actions = action_names.all_link_actions,
+                flag_groups = [
+                    flag_group(
+                        flags = [
+                            "-Wl,-dynamic-linker=heapdump/ld.so.1",
+                        ],
+                    ),
+                ],
+                with_features = [
+                    with_feature_set(
+                        not_features = [
+                            "asan",
+                            "hwasan",
+                            "ubsan",
+                            "sancov",
+                            "coverage",
+                            "coverage-rust",
+                            "profile",
+                            "profile-rust",
+                        ],
+                    ),
+                ],
+            ),
+        ] if is_fuchsia else [],
+    )
+
     features = [
         default_compile_flags_feature,
         target_system_name_feature,
@@ -582,6 +613,7 @@ def compute_clang_features(
         coverage_rust_feature,
         profile_feature,
         profile_rust_feature,
+        heapdump_feature,
         dbg_feature,
         dependency_file_feature,
         generate_linkmap_feature,
@@ -642,7 +674,6 @@ def compute_clang_features(
         "cfi",
         "coverage-cts",
         "fuzzer",
-        "heapdump",
         "instrumented",
         "lto",
         "profile-use",

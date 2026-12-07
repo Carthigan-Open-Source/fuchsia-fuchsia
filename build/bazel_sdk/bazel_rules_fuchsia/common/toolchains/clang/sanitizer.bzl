@@ -426,6 +426,12 @@ def define_clang_sanitizer_config_settings():
         visibility = ["//visibility:private"],
     )
 
+    feature_flag(
+        name = "heapdump_feature_flag",
+        feature_name = "heapdump",
+        visibility = ["//visibility:private"],
+    )
+
     _ALL_VARIANTS = {
         # Note: :sancov_feature_flag is intentionally omitted from novariant so
         # standalone `--features=sancov` (which has no separate runtime/sysroot
@@ -438,6 +444,7 @@ def define_clang_sanitizer_config_settings():
             ":coverage-rust_feature_flag": "False",
             ":profile_feature_flag": "False",
             ":profile-rust_feature_flag": "False",
+            ":heapdump_feature_flag": "False",
         },
         "asan_variant": {
             ":asan_feature_flag": "True",
@@ -447,6 +454,7 @@ def define_clang_sanitizer_config_settings():
             ":coverage-rust_feature_flag": "False",
             ":profile_feature_flag": "False",
             ":profile-rust_feature_flag": "False",
+            ":heapdump_feature_flag": "False",
             ":sancov_feature_flag": "False",
         },
         "asan-ubsan_variant": {
@@ -457,6 +465,7 @@ def define_clang_sanitizer_config_settings():
             ":coverage-rust_feature_flag": "False",
             ":profile_feature_flag": "False",
             ":profile-rust_feature_flag": "False",
+            ":heapdump_feature_flag": "False",
             ":sancov_feature_flag": "False",
         },
         "asan-sancov_variant": {
@@ -467,6 +476,7 @@ def define_clang_sanitizer_config_settings():
             ":coverage-rust_feature_flag": "False",
             ":profile_feature_flag": "False",
             ":profile-rust_feature_flag": "False",
+            ":heapdump_feature_flag": "False",
             ":sancov_feature_flag": "True",
         },
         "hwasan_variant": {
@@ -477,6 +487,7 @@ def define_clang_sanitizer_config_settings():
             ":coverage-rust_feature_flag": "False",
             ":profile_feature_flag": "False",
             ":profile-rust_feature_flag": "False",
+            ":heapdump_feature_flag": "False",
             ":sancov_feature_flag": "False",
         },
         "hwasan-ubsan_variant": {
@@ -487,6 +498,7 @@ def define_clang_sanitizer_config_settings():
             ":coverage-rust_feature_flag": "False",
             ":profile_feature_flag": "False",
             ":profile-rust_feature_flag": "False",
+            ":heapdump_feature_flag": "False",
             ":sancov_feature_flag": "False",
         },
         "ubsan_variant": {
@@ -497,6 +509,7 @@ def define_clang_sanitizer_config_settings():
             ":coverage-rust_feature_flag": "False",
             ":profile_feature_flag": "False",
             ":profile-rust_feature_flag": "False",
+            ":heapdump_feature_flag": "False",
             ":sancov_feature_flag": "False",
         },
         "ubsan-sancov_variant": {
@@ -507,6 +520,7 @@ def define_clang_sanitizer_config_settings():
             ":coverage-rust_feature_flag": "False",
             ":profile_feature_flag": "False",
             ":profile-rust_feature_flag": "False",
+            ":heapdump_feature_flag": "False",
             ":sancov_feature_flag": "True",
         },
         "coverage_variant": {
@@ -517,6 +531,7 @@ def define_clang_sanitizer_config_settings():
             ":coverage-rust_feature_flag": "False",
             ":profile_feature_flag": "False",
             ":profile-rust_feature_flag": "False",
+            ":heapdump_feature_flag": "False",
             ":sancov_feature_flag": "False",
         },
         "coverage-rust_variant": {
@@ -527,6 +542,7 @@ def define_clang_sanitizer_config_settings():
             ":coverage-rust_feature_flag": "True",
             ":profile_feature_flag": "False",
             ":profile-rust_feature_flag": "False",
+            ":heapdump_feature_flag": "False",
             ":sancov_feature_flag": "False",
         },
         "profile_variant": {
@@ -537,6 +553,7 @@ def define_clang_sanitizer_config_settings():
             ":coverage-rust_feature_flag": "False",
             ":profile_feature_flag": "True",
             ":profile-rust_feature_flag": "False",
+            ":heapdump_feature_flag": "False",
             ":sancov_feature_flag": "False",
         },
         "profile-rust_variant": {
@@ -547,6 +564,18 @@ def define_clang_sanitizer_config_settings():
             ":coverage-rust_feature_flag": "False",
             ":profile_feature_flag": "False",
             ":profile-rust_feature_flag": "True",
+            ":heapdump_feature_flag": "False",
+            ":sancov_feature_flag": "False",
+        },
+        "heapdump_variant": {
+            ":asan_feature_flag": "False",
+            ":hwasan_feature_flag": "False",
+            ":ubsan_feature_flag": "False",
+            ":coverage_feature_flag": "False",
+            ":coverage-rust_feature_flag": "False",
+            ":profile_feature_flag": "False",
+            ":profile-rust_feature_flag": "False",
+            ":heapdump_feature_flag": "True",
             ":sancov_feature_flag": "False",
         },
     }

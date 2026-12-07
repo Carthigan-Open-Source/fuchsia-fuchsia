@@ -130,7 +130,7 @@ sets `"lto"`).
 | `coverage-cts` | `//build/config/profile:coverage-cts` in `configs` | `coverage-cts` (has `"coverage_clang"` tag in GN) | `toolchain_utils.bzl` (marker) |
 | `coverage-rust` | `"coverage_rust"` in `tags` and `"coverage_clang"` not in `tags` | `coverage-rust` (unified `coverage` uses `"coverage"` + `--config`) | `toolchain_utils.bzl` |
 | `fuzzer` | `"fuzzer"` in `tags` | `asan-fuzzer`, `ubsan-fuzzer` | `toolchain_utils.bzl` (marker) |
-| `heapdump` | `"heapdump"` in `tags` | `heapdump` | `toolchain_utils.bzl` (marker) |
+| `heapdump` | `"heapdump"` in `tags` | `heapdump` | `toolchain_utils.bzl` |
 | `hwasan` | `"hwasan"` in `tags` (suppresses `asan` and `lsan`) | `hwasan`, `hwasan-ubsan` (have `"lsan"` tag in GN) | `sanitizer.bzl` |
 | `instrumented` | Derived by `feature_flag()` from active leaf features | All sanitizer, coverage, profile, profile-use, and heapdump variants | `toolchain_utils.bzl` (marker) |
 | `lsan` | `"lsan"` in `tags` when neither `"asan"` nor `"hwasan"` is set (derived otherwise) | Standalone `"lsan"` (or implied by `asan*`, `hwasan*`) | `sanitizer.bzl` |

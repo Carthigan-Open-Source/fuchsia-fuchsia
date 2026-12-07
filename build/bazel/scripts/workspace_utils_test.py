@@ -1304,7 +1304,11 @@ alias(
         build_bazel_content = (self._repository_dir / "BUILD.bazel").read_text()
         self.assertIn("sysroot_library_dist.novariant", build_bazel_content)
         self.assertIn("sysroot_library_dist.asan", build_bazel_content)
-        self.assertNotIn("heapdump", build_bazel_content)
+        self.assertIn("sysroot_library_dist.heapdump", build_bazel_content)
+        self.assertIn(
+            '"@@//build/bazel/toolchains/clang:heapdump_variant": ":sysroot_library_dist.heapdump"',
+            build_bazel_content,
+        )
         self.assertNotIn("coverage-cts", build_bazel_content)
         self.assertNotIn("profile-use", build_bazel_content)
         self.assertNotIn("profile-use-rust", build_bazel_content)
