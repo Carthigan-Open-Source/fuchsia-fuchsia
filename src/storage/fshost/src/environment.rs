@@ -343,8 +343,9 @@ impl FshostEnvironment {
     }
 
     /// Returns a proxy for the fuchsia.hardware.block.volume.Service instance for the block device
-    /// containing the system GPT.  This can be called before that device is discovered, and the
-    /// client will hanging-get until that happens.
+    /// containing the system GPT.  This can be called before that device is discovered; queued
+    /// requests wait until the system GPT is registered, or close if the system container is
+    /// mounted directly without a GPT or when fshost shuts down.
     pub fn system_gpt_volume_service_instance(&mut self) -> Result<fio::DirectoryProxy, Error> {
         match &mut self.gpt_device_service_instance {
             BufferedDirectory::Queue(queue) => {
@@ -504,6 +505,7 @@ impl Environment for FshostEnvironment {
             // explicitly error them out.
             // This call won't fail because we just checked that the gpt is not serving.
             self.gpt.shutdown().await.unwrap();
+            self.gpt_device_service_instance = BufferedDirectory::Closed;
         }
         Ok(())
     }
@@ -521,6 +523,7 @@ impl Environment for FshostEnvironment {
         if !self.gpt.is_serving() && !device.is_fshost_ramdisk() {
             // See comment in `mount_fxblob`.
             self.gpt.shutdown().await.unwrap();
+            self.gpt_device_service_instance = BufferedDirectory::Closed;
         }
         Ok(())
     }
@@ -672,6 +675,7 @@ impl Environment for FshostEnvironment {
         self.gpt.shutdown().await.unwrap_or_else(|error| {
             log::error!(error:?; "failed to shut down gpt");
         });
+        self.gpt_device_service_instance = BufferedDirectory::Closed;
         Ok(())
     }
 

@@ -4,7 +4,7 @@
 
 pub mod config;
 
-use config::new_builder;
+use config::{data_fs_spec, new_builder, volumes_spec};
 use fidl_fuchsia_hardware_inlineencryption as finline;
 use fuchsia_async as _;
 use fuchsia_component::client::connect_to_protocol_at_dir_root;
@@ -39,6 +39,26 @@ async fn test_inline_encryption_routing() {
     // Mock implementation swaps nibbles: *b = *b >> 4 | *b << 4;
     let expected_key: Vec<u8> = test_key.iter().map(|&b| b >> 4 | b << 4).collect();
     assert_eq!(returned_key, expected_key);
+
+    fixture.tear_down().await;
+}
+
+#[fuchsia::test]
+async fn test_inline_encryption_closed_on_direct_non_gpt_container() {
+    let mut builder = new_builder();
+    builder.with_disk().format_volumes(volumes_spec()).format_data(data_fs_spec());
+    let fixture = builder.build().await;
+
+    let exposed_dir = fixture.realm.root.get_exposed_dir();
+    let inline_encrypt_proxy =
+        connect_to_protocol_at_dir_root::<finline::DeviceMarker>(exposed_dir)
+            .expect("failed to connect to inline encryption device");
+
+    let err = inline_encrypt_proxy
+        .derive_raw_secret(&[0x12, 0x34, 0x56, 0x78])
+        .await
+        .expect_err("InlineEncryption should close when container is mounted directly without GPT");
+    assert!(err.is_closed(), "expected closed channel error, got: {err:?}");
 
     fixture.tear_down().await;
 }
