@@ -483,14 +483,6 @@
     },
     {
         "kind": "protocol/member",
-        "name": "fuchsia.media/AudioCapturer.SetUsage",
-        "strictness": "strict",
-        "ordinal": "4801240969092668197",
-        "direction": "one_way",
-        "request": "fuchsia.media/AudioCapturerSetUsageRequest"
-    },
-    {
-        "kind": "protocol/member",
         "name": "fuchsia.media/AudioCapturer.SetUsage2",
         "strictness": "flexible",
         "ordinal": "8823644935569946667",
@@ -636,16 +628,6 @@
     {
         "kind": "struct",
         "name": "fuchsia.media/AudioCapturerSetUsage2Request"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/AudioCapturerSetUsageRequest.usage",
-        "ordinal": "1",
-        "type": "fuchsia.media/AudioCaptureUsage"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.media/AudioCapturerSetUsageRequest"
     },
     {
         "kind": "struct/member",
@@ -2955,12 +2937,6 @@
         "kind": "alias",
         "name": "fuchsia.media/InitVector",
         "type": "vector<uint8>:16"
-    },
-    {
-        "kind": "table/member",
-        "name": "fuchsia.media/InputAudioCapturerConfiguration.usage",
-        "ordinal": "1",
-        "type": "fuchsia.media/AudioCaptureUsage"
     },
     {
         "kind": "table/member",

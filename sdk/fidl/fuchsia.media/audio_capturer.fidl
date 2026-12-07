@@ -13,7 +13,7 @@ type LoopbackAudioCapturerConfiguration = table {};
 /// Configuration for a capturer which will receive a stream from an
 /// input device.
 type InputAudioCapturerConfiguration = table {
-    @deprecated("Use usage2 and AudioCaptureUsage2")
+    @available(deprecated=26, removed=NEXT, note="Use usage2 and AudioCaptureUsage2")
     1: usage AudioCaptureUsage;
 
     2: usage2 AudioCaptureUsage2;
@@ -302,7 +302,7 @@ open protocol AudioCapturer {
 
     /// Sets the usage of the capture stream. This may be changed on the fly, but packets in flight
     /// may be affected. By default, Capturers are created with the FOREGROUND usage.
-    @deprecated("use SetUsage2 and AudioCaptureUsage2")
+    @available(deprecated=26, removed=NEXT, note="use SetUsage2 and AudioCaptureUsage2")
     strict SetUsage(struct {
         usage AudioCaptureUsage;
     });
