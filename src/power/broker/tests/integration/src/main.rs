@@ -1271,6 +1271,21 @@ mod tests {
             Ok(Err(fpb::LeaseError::InvalidArgument))
         );
 
+        // Multiple dependencies targeting the same element yield LeaseError::INVALID_ARGUMENT.
+        let (_lease_token_client, lease_token_server) = zx::EventPair::create();
+        assert_matches!(
+            topology
+                .lease(fpb::LeaseSchema {
+                    lease_token: Some(lease_token_server),
+                    lease_name: Some("duplicate_target".into()),
+                    dependencies: Some(vec![earth_dependency(), earth_dependency()]),
+                    should_return_pending_lease: Some(true),
+                    ..Default::default()
+                })
+                .await,
+            Ok(Err(fpb::LeaseError::InvalidArgument))
+        );
+
         // A dependency that specifies neither requires_level nor
         // requires_level_by_preference yields LeaseError::INVALID_LEVEL.
         let (_lease_token_client, lease_token_server) = zx::EventPair::create();

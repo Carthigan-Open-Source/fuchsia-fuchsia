@@ -202,8 +202,8 @@ ask authors to handle them, and flag any change that reintroduces them:
   Elements use `ElementRunner.SetLevel`.
 - **Synthetic per-lease elements in `Topology`**: Removed
   ([fxr/1821469](https://fuchsia-review.googlesource.com/c/fuchsia/+/1821469)).
-  Leases hold `targets: Vec<ElementLevel>` with root `Dependency` entries in
-  `Catalog`.
+  Leases hold `targets: BTreeMap<ElementID, IndexedPowerLevel>` with root
+  `Dependency` entries in `Catalog`.
 - **Per-claim `Claim` / `ClaimID` structs**: Replaced by dependency-keyed
   `Claims` sets
   ([fxr/1819109](https://fuchsia-review.googlesource.com/c/fuchsia/+/1819109)).

@@ -18,7 +18,8 @@ use itertools::Itertools;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::cmp::{Reverse, max};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Debug};
 use std::hash::Hash;
 
@@ -497,7 +498,7 @@ impl Broker {
             &self.lookup_name(element_id).into_owned() => counter
         );
 
-        let targets = vec![ElementLevel { element_id, level }];
+        let targets = BTreeMap::from([(element_id, level)]);
         let (lease, deps_claimed) =
             self.catalog.create_lease_and_claim_dependencies(lease_name, targets, lease_control);
         // Activate all pending claims that have all of their
@@ -523,7 +524,10 @@ impl Broker {
             log::warn!("acquire_direct_lease: dependencies must not be empty");
             return Err(fpb::LeaseError::InvalidArgument);
         }
-        let mut required_levels = Vec::new();
+        // Each LeaseDependency must target a distinct element; use
+        // `requires_level_by_preference` to specify fallback levels for a
+        // single element.
+        let mut targets = BTreeMap::new();
         for dependency in dependencies {
             let Some(requires_token) = dependency.requires_token else {
                 log::error!("acquire_direct_lease: dependency is missing requires_token");
@@ -535,6 +539,12 @@ impl Broker {
                 return Err(fpb::LeaseError::NotAuthorized);
             };
             let requires_element_id = requires_cred.get_element();
+            let Entry::Vacant(target_entry) = targets.entry(requires_element_id) else {
+                log::warn!(
+                    "acquire_direct_lease: duplicate dependency for element {requires_element_id}"
+                );
+                return Err(fpb::LeaseError::InvalidArgument);
+            };
             let requires_level = if let Some(levels) = dependency.requires_level_by_preference {
                 levels
                     .iter()
@@ -548,23 +558,17 @@ impl Broker {
             } else {
                 return Err(fpb::LeaseError::InvalidLevel);
             };
-            required_levels
-                .push(ElementLevel { element_id: requires_element_id, level: *requires_level });
+            target_entry.insert(*requires_level);
         }
 
-        let (lease, deps_claimed) = self.catalog.create_lease_and_claim_dependencies(
-            &lease_name,
-            required_levels,
-            lease_control,
-        );
+        let (lease, deps_claimed) =
+            self.catalog.create_lease_and_claim_dependencies(&lease_name, targets, lease_control);
 
-        // Count the lease's targets, which `Lease::new` has deduplicated. `drop_lease` decrements
-        // the same set, so any duplicates must be collapsed before we count them.
-        for target in &lease.targets {
-            let counter = self.adjust_lease_counter(target.element_id, target.level.level, 1);
+        for (&element_id, &level) in &lease.targets {
+            let counter = self.adjust_lease_counter(element_id, level.level, 1);
             fuchsia_trace::counter!(
-                c"power-broker", c"LeaseCounter", target.level.level.into(),
-                &self.lookup_name(target.element_id).into_owned() => counter
+                c"power-broker", c"LeaseCounter", level.level.into(),
+                &self.lookup_name(element_id).into_owned() => counter
             );
         }
 
@@ -582,12 +586,11 @@ impl Broker {
         // Drop pending claims, mark active claims to deactivate, and transition the lease to
         // PoweringDown.
         let lease = self.catalog.drop_and_mark_powering_down(lease_id)?;
-        for target in &lease.targets {
-            let counter =
-                self.adjust_lease_counter(target.element_id, target.level.level, -1) as i64;
+        for (&element_id, &level) in &lease.targets {
+            let counter = self.adjust_lease_counter(element_id, level.level, -1) as i64;
             fuchsia_trace::counter!(
-                c"power-broker", c"LeaseCounter", target.level.level.into(),
-                &self.lookup_name(target.element_id).into_owned() => counter
+                c"power-broker", c"LeaseCounter", level.level.into(),
+                &self.lookup_name(element_id).into_owned() => counter
             );
         }
 
@@ -636,12 +639,12 @@ impl Broker {
             .ok_or_else(|| anyhow!("{lease_id} not found"))?;
 
         self.catalog.lease_status.update(&lease_id, LeaseStatus::Vacated);
-        for target in &lease.targets {
+        for &element_id in lease.targets.keys() {
             if let Some(element) = self
                 .catalog
                 .topology
-                .get_element(&target.element_id)
-                .or_else(|| removed_element.filter(|e| e.id == target.element_id))
+                .get_element(&element_id)
+                .or_else(|| removed_element.filter(|e| e.id == element_id))
             {
                 self.catalog.topology.inspect().on_update_lease_status(
                     element,
@@ -697,8 +700,8 @@ impl Broker {
             Some(lease) => lease.clone(),
             None => unreachable!("The lease must be present when updating the status."),
         };
-        for target in &lease.targets {
-            if let Some(element) = self.catalog.topology.get_element(&target.element_id) {
+        for &element_id in lease.targets.keys() {
+            if let Some(element) = self.catalog.topology.get_element(&element_id) {
                 self.catalog.topology.inspect().on_update_lease_status(&element, &lease, &status);
             }
         }
@@ -968,8 +971,7 @@ impl Broker {
             .leases
             .iter()
             .filter(|(lease_id, lease)| {
-                !self.catalog.is_lease_dropped(**lease_id)
-                    && lease.targets.iter().any(|target| target.element_id == *element_id)
+                !self.catalog.is_lease_dropped(**lease_id) && lease.targets.contains_key(element_id)
             })
             .map(|(lease_id, _)| *lease_id)
             .sorted()
@@ -1010,7 +1012,7 @@ impl Broker {
             // upstream ancestors or other target elements), emit its `rm_lease` event before
             // removing the element vertex.
             for (_, lease) in self.catalog.leases.iter().sorted_by_key(|(id, _)| *id) {
-                if lease.targets.iter().any(|target| target.element_id == element.id) {
+                if lease.targets.contains_key(&element.id) {
                     self.catalog.topology.inspect().on_drop_lease(&element, lease);
                 }
             }
@@ -1308,24 +1310,19 @@ impl std::ops::Deref for LeaseID {
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialOrd, PartialEq)]
 pub struct Lease {
     pub id: LeaseID,
-    /// The element levels this lease directly demands. Each target is claimed
-    /// via a root dependency (see [`Dependency::new_root`]).
-    targets: Vec<ElementLevel>,
+    /// The element levels this lease directly demands, keyed by target element.
+    /// Each target is claimed via a root dependency (see [`Dependency::new_root`]).
+    targets: BTreeMap<ElementID, IndexedPowerLevel>,
 }
 
 impl Lease {
-    fn new(targets: Vec<ElementLevel>, lease_control: zx::Koid) -> Self {
-        // A lease claims one root dependency per element, at the highest level it demands (see
-        // filter_out_redundant_dependencies), and Inspect keys a lease record by element.
-        // Collapse targets the same way so that each one maps to exactly one claim and one record.
-        let mut collapsed: Vec<ElementLevel> = Vec::new();
-        for target in targets {
-            match collapsed.iter_mut().find(|t| t.element_id == target.element_id) {
-                Some(existing) => existing.level = existing.level.max(target.level),
-                None => collapsed.push(target),
-            }
-        }
-        Lease { id: LeaseID(lease_control.raw_koid()), targets: collapsed }
+    fn new(targets: BTreeMap<ElementID, IndexedPowerLevel>, lease_control: zx::Koid) -> Self {
+        Lease { id: LeaseID(lease_control.raw_koid()), targets }
+    }
+
+    /// Returns this lease's targets as `ElementLevel`s, in `ElementID` order.
+    fn target_levels(&self) -> impl Iterator<Item = ElementLevel> + '_ {
+        self.targets.iter().map(|(&element_id, &level)| ElementLevel { element_id, level })
     }
 }
 
@@ -1434,7 +1431,7 @@ impl Catalog {
         // removed_element_id were dropped while pending when the lease was dropped, leaving
         // active/deactivating claims several hops away).
         for (lease_id, lease) in &self.leases {
-            if lease.targets.iter().any(|target| target.element_id == removed_element_id) {
+            if lease.targets.contains_key(&removed_element_id) {
                 affected_leases.insert(*lease_id);
             }
         }
@@ -1455,10 +1452,10 @@ impl Catalog {
                 if self.is_lease_dropped(*lease_id) {
                     continue;
                 }
-                let reaches_dependent = lease.targets.iter().any(|target| {
+                let reaches_dependent = lease.target_levels().any(|target| {
                     (target.element_id == dependent.element_id
                         && target.level.satisfies(dependent.level))
-                        || self.topology.all_direct_and_indirect_dependencies(target).iter().any(
+                        || self.topology.all_direct_and_indirect_dependencies(&target).iter().any(
                             |dep| {
                                 dep.requires.element_id == dependent.element_id
                                     && dep.requires.level.satisfies(dependent.level)
@@ -1488,10 +1485,10 @@ impl Catalog {
             };
             // 1. Recalculate the valid dependencies for the lease.
             let mut valid_deps: HashSet<Dependency> = HashSet::new();
-            for target in &lease.targets {
+            for target in lease.target_levels() {
                 if self.topology.get_element(&target.element_id).is_some() {
-                    valid_deps.insert(Dependency::new_root(target.clone()));
-                    valid_deps.extend(self.topology.all_direct_and_indirect_dependencies(target));
+                    valid_deps.extend(self.topology.all_direct_and_indirect_dependencies(&target));
+                    valid_deps.insert(Dependency::new_root(target));
                 }
             }
 
@@ -1565,10 +1562,10 @@ impl Catalog {
 
             // Store all the dependencies that the targets of the lease depend on, directly or indirectly.
             let mut reachable: HashSet<Dependency> = HashSet::new();
-            for target in &lease.targets {
+            for target in lease.target_levels() {
                 if self.topology.get_element(&target.element_id).is_some() {
-                    reachable.insert(Dependency::new_root(target.clone()));
-                    reachable.extend(self.topology.all_direct_and_indirect_dependencies(target));
+                    reachable.extend(self.topology.all_direct_and_indirect_dependencies(&target));
+                    reachable.insert(Dependency::new_root(target));
                 }
             }
 
@@ -1659,19 +1656,19 @@ impl Catalog {
     fn create_lease_and_claim_dependencies(
         &mut self,
         lease_name: &str,
-        targets: Vec<ElementLevel>,
+        targets: BTreeMap<ElementID, IndexedPowerLevel>,
         lease_control: zx::Koid,
     ) -> (Lease, Vec<Dependency>) {
         log::debug!("create_lease_and_claim_dependencies({targets:?})");
 
         let lease = Lease::new(targets, lease_control);
-        for target in &lease.targets {
-            if let Some(element) = self.topology.get_element(&target.element_id) {
+        for (&element_id, &level) in &lease.targets {
+            if let Some(element) = self.topology.get_element(&element_id) {
                 self.topology.inspect().on_create_lease_and_claims(
                     element,
                     lease.id,
                     lease_name,
-                    target.level.level,
+                    level.level,
                 );
             }
         }
@@ -1679,9 +1676,9 @@ impl Catalog {
 
         // Create all root and transitive dependencies.
         let mut dependencies = Vec::new();
-        for target in &lease.targets {
-            dependencies.push(Dependency::new_root(target.clone()));
-            dependencies.extend(self.topology.all_direct_and_indirect_dependencies(target));
+        for target in lease.target_levels() {
+            dependencies.extend(self.topology.all_direct_and_indirect_dependencies(&target));
+            dependencies.push(Dependency::new_root(target));
         }
         // Filter dependencies down to only the essential (i.e. non-redundant) dependencies.
         let deps_claimed = filter_out_redundant_dependencies(dependencies);
@@ -1698,8 +1695,8 @@ impl Catalog {
         let lease =
             self.leases.get(&lease_id).cloned().ok_or_else(|| anyhow!("{lease_id} not found"))?;
         self.lease_status.update(&lease_id, LeaseStatus::PoweringDown);
-        for target in &lease.targets {
-            if let Some(element) = self.topology.get_element(&target.element_id) {
+        for &element_id in lease.targets.keys() {
+            if let Some(element) = self.topology.get_element(&element_id) {
                 self.topology.inspect().on_update_lease_status(
                     &element,
                     &lease,
@@ -2334,13 +2331,13 @@ mod tests {
             return false;
         };
         if dep.dependent.is_none() {
-            return lease.targets.contains(&dep.requires);
+            return lease.targets.get(&dep.requires.element_id) == Some(&dep.requires.level);
         }
         let mut reachable = Vec::new();
-        for target in &lease.targets {
+        for target in lease.target_levels() {
             if broker.catalog.topology.get_element(&target.element_id).is_some() {
                 reachable
-                    .extend(broker.catalog.topology.all_direct_and_indirect_dependencies(target));
+                    .extend(broker.catalog.topology.all_direct_and_indirect_dependencies(&target));
             }
         }
         let needed = filter_out_redundant_dependencies(reachable);
@@ -5534,18 +5531,18 @@ mod tests {
             &[(ON.level, &token_m, TWO.level)],
         );
 
-        let dependencies = vec![
-            fpb::LeaseDependency {
-                requires_token: Some(token_b.into()),
+        // Request targets in descending ElementID order so request order
+        // always differs from the ElementID order that Inspect events follow.
+        let mut requested = vec![(element_b, token_b), (element_c, token_c)];
+        requested.sort_by_key(|(id, _)| Reverse(*id));
+        let dependencies = requested
+            .into_iter()
+            .map(|(_, token)| fpb::LeaseDependency {
+                requires_token: Some(token.into()),
                 requires_level_by_preference: Some(vec![ON.level]),
                 ..Default::default()
-            },
-            fpb::LeaseDependency {
-                requires_token: Some(token_c.into()),
-                requires_level_by_preference: Some(vec![ON.level]),
-                ..Default::default()
-            },
-        ];
+            })
+            .collect();
         let lease = broker
             .acquire_direct_lease("L".to_string(), dependencies, zx::Koid::from_raw(123))
             .expect("acquire_direct_lease failed");
@@ -5655,13 +5652,15 @@ mod tests {
             },
         });
 
+        // Lease targets are iterated in ElementID order.
+        let (first_target, second_target) = (element_b.min(element_c), element_b.max(element_c));
         let hierarchy = fuchsia_inspect::reader::read(&inspect).await.unwrap();
         assert_events_recorded_in_order!(
             &hierarchy,
             [
                 {
                     rm_lease: {
-                        element_id: *element_b,
+                        element_id: *first_target,
                         lease_id: *lease.id,
                         name: "L",
                         level: ON.level as u64,
@@ -5670,7 +5669,7 @@ mod tests {
                 },
                 {
                     rm_lease: {
-                        element_id: *element_c,
+                        element_id: *second_target,
                         lease_id: *lease.id,
                         name: "L",
                         level: ON.level as u64,
@@ -5681,112 +5680,154 @@ mod tests {
         );
     }
 
-    // When a direct lease names the same element more than once, those demands
-    // should collapse into a single target at the highest level requested, so
-    // that the element is claimed, counted, and recorded in Inspect only once.
+    // When a direct lease names the same element more than once, it should be
+    // rejected with LeaseError::InvalidArgument without creating a lease,
+    // incrementing lease_counter, recording Inspect lease state, or claiming
+    // any dependencies.
     #[fuchsia::test]
-    async fn test_direct_lease_with_repeated_element() {
-        let inspect = fuchsia_inspect::Inspector::default();
-        let mut broker = Broker::new(inspect.root().create_child("test"));
+    async fn test_direct_lease_with_repeated_element_is_rejected() {
+        #[derive(Debug)]
+        enum Case {
+            SameLevel,
+            MixedWithOtherElement,
+            DistinctTokensSameElement,
+            InvalidLevelBeforeDuplicate,
+        }
 
-        let (element_a, token_a) = add_test_element_with_token(&mut broker, "A", &[0, 1, 2], &[]);
-
-        // The same element at the same level twice.
-        let dependencies = vec![
-            fpb::LeaseDependency {
-                requires_token: Some(
-                    token_a.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into(),
-                ),
-                requires_level_by_preference: Some(vec![ONE.level]),
-                ..Default::default()
-            },
-            fpb::LeaseDependency {
-                requires_token: Some(
-                    token_a.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into(),
-                ),
-                requires_level_by_preference: Some(vec![ONE.level]),
-                ..Default::default()
-            },
+        let cases = [
+            // The same element at the same level twice.
+            (Case::SameLevel, fpb::LeaseError::InvalidArgument),
+            // The same element at different levels alongside another valid target element:
+            // neither target element should be claimed, counted, or recorded in Inspect.
+            (Case::MixedWithOtherElement, fpb::LeaseError::InvalidArgument),
+            // Two separately registered DependencyTokens for the same element still target the
+            // same ElementID and must be rejected.
+            (Case::DistinctTokensSameElement, fpb::LeaseError::InvalidArgument),
+            // An invalid level on the first entry fails with InvalidLevel before the duplicate
+            // entry is reached.
+            (Case::InvalidLevelBeforeDuplicate, fpb::LeaseError::InvalidLevel),
         ];
-        let lease = broker
-            .acquire_direct_lease("L".to_string(), dependencies, zx::Koid::from_raw(123))
-            .expect("acquire_direct_lease failed");
 
-        assert_eq!(lease.targets.len(), 1);
-        assert_eq!(lease.targets[0].level, ONE);
-        assert_eq!(broker.adjust_lease_counter(element_a, ONE.level, 0), 1);
+        for (idx, (case_kind, expected_err)) in cases.into_iter().enumerate() {
+            println!("case: {case_kind:?}");
+            let inspect = fuchsia_inspect::Inspector::default();
+            let mut broker = Broker::new(inspect.root().create_child("test"));
 
-        // A is a root element, so its claim activates immediately.
-        assert_eq!(broker.get_required_level(&element_a), Some(ONE));
-        broker.update_current_level(element_a, ONE);
-        assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
+            let (element_a, token_a) =
+                add_test_element_with_token(&mut broker, "A", &[0, 1, 2], &[]);
+            let (element_b, token_b) =
+                add_test_element_with_token(&mut broker, "B", &BINARY_POWER_LEVELS, &[]);
 
-        broker.drop_lease(lease.id).unwrap();
-        assert_eq!(broker.adjust_lease_counter(element_a, ONE.level, 0), 0);
-        assert_eq!(broker.get_required_level(&element_a), Some(ZERO));
-        assert_lease_cleaned_up(&broker.catalog, lease.id);
-        broker.update_current_level(element_a, ZERO);
+            let deps = match case_kind {
+                Case::SameLevel => vec![
+                    fpb::LeaseDependency {
+                        requires_token: Some(
+                            token_a.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into(),
+                        ),
+                        requires_level_by_preference: Some(vec![ONE.level]),
+                        ..Default::default()
+                    },
+                    fpb::LeaseDependency {
+                        requires_token: Some(token_a.into()),
+                        requires_level_by_preference: Some(vec![ONE.level]),
+                        ..Default::default()
+                    },
+                ],
+                Case::MixedWithOtherElement => vec![
+                    fpb::LeaseDependency {
+                        requires_token: Some(
+                            token_a.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into(),
+                        ),
+                        requires_level_by_preference: Some(vec![ONE.level]),
+                        ..Default::default()
+                    },
+                    fpb::LeaseDependency {
+                        requires_token: Some(token_b.into()),
+                        requires_level_by_preference: Some(vec![ON.level]),
+                        ..Default::default()
+                    },
+                    fpb::LeaseDependency {
+                        requires_token: Some(token_a.into()),
+                        requires_level_by_preference: Some(vec![TWO.level]),
+                        ..Default::default()
+                    },
+                ],
+                Case::DistinctTokensSameElement => {
+                    let second_token_a = register_token(&mut broker, element_a);
+                    vec![
+                        fpb::LeaseDependency {
+                            requires_token: Some(token_a.into()),
+                            requires_level_by_preference: Some(vec![ONE.level]),
+                            ..Default::default()
+                        },
+                        fpb::LeaseDependency {
+                            requires_token: Some(second_token_a.into()),
+                            requires_level_by_preference: Some(vec![TWO.level]),
+                            ..Default::default()
+                        },
+                    ]
+                }
+                Case::InvalidLevelBeforeDuplicate => vec![
+                    fpb::LeaseDependency {
+                        requires_token: Some(
+                            token_a.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into(),
+                        ),
+                        requires_level: Some(99),
+                        ..Default::default()
+                    },
+                    fpb::LeaseDependency {
+                        requires_token: Some(token_a.into()),
+                        requires_level_by_preference: Some(vec![ONE.level]),
+                        ..Default::default()
+                    },
+                ],
+            };
 
-        // The same element at two different levels. Inspect keys a lease record
-        // by element, not by element level, so both demands must land on one
-        // target for the record to be written once.
-        let dependencies = vec![
-            fpb::LeaseDependency {
-                requires_token: Some(
-                    token_a.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap().into(),
-                ),
-                requires_level_by_preference: Some(vec![ONE.level]),
-                ..Default::default()
-            },
-            fpb::LeaseDependency {
-                requires_token: Some(token_a.into()),
-                requires_level_by_preference: Some(vec![TWO.level]),
-                ..Default::default()
-            },
-        ];
-        let lease = broker
-            .acquire_direct_lease("L".to_string(), dependencies, zx::Koid::from_raw(456))
-            .expect("acquire_direct_lease failed");
-
-        // Collapsed to the higher of the two levels.
-        assert_eq!(lease.targets.len(), 1);
-        assert_eq!(lease.targets[0].level, TWO);
-        assert_eq!(broker.adjust_lease_counter(element_a, TWO.level, 0), 1);
-        assert_eq!(broker.adjust_lease_counter(element_a, ONE.level, 0), 0);
-        assert_eq!(broker.get_required_level(&element_a), Some(TWO));
-        broker.update_current_level(element_a, TWO);
-        assert_eq!(broker.get_lease_status(lease.id), Some(LeaseStatus::Satisfied));
-
-        // A single claim on A, and a single lease record under it.
-        let pending = broker.catalog.pending_for_lease(lease.id);
-        let enforced: Vec<Dependency> =
-            broker.catalog.enforced_for_lease(lease.id).cloned().collect();
-        assert_eq!(pending.len() + enforced.len(), 1);
-        assert_data_tree!(inspect, root: contains {
-            test: contains {
-                topology: contains {
-                    "fuchsia.inspect.Graph": contains {
-                        topology: contains {
-                            element_a.to_string() => contains {
-                                meta: contains {
-                                    leases: {
-                                        format!("{}", lease.id) => {
-                                            name: "L",
-                                            level: TWO.level as u64,
-                                            status: LeaseStatus::Satisfied.into_primitive() as u64,
-                                        },
+            let raw_koid = 100 + idx as u64;
+            let res = broker.acquire_direct_lease(
+                format!("{case_kind:?}"),
+                deps,
+                zx::Koid::from_raw(raw_koid),
+            );
+            assert_eq!(res.unwrap_err(), expected_err, "{case_kind:?}");
+            assert!(broker.lease_counter.is_empty(), "{case_kind:?}");
+            assert_eq!(broker.get_required_level(&element_a), Some(ZERO), "{case_kind:?}");
+            assert_eq!(broker.get_required_level(&element_b), Some(OFF), "{case_kind:?}");
+            assert_lease_cleaned_up(&broker.catalog, LeaseID(raw_koid));
+            broker.catalog.assert_claims_consistent();
+            assert_data_tree!(inspect, root: contains {
+                test: contains {
+                    leases: {},
+                    topology: contains {
+                        "fuchsia.inspect.Graph": contains {
+                            topology: contains {
+                                element_a.to_string() => contains {
+                                    meta: contains {
+                                        leases: {},
+                                    },
+                                },
+                                element_b.to_string() => contains {
+                                    meta: contains {
+                                        leases: {},
                                     },
                                 },
                             },
                         },
                     },
                 },
-            },
-        });
-
-        broker.drop_lease(lease.id).unwrap();
-        assert_eq!(broker.adjust_lease_counter(element_a, TWO.level, 0), 0);
-        assert_lease_cleaned_up(&broker.catalog, lease.id);
+            });
+            let hierarchy = fuchsia_inspect::reader::read(&inspect).await.unwrap();
+            let events = hierarchy
+                .get_child_by_path(&["test", "topology", "events"])
+                .expect("events node found");
+            assert!(
+                events.children.iter().all(|event| {
+                    event.get_child("create_lease").is_none()
+                        && event.get_child("update_lease").is_none()
+                }),
+                "{case_kind:?}: rejected lease recorded unexpected Inspect events: {events:?}"
+            );
+        }
     }
 
     // When an element that a direct lease targets is removed, the lease and all
