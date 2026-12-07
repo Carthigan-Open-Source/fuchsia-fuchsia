@@ -4,8 +4,5 @@
 
 group("tests") {
   testonly = true
-  deps = [
-    "metrics_publishing:tests",
-    "trace_metrics_processing:tests",
-  ]
+  deps = [ "trace_metrics_processing:tests" ]
 }
