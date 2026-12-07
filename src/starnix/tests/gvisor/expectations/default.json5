@@ -1279,6 +1279,15 @@
 
                 // TODO(https://fxbug.dev/580284958): Round up sysinfo uptime when tv_nsec is non-zero.
                 "SysinfoTest.UptimeRoundsUp",
+
+                // TODO(https://fxbug.dev/582346862): Support /proc/[pid]/uid_map in procfs.
+                "MountTest.DevtmpfsWithoutCapMknod",
+
+                // TODO(https://fxbug.dev/593481610): Check RENAME_EXCHANGE ancestor cycles before parent write permissions.
+                "Renameat2Test.ExchangeWithOwnAncestorIsEinvalBeforePermissionChecks",
+
+                // TODO(https://fxbug.dev/593482859): Check sticky bit permissions before EISDIR/ENOTDIR in unlinkat.
+                "StickyTest.StickyBitPermDeniedPrecedesTypeErrors",
             ],
         },
         {
