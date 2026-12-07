@@ -5,6 +5,7 @@
 import("//build/components.gni")
 import("//build/cpp/sdk_source_set.gni")
 
+# LINT.IfChange
 sdk_source_set("cpp") {
   # TODO(https://fxbug.dev/376105715): Promote to "partner" with devicetree.
   category = "internal"
@@ -35,3 +36,4 @@ sdk_source_set("cpp") {
     "//sdk/lib/sys/component/cpp/testing:cpp_library",
   ]
 }
+# LINT.ThenChange(BUILD.bazel)
