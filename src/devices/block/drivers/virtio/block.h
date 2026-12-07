@@ -161,7 +161,7 @@ class BlockDevice : public virtio::Device, public block_server::DriverInterface 
                                    size_t* num_pages) const;
 
   // Enqueues the transaction to virtio.  Transfers ownership of `resources` into `txn`.
-  void QueueTxn(block_txn_t* txn, RequestContext context);
+  zx::result<> QueueTxn(block_txn_t* txn, RequestContext context);
 
   void CompleteTxn(block_txn_t*, zx_status_t status);
 
@@ -246,7 +246,7 @@ class BlockDevice : public virtio::Device, public block_server::DriverInterface 
   std::atomic_bool watchdog_shutdown_ = false;
 
   bool supports_discard_ = false;
-  bool supports_barriers_ = false;
+  bool supports_flush_ = false;
 
   inspect::Node inspect_node_;
   inspect::UintProperty read_ops_;

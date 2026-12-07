@@ -21,7 +21,9 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -35,7 +37,14 @@ constexpr uint64_t kSizeMax = 4000;
 constexpr uint64_t kSegMax = 1024;
 constexpr uint64_t kBlkSize = 1024;
 constexpr uint64_t kVmoOffsetBlocks = 1;
-const uint16_t kRingSize = 128;  // Should match block.h
+constexpr uint64_t kDefaultFeatures = VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH;
+const uint16_t kRingSize = 128;      // Should match block.h
+constexpr size_t kBlkReqCount = 32;  // Should match block.h
+
+struct SubmittedRequest {
+  uint32_t type;
+  uint64_t sector;
+};
 
 // Fake virtio 'backend' for a virtio-block device.
 class FakeBackendForBlock : public virtio::FakeBackend {
@@ -56,6 +65,7 @@ class FakeBackendForBlock : public virtio::FakeBackend {
   }
 
   void set_status(uint8_t status) { status_ = status; }
+  void set_features(uint64_t features) { features_ = features; }
 
   void PrependSpuriousUsedId(uint32_t id) {
     std::scoped_lock lock(mutex_);
@@ -67,13 +77,31 @@ class FakeBackendForBlock : public virtio::FakeBackend {
     mutate_next_chain_ = std::move(mutator);
   }
 
-  uint64_t ReadFeatures() override {
-    uint64_t bitmap = FakeBackend::ReadFeatures();
+  // Holds the completions of the next `count` requests. Signals `kicked` when the last of them
+  // has been submitted.
+  void HoldNextCompletions(size_t count, sync_completion_t* kicked) {
+    std::scoped_lock lock(mutex_);
+    hold_completions_ = count;
+    kicked_completion_ = kicked;
+  }
 
-    // Declare support for VIRTIO_F_VERSION_1.
-    bitmap |= VIRTIO_F_VERSION_1;
+  uint64_t acked_features() const { return acked_features_.load(); }
 
-    return bitmap;
+  std::vector<SubmittedRequest> submitted_requests() {
+    std::scoped_lock lock(mutex_);
+    return submitted_requests_;
+  }
+
+  void DeviceReset() override {
+    FakeBackend::DeviceReset();
+    acked_features_.store(0);
+  }
+
+  uint64_t ReadFeatures() override { return FakeBackend::ReadFeatures() | features_; }
+
+  void SetFeatures(uint64_t bitmap) override {
+    FakeBackend::SetFeatures(bitmap);
+    acked_features_.store(bitmap);
   }
 
   void RingKick(uint16_t ring_index) override {
@@ -114,9 +142,19 @@ class FakeBackendForBlock : public virtio::FakeBackend {
       ASSERT_OK(zx_vmo_read(vmos[0].vmo, descriptors, vmos[0].offset + desc_offset_,
                             sizeof(descriptors)));
 
-      // Find the last descriptor.
+      // Read the request header. This assumes requests and results are in the second VMO.
       const uint16_t head_desc_idx = avail.ring[avail_index];
       vring_desc* desc = &descriptors[head_desc_idx];
+      virtio_blk_req_t req;
+      ASSERT_EQ(sizeof(req), desc->len);
+      size_t req_offset = vmos[1].offset + desc->addr - FAKE_BTI_PHYS_ADDR;
+      ASSERT_OK(zx_vmo_read(vmos[1].vmo, &req, req_offset, sizeof(req)));
+      {
+        std::scoped_lock lock(mutex_);
+        submitted_requests_.push_back({.type = req.type, .sector = req.sector});
+      }
+
+      // Find the last descriptor.
       uint16_t count = 1;
       uint16_t data_descriptor_idx = UINT16_MAX;
       while (desc->flags & VRING_DESC_F_NEXT) {
@@ -136,6 +174,24 @@ class FakeBackendForBlock : public virtio::FakeBackend {
 
       // It should be the status descriptor.
       ASSERT_EQ(uint32_t{1}, desc->len);
+
+      bool hold_completion = false;
+      sync_completion_t* kicked_completion = nullptr;
+      {
+        std::scoped_lock lock(mutex_);
+        if (hold_completions_ > 0) {
+          hold_completion = true;
+          if (--hold_completions_ == 0) {
+            kicked_completion = std::exchange(kicked_completion_, nullptr);
+          }
+        }
+      }
+      if (hold_completion) {
+        if (kicked_completion != nullptr) {
+          sync_completion_signal(kicked_completion);
+        }
+        return;
+      }
 
       // This assumes the results are in the second VMO.
       size_t offset = vmos[1].offset + desc->addr - FAKE_BTI_PHYS_ADDR;
@@ -230,17 +286,23 @@ class FakeBackendForBlock : public virtio::FakeBackend {
   std::condition_variable cond_;
   bool terminate_ = false;
   bool interrupt_ = false;
+  size_t hold_completions_ = 0;
+  sync_completion_t* kicked_completion_ = nullptr;
   std::optional<uint32_t> spurious_used_id_;
   fit::callback<void(uint16_t, std::span<vring_desc>)> mutate_next_chain_;
 
   // The status returned for any operations.
   uint8_t status_ = VIRTIO_BLK_S_OK;
+  uint64_t features_ = kDefaultFeatures;
+  std::atomic<uint64_t> acked_features_ = 0;
+  std::vector<SubmittedRequest> submitted_requests_;
 };
 
 class TestBlockDriver : public virtio::BlockDriver {
  public:
   // Modify to configure the behaviour of this test driver.
   static uint8_t backend_status_;
+  static uint64_t backend_features_;
 
   explicit TestBlockDriver() : BlockDriver() {}
 
@@ -258,6 +320,7 @@ class TestBlockDriver : public virtio::BlockDriver {
     }
     auto backend = std::make_unique<FakeBackendForBlock>(bti.get());
     backend->set_status(backend_status_);
+    backend->set_features(backend_features_);
     backend_ = backend.get();
 
     return zx::ok(
@@ -269,6 +332,7 @@ class TestBlockDriver : public virtio::BlockDriver {
 };
 
 uint8_t TestBlockDriver::backend_status_;
+uint64_t TestBlockDriver::backend_features_ = kDefaultFeatures;
 std::atomic<uint64_t> FakeBackendForBlock::last_data_offset_ = 0;
 
 class TestConfig final {
@@ -280,20 +344,29 @@ class TestConfig final {
 // Provides control primitives for tests that issue IO requests to the device.
 class BlockDriverTest : public ::testing::Test {
  public:
-  void StartDriver(uint8_t status = VIRTIO_BLK_S_OK) {
+  void StartDriver(uint8_t status = VIRTIO_BLK_S_OK, uint64_t features = kDefaultFeatures) {
     zx::event token;
     ASSERT_OK(zx::event::create(0, &token));
-    StartDriverWithNodeToken(std::move(token), status);
+    StartDriverWithNodeToken(std::move(token), status, features);
   }
-  void StartDriverWithNodeToken(zx::event node_token, uint8_t status = VIRTIO_BLK_S_OK) {
+  void StartDriverWithNodeToken(zx::event node_token, uint8_t status = VIRTIO_BLK_S_OK,
+                                uint64_t features = kDefaultFeatures) {
+    driver_stopped_ = false;
     TestBlockDriver::backend_status_ = status;
+    TestBlockDriver::backend_features_ = features;
     zx::result<> result = driver_test().StartDriverWithCustomStartArgs(
         [&](fdf::DriverStartArgs& args) { args.node_token(std::move(node_token)); });
     ASSERT_EQ(ZX_OK, result.status_value());
   }
+  zx::result<> StopDriver() {
+    driver_stopped_ = true;
+    return driver_test().StopDriver();
+  }
   void TearDown() override {
-    zx::result<> result = driver_test().StopDriver();
-    ASSERT_EQ(ZX_OK, result.status_value());
+    if (!driver_stopped_) {
+      zx::result<> result = StopDriver();
+      ASSERT_EQ(ZX_OK, result.status_value());
+    }
   }
   fdf_testing::BackgroundDriverTest<TestConfig>& driver_test() { return driver_test_; }
 
@@ -378,6 +451,7 @@ class BlockDriverTest : public ::testing::Test {
 
  private:
   fdf_testing::BackgroundDriverTest<TestConfig> driver_test_;
+  bool driver_stopped_ = false;
 };
 
 TEST_F(BlockDriverTest, QueueOne) {
@@ -578,6 +652,17 @@ TEST_F(BlockDriverTest, BarriersOk) {
   };
 
   EXPECT_OK(client->FifoTransaction(requests, 1));
+
+  // Pre-barriers are simulated by block_server as a flush followed by a plain write.
+  EXPECT_FALSE(info.flags & fuchsia_storage_block::wire::DeviceFlag::kBarrierSupport);
+  std::vector<SubmittedRequest> submitted;
+  driver_test().RunInDriverContext(
+      [&](TestBlockDriver& driver) { submitted = driver.backend().submitted_requests(); });
+  ASSERT_EQ(submitted.size(), 2u);
+  EXPECT_EQ(submitted[0].type, uint32_t{VIRTIO_BLK_T_FLUSH});
+  EXPECT_EQ(submitted[0].sector, 0u);
+  EXPECT_EQ(submitted[1].type, uint32_t{VIRTIO_BLK_T_OUT});
+  EXPECT_EQ(submitted[1].sector, 0u);
 }
 
 TEST_F(BlockDriverTest, BarriersError) {
@@ -614,6 +699,175 @@ TEST_F(BlockDriverTest, BarriersError) {
   };
 
   ASSERT_EQ(ZX_ERR_IO, client->FifoTransaction(requests, 1));
+
+  // The write must not be submitted when the simulated pre-flush fails.
+  std::vector<SubmittedRequest> submitted;
+  driver_test().RunInDriverContext(
+      [&](TestBlockDriver& driver) { submitted = driver.backend().submitted_requests(); });
+  ASSERT_EQ(submitted.size(), 1u);
+  EXPECT_EQ(submitted[0].type, uint32_t{VIRTIO_BLK_T_FLUSH});
+  EXPECT_EQ(submitted[0].sector, 0u);
+}
+
+TEST_F(BlockDriverTest, FeatureNegotiationIgnoresLegacyBarrier) {
+  StartDriver(VIRTIO_BLK_S_OK, VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_DISCARD |
+                                   VIRTIO_BLK_F_BARRIER);
+
+  uint64_t acked = 0;
+  driver_test().RunInDriverContext(
+      [&](TestBlockDriver& driver) { acked = driver.backend().acked_features(); });
+  EXPECT_EQ(acked, VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_DISCARD);
+
+  zx::result client = CreateClient();
+  ASSERT_OK(client);
+  fuchsia_storage_block::wire::BlockInfo info;
+  ASSERT_OK(client.value()->BlockGetInfo(&info));
+  EXPECT_TRUE(info.flags & fuchsia_storage_block::wire::DeviceFlag::kTrimSupport);
+  EXPECT_FALSE(info.flags & fuchsia_storage_block::wire::DeviceFlag::kBarrierSupport);
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+  storage::Vmoid owned_vmoid;
+  ASSERT_OK(client.value()->BlockAttachVmo(vmo, &owned_vmoid));
+
+  BlockFifoRequest request = {
+      .command = {.opcode = BLOCK_OPCODE_WRITE, .flags = BLOCK_IO_FLAG_PRE_BARRIER},
+      .vmoid = owned_vmoid.TakeId(),
+      .length = 1,
+      .vmo_offset = 0,
+      .dev_offset = 0};
+  EXPECT_OK(client.value()->FifoTransaction(&request, 1));
+
+  std::vector<SubmittedRequest> submitted;
+  driver_test().RunInDriverContext(
+      [&](TestBlockDriver& driver) { submitted = driver.backend().submitted_requests(); });
+  ASSERT_EQ(submitted.size(), 2u);
+  EXPECT_EQ(submitted[0].type, uint32_t{VIRTIO_BLK_T_FLUSH});
+  EXPECT_EQ(submitted[0].sector, 0u);
+  EXPECT_EQ(submitted[1].type, uint32_t{VIRTIO_BLK_T_OUT});
+}
+
+TEST_F(BlockDriverTest, FlushWhenOffered) {
+  StartDriver(VIRTIO_BLK_S_OK, VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH);
+
+  uint64_t acked = 0;
+  driver_test().RunInDriverContext(
+      [&](TestBlockDriver& driver) { acked = driver.backend().acked_features(); });
+  EXPECT_EQ(acked, VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH);
+
+  zx::result client = CreateClient();
+  ASSERT_OK(client);
+
+  BlockFifoRequest request = {.command = {.opcode = BLOCK_OPCODE_FLUSH}};
+  EXPECT_OK(client.value()->FifoTransaction(&request, 1));
+
+  std::vector<SubmittedRequest> submitted;
+  driver_test().RunInDriverContext(
+      [&](TestBlockDriver& driver) { submitted = driver.backend().submitted_requests(); });
+  ASSERT_EQ(submitted.size(), 1u);
+  EXPECT_EQ(submitted[0].type, uint32_t{VIRTIO_BLK_T_FLUSH});
+  EXPECT_EQ(submitted[0].sector, 0u);
+}
+
+TEST_F(BlockDriverTest, FlushWhenNotOffered) {
+  StartDriver(VIRTIO_BLK_S_OK, VIRTIO_F_VERSION_1);
+
+  uint64_t acked = 0;
+  driver_test().RunInDriverContext(
+      [&](TestBlockDriver& driver) { acked = driver.backend().acked_features(); });
+  EXPECT_EQ(acked, VIRTIO_F_VERSION_1);
+
+  zx::result client = CreateClient();
+  ASSERT_OK(client);
+
+  BlockFifoRequest flush_req = {.command = {.opcode = BLOCK_OPCODE_FLUSH}};
+  EXPECT_OK(client.value()->FifoTransaction(&flush_req, 1));
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+  storage::Vmoid owned_vmoid;
+  ASSERT_OK(client.value()->BlockAttachVmo(vmo, &owned_vmoid));
+  vmoid_t vmoid = owned_vmoid.TakeId();
+
+  BlockFifoRequest requests[] = {
+      {.command = {.opcode = BLOCK_OPCODE_WRITE},
+       .vmoid = vmoid,
+       .length = 1,
+       .vmo_offset = 0,
+       .dev_offset = 0},
+      {.command = {.opcode = BLOCK_OPCODE_FLUSH}},
+      {.command = {.opcode = BLOCK_OPCODE_WRITE, .flags = BLOCK_IO_FLAG_PRE_BARRIER},
+       .vmoid = vmoid,
+       .length = 1,
+       .vmo_offset = 0,
+       .dev_offset = 1},
+  };
+  for (BlockFifoRequest& request : requests) {
+    EXPECT_OK(client.value()->FifoTransaction(&request, 1));
+  }
+
+  std::vector<SubmittedRequest> submitted;
+  driver_test().RunInDriverContext(
+      [&](TestBlockDriver& driver) { submitted = driver.backend().submitted_requests(); });
+  ASSERT_NO_FATAL_FAILURE(CheckInspectCounters({.write_ops = 2, .flush_ops = 3, .write_kib = 2}));
+  // Without VIRTIO_BLK_F_FLUSH, only the two write requests should be submitted.
+  ASSERT_EQ(submitted.size(), 2u);
+  EXPECT_EQ(submitted[0].type, uint32_t{VIRTIO_BLK_T_OUT});
+  EXPECT_EQ(submitted[0].sector, 0u);
+  EXPECT_EQ(submitted[1].type, uint32_t{VIRTIO_BLK_T_OUT});
+  EXPECT_EQ(submitted[1].sector, 1u);
+}
+
+TEST_F(BlockDriverTest, ShutdownWhileRequestWaitsForRequestSlot) {
+  StartDriver();
+
+  zx::result client = CreateClient();
+  ASSERT_OK(client);
+
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
+  storage::Vmoid owned_vmoid;
+  ASSERT_OK(client.value()->BlockAttachVmo(vmo, &owned_vmoid));
+  vmoid_t vmoid = owned_vmoid.TakeId();
+
+  // Hold the completion of every request slot the driver has.
+  sync_completion_t all_slots_in_flight;
+  driver_test().RunInDriverContext([&](TestBlockDriver& driver) {
+    driver.backend().HoldNextCompletions(kBlkReqCount, &all_slots_in_flight);
+  });
+
+  // Submit one more write than the driver has request slots. The device holds every
+  // completion, so the last write blocks in AllocateRequestContext() inside OnRequests().
+  // This exercises the shutdown path where Release() tears down BlockServer while a session
+  // thread still has to take block_server_lock_ to send an error reply.
+  zx_status_t io_status = ZX_ERR_INTERNAL;
+  std::thread io_thread([&] {
+    std::vector<BlockFifoRequest> requests(kBlkReqCount + 1,
+                                           BlockFifoRequest{
+                                               .command = {.opcode = BLOCK_OPCODE_WRITE},
+                                               .vmoid = vmoid,
+                                               .length = 1,
+                                               .vmo_offset = 0,
+                                               .dev_offset = 0,
+                                           });
+    io_status = client.value()->FifoTransaction(requests.data(), requests.size());
+  });
+
+  EXPECT_OK(sync_completion_wait(&all_slots_in_flight, ZX_TIME_INFINITE));
+
+  std::vector<SubmittedRequest> submitted;
+  driver_test().RunInDriverContext(
+      [&](TestBlockDriver& driver) { submitted = driver.backend().submitted_requests(); });
+  EXPECT_EQ(submitted.size(), kBlkReqCount);
+
+  // StopDriver() invokes BlockDriver::Stop() -> BlockDevice::Release(), which destroys
+  // backend_ and must complete without deadlocking on block_server_lock_ or txn_lock_.
+  zx::result<> stop_result = StopDriver();
+  io_thread.join();
+  ASSERT_OK(stop_result);
+
+  EXPECT_STATUS(io_status, ZX_ERR_IO_NOT_PRESENT);
+  ASSERT_NO_FATAL_FAILURE(CheckInspectCounters({}));
 }
 
 TEST_F(BlockDriverTest, NodeToken) {

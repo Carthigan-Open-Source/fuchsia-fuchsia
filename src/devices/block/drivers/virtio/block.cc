@@ -174,6 +174,17 @@ void BlockDevice::OnRequests(std::span<block_server::Request> requests) {
       }
       continue;
     }
+    if (request.operation.tag == block_server::Operation::Tag::Flush && !supports_flush_) {
+      // Without VIRTIO_BLK_F_FLUSH, the device completes a write only after the data is on
+      // non-volatile storage (writethrough), and the driver must not submit VIRTIO_BLK_T_FLUSH.
+      // A flush only covers writes that have already completed, so there is nothing to wait for.
+      flush_ops_.Add(1);
+      std::lock_guard lock(block_server_lock_);
+      if (block_server_) {
+        block_server_->SendReply(request.request_id, zx::ok());
+      }
+      continue;
+    }
     zx::result status = SubmitBlockServerRequest(request);
     if (status.is_error()) {
       fdf::warn("Failed to submit request: {}", status);
@@ -236,12 +247,12 @@ zx_status_t BlockDevice::Init() {
     supports_discard_ = true;
   }
 
-  if (features & VIRTIO_BLK_F_BARRIER) {
-    fdf::info("virtio device supports barriers");
-    supports_barriers_ = true;
+  if (features & VIRTIO_BLK_F_FLUSH) {
+    fdf::info("virtio device supports flush");
+    supports_flush_ = true;
   }
 
-  features &= (VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_DISCARD);
+  features &= (VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_DISCARD | VIRTIO_BLK_F_FLUSH);
   DriverFeaturesAck(features);
   if (zx_status_t status = DeviceStatusFeaturesOk(); status != ZX_OK) {
     fdf::error("Feature negotiation failed: {}", zx_status_get_string(status));
@@ -334,16 +345,38 @@ void BlockDevice::Release() {
   }
   txn_cond_.Broadcast();
 
-  // After `shutdown_ = true`, no more transactions will be created, but we need to clean up those
-  // which are already in-flight so we don't block shutdown.
+  // Virtio specification 3.3.1 Driver Requirements: Device Cleanup
+  // A driver MUST ensure a virtqueue isn’t live (by device reset) before removing exposed
+  // buffers.
+  //
+  // After `shutdown_ = true`, no thread uses `backend_`: QueueTxn() checks `shutdown_` under
+  // `txn_lock_` before it submits to the ring.
+  DeviceReset();
+
+  // Stop and join the IRQ thread while `block_server_` is still alive. A completion that is
+  // already in progress on the IRQ thread can then send its reply, and no completion can race
+  // with CleanUpPendingTxns() or with the destruction of `block_server_` below.
+  virtio::Device::Release();
+
+  // The device completes no more transactions, but we need to clean up those which are still
+  // in-flight so we don't block shutdown.
   CleanUpPendingTxns();
 
+  sync_completion_t block_server_shutdown;
+  bool wait_for_shutdown = false;
   {
-    std::lock_guard lock(block_server_lock_);
+    std::scoped_lock lock(block_server_lock_);
+    if (block_server_) {
+      wait_for_shutdown = true;
+      block_server_->DestroyAsync(
+          [&block_server_shutdown] { sync_completion_signal(&block_server_shutdown); });
+    }
+  }
+  if (wait_for_shutdown) {
+    sync_completion_wait(&block_server_shutdown, ZX_TIME_INFINITE);
+    std::scoped_lock lock(block_server_lock_);
     block_server_.reset();
   }
-
-  virtio::Device::Release();
 }
 
 bool BlockDevice::FreeDescChainLocked(uint16_t index) {
@@ -408,7 +441,7 @@ void BlockDevice::IrqRingUpdate() {
 
 void BlockDevice::IrqConfigChange() {}
 
-void BlockDevice::QueueTxn(block_txn_t* txn, RequestContext context) {
+zx::result<> BlockDevice::QueueTxn(block_txn_t* txn, RequestContext context) {
   ZX_DEBUG_ASSERT(txn);
 
   uint32_t type = VirtioRequestType(txn->operation);
@@ -420,13 +453,6 @@ void BlockDevice::QueueTxn(block_txn_t* txn, RequestContext context) {
   auto req = &blk_req_[txn->req_index];
   req->type = type;
   req->ioprio = 0;
-
-  if (txn->operation.tag == block_server::Operation::Tag::Write &&
-      txn->operation.write.options.flags.is_pre_barrier()) {
-    // The block server library should only send barriers down if we advertise support for them.
-    ZX_DEBUG_ASSERT(supports_barriers_);
-    req->type |= VIRTIO_BLK_T_BARRIER;
-  }
 
   if (req->type == VIRTIO_BLK_T_FLUSH) {
     req->sector = 0;
@@ -515,17 +541,33 @@ void BlockDevice::QueueTxn(block_txn_t* txn, RequestContext context) {
     virtio_dump_desc(desc);
   }
 
+  const size_t req_index = context.req_index();
   {
-    std::lock_guard<std::mutex> lock(watchdog_lock_);
-    blk_req_start_timestamps_[context.req_index()] = zx::clock::get_monotonic();
+    std::scoped_lock lock(watchdog_lock_);
+    blk_req_start_timestamps_[req_index] = zx::clock::get_monotonic();
   }
 
-  fbl::AutoLock lock(&txn_lock_);
-  list_add_tail(&pending_txn_list_, &txn->node);
-  vring_.SubmitChain(context.desc_index());
-  vring_.Kick();
-  fdf::trace("Submitted txn {} (desc {})", static_cast<const void*>(txn), context.desc_index());
-  context.Release();
+  bool is_shutdown = false;
+  {
+    fbl::AutoLock lock(&txn_lock_);
+    if (shutdown_) {
+      std::scoped_lock lock2(ring_lock_);
+      FreeRequestContext(context);
+      is_shutdown = true;
+    } else {
+      list_add_tail(&pending_txn_list_, &txn->node);
+      vring_.SubmitChain(context.desc_index());
+      vring_.Kick();
+      fdf::trace("Submitted txn {} (desc {})", static_cast<const void*>(txn), context.desc_index());
+      context.Release();
+    }
+  }
+  if (is_shutdown) {
+    std::scoped_lock lock(watchdog_lock_);
+    blk_req_start_timestamps_[req_index] = zx::time::infinite();
+    return zx::error(ZX_ERR_IO_NOT_PRESENT);
+  }
+  return zx::ok();
 }
 
 zx::result<zx_handle_t> BlockDevice::PinPages(zx_handle_t bti, zx_handle_t vmo,
@@ -572,6 +614,7 @@ zx::result<> BlockDevice::SubmitBlockServerRequest(const block_server::Request& 
       num_blocks = request.operation.trim.block_count;
       break;
     case block_server::Operation::Tag::Flush:
+      ZX_DEBUG_ASSERT(supports_flush_);
       break;
     case block_server::Operation::Tag::CloseVmo:
     case block_server::Operation::Tag::StartDecompressedRead:
@@ -603,7 +646,9 @@ zx::result<> BlockDevice::SubmitBlockServerRequest(const block_server::Request& 
     }
   }
 
-  QueueTxn(txn, std::move(*context));
+  if (zx::result result = QueueTxn(txn, std::move(*context)); result.is_error()) {
+    return result.take_error();
+  }
 
   // A flush operation should complete before any subsequent transactions. So, we wait
   // for all pending transactions (including the flush) to complete before continuing.
@@ -774,19 +819,22 @@ zx::result<> BlockDevice::FlushPendingTxns() {
 }
 
 void BlockDevice::CleanUpPendingTxns() {
-  // Virtio specification 3.3.1 Driver Requirements: Device Cleanup
-  // A driver MUST ensure a virtqueue isn’t live (by device reset) before removing exposed
-  // buffers.
-  DeviceReset();
+  // Release() has already reset the device and joined the IRQ thread, so nothing else completes
+  // transactions. Detach them under `txn_lock_` and complete them outside it, because
+  // CompleteTxn() takes `txn_lock_`.
+  list_node_t txns_to_clean = LIST_INITIAL_VALUE(txns_to_clean);
+  {
+    fbl::AutoLock lock(&txn_lock_);
+    block_txn_t* txn = nullptr;
+    block_txn_t* temp_entry = nullptr;
+    list_for_every_entry_safe (&pending_txn_list_, txn, temp_entry, block_txn_t, node) {
+      list_delete(&txn->node);
+      list_add_tail(&txns_to_clean, &txn->node);
+    }
+  }
   block_txn_t* txn = nullptr;
   block_txn_t* temp_entry = nullptr;
-  fbl::AutoLock lock(&txn_lock_);
-  list_for_every_entry_safe (&pending_txn_list_, txn, temp_entry, block_txn_t, node) {
-    FreeBlkReqLocked(txn->req_index);
-    if (txn->discard_req_index) {
-      FreeBlkReqLocked(*txn->discard_req_index);
-    }
-    list_delete(&txn->node);
+  list_for_every_entry_safe (&txns_to_clean, txn, temp_entry, block_txn_t, node) {
     CompleteTxn(txn, ZX_ERR_IO_NOT_PRESENT);
   }
 }
