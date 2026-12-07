@@ -3716,4 +3716,157 @@ TEST_F(BpfTestBase, SkbPullDataInvalidatesPacketPointers) {
   EXPECT_TRUE(fresh_reload_fd.is_valid());
 }
 
+TEST_F(BpfTestBase, AttrSizeAbovePageSizeReturnsE2Big) {
+  const size_t page_size = static_cast<size_t>(getpagesize());
+  std::vector<uint8_t> buf(page_size + 1, 0);
+
+  bpf_attr attr;
+  memset(&attr, 0, sizeof(attr));
+  attr.map_type = BPF_MAP_TYPE_ARRAY;
+  attr.key_size = sizeof(int);
+  attr.value_size = sizeof(int);
+  attr.max_entries = 1;
+  ASSERT_LT(sizeof(attr), page_size);
+  memcpy(buf.data(), &attr, sizeof(attr));
+
+  // Exactly PAGE_SIZE with zeroed tail bytes is accepted.
+  EXPECT_THAT(
+      fbl::unique_fd(static_cast<int>(syscall(__NR_bpf, BPF_MAP_CREATE, buf.data(), page_size)))
+          .get(),
+      SyscallSucceeds());
+
+  // Exceeding PAGE_SIZE must fail with E2BIG even when trailing bytes are zero or unmapped.
+  EXPECT_THAT(
+      fbl::unique_fd(static_cast<int>(syscall(__NR_bpf, BPF_MAP_CREATE, buf.data(), page_size + 1)))
+          .get(),
+      SyscallFailsWithErrno(E2BIG));
+  EXPECT_THAT(
+      fbl::unique_fd(static_cast<int>(syscall(__NR_bpf, BPF_MAP_CREATE, nullptr, page_size + 1)))
+          .get(),
+      SyscallFailsWithErrno(E2BIG));
+
+  // Non-zero trailing bytes anywhere up to PAGE_SIZE must fail with E2BIG.
+  buf[page_size - 1] = 1;
+  EXPECT_THAT(
+      fbl::unique_fd(static_cast<int>(syscall(__NR_bpf, BPF_MAP_CREATE, buf.data(), page_size)))
+          .get(),
+      SyscallFailsWithErrno(E2BIG));
+}
+
+// Exceeds Linux's 1,000,000-instruction privileged program limit.
+constexpr uint32_t kExcessiveInsnCnt = 1000001;
+
+TEST_F(BpfTestBase, ProgLoadChecksInsnCntBeforeCopy) {
+  bpf_attr attr;
+  memset(&attr, 0, sizeof(attr));
+  attr.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
+  attr.insns = 0;
+  attr.license = reinterpret_cast<uint64_t>("N/A");
+
+  // Zero instructions must fail with E2BIG.
+  attr.insn_cnt = 0;
+  EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(E2BIG));
+
+  // Excess instruction count must fail with E2BIG before reading insns (not EFAULT).
+  attr.insn_cnt = kExcessiveInsnCnt;
+  EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(E2BIG));
+}
+
+TEST_F(BpfTestBase, ProgLoadChecksCapabilitiesBeforeCopy) {
+  test_helper::ForkHelper fork_helper;
+  {
+    auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(/*disabled=*/true);
+    ASSERT_THAT(unpriv_bpf_disabled_sysctl, SyscallResultIsOk());
+
+    fork_helper.RunInForkedProcess([]() {
+      test_helper::DropAllCapabilities();
+
+      bpf_attr attr;
+      memset(&attr, 0, sizeof(attr));
+      attr.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
+      attr.insns = 0;
+      attr.license = reinterpret_cast<uint64_t>("N/A");
+
+      // `unprivileged_bpf_disabled` rejection must precede both the instruction count limit check
+      // and copying `insns` (returning EPERM rather than E2BIG or EFAULT).
+      attr.insn_cnt = 0;
+      EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EPERM));
+
+      attr.insn_cnt = 2;
+      EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EPERM));
+
+      attr.insn_cnt = kExcessiveInsnCnt;
+      EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EPERM));
+    });
+    ASSERT_TRUE(fork_helper.WaitForChildren());
+  }
+
+  // When unprivileged BPF is enabled, loading a privileged program type checks `insn_cnt` (E2BIG)
+  // before per-type capabilities (EPERM), and both before copying `insns` (EFAULT).
+  auto unpriv_bpf_enabled_sysctl = SetUnprivilegedBpfDisabled(/*disabled=*/false);
+  if (unpriv_bpf_enabled_sysctl.is_error() && unpriv_bpf_enabled_sysctl.error_value() == EPERM) {
+    if (test_helper::IsStarnix()) {
+      FAIL() << "/proc/sys/kernel/unprivileged_bpf_disabled should be writable on Starnix";
+    }
+    GTEST_SKIP() << "/proc/sys/kernel/unprivileged_bpf_disabled is locked to 1";
+  }
+  ASSERT_THAT(unpriv_bpf_enabled_sysctl, SyscallResultIsOk());
+
+  fork_helper.RunInForkedProcess([]() {
+    test_helper::DropAllCapabilities();
+
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.prog_type = BPF_PROG_TYPE_SCHED_CLS;
+    attr.insns = 0;
+    attr.license = reinterpret_cast<uint64_t>("N/A");
+
+    attr.insn_cnt = 0;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(E2BIG));
+
+    attr.insn_cnt = 2;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EPERM));
+
+    attr.insn_cnt = kExcessiveInsnCnt;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(E2BIG));
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+}
+
+TEST_F(BpfTestBase, ProgLoadChecksPerTypeCapabilitiesBeforeCopy) {
+  // Per-program-type capability checks (e.g., CAP_NET_ADMIN for SCHED_CLS) run after the
+  // instruction count check and before copying `insns`.
+  if (!test_helper::HasCapability(CAP_BPF)) {
+    if (test_helper::IsStarnix()) {
+      FAIL() << "CAP_BPF is required on Starnix";
+    }
+    GTEST_SKIP() << "Skipping per-type capability ordering check without CAP_BPF";
+  }
+
+  auto unpriv_bpf_disabled_sysctl = SetUnprivilegedBpfDisabled(/*disabled=*/true);
+  ASSERT_THAT(unpriv_bpf_disabled_sysctl, SyscallResultIsOk());
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([]() {
+    test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+    test_helper::UnsetCapabilityEffective(CAP_NET_ADMIN);
+
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.prog_type = BPF_PROG_TYPE_SCHED_CLS;
+    attr.insns = 0;
+    attr.license = reinterpret_cast<uint64_t>("N/A");
+
+    attr.insn_cnt = 0;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(E2BIG));
+
+    attr.insn_cnt = 2;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EPERM));
+
+    attr.insn_cnt = kExcessiveInsnCnt;
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(E2BIG));
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+}
+
 }  // namespace

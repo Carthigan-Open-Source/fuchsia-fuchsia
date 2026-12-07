@@ -13,6 +13,7 @@
 #include <syscall.h>
 
 #include <string>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -564,6 +565,25 @@ TEST(BpfPinAccessEnforcementTest, OpenModeEnforcesSelinuxMapPermissions) {
       EXPECT_THAT(map_freeze(fd.get()), SyscallSucceedsOrFailsWithErrno(tc.allow_write, EPERM));
     }));
   }
+}
+
+TEST(BpfAttrSizeTest, ExcessiveAttrSizeRejectedBeforeSelinux) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  const size_t page_size = static_cast<size_t>(getpagesize());
+  std::vector<uint8_t> buf(page_size + 1, 0);
+
+  EXPECT_TRUE(RunSubprocessAs(MakeLabel("none"), [&] {
+    EXPECT_THAT(fbl::unique_fd(
+                    static_cast<int>(syscall(__NR_bpf, BPF_MAP_CREATE, buf.data(), page_size + 1)))
+                    .get(),
+                SyscallFailsWithErrno(E2BIG));
+
+    buf[page_size - 1] = 1;
+    EXPECT_THAT(
+        fbl::unique_fd(static_cast<int>(syscall(__NR_bpf, BPF_MAP_CREATE, buf.data(), page_size)))
+            .get(),
+        SyscallFailsWithErrno(E2BIG));
+  }));
 }
 
 }  // namespace
