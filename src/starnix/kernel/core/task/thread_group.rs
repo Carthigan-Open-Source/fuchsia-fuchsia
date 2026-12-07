@@ -29,7 +29,7 @@ use macro_rules_attribute::apply;
 use starnix_lifecycle::{AtomicCounter, DropNotifier};
 use starnix_logging::{SyscallLogFilter, log_debug, log_info, log_warn, track_stub};
 use starnix_sync::{
-    LockDepMutex, LockDepRwLock, LockGuarded, TaskCredsLock, ThreadGroupLimits,
+    LockDepMutex, LockDepRwLock, LockGuarded, TaskCredsLock, TaskExecUpdateLock, ThreadGroupLimits,
     ThreadGroupMutableStateLock, ThreadGroupPendingSignalsLock, ThreadGroupPtraceesLock,
     allow_subclass,
 };
@@ -342,6 +342,14 @@ pub struct ThreadGroup {
     /// Serializes credential transitions that depend on whether the process is ptraced (such as
     /// `execve`) against `ptrace_attach`.
     pub(in crate::task) creds_lock: RwQueue<TaskCredsLock>,
+
+    /// Serializes `CurrentTask::mm_access()` against the atomic `mm` and credential publication
+    /// in `CurrentTask::finish_exec()` (matching Linux's `exec_update_lock`).
+    ///
+    /// Ordered below `TaskCredsLock` and recursive filesystem locks so
+    /// `FsNodeOps::create_file_ops()` (including `overlayfs` copy-up) can call `mm_access()`
+    /// without lock-order inversions or `execve()` re-entrancy hazards.
+    pub(in crate::task) exec_update_lock: LockDepRwLock<(), TaskExecUpdateLock>,
 
     /// The signals that are currently pending for this thread group.
     pub pending_signals: LockDepMutex<QueuedSignals, ThreadGroupPendingSignalsLock>,
@@ -688,6 +696,7 @@ impl ThreadGroup {
                 next_seccomp_filter_id: Default::default(),
                 ptracees: Default::default(),
                 creds_lock: Default::default(),
+                exec_update_lock: Default::default(),
                 lifecycle_state: LockGuarded::new(RcuBox::new(ThreadGroupLifecycleState::Running)),
                 stop_state: LockGuarded::new(AtomicStopState::new(StopState::Awake)),
                 pending_signals: Default::default(),

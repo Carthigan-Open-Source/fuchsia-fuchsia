@@ -2343,25 +2343,144 @@ TEST_P(ProcMmTest, ReadBeforeAfterExec) {
   // Wait for the child to indicate that it was forked.
   fork_ready.holder.hold();
 
-  // Check that file is not empty before exec.
-  std::string path = fxl::StringPrintf("/proc/%d/%s", child_pid, GetParam());
-  std::string initial_contents;
-  EXPECT_TRUE(files::ReadFileToString(path, &initial_contents));
-  EXPECT_THAT(initial_contents.size(), testing::Gt(0));
+  const std::string_view file_name = GetParam();
+  const size_t page_size = static_cast<size_t>(SAFE_SYSCALL(sysconf(_SC_PAGESIZE)));
+  const bool is_offset_indexed = (file_name == "pagemap" || file_name == "mem");
+  std::string path = fxl::StringPrintf("%s/%d/%s", proc_path().c_str(), child_pid, GetParam());
+  std::string tid_path =
+      fxl::StringPrintf("%s/%d/task/%d/%s", proc_path().c_str(), child_pid, child_pid, GetParam());
 
-  // Open the file, keeping it open until after exec.
+  auto find_readable_vaddr = [&] {
+    std::optional<uintptr_t> result;
+    std::string maps;
+    if (files::ReadFileToString(fxl::StringPrintf("%s/%d/maps", proc_path().c_str(), child_pid),
+                                &maps)) {
+      if (std::optional<test_helper::MemoryMapping> mapping = test_helper::find_memory_mapping(
+              [](const test_helper::MemoryMapping& m) {
+                return m.perms.starts_with('r') && m.pathname.starts_with('/');
+              },
+              maps)) {
+        result = mapping->start;
+      }
+    }
+    return result;
+  };
+
+  auto read_offset_indexed = [&](int target_fd, uintptr_t vaddr,
+                                 std::string* out) -> testing::AssertionResult {
+    const off_t offset = file_name == "pagemap"
+                             ? static_cast<off_t>((vaddr / page_size) * sizeof(uint64_t))
+                             : static_cast<off_t>(vaddr);
+    const size_t read_len = file_name == "pagemap" ? sizeof(uint64_t) : 4u;
+    std::string buf(read_len, '\0');
+    ssize_t n = HANDLE_EINTR(pread(target_fd, buf.data(), buf.size(), offset));
+    if (n < 0) {
+      return testing::AssertionFailure() << "pread failed: " << strerror(errno);
+    }
+    buf.resize(static_cast<size_t>(n));
+    *out = std::move(buf);
+    return testing::AssertionSuccess();
+  };
+
+  uintptr_t pre_vaddr = 0;
+  if (is_offset_indexed) {
+    std::optional<uintptr_t> vaddr = find_readable_vaddr();
+    ASSERT_TRUE(vaddr.has_value());
+    pre_vaddr = *vaddr;
+  }
+
+  // Open handles before exec:
+  // - `fd`: unread until after exec.
+  // - `reread_fd`: read before exec, then rewound/re-read after exec.
+  // - `tid_fd`: `/proc/<pid>/task/<tid>/<file>` kept open across exec.
   fbl::unique_fd fd(SAFE_SYSCALL(open(path.c_str(), O_RDONLY)));
   ASSERT_TRUE(fd.is_valid());
+
+  fbl::unique_fd reread_fd(SAFE_SYSCALL(open(path.c_str(), O_RDONLY)));
+  ASSERT_TRUE(reread_fd.is_valid());
+  std::string pre_reread_contents;
+  if (is_offset_indexed) {
+    ASSERT_TRUE(read_offset_indexed(reread_fd.get(), pre_vaddr, &pre_reread_contents));
+  } else {
+    ASSERT_TRUE(files::ReadFileDescriptorToString(reread_fd.get(), &pre_reread_contents));
+  }
+  ASSERT_THAT(pre_reread_contents.size(), testing::Gt(0u));
+
+  fbl::unique_fd tid_fd(SAFE_SYSCALL(open(tid_path.c_str(), O_RDONLY)));
+  ASSERT_TRUE(tid_fd.is_valid());
 
   // Trigger the exec and wait for the child to indicate that it's ready.
   exec_ready.poker.poke();
   test_helper::Rendezvous child_ready = test_helper::MakeRendezvous(std::move(child_stdout));
   child_ready.holder.hold();
 
-  // Check that the existing file descriptor is empty.
-  char buf[1];
-  EXPECT_EQ(read(fd.get(), buf, sizeof buf), 0);
+  uintptr_t post_vaddr = 0;
+  if (is_offset_indexed) {
+    std::optional<uintptr_t> vaddr = find_readable_vaddr();
+    ASSERT_TRUE(vaddr.has_value());
+    post_vaddr = *vaddr;
+  }
+
+  // Verify that a freshly opened FD sees the new post-exec address space.
+  fbl::unique_fd post_fd(SAFE_SYSCALL(open(path.c_str(), O_RDONLY)));
+  ASSERT_TRUE(post_fd.is_valid());
+  std::string post_exec_contents;
+  if (is_offset_indexed) {
+    ASSERT_TRUE(read_offset_indexed(post_fd.get(), post_vaddr, &post_exec_contents));
+  } else {
+    ASSERT_TRUE(files::ReadFileDescriptorToString(post_fd.get(), &post_exec_contents));
+  }
+  ASSERT_THAT(post_exec_contents.size(), testing::Gt(0u));
+  post_fd.reset();
+
+  auto check_pre_exec_fd = [&](int pre_fd) -> testing::AssertionResult {
+    if (file_name == "smaps_rollup") {
+      char buf[16];
+      ssize_t n = HANDLE_EINTR(read(pre_fd, buf, sizeof(buf)));
+      if (n != -1 || errno != ESRCH) {
+        return testing::AssertionFailure()
+               << "expected ESRCH reading pre-exec smaps_rollup after execve, got n=" << n
+               << " errno=" << errno << " (" << strerror(errno) << ")";
+      }
+      return testing::AssertionSuccess();
+    }
+    if (is_offset_indexed) {
+      for (uintptr_t vaddr : {pre_vaddr, post_vaddr}) {
+        std::string contents;
+        testing::AssertionResult res = read_offset_indexed(pre_fd, vaddr, &contents);
+        if (!res) {
+          return res;
+        }
+        if (!contents.empty()) {
+          return testing::AssertionFailure()
+                 << "expected EOF reading pre-exec " << file_name << " at vaddr=0x" << std::hex
+                 << vaddr << " after execve, got " << std::dec << contents.size() << " bytes";
+        }
+      }
+      return testing::AssertionSuccess();
+    }
+    std::string contents;
+    if (!files::ReadFileDescriptorToString(pre_fd, &contents)) {
+      return testing::AssertionFailure()
+             << "ReadFileDescriptorToString failed: " << strerror(errno);
+    }
+    if (!contents.empty()) {
+      return testing::AssertionFailure()
+             << "expected EOF after execve, got " << contents.size() << " bytes";
+    }
+    return testing::AssertionSuccess();
+  };
+
+  EXPECT_TRUE(check_pre_exec_fd(fd.get()));
+  if (!is_offset_indexed) {
+    ASSERT_THAT(lseek(reread_fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+  }
+  EXPECT_TRUE(check_pre_exec_fd(reread_fd.get()));
+  EXPECT_TRUE(check_pre_exec_fd(tid_fd.get()));
+
   fd.reset();
+  reread_fd.reset();
+  tid_fd.reset();
 
   // Let the child exit.
   test_helper::Rendezvous child_exit = test_helper::MakeRendezvous(std::move(child_stdin));
@@ -2370,7 +2489,8 @@ TEST_P(ProcMmTest, ReadBeforeAfterExec) {
   ASSERT_TRUE(fork_helper.WaitForChildren());
 }
 
-INSTANTIATE_TEST_SUITE_P(ProcMmTest, ProcMmTest, ::testing::Values("maps", "smaps"),
+INSTANTIATE_TEST_SUITE_P(ProcMmTest, ProcMmTest,
+                         ::testing::Values("maps", "smaps", "smaps_rollup", "pagemap", "mem"),
                          [](const auto& info) { return info.param; });
 
 struct ProcfsAccessParam {

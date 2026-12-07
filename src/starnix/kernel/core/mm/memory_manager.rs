@@ -16,7 +16,7 @@ use crate::security;
 use crate::signals::{SignalDetail, SignalInfo};
 use crate::task::{
     CurrentTask, ExceptionResult, Kernel, PageFaultExceptionReport, Task,
-    confirm_fs_syscall_trace_if,
+    confirm_fs_syscall_trace_if, register_delayed_call,
 };
 use crate::vfs::aio::AioContext;
 use crate::vfs::{FileHandle, FsString, NamespaceNode};
@@ -5163,6 +5163,11 @@ pub struct MemoryManager {
     /// Fast-path flag set whenever an [`AioContext`] is mapped into this address space so non-AIO
     /// processes skip acquiring `state.write()` during exit.
     has_aio_contexts: LockGuarded<AtomicBool, MemoryManagerState>,
+
+    /// Set by [`Self::exec_internal`] once this address space has been torn down (its `user_vmar`
+    /// destroyed and mappings removed), so [`Self::upgrade_live`] and [`CurrentTask::mm_access`]
+    /// ignore it even while [`ExecOldMappings`] retains an `Arc<MemoryManager>`.
+    torn_down: LockGuarded<AtomicBool, MemoryManagerState>,
 }
 
 /// Holds the previous address space's mappings and [`MemoryManager`] across `exec` so the caller
@@ -5430,6 +5435,7 @@ impl MemoryManager {
             has_lazy_mappings,
             active_users: AtomicUsize::new(0),
             has_aio_contexts: LockGuarded::new(AtomicBool::new(false)),
+            torn_down: LockGuarded::new(AtomicBool::new(false)),
         }))
     }
 
@@ -5813,10 +5819,37 @@ impl MemoryManager {
             has_lazy_mappings,
             active_users: AtomicUsize::new(0),
             has_aio_contexts: LockGuarded::new(AtomicBool::new(has_aio_contexts)),
+            torn_down: LockGuarded::new(AtomicBool::new(false)),
         });
         target.membarrier_registrations.inherit_from(&source_mm.membarrier_registrations);
 
         Ok(target)
+    }
+
+    /// Returns `true` if this address space has been torn down (for example by `execve()`).
+    pub fn is_torn_down(&self) -> bool {
+        self.torn_down.load(Ordering::Acquire)
+    }
+
+    /// Returns `Some(self)` unless this [`MemoryManager`] has already been torn down.
+    ///
+    /// If torn down, defers dropping `self` via [`register_delayed_call`] so callers holding locks
+    /// never drop the final `Arc<MemoryManager>` synchronously.
+    pub fn into_live(self: Arc<Self>) -> Option<Arc<Self>> {
+        if self.is_torn_down() {
+            register_delayed_call(move |_| drop(self));
+            return None;
+        }
+        Some(self)
+    }
+
+    /// Upgrades `mm` unless the [`MemoryManager`] has already been dropped or torn down.
+    ///
+    /// If `mm` upgrades to a torn-down [`MemoryManager`], its strong reference drop is deferred
+    /// via [`register_delayed_call`] so callers holding locks never drop the final
+    /// `Arc<MemoryManager>` synchronously.
+    pub fn upgrade_live(mm: &Weak<Self>) -> Option<Arc<Self>> {
+        mm.upgrade().and_then(Self::into_live)
     }
 
     /// Returns the replacement `MemoryManager` to be used by the `exec()`ing task.
@@ -5852,6 +5885,8 @@ impl MemoryManager {
         //
         // 1. All `mappings` are removed, so that remote `MemoryAccessor` calls will fail.
         // 2. The `user_vmar` is `destroy()`ed to free-up the user address-space.
+        // 3. `old_mm` is marked torn down so `MemoryManager::upgrade_live()` and
+        //    `CurrentTask::mm_access()` ignore it even while `old_mappings_out` retains an `Arc`.
         //
         // Once these steps are complete the caller can drop `old_mappings_out` at `Unlocked`.
         if let Some(old_mm) = old_mm {
@@ -5868,6 +5903,7 @@ impl MemoryManager {
                         .map_err(|status| from_status_like_fdio!(status))?
                 }
 
+                old_mm.torn_down.write(&state).store(true, Ordering::Release);
                 old_mm.has_aio_contexts.write(&state).store(false, Ordering::Release);
                 std::mem::replace(&mut state.mappings, Default::default())
             };

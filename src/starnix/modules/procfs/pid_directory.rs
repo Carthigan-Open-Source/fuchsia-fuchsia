@@ -9,7 +9,9 @@ use starnix_core::mm::{
     ProcPagemapFile, ProcSmapsFile, ProcSmapsRollupFile, StatsCacheMode,
 };
 use starnix_core::security;
-use starnix_core::task::{CurrentTask, Pid, Task, TaskContainer, TaskEntryScope, path_from_root};
+use starnix_core::task::{
+    CurrentTask, Pid, Task, TaskContainer, TaskEntryScope, path_from_root, register_delayed_call,
+};
 use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
 use starnix_core::vfs::pseudo::dynamic_file::{DynamicFile, DynamicFileBuf, DynamicFileSource};
 use starnix_core::vfs::pseudo::simple_file::{
@@ -337,11 +339,9 @@ impl FsNodeOps for TaskDirectoryNode {
             b"limits" => Box::new(LimitsFile::new_node(target)),
             b"maps" => {
                 let target_for_file = target.clone();
-                Box::new(PtraceCheckedNode::new_node(
-                    target,
-                    PTRACE_MODE_READ_FSCREDS,
-                    move |task| Ok(ProcMapsFile::new(task, target_for_file.clone())),
-                ))
+                Box::new(PtraceCheckedNode::new_node(target, PTRACE_MODE_READ_FSCREDS, move |mm| {
+                    ProcMapsFile::new(mm, target_for_file.clone())
+                }))
             }
             b"mem" => Box::new(MemFile::new_node(target)),
             b"root" => Box::new(TaskSymlinkNode::new(target, TaskSymlinkKind::Root)),
@@ -355,19 +355,15 @@ impl FsNodeOps for TaskDirectoryNode {
             )),
             b"smaps" => {
                 let target_for_file = target.clone();
-                Box::new(PtraceCheckedNode::new_node(
-                    target,
-                    PTRACE_MODE_READ_FSCREDS,
-                    move |task| Ok(ProcSmapsFile::new(task, target_for_file.clone())),
-                ))
+                Box::new(PtraceCheckedNode::new_node(target, PTRACE_MODE_READ_FSCREDS, move |mm| {
+                    ProcSmapsFile::new(mm, target_for_file.clone())
+                }))
             }
             b"smaps_rollup" => {
                 let target_for_file = target.clone();
-                Box::new(PtraceCheckedNode::new_node(
-                    target,
-                    PTRACE_MODE_READ_FSCREDS,
-                    move |task| Ok(ProcSmapsRollupFile::new(task, target_for_file.clone())),
-                ))
+                Box::new(PtraceCheckedNode::new_node(target, PTRACE_MODE_READ_FSCREDS, move |mm| {
+                    ProcSmapsRollupFile::new(mm, target_for_file.clone())
+                }))
             }
             b"stat" => Box::new(StatFile::new_node(target)),
             b"statm" => Box::new(StatmFile::new_node(target)),
@@ -389,7 +385,7 @@ impl FsNodeOps for TaskDirectoryNode {
             b"pagemap" => Box::new(PtraceCheckedNode::new_node_with_current_task(
                 target,
                 PTRACE_MODE_READ_FSCREDS,
-                |current_task, task| Ok(ProcPagemapFile::new(current_task, &task)),
+                |current_task, mm| ProcPagemapFile::new(current_task, mm),
             )),
             b"personality" => Box::new(PersonalityFile::new_node(target)),
             b"task" => Box::new(TaskListDirectory::new_node(target.pid)),
@@ -1489,10 +1485,10 @@ impl PtraceCheckedNode {
         create_ops: F,
     ) -> impl FsNodeOps
     where
-        F: Fn(Arc<Task>) -> Result<O, Errno> + Send + Sync + 'static,
+        F: Fn(Weak<MemoryManager>) -> O + Send + Sync + 'static,
         O: FileOps,
     {
-        Self::new_node_with_current_task(target, mode, move |_current_task, task| create_ops(task))
+        Self::new_node_with_current_task(target, mode, move |_current_task, mm| create_ops(mm))
     }
 
     pub fn new_node_with_current_task<F, O>(
@@ -1501,16 +1497,17 @@ impl PtraceCheckedNode {
         create_ops: F,
     ) -> impl FsNodeOps
     where
-        F: Fn(&CurrentTask, Arc<Task>) -> Result<O, Errno> + Send + Sync + 'static,
+        F: Fn(&CurrentTask, Weak<MemoryManager>) -> O + Send + Sync + 'static,
         O: FileOps,
     {
         SimpleFileNode::new(move |current_task: &CurrentTask| {
             let task = target.get_task()?;
-            // proc-pid nodes for kthreads do not require ptrace access checks.
-            if task.mm().is_ok() || !task.is_running() {
-                current_task.check_ptrace_access_mode(mode, &task).map_err(|_| errno!(EACCES))?;
+            let mm = current_task.mm_access(mode, &task)?;
+            let weak_mm = mm.as_ref().map(Arc::downgrade).unwrap_or_default();
+            if let Some(mm) = mm {
+                register_delayed_call(move |_| drop(mm));
             }
-            create_ops(current_task, task)
+            Ok(create_ops(current_task, weak_mm))
         })
     }
 }
@@ -1524,7 +1521,7 @@ impl EnvironFile {
     pub fn new_node(target: TaskContainer) -> impl FsNodeOps {
         let target_for_file = target.clone();
         PtraceCheckedNode::new_node(target, PTRACE_MODE_READ_FSCREDS, move |_| {
-            Ok(DynamicFile::new(Self { target: target_for_file.clone() }))
+            DynamicFile::new(Self { target: target_for_file.clone() })
         })
     }
 }
@@ -1556,7 +1553,7 @@ impl AuxvFile {
     pub fn new_node(target: TaskContainer) -> impl FsNodeOps {
         let target_for_file = target.clone();
         PtraceCheckedNode::new_node(target, PTRACE_MODE_READ_FSCREDS, move |_| {
-            Ok(DynamicFile::new(Self { target: target_for_file.clone() }))
+            DynamicFile::new(Self { target: target_for_file.clone() })
         })
     }
 }
@@ -1704,9 +1701,9 @@ pub struct MemFile {
 impl MemFile {
     pub fn new_node(target: TaskContainer) -> impl FsNodeOps {
         let target_for_file = target.clone();
-        PtraceCheckedNode::new_node(target, PTRACE_MODE_ATTACH_FSCREDS, move |task| {
-            let mm = task.mm().ok().as_ref().map(Arc::downgrade).unwrap_or_default();
-            Ok(Self { mm, target: target_for_file.clone() })
+        PtraceCheckedNode::new_node(target, PTRACE_MODE_ATTACH_FSCREDS, move |mm| Self {
+            mm,
+            target: target_for_file.clone(),
         })
     }
 }
@@ -1738,17 +1735,21 @@ impl FileOps for MemFile {
         let Ok(_task) = self.target.get_task() else {
             return Ok(0);
         };
-        let Some(mm) = self.mm.upgrade() else {
+        let Some(mm) = MemoryManager::upgrade_live(&self.mm) else {
             return Ok(0);
         };
         let mut addr = UserAddress::from(offset as u64);
         data.write_each(&mut |bytes| {
-            let read_bytes = if current_task.has_same_address_space(Some(&mm)) {
+            let read_result = if current_task.has_same_address_space(Some(&mm)) {
                 current_task.read_memory_partial(addr, bytes)
             } else {
                 mm.syscall_read_memory_partial(addr, bytes)
-            }
-            .map_err(|_| errno!(EIO))?;
+            };
+            let read_bytes = match read_result {
+                Ok(read_bytes) => read_bytes,
+                Err(_) if mm.is_torn_down() => return Ok(0),
+                Err(_) => return error!(EIO),
+            };
             let actual = read_bytes.len();
             addr = (addr + actual)?;
             Ok(actual)
@@ -1765,18 +1766,22 @@ impl FileOps for MemFile {
         let Ok(_task) = self.target.get_task() else {
             return Ok(0);
         };
-        let Some(mm) = self.mm.upgrade() else {
+        let Some(mm) = MemoryManager::upgrade_live(&self.mm) else {
             return Ok(0);
         };
         let addr = UserAddress::from(offset as u64);
         let mut written = 0;
         let result = data.peek_each(&mut |bytes| {
-            let actual = if current_task.has_same_address_space(Some(&mm)) {
+            let write_result = if current_task.has_same_address_space(Some(&mm)) {
                 current_task.write_memory_partial((addr + written)?, bytes)
             } else {
                 mm.syscall_write_memory_partial((addr + written)?, bytes)
-            }
-            .map_err(|_| errno!(EIO))?;
+            };
+            let actual = match write_result {
+                Ok(actual) => actual,
+                Err(_) if mm.is_torn_down() => return Ok(0),
+                Err(_) => return error!(EIO),
+            };
             written += actual;
             Ok(actual)
         });
@@ -2349,20 +2354,26 @@ mod tests {
     };
     use assert_matches::assert_matches;
     use starnix_core::device::terminal::{TerminalSide, TtyState};
-    use starnix_core::mm::DumpPolicy;
+    use starnix_core::mm::{DesiredAddress, DumpPolicy, MappingOptions, ProtectionFlags};
     use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use starnix_core::task::{ExitStatus, KernelFeatures, TaskStateCode};
     use starnix_core::testing::{
         anon_test_file, create_task, map_memory_anywhere, spawn_kernel_and_run,
         spawn_kernel_with_features_and_run,
     };
+    use starnix_core::vfs::aio::AioContext;
     use starnix_core::vfs::fs_args::MountParams;
     use starnix_core::vfs::{
-        AccessCheck, FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, VecOutputBuffer,
+        AccessCheck, FileSystemOptions, LookupContext, NamespaceNode, SymlinkMode, VecInputBuffer,
+        VecOutputBuffer, new_memfd,
+    };
+    use starnix_sync::{
+        DirEntryChildrenRecursiveLevel, FsNodeInfoRecursiveLevel, LockDepRwLock, OverlayFsStateLock,
     };
     use starnix_types::ownership::Releasable;
     use starnix_uapi::auth::{CAP_DAC_OVERRIDE, Credentials};
     use starnix_uapi::mount_flags::FileSystemFlags;
+    use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::signals::SIGCHLD;
     use starnix_uapi::{CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, SIG_IGN, gid_t, sigaction_t, uid_t};
     use test_case::test_case;
@@ -4134,6 +4145,242 @@ mod tests {
                 );
             },
         )
+        .await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum CallerLock {
+        TaskCreds,
+        OverlayFsState,
+        DirEntryChildrenRecursive,
+        FsNodeInfoRecursive,
+    }
+
+    fn with_caller_lock<R>(
+        current_task: &CurrentTask,
+        lock: CallerLock,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        match lock {
+            CallerLock::TaskCreds => {
+                let _guard = current_task.write_creds().expect("write current creds");
+                f()
+            }
+            CallerLock::OverlayFsState => {
+                let lock = LockDepRwLock::<(), OverlayFsStateLock>::new(());
+                let _guard = lock.write();
+                f()
+            }
+            CallerLock::DirEntryChildrenRecursive => {
+                let lock = LockDepRwLock::<(), DirEntryChildrenRecursiveLevel>::new(());
+                let _guard = lock.write();
+                f()
+            }
+            CallerLock::FsNodeInfoRecursive => {
+                let lock = LockDepRwLock::<(), FsNodeInfoRecursiveLevel>::new(());
+                let _guard = lock.write();
+                f()
+            }
+        }
+    }
+
+    #[test_case(CallerLock::TaskCreds)]
+    #[test_case(CallerLock::OverlayFsState)]
+    #[test_case(CallerLock::DirEntryChildrenRecursive)]
+    #[test_case(CallerLock::FsNodeInfoRecursive)]
+    #[::fuchsia::test]
+    async fn test_ptrace_checked_node_defers_mm_drop(caller_lock: CallerLock) {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let (info_tx, info_rx) = std::sync::mpsc::channel();
+            let (exit_tx, exit_rx) = std::sync::mpsc::channel::<()>();
+            let (exited_tx, exited_rx) = std::sync::mpsc::channel::<()>();
+            let (target_thread, target_req) = SpawnRequestBuilder::new()
+                .with_sync_closure(move |helper: &CurrentTask| {
+                    let target = create_task(&helper.kernel(), "ptrace_defer_target");
+                    let mapped_file = new_memfd(
+                        &target,
+                        b"ptrace_defer_memfd".into(),
+                        SealFlags::empty(),
+                        OpenFlags::RDWR,
+                    )
+                    .expect("new_memfd");
+                    mapped_file.ftruncate(&target, *PAGE_SIZE).expect("ftruncate");
+                    mapped_file
+                        .mmap(
+                            &target,
+                            DesiredAddress::Any,
+                            0,
+                            *PAGE_SIZE as usize,
+                            ProtectionFlags::READ,
+                            MappingOptions::SHARED,
+                        )
+                        .expect("mmap");
+                    std::mem::drop(mapped_file);
+                    AioContext::create(&target, 16).expect("create aio context");
+                    let target_pid = target.get_pid();
+                    let weak_mm = Arc::downgrade(target.mm().unwrap());
+                    info_tx.send((target_pid, weak_mm)).expect("send target info");
+                    exit_rx.recv().expect("wait for exit signal");
+                    std::mem::drop(target);
+                    exited_tx.send(()).expect("signal target exited");
+                })
+                .build_with_async_result();
+            current_task.kernel().kthreads.spawner().spawn_from_request(target_req);
+
+            let (target_pid, weak_mm) = info_rx.recv().expect("recv target info");
+            let maps_node = lookup_no_follow(current_task, &format!("/proc/{target_pid}/maps"))
+                .expect("lookup maps");
+
+            let maps_file = with_caller_lock(current_task, caller_lock, || {
+                let file = maps_node
+                    .entry
+                    .open_anonymous(current_task, OpenFlags::RDONLY)
+                    .expect("open maps under held caller lock");
+                // Have the target exit on its thread while we still hold the caller lock.
+                exit_tx.send(()).expect("signal target exit");
+                exited_rx.recv().expect("wait for target exit");
+                assert_eq!(
+                    weak_mm.strong_count(),
+                    1,
+                    "PtraceCheckedNode must defer dropping Arc<MemoryManager> until Unlocked"
+                );
+                file
+            });
+            target_thread.await.expect("join target thread");
+            assert!(
+                weak_mm.upgrade().is_some(),
+                "deferred drop should keep MemoryManager alive until trigger_delayed_releaser"
+            );
+
+            current_task.trigger_delayed_releaser();
+            assert!(weak_mm.upgrade().is_none());
+
+            let mut buf = VecOutputBuffer::new(4096);
+            let bytes = maps_file.read(current_task, &mut buf).expect("read maps after exit");
+            assert_eq!(bytes, 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_procfs_mm_files_ignore_torn_down_mm() {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let mut child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let child_pid = child.get_pid();
+            let addr = map_memory_anywhere(&child, *PAGE_SIZE);
+            child.mm().expect("child mm").write_memory(addr, b"hello").expect("write child memory");
+            let old_weak_mm = Arc::downgrade(child.mm().expect("child mm"));
+            let pagemap_offset = (addr.ptr() / (*PAGE_SIZE as usize)) * std::mem::size_of::<u64>();
+
+            let open_entry = |name: &str, flags: OpenFlags| {
+                current_task
+                    .open_file(format!("/proc/{child_pid}/{name}").as_str().into(), flags)
+                    .expect("open proc entry")
+            };
+
+            let maps_fd = open_entry("maps", OpenFlags::RDONLY);
+            let smaps_fd = open_entry("smaps", OpenFlags::RDONLY);
+            let smaps_rollup_fd = open_entry("smaps_rollup", OpenFlags::RDONLY);
+            let pagemap_fd = open_entry("pagemap", OpenFlags::RDONLY);
+            let mem_fd = open_entry("mem", OpenFlags::RDWR);
+
+            // Confirm pre-exec pagemap and mem reads observe the mapped page.
+            let mut pre_pagemap = VecOutputBuffer::new(std::mem::size_of::<u64>());
+            assert_eq!(
+                pagemap_fd
+                    .read_at(current_task, pagemap_offset, &mut pre_pagemap)
+                    .expect("pre-exec pagemap read"),
+                std::mem::size_of::<u64>()
+            );
+            assert_ne!(u64::from_ne_bytes(pre_pagemap.data().try_into().unwrap()), 0);
+            let mut pre_mem = VecOutputBuffer::new(5);
+            assert_eq!(
+                mem_fd.read_at(current_task, addr.ptr(), &mut pre_mem).expect("pre-exec mem read"),
+                5
+            );
+            assert_eq!(pre_mem.data(), b"hello");
+            // Unmapped reads/writes on a live `mm` still return `EIO`.
+            let mut unmapped_read = VecOutputBuffer::new(5);
+            assert_eq!(mem_fd.read_at(current_task, 0, &mut unmapped_read), error!(EIO));
+            let mut unmapped_write = VecInputBuffer::new(b"world");
+            assert_eq!(mem_fd.write_at(current_task, 0, &mut unmapped_write), error!(EIO));
+
+            // Tear down `old_mm` via `MemoryManager::exec()` while keeping `old_mappings` alive
+            // and before swapping `child`'s `running_state.mm`.
+            let exe_node = child.lookup_path_from_root("/".into()).expect("lookup root");
+            let mut old_mappings = None;
+            let new_mm = MemoryManager::exec(
+                child.thread_group().root_vmar.unowned(),
+                child.mm().ok().cloned(),
+                exe_node,
+                &mut old_mappings,
+            )
+            .expect("MemoryManager::exec");
+            assert!(old_mappings.is_some());
+            assert!(old_weak_mm.upgrade().is_some_and(|mm| mm.is_torn_down()));
+
+            // Pre-exec FDs must ignore the torn-down `old_mm` even while `old_mappings` keeps it
+            // alive: `maps`/`smaps`/`pagemap`/`mem` return EOF (`Ok(0)`) instead of zero-filled
+            // entries or `EIO`, and `smaps_rollup` returns `ESRCH` instead of zeroed stats.
+            let mut buf = VecOutputBuffer::new(4096);
+            assert_eq!(maps_fd.read(current_task, &mut buf).expect("maps read"), 0);
+            assert_eq!(smaps_fd.read(current_task, &mut buf).expect("smaps read"), 0);
+            assert_eq!(smaps_rollup_fd.read(current_task, &mut buf), error!(ESRCH));
+
+            let mut pagemap_buf = VecOutputBuffer::new(std::mem::size_of::<u64>());
+            assert_eq!(
+                pagemap_fd
+                    .read_at(current_task, pagemap_offset, &mut pagemap_buf)
+                    .expect("single-page pagemap read on torn-down mm"),
+                0
+            );
+            let mut multi_pagemap_buf = VecOutputBuffer::new(2 * std::mem::size_of::<u64>());
+            assert_eq!(
+                pagemap_fd
+                    .read_at(current_task, pagemap_offset, &mut multi_pagemap_buf)
+                    .expect("multi-page pagemap read on torn-down mm"),
+                0
+            );
+            let mut mem_read_buf = VecOutputBuffer::new(5);
+            assert_eq!(
+                mem_fd
+                    .read_at(current_task, addr.ptr(), &mut mem_read_buf)
+                    .expect("mem read on torn-down mm"),
+                0
+            );
+            let mut mem_write_buf = VecInputBuffer::new(b"world");
+            assert_eq!(
+                mem_fd
+                    .write_at(current_task, addr.ptr(), &mut mem_write_buf)
+                    .expect("mem write on torn-down mm"),
+                0
+            );
+
+            // Opening fresh FDs during the pre-swap window (while `running_state.mm` still holds
+            // the torn-down `old_mm`) must also ignore `old_mm`.
+            let fresh_rollup = open_entry("smaps_rollup", OpenFlags::RDONLY);
+            let fresh_pagemap = open_entry("pagemap", OpenFlags::RDONLY);
+            let fresh_mem = open_entry("mem", OpenFlags::RDWR);
+            assert_eq!(fresh_rollup.read(current_task, &mut buf), error!(ESRCH));
+            assert_eq!(
+                fresh_pagemap
+                    .read_at(current_task, pagemap_offset, &mut pagemap_buf)
+                    .expect("fresh pagemap read"),
+                0
+            );
+            let mut fresh_write_buf = VecInputBuffer::new(b"world");
+            assert_eq!(
+                fresh_mem
+                    .write_at(current_task, addr.ptr(), &mut fresh_write_buf)
+                    .expect("fresh mem write"),
+                0
+            );
+
+            child.set_mm_for_test(new_mm);
+            std::mem::drop(old_mappings);
+            current_task.trigger_delayed_releaser();
+            assert!(old_weak_mm.upgrade().is_none());
+        })
         .await;
     }
 }

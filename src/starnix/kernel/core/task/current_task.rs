@@ -18,7 +18,7 @@ use crate::task::{
     EventHandler, ExitStatus, PageFaultExceptionReport, RobustList, RobustListHead,
     RobustListHeadPtr, RunState, SeccompFilter, SeccompFilterContainer, SeccompState,
     SeccompStateValue, SignalHandler, SignalHandlerInner, Task, TaskFlags, TaskRunningState,
-    ThreadState, Waiter, confirm_fs_syscall_trace_if,
+    ThreadState, Waiter, confirm_fs_syscall_trace_if, register_delayed_call,
 };
 use crate::vfs::rw_queue::RwQueueWriteGuard;
 use crate::vfs::{
@@ -27,6 +27,7 @@ use crate::vfs::{
     MAX_SYMLINK_FOLLOWS, NamespaceNode, OpenAccessCheck, ResolveBase, ResolvedSymlink, SymlinkMode,
     new_pidfd,
 };
+use fuchsia_rcu::RcuReadScope;
 use futures::FutureExt;
 use linux_uapi::CLONE_PIDFD;
 use starnix_logging::{CATEGORY_STARNIX, log_error, log_warn, track_file_not_found, track_stub};
@@ -1437,9 +1438,6 @@ impl CurrentTask {
         };
         new_mm.dumpable.store(dumpable);
 
-        self.running_state().mm.update(new_mm.clone());
-        self.mm = Some(new_mm);
-
         // From <https://man7.org/linux/man-pages/man2/execve.2.html>:
         //
         //   All threads other than the calling thread are destroyed during an
@@ -1479,7 +1477,19 @@ impl CurrentTask {
         security::bprm_committing_creds(self, &resolved_program)?;
 
         let new_creds = Arc::new(resolved_program.creds.clone());
-        self.publish_creds(new_creds);
+        {
+            // Publish the new `MemoryManager` (with its updated `dumpable` policy) and new
+            // credentials atomically with respect to `CurrentTask::mm_access()`. Retaining an
+            // `Arc` in `old_mappings` until dropped after all exec locks are released avoids
+            // running `Drop` for `MemoryManager` under `exec_update_lock`, and `mm.update()` also
+            // skips `old_mm.exit_aio()` (which acquires `mm.state` locks) because
+            // `MemoryManager::exec()` has already cleared `old_mm.has_aio_contexts`, so updating
+            // `mm` here acquires no inner locks.
+            let _exec_update_guard = self.thread_group().exec_update_lock.write();
+            self.running_state().mm.update(new_mm.clone());
+            self.publish_creds(new_creds);
+        }
+        self.mm = Some(new_mm);
         self.update_proc_pid_directory_ownership();
         drop(writable_creds);
 
@@ -2430,11 +2440,79 @@ impl CurrentTask {
         mode: PtraceAccessMode,
         target: &Task,
     ) -> Result<(), Errno> {
-        // (1)  If the calling thread and the target thread are in the same
-        //      thread group, access is always allowed.
         if self.pid == target.pid {
             return Ok(());
         }
+        let target_mm = target.mm().ok();
+        self.check_ptrace_access_mode_internal(mode, target, target_mm.as_deref())
+    }
+
+    /// Resolves `target`'s [`MemoryManager`] while serializing against concurrent `execve()`
+    /// address-space and credential publication via `ThreadGroup::exec_update_lock`, and enforces
+    /// ptrace access checks against the same snapshot.
+    ///
+    /// - The `self.pid == target.pid` (same thread group / TGID) fast path skips
+    ///   `exec_update_lock` and ptrace checks because `execve()` requires a single-threaded
+    ///   thread group (or terminates sibling threads before `finish_exec()` swaps `mm` and
+    ///   credentials).
+    /// - Running kernel threads (which have no `MemoryManager`) skip the ptrace check and return
+    ///   `Ok(None)`, matching procfs `open()` semantics for mm-backed entries.
+    /// - Permitted exiting or zombie user tasks (and tasks whose `MemoryManager` has already been
+    ///   torn down by `MemoryManager::exec()`) also return `Ok(None)`, while still enforcing
+    ///   ptrace access checks.
+    /// - All ptrace access denials are normalized to `EACCES` (unlike
+    ///   [`Self::check_ptrace_access_mode`]).
+    ///
+    /// Callers that hold locks across this call must not synchronously drop the returned
+    /// `Arc<MemoryManager>` before returning to `Unlocked` (for example, after downgrading to a
+    /// `Weak<MemoryManager>`, defer the `Arc` drop via [`register_delayed_call`]), because
+    /// dropping the final reference to a `MemoryManager` tears down its `executable_node`,
+    /// file mappings, and AIO contexts.
+    pub fn mm_access(
+        &self,
+        mode: PtraceAccessMode,
+        target: &Task,
+    ) -> Result<Option<Arc<MemoryManager>>, Errno> {
+        if self.pid == target.pid {
+            return Ok(target.mm().ok().and_then(MemoryManager::into_live));
+        }
+        let (target_mm, access_result) = {
+            let _exec_update_guard = target.thread_group.exec_update_lock.read();
+            let (target_mm, is_kthread) = {
+                let _scope = RcuReadScope::new();
+                match target.running_state() {
+                    Ok(rs) => (rs.mm.upgrade(), rs.kernel_thread.is_some()),
+                    Err(_) => (None, false),
+                }
+            };
+            // proc-pid nodes for running kthreads do not require ptrace access checks.
+            let access_result = if target_mm.is_some() || !is_kthread {
+                self.check_ptrace_access_mode_internal(mode, target, target_mm.as_deref())
+                    .map_err(|_| errno!(EACCES))
+            } else {
+                Ok(())
+            };
+            (target_mm, access_result)
+        };
+        if let Err(err) = access_result {
+            if let Some(mm) = target_mm {
+                register_delayed_call(move |_| drop(mm));
+            }
+            return Err(err);
+        }
+        Ok(target_mm.and_then(MemoryManager::into_live))
+    }
+
+    fn check_ptrace_access_mode_internal(
+        &self,
+        mode: PtraceAccessMode,
+        target: &Task,
+        target_mm: Option<&MemoryManager>,
+    ) -> Result<(), Errno> {
+        // (1)  If the calling thread and the target thread are in the same
+        //      thread group, access is always allowed. Both callers short-circuit
+        //      this case before invoking `check_ptrace_access_mode_internal`.
+        debug_assert_ne!(self.pid, target.pid);
 
         // (2)  If the access mode specifies PTRACE_MODE_FSCREDS, then, for
         //      the check in the next step, employ the caller's filesystem
@@ -2486,7 +2564,7 @@ impl CurrentTask {
         //      target process.
         //      Kernel threads and zombies do not have an `mm`, and are treated
         //      as dumpable like in Linux's `__ptrace_may_access`.
-        if let Ok(mm) = target.mm() {
+        if let Some(mm) = target_mm {
             let dumpable = mm.dumpable.load();
             match dumpable {
                 DumpPolicy::User => (),
@@ -2622,12 +2700,21 @@ fn split_path(path: &FsStr) -> LookupVec<&FsStr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mm::{DesiredAddress, MappingOptions, PAGE_SIZE, ProtectionFlags};
     use crate::ptrace::{PtraceAttachType, ptrace_attach};
+    use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use crate::testing::{create_task, spawn_kernel_and_run};
+    use crate::vfs::aio::AioContext;
+    use crate::vfs::new_memfd;
     use linux_uapi::{BPF_K, BPF_RET, SECCOMP_RET_ALLOW};
+    use starnix_sync::{
+        DirEntryChildrenRecursiveLevel, FsNodeInfoRecursiveLevel, LockDepRwLock, OverlayFsStateLock,
+    };
     use starnix_uapi::CLONE_FS;
     use starnix_uapi::auth::{Credentials, PTRACE_MODE_READ_FSCREDS};
-    use std::sync::Arc;
+    use starnix_uapi::seal_flags::SealFlags;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
 
     // This test will run `override_creds` and check it doesn't crash. This ensures that the
     // delegation to `override_creds_async` is correct.
@@ -2759,6 +2846,412 @@ mod tests {
             assert_eq!(res, error!(EPERM));
 
             assert_eq!(current_task.check_ptrace_access_mode(mode, &exited_task_ref), Ok(()));
+        })
+        .await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum MmAccessCallerLock {
+        TaskCreds,
+        OverlayFsState,
+        DirEntryChildrenRecursive,
+        FsNodeInfoRecursive,
+    }
+
+    const MM_ACCESS_CALLER_LOCKS: [MmAccessCallerLock; 4] = [
+        MmAccessCallerLock::TaskCreds,
+        MmAccessCallerLock::OverlayFsState,
+        MmAccessCallerLock::DirEntryChildrenRecursive,
+        MmAccessCallerLock::FsNodeInfoRecursive,
+    ];
+
+    fn with_mm_access_caller_lock<R>(
+        current_task: &CurrentTask,
+        lock: MmAccessCallerLock,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        match lock {
+            MmAccessCallerLock::TaskCreds => {
+                let _guard = current_task.write_creds().expect("write current creds");
+                f()
+            }
+            MmAccessCallerLock::OverlayFsState => {
+                let lock = LockDepRwLock::<(), OverlayFsStateLock>::new(());
+                let _guard = lock.write();
+                f()
+            }
+            MmAccessCallerLock::DirEntryChildrenRecursive => {
+                let lock = LockDepRwLock::<(), DirEntryChildrenRecursiveLevel>::new(());
+                let _guard = lock.write();
+                f()
+            }
+            MmAccessCallerLock::FsNodeInfoRecursive => {
+                let lock = LockDepRwLock::<(), FsNodeInfoRecursiveLevel>::new(());
+                let _guard = lock.write();
+                f()
+            }
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_mm_access_self_fast_path() {
+        spawn_kernel_and_run(async move |current_task| {
+            let mode = PTRACE_MODE_READ_FSCREDS;
+
+            // `self.pid == target.pid` fast path: succeeds without locking `exec_update_lock` or
+            // `creds_lock` and without checking dumpability/CAP_SYS_PTRACE.
+            let self_task = create_task(&current_task.kernel(), "self_target");
+            self_task.set_creds(Credentials::with_ids(1000, 1000));
+            assert_eq!(self_task.mm().unwrap().dumpable.load(), DumpPolicy::Disable);
+            let self_creds_guard = self_task.write_creds().expect("write self creds");
+            let self_exec_guard = self_task.thread_group.exec_update_lock.write();
+            let self_mm = self_task
+                .mm_access(mode, &self_task)
+                .expect("self mm_access should succeed")
+                .expect("user task should have mm");
+            assert!(Arc::ptr_eq(&self_mm, self_task.mm().unwrap()));
+            std::mem::drop(self_exec_guard);
+            std::mem::drop(self_creds_guard);
+            std::mem::drop(self_mm);
+            std::mem::drop(self_task);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mm_access_running_kthread_exemption() {
+        spawn_kernel_and_run(async move |current_task| {
+            let mode = PTRACE_MODE_READ_FSCREDS;
+            let system_tg = current_task.kernel().kthreads.system_thread_group();
+            let system_task = system_tg.leader.get_task().unwrap();
+            let unpriv_creds = Arc::new(Credentials::with_ids(1000, 1000));
+            let res = current_task
+                .override_creds(unpriv_creds, || current_task.mm_access(mode, &system_task));
+            assert!(matches!(res, Ok(None)));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mm_access_dumpable_and_creds_enforcement() {
+        spawn_kernel_and_run(async move |current_task| {
+            let mode = PTRACE_MODE_READ_FSCREDS;
+            let unpriv_creds = Arc::new(Credentials::with_ids(1000, 1000));
+            let other_creds = Arc::new(Credentials::with_ids(2000, 2000));
+
+            let target_task = create_task(&current_task.kernel(), "target");
+            target_task.set_creds(Credentials::with_ids(1000, 1000));
+            assert_eq!(target_task.mm().unwrap().dumpable.load(), DumpPolicy::Disable);
+
+            // Matching UID/GID still fails with `EACCES` when non-dumpable without CAP_SYS_PTRACE.
+            let res = current_task.override_creds(unpriv_creds.clone(), || {
+                current_task.mm_access(mode, &target_task)
+            });
+            assert_eq!(res.err(), Some(errno!(EACCES)));
+
+            // Root (CAP_SYS_PTRACE) succeeds and returns the target's `MemoryManager`.
+            let root_mm = current_task
+                .mm_access(mode, &target_task)
+                .expect("root mm_access")
+                .expect("running target should have mm");
+            assert!(Arc::ptr_eq(&root_mm, target_task.mm().unwrap()));
+            std::mem::drop(root_mm);
+
+            // When dumpable, matching creds succeed while mismatched creds fail with `EACCES`.
+            target_task.mm().unwrap().dumpable.store(DumpPolicy::User);
+            let matching_mm = current_task
+                .override_creds(unpriv_creds, || current_task.mm_access(mode, &target_task))
+                .expect("matching dumpable mm_access")
+                .expect("running target should have mm");
+            assert!(Arc::ptr_eq(&matching_mm, target_task.mm().unwrap()));
+            std::mem::drop(matching_mm);
+
+            let res = current_task
+                .override_creds(other_creds, || current_task.mm_access(mode, &target_task));
+            assert_eq!(res.err(), Some(errno!(EACCES)));
+            current_task.trigger_delayed_releaser();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mm_access_caller_lock_ordering() {
+        spawn_kernel_and_run(async move |current_task| {
+            let mode = PTRACE_MODE_READ_FSCREDS;
+            let target_task = create_task(&current_task.kernel(), "lock_order_target");
+
+            // Test each caller lock in its own scope so runtime `LockDep` validates every
+            // `<CallerLock> => TaskExecUpdateLock` edge independently without holding unordered
+            // locks (such as `OverlayFsStateLock` and `DirEntryChildrenRecursiveLevel`) together.
+            for caller_lock in MM_ACCESS_CALLER_LOCKS {
+                with_mm_access_caller_lock(current_task, caller_lock, || {
+                    let mm = current_task
+                        .mm_access(mode, &target_task)
+                        .expect("mm_access under caller lock")
+                        .expect("running target should have mm");
+                    assert!(Arc::ptr_eq(&mm, target_task.mm().unwrap()));
+                    register_delayed_call(move |_| drop(mm));
+                });
+                current_task.trigger_delayed_releaser();
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mm_access_defers_mm_drop_on_error() {
+        spawn_kernel_and_run(async move |current_task| {
+            let mode = PTRACE_MODE_READ_FSCREDS;
+            let unpriv_creds = Arc::new(Credentials::with_ids(1000, 1000));
+
+            // When `mm_access` fails under any held caller lock, it defers dropping `target_mm`
+            // via `register_delayed_call` so tearing down the target's `MemoryManager` (including
+            // a mapped file and `AioContext`) runs at `Unlocked` even if the target exits on
+            // another thread while the caller lock is still held.
+            for caller_lock in MM_ACCESS_CALLER_LOCKS {
+                let (info_tx, info_rx) = std::sync::mpsc::channel();
+                let (exit_tx, exit_rx) = std::sync::mpsc::channel::<()>();
+                let (exited_tx, exited_rx) = std::sync::mpsc::channel::<()>();
+                let (target_thread, target_req) = SpawnRequestBuilder::new()
+                    .with_sync_closure(move |helper: &CurrentTask| {
+                        let denied_target = create_task(&helper.kernel(), "denied_aio_target");
+                        denied_target.set_creds(Credentials::with_ids(1000, 1000));
+                        let mapped_file = new_memfd(
+                            &denied_target,
+                            b"mm_access_test".into(),
+                            SealFlags::empty(),
+                            OpenFlags::RDWR,
+                        )
+                        .expect("new_memfd");
+                        mapped_file.ftruncate(&denied_target, *PAGE_SIZE).expect("ftruncate");
+                        mapped_file
+                            .mmap(
+                                &denied_target,
+                                DesiredAddress::Any,
+                                0,
+                                *PAGE_SIZE as usize,
+                                ProtectionFlags::READ,
+                                MappingOptions::SHARED,
+                            )
+                            .expect("mmap");
+                        std::mem::drop(mapped_file);
+                        AioContext::create(&denied_target, 16).expect("create aio context");
+                        let weak_denied_mm = Arc::downgrade(denied_target.mm().unwrap());
+                        let denied_task_ref = Arc::clone(&denied_target.task);
+                        info_tx.send((denied_task_ref, weak_denied_mm)).expect("send target info");
+                        exit_rx.recv().expect("wait for exit signal");
+                        // Exit on this thread so the caller thread's `DelayedReleaser` is untouched.
+                        std::mem::drop(denied_target);
+                        exited_tx.send(()).expect("signal target exited");
+                    })
+                    .build_with_async_result();
+                current_task.kernel().kthreads.spawner().spawn_from_request(target_req);
+
+                let (denied_task_ref, weak_denied_mm) = info_rx.recv().expect("recv target info");
+                with_mm_access_caller_lock(current_task, caller_lock, || {
+                    let res = current_task.override_creds(unpriv_creds.clone(), || {
+                        current_task.mm_access(mode, &denied_task_ref)
+                    });
+                    assert_eq!(res.err(), Some(errno!(EACCES)));
+                    // Have the target exit while we still hold the caller lock.
+                    exit_tx.send(()).expect("signal target exit");
+                    exited_rx.recv().expect("wait for target exit");
+                    assert_eq!(
+                        weak_denied_mm.strong_count(),
+                        1,
+                        "deferred drop must hold the final Arc<MemoryManager> while locks are held"
+                    );
+                });
+                target_thread.await.expect("join target thread");
+                assert!(
+                    weak_denied_mm.upgrade().is_some(),
+                    "deferred drop should keep target_mm alive until trigger_delayed_releaser"
+                );
+                current_task.trigger_delayed_releaser();
+                assert!(weak_denied_mm.upgrade().is_none());
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mm_access_serializes_with_exec_update_lock() {
+        spawn_kernel_and_run(async move |current_task| {
+            let mode = PTRACE_MODE_READ_FSCREDS;
+            let unpriv_creds = Arc::new(Credentials::with_ids(1000, 1000));
+
+            let mut target_task = create_task(&current_task.kernel(), "exec_serialize_target");
+            target_task.set_creds(Credentials::with_ids(1000, 1000));
+            target_task.mm().unwrap().dumpable.store(DumpPolicy::User);
+
+            // Serialization against a held `exec_update_lock` write guard: `mm_access` blocks
+            // until the write guard is released and then observes the atomically published `mm`
+            // (with updated `dumpable` policy) and credentials.
+            let serialized_target = Arc::clone(&target_task.task);
+            let mut old_mappings = None;
+            let new_mm = MemoryManager::exec(
+                target_task.thread_group().root_vmar.unowned(),
+                target_task.mm().ok().cloned(),
+                target_task.fs().root(),
+                &mut old_mappings,
+            )
+            .expect("MemoryManager::exec");
+            new_mm.dumpable.store(DumpPolicy::Disable);
+
+            let write_guard = target_task.task.thread_group.exec_update_lock.write();
+            let entered = Arc::new(Barrier::new(2));
+            let finished = Arc::new(AtomicBool::new(false));
+            let entered_clone = Arc::clone(&entered);
+            let finished_clone = Arc::clone(&finished);
+            let (thread, req) = SpawnRequestBuilder::new()
+                .with_sync_closure(move |caller: &CurrentTask| {
+                    entered_clone.wait();
+                    let res = caller.override_creds(unpriv_creds, || {
+                        caller.mm_access(mode, &serialized_target)
+                    });
+                    finished_clone.store(true, Ordering::Release);
+                    res.map(|mm| mm.is_some())
+                })
+                .build_with_async_result();
+            current_task.kernel().kthreads.spawner().spawn_from_request(req);
+
+            entered.wait();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            assert!(
+                !finished.load(Ordering::Acquire),
+                "mm_access must block while exec_update_lock is held for write"
+            );
+            target_task.running_state().mm.update(new_mm.clone());
+            target_task.publish_creds(Arc::new(Credentials::with_ids(2000, 2000)));
+            std::mem::drop(write_guard);
+            target_task.mm = Some(new_mm.clone());
+            std::mem::drop(old_mappings);
+            assert_eq!(thread.await.expect("join thread"), error!(EACCES));
+            assert!(finished.load(Ordering::Acquire));
+
+            let observed_mm = current_task
+                .mm_access(mode, &target_task)
+                .expect("root mm_access after swap")
+                .expect("target should have new mm");
+            assert!(Arc::ptr_eq(&observed_mm, &new_mm));
+            std::mem::drop(observed_mm);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mm_access_exiting_and_zombie_enforcement() {
+        spawn_kernel_and_run(async move |current_task| {
+            let mode = PTRACE_MODE_READ_FSCREDS;
+            let unpriv_creds = Arc::new(Credentials::with_ids(1000, 1000));
+            let other_creds = Arc::new(Credentials::with_ids(2000, 2000));
+
+            let mut target_task = create_task(&current_task.kernel(), "exiting_target");
+            target_task.set_creds(Credentials::with_ids(1000, 1000));
+
+            // Exiting user task window: `release_running_state()` clears `running_state.mm` to
+            // `None` while `Task::running_state()` is still `Ok(rs)` (until `set_exited()` calls
+            // `clear_running_state()`). Because `rs.kernel_thread` is `None`, `mm_access` must
+            // still enforce ptrace access rather than treating the task as a running kthread.
+            target_task.release_running_state();
+            assert!(target_task.task.running_state().is_ok_and(|rs| rs.kernel_thread.is_none()));
+            assert!(target_task.task.mm().is_err());
+
+            let res = current_task.override_creds(unpriv_creds.clone(), || {
+                current_task.mm_access(mode, &target_task.task)
+            });
+            assert!(matches!(res, Ok(None)));
+
+            let res = current_task.override_creds(other_creds.clone(), || {
+                current_task.mm_access(mode, &target_task.task)
+            });
+            assert_eq!(res.err(), Some(errno!(EACCES)));
+
+            assert!(matches!(current_task.mm_access(mode, &target_task.task), Ok(None)));
+
+            // Zombie enforcement: exited task has no `mm`, and still requires ptrace access
+            // (`Ok(None)` when permitted, `Err(EACCES)` when denied).
+            let exited_task_ref = Arc::clone(&target_task.task);
+            std::mem::drop(target_task);
+            assert!(!exited_task_ref.is_running());
+            assert!(exited_task_ref.mm().is_err());
+
+            let res = current_task
+                .override_creds(unpriv_creds, || current_task.mm_access(mode, &exited_task_ref));
+            assert!(matches!(res, Ok(None)));
+
+            let res = current_task
+                .override_creds(other_creds, || current_task.mm_access(mode, &exited_task_ref));
+            assert_eq!(res.err(), Some(errno!(EACCES)));
+
+            assert!(matches!(current_task.mm_access(mode, &exited_task_ref), Ok(None)));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_mm_access_ignores_torn_down_mm() {
+        spawn_kernel_and_run(async move |current_task| {
+            let mode = PTRACE_MODE_READ_FSCREDS;
+            let unpriv_creds = Arc::new(Credentials::with_ids(1000, 1000));
+            let other_creds = Arc::new(Credentials::with_ids(2000, 2000));
+
+            let mut target_task = create_task(&current_task.kernel(), "torn_down_target");
+            target_task.set_creds(Credentials::with_ids(1000, 1000));
+            assert_eq!(target_task.mm().unwrap().dumpable.load(), DumpPolicy::Disable);
+            let old_weak_mm = Arc::downgrade(target_task.mm().unwrap());
+            let live_mm = Arc::clone(target_task.mm().unwrap()).into_live().expect("live mm");
+            assert!(Arc::ptr_eq(&live_mm, target_task.mm().unwrap()));
+            std::mem::drop(live_mm);
+
+            // Simulate the window between `MemoryManager::exec()` and `exec_update_lock.write()`
+            // in `finish_exec()`: `old_mm` is torn down and kept alive by `old_mappings`, while
+            // `target_task.running_state().mm` still points to `old_mm`.
+            let mut old_mappings = None;
+            let new_mm = MemoryManager::exec(
+                target_task.thread_group().root_vmar.unowned(),
+                target_task.mm().ok().cloned(),
+                target_task.fs().root(),
+                &mut old_mappings,
+            )
+            .expect("MemoryManager::exec");
+            assert!(old_mappings.is_some());
+            assert!(old_weak_mm.upgrade().is_some_and(|mm| mm.is_torn_down()));
+            assert!(old_weak_mm.upgrade().unwrap().into_live().is_none());
+            assert!(MemoryManager::upgrade_live(&old_weak_mm).is_none());
+
+            // While `old_mm` is non-dumpable, matching unprivileged callers are still denied
+            // with `EACCES`, whereas permitted callers observe `Ok(None)` instead of the
+            // torn-down `old_mm`.
+            let res = current_task.override_creds(unpriv_creds.clone(), || {
+                current_task.mm_access(mode, &target_task)
+            });
+            assert_eq!(res.err(), Some(errno!(EACCES)));
+            assert!(matches!(current_task.mm_access(mode, &target_task), Ok(None)));
+
+            // Once dumpable, matching callers observe `Ok(None)` while mismatched callers still
+            // receive `EACCES`, and the `self.pid == target.pid` fast path also ignores the
+            // torn-down `mm`.
+            target_task.mm().unwrap().dumpable.store(DumpPolicy::User);
+            let res = current_task
+                .override_creds(unpriv_creds, || current_task.mm_access(mode, &target_task));
+            assert!(matches!(res, Ok(None)));
+            let res = current_task
+                .override_creds(other_creds, || current_task.mm_access(mode, &target_task));
+            assert_eq!(res.err(), Some(errno!(EACCES)));
+            assert!(matches!(target_task.mm_access(mode, &target_task), Ok(None)));
+
+            // Swap to `new_mm` and drop `old_mappings`: the torn-down `old_mm` drops are deferred
+            // until `trigger_delayed_releaser()`.
+            target_task.running_state().mm.update(new_mm.clone());
+            target_task.mm = Some(new_mm);
+            std::mem::drop(old_mappings);
+            assert!(
+                old_weak_mm.upgrade().is_some(),
+                "torn-down mm drops should be deferred until trigger_delayed_releaser"
+            );
+            current_task.trigger_delayed_releaser();
+            assert!(old_weak_mm.upgrade().is_none());
         })
         .await;
     }

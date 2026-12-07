@@ -187,10 +187,40 @@ pub struct ProcMapsFile {
     target: TaskContainer,
 }
 impl ProcMapsFile {
-    pub fn new(task: Arc<Task>, target: TaskContainer) -> DynamicFile<Self> {
-        // "maps" is empty for kthreads, rather than inaccessible.
-        let mm = task.mm().map_or_else(|_| Weak::default(), |mm| Arc::downgrade(&mm));
+    pub fn new(mm: Weak<MemoryManager>, target: TaskContainer) -> DynamicFile<Self> {
         DynamicFile::new(Self { mm, target })
+    }
+
+    fn next_with_mm(
+        task: &Task,
+        mm: &MemoryManager,
+        cursor: UserAddress,
+        sink: &mut DynamicFileBuf,
+    ) -> Result<Option<UserAddress>, Errno> {
+        let fs_context = task.fs().ok();
+        let state = mm.state.read();
+        if mm.is_torn_down() {
+            return Ok(None);
+        }
+        let fs_context_ref = fs_context.as_deref();
+        let page_size = *PAGE_SIZE as usize;
+        let target_len = sink.len().saturating_add(page_size);
+        let mut file_path_cache = FilePathCache::default();
+        let mut reserved = false;
+
+        for (range, map) in
+            state.mappings.range(cursor..).filter(|(range, _)| cursor <= range.start)
+        {
+            if !reserved {
+                sink.reserve(page_size.saturating_add(MAPS_BATCH_SLACK_BYTES));
+                reserved = true;
+            }
+            write_map(task, fs_context_ref, sink, &state, range, map, &mut file_path_cache)?;
+            if sink.len() >= target_len {
+                return Ok(Some(range.end));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -207,26 +237,10 @@ impl SequenceFileSource for ProcMapsFile {
     ) -> Result<Option<UserAddress>, Errno> {
         let task = self.target.get_task()?;
         // /proc/<pid>/maps is empty for kthreads and tasks whose memory manager has changed.
-        let Some(mm) = self.mm.upgrade() else {
+        let Some(mm) = MemoryManager::upgrade_live(&self.mm) else {
             return Ok(None);
         };
-        let fs_context = task.fs().ok();
-        let page_size = *PAGE_SIZE as usize;
-        sink.reserve(page_size.saturating_add(MAPS_BATCH_SLACK_BYTES));
-        let state = mm.state.read();
-        let fs_context_ref = fs_context.as_deref();
-        let target_len = sink.len().saturating_add(page_size);
-        let mut file_path_cache = FilePathCache::default();
-
-        for (range, map) in
-            state.mappings.range(cursor..).filter(|(range, _)| cursor <= range.start)
-        {
-            write_map(&task, fs_context_ref, sink, &state, range, map, &mut file_path_cache)?;
-            if sink.len() >= target_len {
-                return Ok(Some(range.end));
-            }
-        }
-        Ok(None)
+        Self::next_with_mm(&task, &mm, cursor, sink)
     }
 }
 
@@ -236,9 +250,7 @@ pub struct ProcSmapsFile {
     target: TaskContainer,
 }
 impl ProcSmapsFile {
-    pub fn new(task: Arc<Task>, target: TaskContainer) -> DynamicFile<Self> {
-        // "smaps" is empty for kthreads, rather than inaccessible.
-        let mm = task.mm().map_or_else(|_| Weak::default(), |mm| Arc::downgrade(&mm));
+    pub fn new(mm: Weak<MemoryManager>, target: TaskContainer) -> DynamicFile<Self> {
         DynamicFile::new(Self { mm, target })
     }
 
@@ -474,7 +486,7 @@ impl DynamicFileSource for ProcSmapsFile {
         let page_size_kb = *PAGE_SIZE / 1024;
         let task = self.target.get_task()?;
         // /proc/<pid>/smaps is empty for kthreads and tasks whose memory manager has changed.
-        let Some(mm) = self.mm.upgrade() else {
+        let Some(mm) = MemoryManager::upgrade_live(&self.mm) else {
             return Ok(());
         };
 
@@ -483,6 +495,9 @@ impl DynamicFileSource for ProcSmapsFile {
         // in `state.mappings` rather than the entire 48-bit address space.
         let lazy_ranges: SmallVec<[_; 4]> = {
             let state = mm.state.read();
+            if mm.is_torn_down() {
+                return Ok(());
+            }
             state
                 .mappings
                 .iter()
@@ -507,6 +522,9 @@ impl DynamicFileSource for ProcSmapsFile {
         let fs_context_ref = fs_context.as_deref();
 
         let state = mm.state.read();
+        if mm.is_torn_down() {
+            return Ok(());
+        }
         let committed_bytes_vec = mm.with_zx_mappings(current_task, |zx_mappings| {
             Self::compute_committed_bytes(&mm, &state, zx_mappings)
         });
@@ -606,19 +624,22 @@ pub struct ProcSmapsRollupFile {
 impl ProcSmapsRollupFile {
     // Linux 6.6 allows open() without an mm and fails with ESRCH on read(). Linux 6.11+
     // fails with ESRCH on open(). Match Linux 6.6 since Starnix targets 6.6.
-    pub fn new(task: Arc<Task>, target: TaskContainer) -> DynamicFile<Self> {
-        let mm = task.mm().map_or_else(|_| Weak::default(), |mm| Arc::downgrade(&mm));
+    pub fn new(mm: Weak<MemoryManager>, target: TaskContainer) -> DynamicFile<Self> {
         DynamicFile::new(Self { mm, target })
     }
 }
 impl DynamicFileSource for ProcSmapsRollupFile {
     fn generate(&self, current_task: &CurrentTask, sink: &mut DynamicFileBuf) -> Result<(), Errno> {
         let _task = self.target.get_task()?;
-        let Some(mm) = self.mm.upgrade() else {
+        let Some(mm) = MemoryManager::upgrade_live(&self.mm) else {
             return error!(ESRCH);
         };
+        let state = mm.state.read();
+        if mm.is_torn_down() {
+            return error!(ESRCH);
+        }
 
-        let mem_stats = mm.get_stats(current_task, StatsCacheMode::AllowCached);
+        let mem_stats = mm.get_stats_locked(current_task, state, StatsCacheMode::AllowCached);
         let rss_kb = mem_stats.vm_rss / 1024;
         let anon_kb = mem_stats.rss_anonymous / 1024;
         let file_kb = mem_stats.rss_file / 1024;
@@ -702,8 +723,7 @@ pub struct ProcPagemapFile {
 }
 
 impl ProcPagemapFile {
-    pub fn new(current_task: &CurrentTask, task: &Task) -> Self {
-        let mm = task.mm().map_or_else(|_| Weak::default(), |mm| Arc::downgrade(&mm));
+    pub fn new(current_task: &CurrentTask, mm: Weak<MemoryManager>) -> Self {
         let can_read_pfn =
             security::is_task_capable_noaudit(current_task, starnix_uapi::auth::CAP_SYS_ADMIN);
         Self { mm, can_read_pfn }
@@ -801,6 +821,9 @@ impl ProcPagemapFile {
         // materialize lazy mappings in the destination buffer.
         let single_mapping_info = {
             let state = mm.state.read();
+            if mm.is_torn_down() {
+                return Ok(0);
+            }
             if let Some((mm_range, mm_mapping)) = state.mappings.get(read_start_vaddr)
                 && mm_range.end >= read_end_vaddr
             {
@@ -863,6 +886,9 @@ impl ProcPagemapFile {
                 // chunk, and release it before `dst.write_all` which may need `mm.state.write()`
                 // to materialize lazy mappings in the destination buffer.
                 let state = mm.state.read();
+                if mm.is_torn_down() {
+                    break;
+                }
 
                 for (mm_range, mm_mapping) in
                     state.mappings.range(chunk_start_vaddr..chunk_end_vaddr)
@@ -915,7 +941,7 @@ impl FileOps for ProcPagemapFile {
         offset: usize,
         dst: &mut dyn OutputBuffer,
     ) -> Result<usize, Errno> {
-        let Some(mm) = self.mm.upgrade() else {
+        let Some(mm) = MemoryManager::upgrade_live(&self.mm) else {
             return Ok(0);
         };
 
@@ -936,6 +962,9 @@ impl FileOps for ProcPagemapFile {
             };
             let start_vaddr = UserAddress::from(addr as u64);
             let state = mm.state.read();
+            if mm.is_torn_down() {
+                return Ok(0);
+            }
             let entry = if let Some((_, mm_mapping)) = state.mappings.get(start_vaddr) {
                 let flags = Self::compute_entry_flags(mm_mapping);
                 let pfn = if self.can_read_pfn {
@@ -1827,7 +1856,7 @@ mod tests {
             let file = anon_test_file(
                 &current_task,
                 Box::new(ProcMapsFile::new(
-                    current_task.task.clone(),
+                    Arc::downgrade(current_task.mm().expect("mm")),
                     TaskContainer::from_task(&current_task.task),
                 )),
                 OpenFlags::RDONLY,
@@ -1855,6 +1884,112 @@ mod tests {
                 seeked_bytes.extend_from_slice(&buf.data()[..n]);
             }
             assert_eq!(seeked_bytes, &all_batches_bytes[seek_offset..]);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_pagemap_read_multi_page_ignores_torn_down_mm() {
+        spawn_kernel_and_run(async move |current_task| {
+            let mut target = create_task(&current_task.kernel(), "pagemap_torn_down_target");
+            let addr = map_memory_anywhere(&target, 2 * *PAGE_SIZE);
+            let old_mm = Arc::clone(target.mm().expect("target mm"));
+            let pagemap = ProcPagemapFile::new(&current_task, Arc::downgrade(&old_mm));
+            let offset = (addr.ptr() / (*PAGE_SIZE as usize)) * std::mem::size_of::<u64>();
+
+            // Tear down `old_mm` while keeping `old_mappings` alive, then call `read_multi_page`
+            // directly with `&old_mm` to exercise the post-`upgrade_live()` re-check under
+            // `mm.state.read()`.
+            let mut old_mappings = None;
+            let new_mm = MemoryManager::exec(
+                target.thread_group().root_vmar.unowned(),
+                Some(Arc::clone(&old_mm)),
+                target.fs().root(),
+                &mut old_mappings,
+            )
+            .expect("MemoryManager::exec");
+            assert!(old_mm.is_torn_down());
+
+            let mut buf = VecOutputBuffer::new(2 * std::mem::size_of::<u64>());
+            let bytes = pagemap
+                .read_multi_page(&old_mm, offset, 2 * std::mem::size_of::<u64>(), &mut buf)
+                .expect("read_multi_page on torn-down mm");
+            assert_eq!(bytes, 0);
+
+            target.set_mm_for_test(new_mm);
+            std::mem::drop(old_mm);
+            std::mem::drop(old_mappings);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_proc_maps_next_ignores_torn_down_mm() {
+        spawn_kernel_and_run(async move |current_task| {
+            let mut target = create_task(&current_task.kernel(), "maps_torn_down_target");
+            let _addr = map_memory_anywhere(&target, *PAGE_SIZE);
+            let old_mm = Arc::clone(target.mm().expect("target mm"));
+            let source = ProcMapsFile {
+                mm: Arc::downgrade(&old_mm),
+                target: TaskContainer::from_task(&target.task),
+            };
+
+            // Past the end of mappings on a live mm, `next_with_mm` must not reserve buffer space.
+            let mut eof_sink = DynamicFileBuf::default();
+            assert_eq!(
+                ProcMapsFile::next_with_mm(
+                    &target,
+                    &old_mm,
+                    UserAddress::const_from(u64::MAX),
+                    &mut eof_sink
+                )
+                .expect("next_with_mm past end"),
+                None
+            );
+            let eof_bytes = Vec::<u8>::from(eof_sink);
+            assert!(eof_bytes.is_empty());
+            assert_eq!(eof_bytes.capacity(), 0);
+
+            // Tear down `old_mm` while keeping `old_mappings` alive, then exercise both `next`
+            // (`upgrade_live()`) and `next_with_mm` directly (post-`upgrade_live()` re-check under
+            // `mm.state.read()`). Neither path should emit bytes or reserve buffer space.
+            let mut old_mappings = None;
+            let new_mm = MemoryManager::exec(
+                target.thread_group().root_vmar.unowned(),
+                Some(Arc::clone(&old_mm)),
+                target.fs().root(),
+                &mut old_mappings,
+            )
+            .expect("MemoryManager::exec");
+            assert!(old_mm.is_torn_down());
+
+            let mut sink = DynamicFileBuf::default();
+            assert_eq!(
+                source.next(&current_task, UserAddress::default(), &mut sink).expect("next"),
+                None
+            );
+            let bytes = Vec::<u8>::from(sink);
+            assert!(bytes.is_empty());
+            assert_eq!(bytes.capacity(), 0);
+
+            let mut direct_sink = DynamicFileBuf::default();
+            assert_eq!(
+                ProcMapsFile::next_with_mm(
+                    &target,
+                    &old_mm,
+                    UserAddress::default(),
+                    &mut direct_sink
+                )
+                .expect("next_with_mm on torn-down mm"),
+                None
+            );
+            let direct_bytes = Vec::<u8>::from(direct_sink);
+            assert!(direct_bytes.is_empty());
+            assert_eq!(direct_bytes.capacity(), 0);
+
+            target.set_mm_for_test(new_mm);
+            std::mem::drop(old_mm);
+            std::mem::drop(old_mappings);
         })
         .await;
     }
