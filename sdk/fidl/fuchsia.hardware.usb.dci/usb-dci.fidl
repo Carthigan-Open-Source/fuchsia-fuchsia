@@ -137,7 +137,7 @@ open protocol UsbDci {
     /// If the client closes its end of the `interface` channel, the DCI server must automatically
     /// stop the controller if it is running (performing soft disconnect from host if connected),
     /// disable all endpoints, and abort any pending requests, sending completion events with
-    /// `ZX_ERR_CANCELED`.
+    /// `ZX_ERR_IO_NOT_PRESENT` (see [`fuchsia.hardware.usb.endpoint/Completion.status`]).
     ///
     /// The DCI driver may call methods on `UsbDciInterface` at any point after `StartController` is
     /// called, up until `StopController` completes. It does not call `UsbDciInterface` methods
@@ -219,11 +219,12 @@ open protocol UsbDci {
     ///
     /// This method replies after hardware has disabled the endpoint and rejected any further host
     /// tokens on it. All pending transfers on the endpoint are cancelled, sending completion events
-    /// with `ZX_ERR_CANCELED`.
+    /// with `ZX_ERR_IO_NOT_PRESENT` (see [`fuchsia.hardware.usb.endpoint/Completion.status`]).
     ///
     /// * error:
     ///     * `ZX_ERR_INVALID_ARGS` if the endpoint address is invalid.
     ///     * `ZX_ERR_BAD_STATE` if the controller is stopped.
+    ///     * `ZX_ERR_IO_NOT_PRESENT` if the controller is powered off or disconnecting.
     flexible DisableEndpoint(struct {
         ep_address uint8;
     }) -> () error zx.Status;
@@ -235,18 +236,24 @@ open protocol UsbDci {
     /// Must only be called for endpoints that have been configured via `ConfigureEndpoint` and
     /// have not been disabled. Calling this on an already stalled endpoint is a no-op.
     ///
-    /// This method replies after hardware has been configured to return `STALL` handshakes. All
-    /// pending transfers on the endpoint are cancelled, sending completion events with
-    /// `ZX_ERR_CANCELED`. Note that setting stall does not modify the endpoint's data toggle bit.
+    /// This method replies synchronously after hardware has been configured to return `STALL`
+    /// handshakes. In-flight transfers remain held while stalled and new requests submitted via
+    /// [`fuchsia.hardware.usb.endpoint/Endpoint.QueueRequests`] are parked rather than failed;
+    /// pre-halt active transfers are aborted on [`EndpointClearStall`]. Note that setting stall
+    /// does not modify the endpoint's data toggle bit.
     ///
     /// * error:
     ///     * `ZX_ERR_INVALID_ARGS` if the endpoint address is invalid or not active.
     ///     * `ZX_ERR_NOT_SUPPORTED` if stall is not supported for this endpoint.
     ///     * `ZX_ERR_BAD_STATE` if the controller is stopped.
+    ///     * `ZX_ERR_IO_NOT_PRESENT` if the controller is powered off or disconnecting.
     flexible EndpointSetStall(struct {
         ep_address uint8;
     }) -> () error zx.Status;
 
+    // TODO(https://fxbug.dev/585288393): Extend data-toggle reset and active-transfer abort to
+    // unstalled endpoints once `usb-peripheral` no longer calls `EndpointClearStall` after
+    // function drivers have queued requests.
     /// Clear stall condition for the given endpoint.
     ///
     /// See usb20 8.5.3.4 (Stall Handshakes) / 9.4.5 (Clear Feature).
@@ -254,21 +261,29 @@ open protocol UsbDci {
     /// Must only be called for endpoints that have been configured via `ConfigureEndpoint` and
     /// have not been disabled. Calling this on an endpoint that is not stalled is a no-op.
     ///
-    /// As required by USB 2.0 Section 9.4.5, clearing the halt feature also resets the endpoint's
-    /// data toggle bit to `DATA0` in hardware.
+    /// When the endpoint is stalled, any pre-halt active transfers are aborted and completed with
+    /// `ZX_ERR_IO_REFUSED` (see [`fuchsia.hardware.usb.endpoint/Completion.status`]) before the
+    /// hardware stall is cleared and the data toggle bit is reset to `DATA0` (as required by
+    /// USB 2.0 Section 9.4.5). Requests parked while stalled are preserved and start after the
+    /// stall is cleared.
     ///
-    /// This method replies after the hardware stall is cleared and the data toggle is reset.
+    /// This method replies after any pre-halt active transfers have ended, the hardware stall is
+    /// cleared, and the data toggle is reset.
     ///
     /// * error:
     ///     * `ZX_ERR_INVALID_ARGS` if the endpoint address is invalid or not active.
     ///     * `ZX_ERR_BAD_STATE` if the controller is stopped.
+    ///     * `ZX_ERR_IO_NOT_PRESENT` if the controller is powered off or disconnecting.
     flexible EndpointClearStall(struct {
         ep_address uint8;
     }) -> () error zx.Status;
 
     /// Cancel all pending transactions for the given endpoint.
     ///
-    /// All cancelled transactions are completed with `ZX_ERR_CANCELED`.
+    /// All cancelled transactions are completed with `ZX_ERR_IO_REFUSED` to distinguish
+    /// control-plane aborts from explicit client-initiated cancellation via
+    /// [`fuchsia.hardware.usb.endpoint/Endpoint.CancelAll`] (which completes with
+    /// `ZX_ERR_CANCELED`); see [`fuchsia.hardware.usb.endpoint/Completion.status`].
     ///
     /// Must only be called for active/configured endpoints. Calling this when there are no pending
     /// transfers is a no-op.
@@ -277,6 +292,7 @@ open protocol UsbDci {
     ///
     /// * error:
     ///     * `ZX_ERR_INVALID_ARGS` if the endpoint address is invalid.
+    ///     * `ZX_ERR_IO_NOT_PRESENT` if the controller is powered off or disconnecting.
     flexible CancelAll(struct {
         ep_address uint8;
     }) -> () error zx.Status;
@@ -374,7 +390,8 @@ open protocol UsbDciInterface {
     /// detected.
     ///
     /// If `is_connected` is false, it transitions `usb-peripheral` to an unconfigured state. This
-    /// results in `DisableEndpoint` and `CancelAll` calls to `UsbDci` from the peripheral driver.
+    /// results in `DisableEndpoint` calls to `UsbDci` (along with any function-driver
+    /// [`fuchsia.hardware.usb.endpoint/Endpoint.CancelAll`] calls).
     ///
     /// * error:
     ///     * Any error status indicates the peripheral driver failed to process the event. The DCI

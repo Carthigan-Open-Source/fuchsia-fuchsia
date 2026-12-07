@@ -207,10 +207,11 @@ closed protocol UsbFunction {
     ///
     /// The endpoint must have been allocated and configured.
     ///
-    /// This method returns after the hardware confirms the stall condition is active. All pending
-    /// transfers queued on the endpoint are cancelled and completed with `ZX_ERR_IO_REFUSED` via
-    /// `OnCompletion`. While the endpoint is stalled, any new requests submitted via
-    /// `QueueRequests` must immediately fail and complete with `ZX_ERR_IO_REFUSED`.
+    /// This method returns synchronously after the hardware confirms the stall condition is
+    /// active. In-flight transfers remain held while stalled and new requests submitted via
+    /// [`fuchsia.hardware.usb.endpoint/Endpoint.QueueRequests`] are parked rather than failed;
+    /// any pre-halt active transfers are aborted with `ZX_ERR_IO_REFUSED` on
+    /// [`EndpointClearStall`] (see [`fuchsia.hardware.usb.endpoint/Completion.status`]).
     ///
     /// * error:
     ///     * `ZX_ERR_BAD_STATE` if the function is not configured.
@@ -220,14 +221,21 @@ closed protocol UsbFunction {
         endpoint_address uint8;
     }) -> () error zx.Status;
 
+    // TODO(https://fxbug.dev/585288393): Extend data-toggle reset and active-transfer abort to
+    // unstalled endpoints once `usb-peripheral` no longer calls `EndpointClearStall` after
+    // function drivers have queued requests.
     /// Clear the endpoint's stalled state.
     ///
-    /// The endpoint must have been allocated and configured.
+    /// The endpoint must have been allocated and configured. Calling this on an endpoint that is
+    /// not stalled is a no-op.
     ///
-    /// This method returns after the hardware confirms the stall has been cleared. As required by
-    /// USB 2.0 Section 9.4.5, clearing the halt feature also resets the endpoint's data toggle bit
-    /// to `DATA0` in hardware. The client must resubmit any cancelled transfers once the endpoint
-    /// is cleared. Any requests queued *after* this method returns are processed normally.
+    /// When the endpoint is stalled, any pre-halt active transfers are aborted and completed with
+    /// `ZX_ERR_IO_REFUSED` (see [`fuchsia.hardware.usb.endpoint/Completion.status`]) before the
+    /// hardware stall is cleared and the data toggle bit is reset to `DATA0` (as required by
+    /// USB 2.0 Section 9.4.5). The client may recover or recycle aborted requests as appropriate
+    /// for its transfer direction and protocol. Requests parked while stalled are preserved and
+    /// start after the stall is cleared, and any requests queued after this method returns are
+    /// processed normally.
     ///
     /// * error:
     ///     * `ZX_ERR_BAD_STATE` if the function is not configured.
