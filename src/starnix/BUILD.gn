@@ -63,6 +63,7 @@ bazel_test_suite("bazel_tests") {
       "//src/starnix/modules/iouring/...",
       "//src/starnix/modules/layeredfs/...",
       "//src/starnix/modules/loop/...",
+      "//src/starnix/modules/magma/...",
       "//src/starnix/modules/mmcblk_stub/...",
       "//src/starnix/modules/nanohub/...",
       "//src/starnix/modules/nmfs/...",
