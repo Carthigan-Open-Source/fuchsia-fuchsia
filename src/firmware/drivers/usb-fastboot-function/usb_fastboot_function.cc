@@ -64,6 +64,10 @@ void UsbFastbootFunction::QueueTx() {
     }
 
     const size_t tx_size = std::min(kBulkRequestSize, total_to_send_ - queued_tx_size_);
+    // Pooled requests retain the `BufferRegion::size` from their previous send, and
+    // `CachedCopyTo` will not write past it. Clear buffer bounds so a longer reply is
+    // not truncated to an earlier shorter reply's length.
+    req->clear_buffers();
     zx::result<std::vector<size_t>> actual =
         req->CachedCopyTo(0, static_cast<uint8_t*>(send_vmo_.start()) + queued_tx_size_, tx_size,
                           bulk_in_ep_.GetMapped());

@@ -626,5 +626,66 @@ TEST_F(UsbFastbootFunctionTest, SetConfiguredFalseWithPendingSendDrainsAndCancel
 
   ASSERT_TRUE(driver_test_.StopDriver().is_ok());
 }
+
+TEST_F(UsbFastbootFunctionTest, SendAfterShorterSendIsNotTruncated) {
+  EnableUsb();
+
+  // Cycle every pooled bulk-IN request through a shorter 4-byte send so every
+  // request in the pool retains a 4-byte BufferRegion::size.
+  const std::string_view short_data = "OKAY";
+  for (size_t i = 0; i < kMaxRequestCount; ++i) {
+    fzl::OwnedVmoMapper send_vmo;
+    InitializeSendVmo(send_vmo, short_data);
+    std::thread t([&]() {
+      auto result = client()->Send(send_vmo.Release());
+      ASSERT_TRUE(result.ok());
+      ASSERT_TRUE(result->is_ok());
+    });
+    driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+      env.fake_dev_.fake_endpoint(kBulkInEp).RequestComplete(ZX_OK, short_data.size());
+    });
+    t.join();
+  }
+
+  // Send a longer 12-byte reply using a recycled request and verify the full
+  // payload is queued on the endpoint rather than truncated to 4 bytes.
+  const std::string_view long_data = "DATA13ed0040";
+  fzl::OwnedVmoMapper send_vmo;
+  InitializeSendVmo(send_vmo, long_data);
+
+  libsync::Completion request_queued;
+  driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+    env.fake_dev_.fake_endpoint(kBulkInEp).SetOnQueueRequests([&]() { request_queued.Signal(); });
+  });
+
+  std::thread t([&]() {
+    auto result = client()->Send(send_vmo.Release());
+    ASSERT_TRUE(result.ok());
+    ASSERT_TRUE(result->is_ok());
+  });
+
+  request_queued.Wait();
+
+  zx::result<std::vector<uint8_t>> queued_data = zx::error(ZX_ERR_BAD_STATE);
+  driver_test_.RunInEnvironmentTypeContext([&](UsbFastbootEnvironment& env) {
+    auto& bulk_in = env.fake_dev_.fake_endpoint(kBulkInEp);
+    bulk_in.SetOnQueueRequests(nullptr);
+    queued_data = bulk_in.ReadPendingRequestData();
+    // Complete with `long_data.size()` so `t` unblocks cleanly even if the
+    // queued request was truncated.
+    bulk_in.RequestComplete(ZX_OK, long_data.size());
+  });
+
+  t.join();
+
+  EXPECT_EQ(ZX_OK, queued_data.status_value());
+  if (queued_data.is_ok()) {
+    EXPECT_EQ(queued_data->size(), long_data.size());
+    EXPECT_EQ(
+        std::string_view(reinterpret_cast<const char*>(queued_data->data()), queued_data->size()),
+        long_data);
+  }
+  ASSERT_TRUE(driver_test_.StopDriver().is_ok());
+}
 }  // namespace
 }  // namespace usb_fastboot_function
