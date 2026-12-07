@@ -36,7 +36,6 @@ source_set("debugdata") {
     "//sdk/lib/fdio",
     "//sdk/lib/ld/testing",
     "//zircon/system/ulib/fbl",
-    "//zircon/system/ulib/ldmsg",
     "//zircon/system/ulib/zx",
   ]
   data_deps = [
