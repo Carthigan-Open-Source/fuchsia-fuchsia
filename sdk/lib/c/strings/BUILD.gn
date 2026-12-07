@@ -10,7 +10,20 @@ llvm_libc_source_set("strings") {
     "strncasecmp",
   ]
 
-  deps = [ ":compat" ]
+  deps = [
+    ":compat",
+    ":ffs",
+  ]
+}
+
+# These are used in libc even when the rest of this directory is not.
+# See ../BUILD.gn.
+llvm_libc_source_set("ffs") {
+  functions = [
+    "ffs",
+    "ffsl",
+    "ffsll",
+  ]
 }
 
 llvm_libc_source_set("compat") {
@@ -37,5 +50,8 @@ llvm_libc_source_set("swab") {
 # hidden-visibility symbols and should be safe in any build environment.
 static_library("hermetic") {
   complete_static_lib = true
-  deps = [ ":compat" ]
+  deps = [
+    ":compat",
+    ":ffs",
+  ]
 }
