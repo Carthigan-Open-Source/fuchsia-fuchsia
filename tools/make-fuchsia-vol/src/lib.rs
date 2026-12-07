@@ -262,7 +262,14 @@ pub fn run(mut args: TopLevel) -> Result<(), Error> {
         abr_meta: Range<u64>,
     }
 
+    let block_size: u64 = gpt_disk.logical_block_size().clone().into();
+
     let abr_partitions = if !args.no_abr {
+        let (unused_abr_size, unused_vbmeta_size) = if args.no_dup_abr {
+            (block_size, block_size)
+        } else {
+            (args.abr_size, args.vbmeta_size)
+        };
         Some(Partitions {
             zircon_a: add_partition(
                 &mut gpt_disk,
@@ -279,25 +286,25 @@ pub fn run(mut args: TopLevel) -> Result<(), Error> {
             zircon_b: add_partition(
                 &mut gpt_disk,
                 get_zbi_partition_name(&product_bundle_partitions, Slot::B)?,
-                args.abr_size,
+                unused_abr_size,
                 GPT_ZIRCON_ABR_TYPE_GUID,
             )?,
             vbmeta_b: add_partition(
                 &mut gpt_disk,
                 get_vbmeta_partition_name(&product_bundle_partitions, Slot::B)?,
-                args.vbmeta_size,
+                unused_vbmeta_size,
                 GPT_VBMETA_ABR_TYPE_GUID,
             )?,
             zircon_r: add_partition(
                 &mut gpt_disk,
                 get_zbi_partition_name(&product_bundle_partitions, Slot::R)?,
-                args.abr_size,
-                GPT_VBMETA_ABR_TYPE_GUID,
+                unused_abr_size,
+                GPT_ZIRCON_ABR_TYPE_GUID,
             )?,
             vbmeta_r: add_partition(
                 &mut gpt_disk,
                 get_vbmeta_partition_name(&product_bundle_partitions, Slot::R)?,
-                args.vbmeta_size,
+                unused_vbmeta_size,
                 GPT_VBMETA_ABR_TYPE_GUID,
             )?,
             abr_meta: add_partition(
@@ -311,12 +318,14 @@ pub fn run(mut args: TopLevel) -> Result<(), Error> {
         None
     };
 
-    let block_size: u64 = gpt_disk.logical_block_size().clone().into();
-
     let fvm_part = if !args.ramdisk_only && !args.use_fxfs {
-        let avail =
-            gpt_disk.find_free_sectors().iter().map(|(_offset, length)| length).max().unwrap()
-                * block_size;
+        let avail = gpt_disk
+            .find_free_sectors()
+            .iter()
+            .map(|(_offset, length)| *length)
+            .max()
+            .ok_or_else(|| anyhow!("Not enough free space for system partition"))?
+            * block_size;
         let size = std::cmp::min(avail, args.system_disk_size.unwrap_or(avail));
         if args.use_sparse_fvm {
             Some(add_partition(&mut gpt_disk, "storage-sparse", size, INSTALLER_GUID)?)
@@ -328,10 +337,18 @@ pub fn run(mut args: TopLevel) -> Result<(), Error> {
     };
     let fxfs_part = if !args.ramdisk_only && args.fxfs.is_some() {
         assert!(fvm_part.is_none(), "Can't have both FVM and Fxfs");
-        let size = args.system_disk_size.unwrap_or_else(|| {
-            gpt_disk.find_free_sectors().iter().map(|(_offset, length)| length).max().unwrap()
-                * block_size
-        });
+        let size = match args.system_disk_size {
+            Some(size) => size,
+            None => {
+                gpt_disk
+                    .find_free_sectors()
+                    .iter()
+                    .map(|(_offset, length)| *length)
+                    .max()
+                    .ok_or_else(|| anyhow!("Not enough free space for system partition"))?
+                    * block_size
+            }
+        };
         // For now, we use the same name and type as FVM because the paver looks for this.
         Some(add_partition(&mut gpt_disk, "fvm", size, GPT_FVM_TYPE_GUID)?)
     } else {
@@ -442,11 +459,27 @@ pub fn run(mut args: TopLevel) -> Result<(), Error> {
     if let Some(partitions) = abr_partitions {
         copy_partition(&mut disk, partitions.zircon_a, &args.zircon_a.unwrap())?;
         copy_partition(&mut disk, partitions.vbmeta_a, &args.vbmeta_a.unwrap())?;
-        copy_partition(&mut disk, partitions.zircon_b, &args.zircon_b.unwrap())?;
-        copy_partition(&mut disk, partitions.vbmeta_b, &args.vbmeta_b.unwrap())?;
-        copy_partition(&mut disk, partitions.zircon_r, &args.zircon_r.unwrap())?;
-        copy_partition(&mut disk, partitions.vbmeta_r, &args.vbmeta_r.unwrap())?;
-        write_abr(&mut disk, partitions.abr_meta.start, args.abr_boot)?;
+        if args.no_dup_abr {
+            if args.resize.is_none() {
+                // Clear stale data when reusing an untruncated existing disk/file;
+                // truncated --resize images already leave these blocks as sparse zeros.
+                let zeros = vec![0u8; block_size as usize];
+                for part in [
+                    &partitions.zircon_b,
+                    &partitions.vbmeta_b,
+                    &partitions.zircon_r,
+                    &partitions.vbmeta_r,
+                ] {
+                    disk.write_all_at(&zeros, part.start)?;
+                }
+            }
+        } else {
+            copy_partition(&mut disk, partitions.zircon_b, &args.zircon_b.unwrap())?;
+            copy_partition(&mut disk, partitions.vbmeta_b, &args.vbmeta_b.unwrap())?;
+            copy_partition(&mut disk, partitions.zircon_r, &args.zircon_r.unwrap())?;
+            copy_partition(&mut disk, partitions.vbmeta_r, &args.vbmeta_r.unwrap())?;
+        }
+        write_abr(&mut disk, partitions.abr_meta.start, args.abr_boot, args.no_dup_abr)?;
     }
 
     if let Some(fvm_part) = fvm_part {
@@ -494,6 +527,15 @@ fn check_args(args: &mut TopLevel) -> Result<(), Error> {
         bail!("--blob incompatbile with --use-sparse-fvm|--sparse-fvm");
     }
 
+    if args.no_dup_abr {
+        if args.no_abr {
+            bail!("--no-dup-abr incompatible with --no-abr");
+        }
+        if !matches!(args.abr_boot, BootPart::BootA) {
+            bail!("--no-dup-abr is only supported with --abr-boot a");
+        }
+    }
+
     if args.sparse_fvm.is_some() {
         args.use_sparse_fvm = true
     }
@@ -532,7 +574,9 @@ fn check_args(args: &mut TopLevel) -> Result<(), Error> {
     // Apply the --zbi argument to the zircon_[a|b] args, if it's been specified.
     if let Some(path) = &args.zbi {
         args.zircon_a.get_or_insert_with(|| path.clone());
-        args.zircon_b.get_or_insert_with(|| path.clone());
+        if !args.no_dup_abr {
+            args.zircon_b.get_or_insert_with(|| path.clone());
+        }
     }
 
     // If there's a product bundle, use that for all remaining, unset, image paths.
@@ -541,7 +585,9 @@ fn check_args(args: &mut TopLevel) -> Result<(), Error> {
             ProductBundle::V2(product_bundle) => {
                 // If the bundle contains images for slot b, use them for slot b args that haven't
                 // been provided.
-                if let Some(system_b) = product_bundle.system_b {
+                if !args.no_dup_abr
+                    && let Some(system_b) = product_bundle.system_b
+                {
                     for image in &system_b {
                         match image {
                             Image::ZBI { path, .. } => {
@@ -561,13 +607,17 @@ fn check_args(args: &mut TopLevel) -> Result<(), Error> {
                     for image in &system_a {
                         match image {
                             Image::ZBI { path, .. } => {
-                                args.zbi.get_or_insert_with(|| path.clone());
                                 args.zircon_a.get_or_insert_with(|| path.clone());
-                                args.zircon_b.get_or_insert_with(|| path.clone());
+                                if !args.no_dup_abr {
+                                    args.zbi.get_or_insert_with(|| path.clone());
+                                    args.zircon_b.get_or_insert_with(|| path.clone());
+                                }
                             }
                             Image::VBMeta(utf8_path_buf) => {
                                 args.vbmeta_a.get_or_insert_with(|| utf8_path_buf.clone());
-                                args.vbmeta_b.get_or_insert_with(|| utf8_path_buf.clone());
+                                if !args.no_dup_abr {
+                                    args.vbmeta_b.get_or_insert_with(|| utf8_path_buf.clone());
+                                }
                             }
 
                             // Always set these paths if present in the product bundle, but they
@@ -605,7 +655,9 @@ fn check_args(args: &mut TopLevel) -> Result<(), Error> {
                 }
 
                 // And the recovery zbi
-                if let Some(system_r) = product_bundle.system_r {
+                if !args.no_dup_abr
+                    && let Some(system_r) = product_bundle.system_r
+                {
                     for image in &system_r {
                         match image {
                             Image::ZBI { path, .. } => {
@@ -642,24 +694,28 @@ fn check_args(args: &mut TopLevel) -> Result<(), Error> {
         dependencies.push(bootloader);
     }
 
-    ensure!(args.zbi.is_some(), "Missing --zbi");
-    dependencies.push(args.zbi.as_ref().unwrap());
-    ensure!(args.zedboot.is_some(), "Missing --zedboot");
-    dependencies.push(args.zedboot.as_ref().unwrap());
+    if !args.no_dup_abr {
+        ensure!(args.zbi.is_some(), "Missing --zbi");
+        dependencies.push(args.zbi.as_ref().unwrap());
+        ensure!(args.zedboot.is_some(), "Missing --zedboot");
+        dependencies.push(args.zedboot.as_ref().unwrap());
+    }
 
     if !args.no_abr {
         ensure!(args.zircon_a.is_some(), "Missing --zircon_a");
         dependencies.push(args.zircon_a.as_ref().unwrap());
         ensure!(args.vbmeta_a.is_some(), "Missing --vbmeta_a");
         dependencies.push(args.vbmeta_a.as_ref().unwrap());
-        ensure!(args.zircon_b.is_some(), "Missing --zircon_b");
-        dependencies.push(args.zircon_b.as_ref().unwrap());
-        ensure!(args.vbmeta_b.is_some(), "Missing --vbmeta_b");
-        dependencies.push(args.vbmeta_b.as_ref().unwrap());
-        ensure!(args.zircon_r.is_some(), "Missing --zircon_r");
-        dependencies.push(args.zircon_r.as_ref().unwrap());
-        ensure!(args.vbmeta_r.is_some(), "Missing --vbmeta_r");
-        dependencies.push(args.vbmeta_r.as_ref().unwrap());
+        if !args.no_dup_abr {
+            ensure!(args.zircon_b.is_some(), "Missing --zircon_b");
+            dependencies.push(args.zircon_b.as_ref().unwrap());
+            ensure!(args.vbmeta_b.is_some(), "Missing --vbmeta_b");
+            dependencies.push(args.vbmeta_b.as_ref().unwrap());
+            ensure!(args.zircon_r.is_some(), "Missing --zircon_r");
+            dependencies.push(args.zircon_r.as_ref().unwrap());
+            ensure!(args.vbmeta_r.is_some(), "Missing --vbmeta_r");
+            dependencies.push(args.vbmeta_r.as_ref().unwrap());
+        }
     }
 
     if !args.ramdisk_only {
@@ -742,6 +798,7 @@ fn add_partition<D: DiskDevice>(
     size: u64,
     part_type: PartType,
 ) -> Result<Range<u64>, Error> {
+    ensure!(size > 0, "Failed to add {} partition: size must be greater than zero", name);
     let part_id = disk
         .add_partition(name, size, part_type, 0, None)
         .context(format!("Failed to add {} partition (size={})", name, size))?;
@@ -896,14 +953,21 @@ impl AbrSlotData {
 }
 
 // Writes the ABR to the disk at `offset`.
-fn write_abr(disk: &mut File, offset: u64, boot_part: BootPart) -> Result<(), Error> {
+fn write_abr(
+    disk: &mut File,
+    offset: u64,
+    boot_part: BootPart,
+    no_dup_abr: bool,
+) -> Result<(), Error> {
     let data = AbrData {
         magic: b"\0AB0".clone(),
         version_major: 2,
         version_minor: 1,
         slot_data: match boot_part {
             BootPart::BootA => {
-                [AbrSlotData::with_priority(MAX_PRIORITY), AbrSlotData::with_priority(1)]
+                let slot_b =
+                    if no_dup_abr { AbrSlotData::default() } else { AbrSlotData::with_priority(1) };
+                [AbrSlotData::with_priority(MAX_PRIORITY), slot_b]
             }
             BootPart::BootB => {
                 [AbrSlotData::with_priority(1), AbrSlotData::with_priority(MAX_PRIORITY)]
@@ -963,7 +1027,7 @@ pub fn make_empty_disk_with_uefi(disk_path: &Path, efi_data: &[u8]) -> anyhow::R
         _vbmeta_a: add_partition(&mut gpt_disk, "vbmeta_a", VBMETA_SIZE, GPT_VBMETA_ABR_TYPE_GUID)?,
         _zircon_b: add_partition(&mut gpt_disk, "zircon_b", ABR_SIZE, GPT_ZIRCON_ABR_TYPE_GUID)?,
         _vbmeta_b: add_partition(&mut gpt_disk, "vbmeta_b", VBMETA_SIZE, GPT_VBMETA_ABR_TYPE_GUID)?,
-        _zircon_r: add_partition(&mut gpt_disk, "zircon_r", ABR_SIZE, GPT_VBMETA_ABR_TYPE_GUID)?,
+        _zircon_r: add_partition(&mut gpt_disk, "zircon_r", ABR_SIZE, GPT_ZIRCON_ABR_TYPE_GUID)?,
         _vbmeta_r: add_partition(&mut gpt_disk, "vbmeta_r", VBMETA_SIZE, GPT_VBMETA_ABR_TYPE_GUID)?,
         _abr_meta: add_partition(
             &mut gpt_disk,
@@ -1366,5 +1430,354 @@ mod tests {
         check_args(&mut args).unwrap();
         assert!(args.ramdisk_only);
         assert!(!args.use_fxfs);
+    }
+
+    #[test]
+    fn test_no_dup_abr_skips_b_and_r_payloads_and_shrinks_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(tmp.path()).unwrap();
+        let test_data_dir = test_data_dir();
+
+        for i in 0..11 {
+            std::fs::write(dir.join(format!("placeholder.{}", i)), vec![i; 8192]).unwrap();
+        }
+
+        const EFI_BYTES: u64 = 40_000_000;
+        const ABR_BYTES: u64 = 20 * 1024 * 1024;
+        // 64 MiB fits bootloader (40 MB) + zircon_a (20 MiB) + vbmeta_a + durable_boot +
+        // 4 minimal 1-block B/R entries, but cannot fit 3 x 20 MiB ABR slots.
+        const SMALL_IMAGE_SIZE: u64 = 64 * 1024 * 1024;
+
+        let efi_str = EFI_BYTES.to_string();
+        let abr_str = ABR_BYTES.to_string();
+        let size_str = SMALL_IMAGE_SIZE.to_string();
+        let common_args = |path: &Utf8Path| {
+            vec![
+                path.as_str().to_string(),
+                "--ramdisk-only".to_string(),
+                "--abr-size".to_string(),
+                abr_str.clone(),
+                "--efi-size".to_string(),
+                efi_str.clone(),
+                "--resize".to_string(),
+                size_str.clone(),
+                "--seed".to_string(),
+                "test_no_dup_abr".to_string(),
+                "--bootloader".to_string(),
+                dir.join("placeholder.0").to_string(),
+                "--zbi".to_string(),
+                dir.join("placeholder.1").to_string(),
+                "--zedboot".to_string(),
+                dir.join("placeholder.2").to_string(),
+                "--zircon-a".to_string(),
+                dir.join("placeholder.5").to_string(),
+                "--vbmeta-a".to_string(),
+                dir.join("placeholder.6").to_string(),
+                "--zircon-b".to_string(),
+                dir.join("placeholder.7").to_string(),
+                "--vbmeta-b".to_string(),
+                dir.join("placeholder.8").to_string(),
+                "--zircon-r".to_string(),
+                dir.join("placeholder.9").to_string(),
+                "--vbmeta-r".to_string(),
+                dir.join("placeholder.10").to_string(),
+                "--mkfs-msdosfs".to_string(),
+                test_data_dir.join("mkfs-msdosfs").to_string(),
+            ]
+        };
+
+        // Without --no-dup-abr, 3 x 20 MiB + 40 MB exceeds 64 MiB.
+        let full_path = dir.join("full.raw");
+        let full_argv = common_args(&full_path);
+        let full_refs: Vec<&str> = full_argv.iter().map(String::as_str).collect();
+        assert!(
+            run(TopLevel::from_args(&["make-fuchsia-vol"], &full_refs).unwrap()).is_err(),
+            "default duplicated ABR layout should not fit in 64 MiB"
+        );
+
+        // With --no-dup-abr, the exact same 64 MiB image succeeds.
+        let compact_path = dir.join("compact.raw");
+        let mut compact_argv = common_args(&compact_path);
+        compact_argv.push("--no-dup-abr".to_string());
+        compact_argv.push("--depfile".to_string());
+        let compact_refs: Vec<&str> = compact_argv.iter().map(String::as_str).collect();
+        run(TopLevel::from_args(&["make-fuchsia-vol"], &compact_refs).unwrap())
+            .expect("run with --no-dup-abr failed");
+
+        assert_eq!(std::fs::metadata(&compact_path).unwrap().len(), SMALL_IMAGE_SIZE);
+
+        // Depfile must include slot A inputs and exclude unused B/R/zedboot inputs.
+        let depfile = std::fs::read_to_string(format!("{compact_path}.d")).unwrap();
+        assert!(depfile.contains("placeholder.0"), "depfile missing bootloader: {depfile}");
+        assert!(depfile.contains("placeholder.5"), "depfile missing zircon_a: {depfile}");
+        assert!(depfile.contains("placeholder.6"), "depfile missing vbmeta_a: {depfile}");
+        for unused in
+            ["placeholder.2", "placeholder.7", "placeholder.8", "placeholder.9", "placeholder.10"]
+        {
+            assert!(!depfile.contains(unused), "depfile unexpectedly contains {unused}: {depfile}");
+        }
+
+        let disk = read_disk(&compact_path).unwrap();
+        let lbs = *disk.logical_block_size();
+        let block_size = u64::from(lbs);
+        let find_part = |name: &str| {
+            disk.partitions()
+                .values()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("missing partition {name}"))
+                .clone()
+        };
+
+        let expected_layout = [
+            ("bootloader", GUID_BOOTLOADER_STRING, EFI_BYTES),
+            ("zircon_a", GPT_ZIRCON_ABR_TYPE_GUID, ABR_BYTES),
+            ("vbmeta_a", GPT_VBMETA_ABR_TYPE_GUID, args::VBMETA_SIZE),
+            ("zircon_b", GPT_ZIRCON_ABR_TYPE_GUID, block_size),
+            ("vbmeta_b", GPT_VBMETA_ABR_TYPE_GUID, block_size),
+            ("zircon_r", GPT_ZIRCON_ABR_TYPE_GUID, block_size),
+            ("vbmeta_r", GPT_VBMETA_ABR_TYPE_GUID, block_size),
+            ("durable_boot", GPT_DURABLE_BOOT_TYPE_GUID, args::VBMETA_SIZE),
+        ];
+        assert_eq!(disk.partitions().len(), expected_layout.len());
+        for (name, expected_type, expected_size) in expected_layout {
+            let p = find_part(name);
+            assert_eq!(p.part_type_guid, expected_type, "wrong type GUID for {name}");
+            assert_eq!(p.bytes_len(lbs).unwrap(), expected_size, "wrong size for {name}");
+        }
+
+        let file = File::open(&compact_path).unwrap();
+        let mut buf = vec![0u8; 8192];
+        file.read_exact_at(&mut buf, find_part("zircon_a").bytes_start(lbs).unwrap()).unwrap();
+        assert_eq!(buf, vec![5u8; 8192]);
+        file.read_exact_at(&mut buf, find_part("vbmeta_a").bytes_start(lbs).unwrap()).unwrap();
+        assert_eq!(buf, vec![6u8; 8192]);
+
+        for empty_name in ["zircon_b", "vbmeta_b", "zircon_r", "vbmeta_r"] {
+            let mut sector = vec![0xffu8; block_size as usize];
+            file.read_exact_at(&mut sector, find_part(empty_name).bytes_start(lbs).unwrap())
+                .unwrap();
+            assert_eq!(sector, vec![0u8; block_size as usize], "{empty_name} must be zero-filled");
+        }
+
+        // Verify durable_boot ABR metadata activates slot A with priority 15, 7 tries, zeroed slot B, and valid CRC.
+        let mut abr_buf = [0u8; std::mem::size_of::<AbrData>() + 4];
+        file.read_exact_at(&mut abr_buf, find_part("durable_boot").bytes_start(lbs).unwrap())
+            .unwrap();
+        let (body, crc_bytes) = abr_buf.split_at(std::mem::size_of::<AbrData>());
+        assert_eq!(&body[0..4], b"\0AB0");
+        assert_eq!(body[4], 2);
+        assert_eq!(body[5], 1);
+        assert_eq!(&body[8..11], &[MAX_PRIORITY, MAX_TRIES, 0]);
+        assert_eq!(&body[12..15], &[0, 0, 0]);
+        let expected_crc = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC).checksum(body);
+        assert_eq!(u32::from_be_bytes(crc_bytes.try_into().unwrap()), expected_crc);
+    }
+
+    #[test]
+    fn test_no_dup_abr_tight_aligned_without_b_r_args_and_clears_existing_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(tmp.path()).unwrap();
+        let test_data_dir = test_data_dir();
+
+        let bootloader = dir.join("bootloader.efi");
+        let zircon_a = dir.join("zircon_a.zbi");
+        let vbmeta_a = dir.join("vbmeta_a.vbmeta");
+        std::fs::write(&bootloader, vec![0x11u8; 4096]).unwrap();
+        std::fs::write(&zircon_a, vec![0x22u8; 10_000]).unwrap();
+        std::fs::write(&vbmeta_a, vec![0x33u8; 1024]).unwrap();
+
+        // Pre-fill an existing 42 MiB image with non-zero bytes and omit --resize so
+        // --no-dup-abr must zero the minimal 1-block B/R partitions in place.
+        const IMAGE_SIZE: u64 = 42 * 1024 * 1024;
+        let image_path = dir.join("existing.raw");
+        {
+            let f = File::create(&image_path).unwrap();
+            f.set_len(IMAGE_SIZE).unwrap();
+            // Fill the area right after the 40_000_000-byte ESP partition where ABR entries land.
+            f.write_all_at(&vec![0xAAu8; 256 * 1024], 40_000_000).unwrap();
+        }
+
+        // Omit --zbi, --zedboot, --zircon-b, --vbmeta-b, --zircon-r, and --vbmeta-r,
+        // and pass a non-block-aligned tight --abr-size of 10_000 bytes (rounds up to 10_240).
+        run(TopLevel::from_args(
+            &["make-fuchsia-vol"],
+            &[
+                image_path.as_str(),
+                "--ramdisk-only",
+                "--no-dup-abr",
+                "--efi-size",
+                "40000000",
+                "--abr-size",
+                "10000",
+                "--bootloader",
+                bootloader.as_str(),
+                "--zircon-a",
+                zircon_a.as_str(),
+                "--vbmeta-a",
+                vbmeta_a.as_str(),
+                "--mkfs-msdosfs",
+                test_data_dir.join("mkfs-msdosfs").as_str(),
+            ],
+        )
+        .unwrap())
+        .expect("run failed");
+
+        let disk = read_disk(&image_path).unwrap();
+        let lbs = *disk.logical_block_size();
+        let block_size = u64::from(lbs);
+        let find_part = |name: &str| disk.partitions().values().find(|p| p.name == name).unwrap();
+        assert_eq!(find_part("zircon_a").bytes_len(lbs).unwrap(), 10_240);
+        assert_eq!(find_part("zircon_r").part_type_guid, GPT_ZIRCON_ABR_TYPE_GUID);
+
+        let file = File::open(&image_path).unwrap();
+        for empty_name in ["zircon_b", "vbmeta_b", "zircon_r", "vbmeta_r"] {
+            let p = find_part(empty_name);
+            assert_eq!(p.bytes_len(lbs).unwrap(), block_size);
+            let mut sector = vec![0xFFu8; block_size as usize];
+            file.read_exact_at(&mut sector, p.bytes_start(lbs).unwrap()).unwrap();
+            assert_eq!(
+                sector,
+                vec![0u8; block_size as usize],
+                "stale bytes remained in {empty_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_no_dup_abr_check_args_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(tmp.path()).unwrap();
+        write_test_v2_bundle(dir, false);
+        let bootloader = dir.join("bootloader.efi");
+        std::fs::write(&bootloader, b"efi").unwrap();
+
+        let disk = dir.join("disk.raw");
+        let make_args = |extra: &[&str]| {
+            let mut argv = vec![
+                disk.as_str(),
+                "--bootloader",
+                bootloader.as_str(),
+                "--product-bundle",
+                dir.as_str(),
+                "--no-dup-abr",
+            ];
+            argv.extend_from_slice(extra);
+            TopLevel::from_args(&["make-fuchsia-vol"], &argv).unwrap()
+        };
+
+        let mut args = make_args(&[]);
+        check_args(&mut args).unwrap();
+        assert!(args.zircon_a.is_some());
+        assert!(args.vbmeta_a.is_some());
+        assert!(args.zbi.is_none());
+        assert!(args.zircon_b.is_none());
+        assert!(args.vbmeta_b.is_none());
+        assert!(args.zircon_r.is_none());
+        assert!(args.vbmeta_r.is_none());
+        assert!(args.zedboot.is_none());
+
+        let err = check_args(&mut make_args(&["--no-abr"])).unwrap_err();
+        assert!(err.to_string().contains("--no-dup-abr incompatible with --no-abr"), "{err}");
+
+        for slot in ["b", "r"] {
+            let err = check_args(&mut make_args(&["--abr-boot", slot])).unwrap_err();
+            assert!(
+                err.to_string().contains("--no-dup-abr is only supported with --abr-boot a"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_zero_partition_size_and_full_disk_return_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(tmp.path()).unwrap();
+        let test_data_dir = test_data_dir();
+
+        let bootloader = dir.join("bootloader.efi");
+        let zircon_a = dir.join("zircon_a.zbi");
+        let vbmeta_a = dir.join("vbmeta_a.vbmeta");
+        let sparse_fvm = dir.join("sparse.fvm");
+        for path in [&bootloader, &zircon_a, &vbmeta_a, &sparse_fvm] {
+            std::fs::write(path, vec![1u8; 512]).unwrap();
+        }
+
+        // --abr-size 0 should return an Err instead of panicking in gpt::add_partition.
+        let err = run(TopLevel::from_args(
+            &["make-fuchsia-vol"],
+            &[
+                dir.join("zero_abr.raw").as_str(),
+                "--ramdisk-only",
+                "--no-dup-abr",
+                "--efi-size",
+                "40000000",
+                "--abr-size",
+                "0",
+                "--resize",
+                "42000000",
+                "--bootloader",
+                bootloader.as_str(),
+                "--zircon-a",
+                zircon_a.as_str(),
+                "--vbmeta-a",
+                vbmeta_a.as_str(),
+                "--mkfs-msdosfs",
+                test_data_dir.join("mkfs-msdosfs").as_str(),
+            ],
+        )
+        .unwrap())
+        .unwrap_err();
+        assert!(err.to_string().contains("size must be greater than zero"), "{err}");
+
+        // Exact fit for GPT headers (34 + 33 sectors) + efi + ABR entries leaves 0 sectors
+        // for the system partition, which should return an Err instead of panicking.
+        const BLOCK: u64 = 512;
+        const EFI: u64 = 40_000_000;
+        const ABR: u64 = 8192;
+        let exact_no_fvm =
+            (34 + 33) * BLOCK + EFI + ABR + args::VBMETA_SIZE + 4 * BLOCK + args::VBMETA_SIZE;
+        let err = run(TopLevel::from_args(
+            &["make-fuchsia-vol"],
+            &[
+                dir.join("no_fvm_space.raw").as_str(),
+                "--no-dup-abr",
+                "--efi-size",
+                &EFI.to_string(),
+                "--abr-size",
+                &ABR.to_string(),
+                "--resize",
+                &exact_no_fvm.to_string(),
+                "--bootloader",
+                bootloader.as_str(),
+                "--zircon-a",
+                zircon_a.as_str(),
+                "--vbmeta-a",
+                vbmeta_a.as_str(),
+                "--sparse-fvm",
+                sparse_fvm.as_str(),
+                "--mkfs-msdosfs",
+                test_data_dir.join("mkfs-msdosfs").as_str(),
+            ],
+        )
+        .unwrap())
+        .unwrap_err();
+        assert!(err.to_string().contains("Not enough free space for system partition"), "{err}");
+    }
+
+    #[test]
+    fn test_make_empty_disk_with_uefi_zircon_r_guid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let disk_path = tmp.path().join("empty.raw");
+        make_empty_disk_with_uefi(&disk_path, b"efi").unwrap();
+
+        let disk = read_disk(&disk_path).unwrap();
+        for name in ["zircon_a", "zircon_b", "zircon_r"] {
+            let p = disk.partitions().values().find(|p| p.name == name).unwrap();
+            assert_eq!(p.part_type_guid, GPT_ZIRCON_ABR_TYPE_GUID, "wrong type GUID for {name}");
+        }
+        for name in ["vbmeta_a", "vbmeta_b", "vbmeta_r"] {
+            let p = disk.partitions().values().find(|p| p.name == name).unwrap();
+            assert_eq!(p.part_type_guid, GPT_VBMETA_ABR_TYPE_GUID, "wrong type GUID for {name}");
+        }
     }
 }

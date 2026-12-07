@@ -142,6 +142,12 @@ pub struct TopLevel {
     #[argh(switch)]
     pub no_abr: bool,
 
+    /// keep A/B/R GPT partition entries, but only populate slot A (allocate
+    /// minimal 1-block empty partitions for zircon_b, vbmeta_b, zircon_r, and
+    /// vbmeta_r)
+    #[argh(switch)]
+    pub no_dup_abr: bool,
+
     /// path to partition image for Zircon-A (default: from --zbi)
     #[argh(option)]
     pub zircon_a: Option<Utf8PathBuf>,
