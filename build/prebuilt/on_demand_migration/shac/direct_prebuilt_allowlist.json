@@ -167,7 +167,6 @@
     "src/media/codec/codecs/vaapi/test/BUILD.gn": 2,
     "src/media/codec/examples/BUILD.gn": 15,
     "src/media/drivers/amlogic_decoder/BUILD.gn": 1,
-    "src/media/lib/ffmpeg/BUILD.gn": 1,
     "src/media/sounds/example/BUILD.gn": 1,
     "src/media/sounds/soundplayer/BUILD.gn": 2,
     "src/media/stream_processors/test/BUILD.gn": 1,
