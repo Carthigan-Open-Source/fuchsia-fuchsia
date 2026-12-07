@@ -225,11 +225,23 @@ void DevicePort::GetInitialPowerDependencyToken(fit::callback<void(zx_status_t)>
       });
 }
 
-void DevicePort::StatusChanged(const netdev::wire::PortStatus& new_status) {
+void DevicePort::StatusChanged(const netdev::wire::PortStatus& new_status,
+                               zx::eventpair wake_lease) {
   fbl::AutoLock lock(&lock_);
   status_ = fidl::ToNatural(new_status);
-  for (auto& w : watchers_) {
-    w.PushStatus(new_status);
+  for (auto it = watchers_.begin(); it != watchers_.end();) {
+    auto& w = *it;
+    ++it;
+    zx::eventpair watcher_lease;
+    if (wake_lease.is_valid()) {
+      if (it == watchers_.end()) {
+        watcher_lease = std::move(wake_lease);
+      } else if (zx_status_t status = wake_lease.duplicate(ZX_RIGHT_SAME_RIGHTS, &watcher_lease);
+                 status != ZX_OK) {
+        LOGF_ERROR("failed to duplicate wake_lease: %s", zx_status_get_string(status));
+      }
+    }
+    w.PushStatus(new_status, std::move(watcher_lease));
   }
 }
 

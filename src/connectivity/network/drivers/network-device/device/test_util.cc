@@ -224,21 +224,22 @@ void FakeNetworkPortImpl::RemoveSync() {
   WaitForPortRemoval();
 }
 
-void FakeNetworkPortImpl::SetOnline(bool online) {
+void FakeNetworkPortImpl::SetOnline(bool online, zx::eventpair wake_lease) {
   PortStatus status = status_;
   status.flags = online ? netdev::wire::StatusFlags::kOnline : netdev::wire::StatusFlags();
-  SetStatus(status);
+  SetStatus(status, std::move(wake_lease));
 }
 
-void FakeNetworkPortImpl::SetStatus(const PortStatus& status) {
+void FakeNetworkPortImpl::SetStatus(const PortStatus& status, zx::eventpair wake_lease) {
   status_ = status;
   if (netdev_ifc_ && netdev_ifc_->is_valid()) {
     fidl::Arena fidl_arena;
     auto builder = fuchsia_hardware_network::wire::PortStatus::Builder(fidl_arena);
     builder.mtu(status_.mtu).flags(status_.flags);
     fdf::Arena arena('NETD');
-    EXPECT_TRUE(
-        netdev_ifc_->buffer(arena)->PortStatusChanged(id_, builder.Build(), zx::eventpair{}).ok());
+    EXPECT_TRUE(netdev_ifc_->buffer(arena)
+                    ->PortStatusChanged(id_, builder.Build(), std::move(wake_lease))
+                    .ok());
   }
 }
 

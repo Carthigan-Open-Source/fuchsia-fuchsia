@@ -7,6 +7,7 @@
 
 #include <lib/sync/completion.h>
 #include <lib/zx/event.h>
+#include <lib/zx/eventpair.h>
 
 #include <memory>
 #include <vector>
@@ -93,10 +94,9 @@ class RxFidlReturn : public fbl::DoublyLinkedListable<std::unique_ptr<RxFidlRetu
  public:
   RxFidlReturn()
       : buffer_({
-            .meta =
-                {
-                    .frame_type = netdev::wire::FrameType::kEthernet,
-                },
+            .meta = {
+                .frame_type = netdev::wire::FrameType::kEthernet,
+            },
             .data =
                 fidl::VectorView<fuchsia_hardware_network_driver::wire::RxBufferPart>::FromExternal(
                     parts_.data(), 0),
@@ -198,8 +198,8 @@ class FakeNetworkPortImpl : public fdf::WireServer<fuchsia_hardware_network_driv
 
   const zx::event& events() const { return event_; }
 
-  void SetOnline(bool online);
-  void SetStatus(const PortStatus& status);
+  void SetOnline(bool online, zx::eventpair wake_lease = {});
+  void SetStatus(const PortStatus& status, zx::eventpair wake_lease = {});
 
  private:
   DISALLOW_COPY_ASSIGN_AND_MOVE(FakeNetworkPortImpl);

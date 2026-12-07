@@ -1692,6 +1692,76 @@ TEST_F(NetworkDeviceTest, ObserveStatus) {
       watcher.client_end().channel().wait_one(ZX_CHANNEL_PEER_CLOSED, TEST_DEADLINE, nullptr));
 }
 
+TEST_F(NetworkDeviceTest, ObserveStatusWakeLease) {
+  using netdev::wire::StatusFlags;
+  ASSERT_OK(CreateDeviceWithPort13());
+
+  zx::result port = OpenPort(kPort13);
+  ASSERT_OK(port.status_value());
+
+  auto [client_end1, server_end1] = fidl::Endpoints<netdev::StatusWatcher>::Create();
+  fidl::WireSyncClient watcher1{std::move(client_end1)};
+  ASSERT_OK(port->GetStatusWatcher(std::move(server_end1), 3).status());
+
+  auto [client_end2, server_end2] = fidl::Endpoints<netdev::StatusWatcher>::Create();
+  fidl::WireSyncClient watcher2{std::move(client_end2)};
+  ASSERT_OK(port->GetStatusWatcher(std::move(server_end2), 3).status());
+
+  // Consume initial status snapshots; neither should carry a wake lease.
+  for (auto* watcher : {&watcher1, &watcher2}) {
+    fidl::WireResult result = (*watcher)->WatchStatus();
+    ASSERT_OK(result.status());
+    ASSERT_EQ(result.value().port_status.flags(), StatusFlags());
+    ASSERT_FALSE(result.value().wake_lease.is_valid());
+  }
+
+  // Trigger a status change with a wake lease and verify both watchers receive duplicated tokens.
+  zx::eventpair lease_peer, lease_token;
+  ASSERT_OK(zx::eventpair::create(0, &lease_peer, &lease_token));
+  ASSERT_OK(lease_peer.signal_peer(0, ZX_USER_SIGNAL_0));
+  port13_.SetOnline(true, std::move(lease_token));
+
+  zx::eventpair received1, received2;
+  {
+    fidl::WireResult result = watcher1->WatchStatus();
+    ASSERT_OK(result.status());
+    ASSERT_EQ(result.value().port_status.flags(), StatusFlags::kOnline);
+    ASSERT_TRUE(result.value().wake_lease.is_valid());
+    EXPECT_OK(
+        result.value().wake_lease.wait_one(ZX_USER_SIGNAL_0, zx::time::infinite_past(), nullptr));
+    received1 = std::move(result.value().wake_lease);
+  }
+  {
+    fidl::WireResult result = watcher2->WatchStatus();
+    ASSERT_OK(result.status());
+    ASSERT_EQ(result.value().port_status.flags(), StatusFlags::kOnline);
+    ASSERT_TRUE(result.value().wake_lease.is_valid());
+    EXPECT_OK(
+        result.value().wake_lease.wait_one(ZX_USER_SIGNAL_0, zx::time::infinite_past(), nullptr));
+    received2 = std::move(result.value().wake_lease);
+  }
+
+  // A watcher created after the transition must not receive the previous wake lease.
+  {
+    auto [client_end3, server_end3] = fidl::Endpoints<netdev::StatusWatcher>::Create();
+    fidl::WireSyncClient watcher3{std::move(client_end3)};
+    ASSERT_OK(port->GetStatusWatcher(std::move(server_end3), 1).status());
+    fidl::WireResult result = watcher3->WatchStatus();
+    ASSERT_OK(result.status());
+    ASSERT_EQ(result.value().port_status.flags(), StatusFlags::kOnline);
+    ASSERT_FALSE(result.value().wake_lease.is_valid());
+  }
+
+  // Lease remains open until both watchers drop their tokens.
+  EXPECT_STATUS(lease_peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), nullptr),
+                ZX_ERR_TIMED_OUT);
+  received1.reset();
+  EXPECT_STATUS(lease_peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), nullptr),
+                ZX_ERR_TIMED_OUT);
+  received2.reset();
+  EXPECT_OK(lease_peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, TEST_DEADLINE, nullptr));
+}
+
 // Test that returning tx buffers in the body of QueueTx is allowed and works.
 TEST_F(NetworkDeviceTest, ReturnTxInline) {
   impl_.set_immediate_return_tx(true);
@@ -2578,10 +2648,9 @@ TEST_F(NetworkDeviceTest, TxBadPorts) {
   } test_cases[] = {
       {
           .name = "port doesn't exist",
-          .port_id =
-              {
-                  .base = netdev::wire::kMaxPorts - 1,
-              },
+          .port_id = {
+              .base = netdev::wire::kMaxPorts - 1,
+          },
       },
       {
           .name = "port not attached",
@@ -2589,11 +2658,10 @@ TEST_F(NetworkDeviceTest, TxBadPorts) {
       },
       {
           .name = "bad salt",
-          .port_id =
-              {
-                  .base = kPort13,
-                  .salt = static_cast<uint8_t>(GetSaltedPortId(kPort13).salt + 1),
-              },
+          .port_id = {
+              .base = kPort13,
+              .salt = static_cast<uint8_t>(GetSaltedPortId(kPort13).salt + 1),
+          },
       },
   };
 
@@ -2857,11 +2925,10 @@ TEST_F(NetworkDeviceTest, PortGetStatus) {
       },
       {
           .name = "online-1500",
-          .status =
-              {
-                  .mtu = 1500,
-                  .flags = netdev::wire::StatusFlags::kOnline,
-              },
+          .status = {
+              .mtu = 1500,
+              .flags = netdev::wire::StatusFlags::kOnline,
+          },
       },
   };
   for (auto& t : kTests) {
@@ -2916,27 +2983,24 @@ TEST_F(NetworkDeviceTest, NonExistentPort) {
     zx_status_t session_error;
   } kTests[] = {
       {
-          .port_id =
-              {
-                  .base = kPort13 + 1,
-              },
+          .port_id = {
+              .base = kPort13 + 1,
+          },
           .name = "port doesn't exist",
           .session_error = ZX_ERR_NOT_FOUND,
       },
       {
-          .port_id =
-              {
-                  .base = netdev::wire::kMaxPorts + 20,
-              },
+          .port_id = {
+              .base = netdev::wire::kMaxPorts + 20,
+          },
           .name = "out of range port ID",
           .session_error = ZX_ERR_INVALID_ARGS,
       },
       {
-          .port_id =
-              {
-                  .base = kPort13,
-                  .salt = static_cast<uint8_t>(GetSaltedPortId(kPort13).salt + 1),
-              },
+          .port_id = {
+              .base = kPort13,
+              .salt = static_cast<uint8_t>(GetSaltedPortId(kPort13).salt + 1),
+          },
           .name = "bad salt",
           .session_error = ZX_ERR_NOT_FOUND,
       },

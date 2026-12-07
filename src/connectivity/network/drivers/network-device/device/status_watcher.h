@@ -8,6 +8,7 @@
 #include <lib/async/dispatcher.h>
 #include <lib/fidl/cpp/wire/server.h>
 #include <lib/sync/completion.h>
+#include <lib/zx/eventpair.h>
 #include <threads.h>
 
 #include <queue>
@@ -20,12 +21,6 @@
 
 namespace network::internal {
 
-template <typename F>
-void WithWireStatus(F fn, netdev::wire::StatusFlags flags, uint32_t mtu) {
-  fidl::Arena arena;
-  fn(netdev::wire::PortStatus::Builder(arena).flags(flags).mtu(mtu).Build());
-}
-
 class StatusWatcher : public fbl::DoublyLinkedListable<std::unique_ptr<StatusWatcher>>,
                       public fidl::WireServer<netdev::StatusWatcher> {
  public:
@@ -36,7 +31,8 @@ class StatusWatcher : public fbl::DoublyLinkedListable<std::unique_ptr<StatusWat
                    fit::callback<void(StatusWatcher*)> closed_callback);
   void Unbind();
 
-  void PushStatus(const fuchsia_hardware_network::wire::PortStatus& status);
+  void PushStatus(const fuchsia_hardware_network::wire::PortStatus& status,
+                  zx::eventpair wake_lease = {});
 
  private:
   void WatchStatus(WatchStatusCompleter::Sync& _completer) override;
@@ -58,8 +54,15 @@ class StatusWatcher : public fbl::DoublyLinkedListable<std::unique_ptr<StatusWat
     uint32_t mtu;
   };
 
+  struct QueuedStatus {
+    QueuedStatus(PortStatus status, zx::eventpair wake_lease)
+        : status(status), wake_lease(std::move(wake_lease)) {}
+    PortStatus status;
+    zx::eventpair wake_lease;
+  };
+
   std::optional<PortStatus> last_observed_ __TA_GUARDED(lock_);
-  std::queue<PortStatus> queue_ __TA_GUARDED(lock_);
+  std::queue<QueuedStatus> queue_ __TA_GUARDED(lock_);
   std::optional<WatchStatusCompleter::Async> pending_txn_ __TA_GUARDED(lock_);
   std::optional<fidl::ServerBindingRef<netdev::StatusWatcher>> binding_ __TA_GUARDED(lock_);
   fit::callback<void(StatusWatcher*)> closed_cb_;

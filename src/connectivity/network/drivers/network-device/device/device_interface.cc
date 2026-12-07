@@ -406,7 +406,8 @@ void DeviceInterface::PortStatusChanged(
   }
   const uint8_t port_id = request->id;
   const netdev::wire::PortStatus& new_status = request->new_status;
-  WithPort(port_id, [&new_status, port_id](const std::shared_ptr<DevicePort>& port) {
+  WithPort(port_id, [&new_status, port_id, wake_lease = std::move(request->wake_lease)](
+                        const std::shared_ptr<DevicePort>& port) mutable {
     uint32_t flags(new_status.flags());
     if (!port) {
       LOGF_ERROR("StatusChanged on unknown port=%u flags=%u mtu=%u", port_id, flags,
@@ -415,7 +416,7 @@ void DeviceInterface::PortStatusChanged(
     }
 
     LOGF_TRACE("StatusChanged(port=%u) flags=%u mtu=%u", port_id, flags, new_status.mtu());
-    port->StatusChanged(new_status);
+    port->StatusChanged(new_status, std::move(wake_lease));
   });
 }
 

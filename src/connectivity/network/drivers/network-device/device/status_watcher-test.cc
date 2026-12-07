@@ -8,6 +8,7 @@
 #include <lib/sync/cpp/completion.h>
 #include <lib/syslog/cpp/log_settings.h>
 #include <lib/zx/event.h>
+#include <lib/zx/eventpair.h>
 
 #include <queue>
 
@@ -27,16 +28,19 @@ constexpr StatusFlags kStatusOffline = StatusFlags();
 
 class ObservedStatus {
  public:
-  explicit ObservedStatus(const netdev::wire::PortStatus& status)
-      : mtu_(status.mtu()), flags_(status.flags()) {}
+  explicit ObservedStatus(const netdev::wire::PortStatus& status, zx::eventpair wake_lease = {})
+      : mtu_(status.mtu()), flags_(status.flags()), wake_lease_(std::move(wake_lease)) {}
 
   uint32_t mtu() const { return mtu_; }
 
   const StatusFlags& flags() const { return flags_; }
 
+  const zx::eventpair& wake_lease() const { return wake_lease_; }
+
  private:
   uint32_t mtu_;
   StatusFlags flags_;
+  zx::eventpair wake_lease_;
 };
 
 class WatchClient {
@@ -64,7 +68,7 @@ class WatchClient {
     fbl::AutoLock lock(&lock_);
     std::optional<ObservedStatus> ret;
     if (!observed_status_.empty()) {
-      ret = observed_status_.front();
+      ret.emplace(std::move(observed_status_.front()));
       observed_status_.pop();
     }
     return ret;
@@ -115,7 +119,7 @@ class WatchClient {
           auto* resp = result.Unwrap();
           fbl::AutoLock lock(&lock_);
           EXPECT_OK(event_.signal(0, kEvent));
-          observed_status_.emplace(resp->port_status);
+          observed_status_.emplace(resp->port_status, std::move(resp->wake_lease));
           WatchStatus();
         });
   }
@@ -218,7 +222,7 @@ TEST_F(StatusWatcherTest, SingleStatus) {
   cli.WaitForEventAndReset();
   std::optional opt = cli.PopObserved();
   ASSERT_TRUE(opt.has_value());
-  ObservedStatus status = opt.value();
+  ObservedStatus status = std::move(opt.value());
   ASSERT_EQ(status.mtu(), 100u);
   ASSERT_TRUE(status.flags() & StatusFlags::kOnline);
 }
@@ -238,21 +242,21 @@ TEST_F(StatusWatcherTest, QueuesStatus) {
   {
     std::optional opt = cli.PopObserved();
     ASSERT_TRUE(opt.has_value());
-    ObservedStatus status = opt.value();
+    ObservedStatus status = std::move(opt.value());
     EXPECT_EQ(status.mtu(), 100u);
     EXPECT_TRUE(status.flags() & StatusFlags::kOnline);
   }
   {
     std::optional opt = cli.PopObserved();
     ASSERT_TRUE(opt.has_value());
-    ObservedStatus status = opt.value();
+    ObservedStatus status = std::move(opt.value());
     EXPECT_EQ(status.mtu(), 200u);
     EXPECT_TRUE(status.flags() & StatusFlags::kOnline);
   }
   {
     std::optional opt = cli.PopObserved();
     ASSERT_TRUE(opt.has_value());
-    ObservedStatus status = opt.value();
+    ObservedStatus status = std::move(opt.value());
     EXPECT_EQ(status.mtu(), 300u);
     EXPECT_TRUE(status.flags() & StatusFlags::kOnline);
   }
@@ -273,14 +277,14 @@ TEST_F(StatusWatcherTest, DropsOldestStatus) {
   {
     std::optional opt = cli.PopObserved();
     ASSERT_TRUE(opt.has_value());
-    ObservedStatus status = opt.value();
+    ObservedStatus status = std::move(opt.value());
     ASSERT_EQ(status.mtu(), 200u);
     ASSERT_TRUE(status.flags() & StatusFlags::kOnline);
   }
   {
     std::optional opt = cli.PopObserved();
     ASSERT_TRUE(opt.has_value());
-    ObservedStatus status = opt.value();
+    ObservedStatus status = std::move(opt.value());
     ASSERT_EQ(status.mtu(), 300u);
     ASSERT_TRUE(status.flags() & StatusFlags::kOnline);
     ASSERT_FALSE(cli.PopObserved().has_value());
@@ -370,6 +374,175 @@ TEST_F(StatusWatcherTest, IgnoresDuplicateStatus) {
     ASSERT_TRUE(evt.has_value());
     EXPECT_FALSE(evt->flags() & StatusFlags::kOnline);
   }
+}
+
+TEST_F(StatusWatcherTest, ForwardsWakeLeaseWhenPending) {
+  auto [ch, req] = fidl::Endpoints<netdev::StatusWatcher>::Create();
+  zx::result watch_client_creation = WatchClient::Create(loop_.dispatcher(), std::move(ch));
+  ASSERT_OK(watch_client_creation.status_value());
+  WatchClient& cli = *watch_client_creation.value();
+  zx::result watcher_creation = MakeWatcher(std::move(req), 1);
+  ASSERT_OK(watcher_creation.status_value());
+  StatusWatcher* watcher = watcher_creation.value();
+
+  // Wait briefly so WatchClient's WatchStatus request is parked on the server.
+  ASSERT_NO_FATAL_FAILURE(cli.NoEvents(zx::msec(10)));
+
+  zx::eventpair lease_peer, lease_token;
+  ASSERT_OK(zx::eventpair::create(0, &lease_peer, &lease_token));
+  ASSERT_OK(lease_peer.signal_peer(0, ZX_USER_SIGNAL_0));
+
+  watcher->PushStatus(MakeStatus(kStatusOnline, 100), std::move(lease_token));
+  cli.WaitForEventAndReset();
+
+  std::optional opt = cli.PopObserved();
+  ASSERT_TRUE(opt.has_value());
+  EXPECT_EQ(opt->mtu(), 100u);
+  EXPECT_TRUE(opt->flags() & StatusFlags::kOnline);
+  ASSERT_TRUE(opt->wake_lease().is_valid());
+  EXPECT_OK(opt->wake_lease().wait_one(ZX_USER_SIGNAL_0, zx::time::infinite_past(), nullptr));
+  EXPECT_STATUS(lease_peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), nullptr),
+                ZX_ERR_TIMED_OUT);
+
+  // Dropping the client's lease closes the eventpair with no handle retained by StatusWatcher.
+  opt.reset();
+  EXPECT_OK(lease_peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite(), nullptr));
+}
+
+TEST_F(StatusWatcherTest, QueuesAndDropsOldestWakeLease) {
+  auto [ch, req] = fidl::Endpoints<netdev::StatusWatcher>::Create();
+  zx::result watcher_creation = MakeWatcher(std::move(req), 2);
+  ASSERT_OK(watcher_creation.status_value());
+  StatusWatcher* watcher = watcher_creation.value();
+
+  zx::eventpair peer1, token1;
+  ASSERT_OK(zx::eventpair::create(0, &peer1, &token1));
+  zx::eventpair peer2, token2;
+  ASSERT_OK(zx::eventpair::create(0, &peer2, &token2));
+  ASSERT_OK(peer2.signal_peer(0, ZX_USER_SIGNAL_0));
+  zx::eventpair peer3, token3;
+  ASSERT_OK(zx::eventpair::create(0, &peer3, &token3));
+  ASSERT_OK(peer3.signal_peer(0, ZX_USER_SIGNAL_1));
+
+  watcher->PushStatus(MakeStatus(kStatusOnline, 100), std::move(token1));
+  watcher->PushStatus(MakeStatus(kStatusOnline, 200), std::move(token2));
+  // Pushing a 3rd status overflows max_queue=2 and drops the oldest status along with its lease.
+  watcher->PushStatus(MakeStatus(kStatusOnline, 300), std::move(token3));
+
+  EXPECT_OK(peer1.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), nullptr));
+  EXPECT_STATUS(peer2.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), nullptr),
+                ZX_ERR_TIMED_OUT);
+  EXPECT_STATUS(peer3.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), nullptr),
+                ZX_ERR_TIMED_OUT);
+
+  zx::result watch_client_creation = WatchClient::Create(loop_.dispatcher(), std::move(ch));
+  ASSERT_OK(watch_client_creation.status_value());
+  WatchClient& cli = *watch_client_creation.value();
+  cli.WaitForEventCount(2);
+
+  {
+    std::optional opt = cli.PopObserved();
+    ASSERT_TRUE(opt.has_value());
+    EXPECT_EQ(opt->mtu(), 200u);
+    ASSERT_TRUE(opt->wake_lease().is_valid());
+    EXPECT_OK(opt->wake_lease().wait_one(ZX_USER_SIGNAL_0, zx::time::infinite_past(), nullptr));
+  }
+  EXPECT_OK(peer2.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite(), nullptr));
+
+  {
+    std::optional opt = cli.PopObserved();
+    ASSERT_TRUE(opt.has_value());
+    EXPECT_EQ(opt->mtu(), 300u);
+    ASSERT_TRUE(opt->wake_lease().is_valid());
+    EXPECT_OK(opt->wake_lease().wait_one(ZX_USER_SIGNAL_1, zx::time::infinite_past(), nullptr));
+  }
+  EXPECT_OK(peer3.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite(), nullptr));
+}
+
+TEST_F(StatusWatcherTest, DuplicateQueuedStatusKeepsLatestWakeLease) {
+  auto [ch, req] = fidl::Endpoints<netdev::StatusWatcher>::Create();
+  zx::result watcher_creation = MakeWatcher(std::move(req), 2);
+  ASSERT_OK(watcher_creation.status_value());
+  StatusWatcher* watcher = watcher_creation.value();
+
+  zx::eventpair peer1, token1;
+  ASSERT_OK(zx::eventpair::create(0, &peer1, &token1));
+  zx::eventpair peer2, token2;
+  ASSERT_OK(zx::eventpair::create(0, &peer2, &token2));
+  ASSERT_OK(peer2.signal_peer(0, ZX_USER_SIGNAL_0));
+
+  // Push an initial status without a wake lease, then duplicate statuses with wake leases while
+  // the entry is still queued unread. Each valid lease replaces the previous one, while a
+  // duplicate without a lease preserves the existing lease.
+  watcher->PushStatus(MakeStatus(kStatusOnline, 100));
+  watcher->PushStatus(MakeStatus(kStatusOnline, 100), std::move(token1));
+  EXPECT_STATUS(peer1.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), nullptr),
+                ZX_ERR_TIMED_OUT);
+
+  watcher->PushStatus(MakeStatus(kStatusOnline, 100), std::move(token2));
+  EXPECT_OK(peer1.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), nullptr));
+  EXPECT_STATUS(peer2.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), nullptr),
+                ZX_ERR_TIMED_OUT);
+
+  watcher->PushStatus(MakeStatus(kStatusOnline, 100));
+  EXPECT_STATUS(peer2.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), nullptr),
+                ZX_ERR_TIMED_OUT);
+
+  zx::result watch_client_creation = WatchClient::Create(loop_.dispatcher(), std::move(ch));
+  ASSERT_OK(watch_client_creation.status_value());
+  WatchClient& cli = *watch_client_creation.value();
+  cli.WaitForEventAndReset();
+
+  {
+    std::optional opt = cli.PopObserved();
+    ASSERT_TRUE(opt.has_value());
+    EXPECT_EQ(opt->mtu(), 100u);
+    EXPECT_TRUE(opt->flags() & StatusFlags::kOnline);
+    ASSERT_TRUE(opt->wake_lease().is_valid());
+    EXPECT_OK(opt->wake_lease().wait_one(ZX_USER_SIGNAL_0, zx::time::infinite_past(), nullptr));
+  }
+  EXPECT_OK(peer2.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite(), nullptr));
+
+  // Only one status event should have been delivered.
+  ASSERT_NO_FATAL_FAILURE(cli.NoEvents(zx::msec(10)));
+}
+
+TEST_F(StatusWatcherTest, DuplicateObservedStatusDropsWakeLease) {
+  auto [ch, req] = fidl::Endpoints<netdev::StatusWatcher>::Create();
+  zx::result watcher_creation = MakeWatcher(std::move(req), 2);
+  ASSERT_OK(watcher_creation.status_value());
+  StatusWatcher* watcher = watcher_creation.value();
+
+  watcher->PushStatus(MakeStatus(kStatusOnline, 100));
+
+  zx::result watch_client_creation = WatchClient::Create(loop_.dispatcher(), std::move(ch));
+  ASSERT_OK(watch_client_creation.status_value());
+  WatchClient& cli = *watch_client_creation.value();
+  cli.WaitForEventAndReset();
+  ASSERT_TRUE(cli.PopObserved().has_value());
+
+  // Once the status has already been observed, a duplicate push with a wake lease is ignored.
+  zx::eventpair peer, token;
+  ASSERT_OK(zx::eventpair::create(0, &peer, &token));
+  watcher->PushStatus(MakeStatus(kStatusOnline, 100), std::move(token));
+  EXPECT_OK(peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), nullptr));
+  ASSERT_NO_FATAL_FAILURE(cli.NoEvents(zx::msec(10)));
+}
+
+TEST_F(StatusWatcherTest, UnbindDropsQueuedWakeLeases) {
+  auto [ch, req] = fidl::Endpoints<netdev::StatusWatcher>::Create();
+  zx::result watcher_creation = MakeWatcher(std::move(req), 2);
+  ASSERT_OK(watcher_creation.status_value());
+  StatusWatcher* watcher = watcher_creation.value();
+
+  zx::eventpair peer, token;
+  ASSERT_OK(zx::eventpair::create(0, &peer, &token));
+  watcher->PushStatus(MakeStatus(kStatusOnline, 100), std::move(token));
+  EXPECT_STATUS(peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite_past(), nullptr),
+                ZX_ERR_TIMED_OUT);
+
+  watcher->Unbind();
+  EXPECT_OK(peer.wait_one(ZX_EVENTPAIR_PEER_CLOSED, zx::time::infinite(), nullptr));
 }
 
 }  // namespace testing

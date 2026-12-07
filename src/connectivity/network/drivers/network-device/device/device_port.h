@@ -9,6 +9,7 @@
 #include <lib/fit/function.h>
 #include <lib/stdcompat/optional.h>
 #include <lib/zx/event.h>
+#include <lib/zx/eventpair.h>
 
 #include <memory>
 
@@ -50,7 +51,7 @@ class DevicePort : public fidl::WireServer<netdev::Port>,
   };
 
   // Notifies port of status changes notifications from the network device implementation.
-  void StatusChanged(const netdev::wire::PortStatus& new_status);
+  void StatusChanged(const netdev::wire::PortStatus& new_status, zx::eventpair wake_lease = {});
   // Starts port teardown process.
   //
   // Once port is torn down and ready to be deleted, the teardown callback passed on construction
