@@ -13,10 +13,13 @@
 
 #include "lib/async/cpp/task.h"
 
+namespace {
+
 size_t async_id = 0;
 size_t flow_id = 0;
 uint64_t data = 0;
 uint64_t data2 = UINT32_MAX;
+
 void EmitSomeEvents(async_dispatcher_t* dispatcher) {
   // The simplest trace event is an instant event, which marks a point in time. It has both a name
   // and a category to differentiate it. It will show up in the Perfetto UI as a little arrow.
@@ -144,6 +147,8 @@ void EmitSomeEvents(async_dispatcher_t* dispatcher) {
   TRACE_INSTANT("example", "example_instant_args", TRACE_SCOPE_THREAD, "someotherbool", false);
   async::PostDelayedTask(dispatcher, [dispatcher] { EmitSomeEvents(dispatcher); }, zx::msec(10));
 }
+
+}  // namespace
 
 int main() {
   async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
