@@ -629,4 +629,60 @@ TEST_F(OverlayFsTest, ChownUpperWithCapsDeniedIfMounterLacksSetfcap) {
   }
 }
 
+// Verify that `fallocate()` on an upper file carrying `security.capability` fails with `EPERM`
+// when the mounter lacks SELinux `capability { setfcap }`, even if the caller holds it.
+TEST_F(OverlayFsTest, KillprivFallocateDeniedIfMounterLacksSetfcap) {
+  ASSERT_TRUE(files::WriteFile(upper_ + "/file", "upper_data"));
+  ASSERT_THAT(chmod((upper_ + "/file").c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(upper_ + "/file", 1ULL << CAP_NET_RAW),
+              SyscallSucceeds());
+  ASSERT_THAT(SetLabel(upper_ + "/file", "test_u:object_r:test_overlayfs_file_t:s0"),
+              SyscallResultIsOk());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_NO_FATAL_FAILURE(MountWith("test_u:test_r:test_overlayfs_mounter_no_setfcap_t:s0"));
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
+    fbl::unique_fd fd(open((overlay_ + "/file").c_str(), O_RDWR));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    EXPECT_THAT(fallocate(fd.get(), 0, 0, 16), SyscallFailsWithErrno(EPERM));
+  }));
+
+  struct stat st{};
+  ASSERT_THAT(stat((upper_ + "/file").c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 10);
+  EXPECT_THAT(getxattr((upper_ + "/file").c_str(), "security.capability", nullptr, 0),
+              SyscallSucceeds());
+}
+
+// Verify that `fallocate()` on an upper file carrying `security.capability` fails with `EACCES`
+// when the mounter lacks `file { setattr }`, even if the caller has `file { write setattr }`.
+TEST_F(OverlayFsTest, KillprivFallocateDeniedIfMounterLacksSetattr) {
+  ASSERT_TRUE(files::WriteFile(upper_ + "/file", "upper_data"));
+  ASSERT_THAT(chmod((upper_ + "/file").c_str(), 0777), SyscallSucceeds());
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(upper_ + "/file", 1ULL << CAP_NET_RAW),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      SetLabel(upper_ + "/file", "test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0"),
+      SyscallResultIsOk());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
+    fbl::unique_fd fd(open((overlay_ + "/file").c_str(), O_RDWR));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    EXPECT_THAT(fallocate(fd.get(), 0, 0, 16), SyscallFailsWithErrno(EACCES));
+  }));
+
+  struct stat st{};
+  ASSERT_THAT(stat((upper_ + "/file").c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 10);
+  std::string contents;
+  ASSERT_TRUE(files::ReadFileToString(upper_ + "/file", &contents));
+  EXPECT_EQ(contents, "upper_data");
+  EXPECT_THAT(getxattr((upper_ + "/file").c_str(), "security.capability", nullptr, 0),
+              SyscallSucceeds());
+}
+
 }  // namespace

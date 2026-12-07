@@ -747,6 +747,8 @@ impl<I: SyncIo> RemoteNode<I> {
                     None
                 };
 
+                node.clear_privilege_bits(current_task)?;
+
                 let allocate_mode =
                     if keep_size { AllocateMode::KEEP_SIZE } else { AllocateMode::empty() };
 
@@ -768,6 +770,7 @@ impl<I: SyncIo> RemoteNode<I> {
             }
             FallocMode::PunchHole => {
                 node.fail_if_locked(current_task, &node.info())?;
+                node.clear_privilege_bits(current_task)?;
 
                 will_dirty(&[&self.node], || {
                     match self.node.io.allocate(
@@ -2898,14 +2901,15 @@ mod test {
     use futures::{FutureExt, StreamExt};
     use fxfs_testing::{TestFixture, TestFixtureOptions};
     use starnix_sync::{FsNodeInfoLevel, Mutex};
-    use starnix_uapi::auth::Credentials;
+    use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW, Credentials};
     use starnix_uapi::errors::EINVAL;
     use starnix_uapi::file_mode::mode;
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::open_flags::OpenFlags;
     use starnix_uapi::vfs::{EpollEvent, FdEvents};
     use starnix_uapi::{
-        FS_IOC_ENABLE_VERITY, FS_VERITY_HASH_ALG_SHA256, fsverity_enable_arg, ino_t,
+        FS_IOC_ENABLE_VERITY, FS_VERITY_HASH_ALG_SHA256, VFS_CAP_FLAGS_EFFECTIVE,
+        VFS_CAP_REVISION_2, XATTR_NAME_CAPS, fsverity_enable_arg, ino_t,
     };
     use std::collections::BTreeMap;
     use std::sync::Barrier;
@@ -3827,6 +3831,166 @@ mod test {
                 Ok(())
             );
             assert!(!take_sigxfsz());
+        })
+        .await;
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_allocate_privilege_clearing_and_validation_order() {
+        let fixture = TestFixture::new().await;
+        let (server, client) = zx::Channel::create();
+        fixture.root().clone(server.into()).expect("clone failed");
+
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let rights = fio::PERM_READABLE | fio::PERM_WRITABLE;
+            let fs = RemoteFs::new_fs(
+                &kernel,
+                client,
+                FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
+                rights,
+            )
+            .expect("new_fs failed");
+            let ns = Namespace::new(fs);
+            current_task.fs().set_umask(FileMode::from_bits(0));
+            let root = ns.root();
+
+            let mut creds = Credentials::clone(&current_task.current_creds());
+            creds.cap_effective.remove(CAP_FSETID);
+            current_task.set_creds(creds);
+            assert!(!crate::security::is_task_capable_noaudit(&current_task, CAP_FSETID));
+
+            let (permitted_low, permitted_high) = CAP_NET_RAW.as_abi_v3();
+            let cap_bytes: Vec<u8> =
+                [VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE, permitted_low, 0, permitted_high, 0]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+
+            let reg_node = root
+                .create_node(&current_task, "file".into(), mode!(IFREG, 0o6777), DeviceId::NONE)
+                .expect("create_node failed");
+            let file = reg_node.open(&current_task, OpenFlags::RDWR).expect("open failed");
+
+            let reset_privileges = || {
+                reg_node
+                    .entry
+                    .node
+                    .chmod(&current_task, &reg_node.mount, mode!(IFREG, 0o6777))
+                    .expect("chmod failed");
+                reg_node
+                    .entry
+                    .node
+                    .set_xattr(
+                        &current_task,
+                        &reg_node.mount,
+                        XATTR_NAME_CAPS.to_bytes().into(),
+                        &cap_bytes,
+                        XattrOp::Set,
+                    )
+                    .expect("set security.capability failed");
+            };
+            let assert_privileges_intact = || {
+                assert!(
+                    reg_node.entry.node.info().mode.contains(FileMode::ISUID | FileMode::ISGID)
+                );
+                assert!(!reg_node.entry.node.has_no_privileges());
+                assert!(
+                    reg_node
+                        .entry
+                        .node
+                        .get_xattr(
+                            &current_task,
+                            &reg_node.mount,
+                            XATTR_NAME_CAPS.to_bytes().into(),
+                            usize::MAX,
+                        )
+                        .is_ok()
+                );
+            };
+            let assert_privileges_cleared = || {
+                assert!(!reg_node.entry.node.info().has_suid_or_sgid_bits());
+                assert!(reg_node.entry.node.has_no_privileges());
+                assert_eq!(
+                    reg_node.entry.node.get_xattr(
+                        &current_task,
+                        &reg_node.mount,
+                        XATTR_NAME_CAPS.to_bytes().into(),
+                        usize::MAX,
+                    ),
+                    Err(errno!(ENODATA))
+                );
+            };
+
+            reset_privileges();
+            assert_privileges_intact();
+
+            // Unsupported modes must fail with `EOPNOTSUPP` without clearing privileges.
+            assert_eq!(
+                file.fallocate(&current_task, FallocMode::Zero { keep_size: false }, 0, 16),
+                error!(EOPNOTSUPP)
+            );
+            assert_privileges_intact();
+
+            // `RLIMIT_FSIZE` rejection must fail with `EFBIG` without clearing privileges.
+            let old_rlimit = current_task
+                .thread_group()
+                .limits
+                .lock()
+                .get(starnix_uapi::resource_limits::Resource::FSIZE);
+            current_task.thread_group().limits.lock().set(
+                starnix_uapi::resource_limits::Resource::FSIZE,
+                starnix_uapi::rlimit { rlim_cur: 8, rlim_max: 8 },
+            );
+            assert_eq!(
+                file.fallocate(&current_task, FallocMode::Allocate { keep_size: false }, 0, 16),
+                error!(EFBIG)
+            );
+            assert!(
+                current_task
+                    .write()
+                    .signals_mut()
+                    .take_next_where(|sig| sig.signal == starnix_uapi::signals::SIGXFSZ)
+                    .is_some()
+            );
+            current_task
+                .thread_group()
+                .limits
+                .lock()
+                .set(starnix_uapi::resource_limits::Resource::FSIZE, old_rlimit);
+            assert_privileges_intact();
+
+            // Locked encrypted files must fail with `ENOKEY` for both `Allocate` and `PunchHole`
+            // without clearing privileges.
+            reg_node.entry.node.update_info(|info| {
+                info.encryption_policy = Some(crate::vfs::FscryptNodePolicy {
+                    key_identifier: [1u8; 16],
+                    ..Default::default()
+                });
+            });
+            assert_eq!(
+                file.fallocate(&current_task, FallocMode::Allocate { keep_size: false }, 0, 16),
+                error!(ENOKEY)
+            );
+            assert_privileges_intact();
+            assert_eq!(file.fallocate(&current_task, FallocMode::PunchHole, 0, 16), error!(ENOKEY));
+            assert_privileges_intact();
+            reg_node.entry.node.update_info(|info| {
+                info.encryption_policy = None;
+            });
+
+            // Valid `Allocate` and `PunchHole` calls clear both `S_ISUID`/`S_ISGID` and
+            // `security.capability`.
+            file.fallocate(&current_task, FallocMode::Allocate { keep_size: false }, 0, 16)
+                .expect("allocate failed");
+            assert_eq!(file.node().get_size(&current_task), Ok(16));
+            assert_privileges_cleared();
+
+            reset_privileges();
+            assert_privileges_intact();
+            file.fallocate(&current_task, FallocMode::PunchHole, 0, 16).expect("punch hole failed");
+            assert_privileges_cleared();
         })
         .await;
         fixture.close().await;

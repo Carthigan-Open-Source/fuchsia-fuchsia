@@ -377,8 +377,9 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
     /// Manipulates allocated disk space for this open file.
     ///
     /// Callers should use [`FileObject::fallocate`], which validates the byte range, acquires the
-    /// append lock, clears SUID/SGID bits, and updates timestamps. Implementations must call
-    /// [`FsNode::check_size_limit`] after validating `mode` when `RLIMIT_FSIZE` applies.
+    /// append lock, and updates timestamps. Implementations that modify the file must validate
+    /// `mode`, size limits ([`FsNode::check_size_limit`]), and seals, then invoke
+    /// [`FsNode::clear_privilege_bits`] before mutating the file.
     fn fallocate(
         &self,
         _guard: &AppendLockWriteGuard<'_>,
@@ -2520,7 +2521,6 @@ impl FileObject {
         let node = self.node();
         let guard = node.ops().append_lock_write(node, current_task)?;
         self.ops().fallocate(&guard, self, current_task, mode, offset, length)?;
-        node.clear_privilege_bits(current_task)?;
         node.update_ctime_mtime();
         std::mem::drop(guard);
 

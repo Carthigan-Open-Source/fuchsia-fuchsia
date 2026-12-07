@@ -6,12 +6,14 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <lib/fit/defer.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/ptrace.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -1888,6 +1890,180 @@ TEST_F(OverlayFsAccessTest, ChownUpperWithCapsFailsWhenMounterLacksCapSetfcap) {
     EXPECT_EQ(st.st_gid, 0u);
     EXPECT_THAT(getxattr(path.c_str(), "security.capability", nullptr, 0), SyscallSucceeds());
   }
+}
+
+// Verify that `fallocate()` on an overlay file clears S_ISUID and S_ISGID when the mounter lacked
+// CAP_FSETID even if the caller holds CAP_FSETID (because Linux's overlayfs `fallocate` delegates
+// to the upper file under mounter credentials), and clears `security.capability`.
+// Regression test for https://fxbug.dev/584299369 and https://fxbug.dev/590727934.
+TEST_F(OverlayFsAccessTest, FallocateClearsSuidWhenMounterLacksCapFsetid) {
+  if ((!test_helper::HasCapabilityEffective(CAP_FSETID) ||
+       !test_helper::HasCapabilityEffective(CAP_SETFCAP) ||
+       !test_helper::HasCapabilityEffective(CAP_CHOWN)) &&
+      !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Caller lacks CAP_FSETID, CAP_SETFCAP, or CAP_CHOWN, skipping test.";
+  }
+
+  std::string lower_path = lower_ + "/falloc_fsetid";
+  ASSERT_TRUE(files::WriteFile(lower_path, "initial"));
+  ASSERT_THAT(chown(lower_path.c_str(), 0, kOtherGid), SyscallSucceeds());
+  ASSERT_THAT(chmod(lower_path.c_str(), S_ISUID | S_ISGID | 0777), SyscallSucceeds());
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(lower_path, 1ULL << CAP_NET_RAW),
+              SyscallSucceeds());
+
+  // Mount the overlay without `CAP_FSETID` in the mounter's credentials.
+  test_helper::ForkHelper mount_helper;
+  mount_helper.RunInForkedProcess([&] {
+    test_helper::UnsetCapabilityEffective(CAP_FSETID);
+    ASSERT_NO_FATAL_FAILURE(Mount());
+  });
+  ASSERT_TRUE(mount_helper.WaitForChildren());
+
+  // Caller retains `CAP_FSETID` and drops `CAP_SETFCAP`.
+  test_helper::ForkHelper falloc_helper;
+  falloc_helper.RunInForkedProcess([&] {
+    test_helper::UnsetCapabilityEffective(CAP_SETFCAP);
+    fbl::unique_fd fd(open((overlay_ + "/falloc_fsetid").c_str(), O_RDWR));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    ASSERT_THAT(fallocate(fd.get(), 0, 0, 16), SyscallSucceeds());
+  });
+  ASSERT_TRUE(falloc_helper.WaitForChildren());
+
+  for (const std::string& base : {overlay_, upper_}) {
+    std::string path = base + "/falloc_fsetid";
+    struct stat st{};
+    ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_size, 16);
+    EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID), 0u);
+    EXPECT_EQ(st.st_gid, kOtherGid);
+    EXPECT_THAT(getxattr(path.c_str(), "security.capability", nullptr, 0),
+                SyscallFailsWithErrno(ENODATA));
+  }
+}
+
+// Verify that when both the mounter and caller hold CAP_FSETID (while the caller drops
+// CAP_SETFCAP), `fallocate()` on an overlay file preserves S_ISUID and S_ISGID while clearing
+// `security.capability`.
+TEST_F(OverlayFsAccessTest, FallocatePreservesSuidWhenCallerAndMounterHoldCapFsetid) {
+  if ((!test_helper::HasCapabilityEffective(CAP_FSETID) ||
+       !test_helper::HasCapabilityEffective(CAP_SETFCAP) ||
+       !test_helper::HasCapabilityEffective(CAP_CHOWN)) &&
+      !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Caller lacks CAP_FSETID, CAP_SETFCAP, or CAP_CHOWN, skipping test.";
+  }
+
+  std::string lower_path = lower_ + "/falloc_both_fsetid";
+  ASSERT_TRUE(files::WriteFile(lower_path, "initial"));
+  ASSERT_THAT(chown(lower_path.c_str(), 0, kOtherGid), SyscallSucceeds());
+  ASSERT_THAT(chmod(lower_path.c_str(), S_ISUID | S_ISGID | 0777), SyscallSucceeds());
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(lower_path, 1ULL << CAP_NET_RAW),
+              SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  // Caller retains `CAP_FSETID` and drops `CAP_SETFCAP`.
+  test_helper::ForkHelper falloc_helper;
+  falloc_helper.RunInForkedProcess([&] {
+    test_helper::UnsetCapabilityEffective(CAP_SETFCAP);
+    fbl::unique_fd fd(open((overlay_ + "/falloc_both_fsetid").c_str(), O_RDWR));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    ASSERT_THAT(fallocate(fd.get(), 0, 0, 16), SyscallSucceeds());
+  });
+  ASSERT_TRUE(falloc_helper.WaitForChildren());
+
+  for (const std::string& base : {overlay_, upper_}) {
+    std::string path = base + "/falloc_both_fsetid";
+    struct stat st{};
+    ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_size, 16);
+    EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID),
+              static_cast<mode_t>(S_ISUID | S_ISGID));
+    EXPECT_EQ(st.st_gid, kOtherGid);
+    EXPECT_THAT(getxattr(path.c_str(), "security.capability", nullptr, 0),
+                SyscallFailsWithErrno(ENODATA));
+  }
+}
+
+// Verify that `fallocate()` on an overlay file clears S_ISUID, S_ISGID, and `security.capability`
+// before delegating to the upper filesystem, so an upper `RLIMIT_FSIZE` failure still clears
+// privileges while returning `EFBIG` and raising `SIGXFSZ`.
+TEST_F(OverlayFsAccessTest, FallocateClearsPrivilegesBeforeUpperRlimitFsizeFailure) {
+  if (!test_helper::HasCapabilityEffective(CAP_SETFCAP) && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Caller lacks CAP_SETFCAP, skipping test.";
+  }
+
+  std::string lower_path = lower_ + "/falloc_rlimit";
+  ASSERT_TRUE(files::WriteFile(lower_path, "initial"));
+  ASSERT_THAT(chmod(lower_path.c_str(), S_ISUID | S_ISGID | 0777), SyscallSucceeds());
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(lower_path, 1ULL << CAP_NET_RAW),
+              SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  test_helper::ForkHelper falloc_helper;
+  falloc_helper.RunInForkedProcess([&] {
+    test_helper::UnsetCapabilityEffective(CAP_FSETID);
+    test_helper::UnsetCapabilityEffective(CAP_SETFCAP);
+
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGXFSZ);
+    ASSERT_THAT(sigprocmask(SIG_BLOCK, &mask, nullptr), SyscallSucceeds());
+
+    const struct rlimit fsize_limit = {.rlim_cur = 16, .rlim_max = 16};
+    ASSERT_THAT(setrlimit(RLIMIT_FSIZE, &fsize_limit), SyscallSucceeds());
+
+    fbl::unique_fd fd(open((overlay_ + "/falloc_rlimit").c_str(), O_RDWR));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    EXPECT_THAT(fallocate(fd.get(), 0, 0, 64), SyscallFailsWithErrno(EFBIG));
+
+    sigset_t pending;
+    sigemptyset(&pending);
+    ASSERT_THAT(sigpending(&pending), SyscallSucceeds());
+    EXPECT_EQ(sigismember(&pending, SIGXFSZ), 1);
+  });
+  ASSERT_TRUE(falloc_helper.WaitForChildren());
+
+  for (const std::string& base : {overlay_, upper_}) {
+    std::string path = base + "/falloc_rlimit";
+    struct stat st{};
+    ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_size, 7);
+    EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID), 0u);
+    EXPECT_THAT(getxattr(path.c_str(), "security.capability", nullptr, 0),
+                SyscallFailsWithErrno(ENODATA));
+  }
+}
+
+// Verify that calling `fallocate()` on an upper file carrying `security.capability` fails with
+// `EPERM` when the mounter lacked `CAP_SETFCAP`, even if the caller holds `CAP_SETFCAP`.
+TEST_F(OverlayFsAccessTest, FallocateUpperWithCapsFailsWhenMounterLacksCapSetfcap) {
+  if (!test_helper::HasCapabilityEffective(CAP_SETFCAP) && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Caller lacks CAP_SETFCAP, skipping test.";
+  }
+
+  std::string upper_path = upper_ + "/upper_falloc_caps";
+  ASSERT_TRUE(files::WriteFile(upper_path, "initial"));
+  ASSERT_THAT(chmod(upper_path.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(upper_path, 1ULL << CAP_NET_RAW),
+              SyscallSucceeds());
+
+  // Mount the overlay without `CAP_SETFCAP` in the mounter's credentials.
+  test_helper::ForkHelper mount_helper;
+  mount_helper.RunInForkedProcess([&] {
+    test_helper::UnsetCapabilityEffective(CAP_SETFCAP);
+    ASSERT_NO_FATAL_FAILURE(Mount());
+  });
+  ASSERT_TRUE(mount_helper.WaitForChildren());
+
+  fbl::unique_fd fd(open((overlay_ + "/upper_falloc_caps").c_str(), O_RDWR));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+  EXPECT_THAT(fallocate(fd.get(), 0, 0, 16), SyscallFailsWithErrno(EPERM));
+
+  struct stat st{};
+  ASSERT_THAT(stat(upper_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 7);
+  EXPECT_THAT(getxattr(upper_path.c_str(), "security.capability", nullptr, 0), SyscallSucceeds());
 }
 
 // Verify that `security.capability` is honored on `execve()` for binaries in `lower_` and

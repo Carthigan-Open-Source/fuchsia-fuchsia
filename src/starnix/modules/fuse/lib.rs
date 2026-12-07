@@ -1265,6 +1265,8 @@ impl FileOps for FuseFileObject {
             None
         };
 
+        file.node().clear_privilege_bits(current_task)?;
+
         let node = Self::get_fuse_node(file);
         self.connection.lock().execute_operation(
             current_task,

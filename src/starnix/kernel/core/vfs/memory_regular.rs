@@ -226,6 +226,15 @@ impl MemoryRegularNode {
     ) -> Result<(), Errno> {
         match mode {
             FallocMode::PunchHole => {
+                // Validate range and seals before clearing privileges so rejected calls leave
+                // privilege bits intact, releasing `write_guard_state` before calling
+                // `clear_privilege_bits` and re-checking under both locks across VMO zeroing.
+                let mut end = offset.checked_add(length).ok_or_else(|| errno!(EINVAL))? as usize;
+                node.write_guard_state
+                    .lock()
+                    .check_no_seal(SealFlags::WRITE | SealFlags::FUTURE_WRITE)?;
+                node.clear_privilege_bits(current_task)?;
+
                 // Lock `info()` before acquiring the `write_guard_state` lock to ensure consistent
                 // lock ordering.
                 let info = node.info();
@@ -233,8 +242,6 @@ impl MemoryRegularNode {
                 // Check write seal. Hold the lock to ensure seals don't change.
                 let state = node.write_guard_state.lock();
                 state.check_no_seal(SealFlags::WRITE | SealFlags::FUTURE_WRITE)?;
-
-                let mut end = offset.checked_add(length).ok_or_else(|| errno!(EINVAL))? as usize;
 
                 let memory_size = info.storage_size();
                 if offset as usize >= memory_size {
@@ -258,6 +265,15 @@ impl MemoryRegularNode {
                 let end = offset.checked_add(length).ok_or_else(|| errno!(EFBIG))?;
                 // Linux tmpfs enforces `RLIMIT_FSIZE` even when `FALLOC_FL_KEEP_SIZE` is set.
                 let new_size = node.check_size_limit(current_task, end)?;
+                // Check the `GROW` seal before clearing privileges so sealed files fail without
+                // stripping privileges, then re-check while holding both locks across the resize.
+                {
+                    let info = node.info();
+                    if new_size > info.size {
+                        node.write_guard_state.lock().check_no_seal(SealFlags::GROW)?;
+                    }
+                }
+                node.clear_privilege_bits(current_task)?;
                 node.update_info(|info| {
                     if new_size > info.size {
                         // Check GROW seal (even with `keep_size=true`). Hold the lock to ensure
@@ -941,8 +957,9 @@ mod test {
     use fidl_fuchsia_io as fio;
     use smallvec::smallvec;
     use starnix_types::user_buffer::UserBuffer;
-    use starnix_uapi::auth::Credentials;
+    use starnix_uapi::auth::{CAP_FSETID, Credentials};
     use starnix_uapi::device_id::DeviceId;
+    use starnix_uapi::file_mode::FileMode;
     use starnix_uapi::user_address::UserAddress;
     use starnix_uapi::{MAP_PRIVATE, MAP_SHARED, PROT_READ, PROT_WRITE, rlimit};
 
@@ -1993,6 +2010,115 @@ mod test {
                     current_task.mm().unwrap().unmap(addr, page_size).expect("unmap");
                 }
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fallocate_privilege_clearing_and_validation_order() {
+        spawn_kernel_and_run(async |current_task| {
+            let mut creds = Credentials::clone(&current_task.current_creds());
+            creds.cap_effective.remove(CAP_FSETID);
+            current_task.set_creds(creds);
+            assert!(!security::is_task_capable_noaudit(current_task, CAP_FSETID));
+
+            let set_suid = |file: &FileHandle| {
+                file.node().update_info(|info| {
+                    info.mode |= FileMode::ISUID;
+                });
+                assert!(file.node().info().mode.contains(FileMode::ISUID));
+            };
+
+            // Unsupported modes, `RLIMIT_FSIZE`, and seals must reject `fallocate` without
+            // clearing `S_ISUID`.
+            let file =
+                new_memfd(current_task, b"falloc_priv".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .expect("new_memfd");
+            set_suid(&file);
+            assert_eq!(
+                file.fallocate(current_task, FallocMode::Zero { keep_size: false }, 0, 16),
+                error!(EOPNOTSUPP)
+            );
+            assert!(file.node().info().mode.contains(FileMode::ISUID));
+
+            let old_rlimit = current_task.thread_group().limits.lock().get(Resource::FSIZE);
+            current_task
+                .thread_group()
+                .limits
+                .lock()
+                .set(Resource::FSIZE, rlimit { rlim_cur: 8, rlim_max: 8 });
+            for keep_size in [false, true] {
+                assert_eq!(
+                    file.fallocate(current_task, FallocMode::Allocate { keep_size }, 0, 16),
+                    error!(EFBIG)
+                );
+                assert!(
+                    current_task
+                        .write()
+                        .signals_mut()
+                        .take_next_where(|sig| sig.signal == SIGXFSZ)
+                        .is_some()
+                );
+                assert!(file.node().info().mode.contains(FileMode::ISUID));
+                assert_eq!(file.node().info().size, 0);
+            }
+            current_task.thread_group().limits.lock().set(Resource::FSIZE, old_rlimit);
+
+            let grow_sealed =
+                new_memfd(current_task, b"falloc_grow".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .expect("new_memfd");
+            grow_sealed
+                .node()
+                .write_guard_state
+                .lock()
+                .try_add_seal(SealFlags::GROW)
+                .expect("add F_SEAL_GROW");
+            set_suid(&grow_sealed);
+            assert_eq!(
+                grow_sealed.fallocate(
+                    current_task,
+                    FallocMode::Allocate { keep_size: false },
+                    0,
+                    16,
+                ),
+                error!(EPERM)
+            );
+            assert!(grow_sealed.node().info().mode.contains(FileMode::ISUID));
+
+            for seal in [SealFlags::WRITE, SealFlags::FUTURE_WRITE] {
+                let write_sealed = new_memfd(
+                    current_task,
+                    b"falloc_write".into(),
+                    SealFlags::empty(),
+                    OpenFlags::RDWR,
+                )
+                .expect("new_memfd");
+                write_sealed
+                    .fallocate(current_task, FallocMode::Allocate { keep_size: false }, 0, 4096)
+                    .expect("grow before seal");
+                write_sealed
+                    .node()
+                    .write_guard_state
+                    .lock()
+                    .try_add_seal(seal)
+                    .expect("add write seal");
+                set_suid(&write_sealed);
+                assert_eq!(
+                    write_sealed.fallocate(current_task, FallocMode::PunchHole, 0, 16),
+                    error!(EPERM)
+                );
+                assert!(write_sealed.node().info().mode.contains(FileMode::ISUID));
+            }
+
+            // Valid `Allocate` and `PunchHole` calls clear `S_ISUID`.
+            file.fallocate(current_task, FallocMode::Allocate { keep_size: false }, 0, 16)
+                .expect("allocate");
+            assert_eq!(file.node().info().size, 16);
+            assert!(!file.node().info().mode.contains(FileMode::ISUID));
+
+            set_suid(&file);
+            file.fallocate(current_task, FallocMode::PunchHole, 0, 16).expect("punch hole");
+            assert!(!file.node().info().mode.contains(FileMode::ISUID));
         })
         .await;
     }

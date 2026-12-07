@@ -1276,23 +1276,41 @@ impl FileOps for OverlayFile {
     fn fallocate(
         &self,
         guard: &AppendLockWriteGuard<'_>,
-        _file: &FileObject,
+        file: &FileObject,
         current_task: &CurrentTask,
         mode: FallocMode,
         offset: u64,
         length: u64,
     ) -> Result<(), Errno> {
-        // `guard` already holds the upper node's append lock (via
-        // `OverlayNodeOps::append_lock_write`). Call the upper file's `FileOps` directly to avoid
-        // deadlocking in `FileObject::fallocate`, and update upper timestamps manually so
-        // `fetch_and_refresh_info` observes them.
-        self.node.as_mounter(current_task, || {
-            let file = self.upper_file()?;
-            security::file_permission(current_task, &file, security::PermissionFlags::WRITE)?;
-            file.ops().fallocate(guard, &file, current_task, mode, offset, length)?;
-            file.node().update_ctime_mtime();
+        let upper_file = self.upper_file()?;
+        // Mirror Linux's overlayfs `fallocate` (see
+        // https://docs.kernel.org/filesystems/overlayfs.html#permission-model for the
+        // caller-vs-mounter credential model):
+        // 1. Copy current upper attributes onto the overlay node and clear privileges on the
+        //    overlay file under caller credentials (evaluating caller `CAP_FSETID`, while
+        //    `OverlayNodeOps` switches to mounter credentials for upper attribute/xattr updates).
+        // 2. Switch to mounter credentials and delegate to the upper file's `fallocate`, letting
+        //    the upper filesystem perform its own `clear_privilege_bits` pass under mounter
+        //    credentials.
+        // 3. Copy updated upper attributes (including size and any upper mode changes) back onto
+        //    the overlay node even if the upper `fallocate` returns an error.
+        let copy_upper_attr = || {
+            let real_info = upper_file.node().info().clone();
+            file.node().update_info(|info| *info = real_info);
+            if upper_file.node().has_no_privileges() {
+                file.node().set_has_no_privileges_if_not_suid_or_sgid();
+            }
+        };
+        copy_upper_attr();
+        file.node().clear_privilege_bits(current_task)?;
+        let result = self.node.as_mounter(current_task, || {
+            security::file_permission(current_task, &upper_file, security::PermissionFlags::WRITE)?;
+            upper_file.ops().fallocate(guard, &upper_file, current_task, mode, offset, length)?;
+            upper_file.node().update_ctime_mtime();
             Ok(())
-        })
+        });
+        copy_upper_attr();
+        result
     }
 
     fn sync(&self, _file: &FileObject, current_task: &CurrentTask) -> Result<(), Errno> {
@@ -1911,10 +1929,15 @@ mod test {
     use starnix_core::fs::fuchsia::RemoteFs;
     use starnix_core::testing::spawn_kernel_and_run;
     use starnix_core::vfs::{
-        FdFlags, LookupContext, Namespace, NamespaceNode, WhatToMount, fileops_impl_noop_sync,
-        fileops_impl_unbounded_seek, fs_node_impl_dir_readonly,
+        FdFlags, LookupContext, Namespace, NamespaceNode, WhatToMount, fileops_impl_dataless,
+        fileops_impl_noop_sync, fileops_impl_unbounded_seek, fs_node_impl_dir_readonly,
+        fs_node_impl_not_dir,
     };
+    use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW, CAP_SETFCAP, Capabilities};
     use starnix_uapi::mount_flags::MountpointFlags;
+    use starnix_uapi::resource_limits::Resource;
+    use starnix_uapi::signals::SIGXFSZ;
+    use starnix_uapi::{VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_REVISION_2, rlimit};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
@@ -2268,6 +2291,530 @@ mod test {
             drop(linked);
             current_task.trigger_delayed_releaser();
             assert_eq!(stack.node_cache.len(), 0);
+        })
+        .await;
+    }
+
+    fn cap_v2_bytes(permitted: Capabilities) -> Vec<u8> {
+        let magic_etc = VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE;
+        let (permitted_low, permitted_high) = permitted.as_abi_v3();
+        [magic_etc, permitted_low, 0, permitted_high, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+
+    fn new_tmpfs_overlay(
+        current_task: &CurrentTask,
+        mounter: Arc<Credentials>,
+    ) -> (NamespaceNode, NamespaceNode, NamespaceNode) {
+        let kernel = current_task.kernel();
+        let lower_fs = TmpFs::new_fs(kernel);
+        let upper_fs = TmpFs::new_fs(kernel);
+        let upper_dir = upper_fs
+            .root()
+            .create_dir_for_testing(current_task, "upper".into())
+            .expect("mkdir upper");
+        let work_dir = upper_fs
+            .root()
+            .create_dir_for_testing(current_task, "work".into())
+            .expect("mkdir work");
+        let lower_root = Namespace::new(lower_fs).root();
+        let upper_ns = Namespace::new(upper_fs).root();
+        let upper_root = upper_ns
+            .lookup_child(current_task, &mut LookupContext::default(), "upper".into())
+            .expect("lookup upper");
+        let lower_active =
+            ActiveEntry { entry: lower_root.entry.clone(), mount: lower_root.mount.clone() };
+        let upper_active = ActiveEntry { entry: upper_dir, mount: upper_ns.mount.clone() };
+        let work_active = ActiveEntry { entry: work_dir, mount: upper_ns.mount.clone() };
+        let overlay_fs = OverlayStack::build_fs(
+            kernel,
+            lower_active,
+            upper_active,
+            || Ok(work_active),
+            mounter,
+            FileSystemOptions::default(),
+        )
+        .expect("build_fs");
+        let overlay_root = Namespace::new(overlay_fs).root();
+        (lower_root, upper_root, overlay_root)
+    }
+
+    #[::fuchsia::test]
+    async fn test_fallocate_privilege_clearing_checks_caller_and_mounter_cap_fsetid() {
+        spawn_kernel_and_run(async move |current_task| {
+            let cap_bytes = cap_v2_bytes(CAP_NET_RAW);
+            let cases = [
+                // (name, mounter_has_fsetid, caller_has_fsetid, expect_suid_preserved)
+                ("mounter_lacks_fsetid", false, true, false),
+                ("both_hold_fsetid", true, true, true),
+                ("caller_lacks_fsetid", true, false, false),
+            ];
+
+            for (name, mounter_has_fsetid, caller_has_fsetid, expect_suid_preserved) in cases {
+                let mut mounter = Credentials::clone(&Credentials::root());
+                if !mounter_has_fsetid {
+                    mounter.cap_effective.remove(CAP_FSETID);
+                }
+                let (lower_root, upper_root, overlay_root) =
+                    new_tmpfs_overlay(current_task, Arc::new(mounter));
+
+                current_task.set_creds(Credentials::clone(&Credentials::root()));
+                let lower_node = lower_root
+                    .create_node(current_task, name.into(), mode!(IFREG, 0o6777), DeviceId::NONE)
+                    .expect("create lower file");
+                lower_node
+                    .entry
+                    .node
+                    .set_xattr(
+                        current_task,
+                        &lower_node.mount,
+                        XATTR_NAME_CAPS.to_bytes().into(),
+                        &cap_bytes,
+                        XattrOp::Set,
+                    )
+                    .expect("set security.capability");
+
+                let mut caller = Credentials::clone(&Credentials::root());
+                caller.cap_effective.remove(CAP_SETFCAP);
+                if !caller_has_fsetid {
+                    caller.cap_effective.remove(CAP_FSETID);
+                }
+                current_task.set_creds(caller);
+
+                let overlay_node = overlay_root
+                    .lookup_child(current_task, &mut LookupContext::default(), name.into())
+                    .expect("lookup overlay file");
+                let file =
+                    overlay_node.open(current_task, OpenFlags::RDWR).expect("open overlay file");
+                file.fallocate(current_task, FallocMode::Allocate { keep_size: false }, 0, 16)
+                    .expect("fallocate");
+
+                let upper_node = upper_root
+                    .lookup_child(current_task, &mut LookupContext::default(), name.into())
+                    .expect("lookup upper file");
+                for node in [&overlay_node, &upper_node] {
+                    assert_eq!(node.entry.node.info().size, 16, "{name}");
+                    if expect_suid_preserved {
+                        assert!(
+                            node.entry.node.info().mode.contains(FileMode::ISUID | FileMode::ISGID),
+                            "{name}: S_ISUID | S_ISGID must be preserved when both caller and mounter hold CAP_FSETID"
+                        );
+                        assert!(!node.entry.node.has_no_privileges(), "{name}");
+                    } else {
+                        assert!(
+                            !node.entry.node.info().has_suid_or_sgid_bits(),
+                            "{name}: S_ISUID | S_ISGID must be cleared when either caller or mounter lacks CAP_FSETID"
+                        );
+                        assert!(node.entry.node.has_no_privileges(), "{name}");
+                    }
+                    assert_eq!(
+                        node.entry.node.get_xattr(
+                            current_task,
+                            &node.mount,
+                            XATTR_NAME_CAPS.to_bytes().into(),
+                            usize::MAX,
+                        ),
+                        Err(errno!(ENODATA)),
+                        "{name}"
+                    );
+                }
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fallocate_clears_overlay_privileges_before_upper_validation() {
+        spawn_kernel_and_run(async move |current_task| {
+            let cap_bytes = cap_v2_bytes(CAP_NET_RAW);
+            let (lower_root, upper_root, overlay_root) =
+                new_tmpfs_overlay(current_task, Credentials::root());
+
+            let create_privileged_lower = |name: &str| {
+                current_task.set_creds(Credentials::clone(&Credentials::root()));
+                let lower_node = lower_root
+                    .create_node(current_task, name.into(), mode!(IFREG, 0o6777), DeviceId::NONE)
+                    .expect("create lower file");
+                lower_node
+                    .entry
+                    .node
+                    .set_xattr(
+                        current_task,
+                        &lower_node.mount,
+                        XATTR_NAME_CAPS.to_bytes().into(),
+                        &cap_bytes,
+                        XattrOp::Set,
+                    )
+                    .expect("set security.capability");
+
+                let mut caller = Credentials::clone(&Credentials::root());
+                caller.cap_effective.remove(CAP_FSETID);
+                caller.cap_effective.remove(CAP_SETFCAP);
+                current_task.set_creds(caller);
+
+                let overlay_node = overlay_root
+                    .lookup_child(current_task, &mut LookupContext::default(), name.into())
+                    .expect("lookup overlay file");
+                let file =
+                    overlay_node.open(current_task, OpenFlags::RDWR).expect("open overlay file");
+                let upper_node = upper_root
+                    .lookup_child(current_task, &mut LookupContext::default(), name.into())
+                    .expect("lookup upper file");
+                (overlay_node, upper_node, file)
+            };
+
+            let assert_privileges_cleared =
+                |task: &CurrentTask, overlay_node: &NamespaceNode, upper_node: &NamespaceNode| {
+                    for node in [overlay_node, upper_node] {
+                        assert!(!node.entry.node.info().has_suid_or_sgid_bits());
+                        assert!(node.entry.node.has_no_privileges());
+                        assert_eq!(
+                            node.entry.node.get_xattr(
+                                task,
+                                &node.mount,
+                                XATTR_NAME_CAPS.to_bytes().into(),
+                                usize::MAX,
+                            ),
+                            Err(errno!(ENODATA))
+                        );
+                    }
+                };
+
+            // Matching Linux overlayfs `fallocate`, clearing overlay privileges runs before
+            // delegating to the upper filesystem's `fallocate`, so unsupported modes and
+            // `RLIMIT_FSIZE` rejections still clear SUID/SGID and `security.capability`.
+            let (overlay_zero, upper_zero, file_zero) = create_privileged_lower("zero");
+            assert_eq!(
+                file_zero.fallocate(current_task, FallocMode::Zero { keep_size: false }, 0, 16),
+                error!(EOPNOTSUPP)
+            );
+            assert_privileges_cleared(current_task, &overlay_zero, &upper_zero);
+
+            let (overlay_collapse, upper_collapse, file_collapse) =
+                create_privileged_lower("collapse");
+            assert_eq!(
+                file_collapse.fallocate(current_task, FallocMode::Collapse, 0, 16),
+                error!(EOPNOTSUPP)
+            );
+            assert_privileges_cleared(current_task, &overlay_collapse, &upper_collapse);
+
+            let (overlay_rlimit, upper_rlimit, file_rlimit) = create_privileged_lower("rlimit");
+            current_task
+                .thread_group()
+                .limits
+                .lock()
+                .set(Resource::FSIZE, rlimit { rlim_cur: 16, rlim_max: 16 });
+            assert_eq!(
+                file_rlimit.fallocate(
+                    current_task,
+                    FallocMode::Allocate { keep_size: false },
+                    0,
+                    64
+                ),
+                error!(EFBIG)
+            );
+            assert!(
+                current_task
+                    .write()
+                    .signals_mut()
+                    .take_next_where(|sig| sig.signal == SIGXFSZ)
+                    .is_some()
+            );
+            assert_privileges_cleared(current_task, &overlay_rlimit, &upper_rlimit);
+
+            // When the caller holds `CAP_FSETID` and the mounter lacks `CAP_FSETID`, an
+            // unsupported mode fails before the upper pass runs: the overlay pass clears
+            // `security.capability` while preserving SUID/SGID, and a subsequent valid
+            // `fallocate` clears SUID/SGID during the upper pass under mounter credentials.
+            current_task.set_creds(Credentials::clone(&Credentials::root()));
+            let mut mounter = Credentials::clone(&Credentials::root());
+            mounter.cap_effective.remove(CAP_FSETID);
+            let (lower_root2, upper_root2, overlay_root2) =
+                new_tmpfs_overlay(current_task, Arc::new(mounter));
+            let lower_node2 = lower_root2
+                .create_node(current_task, "two_pass".into(), mode!(IFREG, 0o6777), DeviceId::NONE)
+                .expect("create lower file");
+            lower_node2
+                .entry
+                .node
+                .set_xattr(
+                    current_task,
+                    &lower_node2.mount,
+                    XATTR_NAME_CAPS.to_bytes().into(),
+                    &cap_bytes,
+                    XattrOp::Set,
+                )
+                .expect("set security.capability");
+
+            let mut caller_with_fsetid = Credentials::clone(&Credentials::root());
+            caller_with_fsetid.cap_effective.remove(CAP_SETFCAP);
+            current_task.set_creds(caller_with_fsetid);
+
+            let overlay_two_pass = overlay_root2
+                .lookup_child(current_task, &mut LookupContext::default(), "two_pass".into())
+                .expect("lookup overlay file");
+            let file_two_pass =
+                overlay_two_pass.open(current_task, OpenFlags::RDWR).expect("open overlay file");
+            let upper_two_pass = upper_root2
+                .lookup_child(current_task, &mut LookupContext::default(), "two_pass".into())
+                .expect("lookup upper file");
+
+            assert_eq!(
+                file_two_pass.fallocate(current_task, FallocMode::Collapse, 0, 16),
+                error!(EOPNOTSUPP)
+            );
+            for node in [&overlay_two_pass, &upper_two_pass] {
+                assert!(node.entry.node.info().mode.contains(FileMode::ISUID | FileMode::ISGID));
+                assert!(!node.entry.node.has_no_privileges());
+                assert_eq!(
+                    node.entry.node.get_xattr(
+                        current_task,
+                        &node.mount,
+                        XATTR_NAME_CAPS.to_bytes().into(),
+                        usize::MAX,
+                    ),
+                    Err(errno!(ENODATA))
+                );
+            }
+
+            file_two_pass
+                .fallocate(current_task, FallocMode::Allocate { keep_size: false }, 0, 16)
+                .expect("fallocate within limit");
+            assert_eq!(overlay_two_pass.entry.node.info().size, 16);
+            assert_eq!(upper_two_pass.entry.node.info().size, 16);
+            assert_privileges_cleared(current_task, &overlay_two_pass, &upper_two_pass);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_fallocate_failure_after_clearing_privileges_syncs_overlay_mode() {
+        struct FailingUpperFile {
+            backend_err: Errno,
+        }
+
+        impl FileOps for FailingUpperFile {
+            fileops_impl_dataless!();
+            fileops_impl_noop_sync!();
+            fileops_impl_unbounded_seek!();
+
+            fn is_seekable(&self) -> bool {
+                true
+            }
+
+            fn fallocate(
+                &self,
+                _guard: &AppendLockWriteGuard<'_>,
+                file: &FileObject,
+                current_task: &CurrentTask,
+                _mode: FallocMode,
+                _offset: u64,
+                _length: u64,
+            ) -> Result<(), Errno> {
+                file.node().clear_privilege_bits(current_task)?;
+                Err(self.backend_err.clone())
+            }
+        }
+
+        struct FailingUpperNode {
+            fail_remove_xattr: bool,
+            backend_err: Errno,
+        }
+
+        impl FsNodeOps for FailingUpperNode {
+            fs_node_impl_not_dir!();
+
+            fn create_file_ops(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                _flags: OpenFlags,
+            ) -> Result<Box<dyn FileOps>, Errno> {
+                Ok(Box::new(FailingUpperFile { backend_err: self.backend_err.clone() }))
+            }
+
+            fn get_xattr(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                name: &FsStr,
+                _max_size: usize,
+            ) -> Result<ValueOrSize<Box<[u8]>>, Errno> {
+                if self.fail_remove_xattr && name == XATTR_NAME_CAPS.to_bytes() {
+                    Ok(cap_v2_bytes(CAP_NET_RAW).into_boxed_slice().into())
+                } else {
+                    error!(ENODATA)
+                }
+            }
+
+            fn remove_xattr(
+                &self,
+                _node: &FsNode,
+                _current_task: &CurrentTask,
+                name: &FsStr,
+            ) -> Result<(), Errno> {
+                if self.fail_remove_xattr && name == XATTR_NAME_CAPS.to_bytes() {
+                    error!(EIO)
+                } else {
+                    error!(ENODATA)
+                }
+            }
+        }
+
+        spawn_kernel_and_run(async move |current_task| {
+            let (_lower_root, upper_root, overlay_root) =
+                new_tmpfs_overlay(current_task, Credentials::root());
+
+            upper_root
+                .entry
+                .create_entry(
+                    current_task,
+                    &upper_root.mount,
+                    "fail_killpriv".into(),
+                    |dir, _mount, _name| {
+                        Ok(dir.fs().create_node_and_allocate_node_id(
+                            FailingUpperNode {
+                                fail_remove_xattr: true,
+                                backend_err: errno!(ENOSPC),
+                            },
+                            FsNodeInfo::new(mode!(IFREG, 0o6777), FsCred::root()),
+                        ))
+                    },
+                )
+                .expect("create fail_killpriv");
+            upper_root
+                .entry
+                .create_entry(
+                    current_task,
+                    &upper_root.mount,
+                    "fail_backend".into(),
+                    |dir, _mount, _name| {
+                        Ok(dir.fs().create_node_and_allocate_node_id(
+                            FailingUpperNode {
+                                fail_remove_xattr: false,
+                                backend_err: errno!(ENOSPC),
+                            },
+                            FsNodeInfo::new(mode!(IFREG, 0o6777), FsCred::root()),
+                        ))
+                    },
+                )
+                .expect("create fail_backend");
+
+            let mut caller = Credentials::clone(&current_task.current_creds());
+            caller.cap_effective.remove(CAP_FSETID);
+            caller.cap_effective.remove(CAP_SETFCAP);
+            current_task.set_creds(caller);
+
+            // Case 1: `clear_privilege_bits` runs on the overlay node (updating the upper node via
+            // `OverlayNodeOps` to strip `S_ISUID`/`S_ISGID`), then fails in `fs_node_killpriv`
+            // (`remove_xattr` -> `EIO`) before updating `upper`'s `HAS_NO_PRIVILEGES`. Both nodes
+            // must reflect the cleared mode without `HAS_NO_PRIVILEGES` set.
+            let killpriv_overlay = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "fail_killpriv".into())
+                .expect("lookup fail_killpriv");
+            let killpriv_upper = upper_root
+                .lookup_child(current_task, &mut LookupContext::default(), "fail_killpriv".into())
+                .expect("lookup upper fail_killpriv");
+            let killpriv_file =
+                killpriv_overlay.open(current_task, OpenFlags::RDWR).expect("open fail_killpriv");
+            assert_eq!(
+                killpriv_file.fallocate(
+                    current_task,
+                    FallocMode::Allocate { keep_size: false },
+                    0,
+                    16
+                ),
+                error!(EIO)
+            );
+            for node in [&killpriv_overlay, &killpriv_upper] {
+                assert!(!node.entry.node.info().has_suid_or_sgid_bits());
+                assert!(!node.entry.node.has_no_privileges());
+            }
+
+            // Case 2: `clear_privilege_bits` succeeds on the overlay node, then upper `fallocate`
+            // runs its own `clear_privilege_bits` (setting `HAS_NO_PRIVILEGES` on `upper`) before
+            // failing with `ENOSPC`. Both nodes must reflect the cleared mode and
+            // `HAS_NO_PRIVILEGES`.
+            let backend_overlay = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "fail_backend".into())
+                .expect("lookup fail_backend");
+            let backend_upper = upper_root
+                .lookup_child(current_task, &mut LookupContext::default(), "fail_backend".into())
+                .expect("lookup upper fail_backend");
+            let backend_file =
+                backend_overlay.open(current_task, OpenFlags::RDWR).expect("open fail_backend");
+            assert_eq!(
+                backend_file.fallocate(
+                    current_task,
+                    FallocMode::Allocate { keep_size: false },
+                    0,
+                    16
+                ),
+                error!(ENOSPC)
+            );
+            for node in [&backend_overlay, &backend_upper] {
+                assert!(!node.entry.node.info().has_suid_or_sgid_bits());
+                assert!(node.entry.node.has_no_privileges());
+            }
+
+            // Case 3: Caller holds `CAP_FSETID` while mounter lacks `CAP_FSETID`. The overlay pass
+            // preserves `S_ISUID`/`S_ISGID`, then the upper pass clears them under mounter
+            // credentials before failing with `ENOSPC`. `OverlayFile::fallocate` must still sync
+            // the cleared mode and `HAS_NO_PRIVILEGES` back onto the overlay node on error.
+            current_task.set_creds(Credentials::clone(&Credentials::root()));
+            let mut mounter_no_fsetid = Credentials::clone(&Credentials::root());
+            mounter_no_fsetid.cap_effective.remove(CAP_FSETID);
+            let (_lower_root3, upper_root3, overlay_root3) =
+                new_tmpfs_overlay(current_task, Arc::new(mounter_no_fsetid));
+            upper_root3
+                .entry
+                .create_entry(
+                    current_task,
+                    &upper_root3.mount,
+                    "fail_mounter_clear".into(),
+                    |dir, _mount, _name| {
+                        Ok(dir.fs().create_node_and_allocate_node_id(
+                            FailingUpperNode {
+                                fail_remove_xattr: false,
+                                backend_err: errno!(ENOSPC),
+                            },
+                            FsNodeInfo::new(mode!(IFREG, 0o6777), FsCred::root()),
+                        ))
+                    },
+                )
+                .expect("create fail_mounter_clear");
+            let mounter_clear_overlay = overlay_root3
+                .lookup_child(
+                    current_task,
+                    &mut LookupContext::default(),
+                    "fail_mounter_clear".into(),
+                )
+                .expect("lookup fail_mounter_clear");
+            let mounter_clear_upper = upper_root3
+                .lookup_child(
+                    current_task,
+                    &mut LookupContext::default(),
+                    "fail_mounter_clear".into(),
+                )
+                .expect("lookup upper fail_mounter_clear");
+            let mounter_clear_file = mounter_clear_overlay
+                .open(current_task, OpenFlags::RDWR)
+                .expect("open fail_mounter_clear");
+            assert_eq!(
+                mounter_clear_file.fallocate(
+                    current_task,
+                    FallocMode::Allocate { keep_size: false },
+                    0,
+                    16
+                ),
+                error!(ENOSPC)
+            );
+            for node in [&mounter_clear_overlay, &mounter_clear_upper] {
+                assert!(!node.entry.node.info().has_suid_or_sgid_bits());
+                assert!(node.entry.node.has_no_privileges());
+            }
         })
         .await;
     }

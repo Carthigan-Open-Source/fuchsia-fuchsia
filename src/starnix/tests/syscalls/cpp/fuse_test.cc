@@ -3653,6 +3653,271 @@ TEST_F(FuseServerTest, FallocateAndFtruncateRlimitFsize) {
   EXPECT_EQ(sigxfsz_count.load(std::memory_order_relaxed), 3u);
 }
 
+namespace {
+
+class PrivilegeFallocateServer : public FuseServer {
+ public:
+  explicit PrivilegeFallocateServer(bool enosys_fallocate = false)
+      : enosys_fallocate_(enosys_fallocate) {}
+
+  uint64_t FallocateCount() const { return fallocate_count_.load(std::memory_order_relaxed); }
+  void SetFailRemoveXAttr(bool fail) { fail_remove_xattr_.store(fail, std::memory_order_relaxed); }
+
+ protected:
+  testing::AssertionResult HandleSetAttr(const std::shared_ptr<Node>& node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_setattr_in* setattr_in) override {
+    if ((setattr_in->valid & FATTR_MODE) != 0) {
+      node->SetPermissions(setattr_in->mode & ~static_cast<uint32_t>(S_IFMT));
+    }
+    if ((setattr_in->valid & FATTR_SIZE) != 0) {
+      node->SetSize(setattr_in->size);
+    }
+    fuse_attr_out attr_out = {};
+    node->PopulateAttr(attr_out);
+    return WriteStructResponse(in_header, attr_out);
+  }
+
+  testing::AssertionResult HandleGetXAttr(const std::shared_ptr<Node>& node,
+                                          const struct fuse_in_header& in_header,
+                                          const struct fuse_getxattr_in* getxattr_in,
+                                          const char* name) override {
+    std::vector<uint8_t> value;
+    {
+      std::scoped_lock guard(xattr_mtx_);
+      auto node_it = xattrs_.find(in_header.nodeid);
+      if (node_it == xattrs_.end()) {
+        return WriteDataFreeResponse(in_header, -ENODATA);
+      }
+      auto attr_it = node_it->second.find(name);
+      if (attr_it == node_it->second.end()) {
+        return WriteDataFreeResponse(in_header, -ENODATA);
+      }
+      value = attr_it->second;
+    }
+    if (getxattr_in->size == 0) {
+      struct fuse_getxattr_out getxattr_out = {.size = static_cast<uint32_t>(value.size())};
+      return WriteStructResponse(in_header, getxattr_out);
+    }
+    if (getxattr_in->size < value.size()) {
+      return WriteDataFreeResponse(in_header, -ERANGE);
+    }
+    return WriteDataResponse(in_header, value.data(), value.size());
+  }
+
+  testing::AssertionResult HandleSetXAttr(const std::shared_ptr<Node>& node,
+                                          const struct fuse_in_header& in_header,
+                                          const struct fuse_setxattr_in* setxattr_in,
+                                          const char* name, const void* value) override {
+    std::scoped_lock guard(xattr_mtx_);
+    const auto* bytes = static_cast<const uint8_t*>(value);
+    xattrs_[in_header.nodeid][name].assign(bytes, bytes + setxattr_in->size);
+    return WriteAckResponse(in_header);
+  }
+
+  testing::AssertionResult HandleRemoveXAttr(const std::shared_ptr<Node>& node,
+                                             const struct fuse_in_header& in_header,
+                                             const char* name) override {
+    if (strcmp(name, "security.capability") == 0 &&
+        fail_remove_xattr_.load(std::memory_order_relaxed)) {
+      return WriteDataFreeResponse(in_header, -EIO);
+    }
+    std::scoped_lock guard(xattr_mtx_);
+    auto node_it = xattrs_.find(in_header.nodeid);
+    if (node_it == xattrs_.end() || node_it->second.erase(name) == 0) {
+      return WriteDataFreeResponse(in_header, -ENODATA);
+    }
+    return WriteAckResponse(in_header);
+  }
+
+  testing::AssertionResult HandleFallocate(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_fallocate_in* fallocate_in) override {
+    fallocate_count_.fetch_add(1, std::memory_order_relaxed);
+    if (enosys_fallocate_) {
+      return WriteDataFreeResponse(in_header, -ENOSYS);
+    }
+    fuse_attr_out attr_out = {};
+    node->PopulateAttr(attr_out);
+    EXPECT_EQ(attr_out.attr.mode & static_cast<uint32_t>(S_ISUID | S_ISGID), 0u);
+    {
+      std::scoped_lock guard(xattr_mtx_);
+      auto node_it = xattrs_.find(in_header.nodeid);
+      EXPECT_TRUE(node_it == xattrs_.end() ||
+                  node_it->second.find("security.capability") == node_it->second.end());
+    }
+    if ((fallocate_in->mode & FALLOC_FL_KEEP_SIZE) == 0) {
+      uint64_t end = fallocate_in->offset + fallocate_in->length;
+      if (end > attr_out.attr.size) {
+        node->SetSize(end);
+      }
+    }
+    return WriteAckResponse(in_header);
+  }
+
+ private:
+  bool enosys_fallocate_;
+  std::atomic_bool fail_remove_xattr_ = false;
+  std::mutex xattr_mtx_;
+  std::unordered_map<uint64_t, std::unordered_map<std::string, std::vector<uint8_t>>> xattrs_
+      __TA_GUARDED(xattr_mtx_);
+  std::atomic_uint64_t fallocate_count_ = 0;
+};
+
+}  // namespace
+
+TEST_F(FuseServerTest, FallocatePrivilegeClearingAndValidationOrder) {
+  if ((!test_helper::HasCapabilityEffective(CAP_SETFCAP) ||
+       !test_helper::HasCapabilityEffective(CAP_FSETID)) &&
+      !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Caller lacks CAP_SETFCAP or CAP_FSETID, skipping test.";
+  }
+
+  static volatile sig_atomic_t sigxfsz_count = 0;
+  sigxfsz_count = 0;
+
+  test_helper::ScopedSigAction scoped_sigxfsz(
+      SIGXFSZ, +[](int) { sigxfsz_count = sigxfsz_count + 1; });
+
+  auto server = std::make_shared<PrivilegeFallocateServer>();
+  server->fs().RootDir()->SetEntryValidDuration(60);
+  server->fs().RootDir()->SetAttrValidDuration(0);
+  std::shared_ptr<File> file = server->fs().AddFileAtRoot("priv_file");
+  file->SetPermissions(S_ISUID | S_ISGID | 0777);
+  file->SetEntryValidDuration(60);
+  file->SetAttrValidDuration(0);
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string file_path = GetMountDir() + "/priv_file";
+  fbl::unique_fd fd(open(file_path.c_str(), O_RDWR));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  auto grant_privileges = [&] {
+    ASSERT_THAT(chmod(file_path.c_str(), S_ISUID | S_ISGID | 0777), SyscallSucceeds());
+    ASSERT_THAT(test_helper::SetFileCapabilitiesV2(file_path, 1ULL << CAP_NET_RAW),
+                SyscallSucceeds());
+  };
+  auto expect_privileges_intact = [&] {
+    struct stat st = {};
+    ASSERT_THAT(stat(file_path.c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID),
+              static_cast<mode_t>(S_ISUID | S_ISGID));
+    EXPECT_THAT(getxattr(file_path.c_str(), "security.capability", nullptr, 0), SyscallSucceeds());
+  };
+  auto expect_privileges_cleared = [&] {
+    struct stat st = {};
+    ASSERT_THAT(stat(file_path.c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID), 0u);
+    EXPECT_THAT(getxattr(file_path.c_str(), "security.capability", nullptr, 0),
+                SyscallFailsWithErrno(ENODATA));
+  };
+
+  grant_privileges();
+  expect_privileges_intact();
+
+  // Unsupported modes and `RLIMIT_FSIZE` rejections must fail without clearing privileges.
+  {
+    test_helper::UnsetCapabilityEffective(CAP_FSETID);
+    auto restore_fsetid = fit::defer([] { test_helper::SetCapabilityEffective(CAP_FSETID); });
+
+    EXPECT_THAT(fallocate(fd.get(), FALLOC_FL_COLLAPSE_RANGE, 0, 16),
+                SyscallFailsWithErrno(EOPNOTSUPP));
+
+    struct rlimit old_limit = {};
+    ASSERT_THAT(getrlimit(RLIMIT_FSIZE, &old_limit), SyscallSucceeds());
+    struct rlimit low_limit = {.rlim_cur = 8, .rlim_max = old_limit.rlim_max};
+    ASSERT_THAT(setrlimit(RLIMIT_FSIZE, &low_limit), SyscallSucceeds());
+    auto restore_limit =
+        fit::defer([&] { EXPECT_THAT(setrlimit(RLIMIT_FSIZE, &old_limit), SyscallSucceeds()); });
+    EXPECT_THAT(fallocate(fd.get(), 0, 0, 16), SyscallFailsWithErrno(EFBIG));
+    EXPECT_EQ(sigxfsz_count, 1);
+  }
+  EXPECT_EQ(server->FallocateCount(), 0u);
+  expect_privileges_intact();
+
+  // Valid `Allocate`, `Zero`, and `PunchHole` calls must clear both `S_ISUID`/`S_ISGID` and
+  // `security.capability`.
+  const std::vector<int> kValidModes = {
+      0,
+      FALLOC_FL_ZERO_RANGE,
+      FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+  };
+  for (size_t i = 0; i < kValidModes.size(); ++i) {
+    SCOPED_TRACE(kValidModes[i]);
+    grant_privileges();
+    expect_privileges_intact();
+
+    {
+      test_helper::UnsetCapabilityEffective(CAP_FSETID);
+      auto restore_fsetid = fit::defer([] { test_helper::SetCapabilityEffective(CAP_FSETID); });
+      ASSERT_THAT(fallocate(fd.get(), kValidModes[i], 0, 16), SyscallSucceeds());
+    }
+    EXPECT_EQ(server->FallocateCount(), i + 1);
+    expect_privileges_cleared();
+  }
+
+  // Failing `FUSE_REMOVEXATTR` with `-EIO` must fail `fallocate` before sending `FUSE_FALLOCATE`.
+  grant_privileges();
+  expect_privileges_intact();
+  server->SetFailRemoveXAttr(true);
+  EXPECT_THAT(fallocate(fd.get(), 0, 0, 16), SyscallFailsWithErrno(EIO));
+  server->SetFailRemoveXAttr(false);
+  EXPECT_EQ(server->FallocateCount(), kValidModes.size());
+  expect_privileges_intact();
+}
+
+TEST_F(FuseServerTest, FallocateCachedEnosysPreservesPrivileges) {
+  if (!test_helper::HasCapabilityEffective(CAP_SETFCAP) && !test_helper::IsStarnix()) {
+    GTEST_SKIP() << "Caller lacks CAP_SETFCAP, skipping test.";
+  }
+
+  auto server = std::make_shared<PrivilegeFallocateServer>(/* enosys_fallocate= */ true);
+  server->fs().RootDir()->SetEntryValidDuration(60);
+  server->fs().RootDir()->SetAttrValidDuration(0);
+  std::shared_ptr<File> probe = server->fs().AddFileAtRoot("probe");
+  probe->SetPermissions(0666);
+  std::shared_ptr<File> priv_file = server->fs().AddFileAtRoot("priv_file");
+  priv_file->SetPermissions(S_ISUID | S_ISGID | 0777);
+  priv_file->SetEntryValidDuration(60);
+  priv_file->SetAttrValidDuration(0);
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string probe_path = GetMountDir() + "/probe";
+  fbl::unique_fd probe_fd(open(probe_path.c_str(), O_RDWR));
+  ASSERT_TRUE(probe_fd.is_valid()) << strerror(errno);
+  EXPECT_THAT(fallocate(probe_fd.get(), 0, 0, 16), SyscallFailsWithErrno(EOPNOTSUPP));
+  EXPECT_EQ(server->FallocateCount(), 1u);
+  probe_fd.reset();
+
+  std::string priv_path = GetMountDir() + "/priv_file";
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(priv_path, 1ULL << CAP_NET_RAW),
+              SyscallSucceeds());
+
+  {
+    fbl::unique_fd priv_fd(open(priv_path.c_str(), O_RDWR));
+    ASSERT_TRUE(priv_fd.is_valid()) << strerror(errno);
+    const bool had_fsetid = test_helper::HasCapabilityEffective(CAP_FSETID);
+    if (had_fsetid) {
+      test_helper::UnsetCapabilityEffective(CAP_FSETID);
+    }
+    auto restore_fsetid = fit::defer([had_fsetid] {
+      if (had_fsetid) {
+        test_helper::SetCapabilityEffective(CAP_FSETID);
+      }
+    });
+    EXPECT_THAT(fallocate(priv_fd.get(), 0, 0, 16), SyscallFailsWithErrno(EOPNOTSUPP));
+  }
+  EXPECT_EQ(server->FallocateCount(), 1u);
+
+  struct stat st = {};
+  ASSERT_THAT(stat(priv_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & static_cast<mode_t>(S_ISUID | S_ISGID),
+            static_cast<mode_t>(S_ISUID | S_ISGID));
+  EXPECT_THAT(getxattr(priv_path.c_str(), "security.capability", nullptr, 0), SyscallSucceeds());
+}
+
 TEST_F(FuseServerTest, TruncateNonRegularFileFailsWithoutSetAttr) {
   class Fifo : public Node {
    public:
