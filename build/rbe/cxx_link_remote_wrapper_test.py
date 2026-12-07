@@ -549,11 +549,11 @@ class CxxLinkRemoteActionTests(unittest.TestCase):
             remote_action.RemoteAction,
             "_run_maybe_remotely",
             return_value=cl_utils.SubprocessResult(0),
-        ) as mock_remote:
+        ):
             with mock.patch.object(
                 remote_action.RemoteAction,
                 "_write_output_file_hash_xattrs",
-            ) as mock_write_xattrs:
+            ):
                 exit_code = c.run()
 
         self.assertEqual(exit_code, 0)
@@ -653,7 +653,7 @@ class CxxLinkRemoteActionTests(unittest.TestCase):
             )
 
     def test_clang_cxx_link_scandeps(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory():
             fake_root = Path("/home/project")
             fake_builddir = Path("out/really-not-default")
             fake_cwd = fake_root / fake_builddir

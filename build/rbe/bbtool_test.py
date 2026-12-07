@@ -83,7 +83,7 @@ class BuildBucketToolTests(unittest.TestCase):
         build_json: dict[str, Any] = {"output": {"properties": {}}}
         with mock.patch.object(
             bbtool.BuildBucketTool, "get_json_fields", return_value=build_json
-        ) as mock_get_json:
+        ):
             rbe_build_id, rbe_build_json = bb.get_rbe_build_info(bbid)
             self.assertEqual(rbe_build_id, bbid)
             self.assertEqual(rbe_build_json, build_json)
@@ -102,7 +102,7 @@ class BuildBucketToolTests(unittest.TestCase):
             bbtool.BuildBucketTool,
             "get_json_fields",
             side_effect=[parent_build_json, child_build_json],
-        ) as mock_get_json:
+        ):
             rbe_build_id, rbe_build_json = bb.get_rbe_build_info(parent_bbid)
             self.assertEqual(rbe_build_id, child_bbid)
             self.assertEqual(rbe_build_json, child_build_json)

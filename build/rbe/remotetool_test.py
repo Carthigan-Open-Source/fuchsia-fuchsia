@@ -243,7 +243,7 @@ class ConfigureRemotetoolTests(unittest.TestCase):
                 Path,
                 "read_text",
                 return_value="service=test-service:443\n",
-            ) as mock_read:
+            ):
                 tool = remotetool.configure(Path("r.cfg"), env={})
         self.assertEqual(
             tool.config,

@@ -57,7 +57,7 @@ class DownloadArtifactTests(unittest.TestCase):
             remotetool.RemoteTool,
             "download_blob",
             return_value=cl_utils.SubprocessResult(0),
-        ) as mock_download:
+        ):
             exit_code = bb_fetch_rbe_cas.download_artifact(
                 self.downloader, "8787def87e90/434", Path("storage/bin")
             )
@@ -68,7 +68,7 @@ class DownloadArtifactTests(unittest.TestCase):
             remotetool.RemoteTool,
             "download_blob",
             return_value=cl_utils.SubprocessResult(1),
-        ) as mock_download:
+        ):
             exit_code = bb_fetch_rbe_cas.download_artifact(
                 self.downloader, "1c1df1000/93", Path("shipping/dock")
             )

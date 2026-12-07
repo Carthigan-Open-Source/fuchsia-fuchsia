@@ -174,7 +174,7 @@ class PrebuiltToolActionTests(unittest.TestCase):
         with mock.patch.object(
             prebuilt_tool_remote_wrapper.PrebuiltToolAction,
             "check_preconditions",
-        ) as mock_check:
+        ):
             c.prepare()
             self.assertEqual(
                 set(c.remote_action.inputs_relative_to_project_root),
@@ -228,7 +228,7 @@ class PrebuiltToolActionTests(unittest.TestCase):
         with mock.patch.object(
             prebuilt_tool_remote_wrapper.PrebuiltToolAction,
             "check_preconditions",
-        ) as mock_check:
+        ):
             c.prepare()
             self.assertEqual(
                 set(c.remote_action.inputs_relative_to_project_root),
@@ -265,7 +265,7 @@ class PrebuiltToolActionTests(unittest.TestCase):
         with mock.patch.object(
             prebuilt_tool_remote_wrapper.PrebuiltToolAction,
             "check_preconditions",
-        ) as mock_check:
+        ):
             c.prepare()
             with mock.patch.object(
                 prebuilt_tool_remote_wrapper.PrebuiltToolAction,
@@ -296,7 +296,7 @@ class PrebuiltToolActionTests(unittest.TestCase):
         with mock.patch.object(
             prebuilt_tool_remote_wrapper.PrebuiltToolAction,
             "check_preconditions",
-        ) as mock_check:
+        ):
             c.prepare()
         # check that rewrapper option sees --foo=bar
         remote_action_command = c.remote_action.launch_command

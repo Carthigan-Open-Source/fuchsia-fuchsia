@@ -1064,7 +1064,7 @@ class ExecRelaunchTests(unittest.TestCase):
         """Example of how to mock exec_relaunch()."""
         with mock.patch.object(
             cl_utils, "exec_relaunch", side_effect=ImmediateExit
-        ) as mock_launch:
+        ):
             with self.assertRaises(ImmediateExit):
                 self.go_away()
 

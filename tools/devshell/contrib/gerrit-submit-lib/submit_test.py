@@ -184,7 +184,7 @@ class TestSubmit(unittest.TestCase):
         )
         with mock.patch.object(
             submit.gerrit_util, "GetRelatedChanges", return_value=parsed_json
-        ) as mock_method:
+        ):
             server = submit.GerritServer("some-host")
             self.assertEqual(
                 server.get_change_dependencies("I0003"),
@@ -195,7 +195,7 @@ class TestSubmit(unittest.TestCase):
         parsed_json = json.loads("{}")
         with mock.patch.object(
             submit.gerrit_util, "GetRelatedChanges", return_value=parsed_json
-        ) as mock_method:
+        ):
             server = submit.GerritServer("some-host")
             self.assertEqual(server.get_change_dependencies("I0003"), ["I0003"])
 

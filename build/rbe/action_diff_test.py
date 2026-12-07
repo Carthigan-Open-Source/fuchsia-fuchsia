@@ -106,7 +106,7 @@ class ActionDifferTests(unittest.TestCase):
                 remotetool.RemoteTool,
                 "show_action",
                 side_effect=[left_action, right_action],
-            ) as mock_show_action:
+            ):
                 root_causes = list(diff.trace_artifact(path))
 
         check_message = "have different remote commands"
@@ -151,7 +151,7 @@ class ActionDifferTests(unittest.TestCase):
                 remotetool.RemoteTool,
                 "show_action",
                 side_effect=[left_action, right_action],
-            ) as mock_show_action:
+            ):
                 root_causes = list(diff.trace_artifact(path))
 
         check_message = "differences in remote action platform"
@@ -196,7 +196,7 @@ class ActionDifferTests(unittest.TestCase):
                 remotetool.RemoteTool,
                 "show_action",
                 side_effect=[left_action, right_action],
-            ) as mock_show_action:
+            ):
                 root_causes = list(diff.trace_artifact(path))
 
         check_message = "Input sets are not identical"
@@ -245,7 +245,7 @@ class ActionDifferTests(unittest.TestCase):
                 remotetool.RemoteTool,
                 "show_action",
                 side_effect=[left_action, right_action],
-            ) as mock_show_action:
+            ):
                 root_causes = list(diff.trace_artifact(path))
 
         check_message = "does not come from a remote action"
@@ -303,7 +303,7 @@ class ActionDifferTests(unittest.TestCase):
                     outer_left_action,
                     outer_right_action,
                 ],
-            ) as mock_show_action:
+            ):
                 root_causes = list(diff.trace_artifact(path))
         # outer level of trace_artifact()
         check_messages = [
@@ -411,7 +411,7 @@ class ActionDifferTests(unittest.TestCase):
                     inner_left_action,
                     inner_right_action,
                 ],
-            ) as mock_show_action:
+            ):
                 root_causes = list(diff.trace_artifact(path))
 
         check_messages = [
@@ -499,7 +499,7 @@ class ActionDifferTests(unittest.TestCase):
                 remotetool.RemoteTool,
                 "show_action",
                 side_effect=[left_action, right_action],
-            ) as mock_show_action:
+            ):
                 root_causes = list(
                     diff.trace_actions(left_action_digest, right_action_digest)
                 )
@@ -593,7 +593,7 @@ class ActionDifferTests(unittest.TestCase):
                     inner_left_action,
                     inner_right_action,
                 ],
-            ) as mock_show_action:
+            ):
                 root_causes = list(
                     diff.trace_actions(left_action_digest, right_action_digest)
                 )

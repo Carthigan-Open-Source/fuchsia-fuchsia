@@ -111,7 +111,7 @@ def main() -> int:
     if output.returncode != 0:
         sys.exit(1)
 
-    with open(args.stamp, "w") as f:
+    with open(args.stamp, "w"):
         pass  # creates the file
 
     return 0

@@ -38,9 +38,7 @@ class GCCSupportToolsTests(unittest.TestCase):
         objfmt = "elf"
         gcc_install_base = Path("../../some/where/install_gcc")
         version_dir = gcc_install_base / f"libexec/gcc/{arch}-{objfmt}/0.99"
-        with mock.patch.object(
-            Path, "glob", return_value=iter([version_dir])
-        ) as mock_version:
+        with mock.patch.object(Path, "glob", return_value=iter([version_dir])):
             tools = list(
                 fuchsia.gcc_support_tools(
                     gcc_install_base / "bin" / f"{arch}-{objfmt}-gcc",
@@ -58,9 +56,7 @@ class GCCSupportToolsTests(unittest.TestCase):
         objfmt = "macho"
         gcc_install_base = Path("../../some/where/install_gcc")
         version_dir = gcc_install_base / f"libexec/gcc/{arch}-{objfmt}/0.99"
-        with mock.patch.object(
-            Path, "glob", return_value=iter([version_dir])
-        ) as mock_version:
+        with mock.patch.object(Path, "glob", return_value=iter([version_dir])):
             tools = list(
                 fuchsia.gcc_support_tools(
                     gcc_install_base / "bin" / f"{arch}-{objfmt}-g++",
@@ -84,7 +80,7 @@ class GCCSupportToolsTests(unittest.TestCase):
             Path,
             "glob",
             side_effect=[iter([version_dir]), iter([gcc_install_base / "ld"])],
-        ) as mock_version:
+        ):
             tools = list(
                 fuchsia.gcc_support_tools(
                     gcc_install_base / "bin" / f"{arch}-{objfmt}-g++",
@@ -264,9 +260,7 @@ class RemoteClangLinkerToolchainInputsTests(unittest.TestCase):
 
 class CSysrootFilesTest(unittest.TestCase):
     def test_list(self) -> None:
-        with mock.patch.object(
-            Path, "is_file", return_value=True
-        ) as mock_is_file:
+        with mock.patch.object(Path, "is_file", return_value=True):
             list(
                 fuchsia.c_sysroot_files(
                     sysroot_dir=Path("path/to/built/sysroot"),

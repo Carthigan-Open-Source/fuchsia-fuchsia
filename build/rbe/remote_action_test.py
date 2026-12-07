@@ -237,9 +237,7 @@ class DownloadFromStubPathTests(unittest.TestCase):
     def test_stub_does_not_exist_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             stub_path = Path(td) / "stub-not-exist"
-            with mock.patch.object(
-                Path, "exists", return_value=False
-            ) as mock_exists:
+            with mock.patch.object(Path, "exists", return_value=False):
                 subprocess_result = remote_action.download_from_stub_path(
                     stub_path,
                     downloader=_FAKE_DOWNLOADER,
@@ -359,7 +357,7 @@ class UndownloadTests(unittest.TestCase):
 
             with mock.patch.object(
                 remotetool.RemoteTool, "download_blob", new=fake_download_file
-            ) as mock_download:
+            ):
                 status = stub.download(
                     downloader=_FAKE_DOWNLOADER, working_dir_abs=tdp
                 )
@@ -409,7 +407,7 @@ class DownloadOutputStubInfosBatchTests(unittest.TestCase):
         )
         with mock.patch.object(
             remote_action, "_download_output_for_mp", new=_fake_download_output
-        ) as mock_download:  # success
+        ):  # success
             statuses = remote_action.download_output_stub_infos_batch(
                 downloader=_FAKE_DOWNLOADER,
                 stub_infos=[fake_stub_info],
@@ -431,7 +429,7 @@ class DownloadOutputStubInfosBatchTests(unittest.TestCase):
             remote_action,
             "_download_output_for_mp",
             new=_fake_download_output_fail,
-        ) as mock_download:
+        ):
             statuses = remote_action.download_output_stub_infos_batch(
                 downloader=_FAKE_DOWNLOADER,
                 stub_infos=[fake_stub_info],
@@ -461,7 +459,7 @@ class DownloadOutputStubInfosBatchTests(unittest.TestCase):
         ]
         with mock.patch.object(
             remote_action, "_download_output_for_mp", new=_fake_download_output
-        ) as mock_download:  # success
+        ):  # success
             statuses = remote_action.download_output_stub_infos_batch(
                 downloader=_FAKE_DOWNLOADER,
                 stub_infos=fake_stub_infos,
@@ -513,7 +511,7 @@ class DownloadInputStubPathsBatchTests(unittest.TestCase):
                 remote_action,
                 "_download_input_for_mp",
                 new=_fake_download_input,
-            ) as mock_download:  # success
+            ):  # success
                 statuses = remote_action.download_input_stub_paths_batch(
                     downloader=_FAKE_DOWNLOADER,
                     stub_paths=[path],
@@ -565,7 +563,7 @@ class DownloadInputStubPathsBatchTests(unittest.TestCase):
                 remote_action,
                 "_download_input_for_mp",
                 new=_fake_download_input_fail,
-            ) as mock_download:
+            ):
                 statuses = remote_action.download_input_stub_paths_batch(
                     downloader=_FAKE_DOWNLOADER,
                     stub_paths=[path],
@@ -584,7 +582,7 @@ class DownloadInputStubPathsBatchTests(unittest.TestCase):
                 remote_action,
                 "_download_input_for_mp",
                 new=_fake_download_input,
-            ) as mock_download:  # success
+            ):  # success
                 statuses = remote_action.download_input_stub_paths_batch(
                     downloader=_FAKE_DOWNLOADER,
                     stub_paths=[path1, path2],
@@ -775,7 +773,7 @@ class CommonFilesUnderDirsTests(unittest.TestCase):
             remote_action,
             "_files_under_dir",
             side_effect=[iter(["a", "b", "c"]), iter(["d", "e", "f"])],
-        ) as mock_lsr:
+        ):
             self.assertEqual(
                 remote_action._common_files_under_dirs(
                     Path("foo-dir"), Path("bar-dir")
@@ -791,7 +789,7 @@ class CommonFilesUnderDirsTests(unittest.TestCase):
                 iter(_paths(["a", "b/x", "c"])),
                 iter(_paths(["d", "c", "b/x"])),
             ],
-        ) as mock_lsr:
+        ):
             self.assertEqual(
                 set(
                     remote_action._common_files_under_dirs(
@@ -810,7 +808,7 @@ class ExpandCommonFilesBetweenDirs(unittest.TestCase):
             remote_action,
             "_common_files_under_dirs",
             return_value=_paths(["y/z", "x"]),
-        ) as mock_ls:
+        ):
             self.assertEqual(
                 list(
                     remote_action._expand_common_files_between_dirs(
@@ -828,9 +826,7 @@ class ExpandCommonFilesBetweenDirs(unittest.TestCase):
 
 class FileLinesMatchingTests(unittest.TestCase):
     def test_empty(self) -> None:
-        with mock.patch(
-            "builtins.open", mock.mock_open(read_data="")
-        ) as mock_file:
+        with mock.patch("builtins.open", mock.mock_open(read_data="")):
             self.assertEqual(
                 list(
                     remote_action._file_lines_matching(
@@ -843,7 +839,7 @@ class FileLinesMatchingTests(unittest.TestCase):
     def test_matches(self) -> None:
         with mock.patch(
             "builtins.open", mock.mock_open(read_data="ab\nbc\ncd\n")
-        ) as mock_file:
+        ):
             self.assertEqual(
                 list(remote_action._file_lines_matching(Path("file.txt"), "c")),
                 ["bc\n", "cd\n"],
@@ -2699,7 +2695,7 @@ class RemoteActionConstructionTests(unittest.TestCase):
             ) as mock_call:
                 with mock.patch.object(
                     remote_action.RemoteAction, "_write_output_file_hash_xattrs"
-                ) as mock_write_xattrs:
+                ):
                     with mock.patch.object(
                         remote_action.RemoteAction, "_cleanup"
                     ) as mock_cleanup:
@@ -3537,7 +3533,7 @@ remote_metadata: {{
 
             with mock.patch.object(
                 remotetool.RemoteTool, "download_blob", new=fake_download_file
-            ) as mock_download:
+            ):
                 with mock.patch.object(Path, "rename") as mock_rename:
                     remote_action.download_from_stub_path(
                         destination,
@@ -3587,7 +3583,7 @@ remote_metadata: {{
 
             with mock.patch.object(
                 remotetool.RemoteTool, "download_dir", new=fake_download_dir
-            ) as mock_download:
+            ):
                 with mock.patch.object(Path, "rename") as mock_rename:
                     remote_action.download_from_stub_path(
                         destination,
@@ -3836,7 +3832,7 @@ remote_metadata: {{
                         Path,
                         "exists",
                         return_value=True,
-                    ) as mock_output_file_exists:
+                    ):
                         with mock.patch.object(
                             remote_action.RemoteAction,
                             "_write_output_file_hash_xattrs",
@@ -3905,7 +3901,7 @@ remote_metadata: {{
                         with mock.patch.object(
                             remote_action.RemoteAction,
                             "_write_output_file_hash_xattrs",
-                        ) as mock_write_xattrs:
+                        ):
                             with mock.patch.object(
                                 remote_action.RemoteAction,
                                 "_run_maybe_remotely",
@@ -4011,7 +4007,7 @@ remote_metadata: {{
                     Path,
                     "exists",
                     return_value=True,
-                ) as mock_output_file_exists:
+                ):
                     with mock.patch.object(
                         remote_action.RemoteAction,
                         "_write_output_file_hash_xattrs",
@@ -4076,7 +4072,7 @@ remote_metadata: {{
                         Path,
                         "exists",
                         return_value=True,
-                    ) as mock_output_file_exists:
+                    ):
                         with mock.patch.object(
                             remote_action.RemoteAction,
                             "_write_output_file_hash_xattrs",
@@ -4137,7 +4133,7 @@ remote_metadata: {{
                         Path,
                         "exists",
                         return_value=True,
-                    ) as mock_output_file_exists:
+                    ):
                         with mock.patch.object(
                             remote_action.RemoteAction,
                             "_write_output_file_hash_xattrs",

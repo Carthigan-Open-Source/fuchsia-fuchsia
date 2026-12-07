@@ -100,7 +100,7 @@ class EnsureFileExists(unittest.TestCase):
         with mock.patch.object(
             os.path, "exists", return_value=False
         ) as mock_exists:
-            with mock.patch.object(time, "sleep") as mock_sleep:
+            with mock.patch.object(time, "sleep"):
                 with self.assertRaises(FileNotFoundError):
                     restat_cacher.ensure_file_exists("not/a/file.txt")
         mock_exists.assert_called()
@@ -123,7 +123,7 @@ class MoveIfIdenticalTests(unittest.TestCase):
         ) as mock_exists:
             with mock.patch.object(shutil, "move") as mock_move:
                 with mock.patch.object(restat_cacher, "remove") as mock_remove:
-                    with mock.patch.object(time, "sleep") as mock_sleep:
+                    with mock.patch.object(time, "sleep"):
                         with self.assertRaises(FileNotFoundError):
                             restat_cacher.move_if_identical(
                                 "source.txt", "dest.txt"

@@ -767,7 +767,7 @@ class CxxActionTests(unittest.TestCase):
         rsp_file = Path("hello.rsp")
         with mock.patch.object(
             Path, "read_text", return_value=str(version_script)
-        ) as mock_read:
+        ):
             c = cxx.CxxAction(
                 _strs(
                     [

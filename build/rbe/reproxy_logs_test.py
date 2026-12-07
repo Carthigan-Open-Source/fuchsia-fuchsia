@@ -355,7 +355,7 @@ class DiffLogsTests(unittest.TestCase):
         )
         with mock.patch.object(
             reproxy_logs, "parse_logs", return_value=empty_logs
-        ) as mock_multi_parse:
+        ):
             status = reproxy_logs.diff_logs(args)
         self.assertEqual(status, 0)
 
@@ -408,7 +408,7 @@ class WarmthLogsTests(unittest.TestCase):
         )
         with mock.patch.object(
             reproxy_logs, "parse_logs", return_value=(ref_actions, test_actions)
-        ) as mock_parse:
+        ):
             result = io.StringIO()
             with contextlib.redirect_stdout(result):
                 status = reproxy_logs.warmth_logs(
@@ -441,9 +441,7 @@ class LookupOutputFileDigestTests(unittest.TestCase):
             log=Path("foo.rrpl"),
             path=Path("output/does/not/exist.o"),
         )
-        with mock.patch.object(
-            reproxy_logs, "parse_log", return_value=log
-        ) as mock_parse:
+        with mock.patch.object(reproxy_logs, "parse_log", return_value=log):
             self.assertEqual(
                 reproxy_logs.lookup_output_file_digest_command(args), 1
             )
@@ -467,9 +465,7 @@ class LookupOutputFileDigestTests(unittest.TestCase):
                 log=Path("foo.rrpl"),
                 path=Path(path),
             )
-            with mock.patch.object(
-                reproxy_logs, "parse_log", return_value=log
-            ) as mock_parse:
+            with mock.patch.object(reproxy_logs, "parse_log", return_value=log):
                 result = io.StringIO()
                 with contextlib.redirect_stdout(result):
                     self.assertEqual(

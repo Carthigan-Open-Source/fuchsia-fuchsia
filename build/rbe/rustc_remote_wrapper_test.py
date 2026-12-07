@@ -359,7 +359,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         deps = [source, rmeta_dep]
         depfile_contents = [str(d) + ":" for d in deps]
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory():
             command = _strs([compiler, source, "-o", rlib])
             r = rustc_remote_wrapper.RustRemoteAction(
                 ["--", *command],
@@ -411,7 +411,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         implied_rlib_dep = Path("obj/bar.rlib")
         provided_compilation_deps = [rlib, rmeta_dep]
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory():
             command = _strs([compiler, source, "-o", rlib])
             r = rustc_remote_wrapper.RustRemoteAction(
                 ["--", *command],
@@ -644,7 +644,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         # Make sure internal RuntimeError gets handled.
         with mock.patch.object(
             rustc_remote_wrapper, "_make_local_depfile", return_value=1
-        ) as mock_deps:
+        ):
             prepare_status = r.prepare()
 
         self.assertEqual(prepare_status, 1)  # failure
@@ -1430,7 +1430,7 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
                     Path,
                     "exists",
                     return_value=True,
-                ) as mock_output_file_exists:
+                ):
                     with mock.patch.object(
                         remote_action.RemoteAction,
                         "_write_output_file_hash_xattrs",

@@ -190,12 +190,12 @@ class CxxRemoteActionTests(unittest.TestCase):
 
         with mock.patch.object(
             cxx_remote_wrapper, "check_missing_remote_tools"
-        ) as mock_check:
+        ):
             with mock.patch.object(
                 fuchsia,
                 "remote_clang_compiler_toolchain_inputs",
                 return_value=iter([]),
-            ) as mock_tc_inputs:
+            ):
                 self.assertEqual(c.prepare(), 0)
         self.assertEqual(
             c.remote_action.inputs_relative_to_project_root,
@@ -243,7 +243,7 @@ class CxxRemoteActionTests(unittest.TestCase):
         self.assertTrue(c.local_only)
         with mock.patch.object(
             cxx_remote_wrapper, "check_missing_remote_tools"
-        ) as mock_check:
+        ):
             with mock.patch.object(
                 subprocess, "call", return_value=0
             ) as mock_call:
@@ -276,7 +276,7 @@ class CxxRemoteActionTests(unittest.TestCase):
         self.assertTrue(c.local_only)
         with mock.patch.object(
             cxx_remote_wrapper, "check_missing_remote_tools"
-        ) as mock_check:
+        ):
             with mock.patch.object(
                 subprocess, "call", return_value=0
             ) as mock_call:
@@ -303,12 +303,12 @@ class CxxRemoteActionTests(unittest.TestCase):
         )
         with mock.patch.object(
             cxx_remote_wrapper, "check_missing_remote_tools"
-        ) as mock_check:
+        ):
             with mock.patch.object(
                 fuchsia,
                 "remote_clang_compiler_toolchain_inputs",
                 return_value=iter([]),
-            ) as mock_tc_inputs:
+            ):
                 with mock.patch.object(os, "curdir", fake_cwd):
                     with mock.patch.object(
                         remote_action, "PROJECT_ROOT", fake_root
@@ -346,7 +346,7 @@ class CxxRemoteActionTests(unittest.TestCase):
         )
         with mock.patch.object(
             cxx_remote_wrapper, "check_missing_remote_tools"
-        ) as mock_check:
+        ):
             with mock.patch.object(remote_action, "PROJECT_ROOT", fake_root):
                 c = cxx_remote_wrapper.CxxRemoteAction(
                     ["--", *command],
@@ -476,12 +476,12 @@ class CxxRemoteActionTests(unittest.TestCase):
 
         with mock.patch.object(
             cxx_remote_wrapper, "check_missing_remote_tools"
-        ) as mock_check:
+        ):
             with mock.patch.object(
                 fuchsia,
                 "remote_clang_compiler_toolchain_inputs",
                 return_value=iter([]),
-            ) as mock_tc_inputs:
+            ):
                 self.assertEqual(c.prepare(), 0)
         # check that rewrapper option sees --foo=bar
         remote_action_command = c.remote_action.launch_command
@@ -520,7 +520,7 @@ class CxxRemoteActionTests(unittest.TestCase):
 
         with mock.patch.object(
             cxx_remote_wrapper, "check_missing_remote_tools"
-        ) as mock_check:
+        ):
             with mock.patch.object(
                 fuchsia, "gcc_support_tools", return_value=iter([])
             ) as mock_tools:
@@ -544,11 +544,11 @@ class CxxRemoteActionTests(unittest.TestCase):
             remote_action.RemoteAction,
             "_run_maybe_remotely",
             return_value=cl_utils.SubprocessResult(0),
-        ) as mock_remote:
+        ):
             with mock.patch.object(
                 remote_action.RemoteAction,
                 "_write_output_file_hash_xattrs",
-            ) as mock_write_xattrs:
+            ):
                 exit_code = c.run()
 
         self.assertEqual(exit_code, 0)
@@ -633,12 +633,12 @@ class CxxRemoteActionTests(unittest.TestCase):
 
         with mock.patch.object(
             cxx_remote_wrapper, "check_missing_remote_tools"
-        ) as mock_check:
+        ):
             with mock.patch.object(
                 fuchsia,
                 "remote_clang_compiler_toolchain_inputs",
                 return_value=iter([]),
-            ) as mock_tc_inputs:
+            ):
                 self.assertEqual(c.prepare(), 0)
         # C++: cannot use "prefix" method of remote fsatrace-ing.
         self.assertEqual(c.remote_action._remote_fsatrace_method, "wrap")

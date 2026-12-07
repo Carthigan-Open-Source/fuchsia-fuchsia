@@ -3387,9 +3387,7 @@ class MainFunctionTest(MainBuildTestBase):
             extra_args: list[str] = []
             mock_parse.return_value = (mock_args, extra_args)
             mock_args.func.side_effect = KeyboardInterrupt
-            with mock.patch.object(
-                main_build.FuchsiaBuildContext, "from_args"
-            ) as mock_from_args:
+            with mock.patch.object(main_build.FuchsiaBuildContext, "from_args"):
                 with mock.patch.object(builtins, "print") as mock_print:
                     rc = main_build.main(
                         ["--build-dir", "out/default", "ninja"], {}
@@ -3411,9 +3409,7 @@ class MainFunctionTest(MainBuildTestBase):
             mock_args.func.side_effect = signal_utils.BuildInterruptedError(
                 137, signal.SIGKILL
             )
-            with mock.patch.object(
-                main_build.FuchsiaBuildContext, "from_args"
-            ) as mock_from_args:
+            with mock.patch.object(main_build.FuchsiaBuildContext, "from_args"):
                 with mock.patch.object(builtins, "print") as mock_print:
                     rc = main_build.main(
                         ["--build-dir", "out/default", "ninja"], {}

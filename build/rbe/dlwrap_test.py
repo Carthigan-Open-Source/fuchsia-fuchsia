@@ -130,9 +130,7 @@ class MainTests(unittest.TestCase):
     def test_dry_run(self) -> None:
         exec_root = Path("/exec/root")
         working_dir = exec_root / "work"
-        with mock.patch.object(
-            dlwrap, "download_artifacts", return_value=0
-        ) as mock_download:
+        with mock.patch.object(dlwrap, "download_artifacts", return_value=0):
             with mock.patch.object(subprocess, "call") as mock_run:
                 status = dlwrap._main(
                     ["--dry-run", "--", "cat", "foo"],
@@ -161,9 +159,7 @@ class MainTests(unittest.TestCase):
     def test_no_command(self) -> None:
         exec_root = Path("/exec/root")
         working_dir = exec_root / "work"
-        with mock.patch.object(
-            dlwrap, "download_artifacts", return_value=0
-        ) as mock_download:
+        with mock.patch.object(dlwrap, "download_artifacts", return_value=0):
             with mock.patch.object(
                 subprocess, "call", return_value=0
             ) as mock_run:
@@ -176,9 +172,7 @@ class MainTests(unittest.TestCase):
     def test_success(self) -> None:
         exec_root = Path("/exec/root")
         working_dir = exec_root / "work"
-        with mock.patch.object(
-            dlwrap, "download_artifacts", return_value=0
-        ) as mock_download:
+        with mock.patch.object(dlwrap, "download_artifacts", return_value=0):
             with mock.patch.object(
                 subprocess, "call", return_value=0
             ) as mock_run:
@@ -195,9 +189,7 @@ class MainTests(unittest.TestCase):
         rspfile = "f.rsp"
         exec_root = Path("/exec/root")
         working_dir = exec_root / "work"
-        with mock.patch.object(
-            dlwrap, "download_artifacts", return_value=0
-        ) as mock_download:
+        with mock.patch.object(dlwrap, "download_artifacts", return_value=0):
             with mock.patch.object(
                 subprocess, "call", return_value=0
             ) as mock_run:

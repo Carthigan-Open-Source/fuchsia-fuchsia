@@ -454,7 +454,7 @@ class AdbRandomStressTest(fuchsia_base_test.FuchsiaBaseTest):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             local_file = os.path.join(tmpdir, f"zero_{token}.dat")
-            with open(local_file, "wb") as f:
+            with open(local_file, "wb"):
                 pass
 
             try:

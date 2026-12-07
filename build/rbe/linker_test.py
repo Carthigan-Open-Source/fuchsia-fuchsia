@@ -604,7 +604,7 @@ libfoo.so.1:
             return_value=cl_utils.SubprocessResult(
                 0, stdout=depfile_text.splitlines()
             ),
-        ) as mock_call:
+        ):
             deps = list(
                 link.expand_using_lld(
                     lld=Path("/opt/bin/ld.lld"), inputs=[Path("libfoo.so")]

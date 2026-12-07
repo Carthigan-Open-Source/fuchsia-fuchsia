@@ -189,7 +189,7 @@ class EnsureFileExists(unittest.TestCase):
         with mock.patch.object(
             Path, "exists", autospec=True, return_value=False
         ) as mock_exists:
-            with mock.patch.object(time, "sleep") as mock_sleep:
+            with mock.patch.object(time, "sleep"):
                 with self.assertRaises(FileNotFoundError):
                     output_cacher.ensure_file_exists(Path("not/a/file.txt"))
         mock_exists.assert_called_with(Path("not/a/file.txt"))
@@ -287,9 +287,7 @@ class VerifyFilesMatchTests(unittest.TestCase):
         )
 
     def test_one_file_matches(self):
-        with mock.patch.object(
-            output_cacher, "files_match", return_value=True
-        ) as mock_files_match:
+        with mock.patch.object(output_cacher, "files_match", return_value=True):
             self.assertEqual(
                 output_cacher.verify_files_match(
                     fileset={Path("a.txt"): Path("a.txt.bkp")},
@@ -304,7 +302,7 @@ class VerifyFilesMatchTests(unittest.TestCase):
     def test_one_file_mismatches(self):
         with mock.patch.object(
             output_cacher, "files_match", return_value=False
-        ) as mock_files_match:
+        ):
             self.assertEqual(
                 output_cacher.verify_files_match(
                     fileset={Path("a.txt"): Path("a.txt.bkp")},
@@ -317,9 +315,7 @@ class VerifyFilesMatchTests(unittest.TestCase):
             )
 
     def test_all_files_match(self):
-        with mock.patch.object(
-            output_cacher, "files_match", return_value=True
-        ) as mock_files_match:
+        with mock.patch.object(output_cacher, "files_match", return_value=True):
             self.assertEqual(
                 output_cacher.verify_files_match(
                     fileset={
@@ -337,7 +333,7 @@ class VerifyFilesMatchTests(unittest.TestCase):
     def test_some_files_mismatch(self):
         with mock.patch.object(
             output_cacher, "files_match", side_effect=[True, False]
-        ) as mock_files_match:
+        ):
             self.assertEqual(
                 output_cacher.verify_files_match(
                     fileset={
@@ -355,7 +351,7 @@ class VerifyFilesMatchTests(unittest.TestCase):
     def test_some_files_mismatch_but_forgiven_by_detail_diff(self):
         with mock.patch.object(
             output_cacher, "files_match", side_effect=[True, False]
-        ) as mock_files_match:
+        ):
             self.assertEqual(
                 output_cacher.verify_files_match(
                     fileset={
@@ -378,7 +374,7 @@ class MoveIfDifferentTests(unittest.TestCase):
         ) as mock_exists:
             with mock.patch.object(Path, "rename") as mock_move:
                 with mock.patch.object(Path, "unlink") as mock_remove:
-                    with mock.patch.object(time, "sleep") as mock_sleep:
+                    with mock.patch.object(time, "sleep"):
                         with self.assertRaises(FileNotFoundError):
                             output_cacher.move_if_different(
                                 Path("source.txt"), Path("dest.txt")
@@ -598,7 +594,7 @@ class RunRepeatedlyCompareTests(unittest.TestCase):
                 ) as mock_exists:
                     with mock.patch.object(shutil, "copy2") as mock_copy:
                         with mock.patch.object(os, "makedirs") as mock_mkdir:
-                            with mock.patch.object(time, "sleep") as mock_zzz:
+                            with mock.patch.object(time, "sleep"):
                                 self.assertEqual(
                                     action.run_repeatedly_and_compare_outputs(
                                         tempfile_transform=transform,
@@ -634,9 +630,7 @@ class RunRepeatedlyCompareTests(unittest.TestCase):
                             with mock.patch.object(
                                 shutil, "copy2"
                             ) as mock_copy:
-                                with mock.patch.object(
-                                    time, "sleep"
-                                ) as mock_zzz:
+                                with mock.patch.object(time, "sleep"):
                                     self.assertEqual(
                                         action.run_repeatedly_and_compare_outputs(
                                             tempfile_transform=transform,
@@ -686,9 +680,7 @@ class RunRepeatedlyCompareTests(unittest.TestCase):
                             with mock.patch.object(
                                 shutil, "copy2"
                             ) as mock_copy:
-                                with mock.patch.object(
-                                    time, "sleep"
-                                ) as mock_zzz:
+                                with mock.patch.object(time, "sleep"):
                                     self.assertEqual(
                                         action.run_repeatedly_and_compare_outputs(
                                             tempfile_transform=transform,
@@ -743,9 +735,7 @@ class RunRepeatedlyCompareTests(unittest.TestCase):
                             with mock.patch.object(
                                 shutil, "copy2"
                             ) as mock_copy:
-                                with mock.patch.object(
-                                    time, "sleep"
-                                ) as mock_zzz:
+                                with mock.patch.object(time, "sleep"):
                                     self.assertEqual(
                                         action.run_repeatedly_and_compare_outputs(
                                             tempfile_transform=transform,

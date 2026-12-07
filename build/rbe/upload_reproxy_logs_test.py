@@ -112,7 +112,7 @@ class MainUploadMetricsTest(ReproxyLogdirTestHarness):
         self.assertEqual(exit_code, 1)
 
     def test_empty_stats(self) -> None:
-        with open(self._metrics_file, "wb") as metrics_file:
+        with open(self._metrics_file, "wb"):
             pass
         with mock.patch.object(
             upload_reproxy_logs,
