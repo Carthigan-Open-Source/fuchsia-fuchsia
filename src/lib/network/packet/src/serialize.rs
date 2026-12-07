@@ -2127,6 +2127,9 @@ impl<C: SerializationContext, B: GrowBuffer + ShrinkBuffer> Serializer<C>
     ) -> Result<BB, SerializeError<A::Error>> {
         let truncated_size = cmp::min(self.buffer.len(), outer.max_body_len());
         let discarded_bytes = self.buffer.len() - truncated_size;
+        if discarded_bytes > 0 && self.direction == TruncateDirection::NoTruncating {
+            return Err(SerializeError::SizeLimitExceeded);
+        }
         let padding = outer.min_body_len().saturating_sub(truncated_size);
         let tail_size = padding + outer.footer_len();
         let mut buffer = alloc.layout_alloc(outer.header_len(), truncated_size, tail_size)?;
@@ -2137,13 +2140,14 @@ impl<C: SerializationContext, B: GrowBuffer + ShrinkBuffer> Serializer<C>
                     (true, TruncateDirection::DiscardFront) => src.slice(discarded_bytes..),
                     (true, TruncateDirection::DiscardBack) => src.slice(..truncated_size),
                     (true, TruncateDirection::NoTruncating) => {
-                        return Err(SerializeError::SizeLimitExceeded);
+                        unreachable!(
+                            "NoTruncating size limit violation already handled before allocation"
+                        )
                     }
                 };
                 dst.copy_from(&src);
-                Ok(())
             })
-        })?;
+        });
         Ok(buffer)
     }
 }
@@ -3509,6 +3513,26 @@ mod tests {
             TruncatingSerializer::new(body.clone(), TruncateDirection::NoTruncating)
                 .into_verifying(false),
             SerializeError::SizeLimitExceeded,
+        );
+    }
+
+    #[test]
+    fn test_truncating_serializer_no_truncating_size_limit_before_alloc() {
+        fn panic_if_called_alloc(_len: usize) -> Result<Buf<Vec<u8>>, ()> {
+            panic!("allocator should not be called when size limit is exceeded");
+        }
+
+        let ser = TruncatingSerializer::new(
+            Buf::new(vec![0, 1, 2, 3, 4], ..),
+            TruncateDirection::NoTruncating,
+        );
+        assert_eq!(
+            ser.serialize_new_buf(
+                &mut NoOpSerializationContext,
+                PacketConstraints::with_max_body_len(4),
+                panic_if_called_alloc,
+            ),
+            Err(SerializeError::SizeLimitExceeded),
         );
     }
 
