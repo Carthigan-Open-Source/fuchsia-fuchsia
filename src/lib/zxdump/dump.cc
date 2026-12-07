@@ -764,7 +764,7 @@ class ProcessDump::Collector : public CollectorBase<ProcessRemarkClass> {
     size_t offset = 0;
     auto append = [&](ByteView data) -> bool {
       if (offset >= limit || limit - offset < data.size()) {
-        return false;
+        return true;
       }
       bool bail = dump(offset, data);
       offset += data.size();
@@ -806,7 +806,9 @@ class ProcessDump::Collector : public CollectorBase<ProcessRemarkClass> {
     ZX_DEBUG_ASSERT(offset % NoteAlign() == 0);
     ZX_DEBUG_ASSERT(offset == headers_size_bytes() + notes_size_bytes());
 
-    append_notes(GetRemarks());
+    if (append_notes(GetRemarks())) {
+      return fit::ok(offset);
+    }
 
     ZX_DEBUG_ASSERT(offset % NoteAlign() == 0);
     ZX_DEBUG_ASSERT(offset == headers_size_bytes() + notes_size_bytes() + remarks_size_bytes());
@@ -840,15 +842,22 @@ class ProcessDump::Collector : public CollectorBase<ProcessRemarkClass> {
           // This yields some nonempty subset of the requested range, and
           // possibly more than requested.
           auto read =
-              process_.get().read_memory<std::byte, ByteView>(vaddr, size, ReadMemorySize::kLess);
+              process_.get().read_memory<std::byte, ByteView>(vaddr, left, ReadMemorySize::kLess);
           if (read.is_error()) {
             return read.take_error();
           }
 
           // Note the buffer is still owned by read.value().
-          ByteView chunk = read.value()->subspan(0, std::min(size, read.value()->size()));
-          // TODO(mcgrathr): subset dump must be detected in layout phase
-          ZX_DEBUG_ASSERT(!chunk.empty());
+          ByteView chunk = read.value()->subspan(0, std::min(left, read.value()->size()));
+          if (chunk.empty()) {
+            // A subset dump should be detected during the layout phase, but
+            // fail cleanly here rather than looping if an elided segment is
+            // encountered.
+            return fit::error(Error{
+                .op_ = "memory elided from dump",
+                .status_ = ZX_ERR_OUT_OF_RANGE,
+            });
+          }
 
           // Send it to the callback to write it out.
           if (dump(offset, chunk)) {
@@ -1297,7 +1306,9 @@ class ProcessDump::Collector : public CollectorBase<ProcessRemarkClass> {
     ehdr_.elfdata = elfldltl::ElfData::k2Lsb;
     ehdr_.ident_version = elfldltl::ElfVersion::kCurrent;
     ehdr_.type = elfldltl::ElfType::kCore;
-    ehdr_.machine = elfldltl::ElfMachine::kNative;
+    const elfldltl::ElfMachine machine = process_.get().dump_machine();
+    ehdr_.machine =
+        machine == elfldltl::ElfMachine::kNone ? elfldltl::ElfMachine::kNative : machine;
     ehdr_.version = elfldltl::ElfVersion::kCurrent;
     size_t offset = ehdr_.phoff = ehdr_.ehsize = sizeof(ehdr_);
     ehdr_.phentsize = sizeof(phdrs_[0]);

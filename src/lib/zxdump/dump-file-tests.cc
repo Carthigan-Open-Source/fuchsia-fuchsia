@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/elfldltl/testing/ehdr.h>
+#include <lib/elfldltl/testing/note.h>
 #include <lib/zxdump/task.h>
 #include <lib/zxdump/types.h>
 
@@ -167,23 +169,6 @@ TEST(ZxdumpTests, DumpFileZstdCorruptRead) {
 }
 
 #if !defined(__Fuchsia__) || defined(__aarch64__)
-void AppendNote(std::vector<std::byte>& notes, std::string_view name, uint32_t type,
-                zxdump::ByteView desc) {
-  zxdump::Elf::Nhdr nhdr = {
-      .namesz = static_cast<uint32_t>(name.size() + 1),
-      .descsz = static_cast<uint32_t>(desc.size()),
-      .type = type,
-  };
-  const auto* nhdr_bytes = reinterpret_cast<const std::byte*>(&nhdr);
-  notes.insert(notes.end(), nhdr_bytes, nhdr_bytes + sizeof(nhdr));
-  const auto* name_bytes = reinterpret_cast<const std::byte*>(name.data());
-  notes.insert(notes.end(), name_bytes, name_bytes + name.size());
-  notes.push_back(std::byte{0});
-  notes.resize(zxdump::NoteAlign(notes.size()), std::byte{0});
-  notes.insert(notes.end(), desc.begin(), desc.end());
-  notes.resize(zxdump::NoteAlign(notes.size()), std::byte{0});
-}
-
 void WriteSyntheticAarch64Core(FILE* out, const zx_arm64_thread_state_sve_regs_t* sve_regs) {
   constexpr zx_koid_t kProcessKoid = 1000;
   constexpr zx_koid_t kThreadKoid = 1001;
@@ -193,35 +178,28 @@ void WriteSyntheticAarch64Core(FILE* out, const zx_arm64_thread_state_sve_regs_t
       .koid = kProcessKoid,
       .type = ZX_OBJ_TYPE_PROCESS,
   };
-  AppendNote(notes, zxdump::kProcessInfoNoteName, ZX_INFO_HANDLE_BASIC,
-             std::as_bytes(std::span{&process_basic, 1}));
-  AppendNote(notes, zxdump::kProcessInfoNoteName, ZX_INFO_PROCESS_THREADS,
-             std::as_bytes(std::span{&kThreadKoid, 1}));
+  elfldltl::testing::AppendNote<zxdump::Elf>(notes, zxdump::kProcessInfoNoteName,
+                                             ZX_INFO_HANDLE_BASIC,
+                                             std::as_bytes(std::span{&process_basic, 1}));
+  elfldltl::testing::AppendNote<zxdump::Elf>(notes, zxdump::kProcessInfoNoteName,
+                                             ZX_INFO_PROCESS_THREADS,
+                                             std::as_bytes(std::span{&kThreadKoid, 1}));
 
   const zx_info_handle_basic_t thread_basic = {
       .koid = kThreadKoid,
       .type = ZX_OBJ_TYPE_THREAD,
   };
-  AppendNote(notes, zxdump::kThreadInfoNoteName, ZX_INFO_HANDLE_BASIC,
-             std::as_bytes(std::span{&thread_basic, 1}));
+  elfldltl::testing::AppendNote<zxdump::Elf>(notes, zxdump::kThreadInfoNoteName,
+                                             ZX_INFO_HANDLE_BASIC,
+                                             std::as_bytes(std::span{&thread_basic, 1}));
   if (sve_regs != nullptr) {
-    AppendNote(notes, zxdump::kThreadStateNoteName, ZX_THREAD_STATE_ARM64_SVE,
-               std::as_bytes(std::span{sve_regs, 1}));
+    elfldltl::testing::AppendNote<zxdump::Elf>(notes, zxdump::kThreadStateNoteName,
+                                               ZX_THREAD_STATE_ARM64_SVE,
+                                               std::as_bytes(std::span{sve_regs, 1}));
   }
 
-  const zxdump::Elf::Ehdr ehdr = {
-      .magic = zxdump::Elf::Ehdr::kMagic,
-      .elfclass = elfldltl::ElfClass::k64,
-      .elfdata = elfldltl::ElfData::k2Lsb,
-      .ident_version = elfldltl::ElfVersion::kCurrent,
-      .type = elfldltl::ElfType::kCore,
-      .machine = elfldltl::ElfMachine::kAarch64,
-      .version = elfldltl::ElfVersion::kCurrent,
-      .phoff = sizeof(ehdr),
-      .ehsize = sizeof(ehdr),
-      .phentsize = sizeof(zxdump::Elf::Phdr),
-      .phnum = 1,
-  };
+  const zxdump::Elf::Ehdr ehdr = elfldltl::testing::MakeEhdr<zxdump::Elf>(
+      elfldltl::ElfType::kCore, elfldltl::ElfMachine::kAarch64, 1);
 
   const zxdump::Elf::Phdr phdr = {
       .type = elfldltl::ElfPhdrType::kNote,
