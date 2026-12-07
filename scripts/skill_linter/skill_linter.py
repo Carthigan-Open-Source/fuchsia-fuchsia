@@ -17,6 +17,7 @@ from collections.abc import Collection, Mapping, Sequence, Set
 from typing import Any, TypedDict
 
 import yaml
+import yaml.constructor
 
 # Constants for skill validation and formatting.
 MAX_NAME_LENGTH = 64
