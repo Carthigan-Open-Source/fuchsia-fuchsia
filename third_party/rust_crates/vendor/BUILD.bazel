@@ -1582,14 +1582,14 @@ alias(
 )
 
 alias(
-    name = "lru-0.19.0",
-    actual = "//third_party/rust_crates/vendor/lru-0.19.0:lru",
+    name = "lru-0.19.1",
+    actual = "//third_party/rust_crates/vendor/lru-0.19.1:lru",
     tags = ["manual"],
 )
 
 alias(
     name = "lru",
-    actual = "//third_party/rust_crates/vendor/lru-0.19.0:lru",
+    actual = "//third_party/rust_crates/vendor/lru-0.19.1:lru",
     tags = ["manual"],
 )
 

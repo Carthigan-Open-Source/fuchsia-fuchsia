@@ -10,9 +10,10 @@
 # See Cargo.toml.orig for the original contents.
 
 [package]
+edition = "2024"
 rust-version = "1.85.0"
 name = "lru"
-version = "0.19.0"
+version = "0.19.1"
 authors = ["Jerome Froelich <jeromefroelic@hotmail.com>"]
 build = false
 autolib = false
