@@ -159,12 +159,17 @@ _LINT_GROUP_BARRIERS = flags_differences.RUST_LINT_GROUP_BARRIERS
 # Single-dash ld.lld flag aliases canonicalized to double-dash equivalents.
 _LLD_SINGLE_DASH_ALIASES = types.MappingProxyType(
     {
+        "-as-needed": "--as-needed",
+        "-no-as-needed": "--no-as-needed",
         "-gc-sections": "--gc-sections",
         "-no-gc-sections": "--no-gc-sections",
         "-fatal-warnings": "--fatal-warnings",
         "-no-fatal-warnings": "--no-fatal-warnings",
         "-export-dynamic": "--export-dynamic",
         "-rdynamic": "--export-dynamic",
+        "--shared": "-shared",
+        "-Bshareable": "-shared",
+        "--Bshareable": "-shared",
         "--no-pie": "-no-pie",
         "--pie": "-pie",
         "--pic-executable": "-pie",
@@ -198,28 +203,23 @@ _EXACT_LINKER_FLAGS_TO_DROP = frozenset(
         # C++ standard library / archive-grouping mode flags from cc_toolchain
         # or GN's libc++ wrapper configs (`//build/config/fuchsia:{dynamic,static}_cpp_standard_library`).
         # In Bazel, cc_toolchain handles stdlib and archive wrapping internally;
-        # dropping `--push-state`/`--pop-state` avoids empty brackets left after
-        # `-Bdynamic`/`-Bstatic`/`-lc++` are filtered out.
+        # dropping `--push-state`/`--pop-state` from the unordered link-arg set
+        # avoids empty brackets left after `-Bdynamic`/`-Bstatic`/`-lc++` are
+        # filtered out, while `_extract_ordered_as_needed_flags` separately
+        # preserves non-empty brackets wrapping active `--[no-]as-needed` toggles.
         "-static-libstdc++",
+        "-static-libgcc",
         "--whole-archive",
         "--no-whole-archive",
         "-force_load",
         "--push-state",
         "--pop-state",
-        "-shared",
-        # Optimization linker flags passed by cc_toolchain (-O0 in dbg/none, -O1
-        # in sanitizer, -O3 in speed, -Os/-Oz/-Og). GN's optimize_* configs are
-        # C++-only configs and are not applied to rustc.
-        # Note: "-O2" is intentionally NOT dropped because linker_string_merging
-        # passes -O2 to both GN and Bazel linkers.
-        "-O0",
-        "-O1",
-        "-O3",
-        "-Os",
-        "-Oz",
-        "-Og",
     }
 )
+
+# Crate types that link a shared object and legitimately receive `-shared`
+# from Bazel's clang++ driver (whereas GN's rustc passes `-shared` internally).
+_SHARED_OBJECT_CRATE_TYPES = frozenset({"cdylib", "dylib", "proc-macro"})
 
 # Post-`-Wl,` linker flag prefixes filtered when comparing GN and Bazel link commands.
 # Note: C++ driver `-f`/`-g`/`-W`/`-m` flags are filtered *before* splitting `-Wl,`
@@ -357,6 +357,28 @@ _BENIGN_CLANG_DRIVER_LINK_EXACT_FLAGS = frozenset(
         "-Wall",
         "-Wextra",
         "-Werror",
+        "-Os",
+        "-Oz",
+        "-Og",
+    }
+)
+
+# Bare `-O{0,1,2,3}` flags from Bazel's `cc_toolchain` are C++ driver flags when
+# linking through Clang/GCC (real linker flags arrive via `-Wl,-O*`), whereas
+# direct `ld.lld` invocations receive bare `-O{0,1,2,3}` directly via `-Clink-arg=`.
+_CLANG_DRIVER_OPT_LEVEL_FLAGS = frozenset({"-O0", "-O1", "-O2", "-O3"})
+
+_DIRECT_LINKER_BASENAMES = frozenset(
+    {
+        "ld",
+        "ld.bfd",
+        "ld.gold",
+        "ld.lld",
+        "ld64.lld",
+        "lld",
+        "lld-link",
+        "rust-lld",
+        "wasm-ld",
     }
 )
 
@@ -558,8 +580,10 @@ def _is_ignorable_native_lib_arg(arg: str) -> bool:
     return True
 
 
-def _is_bare_clang_driver_flag(flag: str) -> bool:
+def _is_bare_clang_driver_flag(flag: str, *, is_direct_linker: bool) -> bool:
     """Return True if a non-`-Wl,` linker flag is a known benign Clang C++ driver leak."""
+    if flag in _CLANG_DRIVER_OPT_LEVEL_FLAGS:
+        return not is_direct_linker
     if flag in _BENIGN_CLANG_DRIVER_LINK_EXACT_FLAGS:
         return True
     return flag.startswith(_BENIGN_CLANG_DRIVER_LINK_PREFIXES)
@@ -601,6 +625,8 @@ def _linker_exclusive_group_key(tok: str) -> str | None:
         "-Bno-symbolic",
     ):
         return "bsymbolic"
+    if tok in ("-O0", "-O1", "-O2", "-O3"):
+        return "lld-opt-level"
     if tok in ("--gc-sections", "--no-gc-sections"):
         return "gc-sections"
     if tok.startswith("--icf="):
@@ -643,12 +669,102 @@ def _record_clang_rt(
         out.append(f"-Clink-arg={clang_rt}")
 
 
+def _is_linker_library_input(tok: str) -> bool:
+    """Return True if a canonical linker token represents a library or object input."""
+    if tok.startswith("-l") and len(tok) > 2:
+        return True
+    if tok.startswith(("-force_load=", "/WHOLEARCHIVE:")):
+        return True
+    return not tok.startswith("-") and not tok.endswith(".ld")
+
+
+class _AsNeededFrame:
+    """Tracks `--[no-]as-needed` state and pending toggles within one `--push-state` scope."""
+
+    def __init__(self, initial_state: str | None) -> None:
+        self.items: list[str | None] = []
+        self.committed_state: str | None = initial_state
+        self.pending_slot: int | None = None
+        self.inherited_active: bool = True
+
+    @property
+    def effective_state(self) -> str | None:
+        if self.pending_slot is not None:
+            return self.items[self.pending_slot]
+        return self.committed_state
+
+
+def _extract_ordered_as_needed_flags(
+    canonical: Sequence[str],
+) -> tuple[str, ...]:
+    """Extract ordered active `--[no-]as-needed` transitions and non-empty scopes.
+
+    Adjacent `--[no-]as-needed` toggles with no intervening library input
+    collapse to the last toggle in the run, while toggles separated by library
+    inputs stay distinct and ordered. `--push-state`/`--pop-state` brackets are
+    kept only when they wrap an active inner `--[no-]as-needed` transition.
+    """
+    stack: list[_AsNeededFrame] = [_AsNeededFrame(None)]
+
+    def _close_child_frame(child: _AsNeededFrame, *, emit_pop: bool) -> None:
+        if child.pending_slot is not None:
+            child.items[child.pending_slot] = None
+            child.pending_slot = None
+        child_tokens = [t for t in child.items if t is not None]
+        if child_tokens:
+            parent = stack[-1]
+            parent.items.append("--push-state")
+            parent.items.extend(child_tokens)
+            if emit_pop:
+                parent.items.append("--pop-state")
+
+    for tok in canonical:
+        if tok in ("--as-needed", "--no-as-needed"):
+            cur = stack[-1]
+            if cur.pending_slot is not None:
+                cur.items[cur.pending_slot] = None
+            cur.pending_slot = len(cur.items)
+            cur.items.append(tok)
+        elif tok == "--push-state":
+            stack.append(_AsNeededFrame(stack[-1].effective_state))
+        elif tok == "--pop-state":
+            if len(stack) > 1:
+                _close_child_frame(stack.pop(), emit_pop=True)
+        elif _is_linker_library_input(tok):
+            for frame in reversed(stack):
+                if frame.pending_slot is not None:
+                    pending_tok = frame.items[frame.pending_slot]
+                    if pending_tok == frame.committed_state:
+                        frame.items[frame.pending_slot] = None
+                    else:
+                        frame.committed_state = pending_tok
+                        frame.inherited_active = False
+                    frame.pending_slot = None
+                if not frame.inherited_active:
+                    break
+
+    while len(stack) > 1:
+        _close_child_frame(stack.pop(), emit_pop=False)
+
+    root = stack[0]
+    if root.pending_slot is not None:
+        pending_tok = root.items[root.pending_slot]
+        if pending_tok == root.committed_state:
+            root.items[root.pending_slot] = None
+        root.pending_slot = None
+
+    return tuple(f"-Clink-arg={t}" for t in root.items if t is not None)
+
+
 def _normalize_rustc_link_args(
     link_tokens: Sequence[str],
     normalizer: path_normalizer.PathNormalizer,
     is_fuchsia_target: bool,
+    crate_types: Set[str],
     has_rust_coverage: bool,
-) -> Sequence[str]:
+    is_test_binary: bool,
+    is_direct_linker: bool,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
     # 1. Unwrap -Clink-arg and -Clink-args
     raw_flags: list[str] = []
     for tok in link_tokens:
@@ -678,7 +794,9 @@ def _normalize_rustc_link_args(
                 flag = "--compress-debug-sections=zlib"
             elif flag.startswith("-gz="):
                 flag = "--compress-debug-sections=" + flag[len("-gz=") :]
-            elif _is_bare_clang_driver_flag(flag):
+            elif _is_bare_clang_driver_flag(
+                flag, is_direct_linker=is_direct_linker
+            ):
                 k += 1
                 continue
             unfolded.append(flag)
@@ -832,6 +950,8 @@ def _normalize_rustc_link_args(
         if group_key is not None:
             last_group_indices[group_key] = idx
 
+    ordered_as_needed_flags = _extract_ordered_as_needed_flags(canonical)
+
     # 4. Canonicalize single-token forms & filter structural/driver flags
     has_asan_or_hwasan_rt = False
     has_ubsan_rt = False
@@ -936,8 +1056,19 @@ def _normalize_rustc_link_args(
                 tok[len("--retain-symbols-file=") :], normalizer
             )
 
-        # Drop exact driver/plumbing tokens
-        if tok in _EXACT_LINKER_FLAGS_TO_DROP:
+        # Drop exact driver/plumbing tokens (and `-shared` only for shared-object
+        # crate types so a stray `-shared` on a binary link is surfaced).
+        # `--as-needed` / `--no-as-needed` are emitted in order separately.
+        if tok in _EXACT_LINKER_FLAGS_TO_DROP or tok in (
+            "--as-needed",
+            "--no-as-needed",
+        ):
+            continue
+        if (
+            tok == "-shared"
+            and not is_test_binary
+            and bool(crate_types & _SHARED_OBJECT_CRATE_TYPES)
+        ):
             continue
         # Drop driver/plumbing prefixes (preserving symbolic resolution flags)
         if tok.startswith(_PREFIX_LINKER_FLAGS_TO_DROP) and not tok.startswith(
@@ -963,7 +1094,7 @@ def _normalize_rustc_link_args(
 
         normalized_link_args.append(f"-Clink-arg={tok}")
 
-    return tuple(normalized_link_args)
+    return tuple(normalized_link_args), ordered_as_needed_flags
 
 
 def _dynamic_canonical_bazel_remap_values(
@@ -1155,9 +1286,14 @@ def normalize_rustc_cmd(
 
     converted_tokens = tuple(_normalize_codegen_flag(t) for t in merged_tokens)
 
-    # Deduplicate single-valued -C<key> flags with last-wins semantics.
+    # Deduplicate single-valued -C<key> flags with last-wins semantics and
+    # detect whether rustc invokes ld.lld directly or through a C compiler
+    # driver (before `_ARGS_TO_IGNORE` strips `-Clinker=`).
     last_c_indices: dict[str, int] = {}
+    linker_path: str | None = None
     for idx, token in enumerate(converted_tokens):
+        if token.startswith("-Clinker="):
+            linker_path = token[len("-Clinker=") :]
         if token.startswith("-C") and not token.startswith(_ARGS_TO_IGNORE):
             key = token[2:].split("=", 1)[0]
             if key not in _MULTI_VALUE_CODEGEN_KEYS:
@@ -1352,27 +1488,44 @@ def normalize_rustc_cmd(
         for f in c_flags
     )
 
-    is_linkable = ("--test" in unordered_long_flags) or not (
+    is_direct_linker: bool
+    if linker_path is not None:
+        is_direct_linker = (
+            os.path.basename(linker_path) in _DIRECT_LINKER_BASENAMES
+        )
+    else:
+        is_direct_linker = (
+            isinstance(normalizer, path_normalizer.GnPathNormalizer)
+            and is_fuchsia_target
+        )
+
+    is_test_binary = "--test" in unordered_long_flags
+    is_linkable = is_test_binary or not (
         crate_types and crate_types.issubset({"rlib", "lib", "staticlib"})
     )
+    ordered_link_args: tuple[str, ...] = ()
     if is_linkable:
-        c_flags.update(
-            _normalize_rustc_link_args(
-                link_tokens,
-                normalizer,
-                is_fuchsia_target=is_fuchsia_target,
-                has_rust_coverage=has_rust_coverage,
-            )
+        unordered_link_args, ordered_link_args = _normalize_rustc_link_args(
+            link_tokens,
+            normalizer,
+            is_fuchsia_target=is_fuchsia_target,
+            crate_types=crate_types,
+            has_rust_coverage=has_rust_coverage,
+            is_test_binary=is_test_binary,
+            is_direct_linker=is_direct_linker,
         )
+        c_flags.update(unordered_link_args)
     elif explicit_l_link_tokens:
-        c_flags.update(
-            _normalize_rustc_link_args(
-                explicit_l_link_tokens,
-                normalizer,
-                is_fuchsia_target=is_fuchsia_target,
-                has_rust_coverage=has_rust_coverage,
-            )
+        unordered_link_args, ordered_link_args = _normalize_rustc_link_args(
+            explicit_l_link_tokens,
+            normalizer,
+            is_fuchsia_target=is_fuchsia_target,
+            crate_types=crate_types,
+            has_rust_coverage=has_rust_coverage,
+            is_test_binary=is_test_binary,
+            is_direct_linker=is_direct_linker,
         )
+        c_flags.update(unordered_link_args)
 
     compacted_segments: list[tuple[str | None, dict[str, str]]] = []
     for barrier, indiv_map in lint_segments:
@@ -1421,6 +1574,7 @@ def normalize_rustc_cmd(
         + ordered_remap_flags
         + flattened_lints
         + sorted(c_flags)
+        + list(ordered_link_args)
         + sorted(source_lib_dirs)
         + sorted(z_flags)
         + env_flags

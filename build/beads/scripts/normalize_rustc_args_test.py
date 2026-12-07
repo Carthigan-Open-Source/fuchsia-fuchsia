@@ -563,7 +563,7 @@ class TestNormalizeRustcArgs(unittest.TestCase):
             "-Clink-arg=-Wl,-dynamic-linker=asan/ld.so.1 "
             "-Clink-arg=-fno-exceptions -Clink-arg=-fsanitize=address -Clink-arg=-g3 -Clink-arg=-stdlib=libc++ "
             "-Clink-arg=-lzircon -Clink-arg=foo.o -Clink-arg=libfdio.so "
-            "-Clink-arg=-O0 -Clink-arg=-O1 -Clink-arg=-O3 -Clink-arg=-O2 "
+            "-Clink-arg=-O0 -Clink-arg=-O1 -Clink-arg=-O3 -Clink-arg=-Wl,-O2 "
             "-Clink-arg=build/config/profile/llvm_profile_counter_bias.ld "
             "-Clink-arg=--sysroot=/sys "
             "-Clink-arg=--build-id=md5 main.rs"
@@ -1674,6 +1674,327 @@ class TestNormalizeRustcArgs(unittest.TestCase):
                 ),
                 msg=group,
             )
+
+    def test_linker_shared_opt_level_and_as_needed_semantics(self) -> None:
+        mock_normalizer = MockPathNormalizer()
+
+        # `-shared` is only dropped for shared-object crate types; a stray
+        # `-shared` on a binary link must remain visible.
+        self.assertIn(
+            "-Clink-arg=-shared",
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=-shared main.rs",
+                mock_normalizer,
+            ),
+        )
+        for shared_crate_type in ("cdylib", "dylib", "proc-macro"):
+            self.assertNotIn(
+                "-Clink-arg=-shared",
+                normalize_rustc_args.normalize_rustc_cmd(
+                    f"rustc --crate-type={shared_crate_type} -Clink-arg=-shared lib.rs",
+                    mock_normalizer,
+                ),
+                msg=shared_crate_type,
+            )
+
+        # Bare Clang driver `-O{0,1,3,s,z,g}` flags are dropped before `-Wl,`
+        # splitting, while explicit `-Wl,-O{0,1,2,3}` linker flags are preserved
+        # with last-wins resolution.
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=-O3 -Clink-arg=-Os -Clink-arg=-Oz -Clink-arg=-Og main.rs",
+                mock_normalizer,
+            ),
+            ("--crate-type=bin", "main.rs", "rustc"),
+        )
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=-Wl,-O3 main.rs",
+                mock_normalizer,
+            ),
+            ("--crate-type=bin", "-Clink-arg=-O3", "main.rs", "rustc"),
+        )
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=-Wl,-O3 -Clink-arg=-Wl,-O0 main.rs",
+                mock_normalizer,
+            ),
+            ("--crate-type=bin", "-Clink-arg=-O0", "main.rs", "rustc"),
+        )
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=-Wl,-O0 -Clink-arg=-Wl,-O3 main.rs",
+                mock_normalizer,
+            ),
+            ("--crate-type=bin", "-Clink-arg=-O3", "main.rs", "rustc"),
+        )
+
+        # Direct ld.lld invocations preserve bare -O{0,1,2,3} linker flags,
+        # whereas Clang-driver links drop bare driver -O{0,1,2,3} so -O2 does
+        # not clobber an earlier -Wl,-O{0,3}.
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clinker=prebuilt/ld.lld -Clink-arg=-O2 -Clink-arg=-O0 main.rs",
+                mock_normalizer,
+            ),
+            ("--crate-type=bin", "-Clink-arg=-O0", "main.rs", "rustc"),
+        )
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clinker=prebuilt/ld.lld -Clink-arg=-O1 main.rs",
+                mock_normalizer,
+            ),
+            ("--crate-type=bin", "-Clink-arg=-O1", "main.rs", "rustc"),
+        )
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clinker=prebuilt/clang++ -Clink-arg=-Wl,-O3 -Clink-arg=-O2 main.rs",
+                mock_normalizer,
+            ),
+            ("--crate-type=bin", "-Clink-arg=-O3", "main.rs", "rustc"),
+        )
+        # When -Clinker= is omitted, Fuchsia GnPathNormalizer assumes direct lld
+        # (keeping bare -O2), whereas host GnPathNormalizer and BazelPathNormalizer
+        # assume a C++ driver (dropping bare -O2 while keeping -Wl,-O2).
+        with tempfile.TemporaryDirectory() as tmp:
+            fuchsia_dir = pathlib.Path(tmp) / "fuchsia"
+            build_dir = fuchsia_dir / "out" / "default"
+            fuchsia_dir.mkdir(parents=True)
+            build_dir.mkdir(parents=True)
+            (fuchsia_dir / ".jiri_manifest").write_text("")
+            build_utils.BazelPaths.write_topdir_config_for_test(
+                fuchsia_dir, "gen/build/bazel\n"
+            )
+            gn_norm = path_normalizer.GnPathNormalizer(fuchsia_dir, build_dir)
+            bazel_norm = path_normalizer.BazelPathNormalizer(
+                build_utils.BazelPaths(fuchsia_dir, build_dir)
+            )
+            self.assertSequenceEqual(
+                normalize_rustc_args.normalize_rustc_cmd(
+                    "rustc --crate-type=bin --target=x86_64-unknown-fuchsia "
+                    "-Clink-arg=-O2 main.rs",
+                    gn_norm,
+                ),
+                (
+                    "--crate-type=bin",
+                    "--target=x86_64-unknown-fuchsia",
+                    "-Clink-arg=-O2",
+                    "main.rs",
+                    "rustc",
+                ),
+            )
+            self.assertSequenceEqual(
+                normalize_rustc_args.normalize_rustc_cmd(
+                    "rustc --crate-type=bin --target=x86_64-unknown-linux-gnu "
+                    "-Clink-arg=-O2 main.rs",
+                    gn_norm,
+                ),
+                (
+                    "--crate-type=bin",
+                    "--target=x86_64-unknown-linux-gnu",
+                    "main.rs",
+                    "rustc",
+                ),
+            )
+            for target in (
+                "x86_64-unknown-fuchsia",
+                "x86_64-unknown-linux-gnu",
+            ):
+                self.assertSequenceEqual(
+                    normalize_rustc_args.normalize_rustc_cmd(
+                        f"rustc --crate-type=bin --target={target} "
+                        "-Clink-arg=-O2 main.rs",
+                        bazel_norm,
+                    ),
+                    (
+                        "--crate-type=bin",
+                        f"--target={target}",
+                        "rustc",
+                        "{SOURCE_ROOT}/main.rs",
+                    ),
+                )
+                self.assertSequenceEqual(
+                    normalize_rustc_args.normalize_rustc_cmd(
+                        f"rustc --crate-type=bin --target={target} "
+                        "-Clink-arg=-Wl,-O2 main.rs",
+                        bazel_norm,
+                    ),
+                    (
+                        "--crate-type=bin",
+                        f"--target={target}",
+                        "-Clink-arg=-O2",
+                        "rustc",
+                        "{SOURCE_ROOT}/main.rs",
+                    ),
+                )
+
+        # --test overrides shared-object crate types so a stray -shared remains
+        # visible, and --shared / -Bshareable / --Bshareable normalize like -shared.
+        self.assertIn(
+            "-Clink-arg=-shared",
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --test --crate-type=cdylib -Clink-arg=-shared lib.rs",
+                mock_normalizer,
+            ),
+        )
+        for shared_alias in (
+            "-Wl,--shared",
+            "-Wl,-Bshareable",
+            "-Wl,--Bshareable",
+        ):
+            self.assertIn(
+                "-Clink-arg=-shared",
+                normalize_rustc_args.normalize_rustc_cmd(
+                    f"rustc --crate-type=bin -Clink-arg={shared_alias} main.rs",
+                    mock_normalizer,
+                ),
+                msg=shared_alias,
+            )
+            self.assertNotIn(
+                "-Clink-arg=-shared",
+                normalize_rustc_args.normalize_rustc_cmd(
+                    f"rustc --crate-type=cdylib -Clink-arg={shared_alias} lib.rs",
+                    mock_normalizer,
+                ),
+                msg=shared_alias,
+            )
+
+        # Adjacent `--as-needed` / `--no-as-needed` toggles without intervening
+        # library inputs collapse cleanly, whereas intervening library inputs
+        # preserve ordered transitions (including standalone `--push-state` scopes).
+        as_then_no = normalize_rustc_args.normalize_rustc_cmd(
+            "rustc --crate-type=bin -Clink-arg=-Wl,-as-needed -Clink-arg=-Wl,--no-as-needed main.rs",
+            mock_normalizer,
+        )
+        no_then_as = normalize_rustc_args.normalize_rustc_cmd(
+            "rustc --crate-type=bin -Clink-arg=-Wl,-no-as-needed -Clink-arg=-Wl,--as-needed main.rs",
+            mock_normalizer,
+        )
+        self.assertSequenceEqual(
+            as_then_no,
+            (
+                "--crate-type=bin",
+                "-Clink-arg=--no-as-needed",
+                "main.rs",
+                "rustc",
+            ),
+        )
+        self.assertSequenceEqual(
+            no_then_as,
+            ("--crate-type=bin", "-Clink-arg=--as-needed", "main.rs", "rustc"),
+        )
+        as_lib_then_no = normalize_rustc_args.normalize_rustc_cmd(
+            "rustc --crate-type=bin -Clink-arg=-Wl,--as-needed -Clink-arg=-lfoo "
+            "-Clink-arg=-Wl,--no-as-needed main.rs",
+            mock_normalizer,
+        )
+        no_with_lib = normalize_rustc_args.normalize_rustc_cmd(
+            "rustc --crate-type=bin -Clink-arg=-Wl,--no-as-needed -Clink-arg=-lfoo main.rs",
+            mock_normalizer,
+        )
+        self.assertNotEqual(as_lib_then_no, no_with_lib)
+        self.assertSequenceEqual(
+            as_lib_then_no,
+            (
+                "--crate-type=bin",
+                "-Clink-arg=--as-needed",
+                "-Clink-arg=--no-as-needed",
+                "main.rs",
+                "rustc",
+            ),
+        )
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=-Wl,--no-as-needed -Clink-arg=-lfoo "
+                "-Clink-arg=-Wl,--as-needed main.rs",
+                mock_normalizer,
+            ),
+            (
+                "--crate-type=bin",
+                "-Clink-arg=--no-as-needed",
+                "-Clink-arg=--as-needed",
+                "main.rs",
+                "rustc",
+            ),
+        )
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=-Wl,--as-needed -Clink-arg=-lfoo "
+                "-Clink-arg=-Wl,--as-needed -Clink-arg=-lbar main.rs",
+                mock_normalizer,
+            ),
+            ("--crate-type=bin", "-Clink-arg=--as-needed", "main.rs", "rustc"),
+        )
+        # Standalone `--push-state`/`--pop-state` scopes wrapping a library
+        # (such as fake-clock) match across GN positional .so and Bazel -lfoo.
+        bazel_push_no_as_needed = normalize_rustc_args.normalize_rustc_cmd(
+            "rustc --crate-type=bin -Clink-arg=-Wl,--push-state,--no-as-needed "
+            "-Clink-arg=-lfake_clock -Clink-arg=-Wl,--pop-state main.rs",
+            mock_normalizer,
+        )
+        gn_push_no_as_needed = normalize_rustc_args.normalize_rustc_cmd(
+            "rustc --crate-type=bin -Clink-args=--push-state -Clink-args=--no-as-needed "
+            "-Clink-arg=obj/libfake_clock.so -Clink-args=--pop-state main.rs",
+            mock_normalizer,
+        )
+        self.assertSequenceEqual(bazel_push_no_as_needed, gn_push_no_as_needed)
+        self.assertSequenceEqual(
+            bazel_push_no_as_needed,
+            (
+                "--crate-type=bin",
+                "-Clink-arg=--push-state",
+                "-Clink-arg=--no-as-needed",
+                "-Clink-arg=--pop-state",
+                "main.rs",
+                "rustc",
+            ),
+        )
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=-Wl,--as-needed "
+                "-Clink-arg=-Wl,--push-state -Clink-arg=-Wl,--no-as-needed "
+                "-Clink-arg=-lfoo -Clink-arg=-Wl,--pop-state main.rs",
+                mock_normalizer,
+            ),
+            (
+                "--crate-type=bin",
+                "-Clink-arg=--as-needed",
+                "-Clink-arg=--push-state",
+                "-Clink-arg=--no-as-needed",
+                "-Clink-arg=--pop-state",
+                "main.rs",
+                "rustc",
+            ),
+        )
+        # Empty/no-op `--push-state` scopes with no library input collapse away.
+        self.assertSequenceEqual(
+            normalize_rustc_args.normalize_rustc_cmd(
+                "rustc --crate-type=bin -Clink-arg=-Wl,--push-state "
+                "-Clink-arg=-Wl,--as-needed -Clink-arg=-Wl,--pop-state main.rs",
+                mock_normalizer,
+            ),
+            ("--crate-type=bin", "main.rs", "rustc"),
+        )
+
+        # static_cpp_standard_library driver flags (-stdlib/-unwindlib/
+        # -static-libstdc++/-static-libgcc) normalize identically to GN's
+        # expanded lld args.
+        gn_static_cpp = normalize_rustc_args.normalize_rustc_cmd(
+            "rustc --crate-type=cdylib "
+            '"-Clink-args=--push-state -Bstatic -lc++ -Bdynamic -lm --pop-state -l:libunwind.a" '
+            "lib.rs",
+            mock_normalizer,
+        )
+        bazel_static_cpp = normalize_rustc_args.normalize_rustc_cmd(
+            "rustc --crate-type=cdylib "
+            "-Clink-arg=-stdlib=libc++ -Clink-arg=-unwindlib=libunwind "
+            "-Clink-arg=-static-libstdc++ -Clink-arg=-static-libgcc lib.rs",
+            mock_normalizer,
+        )
+        self.assertSequenceEqual(gn_static_cpp, bazel_static_cpp)
+        self.assertSequenceEqual(
+            bazel_static_cpp, ("--crate-type=cdylib", "lib.rs", "rustc")
+        )
 
 
 if __name__ == "__main__":
