@@ -6,7 +6,6 @@
 
 #include <lib/ddk/metadata.h>
 #include <lib/device-protocol/display-panel.h>
-#include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/fake-i2c/fake-i2c.h>
@@ -15,6 +14,7 @@
 #include <zircon/errors.h>
 
 #include <cstddef>
+#include <string>
 
 #include <gtest/gtest.h>
 
@@ -168,21 +168,33 @@ class FtDeviceTestEnvironment : public fdf_testing::Environment {
  public:
   void Init(zx::interrupt interrupt, const fuchsia_hardware_input_focaltech::Metadata& metadata,
             const std::optional<display::PanelType>& panel_type) {
+    std::optional<std::vector<uint8_t>> raw_panel_type;
+    if (panel_type.has_value()) {
+      const auto* bytes = reinterpret_cast<const uint8_t*>(&panel_type.value());
+      raw_panel_type.emplace(bytes, bytes + sizeof(display::PanelType));
+    }
+    InitWithRawPanelType(std::move(interrupt), metadata, std::move(raw_panel_type));
+  }
+
+  void InitWithRawPanelType(zx::interrupt interrupt,
+                            const fuchsia_hardware_input_focaltech::Metadata& metadata,
+                            std::optional<std::vector<uint8_t>> panel_type_bytes) {
     interrupt_gpio_.SetInterrupt(zx::ok(std::move(interrupt)));
 
-    pdev_.AddFidlMetadata(fuchsia_hardware_input_focaltech::Metadata::kSerializableName, metadata);
-
-    device_server_.Initialize("pdev", std::nullopt, {});
-    if (panel_type.has_value()) {
-      device_server_.AddMetadata(DEVICE_METADATA_DISPLAY_PANEL_TYPE, &panel_type.value(),
-                                 sizeof(panel_type.value()));
+    if (panel_type_bytes.has_value()) {
+      fdf_fake::FakePDev::MetadataMap raw_metadata;
+      raw_metadata.emplace(std::to_string(DEVICE_METADATA_DISPLAY_PANEL_TYPE),
+                           std::move(panel_type_bytes.value()));
+      pdev_.set_metadata(std::move(raw_metadata));
     }
+
+    EXPECT_OK(pdev_.AddFidlMetadata(fuchsia_hardware_input_focaltech::Metadata::kSerializableName,
+                                    metadata));
   }
 
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
     async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
 
-    EXPECT_OK(device_server_.Serve(dispatcher, &to_driver_vfs));
     EXPECT_OK(
         to_driver_vfs.AddService<fi2c::Service>(i2c_.CreateInstanceHandler(dispatcher), "i2c"));
     EXPECT_OK(to_driver_vfs.AddService<fgpio::Service>(reset_gpio_.CreateInstanceHandler(),
@@ -203,7 +215,6 @@ class FtDeviceTestEnvironment : public fdf_testing::Environment {
   FakeFtDevice i2c_;
   fake_gpio::FakeGpio interrupt_gpio_;
   fake_gpio::FakeGpio reset_gpio_;
-  compat::DeviceServer device_server_;
   fdf_fake::FakePDev pdev_;
 };
 
@@ -380,6 +391,24 @@ TEST_F(FocaltechTest, Firmware5726UpToDate) {
 
   driver_test().RunInEnvironmentTypeContext(
       [](FtDeviceTestEnvironment& env) { EXPECT_EQ(env.i2c().firmware_write_size(), 0u); });
+}
+
+TEST_F(FocaltechTest, InvalidPanelTypeMetadataSizeFailsStart) {
+  static const fuchsia_hardware_input_focaltech::Metadata kFt5726Metadata({
+      .device_id = fuchsia_hardware_input_focaltech::DeviceId::kFt5726,
+      .needs_firmware = true,
+  });
+
+  zx::interrupt interrupt;
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupt));
+
+  driver_test().RunInEnvironmentTypeContext(
+      [interrupt = std::move(interrupt)](FtDeviceTestEnvironment& env) mutable {
+        env.InitWithRawPanelType(std::move(interrupt), kFt5726Metadata,
+                                 std::vector<uint8_t>{0x01, 0x02});
+      });
+
+  EXPECT_STATUS(driver_test().StartDriver(), ZX_ERR_INTERNAL);
 }
 
 class ReaderV2EventHandler

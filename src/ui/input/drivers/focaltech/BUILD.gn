@@ -60,7 +60,6 @@ source_set("common") {
     "cpp/ft_firmware.h",
   ]
   deps = [
-    "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/platform-device/cpp",
     "//src/lib/ddk:ddk_metadata",
   ]
@@ -213,7 +212,6 @@ test("focaltech-test-bin") {
   sources = [ "cpp/ft_device_test.cc" ]
   deps = [
     ":common",
-    "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/fake-platform-device/cpp",
     "//sdk/lib/driver/testing/cpp",
     "//src/devices/gpio/testing/fake-gpio",

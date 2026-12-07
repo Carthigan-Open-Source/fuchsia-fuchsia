@@ -5,7 +5,6 @@
 #include "ft_device.h"
 
 #include <lib/ddk/metadata.h>
-#include <lib/driver/compat/cpp/metadata.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/driver/platform-device/cpp/pdev.h>
 #include <lib/fit/defer.h>
@@ -23,6 +22,7 @@
 #include <zircon/threads.h>
 
 #include <algorithm>
+#include <string>
 
 #include <fbl/algorithm.h>
 #include <fbl/auto_lock.h>
@@ -40,11 +40,10 @@ namespace {
 constexpr fuchsia_input::wire::Axis XYAxis(int64_t max) {
   return {
       .range = {.min = 0, .max = max},
-      .unit =
-          {
-              .type = fuchsia_input::wire::UnitType::kOther,
-              .exponent = 0,
-          },
+      .unit = {
+          .type = fuchsia_input::wire::UnitType::kOther,
+          .exponent = 0,
+      },
   };
 }
 
@@ -233,15 +232,32 @@ zx::result<> FtDevice::Start(fdf::DriverContext context) {
   }
 
   display::PanelType panel_type = display::PanelType::kUnknown;
-  zx::result panel_type_result = compat::GetMetadata<display::PanelType>(
-      incoming_ptr, DEVICE_METADATA_DISPLAY_PANEL_TYPE, "pdev");
-  if (panel_type_result.is_ok()) {
-    panel_type = *panel_type_result.value();
-  } else if (panel_type_result.status_value() == ZX_ERR_NOT_FOUND) {
-    fdf::warn("Display panel type information not found.");
-  } else {
-    fdf::error("Failed to get panel type: {}", panel_type_result);
-    return panel_type_result.take_error();
+  {
+    const std::string panel_type_id = std::to_string(DEVICE_METADATA_DISPLAY_PANEL_TYPE);
+    fidl::WireResult panel_type_result =
+        fidl::WireCall(pdev.borrow())->GetMetadata(fidl::StringView::FromExternal(panel_type_id));
+    if (!panel_type_result.ok()) {
+      fdf::error("Failed to send GetMetadata request for panel type: {}",
+                 panel_type_result.status_string());
+      return zx::error(panel_type_result.status());
+    }
+    if (panel_type_result->is_error()) {
+      if (panel_type_result->error_value() == ZX_ERR_NOT_FOUND) {
+        fdf::warn("Display panel type information not found.");
+      } else {
+        fdf::error("Failed to get panel type: {}",
+                   zx_status_get_string(panel_type_result->error_value()));
+        return zx::error(panel_type_result->error_value());
+      }
+    } else {
+      const fidl::VectorView<uint8_t>& metadata_bytes = panel_type_result.value()->metadata;
+      if (metadata_bytes.size() != sizeof(panel_type)) {
+        fdf::error("Unexpected panel type metadata size: got {}, expected {}",
+                   metadata_bytes.size(), sizeof(panel_type));
+        return zx::error(ZX_ERR_INTERNAL);
+      }
+      memcpy(&panel_type, metadata_bytes.data(), sizeof(panel_type));
+    }
   }
   fuchsia_hardware_input_focaltech::DeviceId device_id = device_info.device_id().value();
   switch (device_id) {
