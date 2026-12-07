@@ -12,8 +12,10 @@
 #include <zircon/syscalls/resource.h>
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <forward_list>
+#include <limits>
 #include <map>
 #include <set>
 #include <string_view>
@@ -90,9 +92,11 @@ fit::result<Error, MemberHeader> ParseArchiveHeader(ByteView header) {
 
 // Update member.name if it's an encoded reference to the long name table.
 bool HandleLongName(std::string_view name_table, MemberHeader& member) {
-  if (member.name.substr(0, ar_hdr::kLongNamePrefix.size()) == ar_hdr::kLongNamePrefix) {
+  if (member.name.starts_with(ar_hdr::kLongNamePrefix)) {
+    const std::string_view offset_str = member.name.substr(ar_hdr::kLongNamePrefix.size());
     size_t name_offset = std::string_view::npos;
-    if (!ParseHeaderInteger(member.name.substr(ar_hdr::kLongNamePrefix.size()), name_offset)) {
+    if (offset_str.empty() || !ParseHeaderInteger(offset_str, name_offset) ||
+        name_offset >= name_table.size()) {
       return false;
     }
     member.name = name_table.substr(name_offset);
@@ -147,6 +151,9 @@ class StringViewStream {
   Ch Peek() const { return data_.empty() ? '\0' : data_.front(); }
 
   Ch Take() {
+    if (data_.empty()) {
+      return '\0';
+    }
     Ch c = data_.front();
     data_.remove_prefix(1);
     return c;
@@ -568,10 +575,10 @@ class TaskHolder::JobTree {
       return fit::error(Error{"invalid resource handle", status});
     }
 
-    if (resource.kind != ZX_RSRC_KIND_SYSTEM && resource.base != ZX_RSRC_SYSTEM_INFO_BASE) {
+    if (resource.kind != ZX_RSRC_KIND_SYSTEM || resource.base != ZX_RSRC_SYSTEM_INFO_BASE) {
       return fit::error{Error{
-          "only info resource supported",
-          ZX_ERR_NOT_SUPPORTED,
+          .op_ = "only info resource supported",
+          .status_ = ZX_ERR_NOT_SUPPORTED,
       }};
     }
 
@@ -1312,6 +1319,10 @@ fit::result<Error, ByteView> Object::get_info_aligned(  //
     bytes = result.value();
   }
 
+  if (bytes.empty()) {
+    return fit::ok(ByteView{});
+  }
+
   void* ptr = const_cast<void*>(static_cast<const void*>(bytes.data()));
   size_t space = bytes.size();
   if (std::align(align, space, ptr, space)) {
@@ -1337,14 +1348,18 @@ fit::result<Error, ByteView> Object::get_info_aligned(  //
 fit::result<Error> TaskHolder::JobTree::Read(DumpFile& real_file, bool read_memory, FileRange where,
                                              time_t date) {
   // If the file is compressed, this will iterate with the decompressed file.
-  for (DumpFile* file = &real_file; where.size >= kHeaderProbeSize;
+  for (DumpFile* file = &real_file; where.size > 0;
        // Read the whole uncompressed file as a stream.  Its size is unknown.
        where = FileRange::Unbounded()) {
+    const size_t probe_size = std::min<uint64_t>(where.size, kHeaderProbeSize);
     ByteView header;
-    if (auto result = file->ReadEphemeral(where / kHeaderProbeSize); result.is_error()) {
+    if (auto result = file->ReadProbe(where / probe_size); result.is_error()) {
       return result.take_error();
     } else {
       header = result.value();
+    }
+    if (header.size() < sizeof(uint32_t)) {
+      break;
     }
 
     if (uint32_t word; memcpy(&word, header.data(), sizeof(word)), word == Elf::Ehdr::kMagic) {
@@ -1373,7 +1388,7 @@ fit::result<Error> TaskHolder::JobTree::Read(DumpFile& real_file, bool read_memo
     file = result.value().get();
     dumps_.push_front(std::move(result).value());
   }
-  return fit::error(Error{"not an ELF or archive file", ZX_ERR_NOT_FILE});
+  return fit::error(Error{.op_ = "not an ELF or archive file", .status_ = ZX_ERR_NOT_FILE});
 }
 
 fit::result<Error> TaskHolder::JobTree::ReadElf(DumpFile& file, FileRange where, time_t date,
@@ -1385,7 +1400,8 @@ fit::result<Error> TaskHolder::JobTree::ReadElf(DumpFile& file, FileRange where,
   memcpy(&ehdr, header.data(), sizeof(ehdr));
   if (!ehdr.Valid() || ehdr.phentsize() != sizeof(Elf::Phdr) ||
       ehdr.type != elfldltl::ElfType::kCore) {
-    return fit::error(Error{"ELF file is not a Zircon core dump", ZX_ERR_IO_DATA_INTEGRITY});
+    return fit::error(
+        Error{.op_ = "ELF file is not a Zircon core dump", .status_ = ZX_ERR_IO_DATA_INTEGRITY});
   }
 
   // Get the count of program headers.  Large counts use a special encoding
@@ -1395,9 +1411,12 @@ fit::result<Error> TaskHolder::JobTree::ReadElf(DumpFile& file, FileRange where,
     Elf::Shdr shdr;
     if (ehdr.shoff < sizeof(ehdr) || ehdr.shnum() == 0 || ehdr.shentsize() != sizeof(shdr)) {
       return fit::error(Error{
-          "invalid ELF section headers for PN_XNUM",
-          ZX_ERR_IO_DATA_INTEGRITY,
+          .op_ = "invalid ELF section headers for PN_XNUM",
+          .status_ = ZX_ERR_IO_DATA_INTEGRITY,
       });
+    }
+    if (ehdr.shoff > where.size || where.size - ehdr.shoff < sizeof(shdr)) {
+      return TruncatedDump();
     }
     auto result = file.ReadEphemeral(where / FileRange{ehdr.shoff, sizeof(shdr)});
     if (result.is_error()) {
@@ -1410,9 +1429,12 @@ fit::result<Error> TaskHolder::JobTree::ReadElf(DumpFile& file, FileRange where,
     phnum = shdr.info;
   }
 
-  // Read the program headers.
+  // Read the program headers.  A core dump must have at least a note segment.
+  if (phnum == 0) {
+    return CorruptedDump();
+  }
   ByteView phdrs_bytes;
-  if (ehdr.phoff > where.size || where.size / sizeof(Elf::Phdr) < phnum) {
+  if (ehdr.phoff > where.size || (where.size - ehdr.phoff) / sizeof(Elf::Phdr) < phnum) {
     return TruncatedDump();
   } else {
     const size_t phdrs_size_bytes = phnum * sizeof(Elf::Phdr);
@@ -1433,6 +1455,7 @@ fit::result<Error> TaskHolder::JobTree::ReadElf(DumpFile& file, FileRange where,
 
   // Process-wide notes will accumulate in the Process.
   Process process(*this);
+  bool has_date_note = false;
   if (read_memory) {
     // The back-pointer is needed by Process::ReadMemoryImpl.
     process.dump_ = &file;
@@ -1457,8 +1480,12 @@ fit::result<Error> TaskHolder::JobTree::ReadElf(DumpFile& file, FileRange where,
     }
   };
 
-  // Parse a note segment.  Truncated notes do not cause an error.
+  // Parse a note segment.  A note segment starting past EOF is an error,
+  // while truncated note contents within the file do not cause an error.
   auto parse_notes = [&](FileRange notes) -> fit::result<Error> {
+    if (notes.offset > where.size) {
+      return TruncatedDump();
+    }
     // Cap the segment size to what's available in the file.
     notes.size = std::min(notes.size, where.size - notes.offset);
 
@@ -1503,6 +1530,7 @@ fit::result<Error> TaskHolder::JobTree::ReadElf(DumpFile& file, FileRange where,
           return CorruptedDump();
         }
         memcpy(&process.date_, desc.data(), sizeof(process.date_));
+        has_date_note = true;
         continue;
       }
 
@@ -1637,19 +1665,31 @@ fit::result<Error> TaskHolder::JobTree::ReadElf(DumpFile& file, FileRange where,
       });
     }
     ZX_DEBUG_ASSERT(segment.memsz > 0);
+    if (segment.filesz > segment.memsz) {
+      return fit::error(Error{
+          .op_ = "ELF core file PT_LOAD p_filesz exceeds p_memsz",
+          .status_ = ZX_ERR_IO_DATA_INTEGRITY,
+      });
+    }
+    if (segment.memsz > std::numeric_limits<uint64_t>::max() - vaddr) {
+      return fit::error(Error{
+          .op_ = "ELF core file PT_LOAD segment overflows address space",
+          .status_ = ZX_ERR_IO_DATA_INTEGRITY,
+      });
+    }
     if (!process.memory_.empty()) {
       const auto& [last_vaddr, last_segment] = *process.memory_.crbegin();
       ZX_DEBUG_ASSERT(last_segment.memsz > 0);
       if (vaddr <= last_vaddr) {
         return fit::error(Error{
-            "ELF core file PT_LOAD segments not in ascending address order",
-            ZX_ERR_IO_DATA_INTEGRITY,
+            .op_ = "ELF core file PT_LOAD segments not in ascending address order",
+            .status_ = ZX_ERR_IO_DATA_INTEGRITY,
         });
       }
-      if (vaddr < last_vaddr + last_segment.memsz) {
+      if (vaddr - last_vaddr < last_segment.memsz) {
         return fit::error(Error{
-            "ELF core file PT_LOAD segments overlap",
-            ZX_ERR_IO_DATA_INTEGRITY,
+            .op_ = "ELF core file PT_LOAD segments overlap",
+            .status_ = ZX_ERR_IO_DATA_INTEGRITY,
         });
       }
     }
@@ -1687,14 +1727,14 @@ fit::result<Error> TaskHolder::JobTree::ReadElf(DumpFile& file, FileRange where,
         return result.take_error();
       }
     } else if (phdr.type == elfldltl::ElfPhdrType::kLoad && phdr.memsz > 0) {
-      uint64_t page_size = std::max<uint64_t>(process.dump_page_size_, phdr.align);
-      if (!std::has_single_bit(process.dump_page_size_)) {
+      const uint64_t align = phdr.align;
+      if (align > 0 && !std::has_single_bit(align)) {
         return fit::error(Error{
-            "ELF core file PT_LOAD p_align not a power of two",
-            ZX_ERR_IO_DATA_INTEGRITY,
+            .op_ = "ELF core file PT_LOAD p_align not a power of two",
+            .status_ = ZX_ERR_IO_DATA_INTEGRITY,
         });
       }
-      process.dump_page_size_ = page_size;
+      process.dump_page_size_ = std::max<uint64_t>(process.dump_page_size_, align);
       if (read_memory) {
         const Process::Segment segment{phdr.offset, phdr.filesz, phdr.memsz};
         auto result = add_segment(phdr.vaddr, segment);
@@ -1707,6 +1747,10 @@ fit::result<Error> TaskHolder::JobTree::ReadElf(DumpFile& file, FileRange where,
 
   if (process.koid() == 0) {  // There was no ZX_INFO_HANDLE_BASIC note.
     return CorruptedDump();
+  }
+
+  if (!has_date_note) {
+    process.date_ = date;
   }
 
   // In case there was system info in this or another process or job dump but
@@ -1735,11 +1779,18 @@ fit::result<Error> TaskHolder::JobTree::ReadElf(DumpFile& file, FileRange where,
 fit::result<Error> TaskHolder::JobTree::ReadArchive(DumpFile& file, FileRange archive,
                                                     ByteView header, bool read_memory) {
   // The first member's header comes immediately after kArchiveMagic.
+  const bool unbounded = archive.size == FileRange::Unbounded().size;
   archive %= kArchiveMagic.size();
   header = header.subspan(kArchiveMagic.size());
 
   if (archive.empty()) {
     return fit::ok();
+  }
+  if (header.empty()) {
+    if (unbounded) {
+      return fit::ok();
+    }
+    return TruncatedDump();
   }
 
   // This holds the current member's details.
@@ -1760,19 +1811,24 @@ fit::result<Error> TaskHolder::JobTree::ReadArchive(DumpFile& file, FileRange ar
       return TruncatedDump();
     }
     contents = archive / member.size;
-    archive %= member.size + (member.size & 1);
+    const size_t pad = member.size % 2;
+    if (pad > archive.size - member.size) {
+      return TruncatedDump();
+    }
+    archive %= member.size + pad;
     return fit::ok(true);
   };
 
   // This reads and parses the next header, consuming the member from archive.
   auto next = [&](bool probe = false) -> fit::result<Error, bool> {
+    const size_t read_size = std::min<uint64_t>(archive.size, sizeof(ar_hdr));
     ByteView header;
-    if (auto result = file.ReadProbe(archive / sizeof(ar_hdr)); result.is_error()) {
+    if (auto result = file.ReadProbe(archive / read_size); result.is_error()) {
       return result.take_error();
     } else {
       header = result.value();
     }
-    if (probe && header.empty()) {
+    if (probe && unbounded && header.empty()) {
       return fit::ok(false);
     }
     if (header.size() < sizeof(ar_hdr)) {
@@ -1974,19 +2030,37 @@ std::string_view TaskHolder::JobTree::GetSystemData<std::string_view>(const char
 template <>
 uint32_t TaskHolder::JobTree::GetSystemData<uint32_t>(const char* key) const {
   const rapidjson::Value* value = GetSystemJsonData(key);
-  return !value              ? 0
-         : value->IsUint()   ? value->GetUint()
-         : value->IsNumber() ? static_cast<uint32_t>(value->GetDouble())
-                             : 0;
+  if (!value) {
+    return 0;
+  }
+  if (value->IsUint()) {
+    return value->GetUint();
+  }
+  if (value->IsNumber()) {
+    const double d = value->GetDouble();
+    if (d >= 0.0 && d <= static_cast<double>(std::numeric_limits<uint32_t>::max())) {
+      return static_cast<uint32_t>(d);
+    }
+  }
+  return 0;
 }
 
 template <>
 uint64_t TaskHolder::JobTree::GetSystemData<uint64_t>(const char* key) const {
   const rapidjson::Value* value = GetSystemJsonData(key);
-  return !value              ? 0
-         : value->IsUint64() ? value->GetUint64()
-         : value->IsNumber() ? static_cast<uint64_t>(value->GetDouble())
-                             : 0;
+  if (!value) {
+    return 0;
+  }
+  if (value->IsUint64()) {
+    return value->GetUint64();
+  }
+  if (value->IsNumber()) {
+    const double d = value->GetDouble();
+    if (d >= 0.0 && d < 0x1p64) {
+      return static_cast<uint64_t>(d);
+    }
+  }
+  return 0;
 }
 
 std::string_view TaskHolder::system_get_version_string() const {

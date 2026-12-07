@@ -6,6 +6,7 @@
 #include <lib/elfldltl/testing/note.h>
 #include <lib/zxdump/task.h>
 #include <lib/zxdump/types.h>
+#include <unistd.h>
 #include <zircon/syscalls/debug.h>
 #include <zircon/syscalls/object.h>
 
@@ -17,6 +18,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -114,16 +116,21 @@ std::vector<std::byte> MakeProcessCore(zx_koid_t koid, std::span<const Synthetic
 struct ArchiveMember {
   std::string name;
   std::vector<std::byte> data;
+  time_t date = 0;
 };
 
-zxdump::ar_hdr MakeArHeader(std::string_view name, size_t size) {
+std::span<const std::byte> ArchiveMagicBytes() {
+  return std::as_bytes(std::span{zxdump::kArchiveMagic.data(), zxdump::kArchiveMagic.size()});
+}
+
+zxdump::ar_hdr MakeArHeader(std::string_view name, size_t size, time_t date = 0) {
   zxdump::ar_hdr hdr;
   constexpr auto fill = [](std::span<char> field, std::string_view value) {
     std::memset(field.data(), ' ', field.size());
     value.copy(field.data(), field.size());
   };
   fill(hdr.ar_name, name);
-  fill(hdr.ar_date, "0");
+  fill(hdr.ar_date, std::to_string(date));
   fill(hdr.ar_uid, "0");
   fill(hdr.ar_gid, "0");
   fill(hdr.ar_mode, "400");
@@ -148,11 +155,11 @@ std::vector<std::byte> MakeArchive(std::span<const ArchiveMember> members) {
   }
 
   std::vector<std::byte> out;
-  AppendBytes(out,
-              std::as_bytes(std::span{zxdump::kArchiveMagic.data(), zxdump::kArchiveMagic.size()}));
+  AppendBytes(out, ArchiveMagicBytes());
 
-  auto append_member = [&](std::string_view encoded_name, std::span<const std::byte> data) {
-    const zxdump::ar_hdr hdr = MakeArHeader(encoded_name, data.size());
+  auto append_member = [&](std::string_view encoded_name, std::span<const std::byte> data,
+                           time_t date = 0) {
+    const zxdump::ar_hdr hdr = MakeArHeader(encoded_name, data.size(), date);
     AppendBytes(out, std::as_bytes(std::span{&hdr, 1}));
     AppendBytes(out, data);
     if (data.size() % 2 != 0) {
@@ -166,7 +173,7 @@ std::vector<std::byte> MakeArchive(std::span<const ArchiveMember> members) {
   }
 
   for (size_t i = 0; i < members.size(); ++i) {
-    append_member(encoded_names[i], members[i].data);
+    append_member(encoded_names[i], members[i].data, members[i].date);
   }
   return out;
 }
@@ -217,6 +224,21 @@ fit::result<zxdump::Error> InsertBytes(zxdump::TaskHolder& holder,
     return fit::error{zxdump::Error{.op_ = "fwrite", .status_ = ZX_ERR_IO}};
   }
   return holder.Insert(file.RewoundFd());
+}
+
+fit::result<zxdump::Error> InsertPipe(zxdump::TaskHolder& holder,
+                                      std::span<const std::byte> bytes) {
+  int pipefd[2] = {-1, -1};
+  if (pipe(pipefd) != 0) {
+    return fit::error{zxdump::Error{.op_ = "pipe", .status_ = ZX_ERR_IO}};
+  }
+  fbl::unique_fd read_fd{pipefd[0]};
+  fbl::unique_fd write_fd{pipefd[1]};
+  if (write(write_fd.get(), bytes.data(), bytes.size()) != static_cast<ssize_t>(bytes.size())) {
+    return fit::error{zxdump::Error{.op_ = "write", .status_ = ZX_ERR_IO}};
+  }
+  write_fd.reset();
+  return holder.Insert(std::move(read_fd));
 }
 
 void CheckHierarchy(zxdump::TaskHolder& holder) {
@@ -1078,6 +1100,401 @@ TEST(ZxdumpTests, OrphanProcessAfterJobRerootsToSuperroot) {
   ASSERT_TRUE(procs.is_ok()) << procs.error_value();
   ASSERT_EQ(procs->size(), 1u);
   EXPECT_EQ((*procs)[0], 20u);
+}
+
+TEST(ZxdumpTests, ReadMalformedArchiveBounds) {
+  const auto magic = ArchiveMagicBytes();
+
+  // Empty 8-byte archive is valid (regular file).
+  {
+    zxdump::TaskHolder holder;
+    auto res = InsertBytes(holder, magic);
+    ASSERT_TRUE(res.is_ok()) << res.error_value();
+  }
+
+  // Empty 8-byte archive is valid on a non-seekable pipe.
+  {
+    zxdump::TaskHolder holder;
+    auto res = InsertPipe(holder, magic);
+    ASSERT_TRUE(res.is_ok()) << res.error_value();
+  }
+
+  // Bounded embedded archive declaring more than kArchiveMagic bytes whose
+  // stream hits EOF right after kArchiveMagic must return TruncatedDump.
+  {
+    std::vector<std::byte> bytes;
+    AppendBytes(bytes, magic);
+    const zxdump::ar_hdr hdr = MakeArHeader("child.a", magic.size() + 60);
+    AppendBytes(bytes, std::as_bytes(std::span{&hdr, 1}));
+    AppendBytes(bytes, magic);
+    zxdump::TaskHolder holder;
+    auto res = InsertPipe(holder, bytes);
+    ASSERT_TRUE(res.is_error());
+    EXPECT_EQ(res.error_value().status_, ZX_ERR_OUT_OF_RANGE);
+  }
+
+  // Bounded embedded archive on a non-seekable pipe that hits EOF after a
+  // valid member before reaching its declared size must return TruncatedDump.
+  {
+    const ArchiveMember inner_members[] = {
+        {.name = "ZirconDump.x.txt", .data = {std::byte{'a'}, std::byte{'b'}}},
+    };
+    const std::vector<std::byte> inner = MakeArchive(inner_members);
+    std::vector<std::byte> bytes;
+    AppendBytes(bytes, magic);
+    const zxdump::ar_hdr hdr = MakeArHeader("child.a", inner.size() + sizeof(zxdump::ar_hdr));
+    AppendBytes(bytes, std::as_bytes(std::span{&hdr, 1}));
+    AppendBytes(bytes, inner);
+    zxdump::TaskHolder holder;
+    auto res = InsertPipe(holder, bytes);
+    ASSERT_TRUE(res.is_error());
+    EXPECT_EQ(res.error_value().status_, ZX_ERR_OUT_OF_RANGE);
+  }
+
+  // Small zstd-compressed empty 8-byte archive (< kHeaderProbeSize) succeeds
+  // without out-of-bounds subspan access in DumpFile::Zstd::Read.
+  {
+    // Valid RFC 8878 single-segment zstd frame with an 8-byte raw block
+    // containing kArchiveMagic ("!<arch>\n").
+    constexpr uint8_t kZstdEmptyArchive[] = {
+        0x28, 0xb5, 0x2f, 0xfd,  // Zstandard magic
+        0x20,                    // FHD: Single_Segment_flag, 1-byte FCS
+        0x08,                    // FCS: 8 bytes
+        0x41, 0x00, 0x00,        // Block header: Last=1, Type=Raw(0), Size=8
+        '!',  '<',  'a',  'r',  'c', 'h', '>', '\n',
+    };
+    zxdump::TaskHolder holder;
+    auto res = InsertBytes(holder, std::as_bytes(std::span{kZstdEmptyArchive}));
+    ASSERT_TRUE(res.is_ok()) << res.error_value();
+  }
+
+  // Truncated trailer shorter than sizeof(ar_hdr) returns TruncatedDump instead of asserting.
+  {
+    std::vector<std::byte> bytes;
+    AppendBytes(bytes, magic);
+    const std::string remark = "ab";
+    const zxdump::ar_hdr hdr = MakeArHeader("ZirconDump.x.txt", remark.size());
+    AppendBytes(bytes, std::as_bytes(std::span{&hdr, 1}));
+    AppendBytes(bytes, std::as_bytes(std::span{remark.data(), remark.size()}));
+    bytes.resize(bytes.size() + 20, std::byte{' '});
+
+    zxdump::TaskHolder holder;
+    auto res = InsertBytes(holder, bytes);
+    ASSERT_TRUE(res.is_error());
+    EXPECT_EQ(res.error_value().status_, ZX_ERR_OUT_OF_RANGE);
+  }
+
+  // Odd-sized final member missing its trailing '\n' padding byte returns TruncatedDump.
+  {
+    std::vector<std::byte> bytes;
+    AppendBytes(bytes, magic);
+    const zxdump::ar_hdr hdr = MakeArHeader("ZirconDump.x.txt", 1);
+    AppendBytes(bytes, std::as_bytes(std::span{&hdr, 1}));
+    bytes.push_back(std::byte{'a'});
+
+    zxdump::TaskHolder holder;
+    auto res = InsertBytes(holder, bytes);
+    ASSERT_TRUE(res.is_error());
+    EXPECT_EQ(res.error_value().status_, ZX_ERR_OUT_OF_RANGE);
+  }
+
+  // Out-of-bounds long name offset returns CorruptedDump without aborting.
+  {
+    std::vector<std::byte> bytes;
+    AppendBytes(bytes, magic);
+    const std::string table = "short/\n";
+    const zxdump::ar_hdr table_hdr = MakeArHeader(zxdump::ar_hdr::kNameTableName, table.size());
+    AppendBytes(bytes, std::as_bytes(std::span{&table_hdr, 1}));
+    AppendBytes(bytes, std::as_bytes(std::span{table.data(), table.size()}));
+    bytes.push_back(std::byte{'\n'});
+    const zxdump::ar_hdr bad_hdr = MakeArHeader("/99999", 0);
+    AppendBytes(bytes, std::as_bytes(std::span{&bad_hdr, 1}));
+
+    zxdump::TaskHolder holder;
+    auto res = InsertBytes(holder, bytes);
+    ASSERT_TRUE(res.is_error());
+    EXPECT_EQ(res.error_value().status_, ZX_ERR_IO_DATA_INTEGRITY);
+  }
+
+  // Bare "/" as a non-symbol-table member returns CorruptedDump.
+  {
+    std::vector<std::byte> bytes;
+    AppendBytes(bytes, magic);
+    const std::string table = "ZirconDump.a.txt/\n";
+    const zxdump::ar_hdr table_hdr = MakeArHeader(zxdump::ar_hdr::kNameTableName, table.size());
+    AppendBytes(bytes, std::as_bytes(std::span{&table_hdr, 1}));
+    AppendBytes(bytes, std::as_bytes(std::span{table.data(), table.size()}));
+    const zxdump::ar_hdr bad_hdr = MakeArHeader("/", 0);
+    AppendBytes(bytes, std::as_bytes(std::span{&bad_hdr, 1}));
+
+    zxdump::TaskHolder holder;
+    auto res = InsertBytes(holder, bytes);
+    ASSERT_TRUE(res.is_error());
+    EXPECT_EQ(res.error_value().status_, ZX_ERR_IO_DATA_INTEGRITY);
+  }
+
+  // Truncated JSON system note must not read past end in StringViewStream.
+  {
+    const ArchiveMember members[] = {
+        {.name = std::string(zxdump::kSystemNoteName), .data = {std::byte{'{'}}},
+    };
+    zxdump::TaskHolder holder;
+    auto res = InsertBytes(holder, MakeArchive(members));
+    ASSERT_TRUE(res.is_ok()) << res.error_value();
+    EXPECT_EQ(holder.system_get_page_size(), 0u);
+  }
+}
+
+TEST(ZxdumpTests, ReadMalformedElfBounds) {
+  auto make_ehdr = [](uint16_t phnum) {
+    return elfldltl::testing::MakeEhdr<zxdump::Elf>(elfldltl::ElfType::kCore,
+                                                    elfldltl::ElfMachine::kX86_64, phnum);
+  };
+
+  // Truncated ELF smaller than sizeof(Ehdr).
+  {
+    const uint32_t magic = zxdump::Elf::Ehdr::kMagic;
+    std::vector<std::byte> bytes(16, std::byte{0});
+    std::memcpy(bytes.data(), &magic, sizeof(magic));
+    zxdump::TaskHolder holder;
+    auto res = InsertBytes(holder, bytes);
+    ASSERT_TRUE(res.is_error());
+    EXPECT_EQ(res.error_value().status_, ZX_ERR_OUT_OF_RANGE);
+  }
+
+  // PN_XNUM with shoff past EOF returns TruncatedDump.
+  {
+    auto ehdr = make_ehdr(zxdump::Elf::Ehdr::kPnXnum);
+    ehdr.shoff = 0x10000;
+    ehdr.shnum = 1;
+    ehdr.shentsize = sizeof(zxdump::Elf::Shdr);
+    std::vector<std::byte> bytes;
+    AppendBytes(bytes, std::as_bytes(std::span{&ehdr, 1}));
+    zxdump::TaskHolder holder;
+    auto res = InsertBytes(holder, bytes);
+    ASSERT_TRUE(res.is_error());
+    EXPECT_EQ(res.error_value().status_, ZX_ERR_OUT_OF_RANGE);
+  }
+
+  // phoff + phdrs_size_bytes past EOF (even when both phoff < size and phdrs_size_bytes < size).
+  {
+    auto ehdr = make_ehdr(1);
+    ehdr.phoff = sizeof(ehdr);
+    std::vector<std::byte> bytes(sizeof(ehdr) + sizeof(zxdump::Elf::Phdr) - 8, std::byte{0});
+    std::memcpy(bytes.data(), &ehdr, sizeof(ehdr));
+    zxdump::TaskHolder holder;
+    auto res = InsertBytes(holder, bytes);
+    ASSERT_TRUE(res.is_error());
+    EXPECT_EQ(res.error_value().status_, ZX_ERR_OUT_OF_RANGE);
+  }
+
+  // PT_NOTE with p_offset past EOF returns TruncatedDump.
+  {
+    auto ehdr = make_ehdr(1);
+    const zxdump::Elf::Phdr note_phdr = {
+        .type = elfldltl::ElfPhdrType::kNote,
+        .offset = 0x10000,
+        .filesz = 32,
+        .align = zxdump::NoteAlign(),
+    };
+    std::vector<std::byte> bytes;
+    AppendBytes(bytes, std::as_bytes(std::span{&ehdr, 1}));
+    AppendBytes(bytes, std::as_bytes(std::span{&note_phdr, 1}));
+    zxdump::TaskHolder holder;
+    auto res = InsertBytes(holder, bytes);
+    ASSERT_TRUE(res.is_error());
+    EXPECT_EQ(res.error_value().status_, ZX_ERR_OUT_OF_RANGE);
+  }
+
+  // 64-byte ELF header over a non-seekable pipe with phoff overlapping the
+  // probed header returns TruncatedDump without over-reading ephemeral_buffer_.
+  {
+    auto ehdr = make_ehdr(1);
+    ehdr.phoff = sizeof(ehdr) - 4;
+    zxdump::TaskHolder holder;
+    auto res = InsertPipe(holder, std::as_bytes(std::span{&ehdr, 1}));
+    ASSERT_TRUE(res.is_error());
+    EXPECT_EQ(res.error_value().status_, ZX_ERR_OUT_OF_RANGE);
+  }
+
+  // 64-byte ELF header with e_phnum == 0 returns CorruptedDump consistently
+  // across both regular files (Mmap) and non-seekable pipes (Stdio).
+  {
+    auto ehdr = make_ehdr(0);
+    ehdr.phoff = 0;
+    zxdump::TaskHolder file_holder;
+    auto file_res = InsertBytes(file_holder, std::as_bytes(std::span{&ehdr, 1}));
+    ASSERT_TRUE(file_res.is_error());
+    EXPECT_EQ(file_res.error_value().status_, ZX_ERR_IO_DATA_INTEGRITY);
+
+    zxdump::TaskHolder pipe_holder;
+    auto pipe_res = InsertPipe(pipe_holder, std::as_bytes(std::span{&ehdr, 1}));
+    ASSERT_TRUE(pipe_res.is_error());
+    EXPECT_EQ(pipe_res.error_value().status_, ZX_ERR_IO_DATA_INTEGRITY);
+  }
+
+  auto expect_bad_load = [](zx_koid_t koid, auto patch_load) {
+    auto core = MakeProcessCore(koid, {}, elfldltl::ElfMachine::kX86_64, 4096);
+    const size_t load_off = sizeof(zxdump::Elf::Ehdr) + sizeof(zxdump::Elf::Phdr);
+    zxdump::Elf::Phdr load_phdr;
+    std::memcpy(&load_phdr, core.data() + load_off, sizeof(load_phdr));
+    patch_load(load_phdr);
+    std::memcpy(core.data() + load_off, &load_phdr, sizeof(load_phdr));
+    zxdump::TaskHolder holder;
+    auto res = InsertBytes(holder, core);
+    ASSERT_TRUE(res.is_error());
+    EXPECT_EQ(res.error_value().status_, ZX_ERR_IO_DATA_INTEGRITY);
+  };
+
+  // PT_LOAD with non-power-of-two p_align is rejected even on the sole/last PT_LOAD.
+  ASSERT_NO_FATAL_FAILURE(expect_bad_load(500, [](zxdump::Elf::Phdr& p) { p.align = 6000; }));
+
+  // PT_LOAD with p_filesz > p_memsz is rejected.
+  ASSERT_NO_FATAL_FAILURE(expect_bad_load(501, [](zxdump::Elf::Phdr& p) {
+    p.filesz = 8192;
+    p.memsz = 4096;
+  }));
+
+  // PT_LOAD with vaddr + memsz overflowing uint64_t is rejected.
+  ASSERT_NO_FATAL_FAILURE(expect_bad_load(502, [](zxdump::Elf::Phdr& p) {
+    p.vaddr = std::numeric_limits<uint64_t>::max() - 0xfff;
+    p.memsz = 0x2000;
+  }));
+}
+
+std::vector<std::byte> MakeCoreFromNotes(std::span<const std::byte> notes) {
+  const zxdump::Elf::Ehdr ehdr = elfldltl::testing::MakeEhdr<zxdump::Elf>(
+      elfldltl::ElfType::kCore, elfldltl::ElfMachine::kX86_64, 1);
+  const zxdump::Elf::Phdr note_phdr = {
+      .type = elfldltl::ElfPhdrType::kNote,
+      .offset = sizeof(ehdr) + sizeof(zxdump::Elf::Phdr),
+      .filesz = notes.size(),
+      .align = zxdump::NoteAlign(),
+  };
+  std::vector<std::byte> core;
+  AppendBytes(core, std::as_bytes(std::span{&ehdr, 1}));
+  AppendBytes(core, std::as_bytes(std::span{&note_phdr, 1}));
+  AppendBytes(core, notes);
+  return core;
+}
+
+TEST(ZxdumpTests, ReadElfFallbackArchiveDate) {
+  constexpr time_t kArchiveDate = 1700000000;
+  constexpr time_t kNoteDate = 12345;
+  constexpr time_t kZeroNoteDate = 0;
+
+  auto make_dated_core = [](zx_koid_t koid, time_t note_date) {
+    std::vector<std::byte> notes;
+    const zx_info_handle_basic_t proc_basic = {.koid = koid, .type = ZX_OBJ_TYPE_PROCESS};
+    elfldltl::testing::AppendNote<zxdump::Elf>(notes, zxdump::kProcessInfoNoteName,
+                                               ZX_INFO_HANDLE_BASIC,
+                                               std::as_bytes(std::span{&proc_basic, 1}));
+    elfldltl::testing::AppendNote<zxdump::Elf>(notes, zxdump::kDateNoteName, 0,
+                                               std::as_bytes(std::span{&note_date, 1}));
+    return MakeCoreFromNotes(notes);
+  };
+
+  // Core without a ZirconDumpDate note inherits the archive member's ar_date;
+  // cores with an explicit ZirconDumpDate note (including 0 = 1970-01-01)
+  // preserve their note date.
+  const ArchiveMember members[] = {
+      {.name = "core.600", .data = MakeProcessCore(600, {}), .date = kArchiveDate},
+      {.name = "core.601", .data = make_dated_core(601, kNoteDate), .date = kArchiveDate},
+      {.name = "core.602", .data = make_dated_core(602, kZeroNoteDate), .date = kArchiveDate},
+  };
+
+  zxdump::TaskHolder holder;
+  auto res = InsertBytes(holder, MakeArchive(members));
+  ASSERT_TRUE(res.is_ok()) << res.error_value();
+
+  auto p600 = holder.root_job().find(600);
+  ASSERT_TRUE(p600.is_ok()) << p600.error_value();
+  EXPECT_EQ(p600->get().date(), kArchiveDate);
+
+  auto p601 = holder.root_job().find(601);
+  ASSERT_TRUE(p601.is_ok()) << p601.error_value();
+  EXPECT_EQ(p601->get().date(), kNoteDate);
+
+  auto p602 = holder.root_job().find(602);
+  ASSERT_TRUE(p602.is_ok()) << p602.error_value();
+  EXPECT_EQ(p602->get().date(), kZeroNoteDate);
+}
+
+TEST(ZxdumpTests, GetInfoAlignedHandlesEmptyNote) {
+  // Querying get_info_aligned on an empty ByteView (including one with a null
+  // data pointer, such as an empty superroot KOID list or a zero-length note
+  // descriptor) must return early without passing nullptr to std::align.
+  {
+    zxdump::TaskHolder holder;
+    auto children = holder.root_job().get_info<ZX_INFO_JOB_CHILDREN>();
+    ASSERT_TRUE(children.is_ok()) << children.error_value();
+    EXPECT_TRUE(children->empty());
+
+    auto procs = holder.root_job().get_info<ZX_INFO_JOB_PROCESSES>();
+    ASSERT_TRUE(procs.is_ok()) << procs.error_value();
+    EXPECT_TRUE(procs->empty());
+  }
+
+  // Core dump with an empty ZX_INFO_PROCESS_THREADS note.
+  {
+    std::vector<std::byte> notes;
+    const zx_info_handle_basic_t proc_basic = {.koid = 701, .type = ZX_OBJ_TYPE_PROCESS};
+    elfldltl::testing::AppendNote<zxdump::Elf>(notes, zxdump::kProcessInfoNoteName,
+                                               ZX_INFO_HANDLE_BASIC,
+                                               std::as_bytes(std::span{&proc_basic, 1}));
+    elfldltl::testing::AppendNote<zxdump::Elf>(notes, zxdump::kProcessInfoNoteName,
+                                               ZX_INFO_PROCESS_THREADS, {});
+    auto core = MakeCoreFromNotes(notes);
+
+    zxdump::TaskHolder holder;
+    auto res = InsertBytes(holder, core);
+    ASSERT_TRUE(res.is_ok()) << res.error_value();
+    auto found = holder.root_job().find(701);
+    ASSERT_TRUE(found.is_ok()) << found.error_value();
+    ASSERT_EQ(found->get().type(), ZX_OBJ_TYPE_PROCESS);
+    auto threads = static_cast<zxdump::Process&>(found->get()).get_info<ZX_INFO_PROCESS_THREADS>();
+    ASSERT_TRUE(threads.is_ok()) << threads.error_value();
+    EXPECT_TRUE(threads->empty());
+  }
+}
+
+TEST(ZxdumpTests, GetSystemDataRejectsOutOfRangeNumbers) {
+  auto insert_system_json = [](zxdump::TaskHolder& holder, zx_koid_t koid, std::string_view json) {
+    std::vector<std::byte> notes;
+    const zx_info_handle_basic_t proc_basic = {.koid = koid, .type = ZX_OBJ_TYPE_PROCESS};
+    elfldltl::testing::AppendNote<zxdump::Elf>(notes, zxdump::kProcessInfoNoteName,
+                                               ZX_INFO_HANDLE_BASIC,
+                                               std::as_bytes(std::span{&proc_basic, 1}));
+    elfldltl::testing::AppendNote<zxdump::Elf>(notes, zxdump::kSystemNoteName, 0,
+                                               std::as_bytes(std::span{json.data(), json.size()}));
+    return InsertBytes(holder, MakeCoreFromNotes(notes));
+  };
+
+  // Out-of-range / negative JSON numbers must return 0 without float-cast UB.
+  {
+    zxdump::TaskHolder holder;
+    auto res = insert_system_json(
+        holder, 710,
+        R"({"num_cpus":-1,"dcache_line_size":5000000000,"page_size":-4096,"physmem":1e30})");
+    ASSERT_TRUE(res.is_ok()) << res.error_value();
+    EXPECT_EQ(holder.system_get_num_cpus(), 0u);
+    EXPECT_EQ(holder.system_get_dcache_line_size(), 0u);
+    EXPECT_EQ(holder.system_get_page_size(), 0u);
+    EXPECT_EQ(holder.system_get_physmem(), 0u);
+  }
+
+  // Exact 2^64 rounds up from UINT64_MAX in double and must also return 0.
+  {
+    zxdump::TaskHolder holder;
+    auto res = insert_system_json(
+        holder, 711,
+        R"({"num_cpus":4.0,"dcache_line_size":6.4e1,"page_size":4.096e3,"physmem":18446744073709551616})");
+    ASSERT_TRUE(res.is_ok()) << res.error_value();
+    EXPECT_EQ(holder.system_get_num_cpus(), 4u);
+    EXPECT_EQ(holder.system_get_dcache_line_size(), 64u);
+    EXPECT_EQ(holder.system_get_page_size(), 4096u);
+    EXPECT_EQ(holder.system_get_physmem(), 0u);
+  }
 }
 
 }  // namespace

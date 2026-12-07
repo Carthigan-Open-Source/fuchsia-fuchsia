@@ -5,6 +5,8 @@
 #include <lib/zxdump/task.h>
 #include <zircon/assert.h>
 
+#include <algorithm>
+
 #ifdef __Fuchsia__
 #include <lib/zx/job.h>
 #include <lib/zx/process.h>
@@ -107,19 +109,21 @@ fit::result<Error, ByteView> Object::get_info(zx_object_info_topic_t topic, bool
     size_t actual = 0, avail = 0;
     size_t size = record_size == 0 ? sizeof(zx_info_handle_basic_t) / 2 : 0;
     do {
-      if (record_size != 0 && record_size * avail > size) {
+      if (record_size != 0 && avail > size / record_size) {
         size = record_size * avail;
       } else {
-        size *= 2;
+        size = std::max(size * 2, record_size);
       }
       buffer = std::make_unique<std::byte[]>(size);
       status = live_.get_info(topic, buffer.get(), size, &actual, &avail);
-    } while (status == ZX_ERR_BUFFER_TOO_SMALL || actual < avail);
+    } while (status == ZX_ERR_BUFFER_TOO_SMALL || (status == ZX_OK && actual < avail));
     if (status != ZX_OK) {
-      return fit::error(Error{"zx_object_get_info", status});
+      return fit::error(Error{.op_ = "zx_object_get_info", .status_ = status});
     }
 
-    ByteView data{buffer.get(), size};
+    const size_t actual_bytes =
+        (record_size != 0 && actual <= size / record_size) ? actual * record_size : size;
+    ByteView data{buffer.get(), actual_bytes};
     if (found == info_.end()) {
       auto [it, unique] = info_.emplace(topic, data);
       ZX_DEBUG_ASSERT(unique);
@@ -137,17 +141,18 @@ fit::result<Error, ByteView> Object::get_property(uint32_t property) {
   auto found = properties_.find(property);
   if (found == properties_.end()) {
     if (!live_) {
-      return fit::error(Error{"zx_object_get_property", ZX_ERR_NOT_SUPPORTED});
+      return fit::error(Error{.op_ = "zx_object_get_property", .status_ = ZX_ERR_NOT_SUPPORTED});
     }
-    auto buffer = GetBuffer(kMaxPropertySize);
-    if (zx_status_t status = live_.get_property(property, buffer, kMaxPropertySize);
+    auto buffer = std::make_unique<std::byte[]>(kMaxPropertySize);
+    if (zx_status_t status = live_.get_property(property, buffer.get(), kMaxPropertySize);
         status != ZX_OK) {
       ZX_ASSERT(status != ZX_ERR_BUFFER_TOO_SMALL);
-      return fit::error(Error{"zx_object_get_property", status});
+      return fit::error(Error{.op_ = "zx_object_get_property", .status_ = status});
     }
-    auto [it, unique] = properties_.emplace(property, ByteView{buffer, kMaxPropertySize});
+    auto [it, unique] = properties_.emplace(property, ByteView{buffer.get(), kMaxPropertySize});
     ZX_DEBUG_ASSERT(unique);
     found = it;
+    TakeBuffer(std::move(buffer));
   }
   return fit::ok(found->second);
 }
@@ -156,7 +161,7 @@ fit::result<Error, ByteView> Thread::read_state(zx_thread_state_topic_t topic) {
   auto found = state_.find(topic);
   if (found == state_.end()) {
     if (!live()) {
-      return fit::error(Error{"zx_thread_read_state", ZX_ERR_NOT_SUPPORTED});
+      return fit::error(Error{.op_ = "zx_thread_read_state", .status_ = ZX_ERR_NOT_SUPPORTED});
     }
 #ifdef __Fuchsia__
     if (topic == ZX_THREAD_STATE_ARM64_SVE &&
@@ -165,14 +170,15 @@ fit::result<Error, ByteView> Thread::read_state(zx_thread_state_topic_t topic) {
     }
     zx::unowned_thread thread{live().get()};
     const size_t state_size = ThreadStateSize(topic, process_->dump_machine());
-    auto buffer = GetBuffer(state_size);
-    if (zx_status_t status = thread->read_state(topic, buffer, state_size); status != ZX_OK) {
+    auto buffer = std::make_unique<std::byte[]>(state_size);
+    if (zx_status_t status = thread->read_state(topic, buffer.get(), state_size); status != ZX_OK) {
       ZX_ASSERT_MSG(status != ZX_ERR_BUFFER_TOO_SMALL, "topic %u size %zu", topic, state_size);
-      return fit::error(Error{"zx_thread_read_state", status});
+      return fit::error(Error{.op_ = "zx_thread_read_state", .status_ = status});
     }
-    auto [it, unique] = state_.emplace(topic, ByteView{buffer, state_size});
+    auto [it, unique] = state_.emplace(topic, ByteView{buffer.get(), state_size});
     ZX_DEBUG_ASSERT(unique);
     found = it;
+    TakeBuffer(std::move(buffer));
 #else
     ZX_PANIC("unreachable");
 #endif
