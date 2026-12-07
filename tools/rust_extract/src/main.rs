@@ -3,12 +3,12 @@
 // found in the LICENSE file.
 
 use std::collections::HashMap;
-use std::fs::{create_dir_all, read_to_string, File};
+use std::fs::{File, create_dir_all, read_to_string};
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use argh::FromArgs;
 use serde::{Deserialize, Serialize};
 
@@ -107,6 +107,10 @@ struct Args {
     #[argh(positional)]
     target: String,
 
+    /// the path to the GN args.gn file to base the build on
+    #[argh(option)]
+    args_gn: PathBuf,
+
     /// the output path to write the Rust build steps to
     #[argh(option, short = 'o')]
     output: String,
@@ -114,8 +118,9 @@ struct Args {
 
 const OUT_DIR: &str = "out/rust_extract";
 
-fn write_gn_args() -> Result<()> {
-    let gn_args = read_to_string("out/default/args.gn").context("failed to open GN args file")?;
+fn write_gn_args(args_gn: &Path) -> Result<()> {
+    let gn_args = read_to_string(args_gn)
+        .with_context(|| format!("failed to open GN args file {}", args_gn.display()))?;
 
     create_dir_all(OUT_DIR).context("failed to create new out directory")?;
     let new_args_gn_path = Path::new(OUT_DIR).join("args.gn");
@@ -130,7 +135,7 @@ fn write_gn_args() -> Result<()> {
 fn main() -> Result<()> {
     let args = argh::from_env::<Args>();
 
-    write_gn_args()?;
+    write_gn_args(&args.args_gn)?;
 
     Command::new("fx").args(["gn", "gen", OUT_DIR]).success()?;
 
@@ -149,4 +154,23 @@ fn main() -> Result<()> {
         .context("failed to serialize build steps to JSON")?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn args_requires_args_gn() {
+        assert!(Args::from_args(&["rust_extract"], &["//foo:bar", "-o", "out.json"]).is_err());
+
+        let args = Args::from_args(
+            &["rust_extract"],
+            &["//foo:bar", "--args-gn", "path/to/args.gn", "-o", "out.json"],
+        )
+        .unwrap();
+        assert_eq!(args.target, "//foo:bar");
+        assert_eq!(args.args_gn, PathBuf::from("path/to/args.gn"));
+        assert_eq!(args.output, "out.json");
+    }
 }
