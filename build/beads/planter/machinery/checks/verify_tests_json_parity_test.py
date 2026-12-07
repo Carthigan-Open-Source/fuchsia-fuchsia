@@ -19,7 +19,7 @@ from typing import Any
 _CHECKS_DIR = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(_CHECKS_DIR))
 
-import verify_tests_json_parity as vtp
+import verify_tests_json_parity as vtp  # noqa: E402
 
 _FAKE_GIT_PY = """\
 import fnmatch

@@ -24,7 +24,7 @@ _FUCHSIA_ROOT_DIR = _SCRIPT_DIR.parent.parent.parent.parent
 
 # Import from this directory.
 sys.path.insert(0, str(_SCRIPT_DIR))
-from . import generate_sdk_package_manifest
+from . import generate_sdk_package_manifest  # noqa: E402
 
 # The directories containing module dependencies for this script:
 # - _SCRIPT_DIR.parents[1] (//build/sdk) contains generate_version_history and sdk_common.
@@ -39,10 +39,10 @@ sys.path.insert(0, str(_SCRIPT_DIR.parents[2]))  # //build
 sys.path.insert(0, str(_SCRIPT_DIR.parent))
 # For yaml.
 sys.path.insert(0, str(_FUCHSIA_ROOT_DIR / "third_party/pyyaml/src/lib"))
-import generate_version_history
-import yaml
-from cpp import check_for_missing_runtime_deps
-from sdk_common import MinimalAtom, Validator
+import generate_version_history  # noqa: E402
+import yaml  # noqa: E402
+from cpp import check_for_missing_runtime_deps  # noqa: E402
+from sdk_common import MinimalAtom, Validator  # noqa: E402
 
 # Information about an atom in the prebuild manifest.
 AtomInfo: T.TypeAlias = dict[str, T.Any]

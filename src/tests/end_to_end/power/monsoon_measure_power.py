@@ -5,9 +5,14 @@
 # found in the LICENSE file.
 
 import argparse
+import enum
 import inspect
 import os
+import pprint as pp
+import signal
+import struct
 import sys
+import time
 
 
 # Now parse our args.  Users may extend the path using arguments as well.
@@ -132,15 +137,10 @@ def ParseArgs():
 ARGS = ParseArgs()
 sys.path.extend(ARGS.syspath)
 
-import enum
-import pprint as pp
-import signal
-import struct
-import time
 
-import Monsoon.HVPM as HVPM
-import Monsoon.Operations as op
-import Monsoon.pmapi as pmapi
+import Monsoon.HVPM as HVPM  # noqa: E402
+import Monsoon.Operations as op  # noqa: E402
+import Monsoon.pmapi as pmapi  # noqa: E402
 
 
 class SampleHandling(enum.Enum):

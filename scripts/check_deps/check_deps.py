@@ -23,7 +23,7 @@ HOST_PLATFORM = "%s-%s" % (
 fuchsia_root = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
 sys.path.append(os.path.join(fuchsia_root, "src"))
 
-from area_dependency_exceptions import exceptions
+from area_dependency_exceptions import exceptions  # noqa: E402
 
 allowed_deps = [
     # These dependencies are always allowed:

@@ -22,7 +22,7 @@ _MODULES_DIR = _FUCHSIA_DIR / "build/python/modules"
 if _MODULES_DIR.is_dir():
     sys.path.insert(0, str(_MODULES_DIR))
 
-import elf
+import elf  # noqa: E402
 
 # Workspace-relative directory of the test fixtures verified in this package.
 _TEST_PKG_PREFIX = "build/bazel/debug_symbols/tests/"

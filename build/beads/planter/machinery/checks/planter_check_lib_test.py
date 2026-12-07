@@ -19,6 +19,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import planter_check_lib as pcl
+import rdeps_lib as rl
 
 
 class PlanterCheckLibTest(unittest.TestCase):
@@ -454,9 +455,6 @@ class PlanterCheckLibTest(unittest.TestCase):
             )
             self.assertIn("## BAZEL2GN SENTINEL", rem)
             self.assertIn("exclude_tests", rem)
-
-
-import rdeps_lib as rl
 
 
 class RdepsLibAndScriptsTest(unittest.TestCase):

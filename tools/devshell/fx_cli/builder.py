@@ -71,8 +71,8 @@ for _candidate_path in _CANDIDATE_PATHS:
             sys.path.append(_import_root_str)
         break
 
-import registry
-from build.scripts import lock_utils
+import registry  # noqa: E402
+from build.scripts import lock_utils  # noqa: E402
 
 _RUNTIME_DIR_SUFFIX = ".runtime_dir"
 _RUNTIME_DIR_SUFFIX_BYTES = _RUNTIME_DIR_SUFFIX.encode("ascii")

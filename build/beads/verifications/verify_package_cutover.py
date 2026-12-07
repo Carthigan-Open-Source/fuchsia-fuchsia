@@ -83,7 +83,7 @@ _FUCHSIA_DIR = pathlib.Path(__file__).resolve().parent.parent.parent.parent
 if str(_FUCHSIA_DIR) not in sys.path:
     sys.path.insert(0, str(_FUCHSIA_DIR))
 
-from build.beads.scripts import cutover_utils as cu
+from build.beads.scripts import cutover_utils as cu  # noqa: E402
 
 SOURCE = "cutover_consistency"
 NORMALIZATIONS_JSON = (

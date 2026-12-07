@@ -3,15 +3,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import pathlib
-import sys
-
-# Dynamically resolve and insert the Fuchsia root directory into sys.path
-# to support standalone script package imports (e.g. from build.rbe).
-_FUCHSIA_DIR = pathlib.Path(__file__).resolve().parent.parent.parent
-if str(_FUCHSIA_DIR) not in sys.path:
-    sys.path.insert(0, str(_FUCHSIA_DIR))
-
 import argparse
 import builtins
 import contextlib
@@ -20,8 +11,10 @@ import getpass
 import io
 import json
 import os
+import pathlib
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from collections.abc import Generator, Mapping, Sequence
@@ -33,18 +26,25 @@ _FUCHSIA_ROOT = pathlib.Path(__file__).parent.parent.parent
 if str(_FUCHSIA_ROOT) not in sys.path:
     sys.path.insert(0, str(_FUCHSIA_ROOT))
 
-from build.auth import auth_env, gcloud, select_auth_method
-from build.bazel.scripts import bazel_invocation as bazel_inv
-from build.rbe import build_summary, casfs, rbe_profile, rbe_settings
-from build.resultstore import rs_profile
-from build.scripts import (
+from build.auth import auth_env, gcloud, select_auth_method  # noqa: E402
+from build.bazel.scripts import bazel_invocation as bazel_inv  # noqa: E402
+from build.rbe import (  # noqa: E402
+    build_summary,
+    casfs,
+    rbe_profile,
+    rbe_settings,
+)
+from build.resultstore import rs_profile  # noqa: E402
+from build.scripts import (  # noqa: E402
     lock_utils,
     main_build,
     python_subprocess,
     signal_utils,
     top_build_wrap,
 )
-from build.scripts.python_forkserver import setting as forkserver_setting
+from build.scripts.python_forkserver import (  # noqa: E402
+    setting as forkserver_setting,
+)
 
 _FAKE_RBE_SETTINGS = rbe_settings.fake()
 

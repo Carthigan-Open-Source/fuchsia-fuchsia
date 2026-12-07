@@ -29,7 +29,7 @@ _SCRIPT_DIR = pathlib.Path(__file__).absolute().parent
 if _SCRIPT_DIR.is_dir() and str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-import metadata
+import metadata  # noqa: E402
 
 _METRICS_VERSION = 14
 _BATCH_SIZE = 25

@@ -23,22 +23,22 @@ _FUCHSIA_DIR = Path(__file__).resolve().parent.parent
 if str(_FUCHSIA_DIR) not in sys.path:
     sys.path.insert(0, str(_FUCHSIA_DIR))
 
-from build import build_tests_json
-from build.bazel.fuchsia_idk import generate_repository
-from build.bazel.scripts import (
+from build import build_tests_json  # noqa: E402
+from build.bazel.fuchsia_idk import generate_repository  # noqa: E402
+from build.bazel.scripts import (  # noqa: E402
     bazel_repository_utils,
     build_utils,
     compute_content_hash,
     remote_services_utils,
     workspace_utils,
 )
-from build.bazel.scripts.bazel_action_file_copy_utils import (
+from build.bazel.scripts.bazel_action_file_copy_utils import (  # noqa: E402
     write_file_if_changed,
 )
-from build.python.pyright_config import create_pyright_base_config
-from build.rbe import rbe_settings
-from build.scripts import properties
-from build.sdk.generate_prebuild_idk.idk_generator.idk_generator import (
+from build.python.pyright_config import create_pyright_base_config  # noqa: E402
+from build.rbe import rbe_settings  # noqa: E402
+from build.scripts import properties  # noqa: E402
+from build.sdk.generate_prebuild_idk.idk_generator.idk_generator import (  # noqa: E402
     IdkGenerator,
 )
 

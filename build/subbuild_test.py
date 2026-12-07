@@ -19,7 +19,7 @@ _FUCHSIA_DIR = _SCRIPT_DIR.parent
 if str(_FUCHSIA_DIR) not in sys.path:
     sys.path.insert(0, str(_FUCHSIA_DIR))
 
-from build import subbuild
+from build import subbuild  # noqa: E402
 
 
 class HostInfoTest(unittest.TestCase):

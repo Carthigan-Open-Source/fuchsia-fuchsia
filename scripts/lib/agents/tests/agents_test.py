@@ -13,7 +13,7 @@ _SCRIPTS_LIB = pathlib.Path(__file__).resolve().parents[2]
 if str(_SCRIPTS_LIB) not in sys.path and _SCRIPTS_LIB.is_dir():
     sys.path.insert(0, str(_SCRIPTS_LIB))
 
-import agents.agents as agents_lib
+import agents.agents as agents_lib  # noqa: E402
 
 _SOURCE_AGENTS_PY_RELPATH = (
     pathlib.Path("scripts") / "lib" / "agents" / "agents.py"

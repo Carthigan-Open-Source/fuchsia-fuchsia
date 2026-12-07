@@ -13,8 +13,8 @@ _SCRIPT_DIR = Path(__file__).resolve().parents[1]
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-import verify_stack_sizes
-from verify_stack_sizes import Policy
+import verify_stack_sizes  # noqa: E402
+from verify_stack_sizes import Policy  # noqa: E402
 
 
 def _symbol(

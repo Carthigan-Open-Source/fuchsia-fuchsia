@@ -67,10 +67,10 @@ from pathlib import Path
 
 _SCRIPT_DIR = os.path.dirname(__file__)
 sys.path.insert(0, _SCRIPT_DIR)
-import ninja_implicit_inputs as nii
+import ninja_implicit_inputs as nii  # noqa: E402
 
 sys.path.insert(0, os.path.join(_SCRIPT_DIR, "../bazel/scripts"))
-import build_utils
+import build_utils  # noqa: E402
 
 _DEFAULT_OUTPUT = "/tmp/implicit_inputs.txt"
 

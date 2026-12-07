@@ -28,8 +28,8 @@ _STACK_ESTIMATOR_DIR = (
 if str(_STACK_ESTIMATOR_DIR) not in sys.path:
     sys.path.insert(0, str(_STACK_ESTIMATOR_DIR))
 
-import call_graph  # pylint: disable=wrong-import-position
-import stack_estimator  # pylint: disable=wrong-import-position
+import call_graph  # noqa: E402  # pylint: disable=wrong-import-position
+import stack_estimator  # noqa: E402  # pylint: disable=wrong-import-position
 
 _DESCRIPTION = """\
 Estimate the stack usage of the entry points of a linked ELF file, and

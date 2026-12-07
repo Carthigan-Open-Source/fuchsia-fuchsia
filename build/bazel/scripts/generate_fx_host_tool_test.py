@@ -20,7 +20,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from build.bazel.scripts import generate_fx_host_tool
+from build.bazel.scripts import generate_fx_host_tool  # noqa: E402
 
 _FAKE_PYTHON_REPO_NAME = "compact_prebuilt_python"
 _FAKE_PYTHON_VERSION = "3.14"

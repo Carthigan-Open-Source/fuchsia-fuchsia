@@ -14,8 +14,8 @@ from unittest.mock import patch
 worktree_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, worktree_dir)
 
-from worktree import Worktree
-from worktree_metrics import WorktreeMetricsTracker
+from worktree import Worktree  # noqa: E402
+from worktree_metrics import WorktreeMetricsTracker  # noqa: E402
 
 
 class TestWorktreeMetricsTracker(unittest.TestCase):

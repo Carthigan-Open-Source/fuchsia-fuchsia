@@ -27,8 +27,8 @@ from pathlib import Path
 
 _SCRIPT_DIR = os.path.dirname(__file__)
 sys.path.insert(0, _SCRIPT_DIR)
-from merge_weights_files import merge_weights_files_finding_max
-from ninjalog_to_weights import convert_log_to_weights
+from merge_weights_files import merge_weights_files_finding_max  # noqa: E402
+from ninjalog_to_weights import convert_log_to_weights  # noqa: E402
 
 
 @dataclasses.dataclass

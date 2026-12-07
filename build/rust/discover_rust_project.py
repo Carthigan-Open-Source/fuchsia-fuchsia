@@ -22,7 +22,7 @@ from pathlib import Path
 _SCRIPT_DIR = Path(__file__).parent
 _BUILD_BAZEL_SCRIPTS = _SCRIPT_DIR / ".." / ".." / "build" / "bazel" / "scripts"
 sys.path.insert(0, str(_BUILD_BAZEL_SCRIPTS))
-import bazel_rust_analyzer_utils
+import bazel_rust_analyzer_utils  # noqa: E402
 
 # Set this to True to debug operations locally in this script.
 #

@@ -26,8 +26,10 @@ much to add to get the upper bound of the range. Note that the range [13, 13]
 has length 1, so it doesn't get a plus suffix.
 """
 
+import argparse
 import os
 import sys
+from typing import Dict, NamedTuple
 
 # Add fuchsia/third_party/fonttools/Lib to the path.
 font_tools_path = os.path.normpath(
@@ -44,11 +46,9 @@ font_tools_path = os.path.normpath(
 )
 sys.path.insert(0, font_tools_path)
 
-import argparse
-from typing import Dict, NamedTuple
 
-from fontTools import ttLib
-from range_set import RangeSet
+from fontTools import ttLib  # noqa: E402
+from range_set import RangeSet  # noqa: E402
 
 
 class AssetReference(NamedTuple):

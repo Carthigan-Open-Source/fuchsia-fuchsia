@@ -21,15 +21,15 @@ _tools_dir = str(_root / "tools")
 if (_root / "tools").is_dir() and _tools_dir not in sys.path:
     sys.path.insert(0, _tools_dir)
 
-from agents.lib import git_staging, paths
-from agents.lib.githooks.adapters import (
+from agents.lib import git_staging, paths  # noqa: E402
+from agents.lib.githooks.adapters import (  # noqa: E402
     DEFAULT_FORMATTABLE_EXTENSIONS,
     DEFAULT_PRE_COMMIT_ACTIONS,
     HookAction,
     HookContext,
     commit_msg_action,
 )
-from agents.lib.githooks.reporters import ConsoleReporter
+from agents.lib.githooks.reporters import ConsoleReporter  # noqa: E402
 
 AGENT_ENV_VARS: tuple[str, ...] = (
     "ANTIGRAVITY_AGENT",

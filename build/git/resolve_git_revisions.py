@@ -13,7 +13,7 @@ _FUCHSIA_DIR = Path(__file__).resolve().parents[2]
 if str(_FUCHSIA_DIR) not in sys.path:
     sys.path.insert(0, str(_FUCHSIA_DIR))
 
-from build.git.git_utils import get_git_revision
+from build.git.git_utils import get_git_revision  # noqa: E402
 
 
 def main() -> int:

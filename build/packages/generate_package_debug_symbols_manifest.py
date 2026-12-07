@@ -19,7 +19,7 @@ from pathlib import Path
 # Import //build/api/debug_symbols.py. Assume this script is under //build/packages.
 _SCRIPT_DIR = Path(__file__).parent
 sys.path.insert(0, f"{_SCRIPT_DIR}/../api")
-from debug_symbols import extract_gnu_build_id
+from debug_symbols import extract_gnu_build_id  # noqa: E402
 
 
 def write_file_if_changed(path: Path, content: str) -> None:

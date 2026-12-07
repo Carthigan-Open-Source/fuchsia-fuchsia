@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import argparse
+import json
 import os
 import sys
 import tempfile
@@ -13,20 +15,26 @@ from unittest.mock import MagicMock, patch
 worktree_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, worktree_dir)
 
-import argparse
-import json
 
-from build_dir import BuildDir
-from subcommands import add as add_cmd
-from subcommands import list as list_cmd
-from subcommands import pool_add as pool_add_cmd
-from subcommands import pool_list as pool_list_cmd
-from subcommands import pool_remove as pool_remove_cmd
-from subcommands import remove as remove_cmd
-from utils import run_jiri
-from worktree import NoFreeWorktreesError, SyncStatus, Worktree, WorktreeState
-from worktree_pool import ADJECTIVES, NOUNS, WorktreePool
-from worktree_printer import WorktreePrinter, format_time_ago_plain
+from build_dir import BuildDir  # noqa: E402
+from subcommands import add as add_cmd  # noqa: E402
+from subcommands import list as list_cmd  # noqa: E402
+from subcommands import pool_add as pool_add_cmd  # noqa: E402
+from subcommands import pool_list as pool_list_cmd  # noqa: E402
+from subcommands import pool_remove as pool_remove_cmd  # noqa: E402
+from subcommands import remove as remove_cmd  # noqa: E402
+from utils import run_jiri  # noqa: E402
+from worktree import (  # noqa: E402
+    NoFreeWorktreesError,
+    SyncStatus,
+    Worktree,
+    WorktreeState,
+)
+from worktree_pool import ADJECTIVES, NOUNS, WorktreePool  # noqa: E402
+from worktree_printer import (  # noqa: E402
+    WorktreePrinter,
+    format_time_ago_plain,
+)
 
 # The file `fx build-forkserver` writes in each checkout.
 FORKSERVER_CONFIG = Path(".fx/config/python_forkserver")

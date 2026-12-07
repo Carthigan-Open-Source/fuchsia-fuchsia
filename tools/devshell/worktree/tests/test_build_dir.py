@@ -12,7 +12,7 @@ from pathlib import Path
 worktree_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, worktree_dir)
 
-from build_dir import BuildDir, BuildStatus
+from build_dir import BuildDir, BuildStatus  # noqa: E402
 
 
 class TestBuildDir(unittest.TestCase):

@@ -15,7 +15,7 @@ from pathlib import Path
 _MODULES_DIR = Path(__file__).resolve().parent.parent / "python" / "modules"
 sys.path.insert(0, str(_MODULES_DIR))
 
-from depfile import DepFile
+from depfile import DepFile  # noqa: E402
 
 
 def transform_opt(opt: str) -> str | None:
