@@ -48,6 +48,7 @@ def _json_format(ctx):
         "*.config",
         "!/third_party/**",
         "!/src/testing/loadbench/data/**",
+        "!*.api_summary.json",
         "!*.golden.json",
         "!*_pb2.json",
         "!*.sh.config",
