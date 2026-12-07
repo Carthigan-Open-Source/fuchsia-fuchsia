@@ -146,9 +146,9 @@ class FidlExtern(FidlEnd):
     ) -> None:
         super().__init__()
         self.pid = pid
-        if url != None:
+        if url is not None:
             self.url = url
-        if moniker != None:
+        if moniker is not None:
             self.moniker = moniker
 
 

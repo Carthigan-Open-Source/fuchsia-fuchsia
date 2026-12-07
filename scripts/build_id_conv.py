@@ -192,7 +192,7 @@ def main(unparsed_args: list[str] | None = None) -> None:
         else:
             mods.update(read_build_id_dir(input_path))
 
-    if args.output_format == None:
+    if args.output_format is None:
         if in_fmt == ids_fmt:
             out_fmt = build_id_fmt
         else:

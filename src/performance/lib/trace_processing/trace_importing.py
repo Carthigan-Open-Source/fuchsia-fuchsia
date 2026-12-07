@@ -735,7 +735,7 @@ def _consume_json_for_trace_events(
                 # mismatched Begin-End pairs in general. We should attempt some form of error
                 # recovery. It's likely this is a local error due to either dropped events. The rest
                 # of the trace is likely still good.
-                if popped_begin.duration != None:
+                if popped_begin.duration is not None:
                     # We know that since we artificially insert the matching pairs for complete
                     # duration events (ph == X), those must be correct and we can attempt to recover
                     # using them. If we're attempting to match with a duration complete event (i.e.
@@ -762,7 +762,7 @@ def _consume_json_for_trace_events(
             #
             # We'll attempt to recover by popping events until we find a duration complete begin
             # event.
-            while popped_complete.duration == None:
+            while popped_complete.duration is None:
                 popped_complete = duration_stack.pop()
         elif phase == "b":
             deduplicate_single_scalar_arg(trace_event)

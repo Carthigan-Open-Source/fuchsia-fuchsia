@@ -39,7 +39,7 @@ class SpdxLicenseExpression:
     license_ids: tuple[str]
 
     def create(expression_str: str, location_for_error: str | None = None):
-        assert expression_str != None
+        assert expression_str is not None
 
         expression_template = []
         license_refs = {}

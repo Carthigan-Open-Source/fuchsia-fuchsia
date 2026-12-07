@@ -93,7 +93,7 @@ def main():
         if not args.search_term:
             return True
         if args.regex:
-            return re.search(args.search_term, filename) != None
+            return re.search(args.search_term, filename) is not None
         return args.search_term in filename
 
     stamps = []

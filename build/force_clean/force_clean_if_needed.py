@@ -123,7 +123,7 @@ def main() -> int:
             f.write(current_fences_str)
 
     # clobber if needed
-    if existing_fences == None:
+    if existing_fences is None:
         _log("no fences file found, assuming nothing to clean")
         _write_fences()
         status = "ok: no fences found."

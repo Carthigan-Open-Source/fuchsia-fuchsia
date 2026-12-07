@@ -351,7 +351,7 @@ class IdentifiedSnippet:
                 )
 
         if verified:
-            assert message == None
+            assert message is None
             suggested_override_rule: ConditionOverrideRule | None = None
             verified_conditions = self.conditions
             if self.overriding_rules:
@@ -362,7 +362,7 @@ class IdentifiedSnippet:
                 allowed_conditions
             ), "Verified conditions have disallowed conditions"
         else:
-            assert message != None
+            assert message is not None
             suggested_override_rule = (
                 ConditionOverrideRule.suggested_for_snippet(
                     license, self, allowed_conditions
@@ -537,7 +537,7 @@ class LicenseClassification:
         default_is_source_code_shipped: bool,
     ) -> "LicenseClassification":
         def default_if_none(value: bool | None, default: bool) -> bool | None:
-            if value == None:
+            if value is None:
                 return default
             else:
                 return value
@@ -1124,7 +1124,7 @@ class ConditionOverrideRule:
             "snippet_checksums", expected_type=list, default=None
         )
 
-        if match_snippet_checksums == None:
+        if match_snippet_checksums is None:
             match_snippet_checksums = StringMatcher.create_match_everything()
         else:
             match_snippet_checksums = StringMatcher.create(

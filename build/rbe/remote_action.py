@@ -3453,7 +3453,7 @@ def forward_remote_flags(
     script_args, sep, unfiltered_command = cl_utils.partition_sequence(
         argv, "--"
     )
-    if sep == None:
+    if sep is None:
         return (["--help"], [])  # Tell the caller to trigger help and exit
 
     forwarded_flags, filtered_command = _FORWARDED_REMOTE_FLAGS.sift(
