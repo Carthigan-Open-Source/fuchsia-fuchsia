@@ -18,7 +18,10 @@ cml_shard(
         "//sdk/lib/syslog:client.shard",
     ],
     shard = "meta/framebuffer-pci-boot-display-driver.shard.cml",
-    visibility = ["//src/graphics/display/drivers/framebuffer-intel-display:__pkg__"],
+    visibility = [
+        "//src/graphics/display/drivers/framebuffer-amd-display:__pkg__",
+        "//src/graphics/display/drivers/framebuffer-intel-display:__pkg__",
+    ],
 )
 
 expect_includes(

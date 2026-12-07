@@ -9,7 +9,6 @@ group("tests") {
     "aml-canvas:tests",
     "amlogic-display:tests",
     "coordinator:tests",
-    "framebuffer-amd-display:tests",
     "goldfish-display:tests",
     "intel-display:tests",
     "virtio-gpu-display:tests",
