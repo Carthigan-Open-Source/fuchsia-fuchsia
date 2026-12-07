@@ -25,9 +25,7 @@ use crate::att::pdu::{
 use crate::att::router::BearerRxHandle;
 use core::cmp::{max, min};
 use core::convert::Infallible;
-use core::marker::PhantomData;
 use core::mem::{MaybeUninit, size_of};
-use core::ptr::NonNull;
 use sapphire_collections::storage::StorageFamily;
 use sapphire_collections::vec::Vec;
 use sapphire_common::{PeerId, Uuid};
@@ -150,31 +148,68 @@ impl<S: StorageFamily> PrepareQueue<S> {
         self.buffer.is_empty()
     }
 
-    /// Returns a draining iterator over the queued write requests.
+    /// Returns a lending drain over the queued write requests.
     ///
-    /// The queue is automatically cleared when the iterator is dropped.
-    pub fn drain<'a>(&'a mut self) -> PrepareQueueDrain<'a, S> {
-        let queue = NonNull::from(&mut *self);
-        let slice = &self.buffer[..];
-        PrepareQueueDrain { slice, cursor: 0, queue, _marker: PhantomData }
+    /// Each yielded [`PreparedWrite`] borrows from the returned [`PrepareQueueDrain`]
+    /// rather than from `self`, so items cannot outlive the drain. Dropping the drain
+    /// clears all queued requests from `self`, whether or not all items were visited.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use sapphire_collections::storage::ArrayStorage;
+    /// # use sapphire_gatt::att::server::PrepareQueue;
+    /// let mut queue: PrepareQueue<ArrayStorage<64>> = PrepareQueue::new();
+    /// queue.try_push(0x0010, 0, b"hi").unwrap();
+    ///
+    /// let mut drain = queue.drain();
+    /// let write = drain.next().unwrap();
+    /// assert_eq!(write.attribute_handle, 0x0010);
+    /// assert_eq!(write.value_offset, 0);
+    /// assert_eq!(write.part_attribute_value, b"hi");
+    /// assert!(drain.next().is_none());
+    /// drop(drain);
+    ///
+    /// assert!(queue.is_empty());
+    /// ```
+    pub fn drain(&mut self) -> PrepareQueueDrain<'_, S> {
+        PrepareQueueDrain { queue: self, cursor: 0 }
     }
 }
 
-/// A draining iterator over the queued write requests in `PrepareQueue`.
+/// A lending drain over the queued write requests in [`PrepareQueue`].
+///
+/// Yielded [`PreparedWrite`] items borrow from the drain via [`PrepareQueueDrain::next`],
+/// preventing any item from outliving the drain or overlapping with the clear on drop.
+/// Dropping this value clears the underlying queue, including any unvisited entries.
+///
+/// # Examples
+///
+/// Holding a yielded [`PreparedWrite`] across `drop(drain)` fails to compile:
+///
+/// ```compile_fail,E0505
+/// # use sapphire_collections::storage::ArrayStorage;
+/// # use sapphire_gatt::att::server::PrepareQueue;
+/// let mut queue: PrepareQueue<ArrayStorage<64>> = PrepareQueue::new();
+/// queue.try_push(0x0010, 0, b"hi").unwrap();
+///
+/// let mut drain = queue.drain();
+/// let write = drain.next().unwrap();
+/// drop(drain);
+/// let _ = write.part_attribute_value;
+/// ```
 pub struct PrepareQueueDrain<'a, S: StorageFamily> {
-    slice: &'a [u8],
+    queue: &'a mut PrepareQueue<S>,
     cursor: usize,
-    queue: NonNull<PrepareQueue<S>>,
-    // Conceptually borrows the `PrepareQueue` mutably for `'a` to ensure the borrow checker
-    // locks the queue exclusively and the drop checker prevents drop-before-use bugs.
-    _marker: PhantomData<&'a mut PrepareQueue<S>>,
 }
 
-impl<'a, S: StorageFamily> Iterator for PrepareQueueDrain<'a, S> {
-    type Item = PreparedWrite<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let buffer_len = self.slice.len();
+impl<'a, S: StorageFamily> PrepareQueueDrain<'a, S> {
+    /// Returns the next queued write request, borrowing its payload from `self`.
+    ///
+    /// Returns `None` once all queued requests have been yielded.
+    pub fn next(&mut self) -> Option<PreparedWrite<'_>> {
+        let slice = &self.queue.buffer[..];
+        let buffer_len = slice.len();
         if self.cursor == buffer_len {
             return None;
         }
@@ -187,7 +222,7 @@ impl<'a, S: StorageFamily> Iterator for PrepareQueueDrain<'a, S> {
         if start + LENGTH_PREFIX_SIZE > buffer_len {
             panic!("PrepareQueue truncated length prefix at offset {}", start);
         }
-        let len_bytes = &self.slice[start..start + LENGTH_PREFIX_SIZE];
+        let len_bytes = &slice[start..start + LENGTH_PREFIX_SIZE];
         let len = u16::from_ne_bytes([len_bytes[0], len_bytes[1]]) as usize;
 
         let req_start = start + LENGTH_PREFIX_SIZE;
@@ -197,7 +232,7 @@ impl<'a, S: StorageFamily> Iterator for PrepareQueueDrain<'a, S> {
         }
 
         self.cursor = req_end;
-        let raw_req = &self.slice[req_start..req_end];
+        let raw_req = &slice[req_start..req_end];
         let (handle_bytes, rest) =
             raw_req.split_first_chunk::<2>().expect("PrepareQueue element shorter than handle");
         let (offset_bytes, part_attribute_value) =
@@ -210,11 +245,7 @@ impl<'a, S: StorageFamily> Iterator for PrepareQueueDrain<'a, S> {
 
 impl<'a, S: StorageFamily> Drop for PrepareQueueDrain<'a, S> {
     fn drop(&mut self) {
-        // SAFETY: The lifetime 'a of the mutable borrow of the queue ensures
-        // that the raw pointer is valid and exclusive.
-        unsafe {
-            self.queue.as_mut().clear();
-        }
+        self.queue.clear();
     }
 }
 
@@ -1030,12 +1061,13 @@ where
                 // remaining prepared writes, and returns the error.
                 //
                 // see Bluetooth Core Spec Vol 3, Part F, Section 3.4.6.3.
-                for req in self.prepare_storage.drain() {
+                let mut drain = self.prepare_storage.drain();
+                while let Some(req) = drain.next() {
                     let handle_val = req.attribute_handle;
                     let handle = match AttributeHandle::try_from(handle_val) {
                         Ok(h) => h,
                         Err(_) => {
-                            // Note: Returning early drops the draining iterator, triggering
+                            // Note: Returning early drops the drain, triggering
                             // RAII cancellation and clearing of all remaining queued writes.
                             return Err(TransactionError::ErrorResponse {
                                 request_opcode: Opcode::ATT_EXECUTE_WRITE_REQ,
@@ -3404,5 +3436,95 @@ mod tests {
     #[test]
     fn test_server_indicate_max_mtu_confirmation_does_not_block_later_packets() {
         assert_oversized_confirmation_drained(MAX_SUPPORTED_MTU);
+    }
+
+    #[test]
+    fn test_prepare_queue_drain_empty() {
+        let mut queue: PrepareQueue<ArrayStorage<64>> = PrepareQueue::new();
+        assert!(queue.is_empty());
+
+        let mut drain = queue.drain();
+        assert!(drain.next().is_none());
+        drop(drain);
+
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn test_prepare_queue_drain_multiple_in_order() {
+        let mut queue: PrepareQueue<ArrayStorage<128>> = PrepareQueue::new();
+        queue.try_push(0x0010, 0, b"Hello").unwrap();
+        queue.try_push(0x0010, 5, b"").unwrap();
+        queue.try_push(0x0020, 12, b"World").unwrap();
+        assert!(!queue.is_empty());
+
+        let mut drain = queue.drain();
+        assert_eq!(
+            drain.next(),
+            Some(PreparedWrite {
+                attribute_handle: 0x0010,
+                value_offset: 0,
+                part_attribute_value: b"Hello",
+            })
+        );
+        assert_eq!(
+            drain.next(),
+            Some(PreparedWrite {
+                attribute_handle: 0x0010,
+                value_offset: 5,
+                part_attribute_value: b"",
+            })
+        );
+        assert_eq!(
+            drain.next(),
+            Some(PreparedWrite {
+                attribute_handle: 0x0020,
+                value_offset: 12,
+                part_attribute_value: b"World",
+            })
+        );
+        assert_eq!(drain.next(), None);
+        drop(drain);
+
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn test_prepare_queue_drain_early_drop_clears_remaining() {
+        let mut queue: PrepareQueue<ArrayStorage<128>> = PrepareQueue::new();
+        queue.try_push(0x0010, 0, b"First").unwrap();
+        queue.try_push(0x0010, 5, b"Second").unwrap();
+        queue.try_push(0x0020, 0, b"Third").unwrap();
+
+        {
+            let mut drain = queue.drain();
+            assert_eq!(
+                drain.next(),
+                Some(PreparedWrite {
+                    attribute_handle: 0x0010,
+                    value_offset: 0,
+                    part_attribute_value: b"First",
+                })
+            );
+            // Drop drain before consuming remaining items.
+        }
+
+        assert!(queue.is_empty());
+
+        // Verify subsequent pushes and drains only see newly pushed writes.
+        queue.try_push(0x0030, 2, b"Fresh").unwrap();
+        let mut drain = queue.drain();
+        assert_eq!(
+            drain.next(),
+            Some(PreparedWrite {
+                attribute_handle: 0x0030,
+                value_offset: 2,
+                part_attribute_value: b"Fresh",
+            })
+        );
+        assert_eq!(drain.next(), None);
+        drop(drain);
+
+        assert!(queue.is_empty());
     }
 }
