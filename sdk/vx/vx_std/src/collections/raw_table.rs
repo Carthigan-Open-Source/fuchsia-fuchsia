@@ -10,7 +10,7 @@
 //! backward-shift deletion, value overwrite, and occupied-slot iteration to be
 //! implemented and verified once with zero code duplication.
 
-use core::mem::{align_of, size_of};
+use core::mem::{MaybeUninit, align_of, size_of};
 use core::ptr;
 
 use vx_alloc::alloc::{AllocError, is_valid_layout, raw_alloc_zeroed, raw_dealloc};
@@ -51,6 +51,8 @@ pub(crate) struct SlotPrefix {
 
 const _: () = assert!(size_of::<SlotPrefix>() == 16);
 const _: () = assert!(align_of::<SlotPrefix>() == HEADER_ALIGN);
+const _: () = assert!(core::mem::offset_of!(SlotPrefix, state) == 0);
+const _: () = assert!(core::mem::offset_of!(SlotPrefix, hash) == 8);
 
 /// Maximum number of occupied entries allowed for power-of-2 capacity `cap`
 /// while staying strictly at or below 70% load (`11/16 = 68.75% <= 70%`, zero
@@ -108,7 +110,8 @@ pub(crate) fn map_cap_for_entries(needed: usize) -> Option<usize> {
 /// Compute the seeded SipHash-1-3 digest of `bytes` using 64-bit `seed`.
 #[curry::verified]
 pub fn hash_bytes_seeded(seed: u64, bytes: &[u8]) -> u64 {
-    let mut hasher = SipHasher13::new_with_keys(seed, seed ^ SIP_KEY1_MIX);
+    let mut slot = MaybeUninit::<SipHasher13>::uninit();
+    let hasher = SipHasher13::init_with_keys_uninit(&mut slot, seed, seed ^ SIP_KEY1_MIX);
     hasher.write_bytes(bytes);
     hasher.finish_hash()
 }
@@ -190,7 +193,10 @@ unsafe fn migrate_slots(
 /// Shared 64-byte header for both [`RawU64Map`] and [`RawBytesMap`].
 ///
 /// All fields are crate-private; external callers interact strictly through
-/// [`RawU64Map`], [`RawBytesMap`], [`HashMap`], or [`HashSet`].
+/// [`RawU64Map`], [`RawBytesMap`], [`HashMap`], or [`HashSet`], whose
+/// constructors and accessors delegate to verified non-inlined methods here so
+/// client `.o` files never embed `RawTable` field offsets.
+#[curry::opaque]
 #[repr(C)]
 pub struct RawTable {
     pub(crate) table: *mut u8,
@@ -216,7 +222,11 @@ const _: () = assert!(core::mem::offset_of!(RawTable, slot_align) == 56);
 
 impl RawTable {
     /// Construct an empty [`RawTable`] with precomputed slot geometry.
-    #[inline(always)]
+    ///
+    /// Non-inlined (`#[curry::verified]`) while remaining `const fn` so callers
+    /// of `HashMap::new` / `HashSet::new` emit a single `bl` without embedding
+    /// the 64-byte `RawTable` field layout into downstream `.o` files.
+    #[curry::verified]
     pub(crate) const fn empty(
         val_size: usize,
         val_offset: usize,
@@ -233,6 +243,24 @@ impl RawTable {
             slot_stride,
             slot_align,
         }
+    }
+
+    /// Return the number of live entries without leaking `RawTable` field offsets.
+    #[curry::verified]
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Return the allocated bucket capacity without leaking `RawTable` field offsets.
+    #[curry::verified]
+    pub(crate) const fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    /// Return `true` iff the table contains no live entries.
+    #[curry::verified]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     /// Compute the byte pointer to bucket `idx`.

@@ -21,11 +21,12 @@
 use core::mem::{align_of, size_of};
 
 use vx_processargs::{
-    PA_CLOCK_UTC, PA_DIRECTORY_REQUEST, PA_ESCROWED_DICTIONARY, PA_FD, PA_JOB_DEFAULT,
-    PA_LDSVC_LOADER, PA_LIFECYCLE, PA_LOG_SINK, PA_NS_DIR, PA_PROC_SELF, PA_RESOURCE,
-    PA_THREAD_SELF, PA_USER0, PA_USER1, PA_USER2, PA_VMAR_LOADED, PA_VMAR_ROOT, PA_VMO_BOOTDATA,
-    PA_VMO_BOOTFS, PA_VMO_COMPONENT_CONFIG, PA_VMO_EXECUTABLE, PA_VMO_KERNEL_FILE, PA_VMO_STACK,
-    PA_VMO_VDSO, pa_hnd, pa_hnd_arg, pa_hnd_type,
+    PA_CLOCK_UTC, PA_DIRECTORY_REQUEST, PA_ESCROWED_DICTIONARY, PA_FD, PA_IOPORT_RESOURCE,
+    PA_IRQ_RESOURCE, PA_JOB_DEFAULT, PA_LDSVC_LOADER, PA_LIFECYCLE, PA_LOG_SINK, PA_MMIO_RESOURCE,
+    PA_NS_DIR, PA_PROC_SELF, PA_RESOURCE, PA_SMC_RESOURCE, PA_SYSTEM_RESOURCE, PA_THREAD_SELF,
+    PA_USER0, PA_USER1, PA_USER2, PA_VMAR_LOADED, PA_VMAR_ROOT, PA_VMO_BOOTDATA, PA_VMO_BOOTFS,
+    PA_VMO_COMPONENT_CONFIG, PA_VMO_EXECUTABLE, PA_VMO_KERNEL_FILE, PA_VMO_STACK, PA_VMO_VDSO,
+    pa_hnd, pa_hnd_arg, pa_hnd_type,
 };
 use vx_zx::sys::ZX_HANDLE_INVALID;
 
@@ -38,6 +39,8 @@ unsafe extern "C" {
 
 /// Zero-sized error returned when converting an unrecognized raw `u8` into
 /// [`HandleType`].
+#[curry::stable]
+#[repr(C)]
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub struct InvalidHandleType;
 
@@ -45,6 +48,7 @@ const _: () = assert!(size_of::<InvalidHandleType>() == 0);
 
 /// Zircon `processargs` startup handle type discriminant (`PA_*`), mirroring
 /// `fuchsia_runtime::HandleType`.
+#[curry::stable]
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum HandleType {
@@ -93,6 +97,16 @@ pub enum HandleType {
     Resource = PA_RESOURCE,
     /// Handle to the UTC clock (`PA_CLOCK_UTC`).
     ClockUtc = PA_CLOCK_UTC,
+    /// Handle to an MMIO resource object (`PA_MMIO_RESOURCE`).
+    MmioResource = PA_MMIO_RESOURCE,
+    /// Handle to an IRQ resource object (`PA_IRQ_RESOURCE`).
+    IrqResource = PA_IRQ_RESOURCE,
+    /// Handle to an IO Port resource object (`PA_IOPORT_RESOURCE`).
+    IoportResource = PA_IOPORT_RESOURCE,
+    /// Handle to an SMC resource object (`PA_SMC_RESOURCE`).
+    SmcResource = PA_SMC_RESOURCE,
+    /// Handle to the System resource object (`PA_SYSTEM_RESOURCE`).
+    SystemResource = PA_SYSTEM_RESOURCE,
     /// Application-defined handle slot 0 (`PA_USER0`).
     User0 = PA_USER0,
     /// Application-defined handle slot 1 (`PA_USER1`).
@@ -136,6 +150,11 @@ impl HandleType {
             PA_LOG_SINK => Some(Self::LogSink),
             PA_RESOURCE => Some(Self::Resource),
             PA_CLOCK_UTC => Some(Self::ClockUtc),
+            PA_MMIO_RESOURCE => Some(Self::MmioResource),
+            PA_IRQ_RESOURCE => Some(Self::IrqResource),
+            PA_IOPORT_RESOURCE => Some(Self::IoportResource),
+            PA_SMC_RESOURCE => Some(Self::SmcResource),
+            PA_SYSTEM_RESOURCE => Some(Self::SystemResource),
             PA_USER0 => Some(Self::User0),
             PA_USER1 => Some(Self::User1),
             PA_USER2 => Some(Self::User2),
@@ -160,8 +179,22 @@ impl TryFrom<u8> for HandleType {
     }
 }
 
+/// Errors returned when validating a raw `PA_HND` `u32` via
+/// [`HandleInfo::try_from`] or [`HandleInfo::try_from_raw`], mirroring
+/// `fuchsia_runtime::HandleInfoError`.
+#[curry::stable]
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum HandleInfoError {
+    /// Unrecognized `PA_*` handle type discriminant in bits `[7:0]`.
+    UnknownHandleType(u32),
+    /// Invalid raw `PA_HND` word (non-zero reserved bits `[15:8]`).
+    InvalidHandleInfo(u32),
+}
+
 /// Packed Zircon `PA_HND(type, arg)` startup handle descriptor, mirroring
 /// `fuchsia_runtime::HandleInfo`.
+#[curry::stable]
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct HandleInfo(u32);
@@ -191,10 +224,27 @@ impl HandleInfo {
         Self::new(HandleType::NamespaceDirectory, index)
     }
 
-    /// Wrap a raw `PA_HND` `u32` word.
+    /// Wrap a raw `PA_HND` `u32` word without validating reserved bits or type.
     #[inline(always)]
     pub const fn from_raw(raw: u32) -> Self {
         Self(raw)
+    }
+
+    /// Validate and decode a raw `PA_HND` `u32` word into a [`HandleInfo`].
+    ///
+    /// Rejects non-zero reserved bits `[15:8]` with
+    /// [`HandleInfoError::InvalidHandleInfo`] and unknown `PA_*` type bytes in
+    /// bits `[7:0]` with [`HandleInfoError::UnknownHandleType`], matching
+    /// upstream `fuchsia_runtime::HandleInfo::try_from`.
+    #[inline(always)]
+    pub const fn try_from_raw(value: u32) -> Result<Self, HandleInfoError> {
+        if (value & 0xFF00) != 0 {
+            return Err(HandleInfoError::InvalidHandleInfo(value));
+        }
+        match HandleType::from_u8(pa_hnd_type(value)) {
+            Some(htype) => Ok(Self::new(htype, pa_hnd_arg(value))),
+            None => Err(HandleInfoError::UnknownHandleType(value)),
+        }
     }
 
     /// Return the packed `PA_HND` `u32` word.
@@ -233,6 +283,15 @@ impl From<HandleType> for HandleInfo {
     #[inline(always)]
     fn from(ht: HandleType) -> Self {
         Self::new(ht, 0)
+    }
+}
+
+impl TryFrom<u32> for HandleInfo {
+    type Error = HandleInfoError;
+
+    #[inline(always)]
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        Self::try_from_raw(value)
     }
 }
 

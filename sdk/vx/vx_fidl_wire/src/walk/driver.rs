@@ -18,21 +18,24 @@ use crate::format::{
 };
 use crate::leaf::check_leaf;
 use crate::stack::{
-    Frame, FrameKind, LeafStatus, StructWalkCursor, StructWalkResult, WalkCursor, WalkStack,
-    WalkState, claim_ool, pop_top_frame,
+    FrameKind, LeafStatus, StructWalkCursor, StructWalkResult, WalkCursor, WalkStack, WalkState,
+    claim_ool, pop_top_frame,
 };
 
 /// Shared inner loop for both `FrameKind::Struct` and flat root `OP_STRUCT` payloads:
 /// validates pads and leaf fields in-place, updating `sw` if a compound child is hit.
+///
+/// Packs `(base_off: u32, ool_depth: u32)` into `base_and_depth` to minimize register pressure.
 #[curry::verified]
 fn walk_struct_ops(
     cur: &mut WalkCursor<'_>,
     tables: &[u32],
-    base_off: usize,
-    ool_depth: u32,
+    base_and_depth: u64,
     sw: &mut StructWalkCursor,
 ) -> StructWalkResult {
-    let mut idx = sw.op_idx;
+    let base_off = (base_and_depth as u32) as usize;
+    let ool_depth = (base_and_depth >> 32) as u32;
+    let mut idx = sw.op_idx as usize;
     let mut r = sw.rem;
     while r > 0 {
         let (Some(&tag_off), Some(&arg)) = (tables.get(idx), tables.get(idx + 1)) else {
@@ -50,20 +53,20 @@ fn walk_struct_ops(
             }
         } else {
             let field_off = base_off + tag_off as usize;
+            sw.child_type = arg;
+            sw.child_off = field_off as u32;
             match check_leaf(cur, tables, arg, field_off, ool_depth) {
                 LeafStatus::Valid => {}
                 LeafStatus::Invalid => return StructWalkResult::Invalid,
                 LeafStatus::Compound => {
-                    sw.op_idx = idx;
+                    sw.op_idx = idx as u32;
                     sw.rem = r;
-                    sw.child_type = arg;
-                    sw.child_off = field_off;
                     return StructWalkResult::Compound;
                 }
             }
         }
     }
-    sw.op_idx = idx;
+    sw.op_idx = idx as u32;
     sw.rem = 0;
     StructWalkResult::Done
 }
@@ -75,8 +78,9 @@ fn step_struct_frame(state: &mut WalkState<'_>, tables: &[u32]) -> bool {
     let Some(f) = state.stack.top() else {
         return false;
     };
-    let mut sw = StructWalkCursor { op_idx: f.b as usize, rem: f.c, child_type: 0, child_off: 0 };
-    match walk_struct_ops(&mut state.cur, tables, f.a as usize, state.ool_depth, &mut sw) {
+    let mut sw = StructWalkCursor { op_idx: f.b, rem: f.c, child_type: 0, child_off: 0 };
+    let base_and_depth = (f.a as u64) | ((state.ool_depth as u64) << 32);
+    match walk_struct_ops(&mut state.cur, tables, base_and_depth, &mut sw) {
         StructWalkResult::Done => {
             pop_top_frame(state);
             true
@@ -84,10 +88,10 @@ fn step_struct_frame(state: &mut WalkState<'_>, tables: &[u32]) -> bool {
         StructWalkResult::Invalid => false,
         StructWalkResult::Compound => {
             if let Some(slot) = state.stack.top_mut() {
-                slot.b = sw.op_idx as u32;
+                slot.b = sw.op_idx;
                 slot.c = sw.rem;
             }
-            enter_compound(state, tables, sw.child_type, sw.child_off)
+            enter_compound(state, tables, sw.child_type, sw.child_off as usize)
         }
     }
 }
@@ -151,9 +155,15 @@ fn step_table_nonzero_slot(
         return false;
     };
     let known_idx = slot.b as usize;
-    slot.a = (this_env_off + FIDL_ENVELOPE_SIZE) as u32;
-    slot.c = next_rem;
-    slot.aux16 = next_ord;
+    if next_rem == 0 {
+        // Tail slot of a table: no further slots remain; convert in-place to `PopOol` so
+        // the child envelope frame coalesces `ool_dec` without consuming an extra slot.
+        slot.kind = FrameKind::PopOol;
+    } else {
+        slot.a = (this_env_off + FIDL_ENVELOPE_SIZE) as u32;
+        slot.c = next_rem;
+        slot.aux16 = next_ord;
+    }
     let Some(&num_known) = tables.get(known_idx) else {
         return false;
     };
@@ -244,88 +254,63 @@ fn run_walk_loop(state: &mut WalkState<'_>, tables: &[u32]) -> bool {
     true
 }
 
-/// Resume a root `OP_STRUCT` that encountered a compound child field at `(next_op_idx, rem)`,
-/// allocating the explicit frame stack only on this slow path.
-#[curry::verified]
-fn resume_root_struct_compound(
-    tables: &[u32],
-    bytes: &[u8],
-    handles: &[HandleInfo],
-    ool: usize,
-    next_handle: usize,
-    primary_off: usize,
-    next_op_idx: usize,
-    rem: u32,
-    child_type_idx: u32,
-    child_off: usize,
-) -> bool {
-    let mut state = WalkState {
-        cur: WalkCursor { buf: bytes, handles, ool, next_handle },
-        ool_depth: 0,
-        stack: WalkStack::new(),
-    };
-    if rem > 0 {
-        let parent = Frame {
-            kind: FrameKind::Struct,
-            ool_dec: 0,
-            aux16: 0,
-            a: primary_off as u32,
-            b: next_op_idx as u32,
-            c: rem,
-        };
-        if !state.stack.push(parent) {
-            return false;
-        }
-    }
-    enter_compound(&mut state, tables, child_type_idx, child_off)
-        && run_walk_loop(&mut state, tables)
-        && state.cur.ool == bytes.len()
-        && state.cur.next_handle == handles.len()
-}
-
-/// Fast path for root `OP_STRUCT` payloads: validates pads and leaf fields directly
-/// without allocating the 1.28 KiB `WalkStack`, spilling to [`resume_root_struct_compound`]
-/// only if a compound field is encountered.
+/// Fast path for leaf and flat root `OP_STRUCT` payloads: validates leaves and flat structs
+/// directly without allocating `WalkStack`, returning `StructWalkResult::Compound` when the
+/// root requires the explicit frame stack so [`validate_at`] can tail-call [`validate_compound_at`].
 #[curry::verified]
 fn validate_root_struct(
     tables: &[u32],
     root_idx: u32,
+    root_hdr: u32,
     cur: &mut WalkCursor<'_>,
     primary_off: usize,
-) -> bool {
+) -> StructWalkResult {
+    let op = hdr_opcode(root_hdr);
+    if is_leaf_op(op) {
+        return if check_leaf(cur, tables, root_idx, primary_off, 0) == LeafStatus::Valid
+            && cur.ool == cur.buf.len()
+            && cur.next_handle == cur.handles.len()
+        {
+            StructWalkResult::Done
+        } else {
+            StructWalkResult::Invalid
+        };
+    }
+    if op != OP_STRUCT {
+        return StructWalkResult::Compound;
+    }
     let idx = root_idx as usize;
     let Some(&num_ops) = tables.get(idx + 1) else {
-        return false;
+        return StructWalkResult::Invalid;
     };
-    let mut sw = StructWalkCursor { op_idx: idx + 2, rem: num_ops, child_type: 0, child_off: 0 };
-    match walk_struct_ops(cur, tables, primary_off, 0, &mut sw) {
-        StructWalkResult::Done => cur.ool == cur.buf.len() && cur.next_handle == cur.handles.len(),
-        StructWalkResult::Invalid => false,
-        StructWalkResult::Compound => resume_root_struct_compound(
-            tables,
-            cur.buf,
-            cur.handles,
-            cur.ool,
-            cur.next_handle,
-            primary_off,
-            sw.op_idx,
-            sw.rem,
-            sw.child_type,
-            sw.child_off,
-        ),
+    let mut sw =
+        StructWalkCursor { op_idx: (idx + 2) as u32, rem: num_ops, child_type: 0, child_off: 0 };
+    match walk_struct_ops(cur, tables, primary_off as u32 as u64, &mut sw) {
+        StructWalkResult::Done => {
+            if cur.ool == cur.buf.len() && cur.next_handle == cur.handles.len() {
+                StructWalkResult::Done
+            } else {
+                StructWalkResult::Invalid
+            }
+        }
+        other => other,
     }
 }
 
 /// Validate a compound root type using the uninitialized explicit frame stack.
+///
+/// Packs `(root_idx, primary_off)` into `root_and_off` so all 8 scalar arguments fit in
+/// AArch64 registers `x0..x7`, enabling a zero-overhead tail call from [`validate_at`].
 #[curry::verified]
 fn validate_compound_at(
     tables: &[u32],
-    root_idx: u32,
     bytes: &[u8],
     handles: &[HandleInfo],
+    root_and_off: u64,
     ool: usize,
-    primary_off: usize,
 ) -> bool {
+    let root_idx = root_and_off as u32;
+    let primary_off = (root_and_off >> 32) as usize;
     let mut state = WalkState {
         cur: WalkCursor { buf: bytes, handles, ool, next_handle: 0 },
         ool_depth: 0,
@@ -356,20 +341,20 @@ fn validate_at(
     let Some(&root_hdr) = tables.get(root_idx as usize) else {
         return false;
     };
-    let mut cur = WalkCursor { buf: bytes, handles, ool: primary_off, next_handle: 0 };
-    if claim_ool(&mut cur, hdr_inline_size(root_hdr)).is_none() {
-        return false;
-    }
-    let op = hdr_opcode(root_hdr);
-    if is_leaf_op(op) {
-        check_leaf(&mut cur, tables, root_idx, primary_off, 0) == LeafStatus::Valid
-            && cur.ool == bytes.len()
-            && cur.next_handle == handles.len()
-    } else if op == OP_STRUCT {
-        validate_root_struct(tables, root_idx, &mut cur, primary_off)
-    } else {
-        validate_compound_at(tables, root_idx, bytes, handles, cur.ool, primary_off)
-    }
+    let init_ool = {
+        let mut cur = WalkCursor { buf: bytes, handles, ool: primary_off, next_handle: 0 };
+        if claim_ool(&mut cur, hdr_inline_size(root_hdr)).is_none() {
+            return false;
+        }
+        let ool = cur.ool;
+        match validate_root_struct(tables, root_idx, root_hdr, &mut cur, primary_off) {
+            StructWalkResult::Done => return true,
+            StructWalkResult::Invalid => return false,
+            StructWalkResult::Compound => ool,
+        }
+    };
+    let root_and_off = (root_idx as u64) | ((primary_off as u64) << 32);
+    validate_compound_at(tables, bytes, handles, root_and_off, init_ool)
 }
 
 // ============================================================================
@@ -387,6 +372,10 @@ pub fn validate(tables: &[u32], root_idx: u32, bytes: &[u8], handles: &[HandleIn
 
 /// Validate a complete FIDL v2 transactional message (16-byte header + optional body)
 /// against coding table `tables` rooted at `root_idx` (`None` for empty body).
+///
+/// Per RFC-0138 (`0138_handling_unknown_interactions.md`), all 256 `dynamic_flags`
+/// values (`0x00..=0xff`, including mismatched strictness bit 7 and reserved bits) are
+/// accepted on known ordinals; `flexible` is retained in the signature for API/ABI stability.
 ///
 /// Returns `Some(txid)` on success or `None` if header or body validation fails.
 /// Matches `Fuchsia.Fidl.Wire.Schema.decodeTransactionalMsg`.

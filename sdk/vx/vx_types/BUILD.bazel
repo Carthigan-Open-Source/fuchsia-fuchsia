@@ -17,11 +17,15 @@ vx_rust_library(
     srcs = ["src/overlay.rs"],
     crate_name = "vx_types",
     crate_root = "src/overlay.rs",
+    proc_macro_deps = ["//sdk/vx/curry"],
     visibility = [
         "//build/vx:__subpackages__",
         "//examples/components/routing/vx:__subpackages__",
         "//sdk/vx:__subpackages__",
         "//tools/fidl/fidlgen_curry:__subpackages__",
     ],
-    deps = [":vx_types_gen"],
+    deps = [
+        ":vx_types_gen",
+        "//sdk/vx/curry:curry_abi",
+    ],
 )

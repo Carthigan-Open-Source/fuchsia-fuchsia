@@ -13,6 +13,7 @@ use vx_sys::{
 use crate::bitflags::impl_bitflags;
 
 /// Signals assertable on a Zircon kernel object (`zx_signals_t`), mirroring `zx::Signals`.
+#[curry::stable]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
 pub struct Signals(ZxSignals);

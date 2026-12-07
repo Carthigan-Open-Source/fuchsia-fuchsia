@@ -28,6 +28,7 @@ vx_rust_library(
         "//sdk/vx:__subpackages__",
     ],
     deps = [
+        "//sdk/vx/curry:curry_abi",
         "//sdk/vx/vx_alloc",
         "//sdk/vx/vx_core",
     ],

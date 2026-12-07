@@ -40,6 +40,12 @@ pub const PA_RESOURCE: u8 = 0x3F;
 
 pub const PA_CLOCK_UTC: u8 = 0x40;
 
+pub const PA_MMIO_RESOURCE: u8 = 0x50;
+pub const PA_IRQ_RESOURCE: u8 = 0x51;
+pub const PA_IOPORT_RESOURCE: u8 = 0x52;
+pub const PA_SMC_RESOURCE: u8 = 0x53;
+pub const PA_SYSTEM_RESOURCE: u8 = 0x54;
+
 pub const PA_USER0: u8 = 0xF0;
 pub const PA_USER1: u8 = 0xF1;
 pub const PA_USER2: u8 = 0xF2;

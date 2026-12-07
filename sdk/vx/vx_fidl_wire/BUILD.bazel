@@ -17,7 +17,10 @@ vx_rust_library(
         "//sdk/vx:__subpackages__",
         "//tools/fidl/fidlgen_curry:__subpackages__",
     ],
-    deps = ["//sdk/vx/vx_core"],
+    deps = [
+        "//sdk/vx/curry:curry_abi",
+        "//sdk/vx/vx_core",
+    ],
 )
 
 vx_rust_library(

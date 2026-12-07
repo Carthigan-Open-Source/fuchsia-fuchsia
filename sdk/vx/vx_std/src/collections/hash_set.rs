@@ -14,6 +14,7 @@ use crate::collections::hash_map::HashMap;
 use crate::collections::key::{Key, KeyQuery};
 
 /// Fallible, `#![no_std]` hash set (`std::collections::HashSet<T>` analog).
+#[curry::opaque]
 #[repr(transparent)]
 pub struct HashSet<T: Key> {
     map: HashMap<T, ()>,
@@ -85,7 +86,7 @@ impl<T: Key> HashSet<T> {
         self.map.len()
     }
 
-    /// Return the current allocated bucket capacity.
+    /// Return the number of elements the set can hold without reallocating.
     #[inline(always)]
     pub const fn capacity(&self) -> usize {
         self.map.capacity()

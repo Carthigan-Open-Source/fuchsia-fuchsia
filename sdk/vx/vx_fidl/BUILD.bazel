@@ -23,6 +23,7 @@ vx_rust_library(
         "//tools/fidl/fidlgen_curry:__subpackages__",
     ],
     deps = [
+        "//sdk/vx/curry:curry_abi",
         "//sdk/vx/vx_async",
         "//sdk/vx/vx_fidl_wire",
         "//sdk/vx/vx_types",
@@ -43,6 +44,7 @@ vx_rust_library(
     ],
     deps = [
         ":vx_fidl",
+        "//sdk/vx/curry:curry_abi",
         "//sdk/vx/vx_core",
         "//sdk/vx/vx_fidl_wire",
         "//sdk/vx/vx_types",
@@ -68,6 +70,7 @@ vx_rust_library(
         "//tools/fidl/fidlgen_curry:__subpackages__",
     ],
     deps = [
+        "//sdk/vx/curry:curry_abi",
         "//sdk/vx/vx_core",
         "//sdk/vx/vx_fidl_wire",
         "//sdk/vx/vx_types",

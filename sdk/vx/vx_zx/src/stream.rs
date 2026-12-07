@@ -19,6 +19,7 @@ use crate::status::Status;
 use crate::vmo::Vmo;
 
 /// Stream creation options (`ZX_STREAM_MODE_*`), mirroring `zx::StreamOptions`.
+#[curry::stable]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
 pub struct StreamOptions(u32);
@@ -28,11 +29,14 @@ impl StreamOptions {
     pub const MODE_READ: Self = Self(ZX_STREAM_MODE_READ);
     pub const MODE_WRITE: Self = Self(ZX_STREAM_MODE_WRITE);
     pub const MODE_APPEND: Self = Self(ZX_STREAM_MODE_APPEND);
+
+    const ALL_BITS: u32 = ZX_STREAM_MODE_READ | ZX_STREAM_MODE_WRITE | ZX_STREAM_MODE_APPEND;
 }
 
-impl_bitflags!(StreamOptions, u32, EMPTY, !0);
+impl_bitflags!(StreamOptions, u32, EMPTY, Self::ALL_BITS);
 
 /// Stream write options (`ZX_STREAM_APPEND`), mirroring `zx::StreamWriteOptions`.
+#[curry::stable]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
 pub struct StreamWriteOptions(u32);
@@ -40,11 +44,15 @@ pub struct StreamWriteOptions(u32);
 impl StreamWriteOptions {
     pub const EMPTY: Self = Self(0);
     pub const APPEND: Self = Self(ZX_STREAM_APPEND);
+
+    const ALL_BITS: u32 = ZX_STREAM_APPEND;
 }
 
-impl_bitflags!(StreamWriteOptions, u32, EMPTY, !0);
+impl_bitflags!(StreamWriteOptions, u32, EMPTY, Self::ALL_BITS);
 
 /// Seek origin and signed/unsigned offset for [`Stream::seek`].
+#[curry::stable]
+#[repr(C)]
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum SeekFrom {
     Start(u64),
@@ -223,7 +231,7 @@ impl Stream {
         let (whence, offset): (ZxStreamSeekOrigin, i64) = match pos {
             SeekFrom::Start(off) => {
                 if off > i64::MAX as u64 {
-                    return Err(Status::INVALID_ARGS);
+                    return Err(Status::OUT_OF_RANGE);
                 }
                 (ZX_STREAM_SEEK_ORIGIN_START, off as i64)
             }

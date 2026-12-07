@@ -12,10 +12,12 @@ use vx_sys::{
     ZX_VM_ALIGN_8KB, ZX_VM_ALIGN_8MB, ZX_VM_ALIGN_16KB, ZX_VM_ALIGN_16MB, ZX_VM_ALIGN_32KB,
     ZX_VM_ALIGN_32MB, ZX_VM_ALIGN_64KB, ZX_VM_ALIGN_64MB, ZX_VM_ALIGN_128KB, ZX_VM_ALIGN_128MB,
     ZX_VM_ALIGN_256KB, ZX_VM_ALIGN_256MB, ZX_VM_ALIGN_512KB, ZX_VM_ALIGN_512MB, ZX_VM_ALIGN_BASE,
-    ZX_VM_CAN_MAP_EXECUTE, ZX_VM_CAN_MAP_READ, ZX_VM_CAN_MAP_SPECIFIC, ZX_VM_CAN_MAP_WRITE,
-    ZX_VM_COMPACT, ZX_VM_OFFSET_IS_UPPER_LIMIT, ZX_VM_PERM_EXECUTE, ZX_VM_PERM_READ,
-    ZX_VM_PERM_WRITE, ZX_VM_SPECIFIC, ZX_VM_SPECIFIC_OVERWRITE, ZxHandle, ZxVaddr, ZxVmOption,
-    zx_vm_align, zx_vmar_allocate, zx_vmar_destroy, zx_vmar_map, zx_vmar_unmap,
+    ZX_VM_ALLOW_FAULTS, ZX_VM_CAN_MAP_EXECUTE, ZX_VM_CAN_MAP_READ, ZX_VM_CAN_MAP_SPECIFIC,
+    ZX_VM_CAN_MAP_WRITE, ZX_VM_COMPACT, ZX_VM_FAULT_BEYOND_STREAM_SIZE, ZX_VM_MAP_RANGE,
+    ZX_VM_OFFSET_IS_UPPER_LIMIT, ZX_VM_PERM_EXECUTE, ZX_VM_PERM_READ,
+    ZX_VM_PERM_READ_IF_XOM_UNSUPPORTED, ZX_VM_PERM_WRITE, ZX_VM_REQUIRE_NON_RESIZABLE,
+    ZX_VM_SPECIFIC, ZX_VM_SPECIFIC_OVERWRITE, ZxHandle, ZxVaddr, ZxVmOption, zx_vm_align,
+    zx_vmar_allocate, zx_vmar_destroy, zx_vmar_map, zx_vmar_unmap,
 };
 
 use crate::bitflags::impl_bitflags;
@@ -24,8 +26,13 @@ use crate::rights::Rights;
 use crate::status::Status;
 use crate::vmo::Vmo;
 
-/// Flags for [`Vmar::map`] / [`Vmar::allocate`] (`zx_vm_option_t`), mirroring
-/// `zx::VmarFlags`.
+/// Safe flags for [`Vmar::map`] / [`Vmar::allocate`] (`zx_vm_option_t`),
+/// mirroring upstream `zx::VmarFlags`.
+///
+/// Overwriting existing mappings via `ZX_VM_SPECIFIC_OVERWRITE` is separated
+/// into [`VmarFlagsExtended`] (used with [`Vmar::map_unsafe`]), matching
+/// upstream `sdk/rust/zx/src/vmar.rs`.
+#[curry::stable]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
 pub struct VmarFlags(ZxVmOption);
@@ -37,12 +44,16 @@ impl VmarFlags {
     pub const PERM_EXECUTE: Self = Self(ZX_VM_PERM_EXECUTE);
     pub const COMPACT: Self = Self(ZX_VM_COMPACT);
     pub const SPECIFIC: Self = Self(ZX_VM_SPECIFIC);
-    pub const SPECIFIC_OVERWRITE: Self = Self(ZX_VM_SPECIFIC_OVERWRITE);
     pub const CAN_MAP_SPECIFIC: Self = Self(ZX_VM_CAN_MAP_SPECIFIC);
     pub const CAN_MAP_READ: Self = Self(ZX_VM_CAN_MAP_READ);
     pub const CAN_MAP_WRITE: Self = Self(ZX_VM_CAN_MAP_WRITE);
     pub const CAN_MAP_EXECUTE: Self = Self(ZX_VM_CAN_MAP_EXECUTE);
+    pub const MAP_RANGE: Self = Self(ZX_VM_MAP_RANGE);
+    pub const REQUIRE_NON_RESIZABLE: Self = Self(ZX_VM_REQUIRE_NON_RESIZABLE);
+    pub const ALLOW_FAULTS: Self = Self(ZX_VM_ALLOW_FAULTS);
     pub const OFFSET_IS_UPPER_LIMIT: Self = Self(ZX_VM_OFFSET_IS_UPPER_LIMIT);
+    pub const PERM_READ_IF_XOM_UNSUPPORTED: Self = Self(ZX_VM_PERM_READ_IF_XOM_UNSUPPORTED);
+    pub const FAULT_BEYOND_STREAM_SIZE: Self = Self(ZX_VM_FAULT_BEYOND_STREAM_SIZE);
 
     pub const ALIGN_1KB: Self = Self(ZX_VM_ALIGN_1KB);
     pub const ALIGN_2KB: Self = Self(ZX_VM_ALIGN_2KB);
@@ -73,12 +84,16 @@ impl VmarFlags {
         | ZX_VM_PERM_EXECUTE
         | ZX_VM_COMPACT
         | ZX_VM_SPECIFIC
-        | ZX_VM_SPECIFIC_OVERWRITE
         | ZX_VM_CAN_MAP_SPECIFIC
         | ZX_VM_CAN_MAP_READ
         | ZX_VM_CAN_MAP_WRITE
         | ZX_VM_CAN_MAP_EXECUTE
+        | ZX_VM_MAP_RANGE
+        | ZX_VM_REQUIRE_NON_RESIZABLE
+        | ZX_VM_ALLOW_FAULTS
         | ZX_VM_OFFSET_IS_UPPER_LIMIT
+        | ZX_VM_PERM_READ_IF_XOM_UNSUPPORTED
+        | ZX_VM_FAULT_BEYOND_STREAM_SIZE
         | (0xff << ZX_VM_ALIGN_BASE);
 
     /// Encode a power-of-2 alignment exponent (`10..=32`, or `0` for default)
@@ -90,6 +105,75 @@ impl VmarFlags {
 }
 
 impl_bitflags!(VmarFlags, ZxVmOption, EMPTY, Self::ALL_BITS);
+
+/// Full VMAR flags including [`Self::SPECIFIC_OVERWRITE`], mirroring upstream
+/// `zx::VmarFlagsExtended`.
+#[curry::stable]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(transparent)]
+pub struct VmarFlagsExtended(ZxVmOption);
+
+impl VmarFlagsExtended {
+    pub const EMPTY: Self = Self(0);
+    pub const PERM_READ: Self = Self(ZX_VM_PERM_READ);
+    pub const PERM_WRITE: Self = Self(ZX_VM_PERM_WRITE);
+    pub const PERM_EXECUTE: Self = Self(ZX_VM_PERM_EXECUTE);
+    pub const COMPACT: Self = Self(ZX_VM_COMPACT);
+    pub const SPECIFIC: Self = Self(ZX_VM_SPECIFIC);
+    pub const SPECIFIC_OVERWRITE: Self = Self(ZX_VM_SPECIFIC_OVERWRITE);
+    pub const CAN_MAP_SPECIFIC: Self = Self(ZX_VM_CAN_MAP_SPECIFIC);
+    pub const CAN_MAP_READ: Self = Self(ZX_VM_CAN_MAP_READ);
+    pub const CAN_MAP_WRITE: Self = Self(ZX_VM_CAN_MAP_WRITE);
+    pub const CAN_MAP_EXECUTE: Self = Self(ZX_VM_CAN_MAP_EXECUTE);
+    pub const MAP_RANGE: Self = Self(ZX_VM_MAP_RANGE);
+    pub const REQUIRE_NON_RESIZABLE: Self = Self(ZX_VM_REQUIRE_NON_RESIZABLE);
+    pub const ALLOW_FAULTS: Self = Self(ZX_VM_ALLOW_FAULTS);
+    pub const OFFSET_IS_UPPER_LIMIT: Self = Self(ZX_VM_OFFSET_IS_UPPER_LIMIT);
+    pub const PERM_READ_IF_XOM_UNSUPPORTED: Self = Self(ZX_VM_PERM_READ_IF_XOM_UNSUPPORTED);
+    pub const FAULT_BEYOND_STREAM_SIZE: Self = Self(ZX_VM_FAULT_BEYOND_STREAM_SIZE);
+
+    pub const ALIGN_1KB: Self = Self(ZX_VM_ALIGN_1KB);
+    pub const ALIGN_2KB: Self = Self(ZX_VM_ALIGN_2KB);
+    pub const ALIGN_4KB: Self = Self(ZX_VM_ALIGN_4KB);
+    pub const ALIGN_8KB: Self = Self(ZX_VM_ALIGN_8KB);
+    pub const ALIGN_16KB: Self = Self(ZX_VM_ALIGN_16KB);
+    pub const ALIGN_32KB: Self = Self(ZX_VM_ALIGN_32KB);
+    pub const ALIGN_64KB: Self = Self(ZX_VM_ALIGN_64KB);
+    pub const ALIGN_128KB: Self = Self(ZX_VM_ALIGN_128KB);
+    pub const ALIGN_256KB: Self = Self(ZX_VM_ALIGN_256KB);
+    pub const ALIGN_512KB: Self = Self(ZX_VM_ALIGN_512KB);
+    pub const ALIGN_1MB: Self = Self(ZX_VM_ALIGN_1MB);
+    pub const ALIGN_2MB: Self = Self(ZX_VM_ALIGN_2MB);
+    pub const ALIGN_4MB: Self = Self(ZX_VM_ALIGN_4MB);
+    pub const ALIGN_8MB: Self = Self(ZX_VM_ALIGN_8MB);
+    pub const ALIGN_16MB: Self = Self(ZX_VM_ALIGN_16MB);
+    pub const ALIGN_32MB: Self = Self(ZX_VM_ALIGN_32MB);
+    pub const ALIGN_64MB: Self = Self(ZX_VM_ALIGN_64MB);
+    pub const ALIGN_128MB: Self = Self(ZX_VM_ALIGN_128MB);
+    pub const ALIGN_256MB: Self = Self(ZX_VM_ALIGN_256MB);
+    pub const ALIGN_512MB: Self = Self(ZX_VM_ALIGN_512MB);
+    pub const ALIGN_1GB: Self = Self(ZX_VM_ALIGN_1GB);
+    pub const ALIGN_2GB: Self = Self(ZX_VM_ALIGN_2GB);
+    pub const ALIGN_4GB: Self = Self(ZX_VM_ALIGN_4GB);
+
+    const ALL_BITS: ZxVmOption = VmarFlags::ALL_BITS | ZX_VM_SPECIFIC_OVERWRITE;
+
+    /// Encode a power-of-2 alignment exponent (`10..=32`, or `0` for default)
+    /// into [`VmarFlagsExtended`] bits `[31:24]`.
+    #[inline(always)]
+    pub const fn align(pow2: u32) -> Self {
+        Self(zx_vm_align(pow2))
+    }
+}
+
+impl_bitflags!(VmarFlagsExtended, ZxVmOption, EMPTY, Self::ALL_BITS);
+
+impl From<VmarFlags> for VmarFlagsExtended {
+    #[inline(always)]
+    fn from(flags: VmarFlags) -> Self {
+        Self(flags.bits())
+    }
+}
 
 impl_handle_based!(
     /// Owned RAII handle to a Zircon Virtual Memory Address Region (`ZX_OBJ_TYPE_VMAR`).
@@ -134,10 +218,9 @@ impl Vmar {
     ///
     /// # Safety
     ///
-    /// The caller must ensure the resulting mapping (in particular when using
-    /// [`VmarFlags::SPECIFIC_OVERWRITE`] or raw [`VmarFlags::from_bits_retain`])
-    /// does not overwrite or alias active code, stack pages, or memory backing
-    /// live Rust references.
+    /// The caller must ensure the resulting mapping (including any raw bits via
+    /// [`VmarFlags::from_bits_retain`]) does not overwrite or alias active code,
+    /// stack pages, or memory backing live Rust references.
     #[inline(always)]
     pub unsafe fn map(
         &self,
@@ -146,6 +229,30 @@ impl Vmar {
         vmo_offset: u64,
         len: usize,
         flags: VmarFlags,
+    ) -> Result<usize, Status> {
+        // SAFETY: Caller upholds all mapping safety invariants for `flags`.
+        unsafe {
+            self.map_unsafe(vmar_offset, vmo, vmo_offset, len, VmarFlagsExtended::from(flags))
+        }
+    }
+
+    /// Directly invoke `zx_vmar_map` with [`VmarFlagsExtended`] (including
+    /// [`VmarFlagsExtended::SPECIFIC_OVERWRITE`]), mirroring upstream
+    /// `zx::Vmar::map_unsafe`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure the resulting mapping (especially when using
+    /// [`VmarFlagsExtended::SPECIFIC_OVERWRITE`]) does not overwrite or alias
+    /// active code, stack pages, or memory backing live Rust references.
+    #[inline(always)]
+    pub unsafe fn map_unsafe(
+        &self,
+        vmar_offset: usize,
+        vmo: &Vmo,
+        vmo_offset: u64,
+        len: usize,
+        flags: VmarFlagsExtended,
     ) -> Result<usize, Status> {
         let mut mapped_addr: ZxVaddr = 0;
         // SAFETY: `self` and `vmo` are valid handle values, `mapped_addr` is a valid out-pointer,
@@ -217,6 +324,7 @@ impl Vmar {
 /// `From<Vmar>`, `From<NullableHandle>`, or [`crate::HandleBased`]: safe code
 /// can only obtain a live `ChildVmar` from [`crate::Process::create`],
 /// [`ChildVmar::allocate`], [`ChildVmar::duplicate`], or [`ChildVmar::replace`].
+#[curry::stable(handle_leaf)]
 #[repr(transparent)]
 pub struct ChildVmar(NullableHandle);
 
@@ -341,6 +449,20 @@ impl ChildVmar {
         vmo_offset: u64,
         len: usize,
         flags: VmarFlags,
+    ) -> Result<usize, Status> {
+        self.map_extended(vmar_offset, vmo, vmo_offset, len, VmarFlagsExtended::from(flags))
+    }
+
+    /// Safely map `len` bytes of `vmo` into this child process's VMAR using
+    /// [`VmarFlagsExtended`] (including [`VmarFlagsExtended::SPECIFIC_OVERWRITE`]).
+    #[inline(always)]
+    pub fn map_extended(
+        &self,
+        vmar_offset: usize,
+        vmo: &Vmo,
+        vmo_offset: u64,
+        len: usize,
+        flags: VmarFlagsExtended,
     ) -> Result<usize, Status> {
         let mut mapped_addr: ZxVaddr = 0;
         // SAFETY: `self` refers to a child process's disjoint address space (or invalid handle),

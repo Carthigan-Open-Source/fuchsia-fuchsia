@@ -53,6 +53,8 @@ fn box_vec_and_string_operations_leak_free() {
         let mut s = VxString::try_from_str("hello").unwrap();
         s.try_push_str(" vx").unwrap();
         assert_eq!(s.as_str(), "hello vx");
+        assert_eq!(s.len(), 8);
+        assert!(!s.is_empty());
         assert_eq!(VxString::try_from_utf8(&[0xFF]).err(), Some(TryFromUtf8Error::InvalidUtf8));
     }
     assert_eq!(LIVE_ALLOCS.load(Ordering::SeqCst), before);

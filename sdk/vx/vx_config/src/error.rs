@@ -7,10 +7,21 @@
 
 use core::mem::{align_of, size_of};
 
-use vx_zx::Status;
+use vx_zx::{Status, Vmo};
 
 /// Structured configuration loading, framing, checksum, and RFC-0120 decode
 /// error codes (`1` byte, zero `SRET(x8)`).
+///
+/// # Layout & Niche Stability (`docs/sdk_binary_fragility.md` §1.2)
+///
+/// Discriminants are pinned to `#[repr(u8)]` values starting at `1` (`1..=9`),
+/// permanently reserving `0` as the sentinel/niche below `1..=N` so appending
+/// future error variants (`>= 10`) never shifts `0` in `Option<ConfigError>` or
+/// `Result<(), ConfigError>`. Callers that require a completely niche-free ABI
+/// representation across crate boundaries can project via the non-inlined
+/// `#[curry::verified]` [`ConfigError::as_u8`], [`ConfigError::from_u8`], or
+/// [`ConfigError::into_status`] methods.
+#[curry::stable]
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
 pub enum ConfigError {
@@ -37,9 +48,37 @@ pub enum ConfigError {
 
 const _: () = assert!(size_of::<ConfigError>() == 1);
 const _: () = assert!(align_of::<ConfigError>() == 1);
+const _: () = assert!(size_of::<Option<ConfigError>>() == 1);
+const _: () = assert!(size_of::<Result<(), ConfigError>>() == 1);
+const _: () = assert!(size_of::<Result<u32, ConfigError>>() == 8);
+const _: () = assert!(size_of::<Result<Vmo, ConfigError>>() == 8);
 const _: () = assert!(size_of::<Result<usize, ConfigError>>() <= 16);
 
 impl ConfigError {
+    /// Return the stable `#[repr(u8)]` error code (`1..=9`).
+    #[curry::verified]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decode a raw `u8` error code (`1..=9`) into [`ConfigError`], returning
+    /// `None` for `0` or unknown values.
+    #[curry::verified]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::MissingHandle),
+            2 => Some(Self::VmoSizeFailed),
+            3 => Some(Self::VmoReadFailed),
+            4 => Some(Self::TooShort),
+            5 => Some(Self::ChecksumMismatch),
+            6 => Some(Self::BufferTooSmall),
+            7 => Some(Self::UnalignedBuffer),
+            8 => Some(Self::InvalidPersistHeader),
+            9 => Some(Self::DecodeFailed),
+            _ => None,
+        }
+    }
+
     /// Map [`ConfigError`] to the closest canonical Zircon [`Status`].
     #[curry::verified]
     pub fn into_status(self) -> Status {

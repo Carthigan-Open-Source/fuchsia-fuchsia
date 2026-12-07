@@ -28,6 +28,7 @@ use vx_sys::{
 ///
 /// Use `Result<(), Status>` (or `Result<T, Status>`) to represent fallible
 /// Zircon operations; `Result<(), Status>` is layout-identical to `ZxStatus`.
+#[curry::stable]
 #[derive(Copy, Clone, Ord, PartialOrd, Eq, PartialEq, Hash)]
 #[repr(transparent)]
 pub struct Status(NonZero<ZxStatus>);

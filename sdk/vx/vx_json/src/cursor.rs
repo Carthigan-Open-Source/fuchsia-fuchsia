@@ -29,8 +29,8 @@ pub(crate) const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-#[inline(always)]
-pub(crate) const fn simple_escape_byte(esc: u8) -> Option<u8> {
+#[curry::verified]
+pub(crate) fn simple_escape_byte(esc: u8) -> Option<u8> {
     match esc {
         b'"' => Some(b'"'),
         b'\\' => Some(b'\\'),
@@ -89,6 +89,62 @@ pub(crate) fn encode_bmp_utf8(code: u16, out: &mut [u8], len: &mut usize) -> Res
     Ok(())
 }
 
+/// Encode one supplementary Unicode scalar value (`0x10000..=0x10FFFF`) as
+/// 4 UTF-8 bytes into `out[*len..]`, updating `*len`.
+#[curry::verified]
+pub(crate) fn encode_supplementary_utf8(
+    cp: u32,
+    out: &mut [u8],
+    len: &mut usize,
+) -> Result<(), JsonError> {
+    if !(0x10000..=0x10FFFF).contains(&cp) {
+        return Err(JsonError::InvalidEscape);
+    }
+    let idx = *len;
+    let end = idx.checked_add(4).ok_or(JsonError::BufferTooSmall)?;
+    if end > out.len() {
+        return Err(JsonError::BufferTooSmall);
+    }
+    if let Some(s0) = out.get_mut(idx) {
+        *s0 = 0xF0 | ((cp >> 18) as u8);
+    }
+    if let Some(s1) = out.get_mut(idx + 1) {
+        *s1 = 0x80 | (((cp >> 12) & 0x3F) as u8);
+    }
+    if let Some(s2) = out.get_mut(idx + 2) {
+        *s2 = 0x80 | (((cp >> 6) & 0x3F) as u8);
+    }
+    if let Some(s3) = out.get_mut(idx + 3) {
+        *s3 = 0x80 | ((cp & 0x3F) as u8);
+    }
+    *len = end;
+    Ok(())
+}
+
+/// Encode one Unicode scalar value (`0x0000..=0xD7FF` or `0xE000..=0x10FFFF`)
+/// as 1-4 UTF-8 bytes into `out[*len..]`, updating `*len`.
+#[curry::verified]
+pub(crate) fn encode_scalar_utf8(
+    cp: u32,
+    out: &mut [u8],
+    len: &mut usize,
+) -> Result<(), JsonError> {
+    if cp >= 0x10000 {
+        return encode_supplementary_utf8(cp, out, len);
+    }
+    encode_bmp_utf8(cp as u16, out, len)
+}
+
+/// Validate that `input[start..end]` is valid RFC-3629 UTF-8.
+#[curry::verified]
+pub(crate) fn validate_utf8_span(input: &[u8], start: usize, end: usize) -> Result<(), JsonError> {
+    let raw = input.get(start..end).ok_or(JsonError::InvalidUtf8)?;
+    if from_utf8(raw).is_err() {
+        return Err(JsonError::InvalidUtf8);
+    }
+    Ok(())
+}
+
 #[curry::verified]
 fn finish_string_utf8(out: &[u8], len: usize, out_len: &mut usize) -> Result<(), JsonError> {
     let slice = out.get(..len).ok_or(JsonError::BufferTooSmall)?;
@@ -101,20 +157,19 @@ fn finish_string_utf8(out: &[u8], len: usize, out_len: &mut usize) -> Result<(),
 
 #[curry::verified]
 fn finish_bounded_string(
-    out: &[u8],
+    input: &[u8],
+    raw_start: usize,
+    raw_end: usize,
     len: usize,
     overflow: bool,
     out_len: &mut usize,
     out_overflow: &mut bool,
 ) -> Result<(), JsonError> {
+    validate_utf8_span(input, raw_start, raw_end)?;
     if overflow {
         *out_len = 0;
         *out_overflow = true;
         return Ok(());
-    }
-    let slice = out.get(..len).ok_or(JsonError::BufferTooSmall)?;
-    if from_utf8(slice).is_err() {
-        return Err(JsonError::InvalidUtf8);
     }
     *out_len = len;
     *out_overflow = false;
@@ -143,25 +198,29 @@ fn copy_small_bytes(src: &[u8], dst: &mut [u8], len: &mut usize) -> bool {
 
 impl<'a> JsonCursor<'a> {
     #[curry::verified]
-    fn skip_line_comment(&mut self) {
+    fn skip_line_comment(&mut self) -> Result<(), JsonError> {
         self.pos += 2;
+        let start = self.pos;
         while let Some(b) = self.peek() {
             self.pos += 1;
-            if b == b'\n' {
+            if b == b'\n' || b == b'\r' {
                 break;
             }
         }
+        validate_utf8_span(self.input, start, self.pos)
     }
 
     #[curry::verified]
     fn skip_block_comment(&mut self) -> Result<(), JsonError> {
         self.pos += 2;
+        let start = self.pos;
         while self.pos + 1 < self.input.len() {
             let b0 = self.input.get(self.pos).copied();
             let b1 = self.input.get(self.pos + 1).copied();
             if b0 == Some(b'*') && b1 == Some(b'/') {
+                let end = self.pos;
                 self.pos += 2;
-                return Ok(());
+                return validate_utf8_span(self.input, start, end);
             }
             self.pos += 1;
         }
@@ -178,7 +237,7 @@ impl<'a> JsonCursor<'a> {
             } else if b == b'/' && self.dialect == JsonDialect::Json5 {
                 let next = self.input.get(self.pos + 1).copied();
                 if next == Some(b'/') {
-                    self.skip_line_comment();
+                    self.skip_line_comment()?;
                 } else if next == Some(b'*') {
                     self.skip_block_comment()?;
                 } else {
@@ -297,6 +356,43 @@ impl<'a> JsonCursor<'a> {
     }
 
     #[curry::verified]
+    fn read_low_surrogate(&mut self) -> Result<u16, JsonError> {
+        let &b0 = self.input.get(self.pos).ok_or(JsonError::UnexpectedEof)?;
+        if b0 != b'\\' {
+            return Err(JsonError::InvalidEscape);
+        }
+        self.pos += 1;
+        let &b1 = self.input.get(self.pos).ok_or(JsonError::UnexpectedEof)?;
+        if b1 != b'u' {
+            return Err(JsonError::InvalidEscape);
+        }
+        self.pos += 1;
+        let low = self.read_hex4()?;
+        if !(0xDC00..=0xDFFF).contains(&low) {
+            return Err(JsonError::InvalidEscape);
+        }
+        Ok(low)
+    }
+
+    /// Parse `\uXXXX` (and, when `XXXX` is a high surrogate `0xD800..=0xDBFF`,
+    /// its required immediately-following `\uYYYY` low surrogate
+    /// `0xDC00..=0xDFFF`) into a valid Unicode scalar value.
+    #[curry::verified]
+    pub(crate) fn read_unicode_scalar(&mut self) -> Result<u32, JsonError> {
+        let code = self.read_hex4()?;
+        if (0xD800..=0xDBFF).contains(&code) {
+            let low = self.read_low_surrogate()?;
+            let hi = (code - 0xD800) as u32;
+            let lo = (low - 0xDC00) as u32;
+            return Ok(0x10000 + (hi << 10) + lo);
+        }
+        if (0xDC00..=0xDFFF).contains(&code) {
+            return Err(JsonError::InvalidEscape);
+        }
+        Ok(code as u32)
+    }
+
+    #[curry::verified]
     pub(crate) fn read_escape_into(
         &mut self,
         out: &mut [u8],
@@ -305,8 +401,8 @@ impl<'a> JsonCursor<'a> {
         let esc = self.peek().ok_or(JsonError::UnexpectedEof)?;
         self.pos += 1;
         if esc == b'u' {
-            let code = self.read_hex4()?;
-            return encode_bmp_utf8(code, out, len);
+            let cp = self.read_unicode_scalar()?;
+            return encode_scalar_utf8(cp, out, len);
         }
         let decoded = simple_escape_byte(esc).ok_or(JsonError::InvalidEscape)?;
         let slot = out.get_mut(*len).ok_or(JsonError::BufferTooSmall)?;
@@ -371,7 +467,8 @@ impl<'a> JsonCursor<'a> {
     /// Decode a JSON string into `out`, writing its decoded UTF-8 byte length
     /// into `*out_len`. If the decoded string exceeds `out.len()`, drains the
     /// remainder of the string so the cursor stays synchronized and sets
-    /// `*out_overflow = true`, `*out_len = 0`.
+    /// `*out_overflow = true`, `*out_len = 0`. Validates UTF-8 over the raw
+    /// string span (RFC 8259 §8.1) even on overflow.
     #[curry::verified]
     pub fn read_string_bounded(
         &mut self,
@@ -380,12 +477,22 @@ impl<'a> JsonCursor<'a> {
         out_overflow: &mut bool,
     ) -> Result<(), JsonError> {
         self.expect_byte(b'"')?;
+        let raw_start = self.pos;
         let mut len: usize = 0;
         let mut overflow = false;
         while let Some(b) = self.peek() {
-            self.pos += 1;
+            let cur_pos = self.pos;
+            self.pos = cur_pos + 1;
             if b == b'"' {
-                return finish_bounded_string(out, len, overflow, out_len, out_overflow);
+                return finish_bounded_string(
+                    self.input,
+                    raw_start,
+                    cur_pos,
+                    len,
+                    overflow,
+                    out_len,
+                    out_overflow,
+                );
             }
             if b < 0x20 {
                 return Err(JsonError::InvalidString);
@@ -406,16 +513,19 @@ impl<'a> JsonCursor<'a> {
 
     /// Validate and skip one JSON string without copying it.
     ///
-    /// Accepts valid 4-hex `\uXXXX` escapes (including UTF-16 surrogate pairs
-    /// inside skipped non-target strings) while rejecting invalid escapes and
-    /// unescaped control characters (`< 0x20`).
+    /// Validates UTF-8 over the raw string span (RFC 8259 §8.1), validates
+    /// `\uXXXX` escapes including RFC 8259 UTF-16 surrogate pairs (rejecting
+    /// unpaired high surrogates and lone low surrogates), and rejects invalid
+    /// escapes and unescaped control characters (`< 0x20`).
     #[curry::verified]
     pub fn skip_string(&mut self) -> Result<(), JsonError> {
         self.expect_byte(b'"')?;
+        let raw_start = self.pos;
         while let Some(b) = self.peek() {
-            self.pos += 1;
+            let cur_pos = self.pos;
+            self.pos = cur_pos + 1;
             if b == b'"' {
-                return Ok(());
+                return validate_utf8_span(self.input, raw_start, cur_pos);
             }
             if b < 0x20 {
                 return Err(JsonError::InvalidString);
@@ -424,7 +534,7 @@ impl<'a> JsonCursor<'a> {
                 let esc = self.peek().ok_or(JsonError::UnexpectedEof)?;
                 self.pos += 1;
                 if esc == b'u' {
-                    let _ = self.read_hex4()?;
+                    let _ = self.read_unicode_scalar()?;
                 } else if simple_escape_byte(esc).is_none() {
                     return Err(JsonError::InvalidEscape);
                 }

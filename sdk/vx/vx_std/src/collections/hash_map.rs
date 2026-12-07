@@ -17,7 +17,7 @@ use vx_alloc::alloc::AllocError;
 
 use crate::collections::key::{Key, KeyQuery, KeyRepr};
 use crate::collections::raw_bytes_map::BYTES_HEADER_SIZE;
-use crate::collections::raw_table::{HEADER_ALIGN, RawTable, compute_slot_layout};
+use crate::collections::raw_table::{HEADER_ALIGN, RawTable, compute_slot_layout, map_max_load};
 use crate::collections::raw_u64_map::U64_HEADER_SIZE;
 
 /// Fallible, `#![no_std]` hash map (`std::collections::HashMap<K, V>` analog).
@@ -26,6 +26,7 @@ use crate::collections::raw_u64_map::U64_HEADER_SIZE;
 /// non-generic verified linear-probing cores (`RawU64Map` and `RawBytesMap`),
 /// seeded via `__vx_hash_seed` with zero `BLR` comparators and zero
 /// monomorphized probe loops.
+#[curry::opaque]
 #[repr(C)]
 pub struct HashMap<K: Key, V> {
     table: RawTable,
@@ -35,6 +36,36 @@ pub struct HashMap<K: Key, V> {
 const _: () = assert!(size_of::<HashMap<u64, u64>>() == 64);
 const _: () = assert!(align_of::<HashMap<u64, u64>>() == 8);
 const _: () = assert!(size_of::<HashMap<&str, u64>>() == 64);
+const _: () = assert!(core::mem::offset_of!(HashMap<u64, u64>, table) == 0);
+
+/// Minimal RAII guard ensuring [`HashMap::clear`] marks all slots empty and
+/// frees all key buffers even if a value's `Drop` panics while unwinding,
+/// preventing double-drop / UAF on subsequent `HashMap::drop` or `catch_unwind`.
+struct ClearGuard<'a, K: Key> {
+    table: &'a mut RawTable,
+    _marker: PhantomData<K>,
+}
+
+impl<K: Key> Drop for ClearGuard<'_, K> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        K::raw_clear(self.table);
+    }
+}
+
+/// Minimal RAII guard ensuring [`HashMap::drop`] frees all key buffers and the
+/// backing bucket array even if a value's `Drop` panics while unwinding.
+struct FreeAllGuard<'a, K: Key> {
+    table: &'a mut RawTable,
+    _marker: PhantomData<K>,
+}
+
+impl<K: Key> Drop for FreeAllGuard<'_, K> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        K::raw_free_all(self.table);
+    }
+}
 
 impl<K: Key, V> HashMap<K, V> {
     /// Construct an empty [`HashMap<K, V>`] without allocating.
@@ -197,18 +228,22 @@ impl<K: Key, V> HashMap<K, V> {
     }
 
     /// Drop every live value in place using the verified `next_occupied_val_ptr` cursor.
+    ///
+    /// Callers must pair this with [`ClearGuard`] or [`FreeAllGuard`] so that
+    /// even if `V::drop` panics while unwinding, all slots are unconditionally
+    /// cleared or freed and no value can ever be double-dropped.
     #[inline(always)]
-    fn drop_values_in_place(&mut self) {
-        if needs_drop::<V>() && self.table.len > 0 {
+    fn drop_values_in_place(table: &RawTable) {
+        if needs_drop::<V>() && !table.is_empty() {
             let mut cursor: usize = 0;
             loop {
-                let vp = self.table.next_occupied_val_ptr(&mut cursor);
+                let vp = table.next_occupied_val_ptr(&mut cursor);
                 if vp.is_null() {
                     break;
                 }
                 // SAFETY: `vp` points to a live, initialized, `align_of::<V>()`-aligned
-                // `V` inside an occupied bucket, dropped once immediately prior to
-                // `raw_clear` or `raw_free_all`.
+                // `V` inside an occupied bucket, dropped once while guarded by
+                // `ClearGuard` / `FreeAllGuard`.
                 unsafe {
                     ptr::drop_in_place(vp as *mut V);
                 }
@@ -219,26 +254,28 @@ impl<K: Key, V> HashMap<K, V> {
     /// Remove and drop all entries while retaining the allocated bucket array.
     #[inline(always)]
     pub fn clear(&mut self) {
-        self.drop_values_in_place();
-        K::raw_clear(&mut self.table);
+        let guard = ClearGuard::<K> { table: &mut self.table, _marker: PhantomData };
+        Self::drop_values_in_place(guard.table);
+        drop(guard);
     }
 
     /// Return the number of live entries in the map.
     #[inline(always)]
     pub const fn len(&self) -> usize {
-        self.table.len
+        self.table.len()
     }
 
-    /// Return the current allocated bucket capacity (`0` or a power of 2 `>= 8`).
+    /// Return the number of elements the map can hold without reallocating
+    /// (matching `std::collections::HashMap::capacity`).
     #[inline(always)]
     pub const fn capacity(&self) -> usize {
-        self.table.cap
+        map_max_load(self.table.capacity())
     }
 
     /// Return `true` if the map contains no entries.
     #[inline(always)]
     pub const fn is_empty(&self) -> bool {
-        self.table.len == 0
+        self.table.is_empty()
     }
 }
 
@@ -252,7 +289,8 @@ impl<K: Key, V> Default for HashMap<K, V> {
 impl<K: Key, V> Drop for HashMap<K, V> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.drop_values_in_place();
-        K::raw_free_all(&mut self.table);
+        let guard = FreeAllGuard::<K> { table: &mut self.table, _marker: PhantomData };
+        Self::drop_values_in_place(guard.table);
+        drop(guard);
     }
 }

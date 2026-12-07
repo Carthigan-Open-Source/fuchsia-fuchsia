@@ -23,7 +23,10 @@ vx_rust_library(
         "//examples/components/routing/vx:__subpackages__",
         "//sdk/vx:__subpackages__",
     ],
-    deps = ["//sdk/vx/vx_core"],
+    deps = [
+        "//sdk/vx/curry:curry_abi",
+        "//sdk/vx/vx_core",
+    ],
 )
 
 host_rustc_test(

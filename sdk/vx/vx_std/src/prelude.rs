@@ -13,6 +13,6 @@ pub mod v1 {
     pub use crate::option::Option::{self, None, Some};
     pub use crate::result::Result::{self, Err, Ok};
     pub use crate::str::Utf8Error;
-    pub use crate::string::{String, TryFromUtf8Error};
+    pub use crate::string::{FromUtf8Error, String, TryFromUtf8Error};
     pub use crate::vec::Vec;
 }

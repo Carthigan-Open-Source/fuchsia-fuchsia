@@ -19,6 +19,7 @@ use crate::rights::Rights;
 use crate::status::Status;
 
 /// Safe constructor helpers around [`ZxProfileInfo`].
+#[curry::stable]
 #[derive(Copy, Clone)]
 #[repr(transparent)]
 pub struct ProfileInfo(pub ZxProfileInfo);

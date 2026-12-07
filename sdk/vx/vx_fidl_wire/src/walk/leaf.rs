@@ -107,13 +107,14 @@ fn check_strict_scalar_leaf(
     op: u8,
     flags: u8,
     off: usize,
-) -> bool {
-    match op {
+) -> LeafStatus {
+    let ok = match op {
         OP_STRICT_BITS => check_strict_bits(buf, tables, idx, flags, off),
         OP_STRICT_ENUM32 => check_strict_enum32(buf, tables, idx, flags, off),
         OP_STRICT_ENUM64 => check_strict_enum64(buf, tables, idx, off),
         _ => false,
-    }
+    };
+    leaf_from_bool(ok)
 }
 
 /// Validate an `OP_HANDLE` at `off`, checking presence, subtype, and rights.
@@ -124,26 +125,26 @@ fn check_handle_op(
     idx: usize,
     flags: u8,
     off: usize,
-) -> bool {
+) -> LeafStatus {
     let Some(&obj_type) = tables.get(idx + 1) else {
-        return false;
+        return LeafStatus::Invalid;
     };
     let Some(&raw_rights) = tables.get(idx + 2) else {
-        return false;
+        return LeafStatus::Invalid;
     };
     let Some(end) = off.checked_add(4) else {
-        return false;
+        return LeafStatus::Invalid;
     };
     let Some(hdr) = cur.buf.get(off..end) else {
-        return false;
+        return LeafStatus::Invalid;
     };
     let nullable = (flags & FLAG_NULLABLE) != 0;
     let Some(present) = validate_handle_presence(hdr, nullable) else {
-        return false;
+        return LeafStatus::Invalid;
     };
     if present {
         let Some(hi) = cur.handles.get(cur.next_handle) else {
-            return false;
+            return LeafStatus::Invalid;
         };
         let req_rights = if raw_rights == ZX_RIGHT_SAME_RIGHTS { 0 } else { raw_rights };
         if !validate_handle_rights(
@@ -152,11 +153,11 @@ fn check_handle_op(
             obj_type,
             req_rights,
         ) {
-            return false;
+            return LeafStatus::Invalid;
         }
         cur.next_handle += 1;
     }
-    true
+    LeafStatus::Valid
 }
 
 /// Validate an `OP_STRING` at `off`, claiming its OOL body and checking UTF-8 and padding.
@@ -168,36 +169,39 @@ fn check_string_op(
     flags: u8,
     off: usize,
     ool_depth: u32,
-) -> bool {
+) -> LeafStatus {
     let Some(&max_len) = tables.get(idx + 1) else {
-        return false;
+        return LeafStatus::Invalid;
     };
     let Some(end) = off.checked_add(16) else {
-        return false;
+        return LeafStatus::Invalid;
     };
     let Some(hdr) = cur.buf.get(off..end) else {
-        return false;
+        return LeafStatus::Invalid;
     };
     let nullable = (flags & FLAG_NULLABLE) != 0;
     let Some(count_opt) = validate_vector_header(hdr, max_len as u64, 1, nullable) else {
-        return false;
+        return LeafStatus::Invalid;
     };
     if let Some(count) = count_opt {
+        if count == 0 {
+            return LeafStatus::Valid;
+        }
         if ool_depth >= MAX_OOL_DEPTH {
-            return false;
+            return LeafStatus::Invalid;
         }
         let len = count as usize;
         let Some(start) = claim_ool_inline(cur, len) else {
-            return false;
+            return LeafStatus::Invalid;
         };
         let Some(data) = cur.buf.get(start..start + len) else {
-            return false;
+            return LeafStatus::Invalid;
         };
         if !is_valid_utf8(data) {
-            return false;
+            return LeafStatus::Invalid;
         }
     }
-    true
+    LeafStatus::Valid
 }
 
 /// Validate an `OP_TRIVIAL_VECTOR` at `off` in O(1) without pushing a stack frame.
@@ -209,36 +213,39 @@ fn check_trivial_vector_op(
     flags: u8,
     off: usize,
     ool_depth: u32,
-) -> bool {
+) -> LeafStatus {
     let Some(&max_count) = tables.get(idx + 1) else {
-        return false;
+        return LeafStatus::Invalid;
     };
     let Some(&elem_size) = tables.get(idx + 2) else {
-        return false;
+        return LeafStatus::Invalid;
     };
     let Some(end) = off.checked_add(16) else {
-        return false;
+        return LeafStatus::Invalid;
     };
     let Some(hdr) = cur.buf.get(off..end) else {
-        return false;
+        return LeafStatus::Invalid;
     };
     let nullable = (flags & FLAG_NULLABLE) != 0;
     let Some(count_opt) = validate_vector_header(hdr, max_count as u64, elem_size as u64, nullable)
     else {
-        return false;
+        return LeafStatus::Invalid;
     };
     if let Some(count) = count_opt {
+        if count == 0 {
+            return LeafStatus::Valid;
+        }
         if ool_depth >= MAX_OOL_DEPTH {
-            return false;
+            return LeafStatus::Invalid;
         }
         let Some(body_len) = (count as usize).checked_mul(elem_size as usize) else {
-            return false;
+            return LeafStatus::Invalid;
         };
         if claim_ool_inline(cur, body_len).is_none() {
-            return false;
+            return LeafStatus::Invalid;
         }
     }
-    true
+    LeafStatus::Valid
 }
 
 /// Dispatch leaf types directly via tail calls; return `LeafStatus::Compound` for compound types.
@@ -259,13 +266,11 @@ pub(crate) fn check_leaf(
     match op {
         OP_TRIVIAL => LeafStatus::Valid,
         OP_BOOL => leaf_from_bool(cur.buf.get(off).is_some_and(|&b| b <= 1)),
-        OP_HANDLE => leaf_from_bool(check_handle_op(cur, tables, idx, flags, off)),
-        OP_STRING => leaf_from_bool(check_string_op(cur, tables, idx, flags, off, ool_depth)),
-        OP_TRIVIAL_VECTOR => {
-            leaf_from_bool(check_trivial_vector_op(cur, tables, idx, flags, off, ool_depth))
-        }
+        OP_HANDLE => check_handle_op(cur, tables, idx, flags, off),
+        OP_STRING => check_string_op(cur, tables, idx, flags, off, ool_depth),
+        OP_TRIVIAL_VECTOR => check_trivial_vector_op(cur, tables, idx, flags, off, ool_depth),
         OP_STRICT_BITS | OP_STRICT_ENUM32 | OP_STRICT_ENUM64 => {
-            leaf_from_bool(check_strict_scalar_leaf(cur.buf, tables, idx, op, flags, off))
+            check_strict_scalar_leaf(cur.buf, tables, idx, op, flags, off)
         }
         _ => LeafStatus::Compound,
     }

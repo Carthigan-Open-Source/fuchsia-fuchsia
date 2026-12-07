@@ -24,7 +24,7 @@
 
 use core::mem::{align_of, offset_of, size_of};
 
-use vx_zx::{HandleRef, NullableHandle, Status};
+use vx_zx::{HandleDisposition, HandleRef, Status};
 
 use crate::Responder;
 
@@ -32,6 +32,7 @@ use crate::Responder;
 /// (`#[repr(C)]`, `24` bytes, `8`-byte aligned).
 ///
 /// `txid == 0` marks an empty / already-consumed slot ([`Self::EMPTY`]).
+#[curry::opaque]
 #[repr(C)]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct DeferredResponder {
@@ -71,6 +72,18 @@ impl DeferredResponder {
         flexible: false,
         _pad: [0; 3],
     };
+
+    /// Construct an empty [`DeferredResponder`] (`Self::EMPTY`).
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self::EMPTY
+    }
+
+    /// Reset `self` to [`Self::EMPTY`] in place without inlining its layout into callers.
+    #[curry::verified]
+    pub fn init_empty(&mut self) {
+        self.clear();
+    }
 
     /// Construct a [`DeferredResponder`] with explicit `(channel_slot, channel_gen, txid, ordinal, flexible)`.
     #[inline(always)]
@@ -156,7 +169,7 @@ impl DeferredResponder {
     }
 
     /// Reset `self` to [`Self::EMPTY`].
-    #[inline(always)]
+    #[curry::verified]
     pub fn clear(&mut self) {
         *self = Self::EMPTY;
     }
@@ -169,7 +182,7 @@ impl DeferredResponder {
             return None;
         }
         let taken = *self;
-        self.clear();
+        *self = Self::EMPTY;
         Some(taken)
     }
 
@@ -181,13 +194,14 @@ impl DeferredResponder {
     }
 
     /// Write the FIDL v2 reply header into 8-byte-aligned `buf` (body at
-    /// `buf[16..]`) and send `buf` + `handles` on `chan`.
+    /// `buf[16..]`) and send `buf` + RFC-0028 `handles` dispositions on `chan`
+    /// via `zx_channel_write_etc`.
     #[curry::verified]
     pub(crate) fn send(
         &self,
         chan: HandleRef<'_>,
         buf: &mut [u8],
-        handles: &mut [NullableHandle],
+        handles: &mut [HandleDisposition<'_>],
     ) -> Result<(), Status> {
         if !self.is_pending() {
             return Err(Status::BAD_STATE);
@@ -207,13 +221,13 @@ impl DeferredResponder {
 
     /// Single-shot Hanging-Get reply: validates `self.is_pending()`, clears
     /// `self` to [`Self::EMPTY`] before sending, and sends `buf` + `handles`
-    /// on `chan`.
+    /// on `chan` via `zx_channel_write_etc`.
     #[curry::verified]
     pub fn send_and_clear(
         &mut self,
         chan: HandleRef<'_>,
         buf: &mut [u8],
-        handles: &mut [NullableHandle],
+        handles: &mut [HandleDisposition<'_>],
     ) -> Result<(), Status> {
         if !self.is_pending() {
             return Err(Status::BAD_STATE);
@@ -234,7 +248,7 @@ impl DeferredResponder {
         gen_val: u32,
         chan: HandleRef<'_>,
         buf: &mut [u8],
-        handles: &mut [NullableHandle],
+        handles: &mut [HandleDisposition<'_>],
     ) -> Result<(), Status> {
         if !self.matches_slot(slot, gen_val) {
             *self = Self::EMPTY;
@@ -260,6 +274,6 @@ impl DeferredResponder {
 impl Default for DeferredResponder {
     #[inline(always)]
     fn default() -> Self {
-        Self::EMPTY
+        Self::empty()
     }
 }

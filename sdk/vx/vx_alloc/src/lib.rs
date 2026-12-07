@@ -33,5 +33,5 @@ pub use raw_vec::{
     RawVec, raw_vec_extend_bytes, raw_vec_free, raw_vec_next_cap, raw_vec_pop_bytes,
     raw_vec_push_bytes, raw_vec_try_grow,
 };
-pub use string::{String, TryFromUtf8Error};
+pub use string::{FromUtf8Error, String, TryFromUtf8Error};
 pub use vec::Vec;

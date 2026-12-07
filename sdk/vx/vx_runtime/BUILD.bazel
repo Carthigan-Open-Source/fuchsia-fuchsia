@@ -14,6 +14,7 @@ vx_rust_library(
     proc_macro_deps = ["//sdk/vx/curry"],
     visibility = ["//sdk/vx:__subpackages__"],
     deps = [
+        "//sdk/vx/curry:curry_abi",
         "//sdk/vx/vx_processargs",
         "//sdk/vx/vx_zx",
     ],

@@ -55,8 +55,20 @@ pub const ZX_USER_SIGNAL_ALL: ZxSignals = 0xff00_0000;
 // ============================================================================
 
 pub const ZX_WAIT_ASYNC_ONCE: u32 = 0;
+pub const ZX_WAIT_ASYNC_TIMESTAMP: u32 = 1;
+pub const ZX_WAIT_ASYNC_EDGE: u32 = 2;
+pub const ZX_WAIT_ASYNC_BOOT_TIMESTAMP: u32 = 4;
+
+pub const ZX_PORT_BIND_TO_INTERRUPT: u32 = 1 << 0;
+
 pub const ZX_PKT_TYPE_USER: u32 = 0;
 pub const ZX_PKT_TYPE_SIGNAL_ONE: u32 = 1;
+pub const ZX_PKT_TYPE_GUEST_BELL: u32 = 3;
+pub const ZX_PKT_TYPE_GUEST_MEM: u32 = 4;
+pub const ZX_PKT_TYPE_GUEST_IO: u32 = 5;
+pub const ZX_PKT_TYPE_GUEST_VCPU: u32 = 6;
+pub const ZX_PKT_TYPE_INTERRUPT: u32 = 7;
+pub const ZX_PKT_TYPE_PAGE_REQUEST: u32 = 9;
 
 // ============================================================================
 // Handle disposition operations (`zircon/types.h`)
@@ -79,7 +91,12 @@ pub const ZX_VM_CAN_MAP_SPECIFIC: zx_vm_option_t = 1 << 6;
 pub const ZX_VM_CAN_MAP_READ: zx_vm_option_t = 1 << 7;
 pub const ZX_VM_CAN_MAP_WRITE: zx_vm_option_t = 1 << 8;
 pub const ZX_VM_CAN_MAP_EXECUTE: zx_vm_option_t = 1 << 9;
+pub const ZX_VM_MAP_RANGE: zx_vm_option_t = 1 << 10;
+pub const ZX_VM_REQUIRE_NON_RESIZABLE: zx_vm_option_t = 1 << 11;
+pub const ZX_VM_ALLOW_FAULTS: zx_vm_option_t = 1 << 12;
 pub const ZX_VM_OFFSET_IS_UPPER_LIMIT: zx_vm_option_t = 1 << 13;
+pub const ZX_VM_PERM_READ_IF_XOM_UNSUPPORTED: zx_vm_option_t = 1 << 14;
+pub const ZX_VM_FAULT_BEYOND_STREAM_SIZE: zx_vm_option_t = 1 << 15;
 
 pub const ZX_VM_ALIGN_BASE: u32 = 24;
 pub const ZX_VM_ALIGN_1KB: zx_vm_option_t = 10 << ZX_VM_ALIGN_BASE;
@@ -137,6 +154,7 @@ pub const ZX_PROP_PROCESS_VDSO_BASE_ADDRESS: u32 = 6;
 pub const ZX_PROP_PROCESS_BREAK_ON_LOAD: u32 = 7;
 pub const ZX_PROP_JOB_KILL_ON_OOM: u32 = 15;
 pub const ZX_PROP_VMO_CONTENT_SIZE: u32 = 17;
+pub const ZX_PROP_STREAM_MODE_APPEND: u32 = 19;
 
 // ============================================================================
 // Resource kinds, flags & system bases (`zircon/syscalls/resource.h`)
@@ -203,12 +221,10 @@ pub const ZX_DEFAULT_VMO_RIGHTS: zx_rights_t = ZX_RIGHT_DUPLICATE
     | ZX_RIGHT_SIGNAL
     | ZX_RIGHT_WAIT;
 
-pub const ZX_DEFAULT_VMAR_RIGHTS: zx_rights_t = ZX_RIGHT_DUPLICATE
-    | ZX_RIGHT_TRANSFER
-    | ZX_RIGHT_READ
-    | ZX_RIGHT_WRITE
-    | ZX_RIGHT_MAP
-    | ZX_RIGHT_INSPECT;
+pub const ZX_DEFAULT_VMAR_RIGHTS: zx_rights_t =
+    (ZX_RIGHTS_BASIC & !ZX_RIGHT_WAIT) | ZX_RIGHT_OP_CHILDREN;
+
+const _: () = assert!(ZX_DEFAULT_VMAR_RIGHTS == 0x0020_8003);
 
 pub const ZX_DEFAULT_SYSTEM_EVENT_LOW_MEMORY_RIGHTS: zx_rights_t =
     ZX_RIGHT_WAIT | ZX_RIGHT_DUPLICATE | ZX_RIGHT_TRANSFER;
@@ -260,7 +276,47 @@ pub const ZX_CPU_SET_BITS_PER_WORD: usize = 64;
 // C-header compatibility structs (`zircon/syscalls/port.h`, `zircon/types.h`)
 // ============================================================================
 
-/// 48-byte `zx_port_packet_t` (`ZX_PKT_TYPE_SIGNAL_ONE` view; `zircon/syscalls/port.h`).
+/// 32-byte `zx_packet_user_t` payload (`ZX_PKT_TYPE_USER`; `zircon/syscalls/port.h`).
+#[curry::stable]
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union ZxPacketUser {
+    pub u64: [u64; 4],
+    pub u32: [u32; 8],
+    pub u16: [u16; 16],
+    pub c8: [u8; 32],
+}
+
+#[allow(non_camel_case_types)]
+pub type zx_packet_user_t = ZxPacketUser;
+
+const _: () = assert!(core::mem::size_of::<ZxPacketUser>() == 32);
+const _: () = assert!(core::mem::align_of::<ZxPacketUser>() == 8);
+
+/// 32-byte union payload of `zx_port_packet_t` (`zircon/syscalls/port.h`).
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union ZxPortPacketUnion {
+    pub user: ZxPacketUser,
+    pub signal: ZxPacketSignal,
+    pub guest_bell: ZxPacketGuestBell,
+    pub interrupt: ZxPacketInterrupt,
+    pub page_request: ZxPacketPageRequest,
+    pub raw: [u64; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<ZxPortPacketUnion>() == 32);
+const _: () = assert!(core::mem::align_of::<ZxPortPacketUnion>() == 8);
+
+/// 48-byte `zx_port_packet_t` (`zircon/syscalls/port.h`).
+///
+/// The 32-byte payload at offset 16 (`signal: ZxPacketSignal`) has zero padding
+/// bytes and all-bit-valid integer fields, so it is bit-for-bit layout-identical
+/// to the C `zx_port_packet_t` union (`ZxPortPacketUnion`) while preserving
+/// `#![forbid(unsafe_code)]`-compatible access for `ZX_PKT_TYPE_SIGNAL_ONE`
+/// callers. Use [`Self::from_user_u64`], [`Self::from_user_bytes`],
+/// [`Self::user_u64`], [`Self::user_bytes`], [`Self::signal_payload`], or
+/// [`Self::as_union`] to work with `ZX_PKT_TYPE_USER` and union views safely.
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct ZxPortPacket {
@@ -280,8 +336,83 @@ const _: () = assert!(core::mem::offset_of!(ZxPortPacket, pkt_type) == 8);
 const _: () = assert!(core::mem::offset_of!(ZxPortPacket, status) == 12);
 const _: () = assert!(core::mem::offset_of!(ZxPortPacket, signal) == 16);
 
+impl ZxPortPacket {
+    /// Construct a `ZX_PKT_TYPE_SIGNAL_ONE` port packet.
+    #[inline(always)]
+    pub const fn from_signal(key: u64, status: ZxStatus, signal: ZxPacketSignal) -> Self {
+        Self { key, pkt_type: ZX_PKT_TYPE_SIGNAL_ONE, status, signal }
+    }
+
+    /// Construct a `ZX_PKT_TYPE_USER` port packet from four little-endian `u64` words.
+    #[inline(always)]
+    pub const fn from_user_u64(key: u64, status: ZxStatus, words: [u64; 4]) -> Self {
+        let signal = ZxPacketSignal {
+            trigger: words[0] as u32,
+            observed: (words[0] >> 32) as u32,
+            count: words[1],
+            timestamp: words[2] as ZxTime,
+            reserved1: words[3],
+        };
+        Self { key, pkt_type: ZX_PKT_TYPE_USER, status, signal }
+    }
+
+    /// Construct a `ZX_PKT_TYPE_USER` port packet from 32 raw bytes.
+    #[inline(always)]
+    pub const fn from_user_bytes(key: u64, status: ZxStatus, bytes: [u8; 32]) -> Self {
+        let w0 = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let w1 = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        let w2 = u64::from_le_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        ]);
+        let w3 = u64::from_le_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        ]);
+        Self::from_user_u64(key, status, [w0, w1, w2, w3])
+    }
+
+    /// Return the [`ZxPacketSignal`] payload iff `self.pkt_type == ZX_PKT_TYPE_SIGNAL_ONE`.
+    #[inline(always)]
+    pub const fn signal_payload(&self) -> Option<ZxPacketSignal> {
+        if self.pkt_type == ZX_PKT_TYPE_SIGNAL_ONE { Some(self.signal) } else { None }
+    }
+
+    /// Reinterpret the 32-byte packet payload as four little-endian `u64` words
+    /// (`zx_packet_user_t::u64`).
+    #[inline(always)]
+    pub const fn user_u64(&self) -> [u64; 4] {
+        let w0 = (self.signal.trigger as u64) | ((self.signal.observed as u64) << 32);
+        [w0, self.signal.count, self.signal.timestamp as u64, self.signal.reserved1]
+    }
+
+    /// Reinterpret the 32-byte packet payload as 32 raw bytes (`zx_packet_user_t::c8`).
+    #[inline(always)]
+    pub const fn user_bytes(&self) -> [u8; 32] {
+        let words = self.user_u64();
+        let b0 = words[0].to_le_bytes();
+        let b1 = words[1].to_le_bytes();
+        let b2 = words[2].to_le_bytes();
+        let b3 = words[3].to_le_bytes();
+        [
+            b0[0], b0[1], b0[2], b0[3], b0[4], b0[5], b0[6], b0[7], b1[0], b1[1], b1[2], b1[3],
+            b1[4], b1[5], b1[6], b1[7], b2[0], b2[1], b2[2], b2[3], b2[4], b2[5], b2[6], b2[7],
+            b3[0], b3[1], b3[2], b3[3], b3[4], b3[5], b3[6], b3[7],
+        ]
+    }
+
+    /// Return the 32-byte payload as a C-ABI [`ZxPortPacketUnion`].
+    #[inline(always)]
+    pub const fn as_union(&self) -> ZxPortPacketUnion {
+        ZxPortPacketUnion { signal: self.signal }
+    }
+}
+
 /// 48-byte `zx_channel_call_args_t` (`zircon/types.h`; `zx.fidl.json` declares
 /// `ChannelCallArgs` as an opaque empty struct).
+#[curry::stable]
 #[repr(C)]
 #[allow(non_camel_case_types)]
 #[derive(Copy, Clone)]
@@ -310,6 +441,7 @@ const _: () = assert!(core::mem::offset_of!(zx_channel_call_args_t, rd_num_bytes
 const _: () = assert!(core::mem::offset_of!(zx_channel_call_args_t, rd_num_handles) == 44);
 
 /// 24-byte `zx_sched_deadline_params_t` (`zircon/syscalls/scheduler.h`).
+#[curry::stable]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct ZxSchedDeadlineParams {
@@ -328,6 +460,7 @@ const _: () = assert!(core::mem::offset_of!(ZxSchedDeadlineParams, relative_dead
 const _: () = assert!(core::mem::offset_of!(ZxSchedDeadlineParams, period) == 16);
 
 /// 64-byte `zx_cpu_set_t` (`zircon/types.h`).
+#[curry::stable]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct ZxCpuSet {
@@ -342,6 +475,7 @@ const _: () = assert!(core::mem::align_of::<ZxCpuSet>() == 8);
 const _: () = assert!(core::mem::offset_of!(ZxCpuSet, mask) == 0);
 
 /// Priority payload arm of `zx_profile_info_t`'s union (`zircon/syscalls/profile.h`).
+#[curry::stable]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct ZxProfilePriorityParams {
@@ -350,6 +484,7 @@ pub struct ZxProfilePriorityParams {
 }
 
 /// 24-byte union payload of `zx_profile_info_t` (`zircon/syscalls/profile.h`).
+#[curry::stable]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub union ZxProfileInfoUnion {
@@ -358,6 +493,7 @@ pub union ZxProfileInfoUnion {
 }
 
 /// 96-byte `zx_profile_info_t` (`zircon/syscalls/profile.h`).
+#[curry::stable]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct ZxProfileInfo {

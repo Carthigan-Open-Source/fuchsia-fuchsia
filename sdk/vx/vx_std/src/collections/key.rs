@@ -19,13 +19,18 @@ use crate::collections::raw_u64_map::RawU64Map;
 
 /// Static representation discriminant selecting the non-generic backing core
 /// for a [`Key`] type.
+#[curry::stable]
+#[repr(u8)]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum KeyRepr {
     /// Inline 64-bit integer key backed by [`RawU64Map`].
-    U64,
+    U64 = 0,
     /// Heap-owned byte-slice key backed by [`RawBytesMap`].
-    Bytes,
+    Bytes = 1,
 }
+
+const _: () = assert!(core::mem::size_of::<KeyRepr>() == 1);
+const _: () = assert!(core::mem::align_of::<KeyRepr>() == 1);
 
 impl fmt::Debug for KeyRepr {
     #[inline(always)]

@@ -164,6 +164,7 @@ enum BoolVecInner<'a> {
 
 /// Zero-copy view over a FIDL `vector<bool>` (wire bytes or `&[bool]` slice;
 /// `#[repr(C)]`, 32 bytes, 8-byte aligned).
+#[curry::opaque]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct BoolVec<'a> {
@@ -288,6 +289,8 @@ enum ScalarVecInner<'a, T: WireScalar> {
 }
 
 /// Zero-copy view over any scalar, float, enum, or bits FIDL vector.
+#[curry::opaque(generic)]
+#[repr(C)]
 #[derive(Copy, Clone)]
 pub struct ScalarVec<'a, T: WireScalar> {
     inner: ScalarVecInner<'a, T>,
@@ -424,6 +427,7 @@ enum StringVecInner<'a> {
 
 /// Zero-copy validated cursor over a FIDL `vector<string>`
 /// (`#[repr(C)]`, 64 bytes, 8-byte aligned).
+#[curry::opaque]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct StringVec<'a> {
@@ -612,6 +616,7 @@ enum OptStringVecInner<'a> {
 
 /// Zero-copy validated cursor over a FIDL `vector<string?>`
 /// (`#[repr(C)]`, 64 bytes, 8-byte aligned).
+#[curry::opaque]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct OptStringVec<'a> {

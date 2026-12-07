@@ -39,6 +39,7 @@ pub trait SynchronousProxy: Sized {
 }
 
 /// The client end of a FIDL connection.
+#[curry::stable(handle_leaf)]
 #[repr(transparent)]
 pub struct ClientEnd<T: ProtocolMarker> {
     inner: Channel,
@@ -133,6 +134,7 @@ impl<T: ProtocolMarker> TryFrom<ClientEnd<T>> for Handle {
 impl<T: ProtocolMarker> HandleBased for ClientEnd<T> {}
 
 /// The server end of a FIDL connection.
+#[curry::stable(handle_leaf)]
 #[repr(transparent)]
 pub struct ServerEnd<T: ProtocolMarker> {
     inner: Channel,

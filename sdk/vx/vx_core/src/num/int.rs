@@ -78,6 +78,68 @@ pub fn u64_from_str(s: &str) -> Result<u64, ParseIntError> {
     u64_from_str_radix(s, 10)
 }
 
+/// Accumulate negative signed radix digits from `bytes` (`2 <= radix <= 36`)
+/// into `*out`, returning `Ok(())` or `Err(ParseIntError)` without `SRET(x8)`.
+#[curry::verified]
+pub(crate) fn parse_i64_neg_digits(
+    bytes: &[u8],
+    radix: u32,
+    out: &mut i64,
+) -> Result<(), ParseIntError> {
+    let r = radix as i64;
+    let mut acc: i64 = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let Some(&b) = bytes.get(i) else {
+            return Err(ParseIntError::new(IntErrorKind::InvalidDigit));
+        };
+        let Some(digit) = digit_value(b, radix) else {
+            return Err(ParseIntError::new(IntErrorKind::InvalidDigit));
+        };
+        let Some(mul) = acc.checked_mul(r) else {
+            return Err(ParseIntError::new(IntErrorKind::NegOverflow));
+        };
+        let Some(next) = mul.checked_sub(digit as i64) else {
+            return Err(ParseIntError::new(IntErrorKind::NegOverflow));
+        };
+        acc = next;
+        i += 1;
+    }
+    *out = acc;
+    Ok(())
+}
+
+/// Accumulate non-negative signed radix digits from `bytes` (`2 <= radix <= 36`)
+/// into `*out`, returning `Ok(())` or `Err(ParseIntError)` without `SRET(x8)`.
+#[curry::verified]
+pub(crate) fn parse_i64_pos_digits(
+    bytes: &[u8],
+    radix: u32,
+    out: &mut i64,
+) -> Result<(), ParseIntError> {
+    let r = radix as i64;
+    let mut acc: i64 = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let Some(&b) = bytes.get(i) else {
+            return Err(ParseIntError::new(IntErrorKind::InvalidDigit));
+        };
+        let Some(digit) = digit_value(b, radix) else {
+            return Err(ParseIntError::new(IntErrorKind::InvalidDigit));
+        };
+        let Some(mul) = acc.checked_mul(r) else {
+            return Err(ParseIntError::new(IntErrorKind::PosOverflow));
+        };
+        let Some(next) = mul.checked_add(digit as i64) else {
+            return Err(ParseIntError::new(IntErrorKind::PosOverflow));
+        };
+        acc = next;
+        i += 1;
+    }
+    *out = acc;
+    Ok(())
+}
+
 /// Parse a signed 64-bit integer from ASCII string `src` in base `radix`
 /// (`2..=36`), matching `i64::from_str_radix` semantics (including exact
 /// `i64::MIN` handling).
@@ -101,50 +163,22 @@ pub fn i64_from_str_radix(src: &str, radix: u32) -> Result<i64, ParseIntError> {
     if bytes.is_empty() {
         return Err(ParseIntError::new(IntErrorKind::Empty));
     }
-    let (neg, mut i) = match bytes.first() {
+    let (neg, start) = match bytes.first() {
         Some(&b'-') => (true, 1usize),
         Some(&b'+') => (false, 1usize),
         _ => (false, 0usize),
     };
-    if i >= bytes.len() {
+    let Some(digits) = bytes.get(start..) else {
+        return Err(ParseIntError::new(IntErrorKind::InvalidDigit));
+    };
+    if digits.is_empty() {
         return Err(ParseIntError::new(IntErrorKind::InvalidDigit));
     }
-    let r = radix as i64;
     let mut acc: i64 = 0;
     if neg {
-        while i < bytes.len() {
-            let Some(&b) = bytes.get(i) else {
-                return Err(ParseIntError::new(IntErrorKind::InvalidDigit));
-            };
-            let Some(digit) = digit_value(b, radix) else {
-                return Err(ParseIntError::new(IntErrorKind::InvalidDigit));
-            };
-            let Some(mul) = acc.checked_mul(r) else {
-                return Err(ParseIntError::new(IntErrorKind::NegOverflow));
-            };
-            let Some(next) = mul.checked_sub(digit as i64) else {
-                return Err(ParseIntError::new(IntErrorKind::NegOverflow));
-            };
-            acc = next;
-            i += 1;
-        }
+        parse_i64_neg_digits(digits, radix, &mut acc)?;
     } else {
-        while i < bytes.len() {
-            let Some(&b) = bytes.get(i) else {
-                return Err(ParseIntError::new(IntErrorKind::InvalidDigit));
-            };
-            let Some(digit) = digit_value(b, radix) else {
-                return Err(ParseIntError::new(IntErrorKind::InvalidDigit));
-            };
-            let Some(mul) = acc.checked_mul(r) else {
-                return Err(ParseIntError::new(IntErrorKind::PosOverflow));
-            };
-            let Some(next) = mul.checked_add(digit as i64) else {
-                return Err(ParseIntError::new(IntErrorKind::PosOverflow));
-            };
-            acc = next;
-            i += 1;
-        }
+        parse_i64_pos_digits(digits, radix, &mut acc)?;
     }
     Ok(acc)
 }

@@ -14,6 +14,8 @@ pub use ::core::str::from_utf8_unchecked;
 ///
 /// Zero-sized so `Result<&str, Utf8Error>` has size 16 (returned in `x0, x1`
 /// with zero `SRET(x8)`).
+#[curry::stable]
+#[repr(C)]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct Utf8Error;
 

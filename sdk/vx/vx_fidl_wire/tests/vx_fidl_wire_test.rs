@@ -9,8 +9,10 @@ use vx_fidl_walk::{
     OP_BOOL, OP_STRING, OP_STRUCT, struct_pad_op, type_header, validate, validate_transactional,
 };
 use vx_fidl_wire::{
-    Envelope, FIDL_ALLOC_PRESENT, FIDL_HEADER_SIZE, all_zero, check_header, is_valid_utf8,
-    validate_envelope, write_header,
+    Envelope, FIDL_ALLOC_PRESENT, FIDL_DYNAMIC_FLAGS_FLEXIBLE, FIDL_DYNAMIC_FLAGS_KNOWN_MASK,
+    FIDL_DYNAMIC_FLAGS_STRICT, FIDL_HEADER_SIZE, ZX_OBJ_TYPE_NONE, ZX_RIGHT_SAME_RIGHTS, all_zero,
+    check_header, check_header_with_flags, is_valid_utf8, validate_envelope,
+    validate_handle_rights, write_header,
 };
 
 #[repr(C, align(8))]
@@ -106,4 +108,135 @@ fn walk_validates_struct_padding_and_utf8_string() {
     let mut bad_utf8 = Aligned64(msg.0);
     bad_utf8.0[40] = 0xFF;
     assert!(!validate(&tables, 3, &bad_utf8.0[16..48], &[]));
+}
+
+#[test]
+fn validate_handle_rights_handles_same_rights_and_obj_type() {
+    const ZX_OBJ_TYPE_VMO: u32 = 3;
+    const ZX_OBJ_TYPE_CHANNEL: u32 = 4;
+    const ZX_RIGHT_DUPLICATE: u32 = 0x0000_0001;
+    const ZX_RIGHT_TRANSFER: u32 = 0x0000_0002;
+    const ZX_RIGHT_READ: u32 = 0x0000_0004;
+    const ZX_RIGHT_WRITE: u32 = 0x0000_0008;
+    const RW: u32 = ZX_RIGHT_READ | ZX_RIGHT_WRITE;
+
+    // `ZX_RIGHT_SAME_RIGHTS` (`0x8000_0000`) is the FIDL IR wildcard for
+    // unconstrained handle rights and must accept any `rights` (including 0).
+    assert_eq!(ZX_RIGHT_SAME_RIGHTS, 0x8000_0000);
+    assert_eq!(vx_fidl_walk::ZX_RIGHT_SAME_RIGHTS, ZX_RIGHT_SAME_RIGHTS);
+    assert!(validate_handle_rights(0, 0, ZX_OBJ_TYPE_NONE, ZX_RIGHT_SAME_RIGHTS));
+    assert!(validate_handle_rights(
+        ZX_OBJ_TYPE_CHANNEL,
+        0,
+        ZX_OBJ_TYPE_CHANNEL,
+        ZX_RIGHT_SAME_RIGHTS,
+    ));
+    assert!(validate_handle_rights(
+        ZX_OBJ_TYPE_VMO,
+        ZX_RIGHT_READ,
+        ZX_OBJ_TYPE_VMO,
+        ZX_RIGHT_SAME_RIGHTS,
+    ));
+    assert!(validate_handle_rights(ZX_OBJ_TYPE_VMO, 0, ZX_OBJ_TYPE_NONE, ZX_RIGHT_SAME_RIGHTS,));
+    // Object type mismatch must still be rejected even with `ZX_RIGHT_SAME_RIGHTS`.
+    assert!(!validate_handle_rights(
+        ZX_OBJ_TYPE_VMO,
+        RW,
+        ZX_OBJ_TYPE_CHANNEL,
+        ZX_RIGHT_SAME_RIGHTS,
+    ));
+
+    // Concrete required rights: superset accepted, missing bit rejected.
+    assert!(validate_handle_rights(
+        ZX_OBJ_TYPE_CHANNEL,
+        RW | ZX_RIGHT_TRANSFER | ZX_RIGHT_DUPLICATE,
+        ZX_OBJ_TYPE_CHANNEL,
+        RW,
+    ));
+    assert!(validate_handle_rights(ZX_OBJ_TYPE_CHANNEL, RW, ZX_OBJ_TYPE_NONE, RW));
+    assert!(validate_handle_rights(ZX_OBJ_TYPE_CHANNEL, 0, ZX_OBJ_TYPE_CHANNEL, 0));
+    assert!(!validate_handle_rights(ZX_OBJ_TYPE_CHANNEL, ZX_RIGHT_READ, ZX_OBJ_TYPE_CHANNEL, RW));
+    assert!(!validate_handle_rights(ZX_OBJ_TYPE_CHANNEL, 0, ZX_OBJ_TYPE_CHANNEL, ZX_RIGHT_READ));
+    assert!(!validate_handle_rights(ZX_OBJ_TYPE_VMO, RW, ZX_OBJ_TYPE_CHANNEL, RW));
+
+    // Non-sentinel high bit combinations (e.g. `ZX_RIGHT_SAME_RIGHTS | ZX_RIGHT_READ`)
+    // are NOT the exact `ZX_RIGHT_SAME_RIGHTS` sentinel and require matching bits.
+    let combined = ZX_RIGHT_SAME_RIGHTS | ZX_RIGHT_READ;
+    assert!(!validate_handle_rights(
+        ZX_OBJ_TYPE_CHANNEL,
+        ZX_RIGHT_READ,
+        ZX_OBJ_TYPE_CHANNEL,
+        combined
+    ));
+    assert!(validate_handle_rights(ZX_OBJ_TYPE_CHANNEL, combined, ZX_OBJ_TYPE_CHANNEL, combined));
+}
+
+#[test]
+fn dynamic_flags_rfc0138_accepts_all_values_on_known_ordinal() {
+    assert_eq!(FIDL_DYNAMIC_FLAGS_KNOWN_MASK, FIDL_DYNAMIC_FLAGS_FLEXIBLE);
+
+    let ordinal = 0x1122_3344_5566_7788u64;
+    let mut buf = Aligned64([0u8; 64]);
+    assert!(write_header(&mut buf.0[..FIDL_HEADER_SIZE], 42, ordinal, false));
+
+    // Per RFC-0138 (`0138_handling_unknown_interactions.md:513-515`) and Fuchsia dynsuite
+    // (`CLOSED_SERVER_TEST 14`, `OPEN_SERVER_TEST 35/37/39/41/43`), on a known ordinal
+    // bindings must accept all 256 `dynamic_flags` values (both unknown lower bits 0x01..=0x7f
+    // and mismatched strictness bit 0x80).
+    for flags in 0u8..=0xff {
+        buf.0[6] = flags;
+        assert_eq!(
+            check_header(&buf.0[..FIDL_HEADER_SIZE], ordinal, true),
+            Some(42),
+            "check_header must accept dynamic_flags=0x{flags:02x} on known ordinal"
+        );
+        assert_eq!(
+            check_header_with_flags(
+                &buf.0[..FIDL_HEADER_SIZE],
+                ordinal,
+                true,
+                FIDL_DYNAMIC_FLAGS_STRICT,
+                0,
+            ),
+            Some(42),
+            "check_header_with_flags(strict) must accept dynamic_flags=0x{flags:02x}"
+        );
+        assert_eq!(
+            check_header_with_flags(
+                &buf.0[..FIDL_HEADER_SIZE],
+                ordinal,
+                true,
+                FIDL_DYNAMIC_FLAGS_FLEXIBLE,
+                0,
+            ),
+            Some(42),
+            "check_header_with_flags(flexible) must accept dynamic_flags=0x{flags:02x}"
+        );
+        assert_eq!(
+            validate_transactional(
+                &[],
+                None,
+                true,
+                false,
+                ordinal,
+                &buf.0[..FIDL_HEADER_SIZE],
+                &[],
+            ),
+            Some(42),
+            "validate_transactional(strict) must accept dynamic_flags=0x{flags:02x}"
+        );
+        assert_eq!(
+            validate_transactional(&[], None, true, true, ordinal, &buf.0[..FIDL_HEADER_SIZE], &[],),
+            Some(42),
+            "validate_transactional(flexible) must accept dynamic_flags=0x{flags:02x}"
+        );
+    }
+
+    // Wrong ordinal must still be rejected regardless of dynamic_flags.
+    buf.0[6] = FIDL_DYNAMIC_FLAGS_FLEXIBLE;
+    assert_eq!(check_header(&buf.0[..FIDL_HEADER_SIZE], ordinal ^ 1, true), None);
+    assert_eq!(
+        validate_transactional(&[], None, true, true, ordinal ^ 1, &buf.0[..FIDL_HEADER_SIZE], &[]),
+        None
+    );
 }

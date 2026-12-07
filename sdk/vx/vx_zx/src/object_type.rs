@@ -16,6 +16,7 @@ use vx_sys::{
 };
 
 /// Kernel object type identifier (`zx_obj_type_t`), mirroring `zx::ObjectType`.
+#[curry::stable]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
 pub struct ObjectType(ZxObjType);

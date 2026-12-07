@@ -24,6 +24,7 @@ use crate::raw_vec::{
 ///
 /// All generic methods are `#[inline(always)]` thin wrappers over the
 /// non-generic verified [`RawVec`] core.
+#[curry::opaque]
 #[repr(C)]
 pub struct Vec<T> {
     pub(crate) raw: RawVec,
@@ -34,6 +35,8 @@ pub struct Vec<T> {
 const _: () = assert!(size_of::<Vec<u64>>() == 24);
 const _: () = assert!(align_of::<Vec<u64>>() == 8);
 const _: () = assert!(size_of::<Option<Vec<u64>>>() == 24);
+const _: () = assert!(core::mem::offset_of!(Vec<u64>, raw) == 0);
+const _: () = assert!(core::mem::offset_of!(Vec<u64>, len) == 16);
 
 impl<T> Vec<T> {
     /// Construct a [`Vec<T>`] from its raw components inside this crate.
@@ -49,10 +52,12 @@ impl<T> Vec<T> {
     }
 
     /// Construct an empty [`Vec<T>`] with capacity reserved for at least `cap` elements.
+    ///
+    /// Performs zero heap allocations when `size_of::<T>() == 0` or `cap == 0`.
     #[inline(always)]
     pub fn try_with_capacity(cap: usize) -> Result<Self, AllocError> {
         let mut v = Self::new();
-        if cap > 0 {
+        if size_of::<T>() != 0 && cap > 0 {
             v.try_reserve(cap)?;
         }
         Ok(v)
@@ -61,8 +66,17 @@ impl<T> Vec<T> {
     /// Reserve capacity for at least `additional` more elements.
     ///
     /// On `Err(AllocError)`, existing elements and capacity remain untouched.
+    /// For zero-sized types (`size_of::<T>() == 0`), checks `len + additional`
+    /// overflow and performs zero allocations.
     #[inline(always)]
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocError> {
+        if size_of::<T>() == 0 {
+            return if self.len.checked_add(additional).is_some() {
+                Ok(())
+            } else {
+                Err(AllocError)
+            };
+        }
         // SAFETY: `self.raw` maintains the `(size_of::<T>(), align_of::<T>())`
         // invariant with `self.len <= self.raw.cap` initialized elements.
         unsafe {
@@ -73,9 +87,18 @@ impl<T> Vec<T> {
     /// Append `value` to the end of the vector, growing if needed.
     ///
     /// On `Err(AllocError)`, `value` is dropped cleanly and existing elements
-    /// remain unchanged.
+    /// remain unchanged. For zero-sized types (`size_of::<T>() == 0`),
+    /// increments `len` with zero allocations or reallocations.
     #[inline(always)]
     pub fn try_push(&mut self, value: T) -> Result<(), AllocError> {
+        if size_of::<T>() == 0 {
+            let Some(new_len) = self.len.checked_add(1) else {
+                return Err(AllocError);
+            };
+            core::mem::forget(value);
+            self.len = new_len;
+            return Ok(());
+        }
         let md = ManuallyDrop::new(value);
         // SAFETY: `&md` is stack-local (disjoint from `self.raw.ptr`) and valid
         // for `size_of::<T>()` bytes.
@@ -98,6 +121,15 @@ impl<T> Vec<T> {
     /// Remove and return the last element, or `None` if empty.
     #[inline(always)]
     pub fn pop(&mut self) -> Option<T> {
+        if size_of::<T>() == 0 {
+            if self.len == 0 {
+                return None;
+            }
+            self.len -= 1;
+            // SAFETY: `T` is zero-sized and `self.as_ptr()` is non-null and
+            // properly aligned for `T`.
+            return Some(unsafe { ptr::read(self.as_ptr()) });
+        }
         let mut out = MaybeUninit::<T>::uninit();
         // SAFETY: `out` is stack-local (disjoint from `self.raw.ptr`) and valid
         // for `size_of::<T>()` bytes.
@@ -123,10 +155,11 @@ impl<T> Vec<T> {
         self.len
     }
 
-    /// Return the current element capacity.
+    /// Return the current element capacity (`usize::MAX` for zero-sized types,
+    /// matching `alloc::vec::Vec::capacity`).
     #[inline(always)]
     pub const fn capacity(&self) -> usize {
-        self.raw.cap
+        if size_of::<T>() == 0 { usize::MAX } else { self.raw.capacity() }
     }
 
     /// Return `true` if the vector contains no elements.
@@ -138,13 +171,13 @@ impl<T> Vec<T> {
     /// Return a non-null, properly aligned const pointer to the vector's buffer.
     #[inline(always)]
     pub const fn as_ptr(&self) -> *const T {
-        self.raw.ptr.as_ptr() as *const T
+        self.raw.ptr().as_ptr() as *const T
     }
 
     /// Return a non-null, properly aligned mutable pointer to the vector's buffer.
     #[inline(always)]
     pub const fn as_mut_ptr(&mut self) -> *mut T {
-        self.raw.ptr.as_ptr() as *mut T
+        self.raw.ptr().as_ptr() as *mut T
     }
 
     /// Borrow all initialized elements as a slice.
@@ -181,15 +214,12 @@ impl<T> Vec<T> {
     pub fn clear(&mut self) {
         let old_len = self.len;
         self.len = 0;
-        if needs_drop::<T>() {
-            let base = self.as_mut_ptr();
-            let mut i: usize = 0;
-            while i < old_len {
-                // SAFETY: Each element `0..old_len` was initialized and is dropped once.
-                unsafe {
-                    ptr::drop_in_place(base.add(i));
-                }
-                i += 1;
+        if needs_drop::<T>() && old_len > 0 {
+            let elems = ptr::slice_from_raw_parts_mut(self.as_mut_ptr(), old_len);
+            // SAFETY: Each element `0..old_len` was initialized and is dropped once.
+            // `self.len` is already 0, so a panic in `T::drop` cannot double-drop.
+            unsafe {
+                ptr::drop_in_place(elems);
             }
         }
     }
@@ -258,13 +288,40 @@ impl<T: PartialEq> PartialEq for Vec<T> {
 
 impl<T: Eq> Eq for Vec<T> {}
 
+/// Minimal RAII guard ensuring [`Vec::drop`] frees the backing buffer even if
+/// an element's `Drop` implementation panics while unwinding.
+struct VecFreeGuard<'a, T> {
+    raw: &'a mut RawVec,
+    _marker: PhantomData<T>,
+}
+
+impl<T> Drop for VecFreeGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if size_of::<T>() != 0 {
+            // SAFETY: Backing storage is freed unconditionally once element drops
+            // complete (or unwind).
+            unsafe {
+                raw_vec_free(self.raw, size_of::<T>(), align_of::<T>());
+            }
+        }
+    }
+}
+
 impl<T> Drop for Vec<T> {
     #[inline(always)]
     fn drop(&mut self) {
-        self.clear();
-        // SAFETY: All initialized elements were dropped above; free backing storage.
-        unsafe {
-            raw_vec_free(&mut self.raw, size_of::<T>(), align_of::<T>());
+        let old_len = self.len;
+        self.len = 0;
+        let base = self.as_mut_ptr();
+        let _guard = VecFreeGuard::<T> { raw: &mut self.raw, _marker: PhantomData };
+        if needs_drop::<T>() && old_len > 0 {
+            let elems = ptr::slice_from_raw_parts_mut(base, old_len);
+            // SAFETY: `0..old_len` were initialized and are dropped once;
+            // `_guard` unconditionally runs `raw_vec_free` even if `T::drop` panics.
+            unsafe {
+                ptr::drop_in_place(elems);
+            }
         }
     }
 }

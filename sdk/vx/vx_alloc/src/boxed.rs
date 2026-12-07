@@ -53,6 +53,7 @@ pub unsafe fn raw_box_dealloc(ptr: *mut u8, size: usize, align: usize) {
 ///
 /// All generic methods are `#[inline(always)]` thin wrappers over the
 /// non-generic verified [`raw_box_alloc`] / [`raw_box_dealloc`] core.
+#[curry::opaque]
 #[repr(transparent)]
 pub struct Box<T> {
     ptr: NonNull<T>,
@@ -83,15 +84,21 @@ impl<T> Box<T> {
     }
 
     /// Return a raw const pointer to the boxed value.
+    ///
+    /// Associated function (matching `alloc::boxed::Box::as_ptr`) so it never
+    /// shadows `T::as_ptr` through [`Deref`] (e.g., `Box<Vec<T>>`, `Box<String>`).
     #[inline(always)]
-    pub const fn as_ptr(&self) -> *const T {
-        self.ptr.as_ptr()
+    pub const fn as_ptr(b: &Self) -> *const T {
+        b.ptr.as_ptr()
     }
 
     /// Return a raw mutable pointer to the boxed value.
+    ///
+    /// Associated function (matching `alloc::boxed::Box::as_mut_ptr`) so it
+    /// never shadows `T::as_mut_ptr` through [`DerefMut`].
     #[inline(always)]
-    pub const fn as_mut_ptr(&mut self) -> *mut T {
-        self.ptr.as_ptr()
+    pub const fn as_mut_ptr(b: &mut Self) -> *mut T {
+        b.ptr.as_ptr()
     }
 
     /// Consume the box, move the inner value out, and free its heap slot.
@@ -151,15 +158,33 @@ impl<T: PartialEq> PartialEq for Box<T> {
 
 impl<T: Eq> Eq for Box<T> {}
 
+/// Minimal RAII guard ensuring [`Box::drop`] frees the backing allocation even
+/// if `T::drop` panics while unwinding.
+struct BoxDeallocGuard<T> {
+    ptr: *mut u8,
+    _marker: PhantomData<T>,
+}
+
+impl<T> Drop for BoxDeallocGuard<T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated via `raw_box_alloc(size_of::<T>(), align_of::<T>())`
+        // and is freed once after `T` has been dropped (including on unwind).
+        unsafe {
+            raw_box_dealloc(self.ptr, size_of::<T>(), align_of::<T>());
+        }
+    }
+}
+
 impl<T> Drop for Box<T> {
     #[inline(always)]
     fn drop(&mut self) {
         let ptr = self.ptr.as_ptr();
-        // SAFETY: `ptr` points to an initialized `T` being dropped exactly once,
-        // and was allocated via `raw_box_alloc(size_of::<T>(), align_of::<T>())`.
+        let _guard = BoxDeallocGuard::<T> { ptr: ptr as *mut u8, _marker: PhantomData };
+        // SAFETY: `ptr` points to an initialized `T` being dropped exactly once;
+        // `_guard` unconditionally runs `raw_box_dealloc` even if `T::drop` panics.
         unsafe {
             ptr::drop_in_place(ptr);
-            raw_box_dealloc(ptr as *mut u8, size_of::<T>(), align_of::<T>());
         }
     }
 }

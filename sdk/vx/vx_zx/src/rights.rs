@@ -19,6 +19,7 @@ use vx_sys::{
 use crate::bitflags::impl_bitflags;
 
 /// Rights associated with a Zircon handle (`zx_rights_t`), mirroring `zx::Rights`.
+#[curry::stable]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
 pub struct Rights(ZxRights);

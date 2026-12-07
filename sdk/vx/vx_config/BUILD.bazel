@@ -20,6 +20,7 @@ vx_rust_library(
         "//sdk/vx:__subpackages__",
     ],
     deps = [
+        "//sdk/vx/curry:curry_abi",
         "//sdk/vx/vx_core",
         "//sdk/vx/vx_fidl_wire:vx_fidl_persist",
         "//sdk/vx/vx_runtime",

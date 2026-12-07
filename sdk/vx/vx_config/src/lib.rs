@@ -40,6 +40,13 @@ pub const SHA256_CHECKSUM_LEN: usize = 32;
 /// Maximum supported schema checksum byte length (`64` bytes, bounded stack).
 pub(crate) const MAX_CHECKSUM_LEN: usize = 64;
 
+/// 8-byte-aligned stack scratch buffer for [`write_persist_header`].
+#[repr(C, align(8))]
+struct AlignedPersistHdr([u8; FIDL_PERSIST_HEADER_SIZE]);
+
+const _: () = assert!(core::mem::size_of::<AlignedPersistHdr>() == FIDL_PERSIST_HEADER_SIZE);
+const _: () = assert!(core::mem::align_of::<AlignedPersistHdr>() == 8);
+
 /// Take ownership of the component's `PA_VMO_COMPONENT_CONFIG` startup [`Vmo`]
 /// from the active runtime context (one-shot move semantics).
 #[curry::verified]
@@ -138,8 +145,15 @@ pub(crate) fn load_persisted_from_bytes(
 }
 
 /// Read the leading `[checksum_len: u16 LE][checksum]` prefix directly from
-/// `vmo` and verify it against `expected_checksum`, returning the byte offset
+/// `vmo` and verify it against `expected_checksum`, then confirm `content_size`
+/// includes the 8-byte RFC-0120 persist header, returning the byte offset
 /// where the RFC-0120 persisted payload begins (`2 + expected_checksum.len()`).
+///
+/// Error precedence matches upstream Fuchsia's `config_client` and
+/// [`load_persisted_from_bytes_into`]: `content_size < 2` (`TooShort`),
+/// `content_size < 2 + clen` (`TooShort`), `clen != expected_checksum.len()`
+/// (`ChecksumMismatch`), checksum byte comparison (`ChecksumMismatch`), and
+/// only then `content_size < 2 + clen + 8` (`TooShort`).
 #[curry::verified]
 fn verify_vmo_checksum(
     vmo: &Vmo,
@@ -149,26 +163,32 @@ fn verify_vmo_checksum(
     if expected_checksum.len() > MAX_CHECKSUM_LEN {
         return Err(ConfigError::BufferTooSmall);
     }
-    let prefix_len = CHECKSUM_LEN_FIELD_BYTES + expected_checksum.len();
-    if content_size < prefix_len + FIDL_PERSIST_HEADER_SIZE {
+    if content_size < CHECKSUM_LEN_FIELD_BYTES {
         return Err(ConfigError::TooShort);
     }
+    let prefix_len = CHECKSUM_LEN_FIELD_BYTES + expected_checksum.len();
+    let read_len = content_size.min(prefix_len);
     let mut hdr_buf = [0u8; CHECKSUM_LEN_FIELD_BYTES + MAX_CHECKSUM_LEN];
-    let Some(prefix_slice) = hdr_buf.get_mut(..prefix_len) else {
+    let Some(prefix_slice) = hdr_buf.get_mut(..read_len) else {
         return Err(ConfigError::BufferTooSmall);
     };
     vmo.read(prefix_slice, 0).map_err(|_| ConfigError::VmoReadFailed)?;
-    if let Some(clen_u16) = read_u16_le(prefix_slice, 0) {
-        let clen = clen_u16 as usize;
-        if clen != expected_checksum.len() {
-            return if CHECKSUM_LEN_FIELD_BYTES + clen > content_size {
-                Err(ConfigError::TooShort)
-            } else {
-                Err(ConfigError::ChecksumMismatch)
-            };
-        }
+    let Some(clen_u16) = read_u16_le(prefix_slice, 0) else {
+        return Err(ConfigError::TooShort);
+    };
+    let clen = clen_u16 as usize;
+    let payload_off = CHECKSUM_LEN_FIELD_BYTES + clen;
+    if content_size < payload_off {
+        return Err(ConfigError::TooShort);
     }
-    strip_checksum_offset(prefix_slice, expected_checksum)
+    if clen != expected_checksum.len() {
+        return Err(ConfigError::ChecksumMismatch);
+    }
+    let off = strip_checksum_offset(prefix_slice, expected_checksum)?;
+    if content_size < (off as usize) + FIDL_PERSIST_HEADER_SIZE {
+        return Err(ConfigError::TooShort);
+    }
+    Ok(off)
 }
 
 /// Verified core of [`read_config_vmo_into`]: reads and verifies `vmo` into
@@ -238,8 +258,8 @@ pub(crate) fn encode_config_frame_into(
     if out.len() < total {
         return Err(ConfigError::BufferTooSmall);
     }
-    let mut persist_hdr = [0u8; FIDL_PERSIST_HEADER_SIZE];
-    if write_persist_header(&mut persist_hdr).is_err() {
+    let mut persist_hdr = AlignedPersistHdr([0u8; FIDL_PERSIST_HEADER_SIZE]);
+    if write_persist_header(&mut persist_hdr.0).is_err() {
         return Err(ConfigError::InvalidPersistHeader);
     }
     if let Some(len_dst) = out.get_mut(..CHECKSUM_LEN_FIELD_BYTES) {
@@ -249,7 +269,7 @@ pub(crate) fn encode_config_frame_into(
         cs_dst.copy_from_slice(checksum);
     }
     if let Some(ph_dst) = out.get_mut(hdr_off..body_off) {
-        ph_dst.copy_from_slice(&persist_hdr);
+        ph_dst.copy_from_slice(&persist_hdr.0);
     }
     if let Some(b_dst) = out.get_mut(body_off..total) {
         b_dst.copy_from_slice(fidl_body);

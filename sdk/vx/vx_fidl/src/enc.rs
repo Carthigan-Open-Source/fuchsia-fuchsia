@@ -6,7 +6,7 @@
 //! (`#![forbid(unsafe_code)]`).
 //!
 //! Replaces the per-crate duplicated wire-write and vector-write helpers from
-//! `//tools/fidlgen_curry/EmitCodecRuntime.lean` with a single set of small,
+//! `//tools/vx/fidlgen_curry/EmitCodecRuntime.lean` with a single set of small,
 //! heap-free, panic-free, verified (`<= 60` AArch64 instructions) SDK functions.
 
 #![forbid(unsafe_code)]
@@ -18,7 +18,7 @@ use vx_fidl_wire::{
     FIDL_HANDLE_PRESENT, FIDL_HEADER_SIZE, FIDL_MAX_VECTOR_COUNT, FIDL_VECTOR_HEADER_SIZE,
 };
 use vx_types::ZX_CHANNEL_MAX_MSG_BYTES;
-use vx_zx::{NullableHandle, Status};
+use vx_zx::{HandleDisposition, NullableHandle, ObjectType, Rights, Status};
 
 use crate::view::WireScalar;
 
@@ -316,6 +316,40 @@ pub fn write_handle(
         return Err(Status::BUFFER_TOO_SMALL);
     }
     *slot = handle;
+    *hcount = idx + 1;
+    Ok(())
+}
+
+/// Write a 4-byte handle presence indicator at `off` and, if `handle` is valid,
+/// store a `ZX_HANDLE_OP_MOVE` [`HandleDisposition`] carrying RFC-0028 target
+/// `(object_type, rights)` in `handles[*hcount]` and increment `*hcount`.
+///
+/// On error, `handle` is dropped cleanly (RAII-closed) and `*hcount` is unchanged.
+#[curry::verified]
+pub fn write_handle_disposition(
+    buf: &mut [u8],
+    off: usize,
+    handles: &mut [HandleDisposition<'static>],
+    hcount: &mut usize,
+    handle: NullableHandle,
+    object_type: ObjectType,
+    rights: Rights,
+) -> Result<(), Status> {
+    if handle.is_invalid() {
+        return if write_u32(buf, off, FIDL_HANDLE_ABSENT) {
+            Ok(())
+        } else {
+            Err(Status::BUFFER_TOO_SMALL)
+        };
+    }
+    let idx = *hcount;
+    let Some(slot) = handles.get_mut(idx) else {
+        return Err(Status::OUT_OF_RANGE);
+    };
+    if !write_u32(buf, off, FIDL_HANDLE_PRESENT) {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+    *slot = HandleDisposition::move_handle(handle, object_type, rights);
     *hcount = idx + 1;
     Ok(())
 }
@@ -671,6 +705,7 @@ pub fn write_vec<T: WireScalar>(
 
 /// Safe, bounds-checked FIDL v2 encoding cursor (`#[repr(C)]`, 48 bytes,
 /// `8`-byte aligned), mirroring [`crate::view::DecodeCursor`].
+#[curry::opaque]
 #[repr(C)]
 pub struct EncodeCursor<'a> {
     buf: &'a mut [u8],
@@ -692,7 +727,7 @@ impl<'a> EncodeCursor<'a> {
     ///
     /// Returns `None` if `buf` or `inline_end` is not 8-byte aligned or
     /// `inline_end > buf.len()`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn new(
         buf: &'a mut [u8],
         handles: &'a mut [NullableHandle],
@@ -708,61 +743,61 @@ impl<'a> EncodeCursor<'a> {
     }
 
     /// Current out-of-line byte offset (total encoded byte count so far).
-    #[inline(always)]
+    #[curry::verified]
     pub const fn bytes_written(&self) -> usize {
         self.ool
     }
 
     /// Number of handles written so far.
-    #[inline(always)]
+    #[curry::verified]
     pub const fn handles_written(&self) -> usize {
         self.hcount
     }
 
     /// Write the 16-byte transactional header at offset 0.
-    #[inline(always)]
+    #[curry::verified]
     pub fn write_header(&mut self, txid: u32, ordinal: u64, flexible: bool) -> Result<(), Status> {
         write_header(self.buf, txid, ordinal, flexible)
     }
 
     /// Write a `u8` at `off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn write_u8(&mut self, off: usize, val: u8) -> bool {
         write_u8(self.buf, off, val)
     }
 
     /// Write a little-endian `u16` at `off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn write_u16(&mut self, off: usize, val: u16) -> bool {
         write_u16(self.buf, off, val)
     }
 
     /// Write a little-endian `u32` at `off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn write_u32(&mut self, off: usize, val: u32) -> bool {
         write_u32(self.buf, off, val)
     }
 
     /// Write a little-endian `u64` at `off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn write_u64(&mut self, off: usize, val: u64) -> bool {
         write_u64(self.buf, off, val)
     }
 
     /// Write a canonical `bool` at `off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn write_bool(&mut self, off: usize, val: bool) -> bool {
         write_bool(self.buf, off, val)
     }
 
     /// Encode a `string` whose 16-byte header sits at `hdr_off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn write_str(&mut self, hdr_off: usize, s: &str, max_len: usize) -> Result<(), Status> {
         write_str(self.buf, hdr_off, &mut self.ool, s, max_len)
     }
 
     /// Encode a `vector<uint8>` whose 16-byte header sits at `hdr_off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn write_u8_vec(
         &mut self,
         hdr_off: usize,
@@ -784,7 +819,7 @@ impl<'a> EncodeCursor<'a> {
     }
 
     /// Encode a `vector<bool>` whose 16-byte header sits at `hdr_off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn write_bool_vec(
         &mut self,
         hdr_off: usize,
@@ -795,7 +830,7 @@ impl<'a> EncodeCursor<'a> {
     }
 
     /// Encode a `vector<string>` whose 16-byte header sits at `hdr_off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn write_str_vec(
         &mut self,
         hdr_off: usize,
@@ -807,7 +842,7 @@ impl<'a> EncodeCursor<'a> {
     }
 
     /// Encode a `vector<string?>` whose 16-byte header sits at `hdr_off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn write_opt_str_vec(
         &mut self,
         hdr_off: usize,
@@ -819,13 +854,13 @@ impl<'a> EncodeCursor<'a> {
     }
 
     /// Write a handle presence marker at `off` and push `handle` if valid.
-    #[inline(always)]
+    #[curry::verified]
     pub fn write_handle(&mut self, off: usize, handle: NullableHandle) -> Result<(), Status> {
         write_handle(self.buf, off, self.handles, &mut self.hcount, handle)
     }
 
     /// Finish encoding and return `(bytes_written, handles_written)`.
-    #[inline(always)]
+    #[curry::verified]
     pub const fn finish(self) -> (usize, usize) {
         (self.ool, self.hcount)
     }

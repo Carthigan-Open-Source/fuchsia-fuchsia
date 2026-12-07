@@ -33,10 +33,13 @@ pub use endpoints::{
     ClientEnd, DiscoverableProtocolMarker, ProtocolMarker, ServerEnd, SynchronousProxy,
     create_endpoints, create_sync_proxy,
 };
-pub use vx_zx::{Channel, Handle, HandleInfo, HandleRef, NullableHandle, Status};
+pub use vx_zx::{
+    Channel, Handle, HandleDisposition, HandleInfo, HandleRef, NullableHandle, Status,
+};
 
 /// 8-byte-aligned fixed-capacity scratch buffer for zero-`unsafe` FIDL
 /// encoding, decoding, and RFC-0120 persistence.
+#[curry::stable(generic)]
 #[repr(C, align(8))]
 pub struct AlignedBuf<const N: usize> {
     bytes: MaybeUninit<[u8; N]>,
@@ -82,6 +85,25 @@ impl<const N: usize> AlignedBuf<N> {
     }
 }
 
+/// RFC-0138 protocol openness qualifier governing server-side handling of
+/// unrecognized method ordinals.
+#[curry::stable]
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum ProtocolOpenness {
+    /// Closed protocol: every unrecognized ordinal tears down the channel.
+    Closed = 0,
+    /// Ajar protocol: unrecognized flexible one-way requests are accepted
+    /// (with attached handles closed); unrecognized strict or two-way requests
+    /// tear down the channel.
+    Ajar = 1,
+    /// Open protocol: unrecognized flexible one-way requests are accepted;
+    /// unrecognized flexible two-way requests receive an automatic 32-byte
+    /// RFC-0138 `FrameworkErr::UnknownMethod` (`-2i32`) reply; unrecognized
+    /// strict requests tear down the channel.
+    Open = 2,
+}
+
 /// Compile-time metadata, stack receive storage, and request decoder for a
 /// generated FIDL server protocol.
 ///
@@ -93,6 +115,17 @@ pub trait FidlProtocol {
     /// Discoverable protocol name (without `"svc/"` prefix), e.g.
     /// `"fuchsia.examples.Echo"`.
     const PROTOCOL_NAME: &'static str;
+
+    /// RFC-0138 protocol openness (`Closed` by default).
+    const OPENNESS: ProtocolOpenness = ProtocolOpenness::Closed;
+
+    /// Relocation-free `.rodata` RFC-0138 openness & known-request-ordinal table.
+    ///
+    /// Format: `[openness_tag, count, ord_0, ..., ord_{count-1}]` where
+    /// `openness_tag` is `ProtocolOpenness as u64` (`0` = Closed, `1` = Ajar,
+    /// `2` = Open) and `count == OPENNESS_TABLE.len() - 2`. Contains pure `u64`
+    /// words (zero internal pointers -> zero `.data.rel.ro` / `.rela.dyn`).
+    const OPENNESS_TABLE: &'static [u64] = &[0, 0];
 
     /// Maximum incoming request message size in bytes (8-byte aligned).
     const MAX_MSG_BYTES: usize;
@@ -155,11 +188,19 @@ pub trait FidlProtocol {
 }
 
 /// Server responder bound to a `(channel, txid, ordinal)` two-way FIDL transaction.
+#[curry::stable]
+#[repr(C)]
 pub struct Responder<'a> {
+    pub ordinal: u64,
     pub chan: HandleRef<'a>,
     pub txid: u32,
-    pub ordinal: u64,
 }
+
+const _: () = assert!(core::mem::size_of::<Responder<'_>>() == 16);
+const _: () = assert!(core::mem::align_of::<Responder<'_>>() == 8);
+const _: () = assert!(core::mem::offset_of!(Responder<'_>, ordinal) == 0);
+const _: () = assert!(core::mem::offset_of!(Responder<'_>, chan) == 8);
+const _: () = assert!(core::mem::offset_of!(Responder<'_>, txid) == 12);
 
 impl<'a> Responder<'a> {
     /// Construct a `Responder` for a validated two-way request.
@@ -175,13 +216,14 @@ impl<'a> Responder<'a> {
     }
 
     /// Write the transactional header for `self` into 8-byte-aligned `buf`
-    /// (body at `buf[16..]`) and send `buf` and `handles` on `self.chan`.
+    /// (body at `buf[16..]`) and send `buf` and RFC-0028 `handles` dispositions
+    /// on `self.chan` via `zx_channel_write_etc`.
     #[curry::verified]
     pub fn send(
         &self,
         flexible: bool,
         buf: &mut [u8],
-        handles: &mut [NullableHandle],
+        handles: &mut [HandleDisposition<'_>],
     ) -> Result<(), Status> {
         if ((buf.as_ptr() as usize) & 7) != 0 {
             return Err(Status::INVALID_ARGS);
@@ -199,14 +241,19 @@ impl<'a> Responder<'a> {
         }
         // SAFETY: `self.chan` is a borrowed live channel handle valid for the call.
         let chan = unsafe { Channel::from_handle_ref(self.chan.as_handle_ref()) };
-        chan.write(buf, handles)
+        chan.write_etc(buf, handles)
     }
 }
 
 /// Server event sender bound to a protocol channel (`txid = 0` per FIDL v2).
+#[curry::stable]
+#[repr(transparent)]
 pub struct EventSender<'a> {
     pub chan: HandleRef<'a>,
 }
+
+const _: () = assert!(core::mem::size_of::<EventSender<'_>>() == 4);
+const _: () = assert!(core::mem::align_of::<EventSender<'_>>() == 4);
 
 impl<'a> EventSender<'a> {
     /// Construct an `EventSender` for `chan`.
@@ -222,14 +269,15 @@ impl<'a> EventSender<'a> {
     }
 
     /// Write a canonical FIDL v2 event header (`txid = 0`, `ordinal`) into
-    /// 8-byte-aligned `buf` (body at `buf[16..]`) and send `buf` and `handles`.
+    /// 8-byte-aligned `buf` (body at `buf[16..]`) and send `buf` and RFC-0028
+    /// `handles` dispositions via `zx_channel_write_etc`.
     #[curry::verified]
     pub fn send(
         &self,
         ordinal: u64,
         flexible: bool,
         buf: &mut [u8],
-        handles: &mut [NullableHandle],
+        handles: &mut [HandleDisposition<'_>],
     ) -> Result<(), Status> {
         Responder::new(self.chan.as_handle_ref(), 0, ordinal).send(flexible, buf, handles)
     }

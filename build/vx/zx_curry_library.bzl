@@ -59,6 +59,9 @@ VX_SYSCALLS = [
     "zx_system_get_event",
     "zx_profile_create",
     "zx_object_set_profile",
+    "zx_port_cancel",
+    "zx_clock_get_boot",
+    "zx_port_cancel_key",
 ]
 
 def _zxgen_curry_gen_impl(ctx):

@@ -12,7 +12,7 @@ use core::ops::Deref;
 
 use vx_sys::{
     ZX_HANDLE_INVALID, ZX_HANDLE_OP_DUPLICATE, ZX_HANDLE_OP_MOVE, ZxHandle, ZxHandleDisposition,
-    ZxHandleInfo, ZxHandleOp, ZxSignals, ZxTime, zx_handle_close, zx_handle_duplicate,
+    ZxHandleInfo, ZxHandleOp, ZxSignals, ZxStatus, ZxTime, zx_handle_close, zx_handle_duplicate,
     zx_handle_replace, zx_object_get_property, zx_object_set_property, zx_object_signal,
     zx_object_signal_peer, zx_object_wait_async, zx_object_wait_one,
 };
@@ -27,11 +27,53 @@ use crate::status::Status;
 // Handle (non-zero owned handle)
 // ---------------------------------------------------------------------------
 
+/// Outcome of [`Handle::wait_one_observed`] and [`AsHandleRef::wait_one_observed`],
+/// preserving kernel-populated `observed` signals on [`Status::TIMED_OUT`] and
+/// [`Status::CANCELED`], mirroring upstream `zx::WaitResult`.
+#[curry::stable]
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum WaitResult {
+    /// One or more requested signals were observed (`ZX_OK`).
+    Ok(Signals),
+    /// Deadline expired before any requested signal became active (`ZX_ERR_TIMED_OUT`),
+    /// carrying the signals observed at timeout.
+    TimedOut(Signals),
+    /// Handle was closed while waiting (`ZX_ERR_CANCELED`), carrying the signals
+    /// observed at cancellation (including `ZX_SIGNAL_HANDLE_CLOSED`).
+    Canceled(Signals),
+    /// Any other Zircon error status (e.g., `BAD_HANDLE`, `ACCESS_DENIED`).
+    Err(Status),
+}
+
+impl WaitResult {
+    /// Convert into `Result<Signals, Status>`, discarding `observed` on timeout/cancel.
+    #[inline(always)]
+    pub const fn to_result(self) -> Result<Signals, Status> {
+        match self {
+            Self::Ok(s) => Ok(s),
+            Self::TimedOut(_) => Err(Status::TIMED_OUT),
+            Self::Canceled(_) => Err(Status::CANCELED),
+            Self::Err(e) => Err(e),
+        }
+    }
+
+    /// Return the observed signals when reported (`Ok`, `TimedOut`, or `Canceled`).
+    #[inline(always)]
+    pub const fn observed(self) -> Option<Signals> {
+        match self {
+            Self::Ok(s) | Self::TimedOut(s) | Self::Canceled(s) => Some(s),
+            Self::Err(_) => None,
+        }
+    }
+}
+
 /// Owned, guaranteed non-zero Zircon handle (`zx_handle_t != ZX_HANDLE_INVALID`).
 ///
 /// Mirrors upstream `zx::Handle`: `Option<Handle>` has the exact 4-byte
 /// `ZxHandle` niche ABI (`None == 0 == ZX_HANDLE_INVALID`), and `Drop` closes
 /// unconditionally via `zx_handle_close` with zero branch overhead.
+#[curry::stable(handle_leaf)]
 #[repr(transparent)]
 pub struct Handle(NonZeroU32);
 
@@ -118,9 +160,11 @@ impl Handle {
         }
     }
 
-    /// Synchronously wait for `signals` until `deadline` via `zx_object_wait_one`.
+    /// Synchronously wait for `signals` until `deadline` via `zx_object_wait_one`,
+    /// preserving kernel-populated `observed` signals on [`Status::TIMED_OUT`]
+    /// and [`Status::CANCELED`].
     #[inline(always)]
-    pub fn wait_one(&self, signals: Signals, deadline: ZxTime) -> Result<Signals, Status> {
+    pub fn wait_one_observed(&self, signals: Signals, deadline: ZxTime) -> WaitResult {
         let mut observed: ZxSignals = 0;
         // SAFETY: `self.0` is an owned live handle and `observed` is a valid writable out-pointer.
         let st = unsafe {
@@ -131,8 +175,19 @@ impl Handle {
                 &mut observed as *mut ZxSignals,
             )
         };
-        Status::ok(st)?;
-        Ok(Signals::from_bits_retain(observed))
+        let obs = Signals::from_bits_retain(observed);
+        match Status::ok(st) {
+            Ok(()) => WaitResult::Ok(obs),
+            Err(Status::TIMED_OUT) => WaitResult::TimedOut(obs),
+            Err(Status::CANCELED) => WaitResult::Canceled(obs),
+            Err(e) => WaitResult::Err(e),
+        }
+    }
+
+    /// Synchronously wait for `signals` until `deadline` via `zx_object_wait_one`.
+    #[inline(always)]
+    pub fn wait_one(&self, signals: Signals, deadline: ZxTime) -> Result<Signals, Status> {
+        self.wait_one_observed(signals, deadline).to_result()
     }
 
     /// Register an asynchronous wait on `port` via `zx_object_wait_async`.
@@ -179,6 +234,7 @@ impl AsHandleRef for Handle {
 ///
 /// Shares the exact 4-byte `ZxHandle` ABI (`None == 0 == ZX_HANDLE_INVALID`)
 /// and closes the underlying handle on `Drop` iff valid (`Some`).
+#[curry::stable(handle_leaf)]
 #[repr(transparent)]
 pub struct NullableHandle(Option<Handle>);
 
@@ -251,17 +307,16 @@ impl NullableHandle {
 
     /// Replace this handle with an equivalent handle having `rights` via
     /// `zx_handle_replace`, consuming `self` unconditionally.
+    ///
+    /// Mirrors upstream `zx::NullableHandle::replace_handle`: replacing an
+    /// invalid handle (`ZX_HANDLE_INVALID`) returns `Ok(NullableHandle::invalid())`
+    /// without invoking `zx_handle_replace`.
     #[inline(always)]
     pub fn replace(self, rights: Rights) -> Result<Self, Status> {
-        let raw = self.into_raw();
-        let mut out: ZxHandle = ZX_HANDLE_INVALID;
-        // SAFETY: `raw` is either a valid owned handle (unconditionally consumed by
-        // `zx_handle_replace` on both success and failure) or `ZX_HANDLE_INVALID` (rejected
-        // by Zircon), and `out` is a valid writable out-pointer.
-        let st = unsafe { zx_handle_replace(raw, rights.bits(), &mut out as *mut ZxHandle) };
-        Status::ok(st)?;
-        // SAFETY: `zx_handle_replace` returned `ZX_OK`, transferring sole ownership of `out`.
-        Ok(unsafe { Self::from_raw(out) })
+        match self.0 {
+            Some(inner) => inner.replace(rights).map(|h| Self(Some(h))),
+            None => Ok(Self(None)),
+        }
     }
 }
 
@@ -318,6 +373,7 @@ impl HandleBased for NullableHandle {}
 
 /// Borrowed view of a Zircon handle value valid for lifetime `'a` that never
 /// closes the underlying handle on `Drop`, mirroring `zx::Unowned`.
+#[curry::stable(generic)]
 #[repr(transparent)]
 pub struct Unowned<'a, T> {
     inner: ManuallyDrop<T>,
@@ -331,7 +387,7 @@ const _: () = assert!(
     core::mem::align_of::<Unowned<'static, NullableHandle>>() == core::mem::align_of::<ZxHandle>()
 );
 
-impl<T> Deref for Unowned<'_, T> {
+impl<T: ::curry_abi::StableLayout> Deref for Unowned<'_, T> {
     type Target = T;
 
     #[inline(always)]
@@ -340,7 +396,7 @@ impl<T> Deref for Unowned<'_, T> {
     }
 }
 
-impl<'a, T: HandleBased> Unowned<'a, T> {
+impl<'a, T: HandleBased + ::curry_abi::StableLayout> Unowned<'a, T> {
     /// Construct an [`Unowned`] handle wrapper from a raw `ZxHandle`.
     ///
     /// # Safety
@@ -367,7 +423,7 @@ impl<'a, T: HandleBased> Unowned<'a, T> {
     }
 }
 
-impl<T: AsHandleRef> AsHandleRef for Unowned<'_, T> {
+impl<T: AsHandleRef + ::curry_abi::StableLayout> AsHandleRef for Unowned<'_, T> {
     #[inline(always)]
     fn as_handle_ref(&self) -> HandleRef<'_> {
         self.inner.as_handle_ref()
@@ -430,9 +486,11 @@ pub trait AsHandleRef {
         self.as_handle_ref().duplicate(rights)
     }
 
-    /// Synchronously wait for `signals` until `deadline` via `zx_object_wait_one`.
+    /// Synchronously wait for `signals` until `deadline` via `zx_object_wait_one`,
+    /// preserving kernel-populated `observed` signals on [`Status::TIMED_OUT`]
+    /// and [`Status::CANCELED`].
     #[inline(always)]
-    fn wait_one(&self, signals: Signals, deadline: ZxTime) -> Result<Signals, Status> {
+    fn wait_one_observed(&self, signals: Signals, deadline: ZxTime) -> WaitResult {
         let mut observed: ZxSignals = 0;
         // SAFETY: `self.raw_handle()` is borrowed for the call and `observed` is a valid out-pointer.
         let st = unsafe {
@@ -443,8 +501,19 @@ pub trait AsHandleRef {
                 &mut observed as *mut ZxSignals,
             )
         };
-        Status::ok(st)?;
-        Ok(Signals::from_bits_retain(observed))
+        let obs = Signals::from_bits_retain(observed);
+        match Status::ok(st) {
+            Ok(()) => WaitResult::Ok(obs),
+            Err(Status::TIMED_OUT) => WaitResult::TimedOut(obs),
+            Err(Status::CANCELED) => WaitResult::Canceled(obs),
+            Err(e) => WaitResult::Err(e),
+        }
+    }
+
+    /// Synchronously wait for `signals` until `deadline` via `zx_object_wait_one`.
+    #[inline(always)]
+    fn wait_one(&self, signals: Signals, deadline: ZxTime) -> Result<Signals, Status> {
+        self.wait_one_observed(signals, deadline).to_result()
     }
 
     /// Register an asynchronous wait on `port` via `zx_object_wait_async`.
@@ -557,12 +626,20 @@ pub trait Peered: AsHandleRef {
 
 /// Handle transfer operation in a [`HandleDisposition`], layout-identical to
 /// the leading `(operation, handle)` pair of [`ZxHandleDisposition`].
+#[curry::opaque(align = 4)]
 #[repr(C, u32)]
 pub enum HandleOp<'a> {
     /// Transfer ownership of the handle (`ZX_HANDLE_OP_MOVE`).
     Move(NullableHandle) = ZX_HANDLE_OP_MOVE,
     /// Duplicate the borrowed handle (`ZX_HANDLE_OP_DUPLICATE`).
     Duplicate(HandleRef<'a>) = ZX_HANDLE_OP_DUPLICATE,
+}
+
+impl Default for HandleOp<'_> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::Move(NullableHandle::invalid())
+    }
 }
 
 const _: () = assert!(core::mem::size_of::<HandleOp<'static>>() == 8);
@@ -578,12 +655,14 @@ const _: () = assert!(core::mem::align_of::<HandleOp<'static>>() == 4);
 ///   preserving [`Self::result`].
 /// - [`HandleOp::Duplicate`] borrows a handle for `'a`; neither `write_etc`
 ///   nor `Drop` closes the caller's handle.
+#[curry::opaque(align = 4)]
 #[repr(C)]
 pub struct HandleDisposition<'a> {
-    pub handle_op: HandleOp<'a>,
-    pub object_type: ObjectType,
-    pub rights: Rights,
-    pub result: Result<(), Status>,
+    #[owned]
+    pub(crate) handle_op: HandleOp<'a>,
+    object_type: ObjectType,
+    rights: Rights,
+    result: ZxStatus,
 }
 
 const _: () = assert!(
@@ -613,10 +692,10 @@ const _: () = assert!(
 const _: () = {
     let move_disp = ManuallyDrop::new(HandleDisposition {
         // SAFETY: Compile-time layout test only; wrapped in `ManuallyDrop` so never dropped/closed.
-        handle_op: HandleOp::Move(unsafe { NullableHandle::from_raw(0x1234) }),
+        handle_op: ManuallyDrop::new(HandleOp::Move(unsafe { NullableHandle::from_raw(0x1234) })),
         object_type: ObjectType::CHANNEL,
         rights: Rights::SAME_RIGHTS,
-        result: Ok(()),
+        result: vx_sys::ZX_OK,
     });
     // SAFETY: Compile-time layout verification between `#[repr(C)]` `HandleDisposition` and
     // `ZxHandleDisposition` (size, alignment, and field offsets asserted above).
@@ -628,14 +707,14 @@ const _: () = {
     assert!(raw.result == vx_sys::ZX_OK);
 
     let dup_disp = ManuallyDrop::new(HandleDisposition {
-        handle_op: HandleOp::Duplicate(HandleRef {
+        handle_op: ManuallyDrop::new(HandleOp::Duplicate(HandleRef {
             // SAFETY: Compile-time layout test only; wrapped in `ManuallyDrop` so never dropped/closed.
             inner: ManuallyDrop::new(unsafe { NullableHandle::from_raw(0x5678) }),
             marker: PhantomData,
-        }),
+        })),
         object_type: ObjectType::EVENTPAIR,
         rights: Rights::TRANSFER,
-        result: Err(Status::ACCESS_DENIED),
+        result: Status::ACCESS_DENIED.into_raw(),
     });
     // SAFETY: Compile-time layout verification between `#[repr(C)]` `HandleDisposition` and
     // `ZxHandleDisposition`.
@@ -655,7 +734,12 @@ impl HandleDisposition<'static> {
         object_type: ObjectType,
         rights: Rights,
     ) -> Self {
-        Self { handle_op: HandleOp::Move(handle), object_type, rights, result: Ok(()) }
+        Self {
+            handle_op: ManuallyDrop::new(HandleOp::Move(handle)),
+            object_type,
+            rights,
+            result: vx_sys::ZX_OK,
+        }
     }
 }
 
@@ -668,7 +752,12 @@ impl<'a> HandleDisposition<'a> {
         rights: Rights,
         result: Result<(), Status>,
     ) -> Self {
-        Self { handle_op, object_type, rights, result }
+        Self {
+            handle_op: ManuallyDrop::new(handle_op),
+            object_type,
+            rights,
+            result: Status::result_into_raw(result),
+        }
     }
 
     /// Construct a `ZX_HANDLE_OP_DUPLICATE` disposition borrowing `handle` for `'a`.
@@ -679,17 +768,17 @@ impl<'a> HandleDisposition<'a> {
         rights: Rights,
     ) -> Self {
         Self {
-            handle_op: HandleOp::Duplicate(handle.as_handle_ref()),
+            handle_op: ManuallyDrop::new(HandleOp::Duplicate(handle.as_handle_ref())),
             object_type,
             rights,
-            result: Ok(()),
+            result: vx_sys::ZX_OK,
         }
     }
 
     /// Return the disposition operation (`ZX_HANDLE_OP_MOVE` or `ZX_HANDLE_OP_DUPLICATE`).
     #[inline(always)]
-    pub const fn operation(&self) -> ZxHandleOp {
-        match self.handle_op {
+    pub fn operation(&self) -> ZxHandleOp {
+        match *self.handle_op {
             HandleOp::Move(_) => ZX_HANDLE_OP_MOVE,
             HandleOp::Duplicate(_) => ZX_HANDLE_OP_DUPLICATE,
         }
@@ -698,7 +787,7 @@ impl<'a> HandleDisposition<'a> {
     /// Return the raw handle value currently stored in this disposition.
     #[inline(always)]
     pub fn raw_handle(&self) -> ZxHandle {
-        match &self.handle_op {
+        match &*self.handle_op {
             HandleOp::Move(h) => h.raw_handle(),
             HandleOp::Duplicate(h) => h.raw_handle(),
         }
@@ -719,6 +808,12 @@ impl<'a> HandleDisposition<'a> {
     /// Return the per-handle status written by `zx_channel_write_etc`.
     #[inline(always)]
     pub const fn result(&self) -> Result<(), Status> {
+        Status::ok(self.result)
+    }
+
+    /// Return the raw per-handle `zx_status_t` written by `zx_channel_write_etc`.
+    #[inline(always)]
+    pub const fn result_raw(&self) -> ZxStatus {
         self.result
     }
 }
@@ -726,13 +821,15 @@ impl<'a> HandleDisposition<'a> {
 /// Owned RAII handle metadata returned by [`Channel::read_etc`](crate::Channel::read_etc),
 /// layout-identical to [`ZxHandleInfo`].
 ///
-/// Closes [`Self::handle`] on `Drop` unless extracted via [`Self::take_handle`]
+/// Closes its owned handle on `Drop` unless extracted via [`Self::take_handle`]
 /// or [`Self::into_handle`].
+#[curry::opaque(align = 4)]
 #[repr(C)]
 pub struct HandleInfo {
-    pub handle: NullableHandle,
-    pub object_type: ObjectType,
-    pub rights: Rights,
+    #[owned]
+    handle: NullableHandle,
+    object_type: ObjectType,
+    rights: Rights,
     _unused: u32,
 }
 
@@ -756,7 +853,7 @@ impl HandleInfo {
     #[inline(always)]
     pub const fn invalid() -> Self {
         Self {
-            handle: NullableHandle::invalid(),
+            handle: ManuallyDrop::new(NullableHandle::invalid()),
             object_type: ObjectType::NONE,
             rights: Rights::NONE,
             _unused: 0,
@@ -766,7 +863,7 @@ impl HandleInfo {
     /// Construct a `HandleInfo` from an owned handle and metadata.
     #[inline(always)]
     pub const fn new(handle: NullableHandle, object_type: ObjectType, rights: Rights) -> Self {
-        Self { handle, object_type, rights, _unused: 0 }
+        Self { handle: ManuallyDrop::new(handle), object_type, rights, _unused: 0 }
     }
 
     /// Wrap a raw [`ZxHandleInfo`], taking ownership of its handle field.
@@ -779,7 +876,7 @@ impl HandleInfo {
     pub const unsafe fn from_raw(raw: ZxHandleInfo) -> Self {
         Self {
             // SAFETY: Caller guarantees sole ownership transfer of `raw.handle`.
-            handle: unsafe { NullableHandle::from_raw(raw.handle) },
+            handle: ManuallyDrop::new(unsafe { NullableHandle::from_raw(raw.handle) }),
             object_type: ObjectType::from_raw(raw.ty),
             rights: Rights::from_bits_retain(raw.rights),
             _unused: raw.unused,
@@ -788,13 +885,13 @@ impl HandleInfo {
 
     /// Return `true` iff the contained handle is [`ZX_HANDLE_INVALID`].
     #[inline(always)]
-    pub const fn is_invalid(&self) -> bool {
+    pub fn is_invalid(&self) -> bool {
         self.handle.is_invalid()
     }
 
     /// Borrow the raw handle value.
     #[inline(always)]
-    pub const fn raw_handle(&self) -> ZxHandle {
+    pub fn raw_handle(&self) -> ZxHandle {
         self.handle.raw_handle()
     }
 
@@ -804,10 +901,25 @@ impl HandleInfo {
         self.object_type
     }
 
+    /// Update the recorded kernel object type metadata.
+    #[inline(always)]
+    pub fn set_object_type(&mut self, object_type: ObjectType) {
+        self.object_type = object_type;
+    }
+
     /// Return the handle rights reported by `zx_channel_read_etc`.
     #[inline(always)]
     pub const fn rights(&self) -> Rights {
         self.rights
+    }
+
+    /// Close any owned handle in this slot and reset metadata to empty/invalid.
+    #[inline(always)]
+    pub fn clear(&mut self) {
+        drop(self.handle.take());
+        self.object_type = ObjectType::NONE;
+        self.rights = Rights::NONE;
+        self._unused = 0;
     }
 
     /// Move ownership of the handle out of `&mut self`, leaving [`NullableHandle::invalid()`].
@@ -818,8 +930,10 @@ impl HandleInfo {
 
     /// Consume this `HandleInfo` and return its owned [`NullableHandle`].
     #[inline(always)]
-    pub fn into_handle(self) -> NullableHandle {
-        self.handle
+    pub fn into_handle(mut self) -> NullableHandle {
+        let h = self.handle.take();
+        core::mem::forget(self);
+        h
     }
 }
 
@@ -837,6 +951,7 @@ impl Default for HandleInfo {
 macro_rules! impl_handle_based {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
+        #[curry::stable(handle_leaf)]
         #[repr(transparent)]
         pub struct $name($crate::handle::NullableHandle);
 

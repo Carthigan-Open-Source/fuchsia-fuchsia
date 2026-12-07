@@ -26,6 +26,7 @@ const MIN_INITIAL_CAP: usize = 4;
 ///   dangling pointer and owns zero heap memory.
 /// - When `cap > 0` and `elem_size > 0`, `ptr` owns a live heap allocation of
 ///   `(cap * elem_size, elem_align)`.
+#[curry::opaque]
 #[repr(C)]
 pub struct RawVec {
     pub(crate) ptr: NonNull<u8>,
@@ -40,6 +41,11 @@ const _: () = assert!(core::mem::offset_of!(RawVec, cap) == 8);
 
 impl RawVec {
     /// Construct an empty [`RawVec`] with a dangling pointer aligned to `elem_align`.
+    ///
+    /// Kept `#[inline(always)]` because [`RawVec`] is an ABI-stable 16B two-scalar
+    /// leaf pinned with compile-time `offset_of!` assertions; outlining trivial
+    /// `Vec::new`/`as_ptr`/`capacity` accessors forces extra `x30` stack frames
+    /// and breaks downstream stack/instruction budgets.
     #[inline(always)]
     pub const fn new_for_align(elem_align: usize) -> Self {
         Self { ptr: dangling_for_align(elem_align), cap: 0 }

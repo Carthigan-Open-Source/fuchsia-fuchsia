@@ -9,15 +9,21 @@ use vx_fidl_wire::Envelope;
 use crate::compound::enter_compound;
 use crate::format::{MAX_OOL_DEPTH, hdr_inline_size};
 use crate::leaf::check_leaf;
-use crate::stack::{Frame, FrameKind, LeafStatus, WalkCursor, WalkState, claim_ool};
+use crate::stack::{FrameKind, LeafStatus, WalkCursor, WalkState, claim_ool, push_frame};
 
 /// Skip a valid unknown flexible envelope (inline or out-of-line).
+///
+/// Per the FIDL v2 wire-format specification and upstream GIDL (`recursive_depth.gidl`),
+/// traversing any present envelope (inline or out-of-line) increments recursion depth by 1.
 #[curry::verified]
 pub(crate) fn skip_unknown_envelope(
     cur: &mut WalkCursor<'_>,
     env: Envelope,
     ool_depth: u32,
 ) -> bool {
+    if ool_depth >= MAX_OOL_DEPTH {
+        return false;
+    }
     match env {
         Envelope::Inline { num_handles, .. } => {
             let nh = num_handles as usize;
@@ -31,9 +37,6 @@ pub(crate) fn skip_unknown_envelope(
             true
         }
         Envelope::OutOfLine { num_bytes, num_handles } => {
-            if ool_depth >= MAX_OOL_DEPTH {
-                return false;
-            }
             let nb = num_bytes as usize;
             let nh = num_handles as usize;
             let Some(rem_b) = cur.buf.len().checked_sub(cur.ool) else {
@@ -66,8 +69,7 @@ pub(crate) fn push_sentinel_and_enter(
     type_idx: u32,
     off: usize,
 ) -> bool {
-    let sentinel = Frame { kind, ool_dec, aux16: 0, a: ab as u32, b: (ab >> 32) as u32, c: 0 };
-    if !state.stack.push(sentinel) {
+    if !push_frame(&mut state.stack, kind, ool_dec, 0, ab as u32, (ab >> 32) as u32, 0) {
         return false;
     }
     state.ool_depth += ool_dec as u32;
@@ -75,6 +77,9 @@ pub(crate) fn push_sentinel_and_enter(
 }
 
 /// Validate a known inline envelope (`ty_size <= 4`).
+///
+/// Per the FIDL v2 wire-format specification and upstream GIDL (`recursive_depth.gidl`),
+/// traversing any present envelope (inline or out-of-line) increments recursion depth by 1.
 #[curry::verified]
 fn check_known_inline_envelope(
     state: &mut WalkState<'_>,
@@ -85,6 +90,9 @@ fn check_known_inline_envelope(
     field_type_idx: u32,
     ty_size: usize,
 ) -> bool {
+    if state.ool_depth >= MAX_OOL_DEPTH {
+        return false;
+    }
     if ty_size < 4 && (value >> (ty_size * 8)) != 0 {
         return false;
     }
@@ -95,7 +103,7 @@ fn check_known_inline_envelope(
     if expected_h > state.cur.handles.len() {
         return false;
     }
-    match check_leaf(&mut state.cur, tables, field_type_idx, env_off, state.ool_depth) {
+    match check_leaf(&mut state.cur, tables, field_type_idx, env_off, state.ool_depth + 1) {
         LeafStatus::Valid => state.cur.ool == expected_ool && state.cur.next_handle == expected_h,
         LeafStatus::Invalid => false,
         LeafStatus::Compound => {
@@ -104,7 +112,7 @@ fn check_known_inline_envelope(
                 state,
                 tables,
                 FrameKind::EndEnv,
-                0,
+                1,
                 ab,
                 field_type_idx,
                 env_off,

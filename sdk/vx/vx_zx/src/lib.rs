@@ -42,12 +42,12 @@ pub mod thread;
 pub mod vmar;
 pub mod vmo;
 
-pub use channel::{Channel, ZX_CHANNEL_READ_MAY_DISCARD};
+pub use channel::{Channel, ChannelReadResult, ZX_CHANNEL_READ_MAY_DISCARD};
 pub use event::Event;
 pub use eventpair::EventPair;
 pub use handle::{
     AsHandleRef, Handle, HandleBased, HandleDisposition, HandleInfo, HandleOp, HandleRef,
-    NullableHandle, Peered, Unowned,
+    NullableHandle, Peered, Unowned, WaitResult,
 };
 pub use iob::Iob;
 pub use job::Job;
@@ -60,9 +60,12 @@ pub use rights::Rights;
 pub use signals::Signals;
 pub use status::{Status, ok};
 pub use stream::{SeekFrom, Stream, StreamOptions, StreamWriteOptions};
-pub use system::{SystemEventType, clock_get_monotonic, system_get_event, system_get_page_size};
+pub use system::{
+    BootInstant, SystemEventType, clock_get_boot, clock_get_monotonic, system_get_event,
+    system_get_page_size,
+};
 pub use thread::Thread;
-pub use vmar::{ChildVmar, Vmar, VmarFlags};
+pub use vmar::{ChildVmar, Vmar, VmarFlags, VmarFlagsExtended};
 pub use vmo::{Vmo, VmoChildOptions};
 
 /// Prelude containing common utility traits (`use vx_zx::prelude::*;`).

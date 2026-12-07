@@ -7,7 +7,7 @@
 
 use vx_core::slice::starts_with;
 
-use crate::cursor::{encode_bmp_utf8, simple_escape_byte};
+use crate::cursor::validate_utf8_span;
 use crate::types::{JsonCursor, JsonDialect, JsonError};
 
 #[curry::verified]
@@ -27,31 +27,6 @@ fn match_key_bytes(dec: &[u8], target: &[u8], idx: &mut usize, matched: &mut boo
     *idx = start + dec.len();
 }
 
-/// Decode one escape inside a JSON object key into `esc_buf[..*esc_len]`.
-/// Returns `Ok(true)` if the escape is a UTF-16 surrogate (`0xD800..=0xDFFF`)
-/// which marks a non-target key mismatch without aborting lookup.
-#[curry::verified]
-fn decode_key_escape(
-    cur: &mut JsonCursor<'_>,
-    esc_buf: &mut [u8; 4],
-    esc_len: &mut usize,
-) -> Result<bool, JsonError> {
-    let esc = cur.peek().ok_or(JsonError::UnexpectedEof)?;
-    cur.pos += 1;
-    if esc == b'u' {
-        let code = cur.read_hex4()?;
-        if (0xD800..=0xDFFF).contains(&code) {
-            return Ok(true);
-        }
-        encode_bmp_utf8(code, esc_buf, esc_len)?;
-        return Ok(false);
-    }
-    let decoded = simple_escape_byte(esc).ok_or(JsonError::InvalidEscape)?;
-    esc_buf[0] = decoded;
-    *esc_len = 1;
-    Ok(false)
-}
-
 /// Decode one escape inside a JSON object key and stream-compare against
 /// `target[*idx..]`.
 #[curry::verified]
@@ -63,10 +38,7 @@ fn match_key_escape(
 ) -> Result<(), JsonError> {
     let mut esc_buf = [0u8; 4];
     let mut esc_len: usize = 0;
-    if decode_key_escape(cur, &mut esc_buf, &mut esc_len)? {
-        *matched = false;
-        return Ok(());
-    }
+    cur.read_escape_into(&mut esc_buf, &mut esc_len)?;
     if let Some(dec) = esc_buf.get(..esc_len) {
         match_key_bytes(dec, target, idx, matched);
     } else {
@@ -75,17 +47,21 @@ fn match_key_escape(
     Ok(())
 }
 
-/// Parse a JSON key string of arbitrary length and compare it against
-/// `target_key` without buffering the key.
+/// Parse a JSON key string of arbitrary length, validate its raw UTF-8 span
+/// (RFC 8259 §8.1) and escapes (including surrogate pairs), and compare it
+/// against `target_key` without buffering the key.
 #[curry::verified]
 fn match_string_key(cur: &mut JsonCursor<'_>, target_key: &str) -> Result<bool, JsonError> {
     cur.expect_byte(b'"')?;
+    let raw_start = cur.pos;
     let target = target_key.as_bytes();
     let mut matched = true;
     let mut idx: usize = 0;
     while let Some(b) = cur.peek() {
-        cur.pos += 1;
+        let cur_pos = cur.pos;
+        cur.pos = cur_pos + 1;
         if b == b'"' {
+            validate_utf8_span(cur.input, raw_start, cur_pos)?;
             return Ok(matched && idx == target.len());
         }
         if b < 0x20 {

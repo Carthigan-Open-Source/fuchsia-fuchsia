@@ -11,7 +11,7 @@ pub const MAX_OOL_DEPTH: u32 = 32;
 pub const TYPE_UNKNOWN: u32 = u32::MAX;
 
 /// Unconstrained handle rights sentinel (`ZX_RIGHT_SAME_RIGHTS`), matching `Schema.lean`.
-pub const ZX_RIGHT_SAME_RIGHTS: u32 = 0x8000_0000;
+pub use vx_fidl_wire::ZX_RIGHT_SAME_RIGHTS;
 
 /// Type-header flag bit 0: value is nullable/optional.
 pub const FLAG_NULLABLE: u8 = 0x01;

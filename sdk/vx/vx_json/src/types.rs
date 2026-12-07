@@ -17,6 +17,7 @@ pub const MAX_JSON_DEPTH: usize = 16;
 ///   trailing commas).
 /// - [`JsonDialect::Json5`]: JSON5-subset supporting `//` line comments,
 ///   `/* ... */` block comments, and trailing commas in objects/arrays.
+#[curry::stable]
 #[derive(Copy, Clone, Eq, PartialEq)]
 #[repr(u8)]
 pub enum JsonDialect {
@@ -27,6 +28,7 @@ pub enum JsonDialect {
 const _: () = assert!(size_of::<JsonDialect>() == 1);
 
 /// Compact 1-byte JSON parse and encode error enum (zero `SRET(x8)`).
+#[curry::stable]
 #[derive(Copy, Clone, Eq, PartialEq)]
 #[repr(u8)]
 pub enum JsonError {
@@ -46,6 +48,7 @@ const _: () = assert!(size_of::<Result<bool, JsonError>>() == 2);
 const _: () = assert!(size_of::<Result<Option<u8>, JsonError>>() == 2);
 
 /// Byte span and integer/float classification of a scanned JSON number token.
+#[curry::stable]
 #[derive(Copy, Clone, Eq, PartialEq)]
 #[repr(C)]
 pub struct NumberSpan {
@@ -65,6 +68,7 @@ const _: () = assert!(size_of::<NumberSpan>() == 24);
 const _: () = assert!(align_of::<NumberSpan>() == 8);
 
 /// Zero-allocation streaming cursor over a UTF-8 JSON / JSON5-subset byte slice.
+#[curry::opaque]
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct JsonCursor<'a> {
@@ -81,25 +85,25 @@ const _: () = assert!(align_of::<JsonCursor<'_>>() == 8);
 
 impl<'a> JsonCursor<'a> {
     /// Construct a new cursor at byte offset `0` of `input`.
-    #[inline(always)]
+    #[curry::verified]
     pub const fn new(input: &'a [u8], dialect: JsonDialect) -> Self {
         Self { input, pos: 0, dialect }
     }
 
     /// Return the current byte offset into `input`.
-    #[inline(always)]
+    #[curry::verified]
     pub const fn pos(&self) -> usize {
         self.pos
     }
 
     /// Return the configured [`JsonDialect`].
-    #[inline(always)]
+    #[curry::verified]
     pub const fn dialect(&self) -> JsonDialect {
         self.dialect
     }
 
     /// Return the unconsumed tail of `input` starting at `self.pos`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn remaining(&self) -> &'a [u8] {
         match self.input.get(self.pos..) {
             Some(tail) => tail,
@@ -108,7 +112,7 @@ impl<'a> JsonCursor<'a> {
     }
 
     /// Peek at the current byte without advancing.
-    #[inline(always)]
+    #[curry::verified]
     pub fn peek(&self) -> Option<u8> {
         self.input.get(self.pos).copied()
     }

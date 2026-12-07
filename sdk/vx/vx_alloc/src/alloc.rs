@@ -32,6 +32,8 @@ unsafe extern "C" {
 ///
 /// Zero-sized so `Result<NonNull<u8>, AllocError>` and `Result<Box<T>, AllocError>`
 /// are 8 bytes and return directly in `x0` with zero `SRET(x8)`.
+#[curry::stable]
+#[repr(C)]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct AllocError;
 
@@ -76,6 +78,7 @@ pub(crate) const fn dangling_for_align(align: usize) -> NonNull<u8> {
 
 /// Memory allocation layout `(size, align)` with power-of-2 alignment and
 /// overflow-checked size bounds (`size <= isize::MAX - (align - 1)`).
+#[curry::opaque]
 #[repr(C)]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct Layout {
@@ -85,6 +88,8 @@ pub struct Layout {
 
 const _: () = assert!(size_of::<Layout>() == 16);
 const _: () = assert!(align_of::<Layout>() == 8);
+const _: () = assert!(core::mem::offset_of!(Layout, size) == 0);
+const _: () = assert!(core::mem::offset_of!(Layout, align) == 8);
 
 impl fmt::Debug for Layout {
     #[inline(always)]

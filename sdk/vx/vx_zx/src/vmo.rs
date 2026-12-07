@@ -20,6 +20,7 @@ use crate::rights::Rights;
 use crate::status::Status;
 
 /// Options bitmask for [`Vmo::create_child`], mirroring `zx::VmoChildOptions`.
+#[curry::stable]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
 pub struct VmoChildOptions(u32);

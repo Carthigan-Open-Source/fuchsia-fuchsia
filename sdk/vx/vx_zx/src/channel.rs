@@ -25,6 +25,41 @@ use crate::status::Status;
 /// instead of leaving the message queued.
 pub const ZX_CHANNEL_READ_MAY_DISCARD: u32 = 1;
 
+/// Outcome of [`Channel::read_with_actual`] and [`Channel::read_etc_with_actual`],
+/// preserving kernel-populated `actual_bytes` / `actual_handles` on
+/// [`Status::BUFFER_TOO_SMALL`], mirroring upstream `zx::ChannelReadResult`.
+#[curry::stable]
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum ChannelReadResult {
+    /// Message read successfully into caller buffers.
+    Ok { actual_bytes: usize, actual_handles: usize },
+    /// Caller's byte or handle buffer was too small (`ZX_ERR_BUFFER_TOO_SMALL`);
+    /// `bytes_avail` and `handles_avail` carry the kernel-populated message sizes.
+    BufferTooSmall { bytes_avail: usize, handles_avail: usize },
+    /// Any other Zircon error status.
+    Err(Status),
+}
+
+impl ChannelReadResult {
+    /// Return `true` iff the read succeeded (`ChannelReadResult::Ok`).
+    #[inline(always)]
+    pub const fn is_ok(self) -> bool {
+        matches!(self, Self::Ok { .. })
+    }
+
+    /// Convert into `Result<(usize, usize), Status>`, discarding `bytes_avail` /
+    /// `handles_avail` on [`Self::BufferTooSmall`].
+    #[inline(always)]
+    pub const fn into_result(self) -> Result<(usize, usize), Status> {
+        match self {
+            Self::Ok { actual_bytes, actual_handles } => Ok((actual_bytes, actual_handles)),
+            Self::BufferTooSmall { .. } => Err(Status::BUFFER_TOO_SMALL),
+            Self::Err(e) => Err(e),
+        }
+    }
+}
+
 impl_handle_based!(
     /// Owned RAII handle to a Zircon channel (`ZX_OBJ_TYPE_CHANNEL`).
     Channel
@@ -125,11 +160,40 @@ impl Channel {
         // `zx_channel_write_etc` unconditionally consumes every Move disposition
         // even on error; Duplicate dispositions keep the caller's handle intact.
         for slot in handles.iter_mut() {
-            if let HandleOp::Move(h) = &mut slot.handle_op {
+            if let HandleOp::Move(h) = &mut *slot.handle_op {
                 core::mem::forget(h.take());
             }
         }
         Status::ok(st)
+    }
+
+    /// Read a message from this channel into caller-provided `bytes` and `handles`
+    /// buffers via `zx_channel_read`, preserving kernel-populated `actual_bytes`
+    /// and `actual_handles` on [`Status::BUFFER_TOO_SMALL`].
+    ///
+    /// Any previously valid handles in `handles` are closed cleanly before the
+    /// syscall so no handle can leak by being overwritten.
+    #[inline(always)]
+    pub fn read_with_actual(
+        &self,
+        bytes: &mut [u8],
+        handles: &mut [NullableHandle],
+    ) -> ChannelReadResult {
+        self.read_with_actual_options(0, bytes, handles)
+    }
+
+    /// Variant of [`Channel::read_with_actual`] passing explicit `zx_channel_read`
+    /// `options` (e.g., `0` or [`ZX_CHANNEL_READ_MAY_DISCARD`]).
+    #[inline(always)]
+    pub fn read_with_actual_options(
+        &self,
+        options: u32,
+        bytes: &mut [u8],
+        handles: &mut [NullableHandle],
+    ) -> ChannelReadResult {
+        let bytes_ptr = if bytes.is_empty() { ptr::null_mut() } else { bytes.as_mut_ptr() };
+        // SAFETY: `bytes_ptr` is valid for writing `bytes.len()` bytes.
+        unsafe { self.read_raw_actual(options, bytes_ptr, bytes.len(), handles) }
     }
 
     /// Read a message from this channel into caller-provided `bytes` and `handles`
@@ -143,9 +207,7 @@ impl Channel {
         bytes: &mut [u8],
         handles: &mut [NullableHandle],
     ) -> Result<(usize, usize), Status> {
-        let bytes_ptr = if bytes.is_empty() { ptr::null_mut() } else { bytes.as_mut_ptr() };
-        // SAFETY: `bytes_ptr` is valid for writing `bytes.len()` bytes.
-        unsafe { self.read_raw(0, bytes_ptr, bytes.len(), handles) }
+        self.read_with_actual(bytes, handles).into_result()
     }
 
     /// Read a message from this channel into caller-provided `bytes` and `handles`
@@ -160,9 +222,7 @@ impl Channel {
         bytes: &mut [u8],
         handles: &mut [NullableHandle],
     ) -> Result<(usize, usize), Status> {
-        let bytes_ptr = if bytes.is_empty() { ptr::null_mut() } else { bytes.as_mut_ptr() };
-        // SAFETY: `bytes_ptr` is valid for writing `bytes.len()` bytes.
-        unsafe { self.read_raw(ZX_CHANNEL_READ_MAY_DISCARD, bytes_ptr, bytes.len(), handles) }
+        self.read_with_actual_options(ZX_CHANNEL_READ_MAY_DISCARD, bytes, handles).into_result()
     }
 
     /// Read a message from this channel into an uninitialized byte buffer and
@@ -178,7 +238,7 @@ impl Channel {
         let bytes_ptr =
             if bytes.is_empty() { ptr::null_mut() } else { bytes.as_mut_ptr() as *mut u8 };
         // SAFETY: `bytes_ptr` is valid for writing `bytes.len()` bytes.
-        unsafe { self.read_raw(0, bytes_ptr, bytes.len(), handles) }
+        unsafe { self.read_raw_actual(0, bytes_ptr, bytes.len(), handles).into_result() }
     }
 
     /// Variant of [`Channel::read_uninit`] passing explicit `zx_channel_read`
@@ -193,22 +253,22 @@ impl Channel {
         let bytes_ptr =
             if bytes.is_empty() { ptr::null_mut() } else { bytes.as_mut_ptr() as *mut u8 };
         // SAFETY: `bytes_ptr` is valid for writing `bytes.len()` bytes.
-        unsafe { self.read_raw(options, bytes_ptr, bytes.len(), handles) }
+        unsafe { self.read_raw_actual(options, bytes_ptr, bytes.len(), handles).into_result() }
     }
 
     /// # Safety
     ///
     /// When `bytes_len > 0`, `bytes_ptr` must be valid for writing `bytes_len` bytes.
     #[inline(always)]
-    unsafe fn read_raw(
+    unsafe fn read_raw_actual(
         &self,
         options: u32,
         bytes_ptr: *mut u8,
         bytes_len: usize,
         handles: &mut [NullableHandle],
-    ) -> Result<(usize, usize), Status> {
+    ) -> ChannelReadResult {
         if bytes_len > (u32::MAX as usize) || handles.len() > (u32::MAX as usize) {
-            return Err(Status::OUT_OF_RANGE);
+            return ChannelReadResult::Err(Status::OUT_OF_RANGE);
         }
         let n_handles = handles.len();
         for slot in handles.iter_mut() {
@@ -232,8 +292,17 @@ impl Channel {
                 &mut actual_handles as *mut u32,
             )
         };
-        Status::ok(st)?;
-        Ok((actual_bytes as usize, actual_handles as usize))
+        match Status::ok(st) {
+            Ok(()) => ChannelReadResult::Ok {
+                actual_bytes: actual_bytes as usize,
+                actual_handles: actual_handles as usize,
+            },
+            Err(Status::BUFFER_TOO_SMALL) => ChannelReadResult::BufferTooSmall {
+                bytes_avail: actual_bytes as usize,
+                handles_avail: actual_handles as usize,
+            },
+            Err(e) => ChannelReadResult::Err(e),
+        }
     }
 
     /// Synchronously write a request and wait for its reply via `zx_channel_call`,
@@ -254,9 +323,19 @@ impl Channel {
     /// - **Reply handles:** any previously valid handles in `rd_handles` are
     ///   closed cleanly before the syscall so none can leak by being overwritten;
     ///   received handles are owned by the `rd_handles` slots via RAII.
-    /// - **`Status::BUFFER_TOO_SMALL`:** the reply did not fit `rd_bytes` /
-    ///   `rd_handles`; the reply is discarded and, unlike `read`, its sizes are
-    ///   **not** reported.
+    /// - **`Status::BUFFER_TOO_SMALL` & `#![no_std]` stack-budget tradeoff:**
+    ///   Unlike upstream `zx::Channel::call` (which requires full
+    ///   `ZX_CHANNEL_MAX_MSG_BYTES` (64 KiB) and `ZX_CHANNEL_MAX_MSG_HANDLES`
+    ///   (64) reply capacity before issuing the syscall), this `#![no_std]`
+    ///   wrapper intentionally accepts caller-sized stack buffers so verified
+    ///   components can stay within bounded `max_stack_bytes` frames. Callers
+    ///   **must** size `rd_bytes` / `rd_handles` for their protocol's maximum
+    ///   reply (or 64 KiB / 64 handles when unbounded): if a reply does not fit,
+    ///   Zircon discards the reply and returns `Status::BUFFER_TOO_SMALL`
+    ///   without reporting its actual sizes.
+    /// - **Hosted visor fibers:** Do **not** call blocking `Channel::call` from
+    ///   single-threaded hosted visor components; use non-blocking
+    ///   `<Proto>AsyncProxy` / `vx_fidl::AsyncClient` instead.
     /// - **`Status::TIMED_OUT`** if `deadline` passes, **`Status::PEER_CLOSED`**
     ///   if the peer closed before replying.
     ///
@@ -362,6 +441,36 @@ impl Channel {
     }
 
     /// Read a message and handle metadata into `bytes` and `handles` via
+    /// `zx_channel_read_etc`, preserving kernel-populated `actual_bytes` and
+    /// `actual_handles` on [`Status::BUFFER_TOO_SMALL`].
+    ///
+    /// Any previously valid handles in `handles` are closed cleanly before the
+    /// syscall so no handle can leak by being overwritten.
+    #[inline(always)]
+    pub fn read_etc_with_actual(
+        &self,
+        bytes: &mut [u8],
+        handles: &mut [HandleInfo],
+    ) -> ChannelReadResult {
+        self.read_etc_with_actual_options(0, bytes, handles)
+    }
+
+    /// Variant of [`Channel::read_etc_with_actual`] passing explicit
+    /// `zx_channel_read_etc` `options` (e.g., `0` or
+    /// [`ZX_CHANNEL_READ_MAY_DISCARD`]).
+    #[inline(always)]
+    pub fn read_etc_with_actual_options(
+        &self,
+        options: u32,
+        bytes: &mut [u8],
+        handles: &mut [HandleInfo],
+    ) -> ChannelReadResult {
+        let bytes_ptr = if bytes.is_empty() { ptr::null_mut() } else { bytes.as_mut_ptr() };
+        // SAFETY: `bytes_ptr` is valid for writing `bytes.len()` bytes.
+        unsafe { self.read_etc_raw_actual(options, bytes_ptr, bytes.len(), handles) }
+    }
+
+    /// Read a message and handle metadata into `bytes` and `handles` via
     /// `zx_channel_read_etc`, returning `(actual_bytes, actual_handles)`.
     ///
     /// Any previously valid handles in `handles` are closed cleanly before the
@@ -372,9 +481,7 @@ impl Channel {
         bytes: &mut [u8],
         handles: &mut [HandleInfo],
     ) -> Result<(usize, usize), Status> {
-        let bytes_ptr = if bytes.is_empty() { ptr::null_mut() } else { bytes.as_mut_ptr() };
-        // SAFETY: `bytes_ptr` is valid for writing `bytes.len()` bytes.
-        unsafe { self.read_etc_raw(0, bytes_ptr, bytes.len(), handles) }
+        self.read_etc_with_actual(bytes, handles).into_result()
     }
 
     /// Read a message and handle metadata into `bytes` and `handles` via
@@ -389,9 +496,7 @@ impl Channel {
         bytes: &mut [u8],
         handles: &mut [HandleInfo],
     ) -> Result<(usize, usize), Status> {
-        let bytes_ptr = if bytes.is_empty() { ptr::null_mut() } else { bytes.as_mut_ptr() };
-        // SAFETY: `bytes_ptr` is valid for writing `bytes.len()` bytes.
-        unsafe { self.read_etc_raw(ZX_CHANNEL_READ_MAY_DISCARD, bytes_ptr, bytes.len(), handles) }
+        self.read_etc_with_actual_options(ZX_CHANNEL_READ_MAY_DISCARD, bytes, handles).into_result()
     }
 
     /// Variant of [`Channel::read_etc`] receiving message bytes into an
@@ -406,7 +511,7 @@ impl Channel {
         let bytes_ptr =
             if bytes.is_empty() { ptr::null_mut() } else { bytes.as_mut_ptr() as *mut u8 };
         // SAFETY: `bytes_ptr` is valid for writing `bytes.len()` bytes.
-        unsafe { self.read_etc_raw(0, bytes_ptr, bytes.len(), handles) }
+        unsafe { self.read_etc_raw_actual(0, bytes_ptr, bytes.len(), handles).into_result() }
     }
 
     /// Variant of [`Channel::read_etc_uninit`] passing explicit
@@ -422,26 +527,26 @@ impl Channel {
         let bytes_ptr =
             if bytes.is_empty() { ptr::null_mut() } else { bytes.as_mut_ptr() as *mut u8 };
         // SAFETY: `bytes_ptr` is valid for writing `bytes.len()` bytes.
-        unsafe { self.read_etc_raw(options, bytes_ptr, bytes.len(), handles) }
+        unsafe { self.read_etc_raw_actual(options, bytes_ptr, bytes.len(), handles).into_result() }
     }
 
     /// # Safety
     ///
     /// When `bytes_len > 0`, `bytes_ptr` must be valid for writing `bytes_len` bytes.
     #[inline(always)]
-    unsafe fn read_etc_raw(
+    unsafe fn read_etc_raw_actual(
         &self,
         options: u32,
         bytes_ptr: *mut u8,
         bytes_len: usize,
         handles: &mut [HandleInfo],
-    ) -> Result<(usize, usize), Status> {
+    ) -> ChannelReadResult {
         if bytes_len > (u32::MAX as usize) || handles.len() > (u32::MAX as usize) {
-            return Err(Status::OUT_OF_RANGE);
+            return ChannelReadResult::Err(Status::OUT_OF_RANGE);
         }
         let n_handles = handles.len();
         for slot in handles.iter_mut() {
-            *slot = HandleInfo::invalid();
+            slot.clear();
         }
         let handles_ptr = if n_handles == 0 {
             ptr::null_mut()
@@ -465,7 +570,16 @@ impl Channel {
                 &mut actual_handles as *mut u32,
             )
         };
-        Status::ok(st)?;
-        Ok((actual_bytes as usize, actual_handles as usize))
+        match Status::ok(st) {
+            Ok(()) => ChannelReadResult::Ok {
+                actual_bytes: actual_bytes as usize,
+                actual_handles: actual_handles as usize,
+            },
+            Err(Status::BUFFER_TOO_SMALL) => ChannelReadResult::BufferTooSmall {
+                bytes_avail: actual_bytes as usize,
+                handles_avail: actual_handles as usize,
+            },
+            Err(e) => ChannelReadResult::Err(e),
+        }
     }
 }

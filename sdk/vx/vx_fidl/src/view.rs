@@ -20,7 +20,7 @@ use vx_fidl_wire::{
     FIDL_UNION_SIZE, FIDL_VECTOR_HEADER_SIZE, validate_envelope, validate_union_header,
     validate_vector_header,
 };
-use vx_zx::{HandleInfo, NullableHandle};
+use vx_zx::{HandleInfo, NullableHandle, ObjectType, Rights};
 
 use crate::align::pad8;
 
@@ -49,6 +49,7 @@ pub trait WireScalar: Copy {
 
 /// Validated 8-byte FIDL v2 envelope view (`#[repr(C)]`, 8 bytes;
 /// `Option<TableEnvelope>` is 8 bytes via `EnvelopeKind` niche).
+#[curry::stable]
 #[repr(C)]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct TableEnvelope {
@@ -127,6 +128,7 @@ impl TableEnvelope {
 
 /// Validated 16-byte FIDL v2 union header view (`#[repr(C)]`, 16 bytes;
 /// `Option<UnionTag>` is 16 bytes via `EnvelopeKind` niche).
+#[curry::stable]
 #[repr(C)]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct UnionTag {
@@ -367,6 +369,7 @@ pub fn take_str_present<'a>(
 }
 
 /// Zero-copy validated byte-backed view of a FIDL vector's out-of-line elements.
+#[curry::opaque]
 #[repr(C)]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct VecView<'a> {
@@ -468,15 +471,16 @@ pub fn opt_vec_view<'a>(
 // ============================================================================
 
 /// Raw view of a validated field (used for cyclic or opaque wire references).
+#[curry::opaque]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct EncodedView<'a> {
     /// Complete validated transactional message (8-byte aligned).
-    pub msg: &'a [u8],
+    msg: &'a [u8],
     /// Handle table received with the message.
-    pub handles: &'a [HandleInfo],
+    handles: &'a [HandleInfo],
     /// Absolute byte offset of the field's inline object within `msg`.
-    pub offset: usize,
+    offset: usize,
 }
 
 const _: () = assert!(size_of::<EncodedView<'_>>() == 40);
@@ -485,11 +489,38 @@ const _: () = assert!(offset_of!(EncodedView<'_>, msg) == 0);
 const _: () = assert!(offset_of!(EncodedView<'_>, handles) == 16);
 const _: () = assert!(offset_of!(EncodedView<'_>, offset) == 32);
 
+impl<'a> EncodedView<'a> {
+    /// Construct a validated raw view over `(msg, handles)` rooted at `offset`.
+    #[inline(always)]
+    pub const fn new(msg: &'a [u8], handles: &'a [HandleInfo], offset: usize) -> Self {
+        Self { msg, handles, offset }
+    }
+
+    /// Borrow the complete validated transactional message bytes.
+    #[inline(always)]
+    pub const fn msg(&self) -> &'a [u8] {
+        self.msg
+    }
+
+    /// Borrow the handle table received with the message.
+    #[inline(always)]
+    pub const fn handles(&self) -> &'a [HandleInfo] {
+        self.handles
+    }
+
+    /// Return the absolute byte offset of the field's inline object within `msg`.
+    #[inline(always)]
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+}
+
 /// Safe, bounds-checked recursive FIDL v2 decoding cursor (`#[repr(C)]`,
 /// 48 bytes, `8`-byte aligned).
 ///
 /// Tracks the message buffer, remaining unconsumed handles, next out-of-line
 /// byte offset (`ool`), and consumed handle count (`hidx`).
+#[curry::opaque]
 #[repr(C)]
 pub struct DecodeCursor<'a> {
     buf: &'a [u8],
@@ -508,7 +539,7 @@ const _: () = assert!(offset_of!(DecodeCursor<'_>, hidx) == 40);
 impl<'a> DecodeCursor<'a> {
     /// Construct a decoding cursor over 8-byte-aligned `buf` with initial
     /// out-of-line offset `inline_end` (must be 8-byte aligned and `<= buf.len()`).
-    #[inline(always)]
+    #[curry::verified]
     pub fn new(buf: &'a [u8], handles: &'a mut [HandleInfo], inline_end: usize) -> Option<Self> {
         if ((buf.as_ptr() as usize) & 7) != 0 || (inline_end & 7) != 0 || inline_end > buf.len() {
             return None;
@@ -517,14 +548,14 @@ impl<'a> DecodeCursor<'a> {
     }
 
     /// Borrow the full message byte slice.
-    #[inline(always)]
+    #[curry::verified]
     pub const fn msg(&self) -> &'a [u8] {
         self.buf
     }
 
     /// Borrow the remaining unconsumed handle slice (equals the full received
     /// handle table when [`Self::handles_consumed`] is `0`).
-    #[inline(always)]
+    #[curry::verified]
     pub fn handles(&self) -> &[HandleInfo] {
         self.handles
     }
@@ -532,7 +563,7 @@ impl<'a> DecodeCursor<'a> {
     /// Consume the cursor and recover `(msg, remaining_handles)` with lifetime
     /// `'a` (e.g., to construct one or more [`EncodedView`]s over the full
     /// handle table when `handles_consumed() == 0`).
-    #[inline(always)]
+    #[curry::verified]
     pub fn into_parts(self) -> (&'a [u8], &'a mut [HandleInfo]) {
         (self.buf, self.handles)
     }
@@ -540,7 +571,7 @@ impl<'a> DecodeCursor<'a> {
     /// Consume an untouched cursor (`handles_consumed() == 0`) into an
     /// [`EncodedView`] at `offset`, returning `None` if handles were already
     /// consumed or `offset > msg.len()`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn into_encoded_view(self, offset: usize) -> Option<EncodedView<'a>> {
         if self.hidx != 0 || offset > self.buf.len() {
             return None;
@@ -549,25 +580,25 @@ impl<'a> DecodeCursor<'a> {
     }
 
     /// Current out-of-line byte offset.
-    #[inline(always)]
+    #[curry::verified]
     pub const fn ool(&self) -> usize {
         self.ool
     }
 
     /// Number of handles consumed so far.
-    #[inline(always)]
+    #[curry::verified]
     pub const fn handles_consumed(&self) -> usize {
         self.hidx
     }
 
     /// Number of unconsumed handles remaining.
-    #[inline(always)]
+    #[curry::verified]
     pub const fn handles_remaining(&self) -> usize {
         self.handles.len()
     }
 
     /// Return `true` iff every byte and handle in the message has been consumed.
-    #[inline(always)]
+    #[curry::verified]
     pub const fn is_exhausted(&self) -> bool {
         self.ool == self.buf.len() && self.handles.is_empty()
     }
@@ -583,55 +614,55 @@ impl<'a> DecodeCursor<'a> {
     }
 
     /// Read a `u8` at `off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn u8_at(&self, off: usize) -> Option<u8> {
         u8_at(self.buf, off)
     }
 
     /// Read a little-endian `u16` at `off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn u16_at(&self, off: usize) -> Option<u16> {
         u16_at(self.buf, off)
     }
 
     /// Read a little-endian `u32` at `off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn u32_at(&self, off: usize) -> Option<u32> {
         u32_at(self.buf, off)
     }
 
     /// Read a little-endian `u64` at `off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn u64_at(&self, off: usize) -> Option<u64> {
         u64_at(self.buf, off)
     }
 
     /// Read a canonical `bool` at `off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn bool_at(&self, off: usize) -> Option<bool> {
         bool_at(self.buf, off)
     }
 
     /// Read and validate an 8-byte envelope at `env_off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn table_envelope(&self, env_off: usize) -> Option<TableEnvelope> {
         table_envelope(self.buf, env_off)
     }
 
     /// Read and validate a 16-byte union header at `off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn union_tag(&self, off: usize) -> Option<UnionTag> {
         union_tag(self.buf, off)
     }
 
     /// Claim a present byte vector at `hdr_off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn take_bytes_present(&mut self, hdr_off: usize, max_len: usize) -> Option<&'a [u8]> {
         vec_bytes_present(self.buf, hdr_off, &mut self.ool, 1, max_len)
     }
 
     /// Claim an optional byte vector at `hdr_off` (`Some(None)` if absent).
-    #[inline(always)]
+    #[curry::verified]
     pub fn take_bytes(&mut self, hdr_off: usize, max_len: usize) -> Option<Option<&'a [u8]>> {
         if !vec_presence_at(self.buf, hdr_off)? {
             return Some(None);
@@ -640,13 +671,13 @@ impl<'a> DecodeCursor<'a> {
     }
 
     /// Claim a present UTF-8 string at `hdr_off`.
-    #[inline(always)]
+    #[curry::verified]
     pub fn take_str_present(&mut self, hdr_off: usize, max_len: usize) -> Option<&'a str> {
         take_str_present(self.buf, hdr_off, &mut self.ool, max_len)
     }
 
     /// Claim an optional UTF-8 string at `hdr_off` (`Some(None)` if absent).
-    #[inline(always)]
+    #[curry::verified]
     pub fn take_str(&mut self, hdr_off: usize, max_len: usize) -> Option<Option<&'a str>> {
         if !vec_presence_at(self.buf, hdr_off)? {
             return Some(None);
@@ -667,6 +698,24 @@ impl<'a> DecodeCursor<'a> {
         Some(first.take_handle())
     }
 
+    /// Consume the next handle slot from the cursor, enforcing RFC-0028
+    /// `(expected_type, expected_rights)` and attenuating excess rights via
+    /// `zx_handle_replace` when needed.
+    #[curry::verified]
+    pub fn take_handle_present_checked(
+        &mut self,
+        expected_type: ObjectType,
+        expected_rights: Rights,
+    ) -> Option<NullableHandle> {
+        let all = core::mem::take(&mut self.handles);
+        let Some((first, rest)) = all.split_first_mut() else {
+            return None;
+        };
+        self.handles = rest;
+        self.hidx += 1;
+        take_handle_info_checked(first, expected_type, expected_rights)
+    }
+
     /// Read a 4-byte handle presence indicator at `off` and, if present,
     /// consume the next handle slot:
     /// - `Some(None)` for `FIDL_HANDLE_ABSENT`,
@@ -679,6 +728,31 @@ impl<'a> DecodeCursor<'a> {
             Some(None)
         } else if tag == FIDL_HANDLE_PRESENT {
             Some(Some(self.take_handle_present()?))
+        } else {
+            None
+        }
+    }
+
+    /// Read a 4-byte handle presence indicator at `off` and, if present,
+    /// consume the next handle slot while enforcing RFC-0028
+    /// `(expected_type, expected_rights)` and attenuating excess rights via
+    /// `zx_handle_replace` when needed:
+    /// - `Some(None)` for `FIDL_HANDLE_ABSENT`,
+    /// - `Some(Some(handle))` for `FIDL_HANDLE_PRESENT` passing type/rights checks,
+    /// - `None` if malformed, out of bounds, handles exhausted, wrong type,
+    ///   missing required rights, or `zx_handle_replace` failed (handle closed).
+    #[curry::verified]
+    pub fn take_handle_checked(
+        &mut self,
+        off: usize,
+        expected_type: ObjectType,
+        expected_rights: Rights,
+    ) -> Option<Option<NullableHandle>> {
+        let tag = u32_at(self.buf, off)?;
+        if tag == FIDL_HANDLE_ABSENT {
+            Some(None)
+        } else if tag == FIDL_HANDLE_PRESENT {
+            Some(Some(self.take_handle_present_checked(expected_type, expected_rights)?))
         } else {
             None
         }
@@ -755,32 +829,18 @@ impl<'a> DecodeCursor<'a> {
         end <= self.buf.len() && self.ool == end
     }
 
-    /// Skip an unknown flexible value-type envelope at `env_off` (bytes-only:
-    /// rejects any envelope with `num_handles != 0`, advancing `ool` if
-    /// out-of-line without touching handles).
+    /// Skip an unknown flexible value-type envelope at `env_off`, advancing
+    /// `ool` (if out-of-line) and closing any attached handles per FIDL/GIDL
+    /// (`GoldenTableUnknownDropped`,
+    /// `FlexibleUnionUnknownValueWithHandlesCloseHandles`) and `vx_fidl_walk`.
     #[curry::verified]
     pub fn skip_unknown_env_value(&mut self, env_off: usize) -> bool {
-        let Some(env) = table_envelope(self.buf, env_off) else {
-            return false;
-        };
-        if env.num_handles != 0 {
-            return false;
-        }
-        if env.is_out_of_line() {
-            let Some(end) = self.ool.checked_add(env.bytes_or_inline as usize) else {
-                return false;
-            };
-            if end > self.buf.len() {
-                return false;
-            }
-            self.ool = end;
-        }
-        true
+        self.skip_unknown_env(env_off)
     }
 
-    /// Skip an unknown flexible resource-type envelope at `env_off`, advancing
-    /// `ool` (if out-of-line) and consuming its `num_handles` handle slots
-    /// atomically (leaving both unchanged on failure).
+    /// Skip an unknown flexible envelope at `env_off`, advancing `ool` (if
+    /// out-of-line) and consuming + immediately closing its `num_handles`
+    /// handle slots atomically (leaving both unchanged on failure).
     #[curry::verified]
     pub fn skip_unknown_env(&mut self, env_off: usize) -> bool {
         let Some(env) = table_envelope(self.buf, env_off) else {
@@ -800,10 +860,85 @@ impl<'a> DecodeCursor<'a> {
         } else {
             self.ool
         };
-        if self.take_handle_slice(env.num_handles as usize).is_none() {
+        let Some(skipped) = self.take_handle_slice(env.num_handles as usize) else {
             return false;
-        }
+        };
+        close_skipped_handles(skipped);
         self.ool = next_ool;
         true
     }
+}
+
+/// Close every remaining non-invalid handle in `handles`, clearing each slot's
+/// handle field to [`NullableHandle::invalid()`].
+#[curry::verified]
+fn close_skipped_handles(handles: &mut [HandleInfo]) {
+    for slot in handles.iter_mut() {
+        drop(slot.take_handle());
+    }
+}
+
+/// Consume one received [`HandleInfo`] slot, enforcing RFC-0028 expected
+/// `(expected_type, expected_rights)` and attenuating excess rights via
+/// `zx_handle_replace` whenever `expected_rights != Rights::SAME_RIGHTS &&
+/// actual_rights != Rights::SAME_RIGHTS && actual_rights != expected_rights`.
+///
+/// On failure (wrong object type, missing required rights, or
+/// `zx_handle_replace` failure), the consumed handle is dropped (closed via
+/// RAII) and `None` is returned.
+#[curry::verified]
+pub fn take_handle_info_checked(
+    slot: &mut HandleInfo,
+    expected_type: ObjectType,
+    expected_rights: Rights,
+) -> Option<NullableHandle> {
+    let actual_type = slot.object_type();
+    let actual_rights = slot.rights();
+    let handle = slot.take_handle();
+    if expected_type != ObjectType::NONE && actual_type != expected_type {
+        return None;
+    }
+    if expected_rights != Rights::SAME_RIGHTS
+        && actual_rights != Rights::SAME_RIGHTS
+        && actual_rights != expected_rights
+    {
+        if !actual_rights.contains(expected_rights) {
+            return None;
+        }
+        return handle.replace(expected_rights).ok();
+    }
+    Some(handle)
+}
+
+/// Eagerly validate and attenuate (via `zx_handle_replace`) every handle in
+/// `handles` against RFC-0028 `(expected_type, expected_rights)`, updating each
+/// slot in place.
+///
+/// On failure (wrong object type, missing required rights, or
+/// `zx_handle_replace` failure), closes the offending handle and all remaining
+/// handles in `handles` cleanly via RAII and returns `false`.
+#[curry::verified]
+pub fn validate_handle_slice_checked(
+    handles: &mut [HandleInfo],
+    expected_type: ObjectType,
+    expected_rights: Rights,
+) -> bool {
+    let mut i: usize = 0;
+    while i < handles.len() {
+        let Some(slot) = handles.get_mut(i) else {
+            return false;
+        };
+        let actual_type = slot.object_type();
+        let actual_rights = slot.rights();
+        let Some(checked) = take_handle_info_checked(slot, expected_type, expected_rights) else {
+            close_skipped_handles(handles);
+            return false;
+        };
+        let out_type = if expected_type != ObjectType::NONE { expected_type } else { actual_type };
+        let out_rights =
+            if expected_rights != Rights::SAME_RIGHTS { expected_rights } else { actual_rights };
+        *slot = HandleInfo::new(checked, out_type, out_rights);
+        i += 1;
+    }
+    true
 }

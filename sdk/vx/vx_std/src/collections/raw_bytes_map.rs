@@ -26,6 +26,9 @@ pub(crate) const BYTES_HEADER_SIZE: usize = size_of::<BytesSlotHeader>();
 
 const _: () = assert!(BYTES_HEADER_SIZE == 32);
 const _: () = assert!(align_of::<BytesSlotHeader>() == HEADER_ALIGN);
+const _: () = assert!(core::mem::offset_of!(BytesSlotHeader, prefix) == 0);
+const _: () = assert!(core::mem::offset_of!(BytesSlotHeader, key_ptr) == 16);
+const _: () = assert!(core::mem::offset_of!(BytesSlotHeader, key_len) == 24);
 
 /// Allocate a heap copy of `key` (returns null without allocating when empty).
 #[curry::verified]
@@ -56,6 +59,10 @@ unsafe fn free_key_buf(key_ptr: *mut u8, key_len: usize) {
 
 /// Non-generic open-addressed linear-probing map with heap-owned byte keys and
 /// fixed-layout value bytes.
+///
+/// Teardown is sealed via `#[curry::opaque(drop = Self::free_all)]`, which
+/// generates `impl Drop` delegating directly to `#[inline(never)] pub fn sealed_drop(&mut self)`.
+#[curry::opaque(drop = Self::free_all)]
 #[repr(transparent)]
 pub struct RawBytesMap(pub(crate) RawTable);
 
@@ -64,7 +71,7 @@ const _: () = assert!(align_of::<RawBytesMap>() == 8);
 
 impl RawBytesMap {
     /// Construct an empty [`RawBytesMap`] for values of layout `(val_size, val_align)`.
-    #[inline(always)]
+    #[curry::verified]
     pub const fn new(val_size: usize, val_align: usize) -> Option<Self> {
         let Some((val_offset, slot_stride, slot_align)) =
             compute_slot_layout(BYTES_HEADER_SIZE, val_size, val_align)
@@ -87,32 +94,32 @@ impl RawBytesMap {
     }
 
     /// Return the number of live entries.
-    #[inline(always)]
+    #[curry::verified]
     pub const fn len(&self) -> usize {
         self.0.len
     }
 
     /// Return the allocated bucket count (`0` or a power of 2 `>= 8`).
-    #[inline(always)]
+    #[curry::verified]
     pub const fn capacity(&self) -> usize {
         self.0.cap
     }
 
     /// Return `true` if the map contains no entries.
-    #[inline(always)]
+    #[curry::verified]
     pub const fn is_empty(&self) -> bool {
         self.0.len == 0
     }
 
     /// Reserve capacity for at least `additional` more entries.
-    #[inline(always)]
+    #[curry::verified]
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocError> {
         self.0.reserve_for(additional)
     }
 
     /// Advance `*cursor` to the next occupied slot and return a mutable pointer
     /// to its value bytes, or null when finished.
-    #[inline(always)]
+    #[curry::verified]
     pub fn next_occupied_val_ptr(&self, cursor: &mut usize) -> *mut u8 {
         self.0.next_occupied_val_ptr(cursor)
     }
@@ -328,12 +335,5 @@ impl RawBytesMap {
     pub fn free_all(&mut self) {
         self.clear();
         self.0.free_table_buf();
-    }
-}
-
-impl Drop for RawBytesMap {
-    #[curry::verified]
-    fn drop(&mut self) {
-        self.free_all();
     }
 }

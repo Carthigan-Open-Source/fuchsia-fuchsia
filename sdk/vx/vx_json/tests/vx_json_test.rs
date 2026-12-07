@@ -78,3 +78,27 @@ fn escape_encoder_and_atomic_overflow() {
     );
     assert_eq!(tiny_pos, 1);
 }
+
+#[test]
+fn rfc8259_rejects_invalid_utf8_in_skip_and_bounded_strings() {
+    // RFC 8259 §8.1: invalid UTF-8 bytes inside skipped string values/keys must fail validation.
+    assert!(!is_valid_object(b"{\"a\":\"\xff\"}", JsonDialect::Strict));
+    assert!(!is_valid_object(b"{\"a\":\"\xff\"}", JsonDialect::Json5));
+    assert!(!is_valid_object(b"{\"\xff\":\"a\"}", JsonDialect::Strict));
+    assert!(is_valid_object("{\"a\":\"é☃😀\"}".as_bytes(), JsonDialect::Strict));
+
+    let mut skip_cur = JsonCursor::new(b"\"abc\xffdef\"", JsonDialect::Strict);
+    assert!(skip_cur.skip_string() == Err(JsonError::InvalidUtf8));
+
+    // Bounded string read must also reject invalid UTF-8 when overflowing the output buffer.
+    let mut bcur = JsonCursor::new(b"\"abcdef\xff\"", JsonDialect::Strict);
+    let mut small = [0u8; 4];
+    let mut out_len = 77;
+    let mut overflow = false;
+    assert!(
+        bcur.read_string_bounded(&mut small, &mut out_len, &mut overflow)
+            == Err(JsonError::InvalidUtf8)
+    );
+    assert_eq!(out_len, 77);
+    assert!(!overflow);
+}

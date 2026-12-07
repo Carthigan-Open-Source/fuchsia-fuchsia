@@ -37,6 +37,12 @@ pub const FIDL_DYNAMIC_FLAGS_STRICT: u8 = 0x00;
 /// Flexible method dynamic flags (`0x80`).
 pub const FIDL_DYNAMIC_FLAGS_FLEXIBLE: u8 = 0x80;
 
+/// Bitmask of defined RFC-0138 dynamic flag bits (`FIDL_DYNAMIC_FLAGS_FLEXIBLE`, bit 7).
+///
+/// Unrecognized/reserved lower bits (`0x01..=0x7f`) are ignored on decode per RFC-0138
+/// and upstream `fidl::encoding::DynamicFlags::from_bits_truncate`.
+pub const FIDL_DYNAMIC_FLAGS_KNOWN_MASK: u8 = FIDL_DYNAMIC_FLAGS_FLEXIBLE;
+
 /// Upper 32 bits of word 0 of a canonical FIDL v2 strict transactional header:
 /// `at_rest_flags = [0x02, 0x00]`, `dynamic_flags = 0x00`, `magic = 0x01`.
 pub const FIDL_HEADER_WORD0_CANONICAL_UPPER: u64 = ((FIDL_MAGIC_NUMBER_INITIAL as u64) << 56)
@@ -95,6 +101,10 @@ pub const FIDL_ENVELOPE_FLAGS_INLINING: u32 = 0x0001;
 /// `zx_obj_type_t` wildcard (`ZX_OBJ_TYPE_NONE`): any object type is accepted.
 pub const ZX_OBJ_TYPE_NONE: u32 = 0;
 
+/// `zx_rights_t` wildcard (`ZX_RIGHT_SAME_RIGHTS`): unconstrained handle rights,
+/// matching `Schema.lean` (`zxRightSameRights`).
+pub const ZX_RIGHT_SAME_RIGHTS: u32 = 0x8000_0000;
+
 /// Envelope classification: invalid encoding.
 pub const ENVELOPE_INVALID: u32 = 0;
 /// Envelope classification: zero (absent) envelope (all 8 bytes zero).
@@ -139,6 +149,7 @@ const HANDLE_PRESENT: u32 = 2;
 // ============================================================================
 
 /// Kind of a valid FIDL v2 envelope.
+#[curry::stable]
 #[repr(u8)]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum EnvelopeKind {
@@ -151,12 +162,18 @@ pub enum EnvelopeKind {
 }
 
 /// Decoded valid FIDL v2 envelope header.
+#[curry::stable]
+#[repr(u16)]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Envelope {
-    Zero,
-    Inline { value: u32, num_handles: u16 },
-    OutOfLine { num_bytes: u32, num_handles: u16 },
+    Zero = 0,
+    Inline { num_handles: u16, value: u32 } = 1,
+    OutOfLine { num_handles: u16, num_bytes: u32 } = 2,
 }
+
+const _: () = assert!(core::mem::size_of::<Envelope>() == 8);
+const _: () = assert!(core::mem::align_of::<Envelope>() == 4);
+const _: () = assert!(core::mem::size_of::<Option<Envelope>>() == 8);
 
 impl Envelope {
     /// Return the [`EnvelopeKind`] of this envelope.
@@ -171,12 +188,18 @@ impl Envelope {
 }
 
 /// Decoded valid FIDL v2 union header.
+#[curry::stable]
+#[repr(u8)]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum UnionHeader {
-    Absent,
-    Known { ordinal: u64, env_kind: EnvelopeKind },
-    Unknown { ordinal: u64, env_kind: EnvelopeKind },
+    Absent = 0,
+    Known { env_kind: EnvelopeKind, ordinal: u64 } = 1,
+    Unknown { env_kind: EnvelopeKind, ordinal: u64 } = 2,
 }
+
+const _: () = assert!(core::mem::size_of::<UnionHeader>() == 16);
+const _: () = assert!(core::mem::align_of::<UnionHeader>() == 8);
+const _: () = assert!(core::mem::size_of::<Option<UnionHeader>>() == 16);
 
 // ============================================================================
 // Private Strict-Align Helpers
@@ -311,8 +334,11 @@ unsafe fn validate_handle_presence_impl(ptr: *const u8, len: usize, nullable: bo
 // Idiomatic Safe Rust Slice Validators & Header Helpers
 // ============================================================================
 
-/// Validate a 16-byte FIDL v2 strict transactional header at 8-byte-aligned
-/// `buf` against `expected_ordinal` and `require_nonzero_txid`.
+/// Validate a 16-byte FIDL v2 transactional header at 8-byte-aligned `buf`
+/// against `expected_ordinal` and `require_nonzero_txid`.
+///
+/// Per RFC-0138 (`0138_handling_unknown_interactions.md`), all 256 `dynamic_flags`
+/// values (`0x00..=0xff`) are accepted on known ordinals.
 ///
 /// Returns `Some(txid)` on success or `None` if invalid or unaligned.
 #[curry::verified]
@@ -327,8 +353,15 @@ pub fn check_header(buf: &[u8], expected_ordinal: u64, require_nonzero_txid: boo
 }
 
 /// Validate a 16-byte FIDL v2 transactional header at 8-byte-aligned `buf`
-/// against `expected_ordinal`, `require_nonzero_txid`, `dyn_flags`, and
-/// minimum body byte count `min_body`.
+/// against `expected_ordinal`, `require_nonzero_txid`, and minimum body byte
+/// count `min_body`.
+///
+/// Per RFC-0138 (`0138_handling_unknown_interactions.md`, "Dynamic concerns") and
+/// upstream Fuchsia dynsuite (`CLOSED_SERVER_TEST 14`, `OPEN_SERVER_TEST 35/37/39/41/43`),
+/// when receiving a **known** interaction (`ordinal == expected_ordinal`), bindings must
+/// NOT verify the strictness bit (`0x80`) or reject unrecognized dynamic flags; all 256
+/// `dynamic_flags` values (`0x00..=0xff`) are accepted. `dyn_flags` is retained in the
+/// signature for API/ABI stability and ignored on known ordinals.
 ///
 /// Returns `Some(txid)` on success or `None` if invalid or unaligned.
 #[curry::verified]
@@ -339,6 +372,7 @@ pub fn check_header_with_flags(
     dyn_flags: u8,
     min_body: usize,
 ) -> Option<u32> {
+    let _ = dyn_flags;
     if buf.len() < FIDL_HEADER_SIZE || ((buf.as_ptr() as usize) & 7) != 0 {
         return None;
     }
@@ -350,12 +384,10 @@ pub fn check_header_with_flags(
     let (word0, ordinal) = unsafe { (u64::from_le(*p), u64::from_le(*p.add(1))) };
     let txid = word0 as u32;
     let flags0 = ((word0 >> 32) & 0xff) as u8;
-    let msg_dyn_flags = ((word0 >> 48) & 0xff) as u8;
     let magic = ((word0 >> 56) & 0xff) as u8;
 
     if magic != FIDL_MAGIC_NUMBER_INITIAL
         || (flags0 & FIDL_AT_REST_FLAGS_0_USE_V2) != FIDL_AT_REST_FLAGS_0_USE_V2
-        || msg_dyn_flags != dyn_flags
         || ordinal == 0
         || ordinal != expected_ordinal
         || (require_nonzero_txid && txid == 0)
@@ -503,7 +535,11 @@ pub fn validate_handle_presence(buf: &[u8], nullable: bool) -> Option<bool> {
 
 /// Check a received handle's `(obj_type, rights)` against a FIDL
 /// `zx.Handle:<req_type, req_rights>` constraint.
+///
+/// Normalizes `ZX_RIGHT_SAME_RIGHTS` (`0x8000_0000`) to `0` (unconstrained
+/// rights), matching `Schema.checkHandleSpec` / `WirePredicates.handleRightsOk`.
 #[curry::verified]
 pub fn validate_handle_rights(obj_type: u32, rights: u32, req_type: u32, req_rights: u32) -> bool {
-    (req_type == ZX_OBJ_TYPE_NONE || obj_type == req_type) && (rights & req_rights) == req_rights
+    let eff_rights = if req_rights == ZX_RIGHT_SAME_RIGHTS { 0 } else { req_rights };
+    (req_type == ZX_OBJ_TYPE_NONE || obj_type == req_type) && (rights & eff_rights) == eff_rights
 }

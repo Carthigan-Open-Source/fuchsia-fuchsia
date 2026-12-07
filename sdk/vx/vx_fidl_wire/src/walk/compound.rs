@@ -16,7 +16,7 @@ use crate::format::{
     OP_VECTOR, TYPE_UNKNOWN, hdr_flags, hdr_inline_size, hdr_opcode, is_leaf_op,
 };
 use crate::leaf::check_leaf;
-use crate::stack::{Frame, FrameKind, LeafStatus, WalkState, claim_ool};
+use crate::stack::{FrameKind, LeafStatus, WalkState, claim_ool, push_frame};
 
 /// Enter an `OP_VECTOR` (non-trivial element type).
 #[curry::verified]
@@ -51,6 +51,9 @@ fn enter_vector(
     let Some(count) = count_opt else {
         return true;
     };
+    if count == 0 {
+        return true;
+    }
     if state.ool_depth >= MAX_OOL_DEPTH {
         return false;
     }
@@ -60,20 +63,17 @@ fn enter_vector(
     let Some(start) = claim_ool(&mut state.cur, body_len) else {
         return false;
     };
-    if count == 0 {
-        return true;
-    }
     let kind =
         if is_leaf_op(hdr_opcode(elem_hdr)) { FrameKind::SeqLeaf } else { FrameKind::SeqCompound };
-    let frame = Frame {
+    if !push_frame(
+        &mut state.stack,
         kind,
-        ool_dec: 1,
-        aux16: elem_size as u16,
-        a: start as u32,
-        b: elem_idx,
-        c: count as u32,
-    };
-    if !state.stack.push(frame) {
+        1,
+        elem_size as u16,
+        start as u32,
+        elem_idx,
+        count as u32,
+    ) {
         return false;
     }
     state.ool_depth += 1;
@@ -98,9 +98,7 @@ fn enter_array(state: &mut WalkState<'_>, tables: &[u32], idx: usize, off: usize
     }
     let kind =
         if is_leaf_op(hdr_opcode(elem_hdr)) { FrameKind::SeqLeaf } else { FrameKind::SeqCompound };
-    let frame =
-        Frame { kind, ool_dec: 0, aux16: elem_size as u16, a: off as u32, b: elem_idx, c: count };
-    state.stack.push(frame)
+    push_frame(&mut state.stack, kind, 0, elem_size as u16, off as u32, elem_idx, count)
 }
 
 /// Enter an `OP_STRUCT` (pushes a `FrameKind::Struct` if `num_ops > 0`).
@@ -112,15 +110,7 @@ fn enter_struct(state: &mut WalkState<'_>, tables: &[u32], idx: usize, off: usiz
     if num_ops == 0 {
         return true;
     }
-    let frame = Frame {
-        kind: FrameKind::Struct,
-        ool_dec: 0,
-        aux16: 0,
-        a: off as u32,
-        b: (idx + 2) as u32,
-        c: num_ops,
-    };
-    state.stack.push(frame)
+    push_frame(&mut state.stack, FrameKind::Struct, 0, 0, off as u32, (idx + 2) as u32, num_ops)
 }
 
 /// Finish entering a present `OP_BOX` after claiming `p` out-of-line.
@@ -197,15 +187,15 @@ fn enter_table(state: &mut WalkState<'_>, tables: &[u32], idx: usize, off: usize
     }
     let p = state.cur.ool;
     state.cur.ool = p + arr_len;
-    let frame = Frame {
-        kind: FrameKind::Table,
-        ool_dec: 1,
-        aux16: 1,
-        a: p as u32,
-        b: (idx + 1) as u32,
-        c: max_ord as u32,
-    };
-    if !state.stack.push(frame) {
+    if !push_frame(
+        &mut state.stack,
+        FrameKind::Table,
+        1,
+        1,
+        p as u32,
+        (idx + 1) as u32,
+        max_ord as u32,
+    ) {
         return false;
     }
     state.ool_depth += 1;

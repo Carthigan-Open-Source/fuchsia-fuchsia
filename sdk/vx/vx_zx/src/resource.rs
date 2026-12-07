@@ -16,6 +16,7 @@ use crate::rights::Rights;
 use crate::status::Status;
 
 /// Resource kinds (`zx_rsrc_kind_t`), mirroring `zircon/syscalls/resource.h`.
+#[curry::stable]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
 pub struct ResourceKind(u32);
@@ -39,6 +40,7 @@ impl ResourceKind {
 }
 
 /// Resource creation flags (`zx_rsrc_flags_t`), mirroring `zircon/syscalls/resource.h`.
+#[curry::stable]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
 pub struct ResourceFlags(u32);

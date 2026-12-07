@@ -2,15 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Zircon system & monotonic clock queries (`zx_system_*`, `zx_clock_get_monotonic`),
-//! mirroring upstream `sdk/rust/zx/src/system.rs` and `clock.rs`.
+//! Zircon system & clock queries (`zx_system_*`, `zx_clock_get_monotonic`,
+//! `zx_clock_get_boot`), mirroring upstream `sdk/rust/zx/src/system.rs` and `time.rs`.
 
 use vx_sys::{
     ZX_HANDLE_INVALID, ZX_SYSTEM_EVENT_IMMINENT_OUT_OF_MEMORY,
     ZX_SYSTEM_EVENT_MEMORY_PRESSURE_CRITICAL, ZX_SYSTEM_EVENT_MEMORY_PRESSURE_NORMAL,
-    ZX_SYSTEM_EVENT_MEMORY_PRESSURE_WARNING, ZX_SYSTEM_EVENT_OUT_OF_MEMORY, ZxHandle,
-    ZxInstantMono, zx_clock_get_monotonic, zx_system_event_type_t, zx_system_get_event,
-    zx_system_get_page_size,
+    ZX_SYSTEM_EVENT_MEMORY_PRESSURE_WARNING, ZX_SYSTEM_EVENT_OUT_OF_MEMORY, ZX_TIME_INFINITE,
+    ZxHandle, ZxInstantBoot, ZxInstantMono, zx_clock_get_boot, zx_clock_get_monotonic,
+    zx_system_event_type_t, zx_system_get_event, zx_system_get_page_size,
 };
 
 use crate::event::Event;
@@ -18,6 +18,7 @@ use crate::job::Job;
 use crate::status::Status;
 
 /// System memory-pressure event kinds (`zx_system_event_type_t`).
+#[curry::stable]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 #[repr(transparent)]
 pub struct SystemEventType(zx_system_event_type_t);
@@ -47,11 +48,54 @@ pub fn system_get_page_size() -> usize {
     unsafe { zx_system_get_page_size() as usize }
 }
 
+/// A timestamp from the Zircon boot clock (`zx_instant_boot_t`), which advances
+/// even while the system is suspended (mirroring upstream `zx::BootInstant`).
+#[curry::stable]
+#[derive(Copy, Clone, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[repr(transparent)]
+pub struct BootInstant(ZxInstantBoot);
+
+impl BootInstant {
+    /// Zero boot timestamp (`0` nanoseconds).
+    pub const ZERO: Self = Self(0);
+
+    /// Infinite future boot timestamp (`ZX_TIME_INFINITE`).
+    pub const INFINITE: Self = Self(ZX_TIME_INFINITE);
+
+    /// Infinite past boot timestamp (`i64::MIN`).
+    pub const INFINITE_PAST: Self = Self(i64::MIN);
+
+    /// Construct a [`BootInstant`] from a raw nanosecond count.
+    #[inline(always)]
+    pub const fn from_nanos(nanos: ZxInstantBoot) -> Self {
+        Self(nanos)
+    }
+
+    /// Return the raw nanosecond count (`zx_instant_boot_t`).
+    #[inline(always)]
+    pub const fn into_nanos(self) -> ZxInstantBoot {
+        self.0
+    }
+
+    /// Read the current boot clock via `zx_clock_get_boot`.
+    #[inline(always)]
+    pub fn get() -> Self {
+        Self(clock_get_boot())
+    }
+}
+
 /// Return the current monotonic time in nanoseconds (`zx_clock_get_monotonic`).
 #[inline(always)]
 pub fn clock_get_monotonic() -> ZxInstantMono {
     // SAFETY: `zx_clock_get_monotonic` is a pure vDSO query taking no arguments.
     unsafe { zx_clock_get_monotonic() }
+}
+
+/// Return the current boot time in nanoseconds (`zx_clock_get_boot`).
+#[inline(always)]
+pub fn clock_get_boot() -> ZxInstantBoot {
+    // SAFETY: `zx_clock_get_boot` is a pure vDSO query taking no arguments.
+    unsafe { zx_clock_get_boot() }
 }
 
 /// Retrieve a kernel-signaled system memory-pressure event handle via `zx_system_get_event`.

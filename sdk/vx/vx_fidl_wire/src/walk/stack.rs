@@ -9,8 +9,13 @@ use core::mem::MaybeUninit;
 use vx_fidl_wire::all_zero;
 use vx_zx::HandleInfo;
 
-/// Explicit walker stack capacity (covers 32 nested OOL envelopes + 32 containers + 16 inline levels).
-pub(crate) const MAX_STACK: usize = 80;
+/// Explicit walker stack capacity.
+///
+/// Paired with in-place `PopOol` coalescing in [`push_frame`] and tail-slot compression in
+/// `step_table_nonzero_slot`, 100 frames cover even 3 irreducible non-tail frames per OOL level
+/// across all 32 FIDL out-of-line levels (including leaf compound containers: `32 * 3 + 4 = 100`)
+/// while keeping total AArch64 call stack usage within `walk_check_test`'s 2048 B budget.
+pub(crate) const MAX_STACK: usize = 100;
 
 /// Mutable byte and handle traversal cursor (48 bytes, matching `FidlCursor`).
 #[repr(C)]
@@ -66,12 +71,12 @@ const _: () = assert!(core::mem::size_of::<Frame>() == 16);
 const _: () = assert!(core::mem::align_of::<Frame>() == 4);
 
 /// Fixed-capacity explicit frame stack backed by uninitialized storage to avoid
-/// zeroing `MAX_STACK * 16` (1,280 bytes) on every IPC validation call.
+/// zeroing `MAX_STACK * 16` (1,600 bytes) on every IPC validation call.
 ///
 /// Invariant: `self.sp <= MAX_STACK`, and `self.slots[0..self.sp]` are initialized.
 #[repr(C)]
 pub(crate) struct WalkStack {
-    pub(crate) sp: usize,
+    pub(crate) sp: u32,
     slots: [MaybeUninit<Frame>; MAX_STACK],
 }
 
@@ -83,49 +88,81 @@ impl WalkStack {
     }
 
     #[inline(always)]
-    pub(crate) fn push(&mut self, frame: Frame) -> bool {
-        if self.sp >= MAX_STACK {
+    pub(crate) fn push_coalesced(&mut self, mut frame: Frame) -> bool {
+        let sp = self.sp as usize;
+        if sp > 0 && sp <= MAX_STACK {
+            // SAFETY: `0 < sp <= MAX_STACK` and invariant guarantees `slots[sp - 1]`
+            // was initialized by `push_coalesced`.
+            let top = unsafe { self.slots.get_unchecked_mut(sp - 1).assume_init_mut() };
+            if top.kind == FrameKind::PopOol {
+                // Coalesce pending `ool_dec` into `frame` in-place (zero extra slot).
+                // Total `ool_dec` across the stack equals `ool_depth <= 32`, so `u8` never wraps.
+                frame.ool_dec = frame.ool_dec.saturating_add(top.ool_dec);
+                *top = frame;
+                return true;
+            }
+        }
+        if sp >= MAX_STACK {
             return false;
         }
-        // SAFETY: `self.sp < MAX_STACK`, so `slots.get_unchecked_mut(self.sp)` is in-bounds
-        // and writing initializes slot `self.sp` before incrementing `self.sp`.
+        // SAFETY: `sp < MAX_STACK`, so `slots.get_unchecked_mut(sp)` is in-bounds
+        // and writing initializes slot `sp` before incrementing `self.sp`.
         unsafe {
-            self.slots.get_unchecked_mut(self.sp).write(frame);
+            self.slots.get_unchecked_mut(sp).write(frame);
         }
-        self.sp += 1;
+        self.sp = (sp + 1) as u32;
         true
     }
 
     #[inline(always)]
     pub(crate) fn top(&self) -> Option<Frame> {
-        if self.sp == 0 || self.sp > MAX_STACK {
+        let sp = self.sp as usize;
+        if sp == 0 || sp > MAX_STACK {
             return None;
         }
-        // SAFETY: `0 < self.sp <= MAX_STACK` and invariant guarantees `slots[self.sp - 1]`
-        // was initialized by `push`.
-        Some(unsafe { self.slots.get_unchecked(self.sp - 1).assume_init() })
+        // SAFETY: `0 < sp <= MAX_STACK` and invariant guarantees `slots[sp - 1]`
+        // was initialized by `push_coalesced`.
+        Some(unsafe { self.slots.get_unchecked(sp - 1).assume_init() })
     }
 
     #[inline(always)]
     pub(crate) fn top_mut(&mut self) -> Option<&mut Frame> {
-        if self.sp == 0 || self.sp > MAX_STACK {
+        let sp = self.sp as usize;
+        if sp == 0 || sp > MAX_STACK {
             return None;
         }
-        // SAFETY: `0 < self.sp <= MAX_STACK` and invariant guarantees `slots[self.sp - 1]`
-        // was initialized by `push`.
-        Some(unsafe { self.slots.get_unchecked_mut(self.sp - 1).assume_init_mut() })
+        // SAFETY: `0 < sp <= MAX_STACK` and invariant guarantees `slots[sp - 1]`
+        // was initialized by `push_coalesced`.
+        Some(unsafe { self.slots.get_unchecked_mut(sp - 1).assume_init_mut() })
     }
 
     #[inline(always)]
     pub(crate) fn pop(&mut self) -> Option<Frame> {
-        if self.sp == 0 || self.sp > MAX_STACK {
+        let sp = self.sp as usize;
+        if sp == 0 || sp > MAX_STACK {
             return None;
         }
-        self.sp -= 1;
-        // SAFETY: `self.sp < MAX_STACK` was previously `< old_sp`, so `slots[self.sp]`
-        // was initialized by `push` (`Frame: Copy`).
-        Some(unsafe { self.slots.get_unchecked(self.sp).assume_init() })
+        let next_sp = sp - 1;
+        self.sp = next_sp as u32;
+        // SAFETY: `next_sp < MAX_STACK` was previously `< old_sp`, so `slots[next_sp]`
+        // was initialized by `push_coalesced` (`Frame: Copy`).
+        Some(unsafe { self.slots.get_unchecked(next_sp).assume_init() })
     }
+}
+
+/// Push a frame onto `stack`, coalescing in-place into any pending top `FrameKind::PopOol`
+/// so OOL-depth restoration never consumes an extra stack slot.
+#[curry::verified]
+pub(crate) fn push_frame(
+    stack: &mut WalkStack,
+    kind: FrameKind,
+    ool_dec: u8,
+    aux16: u16,
+    a: u32,
+    b: u32,
+    c: u32,
+) -> bool {
+    stack.push_coalesced(Frame { kind, ool_dec, aux16, a, b, c })
 }
 
 /// Complete non-recursive walker state (allocated once on compound validation).
@@ -139,18 +176,18 @@ pub(crate) struct WalkState<'a> {
 /// Mutable state for advancing a struct's op list across pads and leaf fields.
 #[repr(C)]
 pub(crate) struct StructWalkCursor {
-    pub(crate) op_idx: usize,
+    pub(crate) op_idx: u32,
     pub(crate) rem: u32,
     pub(crate) child_type: u32,
-    pub(crate) child_off: usize,
+    pub(crate) child_off: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<StructWalkCursor>() == 24);
-const _: () = assert!(core::mem::align_of::<StructWalkCursor>() == 8);
+const _: () = assert!(core::mem::size_of::<StructWalkCursor>() == 16);
+const _: () = assert!(core::mem::align_of::<StructWalkCursor>() == 4);
 const _: () = assert!(core::mem::offset_of!(StructWalkCursor, op_idx) == 0);
-const _: () = assert!(core::mem::offset_of!(StructWalkCursor, rem) == 8);
-const _: () = assert!(core::mem::offset_of!(StructWalkCursor, child_type) == 12);
-const _: () = assert!(core::mem::offset_of!(StructWalkCursor, child_off) == 16);
+const _: () = assert!(core::mem::offset_of!(StructWalkCursor, rem) == 4);
+const _: () = assert!(core::mem::offset_of!(StructWalkCursor, child_type) == 8);
+const _: () = assert!(core::mem::offset_of!(StructWalkCursor, child_off) == 12);
 
 /// Result of advancing a struct's op list in-place over pads and leaf fields.
 #[repr(u8)]

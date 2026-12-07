@@ -12,6 +12,8 @@ pub use ::core::fmt::{Debug, Display, Error, Formatter, Result, Write};
 /// Error returned when an append would exceed a [`StrBuf`]'s fixed capacity.
 ///
 /// Zero-sized so `Result<(), BufOverflow>` fits in a single register (`1 B`).
+#[curry::stable]
+#[repr(C)]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct BufOverflow;
 
@@ -63,17 +65,17 @@ pub fn str_buf_push_bytes(
 /// All mutating byte-copy work delegates to the non-generic verified core
 /// [`str_buf_push_bytes`] behind `#[inline(always)]` wrappers so callers stay
 /// ergonomic while compiled objects contain zero monomorphized generic loops.
-// Note: intentionally `#[repr(Rust)]` with explicit layout assertions below for
-// `StrBuf<64>` (`buf@+0, len@+64`) and `StrBuf<255>` (`len@+0, buf@+8`).
+#[curry::opaque(generic)]
+#[repr(C)]
 pub struct StrBuf<const N: usize> {
-    buf: [MaybeUninit<u8>; N],
     len: usize,
+    buf: [MaybeUninit<u8>; N],
 }
 
 const _: () = assert!(::core::mem::size_of::<StrBuf<64>>() == 72);
 const _: () = assert!(::core::mem::align_of::<StrBuf<64>>() == 8);
-const _: () = assert!(::core::mem::offset_of!(StrBuf<64>, buf) == 0);
-const _: () = assert!(::core::mem::offset_of!(StrBuf<64>, len) == 64);
+const _: () = assert!(::core::mem::offset_of!(StrBuf<64>, len) == 0);
+const _: () = assert!(::core::mem::offset_of!(StrBuf<64>, buf) == 8);
 const _: () = assert!(::core::mem::size_of::<StrBuf<255>>() == 264);
 const _: () = assert!(::core::mem::align_of::<StrBuf<255>>() == 8);
 const _: () = assert!(::core::mem::offset_of!(StrBuf<255>, len) == 0);
