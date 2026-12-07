@@ -12,6 +12,9 @@
         {
             type: "expect_failure",
             matchers: [
+                // TODO: https://fxbug.dev/507966123 - Enforce BPF map FD open flags on map ops.
+                "BpfPinAccessEnforcementTest.OpenModeEnforcesSelinuxMapPermissions",
+
                 // TODO: https://fxbug.dev/398662840 - Support SELinux context= and rootcontext=
                 // mount options on cgroupfs v2.
                 "CgroupFs/CgroupFsTest.SecondMountWithDifferentOptionsChangesLabels/Context",

@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <lib/fit/defer.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <syscall.h>
@@ -64,11 +65,11 @@ std::string BpfFlagsToString(uint32_t flags) {
 
 int BpfGetMapId(const int fd) {
   struct bpf_map_info info = {};
-  union bpf_attr attr = {.info = {
-                             .bpf_fd = static_cast<uint32_t>(fd),
-                             .info_len = sizeof(info),
-                             .info = reinterpret_cast<uint64_t>(&info),
-                         }};
+  union bpf_attr attr;
+  memset(&attr, 0, sizeof(attr));
+  attr.info.bpf_fd = static_cast<uint32_t>(fd);
+  attr.info.info_len = sizeof(info);
+  attr.info.info = reinterpret_cast<uint64_t>(&info);
   int rv = bpf(BPF_OBJ_GET_INFO_BY_FD, &attr);
   if (rv) {
     return rv;
@@ -81,13 +82,13 @@ int BpfGetMapId(const int fd) {
 }
 
 fbl::unique_fd CreateArrayMap() {
-  bpf_attr attr = {
-      .map_type = BPF_MAP_TYPE_ARRAY,
-      .key_size = sizeof(int),
-      .value_size = static_cast<uint32_t>(getpagesize()),
-      .max_entries = 1,
-      .map_flags = BPF_F_MMAPABLE,
-  };
+  bpf_attr attr;
+  memset(&attr, 0, sizeof(attr));
+  attr.map_type = BPF_MAP_TYPE_ARRAY;
+  attr.key_size = sizeof(int);
+  attr.value_size = static_cast<uint32_t>(getpagesize());
+  attr.max_entries = 1;
+  attr.map_flags = BPF_F_MMAPABLE;
 
   return fbl::unique_fd(bpf(BPF_MAP_CREATE, &attr));
 }
@@ -193,12 +194,12 @@ INSTANTIATE_TEST_SUITE_P(
     });
 
 fbl::unique_fd CreateLruHashMap() {
-  bpf_attr attr = {
-      .map_type = BPF_MAP_TYPE_LRU_HASH,
-      .key_size = sizeof(int),
-      .value_size = sizeof(int),
-      .max_entries = 10,
-  };
+  bpf_attr attr;
+  memset(&attr, 0, sizeof(attr));
+  attr.map_type = BPF_MAP_TYPE_LRU_HASH;
+  attr.key_size = sizeof(int);
+  attr.value_size = sizeof(int);
+  attr.max_entries = 10;
 
   return fbl::unique_fd(bpf(BPF_MAP_CREATE, &attr));
 }
@@ -298,10 +299,10 @@ struct BpfPinTestParam {
 const char PIN_PATH[] = "/sys/fs/bpf/foo";
 
 auto ScopedBpfPin(int bpf_fd) {
-  bpf_attr attr = {
-      .pathname = reinterpret_cast<uintptr_t>(PIN_PATH),
-      .bpf_fd = static_cast<unsigned>(bpf_fd),
-  };
+  bpf_attr attr;
+  memset(&attr, 0, sizeof(attr));
+  attr.pathname = reinterpret_cast<uintptr_t>(PIN_PATH);
+  attr.bpf_fd = static_cast<unsigned>(bpf_fd);
   int result = bpf(BPF_OBJ_PIN, &attr);
   EXPECT_THAT(result, SyscallSucceeds());
   return fit::defer([pinned = (result == 0)]() {
@@ -319,10 +320,10 @@ void CheckPinnedBpfObjectAccess(fbl::unique_fd object_fd, std::string_view short
   auto pin = ScopedBpfPin(object_fd.get());
 
   EXPECT_TRUE(RunSubprocessAs(label.c_str(), [&] {
-    bpf_attr attr = {
-        .pathname = reinterpret_cast<uintptr_t>(PIN_PATH),
-        .file_flags = flags,
-    };
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.pathname = reinterpret_cast<uintptr_t>(PIN_PATH);
+    attr.file_flags = flags;
     fbl::unique_fd result(bpf(BPF_OBJ_GET, &attr));
     EXPECT_THAT(result.get(), SyscallSucceedsOrFailsWithErrno(should_succeed, EACCES));
   }));
@@ -387,10 +388,10 @@ TEST_P(BpfFcntlLockTest, DoesNotRequireFileLock) {
   auto pin = ScopedBpfPin(mappable_map_fd.get());
 
   EXPECT_TRUE(RunSubprocessAs(kContextLackingLockPermission, [&] {
-    bpf_attr attr = {
-        .pathname = reinterpret_cast<uintptr_t>(PIN_PATH),
-        .file_flags = 0,
-    };
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.pathname = reinterpret_cast<uintptr_t>(PIN_PATH);
+    attr.file_flags = 0;
     fbl::unique_fd fd(bpf(BPF_OBJ_GET, &attr));
     ASSERT_THAT(fd.get(), SyscallSucceeds());
 
@@ -443,16 +444,104 @@ TEST(BpfFlockTest, DoesNotRequireFileLock) {
   auto pin = ScopedBpfPin(mappable_map_fd.get());
 
   EXPECT_TRUE(RunSubprocessAs(kContextLackingLockPermission, [&] {
-    bpf_attr attr = {
-        .pathname = reinterpret_cast<uintptr_t>(PIN_PATH),
-        .file_flags = 0,
-    };
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.pathname = reinterpret_cast<uintptr_t>(PIN_PATH);
+    attr.file_flags = 0;
     fbl::unique_fd fd(bpf(BPF_OBJ_GET, &attr));
     ASSERT_THAT(fd.get(), SyscallSucceeds());
 
     int lock_ret = flock(fd.get(), LOCK_EX);
     EXPECT_THAT(lock_ret, SyscallSucceeds());
   }));
+}
+
+TEST(BpfPinAccessEnforcementTest, OpenModeEnforcesSelinuxMapPermissions) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  constexpr char kPinPath[] = "/sys/fs/bpf/pin_access_enforcement";
+
+  int key = 1;
+  int value = 42;
+  auto map_op = [](int cmd, int fd, int* k, int* v) {
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.map_fd = static_cast<uint32_t>(fd);
+    attr.key = reinterpret_cast<uint64_t>(k);
+    attr.value = reinterpret_cast<uint64_t>(v);
+    return bpf(cmd, &attr);
+  };
+  auto map_get_next_key = [](int fd, int* next_key) {
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.map_fd = static_cast<uint32_t>(fd);
+    attr.next_key = reinterpret_cast<uint64_t>(next_key);
+    return bpf(BPF_MAP_GET_NEXT_KEY, &attr);
+  };
+  auto map_delete = [](int fd, int* k) {
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.map_fd = static_cast<uint32_t>(fd);
+    attr.key = reinterpret_cast<uint64_t>(k);
+    return bpf(BPF_MAP_DELETE_ELEM, &attr);
+  };
+  auto map_freeze = [](int fd) {
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.map_fd = static_cast<uint32_t>(fd);
+    return bpf(BPF_MAP_FREEZE, &attr);
+  };
+
+  struct Case {
+    const char* short_domain;
+    uint32_t file_flags;
+    bool allow_read;
+    bool allow_write;
+  };
+  for (const Case& tc : {
+           Case{"no_map_write", BPF_F_RDONLY, true, false},
+           Case{"no_map_read", BPF_F_WRONLY, false, true},
+       }) {
+    SCOPED_TRACE(tc.short_domain);
+
+    bpf_attr create_attr;
+    memset(&create_attr, 0, sizeof(create_attr));
+    create_attr.map_type = BPF_MAP_TYPE_HASH;
+    create_attr.key_size = sizeof(int);
+    create_attr.value_size = sizeof(int);
+    create_attr.max_entries = 10;
+    fbl::unique_fd map_fd(bpf(BPF_MAP_CREATE, &create_attr));
+    ASSERT_THAT(map_fd.get(), SyscallSucceeds());
+    ASSERT_THAT(map_op(BPF_MAP_UPDATE_ELEM, map_fd.get(), &key, &value), SyscallSucceeds());
+
+    unlink(kPinPath);
+    bpf_attr pin_attr;
+    memset(&pin_attr, 0, sizeof(pin_attr));
+    pin_attr.pathname = reinterpret_cast<uint64_t>(kPinPath);
+    pin_attr.bpf_fd = static_cast<uint32_t>(map_fd.get());
+    ASSERT_THAT(bpf(BPF_OBJ_PIN, &pin_attr), SyscallSucceeds());
+    auto cleanup_pin = fit::defer([&]() { EXPECT_THAT(unlink(kPinPath), SyscallSucceeds()); });
+
+    EXPECT_TRUE(RunSubprocessAs(MakePinLabel(tc.short_domain), [&] {
+      bpf_attr get_attr;
+      memset(&get_attr, 0, sizeof(get_attr));
+      get_attr.pathname = reinterpret_cast<uint64_t>(kPinPath);
+      get_attr.file_flags = tc.file_flags;
+      fbl::unique_fd fd(bpf(BPF_OBJ_GET, &get_attr));
+      ASSERT_THAT(fd.get(), SyscallSucceeds());
+
+      int out_val = 0;
+      EXPECT_THAT(map_op(BPF_MAP_LOOKUP_ELEM, fd.get(), &key, &out_val),
+                  SyscallSucceedsOrFailsWithErrno(tc.allow_read, EPERM));
+      int next_key = 0;
+      EXPECT_THAT(map_get_next_key(fd.get(), &next_key),
+                  SyscallSucceedsOrFailsWithErrno(tc.allow_read, EPERM));
+      EXPECT_THAT(map_op(BPF_MAP_UPDATE_ELEM, fd.get(), &key, &value),
+                  SyscallSucceedsOrFailsWithErrno(tc.allow_write, EPERM));
+      EXPECT_THAT(map_delete(fd.get(), &key),
+                  SyscallSucceedsOrFailsWithErrno(tc.allow_write, EPERM));
+      EXPECT_THAT(map_freeze(fd.get()), SyscallSucceedsOrFailsWithErrno(tc.allow_write, EPERM));
+    }));
+  }
 }
 
 }  // namespace

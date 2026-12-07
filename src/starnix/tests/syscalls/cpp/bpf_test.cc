@@ -310,30 +310,87 @@ class BpfTestBase : public testing::Test {
     return fbl::unique_fd(bpf(BPF_MAP_CREATE, &attr));
   }
 
-  int BpfGetMapId(const int fd) {
-    struct bpf_map_info info = {};
-    union bpf_attr attr = {.info = {
-                               .bpf_fd = static_cast<uint32_t>(fd),
-                               .info_len = sizeof(info),
-                               .info = reinterpret_cast<uint64_t>(&info),
-                           }};
-    int rv = bpf(BPF_OBJ_GET_INFO_BY_FD, &attr);
-    if (rv)
-      return rv;
-    if (attr.info.info_len < offsetof(bpf_map_info, id) + sizeof(info.id)) {
-      errno = EOPNOTSUPP;
-      return -1;
+  fbl::unique_fd LoadIntBtf() {
+    struct IntBtf {
+      btf_header header;
+      btf_type int_type;
+      uint32_t int_encoding;
+      char str_section[5];
+    } __attribute__((packed));
+
+    static constexpr IntBtf kIntBtf = {
+        .header = {
+            .magic = BTF_MAGIC,
+            .version = BTF_VERSION,
+            .flags = 0,
+            .hdr_len = sizeof(btf_header),
+            .type_off = 0,
+            .type_len = sizeof(btf_type) + sizeof(uint32_t),
+            .str_off = sizeof(btf_type) + sizeof(uint32_t),
+            .str_len = sizeof(kIntBtf.str_section),
+        },
+        .int_type = {
+            .name_off = 1,
+            .info = static_cast<uint32_t>(BTF_KIND_INT) << 24,
+            .size = sizeof(int),
+        },
+        .int_encoding = (static_cast<uint32_t>(BTF_INT_SIGNED) << 24) | 32u,
+        .str_section = {'\0', 'i', 'n', 't', '\0'},
     };
-    return info.id;
+
+    bpf_attr btf_attr;
+    memset(&btf_attr, 0, sizeof(btf_attr));
+    btf_attr.btf = reinterpret_cast<uint64_t>(&kIntBtf);
+    btf_attr.btf_size = sizeof(kIntBtf);
+    return fbl::unique_fd(bpf(BPF_BTF_LOAD, &btf_attr));
+  }
+
+  fbl::unique_fd TryCreateSkStorageMap(int btf_fd, uint32_t flags) {
+    bpf_attr map_attr;
+    memset(&map_attr, 0, sizeof(map_attr));
+    map_attr.map_type = BPF_MAP_TYPE_SK_STORAGE;
+    map_attr.key_size = sizeof(int);
+    map_attr.value_size = sizeof(int);
+    map_attr.max_entries = 0;
+    map_attr.map_flags = flags;
+    map_attr.btf_fd = static_cast<uint32_t>(btf_fd);
+    map_attr.btf_key_type_id = 1;
+    map_attr.btf_value_type_id = 1;
+    return fbl::unique_fd(bpf(BPF_MAP_CREATE, &map_attr));
+  }
+
+  fit::result<int, struct bpf_map_info> GetMapInfo(int fd) {
+    struct bpf_map_info info = {};
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.info.bpf_fd = static_cast<uint32_t>(fd);
+    attr.info.info_len = sizeof(info);
+    attr.info.info = reinterpret_cast<uint64_t>(&info);
+    if (bpf(BPF_OBJ_GET_INFO_BY_FD, &attr) != 0) {
+      return fit::error(errno);
+    }
+    if (attr.info.info_len < offsetof(bpf_map_info, map_flags) + sizeof(info.map_flags)) {
+      return fit::error(EOPNOTSUPP);
+    }
+    return fit::ok(info);
+  }
+
+  int BpfGetMapId(const int fd) {
+    auto info = GetMapInfo(fd);
+    if (info.is_error()) {
+      errno = info.error_value();
+      return -1;
+    }
+    return static_cast<int>(info->id);
   }
 
   int BpfGetProgId(const int fd) {
     struct bpf_prog_info info = {};
-    union bpf_attr attr = {.info = {
-                               .bpf_fd = static_cast<uint32_t>(fd),
-                               .info_len = sizeof(info),
-                               .info = reinterpret_cast<uint64_t>(&info),
-                           }};
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.info.bpf_fd = static_cast<uint32_t>(fd);
+    attr.info.info_len = sizeof(info);
+    attr.info.info = reinterpret_cast<uint64_t>(&info);
     int rv = bpf(BPF_OBJ_GET_INFO_BY_FD, &attr);
     if (rv)
       return rv;
@@ -361,6 +418,84 @@ class BpfTestBase : public testing::Test {
       }
     }
     return res;
+  }
+
+  int MapUpdate(int fd, const void* key, const void* value) {
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.map_fd = static_cast<uint32_t>(fd);
+    attr.key = reinterpret_cast<uint64_t>(key);
+    attr.value = reinterpret_cast<uint64_t>(value);
+    return bpf(BPF_MAP_UPDATE_ELEM, &attr);
+  }
+
+  int MapLookup(int fd, const void* key, void* value) {
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.map_fd = static_cast<uint32_t>(fd);
+    attr.key = reinterpret_cast<uint64_t>(key);
+    attr.value = reinterpret_cast<uint64_t>(value);
+    return bpf(BPF_MAP_LOOKUP_ELEM, &attr);
+  }
+
+  int MapDelete(int fd, const void* key) {
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.map_fd = static_cast<uint32_t>(fd);
+    attr.key = reinterpret_cast<uint64_t>(key);
+    return bpf(BPF_MAP_DELETE_ELEM, &attr);
+  }
+
+  int MapGetNextKey(int fd, void* next_key) {
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.map_fd = static_cast<uint32_t>(fd);
+    attr.next_key = reinterpret_cast<uint64_t>(next_key);
+    return bpf(BPF_MAP_GET_NEXT_KEY, &attr);
+  }
+
+  int MapFreeze(int fd) {
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.map_fd = static_cast<uint32_t>(fd);
+    return bpf(BPF_MAP_FREEZE, &attr);
+  }
+
+  fbl::unique_fd MapGetFdById(uint32_t map_id, uint32_t open_flags = 0) {
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.map_id = map_id;
+    attr.open_flags = open_flags;
+    return fbl::unique_fd(bpf(BPF_MAP_GET_FD_BY_ID, &attr));
+  }
+
+  void ExpectReadOnlyMapFd(int ro_fd, int rw_fd, int key) {
+    int out_val = 0;
+    EXPECT_THAT(MapLookup(ro_fd, &key, &out_val), SyscallSucceeds());
+    int next_key = 0;
+    EXPECT_THAT(MapGetNextKey(ro_fd, &next_key), SyscallSucceeds());
+
+    int val = 43;
+    EXPECT_THAT(MapUpdate(ro_fd, &key, &val), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(MapDelete(ro_fd, &key), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(MapFreeze(ro_fd), SyscallFailsWithErrno(EPERM));
+
+    // Failed freeze via a read-only FD must leave the map writable via the RW FD.
+    EXPECT_THAT(MapUpdate(rw_fd, &key, &val), SyscallSucceeds());
+  }
+
+  // Leaves the underlying map frozen.
+  void ExpectWriteOnlyMapFd(int wo_fd, int key) {
+    int out_val = 0;
+    EXPECT_THAT(MapLookup(wo_fd, &key, &out_val), SyscallFailsWithErrno(EPERM));
+
+    int next_key = 0;
+    EXPECT_THAT(MapGetNextKey(wo_fd, &next_key), SyscallFailsWithErrno(EPERM));
+
+    int val = 44;
+    EXPECT_THAT(MapUpdate(wo_fd, &key, &val), SyscallSucceeds());
+    EXPECT_THAT(MapDelete(wo_fd, &key), SyscallSucceeds());
+    EXPECT_THAT(MapFreeze(wo_fd), SyscallSucceeds());
   }
 };
 
@@ -400,27 +535,20 @@ class BpfMapTest : public BpfTestBase {
   void CheckMapInfo() { CheckMapInfo(map_fd_.get()); }
 
   void CheckMapInfo(int map_fd) {
-    struct bpf_map_info map_info;
-    bpf_attr attr = {
-        .info = {
-            .bpf_fd = (unsigned)map_fd,
-            .info_len = sizeof(map_info),
-            .info = (uintptr_t)&map_info,
-        },
-    };
-    EXPECT_EQ(bpf(BPF_OBJ_GET_INFO_BY_FD, &attr), 0) << strerror(errno);
-    EXPECT_EQ(map_info.type, BPF_MAP_TYPE_HASH);
-    EXPECT_EQ(map_info.key_size, sizeof(int));
-    EXPECT_EQ(map_info.value_size, sizeof(int));
-    EXPECT_EQ(map_info.max_entries, 10u);
-    EXPECT_EQ(map_info.map_flags, 0u);
+    auto map_info = GetMapInfo(map_fd);
+    ASSERT_THAT(map_info, SyscallResultIsOk());
+    EXPECT_EQ(map_info->type, BPF_MAP_TYPE_HASH);
+    EXPECT_EQ(map_info->key_size, sizeof(int));
+    EXPECT_EQ(map_info->value_size, sizeof(int));
+    EXPECT_EQ(map_info->max_entries, 10u);
+    EXPECT_EQ(map_info->map_flags, 0u);
   }
 
   int TryPin(int fd, const char* pin_path) {
-    bpf_attr attr = {
-        .pathname = reinterpret_cast<uintptr_t>(pin_path),
-        .bpf_fd = static_cast<uint32_t>(fd),
-    };
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.pathname = reinterpret_cast<uintptr_t>(pin_path);
+    attr.bpf_fd = static_cast<uint32_t>(fd);
     return bpf(BPF_OBJ_PIN, &attr);
   }
 
@@ -453,10 +581,10 @@ class BpfMapTest : public BpfTestBase {
   }
 
   fbl::unique_fd BpfFdGet(const char* pathname, uint32_t flag) {
-    bpf_attr attr = {
-        .pathname = reinterpret_cast<uint64_t>(pathname),
-        .file_flags = flag,
-    };
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.pathname = reinterpret_cast<uint64_t>(pathname);
+    attr.file_flags = flag;
     return fbl::unique_fd(bpf(BPF_OBJ_GET, &attr));
   }
 
@@ -1536,6 +1664,137 @@ TEST_F(BpfMapTest, CannotLookUpPinnedMapWithWriteOnlyFd) {
   EXPECT_THAT(unlink(pin_path), SyscallSucceeds());
 }
 
+TEST_F(BpfMapTest, PinnedMapRespectsOpenFlags) {
+  const char* pin_path = "/sys/fs/bpf/pinned_open_flags";
+
+  int key = 1;
+  int value = 42;
+  ASSERT_THAT(MapUpdate(map_fd(), &key, &value), SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(Pin(map_fd(), pin_path));
+  auto cleanup_pin = fit::defer([&]() { EXPECT_THAT(unlink(pin_path), SyscallSucceeds()); });
+
+  {
+    SCOPED_TRACE("BPF_F_RDONLY");
+    fbl::unique_fd ro_fd = MapRetrieveRO(pin_path);
+    ASSERT_THAT(ro_fd.get(), SyscallSucceeds());
+    ExpectReadOnlyMapFd(ro_fd.get(), map_fd(), key);
+  }
+
+  {
+    SCOPED_TRACE("BPF_F_WRONLY");
+    fbl::unique_fd wo_fd = BpfFdGet(pin_path, BPF_F_WRONLY);
+    ASSERT_THAT(wo_fd.get(), SyscallSucceeds());
+    ExpectWriteOnlyMapFd(wo_fd.get(), key);
+  }
+
+  // Conflicting or unrecognized file_flags must be rejected with EINVAL.
+  EXPECT_THAT(BpfFdGet(pin_path, BPF_F_RDONLY | BPF_F_WRONLY).get(), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(BpfFdGet(pin_path, BPF_F_NO_PREALLOC).get(), SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_F(BpfTestBase, CreateMapRespectsOpenFlags) {
+  const size_t page_size = static_cast<size_t>(getpagesize());
+  EXPECT_THAT(TryCreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int), static_cast<uint32_t>(page_size), 1,
+                           BPF_F_RDONLY | BPF_F_WRONLY)
+                  .get(),
+              SyscallFailsWithErrno(EINVAL));
+
+  fbl::unique_fd ro_map =
+      TryCreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int), static_cast<uint32_t>(page_size), 1,
+                   BPF_F_MMAPABLE | BPF_F_RDONLY);
+  ASSERT_THAT(ro_map.get(), SyscallSucceeds());
+
+  // BPF_F_RDONLY is FD-scoped: it must be stripped from map_flags and must not block writes or
+  // mappings on a separately opened read-write descriptor.
+  auto ro_info = GetMapInfo(ro_map.get());
+  ASSERT_THAT(ro_info, SyscallResultIsOk());
+  EXPECT_EQ(ro_info->map_flags, static_cast<uint32_t>(BPF_F_MMAPABLE));
+
+  fbl::unique_fd rw_map = MapGetFdById(ro_info->id);
+  ASSERT_THAT(rw_map.get(), SyscallSucceeds());
+  int key = 0;
+  std::vector<uint8_t> val(page_size, 1);
+  EXPECT_THAT(MapUpdate(rw_map.get(), &key, val.data()), SyscallSucceeds());
+
+  // Element operations on the read-only FD allow reads and reject writes with EPERM.
+  std::vector<uint8_t> ro_val(page_size, 0);
+  EXPECT_THAT(MapLookup(ro_map.get(), &key, ro_val.data()), SyscallSucceeds());
+  EXPECT_EQ(ro_val, val);
+  int next_key = -1;
+  EXPECT_THAT(MapGetNextKey(ro_map.get(), &next_key), SyscallSucceeds());
+  EXPECT_EQ(next_key, 0);
+  EXPECT_THAT(MapUpdate(ro_map.get(), &key, val.data()), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(MapDelete(ro_map.get(), &key), SyscallFailsWithErrno(EPERM));
+
+  // The read-write FD can still create a shared read-only mapping of the map.
+  EXPECT_THAT(
+      test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_SHARED, rw_map.get(), 0),
+      SyscallResultIsOk());
+
+  // Linux rejects read-only MAP_SHARED mmaps of read-only BPF map FDs with EINVAL, and rejects
+  // writable MAP_SHARED mmaps with EACCES.
+  EXPECT_THAT(
+      test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_SHARED, ro_map.get(), 0),
+      SyscallResultIsErrno(EINVAL));
+
+  // Evaluate inline so any unexpected writable mapping is unmapped before checking freeze.
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                            ro_map.get(), 0),
+              SyscallResultIsErrno(EACCES));
+  EXPECT_THAT(MapFreeze(ro_map.get()), SyscallFailsWithErrno(EPERM));
+
+  // Failed freeze via a read-only FD must leave the map writable via the RW FD.
+  std::vector<uint8_t> val2(page_size, 2);
+  EXPECT_THAT(MapUpdate(rw_map.get(), &key, val2.data()), SyscallSucceeds());
+
+  // BPF_F_WRONLY is FD-scoped: a write-only mappable map FD rejects MAP_SHARED mmaps with EACCES,
+  // strips BPF_F_WRONLY from map_flags, does not restrict a separate RW FD, and allows freezing.
+  fbl::unique_fd wo_map =
+      TryCreateMap(BPF_MAP_TYPE_ARRAY, sizeof(int), static_cast<uint32_t>(page_size), 1,
+                   BPF_F_MMAPABLE | BPF_F_WRONLY);
+  ASSERT_THAT(wo_map.get(), SyscallSucceeds());
+  EXPECT_THAT(
+      test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_SHARED, wo_map.get(), 0),
+      SyscallResultIsErrno(EACCES));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                            wo_map.get(), 0),
+              SyscallResultIsErrno(EACCES));
+
+  auto wo_info = GetMapInfo(wo_map.get());
+  ASSERT_THAT(wo_info, SyscallResultIsOk());
+  EXPECT_EQ(wo_info->map_flags, static_cast<uint32_t>(BPF_F_MMAPABLE));
+
+  fbl::unique_fd wo_rw_map = MapGetFdById(wo_info->id);
+  ASSERT_THAT(wo_rw_map.get(), SyscallSucceeds());
+  EXPECT_THAT(MapUpdate(wo_map.get(), &key, val.data()), SyscallSucceeds());
+  std::vector<uint8_t> out_val(page_size, 0);
+  EXPECT_THAT(MapLookup(wo_map.get(), &key, out_val.data()), SyscallFailsWithErrno(EPERM));
+  int wo_next_key = -1;
+  EXPECT_THAT(MapGetNextKey(wo_map.get(), &wo_next_key), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(MapLookup(wo_rw_map.get(), &key, out_val.data()), SyscallSucceeds());
+  EXPECT_EQ(out_val, val);
+
+  EXPECT_THAT(MapFreeze(wo_map.get()), SyscallSucceeds());
+  EXPECT_THAT(MapUpdate(wo_map.get(), &key, val.data()), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(MapUpdate(wo_rw_map.get(), &key, val.data()), SyscallFailsWithErrno(EPERM));
+
+  // RINGBUF and SK_STORAGE reject FD-scoped open flags on creation.
+  for (uint32_t open_flag :
+       {static_cast<uint32_t>(BPF_F_RDONLY), static_cast<uint32_t>(BPF_F_WRONLY)}) {
+    EXPECT_THAT(
+        TryCreateMap(BPF_MAP_TYPE_RINGBUF, 0, 0, static_cast<uint32_t>(page_size), open_flag).get(),
+        SyscallFailsWithErrno(EINVAL));
+  }
+  fbl::unique_fd btf_fd = LoadIntBtf();
+  ASSERT_THAT(btf_fd.get(), SyscallSucceeds());
+  ASSERT_THAT(TryCreateSkStorageMap(btf_fd.get(), BPF_F_NO_PREALLOC).get(), SyscallSucceeds());
+  EXPECT_THAT(TryCreateSkStorageMap(btf_fd.get(), BPF_F_NO_PREALLOC | BPF_F_RDONLY).get(),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(TryCreateSkStorageMap(btf_fd.get(), BPF_F_NO_PREALLOC | BPF_F_WRONLY).get(),
+              SyscallFailsWithErrno(EINVAL));
+}
+
 TEST_F(BpfMapTest, ObjGetInfoByFdOnlyWritesRequestedSize) {
   // Allocate two pages, and make the second page inaccessible to catch out-of-bounds writes.
   size_t page_size = getpagesize();
@@ -2092,49 +2351,10 @@ TEST_F(BpfTestBase, SchedClsUncheckedSkbSkAccessRejected) {
 }
 
 TEST_F(BpfTestBase, SchedClsAndActSkStorageGet) {
-  struct SkStorageBtf {
-    btf_header header;
-    btf_type int_type;
-    uint32_t int_encoding;
-    char str_section[5];
-  } __attribute__((packed));
-
-  constexpr SkStorageBtf kSkStorageBtf = {
-      .header = {
-          .magic = BTF_MAGIC,
-          .version = BTF_VERSION,
-          .flags = 0,
-          .hdr_len = sizeof(btf_header),
-          .type_off = 0,
-          .type_len = sizeof(btf_type) + sizeof(uint32_t),
-          .str_off = sizeof(btf_type) + sizeof(uint32_t),
-          .str_len = sizeof(kSkStorageBtf.str_section),
-      },
-      .int_type = {
-          .name_off = 1,
-          .info = static_cast<uint32_t>(BTF_KIND_INT) << 24,
-          .size = sizeof(int),
-      },
-      .int_encoding = (static_cast<uint32_t>(BTF_INT_SIGNED) << 24) | 32u,
-      .str_section = {'\0', 'i', 'n', 't', '\0'},
-  };
-
-  bpf_attr btf_attr = {};
-  btf_attr.btf = reinterpret_cast<uint64_t>(&kSkStorageBtf);
-  btf_attr.btf_size = sizeof(kSkStorageBtf);
-  fbl::unique_fd btf_fd(bpf(BPF_BTF_LOAD, &btf_attr));
+  fbl::unique_fd btf_fd = LoadIntBtf();
   ASSERT_THAT(btf_fd.get(), SyscallSucceeds());
 
-  bpf_attr map_attr = {};
-  map_attr.map_type = BPF_MAP_TYPE_SK_STORAGE;
-  map_attr.key_size = sizeof(int);
-  map_attr.value_size = sizeof(int);
-  map_attr.max_entries = 0;
-  map_attr.map_flags = BPF_F_NO_PREALLOC;
-  map_attr.btf_fd = static_cast<uint32_t>(btf_fd.get());
-  map_attr.btf_key_type_id = 1;
-  map_attr.btf_value_type_id = 1;
-  fbl::unique_fd sk_map(bpf(BPF_MAP_CREATE, &map_attr));
+  fbl::unique_fd sk_map = TryCreateSkStorageMap(btf_fd.get(), BPF_F_NO_PREALLOC);
   ASSERT_THAT(sk_map.get(), SyscallSucceeds());
 
   bpf_insn sk_storage_prog[] = {
@@ -3125,6 +3345,37 @@ TEST_F(BpfIdTest, RequiresSysAdmin) {
     EXPECT_EQ(errno, EPERM);
   });
   EXPECT_TRUE(fork_helper.WaitForChildren());
+}
+
+TEST_F(BpfIdTest, MapGetFdByIdRespectsOpenFlags) {
+  auto map = TryCreateMap(BPF_MAP_TYPE_HASH, sizeof(int), sizeof(int), 10);
+  ASSERT_THAT(map.get(), SyscallSucceeds());
+
+  int key = 1;
+  int value = 42;
+  ASSERT_THAT(MapUpdate(map.get(), &key, &value), SyscallSucceeds());
+
+  int map_id = BpfGetMapId(map.get());
+  ASSERT_GT(map_id, 0);
+  const uint32_t id = static_cast<uint32_t>(map_id);
+
+  {
+    SCOPED_TRACE("BPF_F_RDONLY");
+    fbl::unique_fd ro_fd = MapGetFdById(id, BPF_F_RDONLY);
+    ASSERT_THAT(ro_fd.get(), SyscallSucceeds());
+    ExpectReadOnlyMapFd(ro_fd.get(), map.get(), key);
+  }
+
+  {
+    SCOPED_TRACE("BPF_F_WRONLY");
+    fbl::unique_fd wo_fd = MapGetFdById(id, BPF_F_WRONLY);
+    ASSERT_THAT(wo_fd.get(), SyscallSucceeds());
+    ExpectWriteOnlyMapFd(wo_fd.get(), key);
+  }
+
+  // Conflicting or unrecognized open_flags must be rejected with EINVAL.
+  EXPECT_THAT(MapGetFdById(id, BPF_F_RDONLY | BPF_F_WRONLY).get(), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(MapGetFdById(id, BPF_F_NO_PREALLOC).get(), SyscallFailsWithErrno(EINVAL));
 }
 
 TEST_F(BpfCgroupTest, QueryProg) {

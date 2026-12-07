@@ -68,6 +68,9 @@
                 // TODO(https://fxbug.dev/507966123): Check fd access mode in BPF_MAP_* subcommands.
                 "BpfMapTest.CannotUpdatePinnedMapWithReadOnlyFd",
                 "BpfMapTest.CannotLookUpPinnedMapWithWriteOnlyFd",
+                "BpfMapTest.PinnedMapRespectsOpenFlags",
+                "BpfTestBase.CreateMapRespectsOpenFlags",
+                "BpfIdTest.MapGetFdByIdRespectsOpenFlags",
 
                 // TODO(https://fxbug.dev/507976628): Write at most the requested size in the BPF_OBJ_GET_INFO_BY_FD command.
                 "BpfMapTest.ObjGetInfoByFdOnlyWritesRequestedSize",
