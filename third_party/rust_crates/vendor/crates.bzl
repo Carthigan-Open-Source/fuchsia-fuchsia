@@ -576,7 +576,7 @@ _NORMAL_DEPENDENCIES = {
             "tokio": Label("//third_party/rust_crates/vendor/tokio-1.54.1:tokio"),
             "tokio-stream": Label("//third_party/rust_crates/vendor/tokio-stream-0.1.19:tokio_stream"),
             "xattr": Label("//third_party/rust_crates/vendor/xattr-1.7.0:xattr"),
-            "zip": Label("//third_party/rust_crates/vendor/zip-9.8.0:zip"),
+            "zip": Label("//third_party/rust_crates/vendor/zip-9.8.1:zip"),
         },
         "cfg(target_os = \"fuchsia\")": {
             "coset": Label("//third_party/rust_crates/vendor/coset-0.4.2:coset"),
