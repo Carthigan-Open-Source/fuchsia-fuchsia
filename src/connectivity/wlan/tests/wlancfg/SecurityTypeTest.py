@@ -189,18 +189,16 @@ class SecurityTypeTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
             SecurityWpa2Wpa3Mixed,
             SecurityWpa3,
         ]
-        wpa3_ciphers: list[Literal["ccmp", "ccmp+tkip"]] = ["ccmp", "ccmp+tkip"]
 
         for security_cls in wpa3_securities:
-            for cipher in wpa3_ciphers:
-                wpa3_args.append(
-                    (
-                        Wpa3TestParams(
-                            security=security_cls(cipher=cipher),
-                            band=self.rng.choice([Band.BAND_2G, Band.BAND_5G]),
-                        ),
-                    )
+            wpa3_args.append(
+                (
+                    Wpa3TestParams(
+                        security=security_cls(cipher="ccmp"),
+                        band=self.rng.choice([Band.BAND_2G, Band.BAND_5G]),
+                    ),
                 )
+            )
 
         def generate_wpa3_test_name(params: Wpa3TestParams) -> str:
             band_name = _get_band_name(params.band)

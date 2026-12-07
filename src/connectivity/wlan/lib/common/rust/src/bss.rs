@@ -729,7 +729,8 @@ mod tests {
     use crate::test_utils::fake_frames::{
         fake_unknown_rsne, fake_wmm_param_body, fake_wpa1_ie_body, fake_wpa2_mfpc_rsne,
         fake_wpa2_mfpr_rsne, fake_wpa2_rsne, fake_wpa2_wpa3_mfpr_rsne, fake_wpa2_wpa3_no_mfp_rsne,
-        invalid_wpa3_enterprise_192_bit_rsne, invalid_wpa3_rsne,
+        fake_wpa2_wpa3_tkip_rsne, invalid_wpa3_enterprise_192_bit_rsne, invalid_wpa3_rsne,
+        invalid_wpa3_tkip_rsne,
     };
     use crate::test_utils::fake_stas::IesOverrides;
     use assert_matches::assert_matches;
@@ -826,6 +827,27 @@ mod tests {
                 .set(IeType::RSNE, invalid_wpa3_rsne()[2..].to_vec())
         );
         assert_eq!(Protection::Wpa1, bss.protection());
+    }
+
+    #[test]
+    fn test_tkip_wpa3_invalid() {
+        // WPA3 does not allow TKIP as a group cipher.
+        let bss = fake_bss_description!(Wpa3,
+            ies_overrides: IesOverrides::new()
+                .set(IeType::RSNE, invalid_wpa3_tkip_rsne()[2..].to_vec())
+        );
+        assert_eq!(Protection::Unknown, bss.protection());
+    }
+
+    #[test]
+    fn test_tkip_wpa3_fallback_to_wpa2() {
+        // WPA3 does not allow TKIP as a group cipher. Since this AP supports WPA2 and WPA3
+        // and TKIP is a supported group cipher for WPA2, fall back to WPA2.
+        let bss = fake_bss_description!(Wpa2Wpa3,
+            ies_overrides: IesOverrides::new()
+                .set(IeType::RSNE, fake_wpa2_wpa3_tkip_rsne()[2..].to_vec())
+        );
+        assert_eq!(Protection::Wpa2Personal, bss.protection());
     }
 
     #[test]

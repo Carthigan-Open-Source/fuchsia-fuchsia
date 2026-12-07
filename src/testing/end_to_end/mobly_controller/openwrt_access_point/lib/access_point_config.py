@@ -165,7 +165,7 @@ class SecurityWpa2:
 
 @dataclasses.dataclass(frozen=True)
 class SecurityWpa3:
-    cipher: Literal["ccmp", "ccmp+tkip"] | None = None
+    cipher: Literal["ccmp"] | None = None
     pmf_support: Literal[Pmf.REQUIRED] = Pmf.REQUIRED
 
     @property
@@ -201,7 +201,7 @@ class SecurityWpaWpa2Mixed:
 
 @dataclasses.dataclass(frozen=True)
 class SecurityWpa2Wpa3Mixed:
-    cipher: Literal["ccmp", "ccmp+tkip"] | None = None
+    cipher: Literal["ccmp"] | None = None
     pmf_support: Literal[Pmf.OPTIONAL, Pmf.REQUIRED] = Pmf.OPTIONAL
 
     @property

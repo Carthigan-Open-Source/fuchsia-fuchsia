@@ -571,14 +571,18 @@ impl Rsne {
 
     /// Check if this is a supported WPA3-Personal or WPA3-Personal transition AP per the WFA WPA3 specification.
     /// Supported Ciphers and AKMs:
-    /// Group Data Ciphers: CCMP-128, TKIP
+    /// Group Data Cipher: CCMP-128
     /// Pairwise Cipher: CCMP-128
     /// AKM: SAE (also PSK in transition mode)
     /// The MFPR bit is required, except for transition mode.
     pub fn is_wpa3_rsn_compatible(&self, security_support: &fidl_common::SecuritySupport) -> bool {
-        let group_data_supported = self.group_data_cipher_suite.as_ref().is_some_and(|c| {
-            c.has_known_usage() && [cipher::CCMP_128, cipher::TKIP].contains(&c.suite_type)
-        });
+        // Per the WFA WPA3 Specification, TKIP is not allowed for any BSS that supports WPA-3. This
+        // includes WPA3 Transition mode. See section 3.3 of
+        // https://www.wi-fi.org/system/files/WPA3%20Specification%20v4.0.pdf.
+        let group_data_supported = self
+            .group_data_cipher_suite
+            .as_ref()
+            .is_some_and(|c| c.has_known_usage() && c.suite_type == cipher::CCMP_128);
         let pairwise_supported = self
             .pairwise_cipher_suites
             .iter()
@@ -1402,6 +1406,29 @@ mod tests {
         assert_eq!(s_rsne.into_bytes(), expected_rsne_bytes);
     }
 
+    #[test]
+    fn test_wpa3_fallback_tkip() {
+        let mut a_rsne = Rsne::wpa2_wpa3_rsne();
+        a_rsne.group_data_cipher_suite = Some(CIPHER_TKIP);
+
+        // TKIP is invalid for WPA3, but is accepted for WPA2.
+        assert_eq!(a_rsne.is_wpa3_rsn_compatible(&fake_security_support_empty()), false);
+        assert_eq!(a_rsne.is_wpa3_rsn_compatible(&MFP_SUPPORT_ONLY), false);
+        assert_eq!(a_rsne.is_wpa2_rsn_compatible(&fake_security_support_empty()), true);
+
+        a_rsne
+            .derive_wpa3_s_rsne(&MFP_SUPPORT_ONLY)
+            .expect_err("WPA3 Supplicant RSNE should not be able to be derived");
+        // Since TKIP is an allowed group data cipher for WPA2, the WPA2 supplicant RSNE
+        // derivation should succeed.
+        let s_rsne = a_rsne
+            .derive_wpa2_s_rsne(&MFP_SUPPORT_ONLY)
+            .expect("could not derive WPA2 Supplicant RSNE");
+        let expected_wpa2_rsne_bytes =
+            vec![48, 20, 1, 0, 0, 15, 172, 2, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 2, 192, 0];
+        assert_eq!(s_rsne.into_bytes(), expected_wpa2_rsne_bytes);
+    }
+
     #[test_case(
         Rsne::common_owe_rsne(),
         vec![48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 18, 192, 0];
@@ -1536,6 +1563,13 @@ mod tests {
         assert_eq!(caps.ptksa_replay_counter(), 3);
         assert!(caps.mgmt_frame_protection_cap());
         assert!(caps.mgmt_frame_protection_req());
+    }
+
+    #[test]
+    fn test_derive_wpa3_s_rsne_wrong_group_data_cipher() {
+        let mut a_rsne = Rsne::wpa3_rsne();
+        a_rsne.group_data_cipher_suite = Some(CIPHER_TKIP);
+        a_rsne.derive_wpa3_s_rsne(&MFP_SUPPORT_ONLY).expect_err("expect failure");
     }
 
     #[test]

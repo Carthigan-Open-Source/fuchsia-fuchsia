@@ -354,22 +354,34 @@ pub fn fake_wpa3_rsne() -> Vec<u8> {
     ])
 }
 
-pub fn fake_wpa3_transition_rsne() -> Vec<u8> {
-    attach_rsne_header(&[
-        1, 0, // Version
-        0x00, 0x0F, 0xAC, 2, // Group Cipher: TKIP
-        1, 0, 0x00, 0x0F, 0xAC, 4, // Pairwise Cipher: CCMP-128
-        1, 0, 0x00, 0x0F, 0xAC, 8, // 1 AKM: SAE
-        0xCC, 0x00, // RSN capabilities: MFP capable + required, 16 PTKSA replay counters
-    ])
-}
-
 pub fn fake_owe_rsne() -> Vec<u8> {
     attach_rsne_header(&[
         1, 0, // Version
         0x00, 0x0F, 0xAC, 4, // Group Cipher: CCMP-128
         1, 0, 0x00, 0x0F, 0xAC, 4, // 1 Pairwise Cipher: CCMP-128
         1, 0, 0x00, 0x0F, 0xAC, 18, // 1 AKM: OWE
+        0xCC, 0x00, // RSN capabilities: MFP capable + required, 16 PTKSA replay counters
+    ])
+}
+
+pub fn fake_wpa2_wpa3_tkip_rsne() -> Vec<u8> {
+    attach_rsne_header(&[
+        1, 0, // Version
+        0x00, 0x0F, 0xAC, 2, // Group Cipher: TKIP
+        1, 0, 0x00, 0x0F, 0xAC, 4, // Pairwise Cipher: CCMP-128
+        2, 0, 0x00, 0x0F, 0xAC, 8, 0x00, 0x0F, 0xAC,
+        2, // 2 AKM: SAE, PSK (supports fallback to WPA2)
+        0x8C, 0x00, // RSN capabilities: MFP capable, 16 PTKSA replay counters
+    ])
+}
+
+// Invalid since TKIP group cipher is not allowed for WPA3.
+pub fn invalid_wpa3_tkip_rsne() -> Vec<u8> {
+    attach_rsne_header(&[
+        1, 0, // Version
+        0x00, 0x0F, 0xAC, 2, // Group Cipher: TKIP
+        1, 0, 0x00, 0x0F, 0xAC, 4, // Pairwise Cipher: CCMP-128
+        1, 0, 0x00, 0x0F, 0xAC, 8, // 1 AKM: SAE
         0xCC, 0x00, // RSN capabilities: MFP capable + required, 16 PTKSA replay counters
     ])
 }

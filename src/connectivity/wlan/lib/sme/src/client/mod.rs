@@ -1195,7 +1195,6 @@ mod tests {
 
     #[test_case(FakeProtectionCfg::Wpa1)]
     #[test_case(FakeProtectionCfg::Wpa3)]
-    #[test_case(FakeProtectionCfg::Wpa3Transition)]
     #[test_case(FakeProtectionCfg::Eap)]
     fn default_client_protection_is_bss_incompatible(protection: FakeProtectionCfg) {
         let cfg = ClientConfig::default();
@@ -1232,7 +1231,6 @@ mod tests {
     #[test_case(FakeProtectionCfg::Owe)]
     #[test_case(FakeProtectionCfg::Wpa1)]
     #[test_case(FakeProtectionCfg::Wpa3)]
-    #[test_case(FakeProtectionCfg::Wpa3Transition)]
     #[test_case(FakeProtectionCfg::Eap)]
     fn incompatible_default_client_protection_security_protocol_intersection_is_empty(
         protection: FakeProtectionCfg,
@@ -1249,7 +1247,6 @@ mod tests {
 
     #[test_case(FakeProtectionCfg::Wpa1, [SecurityDescriptor::WPA1])]
     #[test_case(FakeProtectionCfg::Wpa3, [SecurityDescriptor::WPA3_PERSONAL])]
-    #[test_case(FakeProtectionCfg::Wpa3Transition, [SecurityDescriptor::WPA3_PERSONAL])]
     // This BSS configuration is not specific enough to detect security protocols.
     #[test_case(FakeProtectionCfg::Eap, [])]
     fn default_client_protection_security_protocols_by_mac_role_eq(
@@ -1323,13 +1320,6 @@ mod tests {
         assert!(
             !cfg.security_protocol_intersection(&fake_bss_description!(Wpa3), &security_support)
                 .is_empty()
-        );
-        assert!(
-            !cfg.security_protocol_intersection(
-                &fake_bss_description!(Wpa3Transition),
-                &security_support,
-            )
-            .is_empty()
         );
     }
 

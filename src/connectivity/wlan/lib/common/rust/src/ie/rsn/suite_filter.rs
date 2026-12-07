@@ -103,7 +103,7 @@ pub const WPA2_PERSONAL: SuiteFilter<'_> = SuiteFilter {
 
 /// WFA, WPA3 Spec. 1.0, Chapter 3
 pub const WPA3_PERSONAL: SuiteFilter<'_> = SuiteFilter {
-    known_group_data_ciphers: &[cipher::CCMP_128, cipher::TKIP],
+    known_group_data_ciphers: &[cipher::CCMP_128],
     // WPA3 spec doesn't mention Fast BSS Transition, thus akm::FT_SAE is likely not supported.
     // For some reason, An AP we use for testing provide an option to turn on FT for WPA3 network,
     // but even then it still uses akm::SAE.
@@ -156,8 +156,11 @@ pub const OWE: SuiteFilter<'_> = SuiteFilter {
 
 #[cfg(test)]
 mod tests {
+    use super::cipher::CIPHER_TKIP;
     use super::*;
-    use crate::test_utils::fake_frames::{fake_wpa2_rsne, fake_wpa3_enterprise_192_bit_rsne};
+    use crate::test_utils::fake_frames::{
+        fake_wpa2_rsne, fake_wpa3_enterprise_192_bit_rsne, fake_wpa3_rsne,
+    };
 
     #[test]
     fn test_suite_filter() {
@@ -173,6 +176,14 @@ mod tests {
         assert!(WPA3_ENTERPRISE_192_BIT.is_satisfied(&wpa3_ent_rsne));
         wpa3_ent_rsne.group_mgmt_cipher_suite = None;
         assert!(!WPA3_ENTERPRISE_192_BIT.is_satisfied(&wpa3_ent_rsne));
+    }
+
+    #[test]
+    fn test_suite_filter_with_incompatible_group_data() {
+        let mut wpa3_rsne = ie::rsn::rsne::from_bytes(&fake_wpa3_rsne()[..]).unwrap().1;
+        assert!(WPA3_PERSONAL.is_satisfied(&wpa3_rsne));
+        wpa3_rsne.group_data_cipher_suite = Some(CIPHER_TKIP);
+        assert!(!WPA3_PERSONAL.is_satisfied(&wpa3_rsne));
     }
 
     #[test]

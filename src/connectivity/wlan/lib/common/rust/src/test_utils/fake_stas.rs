@@ -9,7 +9,7 @@ use crate::mac;
 use crate::test_utils::fake_frames::{
     fake_eap_rsne, fake_owe_rsne, fake_wpa1_ie, fake_wpa2_enterprise_rsne, fake_wpa2_rsne,
     fake_wpa2_tkip_ccmp_rsne, fake_wpa2_tkip_only_rsne, fake_wpa2_wpa3_rsne,
-    fake_wpa3_enterprise_192_bit_rsne, fake_wpa3_rsne, fake_wpa3_transition_rsne,
+    fake_wpa3_enterprise_192_bit_rsne, fake_wpa3_rsne,
 };
 use anyhow::Context;
 use fidl_fuchsia_wlan_ieee80211 as fidl_ieee80211;
@@ -227,7 +227,7 @@ enum IeOverride {
     SetRaw(Vec<u8>),
 }
 
-const LAST_FAKE_PROTECTION_CFG_VALUE: isize = 16;
+const LAST_FAKE_PROTECTION_CFG_VALUE: isize = 15;
 
 #[derive(Debug, FromPrimitive, Copy, Clone, PartialEq)]
 pub enum FakeProtectionCfg {
@@ -244,7 +244,6 @@ pub enum FakeProtectionCfg {
     Wpa2Enterprise,
     Wpa2,
     Wpa2Wpa3,
-    Wpa3Transition,
     Wpa3,
     Wpa3Enterprise,
     Eap = LAST_FAKE_PROTECTION_CFG_VALUE,
@@ -428,7 +427,6 @@ fn derive_rsne(protection_cfg: FakeProtectionCfg) -> Option<Vec<u8>> {
         FakeProtectionCfg::Wpa3Enterprise => Some(fake_wpa3_enterprise_192_bit_rsne()),
         FakeProtectionCfg::Wpa2Enterprise => Some(fake_wpa2_enterprise_rsne()),
         FakeProtectionCfg::Wpa3 => Some(fake_wpa3_rsne()),
-        FakeProtectionCfg::Wpa3Transition => Some(fake_wpa3_transition_rsne()),
         FakeProtectionCfg::Wpa2Wpa3 => Some(fake_wpa2_wpa3_rsne()),
         FakeProtectionCfg::Wpa2TkipCcmp => Some(fake_wpa2_tkip_ccmp_rsne()),
         FakeProtectionCfg::Wpa1Wpa2TkipOnly | FakeProtectionCfg::Wpa2TkipOnly => {
