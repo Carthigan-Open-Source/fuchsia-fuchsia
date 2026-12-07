@@ -2763,7 +2763,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "bluetooth_snoop_lazy",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/tools/bt-snoop",
+        "//src/connectivity/bluetooth/tools/bt-snoop:bt-snoop",
     ],
     core_shards = [
         "//src/connectivity/bluetooth/tools/bt-snoop:meta/bt-snoop.core_shard.cml",
@@ -2779,7 +2779,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "bluetooth_snoop_eager",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/tools/bt-snoop",
+        "//src/connectivity/bluetooth/tools/bt-snoop:bt-snoop",
     ],
     core_shards = [
         "//src/connectivity/bluetooth/tools/bt-snoop:meta/bt-snoop-eager.core_shard.cml",

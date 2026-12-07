@@ -888,15 +888,11 @@ group("bluetooth_map_mce") {
 }
 
 group("bluetooth_snoop_lazy") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/tools/bt-snoop",
-  ]
+  deps = []
 }
 
 group("bluetooth_snoop_eager") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/connectivity/bluetooth/tools/bt-snoop",
-  ]
+  deps = []
 }
 
 group("bluetooth_affordances") {

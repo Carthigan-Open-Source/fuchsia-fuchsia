@@ -2,6 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
@@ -27,8 +37,8 @@ rustc_binary(
         "src/subscription_manager.rs",
         "src/tests.rs",
     ],
-    binary_name = "bt_snoop",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_name = "bt_snoop",
     edition = "2024",
     deps = [
         "//sdk/fidl/fuchsia.bluetooth.snoop:fuchsia.bluetooth.snoop_rust",
@@ -53,6 +63,35 @@ rustc_binary(
         "//third_party/rust_crates/vendor:itertools",
         "//third_party/rust_crates/vendor:log",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged_bin",
+    binary = ":bin",
+    binary_name = "bt_snoop",
+)
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "bt-snoop",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:use.shard",
+    ],
+    manifest = "meta/bt-snoop.cml",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":manifest",
+    deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "bt-snoop",
+    components = [":component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(

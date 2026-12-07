@@ -2,11 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-fuchsia_package_with_single_component("bt-snoop") {
-  deps = [ ":bin" ]
-  manifest = "meta/bt-snoop.cml"
+bazel_fuchsia_package("bt-snoop") {
+  bazel_config = "fuchsia_platform"
 }
 
 group("tests") {
@@ -49,8 +48,8 @@ rustc_binary("bin") {
     "src/subscription_manager.rs",
     "src/tests.rs",
   ]
-  output_name = "bt_snoop"
   configs += [ "//build/config/rust/lints:deny_unused_results" ]
+  output_name = "bt_snoop"
   edition = "2024"
   deps = [
     "//sdk/fidl/fuchsia.bluetooth.snoop:fuchsia.bluetooth.snoop_rust",
@@ -75,6 +74,16 @@ rustc_binary("bin") {
     "//third_party/rust_crates:itertools",
     "//third_party/rust_crates:log",
   ]
+}
+
+fuchsia_component_manifest("manifest") {
+  component_name = "bt-snoop"
+  manifest = "meta/bt-snoop.cml"
+}
+
+fuchsia_component("component") {
+  cm_label = ":manifest"
+  deps = [ ":bin" ]
 }
 if (is_fuchsia) {
   rustc_test("bt_snoop_bin_test") {
