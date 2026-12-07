@@ -4,6 +4,8 @@
 """Unit tests for honeydew.transports.fuchsia_controller.py."""
 
 import ipaddress
+import math
+import multiprocessing
 import unittest
 from typing import Any
 from unittest import mock
@@ -17,6 +19,7 @@ from honeydew.transports.fuchsia_controller import (
 )
 from honeydew.typing import custom_types
 from mobly import signals
+from parameterized import parameterized
 
 _TARGET_NAME: str = "fuchsia-emulator"
 
@@ -111,6 +114,32 @@ class FuchsiaControllerTests(unittest.TestCase):
                 ffx_config_data=_MOCK_ARGS["ffx_config_data"],
             )
 
+    @mock.patch.object(
+        fc_transport.FuchsiaController,
+        "create_context",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fc_transport.FuchsiaController,
+        "check_connection",
+        autospec=True,
+    )
+    def test_init_bounds_check_connection_timeout(
+        self,
+        mock_check_connection: mock.Mock,
+        mock_create_context: mock.Mock,
+    ) -> None:
+        """Test case verifying FuchsiaController.__init__() bounds check_connection()."""
+        fc_obj = fc_transport.FuchsiaController(
+            target_name=_INPUT_ARGS["target_name"],
+            ffx_config_data=_MOCK_ARGS["ffx_config_data"],
+        )
+        mock_create_context.assert_called_once_with(fc_obj)
+        mock_check_connection.assert_called_once_with(
+            fc_obj,
+            timeout=fc_transport._INIT_CHECK_CONNECTION_TIMEOUT_SECS,
+        )
+
     def test_create_context(self) -> None:
         """Test case for fuchsia_controller_transport.create_context()."""
         self.fuchsia_controller_obj_with_device_ip.create_context()
@@ -152,7 +181,8 @@ class FuchsiaControllerTests(unittest.TestCase):
             self.fuchsia_controller_obj_with_device_ip
         )
         mock_check_connection.assert_called_once_with(
-            self.fuchsia_controller_obj_with_device_ip
+            self.fuchsia_controller_obj_with_device_ip,
+            timeout=fc_transport._ADDRESS_CHANGE_CHECK_CONNECTION_TIMEOUT_SECS,
         )
 
     @mock.patch.object(
@@ -187,7 +217,8 @@ class FuchsiaControllerTests(unittest.TestCase):
             self.fuchsia_controller_obj_with_device_ip
         )
         mock_check_connection.assert_called_once_with(
-            self.fuchsia_controller_obj_with_device_ip
+            self.fuchsia_controller_obj_with_device_ip,
+            timeout=fc_transport._ADDRESS_CHANGE_CHECK_CONNECTION_TIMEOUT_SECS,
         )
 
     @mock.patch.object(
@@ -343,21 +374,152 @@ class FuchsiaControllerTests(unittest.TestCase):
         """Testcase for FuchsiaController.check_connection()"""
         self.fuchsia_controller_obj_with_device_ip.check_connection()
 
-        mock_target_wait.assert_called()
+        mock_target_wait.assert_called_once_with(
+            self.fuchsia_controller_obj_with_device_ip.ctx, timeout=0
+        )
 
+    @parameterized.expand(
+        (
+            ("none", None, 0),
+            ("int_seconds", 10, 10),
+            ("whole_float_seconds", 10.0, 10),
+            ("sub_second_float_rounds_up", 0.5, 1),
+            ("fractional_float_rounds_up", 10.2, 11),
+            ("positive_infinity", math.inf, 0),
+            (
+                "max_timeout_boundary",
+                fc_transport._MAX_TARGET_WAIT_TIMEOUT_SECS,
+                fc_transport._MAX_TARGET_WAIT_TIMEOUT_SECS,
+            ),
+            (
+                "huge_finite_capped",
+                1e20,
+                fc_transport._MAX_TARGET_WAIT_TIMEOUT_SECS,
+            ),
+            (
+                "u64_wrap_capped",
+                float(2**64),
+                fc_transport._MAX_TARGET_WAIT_TIMEOUT_SECS,
+            ),
+        )
+    )
+    @mock.patch.object(
+        fuchsia_controller.Context,
+        "target_wait",
+        autospec=True,
+    )
+    def test_check_connection_with_timeout(
+        self,
+        _name: str,
+        timeout: float | None,
+        expected_target_wait_timeout: int,
+        mock_target_wait: mock.Mock,
+    ) -> None:
+        """Testcase for FuchsiaController.check_connection() forwarding timeout."""
+        self.fuchsia_controller_obj_with_device_ip.check_connection(
+            timeout=timeout
+        )
+
+        mock_target_wait.assert_called_once_with(
+            self.fuchsia_controller_obj_with_device_ip.ctx,
+            timeout=expected_target_wait_timeout,
+        )
+        self.assertIs(type(mock_target_wait.call_args.kwargs["timeout"]), int)
+
+    @parameterized.expand(
+        (
+            ("zero_int", 0),
+            ("zero_float", 0.0),
+            ("negative_int", -1),
+            ("negative_float", -0.5),
+            ("negative_infinity", -math.inf),
+        )
+    )
+    @mock.patch.object(
+        multiprocessing,
+        "Process",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fuchsia_controller.Context,
+        "target_wait",
+        autospec=True,
+    )
+    def test_check_connection_non_positive_timeout_fails_fast(
+        self,
+        _name: str,
+        timeout: float,
+        mock_target_wait: mock.Mock,
+        mock_process: mock.Mock,
+    ) -> None:
+        """Testcase for FuchsiaController.check_connection() failing fast when timeout <= 0."""
+        with self.assertRaises(errors.HoneydewTimeoutError):
+            self.fuchsia_controller_obj_with_device_ip.check_connection(
+                timeout=timeout
+            )
+
+        mock_target_wait.assert_not_called()
+        mock_process.assert_not_called()
+
+    @mock.patch.object(
+        multiprocessing,
+        "Process",
+        autospec=True,
+    )
+    @mock.patch.object(
+        fuchsia_controller.Context,
+        "target_wait",
+        autospec=True,
+    )
+    def test_check_connection_nan_timeout_raises_value_error(
+        self, mock_target_wait: mock.Mock, mock_process: mock.Mock
+    ) -> None:
+        """Testcase for FuchsiaController.check_connection() rejecting NaN timeout."""
+        with self.assertRaises(ValueError):
+            self.fuchsia_controller_obj_with_device_ip.check_connection(
+                timeout=math.nan
+            )
+
+        mock_target_wait.assert_not_called()
+        mock_process.assert_not_called()
+
+    @parameterized.expand(
+        (
+            ("default", None, 0),
+            ("with_timeout", 10, 10),
+        )
+    )
     @mock.patch.object(
         fuchsia_controller.Context,
         "target_wait",
         side_effect=RuntimeError("error"),
         autospec=True,
     )
-    def test_check_connection_raises(self, mock_target_wait: mock.Mock) -> None:
+    def test_check_connection_raises(
+        self,
+        _name: str,
+        timeout: float | None,
+        expected_target_wait_timeout: int,
+        mock_target_wait: mock.Mock,
+    ) -> None:
         """Testcase for FuchsiaController.check_connection() raises
         FuchsiaControllerConnectionError"""
-        with self.assertRaises(fc_errors.FuchsiaControllerConnectionError):
-            self.fuchsia_controller_obj_with_device_ip.check_connection()
+        with self.assertRaises(
+            fc_errors.FuchsiaControllerConnectionError
+        ) as ctx:
+            if timeout is None:
+                self.fuchsia_controller_obj_with_device_ip.check_connection()
+            else:
+                self.fuchsia_controller_obj_with_device_ip.check_connection(
+                    timeout=timeout
+                )
 
-        mock_target_wait.assert_called()
+        self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
+        mock_target_wait.assert_called_once_with(
+            self.fuchsia_controller_obj_with_device_ip.ctx,
+            timeout=expected_target_wait_timeout,
+        )
+        self.assertIs(type(mock_target_wait.call_args.kwargs["timeout"]), int)
 
     @mock.patch.object(
         fuchsia_controller.Context,

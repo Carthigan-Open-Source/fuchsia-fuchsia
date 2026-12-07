@@ -32,6 +32,49 @@ def is_infra(environ: Mapping[str, str] | None = None) -> bool:
     )
 
 
+def validate_timeout_arg(
+    timeout: float | None,
+    max_timeout: float | None = None,
+) -> float | None:
+    """Validates and normalizes a Honeydew timeout argument (in seconds).
+
+    Args:
+        timeout: Timeout in seconds. Must not be NaN. `None` or positive
+            infinity represents an unbounded wait. Non-positive values fail
+            immediately with `HoneydewTimeoutError`.
+        max_timeout: Optional finite positive upper bound in seconds. Must be
+            finite and positive if provided. If `None` (default), no upper
+            bound is applied. Finite `timeout` values exceeding `max_timeout`
+            are capped to `max_timeout`.
+
+    Returns:
+        `None` for an unbounded wait (`timeout` is `None` or `+inf`), or a
+        positive finite timeout in seconds (capped at `max_timeout` if set).
+
+    Raises:
+        HoneydewTimeoutError: If `timeout` is `<= 0`.
+    """
+    if max_timeout is not None and (
+        not math.isfinite(max_timeout) or max_timeout <= 0
+    ):
+        raise ValueError(
+            f"max_timeout must be a finite positive number, got {max_timeout}"
+        )
+    if timeout is None:
+        return None
+    if math.isnan(timeout):
+        raise ValueError(f"timeout must not be NaN, got {timeout}")
+    if timeout <= 0:
+        raise errors.HoneydewTimeoutError(
+            f"Timeout already expired (timeout={timeout}s)"
+        )
+    if math.isinf(timeout):
+        return None
+    if max_timeout is not None and timeout > max_timeout:
+        return max_timeout
+    return timeout
+
+
 def _retry_condition(end_time: float | None = None) -> bool:
     if end_time is None:
         return True

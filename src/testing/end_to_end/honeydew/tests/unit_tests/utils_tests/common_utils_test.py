@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 """Unit tests for honeydew.utils.common.py."""
 
+import math
 import signal
 import time
 import unittest
@@ -444,3 +445,70 @@ class CommonUtilsTests(unittest.IsolatedAsyncioTestCase):
                         "Inner except block should not catch outer time_limit"
                     ) from err
         self.assertEqual(signal.alarm(0), 0)
+
+    @parameterized.expand(
+        (
+            ("none_no_max", None, None, None),
+            ("none_with_max", None, 60.0, None),
+            ("positive_inf_no_max", math.inf, None, None),
+            ("positive_inf_with_max", math.inf, 60.0, None),
+            ("positive_int", 10, None, 10),
+            ("positive_float", 0.5, None, 0.5),
+            ("below_max", 30.0, 60.0, 30.0),
+            ("equal_to_max", 60.0, 60.0, 60.0),
+            ("above_max_capped", 120.0, 60.0, 60.0),
+            ("huge_finite_no_max", 1e20, None, 1e20),
+            ("huge_finite_capped", 1e20, 60.0, 60.0),
+        )
+    )
+    def test_validate_timeout_arg_valid(
+        self,
+        _name: str,
+        timeout: float | None,
+        max_timeout: float | None,
+        expected: float | None,
+    ) -> None:
+        """Test case for common.validate_timeout_arg() with valid values."""
+        self.assertEqual(
+            common.validate_timeout_arg(
+                timeout=timeout, max_timeout=max_timeout
+            ),
+            expected,
+        )
+
+    @parameterized.expand(
+        (
+            ("zero_int", 0),
+            ("zero_float", 0.0),
+            ("negative_int", -1),
+            ("negative_float", -0.5),
+            ("negative_inf", -math.inf),
+        )
+    )
+    def test_validate_timeout_arg_non_positive_raises_timeout(
+        self, _name: str, timeout: float
+    ) -> None:
+        """Test case for common.validate_timeout_arg() failing fast on <= 0."""
+        with self.assertRaises(errors.HoneydewTimeoutError):
+            common.validate_timeout_arg(timeout=timeout)
+
+    def test_validate_timeout_arg_nan_raises_value_error(self) -> None:
+        """Test case for common.validate_timeout_arg() rejecting NaN."""
+        with self.assertRaises(ValueError):
+            common.validate_timeout_arg(timeout=math.nan)
+
+    @parameterized.expand(
+        (
+            ("zero", 0),
+            ("negative", -10.0),
+            ("nan", math.nan),
+            ("positive_inf", math.inf),
+            ("negative_inf", -math.inf),
+        )
+    )
+    def test_validate_timeout_arg_invalid_max_timeout_raises_value_error(
+        self, _name: str, max_timeout: float
+    ) -> None:
+        """Test case for common.validate_timeout_arg() rejecting invalid max_timeout."""
+        with self.assertRaises(ValueError):
+            common.validate_timeout_arg(timeout=10.0, max_timeout=max_timeout)

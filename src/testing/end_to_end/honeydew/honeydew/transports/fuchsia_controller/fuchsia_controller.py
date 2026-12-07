@@ -4,6 +4,7 @@
 """Provides Host-(Fuchsia)Target interactions via Fuchsia-Controller."""
 
 import logging
+import math
 
 import fuchsia_controller_py as fuchsia_controller
 from honeydew import errors
@@ -12,9 +13,29 @@ from honeydew.transports import transport
 from honeydew.transports.ffx import config as ffx_config
 from honeydew.transports.fuchsia_controller import errors as fc_errors
 from honeydew.typing import custom_types
-from honeydew.utils import decorators
+from honeydew.utils import common, decorators
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
+
+# Timeout for verifying connectivity during `__init__()`. Bounding this check
+# prevents an unbounded `target_wait(timeout=0)` from blocking
+# `fuchsia_controller_py`'s single-worker executor thread indefinitely if an
+# outer `SIGALRM` (e.g. `health_check()`) interrupts initialization.
+_INIT_CHECK_CONNECTION_TIMEOUT_SECS = 30.0
+
+# Timeout for verifying connectivity in `_on_device_address_change()` after
+# updating the target address and recreating the context. Bounding this check
+# prevents an unbounded hang (`target_wait(timeout=0)`) if a newly resolved
+# ephemeral address (such as a pre-reboot or pre-re-enumeration
+# `usb:cid:<id>`) disconnects before the connection check runs, allowing
+# callers to retry address resolution.
+_ADDRESS_CHANGE_CHECK_CONNECTION_TIMEOUT_SECS = 30.0
+
+# Upper bound on finite timeouts forwarded to `Context.target_wait()`.
+# Keeps values well below both `uint64_t` wraparound in CPython's `"K"`
+# parser (`PyLong_AsUnsignedLongLongMask`) and `MonotonicInstant` overflow
+# in `fuchsia_async::Timer`.
+_MAX_TARGET_WAIT_TIMEOUT_SECS = 2**31 - 1
 
 # Exceptions raised by the native Fuchsia-Controller bindings on failure. Most
 # failures raise `FcTransportStatus`, but internal failures (e.g. target not
@@ -82,7 +103,7 @@ class FuchsiaController(transport.Transport):
 
         self.verify_supported()
         self.create_context()
-        self.check_connection()
+        self.check_connection(timeout=_INIT_CHECK_CONNECTION_TIMEOUT_SECS)
 
     def verify_supported(self) -> None:
         """Verifies that Fuchsia-Controller transport is supported by the Fuchsia device."""
@@ -111,16 +132,35 @@ class FuchsiaController(transport.Transport):
                 "Failed to create Fuchsia-Controller context"
             ) from err
 
-    @decorators.liveness_check
-    def check_connection(self, timeout: int = 0) -> None:
+    def check_connection(self, timeout: float | None = None) -> None:
         """Checks the Fuchsia-Controller connection from host to Fuchsia device.
 
         Args:
-            timeout: Maximum time in seconds to wait for the connection.
-                Defaults to 0 (waits indefinitely).
+            timeout: Maximum time in seconds to wait for the connection. Must
+                not be NaN. If None (default) or positive infinity, waits
+                indefinitely. Non-positive values fail immediately.
 
         Raises:
-            FuchsiaControllerConnectionError
+            HoneydewTimeoutError: If `timeout` is `<= 0`.
+            FuchsiaControllerConnectionError: If the connection check fails or
+                times out.
+        """
+        validated_timeout = common.validate_timeout_arg(
+            timeout=timeout, max_timeout=_MAX_TARGET_WAIT_TIMEOUT_SECS
+        )
+        self._wait_for_target(timeout=validated_timeout)
+
+    @decorators.liveness_check
+    def _wait_for_target(self, timeout: float | None) -> None:
+        """Waits for the target to become reachable via Fuchsia-Controller.
+
+        Args:
+            timeout: Validated positive finite timeout in seconds, or `None` to
+                wait indefinitely.
+
+        Raises:
+            FuchsiaControllerConnectionError: If the connection check fails or
+                times out.
         """
         try:
             _LOGGER.info(
@@ -128,7 +168,11 @@ class FuchsiaController(transport.Transport):
                 "connection from host to %s...",
                 self._target_name,
             )
-            self.ctx.target_wait(timeout=timeout)
+            # `Context.target_wait()` takes `uint64_t` seconds where `0` means
+            # wait indefinitely.
+            self.ctx.target_wait(
+                timeout=(0 if timeout is None else math.ceil(timeout))
+            )
             _LOGGER.info(
                 "Fuchsia-Controller completed the connection check from host "
                 "to %s...",
@@ -138,12 +182,16 @@ class FuchsiaController(transport.Transport):
             raise fc_errors.FuchsiaControllerConnectionError(
                 f"Fuchsia-Controller connection check failed for "
                 f"{self._target_name} with error: {err}"
-            )
+            ) from err
 
     def connect_device_proxy(
         self, fidl_end_point: custom_types.FidlEndpoint
     ) -> fuchsia_controller.Channel:
         """Opens a proxy to the specified FIDL end point.
+
+        The underlying `Context.connect_device_proxy()` does not accept a
+        per-call timeout; to bound proxy connection duration, set
+        `FfxConfigData.proxy_timeout_secs` (`proxy.timeout_secs`).
 
         Args:
             fidl_end_point: FIDL end point tuple containing moniker and protocol
@@ -151,6 +199,8 @@ class FuchsiaController(transport.Transport):
 
         Raises:
             FuchsiaControllerError: On FIDL communication failure.
+            RuntimeError: On internal Fuchsia-Controller failure, including
+                proxy connection timeout (`proxy.timeout_secs`).
 
         Returns:
             FIDL channel to proxy.
@@ -176,7 +226,9 @@ class FuchsiaController(transport.Transport):
         self._target = str(self._target_addr)
 
         self.create_context()
-        self.check_connection()
+        self.check_connection(
+            timeout=_ADDRESS_CHANGE_CHECK_CONNECTION_TIMEOUT_SECS
+        )
 
     def channel_create(
         self,
