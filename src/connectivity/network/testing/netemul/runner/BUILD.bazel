@@ -32,6 +32,13 @@ cml_shard(
     ],
 )
 
+cml_shard(
+    name = "expectations-client.shard",
+    includes = ["//src/lib/testing/expectation:meta/common.shard"],
+    shard = "expectations-client.shard.cml",
+    visibility = ["//src/connectivity/network/tests/multi_nic:__pkg__"],
+)
+
 rustc_binary(
     name = "bin",
     srcs = [
