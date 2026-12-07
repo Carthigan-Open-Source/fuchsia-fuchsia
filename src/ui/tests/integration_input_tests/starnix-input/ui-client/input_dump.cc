@@ -7,11 +7,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <iostream>
+#include <print>
 #include <sstream>
 
 #include "src/ui/tests/integration_input_tests/starnix-input/relay-api.h"
@@ -78,7 +81,54 @@ auto ensure(size_t caller_lineno, const std::string& callee, Args... args) {
     }                                 \
   } while (0)
 
-void relay_events(int epoll_fd, size_t num_of_events) {
+namespace {
+
+struct DeviceCapabilities {
+  std::array<uint8_t, (KEY_CNT + 7) / 8> key_bits{};
+  std::array<uint8_t, (ABS_CNT + 7) / 8> abs_bits{};
+  std::array<uint8_t, (REL_CNT + 7) / 8> rel_bits{};
+};
+
+template <size_t N>
+bool has_capability_bit(const std::array<uint8_t, N>& bits, uint16_t code) {
+  size_t byte_idx = code / 8;
+  size_t bit_idx = code % 8;
+  return byte_idx < N && (bits[byte_idx] & (1u << bit_idx)) != 0;
+}
+
+void query_capability_bits(int device_fd, uint64_t request, uint8_t* buf, const char* label) {
+  if (ioctl(device_fd, static_cast<unsigned int>(request), buf) < 0) {
+    std::println(stderr, "ioctl({}) failed: {}", label, strerror(errno));
+    fail();
+  }
+}
+
+void verify_event_advertised(const input_event& event, const DeviceCapabilities& caps) {
+  switch (event.type) {
+    case EV_KEY:
+      if (event.code >= KEY_CNT || !has_capability_bit(caps.key_bits, event.code)) {
+        std::println(stderr, "unadvertised EV_KEY code={}", event.code);
+        fail();
+      }
+      break;
+    case EV_ABS:
+      if (event.code >= ABS_CNT || !has_capability_bit(caps.abs_bits, event.code)) {
+        std::println(stderr, "unadvertised EV_ABS code={}", event.code);
+        fail();
+      }
+      break;
+    case EV_REL:
+      if (event.code >= REL_CNT || !has_capability_bit(caps.rel_bits, event.code)) {
+        std::println(stderr, "unadvertised EV_REL code={}", event.code);
+        fail();
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+void relay_events(int epoll_fd, size_t num_of_events, const DeviceCapabilities& caps) {
   // To account for variable call counts, we subtract each batch from a
   // running count. If we ever read more than the expected amount, something
   // has gone wrong.
@@ -106,6 +156,7 @@ void relay_events(int epoll_fd, size_t num_of_events) {
     for (size_t i = 0; i < num_read; i++) {
       struct input_event event{};
       memcpy(&event, &data_buf[i * kExpectedEventLen], kExpectedEventLen);
+      verify_event_advertised(event, caps);
 
       // Format the event as a string.
       std::array<char, relay_api::kMaxPacketLen> partial_text_event_buf{};
@@ -127,7 +178,7 @@ void relay_events(int epoll_fd, size_t num_of_events) {
   }
 }
 
-int open_device(int epoll_fd, const std::string& device_path) {
+int open_device(int epoll_fd, const std::string& device_path, DeviceCapabilities* caps) {
   int device_fd = -1;
   // Device may be dynamically or lazily registered.
   // Retry if the device node is not yet present.
@@ -143,13 +194,21 @@ int open_device(int epoll_fd, const std::string& device_path) {
     break;
   }
   if (device_fd < 0) {
-    fprintf(stderr, "failed to open %s: %s\n", device_path.c_str(), strerror(errno));
+    std::println(stderr, "failed to open {}: {}", device_path, strerror(errno));
     fail();
   }
+  query_capability_bits(device_fd, EVIOCGBIT(EV_KEY, caps->key_bits.size()), caps->key_bits.data(),
+                        "EVIOCGBIT(EV_KEY)");
+  query_capability_bits(device_fd, EVIOCGBIT(EV_ABS, caps->abs_bits.size()), caps->abs_bits.data(),
+                        "EVIOCGBIT(EV_ABS)");
+  query_capability_bits(device_fd, EVIOCGBIT(EV_REL, caps->rel_bits.size()), caps->rel_bits.data(),
+                        "EVIOCGBIT(EV_REL)");
   epoll_event epoll_params = {.events = EPOLLIN, .data = {.fd = device_fd}};
   ENSURE(epoll_ctl, epoll_fd, EPOLL_CTL_ADD, device_fd, &epoll_params);
   return device_fd;
 }
+
+}  // namespace
 
 void close_device(int device_fd, int epoll_fd) {
   ENSURE(epoll_ctl, epoll_fd, EPOLL_CTL_DEL, device_fd, nullptr);
@@ -165,8 +224,8 @@ void write_message_to_stdout(const std::string& message) {
 // device, which therefore receives event0.
 constexpr std::string kTouchDevice = "/dev/input/event0";
 constexpr std::string kMouseDevice = "/dev/input/event0";
-// Starnix allocates direct input device minors starting at 64.
-constexpr std::string kDirectInputDevice = "/dev/input/event64";
+// Correlated synthetic direct input devices reuse the InputEventsRelay node (event0).
+constexpr std::string kDirectInputDevice = "/dev/input/event0";
 
 int main() {
   int epoll_fd = ENSURE(epoll_create, 1);  // Per manual page, must be >0.
@@ -214,7 +273,8 @@ int main() {
       size_t num_of_events;
       ss >> num_of_events;
 
-      int device_fd = open_device(epoll_fd, device);
+      DeviceCapabilities caps{};
+      int device_fd = open_device(epoll_fd, device, &caps);
 
       // Let starnix test fixture know that we're ready for it to inject input events.
       write_message_to_stdout(relay_api::kReadyMessage);
@@ -222,7 +282,7 @@ int main() {
       // Now just copy events from `evdev` to stdout.
       // We expect two taps received across two to four calls to `read`, depending
       // on the state of what's been written at the time that we read.
-      relay_events(epoll_fd, num_of_events);
+      relay_events(epoll_fd, num_of_events, caps);
 
       // Close file.
       close_device(device_fd, epoll_fd);

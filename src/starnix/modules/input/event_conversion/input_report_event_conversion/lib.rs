@@ -49,6 +49,21 @@ pub(crate) fn emit_key_transitions(
     *previous = current;
 }
 
+/// Primary device function selected when correlating a device with `InputEventsRelay`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CorrelatedDeviceFunction {
+    Touch,
+    Keyboard,
+    Mouse,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ConversionMode {
+    #[default]
+    Uncorrelated,
+    Correlated(Option<CorrelatedDeviceFunction>),
+}
+
 /// Unified converter translating any `fuchsia.input.report.InputReport` into Linux `uapi::input_event`s.
 #[derive(Debug, Default, PartialEq)]
 pub struct InputReportConverter {
@@ -57,6 +72,7 @@ pub struct InputReportConverter {
     pub keyboard: KeyboardReportConverter,
     pub consumer_control: ConsumerControlReportConverter,
     pub paused: bool,
+    mode: ConversionMode,
 }
 
 impl InputReportConverter {
@@ -73,12 +89,86 @@ impl InputReportConverter {
         Self { touch, ..Default::default() }
     }
 
+    /// Creates a converter matching the single primary function and advertised capabilities of the
+    /// correlated `InputEventsRelay` `/dev/input/eventX` node.
+    ///
+    /// - `display_size`: pixel `(width, height)` of the target display used to scale touch axes;
+    ///   pass `None` (or non-positive dimensions) to disable scaling.
+    /// - Selects at most one primary function matching `InputEventsRelay::register_and_add_device()`
+    ///   (`Touch` > `Keyboard`/`ConsumerControl` > `Mouse`, or `None` if empty) and suppresses
+    ///   secondary functions, optional touch axes (`ABS_MT_PRESSURE`, `ABS_MT_TOUCH_MAJOR`,
+    ///   `ABS_MT_TOUCH_MINOR`), touch slots beyond `RELAY_MAX_TOUCH_SLOTS`, and unadvertised keys
+    ///   or mouse buttons.
+    pub fn from_correlated_device_descriptor(
+        descriptor: &fir::DeviceDescriptor,
+        display_size: Option<(i32, i32)>,
+    ) -> Self {
+        // Match `InputEventsRelay::register_and_add_device()` priority:
+        // touch > keyboard/consumer_control > mouse.
+        let correlated_function = if descriptor.touch.is_some() {
+            Some(CorrelatedDeviceFunction::Touch)
+        } else if descriptor.keyboard.is_some() || descriptor.consumer_control.is_some() {
+            Some(CorrelatedDeviceFunction::Keyboard)
+        } else if descriptor.mouse.is_some() {
+            Some(CorrelatedDeviceFunction::Mouse)
+        } else {
+            None
+        };
+        let touch = descriptor
+            .touch
+            .as_ref()
+            .map(|touch| TouchReportConverter::for_correlated_relay(touch, display_size))
+            .unwrap_or_default();
+        Self {
+            touch,
+            mouse: MouseReportConverter::for_correlated_relay(),
+            keyboard: KeyboardReportConverter::for_correlated_relay(),
+            consumer_control: ConsumerControlReportConverter::for_correlated_relay(),
+            paused: false,
+            mode: ConversionMode::Correlated(correlated_function),
+        }
+    }
+
+    /// Updates the target pixel display dimensions `(width, height)` used to scale touch axes.
+    pub fn set_display_size(&mut self, display_size: Option<(i32, i32)>) {
+        self.touch.set_display_size(display_size);
+    }
+
     pub fn handle_report(&mut self, report: &fir::InputReport) -> Vec<uapi::input_event> {
         let event_time = report
             .event_time
             .filter(|&t| t > 0)
             .map(zx::MonotonicInstant::from_nanos)
             .unwrap_or_else(zx::MonotonicInstant::get);
+
+        match self.mode {
+            ConversionMode::Correlated(Some(CorrelatedDeviceFunction::Touch)) => {
+                return report
+                    .touch
+                    .as_ref()
+                    .map(|touch| self.touch.handle(touch, event_time))
+                    .unwrap_or_default();
+            }
+            ConversionMode::Correlated(Some(CorrelatedDeviceFunction::Keyboard)) => {
+                let mut events = Vec::new();
+                if let Some(ref keyboard) = report.keyboard {
+                    events.extend(self.keyboard.handle(keyboard, event_time));
+                }
+                if let Some(ref consumer_control) = report.consumer_control {
+                    events.extend(self.consumer_control.handle(consumer_control, event_time));
+                }
+                return events;
+            }
+            ConversionMode::Correlated(Some(CorrelatedDeviceFunction::Mouse)) => {
+                return report
+                    .mouse
+                    .as_ref()
+                    .map(|mouse| self.mouse.handle(mouse, event_time))
+                    .unwrap_or_default();
+            }
+            ConversionMode::Correlated(None) => return Vec::new(),
+            ConversionMode::Uncorrelated => {}
+        }
 
         let mut events = Vec::new();
 
@@ -202,5 +292,238 @@ mod tests {
         let desc_empty = fir::DeviceDescriptor::default();
         let converter_empty = InputReportConverter::from_device_descriptor(&desc_empty);
         assert_eq!(converter_empty.touch.max_slots(), 10);
+    }
+
+    #[::fuchsia::test]
+    fn test_correlated_composite_touch_mouse_keyboard_suppresses_secondary_and_optional_axes() {
+        let desc = fir::DeviceDescriptor {
+            touch: Some(fir::TouchDescriptor {
+                input: Some(fir::TouchInputDescriptor {
+                    max_contacts: Some(20),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            mouse: Some(fir::MouseDescriptor::default()),
+            keyboard: Some(fir::KeyboardDescriptor::default()),
+            consumer_control: Some(fir::ConsumerControlDescriptor::default()),
+            ..Default::default()
+        };
+        let mut converter = InputReportConverter::from_correlated_device_descriptor(&desc, None);
+        assert_eq!(
+            converter.mode,
+            ConversionMode::Correlated(Some(CorrelatedDeviceFunction::Touch))
+        );
+        assert_eq!(converter.touch.max_slots(), RELAY_MAX_TOUCH_SLOTS);
+
+        let report = fir::InputReport {
+            event_time: Some(700_000_000),
+            touch: Some(fir::TouchInputReport {
+                contacts: Some(vec![fir::ContactInputReport {
+                    contact_id: Some(1),
+                    position_x: Some(100),
+                    position_y: Some(200),
+                    pressure: Some(50),
+                    contact_width: Some(20),
+                    contact_height: Some(30),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            mouse: Some(fir::MouseInputReport {
+                movement_x: Some(10),
+                pressed_buttons: Some(vec![1]),
+                ..Default::default()
+            }),
+            keyboard: Some(fir::KeyboardInputReport {
+                pressed_keys3: Some(vec![Key::A]),
+                ..Default::default()
+            }),
+            consumer_control: Some(fir::ConsumerControlInputReport {
+                pressed_buttons: Some(vec![fir::ConsumerControlButton::VolumeUp]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let events = converter.handle_report(&report);
+        assert!(events.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_X as u16
+                && e.value == 100
+        }));
+        assert!(events.iter().any(|e| {
+            e.type_ == uapi::EV_KEY as u16 && e.code == uapi::BTN_TOUCH as u16 && e.value == 1
+        }));
+        assert!(!events.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && matches!(
+                    e.code as u32,
+                    uapi::ABS_MT_PRESSURE | uapi::ABS_MT_TOUCH_MAJOR | uapi::ABS_MT_TOUCH_MINOR
+                )
+        }));
+        assert!(!events.iter().any(|e| e.type_ == uapi::EV_REL as u16));
+        assert!(!events.iter().any(|e| {
+            e.type_ == uapi::EV_KEY as u16
+                && matches!(e.code as u32, uapi::KEY_A | uapi::KEY_VOLUMEUP | uapi::BTN_LEFT)
+        }));
+    }
+
+    #[::fuchsia::test]
+    fn test_correlated_composite_keyboard_mouse_suppresses_mouse_and_unsupported_keys() {
+        let desc = fir::DeviceDescriptor {
+            keyboard: Some(fir::KeyboardDescriptor::default()),
+            consumer_control: Some(fir::ConsumerControlDescriptor::default()),
+            mouse: Some(fir::MouseDescriptor::default()),
+            ..Default::default()
+        };
+        let mut converter = InputReportConverter::from_correlated_device_descriptor(&desc, None);
+        assert_eq!(
+            converter.mode,
+            ConversionMode::Correlated(Some(CorrelatedDeviceFunction::Keyboard))
+        );
+
+        let report = fir::InputReport {
+            event_time: Some(700_000_000),
+            keyboard: Some(fir::KeyboardInputReport {
+                pressed_keys3: Some(vec![Key::A, Key::Unknown0120]),
+                ..Default::default()
+            }),
+            consumer_control: Some(fir::ConsumerControlInputReport {
+                pressed_buttons: Some(vec![
+                    fir::ConsumerControlButton::VolumeUp,
+                    fir::ConsumerControlButton::MicMute,
+                ]),
+                ..Default::default()
+            }),
+            mouse: Some(fir::MouseInputReport {
+                movement_x: Some(15),
+                pressed_buttons: Some(vec![1]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let events = converter.handle_report(&report);
+        assert!(events.iter().any(|e| e.code == uapi::KEY_A as u16 && e.value == 1));
+        assert!(events.iter().any(|e| e.code == uapi::KEY_VOLUMEUP as u16 && e.value == 1));
+        assert!(!events.iter().any(|e| e.code == 0x0120));
+        assert!(!events.iter().any(|e| e.code == uapi::KEY_MICMUTE as u16));
+        assert!(!events.iter().any(|e| e.type_ == uapi::EV_REL as u16));
+        assert!(!events.iter().any(|e| e.code == uapi::BTN_LEFT as u16));
+    }
+
+    #[::fuchsia::test]
+    fn test_correlated_mouse_suppresses_extended_buttons() {
+        let desc = fir::DeviceDescriptor {
+            mouse: Some(fir::MouseDescriptor::default()),
+            ..Default::default()
+        };
+        let mut converter = InputReportConverter::from_correlated_device_descriptor(&desc, None);
+        assert_eq!(
+            converter.mode,
+            ConversionMode::Correlated(Some(CorrelatedDeviceFunction::Mouse))
+        );
+
+        let report = fir::InputReport {
+            event_time: Some(700_000_000),
+            mouse: Some(fir::MouseInputReport {
+                movement_x: Some(5),
+                pressed_buttons: Some(vec![1, 6, 7, 8]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let events = converter.handle_report(&report);
+        assert!(
+            events.iter().any(|e| e.type_ == uapi::EV_REL as u16 && e.code == uapi::REL_X as u16)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.type_ == uapi::EV_KEY as u16 && e.code == uapi::BTN_LEFT as u16)
+        );
+        assert!(!events.iter().any(|e| {
+            e.type_ == uapi::EV_KEY as u16
+                && matches!(e.code as u32, uapi::BTN_FORWARD | uapi::BTN_BACK | uapi::BTN_TASK)
+        }));
+    }
+
+    #[::fuchsia::test]
+    fn test_correlated_consumer_control_without_keyboard_suppresses_mouse_and_extended_buttons() {
+        let desc = fir::DeviceDescriptor {
+            keyboard: None,
+            consumer_control: Some(fir::ConsumerControlDescriptor::default()),
+            mouse: Some(fir::MouseDescriptor::default()),
+            ..Default::default()
+        };
+        let mut converter = InputReportConverter::from_correlated_device_descriptor(&desc, None);
+        assert_eq!(
+            converter.mode,
+            ConversionMode::Correlated(Some(CorrelatedDeviceFunction::Keyboard))
+        );
+
+        let report = fir::InputReport {
+            event_time: Some(700_000_000),
+            consumer_control: Some(fir::ConsumerControlInputReport {
+                pressed_buttons: Some(vec![
+                    fir::ConsumerControlButton::VolumeUp,
+                    fir::ConsumerControlButton::Power,
+                    fir::ConsumerControlButton::MicMute,
+                ]),
+                ..Default::default()
+            }),
+            mouse: Some(fir::MouseInputReport {
+                movement_x: Some(15),
+                pressed_buttons: Some(vec![1]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let events = converter.handle_report(&report);
+        assert!(events.iter().any(|e| e.code == uapi::KEY_VOLUMEUP as u16 && e.value == 1));
+        assert!(events.iter().any(|e| e.code == uapi::KEY_POWER as u16 && e.value == 1));
+        assert!(!events.iter().any(|e| e.code == uapi::KEY_MICMUTE as u16));
+        assert!(!events.iter().any(|e| e.type_ == uapi::EV_REL as u16));
+        assert!(!events.iter().any(|e| e.code == uapi::BTN_LEFT as u16));
+    }
+
+    #[::fuchsia::test]
+    fn test_correlated_empty_descriptor_suppresses_all_reports() {
+        let mut converter = InputReportConverter::from_correlated_device_descriptor(
+            &fir::DeviceDescriptor::default(),
+            None,
+        );
+        assert_eq!(converter.mode, ConversionMode::Correlated(None));
+
+        let non_empty_report = fir::InputReport {
+            event_time: Some(700_000_000),
+            touch: Some(fir::TouchInputReport {
+                contacts: Some(vec![fir::ContactInputReport {
+                    contact_id: Some(1),
+                    position_x: Some(100),
+                    position_y: Some(200),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            mouse: Some(fir::MouseInputReport {
+                movement_x: Some(10),
+                pressed_buttons: Some(vec![1]),
+                ..Default::default()
+            }),
+            keyboard: Some(fir::KeyboardInputReport {
+                pressed_keys3: Some(vec![Key::A]),
+                ..Default::default()
+            }),
+            consumer_control: Some(fir::ConsumerControlInputReport {
+                pressed_buttons: Some(vec![fir::ConsumerControlButton::VolumeUp]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(converter.handle_report(&non_empty_report).is_empty());
     }
 }

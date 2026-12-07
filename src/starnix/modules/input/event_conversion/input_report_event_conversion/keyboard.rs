@@ -8,15 +8,29 @@ use starnix_modules_input_app_event_conversion::keymap::KEY_MAP;
 use starnix_types::time::timeval_from_time;
 use starnix_uapi::uapi;
 
-/// Converts `KeyboardInputReport` events into Linux `uapi::input_event`s (EV_KEY press and release).
+/// Returns `true` if `lkey` is advertised by `InputFile::new_keyboard()`.
+///
+/// `KEY_MAP` carries test-only keycodes in `BTN_MISC + 1..KEY_OK` (no real `KEY_*` constant
+/// lives there); `BTN_MISC` itself is explicitly advertised.
+pub const fn is_relay_supported_keyboard_key(lkey: u32) -> bool {
+    (lkey <= uapi::BTN_MISC || lkey >= uapi::KEY_OK) && (lkey as usize) < uapi::KEY_CNT as usize
+}
+
+/// Converts `KeyboardInputReport` events into Linux `uapi::input_event`s (`EV_KEY` press and release).
 #[derive(Debug, Default, PartialEq)]
 pub struct KeyboardReportConverter {
     pressed_keys: SortedVecSet<u16>,
+    filter_unsupported_relay_keys: bool,
 }
 
 impl KeyboardReportConverter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a converter matching `InputFile::new_keyboard()` key capabilities for correlated relay mode.
+    pub(crate) fn for_correlated_relay() -> Self {
+        Self { filter_unsupported_relay_keys: true, ..Self::default() }
     }
 
     pub fn handle(
@@ -31,9 +45,13 @@ impl KeyboardReportConverter {
         let mut current_keys = SortedVecSet::new();
         for &key in pressed_keys3.iter() {
             let lkey = KEY_MAP.fuchsia_input_key_to_linux_keycode(key);
-            if lkey != uapi::KEY_RESERVED {
-                current_keys.insert(lkey as u16);
+            if lkey == uapi::KEY_RESERVED {
+                continue;
             }
+            if self.filter_unsupported_relay_keys && !is_relay_supported_keyboard_key(lkey) {
+                continue;
+            }
+            current_keys.insert(lkey as u16);
         }
 
         crate::emit_key_transitions(&mut self.pressed_keys, current_keys, time, &mut events);
@@ -168,5 +186,72 @@ mod tests {
         let report3 = fir::KeyboardInputReport { pressed_keys3: None, ..Default::default() };
         let events3 = converter.handle(&report3, time);
         assert!(events3.is_empty());
+    }
+
+    #[::fuchsia::test]
+    fn test_keyboard_report_for_correlated_relay_filters_unsupported_keys() {
+        let time = zx::MonotonicInstant::from_nanos(400_000_000);
+        // `Key::Unknown0120` maps to 0x0120, which falls in `(BTN_MISC + 1)..KEY_OK` and is excluded
+        // by `InputFile::new_keyboard()`'s `keyboard_key_attributes()`.
+        let report = fir::KeyboardInputReport {
+            pressed_keys3: Some(vec![Key::A, Key::Unknown0120]),
+            ..Default::default()
+        };
+
+        let standalone_events = KeyboardReportConverter::new().handle(&report, time);
+        assert!(standalone_events.iter().any(|e| e.code == uapi::KEY_A as u16));
+        assert!(standalone_events.iter().any(|e| e.code == 0x0120));
+
+        let mut correlated = KeyboardReportConverter::for_correlated_relay();
+        let correlated_events = correlated.handle(&report, time);
+        assert_eq!(
+            correlated_events.iter().map(|e| (e.type_, e.code, e.value)).collect::<Vec<_>>(),
+            vec![
+                (uapi::EV_KEY as u16, uapi::KEY_A as u16, 1),
+                (uapi::EV_SYN as u16, uapi::SYN_REPORT as u16, 0),
+            ]
+        );
+
+        // Unsupported key added while supported key remains held emits no events.
+        let held_plus_unsupported = fir::KeyboardInputReport {
+            pressed_keys3: Some(vec![Key::A, Key::Unknown0120]),
+            ..Default::default()
+        };
+        assert!(correlated.handle(&held_plus_unsupported, time).is_empty());
+
+        // Unsupported-only report on a fresh correlated converter emits no events (no lone SYN).
+        let unsupported_only = fir::KeyboardInputReport {
+            pressed_keys3: Some(vec![Key::Unknown0120, Key::Unknown013E]),
+            ..Default::default()
+        };
+        assert!(
+            KeyboardReportConverter::for_correlated_relay()
+                .handle(&unsupported_only, time)
+                .is_empty()
+        );
+
+        // Boundary keycodes: `0x013e` (inside `BTN_MISC + 1..KEY_OK`) is filtered, while
+        // `0x0161` (above `KEY_OK`) is allowed.
+        let boundary_report = fir::KeyboardInputReport {
+            pressed_keys3: Some(vec![Key::Unknown013E, Key::Unknown0161]),
+            ..Default::default()
+        };
+        let boundary_events =
+            KeyboardReportConverter::for_correlated_relay().handle(&boundary_report, time);
+        assert_eq!(
+            boundary_events.iter().map(|e| (e.type_, e.code, e.value)).collect::<Vec<_>>(),
+            vec![
+                (uapi::EV_KEY as u16, 0x0161, 1),
+                (uapi::EV_SYN as u16, uapi::SYN_REPORT as u16, 0),
+            ]
+        );
+
+        // Exact predicate boundary checks (`KEY_MAP` has no entries for `0x0100` or `0x0160`).
+        assert!(is_relay_supported_keyboard_key(uapi::BTN_MISC));
+        assert!(!is_relay_supported_keyboard_key(uapi::BTN_MISC + 1));
+        assert!(!is_relay_supported_keyboard_key(uapi::KEY_OK - 1));
+        assert!(is_relay_supported_keyboard_key(uapi::KEY_OK));
+        assert!(is_relay_supported_keyboard_key(uapi::KEY_CNT - 1));
+        assert!(!is_relay_supported_keyboard_key(uapi::KEY_CNT));
     }
 }

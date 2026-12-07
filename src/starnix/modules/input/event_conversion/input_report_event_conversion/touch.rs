@@ -8,6 +8,8 @@ use starnix_types::time::timeval_from_time;
 use starnix_uapi::uapi;
 
 const DEFAULT_MAX_TOUCH_CONTACTS: usize = 10;
+/// Maximum simultaneous touch slots advertised by `InputFile::new_touch()` (`ABS_MT_SLOT` `0..=10`).
+pub const RELAY_MAX_TOUCH_SLOTS: usize = 11;
 const LIFTED_TRACKING_ID: i32 = -1;
 
 /// Maps a Fuchsia `TouchButton` to a Linux keycode.
@@ -31,6 +33,31 @@ struct ContactState {
     touch_minor: Option<i32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AxisScale {
+    src_min: i64,
+    src_max: i64,
+    dst_max: i32,
+}
+
+impl AxisScale {
+    fn from_range_and_dst((src_min, src_max): (i64, i64), dst_max: i32) -> Option<Self> {
+        if dst_max > 0 && src_max > src_min {
+            Some(Self { src_min, src_max, dst_max })
+        } else {
+            None
+        }
+    }
+
+    fn scale(&self, raw: i64) -> i32 {
+        let clamped = raw.clamp(self.src_min, self.src_max) as i128;
+        let span = (self.src_max as i128) - (self.src_min as i128);
+        let scaled =
+            ((clamped - (self.src_min as i128)) * (self.dst_max as i128) + span / 2) / span;
+        crate::clamp_i64_to_i32(scaled as i64)
+    }
+}
+
 /// Converts `TouchInputReport` events into Linux Multi-Touch Protocol B `uapi::input_event`s.
 #[derive(Debug, PartialEq)]
 pub struct TouchReportConverter {
@@ -38,6 +65,11 @@ pub struct TouchReportConverter {
     slot_to_state: SortedVecMap<usize, ContactState>,
     pressed_touch_buttons: SortedVecSet<u16>,
     max_slots: usize,
+    x_range: Option<(i64, i64)>,
+    y_range: Option<(i64, i64)>,
+    x_scale: Option<AxisScale>,
+    y_scale: Option<AxisScale>,
+    emit_optional_axes: bool,
 }
 
 impl Default for TouchReportConverter {
@@ -47,6 +79,11 @@ impl Default for TouchReportConverter {
             slot_to_state: SortedVecMap::new(),
             pressed_touch_buttons: SortedVecSet::new(),
             max_slots: DEFAULT_MAX_TOUCH_CONTACTS,
+            x_range: None,
+            y_range: None,
+            x_scale: None,
+            y_scale: None,
+            emit_optional_axes: true,
         }
     }
 }
@@ -57,26 +94,75 @@ impl TouchReportConverter {
     }
 
     pub fn with_max_slots(max_slots: usize) -> Self {
-        Self {
-            pointer_id_to_slot_id: SortedVecMap::new(),
-            slot_to_state: SortedVecMap::new(),
-            pressed_touch_buttons: SortedVecSet::new(),
-            max_slots,
-        }
+        Self { max_slots, ..Self::default() }
     }
 
     pub fn from_touch_input_descriptor(input: &fir::TouchInputDescriptor) -> Self {
+        Self::from_touch_input_descriptor_with_display_size(input, None)
+    }
+
+    pub(crate) fn from_touch_input_descriptor_with_display_size(
+        input: &fir::TouchInputDescriptor,
+        display_size: Option<(i32, i32)>,
+    ) -> Self {
         let max_slots = input
             .max_contacts
             .map(|m| m as usize)
             .or_else(|| input.contacts.as_ref().map(|c| c.len()))
             .unwrap_or(DEFAULT_MAX_TOUCH_CONTACTS)
             .max(1);
-        Self::with_max_slots(max_slots)
+        let (x_range, y_range) = match input.contacts.as_ref().and_then(|c| c.first()) {
+            Some(contact) => (
+                contact.position_x.as_ref().map(|axis| (axis.range.min, axis.range.max)),
+                contact.position_y.as_ref().map(|axis| (axis.range.min, axis.range.max)),
+            ),
+            None => (None, None),
+        };
+        let mut converter = Self { max_slots, x_range, y_range, ..Self::default() };
+        converter.set_display_size(display_size);
+        converter
+    }
+
+    /// Updates the target pixel display dimensions `(width, height)` used to scale touch axes.
+    /// Passing `None` or non-positive dimensions disables scaling on that axis.
+    pub fn set_display_size(&mut self, display_size: Option<(i32, i32)>) {
+        let (x_scale, y_scale) = match display_size {
+            Some((width, height)) => (
+                self.x_range.and_then(|range| AxisScale::from_range_and_dst(range, width)),
+                self.y_range.and_then(|range| AxisScale::from_range_and_dst(range, height)),
+            ),
+            None => (None, None),
+        };
+        self.x_scale = x_scale;
+        self.y_scale = y_scale;
     }
 
     pub fn from_touch_descriptor(descriptor: &fir::TouchDescriptor) -> Self {
-        descriptor.input.as_ref().map(Self::from_touch_input_descriptor).unwrap_or_default()
+        Self::from_touch_descriptor_with_display_size(descriptor, None)
+    }
+
+    pub(crate) fn from_touch_descriptor_with_display_size(
+        descriptor: &fir::TouchDescriptor,
+        display_size: Option<(i32, i32)>,
+    ) -> Self {
+        descriptor
+            .input
+            .as_ref()
+            .map(|input| Self::from_touch_input_descriptor_with_display_size(input, display_size))
+            .unwrap_or_default()
+    }
+
+    /// Creates a converter matching `InputFile::new_touch()` capabilities for correlated relay mode.
+    pub(crate) fn for_correlated_relay(
+        descriptor: &fir::TouchDescriptor,
+        display_size: Option<(i32, i32)>,
+    ) -> Self {
+        let mut converter = Self::from_touch_descriptor_with_display_size(descriptor, display_size);
+        // Match `InputFile::new_touch()`'s `mt_slot_axis_info` (`0..=10`) and suppress unadvertised
+        // `ABS_MT_PRESSURE`, `ABS_MT_TOUCH_MAJOR`, and `ABS_MT_TOUCH_MINOR` axes.
+        converter.max_slots = converter.max_slots.clamp(1, RELAY_MAX_TOUCH_SLOTS);
+        converter.emit_optional_axes = false;
+        converter
     }
 
     pub fn max_slots(&self) -> usize {
@@ -138,8 +224,12 @@ impl TouchReportConverter {
                 else {
                     continue;
                 };
-                let pos_x = crate::clamp_i64_to_i32(raw_pos_x);
-                let pos_y = crate::clamp_i64_to_i32(raw_pos_y);
+                let pos_x = self
+                    .x_scale
+                    .map_or_else(|| crate::clamp_i64_to_i32(raw_pos_x), |s| s.scale(raw_pos_x));
+                let pos_y = self
+                    .y_scale
+                    .map_or_else(|| crate::clamp_i64_to_i32(raw_pos_y), |s| s.scale(raw_pos_y));
 
                 let is_new = !self.pointer_id_to_slot_id.contains_key(&contact_id);
                 let slot = if let Some(&existing_slot) = self.pointer_id_to_slot_id.get(&contact_id)
@@ -153,21 +243,26 @@ impl TouchReportConverter {
                     continue;
                 };
 
-                let pressure = contact.pressure.map(crate::clamp_i64_to_i32);
-                let (touch_major, touch_minor) =
-                    match (contact.contact_width, contact.contact_height) {
-                        (Some(w), Some(h)) => {
-                            let major = std::cmp::max(w, h);
-                            let minor = std::cmp::min(w, h);
-                            (
-                                Some(crate::clamp_i64_to_i32(major)),
-                                Some(crate::clamp_i64_to_i32(minor)),
-                            )
-                        }
-                        (Some(w), None) => (Some(crate::clamp_i64_to_i32(w)), None),
-                        (None, Some(h)) => (Some(crate::clamp_i64_to_i32(h)), None),
-                        (None, None) => (None, None),
-                    };
+                let (pressure, touch_major, touch_minor) = if self.emit_optional_axes {
+                    let pressure = contact.pressure.map(crate::clamp_i64_to_i32);
+                    let (touch_major, touch_minor) =
+                        match (contact.contact_width, contact.contact_height) {
+                            (Some(w), Some(h)) => {
+                                let major = std::cmp::max(w, h);
+                                let minor = std::cmp::min(w, h);
+                                (
+                                    Some(crate::clamp_i64_to_i32(major)),
+                                    Some(crate::clamp_i64_to_i32(minor)),
+                                )
+                            }
+                            (Some(w), None) => (Some(crate::clamp_i64_to_i32(w)), None),
+                            (None, Some(h)) => (Some(crate::clamp_i64_to_i32(h)), None),
+                            (None, None) => (None, None),
+                        };
+                    (pressure, touch_major, touch_minor)
+                } else {
+                    (None, None, None)
+                };
 
                 if is_new {
                     let new_state =
@@ -1131,5 +1226,508 @@ mod tests {
         let touch_desc_none = fir::TouchDescriptor::default();
         let converter4 = TouchReportConverter::from_touch_descriptor(&touch_desc_none);
         assert_eq!(converter4.max_slots(), DEFAULT_MAX_TOUCH_CONTACTS);
+    }
+
+    #[::fuchsia::test]
+    fn test_touch_report_converter_scales_to_display_size() {
+        let touch_desc = fir::TouchDescriptor {
+            input: Some(fir::TouchInputDescriptor {
+                contacts: Some(vec![fir::ContactInputDescriptor {
+                    position_x: Some(fir::Axis {
+                        range: fir::Range { min: -1000, max: 1000 },
+                        unit: fir::Unit { type_: fir::UnitType::Other, exponent: 0 },
+                    }),
+                    position_y: Some(fir::Axis {
+                        range: fir::Range { min: 0, max: 4000 },
+                        unit: fir::Unit { type_: fir::UnitType::Other, exponent: 0 },
+                    }),
+                    ..Default::default()
+                }]),
+                max_contacts: Some(5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut converter = TouchReportConverter::from_touch_descriptor_with_display_size(
+            &touch_desc,
+            Some((1080, 2400)),
+        );
+        let time = zx::MonotonicInstant::from_nanos(100_000_000);
+
+        // (0, 2000) in X [-1000, 1000], Y [0, 4000] maps to (540, 1200) on 1080x2400.
+        let report_center = fir::TouchInputReport {
+            contacts: Some(vec![fir::ContactInputReport {
+                contact_id: Some(1),
+                position_x: Some(0),
+                position_y: Some(2000),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let events_center = converter.handle(&report_center, time);
+        assert!(events_center.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_X as u16
+                && e.value == 540
+        }));
+        assert!(events_center.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_Y as u16
+                && e.value == 1200
+        }));
+
+        // (-1000, 4000) maps to (0, 2400).
+        let report_corner = fir::TouchInputReport {
+            contacts: Some(vec![fir::ContactInputReport {
+                contact_id: Some(1),
+                position_x: Some(-1000),
+                position_y: Some(4000),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let events_corner = converter.handle(&report_corner, time);
+        assert!(events_corner.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_X as u16
+                && e.value == 0
+        }));
+        assert!(events_corner.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_Y as u16
+                && e.value == 2400
+        }));
+
+        // Out-of-range coordinates clamp to [0, dst_max].
+        let report_out_of_range_low_x_high_y = fir::TouchInputReport {
+            contacts: Some(vec![fir::ContactInputReport {
+                contact_id: Some(2),
+                position_x: Some(-1500),
+                position_y: Some(5000),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let events_clamped_1 = converter.handle(&report_out_of_range_low_x_high_y, time);
+        assert!(events_clamped_1.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_X as u16
+                && e.value == 0
+        }));
+        assert!(events_clamped_1.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_Y as u16
+                && e.value == 2400
+        }));
+
+        let report_out_of_range_high_x_low_y = fir::TouchInputReport {
+            contacts: Some(vec![fir::ContactInputReport {
+                contact_id: Some(2),
+                position_x: Some(1500),
+                position_y: Some(-500),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let events_clamped_2 = converter.handle(&report_out_of_range_high_x_low_y, time);
+        assert!(events_clamped_2.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_X as u16
+                && e.value == 1080
+        }));
+        assert!(events_clamped_2.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_Y as u16
+                && e.value == 0
+        }));
+
+        // Degenerate min == max axis range skips scaling on that axis (raw value preserved).
+        let degenerate_range_desc = fir::TouchDescriptor {
+            input: Some(fir::TouchInputDescriptor {
+                contacts: Some(vec![fir::ContactInputDescriptor {
+                    position_x: Some(fir::Axis {
+                        range: fir::Range { min: 500, max: 500 },
+                        unit: fir::Unit { type_: fir::UnitType::Other, exponent: 0 },
+                    }),
+                    position_y: Some(fir::Axis {
+                        range: fir::Range { min: 0, max: 4000 },
+                        unit: fir::Unit { type_: fir::UnitType::Other, exponent: 0 },
+                    }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut degenerate_range_conv =
+            TouchReportConverter::from_touch_descriptor_with_display_size(
+                &degenerate_range_desc,
+                Some((1080, 2400)),
+            );
+        let degenerate_events = degenerate_range_conv.handle(
+            &fir::TouchInputReport {
+                contacts: Some(vec![fir::ContactInputReport {
+                    contact_id: Some(1),
+                    position_x: Some(500),
+                    position_y: Some(1000),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            time,
+        );
+        assert!(degenerate_events.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_X as u16
+                && e.value == 500
+        }));
+        assert!(degenerate_events.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_Y as u16
+                && e.value == 600
+        }));
+
+        // Degenerate dst_max == 0 skips scaling on that axis (raw value preserved).
+        let mut zero_dst_conv = TouchReportConverter::from_touch_descriptor_with_display_size(
+            &touch_desc,
+            Some((0, 2400)),
+        );
+        let zero_dst_events = zero_dst_conv.handle(
+            &fir::TouchInputReport {
+                contacts: Some(vec![fir::ContactInputReport {
+                    contact_id: Some(1),
+                    position_x: Some(321),
+                    position_y: Some(2000),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            time,
+        );
+        assert!(zero_dst_events.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_X as u16
+                && e.value == 321
+        }));
+        assert!(zero_dst_events.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_Y as u16
+                && e.value == 1200
+        }));
+
+        // Negative display dimension (`dst_max < 0`) skips scaling on that axis (raw preserved).
+        let mut neg_dst_conv = TouchReportConverter::from_touch_descriptor_with_display_size(
+            &touch_desc,
+            Some((-100, 2400)),
+        );
+        let neg_dst_events = neg_dst_conv.handle(
+            &fir::TouchInputReport {
+                contacts: Some(vec![fir::ContactInputReport {
+                    contact_id: Some(1),
+                    position_x: Some(321),
+                    position_y: Some(2000),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            time,
+        );
+        assert!(neg_dst_events.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_X as u16
+                && e.value == 321
+        }));
+        assert!(neg_dst_events.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_Y as u16
+                && e.value == 1200
+        }));
+
+        // Inverted axis range (`max < min`) skips scaling on that axis (raw value preserved).
+        let inverted_range_desc = fir::TouchDescriptor {
+            input: Some(fir::TouchInputDescriptor {
+                contacts: Some(vec![fir::ContactInputDescriptor {
+                    position_x: Some(fir::Axis {
+                        range: fir::Range { min: 1000, max: 0 },
+                        unit: fir::Unit { type_: fir::UnitType::Other, exponent: 0 },
+                    }),
+                    position_y: Some(fir::Axis {
+                        range: fir::Range { min: 0, max: 4000 },
+                        unit: fir::Unit { type_: fir::UnitType::Other, exponent: 0 },
+                    }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut inverted_conv = TouchReportConverter::from_touch_descriptor_with_display_size(
+            &inverted_range_desc,
+            Some((1080, 2400)),
+        );
+        let inverted_events = inverted_conv.handle(
+            &fir::TouchInputReport {
+                contacts: Some(vec![fir::ContactInputReport {
+                    contact_id: Some(1),
+                    position_x: Some(456),
+                    position_y: Some(1000),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            time,
+        );
+        assert!(inverted_events.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_X as u16
+                && e.value == 456
+        }));
+        assert!(inverted_events.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_Y as u16
+                && e.value == 600
+        }));
+
+        // Half-up rounding: `0..=3` -> `2` at `raw = 1` gives `(1 * 2 + 1) / 3 = 1` (not `0`),
+        // and `0..=2` -> `1` at `raw = 1` gives `(1 * 1 + 1) / 2 = 1` (not `0`).
+        let rounding_desc = fir::TouchDescriptor {
+            input: Some(fir::TouchInputDescriptor {
+                contacts: Some(vec![fir::ContactInputDescriptor {
+                    position_x: Some(fir::Axis {
+                        range: fir::Range { min: 0, max: 3 },
+                        unit: fir::Unit { type_: fir::UnitType::Other, exponent: 0 },
+                    }),
+                    position_y: Some(fir::Axis {
+                        range: fir::Range { min: 0, max: 2 },
+                        unit: fir::Unit { type_: fir::UnitType::Other, exponent: 0 },
+                    }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut rounding_conv = TouchReportConverter::from_touch_descriptor_with_display_size(
+            &rounding_desc,
+            Some((2, 1)),
+        );
+        let rounding_events = rounding_conv.handle(
+            &fir::TouchInputReport {
+                contacts: Some(vec![fir::ContactInputReport {
+                    contact_id: Some(1),
+                    position_x: Some(1),
+                    position_y: Some(1),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            time,
+        );
+        assert!(rounding_events.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_X as u16
+                && e.value == 1
+        }));
+        assert!(rounding_events.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_Y as u16
+                && e.value == 1
+        }));
+
+        // Dynamic `set_display_size()` updates scaling on an already-constructed converter.
+        let mut dynamic_conv = TouchReportConverter::from_touch_descriptor(&touch_desc);
+        let unscaled = dynamic_conv.handle(
+            &fir::TouchInputReport {
+                contacts: Some(vec![fir::ContactInputReport {
+                    contact_id: Some(1),
+                    position_x: Some(500),
+                    position_y: Some(2000),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            time,
+        );
+        assert!(unscaled.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_X as u16
+                && e.value == 500
+        }));
+        dynamic_conv.set_display_size(Some((1080, 2400)));
+        let scaled = dynamic_conv.handle(
+            &fir::TouchInputReport {
+                contacts: Some(vec![fir::ContactInputReport {
+                    contact_id: Some(1),
+                    position_x: Some(1000),
+                    position_y: Some(2000),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            time,
+        );
+        assert!(scaled.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_X as u16
+                && e.value == 1080
+        }));
+        assert!(scaled.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_POSITION_Y as u16
+                && e.value == 1200
+        }));
+    }
+
+    #[::fuchsia::test]
+    fn test_touch_report_converter_for_correlated_relay_suppresses_optional_axes() {
+        let time = zx::MonotonicInstant::from_nanos(100_000_000);
+
+        // TouchDescriptor { input: None } must also suppress optional axes and clamp max_slots.
+        let mut empty_desc_converter =
+            TouchReportConverter::for_correlated_relay(&fir::TouchDescriptor::default(), None);
+        assert!(!empty_desc_converter.emit_optional_axes);
+        assert_eq!(empty_desc_converter.max_slots(), DEFAULT_MAX_TOUCH_CONTACTS);
+        let empty_desc_events = empty_desc_converter.handle(
+            &fir::TouchInputReport {
+                contacts: Some(vec![fir::ContactInputReport {
+                    contact_id: Some(1),
+                    position_x: Some(10),
+                    position_y: Some(20),
+                    pressure: Some(50),
+                    contact_width: Some(30),
+                    contact_height: Some(40),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            time,
+        );
+        assert!(!empty_desc_events.iter().any(|e| {
+            matches!(
+                e.code as u32,
+                uapi::ABS_MT_PRESSURE | uapi::ABS_MT_TOUCH_MAJOR | uapi::ABS_MT_TOUCH_MINOR
+            )
+        }));
+
+        let touch_desc = fir::TouchDescriptor {
+            input: Some(fir::TouchInputDescriptor { max_contacts: Some(10), ..Default::default() }),
+            ..Default::default()
+        };
+        let mut converter = TouchReportConverter::for_correlated_relay(&touch_desc, None);
+        assert!(!converter.emit_optional_axes);
+
+        // 1. Contact down with pressure and contact size: optional axes must NOT be emitted.
+        let report_down = fir::TouchInputReport {
+            contacts: Some(vec![fir::ContactInputReport {
+                contact_id: Some(1),
+                position_x: Some(100),
+                position_y: Some(200),
+                pressure: Some(50),
+                contact_width: Some(30),
+                contact_height: Some(40),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let events_down = converter.handle(&report_down, time);
+        assert_eq!(
+            events_down.iter().map(|e| (e.type_, e.code, e.value)).collect::<Vec<_>>(),
+            vec![
+                (uapi::EV_ABS as u16, uapi::ABS_MT_SLOT as u16, 0),
+                (uapi::EV_ABS as u16, uapi::ABS_MT_TRACKING_ID as u16, 1),
+                (uapi::EV_ABS as u16, uapi::ABS_MT_POSITION_X as u16, 100),
+                (uapi::EV_ABS as u16, uapi::ABS_MT_POSITION_Y as u16, 200),
+                (uapi::EV_KEY as u16, uapi::BTN_TOUCH as u16, 1),
+                (uapi::EV_SYN as u16, uapi::SYN_REPORT as u16, 0),
+            ]
+        );
+
+        // 2. Pressure/size-only update: must emit nothing at all.
+        let report_pressure_size_only = fir::TouchInputReport {
+            contacts: Some(vec![fir::ContactInputReport {
+                contact_id: Some(1),
+                position_x: Some(100),
+                position_y: Some(200),
+                pressure: Some(80),
+                contact_width: Some(60),
+                contact_height: Some(70),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        assert!(converter.handle(&report_pressure_size_only, time).is_empty());
+
+        // 3. Coordinate move with size/pressure: only coordinates are emitted.
+        let report_move = fir::TouchInputReport {
+            contacts: Some(vec![fir::ContactInputReport {
+                contact_id: Some(1),
+                position_x: Some(150),
+                position_y: Some(250),
+                pressure: Some(90),
+                contact_width: Some(80),
+                contact_height: Some(90),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let events_move = converter.handle(&report_move, time);
+        assert_eq!(
+            events_move.iter().map(|e| (e.type_, e.code, e.value)).collect::<Vec<_>>(),
+            vec![
+                (uapi::EV_ABS as u16, uapi::ABS_MT_SLOT as u16, 0),
+                (uapi::EV_ABS as u16, uapi::ABS_MT_POSITION_X as u16, 150),
+                (uapi::EV_ABS as u16, uapi::ABS_MT_POSITION_Y as u16, 250),
+                (uapi::EV_SYN as u16, uapi::SYN_REPORT as u16, 0),
+            ]
+        );
+
+        // 4. Contact lift.
+        let report_up = fir::TouchInputReport { contacts: Some(vec![]), ..Default::default() };
+        let events_up = converter.handle(&report_up, time);
+        assert_eq!(
+            events_up.iter().map(|e| (e.type_, e.code, e.value)).collect::<Vec<_>>(),
+            vec![
+                (uapi::EV_ABS as u16, uapi::ABS_MT_SLOT as u16, 0),
+                (uapi::EV_ABS as u16, uapi::ABS_MT_TRACKING_ID as u16, -1),
+                (uapi::EV_KEY as u16, uapi::BTN_TOUCH as u16, 0),
+                (uapi::EV_SYN as u16, uapi::SYN_REPORT as u16, 0),
+            ]
+        );
+    }
+
+    #[::fuchsia::test]
+    fn test_touch_report_converter_for_correlated_relay_clamps_max_slots() {
+        let touch_desc = fir::TouchDescriptor {
+            input: Some(fir::TouchInputDescriptor { max_contacts: Some(20), ..Default::default() }),
+            ..Default::default()
+        };
+        let mut converter = TouchReportConverter::for_correlated_relay(&touch_desc, None);
+        assert_eq!(converter.max_slots(), RELAY_MAX_TOUCH_SLOTS);
+
+        let time = zx::MonotonicInstant::from_nanos(100_000_000);
+        let contacts = (1..=12)
+            .map(|id| fir::ContactInputReport {
+                contact_id: Some(id),
+                position_x: Some(id as i64 * 10),
+                position_y: Some(id as i64 * 20),
+                ..Default::default()
+            })
+            .collect();
+        let events = converter.handle(
+            &fir::TouchInputReport { contacts: Some(contacts), ..Default::default() },
+            time,
+        );
+
+        let slots: Vec<i32> = events
+            .iter()
+            .filter(|e| e.type_ == uapi::EV_ABS as u16 && e.code == uapi::ABS_MT_SLOT as u16)
+            .map(|e| e.value)
+            .collect();
+        assert_eq!(slots, (0..11).collect::<Vec<_>>());
+        assert!(!events.iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_TRACKING_ID as u16
+                && e.value == 12
+        }));
     }
 }

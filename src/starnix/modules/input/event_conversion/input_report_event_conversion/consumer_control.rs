@@ -22,15 +22,36 @@ pub fn consumer_control_button_to_linux_key(button: fir::ConsumerControlButton) 
     }
 }
 
+/// Consumer control keycodes advertised by `InputFile::new_keyboard()`.
+pub const RELAY_CONSUMER_CONTROL_KEYS: [u32; 4] =
+    [uapi::KEY_VOLUMEUP, uapi::KEY_VOLUMEDOWN, uapi::KEY_POWER, uapi::KEY_PAUSE];
+
+/// Returns `true` if `lkey` is advertised on the correlated `InputEventsRelay` keyboard node.
+pub fn is_relay_supported_consumer_control_key(lkey: u32) -> bool {
+    RELAY_CONSUMER_CONTROL_KEYS.contains(&lkey)
+}
+
 /// Converts `ConsumerControlInputReport` events into Linux button `uapi::input_event`s.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct ConsumerControlReportConverter {
     pressed_buttons: SortedVecSet<u16>,
+    allow_extended_buttons: bool,
+}
+
+impl Default for ConsumerControlReportConverter {
+    fn default() -> Self {
+        Self { pressed_buttons: SortedVecSet::new(), allow_extended_buttons: true }
+    }
 }
 
 impl ConsumerControlReportConverter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a converter matching `InputFile::new_keyboard()` capabilities for correlated relay mode.
+    pub(crate) fn for_correlated_relay() -> Self {
+        Self { allow_extended_buttons: false, ..Self::default() }
     }
 
     pub fn handle(
@@ -45,7 +66,9 @@ impl ConsumerControlReportConverter {
         let mut current_buttons = SortedVecSet::new();
         for &btn in pressed_buttons.iter() {
             if let Some(lkey) = consumer_control_button_to_linux_key(btn) {
-                current_buttons.insert(lkey as u16);
+                if self.allow_extended_buttons || is_relay_supported_consumer_control_key(lkey) {
+                    current_buttons.insert(lkey as u16);
+                }
             }
         }
 
@@ -168,5 +191,72 @@ mod tests {
             fir::ConsumerControlInputReport { pressed_buttons: None, ..Default::default() };
         let events3 = converter.handle(&report3, time);
         assert!(events3.is_empty());
+    }
+
+    #[::fuchsia::test]
+    fn test_consumer_control_report_for_correlated_relay_suppresses_extended_buttons() {
+        let time = zx::MonotonicInstant::from_nanos(300_000_000);
+        let report = fir::ConsumerControlInputReport {
+            pressed_buttons: Some(vec![
+                fir::ConsumerControlButton::VolumeUp,
+                fir::ConsumerControlButton::VolumeDown,
+                fir::ConsumerControlButton::Power,
+                fir::ConsumerControlButton::Pause,
+                fir::ConsumerControlButton::MicMute,
+                fir::ConsumerControlButton::Reboot,
+                fir::ConsumerControlButton::CameraDisable,
+            ]),
+            ..Default::default()
+        };
+
+        let standalone_events = ConsumerControlReportConverter::new().handle(&report, time);
+        assert!(standalone_events.iter().any(|e| e.code == uapi::KEY_MICMUTE as u16));
+        assert!(standalone_events.iter().any(|e| e.code == uapi::KEY_RESTART as u16));
+        assert!(standalone_events.iter().any(|e| e.code == uapi::KEY_CAMERA as u16));
+
+        let mut correlated = ConsumerControlReportConverter::for_correlated_relay();
+        let correlated_events = correlated.handle(&report, time);
+        assert!(correlated_events.iter().any(|e| e.code == uapi::KEY_VOLUMEUP as u16));
+        assert!(correlated_events.iter().any(|e| e.code == uapi::KEY_VOLUMEDOWN as u16));
+        assert!(correlated_events.iter().any(|e| e.code == uapi::KEY_POWER as u16));
+        assert!(correlated_events.iter().any(|e| e.code == uapi::KEY_PAUSE as u16));
+        assert!(!correlated_events.iter().any(|e| e.code == uapi::KEY_MICMUTE as u16));
+        assert!(!correlated_events.iter().any(|e| e.code == uapi::KEY_RESTART as u16));
+        assert!(!correlated_events.iter().any(|e| e.code == uapi::KEY_CAMERA as u16));
+
+        // Unsupported-only report on a fresh correlated converter emits no events (no lone SYN).
+        let unsupported_only = fir::ConsumerControlInputReport {
+            pressed_buttons: Some(vec![
+                fir::ConsumerControlButton::MicMute,
+                fir::ConsumerControlButton::Reboot,
+                fir::ConsumerControlButton::CameraDisable,
+            ]),
+            ..Default::default()
+        };
+        assert!(
+            ConsumerControlReportConverter::for_correlated_relay()
+                .handle(&unsupported_only, time)
+                .is_empty()
+        );
+
+        // Unsupported button added while a supported button remains held emits no events.
+        let mut held_converter = ConsumerControlReportConverter::for_correlated_relay();
+        let volume_up_only = fir::ConsumerControlInputReport {
+            pressed_buttons: Some(vec![fir::ConsumerControlButton::VolumeUp]),
+            ..Default::default()
+        };
+        assert_eq!(
+            held_converter.handle(&volume_up_only, time).len(),
+            2,
+            "initial supported press must emit EV_KEY + SYN_REPORT"
+        );
+        let held_plus_unsupported = fir::ConsumerControlInputReport {
+            pressed_buttons: Some(vec![
+                fir::ConsumerControlButton::VolumeUp,
+                fir::ConsumerControlButton::MicMute,
+            ]),
+            ..Default::default()
+        };
+        assert!(held_converter.handle(&held_plus_unsupported, time).is_empty());
     }
 }

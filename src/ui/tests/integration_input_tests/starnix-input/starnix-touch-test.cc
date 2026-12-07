@@ -80,11 +80,6 @@ class StarnixTouchTest : public starnix_input_test::StarnixInputTestBase {
   explicit StarnixTouchTest(bool direct_input_mode = false)
       : starnix_input_test::StarnixInputTestBase(direct_input_mode) {}
 
-  size_t DownUpNumPackets() const {
-    return direct_input_mode() ? relay_api::kDirectInputDownUpNumPackets
-                               : relay_api::kDownUpNumPackets;
-  }
-
  protected:
   ~StarnixTouchTest() override {
     FX_CHECK(touch_injection_request_count() > 0) << "injection expected but didn't happen.";
@@ -171,19 +166,6 @@ class StarnixTouchTest : public starnix_input_test::StarnixInputTestBase {
             result[result.size() - 1].local_y = static_cast<float>(pkt.value);
 
             break;
-          case ABS_MT_TOUCH_MAJOR:
-          case ABS_MT_TOUCH_MINOR:
-            if (!direct_input_mode()) {
-              FX_LOGS(FATAL) << "unexpected event code in touch event seq, code=" << pkt.code;
-            }
-            if (result.empty()) {
-              FX_LOGS(FATAL) << "receive ABS_MT_TOUCH_MAJOR/MINOR out of slot";
-            }
-            if (result.back().has_btn_touch) {
-              FX_LOGS(FATAL) << "receive ABS_MT_TOUCH_MAJOR/MINOR out of slot";
-            }
-            EXPECT_EQ(pkt.value, 0);
-            break;
           default:
             FX_LOGS(FATAL) << "unexpected event code in touch event seq, code=" << pkt.code;
         }
@@ -221,7 +203,7 @@ class StarnixTouchTest : public starnix_input_test::StarnixInputTestBase {
 
     std::stringstream ss;
     // This test expects 2 down - up event sequences.
-    ss << relay_api::kEventCmd << " " << DownUpNumPackets() * 2;
+    ss << relay_api::kEventCmd << " " << relay_api::kDownUpNumPackets * 2;
     WriteMessageToSocket(in_socket, ss.str());
 
     // Wait for `input_dump` to ready for event injection.
@@ -274,7 +256,7 @@ class StarnixTouchTest : public starnix_input_test::StarnixInputTestBase {
     WaitForMessageFromInputDump(out_socket, relay_api::kWaitForStdinMessage);
 
     std::stringstream ss;
-    ss << relay_api::kEventCmd << " " << DownUpNumPackets();
+    ss << relay_api::kEventCmd << " " << relay_api::kDownUpNumPackets;
     WriteMessageToSocket(in_socket, ss.str());
     WaitForMessageFromInputDump(out_socket, relay_api::kReadyMessage);
 
@@ -346,7 +328,7 @@ class StarnixTouchTest : public starnix_input_test::StarnixInputTestBase {
     WaitForMessageFromInputDump(out_socket, relay_api::kWaitForStdinMessage);
 
     std::stringstream ss;
-    ss << relay_api::kEventCmd << " " << DownUpNumPackets();
+    ss << relay_api::kEventCmd << " " << relay_api::kDownUpNumPackets;
     WriteMessageToSocket(in_socket, ss.str());
     WaitForMessageFromInputDump(out_socket, relay_api::kReadyMessage);
 

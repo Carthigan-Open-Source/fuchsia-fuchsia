@@ -21,11 +21,10 @@ use starnix_uapi::user_address::{UserAddress, UserRef};
 use starnix_uapi::vfs::FdEvents;
 use starnix_uapi::{
     ABS_CNT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_PRESSURE, ABS_MT_SLOT,
-    ABS_MT_TOUCH_MAJOR, ABS_MT_TOUCH_MINOR, ABS_MT_TRACKING_ID, BTN_EXTRA, BTN_LEFT, BTN_MIDDLE,
-    BTN_MISC, BTN_RIGHT, BTN_SIDE, BTN_TOUCH, EV_CNT, FF_CNT, INPUT_PROP_CNT, INPUT_PROP_DIRECT,
-    INPUT_PROP_POINTER, KEY_CNT, KEY_DOWN, KEY_LEFT, KEY_OK, KEY_POWER, KEY_RIGHT, KEY_SLEEP,
-    KEY_UP, KEY_VOLUMEDOWN, KEY_VOLUMEUP, LED_CNT, MSC_CNT, REL_CNT, REL_HWHEEL, REL_WHEEL, REL_X,
-    REL_Y, SW_CNT, errno, error, uapi,
+    ABS_MT_TOUCH_MAJOR, ABS_MT_TOUCH_MINOR, ABS_MT_TRACKING_ID, BTN_MISC, BTN_TOUCH, EV_CNT,
+    FF_CNT, INPUT_PROP_CNT, INPUT_PROP_DIRECT, INPUT_PROP_POINTER, KEY_CNT, KEY_DOWN, KEY_LEFT,
+    KEY_OK, KEY_POWER, KEY_RIGHT, KEY_SLEEP, KEY_UP, KEY_VOLUMEDOWN, KEY_VOLUMEUP, LED_CNT,
+    MSC_CNT, REL_CNT, REL_HWHEEL, REL_WHEEL, REL_X, REL_Y, SW_CNT, errno, error, uapi,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -657,21 +656,14 @@ fn keyboard_key_attributes() -> BitSet<{ min_bytes(KEY_CNT) }> {
     let mut attrs = BitSet::new();
     for keycode in starnix_modules_input_app_event_conversion::keymap::KEY_MAP.all_linux_keycodes()
     {
-        // `KEY_MAP` also carries a block of test-only keycodes (see b/311425670), 31 of which
-        // fall in the `BTN_*` range. Advertising those would make evdev clients classify this
-        // device as a gamepad in addition to a keyboard, which is the opposite of what this
-        // capability list is for. No real `KEY_*` constant lives in `BTN_MISC..KEY_OK`.
-        if keycode >= BTN_MISC && keycode < KEY_OK {
-            continue;
-        }
-        if (keycode as usize) < KEY_CNT as usize {
+        if starnix_modules_input_report_event_conversion::is_relay_supported_keyboard_key(keycode) {
             attrs.set(keycode);
         }
     }
     attrs.set(BTN_MISC);
-    attrs.set(KEY_POWER);
-    attrs.set(KEY_VOLUMEUP);
-    attrs.set(KEY_VOLUMEDOWN);
+    for keycode in starnix_modules_input_report_event_conversion::RELAY_CONSUMER_CONTROL_KEYS {
+        attrs.set(keycode);
+    }
     attrs
 }
 
@@ -686,11 +678,9 @@ fn mouse_key_attributes() -> BitSet<{ min_bytes(KEY_CNT) }> {
     // In Linux UAPI, BTN_LEFT has the numeric value 0x110, which is also aliased to BTN_MOUSE.
     // Evdev and libevdev treat BTN_MOUSE as the primary indicator that a device is a mouse:
     // https://cs.opensource.google/fuchsia/fuchsia/+/main:third_party/android/platform/external/libevdev/libevdev/libevdev.c;l=1134-1140;drc=7007dd6442654da8be96df23cf632ae0e87d7b30
-    attrs.set(BTN_LEFT);
-    attrs.set(BTN_RIGHT);
-    attrs.set(BTN_MIDDLE);
-    attrs.set(BTN_SIDE);
-    attrs.set(BTN_EXTRA);
+    for btn in starnix_modules_input_report_event_conversion::RELAY_MOUSE_BUTTONS {
+        attrs.set(btn);
+    }
     attrs
 }
 
@@ -744,7 +734,8 @@ impl InputFile {
             properties: touch_properties(),
             mt_slot_axis_info: uapi::input_absinfo {
                 minimum: 0,
-                maximum: 10,
+                maximum: (starnix_modules_input_report_event_conversion::RELAY_MAX_TOUCH_SLOTS - 1)
+                    as i32,
                 ..uapi::input_absinfo::default()
             },
             mt_tracking_id_axis_info: uapi::input_absinfo {
@@ -1359,6 +1350,7 @@ mod tests {
     use starnix_core::vfs::buffers::VecOutputBuffer;
     use starnix_types::time::timeval_from_time;
     use starnix_uapi::errors::{EAGAIN, EFAULT, EINVAL};
+    use starnix_uapi::{BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE};
     use std::sync::atomic::Ordering;
     use zerocopy::FromBytes;
 

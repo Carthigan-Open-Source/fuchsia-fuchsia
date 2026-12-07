@@ -2,7 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::direct_input::DirectInputManager;
+use crate::direct_input::{
+    DirectInputManager, RelayActiveState, SharedRelayLease, SharedSourceDevices,
+};
 use crate::{
     InputDevice, InputDeviceInfo, InputDeviceInfoHandle, InputDeviceStatus, InputFile, uinput,
 };
@@ -56,7 +58,7 @@ use crate::direct_input::{
     spawn_fake_input_ownership, wait_for_ownership,
 };
 use fidl::endpoints::{ClientEnd, RequestStream, ServerEnd};
-use fidl_fuchsia_ui_input::{self as fuiinput, TouchButton, TouchDeviceInfo};
+use fidl_fuchsia_ui_input::{self as fuiinput, TouchDeviceInfo};
 use fidl_fuchsia_ui_input3::{
     KeyEventStatus, KeyboardListenerMarker, KeyboardListenerRequest, KeyboardListenerRequestStream,
     KeyboardSynchronousProxy,
@@ -92,7 +94,7 @@ use starnix_sync::{
     InputEventRelayOpenedFilesLock, InputRelayDeviceInfosLock, InputRelayDisplaySizeLock,
     LockDepMutex,
 };
-use starnix_types::time::{duration_from_timeval, timeval_from_time};
+use starnix_types::time::duration_from_timeval;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::{error, uapi};
 use std::collections::{HashSet, VecDeque};
@@ -140,14 +142,59 @@ pub fn event_time_ns_from_events(events: &[uapi::input_event]) -> i64 {
     })
 }
 
-#[derive(Default)]
 pub struct OpenedFilesState {
     files: Vec<Weak<InputFile>>,
     has_been_opened: bool,
     buffered_events: Vec<uapi::input_event>,
+    device_inspect_status: Option<Arc<InputDeviceStatus>>,
+    #[cfg(test)]
+    on_dispatch_hook: Option<Box<dyn FnMut(&[uapi::input_event]) + Send>>,
+}
+
+impl Default for OpenedFilesState {
+    fn default() -> Self {
+        Self {
+            files: Vec::new(),
+            has_been_opened: false,
+            buffered_events: Vec::new(),
+            device_inspect_status: None,
+            #[cfg(test)]
+            on_dispatch_hook: None,
+        }
+    }
 }
 
 impl OpenedFilesState {
+    pub(crate) fn set_device_inspect_status(&mut self, status: Arc<InputDeviceStatus>) {
+        if self.device_inspect_status.as_ref().is_none_or(|prev| !Arc::ptr_eq(prev, &status))
+            && !self.buffered_events.is_empty()
+        {
+            let event_time_ns = event_time_ns_from_events(&self.buffered_events);
+            status.count_total_generated_events(self.buffered_events.len() as u64, event_time_ns);
+        }
+        self.device_inspect_status = Some(status);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device_inspect_status(&self) -> Option<Arc<InputDeviceStatus>> {
+        self.device_inspect_status.clone()
+    }
+
+    pub(crate) fn reset_for_relay_removal(&mut self) {
+        self.files.clear();
+        self.has_been_opened = false;
+        self.buffered_events.clear();
+        self.device_inspect_status = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_on_dispatch_hook(
+        &mut self,
+        hook: impl FnMut(&[uapi::input_event]) + Send + 'static,
+    ) {
+        self.on_dispatch_hook = Some(Box::new(hook));
+    }
+
     pub fn on_file_opened(&mut self, file: &Arc<InputFile>) {
         if !self.has_been_opened {
             self.has_been_opened = true;
@@ -167,11 +214,19 @@ impl OpenedFilesState {
         if events.is_empty() {
             return false;
         }
+        #[cfg(test)]
+        if let Some(hook) = &mut self.on_dispatch_hook {
+            hook(events);
+        }
+        let event_time_ns = event_time_ns_from_events(events);
         if !self.has_been_opened {
             let available_space =
                 MAX_PRE_OPEN_BUFFERED_EVENTS.saturating_sub(self.buffered_events.len());
             if events.len() <= available_space {
                 self.buffered_events.extend_from_slice(events);
+                if let Some(status) = &self.device_inspect_status {
+                    status.count_total_generated_events(events.len() as u64, event_time_ns);
+                }
                 return true;
             } else {
                 log_warn!(
@@ -183,7 +238,9 @@ impl OpenedFilesState {
                 return false;
             }
         }
-        let event_time_ns = event_time_ns_from_events(events);
+        if let Some(status) = &self.device_inspect_status {
+            status.count_total_generated_events(events.len() as u64, event_time_ns);
+        }
         self.files.retain(|f| {
             let Some(file) = f.upgrade() else {
                 return false;
@@ -234,10 +291,13 @@ struct DeviceState {
     open_files: OpenedFiles,
     inspect_status: Option<Arc<InputDeviceStatus>>,
     starnix_device: Option<Device>,
+    shared_lease: Option<SharedRelayLease>,
     minor: u32,
     active_touch_slots: HashSet<i32>,
     active_mouse_buttons: HashSet<u16>,
     active_keyboard_keys: HashSet<u16>,
+    active_media_buttons: HashSet<u16>,
+    active_touch_buttons: HashSet<u16>,
 }
 
 impl DeviceState {
@@ -254,10 +314,13 @@ impl DeviceState {
             open_files,
             inspect_status,
             starnix_device: None,
+            shared_lease: None,
             minor: device_id,
             active_touch_slots: HashSet::new(),
             active_mouse_buttons: HashSet::new(),
             active_keyboard_keys: HashSet::new(),
+            active_media_buttons: HashSet::new(),
+            active_touch_buttons: HashSet::new(),
         }
     }
 
@@ -272,10 +335,13 @@ impl DeviceState {
             open_files,
             inspect_status,
             starnix_device: None,
+            shared_lease: None,
             minor: device_id,
             active_touch_slots: HashSet::new(),
             active_mouse_buttons: HashSet::new(),
             active_keyboard_keys: HashSet::new(),
+            active_media_buttons: HashSet::new(),
+            active_touch_buttons: HashSet::new(),
         }
     }
 
@@ -292,10 +358,13 @@ impl DeviceState {
             open_files,
             inspect_status,
             starnix_device: None,
+            shared_lease: None,
             minor: device_id,
             active_touch_slots: HashSet::new(),
             active_mouse_buttons: HashSet::new(),
             active_keyboard_keys: HashSet::new(),
+            active_media_buttons: HashSet::new(),
+            active_touch_buttons: HashSet::new(),
         }
     }
 }
@@ -367,6 +436,7 @@ pub fn new_input_relay() -> (InputEventsRelay, Arc<InputEventsRelayHandle>) {
         device_infos,
         display_size,
         direct_input_manager: None,
+        shared_source_devices: None,
     };
     (relay, handle)
 }
@@ -465,218 +535,89 @@ pub struct InputEventsRelay {
         Arc<LockDepMutex<SortedVecMap<DeviceId, InputDeviceInfoHandle>, InputRelayDeviceInfosLock>>,
     display_size: Arc<LockDepMutex<Option<(i32, i32)>, InputRelayDisplaySizeLock>>,
     direct_input_manager: Option<Arc<DirectInputManager>>,
+    /// Cached after `start_relays()` moves `direct_input_manager` into the relay task.
+    shared_source_devices: Option<Arc<SharedSourceDevices>>,
 }
 
 impl InputEventsRelay {
     /// Builder pattern setting `DirectInputManager`.
     pub fn with_direct_input_manager(mut self, manager: Arc<DirectInputManager>) -> Self {
+        self.shared_source_devices = Some(manager.shared_source_devices());
         self.direct_input_manager = Some(manager);
         self
+    }
+
+    fn set_device_listener_state(&self, registration_state: u8) {
+        self.device_listener_registered.store(registration_state, Ordering::Relaxed);
+        if let Some(shared) = &self.shared_source_devices {
+            shared.set_device_listener_active(registration_state == DEVICE_LISTENER_REGISTERED);
+        }
+    }
+
+    fn remove_device(&mut self, current_task: &CurrentTask, device_id: DeviceId) {
+        if let Some(device_state) = self.devices.remove(&device_id) {
+            if let Some(starnix_device) = device_state.starnix_device {
+                InputDevice::unregister(current_task, starnix_device);
+            }
+            self.update_num_devices();
+        }
     }
 
     /// Flushes release events for any currently active touches, mouse buttons, or pressed media/touch
     /// buttons across all devices when ownership transitions to direct driver input.
     fn flush_all_releases(
         &mut self,
+        current_resume_gen: u64,
         power_was_pressed: &mut bool,
         function_was_pressed: &mut bool,
         volume_up_was_pressed: &mut bool,
         volume_down_was_pressed: &mut bool,
         touch_buttons_were_pressed: &mut bit_vec::BitVec,
     ) {
-        let time = timeval_from_time(zx::MonotonicInstant::get());
-        let sync_event = uapi::input_event {
-            time,
-            type_: uapi::EV_SYN as u16,
-            code: uapi::SYN_REPORT as u16,
-            value: 0,
-        };
-
-        // 1. Flush releases for touch and mouse devices
         for dev in self.devices.values_mut() {
             match dev.device_type {
                 InputDeviceType::Touch(_) => {
-                    let mut events = Vec::new();
-                    if !dev.active_touch_slots.is_empty() {
-                        for slot in dev.active_touch_slots.drain() {
-                            events.push(uapi::input_event {
-                                time,
-                                type_: uapi::EV_ABS as u16,
-                                code: uapi::ABS_MT_SLOT as u16,
-                                value: slot,
-                            });
-                            events.push(uapi::input_event {
-                                time,
-                                type_: uapi::EV_ABS as u16,
-                                code: uapi::ABS_MT_TRACKING_ID as u16,
-                                value: -1,
-                            });
-                        }
-                        events.push(uapi::input_event {
-                            time,
-                            type_: uapi::EV_KEY as u16,
-                            code: uapi::BTN_TOUCH as u16,
-                            value: 0,
-                        });
-                        events.push(sync_event);
-                    }
                     // Reset touch converter state so subsequent touches start fresh.
                     dev.device_type = InputDeviceType::Touch(
                         FuchsiaTouchEventToLinuxTouchEventConverter::create(),
                     );
-                    if !events.is_empty() {
-                        dev.open_files.lock().retain(|f| {
-                            if let Some(file) = f.upgrade() {
-                                file.add_events(events.clone());
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    }
                 }
                 InputDeviceType::Mouse(_) => {
-                    let mut events = Vec::new();
-                    if !dev.active_mouse_buttons.is_empty() {
-                        for code in dev.active_mouse_buttons.drain() {
-                            events.push(uapi::input_event {
-                                time,
-                                type_: uapi::EV_KEY as u16,
-                                code,
-                                value: 0,
-                            });
-                        }
-                        events.push(sync_event);
-                    }
                     // Reset mouse converter state so subsequent clicks start fresh.
                     dev.device_type = InputDeviceType::Mouse(
                         FuchsiaMouseEventToLinuxMouseEventConverter::create(),
                     );
-                    if !events.is_empty() {
-                        dev.open_files.lock().retain(|f| {
-                            if let Some(file) = f.upgrade() {
-                                file.add_events(events.clone());
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    }
                 }
-                InputDeviceType::Keyboard => {
-                    let mut events = Vec::new();
-                    if !dev.active_keyboard_keys.is_empty() {
-                        for code in dev.active_keyboard_keys.drain() {
-                            events.push(uapi::input_event {
-                                time,
-                                type_: uapi::EV_KEY as u16,
-                                code,
-                                value: 0,
-                            });
-                        }
-                        events.push(sync_event);
-                    }
-                    if !events.is_empty() {
-                        dev.open_files.lock().retain(|f| {
-                            if let Some(file) = f.upgrade() {
-                                file.add_events(events.clone());
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    }
+                InputDeviceType::Keyboard => {}
+            }
+            if let Some(lease) = &dev.shared_lease {
+                dev.active_touch_slots.clear();
+                dev.active_mouse_buttons.clear();
+                dev.active_keyboard_keys.clear();
+                dev.active_media_buttons.clear();
+                dev.active_touch_buttons.clear();
+                // Skip re-emitting releases if `DirectInputManager::resume()` already flushed
+                // handoff releases for `current_resume_gen`.
+                lease.flush_pending_releases_for_generation(current_resume_gen);
+            } else {
+                let pending = RelayActiveState {
+                    touch_slots: std::mem::take(&mut dev.active_touch_slots),
+                    mouse_buttons: std::mem::take(&mut dev.active_mouse_buttons),
+                    keyboard_keys: std::mem::take(&mut dev.active_keyboard_keys),
+                    media_buttons: std::mem::take(&mut dev.active_media_buttons),
+                    touch_buttons: std::mem::take(&mut dev.active_touch_buttons),
+                };
+                let events = pending.into_release_events();
+                if !events.is_empty() {
+                    let _ = dev.open_files.lock().dispatch_events(&events);
                 }
             }
         }
 
-        // 2. Flush media buttons if pressed
-        let mut key_events = Vec::new();
-        if *power_was_pressed {
-            key_events.push(uapi::input_event {
-                time,
-                type_: uapi::EV_KEY as u16,
-                code: uapi::KEY_POWER as u16,
-                value: 0,
-            });
-            *power_was_pressed = false;
-        }
-        if *function_was_pressed {
-            key_events.push(uapi::input_event {
-                time,
-                type_: uapi::EV_KEY as u16,
-                code: uapi::KEY_VOLUMEDOWN as u16,
-                value: 0,
-            });
-            *function_was_pressed = false;
-        }
-        if *volume_up_was_pressed {
-            key_events.push(uapi::input_event {
-                time,
-                type_: uapi::EV_KEY as u16,
-                code: uapi::KEY_VOLUMEUP as u16,
-                value: 0,
-            });
-            *volume_up_was_pressed = false;
-        }
-        if *volume_down_was_pressed {
-            key_events.push(uapi::input_event {
-                time,
-                type_: uapi::EV_KEY as u16,
-                code: uapi::KEY_VOLUMEDOWN as u16,
-                value: 0,
-            });
-            *volume_down_was_pressed = false;
-        }
-        if !key_events.is_empty() {
-            key_events.push(sync_event);
-            if let Some(dev) = self.get_device_mut(None, DEFAULT_KEYBOARD_DEVICE_ID, |t| {
-                matches!(t, InputDeviceType::Keyboard)
-            }) {
-                dev.open_files.lock().retain(|f| {
-                    if let Some(file) = f.upgrade() {
-                        file.add_events(key_events.clone());
-                        true
-                    } else {
-                        false
-                    }
-                });
-            }
-        }
-
-        // 3. Flush touch buttons if pressed
-        let mut touch_btn_events = Vec::new();
-        for (index, key_code) in [
-            (TouchButton::Palm.into_primitive() as usize, uapi::KEY_SLEEP),
-            (TouchButton::SwipeUp.into_primitive() as usize, uapi::KEY_UP),
-            (TouchButton::SwipeLeft.into_primitive() as usize, uapi::KEY_LEFT),
-            (TouchButton::SwipeRight.into_primitive() as usize, uapi::KEY_RIGHT),
-            (TouchButton::SwipeDown.into_primitive() as usize, uapi::KEY_DOWN),
-        ] {
-            if touch_buttons_were_pressed.get(index).unwrap_or(false) {
-                touch_btn_events.push(uapi::input_event {
-                    time,
-                    type_: uapi::EV_KEY as u16,
-                    code: key_code as u16,
-                    value: 0,
-                });
-            }
-        }
-        if !touch_btn_events.is_empty() {
-            touch_btn_events.push(sync_event);
-            if let Some(dev) = self.get_device_mut(None, DEFAULT_TOUCH_DEVICE_ID, |t| {
-                matches!(t, InputDeviceType::Touch(_))
-            }) {
-                dev.open_files.lock().retain(|f| {
-                    if let Some(file) = f.upgrade() {
-                        file.add_events(touch_btn_events.clone());
-                        true
-                    } else {
-                        false
-                    }
-                });
-            }
-        }
+        *power_was_pressed = false;
+        *function_was_pressed = false;
+        *volume_up_was_pressed = false;
+        *volume_down_was_pressed = false;
         *touch_buttons_were_pressed = new_touch_buttons_bitvec();
     }
 
@@ -777,11 +718,18 @@ impl InputEventsRelay {
         let direct_input_manager = self.direct_input_manager.take();
         #[cfg(test)]
         let mut receiver = self.receiver.take().expect("start_relays called once");
-        *self.display_size.lock() = if display_width > 0 && display_height > 0 {
+        let display_size = if display_width > 0 && display_height > 0 {
             Some((display_width, display_height))
         } else {
             None
         };
+        *self.display_size.lock() = display_size;
+        if let Some(shared) = &self.shared_source_devices {
+            shared.set_display_size(display_size);
+        }
+        if let Some(direct_input) = &direct_input_manager {
+            direct_input.refresh_correlated_display_size();
+        }
         let f = async move |current_task: &CurrentTask| {
             let kernel = current_task.kernel();
             // touch
@@ -811,21 +759,18 @@ impl InputEventsRelay {
                     let stream = setup_device_listener_relay(kernel, server_end, event_proxy_mode);
                     match registry.register_listener(client_end, zx::MonotonicInstant::INFINITE) {
                         Ok(iterator) => {
-                            self.device_listener_registered
-                                .store(DEVICE_LISTENER_REGISTERED, Ordering::Relaxed);
+                            self.set_device_listener_state(DEVICE_LISTENER_REGISTERED);
                             (Some(stream), Some(iterator))
                         }
                         Err(e) => {
                             log_error!("Failed to register device listener: {:?}", e);
-                            self.device_listener_registered
-                                .store(DEVICE_LISTENER_DISCONNECTED, Ordering::Relaxed);
+                            self.set_device_listener_state(DEVICE_LISTENER_DISCONNECTED);
                             drop(stream);
                             (None, None)
                         }
                     }
                 } else {
-                    self.device_listener_registered
-                        .store(DEVICE_LISTENER_DISCONNECTED, Ordering::Relaxed);
+                    self.set_device_listener_state(DEVICE_LISTENER_DISCONNECTED);
                     (None, None)
                 };
 
@@ -919,19 +864,13 @@ impl InputEventsRelay {
                             })) => {
                                 let direct_active = is_direct_active(&direct_input_manager);
                                 let current_resume_gen = get_resume_gen(&direct_input_manager);
-                                if current_resume_gen != prev_resume_gen {
-                                    self.flush_all_releases(
-                                        &mut power_was_pressed,
-                                        &mut function_was_pressed,
-                                        &mut volume_up_was_pressed,
-                                        &mut volume_down_was_pressed,
-                                        &mut touch_buttons_were_pressed,
-                                    );
-                                }
-                                if !prev_direct_active && direct_active {
+                                if (!prev_direct_active && direct_active)
+                                    || current_resume_gen != prev_resume_gen
+                                {
                                     // TODO(https://fxbug.dev/533426336): Inject cancel/release events when transitioning
                                     // ownership between relay and direct input to prevent stuck pointers or stale media-button state mid-gesture.
                                     self.flush_all_releases(
+                                        current_resume_gen,
                                         &mut power_was_pressed,
                                         &mut function_was_pressed,
                                         &mut volume_up_was_pressed,
@@ -942,9 +881,7 @@ impl InputEventsRelay {
                                 prev_direct_active = direct_active;
                                 prev_resume_gen = current_resume_gen;
                                 if !direct_active {
-                                    self.process_touch_event(
-                                        events,
-                                    );
+                                    self.process_touch_event(events, current_resume_gen);
                                 }
                                 if let Err(e) = touch_source_proxy.acknowledge_events(last_event_stamp) {
                                     log_warn!("error acknowledging touch events: {:?}", e);
@@ -981,6 +918,7 @@ impl InputEventsRelay {
                                     || current_resume_gen != prev_resume_gen
                                 {
                                     self.flush_all_releases(
+                                        current_resume_gen,
                                         &mut power_was_pressed,
                                         &mut function_was_pressed,
                                         &mut volume_up_was_pressed,
@@ -991,7 +929,7 @@ impl InputEventsRelay {
                                 prev_direct_active = direct_active;
                                 prev_resume_gen = current_resume_gen;
                                 if !direct_active {
-                                    self.process_mouse_event(events);
+                                    self.process_mouse_event(events, current_resume_gen);
                                 }
                                 if let Err(e) = mouse_source_proxy.acknowledge_events(last_event_stamp) {
                                     log_warn!("error acknowledging mouse events: {:?}", e);
@@ -1025,6 +963,7 @@ impl InputEventsRelay {
                                     || current_resume_gen != prev_resume_gen
                                 {
                                     self.flush_all_releases(
+                                        current_resume_gen,
                                         &mut power_was_pressed,
                                         &mut function_was_pressed,
                                         &mut volume_up_was_pressed,
@@ -1056,6 +995,7 @@ impl InputEventsRelay {
                                         function_was_pressed,
                                         volume_up_was_pressed,
                                         volume_down_was_pressed,
+                                        current_resume_gen,
                                     );
                                 }
                                 drop(media_buttons_future);
@@ -1075,6 +1015,7 @@ impl InputEventsRelay {
                                     || current_resume_gen != prev_resume_gen
                                 {
                                     self.flush_all_releases(
+                                        current_resume_gen,
                                         &mut power_was_pressed,
                                         &mut function_was_pressed,
                                         &mut volume_up_was_pressed,
@@ -1098,6 +1039,7 @@ impl InputEventsRelay {
                                     touch_buttons_were_pressed = self.process_touch_button_event(
                                         event,
                                         &touch_buttons_were_pressed,
+                                        current_resume_gen,
                                     );
                                 }
                                 drop(touch_buttons_future);
@@ -1121,23 +1063,17 @@ impl InputEventsRelay {
                                     device_listener_stream.as_mut().map(|s| s.next()),
                                 );
                             }
-                            Some(Some(Err(e))) => {
-                                log_warn!("DeviceListener stream error: {:?}", e);
-                                self.device_listener_registered
-                                    .store(DEVICE_LISTENER_DISCONNECTED, Ordering::Relaxed);
-                                device_listener_stream = None;
-                                device_listener_future = futures::future::OptionFuture::from(None);
-                            }
-                            Some(None) => {
-                                log_warn!("DeviceListener stream closed by peer");
-                                self.device_listener_registered
-                                    .store(DEVICE_LISTENER_DISCONNECTED, Ordering::Relaxed);
-                                device_listener_stream = None;
-                                device_listener_future = futures::future::OptionFuture::from(None);
-                            }
-                            None => {
-                                self.device_listener_registered
-                                    .store(DEVICE_LISTENER_DISCONNECTED, Ordering::Relaxed);
+                            other => {
+                                match other {
+                                    Some(Some(Err(e))) => {
+                                        log_warn!("DeviceListener stream error: {:?}", e);
+                                    }
+                                    Some(None) => {
+                                        log_warn!("DeviceListener stream closed by peer");
+                                    }
+                                    _ => {}
+                                }
+                                self.set_device_listener_state(DEVICE_LISTENER_DISCONNECTED);
                                 device_listener_stream = None;
                                 device_listener_future = futures::future::OptionFuture::from(None);
                             }
@@ -1152,6 +1088,7 @@ impl InputEventsRelay {
                                     || current_resume_gen != prev_resume_gen
                                 {
                                     self.flush_all_releases(
+                                        current_resume_gen,
                                         &mut power_was_pressed,
                                         &mut function_was_pressed,
                                         &mut volume_up_was_pressed,
@@ -1168,7 +1105,7 @@ impl InputEventsRelay {
                                         }
                                     }
                                 } else {
-                                    self.process_keyboard(request);
+                                    self.process_keyboard(request, current_resume_gen);
                                 }
                                 drop(keyboard_future);
                                 keyboard_future = keyboard_event_stream.next().fuse();
@@ -1223,7 +1160,11 @@ impl InputEventsRelay {
         self.devices.get_mut(&target_device_id).filter(|d| predicate(&d.device_type))
     }
 
-    fn process_touch_event(self: &mut Self, touch_events: Vec<FidlTouchEvent>) {
+    fn process_touch_event(
+        self: &mut Self,
+        touch_events: Vec<FidlTouchEvent>,
+        expected_resume_gen: u64,
+    ) {
         fuchsia_trace::duration!("input", "starnix_process_touch_event");
         for e in &touch_events {
             match e.trace_flow_id {
@@ -1288,6 +1229,7 @@ impl InputEventsRelay {
             num_unexpected_events += batch.count_unexpected_fidl_events;
             let last_event_time_ns = batch.last_event_time_ns;
 
+            let mut active_changed = false;
             let mut current_slot = 0i32;
             for ev in &new_events {
                 if ev.type_ == uapi::EV_ABS as u16 && ev.code == uapi::ABS_MT_SLOT as u16 {
@@ -1296,66 +1238,97 @@ impl InputEventsRelay {
                     && ev.code == uapi::ABS_MT_TRACKING_ID as u16
                 {
                     if ev.value < 0 {
-                        dev.active_touch_slots.remove(&current_slot);
+                        active_changed |= dev.active_touch_slots.remove(&current_slot);
                     } else {
-                        dev.active_touch_slots.insert(current_slot);
+                        active_changed |= dev.active_touch_slots.insert(current_slot);
                     }
                 }
             }
 
-            if let Some(dev_inspect_status) = &dev.inspect_status {
-                dev_inspect_status.count_total_received_events(num_received_events);
-                dev_inspect_status.count_total_ignored_events(num_ignored_events);
-                dev_inspect_status.count_total_unexpected_events(num_unexpected_events);
-                dev_inspect_status.count_total_converted_events(num_converted_events);
-                dev_inspect_status.count_total_generated_events(
-                    new_events.len().try_into().unwrap(),
-                    last_event_time_ns,
-                );
+            let dispatch_touch = || {
+                if let Some(dev_inspect_status) = &dev.inspect_status {
+                    dev_inspect_status.count_total_received_events(num_received_events);
+                    dev_inspect_status.count_total_ignored_events(num_ignored_events);
+                    dev_inspect_status.count_total_unexpected_events(num_unexpected_events);
+                    dev_inspect_status.count_total_converted_events(num_converted_events);
+                    dev_inspect_status.count_total_generated_events(
+                        new_events.len().try_into().unwrap(),
+                        last_event_time_ns,
+                    );
+                } else {
+                    log_warn!(
+                        "unable to record inspect for device_id: {}, device_type: {}",
+                        device_id,
+                        dev.device_type
+                    );
+                }
+
+                dev.open_files.lock().retain(|f| {
+                    let Some(file) = f.upgrade() else {
+                        log_warn!("Dropping input file for touch that failed to upgrade");
+                        return false;
+                    };
+                    match &file.inspect_status {
+                        Some(file_inspect_status) => {
+                            file_inspect_status.count_received_events(num_received_events);
+                            file_inspect_status.count_ignored_events(num_ignored_events);
+                            file_inspect_status.count_unexpected_events(num_unexpected_events);
+                            file_inspect_status.count_converted_events(num_converted_events);
+                        }
+                        None => {
+                            log_warn!("unable to record inspect within the input file")
+                        }
+                    }
+                    if !new_events.is_empty() {
+                        // TODO(https://fxbug.dev/42075438): Reading from an `InputFile` should
+                        // not provide access to events that occurred before the file was
+                        // opened.
+                        if let Some(file_inspect_status) = &file.inspect_status {
+                            file_inspect_status.count_generated_events(
+                                new_events.len().try_into().unwrap(),
+                                last_event_time_ns,
+                            );
+                        }
+                        file.add_events(new_events.clone().into_iter().collect());
+                    }
+
+                    true
+                });
+            };
+
+            let dispatched = if let Some(lease) = &dev.shared_lease {
+                let active_touch_slots = &dev.active_touch_slots;
+                lease.sync_and_dispatch_if_relay_active(
+                    expected_resume_gen,
+                    |relay_state| {
+                        if active_changed {
+                            relay_state.touch_slots.clone_from(active_touch_slots);
+                        }
+                    },
+                    dispatch_touch,
+                )
             } else {
-                log_warn!(
-                    "unable to record inspect for device_id: {}, device_type: {}",
-                    device_id,
-                    dev.device_type
-                );
-            }
+                dispatch_touch();
+                true
+            };
 
             fuchsia_trace::duration_end!("input", "starnix_process_per_device_touch_event");
-            dev.open_files.lock().retain(|f| {
-                let Some(file) = f.upgrade() else {
-                    log_warn!("Dropping input file for touch that failed to upgrade");
-                    return false;
-                };
-                match &file.inspect_status {
-                    Some(file_inspect_status) => {
-                        file_inspect_status.count_received_events(num_received_events);
-                        file_inspect_status.count_ignored_events(num_ignored_events);
-                        file_inspect_status.count_unexpected_events(num_unexpected_events);
-                        file_inspect_status.count_converted_events(num_converted_events);
-                    }
-                    None => {
-                        log_warn!("unable to record inspect within the input file")
-                    }
+            if !dispatched {
+                dev.active_touch_slots.clear();
+                if let InputDeviceType::Touch(_) = dev.device_type {
+                    dev.device_type = InputDeviceType::Touch(
+                        FuchsiaTouchEventToLinuxTouchEventConverter::create(),
+                    );
                 }
-                if !new_events.is_empty() {
-                    // TODO(https://fxbug.dev/42075438): Reading from an `InputFile` should
-                    // not provide access to events that occurred before the file was
-                    // opened.
-                    if let Some(file_inspect_status) = &file.inspect_status {
-                        file_inspect_status.count_generated_events(
-                            new_events.len().try_into().unwrap(),
-                            last_event_time_ns,
-                        );
-                    }
-                    file.add_events(new_events.clone().into_iter().collect());
-                }
-
-                true
-            });
+            }
         }
     }
 
-    fn process_keyboard(self: &mut Self, request: KeyboardListenerRequest) {
+    fn process_keyboard(
+        self: &mut Self,
+        request: KeyboardListenerRequest,
+        expected_resume_gen: u64,
+    ) {
         match request {
             KeyboardListenerRequest::OnKeyEvent { event, responder } => {
                 fuchsia_trace::duration!("input", "starnix_process_keyboard_event");
@@ -1390,59 +1363,83 @@ impl InputEventsRelay {
                 };
                 let last_time = event.timestamp.unwrap_or(0);
 
-                if let Some(dev_inspect_status) = &dev.inspect_status {
-                    dev_inspect_status.count_total_received_events(1);
-                    dev_inspect_status.count_total_ignored_events(ignored_events);
-                    dev_inspect_status.count_total_converted_events(converted_events);
-                    // Guarded because `count_total_generated_events` *stores* the timestamp:
-                    // calling it with a count of 0 would move
-                    // `last_generated_uapi_event_timestamp_ns` on an event that generated
-                    // nothing.
-                    if generated_events > 0 {
-                        dev_inspect_status
-                            .count_total_generated_events(generated_events, last_time);
-                    }
-                } else {
-                    log_warn!("unable to record inspect for keyboard device");
-                }
-
+                let mut active_changed = false;
                 for ev in &new_events {
                     if ev.type_ == uapi::EV_KEY as u16 {
                         if ev.value == 0 {
-                            dev.active_keyboard_keys.remove(&ev.code);
+                            active_changed |= dev.active_keyboard_keys.remove(&ev.code);
                         } else if ev.value == 1 {
-                            dev.active_keyboard_keys.insert(ev.code);
+                            active_changed |= dev.active_keyboard_keys.insert(ev.code);
                         }
                     }
                 }
 
-                dev.open_files.lock().retain(|f| {
-                    let Some(file) = f.upgrade() else {
-                        log_warn!("Dropping input file for keyboard that failed to upgrade");
-                        return false;
-                    };
-                    match &file.inspect_status {
-                        Some(file_inspect_status) => {
-                            file_inspect_status.count_received_events(1);
-                            file_inspect_status.count_ignored_events(ignored_events);
-                            file_inspect_status.count_converted_events(converted_events);
-                            if generated_events > 0 {
-                                file_inspect_status
-                                    .count_generated_events(generated_events, last_time);
+                let dispatch_keyboard = || {
+                    if let Some(dev_inspect_status) = &dev.inspect_status {
+                        dev_inspect_status.count_total_received_events(1);
+                        dev_inspect_status.count_total_ignored_events(ignored_events);
+                        dev_inspect_status.count_total_converted_events(converted_events);
+                        // Guarded because `count_total_generated_events` *stores* the timestamp:
+                        // calling it with a count of 0 would move
+                        // `last_generated_uapi_event_timestamp_ns` on an event that generated
+                        // nothing.
+                        if generated_events > 0 {
+                            dev_inspect_status
+                                .count_total_generated_events(generated_events, last_time);
+                        }
+                    } else {
+                        log_warn!("unable to record inspect for keyboard device");
+                    }
+
+                    dev.open_files.lock().retain(|f| {
+                        let Some(file) = f.upgrade() else {
+                            log_warn!("Dropping input file for keyboard that failed to upgrade");
+                            return false;
+                        };
+                        match &file.inspect_status {
+                            Some(file_inspect_status) => {
+                                file_inspect_status.count_received_events(1);
+                                file_inspect_status.count_ignored_events(ignored_events);
+                                file_inspect_status.count_converted_events(converted_events);
+                                if generated_events > 0 {
+                                    file_inspect_status
+                                        .count_generated_events(generated_events, last_time);
+                                }
+                            }
+                            None => {
+                                log_warn!("unable to record inspect within the input file")
                             }
                         }
-                        None => {
-                            log_warn!("unable to record inspect within the input file")
+                        if !new_events.is_empty() {
+                            file.add_events(new_events.clone().into_iter().collect());
                         }
-                    }
-                    if !new_events.is_empty() {
-                        file.add_events(new_events.clone().into_iter().collect());
-                    }
 
+                        true
+                    });
+                };
+
+                let dispatched = if let Some(lease) = &dev.shared_lease {
+                    let active_keyboard_keys = &dev.active_keyboard_keys;
+                    lease.sync_and_dispatch_if_relay_active(
+                        expected_resume_gen,
+                        |relay_state| {
+                            if active_changed {
+                                relay_state.keyboard_keys.clone_from(active_keyboard_keys);
+                            }
+                        },
+                        dispatch_keyboard,
+                    )
+                } else {
+                    dispatch_keyboard();
                     true
-                });
+                };
 
-                let _ = responder.send(KeyEventStatus::Handled);
+                if !dispatched {
+                    dev.active_keyboard_keys.clear();
+                    let _ = responder.send(KeyEventStatus::NotHandled);
+                } else {
+                    let _ = responder.send(KeyEventStatus::Handled);
+                }
             }
         }
     }
@@ -1491,12 +1488,7 @@ impl InputEventsRelay {
                             return;
                         };
                         self.device_infos.lock().remove(&device_id);
-                        if let Some(device_state) = self.devices.remove(&device_id) {
-                            if let Some(starnix_device) = device_state.starnix_device {
-                                InputDevice::unregister(current_task, starnix_device);
-                            }
-                            self.update_num_devices();
-                        }
+                        self.remove_device(current_task, device_id);
                     }
                     action => {
                         log_warn!("Unexpected action in DeviceListener event: {:?}", action);
@@ -1513,6 +1505,7 @@ impl InputEventsRelay {
         function_was_pressed: bool,
         volume_up_was_pressed: bool,
         volume_down_was_pressed: bool,
+        expected_resume_gen: u64,
     ) -> (bool, bool, bool, bool) {
         let mut power_was_pressed_after = power_was_pressed;
         let mut function_was_pressed_after = function_was_pressed;
@@ -1583,45 +1576,82 @@ impl InputEventsRelay {
                     }
                 }
 
-                if let Some(dev_inspect_status) = &dev.inspect_status {
-                    dev_inspect_status.count_total_received_events(1);
-                    dev_inspect_status.count_total_ignored_events(ignored_events);
-                    dev_inspect_status.count_total_converted_events(converted_events);
-                    dev_inspect_status.count_total_generated_events(
-                        generated_events,
-                        batch.event_time.into_nanos().try_into().unwrap(),
-                    );
-                } else {
-                    log_warn!("unable to record inspect for button device");
+                let mut active_changed = false;
+                for ev in &batch.events {
+                    if ev.type_ == uapi::EV_KEY as u16 {
+                        if ev.value == 0 {
+                            active_changed |= dev.active_media_buttons.remove(&ev.code);
+                        } else if ev.value == 1 {
+                            active_changed |= dev.active_media_buttons.insert(ev.code);
+                        }
+                    }
                 }
 
-                dev.open_files.lock().retain(|f| {
-                    let Some(file) = f.upgrade() else {
-                        log_warn!("Dropping input file for buttons that failed to upgrade");
-                        return false;
-                    };
-                    match &file.inspect_status {
-                        Some(file_inspect_status) => {
-                            file_inspect_status.count_received_events(1);
-                            file_inspect_status.count_ignored_events(ignored_events);
-                            file_inspect_status.count_converted_events(converted_events);
-                        }
-                        None => {
-                            log_warn!("unable to record inspect within the input file")
-                        }
-                    }
-                    if !batch.events.is_empty() {
-                        if let Some(file_inspect_status) = &file.inspect_status {
-                            file_inspect_status.count_generated_events(
-                                generated_events,
-                                batch.event_time.into_nanos().try_into().unwrap(),
-                            );
-                        }
-                        file.add_events(batch.events.clone());
+                let dispatch_media_buttons = || {
+                    if let Some(dev_inspect_status) = &dev.inspect_status {
+                        dev_inspect_status.count_total_received_events(1);
+                        dev_inspect_status.count_total_ignored_events(ignored_events);
+                        dev_inspect_status.count_total_converted_events(converted_events);
+                        dev_inspect_status.count_total_generated_events(
+                            generated_events,
+                            batch.event_time.into_nanos().try_into().unwrap(),
+                        );
+                    } else {
+                        log_warn!("unable to record inspect for button device");
                     }
 
+                    dev.open_files.lock().retain(|f| {
+                        let Some(file) = f.upgrade() else {
+                            log_warn!("Dropping input file for buttons that failed to upgrade");
+                            return false;
+                        };
+                        match &file.inspect_status {
+                            Some(file_inspect_status) => {
+                                file_inspect_status.count_received_events(1);
+                                file_inspect_status.count_ignored_events(ignored_events);
+                                file_inspect_status.count_converted_events(converted_events);
+                            }
+                            None => {
+                                log_warn!("unable to record inspect within the input file")
+                            }
+                        }
+                        if !batch.events.is_empty() {
+                            if let Some(file_inspect_status) = &file.inspect_status {
+                                file_inspect_status.count_generated_events(
+                                    generated_events,
+                                    batch.event_time.into_nanos().try_into().unwrap(),
+                                );
+                            }
+                            file.add_events(batch.events.clone());
+                        }
+
+                        true
+                    });
+                };
+
+                let dispatched = if let Some(lease) = &dev.shared_lease {
+                    let active_media_buttons = &dev.active_media_buttons;
+                    lease.sync_and_dispatch_if_relay_active(
+                        expected_resume_gen,
+                        |relay_state| {
+                            if active_changed {
+                                relay_state.media_buttons.clone_from(active_media_buttons);
+                            }
+                        },
+                        dispatch_media_buttons,
+                    )
+                } else {
+                    dispatch_media_buttons();
                     true
-                });
+                };
+
+                if !dispatched {
+                    dev.active_media_buttons.clear();
+                    power_was_pressed_after = false;
+                    function_was_pressed_after = false;
+                    volume_up_was_pressed_after = false;
+                    volume_down_was_pressed_after = false;
+                }
 
                 let _ = responder.send();
             }
@@ -1640,6 +1670,7 @@ impl InputEventsRelay {
         &mut self,
         button_event: fuipolicy::TouchButtonsListenerRequest,
         touch_buttons_were_pressed: &bit_vec::BitVec,
+        expected_resume_gen: u64,
     ) -> bit_vec::BitVec {
         fuchsia_trace::duration!("input", "starnix_process_touch_button_event");
         match button_event {
@@ -1692,49 +1723,83 @@ impl InputEventsRelay {
                     }
                 }
 
-                if let Some(dev_inspect_status) = &dev.inspect_status {
-                    dev_inspect_status.count_total_received_events(1);
-                    dev_inspect_status.count_total_ignored_events(ignored_events);
-                    dev_inspect_status.count_total_converted_events(converted_events);
-                    dev_inspect_status.count_total_generated_events(
-                        generated_events,
-                        batch.event_time.into_nanos().try_into().unwrap(),
-                    );
-                } else {
-                    log_warn!("unable to record inspect for touch device");
+                let mut active_changed = false;
+                for ev in &batch.events {
+                    if ev.type_ == uapi::EV_KEY as u16 {
+                        if ev.value == 0 {
+                            active_changed |= dev.active_touch_buttons.remove(&ev.code);
+                        } else if ev.value == 1 {
+                            active_changed |= dev.active_touch_buttons.insert(ev.code);
+                        }
+                    }
                 }
 
-                dev.open_files.lock().retain(|f| {
-                    let Some(file) = f.upgrade() else {
-                        log_warn!("Dropping input file for touch that failed to upgrade");
-                        return false;
-                    };
-                    match &file.inspect_status {
-                        Some(file_inspect_status) => {
-                            file_inspect_status.count_received_events(1);
-                            file_inspect_status.count_ignored_events(ignored_events);
-                            file_inspect_status.count_converted_events(converted_events);
-                        }
-                        None => {
-                            log_warn!("unable to record inspect within the input file")
-                        }
-                    }
-                    if !batch.events.is_empty() {
-                        if let Some(file_inspect_status) = &file.inspect_status {
-                            file_inspect_status.count_generated_events(
-                                generated_events,
-                                batch.event_time.into_nanos().try_into().unwrap(),
-                            );
-                        }
-                        file.add_events(batch.events.clone());
+                let dispatch_touch_buttons = || {
+                    if let Some(dev_inspect_status) = &dev.inspect_status {
+                        dev_inspect_status.count_total_received_events(1);
+                        dev_inspect_status.count_total_ignored_events(ignored_events);
+                        dev_inspect_status.count_total_converted_events(converted_events);
+                        dev_inspect_status.count_total_generated_events(
+                            generated_events,
+                            batch.event_time.into_nanos().try_into().unwrap(),
+                        );
+                    } else {
+                        log_warn!("unable to record inspect for touch device");
                     }
 
+                    dev.open_files.lock().retain(|f| {
+                        let Some(file) = f.upgrade() else {
+                            log_warn!("Dropping input file for touch that failed to upgrade");
+                            return false;
+                        };
+                        match &file.inspect_status {
+                            Some(file_inspect_status) => {
+                                file_inspect_status.count_received_events(1);
+                                file_inspect_status.count_ignored_events(ignored_events);
+                                file_inspect_status.count_converted_events(converted_events);
+                            }
+                            None => {
+                                log_warn!("unable to record inspect within the input file")
+                            }
+                        }
+                        if !batch.events.is_empty() {
+                            if let Some(file_inspect_status) = &file.inspect_status {
+                                file_inspect_status.count_generated_events(
+                                    generated_events,
+                                    batch.event_time.into_nanos().try_into().unwrap(),
+                                );
+                            }
+                            file.add_events(batch.events.clone());
+                        }
+
+                        true
+                    });
+                };
+
+                let dispatched = if let Some(lease) = &dev.shared_lease {
+                    let active_touch_buttons = &dev.active_touch_buttons;
+                    lease.sync_and_dispatch_if_relay_active(
+                        expected_resume_gen,
+                        |relay_state| {
+                            if active_changed {
+                                relay_state.touch_buttons.clone_from(active_touch_buttons);
+                            }
+                        },
+                        dispatch_touch_buttons,
+                    )
+                } else {
+                    dispatch_touch_buttons();
                     true
-                });
+                };
 
                 let _ = responder.send();
 
-                batch.touch_buttons
+                if !dispatched {
+                    dev.active_touch_buttons.clear();
+                    new_touch_buttons_bitvec()
+                } else {
+                    batch.touch_buttons
+                }
             }
             fuipolicy::TouchButtonsListenerRequest::_UnknownMethod { ordinal, .. } => {
                 log_warn!("Received an unknown method with ordinal {ordinal}");
@@ -1743,7 +1808,11 @@ impl InputEventsRelay {
         }
     }
 
-    fn process_mouse_event(self: &mut Self, mouse_events: Vec<FidlMouseEvent>) {
+    fn process_mouse_event(
+        self: &mut Self,
+        mouse_events: Vec<FidlMouseEvent>,
+        expected_resume_gen: u64,
+    ) {
         fuchsia_trace::duration!("input", "starnix_process_mouse_event");
         for e in &mouse_events {
             if let Some(trace_flow_id) = e.trace_flow_id {
@@ -1799,62 +1868,90 @@ impl InputEventsRelay {
             num_unexpected_events += batch.count_unexpected_events;
             let last_event_time_ns = batch.last_event_time_ns;
 
+            let mut active_changed = false;
             for ev in &new_events {
                 if ev.type_ == uapi::EV_KEY as u16 {
                     if ev.value == 0 {
-                        dev.active_mouse_buttons.remove(&ev.code);
+                        active_changed |= dev.active_mouse_buttons.remove(&ev.code);
                     } else if ev.value == 1 {
-                        dev.active_mouse_buttons.insert(ev.code);
+                        active_changed |= dev.active_mouse_buttons.insert(ev.code);
                     }
                 }
             }
 
-            if let Some(dev_inspect_status) = &dev.inspect_status {
-                dev_inspect_status.count_total_received_events(num_received_events);
-                dev_inspect_status.count_total_ignored_events(num_ignored_events);
-                dev_inspect_status.count_total_unexpected_events(num_unexpected_events);
-                dev_inspect_status.count_total_converted_events(num_converted_events);
-                if !new_events.is_empty() {
-                    dev_inspect_status.count_total_generated_events(
-                        new_events.len().try_into().unwrap(),
-                        last_event_time_ns,
-                    );
-                }
-            } else {
-                log_warn!(
-                    "unable to record inspect for device_id: {}, device_type: {}",
-                    device_id,
-                    dev.device_type
-                );
-            }
-
-            fuchsia_trace::duration_end!("input", "starnix_process_per_device_mouse_event");
-            let mut open_files = dev.open_files.lock();
-            if !open_files.has_been_opened && !new_events.is_empty() {
-                open_files.buffered_events.extend(new_events.iter().copied());
-            }
-            open_files.retain(|f| {
-                let Some(file) = f.upgrade() else {
-                    log_warn!("Dropping input file for mouse that failed to upgrade");
-                    return false;
-                };
-                if let Some(file_inspect_status) = &file.inspect_status {
-                    file_inspect_status.count_received_events(num_received_events);
-                    file_inspect_status.count_ignored_events(num_ignored_events);
-                    file_inspect_status.count_unexpected_events(num_unexpected_events);
-                    file_inspect_status.count_converted_events(num_converted_events);
-                }
-                if !new_events.is_empty() {
-                    if let Some(file_inspect_status) = &file.inspect_status {
-                        file_inspect_status.count_generated_events(
+            let dispatch_mouse = || {
+                if let Some(dev_inspect_status) = &dev.inspect_status {
+                    dev_inspect_status.count_total_received_events(num_received_events);
+                    dev_inspect_status.count_total_ignored_events(num_ignored_events);
+                    dev_inspect_status.count_total_unexpected_events(num_unexpected_events);
+                    dev_inspect_status.count_total_converted_events(num_converted_events);
+                    if !new_events.is_empty() {
+                        dev_inspect_status.count_total_generated_events(
                             new_events.len().try_into().unwrap(),
                             last_event_time_ns,
                         );
                     }
-                    file.add_events(new_events.clone().into_iter().collect());
+                } else {
+                    log_warn!(
+                        "unable to record inspect for device_id: {}, device_type: {}",
+                        device_id,
+                        dev.device_type
+                    );
                 }
+
+                let mut open_files = dev.open_files.lock();
+                if !open_files.has_been_opened && !new_events.is_empty() {
+                    open_files.buffered_events.extend(new_events.iter().copied());
+                }
+                open_files.retain(|f| {
+                    let Some(file) = f.upgrade() else {
+                        log_warn!("Dropping input file for mouse that failed to upgrade");
+                        return false;
+                    };
+                    if let Some(file_inspect_status) = &file.inspect_status {
+                        file_inspect_status.count_received_events(num_received_events);
+                        file_inspect_status.count_ignored_events(num_ignored_events);
+                        file_inspect_status.count_unexpected_events(num_unexpected_events);
+                        file_inspect_status.count_converted_events(num_converted_events);
+                    }
+                    if !new_events.is_empty() {
+                        if let Some(file_inspect_status) = &file.inspect_status {
+                            file_inspect_status.count_generated_events(
+                                new_events.len().try_into().unwrap(),
+                                last_event_time_ns,
+                            );
+                        }
+                        file.add_events(new_events.clone().into_iter().collect());
+                    }
+                    true
+                });
+            };
+
+            let dispatched = if let Some(lease) = &dev.shared_lease {
+                let active_mouse_buttons = &dev.active_mouse_buttons;
+                lease.sync_and_dispatch_if_relay_active(
+                    expected_resume_gen,
+                    |relay_state| {
+                        if active_changed {
+                            relay_state.mouse_buttons.clone_from(active_mouse_buttons);
+                        }
+                    },
+                    dispatch_mouse,
+                )
+            } else {
+                dispatch_mouse();
                 true
-            });
+            };
+
+            fuchsia_trace::duration_end!("input", "starnix_process_per_device_mouse_event");
+            if !dispatched {
+                dev.active_mouse_buttons.clear();
+                if let InputDeviceType::Mouse(_) = dev.device_type {
+                    dev.device_type = InputDeviceType::Mouse(
+                        FuchsiaMouseEventToLinuxMouseEventConverter::create(),
+                    );
+                }
+            }
         }
     }
 }
@@ -2102,7 +2199,7 @@ fn register_and_add_device(
         }
     };
 
-    let input_device = match &device_type {
+    let mut input_device = match &device_type {
         InputDeviceType::Touch(_) => InputDevice::new_touch(
             display_width,
             display_height,
@@ -2122,12 +2219,20 @@ fn register_and_add_device(
         ),
     };
 
-    if let Some(old_state) = devices_relay.devices.remove(&device_id) {
-        if let Some(starnix_device) = old_state.starnix_device {
-            InputDevice::unregister(current_task, starnix_device);
+    devices_relay.remove_device(current_task, device_id);
+
+    if display_width > 0 && display_height > 0 {
+        if let Some(shared) = &devices_relay.shared_source_devices {
+            shared.set_display_size(Some((display_width, display_height)));
         }
-        devices_relay.update_num_devices();
     }
+
+    let shared_lease = devices_relay.shared_source_devices.as_ref().map(|shared| {
+        let lease = shared.acquire_for_relay(device_id);
+        input_device.open_files = lease.open_files().clone();
+        lease
+    });
+    input_device.open_files.lock().set_device_inspect_status(input_device.inspect_status.clone());
 
     // Allocate the lowest available minor number for this device within the relay range.
     // Note: `DeviceRegistry` does not provide dynamic minor allocation or recycling for
@@ -2143,10 +2248,13 @@ fn register_and_add_device(
         open_files: input_device.open_files,
         inspect_status: Some(input_device.inspect_status),
         starnix_device: Some(starnix_device),
+        shared_lease,
         minor,
         active_touch_slots: HashSet::new(),
         active_mouse_buttons: HashSet::new(),
         active_keyboard_keys: HashSet::new(),
+        active_media_buttons: HashSet::new(),
+        active_touch_buttons: HashSet::new(),
     };
     devices_relay.devices.insert(device_id, device_state);
     devices_relay.update_num_devices();
@@ -2384,6 +2492,7 @@ mod test {
     use super::*;
     use anyhow::anyhow;
     use diagnostics_assertions::assert_data_tree;
+    use fidl_fuchsia_input_report as fir;
     use fidl_fuchsia_ui_input::{
         MediaButtonsEvent, TouchButton, TouchButtonsEvent, TouchDeviceInfo,
     };
@@ -3600,7 +3709,7 @@ mod test {
             code: 10,
             value: 1,
         };
-        input_device.dispatch_events(&[pre_open_event]);
+        let _ = input_device.open_files.lock().dispatch_events(&[pre_open_event]);
         assert_eq!(
             input_device.inspect_status.total_uapi_events_generated_count.load(Ordering::Relaxed),
             1
@@ -3641,7 +3750,7 @@ mod test {
             code: 20,
             value: 1,
         };
-        input_device.dispatch_events(&[live_event]);
+        let _ = input_device.open_files.lock().dispatch_events(&[live_event]);
 
         assert_eq!(file1.read_events(10).len(), 1);
         assert_eq!(file2.read_events(10).len(), 1);
@@ -3664,6 +3773,33 @@ mod test {
         assert_eq!(total_device_events, 2);
         assert_eq!(file1_events, 2);
         assert_eq!(file2_events, 1);
+    }
+
+    #[::fuchsia::test]
+    fn test_set_device_inspect_status_credits_buffered_events_on_replacement() {
+        let inspector = fuchsia_inspect::Inspector::default();
+        let status1 = InputDeviceStatus::new(inspector.root().create_child("dev1"));
+        let status2 = InputDeviceStatus::new(inspector.root().create_child("dev2"));
+
+        let mut state = OpenedFilesState::default();
+        state.set_device_inspect_status(status1.clone());
+
+        let ev = uapi::input_event {
+            time: uapi::timeval { tv_sec: 3, tv_usec: 0 },
+            type_: uapi::EV_KEY as u16,
+            code: uapi::KEY_A as u16,
+            value: 1,
+        };
+        assert!(state.dispatch_events(&[ev, ev]));
+        assert_eq!(status1.total_uapi_events_generated_count.load(Ordering::Relaxed), 2);
+
+        // Re-setting the exact same `Arc` must not double-credit `buffered_events`.
+        state.set_device_inspect_status(status1.clone());
+        assert_eq!(status1.total_uapi_events_generated_count.load(Ordering::Relaxed), 2);
+
+        // Replacing with a distinct `InputDeviceStatus` must credit `buffered_events.len()`.
+        state.set_device_inspect_status(status2.clone());
+        assert_eq!(status2.total_uapi_events_generated_count.load(Ordering::Relaxed), 2);
     }
 
     #[::fuchsia::test]
@@ -4579,6 +4715,2991 @@ mod test {
             assert_eq!(
                 read_attr(&format!("devices/virtual/input/input{second_minor}/id/bustype")),
                 format!("{:04x}\n", uapi::BUS_VIRTUAL)
+            );
+        })
+        .await;
+    }
+
+    fn make_direct_touch_descriptor_with_ranges(
+        x_range: (i64, i64),
+        y_range: (i64, i64),
+    ) -> fir::DeviceDescriptor {
+        fir::DeviceDescriptor {
+            device_information: Some(fir::DeviceInformation {
+                vendor_id: Some(0x18d1),
+                product_id: Some(0xabcd),
+                version: Some(1),
+                product_name: Some("Synthetic Touch".to_string()),
+                ..Default::default()
+            }),
+            touch: Some(fir::TouchDescriptor {
+                input: Some(fir::TouchInputDescriptor {
+                    contacts: Some(vec![fir::ContactInputDescriptor {
+                        position_x: Some(fir::Axis {
+                            range: fir::Range { min: x_range.0, max: x_range.1 },
+                            unit: fir::Unit { type_: fir::UnitType::Meters, exponent: -3 },
+                        }),
+                        position_y: Some(fir::Axis {
+                            range: fir::Range { min: y_range.0, max: y_range.1 },
+                            unit: fir::Unit { type_: fir::UnitType::Meters, exponent: -3 },
+                        }),
+                        ..Default::default()
+                    }]),
+                    max_contacts: Some(10),
+                    touch_type: Some(fir::TouchType::Touchscreen),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn make_direct_touch_descriptor() -> fir::DeviceDescriptor {
+        make_direct_touch_descriptor_with_ranges((0, 1080), (0, 2400))
+    }
+
+    fn make_direct_keyboard_descriptor() -> fir::DeviceDescriptor {
+        fir::DeviceDescriptor {
+            device_information: Some(fir::DeviceInformation {
+                vendor_id: Some(0x18d1),
+                product_id: Some(0xbeef),
+                version: Some(1),
+                product_name: Some("Synthetic Keyboard".to_string()),
+                ..Default::default()
+            }),
+            keyboard: Some(fir::KeyboardDescriptor {
+                input: Some(fir::KeyboardInputDescriptor {
+                    keys3: Some(vec![fidl_fuchsia_input::Key::A, fidl_fuchsia_input::Key::B]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn make_direct_consumer_control_descriptor() -> fir::DeviceDescriptor {
+        fir::DeviceDescriptor {
+            device_information: Some(fir::DeviceInformation {
+                vendor_id: Some(0x18d1),
+                product_id: Some(0xc001),
+                version: Some(1),
+                product_name: Some("Synthetic Consumer Control".to_string()),
+                ..Default::default()
+            }),
+            consumer_control: Some(fir::ConsumerControlDescriptor {
+                input: Some(fir::ConsumerControlInputDescriptor {
+                    buttons: Some(vec![
+                        fir::ConsumerControlButton::VolumeUp,
+                        fir::ConsumerControlButton::VolumeDown,
+                        fir::ConsumerControlButton::Power,
+                        fir::ConsumerControlButton::MicMute,
+                    ]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn make_direct_mouse_descriptor() -> fir::DeviceDescriptor {
+        fir::DeviceDescriptor {
+            device_information: Some(fir::DeviceInformation {
+                vendor_id: Some(0x18d1),
+                product_id: Some(0xcafe),
+                version: Some(1),
+                product_name: Some("Synthetic Mouse".to_string()),
+                ..Default::default()
+            }),
+            mouse: Some(fir::MouseDescriptor {
+                input: Some(fir::MouseInputDescriptor {
+                    movement_x: Some(fir::Axis {
+                        range: fir::Range { min: -127, max: 127 },
+                        unit: fir::Unit { type_: fir::UnitType::None, exponent: 0 },
+                    }),
+                    movement_y: Some(fir::Axis {
+                        range: fir::Range { min: -127, max: 127 },
+                        unit: fir::Unit { type_: fir::UnitType::None, exponent: 0 },
+                    }),
+                    buttons: Some(vec![1, 2, 3, 4, 5, 6, 7, 8]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn list_all_input_char_minors(kernel: &Kernel) -> Vec<u32> {
+        let start = starnix_uapi::device_id::DeviceId::new(
+            starnix_uapi::device_id::INPUT_MAJOR,
+            crate::RELAY_MINOR_RANGE.start,
+        );
+        let end = starnix_uapi::device_id::DeviceId::new(
+            starnix_uapi::device_id::INPUT_MAJOR,
+            crate::DIRECT_INPUT_MINOR_RANGE.end,
+        );
+        kernel
+            .device_registry
+            .list_minor_devices(starnix_core::device::DeviceMode::Char, start..end)
+            .into_iter()
+            .map(|(devt, _)| devt.minor())
+            .collect()
+    }
+
+    struct TestRelayWithDeviceListener {
+        relay_handle: Arc<InputEventsRelayHandle>,
+        touch_source_stream: TouchSourceV2RequestStream,
+        mouse_stream: fuipointer::MouseSourceV2RequestStream,
+        _keyboard_stream: fuiinput::KeyboardRequestStream,
+        keyboard_listener: fuiinput::KeyboardListenerProxy,
+        media_buttons_listener: fuipolicy::MediaButtonsListenerProxy,
+        touch_buttons_listener: fuipolicy::TouchButtonsListenerProxy,
+        _device_listener_stream: fuipolicy::DeviceListenerRegistryRequestStream,
+        _input_device_registry_stream: fidl_fuchsia_ui_input::DeviceListenerRegistryRequestStream,
+        _iterator_stream: fidl_fuchsia_ui_input::DeviceIteratorRequestStream,
+        device_listener_proxy: fidl_fuchsia_ui_input::DeviceListenerProxy,
+    }
+
+    async fn start_test_relay_with_device_listener(
+        kernel: &Arc<Kernel>,
+        direct_input: Option<Arc<DirectInputManager>>,
+        display_width: i32,
+        display_height: i32,
+    ) -> TestRelayWithDeviceListener {
+        let (touch_source_client_end, touch_source_stream) =
+            fidl::endpoints::create_request_stream::<fuipointer::TouchSourceV2Marker>();
+        let (mouse_source_client_end, mouse_stream) =
+            fidl::endpoints::create_request_stream::<fuipointer::MouseSourceV2Marker>();
+        let (keyboard_proxy, mut keyboard_stream) =
+            fidl::endpoints::create_sync_proxy_and_stream::<fuiinput::KeyboardMarker>();
+        let view_ref_pair =
+            fuchsia_scenic::ViewRefPair::new().expect("Failed to create ViewRefPair");
+        let (device_registry_proxy, mut device_listener_stream) =
+            fidl::endpoints::create_sync_proxy_and_stream::<fuipolicy::DeviceListenerRegistryMarker>(
+            );
+        let (device_listener_registry_proxy, mut input_device_registry_stream) =
+            fidl::endpoints::create_sync_proxy_and_stream::<
+                fidl_fuchsia_ui_input::DeviceListenerRegistryMarker,
+            >();
+
+        let (mut relay, relay_handle) = new_input_relay();
+        if let Some(direct_input) = direct_input {
+            relay = relay.with_direct_input_manager(direct_input);
+        }
+        relay.start_relays(
+            kernel,
+            StartRelaysArgs {
+                event_proxy_mode: EventProxyMode::None,
+                touch_source_client_end,
+                keyboard_proxy,
+                mouse_source_client_end,
+                view_ref: view_ref_pair.view_ref,
+                registry_proxy: device_registry_proxy,
+                device_listener_registry: Some(device_listener_registry_proxy),
+                display_width,
+                display_height,
+            },
+        );
+
+        let fuiinput::KeyboardRequest::AddListener { listener, responder, .. } =
+            keyboard_stream.next().await.unwrap().unwrap();
+        let _ = responder.send();
+        let keyboard_listener = listener.into_proxy();
+        let fuipolicy::DeviceListenerRegistryRequest::RegisterListener {
+            listener, responder, ..
+        } = device_listener_stream.next().await.unwrap().unwrap()
+        else {
+            panic!("expected DeviceListenerRegistry.RegisterListener");
+        };
+        let _ = responder.send();
+        let media_buttons_listener = listener.into_proxy();
+        let fuipolicy::DeviceListenerRegistryRequest::RegisterTouchButtonsListener {
+            listener,
+            responder,
+            ..
+        } = device_listener_stream.next().await.unwrap().unwrap()
+        else {
+            panic!("expected DeviceListenerRegistry.RegisterTouchButtonsListener");
+        };
+        let _ = responder.send();
+        let touch_buttons_listener = listener.into_proxy();
+
+        let fidl_fuchsia_ui_input::DeviceListenerRegistryRequest::RegisterListener {
+            listener,
+            responder,
+        } = input_device_registry_stream.next().await.unwrap().unwrap()
+        else {
+            panic!("expected ui.input.DeviceListenerRegistry.RegisterListener");
+        };
+        let (iterator_client_end, mut iterator_stream) =
+            fidl::endpoints::create_request_stream::<fidl_fuchsia_ui_input::DeviceIteratorMarker>();
+        responder.send(iterator_client_end).expect("send DeviceIterator");
+        let fidl_fuchsia_ui_input::DeviceIteratorRequest::GetNext { responder } =
+            iterator_stream.next().await.unwrap().unwrap();
+        responder.send(&[]).expect("send empty existing devices batch");
+        let device_listener_proxy = listener.into_proxy();
+
+        TestRelayWithDeviceListener {
+            relay_handle,
+            touch_source_stream,
+            mouse_stream,
+            _keyboard_stream: keyboard_stream,
+            keyboard_listener,
+            media_buttons_listener,
+            touch_buttons_listener,
+            _device_listener_stream: device_listener_stream,
+            _input_device_registry_stream: input_device_registry_stream,
+            _iterator_stream: iterator_stream,
+            device_listener_proxy,
+        }
+    }
+
+    fn spawn_mock_direct_input_device(
+        descriptor: fir::DeviceDescriptor,
+    ) -> (
+        fidl::endpoints::ClientEnd<fir::InputDeviceMarker>,
+        oneshot::Receiver<fir::InputReportsReaderV2ControlHandle>,
+        futures::channel::mpsc::Receiver<()>,
+        fuchsia_async::Task<()>,
+    ) {
+        let (device_client, device_server) =
+            fidl::endpoints::create_endpoints::<fir::InputDeviceMarker>();
+        let (reader_tx, reader_rx) = oneshot::channel::<fir::InputReportsReaderV2ControlHandle>();
+        let mut reader_tx = Some(reader_tx);
+        let (ack_tx, ack_rx) = futures::channel::mpsc::channel::<()>(8);
+
+        let device_server_task = fuchsia_async::Task::local(async move {
+            let mut stream = device_server.into_stream();
+            let mut reader_tasks = Vec::new();
+            while let Some(Ok(request)) = stream.next().await {
+                match request {
+                    fir::InputDeviceRequest::GetDescriptor { responder } => {
+                        responder.send(&descriptor).unwrap();
+                    }
+                    fir::InputDeviceRequest::GetInputReportsReaderV2 {
+                        reader, responder, ..
+                    } => {
+                        let reader_stream = reader.into_stream();
+                        let control = reader_stream.control_handle();
+                        if let Some(tx) = reader_tx.take() {
+                            let _ = tx.send(control);
+                        }
+                        responder.send(1).unwrap();
+                        let mut ack_tx = ack_tx.clone();
+                        reader_tasks.push(fuchsia_async::Task::local(async move {
+                            let mut reader_stream = reader_stream;
+                            while let Some(Ok(req)) = reader_stream.next().await {
+                                if let fir::InputReportsReaderV2Request::AcknowledgeReports {
+                                    ..
+                                } = req
+                                {
+                                    let _ = ack_tx.try_send(());
+                                }
+                            }
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        (device_client, reader_rx, ack_rx, device_server_task)
+    }
+
+    fn open_input_event_device(current_task: &CurrentTask, minor: u32) -> FileHandle {
+        let kernel = current_task.kernel();
+        let devt =
+            starnix_uapi::device_id::DeviceId::new(starnix_uapi::device_id::INPUT_MAJOR, minor);
+        let root_namespace_node =
+            current_task.lookup_path_from_root(".".into()).expect("root node");
+        let file_ops = kernel
+            .device_registry
+            .open_device(
+                current_task,
+                &root_namespace_node,
+                OpenFlags::empty(),
+                devt,
+                starnix_core::device::DeviceMode::Char,
+            )
+            .expect("open shared event device");
+        FileObject::new(current_task, file_ops, root_namespace_node, OpenFlags::empty())
+            .expect("FileObject::new")
+    }
+
+    async fn shutdown_test_relay_and_direct_input(
+        relay_env: TestRelayWithDeviceListener,
+        registry: Arc<crate::InputDeviceRegistry>,
+        direct_input: Arc<DirectInputManager>,
+    ) {
+        drop(relay_env);
+        drop(registry);
+        while direct_input.num_devices() != 0 || Arc::strong_count(&direct_input) > 1 {
+            fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                zx::MonotonicDuration::from_millis(1),
+            ))
+            .await;
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_deduplicate_synthetic_device_relay_first_and_ownership_handoff() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            assert!(!direct_input.is_ownership_active());
+
+            let mut relay_env = start_test_relay_with_device_listener(
+                &kernel,
+                Some(direct_input.clone()),
+                1080,
+                2400,
+            )
+            .await;
+
+            const SOURCE_ID: u32 = 42;
+
+            // 1. Relay learns about the synthetic device first via OnDeviceChanged(Added).
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("send OnDeviceChanged(Added)");
+
+            while relay_env.relay_handle.num_devices() != 1 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+            assert_eq!(list_all_input_char_minors(&kernel), vec![crate::RELAY_MINOR_RANGE.start]);
+
+            // 2. DirectInputManager subsequently receives RegisterSyntheticDevice with source_device_id = 42.
+            let registry = crate::InputDeviceRegistry::new(direct_input.clone());
+            let (device_client, reader_rx, mut ack_rx, device_server_task) =
+                spawn_mock_direct_input_device(make_direct_touch_descriptor());
+
+            let direct_dev_id = registry
+                .register_synthetic_device(device_client, Some(SOURCE_ID), None, None)
+                .await
+                .expect("register synthetic device");
+            assert_eq!(direct_input.num_devices(), 1);
+            assert!(direct_input.shared_source_devices().contains(SOURCE_ID));
+
+            // Still only ONE /dev/input/eventX node exists!
+            assert_eq!(list_all_input_char_minors(&kernel), vec![crate::RELAY_MINOR_RANGE.start]);
+
+            // Open the single /dev/input/eventX character device.
+            let shared_file =
+                open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+
+            // 3. UI owns input: TouchSourceV2 events go through InputEventsRelay to the shared file.
+            let ui_event = make_touch_event_with_phase_device_id_position(
+                EventPhase::Add,
+                1,
+                SOURCE_ID,
+                123.0,
+                456.0,
+            );
+            answer_next_touch_watch_request(&mut relay_env.touch_source_stream, vec![ui_event])
+                .await;
+            answer_next_touch_watch_request(
+                &mut relay_env.touch_source_stream,
+                vec![make_empty_touch_event(SOURCE_ID)],
+            )
+            .await;
+            let events_from_ui = read_uapi_events(&shared_file, &current_task);
+            assert!(events_from_ui.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_X as u16
+                    && e.value == 123
+            }));
+
+            // 4. Starnix takes direct ownership: `resume()` flushes stale relay releases BEFORE
+            // direct input emits a press, and a subsequent suppressed UI event must NOT emit a
+            // post-direct cancellation.
+            direct_input.set_ownership_active(true);
+            let reader_control = reader_rx.await.unwrap();
+
+            let direct_report = fir::InputReport {
+                event_time: Some(200_000_000),
+                touch: Some(fir::TouchInputReport {
+                    contacts: Some(vec![fir::ContactInputReport {
+                        contact_id: Some(1),
+                        position_x: Some(777),
+                        position_y: Some(888),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            reader_control.send_on_input_reports(vec![direct_report], 1).unwrap();
+            ack_rx.next().await.unwrap();
+
+            let events_from_direct = read_uapi_events(&shared_file, &current_task);
+            let lift_pos = events_from_direct
+                .iter()
+                .position(|e| {
+                    e.type_ == uapi::EV_ABS as u16
+                        && e.code == uapi::ABS_MT_TRACKING_ID as u16
+                        && e.value == -1
+                })
+                .expect("stale relay touch must be lifted synchronously on resume");
+            let direct_x_pos = events_from_direct
+                .iter()
+                .position(|e| {
+                    e.type_ == uapi::EV_ABS as u16
+                        && e.code == uapi::ABS_MT_POSITION_X as u16
+                        && e.value == 777
+                })
+                .expect("direct touch X must be delivered");
+            assert!(lift_pos < direct_x_pos, "relay release flush must precede direct touch press");
+            assert!(events_from_direct.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_Y as u16
+                    && e.value == 888
+            }));
+
+            // Send a suppressed UI touch event AFTER direct input has already emitted a press:
+            // must NOT emit a post-direct ABS_MT_TRACKING_ID == -1 cancellation.
+            let suppressed_ui_event = make_touch_event_with_phase_device_id_position(
+                EventPhase::Change,
+                1,
+                SOURCE_ID,
+                222.0,
+                333.0,
+            );
+            answer_next_touch_watch_request(
+                &mut relay_env.touch_source_stream,
+                vec![suppressed_ui_event],
+            )
+            .await;
+            answer_next_touch_watch_request(
+                &mut relay_env.touch_source_stream,
+                vec![make_empty_touch_event(SOURCE_ID)],
+            )
+            .await;
+            let flush_events = read_uapi_events(&shared_file, &current_task);
+            assert!(!flush_events.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_X as u16
+                    && e.value == 222
+            }));
+            assert!(!flush_events.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_TRACKING_ID as u16
+                    && e.value == -1
+            }));
+
+            // Verify Inspect invariant: device `total_uapi_events_generated_count` matches per-file
+            // `uapi_events_generated_count` after both relay and direct deliveries.
+            {
+                let open_files = direct_input.device(direct_dev_id).unwrap().open_files;
+                let open_files_guard = open_files.lock();
+                let dev_total = open_files_guard
+                    .device_inspect_status()
+                    .expect("device_inspect_status should be attached")
+                    .total_uapi_events_generated_count
+                    .load(Ordering::Relaxed);
+                let file_total: u64 = open_files_guard
+                    .iter()
+                    .filter_map(|f| f.upgrade())
+                    .map(|f| {
+                        f.inspect_status
+                            .as_ref()
+                            .unwrap()
+                            .uapi_events_generated_count
+                            .load(Ordering::Relaxed)
+                    })
+                    .sum();
+                assert_eq!(dev_total, file_total);
+                assert!(dev_total > 0);
+            }
+
+            // 5. Return ownership to UI: `pause()` immediately flushes direct releases before any
+            // new UI event arrives, then InputEventsRelay resumes delivering to `shared_file`.
+            direct_input.pause();
+            let pause_releases = read_uapi_events(&shared_file, &current_task);
+            assert!(pause_releases.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_TRACKING_ID as u16
+                    && e.value == -1
+            }));
+            assert!(pause_releases.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::BTN_TOUCH as u16 && e.value == 0
+            }));
+
+            let ui_event2 = make_touch_event_with_phase_device_id_position(
+                EventPhase::Add,
+                2,
+                SOURCE_ID,
+                321.0,
+                654.0,
+            );
+            answer_next_touch_watch_request(&mut relay_env.touch_source_stream, vec![ui_event2])
+                .await;
+            answer_next_touch_watch_request(
+                &mut relay_env.touch_source_stream,
+                vec![make_empty_touch_event(SOURCE_ID)],
+            )
+            .await;
+            let events_from_ui2 = read_uapi_events(&shared_file, &current_task);
+            assert!(events_from_ui2.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_X as u16
+                    && e.value == 321
+            }));
+
+            // 6. Teardown Order 1: Relay removes device first, then DirectInputManager closes.
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Removed),
+                    ..Default::default()
+                })
+                .expect("send OnDeviceChanged(Removed)");
+            while relay_env.relay_handle.num_devices() != 0 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+            assert!(list_all_input_char_minors(&kernel).is_empty());
+            assert!(direct_input.shared_source_devices().contains(SOURCE_ID));
+
+            // Now close DirectInputManager's device; shared map must be cleaned up completely.
+            drop(reader_control);
+            drop(device_server_task);
+            while direct_input.num_devices() != 0 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+            assert!(registry.device(direct_dev_id).is_none());
+            assert!(!direct_input.shared_source_devices().contains(SOURCE_ID));
+            assert_eq!(direct_input.shared_source_devices().len(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_deduplicate_synthetic_device_direct_first_and_direct_teardown_first() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            direct_input.set_ownership_active(true);
+
+            let mut relay_env = start_test_relay_with_device_listener(
+                &kernel,
+                Some(direct_input.clone()),
+                1080,
+                2400,
+            )
+            .await;
+
+            const SOURCE_ID: u32 = 55;
+
+            // 1. DirectInputManager registers synthetic device FIRST before relay OnDeviceChanged(Added).
+            let registry = crate::InputDeviceRegistry::new(direct_input.clone());
+            let (device_client, reader_rx, mut ack_rx, device_server_task) =
+                spawn_mock_direct_input_device(make_direct_touch_descriptor());
+
+            let direct_dev_id = registry
+                .register_synthetic_device(device_client, Some(SOURCE_ID), None, None)
+                .await
+                .expect("register synthetic device");
+            let shared_open_files = direct_input.device(direct_dev_id).unwrap().open_files;
+            assert!(list_all_input_char_minors(&kernel).is_empty());
+            assert!(direct_input.shared_source_devices().contains(SOURCE_ID));
+
+            // Send a direct report BEFORE relay receives OnDeviceChanged(Added); it must buffer
+            // in the shared OpenedFiles and flush when the relay node is opened.
+            let reader_control = reader_rx.await.unwrap();
+            let pre_open_report = fir::InputReport {
+                event_time: Some(100_000_000),
+                touch: Some(fir::TouchInputReport {
+                    contacts: Some(vec![fir::ContactInputReport {
+                        contact_id: Some(1),
+                        position_x: Some(111),
+                        position_y: Some(222),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            reader_control.send_on_input_reports(vec![pre_open_report], 1).unwrap();
+            ack_rx.next().await.unwrap();
+
+            // 2. Relay subsequently receives OnDeviceChanged(Added) for SOURCE_ID.
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("send OnDeviceChanged(Added)");
+
+            while relay_env.relay_handle.num_devices() != 1 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+            assert_eq!(list_all_input_char_minors(&kernel), vec![crate::RELAY_MINOR_RANGE.start]);
+
+            // Open the single /dev/input/eventX device and confirm pre-open buffered events flush.
+            let shared_file =
+                open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+
+            let buffered_events = read_uapi_events(&shared_file, &current_task);
+            assert!(buffered_events.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_X as u16
+                    && e.value == 111
+            }));
+            assert!(buffered_events.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_Y as u16
+                    && e.value == 222
+            }));
+            {
+                let open_files_guard = shared_open_files.lock();
+                let dev_total = open_files_guard
+                    .device_inspect_status()
+                    .expect("device_inspect_status should be attached")
+                    .total_uapi_events_generated_count
+                    .load(Ordering::Relaxed);
+                let file_total: u64 = open_files_guard
+                    .iter()
+                    .filter_map(|f| f.upgrade())
+                    .map(|f| {
+                        f.inspect_status
+                            .as_ref()
+                            .unwrap()
+                            .uapi_events_generated_count
+                            .load(Ordering::Relaxed)
+                    })
+                    .sum();
+                assert_eq!(dev_total, file_total);
+                assert!(dev_total > 0);
+            }
+
+            // 3. Teardown Order 2: DirectInputManager closes FIRST while contact 1 is still active
+            // and relay keeps device alive; release events must flush to `shared_file`.
+            drop(reader_control);
+            drop(device_server_task);
+            while direct_input.num_devices() != 0 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+            let teardown_releases = read_uapi_events(&shared_file, &current_task);
+            assert!(teardown_releases.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_TRACKING_ID as u16
+                    && e.value == -1
+            }));
+            assert!(teardown_releases.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::BTN_TOUCH as u16 && e.value == 0
+            }));
+            assert_eq!(list_all_input_char_minors(&kernel), vec![crate::RELAY_MINOR_RANGE.start]);
+            assert_eq!(relay_env.relay_handle.num_devices(), 1);
+            assert!(direct_input.shared_source_devices().contains(SOURCE_ID));
+
+            // Remaining relay side still delivers events cleanly when ownership returns to UI.
+            direct_input.pause();
+            let ui_event = make_touch_event_with_phase_device_id_position(
+                EventPhase::Add,
+                2,
+                SOURCE_ID,
+                333.0,
+                444.0,
+            );
+            answer_next_touch_watch_request(&mut relay_env.touch_source_stream, vec![ui_event])
+                .await;
+            answer_next_touch_watch_request(
+                &mut relay_env.touch_source_stream,
+                vec![make_empty_touch_event(SOURCE_ID)],
+            )
+            .await;
+            let events_after_direct_close = read_uapi_events(&shared_file, &current_task);
+            assert!(events_after_direct_close.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_X as u16
+                    && e.value == 333
+            }));
+            {
+                let open_files_guard = shared_open_files.lock();
+                let dev_total = open_files_guard
+                    .device_inspect_status()
+                    .expect("device_inspect_status should be attached")
+                    .total_uapi_events_generated_count
+                    .load(Ordering::Relaxed);
+                let file_total: u64 = open_files_guard
+                    .iter()
+                    .filter_map(|f| f.upgrade())
+                    .map(|f| {
+                        f.inspect_status
+                            .as_ref()
+                            .unwrap()
+                            .uapi_events_generated_count
+                            .load(Ordering::Relaxed)
+                    })
+                    .sum();
+                assert_eq!(dev_total, file_total);
+                assert!(dev_total > 0);
+            }
+
+            // 4. Now relay removes the device: char device and shared map entry are cleaned up.
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Removed),
+                    ..Default::default()
+                })
+                .expect("send OnDeviceChanged(Removed)");
+            while relay_env.relay_handle.num_devices() != 0 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+            assert!(list_all_input_char_minors(&kernel).is_empty());
+            assert!(!direct_input.shared_source_devices().contains(SOURCE_ID));
+            assert_eq!(direct_input.shared_source_devices().len(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_deduplicate_synthetic_keyboard_and_ownership_handoff() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            assert!(!direct_input.is_ownership_active());
+
+            let relay_env = start_test_relay_with_device_listener(
+                &kernel,
+                Some(direct_input.clone()),
+                1080,
+                2400,
+            )
+            .await;
+
+            const SOURCE_ID: u32 = 66;
+
+            // 1. Relay learns about the synthetic keyboard via OnDeviceChanged(Added).
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        keyboard: Some(fidl_fuchsia_ui_input::KeyboardDescriptor::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("send OnDeviceChanged(Added)");
+
+            while relay_env.relay_handle.num_devices() != 1 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+            assert_eq!(list_all_input_char_minors(&kernel), vec![crate::RELAY_MINOR_RANGE.start]);
+
+            // 2. Register correlated synthetic keyboard in DirectInputManager.
+            let registry = crate::InputDeviceRegistry::new(direct_input.clone());
+            let (device_client, reader_rx, mut ack_rx, _device_server_task) =
+                spawn_mock_direct_input_device(make_direct_keyboard_descriptor());
+            registry
+                .register_synthetic_device(device_client, Some(SOURCE_ID), None, None)
+                .await
+                .expect("register synthetic keyboard");
+            assert_eq!(list_all_input_char_minors(&kernel), vec![crate::RELAY_MINOR_RANGE.start]);
+
+            let shared_file =
+                open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+
+            // 3. UI owns input: KeyboardListener delivers KEY_A press to shared_file.
+            let status = relay_env
+                .keyboard_listener
+                .on_key_event(&fuiinput::KeyEvent {
+                    timestamp: Some(10_000_000),
+                    type_: Some(fuiinput::KeyEventType::Pressed),
+                    key: Some(fidl_fuchsia_input::Key::A),
+                    device_id: Some(SOURCE_ID),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(status, KeyEventStatus::Handled);
+            let ui_keys = read_uapi_events(&shared_file, &current_task);
+            assert!(ui_keys.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::KEY_A as u16 && e.value == 1
+            }));
+
+            // 4. Starnix takes direct ownership: KEY_A release flushes before direct KEY_B press,
+            // and suppressed UI key events return NotHandled without canceling KEY_B.
+            direct_input.set_ownership_active(true);
+            let reader_control = reader_rx.await.unwrap();
+
+            let direct_key_report = fir::InputReport {
+                event_time: Some(20_000_000),
+                keyboard: Some(fir::KeyboardInputReport {
+                    pressed_keys3: Some(vec![fidl_fuchsia_input::Key::B]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            reader_control.send_on_input_reports(vec![direct_key_report], 1).unwrap();
+            ack_rx.next().await.unwrap();
+
+            let direct_keys = read_uapi_events(&shared_file, &current_task);
+            let release_a_pos = direct_keys
+                .iter()
+                .position(|e| {
+                    e.type_ == uapi::EV_KEY as u16 && e.code == uapi::KEY_A as u16 && e.value == 0
+                })
+                .expect("stale relay KEY_A must be released on resume");
+            let press_b_pos = direct_keys
+                .iter()
+                .position(|e| {
+                    e.type_ == uapi::EV_KEY as u16 && e.code == uapi::KEY_B as u16 && e.value == 1
+                })
+                .expect("direct KEY_B press must be delivered");
+            assert!(release_a_pos < press_b_pos);
+
+            let suppressed_status = relay_env
+                .keyboard_listener
+                .on_key_event(&fuiinput::KeyEvent {
+                    timestamp: Some(30_000_000),
+                    type_: Some(fuiinput::KeyEventType::Pressed),
+                    key: Some(fidl_fuchsia_input::Key::A),
+                    device_id: Some(SOURCE_ID),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(suppressed_status, KeyEventStatus::NotHandled);
+            assert!(read_uapi_events(&shared_file, &current_task).is_empty());
+
+            // 5. Return ownership to UI: `pause()` flushes direct KEY_B release before next UI key.
+            direct_input.pause();
+            let pause_releases = read_uapi_events(&shared_file, &current_task);
+            assert!(pause_releases.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::KEY_B as u16 && e.value == 0
+            }));
+
+            drop(reader_control);
+            drop(_device_server_task);
+            shutdown_test_relay_and_direct_input(relay_env, registry, direct_input).await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_deduplicate_synthetic_touch_scales_coordinates_to_display() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            direct_input.set_ownership_active(true);
+
+            let relay_env = start_test_relay_with_device_listener(
+                &kernel,
+                Some(direct_input.clone()),
+                1080,
+                2400,
+            )
+            .await;
+
+            const SOURCE_ID: u32 = 91;
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("send OnDeviceChanged(Added)");
+
+            while relay_env.relay_handle.num_devices() != 1 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+
+            let registry = crate::InputDeviceRegistry::new(direct_input.clone());
+            let (device_client, reader_rx, mut ack_rx, _device_server_task) =
+                spawn_mock_direct_input_device(make_direct_touch_descriptor_with_ranges(
+                    (-1000, 1000),
+                    (0, 4000),
+                ));
+            registry
+                .register_synthetic_device(device_client, Some(SOURCE_ID), None, None)
+                .await
+                .expect("register correlated touch device");
+
+            let shared_file =
+                open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+            let reader_control = reader_rx.await.unwrap();
+
+            // Send (0, 2000) then (-1000, 4000) in X [-1000, 1000], Y [0, 4000] on 1080x2400 display.
+            let report1 = fir::InputReport {
+                event_time: Some(100_000_000),
+                touch: Some(fir::TouchInputReport {
+                    contacts: Some(vec![fir::ContactInputReport {
+                        contact_id: Some(1),
+                        position_x: Some(0),
+                        position_y: Some(2000),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            reader_control.send_on_input_reports(vec![report1], 1).unwrap();
+            ack_rx.next().await.unwrap();
+
+            let events1 = read_uapi_events(&shared_file, &current_task);
+            assert!(events1.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_X as u16
+                    && e.value == 540
+            }));
+            assert!(events1.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_Y as u16
+                    && e.value == 1200
+            }));
+
+            let report2 = fir::InputReport {
+                event_time: Some(200_000_000),
+                touch: Some(fir::TouchInputReport {
+                    contacts: Some(vec![fir::ContactInputReport {
+                        contact_id: Some(1),
+                        position_x: Some(-1000),
+                        position_y: Some(4000),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            reader_control.send_on_input_reports(vec![report2], 2).unwrap();
+            ack_rx.next().await.unwrap();
+
+            let events2 = read_uapi_events(&shared_file, &current_task);
+            assert!(events2.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_X as u16
+                    && e.value == 0
+            }));
+            assert!(events2.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_Y as u16
+                    && e.value == 2400
+            }));
+
+            drop(reader_control);
+            drop(_device_server_task);
+            shutdown_test_relay_and_direct_input(relay_env, registry, direct_input).await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_early_correlated_touch_registration_before_start_relays_scales_coordinates() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+
+            const SOURCE_ID: u32 = 92;
+            let registry = crate::InputDeviceRegistry::new(direct_input.clone());
+            let (device_client, reader_rx, mut ack_rx, _device_server_task) =
+                spawn_mock_direct_input_device(make_direct_touch_descriptor_with_ranges(
+                    (0, 4000),
+                    (0, 8000),
+                ));
+            registry
+                .register_synthetic_device(device_client, Some(SOURCE_ID), None, None)
+                .await
+                .expect("register correlated touch device before start_relays");
+
+            let relay_env = start_test_relay_with_device_listener(
+                &kernel,
+                Some(direct_input.clone()),
+                1080,
+                2400,
+            )
+            .await;
+
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("send OnDeviceChanged(Added)");
+
+            while relay_env.relay_handle.num_devices() != 1 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+
+            let shared_file =
+                open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+            direct_input.set_ownership_active(true);
+            let reader_control = reader_rx.await.unwrap();
+
+            let report = fir::InputReport {
+                event_time: Some(100_000_000),
+                touch: Some(fir::TouchInputReport {
+                    contacts: Some(vec![fir::ContactInputReport {
+                        contact_id: Some(1),
+                        position_x: Some(1000),
+                        position_y: Some(2000),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            reader_control.send_on_input_reports(vec![report], 1).unwrap();
+            ack_rx.next().await.unwrap();
+
+            let events = read_uapi_events(&shared_file, &current_task);
+            assert!(events.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_X as u16
+                    && e.value == 270
+            }));
+            assert!(events.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_Y as u16
+                    && e.value == 600
+            }));
+
+            drop(reader_control);
+            drop(_device_server_task);
+            shutdown_test_relay_and_direct_input(relay_env, registry, direct_input).await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_register_and_add_device_error_releases_shared_source_device() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            let shared = direct_input.shared_source_devices();
+
+            let (mut relay, _relay_handle) = new_input_relay();
+            relay.shared_source_devices = Some(shared.clone());
+
+            // Pre-occupy RELAY_MINOR_RANGE.start in kernel.device_registry so `register()` fails.
+            let occupying_device = crate::InputDevice::new_keyboard(
+                crate::InputDeviceInfo::new(KEYBOARD_INPUT_ID, "occupied".to_string()),
+                "occupied",
+                &kernel.inspect_node,
+            );
+            let _occupied_dev = occupying_device
+                .register(&kernel, crate::RELAY_MINOR_RANGE.start)
+                .expect("occupy minor");
+
+            // Case 1: No active direct lease -> `shared` entry is completely evicted on error.
+            const SOURCE_ID_1: u32 = 95;
+            let err = register_and_add_device(
+                &current_task,
+                &mut relay,
+                SOURCE_ID_1,
+                fidl_fuchsia_ui_input::DeviceDescriptor {
+                    touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                    ..Default::default()
+                },
+                1080,
+                2400,
+            );
+            assert!(err.is_err());
+            assert!(!shared.contains(SOURCE_ID_1));
+
+            // Case 2: Active direct lease -> `shared` keeps the entry, with `relay_active == false`.
+            const SOURCE_ID_2: u32 = 96;
+            let _direct_lease = shared.acquire_for_direct(SOURCE_ID_2);
+            let err2 = register_and_add_device(
+                &current_task,
+                &mut relay,
+                SOURCE_ID_2,
+                fidl_fuchsia_ui_input::DeviceDescriptor {
+                    touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                    ..Default::default()
+                },
+                1080,
+                2400,
+            );
+            assert!(err2.is_err());
+            assert!(shared.contains(SOURCE_ID_2));
+            assert!(!shared.relay_active(SOURCE_ID_2));
+            assert_eq!(shared.direct_count(SOURCE_ID_2), 1);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_on_device_changed_added_replaces_existing_relay_device_preserving_direct_ref() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            let shared = direct_input.shared_source_devices();
+
+            let mut relay_env = start_test_relay_with_device_listener(
+                &kernel,
+                Some(direct_input.clone()),
+                1080,
+                2400,
+            )
+            .await;
+
+            const SOURCE_ID: u32 = 42;
+            const SENTINEL_ID: u32 = 43;
+
+            // 1. Add SOURCE_ID in relay first.
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("send initial OnDeviceChanged(Added)");
+            while relay_env.relay_handle.num_devices() != 1 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+
+            // 2. Register correlated synthetic device in DirectInputManager.
+            let registry = crate::InputDeviceRegistry::new(direct_input.clone());
+            let (device_client, reader_rx, mut ack_rx, _device_server_task) =
+                spawn_mock_direct_input_device(make_direct_touch_descriptor());
+
+            let direct_dev_id = registry
+                .register_synthetic_device(device_client, Some(SOURCE_ID), None, None)
+                .await
+                .expect("register synthetic device");
+            let initial_open_files = direct_input.device(direct_dev_id).unwrap().open_files;
+            assert!(shared.relay_active(SOURCE_ID));
+            assert_eq!(shared.direct_count(SOURCE_ID), 1);
+
+            // Open /dev/input/eventX prior to replacing SOURCE_ID on the relay side.
+            let initial_file =
+                open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+
+            // 3. Send a replacement OnDeviceChanged(Added) for the same SOURCE_ID, followed by a
+            // sentinel device addition on the ordered FIDL channel so we can deterministically wait
+            // until the replacement has completed.
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("send replacement OnDeviceChanged(Added)");
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SENTINEL_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        keyboard: Some(fidl_fuchsia_ui_input::KeyboardDescriptor::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("send sentinel OnDeviceChanged(Added)");
+
+            while relay_env.relay_handle.num_devices() != 2 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SENTINEL_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Removed),
+                    ..Default::default()
+                })
+                .expect("send sentinel OnDeviceChanged(Removed)");
+            while relay_env.relay_handle.num_devices() != 1 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+
+            // Verify shared state: old relay ref was released and re-acquired without disturbing
+            // `direct_count` or invalidating the shared `OpenedFiles`.
+            assert!(shared.contains(SOURCE_ID));
+            assert!(shared.relay_active(SOURCE_ID));
+            assert_eq!(shared.direct_count(SOURCE_ID), 1);
+            assert!(Arc::ptr_eq(
+                &initial_open_files,
+                &direct_input.device(direct_dev_id).unwrap().open_files
+            ));
+            assert_eq!(list_all_input_char_minors(&kernel), vec![crate::RELAY_MINOR_RANGE.start]);
+
+            // Open the newly registered replacement /dev/input/eventX node; the stale pre-removal
+            // file handle was cleared by `reset_for_relay_removal()` and no longer receives events.
+            let shared_file =
+                open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+
+            // Both the replaced relay device and the direct device continue delivering to `shared_file`.
+            let ui_event = make_touch_event_with_phase_device_id_position(
+                EventPhase::Add,
+                1,
+                SOURCE_ID,
+                210.0,
+                320.0,
+            );
+            answer_next_touch_watch_request(&mut relay_env.touch_source_stream, vec![ui_event])
+                .await;
+            answer_next_touch_watch_request(
+                &mut relay_env.touch_source_stream,
+                vec![make_empty_touch_event(SOURCE_ID)],
+            )
+            .await;
+            assert!(read_uapi_events(&initial_file, &current_task).is_empty());
+            let events_from_ui = read_uapi_events(&shared_file, &current_task);
+            assert!(events_from_ui.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_X as u16
+                    && e.value == 210
+            }));
+
+            direct_input.set_ownership_active(true);
+            let reader_control = reader_rx.await.unwrap();
+            let direct_report = fir::InputReport {
+                event_time: Some(300_000_000),
+                touch: Some(fir::TouchInputReport {
+                    contacts: Some(vec![fir::ContactInputReport {
+                        contact_id: Some(1),
+                        position_x: Some(640),
+                        position_y: Some(480),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            reader_control.send_on_input_reports(vec![direct_report], 1).unwrap();
+            ack_rx.next().await.unwrap();
+
+            let events_from_direct = read_uapi_events(&shared_file, &current_task);
+            assert!(events_from_direct.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_X as u16
+                    && e.value == 640
+            }));
+
+            {
+                let open_files = direct_input.device(direct_dev_id).unwrap().open_files;
+                let open_files_guard = open_files.lock();
+                let dev_total = open_files_guard
+                    .device_inspect_status()
+                    .expect("device_inspect_status should be attached")
+                    .total_uapi_events_generated_count
+                    .load(Ordering::Relaxed);
+                let file_total: u64 = open_files_guard
+                    .iter()
+                    .filter_map(|f| f.upgrade())
+                    .map(|f| {
+                        f.inspect_status
+                            .as_ref()
+                            .unwrap()
+                            .uapi_events_generated_count
+                            .load(Ordering::Relaxed)
+                    })
+                    .sum();
+                assert_eq!(dev_total, file_total);
+                assert!(dev_total > 0);
+            }
+
+            drop(reader_control);
+            drop(_device_server_task);
+            shutdown_test_relay_and_direct_input(relay_env, registry, direct_input).await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_drop_relay_then_direct_input_manager_cleans_up_shared_source_devices() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            let shared = direct_input.shared_source_devices();
+
+            let relay_env = start_test_relay_with_device_listener(
+                &kernel,
+                Some(direct_input.clone()),
+                1080,
+                2400,
+            )
+            .await;
+
+            const SOURCE_RELAY_AND_DIRECT: u32 = 71;
+            const SOURCE_RELAY_ONLY: u32 = 72;
+
+            for source_id in [SOURCE_RELAY_AND_DIRECT, SOURCE_RELAY_ONLY] {
+                relay_env
+                    .device_listener_proxy
+                    .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                        device_id: Some(source_id),
+                        action: Some(fidl_fuchsia_ui_input::Action::Added),
+                        descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                            touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                    .expect("send OnDeviceChanged(Added)");
+            }
+            while relay_env.relay_handle.num_devices() != 2 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+
+            // Register a correlated direct device for SOURCE_RELAY_AND_DIRECT and keep its server
+            // end alive so it does not disconnect via PEER_CLOSED.
+            let (device_proxy, _device_server) =
+                fidl::endpoints::create_proxy::<fir::InputDeviceMarker>();
+            direct_input
+                .add_device_with_descriptor_and_options(
+                    device_proxy,
+                    make_direct_touch_descriptor(),
+                    crate::direct_input::DirectInputDeviceOptions {
+                        source_device_id: Some(SOURCE_RELAY_AND_DIRECT),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("add correlated direct device");
+
+            assert!(shared.relay_active(SOURCE_RELAY_AND_DIRECT));
+            assert_eq!(shared.direct_count(SOURCE_RELAY_AND_DIRECT), 1);
+            assert!(shared.relay_active(SOURCE_RELAY_ONLY));
+            assert_eq!(shared.direct_count(SOURCE_RELAY_ONLY), 0);
+
+            // Drop all relay streams/channels without sending OnDeviceChanged(Removed) so the
+            // relay loop terminates and drops `InputEventsRelay`.
+            drop(relay_env);
+
+            while shared.contains(SOURCE_RELAY_ONLY) || shared.relay_active(SOURCE_RELAY_AND_DIRECT)
+            {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+
+            // SOURCE_RELAY_ONLY must be evicted, while SOURCE_RELAY_AND_DIRECT stays alive with
+            // `direct_count == 1` until `DirectInputManager` drops.
+            assert!(!shared.contains(SOURCE_RELAY_ONLY));
+            assert!(shared.contains(SOURCE_RELAY_AND_DIRECT));
+            assert!(!shared.relay_active(SOURCE_RELAY_AND_DIRECT));
+            assert_eq!(shared.direct_count(SOURCE_RELAY_AND_DIRECT), 1);
+
+            // Drop `DirectInputManager` while `_device_server` is still open.
+            drop(direct_input);
+            assert!(!shared.contains(SOURCE_RELAY_AND_DIRECT));
+            assert_eq!(shared.len(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_drop_direct_input_manager_then_relay_cleans_up_shared_source_devices() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            direct_input.set_ownership_active(true);
+            let shared = direct_input.shared_source_devices();
+
+            let (mut relay, _relay_handle) = new_input_relay();
+            relay.shared_source_devices = Some(shared.clone());
+
+            const SOURCE_ID: u32 = 81;
+            register_and_add_device(
+                &current_task,
+                &mut relay,
+                SOURCE_ID,
+                fidl_fuchsia_ui_input::DeviceDescriptor {
+                    touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                    ..Default::default()
+                },
+                1080,
+                2400,
+            )
+            .expect("register relay device");
+
+            let (device_client, reader_rx, mut ack_rx, _device_server_task) =
+                spawn_mock_direct_input_device(make_direct_touch_descriptor());
+            direct_input
+                .add_device_with_descriptor_and_options(
+                    device_client.into_proxy(),
+                    make_direct_touch_descriptor(),
+                    crate::direct_input::DirectInputDeviceOptions {
+                        source_device_id: Some(SOURCE_ID),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("add correlated direct device");
+
+            assert!(shared.relay_active(SOURCE_ID));
+            assert_eq!(shared.direct_count(SOURCE_ID), 1);
+
+            let shared_file =
+                open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+            let reader_control = reader_rx.await.unwrap();
+            let touch_down = fir::InputReport {
+                event_time: Some(100_000_000),
+                touch: Some(fir::TouchInputReport {
+                    contacts: Some(vec![fir::ContactInputReport {
+                        contact_id: Some(1),
+                        position_x: Some(300),
+                        position_y: Some(400),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            reader_control.send_on_input_reports(vec![touch_down], 1).unwrap();
+            ack_rx.next().await.unwrap();
+
+            let touch_events = read_uapi_events(&shared_file, &current_task);
+            assert!(touch_events.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::BTN_TOUCH as u16 && e.value == 1
+            }));
+
+            // Drop `DirectInputManager` first while `InputEventsRelay` and `_device_server_task`
+            // are still alive; `Drop` must flush contact releases to `shared_file`.
+            drop(direct_input);
+            let drop_releases = read_uapi_events(&shared_file, &current_task);
+            assert!(drop_releases.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_TRACKING_ID as u16
+                    && e.value == -1
+            }));
+            assert!(drop_releases.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::BTN_TOUCH as u16 && e.value == 0
+            }));
+            assert!(shared.contains(SOURCE_ID));
+            assert!(shared.relay_active(SOURCE_ID));
+            assert_eq!(shared.direct_count(SOURCE_ID), 0);
+
+            // Dropping `DirectInputManager` must also clear `direct_ownership_active` so
+            // subsequent relay events resume delivering to `shared_file`.
+            relay.process_touch_event(
+                vec![make_touch_event_with_phase_device_id_position(
+                    EventPhase::Add,
+                    2,
+                    SOURCE_ID,
+                    500.0,
+                    600.0,
+                )],
+                1,
+            );
+            let resumed_relay_events = read_uapi_events(&shared_file, &current_task);
+            assert!(resumed_relay_events.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_X as u16
+                    && e.value == 500
+            }));
+
+            // Drop `InputEventsRelay` without removing SOURCE_ID explicitly.
+            drop(relay);
+            assert!(!shared.contains(SOURCE_ID));
+            assert_eq!(shared.len(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_correlated_synthetic_touch_suppresses_unadvertised_axes_and_capabilities() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+
+            let relay_env = start_test_relay_with_device_listener(
+                &kernel,
+                Some(direct_input.clone()),
+                1080,
+                2400,
+            )
+            .await;
+
+            const SOURCE_ID: u32 = 91;
+
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("send OnDeviceChanged(Added)");
+
+            while relay_env.relay_handle.num_devices() != 1 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+
+            let composite_descriptor = fir::DeviceDescriptor {
+                device_information: Some(fir::DeviceInformation {
+                    vendor_id: Some(0x18d1),
+                    product_id: Some(0xabcd),
+                    version: Some(1),
+                    product_name: Some("Synthetic Composite Touch".to_string()),
+                    ..Default::default()
+                }),
+                touch: Some(fir::TouchDescriptor {
+                    input: Some(fir::TouchInputDescriptor {
+                        contacts: Some(vec![fir::ContactInputDescriptor {
+                            position_x: Some(fir::Axis {
+                                range: fir::Range { min: 0, max: 1080 },
+                                unit: fir::Unit { type_: fir::UnitType::Meters, exponent: -3 },
+                            }),
+                            position_y: Some(fir::Axis {
+                                range: fir::Range { min: 0, max: 2400 },
+                                unit: fir::Unit { type_: fir::UnitType::Meters, exponent: -3 },
+                            }),
+                            pressure: Some(fir::Axis {
+                                range: fir::Range { min: 0, max: 100 },
+                                unit: fir::Unit { type_: fir::UnitType::None, exponent: 0 },
+                            }),
+                            contact_width: Some(fir::Axis {
+                                range: fir::Range { min: 0, max: 100 },
+                                unit: fir::Unit { type_: fir::UnitType::None, exponent: 0 },
+                            }),
+                            contact_height: Some(fir::Axis {
+                                range: fir::Range { min: 0, max: 100 },
+                                unit: fir::Unit { type_: fir::UnitType::None, exponent: 0 },
+                            }),
+                            ..Default::default()
+                        }]),
+                        max_contacts: Some(20),
+                        touch_type: Some(fir::TouchType::Touchscreen),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                mouse: Some(fir::MouseDescriptor::default()),
+                keyboard: Some(fir::KeyboardDescriptor::default()),
+                ..Default::default()
+            };
+
+            let registry = crate::InputDeviceRegistry::new(direct_input.clone());
+            let (device_client, reader_rx, mut ack_rx, device_server_task) =
+                spawn_mock_direct_input_device(composite_descriptor);
+
+            let device_id = registry
+                .register_synthetic_device(device_client, Some(SOURCE_ID), None, None)
+                .await
+                .expect("register correlated synthetic device");
+            assert_eq!(
+                direct_input.device(device_id).unwrap().converter.lock().touch.max_slots(),
+                starnix_modules_input_report_event_conversion::RELAY_MAX_TOUCH_SLOTS
+            );
+
+            let shared_file =
+                open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+
+            direct_input.set_ownership_active(true);
+            let reader_control = reader_rx.await.unwrap();
+
+            let contacts = (1..=10)
+                .map(|id| fir::ContactInputReport {
+                    contact_id: Some(id),
+                    position_x: Some(id as i64 * 50),
+                    position_y: Some(id as i64 * 100),
+                    pressure: Some(42),
+                    contact_width: Some(20),
+                    contact_height: Some(30),
+                    ..Default::default()
+                })
+                .collect();
+            let direct_report = fir::InputReport {
+                event_time: Some(200_000_000),
+                touch: Some(fir::TouchInputReport {
+                    contacts: Some(contacts),
+                    ..Default::default()
+                }),
+                mouse: Some(fir::MouseInputReport {
+                    movement_x: Some(15),
+                    pressed_buttons: Some(vec![1]),
+                    ..Default::default()
+                }),
+                keyboard: Some(fir::KeyboardInputReport {
+                    pressed_keys3: Some(vec![fidl_fuchsia_input::Key::A]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            reader_control.send_on_input_reports(vec![direct_report], 1).unwrap();
+            ack_rx.next().await.unwrap();
+
+            let events = read_uapi_events(&shared_file, &current_task);
+            assert!(events.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16 && e.code == uapi::ABS_MT_POSITION_X as u16
+            }));
+            assert!(events.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::BTN_TOUCH as u16 && e.value == 1
+            }));
+            assert!(!events.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && matches!(
+                        e.code as u32,
+                        uapi::ABS_MT_PRESSURE | uapi::ABS_MT_TOUCH_MAJOR | uapi::ABS_MT_TOUCH_MINOR
+                    )
+            }));
+            // FIDL `TOUCH_MAX_CONTACTS` is 10, so all 10 contacts map to slots `0..=9` while
+            // `max_slots()` is clamped to `RELAY_MAX_TOUCH_SLOTS` (11, `0..=10`).
+            let slots: Vec<i32> = events
+                .iter()
+                .filter(|e| e.type_ == uapi::EV_ABS as u16 && e.code == uapi::ABS_MT_SLOT as u16)
+                .map(|e| e.value)
+                .collect();
+            assert_eq!(slots, (0..10).collect::<Vec<_>>());
+            assert!(!events.iter().any(|e| e.type_ == uapi::EV_REL as u16));
+            assert!(!events.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16
+                    && matches!(e.code as u32, uapi::KEY_A | uapi::BTN_LEFT)
+            }));
+
+            drop(reader_control);
+            drop(device_server_task);
+            shutdown_test_relay_and_direct_input(relay_env, registry, direct_input).await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_deduplicate_synthetic_mouse_and_ownership_handoff() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            assert!(!direct_input.is_ownership_active());
+
+            let mut relay_env = start_test_relay_with_device_listener(
+                &kernel,
+                Some(direct_input.clone()),
+                1080,
+                2400,
+            )
+            .await;
+
+            const SOURCE_ID: u32 = 77;
+
+            // 1. Relay adds mouse device via DeviceListener.
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        mouse: Some(fidl_fuchsia_ui_input::MouseDescriptor::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("send OnDeviceChanged(Added)");
+
+            while relay_env.relay_handle.num_devices() != 1 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+            assert_eq!(list_all_input_char_minors(&kernel), vec![crate::RELAY_MINOR_RANGE.start]);
+
+            // 2. DirectInputManager registers correlated mouse with `source_device_id`.
+            let registry = crate::InputDeviceRegistry::new(direct_input.clone());
+            let (device_client, reader_rx, mut ack_rx, _device_server_task) =
+                spawn_mock_direct_input_device(make_direct_mouse_descriptor());
+            registry
+                .register_synthetic_device(device_client, Some(SOURCE_ID), None, None)
+                .await
+                .expect("register synthetic mouse");
+            assert_eq!(list_all_input_char_minors(&kernel), vec![crate::RELAY_MINOR_RANGE.start]);
+
+            let shared_file =
+                open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+
+            // 3. UI owns input: MouseSourceV2 delivers BTN_LEFT press to `shared_file`.
+            let ui_mouse_press = fuipointer::MouseEvent {
+                timestamp: Some(10_000_000),
+                pointer_sample: Some(fuipointer::MousePointerSample {
+                    device_id: Some(SOURCE_ID),
+                    pressed_buttons: Some(vec![1]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            answer_next_mouse_watch_request(&mut relay_env.mouse_stream, vec![ui_mouse_press])
+                .await;
+
+            let ui_events = read_uapi_events(&shared_file, &current_task);
+            assert!(ui_events.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::BTN_LEFT as u16 && e.value == 1
+            }));
+
+            // 4. Direct ownership resumes: stale UI BTN_LEFT release flushes synchronously before
+            // direct mouse events; extended buttons (6, 7, 8) are suppressed while BTN_LEFT and
+            // REL_X are delivered.
+            direct_input.set_ownership_active(true);
+            let reader_control = reader_rx.await.unwrap();
+
+            let direct_mouse_report = fir::InputReport {
+                event_time: Some(20_000_000),
+                mouse: Some(fir::MouseInputReport {
+                    movement_x: Some(12),
+                    pressed_buttons: Some(vec![1, 6, 7, 8]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            reader_control.send_on_input_reports(vec![direct_mouse_report], 1).unwrap();
+            ack_rx.next().await.unwrap();
+
+            let direct_events = read_uapi_events(&shared_file, &current_task);
+            let release_left_pos = direct_events
+                .iter()
+                .position(|e| {
+                    e.type_ == uapi::EV_KEY as u16
+                        && e.code == uapi::BTN_LEFT as u16
+                        && e.value == 0
+                })
+                .expect("stale relay BTN_LEFT must be released on resume");
+            let press_left_pos = direct_events
+                .iter()
+                .position(|e| {
+                    e.type_ == uapi::EV_KEY as u16
+                        && e.code == uapi::BTN_LEFT as u16
+                        && e.value == 1
+                })
+                .expect("direct BTN_LEFT press must be delivered");
+            assert!(release_left_pos < press_left_pos);
+            assert!(direct_events.iter().any(|e| {
+                e.type_ == uapi::EV_REL as u16 && e.code == uapi::REL_X as u16 && e.value == 12
+            }));
+            assert!(!direct_events.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16
+                    && matches!(e.code as u32, uapi::BTN_FORWARD | uapi::BTN_BACK | uapi::BTN_TASK)
+            }));
+
+            // Suppressed UI mouse events while direct ownership is active must emit nothing.
+            let suppressed_ui_mouse = fuipointer::MouseEvent {
+                timestamp: Some(30_000_000),
+                pointer_sample: Some(fuipointer::MousePointerSample {
+                    device_id: Some(SOURCE_ID),
+                    relative_motion: Some([25.0, 0.0]),
+                    pressed_buttons: Some(vec![]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            answer_next_mouse_watch_request(&mut relay_env.mouse_stream, vec![suppressed_ui_mouse])
+                .await;
+            assert!(read_uapi_events(&shared_file, &current_task).is_empty());
+
+            // 5. `pause()` flushes direct BTN_LEFT release.
+            direct_input.pause();
+            let pause_releases = read_uapi_events(&shared_file, &current_task);
+            assert!(pause_releases.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::BTN_LEFT as u16 && e.value == 0
+            }));
+
+            drop(reader_control);
+            drop(_device_server_task);
+            shutdown_test_relay_and_direct_input(relay_env, registry, direct_input).await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_shared_source_devices_race_suppression_and_reverse_generation_ordering() {
+        let shared = Arc::new(SharedSourceDevices::default());
+        const SOURCE_ID: u32 = 303;
+        let relay_lease = shared.acquire_for_relay(SOURCE_ID);
+
+        let dispatch_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // 1. When direct ownership is inactive, `sync_and_dispatch_if_relay_active` updates
+        // `relay_state` and executes `dispatch()`.
+        let count_clone = dispatch_count.clone();
+        assert!(relay_lease.sync_and_dispatch_if_relay_active(
+            0,
+            |state| {
+                state.touch_slots.insert(0);
+            },
+            move || {
+                count_clone.fetch_add(1, Ordering::Relaxed);
+            },
+        ));
+        assert_eq!(dispatch_count.load(Ordering::Relaxed), 1);
+
+        // 2. Once `begin_direct_ownership_and_flush_releases(1)` runs, `relay_state` is drained
+        // and any racing `sync_and_dispatch_if_relay_active` returns `false` without dispatching.
+        let flushed_events = Arc::new(starnix_sync::Mutex::new(Vec::new()));
+        let flushed_clone = flushed_events.clone();
+        relay_lease.open_files().lock().set_on_dispatch_hook(move |events| {
+            flushed_clone.lock().extend_from_slice(events);
+        });
+        shared.begin_direct_ownership_and_flush_releases(1);
+        assert!(flushed_events.lock().iter().any(|e| {
+            e.type_ == uapi::EV_ABS as u16
+                && e.code == uapi::ABS_MT_TRACKING_ID as u16
+                && e.value == -1
+        }));
+        flushed_events.lock().clear();
+
+        let count_clone = dispatch_count.clone();
+        assert!(!relay_lease.sync_and_dispatch_if_relay_active(
+            0,
+            |state| {
+                state.touch_slots.insert(1);
+            },
+            move || {
+                count_clone.fetch_add(1, Ordering::Relaxed);
+            },
+        ));
+        assert_eq!(dispatch_count.load(Ordering::Relaxed), 1);
+
+        // `flush_pending_releases_for_generation(1)` sees `flushed_generation >= 1` and flushes nothing.
+        relay_lease.flush_pending_releases_for_generation(1);
+        assert!(flushed_events.lock().is_empty());
+        assert!(shared.relay_state(SOURCE_ID).unwrap().is_empty());
+
+        // 3. Return to relay ownership and test reverse generation ordering:
+        // `flush_pending_releases_for_generation(2)` dispatches while holding
+        // `DirectInputSharedSourceDevicesLock`, so a concurrent
+        // `begin_direct_ownership_and_flush_releases(2)` blocks until dispatch completes and
+        // does not double-flush.
+        shared.set_direct_ownership_active(false);
+        let count_clone = dispatch_count.clone();
+        assert!(relay_lease.sync_and_dispatch_if_relay_active(
+            1,
+            |state| {
+                state.mouse_buttons.insert(uapi::BTN_LEFT as u16);
+            },
+            move || {
+                count_clone.fetch_add(1, Ordering::Relaxed);
+            },
+        ));
+        assert_eq!(dispatch_count.load(Ordering::Relaxed), 2);
+
+        let (hook_entered_tx, hook_entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (helper_ready_tx, helper_ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let helper_completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let helper_completed_clone = helper_completed.clone();
+        let shared_for_helper = shared.clone();
+        let helper = std::thread::spawn(move || {
+            hook_entered_rx.recv().expect("receive dispatch hook signal");
+            helper_ready_tx.send(()).expect("signal helper ready");
+            shared_for_helper.begin_direct_ownership_and_flush_releases(2);
+            helper_completed_clone.store(true, Ordering::SeqCst);
+        });
+
+        let mut hook_entered_tx = Some(hook_entered_tx);
+        let mut helper_ready_rx = Some(helper_ready_rx);
+        let flushed_clone = flushed_events.clone();
+        let helper_completed_check = helper_completed.clone();
+        relay_lease.open_files().lock().set_on_dispatch_hook(move |events| {
+            flushed_clone.lock().extend_from_slice(events);
+            if let (Some(tx), Some(rx)) = (hook_entered_tx.take(), helper_ready_rx.take()) {
+                tx.send(()).expect("signal helper thread");
+                rx.recv().expect("wait for helper to enter begin_direct_ownership");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                assert!(
+                    !helper_completed_check.load(Ordering::SeqCst),
+                    "begin_direct_ownership_and_flush_releases(2) must block until flush_pending_releases_for_generation(2) finishes dispatch"
+                );
+            }
+        });
+
+        relay_lease.flush_pending_releases_for_generation(2);
+        helper.join().expect("helper thread must finish");
+        assert!(helper_completed.load(Ordering::SeqCst));
+        assert_eq!(
+            flushed_events
+                .lock()
+                .iter()
+                .filter(|e| {
+                    e.type_ == uapi::EV_KEY as u16
+                        && e.code == uapi::BTN_LEFT as u16
+                        && e.value == 0
+                })
+                .count(),
+            1,
+            "BTN_LEFT release must be flushed exactly once without double-flushing"
+        );
+    }
+
+    #[::fuchsia::test]
+    async fn test_relay_remove_and_readd_while_direct_active_resets_and_buffers_events() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            let shared = direct_input.shared_source_devices();
+
+            let relay_env = start_test_relay_with_device_listener(
+                &kernel,
+                Some(direct_input.clone()),
+                1080,
+                2400,
+            )
+            .await;
+
+            const SOURCE_ID: u32 = 88;
+
+            // 1. Add relay device and correlated direct device, then open initial relay node.
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("send initial OnDeviceChanged(Added)");
+            while relay_env.relay_handle.num_devices() != 1 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+
+            let registry = crate::InputDeviceRegistry::new(direct_input.clone());
+            let (device_client, reader_rx, mut ack_rx, device_server_task) =
+                spawn_mock_direct_input_device(make_direct_touch_descriptor());
+            let direct_dev_id = registry
+                .register_synthetic_device(device_client, Some(SOURCE_ID), None, None)
+                .await
+                .expect("register correlated direct device");
+            let shared_open_files = direct_input.device(direct_dev_id).unwrap().open_files;
+
+            let initial_file =
+                open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+            {
+                let guard = shared_open_files.lock();
+                assert_eq!(guard.files.len(), 1);
+                assert!(guard.has_been_opened);
+                assert!(guard.device_inspect_status.is_some());
+            }
+
+            // 2. Remove relay device while direct device still holds `SharedDirectLease`.
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Removed),
+                    ..Default::default()
+                })
+                .expect("send OnDeviceChanged(Removed)");
+            while relay_env.relay_handle.num_devices() != 0 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+            assert!(shared.contains(SOURCE_ID));
+            assert!(!shared.relay_active(SOURCE_ID));
+            assert_eq!(shared.direct_count(SOURCE_ID), 1);
+            {
+                let guard = shared_open_files.lock();
+                assert!(guard.files.is_empty(), "stale Weak<InputFile> refs must be cleared");
+                assert!(!guard.has_been_opened, "has_been_opened must reset to false");
+                assert!(guard.device_inspect_status.is_none());
+            }
+
+            // 3. Dispatch direct events before relay re-adds the device: they must buffer in
+            // `buffered_events` rather than going to the old closed node or being dropped.
+            direct_input.set_ownership_active(true);
+            let reader_control = reader_rx.await.unwrap();
+            let pre_readd_report = fir::InputReport {
+                event_time: Some(150_000_000),
+                touch: Some(fir::TouchInputReport {
+                    contacts: Some(vec![fir::ContactInputReport {
+                        contact_id: Some(1),
+                        position_x: Some(432),
+                        position_y: Some(876),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            reader_control.send_on_input_reports(vec![pre_readd_report], 1).unwrap();
+            ack_rx.next().await.unwrap();
+
+            assert!(read_uapi_events(&initial_file, &current_task).is_empty());
+            let buffered_count = {
+                let guard = shared_open_files.lock();
+                assert!(
+                    !guard.buffered_events.is_empty(),
+                    "pre-open events before re-add must be buffered"
+                );
+                guard.buffered_events.len() as u64
+            };
+
+            // 4. Re-add the relay device: `register_and_add_device()` backfills `buffered_events`
+            // into the new `InputDeviceStatus` and opening the new node delivers them.
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("send re-add OnDeviceChanged(Added)");
+            while relay_env.relay_handle.num_devices() != 1 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+            {
+                let guard = shared_open_files.lock();
+                let status = guard
+                    .device_inspect_status()
+                    .expect("new InputDeviceStatus must be attached after re-add");
+                assert_eq!(
+                    status.total_uapi_events_generated_count.load(Ordering::Relaxed),
+                    buffered_count
+                );
+            }
+
+            let readded_file =
+                open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+            let delivered = read_uapi_events(&readded_file, &current_task);
+            assert!(delivered.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_X as u16
+                    && e.value == 432
+            }));
+            assert!(delivered.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_POSITION_Y as u16
+                    && e.value == 876
+            }));
+
+            drop(reader_control);
+            drop(device_server_task);
+            shutdown_test_relay_and_direct_input(relay_env, registry, direct_input).await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_relay_remove_while_direct_active_clears_buffered_events_and_relay_state() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            let shared = direct_input.shared_source_devices();
+
+            let mut relay_env = start_test_relay_with_device_listener(
+                &kernel,
+                Some(direct_input.clone()),
+                1080,
+                2400,
+            )
+            .await;
+
+            const SOURCE_ID: u32 = 89;
+
+            // 1. Add relay mouse device and correlated direct device, keeping the initial relay
+            // node unopened so UI events buffer in `buffered_events` while populating
+            // `relay_state`.
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        mouse: Some(fidl_fuchsia_ui_input::MouseDescriptor::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("send initial OnDeviceChanged(Added)");
+            while relay_env.relay_handle.num_devices() != 1 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+
+            let registry = crate::InputDeviceRegistry::new(direct_input.clone());
+            let (device_client, _reader_rx, _ack_rx, device_server_task) =
+                spawn_mock_direct_input_device(make_direct_mouse_descriptor());
+            let direct_dev_id = registry
+                .register_synthetic_device(device_client, Some(SOURCE_ID), None, None)
+                .await
+                .expect("register correlated direct device");
+            let shared_open_files = direct_input.device(direct_dev_id).unwrap().open_files;
+
+            let ui_mouse_press = fuipointer::MouseEvent {
+                timestamp: Some(10_000_000),
+                pointer_sample: Some(fuipointer::MousePointerSample {
+                    device_id: Some(SOURCE_ID),
+                    pressed_buttons: Some(vec![1]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            answer_next_mouse_watch_request(&mut relay_env.mouse_stream, vec![ui_mouse_press])
+                .await;
+
+            assert!(
+                !shared_open_files.lock().buffered_events.is_empty(),
+                "unopened relay node must buffer UI mouse press in buffered_events"
+            );
+            assert!(
+                !shared.relay_state(SOURCE_ID).unwrap().is_empty(),
+                "UI mouse press must populate shared relay_state"
+            );
+
+            // 2. Remove relay device while direct device still holds `SharedDirectLease`:
+            // `release_from_relay()` must clear both `buffered_events` and `relay_state`.
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Removed),
+                    ..Default::default()
+                })
+                .expect("send OnDeviceChanged(Removed)");
+            while relay_env.relay_handle.num_devices() != 0 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+            assert!(shared.contains(SOURCE_ID));
+            assert!(!shared.relay_active(SOURCE_ID));
+            assert_eq!(shared.direct_count(SOURCE_ID), 1);
+            assert!(
+                shared.relay_state(SOURCE_ID).unwrap().is_empty(),
+                "release_from_relay() must clear relay_state"
+            );
+            assert!(
+                shared_open_files.lock().buffered_events.is_empty(),
+                "reset_for_relay_removal() must clear pre-removal buffered_events"
+            );
+
+            // 3. Re-add the relay device, open the new node, and resume direct ownership: neither
+            // pre-removal buffered events nor stale relay release events may be delivered.
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        mouse: Some(fidl_fuchsia_ui_input::MouseDescriptor::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("send re-add OnDeviceChanged(Added)");
+            while relay_env.relay_handle.num_devices() != 1 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+
+            let readded_file =
+                open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+            assert!(
+                read_uapi_events(&readded_file, &current_task).is_empty(),
+                "pre-removal buffered events must not be delivered after re-add"
+            );
+
+            direct_input.set_ownership_active(true);
+            assert!(
+                read_uapi_events(&readded_file, &current_task).is_empty(),
+                "stale relay release events must not be delivered on resume after removal"
+            );
+
+            drop(device_server_task);
+            shutdown_test_relay_and_direct_input(relay_env, registry, direct_input).await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_correlated_media_and_touch_buttons_flushed_on_resume_without_double_flush() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+
+            let mut relay_env = start_test_relay_with_device_listener(
+                &kernel,
+                Some(direct_input.clone()),
+                1080,
+                2400,
+            )
+            .await;
+
+            const TOUCH_SOURCE_ID: u32 = 111;
+            const KB_SOURCE_ID: u32 = 112;
+
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(TOUCH_SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("add touch device");
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(KB_SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        keyboard: Some(fidl_fuchsia_ui_input::KeyboardDescriptor::default()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("add keyboard device");
+
+            while relay_env.relay_handle.num_devices() != 2 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+
+            let registry = crate::InputDeviceRegistry::new(direct_input.clone());
+            let (touch_client, _touch_reader_rx, _touch_ack_rx, touch_server_task) =
+                spawn_mock_direct_input_device(make_direct_touch_descriptor());
+            let (kb_client, _kb_reader_rx, _kb_ack_rx, kb_server_task) =
+                spawn_mock_direct_input_device(make_direct_keyboard_descriptor());
+
+            registry
+                .register_synthetic_device(touch_client, Some(TOUCH_SOURCE_ID), None, None)
+                .await
+                .expect("register correlated touch");
+            registry
+                .register_synthetic_device(kb_client, Some(KB_SOURCE_ID), None, None)
+                .await
+                .expect("register correlated keyboard");
+
+            let touch_file = open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+            let kb_file =
+                open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start + 1);
+
+            // Press media button (KEY_POWER) and touch button (TouchButton::Palm -> KEY_SLEEP)
+            // while UI owns input.
+            relay_env
+                .media_buttons_listener
+                .on_event(MediaButtonsEvent {
+                    power: Some(true),
+                    device_id: Some(KB_SOURCE_ID),
+                    ..Default::default()
+                })
+                .await
+                .expect("send media button press");
+            relay_env
+                .touch_buttons_listener
+                .on_event(TouchButtonsEvent {
+                    pressed_buttons: Some(vec![TouchButton::Palm]),
+                    device_info: Some(TouchDeviceInfo {
+                        id: Some(TOUCH_SOURCE_ID),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .await
+                .expect("send touch button press");
+
+            let kb_press = read_uapi_events(&kb_file, &current_task);
+            assert!(kb_press.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::KEY_POWER as u16 && e.value == 1
+            }));
+            let touch_press = read_uapi_events(&touch_file, &current_task);
+            assert!(touch_press.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::KEY_SLEEP as u16 && e.value == 1
+            }));
+
+            // Synchronous handoff on `DirectInputManager::resume()` must flush KEY_POWER = 0 and
+            // KEY_SLEEP = 0 immediately.
+            direct_input.set_ownership_active(true);
+
+            let kb_resume_releases = read_uapi_events(&kb_file, &current_task);
+            assert_eq!(
+                kb_resume_releases
+                    .iter()
+                    .filter(|e| {
+                        e.type_ == uapi::EV_KEY as u16
+                            && e.code == uapi::KEY_POWER as u16
+                            && e.value == 0
+                    })
+                    .count(),
+                1,
+                "KEY_POWER release must be flushed synchronously on resume"
+            );
+            let touch_resume_releases = read_uapi_events(&touch_file, &current_task);
+            assert_eq!(
+                touch_resume_releases
+                    .iter()
+                    .filter(|e| {
+                        e.type_ == uapi::EV_KEY as u16
+                            && e.code == uapi::KEY_SLEEP as u16
+                            && e.value == 0
+                    })
+                    .count(),
+                1,
+                "KEY_SLEEP release must be flushed synchronously on resume"
+            );
+
+            // Trigger `flush_all_releases` in `run_relays` via a follow-up UI touch event; must
+            // NOT double-flush KEY_POWER = 0 or KEY_SLEEP = 0.
+            answer_next_touch_watch_request(
+                &mut relay_env.touch_source_stream,
+                vec![make_empty_touch_event(TOUCH_SOURCE_ID)],
+            )
+            .await;
+            assert!(read_uapi_events(&kb_file, &current_task).is_empty());
+            assert!(read_uapi_events(&touch_file, &current_task).is_empty());
+
+            drop(touch_server_task);
+            drop(kb_server_task);
+            shutdown_test_relay_and_direct_input(relay_env, registry, direct_input).await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_deduplicate_synthetic_consumer_control_and_media_buttons_handoff() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+
+            let relay_env = start_test_relay_with_device_listener(
+                &kernel,
+                Some(direct_input.clone()),
+                1080,
+                2400,
+            )
+            .await;
+
+            const SOURCE_ID: u32 = 67;
+
+            // 1. Relay adds a consumer-control-only device (`keyboard: None`).
+            relay_env
+                .device_listener_proxy
+                .on_device_changed(&fidl_fuchsia_ui_input::DeviceEvent {
+                    device_id: Some(SOURCE_ID),
+                    action: Some(fidl_fuchsia_ui_input::Action::Added),
+                    descriptor: Some(fidl_fuchsia_ui_input::DeviceDescriptor {
+                        consumer_control: Some(
+                            fidl_fuchsia_ui_input::ConsumerControlDescriptor::default(),
+                        ),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .expect("send OnDeviceChanged(Added)");
+
+            while relay_env.relay_handle.num_devices() != 1 {
+                fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(1),
+                ))
+                .await;
+            }
+            assert_eq!(list_all_input_char_minors(&kernel), vec![crate::RELAY_MINOR_RANGE.start]);
+
+            // 2. Register correlated synthetic consumer-control device in DirectInputManager.
+            let registry = crate::InputDeviceRegistry::new(direct_input.clone());
+            let (device_client, reader_rx, mut ack_rx, _device_server_task) =
+                spawn_mock_direct_input_device(make_direct_consumer_control_descriptor());
+            registry
+                .register_synthetic_device(device_client, Some(SOURCE_ID), None, None)
+                .await
+                .expect("register synthetic consumer control");
+            assert_eq!(list_all_input_char_minors(&kernel), vec![crate::RELAY_MINOR_RANGE.start]);
+
+            let shared_file =
+                open_input_event_device(&current_task, crate::RELAY_MINOR_RANGE.start);
+
+            // 3. UI owns input: MediaButtonsListener delivers KEY_VOLUMEUP press to `shared_file`.
+            relay_env
+                .media_buttons_listener
+                .on_event(MediaButtonsEvent {
+                    volume_up: Some(true),
+                    device_id: Some(SOURCE_ID),
+                    ..Default::default()
+                })
+                .await
+                .expect("send media volume_up");
+            let ui_events = read_uapi_events(&shared_file, &current_task);
+            assert!(ui_events.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16
+                    && e.code == uapi::KEY_VOLUMEUP as u16
+                    && e.value == 1
+            }));
+
+            // 4. Starnix takes direct ownership: synchronous handoff flushes KEY_VOLUMEUP = 0,
+            // direct ConsumerControlInputReport delivers KEY_POWER while suppressing KEY_MICMUTE,
+            // and subsequent MediaButtonsListener events are suppressed.
+            direct_input.set_ownership_active(true);
+            let resume_releases = read_uapi_events(&shared_file, &current_task);
+            assert!(resume_releases.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16
+                    && e.code == uapi::KEY_VOLUMEUP as u16
+                    && e.value == 0
+            }));
+
+            let reader_control = reader_rx.await.unwrap();
+            let direct_report = fir::InputReport {
+                event_time: Some(20_000_000),
+                consumer_control: Some(fir::ConsumerControlInputReport {
+                    pressed_buttons: Some(vec![
+                        fir::ConsumerControlButton::Power,
+                        fir::ConsumerControlButton::MicMute,
+                    ]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            reader_control.send_on_input_reports(vec![direct_report], 1).unwrap();
+            ack_rx.next().await.unwrap();
+
+            let direct_events = read_uapi_events(&shared_file, &current_task);
+            assert!(direct_events.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::KEY_POWER as u16 && e.value == 1
+            }));
+            assert!(!direct_events.iter().any(|e| e.code == uapi::KEY_MICMUTE as u16));
+
+            relay_env
+                .media_buttons_listener
+                .on_event(MediaButtonsEvent {
+                    volume_down: Some(true),
+                    device_id: Some(SOURCE_ID),
+                    ..Default::default()
+                })
+                .await
+                .expect("send suppressed media volume_down");
+            assert!(read_uapi_events(&shared_file, &current_task).is_empty());
+
+            // 5. Return ownership to UI: `pause()` flushes direct KEY_POWER = 0 and subsequent
+            // MediaButtonsListener events deliver KEY_VOLUMEDOWN = 1 again.
+            direct_input.pause();
+            let pause_releases = read_uapi_events(&shared_file, &current_task);
+            assert!(pause_releases.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::KEY_POWER as u16 && e.value == 0
+            }));
+
+            relay_env
+                .media_buttons_listener
+                .on_event(MediaButtonsEvent {
+                    volume_down: Some(true),
+                    device_id: Some(SOURCE_ID),
+                    ..Default::default()
+                })
+                .await
+                .expect("send resumed media volume_down");
+            let resumed_ui_events = read_uapi_events(&shared_file, &current_task);
+            assert!(resumed_ui_events.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16
+                    && e.code == uapi::KEY_VOLUMEDOWN as u16
+                    && e.value == 1
+            }));
+
+            drop(reader_control);
+            drop(_device_server_task);
+            shutdown_test_relay_and_direct_input(relay_env, registry, direct_input).await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_racing_media_and_touch_button_events_suppressed_when_direct_active() {
+        spawn_kernel_and_run(async move |current_task| {
+            let shared = Arc::new(SharedSourceDevices::default());
+            const TOUCH_SOURCE_ID: u32 = 201;
+            const KB_SOURCE_ID: u32 = 202;
+
+            let (mut relay, _relay_handle) = new_input_relay();
+            relay.shared_source_devices = Some(shared.clone());
+
+            let touch_lease = shared.acquire_for_relay(TOUCH_SOURCE_ID);
+            let kb_lease = shared.acquire_for_relay(KB_SOURCE_ID);
+
+            let inspector = fuchsia_inspect::Inspector::default();
+            let root_namespace_node = current_task
+                .lookup_path_from_root(".".into())
+                .expect("failed to get namespace node for root");
+
+            let touch_input_file = Arc::new(InputFile::new_touch(
+                InputDeviceInfo::new(
+                    input_id { bustype: 0, vendor: 0, product: 0, version: 0 },
+                    "touch_device".to_string(),
+                ),
+                1080,
+                2400,
+                inspector.root(),
+            ));
+            touch_lease.open_files().lock().on_file_opened(&touch_input_file);
+            let touch_file_handle = FileObject::new(
+                &current_task,
+                Box::new(crate::input_file::ArcInputFile(touch_input_file)),
+                root_namespace_node.clone(),
+                OpenFlags::empty(),
+            )
+            .expect("FileObject::new failed");
+
+            let kb_input_file = Arc::new(InputFile::new_keyboard(
+                InputDeviceInfo::new(
+                    input_id { bustype: 0, vendor: 0, product: 0, version: 0 },
+                    "keyboard_device".to_string(),
+                ),
+                inspector.root(),
+            ));
+            kb_lease.open_files().lock().on_file_opened(&kb_input_file);
+            let kb_file_handle = FileObject::new(
+                &current_task,
+                Box::new(crate::input_file::ArcInputFile(kb_input_file)),
+                root_namespace_node,
+                OpenFlags::empty(),
+            )
+            .expect("FileObject::new failed");
+
+            // Also push a dead `Weak<InputFile>` so we can verify `open_files.retain(...)` does
+            // not run and mutate `open_files` when suppressed.
+            touch_lease.open_files().lock().push(std::sync::Weak::new());
+            kb_lease.open_files().lock().push(std::sync::Weak::new());
+
+            let mut touch_state =
+                DeviceState::new_touch(TOUCH_SOURCE_ID, touch_lease.open_files().clone(), None);
+            touch_state.shared_lease = Some(touch_lease);
+            relay.devices.insert(TOUCH_SOURCE_ID, touch_state);
+
+            let mut kb_state =
+                DeviceState::new_keyboard(KB_SOURCE_ID, kb_lease.open_files().clone(), None);
+            kb_state.shared_lease = Some(kb_lease);
+            relay.devices.insert(KB_SOURCE_ID, kb_state);
+
+            // Simulate direct ownership racing to `true` before `process_media_button_event` /
+            // `process_touch_button_event` execute.
+            shared.begin_direct_ownership_and_flush_releases(1);
+
+            let (media_proxy, mut media_stream) =
+                fidl::endpoints::create_proxy_and_stream::<fuipolicy::MediaButtonsListenerMarker>();
+            let media_fut = media_proxy.on_event(MediaButtonsEvent {
+                power: Some(true),
+                function: Some(true),
+                device_id: Some(KB_SOURCE_ID),
+                ..Default::default()
+            });
+            let media_req = media_stream.next().await.unwrap().unwrap();
+            let pressed_after =
+                relay.process_media_button_event(media_req, false, true, false, false, 0);
+            media_fut.await.expect("media responder must be answered");
+            assert_eq!(pressed_after, (false, false, false, false));
+            assert!(read_uapi_events(&kb_file_handle, &current_task).is_empty());
+            assert_eq!(relay.devices.get(&KB_SOURCE_ID).unwrap().open_files.lock().len(), 2);
+            assert!(relay.devices.get(&KB_SOURCE_ID).unwrap().active_media_buttons.is_empty());
+            assert!(shared.relay_state(KB_SOURCE_ID).unwrap().is_empty());
+
+            let (touch_btn_proxy, mut touch_btn_stream) =
+                fidl::endpoints::create_proxy_and_stream::<fuipolicy::TouchButtonsListenerMarker>();
+            let mut prev_touch_buttons = new_touch_buttons_bitvec();
+            prev_touch_buttons.set(TouchButton::SwipeUp.into_primitive() as usize, true);
+            let touch_btn_fut = touch_btn_proxy.on_event(TouchButtonsEvent {
+                pressed_buttons: Some(vec![TouchButton::Palm, TouchButton::SwipeUp]),
+                device_info: Some(TouchDeviceInfo {
+                    id: Some(TOUCH_SOURCE_ID),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let touch_btn_req = touch_btn_stream.next().await.unwrap().unwrap();
+            let touch_buttons_after =
+                relay.process_touch_button_event(touch_btn_req, &prev_touch_buttons, 0);
+            touch_btn_fut.await.expect("touch buttons responder must be answered");
+            assert_eq!(touch_buttons_after, new_touch_buttons_bitvec());
+            assert!(read_uapi_events(&touch_file_handle, &current_task).is_empty());
+            assert_eq!(relay.devices.get(&TOUCH_SOURCE_ID).unwrap().open_files.lock().len(), 2);
+            assert!(relay.devices.get(&TOUCH_SOURCE_ID).unwrap().active_touch_buttons.is_empty());
+            assert!(shared.relay_state(TOUCH_SOURCE_ID).unwrap().is_empty());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_racing_touch_event_suppressed_and_resets_converter_when_direct_active() {
+        spawn_kernel_and_run(async move |current_task| {
+            let shared = Arc::new(SharedSourceDevices::default());
+            const TOUCH_SOURCE_ID: u32 = 203;
+
+            let (mut relay, _relay_handle) = new_input_relay();
+            relay.shared_source_devices = Some(shared.clone());
+
+            let touch_lease = shared.acquire_for_relay(TOUCH_SOURCE_ID);
+            let inspector = fuchsia_inspect::Inspector::default();
+            let root_namespace_node = current_task
+                .lookup_path_from_root(".".into())
+                .expect("failed to get namespace node for root");
+
+            let touch_input_file = Arc::new(InputFile::new_touch(
+                InputDeviceInfo::new(
+                    input_id { bustype: 0, vendor: 0, product: 0, version: 0 },
+                    "touch_device".to_string(),
+                ),
+                1080,
+                2400,
+                inspector.root(),
+            ));
+            touch_lease.open_files().lock().on_file_opened(&touch_input_file);
+            let touch_file_handle = FileObject::new(
+                &current_task,
+                Box::new(crate::input_file::ArcInputFile(touch_input_file)),
+                root_namespace_node,
+                OpenFlags::empty(),
+            )
+            .expect("FileObject::new failed");
+
+            let mut touch_state =
+                DeviceState::new_touch(TOUCH_SOURCE_ID, touch_lease.open_files().clone(), None);
+            touch_state.shared_lease = Some(touch_lease);
+            relay.devices.insert(TOUCH_SOURCE_ID, touch_state);
+
+            // Establish active touch slot and converter state while relay owns input.
+            relay.process_touch_event(
+                vec![make_touch_event_with_phase_device_id_position(
+                    EventPhase::Add,
+                    1,
+                    TOUCH_SOURCE_ID,
+                    100.0,
+                    200.0,
+                )],
+                0,
+            );
+            assert!(!read_uapi_events(&touch_file_handle, &current_task).is_empty());
+            assert!(!relay.devices.get(&TOUCH_SOURCE_ID).unwrap().active_touch_slots.is_empty());
+
+            // Simulate direct ownership racing to `true` before `process_touch_event` executes.
+            shared.begin_direct_ownership_and_flush_releases(1);
+            assert!(!read_uapi_events(&touch_file_handle, &current_task).is_empty());
+
+            // Push a dead `Weak<InputFile>` after the resume flush to verify
+            // `open_files.retain(...)` does not run when suppressed.
+            relay
+                .devices
+                .get(&TOUCH_SOURCE_ID)
+                .unwrap()
+                .open_files
+                .lock()
+                .push(std::sync::Weak::new());
+
+            relay.process_touch_event(
+                vec![make_touch_event_with_phase_device_id_position(
+                    EventPhase::Add,
+                    2,
+                    TOUCH_SOURCE_ID,
+                    300.0,
+                    400.0,
+                )],
+                0,
+            );
+            assert!(read_uapi_events(&touch_file_handle, &current_task).is_empty());
+            assert_eq!(relay.devices.get(&TOUCH_SOURCE_ID).unwrap().open_files.lock().len(), 2);
+            assert!(relay.devices.get(&TOUCH_SOURCE_ID).unwrap().active_touch_slots.is_empty());
+            assert!(shared.relay_state(TOUCH_SOURCE_ID).unwrap().is_empty());
+
+            // Verify the touch converter was reset: a fresh `Add` for `pointer_id: 1` after
+            // direct ownership ends succeeds cleanly as a new contact in slot 0.
+            shared.set_direct_ownership_active(false);
+            relay.process_touch_event(
+                vec![make_touch_event_with_phase_device_id_position(
+                    EventPhase::Add,
+                    1,
+                    TOUCH_SOURCE_ID,
+                    150.0,
+                    250.0,
+                )],
+                1,
+            );
+            let post_reset_events = read_uapi_events(&touch_file_handle, &current_task);
+            assert!(post_reset_events.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::BTN_TOUCH as u16 && e.value == 1
+            }));
+            assert!(post_reset_events.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && e.code == uapi::ABS_MT_TRACKING_ID as u16
+                    && e.value == 1
+            }));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_racing_keyboard_event_suppressed_and_replies_not_handled_when_direct_active() {
+        spawn_kernel_and_run(async move |current_task| {
+            let shared = Arc::new(SharedSourceDevices::default());
+            const KB_SOURCE_ID: u32 = 204;
+
+            let (mut relay, _relay_handle) = new_input_relay();
+            relay.shared_source_devices = Some(shared.clone());
+
+            let kb_lease = shared.acquire_for_relay(KB_SOURCE_ID);
+            let inspector = fuchsia_inspect::Inspector::default();
+            let root_namespace_node = current_task
+                .lookup_path_from_root(".".into())
+                .expect("failed to get namespace node for root");
+
+            let kb_input_file = Arc::new(InputFile::new_keyboard(
+                InputDeviceInfo::new(
+                    input_id { bustype: 0, vendor: 0, product: 0, version: 0 },
+                    "keyboard_device".to_string(),
+                ),
+                inspector.root(),
+            ));
+            kb_lease.open_files().lock().on_file_opened(&kb_input_file);
+            let kb_file_handle = FileObject::new(
+                &current_task,
+                Box::new(crate::input_file::ArcInputFile(kb_input_file)),
+                root_namespace_node,
+                OpenFlags::empty(),
+            )
+            .expect("FileObject::new failed");
+
+            let mut kb_state =
+                DeviceState::new_keyboard(KB_SOURCE_ID, kb_lease.open_files().clone(), None);
+            kb_state.shared_lease = Some(kb_lease);
+            relay.devices.insert(KB_SOURCE_ID, kb_state);
+
+            let (kb_proxy, mut kb_stream) =
+                fidl::endpoints::create_proxy_and_stream::<fuiinput::KeyboardListenerMarker>();
+
+            // Establish active key state while relay owns input.
+            let press_a_fut = kb_proxy.on_key_event(&fuiinput::KeyEvent {
+                timestamp: Some(10_000_000),
+                type_: Some(fuiinput::KeyEventType::Pressed),
+                key: Some(fidl_fuchsia_input::Key::A),
+                device_id: Some(KB_SOURCE_ID),
+                ..Default::default()
+            });
+            let press_a_req = kb_stream.next().await.unwrap().unwrap();
+            relay.process_keyboard(press_a_req, 0);
+            assert_eq!(press_a_fut.await.unwrap(), fuiinput::KeyEventStatus::Handled);
+            assert!(!read_uapi_events(&kb_file_handle, &current_task).is_empty());
+            assert!(!relay.devices.get(&KB_SOURCE_ID).unwrap().active_keyboard_keys.is_empty());
+
+            // Simulate direct ownership racing to `true` before `process_keyboard` executes.
+            shared.begin_direct_ownership_and_flush_releases(1);
+            assert!(!read_uapi_events(&kb_file_handle, &current_task).is_empty());
+
+            relay
+                .devices
+                .get(&KB_SOURCE_ID)
+                .unwrap()
+                .open_files
+                .lock()
+                .push(std::sync::Weak::new());
+
+            let press_b_fut = kb_proxy.on_key_event(&fuiinput::KeyEvent {
+                timestamp: Some(20_000_000),
+                type_: Some(fuiinput::KeyEventType::Pressed),
+                key: Some(fidl_fuchsia_input::Key::B),
+                device_id: Some(KB_SOURCE_ID),
+                ..Default::default()
+            });
+            let press_b_req = kb_stream.next().await.unwrap().unwrap();
+            relay.process_keyboard(press_b_req, 0);
+            assert_eq!(press_b_fut.await.unwrap(), fuiinput::KeyEventStatus::NotHandled);
+            assert!(read_uapi_events(&kb_file_handle, &current_task).is_empty());
+            assert_eq!(relay.devices.get(&KB_SOURCE_ID).unwrap().open_files.lock().len(), 2);
+            assert!(relay.devices.get(&KB_SOURCE_ID).unwrap().active_keyboard_keys.is_empty());
+            assert!(shared.relay_state(KB_SOURCE_ID).unwrap().is_empty());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_racing_mouse_event_suppressed_and_resets_converter_when_direct_active() {
+        spawn_kernel_and_run(async move |current_task| {
+            let shared = Arc::new(SharedSourceDevices::default());
+            const MOUSE_SOURCE_ID: u32 = 205;
+
+            let (mut relay, _relay_handle) = new_input_relay();
+            relay.shared_source_devices = Some(shared.clone());
+
+            let mouse_lease = shared.acquire_for_relay(MOUSE_SOURCE_ID);
+            let inspector = fuchsia_inspect::Inspector::default();
+            let root_namespace_node = current_task
+                .lookup_path_from_root(".".into())
+                .expect("failed to get namespace node for root");
+
+            let mouse_input_file = Arc::new(InputFile::new_mouse(
+                InputDeviceInfo::new(
+                    input_id { bustype: 0, vendor: 0, product: 0, version: 0 },
+                    "mouse_device".to_string(),
+                ),
+                inspector.root(),
+            ));
+            mouse_lease.open_files().lock().on_file_opened(&mouse_input_file);
+            let mouse_file_handle = FileObject::new(
+                &current_task,
+                Box::new(crate::input_file::ArcInputFile(mouse_input_file)),
+                root_namespace_node,
+                OpenFlags::empty(),
+            )
+            .expect("FileObject::new failed");
+
+            let mut mouse_state =
+                DeviceState::new_mouse(MOUSE_SOURCE_ID, mouse_lease.open_files().clone(), None);
+            mouse_state.shared_lease = Some(mouse_lease);
+            relay.devices.insert(MOUSE_SOURCE_ID, mouse_state);
+
+            // Establish active mouse button and converter state while relay owns input.
+            relay.process_mouse_event(
+                vec![fuipointer::MouseEvent {
+                    timestamp: Some(10_000_000),
+                    pointer_sample: Some(fuipointer::MousePointerSample {
+                        device_id: Some(MOUSE_SOURCE_ID),
+                        pressed_buttons: Some(vec![1]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                0,
+            );
+            assert!(!read_uapi_events(&mouse_file_handle, &current_task).is_empty());
+            assert!(!relay.devices.get(&MOUSE_SOURCE_ID).unwrap().active_mouse_buttons.is_empty());
+
+            // Simulate direct ownership racing to `true` before `process_mouse_event` executes.
+            shared.begin_direct_ownership_and_flush_releases(1);
+            assert!(!read_uapi_events(&mouse_file_handle, &current_task).is_empty());
+
+            relay
+                .devices
+                .get(&MOUSE_SOURCE_ID)
+                .unwrap()
+                .open_files
+                .lock()
+                .push(std::sync::Weak::new());
+
+            relay.process_mouse_event(
+                vec![fuipointer::MouseEvent {
+                    timestamp: Some(20_000_000),
+                    pointer_sample: Some(fuipointer::MousePointerSample {
+                        device_id: Some(MOUSE_SOURCE_ID),
+                        pressed_buttons: Some(vec![1, 2]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                0,
+            );
+            assert!(read_uapi_events(&mouse_file_handle, &current_task).is_empty());
+            assert_eq!(relay.devices.get(&MOUSE_SOURCE_ID).unwrap().open_files.lock().len(), 2);
+            assert!(relay.devices.get(&MOUSE_SOURCE_ID).unwrap().active_mouse_buttons.is_empty());
+            assert!(shared.relay_state(MOUSE_SOURCE_ID).unwrap().is_empty());
+
+            // Verify the mouse converter was reset: sending `[1]` after direct ownership ends
+            // emits `BTN_LEFT = 1` cleanly without a spurious `BTN_RIGHT = 0`.
+            shared.set_direct_ownership_active(false);
+            relay.process_mouse_event(
+                vec![fuipointer::MouseEvent {
+                    timestamp: Some(30_000_000),
+                    pointer_sample: Some(fuipointer::MousePointerSample {
+                        device_id: Some(MOUSE_SOURCE_ID),
+                        pressed_buttons: Some(vec![1]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                1,
+            );
+            let post_reset_events = read_uapi_events(&mouse_file_handle, &current_task);
+            assert!(post_reset_events.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::BTN_LEFT as u16 && e.value == 1
+            }));
+            assert!(
+                !post_reset_events.iter().any(|e| {
+                    e.type_ == uapi::EV_KEY as u16 && e.code == uapi::BTN_RIGHT as u16
+                })
             );
         })
         .await;

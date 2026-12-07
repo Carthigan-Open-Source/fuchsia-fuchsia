@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 #[cfg(test)]
-use crate::direct_input::DirectInputDevice;
-use crate::direct_input::DirectInputManager;
+use crate::direct_input::DirectInputDeviceSnapshot;
+use crate::direct_input::{DirectInputDeviceOptions, DirectInputManager};
 use fidl::endpoints::{ClientEnd, RequestStream as _};
 use fidl_fuchsia_input_injection::{
     InputDeviceRegistryRegisterAndGetDeviceInfoResponse,
@@ -75,10 +75,16 @@ impl InputDeviceRegistry {
                     }
                 }
                 InputDeviceRegistryRequest::RegisterSyntheticDevice { payload, responder } => {
-                    // TODO(https://fxbug.dev/586817433): Forward payload.source_device_id,
-                    // payload.physical_location, and payload.bus_type to DirectInputManager.
                     match payload.device {
-                        Some(device) => match self.register_device(device).await {
+                        Some(device) => match self
+                            .register_synthetic_device(
+                                device,
+                                payload.source_device_id,
+                                payload.physical_location,
+                                payload.bus_type.map(|bus| bus.into_primitive()),
+                            )
+                            .await
+                        {
                             Ok(device_id) => {
                                 let _ = responder.send(Ok(
                                     &InputDeviceRegistryRegisterSyntheticDeviceResponse {
@@ -111,12 +117,39 @@ impl InputDeviceRegistry {
     }
 
     /// Registers an input device client by delegating to
-    /// [`DirectInputManager::add_device_client_end`].
+    /// [`Self::register_synthetic_device`].
     pub async fn register_device(
         &self,
         device_client_end: ClientEnd<fir::InputDeviceMarker>,
     ) -> Result<u32, Errno> {
-        self.direct_input.add_device_client_end(device_client_end, None).await
+        self.register_synthetic_device(device_client_end, None, None, None).await
+    }
+
+    /// Registers a synthetic input device with optional correlation and metadata.
+    ///
+    /// When `source_device_id` is `Some`, `InputEventsRelay` owns the single `/dev/input/eventX`
+    /// node and its `InputDeviceInfo` (`physical_location` and `bus_type` are ignored, correlation
+    /// requires an active relay `DeviceListener`, and only single-function nodes without extra
+    /// multitouch axes or `EV_LED` are advertised). When `source_device_id` is `None`,
+    /// `bus_type == Some(0)` and empty `physical_location` strings are ignored.
+    pub(crate) async fn register_synthetic_device(
+        &self,
+        device_client_end: ClientEnd<fir::InputDeviceMarker>,
+        source_device_id: Option<u32>,
+        physical_location: Option<String>,
+        bus_type: Option<u16>,
+    ) -> Result<u32, Errno> {
+        self.direct_input
+            .add_device_client_end_with_options(
+                device_client_end,
+                DirectInputDeviceOptions {
+                    instance_name: None,
+                    source_device_id,
+                    physical_location,
+                    bus_type,
+                },
+            )
+            .await
     }
 
     /// Removes and unregisters an injected device.
@@ -125,9 +158,9 @@ impl InputDeviceRegistry {
         self.direct_input.remove_device(device_id);
     }
 
-    /// Returns an injected device if it is currently registered.
+    /// Returns a non-owning snapshot of an injected device if it is currently registered.
     #[cfg(test)]
-    pub(crate) fn device(&self, device_id: u32) -> Option<DirectInputDevice> {
+    pub(crate) fn device(&self, device_id: u32) -> Option<DirectInputDeviceSnapshot> {
         self.direct_input.device(device_id)
     }
 }
@@ -311,7 +344,7 @@ mod tests {
             let device_id = registry.register_device(device_client).await.unwrap();
             let injected = registry.device(device_id).expect("device should be registered");
 
-            let file = injected.input_device.open_test(&current_task).unwrap();
+            let file = injected.input_device.as_ref().unwrap().open_test(&current_task).unwrap();
             let control_handle = reader_receiver.await.unwrap();
 
             // Inject a touch report
@@ -434,7 +467,7 @@ mod tests {
             ack_receiver.await.unwrap();
 
             // Now open the device *after* the event has already been dispatched
-            let file = injected.input_device.open_test(&current_task).unwrap();
+            let file = injected.input_device.as_ref().unwrap().open_test(&current_task).unwrap();
 
             let events = read_uapi_events(&file, &current_task);
             assert!(!events.is_empty());
@@ -478,12 +511,13 @@ mod tests {
             let device_id = registry.register_device(device_client).await.unwrap();
             let dev = registry.device(device_id).expect("device should be registered");
 
-            assert!(crate::DIRECT_INPUT_MINOR_RANGE.contains(&dev.minor));
-            assert_eq!(dev.minor, crate::DIRECT_INPUT_MINOR_RANGE.start);
+            let minor = dev.minor.expect("minor should be allocated");
+            assert!(crate::DIRECT_INPUT_MINOR_RANGE.contains(&minor));
+            assert_eq!(minor, crate::DIRECT_INPUT_MINOR_RANGE.start);
             assert!(
                 kernel
                     .device_registry
-                    .get_device(StarnixDeviceId::new(INPUT_MAJOR, dev.minor), DeviceMode::Char)
+                    .get_device(StarnixDeviceId::new(INPUT_MAJOR, minor), DeviceMode::Char)
                     .is_ok()
             );
         })
@@ -550,7 +584,7 @@ mod tests {
 
             let device_id = registry.register_device(device_client).await.unwrap();
             let injected = registry.device(device_id).expect("device should be registered");
-            let file = injected.input_device.open_test(&current_task).unwrap();
+            let file = injected.input_device.as_ref().unwrap().open_test(&current_task).unwrap();
 
             // While ownership is inactive, reader task is not spawned and no reports are delivered.
             let events = read_uapi_events(&file, &current_task);
@@ -924,9 +958,11 @@ mod tests {
             let dev_1 = registry.device(id_1).expect("device 1 registered");
             let dev_2 = registry.device(id_2).expect("device 2 registered");
 
-            assert_ne!(dev_1.minor, dev_2.minor);
-            assert!(crate::DIRECT_INPUT_MINOR_RANGE.contains(&dev_1.minor));
-            assert!(crate::DIRECT_INPUT_MINOR_RANGE.contains(&dev_2.minor));
+            let minor_1 = dev_1.minor.expect("minor 1 should be allocated");
+            let minor_2 = dev_2.minor.expect("minor 2 should be allocated");
+            assert_ne!(minor_1, minor_2);
+            assert!(crate::DIRECT_INPUT_MINOR_RANGE.contains(&minor_1));
+            assert!(crate::DIRECT_INPUT_MINOR_RANGE.contains(&minor_2));
             assert_eq!(direct_input.num_devices(), 2);
 
             registry.remove_device(id_1);
@@ -972,7 +1008,7 @@ mod tests {
 
             let id = registry.register_device(device_client).await.unwrap();
             let dev = registry.device(id).expect("device should be registered");
-            let minor = dev.minor;
+            let minor = dev.minor.expect("minor should be allocated");
             assert!(
                 kernel
                     .device_registry
@@ -1031,7 +1067,11 @@ mod tests {
             });
 
             let id = registry.register_device(device_client).await.unwrap();
-            let minor = registry.device(id).expect("device should be registered").minor;
+            let minor = registry
+                .device(id)
+                .expect("device should be registered")
+                .minor
+                .expect("minor should be allocated");
 
             assert!(
                 kernel
@@ -1140,7 +1180,7 @@ mod tests {
             let kernel = current_task.kernel().clone();
             let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
             direct_input.set_ownership_active(true);
-            let registry = InputDeviceRegistry::new(direct_input);
+            let registry = InputDeviceRegistry::new(direct_input.clone());
             let mut _tasks = Vec::new();
 
             let (registry_client, registry_server) =
@@ -1152,10 +1192,15 @@ mod tests {
 
             let registry_proxy = registry_client.into_proxy();
 
-            // 1. Missing device (`None`) returns `MissingDevice` error without closing stream.
+            // 1. Missing device (`None`) returns `MissingDevice` error without closing stream or
+            // inserting a `SharedSourceDevices` entry.
             let missing_res = registry_proxy
                 .register_synthetic_device(
-                    finputinjection::InputDeviceRegistryRegisterSyntheticDeviceRequest::default(),
+                    finputinjection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
+                        device: None,
+                        source_device_id: Some(87),
+                        ..Default::default()
+                    },
                 )
                 .await
                 .expect("missing device request should not fail FIDL call");
@@ -1163,9 +1208,10 @@ mod tests {
                 missing_res,
                 Err(finputinjection::RegisterSyntheticDeviceError::MissingDevice)
             );
+            assert!(!direct_input.shared_source_devices().contains(87));
 
             // 2. Closed device channel (`register_device` failure) returns `RegistrationFailed`
-            // error without closing stream.
+            // error without closing stream or leaking into `SharedSourceDevices`.
             let (closed_client, closed_server) =
                 endpoints::create_endpoints::<fir::InputDeviceMarker>();
             drop(closed_server);
@@ -1174,6 +1220,7 @@ mod tests {
                 .register_synthetic_device(
                     finputinjection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
                         device: Some(closed_client),
+                        source_device_id: Some(88),
                         ..Default::default()
                     },
                 )
@@ -1183,6 +1230,8 @@ mod tests {
                 failed_res,
                 Err(finputinjection::RegisterSyntheticDeviceError::RegistrationFailed)
             );
+            assert!(!direct_input.shared_source_devices().contains(88));
+            assert_eq!(direct_input.num_devices(), 0);
 
             // 3. Stream should remain open; a valid registration succeeds.
             let (valid_client, valid_server) =
@@ -1206,6 +1255,7 @@ mod tests {
                 .register_synthetic_device(
                     finputinjection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
                         device: Some(valid_client),
+                        source_device_id: Some(89),
                         ..Default::default()
                     },
                 )
@@ -1214,6 +1264,7 @@ mod tests {
                 .expect("valid registration should return Ok");
             let id = valid_res.device_id.expect("expected Some(device_id)");
             assert!(registry.device(id).is_some());
+            assert!(direct_input.shared_source_devices().contains(89));
         })
         .await;
     }
@@ -1282,7 +1333,7 @@ mod tests {
 
             let device_id = registry.register_device(device_client).await.unwrap();
             let dev = registry.device(device_id).expect("device must be registered");
-            let minor = dev.minor;
+            let minor = dev.minor.expect("minor should be allocated");
             assert_eq!(direct_input.num_devices(), 1);
 
             // Assert that the char device is registered in device_registry.
@@ -1414,6 +1465,202 @@ mod tests {
             drop(fb_manager_second);
             drop(peeked);
             kernel.expando.remove::<Arc<DirectInputManager>>();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_register_synthetic_device_without_source_device_id() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            direct_input.set_ownership_active(true);
+            let registry = InputDeviceRegistry::new(direct_input.clone());
+            let mut _tasks = Vec::new();
+
+            let (registry_client, registry_server) =
+                endpoints::create_endpoints::<InputDeviceRegistryMarker>();
+            let reg_clone = registry.clone();
+            _tasks.push(fasync::Task::local(async move {
+                let _ = reg_clone.serve_stream(registry_server.into_stream()).await;
+            }));
+
+            let spawn_mock_device = |tasks: &mut Vec<fasync::Task<()>>| {
+                let (device_client, device_server) =
+                    endpoints::create_endpoints::<fir::InputDeviceMarker>();
+                tasks.push(fasync::Task::local(async move {
+                    let mut stream = device_server.into_stream();
+                    while let Some(request) = stream.next().await {
+                        match request.unwrap() {
+                            fir::InputDeviceRequest::GetDescriptor { responder } => {
+                                responder.send(&make_test_descriptor()).unwrap();
+                            }
+                            fir::InputDeviceRequest::GetInputReportsReaderV2 {
+                                responder, ..
+                            } => {
+                                responder.send(16).unwrap();
+                            }
+                            _ => {}
+                        }
+                    }
+                }));
+                device_client
+            };
+
+            let proxy = registry_client.into_proxy();
+            let device_client = spawn_mock_device(&mut _tasks);
+            let res = proxy
+                .register_synthetic_device(
+                    finputinjection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
+                        device: Some(device_client),
+                        source_device_id: None,
+                        physical_location: Some("synth/touch0".to_string()),
+                        bus_type: Some(fidl_fuchsia_input::BusType::I2C),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .expect("register_synthetic_device should return Ok");
+
+            let device_id = res.device_id.expect("device_id should be returned");
+            let dev = registry.device(device_id).expect("device should be registered");
+            assert_eq!(dev.source_device_id, None);
+            let minor = dev.minor.expect("minor should be allocated when source_device_id is None");
+            assert!(crate::DIRECT_INPUT_MINOR_RANGE.contains(&minor));
+            assert!(
+                kernel
+                    .device_registry
+                    .get_device(StarnixDeviceId::new(INPUT_MAJOR, minor), DeviceMode::Char)
+                    .is_ok()
+            );
+
+            let input_device = dev.input_device.as_ref().expect("input_device should be present");
+            {
+                let info = input_device.info.lock();
+                assert_eq!(info.phys, Some("synth/touch0".to_string()));
+                assert_eq!(info.input_id.bustype, starnix_uapi::uapi::BUS_I2C as u16);
+            }
+
+            // Unknown/zero bus_type falls back to BUS_USB (since descriptor has vendor/product IDs),
+            // and empty physical_location is normalized to None.
+            let device_client_fallback = spawn_mock_device(&mut _tasks);
+            let res_fallback = proxy
+                .register_synthetic_device(
+                    finputinjection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
+                        device: Some(device_client_fallback),
+                        source_device_id: None,
+                        physical_location: Some(String::new()),
+                        bus_type: Some(fidl_fuchsia_input::BusType::from_primitive_allow_unknown(
+                            0,
+                        )),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .expect("register_synthetic_device fallback should return Ok");
+            let fallback_id =
+                res_fallback.device_id.expect("fallback device_id should be returned");
+            let fallback_dev =
+                registry.device(fallback_id).expect("fallback device should be registered");
+            let fallback_input_device =
+                fallback_dev.input_device.as_ref().expect("input_device should be present");
+            let fallback_info = fallback_input_device.info.lock();
+            assert_eq!(fallback_info.phys, None);
+            assert_eq!(fallback_info.input_id.bustype, starnix_uapi::uapi::BUS_USB as u16);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_register_synthetic_device_with_source_device_id() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            direct_input.set_ownership_active(true);
+            let registry = InputDeviceRegistry::new(direct_input.clone());
+            let mut _tasks = Vec::new();
+
+            let (registry_client, registry_server) =
+                endpoints::create_endpoints::<InputDeviceRegistryMarker>();
+            let reg_clone = registry.clone();
+            _tasks.push(fasync::Task::local(async move {
+                let _ = reg_clone.serve_stream(registry_server.into_stream()).await;
+            }));
+
+            let (device_client, device_server) =
+                endpoints::create_endpoints::<fir::InputDeviceMarker>();
+            let (reader_tx, reader_rx) =
+                futures::channel::oneshot::channel::<ServerEnd<fir::InputReportsReaderV2Marker>>();
+            let mut reader_tx = Some(reader_tx);
+            let server_task = fasync::Task::local(async move {
+                let mut stream = device_server.into_stream();
+                while let Some(request) = stream.next().await {
+                    match request.unwrap() {
+                        fir::InputDeviceRequest::GetDescriptor { responder } => {
+                            responder.send(&make_test_descriptor()).unwrap();
+                        }
+                        fir::InputDeviceRequest::GetInputReportsReaderV2 {
+                            reader,
+                            responder,
+                            ..
+                        } => {
+                            if let Some(tx) = reader_tx.take() {
+                                let _ = tx.send(reader);
+                            }
+                            responder.send(16).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let proxy = registry_client.into_proxy();
+            const SOURCE_ID: u32 = 77;
+            let res = proxy
+                .register_synthetic_device(
+                    finputinjection::InputDeviceRegistryRegisterSyntheticDeviceRequest {
+                        device: Some(device_client),
+                        source_device_id: Some(SOURCE_ID),
+                        physical_location: Some("synth/touch77".to_string()),
+                        bus_type: Some(fidl_fuchsia_input::BusType::Virtual),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .expect("register_synthetic_device should return Ok");
+
+            let device_id = res.device_id.expect("device_id should be returned");
+            let dev = registry.device(device_id).expect("device should be registered");
+            assert_eq!(dev.source_device_id, Some(SOURCE_ID));
+            assert_eq!(dev.minor, None);
+            assert!(dev.input_device.is_none());
+            assert!(dev.starnix_device.is_none());
+            assert!(direct_input.shared_source_devices().contains(SOURCE_ID));
+
+            // No character device should be registered in DIRECT_INPUT_MINOR_RANGE.
+            let devt_start =
+                StarnixDeviceId::new(INPUT_MAJOR, crate::DIRECT_INPUT_MINOR_RANGE.start);
+            let devt_end = StarnixDeviceId::new(INPUT_MAJOR, crate::DIRECT_INPUT_MINOR_RANGE.end);
+            assert!(
+                kernel
+                    .device_registry
+                    .list_minor_devices(DeviceMode::Char, devt_start..devt_end)
+                    .is_empty()
+            );
+
+            // Dropping reader and server task disconnects the device and cleans up the shared map.
+            drop(reader_rx.await.unwrap());
+            drop(server_task);
+            while registry.device(device_id).is_some() {
+                fasync::Timer::new(fasync::MonotonicInstant::after(
+                    zx::MonotonicDuration::from_millis(2),
+                ))
+                .await;
+            }
+            assert!(!direct_input.shared_source_devices().contains(SOURCE_ID));
         })
         .await;
     }

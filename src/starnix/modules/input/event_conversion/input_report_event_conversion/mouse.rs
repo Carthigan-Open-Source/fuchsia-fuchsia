@@ -22,15 +22,36 @@ pub fn mouse_button_to_linux_button(button: u8) -> Option<u32> {
     }
 }
 
+/// Mouse button keycodes advertised by `InputFile::new_mouse()`.
+pub const RELAY_MOUSE_BUTTONS: [u32; 5] =
+    [uapi::BTN_LEFT, uapi::BTN_RIGHT, uapi::BTN_MIDDLE, uapi::BTN_SIDE, uapi::BTN_EXTRA];
+
+/// Returns `true` if `linux_btn` is advertised on the correlated `InputEventsRelay` mouse node.
+pub fn is_relay_supported_mouse_button(linux_btn: u32) -> bool {
+    RELAY_MOUSE_BUTTONS.contains(&linux_btn)
+}
+
 /// Converts `MouseInputReport` events into Linux relative motion and button `uapi::input_event`s.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct MouseReportConverter {
     pressed_buttons: SortedVecSet<u16>,
+    allow_extended_buttons: bool,
+}
+
+impl Default for MouseReportConverter {
+    fn default() -> Self {
+        Self { pressed_buttons: SortedVecSet::new(), allow_extended_buttons: true }
+    }
 }
 
 impl MouseReportConverter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a converter matching `InputFile::new_mouse()` capabilities for correlated relay mode.
+    pub(crate) fn for_correlated_relay() -> Self {
+        Self { allow_extended_buttons: false, ..Self::default() }
     }
 
     pub fn handle(
@@ -89,7 +110,9 @@ impl MouseReportConverter {
         let mut current_buttons = SortedVecSet::new();
         for &btn in pressed_buttons.iter() {
             if let Some(linux_btn) = mouse_button_to_linux_button(btn) {
-                current_buttons.insert(linux_btn as u16);
+                if self.allow_extended_buttons || is_relay_supported_mouse_button(linux_btn) {
+                    current_buttons.insert(linux_btn as u16);
+                }
             }
         }
 
@@ -212,5 +235,48 @@ mod tests {
         let report3 = fir::MouseInputReport { pressed_buttons: None, ..Default::default() };
         let events3 = converter.handle(&report3, time);
         assert!(events3.is_empty());
+    }
+
+    #[::fuchsia::test]
+    fn test_mouse_report_for_correlated_relay_suppresses_extended_buttons() {
+        let time = zx::MonotonicInstant::from_nanos(300_000_000);
+        // Buttons 1..=5 are advertised by `InputFile::new_mouse()`; 6..=8 are extended.
+        let report = fir::MouseInputReport {
+            pressed_buttons: Some(vec![1, 2, 3, 4, 5, 6, 7, 8]),
+            ..Default::default()
+        };
+
+        let standalone_events = MouseReportConverter::new().handle(&report, time);
+        assert!(standalone_events.iter().any(|e| e.code == uapi::BTN_FORWARD as u16));
+        assert!(standalone_events.iter().any(|e| e.code == uapi::BTN_BACK as u16));
+        assert!(standalone_events.iter().any(|e| e.code == uapi::BTN_TASK as u16));
+
+        let mut correlated = MouseReportConverter::for_correlated_relay();
+        let correlated_events = correlated.handle(&report, time);
+        assert_eq!(
+            correlated_events.iter().map(|e| (e.type_, e.code, e.value)).collect::<Vec<_>>(),
+            vec![
+                (uapi::EV_KEY as u16, uapi::BTN_LEFT as u16, 1),
+                (uapi::EV_KEY as u16, uapi::BTN_RIGHT as u16, 1),
+                (uapi::EV_KEY as u16, uapi::BTN_MIDDLE as u16, 1),
+                (uapi::EV_KEY as u16, uapi::BTN_SIDE as u16, 1),
+                (uapi::EV_KEY as u16, uapi::BTN_EXTRA as u16, 1),
+                (uapi::EV_SYN as u16, uapi::SYN_REPORT as u16, 0),
+            ]
+        );
+
+        // Pressing extended button 6 while 1..=5 remain held emits nothing in correlated mode.
+        let extended_added = fir::MouseInputReport {
+            pressed_buttons: Some(vec![1, 2, 3, 4, 5, 6]),
+            ..Default::default()
+        };
+        assert!(correlated.handle(&extended_added, time).is_empty());
+
+        // On a fresh converter, a report containing only extended buttons [6, 7, 8] emits nothing.
+        let extended_only =
+            fir::MouseInputReport { pressed_buttons: Some(vec![6, 7, 8]), ..Default::default() };
+        assert!(
+            MouseReportConverter::for_correlated_relay().handle(&extended_only, time).is_empty()
+        );
     }
 }

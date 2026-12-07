@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::input_device::InputDevice;
-use crate::input_event_relay::INPUT_RELAY_ROLE_NAME;
+use crate::input_device::{DeviceInfo, InputDevice};
+use crate::input_event_relay::{INPUT_RELAY_ROLE_NAME, OpenedFiles};
 use fidl::endpoints::{ClientEnd, Proxy};
 use fidl_fuchsia_input_report as fir;
 use fidl_fuchsia_ui_input_internal as fuii;
@@ -17,11 +17,12 @@ use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use starnix_logging::{log_debug, log_warn};
 use starnix_modules_input_report_event_conversion::InputReportConverter;
 use starnix_sync::{
-    DirectInputConverterLock, DirectInputReservedMinorsLock, DirectInputStateLock, LockDepMutex,
-    LockGuarded,
+    DirectInputConverterLock, DirectInputReservedMinorsLock, DirectInputSharedSourceDevicesLock,
+    DirectInputStateLock, LockDepMutex, LockGuarded,
 };
-use starnix_uapi::errno;
+use starnix_types::time::timeval_from_time;
 use starnix_uapi::errors::Errno;
+use starnix_uapi::{errno, uapi};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -86,25 +87,470 @@ pub trait ButtonShortcutProcessor: Send + Sync {
     fn trigger_action(self: Arc<Self>) -> BoxFuture<'static, bool>;
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RelayActiveState {
+    pub(crate) touch_slots: HashSet<i32>,
+    pub(crate) mouse_buttons: HashSet<u16>,
+    pub(crate) keyboard_keys: HashSet<u16>,
+    pub(crate) media_buttons: HashSet<u16>,
+    pub(crate) touch_buttons: HashSet<u16>,
+}
+
+impl RelayActiveState {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.touch_slots.is_empty()
+            && self.mouse_buttons.is_empty()
+            && self.keyboard_keys.is_empty()
+            && self.media_buttons.is_empty()
+            && self.touch_buttons.is_empty()
+    }
+
+    pub(crate) fn into_release_events(self) -> Vec<uapi::input_event> {
+        let time = timeval_from_time(zx::MonotonicInstant::get());
+        let sync_event = uapi::input_event {
+            time,
+            type_: uapi::EV_SYN as u16,
+            code: uapi::SYN_REPORT as u16,
+            value: 0,
+        };
+        let mut events = Vec::new();
+        if !self.touch_slots.is_empty() {
+            for slot in self.touch_slots {
+                events.push(uapi::input_event {
+                    time,
+                    type_: uapi::EV_ABS as u16,
+                    code: uapi::ABS_MT_SLOT as u16,
+                    value: slot,
+                });
+                events.push(uapi::input_event {
+                    time,
+                    type_: uapi::EV_ABS as u16,
+                    code: uapi::ABS_MT_TRACKING_ID as u16,
+                    value: -1,
+                });
+            }
+            events.push(uapi::input_event {
+                time,
+                type_: uapi::EV_KEY as u16,
+                code: uapi::BTN_TOUCH as u16,
+                value: 0,
+            });
+            events.push(sync_event);
+        }
+        for codes in
+            [self.mouse_buttons, self.keyboard_keys, self.media_buttons, self.touch_buttons]
+        {
+            if !codes.is_empty() {
+                for code in codes {
+                    events.push(uapi::input_event {
+                        time,
+                        type_: uapi::EV_KEY as u16,
+                        code,
+                        value: 0,
+                    });
+                }
+                events.push(sync_event);
+            }
+        }
+        events
+    }
+}
+
+#[derive(Default)]
+struct SharedSourceEntry {
+    open_files: OpenedFiles,
+    relay_active: bool,
+    direct_count: usize,
+    relay_state: RelayActiveState,
+    flushed_generation: u64,
+}
+
+impl std::fmt::Debug for SharedSourceEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedSourceEntry")
+            .field("relay_active", &self.relay_active)
+            .field("direct_count", &self.direct_count)
+            .field("flushed_generation", &self.flushed_generation)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct SharedSourceDevicesInner {
+    entries: HashMap<u32, SharedSourceEntry>,
+    display_size: Option<(i32, i32)>,
+    direct_ownership_active: bool,
+    last_resume_generation: u64,
+}
+
+/// Non-`Clone` RAII lease keeping an `InputEventsRelay` reference alive in [`SharedSourceDevices`].
+pub(crate) struct SharedRelayLease {
+    shared: Arc<SharedSourceDevices>,
+    source_device_id: u32,
+    open_files: OpenedFiles,
+}
+
+impl SharedRelayLease {
+    pub(crate) fn open_files(&self) -> &OpenedFiles {
+        &self.open_files
+    }
+
+    /// Updates `RelayActiveState` and runs `dispatch()` atomically under
+    /// `DirectInputSharedSourceDevicesLock` while direct input ownership is inactive and no
+    /// `DirectInputManager::resume()` has occurred since `expected_generation` was sampled.
+    ///
+    /// Returns `false` without mutating shared `relay_state` or calling `dispatch()` if
+    /// `direct_ownership_active` raced to `true` or `last_resume_generation != expected_generation`.
+    pub(crate) fn sync_and_dispatch_if_relay_active(
+        &self,
+        expected_generation: u64,
+        update_state: impl FnOnce(&mut RelayActiveState),
+        dispatch: impl FnOnce(),
+    ) -> bool {
+        let mut inner = self.shared.inner.lock();
+        if inner.direct_ownership_active || inner.last_resume_generation != expected_generation {
+            return false;
+        }
+        if let Some(entry) = inner.entries.get_mut(&self.source_device_id) {
+            entry.flushed_generation = 0;
+            update_state(&mut entry.relay_state);
+        }
+        dispatch();
+        true
+    }
+
+    /// Synchronously flushes any un-flushed relay active state into shared `OpenedFiles` while
+    /// holding `DirectInputSharedSourceDevicesLock`, unless `DirectInputManager::resume()` has
+    /// already flushed handoff releases for `resume_generation`.
+    pub(crate) fn flush_pending_releases_for_generation(&self, resume_generation: u64) {
+        let mut inner = self.shared.inner.lock();
+        let Some(entry) = inner.entries.get_mut(&self.source_device_id) else {
+            return;
+        };
+        if resume_generation > 0 && entry.flushed_generation >= resume_generation {
+            entry.relay_state = RelayActiveState::default();
+            return;
+        }
+        entry.flushed_generation = resume_generation;
+        let state = std::mem::take(&mut entry.relay_state);
+        if !state.is_empty() {
+            let releases = state.into_release_events();
+            if !releases.is_empty() {
+                let _ = entry.open_files.lock().dispatch_events(&releases);
+            }
+        }
+    }
+}
+
+impl Drop for SharedRelayLease {
+    fn drop(&mut self) {
+        self.shared.release_from_relay(self.source_device_id);
+    }
+}
+
+/// Non-`Clone` RAII lease keeping a `DirectInputManager` reference alive in [`SharedSourceDevices`].
+pub(crate) struct SharedDirectLease {
+    shared: Arc<SharedSourceDevices>,
+    source_device_id: u32,
+    open_files: OpenedFiles,
+}
+
+impl SharedDirectLease {
+    pub(crate) fn open_files(&self) -> &OpenedFiles {
+        &self.open_files
+    }
+
+    pub(crate) fn source_device_id(&self) -> u32 {
+        self.source_device_id
+    }
+}
+
+impl Drop for SharedDirectLease {
+    fn drop(&mut self) {
+        self.shared.release_from_direct(self.source_device_id);
+    }
+}
+
+/// Coordinates shared [`OpenedFiles`], display dimensions, and ownership handoff release state
+/// between `InputEventsRelay` and `DirectInputManager` for synthetic input devices correlated
+/// by `scene_manager` `source_device_id`.
+#[derive(Default)]
+pub(crate) struct SharedSourceDevices {
+    inner: LockDepMutex<SharedSourceDevicesInner, DirectInputSharedSourceDevicesLock>,
+    device_listener_active: AtomicBool,
+    display_size_seq: AtomicU64,
+}
+
+impl std::fmt::Debug for SharedSourceDevices {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedSourceDevices")
+            .field("device_listener_active", &self.is_device_listener_active())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SharedSourceDevices {
+    pub(crate) fn new_with_ownership(direct_ownership_active: bool) -> Self {
+        Self {
+            inner: LockDepMutex::new(SharedSourceDevicesInner {
+                direct_ownership_active,
+                last_resume_generation: if direct_ownership_active { 1 } else { 0 },
+                ..Default::default()
+            }),
+            device_listener_active: AtomicBool::new(false),
+            display_size_seq: AtomicU64::new(0),
+        }
+    }
+
+    /// Acquires (or creates) the shared [`OpenedFiles`] for a `scene_manager` device added to
+    /// `InputEventsRelay`, returning an RAII lease.
+    pub(crate) fn acquire_for_relay(self: &Arc<Self>, source_device_id: u32) -> SharedRelayLease {
+        let open_files = {
+            let mut inner = self.inner.lock();
+            let entry = inner.entries.entry(source_device_id).or_default();
+            entry.relay_active = true;
+            entry.open_files.clone()
+        };
+        SharedRelayLease { shared: self.clone(), source_device_id, open_files }
+    }
+
+    /// Releases the `InputEventsRelay` reference to `source_device_id`, removing the entry when
+    /// neither side holds a reference.
+    fn release_from_relay(&self, source_device_id: u32) {
+        let mut inner = self.inner.lock();
+        if let std::collections::hash_map::Entry::Occupied(mut occupied) =
+            inner.entries.entry(source_device_id)
+        {
+            let entry = occupied.get_mut();
+            entry.relay_active = false;
+            entry.relay_state = RelayActiveState::default();
+            entry.flushed_generation = 0;
+            if entry.direct_count == 0 {
+                occupied.remove();
+            } else {
+                // Reset shared `OpenedFilesState` so stale `InputFile` references from the
+                // removed relay node are cleared and any pre-open direct events buffer until
+                // the relay node is re-added and opened.
+                entry.open_files.lock().reset_for_relay_removal();
+            }
+        }
+    }
+
+    /// Acquires (or creates) the shared [`OpenedFiles`] for a synthetic device registered in
+    /// `DirectInputManager` with `source_device_id`, returning an RAII lease.
+    pub(crate) fn acquire_for_direct(self: &Arc<Self>, source_device_id: u32) -> SharedDirectLease {
+        let open_files = {
+            let mut inner = self.inner.lock();
+            let entry = inner.entries.entry(source_device_id).or_default();
+            entry.direct_count += 1;
+            entry.open_files.clone()
+        };
+        SharedDirectLease { shared: self.clone(), source_device_id, open_files }
+    }
+
+    /// Releases a `DirectInputManager` reference to `source_device_id`, removing the entry when
+    /// neither side holds a reference.
+    fn release_from_direct(&self, source_device_id: u32) {
+        let mut inner = self.inner.lock();
+        if let std::collections::hash_map::Entry::Occupied(mut occupied) =
+            inner.entries.entry(source_device_id)
+        {
+            let entry = occupied.get_mut();
+            entry.direct_count = entry.direct_count.saturating_sub(1);
+            if !entry.relay_active && entry.direct_count == 0 {
+                occupied.remove();
+            }
+        }
+    }
+
+    /// Marks direct input ownership active under `DirectInputSharedSourceDevicesLock` and
+    /// synchronously dispatches release events for any active relay state on correlated entries
+    /// while still holding the lock, preventing a racing relay kthread from emitting UI presses
+    /// after direct ownership begins.
+    pub(crate) fn begin_direct_ownership_and_flush_releases(&self, generation: u64) {
+        let mut inner = self.inner.lock();
+        inner.direct_ownership_active = true;
+        inner.last_resume_generation = inner.last_resume_generation.max(generation);
+        for entry in inner.entries.values_mut() {
+            if !entry.relay_active {
+                continue;
+            }
+            entry.flushed_generation = entry.flushed_generation.max(generation);
+            let state = std::mem::take(&mut entry.relay_state);
+            if !state.is_empty() {
+                let releases = state.into_release_events();
+                if !releases.is_empty() {
+                    let _ = entry.open_files.lock().dispatch_events(&releases);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn set_direct_ownership_active(&self, active: bool) {
+        let mut inner = self.inner.lock();
+        inner.direct_ownership_active = active;
+        if !active {
+            for entry in inner.entries.values_mut() {
+                entry.flushed_generation = 0;
+            }
+        }
+    }
+
+    pub(crate) fn set_display_size(&self, display_size: Option<(i32, i32)>) {
+        let mut inner = self.inner.lock();
+        inner.display_size = display_size;
+        self.display_size_seq.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn display_size(&self) -> Option<(i32, i32)> {
+        self.inner.lock().display_size
+    }
+
+    pub(crate) fn display_size_seq(&self) -> u64 {
+        self.display_size_seq.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn display_size_and_seq(&self) -> (Option<(i32, i32)>, u64) {
+        let inner = self.inner.lock();
+        (inner.display_size, self.display_size_seq.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_device_listener_active(&self, active: bool) {
+        self.device_listener_active.store(active, Ordering::Release);
+    }
+
+    pub(crate) fn is_device_listener_active(&self) -> bool {
+        self.device_listener_active.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, source_device_id: u32) -> bool {
+        self.inner.lock().entries.contains_key(&source_device_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner.lock().entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn direct_count(&self, source_device_id: u32) -> usize {
+        self.inner.lock().entries.get(&source_device_id).map_or(0, |e| e.direct_count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn relay_active(&self, source_device_id: u32) -> bool {
+        self.inner.lock().entries.get(&source_device_id).is_some_and(|e| e.relay_active)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn relay_state(&self, source_device_id: u32) -> Option<RelayActiveState> {
+        self.inner.lock().entries.get(&source_device_id).map(|e| e.relay_state.clone())
+    }
+}
+
+/// Optional metadata and correlation options when registering a direct input device.
+///
+/// When `source_device_id` is `Some`, `InputEventsRelay` owns the single `/dev/input/eventX`
+/// character device and its `InputDeviceInfo` (`instance_name`, `physical_location`, and
+/// `bus_type` are ignored on the direct registration, and correlation requires an active relay
+/// `DeviceListener`; secondary device functions, optional multitouch axes, >11 touch slots, and
+/// unadvertised keys/buttons are suppressed).
+///
+/// In standalone mode (`source_device_id` is `None`), `bus_type == Some(0)` and empty
+/// `physical_location` strings are ignored.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirectInputDeviceOptions {
+    pub instance_name: Option<String>,
+    pub source_device_id: Option<u32>,
+    pub physical_location: Option<String>,
+    pub bus_type: Option<u16>,
+}
+
+pub(crate) enum DirectInputDeviceBacking {
+    Correlated(SharedDirectLease),
+    Standalone {
+        minor: u32,
+        #[cfg(test)]
+        input_device: InputDevice,
+        starnix_device: Device,
+    },
+}
+
 /// Represents an active or registered direct input device managed by [`DirectInputManager`].
-#[derive(Clone)]
+///
+/// In [`DirectInputDeviceBacking::Correlated`] mode (`source_device_id` correlation is active),
+/// `InputEventsRelay` owns `/dev/input/eventX` and its `InputDeviceInfo`, so no standalone minor
+/// or character device is registered.
 pub(crate) struct DirectInputDevice {
     pub(crate) device_id: u32,
+    pub(crate) backing: DirectInputDeviceBacking,
     pub(crate) instance_name: String,
-    pub(crate) minor: u32,
-    pub(crate) input_device: InputDevice,
-    pub(crate) starnix_device: Device,
+    pub(crate) open_files: OpenedFiles,
     pub(crate) device_proxy: fir::InputDeviceProxy,
     pub(crate) converter: Arc<LockDepMutex<InputReportConverter, DirectInputConverterLock>>,
 }
 
+impl DirectInputDevice {
+    pub(crate) fn source_device_id(&self) -> Option<u32> {
+        match &self.backing {
+            DirectInputDeviceBacking::Correlated(lease) => Some(lease.source_device_id()),
+            DirectInputDeviceBacking::Standalone { .. } => None,
+        }
+    }
+
+    pub(crate) fn minor(&self) -> Option<u32> {
+        match &self.backing {
+            DirectInputDeviceBacking::Correlated(_) => None,
+            DirectInputDeviceBacking::Standalone { minor, .. } => Some(*minor),
+        }
+    }
+}
+
+/// Non-owning test snapshot of [`DirectInputDevice`] that omits [`SharedDirectLease`] so tests
+/// cannot accidentally clone or retain an RAII lease.
+#[cfg(test)]
+pub(crate) struct DirectInputDeviceSnapshot {
+    pub(crate) source_device_id: Option<u32>,
+    pub(crate) minor: Option<u32>,
+    pub(crate) open_files: OpenedFiles,
+    pub(crate) input_device: Option<InputDevice>,
+    pub(crate) starnix_device: Option<Device>,
+    pub(crate) converter: Arc<LockDepMutex<InputReportConverter, DirectInputConverterLock>>,
+}
+
+#[cfg(test)]
+impl From<&DirectInputDevice> for DirectInputDeviceSnapshot {
+    fn from(device: &DirectInputDevice) -> Self {
+        let (minor, input_device, starnix_device) = match &device.backing {
+            DirectInputDeviceBacking::Correlated(_) => (None, None, None),
+            DirectInputDeviceBacking::Standalone { minor, input_device, starnix_device } => {
+                (Some(*minor), Some(input_device.clone()), Some(starnix_device.clone()))
+            }
+        };
+        Self {
+            source_device_id: device.source_device_id(),
+            minor,
+            open_files: device.open_files.clone(),
+            input_device,
+            starnix_device,
+            converter: device.converter.clone(),
+        }
+    }
+}
+
 impl std::fmt::Debug for DirectInputDevice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let starnix_device = match &self.backing {
+            DirectInputDeviceBacking::Correlated(_) => None,
+            DirectInputDeviceBacking::Standalone { starnix_device, .. } => Some(starnix_device),
+        };
         f.debug_struct("DirectInputDevice")
             .field("device_id", &self.device_id)
+            .field("source_device_id", &self.source_device_id())
             .field("instance_name", &self.instance_name)
-            .field("minor", &self.minor)
-            .field("starnix_device", &self.starnix_device)
+            .field("minor", &self.minor())
+            .field("starnix_device", &starnix_device)
             .finish()
     }
 }
@@ -192,6 +638,7 @@ pub struct DirectInputManager {
     next_device_id: AtomicU32,
     state: LockDepMutex<DirectInputState, DirectInputStateLock>,
     reserved_minors: LockDepMutex<HashSet<u32>, DirectInputReservedMinorsLock>,
+    shared_source_devices: Arc<SharedSourceDevices>,
     spawner: TaskSpawner,
     executor_thread: std::thread::ThreadId,
     _scope_guard: Option<fasync::Scope>,
@@ -219,11 +666,12 @@ impl Drop for DirectInputManager {
         // Drain devices unconditionally before `_shutdown_tx` drops so every `InputDeviceProxy`
         // (whose `RWHandle` may be bound to the kthread executor) drops prior to executor teardown.
         let devices = std::mem::take(&mut state.devices);
-        if let Some(kernel) = self.kernel.upgrade() {
-            for (_, device) in devices {
-                unregister_device(&kernel, device.starnix_device);
-            }
+        let kernel = self.kernel.upgrade();
+        let mut empty_report = None;
+        for (_, device) in devices {
+            teardown_device(kernel.as_ref(), device, &mut empty_report);
         }
+        self.shared_source_devices.set_direct_ownership_active(false);
     }
 }
 
@@ -239,6 +687,21 @@ impl DirectInputManager {
         ownership_event: Option<zx::Event>,
     ) -> Arc<Self> {
         Self::new_with_channel(kernel, shortcut_handler, ownership_event, None)
+    }
+
+    pub(crate) fn shared_source_devices(&self) -> Arc<SharedSourceDevices> {
+        self.shared_source_devices.clone()
+    }
+
+    /// Refreshes touch coordinate scaling on all correlated devices from `shared_source_devices`.
+    pub(crate) fn refresh_correlated_display_size(&self) {
+        let display_size = self.shared_source_devices.display_size();
+        let state = self.state.lock();
+        for device in state.devices.values() {
+            if device.source_device_id().is_some() {
+                device.converter.lock().set_display_size(display_size);
+            }
+        }
     }
 
     fn new_inner(
@@ -265,6 +728,9 @@ impl DirectInputManager {
                 watcher_abort_handles: HashMap::new(),
             }),
             reserved_minors: LockDepMutex::new(HashSet::new()),
+            shared_source_devices: Arc::new(SharedSourceDevices::new_with_ownership(
+                initial_active,
+            )),
             spawner,
             executor_thread,
             _scope_guard: scope_guard,
@@ -600,56 +1066,45 @@ impl DirectInputManager {
         !self.state.lock().devices.is_empty()
     }
 
-    /// Pauses all direct reader loops, marks direct input ownership inactive,
-    /// and flushes synthetic release events for any active touches/buttons.
+    /// Pauses all direct reader loops, flushes synthetic release events for any active
+    /// touches/buttons, and then marks direct input ownership inactive.
     pub(crate) fn pause(&self) {
         let mut state = self.state.lock();
         if state.is_paused {
             return;
         }
         state.is_paused = true;
-        self.ownership_active.write(&state).store(false, Ordering::SeqCst);
         for (_, handle) in state.abort_handles.drain() {
             handle.abort();
         }
 
-        // Flush releases for all registered direct input devices to avoid stuck contacts/buttons.
-        let empty_report = fir::InputReport {
-            event_time: Some(zx::MonotonicInstant::get().into_nanos()),
-            touch: Some(fir::TouchInputReport { contacts: Some(vec![]), ..Default::default() }),
-            mouse: Some(fir::MouseInputReport {
-                pressed_buttons: Some(vec![]),
-                ..Default::default()
-            }),
-            keyboard: Some(fir::KeyboardInputReport {
-                pressed_keys3: Some(vec![]),
-                ..Default::default()
-            }),
-            consumer_control: Some(fir::ConsumerControlInputReport {
-                pressed_buttons: Some(vec![]),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        // Flush releases for all registered direct input devices to avoid stuck contacts/buttons
+        // before clearing `ownership_active` so `InputEventsRelay` cannot inject UI presses ahead
+        // of direct release events.
+        let empty_report = empty_release_report();
         for device in state.devices.values() {
-            let mut conv = device.converter.lock();
-            conv.paused = true;
-            let releases = conv.handle_report(&empty_report);
-            if !releases.is_empty() {
-                device.input_device.dispatch_events(&releases);
-            }
+            flush_device_releases(device, &empty_report);
         }
+        self.shared_source_devices.set_direct_ownership_active(false);
+        self.ownership_active.write(&state).store(false, Ordering::SeqCst);
     }
 
-    /// Synchronously resumes all direct reader loops and marks direct input ownership active.
+    /// Synchronously flushes any active correlated relay state, resumes all direct reader loops,
+    /// and marks direct input ownership active.
     pub(crate) fn resume(self: &Arc<Self>) {
         let mut state = self.state.lock();
         if !state.is_paused {
             return;
         }
         state.is_paused = false;
-        self.resume_generation.write(&state).fetch_add(1, Ordering::SeqCst);
+        let generation = self.resume_generation.write(&state).fetch_add(1, Ordering::SeqCst) + 1;
         self.ownership_active.write(&state).store(true, Ordering::SeqCst);
+
+        // Flush stale active relay contacts/buttons/keys into shared `OpenedFiles` synchronously
+        // before spawning direct reader tasks so a fast direct press cannot be canceled later by
+        // `InputEventsRelay::flush_all_releases()`, and mark direct ownership active under the same
+        // lock so a racing relay kthread cannot emit a UI press after the flush.
+        self.shared_source_devices.begin_direct_ownership_and_flush_releases(generation);
 
         for device in state.devices.values() {
             let mut conv = device.converter.lock();
@@ -661,19 +1116,32 @@ impl DirectInputManager {
         let to_spawn: Vec<(
             u32,
             fir::InputDeviceProxy,
-            InputDevice,
+            OpenedFiles,
             Arc<LockDepMutex<InputReportConverter, DirectInputConverterLock>>,
+            Option<(Arc<SharedSourceDevices>, u64)>,
         )> = state
             .devices
             .iter()
             .filter(|(id, _)| !state.abort_handles.contains_key(id))
             .map(|(id, dev)| {
-                (*id, dev.device_proxy.clone(), dev.input_device.clone(), dev.converter.clone())
+                (
+                    *id,
+                    dev.device_proxy.clone(),
+                    dev.open_files.clone(),
+                    dev.converter.clone(),
+                    dev.source_device_id().map(|_| (self.shared_source_devices.clone(), 0)),
+                )
             })
             .collect();
 
-        for (device_id, device_proxy, input_device, converter) in to_spawn {
-            let handle = self.spawn_reader_task(device_id, device_proxy, input_device, converter);
+        for (device_id, device_proxy, open_files, converter, correlated_display_sync) in to_spawn {
+            let handle = self.spawn_reader_task(
+                device_id,
+                device_proxy,
+                open_files,
+                converter,
+                correlated_display_sync,
+            );
             state.abort_handles.insert(device_id, handle);
         }
     }
@@ -708,15 +1176,29 @@ impl DirectInputManager {
         device_client_end: ClientEnd<fir::InputDeviceMarker>,
         instance_name: Option<String>,
     ) -> Result<u32, Errno> {
+        self.add_device_client_end_with_options(
+            device_client_end,
+            DirectInputDeviceOptions { instance_name, ..Default::default() },
+        )
+        .await
+    }
+
+    /// Registers an input driver `ClientEnd` with correlation and metadata options on the
+    /// manager's executor.
+    pub(crate) async fn add_device_client_end_with_options(
+        self: &Arc<Self>,
+        device_client_end: ClientEnd<fir::InputDeviceMarker>,
+        options: DirectInputDeviceOptions,
+    ) -> Result<u32, Errno> {
         if std::thread::current().id() == self.executor_thread {
-            return self.add_device(device_client_end.into_proxy(), instance_name).await;
+            return self.add_device_with_options(device_client_end.into_proxy(), options).await;
         }
         let this = Arc::downgrade(self);
         self.spawner
             .compute(async move {
                 match this.upgrade() {
                     Some(this) => {
-                        this.add_device(device_client_end.into_proxy(), instance_name).await
+                        this.add_device_with_options(device_client_end.into_proxy(), options).await
                     }
                     None => Err(errno!(ENODEV)),
                 }
@@ -730,6 +1212,19 @@ impl DirectInputManager {
         self: &Arc<Self>,
         device_proxy: fir::InputDeviceProxy,
         instance_name: Option<String>,
+    ) -> Result<u32, Errno> {
+        self.add_device_with_options(
+            device_proxy,
+            DirectInputDeviceOptions { instance_name, ..Default::default() },
+        )
+        .await
+    }
+
+    /// Registers a discovered input driver instance with correlation and metadata options.
+    async fn add_device_with_options(
+        self: &Arc<Self>,
+        device_proxy: fir::InputDeviceProxy,
+        options: DirectInputDeviceOptions,
     ) -> Result<u32, Errno> {
         let descriptor = device_proxy
             .get_descriptor()
@@ -747,7 +1242,7 @@ impl DirectInputManager {
                 log_warn!("Failed getting descriptor: {:?}", e);
                 errno!(EIO)
             })?;
-        self.add_device_with_descriptor(device_proxy, instance_name, descriptor).await
+        self.add_device_with_descriptor_and_options(device_proxy, descriptor, options).await
     }
 
     /// Registers an input driver instance with a pre-fetched descriptor.
@@ -757,6 +1252,31 @@ impl DirectInputManager {
         instance_name: Option<String>,
         descriptor: fir::DeviceDescriptor,
     ) -> Result<u32, Errno> {
+        self.add_device_with_descriptor_and_options(
+            device_proxy,
+            descriptor,
+            DirectInputDeviceOptions { instance_name, ..Default::default() },
+        )
+        .await
+    }
+
+    /// Registers an input driver instance with a pre-fetched descriptor and options.
+    ///
+    /// When `options.source_device_id` is `Some`, `InputEventsRelay` owns the single
+    /// `/dev/input/eventX` character device and its `InputDeviceInfo` (`minor`, `input_device`,
+    /// and `starnix_device` are `None`, and `instance_name`, `physical_location`, and `bus_type`
+    /// are ignored). This correlation mode requires an active `InputEventsRelay` `DeviceListener`
+    /// and suppresses secondary functions, optional multitouch axes, >11 touch slots, and
+    /// unadvertised keys/buttons.
+    ///
+    /// When `options.source_device_id` is `None`, registers a standalone `/dev/input/eventX`
+    /// character device, ignoring `bus_type == Some(0)` and empty `physical_location` strings.
+    pub(crate) async fn add_device_with_descriptor_and_options(
+        self: &Arc<Self>,
+        device_proxy: fir::InputDeviceProxy,
+        descriptor: fir::DeviceDescriptor,
+        options: DirectInputDeviceOptions,
+    ) -> Result<u32, Errno> {
         if descriptor.touch.is_none()
             && descriptor.keyboard.is_none()
             && descriptor.mouse.is_none()
@@ -764,19 +1284,115 @@ impl DirectInputManager {
         {
             log_warn!(
                 "Ignoring unsupported direct input device {:?}: descriptor has no touch, keyboard, mouse, or consumer_control capabilities",
-                instance_name
+                options.instance_name
             );
             return Err(errno!(ENOTSUP));
         }
 
-        let device_id = self.next_device_id.fetch_add(1, Ordering::Relaxed);
-        let name = instance_name.unwrap_or_else(|| format!("direct_input_{device_id}"));
-
         let kernel = self.kernel.upgrade().ok_or_else(|| errno!(ENODEV))?;
-        let inspect_node = kernel.inspect_node.clone_weak();
+        let device_id = self.next_device_id.fetch_add(1, Ordering::Relaxed);
+        let name = options.instance_name.unwrap_or_else(|| format!("direct_input_{device_id}"));
 
+        let (backing, open_files) = if let Some(source_device_id) = options.source_device_id {
+            if !self.shared_source_devices.is_device_listener_active() {
+                log_warn!(
+                    "Registering correlated synthetic device {:?} (source_device_id={}) without an active InputEventsRelay DeviceListener; no /dev/input/eventX node will be created by the relay",
+                    name,
+                    source_device_id
+                );
+            }
+            warn_on_unsupported_correlated_capabilities(&descriptor, &name, source_device_id);
+            // Correlated synthetic device: `InputEventsRelay` owns the single `/dev/input/eventX`
+            // node for `source_device_id`; share its `OpenedFiles` without registering a second
+            // character device.
+            let lease = self.shared_source_devices.acquire_for_direct(source_device_id);
+            let open_files = lease.open_files().clone();
+            (DirectInputDeviceBacking::Correlated(lease), open_files)
+        } else {
+            self.register_kernel_input_device(
+                &kernel,
+                &descriptor,
+                &name,
+                options.physical_location,
+                options.bus_type,
+            )?
+        };
+
+        let (display_size, display_size_seq) = if options.source_device_id.is_some() {
+            self.shared_source_devices.display_size_and_seq()
+        } else {
+            (None, 0)
+        };
+        let mut conv = if options.source_device_id.is_some() {
+            InputReportConverter::from_correlated_device_descriptor(&descriptor, display_size)
+        } else {
+            InputReportConverter::from_device_descriptor(&descriptor)
+        };
+
+        let this_weak = Arc::downgrade(self);
+        let watcher_proxy = device_proxy.clone();
+        let (watcher_task, watcher_abort_handle) = abortable(async move {
+            let _ = watcher_proxy.on_closed().await;
+            if let Some(this) = this_weak.upgrade() {
+                this.remove_device(device_id);
+            }
+        });
+        let correlated_display_sync = options
+            .source_device_id
+            .map(|_| (self.shared_source_devices.clone(), display_size_seq));
+        {
+            let mut state = self.state.lock();
+            conv.paused = state.is_paused;
+            let converter = Arc::new(LockDepMutex::new(conv));
+
+            let direct_device = DirectInputDevice {
+                device_id,
+                backing,
+                instance_name: name,
+                open_files: open_files.clone(),
+                device_proxy: device_proxy.clone(),
+                converter: converter.clone(),
+            };
+
+            state.devices.insert(device_id, direct_device);
+            state.watcher_abort_handles.insert(device_id, watcher_abort_handle);
+
+            if !state.is_paused {
+                let handle = self.spawn_reader_task(
+                    device_id,
+                    device_proxy,
+                    open_files,
+                    converter,
+                    correlated_display_sync,
+                );
+                state.abort_handles.insert(device_id, handle);
+            }
+        }
+
+        self.spawner.spawn(async move {
+            let _ = watcher_task.await;
+        });
+
+        Ok(device_id)
+    }
+
+    fn register_kernel_input_device(
+        &self,
+        kernel: &Arc<Kernel>,
+        descriptor: &fir::DeviceDescriptor,
+        name: &str,
+        physical_location: Option<String>,
+        bus_type: Option<u16>,
+    ) -> Result<(DirectInputDeviceBacking, OpenedFiles), Errno> {
+        let inspect_node = kernel.inspect_node.clone_weak();
+        let device_info = bus_type
+            .filter(|&bus| bus != 0)
+            .map(|bus_type| DeviceInfo { bus_type, ..Default::default() });
         let input_device =
-            InputDevice::from_device_descriptor(&descriptor, None, &name, &inspect_node);
+            InputDevice::from_device_descriptor(descriptor, device_info, name, &inspect_node);
+        if let Some(phys) = physical_location.filter(|p| !p.is_empty()) {
+            input_device.info.lock().phys = Some(phys);
+        }
 
         let mut tried_minors = HashSet::new();
         let (starnix_device, minor, _minor_guard) = loop {
@@ -784,7 +1400,7 @@ impl DirectInputManager {
                 let mut reserved = self.reserved_minors.lock();
                 let state = self.state.lock();
                 let mut used_minors: HashSet<u32> =
-                    state.devices.values().map(|d| d.minor).collect();
+                    state.devices.values().filter_map(|d| d.minor()).collect();
                 drop(state);
                 used_minors.extend(reserved.iter().copied());
                 used_minors.extend(tried_minors.iter().copied());
@@ -812,7 +1428,7 @@ impl DirectInputManager {
                 (cand, guard)
             };
 
-            match input_device.clone().register(&kernel, candidate_minor) {
+            match input_device.clone().register(kernel, candidate_minor) {
                 Ok(dev) => break (dev, candidate_minor, guard),
                 Err(e) => {
                     drop(guard);
@@ -824,47 +1440,15 @@ impl DirectInputManager {
                 }
             }
         };
-
-        let mut conv = InputReportConverter::from_device_descriptor(&descriptor);
-
-        let this_weak = Arc::downgrade(self);
-        let watcher_proxy = device_proxy.clone();
-        let (watcher_task, watcher_abort_handle) = abortable(async move {
-            let _ = watcher_proxy.on_closed().await;
-            if let Some(this) = this_weak.upgrade() {
-                this.remove_device(device_id);
-            }
-        });
-        {
-            let mut state = self.state.lock();
-            conv.paused = state.is_paused;
-            let converter = Arc::new(LockDepMutex::new(conv));
-
-            let direct_device = DirectInputDevice {
-                device_id,
-                instance_name: name,
-                minor,
-                input_device: input_device.clone(),
-                starnix_device,
-                device_proxy: device_proxy.clone(),
-                converter: converter.clone(),
-            };
-
-            state.devices.insert(device_id, direct_device);
-            state.watcher_abort_handles.insert(device_id, watcher_abort_handle);
-
-            if !state.is_paused {
-                let handle =
-                    self.spawn_reader_task(device_id, device_proxy, input_device, converter);
-                state.abort_handles.insert(device_id, handle);
-            }
-        }
-
-        self.spawner.spawn(async move {
-            let _ = watcher_task.await;
-        });
-
-        Ok(device_id)
+        #[cfg(test)]
+        let backing = DirectInputDeviceBacking::Standalone {
+            minor,
+            input_device: input_device.clone(),
+            starnix_device,
+        };
+        #[cfg(not(test))]
+        let backing = DirectInputDeviceBacking::Standalone { minor, starnix_device };
+        Ok((backing, input_device.open_files))
     }
 
     /// Spawns an asynchronous report reader task for the given device.
@@ -872,8 +1456,9 @@ impl DirectInputManager {
         self: &Arc<Self>,
         device_id: u32,
         device_proxy: fir::InputDeviceProxy,
-        input_device: InputDevice,
+        open_files: OpenedFiles,
         converter: Arc<LockDepMutex<InputReportConverter, DirectInputConverterLock>>,
+        correlated_display_sync: Option<(Arc<SharedSourceDevices>, u64)>,
     ) -> AbortHandle {
         let this_weak = Arc::downgrade(self);
         let ownership_active = self.ownership_active.clone();
@@ -895,12 +1480,13 @@ impl DirectInputManager {
                     let reader_proxy = v2_client.into_proxy();
                     Self::run_reports_reader_v2(
                         reader_proxy,
-                        input_device,
+                        open_files,
                         converter,
                         ownership_active,
                         shortcut_handler,
                         spawner,
                         ack_threshold,
+                        correlated_display_sync,
                     )
                     .await;
                 }
@@ -929,12 +1515,13 @@ impl DirectInputManager {
     /// Asynchronous report processing loop for `fuchsia.input.report.InputReportsReaderV2`.
     async fn run_reports_reader_v2(
         reader_proxy: fir::InputReportsReaderV2Proxy,
-        input_device: InputDevice,
+        open_files: OpenedFiles,
         converter: Arc<LockDepMutex<InputReportConverter, DirectInputConverterLock>>,
         ownership_active: Arc<LockGuarded<AtomicBool, DirectInputState>>,
         shortcut_handler: Option<Arc<dyn ButtonShortcutProcessor>>,
         spawner: TaskSpawner,
         ack_threshold: u64,
+        mut correlated_display_sync: Option<(Arc<SharedSourceDevices>, u64)>,
     ) {
         let mut event_stream = reader_proxy.take_event_stream();
         let mut last_acknowledged_stamp: u64 = 0;
@@ -947,6 +1534,17 @@ impl DirectInputManager {
                 }) => {
                     if ownership_active.load(Ordering::SeqCst) {
                         fuchsia_trace::duration!("input", "input-device-process-reports");
+                        if let Some((shared, last_seq)) = correlated_display_sync.as_mut() {
+                            let seq = shared.display_size_seq();
+                            if seq != *last_seq {
+                                // Read `shared_source_devices` before locking `converter` so
+                                // `DirectInputSharedSourceDevicesLock` is never nested inside
+                                // `DirectInputConverterLock`.
+                                let (display_size, new_seq) = shared.display_size_and_seq();
+                                converter.lock().set_display_size(display_size);
+                                *last_seq = new_seq;
+                            }
+                        }
                         for report in &reports {
                             if let Some(trace_id) = report.trace_id {
                                 fuchsia_trace::flow_end!("input", "input_report", trace_id.into());
@@ -954,7 +1552,7 @@ impl DirectInputManager {
                             process_input_report(
                                 report,
                                 &converter,
-                                &input_device,
+                                &open_files,
                                 shortcut_handler.as_ref(),
                                 &spawner,
                             );
@@ -994,16 +1592,16 @@ impl DirectInputManager {
             handle.abort();
         }
         if let Some(device) = removed {
-            if let Some(kernel) = self.kernel.upgrade() {
-                unregister_device(&kernel, device.starnix_device);
-            }
+            let kernel = self.kernel.upgrade();
+            let mut empty_report = None;
+            teardown_device(kernel.as_ref(), device, &mut empty_report);
         }
     }
 
-    /// Returns a registered device by its ID.
+    /// Returns a non-owning snapshot of a registered device by its ID.
     #[cfg(test)]
-    pub(crate) fn device(&self, device_id: u32) -> Option<DirectInputDevice> {
-        self.state.lock().devices.get(&device_id).cloned()
+    pub(crate) fn device(&self, device_id: u32) -> Option<DirectInputDeviceSnapshot> {
+        self.state.lock().devices.get(&device_id).map(DirectInputDeviceSnapshot::from)
     }
 
     /// Returns the number of registered devices.
@@ -1085,10 +1683,124 @@ impl DirectInputManager {
     }
 }
 
+fn teardown_device(
+    kernel: Option<&Arc<Kernel>>,
+    device: DirectInputDevice,
+    empty_report: &mut Option<fir::InputReport>,
+) {
+    // Correlated devices share `InputEventsRelay`'s `/dev/input/eventX` node, which stays open
+    // after direct teardown, so flush releases to prevent stuck contacts/buttons (standalone
+    // devices unregister their character device instead).
+    if device.source_device_id().is_some() {
+        let report = empty_report.get_or_insert_with(empty_release_report);
+        flush_device_releases(&device, report);
+    }
+    if let DirectInputDeviceBacking::Standalone { starnix_device, .. } = device.backing {
+        if let Some(kernel) = kernel {
+            unregister_device(kernel, starnix_device);
+        }
+    }
+}
+
+fn empty_release_report() -> fir::InputReport {
+    fir::InputReport {
+        event_time: Some(zx::MonotonicInstant::get().into_nanos()),
+        // Leave `pressed_buttons: None` so `TouchReportConverter::handle()` does not classify
+        // this as a button-only report with empty contacts and skip lifting active touches; touch
+        // buttons are released separately in `flush_device_releases()`.
+        touch: Some(fir::TouchInputReport {
+            contacts: Some(vec![]),
+            pressed_buttons: None,
+            ..Default::default()
+        }),
+        mouse: Some(fir::MouseInputReport { pressed_buttons: Some(vec![]), ..Default::default() }),
+        keyboard: Some(fir::KeyboardInputReport {
+            pressed_keys3: Some(vec![]),
+            ..Default::default()
+        }),
+        consumer_control: Some(fir::ConsumerControlInputReport {
+            pressed_buttons: Some(vec![]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn flush_device_releases(device: &DirectInputDevice, empty_report: &fir::InputReport) {
+    let mut conv = device.converter.lock();
+    if !conv.paused {
+        conv.paused = true;
+        let mut releases = conv.handle_report(empty_report);
+        let touch_button_release_report = fir::InputReport {
+            event_time: empty_report.event_time,
+            touch: Some(fir::TouchInputReport {
+                contacts: None,
+                pressed_buttons: Some(vec![]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        releases.extend(conv.handle_report(&touch_button_release_report));
+        if !releases.is_empty() {
+            let _ = device.open_files.lock().dispatch_events(&releases);
+        }
+    }
+}
+
+fn warn_on_unsupported_correlated_capabilities(
+    descriptor: &fir::DeviceDescriptor,
+    name: &str,
+    source_device_id: u32,
+) {
+    let function_count = usize::from(descriptor.touch.is_some())
+        + usize::from(descriptor.keyboard.is_some() || descriptor.consumer_control.is_some())
+        + usize::from(descriptor.mouse.is_some());
+    if function_count > 1 {
+        log_warn!(
+            "Correlated synthetic device {:?} (source_device_id={}) declares multiple device functions; secondary functions are suppressed on the primary InputEventsRelay node",
+            name,
+            source_device_id
+        );
+    }
+    if let Some(touch_input) = descriptor.touch.as_ref().and_then(|t| t.input.as_ref()) {
+        if touch_input.touch_type == Some(fir::TouchType::Touchpad) {
+            log_warn!(
+                "Correlated synthetic device {:?} (source_device_id={}) uses TouchType::Touchpad, which is not advertised on the InputEventsRelay touchscreen node",
+                name,
+                source_device_id
+            );
+        }
+        if touch_input.contacts.as_ref().is_some_and(|contacts| {
+            contacts.iter().any(|c| {
+                c.pressure.is_some() || c.contact_width.is_some() || c.contact_height.is_some()
+            })
+        }) {
+            log_warn!(
+                "Correlated synthetic device {:?} (source_device_id={}) declares pressure or contact size axes not advertised on the InputEventsRelay node; those axes are suppressed",
+                name,
+                source_device_id
+            );
+        }
+    }
+    if descriptor
+        .keyboard
+        .as_ref()
+        .and_then(|k| k.output.as_ref())
+        .and_then(|o| o.leds.as_ref())
+        .is_some_and(|leds| !leds.is_empty())
+    {
+        log_warn!(
+            "Correlated synthetic device {:?} (source_device_id={}) declares keyboard LEDs (EV_LED), which are not advertised on the InputEventsRelay node and are suppressed",
+            name,
+            source_device_id
+        );
+    }
+}
+
 fn process_input_report(
     report: &fir::InputReport,
     converter: &LockDepMutex<InputReportConverter, DirectInputConverterLock>,
-    input_device: &InputDevice,
+    open_files: &OpenedFiles,
     shortcut_handler: Option<&Arc<dyn ButtonShortcutProcessor>>,
     spawner: &TaskSpawner,
 ) {
@@ -1114,7 +1826,7 @@ fn process_input_report(
     if !conv.paused {
         let events = conv.handle_report(report);
         if !events.is_empty() {
-            input_device.dispatch_events(&events);
+            let _ = open_files.lock().dispatch_events(&events);
         }
     }
 }
@@ -1453,7 +2165,12 @@ mod tests {
                 manager.add_device(device_proxy, Some("touch0".to_string())).await.unwrap();
             let dev = manager.device(device_id).expect("device added");
 
-            let file_handle = dev.input_device.open_test(&current_task).expect("open input device");
+            let file_handle = dev
+                .input_device
+                .as_ref()
+                .expect("input_device")
+                .open_test(&current_task)
+                .expect("open input device");
 
             let reader_server = reader_receiver.await.unwrap();
             let (_, reader_control) = reader_server.into_stream_and_control_handle();
@@ -1690,7 +2407,12 @@ mod tests {
             let device_id =
                 manager.add_device(device_proxy, Some("touch0".to_string())).await.unwrap();
             let dev = manager.device(device_id).expect("device added");
-            let file_handle = dev.input_device.open_test(&current_task).expect("open input device");
+            let file_handle = dev
+                .input_device
+                .as_ref()
+                .expect("input_device")
+                .open_test(&current_task)
+                .expect("open input device");
 
             // Simulate unowned input while keeping the active reader loop running
             manager.ownership_active.write(&manager.state.lock()).store(false, Ordering::SeqCst);
@@ -1930,7 +2652,12 @@ mod tests {
                 manager.add_device(device_proxy, Some("touch0".to_string())).await.unwrap();
             let dev = manager.device(device_id).expect("device added");
 
-            let file_handle = dev.input_device.open_test(&current_task).expect("open input device");
+            let file_handle = dev
+                .input_device
+                .as_ref()
+                .expect("input_device")
+                .open_test(&current_task)
+                .expect("open input device");
 
             let reader_server = reader_receiver.next().await.unwrap();
             let (_, reader_control) = reader_server.into_stream_and_control_handle();
@@ -2221,7 +2948,12 @@ mod tests {
                 manager.add_device(device_proxy, Some("touch0".to_string())).await.unwrap();
             let dev = manager.device(device_id).expect("device added");
 
-            let file_handle = dev.input_device.open_test(&current_task).expect("open input device");
+            let file_handle = dev
+                .input_device
+                .as_ref()
+                .expect("input_device")
+                .open_test(&current_task)
+                .expect("open input device");
 
             let reader_server = reader_receiver.await.unwrap();
             let (_, reader_control) = reader_server.into_stream_and_control_handle();
@@ -2394,10 +3126,22 @@ mod tests {
             let touch_dev = manager.device(touch_id).expect("touch device exists");
             let mouse_dev = manager.device(mouse_id).expect("mouse device exists");
             assert_ne!(touch_id, mouse_id);
-            assert_ne!(touch_dev.minor, mouse_dev.minor);
+            let touch_minor = touch_dev.minor.expect("touch minor");
+            let mouse_minor = mouse_dev.minor.expect("mouse minor");
+            assert_ne!(touch_minor, mouse_minor);
 
-            let touch_file = touch_dev.input_device.open_test(&current_task).expect("open touch");
-            let mouse_file = mouse_dev.input_device.open_test(&current_task).expect("open mouse");
+            let touch_file = touch_dev
+                .input_device
+                .as_ref()
+                .expect("touch input_device")
+                .open_test(&current_task)
+                .expect("open touch");
+            let mouse_file = mouse_dev
+                .input_device
+                .as_ref()
+                .expect("mouse input_device")
+                .open_test(&current_task)
+                .expect("open mouse");
 
             let touch_reader_server = touch_reader_receiver.next().await.unwrap();
             let (_, touch_reader_control) = touch_reader_server.into_stream_and_control_handle();
@@ -2612,10 +3356,11 @@ mod tests {
             let dev = manager.device(touch_id).expect("device added");
 
             // Verify minor is allocated within DIRECT_INPUT_MINOR_RANGE (64..128)
+            let minor = dev.minor.expect("minor");
             assert!(
-                crate::DIRECT_INPUT_MINOR_RANGE.contains(&dev.minor),
+                crate::DIRECT_INPUT_MINOR_RANGE.contains(&minor),
                 "Direct input minor {} must fall within DIRECT_INPUT_MINOR_RANGE ({:?})",
-                dev.minor,
+                minor,
                 crate::DIRECT_INPUT_MINOR_RANGE
             );
         })
@@ -2683,7 +3428,12 @@ mod tests {
             let device_id =
                 manager.add_device(device_proxy, Some("touch0".to_string())).await.unwrap();
             let dev = manager.device(device_id).expect("device added");
-            let file_handle = dev.input_device.open_test(&current_task).expect("open input device");
+            let file_handle = dev
+                .input_device
+                .as_ref()
+                .expect("input_device")
+                .open_test(&current_task)
+                .expect("open input device");
             assert_eq!(manager.num_devices(), 1);
             assert!(reader_receiver.try_recv().is_err());
 
@@ -2984,7 +3734,7 @@ mod tests {
                 .await
                 .expect("add_device_with_descriptor skips conflicting minor");
             let dev = manager.device(device_id).expect("registered device");
-            assert_eq!(dev.minor, first_minor + 1);
+            assert_eq!(dev.minor, Some(first_minor + 1));
         })
         .await;
     }
@@ -3070,6 +3820,8 @@ mod tests {
                 .device(device_id)
                 .expect("device added")
                 .input_device
+                .as_ref()
+                .expect("input_device")
                 .open_test(&current_task)
                 .expect("open input device");
 
@@ -3260,5 +4012,792 @@ mod tests {
             assert_eq!(manager.num_devices(), 0);
         })
         .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_shared_source_devices_direct_refcounting() {
+        let shared = Arc::new(SharedSourceDevices::default());
+        const SOURCE_ID: u32 = 42;
+
+        let lease1 = shared.acquire_for_direct(SOURCE_ID);
+        assert!(shared.contains(SOURCE_ID));
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared.direct_count(SOURCE_ID), 1);
+        assert!(!shared.relay_active(SOURCE_ID));
+
+        let lease2 = shared.acquire_for_direct(SOURCE_ID);
+        assert!(Arc::ptr_eq(lease1.open_files(), lease2.open_files()));
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared.direct_count(SOURCE_ID), 2);
+
+        let lease3 = shared.acquire_for_direct(SOURCE_ID);
+        assert!(Arc::ptr_eq(lease1.open_files(), lease3.open_files()));
+        assert_eq!(shared.direct_count(SOURCE_ID), 3);
+
+        drop(lease3);
+        assert!(shared.contains(SOURCE_ID));
+        assert_eq!(shared.direct_count(SOURCE_ID), 2);
+
+        drop(lease2);
+        assert!(shared.contains(SOURCE_ID));
+        assert_eq!(shared.direct_count(SOURCE_ID), 1);
+
+        // With relay also active, dropping the last direct lease keeps the entry alive.
+        let relay_lease = shared.acquire_for_relay(SOURCE_ID);
+        assert!(Arc::ptr_eq(lease1.open_files(), relay_lease.open_files()));
+        assert!(shared.relay_active(SOURCE_ID));
+        assert_eq!(shared.direct_count(SOURCE_ID), 1);
+
+        drop(lease1);
+        assert!(shared.contains(SOURCE_ID));
+        assert_eq!(shared.direct_count(SOURCE_ID), 0);
+        assert!(shared.relay_active(SOURCE_ID));
+
+        // Dropping the relay lease removes the entry now that direct_count == 0 and !relay_active.
+        drop(relay_lease);
+        assert!(!shared.contains(SOURCE_ID));
+        assert_eq!(shared.len(), 0);
+    }
+
+    #[::fuchsia::test]
+    fn test_shared_source_devices_interleavings() {
+        let shared = Arc::new(SharedSourceDevices::default());
+
+        // Interleaving 1: relay acquires first, multiple direct acquire, relay drops first.
+        const ID_1: u32 = 10;
+        let relay_lease = shared.acquire_for_relay(ID_1);
+        let direct_lease_a = shared.acquire_for_direct(ID_1);
+        let direct_lease_b = shared.acquire_for_direct(ID_1);
+        assert!(Arc::ptr_eq(relay_lease.open_files(), direct_lease_a.open_files()));
+        assert!(Arc::ptr_eq(relay_lease.open_files(), direct_lease_b.open_files()));
+        assert!(shared.relay_active(ID_1));
+        assert_eq!(shared.direct_count(ID_1), 2);
+
+        drop(relay_lease);
+        assert!(shared.contains(ID_1));
+        assert!(!shared.relay_active(ID_1));
+        assert_eq!(shared.direct_count(ID_1), 2);
+
+        drop(direct_lease_a);
+        assert!(shared.contains(ID_1));
+        assert_eq!(shared.direct_count(ID_1), 1);
+
+        drop(direct_lease_b);
+        assert!(!shared.contains(ID_1));
+        assert_eq!(shared.len(), 0);
+
+        // Interleaving 2: direct acquires first, relay acquires twice (idempotent flag), direct drops first.
+        const ID_2: u32 = 20;
+        let d_lease = shared.acquire_for_direct(ID_2);
+        let r_lease_1 = shared.acquire_for_relay(ID_2);
+        let r_lease_2 = shared.acquire_for_relay(ID_2);
+        assert!(Arc::ptr_eq(d_lease.open_files(), r_lease_1.open_files()));
+        assert!(Arc::ptr_eq(d_lease.open_files(), r_lease_2.open_files()));
+        assert!(shared.relay_active(ID_2));
+        assert_eq!(shared.direct_count(ID_2), 1);
+
+        drop(d_lease);
+        assert!(shared.contains(ID_2));
+        assert_eq!(shared.direct_count(ID_2), 0);
+        assert!(shared.relay_active(ID_2));
+
+        drop(r_lease_1);
+        drop(r_lease_2);
+        assert!(!shared.contains(ID_2));
+        assert_eq!(shared.len(), 0);
+    }
+
+    #[::fuchsia::test]
+    async fn test_direct_input_manager_drop_releases_shared_source_devices() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let manager = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            let shared = manager.shared_source_devices();
+
+            const SOURCE_DIRECT_ONLY: u32 = 101;
+            const SOURCE_SHARED_WITH_RELAY: u32 = 102;
+
+            // Keep server ends alive so devices remain active until `DirectInputManager` drops.
+            let (proxy1, _server1) = endpoints::create_proxy::<fir::InputDeviceMarker>();
+            let (proxy2, _server2) = endpoints::create_proxy::<fir::InputDeviceMarker>();
+            let (proxy3, _server3) = endpoints::create_proxy::<fir::InputDeviceMarker>();
+
+            manager
+                .add_device_with_descriptor_and_options(
+                    proxy1,
+                    make_test_descriptor(),
+                    DirectInputDeviceOptions {
+                        source_device_id: Some(SOURCE_DIRECT_ONLY),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("add first direct device for SOURCE_DIRECT_ONLY");
+            manager
+                .add_device_with_descriptor_and_options(
+                    proxy2,
+                    make_test_descriptor(),
+                    DirectInputDeviceOptions {
+                        source_device_id: Some(SOURCE_DIRECT_ONLY),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("add second direct device for SOURCE_DIRECT_ONLY");
+
+            let relay_lease = shared.acquire_for_relay(SOURCE_SHARED_WITH_RELAY);
+            manager
+                .add_device_with_descriptor_and_options(
+                    proxy3,
+                    make_test_descriptor(),
+                    DirectInputDeviceOptions {
+                        source_device_id: Some(SOURCE_SHARED_WITH_RELAY),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("add direct device for SOURCE_SHARED_WITH_RELAY");
+
+            assert_eq!(manager.num_devices(), 3);
+            assert_eq!(shared.direct_count(SOURCE_DIRECT_ONLY), 2);
+            assert!(!shared.relay_active(SOURCE_DIRECT_ONLY));
+            assert_eq!(shared.direct_count(SOURCE_SHARED_WITH_RELAY), 1);
+            assert!(shared.relay_active(SOURCE_SHARED_WITH_RELAY));
+
+            // Drop `DirectInputManager` while all correlated devices are still active.
+            drop(manager);
+
+            assert!(!shared.contains(SOURCE_DIRECT_ONLY));
+            assert!(shared.contains(SOURCE_SHARED_WITH_RELAY));
+            assert_eq!(shared.direct_count(SOURCE_SHARED_WITH_RELAY), 0);
+            assert!(shared.relay_active(SOURCE_SHARED_WITH_RELAY));
+
+            drop(relay_lease);
+            assert!(!shared.contains(SOURCE_SHARED_WITH_RELAY));
+            assert_eq!(shared.len(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_pause_keeps_ownership_active_until_releases_queued() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let manager = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            manager.set_ownership_active(true);
+
+            const SOURCE_ID: u32 = 700;
+            let relay_lease = manager.shared_source_devices().acquire_for_relay(SOURCE_ID);
+
+            let (proxy, _server) = endpoints::create_proxy::<fir::InputDeviceMarker>();
+            let device_id = manager
+                .add_device_with_descriptor_and_options(
+                    proxy,
+                    make_test_descriptor(),
+                    DirectInputDeviceOptions {
+                        source_device_id: Some(SOURCE_ID),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("add touch device");
+            let dev = manager.device(device_id).expect("device must be registered");
+
+            // Press a touch contact so `pause()` has release events to queue.
+            let touch_down = fir::InputReport {
+                event_time: Some(100_000_000),
+                touch: Some(fir::TouchInputReport {
+                    contacts: Some(vec![fir::ContactInputReport {
+                        contact_id: Some(1),
+                        position_x: Some(100),
+                        position_y: Some(200),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let events = dev.converter.lock().handle_report(&touch_down);
+            assert!(!events.is_empty());
+
+            let (probe_tx, probe_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+            let helper = std::thread::spawn(move || {
+                probe_rx.recv().expect("receive probe signal from on_dispatch_hook");
+                // Use a no-op dispatch closure so `InputEventRelayOpenedFilesLock` is not
+                // re-acquired while `on_dispatch_hook` already holds it.
+                let dispatched = relay_lease.sync_and_dispatch_if_relay_active(1, |_| {}, || {});
+                result_tx.send(dispatched).expect("send probe result");
+                relay_lease
+            });
+
+            let observed_during_release: Arc<starnix_sync::Mutex<Vec<(bool, bool, usize)>>> =
+                Arc::new(starnix_sync::Mutex::new(Vec::new()));
+            let observed_clone = observed_during_release.clone();
+            let manager_weak = Arc::downgrade(&manager);
+            dev.open_files.lock().set_on_dispatch_hook(move |dispatched| {
+                let has_lift = dispatched.iter().any(|e| {
+                    e.type_ == uapi::EV_ABS as u16
+                        && e.code == uapi::ABS_MT_TRACKING_ID as u16
+                        && e.value == -1
+                });
+                if has_lift {
+                    let active = manager_weak.upgrade().is_some_and(|m| m.is_ownership_active());
+                    probe_tx.send(()).expect("signal helper thread");
+                    let relay_dispatched = result_rx.recv().expect("receive relay probe result");
+                    observed_clone.lock().push((active, relay_dispatched, dispatched.len()));
+                }
+            });
+
+            manager.pause();
+
+            let relay_lease = helper.join().expect("helper thread must finish");
+            assert!(!manager.is_ownership_active());
+            assert!(
+                relay_lease.sync_and_dispatch_if_relay_active(1, |_| {}, || {}),
+                "direct_ownership_active must be cleared after pause() finishes"
+            );
+            let recorded = observed_during_release.lock();
+            assert_eq!(recorded.len(), 1);
+            assert!(
+                recorded[0].0,
+                "ownership_active must remain true while direct releases are queued"
+            );
+            assert!(
+                !recorded[0].1,
+                "direct_ownership_active must remain true while direct releases are queued"
+            );
+            assert!(recorded[0].2 > 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_correlated_device_suppresses_unadvertised_axes_and_capabilities() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let manager = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            manager.set_ownership_active(true);
+
+            const SOURCE_ID: u32 = 202;
+            let composite_descriptor = fir::DeviceDescriptor {
+                device_information: Some(fir::DeviceInformation {
+                    vendor_id: Some(0x18d1),
+                    product_id: Some(0xabcd),
+                    version: Some(1),
+                    product_name: Some("Correlated Composite Touch".to_string()),
+                    ..Default::default()
+                }),
+                touch: Some(fir::TouchDescriptor {
+                    input: Some(fir::TouchInputDescriptor {
+                        contacts: Some(vec![fir::ContactInputDescriptor {
+                            position_x: Some(fir::Axis {
+                                range: fir::Range { min: 0, max: 1000 },
+                                unit: fir::Unit { type_: fir::UnitType::Meters, exponent: -3 },
+                            }),
+                            position_y: Some(fir::Axis {
+                                range: fir::Range { min: 0, max: 2000 },
+                                unit: fir::Unit { type_: fir::UnitType::Meters, exponent: -3 },
+                            }),
+                            pressure: Some(fir::Axis {
+                                range: fir::Range { min: 0, max: 100 },
+                                unit: fir::Unit { type_: fir::UnitType::None, exponent: 0 },
+                            }),
+                            contact_width: Some(fir::Axis {
+                                range: fir::Range { min: 0, max: 100 },
+                                unit: fir::Unit { type_: fir::UnitType::None, exponent: 0 },
+                            }),
+                            contact_height: Some(fir::Axis {
+                                range: fir::Range { min: 0, max: 100 },
+                                unit: fir::Unit { type_: fir::UnitType::None, exponent: 0 },
+                            }),
+                            ..Default::default()
+                        }]),
+                        max_contacts: Some(20),
+                        touch_type: Some(fir::TouchType::Touchscreen),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                mouse: Some(fir::MouseDescriptor::default()),
+                keyboard: Some(fir::KeyboardDescriptor::default()),
+                ..Default::default()
+            };
+
+            let (device_client, device_server) =
+                endpoints::create_endpoints::<fir::InputDeviceMarker>();
+            let (reader_sender, reader_receiver) =
+                futures::channel::oneshot::channel::<ServerEnd<fir::InputReportsReaderV2Marker>>();
+            let mut reader_sender_opt = Some(reader_sender);
+            let _server_task = fasync::Task::local(async move {
+                let mut stream = device_server.into_stream();
+                while let Some(request) = stream.next().await {
+                    match request.unwrap() {
+                        fir::InputDeviceRequest::GetDescriptor { responder } => {
+                            responder.send(&composite_descriptor).unwrap();
+                        }
+                        fir::InputDeviceRequest::GetInputReportsReaderV2 {
+                            reader,
+                            responder,
+                            ..
+                        } => {
+                            if let Some(s) = reader_sender_opt.take() {
+                                let _ = s.send(reader);
+                            }
+                            responder.send(1).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let shared = manager.shared_source_devices();
+            let _relay_lease = shared.acquire_for_relay(SOURCE_ID);
+
+            let device_id = manager
+                .add_device_with_options(
+                    device_client.into_proxy(),
+                    DirectInputDeviceOptions {
+                        source_device_id: Some(SOURCE_ID),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("register correlated composite device");
+            let dev = manager.device(device_id).expect("device must be registered");
+            assert_eq!(
+                dev.converter.lock().touch.max_slots(),
+                starnix_modules_input_report_event_conversion::RELAY_MAX_TOUCH_SLOTS
+            );
+
+            let dispatched_events: Arc<starnix_sync::Mutex<Vec<uapi::input_event>>> =
+                Arc::new(starnix_sync::Mutex::new(Vec::new()));
+            let dispatched_clone = dispatched_events.clone();
+            dev.open_files.lock().set_on_dispatch_hook(move |events| {
+                dispatched_clone.lock().extend_from_slice(events);
+            });
+
+            let reader_server = reader_receiver.await.unwrap();
+            let (mut reader_stream, reader_control) =
+                reader_server.into_stream_and_control_handle();
+
+            // Send up to FIDL TOUCH_MAX_CONTACTS (10) contacts with pressure/width/height +
+            // mouse + keyboard fields.
+            let contacts = (1..=10)
+                .map(|id| fir::ContactInputReport {
+                    contact_id: Some(id),
+                    position_x: Some(id as i64 * 10),
+                    position_y: Some(id as i64 * 20),
+                    pressure: Some(50),
+                    contact_width: Some(30),
+                    contact_height: Some(40),
+                    ..Default::default()
+                })
+                .collect();
+            let report = fir::InputReport {
+                event_time: Some(100_000_000),
+                touch: Some(fir::TouchInputReport {
+                    contacts: Some(contacts),
+                    ..Default::default()
+                }),
+                mouse: Some(fir::MouseInputReport {
+                    movement_x: Some(15),
+                    pressed_buttons: Some(vec![1]),
+                    ..Default::default()
+                }),
+                keyboard: Some(fir::KeyboardInputReport {
+                    pressed_keys3: Some(vec![fidl_fuchsia_input::Key::A]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            reader_control.send_on_input_reports(vec![report], 1).expect("send report");
+
+            // Wait for reader to acknowledge the batch.
+            while let Some(Ok(req)) = reader_stream.next().await {
+                if matches!(req, fir::InputReportsReaderV2Request::AcknowledgeReports { .. }) {
+                    break;
+                }
+            }
+
+            let events = dispatched_events.lock().clone();
+            assert!(!events.is_empty());
+            assert!(events.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16 && e.code == uapi::ABS_MT_POSITION_X as u16
+            }));
+            assert!(events.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::BTN_TOUCH as u16 && e.value == 1
+            }));
+            // Optional MT axes must be suppressed.
+            assert!(!events.iter().any(|e| {
+                e.type_ == uapi::EV_ABS as u16
+                    && matches!(
+                        e.code as u32,
+                        uapi::ABS_MT_PRESSURE | uapi::ABS_MT_TOUCH_MAJOR | uapi::ABS_MT_TOUCH_MINOR
+                    )
+            }));
+            // FIDL `TOUCH_MAX_CONTACTS` is 10, so all 10 contacts map to slots `0..=9` while
+            // `max_slots()` is clamped to `RELAY_MAX_TOUCH_SLOTS` (11, `0..=10`).
+            let slots: Vec<i32> = events
+                .iter()
+                .filter(|e| e.type_ == uapi::EV_ABS as u16 && e.code == uapi::ABS_MT_SLOT as u16)
+                .map(|e| e.value)
+                .collect();
+            assert_eq!(slots, (0..10).collect::<Vec<_>>());
+            // Secondary mouse/keyboard capabilities must be suppressed.
+            assert!(!events.iter().any(|e| e.type_ == uapi::EV_REL as u16));
+            assert!(!events.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16
+                    && matches!(e.code as u32, uapi::KEY_A | uapi::BTN_LEFT)
+            }));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_flush_device_releases_lifts_touch_contacts_and_touch_buttons_on_pause_and_drop() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let manager = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            manager.set_ownership_active(true);
+
+            let make_touch_with_palm_descriptor = || fir::DeviceDescriptor {
+                touch: Some(fir::TouchDescriptor {
+                    input: Some(fir::TouchInputDescriptor {
+                        contacts: Some(vec![fir::ContactInputDescriptor {
+                            position_x: Some(fir::Axis {
+                                range: fir::Range { min: 0, max: 1000 },
+                                unit: fir::Unit { type_: fir::UnitType::Meters, exponent: -3 },
+                            }),
+                            position_y: Some(fir::Axis {
+                                range: fir::Range { min: 0, max: 2000 },
+                                unit: fir::Unit { type_: fir::UnitType::Meters, exponent: -3 },
+                            }),
+                            ..Default::default()
+                        }]),
+                        max_contacts: Some(10),
+                        touch_type: Some(fir::TouchType::Touchscreen),
+                        buttons: Some(vec![fir::TouchButton::Palm]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+            let touch_and_palm_down = fir::InputReport {
+                event_time: Some(100_000_000),
+                touch: Some(fir::TouchInputReport {
+                    contacts: Some(vec![fir::ContactInputReport {
+                        contact_id: Some(1),
+                        position_x: Some(100),
+                        position_y: Some(200),
+                        ..Default::default()
+                    }]),
+                    pressed_buttons: Some(vec![fir::TouchButton::Palm]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+            // 1. Verify `pause()` releases both the active touch contact and `TouchButton::Palm`.
+            const SOURCE_ID_PAUSE: u32 = 701;
+            let (proxy1, _server1) = endpoints::create_proxy::<fir::InputDeviceMarker>();
+            let dev1_id = manager
+                .add_device_with_descriptor_and_options(
+                    proxy1,
+                    make_touch_with_palm_descriptor(),
+                    DirectInputDeviceOptions {
+                        source_device_id: Some(SOURCE_ID_PAUSE),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("add correlated touch device for pause test");
+            let dev1 = manager.device(dev1_id).expect("dev1 must exist");
+
+            let down_events = dev1.converter.lock().handle_report(&touch_and_palm_down);
+            assert!(down_events.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::BTN_TOUCH as u16 && e.value == 1
+            }));
+            assert!(down_events.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::KEY_SLEEP as u16 && e.value == 1
+            }));
+
+            let pause_dispatched: Arc<starnix_sync::Mutex<Vec<uapi::input_event>>> =
+                Arc::new(starnix_sync::Mutex::new(Vec::new()));
+            let pause_dispatched_clone = pause_dispatched.clone();
+            dev1.open_files.lock().set_on_dispatch_hook(move |events| {
+                pause_dispatched_clone.lock().extend_from_slice(events);
+            });
+
+            manager.pause();
+
+            let pause_events = pause_dispatched.lock().clone();
+            assert!(
+                pause_events.iter().any(|e| {
+                    e.type_ == uapi::EV_ABS as u16
+                        && e.code == uapi::ABS_MT_TRACKING_ID as u16
+                        && e.value == -1
+                }),
+                "pause() must emit ABS_MT_TRACKING_ID = -1"
+            );
+            assert!(
+                pause_events.iter().any(|e| {
+                    e.type_ == uapi::EV_KEY as u16
+                        && e.code == uapi::BTN_TOUCH as u16
+                        && e.value == 0
+                }),
+                "pause() must emit BTN_TOUCH = 0"
+            );
+            assert!(
+                pause_events.iter().any(|e| {
+                    e.type_ == uapi::EV_KEY as u16
+                        && e.code == uapi::KEY_SLEEP as u16
+                        && e.value == 0
+                }),
+                "pause() must emit KEY_SLEEP = 0"
+            );
+
+            // 2. Verify `Drop` releases both the active touch contact and `TouchButton::Palm`
+            // on a correlated device whose shared `OpenedFiles` outlives `DirectInputManager`.
+            manager.resume();
+            const SOURCE_ID_DROP: u32 = 702;
+            let _relay_lease = manager.shared_source_devices().acquire_for_relay(SOURCE_ID_DROP);
+            let (proxy2, _server2) = endpoints::create_proxy::<fir::InputDeviceMarker>();
+            let dev2_id = manager
+                .add_device_with_descriptor_and_options(
+                    proxy2,
+                    make_touch_with_palm_descriptor(),
+                    DirectInputDeviceOptions {
+                        source_device_id: Some(SOURCE_ID_DROP),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("add correlated touch device for drop test");
+            let dev2 = manager.device(dev2_id).expect("dev2 must exist");
+            let drop_down_events = dev2.converter.lock().handle_report(&touch_and_palm_down);
+            assert!(!drop_down_events.is_empty());
+
+            let drop_dispatched: Arc<starnix_sync::Mutex<Vec<uapi::input_event>>> =
+                Arc::new(starnix_sync::Mutex::new(Vec::new()));
+            let drop_dispatched_clone = drop_dispatched.clone();
+            dev2.open_files.lock().set_on_dispatch_hook(move |events| {
+                drop_dispatched_clone.lock().extend_from_slice(events);
+            });
+            drop(dev2);
+            drop(manager);
+
+            let drop_events = drop_dispatched.lock().clone();
+            assert!(
+                drop_events.iter().any(|e| {
+                    e.type_ == uapi::EV_ABS as u16
+                        && e.code == uapi::ABS_MT_TRACKING_ID as u16
+                        && e.value == -1
+                }),
+                "Drop must emit ABS_MT_TRACKING_ID = -1"
+            );
+            assert!(
+                drop_events.iter().any(|e| {
+                    e.type_ == uapi::EV_KEY as u16
+                        && e.code == uapi::BTN_TOUCH as u16
+                        && e.value == 0
+                }),
+                "Drop must emit BTN_TOUCH = 0"
+            );
+            assert!(
+                drop_events.iter().any(|e| {
+                    e.type_ == uapi::EV_KEY as u16
+                        && e.code == uapi::KEY_SLEEP as u16
+                        && e.value == 0
+                }),
+                "Drop must emit KEY_SLEEP = 0"
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_flush_device_releases_consumer_control_buttons_on_pause_and_drop() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let manager = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            manager.set_ownership_active(true);
+
+            let make_consumer_control_descriptor = || fir::DeviceDescriptor {
+                consumer_control: Some(fir::ConsumerControlDescriptor {
+                    input: Some(fir::ConsumerControlInputDescriptor {
+                        buttons: Some(vec![
+                            fir::ConsumerControlButton::VolumeUp,
+                            fir::ConsumerControlButton::Power,
+                        ]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+            let buttons_down = fir::InputReport {
+                event_time: Some(100_000_000),
+                consumer_control: Some(fir::ConsumerControlInputReport {
+                    pressed_buttons: Some(vec![
+                        fir::ConsumerControlButton::VolumeUp,
+                        fir::ConsumerControlButton::Power,
+                    ]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+            // 1. Verify `pause()` releases held `ConsumerControl` buttons.
+            const SOURCE_ID_PAUSE: u32 = 703;
+            let (proxy1, _server1) = endpoints::create_proxy::<fir::InputDeviceMarker>();
+            let dev1_id = manager
+                .add_device_with_descriptor_and_options(
+                    proxy1,
+                    make_consumer_control_descriptor(),
+                    DirectInputDeviceOptions {
+                        source_device_id: Some(SOURCE_ID_PAUSE),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("add correlated consumer_control device for pause test");
+            let dev1 = manager.device(dev1_id).expect("dev1 must exist");
+
+            let down_events = dev1.converter.lock().handle_report(&buttons_down);
+            assert!(down_events.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16
+                    && e.code == uapi::KEY_VOLUMEUP as u16
+                    && e.value == 1
+            }));
+            assert!(down_events.iter().any(|e| {
+                e.type_ == uapi::EV_KEY as u16 && e.code == uapi::KEY_POWER as u16 && e.value == 1
+            }));
+
+            let pause_dispatched: Arc<starnix_sync::Mutex<Vec<uapi::input_event>>> =
+                Arc::new(starnix_sync::Mutex::new(Vec::new()));
+            let pause_dispatched_clone = pause_dispatched.clone();
+            dev1.open_files.lock().set_on_dispatch_hook(move |events| {
+                pause_dispatched_clone.lock().extend_from_slice(events);
+            });
+
+            manager.pause();
+
+            let pause_events = pause_dispatched.lock().clone();
+            assert!(
+                pause_events.iter().any(|e| {
+                    e.type_ == uapi::EV_KEY as u16
+                        && e.code == uapi::KEY_VOLUMEUP as u16
+                        && e.value == 0
+                }),
+                "pause() must emit KEY_VOLUMEUP = 0"
+            );
+            assert!(
+                pause_events.iter().any(|e| {
+                    e.type_ == uapi::EV_KEY as u16
+                        && e.code == uapi::KEY_POWER as u16
+                        && e.value == 0
+                }),
+                "pause() must emit KEY_POWER = 0"
+            );
+
+            // 2. Verify `Drop` releases held `ConsumerControl` buttons on a correlated device
+            // whose shared `OpenedFiles` outlives `DirectInputManager`.
+            manager.resume();
+            const SOURCE_ID_DROP: u32 = 704;
+            let _relay_lease = manager.shared_source_devices().acquire_for_relay(SOURCE_ID_DROP);
+            let (proxy2, _server2) = endpoints::create_proxy::<fir::InputDeviceMarker>();
+            let dev2_id = manager
+                .add_device_with_descriptor_and_options(
+                    proxy2,
+                    make_consumer_control_descriptor(),
+                    DirectInputDeviceOptions {
+                        source_device_id: Some(SOURCE_ID_DROP),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("add correlated consumer_control device for drop test");
+            let dev2 = manager.device(dev2_id).expect("dev2 must exist");
+            let drop_down_events = dev2.converter.lock().handle_report(&buttons_down);
+            assert!(!drop_down_events.is_empty());
+
+            let drop_dispatched: Arc<starnix_sync::Mutex<Vec<uapi::input_event>>> =
+                Arc::new(starnix_sync::Mutex::new(Vec::new()));
+            let drop_dispatched_clone = drop_dispatched.clone();
+            dev2.open_files.lock().set_on_dispatch_hook(move |events| {
+                drop_dispatched_clone.lock().extend_from_slice(events);
+            });
+            drop(dev2);
+            drop(manager);
+
+            let drop_events = drop_dispatched.lock().clone();
+            assert!(
+                drop_events.iter().any(|e| {
+                    e.type_ == uapi::EV_KEY as u16
+                        && e.code == uapi::KEY_VOLUMEUP as u16
+                        && e.value == 0
+                }),
+                "Drop must emit KEY_VOLUMEUP = 0"
+            );
+            assert!(
+                drop_events.iter().any(|e| {
+                    e.type_ == uapi::EV_KEY as u16
+                        && e.code == uapi::KEY_POWER as u16
+                        && e.value == 0
+                }),
+                "Drop must emit KEY_POWER = 0"
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    fn test_sync_and_dispatch_rejects_stale_generation_after_pause() {
+        let shared = Arc::new(SharedSourceDevices::new_with_ownership(false));
+        const SOURCE_ID: u32 = 705;
+        let relay_lease = shared.acquire_for_relay(SOURCE_ID);
+
+        // Simulate `start_relays()` sampling `expected_generation = 0`, followed by both
+        // `resume()` (`generation = 1`) and `pause()` (`direct_ownership_active = false`)
+        // before `sync_and_dispatch_if_relay_active` acquires `shared.inner`.
+        shared.begin_direct_ownership_and_flush_releases(1);
+        shared.set_direct_ownership_active(false);
+
+        let dispatched_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_clone = dispatched_count.clone();
+        assert!(
+            !relay_lease.sync_and_dispatch_if_relay_active(
+                0,
+                |state| {
+                    state.touch_slots.insert(0);
+                },
+                move || {
+                    count_clone.fetch_add(1, Ordering::Relaxed);
+                },
+            ),
+            "stale expected_generation = 0 must be rejected after resume()+pause() cycle"
+        );
+        assert_eq!(dispatched_count.load(Ordering::Relaxed), 0);
+        assert!(shared.relay_state(SOURCE_ID).unwrap().is_empty());
+
+        let count_clone = dispatched_count.clone();
+        assert!(
+            relay_lease.sync_and_dispatch_if_relay_active(
+                1,
+                |state| {
+                    state.touch_slots.insert(0);
+                },
+                move || {
+                    count_clone.fetch_add(1, Ordering::Relaxed);
+                },
+            ),
+            "current expected_generation = 1 must succeed once direct ownership is inactive"
+        );
+        assert_eq!(dispatched_count.load(Ordering::Relaxed), 1);
+        assert!(shared.relay_state(SOURCE_ID).unwrap().touch_slots.contains(&0));
     }
 }
