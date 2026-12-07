@@ -199,19 +199,16 @@ __EXPORT zx_status_t vfs_internal_node_serve3(vfs_internal_node_t* vnode,
   if (fio_flags & (Flags::kFlagMaybeCreate | Flags::kFlagMustCreate)) {
     return ZX_ERR_INVALID_ARGS;
   }
+  // Truncation is not supported when serving a node directly (`FuchsiaVfs::Serve` disallows
+  // `FILE_TRUNCATE`, and none of the node types supported by this library implement `Truncate`).
+  if (fio_flags & Flags::kFileTruncate) {
+    return ZX_ERR_NOT_SUPPORTED;
+  }
   std::lock_guard guard(vnode->mutex);
   if (!vnode->vfs) {
     vnode->vfs = std::make_unique<intree_vfs::SynchronousVfs>(dispatcher);
   } else if (dispatcher != vnode->vfs->dispatcher()) {
     return ZX_ERR_INVALID_ARGS;
-  }
-  // If the caller requested we truncate the node, handle that here. The `Serve` implementation
-  // below requires that no flags modify the node, so we must do that explicitly.
-  if (fio_flags & Flags::kFileTruncate) {
-    if (zx_status_t status = vnode->AsNode()->Truncate(0); status != ZX_OK) {
-      return status;
-    }
-    fio_flags ^= ~Flags::kFileTruncate;
   }
   return vnode->vfs->Serve(vnode->AsNode(), std::move(chan), fio_flags);
 }

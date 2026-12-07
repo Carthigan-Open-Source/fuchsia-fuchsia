@@ -143,6 +143,13 @@ TEST_F(PseudoFileTest, ServeWritable) {
     ASSERT_EQ(writable_file()->Serve(fuchsia_io::Flags::kProtocolDirectory, std::move(server)),
               ZX_ERR_INVALID_ARGS);
   }
+  // Truncation is not supported when serving a node directly.
+  {
+    auto [client, server] = fidl::Endpoints<fuchsia_io::File>::Create();
+    ASSERT_EQ(writable_file()->Serve(fuchsia_io::kPermWritable | fuchsia_io::Flags::kFileTruncate,
+                                     std::move(server)),
+              ZX_ERR_NOT_SUPPORTED);
+  }
 }
 
 TEST_F(PseudoFileTest, ReadWrite) {
