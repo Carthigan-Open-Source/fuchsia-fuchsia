@@ -29,8 +29,6 @@ fx_cc_library(
         "display-engine-interface.h",
         "inplace-vector.h",
     ],
-    # Sources use workspace-root angled `#include <sdk/lib/driver/logging/cpp/logger.h>`.
-    copts = ["-I."],  # @bazel2gn:skip
     implementation_deps = [
         "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
         "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",

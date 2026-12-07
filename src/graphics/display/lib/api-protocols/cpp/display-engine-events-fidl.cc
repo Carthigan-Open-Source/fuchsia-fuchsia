@@ -6,6 +6,7 @@
 
 #include <fidl/fuchsia.hardware.display.engine/cpp/driver/wire.h>
 #include <fidl/fuchsia.images2/cpp/wire.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/zx/time.h>
 #include <zircon/assert.h>
 #include <zircon/time.h>
@@ -13,8 +14,6 @@
 #include <array>
 #include <mutex>
 #include <span>
-
-#include <sdk/lib/driver/logging/cpp/logger.h>
 
 #include "src/graphics/display/lib/api-types/cpp/display-id.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-config-stamp.h"

@@ -5,6 +5,7 @@
 #include "src/graphics/display/lib/api-protocols/cpp/display-engine-fidl-adapter.h"
 
 #include <fidl/fuchsia.hardware.display.engine/cpp/wire.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/fdf/dispatcher.h>
 #include <lib/zx/result.h>
 #include <zircon/assert.h>
@@ -12,8 +13,6 @@
 #include <algorithm>
 #include <array>
 #include <variant>
-
-#include <sdk/lib/driver/logging/cpp/logger.h>
 
 #include "src/graphics/display/lib/api-protocols/cpp/inplace-vector.h"
 #include "src/graphics/display/lib/api-types/cpp/color-conversion.h"

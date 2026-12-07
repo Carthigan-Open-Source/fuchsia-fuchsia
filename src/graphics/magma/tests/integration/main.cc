@@ -3,7 +3,8 @@
 // found in the LICENSE file.
 
 #include <gtest/gtest.h>
-#include <src/lib/fxl/command_line.h>
+
+#include "src/lib/fxl/command_line.h"
 #ifndef VIRTMAGMA
 #include "src/graphics/magma/tests/integration/conformance_config.h"  // nogncheck
 #endif
