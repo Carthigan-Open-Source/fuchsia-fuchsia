@@ -251,12 +251,21 @@ impl<DirectoryType: Directory> BaseConnection<DirectoryType> {
             }
             fio::DirectoryRequest::Open { path, mut flags, options, object, control_handle: _ } => {
                 {
-                    // Remove POSIX flags when the respective rights are not available.
-                    if !self.options.rights.contains(fio::INHERITED_WRITE_PERMISSIONS) {
-                        flags &= !fio::Flags::PERM_INHERIT_WRITE;
-                    }
-                    if !self.options.rights.contains(fio::Rights::EXECUTE) {
-                        flags &= !fio::Flags::PERM_INHERIT_EXECUTE;
+                    // Remove POSIX inherit flags that this connection lacks, unless
+                    // `PROTOCOL_SERVICE` is the only protocol requested. `PROTOCOL_SERVICE`
+                    // forbids combining other flags, so stripping `PERM_INHERIT_*` on a
+                    // service-only open would turn an invalid request into a valid one.
+                    // Multi-protocol opens (e.g. `PROTOCOL_SERVICE | PROTOCOL_DIRECTORY`) are
+                    // allowed for non-service targets, so still strip rights whenever other
+                    // protocols are present.
+                    if flags.intersection(fio::MASK_KNOWN_PROTOCOLS) != fio::Flags::PROTOCOL_SERVICE
+                    {
+                        if !self.options.rights.contains(fio::INHERITED_WRITE_PERMISSIONS) {
+                            flags.remove(fio::Flags::PERM_INHERIT_WRITE);
+                        }
+                        if !self.options.rights.contains(fio::Rights::EXECUTE) {
+                            flags.remove(fio::Flags::PERM_INHERIT_EXECUTE);
+                        }
                     }
 
                     ObjectRequest::new(flags, &options, object)
@@ -356,9 +365,10 @@ impl<DirectoryType: Directory> BaseConnection<DirectoryType> {
             }
         }
 
-        // If the target negotiated to a service, ensure this directory connection permits
-        // connecting.
+        // Connecting to a service requires the CONNECT right on the directory connection.
+        // PROTOCOL_NODE opens the underlying node itself rather than connecting to the service.
         if flags.intersects(fio::Flags::PROTOCOL_SERVICE)
+            && !flags.intersects(fio::Flags::PROTOCOL_NODE)
             && !self.options.rights.contains(fio::Operations::CONNECT)
         {
             return Err(Status::ACCESS_DENIED);

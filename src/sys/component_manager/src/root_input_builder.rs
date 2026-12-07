@@ -142,7 +142,7 @@ impl RootInputBuilder {
                 let fut = async move {
                     fuchsia_fs::node::open_channel_in_namespace(
                         &path,
-                        fio::Flags::empty(),
+                        fio::Flags::PROTOCOL_SERVICE,
                         ServerEnd::new(server_end),
                     )
                     .map_err(|e| {

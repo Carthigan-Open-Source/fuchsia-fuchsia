@@ -5,15 +5,15 @@
 use anyhow::{Context, bail, format_err};
 use fidl::AsHandleRef;
 use fidl::endpoints::ServerEnd;
+use fidl_fuchsia_io as fio;
+use fidl_fuchsia_process as fprocess;
+use fidl_fuchsia_process_lifecycle as fpl;
 use fuchsia_component::directory::AsRefDirectory;
 use fuchsia_component::server::ServiceFs;
 use futures::prelude::*;
 use log::info;
 use std::collections::HashSet;
 use vfs::remote;
-use {
-    fidl_fuchsia_io as fio, fidl_fuchsia_process as fprocess, fidl_fuchsia_process_lifecycle as fpl,
-};
 
 pub async fn main(
     ns_entries: Vec<fprocess::NameInfo>,
@@ -31,7 +31,11 @@ pub async fn main(
     };
     svc.directory
         .as_ref_directory()
-        .open("fuchsia.device.fs.lifecycle.Lifecycle", fio::Flags::empty(), lifecycle.into())
+        .open(
+            "fuchsia.device.fs.lifecycle.Lifecycle",
+            fio::Flags::PROTOCOL_SERVICE,
+            lifecycle.into(),
+        )
         .context("Failed to connect to fuchsia.device.fs.Lifecycle")?;
 
     let mut fs = ServiceFs::new();

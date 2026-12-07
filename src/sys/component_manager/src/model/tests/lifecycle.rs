@@ -22,7 +22,7 @@ use cm_config::AllowlistEntryBuilder;
 use cm_rust::{ComponentDecl, RegistrationSource, RunnerRegistration};
 use cm_rust_testing::*;
 use errors::{ActionErrorKind, ModelError, StartActionError};
-use fidl::endpoints::{ProtocolMarker, ServerEnd, create_endpoints};
+use fidl::endpoints::{ProtocolMarker, ServerEnd};
 use fidl_fuchsia_component as fcomponent;
 use fidl_fuchsia_component_decl as fdecl;
 use fidl_fuchsia_component_runner as fcrunner;
@@ -894,12 +894,12 @@ async fn open_then_stop_with_escrow() {
     test.runner.wait_for_url(url).await;
 
     // Queue an open request.
-    let (client_end, server_end) = create_endpoints::<fio::DirectoryMarker>();
+    let (client_end, server_end) = zx::Channel::create();
     let execution_scope = ExecutionScope::new();
-    let mut object_request = fio::Flags::empty().to_object_request(server_end);
+    let mut object_request = fio::Flags::PROTOCOL_SERVICE.to_object_request(server_end);
     root.open_outgoing(OpenRequest::new(
         execution_scope.clone(),
-        fio::Flags::empty(),
+        fio::Flags::PROTOCOL_SERVICE,
         "echo".try_into().unwrap(),
         &mut object_request,
     ))

@@ -20,8 +20,7 @@ use std::sync::LazyLock;
 /// the comment on [`DirConnectable::maximum_flags`] for more information.
 #[cfg(target_os = "fuchsia")]
 static ALWAYS_ALLOWED_FLAGS: LazyLock<fio::Flags> = LazyLock::new(|| {
-    fio::Flags::PROTOCOL_SERVICE
-        | fio::Flags::PROTOCOL_NODE
+    fio::Flags::PROTOCOL_NODE
         | fio::Flags::PROTOCOL_DIRECTORY
         | fio::Flags::PROTOCOL_FILE
         | fio::Flags::PROTOCOL_SYMLINK
@@ -42,7 +41,6 @@ pub trait DirConnectable: Send + Sync + Debug {
     ///
     /// The following flags are always permitted, regardless of the returned value:
     ///
-    /// - `fidl_fuchsia_io::Flags::PROTOCOL_SERVICE`
     /// - `fidl_fuchsia_io::Flags::PROTOCOL_NODE`
     /// - `fidl_fuchsia_io::Flags::PROTOCOL_DIRECTORY`
     /// - `fidl_fuchsia_io::Flags::PROTOCOL_FILE`
@@ -54,14 +52,23 @@ pub trait DirConnectable: Send + Sync + Debug {
     /// - `fidl_fuchsia_io::Flags::FILE_APPEND`
     /// - `fidl_fuchsia_io::Flags::FILE_TRUNCATE`
     ///
+    /// `fidl_fuchsia_io::Flags::PROTOCOL_SERVICE` is permitted only if the returned value contains
+    /// `fidl_fuchsia_io::Flags::PERM_CONNECT`, or if `fidl_fuchsia_io::Flags::PROTOCOL_NODE` is
+    /// also set in the flags passed to `send`.
+    ///
     /// If the returned value does not contain the set of flags
     /// `fidl_fuchsia_io::INHERITED_WRITE_PERMISSIONS`, then
     /// `fidl_fuchsia_io::Flags::PERM_INHERIT_WRITE` will be stripped from any flags passed to
     /// `send` if it is set.
     ///
-    /// If the returned value does not contain the flag
-    /// `fidl_fuchsia_io::Flags::PERM_INHERIT_EXECUTE`, then `fidl_fuchsia_io::Flags::PERM_EXECUTE`
-    /// will be stripped from any flags passed to `send` if it is set.
+    /// If the returned value does not contain `fidl_fuchsia_io::Flags::PERM_EXECUTE`, then
+    /// `fidl_fuchsia_io::Flags::PERM_INHERIT_EXECUTE` will be stripped from any flags passed to
+    /// `send` if it is set.
+    ///
+    /// When `fidl_fuchsia_io::Flags::PROTOCOL_SERVICE` is the only protocol flag set,
+    /// `PERM_INHERIT_WRITE` and `PERM_INHERIT_EXECUTE` are neither stripped nor permitted because
+    /// `PROTOCOL_SERVICE` cannot be combined with other flags, so stripping them would turn an
+    /// invalid service open into a valid one.
     fn maximum_flags(&self) -> fio::Flags;
 
     #[cfg(target_os = "fuchsia")]
@@ -154,20 +161,39 @@ impl DirConnector {
         if let Some(flags) = flags.as_mut() {
             let mut maximum_flags_and_always_allowed =
                 self.inner.maximum_flags() | *ALWAYS_ALLOWED_FLAGS;
-            if flags.contains(fio::Flags::PERM_INHERIT_WRITE) {
-                if !maximum_flags_and_always_allowed.contains(
-                    fio::Flags::from_bits(fio::INHERITED_WRITE_PERMISSIONS.bits()).unwrap(),
-                ) {
-                    flags.remove(fio::Flags::PERM_INHERIT_WRITE);
-                } else {
-                    maximum_flags_and_always_allowed.insert(fio::Flags::PERM_INHERIT_WRITE);
+            // Strip optional POSIX inherit flags that the backing directory lacks, unless
+            // `PROTOCOL_SERVICE` is the only protocol requested. `PROTOCOL_SERVICE` forbids
+            // combining other flags, so stripping `PERM_INHERIT_*` on a service-only open would
+            // turn an invalid request into a valid one. Multi-protocol opens (e.g.
+            // `PROTOCOL_SERVICE | PROTOCOL_DIRECTORY`) are allowed for non-service targets, so
+            // still strip rights whenever other protocols are present.
+            if flags.intersection(fio::MASK_KNOWN_PROTOCOLS) != fio::Flags::PROTOCOL_SERVICE {
+                if flags.contains(fio::Flags::PERM_INHERIT_WRITE) {
+                    if !maximum_flags_and_always_allowed.contains(
+                        fio::Flags::from_bits(fio::INHERITED_WRITE_PERMISSIONS.bits()).unwrap(),
+                    ) {
+                        flags.remove(fio::Flags::PERM_INHERIT_WRITE);
+                    } else {
+                        maximum_flags_and_always_allowed.insert(fio::Flags::PERM_INHERIT_WRITE);
+                    }
+                }
+                if flags.contains(fio::Flags::PERM_INHERIT_EXECUTE) {
+                    if !maximum_flags_and_always_allowed.contains(fio::Flags::PERM_EXECUTE) {
+                        flags.remove(fio::Flags::PERM_INHERIT_EXECUTE);
+                    } else {
+                        maximum_flags_and_always_allowed.insert(fio::Flags::PERM_INHERIT_EXECUTE);
+                    }
                 }
             }
-            if flags.contains(fio::Flags::PERM_INHERIT_EXECUTE) {
-                if !maximum_flags_and_always_allowed.contains(fio::Flags::PERM_EXECUTE) {
-                    flags.remove(fio::Flags::PERM_INHERIT_EXECUTE);
+            // Connecting to a service requires `PERM_CONNECT`, unless `PROTOCOL_NODE` is also set
+            // (which opens the underlying node rather than connecting to the service).
+            if flags.contains(fio::Flags::PROTOCOL_SERVICE) {
+                if flags.contains(fio::Flags::PROTOCOL_NODE)
+                    || self.inner.maximum_flags().contains(fio::Flags::PERM_CONNECT)
+                {
+                    maximum_flags_and_always_allowed.insert(fio::Flags::PROTOCOL_SERVICE);
                 } else {
-                    maximum_flags_and_always_allowed.insert(fio::Flags::PERM_INHERIT_EXECUTE);
+                    return Err(());
                 }
             }
             if !maximum_flags_and_always_allowed.contains(*flags) {
@@ -312,8 +338,21 @@ mod tests {
                 Some(fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE),
                 Some(fio::PERM_READABLE | fio::Flags::PROTOCOL_FILE),
             ),
+            (Some(fio::Flags::PROTOCOL_SERVICE), Some(fio::Flags::PROTOCOL_SERVICE)),
+            (
+                Some(fio::Flags::PROTOCOL_NODE | fio::Flags::PROTOCOL_SERVICE),
+                Some(fio::Flags::PROTOCOL_NODE | fio::Flags::PROTOCOL_SERVICE),
+            ),
             (Some(fio::PERM_READABLE | fio::Flags::PERM_INHERIT_WRITE), Some(fio::PERM_READABLE)),
             (Some(fio::PERM_READABLE | fio::Flags::PERM_INHERIT_EXECUTE), Some(fio::PERM_READABLE)),
+            (
+                Some(
+                    fio::Flags::PROTOCOL_SERVICE
+                        | fio::Flags::PROTOCOL_DIRECTORY
+                        | fio::Flags::PERM_INHERIT_WRITE,
+                ),
+                Some(fio::Flags::PROTOCOL_SERVICE | fio::Flags::PROTOCOL_DIRECTORY),
+            ),
         ] {
             let (_client, server) = fidl::endpoints::create_endpoints::<fio::DirectoryMarker>();
             assert_eq!(
@@ -322,6 +361,33 @@ mod tests {
                 "failed to send input {input_flags:?}"
             );
             assert_eq!(expected_output_flags, receiver.next().await.unwrap());
+        }
+
+        let readable_without_connect = fio::PERM_READABLE.difference(fio::Flags::PERM_CONNECT);
+        let dc_no_connect = DirConnector::new_sendable(DirConnectableStruct {
+            maximum_flags: readable_without_connect,
+            sender: sender.clone(),
+        });
+        for (input_flags, expected_output_flags) in [
+            (
+                Some(fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::PERM_TRAVERSE),
+                Some(fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::PERM_TRAVERSE),
+            ),
+            (
+                Some(fio::Flags::PROTOCOL_NODE | fio::Flags::PROTOCOL_SERVICE),
+                Some(fio::Flags::PROTOCOL_NODE | fio::Flags::PROTOCOL_SERVICE),
+            ),
+        ] {
+            let (_client, server) = fidl::endpoints::create_endpoints::<fio::DirectoryMarker>();
+            assert_eq!(
+                Ok(()),
+                dc_no_connect.send(server, RelativePath::dot(), input_flags),
+                "failed to send input {input_flags:?}"
+            );
+            assert_eq!(
+                expected_output_flags,
+                receiver.next().await.expect("expected forwarded flags")
+            );
         }
 
         let dc2 = DirConnector::new_sendable(DirConnectableStruct {
@@ -370,6 +436,25 @@ mod tests {
             (fio::PERM_READABLE, fio::PERM_READABLE | fio::PERM_EXECUTABLE),
             (fio::PERM_READABLE | fio::PERM_WRITABLE, fio::PERM_EXECUTABLE),
             (fio::PERM_READABLE | fio::PERM_EXECUTABLE, fio::PERM_WRITABLE),
+            (readable_without_connect, fio::Flags::PROTOCOL_SERVICE),
+            (
+                readable_without_connect,
+                fio::Flags::PROTOCOL_SERVICE | fio::Flags::PROTOCOL_DIRECTORY,
+            ),
+            (fio::PERM_READABLE, fio::Flags::PROTOCOL_SERVICE | fio::Flags::PERM_INHERIT_WRITE),
+            (fio::PERM_READABLE, fio::Flags::PROTOCOL_SERVICE | fio::Flags::PERM_INHERIT_EXECUTE),
+            (
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+                fio::Flags::PROTOCOL_SERVICE | fio::Flags::PERM_INHERIT_WRITE,
+            ),
+            (
+                fio::PERM_READABLE | fio::PERM_EXECUTABLE,
+                fio::Flags::PROTOCOL_SERVICE | fio::Flags::PERM_INHERIT_EXECUTE,
+            ),
+            (
+                fio::PERM_READABLE,
+                fio::Flags::PROTOCOL_SERVICE | fio::Flags::from_bits_retain(1 << 63),
+            ),
         ] {
             let dc = DirConnector::new_sendable(DirConnectableStruct {
                 maximum_flags,

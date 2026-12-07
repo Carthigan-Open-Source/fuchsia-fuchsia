@@ -59,6 +59,12 @@ constexpr zx::result<std::tuple<fio::Rights, fio::Rights>> ValidateRequestRights
   if ((flags & fio::Flags::kFileTruncate) && !(flags & fio::Flags::kPermWriteBytes)) {
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
+  // If the request connects to a service, ensure this connection permits connecting.
+  // `kProtocolNode` opens the underlying node itself rather than connecting to the service.
+  if ((flags & fio::Flags::kProtocolService) && !(flags & fio::Flags::kProtocolNode) &&
+      !(parent_rights & fio::Rights::kConnect)) {
+    return zx::error(ZX_ERR_ACCESS_DENIED);
+  }
   fio::Rights requested_rights = internal::FlagsToRights(flags);
   // If the requested rights exceed those of the parent connection, reject the request.
   if (requested_rights - parent_rights) {
@@ -85,12 +91,18 @@ void ForwardRequestToRemote(fio::wire::DirectoryOpenRequest* request, Vfs::OpenR
   ZX_DEBUG_ASSERT(open_result.vnode()->IsRemote());
   // Update the request path to point only to the remaining segment.
   request->path = fidl::StringView::FromExternal(open_result.path());
-  // Remove optional rights from the request that the parent lacks.
-  if ((fio::kInheritedWritePermissions)-parent_rights) {
-    request->flags &= ~fio::Flags::kPermInheritWrite;
-  }
-  if (fio::Rights::kExecute - parent_rights) {
-    request->flags &= ~fio::Flags::kPermInheritExecute;
+  // Remove optional rights that the parent lacks, unless `kProtocolService` is the only protocol
+  // requested. `kProtocolService` forbids combining other flags, so stripping `kPermInherit*` on
+  // a service-only open would turn an invalid request into a valid one. Multi-protocol opens
+  // (e.g. `kProtocolService | kProtocolDirectory`) are allowed for non-service targets, so still
+  // strip rights whenever other protocols are present.
+  if ((request->flags & fio::kMaskKnownProtocols) != fio::Flags::kProtocolService) {
+    if (fio::kInheritedWritePermissions - parent_rights) {
+      request->flags -= fio::Flags::kPermInheritWrite;
+    }
+    if (fio::Rights::kExecute - parent_rights) {
+      request->flags -= fio::Flags::kPermInheritExecute;
+    }
   }
   open_result.TakeVnode()->OpenRemote(std::move(*request));
 }

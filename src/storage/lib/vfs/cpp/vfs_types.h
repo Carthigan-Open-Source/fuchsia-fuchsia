@@ -244,31 +244,6 @@ zx::result<VnodeProtocol> NegotiateProtocol(fuchsia_io::Flags flags,
 // This implementation mirrors that of |get_posix_mode| in fdio.
 uint32_t GetPosixMode(fuchsia_io::NodeProtocolKinds protocols, fuchsia_io::Abilities abilities);
 
-constexpr fuchsia_io::NodeProtocolKinds GetProtocols(fuchsia_io::Flags flags) {
-  using fuchsia_io::Flags;
-  using fuchsia_io::NodeProtocolKinds;
-  // If the caller didn't specify a protocol, allow any.
-  if (!(flags & fuchsia_io::kMaskKnownProtocols)) {
-    return NodeProtocolKinds::kMask;
-  }
-  if (flags & Flags::kProtocolService) {
-    return NodeProtocolKinds::kConnector;
-  }
-  NodeProtocolKinds protocols;
-  if (flags & Flags::kProtocolDirectory) {
-    protocols |= NodeProtocolKinds::kDirectory;
-  }
-  if (flags & Flags::kProtocolFile) {
-    protocols |= NodeProtocolKinds::kFile;
-  }
-#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
-  if (flags & Flags::kProtocolSymlink) {
-    protocols |= NodeProtocolKinds::kSymlink;
-  }
-#endif  // FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
-  return protocols;
-}
-
 constexpr fuchsia_io::Rights FlagsToRights(fuchsia_io::Flags flags) {
   using fuchsia_io::Flags;
   using fuchsia_io::Rights;

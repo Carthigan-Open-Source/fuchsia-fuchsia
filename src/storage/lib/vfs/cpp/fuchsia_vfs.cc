@@ -533,7 +533,7 @@ zx::result<> FuchsiaVfs::ServeResult(OpenResult open_result, fuchsia_io::Rights 
       break;
     }
     case VnodeProtocol::kService: {
-      if (flags & ~(fuchsia_io::Flags::kProtocolService)) {
+      if (flags != fuchsia_io::Flags{} && flags != fuchsia_io::Flags::kProtocolService) {
         return zx::error(ZX_ERR_INVALID_ARGS);
       }
       return zx::make_result(vnode->ConnectService(std::move(object_request)));
