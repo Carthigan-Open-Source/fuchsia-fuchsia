@@ -8,9 +8,9 @@ use assembly_constants::BoardFeature;
 use crate::subsystems::prelude::*;
 use assembly_config_capabilities::{Config, ConfigValueType};
 use assembly_config_schema::platform_settings::bluetooth_config::{
-    A2dpConfig, A2dpConfigEnabled, A2dpSinkAndSource, A2dpSinkAndSourceConfig,
-    A2dpSinkAndSourceDefaultEnabled, A2dpSourceFlushTimeout, A2dpSourceOnly, AudioGatewayConfig,
-    BluetoothConfig, BluetoothProfilesConfig, HandsFreeConfig, HfpCodecId, Snoop,
+    A2dpConfig, A2dpConfigEnabled, A2dpSinkAndSourceConfig, A2dpSourceFlushTimeout,
+    AudioGatewayConfig, BluetoothConfig, BluetoothProfilesConfig, HandsFreeConfig, HfpCodecId,
+    Snoop,
 };
 use assembly_config_schema::platform_settings::media_config::{AudioConfig, PlatformMediaConfig};
 
@@ -35,16 +35,11 @@ fn a2dp_source_flush_timeout_config(a2dp: &A2dpConfigEnabled) -> anyhow::Result<
     }
 }
 
-fn get_source_type_str(sink_and_source: &A2dpSinkAndSourceConfig) -> String {
+fn get_source_type_str(sink_and_source: &A2dpSinkAndSourceConfig) -> &'static str {
     match sink_and_source {
-        A2dpSinkAndSourceConfig::Enabled(A2dpSinkAndSourceDefaultEnabled { enabled: true }) => {
-            "audio_out".to_owned()
-        }
-        A2dpSinkAndSourceConfig::Source(A2dpSourceOnly { source })
-        | A2dpSinkAndSourceConfig::SinkAndSource(A2dpSinkAndSource { source, .. }) => {
-            serde_json::Value::from(*source).as_str().unwrap().to_string()
-        }
-        _ => "none".to_owned(),
+        A2dpSinkAndSourceConfig::Source { source }
+        | A2dpSinkAndSourceConfig::SinkAndSource { source, .. } => source.as_str(),
+        A2dpSinkAndSourceConfig::Sink { .. } => "none",
     }
 }
 
@@ -364,37 +359,28 @@ mod tests {
     use std::num::NonZeroU16;
 
     use assembly_config_schema::platform_settings::bluetooth_config::{
-        A2dpSinkAndSource, A2dpSinkAndSourceConfig, A2dpSinkAndSourceDefaultEnabled, A2dpSinkOnly,
-        A2dpSinkType, A2dpSourceOnly, A2dpSourceType,
+        A2dpSinkAndSourceConfig, A2dpSinkType, A2dpSourceType,
     };
 
     #[test]
     fn test_a2dp_source_type_str() {
-        let config =
-            A2dpSinkAndSourceConfig::Enabled(A2dpSinkAndSourceDefaultEnabled { enabled: true });
+        let config = A2dpSinkAndSourceConfig::Source { source: A2dpSourceType::AudioOut };
         assert_eq!(get_source_type_str(&config), "audio_out");
-        let config =
-            A2dpSinkAndSourceConfig::Source(A2dpSourceOnly { source: A2dpSourceType::AudioOut });
-        assert_eq!(get_source_type_str(&config), "audio_out");
-        let config =
-            A2dpSinkAndSourceConfig::Source(A2dpSourceOnly { source: A2dpSourceType::BigBen });
+        let config = A2dpSinkAndSourceConfig::Source { source: A2dpSourceType::BigBen };
         assert_eq!(get_source_type_str(&config), "big_ben");
-        let config = A2dpSinkAndSourceConfig::SinkAndSource(A2dpSinkAndSource {
+        let config = A2dpSinkAndSourceConfig::SinkAndSource {
             source: A2dpSourceType::Offload,
             sink: A2dpSinkType::MediaPlayer,
-        });
+        };
         assert_eq!(get_source_type_str(&config), "offload");
-        let config =
-            A2dpSinkAndSourceConfig::Sink(A2dpSinkOnly { sink: A2dpSinkType::MediaPlayer });
+        let config = A2dpSinkAndSourceConfig::Sink { sink: A2dpSinkType::MediaPlayer };
         assert_eq!(get_source_type_str(&config), "none");
     }
 
     #[test]
     fn test_a2dp_source_flush_timeout_config() {
         let with_source = |source_flush_timeout| A2dpConfigEnabled {
-            sink_and_source: A2dpSinkAndSourceConfig::Source(A2dpSourceOnly {
-                source: A2dpSourceType::Offload,
-            }),
+            sink_and_source: A2dpSinkAndSourceConfig::Source { source: A2dpSourceType::Offload },
             source_flush_timeout,
         };
         assert_eq!(
@@ -430,9 +416,7 @@ mod tests {
 
         // When A2DP source is disabled, Default is allowed, but explicit values are rejected.
         let sink_only = |source_flush_timeout| A2dpConfigEnabled {
-            sink_and_source: A2dpSinkAndSourceConfig::Sink(A2dpSinkOnly {
-                sink: A2dpSinkType::MediaPlayer,
-            }),
+            sink_and_source: A2dpSinkAndSourceConfig::Sink { sink: A2dpSinkType::MediaPlayer },
             source_flush_timeout,
         };
         assert_eq!(

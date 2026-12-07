@@ -60,7 +60,6 @@ pub enum A2dpSourceFlushTimeout {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, JsonSchema)]
 pub struct A2dpConfigEnabled {
-    // TODO(https://fxbug.dev/434204218): remove this field in favor of following
     #[serde(flatten)]
     pub sink_and_source: A2dpSinkAndSourceConfig,
     /// Automatic flush timeout configuration for A2DP source L2CAP media transport channels.
@@ -78,66 +77,23 @@ impl A2dpConfigEnabled {
     }
 }
 
-impl Default for A2dpConfigEnabled {
-    fn default() -> Self {
-        Self {
-            sink_and_source: A2dpSinkAndSourceConfig::Enabled(A2dpSinkAndSourceDefaultEnabled {
-                enabled: false,
-            }),
-            source_flush_timeout: A2dpSourceFlushTimeout::Default,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, JsonSchema)]
 #[serde(rename_all = "snake_case", untagged)]
 pub enum A2dpSinkAndSourceConfig {
-    // TODO(https://fxbug.dev/435705910): Remove after all products are migrated to new config
-    Enabled(A2dpSinkAndSourceDefaultEnabled),
-    SinkAndSource(A2dpSinkAndSource),
-    Sink(A2dpSinkOnly),
-    Source(A2dpSourceOnly),
+    // Keep SinkAndSource first: untagged deserialization matches in declaration order.
+    SinkAndSource { sink: A2dpSinkType, source: A2dpSourceType },
+    Sink { sink: A2dpSinkType },
+    Source { source: A2dpSourceType },
 }
 
 impl A2dpSinkAndSourceConfig {
     pub fn sink_enabled(&self) -> bool {
-        matches!(
-            self,
-            Self::Enabled(A2dpSinkAndSourceDefaultEnabled { enabled: true })
-                | Self::Sink(_)
-                | Self::SinkAndSource(_)
-        )
+        matches!(self, Self::Sink { .. } | Self::SinkAndSource { .. })
     }
 
     pub fn source_enabled(&self) -> bool {
-        matches!(
-            self,
-            Self::Enabled(A2dpSinkAndSourceDefaultEnabled { enabled: true })
-                | Self::Source(_)
-                | Self::SinkAndSource(_)
-        )
+        matches!(self, Self::Source { .. } | Self::SinkAndSource { .. })
     }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, JsonSchema)]
-pub struct A2dpSinkAndSourceDefaultEnabled {
-    pub enabled: bool,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, JsonSchema)]
-pub struct A2dpSinkOnly {
-    pub sink: A2dpSinkType,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, JsonSchema)]
-pub struct A2dpSourceOnly {
-    pub source: A2dpSourceType,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, JsonSchema)]
-pub struct A2dpSinkAndSource {
-    pub sink: A2dpSinkType,
-    pub source: A2dpSourceType,
 }
 
 /// The method to play audio when sink is enabled.
@@ -168,9 +124,13 @@ pub enum A2dpSourceType {
     Offload,
 }
 
-impl From<A2dpSourceType> for serde_json::Value {
-    fn from(value: A2dpSourceType) -> Self {
-        serde_json::to_value(value).unwrap()
+impl A2dpSourceType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AudioOut => "audio_out",
+            Self::BigBen => "big_ben",
+            Self::Offload => "offload",
+        }
     }
 }
 
@@ -695,10 +655,10 @@ mod tests {
         let config = BluetoothConfig::Standard {
             profiles: BluetoothProfilesConfig {
                 a2dp: A2dpConfig::Enabled(A2dpConfigEnabled {
-                    sink_and_source: A2dpSinkAndSourceConfig::SinkAndSource(A2dpSinkAndSource {
+                    sink_and_source: A2dpSinkAndSourceConfig::SinkAndSource {
                         sink: A2dpSinkType::MediaPlayer,
                         source: A2dpSourceType::AudioOut,
-                    }),
+                    },
                     source_flush_timeout: A2dpSourceFlushTimeout::Default,
                 }),
                 rfcomm: RfcommConfig::Enabled(RfcommEnabledConfig::default()),
@@ -733,13 +693,13 @@ mod tests {
 
     #[test]
     fn deserialize_standard_config_with_profiles() {
-        // TODO(https://fxbug.dev/435705910): update "a2dp: { enabled }" when enabled is removed
         let json = serde_json::json!({
             "type": "standard",
             "snoop": "eager",
             "profiles": {
                 "a2dp": {
-                    "enabled": true,
+                    "sink": "media_player",
+                    "source": "audio_out",
                 },
                 "avrcp": {
                     "enabled": true,
@@ -807,9 +767,10 @@ mod tests {
         let parsed: BluetoothConfig = serde_json::from_value(json).unwrap();
         let expected_profiles = BluetoothProfilesConfig {
             a2dp: A2dpConfig::Enabled(A2dpConfigEnabled {
-                sink_and_source: A2dpSinkAndSourceConfig::Enabled(
-                    A2dpSinkAndSourceDefaultEnabled { enabled: true },
-                ),
+                sink_and_source: A2dpSinkAndSourceConfig::SinkAndSource {
+                    sink: A2dpSinkType::MediaPlayer,
+                    source: A2dpSourceType::AudioOut,
+                },
                 source_flush_timeout: A2dpSourceFlushTimeout::Default,
             }),
             avrcp: AvrcpConfig { enabled: true },
@@ -910,9 +871,9 @@ mod tests {
                 ..Default::default()
             },
             a2dp: A2dpConfig::Enabled(A2dpConfigEnabled {
-                sink_and_source: A2dpSinkAndSourceConfig::Source(A2dpSourceOnly {
+                sink_and_source: A2dpSinkAndSourceConfig::Source {
                     source: A2dpSourceType::Offload,
-                }),
+                },
                 source_flush_timeout: A2dpSourceFlushTimeout::Default,
             }),
             rfcomm: RfcommConfig::Enabled(RfcommEnabledConfig::default()),
@@ -1208,9 +1169,9 @@ mod tests {
         assert_eq!(
             profiles.a2dp,
             A2dpConfig::Enabled(A2dpConfigEnabled {
-                sink_and_source: A2dpSinkAndSourceConfig::Source(A2dpSourceOnly {
+                sink_and_source: A2dpSinkAndSourceConfig::Source {
                     source: A2dpSourceType::Offload,
-                }),
+                },
                 source_flush_timeout: A2dpSourceFlushTimeout::Disabled,
             })
         );
@@ -1231,9 +1192,9 @@ mod tests {
         assert_eq!(
             profiles.a2dp,
             A2dpConfig::Enabled(A2dpConfigEnabled {
-                sink_and_source: A2dpSinkAndSourceConfig::Source(A2dpSourceOnly {
+                sink_and_source: A2dpSinkAndSourceConfig::Source {
                     source: A2dpSourceType::Offload,
-                }),
+                },
                 source_flush_timeout: A2dpSourceFlushTimeout::Configured(
                     NonZeroU16::new(500).unwrap()
                 ),
