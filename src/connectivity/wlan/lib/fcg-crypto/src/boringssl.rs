@@ -198,9 +198,9 @@ impl Bignum {
         let padded_len = std::cmp::max(len, min_length);
         let mut out = vec![0; padded_len];
         if len != 0 {
-            unsafe {
-                BN_bn2bin(self.0.as_ptr(), &mut out[padded_len - len] as *mut u8);
-            }
+            let written: usize =
+                unsafe { BN_bn2bin(self.0.as_ptr(), &mut out[padded_len - len] as *mut u8) };
+            debug_assert_eq!(written, len);
         }
         out
     }

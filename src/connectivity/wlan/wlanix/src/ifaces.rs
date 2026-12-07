@@ -332,6 +332,7 @@ impl std::fmt::Debug for ConnectSuccess {
 }
 
 #[derive(Debug)]
+#[must_use]
 pub(crate) enum ScanEnd {
     Complete,
     Cancelled,
@@ -673,7 +674,14 @@ impl SmeClientIface {
             vec![]
         };
 
-        self.trigger_scan(Some(&owe_ie.ssid), scan_channels).await?;
+        match self.trigger_scan(Some(&owe_ie.ssid), scan_channels).await? {
+            ScanEnd::Complete => info!("OWE transition active scan completed"),
+            ScanEnd::Cancelled => {
+                warn!(
+                    "OWE transition active scan was cancelled; falling back to cached scan results"
+                );
+            }
+        }
 
         let now = fasync::BootInstant::now();
         let last_scan_results = self.last_scan_results.lock().get_valid_results(now);
@@ -3052,6 +3060,87 @@ mod tests {
         // Check that SSID requested is reported so that this SSID will be reported back to the
         // caller.
         assert_eq!(success.ssid_if_owe_transition, Some(Ssid::try_from(transition_ssid).unwrap()));
+    }
+
+    #[test_case(fidl_sme::ScanErrorCode::ShouldWait)]
+    #[test_case(fidl_sme::ScanErrorCode::CanceledByDriverOrFirmware)]
+    #[fuchsia::test(add_test_attr = false)]
+    fn test_find_owe_transition_bss_scan_cancelled_falls_back_to_cache(
+        scan_error: fidl_sme::ScanErrorCode,
+    ) {
+        let mut test_values = setup_test_manager_with_iface();
+        let owe_ssid = "owe-ssid";
+        let transition_ssid = "transition-ssid";
+        const OWE_BSSID: [u8; 6] = [2, 2, 2, 2, 2, 2];
+        const OPEN_BSSID: [u8; 6] = [1, 1, 1, 1, 1, 1];
+
+        let mut open_transition_ie = vec![
+            ie::Id::VENDOR_SPECIFIC.0,
+            (11 + owe_ssid.len()) as u8,
+            0x50,
+            0x6f,
+            0x9a,
+            wlan_common::ie::owe_transition::VENDOR_SPECIFIC_TYPE,
+        ];
+        open_transition_ie.extend_from_slice(&OWE_BSSID);
+        open_transition_ie.push(owe_ssid.len() as u8);
+        open_transition_ie.extend_from_slice(owe_ssid.as_bytes());
+
+        let transition_bss = fake_fidl_bss_description!(
+            protection => FakeProtectionCfg::Open,
+            ssid: Ssid::try_from(transition_ssid).unwrap(),
+            bssid: OPEN_BSSID,
+            rssi_dbm: -50,
+            ies_overrides: wlan_common::test_utils::fake_stas::IesOverrides::new()
+                .set_raw(open_transition_ie),
+        );
+        let owe_bss = fake_fidl_bss_description!(
+            protection => FakeProtectionCfg::Owe,
+            ssid: Ssid::try_from(owe_ssid).unwrap(),
+            bssid: OWE_BSSID,
+            rssi_dbm: -40,
+        );
+
+        test_values.iface.update_last_scan_results(vec![
+            fidl_sme::ScanResult {
+                bss_description: transition_bss.clone(),
+                compatibility: fidl_sme::Compatibility::Compatible(fidl_sme::Compatible {
+                    mutual_security_protocols: vec![
+                        fidl_security::Protocol::Open,
+                        fidl_security::Protocol::Owe,
+                    ],
+                }),
+                timestamp_nanos: 1,
+            },
+            fidl_sme::ScanResult {
+                bss_description: owe_bss.clone(),
+                compatibility: fidl_sme::Compatibility::Compatible(fidl_sme::Compatible {
+                    mutual_security_protocols: vec![fidl_security::Protocol::Owe],
+                }),
+                timestamp_nanos: 1,
+            },
+        ]);
+
+        let transition_bss_desc = BssDescription::try_from(transition_bss).unwrap();
+        let mut find_fut = pin!(test_values.iface.find_owe_transition_bss(&transition_bss_desc));
+
+        assert_matches!(test_values.exec.run_until_stalled(&mut find_fut), Poll::Pending);
+        let (scan_req, scan_responder) = assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Scan { req, responder }))) => (req, responder)
+        );
+        assert_matches!(&scan_req, fidl_sme::ScanRequest::Active(active_scan_req) => {
+            assert_eq!(active_scan_req.ssids, vec![Ssid::try_from(owe_ssid).unwrap().to_vec()]);
+            assert_eq!(active_scan_req.channels, vec![owe_bss.primary.number]);
+        });
+
+        scan_responder.send(Err(scan_error)).unwrap();
+
+        let found_bss = assert_matches!(
+            test_values.exec.run_until_stalled(&mut find_fut),
+            Poll::Ready(Ok(bss)) => bss
+        );
+        assert_eq!(found_bss, BssDescription::try_from(owe_bss).unwrap());
     }
 
     #[test]

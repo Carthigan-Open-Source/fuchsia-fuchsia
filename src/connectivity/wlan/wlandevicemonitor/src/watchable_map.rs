@@ -4,6 +4,7 @@
 
 use fuchsia_sync::Mutex;
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use log::warn;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -60,7 +61,14 @@ where
     // Insert an element and push a KeyInserted event to the queue
     pub fn insert(&self, key: K, value: V) {
         let mut inner = self.inner.lock();
-        Arc::make_mut(&mut inner.map).insert(key.clone(), Arc::new(value));
+        if Arc::make_mut(&mut inner.map).insert(key.clone(), Arc::new(value)).is_some() {
+            warn!("WatchableMap::insert replaced an existing entry; emitting KeyRemoved first");
+            #[allow(clippy::expect_used)]
+            inner
+                .sender
+                .unbounded_send(MapEvent::KeyRemoved(key.clone()))
+                .expect("failed to enqueue KeyRemoved");
+        }
         // UnboundedSender::unbounded_send only fails if the paired receiver was dropped, which
         // violates wlandevicemonitor's invariant that watcher_fut outlives map mutations.
         #[allow(clippy::expect_used)]
@@ -73,12 +81,13 @@ where
     // Remove an element and push a KeyRemoved event to the queue
     pub fn remove(&self, key: &K) {
         let mut inner = self.inner.lock();
-        Arc::make_mut(&mut inner.map).remove(key);
-        #[allow(clippy::expect_used)]
-        inner
-            .sender
-            .unbounded_send(MapEvent::KeyRemoved(key.clone()))
-            .expect("failed to enqueue KeyRemoved");
+        if inner.map.contains_key(key) && Arc::make_mut(&mut inner.map).remove(key).is_some() {
+            #[allow(clippy::expect_used)]
+            inner
+                .sender
+                .unbounded_send(MapEvent::KeyRemoved(key.clone()))
+                .expect("failed to enqueue KeyRemoved");
+        }
     }
 
     /// Take a snapshot and push it to the queue
@@ -166,5 +175,32 @@ mod tests {
             vec![(4u16, "bar")],
             snapshot_two.iter().map(|(k, v)| (*k, **v)).collect::<Vec<_>>()
         );
+    }
+
+    #[fuchsia::test]
+    fn remove_absent_key_is_noop() {
+        let (map, mut recv) = WatchableMap::new();
+        map.insert(3u16, "foo");
+        assert_matches!(recv.try_recv(), Ok(MapEvent::KeyInserted(3u16)));
+
+        let snapshot_before = map.get_snapshot();
+        map.remove(&99u16);
+
+        assert!(recv.try_recv().is_err());
+        let snapshot_after = map.get_snapshot();
+        assert!(Arc::ptr_eq(&snapshot_before, &snapshot_after));
+    }
+
+    #[fuchsia::test]
+    fn insert_duplicate_key_emits_removed_then_inserted() {
+        let (map, mut recv) = WatchableMap::new();
+        map.insert(3u16, "foo");
+        assert_matches!(recv.try_recv(), Ok(MapEvent::KeyInserted(3u16)));
+
+        map.insert(3u16, "bar");
+        assert_matches!(recv.try_recv(), Ok(MapEvent::KeyRemoved(3u16)));
+        assert_matches!(recv.try_recv(), Ok(MapEvent::KeyInserted(3u16)));
+        assert!(recv.try_recv().is_err());
+        assert_eq!("bar", *map.get(&3u16).expect("expected updated value"));
     }
 }
