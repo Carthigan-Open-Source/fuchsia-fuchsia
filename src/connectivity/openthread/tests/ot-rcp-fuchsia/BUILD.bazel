@@ -50,6 +50,7 @@ fx_cc_library(
         "//third_party/openthread:openthread_radio_config",  # @bazel2gn:skip
         "//third_party/openthread/include/openthread",
         "//zircon/system/ulib/zx",
+        "//sdk/lib/async",
     ],
     alwayslink = True,
 )
@@ -69,6 +70,7 @@ fx_cc_library(
         "rcp/platform/platform.cc",
         "rcp/platform/radio.cc",
     ],
+    implementation_deps = ["//src/zircon/lib/zircon"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":rcp-test-headers",
@@ -82,6 +84,10 @@ fx_cc_library(
 
 # Everything except main(): the OpenThread RADIO core + NCP, NcpAdapter,
 # RcpInstance, SpinelDeviceServer and the rfsim RfsimClient.
+# Includes internal OpenThread headers (common/tasklet.hpp, ncp/ncp_base.hpp)
+# whose Bazel target restricts visibility to //third_party/openthread.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
 fx_cc_library(
     name = "rcp-lib",
     testonly = True,
@@ -139,6 +145,7 @@ fx_cc_binary(
     deps = [
         ":ot-rcp-fuchsia-config",
         ":rcp-lib",
+        ":rcp-test-headers",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/component/outgoing/cpp",
@@ -184,6 +191,7 @@ fx_cc_test_binary(
         ":platform",
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-testing",
+        "//sdk/lib/fit",
         "//src/lib/fxl/test:gtest_main",
         "@com_google_googletest//:gtest",
     ],
@@ -206,6 +214,7 @@ fx_cc_test_binary(
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":rcp-lib",
+        ":rcp-test-headers",
         "//sdk/fidl/fuchsia.lowpan.spinel:fuchsia.lowpan.spinel_cpp",
         "//sdk/lib/fidl/cpp",
         "//sdk/lib/fit",

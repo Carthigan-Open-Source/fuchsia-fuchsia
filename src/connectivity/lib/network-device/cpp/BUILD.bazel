@@ -22,7 +22,11 @@ fx_cc_library(
     name = "cpp",
     srcs = ["network_device_client.cc"],
     hdrs = ["network_device_client.h"],
-    implementation_deps = ["//sdk/lib/fit-promise"],
+    implementation_deps = [
+        "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/fit-promise",
+        "//src/zircon/lib/zircon",
+    ],
     visibility = [
         "//src/bringup/bin/netsvc:__pkg__",
         "//src/connectivity/ethernet/drivers/asix-88179:__pkg__",
@@ -37,6 +41,7 @@ fx_cc_library(
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-default",
         "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/stdcompat",
         "//sdk/lib/syslog/cpp",
         "//src/connectivity/lib/network-device/buffer_descriptor",
         "//src/lib/fxl",
@@ -60,6 +65,8 @@ fx_cc_test_binary(
         # @com_google_googletest//:gtest bundles GoogleMock, whereas GN has a
         # separate //third_party/googletest:gmock target.
         "@com_google_googletest//:gtest",  # @bazel2gn:path_overwrite://third_party/googletest:gmock
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/fbl",
     ],
 )
 

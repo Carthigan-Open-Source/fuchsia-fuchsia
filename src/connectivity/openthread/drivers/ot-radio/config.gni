@@ -56,6 +56,8 @@ template("ot_radio_driver") {
       "//src/devices/testing/driver-unit-test",
       "//src/lib/ddk",
       "//src/lib/ddktl",
+      "//src/zircon/lib/zircon",
+      "//zircon/system/public",
       "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/inspect",
       "//zircon/system/ulib/sync",

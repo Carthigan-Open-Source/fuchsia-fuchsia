@@ -104,6 +104,7 @@ library_headers("ddk-device-headers") {
 library_headers("ddk-driver-headers") {
   public = [
     "include/lib/ddk/driver.h",
+    "include/lib/ddk/io-buffer.h",
     "include/lib/ddk/protodefs.h",
   ]
   visibility = [

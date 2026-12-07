@@ -66,11 +66,14 @@ cc_test_executable("net_interfaces_test") {
   ]
   deps = [
     ":cpp",
+    "//sdk/fidl/fuchsia.net:fuchsia.net_hlcpp",
+    "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_hlcpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 fuchsia_unittest_package("net_interfaces_tests") {

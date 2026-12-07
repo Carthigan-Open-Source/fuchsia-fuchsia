@@ -115,14 +115,20 @@ source_set("device_driver") {
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/driver/logging/cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
     "//sdk/lib/driver/runtime:driver_runtime_env_cpp",
     "//sdk/lib/fidl",
+    "//sdk/lib/fidl_driver",
+    "//sdk/lib/stdcompat",
     "//src/connectivity/lib/network-device/buffer_descriptor",
     "//src/connectivity/network/drivers/network-device/mac:mac_driver",
     "//src/lib/debug:backtrace-request",
     "//src/lib/vmo_store",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/fzl",
+    "//zircon/system/ulib/sync",
     "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/trace",
     "//zircon/system/ulib/zx",
@@ -144,15 +150,21 @@ source_set("device") {
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/driver/logging/cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
     "//sdk/lib/driver/runtime:driver_runtime_env_cpp",
     "//sdk/lib/fidl",
+    "//sdk/lib/fidl_driver",
+    "//sdk/lib/stdcompat",
     "//sdk/lib/syslog/cpp",
     "//src/connectivity/lib/network-device/buffer_descriptor",
     "//src/connectivity/network/drivers/network-device/mac",
     "//src/lib/debug:backtrace-request",
     "//src/lib/vmo_store",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/fzl",
+    "//zircon/system/ulib/sync",
     "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/trace",
     "//zircon/system/ulib/zx",
@@ -181,6 +193,7 @@ source_set("test_util_driver") {
   sources = _TEST_UTIL_SRCS
   public = _TEST_UTIL_HDRS
   defines = [ "NETDEV_DRIVER" ]
+  deps = [ "//zircon/system/ulib/sync:sync-cpp" ]
   visibility = [
     ":*",
     "//src/connectivity/network/drivers/network-device:*",
@@ -188,7 +201,13 @@ source_set("test_util_driver") {
   public_deps = [
     ":device_driver",
     "//sdk/lib/driver/logging/cpp",
+    "//src/connectivity/lib/network-device/buffer_descriptor",
     "//src/lib/testing/predicates",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/fzl",
+    "//zircon/system/ulib/sync",
+    "//zircon/system/ulib/zx",
   ]
 }
 
@@ -196,11 +215,18 @@ source_set("test_util") {
   testonly = true
   sources = _TEST_UTIL_SRCS
   public = _TEST_UTIL_HDRS
+  deps = [ "//zircon/system/ulib/sync:sync-cpp" ]
   public_deps = [
     ":device",
     "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/syslog/cpp",
+    "//src/connectivity/lib/network-device/buffer_descriptor",
     "//src/lib/testing/predicates",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/fzl",
+    "//zircon/system/ulib/sync",
+    "//zircon/system/ulib/zx",
   ]
 }
 
@@ -215,12 +241,15 @@ cc_test_executable("test_bin") {
   deps = [
     ":device",
     ":test_util",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/driver/testing/cpp",
     "//src/connectivity/network/drivers/network-device/mac:test_util",
     "//src/lib/fsl",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
     "//third_party/googletest:gtest",
+    "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/sync",
     "//zircon/system/ulib/sync:sync-cpp",
   ]
@@ -265,14 +294,19 @@ cc_test_executable("microbenchmarks_bin") {
   output_name = "network-device-microbenchmarks"
   deps = [
     ":device",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_env_cpp",
     "//sdk/lib/driver/runtime/testing/cpp",
     "//sdk/lib/driver/testing/cpp",
+    "//src/connectivity/lib/network-device/buffer_descriptor",
     "//src/lib/fxl",
+    "//zircon/system/ulib/fzl",
     "//zircon/system/ulib/perftest",
     "//zircon/system/ulib/sync:sync-cpp",
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 renamed_binary("microbenchmarks_bin_packaged") {

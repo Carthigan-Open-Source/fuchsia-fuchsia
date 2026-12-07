@@ -36,7 +36,11 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 source_set("cpp") {
   sources = [ "network_device_client.cc" ]
   public = [ "network_device_client.h" ]
-  deps = [ "//sdk/lib/fit-promise" ]
+  deps = [
+    "//sdk/lib/fidl/cpp/wire",
+    "//sdk/lib/fit-promise",
+    "//src/zircon/lib/zircon",
+  ]
   visibility = [
     ":*",
     "//src/bringup/bin/netsvc:*",
@@ -52,6 +56,7 @@ source_set("cpp") {
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-default",
     "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/stdcompat",
     "//sdk/lib/syslog/cpp",
     "//src/connectivity/lib/network-device/buffer_descriptor",
     "//src/lib/fxl",
@@ -70,7 +75,9 @@ cc_test_executable("cpp-test") {
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
     "//src/lib/testing/predicates",
+    "//src/zircon/lib/zircon",
     "//third_party/googletest:gmock",
+    "//zircon/system/ulib/fbl",
   ]
   testonly = true
   emit_tool_path = false

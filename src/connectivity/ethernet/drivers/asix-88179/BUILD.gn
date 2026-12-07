@@ -39,6 +39,7 @@ fuchsia_cc_driver("asix-88179-driver") {
   sources = [ "asix-88179.cc" ]
   deps = [
     ":ethernet_ax88179_bind",
+    "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_c",
     "//sdk/banjo/fuchsia.hardware.ethernet:fuchsia.hardware.ethernet_banjo_cpp",
     "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
@@ -48,6 +49,7 @@ fuchsia_cc_driver("asix-88179-driver") {
     "//src/devices/lib/driver",
     "//src/devices/usb/lib/usb",
     "//src/lib/ddk",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/pretty",
     "//zircon/system/ulib/sync",
@@ -95,8 +97,10 @@ fuchsia_cc_driver("fake-asix-88179-driver") {
     "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
     "//sdk/lib/driver/compat/cpp",
+    "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/devfs/cpp",
     "//sdk/lib/driver/logging/cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//src/devices/usb/lib/usb:cdc",
     "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
@@ -121,9 +125,11 @@ test("asix-88179-integration") {
   deps = [
     ":asix-88179-test-helper_cpp",
     "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.virtual.bus:fuchsia.hardware.usb.virtual.bus_cpp",
     "//sdk/lib/async-loop-testing/cpp",
+    "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/device-watcher/cpp",
     "//sdk/lib/fdio",
     "//sdk/lib/fdio-caller",

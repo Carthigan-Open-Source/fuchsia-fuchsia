@@ -11,7 +11,7 @@ source_set("testing") {
     "test_applets.h",
   ]
 
-  deps = [
+  public_deps = [
     "//src/connectivity/weave/lib/applets_loader",
     "//third_party/googletest:gtest",
   ]

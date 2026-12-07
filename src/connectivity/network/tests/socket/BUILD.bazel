@@ -25,6 +25,7 @@ fx_cc_library(
     }),
     visibility = ["//sdk/lib/fdio/tests:__pkg__"],
     deps = [
+        "//sdk/lib/fit",
         "//src/connectivity/network/tests:os",
         "//zircon/system/ulib/fbl",
     ],
@@ -50,6 +51,7 @@ fx_cc_test_binary(
     ],
     deps = [
         ":util",
+        "//src/connectivity/network/tests:os",
         "//src/lib/fxl/test:gtest_main",
         "//zircon/system/ulib/fbl",
         "@com_google_googletest//:gtest",
@@ -77,8 +79,10 @@ fx_cc_test_binary(
     copts = ["-Wno-vla-cxx-extension"],
     deps = [
         ":util",
+        "//src/connectivity/network/tests:os",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/fbl",
         "@com_google_googletest//:gtest",
     ] + select({
@@ -125,8 +129,10 @@ fx_cc_test_binary(
     srcs = ["streamsocket_test.cc"],
     deps = [
         ":util",
+        "//src/connectivity/network/tests:os",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/fbl",
         "@com_google_googletest//:gtest",
     ] + select({
@@ -155,8 +161,10 @@ fx_cc_test_binary(
         "//sdk/lib/fdio",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zx",
     ],
 )
 
@@ -165,6 +173,7 @@ fx_cc_test_binary(
     srcs = ["packetsocket_test.cc"],
     deps = [
         "//src/lib/fxl/test:gtest_main",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "@com_google_googletest//:gtest",
     ],
@@ -182,7 +191,9 @@ fx_cc_test_binary(
     srcs = ["rawsocket_test.cc"],
     deps = [
         ":util",
+        "//src/connectivity/network/tests:os",
         "//src/lib/fxl/test:gtest_main",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
     ],
 )

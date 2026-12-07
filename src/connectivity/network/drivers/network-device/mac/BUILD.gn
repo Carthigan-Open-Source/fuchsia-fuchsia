@@ -64,9 +64,11 @@ source_set("mac_driver") {
   public_deps = [
     "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
     "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
+    "//sdk/lib/async",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/fidl",
+    "//sdk/lib/fidl/cpp/wire",
     "//zircon/system/ulib/fbl",
   ]
 }
@@ -83,9 +85,11 @@ source_set("mac") {
   public_deps = [
     "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
     "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
+    "//sdk/lib/async",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/fidl",
+    "//sdk/lib/fidl/cpp/wire",
     "//sdk/lib/syslog/cpp",
     "//src/connectivity/network/drivers/network-device/log",
     "//zircon/system/ulib/fbl",
@@ -119,7 +123,9 @@ source_set("test_util_driver") {
     ":mac_driver",
     "//sdk/lib/driver/logging/cpp",
     "//src/lib/testing/predicates",
+    "//third_party/googletest:gtest",
     "//zircon/system/ulib/sync:sync-cpp",
+    "//zircon/system/ulib/zx",
   ]
 }
 
@@ -137,7 +143,9 @@ source_set("test_util") {
     "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/syslog/cpp",
     "//src/lib/testing/predicates",
+    "//third_party/googletest:gtest",
     "//zircon/system/ulib/sync:sync-cpp",
+    "//zircon/system/ulib/zx",
   ]
 }
 
@@ -149,6 +157,7 @@ cc_test_executable("test_bin") {
     ":test_util",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/driver/testing/cpp",
+    "//sdk/lib/fit",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
     "//zircon/system/ulib/sync",

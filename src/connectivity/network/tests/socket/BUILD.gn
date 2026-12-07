@@ -307,6 +307,7 @@ source_set("util") {
     "//sdk/lib/fdio/tests:*",
   ]
   public_deps = [
+    "//sdk/lib/fit",
     "//src/connectivity/network/tests:os",
     "//zircon/system/ulib/fbl",
   ]
@@ -331,6 +332,7 @@ cc_test_executable("netstack_bsdsocket_test") {
   deps = []
   deps += [
     ":util",
+    "//src/connectivity/network/tests:os",
     "//src/lib/fxl/test:gtest_main",
     "//third_party/googletest:gtest",
     "//zircon/system/ulib/fbl",
@@ -352,8 +354,10 @@ cc_test_executable("netstack_dgramsocket_test") {
   deps = []
   deps += [
     ":util",
+    "//src/connectivity/network/tests:os",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
+    "//src/zircon/lib/zircon",
     "//third_party/googletest:gtest",
     "//zircon/system/ulib/fbl",
   ]
@@ -390,8 +394,10 @@ cc_test_executable("netstack_streamsocket_test") {
   deps = []
   deps += [
     ":util",
+    "//src/connectivity/network/tests:os",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
+    "//src/zircon/lib/zircon",
     "//third_party/googletest:gtest",
     "//zircon/system/ulib/fbl",
   ]
@@ -410,8 +416,10 @@ if (is_fuchsia) {
       "//sdk/lib/fdio",
       "//src/lib/fxl/test:gtest_main",
       "//src/lib/testing/predicates",
+      "//src/zircon/lib/zircon",
       "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/sync",
+      "//zircon/system/ulib/zx",
     ]
     testonly = true
     emit_tool_path = false
@@ -423,6 +431,7 @@ cc_test_executable("netstack_packetsocket_test") {
   deps = [
     "//src/lib/fxl/test:gtest_main",
     "//third_party/googletest:gtest",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
   ]
   testonly = true
@@ -433,7 +442,9 @@ cc_test_executable("netstack_rawsocket_test") {
   sources = [ "rawsocket_test.cc" ]
   deps = [
     ":util",
+    "//src/connectivity/network/tests:os",
     "//src/lib/fxl/test:gtest_main",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
   ]
   testonly = true

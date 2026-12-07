@@ -36,6 +36,8 @@ if (current_cpu == "x64") {
       "//src/devices/bind/fuchsia:fuchsia_cpp",
       "//src/devices/lib/driver",
       "//src/lib/ddk",
+      "//src/lib/ddktl",
+      "//zircon/system/public",
       "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/zircon-internal",
     ]

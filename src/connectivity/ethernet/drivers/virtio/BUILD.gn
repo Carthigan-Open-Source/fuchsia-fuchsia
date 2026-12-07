@@ -30,7 +30,10 @@ test("virtio-netdevice-test") {
     ":virtio_netdevice_lib",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/driver/compat/cpp",
+    "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/fake-bti/cpp",
+    "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/driver/testing/cpp:minimal_compat_environment",
     "//src/devices/bus/lib/virtio",
@@ -63,7 +66,16 @@ source_set("virtio_netdevice_lib") {
     "//src/devices/bus/lib/virtio",
     "//src/devices/lib/dev-operation:dev-operation-dfv2-compat-logging",
     "//src/lib/vmo_store",
+    "//zircon/system/public",
+    "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/sync:sync-cpp",
+    "//zircon/system/ulib/virtio",
+    "//zircon/system/ulib/zircon-internal:headers",
+  ]
+  deps = [
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+    "//sdk/lib/fit",
+    "//src/zircon/lib/zircon",
   ]
 }
 
@@ -76,6 +88,9 @@ fuchsia_cc_driver("virtio_netdevice-driver") {
   deps = [
     ":virtio_ethernet_bind",
     ":virtio_netdevice_lib",
+    "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/driver/logging/cpp",
+    "//src/devices/bus/lib/virtio",
     "//src/devices/lib/driver:driver_runtime",
   ]
 }

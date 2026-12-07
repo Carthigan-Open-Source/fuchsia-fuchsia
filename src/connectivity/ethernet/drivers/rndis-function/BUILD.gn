@@ -24,10 +24,14 @@ source_set("common") {
     "rndis_function.cc",
     "rndis_function.h",
   ]
-  deps = [ "//sdk/lib/driver/metadata/cpp" ]
+  deps = [
+    "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+    "//sdk/lib/driver/metadata/cpp",
+  ]
   public_deps = [
     ":rndis_function_bind",
     "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
+    "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
     "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
@@ -42,10 +46,12 @@ source_set("common") {
     "//src/connectivity/ethernet/lib/rndis",
     "//src/devices/usb/lib/usb:cdc",
     "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+    "//src/devices/usb/lib/usb:usb-fidl-dfv2-compat-logging",
     "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
     "//src/devices/usb/lib/usb-inspect",
     "//src/lib/vmo_store",
     "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/inspect",
   ]
 }
 
@@ -82,15 +88,27 @@ test("rndis-function-test") {
   deps = [
     ":common",
     "//sdk/fidl/fuchsia.boot.metadata:fuchsia.boot.metadata_cpp",
+    "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
+    "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
     "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp_testing",
+    "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+    "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/component/outgoing/cpp",
+    "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/metadata/cpp",
     "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/inspect/testing/cpp",
+    "//src/devices/usb/lib/usb:descriptors",
     "//src/devices/usb/lib/usb-endpoint:fake-usb-endpoint-server",
+    "//src/devices/usb/lib/usb-inspect",
+    "//src/lib/ddk",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
     "//third_party/googletest:gmock",
     "//third_party/googletest:gtest",
+    "//zircon/system/ulib/sync:sync-cpp",
   ]
 }
 

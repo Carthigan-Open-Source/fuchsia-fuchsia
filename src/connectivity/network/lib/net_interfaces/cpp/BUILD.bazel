@@ -34,6 +34,8 @@ fx_cc_library(
     ],
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "net_interfaces_test",
     srcs = [
@@ -43,6 +45,8 @@ fx_cc_test_binary(
     ],
     deps = [
         ":cpp",
+        "//sdk/fidl/fuchsia.net:fuchsia.net_hlcpp",
+        "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_hlcpp",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
     ],

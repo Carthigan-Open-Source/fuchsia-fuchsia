@@ -38,21 +38,25 @@ source_set("igc_core") {
     "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
     "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
     "//sdk/lib/driver/compat/cpp",
+    "//sdk/lib/driver/logging/cpp",
+    "//sdk/lib/driver/mmio/cpp",
     "//sdk/lib/driver/pci/cpp",
     "//src/devices/pci/lib/pci",
+    "//src/lib/ddk:ddk-driver-headers",
     "//src/lib/vmo_store",
+    "//zircon/system/public",
   ]
 
   deps = [
     "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
+    "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/driver/compat/cpp:logging",  # Used by io-buffer lib for zxlogf
     "//sdk/lib/driver/component/cpp",
-    "//sdk/lib/driver/logging/cpp",
-    "//sdk/lib/driver/mmio/cpp",
     "//src/connectivity/network/drivers/network-device/device:shared_lock",
-    "//src/lib/ddk:ddk-driver-headers",
     "//src/lib/listnode",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/ulib/fbl",
   ]
 }
 

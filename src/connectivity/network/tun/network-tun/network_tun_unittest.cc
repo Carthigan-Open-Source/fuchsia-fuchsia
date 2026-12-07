@@ -8,9 +8,6 @@
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async/cpp/task.h>
 #include <lib/driver/testing/cpp/driver_runtime.h>
-#include <lib/fidl/cpp/channel.h>
-#include <lib/fidl/cpp/wire/channel.h>
-#include <lib/fidl/cpp/wire/internal/transport_channel.h>
 #include <lib/fzl/vmo-mapper.h>
 #include <lib/stdcompat/span.h>
 #include <lib/syslog/cpp/log_settings.h>
@@ -390,11 +387,10 @@ class SimpleClient {
         .frame_type = static_cast<uint8_t>(fuchsia_hardware_network::wire::FrameType::kEthernet),
         .chain_length = 0,
         .nxt = 0,
-        .port_id =
-            {
-                .base = port_id_.base,
-                .salt = port_id_.salt,
-            },
+        .port_id = {
+            .base = port_id_.base,
+            .salt = port_id_.salt,
+        },
         .offset = static_cast<uint64_t>(index) * kBufferSize,
         .head_length = 0,
         .tail_length = 0,
@@ -1596,10 +1592,9 @@ TEST_F(TunTest, RejectsMissingFrameFields) {
       },
       {
           .name = "empty data",
-          .update_builder =
-              [&empty_vec](auto& builder) {
-                builder.data(fidl::VectorView<uint8_t>::FromExternal(empty_vec));
-              },
+          .update_builder = [&empty_vec](auto& builder) {
+            builder.data(fidl::VectorView<uint8_t>::FromExternal(empty_vec));
+          },
           .expect = ZX_ERR_INVALID_ARGS,
       },
       {
@@ -1609,8 +1604,9 @@ TEST_F(TunTest, RejectsMissingFrameFields) {
       },
       {
           .name = "invalid port ID",
-          .update_builder =
-              [](auto& builder) { builder.port(fuchsia_hardware_network::wire::kMaxPorts); },
+          .update_builder = [](auto& builder) {
+            builder.port(fuchsia_hardware_network::wire::kMaxPorts);
+          },
           .expect = ZX_ERR_INVALID_ARGS,
       },
   };

@@ -9,6 +9,11 @@ package(default_applicable_licenses = ["//:license"])
 # Conditionally compile OpenThread platform code based on the commit used.
 # GN's `if (openthread_upstream_version == "")` / `OPENTHREAD_251001=1` block
 # is an unused soft-transition leftover and is omitted in Bazel.
+# Transitively #includes headers from dependencies without direct deps.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes = false
+# @bazel2gn:raw_attribute:check_includes_strict = false
 fx_cc_library(
     name = "platform",
     srcs = [

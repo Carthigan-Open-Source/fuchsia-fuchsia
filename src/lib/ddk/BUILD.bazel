@@ -105,6 +105,7 @@ fx_cc_library_headers(
     # driver.h x-macro-includes protodefs.h to build the protocol id enum.
     hdrs = [
         "include/lib/ddk/driver.h",
+        "include/lib/ddk/io-buffer.h",
         "include/lib/ddk/protodefs.h",
     ],
     visibility = ["//src/connectivity/ethernet/drivers/third_party/igc:__pkg__"],

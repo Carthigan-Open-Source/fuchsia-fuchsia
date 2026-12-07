@@ -17,6 +17,8 @@ cc_test_executable("igc_interface_tests") {
   defines = [ "IGC_TEST" ]
 
   deps = [
+    "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
+    "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
     "//sdk/lib/async_patterns/testing/cpp",
     "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/driver/mmio/testing/cpp",

@@ -12,6 +12,8 @@ fx_cc_binary(
     visibility = ["//visibility:private"],
     deps = [
         "//sdk/lib/fdio",
+        "//sdk/lib/fit",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/pretty",
         "//zircon/system/ulib/zx",

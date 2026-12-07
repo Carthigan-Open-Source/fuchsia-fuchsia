@@ -25,6 +25,8 @@ exports_files(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "bin",
     srcs = [
@@ -35,6 +37,7 @@ fx_cc_binary(
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.location.gnss:fuchsia.location.gnss_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/component/outgoing/cpp",
         "//sdk/lib/syslog/cpp",
@@ -66,6 +69,8 @@ fx_package(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "unittests",
     testonly = True,
@@ -77,12 +82,16 @@ fx_cc_binary(
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.location.gnss:fuchsia.location.gnss_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/async-testing",
         "//sdk/lib/component/outgoing/cpp",
         "//sdk/lib/syslog/cpp",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/sync:sync-cpp",
     ],
 )

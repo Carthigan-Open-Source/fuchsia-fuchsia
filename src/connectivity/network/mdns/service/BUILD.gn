@@ -31,6 +31,8 @@ executable("bin") {
     ":source_set",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/sys/cpp",
+    "//sdk/lib/syslog/cpp",
   ]
 
   if (enable_mdns_trace) {
@@ -133,6 +135,7 @@ source_set("source_set") {
     "//sdk/lib/stdcompat",
     "//sdk/lib/sys/cpp",
     "//sdk/lib/syslog/cpp",
+    "//sdk/lib/utf-utils",
     "//src/connectivity/network/lib/net_interfaces/cpp",
     "//src/lib/fostr",
     "//src/lib/fsl",
@@ -140,11 +143,16 @@ source_set("source_set") {
     "//src/lib/inet",
     "//src/lib/json_parser",
     "//third_party/rapidjson",
+    "//zircon/system/ulib/fbl",
   ]
 
   if (enable_mdns_trace) {
     defines = [ "MDNS_TRACE" ]
   }
+  deps = [
+    "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_hlcpp",
+    "//src/zircon/lib/zircon",
+  ]
 }
 
 test("mdns_test") {
@@ -175,15 +183,22 @@ test("mdns_test") {
     "test/service_instance_publisher_service_impl_test.cc",
     "test/service_instance_resolver_test.cc",
   ]
-
+  public = []
   deps = [
     ":source_set",
+    "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_hlcpp",
+    "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_hlcpp",
+    "//sdk/fidl/fuchsia.net.mdns:fuchsia.net.mdns_hlcpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/inspect/testing/cpp",
+    "//src/lib/fostr",
     "//src/lib/fxl/test:gtest_main",
+    "//src/lib/inet",
     "//src/lib/testing/loop_fixture",
     "//src/lib/testing/predicates",
+    "//third_party/googletest:gmock",
+    "//zircon/system/ulib/inspect",
   ]
 
   if (enable_mdns_trace) {
@@ -236,8 +251,9 @@ fuchsia_library_fuzzer("packet_reader_fuzzer") {
     "encoding/packet_reader.h",
     "encoding/packet_reader_fuzzer.cc",
   ]
-  deps = [
-    "//sdk/lib/syslog/cpp",
+  deps = [ "//sdk/lib/syslog/cpp" ]
+  public_deps = [
+    "//src/lib/fxl",
     "//src/lib/inet",
   ]
 }
@@ -317,11 +333,14 @@ cc_test_executable("mdns_netemul_multi_network_test_agent") {
   deps = [
     ":source_set",
     "//sdk/fidl/fuchsia.net:fuchsia.net_hlcpp",
+    "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_hlcpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/sys/cpp",
     "//src/connectivity/network/testing/netemul/sync-manager/fidl:sync_hlcpp",
+    "//src/lib/inet",
+    "//src/zircon/lib/zircon",
   ]
 
   if (enable_mdns_trace) {

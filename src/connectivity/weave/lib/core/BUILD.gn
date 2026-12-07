@@ -12,6 +12,7 @@ source_set("core") {
   public_configs = [ "//sdk/config" ]
   public_deps = [
     "//sdk/lib/sys/cpp",
+    "//sdk/lib/syslog/cpp",
     "//src/connectivity/weave/adaptation:adaptation.shared",
     "//src/connectivity/weave/lib/applets_loader",
   ]

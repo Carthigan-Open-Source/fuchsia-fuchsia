@@ -59,31 +59,61 @@ fuchsia_unittest_component("weave-inspector-test") {
 test("ble_manager_unittests") {
   output_name = "ble_manager_unittests"
   sources = [ "ble_manager_unittests.cpp" ]
-  deps = [ ":common_test_deps" ]
+  deps = [
+    ":common_test_deps",
+    "//src/connectivity/weave/adaptation:adaptation.headers",
+    "//third_party/openweave-core/src/include:DeviceLayer_internal_headers",
+  ]
 }
 
 test("configuration_manager_unittests") {
   output_name = "configuration_manager_unittests"
   sources = [ "configuration_manager_unittests.cpp" ]
-  deps = [ ":common_test_deps" ]
+  deps = [
+    ":common_test_deps",
+    "//src/connectivity/weave/adaptation:adaptation.headers",
+    "//third_party/openweave-core/src/include:DeviceLayer_common_headers",
+    "//third_party/openweave-core/src/include:DeviceLayer_internal_headers",
+    "//third_party/openweave-core/src/include:WeaveCore_headers",
+    "//third_party/openweave-core/src/include:WeaveProfiles_security_headers",
+  ]
 }
 
 test("connectivity_manager_unittests") {
+  # Includes transitive HLCPP headers without being in hlcpp_visibility.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+  check_includes = false
   output_name = "connectivity_manager_unittests"
   sources = [ "connectivity_manager_unittests.cpp" ]
-  deps = [ ":common_test_deps" ]
+  deps = [
+    ":common_test_deps",
+    "//src/connectivity/weave/adaptation:adaptation.headers",
+    "//src/connectivity/weave/adaptation:adaptation.public_deps",
+    "//third_party/openweave-core/src/include:DeviceLayer_common_headers",
+    "//third_party/openweave-core/src/include:DeviceLayer_internal_headers",
+    "//third_party/openweave-core/src/include:Warm_headers",
+    "//third_party/openweave-core/src/include:WeaveProfiles_base_headers",
+  ]
 }
 
 test("group_key_store_unittests") {
   output_name = "group_key_store_unittests"
   sources = [ "group_key_store_unittests.cpp" ]
-  deps = [ ":common_test_deps" ]
+  deps = [
+    ":common_test_deps",
+    "//src/connectivity/weave/adaptation:adaptation.headers",
+    "//third_party/openweave-core/src/include:DeviceLayer_internal_headers",
+  ]
 }
 
 test("platform_auth_delegate_unittests") {
   output_name = "platform_auth_delegate_unittests"
   sources = [ "platform_auth_delegate_unittests.cpp" ]
-  deps = [ ":common_test_deps" ]
+  deps = [
+    ":common_test_deps",
+    "//src/connectivity/weave/adaptation:adaptation.headers",
+    "//third_party/openweave-core/src/include:WeaveCore_headers",
+  ]
 }
 
 test("platform_manager_unittests") {
@@ -94,13 +124,26 @@ test("platform_manager_unittests") {
     "//sdk/fidl/fuchsia.hwinfo:fuchsia.hwinfo_cpp",
     "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/component/testing/cpp",
+    "//src/connectivity/weave/adaptation:adaptation.headers",
+    "//third_party/openweave-core/src/include:DeviceLayer_common_headers",
+    "//third_party/openweave-core/src/include:DeviceLayer_internal_headers",
   ]
 }
 
 test("warm_platform_support_unittests") {
+  # Includes transitive HLCPP headers without being in hlcpp_visibility.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+  check_includes = false
   output_name = "warm_platform_support_unittests"
   sources = [ "warm_unittests.cpp" ]
-  deps = [ ":common_test_deps" ]
+  deps = [
+    ":common_test_deps",
+    "//sdk/fidl/fuchsia.net.root:fuchsia.net.root_cpp",
+    "//sdk/fidl/fuchsia.net.routes.admin:fuchsia.net.routes.admin_cpp",
+    "//third_party/openweave-core/src/include:DeviceLayer_common_headers",
+    "//third_party/openweave-core/src/include:DeviceLayer_internal_headers",
+    "//third_party/openweave-core/src/include:Warm_headers",
+  ]
 }
 
 test("weave_config_manager_unittests") {
@@ -108,6 +151,7 @@ test("weave_config_manager_unittests") {
   sources = [ "weave_config_manager_unittests.cpp" ]
   deps = [
     ":common_test_deps",
+    "//src/connectivity/weave/adaptation:adaptation.headers",
     "//src/lib/files",
   ]
 }
@@ -118,6 +162,8 @@ test("weave_inspector_unittests") {
   deps = [
     ":common_test_deps",
     "//sdk/lib/inspect/testing/cpp",
+    "//src/connectivity/weave/adaptation:adaptation.headers",
+    "//zircon/system/ulib/inspect",
   ]
 }
 

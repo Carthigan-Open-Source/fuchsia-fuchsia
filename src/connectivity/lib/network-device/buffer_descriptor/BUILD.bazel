@@ -12,6 +12,7 @@ fx_cc_library(
     visibility = [
         "//src/connectivity/lib/network-device/cpp:__pkg__",
         "//src/connectivity/network/drivers/network-device/device:__pkg__",
+        "//src/connectivity/network/tun/network-tun:__pkg__",
     ],
     alwayslink = True,
 )

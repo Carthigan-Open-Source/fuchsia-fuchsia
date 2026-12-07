@@ -26,7 +26,7 @@ fuchsia_cc_driver("fake-ot-radio-driver-driver") {
     "fake-ot-radio.cc",
     "fake-ot-radio.h",
   ]
-
+  public = []
   deps = [
     ":fake_ot_radio_bind",
     "//sdk/fidl/fuchsia.lowpan.spinel:fuchsia.lowpan.spinel_cpp",
@@ -36,6 +36,8 @@ fuchsia_cc_driver("fake-ot-radio-driver-driver") {
     "//src/devices/lib/driver",
     "//src/lib/ddk",
     "//src/lib/ddktl",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/sync",
     "//zircon/system/ulib/zircon-internal",

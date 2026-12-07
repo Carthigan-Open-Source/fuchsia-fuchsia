@@ -80,6 +80,8 @@ if (is_fuchsia) {
     ]
     public_deps = [
       ":mock-spinel-host",
+      "//sdk/fidl/fuchsia.lowpan.spinel:fuchsia.lowpan.spinel_cpp",
+      "//sdk/lib/fidl/cpp",
       "//src/lib/testing/loop_fixture",
       "//third_party/googletest:gtest",
       "//zircon/system/ulib/zx",

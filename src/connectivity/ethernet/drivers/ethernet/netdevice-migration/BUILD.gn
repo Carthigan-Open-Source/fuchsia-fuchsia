@@ -39,6 +39,7 @@ source_set("src") {
     "//sdk/lib/fit",
     "//src/connectivity/network/drivers/network-device/device:shared_lock",
     "//src/devices/lib/dev-operation:dev-operation-dfv2-compat-logging",
+    "//src/lib/ddktl",
     "//src/lib/vmo_store",
     "//zircon/system/public",
     "//zircon/system/ulib/fbl",
@@ -83,6 +84,7 @@ test("unit-tests") {
   deps = [
     ":netdevice-migration-bind",
     ":src",
+    "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/testing/cpp",
     "//src/devices/testing/fake-bti",
     "//src/lib/fxl",
@@ -90,6 +92,7 @@ test("unit-tests") {
     "//src/lib/testing/predicates",
     "//third_party/googletest:gmock",
     "//third_party/googletest:gtest",
+    "//zircon/system/ulib/fbl",
   ]
 
   # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings

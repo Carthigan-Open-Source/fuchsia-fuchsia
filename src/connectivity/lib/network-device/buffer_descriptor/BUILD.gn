@@ -33,5 +33,6 @@ source_set("buffer_descriptor") {
     ":*",
     "//src/connectivity/lib/network-device/cpp:*",
     "//src/connectivity/network/drivers/network-device/device:*",
+    "//src/connectivity/network/tun/network-tun:*",
   ]
 }

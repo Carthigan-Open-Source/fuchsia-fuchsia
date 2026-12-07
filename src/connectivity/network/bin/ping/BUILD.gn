@@ -38,6 +38,8 @@ executable("ping") {
   visibility = [ ":*" ]
   deps = [
     "//sdk/lib/fdio",
+    "//sdk/lib/fit",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/pretty",
     "//zircon/system/ulib/zx",

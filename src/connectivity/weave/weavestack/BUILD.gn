@@ -34,7 +34,14 @@ template("weavestack_lib") {
       "//src/connectivity/weave/lib/core",
       "//src/lib/files",
       "//src/lib/fsl",
+      "//third_party/openweave-core/src/include:DeviceLayer_common_headers",
       "//zircon/system/ulib/zx",
+    ]
+
+    deps = [
+      "//src/connectivity/weave/adaptation:adaptation.headers",
+      "//src/zircon/lib/zircon",
+      "//third_party/openweave-core/src/include:DeviceLayer_internal_headers",
     ]
 
     if (invoker.is_shared) {
@@ -57,7 +64,13 @@ weavestack_lib("lib.shared") {
 executable("bin") {
   output_name = "weavestack"
   sources = [ "main.cc" ]
-  deps = [ ":lib.shared" ]
+  deps = [
+    ":lib.shared",
+    "//src/connectivity/weave/adaptation:adaptation.headers",
+    "//src/connectivity/weave/lib/core",
+    "//third_party/openweave-core/src/include:DeviceLayer_common_headers",
+    "//third_party/openweave-core/src/include:DeviceLayer_internal_headers",
+  ]
 }
 
 resource("default_environment_schema") {

@@ -11,6 +11,9 @@ group("tests") {
 }
 
 cc_test_executable("unittests") {
+  # Includes transitive HLCPP headers without being in hlcpp_visibility.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
   output_name = "weavestack_unittests"
 
   testonly = true
@@ -28,10 +31,17 @@ cc_test_executable("unittests") {
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/sys/cpp/testing:cpp",
     "//sdk/lib/syslog/cpp",
+    "//src/connectivity/weave/adaptation:adaptation.headers",
+    "//src/connectivity/weave/adaptation:adaptation.public_deps",
+    "//src/connectivity/weave/adaptation:adaptation.sources",
+    "//src/connectivity/weave/lib/core",
     "//src/connectivity/weave/weavestack:lib.static",
+    "//src/lib/fsl",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
     "//third_party/googletest:gtest",
+    "//third_party/openweave-core/src/include:DeviceLayer_common_headers",
+    "//third_party/openweave-core/src/include:DeviceLayer_internal_headers",
     "//zircon/system/ulib/zx",
   ]
 }

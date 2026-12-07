@@ -58,6 +58,8 @@ fx_cc_library(
     visibility = ["//src/connectivity/openthread/tests/ot-rcp-fuchsia:__subpackages__"],
     deps = [
         ":mock-spinel-host",
+        "//sdk/fidl/fuchsia.lowpan.spinel:fuchsia.lowpan.spinel_cpp",
+        "//sdk/lib/fidl/cpp",
         "//src/lib/testing/loop_fixture",
         "//zircon/system/ulib/zx",
         "@com_google_googletest//:gtest",

@@ -83,4 +83,6 @@ source_set("platform") {
     "//zircon/system/ulib/svc",
     "//zircon/system/ulib/zx",
   ]
+  check_includes = false
+  check_includes_strict = false
 }
