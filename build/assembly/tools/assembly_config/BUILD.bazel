@@ -37,6 +37,7 @@ idk_rustc_binary_host_tool(
         "//src/lib/assembly/release_info",
         "//src/lib/assembly/util",
         "//src/lib/depfile",
+        "//src/lib/fuchsia-url",
         "//src/starnix/lib/starnix_container",
         "//src/sys/pkg/lib/far/rust:fuchsia-archive",
         "//src/sys/pkg/lib/fuchsia-pkg",
@@ -54,7 +55,6 @@ host_rustc_test(
     crate = ":assembly_config",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
-        "//src/lib/fuchsia-url",
         "//src/lib/versioning/version-history/rust",
         "//third_party/rust_crates/vendor:itertools",
         "//third_party/rust_crates/vendor:serde_json",

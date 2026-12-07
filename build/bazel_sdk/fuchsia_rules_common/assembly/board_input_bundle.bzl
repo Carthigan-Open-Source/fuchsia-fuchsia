@@ -90,6 +90,9 @@ BOARD_INPUT_BUNDLE_COMMON_ATTRS = {
         default = [],
         allow_files = True,
     ),
+    "tee_realm_url": attr.string(
+        doc = "Absolute component URL of the board-provided proprietary TEE realm.",
+    ),
     "include_in": attr.string(
         doc = "Which build types to include this BIB",
         default = INCLUDE_IN.ALL,
@@ -203,6 +206,9 @@ def board_input_bundle_common_impl(ctx, *, assembly_config_binary, repo_name = "
             for config_file in config_files:
                 creation_inputs.append(config_file)
                 args.add(arg, config_file)
+
+    if ctx.attr.tee_realm_url:
+        args.add("--tee-realm-url", ctx.attr.tee_realm_url)
 
     for (arg, deps) in [
         ("--base-packages", ctx.attr.base_packages),

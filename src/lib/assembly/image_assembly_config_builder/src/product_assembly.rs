@@ -9,7 +9,8 @@ use anyhow::{Context, Result, bail};
 use assembly_config_schema::developer_overrides::{DeveloperOnlyOptions, DeveloperOverrides};
 use assembly_config_schema::platform_settings::swd_config::DEFAULT_DELIVERY_BLOB_TYPE;
 use assembly_config_schema::{
-    BoardConfig, BoardInputBundle, BuildType, FeatureSetLevel, ProductConfig,
+    BoardConfig, BoardInputBundle, BoardProvidedConfig, BuildType, FeatureSetLevel, ProductConfig,
+    SecurityConfig,
 };
 use assembly_platform_artifacts::PlatformArtifacts;
 use assembly_release_info::SystemReleaseInfo;
@@ -18,7 +19,7 @@ use assembly_config_schema::assembly_input_bundle::{
     CompiledComponentDefinition, CompiledPackageDefinition,
 };
 use assembly_constants::{BlobfsCompiledPackageDestination, CompiledPackageDestination};
-use assembly_container::AssemblyContainer;
+use assembly_container::{AssemblyContainer, DirectoryPathBuf};
 use assembly_images_config::{FilesystemImageMode, ImagesConfig};
 use assembly_tool::ToolProvider;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -193,28 +194,17 @@ impl ProductAssembly {
         }
         let board_input_bundles = board_input_bundles;
 
-        // Find the Board Input Bundle that's providing the configuration files, by first finding _all_
-        // structs that aren't None, and then verifying that we only have one of them.  This is perhaps
-        // more complicated than strictly necessary to get that struct, because it collects all paths to
-        // the bundles that are providing a Some() value, and reporting them all in the error.
-        let board_configuration_files = board_input_bundles
-            .iter()
-            .filter_map(|(path, bib)| bib.configuration.as_ref().map(|cfg| (path, cfg)))
-            .collect::<Vec<_>>();
-
-        let board_provided_config = if board_configuration_files.len() > 1 {
-            let paths = board_configuration_files
+        // Merge `BoardProvidedConfig` per field across all included BIBs so
+        // independent subsystem bundles (for example, a dedicated TEE BIB) can
+        // coexist while still rejecting conflicting definitions of the same field.
+        let board_provided_config = merge_board_provided_configs(
+            board_input_bundles
                 .iter()
-                .map(|(path, _)| format!("  - {path}"))
-                .collect::<Vec<_>>();
-            let paths = paths.join("\n");
-            bail!("Only one board input bundle can provide configuration files, found: \n{paths}");
-        } else {
-            board_configuration_files.first().map(|(_, cfg)| (*cfg).clone()).unwrap_or_default()
-        };
+                .filter_map(|(path, bib)| bib.configuration.as_ref().map(|cfg| (path, cfg))),
+        )?;
 
-        // Replace board_config with a new one that swaps its empty 'configuraton' field
-        // for the consolidated one created from the board's input bundles.
+        // Replace board_config with a new one that swaps its empty 'configuration'
+        // field for the consolidated one created from the board's input bundles.
         let board_config = BoardConfig { configuration: board_provided_config, ..board_config };
 
         // Get platform configuration based on the ProductConfig and the BoardConfig.
@@ -411,6 +401,140 @@ impl ProductAssembly {
     }
 }
 
+fn merge_board_provided_configs<'a>(
+    configs: impl IntoIterator<Item = (&'a DirectoryPathBuf, &'a BoardProvidedConfig)>,
+) -> Result<BoardProvidedConfig> {
+    fn merge_opt<'a, T: Clone>(
+        dest: &mut Option<T>,
+        owner: &mut Option<&'a DirectoryPathBuf>,
+        src: &Option<T>,
+        path: &'a DirectoryPathBuf,
+        field: &str,
+    ) -> Result<()> {
+        if let Some(value) = src {
+            if let Some(prev) = owner {
+                bail!(
+                    "Only one board input bundle can provide configuration.{field}, found:\n  - {prev}\n  - {path}"
+                );
+            }
+            *dest = Some(value.clone());
+            *owner = Some(path);
+        }
+        Ok(())
+    }
+
+    fn merge_vec<'a, T: Clone>(
+        dest: &mut Vec<T>,
+        owner: &mut Option<&'a DirectoryPathBuf>,
+        src: &[T],
+        path: &'a DirectoryPathBuf,
+        field: &str,
+    ) -> Result<()> {
+        if !src.is_empty() {
+            if let Some(prev) = owner {
+                bail!(
+                    "Only one board input bundle can provide configuration.{field}, found:\n  - {prev}\n  - {path}"
+                );
+            }
+            *dest = src.to_vec();
+            *owner = Some(path);
+        }
+        Ok(())
+    }
+
+    let mut merged = BoardProvidedConfig::default();
+    let (
+        mut cpu_owner,
+        mut energy_owner,
+        mut battery_owner,
+        mut power_owner,
+        mut power_metrics_owner,
+        mut system_power_owner,
+        mut thermal_owner,
+        mut thread_roles_owner,
+        mut sysmem_owner,
+        mut triage_owner,
+        mut tee_url_owner,
+    ) = Default::default();
+
+    for (path, cfg) in configs {
+        let BoardProvidedConfig {
+            cpu_manager,
+            energy_model,
+            battery_manager,
+            power_manager,
+            power_metrics_recorder,
+            system_power_mode,
+            thermal,
+            thread_roles,
+            sysmem_format_costs,
+            triage_detect_configs,
+            security: SecurityConfig { tee_realm_url },
+        } = cfg;
+        merge_opt(&mut merged.cpu_manager, &mut cpu_owner, cpu_manager, path, "cpu_manager")?;
+        merge_opt(&mut merged.energy_model, &mut energy_owner, energy_model, path, "energy_model")?;
+        merge_opt(
+            &mut merged.battery_manager,
+            &mut battery_owner,
+            battery_manager,
+            path,
+            "battery_manager",
+        )?;
+        merge_opt(
+            &mut merged.power_manager,
+            &mut power_owner,
+            power_manager,
+            path,
+            "power_manager",
+        )?;
+        merge_opt(
+            &mut merged.power_metrics_recorder,
+            &mut power_metrics_owner,
+            power_metrics_recorder,
+            path,
+            "power_metrics_recorder",
+        )?;
+        merge_opt(
+            &mut merged.system_power_mode,
+            &mut system_power_owner,
+            system_power_mode,
+            path,
+            "system_power_mode",
+        )?;
+        merge_opt(&mut merged.thermal, &mut thermal_owner, thermal, path, "thermal")?;
+        merge_vec(
+            &mut merged.thread_roles,
+            &mut thread_roles_owner,
+            thread_roles,
+            path,
+            "thread_roles",
+        )?;
+        merge_vec(
+            &mut merged.sysmem_format_costs,
+            &mut sysmem_owner,
+            sysmem_format_costs,
+            path,
+            "sysmem_format_costs",
+        )?;
+        merge_vec(
+            &mut merged.triage_detect_configs,
+            &mut triage_owner,
+            triage_detect_configs,
+            path,
+            "triage_detect_configs",
+        )?;
+        merge_opt(
+            &mut merged.security.tee_realm_url,
+            &mut tee_url_owner,
+            tee_realm_url,
+            path,
+            "security.tee_realm_url",
+        )?;
+    }
+
+    Ok(merged)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,5 +634,148 @@ mod tests {
             Some(PlatformId { vendor_id: 0x1234, product_id: 0x5678, name: "test-hw-name".into() })
         );
         assert_eq!(config.driver_board_info, Some(DriverBoardInfo { revision: 0x9abc }));
+    }
+
+    fn build_product_assembly_with_bibs(
+        bibs: Vec<BoardInputBundle>,
+    ) -> Result<ImageAssemblyConfig> {
+        let tmp = TempDir::new().unwrap();
+        let root = Utf8Path::from_path(tmp.path()).unwrap();
+        let pib_dir = root.join("pibs");
+        let outdir = root.join("out");
+        std::fs::create_dir_all(&outdir).unwrap();
+
+        let kernel_aib_dir = pib_dir.join("zircon_eng");
+        std::fs::create_dir_all(&kernel_aib_dir).unwrap();
+        let kernel_aib = AssemblyInputBundle {
+            kernel: Some(PartialKernelConfig {
+                path: Some("kernel/path".into()),
+                args: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        serde_json::to_writer(
+            std::fs::File::create(kernel_aib_dir.join("assembly_config.json")).unwrap(),
+            &kernel_aib,
+        )
+        .unwrap();
+
+        let emulator_aib_dir = pib_dir.join("emulator_support");
+        std::fs::create_dir_all(&emulator_aib_dir).unwrap();
+        let emulator_aib = AssemblyInputBundle {
+            qemu_kernel: Some("qemu/kernel/path".into()),
+            ..Default::default()
+        };
+        serde_json::to_writer(
+            std::fs::File::create(emulator_aib_dir.join("assembly_config.json")).unwrap(),
+            &emulator_aib,
+        )
+        .unwrap();
+
+        let mut input_bundles = std::collections::BTreeMap::new();
+        for bib in bibs {
+            let bib_dir = root.join(&bib.name);
+            let name = bib.name.clone();
+            bib.write_to_dir(&bib_dir, None::<Utf8PathBuf>).unwrap();
+            input_bundles.insert(name, DirectoryPathBuf::new(bib_dir));
+        }
+
+        let mut platform_artifacts = PlatformArtifacts::empty_for_test();
+        platform_artifacts.platform_input_bundle_dir = pib_dir;
+
+        let mut product_config = ProductConfig::default();
+        product_config.platform.build_type = BuildType::Eng;
+        product_config.platform.storage.filesystems.image_mode = FilesystemImageMode::NoImage;
+
+        let board_config =
+            BoardConfig { name: "test-board".into(), input_bundles, ..Default::default() };
+
+        let tools = FakeToolProvider::default();
+        let pa = ProductAssembly::new(
+            platform_artifacts,
+            product_config,
+            board_config,
+            false,
+            AssemblyMode::TestNoPlatform,
+            None,
+        )
+        .unwrap();
+        pa.build(&tools, &outdir)
+    }
+
+    // Verifies that per-field merging combines disjoint `BoardProvidedConfig`
+    // fields across separate BIBs, including `security.tee_realm_url`.
+    #[test]
+    fn test_disjoint_bib_configurations_merge() {
+        let tmp = TempDir::new().unwrap();
+        let root = Utf8Path::from_path(tmp.path()).unwrap();
+        let cpu_cfg = root.join("cpu_manager.json");
+        std::fs::write(&cpu_cfg, "{}").unwrap();
+        let url = "fuchsia-pkg://test.fuchsia.com/tee#meta/realm.cm";
+
+        let cfg_a =
+            BoardProvidedConfig { cpu_manager: Some(cpu_cfg.clone()), ..Default::default() };
+        let cfg_b = BoardProvidedConfig {
+            security: SecurityConfig { tee_realm_url: Some(url.into()) },
+            ..Default::default()
+        };
+        let path_a = DirectoryPathBuf::new("bib_a".into());
+        let path_b = DirectoryPathBuf::new("bib_b".into());
+        let merged = merge_board_provided_configs([(&path_a, &cfg_a), (&path_b, &cfg_b)]).unwrap();
+        assert_eq!(merged.cpu_manager, Some(cpu_cfg));
+        assert_eq!(merged.security.tee_realm_url.as_deref(), Some(url));
+
+        build_product_assembly_with_bibs(vec![
+            BoardInputBundle {
+                name: "bib_a".into(),
+                configuration: Some(cfg_a),
+                ..Default::default()
+            },
+            BoardInputBundle {
+                name: "bib_b".into(),
+                configuration: Some(cfg_b),
+                ..Default::default()
+            },
+        ])
+        .expect("disjoint BIB configurations should build");
+    }
+
+    // Verifies that product assembly rejects a board when more than one input
+    // bundle declares `configuration.security.tee_realm_url`.
+    #[test]
+    fn test_multiple_bibs_with_tee_realm_url_fails() {
+        let err = build_product_assembly_with_bibs(vec![
+            BoardInputBundle {
+                name: "bib_a".into(),
+                configuration: Some(BoardProvidedConfig {
+                    security: SecurityConfig {
+                        tee_realm_url: Some(
+                            "fuchsia-pkg://test.fuchsia.com/tee_a#meta/realm.cm".into(),
+                        ),
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            BoardInputBundle {
+                name: "bib_b".into(),
+                configuration: Some(BoardProvidedConfig {
+                    security: SecurityConfig {
+                        tee_realm_url: Some(
+                            "fuchsia-pkg://test.fuchsia.com/tee_b#meta/realm.cm".into(),
+                        ),
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ])
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "Only one board input bundle can provide configuration.security.tee_realm_url"
+            ),
+            "unexpected error: {err:#}"
+        );
     }
 }

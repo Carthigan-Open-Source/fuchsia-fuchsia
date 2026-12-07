@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 use std::str::FromStr;
 
+pub use crate::board_input_bundle::SecurityConfig;
 use crate::board_input_bundle::{BoardInputBundle, BoardProvidedConfig, IncludeInBuildType};
 
 /// The architecture of the hardware.
@@ -445,15 +446,6 @@ pub struct PlatformSettings {
     /// struct.
     #[serde(skip_serializing_if = "crate::common::is_default")]
     pub sysmem_defaults: BoardSysmemConfig,
-}
-
-/// This struct defines security configurations specified by board.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-#[serde(default, deny_unknown_fields)]
-pub struct SecurityConfig {
-    /// Absolute URL of the board-provided realm of components for proprietary TEE.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tee_realm_url: Option<String>,
 }
 
 /// This struct defines connectivity configurations.

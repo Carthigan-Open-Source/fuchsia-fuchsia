@@ -295,6 +295,10 @@ struct BoardInputBundleArgs {
     #[argh(option)]
     pub triage_detect_configs: Vec<Utf8PathBuf>,
 
+    /// absolute component URL of the board-provided proprietary TEE realm.
+    #[argh(option)]
+    tee_realm_url: Option<String>,
+
     /// release version that this BIB corresponds to.
     #[argh(option)]
     version: Option<String>,

@@ -117,6 +117,19 @@ pub struct BoardProvidedConfig {
     #[walk_paths]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub triage_detect_configs: Vec<Utf8PathBuf>,
+
+    /// Security configuration provided by the board.
+    #[serde(default, skip_serializing_if = "crate::common::is_default")]
+    pub security: SecurityConfig,
+}
+
+/// Security configurations specified by a board or board input bundle.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecurityConfig {
+    /// Absolute URL of the board-provided realm of components for proprietary TEE.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tee_realm_url: Option<String>,
 }
 
 /// Which build type to include a particular BIB.

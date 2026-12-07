@@ -55,11 +55,23 @@ impl
             return Ok(());
         }
 
-        // The proprietary TEE realm URL is provided by the board config for systems that have
-        // the core realm (Standard and Utility feature set levels).
+        let bib_tee_url = context.board_config.configuration.security.tee_realm_url.as_deref();
+        let platform_tee_url = context.board_config.platform.security.tee_realm_url.as_deref();
+        if let (Some(bib_url), Some(board_url)) = (bib_tee_url, platform_tee_url)
+            && bib_url != board_url
+        {
+            bail!(
+                "Conflicting TEE realm URLs: board input bundle sets `{bib_url}`, \
+                 but board platform.security sets `{board_url}`"
+            );
+        }
+
+        // The proprietary TEE realm URL is provided by a board input bundle (or,
+        // during migration, `board_config.platform.security.tee_realm_url`) for
+        // systems that have the core realm (Standard and Utility feature set levels).
         let board_tee_url = match context.feature_set_level {
             FeatureSetLevel::Standard | FeatureSetLevel::Utility => {
-                context.board_config.platform.security.tee_realm_url.as_deref()
+                bib_tee_url.or(platform_tee_url)
             }
             FeatureSetLevel::Bootstrap | FeatureSetLevel::Embeddable => None,
         };
@@ -1019,7 +1031,7 @@ mod tests {
         populate_resource_dir(resource_dir.path());
 
         let mut board_config = BoardConfig { name: "Test Board".into(), ..Default::default() };
-        board_config.platform.security.tee_realm_url =
+        board_config.configuration.security.tee_realm_url =
             Some("fuchsia-pkg://test.fuchsia.com/board_tee#meta/realm.cm".into());
 
         // 1. Board config URL selects the core shard template based on feature set level and
@@ -1125,6 +1137,61 @@ mod tests {
         .expect("defining global platform TEE configuration on Utility level");
         let completed = builder.build();
         assert!(completed.bundles.contains("tee_manager"));
+    }
+
+    // Verifies fallback to deprecated `platform.security.tee_realm_url` and
+    // matching/conflicting handling when both fields are populated.
+    #[test]
+    fn board_tee_realm_url_migration_precedence() {
+        let resource_dir = tempfile::TempDir::new().unwrap();
+        populate_resource_dir(resource_dir.path());
+        let url_a = "fuchsia-pkg://test.fuchsia.com/tee_a#meta/realm.cm";
+        let url_b = "fuchsia-pkg://test.fuchsia.com/tee_b#meta/realm.cm";
+
+        let run = |level: &FeatureSetLevel, bib_url: Option<&str>, platform_url: Option<&str>| {
+            let mut board_config = BoardConfig { name: "Test Board".into(), ..Default::default() };
+            board_config.configuration.security.tee_realm_url = bib_url.map(str::to_owned);
+            board_config.platform.security.tee_realm_url = platform_url.map(str::to_owned);
+            let mut context = ConfigurationContext::default_for_tests();
+            context.board_config = &board_config;
+            context.feature_set_level = level;
+            context.resource_dir = Utf8Path::from_path(resource_dir.path()).unwrap().to_path_buf();
+            let mut builder = ConfigurationBuilderImpl::default();
+            TeeConfig::define_configuration(
+                &context,
+                &(&Tee::Undefined, &Default::default(), &Default::default(), &Default::default()),
+                &mut builder,
+            )?;
+            Ok::<_, anyhow::Error>(builder.build())
+        };
+
+        let fallback = run(&FeatureSetLevel::Standard, None, Some(url_a))
+            .expect("fallback to platform.security.tee_realm_url");
+        assert!(
+            fallback
+                .core_shards
+                .iter()
+                .any(|p| p.as_str().contains("proprietary_tee_manager.no_session"))
+        );
+
+        let matching = run(&FeatureSetLevel::Standard, Some(url_a), Some(url_a))
+            .expect("matching URLs should succeed");
+        assert!(
+            matching
+                .core_shards
+                .iter()
+                .any(|p| p.as_str().contains("proprietary_tee_manager.no_session"))
+        );
+
+        for level in [FeatureSetLevel::Standard, FeatureSetLevel::Bootstrap] {
+            let Err(err) = run(&level, Some(url_a), Some(url_b)) else {
+                panic!("conflicting URLs must fail on {level:?}");
+            };
+            assert!(
+                err.to_string().contains("Conflicting TEE realm URLs"),
+                "unexpected error on {level:?}: {err}"
+            );
+        }
     }
 
     #[test]
