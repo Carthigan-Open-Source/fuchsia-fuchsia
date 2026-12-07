@@ -15,6 +15,11 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["meta/adb-shell.core_shard.cml"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 fx_cc_library(
     name = "common",
     srcs = ["adb-shell.cc"],
