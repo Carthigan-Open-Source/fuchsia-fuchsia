@@ -28,7 +28,7 @@ use starnix_core::vfs::{
     fileops_impl_directory, fileops_impl_noop_sync, fileops_impl_seekable,
     fileops_impl_unbounded_seek, fs_node_impl_dir_readonly, fs_node_impl_not_dir,
 };
-use starnix_logging::{__track_stub_inner, BugRef, impossible_error, log_error, track_stub};
+use starnix_logging::{impossible_error, log_error, track_stub};
 use starnix_sync::{LockDepMutex, SeLinuxFsContextSidLock};
 use starnix_types::vfs::default_statfs;
 use starnix_uapi::auth::FsCred;
@@ -36,9 +36,8 @@ use starnix_uapi::device_id::DeviceId;
 use starnix_uapi::errors::Errno;
 use starnix_uapi::file_mode::mode;
 use starnix_uapi::open_flags::OpenFlags;
-use starnix_uapi::{AUDIT_AVC, SELINUX_MAGIC, errno, error, statfs};
+use starnix_uapi::{SELINUX_MAGIC, errno, error, statfs};
 use std::borrow::Cow;
-use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
@@ -586,18 +585,9 @@ impl BytesFileOps for PolicyCapFile {
     }
 }
 
-/// Extends a calculated `AccessDecision` with an additional permission set describing which
-/// permissions were actually `decided` - all other permissions in the `AccessDecision` structure
-/// should be assumed to be un-`decided`. This allows the "access" API to return partial results, to
-/// force userspace to re-query the API if any un-`decided` permission is later requested.
-struct AccessDecisionAndDecided {
-    decision: AccessDecision,
-    decided: AccessVector,
-}
-
 #[derive(Default)]
 struct AccessApi {
-    result: OnceLock<AccessDecisionAndDecided>,
+    result: OnceLock<AccessDecision>,
 }
 
 impl SeLinuxApiOps for AccessApi {
@@ -636,7 +626,7 @@ impl SeLinuxApiOps for AccessApi {
         let tclass = ClassId::from_u32(tclass_id).ok_or_else(|| errno!(EINVAL))?.into();
 
         // <request>: the set of permissions that the caller requests.
-        let requested = if let Some(requested) = parts.next() {
+        let _requested = if let Some(requested) = parts.next() {
             AccessVector::from_str(requested).map_err(|_| errno!(EINVAL))?
         } else {
             AccessVector::ALL
@@ -645,61 +635,22 @@ impl SeLinuxApiOps for AccessApi {
         // This API does not appear to treat trailing arguments as invalid.
 
         // Perform the access decision calculation.
-        let mut decision = security_server.compute_access_decision_raw(scontext, tcontext, tclass);
+        let decision = security_server.compute_access_decision_raw(scontext, tcontext, tclass);
 
-        // `compute_access_decision()` returns an `AccessDecision` with results calculated for all
-        // permissions defined by policy, so by default the "access" API reports all permissions as
-        // having been `decided`.
-        let mut decided = AccessVector::ALL;
-
-        // If there is a `todo_bug` associated with the decision then grant all permissions and
-        // make a best-effort attempt to emit a log for missing permissions.
-        if let Some(todo_bug) = decision.todo_bug {
-            let denied = AccessVector::ALL - decision.allow;
-            let audited_denied = denied & decision.auditdeny;
-
-            let requested_has_audited_denial = audited_denied & requested != AccessVector::NONE;
-
-            if requested_has_audited_denial {
-                // One or more requested permissions would be denied, and the denial audit-logged,
-                // so emit a track-stub report and a description of the request and result.
-                // Leave all permissions `decided`, so that only the first such failure is audited.
-                __track_stub_inner(
-                    BugRef::from(NonZeroU64::new(todo_bug.get() as u64).unwrap()),
-                    "Enforce SELinuxFS access API",
-                    None,
-                    std::panic::Location::caller(),
-                );
-                let audit_message = format!(
-                    "avc: todo_deny {{ ACCESS_API }} bug={todo_bug} scontext={scontext_str} tcontext={tcontext_str} tclass={tclass_id} requested={requested:?}",
-                );
-                current_task.kernel().audit_logger().audit_log(AUDIT_AVC as u16, || audit_message);
-            } else {
-                // All requested permissions were granted. To allow "todo_deny" logs and track-stub
-                // tracking of permissions that would otherwise be denied & audited, remove those
-                // permissions from the `decided` set, to signal that the userspace AVC should re-
-                // query rather than using these cached results.
-                decided -= audited_denied;
-            }
-
-            // Grant all permissions in the returned result, so that clients that ignore the
-            // `decided` set will still have the allowance applied to all permissions.
-            decision.allow = AccessVector::ALL;
-        }
-
-        self.result
-            .set(AccessDecisionAndDecided { decision, decided })
-            .map_err(|_| errno!(EINVAL))?;
+        self.result.set(decision).map_err(|_| errno!(EINVAL))?;
 
         Ok(())
     }
 
     fn api_read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
-        let Some(AccessDecisionAndDecided { decision, decided }) = self.result.get() else {
+        let Some(decision) = self.result.get() else {
             return Ok(Vec::new().into());
         };
 
         let allowed = decision.allow;
+        // `compute_access_decision_raw()` decides every permission defined by policy, so all bits
+        // are "decided".
+        let decided = AccessVector::ALL;
         let auditallow = decision.auditallow;
         let auditdeny = decision.auditdeny;
         let flags = decision.flags;
