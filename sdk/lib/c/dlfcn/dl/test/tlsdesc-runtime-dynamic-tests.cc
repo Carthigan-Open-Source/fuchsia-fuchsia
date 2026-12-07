@@ -327,4 +327,41 @@ TEST_F(DlTlsRuntimeTests, TlsdescRuntimeDynamicIndirect) {
   EXPECT_THAT(IndirectGot({1, kOffsetMax}), TlsdescYields(TpOffset(block1.data(), kOffsetMax)));
 }
 
+// The PT_TLS p_memsz and p_align values used to size dynamic TLS blocks come
+// from the module, so they can be too large to allocate.  Adding the space for
+// the per-block bookkeeping must fail cleanly rather than wrapping around to a
+// block too small to hold the p_memsz bytes that will be written into it.
+// These cases never reach the allocator, so they behave the same whether the
+// test uses libc's operator new or a sanitizer runtime's.
+TEST(DlTlsRuntimeAllocTests, OverflowingSizes) {
+  using Addr = decltype(dl::TlsModule{}.tls_size());
+  constexpr Addr kMax = std::numeric_limits<Addr>::max();
+  static constexpr std::byte kData[] = {std::byte{0xaa}, std::byte{0xbb}};
+  constexpr Addr kDataSize = std::size(kData);
+
+  struct SizeAndAlign {
+    Addr tls_size, tls_alignment;
+  };
+  constexpr SizeAndAlign kCases[] = {
+      {.tls_size = kMax, .tls_alignment = 1},
+      {.tls_size = kMax - sizeof(void*) + 1, .tls_alignment = 1},
+      {.tls_size = kMax - 1, .tls_alignment = 16},
+      {.tls_size = kMax - 15, .tls_alignment = 16},
+  };
+
+  for (const auto [tls_size, tls_alignment] : kCases) {
+    const dl::TlsModule module = {
+        .tls_initial_data{kData},
+        .tls_bss_size = tls_size - kDataSize,
+        .tls_alignment = tls_alignment,
+    };
+    ASSERT_EQ(module.tls_size(), tls_size);
+    fbl::AllocChecker ac;
+    dl::DynamicTlsPtr block = dl::DynamicTlsPtr::New(ac, module);
+    EXPECT_FALSE(ac.check()) << std::format("tls_size {:#x} tls_alignment {:#x}", tls_size,
+                                            tls_alignment);
+    EXPECT_FALSE(block);
+  }
+}
+
 }  // namespace

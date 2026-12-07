@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <span>
 #include <type_traits>
@@ -204,14 +205,23 @@ class DynamicTlsPtr {
     // than the requested alignment.  Its size must leave space for that
     // pointer to be before the aligned block of the requested size, so it
     // needs as much extra space as the total alignment to store the pointer.
+    // The sizes come from the module's PT_TLS, so the total can overflow; then
+    // size_ is left zero (which no valid total can be) so New() will fail.
     explicit BlockSizes(const TlsModule& module)
-        : align_(std::max(sizeof(ModulePtr), module.tls_alignment())),
-          size_{module.tls_size() + align_} {}
+        : align_(std::max(sizeof(ModulePtr), module.tls_alignment())) {
+      if (__builtin_add_overflow(module.tls_size(), align_, &size_)) [[unlikely]] {
+        size_ = 0;
+      }
+    }
 
     // Do the actual allocation and initialization.  The module must be the
     // same one used in the constructor.  The returned pointer can be passed to
     // GetModule and Delete.
     DynamicTlsPtr New(fbl::AllocChecker& ac, const TlsModule& module) const {
+      if (size_ == 0) [[unlikely]] {
+        ac.arm(std::numeric_limits<size_t>::max(), false);
+        return {};
+      }
       assert(module.tls_alignment() <= align_);
       assert(module.tls_size() <= size_ - align_);
       void* ptr = operator new[](size_, std::align_val_t{align_}, ac);

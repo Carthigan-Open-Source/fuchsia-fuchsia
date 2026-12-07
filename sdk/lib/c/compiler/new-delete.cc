@@ -41,12 +41,13 @@ void* operator new(size_t size, std::align_val_t align, const std::nothrow_t&) n
   assert(std::has_single_bit(alignment));
   const size_t align_mask = alignment - 1;
   // C11 aligned_alloc (and sanitizer aligned_alloc checks) require size to be
-  // a multiple of alignment. Libc internals are required to use
-  // overflow-checking helpers and bail out before calling operator new, so
-  // overflowing sizes (such as SIZE_MAX from array-new overflow) must never
-  // reach this function even in release (NDEBUG) builds.
-  // TODO(https://fxbug.dev/590565093): Audit libc internals for overflow checks.
-  assert(size <= std::numeric_limits<size_t>::max() - align_mask);
+  // a multiple of alignment, so round it up.  A size too large to round up
+  // can never be satisfied, so fail rather than letting the rounding wrap
+  // around to a too-small allocation.  This includes the SIZE_MAX that the
+  // compiler passes for an array-new element count whose total size overflows.
+  if (size > std::numeric_limits<size_t>::max() - align_mask) [[unlikely]] {
+    return nullptr;
+  }
   const size_t alloc_size = size == 0 ? alignment : (size + align_mask) & ~align_mask;
   return ::aligned_alloc(alignment, alloc_size);
 }
