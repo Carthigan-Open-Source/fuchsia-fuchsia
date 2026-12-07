@@ -132,7 +132,6 @@ if (is_fuchsia) {
       "//sdk/lib/fdio",
       "//sdk/lib/fdio-caller",
       "//sdk/lib/fit-promise",
-      "//src/lib/fuchsia-component",
       "//src/storage/fvm:client",
       "//src/storage/lib/vfs/cpp/inspect",
       "//zircon/system/ulib/inspect",

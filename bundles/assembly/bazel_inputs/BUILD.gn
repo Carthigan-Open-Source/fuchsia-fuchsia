@@ -1079,7 +1079,6 @@ group("fshost_storage_host_gpt_fvm_minfs") {
 group("fshost_storage_host_gpt_fvm_f2fs") {
   deps = [
     "//bundles/assembly/bazel_inputs/src/storage/blobfs/bin:package",
-    "//bundles/assembly/bazel_inputs/src/storage/f2fs/bin:package",
     "//bundles/assembly/bazel_inputs/src/storage/fvm:package",
     "//bundles/assembly/bazel_inputs/src/storage/gpt/component:package",
   ]
@@ -1109,7 +1108,6 @@ group("fshost_gpt_fvm_minfs") {
 group("fshost_gpt_fvm_f2fs") {
   deps = [
     "//bundles/assembly/bazel_inputs/src/storage/blobfs/bin:package",
-    "//bundles/assembly/bazel_inputs/src/storage/f2fs/bin:package",
     "//bundles/assembly/bazel_inputs/src/storage/fvm:package",
     "//bundles/assembly/bazel_inputs/src/storage/gpt/component:package",
   ]
@@ -1139,7 +1137,7 @@ group("fshost_fvm_minfs_migration") {
 }
 
 group("fshost_fvm_f2fs") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/storage/f2fs/bin:package" ]
+  deps = []
 }
 
 group("storage_cache_manager") {

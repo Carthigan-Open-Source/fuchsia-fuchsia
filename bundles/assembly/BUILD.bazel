@@ -3543,7 +3543,7 @@ assembly_input_bundle(
     bootfs_packages = [
         "//bundles/assembly/bazel_inputs/src/storage/gpt/component:package",
         "//bundles/assembly/bazel_inputs/src/storage/blobfs/bin:package",
-        "//bundles/assembly/bazel_inputs/src/storage/f2fs/bin:package",
+        "//src/storage/f2fs/bin:package",
         "//bundles/assembly/bazel_inputs/src/storage/fvm:package",
     ],
 )

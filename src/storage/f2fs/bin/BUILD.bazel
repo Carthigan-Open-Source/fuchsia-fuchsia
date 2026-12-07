@@ -1,0 +1,68 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "f2fs",
+    srcs = ["main.cc"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/storage/f2fs",
+    ],
+)
+
+fx_packaged_binary(
+    name = "f2fs_packaged_bin",
+    binary = ":f2fs",
+    binary_name = "f2fs",
+)
+
+fx_component_manifest(
+    name = "f2fs_manifest",
+    component_name = "f2fs",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+    ],
+    manifest = "meta/f2fs.cml",
+)
+
+fx_component(
+    name = "f2fs-component",
+    compiled_manifest = ":f2fs_manifest",
+    visibility = [
+        "//src/storage/benchmarks/fuchsia:__pkg__",
+        "//src/storage/f2fs/test:__pkg__",
+        "//src/storage/fs_realm:__pkg__",
+        "//src/storage/fshost:__subpackages__",
+        "//src/storage/lib/fs_management/cpp:__pkg__",
+        "//src/storage/lib/fs_management/rust:__pkg__",
+        "//src/storage/stress-tests:__pkg__",
+    ],
+    deps = [":f2fs_packaged_bin"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "f2fs",
+    components = [":f2fs-component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
