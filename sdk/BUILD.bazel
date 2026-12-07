@@ -185,6 +185,7 @@ filegroup(
                 "//sdk/lib/driver/fake-clock/cpp:cpp_idk",
                 "//sdk/lib/driver/fake-platform-device/cpp:cpp_idk",
                 "//sdk/lib/driver/fake-reset/cpp:cpp_idk",
+                "//sdk/lib/driver/fake-vreg/cpp:cpp_idk",
                 "//sdk/lib/driver/incoming/cpp:cpp_idk",
                 "//sdk/lib/driver/logging/cpp:cpp_idk",
                 "//sdk/lib/driver/metadata/cpp:cpp_idk",

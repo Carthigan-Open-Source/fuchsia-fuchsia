@@ -90,6 +90,7 @@ UNSTABLE_CC_SOURCE_LIBRARY_ATOMS = [
     "//sdk/lib/driver/fake-platform-device/cpp:cpp_idk",
     "//sdk/lib/driver/fake-reset/cpp:cpp_idk",
     "//sdk/lib/driver/fake-resource/cpp:cpp_idk",
+    "//sdk/lib/driver/fake-vreg/cpp:cpp_idk",
     "//sdk/lib/driver/metadata/cpp:cpp_idk",
     # TODO(https://fxbug.dev/444519345): Stabilize or remove `driver_mmio_testing_cpp`.
     "//sdk/lib/driver/mmio/testing/cpp:cpp_idk",
