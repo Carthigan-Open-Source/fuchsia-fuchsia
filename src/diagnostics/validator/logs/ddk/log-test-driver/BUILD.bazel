@@ -1,0 +1,69 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "log-test-driver_dml",
+    dml = "meta/log-test-driver.dml",
+    driver_name = "log-test-driver",
+)
+
+driver_bind_bytecode(
+    name = "log-test-driver-bind",
+    testonly = True,
+    bind_output = "log-test-driver.bindbc",
+    dml = ":log-test-driver_dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common",
+    testonly = True,
+    srcs = [
+        "log-tester.cc",
+        "log-tester.h",
+    ],
+    build_flags = ["//build/config:all_source"],
+    deps = [
+        "//src/diagnostics/validator/logs/fidl:fuchsia.validate.logs_cpp",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "log-test-driver-driver",
+    testonly = True,
+    output_name = "log-test-driver",
+    deps = [
+        ":common",
+        "//src/devices/lib/driver",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "log-test-driver",
+    testonly = True,
+    cm_label = ":log-test-driver_dml_manifest",
+    visibility = [
+        "//bundles/drivers:__pkg__",
+        "//src/diagnostics/validator/logs/ddk:__pkg__",
+    ],
+    deps = [
+        ":log-test-driver-bind",
+        ":log-test-driver-driver",
+    ],
+)
