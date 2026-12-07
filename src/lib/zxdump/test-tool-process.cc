@@ -6,6 +6,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <lib/fit/defer.h>
 #include <unistd.h>
 #include <zircon/assert.h>
 
@@ -383,6 +384,7 @@ TestToolProcess::~TestToolProcess() {
       EXPECT_EQ(errno, ENOTEMPTY) << tmp_path_ << ": " << strerror(errno);
       // Emit more complaints with unexpected directory contents if any.
       if (DIR* dir = opendir(tmp_path_.c_str())) {
+        auto close_dir = fit::defer([dir] { closedir(dir); });
         while (const dirent* d = readdir(dir)) {
           EXPECT_TRUE(std::string_view(".") == d->d_name || std::string_view("..") == d->d_name)
               << "left in " << tmp_path_ << ": " << d->d_name;

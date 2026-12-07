@@ -12,6 +12,8 @@
 #include <lib/zxdump/zstd-writer.h>
 #include <zircon/assert.h>
 
+#include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -107,16 +109,31 @@ class Writer {
   }
 
   auto WriteFragments() {
-    return std::visit(
+    auto result = std::visit(
         [](auto& writer) -> fit::result<error_type, size_t> { return writer.WriteFragments(); },
         writer_);
+    if (result.is_error()) {
+      write_error_ = true;
+    } else {
+      wrote_ = true;
+    }
+    return result;
   }
 
   auto WriteCallback() {
     return std::visit(
-        [](auto& writer)
+        [this](auto& writer)
             -> fit::function<fit::result<error_type>(size_t offset, zxdump::ByteView data)> {
-          return writer.WriteCallback();
+          return
+              [this, write = writer.WriteCallback()](size_t offset, zxdump::ByteView data) mutable {
+                auto result = write(offset, data);
+                if (result.is_error()) {
+                  write_error_ = true;
+                } else {
+                  wrote_ = true;
+                }
+                return result;
+              };
         },
         writer_);
   }
@@ -127,12 +144,18 @@ class Writer {
 
   // Write errors from errno use the file name.
   void Error(zxdump::FdError error) {
+    write_error_ = true;
     std::string_view fn = filename_;
     if (fn.empty()) {
       fn = "<stdout>"sv;
     }
     std::cerr << fn << ": "sv << error << std::endl;
   }
+
+  void MarkCorrupt() { write_error_ = true; }
+
+  bool wrote() const { return wrote_; }
+  bool write_error() const { return write_error_; }
 
   // Called with true if the output file should be preserved at destruction.
   bool Ok(bool ok) {
@@ -151,6 +174,9 @@ class Writer {
 
   bool StartArchive() {
     auto result = zxdump::JobDump::DumpArchiveHeader(WriteCallback());
+    // The 8-byte archive header alone does not count as task output; if all
+    // tasks fail before writing any member, the empty archive is unlinked.
+    wrote_ = false;
     if (result.is_error()) {
       Error(result.error_value());
     }
@@ -178,6 +204,8 @@ class Writer {
 
   WhichWriter writer_;
   std::string filename_;
+  bool wrote_ = false;
+  bool write_error_ = false;
 };
 
 size_t MemberHeaderSize() { return zxdump::JobDump::MemberHeaderSize(); }
@@ -286,6 +314,7 @@ class ProcessDumper : public DumperBase {
     if (auto result = dumper_.DumpHeaders(writer.AccumulateFragmentsCallback(), flags.limit);
         result.is_error()) {
       Error(result.error_value());
+      writer.MarkCorrupt();
       return false;
     } else {
       total = result.value();
@@ -306,6 +335,7 @@ class ProcessDumper : public DumperBase {
     // for each callback.
     if (auto memory = dumper_.DumpMemory(writer.WriteCallback(), flags.limit); memory.is_error()) {
       Error(memory.error_value());
+      writer.MarkCorrupt();
       return false;
     }
 
@@ -432,6 +462,7 @@ class JobDumper : public DumperBase {
     if (auto result = dumper_.DumpHeaders(writer.AccumulateFragmentsCallback(), date_);
         result.is_error()) {
       Error(result.error_value());
+      writer.MarkCorrupt();
       return false;
     }
 
@@ -604,6 +635,8 @@ bool JobDumper::Dump(Writer& writer, const Flags& flags, const zxdump::TaskHolde
         }
         // Now dump the member contents, the ET_CORE file for the process.
         ok = process_dump.Dump(writer, flags, holder) && ok;
+      } else {
+        ok = false;
       }
     }
   }
@@ -613,6 +646,7 @@ bool JobDumper::Dump(Writer& writer, const Flags& flags, const zxdump::TaskHolde
       if (flags.flatten_jobs) {
         // Collect just this job first.
         JobDumper child{job};
+        child.ClockIn(flags);
         auto collected_job_size = child.Collect(flags, false, holder);
         ok = collected_job_size &&
              // Stream out the member header for just the stub archive alone.
@@ -655,7 +689,7 @@ bool WriteDump(Dumper dumper, const Flags& flags, const zxdump::TaskHolder& hold
     if (auto size = dumper.Collect(flags, true, holder)) {
       if (!flags.streaming_archive ||
           writer.DumpMemberHeader(dumper.OutputFile(flags, false), *size, date)) {
-        return writer.Ok(dumper.Dump(writer, flags, holder));
+        return dumper.Dump(writer, flags, holder);
       }
     }
     return false;
@@ -667,8 +701,16 @@ bool WriteDump(Dumper dumper, const Flags& flags, const zxdump::TaskHolder& hold
     return false;
   }
   Writer writer{std::move(fd), std::move(outfile), flags.zstd};
-  dumper.ClockIn(flags);
-  return writer.Ok(dumper.Collect(flags, true, holder) && dumper.Dump(writer, flags, holder));
+  if (!dumper.Collect(flags, true, holder)) {
+    return writer.Ok(false);
+  }
+  const bool ok = dumper.Dump(writer, flags, holder);
+  // As in streaming mode, preserve a valid partial dump (e.g. a job archive
+  // that omits a process that died during collection) while still reporting
+  // the failure.  Remove the file only on a write error or mid-dump
+  // corruption, or when nothing was written at all.
+  const bool keep = !writer.write_error() && (ok || writer.wrote());
+  return writer.Ok(keep) && ok;
 }
 
 // "Dump" a job tree by actually just making separate dumps of each process.
@@ -795,7 +837,7 @@ std::optional<Remarks> ParseRemarks(const char* arg, RemarksType type) {
   return result;
 }
 
-constexpr const char kOptString[] = "hlo:OzamtcpJjfDUsSkKr:q:B:Rd:L";
+constexpr const char kOptString[] = "hl:o:OzamtcpJjfDUsSkKr:q:B:Rd:L";
 constexpr const option kLongOpts[] = {
     {"help", no_argument, nullptr, 'h'},                 //
     {"limit", required_argument, nullptr, 'l'},          //
@@ -844,7 +886,7 @@ int main(int argc, char** argv) {
     --streaming, -O                    write streaming output
     --zstd, -z                         compress output files with zstd -11
     --limit=BYTES, -l BYTES            truncate output to BYTES per process
-    --exclude-memory, -M               exclude all process memory from dumps
+    --exclude-memory, -m               exclude all process memory from dumps
     --no-threads, -t                   collect only memory, threads left to run
     --jobs, -J                         allow PIDs to be job KOIDs instead
     --job-archive, -j                  write job archives, not process dumps
@@ -876,8 +918,8 @@ If child jobs are dumped they become `core.<KOID>.a` archive members that are
 themselves job archives.
 
 With --no-children, don't recurse into child jobs of a job.
-With --no-process, don't dump processes within a job, only its child jobs.
-Using --no-process with --jobs rather than --job-archive means no dumps are
+With --no-processes, don't dump processes within a job, only its child jobs.
+Using --no-processes with --jobs rather than --job-archive means no dumps are
 produced from job KOIDs at all, but valid job KOIDs are ignored rather than
 causing errors.
 
@@ -887,7 +929,7 @@ to use the literal text in the argument; just `@FILE` or just `TEXT` is like
 Text for --remarks-json must parse as valid JSON but no particular schema is
 expected; it is dumped as compact canonical UTF-8 JSON text.
 
-With `--raw-remarks` (-B), REMARKS is still `NAME=CONTENTS` or `NAME=@FILE`,
+With `--remarks-raw` (-B), REMARKS is still `NAME=CONTENTS` or `NAME=@FILE`,
 but the contents are uninterpreted binary and `NAME` is expected to have its
 own suffix rather than having `.txt` or `.json` appended.  Note that since
 CONTENTS cannot have embedded NUL characters, using `@FILE` for binary data is
@@ -912,7 +954,7 @@ process or child job KOIDs that were never dumped if they died during
 collection.
 
 With --root-job (-a), dump the root job.  Without --no-children, that means
-dumping every job on the system; and without --no-process, it means dumping
+dumping every job on the system; and without --no-processes, it means dumping
 every process on the system.  Doing this without --no-threads may deadlock
 essential services.  PID arguments are not allowed with --root-job unless
 --no-children is also given, since they would always be redundant.
@@ -923,7 +965,7 @@ it names a single output file to write in place of stdout rather than a prefix.
 When there is a single PID argument or just the --root-job (-a) switch, then
 the output stream is a single ELF core file or a single job archive file.  When
 there are multiple PID arguments, or multiple separate single-process dumps
-under --jobs (-J), or a fake root job from postportem data that doesn't form a
+under --jobs (-J), or a fake root job from postmortem data that doesn't form a
 single job tree, the output stream is a simple archive that contains the
 individual ELF core file or job archive file for each PID argument as member
 files with the names used by default (core.<PID> or core.<PID>.a).  Readers
@@ -967,9 +1009,13 @@ task found in the postmortem data is also still alive on the running system.
         continue;
 
       case 'l': {
+        if (optarg[0] == '-' || std::isspace(static_cast<unsigned char>(optarg[0]))) {
+          return usage();
+        }
         char* p;
+        errno = 0;
         flags.limit = strtoul(optarg, &p, 0);
-        if (*p != '\0') {
+        if (p == optarg || *p != '\0' || errno == ERANGE) {
           return usage();
         }
         continue;
@@ -1096,6 +1142,9 @@ task found in the postmortem data is also still alive on the running system.
   };
 
   auto tasks = cli.take_tasks();
+  if (tasks.empty()) {
+    return cli.exit_status();
+  }
 
   if (streaming) {
     // There will be just one output stream with just one writer.
@@ -1130,6 +1179,15 @@ task found in the postmortem data is also still alive on the running system.
     zxdump::Task& task = tasks.front();
     tasks.pop();
     dump_one_task(task);
+  }
+
+  if (flags.streaming) {
+    // Finalize and preserve valid streaming output even if an earlier argument
+    // or another task failed; only abort/unlink the stream on a write error or
+    // when nothing was written on failure.
+    const bool stream_ok =
+        !flags.streaming->write_error() && (flags.streaming->wrote() || cli.ok());
+    cli.Ok(flags.streaming->Ok(stream_ok));
   }
 
   return cli.exit_status();

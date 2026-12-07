@@ -71,6 +71,7 @@ test("zxdump-unittests") {
     "//src/lib/elfldltl/testing",
     "//src/lib/fxl/test:gtest_main",
     "//third_party/googletest:gmock",
+    "//third_party/zstd",
     "//zircon/system/ulib/fbl",
   ]
 

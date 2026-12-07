@@ -3,17 +3,25 @@
 // found in the LICENSE file.
 
 #include <lib/elfldltl/layout.h>
+#include <lib/elfldltl/testing/ehdr.h>
+#include <lib/elfldltl/testing/note.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
+#include <lib/zxdump/task.h>
 #include <zircon/types.h>
 
 #include <cerrno>
+#include <cstddef>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "core.h"
 #include "job-archive.h"
 #include "test-tool-process.h"
 
@@ -22,6 +30,7 @@
 #endif
 
 #include <gtest/gtest.h>
+#include <zstd/zstd.h>
 
 namespace {
 
@@ -89,6 +98,163 @@ void UsageTest(int expected_status, const std::vector<std::string>& args = {}) {
 TEST(ZxdumpTests, GcoreHelp) { UsageTest(EXIT_SUCCESS, {"--help"}); }
 
 TEST(ZxdumpTests, GcoreUsage) { UsageTest(EXIT_FAILURE); }
+
+TEST(ZxdumpTests, GcoreInvalidLimitAndKoid) {
+  // Empty, negative, whitespace-prefixed, and overflowing --limit arguments
+  // must be rejected.
+  UsageTest(EXIT_FAILURE, {"-l", ""});
+  UsageTest(EXIT_FAILURE, {"-l", "-1"});
+  UsageTest(EXIT_FAILURE, {"-l", " 10"});
+  UsageTest(EXIT_FAILURE, {"-l", "99999999999999999999999999999999"});
+
+  // Empty, negative, and whitespace-prefixed KOID arguments must fail cleanly
+  // with a diagnostic rather than being parsed by strtoul.
+  for (const char* koid : {"", "-1", " 10"}) {
+    SCOPED_TRACE(testing::Message() << "KOID argument \"" << koid << "\"");
+    zxdump::testing::TestToolProcess child;
+    ASSERT_NO_FATAL_FAILURE(child.Init());
+    ASSERT_NO_FATAL_FAILURE(child.Start("gcore", {"-O", "--", koid}));
+    ASSERT_NO_FATAL_FAILURE(child.CollectStdout());
+    ASSERT_NO_FATAL_FAILURE(child.CollectStderr());
+    int status;
+    ASSERT_NO_FATAL_FAILURE(child.Finish(status));
+    EXPECT_EQ(status, EXIT_FAILURE);
+    const std::string err = child.collected_stderr();
+    EXPECT_NE(err.find("not a PID or job KOID"), std::string::npos) << err;
+  }
+}
+
+void WriteMinimalCore(zxdump::testing::TestToolProcess::File& file, zx_koid_t koid) {
+  std::vector<std::byte> notes;
+  const zx_info_handle_basic_t basic = {
+      .koid = koid,
+      .type = ZX_OBJ_TYPE_PROCESS,
+  };
+  elfldltl::testing::AppendNote<zxdump::Elf>(notes, zxdump::kProcessInfoNoteName,
+                                             ZX_INFO_HANDLE_BASIC,
+                                             std::as_bytes(std::span{&basic, 1}));
+
+  const zxdump::Elf::Ehdr ehdr = elfldltl::testing::MakeEhdr<zxdump::Elf>(
+      elfldltl::ElfType::kCore, elfldltl::ElfMachine::kNative, 1);
+  const zxdump::Elf::Phdr phdr = {
+      .type = elfldltl::ElfPhdrType::kNote,
+      .flags = zxdump::Elf::Phdr::kRead,
+      .offset = sizeof(ehdr) + sizeof(phdr),
+      .filesz = notes.size(),
+      .align = zxdump::NoteAlign(),
+  };
+
+  fbl::unique_fd fd = file.CreateInput();
+  ASSERT_TRUE(fd) << strerror(errno);
+  FILE* f = fdopen(fd.release(), "wb");
+  ASSERT_TRUE(f) << strerror(errno);
+  auto close_f = fit::defer([f] { fclose(f); });
+  ASSERT_EQ(fwrite(&ehdr, sizeof(ehdr), 1, f), 1u);
+  ASSERT_EQ(fwrite(&phdr, sizeof(phdr), 1, f), 1u);
+  ASSERT_EQ(fwrite(notes.data(), 1, notes.size(), f), notes.size());
+  ASSERT_EQ(fflush(f), 0);
+}
+
+void AssertSingleZstdFrame(zxdump::testing::TestToolProcess::File& file) {
+  const std::string raw = file.OutputContents();
+  ASSERT_FALSE(raw.empty());
+  const size_t frame_size = ZSTD_findFrameCompressedSize(raw.data(), raw.size());
+  ASSERT_FALSE(ZSTD_isError(frame_size)) << ZSTD_getErrorName(frame_size);
+  EXPECT_EQ(frame_size, raw.size());
+}
+
+TEST(ZxdumpTests, GcoreStreamingInvalidPidAndMultiZstd) {
+  // Streaming mode with an unmatched PID must exit cleanly without
+  // dereferencing an empty task queue.
+  {
+    zxdump::testing::TestToolProcess child;
+    ASSERT_NO_FATAL_FAILURE(child.Init());
+    auto& in_core = child.MakeFile("in-core");
+    ASSERT_NO_FATAL_FAILURE(WriteMinimalCore(in_core, 1001));
+    ASSERT_NO_FATAL_FAILURE(child.Start("gcore", {"-O", "-d", in_core.name(), "999999"}));
+    ASSERT_NO_FATAL_FAILURE(child.CollectStdout());
+    ASSERT_NO_FATAL_FAILURE(child.CollectStderr());
+    int status;
+    ASSERT_NO_FATAL_FAILURE(child.Finish(status));
+    EXPECT_EQ(status, EXIT_FAILURE);
+    EXPECT_EQ(child.collected_stdout(), "");
+    EXPECT_FALSE(child.collected_stderr().empty());
+  }
+
+  // Streaming zstd mode with multiple processes must finalize the zstd stream
+  // once after all tasks rather than after the first process.
+  {
+    zxdump::testing::TestToolProcess child;
+    ASSERT_NO_FATAL_FAILURE(child.Init());
+    auto& core1 = child.MakeFile("core1");
+    auto& core2 = child.MakeFile("core2");
+    ASSERT_NO_FATAL_FAILURE(WriteMinimalCore(core1, 1001));
+    ASSERT_NO_FATAL_FAILURE(WriteMinimalCore(core2, 1002));
+    auto& out_file =
+        child.MakeFile("stream-multi", zxdump::testing::TestToolProcess::File::kZstdSuffix);
+
+    ASSERT_NO_FATAL_FAILURE(
+        child.Start("gcore", {"-O", "-z", "-t", "-m", "-d", core1.name(), "-d", core2.name(), "-o",
+                              out_file.name(), "1001", "1002"}));
+    ASSERT_NO_FATAL_FAILURE(child.CollectStdout());
+    ASSERT_NO_FATAL_FAILURE(child.CollectStderr());
+    int status;
+    ASSERT_NO_FATAL_FAILURE(child.Finish(status));
+    const std::string err = child.collected_stderr();
+    EXPECT_EQ(status, EXIT_SUCCESS) << err;
+    EXPECT_EQ(child.collected_stdout(), "");
+    EXPECT_EQ(err, "");
+
+    // Verify the output is a single finalized zstd frame (not concatenated
+    // frames from premature Writer::Ok() after the first task), then verify
+    // both processes are present in the decompressed archive.
+    ASSERT_NO_FATAL_FAILURE(AssertSingleZstdFrame(out_file));
+    auto& decompressed = out_file.ZstdDecompress();
+    zxdump::TaskHolder holder;
+    auto insert = holder.Insert(decompressed.OpenOutput(), /*read_memory=*/false);
+    ASSERT_TRUE(insert.is_ok()) << insert.error_value();
+
+    auto p1 = holder.root_job().find(1001);
+    ASSERT_TRUE(p1.is_ok()) << p1.error_value();
+    EXPECT_EQ(p1->get().type(), ZX_OBJ_TYPE_PROCESS);
+
+    auto p2 = holder.root_job().find(1002);
+    ASSERT_TRUE(p2.is_ok()) << p2.error_value();
+    EXPECT_EQ(p2->get().type(), ZX_OBJ_TYPE_PROCESS);
+  }
+
+  // Streaming zstd mode with a mix of valid and unmatched PIDs must still
+  // finalize and preserve the valid output file while exiting EXIT_FAILURE.
+  {
+    zxdump::testing::TestToolProcess child;
+    ASSERT_NO_FATAL_FAILURE(child.Init());
+    auto& core1 = child.MakeFile("core1");
+    ASSERT_NO_FATAL_FAILURE(WriteMinimalCore(core1, 1001));
+    auto& out_file =
+        child.MakeFile("stream-partial", zxdump::testing::TestToolProcess::File::kZstdSuffix);
+
+    ASSERT_NO_FATAL_FAILURE(child.Start("gcore", {"-O", "-z", "-t", "-m", "-d", core1.name(), "-o",
+                                                  out_file.name(), "1001", "999999"}));
+    ASSERT_NO_FATAL_FAILURE(child.CollectStdout());
+    ASSERT_NO_FATAL_FAILURE(child.CollectStderr());
+    int status;
+    ASSERT_NO_FATAL_FAILURE(child.Finish(status));
+    const std::string err = child.collected_stderr();
+    EXPECT_EQ(status, EXIT_FAILURE);
+    EXPECT_EQ(child.collected_stdout(), "");
+    EXPECT_NE(err.find("999999"), std::string::npos) << err;
+
+    ASSERT_NO_FATAL_FAILURE(AssertSingleZstdFrame(out_file));
+    auto& decompressed = out_file.ZstdDecompress();
+    zxdump::TaskHolder holder;
+    auto insert = holder.Insert(decompressed.OpenOutput(), /*read_memory=*/false);
+    ASSERT_TRUE(insert.is_ok()) << insert.error_value();
+
+    auto p1 = holder.root_job().find(1001);
+    ASSERT_TRUE(p1.is_ok()) << p1.error_value();
+    EXPECT_EQ(p1->get().type(), ZX_OBJ_TYPE_PROCESS);
+  }
+}
 
 // TODO(mcgrathr): Process-launching tests are only possible on Fuchsia.
 // Each of these could have a variant that dumps via reading from a golden
@@ -851,7 +1017,7 @@ TEST(ZxdumpTests, GcoreElfSearch) {
 
   // Check the PT_NOTEs produced for build IDs.
   ASSERT_NO_FATAL_FAILURE(process.CheckNotes(fd.get()));
-  ASSERT_EQ(0, lseek(fd.get(), SEEK_SET, 0));
+  ASSERT_EQ(0, lseek(fd.get(), 0, SEEK_SET));
 
   zxdump::TaskHolder holder;
   auto read_result = holder.Insert(std::move(fd));

@@ -6,6 +6,8 @@
 
 #include <fcntl.h>
 
+#include <cctype>
+#include <cerrno>
 #include <cstdlib>
 #include <iostream>
 #include <utility>
@@ -81,8 +83,11 @@ void CommandLineHelper::KoidArguments(int argc, char** argv, int i, bool allow_j
     const char* const arg = argv[i++];
 
     char* p;
+    errno = 0;
     zx_koid_t pid = strtoul(arg, &p, 0);
-    if (*p != '\0') {
+    // strtoul itself accepts leading whitespace and a sign, so reject those.
+    if (arg[0] == '-' || arg[0] == '+' || std::isspace(static_cast<unsigned char>(arg[0])) ||
+        p == arg || *p != '\0' || errno == ERANGE) {
       std::cerr << arg << ": not a PID or job KOID" << std::endl;
       Ok(false);
       continue;
