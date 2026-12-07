@@ -32,7 +32,6 @@ const DRIVER_TOP_LEVEL_FIELDS: &[&str] = &[
     "use",
     "expose",
     "facets",
-    "driver_configs",
 ];
 
 /// Valid top-level fields on `ConstantsShard` in `src/devices/tools/dmlc/src/constants.rs`.
@@ -47,7 +46,6 @@ const BOARD_TOP_LEVEL_FIELDS: &[&str] = &[
     "constants",
     "children",
     "offer",
-    "offers",
     "metadata_mappings",
     "use",
     "iommus",
@@ -60,10 +58,13 @@ const BOARD_CHILD_FIELDS: &[&str] =
 /// Valid fields on `DmlIommu` in `src/devices/tools/dmlc/src/parser.rs`.
 const BOARD_IOMMU_FIELDS: &[&str] = &["name", "arm_smmu", "stub_iommu"];
 
+/// Valid fields on `DmlBind` in `src/devices/tools/dmlc/src/parser.rs`.
+const BIND_FIELDS: &[&str] =
+    &["protocol", "service", "compat", "pci", "usb", "acpi", "node_name", "one_of", "rules"];
+
 /// Valid fields on bus shorthand structs in `src/devices/tools/dmlc/src/parser.rs`.
 const PCI_BIND_FIELDS: &[&str] = &["vid", "did", "class", "subclass", "interface"];
 const USB_BIND_FIELDS: &[&str] = &["vid", "pid", "class", "subclass", "protocol"];
-const SDIO_BIND_FIELDS: &[&str] = &["function"];
 const ACPI_BIND_FIELDS: &[&str] = &["hid", "first_cid", "bus_type"];
 
 const LEGACY_PCI_FIELDS: &[&str] = &["pci_class", "pci_subclass", "pci_interface"];
@@ -114,7 +115,6 @@ fn classify_file(filepath: &str, root: &Map<String, Value>) -> FileKind {
     let is_shard_path = filepath.ends_with(".shard.dml");
     let has_board_fields = root.contains_key("children")
         || root.contains_key("offer")
-        || root.contains_key("offers")
         || root.contains_key("metadata_mappings")
         || root.contains_key("iommus");
 
@@ -181,14 +181,10 @@ fn is_string_rule_value(val: &Value) -> bool {
 
 #[derive(Clone, Copy)]
 enum ShorthandLocation {
-    /// Top-level field on `DmlBind` (e.g. `service`, `compat`, `id`).
+    /// Top-level field on `DmlBind` (e.g. `protocol`, `service`, `compat`, `node_name`).
     Top(&'static str),
     /// Nested field inside a bus sub-object (e.g. `pci.vid`, `usb.vid`).
     Nested(&'static str, &'static str),
-    /// `protocol` (also occupied by `banjo`).
-    Protocol,
-    /// `node_name` (also occupied by `match_name: true`).
-    NodeName,
 }
 
 impl ShorthandLocation {
@@ -204,11 +200,6 @@ impl ShorthandLocation {
         match self {
             Self::Top(field) => has_field(bind_obj, field),
             Self::Nested(parent, child) => has_nested(parent, child),
-            Self::Protocol => has_field(bind_obj, "protocol") || has_field(bind_obj, "banjo"),
-            Self::NodeName => {
-                has_field(bind_obj, "node_name")
-                    || bind_obj.get("match_name") == Some(&Value::Bool(true))
-            }
         }
     }
 }
@@ -234,7 +225,7 @@ fn shorthand_for_rule_key(key: &str) -> Option<ShorthandSpec> {
     match key {
         "fuchsia.BIND_PROTOCOL" => Some(ShorthandSpec::new(
             "protocol: ...",
-            ShorthandLocation::Protocol,
+            ShorthandLocation::Top("protocol"),
             ShorthandValueKind::RuleValue,
         )),
         "fuchsia.Service" => Some(ShorthandSpec::new(
@@ -314,7 +305,7 @@ fn shorthand_for_rule_key(key: &str) -> Option<ShorthandSpec> {
         )),
         "fuchsia.NAME" => Some(ShorthandSpec::new(
             "node_name: ...",
-            ShorthandLocation::NodeName,
+            ShorthandLocation::Top("node_name"),
             ShorthandValueKind::RuleValue,
         )),
         _ => None,
@@ -478,16 +469,6 @@ impl<'a> Linter<'a> {
             }
         }
 
-        if root.contains_key("offers") {
-            let span = self.spans.key_span(&[PathSeg::Key("offers".into())]);
-            self.emit(
-                "deprecated-alias",
-                LintLevel::Warning,
-                "Deprecated alias 'offers'; use 'offer' instead.".to_string(),
-                span,
-            );
-        }
-
         if let Some(includes) = root.get("include").and_then(|v| v.as_array()) {
             self.lint_include_common(includes);
         }
@@ -556,10 +537,7 @@ impl<'a> Linter<'a> {
 
         // Flag legacy platform-device vid/pid/did/instance_id on platform-device offers.
         // Non-pdev offers (such as `fuchsia.hardware.sdio.Service`) legitimately use `vid`/`pid`.
-        for offer_key in ["offer", "offers"] {
-            let Some(offers) = root.get(offer_key).and_then(|v| v.as_array()) else {
-                continue;
-            };
+        if let Some(offers) = root.get("offer").and_then(|v| v.as_array()) {
             for (idx, offer_val) in offers.iter().enumerate() {
                 let Some(offer_obj) = offer_val.as_object() else {
                     continue;
@@ -567,7 +545,7 @@ impl<'a> Linter<'a> {
                 if offer_obj.get("service").and_then(|v| v.as_str()) != Some(PDEV_SERVICE) {
                     continue;
                 }
-                let offer_path = vec![PathSeg::Key(offer_key.into()), PathSeg::Index(idx)];
+                let offer_path = vec![PathSeg::Key("offer".into()), PathSeg::Index(idx)];
                 self.check_board_pdev_offer_legacy_fields(offer_obj, &offer_path);
                 for sub_key in ["constraints", "properties"] {
                     if let Some(sub_obj) = offer_obj.get(sub_key).and_then(|v| v.as_object()) {
@@ -637,14 +615,15 @@ impl<'a> Linter<'a> {
             );
         }
         if let Some(comp_name) = root.get("composite_name").and_then(|v| v.as_str())
-            && Some(comp_name) == driver_name
+            && let Some(name) = driver_name
+            && comp_name == name.replace('-', "_")
         {
             let span = self.spans.entry_span(&[PathSeg::Key("composite_name".into())]);
             self.emit(
                 "redundant-defaults-misc",
                 LintLevel::Error,
                 format!(
-                    "Redundant 'composite_name: \"{comp_name}\"'; it already defaults to 'name'."
+                    "Redundant 'composite_name: \"{comp_name}\"'; it already defaults to 'name' with '-' replaced by '_'."
                 ),
                 span,
             );
@@ -776,6 +755,26 @@ impl<'a> Linter<'a> {
                         format!(
                             "Avoid '{PDEV_SHARD}' in 'include'; declare platform-device 'use' entries directly in DML instead."
                         ),
+                        span,
+                    );
+                }
+            }
+        }
+
+        // Capabilities: reject legacy `metadata` schema entries.
+        if let Some(capabilities) = root.get("capabilities").and_then(|v| v.as_array()) {
+            for (idx, cap_val) in capabilities.iter().enumerate() {
+                if cap_val.as_object().is_some_and(|obj| obj.contains_key("metadata")) {
+                    let span = self.spans.key_span(&[
+                        PathSeg::Key("capabilities".into()),
+                        PathSeg::Index(idx),
+                        PathSeg::Key("metadata".into()),
+                    ]);
+                    self.emit(
+                        "legacy-metadata-schema",
+                        LintLevel::Error,
+                        "Legacy 'capabilities[].metadata' schema is no longer supported; use a '{ driver_config: ... }' capability entry instead."
+                            .to_string(),
                         span,
                     );
                 }
@@ -1044,7 +1043,7 @@ impl<'a> Linter<'a> {
                 );
             }
 
-            // 20. redundant-defaults-misc: availability: "required", default transport
+            // 20. redundant-defaults-misc: availability: "required"
             if obj.get("availability").and_then(|v| v.as_str()) == Some("required") {
                 let mut p = entry_path.clone();
                 p.push(PathSeg::Key("availability".into()));
@@ -1056,7 +1055,17 @@ impl<'a> Linter<'a> {
                     self.spans.entry_span(&p),
                 );
             }
-            self.check_default_transport(obj, &entry_path);
+            if obj.contains_key("transport") {
+                let mut p = entry_path.clone();
+                p.push(PathSeg::Key("transport".into()));
+                self.emit(
+                    "unknown-field",
+                    LintLevel::Error,
+                    "Unknown field 'transport' in 'use' entry; 'transport' is no longer supported."
+                        .to_string(),
+                    self.spans.key_span(&p),
+                );
+            }
 
             let is_primary = obj.get("primary").and_then(|v| v.as_bool()).unwrap_or(false);
             let is_named = obj.get("name").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty())
@@ -1246,20 +1255,36 @@ impl<'a> Linter<'a> {
     }
 
     fn lint_bind_object(&mut self, bind_obj: &Map<String, Value>, bind_path: &[PathSeg]) {
+        // Unknown bind fields (excluding keys that have dedicated diagnostics below).
+        for key in bind_obj.keys() {
+            if !BIND_FIELDS.contains(&key.as_str())
+                && !LEGACY_PCI_FIELDS.contains(&key.as_str())
+                && !LEGACY_PDEV_FIELDS.contains(&key.as_str())
+                && key != "name"
+            {
+                let mut p = bind_path.to_vec();
+                p.push(PathSeg::Key(key.clone()));
+                self.emit(
+                    "unknown-field",
+                    LintLevel::Error,
+                    format!("Unknown field '{key}' in 'bind' block."),
+                    self.spans.key_span(&p),
+                );
+            }
+        }
+
         // 4. legacy-pci-field
         self.check_legacy_pci_fields(bind_obj, bind_path);
 
         // 5. bind-protocol-in-service (in bind.service only; bind.protocol legitimately holds BIND_PROTOCOL)
         self.check_bind_protocol_in_capability(bind_obj, bind_path, "service");
 
-        // legacy-platform-bind-protocol on protocol and banjo
+        // legacy-platform-bind-protocol on protocol
         let has_compat = bind_obj.contains_key("compat");
-        for key in ["protocol", "banjo"] {
-            if let Some(val) = bind_obj.get(key) {
-                let mut p = bind_path.to_vec();
-                p.push(PathSeg::Key(key.into()));
-                self.check_legacy_platform_bind_protocol_value(val, &p, has_compat);
-            }
+        if let Some(val) = bind_obj.get("protocol") {
+            let mut p = bind_path.to_vec();
+            p.push(PathSeg::Key("protocol".into()));
+            self.check_legacy_platform_bind_protocol_value(val, &p, has_compat);
         }
 
         // 3. rules: empty-block, legacy-bind-property, legacy-platform-bind-protocol, shorthand-in-rules
@@ -1305,12 +1330,9 @@ impl<'a> Linter<'a> {
         }
 
         // Bus shorthand blocks: empty-block and unknown-field validation.
-        for (bus_key, valid_fields) in [
-            ("pci", PCI_BIND_FIELDS),
-            ("usb", USB_BIND_FIELDS),
-            ("sdio", SDIO_BIND_FIELDS),
-            ("acpi", ACPI_BIND_FIELDS),
-        ] {
+        for (bus_key, valid_fields) in
+            [("pci", PCI_BIND_FIELDS), ("usb", USB_BIND_FIELDS), ("acpi", ACPI_BIND_FIELDS)]
+        {
             if let Some(bus_obj) = bind_obj.get(bus_key).and_then(|v| v.as_object()) {
                 let mut bus_path = bind_path.to_vec();
                 bus_path.push(PathSeg::Key(bus_key.into()));
@@ -1338,7 +1360,7 @@ impl<'a> Linter<'a> {
             }
         }
 
-        // 17. legacy-vid-pid-did (top-level on bind object only; never inside pci/usb/sdio)
+        // 17. legacy-vid-pid-did (top-level on bind object only; never inside pci/usb)
         for &key in LEGACY_PDEV_FIELDS {
             if bind_obj.contains_key(key) {
                 let mut p = bind_path.to_vec();
@@ -1354,19 +1376,6 @@ impl<'a> Linter<'a> {
             }
         }
 
-        // 18. match-name
-        if bind_obj.get("match_name") == Some(&Value::Bool(true)) {
-            let mut p = bind_path.to_vec();
-            p.push(PathSeg::Key("match_name".into()));
-            self.emit(
-                "match-name",
-                LintLevel::Warning,
-                "Avoid 'match_name: true'; match on explicit properties or 'node_name' instead."
-                    .to_string(),
-                self.spans.entry_span(&p),
-            );
-        }
-
         // 19. deprecated-alias: bind.name
         if bind_obj.contains_key("name") {
             let mut p = bind_path.to_vec();
@@ -1378,9 +1387,6 @@ impl<'a> Linter<'a> {
                 self.spans.key_span(&p),
             );
         }
-
-        // 20. redundant-defaults-misc: default transport
-        self.check_default_transport(bind_obj, bind_path);
 
         // Recurse into `one_of`.
         if let Some(one_of) = bind_obj.get("one_of").and_then(|v| v.as_array()) {
@@ -1517,25 +1523,6 @@ impl<'a> Linter<'a> {
                 }
             }
             _ => false,
-        }
-    }
-
-    fn check_default_transport(&mut self, obj: &Map<String, Value>, base_path: &[PathSeg]) {
-        let Some(transport) = obj.get("transport").and_then(|v| v.as_str()) else {
-            return;
-        };
-        let is_banjo = obj.contains_key("banjo");
-        let is_redundant =
-            (!is_banjo && transport == "Zircon") || (is_banjo && transport == "Banjo");
-        if is_redundant {
-            let mut p = base_path.to_vec();
-            p.push(PathSeg::Key("transport".into()));
-            self.emit(
-                "redundant-defaults-misc",
-                LintLevel::Error,
-                format!("Redundant default 'transport: \"{transport}\"'; it can be omitted."),
-                self.spans.entry_span(&p),
-            );
         }
     }
 }
@@ -1684,7 +1671,7 @@ mod tests {
 }"#;
         assert!(lint_str("boards/foo/clock.shard.dml", shard).is_empty());
 
-        // Board with `.dml` include, `program.driver_name`, and `offers` alias + shorthand rule.
+        // Board with `.dml` include, `program.driver_name`, removed `offers` alias + shorthand rule.
         let board = r#"{
     name: "test-board",
     include: [ "clock.shard.dml" ],
@@ -1699,15 +1686,14 @@ mod tests {
     offers: [],
 }"#;
         let findings = lint_str("boards/test/test-board.dml", board);
-        assert_eq!(find_by_rule(&findings, "unknown-field").len(), 0);
+        let unknown = find_by_rule(&findings, "unknown-field");
+        assert_eq!(unknown.len(), 1);
+        assert_eq!(unknown[0].level, LintLevel::Error);
+        assert_eq!(unknown[0].line, 12);
         let shorthand = find_by_rule(&findings, "shorthand-in-rules");
         assert_eq!(shorthand.len(), 1);
         assert_eq!(shorthand[0].level, LintLevel::Error);
         assert_eq!(shorthand[0].line, 8);
-        let offers = find_by_rule(&findings, "deprecated-alias");
-        assert_eq!(offers.len(), 1);
-        assert_eq!(offers[0].level, LintLevel::Warning);
-        assert_eq!(offers[0].line, 12);
     }
 
     #[test]
@@ -1847,14 +1833,6 @@ mod tests {
 }"#;
         assert!(lint_str("meta/fake_driver.dml", fake_driver_pattern).is_empty());
 
-        // `banjo:` already occupies `fuchsia.BIND_PROTOCOL` -> skipped.
-        let proto_occupied = r#"{ name: "d", program: { bind: { banjo: "fuchsia.test.BIND_PROTOCOL.PARENT", rules: { "fuchsia.BIND_PROTOCOL": "fuchsia.test.BIND_PROTOCOL.DEVICE" } } } }"#;
-        let findings = lint_str("meta/d.dml", proto_occupied);
-        assert!(
-            find_by_rule(&findings, "shorthand-in-rules").is_empty(),
-            "Expected no shorthand-in-rules for {proto_occupied}, got: {findings:?}"
-        );
-
         // `compat:` accepts string, string array, and `{ neq: ... }` of strings, but not numbers.
         for representable_compat in [
             r#"{ name: "d", program: { bind: { rules: { "fuchsia.COMPATIBLE": "vendor,a" } } } }"#,
@@ -1902,24 +1880,19 @@ mod tests {
         assert!(bus_hits[0].message.contains("fuchsia.pci.DID"));
 
         // Populated `usb.vid` suppresses `fuchsia.usb.VID`, and
-        // `match_name: true` / `node_name` suppress `fuchsia.NAME`.
-        let usb_and_match_name = r#"{
+        // `node_name` suppresses `fuchsia.NAME`.
+        let usb_populated = r#"{
     name: "d",
     program: {
         bind: {
             usb: { vid: "0x18d1" },
-            match_name: true,
             rules: {
                 "fuchsia.usb.VID": { neq: "0x1234" },
-                "fuchsia.NAME": { neq: "skip" },
             },
         },
     },
 }"#;
-        assert!(
-            find_by_rule(&lint_str("meta/d.dml", usb_and_match_name), "shorthand-in-rules")
-                .is_empty()
-        );
+        assert!(lint_str("meta/d.dml", usb_populated).is_empty());
         let node_name_populated = r#"{
     name: "d",
     program: {
@@ -2033,7 +2006,7 @@ mod tests {
         assert_eq!(hits.len(), 1, "Got: {findings:?}");
         assert!(hits[0].message.contains("fuchsia.hardware.platform.device.Service"));
 
-        // banjo (in bind), rules["fuchsia.BIND_PROTOCOL"], array, neq, and one_of.
+        // protocol (in bind), rules["fuchsia.BIND_PROTOCOL"], array, neq, and one_of.
         let complex = r#"{
     name: "drv",
     use: [
@@ -2041,14 +2014,14 @@ mod tests {
             name: "p0",
             primary: true,
             bind: {
-                banjo: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
+                protocol: "fuchsia.platform.BIND_PROTOCOL.DEVICE",
             },
         },
         {
             name: "p1",
             service: "fuchsia.hardware.platform.device.Service",
             bind: {
-                banjo: "fuchsia.platform.BIND_PROTOCOL.BUS",
+                protocol: "fuchsia.platform.BIND_PROTOCOL.BUS",
                 rules: {
                     "fuchsia.BIND_PROTOCOL": "fuchsia.platform.BIND_PROTOCOL.DEVICE",
                 },
@@ -2088,7 +2061,7 @@ mod tests {
             name: "acpi",
             primary: true,
             bind: {
-                banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
+                protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
             },
         },
     ],
@@ -2101,7 +2074,7 @@ mod tests {
 
     #[test]
     fn test_legacy_platform_bind_protocol_in_rules_skips_shorthand() {
-        // Legacy platform BIND_PROTOCOL in `rules` without `protocol:` or `banjo:` must emit
+        // Legacy platform BIND_PROTOCOL in `rules` without `protocol:` must emit
         // `legacy-platform-bind-protocol` and NOT a contradictory `shorthand-in-rules`.
         for dml in [
             r#"{
@@ -2481,16 +2454,25 @@ mod tests {
     }
 
     #[test]
-    fn test_match_name_deprecated_aliases_and_redundant_defaults_misc() {
+    fn test_removed_fields_deprecated_aliases_and_redundant_defaults_misc() {
         let dml = r#"{
-    name: "drv",
-    composite_name: "drv",
+    name: "my-drv",
+    composite_name: "my_drv",
     include_inspect: true,
+    driver_configs: [],
+    capabilities: [
+        {
+            service: "fuchsia.sample.Service",
+            metadata: { id: "fuchsia.sample.Metadata", schema: {} },
+        },
+    ],
     program: {
         bind: {
             name: "custom",
             match_name: true,
             transport: "Zircon",
+            sdio: { function: 1 },
+            id: 1,
             usb: { interface: 1 },
         },
     },
@@ -2514,28 +2496,35 @@ mod tests {
 }"#;
         let findings = lint_str("meta/drv.dml", dml);
 
-        let match_name = find_by_rule(&findings, "match-name");
-        assert_eq!(match_name.len(), 1);
-        assert_eq!(match_name[0].level, LintLevel::Warning);
-        assert_eq!(match_name[0].line, 8);
-
         // Deprecated aliases (all Error): bind.name, use.instance_name, use.generate_bind_rules.
         let aliases = find_by_rule(&findings, "deprecated-alias");
         assert_eq!(aliases.len(), 3, "Got aliases: {aliases:?}");
         assert!(aliases.iter().all(|f| f.level == LintLevel::Error));
 
-        // Deleted `usb.interface` is flagged as `unknown-field` (Error).
-        let unknown = find_by_rule(&findings, "unknown-field");
-        assert_eq!(unknown.len(), 1, "Expected unknown-field for usb.interface: {unknown:?}");
-        assert_eq!(unknown[0].level, LintLevel::Error);
-        assert_eq!(unknown[0].line, 10);
+        // Legacy metadata schema capability -> Error.
+        let legacy_meta = find_by_rule(&findings, "legacy-metadata-schema");
+        assert_eq!(legacy_meta.len(), 1, "Got legacy_meta: {legacy_meta:?}");
+        assert_eq!(legacy_meta[0].level, LintLevel::Error);
 
-        // Redundant defaults (Error): composite_name == name, include_inspect: true,
-        // program.bind.transport: "Zircon", use[0].availability: "required",
-        // use[0].transport: "Zircon", use[0].bind: {}, use[1].transport: "Banjo" -> 7 Error findings.
+        // Removed/unknown fields (all Error): top-level driver_configs, program.bind.match_name,
+        // program.bind.transport, program.bind.sdio, program.bind.id, usb.interface,
+        // use[0].transport, use[1].bind.banjo, use[1].bind.transport -> 9 findings.
+        let unknown = find_by_rule(&findings, "unknown-field");
+        assert_eq!(unknown.len(), 9, "Got unknown: {unknown:?}");
+        assert!(unknown.iter().all(|f| f.level == LintLevel::Error));
+
+        // Redundant defaults (Error): composite_name == name.replace('-', "_"),
+        // include_inspect: true, use[0].availability: "required", use[0].bind: {} -> 4 findings.
         let defaults = find_by_rule(&findings, "redundant-defaults-misc");
-        assert_eq!(defaults.len(), 7, "Got defaults: {defaults:?}");
+        assert_eq!(defaults.len(), 4, "Got defaults: {defaults:?}");
         assert!(defaults.iter().all(|f| f.level == LintLevel::Error));
+
+        // Non-redundant composite_name (differs from name.replace('-', "_")) must NOT be flagged.
+        let custom_comp = r#"{
+    name: "aml-mipicsi",
+    composite_name: "aml_mipi",
+}"#;
+        assert!(lint_str("meta/aml-mipicsi.dml", custom_comp).is_empty());
     }
 
     #[test]
@@ -2545,8 +2534,7 @@ mod tests {
         std::fs::create_dir_all(&temp_dir).unwrap();
 
         let warn_path = temp_dir.join("warn.dml");
-        std::fs::write(&warn_path, "{ name: \"w\", program: { bind: { match_name: true } } }\n")
-            .unwrap();
+        std::fs::write(&warn_path, "{ name: \"w\", include: [] }\n").unwrap();
         let out_path = temp_dir.join("out.json");
 
         // Warning only -> returns Ok(false) (exit 0), but still writes JSON findings.
@@ -2561,7 +2549,7 @@ mod tests {
         let arr = decoded.as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["level"], "warning");
-        assert_eq!(arr[0]["rule"], "match-name");
+        assert_eq!(arr[0]["rule"], "empty-block");
         assert_eq!(arr[0]["filepath"], warn_path.to_str().unwrap());
 
         // Error -> returns Ok(true) (exit 1).
@@ -2716,13 +2704,15 @@ mod tests {
     offers: [],
 }"#;
         let findings = lint_str("boards/vim3/audio.shard.dml", board_shard);
-        assert!(
-            find_by_rule(&findings, "unknown-field").is_empty(),
-            "Board shard must not be classified as Constants or Driver: {findings:?}"
+        let unknowns = find_by_rule(&findings, "unknown-field");
+        assert_eq!(
+            unknowns.len(),
+            1,
+            "Expected unknown-field for removed 'offers', got: {findings:?}"
         );
-        let aliases = find_by_rule(&findings, "deprecated-alias");
-        assert_eq!(aliases.len(), 1, "Expected board lint rules to run, got: {findings:?}");
-        assert_eq!(aliases[0].level, LintLevel::Warning);
+        assert_eq!(unknowns[0].level, LintLevel::Error);
+        assert_eq!(unknowns[0].line, 9);
+        assert!(unknowns[0].message.contains("board DML"));
 
         // Root board DML with inline `constants` is also valid under `BOARD_TOP_LEVEL_FIELDS`.
         let root_board = r#"{
@@ -2751,7 +2741,6 @@ mod tests {
         driver_name: "clean_board",
         bind: {
             service: "fuchsia.hardware.platform.bus.Service",
-            transport: "Driver",
             compat: "vendor,clean-board",
         },
     },
@@ -2943,7 +2932,7 @@ mod tests {
         },
         {
             name: "pdev",
-            bind: { id: 1 },
+            bind: { rules: { "fuchsia.ID": 1 } },
         },
     ],
 }"#;
@@ -3040,7 +3029,7 @@ mod tests {
         },
         {
             service: "fuchsia.hardware.gpio.Service",
-            bind: { id: 1 },
+            bind: { rules: { "fuchsia.ID": 1 } },
         },
         {
             service: "fuchsia.hardware.clock.Service",
@@ -3049,7 +3038,7 @@ mod tests {
         {
             service: "fuchsia.hardware.i2c.Service",
             primary: true,
-            bind: { id: 2 },
+            bind: { rules: { "fuchsia.ID": 2 } },
         },
         {
             service: "fuchsia.gpio.Init",
@@ -3087,7 +3076,6 @@ mod tests {
             rules: {},
             pci: {},
             usb: {},
-            sdio: {},
             acpi: {},
             one_of: [],
         },
@@ -3095,11 +3083,11 @@ mod tests {
 }"#;
         let findings = lint_str("meta/drv.dml", dml);
         let empty = find_by_rule(&findings, "empty-block");
-        assert_eq!(empty.len(), 7, "Expected 7 empty-block findings, got: {empty:?}");
-        // include: [] -> Warning (line 3); rules/pci/usb/sdio/acpi/one_of -> Error (lines 6..11).
+        assert_eq!(empty.len(), 6, "Expected 6 empty-block findings, got: {empty:?}");
+        // include: [] -> Warning (line 3); rules/pci/usb/acpi/one_of -> Error (lines 6..10).
         assert_eq!(empty[0].level, LintLevel::Warning);
         assert_eq!(empty[0].line, 3);
-        for (i, expected_line) in (6..=11).enumerate() {
+        for (i, expected_line) in (6..=10).enumerate() {
             assert_eq!(empty[i + 1].level, LintLevel::Error);
             assert_eq!(empty[i + 1].line, expected_line);
         }
@@ -3147,14 +3135,13 @@ mod tests {
         bind: {
             pci: { vid: "0x8086", revision: 1, topo: "0x0000aa" },
             usb: { vid: "0x18d1", interface_number: 0, interface: 1, bind_protocol: "p" },
-            sdio: { function: 1, bogus_sdio: 2 },
             acpi: { hid: "PNP0501", bogus_acpi: 3 },
         },
     },
 }"#;
         let findings = lint_str("meta/drv.dml", dml);
         let unknowns = find_by_rule(&findings, "unknown-field");
-        assert_eq!(unknowns.len(), 7, "Got: {unknowns:?}");
+        assert_eq!(unknowns.len(), 6, "Got: {unknowns:?}");
         assert!(unknowns.iter().all(|f| f.level == LintLevel::Error));
         assert_eq!(unknowns[0].line, 5);
         assert_eq!(unknowns[1].line, 5);
@@ -3162,7 +3149,6 @@ mod tests {
         assert_eq!(unknowns[3].line, 6);
         assert_eq!(unknowns[4].line, 6);
         assert_eq!(unknowns[5].line, 7);
-        assert_eq!(unknowns[6].line, 8);
     }
 
     #[test]

@@ -42,25 +42,14 @@ pub struct AcpiBind {
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
-pub struct SdioBind {
-    pub function: Option<Value>,
-}
-
-#[derive(Deserialize, Debug, Clone, PartialEq, Default)]
-#[serde(deny_unknown_fields)]
 pub struct DmlBind {
     pub protocol: Option<Value>,
     pub service: Option<String>,
-    pub banjo: Option<String>,
-    pub transport: Option<String>,
     pub compat: Option<Value>,
     pub pci: Option<PciBind>,
     pub usb: Option<UsbBind>,
     pub acpi: Option<AcpiBind>,
-    pub sdio: Option<SdioBind>,
-    pub id: Option<Value>,
     pub node_name: Option<Value>,
-    pub match_name: Option<bool>,
     pub one_of: Option<Vec<DmlBind>>,
     pub rules: Option<HashMap<String, Value>>,
 }
@@ -72,6 +61,7 @@ pub struct DmlProgram {
 }
 
 #[derive(Deserialize, Debug, Default)]
+#[serde(deny_unknown_fields)]
 pub struct DmlInput {
     pub name: Option<String>,
     #[serde(default)]
@@ -81,7 +71,7 @@ pub struct DmlInput {
     pub include: Vec<String>,
     #[serde(default)]
     pub children: Vec<DmlChild>,
-    #[serde(default, alias = "offers")]
+    #[serde(default)]
     pub offer: Vec<DmlOffer>,
     #[serde(default)]
     pub metadata_mappings: Vec<MetadataMapping>,
@@ -181,7 +171,7 @@ pub struct DmlOffer {
 #[serde(deny_unknown_fields)]
 pub struct DriverDml {
     pub name: String,
-    #[serde(default, alias = "composite_name")]
+    #[serde(default)]
     pub composite_name: Option<String>,
     #[serde(default)]
     pub include: Vec<String>,
@@ -198,7 +188,7 @@ pub struct DriverDml {
     pub expose: Vec<Value>,
     #[serde(default)]
     pub facets: Option<Value>,
-    #[serde(default)]
+    #[serde(skip)]
     pub driver_configs: Vec<DriverConfigDef>,
     #[serde(skip)]
     pub service_constraints: Vec<ServiceConstraintDef>,
@@ -206,28 +196,6 @@ pub struct DriverDml {
 
 fn default_true() -> bool {
     true
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
-pub struct DriverCapability {
-    #[serde(rename = "service", default)]
-    pub service: Option<String>,
-    #[serde(default, alias = "metadata")]
-    pub constraints: Option<DriverMetadataSchemaDef>,
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
-pub struct DriverMetadataSchemaDef {
-    #[serde(default)]
-    pub id: Option<String>,
-    #[serde(default)]
-    pub schema: Option<Value>,
-}
-
-impl DriverMetadataSchemaDef {
-    pub fn id(&self) -> Option<&str> {
-        self.id.as_deref()
-    }
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -244,7 +212,7 @@ pub struct MetadataMapping {
     pub aggregations: Vec<MetadataAggregationDef>,
 }
 
-// Simplified AST for JSON Schema
+// Simplified AST for driver metadata schemas
 #[derive(Debug, Clone, PartialEq)]
 pub enum Type {
     Bool,
@@ -308,8 +276,8 @@ impl Schema {
     /// Determines the name for the generated root metadata struct.
     ///
     /// Naming precedence:
-    /// 1. If the schema has an explicit root name (from a JSON schema `title` or
-    ///    the last dot-separated segment of `driver_config`), use that name.
+    /// 1. If the schema has an explicit root name (from the last dot-separated
+    ///    segment of `driver_config`), use that name.
     /// 2. If there is only a single schema (`total_schemas == 1`), default to
     ///    `<PascalDriverName>Metadata` (preserving backwards compatibility).
     /// 3. If there are multiple schemas and no explicit root name, fall back to
@@ -572,133 +540,6 @@ pub fn load_driver_dml_with_includes(
 #[cfg(test)]
 pub fn load_driver_dml(path: &Path) -> Result<DriverDml, anyhow::Error> {
     load_driver_dml_with_includes(path, &IncludeOptions::default()).map(|(driver, _)| driver)
-}
-
-pub fn parse_json_schema(schema_val: &Value, config_id: &str) -> Result<Schema, anyhow::Error> {
-    let mut enums = HashMap::new();
-    let mut structs = HashMap::new();
-
-    if let Some(defs) = schema_val.get("definitions").and_then(|v| v.as_object()) {
-        // Pass 1: Parse all enums
-        for (name, def) in defs {
-            if let Some(variants) = def.get("enum").and_then(|v| v.as_array()) {
-                let variants: Vec<String> = variants
-                    .iter()
-                    .map(|v| {
-                        v.as_str()
-                            .ok_or_else(|| anyhow::anyhow!("Enum variant must be string"))
-                            .map(|s| s.to_string())
-                    })
-                    .collect::<Result<_, _>>()?;
-                enums.insert(name.clone(), EnumDef { name: name.clone(), variants });
-            }
-        }
-        // Pass 2: Parse all structs
-        for (name, def) in defs {
-            if def.get("type").and_then(|v| v.as_str()) == Some("object") {
-                let fields = parse_properties(def, &enums)?;
-                structs.insert(name.clone(), StructDef { name: name.clone(), fields });
-            }
-        }
-    }
-
-    if schema_val.get("type").and_then(|v| v.as_str()) != Some("object") {
-        anyhow::bail!("Root schema must be of type 'object'");
-    }
-    let root_name = schema_val
-        .get("title")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| DEFAULT_ROOT_STRUCT_NAME.to_string());
-    let root_fields = parse_properties(schema_val, &enums)?;
-    let root_layout = StructDef { name: root_name, fields: root_fields };
-
-    Ok(Schema { id: config_id.to_string(), enums, structs, root_layout })
-}
-
-fn parse_properties(
-    obj_val: &Value,
-    enums: &HashMap<String, EnumDef>,
-) -> Result<Vec<Field>, anyhow::Error> {
-    let mut fields = Vec::new();
-    let properties = obj_val
-        .get("properties")
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| anyhow::anyhow!("Missing 'properties' in object definition"))?;
-    let required: HashSet<String> = match obj_val.get("required") {
-        Some(Value::Array(arr)) => {
-            let mut required_fields = HashSet::new();
-            for v in arr {
-                let s = v.as_str().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "JSON Schema 'required' array elements must be strings: {:?}",
-                        v
-                    )
-                })?;
-                required_fields.insert(s.to_string());
-            }
-            required_fields
-        }
-        Some(_) => anyhow::bail!("JSON Schema 'required' must be an array"),
-        None => HashSet::new(),
-    };
-
-    for (name, prop) in properties {
-        let ty = parse_type(prop, enums)?;
-        let optional = !required.contains(name);
-        fields.push(Field { name: name.clone(), ty, optional });
-    }
-    Ok(fields)
-}
-
-fn parse_type(prop_val: &Value, enums: &HashMap<String, EnumDef>) -> Result<Type, anyhow::Error> {
-    if let Some(ref_path) = prop_val.get("$ref").and_then(|v| v.as_str()) {
-        let name = ref_path
-            .split('/')
-            .next_back()
-            .ok_or_else(|| anyhow::anyhow!("Invalid $ref: {}", ref_path))?;
-        if enums.contains_key(name) {
-            return Ok(Type::Enum(name.to_string()));
-        } else {
-            return Ok(Type::Struct(name.to_string()));
-        }
-    }
-
-    let type_str = prop_val
-        .get("type")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("Missing 'type' in property: {:?}", prop_val))?;
-
-    match type_str {
-        "boolean" => Ok(Type::Bool),
-        "string" => Ok(Type::String),
-        "integer" => {
-            if let Some(fuchsia_type) = prop_val.get("fuchsia_type").and_then(|v| v.as_str()) {
-                match fuchsia_type {
-                    "uint8" => Ok(Type::Uint8),
-                    "uint16" => Ok(Type::Uint16),
-                    "uint32" => Ok(Type::Uint32),
-                    "uint64" => Ok(Type::Uint64),
-                    "int8" => Ok(Type::Int8),
-                    "int16" => Ok(Type::Int16),
-                    "int32" => Ok(Type::Int32),
-                    "int64" => Ok(Type::Int64),
-                    "provider_id" => Ok(Type::ProviderId),
-                    _ => anyhow::bail!("Unsupported fuchsia_type: {}", fuchsia_type),
-                }
-            } else {
-                Ok(Type::Uint32)
-            }
-        }
-        "array" => {
-            let items_val = prop_val
-                .get("items")
-                .ok_or_else(|| anyhow::anyhow!("Missing 'items' in array property"))?;
-            let item_ty = parse_type(items_val, enums)?;
-            Ok(Type::Vector(Box::new(item_ty)))
-        }
-        _ => anyhow::bail!("Unsupported JSON Schema type: {}", type_str),
-    }
 }
 
 struct PeerSchemaInfo<'a> {
@@ -1059,6 +900,10 @@ mod tests {
             props.contains_key("constants"),
             "Missing top-level 'constants' in dml.schema.json"
         );
+        assert!(
+            !props.contains_key("offers"),
+            "Removed alias 'offers' must not appear in dml.schema.json"
+        );
         let defs = val
             .get("definitions")
             .and_then(|v| v.as_object())
@@ -1069,7 +914,6 @@ mod tests {
             "PciBind",
             "UsbBind",
             "AcpiBind",
-            "SdioBind",
             "DmlBind",
             "Program",
             "UseEntry",
@@ -1079,9 +923,16 @@ mod tests {
         ] {
             assert!(defs.contains_key(key), "Missing key definition '{}' in dml.schema.json", key);
         }
+        for removed in ["SdioBind", "DriverMetadataSchemaDef"] {
+            assert!(
+                !defs.contains_key(removed),
+                "Removed definition '{}' must not appear in dml.schema.json",
+                removed
+            );
+        }
     }
     #[test]
-    fn test_board_dml_offer_and_offers_alias() {
+    fn test_board_dml_offer_and_rejects_offers() {
         let json_offer = r##"{
             "offer": [
                 {
@@ -1104,9 +955,8 @@ mod tests {
                 }
             ]
         }"##;
-        let parsed_offers: DmlInput = serde_json5::from_str(json_offers).unwrap();
-        assert_eq!(parsed_offers.offer.len(), 1);
-        assert_eq!(parsed_offers.offer[0].to, "#child2");
+        let res: Result<DmlInput, _> = serde_json5::from_str(json_offers);
+        assert!(res.is_err(), "Expected removed 'offers' alias to be rejected");
     }
 
     #[test]
@@ -1115,13 +965,12 @@ mod tests {
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
-        let shard_offer = temp_dir.join("shard_offer.dml");
-        let shard_offers = temp_dir.join("shard_offers.dml");
+        let shard_a = temp_dir.join("shard_a.dml");
+        let shard_b = temp_dir.join("shard_b.dml");
         let root_file = temp_dir.join("root.dml");
 
-        // shard_offer.dml uses modern "offer"
         fs::write(
-            &shard_offer,
+            &shard_a,
             r##"{
                 "offer": [
                     {
@@ -1134,11 +983,10 @@ mod tests {
         )
         .unwrap();
 
-        // shard_offers.dml uses legacy "offers"
         fs::write(
-            &shard_offers,
+            &shard_b,
             r##"{
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "to": "#child2",
@@ -1153,7 +1001,7 @@ mod tests {
         fs::write(
             &root_file,
             r##"{
-                "include": ["shard_offer.dml", "shard_offers.dml"],
+                "include": ["shard_a.dml", "shard_b.dml"],
                 "offer": [
                     {
                         "from": "parent",
@@ -1168,8 +1016,8 @@ mod tests {
         let res = load_dml_file_root(&root_file);
 
         // Clean up
-        let _ = fs::remove_file(&shard_offer);
-        let _ = fs::remove_file(&shard_offers);
+        let _ = fs::remove_file(&shard_a);
+        let _ = fs::remove_file(&shard_b);
         let _ = fs::remove_file(&root_file);
         let _ = fs::remove_dir(&temp_dir);
 
@@ -1184,7 +1032,7 @@ mod tests {
     #[test]
     fn test_parse_config_offer() {
         let sample = r##"{
-  offers: [
+  offer: [
     {
       driver_config: "fuchsia.buttons.GpioButtonsMetadata",
       from: "#gpio-controller-ff634400",
@@ -1210,7 +1058,7 @@ mod tests {
     #[test]
     fn test_parse_offer_missing_to_fails() {
         let sample = r##"{
-  offers: [
+  offer: [
     {
       service: "fuchsia.hardware.gpio.Service",
       from: "#gpio-controller"

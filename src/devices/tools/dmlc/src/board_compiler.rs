@@ -1279,7 +1279,7 @@ mod tests {
                         ]
                     }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "name": "pdev",
                         "from": "parent",
@@ -1384,7 +1384,7 @@ mod tests {
                         "compatible": "google,client"
                     }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "name": "pdev",
                         "from": "parent",
@@ -1513,7 +1513,7 @@ mod tests {
                 "children": [
                     { "name": "node_a" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "to": "node_a",
@@ -1565,7 +1565,7 @@ mod tests {
                 "children": [
                     { "name": "node_a" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "to": "node_a",
@@ -1617,7 +1617,7 @@ mod tests {
                 "children": [
                     { "name": "node_a" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "to": "node_a",
@@ -1669,7 +1669,7 @@ mod tests {
                 "children": [
                     { "name": "node_a" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "to": "node_a",
@@ -1721,7 +1721,7 @@ mod tests {
                 "children": [
                     { "name": "node_a" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "to": "node_a",
@@ -1773,7 +1773,7 @@ mod tests {
                 "children": [
                     { "name": "node_a" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "to": "node_a",
@@ -1828,7 +1828,7 @@ mod tests {
                     { "name": "client_a" },
                     { "name": "client_b" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "name": "pdev",
                         "from": "parent",
@@ -1942,7 +1942,7 @@ mod tests {
                     { "name": "active_ctrl" },
                     { "name": "client_node" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "name": "pdev",
                         "from": "parent",
@@ -1978,7 +1978,7 @@ mod tests {
                     { "name": "active_ctrl" },
                     { "name": "client_node" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "name": "pdev",
                         "from": "parent",
@@ -2044,7 +2044,7 @@ mod tests {
                     { "name": "ctrl_node" },
                     { "name": "client_node" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "to": "client_node",
@@ -2097,7 +2097,7 @@ mod tests {
                     { "name": "other_node" },
                     { "name": "ctrl_node" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "name": "pdev",
                         "from": "#other_node",
@@ -2145,7 +2145,7 @@ mod tests {
                 "children": [
                     { "name": "ctrl_node" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "to": "#ctrl_node",
@@ -2201,7 +2201,7 @@ mod tests {
                         "compatible": "fuchsia,test-display"
                     }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "#pmic_node",
                         "to": "#dpu_node",
@@ -2275,7 +2275,7 @@ mod tests {
                         "compatible": "fuchsia,test-buttons"
                     }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "#gpio_controller",
                         "to": "#buttons_node",
@@ -2360,7 +2360,7 @@ mod tests {
                         "compatible": "fuchsia,test-display"
                     }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "#pmic_node",
                         "to": "#dpu_node",
@@ -2435,7 +2435,7 @@ mod tests {
                         "compatible": "fuchsia,test-b"
                     }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "#gpio_controller",
                         "to": "#consumer_a",
@@ -2557,7 +2557,7 @@ mod tests {
                         "compatible": "fuchsia,gpio-buttons"
                     }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "service": "fuchsia.hardware.gpio.Service",
                         "name": "power",
@@ -2650,7 +2650,7 @@ mod tests {
             r##"{
                 "name": "test_board",
                 "children": [{ "name": "gpio-buttons" }],
-                "offers": [
+                "offer": [
                     {
                         "from": "#gpio-controller-ff634400",
                         "to": "#gpio-buttons",
@@ -2714,7 +2714,7 @@ mod tests {
                         ]
                     }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "service": "fuchsia.hardware.platform.device.Service",
@@ -2820,7 +2820,7 @@ mod tests {
                         "compatible": "fuchsia,test"
                     }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "service": "fuchsia.hardware.platform.device.Service",
@@ -2943,7 +2943,7 @@ mod tests {
                         "compatible": "fuchsia,test"
                     }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "service": "fuchsia.hardware.platform.device.Service",
@@ -3060,7 +3060,7 @@ mod tests {
                                 "compatible": "fuchsia,test"
                             }}
                         ],
-                        "offers": [
+                        "offer": [
                             {{
                                 "from": "parent",
                                 "service": "fuchsia.hardware.platform.device.Service",
@@ -3115,7 +3115,7 @@ mod tests {
                         "compatible": "fuchsia,test"
                     }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "service": "fuchsia.hardware.platform.device.Service",
@@ -3190,7 +3190,7 @@ mod tests {
                 "children": [
                     { "name": "child_dev" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "service": "fuchsia.hardware.platform.device.Service",
@@ -3251,7 +3251,7 @@ mod tests {
                 "children": [
                     { "name": "child_dev" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "service": "fuchsia.hardware.platform.device.Service",
@@ -3306,7 +3306,7 @@ mod tests {
                 "children": [
                     { "name": "child_dev" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "service": "fuchsia.hardware.platform.device.Service",
@@ -3361,7 +3361,7 @@ mod tests {
                 "children": [
                     { "name": "child_dev" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "service": "fuchsia.hardware.platform.device.Service",
@@ -3416,7 +3416,7 @@ mod tests {
                 "children": [
                     { "name": "child_dev" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "parent",
                         "service": "fuchsia.hardware.platform.device.Service",
@@ -3755,7 +3755,7 @@ mod tests {
                     { "name": "consumer_a" },
                     { "name": "consumer_b" }
                 ],
-                "offers": [
+                "offer": [
                     {
                         "from": "#gpio_only_ctrl",
                         "to": "#consumer_a",

@@ -78,14 +78,6 @@
             },
             "default": []
         },
-        "offers": {
-            "type": "array",
-            "description": "Board manifest: service capability routes, parameters, and pin/channel constraints offered between board nodes and children. (Deprecated: use 'offer')",
-            "items": {
-                "$ref": "#/definitions/BoardOffer"
-            },
-            "default": []
-        },
         "metadata_mappings": {
             "type": "array",
             "description": "Board manifest: rules for aggregating configuration metadata across board children into structured FIDL metadata.",
@@ -273,17 +265,6 @@
             },
             "additionalProperties": false
         },
-        "SdioBind": {
-            "type": "object",
-            "description": "SDIO bus bind rules matching function number.",
-            "properties": {
-                "function": {
-                    "$ref": "#/definitions/RuleValue",
-                    "description": "SDIO Function number (e.g. 1). Matches fuchsia.sdio.FUNCTION."
-                }
-            },
-            "additionalProperties": false
-        },
         "DmlBind": {
             "type": "object",
             "description": "Hardware and service bind rules for non-composite drivers or specific parent nodes of composite drivers.",
@@ -296,21 +277,9 @@
                     "type": "string",
                     "description": "fuchsia.Service match string (e.g. 'fuchsia.hardware.pci.Service')."
                 },
-                "banjo": {
-                    "type": "string",
-                    "description": "Banjo protocol match string (generates 'fuchsia.BIND_PROTOCOL == <banjo>;')."
-                },
-                "transport": {
-                    "type": "string",
-                    "description": "Transport mechanism (e.g. 'Zircon', 'Driver', 'Banjo')."
-                },
                 "compat": {
                     "$ref": "#/definitions/RuleValue",
                     "description": "Devicetree/OpenFirmware compatible string (fuchsia.COMPATIBLE). Supports string, array for 'accept', or {'neq': ...}."
-                },
-                "match_name": {
-                    "type": "boolean",
-                    "description": "If true, automatically generates a 'fuchsia.NAME == <parent_name>' rule matching the parent node's name."
                 },
                 "node_name": {
                     "$ref": "#/definitions/RuleValue",
@@ -324,13 +293,6 @@
                 },
                 "acpi": {
                     "$ref": "#/definitions/AcpiBind"
-                },
-                "sdio": {
-                    "$ref": "#/definitions/SdioBind"
-                },
-                "id": {
-                    "$ref": "#/definitions/RuleValue",
-                    "description": "Device identifier rule (fuchsia.ID)."
                 },
                 "one_of": {
                     "type": "array",
@@ -408,7 +370,7 @@
                         "string",
                         "array"
                     ],
-                    "description": "FIDL or Banjo protocol name, or array of protocol names."
+                    "description": "FIDL protocol name, or array of protocol names."
                 },
                 "name": {
                     "type": "string",
@@ -427,10 +389,6 @@
                 "primary": {
                     "type": "boolean",
                     "description": "Marks this use entry as the primary parent node of a composite driver."
-                },
-                "transport": {
-                    "type": "string",
-                    "description": "Transport mechanism for the service connection (e.g. 'Zircon', 'Driver', 'Banjo')."
                 },
                 "bind": {
                     "$ref": "#/definitions/DmlBind",
@@ -463,7 +421,7 @@
         },
         "CapabilityEntry": {
             "type": "object",
-            "description": "Capability declaration exposed by this driver.",
+            "description": "Capability declaration exposed by this driver, or a driver_config/service constraint schema definition.",
             "properties": {
                 "service": {
                     "type": [
@@ -479,28 +437,30 @@
                     ],
                     "description": "FIDL protocol name or list of protocols."
                 },
-                "metadata": {
-                    "$ref": "#/definitions/DriverMetadataSchemaDef",
-                    "description": "Metadata schema definition for generating C++/Rust types and parsers."
+                "driver_config": {
+                    "type": "string",
+                    "description": "Driver config schema identifier for generating C++/Rust types and parsers (e.g. 'fuchsia.buttons.GpioButtonsMetadata')."
+                },
+                "properties": {
+                    "type": "object",
+                    "description": "Property schema map for a driver_config capability entry."
+                },
+                "constraints": {
+                    "type": "object",
+                    "description": "Constraint schema map for a service capability entry."
+                },
+                "defs": {
+                    "type": "object",
+                    "description": "Reusable nested type definitions referenced by driver_config properties or service constraints."
+                },
+                "required": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "description": "Required property or constraint field names."
                 }
             }
-        },
-        "DriverMetadataSchemaDef": {
-            "type": "object",
-            "description": "Metadata schema definition for generating C++/Rust types and parsers.",
-            "properties": {
-                "id": {
-                    "type": "string",
-                    "description": "Unique metadata identifier string (e.g. 'fuchsia.hardware.gpio.Metadata')."
-                },
-                "schema": {
-                    "type": "object",
-                    "description": "Draft-07 JSON Schema defining the layout, structs, enums, and properties of the metadata."
-                }
-            },
-            "required": [
-                "id"
-            ]
         },
         "ExposeEntry": {
             "type": "object",

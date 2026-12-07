@@ -41,26 +41,6 @@ pub(crate) fn is_init_step_service(s: &str) -> bool {
     s.strip_suffix(".Init").is_some_and(|ns| !ns.is_empty() && !ns.ends_with('.'))
 }
 
-/// Sets `node_name` to the parent's name for `match_name: true` (including in `one_of`
-/// alternatives), rejecting `match_name: false`.
-fn fill_match_name(bind: &mut DmlBind, parent_name: &str) -> Result<(), anyhow::Error> {
-    if bind.match_name == Some(false) {
-        anyhow::bail!("'match_name: false' is not supported; omit 'match_name' instead.");
-    }
-    if bind.match_name == Some(true) && bind.node_name.is_none() {
-        bind.node_name = Some(Value::String(parent_name.to_string()));
-    }
-    for alt in bind.one_of.iter_mut().flatten() {
-        if alt.match_name == Some(false) {
-            anyhow::bail!("'match_name: false' is not supported; omit 'match_name' instead.");
-        }
-        if alt.match_name == Some(true) && alt.node_name.is_none() {
-            alt.node_name = Some(Value::String(parent_name.to_string()));
-        }
-    }
-    Ok(())
-}
-
 pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow::Error> {
     let include_opts =
         IncludeOptions { includeroot: args.includeroot.as_deref(), includepath: &args.includepath };
@@ -68,32 +48,15 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
         load_driver_dml_with_includes(Path::new(&args.input_file), &include_opts)?;
     let driver_name = &driver_dml.name;
 
-    let mut parsed_schemas = parse_driver_schemas(&driver_dml)?;
-
-    // Find legacy schemas for this driver
-    let mut schema_defs = Vec::new();
     for cap_val in &driver_dml.capabilities {
-        let Some(obj) = cap_val.as_object() else {
-            continue;
-        };
-        if !obj.contains_key("metadata") {
-            continue;
-        }
-        let cap: DriverCapability = serde_json::from_value(cap_val.clone()).context(
-            "Failed to deserialize DriverCapability from capability containing metadata",
-        )?;
-        let Some(meta) = cap.constraints else {
-            continue;
-        };
-        if meta.schema.is_some() {
-            schema_defs.push(meta);
+        if cap_val.as_object().is_some_and(|obj| obj.contains_key("metadata")) {
+            anyhow::bail!(
+                "Legacy 'capabilities[].metadata' schema is no longer supported; use a '{{ driver_config: ... }}' capability entry instead."
+            );
         }
     }
-    for schema_def in &schema_defs {
-        let config_id = schema_def.id().unwrap_or("config");
-        let parsed_schema = parse_json_schema(schema_def.schema.as_ref().unwrap(), config_id)?;
-        parsed_schemas.push(parsed_schema);
-    }
+
+    let parsed_schemas = parse_driver_schemas(&driver_dml)?;
 
     if !parsed_schemas.is_empty() {
         let namespace = args.namespace.as_deref().unwrap_or(driver_name);
@@ -179,7 +142,6 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                 .map(|s| s == "optional")
                 .unwrap_or(false);
             let primary = obj.remove("primary").and_then(|v| v.as_bool()).unwrap_or(false);
-            obj.remove("transport");
             let bind_val = obj.remove("bind");
             let parent_val = obj.remove("name");
             if let Some(parent_val) = parent_val {
@@ -200,14 +162,13 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
                         check_no_legacy_pci_fields(v)?;
                     }
 
-                    let mut bind = bind_val
+                    let bind = bind_val
                         .map(|v| serde_json::from_value::<DmlBind>(v))
                         .transpose()
                         .context("Failed to parse 'bind' block in use entry")?;
 
-                    if let Some(b) = &mut bind {
+                    if let Some(b) = &bind {
                         validate_no_shorthand_rules(b)?;
-                        fill_match_name(b, parent_name)?;
                     }
 
                     if primary {
@@ -239,9 +200,9 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
             }
             let is_init_step =
                 obj.get("service").and_then(|v| v.as_str()).is_some_and(is_init_step_service);
-            let has_cml_fields = obj.iter().any(|(k, _)| {
-                !["availability", "bind", "primary", "name", "transport"].contains(&k.as_str())
-            });
+            let has_cml_fields = obj
+                .iter()
+                .any(|(k, _)| !["availability", "bind", "primary", "name"].contains(&k.as_str()));
             if !is_init_step && has_cml_fields && !obj.is_empty() {
                 cleaned_use_entries.push(entry);
             }
@@ -314,13 +275,12 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
         let expose = driver_dml.expose.clone();
         let mut capabilities = driver_dml.capabilities.clone();
 
-        // We need to clean up metadata capability from capabilities before writing to CML
+        // Remove DML-only capability schema entries/fields before writing CML.
         capabilities.retain(|cap| {
             if let Some(obj) = cap.as_object() { !obj.contains_key("driver_config") } else { true }
         });
         for cap in &mut capabilities {
             if let Some(obj) = cap.as_object_mut() {
-                obj.remove("metadata");
                 obj.remove("constraints");
                 obj.remove("properties");
                 obj.remove("defs");
@@ -583,77 +543,6 @@ mod tests {
         assert!(bind_content.contains("primary parent \"tas27xx\""));
         assert!(bind_content.contains("fuchsia.COMPATIBLE == \"ti,tas27xx\";"));
         assert!(!bind_content.contains("fuchsia.BIND_PROTOCOL == ;"));
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn test_banjo_parent_capability() {
-        let temp_dir = std::env::temp_dir().join("test_temp_banjo_capability");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        let dml_content = r#"{
-            name: "sample_driver",
-            use: [
-                {
-                    name: "acpi",
-                    primary: true,
-                    bind: {
-                        banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE",
-                    },
-                },
-                {
-                    name: "test",
-                    availability: "optional",
-                    bind: {
-                        banjo: "fuchsia.test.BIND_PROTOCOL.DEVICE",
-                    },
-                },
-                {
-                    service: "fuchsia.hardware.i2c.Service",
-                    name: "i2c",
-                },
-            ],
-        }"#;
-
-        let dml_path = temp_dir.join("sample.dml");
-        std::fs::write(&dml_path, dml_content).unwrap();
-
-        let bind_path = temp_dir.join("sample.bind");
-        let cml_path = temp_dir.join("sample.cml");
-
-        let args = CompileDriverArgs {
-            input_file: dml_path.to_str().unwrap().to_string(),
-            h_output: None,
-            cc_output: None,
-            rs_output: None,
-            cml_output: Some(cml_path.to_str().unwrap().to_string()),
-            bind_output: Some(bind_path.to_str().unwrap().to_string()),
-            namespace: None,
-            includeroot: None,
-            includepath: vec![],
-            depfile: None,
-        };
-
-        compile_driver(&args, "2026").unwrap();
-
-        let bind_content = std::fs::read_to_string(&bind_path).unwrap();
-        assert!(bind_content.contains(
-            "primary parent \"acpi\" {\n  fuchsia.BIND_PROTOCOL == fuchsia.acpi.BIND_PROTOCOL.DEVICE;\n}"
-        ));
-        assert!(bind_content.contains(
-            "optional parent \"test\" {\n  fuchsia.BIND_PROTOCOL == fuchsia.test.BIND_PROTOCOL.DEVICE;\n}"
-        ));
-        assert!(bind_content.contains(
-            "parent \"i2c\" {\n  fuchsia.Service == \"fuchsia.hardware.i2c.Service\";\n}"
-        ));
-
-        let cml_content = std::fs::read_to_string(&cml_path).unwrap();
-        assert!(!cml_content.contains("fuchsia.acpi.BIND_PROTOCOL"));
-        assert!(!cml_content.contains("fuchsia.test.BIND_PROTOCOL"));
-        assert!(!cml_content.contains("banjo"));
-        assert!(cml_content.contains("fuchsia.hardware.i2c.Service"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -955,103 +844,6 @@ mod tests {
     }
 
     #[test]
-    fn test_compile_driver_match_name() {
-        let temp_dir = std::env::temp_dir().join("test_temp_compile_driver_match_name");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        let dml_content = r#"{
-            name: "sample_match_name",
-            use: [
-                {
-                    service: "fuchsia.hardware.gpio.Service",
-                    name: "mic-mute",
-                    bind: {
-                        match_name: true,
-                    },
-                },
-            ],
-        }"#;
-
-        let dml_path = temp_dir.join("sample.dml");
-        std::fs::write(&dml_path, dml_content).unwrap();
-
-        let bind_path = temp_dir.join("sample.bind");
-
-        let args = CompileDriverArgs {
-            input_file: dml_path.to_str().unwrap().to_string(),
-            h_output: None,
-            cc_output: None,
-            rs_output: None,
-            cml_output: None,
-            bind_output: Some(bind_path.to_str().unwrap().to_string()),
-            namespace: None,
-            includeroot: None,
-            includepath: vec![],
-            depfile: None,
-        };
-
-        compile_driver(&args, "2026").unwrap();
-
-        let bind_content = std::fs::read_to_string(&bind_path).unwrap();
-        assert!(bind_content.contains("parent \"mic-mute\" {\n  fuchsia.Service == \"fuchsia.hardware.gpio.Service\";\n  fuchsia.NAME == \"mic-mute\";\n}"));
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn test_compile_driver_match_name_one_of() {
-        let temp_dir = std::env::temp_dir().join("test_temp_compile_driver_match_name_one_of");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        let dml_content = r#"{
-            name: "sample_match_name_one_of",
-            use: [
-                {
-                    service: "fuchsia.hardware.pwm.Service",
-                    name: "pwm-big-cluster",
-                    bind: {
-                        one_of: [
-                            { match_name: true },
-                            {
-                                rules: {
-                                    "fuchsia.test.PWM_ID": "fuchsia.test.PWM_ID.AO_D",
-                                },
-                            },
-                        ],
-                    },
-                },
-            ],
-        }"#;
-
-        let dml_path = temp_dir.join("sample.dml");
-        std::fs::write(&dml_path, dml_content).unwrap();
-
-        let bind_path = temp_dir.join("sample.bind");
-
-        let args = CompileDriverArgs {
-            input_file: dml_path.to_str().unwrap().to_string(),
-            h_output: None,
-            cc_output: None,
-            rs_output: None,
-            cml_output: None,
-            bind_output: Some(bind_path.to_str().unwrap().to_string()),
-            namespace: None,
-            includeroot: None,
-            includepath: vec![],
-            depfile: None,
-        };
-
-        compile_driver(&args, "2026").unwrap();
-
-        let bind_content = std::fs::read_to_string(&bind_path).unwrap();
-        assert!(bind_content.contains("if fuchsia.NAME == \"pwm-big-cluster\" {\n      true;\n  } else {\n      fuchsia.test.PWM_ID == fuchsia.test.PWM_ID.AO_D;\n  }"));
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
     fn test_compile_driver_acpi_primary() {
         let temp_dir = std::env::temp_dir().join("test_temp_compile_driver_acpi_primary");
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -1111,16 +903,11 @@ mod tests {
             capabilities: [
                 {
                     service: "fuchsia.sample.Service",
-                    metadata: {
-                        id: "fuchsia.sample.Metadata",
-                        schema: {
-                            $schema: "http://json-schema.org/draft-07/schema#",
-                            title: "SampleMetadata",
-                            type: "object",
-                            properties: {
-                                value: { type: "integer", fuchsia_type: "uint32" },
-                            },
-                        },
+                },
+                {
+                    driver_config: "fuchsia.sample.SampleMetadata",
+                    properties: {
+                        value: { type: "uint32" },
                     },
                 },
             ],
@@ -1414,43 +1201,28 @@ mod tests {
     }
 
     #[test]
-    fn test_compile_driver_rejects_match_name_false() {
-        let temp_dir = std::env::temp_dir().join("test_temp_match_name_false");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-
-        let dml_path = temp_dir.join("sample.dml");
-        std::fs::write(
-            &dml_path,
+    fn test_compile_driver_rejects_legacy_metadata_capability() {
+        let err = compile_to_cml(
+            "test_temp_legacy_metadata_capability",
             r#"{
-                name: "sample_match_name_false",
-                use: [
+                name: "legacy_meta",
+                capabilities: [
                     {
-                        service: "fuchsia.hardware.gpio.Service",
-                        name: "gpio-a",
-                        bind: { match_name: false },
+                        service: "fuchsia.sample.Service",
+                        metadata: {
+                            id: "fuchsia.sample.Metadata",
+                            schema: { type: "object", properties: {} },
+                        },
                     },
                 ],
             }"#,
         )
-        .unwrap();
-        let args = CompileDriverArgs {
-            input_file: dml_path.to_str().unwrap().to_string(),
-            h_output: None,
-            cc_output: None,
-            rs_output: None,
-            cml_output: None,
-            bind_output: None,
-            namespace: None,
-            includeroot: None,
-            includepath: vec![],
-            depfile: None,
-        };
-
-        let err = compile_driver(&args, "2026").unwrap_err().to_string();
-        assert!(err.contains("match_name: false"), "Unexpected error: {err}");
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("Legacy 'capabilities[].metadata' schema is no longer supported"),
+            "Unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -1468,10 +1240,10 @@ mod tests {
                     primary: true,
                     bind: {
                         protocol: { neq: "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
-                        sdio: {
-                            function: 1,
+                        rules: {
+                            "fuchsia.sdio.FUNCTION": 1,
+                            "fuchsia.ID": "fuchsia.test.ID.PRIMARY",
                         },
-                        id: "fuchsia.test.ID.PRIMARY",
                     },
                 },
             ],
@@ -1500,8 +1272,8 @@ mod tests {
             "primary parent \"sdio-function-1\" {\n",
             "  fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;\n",
             "  fuchsia.Service == \"fuchsia.hardware.sdio.DriverService\";\n",
-            "  fuchsia.sdio.FUNCTION == 1;\n",
             "  fuchsia.ID == fuchsia.test.ID.PRIMARY;\n",
+            "  fuchsia.sdio.FUNCTION == 1;\n",
             "}\n",
         );
         assert!(bind_content.contains(expected), "Expected:\n{expected}\n\nGot:\n{bind_content}");
@@ -1528,18 +1300,28 @@ mod tests {
             depfile: None,
         };
 
-        for bad_dml in [
-            r#"{ name: "bad", program: { bind: { bogus: 1 } } }"#,
-            r#"{ name: "bad", program: { bind: { pci: { bogus: 1 } } } }"#,
-            r#"{ name: "bad", program: { bind: { sdio: { bogus: 1 } } } }"#,
-            r#"{ name: "bad", use: [ { service: "fuchsia.sample.Service", name: "p", bind: { bogus: 1 } } ] }"#,
+        for (bad_dml, expected_field) in [
+            (r#"{ name: "bad", program: { bind: { bogus: 1 } } }"#, "bogus"),
+            (r#"{ name: "bad", program: { bind: { pci: { bogus: 1 } } } }"#, "bogus"),
+            (
+                r#"{ name: "bad", use: [ { service: "fuchsia.sample.Service", name: "p", bind: { bogus: 1 } } ] }"#,
+                "bogus",
+            ),
+            (
+                r#"{ name: "bad", program: { bind: { banjo: "fuchsia.acpi.BIND_PROTOCOL.DEVICE" } } }"#,
+                "banjo",
+            ),
+            (r#"{ name: "bad", program: { bind: { transport: "Driver" } } }"#, "transport"),
+            (r#"{ name: "bad", program: { bind: { match_name: true } } }"#, "match_name"),
+            (r#"{ name: "bad", program: { bind: { sdio: { function: 1 } } } }"#, "sdio"),
+            (r#"{ name: "bad", program: { bind: { id: 1 } } }"#, "id"),
         ] {
             std::fs::write(&dml_path, bad_dml).unwrap();
             let err = compile_driver(&args, "2026").unwrap_err();
             let err_chain = format!("{err:#}");
             assert!(
-                err_chain.contains("unknown field `bogus`"),
-                "Expected unknown field error for {bad_dml}, got: {err_chain}"
+                err_chain.contains(&format!("unknown field `{expected_field}`")),
+                "Expected unknown field `{expected_field}` error for {bad_dml}, got: {err_chain}"
             );
         }
 
@@ -1721,7 +1503,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let dml_path = temp_dir.join("sample.dml");
-        std::fs::write(&dml_path, r#"{ name: "bad", composite: "foo" }"#).unwrap();
 
         let args = CompileDriverArgs {
             input_file: dml_path.to_str().unwrap().to_string(),
@@ -1736,12 +1517,18 @@ mod tests {
             depfile: None,
         };
 
-        let err = compile_driver(&args, "2026").unwrap_err();
-        let err_chain = format!("{err:#}");
-        assert!(
-            err_chain.contains("unknown field `composite`"),
-            "Expected unknown top-level field error, got: {err_chain}"
-        );
+        for (bad_dml, expected_field) in [
+            (r#"{ name: "bad", composite: "foo" }"#, "composite"),
+            (r#"{ name: "bad", driver_configs: [] }"#, "driver_configs"),
+        ] {
+            std::fs::write(&dml_path, bad_dml).unwrap();
+            let err = compile_driver(&args, "2026").unwrap_err();
+            let err_chain = format!("{err:#}");
+            assert!(
+                err_chain.contains(&format!("unknown field `{expected_field}`")),
+                "Expected unknown top-level field `{expected_field}` error, got: {err_chain}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
@@ -1776,7 +1563,7 @@ mod tests {
             ),
             (
                 r#"{ name: "bad", use: [ { name: "p", primary: true, bind: { rules: { "fuchsia.NAME": "p" } } } ] }"#,
-                "node_name: ... (or match_name: true)",
+                "node_name: ...",
             ),
             (
                 r#"{ name: "bad", use: [ { service: "fuchsia.hardware.gpio.Service", name: "g", bind: { rules: { "fuchsia.COMPATIBLE": "vendor,dev" } } } ] }"#,
@@ -1797,8 +1584,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compile_driver_match_name_shared_trigger_not_folded() {
-        let temp_dir = std::env::temp_dir().join("test_temp_match_name_shared_trigger_not_folded");
+    fn test_compile_driver_node_name_shared_trigger_not_folded() {
+        let temp_dir = std::env::temp_dir().join("test_temp_node_name_shared_trigger_not_folded");
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let dml_path = temp_dir.join("sample.dml");
@@ -1823,8 +1610,8 @@ mod tests {
                         service: "fuchsia.hardware.adc.Service",
                         bind: {
                             one_of: [
-                                { match_name: true, id: 0 },
-                                { match_name: true, id: 1 },
+                                { node_name: "adc-0", rules: { "fuchsia.ID": 0 } },
+                                { node_name: "adc-0", rules: { "fuchsia.ID": 1 } },
                             ],
                         },
                     },
@@ -1860,50 +1647,6 @@ mod tests {
             "}\n",
         );
         assert!(bind_content.contains(expected), "Expected:\n{expected}\n\nGot:\n{bind_content}");
-
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn test_compile_driver_program_bind_unfilled_match_name_not_folded() {
-        let temp_dir = std::env::temp_dir().join("test_temp_unfilled_match_name_not_folded");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let dml_path = temp_dir.join("sample.dml");
-        let bind_path = temp_dir.join("sample.bind");
-        let cml_path = temp_dir.join("sample.cml");
-
-        std::fs::write(
-            &dml_path,
-            r#"{
-                name: "sample",
-                program: {
-                    bind: {
-                        one_of: [
-                            { match_name: true },
-                            { match_name: true },
-                        ],
-                    },
-                },
-            }"#,
-        )
-        .unwrap();
-
-        let args = CompileDriverArgs {
-            input_file: dml_path.to_str().unwrap().to_string(),
-            h_output: None,
-            cc_output: None,
-            rs_output: None,
-            cml_output: Some(cml_path.to_str().unwrap().to_string()),
-            bind_output: Some(bind_path.to_str().unwrap().to_string()),
-            namespace: None,
-            includeroot: None,
-            includepath: vec![],
-            depfile: None,
-        };
-
-        let err = compile_driver(&args, "2026").unwrap_err().to_string();
-        assert!(err.contains("has no single-valued property"), "Unexpected error: {err}");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

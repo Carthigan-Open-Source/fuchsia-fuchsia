@@ -306,8 +306,6 @@ impl ConstantTable {
     /// `.` and does not match a leaf constant, it is checked against known
     /// constant namespaces (excluding bare `"fuchsia"`) to catch typos and
     /// accidental namespace references.
-    ///
-    /// Object entries keyed by `"schema"` are skipped.
     pub fn resolve_value(&self, val: &mut Value) -> Result<(), anyhow::Error> {
         let replacement = match val {
             Value::String(text) => {
@@ -337,10 +335,7 @@ impl ConstantTable {
                 None
             }
             Value::Object(map) => {
-                for (key, value) in map.iter_mut() {
-                    if key == "schema" {
-                        continue;
-                    }
+                for (_, value) in map.iter_mut() {
                     self.resolve_value(value)?;
                 }
                 None
@@ -364,15 +359,13 @@ impl ConstantTable {
         if let Some(program) = obj.get_mut("program") {
             self.resolve_program(program)?;
         }
-        for offer_key in ["offer", "offers"] {
-            if let Some(offers) = obj.get_mut(offer_key).and_then(Value::as_array_mut) {
-                for offer in offers.iter_mut() {
-                    if let Some(offer_map) = offer.as_object_mut() {
-                        for (key, value) in offer_map.iter_mut() {
-                            match key.as_str() {
-                                "name" | "from" | "to" | "service" | "driver_config" => continue,
-                                _ => self.resolve_value(value)?,
-                            }
+        if let Some(offers) = obj.get_mut("offer").and_then(Value::as_array_mut) {
+            for offer in offers.iter_mut() {
+                if let Some(offer_map) = offer.as_object_mut() {
+                    for (key, value) in offer_map.iter_mut() {
+                        match key.as_str() {
+                            "name" | "from" | "to" | "service" | "driver_config" => continue,
+                            _ => self.resolve_value(value)?,
                         }
                     }
                 }
@@ -1697,35 +1690,6 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_value_skips_schema() {
-        let mut table = ConstantTable::default();
-        table
-            .merge_value(
-                &json!({
-                    "VAL": 7,
-                    "ns": { "OK": 1 },
-                }),
-                "test.dml",
-            )
-            .unwrap();
-
-        let mut target = json!({
-            "schema": {
-                "$schema": "http://json-schema.org/draft-07/schema#",
-                "title": "VAL",
-                "description": "ns.UNDEF_IN_SCHEMA",
-            },
-            "actual": "VAL",
-        });
-
-        table.resolve_value(&mut target).unwrap();
-
-        assert_eq!(target["schema"]["title"], json!("VAL"));
-        assert_eq!(target["schema"]["description"], json!("ns.UNDEF_IN_SCHEMA"));
-        assert_eq!(target["actual"], json!(7));
-    }
-
-    #[test]
     fn test_scoped_driver_dml_resolution() {
         let mut table = ConstantTable::default();
         table
@@ -1763,7 +1727,9 @@ mod tests {
                             },
                         },
                         {
-                            "id": "AUDIO",
+                            "rules": {
+                                "fuchsia.ID": "AUDIO",
+                            },
                         },
                     ],
                 },
@@ -1800,7 +1766,7 @@ mod tests {
         // Bind and constraint values are resolved.
         assert_eq!(driver["program"]["bind"]["one_of"][0]["pci"]["vid"], json!(0x1ae0));
         assert_eq!(driver["program"]["bind"]["one_of"][0]["pci"]["did"], json!(1));
-        assert_eq!(driver["program"]["bind"]["one_of"][1]["id"], json!(0x1000b));
+        assert_eq!(driver["program"]["bind"]["one_of"][1]["rules"]["fuchsia.ID"], json!(0x1000b));
         assert_eq!(driver["use"][0]["bind"]["pci"]["vid"], json!(0x1ae0));
         assert_eq!(driver["use"][0]["constraints"]["clock_id"], json!(0x1000b));
 
@@ -1834,7 +1800,7 @@ mod tests {
             "program": {
                 "binary": "nvme",
                 "bind": {
-                    "vid": "AUDIO",
+                    "compat": "COMPAT_STR",
                 },
             },
             "children": [
@@ -1873,21 +1839,14 @@ mod tests {
                     "payload_field": "AUDIO",
                 },
             ],
-            "offers": [
-                {
-                    "name": "nvme",
-                    "to": "nvme",
-                    "constraints": {
-                        "legacy_id": "AUDIO",
-                    },
-                },
-            ],
             "use": [
                 {
                     "name": "nvme",
                     "service": "nvme",
                     "bind": {
-                        "id": "AUDIO",
+                        "rules": {
+                            "fuchsia.ID": "AUDIO",
+                        },
                     },
                     "constraints": {
                         "pin": "nvme",
@@ -1913,13 +1872,11 @@ mod tests {
         assert_eq!(board["offer"][0]["to"], json!("nvme"));
         assert_eq!(board["offer"][0]["service"], json!("nvme"));
         assert_eq!(board["offer"][0]["driver_config"], json!("nvme"));
-        assert_eq!(board["offers"][0]["name"], json!("nvme"));
-        assert_eq!(board["offers"][0]["to"], json!("nvme"));
         assert_eq!(board["use"][0]["name"], json!("nvme"));
         assert_eq!(board["use"][0]["service"], json!("nvme"));
 
         // Data, bind, constraint, and driver_config payload fields are resolved.
-        assert_eq!(board["program"]["bind"]["vid"], json!(0x1000b));
+        assert_eq!(board["program"]["bind"]["compat"], json!("amlogic,g12b-audio"));
         assert_eq!(board["children"][0]["driver_host"], json!("#usb"));
         assert_eq!(board["children"][0]["id"], json!(1));
         assert_eq!(board["children"][0]["compatible"], json!("amlogic,g12b-audio"));
@@ -1927,8 +1884,7 @@ mod tests {
         assert_eq!(board["iommus"][0]["arm_smmu"]["base_address"], json!(0x12340000));
         assert_eq!(board["offer"][0]["constraints"]["clock_id"], json!(0x1000b));
         assert_eq!(board["offer"][0]["payload_field"], json!(0x1000b));
-        assert_eq!(board["offers"][0]["constraints"]["legacy_id"], json!(0x1000b));
-        assert_eq!(board["use"][0]["bind"]["id"], json!(0x1000b));
+        assert_eq!(board["use"][0]["bind"]["rules"]["fuchsia.ID"], json!(0x1000b));
         assert_eq!(board["use"][0]["constraints"]["pin"], json!(1));
 
         // Non-object roots are ignored cleanly.

@@ -25,7 +25,7 @@ of drift and configuration bugs.
 1. **Component Manifests (`.cml`)**: Cleaned and validated component manifests ready for compilation with `cmc`.
 2. **Bind Rules (`.bind`)**: Bind program source code compiled with `bindc` into driver bytecode (`.bindbc`).
 3. **FIDL Board Configurations**: Board topology binaries (`BoardConfig`) for platform bus drivers.
-4. **C++ and Rust Metadata Parsers**: Type-safe parser libraries automatically generated from embedded JSON Schemas.
+4. **C++ and Rust Metadata Parsers**: Type-safe parser libraries automatically generated from declarative `driver_config` and service constraint schemas.
 
 The official schema for DML manifests is checked in at
 [`//src/devices/tools/dmlc/dml.schema.json`](https://cs.opensource.google/fuchsia/fuchsia/+/main:src/devices/tools/dmlc/dml.schema.json).
@@ -145,7 +145,6 @@ The `use` section serves a dual purpose:
 | `name` | string | Name of the parent node in a composite device specification. |
 | `primary` | boolean | Set to `true` on exactly one `use` entry to designate it as the primary parent node. |
 | `availability` | string | `"required"` (default) or `"optional"`. Generates `optional parent "<name>"` in bind rules. |
-| `transport` | string | Service transport: `"Zircon"`, `"Driver"`, or `"Banjo"`. |
 | `bind` | object | Inline bind rules for this parent node (see [Hardware bus blocks](#4-hardware-bus-blocks)). |
 
 #### Special handling for initialization steps
@@ -161,7 +160,7 @@ Services representing platform init steps (such as `fuchsia.gpio.Init` and `fuch
 
 #### Capabilities
 
-Declares capabilities provided by the driver. In addition to standard CML capability types, DML supports **schema-driven metadata definitions**:
+Declares capabilities provided by the driver. In addition to standard CML capability types, DML supports declarative **`driver_config`** and service **`constraints`** schemas:
 
 ```json5
 capabilities: [
@@ -169,37 +168,30 @@ capabilities: [
     service: "fuchsia.hardware.buttons.Service"
   },
   {
-    metadata: {
-      id: "fuchsia.hardware.buttons.Metadata",
-      schema: {
-        title: "ButtonsMetadata",
+    driver_config: "fuchsia.hardware.buttons.ButtonsMetadata",
+    defs: {
+      ButtonItem: {
         type: "object",
-        definitions: {
-          ButtonItem: {
-            type: "object",
-            properties: {
-              type: { type: "integer", fuchsia_type: "uint8" },
-              gpio: { type: "integer", fuchsia_type: "uint32" }
-            },
-            required: [ "type", "gpio" ]
-          }
-        },
         properties: {
-          buttons: {
-            type: "array",
-            items: {
-              "$ref": "#/definitions/ButtonItem"
-            }
-          }
+          type: { type: "uint8" },
+          gpio: { type: "uint32" }
         },
-        required: [ "buttons" ]
+        required: [ "type", "gpio" ]
       }
-    }
+    },
+    properties: {
+      buttons: {
+        type: "vector",
+        element: { ref: "#/defs/ButtonItem" },
+        max_count: "MAX"
+      }
+    },
+    required: [ "buttons" ]
   }
 ]
 ```
 
-When `dmlc compile-driver` is executed with `--h-output`, `--cc-output`, or `--rs-output`, it generates complete C++ and Rust parser code that parses and validates incoming metadata against the schema.
+`driver_config` entries are stripped from the generated `.cml` (and `constraints`/`defs`/`required` fields are stripped from service capabilities). When `dmlc compile-driver` is executed with `--h-output`, `--cc-output`, or `--rs-output`, it generates complete C++ and Rust parser code that parses and validates incoming metadata against the schema.
 
 #### Expose
 
@@ -352,7 +344,7 @@ Define constants in a top-level `constants` object containing integer (including
 
 * **Unprefixed lookup (`"name"` / `"ns.name"`)**: Reference constants directly by their flattened name (such as `"g12b_clk.AUDIO"`, `"pci.VID.INTEL"`, or `"AX88179_PID"`). Matching string values are replaced in place with the constant's typed value (integer, string, or boolean) before the manifest is parsed.
 * **Single-pass resolution**: Resolution runs in a single pass, so a string constant whose value matches another constant name is never re-resolved.
-* **Scoped to data and bind fields**: Constant resolution applies only to data and bind sections (`program.bind`, `use[].bind` / `use[].constraints`, and in board manifests `offer[]` / `offers[]` constraints and driver-config payload fields, `children[]` non-structural fields such as `compatible`/`driver_host`/`id`/`metadata[].data`, and `iommus[]` non-`name` fields). Structural identifiers (including top-level `name`, `composite_name`, `include`, `constants`, `program.binary`, `use[].name`, `use[].service`, `children[].name`/`url`/`metadata[].id`, `offer[].name`/`from`/`to`/`service`/`driver_config`, and JSON `schema` blocks) are never rewritten.
+* **Scoped to data and bind fields**: Constant resolution applies only to data and bind sections (`program.bind`, `use[].bind` / `use[].constraints`, and in board manifests `offer[]` constraints and driver-config payload fields, `children[]` non-structural fields such as `compatible`/`driver_host`/`id`/`metadata[].data`, and `iommus[]` non-`name` fields). Structural identifiers (including top-level `name`, `composite_name`, `include`, `constants`, `program.binary`, `use[].name`, `use[].service`, `children[].name`/`url`/`metadata[].id`, and `offer[].name`/`from`/`to`/`service`/`driver_config`) are never rewritten.
 * **Namespace typo detection**: If an unresolved dotted string matches a known constant namespace (such as `"pci.VID"`) or falls inside a known constant namespace (such as `"pci.VID.GOOGEL"` or `"pci.TYPO.GOOGLE"`), `dmlc` fails with a compile error. Plain non-constant strings (including bare strings matching a top-level namespace name like `"pci"`, or standard `fuchsia.*` protocol and service identifiers) pass through untouched.
 
 #### Board shard merging
@@ -568,42 +560,6 @@ fuchsia.acpi.FIRST_CID == "PNP0C0B";
 fuchsia.acpi.BUS_TYPE == fuchsia.acpi.BUS_TYPE.PCI;
 ```
 
-### 4.5 SDIO bus
-
-SDIO devices match on Function (`function`):
-
-```json5
-program: {
-  bind: {
-    sdio: {
-      function: 1
-    }
-  }
-}
-```
-
-Generated bind rules:
-
-```bind
-fuchsia.sdio.FUNCTION == 1;
-```
-
-### 4.6 Device ID shorthand
-
-* `id`: Emits `fuchsia.ID` (e.g. `id: 1`).
-
-```json5
-bind: {
-  id: 1
-}
-```
-
-Generated bind rules:
-
-```bind
-fuchsia.ID == 1;
-```
-
 ---
 
 ## 5. Composite binding rules & parent matching
@@ -650,9 +606,9 @@ optional parent "mic-mute" {
 
 Note: If a driver is a composite driver, specifying bind rules under `program.bind` is forbidden. Place all bind rules in the corresponding `use` entries instead.
 
-### 5.2 Parent node matching (match_name: true)
+### 5.2 Explicit node name matching (node_name)
 
-When a driver connects to multiple parents of the same service type (e.g. multiple GPIO pins or ADCs), specify `match_name: true` inside the parent's `bind` block. `dmlc` will automatically emit a rule matching the parent's topological node name (`fuchsia.NAME`):
+When a parent must match a specific topological node name (`fuchsia.NAME`), set `node_name` inside the parent's `bind` block:
 
 ```json5
 use: [
@@ -660,7 +616,7 @@ use: [
     service: "fuchsia.hardware.gpio.Service",
     name: "volume-up",
     bind: {
-      match_name: true
+      node_name: "volume-up"
     }
   }
 ]
@@ -672,33 +628,6 @@ Generated bind rules:
 parent "volume-up" {
   fuchsia.Service == "fuchsia.hardware.gpio.Service";
   fuchsia.NAME == "volume-up";
-}
-```
-
-### 5.3 Parent grouping
-
-If multiple `use` entries reference the same parent `name` (for example, one for a Banjo interface and another for a FIDL service or init step), `dmlc` automatically groups them into a single parent specification:
-
-```json5
-use: [
-  {
-    service: "fuchsia.gpio.Init",
-    name: "gpio-init"
-  },
-  {
-    service: "fuchsia.hardware.gpio.Service",
-    name: "gpio-init",
-    availability: "optional"
-  }
-]
-```
-
-Generated bind rules:
-
-```bind
-parent "gpio-init" {
-  fuchsia.Service == "fuchsia.gpio.Init";
-  fuchsia.Service == "fuchsia.hardware.gpio.Service";
 }
 ```
 
@@ -729,7 +658,7 @@ accept fuchsia.pci.DID {
 }
 ```
 
-Works for `protocol`, `compat`, `node_name`, `id`, PCI properties, USB properties, ACPI properties, SDIO properties, and custom `rules`.
+Works for `protocol`, `compat`, `node_name`, PCI properties, USB properties, ACPI properties, and custom `rules`.
 
 ### 6.2 Conditional branching (one_of)
 
@@ -770,15 +699,13 @@ Supported trigger properties in `one_of` include:
 * `node_name` (`fuchsia.NAME`)
 * `acpi.hid` and `acpi.bus_type`
 * `compat` (`fuchsia.COMPATIBLE`)
-* `protocol` / `banjo` (`fuchsia.BIND_PROTOCOL`)
+* `protocol` (`fuchsia.BIND_PROTOCOL`)
 * `service` (`fuchsia.Service`)
 * `pci.vid`, `pci.did`, `pci.class`
 * `usb.vid`, `usb.pid`, `usb.class`
-* `sdio.function`
-* `id` (`fuchsia.ID`)
 * Custom `rules` keys without a first-class shorthand (e.g. `fuchsia.BIND_AUTOBIND`)
 
-When a `one_of` has at least two alternatives (no `!=` and no unfilled `match_name`), every alternative constrains the exact same set of keys (each at most once) using only `==` / `accept`, all alternatives differ in exactly one key `K`, and every non-last alternative whose single-valued trigger is selected branches on `K` (rather than a shared key), `dmlc` folds the alternatives into a single `accept` list alongside the shared conditions instead of an `if`/`else` chain:
+When a `one_of` has at least two alternatives (no `!=`), every alternative constrains the exact same set of keys (each at most once) using only `==` / `accept`, all alternatives differ in exactly one key `K`, and every non-last alternative whose single-valued trigger is selected branches on `K` (rather than a shared key), `dmlc` folds the alternatives into a single `accept` list alongside the shared conditions instead of an `if`/`else` chain:
 
 ```json5
 bind: {
@@ -800,9 +727,9 @@ accept fuchsia.COMPATIBLE {
 
 ### 6.3 Inequality constraints and custom rules
 
-To require that a property does *not* equal one or more values, specify `{ neq: <value> }` or `{ neq: [ <value1>, <value2>, ... ] }` on any first-class bind field (`protocol`, `compat`, `node_name`, `pci.*`, `usb.*`, `acpi.*`, `sdio.*`, `id`) or in `rules`. A non-empty list emits one `!=` constraint per value.
+To require that a property does *not* equal one or more values, specify `{ neq: <value> }` or `{ neq: [ <value1>, <value2>, ... ] }` on any first-class bind field (`protocol`, `compat`, `node_name`, `pci.*`, `usb.*`, `acpi.*`) or in `rules`. A non-empty list emits one `!=` constraint per value.
 
-Note: `rules` is strictly for bind properties that do not have a first-class shorthand. `dmlc` rejects any key in `rules` that has a dedicated shorthand field (for example, `fuchsia.pci.VID` must use `pci: { vid: ... }` and `fuchsia.NAME` must use `node_name` or `match_name`).
+Note: `rules` is strictly for bind properties that do not have a first-class shorthand. `dmlc` rejects any key in `rules` that has a dedicated shorthand field (for example, `fuchsia.pci.VID` must use `pci: { vid: ... }` and `fuchsia.NAME` must use `node_name`).
 
 ```json5
 bind: {
@@ -979,7 +906,7 @@ optional parent "volume-up" {
       name: "volume-up",
       availability: "optional",
       bind: {
-        match_name: true
+        node_name: "volume-up"
       }
     }
   ],
@@ -999,7 +926,7 @@ Notice that:
 
 * `pdev` is explicitly the primary parent.
 * `fuchsia.gpio.Init` generates a `fuchsia.Service == "fuchsia.gpio.Init";` bind rule and is automatically filtered out of the generated CML.
-* `volume-up` with `match_name: true` automatically matches `fuchsia.NAME == "volume-up"`.
+* `volume-up` with `node_name: "volume-up"` matches `fuchsia.NAME == "volume-up"`.
 
 ---
 
