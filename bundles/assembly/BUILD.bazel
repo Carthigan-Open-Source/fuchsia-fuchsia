@@ -3170,10 +3170,10 @@ assembly_input_bundle(
     cache_packages = [
         # test-manager and all of its runners:
         "//bundles/assembly/bazel_inputs/src/sys/test_manager:pkg",
-        "//bundles/assembly/bazel_inputs/src/sys/test_runners/elf:elf-test-runner",
-        "//bundles/assembly/bazel_inputs/src/sys/test_runners/elf:elf-test-ambient-exec-runner",
-        "//bundles/assembly/bazel_inputs/src/sys/test_runners/elf:elf-test-create-raw-processes-runner",
-        "//bundles/assembly/bazel_inputs/src/sys/test_runners/elf:elf-test-create-raw-processes-ambient-exec-runner",
+        "//src/sys/test_runners/elf:elf-test-runner",
+        "//src/sys/test_runners/elf:elf-test-ambient-exec-runner",
+        "//src/sys/test_runners/elf:elf-test-create-raw-processes-runner",
+        "//src/sys/test_runners/elf:elf-test-create-raw-processes-ambient-exec-runner",
         "//bundles/assembly/bazel_inputs/src/sys/test_runners/fuzz:fuzz-test-runner",
         "//bundles/assembly/bazel_inputs/src/sys/test_runners/gtest:gtest-runner",
         "//bundles/assembly/bazel_inputs/src/sys/test_runners/gtest:zxtest-runner",

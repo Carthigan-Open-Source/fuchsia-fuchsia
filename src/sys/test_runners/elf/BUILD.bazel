@@ -7,6 +7,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -72,6 +73,7 @@ rustc_binary(
     srcs = ["src/main.rs"],
     binary_name = "elf_test_runner",
     build_flags = ["//build/config/rust:bootfs"],
+    crate_name = "elf_test_runner",
     edition = "2024",
     deps = [
         ":lib",
@@ -104,6 +106,16 @@ fx_component(
     deps = [":bin_packaged_bin"],
 )
 
+fx_package(
+    name = "elf-test-runner",
+    components = [":elf-test-runner-component"],
+    package_repository_name = "fuchsia.com",
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/sys/test_manager:__pkg__",
+    ],
+)
+
 # Identical to elf-test-runner-component, just with the ambient exec job policy.
 fx_component_manifest(
     name = "elf-test-ambient-exec-runner-component-manifest",
@@ -119,6 +131,16 @@ fx_component(
     name = "elf-test-ambient-exec-runner-component",
     compiled_manifest = ":elf-test-ambient-exec-runner-component-manifest",
     deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "elf-test-ambient-exec-runner",
+    components = [":elf-test-ambient-exec-runner-component"],
+    package_repository_name = "fuchsia.com",
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/sys/test_manager:__pkg__",
+    ],
 )
 
 # Identical to elf-test-runner-component, just with the create raw processes job
@@ -139,6 +161,13 @@ fx_component(
     deps = [":bin_packaged_bin"],
 )
 
+fx_package(
+    name = "elf-test-create-raw-processes-runner",
+    components = [":elf-test-create-raw-processes-runner-component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 # Identical to elf-test-runner-component, just with the create raw processes and
 # ambient exec job policies.
 fx_component_manifest(
@@ -155,4 +184,11 @@ fx_component(
     name = "elf-test-create-raw-processes-ambient-exec-runner-component",
     compiled_manifest = ":elf-test-create-raw-processes-ambient-exec-runner-component-manifest",
     deps = [":bin_packaged_bin"],
+)
+
+fx_package(
+    name = "elf-test-create-raw-processes-ambient-exec-runner",
+    components = [":elf-test-create-raw-processes-ambient-exec-runner-component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )

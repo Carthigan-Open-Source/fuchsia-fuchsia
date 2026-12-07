@@ -2,46 +2,42 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
 # Retained in GN because //src/sys/test_manager:pkg depends on these packages
 # via GN subpackages.
-fuchsia_package("elf-test-runner") {
+bazel_fuchsia_package("elf-test-runner") {
+  bazel_config = "fuchsia_platform"
   visibility = [
     ":*",
-    "//bundles/assembly/*",
     "//src/sys/test_manager:*",
   ]
-  deps = [ ":elf-test-runner-component" ]
 }
 
-fuchsia_package("elf-test-ambient-exec-runner") {
+bazel_fuchsia_package("elf-test-ambient-exec-runner") {
+  bazel_config = "fuchsia_platform"
   visibility = [
     ":*",
-    "//bundles/assembly/*",
     "//src/sys/test_manager:*",
   ]
-  deps = [ ":elf-test-ambient-exec-runner-component" ]
 }
 
-fuchsia_package("elf-test-create-raw-processes-runner") {
+bazel_fuchsia_package("elf-test-create-raw-processes-runner") {
+  bazel_config = "fuchsia_platform"
   visibility = [
     ":*",
-    "//bundles/assembly/*",
     "//sdk/ctf/*",
     "//src/sys/test_manager:*",
   ]
-  deps = [ ":elf-test-create-raw-processes-runner-component" ]
 }
 
-fuchsia_package("elf-test-create-raw-processes-ambient-exec-runner") {
+bazel_fuchsia_package("elf-test-create-raw-processes-ambient-exec-runner") {
+  bazel_config = "fuchsia_platform"
   visibility = [
     ":*",
-    "//bundles/assembly/*",
     "//sdk/ctf/*",
     "//src/sys/test_manager:*",
   ]
-  deps = [ ":elf-test-create-raw-processes-ambient-exec-runner-component" ]
 }
 
 group("tests") {
@@ -110,6 +106,7 @@ rustc_binary("bin") {
   sources = [ "src/main.rs" ]
   output_name = "elf_test_runner"
   configs += [ "//build/config/rust:bootfs" ]
+  output_name = "elf_test_runner"
   edition = "2024"
   deps = [
     ":lib",
