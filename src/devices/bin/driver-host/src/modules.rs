@@ -5,11 +5,12 @@
 use crate::loader::{Library, LoaderService};
 use crate::utils::*;
 use fdf_component::Incoming;
+use fidl_fuchsia_data as fdata;
+use fidl_fuchsia_driver_framework as fidl_fdf;
 use std::collections::BTreeMap;
 use std::ffi::{CString, c_void};
 use std::ptr::NonNull;
 use zx::Status;
-use {fidl_fuchsia_data as fdata, fidl_fuchsia_driver_framework as fidl_fdf};
 
 #[derive(Debug)]
 struct Symbol {
@@ -90,7 +91,7 @@ impl ModulesAndSymbols {
         let mut modules_and_symbols = ModulesAndSymbols::default();
         for (module_name, module) in module_map {
             let module_library = if !module.overrides.is_empty() {
-                LoaderService::install(module.overrides).await.try_load(module.vmo, &None).await?
+                LoaderService::install(module.overrides).await.try_load(module.vmo, &None)?
             } else {
                 LoaderService::try_load(module.vmo, &None).await?
             };
