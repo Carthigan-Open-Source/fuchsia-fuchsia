@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import asyncio
+import functools
 import ipaddress
 import json
 import logging
@@ -57,6 +58,7 @@ class Direction(Enum):
     DEVICE_TO_HOST = 1
     HOST_TO_DEVICE = 2
     LOOPBACK = 3
+    HIGH_BDP = 4
 
     @classmethod
     def from_str(cls, value: str) -> Direction:
@@ -67,6 +69,8 @@ class Direction(Enum):
             return Direction.HOST_TO_DEVICE
         if value == "loopback":
             return Direction.LOOPBACK
+        if value == "high_bdp":
+            return Direction.HIGH_BDP
         raise ValueError(f"Invalid Direction variant string: {value}")
 
     def __str__(self) -> str:
@@ -76,6 +80,8 @@ class Direction(Enum):
             return "recv"
         if self == Direction.LOOPBACK:
             return "loopback"
+        if self == Direction.HIGH_BDP:
+            return "high_bdp"
         raise ValueError("Unknown Direction variant")
 
 
@@ -87,12 +93,14 @@ class Stats:
         netstack3: bool,
         message_size: int,
         flows: int,
+        latency_ms: int | None = None,
     ) -> None:
         self._protocol = protocol
         self._direction = direction
         self._netstack3 = netstack3
         self._message_size = message_size
         self._flows = flows
+        self._latency_ms = latency_ms
         self._throughputs: list[float] = []
         self._packets: int = 0
         self._lost_packets: int = 0
@@ -135,6 +143,8 @@ class Stats:
     def results(self, cpu_percentages: list[float]) -> list[dict[str, Any]]:
         asserts.assert_equal(self._flows, len(self._throughputs))
         label: str = f"{str(self._protocol).upper()}/{self._direction}/{self._message_size}bytes"
+        if self._latency_ms is not None:
+            label += f"/{self._latency_ms}ms"
         if self._flows > 1:
             label += f"/{self._flows}flows"
         results: list[dict[str, Any]] = []
@@ -277,8 +287,28 @@ class NetstackIperfTest(fuchsia_base_test.FuchsiaBaseTest):
 
     async def _run_iperf_client_tests(self) -> None:
         results: list[dict[str, Any]] = []
-        MESSAGE_SIZES = [64, 1024, 1400]
-        if self._direction != Direction.LOOPBACK:
+        MESSAGE_SIZES = (64, 1024, 1400)
+        if self._direction == Direction.LOOPBACK:
+            for message_size in MESSAGE_SIZES:
+                for flows in (1, 2, 4):
+                    results += await self._run_iperf_client_test_case(
+                        self._run_hermetic_tests, message_size, flows
+                    )
+        elif self._direction == Direction.HIGH_BDP:
+            # Benchmark three one-way link latencies:
+            # - 1ms: simulated LAN connection
+            # - 10ms: simulated nearby Internet connection (e.g. same region)
+            # - 100ms: simulated far Internet connection (e.g. different continent)
+            for latency_ms in (1, 10, 100):
+                results += await self._run_iperf_client_test_case(
+                    functools.partial(
+                        self._run_hermetic_tests, latency_ms=latency_ms
+                    ),
+                    1400,
+                    1,
+                    latency_ms=latency_ms,
+                )
+        else:
             server = await self._start_iperf3_server()
             try:
                 for message_size in MESSAGE_SIZES:
@@ -289,12 +319,6 @@ class NetstackIperfTest(fuchsia_base_test.FuchsiaBaseTest):
                 dir = pathlib.Path(self.test_case_path)
                 self._cleanup_iperf_tasks()
                 server.dump_output_to_file(dir / "iperf_server.json")
-        else:
-            for message_size in MESSAGE_SIZES:
-                for flows in [1, 2, 4]:
-                    results += await self._run_iperf_client_test_case(
-                        self._run_loopback_tests, message_size, flows
-                    )
 
         path = os.path.join(
             self.test_case_path, "netstack_iperf_results.fuchsiaperf.json"
@@ -312,10 +336,14 @@ class NetstackIperfTest(fuchsia_base_test.FuchsiaBaseTest):
         test: Callable[[pathlib.Path, int, int], Awaitable[list[str]]],
         message_size: int,
         flows: int,
+        latency_ms: int | None = None,
     ) -> list[dict[str, Any]]:
-        dir = pathlib.Path(self.test_case_path) / (
-            f"{message_size}bytes_{flows}flow" + ("s" if flows > 1 else "")
+        dir_name = f"{message_size}bytes_{flows}flow" + (
+            "s" if flows > 1 else ""
         )
+        if latency_ms is not None:
+            dir_name += f"_{latency_ms}ms"
+        dir = pathlib.Path(self.test_case_path) / dir_name
         os.makedirs(dir)
 
         async with self.dut.tracing.trace_session(
@@ -333,10 +361,15 @@ class NetstackIperfTest(fuchsia_base_test.FuchsiaBaseTest):
             result_files,
             cpu_percentages,
             message_size,
+            latency_ms=latency_ms,
         )
 
-    async def _run_loopback_tests(
-        self, dir: pathlib.Path, message_size: int, flows: int
+    async def _run_hermetic_tests(
+        self,
+        dir: pathlib.Path,
+        message_size: int,
+        flows: int,
+        latency_ms: int | None = None,
     ) -> list[str]:
         test_component_args = [
             "--protocol",
@@ -346,6 +379,8 @@ class NetstackIperfTest(fuchsia_base_test.FuchsiaBaseTest):
             "--flows",
             f"{flows}",
         ]
+        if latency_ms is not None:
+            test_component_args.extend(["--latency-ms", f"{latency_ms}"])
         self.dut.ffx.run_test_component(
             "fuchsia-pkg://fuchsia.com/iperf-benchmark#meta/iperf-benchmark-component.cm",
             ffx_test_args=[
@@ -496,6 +531,7 @@ class NetstackIperfTest(fuchsia_base_test.FuchsiaBaseTest):
         result_files: list[str],
         cpu_percentages: list[float],
         message_size: int,
+        latency_ms: int | None = None,
     ) -> list[dict[str, Any]]:
         flows: int = len(result_files)
         stats: Stats = Stats(
@@ -504,6 +540,7 @@ class NetstackIperfTest(fuchsia_base_test.FuchsiaBaseTest):
             self._netstack3,
             message_size,
             flows,
+            latency_ms=latency_ms,
         )
         for result_file in result_files:
             with open(result_file, "r") as f:

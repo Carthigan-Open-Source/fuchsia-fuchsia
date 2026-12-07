@@ -1,0 +1,6 @@
+fuchsia.netstack.iperf_benchmarks.netstack3: TCP/high_bdp/1400bytes/100ms/CPU
+fuchsia.netstack.iperf_benchmarks.netstack3: TCP/high_bdp/1400bytes/100ms/bits_per_second
+fuchsia.netstack.iperf_benchmarks.netstack3: TCP/high_bdp/1400bytes/10ms/CPU
+fuchsia.netstack.iperf_benchmarks.netstack3: TCP/high_bdp/1400bytes/10ms/bits_per_second
+fuchsia.netstack.iperf_benchmarks.netstack3: TCP/high_bdp/1400bytes/1ms/CPU
+fuchsia.netstack.iperf_benchmarks.netstack3: TCP/high_bdp/1400bytes/1ms/bits_per_second
