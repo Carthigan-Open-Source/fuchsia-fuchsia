@@ -11,6 +11,7 @@ use crate::att::l2cap::{L2CapChannelRx, L2CapChannelTx};
 use crate::att::pdu::{
     ATT_EXCHANGE_MTU_REQ_SIZE, ATT_EXECUTE_WRITE_REQ_SIZE, ATT_FIND_BY_TYPE_VALUE_REQ_HEADER_SIZE,
     ATT_FIND_INFORMATION_REQ_SIZE, ATT_FIND_INFORMATION_RSP_HEADER_SIZE, ATT_HANDLE_VALUE_CFM_SIZE,
+    ATT_HANDLE_VALUE_IND_HEADER_SIZE, ATT_HANDLE_VALUE_NTF_HEADER_SIZE,
     ATT_HANDLES_INFORMATION_SIZE, ATT_HEADER_SIZE, ATT_PREPARE_WRITE_HEADER_SIZE,
     ATT_READ_BLOB_REQ_SIZE, ATT_READ_BY_GROUP_TYPE_REQ_HEADER_SIZE,
     ATT_READ_BY_GROUP_TYPE_RSP_ENTRY_HEADER_SIZE, ATT_READ_BY_TYPE_REQ_HEADER_SIZE,
@@ -21,9 +22,9 @@ use crate::att::router::{BearerRouter, BearerRxHandle, RouteFilter};
 use sapphire_emboss::att::{
     AttErrorRsp, AttExchangeMtuReqWriter, AttExchangeMtuRsp, AttExecuteWriteReqWriter,
     AttFindByTypeValueReqHeaderWriter, AttFindInformationReqWriter, AttFindInformationRspHeader,
-    AttHeader, AttHeaderWriter, AttPrepareWriteHeaderWriter, AttReadBlobReqWriter,
-    AttReadByGroupTypeReqHeaderWriter, AttReadByTypeReqHeaderWriter, AttReadReqWriter,
-    AttWriteCmdWriter,
+    AttHandleValueIndHeader, AttHandleValueNtfHeader, AttHeader, AttHeaderWriter,
+    AttPrepareWriteHeaderWriter, AttReadBlobReqWriter, AttReadByGroupTypeReqHeaderWriter,
+    AttReadByTypeReqHeaderWriter, AttReadReqWriter, AttWriteCmdWriter,
 };
 use sapphire_emboss::{CheckComplete, CheckOk, InfallibleRead};
 
@@ -32,8 +33,7 @@ use core::mem::{MaybeUninit, size_of};
 use sapphire_common::Uuid;
 use sapphire_sync::mutex::raw::RawMutex;
 use thiserror::Error;
-use zerocopy::byteorder::little_endian::U16;
-use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
+use zerocopy::{IntoBytes, TryFromBytes};
 
 pub use crate::att::pdu::{DiscoveredInformation, ReadByGroupTypeResults, ReadByTypeResults};
 
@@ -582,22 +582,21 @@ where
 }
 
 /// An individual unsolicited server event pushed from the remote server endpoint.
-#[derive(TryFromBytes, KnownLayout, Immutable, IntoBytes, Debug, PartialEq, Eq)]
-#[repr(C)]
-pub struct ServerEvent {
-    attribute_handle: U16,
-    value: [u8],
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerEvent<'a> {
+    handle: AttributeHandle,
+    value: &'a [u8],
 }
 
-impl ServerEvent {
+impl<'a> ServerEvent<'a> {
     /// Returns the handle of the attribute whose value was updated.
     pub fn handle(&self) -> AttributeHandle {
-        AttributeHandle::new(self.attribute_handle.get()).expect("valid non-zero handle")
+        self.handle
     }
 
     /// Returns the updated attribute value bytes.
-    pub fn value(&self) -> &[u8] {
-        &self.value
+    pub fn value(&self) -> &'a [u8] {
+        self.value
     }
 }
 
@@ -620,12 +619,16 @@ impl<'a, Tx: L2CapChannelTx, Rx: L2CapChannelRx, Mtx: RawMutex>
 
 impl<Tx: L2CapChannelTx, R: AttReceiver> ServerEventStream<Tx, R> {
     /// Awaits the next server event frame from the network.
+    ///
     /// Acknowledgment PDUs are automatically transmitted down the underlying bearer
-    /// when required by the ATT protocol before returning.
+    /// when required by the ATT protocol before returning. Returns
+    /// `Err(ClientError::InvalidIncomingData)` if the PDU is malformed (for example,
+    /// truncated or carrying a zero attribute handle), without sending a confirmation
+    /// for indications.
     pub async fn next<'a>(
         &mut self,
         buf: &'a mut [MaybeUninit<u8>],
-    ) -> Result<&'a ServerEvent, ClientError> {
+    ) -> Result<ServerEvent<'a>, ClientError> {
         let packet = self.rx_handle.next_packet(buf).await.map_err(|e| match e {
             BearerRecvError::LinkClosed => ClientError::LinkClosed,
             BearerRecvError::BufferTooSmall => {
@@ -641,13 +644,32 @@ impl<Tx: L2CapChannelTx, R: AttReceiver> ServerEventStream<Tx, R> {
             }
         })?;
 
-        let event = ServerEvent::try_ref_from_bytes(&packet.data)
-            .map_err(|_| ClientError::InvalidIncomingData)?;
-
-        let header = AttHeader::new(packet.as_bytes());
+        let bytes = packet.as_bytes();
+        let header = AttHeader::new(bytes);
         match header.attribute_opcode().try_read() {
-            Ok(Opcode::ATT_HANDLE_VALUE_NTF) => Ok(event),
+            Ok(Opcode::ATT_HANDLE_VALUE_NTF) => {
+                let raw_handle = AttHandleValueNtfHeader::new(bytes)
+                    .attribute_handle()
+                    .try_read()
+                    .map_err(|_| ClientError::InvalidIncomingData)?;
+                let handle =
+                    AttributeHandle::new(raw_handle).ok_or(ClientError::InvalidIncomingData)?;
+                let value = bytes
+                    .get(ATT_HANDLE_VALUE_NTF_HEADER_SIZE..)
+                    .ok_or(ClientError::InvalidIncomingData)?;
+                Ok(ServerEvent { handle, value })
+            }
             Ok(Opcode::ATT_HANDLE_VALUE_IND) => {
+                let raw_handle = AttHandleValueIndHeader::new(bytes)
+                    .attribute_handle()
+                    .try_read()
+                    .map_err(|_| ClientError::InvalidIncomingData)?;
+                let handle =
+                    AttributeHandle::new(raw_handle).ok_or(ClientError::InvalidIncomingData)?;
+                let value = bytes
+                    .get(ATT_HANDLE_VALUE_IND_HEADER_SIZE..)
+                    .ok_or(ClientError::InvalidIncomingData)?;
+
                 let mut cfm_buf = [0u8; ATT_HANDLE_VALUE_CFM_SIZE];
                 let _ = AttHeaderWriter::new(&mut cfm_buf)
                     .check_complete()
@@ -661,7 +683,7 @@ impl<Tx: L2CapChannelTx, R: AttReceiver> ServerEventStream<Tx, R> {
                         unreachable!("HandleValueCfm (1 byte) never exceeds minimum ATT MTU")
                     }
                 }
-                Ok(event)
+                Ok(ServerEvent { handle, value })
             }
             _ => Err(ClientError::InvalidIncomingData),
         }
@@ -675,7 +697,6 @@ mod tests {
     use crate::att::l2cap::mock::setup_mock_channel;
     use crate::att::pdu::{
         ATT_ERROR_RSP_SIZE, ATT_EXCHANGE_MTU_RSP_SIZE, ATT_EXECUTE_WRITE_RSP_SIZE,
-        ATT_HANDLE_VALUE_IND_HEADER_SIZE,
     };
     use sapphire_async::executor::BoundedExecutor;
     use sapphire_async::testing::TestExecutor;
@@ -1827,7 +1848,175 @@ mod tests {
             let client_handle = executor.spawn(async move {
                 let mut rx_buf = [MaybeUninit::uninit(); 32];
                 let event = event_stream.next(&mut rx_buf).await.unwrap();
-                assert_eq!(event.handle().get(), 0x1234);
+                assert_eq!(event.handle().value(), 0x1234);
+            });
+
+            executor.run_until_stalled();
+            assert!(server_handle.is_finished());
+            assert!(client_handle.is_finished());
+        });
+    }
+
+    #[test]
+    fn test_server_event_stream_truncated_and_empty_value_notification() {
+        let (app_channel, test_tx, _test_rx) = setup_mock_channel();
+        let router = BearerRouter::<_>::new(app_channel.receiver);
+
+        BoundedExecutor::new(TestExecutor::new(), |executor| {
+            let mut event_stream =
+                ServerEventStream::new(&router, BearerTx::new(app_channel.sender))
+                    .expect("server event stream created");
+
+            let server_handle = executor.spawn(async move {
+                let mut server_tx_bearer = BearerTx::new(test_tx);
+                // Truncated notifications: opcode only, and opcode + 1 byte of handle.
+                for truncated in [&[0x1Bu8][..], &[0x1Bu8, 0x01][..]] {
+                    let tx_packet = Packet::try_ref_from_bytes(truncated).unwrap();
+                    server_tx_bearer.send(tx_packet).await.unwrap();
+                }
+
+                // Valid notification with handle 0x0001 and an empty value.
+                let empty_val_ntf = [0x1Bu8, 0x01, 0x00];
+                let tx_packet = Packet::try_ref_from_bytes(&empty_val_ntf).unwrap();
+                server_tx_bearer.send(tx_packet).await.unwrap();
+            });
+
+            let client_handle = executor.spawn(async move {
+                let mut rx_buf = [MaybeUninit::uninit(); 32];
+                assert_eq!(
+                    event_stream.next(&mut rx_buf).await,
+                    Err(ClientError::InvalidIncomingData)
+                );
+                assert_eq!(
+                    event_stream.next(&mut rx_buf).await,
+                    Err(ClientError::InvalidIncomingData)
+                );
+
+                let event = event_stream.next(&mut rx_buf).await.unwrap();
+                assert_eq!(event.handle(), h(0x0001));
+                assert_eq!(event.value(), &[]);
+            });
+
+            executor.run_until_stalled();
+            assert!(server_handle.is_finished());
+            assert!(client_handle.is_finished());
+        });
+    }
+
+    #[test]
+    fn test_server_event_stream_truncated_indication_rejected_without_confirm() {
+        let (app_channel, test_tx, test_rx) = setup_mock_channel();
+        let router = BearerRouter::<_>::new(app_channel.receiver);
+
+        BoundedExecutor::new(TestExecutor::new(), |executor| {
+            let mut event_stream =
+                ServerEventStream::new(&router, BearerTx::new(app_channel.sender))
+                    .expect("server event stream created");
+
+            let server_handle = executor.spawn(async move {
+                let mut server_tx_bearer = BearerTx::new(test_tx);
+                // Truncated indications: opcode only, and opcode + 1 byte of handle.
+                for truncated in [&[0x1Du8][..], &[0x1Du8, 0x01][..]] {
+                    let tx_packet = Packet::try_ref_from_bytes(truncated).unwrap();
+                    server_tx_bearer.send(tx_packet).await.unwrap();
+                }
+
+                // No ATT_HANDLE_VALUE_CFM should be sent before the client drops its stream.
+                let mut rx_buf = [MaybeUninit::uninit(); 32];
+                let mut server_rx_bearer = BearerRx::new(test_rx);
+                assert!(matches!(
+                    server_rx_bearer.next_packet(&mut rx_buf).await,
+                    Err(BearerRecvError::LinkClosed)
+                ));
+            });
+
+            let client_handle = executor.spawn(async move {
+                let mut rx_buf = [MaybeUninit::uninit(); 32];
+                assert_eq!(
+                    event_stream.next(&mut rx_buf).await,
+                    Err(ClientError::InvalidIncomingData)
+                );
+                assert_eq!(
+                    event_stream.next(&mut rx_buf).await,
+                    Err(ClientError::InvalidIncomingData)
+                );
+            });
+
+            executor.run_until_stalled();
+            assert!(server_handle.is_finished());
+            assert!(client_handle.is_finished());
+        });
+    }
+
+    #[test]
+    fn test_server_event_stream_zero_handle_notification_rejected() {
+        let (app_channel, test_tx, _test_rx) = setup_mock_channel();
+        let router = BearerRouter::<_>::new(app_channel.receiver);
+
+        BoundedExecutor::new(TestExecutor::new(), |executor| {
+            let mut event_stream =
+                ServerEventStream::new(&router, BearerTx::new(app_channel.sender))
+                    .expect("server event stream created");
+
+            let server_handle = executor.spawn(async move {
+                let mut server_tx_bearer = BearerTx::new(test_tx);
+                // ATT_HANDLE_VALUE_NTF (0x1B) with invalid attribute handle 0x0000 and value 0xAA.
+                let invalid_ntf = [0x1Bu8, 0x00, 0x00, 0xAA];
+                let tx_packet = Packet::try_ref_from_bytes(&invalid_ntf).unwrap();
+                server_tx_bearer.send(tx_packet).await.unwrap();
+
+                // Follow up with a valid notification to verify stream recovery.
+                let valid_ntf = [0x1Bu8, 0x34, 0x12, 0xBB];
+                let tx_packet = Packet::try_ref_from_bytes(&valid_ntf).unwrap();
+                server_tx_bearer.send(tx_packet).await.unwrap();
+            });
+
+            let client_handle = executor.spawn(async move {
+                let mut rx_buf = [MaybeUninit::uninit(); 32];
+                let result = event_stream.next(&mut rx_buf).await;
+                assert_eq!(result, Err(ClientError::InvalidIncomingData));
+
+                let event = event_stream.next(&mut rx_buf).await.unwrap();
+                assert_eq!(event.handle(), h(0x1234));
+                assert_eq!(event.value(), &[0xBB]);
+            });
+
+            executor.run_until_stalled();
+            assert!(server_handle.is_finished());
+            assert!(client_handle.is_finished());
+        });
+    }
+
+    #[test]
+    fn test_server_event_stream_zero_handle_indication_rejected_without_confirm() {
+        let (app_channel, test_tx, test_rx) = setup_mock_channel();
+        let router = BearerRouter::<_>::new(app_channel.receiver);
+
+        BoundedExecutor::new(TestExecutor::new(), |executor| {
+            let mut event_stream =
+                ServerEventStream::new(&router, BearerTx::new(app_channel.sender))
+                    .expect("server event stream created");
+
+            let server_handle = executor.spawn(async move {
+                let mut server_tx_bearer = BearerTx::new(test_tx);
+                // ATT_HANDLE_VALUE_IND (0x1D) with invalid attribute handle 0x0000 and value 0xAA.
+                let ind_bytes = [0x1Du8, 0x00, 0x00, 0xAA];
+                let tx_packet = Packet::try_ref_from_bytes(&ind_bytes).unwrap();
+                server_tx_bearer.send(tx_packet).await.unwrap();
+
+                // No ATT_HANDLE_VALUE_CFM should be sent before the client drops its stream.
+                let mut rx_buf = [MaybeUninit::uninit(); 32];
+                let mut server_rx_bearer = BearerRx::new(test_rx);
+                assert!(matches!(
+                    server_rx_bearer.next_packet(&mut rx_buf).await,
+                    Err(BearerRecvError::LinkClosed)
+                ));
+            });
+
+            let client_handle = executor.spawn(async move {
+                let mut rx_buf = [MaybeUninit::uninit(); 32];
+                let result = event_stream.next(&mut rx_buf).await;
+                assert_eq!(result, Err(ClientError::InvalidIncomingData));
             });
 
             executor.run_until_stalled();
