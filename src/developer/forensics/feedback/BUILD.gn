@@ -17,6 +17,37 @@ group("tests") {
 ###############################################################################
 # SOURCES
 ###############################################################################
+source_set("attachment_providers") {
+  sources = [
+    "attachment_providers.cc",
+    "attachment_providers.h",
+  ]
+
+  public_deps = [
+    "attachments",
+    "attachments:disk_backed_system_log",
+    "attachments:file_backed_provider",
+    "attachments:inspect",
+    "attachments:kernel_log",
+    "attachments:previous_boot_inspect",
+    "attachments:process_tree",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/sys/cpp",
+    "//src/developer/forensics/feedback_data:inspect_budget",
+    "//src/developer/forensics/utils/cobalt",
+    "//src/developer/forensics/utils/redact",
+    "//src/lib/backoff",
+    "//src/lib/timekeeper",
+    "//zircon/system/ulib/zx",
+  ]
+
+  deps = [
+    ":constants",
+    "//sdk/lib/syslog/cpp",
+    "//src/developer/forensics/feedback_data:constants",
+  ]
+}
+
 # TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/developer/forensics/crash_reports/info:info, //src/developer/forensics/crash_reports:annotation_map, //src/developer/forensics/crash_reports:constants, //src/developer/forensics/crash_reports:crash_register migrate
 source_set("main") {
   sources = [
@@ -49,8 +80,6 @@ source_set("main_service") {
   sources = [
     "annotation_providers.cc",
     "annotation_providers.h",
-    "attachment_providers.cc",
-    "attachment_providers.h",
     "crash_reports.cc",
     "crash_reports.h",
     "feedback_data.cc",
@@ -62,6 +91,7 @@ source_set("main_service") {
   ]
 
   public_deps = [
+    ":attachment_providers",
     ":config",
     ":constants",
     ":namespace_init",
@@ -96,13 +126,6 @@ source_set("main_service") {
     "//src/developer/forensics/feedback/annotations:target_channel_provider",
     "//src/developer/forensics/feedback/annotations:time_provider",
     "//src/developer/forensics/feedback/annotations:ui_state_provider",
-    "//src/developer/forensics/feedback/attachments",
-    "//src/developer/forensics/feedback/attachments:disk_backed_system_log",
-    "//src/developer/forensics/feedback/attachments:file_backed_provider",
-    "//src/developer/forensics/feedback/attachments:inspect",
-    "//src/developer/forensics/feedback/attachments:kernel_log",
-    "//src/developer/forensics/feedback/attachments:previous_boot_inspect",
-    "//src/developer/forensics/feedback/attachments:process_tree",
     "//src/developer/forensics/feedback_data:constants",
     "//src/developer/forensics/feedback_data:data_provider",
     "//src/developer/forensics/feedback_data:inspect_budget",

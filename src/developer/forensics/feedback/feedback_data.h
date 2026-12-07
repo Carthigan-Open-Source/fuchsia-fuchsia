@@ -53,8 +53,7 @@ class FeedbackData : public fidl::AsyncEventHandler<fuchsia_process_lifecycle::L
  private:
   AttachmentProviders MakeAttachmentProviders(const PersistedLogsConfig& persisted_logs_config,
                                               RedactorBase* redactor,
-                                              const std::set<std::string>& allowlist,
-                                              zx::job root_job);
+                                              std::set<std::string> allowlist, zx::job root_job);
 
   std::shared_ptr<sys::ServiceDirectory> SpawnSystemLogRecorder();
 

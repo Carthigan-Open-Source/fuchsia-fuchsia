@@ -36,10 +36,13 @@ class AttachmentProviders {
                       std::unique_ptr<AttachmentProvider> previous_boot_logs,
                       timekeeper::Clock* clock, RedactorBase* redactor,
                       feedback_data::InspectDataBudget* inspect_data_budget,
-                      const std::set<std::string>& allowlist, cobalt::Logger* cobalt,
-                      zx::job root_job);
+                      std::set<std::string> allowlist, cobalt::Logger* cobalt, zx::job root_job);
 
   AttachmentManager* GetAttachmentManager() { return &attachment_manager_; }
+
+  // Returns the effective attachment allowlist, expanded to include all attachment keys provided
+  // by |previous_boot_logs_| when |feedback_data::kAttachmentLogSystemPrevious| is allowlisted.
+  const std::set<std::string>& Allowlist() const { return allowlist_; }
 
   static std::unique_ptr<backoff::Backoff> AttachmentProviderBackoff();
 
@@ -54,6 +57,7 @@ class AttachmentProviders {
   FileBackedProvider kernel_boot_options_;
   ProcessTree process_tree_;
 
+  std::set<std::string> allowlist_;
   AttachmentManager attachment_manager_;
 };
 
