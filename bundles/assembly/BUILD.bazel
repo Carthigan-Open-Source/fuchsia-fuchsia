@@ -3184,7 +3184,7 @@ assembly_input_bundle(
         "//bundles/assembly/bazel_inputs/src/sys/test_runners/rust:rust-test-next-vdso-runner",
         "//bundles/assembly/bazel_inputs/src/sys/test_runners/rust:rust-test-runner",
         "//bundles/assembly/bazel_inputs/src/sys/test_runners/starnix:starnix-test-runners",
-        "//bundles/assembly/bazel_inputs/src/sys/test_runners/stress_test:stress-test-runner",
+        "//src/sys/test_runners/stress_test:stress-test-runner",
         "//src/connectivity/network/testing/netemul/runner:package",
         # required dependencies of test-manager
         "//src/sys/testing:testing",

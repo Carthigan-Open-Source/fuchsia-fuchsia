@@ -7,6 +7,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -30,6 +31,7 @@ rustc_binary(
         "src/test.rs",
     ],
     binary_name = "stress_test_runner",
+    crate_name = "stress_test_runner",
     edition = "2024",
     tags = ["manual"],
     deps = [
@@ -69,4 +71,12 @@ fx_component(
     name = "stress-test-runner-cmp",
     compiled_manifest = ":manifest",
     deps = [":bin_packaged_bin"],
+)
+
+# Non-testonly because //bundles/assembly:testing_support is non-testonly.
+fx_package(
+    name = "stress-test-runner",
+    components = [":stress-test-runner-cmp"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
