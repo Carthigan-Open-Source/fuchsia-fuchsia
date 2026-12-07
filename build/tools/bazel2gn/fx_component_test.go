@@ -912,7 +912,7 @@ fuchsia_test_package("foo_test_pkg") {
 			name: "fx_cc_shared_library and linkshared fx_cc_binary fx_packaged_binary unwrapping",
 			bazel: `fx_cc_shared_library(
 	name = "default_shlib",
-	deps = [":default_shlib_impl"],
+	implementation_deps = [":default_shlib_impl"],
 )
 
 fx_packaged_binary(
@@ -925,7 +925,7 @@ fx_packaged_binary(
 fx_cc_shared_library(
 	name = "custom_shlib",
 	shared_lib_name = "libcustom_name.so",
-	deps = [":custom_shlib_impl"],
+	implementation_deps = [":custom_shlib_impl"],
 )
 
 fx_packaged_binary(
@@ -937,7 +937,7 @@ fx_packaged_binary(
 
 fx_cc_shared_library(
 	name = "libdot_so.so",
-	deps = [":dot_so_impl"],
+	implementation_deps = [":dot_so_impl"],
 )
 
 fx_packaged_binary(
@@ -950,7 +950,7 @@ fx_packaged_binary(
 # @bazel2gn:raw_attribute:output_name = "raw_shlib"
 fx_cc_shared_library(
 	name = "raw_out_shlib",
-	deps = [":raw_shlib_impl"],
+	implementation_deps = [":raw_shlib_impl"],
 )
 
 fx_packaged_binary(

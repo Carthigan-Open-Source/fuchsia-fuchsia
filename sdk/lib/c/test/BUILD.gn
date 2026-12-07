@@ -499,26 +499,22 @@ cc_test_executable("gwp-asan-test") {
   }
 }
 if (current_cpu == "arm64") {
-  source_set("xom-test-lib_lib") {
-    testonly = true
-    sources = [ "xom-test-lib.c" ]
-  }
-}
-if (current_cpu == "arm64") {
   shared_library("xom-test-lib") {
     testonly = true
+    sources = [ "xom-test-lib.c" ]
     configs += [ ":execute-only" ]
-    deps = [ ":xom-test-lib_lib" ]
   }
 }
 if (current_cpu == "arm64") {
   cc_test_executable("ldso-xom-test") {
     sources = [ "ldso-xom-test.c" ]
     configs += [ ":execute-only" ]
-    deps = [ "//zircon/system/ulib/zxtest:zxtest-streams" ]
+    deps = [
+      ":xom-test-lib",
+      "//zircon/system/ulib/zxtest:zxtest-streams",
+    ]
     testonly = true
     emit_tool_path = false
-    deps += [ ":xom-test-lib" ]
   }
 }
 

@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
@@ -32,8 +31,8 @@ cml_shard(
     ],
 )
 
-fx_cc_library(
-    name = "fake_clock_sources",
+fx_cc_shared_library(
+    name = "lib_shlib",
     testonly = True,
     srcs = ["fake_clock.cc"],
     implementation_deps = [
@@ -42,47 +41,35 @@ fx_cc_library(
         "//src/lib/fake-clock/fidl:fidl_cpp",
         "//src/lib/fake-clock/named-timer:named-timer-headers",
     ],
-    alwayslink = True,
+    # Defined above the BAZEL2GN SENTINEL in BUILD.gn (-Clink-args=--no-as-needed for GN Rust callers).
+    public_configs = ["//src/lib/fake-clock/lib:rust-link-fake-time"],
+    shared_lib_name = "libfake_clock.so",
+    # Explicit for bazel2gn (GN targets default to public).
+    visibility = ["//visibility:private"],
 )
 
-# Builds shared library with varying configurations.
-#
-# Args:
-#   output_name: (string) Same as in regular shared_library_targets.
-#   public_configs: list(label) Same as in regular shared_library targets.
-fx_cc_shared_library(
+# Public wrapper around `:lib_shlib` that propagates `--no-as-needed` `linkopts`
+# to dependents (`fx_cc_shared_library()` applies `user_link_flags` only when
+# linking the `.so` itself). This keeps `libfake_clock.so` in `DT_NEEDED` so its
+# `zx_*` overrides are loaded even when a binary does not reference any symbol
+# from it directly (the Bazel equivalent of GN's `rust-link-fake-time`
+# `public_configs`). In `BUILD.gn`, `group("lib")` above the sentinel forwards
+# to `:lib_shlib`.
+# @bazel2gn:skip
+fx_cc_library(
     name = "lib",
     testonly = True,
-    # Defined above the BAZEL2GN SENTINEL in BUILD.gn (-Clink-args=--no-as-needed for GN Rust callers).
-    gn_public_configs = ["//src/lib/fake-clock/lib:rust-link-fake-time"],
-    shared_lib_name = "libfake_clock.so",
-    visibility = ["//:__subpackages__"],
-    deps = [":fake_clock_sources"],
-)
-
-# Wrap `:lib` in `cc_import()` to expose `CcInfo` for C++ binary `deps`.
-#
-# `linkopts` keeps libfake_clock.so in DT_NEEDED so that its `zx_*` overrides
-# are loaded. Binaries often reference no symbol from it directly (their `zx_*`
-# calls happen in other shared libraries, or bind to libzircon.so first), so
-# `--as-needed` would otherwise drop it. This is the Bazel equivalent of the GN
-# `rust-link-fake-time*` configs.
-# @bazel2gn:skip
-cc_import(
-    name = "lib_import",
-    testonly = True,
-    interface_library = ":lib",
     linkopts = [
         "-Wl,--push-state,--no-as-needed",
         "-lfake_clock",
         "-Wl,--pop-state",
     ],
-    system_provided = True,
     visibility = ["//:__subpackages__"],
+    deps = [":lib_shlib"],
 )
 
-fx_cc_library(
-    name = "fake_clock_with_utc_sources",
+fx_cc_shared_library(
+    name = "lib_with_utc_shlib",
     testonly = True,
     srcs = ["fake_clock.cc"],
     # Permits the library to return the real UTC clock.
@@ -93,53 +80,42 @@ fx_cc_library(
         "//src/lib/fake-clock/fidl:fidl_cpp",
         "//src/lib/fake-clock/named-timer:named-timer-headers",
     ],
-    alwayslink = True,
+    # Defined above the BAZEL2GN SENTINEL in BUILD.gn (-Clink-args=--no-as-needed for GN Rust callers).
+    public_configs = ["//src/lib/fake-clock/lib:rust-link-fake-time-with-utc"],
+    shared_lib_name = "libfake_clock_with_utc.so",
+    # Explicit for bazel2gn (GN targets default to public).
+    visibility = ["//visibility:private"],
 )
 
-fx_cc_shared_library(
+# Public wrapper around `:lib_with_utc_shlib` that propagates `--no-as-needed`
+# `linkopts` to dependents (`fx_cc_shared_library()` applies `user_link_flags`
+# only when linking the `.so` itself). This keeps `libfake_clock_with_utc.so` in
+# `DT_NEEDED` so its `zx_*` overrides are loaded even when a binary does not
+# reference any symbol from it directly (the Bazel equivalent of GN's
+# `rust-link-fake-time-with-utc` `public_configs`). In `BUILD.gn`,
+# `group("lib_with_utc")` above the sentinel forwards to `:lib_with_utc_shlib`.
+# @bazel2gn:skip
+fx_cc_library(
     name = "lib_with_utc",
     testonly = True,
-    # Defined above the BAZEL2GN SENTINEL in BUILD.gn (-Clink-args=--no-as-needed for GN Rust callers).
-    gn_public_configs = ["//src/lib/fake-clock/lib:rust-link-fake-time-with-utc"],
-    shared_lib_name = "libfake_clock_with_utc.so",
-    visibility = [
-        "//src/power/battery-manager:__pkg__",
-        "//src/power/system-activity-governor:__pkg__",
-    ],
-    deps = [":fake_clock_with_utc_sources"],
-)
-
-# Wrap `:lib_with_utc` in `cc_import()` to expose `CcInfo` for C++ binary `deps`.
-#
-# `linkopts` keeps libfake_clock_with_utc.so in DT_NEEDED so that its `zx_*`
-# overrides are loaded. Binaries often reference no symbol from it directly
-# (their `zx_*` calls happen in other shared libraries, or bind to libzircon.so
-# first), so `--as-needed` would otherwise drop it. This is the Bazel equivalent
-# of the GN `rust-link-fake-time*` configs.
-# @bazel2gn:skip
-cc_import(
-    name = "lib_with_utc_import",
-    testonly = True,
-    interface_library = ":lib_with_utc",
     linkopts = [
         "-Wl,--push-state,--no-as-needed",
         "-lfake_clock_with_utc",
         "-Wl,--pop-state",
     ],
-    system_provided = True,
+    visibility = [
+        "//src/power/battery-manager:__pkg__",
+        "//src/power/system-activity-governor:__pkg__",
+    ],
+    deps = [":lib_with_utc_shlib"],
 )
 
 fx_cc_test_binary(
     name = "test_bin",
     srcs = ["fake_clock_test.cc"],
-    # Propagate `:lib`'s runtime shared library runfiles to `fx_packaged_binary`.
-    # @bazel2gn:skip
-    data = [":lib"],
     gn_output_name = "fake_clock_lib_test",
     deps = [
-        # `fx_cc_test_binary(deps)` requires `CcInfo` from the `cc_import()` wrapper,
-        # whereas GN `cc_test_executable` depends on `shared_library("lib")` directly.
-        ":lib_import",  # @bazel2gn:path_overwrite::lib
+        ":lib",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/sys/cpp",
@@ -161,13 +137,8 @@ fx_cc_binary(
     name = "death_bin",
     testonly = True,
     srcs = ["death_main.cc"],
-    # Propagate `:lib`'s runtime shared library runfiles to `fx_packaged_binary`.
-    # @bazel2gn:skip
-    data = [":lib"],
     deps = [
-        # `fx_cc_binary(deps)` requires `CcInfo` from the `cc_import()` wrapper,
-        # whereas GN `executable` depends on `shared_library("lib")` directly.
-        ":lib_import",  # @bazel2gn:path_overwrite::lib
+        ":lib",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/sys/cpp",
@@ -205,14 +176,9 @@ fx_component(
 fx_cc_test_binary(
     name = "death_test_bin",
     srcs = ["fake_clock_death_test.cc"],
-    # Propagate `:lib_with_utc`'s runtime shared library runfiles to `fx_packaged_binary`.
-    # @bazel2gn:skip
-    data = [":lib_with_utc"],
     gn_output_name = "fake_clock_lib_death_test",
     deps = [
-        # `fx_cc_test_binary(deps)` requires `CcInfo` from the `cc_import()` wrapper,
-        # whereas GN `cc_test_executable` depends on `shared_library("lib_with_utc")` directly.
-        ":lib_with_utc_import",  # @bazel2gn:path_overwrite::lib_with_utc
+        ":lib_with_utc",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/sys/cpp",
@@ -233,14 +199,9 @@ fx_packaged_binary(
 fx_cc_test_binary(
     name = "nodeath_test_bin",
     srcs = ["fake_clock_nodeath_test.cc"],
-    # Propagate `:lib_with_utc`'s runtime shared library runfiles to `fx_packaged_binary`.
-    # @bazel2gn:skip
-    data = [":lib_with_utc"],
     gn_output_name = "fake_clock_lib_nodeath_test",
     deps = [
-        # `fx_cc_test_binary(deps)` requires `CcInfo` from the `cc_import()` wrapper,
-        # whereas GN `cc_test_executable` depends on `shared_library("lib_with_utc")` directly.
-        ":lib_with_utc_import",  # @bazel2gn:path_overwrite::lib_with_utc
+        ":lib_with_utc",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/sys/cpp",

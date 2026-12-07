@@ -46,8 +46,8 @@ fidl("fidl") {
 rustc_library("named-timer") {
   sources = [ "src/lib.rs" ]
   crate_name = "named_timer"
-  non_rust_deps = [ ":named_timer_noop_lib" ]
   edition = "2024"
+  link_deps = [ ":named_timer_noop_lib" ]
   visibility = [
     ":*",
     "//src/connectivity/policy/reachability/*",
@@ -70,30 +70,22 @@ source_set("named-timer-headers") {
   ]
 }
 
-source_set("named_timer_noop_sources") {
+shared_library("named_timer_noop_lib") {
   sources = [ "noop_timer.cc" ]
   deps = [ ":named-timer-headers" ]
   visibility = [ ":*" ]
-}
-
-shared_library("named_timer_noop_lib") {
-  visibility = [ ":*" ]
-  deps = [
-    ":named-timer-headers",
-    ":named_timer_noop_sources",
-  ]
 }
 if (is_fuchsia) {
   rustc_test("named-timer_test") {
     sources = [ "src/lib.rs" ]
     edition = "2024"
+    link_deps = [ ":named_timer_noop_lib" ]
     deps = [
              ":fidl_rust",
              "//sdk/rust/zx",
              "//src/lib/fuchsia-async",
            ] + [ "//third_party/rust_crates:futures" ]
     output_name = "named_timer_lib_test"
-    non_rust_deps = [ ":named_timer_noop_lib" ]
     visibility = [ ":*" ]
   }
 }

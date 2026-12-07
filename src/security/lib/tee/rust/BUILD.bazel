@@ -23,7 +23,7 @@ rustc_library(
     ],
     edition = "2024",
     link_deps = [
-        "//src/security/lib/tee/tee-client-api:tee-client-api-import",  # @bazel2gn:path_overwrite://src/security/lib/tee/tee-client-api
+        "//src/security/lib/tee/tee-client-api",
     ],
     visibility = [
         "//src/security/bin/kms:__pkg__",

@@ -25,24 +25,22 @@ load(
 )
 load(":shared_library_name.bzl", "get_shared_library_name_and_soname")
 
+# Do not add new packages to this list; use `fx_cc_shared_library()` or
+# `fx_cc_shared_library_no_import()` instead.
 visibility([
     "//build/bazel/rules/build_flags/tests/cc/...",
     "//build/bazel/rules/cc/tests/...",
+    # TODO(https://fxbug.dev/590592070): Migrate these callers to
+    # `fx_cc_shared_library()` or `fx_cc_shared_library_no_import()`.
     "//build/bazel/rules/idk/...",
     "//build/bazel/rules/packages/tests/...",
     "//build/bazel/rules/rust/tests/...",
-    # TODO(https://fxbug.dev/590592070): Remove once
-    # `//build/bazel/rules/cc:fx_cc_shared_library.bzl` points to
-    # `private/fx_cc_shared_library.bzl`.
-    "//build/bazel/rules/cc",
 ])
 
 def _fx_cc_shared_library_only_impl(
         name,
         visibility,
         shared_lib_name,
-        gn_public_configs,  # buildifier: disable=unused-variable - For GN conversion only.
-        gn_public_deps,  # buildifier: disable=unused-variable - For GN conversion only.
         build_flags,
         disable_build_flags,
         disable_instrumentation,
@@ -165,28 +163,6 @@ fx_cc_shared_library_only = macro(
             """,
             default = "",
             configurable = False,
-        ),
-        # TODO(https://fxbug.dev/590592070): Remove `gn_public_configs` and
-        # `gn_public_deps` once `fx_cc_shared_library.bzl` points to
-        # `private/fx_cc_shared_library.bzl`.
-        "gn_public_configs": attr.string_list(
-            doc = """Unused in Bazel, for GN conversion only.
-
-            Converted to GN `public_configs` of the `shared_library()`.
-            """,
-            default = [],
-        ),
-        "gn_public_deps": attr.string_list(
-            doc = """Unused in Bazel, for GN conversion only.
-
-            Converted to GN `public_deps` of the `shared_library()`, for
-            example to forward a headers target to GN dependents, which
-            include the library's headers through their dependency on the GN
-            `shared_library()`. Bazel dependents of a `cc_shared_library()`
-            can't get headers from it, and must depend on the headers
-            themselves.
-            """,
-            default = [],
         ),
     } | CC_INSTRUMENTATION_ATTRS | BUILD_FLAGS_CC_MACRO_ATTRS | TRANSITIVE_FEATURES_ATTRS,
 )

@@ -278,6 +278,48 @@ static_library("lib_public_hdr") {
 }`,
 		},
 		{
+			name: "consumed by fx_cc_shared_library srcs and hdrs",
+			bazel: `copy_file(
+	name = "copy_config",
+	src = "config.h.fuchsia",
+	out = "config.h",
+)
+
+fx_cc_shared_library(
+	name = "shlib",
+	srcs = [
+		"shlib.cc",
+		":copy_config",
+	],
+	hdrs = [":copy_config"],
+	implementation_deps = ["//sdk/lib/fit"],
+)`,
+			wantGN: `copy("copy_config") {
+	sources = [
+		"config.h.fuchsia",
+	]
+	outputs = [
+		"$target_gen_dir/config.h",
+	]
+}
+shared_library("shlib") {
+	sources = [
+		"shlib.cc",
+		"$target_gen_dir/config.h",
+	]
+	public = [
+		"$target_gen_dir/config.h",
+	]
+	deps = [
+		"//sdk/lib/fit",
+		":copy_config",
+	]
+	public_deps = [
+		":copy_config",
+	]
+}`,
+		},
+		{
 			name: "same-name source file is not treated as self-reference",
 			bazel: `copy_file(
 	name = "futility_cmds.c",

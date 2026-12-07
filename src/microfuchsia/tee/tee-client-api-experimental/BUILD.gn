@@ -36,7 +36,7 @@ library_headers("tee-client-api-headers") {
   visibility = [ ":*" ]
 }
 if (is_fuchsia) {
-  source_set("tee-client-api-experimental-impl") {
+  shared_library("tee-client-api-experimental") {
     sources = [ "tee-client-api-experimental.cc" ]
     deps = [
       "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
@@ -48,18 +48,11 @@ if (is_fuchsia) {
       "//src/lib/fxl",
       "//zircon/system/ulib/zx",
     ]
-    visibility = [ ":*" ]
-    public_deps = [ ":tee-client-api-headers" ]
-  }
-}
-if (is_fuchsia) {
-  shared_library("tee-client-api-experimental") {
-    public_deps = [ ":tee-client-api-headers" ]
     visibility = [
       ":*",
       "//src/tee/tee-client-api-experimental:*",
       "//vendor/third_party/*",
     ]
-    deps = [ ":tee-client-api-experimental-impl" ]
+    public_deps = [ ":tee-client-api-headers" ]
   }
 }

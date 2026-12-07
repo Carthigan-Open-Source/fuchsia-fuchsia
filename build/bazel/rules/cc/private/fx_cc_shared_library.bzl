@@ -24,14 +24,7 @@ load(
 load(":fx_cc_shared_library_only.bzl", "fx_cc_shared_library_only")
 load(":shared_library_name.bzl", "get_shared_library_name_and_soname")
 
-visibility([
-    "//build/bazel/rules/cc",
-    # TODO(https://fxbug.dev/590592070): Switch tests to load
-    # `//build/bazel/rules/cc:fx_cc_shared_library.bzl` and restrict this file
-    # to `["//build/bazel/rules/cc"]` once external callers migrate.
-    "//build/bazel/rules/build_flags/tests/cc/...",
-    "//build/bazel/rules/cc/tests/...",
-])
+visibility(["//build/bazel/rules/cc"])
 
 def _fx_cc_shared_library_common_impl(
         *,

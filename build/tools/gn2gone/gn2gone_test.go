@@ -1539,9 +1539,9 @@ rustc_library(
 
 fx_cc_shared_library(
     name = "y_so",
-    gn_public_configs = [":cfg"],
-    gn_public_deps = [":y_headers"],
-    deps = [":y_lib"],
+    srcs = ["y.cc"],
+    configs = [":cfg"],
+    public_configs = [":pub_cfg"],
 )
 `,
 		"lib/BUILD.gn": `group("tests") {
@@ -1651,7 +1651,7 @@ rustc_library(
 
 fx_cc_shared_library(
     name = "y_so",
-    deps = [":y_lib"],
+    srcs = ["y.cc"],
 )
 `
 	if diff := cmp.Diff(wantBazel, string(gotBazel)); diff != "" {

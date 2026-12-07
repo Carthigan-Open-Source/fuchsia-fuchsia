@@ -33,17 +33,12 @@ group("tests") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 if (is_fuchsia) {
-  source_set("elf-search-wrapper-lib") {
+  shared_library("elf-search-wrapper") {
     sources = [
       "src/wrapper.cc",
       "src/wrapper.h",
     ]
-    public_deps = [ "//src/lib/elf-search" ]
-  }
-}
-if (is_fuchsia) {
-  shared_library("elf-search-wrapper") {
-    deps = [ ":elf-search-wrapper-lib" ]
+    deps = [ "//src/lib/elf-search" ]
   }
 }
 if (is_fuchsia) {

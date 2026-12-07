@@ -10,6 +10,10 @@ load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load(
+    "//build/bazel/rules/cc:fx_cc_shared_library.bzl",
+    "fx_cc_shared_library",
+)
+load(
     "//build/bazel/rules/cc:fx_cc_shared_library_no_import.bzl",
     "fx_cc_shared_library_no_import",
 )
@@ -17,10 +21,6 @@ load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
 load(
     "//build/bazel/rules/cc/private:built_cc_shared_library_import.bzl",
     "built_cc_shared_library_import",
-)
-load(
-    "//build/bazel/rules/cc/private:fx_cc_shared_library.bzl",
-    "fx_cc_shared_library",
 )
 load(
     "//build/bazel/rules/cc/private:fx_cc_shared_library_only.bzl",

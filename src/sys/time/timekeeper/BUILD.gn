@@ -284,8 +284,8 @@ rustc_binary("bin_with_fake_time") {
     "src/time_source_manager.rs",
   ]
   output_name = "timekeeper_fake_time"
-  non_rust_deps = [ "//src/lib/fake-clock/lib" ]
   edition = "2024"
+  link_deps = [ "//src/lib/fake-clock/lib" ]
   proc_macro_deps = [ "//third_party/rust_crates:async-trait" ]
   visibility = [
     ":*",

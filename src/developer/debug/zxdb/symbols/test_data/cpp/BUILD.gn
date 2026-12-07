@@ -36,7 +36,7 @@ assert(current_toolchain == "${default_toolchain}-shared")
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
-source_set("zxdb_symbol_test_lib") {
+shared_library("zxdb_symbol_test") {
   sources = [
     "line_lookup_symbol_test.cc",
     "type_test.cc",
@@ -44,13 +44,9 @@ source_set("zxdb_symbol_test_lib") {
     "zxdb_symbol_test.h",
     "zxdb_symbol_test2.cc",
   ]
-}
-
-shared_library("zxdb_symbol_test") {
   visibility = [
     ":*",
     "//src/developer/debug/zxdb/client:*",
     "//src/developer/debug/zxdb/symbols:*",
   ]
-  deps = [ ":zxdb_symbol_test_lib" ]
 }

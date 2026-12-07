@@ -61,42 +61,25 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_test_binary(
     name = "test_component_${N}_bin",
     srcs = ["main.cc"],
-    # In Bazel, cc_binary links fx_cc_shared_library targets via dynamic_deps;
-    # GN depends on the ../../dylibs group via deps instead.
-    # TODO(https://fxbug.dev/570694755): Support dynamic_deps on fx_cc_test_binary in bazel2gn.
-    # @bazel2gn:skip
-    dynamic_deps = [
-        "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_1",
-        "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_2",
-        "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_3",
-        "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_4",
-        "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_5",
-    ],
     gn_output_name = "test_component_${N}",
     deps = [
         "//examples/components/routing/fidl:echo_cpp",
         "//sdk/lib/component/incoming/cpp",
-        # In Bazel, fx_cc_library targets provide the headers for dynamic_deps;
-        # GN gets these via ../../dylibs.
-        # TODO(https://fxbug.dev/570694755): Propagate CcInfo from fx_cc_shared_library.
+        # GN depends on ../../dylibs via raw_attribute above.
         # @bazel2gn:skip
-        "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_1:lib",
-        # In Bazel, fx_cc_library provides headers for test_library_2; GN uses ../../dylibs.
-        # TODO(https://fxbug.dev/570694755): Propagate CcInfo from fx_cc_shared_library.
+        "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_1",
+        # GN depends on ../../dylibs via raw_attribute above.
         # @bazel2gn:skip
-        "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_2:test_library_2_lib",
-        # In Bazel, fx_cc_library provides headers for test_library_3; GN uses ../../dylibs.
-        # TODO(https://fxbug.dev/570694755): Propagate CcInfo from fx_cc_shared_library.
+        "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_2",
+        # GN depends on ../../dylibs via raw_attribute above.
         # @bazel2gn:skip
-        "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_3:lib",
-        # In Bazel, fx_cc_library provides headers for test_library_4; GN uses ../../dylibs.
-        # TODO(https://fxbug.dev/570694755): Propagate CcInfo from fx_cc_shared_library.
+        "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_3",
+        # GN depends on ../../dylibs via raw_attribute above.
         # @bazel2gn:skip
-        "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_4:lib",
-        # In Bazel, fx_cc_library provides headers for test_library_5; GN uses ../../dylibs.
-        # TODO(https://fxbug.dev/570694755): Propagate CcInfo from fx_cc_shared_library.
+        "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_4",
+        # GN depends on ../../dylibs via raw_attribute above.
         # @bazel2gn:skip
-        "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_5:test_library_5_lib",
+        "//src/sys/component_manager/tests/bootfs_launching_benchmark/test_data/dylibs/test_library_5",
     ],
 )
 

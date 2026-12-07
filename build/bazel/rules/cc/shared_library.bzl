@@ -24,7 +24,6 @@ visibility([
     "//sdk/lib/c/...",
     "//sdk/lib/ld/...",
     "//src/devices/lib/driver/...",
-    "//src/lib/trace/rust/...",
     "//src/microfuchsia/tee/...",
     "//src/zircon/lib/zircon/...",
     "//third_party/boringssl/...",

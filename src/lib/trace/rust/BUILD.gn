@@ -113,7 +113,12 @@ group("tests") {
 bazel_shared_library("rust-trace-provider") {
   visibility = [ ":*" ]
   bazel_target = ":rust-trace-provider_gn_outputs"
-  deps = [ ":rust-trace-provider-cpp" ]
+  sources = [ "trace-provider/trace_provider.cc" ]
+  deps = [
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//zircon/system/ulib/trace-provider",
+  ]
 
   # Runtime dependencies of the Bazel-built shared library (matching its
   # DT_NEEDED entries, since bazel_shared_library_import() ignores `deps`).
@@ -186,16 +191,6 @@ rustc_library("trace") {
     "//third_party/rust_crates:pin-project",
     "//third_party/rust_crates:rand",
   ]
-}
-
-source_set("rust-trace-provider-cpp") {
-  sources = [ "trace-provider/trace_provider.cc" ]
-  deps = [
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/async-loop:async-loop-default",
-    "//zircon/system/ulib/trace-provider",
-  ]
-  visibility = [ ":*" ]
 }
 
 rustc_library("trace-provider") {

@@ -25,12 +25,8 @@ rustc_binary(
     srcs = ["src/main.rs"],
     binary_name = "rust_example_bin",
     crate_name = "rust_example_bin",
-    # Propagate `//src/lib/fake-clock/lib`'s runtime shared library runfiles
-    # into the package, and link via the `cc_import()` wrapper for `CcInfo`
-    # and `--no-as-needed` linkopts.
-    data = ["//src/lib/fake-clock/lib"],
     edition = "2024",
-    link_deps = ["//src/lib/fake-clock/lib:lib_import"],
+    link_deps = ["//src/lib/fake-clock/lib"],
     deps = [
         "//sdk/rust/zx",
         "//src/lib/fake-clock/examples/fidl:fuchsia.fakeclock.test_rust",

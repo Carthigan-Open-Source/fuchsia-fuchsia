@@ -12,7 +12,7 @@ fx_cc_library(
     hdrs = ["kms-stateless.h"],
     implementation_deps = [
         "//src/security/lib/keysafe",
-        "//src/security/lib/tee/tee-client-api:tee-client-api-import",  # @bazel2gn:path_overwrite://src/security/lib/tee/tee-client-api
+        "//src/security/lib/tee/tee-client-api",
     ],
     visibility = [
         "//src/recovery/factory_reset:__pkg__",

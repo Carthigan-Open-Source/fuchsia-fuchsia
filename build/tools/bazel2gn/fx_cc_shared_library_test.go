@@ -21,16 +21,20 @@ func TestFxCcSharedLibraryConversion(t *testing.T) {
 			name: "default output name",
 			bazel: `fx_cc_shared_library(
 	name = "foo",
+	srcs = ["foo.cc"],
 	visibility = ["//bar:__pkg__"],
-	deps = [":foo_lib"],
+	deps = [":foo_headers"],
 )`,
 			wantGN: `shared_library("foo") {
+	sources = [
+		"foo.cc",
+	]
 	visibility = [
 		":*",
 		"//bar:*",
 	]
-	deps = [
-		":foo_lib",
+	public_deps = [
+		":foo_headers",
 	]
 }`,
 		},
@@ -38,20 +42,27 @@ func TestFxCcSharedLibraryConversion(t *testing.T) {
 			name: "all supported attributes",
 			bazel: `fx_cc_shared_library(
 	name = "foo",
+	srcs = ["foo.cc"],
+	hdrs = ["foo.h"],
 	build_flags = [":config"],
 	disable_build_flags = ["//build/config:symbol_visibility_hidden"],
 	disable_instrumentation = True,
-	dynamic_deps = [":bar"],
-	gn_public_configs = [":pub_config"],
-	gn_public_deps = [
+	implementation_deps = [":bar"],
+	public_configs = [":pub_config"],
+	testonly = True,
+	user_link_flags = ["-Wl,-z,defs"],
+	deps = [
 		":foo_headers",
 		"//src/lib/fxl",  # @bazel2gn:path_overwrite://src/lib/fxl:fxl_gn
 	],
-	testonly = True,
-	user_link_flags = ["-Wl,-z,defs"],
-	deps = [":foo_lib"],
 )`,
 			wantGN: `shared_library("foo") {
+	sources = [
+		"foo.cc",
+	]
+	public = [
+		"foo.h",
+	]
 	configs += [
 		":config",
 	]
@@ -59,72 +70,35 @@ func TestFxCcSharedLibraryConversion(t *testing.T) {
 		"//build/config:symbol_visibility_hidden",
 	]
 	exclude_toolchain_tags = [ "instrumented" ]
+	deps = [
+		":bar",
+	]
 	public_configs = [
 		":pub_config",
-	]
-	public_deps = [
-		":foo_headers",
-		"//src/lib/fxl:fxl_gn",
 	]
 	testonly = true
 	ldflags = [
 		"-Wl,-z,defs",
 	]
-	deps = [
-		":foo_lib",
-	]
-	deps += [
-		":bar",
+	public_deps = [
+		":foo_headers",
+		"//src/lib/fxl:fxl_gn",
 	]
 }`,
 		},
 		{
-			name: "only dynamic_deps",
-			bazel: `fx_cc_shared_library(
-	name = "foo",
-	dynamic_deps = [":bar"],
-)`,
-			wantGN: `shared_library("foo") {
-	deps = [
-		":bar",
-	]
-}`,
-		},
-		{
-			name: "dynamic_deps and aspect_hints without deps",
+			name: "aspect_hints with implementation_deps",
 			bazel: `fx_cc_shared_library(
 	name = "foo",
 	aspect_hints = [":hint"],
-	dynamic_deps = [":bar"],
+	implementation_deps = [":bar"],
 )`,
 			wantGN: `shared_library("foo") {
-	deps = []
+	deps = [
+		":bar",
+	]
 	deps += [
 		":hint",
-	]
-	deps += [
-		":bar",
-	]
-}`,
-		},
-		{
-			name: "dynamic_deps with conditional deps",
-			bazel: `fx_cc_shared_library(
-	name = "foo",
-	dynamic_deps = [":bar"],
-	deps = select({
-		"@platforms//os:fuchsia": [":foo_lib"],
-	}),
-)`,
-			wantGN: `shared_library("foo") {
-	deps = []
-	if (is_fuchsia) {
-		deps = [
-			":foo_lib",
-		]
-	}
-	deps += [
-		":bar",
 	]
 }`,
 		},
@@ -136,7 +110,7 @@ func TestFxCcSharedLibraryConversion(t *testing.T) {
 )`,
 			wantGN: `shared_library("libfoo.so") {
 	output_name = "libfoo"
-	deps = [
+	public_deps = [
 		":foo_lib",
 	]
 }`,
@@ -242,22 +216,6 @@ func TestFxCcSharedLibraryConversionErrors(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name: "exports_filter",
-			bazel: `fx_cc_shared_library(
-	name = "foo",
-	exports_filter = [":bar"],
-)`,
-			wantErr: `doesn't support attribute "exports_filter"`,
-		},
-		{
-			name: "roots",
-			bazel: `fx_cc_shared_library(
-	name = "foo",
-	roots = [":bar"],
-)`,
-			wantErr: `doesn't support attribute "roots"`,
-		},
-		{
 			name: "additional_linker_inputs",
 			bazel: `fx_cc_shared_library(
 	name = "foo",
@@ -274,12 +232,12 @@ func TestFxCcSharedLibraryConversionErrors(t *testing.T) {
 			wantErr: `doesn't support attribute "transitive_features"`,
 		},
 		{
-			name: "win_def_file",
+			name: "allow_use_in_gn",
 			bazel: `fx_cc_shared_library(
 	name = "foo",
-	win_def_file = "foo.def",
+	allow_use_in_gn = True,
 )`,
-			wantErr: `doesn't support attribute "win_def_file"`,
+			wantErr: `doesn't support attribute "allow_use_in_gn"`,
 		},
 		{
 			name: "non-literal shared_lib_name",

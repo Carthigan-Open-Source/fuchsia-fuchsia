@@ -896,10 +896,6 @@ func isAppendedDepsAttr(attr, bazelRule string) bool {
 	switch attr {
 	case "aspect_hints", generatedDepsAttr:
 		return true
-	case "dynamic_deps":
-		// `deps` and `dynamic_deps` of `fx_cc_shared_library()` both map to
-		// GN `deps`.
-		return bazelRule == "fx_cc_shared_library"
 	}
 	return false
 }

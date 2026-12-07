@@ -40,6 +40,8 @@ cc_link_stub_from_ifs_file(
     target_compatible_with = ["@platforms//os:fuchsia"],
 )
 
+# TODO(https://fxbug.dev/590592070): Evaluate whether `shared_lib*_lib` can be
+# collapsed directly into `fx_cc_shared_library()`.
 fx_cc_library(
     name = "shared_lib1_lib",
     testonly = True,

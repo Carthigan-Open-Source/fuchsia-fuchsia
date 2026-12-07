@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:defs.bzl", "cc_import")
-load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 load("//build/bazel/rules/cc:shared_library.bzl", "cc_link_stub_from_ifs_file")
 load(
@@ -12,21 +10,6 @@ load(
 )
 
 package(default_applicable_licenses = ["//:license"])
-
-fx_cc_library(
-    name = "driver_impl",
-    srcs = ["api.cc"],
-    target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = ["//src/lib/ddk"],
-    alwayslink = True,
-)
-
-fx_cc_shared_library(
-    name = "driver_shlib",
-    shared_lib_name = "libdriver.so",
-    target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = [":driver_impl"],
-)
 
 #  ________  _________  ________  ________
 # |\   ____\|\___   ___\\   __  \|\   __  \
@@ -44,9 +27,11 @@ fx_cc_shared_library(
 # Like GN's `shared_library("driver")`, this packages the `libdriver.so` stub
 # wherever it is linked. In driver hosts, compat's `loader_overrides` resolve
 # `libdriver.so` to `driver/compat.so` instead, so the packaged stub is unused.
-cc_import(
+fx_cc_shared_library(
     name = "driver",
-    shared_library = ":driver_shlib",
+    srcs = ["api.cc"],
+    implementation_deps = ["//src/lib/ddk"],
+    shared_lib_name = "libdriver.so",
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = DEPRECATED_LEGACY_DFV1_TARGET_VISIBILITY,
 )

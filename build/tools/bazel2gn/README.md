@@ -120,26 +120,17 @@ headers in GN. Bazel has no such check (the Fuchsia Bazel C++ toolchain does
 not enable `layering_check`).
 
 `fx_cc_shared_library()` (from `//build/bazel/rules/cc:fx_cc_shared_library.bzl`)
-maps to GN `shared_library()`. Both `deps` and `dynamic_deps` map to GN `deps`,
-`user_link_flags` to `ldflags`, and `build_flags` / `disable_build_flags` to
-`configs +=` / `configs -=`. The GN-only `gn_public_deps` and
-`gn_public_configs` attributes, which Bazel ignores, map to GN `public_deps`
-and `public_configs`. Headers don't propagate the same way in both builds: GN
-dependents of a `shared_library()` get the headers and `public_configs` of its
-`public_deps`, while Bazel dependents of a `cc_shared_library()` get no headers
-from it (it only provides `CcSharedLibraryInfo` for linking, not `CcInfo`) and
-depend on the library's headers themselves. Use `gn_public_deps` to keep forwarding a
-headers target to existing GN dependents. `bazel2gn` sets `output_name`,
-`output_extension`, and `output_prefix_override` so the GN output file name
-matches the Bazel one (`shared_lib_name`, or `lib<name>.so` by default), and
-fails on Bazel-only attributes such as `exports_filter`, `roots`, and
-`transitive_features`. Note that Bazel links the direct `deps` of a
-`cc_shared_library()` whole, while a GN `shared_library()` only links the
-objects it references from a `static_library()`, so direct `deps` need
-`alwayslink = True` (which converts to a GN `source_set()`) for GN to link the
-same code. `bazel2gn` doesn't select the GN shared library toolchain: a
-`BUILD.gn` file that must only be evaluated in `${default_toolchain}-shared`
-keeps its own `assert()` above the sentinel.
+maps to GN `shared_library()`. Like `fx_cc_library()`, `deps` maps to GN
+`public_deps`, `implementation_deps` maps to GN `deps`, `public_configs` maps
+to GN `public_configs`, and `build_flags` / `disable_build_flags` map to
+`configs +=` / `configs -=`. `user_link_flags` applies only to linking the `.so`
+and maps to GN `ldflags`. `bazel2gn` sets `output_name`, `output_extension`, and
+`output_prefix_override` so the GN output file name matches the Bazel one
+(`shared_lib_name`, or `lib<name>.so` by default), and fails on Bazel-only
+attributes such as `additional_linker_inputs`, `allow_use_in_gn`, and
+`transitive_features`. `bazel2gn` doesn't select the GN shared library
+toolchain: a `BUILD.gn` file that must only be evaluated in
+`${default_toolchain}-shared` keeps its own `assert()` above the sentinel.
 
 #### IDK shared libraries
 

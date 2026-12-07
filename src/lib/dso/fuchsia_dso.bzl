@@ -8,10 +8,6 @@ Counterparts to `fuchsia_cc_dso()` and `fuchsia_rust_dso()` in
 `//src/lib/dso/fuchsia_dso.gni`.
 """
 
-load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
-load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
-load("@rules_cc//cc/common:cc_shared_library_info.bzl", "CcSharedLibraryInfo")
-load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 load("//build/bazel/rules/rust:rustc_cdylib.bzl", "rustc_cdylib")
 
@@ -20,34 +16,6 @@ visibility([
     "//examples/...",
     "//src/...",
 ])
-
-def _cc_dso_impl(ctx):
-    shlib = ctx.attr.shared_library
-    cc_shlib_info = shlib[CcSharedLibraryInfo]
-    providers = [
-        shlib[DefaultInfo],
-        cc_shlib_info,
-        CcInfo(
-            linking_context = cc_common.create_linking_context(
-                linker_inputs = depset([cc_shlib_info.linker_input]),
-            ),
-        ),
-    ]
-    if OutputGroupInfo in shlib:
-        providers.append(shlib[OutputGroupInfo])
-    return providers
-
-_cc_dso = rule(
-    doc = "Exposes a `fuchsia_cc_dso` `fx_cc_shared_library` target with `CcInfo` so dependents such as `rustc_test(link_deps)` can link against it directly.",
-    implementation = _cc_dso_impl,
-    attrs = {
-        "shared_library": attr.label(
-            mandatory = True,
-            providers = [DefaultInfo, CcSharedLibraryInfo],
-        ),
-    },
-    provides = [CcInfo, CcSharedLibraryInfo],
-)
 
 def _dedupe_implicit_deps(deps, implicit_labels):
     """Appends `implicit_labels` to `deps`, avoiding duplicate labels when `deps` is a list."""
@@ -105,6 +73,9 @@ def fuchsia_cc_dso(
         build_flags: `build_flags()` targets applied to the DSO.
         disable_build_flags: `build_flags()` targets disabled on the DSO.
         disable_instrumentation: If true, disables instrumentation on the DSO.
+            TODO(https://fxbug.dev/592686226): Passing `True` currently fails
+            because `fx_cc_shared_library()` does not yet support
+            `disable_instrumentation`.
         tags: Standard Bazel tags.
         target_compatible_with: Platform constraints (defaults to Fuchsia if unset).
         testonly: Standard Bazel meaning.
@@ -121,49 +92,21 @@ def fuchsia_cc_dso(
     if target_compatible_with == None:
         target_compatible_with = ["@platforms//os:fuchsia"]
 
-    impl_name = name + "_impl"
-    shlib_name = name + "_shlib"
-    inner_tags = list(tags) if tags else []
-    if "manual" not in inner_tags:
-        inner_tags.append("manual")
-
-    fx_cc_library(
-        name = impl_name,
+    fx_cc_shared_library(
+        name = name,
         srcs = srcs,
         deps = all_deps,
-        build_flags = build_flags,
-        disable_build_flags = disable_build_flags,
-        tags = inner_tags,
-        target_compatible_with = target_compatible_with,
-        testonly = testonly,
-        visibility = ["//visibility:private"],
-        alwayslink = True,
-        **kwargs
-    )
-
-    fx_cc_shared_library(
-        name = shlib_name,
+        user_link_flags = linkopts,
+        shared_lib_name = "lib{}.so".format(out_name),
         aspect_hints = aspect_hints,
         build_flags = build_flags,
         disable_build_flags = disable_build_flags,
         disable_instrumentation = disable_instrumentation,
-        shared_lib_name = "lib{}.so".format(out_name),
-        tags = inner_tags,
-        target_compatible_with = target_compatible_with,
-        testonly = testonly,
-        user_link_flags = linkopts,
-        visibility = ["//visibility:private"],
-        deps = [":" + impl_name],
-    )
-
-    _cc_dso(
-        name = name,
-        aspect_hints = aspect_hints,
-        shared_library = ":" + shlib_name,
         tags = tags,
         target_compatible_with = target_compatible_with,
         testonly = testonly,
         visibility = visibility,
+        **kwargs
     )
 
 def fuchsia_rust_dso(

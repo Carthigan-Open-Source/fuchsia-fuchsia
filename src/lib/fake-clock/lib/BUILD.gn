@@ -39,6 +39,25 @@ group("tests") {
   ]
 }
 
+# Aliases for `:lib_shlib` and `:lib_with_utc_shlib` matching the Bazel
+# `fx_cc_library()` wrappers (which are `# @bazel2gn:skip` because GN propagates
+# `--no-as-needed` via the `public_configs` above).
+group("lib") {
+  testonly = true
+  public_deps = [ ":lib_shlib" ]
+  visibility = [ "//*" ]
+}
+
+group("lib_with_utc") {
+  testonly = true
+  public_deps = [ ":lib_with_utc_shlib" ]
+  visibility = [
+    ":*",
+    "//src/power/battery-manager:*",
+    "//src/power/system-activity-governor:*",
+  ]
+}
+
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -64,7 +83,8 @@ group("tests") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
-source_set("fake_clock_sources") {
+shared_library("lib_shlib") {
+  output_name = "libfake_clock"
   testonly = true
   sources = [ "fake_clock.cc" ]
   deps = [
@@ -73,17 +93,12 @@ source_set("fake_clock_sources") {
     "//src/lib/fake-clock/fidl:fidl_cpp",
     "//src/lib/fake-clock/named-timer:named-timer-headers",
   ]
-}
-
-shared_library("lib") {
-  output_name = "libfake_clock"
-  testonly = true
   public_configs = [ "//src/lib/fake-clock/lib:rust-link-fake-time" ]
-  visibility = [ "//*" ]
-  deps = [ ":fake_clock_sources" ]
+  visibility = [ ":*" ]
 }
 
-source_set("fake_clock_with_utc_sources") {
+shared_library("lib_with_utc_shlib") {
+  output_name = "libfake_clock_with_utc"
   testonly = true
   sources = [ "fake_clock.cc" ]
   defines = [ "FAKE_CLOCK_ALLOW_UTC" ]
@@ -93,18 +108,8 @@ source_set("fake_clock_with_utc_sources") {
     "//src/lib/fake-clock/fidl:fidl_cpp",
     "//src/lib/fake-clock/named-timer:named-timer-headers",
   ]
-}
-
-shared_library("lib_with_utc") {
-  output_name = "libfake_clock_with_utc"
-  testonly = true
   public_configs = [ "//src/lib/fake-clock/lib:rust-link-fake-time-with-utc" ]
-  visibility = [
-    ":*",
-    "//src/power/battery-manager:*",
-    "//src/power/system-activity-governor:*",
-  ]
-  deps = [ ":fake_clock_with_utc_sources" ]
+  visibility = [ ":*" ]
 }
 
 cc_test_executable("test_bin") {

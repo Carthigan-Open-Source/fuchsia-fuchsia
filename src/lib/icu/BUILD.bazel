@@ -7,7 +7,6 @@ load(
     "icu_flavors",
     "icu_source_lists",
 )
-load("@rules_cc//cc:defs.bzl", "cc_import")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
@@ -86,50 +85,42 @@ _ICU_DISABLE_BUILD_FLAGS = [
                 "//build/bazel/platforms:is_fuchsia_arm64": ["//src/zircon/lib/zircon"],
                 "//conditions:default": [],
             }),
-            alwayslink = True,
+            # `fx_cc_shared_library()`'s internal `cc_shared_library()` only
+            # links its direct `{name}.cc_library` dep with whole-archive
+            # semantics, not transitive `deps` or `implementation_deps`.
+            # Because `icuuc_shared_%s` wraps this shared `fx_cc_library()`
+            # without its own `srcs`, `alwayslink = True` is required on
+            # Fuchsia so unreferenced objects are not dropped from `libicuuc.so`.
+            alwayslink = select({
+                "@platforms//os:fuchsia": True,
+                "//conditions:default": False,
+            }),
         ),
         fx_cc_shared_library(
             name = "icuuc_shared_%s" % _flavor,
             build_flags = _ICU_BUILD_FLAGS,
             disable_build_flags = _ICU_DISABLE_BUILD_FLAGS,
+            implementation_deps = [":icuuc_impl_%s" % _flavor],
             shared_lib_name = "%s/libicuuc.so" % _flavor,
-            target_compatible_with = ["@platforms//os:fuchsia"],
-            deps = [":icuuc_impl_%s" % _flavor],
-        ),
-        cc_import(
-            name = "icuuc_import_%s" % _flavor,
-            shared_library = ":icuuc_shared_%s" % _flavor,
             target_compatible_with = ["@platforms//os:fuchsia"],
             deps = [":icu_headers_%s" % _flavor],
         ),
-        fx_cc_library(
-            name = "icui18n_fuchsia_impl_%s" % _flavor,
+        fx_cc_shared_library(
+            name = "icui18n_shared_%s" % _flavor,
             srcs = icu_source_lists[_flavor]["icu18n_srcs"],
             build_flags = _ICU_BUILD_FLAGS,
             copts = _ICU_COPTS,
             disable_build_flags = _ICU_DISABLE_BUILD_FLAGS,
             local_defines = _ICU_CODE_DEFINES + ["U_I18N_IMPLEMENTATION"],
+            shared_lib_name = "%s/libicui18n.so" % _flavor,
             target_compatible_with = ["@platforms//os:fuchsia"],
-            deps = [":icu_headers_%s" % _flavor] + select({
+            deps = [
+                ":icu_headers_%s" % _flavor,
+                ":icuuc_shared_%s" % _flavor,
+            ] + select({
                 "//build/bazel/platforms:is_fuchsia_arm64": ["//src/zircon/lib/zircon"],
                 "//conditions:default": [],
             }),
-            alwayslink = True,
-        ),
-        fx_cc_shared_library(
-            name = "icui18n_shared_%s" % _flavor,
-            build_flags = _ICU_BUILD_FLAGS,
-            disable_build_flags = _ICU_DISABLE_BUILD_FLAGS,
-            dynamic_deps = [":icuuc_shared_%s" % _flavor],
-            shared_lib_name = "%s/libicui18n.so" % _flavor,
-            target_compatible_with = ["@platforms//os:fuchsia"],
-            deps = [":icui18n_fuchsia_impl_%s" % _flavor],
-        ),
-        cc_import(
-            name = "icui18n_import_%s" % _flavor,
-            shared_library = ":icui18n_shared_%s" % _flavor,
-            target_compatible_with = ["@platforms//os:fuchsia"],
-            deps = [":icuuc_import_%s" % _flavor],
         ),
         fx_cc_library(
             name = "icui18n_host_%s" % _flavor,
@@ -153,7 +144,7 @@ _ICU_DISABLE_BUILD_FLAGS = [
             name = "icu_%s" % _flavor,
             visibility = ["//:__subpackages__"],
             deps = [":icu_headers_%s" % _flavor] + select({
-                "@platforms//os:fuchsia": [":icui18n_import_%s" % _flavor],
+                "@platforms//os:fuchsia": [":icui18n_shared_%s" % _flavor],
                 "//conditions:default": [":icui18n_host_%s" % _flavor],
             }),
         ),

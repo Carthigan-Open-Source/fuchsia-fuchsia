@@ -150,8 +150,8 @@ rustc_binary("bin_with_fake_time") {
     "src/view_sender.rs",
   ]
   output_name = "system_recovery_android_fake_time"
-  non_rust_deps = [ "//src/lib/fake-clock/lib" ]
   edition = "2024"
+  link_deps = [ "//src/lib/fake-clock/lib" ]
   visibility = [
     ":*",
     "//src/recovery/integration/android:*",

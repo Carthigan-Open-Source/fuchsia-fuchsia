@@ -6,7 +6,7 @@
 
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load(
-    "//build/bazel/rules/cc/private:fx_cc_shared_library.bzl",
+    "//build/bazel/rules/cc:fx_cc_shared_library.bzl",
     "fx_cc_shared_library",
 )
 

@@ -5,12 +5,10 @@
 """Macro for defining a Fuchsia C++ shared library."""
 
 load(
-    "//build/bazel/rules/cc/private:fx_cc_shared_library_only.bzl",
-    _fx_cc_shared_library_only = "fx_cc_shared_library_only",
+    "//build/bazel/rules/cc/private:fx_cc_shared_library.bzl",
+    _fx_cc_shared_library = "fx_cc_shared_library",
 )
 
 visibility(["//..."])
 
-# TODO(https://fxbug.dev/590592070): Switch to `private:fx_cc_shared_library.bzl`
-# and migrate callers.
-fx_cc_shared_library = _fx_cc_shared_library_only
+fx_cc_shared_library = _fx_cc_shared_library

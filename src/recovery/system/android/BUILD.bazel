@@ -88,14 +88,8 @@ rustc_binary(
         "src/view_sender.rs",
     ],
     binary_name = "system_recovery_android_fake_time",
-    # Propagate `//src/lib/fake-clock/lib`'s runtime shared library runfiles in
-    # Bazel, and emit `non_rust_deps = ["//src/lib/fake-clock/lib"]` in GN.
-    data = ["//src/lib/fake-clock/lib"],
     edition = "2024",
-    # `rustc_binary(link_deps)` requires `CcInfo` from the `cc_import()` wrapper
-    # in Bazel; GN links `//src/lib/fake-clock/lib` directly via `non_rust_deps`.
-    # @bazel2gn:skip
-    link_deps = ["//src/lib/fake-clock/lib:lib_import"],
+    link_deps = ["//src/lib/fake-clock/lib"],
     visibility = ["//src/recovery/integration/android:__pkg__"],
     deps = [
         "//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust",

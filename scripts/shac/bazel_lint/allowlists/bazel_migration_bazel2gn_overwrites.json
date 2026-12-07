@@ -94,13 +94,6 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
-            "path": "src/devices/tee/bin/BUILD.bazel",
-            "targets": [
-                "tee-test"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
             "path": "src/graphics/display/testing/software-compositor/BUILD.bazel",
             "targets": [
                 "software-compositor-tests-bin"
@@ -159,26 +152,9 @@
         },
         {
             "bug": "https://fxbug.dev/584376026",
-            "path": "src/lib/elf-search/rust/BUILD.bazel",
-            "targets": [
-                "lib"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
             "path": "src/lib/elflib/BUILD.bazel",
             "targets": [
                 "elflib"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
-            "path": "src/lib/fake-clock/lib/BUILD.bazel",
-            "targets": [
-                "death_bin",
-                "death_test_bin",
-                "nodeath_test_bin",
-                "test_bin"
             ]
         },
         {
@@ -271,13 +247,6 @@
             "path": "src/security/lib/kms-stateless/BUILD.bazel",
             "targets": [
                 "kms-stateless"
-            ]
-        },
-        {
-            "bug": "https://fxbug.dev/584376026",
-            "path": "src/security/lib/tee/rust/BUILD.bazel",
-            "targets": [
-                "tee"
             ]
         },
         {

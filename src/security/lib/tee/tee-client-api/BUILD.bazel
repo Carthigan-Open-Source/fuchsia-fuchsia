@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@rules_cc//cc:cc_import.bzl", "cc_import")
-load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
 load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 
@@ -22,8 +20,8 @@ fx_cc_library_headers(
     ],
 )
 
-fx_cc_library(
-    name = "tee-client-api-impl",
+fx_cc_shared_library(
+    name = "tee-client-api",
     srcs = ["tee-client-api.cc"],
     implementation_deps = [
         "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
@@ -34,48 +32,12 @@ fx_cc_library(
         "//zircon/system/ulib/zx",
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
-    visibility = ["//visibility:private"],
-    deps = [":tee-client-api-headers"],
-    # Required so bazel2gn emits a GN source_set() instead of a static_library():
-    # the generated GN shared_library() has no `sources` of its own, so it
-    # would not pull any objects from a static_library() archive and would
-    # export no symbols. Bazel's cc_shared_library() already links its direct
-    # `deps` whole regardless of `alwayslink`.
-    alwayslink = True,
-)
-
-fx_cc_shared_library(
-    name = "tee-client-api",
-    # GN dependents include the headers through their dependency on the
-    # shared library; Bazel dependents get them from :tee-client-api-import.
-    gn_public_deps = [":tee-client-api-headers"],
-    target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//src/devices/bin/driver_manager:__pkg__",
         "//src/devices/tee/bin:__pkg__",
         "//src/media/codec/examples/use_media_decoder:__pkg__",
         "//src/media/drivers/amlogic_decoder:__pkg__",
         "//src/security/bin/tee_manager:__pkg__",
-        "//src/security/lib/kms-stateless:__pkg__",
-        "//src/security/lib/tee/rust:__pkg__",
-        "//src/sys/pkg/bin/system-update-configurator:__pkg__",
-        "//vendor/google:__subpackages__",
-    ],
-    deps = [":tee-client-api-impl"],
-)
-
-# rules_cc and rules_rust `deps` / `link_deps` require `CcInfo`, which
-# `cc_shared_library()` doesn't provide, so Bazel dependents of the shared
-# library depend on this wrapper instead (using a bazel2gn `path_overwrite` to
-# `//src/security/lib/tee/tee-client-api` so GN depends on the shared library
-# directly).
-# @bazel2gn:skip
-cc_import(
-    name = "tee-client-api-import",
-    shared_library = ":tee-client-api",
-    target_compatible_with = ["@platforms//os:fuchsia"],
-    visibility = [
-        "//src/devices/tee/bin:__pkg__",
         "//src/security/lib/kms-stateless:__pkg__",
         "//src/security/lib/tee/rust:__pkg__",
         "//src/sys/pkg/bin/system-update-configurator:__pkg__",

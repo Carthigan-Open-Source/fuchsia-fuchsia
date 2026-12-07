@@ -322,6 +322,7 @@ var attrsToOmitByRules = map[string]map[string]bool{
 	"cc_library":               {"includes": true},
 	"devicetree_visitor":       {"includes": true},
 	"fx_cc_library":            {"includes": true},
+	"fx_cc_shared_library":     {"includes": true},
 	"icu_source_set":           {"includes": true, "alwayslink": true},
 	"idk_cc_source_library":    {"includes": true},
 	"idk_cc_shared_library":    {"version_script": true},
@@ -397,15 +398,13 @@ var attrsToOmitByRules = map[string]map[string]bool{
 // Dropping them would give the GN copy of a test different behavior, so
 // bazel2gn fails instead and the test needs `# @bazel2gn:skip`.
 var unsupportedAttrsByRules = map[string]map[string]bool{
-	// These `cc_shared_library()` attributes control which symbols and
-	// libraries Bazel links in and exports, or add a configuration
-	// transition. GN `shared_library()` has no equivalent.
+	// These `fx_cc_shared_library()` attributes have no GN `shared_library()`
+	// equivalent (linker script inputs, Bazel-to-GN export target generation, or
+	// a Bazel configuration transition).
 	"fx_cc_shared_library": {
 		"additional_linker_inputs": true,
-		"exports_filter":           true,
-		"roots":                    true,
+		"allow_use_in_gn":          true,
 		"transitive_features":      true,
-		"win_def_file":             true,
 	},
 	// GN `python_binary()` stages its own sources at the top level of the
 	// archive and doesn't support `imports` (unlike `python_library()`).
@@ -545,25 +544,15 @@ var fxCcZxAttrMap = mustMergeMaps(fxCcLibAttrMap, platformDepsAttrMap)
 // to GN `shared_library()` parameter names. This map only includes attributes
 // that have different names in Bazel and GN.
 //
-// `deps` keeps its name: like GN `shared_library()` `deps`, they are linked
-// into the shared library and their headers don't propagate to dependents.
-// `dynamic_deps` lists other shared libraries to link against, which GN
-// `deps` on `shared_library()` targets also do. Since both map to GN `deps`,
-// `reorderAppendedDeps()` emits `dynamic_deps` with `+=`.
+// Like `fx_cc_library()`, `deps` are public (`public_deps` in GN) and
+// `implementation_deps` are private (`deps` in GN). `user_link_flags` applies
+// only to linking the `.so` (and does not propagate to dependents), so it maps
+// directly to GN `ldflags`.
 //
-// `gn_public_deps` and `gn_public_configs` only exist on
-// `fx_cc_shared_library()` to set GN `public_deps` and `public_configs`;
-// Bazel ignores them. A Bazel `cc_shared_library()` only provides
-// `CcSharedLibraryInfo`, so its dependents never get headers from it, while
-// GN `shared_library()` dependents get the headers of its `public_deps`.
-//
-// `shared_lib_name` is converted to `output_name` by
-// `fxCcSharedLibraryOutputNameToGN()`.
-var fxCcSharedLibAttrMap = mustMergeMaps(buildFlagsAttrMap, map[string]string{
-	"dynamic_deps":      "deps",
-	"gn_public_configs": "public_configs",
-	"gn_public_deps":    "public_deps",
-	"user_link_flags":   "ldflags",
+// `shared_lib_name` is converted to `output_name`, `output_extension`, and
+// `output_prefix_override` by `fxCcSharedLibraryOutputNameToGN()`.
+var fxCcSharedLibAttrMap = mustMergeMaps(fxCcLibAttrMap, map[string]string{
+	"user_link_flags": "ldflags",
 })
 
 // rustCommonAttrMap maps from attribute names common in Bazel Rust rules to GN parameter names.

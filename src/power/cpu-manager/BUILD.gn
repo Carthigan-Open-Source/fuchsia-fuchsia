@@ -283,9 +283,11 @@ rustc_binary("bin_with_fake_time") {
   ]
   output_name = "cpu_manager_fake_time"
   configs += [ "//build/config/rust:bootfs" ]
-  non_rust_deps = [ "//src/lib/fake-clock/lib" ]
   edition = "2024"
-  link_deps = [ ":fake_syscalls_for_integration" ]
+  link_deps = [
+    ":fake_syscalls_for_integration",
+    "//src/lib/fake-clock/lib",
+  ]
   proc_macro_deps = [
     "//third_party/rust_crates:async-trait",
     "//third_party/rust_crates:serde_derive",

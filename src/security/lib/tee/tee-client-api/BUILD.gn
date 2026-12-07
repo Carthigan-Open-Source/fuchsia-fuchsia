@@ -40,7 +40,7 @@ library_headers("tee-client-api-headers") {
   ]
 }
 if (is_fuchsia) {
-  source_set("tee-client-api-impl") {
+  shared_library("tee-client-api") {
     sources = [ "tee-client-api.cc" ]
     deps = [
       "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
@@ -50,13 +50,6 @@ if (is_fuchsia) {
       "//sdk/lib/fidl",
       "//zircon/system/ulib/zx",
     ]
-    visibility = [ ":*" ]
-    public_deps = [ ":tee-client-api-headers" ]
-  }
-}
-if (is_fuchsia) {
-  shared_library("tee-client-api") {
-    public_deps = [ ":tee-client-api-headers" ]
     visibility = [
       ":*",
       "//src/devices/bin/driver_manager:*",
@@ -69,6 +62,6 @@ if (is_fuchsia) {
       "//src/sys/pkg/bin/system-update-configurator:*",
       "//vendor/google/*",
     ]
-    deps = [ ":tee-client-api-impl" ]
+    public_deps = [ ":tee-client-api-headers" ]
   }
 }

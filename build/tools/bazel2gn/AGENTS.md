@@ -210,17 +210,16 @@ When adding support for a Bazel rule or attribute, check all five touchpoints:
     `fx_cc_shared_library` maps to `shared_library`, and
     `fxCcSharedLibraryOutputNameToGN` sets `output_name`, `output_extension`,
     and `output_prefix_override` so the GN file name matches Bazel's
-    `shared_lib_name` (default `lib<name>.so`). Its `deps` stay GN `deps`
-    (linked in, headers not forwarded); the GN-only `gn_public_deps` and
-    `gn_public_configs` map to GN `public_deps` and `public_configs`.
+    `shared_lib_name` (default `lib<name>.so`). Like `fx_cc_library`, `deps`
+    maps to `public_deps` and `implementation_deps` maps to `deps`, while
+    `user_link_flags` maps to `ldflags`.
 -   **Same-package visibility (`":*"`)**: Bazel grants implicit same-package
     visibility, whereas GN does not. `ensureSamePackageVisibility` injects
     `":*"` into restricted GN visibility lists unless `"*"`, `"//*"`, `":*"`, or
     `"./*"` is already present.
 -   **`aspect_hints` ordering**: `buildifier` sorts `aspect_hints` before `deps`
     / `implementation_deps`, but all three can map to `deps` in GN.
-    `reorderAppendedDeps` moves `aspect_hints` (and `dynamic_deps` of
-    `fx_cc_shared_library`, which also maps to `deps`) after other
+    `reorderAppendedDeps` moves `aspect_hints` after other
     `deps`-mapped attributes and uses `+=` (emitting `deps = []` first if
     earlier `deps` assignments are conditional or absent).
 -   **`exec_properties` is Bazel-only**: GN templates don't accept it, so

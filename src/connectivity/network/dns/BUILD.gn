@@ -222,8 +222,8 @@ rustc_binary("bin_with_fake_time") {
   sources = [ "src/main.rs" ]
   output_name = "dns_resolver_with_fake_time"
   configs += [ "//build/config/rust/lints:deny_unused_results" ]
-  non_rust_deps = [ "//src/lib/fake-clock/lib" ]
   edition = "2024"
+  link_deps = [ "//src/lib/fake-clock/lib" ]
   deps = [
     ":lib",
     "//sdk/fidl/fuchsia.net:fuchsia.net_rust",

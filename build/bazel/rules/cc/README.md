@@ -20,8 +20,8 @@ for general usage guidance. For Zircon libraries (`zx_library()` in GN), see
   `fx_cc_library_headers()`, a macro for defining a set of public headers for a
   C++ library.
 * [`fx_cc_shared_library.bzl`](./fx_cc_shared_library.bzl): Defines
-  `fx_cc_shared_library()`, Fuchsia's wrapper macro for `@rules_cc`'s
-  `cc_shared_library()`.
+  `fx_cc_shared_library()`, Fuchsia's macro for defining a C++ shared library
+  usable directly in C++ `deps` and Rust `link_deps`.
 * [`fx_cc_shared_library_no_import.bzl`](./fx_cc_shared_library_no_import.bzl):
   Defines `fx_cc_shared_library_no_import()` for shared libraries (such as
   drivers) that are only referenced as files and not depended on by targets

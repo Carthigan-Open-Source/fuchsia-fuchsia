@@ -9,10 +9,10 @@
 #
 # GN builds `re2` via `default_library_type`: a shared library (libre2.so) on
 # Fuchsia and a static archive on host. `:re2` mirrors this by resolving to
-# `:re2_import` (wrapping `:re2_shared`) on Fuchsia and `:re2_static` on host.
+# `:re2_shared_with_absl` (wrapping `:re2_shared` and `:headers`) on Fuchsia
+# and `:re2_static` on host.
 
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
-load("@rules_cc//cc:cc_import.bzl", "cc_import")
 load("@rules_license//rules:license.bzl", "license")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
@@ -42,7 +42,7 @@ license(
 alias(
     name = "re2",
     actual = select({
-        "@platforms//os:fuchsia": ":re2_import",
+        "@platforms//os:fuchsia": ":re2_shared_with_absl",
         "//conditions:default": ":re2_static",
     }),
     visibility = ["//:__subpackages__"],
@@ -119,20 +119,27 @@ fx_cc_library(
 fx_cc_shared_library(
     name = "re2_shared",
     additional_linker_inputs = ["src/libre2.symbols"],
+    implementation_deps = [":re2_static"],
     shared_lib_name = "libre2.so",
     target_compatible_with = ["@platforms//os:fuchsia"],
     user_link_flags = ["-Wl,--version-script=$(location src/libre2.symbols)"],
-    deps = [":re2_static"],
 )
 
-# rules_cc and rules_rust `deps` / `link_deps` require `CcInfo`, which
-# `cc_shared_library()` does not provide, so `:re2` uses this wrapper on
-# Fuchsia.
-cc_import(
-    name = "re2_import",
-    shared_library = ":re2_shared",
+# Combines `:re2_shared` with `:headers` so Fuchsia consumers link the static
+# Abseil libraries required by inline functions in `re2.h`, matching
+# `group("re2")` in `BUILD.gn`.
+#
+# TODO(https://fxbug.dev/590592070): Revisit whether `:re2` can point directly
+# to `:re2_shared`. `built_cc_shared_library_import` strips non-dynamic
+# `LibraryToLink` entries from `deps`, which drops Abseil because
+# `src/libre2.symbols` hides `absl::*` symbols inside `libre2.so`.
+fx_cc_library(
+    name = "re2_shared_with_absl",
     target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = [":headers"],
+    deps = [
+        ":headers",
+        ":re2_shared",
+    ],
 )
 
 fx_cc_library_headers(
@@ -148,8 +155,8 @@ fx_cc_library_headers(
         # re2.h has inline calls into absl/base/call_once.h and
         # absl/strings/string_view.h, while src/libre2.symbols hides internal
         # absl::* symbols inside libre2.so. Forwarding these here ensures
-        # consumers of :re2_import link Abseil directly, matching group("re2")
-        # in BUILD.gn.
+        # consumers of :re2_shared_with_absl link Abseil directly, matching
+        # group("re2") in BUILD.gn.
         "@abseil-cpp//absl/base",
         "@abseil-cpp//absl/strings",
     ],
