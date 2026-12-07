@@ -1,0 +1,76 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "hdmi-dml",
+    component_name = "hdmi-audio-codec",
+    dml = "meta/hdmi.dml",
+    driver_name = "hdmi",
+)
+
+driver_bind_bytecode(
+    name = "ihda_codecs_hdmi_bind",
+    dml = ":hdmi-dml",
+    deps = ["//src/devices/bind/fuchsia.audio.intelhda"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "hdmi-audio-codec-driver",
+    srcs = [
+        "hdmi-codec.cc",
+        "hdmi-codec.h",
+        "hdmi-stream.cc",
+        "hdmi-stream.h",
+        "utils.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+        # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
+        # rather than builders.
+        "//build/cpp:fidl-wire-deprecated-mutable-tables",
+    ],
+    output_name = "hdmi-audio-codec",
+    deps = [
+        "//src/devices/lib/driver",
+        "//src/graphics/display/lib/edid",
+        "//src/lib/ddk",
+        "//src/lib/eld",
+        "//src/media/audio/drivers/lib/audio-driver-proto",
+        "//src/media/audio/drivers/lib/audio-proto-utils",
+        "//src/media/audio/drivers/lib/intel-hda",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "hdmi-audio-codec",
+    dml = ":hdmi-dml",
+    visibility = ["//build/bazel/rules/drivers:__pkg__"],
+    deps = [
+        ":hdmi-audio-codec-driver",
+        ":ihda_codecs_hdmi_bind",
+    ],
+)
+
+# Included in the `intel_hda` Assembly Input Bundle.
+fx_package(
+    name = "package",
+    package_name = "hdmi-audio-codec",
+    components = [":hdmi-audio-codec"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)

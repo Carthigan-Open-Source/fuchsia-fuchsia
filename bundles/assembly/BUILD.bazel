@@ -4081,7 +4081,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/media/audio/drivers/intel-hda/codecs/hdmi:package",
+            "package_target": "//src/media/audio/drivers/intel-hda/codecs/hdmi:package",
             "driver_components": ["meta/hdmi-audio-codec.cm"],
         },
         {
