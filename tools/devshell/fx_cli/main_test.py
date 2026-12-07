@@ -3602,6 +3602,63 @@ class MainTest(unittest.TestCase):
             stderr_unknown.getvalue(),
         )
 
+    @mock.patch.object(
+        fx_main.builder,
+        "ensure_registered_host_tool",
+        autospec=True,
+        spec_set=True,
+    )
+    def test_dispatch_direct_command_reports_unreported_host_tool_build_error(
+        self, mock_ensure_tool: mock.MagicMock
+    ) -> None:
+        reg_path = self.fuchsia_dir / "tools/devshell/fx_host_tools.json"
+        reg_path.parent.mkdir(parents=True, exist_ok=True)
+        reg_path.write_text(
+            json.dumps(
+                {
+                    "my-target-cmd": {
+                        "category": "Build",
+                        "summary": "target tool",
+                        "target": "//tools/foo:bar",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Unreported HostToolBuildError must be printed to stderr.
+        mock_ensure_tool.side_effect = fx_main.builder.HostToolBuildError(
+            "Built host tool artifact not found in BEP output for @//tools/foo:bar"
+        )
+        stderr_unreported = io.StringIO()
+        rc_unreported = fx_main._dispatch_direct_command(
+            self.fuchsia_dir,
+            "my-target-cmd",
+            (),
+            stdout=io.StringIO(),
+            stderr=stderr_unreported,
+        )
+        self.assertEqual(rc_unreported, 1)
+        self.assertEqual(
+            stderr_unreported.getvalue().strip(),
+            "ERROR: Built host tool artifact not found in BEP output for @//tools/foo:bar",
+        )
+
+        # Already-reported HostToolBuildError must not be printed a second time.
+        mock_ensure_tool.side_effect = fx_main.builder.HostToolBuildError(
+            "ERROR: already printed", reported=True
+        )
+        stderr_reported = io.StringIO()
+        rc_reported = fx_main._dispatch_direct_command(
+            self.fuchsia_dir,
+            "my-target-cmd",
+            (),
+            stdout=io.StringIO(),
+            stderr=stderr_reported,
+        )
+        self.assertEqual(rc_reported, 1)
+        self.assertEqual(stderr_reported.getvalue(), "")
+
 
 if __name__ == "__main__":
     unittest.main()

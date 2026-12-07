@@ -8,6 +8,7 @@ import errno
 import hashlib
 import inspect
 import io
+import json
 import os
 import stat
 import subprocess
@@ -808,6 +809,7 @@ echo "Simulated noisy build stdout"
                 "@//tools/my_tool:my-tool",
                 "--",
                 "--experimental_convenience_symlinks=ignore",
+                "--remote_download_outputs=toplevel",
             ),
         )
         self.assertTrue(
@@ -2046,6 +2048,474 @@ class BuilderHelpersTest(_BuilderTestBase):
             builder._find_binary_in_bep(
                 bep_file, "my-tool", "//tools/demo:my-tool", bazel_top_dir
             )
+
+    def test_find_binary_in_bep_bytestream_uri_with_path_prefix(self) -> None:
+        bazel_top_dir = self.fuchsia_dir / "out/default/gen/build/bazel"
+        execroot = bazel_top_dir / "output_base/execroot/_main"
+        bin_root = execroot / "bazel-out/x86_64-opt/bin"
+
+        # 1. Standard RBE BEP with bytestream:// URI, pathPrefix, and name (no workspaceInfo).
+        pb_dir = bin_root / "tools/devshell/host_tools/get_main_pb_path"
+        pb_dir.mkdir(parents=True, exist_ok=True)
+        pb_bin = pb_dir / "get-main-pb-path"
+        pb_bin.write_text("#!/bin/bash\n", encoding="utf-8")
+
+        bep_file = self.fuchsia_dir / "bep_rbe.json"
+        bep_file.write_text(
+            "\n".join(
+                (
+                    "not-json-line",
+                    json.dumps(
+                        {
+                            "id": {"buildToolLogs": {}},
+                            "buildToolLogs": {
+                                "log": [
+                                    {
+                                        "name": "command.profile.gz",
+                                        "uri": "bytestream://rbe/blobs/deadbeef/10",
+                                    }
+                                ]
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "id": {"namedSet": {"id": "0"}},
+                            "namedSetOfFiles": {
+                                "files": [
+                                    {
+                                        "name": "tools/devshell/host_tools/get_main_pb_path/get-main-pb-path",
+                                        "uri": "bytestream://remotebuildexecution.googleapis.com/projects/rbe-fuchsia-prod/instances/default/blobs/abc/123",
+                                        "pathPrefix": [
+                                            "bazel-out",
+                                            "x86_64-opt",
+                                            "bin",
+                                        ],
+                                    },
+                                    {
+                                        "name": "tools/devshell/host_tools/get_main_pb_path/get-main-pb-path.runtime_dir/sources.manifest",
+                                        "uri": "bytestream://remotebuildexecution.googleapis.com/projects/rbe-fuchsia-prod/instances/default/blobs/def/45",
+                                        "pathPrefix": [
+                                            "bazel-out",
+                                            "x86_64-opt",
+                                            "bin",
+                                        ],
+                                    },
+                                ]
+                            },
+                        }
+                    ),
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            builder._find_binary_in_bep(
+                bep_file,
+                "get-main-pb-path",
+                "//tools/devshell/host_tools/get_main_pb_path:get-main-pb-path",
+                bazel_top_dir,
+            ),
+            pb_bin,
+        )
+
+        # 2. fx_host_tool bundle with target_name != cmd_name (want3) and a
+        # non-default workspaceInfo.localExecRoot inside output_base.
+        custom_execroot = bazel_top_dir / "output_base/execroot/custom_ws"
+        cmc_dir = custom_execroot / "bazel-out/x86_64-opt/bin/tools/cmc"
+        (cmc_dir / "fx_cmc").mkdir(parents=True, exist_ok=True)
+        raw_cmc = cmc_dir / "cmc"
+        raw_cmc.write_text("#!/bin/bash\n", encoding="utf-8")
+        fx_cmc_launcher = cmc_dir / "fx_cmc/cmc"
+        fx_cmc_launcher.write_text("#!/bin/bash\n", encoding="utf-8")
+
+        bep_file.write_text(
+            "\n".join(
+                (
+                    json.dumps(
+                        {
+                            "id": {"workspace": {}},
+                            "workspaceInfo": {
+                                "localExecRoot": str(custom_execroot)
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "id": {"namedSet": {"id": "0"}},
+                            "namedSetOfFiles": {
+                                "files": [
+                                    {
+                                        "name": "tools/cmc/cmc",
+                                        "uri": "bytestream://rbe/blobs/raw/10",
+                                        "pathPrefix": [
+                                            "bazel-out",
+                                            "x86_64-opt",
+                                            "bin",
+                                        ],
+                                    },
+                                    {
+                                        "name": "tools/cmc/fx_cmc/cmc",
+                                        "uri": "bytestream://rbe/blobs/launcher/10",
+                                        "pathPrefix": [
+                                            "bazel-out",
+                                            "x86_64-opt",
+                                            "bin",
+                                        ],
+                                    },
+                                ]
+                            },
+                        }
+                    ),
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            builder._find_binary_in_bep(
+                bep_file, "cmc", "//tools/cmc:fx_cmc", bazel_top_dir
+            ),
+            fx_cmc_launcher,
+        )
+
+        # 3. Outside localExecRoot, traversal pathPrefix, and absolute entries must be rejected.
+        outside_execroot = self.fuchsia_dir / "outside_execroot"
+        outside_bin = (
+            outside_execroot / "bazel-out/x86_64-opt/bin/tools/demo/my-tool"
+        )
+        outside_bin.parent.mkdir(parents=True, exist_ok=True)
+        outside_bin.write_text("#!/bin/bash\n", encoding="utf-8")
+        bep_file.write_text(
+            "\n".join(
+                (
+                    json.dumps(
+                        {
+                            "id": {"workspace": {}},
+                            "workspaceInfo": {
+                                "localExecRoot": str(outside_execroot)
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "id": {"namedSet": {"id": "0"}},
+                            "namedSetOfFiles": {
+                                "files": [
+                                    {
+                                        "name": "tools/demo/my-tool",
+                                        "uri": "bytestream://rbe/blobs/1/1",
+                                        "pathPrefix": [
+                                            "bazel-out",
+                                            "x86_64-opt",
+                                            "bin",
+                                        ],
+                                    }
+                                ]
+                            },
+                        }
+                    ),
+                )
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(builder.HostToolBuildError) as outside_exc:
+            builder._find_binary_in_bep(
+                bep_file, "my-tool", "//tools/demo:my-tool", bazel_top_dir
+            )
+        self.assertIn("outside Bazel output_base", str(outside_exc.exception))
+
+        # Stage a real file at the traversed path inside output_base so the test
+        # only passes when the '..' guard rejects the entry before lookup.
+        traversed_bin = (
+            bazel_top_dir
+            / "output_base/bazel-out/x86_64-opt/bin/tools/demo/my-tool"
+        )
+        traversed_bin.parent.mkdir(parents=True, exist_ok=True)
+        traversed_bin.write_text("#!/bin/bash\n", encoding="utf-8")
+        bep_file.write_text(
+            json.dumps(
+                {
+                    "id": {"namedSet": {"id": "0"}},
+                    "namedSetOfFiles": {
+                        "files": [
+                            {
+                                "name": "tools/demo/my-tool",
+                                "uri": "bytestream://rbe/blobs/2/2",
+                                "pathPrefix": [
+                                    "..",
+                                    "..",
+                                    "bazel-out",
+                                    "x86_64-opt",
+                                    "bin",
+                                ],
+                            }
+                        ]
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(builder.HostToolBuildError) as traversal_exc:
+            builder._find_binary_in_bep(
+                bep_file, "my-tool", "//tools/demo:my-tool", bazel_top_dir
+            )
+        self.assertIn("not found in BEP output", str(traversal_exc.exception))
+
+        # Stage a real file under output_base and verify absolute pathPrefix and
+        # absolute name entries are both rejected by the guard.
+        abs_bin = bin_root / "tools/demo/abs-tool"
+        abs_bin.parent.mkdir(parents=True, exist_ok=True)
+        abs_bin.write_text("#!/bin/bash\n", encoding="utf-8")
+        for abs_entry in (
+            {
+                "name": "tools/demo/abs-tool",
+                "uri": "bytestream://rbe/blobs/abs-prefix/1",
+                "pathPrefix": [str(bin_root)],
+            },
+            {
+                "name": str(abs_bin),
+                "uri": "bytestream://rbe/blobs/abs-name/1",
+                "pathPrefix": ["bazel-out", "x86_64-opt", "bin"],
+            },
+        ):
+            bep_file.write_text(
+                json.dumps(
+                    {
+                        "id": {"namedSet": {"id": "0"}},
+                        "namedSetOfFiles": {"files": [abs_entry]},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(builder.HostToolBuildError) as abs_exc:
+                builder._find_binary_in_bep(
+                    bep_file,
+                    "abs-tool",
+                    "//tools/demo:abs-tool",
+                    bazel_top_dir,
+                )
+            self.assertIn("not found in BEP output", str(abs_exc.exception))
+
+        # 4. Matching bytestream entry whose file was not downloaded to disk fails cleanly.
+        bep_file.write_text(
+            json.dumps(
+                {
+                    "id": {"namedSet": {"id": "0"}},
+                    "namedSetOfFiles": {
+                        "files": [
+                            {
+                                "name": "tools/demo/not-downloaded",
+                                "uri": "bytestream://rbe/blobs/3/3",
+                                "pathPrefix": [
+                                    "bazel-out",
+                                    "x86_64-opt",
+                                    "bin",
+                                ],
+                            }
+                        ]
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(builder.HostToolBuildError):
+            builder._find_binary_in_bep(
+                bep_file,
+                "not-downloaded",
+                "//tools/demo:not-downloaded",
+                bazel_top_dir,
+            )
+
+    def test_run_bazel_build_and_stage_propagates_unreported_errors_and_reports_once(
+        self,
+    ) -> None:
+        build_dir = self.fuchsia_dir / "out/default"
+        bazel_top_dir = build_dir / "gen/build/bazel"
+        bin_dir = (
+            bazel_top_dir
+            / "output_base/execroot/_main/bazel-out/x86_64-opt/bin/tools/my_tool"
+        )
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        built_bin = bin_dir / "my-tool"
+        built_bin.write_text("#!/bin/bash\necho ok\n", encoding="utf-8")
+        built_bin.chmod(0o755)
+
+        stderr_bep = io.StringIO()
+        ctx_bep = self._make_context(
+            build_dir=build_dir,
+            env={"PATH": os.environ.get("PATH", "")},
+            stderr=stderr_bep,
+        )
+        reentry_script = ctx_bep.fx_reentry_script
+        reentry_script.parent.mkdir(parents=True, exist_ok=True)
+        # Fake fx-reentry that succeeds without writing any matching BEP file entry.
+        reentry_script.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+        reentry_script.chmod(0o755)
+
+        install_dir = ctx_bep.install_dir()
+        stamp_file = install_dir / ".stamps/my-tool.stamp"
+        with self.assertRaises(builder.HostToolBuildError) as bep_exc:
+            builder._run_bazel_build_and_stage(
+                context=ctx_bep,
+                cmd_name="my-tool",
+                target="//tools/my_tool:my-tool",
+                install_dir=install_dir,
+                stamp_file=stamp_file,
+            )
+        self.assertFalse(bep_exc.exception.reported)
+        self.assertNotIn("ERROR:", stderr_bep.getvalue())
+        # Reporting at the CLI boundary writes the error once and marks it reported.
+        builder.report_build_error(stderr_bep, bep_exc.exception)
+        self.assertTrue(bep_exc.exception.reported)
+        self.assertIn(
+            "ERROR: Built host tool artifact not found in BEP output for @//tools/my_tool:my-tool",
+            stderr_bep.getvalue(),
+        )
+        before_repeat = stderr_bep.getvalue()
+        builder.report_build_error(stderr_bep, bep_exc.exception)
+        self.assertEqual(stderr_bep.getvalue(), before_repeat)
+
+        # Broken symlink inside runtime_dir propagates unreported and prints
+        # without a duplicate ERROR: prefix when reported.
+        rt_dir = bin_dir / f"my-tool{builder._RUNTIME_DIR_SUFFIX}"
+        rt_dir.mkdir(parents=True, exist_ok=True)
+        (rt_dir / "dangling").symlink_to(self.fuchsia_dir / "does_not_exist")
+        reentry_script.write_text(
+            """#!/bin/bash
+set -euo pipefail
+for arg in "$@"; do
+  case "${arg}" in
+    --build_event_json_file=*)
+      bep_file="${arg#--build_event_json_file=}"
+      printf '{"id":{"namedSet":{"id":"0"}},"namedSetOfFiles":{"files":[{"name":"tools/my_tool/my-tool","uri":"bytestream://rbe/blobs/1/1","pathPrefix":["bazel-out","x86_64-opt","bin"]}]}}\\n' > "${bep_file}"
+      ;;
+  esac
+done
+""",
+            encoding="utf-8",
+        )
+        stderr_stage = io.StringIO()
+        ctx_stage = self._make_context(
+            build_dir=build_dir,
+            env={"PATH": os.environ.get("PATH", "")},
+            stderr=stderr_stage,
+        )
+        with self.assertRaises(builder.HostToolBuildError) as stage_exc:
+            builder._run_bazel_build_and_stage(
+                context=ctx_stage,
+                cmd_name="my-tool",
+                target="//tools/my_tool:my-tool",
+                install_dir=install_dir,
+                stamp_file=stamp_file,
+            )
+        self.assertFalse(stage_exc.exception.reported)
+        builder.report_build_error(stderr_stage, stage_exc.exception)
+        self.assertTrue(stage_exc.exception.reported)
+        self.assertIn("ERROR: Broken symlink", stderr_stage.getvalue())
+        self.assertNotIn("ERROR: ERROR:", stderr_stage.getvalue())
+
+    def test_invoke_bazel_build_nonzero_exit_reporting(self) -> None:
+        build_dir = self.fuchsia_dir / "out/default"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        reentry_script = self.fuchsia_dir / builder._FX_REENTRY_REL_PATH
+        reentry_script.parent.mkdir(parents=True, exist_ok=True)
+
+        # 1. Empty/whitespace build log leaves reported=False so the caller
+        # emits the fallback exit-code diagnostic.
+        reentry_script.write_text(
+            "#!/bin/bash\nprintf '   \\n'\nexit 1\n", encoding="utf-8"
+        )
+        reentry_script.chmod(0o755)
+        stderr_empty = io.StringIO()
+        ctx_empty = self._make_context(
+            build_dir=build_dir,
+            env={"PATH": os.environ.get("PATH", "")},
+            stderr=stderr_empty,
+        )
+        install_dir = ctx_empty.install_dir()
+        bep_file = self.fuchsia_dir / "empty_bep.json"
+        with self.assertRaises(builder.HostToolBuildError) as empty_exc:
+            builder._invoke_bazel_build(
+                context=ctx_empty,
+                cmd_name="my-tool",
+                target="//tools/my_tool:my-tool",
+                clean_label="//tools/my_tool:my-tool",
+                install_dir=install_dir,
+                bep_file=bep_file,
+            )
+        self.assertFalse(empty_exc.exception.reported)
+        builder.report_build_error(stderr_empty, empty_exc.exception)
+        self.assertIn(
+            "ERROR: Failed to build host tool 'my-tool' (//tools/my_tool:my-tool) with exit code 1.",
+            stderr_empty.getvalue(),
+        )
+
+        # 2. Non-empty build log is streamed to stderr and marks reported=True
+        # so report_build_error does not append a duplicate error line.
+        reentry_script.write_text(
+            "#!/bin/bash\necho 'BUILD_FAILED_DETAIL' >&2\nexit 2\n",
+            encoding="utf-8",
+        )
+        reentry_script.chmod(0o755)
+        stderr_logged = io.StringIO()
+        ctx_logged = self._make_context(
+            build_dir=build_dir,
+            env={"PATH": os.environ.get("PATH", "")},
+            stderr=stderr_logged,
+        )
+        with self.assertRaises(builder.HostToolBuildError) as logged_exc:
+            builder._invoke_bazel_build(
+                context=ctx_logged,
+                cmd_name="my-tool",
+                target="//tools/my_tool:my-tool",
+                clean_label="//tools/my_tool:my-tool",
+                install_dir=install_dir,
+                bep_file=bep_file,
+            )
+        self.assertTrue(logged_exc.exception.reported)
+        self.assertIn("BUILD_FAILED_DETAIL", stderr_logged.getvalue())
+        before_report = stderr_logged.getvalue()
+        builder.report_build_error(stderr_logged, logged_exc.exception)
+        self.assertEqual(stderr_logged.getvalue(), before_report)
+
+    @mock.patch.object(builder, "sys", autospec=True, spec_set=True)
+    @mock.patch.object(
+        builder,
+        "ensure_registered_host_tool",
+        autospec=True,
+        spec_set=True,
+    )
+    def test_builder_main_prints_unreported_host_tool_build_error_once(
+        self, mock_ensure: mock.MagicMock, mock_sys: mock.MagicMock
+    ) -> None:
+        mock_ensure.side_effect = builder.HostToolBuildError(
+            "unexpected staging failure"
+        )
+        stderr_unreported = io.StringIO()
+        mock_sys.stderr = stderr_unreported
+        rc = builder.main(("--fuchsia-dir", str(self.fuchsia_dir), "my-tool"))
+        self.assertEqual(rc, 1)
+        self.assertEqual(
+            stderr_unreported.getvalue().strip(),
+            "ERROR: unexpected staging failure",
+        )
+
+        mock_ensure.side_effect = builder.HostToolBuildError(
+            "ERROR: already printed", reported=True
+        )
+        stderr_reported = io.StringIO()
+        mock_sys.stderr = stderr_reported
+        rc_reported = builder.main(
+            ("--fuchsia-dir", str(self.fuchsia_dir), "my-tool")
+        )
+        self.assertEqual(rc_reported, 1)
+        self.assertEqual(stderr_reported.getvalue(), "")
 
     def test_compute_rebuild_reason_and_wait_for_active_build(self) -> None:
         build_dir = self.fuchsia_dir / "out/default"

@@ -12,6 +12,7 @@ import dataclasses
 import fcntl
 import functools
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -93,7 +94,6 @@ _SHARED_RUNTIME_IO_CHUNK_BYTES = 1024 * 1024
 _RUNTIME_DIR_ALT_RE = re.compile(
     rb"/([A-Za-z0-9_.+-]+)" + re.escape(_RUNTIME_DIR_SUFFIX_BYTES)
 )
-_BEP_FILE_URI_RE = re.compile(r'"uri"\s*:\s*"file://([^"]+)"')
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _BAZEL_PROGRESS_RE = re.compile(
     r"^(?:\[\s*[\d,]+\s*/\s*[\d,]+\]\s+.*"
@@ -125,6 +125,22 @@ _STAGED_PYTHON_ENV_KEYS = frozenset(
 
 class HostToolBuildError(RuntimeError):
     """Raised when a registered host tool cannot be resolved or built."""
+
+    def __init__(self, message: str, *, reported: bool = False) -> None:
+        super().__init__(message)
+        self.reported = reported
+
+
+def report_build_error(stderr: TextIO, exc: HostToolBuildError) -> None:
+    """Print an unreported HostToolBuildError message to stderr once."""
+    if exc.reported:
+        return
+    msg = str(exc).strip()
+    if msg:
+        if not msg.startswith("ERROR:"):
+            msg = f"ERROR: {msg}"
+        print(msg, file=stderr)
+    exc.reported = True
 
 
 @dataclasses.dataclass(frozen=True)
@@ -922,7 +938,7 @@ def _check_not_recursive_build(
             "ERROR: Tools invoked during 'fx build' must remain scripts rather than Bazel-built host tools."
         )
         print(msg, file=context.stderr)
-        raise HostToolBuildError(msg)
+        raise HostToolBuildError(msg, reported=True)
 
 
 def _raise_ancestor_build_lock_error(
@@ -945,7 +961,7 @@ def _raise_ancestor_build_lock_error(
         "ERROR: Tools invoked during 'fx build' must remain scripts rather than Bazel-built host tools."
     )
     print(msg, file=context.stderr)
-    raise HostToolBuildError(msg)
+    raise HostToolBuildError(msg, reported=True)
 
 
 def _build_fx_reentry_env(
@@ -1001,7 +1017,7 @@ def _invoke_bazel_build(
     if not (reentry_script.is_file() and os.access(reentry_script, os.X_OK)):
         msg = f"ERROR: Cannot build host tool '{cmd_name}' ({target}): fx-reentry not found at {reentry_script}."
         print(msg, file=context.stderr)
-        raise HostToolBuildError(msg)
+        raise HostToolBuildError(msg, reported=True)
 
     build_env = _build_fx_reentry_env(context, cmd_name)
     log_dir = install_dir / ".bazel_logs"
@@ -1026,6 +1042,7 @@ def _invoke_bazel_build(
         f"@{clean_label}",
         "--",
         "--experimental_convenience_symlinks=ignore",
+        "--remote_download_outputs=toplevel",
         f"--build_event_json_file={bep_file}",
     )
     with log_file.open("w", encoding="utf-8") as lf:
@@ -1071,15 +1088,97 @@ def _invoke_bazel_build(
         context.stderr.flush()
 
     if build_rc != 0:
+        log_written = False
         try:
-            context.stderr.write(
-                log_file.read_text(encoding="utf-8", errors="replace")
-            )
+            log_text = log_file.read_text(encoding="utf-8", errors="replace")
+            if log_text.strip():
+                context.stderr.write(log_text)
+                log_written = True
         except OSError:
             pass
         raise HostToolBuildError(
-            f"Failed to build host tool '{cmd_name}' ({target}) with exit code {build_rc}."
+            f"Failed to build host tool '{cmd_name}' ({target}) with exit code {build_rc}.",
+            reported=log_written,
         )
+
+
+def _bep_file_entry_to_local_path(
+    file_entry: Mapping[str, Any],
+    execroot: Path,
+) -> str | None:
+    uri = file_entry.get("uri")
+    if isinstance(uri, str) and uri.startswith("file://"):
+        return urllib.parse.unquote(uri.removeprefix("file://"))
+
+    name = file_entry.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+
+    raw_prefix = file_entry.get("pathPrefix")
+    if raw_prefix is not None and not isinstance(raw_prefix, list):
+        return None
+    parts: Sequence[str]
+    if raw_prefix is not None and raw_prefix:
+        if not all(isinstance(part, str) and part for part in raw_prefix):
+            return None
+        parts = (*raw_prefix, name)
+    elif name.startswith("bazel-out/"):
+        parts = (name,)
+    else:
+        return None
+
+    for part in parts:
+        part_path = Path(part)
+        if part_path.is_absolute() or ".." in part_path.parts:
+            return None
+    return str(execroot.joinpath(*parts))
+
+
+def _collect_bep_file_paths(
+    bep_file: Path,
+    default_execroot: Path,
+) -> Sequence[str]:
+    execroot = default_execroot
+    file_entries: list[Mapping[str, Any]] = []
+    for raw_line in bep_file.read_text(
+        encoding="utf-8", errors="replace"
+    ).splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        workspace_info = event.get("workspaceInfo")
+        if (
+            isinstance(workspace_info, dict)
+            and isinstance(
+                local_exec_root := workspace_info.get("localExecRoot"), str
+            )
+            and local_exec_root
+        ):
+            execroot = Path(local_exec_root)
+        named_set = event.get("namedSetOfFiles")
+        if isinstance(named_set, dict):
+            files = named_set.get("files")
+            if isinstance(files, list):
+                file_entries.extend(
+                    entry for entry in files if isinstance(entry, dict)
+                )
+        elif isinstance(event.get("uri"), str) or isinstance(
+            event.get("pathPrefix"), list
+        ):
+            file_entries.append(event)
+
+    return tuple(
+        local_path
+        for entry in file_entries
+        if (local_path := _bep_file_entry_to_local_path(entry, execroot))
+        is not None
+    )
 
 
 def _find_binary_in_bep(
@@ -1104,28 +1203,28 @@ def _find_binary_in_bep(
         else f"{target_name}/{cmd_name}"
     )
 
-    bep_text = bep_file.read_text(encoding="utf-8", errors="replace")
+    expected_output_base = bazel_top_dir / "output_base"
+    default_execroot = expected_output_base / "execroot" / "_main"
     cand1: str | None = None
     fallback: str | None = None
     best: str | None = None
 
-    for m in _BEP_FILE_URI_RE.finditer(bep_text):
-        uri = urllib.parse.unquote(m.group(1))
-        bazel_out_idx = uri.rfind("/bazel-out/")
+    for candidate_path in _collect_bep_file_paths(bep_file, default_execroot):
+        bazel_out_idx = candidate_path.rfind("/bazel-out/")
         if bazel_out_idx != -1:
-            bin_idx = uri.find("/bin/", bazel_out_idx)
+            bin_idx = candidate_path.find("/bin/", bazel_out_idx)
             if bin_idx != -1:
-                rel = uri[bin_idx + len("/bin/") :]
+                rel = candidate_path[bin_idx + len("/bin/") :]
                 if rel == want3:
-                    best = uri
+                    best = candidate_path
                     break
                 if rel == want1 and cand1 is None:
-                    cand1 = uri
+                    cand1 = candidate_path
                     if want1 == want2:
-                        best = uri
+                        best = candidate_path
                         break
                 if rel == want2 and fallback is None:
-                    fallback = uri
+                    fallback = candidate_path
 
     if best is None and cand1 and fallback and cand1 != fallback:
         cand1_path = Path(cand1)
@@ -1146,7 +1245,6 @@ def _find_binary_in_bep(
         )
 
     built_bin_path = Path(built_bin_str)
-    expected_output_base = bazel_top_dir / "output_base"
     real_output_base: Path | None = None
     if expected_output_base.is_dir():
         real_output_base = expected_output_base.resolve()
@@ -1518,14 +1616,14 @@ def ensure_registered_host_tool(
         if reg_entry is None:
             msg = f"ERROR: Unknown registered host tool '{cmd_name}'."
             print(msg, file=err_stream)
-            raise HostToolBuildError(msg)
+            raise HostToolBuildError(msg, reported=True)
         target = str(reg_entry.target or "")
         script_rel = str(reg_entry.script or "")
 
     if no_build is True and force_build is True:
         msg = "ERROR: --no-build and --build are mutually exclusive."
         print(msg, file=err_stream)
-        raise HostToolBuildError(msg)
+        raise HostToolBuildError(msg, reported=True)
     if force_build is True and no_build is None:
         no_build = False
     elif no_build is True and force_build is None:
@@ -1536,7 +1634,7 @@ def ensure_registered_host_tool(
         if env_force_host and env_no_host:
             msg = "ERROR: --no-build and --build are mutually exclusive."
             print(msg, file=err_stream)
-            raise HostToolBuildError(msg)
+            raise HostToolBuildError(msg, reported=True)
         if env_force_host:
             force_build = True
             no_build = False
@@ -1558,12 +1656,12 @@ def ensure_registered_host_tool(
             if not script_abs.is_file():
                 msg = f"ERROR: Registered script for '{cmd_name}' does not exist: {script_abs}"
                 print(msg, file=err_stream)
-                raise HostToolBuildError(msg)
+                raise HostToolBuildError(msg, reported=True)
         else:
             if not (script_abs.is_file() and os.access(script_abs, os.X_OK)):
                 msg = f"ERROR: Registered script for '{cmd_name}' is missing or not executable: {script_abs}"
                 print(msg, file=err_stream)
-                raise HostToolBuildError(msg)
+                raise HostToolBuildError(msg, reported=True)
         context.emit_registry_action(
             f"skip build '{cmd_name}': script mode, running //{clean_rel} directly",
         )
@@ -1574,7 +1672,7 @@ def ensure_registered_host_tool(
     if not clean_label.startswith("//"):
         msg = f"ERROR: Invalid Bazel target '{target}' for registered host tool '{cmd_name}': must start with '//'"
         print(msg, file=err_stream)
-        raise HostToolBuildError(msg)
+        raise HostToolBuildError(msg, reported=True)
 
     paths = _ToolStagingPaths.for_tool(
         context.install_dir(vendor=vendor), cmd_name
@@ -1598,7 +1696,7 @@ def ensure_registered_host_tool(
             f"ERROR: Run 'fx {cmd_name}' without --no-build or 'fx build --host @{clean_label}' first."
         )
         print(msg, file=err_stream)
-        raise HostToolBuildError(msg)
+        raise HostToolBuildError(msg, reported=True)
 
     # Fast path (unlocked)
     if (
@@ -1647,7 +1745,7 @@ def ensure_registered_host_tool(
                 'ERROR: Run "fx set" to create a new build directory, or specify one with --dir'
             )
             print(msg, file=err_stream)
-            raise HostToolBuildError("No build directory found.")
+            raise HostToolBuildError("No build directory found.", reported=True)
         context = context.with_build_dir(resolved_build_dir)
 
     # Per-tool lock coordinates concurrent staging of `cmd_name`, whereas the
@@ -1740,7 +1838,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             no_build=True if ns.no_build else None,
             force_build=True if ns.build else None,
         )
-    except HostToolBuildError:
+    except HostToolBuildError as exc:
+        report_build_error(context.stderr, exc)
         return 1
     print(resolved)
     return 0

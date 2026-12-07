@@ -938,7 +938,8 @@ def _dispatch_direct_command(
             no_build=no_build,
             force_build=force_build,
         )
-    except builder.HostToolBuildError:
+    except builder.HostToolBuildError as exc:
+        builder.report_build_error(err, exc)
         if os.environ.get("FX_NO_BUILD_HOST_TOOL") != "1":
             for sub_arg in target_args:
                 if sub_arg in ("--no-build", "--build"):

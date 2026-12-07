@@ -1031,7 +1031,7 @@ EOF
 
   # Verify fx-reentry build was invoked for target with expected flags and env
   BT_ASSERT_FILE_EXISTS "${BT_TEMP_DIR}/out/default/build.mock_state"
-  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/out/default/build.mock_state" "ARGS=--no-checks --no-status --no-resultstore --skip-auth-check --host @//scripts/developer:my-reg-tool -- --experimental_convenience_symlinks=ignore --build_event_json_file="
+  BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/out/default/build.mock_state" "ARGS=--no-checks --no-status --no-resultstore --skip-auth-check --host @//scripts/developer:my-reg-tool -- --experimental_convenience_symlinks=ignore --remote_download_outputs=toplevel --build_event_json_file="
   BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/out/default/build.mock_state" "FX_ENTRY_CMD=my-reg-tool"
   BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/out/default/build.mock_state" "FX_BUILD_RBE_AUTH_TYPE=<unset>"
   BT_EXPECT_FILE_CONTAINS_SUBSTRING "${BT_TEMP_DIR}/out/default/build.mock_state" "TUI_ENABLED=0"
