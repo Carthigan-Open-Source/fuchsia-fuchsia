@@ -5621,6 +5621,7 @@ where
             ConnectError::NoRoute
         },
     )?;
+    let mss = Mss::from_mms(device_mms).ok_or(ConnectError::NoRoute)?;
 
     let conn_addr =
         demux.update_demux_state_for_connect(core_ctx, |demux_id, DemuxState { socketmap }| {
@@ -5669,25 +5670,24 @@ where
             Ok::<_, ConnectError>(conn_addr)
         })?;
 
-    let isn = isn.generate::<SocketIpAddr<WireI::Addr>, NonZeroU16>(
-        bindings_ctx.now(),
-        conn_addr.ip.local,
-        conn_addr.ip.remote,
-    );
-    let timestamp_offset = timestamp_offset.generate::<SocketIpAddr<WireI::Addr>, NonZeroU16>(
-        bindings_ctx.now(),
-        conn_addr.ip.local,
-        conn_addr.ip.remote,
-    );
-
-    let now = bindings_ctx.now();
-    let mss = Mss::from_mms(device_mms).ok_or(ConnectError::NoRoute)?;
-
-    // No more errors can occur after here, because we're taking active_open
-    // buffers out. Use a closure to guard against bad evolution.
+    // No more errors can occur after here, because we've updated the demux
+    // state and are taking active_open buffers out. Use a closure to guard
+    // against bad evolution.
     let active_open = active_open.take();
     let max_receive_buffer_size = bindings_ctx.settings().receive_buffer.max();
     Ok((move || {
+        let isn = isn.generate::<SocketIpAddr<WireI::Addr>, NonZeroU16>(
+            bindings_ctx.now(),
+            conn_addr.ip.local,
+            conn_addr.ip.remote,
+        );
+        let timestamp_offset = timestamp_offset.generate::<SocketIpAddr<WireI::Addr>, NonZeroU16>(
+            bindings_ctx.now(),
+            conn_addr.ip.local,
+            conn_addr.ip.remote,
+        );
+
+        let now = bindings_ctx.now();
         let (syn_sent, syn) = Closed::<Initial>::connect(
             isn,
             timestamp_offset,
@@ -6137,6 +6137,7 @@ mod tests {
         // Marks to attach for incoming packets.
         recv_packet_marks: netstack3_base::Marks,
         sent_gso_info: Vec<Option<TransportGsoInfo>>,
+        link_mtu: Mtu,
     }
 
     impl<D: FakeStrongDeviceId, BT: TcpBindingsTypes> ContextProvider for TcpCoreCtx<D, BT> {
@@ -6457,7 +6458,7 @@ mod tests {
         where
             O: RouteResolutionOptions<I>,
         {
-            Ok(Mms::from_mtu::<I>(LINK_MTU, 0).unwrap())
+            Ok(Mms::from_mtu::<I>(self.link_mtu, 0).unwrap())
         }
     }
 
@@ -6855,6 +6856,7 @@ mod tests {
                 ip_socket_ctx: FakeCoreCtx::with_state(state),
                 recv_packet_marks: Default::default(),
                 sent_gso_info: Default::default(),
+                link_mtu: LINK_MTU,
             }
         }
     }
@@ -11536,5 +11538,50 @@ mod tests {
             assert_eq!(info_gso_size, gso_size);
             gso_segs.get()
         })
+    }
+
+    // Regression test for https://fxbug.dev/587977972: connect fails without
+    // leaving a stale entry or removing a bound entry in demux when the link
+    // MTU is too small for the minimum TCP MSS.
+    #[ip_test(I)]
+    #[test_case::test_matrix([false, true], [false, true])]
+    fn connect_fails_mtu_too_small_preserves_demux<I: TcpTestIpExt>(
+        bind_before_connect: bool,
+        retry_connect: bool,
+    ) where
+        TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>:
+            TcpContext<I, TcpBindingsCtx<FakeDeviceId>>,
+    {
+        set_logger_for_test();
+        let mut ctx = TcpCtx::with_core_ctx(TcpCoreCtx::new::<I>(
+            I::TEST_ADDRS.local_ip,
+            I::TEST_ADDRS.remote_ip,
+        ));
+        let small_mtu = Mtu::new(u32::from(Mss::MIN.get()));
+        let small_mms = Mms::from_mtu::<I>(small_mtu, 0).expect("valid IP MMS");
+        assert_eq!(Mss::from_mms(small_mms), None);
+        ctx.core_ctx.link_mtu = small_mtu;
+
+        let mut api = ctx.tcp_api::<I>();
+        let socket = api.create(Default::default());
+        if bind_before_connect {
+            api.bind(&socket, Some(ZonedAddr::Unzoned(I::TEST_ADDRS.local_ip)), Some(PORT_1))
+                .expect("bind should succeed");
+        }
+
+        assert_eq!(
+            api.connect(&socket, Some(ZonedAddr::Unzoned(I::TEST_ADDRS.remote_ip)), PORT_2),
+            Err(ConnectError::NoRoute),
+        );
+
+        if retry_connect {
+            ctx.core_ctx.link_mtu = LINK_MTU;
+            let mut api = ctx.tcp_api::<I>();
+            assert_eq!(
+                api.connect(&socket, Some(ZonedAddr::Unzoned(I::TEST_ADDRS.remote_ip)), PORT_2),
+                Ok(()),
+            );
+        }
+        ctx.tcp_api::<I>().close(socket);
     }
 }
