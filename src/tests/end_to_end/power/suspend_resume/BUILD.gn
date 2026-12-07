@@ -10,14 +10,20 @@ if (is_host) {
     main_source = "suspend_resume_test.py"
     libraries = [ "//src/tests/end_to_end/power/suspend_resume_test_cases" ]
 
-    environments = [ nelson_env ]
+    environments = [
+      iris_env,
+      nelson_env,
+    ]
   }
 
   python_mobly_test("no_suspend_on_usb_test") {
     main_source = "no_suspend_on_usb_test.py"
     libraries = [ "//src/tests/end_to_end/power/suspend_resume_test_cases" ]
 
-    environments = [ nelson_env ]
+    environments = [
+      iris_env,
+      nelson_env,
+    ]
   }
 }
 
