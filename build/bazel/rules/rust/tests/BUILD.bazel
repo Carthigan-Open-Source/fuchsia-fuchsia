@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load(":cdylib_with_hdrs_test.bzl", "cdylib_with_hdrs_test_suite")
 load(":clippy_test.bzl", "clippy_test_suite")
 load(":dylib_link_boundary_test.bzl", "dylib_link_boundary_test_suite")
@@ -30,11 +32,32 @@ unit_test_build_flags_test_suite(
     name = "unit_test_build_flags_tests",
 )
 
-# Targets for which building (i.e. linking) successfully is the test.
+# Exercises `//build/config/fuchsia:static_cpp_standard_library` `rustflags`
+# when linking a Rust target on Fuchsia.
+rustc_binary(
+    name = "rust_binary_with_static_cpp_standard_library",
+    testonly = True,
+    srcs = ["main.rs"],
+    build_flags = ["//build/config/fuchsia:static_cpp_standard_library"],
+    edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+# Targets for which building (i.e. linking) successfully on Fuchsia is the test.
 filegroup(
     name = "build_only_tests",
     testonly = True,
+    srcs = [":rust_binary_with_static_cpp_standard_library"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
+)
+
+# Targets for which building (i.e. linking) successfully on host is the test.
+filegroup(
+    name = "targets_to_build_in_host_configurations",
+    testonly = True,
     srcs = [":shlib_with_rust_staticlib"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
 

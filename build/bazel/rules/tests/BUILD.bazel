@@ -96,6 +96,7 @@ filegroup(
         "//build/bazel/rules/fidl/tests:api_level_and_cpu_combinations_build_only_tests",
         "//build/bazel/rules/fidl/tests:build_only_tests",
         "//build/bazel/rules/fuzzing/tests:build_only_tests",
+        "//build/bazel/rules/rust/tests:build_only_tests",
         # Tests `fostr_fidl()`.
         "//src/lib/fostr/build/tests:build_only_tests",
         # Tests `power_config()`.
@@ -181,7 +182,7 @@ filegroup(
         "//build/bazel/rules/host_tests/tests/environments:build_only_tests",
         "//build/bazel/rules/python/tests:analysis_tests",
         "//build/bazel/rules/rust/tests",
-        "//build/bazel/rules/rust/tests:build_only_tests",
+        "//build/bazel/rules/rust/tests:targets_to_build_in_host_configurations",
         "//build/bazel/rules/rust/tests/rules_rust_flags:analysis_tests",
         "//build/bazel/rules/rust/tests/rules_rust_flags:build_only_tests",
         "//build/config/sanitizers/tests:analysis_tests",

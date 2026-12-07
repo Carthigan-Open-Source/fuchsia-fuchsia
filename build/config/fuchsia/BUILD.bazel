@@ -231,27 +231,42 @@ build_flags(
 # The `static_cpp_standard_library` C++ toolchain feature provides a subset of
 # these flags. Use this target where the equivalent GN config is needed, e.g.
 # for targets converted to GN by bazel2gn.
+#
+# Rust targets that link C++ code need these libraries too, but the `rustflags`
+# intentionally differ from BUILD.gn, because GN and Bazel give rustc a
+# different linker program, and `-Clink-arg` passes its value verbatim to
+# that program:
+#
+# * GN overrides rustc's linker with lld itself (`-Clinker=.../lld` in the
+#   `compiler` config), so BUILD.gn passes raw lld arguments:
+#   `--push-state -Bstatic -lc++ -Bdynamic -lm --pop-state -l:libunwind.a`.
+# * Bazel has no such override: @rules_rust always links with the C++
+#   toolchain's linker (`cc_common.get_tool_for_action()`), which is clang with
+#   `--driver-mode=g++` (the `clang_driver_mode_cxx` feature in
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl).
+#   clang rejects the raw lld arguments ("unknown argument: '--push-state'"),
+#   so pass it the `ldflags` themselves, which it expands to lld arguments
+#   equivalent to the ones GN passes.
+_STATIC_CPP_STANDARD_LIBRARY_LDFLAGS = [
+    # Use libc++ as the C++ standard library.
+    "-stdlib=libc++",
+
+    # Use libunwind as the unwinder.
+    "-unwindlib=libunwind",
+
+    # Request static linking for standard C++ library. Despite the name, this
+    # option applies to both libstdc++ and libc++, whichever is used by Clang.
+    "-static-libstdc++",
+
+    # Request static linking for unwinder. Despite the name, this option
+    # applies to both libgcc and libunwind, whichever is used by Clang.
+    "-static-libgcc",
+]
+
 build_flags(
     name = "static_cpp_standard_library",
-    ldflags = [
-        # Use libc++ as the C++ standard library.
-        "-stdlib=libc++",
-
-        # Use libunwind as the unwinder.
-        "-unwindlib=libunwind",
-
-        # Request static linking for standard C++ library. Despite the name, this
-        # option applies to both libstdc++ and libc++, whichever is used by Clang.
-        "-static-libstdc++",
-
-        # Request static linking for unwinder. Despite the name, this option
-        # applies to both libgcc and libunwind, whichever is used by Clang.
-        "-static-libgcc",
-    ],
-    # -static-libstdc++ and -static-libgcc options are handled by the C++
-    # compiler driver (that is clang), whereas these link-args get passed
-    # straight to lld by rustc and need to be expanded manually.
-    rustflags = ["-Clink-args=--push-state -Bstatic -lc++ -Bdynamic -lm --pop-state -l:libunwind.a"],
+    ldflags = _STATIC_CPP_STANDARD_LIBRARY_LDFLAGS,
+    rustflags = ["-Clink-arg=" + flag for flag in _STATIC_CPP_STANDARD_LIBRARY_LDFLAGS],
     visibility = ["//visibility:public"],
 )
 # LINT.ThenChange(BUILD.gn:static_cpp_standard_library)
