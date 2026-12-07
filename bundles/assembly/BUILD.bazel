@@ -1559,7 +1559,7 @@ assembly_input_bundle(
     name = "core_realm_networking",
     base_packages = [
         # Hardware Information
-        "//bundles/assembly/bazel_inputs/src/hwinfo",
+        "//src/hwinfo",
         # System Time
         "//src/sys/time/timekeeper:timekeeper-without-config",
         "//src/sys/time/httpsdate_time_source:httpsdate-time-source-pull",

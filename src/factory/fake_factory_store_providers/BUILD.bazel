@@ -20,6 +20,14 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    [
+        "meta/fake_misc.cml",
+        "meta/misc_retail.cml",
+    ],
+    visibility = ["//src/hwinfo:__pkg__"],
+)
+
 rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],
@@ -47,6 +55,7 @@ fx_packaged_binary(
     name = "fake_factory_store_provider_packaged_bin",
     binary = ":bin",
     binary_name = "fake_factory_store_provider",
+    visibility = ["//src/hwinfo:__pkg__"],
 )
 
 fx_component_manifest(

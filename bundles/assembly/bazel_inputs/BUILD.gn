@@ -630,7 +630,7 @@ group("heapdump_global_collector") {
 }
 
 group("core_realm_networking") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/hwinfo" ]
+  deps = []
 }
 
 group("timekeeper_persistence") {

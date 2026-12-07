@@ -1,0 +1,371 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_rust_lib",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_binary(
+    name = "hwinfo_bin",
+    srcs = [
+        "src/config.rs",
+        "src/hwinfo_server.rs",
+        "src/main.rs",
+    ],
+    crate_name = "hwinfo",
+    edition = "2024",
+    deps = [
+        ":hwinfo_structured_config",
+        "//sdk/fidl/fuchsia.boot:fuchsia.boot_rust",
+        "//sdk/fidl/fuchsia.factory:fuchsia.factory_rust",
+        "//sdk/fidl/fuchsia.hwinfo:fuchsia.hwinfo_rust",
+        "//sdk/fidl/fuchsia.intl:fuchsia.intl_rust",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/rust/zbi",
+        "//src/lib/detect-stall",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:chrono",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+fx_packaged_binary(
+    name = "hwinfo_packaged_bin",
+    binary = ":hwinfo_bin",
+    binary_name = "hwinfo",
+)
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "hwinfo",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/hwinfo.cml",
+)
+
+fx_component(
+    name = "hwinfo_component",
+    compiled_manifest = ":manifest",
+    deps = [":hwinfo_packaged_bin"],
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "hwinfo_structured_config",
+    cm_label = ":manifest",
+)
+
+fx_package(
+    name = "hwinfo",
+    components = [":hwinfo_component"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_component_manifest(
+    name = "fake_misc_manifest",
+    testonly = True,
+    component_name = "fake_factory_store_providers",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "//src/factory/fake_factory_store_providers:meta/fake_misc.cml",
+)
+
+fx_component(
+    name = "fake_misc_component",
+    testonly = True,
+    compiled_manifest = ":fake_misc_manifest",
+    deps = [
+        "//src/factory/fake_factory_store_providers:fake_factory_store_provider_packaged_bin",
+    ],
+)
+
+fx_component_manifest(
+    name = "misc_retail_manifest",
+    testonly = True,
+    component_name = "fake_factory_store_providers",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "//src/factory/fake_factory_store_providers:meta/misc_retail.cml",
+)
+
+fx_component(
+    name = "misc_retail_component",
+    testonly = True,
+    compiled_manifest = ":misc_retail_manifest",
+    deps = [
+        "//src/factory/fake_factory_store_providers:fake_factory_store_provider_packaged_bin",
+    ],
+)
+
+rustc_test(
+    name = "hwinfo_positive_test",
+    srcs = ["tests/hwinfo_positive_test.rs"],
+    crate_root = "tests/hwinfo_positive_test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.hwinfo:fuchsia.hwinfo_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+fx_packaged_binary(
+    name = "hwinfo_positive_test_packaged_bin",
+    testonly = True,
+    binary = ":hwinfo_positive_test",
+    binary_name = "hwinfo_positive_test",
+)
+
+fx_component_manifest(
+    name = "hwinfo_positive_tests_test_driver_manifest",
+    testonly = True,
+    component_name = "hwinfo_positive_tests_test_driver",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/hwinfo_positive_tests_test_driver.cml",
+)
+
+fx_component(
+    name = "hwinfo_positive_tests_test_driver",
+    testonly = True,
+    compiled_manifest = ":hwinfo_positive_tests_test_driver_manifest",
+    deps = [":hwinfo_positive_test_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "hwinfo_positive_tests_component_manifest",
+    testonly = True,
+    component_name = "hwinfo_positive_tests",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/hwinfo_positive_tests.cml",
+)
+
+fx_test_component(
+    name = "hwinfo_positive_tests_component",
+    compiled_manifest = ":hwinfo_positive_tests_component_manifest",
+)
+
+fx_package(
+    name = "hwinfo_positive_tests_package",
+    package_name = "hwinfo_positive_tests",
+    components = [
+        ":fake_misc_component",
+        ":hwinfo_component",
+        ":hwinfo_positive_tests_test_driver",
+    ],
+    resources = [
+        ":hwinfo_tests_config",
+        ":hwinfo_tests_factory_config",
+    ],
+    test_components = [":hwinfo_positive_tests_component"],
+)
+
+fx_test(
+    name = "hwinfo_positive_tests",
+    package = ":hwinfo_positive_tests_package",
+)
+
+rustc_test(
+    name = "hwinfo_negative_test",
+    srcs = ["tests/hwinfo_negative_test.rs"],
+    crate_root = "tests/hwinfo_negative_test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.hwinfo:fuchsia.hwinfo_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+fx_packaged_binary(
+    name = "hwinfo_negative_test_packaged_bin",
+    testonly = True,
+    binary = ":hwinfo_negative_test",
+    binary_name = "hwinfo_negative_test",
+)
+
+fx_component_manifest(
+    name = "hwinfo_negative_tests_test_driver_manifest",
+    testonly = True,
+    component_name = "hwinfo_negative_tests_test_driver",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/hwinfo_negative_tests_test_driver.cml",
+)
+
+fx_component(
+    name = "hwinfo_negative_tests_test_driver",
+    testonly = True,
+    compiled_manifest = ":hwinfo_negative_tests_test_driver_manifest",
+    deps = [":hwinfo_negative_test_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "hwinfo_negative_tests_component_manifest",
+    testonly = True,
+    component_name = "hwinfo_negative_tests",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/hwinfo_negative_tests.cml",
+)
+
+fx_test_component(
+    name = "hwinfo_negative_tests_component",
+    compiled_manifest = ":hwinfo_negative_tests_component_manifest",
+)
+
+fx_package(
+    name = "hwinfo_negative_tests_package",
+    package_name = "hwinfo_negative_tests",
+    components = [
+        ":fake_misc_component",
+        ":hwinfo_component",
+        ":hwinfo_negative_tests_test_driver",
+    ],
+    test_components = [":hwinfo_negative_tests_component"],
+)
+
+fx_test(
+    name = "hwinfo_negative_tests",
+    max_log_severity = "ERROR",
+    package = ":hwinfo_negative_tests_package",
+)
+
+rustc_test(
+    name = "hwinfo_retail_test",
+    srcs = ["tests/hwinfo_retail_test.rs"],
+    crate_root = "tests/hwinfo_retail_test.rs",
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.hwinfo:fuchsia.hwinfo_rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:anyhow",
+    ],
+)
+
+fx_packaged_binary(
+    name = "hwinfo_retail_test_packaged_bin",
+    testonly = True,
+    binary = ":hwinfo_retail_test",
+    binary_name = "hwinfo_retail_test",
+)
+
+fx_component_manifest(
+    name = "hwinfo_retail_tests_test_driver_manifest",
+    testonly = True,
+    component_name = "hwinfo_retail_tests_test_driver",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/hwinfo_retail_tests_test_driver.cml",
+)
+
+fx_component(
+    name = "hwinfo_retail_tests_test_driver",
+    testonly = True,
+    compiled_manifest = ":hwinfo_retail_tests_test_driver_manifest",
+    deps = [":hwinfo_retail_test_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "hwinfo_retail_tests_component_manifest",
+    testonly = True,
+    component_name = "hwinfo_retail_tests",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/hwinfo_retail_tests.cml",
+)
+
+fx_test_component(
+    name = "hwinfo_retail_tests_component",
+    compiled_manifest = ":hwinfo_retail_tests_component_manifest",
+)
+
+fx_package(
+    name = "hwinfo_retail_tests_package",
+    package_name = "hwinfo_retail_tests",
+    components = [
+        ":hwinfo_component",
+        ":hwinfo_retail_tests_test_driver",
+        ":misc_retail_component",
+    ],
+    resources = [
+        ":hwinfo_retail_tests_config",
+        ":hwinfo_retail_tests_factory_config",
+    ],
+    test_components = [":hwinfo_retail_tests_component"],
+)
+
+fx_test(
+    name = "hwinfo_retail_tests",
+    package = ":hwinfo_retail_tests_package",
+)
+
+resource(
+    name = "hwinfo_tests_factory_config",
+    srcs = ["testdata/test_misc.config"],
+    outputs = ["data/{{source_file_part}}"],
+)
+
+resource(
+    name = "hwinfo_tests_config",
+    srcs = ["testdata/board_config.json"],
+    outputs = ["hwinfo_positive_tests/{{source_file_part}}"],
+)
+
+resource(
+    name = "hwinfo_retail_tests_factory_config",
+    srcs = ["testdata/fuchsia.factory.MiscFactoryStoreProvider_retail.config"],
+    outputs = ["fake_factory_store_providers/{{source_file_part}}"],
+)
+
+resource(
+    name = "hwinfo_retail_tests_config",
+    srcs = ["testdata/board_config.json"],
+    outputs = ["hwinfo_retail_tests/{{source_file_part}}"],
+)
