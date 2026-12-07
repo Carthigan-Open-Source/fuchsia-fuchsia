@@ -29,7 +29,6 @@ rustc_library(
         "//third_party/rust_crates/vendor:either",
         "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:num-rational",
-        "//third_party/rust_crates/vendor:num-traits",
         "//third_party/rust_crates/vendor:rand",
         "//third_party/rust_crates/vendor:thiserror",
         "//third_party/rust_crates/vendor:zerocopy",

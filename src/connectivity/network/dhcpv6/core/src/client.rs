@@ -9,7 +9,6 @@ use derivative::Derivative;
 use log::{debug, info, warn};
 use net_types::ip::{Ipv6Addr, Subnet};
 use num_rational::Ratio;
-use num_traits::CheckedMul;
 use packet::serialize::InnerPacketBuilder;
 use packet_formats_dhcp::v6;
 use rand::{Rng, RngExt as _};
@@ -2322,14 +2321,14 @@ struct Requesting<I> {
 fn compute_t(min: v6::NonZeroTimeValue, ratio: Ratio<u32>) -> v6::NonZeroTimeValue {
     match min {
         v6::NonZeroTimeValue::Finite(t) => {
-            ratio.checked_mul(&Ratio::new_raw(t.get(), 1)).map_or(
-                v6::NonZeroTimeValue::Infinity,
-                |t| {
-                    v6::NonZeroTimeValue::Finite(v6::NonZeroOrMaxU32::new(t.to_integer()).expect(
-                        "non-zero ratio of NonZeroOrMaxU32 value should be NonZeroOrMaxU32",
-                    ))
-                },
-            )
+            let t = u64::from(t.get()) * u64::from(*ratio.numer()) / u64::from(*ratio.denom());
+            // Clamp to at least 1s so T1/T2 never round down to 0 (RFC 8415
+            // Section 14.2 forbids immediate retransmission).
+            let t = t.max(1);
+            u32::try_from(t)
+                .ok()
+                .and_then(v6::NonZeroOrMaxU32::new)
+                .map_or(v6::NonZeroTimeValue::Infinity, v6::NonZeroTimeValue::Finite)
         }
         v6::NonZeroTimeValue::Infinity => v6::NonZeroTimeValue::Infinity,
     }
@@ -8019,6 +8018,14 @@ mod tests {
                 v6::NonZeroTimeValue::Finite(v6::NonZeroOrMaxU32::new(40).expect("should succeed")),
                 v6::NonZeroTimeValue::Finite(v6::NonZeroOrMaxU32::new(70).expect("should succeed")),
             ),
+            // Regression test for https://fxbug.dev/587976739: when T1/T2 are 0
+            // and the minimum lifetime is 1, T1 clamps to 1 instead of panicking.
+            (
+                (1, 1, 0, 0),
+                (120, 180, 0, 0),
+                v6::NonZeroTimeValue::Finite(v6::NonZeroOrMaxU32::new(1).expect("should succeed")),
+                v6::NonZeroTimeValue::Finite(v6::NonZeroOrMaxU32::new(1).expect("should succeed")),
+            ),
         ] {
             let time = Instant::now();
             let Transition { state, actions: _, transaction_id } = Requesting::start(
@@ -8128,11 +8135,16 @@ mod tests {
             };
 
             assert!(expected_t1 <= expected_t2);
+            let renew_action = if expected_t1 == expected_t2 {
+                Action::CancelTimer(ClientTimerType::Renew)
+            } else {
+                timer_action(ClientTimerType::Renew, expected_t1)
+            };
             assert_eq!(
                 actions,
                 [
                     Action::CancelTimer(ClientTimerType::Retransmission),
-                    timer_action(ClientTimerType::Renew, expected_t1),
+                    renew_action,
                     timer_action(ClientTimerType::Rebind, expected_t2),
                 ]
                 .into_iter()
@@ -11351,6 +11363,30 @@ mod tests {
         finite_non_zero_time_value(50)
     )]
     #[test_case(v6::NonZeroTimeValue::Infinity, T2_T1_RATIO, v6::NonZeroTimeValue::Infinity)]
+    #[test_case(
+        finite_non_zero_time_value(1),
+        T1_MIN_LIFETIME_RATIO,
+        finite_non_zero_time_value(1);
+        "clamps_zero_to_one"
+    )]
+    #[test_case(
+        finite_non_zero_time_value(2_684_354_559),
+        T2_T1_RATIO,
+        finite_non_zero_time_value(4_294_967_294);
+        "max_finite_t2"
+    )]
+    #[test_case(
+        finite_non_zero_time_value(2_684_354_560),
+        T2_T1_RATIO,
+        v6::NonZeroTimeValue::Infinity;
+        "overflow_t2_saturates_to_infinity"
+    )]
+    #[test_case(
+        finite_non_zero_time_value(2_863_311_530),
+        Ratio::new_raw(3, 2),
+        v6::NonZeroTimeValue::Infinity;
+        "exact_u32_max_becomes_infinity"
+    )]
     #[test_case(
         finite_non_zero_time_value(INFINITY - 1),
         T2_T1_RATIO,
