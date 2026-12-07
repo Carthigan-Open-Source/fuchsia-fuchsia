@@ -9,27 +9,6 @@
         "third_party/bazel_vendor/bazel_sdk_oot/bazel_tools+remote_coverage_tools_extension+remote_coverage_tools/README.fuchsia",
         "third_party/bazel_vendor/bazel_sdk_oot/rules_kotlin+/README.fuchsia",
         "third_party/pigweed/README.fuchsia",
-        "third_party/shaderc/README.fuchsia",
-        "third_party/spirv-cross/README.fuchsia",
-        "third_party/spirv-headers/README.fuchsia",
-        "third_party/spirv-tools/README.fuchsia",
-        "third_party/tcpdump/README.fuchsia",
-        "third_party/volk/README.fuchsia",
-        "third_party/zstd/README.fuchsia",
-        "tools/bazel-docgen/third_party/stardoc/README.fuchsia",
-        "tools/check-licenses/readme/testdata/readme/README.fuchsia",
-        "zircon/README.fuchsia",
-        "zircon/kernel/README.fuchsia",
-        "zircon/scripts/README.fuchsia",
-        "zircon/system/README.fuchsia",
-        "zircon/third_party/lib/cortex-strings/README.fuchsia",
-        "zircon/third_party/lib/jitterentropy/README.fuchsia",
-        "zircon/third_party/uapp/dash/README.fuchsia",
-        "zircon/third_party/uapp/fsck-msdosfs/README.fuchsia",
-        "zircon/third_party/ulib/chromiumos-platform-ec/README.fuchsia",
-        "zircon/third_party/ulib/cksum/README.fuchsia",
-        "zircon/third_party/ulib/musl/README.fuchsia",
-        "zircon/third_party/ulib/musl/third_party/README.fuchsia",
-        "zircon/third_party/ulib/safemath/README.fuchsia"
+        "tools/check-licenses/readme/testdata/readme/README.fuchsia"
     ]
 }

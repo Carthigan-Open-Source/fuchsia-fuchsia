@@ -2,10 +2,9 @@
     "policy_exceptions": {
         "AllProjectsMustHaveALicense": [
             {
-                "bug": "TODO: b/missing",
-                "description": "First-party kernel and musl third_party with external license reference",
+                "bug": "b/585200385",
+                "description": "No standalone LICENSE file in directory; embedded source-file licenses are collected in NOTICE.fuchsia",
                 "paths": [
-                    "zircon",
                     "zircon/third_party/ulib/musl/third_party"
                 ]
             }

@@ -19,6 +19,14 @@
                     "third_party/rust_crates/vendor/siphasher-0.2.3/COPYING",
                     "third_party/rust_crates/vendor/siphasher-0.3.10/COPYING"
                 ]
+            },
+            {
+                "bug": "https://fxbug.dev/397749809",
+                "description": "LICENSE only contains the SPDX expression 'MIT OR Apache-2.0'; full license texts are in LICENSE-APACHE and LICENSE-MIT.",
+                "paths": [
+                    "third_party/rust_crates/vendor/half-2.7.1/LICENSE",
+                    "third_party/rust_crates/vendor/typenum-1.20.1/LICENSE"
+                ]
             }
         ]
     }

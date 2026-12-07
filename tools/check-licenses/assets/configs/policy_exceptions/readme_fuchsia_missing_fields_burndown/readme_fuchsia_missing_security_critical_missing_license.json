@@ -6,11 +6,7 @@
                 "description": "Missing required field 'License' | Missing required field 'Security Critical'",
                 "paths": [
                     "third_party/bazel_vendor/bazel_sdk_oot/apple_support+",
-                    "third_party/bazel_vendor/bazel_sdk_oot/rules_kotlin+",
-                    "tools/bazel-docgen/third_party/stardoc",
-                    "zircon/third_party/uapp/fsck-msdosfs",
-                    "zircon/third_party/ulib/musl",
-                    "zircon/third_party/ulib/safemath"
+                    "third_party/bazel_vendor/bazel_sdk_oot/rules_kotlin+"
                 ]
             }
         ]

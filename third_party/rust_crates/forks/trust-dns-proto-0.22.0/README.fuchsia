@@ -1,9 +1,12 @@
 Name: trust-dns-proto
+URL: https://github.com/bluejekyll/trust-dns
+Version: 0.22.0
+Revision: 19b4dc40c046b8d49991bd7b5969333771774f1b
+Security Critical: yes
 
-License: Apache-2.0, MIT, Misc
+License: Apache-2.0, MIT
 License File: LICENSE-APACHE
 License File: LICENSE-MIT
-Generated Notice File: NOTICE.fuchsia
 
 Description:
   trust-dns-proto is used by trust-dns-resolver and the Fuchsia DNS resolver for

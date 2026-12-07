@@ -83,13 +83,6 @@
                     "tools/check-licenses/assets/readmes/third_party/rust_crates/forks/valico/tests/schema/JSON-Schema-Test-Suite",
                     "tools/check-licenses/readme/testdata/readme"
                 ]
-            },
-            {
-                "bug": "b/514317894",
-                "description": "Found unknown/invalid fields | Missing required field 'License File'. At least one must be specified. | Missing required field 'License' | Missing required field 'Security Critical' | Missing required fields. Must specify either ('URL' AND 'Revision') OR ('CPEPrefix' AND 'Version')",
-                "paths": [
-                    "third_party/rust_crates/forks/bluetooth"
-                ]
             }
         ]
     }

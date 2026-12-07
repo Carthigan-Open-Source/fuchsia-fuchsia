@@ -1,0 +1,14 @@
+{
+    "allowed_licenses": {
+        "LGPL-3.0": [
+            {
+                "bug": "https://fxbug.dev/119313",
+                "description": "Android Emulator (AEMU) prebuilts including Qt 6 LGPL-3.0 notices (OSRB review https://fxbug.dev/119313; release-gfxstream tracked in b/405344910)",
+                "paths": [
+                    "prebuilt/third_party/android/aemu/release-gfxstream/linux-x64",
+                    "prebuilt/third_party/android/aemu/release/linux-x64"
+                ]
+            }
+        ]
+    }
+}

@@ -1,0 +1,28 @@
+{
+    "policy_exceptions": {
+        "AllFuchsiaAuthorSourceFilesMustHaveCopyrightHeaders": [
+            {
+                "bug": "b/585200385",
+                "description": "Third-party BSD-licensed files retained directly in Zircon tree",
+                "paths": [
+                    "zircon/kernel/lib/libc/strtol.cc",
+                    "zircon/system/ulib/virtio/include/virtio/virtio_ids.h",
+                    "zircon/system/ulib/virtio/include/virtio/virtio_ring.h"
+                ]
+            },
+            {
+                "bug": "b/585200385",
+                "description": "Synthetic diff test fixtures for babeldiff golden tests",
+                "paths": [
+                    "zircon/skills/babeldiff/tool/tests/fixtures/compass/after/zircon/kernel/arch/riscv64/compass.cc",
+                    "zircon/skills/babeldiff/tool/tests/fixtures/compass/after/zircon/kernel/arch/x86/src/compass.rs",
+                    "zircon/skills/babeldiff/tool/tests/fixtures/compass/before/zircon/kernel/arch/riscv64/compass.cc",
+                    "zircon/skills/babeldiff/tool/tests/fixtures/compass/before/zircon/kernel/arch/x86/compass.cc",
+                    "zircon/skills/babeldiff/tool/tests/fixtures/lantern/after/zircon/kernel/arch/toy/src/glow.rs",
+                    "zircon/skills/babeldiff/tool/tests/fixtures/lantern/after/zircon/kernel/arch/toy/src/lantern.rs",
+                    "zircon/skills/babeldiff/tool/tests/fixtures/lantern/before/zircon/kernel/arch/toy/lantern.cc"
+                ]
+            }
+        ]
+    }
+}

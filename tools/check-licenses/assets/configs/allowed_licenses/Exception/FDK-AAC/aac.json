@@ -1,0 +1,13 @@
+{
+    "allowed_licenses": {
+        "FDK-AAC": [
+            {
+                "bug": "b/585200385",
+                "description": "Legacy pre-existing Fraunhofer FDK AAC Codec Library for Android (previously exempted under AllLicenseTextsMustBeRecognized)",
+                "paths": [
+                    "third_party/android/platform/external/aac"
+                ]
+            }
+        ]
+    }
+}

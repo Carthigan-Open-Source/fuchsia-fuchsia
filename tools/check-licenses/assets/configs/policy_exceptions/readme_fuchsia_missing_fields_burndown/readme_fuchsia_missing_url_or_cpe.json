@@ -9,8 +9,7 @@
                     "prebuilt/third_party/llvm/fuchsia-x64",
                     "prebuilt/third_party/llvm/linux-arm64",
                     "prebuilt/third_party/llvm/linux-x64",
-                    "src/security/bin/root_ssl_certificates/third_party/cert",
-                    "zircon/scripts"
+                    "src/security/bin/root_ssl_certificates/third_party/cert"
                 ]
             },
             {

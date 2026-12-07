@@ -1,20 +1,29 @@
 Name: rapidhash
+URL: https://github.com/hoxxep/rapidhash
+Version: 1.4.0
+Revision: v1.4.0
+Security Critical: yes
+
+License: Apache-2.0, MIT
 License File: LICENSE-APACHE
-Description: Port of rapidhash: a fast and high quality hashing algorithm.
+License File: LICENSE-MIT
 
-* What is this crate used for?
-Stable and fast non-cryptographic hashing.
+Description:
+  Port of rapidhash: a fast and high quality hashing algorithm.
 
-* Are there any use restrictions? i.e. only for development hosts
-No.
+  * What is this crate used for?
+  Stable and fast non-cryptographic hashing.
 
-* What differs from upstream? Include a changelog if feasible.
-Removal of benches/quality.rs (see https://fxbug.dev/430651972).
+  * Are there any use restrictions? i.e. only for development hosts
+  No.
 
-* Are there any restrictions to how it should be rolled?
-Use caution when rolling major versions, which may cause hash outputs to
-change. Hash values *must* remain stable across versions. The upstream
-crate guarantees hash stability across minor version rolls and patches.
+  * What differs from upstream? Include a changelog if feasible.
+  Removal of benches/quality.rs (see https://fxbug.dev/430651972).
 
-* Is there anything else which makes this dependency "special"?
-No.
+  * Are there any restrictions to how it should be rolled?
+  Use caution when rolling major versions, which may cause hash outputs to
+  change. Hash values *must* remain stable across versions. The upstream
+  crate guarantees hash stability across minor version rolls and patches.
+
+  * Is there anything else which makes this dependency "special"?
+  No.

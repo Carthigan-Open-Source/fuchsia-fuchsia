@@ -532,3 +532,60 @@ func TestValidPolicies_Sorted(t *testing.T) {
 		t.Errorf("Expected ValidPolicies() to be sorted, got: %v", policies)
 	}
 }
+
+func TestValidator_UnclassifiedRequiresApproval(t *testing.T) {
+	fuchsiaDir := t.TempDir()
+	validator := NewValidator(fuchsiaDir, Config{
+		AllowedLicenses: map[string]map[string]RuleMetadata{
+			"Misc": {
+				"third_party/approved_unclassified": RuleMetadata{Bug: "test", Description: "test"},
+			},
+		},
+	})
+
+	inChan := make(chan pipeline.ClassifiedFile, 2)
+	// 1. Unclassified license pattern without allowlist entry -> must fail approval check.
+	inChan <- pipeline.ClassifiedFile{
+		Path:          filepath.Join(fuchsiaDir, "third_party", "unapproved_unclassified", "LICENSE"),
+		ProjectRoot:   filepath.Join(fuchsiaDir, "third_party", "unapproved_unclassified"),
+		IsLicenseFile: true,
+		ReadmePath:    filepath.Join(fuchsiaDir, "third_party", "unapproved_unclassified", "README.fuchsia"),
+		Matches:       []pipeline.LicenseMatch{{SPDXID: "Misc", MatchType: "Unclassified"}},
+	}
+	// 2. Unclassified license pattern with allowlist entry -> allowed.
+	inChan <- pipeline.ClassifiedFile{
+		Path:          filepath.Join(fuchsiaDir, "third_party", "approved_unclassified", "LICENSE"),
+		ProjectRoot:   filepath.Join(fuchsiaDir, "third_party", "approved_unclassified"),
+		IsLicenseFile: true,
+		ReadmePath:    filepath.Join(fuchsiaDir, "third_party", "approved_unclassified", "README.fuchsia"),
+		Matches:       []pipeline.LicenseMatch{{SPDXID: "Misc", MatchType: "Unclassified"}},
+	}
+	close(inChan)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	outChan, err := validator.Run(ctx, inChan)
+	if err != nil {
+		t.Fatalf("Failed to run validator: %v", err)
+	}
+
+	var errors []pipeline.ComplianceError
+	for err := range outChan {
+		errors = append(errors, err)
+	}
+
+	if len(errors) != 1 {
+		t.Fatalf("Expected 1 compliance error for unapproved Unclassified pattern, got %d: %v", len(errors), errors)
+	}
+	if errors[0].CheckName != CheckPatternApproval {
+		t.Errorf("Expected check name %s, got %s", CheckPatternApproval, errors[0].CheckName)
+	}
+	wantPath := filepath.Join(fuchsiaDir, "third_party", "unapproved_unclassified", "LICENSE")
+	if errors[0].FilePath != wantPath {
+		t.Errorf("Expected FilePath %q, got %q", wantPath, errors[0].FilePath)
+	}
+	if !strings.Contains(errors[0].Issue, "Misc (Unclassified)") {
+		t.Errorf("Expected error issue to mention 'Misc (Unclassified)', got: %s", errors[0].Issue)
+	}
+}

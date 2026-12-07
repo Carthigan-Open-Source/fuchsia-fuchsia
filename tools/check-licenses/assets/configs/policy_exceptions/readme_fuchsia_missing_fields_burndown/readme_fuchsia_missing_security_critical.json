@@ -6,18 +6,7 @@
                 "description": "Missing required field 'Security Critical'",
                 "paths": [
                     "third_party/flatbuffers",
-                    "third_party/pigweed",
-                    "third_party/shaderc",
-                    "third_party/spirv-cross",
-                    "third_party/spirv-headers",
-                    "third_party/spirv-tools",
-                    "third_party/tcpdump",
-                    "third_party/volk",
-                    "third_party/zstd",
-                    "zircon/third_party/lib/cortex-strings",
-                    "zircon/third_party/lib/jitterentropy",
-                    "zircon/third_party/uapp/dash",
-                    "zircon/third_party/ulib/chromiumos-platform-ec"
+                    "third_party/pigweed"
                 ]
             }
         ]
