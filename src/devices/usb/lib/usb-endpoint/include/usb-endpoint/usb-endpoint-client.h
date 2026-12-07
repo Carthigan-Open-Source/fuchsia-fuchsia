@@ -7,9 +7,15 @@
 
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
 #include <lib/zx/result.h>
+#include <zircon/assert.h>
 
+#include <condition_variable>
+#include <cstddef>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
+#include <thread>
 #include <vector>
 
 #include <usb/request-fidl.h>
@@ -97,9 +103,6 @@ class EndpointClientBase {
   // destructed.
   zx_status_t DeleteRequest(usb::FidlRequest&& request) __TA_REQUIRES(mutex_);
 
-  // Closes the endpoint client. This will free all requests and unmap all VMOs.
-  zx_status_t Close() __TA_EXCLUDES(mutex_);
-
   std::mutex& mutex() __TA_RETURN_CAPABILITY(mutex_) { return mutex_; }
 
   constexpr auto GetMapped() {
@@ -129,14 +132,29 @@ class EndpointClientBase {
   }
 
  protected:
-  // client_: protected so EndpointClient can access it in Init()
-  fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> client_;
+  // Unmaps free requests and initiates asynchronous teardown of |client_|. Called by
+  // EndpointClient::Close() while holding |mutex()| after callbacks have been disabled and drained.
+  zx_status_t CloseBaseLocked() __TA_REQUIRES(mutex_);
+
+  // Replaces any existing FIDL client (draining and unmapping stale free requests when rebinding),
+  // resets the single-shot teardown flag, and binds |client_| while holding |mutex()|. Returns any
+  // displaced SharedClient so the caller can destroy it after releasing |mutex()|.
+  [[nodiscard]] fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> BindClientLocked(
+      fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> client_end,
+      async_dispatcher_t* dispatcher,
+      fidl::AsyncEventHandler<fuchsia_hardware_usb_endpoint::Endpoint>* event_handler,
+      fidl::AnyTeardownObserver teardown_observer, bool drain_existing) __TA_REQUIRES(mutex_);
 
  private:
+  // Unmaps and removes all requests currently in |free_reqs_|.
+  zx_status_t UnmapFreeRequestsLocked() __TA_REQUIRES(mutex_);
+
   // Registers vmo_count VMOs with size vmo_size. Maps these VMOs and inserts corresponding requests
   // into the free_reqs_ pool. Returns the number of VMOs successfully registered. Called by
   // AddRequests.
   size_t RegisterVmos(size_t vmo_count, size_t vmo_size);
+
+  fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> client_;
 
   std::mutex mutex_;
 
@@ -156,6 +174,9 @@ class EndpointClientBase {
   // vmo_mapped_addrs_: maps buffer_id or VMO handle to mapped virtual address.
   std::map<uint64_t, usb::MappedVmo> vmo_mapped_addrs_ __TA_GUARDED(mutex_);
 
+  // Ensures CloseBase() invokes client_.AsyncTeardown() at most once.
+  bool teardown_initiated_ __TA_GUARDED(mutex_) = false;
+
   // Internal buffer_id counter used to produce unique buffer_ids for `RegisterVmos`.
   std::atomic_uint32_t buffer_id_ = 0;
 };
@@ -164,76 +185,376 @@ class EndpointClientBase {
 
 // EndpointClient helps manage common functionality for the client side of
 // `fuchsia_hardware_usb_endpoint::Endpoint`. Most notably, EndpointClient binds a client to make
-// calls such as `QueueRequest` and `RegisterVmos` and implements the corresponding
-// `fidl::AsyncEventHandler<fuchsia_hardware_usb_endpoint::Endpoint>` required to handle
-// `OnCompletion` events. EndpointClient is templated on `DeviceType` which should have a `void
-// (fuchsia_hardware_usb_endpoint::Completion)` function, which will be called for each completion
-// event received. All other common functionality implemented by EndpointClient are described in
-// detail in the `EndpointClientBase` class, which EndpointClient inherits from.
+// calls such as `QueueRequest` and `RegisterVmos` and manages an internal
+// `fidl::AsyncEventHandler<fuchsia_hardware_usb_endpoint::Endpoint>` to handle `OnCompletion`
+// events. EndpointClient is templated on `DeviceType` which should have a `void
+// (std::vector<fuchsia_hardware_usb_endpoint::Completion>)` function, which will be called for
+// each completion event received. All other common functionality implemented by EndpointClient is
+// described in detail in the `EndpointClientBase` class, which EndpointClient inherits from.
+//
+// Thread safety and lifetime:
+//   `~EndpointClient()` and `Close()` stop future callbacks and wait for any in-flight
+//   `OnCompletion` or `on_unbind` callback on another thread to finish before unmapping VMOs.
+//   However, when `EndpointClient` is a member of `DeviceType`, `~DeviceType()` and any members
+//   declared after `EndpointClient` are destroyed before `~EndpointClient()` runs. Callers that
+//   bind `EndpointClient` to a separate dispatcher must therefore stop/drain that dispatcher (or
+//   call `Close()`) before destroying `DeviceType` state accessed by callbacks.
 //
 // Example Usage:
 //   class SampleDeviceType {
 //    public:
 //    private:
-//     void RequestComplete(fuchsia_hardware_usb_endpoint::Completion completion);
+//     void RequestComplete(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
 //
-//     usb_endpoint::EndpointClient<SampleDeviceType> ep_{usb_endpoint::EndpointType::BULK, this,
-//                                                     std::mem_fn(&SampleDeviceType::RequestComplete)};
+//     usb::EndpointClient<SampleDeviceType> ep_{usb::EndpointType::BULK, this,
+//                                               std::mem_fn(&SampleDeviceType::RequestComplete)};
 //   };
 template <class DeviceType>
-class EndpointClient : public internal::EndpointClientBase,
-                       public fidl::AsyncEventHandler<fuchsia_hardware_usb_endpoint::Endpoint> {
+class EndpointClient : public internal::EndpointClientBase {
  public:
   using OnCompletionFuncType =
       std::__mem_fn<void (DeviceType::*)(std::vector<fuchsia_hardware_usb_endpoint::Completion>)>;
 
   EndpointClient(usb::EndpointType ep_type, DeviceType* device, OnCompletionFuncType on_completion)
-      : internal::EndpointClientBase(ep_type), device_(device), on_completion_(on_completion) {}
+      : internal::EndpointClientBase(ep_type),
+        device_(device),
+        on_completion_(on_completion),
+        event_handler_(std::make_shared<EventHandler>(device, on_completion)) {}
+
+  ~EndpointClient() { DisableAllCallbacks(); }
 
   // Init is templated on `ProtocolType`, which declares `ConnectToEndpoint(uint8_t ep_addr,
   // fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint>)`--either `fuchsia_hardware_usb::Usb`
   // or `fuchsia_hardware_usb_function::UsbFunction`. Init creates a connection between the server
-  // side endpoint and binds the client side to this.
+  // side endpoint and binds the client side to a co-owned event handler.
   template <typename ProtocolType>
   zx_status_t Init(uint8_t ep_addr, fidl::ClientEnd<ProtocolType>& client,
-                   async_dispatcher_t* dispatcher);
+                   async_dispatcher_t* dispatcher) __TA_EXCLUDES(mutex());
 
   zx_status_t Init(fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> client_end,
-                   async_dispatcher_t* dispatcher) {
-    client_.Bind(std::move(client_end), dispatcher, this);
+                   async_dispatcher_t* dispatcher) __TA_EXCLUDES(mutex()) {
+    if (!client_end.is_valid() || dispatcher == nullptr) {
+      FDF_LOG(ERROR, "Invalid endpoint client_end or dispatcher!");
+      return ZX_ERR_INVALID_ARGS;
+    }
+    std::shared_ptr<EventHandler> new_handler;
+    std::vector<std::shared_ptr<EventHandler>> handlers_to_drain;
+    bool replaced_binding = false;
+    {
+      std::scoped_lock lock(state_mutex_);
+      if (destroying_) {
+        return ZX_ERR_BAD_STATE;
+      }
+      if (!event_handler_->TryMarkBound()) {
+        draining_handlers_.push_back(std::move(event_handler_));
+        event_handler_ = std::make_shared<EventHandler>(device_, on_completion_, /*bound=*/true);
+        replaced_binding = true;
+      }
+      new_handler = event_handler_;
+      handlers_to_drain = draining_handlers_;
+    }
+    if (!handlers_to_drain.empty()) {
+      DrainHandlers(handlers_to_drain);
+      PruneDrainingHandlers();
+    }
+    // Commit binding under mutex() -> state_mutex_ so concurrent Init() and Close() calls
+    // linearize atomically and never bind |client_| to a superseded or deactivated handler.
+    fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> old_client;
+    {
+      std::scoped_lock base_lock(mutex());
+      std::scoped_lock state_lock(state_mutex_);
+      if (destroying_) {
+        return ZX_ERR_BAD_STATE;
+      }
+      if (event_handler_ != new_handler || !new_handler->IsActive()) {
+        return ZX_ERR_CANCELED;
+      }
+      EventHandler* raw_handler = new_handler.get();
+      old_client = BindClientLocked(std::move(client_end), dispatcher, raw_handler,
+                                    fidl::ShareUntilTeardown(std::move(new_handler)),
+                                    /*drain_existing=*/replaced_binding);
+    }
     return ZX_OK;
   }
 
-  // fidl::AsyncEventHandler implementation.
-  // OnCompletion: handles completed requests by calling on_completion_ for each request completed.
-  void OnCompletion(
-      fidl::Event<fuchsia_hardware_usb_endpoint::Endpoint::OnCompletion>& event) override {
-    on_completion_(device_, std::move(event.completion()));
-  }
-
-  void on_fidl_error(fidl::UnbindInfo error) override {
-    if (error.is_user_initiated() || error.is_peer_closed() || error.status() == ZX_ERR_CANCELED) {
-      FDF_LOG(DEBUG, "on_fidl_error: %s", error.FormatDescription().c_str());
-    } else {
-      FDF_LOG(ERROR, "on_fidl_error: %s", error.FormatDescription().c_str());
-    }
-    if (on_unbind_) {
-      auto cb = std::move(on_unbind_);
-      cb();
+  // Stops future callbacks, waits for any in-flight callback on another thread to complete,
+  // unmaps free requests, and initiates asynchronous teardown of the FIDL client.
+  zx_status_t Close() __TA_EXCLUDES(mutex()) {
+    while (true) {
+      std::vector<std::shared_ptr<EventHandler>> handlers_to_drain;
+      fit::callback<void(fidl::UnbindInfo)> cleared_unbind;
+      {
+        std::scoped_lock lock(state_mutex_);
+        if (destroying_) {
+          handlers_to_drain = draining_handlers_;
+          handlers_to_drain.push_back(event_handler_);
+        } else if (event_handler_->IsBound()) {
+          draining_handlers_.push_back(std::move(event_handler_));
+          event_handler_ = std::make_shared<EventHandler>(device_, on_completion_);
+          handlers_to_drain = draining_handlers_;
+        } else {
+          cleared_unbind = event_handler_->TakeOnUnbind();
+          handlers_to_drain = draining_handlers_;
+        }
+      }
+      cleared_unbind = nullptr;
+      if (!handlers_to_drain.empty()) {
+        DrainHandlers(handlers_to_drain);
+        PruneDrainingHandlers();
+      }
+      // Re-check under mutex() -> state_mutex_ that no new binding appeared and no draining
+      // handler still has an in-flight callback on another thread before unmapping VMOs and
+      // tearing down |client_|.
+      zx_status_t status = ZX_OK;
+      bool done = false;
+      {
+        std::scoped_lock base_lock(mutex());
+        std::scoped_lock state_lock(state_mutex_);
+        if (destroying_) {
+          if (AllDrainedForCurrentThreadLocked(/*include_current=*/true)) {
+            status = CloseBaseLocked();
+            done = true;
+          }
+        } else if (!event_handler_->IsBound() &&
+                   AllDrainedForCurrentThreadLocked(/*include_current=*/false)) {
+          cleared_unbind = event_handler_->TakeOnUnbind();
+          status = CloseBaseLocked();
+          done = true;
+        }
+      }
+      cleared_unbind = nullptr;
+      if (done) {
+        return status;
+      }
     }
   }
 
   // Sets a callback to be executed once when the endpoint's FIDL channel unbinds
   // (e.g. peer closed, cancelled). The callback is one-shot.
-  void SetOnUnbind(fit::closure callback) { on_unbind_ = std::move(callback); }
+  void SetOnUnbind(std::nullptr_t) { SetOnUnbind(fit::callback<void(fidl::UnbindInfo)>{}); }
+
+  void SetOnUnbind(fit::callback<void(fidl::UnbindInfo)> callback) {
+    std::shared_ptr<EventHandler> handler;
+    {
+      std::scoped_lock lock(state_mutex_);
+      if (!destroying_) {
+        handler = event_handler_;
+      }
+    }
+    if (handler) {
+      handler->SetOnUnbind(std::move(callback));
+    }
+  }
+
+  void SetOnUnbind(fit::closure callback) {
+    if (!callback) {
+      SetOnUnbind(fit::callback<void(fidl::UnbindInfo)>{});
+      return;
+    }
+    SetOnUnbind([cb = std::move(callback)](fidl::UnbindInfo) mutable { cb(); });
+  }
 
  private:
-  // device_: pointer to device implementing on_completion_. Should not and will not outlive
-  // EndpointClient if EndpointClient is declared as a member of device_ as in the example above.
-  DeviceType* device_;
-  // on_completion_: member function of device_ that is called for each request completed.
-  OnCompletionFuncType on_completion_;
-  fit::closure on_unbind_;
+  class EventHandler : public fidl::AsyncEventHandler<fuchsia_hardware_usb_endpoint::Endpoint> {
+   public:
+    EventHandler(DeviceType* dev, OnCompletionFuncType cb, bool bound = false)
+        : bound_(bound), device_(dev), on_completion_(cb) {}
+
+    // OnCompletion: handles completed requests by calling on_completion for each batch completed.
+    void OnCompletion(
+        fidl::Event<fuchsia_hardware_usb_endpoint::Endpoint::OnCompletion>& event) override {
+      CallbackGuard guard = EnterCallback();
+      if (!guard) {
+        return;
+      }
+      on_completion_(device_, std::move(event.completion()));
+    }
+
+    void on_fidl_error(fidl::UnbindInfo error) override {
+      fit::callback<void(fidl::UnbindInfo)> unbind_cb;
+      CallbackGuard guard = EnterCallback(&unbind_cb);
+      if (!guard) {
+        return;
+      }
+      if (error.is_user_initiated() || error.is_peer_closed() ||
+          error.status() == ZX_ERR_CANCELED) {
+        FDF_LOG(DEBUG, "on_fidl_error: %s", error.FormatDescription().c_str());
+      } else {
+        FDF_LOG(ERROR, "on_fidl_error: %s", error.FormatDescription().c_str());
+      }
+      if (unbind_cb) {
+        unbind_cb(error);
+      }
+    }
+
+    void SetOnUnbind(fit::callback<void(fidl::UnbindInfo)> callback) {
+      fit::callback<void(fidl::UnbindInfo)> old_callback;
+      {
+        std::scoped_lock lock(mutex_);
+        old_callback = std::move(on_unbind_);
+        if (active_) {
+          on_unbind_ = std::move(callback);
+        }
+      }
+    }
+
+    bool TryMarkBound() {
+      std::scoped_lock lock(mutex_);
+      if (!active_ || bound_) {
+        return false;
+      }
+      bound_ = true;
+      return true;
+    }
+
+    bool IsActive() {
+      std::scoped_lock lock(mutex_);
+      return active_;
+    }
+
+    bool IsBound() {
+      std::scoped_lock lock(mutex_);
+      return bound_;
+    }
+
+    bool IsDrained() {
+      std::scoped_lock lock(mutex_);
+      return !active_ && in_flight_callbacks_ == 0;
+    }
+
+    bool IsDrainedForCurrentThread() {
+      std::scoped_lock lock(mutex_);
+      return !active_ &&
+             (in_flight_callbacks_ == 0 || callback_thread_ == std::this_thread::get_id());
+    }
+
+    fit::callback<void(fidl::UnbindInfo)> TakeOnUnbind() {
+      std::scoped_lock lock(mutex_);
+      return std::move(on_unbind_);
+    }
+
+    void Deactivate() {
+      fit::callback<void(fidl::UnbindInfo)> old_unbind;
+      {
+        std::scoped_lock lock(mutex_);
+        active_ = false;
+        old_unbind = std::move(on_unbind_);
+      }
+    }
+
+    void WaitForInFlightCallbacks() {
+      std::scoped_lock lock(mutex_);
+      const std::thread::id self = std::this_thread::get_id();
+      while (in_flight_callbacks_ > 0 && callback_thread_ != self) {
+        cv_.wait(mutex_);
+      }
+    }
+
+   private:
+    class CallbackGuard {
+     public:
+      explicit CallbackGuard(EventHandler* handler) : handler_(handler) {}
+      ~CallbackGuard() {
+        if (handler_ != nullptr) {
+          handler_->FinishCallback();
+        }
+      }
+      explicit operator bool() const { return handler_ != nullptr; }
+
+      CallbackGuard(const CallbackGuard&) = delete;
+      CallbackGuard& operator=(const CallbackGuard&) = delete;
+
+     private:
+      EventHandler* handler_;
+    };
+
+    CallbackGuard EnterCallback(fit::callback<void(fidl::UnbindInfo)>* take_unbind = nullptr) {
+      std::scoped_lock lock(mutex_);
+      if (!active_) {
+        return CallbackGuard(nullptr);
+      }
+      ZX_DEBUG_ASSERT(in_flight_callbacks_ == 0);
+      in_flight_callbacks_++;
+      callback_thread_ = std::this_thread::get_id();
+      if (take_unbind != nullptr) {
+        *take_unbind = std::move(on_unbind_);
+      }
+      return CallbackGuard(this);
+    }
+
+    void FinishCallback() {
+      std::scoped_lock lock(mutex_);
+      if (--in_flight_callbacks_ == 0) {
+        callback_thread_.reset();
+        if (!active_) {
+          cv_.notify_all();
+        }
+      }
+    }
+
+    std::mutex mutex_;
+    // condition_variable_any allows waiting while holding a plain scoped_lock on |mutex_|,
+    // which Clang's thread-safety analysis understands.
+    std::condition_variable_any cv_;
+    bool active_ __TA_GUARDED(mutex_) = true;
+    bool bound_ __TA_GUARDED(mutex_) = false;
+    size_t in_flight_callbacks_ __TA_GUARDED(mutex_) = 0;
+    std::optional<std::thread::id> callback_thread_ __TA_GUARDED(mutex_);
+    DeviceType* const device_;
+    const OnCompletionFuncType on_completion_;
+    fit::callback<void(fidl::UnbindInfo)> on_unbind_ __TA_GUARDED(mutex_);
+  };
+
+  static void DrainHandlers(const std::vector<std::shared_ptr<EventHandler>>& handlers) {
+    for (const auto& handler : handlers) {
+      handler->Deactivate();
+    }
+    for (const auto& handler : handlers) {
+      handler->WaitForInFlightCallbacks();
+    }
+  }
+
+  void PruneDrainingHandlers() {
+    std::vector<std::shared_ptr<EventHandler>> completed;
+    {
+      std::scoped_lock lock(state_mutex_);
+      for (auto it = draining_handlers_.begin(); it != draining_handlers_.end();) {
+        if ((*it)->IsDrained()) {
+          completed.push_back(std::move(*it));
+          it = draining_handlers_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+  }
+
+  bool AllDrainedForCurrentThreadLocked(bool include_current) __TA_REQUIRES(state_mutex_) {
+    for (const auto& handler : draining_handlers_) {
+      if (!handler->IsDrainedForCurrentThread()) {
+        return false;
+      }
+    }
+    return !include_current || event_handler_->IsDrainedForCurrentThread();
+  }
+
+  void DisableAllCallbacks() {
+    std::vector<std::shared_ptr<EventHandler>> handlers;
+    {
+      std::scoped_lock lock(state_mutex_);
+      destroying_ = true;
+      handlers = draining_handlers_;
+      handlers.push_back(event_handler_);
+    }
+    DrainHandlers(handlers);
+  }
+
+  DeviceType* const device_;
+  const OnCompletionFuncType on_completion_;
+  std::mutex state_mutex_;
+  bool destroying_ __TA_GUARDED(state_mutex_) = false;
+  std::shared_ptr<EventHandler> event_handler_ __TA_GUARDED(state_mutex_);
+  std::vector<std::shared_ptr<EventHandler>> draining_handlers_ __TA_GUARDED(state_mutex_);
 };
 
 template <class DeviceType>
@@ -253,13 +574,7 @@ zx_status_t EndpointClient<DeviceType>::Init(uint8_t ep_addr, fidl::ClientEnd<Pr
                ? result.error_value().framework_error().status()
                : ZX_ERR_INTERNAL;
   }
-  client_.Bind(std::move(endpoints->client), dispatcher, this);
-  if (!client_.is_valid()) {
-    FDF_LOG(ERROR, "Could not bind to endpoint!");
-    return ZX_ERR_CONNECTION_REFUSED;
-  }
-
-  return ZX_OK;
+  return Init(std::move(endpoints->client), dispatcher);
 }
 
 }  // namespace usb

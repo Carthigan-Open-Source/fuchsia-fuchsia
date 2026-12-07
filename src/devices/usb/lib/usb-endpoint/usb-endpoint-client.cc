@@ -29,18 +29,22 @@ zx::result<std::optional<uint64_t>> GetMappedKey(
 }  // namespace
 
 EndpointClientBase::~EndpointClientBase() {
-  // Note that VMOs should be unpinned when returned from drivers!
-  while (auto req = free_reqs_.Remove()) {
-    auto status = DeleteRequest(std::move(*req));
-    if (status != ZX_OK) {
-      FDF_LOG(ERROR, "Could not delete request %d", status);
+  std::map<uint64_t, usb::MappedVmo> vmo_mapped_addrs;
+  {
+    std::scoped_lock lock(mutex_);
+    // Note that VMOs should be unpinned when returned from drivers!
+    while (auto req = free_reqs_.Remove()) {
+      auto status = DeleteRequest(std::move(*req));
+      if (status != ZX_OK) {
+        FDF_LOG(ERROR, "Could not delete request %d", status);
+      }
     }
-  }
 
-  // Unmap all remaining buffers. These entries should only exist due to outstanding
-  // usb requests that we will no longer need to access after this endpoint client is
-  // destructed anyways.
-  std::map vmo_mapped_addrs = std::move(vmo_mapped_addrs_);
+    // Unmap all remaining buffers. These entries should only exist due to outstanding
+    // usb requests that we will no longer need to access after this endpoint client is
+    // destructed anyways.
+    vmo_mapped_addrs = std::move(vmo_mapped_addrs_);
+  }
   for (auto& [_, mapped] : vmo_mapped_addrs) {
     zx::vmar::root_self()->unmap(mapped.addr, mapped.size);
   }
@@ -158,24 +162,43 @@ zx_status_t EndpointClientBase::DeleteRequest(usb::FidlRequest&& request) {
   return ret_status;
 }
 
-zx_status_t EndpointClientBase::Close() {
+zx_status_t EndpointClientBase::UnmapFreeRequestsLocked() {
   zx_status_t ret_status = ZX_OK;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    while (std::optional<usb::FidlRequest> req = free_reqs_.Remove()) {
-      for (fuchsia_hardware_usb_request::BufferRegion& d : *req.value()->data()) {
-        zx_status_t status = Unmap(d);
-        if (status != ZX_OK) {
-          FDF_LOG(ERROR, "Could not unmap buffer region %d", status);
-          // Return the latest failed status value, but keep trying to unmap the rest of the buffer
-          // regions
-          ret_status = status;
-        }
+  while (std::optional<usb::FidlRequest> req = free_reqs_.Remove()) {
+    for (fuchsia_hardware_usb_request::BufferRegion& d : *req.value()->data()) {
+      zx_status_t status = Unmap(d);
+      if (status != ZX_OK) {
+        FDF_LOG(ERROR, "Could not unmap buffer region %d", status);
+        // Return the latest failed status value, but keep trying to unmap the rest of the buffer
+        // regions
+        ret_status = status;
       }
     }
   }
-  client_.AsyncTeardown();
   return ret_status;
+}
+
+zx_status_t EndpointClientBase::CloseBaseLocked() {
+  zx_status_t ret_status = UnmapFreeRequestsLocked();
+  if (!teardown_initiated_ && client_.is_valid()) {
+    teardown_initiated_ = true;
+    client_.AsyncTeardown();
+  }
+  return ret_status;
+}
+
+fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> EndpointClientBase::BindClientLocked(
+    fidl::ClientEnd<fuchsia_hardware_usb_endpoint::Endpoint> client_end,
+    async_dispatcher_t* dispatcher,
+    fidl::AsyncEventHandler<fuchsia_hardware_usb_endpoint::Endpoint>* event_handler,
+    fidl::AnyTeardownObserver teardown_observer, bool drain_existing) {
+  if (drain_existing || client_.is_valid()) {
+    (void)UnmapFreeRequestsLocked();
+  }
+  fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> old_client = std::move(client_);
+  teardown_initiated_ = false;
+  client_.Bind(std::move(client_end), dispatcher, event_handler, std::move(teardown_observer));
+  return old_client;
 }
 
 size_t EndpointClientBase::RegisterVmos(size_t vmo_count, size_t vmo_size) {

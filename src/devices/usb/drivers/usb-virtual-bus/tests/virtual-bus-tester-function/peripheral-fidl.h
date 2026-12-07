@@ -46,26 +46,19 @@ class FidlTestFunction : public TestFunction,
 
     using usb::EndpointClient<FidlTestFunction>::EndpointClient;
 
-    void on_fidl_error(fidl::UnbindInfo error) override {
-      if (on_error_) {
-        auto cb = std::move(on_error_);
-        cb(error.status());
-      }
-      usb::EndpointClient<FidlTestFunction>::on_fidl_error(error);
-    }
-
     State state() const { return state_; }
     void set_state(State state) { state_ = state; }
-    void SetOnError(fit::callback<void(zx_status_t)> cb) { on_error_ = std::move(cb); }
-    void ResetClient() {
-      on_error_ = nullptr;
-      Close();
-      client_ = {};
+    void SetOnError(fit::callback<void(zx_status_t)> cb) {
+      if (!cb) {
+        SetOnUnbind(nullptr);
+        return;
+      }
+      SetOnUnbind([cb = std::move(cb)](fidl::UnbindInfo error) mutable { cb(error.status()); });
     }
+    void ResetClient() { Close(); }
 
    private:
     State state_ = State::kUnbound;
-    fit::callback<void(zx_status_t)> on_error_;
   };
 
   zx::result<> SetFunctionInterface(bool connect) override;
