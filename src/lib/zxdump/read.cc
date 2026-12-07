@@ -468,8 +468,6 @@ class TaskHolder::JobTree {
             auto res = children.insert(std::move(node));
             ZX_DEBUG_ASSERT(res.inserted);
             parent_map_.insert_or_assign(info->koid, parent);
-            superroot_info_children_.reset();
-            superroot_info_processes_.reset();
             Reroot();
             result = fit::ok(std::ref(res.position->second));
             return true;
@@ -701,18 +699,19 @@ class TaskHolder::JobTree {
 
   // Unlike generic get_info, the view is always fully aligned for casting.
   fit::result<Error, ByteView> GetSuperrootInfo(zx_object_info_topic_t topic) {
-    auto children_koid_list = [this](auto children, auto& info_children) {
-      if (!info_children) {
+    auto children_koid_list = [this](auto children, SuperrootInfoCache& cache) {
+      if (!cache.data) {
         // No value cached.
-        zx_koid_t* p = new zx_koid_t[(superroot_.*children).size()];
-        info_children.reset(p);
-        for (const auto& [koid, job] : superroot_.*children) {
+        cache.count = (superroot_.*children).size();
+        zx_koid_t* p = new zx_koid_t[cache.count];
+        cache.data.reset(p);
+        for (const auto& [koid, child] : superroot_.*children) {
           *p++ = koid;
         }
       }
       return fit::ok(ByteView{
-          reinterpret_cast<const std::byte*>(info_children.get()),
-          (superroot_.*children).size(),
+          reinterpret_cast<const std::byte*>(cache.data.get()),
+          cache.count * sizeof(zx_koid_t),
       });
     };
 
@@ -722,10 +721,9 @@ class TaskHolder::JobTree {
 
       case ZX_INFO_JOB_PROCESSES:
         return children_koid_list(&Job::processes_, superroot_info_processes_);
-        ;
 
       default:
-        return fit::error(Error{"fake root job info", ZX_ERR_NOT_SUPPORTED});
+        return fit::error(Error{.op_ = "fake root job info", .status_ = ZX_ERR_NOT_SUPPORTED});
     }
   }
 
@@ -848,7 +846,6 @@ class TaskHolder::JobTree {
 #endif
 
     if (&parent == &superroot_) {
-      superroot_info_processes_.reset();
       Reroot();
     }
   }
@@ -908,9 +905,6 @@ class TaskHolder::JobTree {
     // That might have moved some child tasks out of the superroot if they were
     // inserted before the new job.  The new job might also be the sole child
     // of the superroot so it should become the new root.
-    if (&parent == &superroot_) {
-      superroot_info_children_.reset();
-    }
     Reroot();
   }
 
@@ -979,8 +973,6 @@ class TaskHolder::JobTree {
             // previously held references stay valid.
             displace_node(same_displaced, std::move(res.node));
           }
-          superroot_info_children_.reset();
-          superroot_info_processes_.reset();
           parent_map_.insert_or_assign(koid, parent);
         } else if (parent.live()) {
           // If a stale dump held this KOID under superroot_ with the other
@@ -990,8 +982,6 @@ class TaskHolder::JobTree {
           if (auto other = superroot_other.find(koid);
               other != superroot_other.end() && !other->second.live()) {
             displace_node(other_displaced, superroot_other.extract(other));
-            superroot_info_children_.reset();
-            superroot_info_processes_.reset();
             parent_map_.insert_or_assign(koid, parent);
           }
         }
@@ -1035,8 +1025,6 @@ class TaskHolder::JobTree {
     discard_topic.operator()<ZX_INFO_JOB_CHILDREN>();
     discard_topic.operator()<ZX_INFO_JOB_PROCESSES>();
     if (changed) {
-      superroot_info_children_.reset();
-      superroot_info_processes_.reset();
       Reroot();
     }
   }
@@ -1104,8 +1092,6 @@ class TaskHolder::JobTree {
       return std::ranges::binary_search(detached, &entry.second.get());
     });
     if (rescued) {
-      superroot_info_children_.reset();
-      superroot_info_processes_.reset();
       Reroot();
     }
   }
@@ -1132,8 +1118,6 @@ class TaskHolder::JobTree {
     displaced.insert(std::move(node));
     if constexpr (std::is_same_v<Container, Job>) {
       if (&container == &superroot_) {
-        superroot_info_children_.reset();
-        superroot_info_processes_.reset();
         Reroot();
       }
     }
@@ -1171,19 +1155,23 @@ class TaskHolder::JobTree {
   }
 
   // Snap the root job pointer to the sole job or back to the superroot.
-  // Also clear the cached get_info lists so they'll be regenerated on demand.
+  // Retire any cached get_info lists so they'll be regenerated on demand
+  // while keeping previously returned spans valid for the holder's lifetime.
   void Reroot() {
     if (superroot_.processes_.empty() && superroot_.children_.size() == 1) {
       auto& [koid, job] = *superroot_.children_.begin();
       root_job_ = std::ref(job);
-    } else if (&root_job_.get() == &superroot_) {
-      // Don't clear the caches if nothing is changing.
-      return;
     } else {
       root_job_ = std::ref(superroot_);
     }
-    superroot_info_children_.reset();
-    superroot_info_processes_.reset();
+    auto retire = [this](SuperrootInfoCache& cache) {
+      if (cache.data) {
+        retired_superroot_info_.push_front(std::move(cache.data));
+        cache.count = 0;
+      }
+    };
+    retire(superroot_info_children_);
+    retire(superroot_info_processes_);
   }
 
   fit::result<Error> ReadKernelNote(zx_object_info_topic_t topic, ByteView data) {
@@ -1225,8 +1213,16 @@ class TaskHolder::JobTree {
 
   // These are the buffers for the synthetic ZX_INFO_JOB_CHILDREN and
   // ZX_INFO_JOB_PROCESSES results returned by get_info calls on the superroot.
-  // They are regenerated on demand, and cleared when new tasks are inserted.
-  std::unique_ptr<zx_koid_t[]> superroot_info_children_, superroot_info_processes_;
+  // Each cache stores its own element count alongside its allocation so a
+  // returned span never outruns the buffer; caches are regenerated on demand
+  // when new tasks are inserted, with prior arrays retained in
+  // retired_superroot_info_ so returned spans stay valid.
+  struct SuperrootInfoCache {
+    std::unique_ptr<zx_koid_t[]> data;
+    size_t count = 0;
+  };
+  SuperrootInfoCache superroot_info_children_, superroot_info_processes_;
+  std::forward_list<std::unique_ptr<zx_koid_t[]>> retired_superroot_info_;
 
   // The root job is either the superroot or its only child.
   std::reference_wrapper<Job> root_job_{superroot_};

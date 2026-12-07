@@ -995,4 +995,89 @@ TEST(ZxdumpTests, LiveParentAdoptsLaterSpawnedLiveOrphan) {
 
 #endif  // __Fuchsia__
 
+TEST(ZxdumpTests, GetSuperrootInfoByteSizeAndCacheInvalidation) {
+  zxdump::TaskHolder holder;
+
+  ASSERT_TRUE(InsertBytes(holder, MakeProcessCore(101, {})).is_ok());
+  std::span<const zx_koid_t> first_procs;
+  {
+    auto procs = holder.root_job().get_info<ZX_INFO_JOB_PROCESSES>();
+    ASSERT_TRUE(procs.is_ok()) << procs.error_value();
+    ASSERT_EQ(procs->size(), 1u);
+    EXPECT_EQ((*procs)[0], 101u);
+    first_procs = *procs;
+
+    auto children = holder.root_job().get_info<ZX_INFO_JOB_CHILDREN>();
+    ASSERT_TRUE(children.is_ok()) << children.error_value();
+    EXPECT_TRUE(children->empty());
+  }
+
+  // Inserting more orphans while root_job() stays on superroot_ must invalidate
+  // the cached KOID arrays instead of over-reading the old allocation, while
+  // keeping previously returned spans valid for the lifetime of TaskHolder.
+  ASSERT_TRUE(InsertBytes(holder, MakeProcessCore(102, {})).is_ok());
+  ASSERT_TRUE(InsertBytes(holder, MakeProcessCore(103, {})).is_ok());
+  EXPECT_EQ(first_procs.size(), 1u);
+  EXPECT_EQ(first_procs[0], 101u);
+  {
+    auto procs = holder.root_job().get_info<ZX_INFO_JOB_PROCESSES>();
+    ASSERT_TRUE(procs.is_ok()) << procs.error_value();
+    ASSERT_EQ(procs->size(), 3u);
+    EXPECT_EQ((*procs)[0], 101u);
+    EXPECT_EQ((*procs)[1], 102u);
+    EXPECT_EQ((*procs)[2], 103u);
+  }
+
+  ASSERT_TRUE(InsertBytes(holder, MakeJobArchive(201, {}, {})).is_ok());
+  std::span<const zx_koid_t> first_children;
+  {
+    auto children = holder.root_job().get_info<ZX_INFO_JOB_CHILDREN>();
+    ASSERT_TRUE(children.is_ok()) << children.error_value();
+    ASSERT_EQ(children->size(), 1u);
+    EXPECT_EQ((*children)[0], 201u);
+    first_children = *children;
+  }
+
+  ASSERT_TRUE(InsertBytes(holder, MakeJobArchive(202, {}, {})).is_ok());
+  EXPECT_EQ(first_children.size(), 1u);
+  EXPECT_EQ(first_children[0], 201u);
+  {
+    auto children = holder.root_job().get_info<ZX_INFO_JOB_CHILDREN>();
+    ASSERT_TRUE(children.is_ok()) << children.error_value();
+    ASSERT_EQ(children->size(), 2u);
+    EXPECT_EQ((*children)[0], 201u);
+    EXPECT_EQ((*children)[1], 202u);
+  }
+}
+
+TEST(ZxdumpTests, OrphanProcessAfterJobRerootsToSuperroot) {
+  zxdump::TaskHolder holder;
+
+  // Inserting a single job snaps root_job() to that job.
+  ASSERT_TRUE(InsertBytes(holder, MakeJobArchive(10, {}, {})).is_ok());
+  EXPECT_EQ(holder.root_job().koid(), 10u);
+
+  // Inserting an unrelated orphan process must restore root_job() to superroot_.
+  ASSERT_TRUE(InsertBytes(holder, MakeProcessCore(20, {})).is_ok());
+  EXPECT_EQ(holder.root_job().koid(), ZX_KOID_INVALID);
+
+  auto found_job = holder.root_job().find(10);
+  ASSERT_TRUE(found_job.is_ok()) << found_job.error_value();
+  EXPECT_EQ(found_job->get().type(), ZX_OBJ_TYPE_JOB);
+
+  auto found_proc = holder.root_job().find(20);
+  ASSERT_TRUE(found_proc.is_ok()) << found_proc.error_value();
+  EXPECT_EQ(found_proc->get().type(), ZX_OBJ_TYPE_PROCESS);
+
+  auto children = holder.root_job().get_info<ZX_INFO_JOB_CHILDREN>();
+  ASSERT_TRUE(children.is_ok()) << children.error_value();
+  ASSERT_EQ(children->size(), 1u);
+  EXPECT_EQ((*children)[0], 10u);
+
+  auto procs = holder.root_job().get_info<ZX_INFO_JOB_PROCESSES>();
+  ASSERT_TRUE(procs.is_ok()) << procs.error_value();
+  ASSERT_EQ(procs->size(), 1u);
+  EXPECT_EQ((*procs)[0], 20u);
+}
+
 }  // namespace
