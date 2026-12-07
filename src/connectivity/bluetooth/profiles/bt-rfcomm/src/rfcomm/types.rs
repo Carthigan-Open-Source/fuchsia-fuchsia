@@ -5,7 +5,6 @@
 use bt_rfcomm::frame::mux_commands::RlsError;
 use bt_rfcomm::{DLCI, RfcommError};
 use fidl_fuchsia_bluetooth_rfcomm_test::Status;
-use futures::future::BoxFuture;
 use thiserror::Error;
 
 /// Errors that occur during the usage of the RFCOMM component.
@@ -41,12 +40,4 @@ pub fn status_to_rls_error(status: Status) -> Option<RlsError> {
         Status::ParityError => Some(RlsError::Parity),
         Status::FramingError => Some(RlsError::Framing),
     }
-}
-
-/// SignaledTasks represent a task or object that is currently running.
-/// Typically a SignaledTask will run a background task that is active until dropped.
-pub trait SignaledTask {
-    /// Returns a Future that finishes when the running task finishes for any reason.
-    /// If this task has already finished, the returned future should immediately resolve.
-    fn finished(&self) -> BoxFuture<'static, ()>;
 }

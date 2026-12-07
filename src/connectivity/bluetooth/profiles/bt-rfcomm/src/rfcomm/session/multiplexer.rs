@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use crate::rfcomm::inspect::SessionMultiplexerInspect;
 use crate::rfcomm::session::channel::{
-    Credits, FlowControlMode, FlowControlledData, SessionChannel,
+    ChannelRunner, Credits, FlowControlMode, FlowControlledData, SessionChannel,
 };
 use crate::rfcomm::types::Error;
 
@@ -300,12 +300,12 @@ impl SessionMultiplexer {
     /// `user_data_sender` is used by the SessionChannel to relay any received UserData
     /// frames from the client associated with the channel.
     ///
-    /// Returns the remote end of the channel on success.
+    /// Returns the remote end of the channel and its [`ChannelRunner`] on success.
     pub fn establish_session_channel(
         &mut self,
         dlci: DLCI,
         user_data_sender: mpsc::Sender<Frame>,
-    ) -> Result<Channel, Error> {
+    ) -> Result<(Channel, ChannelRunner), Error> {
         let backend_type = self.backend_type;
         trace!("Establishing session channel for DLCI {} using backend {:?}", dlci, backend_type);
         // If the session parameters have not been negotiated, set them to our preferred default.
@@ -347,8 +347,8 @@ impl SessionMultiplexer {
                 (local, remote)
             }
         };
-        channel.establish(local, user_data_sender)?;
-        Ok(remote)
+        let runner = channel.establish(local, user_data_sender)?;
+        Ok((remote, runner))
     }
 
     /// Closes the `SessionChannel` for the provided `dlci`. Returns true if the `SessionChannel`
@@ -386,7 +386,6 @@ mod tests {
 
     use crate::rfcomm::inspect::CREDIT_FLOW_CONTROL;
     use crate::rfcomm::session::channel::Credits;
-    use crate::rfcomm::types::SignaledTask;
 
     #[test_case(ConnectionBackendType::Socket; "socket")]
     #[test_case(ConnectionBackendType::FidlClient; "fidl")]
@@ -419,19 +418,18 @@ mod tests {
 
         // Establish the channel.
         let (sender, mut frame_receiver) = mpsc::channel(0);
-        let channel_remote =
+        let (channel_remote, mut runner) =
             multiplexer.establish_session_channel(dlci, sender).expect("can establish");
         assert!(multiplexer.dlci_established(&dlci));
-        let channel = multiplexer.get_session_channel(dlci).expect("channel exists");
-        let mut closed_fut = channel.finished();
-        exec.run_until_stalled(&mut closed_fut).expect_pending("channel still active");
+        exec.run_until_stalled(&mut runner).expect_pending("channel still active");
 
         // Simulate the RFCOMM application closing the channel.
         drop(channel_remote);
+        exec.run_until_stalled(&mut runner).expect_pending("waiting to send DISC");
 
         // Expect the outgoing disconnect frame and the channel should be considered closed.
         let _frame = exec.run_until_stalled(&mut frame_receiver.next()).expect("frame received");
-        exec.run_until_stalled(&mut closed_fut).expect("channel closed");
+        exec.run_until_stalled(&mut runner).expect("channel closed");
         assert!(!multiplexer.dlci_established(&dlci));
 
         // Re-negotiate parameters with new values.
@@ -444,13 +442,13 @@ mod tests {
 
         // Channel can be re-established and should have the new parameters.
         let (sender2, _receiver2) = mpsc::channel(0);
-        let _ = multiplexer.establish_session_channel(dlci, sender2).expect("can establish again");
+        let (_channel_remote2, mut runner2) =
+            multiplexer.establish_session_channel(dlci, sender2).expect("can establish again");
         assert!(multiplexer.dlci_established(&dlci));
 
         let channel2 = multiplexer.get_session_channel(dlci).expect("channel exists");
         assert_eq!(channel2.max_packet_size(), Some(750));
-        let mut closed_fut2 = channel2.finished();
-        exec.run_until_stalled(&mut closed_fut2).expect_pending("channel still active");
+        exec.run_until_stalled(&mut runner2).expect_pending("channel still active");
     }
 
     #[test_case(ConnectionBackendType::Socket; "socket")]
@@ -505,7 +503,8 @@ mod tests {
 
         // Establish a channel.
         let (sender, _receiver) = mpsc::channel(0);
-        let _ = multiplexer.establish_session_channel(dlci, sender).expect("can establish");
+        let (_channel, _runner) =
+            multiplexer.establish_session_channel(dlci, sender).expect("can establish");
         assert!(multiplexer.any_dlc_established());
 
         // Default is credit-based flow control.
@@ -539,7 +538,8 @@ mod tests {
         assert_eq!(initial.initial_credits, DEFAULT_INITIAL_CREDITS);
 
         let (sender, _receiver) = mpsc::channel(0);
-        let _channel = multiplexer.establish_session_channel(dlci, sender).expect("can establish");
+        let (_channel, _runner) =
+            multiplexer.establish_session_channel(dlci, sender).expect("can establish");
         assert!(multiplexer.dlci_established(&dlci));
 
         // Repeat PN on the already-established DLC should be ignored, echoing the active
@@ -656,7 +656,7 @@ mod tests {
             .find_or_create_session_channel(dlci)
             .set_parameters(DEFAULT_MAX_TX, FlowControlMode::CreditBased(Credits::new(10, 10)))
             .expect("can set parameters");
-        let mut user_rfcomm_channel =
+        let (mut user_rfcomm_channel, runner) =
             multiplexer.establish_session_channel(dlci, sender).expect("can register");
         assert_eq!(user_rfcomm_channel.connection_type(), backend_type);
         assert!(multiplexer.any_dlc_established());
@@ -669,14 +669,17 @@ mod tests {
         assert_matches!(result, Err(Error::ChannelAlreadyEstablished(_)));
 
         // Data received from the peer should be forwarded to the `user_rfcomm_channel`.
-        let data = FlowControlledData::new_no_credits(vec![4, 5, 6]);
-        let result = multiplexer.receive_user_data(dlci, data).await;
-        assert_matches!(result, Ok(_));
-        let user_data_received = user_rfcomm_channel.next().await.expect("data received");
-        assert_eq!(user_data_received, Ok(vec![4, 5, 6]));
+        let test_fut = async move {
+            let data = FlowControlledData::new_no_credits(vec![4, 5, 6]);
+            let result = multiplexer.receive_user_data(dlci, data).await;
+            assert_matches!(result, Ok(_));
+            let user_data_received = user_rfcomm_channel.next().await.expect("data received");
+            assert_eq!(user_data_received, Ok(vec![4, 5, 6]));
 
-        assert!(multiplexer.close_session_channel(&dlci));
-        assert!(!multiplexer.dlci_established(&dlci));
+            assert!(multiplexer.close_session_channel(&dlci));
+            assert!(!multiplexer.dlci_established(&dlci));
+        };
+        let ((), ()) = futures::future::join(test_fut, runner).await;
     }
 
     #[test_case(ConnectionBackendType::Socket; "socket")]
@@ -714,7 +717,9 @@ mod tests {
         // negotiated to a default and updated in the inspect tree.
         let dlci2 = DLCI::try_from(20).unwrap();
         let (sender2, _receiver2) = mpsc::channel(0);
-        let _channel2 = multiplexer.establish_session_channel(dlci2, sender2);
+        let (_channel2, mut runner2) =
+            multiplexer.establish_session_channel(dlci2, sender2).expect("can establish");
+        exec.run_until_stalled(&mut runner2).expect_pending("runner active");
         assert_data_tree!(@executor exec, inspect, root: {
             multiplexer: {
                 role: "Unassigned",
@@ -729,15 +734,10 @@ mod tests {
             },
         });
 
-        // Removing a channel is OK. The lifetime of the `channel_*` node is tied to the
-        // SessionChannel. This makes cleanup easy.
+        // Removing a channel aborts `runner2`, and its next poll drops the flow controller's
+        // inspect child along with `channel_1`.
         assert!(multiplexer.close_session_channel(&dlci2));
-        // The multiplexer closing the SessionChannel results in dropping the fasync::Task<()>
-        // for the channel. In doing so, the RemoteHandle for the Task is dropped. The
-        // associated future will only then be _woken up_ to be dropped by the executor.
-        // This line of code runs the executor to complete the drop of the future. Only then
-        // will the `channel_1` inspect node be removed from the tree.
-        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        exec.run_until_stalled(&mut runner2).expect("runner aborted on channel close");
         // Read hierarchy again to verify channel_1 is gone.
         assert_data_tree!(@executor exec, inspect, root: {
             multiplexer: {
@@ -769,21 +769,27 @@ mod tests {
         // rather than defaulting to CreditBased(0, 0).
         let dlci = DLCI::try_from(8).unwrap();
         let (sender, mut receiver) = mpsc::channel(1);
-        let remote_channel =
+        let (remote_channel, runner) =
             multiplexer.establish_session_channel(dlci, sender).expect("can establish channel");
 
-        // Sending user data must be forwarded immediately without waiting for credits.
-        let payload = vec![1, 2, 3];
-        assert_eq!(remote_channel.write(&payload), Ok(payload.len()));
+        let test_fut = async move {
+            // Sending user data must be forwarded immediately without waiting for credits.
+            let payload = vec![1, 2, 3];
+            assert_eq!(remote_channel.write(&payload), Ok(payload.len()));
 
-        let frame = receiver.next().await.expect("outgoing UIH frame");
-        assert_eq!(frame.dlci, dlci);
-        assert_eq!(frame.credits, None);
-        assert!(!frame.poll_final);
-        assert_eq!(
-            frame.data,
-            FrameData::UnnumberedInfoHeaderCheck(UIHData::User(UserData { information: payload }))
-        );
+            let frame = receiver.next().await.expect("outgoing UIH frame");
+            assert_eq!(frame.dlci, dlci);
+            assert_eq!(frame.credits, None);
+            assert!(!frame.poll_final);
+            assert_eq!(
+                frame.data,
+                FrameData::UnnumberedInfoHeaderCheck(UIHData::User(UserData {
+                    information: payload
+                }))
+            );
+            assert!(multiplexer.close_session_channel(&dlci));
+        };
+        let ((), ()) = futures::future::join(test_fut, runner).await;
     }
 
     #[test_case(ConnectionBackendType::Socket; "socket")]

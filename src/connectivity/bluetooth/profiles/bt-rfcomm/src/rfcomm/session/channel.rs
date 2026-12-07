@@ -8,16 +8,18 @@ use fuchsia_async as fasync;
 use fuchsia_bluetooth::types::Channel;
 use fuchsia_inspect as inspect;
 use fuchsia_inspect_derive::{AttachError, IValue, Inspect};
-use futures::channel::{mpsc, oneshot};
-use futures::future::{BoxFuture, Fuse, Shared};
+use futures::channel::mpsc;
+use futures::future::{BoxFuture, Fuse};
 use futures::{FutureExt, Sink, SinkExt, Stream, StreamExt, select};
 use log::{info, trace, warn};
 use std::collections::VecDeque;
 use std::pin::pin;
 use zx;
 
+use super::{Runner, RunnerHandle};
+
 use crate::rfcomm::inspect::{DuplexDataStreamInspect, FLOW_CONTROLLER, SessionChannelInspect};
-use crate::rfcomm::types::{Error, SignaledTask};
+use crate::rfcomm::types::Error;
 
 /// Upper bound for the number of credits we allow a remote device to have.
 /// This is used to determine when to refresh the remote credit count to limit the number of
@@ -519,14 +521,74 @@ impl FlowControlledData {
     }
 }
 
-/// The processing task associated with an established SessionChannel.
-struct EstablishedChannelTask {
-    /// The active processing task managing the RX and TX datapaths for the RFCOMM channel.
-    _task: fasync::Task<()>,
-    /// Used to relay user data received from the peer to the active data relay `_task`.
+/// Drives an established [`SessionChannel`], relaying user data and flow control between the
+/// remote peer and the local client.
+///
+/// Must be polled to completion for the channel to relay data. Closing or re-establishing the
+/// [`SessionChannel`] cancels this runner so its next poll closes the local client channel.
+/// Dropping this runner stops relaying and closes the local client channel immediately.
+pub type ChannelRunner = Runner;
+
+/// Control and RX handle for an active [`ChannelRunner`].
+struct ChannelHandle {
+    /// Cancels the associated [`ChannelRunner`] on drop and tracks whether it is still active.
+    runner_handle: RunnerHandle,
+    /// Used to relay user data received from the peer to the active [`ChannelRunner`].
     data_from_peer_sender: mpsc::UnboundedSender<FlowControlledData>,
-    /// Indicates the termination status of the `_task`.
-    terminated: Shared<BoxFuture<'static, ()>>,
+}
+
+impl ChannelHandle {
+    /// Creates an active [`ChannelHandle`] and its associated [`ChannelRunner`], driving the
+    /// RX and TX datapaths through the provided `flow_controller`.
+    ///
+    /// - `application_channel`: The local client channel used to relay RX/TX user data.
+    /// - `frame_sender`: Sends outgoing RFCOMM frames (user data and `DISC`) to the remote peer.
+    fn create(
+        role: Role,
+        dlci: DLCI,
+        flow_controller: Box<dyn FlowController>,
+        application_channel: Channel,
+        mut frame_sender: mpsc::Sender<Frame>,
+    ) -> (Self, ChannelRunner) {
+        let (data_from_peer_sender, data_from_peer_receiver) = mpsc::unbounded();
+        let max_packet_size = application_channel.max_tx_size();
+        let (client_writer, client_reader) = application_channel.split();
+        // TX Processing Task -> Flow Controller Task: Used to send TX data to the peer via the
+        // flow controller.
+        let (tx_to_flow_controller_sender, tx_to_flow_controller_receiver) = mpsc::channel(0);
+        // Flow Controller Task -> RX Processing Task: Used to send RX data to the application.
+        let (flow_controller_to_rx_sender, flow_controller_to_rx_receiver) = mpsc::channel(0);
+
+        let tx_fut = tx_task(dlci, max_packet_size, client_reader, tx_to_flow_controller_sender);
+        let rx_fut = rx_task(dlci, flow_controller_to_rx_receiver, client_writer);
+
+        // The central flow control task that communicates with the RX and TX datapaths.
+        let flow_controller_fut = flow_controller.run(
+            tx_to_flow_controller_receiver,
+            data_from_peer_receiver,
+            flow_controller_to_rx_sender,
+            frame_sender.clone(),
+        );
+        let data_relay_fut = async move {
+            select! {
+                _ = tx_fut.fuse() => {},
+                _ = rx_fut.fuse() => {},
+                _ = flow_controller_fut.fuse() => {},
+            };
+            // The RFCOMM channel tasks have terminated. This can be because the application closed
+            // it, or the peer closed it, or an internal error. Regardless, attempt to send a
+            // Disconnect frame to indicate that this channel is no longer established.
+            let disc = Frame::make_disc_command(role, dlci);
+            let _ = frame_sender.send(disc).await;
+        };
+        let (runner, runner_handle) = ChannelRunner::new(data_relay_fut);
+        (Self { runner_handle, data_from_peer_sender }, runner)
+    }
+
+    /// Returns true if the associated [`ChannelRunner`] is still running.
+    fn is_active(&self) -> bool {
+        self.runner_handle.is_active()
+    }
 }
 
 /// Parameters associated with the RFCOMM channel. These are negotiated between the local device
@@ -547,10 +609,10 @@ struct SessionChannelParameters {
 ///
 /// Typical usage looks like:
 ///   let (local, remote) = Channel::create();
-///   let mut session_channel = SessionChannel::new(role, dlci);
-///   session_channel.set_parameters(parameters);
-///   session_channel.establish(..);
-///   // Give remote to some client requesting RFCOMM.
+///   let mut session_channel = SessionChannel::new(dlci, role);
+///   session_channel.set_parameters(max_packet_size, flow_control)?;
+///   let runner = session_channel.establish(local, frame_sender)?;
+///   // Poll `runner` concurrently while relaying data to the RFCOMM client via `remote`.
 ///   pass_channel_to_rfcomm_client(remote);
 ///
 ///   session_channel.receive_user_data(FlowControlledData { user_data_buf1, credits1 }).await;
@@ -562,8 +624,8 @@ pub struct SessionChannel {
     role: Role,
     /// The parameters for this channel.
     parameters: Option<SessionChannelParameters>,
-    /// The processing task that supports the RX & TX datapaths for the established channel.
-    established_task: Option<EstablishedChannelTask>,
+    /// The handle supporting the RX & TX datapaths for the established channel.
+    handle: Option<ChannelHandle>,
     /// The inspect node for this channel.
     inspect: SessionChannelInspect,
 }
@@ -582,15 +644,15 @@ impl SessionChannel {
             dlci,
             role,
             parameters: None,
-            established_task: None,
+            handle: None,
             inspect: SessionChannelInspect::default(),
         }
     }
 
-    /// Returns true if this SessionChannel has been established. Namely, `self.establish()`
-    /// has been called there is an active processing task.
+    /// Returns true if this SessionChannel has been established and its [`ChannelRunner`] is
+    /// still active.
     pub fn is_established(&self) -> bool {
-        self.finished().now_or_never().is_none()
+        self.handle.as_ref().is_some_and(ChannelHandle::is_active)
     }
 
     /// Returns true if the parameters for this SessionChannel have been negotiated.
@@ -620,66 +682,18 @@ impl SessionChannel {
         Ok(())
     }
 
-    /// Establishes a credit-based flow control session for the provided RFCOMM channel.
-    /// Returns a Task representing the active processing loops for the RX and TX datapaths.
-    fn establish_with_controller(
-        role: Role,
-        dlci: DLCI,
-        flow_controller: Box<dyn FlowController>,
-        application_channel: Channel,
-        mut frame_sender: mpsc::Sender<Frame>,
-        data_from_peer_receiver: mpsc::UnboundedReceiver<FlowControlledData>,
-        termination_sender: oneshot::Sender<()>,
-    ) -> fasync::Task<()> {
-        let max_packet_size = application_channel.max_tx_size();
-        let (client_writer, client_reader) = application_channel.split();
-        // TX Processing Task -> Flow Controller Task: Used to send TX data to the peer via the
-        // flow controller.
-        let (tx_to_flow_controller_sender, tx_to_flow_controller_receiver) = mpsc::channel(0);
-        // Flow Controller Task -> RX Processing Task: Used to send RX data to the application.
-        let (flow_controller_to_rx_sender, flow_controller_to_rx_receiver) = mpsc::channel(0);
-
-        let tx_fut = tx_task(dlci, max_packet_size, client_reader, tx_to_flow_controller_sender);
-        let rx_fut = rx_task(dlci, flow_controller_to_rx_receiver, client_writer);
-
-        // The central flow control task that communicates with the RX and TX datapaths.
-        let flow_controller_fut = flow_controller.run(
-            tx_to_flow_controller_receiver,
-            data_from_peer_receiver,
-            flow_controller_to_rx_sender,
-            frame_sender.clone(),
-        );
-        let data_relay_fut = async move {
-            select! {
-                _ = tx_fut.fuse() => {},
-                _ = rx_fut.fuse() => {},
-                _ = flow_controller_fut.fuse() => {},
-            };
-            // The RFCOMM channel tasks have terminated. This can be because the application closed
-            // it, or the peer closed it, or an internal error. Regardless, attempt to send a
-            // Disconnect frame to indicate that this channel no longer established.
-            let disc = Frame::make_disc_command(role, dlci);
-            let _ = frame_sender.send(disc).await;
-            // RFCOMM channel has closed. Notify any listeners.
-            let _ = termination_sender.send(());
-        };
-        fasync::Task::spawn(data_relay_fut)
-    }
-
-    /// Starts the processing task over the provided RFCOMM `channel`.
-    /// While unusual, it is OK to call establish() multiple times. The currently active
-    /// processing task will be terminated and a new task will be created with the provided
-    /// `channel`.
+    /// Establishes the RFCOMM data relay over the provided `channel`, returning a
+    /// [`ChannelRunner`] that must be polled to drive the channel.
+    ///
+    /// While unusual, it is OK to call `establish()` multiple times. The previously active
+    /// [`ChannelRunner`] will be canceled and a new runner will be returned for `channel`.
     ///
     /// Returns an error if the channel parameters have not been negotiated.
     pub fn establish(
         &mut self,
         channel: Channel,
         data_to_peer_sender: mpsc::Sender<Frame>,
-    ) -> Result<(), Error> {
-        let (data_from_peer_sender, data_from_peer_receiver) = mpsc::unbounded();
-        let (termination_sender, termination_receiver) = oneshot::channel();
-
+    ) -> Result<ChannelRunner, Error> {
         let channel_parameters =
             self.parameters.as_ref().ok_or(Error::ChannelParametersNotNegotiated(self.dlci))?;
         let flow_controller: Box<dyn FlowController> = match &channel_parameters.flow_control {
@@ -696,20 +710,16 @@ impl SessionChannel {
             }
         };
 
-        let _task = Self::establish_with_controller(
+        let (handle, runner) = ChannelHandle::create(
             self.role,
             self.dlci,
             flow_controller,
             channel,
             data_to_peer_sender,
-            data_from_peer_receiver,
-            termination_sender,
         );
-        let terminated = termination_receiver.map(|_| ()).boxed().shared();
-        self.established_task =
-            Some(EstablishedChannelTask { _task, data_from_peer_sender, terminated });
-        trace!(dlci:% = self.dlci; "Started SessionChannel processing task");
-        Ok(())
+        self.handle = Some(handle);
+        trace!(dlci:% = self.dlci; "Established SessionChannel");
+        Ok(runner)
     }
 
     /// Receive a user data payload from the remote peer, which will be queued to be sent
@@ -719,19 +729,9 @@ impl SessionChannel {
             return Err(Error::ChannelNotEstablished(self.dlci));
         }
 
-        // This unwrap is safe because the task is guaranteed to be set if the channel
-        // has been established.
-        let queue = &mut self.established_task.as_mut().unwrap().data_from_peer_sender;
+        // This unwrap is safe because the handle is guaranteed to be set if established.
+        let queue = &mut self.handle.as_mut().unwrap().data_from_peer_sender;
         queue.send(data).await.map_err(|e| anyhow::format_err!("{e:?}").into())
-    }
-}
-
-impl SignaledTask for SessionChannel {
-    fn finished(&self) -> BoxFuture<'static, ()> {
-        self.established_task.as_ref().map_or_else(
-            || futures::future::ready(()).boxed(),
-            |task| task.terminated.clone().boxed(),
-        )
     }
 }
 
@@ -748,10 +748,10 @@ mod tests {
     use fuchsia_async::DurationExt;
     use fuchsia_inspect_derive::WithInspect;
     use fuchsia_sync::Mutex;
-    use futures::task::Poll;
-    use std::pin::{Pin, pin};
+    use futures::future::FusedFuture;
+    use std::pin::Pin;
     use std::sync::Arc;
-    use std::task::{Context, Waker};
+    use std::task::{Context, Poll, Waker};
     use test_case::test_case;
 
     use crate::rfcomm::test_util::{
@@ -761,24 +761,24 @@ mod tests {
     fn establish_channel(
         session_channel: &mut SessionChannel,
         transport: Transport,
-    ) -> (Channel, mpsc::Receiver<Frame>) {
+    ) -> (Channel, mpsc::Receiver<Frame>, ChannelRunner) {
         let (frame_sender, frame_receiver) = mpsc::channel(0);
         let (local, remote) = create_test_channels(transport);
-        session_channel.establish(local, frame_sender).unwrap();
-        (remote, frame_receiver)
+        let runner = session_channel.establish(local, frame_sender).unwrap();
+        (remote, frame_receiver, runner)
     }
 
     /// Creates and establishes a SessionChannel. If provided, sets the flow control mode to
     /// `flow_control`.
-    /// Returns the SessionChannel, the client end of the fuchsia_bluetooth::Channel, and a frame
+    /// Returns the SessionChannel, the client end of the fuchsia_bluetooth::Channel, a frame
     /// receiver that can be used to verify outgoing (i.e to the remote peer) frames being sent
-    /// correctly.
+    /// correctly, and the [`ChannelRunner`] that drives the channel.
     fn create_and_establish(
         role: Role,
         dlci: DLCI,
         flow_control: FlowControlMode,
         transport: Transport,
-    ) -> (inspect::Inspector, SessionChannel, Channel, mpsc::Receiver<Frame>) {
+    ) -> (inspect::Inspector, SessionChannel, Channel, mpsc::Receiver<Frame>, ChannelRunner) {
         let inspect = inspect::Inspector::default();
         let mut session_channel =
             SessionChannel::new(dlci, role).with_inspect(inspect.root(), "channel_").unwrap();
@@ -786,10 +786,10 @@ mod tests {
         // Arbitrary max packet size since tests don't do any size specific things.
         assert!(session_channel.set_parameters(1000, flow_control).is_ok());
 
-        let (remote, frame_receiver) = establish_channel(&mut session_channel, transport);
+        let (remote, frame_receiver, runner) = establish_channel(&mut session_channel, transport);
         assert!(session_channel.is_established());
 
-        (inspect, session_channel, remote, frame_receiver)
+        (inspect, session_channel, remote, frame_receiver, runner)
     }
 
     #[test_case(Transport::Socket ; "socket")]
@@ -825,21 +825,23 @@ mod tests {
         // Set parameters and establish.
         let max_packet_size = 1000;
         assert!(session_channel.set_parameters(max_packet_size, FlowControlMode::None).is_ok());
-        assert!(session_channel.establish(local, frame_sender).is_ok());
+        let mut runner = session_channel.establish(local, frame_sender).expect("can establish");
         assert!(session_channel.is_established());
 
-        // The SessionChannel task should still be running.
-        let mut finished = session_channel.finished();
-        exec.run_until_stalled(&mut finished).expect_pending("task is active");
+        // The SessionChannel runner should still be active.
+        exec.run_until_stalled(&mut runner).expect_pending("runner is active");
+        assert!(!runner.is_terminated());
 
         // To terminate, we drop `remote` end which is held by some application.
         drop(remote);
-        // Expect the outgoing DISCONNECT frame and the task should finish.
+        exec.run_until_stalled(&mut runner).expect_pending("waiting to send DISC");
+        // Expect the outgoing DISCONNECT frame and the runner should finish.
         let _frame = exec
             .run_until_stalled(&mut frame_receiver.next())
             .expect("future completed")
             .expect("frame received");
-        exec.run_until_stalled(&mut finished).expect("task finished");
+        exec.run_until_stalled(&mut runner).expect("runner finished");
+        assert!(runner.is_terminated());
         assert!(!session_channel.is_established());
 
         // New, different parameters can be set.
@@ -850,7 +852,7 @@ mod tests {
         // Establish again.
         let (local2, _remote2) = create_test_channels(transport);
         let (frame_sender2, _frame_receiver2) = mpsc::channel(0);
-        assert!(session_channel.establish(local2, frame_sender2).is_ok());
+        let _runner2 = session_channel.establish(local2, frame_sender2).expect("can re-establish");
         assert!(session_channel.is_established());
     }
 
@@ -865,7 +867,7 @@ mod tests {
         let (frame_sender, _frame_receiver) = mpsc::channel(0);
 
         assert!(session_channel.set_parameters(1024, FlowControlMode::None).is_ok());
-        assert!(session_channel.establish(local, frame_sender).is_ok());
+        let _runner = session_channel.establish(local, frame_sender).expect("can establish");
         assert!(session_channel.is_established());
     }
 
@@ -877,8 +879,9 @@ mod tests {
 
         let role = Role::Responder;
         let dlci = DLCI::try_from(8).unwrap();
-        let (_inspect, mut session_channel, mut client, mut outgoing_frames) =
+        let (_inspect, mut session_channel, mut client, mut outgoing_frames, mut runner) =
             create_and_establish(role, dlci, FlowControlMode::None, transport);
+        exec.run_until_stalled(&mut runner).expect_pending("runner active");
         // Trying to change the flow control mode after establishment should fail.
         assert!(
             session_channel
@@ -901,6 +904,7 @@ mod tests {
             );
             assert_matches!(exec.run_until_stalled(&mut receive_fut), Poll::Ready(Ok(_)));
         }
+        exec.run_until_stalled(&mut runner).expect_pending("runner active");
 
         // Data should be relayed to the client.
         match exec.run_until_stalled(&mut data_received_by_client) {
@@ -913,6 +917,7 @@ mod tests {
         // Client responds with some user data.
         let client_data = vec![0xff, 0x00, 0xaa, 0x0bb];
         assert!(client.write(&client_data).is_ok());
+        exec.run_until_stalled(&mut runner).expect_pending("runner active");
 
         // Data should be processed by the SessionChannel, packed into an RFCOMM frame, and relayed
         // to peer.
@@ -925,8 +930,9 @@ mod tests {
 
         // Profile client no longer needs the RFCOMM channel - expect a Disc frame.
         drop(client);
+        exec.run_until_stalled(&mut runner).expect_pending("waiting to send DISC");
         expect_frame(&mut exec, &mut outgoing_frames, FrameData::Disconnect, Some(dlci));
-        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        exec.run_until_stalled(&mut runner).expect("runner finished");
         assert!(!session_channel.is_established());
     }
 
@@ -939,12 +945,14 @@ mod tests {
 
         let role = Role::Responder;
         let dlci = DLCI::try_from(8).unwrap();
-        let (_inspect, mut session_channel, mut client, mut outgoing_frames) = create_and_establish(
-            role,
-            dlci,
-            FlowControlMode::CreditBased(Credits::default()),
-            transport,
-        );
+        let (_inspect, mut session_channel, mut client, mut outgoing_frames, mut runner) =
+            create_and_establish(
+                role,
+                dlci,
+                FlowControlMode::CreditBased(Credits::default()),
+                transport,
+            );
+        exec.run_until_stalled(&mut runner).expect_pending("runner active");
 
         exec.run_until_stalled(&mut client.next()).expect_pending("no application data");
         poll_stream(&mut exec, &mut outgoing_frames).expect_pending("no outgoing frames");
@@ -958,6 +966,7 @@ mod tests {
             );
             assert_matches!(exec.run_until_stalled(&mut receive_fut), Poll::Ready(Ok(_)));
         }
+        exec.run_until_stalled(&mut runner).expect_pending("runner active");
 
         // Because the remote's credit count is low (0, the default), we expect to immediately send
         // an outgoing empty data frame to replenish it.
@@ -967,6 +976,7 @@ mod tests {
             UserData::empty(),
             Some(15), // HIGH_CREDIT_WATERMARK - 1 (pending RX frame)
         );
+        exec.run_until_stalled(&mut runner).expect_pending("runner active");
         // The data should be relayed to the client.
         let received_data2 = exec
             .run_until_stalled(&mut client.select_next_some())
@@ -978,6 +988,7 @@ mod tests {
         // be queued for later.
         let client_data = vec![0xaa, 0xcc, 0xee, 0xff, 0x00, 0x11, 0x12];
         assert!(client.write(&client_data).is_ok());
+        exec.run_until_stalled(&mut runner).expect_pending("runner active");
         poll_stream(&mut exec, &mut outgoing_frames).expect_pending("no outgoing frame");
 
         // Remote peer sends more user data with a refreshed credit amount.
@@ -988,6 +999,7 @@ mod tests {
             );
             assert_matches!(exec.run_until_stalled(&mut receive_fut), Poll::Ready(Ok(_)));
         }
+        exec.run_until_stalled(&mut runner).expect_pending("runner active");
 
         // The previously queued TX frame should be finally sent due to the credit refresh.
         expect_user_data_frame(
@@ -996,6 +1008,7 @@ mod tests {
             UserData { information: client_data },
             None, // Remote credit count is sufficiently high (15)
         );
+        exec.run_until_stalled(&mut runner).expect_pending("runner active");
         // The RX frame should also be forwarded to the application layer.
         let received_data2 = exec
             .run_until_stalled(&mut client.select_next_some())
@@ -1012,15 +1025,17 @@ mod tests {
 
         let role = Role::Responder;
         let dlci = DLCI::try_from(8).unwrap();
-        let (_inspect, mut session_channel, mut client, mut outgoing_frames) = create_and_establish(
-            role,
-            dlci,
-            FlowControlMode::CreditBased(Credits::new(
-                12, // Arbitrary
-                6,  // Arbitrary
-            )),
-            transport,
-        );
+        let (_inspect, mut session_channel, mut client, mut outgoing_frames, mut runner) =
+            create_and_establish(
+                role,
+                dlci,
+                FlowControlMode::CreditBased(Credits::new(
+                    12, // Arbitrary
+                    6,  // Arbitrary
+                )),
+                transport,
+            );
+        exec.run_until_stalled(&mut runner).expect_pending("runner active");
 
         exec.run_until_stalled(&mut client.next()).expect_pending("shouldn't have data");
         poll_stream(&mut exec, &mut outgoing_frames).expect_pending("no frame");
@@ -1031,6 +1046,7 @@ mod tests {
             let mut receive_fut =
                 Box::pin(session_channel.receive_user_data(FlowControlledData::new(user_data, 6)));
             assert_matches!(exec.run_until_stalled(&mut receive_fut), Poll::Ready(Ok(_)));
+            exec.run_until_stalled(&mut runner).expect_pending("runner active");
             // Data should be relayed to the client.
             assert!(exec.run_until_stalled(&mut client.next()).is_ready());
             // Don't expect any outgoing empty frame to refresh remote credit count (5) as it is
@@ -1041,6 +1057,7 @@ mod tests {
         // Client responds with some user data.
         let client_data = vec![0xff, 0x00, 0xaa];
         assert!(client.write(&client_data).is_ok());
+        exec.run_until_stalled(&mut runner).expect_pending("runner active");
 
         // Data should be processed by the SessionChannel, packed into an RFCOMM frame, and relayed
         // using the `frame_sender`.
@@ -1059,8 +1076,10 @@ mod tests {
                 session_channel.receive_user_data(FlowControlledData::new_no_credits(user_data2)),
             );
             assert_matches!(exec.run_until_stalled(&mut receive_fut), Poll::Ready(Ok(_)));
+            exec.run_until_stalled(&mut runner).expect_pending("runner active");
             // Data should be relayed to the client.
             assert!(exec.run_until_stalled(&mut client.next()).is_ready());
+            exec.run_until_stalled(&mut runner).expect_pending("runner active");
             expect_user_data_frame(
                 &mut exec,
                 &mut outgoing_frames,
@@ -1325,93 +1344,115 @@ mod tests {
     #[test_case(Transport::Socket ; "socket")]
     #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn finished_signal_resolves_when_session_channel_dropped(transport: Transport) {
+    fn channel_runner_resolves_when_session_channel_dropped(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
 
-        let (_inspect, session_channel, _client, _outgoing_frames) = create_and_establish(
-            Role::Initiator,
-            DLCI::try_from(8).unwrap(),
-            FlowControlMode::None,
-            transport,
-        );
+        let (_inspect, session_channel, _client, _outgoing_frames, mut runner) =
+            create_and_establish(
+                Role::Initiator,
+                DLCI::try_from(8).unwrap(),
+                FlowControlMode::None,
+                transport,
+            );
 
-        // Finished signal is pending while the channel is active.
-        let mut finished = session_channel.finished();
-        assert_matches!(exec.run_until_stalled(&mut finished), Poll::Pending);
+        // Runner is pending while the channel is active.
+        assert_matches!(exec.run_until_stalled(&mut runner), Poll::Pending);
+        assert!(!runner.is_terminated());
 
-        // SessionChannel is dropped (usually due to peer disconnection). Polling the finished
-        // signal thereafter is OK - should resolve immediately.
+        // SessionChannel is dropped (usually due to peer disconnection). Next poll of the runner
+        // aborts and resolves immediately.
         drop(session_channel);
-        assert_matches!(exec.run_until_stalled(&mut finished), Poll::Ready(_));
+        assert_matches!(exec.run_until_stalled(&mut runner), Poll::Ready(()));
+        assert!(runner.is_terminated());
     }
 
     #[test_case(Transport::Socket ; "socket")]
     #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn finished_signal_resolves_when_client_disconnects(transport: Transport) {
+    fn channel_runner_resolves_when_client_disconnects(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
 
         let dlci = DLCI::try_from(19).unwrap();
-        let (_inspect, session_channel, _client, mut outgoing_frames) = create_and_establish(
-            Role::Responder,
-            dlci,
-            FlowControlMode::CreditBased(Credits::new(0, 0)),
-            transport,
-        );
+        let (_inspect, mut session_channel, _client, mut outgoing_frames, mut runner) =
+            create_and_establish(
+                Role::Responder,
+                dlci,
+                FlowControlMode::CreditBased(Credits::new(0, 0)),
+                transport,
+            );
 
-        // Finished signal is pending while the channel is active.
-        let mut finished = session_channel.finished();
-        assert_matches!(exec.run_until_stalled(&mut finished), Poll::Pending);
+        // Runner is pending while the channel is active.
+        assert_matches!(exec.run_until_stalled(&mut runner), Poll::Pending);
 
         // Client closes its end of the RFCOMM channel - expect the outgoing Disconnect frame.
         drop(_client);
+        exec.run_until_stalled(&mut runner).expect_pending("waiting to send DISC");
+        // Channel stays established until DISC is sent, while rejecting further peer data.
+        assert!(session_channel.is_established());
+        {
+            let mut receive_fut = pin!(
+                session_channel.receive_user_data(FlowControlledData::new_no_credits(vec![1]))
+            );
+            assert_matches!(exec.run_until_stalled(&mut receive_fut), Poll::Ready(Err(_)));
+        }
         expect_frame(&mut exec, &mut outgoing_frames, FrameData::Disconnect, Some(dlci));
-        // Polling the finished signal thereafter is OK - should resolve.
-        assert_matches!(exec.run_until_stalled(&mut finished), Poll::Ready(_));
-        assert!(!session_channel.is_established());
-
-        // Checking again should resolve immediately.
-        let mut finished = session_channel.finished();
-        assert_matches!(exec.run_until_stalled(&mut finished), Poll::Ready(_));
-    }
-
-    #[fuchsia::test]
-    fn finished_signal_before_establishment_resolves_immediately() {
-        let mut exec = fasync::TestExecutor::new();
-
-        let session_channel = SessionChannel::new(DLCI::try_from(19).unwrap(), Role::Initiator);
-        // Checking termination multiple times is OK.
-        assert!(!session_channel.is_established());
-        let mut finished = session_channel.finished();
-        assert_matches!(exec.run_until_stalled(&mut finished), Poll::Ready(_));
+        assert_matches!(exec.run_until_stalled(&mut runner), Poll::Ready(()));
+        assert!(runner.is_terminated());
         assert!(!session_channel.is_established());
     }
 
     #[test_case(Transport::Socket ; "socket")]
     #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
-    fn finish_signal_resolves_with_multiple_establishments(transport: Transport) {
+    fn dropping_channel_runner_marks_channel_unestablished(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
 
         let dlci = DLCI::try_from(19).unwrap();
-        let (_inspect, mut session_channel, _client, _outgoing_frames) = create_and_establish(
-            Role::Responder,
-            dlci,
-            FlowControlMode::CreditBased(Credits::new(0, 0)),
-            transport,
-        );
+        let (_inspect, mut session_channel, client, _outgoing_frames, mut runner) =
+            create_and_establish(Role::Responder, dlci, FlowControlMode::None, transport);
+        exec.run_until_stalled(&mut runner).expect_pending("runner active");
+        let mut client_closed = pin!(client.closed());
+        exec.run_until_stalled(&mut client_closed).expect_pending("client channel open");
 
-        let mut finished = session_channel.finished();
-        assert_matches!(exec.run_until_stalled(&mut finished), Poll::Pending);
+        drop(runner);
+        assert!(!session_channel.is_established());
+        let _ = exec.run_until_stalled(&mut client_closed).expect("client closed on runner drop");
+
+        let mut receive_fut =
+            pin!(session_channel.receive_user_data(FlowControlledData::new_no_credits(vec![1])));
+        assert_matches!(
+            exec.run_until_stalled(&mut receive_fut),
+            Poll::Ready(Err(Error::ChannelNotEstablished(_)))
+        );
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn channel_runner_resolves_with_multiple_establishments(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+
+        let dlci = DLCI::try_from(19).unwrap();
+        let (_inspect, mut session_channel, _client, _outgoing_frames, mut runner) =
+            create_and_establish(
+                Role::Responder,
+                dlci,
+                FlowControlMode::CreditBased(Credits::new(0, 0)),
+                transport,
+            );
+
+        assert_matches!(exec.run_until_stalled(&mut runner), Poll::Pending);
 
         // Establishment occurs again.
-        let (_remote, _frame_receiver) = establish_channel(&mut session_channel, transport);
+        let (_remote, _frame_receiver, mut runner2) =
+            establish_channel(&mut session_channel, transport);
 
-        // Finished signal from previous establishment should resolve.
-        assert_matches!(exec.run_until_stalled(&mut finished), Poll::Ready(_));
-        // New signal should be pending still.
-        let mut finished2 = session_channel.finished();
-        assert_matches!(exec.run_until_stalled(&mut finished2), Poll::Pending);
+        // Runner from previous establishment should abort and resolve.
+        assert_matches!(exec.run_until_stalled(&mut runner), Poll::Ready(()));
+        assert!(runner.is_terminated());
+        // New runner should still be pending.
+        assert_matches!(exec.run_until_stalled(&mut runner2), Poll::Pending);
+        assert!(!runner2.is_terminated());
     }
 
     #[test_case(Transport::Socket ; "socket")]
@@ -1422,60 +1463,58 @@ mod tests {
         let role = Role::Initiator;
         let controller = Box::new(SimpleController::new(role, dlci));
 
-        let (mut application, local) = create_test_channels(transport);
+        let (local, mut application) = create_test_channels(transport);
         let (data_to_peer_sender, mut data_to_peer_receiver) = mpsc::channel(0);
-        let (mut data_from_peer_sender, data_from_peer_receiver) = mpsc::unbounded();
-        let (termination_sender, termination_receiver) = oneshot::channel();
 
-        let _simple_controller_task = SessionChannel::establish_with_controller(
-            role,
-            dlci,
-            controller,
-            local,
-            data_to_peer_sender,
-            data_from_peer_receiver,
-            termination_sender,
-        );
+        let (mut handle, runner) =
+            ChannelHandle::create(role, dlci, controller, local, data_to_peer_sender);
 
-        // Peer can send data. Should be relayed to the application immediately.
-        let data1 = vec![0x00, 0x02, 0x04, 0x06];
-        data_from_peer_sender
-            .send(FlowControlledData::new_no_credits(data1.clone()))
-            .await
-            .expect("can send data");
-        let received1 = application.select_next_some().await.expect("data received");
-        assert_eq!(received1, data1);
-
-        // Application can send data. Should be relayed to the peer immediately.
-        let data2 = vec![0x5, 0x4, 0x3, 0x2, 0x1, 0x0];
-        application.send(data2.clone()).await.expect("succesful write");
-        let received2 = data_to_peer_receiver.select_next_some().await;
-        assert_eq!(
-            received2.data,
-            FrameData::UnnumberedInfoHeaderCheck(UIHData::User(UserData { information: data2 }))
-        );
-
-        // Peer can send multiple chunks of data at a time.
-        let data_chunks = [vec![0x22, 0x33, 0x44], vec![0x55, 0x66, 0x77], vec![0x88, 0x99, 0x00]];
-        for chunk in &data_chunks {
-            data_from_peer_sender
-                .send(FlowControlledData::new_no_credits(chunk.clone()))
+        let test_fut = async move {
+            // Peer can send data. Should be relayed to the application immediately.
+            let data1 = vec![0x00, 0x02, 0x04, 0x06];
+            handle
+                .data_from_peer_sender
+                .send(FlowControlledData::new_no_credits(data1.clone()))
                 .await
                 .expect("can send data");
-        }
-        // Should be received by the application.
-        for chunk in data_chunks {
-            let received_chunk = application.select_next_some().await.expect("data received");
-            assert_eq!(received_chunk, chunk);
-        }
+            let received1 = application.select_next_some().await.expect("data received");
+            assert_eq!(received1, data1);
 
-        // Application no longer needs the channel. We expect an outgoing Disconnect frame and
-        // channel closure.
-        drop(application);
-        let received3 = data_to_peer_receiver.select_next_some().await;
-        assert_eq!(received3.data, FrameData::Disconnect);
-        // Any termination listeners should be notified.
-        let () = termination_receiver.await.expect("termination signaled");
+            // Application can send data. Should be relayed to the peer immediately.
+            let data2 = vec![0x5, 0x4, 0x3, 0x2, 0x1, 0x0];
+            application.send(data2.clone()).await.expect("succesful write");
+            let received2 = data_to_peer_receiver.select_next_some().await;
+            assert_eq!(
+                received2.data,
+                FrameData::UnnumberedInfoHeaderCheck(UIHData::User(UserData {
+                    information: data2
+                }))
+            );
+
+            // Peer can send multiple chunks of data at a time.
+            let data_chunks =
+                [vec![0x22, 0x33, 0x44], vec![0x55, 0x66, 0x77], vec![0x88, 0x99, 0x00]];
+            for chunk in &data_chunks {
+                handle
+                    .data_from_peer_sender
+                    .send(FlowControlledData::new_no_credits(chunk.clone()))
+                    .await
+                    .expect("can send data");
+            }
+            // Should be received by the application.
+            for chunk in data_chunks {
+                let received_chunk = application.select_next_some().await.expect("data received");
+                assert_eq!(received_chunk, chunk);
+            }
+
+            // Application no longer needs the channel. We expect an outgoing Disconnect frame and
+            // channel closure.
+            drop(application);
+            let received3 = data_to_peer_receiver.select_next_some().await;
+            assert_eq!(received3.data, FrameData::Disconnect);
+        };
+
+        let ((), ()) = futures::future::join(runner, test_fut).await;
     }
 
     /// A mock `AsyncWrite` implementation that can simulate a full buffer.
@@ -1851,12 +1890,13 @@ mod tests {
             12, // Arbitrary
             15, // Arbitrary
         ));
-        let (inspect, _channel, _client, mut outgoing_frames) = create_and_establish(
+        let (inspect, _channel, _client, mut outgoing_frames, mut runner) = create_and_establish(
             Role::Initiator,
             DLCI::try_from(8).unwrap(),
             flow_control,
             transport,
         );
+        exec.run_until_stalled(&mut runner).expect_pending("runner active");
         // Upon establishment, the inspect tree should have a `flow_controller` node.
         assert_data_tree!(@executor exec, inspect, root: {
             channel_: contains {
@@ -1884,8 +1924,9 @@ mod tests {
 
         // Client closes its end of the RFCOMM channel - expect the outgoing Disconnect frame.
         drop(_client);
+        exec.run_until_stalled(&mut runner).expect_pending("waiting to send DISC");
         expect_frame(&mut exec, &mut outgoing_frames, FrameData::Disconnect, Some(dlci));
-        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        exec.run_until_stalled(&mut runner).expect("runner finished");
         // The flow controller node should be removed indicating the inactiveness of the channel.
         assert_data_tree!(@executor exec, inspect, root: {
             channel_: {

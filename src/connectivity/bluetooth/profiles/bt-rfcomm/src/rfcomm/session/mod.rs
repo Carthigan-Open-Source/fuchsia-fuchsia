@@ -13,14 +13,15 @@ use fuchsia_inspect_derive::{AttachError, Inspect};
 use futures::channel::mpsc;
 use futures::future::{AbortHandle, BoxFuture, Fuse, FusedFuture, abortable, pending, poll_fn};
 use futures::lock::Mutex;
+use futures::stream::FuturesUnordered;
 use futures::{FutureExt, SinkExt, StreamExt, select};
 use log::{error, info, trace, warn};
 use packet_encoding::Encodable;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
+use std::pin::{Pin, pin};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 
 /// RFCOMM channels used to communicate with profile clients.
@@ -29,7 +30,7 @@ pub(super) mod channel;
 /// The multiplexer that manages RFCOMM channels for this session.
 pub(super) mod multiplexer;
 
-use self::channel::FlowControlledData;
+use self::channel::{ChannelRunner, FlowControlledData};
 use self::multiplexer::{DlcNegotiationParameters, SessionMultiplexer, SessionParameters};
 use crate::rfcomm::inspect::SessionInspect;
 use crate::rfcomm::types::Error;
@@ -124,6 +125,18 @@ impl OutstandingFrames {
     }
 }
 
+/// The session-level event produced by handling an incoming RFCOMM frame.
+#[derive(Debug)]
+enum SessionEvent {
+    /// The frame was handled normally and the session should keep running.
+    Continue,
+    /// A new data link connection (DLC) was established and its [`ChannelRunner`] should be
+    /// driven concurrently with the session.
+    NewDLC(ChannelRunner),
+    /// The RFCOMM multiplexer control channel was disconnected and the session should shut down.
+    Terminate,
+}
+
 /// Internal state machine for an RFCOMM [`Session`].
 ///
 /// Parses and handles incoming RFCOMM frames, maintains multiplexer state and role, and
@@ -200,13 +213,13 @@ impl SessionInner {
         self.multiplexer.parameters_negotiated()
     }
 
-    /// Establishes the SessionChannel for the provided `dlci`.
-    /// Returns true if establishment is successful.
-    async fn establish_session_channel(&mut self, dlci: DLCI) -> bool {
+    /// Establishes the SessionChannel for the provided `dlci`, relays the application end to the
+    /// local client, and returns its [`ChannelRunner`] on success.
+    async fn establish_session_channel(&mut self, dlci: DLCI) -> Option<ChannelRunner> {
         let server_channel = dlci.try_into().unwrap();
         let user_data_sender = self.outgoing_frame_sender.clone();
         match self.multiplexer().establish_session_channel(dlci, user_data_sender) {
-            Ok(channel) => {
+            Ok((channel, runner)) => {
                 let result = if dlci.initiator(self.role()).expect("should be valid") {
                     self.relay_outbound_channel_result_to_client(server_channel, Ok(channel))
                 } else {
@@ -216,14 +229,14 @@ impl SessionInner {
                     warn!("Couldn't relay channel to client: {e:?}");
                     // Close the local end of the RFCOMM channel.
                     let _ = self.multiplexer().close_session_channel(&dlci);
-                    return false;
+                    return None;
                 }
                 trace!(server_channel:%, dlci:%; "Established RFCOMM channel");
-                true
+                Some(runner)
             }
             Err(e) => {
                 warn!(server_channel:%; "Couldn't establish DLCI {dlci:?}: {e:?}");
-                false
+                None
             }
         }
     }
@@ -477,7 +490,10 @@ impl SessionInner {
     /// There are two important cases:
     /// 1) Mux Control DLCI - indicates request to start up the session multiplexer.
     /// 2) User DLCI - indicates request to establish up an RFCOMM channel over the provided `dlci`.
-    async fn handle_sabm_command(&mut self, dlci: DLCI) {
+    ///
+    /// Returns [`SessionEvent::NewDLC`] if a user DLC was established, or
+    /// [`SessionEvent::Continue`] otherwise.
+    async fn handle_sabm_command(&mut self, dlci: DLCI) -> SessionEvent {
         trace!(dlci:%; "Handling SABM");
         if dlci.is_mux_control() {
             match &self.role() {
@@ -508,7 +524,7 @@ impl SessionInner {
                     self.send_dm_response(dlci).await;
                 }
             }
-            return;
+            return SessionEvent::Continue;
         }
 
         // Otherwise, it's a request to open a user channel. Attempt to establish the session
@@ -517,15 +533,18 @@ impl SessionInner {
             Err(e) => {
                 warn!("Received SABM with invalid DLCI: {e:?}");
                 self.send_dm_response(dlci).await;
+                SessionEvent::Continue
             }
             Ok(_) => {
-                if self.establish_session_channel(dlci).await {
+                if let Some(runner) = self.establish_session_channel(dlci).await {
                     self.send_ua_response(dlci).await;
                     // After positively acknowledging the established channel. Report our
                     // current modem signals to indicate we are ready.
                     self.send_modem_status_command(dlci).await;
+                    SessionEvent::NewDLC(runner)
                 } else {
                     self.send_dm_response(dlci).await;
+                    SessionEvent::Continue
                 }
             }
         }
@@ -609,12 +628,13 @@ impl SessionInner {
         Ok(())
     }
 
-    /// Handles a Disconnect command over the provided `dlci`. Returns a flag indicating
-    /// session termination.
-    async fn handle_disconnect_command(&mut self, dlci: DLCI) -> bool {
+    /// Handles a Disconnect command over the provided `dlci`. Returns [`SessionEvent::Terminate`]
+    /// if the multiplexer control channel was disconnected, or [`SessionEvent::Continue`]
+    /// otherwise.
+    async fn handle_disconnect_command(&mut self, dlci: DLCI) -> SessionEvent {
         trace!(dlci:%; "Received Disconnect");
 
-        let terminate_session = if dlci.is_user() {
+        let event = if dlci.is_user() {
             let pn_identifier =
                 MuxCommandIdentifier(Some(dlci), MuxCommandMarker::ParameterNegotiation);
             // Peer rejected our request to negotiate parameters for the `dlci`. Cancel the
@@ -622,23 +642,23 @@ impl SessionInner {
             if self.outstanding_frames.remove_mux_command(&pn_identifier).is_some() {
                 self.cancel_parameter_negotiation(dlci);
                 self.send_ua_response(dlci).await;
-                return false;
+                return SessionEvent::Continue;
             }
 
             // Otherwise, it's a request to close the DLC.
             if !self.multiplexer().close_session_channel(&dlci) {
                 warn!(dlci:%; "Received Disc command for unopened DLCI");
                 self.send_dm_response(dlci).await;
-                return false;
+                return SessionEvent::Continue;
             }
-            false
+            SessionEvent::Continue
         } else {
             // Disconnect over the Mux Control DLCI; we should terminate the session.
-            true
+            SessionEvent::Terminate
         };
         // The default response for Disconnect is a UA. See RFCOMM 5.2.2 and GSM 7.10 Section 5.3.4.
         self.send_ua_response(dlci).await;
-        terminate_session
+        event
     }
 
     /// Handles a received user `user_data` payload with optional `credits` and routes to the RFCOMM
@@ -660,8 +680,7 @@ impl SessionInner {
     }
 
     /// Handles an UnnumberedAcknowledgement response over the provided `dlci`.
-    /// Returns a flag indicating session termination.
-    async fn handle_ua_response(&mut self, dlci: DLCI) -> bool {
+    async fn handle_ua_response(&mut self, dlci: DLCI) -> SessionEvent {
         match self.outstanding_frames.remove_frame(&dlci).map(|frame| frame.data) {
             Some(FrameData::SetAsynchronousBalancedMode) if dlci.is_mux_control() => {
                 // If we are not negotiating anymore, mux startup was either canceled
@@ -670,7 +689,7 @@ impl SessionInner {
                     trace!(role:? = self.role();
                         "Received response when mux startup was either canceled or completed",
                     );
-                    return false;
+                    return SessionEvent::Continue;
                 }
                 // Otherwise, assume the initiator role and complete startup. Starting should never
                 // fail because we are guaranteed to be in the Negotiating role.
@@ -680,10 +699,11 @@ impl SessionInner {
             }
             Some(FrameData::SetAsynchronousBalancedMode) => {
                 // Positive acknowledgement to open a remote channel on a user DLCI.
-                if self.establish_session_channel(dlci).await {
+                if let Some(runner) = self.establish_session_channel(dlci).await {
                     // After successfully opening the RFCOMM channel, report our
                     // current Modem signals to indicate readiness.
                     self.send_modem_status_command(dlci).await;
+                    return SessionEvent::NewDLC(runner);
                 } else {
                     // The peer has already accepted the SABM with UA. However, local establishment
                     // failed, send a DISC to close the DLC on the peer.
@@ -692,7 +712,7 @@ impl SessionInner {
             }
             Some(FrameData::Disconnect) if dlci.is_mux_control() => {
                 info!("Received UA response to Disconnect of RFCOMM Session. Shutting down...");
-                return true;
+                return SessionEvent::Terminate;
             }
             Some(FrameData::Disconnect) => {
                 trace!(dlci:%; "Received UA response to Disconnect of user DLCI");
@@ -702,12 +722,13 @@ impl SessionInner {
             // channel has been closed. This is handled gracefully and logged.
             Some(_) | None => warn!("Received unexpected UA response over DLCI: {:?}", dlci),
         }
-        false
+        SessionEvent::Continue
     }
 
-    /// Handles a DisconnectedMode response over the provided `dlci`.
-    /// Returns a flag indicating session termination.
-    async fn handle_dm_response(&mut self, dlci: DLCI) -> bool {
+    /// Handles a DisconnectedMode response over the provided `dlci`. Returns
+    /// [`SessionEvent::Terminate`] if the session should shut down, or [`SessionEvent::Continue`]
+    /// otherwise.
+    async fn handle_dm_response(&mut self, dlci: DLCI) -> SessionEvent {
         // See GSM 7.10 Section 5.5.3 for the usage of the DM response.
         match self.outstanding_frames.remove_frame(&dlci).map(|frame| frame.data) {
             Some(FrameData::SetAsynchronousBalancedMode) if dlci.is_mux_control() => {
@@ -729,7 +750,7 @@ impl SessionInner {
                 // a different logical state than us. This is fatal, and we should shut down
                 // the RFCOMM session.
                 info!("Received DM response to Disconnect of RFCOMM Session. Shutting down...");
-                return true;
+                return SessionEvent::Terminate;
             }
             Some(FrameData::Disconnect) => {
                 trace!(dlci:%; "Received DM response to Disconnect of user DLCI");
@@ -748,32 +769,27 @@ impl SessionInner {
                 // is closed.
             }
         }
-        false
+        SessionEvent::Continue
     }
 
-    /// Handles an incoming Frame received from the peer. Returns a flag indicating whether
-    /// the session should terminate, or an error if the frame was unable to be handled.
-    async fn handle_frame(&mut self, frame: Frame) -> Result<bool, Error> {
+    /// Handles an incoming Frame received from the peer. Returns the resulting
+    /// [`SessionEvent`], or an error if the frame was unable to be handled.
+    async fn handle_frame(&mut self, frame: Frame) -> Result<SessionEvent, Error> {
         let (dlci, credits) = (frame.dlci, frame.credits);
         match frame.data {
-            FrameData::SetAsynchronousBalancedMode => {
-                self.handle_sabm_command(dlci).await;
-            }
-            FrameData::UnnumberedAcknowledgement => {
-                return Ok(self.handle_ua_response(dlci).await);
-            }
-            FrameData::DisconnectedMode => {
-                return Ok(self.handle_dm_response(dlci).await);
-            }
-            FrameData::Disconnect => return Ok(self.handle_disconnect_command(dlci).await),
+            FrameData::SetAsynchronousBalancedMode => Ok(self.handle_sabm_command(dlci).await),
+            FrameData::UnnumberedAcknowledgement => Ok(self.handle_ua_response(dlci).await),
+            FrameData::DisconnectedMode => Ok(self.handle_dm_response(dlci).await),
+            FrameData::Disconnect => Ok(self.handle_disconnect_command(dlci).await),
             FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(data)) => {
                 self.handle_mux_command(&data).await?;
+                Ok(SessionEvent::Continue)
             }
             FrameData::UnnumberedInfoHeaderCheck(UIHData::User(data)) => {
                 self.handle_user_data(dlci, data, credits).await;
+                Ok(SessionEvent::Continue)
             }
         }
-        Ok(false)
     }
 
     /// Handles the error case when parsing a frame and sends an optional response frame if
@@ -850,32 +866,45 @@ impl SessionInner {
         let _ = self.outgoing_frame_sender.send(frame).await;
     }
 
-    /// Starts the data processing task for this RFCOMM Session.
-    /// `data_receiver` is a stream of incoming data packets received from the remote peer.
+    /// Parses and handles a single incoming RFCOMM frame from the specified `bytes`.
+    async fn process_incoming_frame(inner: &Mutex<Self>, bytes: Vec<u8>) -> SessionEvent {
+        let mut w_inner = inner.lock().await;
+        match Frame::parse(w_inner.role().opposite_role(), w_inner.credit_based_flow(), &bytes) {
+            Ok(f) => {
+                trace!("Parsed frame from peer: {f:?}");
+                match w_inner.handle_frame(f).await {
+                    Ok(event) => return event,
+                    Err(e) => warn!("Error handling RFCOMM frame: {e:?}"),
+                }
+            }
+            Err(e) => {
+                w_inner.handle_frame_parse_error(e).await;
+            }
+        }
+        SessionEvent::Continue
+    }
+
+    /// Runs the data processing task for this RFCOMM Session, processing incoming frames from
+    /// `data_receiver` concurrently with established DLC [`ChannelRunner`]s.
     ///
     /// The lifetime of this task is tied to the `data_receiver`.
-    pub async fn process_incoming_frames(
-        inner: Arc<Mutex<Self>>,
-        mut data_receiver: mpsc::Receiver<Vec<u8>>,
-    ) {
-        while let Some(bytes) = data_receiver.next().await {
-            let mut w_inner = inner.lock().await;
-            match Frame::parse(w_inner.role().opposite_role(), w_inner.credit_based_flow(), &bytes)
-            {
-                Ok(f) => {
-                    trace!("Parsed frame from peer: {f:?}");
-                    match w_inner.handle_frame(f).await {
-                        Ok(true) => break,
-                        Ok(false) => {}
-                        Err(e) => warn!("Error handling RFCOMM frame: {e:?}"),
-                    }
-                }
-                Err(e) => {
-                    w_inner.handle_frame_parse_error(e).await;
-                }
-            };
+    pub async fn run(inner: Arc<Mutex<Self>>, data_receiver: mpsc::Receiver<Vec<u8>>) {
+        let mut channel_runners = FuturesUnordered::new();
+        let mut incoming_frames =
+            pin!(data_receiver.then(|bytes| Self::process_incoming_frame(&inner, bytes)));
+        loop {
+            select! {
+                event = incoming_frames.next() => match event {
+                    Some(SessionEvent::NewDLC(runner)) => channel_runners.push(runner),
+                    Some(SessionEvent::Continue) => {}
+                    Some(SessionEvent::Terminate) | None => break,
+                },
+                () = channel_runners.select_next_some() => {},
+            }
         }
-        // The `data_receiver` has closed, indicating peer disconnection.
+        // Either the peer disconnected or the session was explicitly closed; tear down any
+        // active DLC runners and clean up session state.
+        drop(channel_runners);
         let mut w_inner = inner.lock().await;
         w_inner.cancel_pending_channels();
         w_inner.inspect.disconnect();
@@ -890,33 +919,58 @@ impl SessionInner {
 /// before responding).
 const MAX_CONCURRENT_FRAMES: usize = 100;
 
-/// Runs an active [`Session`]'s L2CAP I/O and RFCOMM state machine.
+/// Handle for an active [`Runner`].
 ///
-/// Must be polled to completion to process incoming and outgoing RFCOMM frames.
-/// Dropping the [`Session`] aborts this runner so its next poll resolves and closes the
-/// underlying L2CAP channel. Dropping this `SessionRunner` closes the L2CAP channel and stops
-/// frame processing immediately, while [`Session`]'s inner state (open RFCOMM channels and
-/// inspect) is released once [`Session`] is dropped.
-#[must_use = "SessionRunner must be polled to drive the RFCOMM session"]
-pub struct SessionRunner {
+/// Tracks whether the associated [`Runner`] is still running and aborts it on drop so its next
+/// poll resolves immediately.
+pub(super) struct RunnerHandle {
+    abort_handle: AbortHandle,
+    active: Weak<()>,
+}
+
+impl RunnerHandle {
+    /// Returns true if the associated [`Runner`] is still active.
+    pub(super) fn is_active(&self) -> bool {
+        self.active.strong_count() > 0
+    }
+}
+
+impl Drop for RunnerHandle {
+    fn drop(&mut self) {
+        self.abort_handle.abort();
+    }
+}
+
+/// An abortable, fused future that drives an async task to completion.
+///
+/// Must be polled to completion for the task to make progress. Dropping its associated
+/// [`RunnerHandle`] causes the next poll to resolve immediately; dropping the runner stops
+/// execution immediately.
+#[must_use = "Runner must be polled to drive the task"]
+pub struct Runner {
     fut: Fuse<BoxFuture<'static, ()>>,
 }
 
-impl SessionRunner {
-    fn new(fut: impl Future<Output = ()> + Send + 'static) -> (Self, AbortHandle) {
-        let (abortable_fut, abort_handle) = abortable(fut);
+impl Runner {
+    pub(super) fn new(fut: impl Future<Output = ()> + Send + 'static) -> (Self, RunnerHandle) {
+        let active = Arc::new(());
+        let active_token = Arc::downgrade(&active);
+        let (abortable_fut, abort_handle) = abortable(async move {
+            let _active = active;
+            fut.await;
+        });
         let fut = abortable_fut.map(|_| ()).boxed().fuse();
-        (Self { fut }, abort_handle)
+        (Self { fut }, RunnerHandle { abort_handle, active: active_token })
     }
 }
 
-impl std::fmt::Debug for SessionRunner {
+impl std::fmt::Debug for Runner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SessionRunner").field("terminated", &self.fut.is_terminated()).finish()
+        f.debug_struct("Runner").field("terminated", &self.fut.is_terminated()).finish()
     }
 }
 
-impl Future for SessionRunner {
+impl Future for Runner {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -924,11 +978,19 @@ impl Future for SessionRunner {
     }
 }
 
-impl FusedFuture for SessionRunner {
+impl FusedFuture for Runner {
     fn is_terminated(&self) -> bool {
         self.fut.is_terminated()
     }
 }
+
+/// Drives an active RFCOMM [`Session`], handling L2CAP I/O, session control frames, and open
+/// channels.
+///
+/// Must be polled to completion for the session to make progress. Dropping the [`Session`] cancels
+/// this runner so its next poll closes the L2CAP channel and any open RFCOMM channels. Dropping
+/// this runner stops processing and closes the L2CAP channel immediately.
+pub type SessionRunner = Runner;
 
 /// An RFCOMM Session that multiplexes multiple channels over a single L2CAP channel.
 ///
@@ -938,7 +1000,8 @@ impl FusedFuture for SessionRunner {
 /// is released once the runner resolves or is dropped.
 #[derive(Inspect)]
 pub struct Session {
-    abort_handle: AbortHandle,
+    /// Aborts the associated [`SessionRunner`] when this session is dropped.
+    _runner_handle: RunnerHandle,
     #[inspect(forward)]
     inner: Arc<Mutex<SessionInner>>,
 }
@@ -946,12 +1009,6 @@ pub struct Session {
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session").finish_non_exhaustive()
-    }
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.abort_handle.abort();
     }
 }
 
@@ -982,21 +1039,21 @@ impl Session {
             channel_opened_callback,
             backend_type,
         )));
-        let (runner, abort_handle) = SessionRunner::new(Session::session_task(
+        let (runner, runner_handle) = SessionRunner::new(Session::session_task(
             id,
             l2cap_channel,
             session_inner.clone(),
             frame_receiver,
         ));
-        (Self { abort_handle, inner: session_inner }, runner)
+        (Self { _runner_handle: runner_handle, inner: session_inner }, runner)
     }
 
     /// Processing task that drives the work for an RFCOMM Session with a peer.
     ///
     /// 1) Drives the RFCOMM SessionInner task - this task is responsible for
     ///    RFCOMM related functionality: parsing & handling frames, modifying internal state, and
-    ///    multiplexing RFCOMM channels. Any outgoing frames intended for the peer will be sent to
-    ///    the `frame_receiver`.
+    ///    multiplexing RFCOMM channels (including driving established DLC [`ChannelRunner`]s).
+    ///    Any outgoing frames intended for the peer will be sent to the `frame_receiver`.
     /// 2) Drives the peer processing task which handles incoming packets from the `l2cap` channel.
     ///    This task will relay these received packets to the `session_inner`. The task also
     ///    receives packets from the `frame_receiver` and sends them to the remote peer.
@@ -1015,8 +1072,7 @@ impl Session {
 
         // Business logic of the RFCOMM session - parsing and handling frames, modifying the state
         // of the session, and multiplexing RFCOMM channels.
-        let session_inner_task =
-            SessionInner::process_incoming_frames(session_inner, data_from_peer_receiver);
+        let session_inner_task = SessionInner::run(session_inner, data_from_peer_receiver);
         // Processes packets of data to/from the remote peer.
         let peer_processing_task =
             Session::peer_processing_task(l2cap, frame_receiver, data_sender);
@@ -1150,7 +1206,6 @@ mod tests {
     use futures::channel::oneshot;
     use futures::task::Poll;
     use futures::{Future, SinkExt};
-    use std::pin::pin;
     use test_case::test_case;
 
     use crate::rfcomm::session::multiplexer::ParameterNegotiationState;
@@ -1411,8 +1466,7 @@ mod tests {
         });
 
         // Run the Session task.
-        let mut session_task =
-            Box::pin(SessionInner::process_incoming_frames(session.clone(), data_receiver));
+        let mut session_task = Box::pin(SessionInner::run(session.clone(), data_receiver));
         exec.run_until_stalled(&mut session_task)
             .expect_pending("shouldn't be done while data_sender is live");
 
@@ -1693,7 +1747,7 @@ mod tests {
 
         // Remote peer sends SABM over a user DLCI - this will establish the DLCI.
         let user_sabm = Frame::make_sabm_command(Role::Initiator, user_dlci);
-        let _channel = {
+        let (_channel, _runner) = {
             let mut handle_fut = Box::pin(session.handle_frame(user_sabm));
             exec.run_until_stalled(&mut handle_fut).expect_pending("waiting for channel delivery");
             // We expect a channel to be delivered from the`channel_opened_fn`.
@@ -1709,8 +1763,11 @@ mod tests {
             exec.run_until_stalled(&mut handle_fut).expect_pending("waiting for modem status");
             // We then expect to send our current Modem Signals to the peer.
             expect_mux_command(&mut exec, &mut outgoing_frames, MuxCommandMarker::ModemStatus);
-            let _ = exec.run_until_stalled(&mut handle_fut).expect("should be done handling frame");
-            c
+            let runner = assert_matches!(
+                exec.run_until_stalled(&mut handle_fut),
+                Poll::Ready(Ok(SessionEvent::NewDLC(r))) => r
+            );
+            (c, runner)
         };
 
         // There should be an established DLC.
@@ -1811,12 +1868,15 @@ mod tests {
             user_dlci,
             DlcNegotiationParameters { max_frame_size: 1000, initial_credits: 7 },
         );
-        let mut profile_client_channel = {
+        let (mut profile_client_channel, mut channel_runner) = {
             let mut establish_fut = Box::pin(session.establish_session_channel(user_dlci));
             exec.run_until_stalled(&mut establish_fut).expect_pending("should wait for channel");
             let channel = expect_channel(&mut exec, &mut channel_receiver);
-            assert_matches!(exec.run_until_stalled(&mut establish_fut), Poll::Ready(true));
-            channel
+            let runner = exec
+                .run_until_stalled(&mut establish_fut)
+                .expect("should finish establishing")
+                .expect("runner returned");
+            (channel, runner)
         };
 
         // Remote peer sends us user data.
@@ -1830,6 +1890,7 @@ mod tests {
             );
             let mut handle_fut = Box::pin(session.handle_frame(user_data_frame));
             assert!(exec.run_until_stalled(&mut handle_fut).is_ready());
+            exec.run_until_stalled(&mut channel_runner).expect_pending("runner active");
 
             // User data should be forwarded to the profile client channel.
             match exec.run_until_stalled(&mut profile_client_channel.next()) {
@@ -1850,6 +1911,7 @@ mod tests {
         exec.run_until_stalled(&mut write_fut)
             .expect("should be ready")
             .expect("write should succeed");
+        exec.run_until_stalled(&mut channel_runner).expect_pending("runner active");
         // The data should be processed by the SessionChannel, packed as a user data frame, and sent
         // as an outgoing frame.
         expect_user_data_frame(
@@ -1895,12 +1957,15 @@ mod tests {
 
         // Establish a random user DLCI.
         let user_dlci = DLCI::try_from(6).unwrap();
-        let _channel = {
+        let (client_channel, mut channel_runner) = {
             let mut establish_fut = Box::pin(session.establish_session_channel(user_dlci));
             exec.run_until_stalled(&mut establish_fut).expect_pending("should wait for channel");
             let c = expect_channel(&mut exec, &mut channel_receiver);
-            assert_matches!(exec.run_until_stalled(&mut establish_fut), Poll::Ready(true));
-            c
+            let runner = exec
+                .run_until_stalled(&mut establish_fut)
+                .expect("should finish establishing")
+                .expect("runner returned");
+            (c, runner)
         };
         assert!(session.multiplexer().any_dlc_established());
 
@@ -1915,6 +1980,9 @@ mod tests {
             FrameData::UnnumberedAcknowledgement,
         );
         assert!(!session.multiplexer().dlci_established(&user_dlci));
+        exec.run_until_stalled(&mut channel_runner).expect("runner aborted on peer DISC");
+        let mut client_closed = pin!(client_channel.closed());
+        let _ = exec.run_until_stalled(&mut client_closed).expect("client channel closed");
 
         // Receiving a disconnect again on the already-closed DLCI should result in a DM response.
         handle_and_expect_frame(
@@ -2221,7 +2289,7 @@ mod tests {
             );
         }
 
-        {
+        let _runner = {
             // Remote peer replies positively to the open channel request.
             let mut handle_fut = Box::pin(
                 session.handle_frame(Frame::make_ua_response(Role::Responder, expected_dlci)),
@@ -2236,8 +2304,11 @@ mod tests {
             // Upon successful channel delivery, we expect an outgoing ModemStatus frame to
             // be sent.
             expect_mux_command(&mut exec, &mut outgoing_frames, MuxCommandMarker::ModemStatus);
-            assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Ready(Ok(_)));
-        }
+            assert_matches!(
+                exec.run_until_stalled(&mut handle_fut),
+                Poll::Ready(Ok(SessionEvent::NewDLC(r))) => r
+            )
+        };
 
         // The DLCI should be established.
         assert!(session.multiplexer().dlci_established(&expected_dlci));
@@ -2611,7 +2682,7 @@ mod tests {
         let expected_dlci = server_channel_number.to_dlci(our_role).expect("valid DLCI");
 
         let user_sabm = Frame::make_sabm_command(remote_peer_role, expected_dlci);
-        let _rfcomm_channel = {
+        let (_rfcomm_channel, _runner) = {
             let mut handle_fut = Box::pin(session.handle_frame(user_sabm));
             exec.run_until_stalled(&mut handle_fut).expect_pending("should wait for channel");
             // We expect a channel to be delivered to the local client (e.g to the `channel_receiver`).
@@ -2632,8 +2703,11 @@ mod tests {
             exec.run_until_stalled(&mut handle_fut)
                 .expect_pending("should wait for outgoing frame");
             expect_mux_command(&mut exec, &mut outgoing_frames, MuxCommandMarker::ModemStatus);
-            assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Ready(Ok(false)));
-            _c
+            let runner = assert_matches!(
+                exec.run_until_stalled(&mut handle_fut),
+                Poll::Ready(Ok(SessionEvent::NewDLC(r))) => r
+            );
+            (_c, runner)
         };
 
         // An RFCOMM channel at `expected_dlci` has been established. Sending an RLS update to the peer
@@ -2658,7 +2732,10 @@ mod tests {
         let peer_rls = Frame::make_mux_command(remote_peer_role, mux_command);
         {
             let mut handle_fut = Box::pin(session.handle_frame(peer_rls));
-            assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Ready(Ok(false)));
+            assert_matches!(
+                exec.run_until_stalled(&mut handle_fut),
+                Poll::Ready(Ok(SessionEvent::Continue))
+            );
         }
     }
 
@@ -2700,7 +2777,10 @@ mod tests {
         // Upon receiving this rejection, we must reset the multiplexer to the `Unassigned` state.
         let peer_dm = Frame::make_dm_response(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
         let mut handle_fut = Box::pin(session.handle_frame(peer_dm));
-        assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Ready(Ok(false)));
+        assert_matches!(
+            exec.run_until_stalled(&mut handle_fut),
+            Poll::Ready(Ok(SessionEvent::Continue))
+        );
         drop(handle_fut);
 
         assert_eq!(session.role(), Role::Unassigned);
@@ -2718,26 +2798,33 @@ mod tests {
             user_dlci,
             DlcNegotiationParameters { max_frame_size: 1000, initial_credits: 7 },
         );
-        let profile_client_channel = {
+        let (profile_client_channel, mut channel_runner) = {
             let mut establish_fut = Box::pin(session.establish_session_channel(user_dlci));
             exec.run_until_stalled(&mut establish_fut).expect_pending("should wait for channel");
             let channel = expect_channel(&mut exec, &mut channel_receiver);
-            assert_matches!(exec.run_until_stalled(&mut establish_fut), Poll::Ready(true));
-            channel
+            let runner = exec
+                .run_until_stalled(&mut establish_fut)
+                .expect("should finish establishing")
+                .expect("runner returned");
+            (channel, runner)
         };
         assert!(session.multiplexer().dlci_established(&user_dlci));
 
-        // When the local application drops its channel endpoint, the session task must
+        // When the local application drops its channel endpoint, the channel runner must
         // initiate disconnection by transmitting a DISC frame to the peer.
         drop(profile_client_channel);
-        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        exec.run_until_stalled(&mut channel_runner).expect_pending("waiting to send DISC");
         expect_frame(&mut exec, &mut outgoing_frames, FrameData::Disconnect, Some(user_dlci));
+        exec.run_until_stalled(&mut channel_runner).expect("runner finishes after sending DISC");
 
         // Receiving an Unnumbered Acknowledgement (UA) response from the peer confirms
         // the disconnection, and the channel should no longer be considered established.
         let peer_ua = Frame::make_ua_response(Role::Initiator, user_dlci);
         let mut handle_fut = Box::pin(session.handle_frame(peer_ua));
-        assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Ready(Ok(false)));
+        assert_matches!(
+            exec.run_until_stalled(&mut handle_fut),
+            Poll::Ready(Ok(SessionEvent::Continue))
+        );
         drop(handle_fut);
 
         assert!(!session.multiplexer().dlci_established(&user_dlci));
@@ -2754,26 +2841,33 @@ mod tests {
             user_dlci,
             DlcNegotiationParameters { max_frame_size: 1000, initial_credits: 7 },
         );
-        let profile_client_channel = {
+        let (profile_client_channel, mut channel_runner) = {
             let mut establish_fut = Box::pin(session.establish_session_channel(user_dlci));
             exec.run_until_stalled(&mut establish_fut).expect_pending("should wait for channel");
             let channel = expect_channel(&mut exec, &mut channel_receiver);
-            assert_matches!(exec.run_until_stalled(&mut establish_fut), Poll::Ready(true));
-            channel
+            let runner = exec
+                .run_until_stalled(&mut establish_fut)
+                .expect("should finish establishing")
+                .expect("runner returned");
+            (channel, runner)
         };
         assert!(session.multiplexer().dlci_established(&user_dlci));
 
         // Local client drops the channel, triggering a DISC frame.
         drop(profile_client_channel);
-        let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+        exec.run_until_stalled(&mut channel_runner).expect_pending("waiting to send DISC");
         expect_frame(&mut exec, &mut outgoing_frames, FrameData::Disconnect, Some(user_dlci));
+        exec.run_until_stalled(&mut channel_runner).expect("runner finishes after sending DISC");
 
         // If the peer responds with Disconnected Mode (DM) instead of UA (indicating it was
         // already disconnected or rejected the command), we handle it gracefully and close
         // the local channel representation.
         let peer_dm = Frame::make_dm_response(Role::Initiator, user_dlci);
         let mut handle_fut = Box::pin(session.handle_frame(peer_dm));
-        assert_matches!(exec.run_until_stalled(&mut handle_fut), Poll::Ready(Ok(false)));
+        assert_matches!(
+            exec.run_until_stalled(&mut handle_fut),
+            Poll::Ready(Ok(SessionEvent::Continue))
+        );
         drop(handle_fut);
 
         assert!(!session.multiplexer().dlci_established(&user_dlci));
@@ -2851,7 +2945,7 @@ mod tests {
 
         // Establish the DLC via SABM and keep the local channel alive.
         let user_sabm = Frame::make_sabm_command(Role::Initiator, user_dlci);
-        let _local_channel = {
+        let (_local_channel, _runner) = {
             let mut handle_fut = Box::pin(session.handle_frame(user_sabm));
             exec.run_until_stalled(&mut handle_fut).expect_pending("waiting for channel delivery");
             let c = expect_channel(&mut exec, &mut channel_receiver);
@@ -2864,8 +2958,11 @@ mod tests {
             );
             exec.run_until_stalled(&mut handle_fut).expect_pending("waiting for MSC");
             expect_mux_command(&mut exec, &mut outgoing_frames, MuxCommandMarker::ModemStatus);
-            let _ = exec.run_until_stalled(&mut handle_fut).expect("should be done handling frame");
-            c
+            let runner = assert_matches!(
+                exec.run_until_stalled(&mut handle_fut),
+                Poll::Ready(Ok(SessionEvent::NewDLC(r))) => r
+            );
+            (c, runner)
         };
         assert!(session.multiplexer().dlci_established(&user_dlci));
 
@@ -2924,7 +3021,10 @@ mod tests {
                     Role::Unassigned,
                     DLCI::MUX_CONTROL_DLCI,
                 )));
-            assert_matches!(exec.run_until_stalled(&mut dm_fut), Poll::Ready(Ok(false)));
+            assert_matches!(
+                exec.run_until_stalled(&mut dm_fut),
+                Poll::Ready(Ok(SessionEvent::Continue))
+            );
         }
         assert_eq!(session.role(), Role::Unassigned);
 
@@ -2956,7 +3056,10 @@ mod tests {
                     command_response: CommandResponse::Command,
                 })) if pn.dlci == expected_dlci
             );
-            assert_matches!(exec.run_until_stalled(&mut sabm_fut), Poll::Ready(Ok(false)));
+            assert_matches!(
+                exec.run_until_stalled(&mut sabm_fut),
+                Poll::Ready(Ok(SessionEvent::Continue))
+            );
         }
         assert_eq!(session.role(), Role::Responder);
     }
@@ -3028,7 +3131,10 @@ mod tests {
         {
             let mut resp_fut =
                 Box::pin(session.handle_frame(make_disc_response(Role::Responder, dlci)));
-            assert_matches!(exec.run_until_stalled(&mut resp_fut), Poll::Ready(Ok(false)));
+            assert_matches!(
+                exec.run_until_stalled(&mut resp_fut),
+                Poll::Ready(Ok(SessionEvent::Continue))
+            );
         }
         {
             let mut reopen_fut =
@@ -3337,15 +3443,16 @@ mod tests {
             .expect("L2CAP channel should be closed after DISC(0)");
     }
 
-    /// Creates a `Session` over a socket transport and completes peer-initiated multiplexer
-    /// startup.
-    fn setup_started_socket_session(
+    /// Creates a `Session` over `transport` and completes peer-initiated multiplexer startup.
+    fn setup_started_session(
         exec: &mut fasync::TestExecutor,
-    ) -> (Session, SessionRunner, Channel) {
-        let (local, mut remote) = create_test_channels(Transport::Socket);
-        let (channel_open_fn, _inbound_channels) = create_inbound_relay();
+        transport: Transport,
+    ) -> (Session, SessionRunner, Channel, mpsc::Receiver<Result<Channel, ErrorCode>>) {
+        let (local, mut remote) = create_test_channels(transport);
+        let (channel_open_fn, inbound_channels) = create_inbound_relay();
         let (session, mut session_runner) = Session::create(PeerId(1), local, channel_open_fn);
 
+        // Start the multiplexer as Responder.
         send_peer_frame(
             exec,
             &mut remote,
@@ -3353,8 +3460,10 @@ mod tests {
         );
         exec.run_until_stalled(&mut session_runner).expect_pending("session active");
         let ua = expect_peer_frame(exec, &mut remote);
+        assert_eq!(ua.dlci, DLCI::MUX_CONTROL_DLCI);
         assert_eq!(ua.data, FrameData::UnnumberedAcknowledgement);
-        (session, session_runner, remote)
+
+        (session, session_runner, remote, inbound_channels)
     }
 
     fn encode_mux_test_command(test_pattern: Vec<u8>) -> Vec<u8> {
@@ -3378,7 +3487,8 @@ mod tests {
         const FRAMES_PER_BURST: usize = 5000;
 
         let mut exec = fasync::TestExecutor::new();
-        let (session, mut session_runner, mut remote) = setup_started_socket_session(&mut exec);
+        let (session, mut session_runner, mut remote, _inbound_channels) =
+            setup_started_session(&mut exec, Transport::Socket);
         let test_command_bytes = encode_mux_test_command(vec![0x00]);
 
         for burst in 0..BURSTS {
@@ -3417,7 +3527,8 @@ mod tests {
         const FRAME_COUNT: usize = MAX_CONCURRENT_FRAMES * 2;
 
         let mut exec = fasync::TestExecutor::new();
-        let (_session, mut session_runner, mut remote) = setup_started_socket_session(&mut exec);
+        let (_session, mut session_runner, mut remote, _inbound_channels) =
+            setup_started_session(&mut exec, Transport::Socket);
 
         for i in 0..FRAME_COUNT {
             let bytes = encode_mux_test_command(vec![i as u8]);
@@ -3445,7 +3556,8 @@ mod tests {
     #[fuchsia::test]
     fn session_closes_cleanly_on_disc_during_burst() {
         let mut exec = fasync::TestExecutor::new();
-        let (_session, mut session_runner, mut remote) = setup_started_socket_session(&mut exec);
+        let (_session, mut session_runner, mut remote, _inbound_channels) =
+            setup_started_session(&mut exec, Transport::Socket);
         let test_command_bytes = encode_mux_test_command(vec![0x00]);
 
         for _ in 0..(MAX_CONCURRENT_FRAMES * 2) {
@@ -3474,5 +3586,323 @@ mod tests {
         let _ = exec
             .run_until_stalled(&mut remote_closed_fut)
             .expect("L2CAP channel should be closed after DISC(0)");
+    }
+
+    /// Negotiates parameters and establishes an inbound user DLC on `user_dlci` for an already
+    /// started session.
+    fn establish_inbound_dlc(
+        exec: &mut fasync::TestExecutor,
+        session_runner: &mut SessionRunner,
+        remote: &mut Channel,
+        inbound_channels: &mut mpsc::Receiver<Result<Channel, ErrorCode>>,
+        user_dlci: DLCI,
+    ) -> Channel {
+        send_peer_frame(
+            exec,
+            remote,
+            make_dlc_pn_frame(CommandResponse::Command, user_dlci, true, 100),
+        );
+        exec.run_until_stalled(session_runner).expect_pending("session active");
+        let _pn_resp = expect_peer_frame(exec, remote);
+
+        send_peer_frame(exec, remote, Frame::make_sabm_command(Role::Initiator, user_dlci));
+        exec.run_until_stalled(session_runner).expect_pending("session waiting on relay");
+        let client_channel = expect_channel(exec, inbound_channels);
+        exec.run_until_stalled(session_runner).expect_pending("session active");
+        let dlc_ua = expect_peer_frame(exec, remote);
+        assert_eq!(dlc_ua.dlci, user_dlci);
+        assert_eq!(dlc_ua.data, FrameData::UnnumberedAcknowledgement);
+        let _msc = expect_peer_frame(exec, remote);
+
+        client_channel
+    }
+
+    /// Creates a `Session` over `transport`, completes peer-initiated multiplexer startup, and
+    /// establishes an inbound user DLC on `user_dlci`.
+    fn setup_session_with_inbound_dlc(
+        exec: &mut fasync::TestExecutor,
+        transport: Transport,
+        user_dlci: DLCI,
+    ) -> (Session, SessionRunner, Channel, Channel) {
+        let (session, mut session_runner, mut remote, mut inbound_channels) =
+            setup_started_session(exec, transport);
+        let client_channel = establish_inbound_dlc(
+            exec,
+            &mut session_runner,
+            &mut remote,
+            &mut inbound_channels,
+            user_dlci,
+        );
+        (session, session_runner, remote, client_channel)
+    }
+
+    /// Verifies that `SessionRunner` drives established DLC [`ChannelRunner`]s concurrently for
+    /// bidirectional user data and tears them down cleanly when the session ends via `DISC(0)`.
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn session_drives_dlc_data_and_closes_dlcs_on_session_disc(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let user_dlci = DLCI::try_from(8).unwrap();
+        let (_session, mut session_runner, mut remote, mut client_channel) =
+            setup_session_with_inbound_dlc(&mut exec, transport, user_dlci);
+
+        // Peer -> client user data is driven by `SessionRunner`.
+        let rx_payload = vec![0x01, 0x02, 0x03];
+        send_peer_frame(
+            &mut exec,
+            &mut remote,
+            Frame::make_user_data_frame(
+                Role::Initiator,
+                user_dlci,
+                UserData { information: rx_payload.clone() },
+                Some(2),
+            ),
+        );
+        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+        let received = exec
+            .run_until_stalled(&mut client_channel.next())
+            .expect("client data ready")
+            .expect("some bytes")
+            .expect("ok bytes");
+        assert_eq!(received, rx_payload);
+
+        // Client -> peer user data is driven by `SessionRunner`.
+        let tx_payload = vec![0x09, 0x08, 0x07, 0x06];
+        let mut send_fut = pin!(client_channel.send(tx_payload.clone()));
+        exec.run_until_stalled(&mut send_fut).expect("client send ready").expect("client send ok");
+        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+        let outgoing_bytes = exec
+            .run_until_stalled(&mut remote.next())
+            .expect("peer frame ready")
+            .expect("some bytes")
+            .expect("ok bytes");
+        let outgoing_frame =
+            Frame::parse(Role::Responder, /* credit_based_flow= */ true, &outgoing_bytes)
+                .expect("valid user data frame");
+        assert_eq!(outgoing_frame.dlci, user_dlci);
+        assert_user_data_frame(&outgoing_frame, UserData { information: tx_payload }, None);
+
+        // Peer sends DISC(0) while the DLC is still open. `SessionRunner` must terminate cleanly,
+        // flush UA(0), close L2CAP, and drop the DLC runner so the local client channel closes.
+        send_peer_frame(
+            &mut exec,
+            &mut remote,
+            Frame::make_disc_command(Role::Initiator, DLCI::MUX_CONTROL_DLCI),
+        );
+        exec.run_until_stalled(&mut session_runner)
+            .expect("session should terminate on DISC(0) with open DLC");
+        if matches!(transport, Transport::Socket) {
+            let disc_ua = expect_peer_frame(&mut exec, &mut remote);
+            assert_eq!(disc_ua.dlci, DLCI::MUX_CONTROL_DLCI);
+            assert_eq!(disc_ua.data, FrameData::UnnumberedAcknowledgement);
+        }
+        let mut remote_closed_fut = pin!(remote.closed());
+        let _ = exec.run_until_stalled(&mut remote_closed_fut).expect("L2CAP channel closed");
+        let mut client_closed_fut = pin!(client_channel.closed());
+        let _ = exec.run_until_stalled(&mut client_closed_fut).expect("DLC client channel closed");
+    }
+
+    /// Verifies that peer `DISC` on a user DLCI aborts only that DLC's runner, closes its local
+    /// client channel without emitting a spurious `DISC`, and keeps the session alive.
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn session_closes_single_dlc_on_peer_disc_without_closing_session(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let user_dlci = DLCI::try_from(8).unwrap();
+        let (_session, mut session_runner, mut remote, client_channel) =
+            setup_session_with_inbound_dlc(&mut exec, transport, user_dlci);
+
+        send_peer_frame(
+            &mut exec,
+            &mut remote,
+            Frame::make_disc_command(Role::Initiator, user_dlci),
+        );
+        exec.run_until_stalled(&mut session_runner).expect_pending("session stays active");
+
+        let ua = expect_peer_frame(&mut exec, &mut remote);
+        assert_eq!(ua.dlci, user_dlci);
+        assert_eq!(ua.data, FrameData::UnnumberedAcknowledgement);
+        // Aborting the DLC runner must not emit a spurious DISC frame back to the peer.
+        exec.run_until_stalled(&mut remote.next()).expect_pending("no spurious DISC");
+
+        let mut client_closed = pin!(client_channel.closed());
+        let _ = exec.run_until_stalled(&mut client_closed).expect("DLC client channel closed");
+
+        // The session remains responsive to subsequent control frames.
+        let test_params = TestCommandParams { test_pattern: vec![0xAA, 0xBB] };
+        send_peer_frame(
+            &mut exec,
+            &mut remote,
+            Frame::make_mux_command(
+                Role::Initiator,
+                MuxCommand {
+                    params: MuxCommandParams::Test(test_params.clone()),
+                    command_response: CommandResponse::Command,
+                },
+            ),
+        );
+        exec.run_until_stalled(&mut session_runner).expect_pending("session stays active");
+        let resp = expect_peer_frame(&mut exec, &mut remote);
+        assert_eq!(
+            resp.data,
+            FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
+                params: MuxCommandParams::Test(test_params),
+                command_response: CommandResponse::Response,
+            }))
+        );
+    }
+
+    /// Verifies that dropping the local client channel emits `DISC` over L2CAP while keeping the
+    /// session active.
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn session_sends_disc_when_local_dlc_closes_without_closing_session(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let user_dlci = DLCI::try_from(8).unwrap();
+        let (session, mut session_runner, mut remote, client_channel) =
+            setup_session_with_inbound_dlc(&mut exec, transport, user_dlci);
+
+        drop(client_channel);
+        exec.run_until_stalled(&mut session_runner).expect_pending("session stays active");
+
+        let disc = expect_peer_frame(&mut exec, &mut remote);
+        assert_eq!(disc.dlci, user_dlci);
+        assert_eq!(disc.data, FrameData::Disconnect);
+
+        send_peer_frame(
+            &mut exec,
+            &mut remote,
+            Frame::make_ua_response(Role::Initiator, user_dlci),
+        );
+        exec.run_until_stalled(&mut session_runner).expect_pending("session stays active");
+
+        let mut lock_fut = pin!(session.inner.lock());
+        let mut inner = exec.run_until_stalled(&mut lock_fut).expect("session lock ready");
+        assert!(!inner.multiplexer().dlci_established(&user_dlci));
+    }
+
+    /// Verifies that dropping `Session` aborts `SessionRunner` and closes both L2CAP and open DLC
+    /// client channels, and dropping `SessionRunner` directly closes both immediately.
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn dropping_session_or_runner_closes_open_dlc_channels(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let user_dlci = DLCI::try_from(8).unwrap();
+
+        // Case 1: Dropping `Session` aborts `SessionRunner` and closes open DLC channels on poll.
+        let (session, mut session_runner, remote, client_channel) =
+            setup_session_with_inbound_dlc(&mut exec, transport, user_dlci);
+        drop(session);
+        exec.run_until_stalled(&mut session_runner).expect("session runner aborted");
+        let mut remote_closed = pin!(remote.closed());
+        let _ = exec.run_until_stalled(&mut remote_closed).expect("L2CAP closed on session drop");
+        let mut client_closed = pin!(client_channel.closed());
+        let _ = exec.run_until_stalled(&mut client_closed).expect("DLC closed on session drop");
+
+        // Case 2: Dropping `SessionRunner` closes L2CAP and open DLC channels immediately.
+        let (_session, session_runner, remote, client_channel) =
+            setup_session_with_inbound_dlc(&mut exec, transport, user_dlci);
+        drop(session_runner);
+        let mut remote_closed = pin!(remote.closed());
+        let _ = exec.run_until_stalled(&mut remote_closed).expect("L2CAP closed on runner drop");
+        let mut client_closed = pin!(client_channel.closed());
+        let _ = exec.run_until_stalled(&mut client_closed).expect("DLC closed on runner drop");
+    }
+
+    /// Verifies that `SessionRunner` drives multiple concurrent DLCs independently: data flows on
+    /// both DLCs, and closing one DLC does not disrupt the other.
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn session_drives_multiple_concurrent_dlcs(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (dlci1, dlci2) = (DLCI::try_from(8).unwrap(), DLCI::try_from(10).unwrap());
+        let (_session, mut session_runner, mut remote, mut inbound_channels) =
+            setup_started_session(&mut exec, transport);
+        let mut dlc1 = establish_inbound_dlc(
+            &mut exec,
+            &mut session_runner,
+            &mut remote,
+            &mut inbound_channels,
+            dlci1,
+        );
+        let mut dlc2 = establish_inbound_dlc(
+            &mut exec,
+            &mut session_runner,
+            &mut remote,
+            &mut inbound_channels,
+            dlci2,
+        );
+
+        // Relay data on both DLCs concurrently (RX on DLC 1, TX on DLC 2).
+        send_peer_frame(
+            &mut exec,
+            &mut remote,
+            Frame::make_user_data_frame(
+                Role::Initiator,
+                dlci1,
+                UserData { information: vec![0x11, 0x22] },
+                Some(2),
+            ),
+        );
+        let mut send_dlc2 = pin!(dlc2.send(vec![0x33, 0x44]));
+        exec.run_until_stalled(&mut send_dlc2).expect("dlc2 send ready").expect("dlc2 send ok");
+        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+
+        let rx1 = exec
+            .run_until_stalled(&mut dlc1.next())
+            .expect("dlc1 rx ready")
+            .expect("some")
+            .expect("ok");
+        assert_eq!(rx1, vec![0x11, 0x22]);
+        let tx2_bytes = exec
+            .run_until_stalled(&mut remote.next())
+            .expect("dlc2 tx ready")
+            .expect("some")
+            .expect("ok");
+        let tx2 = Frame::parse(Role::Responder, true, &tx2_bytes).expect("valid UIH frame");
+        assert_eq!(tx2.dlci, dlci2);
+        assert_user_data_frame(&tx2, UserData { information: vec![0x33, 0x44] }, None);
+
+        // Close DLC 2 locally; peer receives DISC(dlci2) and DLC 1 keeps relaying in both
+        // directions.
+        drop(dlc2);
+        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+        let disc2 = expect_peer_frame(&mut exec, &mut remote);
+        assert_eq!(disc2.dlci, dlci2);
+        assert_eq!(disc2.data, FrameData::Disconnect);
+
+        send_peer_frame(
+            &mut exec,
+            &mut remote,
+            Frame::make_user_data_frame(
+                Role::Initiator,
+                dlci1,
+                UserData { information: vec![0x55] },
+                None,
+            ),
+        );
+        let mut send_dlc1 = pin!(dlc1.send(vec![0x66]));
+        exec.run_until_stalled(&mut send_dlc1).expect("dlc1 send ready").expect("dlc1 send ok");
+        exec.run_until_stalled(&mut session_runner).expect_pending("session active");
+
+        let rx1_after = exec
+            .run_until_stalled(&mut dlc1.next())
+            .expect("dlc1 rx ready")
+            .expect("some")
+            .expect("ok");
+        assert_eq!(rx1_after, vec![0x55]);
+        let tx1_bytes = exec
+            .run_until_stalled(&mut remote.next())
+            .expect("dlc1 tx ready")
+            .expect("some")
+            .expect("ok");
+        let tx1 = Frame::parse(Role::Responder, true, &tx1_bytes).expect("valid UIH frame");
+        assert_eq!(tx1.dlci, dlci1);
+        assert_user_data_frame(&tx1, UserData { information: vec![0x66] }, None);
     }
 }
