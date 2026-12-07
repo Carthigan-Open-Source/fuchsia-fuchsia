@@ -596,4 +596,51 @@ TEST(IoUringTest, ConcurrentIoUringEnterRealIo) {
   }
 }
 
+TEST(IoUringTest, ScribbledKernelRingIndicesIgnored) {
+  auto io_uring_res = io_uring_helper::IoUring::Create(4);
+  ASSERT_THAT(io_uring_res, SyscallResultIsOk());
+  auto ring = std::move(io_uring_res.value());
+
+  // Scribble `sq_head` and `cq_tail` on an empty ring; kernel-owned tracking must treat it as
+  // empty instead of submitting bogus entries.
+  ring->sq_head_ptr()->store(0xdeadbeefU, std::memory_order_release);
+  ring->cq_tail_ptr()->store(0xdeadbeefU, std::memory_order_release);
+  ASSERT_THAT(io_uring_enter(ring->fd(), /*to_submit=*/2, 0, 0, nullptr),
+              SyscallSucceedsWithValue(0));
+
+  // Queueing a single NOP at slot 0 must still consume slot 0 and publish `sq_head = 1`,
+  // `cq_tail = 1`.
+  ring->SubmitSqe([](io_uring_helper::Sqe* sqe) {
+    sqe->opcode = IORING_OP_NOP;
+    sqe->user_data = 10;
+  });
+  ASSERT_THAT(io_uring_enter(ring->fd(), /*to_submit=*/1, 1, IORING_ENTER_GETEVENTS, nullptr),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(ring->sq_head_ptr()->load(std::memory_order_acquire), 1U);
+  EXPECT_EQ(ring->cq_tail_ptr()->load(std::memory_order_acquire), 1U);
+  EXPECT_EQ(ring->cqes()[0].user_data, 10U);
+  ring->cq_head_ptr()->store(1U, std::memory_order_release);
+
+  // Queue 2 entries (at slots 1 and 2) and scribble `sq_head = 2` (plus `cq_tail`) to skip slot
+  // 1; if kernel read shared `sq_head`, it would submit only 1 entry instead of 2.
+  ring->SubmitSqe([](io_uring_helper::Sqe* sqe) {
+    sqe->opcode = IORING_OP_NOP;
+    sqe->user_data = 11;
+  });
+  ring->SubmitSqe([](io_uring_helper::Sqe* sqe) {
+    sqe->opcode = IORING_OP_NOP;
+    sqe->user_data = 12;
+  });
+  ring->sq_head_ptr()->store(2U, std::memory_order_release);
+  ring->cq_tail_ptr()->store(0xdeadbeefU, std::memory_order_release);
+
+  ASSERT_THAT(io_uring_enter(ring->fd(), /*to_submit=*/2, 2, IORING_ENTER_GETEVENTS, nullptr),
+              SyscallSucceedsWithValue(2));
+  EXPECT_EQ(ring->sq_head_ptr()->load(std::memory_order_acquire), 3U);
+  EXPECT_EQ(ring->cq_tail_ptr()->load(std::memory_order_acquire), 3U);
+  EXPECT_EQ(ring->cqes()[1].user_data, 11U);
+  EXPECT_EQ(ring->cqes()[2].user_data, 12U);
+  ring->cq_head_ptr()->store(3U, std::memory_order_release);
+}
+
 }  // namespace

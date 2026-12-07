@@ -150,6 +150,7 @@ class IoUring {
   io_uring_sqe* sqes() const { return sqes_; }
   io_uring_cqe* cqes() const { return cqes_; }
   uint32_t* sq_array() const { return sq_array_; }
+  std::atomic<uint32_t>* sq_head_ptr() const { return sq_head_ptr_; }
   std::atomic<uint32_t>* sq_tail_ptr() const { return sq_tail_ptr_; }
   std::atomic<uint32_t>* cq_head_ptr() const { return cq_head_ptr_; }
   std::atomic<uint32_t>* cq_tail_ptr() const { return cq_tail_ptr_; }
@@ -161,9 +162,10 @@ class IoUring {
  private:
   IoUring(fbl::unique_fd ring_fd, io_uring_params params, test_helper::ScopedMMap sq_mapping,
           test_helper::ScopedMMap cqe_mapping, test_helper::ScopedMMap sqe_mapping,
-          io_uring_sqe* sqes, uint32_t* sq_array, std::atomic<uint32_t>* sq_tail_ptr,
-          std::atomic<uint32_t>* cq_head_ptr, std::atomic<uint32_t>* cq_tail_ptr,
-          std::atomic<uint32_t>* cq_overflow_ptr, io_uring_cqe* cqes);
+          io_uring_sqe* sqes, uint32_t* sq_array, std::atomic<uint32_t>* sq_head_ptr,
+          std::atomic<uint32_t>* sq_tail_ptr, std::atomic<uint32_t>* cq_head_ptr,
+          std::atomic<uint32_t>* cq_tail_ptr, std::atomic<uint32_t>* cq_overflow_ptr,
+          io_uring_cqe* cqes);
 
   fbl::unique_fd ring_fd_;
   io_uring_params params_;
@@ -173,6 +175,7 @@ class IoUring {
   io_uring_sqe* sqes_ = nullptr;
   io_uring_cqe* cqes_ = nullptr;
   uint32_t* sq_array_ = nullptr;
+  std::atomic<uint32_t>* sq_head_ptr_ = nullptr;
   std::atomic<uint32_t>* sq_tail_ptr_ = nullptr;
   std::atomic<uint32_t>* cq_head_ptr_ = nullptr;
   std::atomic<uint32_t>* cq_tail_ptr_ = nullptr;
