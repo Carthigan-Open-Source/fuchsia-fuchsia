@@ -562,6 +562,67 @@ class BuildTestsJsonTest(unittest.TestCase):
         self.assertEqual(tests[1]["environments"], [])
         self.assertTrue(tests[1]["build_only"])
 
+    def test_bazel_e2e_host_tests_environments(self) -> None:
+        mock_runner = MockCommandRunner()
+        self._set_bazel_tests(
+            mock_runner,
+            host=["//src/e2e:e2e_test", "//src/e2e:hw_only_e2e_test"],
+        )
+        common = {
+            "os": "linux",
+            "cpu": "x64",
+            "list_cases_argument": "",
+            "expects_ssh": True,
+        }
+        # A host test that drives AEMU (allowed) or a NUC11 (filtered out by
+        # allowed_device_types = ["AEMU", "QEMU"]), against a product bundle.
+        e2e_test = common | {
+            "label": "@@//src/e2e:e2e_test",
+            "launcher_execroot_path": "bin/e2e_test",
+            "runtime_deps_json_execroot_path": "bin/e2e_test.runtime_deps.json",
+            "environments": [
+                {"dimensions": {"device_type": "AEMU"}},
+                {"dimensions": {"device_type": "Intel NUC Kit NUC11TNHv5"}},
+            ],
+            "product_bundle": "core.x64",
+        }
+        # A host test that only drives a NUC11, so it's only built.
+        hw_only_e2e_test = common | {
+            "label": "@@//src/e2e:hw_only_e2e_test",
+            "launcher_execroot_path": "bin/hw_only_e2e_test",
+            "runtime_deps_json_execroot_path": "bin/hw_only_e2e_test.runtime_deps.json",
+            "environments": [
+                {"dimensions": {"device_type": "Intel NUC Kit NUC11TNHv5"}},
+            ],
+            "product_bundle": "",
+        }
+        mock_runner.push_result(
+            stdout=json.dumps(e2e_test) + "\n" + json.dumps(hw_only_e2e_test)
+        )
+
+        _, tests = self._test(
+            [],
+            [],
+            [],
+            command_runner=mock_runner,
+        )
+
+        tests_by_name = {test["test"]["name"]: test for test in tests}
+        self.assertEqual(len(tests_by_name), 2)
+
+        e2e = tests_by_name["//src/e2e:e2e_test"]
+        self.assertEqual(
+            e2e["environments"], [{"dimensions": {"device_type": "AEMU"}}]
+        )
+        self.assertTrue(e2e["expects_ssh"])
+        self.assertEqual(e2e["product_bundle"], "core.x64")
+        self.assertNotIn("build_only", e2e)
+
+        hw_only = tests_by_name["//src/e2e:hw_only_e2e_test"]
+        self.assertEqual(hw_only["environments"], [])
+        self.assertTrue(hw_only["build_only"])
+        self.assertNotIn("product_bundle", hw_only)
+
     def test_bazel_device_tests_invalid_environment(self) -> None:
         mock_runner = MockCommandRunner()
         self._set_bazel_tests(mock_runner, device=["//src/bad_test:bad_test"])

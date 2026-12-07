@@ -44,6 +44,9 @@ def format(target):
         "list_cases_argument": host_test_info.list_cases_argument,
         "timeout_secs": host_test_info.timeout_secs,
         "skipped_test_exit_code": host_test_info.skipped_test_exit_code,
+        "environments": host_test_info.environments,
+        "expects_ssh": host_test_info.expects_ssh,
+        "product_bundle": host_test_info.product_bundle,
         # LINT.ThenChange(//build/bazel/scripts/bazel_tests_utils.py:cquery_output_schema)
     }
     return json.encode(result)

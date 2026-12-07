@@ -1037,12 +1037,24 @@ def _parse_host_cquery_output(
             },
         }
 
-        # Only run host tests in infra on x64, because most host tests are for
-        # host tools that never need to run on arm64, so it would be wasteful to
-        # run them on arm64.
-        # TODO(https://fxbug.dev/542710387): Make this more flexible to support
-        # running host tests on arm64 on an opt-in basis.
-        if target_cpu == "x64":
+        if environments := cquery_test.get("environments"):
+            # The test's own environments, like a GN host test with
+            # `environments`. An end-to-end test that drives a Fuchsia device
+            # lists device environments (and sets `expects_ssh`) and runs
+            # against `product_bundle`, or the build's default product bundle.
+            # It must not also get the default host environment, where there's
+            # no device. A host-only test can list custom host environments
+            # instead, e.g. with tags or a service account.
+            test_spec["environments"] = list(environments)
+            test_spec["expects_ssh"] = bool(cquery_test["expects_ssh"])
+            if product_bundle := cquery_test.get("product_bundle"):
+                test_spec["product_bundle"] = product_bundle
+        elif target_cpu == "x64":
+            # Only run host tests in infra on x64, because most host tests are
+            # for host tools that never need to run on arm64, so it would be
+            # wasteful to run them on arm64.
+            # TODO(https://fxbug.dev/542710387): Make this more flexible to
+            # support running host tests on arm64 on an opt-in basis.
             test_spec["environments"].append(
                 {"dimensions": {"os": os_val, "cpu": cpu}}
             )
@@ -1468,7 +1480,8 @@ def discover_tests(
     Returns:
         An entry for each discovered test, in the same format as tests.json
         but without the `environments` that build_tests_json.py would
-        normally add.
+        normally add or filter. E2E host tests keep their own device
+        `environments`, unfiltered.
     """
     if not labels:
         return []

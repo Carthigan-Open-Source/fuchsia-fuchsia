@@ -392,6 +392,133 @@ class BazelTestsUtilsTest(unittest.TestCase):
         self.assertNotIn("skipped_test_exit_code", tests_json[1]["test"])
         self.assertEqual(tests_json[2]["test"]["skipped_test_exit_code"], 77)
 
+    def _generate_e2e_host_tests_json(self) -> list[bazel_tests_utils.TestSpec]:
+        mock_runner = MockCommandRunner()
+        common = {
+            "os": "linux",
+            "cpu": "x64",
+            "list_cases_argument": "",
+        }
+        no_environments: list[dict[str, object]] = []
+        host_only = common | {
+            "label": "//src/host:host_only_test",
+            "launcher_execroot_path": "bin/host_only_test",
+            "runtime_deps_json_execroot_path": "bin/host_only_test.runtime_deps.json",
+            "environments": no_environments,
+            "expects_ssh": False,
+            "product_bundle": "",
+        }
+        e2e = common | {
+            "label": "//src/e2e:e2e_test",
+            "launcher_execroot_path": "bin/e2e_test",
+            "runtime_deps_json_execroot_path": "bin/e2e_test.runtime_deps.json",
+            "environments": [
+                {"dimensions": {"device_type": "AEMU"}},
+                {"dimensions": {"device_type": "Vim3"}},
+            ],
+            "expects_ssh": True,
+            "product_bundle": "",
+        }
+        e2e_with_product_bundle = common | {
+            "label": "//src/e2e:e2e_pb_test",
+            "launcher_execroot_path": "bin/e2e_pb_test",
+            "runtime_deps_json_execroot_path": "bin/e2e_pb_test.runtime_deps.json",
+            "environments": [{"dimensions": {"device_type": "AEMU"}}],
+            "expects_ssh": True,
+            "product_bundle": "core.x64",
+        }
+        mock_runner.push_result(
+            stdout="\n".join(
+                json.dumps(test)
+                for test in (host_only, e2e, e2e_with_product_bundle)
+            )
+        )
+        return bazel_tests_utils.generate_tests_json(
+            self.bazel_paths, command_runner=mock_runner
+        ).tests
+
+    def test_generate_tests_json_e2e_host_tests(self) -> None:
+        tests_json = self._generate_e2e_host_tests_json()
+
+        self.assertEqual(len(tests_json), 3)
+        host_only, e2e, e2e_with_product_bundle = tests_json
+
+        # Host-only tests keep running on Linux hosts, without SSH.
+        self.assertEqual(
+            host_only["environments"],
+            [{"dimensions": {"os": "Linux", "cpu": "x64"}}],
+        )
+        self.assertFalse(host_only["expects_ssh"])
+        self.assertNotIn("product_bundle", host_only)
+
+        # E2E tests only run in their device environments, with SSH.
+        self.assertEqual(
+            e2e["environments"],
+            [
+                {"dimensions": {"device_type": "AEMU"}},
+                {"dimensions": {"device_type": "Vim3"}},
+            ],
+        )
+        self.assertTrue(e2e["expects_ssh"])
+        self.assertNotIn("product_bundle", e2e)
+
+        self.assertEqual(
+            e2e_with_product_bundle["environments"],
+            [{"dimensions": {"device_type": "AEMU"}}],
+        )
+        self.assertTrue(e2e_with_product_bundle["expects_ssh"])
+        self.assertEqual(e2e_with_product_bundle["product_bundle"], "core.x64")
+
+    def test_generate_tests_json_custom_host_environments(self) -> None:
+        mock_runner = MockCommandRunner()
+        custom_host_env = {
+            "dimensions": {"os": "Linux", "cpu": "x64"},
+            "tags": ["custom-host"],
+        }
+        mock_runner.push_result(
+            stdout=json.dumps(
+                {
+                    "label": "//src/host:custom_env_test",
+                    "launcher_execroot_path": "bin/custom_env_test",
+                    "runtime_deps_json_execroot_path": "bin/custom_env_test.runtime_deps.json",
+                    "os": "linux",
+                    "cpu": "x64",
+                    "list_cases_argument": "",
+                    "environments": [custom_host_env],
+                    "expects_ssh": False,
+                    "product_bundle": "",
+                }
+            )
+        )
+
+        (test,) = bazel_tests_utils.generate_tests_json(
+            self.bazel_paths, command_runner=mock_runner
+        ).tests
+
+        # A host-only test's custom environments replace the default host
+        # environment, without SSH.
+        self.assertEqual(test["environments"], [custom_host_env])
+        self.assertFalse(test["expects_ssh"])
+        self.assertNotIn("product_bundle", test)
+
+    def test_generate_tests_json_e2e_host_tests_on_arm64(self) -> None:
+        (self.bazel_paths.ninja_build_dir / "args.json").write_text(
+            json.dumps({"target_cpu": "arm64"})
+        )
+
+        host_only, e2e, _ = self._generate_e2e_host_tests_json()
+
+        # Host-only tests only run on x64, but E2E tests still run against
+        # their devices.
+        self.assertEqual(host_only["environments"], [])
+        self.assertEqual(
+            e2e["environments"],
+            [
+                {"dimensions": {"device_type": "AEMU"}},
+                {"dimensions": {"device_type": "Vim3"}},
+            ],
+        )
+
     def test_generate_tests_json_failure(self) -> None:
         mock_runner = MockCommandRunner()
         mock_runner.push_result(returncode=1, stderr="Bazel error")
