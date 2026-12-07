@@ -4219,6 +4219,21 @@ Permanent attributes file for eng gigaboot
 
 From //src/firmware/gigaboot/cpp/backends.gni:17
 
+### gigaboot_fastboot_timeout_seconds
+
+Timeout in seconds to wait for the user to press 'f' to enter fastboot
+during normal boot. Keeps a 2-second default so shared boards (such as x64)
+retain interactive fastboot entry on physical hardware. Set to 0 for
+headless builds (for example, GCE test images) to skip the countdown wait
+and perform a single non-blocking key poll.
+
+Can be overridden via `fx set --args=gigaboot_fastboot_timeout_seconds=0` or
+in `args.gn`.
+
+**Current value (from the default):** `2`
+
+From //src/firmware/gigaboot/cpp/backends.gni:49
+
 ### gigaboot_gbl_efi_app
 
 Path to the GBL EFI application binary (`//...` source-relative or `/...`
