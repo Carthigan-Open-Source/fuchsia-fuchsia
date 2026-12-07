@@ -15,6 +15,7 @@ group("common") {
     "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/sys/cpp",
     "//sdk/lib/syslog/cpp",
+    "//src/firmware/lib/android_bootloader_message/cpp",
     "//src/storage/lib/block_client/cpp",
     "//zircon/system/ulib/fbl",
   ]

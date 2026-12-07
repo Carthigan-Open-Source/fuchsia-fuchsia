@@ -2,12 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include "adb-reboot.h"
-
 #include <fidl/fuchsia.hardware.adb/cpp/fidl.h>
 #include <fidl/fuchsia.storage.block/cpp/wire.h>
 #include <fuchsia/hardware/power/statecontrol/cpp/fidl.h>
 #include <fuchsia/hardware/power/statecontrol/cpp/fidl_test_base.h>
+#include <lib/android_bootloader_message/android_bootloader_message.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
 #include <lib/fidl/cpp/binding_set.h>
@@ -19,6 +18,7 @@
 #include <atomic>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include <gtest/gtest.h>
 
@@ -243,10 +243,10 @@ TEST_F(AdbRebootTest, RebootFastboot) {
     return local_power_state_control_ptr_->reboot_complete.load() && callback_complete;
   });
 
-  bootloader_message message;
+  android_bootloader_message_t message;
   fake_block_device_ptr_->ReadVmo(&message, 0, sizeof(message));
-  ASSERT_STREQ(message.command, "boot-recovery");
-  ASSERT_STREQ(message.recovery, "recovery\n--fastboot\n");
+  ASSERT_STREQ(reinterpret_cast<const char*>(message.command), "boot-recovery");
+  ASSERT_STREQ(reinterpret_cast<const char*>(message.recovery), "recovery\n--fastboot\n");
 }
 
 }  // namespace adb_reboot

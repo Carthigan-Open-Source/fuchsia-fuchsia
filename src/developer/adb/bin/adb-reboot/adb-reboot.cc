@@ -7,6 +7,7 @@
 #include <fidl/fuchsia.hardware.adb/cpp/wire.h>
 #include <fidl/fuchsia.hardware.power.statecontrol/cpp/wire.h>
 #include <fidl/fuchsia.storage.block/cpp/markers.h>
+#include <lib/android_bootloader_message/cpp/android_bootloader_message.h>
 #include <lib/async/cpp/task.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/syslog/cpp/macros.h>
@@ -14,34 +15,21 @@
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
+#include <optional>
+#include <string>
+
 #include "src/storage/lib/block_client/cpp/reader_writer.h"
 #include "src/storage/lib/block_client/cpp/remote_block_device.h"
 
 namespace adb_reboot {
 
-// From bootable/recovery/bootloader_message/bootloader_message.cpp
-bool update_bootloader_message_in_struct(bootloader_message* boot,
-                                         const std::vector<std::string>& options) {
-  if (!boot)
-    return false;
-  // Replace the command & recovery fields.
-  memset(boot->command, 0, sizeof(boot->command));
-  memset(boot->recovery, 0, sizeof(boot->recovery));
-
-  strlcpy(boot->command, "boot-recovery", sizeof(boot->command));
-
-  std::string recovery = "recovery\n";
-  for (const auto& s : options) {
-    recovery += s;
-    if (s.back() != '\n') {
-      recovery += '\n';
-    }
-  }
-  strlcpy(boot->recovery, recovery.c_str(), sizeof(boot->recovery));
-  return true;
-}
-
 zx_status_t WriteBootloaderMessage(std::string arg) {
+  std::optional message = android_bootloader_message::RecoveryMessage("--" + arg);
+  if (!message) {
+    FX_LOGS(ERROR) << "Recovery option is too long: " << arg;
+    return ZX_ERR_INVALID_ARGS;
+  }
+
   std::string path =
       std::string("/misc/") + fidl::DiscoverableProtocolName<fuchsia_storage_block::Block>;
   zx::result<fidl::ClientEnd<fuchsia_storage_block::Block>> client_end =
@@ -58,11 +46,7 @@ zx_status_t WriteBootloaderMessage(std::string arg) {
   }
   std::unique_ptr<block_client::RemoteBlockDevice> device = std::move(device_result.value());
   block_client::ReaderWriter reader_writer(*device);
-
-  bootloader_message message = {};
-  update_bootloader_message_in_struct(&message, {"--" + arg});
-
-  return reader_writer.Write(0, sizeof(message), &message);
+  return reader_writer.Write(0, sizeof(*message), &*message);
 }
 
 void AdbReboot::ConnectToService(ConnectToServiceRequestView request,
