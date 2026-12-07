@@ -131,8 +131,7 @@ open protocol AudioRenderer {
 
     /// Sets the usage of the render stream. This method may not be called after
     /// `SetPcmStreamType` is called. The default usage is `MEDIA`.
-    // TODO(https://fxbug.dev/384934089): deprecate and remove |AudioRenderUsage|
-    @deprecated("Use SetUsage2 and AudioRenderUsage2")
+    @available(deprecated=26, removed=NEXT, note="Use SetUsage2 and AudioRenderUsage2")
     strict SetUsage(struct {
         usage AudioRenderUsage;
     });

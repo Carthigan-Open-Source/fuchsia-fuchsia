@@ -2168,14 +2168,6 @@
     },
     {
         "kind": "protocol/member",
-        "name": "fuchsia.media/AudioRenderer.SetUsage",
-        "strictness": "strict",
-        "ordinal": "4149149117779178302",
-        "direction": "one_way",
-        "request": "fuchsia.media/AudioRendererSetUsageRequest"
-    },
-    {
-        "kind": "protocol/member",
         "name": "fuchsia.media/AudioRenderer.SetUsage2",
         "strictness": "flexible",
         "ordinal": "2955490951032910083",
@@ -2360,16 +2352,6 @@
     {
         "kind": "struct",
         "name": "fuchsia.media/AudioRendererSetUsage2Request"
-    },
-    {
-        "kind": "struct/member",
-        "name": "fuchsia.media/AudioRendererSetUsageRequest.usage",
-        "ordinal": "1",
-        "type": "fuchsia.media/AudioRenderUsage"
-    },
-    {
-        "kind": "struct",
-        "name": "fuchsia.media/AudioRendererSetUsageRequest"
     },
     {
         "kind": "enum/member",
