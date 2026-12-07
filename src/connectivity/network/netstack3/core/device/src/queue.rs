@@ -40,11 +40,7 @@ pub struct DequeueState<Meta, Buffer> {
 
 impl<Meta, Buffer> Default for DequeueState<Meta, Buffer> {
     fn default() -> DequeueState<Meta, Buffer> {
-        DequeueState {
-            // Make sure we can dequeue up to `BatchSize` frames without
-            // needing to reallocate.
-            dequeued_frames: VecDeque::with_capacity(BatchSize::MAX),
-        }
+        DequeueState { dequeued_frames: VecDeque::new() }
     }
 }
 

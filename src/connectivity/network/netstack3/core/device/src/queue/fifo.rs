@@ -41,6 +41,7 @@ impl<Meta, Buffer> Queue<Meta, Buffer> {
         sink: &mut VecDeque<(Meta, Buffer)>,
         max_batch_size: usize,
     ) -> DequeueResult {
+        sink.reserve_exact(self.items.len().min(max_batch_size));
         for _ in 0..max_batch_size {
             match self.items.pop_front() {
                 Some(p) => sink.push_back(p),
