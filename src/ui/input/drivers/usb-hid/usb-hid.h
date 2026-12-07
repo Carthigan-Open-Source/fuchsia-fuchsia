@@ -9,13 +9,10 @@
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
 #include <fuchsia/hardware/usb/cpp/banjo.h>
-#include <lib/async-loop/cpp/loop.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/component/cpp/driver_export2.h>
 #include <lib/stdcompat/span.h>
 #include <lib/sync/completion.h>
-
-#include <thread>
 
 #include <fbl/condition_variable.h>
 #include <fbl/mutex.h>
@@ -32,7 +29,7 @@ class UsbHidbus : public fdf::DriverBase2,
   static constexpr std::string_view kChildNodeName = "usb-hid";
 
   explicit UsbHidbus();
-  ~UsbHidbus() override;
+  ~UsbHidbus() override = default;
 
   // fdf::DriverBase2 implementation.
   zx::result<> Start(fdf::DriverContext context) override;
@@ -82,10 +79,8 @@ class UsbHidbus : public fdf::DriverBase2,
   void HandleBatchInterrupt(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
   void SetReportComplete(std::vector<fuchsia_hardware_usb_endpoint::Completion> completions);
 
-  async::Loop dispatcher_loop_{&kAsyncLoopConfigNeverAttachToThread};
-
   std::optional<fidl::ServerBinding<fuchsia_hardware_hidbus::Hidbus>> binding_;
-  std::atomic_bool started_ = false;
+  bool started_ = false;
 
   std::optional<usb::InterfaceList> usb_interface_list_;
 
@@ -101,7 +96,6 @@ class UsbHidbus : public fdf::DriverBase2,
   usb_desc_iter_t desc_iter_ = {};
   size_t parent_req_size_ = 0;
 
-  std::thread unbind_thread_;
   std::optional<SetReportCompleter::Async> set_report_completer_;
 
   // Interrupt endpoint

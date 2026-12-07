@@ -23,7 +23,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 
 #include <fbl/auto_lock.h>
@@ -70,12 +69,6 @@ zx::result<std::string> GetUsbStringDescriptor(const ddk::UsbProtocolClient& usb
 }  // namespace
 
 UsbHidbus::UsbHidbus() : fdf::DriverBase2(kDriverName) {}
-
-UsbHidbus::~UsbHidbus() {
-  if (unbind_thread_.joinable()) {
-    unbind_thread_.join();
-  }
-}
 
 void UsbHidbus::HandleBatchInterrupt(
     std::vector<fuchsia_hardware_usb_endpoint::Completion> completions) {
@@ -167,8 +160,9 @@ void UsbHidbus::StopHidbus() {
   // TODO(tkilbourn) set flag to stop requeueing the interrupt request when we start using this
   // callback
   if (set_report_completer_.has_value()) {
-    set_report_completer_->ReplyError(ZX_ERR_IO_NOT_PRESENT);
+    auto completer = std::move(*set_report_completer_);
     set_report_completer_.reset();
+    completer.ReplyError(ZX_ERR_IO_NOT_PRESENT);
   }
 }
 
@@ -365,24 +359,29 @@ void UsbHidbus::SetProtocol(fhidbus::wire::HidbusSetProtocolRequest* request,
 }
 
 void UsbHidbus::Stop(fdf::StopCompleter completer) {
+  StopHidbus();
   usb_desc_iter_release(&desc_iter_);
-  unbind_thread_ = std::thread([this, completer = std::move(completer)]() mutable {
-    ep_in_->CancelAll().Then([](fidl::Result<fendpoint::Endpoint::CancelAll>& result) {
-      if (result.is_error()) {
-        fdf::error("Failed to cancel all for in endpoint: {}",
-                   result.error_value().FormatDescription().c_str());
-      }
-    });
-    if (ep_out_.has_value()) {
-      (*ep_out_)->CancelAll().Then([](fidl::Result<fendpoint::Endpoint::CancelAll>& result) {
-        if (result.is_error()) {
-          fdf::error("Failed to cancel all for out endpoint: {}",
-                     result.error_value().FormatDescription().c_str());
-        }
-      });
+  if (ep_in_.client().is_valid()) {
+    fidl::WireResult result = ep_in_.client().wire_sync()->CancelAll();
+    if (!result.ok()) {
+      fdf::error("Failed to cancel all for in endpoint: {}", result.FormatDescription());
+    } else if (result->is_error()) {
+      fdf::error("Failed to cancel all for in endpoint: {}",
+                 zx_status_get_string(result->error_value()));
     }
-    completer(zx::ok());
-  });
+    ep_in_.Close();
+  }
+  if (ep_out_.has_value() && ep_out_->client().is_valid()) {
+    fidl::WireResult result = ep_out_->client().wire_sync()->CancelAll();
+    if (!result.ok()) {
+      fdf::error("Failed to cancel all for out endpoint: {}", result.FormatDescription());
+    } else if (result->is_error()) {
+      fdf::error("Failed to cancel all for out endpoint: {}",
+                 zx_status_get_string(result->error_value()));
+    }
+    ep_out_->Close();
+  }
+  completer(zx::ok());
 }
 
 void UsbHidbus::FindDescriptors(usb::Interface interface, const usb_hid_descriptor_t** hid_desc,
@@ -451,8 +450,6 @@ zx::result<> UsbHidbus::Start(fdf::DriverContext context) {
     fdf::error("Failed to connect to usb fidl: {}", usb_fidl.is_error());
     return usb_fidl.take_error();
   }
-
-  dispatcher_loop_.StartThread("usb-hid-dispatcher-loop");
 
   zx_status_t status;
 
@@ -533,8 +530,7 @@ zx::result<> UsbHidbus::Start(fdf::DriverContext context) {
       break;
     }
   }
-  status =
-      ep_in_.Init(endptin->b_endpoint_address, usb_fidl.value(), dispatcher_loop_.dispatcher());
+  status = ep_in_.Init(endptin->b_endpoint_address, usb_fidl.value(), dispatcher());
   if (status != ZX_OK) {
     fdf::error("Failed to init IN ep: {}", zx_status_get_string(status));
     return zx::error(status);
@@ -566,8 +562,7 @@ zx::result<> UsbHidbus::Start(fdf::DriverContext context) {
 
   if (endptout) {
     ep_out_.emplace(usb::EndpointType::INTERRUPT, this, std::mem_fn(&UsbHidbus::SetReportComplete));
-    status = ep_out_->Init(endptout->b_endpoint_address, usb_fidl.value(),
-                           dispatcher_loop_.dispatcher());
+    status = ep_out_->Init(endptout->b_endpoint_address, usb_fidl.value(), dispatcher());
     if (status != ZX_OK) {
       fdf::error("Failed to init IN ep {}", status);
       return zx::error(status);

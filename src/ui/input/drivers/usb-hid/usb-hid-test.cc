@@ -12,6 +12,7 @@
 #include <fidl/fuchsia.hardware.usb.peripheral/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.virtual.bus/cpp/wire.h>
 #include <fuchsia/hardware/usb/cpp/banjo.h>
+#include <lib/async-loop/cpp/loop.h>
 #include <lib/component/incoming/cpp/directory.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/ddk/platform-defs.h>
@@ -23,6 +24,7 @@
 #include <lib/fdio/directory.h>
 #include <lib/fit/function.h>
 #include <lib/hid/boot.h>
+#include <lib/sync/cpp/completion.h>
 #include <lib/usb-virtual-bus-launcher/usb-virtual-bus-launcher.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -523,10 +525,20 @@ struct UsbHidDriverTestConfig final {
 
 class UsbHidDriverUnitTest : public ::testing::Test {
  public:
-  void TearDown() override { ASSERT_OK(driver_test_.StopDriver()); }
+  void TearDown() override { StopDriverIfNeeded(); }
 
  protected:
+  void StopDriverIfNeeded() {
+    if (!driver_stopped_) {
+      driver_stopped_ = true;
+      ASSERT_OK(driver_test_.StopDriver());
+    }
+  }
+
   fdf_testing::BackgroundDriverTest<UsbHidDriverTestConfig> driver_test_;
+
+ private:
+  bool driver_stopped_ = false;
 };
 
 TEST(UsbHidReportDescriptorFilterTest, IdentifiesFidoAllianceUsagePage) {
@@ -627,6 +639,78 @@ TEST_F(UsbHidDriverUnitTest, BindsWhenReportDescriptorFetchFails) {
   });
 
   ASSERT_OK(driver_test_.StartDriver());
+}
+
+TEST_F(UsbHidDriverUnitTest, StopsCleanlyWithInFlightInterruptAndSetReport) {
+  driver_test_.RunInEnvironmentTypeContext([](UsbHidTestEnvironment& env) {
+    env.fake_usb().SetReportDescriptor(AsBytes(kBootMouseReportDesc));
+    env.fake_usb().ExpectConnectToEndpoint(FakeUsbHidDevice::kEpInAddr);
+    env.fake_usb().ExpectConnectToEndpoint(FakeUsbHidDevice::kEpOutAddr);
+  });
+
+  ASSERT_OK(driver_test_.StartDriver());
+
+  zx::result hidbus_client_end = driver_test_.Connect<fhidbus::Service::Device>();
+  ASSERT_OK(hidbus_client_end);
+
+  // Declare completion and status locals before |client_loop| so loop destruction joins the client
+  // thread before any captured stack variables go out of scope on early return.
+  libsync::Completion started;
+  zx_status_t start_status = ZX_OK;
+  uint8_t report_data[] = {0x01, 0x02, 0x03};
+  libsync::Completion set_report_done;
+  zx_status_t set_report_status = ZX_OK;
+  libsync::Completion queried;
+  zx_status_t query_status = ZX_OK;
+
+  async::Loop client_loop(&kAsyncLoopConfigNeverAttachToThread);
+  ASSERT_OK(client_loop.StartThread("usb-hid-test-client"));
+  fidl::WireSharedClient<fhidbus::Hidbus> hidbus(std::move(*hidbus_client_end),
+                                                 client_loop.dispatcher());
+
+  // Start queues an interrupt IN request on ep_in_.
+  hidbus->Start().Then([&](fidl::WireUnownedResult<fhidbus::Hidbus::Start>& result) {
+    if (!result.ok()) {
+      start_status = result.status();
+    } else if (result->is_error()) {
+      start_status = result->error_value();
+    }
+    started.Signal();
+  });
+  started.Wait();
+  ASSERT_OK(start_status);
+
+  // SetReport queues an interrupt OUT request on ep_out_ and holds set_report_completer_.
+  hidbus
+      ->SetReport(fhidbus::wire::ReportType::kOutput, 0,
+                  fidl::VectorView<uint8_t>::FromExternal(report_data))
+      .Then([&](fidl::WireUnownedResult<fhidbus::Hidbus::SetReport>& result) {
+        if (!result.ok()) {
+          set_report_status = result.status();
+        } else if (result->is_error()) {
+          set_report_status = result->error_value();
+        }
+        set_report_done.Signal();
+      });
+
+  // Query on the same channel ensures the driver dispatcher has processed SetReport before Stop.
+  hidbus->Query().Then([&](fidl::WireUnownedResult<fhidbus::Hidbus::Query>& result) {
+    if (!result.ok()) {
+      query_status = result.status();
+    } else if (result->is_error()) {
+      query_status = result->error_value();
+    }
+    queried.Signal();
+  });
+  queried.Wait();
+  ASSERT_OK(query_status);
+
+  ASSERT_NO_FATAL_FAILURE(StopDriverIfNeeded());
+  set_report_done.Wait();
+  EXPECT_EQ(set_report_status, ZX_ERR_IO_NOT_PRESENT);
+
+  hidbus.AsyncTeardown();
+  client_loop.Shutdown();
 }
 
 }  // namespace
