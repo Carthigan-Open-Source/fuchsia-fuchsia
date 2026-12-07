@@ -111,6 +111,14 @@ fx_component(
     deps = [":dhcp_client_packaged"],
 )
 
+fx_package(
+    name = "package",
+    package_name = "dhcp-client",
+    components = [":component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 fx_packaged_binary(
     name = "dhcp_client_test_packaged",
     testonly = True,

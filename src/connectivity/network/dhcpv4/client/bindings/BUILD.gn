@@ -2,14 +2,16 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-# Kept in GN because :package links the dual-built rustc_dylib
-# libvfs_rust.so (shipped as libvfs-<hash>.so in Bazel) and has non-assembly
-# GN subpackage callers. See https://fxbug.dev/582745291.
-fuchsia_package("package") {
+# Kept in GN because non-assembly GN targets (such as
+# //src/connectivity/network/testing/network-test-realm/service,
+# //src/connectivity/network/tests/fidl,
+# //src/connectivity/network/tests/integration, and
+# //src/connectivity/policy/tests/integration) still subpackage :package.
+bazel_fuchsia_package("package") {
+  bazel_config = "fuchsia_platform"
   package_name = "dhcp-client"
-  deps = [ ":component" ]
 }
 
 group("tests") {
