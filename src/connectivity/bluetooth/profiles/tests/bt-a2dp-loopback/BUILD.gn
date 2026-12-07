@@ -2,82 +2,10 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/rust/rustc_test.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-rustc_test("bin") {
-  edition = "2024"
-  output_name = "bt_a2dp_loopback"
-  source_root = "src/main.rs"
-
-  deps = [
-    "//sdk/fidl/fuchsia.bluetooth.bredr.test:fuchsia.bluetooth.bredr.test_rust",
-    "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
-    "//sdk/fidl/fuchsia.mediacodec:fuchsia.mediacodec_rust",
-    "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_rust",
-    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_rust",
-    "//sdk/fidl/fuchsia.tracing.provider:fuchsia.tracing.provider_rust",
-    "//sdk/rust/zx",
-    "//src/connectivity/bluetooth/testing/mock-piconet-server:lib",
-    "//src/lib/fuchsia",
-    "//src/lib/fuchsia-async",
-    "//src/lib/fuchsia-component-test",
-    "//src/sys/lib/cm_rust",
-    "//third_party/rust_crates:log",
-  ]
-
-  sources = [ "src/main.rs" ]
-
-  configs += [ "//build/config/rust/lints:deny_unused_results" ]
-}
-
-fuchsia_test_component("bt-a2dp-loopback-component") {
-  restricted_features = [ "allow_non_hermetic_packages" ]
-  manifest = "meta/bt-a2dp-loopback.cml"
-  deps = [ ":bin" ]
-  test_type = "system"
-}
-
-fuchsia_test_package("bt-a2dp-loopback-test") {
-  test_components = [ ":bt-a2dp-loopback-component" ]
-
-  test_specs = {
-    # The max severity is set to ERROR due to the Cobalt connector ERROR message
-    # if the `Logger` capability is unavailable. This occurs in some cases when
-    # the `fake-cobalt` component exits (because the test has completed) before
-    # the A2DP component attempts to connect to it. This is not a bug in the
-    # test, and may be fixed if we enforce ordering in component shut down.
-    log_settings = {
-      max_severity = "ERROR"
-    }
-
-    # Ensures that the loopback test is only run on devices that support audio.
-    environments = [
-      astro_env,
-      sherlock_env,
-      nelson_env,
-    ]
-  }
-
-  deps = [
-    # The v2 A2DP component.
-    "//src/connectivity/bluetooth/profiles/bt-a2dp:component",
-
-    # Mock Piconet Server
-    "//src/connectivity/bluetooth/testing/mock-piconet-server:component",
-
-    # Fake cobalt component that provides Cobalt services to A2DP.
-    "//src/cobalt/bin/testing/fake_cobalt:component_v2",
-  ]
-}
-
-group("tests") {
+# Kept in GN for downstream vendor test targets.
+bazel_fuchsia_package("bt-a2dp-loopback-test") {
   testonly = true
-  deps = [
-    ":bt-a2dp-loopback-test",
-
-    # Codec Factory package with the CFv2 component providing the
-    # `fuchsia.mediacodec.CodecFactory` capability.
-    "//src/media/codec:codec_factory",
-  ]
+  bazel_config = "fuchsia_platform"
 }
