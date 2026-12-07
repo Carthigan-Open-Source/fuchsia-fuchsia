@@ -65,12 +65,6 @@
                 "FsCasefold/FsCasefoldTest.NonUtf8NameMatchesExactOpaqueBytes/fxfs",
                 "FsCasefold/FsCasefoldTest.NonUtf8BytesSuppressCasefoldingForName/fxfs",
 
-                // TODO(https://fxbug.dev/591929296): Bound pre-validation BPF kernel allocations and check ordering.
-                "BpfTestBase.AttrSizeAbovePageSizeReturnsE2Big",
-                "BpfTestBase.ProgLoadChecksInsnCntBeforeCopy",
-                "BpfTestBase.ProgLoadChecksCapabilitiesBeforeCopy",
-                "BpfTestBase.ProgLoadChecksPerTypeCapabilitiesBeforeCopy",
-
                 // TODO(https://fxbug.dev/507976628): Write at most the requested size in the BPF_OBJ_GET_INFO_BY_FD command.
                 "BpfMapTest.ObjGetInfoByFdOnlyWritesRequestedSize",
 

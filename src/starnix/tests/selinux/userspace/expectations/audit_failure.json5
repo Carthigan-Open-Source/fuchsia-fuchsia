@@ -1,9 +1,5 @@
 {
     "audit-failure": [
-        // TODO: https://fxbug.dev/591929296 - Reject oversized bpf_attr before running SELinux
-        // hooks so no spurious denial is audited.
-        "BpfAttrSizeTest.ExcessiveAttrSizeRejectedBeforeSelinux",
-
         // TODO: https://fxbug.dev/509488263 - Make (SE)Starnix match the (SE)Linux behavior
         // demonstrated in this test.
         "BpfMapCreateTestSuite/BpfMapCreateTest.Create/create",

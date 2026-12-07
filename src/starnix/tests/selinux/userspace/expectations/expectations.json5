@@ -12,10 +12,6 @@
         {
             type: "expect_failure",
             matchers: [
-                // TODO: https://fxbug.dev/591929296 - Reject oversized bpf_attr before running
-                // SELinux checks.
-                "BpfAttrSizeTest.ExcessiveAttrSizeRejectedBeforeSelinux",
-
                 // TODO: https://fxbug.dev/398662840 - Support SELinux context= and rootcontext=
                 // mount options on cgroupfs v2.
                 "CgroupFs/CgroupFsTest.SecondMountWithDifferentOptionsChangesLabels/Context",

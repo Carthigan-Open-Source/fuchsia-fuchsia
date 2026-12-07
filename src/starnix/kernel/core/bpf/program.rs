@@ -6,17 +6,17 @@ use crate::bpf::context::EbpfRunContextImpl;
 use crate::bpf::fs::get_bpf_object;
 use crate::bpf::map::LinkedBpfMap;
 use crate::bpf::{BpfMapHandle, check_cap_or_sys_admin};
-use crate::mm::{MemoryAccessor, MemoryAccessorExt};
+use crate::mm::{MemoryAccessor, MemoryAccessorExt, PAGE_SIZE};
 use crate::security;
 use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use crate::task::{CurrentTask, Kernel, register_delayed_release};
 use crate::vfs::socket::{SkBuf, UnixSocketEbpfContext};
 use crate::vfs::{FdNumber, OutputBuffer};
 use ebpf::{
-    BPF_LDDW, BPF_PSEUDO_BTF_ID, BPF_PSEUDO_FUNC, BPF_PSEUDO_MAP_FD, BPF_PSEUDO_MAP_IDX,
-    BPF_PSEUDO_MAP_IDX_VALUE, BPF_PSEUDO_MAP_VALUE, CallingContext, EbpfError, EbpfInstruction,
-    EbpfProgram, EbpfProgramContext, NullVerifierLogger, StaticHelperSet, VerifiedEbpfProgram,
-    VerifierError, VerifierLogger, verify_program,
+    BPF_LDDW, BPF_MAX_INSTS, BPF_PSEUDO_BTF_ID, BPF_PSEUDO_FUNC, BPF_PSEUDO_MAP_FD,
+    BPF_PSEUDO_MAP_IDX, BPF_PSEUDO_MAP_IDX_VALUE, BPF_PSEUDO_MAP_VALUE, CallingContext, EbpfError,
+    EbpfInstruction, EbpfProgram, EbpfProgramContext, NullVerifierLogger, StaticHelperSet,
+    VerifiedEbpfProgram, VerifierError, VerifierLogger, verify_program,
 };
 use ebpf_api::{
     AttachType, EbpfApiError, MapsContext, ProgramType, TraceEvent, TracepointProgramContext,
@@ -33,6 +33,10 @@ use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::{__sk_buff, bpf_attr__bindgen_ty_4, bpf_attr__bindgen_ty_7, errno, error};
 use std::sync::{Arc, Weak};
 use zerocopy::IntoBytes;
+
+/// Upper bound on `BPF_PROG_RUN` `data_size_in` before copying user memory, preventing unbounded
+/// kernel allocations while accommodating large test inputs.
+const BPF_PROG_RUN_MAX_DATA_SIZE: u32 = 4 * 1024 * 1024;
 
 bitflags::bitflags! {
     /// Verifier log level flags (`BPF_LOG_*` in Linux `include/linux/bpf_verifier.h`).
@@ -317,17 +321,29 @@ impl Program {
         Ok((retval, duration, data_out, ctx_out))
     }
 
+    /// Validates `BPF_PROG_LOAD` unprivileged access, instruction count, and per-type capabilities
+    /// before copying instructions from user memory, returning the parsed `ProgramInfo`.
     pub(super) fn check_load_access(
         current_task: &CurrentTask,
-        info: &ProgramInfo,
-    ) -> Result<(), Errno> {
-        if matches!(info.program_type, ProgramType::CgroupSkb | ProgramType::SocketFilter)
-            && current_task.kernel().allow_unprivileged_bpf()
-        {
-            return Ok(());
+        prog_attr: &bpf_attr__bindgen_ty_4,
+    ) -> Result<ProgramInfo, Errno> {
+        // Sample `allow_unprivileged_bpf()` once and record whether `CAP_BPF` was already checked,
+        // avoiding both inconsistent sysctl reads and a duplicate `CAP_BPF` SELinux audit denial
+        // when only `CAP_SYS_ADMIN` is held.
+        let cap_bpf_checked = !current_task.kernel().allow_unprivileged_bpf();
+        if cap_bpf_checked {
+            check_cap_or_sys_admin(current_task, CAP_BPF)?;
         }
-
-        check_cap_or_sys_admin(current_task, CAP_BPF)?;
+        if prog_attr.insn_cnt == 0 || (prog_attr.insn_cnt as usize) > BPF_MAX_INSTS {
+            return error!(E2BIG);
+        }
+        let info = ProgramInfo::try_from(prog_attr)?;
+        if !cap_bpf_checked {
+            if matches!(info.program_type, ProgramType::CgroupSkb | ProgramType::SocketFilter) {
+                return Ok(info);
+            }
+            check_cap_or_sys_admin(current_task, CAP_BPF)?;
+        }
 
         match info.program_type {
             // Loading tracing program types additionally require the CAP_PERFMON capability.
@@ -368,7 +384,8 @@ impl Program {
             | ProgramType::StructOps
             | ProgramType::Syscall
             | ProgramType::Unspec => Ok(()),
-        }
+        }?;
+        Ok(info)
     }
 
     pub fn fidl_id(&self) -> febpf::ProgramId {
@@ -960,6 +977,16 @@ pub fn bpf_prog_run(
         || run_attr.batch_size != 0
     {
         return error!(EINVAL);
+    }
+
+    // Bound user-controlled input buffer lengths before allocating kernel buffers.
+    // Linux rejects excessive `data_size_in` with `EINVAL` and `ctx_size_in` above `PAGE_SIZE`
+    // with `E2BIG`.
+    if run_attr.data_size_in > BPF_PROG_RUN_MAX_DATA_SIZE {
+        return error!(EINVAL);
+    }
+    if (run_attr.ctx_size_in as usize) > *PAGE_SIZE as usize {
+        return error!(E2BIG);
     }
 
     let data_in = if run_attr.data_size_in > 0 {

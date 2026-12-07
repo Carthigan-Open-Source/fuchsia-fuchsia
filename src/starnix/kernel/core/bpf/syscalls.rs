@@ -9,8 +9,8 @@ use crate::bpf::attachments::{BpfAttachAttr, bpf_prog_attach, bpf_prog_detach};
 use crate::bpf::check_cap_or_sys_admin;
 use crate::bpf::fs::{BpfFsDir, BpfHandle, get_bpf_map, get_bpf_object, resolve_pinned_bpf_object};
 use crate::bpf::map::{self, BpfMap, BpfMapHandle};
-use crate::bpf::program::{Program, ProgramInfo, bpf_prog_run};
-use crate::mm::{MemoryAccessor, MemoryAccessorExt};
+use crate::bpf::program::{Program, bpf_prog_run};
+use crate::mm::{MemoryAccessor, MemoryAccessorExt, PAGE_SIZE};
 use crate::security::{self, PermissionFlags};
 use crate::task::CurrentTask;
 use crate::vfs::socket::{Socket, ZxioBackedSocket};
@@ -48,6 +48,8 @@ use starnix_uapi::{
 };
 use zerocopy::{FromBytes, IntoBytes};
 
+const BTF_MAX_SIZE: u32 = 16 * 1024 * 1024;
+
 /// Read the arguments for a BPF command. The ABI works like this: If the arguments struct
 /// passed is larger than the kernel knows about, the excess must be zeros. Similarly, if the
 /// arguments struct is smaller than the kernel knows about, the kernel fills the excess with
@@ -60,12 +62,19 @@ fn read_attr<Attr: FromBytes>(
     let mut attr_size = attr_size as usize;
     let sizeof_attr = std::mem::size_of::<Attr>();
 
-    // Verify that the extra is all zeros.
+    // Verify that the extra is all zeros without allocating a user-sized buffer.
     if attr_size > sizeof_attr {
-        let tail_addr = attr_addr.checked_add(sizeof_attr).ok_or_else(|| errno!(EFAULT))?;
-        let tail = current_task.read_memory_to_vec(tail_addr, attr_size - sizeof_attr)?;
-        if tail.into_iter().any(|byte| byte != 0) {
-            return error!(E2BIG);
+        let mut tail_addr = attr_addr.checked_add(sizeof_attr).ok_or_else(|| errno!(EFAULT))?;
+        let mut remaining = attr_size - sizeof_attr;
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 512];
+        while remaining > 0 {
+            let chunk_len = std::cmp::min(remaining, buf.len());
+            let bytes = current_task.read_memory(tail_addr, &mut buf[..chunk_len])?;
+            if bytes.iter().any(|&byte| byte != 0) {
+                return error!(E2BIG);
+            }
+            tail_addr = tail_addr.checked_add(chunk_len).ok_or_else(|| errno!(EFAULT))?;
+            remaining -= chunk_len;
         }
 
         attr_size = sizeof_attr;
@@ -165,6 +174,9 @@ pub fn sys_bpf(
     // The best available documentation on the various BPF commands is at
     // https://www.kernel.org/doc/html/latest/userspace-api/ebpf/syscall.html.
     // Comments on commands are copied from there.
+    if (attr_size as usize) > *PAGE_SIZE as usize {
+        return error!(E2BIG);
+    }
 
     match cmd {
         // Create a map and return a file descriptor that refers to the map.
@@ -328,6 +340,8 @@ pub fn sys_bpf(
             log_trace!("BPF_PROG_LOAD");
             security::check_bpf_access(current_task, cmd, &prog_attr, attr_size)?;
 
+            let info = Program::check_load_access(current_task, &prog_attr)?;
+
             let user_code = UserRef::<u64>::new(UserAddress::from(prog_attr.insns));
             let code = current_task
                 .read_objects_to_vec(user_code, prog_attr.insn_cnt as usize)?
@@ -348,8 +362,6 @@ pub fn sys_bpf(
                     UserBuffersOutputBuffer::unified_new(current_task, smallvec![])?
                 };
             let name = validate_bpf_name(prog_attr.prog_name.as_bytes())?;
-            let info = ProgramInfo::try_from(&prog_attr)?;
-            Program::check_load_access(current_task, &info)?;
             let program_type = info.program_type;
             let program = Program::new(current_task, info, &mut log_buffer, code);
             if log_buffer.available() > 0 && log_buffer.bytes_written() == 0 {
@@ -533,6 +545,9 @@ pub fn sys_bpf(
             log_trace!("BPF_BTF_LOAD {:?}", btf_attr);
             security::check_bpf_access(current_task, cmd, &btf_attr, attr_size)?;
             check_cap_or_sys_admin(current_task, CAP_BPF)?;
+            if btf_attr.btf_size > BTF_MAX_SIZE {
+                return error!(E2BIG);
+            }
             let data = current_task
                 .read_memory_to_vec(UserAddress::from(btf_attr.btf), btf_attr.btf_size as usize)?;
             install_bpf_fd(current_task, BpfTypeFormat { data }, OpenFlags::RDWR)

@@ -3770,6 +3770,84 @@ TEST_F(BpfTestBase, ProgLoadChecksInsnCntBeforeCopy) {
   // Excess instruction count must fail with E2BIG before reading insns (not EFAULT).
   attr.insn_cnt = kExcessiveInsnCnt;
   EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(E2BIG));
+
+  // Instruction count validation precedes copying `insns` and `prog_name` validation (E2BIG).
+  // Once `insn_cnt` is valid, Linux copies `insns` (EFAULT) before validating `prog_name` (EINVAL).
+  memcpy(attr.prog_name, "bad/name", sizeof("bad/name"));
+  EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(E2BIG));
+
+  attr.insn_cnt = 2;
+  EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EFAULT));
+
+  bpf_insn prog[] = {
+      BPF_MOV_IMM(0, 0),
+      BPF_RETURN(),
+  };
+  attr.insns = reinterpret_cast<uint64_t>(prog);
+  EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_F(BpfTestBase, BtfLoadChecksMaxSizeBeforeCopy) {
+  bpf_attr attr;
+  memset(&attr, 0, sizeof(attr));
+  attr.btf = 0;
+  attr.btf_size = (16 * 1024 * 1024) + 1;
+  EXPECT_THAT(fbl::unique_fd(bpf(BPF_BTF_LOAD, &attr)).get(), SyscallFailsWithErrno(E2BIG));
+
+  // Capability checks must precede the BTF size limit (EPERM rather than E2BIG).
+  test_helper::ForkHelper fork_helper;
+  fork_helper.RunInForkedProcess([&]() {
+    test_helper::DropAllCapabilities();
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_BTF_LOAD, &attr)).get(), SyscallFailsWithErrno(EPERM));
+  });
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+}
+
+TEST_F(BpfTestBase, ProgRunChecksInputSizeBoundsBeforeCopy) {
+  bpf_insn prog[] = {
+      BPF_MOV_IMM(0, 0),
+      BPF_RETURN(),
+  };
+  fbl::unique_fd prog_fd = TryLoadProgram(prog, std::size(prog), BPF_PROG_TYPE_SOCKET_FILTER, 0);
+  ASSERT_THAT(prog_fd.get(), SyscallSucceeds());
+
+  // Excessive data_size_in must fail before copying from data_in (not EFAULT).
+  {
+    bpf_attr run_attr;
+    memset(&run_attr, 0, sizeof(run_attr));
+    run_attr.test.prog_fd = static_cast<uint32_t>(prog_fd.get());
+    run_attr.test.data_in = 1;
+    run_attr.test.data_size_in = UINT32_MAX;
+    EXPECT_THAT(bpf(BPF_PROG_RUN, &run_attr), SyscallFailsWithErrno(EINVAL));
+
+    run_attr.test.data_size_in = 16 * 1024 * 1024;
+    EXPECT_THAT(bpf(BPF_PROG_RUN, &run_attr), SyscallFailsWithErrno(EINVAL));
+  }
+
+  // ctx_size_in up to PAGE_SIZE with zeroed trailing bytes is accepted, while non-zero trailing
+  // bytes or ctx_size_in exceeding PAGE_SIZE must fail with E2BIG (the latter before copy).
+  {
+    const size_t page_size = static_cast<size_t>(getpagesize());
+    uint8_t data_in[64] = {};
+    std::vector<uint8_t> ctx_in(page_size, 0);
+    ASSERT_LT(sizeof(__sk_buff), page_size);
+
+    bpf_attr run_attr;
+    memset(&run_attr, 0, sizeof(run_attr));
+    run_attr.test.prog_fd = static_cast<uint32_t>(prog_fd.get());
+    run_attr.test.data_in = reinterpret_cast<uint64_t>(data_in);
+    run_attr.test.data_size_in = sizeof(data_in);
+    run_attr.test.ctx_in = reinterpret_cast<uint64_t>(ctx_in.data());
+    run_attr.test.ctx_size_in = static_cast<uint32_t>(page_size);
+    EXPECT_THAT(bpf(BPF_PROG_RUN, &run_attr), SyscallSucceeds());
+
+    ctx_in[page_size - 1] = 1;
+    EXPECT_THAT(bpf(BPF_PROG_RUN, &run_attr), SyscallFailsWithErrno(E2BIG));
+
+    run_attr.test.ctx_in = 1;
+    run_attr.test.ctx_size_in = static_cast<uint32_t>(page_size) + 1;
+    EXPECT_THAT(bpf(BPF_PROG_RUN, &run_attr), SyscallFailsWithErrno(E2BIG));
+  }
 }
 
 TEST_F(BpfTestBase, ProgLoadChecksCapabilitiesBeforeCopy) {
@@ -3787,14 +3865,18 @@ TEST_F(BpfTestBase, ProgLoadChecksCapabilitiesBeforeCopy) {
       attr.insns = 0;
       attr.license = reinterpret_cast<uint64_t>("N/A");
 
-      // `unprivileged_bpf_disabled` rejection must precede both the instruction count limit check
-      // and copying `insns` (returning EPERM rather than E2BIG or EFAULT).
+      // `unprivileged_bpf_disabled` rejection must precede instruction count, `prog_name`, and
+      // copying `insns` (returning EPERM rather than E2BIG, EINVAL, or EFAULT).
       attr.insn_cnt = 0;
       EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EPERM));
 
       attr.insn_cnt = 2;
       EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EPERM));
 
+      memcpy(attr.prog_name, "bad/name", sizeof("bad/name"));
+      EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EPERM));
+
+      memset(attr.prog_name, 0, sizeof(attr.prog_name));
       attr.insn_cnt = kExcessiveInsnCnt;
       EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EPERM));
     });
@@ -3835,7 +3917,7 @@ TEST_F(BpfTestBase, ProgLoadChecksCapabilitiesBeforeCopy) {
 
 TEST_F(BpfTestBase, ProgLoadChecksPerTypeCapabilitiesBeforeCopy) {
   // Per-program-type capability checks (e.g., CAP_NET_ADMIN for SCHED_CLS) run after the
-  // instruction count check and before copying `insns`.
+  // instruction count check and before validating `prog_name` or copying `insns`.
   if (!test_helper::HasCapability(CAP_BPF)) {
     if (test_helper::IsStarnix()) {
       FAIL() << "CAP_BPF is required on Starnix";
@@ -3863,6 +3945,11 @@ TEST_F(BpfTestBase, ProgLoadChecksPerTypeCapabilitiesBeforeCopy) {
     attr.insn_cnt = 2;
     EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EPERM));
 
+    // Per-type capability rejection must precede `prog_name` validation (EPERM, not EINVAL).
+    memcpy(attr.prog_name, "bad/name", sizeof("bad/name"));
+    EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(EPERM));
+
+    memset(attr.prog_name, 0, sizeof(attr.prog_name));
     attr.insn_cnt = kExcessiveInsnCnt;
     EXPECT_THAT(fbl::unique_fd(bpf(BPF_PROG_LOAD, &attr)).get(), SyscallFailsWithErrno(E2BIG));
   });
