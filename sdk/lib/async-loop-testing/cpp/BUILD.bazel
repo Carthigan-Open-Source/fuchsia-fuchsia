@@ -28,6 +28,7 @@ idk_cc_source_library(
         "//src/developer/adb/bin/adb-shell:__pkg__",
         "//src/graphics/display/drivers/virtio-gpu-display:__pkg__",
         "//src/lib/testing/loop_fixture:__pkg__",
+        "//src/media/audio/drivers/codecs/alc5663/tests:__pkg__",
         "//src/media/audio/services/common:__pkg__",
         "//src/power/testing/system-integration/util:__pkg__",
         "//src/ui/testing/util:__pkg__",
