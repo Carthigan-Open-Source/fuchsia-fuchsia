@@ -203,6 +203,27 @@ impl Program {
         self.id
     }
 
+    pub fn xlated_prog_len(&self) -> u32 {
+        u32::try_from(std::mem::size_of_val(self.program.code())).unwrap_or(u32::MAX)
+    }
+
+    pub fn jited_prog_len(&self) -> u32 {
+        // Starnix defers linking and JIT compilation until a program is attached, so the native
+        // code size is not known when userspace queries `BPF_OBJ_GET_INFO_BY_FD` immediately after
+        // `BPF_PROG_LOAD`. Report the pre-JIT bytecode length as an approximation when JIT is
+        // supported, and `0` otherwise.
+        if ebpf::jit::IS_SUPPORTED { self.xlated_prog_len() } else { 0 }
+    }
+
+    pub fn xlated_prog_bytes(&self, max_bytes: usize) -> Vec<u8> {
+        self.program
+            .code()
+            .iter()
+            .flat_map(|insn| u64::from(*insn).to_ne_bytes())
+            .take(max_bytes)
+            .collect()
+    }
+
     pub fn link<C: EbpfProgramContext<Map = LinkedBpfMap> + StaticHelperSet>(
         &self,
         program_type: ProgramType,
@@ -784,8 +805,15 @@ mod tests {
                 EbpfInstruction::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
             ];
             let mut logger = VecOutputBuffer::new(0);
-            let program = Program::new(current_task, info.clone(), &mut logger, valid_code)
+            let program = Program::new(current_task, info.clone(), &mut logger, valid_code.clone())
                 .expect("load valid socket filter program");
+            assert_eq!(program.xlated_prog_len(), 16);
+            assert_eq!(program.jited_prog_len(), if ebpf::jit::IS_SUPPORTED { 16 } else { 0 });
+            let expected_bytes: Vec<u8> =
+                valid_code.iter().flat_map(|insn| u64::from(*insn).to_ne_bytes()).collect();
+            assert_eq!(program.xlated_prog_bytes(16), expected_bytes);
+            assert_eq!(program.xlated_prog_bytes(8), expected_bytes[..8]);
+            assert_eq!(program.xlated_prog_bytes(0), Vec::<u8>::new());
 
             let linked: EbpfProgram<TestSocketFilterContext> =
                 program.link(ProgramType::SocketFilter).expect("link valid program");

@@ -64,6 +64,12 @@ fn read_attr<Attr: FromBytes>(
     let mut attr_size = attr_size as usize;
     let sizeof_attr = std::mem::size_of::<Attr>();
 
+    // Reject oversized `attr_size` or `info_len` values above `PAGE_SIZE` with `E2BIG` to match
+    // Linux.
+    if attr_size > *PAGE_SIZE as usize {
+        return error!(E2BIG);
+    }
+
     // Verify that the extra is all zeros without allocating a user-sized buffer.
     if attr_size > sizeof_attr {
         let mut tail_addr = attr_addr.checked_add(sizeof_attr).ok_or_else(|| errno!(EFAULT))?;
@@ -165,6 +171,61 @@ fn validate_bpf_name(name: &[u8]) -> Result<&str, Errno> {
         return error!(EINVAL);
     }
     Ok(name)
+}
+
+fn get_bpf_prog_info(
+    current_task: &CurrentTask,
+    get_info_attr: &bpf_attr__bindgen_ty_9,
+    type_: u32,
+    prog: Option<&Program>,
+) -> Result<Vec<u8>, Errno> {
+    let user_info: bpf_prog_info =
+        read_attr(current_task, UserAddress::from(get_info_attr.info), get_info_attr.info_len)?;
+    // Only report `jited_prog_len` and `xlated_prog_len` (and copy instructions) when the caller
+    // has `CAP_BPF` or `CAP_SYS_ADMIN`, matching Linux `BPF_OBJ_GET_INFO_BY_FD`.
+    let bpf_capable = check_cap_or_sys_admin(current_task, CAP_BPF).is_ok();
+    let (id, jited_prog_len, xlated_prog_len) = match prog {
+        Some(prog) => (
+            prog.id(),
+            if bpf_capable { prog.jited_prog_len() } else { 0 },
+            if bpf_capable { prog.xlated_prog_len() } else { 0 },
+        ),
+        // Stubbed programs have no verified bytecode; report a non-zero length when JIT is
+        // supported and the caller is privileged so loaders such as `NetBpfLoad` accept them.
+        None => (0, u32::from(bpf_capable && ebpf::jit::IS_SUPPORTED), 0),
+    };
+    if jited_prog_len > 0 && user_info.jited_prog_len > 0 {
+        if user_info.jited_prog_insns == 0 {
+            return error!(EFAULT);
+        }
+        // Leave `jited_prog_insns` set to `0` (matching Linux when raw JIT image dumping is
+        // unavailable) so two-pass callers that allocate buffers for all non-zero lengths still
+        // succeed.
+        track_stub!(TODO("https://fxbug.dev/322874055"), "BPF_OBJ_GET_INFO_BY_FD jited_prog_insns");
+    }
+    let mut xlated_prog_insns = 0;
+    if let Some(prog) = prog
+        && xlated_prog_len > 0
+        && user_info.xlated_prog_len > 0
+    {
+        if user_info.xlated_prog_insns == 0 {
+            return error!(EFAULT);
+        }
+        let copy_len = std::cmp::min(xlated_prog_len as usize, user_info.xlated_prog_len as usize);
+        let insn_bytes = prog.xlated_prog_bytes(copy_len);
+        current_task.write_memory(UserAddress::from(user_info.xlated_prog_insns), &insn_bytes)?;
+        xlated_prog_insns = user_info.xlated_prog_insns;
+    }
+    Ok(bpf_prog_info {
+        type_,
+        id,
+        jited_prog_len,
+        xlated_prog_len,
+        xlated_prog_insns,
+        ..Default::default()
+    }
+    .as_bytes()
+    .to_owned())
 }
 
 pub fn sys_bpf(
@@ -516,28 +577,14 @@ pub fn sys_bpf(
                     .as_bytes()
                     .to_owned()
                 }
-                BpfHandle::Program(prog) => {
-                    #[allow(unknown_lints, clippy::unnecessary_struct_initialization)]
-                    bpf_prog_info {
-                        type_: prog.info.program_type.into(),
-                        id: prog.id(),
-                        // TODO: https://fxbug.dev/397389704 - return actual length.
-                        jited_prog_len: 1,
-                        ..Default::default()
-                    }
-                    .as_bytes()
-                    .to_owned()
-                }
+                BpfHandle::Program(prog) => get_bpf_prog_info(
+                    current_task,
+                    &get_info_attr,
+                    prog.info.program_type.into(),
+                    Some(&prog),
+                )?,
                 BpfHandle::ProgramStub(type_) => {
-                    #[allow(unknown_lints, clippy::unnecessary_struct_initialization)]
-                    bpf_prog_info {
-                        type_,
-                        // TODO: https://fxbug.dev/397389704 - return actual length.
-                        jited_prog_len: 1,
-                        ..Default::default()
-                    }
-                    .as_bytes()
-                    .to_owned()
+                    get_bpf_prog_info(current_task, &get_info_attr, type_, None)?
                 }
                 _ => {
                     return error!(EINVAL);

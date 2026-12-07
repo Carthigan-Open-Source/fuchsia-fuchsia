@@ -38,13 +38,18 @@ mod ebpf_test {
             .expect("Failed to create bpf_attr")
     }
 
-    unsafe fn bpf(command: linux_uapi::bpf_cmd, attr: &bpf_attr) -> Result<i32, std::io::Error> {
-        #[allow(clippy::undocumented_unsafe_blocks, reason = "2024 edition migration")]
+    unsafe fn bpf(
+        command: linux_uapi::bpf_cmd,
+        attr: &mut bpf_attr,
+    ) -> Result<i32, std::io::Error> {
+        // SAFETY: Caller guarantees `attr` and any embedded user pointers are valid for `command`;
+        // passing `*mut bpf_attr` permits commands such as `BPF_OBJ_GET_INFO_BY_FD` to write back
+        // into `attr`.
         let result = unsafe {
             libc::syscall(
                 linux_uapi::__NR_bpf.into(),
                 command,
-                attr as *const bpf_attr,
+                attr as *mut bpf_attr,
                 std::mem::size_of_val(attr),
             )
         };
@@ -77,7 +82,7 @@ mod ebpf_test {
         }
 
         // SAFETY: `bpf()` syscall with valid arguments.
-        let result = unsafe { bpf(linux_uapi::bpf_cmd_BPF_MAP_CREATE, &attr) };
+        let result = unsafe { bpf(linux_uapi::bpf_cmd_BPF_MAP_CREATE, &mut attr) };
 
         // SAFETY: result is an FD when non-negative.
         result.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
@@ -100,7 +105,7 @@ mod ebpf_test {
         value_field.value = value.as_bytes().as_ptr() as u64;
 
         // SAFETY: `bpf()` syscall with valid arguments.
-        unsafe { bpf(linux_uapi::bpf_cmd_BPF_MAP_UPDATE_ELEM, &attr) }.map(|r| {
+        unsafe { bpf(linux_uapi::bpf_cmd_BPF_MAP_UPDATE_ELEM, &mut attr) }.map(|r| {
             assert!(r == 0);
         })
     }
@@ -123,7 +128,7 @@ mod ebpf_test {
         value_field.value = value.as_mut_ptr() as u64;
 
         // SAFETY: `bpf()` syscall with valid arguments.
-        unsafe { bpf(linux_uapi::bpf_cmd_BPF_MAP_LOOKUP_ELEM, &attr) }.map(|r| {
+        unsafe { bpf(linux_uapi::bpf_cmd_BPF_MAP_LOOKUP_ELEM, &mut attr) }.map(|r| {
             assert!(r == 0);
             T::read_from_bytes(&value).expect("Failed to convert lookup result")
         })
@@ -150,7 +155,7 @@ mod ebpf_test {
         load_prog_attr.license = license.as_ptr() as u64;
 
         // SAFETY: `bpf()` syscall with valid arguments.
-        let result = unsafe { bpf(linux_uapi::bpf_cmd_BPF_PROG_LOAD, &attr) };
+        let result = unsafe { bpf(linux_uapi::bpf_cmd_BPF_PROG_LOAD, &mut attr) };
 
         // SAFETY: result is an FD when non-negative.
         result.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
@@ -170,7 +175,7 @@ mod ebpf_test {
         attach_prog_attr.__bindgen_anon_1.target_fd = attach_target.as_raw_fd() as u32;
 
         // SAFETY: `bpf()` syscall with valid arguments.
-        unsafe { bpf(linux_uapi::bpf_cmd_BPF_PROG_ATTACH, &attr) }.map(|r| {
+        unsafe { bpf(linux_uapi::bpf_cmd_BPF_PROG_ATTACH, &mut attr) }.map(|r| {
             assert!(r == 0);
         })
     }
@@ -187,7 +192,7 @@ mod ebpf_test {
         attach_prog_attr.__bindgen_anon_1.target_fd = attach_target.as_raw_fd() as u32;
 
         // SAFETY: `bpf()` syscall with valid arguments.
-        unsafe { bpf(linux_uapi::bpf_cmd_BPF_PROG_DETACH, &attr) }.map(|r| {
+        unsafe { bpf(linux_uapi::bpf_cmd_BPF_PROG_DETACH, &mut attr) }.map(|r| {
             assert!(r == 0);
             ()
         })
@@ -1761,5 +1766,201 @@ mod ebpf_test {
             },
         });
         assert_eq!(invalid_ringbuf_result.unwrap_err().raw_os_error(), Some(libc::EINVAL));
+    }
+
+    /// Calls `BPF_OBJ_GET_INFO_BY_FD` with caller-initialized `info`, updating `info` in place.
+    ///
+    /// # Safety
+    /// Any non-zero output buffer pointers stored in `info` (such as `xlated_prog_insns` or
+    /// `jited_prog_insns`) must reference valid writable memory for at least the corresponding
+    /// `*_len` byte count.
+    unsafe fn bpf_prog_get_info_by_fd_with_info(
+        prog_fd: BorrowedFd<'_>,
+        info: &mut linux_uapi::bpf_prog_info,
+    ) -> Result<(), std::io::Error> {
+        let mut attr = zero_bpf_attr();
+
+        // SAFETY: `attr` is zeroed, so accessing the `info` union variant is valid.
+        let info_attr = unsafe { &mut attr.info };
+        info_attr.bpf_fd = prog_fd.as_raw_fd() as u32;
+        info_attr.info_len = std::mem::size_of_val(info) as u32;
+        info_attr.info = info as *mut linux_uapi::bpf_prog_info as u64;
+
+        // SAFETY: `bpf()` syscall with a valid mutable `attr` and `info`; the caller upholds
+        // validity of any embedded output buffer pointers in `info`.
+        let r = unsafe { bpf(linux_uapi::bpf_cmd_BPF_OBJ_GET_INFO_BY_FD, &mut attr) }?;
+        assert_eq!(r, 0);
+        Ok(())
+    }
+
+    fn bpf_prog_get_info_by_fd(
+        prog_fd: BorrowedFd<'_>,
+    ) -> Result<linux_uapi::bpf_prog_info, std::io::Error> {
+        let mut info = linux_uapi::bpf_prog_info::default();
+        // SAFETY: `info` is zeroed, so all embedded output buffer pointers and lengths are `0`.
+        unsafe { bpf_prog_get_info_by_fd_with_info(prog_fd, &mut info) }?;
+        Ok(info)
+    }
+
+    struct ScopedBpfJitEnable(Vec<u8>);
+
+    impl ScopedBpfJitEnable {
+        const PATH: &'static str = "/proc/sys/net/core/bpf_jit_enable";
+
+        fn enable() -> Self {
+            let prev = std::fs::read(Self::PATH).expect("read bpf_jit_enable");
+            std::fs::write(Self::PATH, b"1\n").expect("enable bpf_jit_enable");
+            Self(prev)
+        }
+    }
+
+    impl Drop for ScopedBpfJitEnable {
+        fn drop(&mut self) {
+            std::fs::write(Self::PATH, &self.0).expect("restore bpf_jit_enable");
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn ebpf_prog_get_info_by_fd() {
+        root_required!();
+        // Ensure BPF JIT is enabled when running against a Linux kernel with `CONFIG_BPF_JIT=y`,
+        // restoring the previous sysctl value when the test exits.
+        let _jit_guard = ScopedBpfJitEnable::enable();
+
+        let short_code = vec![
+            ebpf::EbpfInstruction::new(ebpf::BPF_ALU64 | ebpf::BPF_MOV | ebpf::BPF_K, 0, 0, 0, 1),
+            ebpf::EbpfInstruction::new(ebpf::BPF_JMP | ebpf::BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let long_code = vec![
+            ebpf::EbpfInstruction::new(ebpf::BPF_ALU64 | ebpf::BPF_MOV | ebpf::BPF_K, 0, 0, 0, 0),
+            ebpf::EbpfInstruction::new(ebpf::BPF_ALU64 | ebpf::BPF_ADD | ebpf::BPF_K, 0, 0, 0, 1),
+            ebpf::EbpfInstruction::new(ebpf::BPF_ALU64 | ebpf::BPF_ADD | ebpf::BPF_K, 0, 0, 0, 2),
+            ebpf::EbpfInstruction::new(ebpf::BPF_ALU64 | ebpf::BPF_ADD | ebpf::BPF_K, 0, 0, 0, 3),
+            ebpf::EbpfInstruction::new(ebpf::BPF_ALU64 | ebpf::BPF_ADD | ebpf::BPF_K, 0, 0, 0, 4),
+            ebpf::EbpfInstruction::new(ebpf::BPF_JMP | ebpf::BPF_EXIT, 0, 0, 0, 0),
+        ];
+
+        let expected_short_xlated = [u64::from(short_code[0]), u64::from(short_code[1])];
+        let short_fd =
+            bpf_prog_load(short_code, linux_uapi::bpf_prog_type_BPF_PROG_TYPE_SOCKET_FILTER, 0)
+                .expect("load short socket filter");
+        let long_fd =
+            bpf_prog_load(long_code, linux_uapi::bpf_prog_type_BPF_PROG_TYPE_SOCKET_FILTER, 0)
+                .expect("load long socket filter");
+
+        // 1. Query `BPF_OBJ_GET_INFO_BY_FD` immediately after `BPF_PROG_LOAD`, verifying
+        //    `xlated_prog_len`, `jited_prog_len`, and `xlated_prog_insns` readback.
+        let short_info = bpf_prog_get_info_by_fd(short_fd.as_fd()).expect("short prog info");
+        let long_info = bpf_prog_get_info_by_fd(long_fd.as_fd()).expect("long prog info");
+        assert_eq!(short_info.type_, linux_uapi::bpf_prog_type_BPF_PROG_TYPE_SOCKET_FILTER);
+        assert!(short_info.id > 0);
+        assert_eq!(short_info.xlated_prog_len, 16);
+        assert_eq!(long_info.xlated_prog_len, 48);
+        if ebpf::jit::IS_SUPPORTED {
+            assert!(short_info.jited_prog_len > 0);
+            assert!(long_info.jited_prog_len > short_info.jited_prog_len);
+        } else {
+            assert_eq!(short_info.jited_prog_len, 0);
+            assert_eq!(long_info.jited_prog_len, 0);
+        }
+
+        let mut xlated_insns = [0u64; 2];
+        let mut xlated_query = linux_uapi::bpf_prog_info::default();
+        xlated_query.xlated_prog_len = std::mem::size_of_val(&xlated_insns) as u32;
+        xlated_query.xlated_prog_insns = xlated_insns.as_mut_ptr() as u64;
+        // SAFETY: `xlated_prog_insns` points to writable `xlated_insns` of `xlated_prog_len` bytes.
+        unsafe { bpf_prog_get_info_by_fd_with_info(short_fd.as_fd(), &mut xlated_query) }
+            .expect("query xlated_prog_insns");
+        assert_eq!(xlated_query.xlated_prog_len, 16);
+        assert_eq!(xlated_insns, expected_short_xlated);
+
+        // Standard two-pass callers allocate buffers for every non-zero length reported in the
+        // first pass (`jited_prog_len` as well as `xlated_prog_len`); verify that passing both
+        // buffers succeeds even when raw JIT image dumping is unimplemented.
+        let mut jited_buf = vec![0u8; short_info.jited_prog_len as usize];
+        let mut two_pass_xlated = [0u64; 2];
+        let mut two_pass_query = linux_uapi::bpf_prog_info::default();
+        two_pass_query.jited_prog_len = jited_buf.len() as u32;
+        if !jited_buf.is_empty() {
+            two_pass_query.jited_prog_insns = jited_buf.as_mut_ptr() as u64;
+        }
+        two_pass_query.xlated_prog_len = std::mem::size_of_val(&two_pass_xlated) as u32;
+        two_pass_query.xlated_prog_insns = two_pass_xlated.as_mut_ptr() as u64;
+        // SAFETY: `jited_prog_insns` and `xlated_prog_insns` point to writable buffers matching
+        // `jited_prog_len` and `xlated_prog_len`.
+        unsafe { bpf_prog_get_info_by_fd_with_info(short_fd.as_fd(), &mut two_pass_query) }
+            .expect("two-pass query with jited and xlated buffers");
+        assert_eq!(two_pass_query.xlated_prog_len, 16);
+        assert_eq!(two_pass_xlated, expected_short_xlated);
+
+        // Partial `xlated_prog_len` writes only the requested byte count while reporting the full
+        // `xlated_prog_len`, leaving trailing buffer bytes untouched.
+        const SENTINEL: u64 = 0xdead_beef_cafe_babe;
+        let mut partial_insns = [0u64, SENTINEL];
+        let mut partial_query = linux_uapi::bpf_prog_info::default();
+        partial_query.xlated_prog_len = std::mem::size_of::<u64>() as u32;
+        partial_query.xlated_prog_insns = partial_insns.as_mut_ptr() as u64;
+        // SAFETY: `xlated_prog_insns` points to writable `partial_insns` (16 bytes >= 8 bytes).
+        unsafe { bpf_prog_get_info_by_fd_with_info(short_fd.as_fd(), &mut partial_query) }
+            .expect("query partial xlated_prog_insns");
+        assert_eq!(partial_query.xlated_prog_len, 16);
+        assert_eq!(partial_insns, [expected_short_xlated[0], SENTINEL]);
+
+        // Non-zero `xlated_prog_len` with a null `xlated_prog_insns` pointer must fail with EFAULT.
+        let mut null_insns_query = linux_uapi::bpf_prog_info::default();
+        null_insns_query.xlated_prog_len = 16;
+        null_insns_query.xlated_prog_insns = 0;
+        // SAFETY: Testing that the kernel rejects a null `xlated_prog_insns` pointer with `EFAULT`.
+        let err =
+            unsafe { bpf_prog_get_info_by_fd_with_info(short_fd.as_fd(), &mut null_insns_query) }
+                .expect_err("null xlated_prog_insns must fail");
+        assert_eq!(err.raw_os_error(), Some(libc::EFAULT));
+
+        // Passing `info_len > PAGE_SIZE` must fail with `E2BIG` rather than allocating an
+        // unbounded buffer in the kernel.
+        let mut oversized_attr = zero_bpf_attr();
+        // SAFETY: `oversized_attr` is zeroed, so accessing the `info` union variant is valid.
+        let oversized_info = unsafe { &mut oversized_attr.info };
+        oversized_info.bpf_fd = short_fd.as_raw_fd() as u32;
+        oversized_info.info_len = u32::MAX;
+        oversized_info.info = &mut xlated_query as *mut linux_uapi::bpf_prog_info as u64;
+        // SAFETY: `bpf()` syscall with valid `oversized_attr`; kernel rejects `info_len > PAGE_SIZE`
+        // before reading beyond `oversized_info.info`.
+        let err = unsafe { bpf(linux_uapi::bpf_cmd_BPF_OBJ_GET_INFO_BY_FD, &mut oversized_attr) }
+            .expect_err("oversized info_len must fail");
+        assert_eq!(err.raw_os_error(), Some(libc::E2BIG));
+
+        // 2. Verify that an unprivileged caller (without `CAP_BPF` or `CAP_SYS_ADMIN`) receives
+        //    zeroed `jited_prog_len` and `xlated_prog_len`, matching Linux behavior.
+        // SAFETY: `fork` is called in a `#[serial]` test; the child only calls `setresuid`,
+        // `bpf_prog_get_info_by_fd`, and `_exit`.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {:?}", std::io::Error::last_os_error());
+        if pid == 0 {
+            // SAFETY: Dropping privileges to UID 65534 (`nobody`) clears effective capabilities.
+            if unsafe { libc::setresuid(65534, 65534, 65534) } != 0 {
+                // SAFETY: Terminating the forked child immediately without running destructors.
+                unsafe { libc::_exit(1) };
+            }
+            let Ok(unpriv_info) = bpf_prog_get_info_by_fd(short_fd.as_fd()) else {
+                // SAFETY: Terminating the forked child immediately without running destructors.
+                unsafe { libc::_exit(2) };
+            };
+            let ok = unpriv_info.type_ == linux_uapi::bpf_prog_type_BPF_PROG_TYPE_SOCKET_FILTER
+                && unpriv_info.id == short_info.id
+                && unpriv_info.jited_prog_len == 0
+                && unpriv_info.xlated_prog_len == 0;
+            // SAFETY: Terminating the forked child immediately without running destructors.
+            unsafe { libc::_exit(if ok { 0 } else { 3 }) };
+        }
+        let mut status: libc::c_int = 0;
+        // SAFETY: Waiting on valid child `pid` with a valid `status` out-pointer.
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(waited, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "unprivileged child check failed with status={status:#x}"
+        );
     }
 }
