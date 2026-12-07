@@ -16,9 +16,10 @@ use fuchsia_sync::Mutex;
 use futures::stream::StreamExt;
 use fxfs_crypto::{Crypt, EncryptionKey, FxfsKey, KeyPurpose, UnwrappedKey, WrappingKeyId};
 use hkdf::Hkdf;
-use linux_uapi::FSCRYPT_KEY_IDENTIFIER_SIZE;
+use linux_uapi::{FSCRYPT_KEY_IDENTIFIER_SIZE, FSCRYPT_MAX_KEY_SIZE};
 use starnix_uapi::errors::{Errno, errno, error, from_status_like_fdio};
 use std::collections::hash_map::{Entry, HashMap};
+use std::ops::RangeInclusive;
 use std::sync::OnceLock;
 
 // In this implementation of fscrypt, we use a HKDF (Hmac Key Derivation Function) to derive a
@@ -30,6 +31,19 @@ const FSCRYPT_HKDF_NONCE_PREFIX: &[u8] = b"fscrypt\0";
 
 const DATA_UNIT_SIZE: u32 = 4096;
 const AES256_KEY_SIZE: usize = 32;
+
+/// Minimum wrapping key length (in bytes) accepted by `CryptService::add_wrapping_key`, matching
+/// Linux `Documentation/filesystems/fscrypt.rst`.
+const FSCRYPT_MIN_KEY_SIZE: usize = 16;
+
+/// Maximum raw wrapping key length (in bytes) in software mode, matching `FSCRYPT_MAX_KEY_SIZE`.
+const FSCRYPT_MAX_RAW_KEY_SIZE: usize = FSCRYPT_MAX_KEY_SIZE as usize;
+
+/// Maximum ephemeral hardware-wrapped key length (in bytes) accepted when an inline encryption
+/// device is attached. Hardware-wrapped key blobs include platform-specific wrapping metadata and
+/// can exceed `FSCRYPT_MAX_KEY_SIZE`, while remaining well below FIDL channel message limits; only
+/// the derived raw secret (bounded by `FSCRYPT_MAX_KEY_SIZE`) is retained in memory.
+const MAX_INLINE_CRYPTO_WRAPPED_KEY_SIZE: usize = 4096;
 
 /// An fscrypt wrapping key id.
 pub type EncryptionKeyId = [u8; FSCRYPT_KEY_IDENTIFIER_SIZE as usize];
@@ -68,12 +82,58 @@ struct KeyInfo {
 }
 
 struct CryptServiceInner {
-    keys: HashMap<EncryptionKeyId, KeyInfo>,
-    metadata_key: Option<EncryptionKeyId>,
-    data_key: Option<EncryptionKeyId>,
+    user_keys: HashMap<EncryptionKeyId, KeyInfo>,
+}
+
+impl CryptServiceInner {
+    fn insert_or_attach_key(
+        &mut self,
+        key_identifier: EncryptionKeyId,
+        uid: u32,
+        make_key: impl FnOnce() -> Box<[u8]>,
+        key_token: Option<zx::EventPair>,
+    ) -> EncryptionKeyId {
+        match self.user_keys.entry(key_identifier) {
+            Entry::Occupied(mut e) => {
+                debug_assert!(key_token.is_none());
+                let info = e.get_mut();
+                if !info.users.contains(&uid) {
+                    info.users.push(uid);
+                }
+                key_identifier
+            }
+            Entry::Vacant(vacant) => {
+                vacant.insert(KeyInfo { users: vec![uid], key: make_key(), key_token });
+                key_identifier
+            }
+        }
+    }
+
+    fn forget_key_for_uid(
+        &mut self,
+        wrapping_key_id: EncryptionKeyId,
+        uid: u32,
+    ) -> Result<(), Errno> {
+        match self.user_keys.entry(wrapping_key_id) {
+            Entry::Occupied(mut e) => {
+                let info = e.get_mut();
+                let Some(index) = info.users.iter().position(|x| *x == uid) else {
+                    return error!(ENOKEY);
+                };
+                info.users.remove(index);
+                if info.users.is_empty() {
+                    e.remove();
+                }
+                Ok(())
+            }
+            Entry::Vacant(_) => error!(ENOKEY),
+        }
+    }
 }
 
 pub struct CryptService {
+    metadata_key: (EncryptionKeyId, Box<[u8]>),
+    data_key: (EncryptionKeyId, Box<[u8]>),
     inner: Mutex<CryptServiceInner>,
     inline_crypto_proxy: Option<DeviceSynchronousProxy>,
     uuid: OnceLock<[u8; 16]>,
@@ -89,82 +149,100 @@ impl CryptService {
         let metadata_wrapping_key_id = derive_lblk32_wrapping_key_id(raw_metadata_key);
         let data_wrapping_key_id = derive_lblk32_wrapping_key_id(raw_data_key);
 
-        fn to_key_info(key: &[u8]) -> KeyInfo {
-            KeyInfo { users: Vec::new(), key: key.into(), key_token: None }
-        }
-
         Self {
-            inner: Mutex::new(CryptServiceInner {
-                keys: HashMap::from_iter([
-                    (metadata_wrapping_key_id, to_key_info(raw_metadata_key)),
-                    (data_wrapping_key_id, to_key_info(raw_data_key)),
-                ]),
-                metadata_key: Some(metadata_wrapping_key_id),
-                data_key: Some(data_wrapping_key_id),
-            }),
+            metadata_key: (metadata_wrapping_key_id, raw_metadata_key.into()),
+            data_key: (data_wrapping_key_id, raw_data_key.into()),
+            inner: Mutex::new(CryptServiceInner { user_keys: HashMap::new() }),
             inline_crypto_proxy,
             uuid: OnceLock::new(),
         }
     }
 
-    /// Returns true if `key` is registered with the service.
+    fn volume_key(&self, wrapping_key_id: &WrappingKeyId) -> Option<&[u8]> {
+        if *wrapping_key_id == self.metadata_key.0 {
+            Some(&self.metadata_key.1)
+        } else if *wrapping_key_id == self.data_key.0 {
+            Some(&self.data_key.1)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the inclusive range of raw key lengths (in bytes) accepted by
+    /// [`Self::add_wrapping_key`] for this service's mode (software vs. hardware inline
+    /// encryption).
+    fn raw_key_len_bounds(&self) -> RangeInclusive<usize> {
+        if self.inline_crypto_proxy.is_some() {
+            FSCRYPT_MIN_KEY_SIZE..=MAX_INLINE_CRYPTO_WRAPPED_KEY_SIZE
+        } else {
+            FSCRYPT_MIN_KEY_SIZE..=FSCRYPT_MAX_RAW_KEY_SIZE
+        }
+    }
+
+    /// Validates that `len` is within [`Self::raw_key_len_bounds`], returning `EINVAL` otherwise.
+    fn validate_raw_key_len(&self, len: usize) -> Result<(), Errno> {
+        if !self.raw_key_len_bounds().contains(&len) {
+            return error!(EINVAL);
+        }
+        Ok(())
+    }
+
+    /// Returns true if `key` is registered as an active user wrapping key with the service.
     pub fn contains_key(&self, key: EncryptionKeyId) -> bool {
-        let inner = self.inner.lock();
-        inner.keys.contains_key(&key)
+        self.inner.lock().user_keys.contains_key(&key)
     }
 
     /// Returns the users registered for `key`.
     pub fn get_users_for_key(&self, key: EncryptionKeyId) -> Option<Vec<u32>> {
-        let inner = self.inner.lock();
-        inner.keys.get(&key).map(|x| x.users.clone())
+        self.inner.lock().user_keys.get(&key).map(|x| x.users.clone())
+    }
+
+    fn add_software_wrapping_key(
+        &self,
+        raw_key: &[u8],
+        uid: u32,
+    ) -> Result<EncryptionKeyId, Errno> {
+        let key_identifier = derive_lblk32_wrapping_key_id(raw_key);
+        let mut inner = self.inner.lock();
+        Ok(inner.insert_or_attach_key(key_identifier, uid, || Box::from(raw_key), None))
     }
 
     /// Adds the specified wrapping key for user `uid`.
     pub fn add_wrapping_key(&self, raw_key: &[u8], uid: u32) -> Result<EncryptionKeyId, Errno> {
-        let (key, key_token) = if let Some(proxy) = self.inline_crypto_proxy.as_ref() {
-            let key = Box::from(
-                proxy
-                    .derive_raw_secret(raw_key, zx::MonotonicInstant::INFINITE)
-                    .map_err(|error| {
-                        log::error!(error:?; "derive_raw_secret FIDL error");
-                        errno!(EPIPE)
-                    })?
-                    .map_err(|status| {
-                        let status = zx::Status::err_from_raw(status);
-                        log::error!(status:?; "derive_raw_secret failed");
-                        from_status_like_fdio!(status)
-                    })?,
-            );
-            let key_token = proxy
-                .program_key(raw_key, DATA_UNIT_SIZE, zx::MonotonicInstant::INFINITE)
-                .map_err(|error| {
-                    log::error!(error:?; "program_key FIDL error");
-                    errno!(EPIPE)
-                })?
-                .map_err(|status| {
-                    let status = zx::Status::err_from_raw(status);
-                    log::error!(status:?; "program_key failed");
-                    from_status_like_fdio!(status)
-                })?;
-            (key, Some(key_token))
-        } else {
-            (Box::from(raw_key), None)
+        self.validate_raw_key_len(raw_key.len())?;
+        let Some(proxy) = self.inline_crypto_proxy.as_ref() else {
+            return self.add_software_wrapping_key(raw_key, uid);
         };
-        let key_identifier = derive_lblk32_wrapping_key_id(&key);
-        let mut inner = self.inner.lock();
-        match inner.keys.entry(key_identifier) {
-            Entry::Occupied(mut e) => {
-                let users = &mut e.get_mut().users;
-                if !users.contains(&uid) {
-                    users.push(uid);
-                }
-                Ok(key_identifier)
-            }
-            Entry::Vacant(vacant) => {
-                vacant.insert(KeyInfo { users: vec![uid], key, key_token });
-                Ok(key_identifier)
-            }
+        let derived_secret = map_inline_crypto_result(
+            "derive_raw_secret",
+            proxy.derive_raw_secret(raw_key, zx::MonotonicInstant::INFINITE),
+        )?;
+        if !(FSCRYPT_MIN_KEY_SIZE..=FSCRYPT_MAX_RAW_KEY_SIZE).contains(&derived_secret.len()) {
+            log::error!(
+                secret_len = derived_secret.len();
+                "derive_raw_secret returned secret with invalid length"
+            );
+            return error!(EIO);
         }
+        let key_identifier = derive_lblk32_wrapping_key_id(&derived_secret);
+        let mut inner = self.inner.lock();
+        if let Some(info) = inner.user_keys.get_mut(&key_identifier) {
+            debug_assert!(info.key_token.is_some());
+            if !info.users.contains(&uid) {
+                info.users.push(uid);
+            }
+            return Ok(key_identifier);
+        }
+        let key_token = map_inline_crypto_result(
+            "program_key",
+            proxy.program_key(raw_key, DATA_UNIT_SIZE, zx::MonotonicInstant::INFINITE),
+        )?;
+        Ok(inner.insert_or_attach_key(
+            key_identifier,
+            uid,
+            || derived_secret.into_boxed_slice(),
+            Some(key_token),
+        ))
     }
 
     /// Serves crypt requests.
@@ -227,25 +305,7 @@ impl CryptService {
         wrapping_key_id: EncryptionKeyId,
         uid: u32,
     ) -> Result<(), Errno> {
-        let mut inner = self.inner.lock();
-        match inner.keys.entry(EncryptionKeyId::from(wrapping_key_id)) {
-            Entry::Occupied(mut e) => {
-                let user_ids = &mut e.get_mut().users;
-                if !user_ids.contains(&uid) {
-                    return error!(ENOKEY);
-                } else {
-                    let index = user_ids.iter().position(|x: &u32| *x == uid).unwrap();
-                    user_ids.remove(index);
-                    if user_ids.is_empty() {
-                        e.remove();
-                    }
-                }
-            }
-            Entry::Vacant(_) => {
-                return error!(ENOKEY);
-            }
-        }
-        Ok(())
+        self.inner.lock().forget_key_for_uid(wrapping_key_id, uid)
     }
 
     pub fn set_uuid(&self, uuid: [u8; 16]) {
@@ -274,23 +334,11 @@ impl CryptService {
         owner: u64,
         purpose: ffxfs::KeyPurpose,
     ) -> Result<(FxfsKey, UnwrappedKey), zx::Status> {
-        let inner = self.inner.lock();
-        let wrapping_key_id = match purpose {
-            ffxfs::KeyPurpose::Data => inner.data_key.as_ref().ok_or_else(|| {
-                log::error!(
-                    "tried to create key with KeyPurpose::Data but no active data wrapping key"
-                );
-                zx::Status::BAD_STATE
-            })?,
-            ffxfs::KeyPurpose::Metadata => inner.metadata_key.as_ref().ok_or_else(|| {
-                log::error!(
-                    "tried to create key with KeyPurpose::Metadata but no active data wrapping key"
-                );
-                zx::Status::BAD_STATE
-            })?,
+        let (wrapping_key_id, key) = match purpose {
+            ffxfs::KeyPurpose::Data => (&self.data_key.0, &self.data_key.1),
+            ffxfs::KeyPurpose::Metadata => (&self.metadata_key.0, &self.metadata_key.1),
             _ => return Err(zx::Status::INVALID_ARGS),
         };
-        let key = &inner.keys.get(wrapping_key_id).ok_or(zx::Status::BAD_STATE)?.key;
         let cipher = get_fxfs_cipher(key);
         let nonce = zero_extended_nonce(owner);
 
@@ -323,8 +371,8 @@ impl CryptService {
         object_type: ObjectType,
         flags: fidl_fuchsia_io::FscryptPolicyFlags,
     ) -> Result<(EncryptionKey, UnwrappedKey, Option<zx::EventPair>), zx::Status> {
-        let mut inner = self.inner.lock();
-        let key_info = inner.keys.get_mut(&wrapping_key_id).ok_or(zx::Status::UNAVAILABLE)?;
+        let inner = self.inner.lock();
+        let key_info = inner.user_keys.get(&wrapping_key_id).ok_or(zx::Status::UNAVAILABLE)?;
         let mode = FscryptMode::from_flags(flags);
         match object_type {
             ObjectType::Directory | ObjectType::Symlink => {
@@ -402,11 +450,19 @@ impl CryptService {
         wrapped_key: &WrappedKey,
         owner: u64,
     ) -> Result<(UnwrappedKey, Option<zx::EventPair>), zx::Status> {
-        let mut inner = self.inner.lock();
         match wrapped_key {
             WrappedKey::Fxfs(ffxfs::FxfsKey { wrapping_key_id, wrapped_key }) => {
-                let key_info = inner.keys.get(wrapping_key_id).ok_or(zx::Status::UNAVAILABLE)?;
-                let cipher = get_fxfs_cipher(&key_info.key);
+                // `WrappedKey::Fxfs` is shared by Fxfs volume keys (`create_key`) and
+                // `FscryptMode::Standard` file keys, so `volume_key` takes precedence to keep
+                // volume unwrapping available independently of `user_keys`.
+                let cipher = if let Some(volume_key) = self.volume_key(wrapping_key_id) {
+                    get_fxfs_cipher(volume_key)
+                } else {
+                    let inner = self.inner.lock();
+                    let key_info =
+                        inner.user_keys.get(wrapping_key_id).ok_or(zx::Status::UNAVAILABLE)?;
+                    get_fxfs_cipher(&key_info.key)
+                };
                 let nonce = zero_extended_nonce(owner);
 
                 Ok((
@@ -419,7 +475,9 @@ impl CryptService {
                 ))
             }
             WrappedKey::FscryptInoLblk32File(FscryptKeyIdentifier { key_identifier }) => {
-                let key_info = inner.keys.get_mut(key_identifier).ok_or(zx::Status::UNAVAILABLE)?;
+                let inner = self.inner.lock();
+                let key_info =
+                    inner.user_keys.get(key_identifier).ok_or(zx::Status::UNAVAILABLE)?;
                 let Some(key_token) = &key_info.key_token else {
                     // The caller is trying to use a hardware wrapped key, but we
                     // don't have access to the wrapping hardware.
@@ -432,7 +490,9 @@ impl CryptService {
                 ))
             }
             WrappedKey::FscryptInoLblk64File(FscryptKeyIdentifier { key_identifier }) => {
-                let key_info = inner.keys.get_mut(key_identifier).ok_or(zx::Status::UNAVAILABLE)?;
+                let inner = self.inner.lock();
+                let key_info =
+                    inner.user_keys.get(key_identifier).ok_or(zx::Status::UNAVAILABLE)?;
                 let Some(key_token) = &key_info.key_token else {
                     return Err(zx::Status::UNAVAILABLE);
                 };
@@ -446,7 +506,9 @@ impl CryptService {
                 key_identifier,
                 nonce,
             }) => {
-                let key_info = inner.keys.get(key_identifier).ok_or(zx::Status::UNAVAILABLE)?;
+                let inner = self.inner.lock();
+                let key_info =
+                    inner.user_keys.get(key_identifier).ok_or(zx::Status::UNAVAILABLE)?;
 
                 Ok((
                     UnwrappedKey::new(self.derive_directory_key(
@@ -461,7 +523,9 @@ impl CryptService {
                 key_identifier,
                 nonce,
             }) => {
-                let key_info = inner.keys.get(key_identifier).ok_or(zx::Status::UNAVAILABLE)?;
+                let inner = self.inner.lock();
+                let key_info =
+                    inner.user_keys.get(key_identifier).ok_or(zx::Status::UNAVAILABLE)?;
 
                 Ok((
                     UnwrappedKey::new(self.derive_directory_key(
@@ -532,6 +596,22 @@ fn get_fxfs_cipher(raw_key: &[u8]) -> Aes256GcmSiv {
     Aes256GcmSiv::new((&wrapping_key).into())
 }
 
+fn map_inline_crypto_result<T, E: std::fmt::Debug>(
+    op: &str,
+    result: Result<Result<T, i32>, E>,
+) -> Result<T, Errno> {
+    result
+        .map_err(|error| {
+            log::error!(error:?; "{op} FIDL error");
+            errno!(EPIPE)
+        })?
+        .map_err(|status| {
+            let status = zx::Status::err_from_raw(status);
+            log::error!(status:?; "{op} failed");
+            from_status_like_fdio!(status)
+        })
+}
+
 fn derive_lblk32_wrapping_key_id(raw_key: &[u8]) -> [u8; FSCRYPT_KEY_IDENTIFIER_SIZE as usize] {
     let hk = Hkdf::<sha2::Sha512>::new(None, raw_key);
     let mut key_identifier = [0u8; FSCRYPT_KEY_IDENTIFIER_SIZE as usize];
@@ -554,6 +634,7 @@ mod tests {
     use fuchsia_async::LocalExecutor;
     use starnix_uapi::errno;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
     use storage_device::block_device::BlockDevice;
     use storage_device::{Device, InlineCryptoOptions, ReadOptions, WriteOptions};
     use test_vmo_backed_block_server::VmoBackedServer;
@@ -584,8 +665,9 @@ mod tests {
 
         {
             let inner = service.inner.lock();
-            assert_eq!(inner.keys.get(&wrapping_key_id).unwrap().users, [0, 1]);
+            assert_eq!(inner.user_keys.get(&wrapping_key_id).unwrap().users, [0, 1]);
         }
+        assert_eq!(service.get_users_for_key(wrapping_key_id).unwrap(), [0, 1]);
 
         // User 1 forgets the wrapping key. Since user 0 still has the key added,
         // create_key_with_id should still succeed.
@@ -1230,5 +1312,567 @@ mod tests {
                 .expect_err("unwrap_key after forget should fail"),
             zx::Status::UNAVAILABLE
         );
+    }
+
+    struct MockInlineCryptoServer {
+        proxy: DeviceSynchronousProxy,
+        derive_calls: Arc<AtomicUsize>,
+        program_calls: Arc<AtomicUsize>,
+        derive_rendezvous: Arc<AtomicUsize>,
+        derive_raw_secret_status: Arc<AtomicI32>,
+        program_key_status: Arc<AtomicI32>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    impl MockInlineCryptoServer {
+        fn spawn<F>(derive_secret: F) -> Self
+        where
+            F: Fn(&[u8]) -> Vec<u8> + Send + 'static,
+        {
+            let (proxy, server) = fidl::endpoints::create_sync_proxy::<DeviceMarker>();
+            let derive_calls = Arc::new(AtomicUsize::new(0));
+            let program_calls = Arc::new(AtomicUsize::new(0));
+            let derive_rendezvous = Arc::new(AtomicUsize::new(1));
+            let derive_raw_secret_status = Arc::new(AtomicI32::new(0));
+            let program_key_status = Arc::new(AtomicI32::new(0));
+            let derive_calls_server = Arc::clone(&derive_calls);
+            let program_calls_server = Arc::clone(&program_calls);
+            let derive_rendezvous_server = Arc::clone(&derive_rendezvous);
+            let derive_raw_secret_status_server = Arc::clone(&derive_raw_secret_status);
+            let program_key_status_server = Arc::clone(&program_key_status);
+
+            let thread = std::thread::spawn(move || {
+                LocalExecutor::default().run_singlethreaded(async move {
+                    let mut stream = server.into_stream();
+                    let mut pending_derives = Vec::new();
+                    while let Some(Ok(request)) = stream.next().await {
+                        match request {
+                            DeviceRequest::DeriveRawSecret { wrapped_key, responder } => {
+                                derive_calls_server.fetch_add(1, Ordering::SeqCst);
+                                let status = derive_raw_secret_status_server.load(Ordering::SeqCst);
+                                if status != 0 {
+                                    responder.send(Err(status)).unwrap();
+                                    continue;
+                                }
+                                let batch_size =
+                                    derive_rendezvous_server.load(Ordering::SeqCst).max(1);
+                                let derived = derive_secret(&wrapped_key);
+                                pending_derives.push((derived, responder));
+                                if pending_derives.len() >= batch_size {
+                                    for (secret, resp) in pending_derives.drain(..) {
+                                        resp.send(Ok(&secret)).unwrap();
+                                    }
+                                }
+                            }
+                            DeviceRequest::ProgramKey { responder, .. } => {
+                                program_calls_server.fetch_add(1, Ordering::SeqCst);
+                                let status = program_key_status_server.load(Ordering::SeqCst);
+                                if status == 0 {
+                                    let (_server_ep, client_ep) = zx::EventPair::create();
+                                    responder.send(Ok(client_ep)).unwrap();
+                                } else {
+                                    responder.send(Err(status)).unwrap();
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+
+            Self {
+                proxy,
+                derive_calls,
+                program_calls,
+                derive_rendezvous,
+                derive_raw_secret_status,
+                program_key_status,
+                thread,
+            }
+        }
+    }
+
+    fn make_unique_key(id: u64, len: usize) -> Vec<u8> {
+        let mut key = vec![0x5a; len];
+        let bytes = id.to_le_bytes();
+        let copy_len = bytes.len().min(len);
+        key[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        key
+    }
+
+    #[test]
+    fn test_add_wrapping_key_software_size_bounds() {
+        let service = CryptService::new(&[0; 32], &[1; 32], None);
+        assert_eq!(service.raw_key_len_bounds(), FSCRYPT_MIN_KEY_SIZE..=FSCRYPT_MAX_RAW_KEY_SIZE);
+
+        for invalid_len in [0, 1, FSCRYPT_MIN_KEY_SIZE - 1, FSCRYPT_MAX_RAW_KEY_SIZE + 1, 128, 4096]
+        {
+            assert_eq!(
+                service.validate_raw_key_len(invalid_len),
+                Err(errno!(EINVAL)),
+                "expected validate_raw_key_len EINVAL for software length {invalid_len}"
+            );
+            let key = vec![0x42; invalid_len];
+            assert_eq!(
+                service.add_wrapping_key(&key, 1000),
+                Err(errno!(EINVAL)),
+                "expected EINVAL for software key length {invalid_len}"
+            );
+        }
+        assert!(service.inner.lock().user_keys.is_empty());
+
+        // Boundary lengths (16, 32, 64) must all succeed in software mode.
+        for (i, valid_len) in
+            [FSCRYPT_MIN_KEY_SIZE, 32, FSCRYPT_MAX_RAW_KEY_SIZE].into_iter().enumerate()
+        {
+            assert_eq!(service.validate_raw_key_len(valid_len), Ok(()));
+            let key = make_unique_key(i as u64 + 1, valid_len);
+            let key_id = service
+                .add_wrapping_key(&key, 1000)
+                .expect("valid software key length should succeed");
+            assert!(service.contains_key(key_id));
+        }
+        assert_eq!(service.inner.lock().user_keys.len(), 3);
+    }
+
+    #[test]
+    fn test_add_wrapping_key_inline_crypto_size_bounds() {
+        let mock = MockInlineCryptoServer::spawn(|wrapped_key| {
+            // Simulate hardware deriving a 32-byte raw secret from the wrapped key.
+            let mut derived = [0u8; 32];
+            let n = wrapped_key.len().min(32);
+            derived[..n].copy_from_slice(&wrapped_key[..n]);
+            derived[31] ^= (wrapped_key.len() & 0xff) as u8;
+            derived[30] ^= ((wrapped_key.len() >> 8) & 0xff) as u8;
+            derived.to_vec()
+        });
+
+        let service = CryptService::new(&[0; 32], &[1; 32], Some(mock.proxy));
+        assert_eq!(
+            service.raw_key_len_bounds(),
+            FSCRYPT_MIN_KEY_SIZE..=MAX_INLINE_CRYPTO_WRAPPED_KEY_SIZE
+        );
+
+        // Undersized and oversized wrapped keys must be rejected BEFORE calling inline_crypto_proxy.
+        for invalid_len in [
+            0,
+            1,
+            FSCRYPT_MIN_KEY_SIZE - 1,
+            MAX_INLINE_CRYPTO_WRAPPED_KEY_SIZE + 1,
+            MAX_INLINE_CRYPTO_WRAPPED_KEY_SIZE * 2,
+        ] {
+            assert_eq!(
+                service.validate_raw_key_len(invalid_len),
+                Err(errno!(EINVAL)),
+                "expected validate_raw_key_len EINVAL for inline-crypto length {invalid_len}"
+            );
+            let key = vec![0xab; invalid_len];
+            assert_eq!(
+                service.add_wrapping_key(&key, 0),
+                Err(errno!(EINVAL)),
+                "expected EINVAL for inline-crypto wrapped key length {invalid_len}"
+            );
+        }
+        assert_eq!(mock.derive_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), 0);
+
+        // Typical and boundary hardware-wrapped key sizes (including 68B, 96B, and max 4096B)
+        // succeed when the device derives a valid 32-byte raw secret.
+        let valid_lens = [FSCRYPT_MIN_KEY_SIZE, 32, 64, 68, 96, MAX_INLINE_CRYPTO_WRAPPED_KEY_SIZE];
+        for (i, len) in valid_lens.into_iter().enumerate() {
+            assert_eq!(service.validate_raw_key_len(len), Ok(()));
+            let key = make_unique_key(i as u64 + 10, len);
+            let key_id = service
+                .add_wrapping_key(&key, 0)
+                .expect("valid inline-crypto wrapped key should succeed");
+            assert!(service.contains_key(key_id));
+        }
+        assert_eq!(mock.derive_calls.load(Ordering::SeqCst), valid_lens.len());
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), valid_lens.len());
+
+        drop(service);
+        mock.thread.join().unwrap();
+    }
+
+    #[test]
+    fn test_add_wrapping_key_inline_crypto_derived_secret_bounds() {
+        for bad_secret_len in [0, FSCRYPT_MIN_KEY_SIZE - 1, FSCRYPT_MAX_RAW_KEY_SIZE + 1] {
+            let mock = MockInlineCryptoServer::spawn(move |_| vec![0xee; bad_secret_len]);
+
+            let service = CryptService::new(&[0; 32], &[1; 32], Some(mock.proxy));
+            assert_eq!(
+                service.add_wrapping_key(&[0xaa; 32], 0),
+                Err(errno!(EIO)),
+                "expected EIO for invalid derived secret length {bad_secret_len}"
+            );
+            assert_eq!(mock.derive_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(mock.program_calls.load(Ordering::SeqCst), 0);
+            assert!(service.inner.lock().user_keys.is_empty());
+
+            drop(service);
+            mock.thread.join().unwrap();
+        }
+
+        for (i, valid_secret_len) in
+            [FSCRYPT_MIN_KEY_SIZE, FSCRYPT_MAX_RAW_KEY_SIZE].into_iter().enumerate()
+        {
+            let derived_secret = make_unique_key(i as u64 + 20, valid_secret_len);
+            let expected_key_id = derive_lblk32_wrapping_key_id(&derived_secret);
+            let mock = MockInlineCryptoServer::spawn(move |_| derived_secret.clone());
+
+            let service = CryptService::new(&[0; 32], &[1; 32], Some(mock.proxy));
+            assert_eq!(
+                service.add_wrapping_key(&[0xaa; 32], 1000),
+                Ok(expected_key_id),
+                "expected valid derived secret length {valid_secret_len} to succeed"
+            );
+            assert_eq!(mock.derive_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(mock.program_calls.load(Ordering::SeqCst), 1);
+            assert!(service.contains_key(expected_key_id));
+            assert_eq!(service.get_users_for_key(expected_key_id), Some(vec![1000]));
+
+            drop(service);
+            mock.thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_add_wrapping_key_inline_crypto_derive_raw_secret_error_does_not_program_key() {
+        let derived_secret = [0x55u8; 32];
+        let expected_key_id = derive_lblk32_wrapping_key_id(&derived_secret);
+        let mock = MockInlineCryptoServer::spawn(move |_| derived_secret.to_vec());
+        mock.derive_raw_secret_status.store(zx::Status::NO_RESOURCES.into_raw(), Ordering::SeqCst);
+
+        let service = CryptService::new(&[0; 32], &[1; 32], Some(mock.proxy));
+        let wrapped_key = make_unique_key(8, 68);
+
+        assert_eq!(
+            service.add_wrapping_key(&wrapped_key, 1000),
+            Err(errno!(ENOMEM)),
+            "derive_raw_secret ZX_ERR_NO_RESOURCES must map to ENOMEM"
+        );
+        assert_eq!(mock.derive_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), 0);
+        assert!(service.inner.lock().user_keys.is_empty());
+
+        mock.derive_raw_secret_status.store(zx::Status::INVALID_ARGS.into_raw(), Ordering::SeqCst);
+        assert_eq!(
+            service.add_wrapping_key(&wrapped_key, 1000),
+            Err(errno!(EINVAL)),
+            "derive_raw_secret ZX_ERR_INVALID_ARGS must map to EINVAL"
+        );
+        assert_eq!(mock.derive_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), 0);
+        assert!(service.inner.lock().user_keys.is_empty());
+
+        // Once derive_raw_secret succeeds, the same key can be added normally.
+        mock.derive_raw_secret_status.store(0, Ordering::SeqCst);
+        assert_eq!(service.add_wrapping_key(&wrapped_key, 1000), Ok(expected_key_id));
+        assert_eq!(mock.derive_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), 1);
+        assert!(service.contains_key(expected_key_id));
+        assert_eq!(service.get_users_for_key(expected_key_id), Some(vec![1000]));
+
+        drop(service);
+        mock.thread.join().unwrap();
+    }
+
+    #[test]
+    fn test_add_wrapping_key_inline_crypto_program_key_error_does_not_retain_key() {
+        let derived_secret = [0x44u8; 32];
+        let expected_key_id = derive_lblk32_wrapping_key_id(&derived_secret);
+        let mock = MockInlineCryptoServer::spawn(move |_| derived_secret.to_vec());
+        mock.program_key_status.store(zx::Status::NO_RESOURCES.into_raw(), Ordering::SeqCst);
+
+        let service = CryptService::new(&[0; 32], &[1; 32], Some(mock.proxy));
+        let wrapped_key = make_unique_key(7, 68);
+
+        assert_eq!(
+            service.add_wrapping_key(&wrapped_key, 1000),
+            Err(errno!(ENOMEM)),
+            "program_key ZX_ERR_NO_RESOURCES must map to ENOMEM"
+        );
+        assert_eq!(mock.derive_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), 1);
+        assert!(!service.contains_key(expected_key_id));
+        assert_eq!(service.get_users_for_key(expected_key_id), None);
+        assert!(!service.inner.lock().user_keys.contains_key(&expected_key_id));
+
+        mock.program_key_status.store(zx::Status::INVALID_ARGS.into_raw(), Ordering::SeqCst);
+        assert_eq!(
+            service.add_wrapping_key(&wrapped_key, 1000),
+            Err(errno!(EINVAL)),
+            "program_key ZX_ERR_INVALID_ARGS must map to EINVAL"
+        );
+        assert!(!service.inner.lock().user_keys.contains_key(&expected_key_id));
+
+        // Once program_key succeeds, the same key can be added normally.
+        mock.program_key_status.store(0, Ordering::SeqCst);
+        assert_eq!(service.add_wrapping_key(&wrapped_key, 1000), Ok(expected_key_id));
+        assert!(service.contains_key(expected_key_id));
+        assert_eq!(service.get_users_for_key(expected_key_id), Some(vec![1000]));
+
+        drop(service);
+        mock.thread.join().unwrap();
+    }
+
+    #[test]
+    fn test_add_wrapping_key_inline_crypto_readd_reuses_existing_slot() {
+        let mock = MockInlineCryptoServer::spawn(|wrapped_key| wrapped_key[..32].to_vec());
+
+        let service = CryptService::new(&[0; 32], &[1; 32], Some(mock.proxy));
+        let key0 = make_unique_key(0, 68);
+        let key0_id = service.add_wrapping_key(&key0, 0).expect("first inline key add");
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), 1);
+
+        // Idempotent re-add by same UID and sharing by another UID reuse the programmed slot.
+        assert_eq!(service.add_wrapping_key(&key0, 0), Ok(key0_id));
+        assert_eq!(service.add_wrapping_key(&key0, 1), Ok(key0_id));
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(service.get_users_for_key(key0_id), Some(vec![0, 1]));
+
+        drop(service);
+        mock.thread.join().unwrap();
+    }
+
+    #[test]
+    fn test_inline_crypto_concurrent_add_wrapping_key_programs_once() {
+        // Two concurrent `add_wrapping_key` calls for the same key must invoke `program_key`
+        // only once.
+        let mock = MockInlineCryptoServer::spawn(|wrapped_key| wrapped_key[..32].to_vec());
+        mock.derive_rendezvous.store(2, Ordering::SeqCst);
+
+        let service = Arc::new(CryptService::new(&[0; 32], &[1; 32], Some(mock.proxy)));
+        let shared_key = Arc::new(make_unique_key(42, 68));
+
+        let s1 = Arc::clone(&service);
+        let k1 = Arc::clone(&shared_key);
+        let t1 = std::thread::spawn(move || s1.add_wrapping_key(&k1, 10));
+
+        let s2 = Arc::clone(&service);
+        let k2 = Arc::clone(&shared_key);
+        let t2 = std::thread::spawn(move || s2.add_wrapping_key(&k2, 20));
+
+        let id1 = t1.join().unwrap().expect("thread 1 add_wrapping_key failed");
+        let id2 = t2.join().unwrap().expect("thread 2 add_wrapping_key failed");
+        assert_eq!(id1, id2);
+        assert_eq!(mock.derive_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), 1);
+        let mut users = service.get_users_for_key(id1).unwrap();
+        users.sort_unstable();
+        assert_eq!(users, vec![10, 20]);
+
+        drop(service);
+        mock.thread.join().unwrap();
+    }
+
+    #[test]
+    fn test_forgetting_volume_key_revokes_fscrypt_usage_but_keeps_volume_alive() {
+        let metadata_key = [0x11u8; 32];
+        let data_key = [0x22u8; 32];
+        let metadata_key_id = derive_lblk32_wrapping_key_id(&metadata_key);
+        let data_key_id = derive_lblk32_wrapping_key_id(&data_key);
+        let mock = MockInlineCryptoServer::spawn(move |wrapped_key| {
+            if wrapped_key[0] == 0x88 { metadata_key.to_vec() } else { data_key.to_vec() }
+        });
+
+        let service = CryptService::new(&metadata_key, &data_key, Some(mock.proxy));
+        service.set_uuid(TEST_UUID);
+
+        // Before any user adds a key, volume keys are not exposed as active fscrypt user keys,
+        // forgetting an unattached volume key returns ENOKEY, and Fxfs volume ops work normally.
+        assert!(service.inner.lock().user_keys.is_empty());
+        for volume_key_id in [metadata_key_id, data_key_id] {
+            assert!(!service.contains_key(volume_key_id));
+            assert_eq!(service.get_users_for_key(volume_key_id), None);
+            assert_eq!(service.forget_wrapping_key(volume_key_id, 1000), Err(errno!(ENOKEY)));
+            assert_eq!(
+                service
+                    .create_key_with_id(
+                        0,
+                        volume_key_id,
+                        ObjectType::File,
+                        fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+                    )
+                    .unwrap_err(),
+                zx::Status::UNAVAILABLE
+            );
+        }
+        let (vol_meta_key, vol_meta_unwrapped) = service
+            .create_key(0, ffxfs::KeyPurpose::Metadata)
+            .expect("volume metadata create_key failed");
+        let (vol_meta_check, _) = service
+            .unwrap_key(&WrappedKey::Fxfs(vol_meta_key.clone().into()), 0)
+            .expect("volume metadata unwrap_key failed");
+        assert_eq!(*vol_meta_check, *vol_meta_unwrapped);
+        let (vol_fxfs_key, vol_unwrapped) =
+            service.create_key(0, ffxfs::KeyPurpose::Data).expect("volume create_key failed");
+        let (vol_unwrapped_check, _) = service
+            .unwrap_key(&WrappedKey::Fxfs(vol_fxfs_key.clone().into()), 0)
+            .expect("volume unwrap_key failed");
+        assert_eq!(*vol_unwrapped_check, *vol_unwrapped);
+
+        // Adding colliding user keys for both `data_key` (two UIDs) and `metadata_key` enables
+        // fscrypt use.
+        let data_wrapped_key = [0x99u8; 68];
+        let meta_wrapped_key = [0x88u8; 68];
+        assert_eq!(service.add_wrapping_key(&data_wrapped_key, 1000), Ok(data_key_id));
+        assert_eq!(service.add_wrapping_key(&data_wrapped_key, 2000), Ok(data_key_id));
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), 1);
+        assert!(service.contains_key(data_key_id));
+        assert_eq!(service.get_users_for_key(data_key_id), Some(vec![1000, 2000]));
+        assert!(service.inner.lock().user_keys.get(&data_key_id).unwrap().key_token.is_some());
+
+        assert_eq!(service.add_wrapping_key(&meta_wrapped_key, 1000), Ok(metadata_key_id));
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), 2);
+        assert!(service.contains_key(metadata_key_id));
+        let (meta_file_key, _, meta_token) = service
+            .create_key_with_id(
+                0,
+                metadata_key_id,
+                ObjectType::File,
+                fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+            )
+            .expect("create lblk32 file key with colliding metadata_key failed");
+        assert!(meta_token.is_some());
+
+        let (file32_key, _, token32) = service
+            .create_key_with_id(
+                0,
+                data_key_id,
+                ObjectType::File,
+                fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+            )
+            .expect("create lblk32 file key failed");
+        assert!(token32.is_some());
+        let (file64_key, _, token64) = service
+            .create_key_with_id(
+                0,
+                data_key_id,
+                ObjectType::File,
+                fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64,
+            )
+            .expect("create lblk64 file key failed");
+        assert!(token64.is_some());
+        let (dir32_key, _, _) = service
+            .create_key_with_id(
+                0,
+                data_key_id,
+                ObjectType::Directory,
+                fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+            )
+            .expect("create lblk32 dir key failed");
+        let (dir64_key, _, _) = service
+            .create_key_with_id(
+                0,
+                data_key_id,
+                ObjectType::Directory,
+                fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_64,
+            )
+            .expect("create lblk64 dir key failed");
+
+        // When one UID forgets a shared colliding volume key, `key_token` and fscrypt operations
+        // remain active while the other UID is still attached.
+        service.forget_wrapping_key(data_key_id, 1000).expect("forget colliding key for uid 1000");
+        assert!(service.contains_key(data_key_id));
+        assert_eq!(service.get_users_for_key(data_key_id), Some(vec![2000]));
+        assert!(service.inner.lock().user_keys.get(&data_key_id).unwrap().key_token.is_some());
+        let (_, _, still_active_token) = service
+            .create_key_with_id(
+                0,
+                data_key_id,
+                ObjectType::File,
+                fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+            )
+            .expect("fscrypt create_key_with_id must stay active while uid 2000 remains");
+        assert!(still_active_token.is_some());
+        let (_, unwrapped_token) = service
+            .unwrap_key(&file32_key.clone().into(), 0)
+            .expect("fscrypt unwrap_key must stay active while uid 2000 remains");
+        assert!(unwrapped_token.is_some());
+
+        // Forgetting the last UID removes the user-key entry and revokes all fscrypt operations,
+        // while keeping the underlying volume keys intact for `create_key` / Fxfs `unwrap_key`.
+        service.forget_wrapping_key(data_key_id, 2000).expect("forget colliding key for uid 2000");
+        service
+            .forget_wrapping_key(metadata_key_id, 1000)
+            .expect("forget colliding metadata_key for uid 1000");
+        for volume_key_id in [metadata_key_id, data_key_id] {
+            assert!(!service.contains_key(volume_key_id));
+            assert_eq!(service.get_users_for_key(volume_key_id), None);
+            assert!(!service.inner.lock().user_keys.contains_key(&volume_key_id));
+            assert_eq!(
+                service
+                    .create_key_with_id(
+                        0,
+                        volume_key_id,
+                        ObjectType::File,
+                        fidl_fuchsia_io::FscryptPolicyFlags::empty(),
+                    )
+                    .unwrap_err(),
+                zx::Status::UNAVAILABLE
+            );
+            assert_eq!(
+                service
+                    .create_key_with_id(
+                        0,
+                        volume_key_id,
+                        ObjectType::Directory,
+                        fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+                    )
+                    .unwrap_err(),
+                zx::Status::UNAVAILABLE
+            );
+        }
+        for fscrypt_key in
+            [meta_file_key, file32_key.clone(), file64_key, dir32_key.clone(), dir64_key]
+        {
+            assert_eq!(
+                service.unwrap_key(&fscrypt_key.into(), 0).unwrap_err(),
+                zx::Status::UNAVAILABLE
+            );
+        }
+
+        // Volume keys remain functional for Fxfs volume operations.
+        let (vol_meta_after, _) = service
+            .unwrap_key(&WrappedKey::Fxfs(vol_meta_key.into()), 0)
+            .expect("volume metadata unwrap_key must still succeed after forget");
+        assert_eq!(*vol_meta_after, *vol_meta_unwrapped);
+        let (vol_unwrapped_after, _) = service
+            .unwrap_key(&WrappedKey::Fxfs(vol_fxfs_key.into()), 0)
+            .expect("volume unwrap_key must still succeed after forget");
+        assert_eq!(*vol_unwrapped_after, *vol_unwrapped);
+        let (new_vol_key, new_vol_unwrapped) = service
+            .create_key(1, ffxfs::KeyPurpose::Data)
+            .expect("volume create_key must still succeed after forget");
+        let (new_vol_check, _) = service
+            .unwrap_key(&WrappedKey::Fxfs(new_vol_key.into()), 1)
+            .expect("unwrap of newly created volume key failed");
+        assert_eq!(*new_vol_check, *new_vol_unwrapped);
+
+        // Re-adding a colliding volume key after forgetting it calls `program_key` again and
+        // restores fscrypt usage.
+        assert_eq!(service.add_wrapping_key(&data_wrapped_key, 1000), Ok(data_key_id));
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), 3);
+        assert!(service.contains_key(data_key_id));
+        assert_eq!(service.get_users_for_key(data_key_id), Some(vec![1000]));
+        let (_, _, restored_token) = service
+            .create_key_with_id(
+                0,
+                data_key_id,
+                ObjectType::File,
+                fidl_fuchsia_io::FscryptPolicyFlags::IV_INO_LBLK_32,
+            )
+            .expect("fscrypt create_key_with_id must succeed after re-adding colliding volume key");
+        assert!(restored_token.is_some());
+        let (_, restored_unwrap_token) = service
+            .unwrap_key(&file32_key.into(), 0)
+            .expect("fscrypt file unwrap_key must succeed after re-add");
+        assert!(restored_unwrap_token.is_some());
+        service
+            .unwrap_key(&dir32_key.into(), 0)
+            .expect("fscrypt dir unwrap_key must succeed after re-add");
+
+        drop(service);
+        mock.thread.join().unwrap();
     }
 }
