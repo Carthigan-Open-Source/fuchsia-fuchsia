@@ -18,6 +18,7 @@ use fxfs_crypto::{Crypt, EncryptionKey, FxfsKey, KeyPurpose, UnwrappedKey, Wrapp
 use hkdf::Hkdf;
 use linux_uapi::{FSCRYPT_KEY_IDENTIFIER_SIZE, FSCRYPT_MAX_KEY_SIZE};
 use starnix_uapi::errors::{Errno, errno, error, from_status_like_fdio};
+use std::collections::BTreeSet;
 use std::collections::hash_map::{Entry, HashMap};
 use std::ops::RangeInclusive;
 use std::sync::OnceLock;
@@ -44,6 +45,18 @@ const FSCRYPT_MAX_RAW_KEY_SIZE: usize = FSCRYPT_MAX_KEY_SIZE as usize;
 /// can exceed `FSCRYPT_MAX_KEY_SIZE`, while remaining well below FIDL channel message limits; only
 /// the derived raw secret (bounded by `FSCRYPT_MAX_KEY_SIZE`) is retained in memory.
 const MAX_INLINE_CRYPTO_WRAPPED_KEY_SIZE: usize = 4096;
+
+/// Maximum number of wrapping keys retained per UID, matching Linux's default
+/// `kernel.keys.maxkeys` keyring quota (`keyrings(7)`).
+const MAX_KEYS_PER_UID: usize = 200;
+
+/// Maximum number of distinct UIDs that may reference a single wrapping key.
+const MAX_USERS_PER_KEY: usize = 1024;
+
+/// Maximum number of distinct user-added wrapping keys retained before non-root (`uid != 0`)
+/// additions of new keys are rejected with `EDQUOT`. Root (`uid == 0`) is exempt from this
+/// global limit (while still subject to `MAX_KEYS_PER_UID`).
+const MAX_TOTAL_USER_KEYS: usize = 4096;
 
 /// An fscrypt wrapping key id.
 pub type EncryptionKeyId = [u8; FSCRYPT_KEY_IDENTIFIER_SIZE as usize];
@@ -76,37 +89,73 @@ impl FscryptMode {
 }
 
 struct KeyInfo {
-    users: Vec<u32>,
+    users: BTreeSet<u32>,
     key: Box<[u8]>,
     key_token: Option<zx::EventPair>,
 }
 
+impl KeyInfo {
+    fn try_attach_user(
+        &mut self,
+        uid: u32,
+        uid_key_counts: &mut HashMap<u32, usize>,
+    ) -> Result<(), Errno> {
+        if self.users.contains(&uid) {
+            return Ok(());
+        }
+        if self.users.len() >= MAX_USERS_PER_KEY
+            || uid_key_counts.get(&uid).copied().unwrap_or(0) >= MAX_KEYS_PER_UID
+        {
+            return error!(EDQUOT);
+        }
+        self.users.insert(uid);
+        *uid_key_counts.entry(uid).or_insert(0) += 1;
+        Ok(())
+    }
+}
+
 struct CryptServiceInner {
     user_keys: HashMap<EncryptionKeyId, KeyInfo>,
+    uid_key_counts: HashMap<u32, usize>,
 }
 
 impl CryptServiceInner {
+    fn check_new_key_quota(&self, uid: u32) -> Result<(), Errno> {
+        if (uid != 0 && self.user_keys.len() >= MAX_TOTAL_USER_KEYS)
+            || self.uid_key_counts.get(&uid).copied().unwrap_or(0) >= MAX_KEYS_PER_UID
+        {
+            return error!(EDQUOT);
+        }
+        Ok(())
+    }
+
+    fn insert_new_key(
+        &mut self,
+        key_identifier: EncryptionKeyId,
+        uid: u32,
+        key: Box<[u8]>,
+        key_token: Option<zx::EventPair>,
+    ) -> EncryptionKeyId {
+        let prev = self
+            .user_keys
+            .insert(key_identifier, KeyInfo { users: BTreeSet::from([uid]), key, key_token });
+        debug_assert!(prev.is_none());
+        *self.uid_key_counts.entry(uid).or_insert(0) += 1;
+        key_identifier
+    }
+
     fn insert_or_attach_key(
         &mut self,
         key_identifier: EncryptionKeyId,
         uid: u32,
         make_key: impl FnOnce() -> Box<[u8]>,
-        key_token: Option<zx::EventPair>,
-    ) -> EncryptionKeyId {
-        match self.user_keys.entry(key_identifier) {
-            Entry::Occupied(mut e) => {
-                debug_assert!(key_token.is_none());
-                let info = e.get_mut();
-                if !info.users.contains(&uid) {
-                    info.users.push(uid);
-                }
-                key_identifier
-            }
-            Entry::Vacant(vacant) => {
-                vacant.insert(KeyInfo { users: vec![uid], key: make_key(), key_token });
-                key_identifier
-            }
+    ) -> Result<EncryptionKeyId, Errno> {
+        if let Some(info) = self.user_keys.get_mut(&key_identifier) {
+            info.try_attach_user(uid, &mut self.uid_key_counts)?;
+            return Ok(key_identifier);
         }
+        self.check_new_key_quota(uid)?;
+        Ok(self.insert_new_key(key_identifier, uid, make_key(), None))
     }
 
     fn forget_key_for_uid(
@@ -117,17 +166,28 @@ impl CryptServiceInner {
         match self.user_keys.entry(wrapping_key_id) {
             Entry::Occupied(mut e) => {
                 let info = e.get_mut();
-                let Some(index) = info.users.iter().position(|x| *x == uid) else {
+                if !info.users.remove(&uid) {
                     return error!(ENOKEY);
-                };
-                info.users.remove(index);
+                }
                 if info.users.is_empty() {
                     e.remove();
                 }
-                Ok(())
             }
-            Entry::Vacant(_) => error!(ENOKEY),
+            Entry::Vacant(_) => {
+                return error!(ENOKEY);
+            }
         }
+        if let Entry::Occupied(mut count_entry) = self.uid_key_counts.entry(uid) {
+            let count = count_entry.get_mut();
+            debug_assert!(*count >= 1);
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                count_entry.remove();
+            }
+        } else {
+            debug_assert!(false, "missing uid_key_counts entry for uid {uid}");
+        }
+        Ok(())
     }
 }
 
@@ -152,7 +212,10 @@ impl CryptService {
         Self {
             metadata_key: (metadata_wrapping_key_id, raw_metadata_key.into()),
             data_key: (data_wrapping_key_id, raw_data_key.into()),
-            inner: Mutex::new(CryptServiceInner { user_keys: HashMap::new() }),
+            inner: Mutex::new(CryptServiceInner {
+                user_keys: HashMap::new(),
+                uid_key_counts: HashMap::new(),
+            }),
             inline_crypto_proxy,
             uuid: OnceLock::new(),
         }
@@ -194,7 +257,7 @@ impl CryptService {
 
     /// Returns the users registered for `key`.
     pub fn get_users_for_key(&self, key: EncryptionKeyId) -> Option<Vec<u32>> {
-        self.inner.lock().user_keys.get(&key).map(|x| x.users.clone())
+        self.inner.lock().user_keys.get(&key).map(|x| x.users.iter().copied().collect())
     }
 
     fn add_software_wrapping_key(
@@ -204,7 +267,7 @@ impl CryptService {
     ) -> Result<EncryptionKeyId, Errno> {
         let key_identifier = derive_lblk32_wrapping_key_id(raw_key);
         let mut inner = self.inner.lock();
-        Ok(inner.insert_or_attach_key(key_identifier, uid, || Box::from(raw_key), None))
+        inner.insert_or_attach_key(key_identifier, uid, || Box::from(raw_key))
     }
 
     /// Adds the specified wrapping key for user `uid`.
@@ -225,22 +288,24 @@ impl CryptService {
             return error!(EIO);
         }
         let key_identifier = derive_lblk32_wrapping_key_id(&derived_secret);
-        let mut inner = self.inner.lock();
+        let mut inner_guard = self.inner.lock();
+        let inner = &mut *inner_guard;
         if let Some(info) = inner.user_keys.get_mut(&key_identifier) {
             debug_assert!(info.key_token.is_some());
-            if !info.users.contains(&uid) {
-                info.users.push(uid);
-            }
+            info.try_attach_user(uid, &mut inner.uid_key_counts)?;
             return Ok(key_identifier);
         }
+        // Check quotas before programming a hardware keyslot so quota failures do not
+        // invoke `program_key`.
+        inner.check_new_key_quota(uid)?;
         let key_token = map_inline_crypto_result(
             "program_key",
             proxy.program_key(raw_key, DATA_UNIT_SIZE, zx::MonotonicInstant::INFINITE),
         )?;
-        Ok(inner.insert_or_attach_key(
+        Ok(inner.insert_new_key(
             key_identifier,
             uid,
-            || derived_secret.into_boxed_slice(),
+            derived_secret.into_boxed_slice(),
             Some(key_token),
         ))
     }
@@ -665,7 +730,10 @@ mod tests {
 
         {
             let inner = service.inner.lock();
-            assert_eq!(inner.user_keys.get(&wrapping_key_id).unwrap().users, [0, 1]);
+            assert_eq!(
+                inner.user_keys.get(&wrapping_key_id).unwrap().users,
+                BTreeSet::from([0, 1])
+            );
         }
         assert_eq!(service.get_users_for_key(wrapping_key_id).unwrap(), [0, 1]);
 
@@ -1418,7 +1486,11 @@ mod tests {
                 "expected EINVAL for software key length {invalid_len}"
             );
         }
-        assert!(service.inner.lock().user_keys.is_empty());
+        {
+            let inner = service.inner.lock();
+            assert!(inner.user_keys.is_empty());
+            assert!(inner.uid_key_counts.is_empty());
+        }
 
         // Boundary lengths (16, 32, 64) must all succeed in software mode.
         for (i, valid_len) in
@@ -1431,7 +1503,11 @@ mod tests {
                 .expect("valid software key length should succeed");
             assert!(service.contains_key(key_id));
         }
-        assert_eq!(service.inner.lock().user_keys.len(), 3);
+        {
+            let inner = service.inner.lock();
+            assert_eq!(inner.user_keys.len(), 3);
+            assert_eq!(inner.uid_key_counts.get(&1000), Some(&3));
+        }
     }
 
     #[test]
@@ -1488,6 +1564,10 @@ mod tests {
         }
         assert_eq!(mock.derive_calls.load(Ordering::SeqCst), valid_lens.len());
         assert_eq!(mock.program_calls.load(Ordering::SeqCst), valid_lens.len());
+        {
+            let inner = service.inner.lock();
+            assert_eq!(inner.uid_key_counts.get(&0), Some(&valid_lens.len()));
+        }
 
         drop(service);
         mock.thread.join().unwrap();
@@ -1506,7 +1586,11 @@ mod tests {
             );
             assert_eq!(mock.derive_calls.load(Ordering::SeqCst), 1);
             assert_eq!(mock.program_calls.load(Ordering::SeqCst), 0);
-            assert!(service.inner.lock().user_keys.is_empty());
+            {
+                let inner = service.inner.lock();
+                assert!(inner.user_keys.is_empty());
+                assert!(inner.uid_key_counts.is_empty());
+            }
 
             drop(service);
             mock.thread.join().unwrap();
@@ -1595,7 +1679,11 @@ mod tests {
         assert_eq!(mock.program_calls.load(Ordering::SeqCst), 1);
         assert!(!service.contains_key(expected_key_id));
         assert_eq!(service.get_users_for_key(expected_key_id), None);
-        assert!(!service.inner.lock().user_keys.contains_key(&expected_key_id));
+        {
+            let inner = service.inner.lock();
+            assert!(!inner.user_keys.contains_key(&expected_key_id));
+            assert!(inner.uid_key_counts.is_empty());
+        }
 
         mock.program_key_status.store(zx::Status::INVALID_ARGS.into_raw(), Ordering::SeqCst);
         assert_eq!(
@@ -1603,20 +1691,145 @@ mod tests {
             Err(errno!(EINVAL)),
             "program_key ZX_ERR_INVALID_ARGS must map to EINVAL"
         );
-        assert!(!service.inner.lock().user_keys.contains_key(&expected_key_id));
+        {
+            let inner = service.inner.lock();
+            assert!(!inner.user_keys.contains_key(&expected_key_id));
+            assert!(inner.uid_key_counts.is_empty());
+        }
 
         // Once program_key succeeds, the same key can be added normally.
         mock.program_key_status.store(0, Ordering::SeqCst);
         assert_eq!(service.add_wrapping_key(&wrapped_key, 1000), Ok(expected_key_id));
         assert!(service.contains_key(expected_key_id));
         assert_eq!(service.get_users_for_key(expected_key_id), Some(vec![1000]));
+        {
+            let inner = service.inner.lock();
+            assert_eq!(inner.user_keys.len(), 1);
+            assert_eq!(inner.uid_key_counts.get(&1000), Some(&1));
+        }
 
         drop(service);
         mock.thread.join().unwrap();
     }
 
     #[test]
-    fn test_add_wrapping_key_inline_crypto_readd_reuses_existing_slot() {
+    fn test_per_uid_key_count_quota_and_reclamation() {
+        let service = CryptService::new(&[0; 32], &[1; 32], None);
+        let uid_a = 1000;
+        let uid_b = 1001;
+
+        // Even max-sized (64-byte) keys can fill up to MAX_KEYS_PER_UID (200).
+        let mut key_ids = Vec::with_capacity(MAX_KEYS_PER_UID);
+        for i in 0..MAX_KEYS_PER_UID {
+            let key = make_unique_key(i as u64, FSCRYPT_MAX_RAW_KEY_SIZE);
+            let key_id = service
+                .add_wrapping_key(&key, uid_a)
+                .expect("adding key within per-UID count quota should succeed");
+            key_ids.push(key_id);
+        }
+
+        // Next distinct key for uid_a must fail with EDQUOT.
+        let extra_key = make_unique_key(MAX_KEYS_PER_UID as u64, FSCRYPT_MIN_KEY_SIZE);
+        assert_eq!(service.add_wrapping_key(&extra_key, uid_a), Err(errno!(EDQUOT)));
+
+        // Re-adding an existing key for uid_a succeeds idempotently even at full quota.
+        let first_key = make_unique_key(0, FSCRYPT_MAX_RAW_KEY_SIZE);
+        assert_eq!(service.add_wrapping_key(&first_key, uid_a), Ok(key_ids[0]));
+        {
+            let inner = service.inner.lock();
+            assert_eq!(inner.uid_key_counts.get(&uid_a), Some(&MAX_KEYS_PER_UID));
+        }
+
+        // Distinct UID quota is isolated from uid_a.
+        let uid_b_key = make_unique_key(10_000, FSCRYPT_MIN_KEY_SIZE);
+        let uid_b_key_id = service
+            .add_wrapping_key(&uid_b_key, uid_b)
+            .expect("distinct UID must not be blocked by uid_a quota");
+        assert_eq!(
+            service.add_wrapping_key(&first_key, uid_b),
+            Ok(key_ids[0]),
+            "distinct UID can also reference a key already held by uid_a"
+        );
+
+        // Forgetting one key for uid_a reclaims its slot so a new key can be added.
+        service.forget_wrapping_key(key_ids[0], uid_a).expect("forget key for uid_a");
+        {
+            let inner = service.inner.lock();
+            assert_eq!(inner.uid_key_counts.get(&uid_a), Some(&(MAX_KEYS_PER_UID - 1)));
+        }
+        let extra_key_id = service
+            .add_wrapping_key(&extra_key, uid_a)
+            .expect("adding key after reclaiming quota should succeed");
+        let another_key = make_unique_key(MAX_KEYS_PER_UID as u64 + 1, FSCRYPT_MIN_KEY_SIZE);
+        assert_eq!(service.add_wrapping_key(&another_key, uid_a), Err(errno!(EDQUOT)));
+
+        // Forgetting all keys for uid_a removes uid_a's usage tracking entry completely.
+        for key_id in key_ids.into_iter().skip(1).chain(std::iter::once(extra_key_id)) {
+            service.forget_wrapping_key(key_id, uid_a).expect("forget remaining key for uid_a");
+        }
+        {
+            let inner = service.inner.lock();
+            assert!(!inner.uid_key_counts.contains_key(&uid_a));
+            assert_eq!(inner.uid_key_counts.get(&uid_b), Some(&2));
+            assert_eq!(inner.user_keys.len(), 2);
+            assert!(inner.user_keys.contains_key(&uid_b_key_id));
+        }
+    }
+
+    #[test]
+    fn test_shared_key_quota_and_max_users_per_key() {
+        let service = CryptService::new(&[0; 32], &[1; 32], None);
+        let shared_key = [0x33u8; 32];
+
+        let expected_id =
+            service.add_wrapping_key(&shared_key, 0).expect("add shared key for uid 0");
+        for uid in 1..MAX_USERS_PER_KEY as u32 {
+            let id = service
+                .add_wrapping_key(&shared_key, uid)
+                .expect("adding shared key within MAX_USERS_PER_KEY should succeed");
+            assert_eq!(id, expected_id);
+        }
+
+        // Re-adding for an already-attached UID succeeds idempotently without duplicating users.
+        assert_eq!(service.add_wrapping_key(&shared_key, 0), Ok(expected_id));
+        {
+            let inner = service.inner.lock();
+            assert_eq!(inner.user_keys.len(), 1);
+            assert_eq!(inner.user_keys.get(&expected_id).unwrap().users.len(), MAX_USERS_PER_KEY);
+            assert_eq!(inner.uid_key_counts.get(&0), Some(&1));
+        }
+
+        // Next distinct UID exceeds MAX_USERS_PER_KEY and fails with EDQUOT without charging quota.
+        let overflow_uid = MAX_USERS_PER_KEY as u32;
+        assert_eq!(service.add_wrapping_key(&shared_key, overflow_uid), Err(errno!(EDQUOT)));
+        {
+            let inner = service.inner.lock();
+            assert!(!inner.uid_key_counts.contains_key(&overflow_uid));
+        }
+
+        // Forgetting for uid 0 frees a user slot and cleans up uid 0's usage entry.
+        service.forget_wrapping_key(expected_id, 0).expect("forget shared key for uid 0");
+        {
+            let inner = service.inner.lock();
+            assert!(!inner.uid_key_counts.contains_key(&0));
+            assert_eq!(inner.user_keys.len(), 1);
+        }
+        assert_eq!(service.add_wrapping_key(&shared_key, overflow_uid), Ok(expected_id));
+
+        // Forgetting for all remaining users removes the key and clears all usage entries.
+        for uid in 1..=overflow_uid {
+            service.forget_wrapping_key(expected_id, uid).expect("forget shared key");
+        }
+        assert!(!service.contains_key(expected_id));
+        {
+            let inner = service.inner.lock();
+            assert!(inner.user_keys.is_empty());
+            assert!(inner.uid_key_counts.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_inline_crypto_quota_and_readd_avoid_extra_program_key() {
         let mock = MockInlineCryptoServer::spawn(|wrapped_key| wrapped_key[..32].to_vec());
 
         let service = CryptService::new(&[0; 32], &[1; 32], Some(mock.proxy));
@@ -1630,14 +1843,70 @@ mod tests {
         assert_eq!(mock.program_calls.load(Ordering::SeqCst), 1);
         assert_eq!(service.get_users_for_key(key0_id), Some(vec![0, 1]));
 
+        // Fill UID 0's key count quota (MAX_KEYS_PER_UID = 200).
+        for i in 1..MAX_KEYS_PER_UID {
+            let key = make_unique_key(i as u64, 68);
+            service.add_wrapping_key(&key, 0).expect("inline key within UID quota should succeed");
+        }
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), MAX_KEYS_PER_UID);
+
+        // Exceeding quota must return EDQUOT WITHOUT calling program_key.
+        let overflow_key = make_unique_key(MAX_KEYS_PER_UID as u64, 68);
+        assert_eq!(service.add_wrapping_key(&overflow_key, 0), Err(errno!(EDQUOT)));
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), MAX_KEYS_PER_UID);
+
+        // Fast-path EDQUOT: UID 0 at full quota fails with EDQUOT when attaching to an
+        // already-programmed key held by UID 1 without calling program_key or attaching UID 0.
+        let uid1_only_key = make_unique_key(MAX_KEYS_PER_UID as u64 + 1, 68);
+        let uid1_only_key_id = service
+            .add_wrapping_key(&uid1_only_key, 1)
+            .expect("UID 1 inline key add should succeed");
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), MAX_KEYS_PER_UID + 1);
+        assert_eq!(service.add_wrapping_key(&uid1_only_key, 0), Err(errno!(EDQUOT)));
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), MAX_KEYS_PER_UID + 1);
+        assert_eq!(service.get_users_for_key(uid1_only_key_id), Some(vec![1]));
+
+        // Re-adding an already-present key at full quota still succeeds without calling program_key.
+        assert_eq!(service.add_wrapping_key(&key0, 0), Ok(key0_id));
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), MAX_KEYS_PER_UID + 1);
+
+        // Fast-path MAX_USERS_PER_KEY: attaching up to MAX_USERS_PER_KEY distinct UIDs to an
+        // inline-crypto key reuses the programmed slot without extra `program_key` calls, and
+        // the next UID fails with EDQUOT without calling `program_key` or attaching.
+        let shared_inline_key = make_unique_key(MAX_KEYS_PER_UID as u64 + 2, 68);
+        let shared_inline_key_id = service
+            .add_wrapping_key(&shared_inline_key, 1)
+            .expect("initial shared inline key add should succeed");
+        let programs_after_shared_add = mock.program_calls.load(Ordering::SeqCst);
+        assert_eq!(programs_after_shared_add, MAX_KEYS_PER_UID + 2);
+        for uid in 2..=(MAX_USERS_PER_KEY as u32) {
+            assert_eq!(
+                service.add_wrapping_key(&shared_inline_key, uid),
+                Ok(shared_inline_key_id),
+                "attaching uid {uid} within MAX_USERS_PER_KEY must reuse programmed slot"
+            );
+        }
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), programs_after_shared_add);
+        let overflow_user = MAX_USERS_PER_KEY as u32 + 1;
+        assert_eq!(
+            service.add_wrapping_key(&shared_inline_key, overflow_user),
+            Err(errno!(EDQUOT))
+        );
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), programs_after_shared_add);
+        assert_eq!(
+            service.get_users_for_key(shared_inline_key_id).unwrap().len(),
+            MAX_USERS_PER_KEY
+        );
+        assert!(!service.inner.lock().uid_key_counts.contains_key(&overflow_user));
+
         drop(service);
         mock.thread.join().unwrap();
     }
 
     #[test]
     fn test_inline_crypto_concurrent_add_wrapping_key_programs_once() {
-        // Two concurrent `add_wrapping_key` calls for the same key must invoke `program_key`
-        // only once.
+        // 1. Two concurrent `add_wrapping_key` calls for the same key must invoke `program_key`
+        //    only once.
         let mock = MockInlineCryptoServer::spawn(|wrapped_key| wrapped_key[..32].to_vec());
         mock.derive_rendezvous.store(2, Ordering::SeqCst);
 
@@ -1657,9 +1926,44 @@ mod tests {
         assert_eq!(id1, id2);
         assert_eq!(mock.derive_calls.load(Ordering::SeqCst), 2);
         assert_eq!(mock.program_calls.load(Ordering::SeqCst), 1);
-        let mut users = service.get_users_for_key(id1).unwrap();
-        users.sort_unstable();
-        assert_eq!(users, vec![10, 20]);
+        assert_eq!(service.get_users_for_key(id1), Some(vec![10, 20]));
+
+        // 2. Two concurrent `add_wrapping_key` calls for distinct keys when only 1 quota slot
+        //    remains for a UID must program at most 1 hardware keyslot and return EDQUOT for the
+        //    other call.
+        mock.derive_rendezvous.store(1, Ordering::SeqCst);
+        let uid = 30;
+        for i in 0..(MAX_KEYS_PER_UID - 1) {
+            let key = make_unique_key(1000 + i as u64, 68);
+            service.add_wrapping_key(&key, uid).expect("fill up to MAX_KEYS_PER_UID - 1");
+        }
+        let programmed_before = mock.program_calls.load(Ordering::SeqCst);
+
+        mock.derive_rendezvous.store(2, Ordering::SeqCst);
+        let s1 = Arc::clone(&service);
+        let t1 = std::thread::spawn(move || {
+            let key = make_unique_key(2001, 68);
+            s1.add_wrapping_key(&key, uid)
+        });
+        let s2 = Arc::clone(&service);
+        let t2 = std::thread::spawn(move || {
+            let key = make_unique_key(2002, 68);
+            s2.add_wrapping_key(&key, uid)
+        });
+
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        assert_eq!(
+            [r1.is_ok(), r2.is_ok()].into_iter().filter(|ok| *ok).count(),
+            1,
+            "exactly one concurrent add at quota boundary should succeed: r1={r1:?}, r2={r2:?}"
+        );
+        assert_eq!(
+            [r1, r2].into_iter().filter(|r| *r == Err(errno!(EDQUOT))).count(),
+            1,
+            "the losing concurrent add at quota boundary must fail with EDQUOT"
+        );
+        assert_eq!(mock.program_calls.load(Ordering::SeqCst), programmed_before + 1);
 
         drop(service);
         mock.thread.join().unwrap();
@@ -1775,7 +2079,13 @@ mod tests {
         service.forget_wrapping_key(data_key_id, 1000).expect("forget colliding key for uid 1000");
         assert!(service.contains_key(data_key_id));
         assert_eq!(service.get_users_for_key(data_key_id), Some(vec![2000]));
-        assert!(service.inner.lock().user_keys.get(&data_key_id).unwrap().key_token.is_some());
+        {
+            let inner = service.inner.lock();
+            assert!(inner.user_keys.get(&data_key_id).unwrap().key_token.is_some());
+            assert_eq!(inner.user_keys.len(), 2);
+            assert_eq!(inner.uid_key_counts.get(&1000), Some(&1));
+            assert_eq!(inner.uid_key_counts.get(&2000), Some(&1));
+        }
         let (_, _, still_active_token) = service
             .create_key_with_id(
                 0,
@@ -1796,10 +2106,14 @@ mod tests {
         service
             .forget_wrapping_key(metadata_key_id, 1000)
             .expect("forget colliding metadata_key for uid 1000");
+        {
+            let inner = service.inner.lock();
+            assert!(inner.user_keys.is_empty());
+            assert!(inner.uid_key_counts.is_empty());
+        }
         for volume_key_id in [metadata_key_id, data_key_id] {
             assert!(!service.contains_key(volume_key_id));
             assert_eq!(service.get_users_for_key(volume_key_id), None);
-            assert!(!service.inner.lock().user_keys.contains_key(&volume_key_id));
             assert_eq!(
                 service
                     .create_key_with_id(
@@ -1874,5 +2188,89 @@ mod tests {
 
         drop(service);
         mock.thread.join().unwrap();
+    }
+
+    #[test]
+    fn test_max_total_user_keys_bound() {
+        let volume_metadata_key = [0x11u8; 32];
+        let volume_data_key = [0x22u8; 32];
+        let service = CryptService::new(&volume_metadata_key, &volume_data_key, None);
+        let mut first_key_id = None;
+
+        // Saturate MAX_TOTAL_USER_KEYS with non-root UIDs (`uid >= 1`).
+        for i in 0..MAX_TOTAL_USER_KEYS {
+            let uid = (i / MAX_KEYS_PER_UID) as u32 + 1;
+            let key = make_unique_key(i as u64, FSCRYPT_MIN_KEY_SIZE);
+            let id = service
+                .add_wrapping_key(&key, uid)
+                .expect("adding key within MAX_TOTAL_USER_KEYS should succeed");
+            if first_key_id.is_none() {
+                first_key_id = Some(id);
+            }
+        }
+
+        // Even a brand-new non-root UID cannot exceed MAX_TOTAL_USER_KEYS.
+        let overflow_uid = (MAX_TOTAL_USER_KEYS / MAX_KEYS_PER_UID) as u32 + 10;
+        let extra_key = make_unique_key(MAX_TOTAL_USER_KEYS as u64, FSCRYPT_MIN_KEY_SIZE);
+        assert_eq!(service.add_wrapping_key(&extra_key, overflow_uid), Err(errno!(EDQUOT)));
+
+        // At full global capacity (`user_keys.len() == MAX_TOTAL_USER_KEYS`):
+        // 1) A second non-root UID attaching to an already-active `user_keys` entry succeeds.
+        let first_key = make_unique_key(0, FSCRYPT_MIN_KEY_SIZE);
+        assert_eq!(
+            service.add_wrapping_key(&first_key, overflow_uid),
+            Ok(first_key_id.unwrap()),
+            "attaching a second UID to an active key must succeed at full global capacity"
+        );
+        assert_eq!(service.inner.lock().user_keys.len(), MAX_TOTAL_USER_KEYS);
+
+        // 2) A non-root UID adding a new key (including one colliding with `data_key`, which lives
+        //    outside `user_keys`) fails with EDQUOT without attaching or changing `user_keys.len()`.
+        let volume_data_key_id = derive_lblk32_wrapping_key_id(&volume_data_key);
+        let volume_collision_uid = overflow_uid + 1;
+        assert_eq!(
+            service.add_wrapping_key(&volume_data_key, volume_collision_uid),
+            Err(errno!(EDQUOT)),
+            "adding a key colliding with data_key at full global capacity must fail with EDQUOT"
+        );
+        assert!(!service.contains_key(volume_data_key_id));
+        {
+            let inner = service.inner.lock();
+            assert_eq!(inner.user_keys.len(), MAX_TOTAL_USER_KEYS);
+            assert!(!inner.uid_key_counts.contains_key(&volume_collision_uid));
+        }
+
+        // 3) Root (`uid == 0`) is exempt from MAX_TOTAL_USER_KEYS so system services can still
+        //    unlock user storage when non-root UIDs saturate the global table, while remaining
+        //    subject to MAX_KEYS_PER_UID.
+        let mut root_key_ids = Vec::with_capacity(MAX_KEYS_PER_UID);
+        for i in 0..MAX_KEYS_PER_UID {
+            let root_key = make_unique_key(100_000 + i as u64, FSCRYPT_MIN_KEY_SIZE);
+            let id = service
+                .add_wrapping_key(&root_key, 0)
+                .expect("root uid 0 must bypass MAX_TOTAL_USER_KEYS within MAX_KEYS_PER_UID");
+            root_key_ids.push(id);
+        }
+        let root_overflow_key =
+            make_unique_key(100_000 + MAX_KEYS_PER_UID as u64, FSCRYPT_MIN_KEY_SIZE);
+        assert_eq!(service.add_wrapping_key(&root_overflow_key, 0), Err(errno!(EDQUOT)));
+        {
+            let inner = service.inner.lock();
+            assert_eq!(inner.user_keys.len(), MAX_TOTAL_USER_KEYS + MAX_KEYS_PER_UID);
+            assert_eq!(inner.uid_key_counts.get(&0), Some(&MAX_KEYS_PER_UID));
+        }
+
+        // Forgetting root's keys and both UIDs' references to the first key drops `user_keys.len()`
+        // below MAX_TOTAL_USER_KEYS so a non-root UID can add a new key again.
+        for key_id in root_key_ids {
+            service.forget_wrapping_key(key_id, 0).expect("forget root key");
+        }
+        service.forget_wrapping_key(first_key_id.unwrap(), 1).expect("forget first key for uid 1");
+        service
+            .forget_wrapping_key(first_key_id.unwrap(), overflow_uid)
+            .expect("forget first key for overflow_uid");
+        service
+            .add_wrapping_key(&extra_key, overflow_uid)
+            .expect("adding key after global reclamation should succeed");
     }
 }
