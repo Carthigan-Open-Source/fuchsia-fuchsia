@@ -1,0 +1,259 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# SOURCES
+###############################################################################
+fx_cc_library(
+    name = "annotations",
+    srcs = [
+        "annotation_manager.cc",
+        "encode.cc",
+        "metrics.cc",
+        "startup_annotations.cc",
+    ],
+    hdrs = [
+        "annotation_manager.h",
+        "constants.h",
+        "encode.h",
+        "metrics.h",
+        "provider.h",
+        "startup_annotations.h",
+        "types.h",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.sysinfo:fuchsia.sysinfo_cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/feedback:constants",
+        "//src/lib/files",
+        "//third_party/rapidjson",
+    ],
+    # annotation_manager.h unguardedly includes <lib/zx/time.h>, and constants.h and encode.h
+    # unguardedly include <fidl/fuchsia.feedback/cpp/fidl.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/async",
+        "//src/developer/forensics/feedback/reboot_log",
+        "//src/developer/forensics/utils:errors",
+        "//src/developer/forensics/utils/cobalt",
+        "//src/lib/fxl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "battery_info_provider",
+    srcs = ["battery_info_provider.cc"],
+    hdrs = ["battery_info_provider.h"],
+    # battery_info_provider.h unguardedly includes <fidl/fuchsia.power.battery/cpp/fidl.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":annotations",
+        ":fidl_provider",
+        "//sdk/fidl/fuchsia.power.battery:fuchsia.power.battery_cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "board_info_provider",
+    srcs = ["board_info_provider.cc"],
+    hdrs = ["board_info_provider.h"],
+    # board_info_provider.h unguardedly includes <fidl/fuchsia.hwinfo/cpp/fidl.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":annotations",
+        ":fidl_provider",
+        "//sdk/fidl/fuchsia.hwinfo:fuchsia.hwinfo_cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "current_channel_provider",
+    srcs = ["current_channel_provider.cc"],
+    hdrs = ["current_channel_provider.h"],
+    # current_channel_provider.h unguardedly includes <fidl/fuchsia.update.channel/cpp/fidl.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":annotations",
+        ":fidl_provider",
+        "//sdk/fidl/fuchsia.update.channel:fuchsia.update.channel_cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "data_register",
+    srcs = ["data_register.cc"],
+    hdrs = ["data_register.h"],
+    implementation_deps = [
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils:regexp",
+        "//third_party/re2",
+    ],
+    # data_register.h unguardedly includes <fidl/fuchsia.feedback/cpp/fidl.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":annotations",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//src/lib/fxl",
+        "//third_party/rapidjson",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "device_id_provider",
+    srcs = ["device_id_provider.cc"],
+    hdrs = ["device_id_provider.h"],
+    implementation_deps = [
+        ":fidl_provider",
+        "//sdk/lib/fidl/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/files",
+        "//src/lib/uuid",
+        "//zircon/system/ulib/zx",
+    ],
+    # device_id_provider.h unguardedly includes <fidl/fuchsia.feedback/cpp/fidl.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":annotations",
+        "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/fit",
+        "//sdk/lib/sys/cpp",
+        "//src/developer/forensics/utils:errors",
+        "//src/lib/backoff",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "fidl_provider",
+    hdrs = ["fidl_provider.h"],
+    # fidl_provider.h unguardedly includes <zircon/errors.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":annotations",
+        "//sdk/lib/async",
+        "//sdk/lib/fidl/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils:errors",
+        "//src/lib/backoff",
+        "//src/lib/fxl",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "intl_provider",
+    srcs = ["intl_provider.cc"],
+    hdrs = ["intl_provider.h"],
+    implementation_deps = [
+        ":fidl_provider",
+        "//sdk/lib/syslog/cpp",
+    ],
+    # intl_provider.h unguardedly includes <fidl/fuchsia.intl/cpp/fidl.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":annotations",
+        "//sdk/fidl/fuchsia.intl:fuchsia.intl_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fidl/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/sys/cpp",
+        "//src/developer/forensics/utils:errors",
+        "//src/lib/backoff",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "product_info_provider",
+    srcs = ["product_info_provider.cc"],
+    hdrs = ["product_info_provider.h"],
+    # product_info_provider.h unguardedly includes <fidl/fuchsia.hwinfo/cpp/fidl.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":annotations",
+        ":fidl_provider",
+        "//sdk/fidl/fuchsia.hwinfo:fuchsia.hwinfo_cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "target_channel_provider",
+    srcs = ["target_channel_provider.cc"],
+    hdrs = ["target_channel_provider.h"],
+    # target_channel_provider.h unguardedly includes <fidl/fuchsia.update.channelcontrol/cpp/fidl.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":annotations",
+        ":fidl_provider",
+        "//sdk/fidl/fuchsia.update.channelcontrol:fuchsia.update.channelcontrol_cpp",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "time_provider",
+    srcs = ["time_provider.cc"],
+    hdrs = ["time_provider.h"],
+    implementation_deps = ["//sdk/fidl/fuchsia.time:fuchsia.time_cpp"],
+    # time_provider.h unguardedly includes <lib/zx/clock.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":annotations",
+        "//src/lib/timekeeper",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "ui_state_provider",
+    srcs = ["ui_state_provider.cc"],
+    hdrs = ["ui_state_provider.h"],
+    implementation_deps = [
+        ":fidl_provider",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/forensics/utils:errors",
+        "//src/developer/forensics/utils:time",
+    ],
+    # ui_state_provider.h unguardedly includes <fidl/fuchsia.ui.activity/cpp/fidl.h> and <lib/zx/time.h>.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":annotations",
+        "//sdk/fidl/fuchsia.ui.activity:fuchsia.ui.activity_cpp",
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/sys/cpp",
+        "//src/lib/backoff",
+        "//src/lib/timekeeper",
+    ],
+    alwayslink = True,
+)
