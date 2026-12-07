@@ -1,0 +1,46 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/packages:resources.bzl",
+    "fuchsia_package_resource_collection",
+    "resource",
+)
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+resource(
+    name = "chromebook-config",
+    src = "chromebook_audio_core_config.json",
+    dest = "data/audio_core_config.json",
+)
+
+fuchsia_package_resource_collection(
+    name = "chromebook",
+    resources = [":chromebook-config"],
+)
+
+fuchsia_package_resource_collection(
+    name = "config",
+    resources = [":chromebook"],
+    visibility = ["//src/media/audio:__pkg__"],
+)
+
+resource(
+    name = "audio_core_chromebook_config_test_config_resource",
+    testonly = True,
+    src = "chromebook_audio_core_config.json",
+    dest = "audio_core_config/chromebook_audio_core_config.json",
+)
+
+fx_unittest_package(
+    name = "audio_core_chromebook_config_test",
+    parallel = 4,
+    resources = [":audio_core_chromebook_config_test_config_resource"],
+    unit_tests = ["//src/media/audio/audio_core/config_validator"],
+)
