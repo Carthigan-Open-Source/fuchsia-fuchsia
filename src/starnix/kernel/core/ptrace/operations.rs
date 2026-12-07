@@ -721,9 +721,7 @@ pub(super) fn ptrace_attach_from_state(
 }
 
 pub fn ptrace_traceme(current_task: &mut CurrentTask) -> Result<SyscallResult, Errno> {
-    let parent = current_task.thread_group().read().parent.clone();
-    if let Some(parent) = parent {
-        let parent = parent.upgrade();
+    if let Some(parent) = current_task.thread_group().parent() {
         // TODO: Move this check into `do_attach()` so that there is a single `ptrace_access_check(tracer, tracee)`?
         let parent_task = parent.leader.get_task().map_err(|_| errno!(EINVAL))?;
         security::ptrace_traceme(current_task, &parent_task)?;

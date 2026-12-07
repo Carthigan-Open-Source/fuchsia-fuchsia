@@ -75,14 +75,13 @@ pub(super) fn ptrace_access_check(
         SCOPE_RESTRICTED => {
             // This only allows us to attach to descendants and tasks that have
             // explicitly allowlisted us with PR_SET_PTRACER.
-            let mut ttg = tracee.thread_group().read().parent.clone();
+            let mut ttg = tracee.thread_group().parent();
             let my_pid = &current_task.pid;
             while let Some(target) = ttg {
-                let target = target.upgrade();
                 if target.leader == *my_pid {
                     return Ok(());
                 }
-                ttg = target.read().parent.clone();
+                ttg = target.parent();
             }
 
             match &tracee.thread_group().read().allowed_ptracers {

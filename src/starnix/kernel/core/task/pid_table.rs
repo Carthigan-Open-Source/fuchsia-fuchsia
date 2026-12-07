@@ -173,7 +173,7 @@ impl PidEntry {
                 if !tg.is_running() {
                     continue;
                 }
-                (tg_state.parent.as_ref().map(|p| p.upgrade()), tg_state.session.id)
+                (tg_state.parent(), tg_state.session.id)
             };
 
             let Some(parent_tg) = parent_tg else {

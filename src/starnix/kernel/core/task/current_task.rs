@@ -69,9 +69,7 @@ use std::mem::MaybeUninit;
 use std::sync::{Arc, Weak};
 use zx::sys::zx_restricted_state_t;
 
-use super::{
-    TaskWriteGuard, ThreadGroupLifecycleWaitValue, ThreadGroupParent, ThreadGroupWriteGuard,
-};
+use super::{TaskWriteGuard, ThreadGroup, ThreadGroupLifecycleWaitValue, ThreadGroupWriteGuard};
 
 pub struct TaskBuilder {
     /// The underlying task object.
@@ -1967,15 +1965,12 @@ impl CurrentTask {
             } else {
                 CreateDuringShutdown::Never
             };
-            let parent = if clone_parent {
+            let (parent, creator_task) = if clone_parent {
                 // With the CLONE_PARENT flag, the parent of the new task is our parent instead of
                 // ourselves.
-                caller_state.parent.clone().ok_or_else(|| errno!(EINVAL))?
+                caller_state.parent_with_creator_task().ok_or_else(|| errno!(EINVAL))?
             } else {
-                ThreadGroupParent::from_creator(
-                    Arc::downgrade(self.thread_group()),
-                    self.weak_task(),
-                )
+                (Arc::clone(self.thread_group()), Some(self.weak_task()))
             };
 
             scheduler_state = self.scheduler_state.lock().fork();
@@ -2029,7 +2024,7 @@ impl CurrentTask {
                 };
                 std::mem::drop(caller_state);
 
-                task_info.thread_group.attach_to_parent(parent);
+                task_info.thread_group.attach_to_parent(&parent, creator_task, &pids);
                 cgroup2_pid_table.inherit_cgroup(self.thread_group(), &task_info.thread_group);
 
                 task_info
@@ -2241,13 +2236,8 @@ impl CurrentTask {
         }
 
         if !stopped.is_in_progress() {
-            let parent = self.thread_group().read().parent.clone();
-            if let Some(parent) = parent {
-                parent
-                    .upgrade()
-                    .write()
-                    .lifecycle_waiters
-                    .notify_value(ThreadGroupLifecycleWaitValue::ChildStatus);
+            if let Some(parent) = self.thread_group().parent() {
+                parent.notify_child_status();
             }
         }
     }
@@ -2284,7 +2274,7 @@ impl CurrentTask {
         group_state: &mut ThreadGroupWriteGuard<'_>,
         task_state: &mut TaskWriteGuard<'_>,
         task_stop_state: &mut StopState,
-    ) -> (StopState, Option<ThreadGroupParent>) {
+    ) -> (StopState, Option<Arc<ThreadGroup>>) {
         let mut group_stop_state = group_state.base.load_stopped();
         if !group_stop_state.is_stopping_or_stopped()
             || task_stop_state.ptrace_only()

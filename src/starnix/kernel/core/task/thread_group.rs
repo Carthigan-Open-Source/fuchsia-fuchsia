@@ -474,7 +474,12 @@ impl Drop for ThreadGroup {
 /// Parent process reference for a [`ThreadGroup`], tracking both the parent
 /// [`ThreadGroup`] and, prior to reparenting, the specific [`Task`] within that
 /// parent that created the child process.
-#[derive(Clone)]
+///
+/// Intentionally not `Clone` and has no standalone `upgrade()` method: callers
+/// upgrade it through [`ThreadGroupMutableState::parent()`] (or
+/// [`ThreadGroup::parent()`]), which requires holding the child's
+/// [`ThreadGroup`] lock so the parent can't concurrently reparent the child
+/// and drop before the weak reference is upgraded.
 pub struct ThreadGroupParent {
     /// Weak reference to the current parent [`ThreadGroup`].
     thread_group: Weak<ThreadGroup>,
@@ -495,13 +500,6 @@ impl ThreadGroupParent {
         Self { thread_group, creator_task }
     }
 
-    /// Creates a [`ThreadGroupParent`] referencing `thread_group` and the specific `creator_task`
-    /// that forked the child process.
-    pub(super) fn from_creator(thread_group: Weak<ThreadGroup>, creator_task: Weak<Task>) -> Self {
-        debug_assert!(thread_group.upgrade().is_some());
-        Self { thread_group, creator_task: Some(creator_task) }
-    }
-
     /// Creates a [`ThreadGroupParent`] for a child reparented to `thread_group` after its
     /// previous parent process terminated.
     ///
@@ -511,21 +509,6 @@ impl ThreadGroupParent {
     pub(super) fn from_reaper(thread_group: Weak<ThreadGroup>) -> Self {
         debug_assert!(thread_group.upgrade().is_some());
         Self { thread_group, creator_task: None }
-    }
-
-    /// Upgrades the parent reference to an [`Arc<ThreadGroup>`].
-    pub fn upgrade(&self) -> Arc<ThreadGroup> {
-        self.thread_group.upgrade().expect("ThreadGroupParent references must always be valid")
-    }
-
-    /// Notifies the parent [`ThreadGroup`] that a child status transition occurred.
-    ///
-    /// Callers must not hold the child's [`ThreadGroup`] or [`Task`] locks.
-    pub(crate) fn notify_child_status(self) {
-        self.upgrade()
-            .write()
-            .lifecycle_waiters
-            .notify_value(ThreadGroupLifecycleWaitValue::ChildStatus);
     }
 
     /// Returns the specific [`Task`] in the original parent [`ThreadGroup`] that created this
@@ -889,13 +872,22 @@ impl ThreadGroup {
     }
 
     /// Links this newly created thread group to `parent` and adds it to `parent`'s children set.
-    pub(super) fn attach_to_parent(&self, parent: ThreadGroupParent) {
-        let parent_tg = parent.upgrade();
-        let mut parent_state = parent_tg.write();
+    ///
+    /// Takes `_pids` to serialize against concurrent exits so `parent` can't exit or reparent its
+    /// children before we lock it.
+    pub(super) fn attach_to_parent(
+        &self,
+        parent: &Arc<ThreadGroup>,
+        creator_task: Option<Weak<Task>>,
+        _pids: &PidTableGuard<'_>,
+    ) {
+        let mut parent_state = parent.write();
+        debug_assert!(!parent.is_exited());
         // Locking parent then child follows top-down traversal of the thread group tree, which
         // cannot form cycles.
         let _token = allow_subclass();
-        self.write().parent = Some(parent);
+        self.write().parent =
+            Some(ThreadGroupParent { thread_group: Arc::downgrade(parent), creator_task });
         parent_state.children.insert(self.leader.clone());
     }
 
@@ -989,8 +981,8 @@ impl ThreadGroup {
 
             // We will need the immediate parent and the reaper. Once we have them, we can make
             // sure to take the locks in the right order: parent before child.
-            let parent = self.read().parent.clone();
-            let reaper = self.find_reaper();
+            let parent = self.parent();
+            let reaper = self.find_reaper(&pids);
 
             // From <https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html>:
             //
@@ -1010,37 +1002,54 @@ impl ThreadGroup {
             {
                 // Reparent the children.
                 if let Some(reaper) = reaper {
-                    let reaper = reaper.upgrade();
                     {
                         let mut reaper_state = reaper.write();
-                        // Locking the reaper (an ancestor) before `self` and its children follows
-                        // strictly top-down traversal in the process tree, avoiding cycles.
-                        let _token = allow_subclass();
-                        let mut state = self.write();
-                        for child_pid in std::mem::take(&mut state.children) {
-                            if let Ok(child) = child_pid.get_thread_group() {
-                                let signal = {
-                                    // Locking the reaper (an ancestor) before `self` and its
-                                    // children follows strictly top-down traversal in the process
-                                    // tree, avoiding cycles.
-                                    let _token = allow_subclass();
-                                    let mut child_state = child.write();
+                        // We hold `pids` from `find_reaper()` through reparenting, which
+                        // serializes against `ThreadGroup::remove()`, so `reaper` can't exit
+                        // in between.
+                        debug_assert!(!reaper.is_exited());
+                        let reparented_zombies = {
+                            // Locking the reaper (an ancestor) before `self` and its children
+                            // follows strictly top-down traversal in the process tree, avoiding
+                            // cycles.
+                            let _token = allow_subclass();
+                            let mut state = self.write();
+                            for child_pid in std::mem::take(&mut state.children) {
+                                if let Ok(child) = child_pid.get_thread_group() {
+                                    let signal = {
+                                        // Locking the reaper (an ancestor) before `self` and its
+                                        // children follows strictly top-down traversal in the
+                                        // process tree, avoiding cycles.
+                                        let _token = allow_subclass();
+                                        let mut child_state = child.write();
 
-                                    let signal = child_state.parent_death_signal_for_exiting_task(
-                                        task,
-                                        state.is_child_subreaper,
-                                    );
-                                    child_state.exit_signal = Some(SIGCHLD);
-                                    child_state.parent = Some(ThreadGroupParent::from_reaper(
-                                        Arc::downgrade(&reaper),
-                                    ));
-                                    signal
-                                };
-                                reaper_state.children.insert(child_pid);
-                                children.push((child, signal));
+                                        let signal = child_state
+                                            .parent_death_signal_for_exiting_task(
+                                                task,
+                                                state.is_child_subreaper,
+                                            );
+                                        child_state.exit_signal = Some(SIGCHLD);
+                                        child_state.parent = Some(ThreadGroupParent::from_reaper(
+                                            Arc::downgrade(&reaper),
+                                        ));
+                                        signal
+                                    };
+                                    reaper_state.children.insert(child_pid);
+                                    children.push((child, signal));
+                                }
                             }
+                            let has_zombies = !state.zombie_children.is_empty();
+                            reaper_state.zombie_children.append(&mut state.zombie_children);
+                            has_zombies
+                        };
+                        if !children.is_empty() || reparented_zombies {
+                            // Wake waiters on the reaper in case a reparented child is already
+                            // waitable (a zombie, or a child whose stop/continue notification went
+                            // to `self` right before reparenting).
+                            reaper_state
+                                .lifecycle_waiters
+                                .notify_value(ThreadGroupLifecycleWaitValue::ChildStatus);
                         }
-                        reaper_state.zombie_children.append(&mut state.zombie_children);
                     }
                     ZombiePtracees::reparent(self, &reaper);
 
@@ -1089,8 +1098,6 @@ impl ThreadGroup {
             }
 
             if let Some(ref parent) = parent {
-                let parent = parent.upgrade();
-
                 let tracer_tg = task
                     .read()
                     .ptrace
@@ -1099,7 +1106,7 @@ impl ThreadGroup {
 
                 let maybe_zombie = match tracer_tg {
                     Some(tracer_tg) => {
-                        tracer_tg.maybe_notify_tracer(task, &mut pids, &parent, zombie)
+                        tracer_tg.maybe_notify_tracer(task, &mut pids, parent, zombie)
                     }
                     None => Some(zombie),
                 };
@@ -1116,8 +1123,7 @@ impl ThreadGroup {
 
             // Once the last zircon thread stops, the zircon process will also stop executing.
 
-            let parent_tg = parent.as_ref().map(|p| p.upgrade());
-            self.kill_orphaned_pgrp(&pids, parent_tg.as_deref(), Some(self));
+            self.kill_orphaned_pgrp(&pids, parent.as_deref(), Some(self));
 
             self.write().set_exited();
         } else {
@@ -1296,22 +1302,21 @@ impl ThreadGroup {
     }
 
     /// Find the task which will adopt our children after we die.
-    fn find_reaper(&self) -> Option<ThreadGroupParent> {
-        let mut weak_parent = self.read().parent.clone()?;
+    ///
+    /// Takes `_pids` to serialize against concurrent exits so the returned reaper can't exit
+    /// before the caller locks it.
+    fn find_reaper(&self, _pids: &PidTableGuard<'_>) -> Option<Arc<ThreadGroup>> {
+        let mut parent = self.parent()?;
         loop {
-            weak_parent = {
-                let parent = weak_parent.upgrade();
+            let next_parent = {
                 let parent_state = parent.read();
-                if parent_state.is_child_subreaper {
-                    break;
-                }
-                match parent_state.parent {
-                    Some(ref next_parent) => next_parent.clone(),
-                    None => break,
-                }
+                if parent_state.is_child_subreaper { None } else { parent_state.parent() }
             };
+            match next_parent {
+                Some(next) => parent = next,
+                None => return Some(parent),
+            }
         }
-        Some(weak_parent)
     }
 
     pub fn setsid(&self) -> Result<(), Errno> {
@@ -1343,7 +1348,7 @@ impl ThreadGroup {
             pids.attach_pgid(&pid, &self_arc);
             pids.attach_sid(&pid, &self_arc);
 
-            let parent_tg = state.parent.as_ref().map(|p| p.upgrade());
+            let parent_tg = state.parent();
             let mut child_pgrps = HashSet::new();
             for child in state.children() {
                 let _token = allow_subclass();
@@ -1397,7 +1402,7 @@ impl ThreadGroup {
             if !target.thread_group().is_running() {
                 return error!(ESRCH);
             }
-            let parent_tg = target_thread_group.parent.as_ref().map(|p| p.upgrade());
+            let parent_tg = target_thread_group.parent();
             let is_target_current_process_child =
                 parent_tg.as_ref().is_some_and(|tg| tg.leader == self.leader);
             if target_thread_group.base.leader != self.leader && !is_target_current_process_child {
@@ -1530,6 +1535,18 @@ impl ThreadGroup {
         }
 
         self.write().set_stopped(new_stopped, siginfo)
+    }
+
+    /// Notifies this [`ThreadGroup`] that a child status transition occurred.
+    ///
+    /// Callers must not hold the child's [`ThreadGroup`] or [`Task`] locks.
+    pub(crate) fn notify_child_status(&self) {
+        self.write().lifecycle_waiters.notify_value(ThreadGroupLifecycleWaitValue::ChildStatus);
+    }
+
+    /// Returns the parent [`ThreadGroup`], if any.
+    pub fn parent(&self) -> Option<Arc<ThreadGroup>> {
+        self.read().parent()
     }
 
     /// Returns the controlling terminal of this thread group, if any.
@@ -2224,6 +2241,25 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
         }
     }
 
+    /// Returns the parent [`ThreadGroup`], if any.
+    pub fn parent(&self) -> Option<Arc<ThreadGroup>> {
+        self.parent.as_ref().map(|parent| {
+            parent
+                .thread_group
+                .upgrade()
+                .expect("ThreadGroupParent references must always be valid")
+        })
+    }
+
+    /// Returns the parent [`ThreadGroup`] along with the specific [`Task`] in that parent that
+    /// created this process, or `None` if this process has no parent.
+    pub(super) fn parent_with_creator_task(
+        &self,
+    ) -> Option<(Arc<ThreadGroup>, Option<Weak<Task>>)> {
+        let creator_task = self.parent.as_ref()?.creator_task().cloned();
+        Some((self.parent()?, creator_task))
+    }
+
     /// Returns the running child thread groups.
     ///
     /// A `Pid` in `self.children` may not resolve to a `ThreadGroup` while a child is in the
@@ -2273,10 +2309,7 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
     }
 
     pub fn get_ppid(&self) -> pid_t {
-        match &self.parent {
-            Some(parent) => parent.upgrade().leader.id,
-            None => 0,
-        }
+        self.parent().map_or(0, |parent| parent.leader.id)
     }
 
     /// Reaps the given zombie, making its PID available for reuse.
@@ -2496,12 +2529,12 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
     /// Transitions this [`ThreadGroup`] to `new_stopped` without releasing `self`.
     ///
     /// Returns the resulting stop state and the parent [`ThreadGroup`] to notify via
-    /// [`ThreadGroupParent::notify_child_status`] after all locks are dropped.
+    /// [`ThreadGroup::notify_child_status`] after all locks are dropped.
     pub(crate) fn update_stopped_state(
         &mut self,
         new_stopped: StopState,
         siginfo: Option<SignalInfo>,
-    ) -> (StopState, Option<ThreadGroupParent>) {
+    ) -> (StopState, Option<Arc<ThreadGroup>>) {
         if let Some(stopped) = self.base.check_stopped_state(new_stopped) {
             return (stopped, None);
         }
@@ -2522,7 +2555,7 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
             self.lifecycle_waiters.notify_value(ThreadGroupLifecycleWaitValue::Stopped);
         };
 
-        let parent = (!new_stopped.is_in_progress()).then(|| self.parent.clone()).flatten();
+        let parent = if new_stopped.is_in_progress() { None } else { self.parent() };
         (new_stopped, parent)
     }
 
@@ -2532,7 +2565,7 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
     /// If the [`ThreadGroup`] is no longer stopping or stopped, returns the current stop state
     /// unchanged. Otherwise returns the resulting stop state and any parent [`ThreadGroup`] to
     /// notify after all locks are dropped.
-    pub(crate) fn finalize_group_stop(&mut self) -> (StopState, Option<ThreadGroupParent>) {
+    pub(crate) fn finalize_group_stop(&mut self) -> (StopState, Option<Arc<ThreadGroup>>) {
         let stopped = self.base.load_stopped();
         if !stopped.is_stopping_or_stopped() {
             return (stopped, None);
@@ -2835,6 +2868,7 @@ mod test {
     use super::*;
     use crate::ptrace::{PtraceAttachType, ptrace_attach, ptrace_dispatch, ptrace_traceme};
     use crate::signals::{dequeue_signal, send_signal};
+    use crate::task::Waiter;
     use crate::testing::*;
     use starnix_syscalls::SUCCESS;
     use starnix_uapi::user_address::{UserAddress, UserRef};
@@ -4131,6 +4165,68 @@ mod test {
             drop(child);
             assert!(!pgid_entry.pgid_thread_groups(&scope).any(|tg| tg.leader.id == child_pid));
             assert!(!sid_entry.sid_thread_groups(&scope).any(|tg| tg.leader.id == child_pid));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_notify_child_status_after_parent_exits() {
+        spawn_kernel_and_run(async |current_task| {
+            let parent = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let child = parent.clone_task_for_test(0, Some(SIGCHLD));
+
+            // Capture the parent to notify under the child's lock, then drop the lock before
+            // notifying, mirroring `set_stopped` and `wake_or_wait_until_unstopped_async`.
+            let (_, parent_to_notify) =
+                child.thread_group().write().update_stopped_state(StopState::GroupStopped, None);
+            let parent_to_notify = parent_to_notify.expect("child should have parent");
+
+            // Parent exits and is reaped so only `parent_to_notify` keeps its ThreadGroup alive.
+            parent.thread_group().kill(ExitStatus::Exit(0), None);
+            std::mem::drop(parent);
+            {
+                let mut pids = current_task.kernel().pids.lock();
+                for zombie in current_task.thread_group().write().zombie_children.drain(..) {
+                    zombie.release(&mut pids);
+                }
+            }
+            assert_eq!(Arc::strong_count(&parent_to_notify), 1);
+
+            parent_to_notify.notify_child_status();
+            assert_eq!(child.thread_group().read().get_ppid(), current_task.tid.id);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_reparenting_stopped_child_wakes_reaper() {
+        spawn_kernel_and_run(async |current_task| {
+            // Build `current_task (init/reaper) -> middle -> parent -> child` so that when
+            // `parent` exits, `parent`'s own zombie notification goes to `middle` rather than
+            // `current_task`, isolating the wakeup on reparenting.
+            let middle = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let parent = middle.clone_task_for_test(0, Some(SIGCHLD));
+            let child = parent.clone_task_for_test(0, Some(SIGCHLD));
+
+            let waiter = Waiter::new();
+            current_task
+                .thread_group()
+                .write()
+                .lifecycle_waiters
+                .wait_async_value(&waiter, ThreadGroupLifecycleWaitValue::ChildStatus);
+
+            // Simulate `child` stopping and capturing `parent` just before `parent` exits and
+            // reparents `child` to `current_task`.
+            let (_, parent_to_notify) =
+                child.thread_group().write().update_stopped_state(StopState::GroupStopped, None);
+            let parent_to_notify = parent_to_notify.expect("child should have parent");
+
+            parent.thread_group().kill(ExitStatus::Exit(0), None);
+            std::mem::drop(parent);
+            parent_to_notify.notify_child_status();
+
+            assert_eq!(child.thread_group().read().get_ppid(), current_task.tid.id);
+            assert_eq!(waiter.wait_until(&current_task, zx::MonotonicInstant::ZERO), Ok(()));
         })
         .await;
     }
