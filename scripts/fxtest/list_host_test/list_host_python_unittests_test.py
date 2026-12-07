@@ -11,6 +11,16 @@ import list_host_python_unittests
 
 
 class TestListHostPythonUnittests(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        # Isolate from any bazel_host_py_test_info.json in the test runner's
+        # working directory when this test itself runs as a Bazel host_py_test.
+        orig_cwd = os.getcwd()
+        tmp_cwd = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_cwd.cleanup)
+        self.addCleanup(os.chdir, orig_cwd)
+        os.chdir(tmp_cwd.name)
+
     def test_missing_file_returns_empty(self) -> None:
         """Missing file should return empty list without crashing."""
         self.assertEqual(
