@@ -6,14 +6,13 @@
 import json
 import logging
 import os
-import random
 import re
 import string
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Dict, List
+from typing import Any, List
 
 from honeydew.typing.custom_types import MacAddress
 from iperf.iperf_server import IPerfServerOverSsh

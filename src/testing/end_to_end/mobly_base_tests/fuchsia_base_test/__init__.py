@@ -14,7 +14,7 @@ import typing
 from typing import Any, Dict, ParamSpec, TypeVar
 
 import fuchsia_async_extension
-import mobly_logger_extension
+import mobly_logger_extension  # noqa: F401  # Patches the Mobly logger on import.
 from honeydew import errors
 from honeydew.affordances.ui_navigation import errors as ui_navigation_errors
 from honeydew.auxiliary_devices.power_switch import power_switch

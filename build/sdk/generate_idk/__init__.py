@@ -12,7 +12,7 @@ import os
 import pathlib
 import typing
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Literal, Optional, TypedDict, TypeVar
+from typing import Any, Literal, TypedDict, TypeVar
 
 from .validate_idk import *
 

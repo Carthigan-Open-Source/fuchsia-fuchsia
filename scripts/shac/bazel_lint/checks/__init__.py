@@ -30,3 +30,21 @@ from . import (
 #     //scripts/shac/bazel_lint/checks/tests/BUILD.bazel:all_check_test_files,
 #     //scripts/shac/bazel_lint/checks/tests/checks_test.star:run_all_check_tests,
 # )
+
+# Importing the check modules registers them with the framework.
+__all__ = [
+    "build_settings",
+    "bzl_require_load_visibility",
+    "fuchsia_wrappers",
+    "fx_test_unique_package",
+    "host_constraints",
+    "load_visibility",
+    "migration_bazel2gn_overwrites",
+    "no_test_suite_rollups",
+    "package_default_visibility",
+    "repository_paths",
+    "root_package_labels",
+    "target_visibility",
+    "vendor_paths",
+    "visibility_for_public_by_default_types",
+]

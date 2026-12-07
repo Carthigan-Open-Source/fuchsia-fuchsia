@@ -2,8 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import typing
-
 from ._async_channel import AsyncChannel
 from ._async_socket import AlreadyReadingAll, AsyncSocket
 from ._decoder import Decoder, decode_struct
