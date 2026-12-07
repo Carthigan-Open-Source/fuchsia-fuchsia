@@ -572,15 +572,3 @@ def test_ignored_file_types():
         "WORKSPACE.bazel": _VIOLATION_CALL,
     })
     asserts.eq(res.findings, ())
-
-def run_fuchsia_wrappers_tests():
-    """Runs all fuchsia_wrappers tests."""
-    test_disallowed_cc_wrappers()
-    test_disallowed_cc_shared_library()
-    test_disallowed_rust_wrappers()
-    test_disallowed_rust_dylib_library()
-    test_disallowed_rust_library_group()
-    test_allowed_wrappers_and_unwrapped_symbols()
-    test_sdk_files_skipped()
-    test_policy_exempt_directories()
-    test_ignored_file_types()

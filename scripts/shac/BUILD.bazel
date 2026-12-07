@@ -58,6 +58,7 @@ filegroup(
     ],
     visibility = [
         "//build:__pkg__",
+        "//scripts/shac/bazel_lint/checks/tests:__pkg__",
         "//scripts/shac/tests:__subpackages__",
     ],
 )

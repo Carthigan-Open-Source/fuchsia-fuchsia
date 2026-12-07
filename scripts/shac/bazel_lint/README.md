@@ -72,13 +72,9 @@ When modifying the framework (`framework.py`, `allowlist.py`, `main.py`, or `BUI
   ```
   (Can also be run directly with `python3 scripts/shac/tests/bazel_lint_test.py` for fast iteration).
 
-* **Hermetic Bazel test**:
+* **Hermetic Bazel tests**:
   ```sh
-  fx test --host @//scripts/shac/tests:bazel_test
+  fx test --host @//scripts/shac/tests:bazel_test //scripts/shac/bazel_lint/...
   ```
-  Runs `bazel_test.star` inside Bazel's hermetic sandbox to verify that all Python modules, rules, and test files are properly declared in `BUILD.bazel` files and staged in runfiles.
-
-  If a test target is not recognized by `fx test`, register it first by running:
-  ```sh
-  fx add-host-test //scripts/shac/tests
-  ```
+  Runs `bazel_test.star` (framework tests) and every per-check test target
+  under `//scripts/shac/bazel_lint` inside Bazel's hermetic sandbox to verify that all Python modules, rules, and test files are properly declared in `BUILD.bazel` files and staged in runfiles.

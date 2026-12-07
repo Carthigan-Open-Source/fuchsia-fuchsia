@@ -284,12 +284,3 @@ def test_ignored_file_types():
         "WORKSPACE.bazel": _VIOLATION_LABEL_FLAG + "\n",
     })
     asserts.eq(res.findings, ())
-
-def run_build_settings_tests():
-    """Runs all build_settings tests."""
-    test_disallowed_common_settings_loads()
-    test_disallowed_rule_build_setting()
-    test_disallowed_native_build_setting_rules()
-    test_allowed_build_settings()
-    test_policy_exempt_paths()
-    test_ignored_file_types()

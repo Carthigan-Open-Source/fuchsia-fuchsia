@@ -187,11 +187,3 @@ def test_ignored_file_types():
         "src/foo/defs.bzl": "def foo(name):\n    native." + _VIOLATION,
     })
     asserts.eq(res.findings, ())
-
-def run_no_test_suite_rollups_tests():
-    """Runs all no_test_suite_rollups tests."""
-    test_disallowed_test_suites()
-    test_allowed_build_only_test_suites()
-    test_allowed_manual_test_suites()
-    test_policy_exempt_paths()
-    test_ignored_file_types()

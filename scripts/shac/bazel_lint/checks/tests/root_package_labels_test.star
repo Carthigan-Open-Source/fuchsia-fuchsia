@@ -176,11 +176,3 @@ def test_disallowed_external_repo_label_in_regular_build_file():
             end_col = 21,
         ),
     ))
-
-def run_root_package_labels_tests():
-    """Runs all root_package_labels tests."""
-    test_disallowed_workspace_root_package_labels()
-    test_allowed_labels_in_build_files()
-    test_policy_exempt_workspace_root_exports()
-    test_policy_exempt_external_repository_files()
-    test_disallowed_external_repo_label_in_regular_build_file()

@@ -21,10 +21,6 @@ load(
     "_bazel_disallowed_workspace_root_package_labels",
     "_bazel_target_visibility",
 )  # buildifier: disable=same-origin-load
-load(
-    "//scripts/shac/bazel_lint/checks/tests/checks_test.star",
-    _test_bazel_lint_checks = "test_bazel_lint_checks",
-)
 
 _ALLOWLISTS = testing.file(
     content = json.encode({
@@ -629,5 +625,3 @@ def test_zircon_public_headers_sync_skips_unrelated():
         "src/other/foo.cc": "// unrelated\n",
     })
     asserts.eq(res.findings, ())
-
-test_bazel_lint_checks = _test_bazel_lint_checks

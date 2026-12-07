@@ -4,9 +4,9 @@
 
 package(default_applicable_licenses = ["//:license"])
 
-# Staged into the runfiles of //scripts/shac/tests:bazel_test (via
-# //scripts/shac/bazel_lint:files) so `shac test` can execute main.py against
-# the registered check modules.
+# Staged into the runfiles of the shac tests that execute bazel_lint for real
+# (via //scripts/shac/bazel_lint:files) so `shac test` can execute main.py
+# against the registered check modules.
 filegroup(
     name = "files",
     testonly = True,

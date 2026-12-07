@@ -131,9 +131,3 @@ def test_allowed_package_default_visibility():
         "no_package/BUILD.bazel": 'filegroup(name = "foo")\n',
     })
     asserts.eq(res.findings, ())
-
-def run_package_default_visibility_tests():
-    """Runs all package_default_visibility tests."""
-    test_broad_package_default_visibility_errors()
-    test_narrow_package_default_visibility_warnings()
-    test_allowed_package_default_visibility()

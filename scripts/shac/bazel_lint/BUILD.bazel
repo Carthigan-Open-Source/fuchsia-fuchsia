@@ -5,9 +5,9 @@
 package(default_applicable_licenses = ["//:license"])
 
 # host_shac_test() runs `shac test` in a minimal checkout containing only the
-# test's declared data, so //scripts/shac/tests:bazel_test depends on this
-# filegroup to stage the framework, check modules, and Starlark check tests
-# that it loads and executes.
+# test's declared data, so tests that execute bazel_lint for real (in
+# //scripts/shac/tests and //scripts/shac/bazel_lint/checks/tests) depend on
+# this filegroup to stage the framework and check modules.
 filegroup(
     name = "files",
     testonly = True,
@@ -16,9 +16,9 @@ filegroup(
         "framework.py",
         "main.py",
         "//scripts/shac/bazel_lint/checks:files",
-        "//scripts/shac/bazel_lint/checks/tests:files",
     ],
     visibility = [
+        "//scripts/shac/bazel_lint/checks/tests:__pkg__",
         "//scripts/shac/tests:__subpackages__",
     ],
 )

@@ -103,9 +103,3 @@ def test_policy_exempt_directories():
         "build/config/foo/BUILD.bazel": 'filegroup(name = "flags", visibility = ["//visibility:public"])\n',
     })
     asserts.eq(res.findings, ())
-
-def run_target_visibility_tests():
-    """Runs all target_visibility tests."""
-    test_disallowed_public_target_visibility()
-    test_allowed_target_visibility()
-    test_policy_exempt_directories()

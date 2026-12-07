@@ -332,11 +332,3 @@ def test_ignored_file_types():
         "WORKSPACE.bazel": _VIOLATION_TARGET,
     })
     asserts.eq(res.findings, ())
-
-def run_repository_paths_tests():
-    """Runs all repository_paths tests."""
-    test_disallowed_sdk_repository_paths()
-    test_disallowed_bazel_sdk_label_paths()
-    test_allowed_repository_and_label_paths()
-    test_policy_exempt_directories()
-    test_ignored_file_types()

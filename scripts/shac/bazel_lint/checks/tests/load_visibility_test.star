@@ -143,12 +143,3 @@ def test_ignored_calls():
         "src/nested_call.bzl": 'def foo():\n    visibility("public")\n',
     })
     asserts.eq(res.findings, ())
-
-def run_load_visibility_tests():
-    """Runs all load_visibility tests."""
-    test_disallowed_public_visibility()
-    test_broad_load_visibility_warnings()
-    test_allowed_load_visibility()
-    test_build_bazel_rules_exemption()
-    test_policy_exempt_sdk_directories()
-    test_ignored_calls()

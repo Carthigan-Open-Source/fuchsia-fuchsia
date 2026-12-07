@@ -189,6 +189,7 @@ filegroup(
         # Used by host_shac_test() targets that execute Python-based shac
         # checks, which invoke prebuilt/third_party/python3 directly via
         # ctx.os.exec() rather than using a Bazel py_* rule.
+        "//scripts/shac/bazel_lint/checks/tests:__pkg__",
         "//scripts/shac/tests:__pkg__",
     ],
 )

@@ -215,10 +215,8 @@ use the `bazel_<check_name>` prefix, whereas files under `checks/` use
       `register_bazel_checks()` in alphabetical order.
 4.  `scripts/shac/bazel_lint/checks/BUILD.bazel`: Add `"<check_name>.py"` to
     `srcs`.
-5.  `scripts/shac/bazel_lint/checks/tests/BUILD.bazel`: Add
-    `"<check_name>_test.star"` to `srcs`.
-6.  `scripts/shac/bazel_lint/checks/tests/checks_test.star`: Load and call
-    `run_<check_name>_tests()`.
+5.  `scripts/shac/bazel_lint/checks/tests/BUILD.bazel`: Add `"<check_name>"` to
+    `_CHECKS`, which defines the `<check_name>_test` target.
 
 ---
 
@@ -396,24 +394,13 @@ Follow these conventions when writing
       framework-level `_EXCLUDED_GLOBS` (`third_party/**/src/**`), which are
       tested in `//scripts/shac/tests/bazel_test.star`.
 
-6.  **Export `run_<check_name>_tests()`**:
-    * Define `run_<check_name>_tests()` at the bottom of
-      `<check_name>_test.star` calling all `test_*` functions in the file.
-
 ---
 
 ## 7. Verify Everything Before Finishing
 
-Before running the test suite, verify that:
-
-* Every `test_*` function defined in `<check_name>_test.star` is called in
-  `run_<check_name>_tests()`.
-* `run_<check_name>_tests()` is loaded and called in
-  `scripts/shac/bazel_lint/checks/tests/checks_test.star`.
-
-Then run all of the following checks and tests (in non-interactive shells where
-`fx` is not on `PATH`, run `prebuilt/tools/shac/shac` directly for `shac`
-commands and `scripts/fx` for `fx` commands):
+Run all of the following checks and tests (in non-interactive shells where `fx`
+is not on `PATH`, run `prebuilt/tools/shac/shac` directly for `shac` commands
+and `scripts/fx` for `fx` commands):
 
 1.  **Starlark check tests**:
 
@@ -428,15 +415,11 @@ commands and `scripts/fx` for `fx` commands):
     fx test --host //scripts/shac/tests:bazel_lint_test
     ```
 
-3.  **Hermetic Bazel test** (required to verify `BUILD.bazel` runfiles and run
-    all Starlark tests via `bazel_test.star`):
+3.  **Hermetic Bazel test** (required to verify `BUILD.bazel` runfiles):
 
     ```sh
-    fx test --host @//scripts/shac/tests:bazel_test
+    fx test --host @//scripts/shac/bazel_lint/checks/tests:<check_name>_test
     ```
-
-    *(If `fx test` does not recognize the target, run `fx add-host-test
-    //scripts/shac/tests` first.)*
 
 4.  **Full-workspace check**:
 
@@ -459,6 +442,6 @@ modified framework files such as `framework.py`, `allowlist.py`, `main.py`, or
 `bazel_lint_test.py`):
 
 ```
-Test: fx test --host @//scripts/shac/tests:bazel_test
+Test: fx test --host @//scripts/shac/bazel_lint/checks/tests:<check_name>_test
 Test: fx host-tool shac check --only bazel_<check_name> --all --fail-level warning
 ```

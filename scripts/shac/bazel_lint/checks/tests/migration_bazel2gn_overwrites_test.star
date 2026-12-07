@@ -245,11 +245,3 @@ cc_library(
             end_col = 74,
         ),
     ))
-
-def run_migration_bazel2gn_overwrites_tests():
-    """Runs all tests for bazel_migration_bazel2gn_overwrites."""
-    test_migration_bazel2gn_overwrites()
-    test_migration_bazel2gn_overwrites_allowed()
-    test_migration_bazel2gn_overwrites_bzl()
-    test_migration_bazel2gn_overwrites_known_exclusions()
-    test_migration_bazel2gn_overwrites_unexcluded()

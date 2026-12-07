@@ -28,7 +28,6 @@ from . import (
 #     //scripts/shac/bazel.star:register_all_checks,
 #     //scripts/shac/bazel_lint/checks/BUILD.bazel:all_check_files,
 #     //scripts/shac/bazel_lint/checks/tests/BUILD.bazel:all_check_test_files,
-#     //scripts/shac/bazel_lint/checks/tests/checks_test.star:run_all_check_tests,
 # )
 
 # Importing the check modules registers them with the framework.

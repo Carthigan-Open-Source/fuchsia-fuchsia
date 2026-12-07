@@ -80,9 +80,3 @@ def test_ignored_file_types():
         "src/BUILD.bazel": _MISSING_VISIBILITY_CONTENT,
     })
     asserts.eq(res.findings, ())
-
-def run_bzl_require_load_visibility_tests():
-    """Runs all bzl_require_load_visibility tests."""
-    test_missing_load_visibility()
-    test_allowed_load_visibility()
-    test_ignored_file_types()

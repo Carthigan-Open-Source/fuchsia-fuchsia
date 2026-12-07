@@ -136,9 +136,3 @@ def test_ignored_file_types():
         "WORKSPACE.bazel": 'exports_files(["exported_from_workspace.txt"])\n',
     })
     asserts.eq(res.findings, ())
-
-def run_visibility_for_public_by_default_types_tests():
-    """Runs all visibility_for_public_by_default_types tests."""
-    test_missing_explicit_visibility()
-    test_allowed_explicit_visibility()
-    test_ignored_file_types()

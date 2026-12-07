@@ -153,9 +153,3 @@ def test_policy_exempt_paths():
         "build/bazel_sdk/fuchsia_rules_common/packages/BUILD.bazel": _VIOLATION_BUILD,
     })
     asserts.eq(res.findings, ())
-
-def run_host_constraints_tests():
-    """Runs all host_constraints tests."""
-    test_disallowed_host_constraints()
-    test_allowed_host_constraints()
-    test_policy_exempt_paths()

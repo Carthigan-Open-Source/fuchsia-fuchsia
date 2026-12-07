@@ -413,13 +413,3 @@ def test_policy_exempt_vendor_directory():
         "vendor/foo/bar/BUILD.bazel": _VIOLATION_TARGET,
     })
     asserts.eq(res.findings, ())
-
-def run_vendor_paths_tests():
-    """Runs all vendor_paths tests."""
-    test_disallowed_vendor_load_visibility()
-    test_disallowed_vendor_package_groups()
-    test_disallowed_vendor_default_visibility()
-    test_disallowed_vendor_target_visibility()
-    test_disallowed_general_vendor_paths()
-    test_allowed_vendor_paths()
-    test_policy_exempt_vendor_directory()

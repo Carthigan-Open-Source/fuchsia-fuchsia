@@ -104,6 +104,6 @@ When adding a new Fuchsia wrapper macro or rule equivalent for an upstream
    * Document the new `.bzl` file and symbol in the
      [Wrapper Macros and Rules](#wrapper-macros-and-rules) section above.
 6. **Verify tests and checks**:
-   * Run `fx test --host @//scripts/shac/tests:bazel_test`.
+   * Run `fx test --host @//scripts/shac/bazel_lint/checks/tests:fuchsia_wrappers_test`.
    * Run `fx host-tool shac check --only bazel_fuchsia_wrappers --all`.
    * Run `fx doc-checker`.

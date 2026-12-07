@@ -35,14 +35,14 @@ Each check is implemented as a small module in this directory that subclasses
 4. **Add tests and build targets** (kept in sync with
    [`__init__.py`](./__init__.py) via `LINT.IfChange`):
    * Add a Starlark check test file in
-     `scripts/shac/bazel_lint/checks/tests/<check_name>_test.star` and invoke its
-     test runner function in [`tests/checks_test.star`](./tests/checks_test.star)
-     (which is executed by
-     [`//scripts/shac/tests/bazel_test.star`](../../tests/bazel_test.star)).
-   * Update build targets so the new files are staged into the runfiles of
-     `//scripts/shac/tests:bazel_test`:
-     * Add `<check_name>.py` to [`BUILD.bazel`](./BUILD.bazel).
-     * Add `<check_name>_test.star` to [`tests/BUILD.bazel`](./tests/BUILD.bazel).
+     `scripts/shac/bazel_lint/checks/tests/<check_name>_test.star`. `shac test`
+     runs each of its `test_*` functions in parallel.
+   * Update build targets:
+     * Add `<check_name>.py` to [`BUILD.bazel`](./BUILD.bazel) so it's staged
+       into the runfiles of the tests that execute `bazel_lint`.
+     * Add `<check_name>` to `_CHECKS` in [`tests/BUILD.bazel`](./tests/BUILD.bazel),
+       which defines the `//scripts/shac/bazel_lint/checks/tests:<check_name>_test`
+       target.
    * Structure tests with clear separation between passing and failing cases:
      * Load `run_lint_test` from `./base_test.star` and define a file-local
        `_run_<check_name>_test(files)` wrapper at the top of
@@ -76,23 +76,24 @@ Each check is implemented as a small module in this directory that subclasses
      ```sh
      fx host-tool shac test scripts/shac/bazel_lint/checks/tests/<check_name>_test.star
      ```
-     To test all checks, run one of the following (the latter also runs the other Bazel shac tests):
+     To test all checks, run one of the following (the latter also runs the
+     other Bazel shac tests and the framework tests). `base_test.star` is
+     excluded because it only holds shared helpers, and `shac test` rejects
+     files without `test_*` functions:
      ```sh
-     fx host-tool shac test scripts/shac/bazel_lint/checks/tests/checks_test.star
-     fx host-tool shac test scripts/shac/tests/bazel_test.star
+     fx host-tool shac test $(ls scripts/shac/bazel_lint/checks/tests/*_test.star | grep -v /base_test.star)
+     fx host-tool shac test scripts/shac/tests/bazel_test.star $(ls scripts/shac/bazel_lint/checks/tests/*_test.star | grep -v /base_test.star)
      ```
    * **Hermetic Bazel test (required final validation)**:
      ```sh
-     fx test --host @//scripts/shac/tests:bazel_test
+     fx test --host @//scripts/shac/bazel_lint/checks/tests:<check_name>_test
      ```
-     This runs `bazel_test.star` inside Bazel's hermetic sandbox. While individual
-     `shac test` commands above are faster for iteration, this test MUST pass
-     before landing to ensure all necessary Python modules, AST checks, and test
-     files are declared in `BUILD.bazel` files and staged in runfiles.
-     If the target is not recognized by `fx test`, register it first by running:
-     ```sh
-     fx add-host-test //scripts/shac/tests
-     ```
+     This runs `<check_name>_test.star` inside Bazel's hermetic sandbox. While
+     individual `shac test` commands above are faster for iteration, this test
+     MUST pass before landing to ensure all necessary Python modules, AST
+     checks, and test files are declared in `BUILD.bazel` files and staged in
+     runfiles. If you modified the `bazel_lint` framework, also run
+     `fx test --host @//scripts/shac/tests:bazel_test`.
    * **Full-workspace check (`--all`)** (also run this whenever modifying an
      allowlist):
      ```sh

@@ -112,11 +112,3 @@ def test_ignored_file_types():
         "MODULE.bazel": _VIOLATION,
     })
     asserts.eq(res.findings, ())
-
-def run_fx_test_unique_package_tests():
-    """Runs all fx_test_unique_package tests."""
-    test_disallowed_shared_package()
-    test_disallowed_directory_shorthand()
-    test_disallowed_in_root_build_file()
-    test_allowed_separate_packages()
-    test_ignored_file_types()
