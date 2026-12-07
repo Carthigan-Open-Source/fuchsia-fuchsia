@@ -4,7 +4,10 @@
 
 #include "src/developer/debug/debug_agent/debugged_thread.h"
 
+#include <array>
+#include <cstring>
 #include <memory>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -19,12 +22,38 @@
 #include "src/developer/debug/debug_agent/remote_api.h"
 #include "src/developer/debug/ipc/protocol.h"
 #include "src/developer/debug/ipc/records.h"
+#include "src/developer/debug/shared/register_info.h"
 
 namespace debug_agent {
 
 using namespace debug_ipc;
 
 namespace {
+
+struct ThreadTestHarness {
+  static constexpr zx_koid_t kProcessKoid = 0x8723456;
+  static constexpr zx_koid_t kThreadKoid = 0x8723457;
+
+  MockDebugAgentHarness harness;
+  MockProcess* process = harness.AddProcess(kProcessKoid);
+  MockThread* thread = process->AddThread(kThreadKoid);
+};
+
+std::shared_ptr<MockExceptionHandle::TrackedState> DeliverHardcodedSoftwareBreakpoint(
+    MockProcess* process, MockThread* thread, uint64_t breakpoint_address) {
+  std::vector<uint8_t> break_bytes(arch::kBreakInstructionSize);
+  std::memcpy(break_bytes.data(), &arch::kBreakInstruction, arch::kBreakInstructionSize);
+  process->mock_process_handle().mock_memory().AddMemory(breakpoint_address, break_bytes);
+
+  GeneralRegisters regs;
+  regs.set_ip(breakpoint_address + arch::kExceptionOffsetForSoftwareBreakpoint);
+  thread->mock_thread_handle().SetGeneralRegisters(regs);
+
+  auto [exception, state] =
+      MockExceptionHandle::CreateTracked(debug_ipc::ExceptionType::kSoftwareBreakpoint);
+  thread->OnException(std::move(exception));
+  return state;
+}
 
 TEST(DebuggedThread, Resume) {
   MockDebugAgentHarness harness;
@@ -206,13 +235,12 @@ TEST(DebuggedThread, OnException) {
   // Update policy so that general exceptions are handled initially as
   // second-chance.
   const debug_ipc::UpdateGlobalSettingsRequest request = {
-      .exception_strategies =
+      .exception_strategies = {
           {
-              {
-                  .type = debug_ipc::ExceptionType::kGeneral,
-                  .value = debug_ipc::ExceptionStrategy::kSecondChance,
-              },
+              .type = debug_ipc::ExceptionType::kGeneral,
+              .value = debug_ipc::ExceptionStrategy::kSecondChance,
           },
+      },
   };
   debug_ipc::UpdateGlobalSettingsReply reply;
   remote_api->OnUpdateGlobalSettings(request, &reply);
@@ -257,6 +285,322 @@ TEST(DebuggedThread, OnException) {
 
     EXPECT_EQ(debug_ipc::ExceptionStrategy::kNone, applied_strategy);
   }
+}
+
+TEST(DebuggedThread, DetachReleasesNonDebugExceptionsAsTryNextAndClearsSingleStep) {
+  constexpr std::array<debug_ipc::ExceptionType, 4> kNonDebugTypes = {
+      debug_ipc::ExceptionType::kGeneral,
+      debug_ipc::ExceptionType::kPageFault,
+      debug_ipc::ExceptionType::kPolicyError,
+      debug_ipc::ExceptionType::kUndefinedInstruction,
+  };
+
+  for (debug_ipc::ExceptionType type : kNonDebugTypes) {
+    SCOPED_TRACE(debug_ipc::ExceptionTypeToString(type));
+
+    ThreadTestHarness test;
+
+    test.thread->thread_handle().SetSingleStep(true);
+    ASSERT_TRUE(test.thread->mock_thread_handle().single_step());
+    ASSERT_FALSE(test.thread->is_client_suspended());
+
+    auto [exception, state] = MockExceptionHandle::CreateTracked(type);
+    test.thread->OnException(std::move(exception));
+    ASSERT_TRUE(test.thread->in_exception());
+
+    test.process->DetachFromProcess();
+
+    EXPECT_FALSE(test.thread->in_exception());
+    EXPECT_TRUE(test.thread->running());
+    EXPECT_EQ(ExceptionHandle::Resolution::kTryNext, state->resolution);
+    EXPECT_FALSE(state->strategy_set);
+    EXPECT_FALSE(test.thread->mock_thread_handle().single_step());
+  }
+}
+
+TEST(DebuggedThread, DetachClearsClientSuspend) {
+  ThreadTestHarness test;
+
+  test.thread->ClientSuspend();
+  ASSERT_TRUE(test.thread->is_client_suspended());
+  ASSERT_TRUE(test.thread->mock_thread_handle().is_suspended());
+
+  test.process->DetachFromProcess();
+
+  EXPECT_FALSE(test.thread->is_client_suspended());
+  EXPECT_FALSE(test.thread->mock_thread_handle().is_suspended());
+}
+
+TEST(DebuggedThread, DetachMarksDebuggerSoftwareBreakpointHandled) {
+  ThreadTestHarness test;
+
+  constexpr uint64_t kBreakpointAddress = 0x1000;
+  test.process->mock_process_handle().mock_memory().AddMemory(kBreakpointAddress, {0, 0, 0, 0});
+  ASSERT_TRUE(
+      test.harness.AddOrChangeBreakpoint(1, ThreadTestHarness::kProcessKoid, kBreakpointAddress)
+          .ok());
+
+  GeneralRegisters regs;
+  regs.set_ip(kBreakpointAddress + arch::kExceptionOffsetForSoftwareBreakpoint);
+  test.thread->mock_thread_handle().SetGeneralRegisters(regs);
+
+  auto [exception, state] =
+      MockExceptionHandle::CreateTracked(debug_ipc::ExceptionType::kSoftwareBreakpoint);
+  test.thread->OnException(std::move(exception));
+  ASSERT_TRUE(test.thread->in_exception());
+
+  test.process->DetachFromProcess();
+  EXPECT_FALSE(test.thread->in_exception());
+  EXPECT_EQ(ExceptionHandle::Resolution::kHandled, state->resolution);
+}
+
+TEST(DebuggedThread, DetachMarksDebuggerHardwareBreakpointHandled) {
+  ThreadTestHarness test;
+
+  constexpr uint64_t kHwBpAddr = 0x6000;
+  ASSERT_TRUE(test.harness
+                  .AddOrChangeBreakpoint(2, ThreadTestHarness::kProcessKoid, kHwBpAddr,
+                                         debug_ipc::BreakpointType::kHardware)
+                  .ok());
+
+  GeneralRegisters regs;
+  regs.set_ip(kHwBpAddr);
+  test.thread->mock_thread_handle().SetGeneralRegisters(regs);
+
+  auto [exception, state] =
+      MockExceptionHandle::CreateTracked(debug_ipc::ExceptionType::kHardwareBreakpoint);
+  test.thread->OnException(std::move(exception));
+  ASSERT_TRUE(test.thread->in_exception());
+
+  test.process->DetachFromProcess();
+  EXPECT_FALSE(test.thread->in_exception());
+  EXPECT_EQ(ExceptionHandle::Resolution::kHandled, state->resolution);
+}
+
+TEST(DebuggedThread, DetachReleasesUnmatchedDebugExceptionsAsTryNext) {
+  // Unmatched hardware breakpoint.
+  {
+    ThreadTestHarness test;
+
+    GeneralRegisters regs;
+    regs.set_ip(0x6000);
+    test.thread->mock_thread_handle().SetGeneralRegisters(regs);
+
+    auto [exception, state] =
+        MockExceptionHandle::CreateTracked(debug_ipc::ExceptionType::kHardwareBreakpoint);
+    test.thread->OnException(std::move(exception));
+    ASSERT_TRUE(test.thread->in_exception());
+
+    test.thread->OnProcessDetaching();
+    EXPECT_FALSE(test.thread->in_exception());
+    EXPECT_TRUE(test.thread->running());
+    EXPECT_EQ(ExceptionHandle::Resolution::kTryNext, state->resolution);
+    EXPECT_FALSE(state->strategy_set);
+  }
+
+  // Unmatched watchpoint.
+  {
+    ThreadTestHarness test;
+
+    constexpr debug::AddressRange kRange(0x7000, 0x7004);
+    DebugRegisters debug_regs;
+    auto slot = debug_regs.SetWatchpoint(debug_ipc::BreakpointType::kWrite, kRange, 4);
+    ASSERT_TRUE(slot.has_value());
+    debug_regs.SetForHitWatchpoint(slot->slot);
+    test.thread->mock_thread_handle().SetDebugRegisters(debug_regs);
+
+    auto [exception, state] =
+        MockExceptionHandle::CreateTracked(debug_ipc::ExceptionType::kWatchpoint);
+    test.thread->OnException(std::move(exception));
+    ASSERT_TRUE(test.thread->in_exception());
+
+    test.thread->OnProcessDetaching();
+    EXPECT_FALSE(test.thread->in_exception());
+    EXPECT_TRUE(test.thread->running());
+    EXPECT_EQ(ExceptionHandle::Resolution::kTryNext, state->resolution);
+    EXPECT_FALSE(state->strategy_set);
+  }
+}
+
+TEST(DebuggedThread, DetachMarksDebuggerSingleStepHandled) {
+  ThreadTestHarness test;
+
+  test.thread->OnException(
+      MockExceptionHandle::CreateTracked(debug_ipc::ExceptionType::kGeneral).first);
+  ASSERT_TRUE(test.thread->in_exception());
+
+  test.harness.Resume(debug_ipc::ResumeRequest::How::kStepInstruction,
+                      ThreadTestHarness::kProcessKoid, ThreadTestHarness::kThreadKoid);
+  ASSERT_FALSE(test.thread->in_exception());
+  ASSERT_TRUE(test.thread->mock_thread_handle().single_step());
+
+  auto [step_exception, step_state] =
+      MockExceptionHandle::CreateTracked(debug_ipc::ExceptionType::kSingleStep);
+  test.thread->OnException(std::move(step_exception));
+  ASSERT_TRUE(test.thread->in_exception());
+
+  test.process->DetachFromProcess();
+  EXPECT_FALSE(test.thread->in_exception());
+  EXPECT_EQ(ExceptionHandle::Resolution::kHandled, step_state->resolution);
+  EXPECT_FALSE(test.thread->mock_thread_handle().single_step());
+}
+
+TEST(DebuggedThread, DetachClearsSingleStepWhenActivelySteppingWithoutException) {
+  // Active client single-step.
+  {
+    ThreadTestHarness test;
+
+    test.thread->OnException(
+        MockExceptionHandle::CreateTracked(debug_ipc::ExceptionType::kGeneral).first);
+    ASSERT_TRUE(test.thread->in_exception());
+
+    test.harness.Resume(debug_ipc::ResumeRequest::How::kStepInstruction,
+                        ThreadTestHarness::kProcessKoid, ThreadTestHarness::kThreadKoid);
+    ASSERT_FALSE(test.thread->in_exception());
+    ASSERT_TRUE(test.thread->mock_thread_handle().single_step());
+    ASSERT_FALSE(test.thread->mock_thread_handle().is_suspended());
+
+    const int wait_calls_before_detach =
+        test.thread->mock_thread_handle().wait_for_suspension_calls();
+    test.thread->OnProcessDetaching();
+    EXPECT_FALSE(test.thread->mock_thread_handle().single_step());
+    EXPECT_GT(test.thread->mock_thread_handle().wait_for_suspension_calls_at_last_set_single_step(),
+              wait_calls_before_detach);
+    EXPECT_TRUE(test.thread->mock_thread_handle().single_step_set_while_suspended());
+    EXPECT_FALSE(test.thread->mock_thread_handle().is_suspended());
+  }
+
+  // Active breakpoint step-over with an async client suspend.
+  {
+    ThreadTestHarness test;
+
+    test.thread->set_stepping_over_breakpoint(true);
+    test.thread->thread_handle().SetSingleStep(true);
+    test.thread->ClientSuspend(/*synchronous=*/false);
+    ASSERT_TRUE(test.thread->mock_thread_handle().single_step());
+    ASSERT_TRUE(test.thread->is_client_suspended());
+
+    const int wait_calls_before_detach =
+        test.thread->mock_thread_handle().wait_for_suspension_calls();
+    test.thread->OnProcessDetaching();
+    EXPECT_FALSE(test.thread->stepping_over_breakpoint());
+    EXPECT_FALSE(test.thread->mock_thread_handle().single_step());
+    EXPECT_GT(test.thread->mock_thread_handle().wait_for_suspension_calls_at_last_set_single_step(),
+              wait_calls_before_detach);
+    EXPECT_TRUE(test.thread->mock_thread_handle().single_step_set_while_suspended());
+    EXPECT_FALSE(test.thread->is_client_suspended());
+    EXPECT_FALSE(test.thread->mock_thread_handle().is_suspended());
+  }
+}
+
+TEST(DebuggedThread, DetachReleasesHardcodedSoftwareBreakpointAsTryNext) {
+  ThreadTestHarness test;
+
+  constexpr uint64_t kBreakpointAddress = 0x2000;
+  auto state = DeliverHardcodedSoftwareBreakpoint(test.process, test.thread, kBreakpointAddress);
+  ASSERT_TRUE(test.thread->in_exception());
+
+  test.thread->OnProcessDetaching();
+  EXPECT_FALSE(test.thread->in_exception());
+  EXPECT_EQ(ExceptionHandle::Resolution::kTryNext, state->resolution);
+  EXPECT_FALSE(state->strategy_set);
+
+  auto post_regs = test.thread->mock_thread_handle().GetGeneralRegisters();
+  ASSERT_TRUE(post_regs.has_value());
+  EXPECT_EQ(kBreakpointAddress + arch::kExceptionOffsetForSoftwareBreakpoint, post_regs->ip());
+}
+
+TEST(DebuggedThread, WriteRegistersClearsRewoundSoftwareBreakpointIpBeforeDetach) {
+  ThreadTestHarness test;
+
+  constexpr uint64_t kBreakpointAddress = 0x2000;
+  auto state = DeliverHardcodedSoftwareBreakpoint(test.process, test.thread, kBreakpointAddress);
+  ASSERT_TRUE(test.thread->in_exception());
+
+  constexpr uint64_t kNewIp = 0x3000;
+  const debug::RegisterID ip_id =
+      GetSpecialRegisterID(arch::GetCurrentArch(), debug::SpecialRegisterType::kIP);
+  test.thread->WriteRegisters({debug::RegisterValue(ip_id, kNewIp)});
+  GeneralRegisters updated_regs;
+  updated_regs.set_ip(kNewIp);
+  test.thread->mock_thread_handle().SetGeneralRegisters(updated_regs);
+
+  test.thread->OnProcessDetaching();
+  EXPECT_FALSE(test.thread->in_exception());
+  EXPECT_EQ(ExceptionHandle::Resolution::kTryNext, state->resolution);
+
+  auto post_regs = test.thread->mock_thread_handle().GetGeneralRegisters();
+  ASSERT_TRUE(post_regs.has_value());
+  EXPECT_EQ(kNewIp, post_regs->ip());
+}
+
+TEST(DebuggedThread, HardcodedSoftwareBreakpointClientResumeMarksHandled) {
+  ThreadTestHarness test;
+
+  constexpr uint64_t kBreakpointAddress = 0x2000;
+  auto state = DeliverHardcodedSoftwareBreakpoint(test.process, test.thread, kBreakpointAddress);
+  ASSERT_TRUE(test.thread->in_exception());
+
+  test.harness.Resume(debug_ipc::ResumeRequest::How::kResolveAndContinue,
+                      ThreadTestHarness::kProcessKoid, ThreadTestHarness::kThreadKoid);
+  EXPECT_FALSE(test.thread->in_exception());
+  EXPECT_EQ(ExceptionHandle::Resolution::kHandled, state->resolution);
+
+  auto post_regs = test.thread->mock_thread_handle().GetGeneralRegisters();
+  ASSERT_TRUE(post_regs.has_value());
+  EXPECT_EQ(kBreakpointAddress + arch::kBreakInstructionSize, post_regs->ip());
+}
+
+TEST(DebuggedThread, DetachMarksRacedSoftwareBreakpointHandledWithoutModifyingIp) {
+  ThreadTestHarness test;
+
+  constexpr uint64_t kBreakpointAddress = 0x2000;
+  test.process->mock_process_handle().mock_memory().AddMemory(kBreakpointAddress, {0, 0, 0, 0});
+
+  GeneralRegisters regs;
+  regs.set_ip(kBreakpointAddress + arch::kExceptionOffsetForSoftwareBreakpoint);
+  test.thread->mock_thread_handle().SetGeneralRegisters(regs);
+
+  auto [exception, state] =
+      MockExceptionHandle::CreateTracked(debug_ipc::ExceptionType::kSoftwareBreakpoint);
+  test.thread->OnException(std::move(exception));
+  ASSERT_TRUE(test.thread->in_exception());
+
+  auto pre_detach_regs = test.thread->mock_thread_handle().GetGeneralRegisters();
+  ASSERT_TRUE(pre_detach_regs.has_value());
+  ASSERT_EQ(kBreakpointAddress, pre_detach_regs->ip());
+
+  test.thread->OnProcessDetaching();
+  EXPECT_FALSE(test.thread->in_exception());
+  EXPECT_EQ(ExceptionHandle::Resolution::kHandled, state->resolution);
+  EXPECT_FALSE(state->strategy_set);
+
+  auto post_regs = test.thread->mock_thread_handle().GetGeneralRegisters();
+  ASSERT_TRUE(post_regs.has_value());
+  EXPECT_EQ(kBreakpointAddress, post_regs->ip());
+}
+
+TEST(DebuggedThread, DetachReleasesLimboSoftwareBreakpointAsTryNextWithoutAdvancingIp) {
+  ThreadTestHarness test;
+
+  constexpr uint64_t kExceptionIp = 0x2001;
+  GeneralRegisters regs;
+  regs.set_ip(kExceptionIp);
+  test.thread->mock_thread_handle().SetGeneralRegisters(regs);
+
+  auto [exception, state] =
+      MockExceptionHandle::CreateTracked(debug_ipc::ExceptionType::kSoftwareBreakpoint);
+  test.thread->set_exception_handle(std::move(exception));
+  ASSERT_TRUE(test.thread->in_exception());
+
+  test.thread->OnProcessDetaching();
+  EXPECT_FALSE(test.thread->in_exception());
+  EXPECT_EQ(ExceptionHandle::Resolution::kTryNext, state->resolution);
+  EXPECT_FALSE(state->strategy_set);
+
+  auto post_regs = test.thread->mock_thread_handle().GetGeneralRegisters();
+  ASSERT_TRUE(post_regs.has_value());
+  EXPECT_EQ(kExceptionIp, post_regs->ip());
 }
 
 }  // namespace

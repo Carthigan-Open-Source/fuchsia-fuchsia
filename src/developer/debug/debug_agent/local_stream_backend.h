@@ -45,17 +45,23 @@ class LocalStreamBackend : public debug::BufferedStream {
   virtual void HandleNotifyLog(debug_ipc::NotifyLog) {}
 
   // BufferedStream implementation.
-  bool Start() override { return true; }
+  bool Start() override {
+    valid_ = true;
+    return true;
+  }
   bool Stop() override { return true; }
-  bool IsValid() override { return true; }
+  bool IsValid() override { return valid_; }
 
   // The stream will call this function to send the data to whatever backend it
   // is connected to. It returns how much of the input message it could actually
   // write. For this tests purposes, we always read the whole message.
   size_t ConsumeStreamBufferData(const char* data, size_t len) override;
 
+ protected:
+  void ResetInternal() override { valid_ = false; }
+
  private:
-  void ResetInternal() override {}
+  bool valid_ = true;
 };
 
 }  // namespace debug_agent

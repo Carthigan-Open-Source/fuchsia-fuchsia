@@ -114,35 +114,19 @@ DebuggedProcess::~DebuggedProcess() {
 void DebuggedProcess::DetachFromProcess() {
   DEBUG_LOG(Process) << LogPreamble(this) << "DetachFromProcess";
 
-  // 1. Remove installed software breakpoints. We need to tell each thread that this will happen.
-  for (auto& [address, breakpoint] : software_breakpoints_) {
-    for (auto& [thread_koid, thread] : threads_) {
-      thread->WillDeleteProcessBreakpoint(breakpoint.get());
-    }
-  }
-
-  for (auto& [address, breakpoint] : hardware_breakpoints_) {
-    for (auto& thread_koid : breakpoint->installed_threads()) {
-      auto thread = GetThread(thread_koid);
-      if (!thread) {
-        // Might have raced with thread destruction.
-        continue;
-      }
-
-      thread->WillDeleteProcessBreakpoint(breakpoint.get());
-    }
-  }
-
-  // Clear the resources.
+  // 1. Clear installed breakpoints, watchpoints, and queued step-overs before detaching threads;
+  // OnProcessDetaching() clears each thread's current_breakpoint_ unconditionally.
   software_breakpoints_.clear();
   hardware_breakpoints_.clear();
   watchpoints_.clear();
+  step_over_queue_.clear();
 
-  // 2. Resume threads. Technically a 0'ed request would work, but being explicit is future-proof.
-  debug_ipc::ResumeRequest resume_request = {};
-  resume_request.how = debug_ipc::ResumeRequest::How::kResolveAndContinue;
-  resume_request.ids.push_back({.process = koid(), .thread = 0});
-  OnResume(resume_request);
+  // 2. Detach threads so stopped non-debug and hardcoded breakpoint exceptions release as
+  // TRY_NEXT while debugger-owned exceptions and suspensions resume cleanly.
+  suspend_new_threads_ = false;
+  for (auto& [thread_koid, thread] : threads_) {
+    thread->OnProcessDetaching();
+  }
 
   // 3. Unbind from notifications (this will detach from the process).
   process_handle_->Detach();

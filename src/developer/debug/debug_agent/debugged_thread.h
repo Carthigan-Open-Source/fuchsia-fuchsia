@@ -6,6 +6,8 @@
 #define SRC_DEVELOPER_DEBUG_DEBUG_AGENT_DEBUGGED_THREAD_H_
 
 #include <cstdint>
+#include <memory>
+#include <optional>
 
 #include "src/developer/debug/debug_agent/arch.h"
 #include "src/developer/debug/debug_agent/automation_handler.h"
@@ -47,15 +49,28 @@ class DebuggedThread {
   NativeThreadHandle& handle() { return thread_handle_->GetNativeHandle(); }
   const NativeThreadHandle& handle() const { return thread_handle_->GetNativeHandle(); }
 
-  ExceptionHandle* exception_handle() { return exception_handle_.get(); }
-  const ExceptionHandle* exception_handle() const { return exception_handle_.get(); }
+  ExceptionHandle* exception_handle() { return exception_ ? exception_->handle.get() : nullptr; }
+  const ExceptionHandle* exception_handle() const {
+    return exception_ ? exception_->handle.get() : nullptr;
+  }
   void set_exception_handle(std::unique_ptr<ExceptionHandle> exception) {
-    exception_handle_ = std::move(exception);
+    if (exception) {
+      exception_.emplace(ExceptionState{.handle = std::move(exception)});
+    } else {
+      exception_.reset();
+    }
   }
 
   fxl::WeakPtr<DebuggedThread> GetWeakPtr();
 
   void OnException(std::unique_ptr<ExceptionHandle> exception_handle);
+
+  // Detaches from this thread when its process detaches. Debugger-owned exceptions (debugger
+  // breakpoints, loader breakpoints, and debugger single-steps) resolve as handled, while
+  // non-debug, limbo, and unmatched debug exceptions release with TRY_NEXT (restoring any rewound
+  // software breakpoint instruction pointer) without modifying the strategy. Active single-step
+  // state and client suspensions are also cleared.
+  void OnProcessDetaching();
 
   // Resumes execution of the thread from the perspective of the client. The thread should currently
   // be in a stopped state. If it's not stopped from the client's perspective (client suspend or in
@@ -124,7 +139,7 @@ class DebuggedThread {
   // Notification that a ProcessBreakpoint is about to be deleted.
   void WillDeleteProcessBreakpoint(ProcessBreakpoint* bp);
 
-  bool in_exception() const { return !!exception_handle_; }
+  bool in_exception() const { return exception_.has_value(); }
 
   bool stepping_over_breakpoint() const { return stepping_over_breakpoint_; }
   void set_stepping_over_breakpoint(bool so) { stepping_over_breakpoint_ = so; }
@@ -135,17 +150,24 @@ class DebuggedThread {
     kResume,  // The thread should be resumed from this exception.
   };
 
+  struct ExceptionState;
+
   // Resumes the thread according to the current run mode. This handles stepping over breakpoints
   // and will resolve any exceptions.
   void ResumeFromException();
 
   // Some of these need to update the general registers in response to handling the exception. These
   // ones take a non-const GeneralRegisters reference.
-  void HandleSingleStep(debug_ipc::NotifyException*, const GeneralRegisters& regs);
-  void HandleGeneralException(debug_ipc::NotifyException*, const GeneralRegisters& regs);
-  void HandleSoftwareBreakpoint(debug_ipc::NotifyException*, GeneralRegisters& regs);
-  void HandleHardwareBreakpoint(debug_ipc::NotifyException*, GeneralRegisters& regs);
-  void HandleWatchpoint(debug_ipc::NotifyException*, const GeneralRegisters& regs);
+  void HandleSingleStep(debug_ipc::NotifyException*, const GeneralRegisters& regs,
+                        ExceptionState& state);
+  void HandleGeneralException(debug_ipc::NotifyException*, const GeneralRegisters& regs,
+                              ExceptionState& state);
+  void HandleSoftwareBreakpoint(debug_ipc::NotifyException*, GeneralRegisters& regs,
+                                ExceptionState& state);
+  void HandleHardwareBreakpoint(debug_ipc::NotifyException*, GeneralRegisters& regs,
+                                ExceptionState& state);
+  void HandleWatchpoint(debug_ipc::NotifyException*, const GeneralRegisters& regs,
+                        ExceptionState& state);
 
   void SendExceptionNotification(debug_ipc::NotifyException*, const GeneralRegisters& regs);
 
@@ -153,7 +175,8 @@ class DebuggedThread {
   // given breakpoint array for all matches.
   OnStop UpdateForSoftwareBreakpoint(GeneralRegisters& regs,
                                      std::vector<debug_ipc::BreakpointStats>& hit_breakpoints,
-                                     std::vector<debug_ipc::ThreadRecord>& other_affected_threads);
+                                     std::vector<debug_ipc::ThreadRecord>& other_affected_threads,
+                                     ExceptionState& state);
 
   // Handles an exception corresponding to a ProcessBreakpoint. All Breakpoints affected will have
   // their updated stats added to *hit_breakpoints.
@@ -170,6 +193,22 @@ class DebuggedThread {
 
   // Sets the current single step flag for the current run mode.
   void SetSingleStepForRunMode();
+
+  // Per-exception state held while the thread is stopped on an exception.
+  // Invariant: exception_.has_value() <=> exception_->handle != nullptr.
+  struct ExceptionState {
+    std::unique_ptr<ExceptionHandle> handle;
+
+    // True when the current exception is a debugger-initiated stop (debugger breakpoint,
+    // raced-removal software breakpoint, loader breakpoint, or debugger single-step) that should
+    // resolve as handled on detach instead of releasing as TRY_NEXT.
+    bool is_debugger_owned = false;
+
+    // True when UpdateForSoftwareBreakpoint() rewound the instruction pointer for an unmatched
+    // hardcoded software breakpoint so OnProcessDetaching() can restore it before releasing
+    // TRY_NEXT.
+    bool rewound_sw_breakpoint_ip = false;
+  };
 
   std::unique_ptr<ThreadHandle> thread_handle_;
 
@@ -192,7 +231,7 @@ class DebuggedThread {
   std::unique_ptr<SuspendHandle> client_suspend_handle_;
 
   // Active if the thread is currently on an exception.
-  std::unique_ptr<ExceptionHandle> exception_handle_;
+  std::optional<ExceptionState> exception_;
 
   // Indicates when we're single-stepping over a breakpoint. This is required because it's
   // internally generated and needs to override the run_mode_.

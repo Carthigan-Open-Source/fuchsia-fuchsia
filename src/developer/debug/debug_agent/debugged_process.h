@@ -199,17 +199,18 @@ class DebuggedProcess : public ProcessHandleObserver {
   // breakpoints know so that it can resume the stepped over threads.
   void OnBreakpointFinishedSteppingOver();
 
-  // This function will gracefully detach from the underlying zircon process.
-  // Detaching correctly requires several steps:
+  // Gracefully detaches from the underlying zircon process:
   //
-  // 1. Remove the installed breakpoints.
+  // 1. Remove all installed breakpoints (software, hardware, and watchpoints) and clear
+  // step_over_queue_; OnProcessDetaching() clears each thread's current_breakpoint_
+  // unconditionally.
   //
-  // 2. Resume threads from the exception. Only threads that are stopped on an
-  // exception should be resumed. This is because otherwise zircon will treat
-  // this exception as unhandled and will bubble up the exception upwards,
-  // probably resulting in a crash.
+  // 2. Detach each thread via DebuggedThread::OnProcessDetaching(). Debugger-owned exceptions
+  // resolve as handled, while non-debug, limbo, and unmatched debug exceptions release with
+  // TRY_NEXT (restoring any rewound software breakpoint IP) without altering strategy so downstream
+  // handlers observe them. Active single-step state and client suspensions are also cleared.
   //
-  // 3. Unbind the exception port.
+  // 3. Unbind from process notifications.
   void DetachFromProcess();
 
   // Queue of breakpoints that are currently being stepped over.

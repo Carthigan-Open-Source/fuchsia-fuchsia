@@ -8,6 +8,7 @@
 #include <zircon/status.h>
 
 #include <functional>
+#include <memory>
 #include <optional>
 #include <utility>
 
@@ -27,6 +28,28 @@ class MockExceptionHandle : public ExceptionHandle {
   // have MockExceptionHandle as copyable.
   using SetStateCallback = std::function<void(Resolution)>;
   using SetStrategyCallback = std::function<void(debug_ipc::ExceptionStrategy)>;
+
+  struct TrackedState {
+    Resolution resolution = Resolution::kTryNext;
+    debug_ipc::ExceptionStrategy strategy = debug_ipc::ExceptionStrategy::kNone;
+    bool strategy_set = false;
+  };
+
+  static std::pair<std::unique_ptr<MockExceptionHandle>, std::shared_ptr<TrackedState>>
+  CreateTracked(debug_ipc::ExceptionType type, debug_ipc::ExceptionStrategy initial_strategy =
+                                                   debug_ipc::ExceptionStrategy::kFirstChance) {
+    auto state = std::make_shared<TrackedState>();
+    auto exception = std::make_unique<MockExceptionHandle>(
+        [state](Resolution new_res) { state->resolution = new_res; },
+        [state](debug_ipc::ExceptionStrategy new_strategy) {
+          state->strategy = new_strategy;
+          state->strategy_set = true;
+        });
+    exception->set_type(type);
+    exception->SetStrategy(initial_strategy);
+    *state = TrackedState{};
+    return {std::move(exception), std::move(state)};
+  }
 
   MockExceptionHandle() = default;
 

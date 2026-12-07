@@ -124,6 +124,11 @@ Callers and implementations must preserve these invariants:
   `MockJobHandle` ignore them on `kDebugger` watches so downstream exception
   channels handle them. Process attachment uses the process debugger exception
   channel instead.
+- `DebuggedProcess::DetachFromProcess()` calls
+  `DebuggedThread::OnProcessDetaching()` on each thread so threads stopped on
+  non-debug exceptions or hardcoded software breakpoints release their exception
+  handles with `TRY_NEXT` without mutating strategy, while debugger-owned debug
+  exceptions and client suspends resume normally.
 - Job and process attachments with `kMinimal` or `kNone` priority do not claim
   the debugger exception channel and do not receive upfront
   `ZX_EXCP_PROCESS_STARTING` or `ZX_EXCP_THREAD_STARTING` notifications.

@@ -162,7 +162,11 @@ bool MockThreadHandle::SetDebugRegisters(const DebugRegisters& regs) {
   return true;
 }
 
-void MockThreadHandle::SetSingleStep(bool single_step) { single_step_ = single_step; }
+void MockThreadHandle::SetSingleStep(bool single_step) {
+  single_step_ = single_step;
+  single_step_set_while_suspended_ = is_suspended();
+  wait_for_suspension_calls_at_last_set_single_step_ = wait_for_suspension_calls();
+}
 
 std::vector<debug::RegisterValue> MockThreadHandle::ReadRegisters(
     const std::vector<debug::RegisterCategory>& cats_to_get) const {

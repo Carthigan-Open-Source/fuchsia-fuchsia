@@ -14,8 +14,10 @@
 #include "lib/async/default.h"
 #include "src/developer/debug/debug_agent/mock_component_manager.h"
 #include "src/developer/debug/debug_agent/mock_debug_agent_harness.h"
+#include "src/developer/debug/debug_agent/mock_exception_handle.h"
 #include "src/developer/debug/debug_agent/mock_process.h"
 #include "src/developer/debug/debug_agent/mock_process_handle.h"
+#include "src/developer/debug/debug_agent/mock_system_interface.h"
 #include "src/developer/debug/debug_agent/mock_thread.h"
 #include "src/developer/debug/debug_agent/process_info_iterator.h"
 #include "src/developer/debug/ipc/protocol.h"
@@ -531,6 +533,29 @@ TEST_F(DebugAgentServerTestWithClient, OnFatalException) {
   ASSERT_EQ(client().GetExceptions().size(), 1u);
   EXPECT_TRUE(client().GetExceptions()[0].thread());
   EXPECT_EQ(*client().GetExceptions()[0].thread(), kThreadKoid);
+}
+
+TEST_F(DebugAgentServerTestWithClient, OnFatalExceptionAutoDetachesWithTryNext) {
+  agent()->Disconnect();
+  ASSERT_FALSE(agent()->is_connected());
+
+  constexpr zx_koid_t kProcessKoid = 0x1234;
+  constexpr zx_koid_t kThreadKoid = 0x2345;
+  auto mock_process = harness()->AddProcess(kProcessKoid);
+  auto mock_thread = mock_process->AddThread(kThreadKoid);
+
+  auto [exception, exception_state] = MockExceptionHandle::CreateTracked(
+      debug_ipc::ExceptionType::kGeneral, debug_ipc::ExceptionStrategy::kSecondChance);
+
+  mock_thread->OnException(std::move(exception));
+
+  loop().Run();
+  loop().RunUntilNoTasks();
+
+  ASSERT_EQ(client().GetExceptions().size(), 1u);
+  EXPECT_EQ(agent()->GetDebuggedProcess(kProcessKoid), nullptr);
+  EXPECT_EQ(exception_state->resolution, ExceptionHandle::Resolution::kTryNext);
+  EXPECT_FALSE(exception_state->strategy_set);
 }
 
 // Debug exception types should not send notifications to clients, e.g. single step, software

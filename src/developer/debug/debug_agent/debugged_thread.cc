@@ -93,9 +93,10 @@ DebuggedThread::~DebuggedThread() = default;
 fxl::WeakPtr<DebuggedThread> DebuggedThread::GetWeakPtr() { return weak_factory_.GetWeakPtr(); }
 
 void DebuggedThread::OnException(std::unique_ptr<ExceptionHandle> exception_handle) {
-  exception_handle_ = std::move(exception_handle);
+  FX_DCHECK(exception_handle);
+  ExceptionState& state = exception_.emplace(ExceptionState{.handle = std::move(exception_handle)});
 
-  debug_ipc::ExceptionType type = exception_handle_->GetType(*thread_handle_);
+  debug_ipc::ExceptionType type = state.handle->GetType(*thread_handle_);
 
   std::optional<GeneralRegisters> regs = thread_handle_->GetGeneralRegisters();
   if (!regs) {
@@ -110,7 +111,7 @@ void DebuggedThread::OnException(std::unique_ptr<ExceptionHandle> exception_hand
 
   debug_ipc::NotifyException exception{};
   exception.type = type;
-  exception.exception = exception_handle_->GetRecord();
+  exception.exception = state.handle->GetRecord();
   exception.timestamp = GetNowTimestamp();
 
   // TODO(https://fxbug.dev/42086129) clean up the single-step queue here (currently only handled in
@@ -119,16 +120,16 @@ void DebuggedThread::OnException(std::unique_ptr<ExceptionHandle> exception_hand
 
   switch (type) {
     case debug_ipc::ExceptionType::kSingleStep:
-      HandleSingleStep(&exception, *regs);
+      HandleSingleStep(&exception, *regs, state);
       return;
     case debug_ipc::ExceptionType::kSoftwareBreakpoint:
-      HandleSoftwareBreakpoint(&exception, *regs);
+      HandleSoftwareBreakpoint(&exception, *regs, state);
       return;
     case debug_ipc::ExceptionType::kHardwareBreakpoint:
-      HandleHardwareBreakpoint(&exception, *regs);
+      HandleHardwareBreakpoint(&exception, *regs, state);
       return;
     case debug_ipc::ExceptionType::kWatchpoint:
-      HandleWatchpoint(&exception, *regs);
+      HandleWatchpoint(&exception, *regs, state);
       return;
     case debug_ipc::ExceptionType::kNone:
     case debug_ipc::ExceptionType::kLast:
@@ -136,7 +137,7 @@ void DebuggedThread::OnException(std::unique_ptr<ExceptionHandle> exception_hand
     // TODO(donosoc): Should synthetic be general or invalid?
     case debug_ipc::ExceptionType::kSynthetic:
     default:
-      HandleGeneralException(&exception, *regs);
+      HandleGeneralException(&exception, *regs, state);
       return;
   }
 
@@ -145,7 +146,47 @@ void DebuggedThread::OnException(std::unique_ptr<ExceptionHandle> exception_hand
 
   // The exception was unhandled, so we close it so that the system can run its course. The
   // destructor would've done it anyway, but being explicit helps readability.
-  exception_handle_ = nullptr;
+  exception_.reset();
+}
+
+void DebuggedThread::OnProcessDetaching() {
+  const bool was_stepping =
+      stepping_over_breakpoint_ || debug_ipc::ResumeRequest::MakesStep(run_mode_);
+  run_mode_ = debug_ipc::ResumeRequest::How::kResolveAndContinue;
+  stepping_over_breakpoint_ = false;
+  current_breakpoint_ = nullptr;
+
+  if (exception_) {
+    if (exception_->is_debugger_owned) {
+      InternalResumeException();
+    } else {
+      if (exception_->rewound_sw_breakpoint_ip &&
+          arch::kExceptionOffsetForSoftwareBreakpoint != 0) {
+        if (std::optional<GeneralRegisters> regs = thread_handle_->GetGeneralRegisters()) {
+          regs->set_ip(regs->ip() + arch::kExceptionOffsetForSoftwareBreakpoint);
+          thread_handle_->SetGeneralRegisters(*regs);
+        } else {
+          LOGS(Warn) << "Could not read registers to restore software breakpoint IP on detach.";
+        }
+      }
+      SetSingleStepForRunMode();
+      exception_.reset();
+    }
+    client_suspend_handle_.reset();
+    return;
+  }
+
+  if (was_stepping || client_suspend_handle_) {
+    std::unique_ptr<SuspendHandle> suspend;
+    if (was_stepping) {
+      // Ensure the thread is synchronously suspended before clearing single-step state;
+      // client_suspend_handle_ may have been acquired asynchronously.
+      suspend = InternalSuspend(/*synchronous=*/true);
+    }
+    SetSingleStepForRunMode();
+    suspend.reset();
+    client_suspend_handle_.reset();
+  }
 }
 
 void DebuggedThread::ResumeFromException() {
@@ -160,8 +201,8 @@ void DebuggedThread::ResumeFromException() {
   } else {
     // Check whether we're resuming from a hardcoded breakpoint exception. If it is, continue from
     // the following instruction since the breakpoint instruction will never go away.
-    if (in_exception() && exception_handle_->GetType(*thread_handle_) ==
-                              debug_ipc::ExceptionType::kSoftwareBreakpoint) {
+    if (exception_ && exception_->handle->GetType(*thread_handle_) ==
+                          debug_ipc::ExceptionType::kSoftwareBreakpoint) {
       auto regs = thread_handle_->GetGeneralRegisters();
       // It's possible that the software breakpoint we see is newly installed, e.g., when a user
       // uninstall and reinstall a breakpoint at the same location. We shouldn't skip the breakpoint
@@ -179,7 +220,12 @@ void DebuggedThread::ResumeFromException() {
 }
 
 void DebuggedThread::HandleSingleStep(debug_ipc::NotifyException* exception,
-                                      const GeneralRegisters& regs) {
+                                      const GeneralRegisters& regs, ExceptionState& state) {
+  if (current_breakpoint_ || stepping_over_breakpoint_ ||
+      debug_ipc::ResumeRequest::MakesStep(run_mode_)) {
+    state.is_debugger_owned = true;
+  }
+
   if (current_breakpoint_) {
     // TODO(https://fxbug.dev/42086129) this single-step cleanup needs to be unconditionally
     // executed for any exception on the thread (not just here in the "single step" handler) because
@@ -244,8 +290,8 @@ void DebuggedThread::HandleSingleStep(debug_ipc::NotifyException* exception,
 }
 
 void DebuggedThread::HandleGeneralException(debug_ipc::NotifyException* exception,
-                                            const GeneralRegisters& regs) {
-  auto strategy = exception_handle_->GetStrategy();
+                                            const GeneralRegisters& regs, ExceptionState& state) {
+  auto strategy = state.handle->GetStrategy();
   if (strategy.is_error()) {
     LOGS(Warn) << "Failed to determine current exception strategy: "
                << strategy.error_value().message();
@@ -261,7 +307,7 @@ void DebuggedThread::HandleGeneralException(debug_ipc::NotifyException* exceptio
   auto applicable_strategy = debug_agent_->GetExceptionStrategy(exception->type);
   if (strategy.value() == debug_ipc::ExceptionStrategy::kFirstChance &&
       applicable_strategy == debug_ipc::ExceptionStrategy::kSecondChance) {
-    if (auto status = exception_handle_->SetStrategy(applicable_strategy); status.has_error()) {
+    if (auto status = state.handle->SetStrategy(applicable_strategy); status.has_error()) {
       LOGS(Warn) << "Failed to apply default exception strategy: " << status.message();
       return;
     }
@@ -278,14 +324,14 @@ void DebuggedThread::HandleGeneralException(debug_ipc::NotifyException* exceptio
   } else {
     // Reset and close the handle to "forward" the exception back to the
     // program to resolve.
-    exception_handle_.reset();
+    exception_.reset();
   }
 }
 
 void DebuggedThread::HandleSoftwareBreakpoint(debug_ipc::NotifyException* exception,
-                                              GeneralRegisters& regs) {
+                                              GeneralRegisters& regs, ExceptionState& state) {
   switch (UpdateForSoftwareBreakpoint(regs, exception->hit_breakpoints,
-                                      exception->other_affected_threads)) {
+                                      exception->other_affected_threads, state)) {
     case OnStop::kNotify:
       SendExceptionNotification(exception, regs);
       return;
@@ -299,22 +345,24 @@ void DebuggedThread::HandleSoftwareBreakpoint(debug_ipc::NotifyException* except
 }
 
 void DebuggedThread::HandleHardwareBreakpoint(debug_ipc::NotifyException* exception,
-                                              GeneralRegisters& regs) {
+                                              GeneralRegisters& regs, ExceptionState& state) {
   uint64_t breakpoint_address = arch::BreakpointInstructionForHardwareExceptionAddress(regs.ip());
   if (HardwareBreakpoint* found_bp = process_->FindHardwareBreakpoint(breakpoint_address)) {
+    state.is_debugger_owned = true;
     UpdateForHitProcessBreakpoint(debug_ipc::BreakpointType::kHardware, found_bp,
                                   exception->hit_breakpoints, exception->other_affected_threads);
     // Note: may have deleted found_bp.
   } else {
-    // Hit a hw debug exception that doesn't belong to any ProcessBreakpoint. This is probably a
-    // race between the removal and the exception handler.
+    // Hit a hw debug exception that doesn't belong to any ProcessBreakpoint. This may be a race
+    // between breakpoint removal and the exception handler, or a stop from target-armed debug
+    // registers (ZX_THREAD_STATE_DEBUG_REGS), so leave is_debugger_owned false.
     regs.set_ip(breakpoint_address);
   }
   SendExceptionNotification(exception, regs);
 }
 
 void DebuggedThread::HandleWatchpoint(debug_ipc::NotifyException* exception,
-                                      const GeneralRegisters& regs) {
+                                      const GeneralRegisters& regs, ExceptionState& state) {
   std::optional<DebugRegisters> debug_regs = thread_handle_->GetDebugRegisters();
   if (!debug_regs) {
     DEBUG_LOG(Thread) << "Could not load debug registers to handle watchpoint.";
@@ -341,6 +389,7 @@ void DebuggedThread::HandleWatchpoint(debug_ipc::NotifyException* exception,
     return;
   }
 
+  state.is_debugger_owned = true;
   // TODO(donosoc): Plumb in R/RW types.
   UpdateForHitProcessBreakpoint(watchpoint->Type(), watchpoint, exception->hit_breakpoints,
                                 exception->other_affected_threads);
@@ -390,12 +439,13 @@ void DebuggedThread::ClientResume(const debug_ipc::ResumeRequest& request) {
 }
 
 void DebuggedThread::InternalResumeException() {
-  if (!in_exception()) {
+  if (!exception_) {
     DEBUG_LOG(Thread) << ThreadPreamble(this)
                       << "Resuming from exception but there is no exception.";
     return;
   }
 
+  ExceptionState& state = *exception_;
   SetSingleStepForRunMode();
 
   // When we're stopped on an exception that doesn't correspond to one of our breakpoints or us
@@ -420,22 +470,22 @@ void DebuggedThread::InternalResumeException() {
   // user so they can take some action if they want before the process actually crashes.
   if (run_mode_ == debug_ipc::ResumeRequest::How::kForwardAndContinue ||
       (debug_ipc::ResumeRequest::MakesStep(run_mode_) &&
-       !debug_ipc::IsDebug(exception_handle_->GetType(thread_handle())))) {
+       !debug_ipc::IsDebug(state.handle->GetType(thread_handle())))) {
     DEBUG_LOG(Thread) << ThreadPreamble(this) << "Resuming from exception (second chance).";
-    if (auto status = exception_handle_->SetStrategy(debug_ipc::ExceptionStrategy::kSecondChance);
+    if (auto status = state.handle->SetStrategy(debug_ipc::ExceptionStrategy::kSecondChance);
         status.has_error()) {
       DEBUG_LOG(Thread) << ThreadPreamble(this)
                         << "Failed to set exception as second-chance: " << status.message();
     }
   } else {
     DEBUG_LOG(Thread) << ThreadPreamble(this) << "Resuming from exception (handled).";
-    if (auto status = exception_handle_->SetResolution(ExceptionHandle::Resolution::kHandled);
+    if (auto status = state.handle->SetResolution(ExceptionHandle::Resolution::kHandled);
         status.has_error()) {
       DEBUG_LOG(Thread) << ThreadPreamble(this)
                         << "Failed to set exception as handled: " << status.message();
     }
   }
-  exception_handle_ = nullptr;
+  exception_.reset();
 }
 
 void DebuggedThread::ClientSuspend(bool synchronous) {
@@ -530,8 +580,12 @@ std::vector<debug::RegisterValue> DebuggedThread::WriteRegisters(
     }
   }
 
-  if (rip_change)
+  if (rip_change) {
     current_breakpoint_ = nullptr;
+    if (exception_) {
+      exception_->rewound_sw_breakpoint_ip = false;
+    }
+  }
 
   std::vector<debug::RegisterValue> written = thread_handle_->WriteRegisters(regs);
 
@@ -567,7 +621,7 @@ void DebuggedThread::WillDeleteProcessBreakpoint(ProcessBreakpoint* bp) {
 
 DebuggedThread::OnStop DebuggedThread::UpdateForSoftwareBreakpoint(
     GeneralRegisters& regs, std::vector<debug_ipc::BreakpointStats>& hit_breakpoints,
-    std::vector<debug_ipc::ThreadRecord>& other_affected_threads) {
+    std::vector<debug_ipc::ThreadRecord>& other_affected_threads, ExceptionState& state) {
   // Get the correct address where the CPU is after hitting a breakpoint (this is
   // architecture-specific).
   uint64_t breakpoint_address = regs.ip() - arch::kExceptionOffsetForSoftwareBreakpoint;
@@ -577,12 +631,15 @@ DebuggedThread::OnStop DebuggedThread::UpdateForSoftwareBreakpoint(
   //  1) the backtrace is from the breakpoint instruction.
   //  2) if it's a breakpoint that we installed, we need to evaluate the original instruction on
   //     this address.
+  bool rewound_ip = false;
   if (breakpoint_address != regs.ip()) {
     regs.set_ip(breakpoint_address);
     thread_handle_->SetGeneralRegisters(regs);
+    rewound_ip = true;
   }
 
   if (SoftwareBreakpoint* found_bp = process_->FindSoftwareBreakpoint(breakpoint_address)) {
+    state.is_debugger_owned = true;
 #ifdef __linux__
     // OnLinux, the loader breakpoint is a software breakpoint we inserted. Special-case this.
     if (found_bp->IsInternalLdSoBreakpoint()) {
@@ -617,14 +674,17 @@ DebuggedThread::OnStop DebuggedThread::UpdateForSoftwareBreakpoint(
       // |HandleLoaderBreakpoint| may suspend the task and it's safe for us to always resume.
       DEBUG_LOG(Thread) << ThreadPreamble(this)
                         << "Hardcoded loader breakpoint, internally resuming.";
+      state.is_debugger_owned = true;
       return OnStop::kResume;
     }
+    state.rewound_sw_breakpoint_ip = rewound_ip;
   } else {
     // Not a breakpoint instruction. Probably the breakpoint instruction used to be ours but its
     // removal raced with the exception handler. Resume from the instruction that used to be the
     // breakpoint.
     DEBUG_LOG(Thread) << ThreadPreamble(this) << "Hit non debugger SW breakpoint on 0x" << std::hex
                       << breakpoint_address;
+    state.is_debugger_owned = true;
 
     // Don't automatically continue execution here. A race for this should be unusual and maybe
     // something weird happened that caused an exception we're not set up to handle. Err on the

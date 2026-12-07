@@ -71,6 +71,10 @@ class MockThreadHandle final : public ThreadHandle {
   int wait_for_suspension_calls() const { return *wait_for_suspension_calls_; }
 
   bool single_step() const { return single_step_; }
+  bool single_step_set_while_suspended() const { return single_step_set_while_suspended_; }
+  int wait_for_suspension_calls_at_last_set_single_step() const {
+    return wait_for_suspension_calls_at_last_set_single_step_;
+  }
 
   // ThreadHandle implementation.
   const NativeThreadHandle& GetNativeHandle() const override { return null_handle_; }
@@ -111,6 +115,8 @@ class MockThreadHandle final : public ThreadHandle {
   std::shared_ptr<State> state_ = std::make_shared<State>();
   bool in_thread_starting_exception_ = false;
   bool single_step_ = false;
+  bool single_step_set_while_suspended_ = false;
+  int wait_for_suspension_calls_at_last_set_single_step_ = 0;
   GeneralRegisters general_registers_;
   DebugRegisters debug_registers_;
 

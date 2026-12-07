@@ -364,6 +364,63 @@ TEST(DebuggedProcess, DetachFromProcessWithBreakpoints) {
   EXPECT_TRUE(thread->running());
 }
 
+TEST(DebuggedProcess, DetachFromProcessWithWatchpointException) {
+  MockDebugAgentHarness harness;
+  MockProcess* process = harness.AddProcess(kProcessKoid);
+  constexpr zx_koid_t kThread1Koid = 1234;
+  constexpr zx_koid_t kThread2Koid = 1235;
+  MockThread* thread1 = process->AddThread(kThread1Koid);
+  MockThread* thread2 = process->AddThread(kThread2Koid);
+
+  constexpr debug::AddressRange kRange(0x1000, 0x1004);
+  ASSERT_TRUE(harness
+                  .AddOrChangeBreakpoint(1, kProcessKoid, /*thread_koid=*/0, kRange,
+                                         debug_ipc::BreakpointType::kWrite)
+                  .ok());
+
+  DebugRegisters debug_regs;
+  auto slot = debug_regs.SetWatchpoint(debug_ipc::BreakpointType::kWrite, kRange, 4);
+  ASSERT_TRUE(slot.has_value());
+  debug_regs.SetForHitWatchpoint(slot->slot);
+  thread1->mock_thread_handle().SetDebugRegisters(debug_regs);
+  thread2->mock_thread_handle().SetDebugRegisters(debug_regs);
+
+  auto [exception1, state1] =
+      MockExceptionHandle::CreateTracked(debug_ipc::ExceptionType::kWatchpoint);
+  auto [exception2, state2] =
+      MockExceptionHandle::CreateTracked(debug_ipc::ExceptionType::kWatchpoint);
+
+  thread1->OnException(std::move(exception1));
+  thread2->OnException(std::move(exception2));
+  ASSERT_TRUE(thread1->in_exception());
+  ASSERT_TRUE(thread2->in_exception());
+
+  // Resume thread1 to start stepping over the watchpoint, then resume thread2 so it stays queued
+  // in step_over_queue_ while still blocked in its watchpoint exception.
+  thread1->ClientResume(
+      debug_ipc::ResumeRequest{.how = debug_ipc::ResumeRequest::How::kResolveAndContinue});
+  thread2->ClientResume(
+      debug_ipc::ResumeRequest{.how = debug_ipc::ResumeRequest::How::kResolveAndContinue});
+  ASSERT_EQ(process->step_over_queue().size(), 2u);
+  ASSERT_TRUE(thread1->stepping_over_breakpoint());
+  ASSERT_TRUE(thread1->mock_thread_handle().single_step());
+  ASSERT_FALSE(thread1->in_exception());
+  ASSERT_TRUE(thread2->in_exception());
+
+  process->DetachFromProcess();
+
+  EXPECT_TRUE(process->watchpoints().empty());
+  EXPECT_TRUE(process->step_over_queue().empty());
+  EXPECT_FALSE(thread1->stepping_over_breakpoint());
+  EXPECT_FALSE(thread1->mock_thread_handle().single_step());
+  EXPECT_FALSE(thread1->in_exception());
+  EXPECT_TRUE(thread1->running());
+  EXPECT_EQ(ExceptionHandle::Resolution::kHandled, state1->resolution);
+  EXPECT_FALSE(thread2->in_exception());
+  EXPECT_TRUE(thread2->running());
+  EXPECT_EQ(ExceptionHandle::Resolution::kHandled, state2->resolution);
+}
+
 TEST(DebuggedProcess, WeakAttachSkipsLoaderBreakpoint) {
   MockDebugAgentHarness harness;
   DebuggedProcessCreateInfo info(std::make_unique<MockProcessHandle>(kProcessKoid, kProcessName));
