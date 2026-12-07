@@ -25,7 +25,7 @@ zx::result<> Dir::RecoverLink(VnodeF2fs &vnode) {
     if (old_vnode.is_error()) {
       return old_vnode.take_error();
     }
-    DeleteEntry(*dir_entry, page, (*old_vnode).get());
+    DeleteEntry(vnode.GetNameView(), *dir_entry, page, (*old_vnode).get());
     ZX_ASSERT(AddLink(vnode.GetNameView(), &vnode) == ZX_OK);
   }
   return zx::ok();
@@ -91,7 +91,7 @@ zx_status_t Dir::DoUnlink(VnodeF2fs *vnode, std::string_view name) {
     return err;
   }
 
-  DeleteEntry(*entry_info, page, vnode);
+  DeleteEntry(name, *entry_info, page, vnode);
   return ZX_OK;
 }
 
@@ -336,7 +336,7 @@ zx_status_t Dir::Rename(fbl::RefPtr<fs::Vnode> _newdir, std::string_view oldname
     old_vnode->SetFlag(InodeInfoFlag::kNeedCp);
     old_vnode->SetDirty();
 
-    DeleteEntry(*old_entry, old_page, nullptr);
+    DeleteEntry(oldname, *old_entry, old_page, nullptr);
 
     if (old_dir_entry.is_ok()) {
       if (!is_same_dir) {

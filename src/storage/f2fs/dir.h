@@ -5,6 +5,11 @@
 #ifndef SRC_STORAGE_F2FS_DIR_H_
 #define SRC_STORAGE_F2FS_DIR_H_
 
+#include <cstddef>
+#include <optional>
+#include <span>
+#include <string_view>
+
 #include "src/storage/f2fs/common.h"
 #include "src/storage/f2fs/vnode.h"
 
@@ -27,6 +32,12 @@ constexpr size_t kCurrentBitPos = 0;
 
 class Dir : public VnodeF2fs, public fbl::Recyclable<Dir> {
  public:
+  // The name of a directory entry and the number of slots that the entry occupies.
+  struct DentryView {
+    std::string_view name;
+    size_t slots = 0;
+  };
+
   // Constructor for directories loaded from disk
   explicit Dir(F2fs *fs, ino_t ino, umode_t mode, LockedPage node_page);
   // Constructor for newly created directories
@@ -101,10 +112,14 @@ class Dir : public VnodeF2fs, public fbl::Recyclable<Dir> {
       __TA_REQUIRES_SHARED(f2fs::GetGlobalLock());
   zx_status_t DoUnlink(VnodeF2fs *vnode, std::string_view name) __TA_REQUIRES(mutex_)
       __TA_REQUIRES_SHARED(f2fs::GetGlobalLock());
-  void DeleteEntry(const DentryInfo &info, fbl::RefPtr<Page> &page, VnodeF2fs *vnode)
-      __TA_REQUIRES(mutex_) __TA_REQUIRES_SHARED(f2fs::GetGlobalLock());
-  void DeleteInlineEntry(const DentryInfo &info, fbl::RefPtr<Page> &page, VnodeF2fs *vnode)
-      __TA_REQUIRES(mutex_) __TA_REQUIRES_SHARED(f2fs::GetGlobalLock());
+  // It removes the entry that |info| indicates in |page|. |name| is the name with which the
+  // caller found the entry, and it is removed from DirEntryCache.
+  void DeleteEntry(std::string_view name, const DentryInfo &info, fbl::RefPtr<Page> &page,
+                   VnodeF2fs *vnode) __TA_REQUIRES(mutex_)
+      __TA_REQUIRES_SHARED(f2fs::GetGlobalLock());
+  void DeleteInlineEntry(std::string_view name, const DentryInfo &info, fbl::RefPtr<Page> &page,
+                         VnodeF2fs *vnode) __TA_REQUIRES(mutex_)
+      __TA_REQUIRES_SHARED(f2fs::GetGlobalLock());
 
   // recovery
   zx::result<> RecoverLink(VnodeF2fs &vnode) __TA_EXCLUDES(mutex_)
@@ -124,6 +139,13 @@ class Dir : public VnodeF2fs, public fbl::Recyclable<Dir> {
   // If it tries to access a hole, return an error.
   zx_status_t GetLockedDataPage(pgoff_t index, LockedPage *out);
   zx::result<std::vector<LockedPage>> GetLockedDataPages(pgoff_t start, size_t size);
+
+  // It returns the name and slots of |entry| at |bit_pos|. |names| is the area that keeps the
+  // names of the entries, and each entry has kDentrySlotLen bytes in it. |entry.name_len| is
+  // an on-disk value. It returns std::nullopt when the length is zero or exceeds kMaxNameLen,
+  // or when the name does not fit in the slots following |bit_pos|.
+  static std::optional<DentryView> ReadDentry(const DirEntry &entry,
+                                              std::span<const std::byte> names, size_t bit_pos);
 
  private:
   void SetSize(const size_t nbytes) final;

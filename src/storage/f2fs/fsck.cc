@@ -4,6 +4,10 @@
 
 #include "src/storage/f2fs/fsck.h"
 
+#include <cstddef>
+#include <optional>
+#include <span>
+
 #include <safemath/checked_math.h>
 
 #include "src/storage/f2fs/common.h"
@@ -546,8 +550,14 @@ zx_status_t FsckWorker::CheckDentries(uint32_t &child_count, uint32_t &child_fil
       continue;
     }
 
-    std::string_view name(reinterpret_cast<const char *>(filename[i]),
-                          LeToCpu(dentries[i].name_len));
+    std::optional<Dir::DentryView> dentry =
+        Dir::ReadDentry(dentries[i], std::as_bytes(std::span(filename, max_entries)), i);
+    if (!dentry) {
+      FX_LOGS(ERROR) << "\tdentry[" << i << "] has an invalid name length ["
+                     << LeToCpu(dentries[i].name_len) << "]";
+      return ZX_ERR_INTERNAL;
+    }
+    std::string_view name = dentry->name;
     hash_code = DentryHash(name);
 
     ftype = static_cast<FileType>(dentries[i].file_type);
@@ -576,7 +586,7 @@ zx_status_t FsckWorker::CheckDentries(uint32_t &child_count, uint32_t &child_fil
       return ret.error_value();
     }
 
-    i += CheckedDivRoundUp<uint32_t>(LeToCpu(dentries[i].name_len), kDentrySlotLen);
+    i += static_cast<uint32_t>(dentry->slots);
     ++child_files;
   }
 
