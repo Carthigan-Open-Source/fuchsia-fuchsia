@@ -3415,10 +3415,13 @@ pub const ZX_SAMPLER_MAX_BUFFER_SIZE: usize = 1024 * 1024 * 1024;
 #[derive(Debug, Copy, Clone)]
 #[cfg_attr(feature = "zerocopy", derive(FromBytes, IntoBytes, Immutable))]
 pub struct zx_sampler_config_t {
-    pub period: zx_duration_t,
+    pub period: zx_duration_mono_t,
     pub buffer_size: usize,
-    pub iobuffer_discipline: u64,
 }
+#[cfg(target_pointer_width = "64")]
+const_assert_eq!(core::mem::size_of::<zx_sampler_config_t>(), 16);
+#[cfg(target_pointer_width = "64")]
+const_assert_eq!(core::mem::align_of::<zx_sampler_config_t>(), 8);
 
 multiconst!(zx_processor_power_level_options_t, [
     ZX_PROCESSOR_POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT = 1 << 0;
