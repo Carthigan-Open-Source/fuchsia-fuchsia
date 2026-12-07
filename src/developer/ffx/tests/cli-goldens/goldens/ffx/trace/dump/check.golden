@@ -2,7 +2,8 @@
   "name": "check",
   "description": "Report trace data that is lost or that trace_processor can't see",
   "examples": [
-    "ffx trace dump check trace.fxt.zst --expect-providers starnix_kernel.cm"
+    "ffx trace dump check trace.fxt.zst --expect-providers starnix_kernel.cm",
+    "ffx --machine json trace dump check trace.fxt.zst --expect-providers starnix_kernel.cm"
   ],
   "flags": [
     {
@@ -27,7 +28,7 @@
     }
   ],
   "notes": [
-    "The trace may be a .fxt file, a zstd- or gzip-compressed one, or - for stdin. Put - after `--` (`ffx trace dump check -- -`), since a bare - reads as an option."
+    "The trace may be a .fxt file, a zstd- or gzip-compressed one, or - for stdin. Put - after `--` (`ffx trace dump check -- -`), since a bare - reads as an option. The report is Markdown, or JSON with `ffx --machine json`."
   ],
   "commands": [],
   "positionals": [

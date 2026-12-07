@@ -12,6 +12,12 @@ subcommands: `data`, `check`, `category-stats` and `fidl`. The code is in
 `check` reads raw, zstd- or gzip-compressed traces, or stdin. `data`, `category-stats` and
 `fidl` read only a raw .fxt file.
 
+With `ffx --machine json`, each subcommand writes JSON instead of text: `data` writes one
+`{"offset": ..., "record": ...}` object per line, `category-stats` and `fidl` write an
+object with their results (`categories` or `messages`) and any parse `warnings`, and
+`check` writes its report. `record` is the record's Rust `Debug` text, for
+people to read; it isn't a stable format. With `--machine json-pretty`, the `data`
+objects aren't separated by newlines. `--machine raw` writes the normal text output.
 Parse warnings go to stderr. Errors, including the first invalid record with
 `data --strict`, are reported by `ffx` and exit with a nonzero status.
 
@@ -36,7 +42,7 @@ dropped Perfetto blobs, a corrupt or cut-off joined Perfetto stream, record size
 large records that trace_processor misreads.
 
 ```
-ffx trace dump check [--expect-providers a,b] <trace.fxt | -- ->
+ffx [--machine json] trace dump check [--expect-providers a,b] <trace.fxt | -- ->
 ```
 
 - The trace may be raw, zstd- or gzip-compressed. A path whose suffix (as in Python's
@@ -72,6 +78,40 @@ $ ffx trace dump check empty_activity_trace.fxt
 | parsed bytes | 109546048 |
 ...
 | perfetto trailing missing bytes | 9045 |
+```
+
+`ffx --machine json` prints the same report for tools (pretty-printed here with
+`json-pretty`):
+
+```
+$ ffx --machine json-pretty trace dump check calendar_cold.traced_trace.fxt.zst
+{
+  "path": "calendar_cold.traced_trace.fxt.zst",
+  "schema_version": 1,
+  "verdict": "CLEAN",
+  "reasons": [],
+  "file_bytes": 341552800,
+  "parsed_bytes": 341552800,
+  "records": 5985003,
+  ...
+  "providers": [
+    {
+      "provider_id": 36,
+      "name": "ktrace_provider",
+      "records": 4047715,
+      "bytes": 197298736,
+      "buffer_full_events": 0
+    },
+    ...
+  ],
+  "perfetto": {
+    "blobs": 48843,
+    ...
+    "packets": 33050,
+    ...
+    "status": "OK"
+  }
+}
 ```
 
 Checker behavior:

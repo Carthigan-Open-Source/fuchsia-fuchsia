@@ -12,6 +12,7 @@
 use fxt::profiler::ProfilerRecord;
 use fxt::session::SessionParser;
 use prettytable::{Table, row};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::File;
@@ -54,7 +55,7 @@ pub enum DumpEvent<'a> {
 
 /// The count and total size of the records in a category, or of those with
 /// one event name in a category.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Serialize)]
 pub struct Stats {
     /// The category or event name.
     pub name: String,
@@ -62,11 +63,12 @@ pub struct Stats {
     pub size_bytes: usize,
     /// The stats of each event name in a category, largest first. Only
     /// filled in by `category_stats` with `detailed`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<Stats>,
 }
 
 /// How many times one FIDL message was sent.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct FidlMessageCount {
     pub name: String,
     pub count: usize,

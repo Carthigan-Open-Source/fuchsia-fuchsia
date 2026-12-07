@@ -167,7 +167,11 @@ pub struct Upload {
 #[argh(
     subcommand,
     name = "dump",
-    note = "These commands read a trace file on the host and don't need a target."
+    note = "These commands read a trace file on the host and don't need a target. \
+With `ffx --machine json`, they write JSON instead of text: one object per line \
+for each record with `data`, an object with the results and any parse \
+warnings with `category-stats` and `fidl`, and the report with `check`. With \
+`json-pretty`, the `data` objects aren't separated by newlines."
 )]
 pub struct Dump {
     #[argh(subcommand)]
@@ -240,8 +244,10 @@ pub struct DumpFidl {
     name = "check",
     description = "Report trace data that is lost or that trace_processor can't see",
     example = "ffx trace dump check trace.fxt.zst --expect-providers starnix_kernel.cm",
+    example = "ffx --machine json trace dump check trace.fxt.zst --expect-providers starnix_kernel.cm",
     note = "The trace may be a .fxt file, a zstd- or gzip-compressed one, or - for stdin. \
-Put - after `--` (`ffx trace dump check -- -`), since a bare - reads as an option.",
+Put - after `--` (`ffx trace dump check -- -`), since a bare - reads as an option. \
+The report is Markdown, or JSON with `ffx --machine json`.",
     error_code(0, "the trace is CLEAN"),
     error_code(1, "the trace is TRUNCATED or UNUSABLE (including when it can't be read)")
 )]

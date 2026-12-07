@@ -76,6 +76,8 @@ pub enum TraceOutput {
     Record(TraceRecordOutput),
     Upload(TraceUploadOutput),
     ListCategoryGroups(HashMap<String, Vec<String>>),
+    #[serde(skip_deserializing)]
+    Dump(dump::DumpOutput),
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -387,6 +389,8 @@ fn print_grid(writer: &mut Writer, values: Vec<String>) -> Result<()> {
     Ok(())
 }
 
+// TODO(https://fxbug.dev/593604265): Use VerifiedMachineWriter, so that
+// `ffx --schema` works for `ffx trace` and mw-goldens checks its output.
 type Writer = MachineWriter<TraceOutput>;
 #[derive(FfxTool)]
 pub struct TraceTool {

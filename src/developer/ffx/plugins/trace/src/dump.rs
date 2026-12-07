@@ -4,12 +4,13 @@
 
 //! `ffx trace dump`: inspects a trace file on the host.
 
-use crate::Writer;
-use check::Verdict;
+use crate::{TraceOutput, Writer};
+use check::{CheckReport, Verdict};
 use ffx_trace_args::{Dump, DumpCategoryStats, DumpCheck, DumpData, DumpFidl, DumpSubCommand};
 use ffx_writer::ToolIO as _;
 use fho::FfxContext as _;
-use records::DumpEvent;
+use records::{DumpEvent, FidlMessageCount, Stats};
+use serde::Serialize;
 use std::io::{self, BufWriter, Read, Write};
 
 mod check;
@@ -26,14 +27,39 @@ const EXIT_DATA_LOSS: i32 = 1;
 /// How much `data` text to buffer before writing it to stdout.
 const DATA_BUFFER_BYTES: usize = 64 * 1024;
 
+/// What `ffx --machine json trace dump` writes.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum DumpOutput {
+    /// One record, from `data`. `record` is the record's `Debug` text. It's
+    /// for people to read and isn't a stable format: it changes whenever the
+    /// `fxt` types do.
+    Record {
+        offset: usize,
+        record: String,
+    },
+    /// From `category-stats`. `warnings` lists the records that couldn't be
+    /// parsed, which the stats leave out.
+    CategoryStats {
+        categories: Vec<Stats>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
+    },
+    /// From `fidl`. `warnings` lists the records that couldn't be parsed,
+    /// which the counts leave out.
+    Fidl {
+        messages: Vec<FidlMessageCount>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<String>,
+    },
+    Check(CheckReport),
+}
+
 pub(crate) fn run(cmd: &Dump, writer: Writer) -> fho::Result<()> {
     run_with_stdin(cmd, io::stdin().lock(), writer)
 }
 
 fn run_with_stdin(cmd: &Dump, stdin: impl Read, mut writer: Writer) -> fho::Result<()> {
-    if writer.is_machine() {
-        fho::return_user_error!("`ffx trace dump` doesn't support --machine.");
-    }
     match &cmd.sub_cmd {
         DumpSubCommand::Data(opts) => data(opts, &mut writer),
         DumpSubCommand::CategoryStats(opts) => category_stats(opts, &mut writer),
@@ -42,8 +68,20 @@ fn run_with_stdin(cmd: &Dump, stdin: impl Read, mut writer: Writer) -> fho::Resu
     }
 }
 
-/// Writes each record. Parse warnings go to stderr.
+/// Writes each record, or one JSON object per record with `--machine`.
+/// Parse warnings go to stderr.
 fn data(opts: &DumpData, writer: &mut Writer) -> fho::Result<()> {
+    if writer.is_machine() {
+        // Each record is a separate write to stdout.
+        return records::dump(&opts.input, opts.strict, |event| match event {
+            DumpEvent::Record(record) => write_machine(
+                writer,
+                DumpOutput::Record { offset: record.offset, record: record.record.to_owned() },
+            ),
+            DumpEvent::Warning(warning) => write_warning(writer, warning),
+        })
+        .or_else(read_error);
+    }
     // Stdout is line buffered, which would make one `write` per record. The
     // buffer is flushed before each warning, so a warning still follows the
     // records before it.
@@ -61,36 +99,71 @@ fn data(opts: &DumpData, writer: &mut Writer) -> fho::Result<()> {
     write_result(flushed)
 }
 
-/// Writes the stats as tables.
+/// Writes the stats as tables, or with `--machine` as a JSON object that also
+/// lists the parse warnings.
 fn category_stats(opts: &DumpCategoryStats, writer: &mut Writer) -> fho::Result<()> {
+    let machine = writer.is_machine();
+    let mut warnings = Vec::new();
     let stats = match records::category_stats(&opts.input, opts.detailed, opts.limit, |warning| {
+        if machine {
+            warnings.push(warning.to_owned());
+        }
         write_warning(writer, warning)
     }) {
         Ok(stats) => stats,
         Err(e) => return read_error(e),
     };
+    if machine {
+        let output = DumpOutput::CategoryStats { categories: stats, warnings };
+        return write_result(write_machine(writer, output));
+    }
     write_result(records::write_category_stats(&stats, opts.detailed, writer))
 }
 
-/// Writes one `<count> <name>` line per message.
+/// Writes one `<count> <name>` line per message, or with `--machine` a JSON
+/// object that also lists the parse warnings.
 fn fidl(opts: &DumpFidl, writer: &mut Writer) -> fho::Result<()> {
-    let counts = match records::fidl_messages(&opts.input, |warning| write_warning(writer, warning))
-    {
+    let machine = writer.is_machine();
+    let mut warnings = Vec::new();
+    let counts = match records::fidl_messages(&opts.input, |warning| {
+        if machine {
+            warnings.push(warning.to_owned());
+        }
+        write_warning(writer, warning)
+    }) {
         Ok(counts) => counts,
         Err(e) => return read_error(e),
     };
+    if machine {
+        let output = DumpOutput::Fidl { messages: counts, warnings };
+        return write_result(write_machine(writer, output));
+    }
     write_result(records::write_fidl_messages(&counts, writer))
 }
 
-/// Writes the report as Markdown and exits with `EXIT_DATA_LOSS` unless the
-/// trace is CLEAN.
+/// Writes the report as Markdown, or as JSON with `--machine`, and exits with
+/// `EXIT_DATA_LOSS` unless the trace is CLEAN.
 fn check(opts: &DumpCheck, stdin: impl Read, writer: &mut Writer) -> fho::Result<()> {
     let report = report::check_trace(&opts.input, opts.expect_providers.as_deref(), stdin);
-    write_result(write!(writer, "{}", report::format_text(&report)))?;
-    if report.verdict() != Verdict::Clean {
+    let clean = report.verdict() == Verdict::Clean;
+    if writer.is_machine() {
+        write_result(write_machine(writer, DumpOutput::Check(report)))?;
+    } else {
+        write_result(write!(writer, "{}", report::format_text(&report)))?;
+    }
+    if !clean {
         fho::exit_with_code!(EXIT_DATA_LOSS);
     }
     Ok(())
+}
+
+/// Writes `output` in the `--machine` format, keeping the `io::Error` of a
+/// failed write so that `write_result` can tell a closed stdout apart.
+fn write_machine(writer: &mut Writer, output: DumpOutput) -> io::Result<()> {
+    writer.machine(&TraceOutput::Dump(output)).map_err(|e| match e {
+        ffx_writer::Error::Io(e) => e,
+        e => io::Error::other(e),
+    })
 }
 
 /// Converts an error that stopped reading a trace.
@@ -221,20 +294,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let records = records_with_warning();
         let input = write_trace(&dir, &records);
-        let (result, stdout, stderr) = run_cmd(data_cmd(&input, true), None, b"");
-        match result {
-            Err(fho::Error::User(e)) => {
-                let message = format!("{e:#}");
-                let offset = provider_trace(&records).len() - invalid_record().len();
-                assert!(
-                    message.contains(&format!("invalid record at offset {offset:#010x}")),
-                    "{message}"
-                );
+        let offset = provider_trace(&records).len() - invalid_record().len();
+        for format in [None, Some(Format::Json)] {
+            let (result, stdout, stderr) = run_cmd(data_cmd(&input, true), format, b"");
+            match result {
+                Err(fho::Error::User(e)) => {
+                    let message = format!("{e:#}");
+                    assert!(
+                        message.contains(&format!("invalid record at offset {offset:#010x}")),
+                        "{format:?}: {message}"
+                    );
+                }
+                other => panic!("{format:?}: {other:?}"),
             }
-            other => panic!("{other:?}"),
+            assert_eq!(stdout.lines().count(), 6, "{format:?}: {stdout}");
+            assert_eq!(stderr, "", "{format:?}");
         }
-        assert_eq!(stdout.lines().count(), 6, "{stdout}");
-        assert_eq!(stderr, "");
     }
 
     #[test]
@@ -277,15 +352,20 @@ mod tests {
     fn test_missing_trace_is_a_user_error() {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("missing.fxt").to_str().unwrap().to_owned();
-        for cmd in [data_cmd(&input, false), category_stats_cmd(&input, false), fidl_cmd(&input)] {
-            let (result, stdout, _) = run_cmd(cmd.clone(), None, b"");
-            match result {
-                Err(fho::Error::User(e)) => {
-                    assert!(format!("{e:#}").contains("missing.fxt"), "{cmd:?}: {e:#}")
+        for format in [None, Some(Format::Json)] {
+            for cmd in
+                [data_cmd(&input, false), category_stats_cmd(&input, false), fidl_cmd(&input)]
+            {
+                let (result, stdout, _) = run_cmd(cmd.clone(), format, b"");
+                match result {
+                    Err(fho::Error::User(e)) => assert!(
+                        format!("{e:#}").contains("missing.fxt"),
+                        "{format:?} {cmd:?}: {e:#}"
+                    ),
+                    other => panic!("{format:?} {cmd:?}: {other:?}"),
                 }
-                other => panic!("{cmd:?}: {other:?}"),
+                assert_eq!(stdout, "", "{format:?} {cmd:?}");
             }
-            assert_eq!(stdout, "", "{cmd:?}");
         }
     }
 
@@ -309,10 +389,100 @@ mod tests {
     }
 
     #[test]
-    fn test_machine_output_is_rejected() {
+    fn test_data_machine_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_trace(&dir, &records_with_warning());
+        let (result, stdout, stderr) = run_cmd(data_cmd(&input, false), Some(Format::Json), b"");
+        result.unwrap();
+        let records: Vec<serde_json::Value> =
+            stdout.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(records.len(), 6, "{stdout}");
+        assert_eq!(records[0]["offset"], provider_trace(&[]).len());
+        assert!(records[1]["record"].as_str().unwrap().contains(r#"name: "Read""#), "{stdout}");
+        assert!(stderr.starts_with("WARNING "), "{stderr}");
+    }
+
+    #[test]
+    fn test_category_stats_machine_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_trace(&dir, &fixture_records());
+        let (result, stdout, _) =
+            run_cmd(category_stats_cmd(&input, false), Some(Format::Json), b"");
+        result.unwrap();
+        let output: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        // `warnings` is left out when every record was parsed.
+        assert!(output.get("warnings").is_none(), "{stdout}");
+        let stats = output["categories"].as_array().unwrap();
+        let summary: Vec<_> = stats
+            .iter()
+            .map(|s| (s["name"].as_str().unwrap(), s["count"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(summary, [("kernel:ipc", 4), ("gfx", 1), ("metadata", 1)], "{stdout}");
+        for s in stats {
+            assert!(s["size_bytes"].as_u64().unwrap() > 0, "{stdout}");
+            // `names` is left out unless `--detailed` asks for it.
+            assert!(s.get("names").is_none(), "{stdout}");
+        }
+
+        let (result, stdout, _) =
+            run_cmd(category_stats_cmd(&input, true), Some(Format::Json), b"");
+        result.unwrap();
+        let output: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let stats = output["categories"].as_array().unwrap();
+        assert_eq!(stats[0]["name"], "kernel:ipc", "{stdout}");
+        let names: Vec<_> = stats[0]["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| (n["name"].as_str().unwrap(), n["count"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(names, [("Open", 2), ("ChannelMessage", 1), ("Read", 1)], "{stdout}");
+    }
+
+    #[test]
+    fn test_fidl_machine_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_trace(&dir, &fixture_records());
+        let (result, stdout, _) = run_cmd(fidl_cmd(&input), Some(Format::Json), b"");
+        result.unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+            serde_json::json!({
+                "messages": [{ "name": "Read", "count": 1 }, { "name": "Open", "count": 2 }]
+            })
+        );
+    }
+
+    #[test]
+    fn test_machine_output_lists_parse_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_trace(&dir, &records_with_warning());
+        for cmd in [category_stats_cmd(&input, false), fidl_cmd(&input)] {
+            let (result, stdout, stderr) = run_cmd(cmd.clone(), Some(Format::Json), b"");
+            result.unwrap();
+            let output: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            let warnings = output["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), 1, "{cmd:?}: {stdout}");
+            // The warning still goes to stderr, too.
+            assert_eq!(stderr, format!("WARNING {}\n", warnings[0].as_str().unwrap()), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn test_check_machine_output() {
         let (result, stdout, _) = run_cmd(check_cmd("-"), Some(Format::Json), MAGIC);
-        assert!(matches!(result, Err(fho::Error::User(_))), "{result:?}");
-        assert_eq!(stdout, "");
+        result.unwrap();
+        let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(report["verdict"], "CLEAN");
+        assert_eq!(report["path"], "-");
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.fxt");
+        let (result, stdout, _) =
+            run_cmd(check_cmd(missing.to_str().unwrap()), Some(Format::Json), b"");
+        assert!(matches!(result, Err(fho::Error::ExitWithCode(EXIT_DATA_LOSS))), "{result:?}");
+        let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(report["verdict"], "UNUSABLE");
     }
 
     /// A pipe whose reader has gone away.
@@ -334,19 +504,22 @@ mod tests {
         // reads the trace, not only in the final flush.
         let dir = tempfile::tempdir().unwrap();
         let input = write_trace(&dir, &many_records());
-        for (cmd, expected) in [
+        let cases = [
             (data_cmd(&input, false), Ok(())),
             (category_stats_cmd(&input, false), Ok(())),
             (fidl_cmd(&input), Ok(())),
             // `check` still reports a trace that isn't CLEAN.
             (check_cmd(dir.path().join("missing.fxt").to_str().unwrap()), Err(EXIT_DATA_LOSS)),
-        ] {
-            let writer = MachineWriter::new_buffers(None, ClosedPipe, Vec::new());
-            let result = run_with_stdin(&Dump { sub_cmd: cmd.clone() }, &b""[..], writer);
-            match (result, expected) {
-                (Ok(()), Ok(())) => {}
-                (Err(fho::Error::ExitWithCode(code)), Err(expected)) if code == expected => {}
-                (other, _) => panic!("{cmd:?}: {other:?}"),
+        ];
+        for format in [None, Some(Format::Json)] {
+            for (cmd, expected) in &cases {
+                let writer = MachineWriter::new_buffers(format, ClosedPipe, Vec::new());
+                let result = run_with_stdin(&Dump { sub_cmd: cmd.clone() }, &b""[..], writer);
+                match (result, expected) {
+                    (Ok(()), Ok(())) => {}
+                    (Err(fho::Error::ExitWithCode(code)), Err(expected)) if code == *expected => {}
+                    (other, _) => panic!("{format:?} {cmd:?}: {other:?}"),
+                }
             }
         }
     }
@@ -355,13 +528,17 @@ mod tests {
     fn test_closed_stderr_still_writes_all_of_stdout() {
         let dir = tempfile::tempdir().unwrap();
         let input = write_trace(&dir, &records_with_warning());
-        for cmd in [data_cmd(&input, false), category_stats_cmd(&input, false), fidl_cmd(&input)] {
-            let (_, expected, _) = run_cmd(cmd.clone(), None, b"");
-            let buffers = TestBuffers::default();
-            let writer = MachineWriter::new_buffers(None, buffers.stdout.clone(), ClosedPipe);
-            let result = run_with_stdin(&Dump { sub_cmd: cmd.clone() }, &b""[..], writer);
-            assert!(result.is_ok(), "{cmd:?}: {result:?}");
-            assert_eq!(buffers.into_stdout_str(), expected, "{cmd:?}");
+        for format in [None, Some(Format::Json)] {
+            for cmd in
+                [data_cmd(&input, false), category_stats_cmd(&input, false), fidl_cmd(&input)]
+            {
+                let (_, expected, _) = run_cmd(cmd.clone(), format, b"");
+                let buffers = TestBuffers::default();
+                let writer = MachineWriter::new_buffers(format, buffers.stdout.clone(), ClosedPipe);
+                let result = run_with_stdin(&Dump { sub_cmd: cmd.clone() }, &b""[..], writer);
+                assert!(result.is_ok(), "{format:?} {cmd:?}: {result:?}");
+                assert_eq!(buffers.into_stdout_str(), expected, "{format:?} {cmd:?}");
+            }
         }
     }
 }
