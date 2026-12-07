@@ -66,6 +66,7 @@ cc_test_executable("fake_camera_unittest_bin") {
     "//src/lib/fsl",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
+    "//src/zircon/lib/zircon",
   ]
   testonly = true
   emit_tool_path = false

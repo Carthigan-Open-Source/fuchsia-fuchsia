@@ -28,6 +28,8 @@ fx_cc_test_binary(
     tags = ["manual"],
     deps = [
         ":lib",
+        "//sdk/lib/fit-promise",
+        "//src/camera/bin/camera-gym/fidl:controller_hlcpp",
         "//src/lib/fxl/test:gtest_main",
     ],
 )

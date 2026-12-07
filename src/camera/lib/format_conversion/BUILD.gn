@@ -38,7 +38,7 @@ source_set("format_conversion") {
   ]
   visibility = [
     ":*",
-    "//src/camera/drivers/controller:*",
+    "//src/camera/drivers/controller/*",
     "//src/camera/lib:*",
     "//src/camera/lib/stream_utils:*",
     "//vendor/*",

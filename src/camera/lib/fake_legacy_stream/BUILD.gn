@@ -40,6 +40,7 @@ if (is_fuchsia) {
     public_deps = [ ":lib" ]
     visibility = [
       ":*",
+      "//src/camera/bin/device:*",
       "//src/camera/lib/*",
     ]
   }
@@ -50,15 +51,17 @@ if (is_fuchsia) {
     sources = [ "fake_legacy_stream.cc" ]
     public = [ "fake_legacy_stream.h" ]
     deps = [
-      "//sdk/lib/async",
+      "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
       "//sdk/lib/syslog/cpp",
     ]
     visibility = [
       ":*",
+      "//src/camera/bin/device:*",
       "//src/camera/lib/*",
     ]
     public_deps = [
       "//sdk/fidl/fuchsia.camera2:fuchsia.camera2_hlcpp",
+      "//sdk/lib/async",
       "//sdk/lib/fit-promise",
     ]
   }
@@ -69,6 +72,8 @@ if (is_fuchsia) {
     sources = [ "fake_legacy_stream_unittest.cc" ]
     deps = [
       ":lib",
+      "//sdk/fidl/fuchsia.camera2:fuchsia.camera2_hlcpp",
+      "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
       "//sdk/lib/async-loop:async-loop-cpp",
       "//sdk/lib/async-loop:async-loop-default",
       "//src/lib/fxl/test:gtest_main",

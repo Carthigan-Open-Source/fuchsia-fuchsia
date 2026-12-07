@@ -36,11 +36,13 @@ fx_cc_library(
         "//src/camera/lib/fake_camera",
         "//src/camera/lib/fake_stream",
         "//zircon/third_party/ulib/safemath",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_hlcpp",
     ],
     visibility = ["//src/camera/lib:__pkg__"],
     deps = [
         "//sdk/fidl/fuchsia.camera3:fuchsia.camera3_hlcpp",
         "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
         "//sdk/lib/fit-promise",
         "//src/lib/fsl",
         "//zircon/system/ulib/fzl",
@@ -54,9 +56,13 @@ fx_cc_test_binary(
     srcs = ["virtual_camera_unittest.cc"],
     deps = [
         ":virtual_camera",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
         "//sdk/lib/sys/cpp",
+        "//src/lib/fsl",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/loop_fixture",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/fzl",
     ],
 )
 

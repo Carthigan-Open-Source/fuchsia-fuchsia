@@ -18,8 +18,10 @@ alias(
 
 fx_cc_library(
     name = "impl_header",
-    srcs = ["fake_stream.h"],
-    hdrs = ["fake_stream_impl.h"],
+    hdrs = [
+        "fake_stream.h",
+        "fake_stream_impl.h",
+    ],
     visibility = [
         "//src/camera/lib/fake_camera:__pkg__",
         "//src/camera/lib/fake_controller:__pkg__",
@@ -33,6 +35,7 @@ fx_cc_library(
     hdrs = ["fake_stream.h"],
     implementation_deps = [
         ":impl_header",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
@@ -54,6 +57,7 @@ fx_cc_test_binary(
     tags = ["manual"],
     deps = [
         ":lib",
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/loop_fixture",
     ],

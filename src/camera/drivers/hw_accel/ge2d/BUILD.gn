@@ -39,8 +39,10 @@ source_set("lib") {
     "//src/camera/drivers/hw_accel/task:camera-task",
     "//src/lib/ddk",
     "//src/lib/ddktl",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/hwreg",
+    "//zircon/system/ulib/zx",
   ]
   deps = [
     "//sdk/lib/driver/platform-device/cpp",
@@ -48,7 +50,6 @@ source_set("lib") {
     "//zircon/system/ulib/fzl",
     "//zircon/system/ulib/image-format",
     "//zircon/system/ulib/trace",
-    "//zircon/system/ulib/zx",
   ]
   configs += [ "//build/config/fuchsia:enable_zircon_asserts" ]
 }
@@ -63,6 +64,7 @@ fuchsia_cc_driver("ge2d-driver-driver") {
     ":lib",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/testing/driver-unit-test",
+    "//src/lib/ddk",
   ]
   configs += [ "//build/config/fuchsia:enable_zircon_asserts" ]
 }
@@ -108,6 +110,7 @@ cc_test_executable("ge2d_task_unittest_bin") {
     "//sdk/lib/async_patterns/testing/cpp",
     "//sdk/lib/driver/mmio/cpp",
     "//sdk/lib/driver/mock-mmio/cpp",
+    "//src/camera/drivers/hw_accel/task:camera-task",
     "//src/camera/drivers/test_utils",
     "//src/devices/lib/driver",
     "//src/devices/lib/sysmem",
@@ -116,7 +119,9 @@ cc_test_executable("ge2d_task_unittest_bin") {
     "//src/lib/ddk",
     "//src/lib/fsl",
     "//src/lib/zbitl",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/image-format",
     "//zircon/system/ulib/zx",
     "//zircon/system/ulib/zxtest",
   ]

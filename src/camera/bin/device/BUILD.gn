@@ -34,17 +34,16 @@ source_set("lib") {
 
   deps = [
     "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/syslog/cpp",
-    "//src/camera/lib/hanging_get_helper",
-    "//src/lib/fsl",
     "//zircon/system/ulib/fbl",
   ]
 
   public_deps = [
+    "//sdk/fidl/fuchsia.camera2:fuchsia.camera2_hlcpp",
     "//sdk/fidl/fuchsia.camera2.hal:fuchsia.camera2.hal_hlcpp",
     "//sdk/fidl/fuchsia.camera3:fuchsia.camera3_hlcpp",
     "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_cpp",
     "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_hlcpp",
+    "//sdk/fidl/fuchsia.math:fuchsia.math_hlcpp",
     "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp_hlcpp_conversion",
     "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
     "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_hlcpp_conversion",
@@ -54,7 +53,12 @@ source_set("lib") {
     "//sdk/lib/fit-promise",
     "//sdk/lib/inspect/component/cpp",
     "//sdk/lib/sys/cpp",
+    "//sdk/lib/syslog/cpp",
     "//src/camera/lib/cobalt_logger",
+    "//src/camera/lib/hanging_get_helper",
+    "//src/lib/fsl",
+    "//src/lib/fxl",
+    "//src/zircon/lib/zircon",
     "//zircon/system/ulib/sysmem-version",
     "//zircon/system/ulib/trace",
   ]
@@ -69,7 +73,14 @@ executable("camera_device_bin") {
 
   deps = [
     ":lib",
+    "//sdk/fidl/fuchsia.camera2.hal:fuchsia.camera2.hal_hlcpp",
+    "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_cpp",
+    "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_hlcpp",
+    "//sdk/fidl/fuchsia.ui.policy:fuchsia.ui.policy_hlcpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/sys/cpp",
     "//sdk/lib/syslog/cpp",
     "//zircon/system/ulib/trace-provider",
   ]
@@ -88,6 +99,7 @@ cc_test_executable("camera_device_unittest_bin") {
     "sysmem_allocator_unittest.cc",
     "util_unittest.cc",
   ]
+
   deps = [
     ":lib",
     "testing",
@@ -95,14 +107,18 @@ cc_test_executable("camera_device_unittest_bin") {
     "//sdk/fidl/fuchsia.camera3:fuchsia.camera3_hlcpp",
     "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
     "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
+    "//sdk/lib/async:async-cpp",
     "//sdk/lib/inspect/testing/cpp",
     "//sdk/lib/sys/cpp",
     "//sdk/lib/sys/cpp/testing:cpp",
+    "//src/camera/lib/cobalt_logger",
     "//src/camera/lib/fake_controller",
+    "//src/camera/lib/fake_legacy_stream",
     "//src/lib/fsl",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
     "//third_party/googletest:gmock",
+    "//zircon/system/public",
   ]
 
   # Increase the default stack size from 256 KB because creating the configs can

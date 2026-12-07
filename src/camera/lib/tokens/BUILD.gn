@@ -39,8 +39,10 @@ source_set("tokens") {
     "//src/camera/drivers/controller:*",
   ]
   public_deps = [
+    "//sdk/lib/async",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-default",
+    "//sdk/lib/fit",
   ]
 }
 

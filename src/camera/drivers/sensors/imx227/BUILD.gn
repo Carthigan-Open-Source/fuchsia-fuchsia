@@ -33,9 +33,13 @@ source_set("lib") {
   deps = [
     ":imx227_bind",
     "//sdk/banjo/fuchsia.hardware.camera:fuchsia.hardware.camera_banjo_cpp",
+    "//sdk/banjo/fuchsia.hardware.camera.sensor:fuchsia.hardware.camera.sensor_banjo_c",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/driver",
     "//src/lib/ddk:ddk-metadata-headers",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/public",
+    "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/fzl",
     "//zircon/third_party/ulib/safemath",
   ]
@@ -48,6 +52,8 @@ source_set("lib") {
     "//sdk/lib/fit-promise",
     "//src/devices/i2c/lib/i2c-channel-legacy",
     "//src/devices/testing/driver-unit-test",
+    "//src/lib/ddk",
+    "//src/lib/ddktl",
     "//zircon/system/ulib/trace",
     "//zircon/system/ulib/zx",
     "//zircon/system/ulib/zxtest",
@@ -63,6 +69,8 @@ fuchsia_cc_driver("fuchsia_driver") {
   deps = [
     ":lib",
     "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_hlcpp",
+    "//src/devices/testing/driver-unit-test",
+    "//zircon/system/ulib/zxtest",
   ]
 }
 
@@ -86,7 +94,9 @@ cc_test_executable("imx227_unittest_bin") {
   deps = [
     ":lib",
     "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+    "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
     "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_cpp",
+    "//sdk/fidl/fuchsia.hardware.mipicsi:fuchsia.hardware.mipicsi_cpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-default",
     "//sdk/lib/async-loop:async-loop-cpp",

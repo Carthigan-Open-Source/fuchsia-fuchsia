@@ -51,6 +51,8 @@ cc_test_executable("camera_gym_controller_error_unittest_bin") {
   sources = [ "controller_error_unittest.cc" ]
   deps = [
     ":lib",
+    "//sdk/lib/fit-promise",
+    "//src/camera/bin/camera-gym/fidl:controller_hlcpp",
     "//src/lib/fxl/test:gtest_main",
   ]
   testonly = true

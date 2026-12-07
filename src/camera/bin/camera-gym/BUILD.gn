@@ -43,6 +43,15 @@ source_set("lib") {
     "stream_cycler.h",
   ]
 
+  deps = [
+    "//sdk/fidl/fuchsia.images:fuchsia.images_hlcpp",
+    "//sdk/lib/async",
+    "//sdk/lib/async-default",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/zx",
+  ]
+
   public_deps = [
     "fidl:controller_hlcpp",
     "//sdk/fidl/fuchsia.camera3:fuchsia.camera3_hlcpp",
@@ -54,6 +63,7 @@ source_set("lib") {
     "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
     "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
     "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+    "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/component/incoming/cpp",
@@ -66,6 +76,7 @@ source_set("lib") {
     "//src/lib/fxl:fxl_cli",
     "//src/lib/ui/flatland-frame-scheduling:simple_present",
     "//third_party/googletest:gtest_prod",
+    "//zircon/system/public",
     "//zircon/system/ulib/fzl",
     "//zircon/system/ulib/sysmem-version",
     "//zircon/system/ulib/trace",
@@ -76,6 +87,19 @@ executable("camera_gym_bin") {
   sources = [ "main.cc" ]
   deps = [
     ":lib",
+    "//sdk/fidl/fuchsia.camera3:fuchsia.camera3_hlcpp",
+    "//sdk/fidl/fuchsia.element:fuchsia.element_cpp",
+    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
+    "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/fit-promise",
+    "//sdk/lib/sys/cpp",
+    "//sdk/lib/syslog/cpp",
+    "//src/lib/fxl:fxl_cli",
+    "//zircon/system/ulib/fzl",
     "//zircon/system/ulib/trace-provider",
   ]
 }
@@ -177,8 +201,13 @@ cc_test_executable("stream_cycler_test_bin") {
   testonly = true
   sources = [ "stream_cycler_test.cc" ]
   deps = [
+    "//sdk/fidl/fuchsia.camera3:fuchsia.camera3_hlcpp",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
+    "//sdk/lib/async",
+    "//sdk/lib/sys/cpp",
     "//sdk/lib/sys/cpp/testing:cpp",
     "//src/camera/bin/camera-gym:lib",
+    "//src/camera/bin/camera-gym/fidl:controller_hlcpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture:gtest",
   ]

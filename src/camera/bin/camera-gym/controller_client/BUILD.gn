@@ -30,6 +30,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 source_set("lib") {
   sources = [ "controller_client_app.cc" ]
   public = [ "controller_client_app.h" ]
+  deps = [ "//src/zircon/lib/zircon" ]
   public_deps = [
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",

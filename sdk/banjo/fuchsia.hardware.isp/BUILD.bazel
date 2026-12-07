@@ -13,7 +13,7 @@ fidl_library(
     enable_cpp = False,
     enable_rust_next = False,
     visibility = [
-        "//src/camera/drivers/controller:__pkg__",
+        "//src/camera/drivers/controller:__subpackages__",
         "//vendor:__subpackages__",
     ],
     deps = [

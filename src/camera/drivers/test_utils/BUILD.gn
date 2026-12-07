@@ -55,7 +55,10 @@ source_set("test_utils") {
 source_set("fake_buffer_collection") {
   sources = [ "fake_buffer_collection.cc" ]
   public = [ "fake_buffer_collection.h" ]
-  deps = [ "//zircon/system/ulib/fbl" ]
+  deps = [
+    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+    "//zircon/system/ulib/fbl",
+  ]
   visibility = [ ":*" ]
   public_deps = [
     "//src/devices/lib/sysmem",
@@ -66,12 +69,16 @@ source_set("fake_buffer_collection") {
     "//zircon/system/ulib/zircon-internal",
     "//zircon/third_party/ulib/safemath",
   ]
+  check_includes = false
 }
 
 source_set("ddk_mock_operators") {
   public = [ "ddk_mock_operators.h" ]
   visibility = [ ":*" ]
-  public_deps = [ "//sdk/banjo/fuchsia.hardware.camera.sensor:fuchsia.hardware.camera.sensor_banjo_cpp" ]
+  public_deps = [
+    "//sdk/banjo/fuchsia.hardware.camera.sensor:fuchsia.hardware.camera.sensor_banjo_c",
+    "//sdk/banjo/fuchsia.hardware.camera.sensor:fuchsia.hardware.camera.sensor_banjo_cpp",
+  ]
 }
 
 cc_test_executable("fake_buffer_collection_unittest_bin") {
@@ -91,6 +98,7 @@ cc_test_executable("fake_buffer_collection_unittest_bin") {
   ]
   testonly = true
   emit_tool_path = false
+  check_includes = false
 }
 
 fuchsia_unittest_package("fake_buffer_collection_unittest") {

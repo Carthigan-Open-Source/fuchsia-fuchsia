@@ -47,9 +47,8 @@ source_set("source") {
   ]
   deps = [
     ":camera_controller_bind",
+    "//sdk/banjo/fuchsia.hardware.isp:fuchsia.hardware.isp_banjo_c",
     "//src/camera/lib/formatting",
-    "//src/camera/lib/numerics",
-    "//src/camera/lib/tokens",
     "//zircon/third_party/ulib/safemath",
   ]
   public_deps = [
@@ -67,20 +66,26 @@ source_set("source") {
     # The C++ wire bindings for fuchsia.hardware.camera is used by
     # controller_device.h
     "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_cpp",
+    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/fit",
     "//sdk/lib/fit-promise",
+    "//sdk/lib/stdcompat",
     "//sdk/lib/syslog/cpp",
     "//src/camera/drivers/controller/configs",
     "//src/camera/lib/format_conversion",
+    "//src/camera/lib/numerics:rational",
+    "//src/camera/lib/tokens",
     "//src/devices/lib/driver",
     "//src/devices/lib/sysmem",
     "//src/lib/ddk",
     "//src/lib/ddktl",
     "//src/lib/digest",
     "//src/lib/fxl",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/hwreg",
     "//zircon/system/ulib/image-format",

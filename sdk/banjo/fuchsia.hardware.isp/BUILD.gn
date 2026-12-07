@@ -34,7 +34,7 @@ fidl("fuchsia.hardware.isp") {
   enable_rust_next = false
   visibility = [
     ":*",
-    "//src/camera/drivers/controller:*",
+    "//src/camera/drivers/controller/*",
     "//vendor/*",
   ]
   public_deps = [

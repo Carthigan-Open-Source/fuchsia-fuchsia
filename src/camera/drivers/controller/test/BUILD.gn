@@ -14,6 +14,7 @@ group("tests") {
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/camera/drivers/controller/sherlock:config, //src/camera/drivers/controller:source, //src/camera/drivers/test_utils:test_utils migrate
 cc_test_executable("controller_unittest_bin") {
   testonly = true
+  public = []
   sources = [
     "allocator_test.cc",
     "device_test.cc",
@@ -24,9 +25,16 @@ cc_test_executable("controller_unittest_bin") {
   ]
   deps = [
     ":constants",
+    "//sdk/banjo/fuchsia.hardware.gdc:fuchsia.hardware.gdc_banjo_cpp",
+    "//sdk/banjo/fuchsia.hardware.ge2d:fuchsia.hardware.ge2d_banjo_cpp",
+    "//sdk/banjo/fuchsia.hardware.isp:fuchsia.hardware.isp_banjo_cpp",
+    "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_cpp",
     "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_hlcpp",
     "//sdk/fidl/fuchsia.hardware.sysmem:fuchsia.hardware.sysmem_cpp_testing",
+    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_testing",
     "//sdk/lib/async:async-cpp",
+    "//sdk/lib/async-default",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/async_patterns/testing/cpp",
@@ -36,6 +44,7 @@ cc_test_executable("controller_unittest_bin") {
     "//src/camera/drivers/controller:source",
     "//src/camera/drivers/controller/sherlock:config",
     "//src/camera/drivers/test_utils",
+    "//src/camera/lib/format_conversion",
     "//src/devices/testing/mock-ddk",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",

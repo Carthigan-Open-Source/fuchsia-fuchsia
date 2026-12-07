@@ -49,6 +49,7 @@ cc_test_executable("vmo_pool_wrapper_unittest_bin") {
     ":vmo_pool_wrapper",
     "//src/devices/testing/fake-bti",
     "//src/lib/fxl/test:gtest_main",
+    "//zircon/system/ulib/zx",
   ]
   testonly = true
   emit_tool_path = false

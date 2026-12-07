@@ -33,6 +33,7 @@ source_set("camera-task") {
   configs += [ "//build/config:Wno-vla-cxx-extension" ]
   deps = [
     "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+    "//src/lib/ddk",
     "//zircon/system/ulib/image-format",
     "//zircon/system/ulib/zx",
   ]
@@ -46,6 +47,7 @@ source_set("camera-task") {
     "//sdk/banjo/fuchsia.sysmem:fuchsia.sysmem_banjo_c",
     "//sdk/lib/fit-promise",
     "//src/camera/lib/vmo_pool_wrapper",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/fzl",
   ]

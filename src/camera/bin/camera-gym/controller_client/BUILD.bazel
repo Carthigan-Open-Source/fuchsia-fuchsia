@@ -11,6 +11,7 @@ fx_cc_library(
     name = "lib",
     srcs = ["controller_client_app.cc"],
     hdrs = ["controller_client_app.h"],
+    implementation_deps = ["//src/zircon/lib/zircon"],
     deps = [
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",

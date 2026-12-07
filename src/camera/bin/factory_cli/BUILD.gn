@@ -52,5 +52,6 @@ executable("camera_factory_cli_bin") {
     "//sdk/lib/syslog/cpp",
     "//src/camera/bin/factory:fuchsia.factory.camera_hlcpp",
     "//src/lib/fxl:fxl_cli",
+    "//zircon/system/ulib/fbl",
   ]
 }

@@ -30,6 +30,7 @@ fx_cc_library(
         "//sdk/lib/fit-promise",
         "//src/camera/lib/fake_legacy_stream",
         "//src/camera/lib/fake_stream",
+        "//src/zircon/lib/zircon",
     ],
     alwayslink = True,
 )

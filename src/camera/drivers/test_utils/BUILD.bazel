@@ -28,11 +28,18 @@ fx_cc_library(
     alwayslink = True,
 )
 
+# Transitively #includes headers from visibility-restricted target
+# //sdk/banjo/fuchsia.sysmem:fuchsia.sysmem_banjo_c.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
 fx_cc_library(
     name = "fake_buffer_collection",
     srcs = ["fake_buffer_collection.cc"],
     hdrs = ["fake_buffer_collection.h"],
-    implementation_deps = ["//zircon/system/ulib/fbl"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+        "//zircon/system/ulib/fbl",
+    ],
     visibility = ["//visibility:private"],
     deps = [
         "//src/devices/lib/sysmem",
@@ -50,10 +57,17 @@ fx_cc_library(
     name = "ddk_mock_operators",
     hdrs = ["ddk_mock_operators.h"],
     visibility = ["//visibility:private"],
-    deps = ["//sdk/banjo/fuchsia.hardware.camera.sensor:fuchsia.hardware.camera.sensor_banjo_cpp"],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.camera.sensor:fuchsia.hardware.camera.sensor_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.camera.sensor:fuchsia.hardware.camera.sensor_banjo_cpp",
+    ],
     alwayslink = True,
 )
 
+# Transitively #includes headers from visibility-restricted target
+# //sdk/banjo/fuchsia.sysmem:fuchsia.sysmem_banjo_c.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
 fx_cc_test_binary(
     name = "fake_buffer_collection_unittest_bin",
     srcs = ["fake_buffer_collection_unittest.cc"],

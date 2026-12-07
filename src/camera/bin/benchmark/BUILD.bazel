@@ -17,17 +17,17 @@ fx_cc_library(
     srcs = ["bandwidth.cc"],
     hdrs = ["bandwidth.h"],
     implementation_deps = [
+        "//sdk/lib/async:async-cpp",
         "//sdk/lib/stdcompat",
-        "//sdk/lib/sys/cpp",
         "//sdk/lib/syslog/cpp",
+        "//zircon/system/ulib/zx",
     ],
-    # Uses unguarded FIDL/Zircon headers and Fuchsia-only fdio.
+    # Uses unguarded FIDL and Zircon headers.
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.camera3:fuchsia.camera3_hlcpp",
         "//sdk/fidl/fuchsia.hardware.ram.metrics:fuchsia.hardware.ram.metrics_hlcpp",
-        "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
-        "//sdk/lib/fdio",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
         "//sdk/lib/fit",
         "//src/devices/lib/amlogic",
     ],
@@ -45,6 +45,7 @@ fx_cc_binary(
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
         "//sdk/lib/sys/cpp",
         "//sdk/lib/syslog/cpp",
     ],

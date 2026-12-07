@@ -54,7 +54,10 @@ source_set("blc") {
     ":*",
     "//src/camera/lib:*",
   ]
-  public_deps = [ ":raw12_writer" ]
+  public_deps = [
+    ":raw12_writer",
+    "//zircon/system/ulib/zx",
+  ]
 }
 
 source_set("raw12_writer") {
@@ -84,11 +87,18 @@ source_set("hsv_color_source") {
     "color_source.h",
     "hsv_generator.h",
   ]
+  deps = [
+    "//sdk/lib/syslog/cpp",
+    "//zircon/system/ulib/image-format",
+  ]
   visibility = [
     ":*",
     "//src/camera/lib:*",
   ]
-  public_deps = [ ":image_format_rgba" ]
+  public_deps = [
+    ":image_format_rgba",
+    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
+  ]
 }
 
 source_set("image_format_rgba") {
@@ -99,6 +109,7 @@ source_set("image_format_rgba") {
     "//src/camera/lib:*",
   ]
   public_deps = [
+    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
     "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
     "//sdk/lib/syslog/cpp",
     "//zircon/system/ulib/fbl",
@@ -112,6 +123,7 @@ cc_test_executable("blc_unittest_bin") {
   sources = [ "blc_unittest.cc" ]
   deps = [
     ":blc",
+    ":raw12_writer",
     "//src/lib/fxl/test:gtest_main",
   ]
   testonly = true
@@ -122,7 +134,10 @@ cc_test_executable("hsv_generator_unittest_bin") {
   sources = [ "hsv_generator_unittest.cc" ]
   deps = [
     ":hsv_color_source",
+    ":image_format_rgba",
     "//src/lib/fxl/test:gtest_main",
+    "//zircon/system/ulib/fzl",
+    "//zircon/system/ulib/image-format",
   ]
   testonly = true
   emit_tool_path = false

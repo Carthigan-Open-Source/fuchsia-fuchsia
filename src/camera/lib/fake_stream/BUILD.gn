@@ -41,8 +41,10 @@ group("fake_stream") {
 }
 
 source_set("impl_header") {
-  sources = [ "fake_stream.h" ]
-  public = [ "fake_stream_impl.h" ]
+  public = [
+    "fake_stream.h",
+    "fake_stream_impl.h",
+  ]
   visibility = [
     ":*",
     "//src/camera/lib/fake_camera:*",
@@ -55,6 +57,7 @@ source_set("lib") {
   public = [ "fake_stream.h" ]
   deps = [
     ":impl_header",
+    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
@@ -74,6 +77,7 @@ cc_test_executable("fake_stream_unittest_bin") {
   sources = [ "fake_stream_unittest.cc" ]
   deps = [
     ":lib",
+    "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
   ]

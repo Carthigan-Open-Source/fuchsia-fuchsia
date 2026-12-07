@@ -18,6 +18,7 @@ fx_cc_library(
     ],
     implementation_deps = [
         "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+        "//src/lib/ddk",
         "//zircon/system/ulib/image-format",
         "//zircon/system/ulib/zx",
     ],
@@ -30,6 +31,7 @@ fx_cc_library(
         "//sdk/banjo/fuchsia.sysmem:fuchsia.sysmem_banjo_c",
         "//sdk/lib/fit-promise",
         "//src/camera/lib/vmo_pool_wrapper",
+        "//zircon/system/public",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/fzl",
     ],

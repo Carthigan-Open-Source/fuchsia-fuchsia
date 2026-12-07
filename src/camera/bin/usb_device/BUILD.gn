@@ -35,11 +35,9 @@ source_set("lib") {
   ]
 
   deps = [
+    "//sdk/fidl/fuchsia.images2:fuchsia.images2_hlcpp",
     "//sdk/lib/async-loop:async-loop-default",
-    "//sdk/lib/syslog/cpp",
-    "//src/camera/lib/actor:actor_base",
-    "//src/camera/lib/hanging_get_helper",
-    "//src/lib/fsl",
+    "//sdk/lib/fit",
     "//zircon/system/ulib/fbl",
   ]
 
@@ -48,15 +46,24 @@ source_set("lib") {
     "//sdk/fidl/fuchsia.camera3:fuchsia.camera3_hlcpp",
     "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_cpp",
     "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_hlcpp",
+    "//sdk/fidl/fuchsia.math:fuchsia.math_hlcpp",
     "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
     "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_hlcpp_conversion",
     "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
     "//sdk/fidl/fuchsia.ui.policy:fuchsia.ui.policy_hlcpp",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/async-default",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/fit-promise",
     "//sdk/lib/inspect/component/cpp",
     "//sdk/lib/sys/cpp",
+    "//sdk/lib/syslog/cpp",
+    "//src/camera/lib/actor:actor_base",
     "//src/camera/lib/cobalt_logger",
+    "//src/camera/lib/hanging_get_helper",
+    "//src/lib/fsl",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/public",
     "//zircon/system/ulib/sysmem-version",
     "//zircon/system/ulib/trace",
     "//zircon/system/ulib/zx",
@@ -72,9 +79,18 @@ executable("usb_camera_device_bin") {
 
   deps = [
     ":lib",
+    "//sdk/fidl/fuchsia.camera:fuchsia.camera_hlcpp",
+    "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_cpp",
+    "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_hlcpp",
+    "//sdk/fidl/fuchsia.ui.policy:fuchsia.ui.policy_hlcpp",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/sys/cpp",
     "//sdk/lib/syslog/cpp",
+    "//zircon/system/public",
     "//zircon/system/ulib/trace-provider",
+    "//zircon/system/ulib/zx",
   ]
 }
 
@@ -96,6 +112,7 @@ cc_test_executable("usb_camera_device_unittest_bin") {
     "//sdk/fidl/fuchsia.camera3:fuchsia.camera3_hlcpp",
     "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
     "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
+    "//sdk/lib/async:async-cpp",
     "//sdk/lib/sys/cpp",
     "//sdk/lib/sys/cpp/testing:cpp",
     "//src/camera/lib/fake_controller",
@@ -103,6 +120,7 @@ cc_test_executable("usb_camera_device_unittest_bin") {
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
     "//third_party/googletest:gmock",
+    "//zircon/system/public",
   ]
 
   ldflags = [ "-Wl,-z,stack-size=0x100000" ]

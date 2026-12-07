@@ -44,15 +44,15 @@ group("tests") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 source_set("base") {
-  sources = [
+  sources = [ "raw.cc" ]
+  public = [
     "pointer_list.h",
-    "raw.cc",
+    "raw.h",
     "raw_bit_depth.h",
     "raw_color_filter.h",
     "raw_hash.h",
     "raw_packing.h",
   ]
-  public = [ "raw.h" ]
   configs -= [ "//build/config:language" ]
   deps = [
     "//sdk/lib/syslog/cpp",
@@ -121,8 +121,11 @@ cc_test_executable("raw_unittests_bin") {
   configs += [ "//build/config:Wno-vla-cxx-extension" ]
   configs -= [ "//build/config:language" ]
   deps = [
+    ":base",
     ":format_collection",
     ":lookups",
+    ":raw10",
+    ":raw_ipu3",
     "//sdk/lib/syslog/cpp",
     "//src/lib/fxl/test:gtest_main",
     "//third_party/googletest:gtest",

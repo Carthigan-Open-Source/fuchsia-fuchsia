@@ -40,6 +40,7 @@ source_set("virtual_camera") {
   public = [ "virtual_camera.h" ]
   deps = [
     "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp_hlcpp_conversion",
+    "//sdk/fidl/fuchsia.math:fuchsia.math_hlcpp",
     "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp_hlcpp_conversion",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
@@ -56,6 +57,7 @@ source_set("virtual_camera") {
   public_deps = [
     "//sdk/fidl/fuchsia.camera3:fuchsia.camera3_hlcpp",
     "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
     "//sdk/lib/fit-promise",
     "//src/lib/fsl",
     "//zircon/system/ulib/fzl",
@@ -67,9 +69,13 @@ cc_test_executable("virtual_camera_unittest_bin") {
   sources = [ "virtual_camera_unittest.cc" ]
   deps = [
     ":virtual_camera",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_hlcpp",
     "//sdk/lib/sys/cpp",
+    "//src/lib/fsl",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/ulib/fzl",
   ]
   testonly = true
   emit_tool_path = false

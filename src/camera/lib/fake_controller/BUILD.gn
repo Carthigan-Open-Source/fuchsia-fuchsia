@@ -51,5 +51,6 @@ source_set("fake_controller") {
     "//sdk/lib/fit-promise",
     "//src/camera/lib/fake_legacy_stream",
     "//src/camera/lib/fake_stream",
+    "//src/zircon/lib/zircon",
   ]
 }

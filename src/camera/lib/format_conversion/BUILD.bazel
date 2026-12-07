@@ -17,7 +17,7 @@ fx_cc_library(
         "//zircon/system/ulib/sysmem-version",
     ],
     visibility = [
-        "//src/camera/drivers/controller:__pkg__",
+        "//src/camera/drivers/controller:__subpackages__",
         "//src/camera/lib:__pkg__",
         "//src/camera/lib/stream_utils:__pkg__",
         "//vendor:__subpackages__",

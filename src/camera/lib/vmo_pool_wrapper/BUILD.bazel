@@ -36,6 +36,7 @@ fx_cc_test_binary(
         ":vmo_pool_wrapper",
         "//src/devices/testing/fake-bti",
         "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/zx",
     ],
 )
 
