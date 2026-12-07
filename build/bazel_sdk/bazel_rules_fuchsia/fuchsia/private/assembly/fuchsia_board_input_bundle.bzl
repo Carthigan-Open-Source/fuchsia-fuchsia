@@ -14,7 +14,7 @@ load(
 load("@fuchsia_rules_common//assembly:providers.bzl", "FuchsiaBoardInputBundleInfo")
 load("//fuchsia/constraints:target_compatibility.bzl", "COMPATIBILITY")
 load("//fuchsia/private:fuchsia_toolchains.bzl", "FUCHSIA_TOOLCHAIN_DEFINITION", "get_fuchsia_sdk_toolchain")
-load(":utils.bzl", "select_root_dir_with_file")
+load(":utils.bzl", "find_dir_containing")
 
 INCLUDE_IN = _INCLUDE_IN
 
@@ -40,9 +40,10 @@ fuchsia_board_input_bundle = rule(
 )
 
 def _fuchsia_prebuilt_board_input_bundle_impl(ctx):
-    directory = select_root_dir_with_file(ctx.files.files, "board_input_bundle.json")
+    directory, error_outputs = find_dir_containing(ctx, ctx.files.files, "board_input_bundle.json")
     return [
-        DefaultInfo(files = depset(ctx.files.files)),
+        OutputGroupInfo(_validation = depset(error_outputs)),
+        DefaultInfo(files = depset(ctx.files.files + error_outputs)),
         FuchsiaBoardInputBundleInfo(
             directory = directory,
             build_id_dirs = [],

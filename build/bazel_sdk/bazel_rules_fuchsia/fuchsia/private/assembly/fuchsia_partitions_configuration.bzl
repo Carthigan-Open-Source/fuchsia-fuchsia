@@ -12,7 +12,7 @@ load(
     "FuchsiaPartitionsConfigInfo",
     "FuchsiaSshKeyUploadMethodInfo",
 )
-load(":utils.bzl", "select_root_dir_with_file")
+load(":utils.bzl", "find_dir_containing")
 
 def _fuchsia_partitions_configuration(ctx):
     sdk = get_fuchsia_sdk_toolchain(ctx)
@@ -151,9 +151,10 @@ fuchsia_ssh_key_upload_method_inline = rule(
 )
 
 def _fuchsia_prebuilt_partitions_configuration_impl(ctx):
-    directory = select_root_dir_with_file(ctx.files.files, "partitions_config.json")
+    directory, error_outputs = find_dir_containing(ctx, ctx.files.files, "partitions_config.json")
     return [
-        DefaultInfo(files = depset(ctx.files.files)),
+        OutputGroupInfo(_validation = depset(error_outputs)),
+        DefaultInfo(files = depset(ctx.files.files + error_outputs)),
         FuchsiaPartitionsConfigInfo(
             directory = directory,
         ),

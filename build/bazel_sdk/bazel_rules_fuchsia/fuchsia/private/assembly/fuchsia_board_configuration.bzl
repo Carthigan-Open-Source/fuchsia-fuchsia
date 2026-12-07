@@ -29,7 +29,7 @@ load(
 )
 load(
     ":utils.bzl",
-    "select_root_dir_with_file",
+    "find_dir_containing",
 )
 
 def _fuchsia_board_configuration_impl(ctx):
@@ -404,9 +404,10 @@ def fuchsia_board_configuration(
     )
 
 def _fuchsia_prebuilt_board_configuration_impl(ctx):
-    directory = select_root_dir_with_file(ctx.files.files, "board_configuration.json")
+    directory, error_outputs = find_dir_containing(ctx, ctx.files.files, "board_configuration.json")
     return [
-        DefaultInfo(files = depset(ctx.files.files)),
+        OutputGroupInfo(_validation = depset(error_outputs)),
+        DefaultInfo(files = depset(ctx.files.files + error_outputs)),
         FuchsiaBoardConfigInfo(
             directory = directory,
             build_id_dirs = [],

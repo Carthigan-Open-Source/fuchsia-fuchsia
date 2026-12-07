@@ -5,20 +5,56 @@
 """Utility functions used by multiple bazel rules and macros."""
 
 load("@bazel_skylib//lib:paths.bzl", "paths")
+load("@fuchsia_rules_common//:local_actions.bzl", "LOCAL_ONLY_ACTION_KWARGS")
 
-def select_root_dir_with_file(files, file):
-    """Finds the top-most directory that has a direct file with the name `file`
+def find_dir_containing(ctx, files, file):
+    """Finds the directory of the single file in `files` named `file`.
+
+    The files may come from a glob over another build system's outputs and not
+    exist when Bazel analyzes the graph (such as during a `bazel cquery` on a
+    clean build directory). Failing analysis in that case breaks queries, so a
+    missing `file` creates a failing action instead. Multiple matches of `file`
+    still fail analysis.
 
     Args:
+        ctx: The rule context.
         files: A list of files.
-        file: The name of a file that should be found in the return directory.
+        file: The basename of the file to find.
 
     Returns:
-        The top-most directory that contains the `file`.
+        A (directory, error_outputs) tuple. `directory` is the directory that
+        contains `file` (or `files` itself, if it's a single directory), or a
+        placeholder path if `file` is missing. Add `error_outputs` to both
+        `DefaultInfo.files`, so direct builds and downstream actions consuming
+        `files` fail before using the placeholder path, and
+        `OutputGroupInfo(_validation = ...)`, so downstream builds fail even if
+        they don't consume `DefaultInfo.files` as action inputs.
     """
     if len(files) == 1 and files[0].is_directory:
-        return files[0].path
-    return paths.dirname(select_single_file(files, file).path)
+        return files[0].path, []
+    matching_files = [f for f in files if f.basename == file]
+    if matching_files:
+        return paths.dirname(select_single_file(matching_files, file).path), []
+
+    error_output = ctx.actions.declare_file(ctx.label.name + "_missing_" + file + ".error")
+    ctx.actions.run_shell(
+        outputs = [error_output],
+        command = "printf '%s\\n' \"$1\" >&2 && exit 1",
+        arguments = ["Could not find {} among the {} files of {}: {}{}".format(
+            file,
+            len(files),
+            ctx.label,
+            [f.path for f in files[:10]],
+            " ..." if len(files) > 10 else "",
+        )],
+        mnemonic = "CheckAssemblyInputFiles",
+        progress_message = "Reporting missing input files of %{label}",
+        **LOCAL_ONLY_ACTION_KWARGS
+    )
+
+    # Queries only see this path in providers, and any build that would pass
+    # it to a tool also has to run the failing action above first.
+    return paths.join(error_output.dirname, ctx.label.name + "_missing_dir"), [error_output]
 
 def select_root_dir(files):
     """Finds the top-most directory in a set of files.

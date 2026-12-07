@@ -59,7 +59,7 @@ load(
     "fuchsia_board_expect_incompatible_cpu_arm_test",
     "fuchsia_hybrid_board_configuration_test",
 )
-load(":fuchsia_board_input_bundle_test.bzl", "fuchsia_board_input_bundle_test")
+load(":fuchsia_board_input_bundle_test.bzl", "fuchsia_board_input_bundle_test", "prebuilt_board_input_bundle_missing_files_test")
 load(":fuchsia_partitions_configuration_test.bzl", "fuchsia_partitions_configuration_test")
 load(":fuchsia_product_configuration_test.bzl", "fuchsia_product_configuration_test", "fuchsia_product_ota_config_test")
 load(":fuchsia_product_test.bzl", "fuchsia_product_attrs_test")
@@ -117,6 +117,23 @@ filegroup(
 fuchsia_prebuilt_board_input_bundle(
     name = "testing_prebuilt_board_input_bundle",
     files = ":empty_bib_files",
+)
+
+filegroup(
+    name = "missing_bib_files",
+    srcs = [],
+)
+
+fuchsia_prebuilt_board_input_bundle(
+    name = "missing_prebuilt_board_input_bundle",
+    files = ":missing_bib_files",
+    tags = ["manual"],
+)
+
+prebuilt_board_input_bundle_missing_files_test(
+    name = "prebuilt_board_input_bundle_missing_files_test",
+    target_under_test = ":missing_prebuilt_board_input_bundle",
+    visibility = ["//visibility:public"],
 )
 
 fuchsia_board_input_bundle_set(

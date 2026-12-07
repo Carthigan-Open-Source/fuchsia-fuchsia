@@ -9,7 +9,7 @@ load("@fuchsia_rules_common//:local_actions.bzl", "LOCAL_ONLY_ACTION_KWARGS")
 load("//fuchsia/constraints:target_compatibility.bzl", "COMPATIBILITY")
 load("//fuchsia/private:fuchsia_toolchains.bzl", "FUCHSIA_TOOLCHAIN_DEFINITION", "get_fuchsia_sdk_toolchain")
 load(":providers.bzl", "FuchsiaBoardInputBundleInfo", "FuchsiaBoardInputBundleSetInfo")
-load(":utils.bzl", "select_root_dir_with_file")
+load(":utils.bzl", "find_dir_containing")
 
 def _fuchsia_board_input_bundle_set_impl(ctx):
     sdk = get_fuchsia_sdk_toolchain(ctx)
@@ -111,9 +111,10 @@ fuchsia_board_input_bundle_set = rule(
 )
 
 def _fuchsia_prebuilt_board_input_bundle_set_impl(ctx):
-    directory = select_root_dir_with_file(ctx.files.files, "board_input_bundle_set.json")
+    directory, error_outputs = find_dir_containing(ctx, ctx.files.files, "board_input_bundle_set.json")
     return [
-        DefaultInfo(files = depset(ctx.files.files)),
+        OutputGroupInfo(_validation = depset(error_outputs)),
+        DefaultInfo(files = depset(ctx.files.files + error_outputs)),
         FuchsiaBoardInputBundleSetInfo(
             directory = directory,
             build_id_dirs = [],

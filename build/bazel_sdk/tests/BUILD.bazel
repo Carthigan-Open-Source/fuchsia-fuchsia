@@ -43,6 +43,7 @@ test_suite(
         "//fuchsia/assembly:prebuilt_arch_arm64_board_configuration_test",
         "//fuchsia/assembly:prebuilt_arch_riscv64_board_configuration_test",
         "//fuchsia/assembly:prebuilt_arch_x64_board_configuration_test",
+        "//fuchsia/assembly:prebuilt_board_input_bundle_missing_files_test",
         "//fuchsia/assembly:prebuilt_product_config_extract_package_test",
         "//fuchsia/assembly:prebuilt_product_config_golden_test",
         "//fuchsia/assembly:product_assembly_attrs_test",
