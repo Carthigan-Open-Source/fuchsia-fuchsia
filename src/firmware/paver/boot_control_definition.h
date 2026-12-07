@@ -5,34 +5,11 @@
 #ifndef SRC_FIRMWARE_PAVER_BOOT_CONTROL_DEFINITION_H_
 #define SRC_FIRMWARE_PAVER_BOOT_CONTROL_DEFINITION_H_
 
+#include <lib/android_bootloader_message/android_bootloader_message.h>
 #include <stdint.h>
 
 namespace paver {
 namespace android {
-
-/**
- * The A/B-specific bootloader message structure (4-KiB).
- *
- * See Android reference structure for details:
- * hardware/interfaces/boot/1.1/default/boot_control/include/private/boot_control_definition.h
- * Also can be found in Fuchsia tree:
- * //third_party/android/platform/hardware/interfaces/boot/1.1/default/boot_control/include/private/boot_control_definition.h
- * But it depends on `bootloader_message.h`, which has to be brought in if want
- * to use it.
- */
-struct BootloaderMessageAB {
-  // reserved 2048-byte block for BootloaderMessage
-  uint8_t reserved0[2048];
-
-  uint8_t slot_suffix[32];
-  // reserved 128-byte block for update_channel
-  uint8_t reserved1[128];
-  // Round up the entire struct to 4096-byte.
-  uint8_t reserved2[1888];
-};
-
-static_assert(sizeof(struct BootloaderMessageAB) == 4096,
-              "struct BootloaderMessageAB size changes");
 
 #define BOOT_CTRL_MAGIC 0x42414342 /* Bootloader Control AB */
 #define BOOT_CTRL_VERSION 1
@@ -85,7 +62,7 @@ struct BootloaderControl {
 } __attribute__((packed));
 
 static_assert(sizeof(struct BootloaderControl) ==
-                  sizeof(((struct BootloaderMessageAB *)0)->slot_suffix),
+                  sizeof(android_bootloader_message_ab_t::slot_suffix),
               "struct BootloaderControl has wrong size");
 
 }  // namespace android

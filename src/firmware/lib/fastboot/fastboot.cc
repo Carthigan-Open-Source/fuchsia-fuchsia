@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.hardware.power.statecontrol/cpp/natural_ostream.h>
 #include <fidl/fuchsia.paver/cpp/wire.h>
 #include <fidl/fuchsia.storage.block/cpp/wire.h>
+#include <lib/android_bootloader_message/cpp/android_bootloader_message.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
 #include <lib/async/default.h>
@@ -56,16 +57,6 @@ constexpr uint64_t kFillBufferNumPages = 1ull;
 /// when trying to flash a product via https://flash.android.com/ since it currently relies on the
 /// values of `product` and `hw-revision` to be unique.
 constexpr char kUniqueProductSuffix = '-';
-
-// From bootable/recovery/bootloader_message/include/bootloader_message/bootloader_message.h.
-struct BootloaderMessage {
-  char command[32];
-  char status[32];
-  char recovery[768];
-  char stage[32];
-  char reserved[1184];
-};
-static_assert(sizeof(BootloaderMessage) == 2048);
 
 struct FlashPartitionInfo {
   std::string_view partition;
@@ -712,16 +703,15 @@ zx::result<> Fastboot::WriteFastbootBootloaderMessage() {
   }
   block_client::ReaderWriter reader_writer(**device);
 
-  BootloaderMessage message = {};
-  constexpr std::string_view kBootRecovery = "boot-recovery";
-  constexpr std::string_view kRecoveryFastboot = "recovery\n--fastboot\n";
-  std::memcpy(message.command, kBootRecovery.data(), kBootRecovery.size());
-  std::memcpy(message.recovery, kRecoveryFastboot.data(), kRecoveryFastboot.size());
+  std::optional message = android_bootloader_message::RecoveryMessage("--fastboot");
+  if (!message) {
+    return zx::error(ZX_ERR_INTERNAL);
+  }
 
   const size_t write_size =
-      ((sizeof(message) + block_size - 1) / block_size) * static_cast<size_t>(block_size);
-  if (write_size == sizeof(message)) {
-    if (zx_status_t status = reader_writer.Write(0, sizeof(message), &message); status != ZX_OK) {
+      ((sizeof(*message) + block_size - 1) / block_size) * static_cast<size_t>(block_size);
+  if (write_size == sizeof(*message)) {
+    if (zx_status_t status = reader_writer.Write(0, sizeof(*message), &*message); status != ZX_OK) {
       return zx::error(status);
     }
   } else {
@@ -729,18 +719,17 @@ zx::result<> Fastboot::WriteFastbootBootloaderMessage() {
     if (zx_status_t status = reader_writer.Read(0, buf.size(), buf.data()); status != ZX_OK) {
       return zx::error(status);
     }
-    std::memcpy(buf.data(), &message, sizeof(message));
+    std::memcpy(buf.data(), &*message, sizeof(*message));
     if (zx_status_t status = reader_writer.Write(0, buf.size(), buf.data()); status != ZX_OK) {
       return zx::error(status);
     }
   }
 
   BlockFifoRequest flush_request = {
-      .command =
-          {
-              .opcode = std::to_underlying(fuchsia_storage_block::wire::BlockOpcode::kFlush),
-              .flags = 0,
-          },
+      .command = {
+          .opcode = std::to_underlying(fuchsia_storage_block::wire::BlockOpcode::kFlush),
+          .flags = 0,
+      },
       .vmoid = BLOCK_VMOID_INVALID,
   };
   if (zx_status_t status = (*device)->FifoTransaction(&flush_request, 1); status != ZX_OK) {

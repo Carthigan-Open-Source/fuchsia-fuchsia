@@ -14,7 +14,7 @@
 namespace paver {
 namespace android {
 
-constexpr off_t kBootloaderControlOffset = offsetof(BootloaderMessageAB, slot_suffix);
+constexpr off_t kBootloaderControlOffset = offsetof(android_bootloader_message_ab_t, slot_suffix);
 
 void UpdateCrcLe(BootloaderControl* boot_ctrl) {
   boot_ctrl->crc32_le = htole32(

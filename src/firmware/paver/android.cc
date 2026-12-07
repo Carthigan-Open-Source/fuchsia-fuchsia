@@ -202,8 +202,8 @@ class AndroidAbrClient : public abr::Client, android::IoOps {
       ERROR("Unabled to get block size\n");
       return status.take_error();
     }
-    // Make sure block contains BootloaderMessageAB structure.
-    size_t block_size = std::max(status.value(), sizeof(android::BootloaderMessageAB));
+    // Make sure block contains the A/B bootloader message.
+    size_t block_size = std::max(status.value(), sizeof(android_bootloader_message_ab_t));
 
     zx::vmo vmo;
     if (auto status = zx::make_result(zx::vmo::create(block_size, 0, &vmo)); status.is_error()) {

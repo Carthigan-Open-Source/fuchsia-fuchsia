@@ -182,6 +182,7 @@ source_set("android") {
   public_deps = [
     ":gpt",
     ":paver-core",
+    "//src/firmware/lib/android_bootloader_message",
     "//src/lib/uuid",
   ]
   deps = [ "//zircon/third_party/ulib/cksum" ]
@@ -193,6 +194,7 @@ source_set("iris") {
     ":gpt",
     ":paver-core",
     "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp",
+    "//src/firmware/lib/android_bootloader_message",
     "//src/lib/uuid",
     "//zircon/system/ulib/hwreg",
   ]

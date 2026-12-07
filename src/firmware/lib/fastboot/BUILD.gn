@@ -45,6 +45,7 @@ source_set("lib") {
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/syslog/cpp",
+    "//src/firmware/lib/android_bootloader_message/cpp",
     "//src/lib/fxl",
     "//src/storage/lib/block_client/cpp",
     "//src/storage/lib/sparse/c:sparse",
