@@ -1477,6 +1477,12 @@ _bazel_test_suite_roots = [
 
   # Pull in tests from the non-device type-specific test groups.
   "//:host_tests",
+
+  # Pull in tests present in the assembled product image, matching
+  # `tests_from_metadata` for every product. The bringup `*_with_tests` product
+  # bundles export the migrated Bazel `fx_bootfs_test()`s this way, through
+  # their BootFS test files package.
+  "//build/images:main_assembly",
 ]
 
 # Collect the `tests` of `bazel_test_suite()` targets that aren't behind a

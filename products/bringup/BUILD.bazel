@@ -10,8 +10,16 @@ load(
     "fuchsia_product_configuration",
 )
 load(
+    "//build/bazel/rules/assembly:package_from_fuchsia_platform.bzl",
+    "package_from_fuchsia_platform",
+)
+load(
     "//build/bazel/rules/assembly:product_configuration.bzl",
     internal_product_configuration = "product_configuration",
+)
+load(
+    "//build/bazel/rules/packages:merge_bootfs_files_packages.bzl",
+    "merge_bootfs_files_packages",
 )
 load(
     "//build/bazel/rules/packages:prebuilt_package.bzl",
@@ -38,6 +46,7 @@ fuchsia_product_configuration(
 
 internal_product_configuration(
     name = "product_config_with_tests",
+    testonly = True,
     bootfs_files_package = ":bootfs_test_files_package",
     product_config_json = {
         "platform": PLATFORM_CONFIG_WITH_TEST_JSON,
@@ -45,9 +54,31 @@ internal_product_configuration(
     version = build_info_version,
 )
 
-prebuilt_package(
+# TRANSITIONAL: While `bootfs_test()` targets are migrated to Bazel, the BootFS
+# test files come from both the GN-built package (tests not migrated yet, and
+# `runtests`) and the Bazel-built package of the migrated `fx_bootfs_test()`s.
+# `vendor/google` bringup products use `:bazel_bootfs_test_files_package` too.
+# TODO(https://fxbug.dev/590684026): Once every test is migrated, use the Bazel
+# package directly instead.
+merge_bootfs_files_packages(
     name = "bootfs_test_files_package",
+    testonly = True,
+    packages = [
+        ":bazel_bootfs_test_files_package",
+        ":gn_bootfs_test_files_package",
+    ],
+)
+
+prebuilt_package(
+    name = "gn_bootfs_test_files_package",
     archive = "@gn_targets//products/bringup:bootfs_test_files_package",
+    visibility = ["//visibility:private"],
+)
+
+package_from_fuchsia_platform(
+    name = "bazel_bootfs_test_files_package",
+    testonly = True,
+    package = "//src/bringup/tests:bootfs_tests_package",
 )
 
 ###
@@ -69,6 +100,7 @@ fuchsia_product_bundle(
 
 fuchsia_product(
     name = "image_with_tests.x64",
+    testonly = True,
     board_config = "//boards:x64",
     platform_artifacts = "//build/bazel/assembly/assembly_input_bundles:platform_bringup",
     product_config = ":product_config_with_tests",
@@ -76,6 +108,7 @@ fuchsia_product(
 
 fuchsia_product_bundle(
     name = "product_bundle_with_tests.x64",
+    testonly = True,
     # bringup_with_tests embeds all bootfs tests in the ZBI and boots in RAM
     # via emulator or netboot rather than flashing to a storage partition.
     generate_size_report = False,
@@ -108,6 +141,7 @@ fuchsia_product_bundle(
 
 fuchsia_product(
     name = "image_with_tests.arm64",
+    testonly = True,
     board_config = "//boards:arm64",
     platform_artifacts = "//build/bazel/assembly/assembly_input_bundles:platform_bringup",
     product_config = ":product_config_with_tests",
@@ -115,6 +149,7 @@ fuchsia_product(
 
 fuchsia_product_bundle(
     name = "product_bundle_with_tests.arm64",
+    testonly = True,
     # bringup_with_tests embeds all bootfs tests in the ZBI and boots in RAM
     # via emulator or netboot rather than flashing to a storage partition.
     generate_size_report = False,
@@ -147,6 +182,7 @@ fuchsia_product_bundle(
 
 fuchsia_product(
     name = "image_with_tests.qemu-arm64",
+    testonly = True,
     board_config = "//boards:qemu-arm64",
     platform_artifacts = "//build/bazel/assembly/assembly_input_bundles:platform_bringup",
     product_config = ":product_config_with_tests",
@@ -154,6 +190,7 @@ fuchsia_product(
 
 fuchsia_product_bundle(
     name = "product_bundle_with_tests.qemu-arm64",
+    testonly = True,
     # bringup_with_tests embeds all bootfs tests in the ZBI and boots in RAM
     # via emulator or netboot rather than flashing to a storage partition.
     generate_size_report = False,
@@ -186,6 +223,7 @@ fuchsia_product_bundle(
 
 fuchsia_product(
     name = "image_with_tests.vim3",
+    testonly = True,
     board_config = "//boards:vim3",
     platform_artifacts = "//build/bazel/assembly/assembly_input_bundles:platform_bringup",
     product_config = ":product_config_with_tests",
@@ -193,6 +231,7 @@ fuchsia_product(
 
 fuchsia_product_bundle(
     name = "product_bundle_with_tests.vim3",
+    testonly = True,
     # bringup_with_tests embeds all bootfs tests in the ZBI and boots in RAM
     # via emulator or netboot rather than flashing to a storage partition.
     generate_size_report = False,
@@ -220,6 +259,7 @@ fuchsia_product_bundle(
 
 fuchsia_product(
     name = "image_with_tests.riscv64",
+    testonly = True,
     board_config = "//boards:riscv64",
     platform_artifacts = "//build/bazel/assembly/assembly_input_bundles:platform_bringup",
     product_config = ":product_config_with_tests",
@@ -227,6 +267,7 @@ fuchsia_product(
 
 fuchsia_product_bundle(
     name = "product_bundle_with_tests.riscv64",
+    testonly = True,
     # bringup_with_tests embeds all bootfs tests in the ZBI and boots in RAM
     # via emulator or netboot rather than flashing to a storage partition.
     generate_size_report = False,
