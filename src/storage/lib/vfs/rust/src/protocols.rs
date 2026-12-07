@@ -307,21 +307,17 @@ impl ProtocolsExt for fio::Flags {
         // This should not be called if fio::Flags::PROTOCOL_NODE was set (`to_node_options` would
         // be called instead).
         assert!(!self.contains(fio::Flags::PROTOCOL_NODE));
-        if !self
-            .intersection(fio::MASK_KNOWN_PROTOCOLS)
-            .difference(fio::Flags::PROTOCOL_SERVICE)
-            .is_empty()
-        {
-            return if self.is_dir_allowed() {
+        if !self.contains(fio::Flags::PROTOCOL_SERVICE) {
+            return if self.contains(fio::Flags::PROTOCOL_DIRECTORY) {
                 Err(Status::NOT_DIR)
-            } else if self.is_file_allowed() {
+            } else if self.contains(fio::Flags::PROTOCOL_FILE) {
                 Err(Status::NOT_FILE)
             } else {
                 Err(Status::WRONG_TYPE)
             };
         }
 
-        if !self.difference(fio::Flags::PROTOCOL_SERVICE).is_empty() {
+        if *self != fio::Flags::PROTOCOL_SERVICE {
             return Err(Status::INVALID_ARGS);
         }
 

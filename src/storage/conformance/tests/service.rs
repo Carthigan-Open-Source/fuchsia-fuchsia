@@ -38,13 +38,8 @@ async fn open_echo_expect_error(
         .expect_err("echo_string unexpectedly succeeded")
 }
 
-/// Opening a service node without any flags or with [`fio::Flags::PROTOCOL_SERVICE`] should connect
-/// the channel to the service.
-// TODO(https://fxbug.dev/293947862): fuchsia.io/Flags documents that connecting to a service
-// requires PROTOCOL_SERVICE to be specified explicitly. However, there are a significant amount of
-// existing callers that depend on the legacy io1 behavior allowing no flags to be specified for
-// this case. We should either relax this restriction, or work to migrate callers, after which we
-// can update this test accordingly.
+/// Opening a service node with [`fio::Flags::PROTOCOL_SERVICE`] should connect the channel to the
+/// service.
 #[fuchsia::test]
 async fn open_service() {
     let harness = TestHarness::new().await;
@@ -53,18 +48,33 @@ async fn open_service() {
     }
     let svc_dir = harness.open_service_directory().await;
 
-    for flags in [fio::Flags::empty(), fio::Flags::PROTOCOL_SERVICE] {
-        let (echo_proxy, echo_server) = create_proxy::<EchoMarker>();
-        svc_dir
-            .open(
-                EchoMarker::PROTOCOL_NAME,
-                flags,
-                &Default::default(),
-                echo_server.into_channel().into(),
-            )
-            .unwrap();
-        let echo_response = echo_proxy.echo_string(Some(TEST_STRING)).await.unwrap();
-        assert_eq!(echo_response.unwrap(), TEST_STRING);
+    let (echo_proxy, echo_server) = create_proxy::<EchoMarker>();
+    svc_dir
+        .open(
+            EchoMarker::PROTOCOL_NAME,
+            fio::Flags::PROTOCOL_SERVICE,
+            &Default::default(),
+            echo_server.into_channel(),
+        )
+        .expect("open service failed");
+    let echo_response =
+        echo_proxy.echo_string(Some(TEST_STRING)).await.expect("echo_string failed");
+    assert_eq!(echo_response.expect("missing echo response"), TEST_STRING);
+}
+
+/// Opening a service node without specifying [`fio::Flags::PROTOCOL_SERVICE`] or
+/// [`fio::Flags::PROTOCOL_NODE`] must fail with `ZX_ERR_WRONG_TYPE`.
+#[fuchsia::test]
+async fn open_service_without_protocol_flag_fails() {
+    let harness = TestHarness::new().await;
+    if !harness.config.supports_services {
+        return;
+    }
+    let svc_dir = harness.open_service_directory().await;
+
+    for flags in [fio::Flags::empty(), fio::Flags::PERM_GET_ATTRIBUTES] {
+        let status = open_echo_expect_error(&svc_dir, EchoMarker::PROTOCOL_NAME, flags).await;
+        assert_eq!(status, Status::WRONG_TYPE);
     }
 }
 
@@ -99,6 +109,12 @@ async fn open_service_without_connect_rights_fails() {
     )
     .await;
     assert_eq!(status, Status::ACCESS_DENIED);
+
+    // Omitting protocol flags must also fail rather than bypassing the CONNECT check.
+    let status =
+        open_echo_expect_error(&restricted_dir, EchoMarker::PROTOCOL_NAME, fio::Flags::empty())
+            .await;
+    assert_eq!(status, Status::WRONG_TYPE);
 
     // Opening the service as a node with PROTOCOL_NODE does not require CONNECT.
     let (node_proxy, representation) = restricted_dir
@@ -146,6 +162,9 @@ async fn open_remote_service_respects_connect_rights() {
     let status =
         open_echo_expect_error(&restricted_root, &remote_path, fio::Flags::PROTOCOL_SERVICE).await;
     assert_eq!(status, Status::ACCESS_DENIED);
+
+    let status = open_echo_expect_error(&restricted_root, &remote_path, fio::Flags::empty()).await;
+    assert_eq!(status, Status::WRONG_TYPE);
 
     // Opening the remote service as a node without CONNECT must still succeed.
     let (_, representation) = restricted_root
@@ -274,6 +293,8 @@ async fn open_service_with_other_flags_should_fail() {
         (fio::Flags::PERM_GET_ATTRIBUTES, Status::INVALID_ARGS),
         (fio::Flags::PERM_INHERIT_WRITE, Status::INVALID_ARGS),
         (fio::Flags::PERM_INHERIT_EXECUTE, Status::INVALID_ARGS),
+        (fio::Flags::PROTOCOL_DIRECTORY, Status::INVALID_ARGS),
+        (fio::Flags::PROTOCOL_FILE, Status::INVALID_ARGS),
         (fio::Flags::from_bits_retain(1 << 63), Status::INVALID_ARGS),
     ] {
         let echo_response_status = open_echo_expect_error(

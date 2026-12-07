@@ -161,10 +161,15 @@ zx::result<VnodeProtocol> NegotiateProtocol(fio::Flags flags, fio::NodeProtocolK
       return zx::ok(VnodeProtocol::kNode);
     }
   } else {
-    // Remove protocols that were not requested from the set of supported protocols. If no protocols
-    // were requested, any protocol is acceptable.
+    // Remove protocols that were not requested from the set of supported protocols.
     if (requested) {
       supported = supported & requested;
+    } else {
+      // When no `PROTOCOL_*` flags are specified (e.g. `flags = 0`), exclude `kConnector`:
+      // services are not node protocols and require `PROTOCOL_SERVICE` explicitly. This causes
+      // pure service nodes to fall through to `ZX_ERR_WRONG_TYPE` below, and dual-protocol nodes
+      // (e.g. `kDirectory | kConnector`) to negotiate their node protocol.
+      supported -= NodeProtocolKinds::kConnector;
     }
     // Attempt to negotiate a protocol for the connection based on the following order. The
     // fuchsia.io protocol does not enforce a particular order for resolution, and when callers

@@ -189,4 +189,33 @@ TEST(Service, OpenAsNode) {
   ASSERT_EQ(protocol, std::string_view{fidl::DiscoverableProtocolName<fuchsia_io::Node>});
 }
 
+TEST(Service, NegotiateProtocolRequiresExplicitServiceFlag) {
+  // Pure service node: omitting protocol flags must fail with ZX_ERR_WRONG_TYPE.
+  EXPECT_EQ(fs::internal::NegotiateProtocol(fio::Flags{}, fio::NodeProtocolKinds::kConnector)
+                .status_value(),
+            ZX_ERR_WRONG_TYPE);
+  {
+    zx::result protocol = fs::internal::NegotiateProtocol(fio::Flags::kProtocolService,
+                                                          fio::NodeProtocolKinds::kConnector);
+    ASSERT_TRUE(protocol.is_ok());
+    EXPECT_EQ(*protocol, fs::VnodeProtocol::kService);
+  }
+
+  // Dual-protocol directory+connector node: omitting protocol flags must negotiate directory, not
+  // service.
+  constexpr fio::NodeProtocolKinds kDirOrConnector =
+      fio::NodeProtocolKinds::kDirectory | fio::NodeProtocolKinds::kConnector;
+  {
+    zx::result protocol = fs::internal::NegotiateProtocol(fio::Flags{}, kDirOrConnector);
+    ASSERT_TRUE(protocol.is_ok());
+    EXPECT_EQ(*protocol, fs::VnodeProtocol::kDirectory);
+  }
+  {
+    zx::result protocol =
+        fs::internal::NegotiateProtocol(fio::Flags::kProtocolService, kDirOrConnector);
+    ASSERT_TRUE(protocol.is_ok());
+    EXPECT_EQ(*protocol, fs::VnodeProtocol::kService);
+  }
+}
+
 }  // namespace
