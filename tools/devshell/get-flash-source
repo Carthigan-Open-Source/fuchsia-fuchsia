@@ -72,8 +72,8 @@ function _build_gn_labels {
 
 main_pb_label="$(_query_manifest "${ARGS_JSON}" .main_pb_label)"
 if [[ "${main_pb_label}" != "null" ]]; then
-  product_bundle_label="$(_query_manifest "${PRODUCT_BUNDLES_JSON}" ".[] | select(.label | startswith(\"${main_pb_label}\")) | .label")"
-  product_bundle="$(_query_manifest "${PRODUCT_BUNDLES_JSON}" ".[] | select(.label | startswith(\"${main_pb_label}\")) | .path")"
+  product_bundle_label="$(_query_manifest "${PRODUCT_BUNDLES_JSON}" ".[] | select(.label == \"${main_pb_label}\" or (.label | startswith(\"${main_pb_label}(\"))) | .label")"
+  product_bundle="$(_query_manifest "${PRODUCT_BUNDLES_JSON}" ".[] | select(.label == \"${main_pb_label}\" or (.label | startswith(\"${main_pb_label}(\"))) | .path")"
 else
   product="$(_query_manifest "${ARGS_JSON}" .build_info_product)"
   board="$(_query_manifest "${ARGS_JSON}" .build_info_board)"

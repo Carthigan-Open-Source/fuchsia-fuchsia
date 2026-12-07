@@ -127,5 +127,65 @@ EOF
   BT_EXPECT_EQ "$(${fx} get-flash-source)" "product-bundle:obj/build/images/fuchsia/product_bundle_eng"
 }
 
+TEST_fx-get-flash-source-with-main-pb-label-prefix() {
+  cat > "${BT_TEMP_DIR}/out/default/args.json" <<EOF
+{
+  "main_pb_label": "//build/images/fuchsia:product_bundle_eng"
+}
+EOF
+  cat > "${BT_TEMP_DIR}/out/default/product_bundles.json" <<EOF
+[
+  {
+    "label": "//build/images/fuchsia:product_bundle_eng(//build/toolchain/fuchsia:x64)",
+    "name": "core.x64",
+    "path": "obj/build/images/fuchsia/product_bundle_eng",
+    "product_version": "12.99991231.0.1",
+    "transfer_manifest_path": "obj/build/images/fuchsia/transfer.json",
+    "transfer_manifest_url": "file://obj/build/images/fuchsia/transfer.json"
+  },
+  {
+    "label": "//build/images/fuchsia:product_bundle_eng_reduced_perf_variation(//build/toolchain/fuchsia:x64)",
+    "name": "core_reduced_perf.x64",
+    "path": "obj/build/images/fuchsia/product_bundle_eng_reduced_perf_variation",
+    "product_version": "12.99991231.0.1",
+    "transfer_manifest_path": "obj/build/images/fuchsia/transfer_reduced.json",
+    "transfer_manifest_url": "file://obj/build/images/fuchsia/transfer_reduced.json"
+  }
+]
+EOF
+
+  BT_EXPECT_EQ "$(${fx} get-flash-source)" "product-bundle:obj/build/images/fuchsia/product_bundle_eng"
+}
+
+TEST_fx-get-flash-source-with-exact-main-pb-label() {
+  cat > "${BT_TEMP_DIR}/out/default/args.json" <<EOF
+{
+  "main_pb_label": "//build/images/fuchsia:product_bundle_eng"
+}
+EOF
+  cat > "${BT_TEMP_DIR}/out/default/product_bundles.json" <<EOF
+[
+  {
+    "label": "//build/images/fuchsia:product_bundle_eng",
+    "name": "core.x64",
+    "path": "obj/build/images/fuchsia/product_bundle_eng",
+    "product_version": "12.99991231.0.1",
+    "transfer_manifest_path": "obj/build/images/fuchsia/transfer.json",
+    "transfer_manifest_url": "file://obj/build/images/fuchsia/transfer.json"
+  },
+  {
+    "label": "//build/images/fuchsia:product_bundle_eng_extra",
+    "name": "core_extra.x64",
+    "path": "obj/build/images/fuchsia/product_bundle_eng_extra",
+    "product_version": "12.99991231.0.1",
+    "transfer_manifest_path": "obj/build/images/fuchsia/transfer_extra.json",
+    "transfer_manifest_url": "file://obj/build/images/fuchsia/transfer_extra.json"
+  }
+]
+EOF
+
+  BT_EXPECT_EQ "$(${fx} get-flash-source)" "product-bundle:obj/build/images/fuchsia/product_bundle_eng"
+}
+
 
 BT_RUN_TESTS "$@"

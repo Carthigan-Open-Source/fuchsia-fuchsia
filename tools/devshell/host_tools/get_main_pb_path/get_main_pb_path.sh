@@ -79,7 +79,7 @@ fi
 
 # Find the product bundle that is built from main_pb_label.
 if [[ -n "${main_pb_label}" ]]; then
-  product_bundle="$("${jq_bin}" -r --arg label "${main_pb_label}" '.[] | select(.label | startswith($label)) | .path' "${product_bundles_path}")"
+  product_bundle="$("${jq_bin}" -r --arg label "${main_pb_label}" '.[] | select(.label == $label or (.label | startswith($label + "("))) | .path' "${product_bundles_path}")"
 else
   # Look in product_bundles.json for a product bundle named build_info_product.build_info_board.
   product="$("${jq_bin}" -r '.build_info_product // empty' "${args_json_path}")"

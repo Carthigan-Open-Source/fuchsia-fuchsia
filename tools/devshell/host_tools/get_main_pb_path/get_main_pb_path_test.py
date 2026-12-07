@@ -95,6 +95,45 @@ class GetMainPbPathToolTests(unittest.TestCase):
                 "obj/products/minimal/product_bundle.x64/product_bundle\n",
             )
 
+    def test_does_not_match_prefix_of_another_product_bundle_label(
+        self,
+    ) -> None:
+        launcher = _find_tool_launcher()
+        with tempfile.TemporaryDirectory() as td:
+            build_dir = Path(td) / "out"
+            self._populate_build_dir(
+                build_dir,
+                {"main_pb_label": "//products/minimal:product_bundle.x64"},
+                [
+                    {
+                        "label": "//products/minimal:product_bundle.x64(//build/toolchain/fuchsia:x64)",
+                        "name": "minimal.x64",
+                        "path": "obj/products/minimal/product_bundle.x64/product_bundle",
+                    },
+                    {
+                        "label": "//products/minimal:product_bundle.x64_reduced_perf_variation(//build/toolchain/fuchsia:x64)",
+                        "name": "minimal_reduced_perf.x64",
+                        "path": "obj/products/minimal/product_bundle.x64_reduced_perf_variation/product_bundle",
+                    },
+                ],
+            )
+            env = {
+                "FUCHSIA_BUILD_DIR": str(build_dir),
+                "PATH": "/usr/bin:/bin",
+            }
+            proc = subprocess.run(
+                [str(launcher)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(
+                proc.stdout,
+                "obj/products/minimal/product_bundle.x64/product_bundle\n",
+            )
+
     def test_accepts_explicit_pb_label_argument(self) -> None:
         launcher = _find_tool_launcher()
         with tempfile.TemporaryDirectory() as td:
