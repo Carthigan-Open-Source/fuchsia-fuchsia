@@ -202,15 +202,19 @@ class OdpmPowerTest(fuchsia_wlan_base_test.FuchsiaWlanBaseTest):
                     f'Failed to connect to "{ssid}"'
                 ) from e
 
-            state_change = await state_change_queue.get()
-            assert isinstance(
-                state_change,
-                fidl_wlanix.SupplicantStaIfaceCallbackOnStateChangedRequest,
-            ), f"Expected OnStateChanged. Got {state_change!r}"
-            assert_equal(
-                state_change.new_state,
+            for expected_state in (
+                fidl_wlanix.StaIfaceCallbackState.ASSOCIATING,
                 fidl_wlanix.StaIfaceCallbackState.COMPLETED,
-            )
+            ):
+                state_change = await state_change_queue.get()
+                assert isinstance(
+                    state_change,
+                    fidl_wlanix.SupplicantStaIfaceCallbackOnStateChangedRequest,
+                ), f"Expected OnStateChanged. Got {state_change!r}"
+                assert_equal(
+                    state_change.new_state,
+                    expected_state,
+                )
             assert_true(
                 state_change_queue.empty(),
                 "Unexpectedly received additional callback messages.",

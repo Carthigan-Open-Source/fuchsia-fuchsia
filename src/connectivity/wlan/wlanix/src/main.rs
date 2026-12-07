@@ -42,7 +42,7 @@ use fuchsia_sync::Mutex;
 use fuchsia_trace_provider as trace_provider;
 use futures::channel::mpsc;
 use futures::{FutureExt, StreamExt, TryFutureExt, future, select};
-use ieee80211::{Bssid, MacAddrBytes};
+use ieee80211::{Bssid, MacAddrBytes, Ssid};
 use log::{debug, error, info, warn};
 use netlink_packet_core::{NetlinkDeserializable, NetlinkHeader, NetlinkSerializable};
 use netlink_packet_generic::GenlMessage;
@@ -1251,6 +1251,61 @@ fn send_disconnect_event<C: ClientIface>(
     iface.on_disconnect(source);
 }
 
+fn send_state_changed_event(
+    new_state: fidl_wlanix::StaIfaceCallbackState,
+    bssid: Bssid,
+    ssid: &Ssid,
+    sta_iface_state: &mut SupplicantStaIfaceState,
+) {
+    let event = fidl_wlanix::SupplicantStaIfaceCallbackOnStateChangedRequest {
+        new_state: Some(new_state),
+        bssid: Some(bssid.to_array()),
+        // TODO(b/316034688): do we need to keep track of actual id?
+        id: Some(1),
+        ssid: Some(ssid.to_vec()),
+        ..Default::default()
+    };
+    maybe_run_callback(
+        "SupplicantStaIfaceCallbackProxy::onStateChanged",
+        |callback_proxy| callback_proxy.on_state_changed(&event),
+        &mut sta_iface_state.callback,
+    );
+}
+
+// Send the events Android expects for a WPA/WPA2-PSK bad credentials failure;
+// the state events are needed for Android to properly recognize bad credentials.
+// SME handles association and the 4-way handshake internally and only reports the
+// final connect result, so wlanix synthesizes those steps here.
+fn send_wpa_psk_bad_credential_events(
+    bssid: Bssid,
+    ssid: &Ssid,
+    sta_iface_state: &mut SupplicantStaIfaceState,
+) {
+    send_state_changed_event(
+        fidl_wlanix::StaIfaceCallbackState::FourwayHandshake,
+        bssid,
+        ssid,
+        sta_iface_state,
+    );
+    let disconnected_event = fidl_wlanix::SupplicantStaIfaceCallbackOnDisconnectedRequest {
+        bssid: Some(bssid.to_array()),
+        locally_generated: Some(true),
+        reason_code: Some(fidl_ieee80211::ReasonCode::FourwayHandshakeTimeout),
+        ..Default::default()
+    };
+    maybe_run_callback(
+        "SupplicantStaIfaceCallbackProxy::onDisconnected",
+        |callback_proxy| callback_proxy.on_disconnected(&disconnected_event),
+        &mut sta_iface_state.callback,
+    );
+    send_state_changed_event(
+        fidl_wlanix::StaIfaceCallbackState::Disconnected,
+        bssid,
+        ssid,
+        sta_iface_state,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerManager>(
     mut ctx: ConnectionContext,
@@ -1619,54 +1674,76 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
                 }
             };
 
-            let (status_code, connected_bssid, connection_ctx) =
-                match iface.connect_to_network(&ssid[..], credential, bssid, key_mgmt).await {
-                    Ok(ConnectResult::Success(connected)) => {
-                        info!("Connected to requested network");
-                        // Report the requested SSID for OWE transition networks.
-                        let is_owe_transition = connected.ssid_if_owe_transition.is_some();
-                        let ssid = connected
-                            .ssid_if_owe_transition
-                            .unwrap_or_else(|| connected.bss.ssid.clone());
+            let sta_iface_state_on_start = Arc::clone(&sta_iface_state);
+            let on_connect_started = Box::new(move |bssid: Bssid, ssid: Ssid| {
+                send_state_changed_event(
+                    fidl_wlanix::StaIfaceCallbackState::Associating,
+                    bssid,
+                    &ssid,
+                    &mut sta_iface_state_on_start.lock(),
+                );
+            });
+            let (status_code, connected_bssid, connection_ctx) = match iface
+                .connect_to_network(&ssid[..], credential, bssid, key_mgmt, on_connect_started)
+                .await
+            {
+                Ok(ConnectResult::Success(connected)) => {
+                    info!("Connected to requested network");
+                    // Report the requested SSID for OWE transition networks.
+                    let is_owe_transition = connected.ssid_if_owe_transition.is_some();
+                    let ssid = connected
+                        .ssid_if_owe_transition
+                        .unwrap_or_else(|| connected.bss.ssid.clone());
 
-                        telemetry_sender.send(TelemetryEvent::ConnectResult {
-                            result: fidl_ieee80211::StatusCode::Success,
-                            bss: connected.bss.clone(),
-                            is_credential_rejected: false,
-                            is_owe_transition,
-                        });
-                        let event = fidl_wlanix::SupplicantStaIfaceCallbackOnStateChangedRequest {
-                            new_state: Some(fidl_wlanix::StaIfaceCallbackState::Completed),
-                            bssid: Some(connected.bss.bssid.to_array()),
-                            // TODO(b/316034688): do we need to keep track of actual id?
-                            id: Some(1),
-                            ssid: Some(ssid.into()),
-                            ..Default::default()
-                        };
-                        maybe_run_callback(
-                            "SupplicantStaIfaceCallbackProxy::onStateChanged",
-                            |callback_proxy| callback_proxy.on_state_changed(&event),
-                            &mut sta_iface_state.lock().callback,
+                    telemetry_sender.send(TelemetryEvent::ConnectResult {
+                        result: fidl_ieee80211::StatusCode::Success,
+                        bss: connected.bss.clone(),
+                        is_credential_rejected: false,
+                        is_owe_transition,
+                    });
+                    send_state_changed_event(
+                        fidl_wlanix::StaIfaceCallbackState::Completed,
+                        connected.bss.bssid,
+                        &ssid,
+                        &mut sta_iface_state.lock(),
+                    );
+                    (
+                        fidl_ieee80211::StatusCode::Success,
+                        Some(connected.bss.bssid),
+                        Some(ConnectionContext {
+                            stream: connected.transaction_stream,
+                            original_bss_desc: connected.bss.clone(),
+                            most_recent_connect_time: fasync::BootInstant::now(),
+                            current_channel: connected.bss.channel,
+                        }),
+                    )
+                }
+                Ok(ConnectResult::Fail(fail)) => {
+                    warn!("Connection failed with status code: {:?}", fail.status_code);
+                    telemetry_sender.send(TelemetryEvent::ConnectResult {
+                        result: fail.status_code,
+                        bss: fail.bss.clone(),
+                        is_credential_rejected: fail.is_credential_rejected,
+                        is_owe_transition: fail.is_owe_transition,
+                    });
+                    let is_wpa_psk = match fail.bss.protection() {
+                        wlan_common::bss::Protection::Wpa1
+                        | wlan_common::bss::Protection::Wpa1Wpa2PersonalTkipOnly
+                        | wlan_common::bss::Protection::Wpa2PersonalTkipOnly
+                        | wlan_common::bss::Protection::Wpa1Wpa2Personal
+                        | wlan_common::bss::Protection::Wpa2Personal => true,
+                        wlan_common::bss::Protection::Wpa2Wpa3Personal => {
+                            fail.status_code == fidl_ieee80211::StatusCode::EstablishRsnaFailure
+                        }
+                        _ => false,
+                    };
+                    if fail.is_credential_rejected && is_wpa_psk {
+                        send_wpa_psk_bad_credential_events(
+                            fail.bss.bssid,
+                            &fail.bss.ssid,
+                            &mut sta_iface_state.lock(),
                         );
-                        (
-                            fidl_ieee80211::StatusCode::Success,
-                            Some(connected.bss.bssid),
-                            Some(ConnectionContext {
-                                stream: connected.transaction_stream,
-                                original_bss_desc: connected.bss.clone(),
-                                most_recent_connect_time: fasync::BootInstant::now(),
-                                current_channel: connected.bss.channel,
-                            }),
-                        )
-                    }
-                    Ok(ConnectResult::Fail(fail)) => {
-                        warn!("Connection failed with status code: {:?}", fail.status_code);
-                        telemetry_sender.send(TelemetryEvent::ConnectResult {
-                            result: fail.status_code,
-                            bss: fail.bss.clone(),
-                            is_credential_rejected: fail.is_credential_rejected,
-                            is_owe_transition: fail.is_owe_transition,
-                        });
+                    } else {
                         let event =
                             fidl_wlanix::SupplicantStaIfaceCallbackOnAssociationRejectedRequest {
                                 ssid: Some(fail.bss.ssid.to_vec()),
@@ -1680,13 +1757,14 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
                             |callback_proxy| callback_proxy.on_association_rejected(&event),
                             &mut sta_iface_state.lock().callback,
                         );
-                        (fail.status_code, None, None)
                     }
-                    Err(e) => {
-                        error!("Error while connecting to network: {}", e);
-                        (fidl_ieee80211::StatusCode::RefusedReasonUnspecified, None, None)
-                    }
-                };
+                    (fail.status_code, None, None)
+                }
+                Err(e) => {
+                    error!("Error while connecting to network: {}", e);
+                    (fidl_ieee80211::StatusCode::RefusedReasonUnspecified, None, None)
+                }
+            };
             {
                 let bssid = connected_bssid.map(|bssid| bssid.to_array()).unwrap_or_default();
                 state.lock().mlme_multicast_proxies.send_connect(
@@ -3841,6 +3919,7 @@ mod tests {
     use super::*;
     use fidl::endpoints::{create_proxy, create_proxy_and_stream, create_request_stream};
 
+    use crate::ifaces::ConnectFail;
     use crate::ifaces::test_utils::{
         ClientIfaceCall, FAKE_FACTORY_ADDR, FAKE_IFACE_RESPONSE, FAKE_STA_ADDR, IfaceManagerCall,
         TestIfaceManager,
@@ -3854,13 +3933,14 @@ mod tests {
     use futures::future::LocalBoxFuture;
     use futures::stream::FuturesUnordered;
     use futures::task::Poll;
-    use ieee80211::Ssid;
     use netlink_packet_utils::nla::NlasIterator;
     use netlink_packet_utils::parsers::parse_u32;
     use scheduled_scans::{ScheduledScanEvent, ScheduledScanState};
     use std::collections::HashSet;
     use test_case::test_case;
+    use wlan_common::fake_fidl_bss_description;
     use wlan_common::security::wep::WepKey;
+    use wlan_common::test_utils::fake_stas::FakeProtectionCfg;
     use wlan_power_manager_testing::TestPowerManager;
     const CHIP_ID: u32 = 1;
     const TEST_PHY_ID: u16 = 123;
@@ -5149,6 +5229,18 @@ mod tests {
             test.run(&mut exec, cb_stream.next()),
             Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
         );
+        assert_eq!(
+            on_state_changed.new_state,
+            Some(fidl_wlanix::StaIfaceCallbackState::Associating)
+        );
+        assert_eq!(on_state_changed.bssid, Some([42, 42, 42, 42, 42, 42]));
+        assert_eq!(on_state_changed.id, Some(1));
+        assert_eq!(on_state_changed.ssid, Some(vec![b'f', b'o', b'o']));
+
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
         assert_eq!(on_state_changed.new_state, Some(fidl_wlanix::StaIfaceCallbackState::Completed));
         assert_eq!(on_state_changed.bssid, Some([42, 42, 42, 42, 42, 42]));
         assert_eq!(on_state_changed.id, Some(1));
@@ -5213,6 +5305,15 @@ mod tests {
             test.run(&mut exec, cb_stream.next()),
             Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
         );
+        assert_eq!(
+            on_state_changed.new_state,
+            Some(fidl_wlanix::StaIfaceCallbackState::Associating)
+        );
+
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
         assert_eq!(on_state_changed.new_state, Some(fidl_wlanix::StaIfaceCallbackState::Completed));
 
         let mcast_msg = test.run(&mut exec, next_mcast);
@@ -5259,6 +5360,15 @@ mod tests {
         assert_eq!(ssid, vec![b'f', b'o', b'o']);
         assert_eq!(credential, Credential::SaePassword(password));
         assert_eq!(bssid, None);
+
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
+        assert_eq!(
+            on_state_changed.new_state,
+            Some(fidl_wlanix::StaIfaceCallbackState::Associating)
+        );
 
         let on_state_changed = assert_matches!(
             test.run(&mut exec, cb_stream.next()),
@@ -5331,6 +5441,15 @@ mod tests {
         );
         assert_eq!(bssid, None);
         assert_eq!(key_mgmt, Some(auto_upgrade_mask));
+
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
+        assert_eq!(
+            on_state_changed.new_state,
+            Some(fidl_wlanix::StaIfaceCallbackState::Associating)
+        );
 
         let on_state_changed = assert_matches!(
             test.run(&mut exec, cb_stream.next()),
@@ -5410,6 +5529,15 @@ mod tests {
             test.run(&mut exec, cb_stream.next()),
             Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
         );
+        assert_eq!(
+            on_state_changed.new_state,
+            Some(fidl_wlanix::StaIfaceCallbackState::Associating)
+        );
+
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
         assert_eq!(on_state_changed.new_state, Some(fidl_wlanix::StaIfaceCallbackState::Completed));
 
         let mcast_msg = test.run(&mut exec, next_mcast);
@@ -5459,6 +5587,18 @@ mod tests {
             test.run(&mut exec, cb_stream.next()),
             Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
         );
+        assert_eq!(
+            on_state_changed.new_state,
+            Some(fidl_wlanix::StaIfaceCallbackState::Associating)
+        );
+        assert_eq!(on_state_changed.bssid, Some([1, 2, 3, 4, 5, 6]));
+        assert_eq!(on_state_changed.id, Some(1));
+        assert_eq!(on_state_changed.ssid, Some(vec![b'f', b'o', b'o']));
+
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
         assert_eq!(on_state_changed.new_state, Some(fidl_wlanix::StaIfaceCallbackState::Completed));
         assert_eq!(on_state_changed.bssid, Some([1, 2, 3, 4, 5, 6]));
         assert_eq!(on_state_changed.id, Some(1));
@@ -5500,6 +5640,16 @@ mod tests {
             ClientIfaceCall::ConnectToNetwork { bssid, .. } => bssid
         );
         assert_eq!(bssid, None);
+
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
+        assert_eq!(
+            on_state_changed.new_state,
+            Some(fidl_wlanix::StaIfaceCallbackState::Associating)
+        );
+        assert_eq!(on_state_changed.bssid, Some([42, 42, 42, 42, 42, 42]));
 
         let on_state_changed = assert_matches!(
             test.run(&mut exec, cb_stream.next()),
@@ -5570,6 +5720,14 @@ mod tests {
             test.run(exec, cb_stream.next()),
             Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
         );
+        assert_eq!(
+            on_state_changed.new_state,
+            Some(fidl_wlanix::StaIfaceCallbackState::Associating)
+        );
+        let on_state_changed = assert_matches!(
+            test.run(exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
         assert_eq!(on_state_changed.new_state, Some(fidl_wlanix::StaIfaceCallbackState::Completed));
         (sta_iface, network, cb_stream, mcast_stream)
     }
@@ -5597,6 +5755,18 @@ mod tests {
         let iface_calls = test.iface_manager.get_iface_call_history();
         assert_matches!(iface_calls.lock()[0].clone(), ClientIfaceCall::ConnectToNetwork { .. });
 
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
+        assert_eq!(
+            on_state_changed.new_state,
+            Some(fidl_wlanix::StaIfaceCallbackState::Associating)
+        );
+        assert_eq!(on_state_changed.bssid, Some([42, 42, 42, 42, 42, 42]));
+        assert_eq!(on_state_changed.id, Some(1));
+        assert_eq!(on_state_changed.ssid, Some(vec![b'f', b'o', b'o']));
+
         let reject = assert_matches!(
             test.run(&mut exec, cb_stream.next()),
             Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnAssociationRejected { payload, .. })) => payload
@@ -5604,6 +5774,173 @@ mod tests {
         assert_eq!(reject.bssid, Some([42, 42, 42, 42, 42, 42]));
         assert_eq!(reject.ssid, Some(vec![b'f', b'o', b'o']));
         assert_eq!(reject.status_code, Some(fidl_ieee80211::StatusCode::RefusedReasonUnspecified));
+        assert_eq!(reject.timed_out, Some(false));
+    }
+
+    #[test_case(FakeProtectionCfg::Wpa2; "wpa2")]
+    #[test_case(FakeProtectionCfg::Wpa2Wpa3; "wpa2_wpa3_rsna_failure")]
+    #[fuchsia::test(add_test_attr = false)]
+    fn test_supplicant_sta_network_connect_flow_failure_wpa2_credential_rejected(
+        protection: FakeProtectionCfg,
+    ) {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+
+        let fidl_bss = fake_fidl_bss_description!(
+            protection => protection,
+            ssid: ieee80211::Ssid::try_from(&b"foo"[..]).unwrap(),
+            bssid: [42, 42, 42, 42, 42, 42],
+        );
+        let bss = BssDescription::try_from(fidl_bss).unwrap();
+        *test.iface_manager.get_client_iface().connect_fail.lock() = Some(ConnectFail {
+            bss: Box::new(bss),
+            status_code: fidl_ieee80211::StatusCode::EstablishRsnaFailure,
+            is_credential_rejected: true,
+            timed_out: false,
+            is_owe_transition: false,
+        });
+
+        let supplicant = test.get_supplicant();
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let mut cb_stream = test.register_supplicant_sta_iface_callback(&sta_iface);
+        let network = test.add_supplicant_sta_network(&sta_iface);
+        test.run_daemon_until_stalled(&mut exec);
+
+        let ssid_req = fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
+            ssid: Some(vec![b'f', b'o', b'o']),
+            ..Default::default()
+        };
+        network.set_ssid(&ssid_req).unwrap();
+        network.clear_bssid().unwrap();
+        assert_eq!(test.run(&mut exec, network.select()).unwrap(), Ok(()));
+
+        let iface_calls = test.iface_manager.get_iface_call_history();
+        assert_matches!(iface_calls.lock()[0].clone(), ClientIfaceCall::ConnectToNetwork { .. });
+
+        // For WPA2 credential rejection, Android expects Associating (sent at connect start) ->
+        // FourwayHandshake -> onDisconnected(FourwayHandshakeTimeout) -> Disconnected
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
+        assert_eq!(
+            on_state_changed.new_state,
+            Some(fidl_wlanix::StaIfaceCallbackState::Associating)
+        );
+        assert_eq!(on_state_changed.bssid, Some([42, 42, 42, 42, 42, 42]));
+        assert_eq!(on_state_changed.id, Some(1));
+        assert_eq!(on_state_changed.ssid, Some(vec![b'f', b'o', b'o']));
+
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
+        assert_eq!(
+            on_state_changed.new_state,
+            Some(fidl_wlanix::StaIfaceCallbackState::FourwayHandshake)
+        );
+        assert_eq!(on_state_changed.bssid, Some([42, 42, 42, 42, 42, 42]));
+        assert_eq!(on_state_changed.id, Some(1));
+        assert_eq!(on_state_changed.ssid, Some(vec![b'f', b'o', b'o']));
+
+        let on_disconnected = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnDisconnected { payload, .. })) => payload
+        );
+        assert_eq!(on_disconnected.bssid, Some([42, 42, 42, 42, 42, 42]));
+        assert_eq!(on_disconnected.locally_generated, Some(true));
+        assert_eq!(
+            on_disconnected.reason_code,
+            Some(fidl_ieee80211::ReasonCode::FourwayHandshakeTimeout)
+        );
+
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
+        assert_eq!(
+            on_state_changed.new_state,
+            Some(fidl_wlanix::StaIfaceCallbackState::Disconnected)
+        );
+        assert_eq!(on_state_changed.bssid, Some([42, 42, 42, 42, 42, 42]));
+        assert_eq!(on_state_changed.id, Some(1));
+        assert_eq!(on_state_changed.ssid, Some(vec![b'f', b'o', b'o']));
+    }
+
+    #[test_case(
+        FakeProtectionCfg::Wpa2Wpa3,
+        fidl_ieee80211::StatusCode::ChallengeFailure,
+        true;
+        "wpa2_wpa3_sae_credential_rejected"
+    )]
+    #[test_case(
+        FakeProtectionCfg::Wpa3,
+        fidl_ieee80211::StatusCode::EstablishRsnaFailure,
+        true;
+        "wpa3_credential_rejected"
+    )]
+    #[test_case(
+        FakeProtectionCfg::Wpa2,
+        fidl_ieee80211::StatusCode::EstablishRsnaFailure,
+        false;
+        "wpa2_not_credential_rejected"
+    )]
+    #[fuchsia::test(add_test_attr = false)]
+    fn test_supplicant_sta_network_connect_flow_failure_emits_assoc_rejected(
+        protection: FakeProtectionCfg,
+        status_code: fidl_ieee80211::StatusCode,
+        is_credential_rejected: bool,
+    ) {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+
+        let fidl_bss = fake_fidl_bss_description!(
+            protection => protection,
+            ssid: ieee80211::Ssid::try_from(&b"foo"[..]).unwrap(),
+            bssid: [42, 42, 42, 42, 42, 42],
+        );
+        let bss = BssDescription::try_from(fidl_bss).unwrap();
+        *test.iface_manager.get_client_iface().connect_fail.lock() = Some(ConnectFail {
+            bss: Box::new(bss),
+            status_code,
+            is_credential_rejected,
+            timed_out: false,
+            is_owe_transition: false,
+        });
+
+        let supplicant = test.get_supplicant();
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let mut cb_stream = test.register_supplicant_sta_iface_callback(&sta_iface);
+        let network = test.add_supplicant_sta_network(&sta_iface);
+        test.run_daemon_until_stalled(&mut exec);
+
+        let ssid_req = fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
+            ssid: Some(vec![b'f', b'o', b'o']),
+            ..Default::default()
+        };
+        network.set_ssid(&ssid_req).unwrap();
+        network.clear_bssid().unwrap();
+        assert_eq!(test.run(&mut exec, network.select()).unwrap(), Ok(()));
+
+        let on_state_changed = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
+        );
+        assert_eq!(
+            on_state_changed.new_state,
+            Some(fidl_wlanix::StaIfaceCallbackState::Associating)
+        );
+        assert_eq!(on_state_changed.bssid, Some([42, 42, 42, 42, 42, 42]));
+        assert_eq!(on_state_changed.id, Some(1));
+        assert_eq!(on_state_changed.ssid, Some(vec![b'f', b'o', b'o']));
+
+        let reject = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnAssociationRejected { payload, .. })) => payload
+        );
+        assert_eq!(reject.bssid, Some([42, 42, 42, 42, 42, 42]));
+        assert_eq!(reject.ssid, Some(vec![b'f', b'o', b'o']));
+        assert_eq!(reject.status_code, Some(status_code));
         assert_eq!(reject.timed_out, Some(false));
     }
 
@@ -6837,9 +7174,6 @@ mod tests {
 
     #[fuchsia::test]
     fn test_start_sched_scan_sends_results_workaround() {
-        use wlan_common::fake_fidl_bss_description;
-        use wlan_common::test_utils::fake_stas::FakeProtectionCfg;
-
         let mut exec = fasync::TestExecutor::new();
         let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
         let client_iface = test.iface_manager.get_client_iface();
@@ -8056,7 +8390,16 @@ mod tests {
         // Assert that the FIDL call returned before connect finished!
         assert_matches!(exec.run_until_stalled(&mut network_select_fut), Poll::Ready(Ok(Ok(()))));
 
-        // Verify that the async callback has not been sent yet while still connecting
+        // Verify that Associating is emitted once connect starts, while Completed is not sent yet
+        let mut next_callback_fut = cb_stream.next();
+        let on_state_changed = assert_matches!(
+            exec.run_until_stalled(&mut next_callback_fut),
+            Poll::Ready(Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. }))) => payload
+        );
+        assert_eq!(
+            on_state_changed.new_state,
+            Some(fidl_wlanix::StaIfaceCallbackState::Associating)
+        );
         let mut next_callback_fut = cb_stream.next();
         assert_matches!(exec.run_until_stalled(&mut next_callback_fut), Poll::Pending);
 

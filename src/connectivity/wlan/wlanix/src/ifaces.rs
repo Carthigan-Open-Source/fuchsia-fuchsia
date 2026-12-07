@@ -310,7 +310,7 @@ pub(crate) struct ConnectSuccess {
     pub ssid_if_owe_transition: Option<Ssid>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ConnectFail {
     pub bss: Box<BssDescription>,
     pub status_code: fidl_ieee80211::StatusCode,
@@ -381,6 +381,7 @@ pub(crate) trait ClientIface: Sync + Send {
         credential: Credential,
         requested_bssid: Option<Bssid>,
         key_mgmt: Option<fidl_wlanix::KeyMgmtMask>,
+        on_connect_started: Box<dyn FnOnce(Bssid, Ssid) + Send>,
     ) -> Result<ConnectResult, Error>;
     async fn disconnect(&self) -> Result<(), Error>;
     fn get_connected_network(&self) -> Option<ConnectedNetwork>;
@@ -786,6 +787,7 @@ impl ClientIface for SmeClientIface {
         credential: Credential,
         bssid: Option<Bssid>,
         key_mgmt: Option<fidl_wlanix::KeyMgmtMask>,
+        on_connect_started: Box<dyn FnOnce(Bssid, Ssid) + Send>,
     ) -> Result<ConnectResult, Error> {
         // Sometimes a connect request is sent before the first scan.
         let refresh_scan = match self.last_scan_results.lock().last_scan_time() {
@@ -857,6 +859,9 @@ impl ClientIface for SmeClientIface {
             deprecated_scan_type: fidl_common::ScanType::Passive,
         };
         self.sme_proxy.connect(&connect_req, Some(remote))?;
+        let reported_ssid =
+            ssid_if_owe_transition.clone().unwrap_or_else(|| bss_description.ssid.clone());
+        on_connect_started(bssid, reported_ssid);
 
         info!("Waiting for connect result from SME");
         let mut stream = connect_txn.take_event_stream();
@@ -1390,6 +1395,7 @@ pub mod test_utils {
         pub connect_yielding_rx: Mutex<Option<mpsc::Receiver<()>>>,
         pub calls: Arc<Mutex<Vec<ClientIfaceCall>>>,
         pub connect_success: Mutex<bool>,
+        pub connect_fail: Mutex<Option<ConnectFail>>,
         pub connected_network: Mutex<Option<ConnectedNetwork>>,
         pub scan_results: Mutex<Vec<fidl_sme::ScanResult>>,
         pub signal_report: Mutex<Option<fidl_stats::SignalReport>>,
@@ -1408,6 +1414,7 @@ pub mod test_utils {
                 connect_yielding_rx: Mutex::new(None),
                 calls: Arc::new(Mutex::new(vec![])),
                 connect_success: Mutex::new(true),
+                connect_fail: Mutex::new(None),
                 connected_network: Mutex::new(None),
                 scan_results: Mutex::new(vec![fake_scan_result()]),
                 signal_report: Mutex::new(None),
@@ -1466,6 +1473,7 @@ pub mod test_utils {
             credential: Credential,
             bssid: Option<Bssid>,
             key_mgmt: Option<fidl_wlanix::KeyMgmtMask>,
+            on_connect_started: Box<dyn FnOnce(Bssid, Ssid) + Send>,
         ) -> Result<ConnectResult, Error> {
             self.calls.lock().push(ClientIfaceCall::ConnectToNetwork {
                 ssid: ssid.to_vec(),
@@ -1473,6 +1481,18 @@ pub mod test_utils {
                 bssid,
                 key_mgmt,
             });
+            let (started_bssid, started_ssid) = self
+                .connect_fail
+                .lock()
+                .as_ref()
+                .map(|fail| (fail.bss.bssid, fail.bss.ssid.clone()))
+                .unwrap_or_else(|| {
+                    (
+                        bssid.unwrap_or_else(|| Bssid::from([42, 42, 42, 42, 42, 42])),
+                        Ssid::try_from(ssid).unwrap(),
+                    )
+                });
+            on_connect_started(started_bssid, started_ssid);
             let mut rx_opt = {
                 let mut yield_receiver = self.connect_yielding_rx.lock();
                 yield_receiver.take()
@@ -1481,6 +1501,9 @@ pub mod test_utils {
             if let Some(mut rx) = rx_opt.take() {
                 let _ = rx.next().await;
                 *self.connect_yielding_rx.lock() = Some(rx);
+            }
+            if let Some(fail) = self.connect_fail.lock().clone() {
+                return Ok(ConnectResult::Fail(fail));
             }
             if *self.connect_success.lock() {
                 let (proxy, server) =
@@ -2706,7 +2729,13 @@ mod tests {
         assert_matches!(test_values.iface.get_connected_network(), None);
 
         let bssid = if bssid_specified { Some(Bssid::from([1, 2, 3, 4, 5, 6])) } else { None };
-        let mut connect_fut = test_values.iface.connect_to_network(b"foo", credential, bssid, None);
+        let mut connect_fut = test_values.iface.connect_to_network(
+            b"foo",
+            credential,
+            bssid,
+            None,
+            Box::new(|_, _| {}),
+        );
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
         let (req, connect_txn) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
@@ -2826,15 +2855,21 @@ mod tests {
 
         // Initiate a connect request to the OWE transition network, which should use the
         // transition SSID and result in a connection to the OWE BSS.
+        let connect_started = Arc::new(Mutex::new(None));
+        let connect_started_cb = Arc::clone(&connect_started);
         let mut connect_fut = test_values.iface.connect_to_network(
             transition_ssid.as_bytes(),
             Credential::None,
             None,
             Some(fidl_wlanix::KeyMgmtMask::OWE),
+            Box::new(move |bssid, ssid| {
+                *connect_started_cb.lock() = Some((bssid, ssid));
+            }),
         );
 
         // Verify that an active scan is triggered for the OWE SSID on the channel of the cached BSS.
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        assert_eq!(*connect_started.lock(), None);
         let (scan_req, scan_responder) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
             Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Scan { req, responder }))) => (req, responder)
@@ -2858,6 +2893,10 @@ mod tests {
 
         // Now the connect request should be sent for the OWE BSS.
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        assert_eq!(
+            *connect_started.lock(),
+            Some((Bssid::from(OWE_BSSID), Ssid::try_from(transition_ssid).unwrap()))
+        );
         let (connect_req, connect_txn) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
             Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Connect { req, txn, .. }))) => (req, txn)
@@ -2999,6 +3038,7 @@ mod tests {
             Credential::None,
             None,
             Some(fidl_wlanix::KeyMgmtMask::OWE),
+            Box::new(|_, _| {}),
         );
 
         // Verify that an active scan is triggered for the OWE SSID.
@@ -3152,13 +3192,19 @@ mod tests {
             ssid: Ssid::try_from("foo").unwrap(),
             bssid: bssid,
         );
+        let connect_started = Arc::new(Mutex::new(None));
+        let connect_started_cb = Arc::clone(&connect_started);
         let mut connect_fut = test_values.iface.connect_to_network(
             b"foo",
             Credential::None,
             Some(Bssid::from(bssid)),
             None,
+            Box::new(move |bssid, ssid| {
+                *connect_started_cb.lock() = Some((bssid, ssid));
+            }),
         );
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        assert_eq!(*connect_started.lock(), None);
         let (_req, responder) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
             Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Scan { req, responder }))) => (req, responder));
@@ -3172,6 +3218,10 @@ mod tests {
         .expect("Failed to write scan VMO");
         responder.send(Ok(result)).expect("Failed to send result");
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        assert_eq!(
+            *connect_started.lock(),
+            Some((Bssid::from(bssid), Ssid::try_from("foo").unwrap()))
+        );
 
         let (req, connect_txn) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
@@ -3222,13 +3272,19 @@ mod tests {
             ssid: Ssid::try_from("foo").unwrap(),
             bssid: bssid,
         );
+        let connect_started = Arc::new(Mutex::new(None));
+        let connect_started_cb = Arc::clone(&connect_started);
         let mut connect_fut = test_values.iface.connect_to_network(
             b"foo",
             Credential::None,
             Some(Bssid::from(bssid)),
             None,
+            Box::new(move |bssid, ssid| {
+                *connect_started_cb.lock() = Some((bssid, ssid));
+            }),
         );
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        assert_eq!(*connect_started.lock(), None);
         let (_req, responder) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
             Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Scan { req, responder }))) => (req, responder));
@@ -3242,6 +3298,10 @@ mod tests {
         .expect("Failed to write scan VMO");
         responder.send(Ok(result)).expect("Failed to send result");
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        assert_eq!(
+            *connect_started.lock(),
+            Some((Bssid::from(bssid), Ssid::try_from("foo").unwrap()))
+        );
 
         let (req, connect_txn) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
@@ -3323,8 +3383,19 @@ mod tests {
             test_values.iface.update_last_scan_results(vec![]);
         }
 
-        let mut connect_fut = test_values.iface.connect_to_network(b"foo", credential, bssid, None);
+        let connect_started = Arc::new(Mutex::new(false));
+        let connect_started_cb = Arc::clone(&connect_started);
+        let mut connect_fut = test_values.iface.connect_to_network(
+            b"foo",
+            credential,
+            bssid,
+            None,
+            Box::new(move |_, _| {
+                *connect_started_cb.lock() = true;
+            }),
+        );
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Ready(Err(_e)));
+        assert!(!*connect_started.lock());
     }
 
     #[test]
@@ -3343,8 +3414,13 @@ mod tests {
             timestamp_nanos: 1,
         }]);
 
-        let mut connect_fut =
-            test_values.iface.connect_to_network(b"foo", Credential::None, None, None);
+        let mut connect_fut = test_values.iface.connect_to_network(
+            b"foo",
+            Credential::None,
+            None,
+            None,
+            Box::new(|_, _| {}),
+        );
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
         let (req, connect_txn) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
@@ -3391,8 +3467,13 @@ mod tests {
             timestamp_nanos: 1,
         }]);
 
-        let mut connect_fut =
-            test_values.iface.connect_to_network(b"foo", Credential::None, None, None);
+        let mut connect_fut = test_values.iface.connect_to_network(
+            b"foo",
+            Credential::None,
+            None,
+            None,
+            Box::new(|_, _| {}),
+        );
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
         let (_req, _connect_txn) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
@@ -3493,7 +3574,8 @@ mod tests {
                 timestamp_nanos: 1,
             }]);
 
-            let mut connect_fut = iface.connect_to_network(b"foo", Credential::None, None, None);
+            let mut connect_fut =
+                iface.connect_to_network(b"foo", Credential::None, None, None, Box::new(|_, _| {}));
             assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
             let (_req, connect_txn) = assert_matches!(
                 test_values.exec.run_until_stalled(&mut sme_stream.next()),
@@ -3519,7 +3601,8 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
 
-        let mut connect_fut = iface.connect_to_network(b"foo", Credential::None, None, None);
+        let mut connect_fut =
+            iface.connect_to_network(b"foo", Credential::None, None, None, Box::new(|_, _| {}));
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
         let (req, _connect_txn) = assert_matches!(
             test_values.exec.run_until_stalled(&mut sme_stream.next()),
@@ -4697,8 +4780,13 @@ mod tests {
         let key_mgmt = Some(fidl_wlanix::KeyMgmtMask::WPA_PSK);
         let credential = Credential::Password(b"password".to_vec());
 
-        let mut connect_fut =
-            test_values.iface.connect_to_network(b"foo", credential, None, key_mgmt);
+        let mut connect_fut = test_values.iface.connect_to_network(
+            b"foo",
+            credential,
+            None,
+            key_mgmt,
+            Box::new(|_, _| {}),
+        );
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
 
         let req = assert_matches!(
@@ -4740,8 +4828,13 @@ mod tests {
             sae_password: b"password123".to_vec(),
         };
 
-        let mut connect_fut =
-            test_values.iface.connect_to_network(b"foo", credential, None, key_mgmt);
+        let mut connect_fut = test_values.iface.connect_to_network(
+            b"foo",
+            credential,
+            None,
+            key_mgmt,
+            Box::new(|_, _| {}),
+        );
         assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
 
         let req = assert_matches!(

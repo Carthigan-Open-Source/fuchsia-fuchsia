@@ -202,23 +202,27 @@ class StaIface:
                     f'Failed to connect to "{ssid}" with {security}'
                 ) from e
 
-            try:
-                state_change = await asyncio.wait_for(
-                    state_change_queue.get(), timeout=timeout
-                )
-            except TimeoutError as e:
-                raise signals.TestFailure(
-                    f'Timed out waiting for connection state change for "{ssid}"'
-                ) from e
-
-            assert isinstance(
-                state_change,
-                fidl_wlanix.SupplicantStaIfaceCallbackOnStateChangedRequest,
-            ), f"Expected OnStateChanged. Got {state_change!r}"
-            assert_equal(
-                state_change.new_state,
+            for expected_state in (
+                fidl_wlanix.StaIfaceCallbackState.ASSOCIATING,
                 fidl_wlanix.StaIfaceCallbackState.COMPLETED,
-            )
+            ):
+                try:
+                    state_change = await asyncio.wait_for(
+                        state_change_queue.get(), timeout=timeout
+                    )
+                except TimeoutError as e:
+                    raise signals.TestFailure(
+                        f'Timed out waiting for connection state change for "{ssid}"'
+                    ) from e
+
+                assert isinstance(
+                    state_change,
+                    fidl_wlanix.SupplicantStaIfaceCallbackOnStateChangedRequest,
+                ), f"Expected OnStateChanged. Got {state_change!r}"
+                assert_equal(
+                    state_change.new_state,
+                    expected_state,
+                )
             assert_true(
                 state_change_queue.empty(),
                 "Unexpectedly received additional callback messages.",
