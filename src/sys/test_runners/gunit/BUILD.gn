@@ -2,19 +2,17 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-# Retained for GN callers (//sdk/ctf, //src/sys/test_manager) and the
-# //bundles/assembly/bazel_inputs bridge (//bundles/assembly:testing_support is
-# non-testonly).
-fuchsia_package("gunit-runner") {
+# Retained for GN callers (//sdk/ctf, //src/sys/test_manager) until they
+# migrate to Bazel.
+bazel_fuchsia_package("gunit-runner") {
   visibility = [
     ":*",
-    "//bundles/assembly/*",
     "//sdk/ctf/*",
     "//src/sys/test_manager:*",
   ]
-  deps = [ ":gunit-runner-component" ]
+  bazel_config = "fuchsia_platform"
 }
 
 group("tests") {

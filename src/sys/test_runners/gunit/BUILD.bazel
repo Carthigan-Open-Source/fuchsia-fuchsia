@@ -42,6 +42,14 @@ fx_component(
     ],
 )
 
+# Non-testonly because //bundles/assembly:testing_support is non-testonly.
+fx_package(
+    name = "gunit-runner",
+    components = [":gunit-runner-component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 fx_packaged_binary(
     name = "gunit_bin_test_packaged_bin",
     testonly = True,

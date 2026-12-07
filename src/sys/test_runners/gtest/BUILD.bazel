@@ -135,6 +135,9 @@ rustc_binary(
     ],
     binary_name = "gunit_runner",
     crate_features = ["gunit"],
+    # binary_name already maps to GN output_name = "gunit_runner".
+    # @bazel2gn:skip
+    crate_name = "gunit_runner",
     edition = "2024",
     proc_macro_deps = ["//third_party/rust_crates/vendor:async-trait"],
     visibility = ["//src/sys/test_runners/gunit:__pkg__"],
