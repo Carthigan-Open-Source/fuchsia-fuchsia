@@ -1,0 +1,51 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "metadata_server_test_bin",
+    srcs = ["metadata_server_test.cc"],
+    gn_output_name = "metadata_server_test",
+    deps = [
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/metadata/cpp/tests/fuchsia.hardware.test:fuchsia.hardware.test_cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_package(
+    name = "metadata_server_test",
+    unit_tests = [":metadata_server_test_bin"],
+)
+
+fx_cc_test_binary(
+    name = "metadata_test_bin",
+    srcs = ["metadata_test.cc"],
+    gn_output_name = "metadata_test",
+    deps = [
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/async_patterns/testing/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/metadata/cpp/tests/fuchsia.hardware.test:fuchsia.hardware.test_cpp",
+        "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:scoped_global_logger",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_package(
+    name = "metadata_test",
+    unit_tests = [":metadata_test_bin"],
+)
