@@ -388,7 +388,7 @@ pub(super) fn kernel_init_security(
     options: String,
     inspect_node: &fuchsia_inspect::Node,
 ) -> KernelState {
-    let server = SecurityServer::new(options, Vec::new());
+    let server = SecurityServer::new(options);
     let inspect_node = inspect_node.create_child("selinux");
     let policy_bytes = inspect_node.create_uint("policy_bytes", 0);
 

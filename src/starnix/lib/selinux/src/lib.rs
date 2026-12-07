@@ -4,7 +4,6 @@
 
 #![warn(variant_size_differences)]
 
-mod exceptions_config;
 mod kernel;
 pub mod permission_check;
 pub mod policy;

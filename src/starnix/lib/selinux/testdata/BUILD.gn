@@ -91,10 +91,6 @@ unittest_policy("class_defaults_policy") {
   sources = [ "policies/class_defaults_policy.conf" ]
 }
 
-unittest_policy("exceptions_config_policy") {
-  sources = [ "policies/exceptions_config_policy.conf" ]
-}
-
 unittest_policy("range_transition_policy") {
   sources = [ "policies/range_transition_policy.conf" ]
 }
@@ -172,7 +168,6 @@ group("test_policies") {
     ":bounded_transition_policy",
     ":class_defaults_policy",
     ":conditional_policy",
-    ":exceptions_config_policy",
     ":genfscon_policy",
     ":genfscon_wildcard_policy",
     ":handle_unknown_policy-allow",

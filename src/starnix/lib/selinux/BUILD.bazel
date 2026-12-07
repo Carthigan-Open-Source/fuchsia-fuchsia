@@ -34,7 +34,6 @@ exports_files(
 rustc_library(
     name = "selinux",
     srcs = [
-        "src/exceptions_config.rs",
         "src/kernel/avc/cache_stats.rs",
         "src/kernel/avc/concurrent_access_cache.rs",
         "src/kernel/avc/concurrent_cache.rs",
@@ -105,7 +104,6 @@ rustc_library(
         "testdata/policies/prebuilt/allow_fork_policy",
         "testdata/policies/prebuilt/class_defaults_policy",
         "testdata/policies/prebuilt/conditional_policy",
-        "testdata/policies/prebuilt/exceptions_config_policy",
         "testdata/policies/prebuilt/genfscon_policy",
         "testdata/policies/prebuilt/genfscon_wildcard_policy",
         "testdata/policies/prebuilt/handle_unknown_policy-allow",

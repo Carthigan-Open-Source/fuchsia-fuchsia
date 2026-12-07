@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::exceptions_config::ExceptionsConfig;
 use crate::kernel::{
     AccessVectorCache, CacheStats, KernelAccessDecision, KernelXpermsAccessDecision, PolicyIndex,
     Query,
@@ -41,40 +40,8 @@ struct ActivePolicy {
     /// Allocates and maintains the mapping between `SecurityId`s (SIDs) and Security Contexts.
     sid_table: SidTable,
 
-    /// Describes access checks that should be granted, with associated bug Ids.
-    exceptions: ExceptionsConfig,
-
     /// Size in bytes of the loaded binary policy.
     binary_policy_size: usize,
-}
-
-impl ActivePolicy {
-    fn compute_access_decision_raw(
-        &self,
-        scope: &RcuReadScope,
-        source_sid: SecurityId,
-        target_sid: SecurityId,
-        target_class: ObjectClass,
-    ) -> AccessDecision {
-        let (source_context, target_context) =
-            self.sid_table.sids_to_security_contexts(scope, source_sid, target_sid);
-        self.compute_access_decision_for_contexts(source_context, target_context, target_class)
-    }
-
-    fn compute_access_decision_for_contexts(
-        &self,
-        source_context: &SecurityContext,
-        target_context: &SecurityContext,
-        target_class: ObjectClass,
-    ) -> AccessDecision {
-        let mut decision =
-            self.parsed.compute_access_decision(source_context, target_context, target_class);
-
-        decision.todo_bug =
-            self.exceptions.lookup(source_context.type_(), target_context.type_(), target_class);
-
-        decision
-    }
 }
 
 #[derive(Default)]
@@ -138,21 +105,18 @@ pub struct SecurityServer {
     /// Locked when minting new SIDs into `active_policy.sid_table` or replacing `active_policy`.
     portable_sids: LockDepMutex<PortableSidTable, SeLinuxSecurityServerStateLock>,
 
-    /// Optional set of exceptions to apply to access checks, via `ExceptionsConfig`.
-    exceptions: Vec<String>,
-
     /// Indicates whether `allow_unimplemented` mode is enabled.
     allow_unimplemented: bool,
 }
 
 impl SecurityServer {
-    /// Returns an instance with default configuration and no exceptions.
+    /// Returns an instance with default configuration.
     pub fn new_default() -> Self {
-        Self::new(String::new(), Vec::new())
+        Self::new(String::new())
     }
 
-    /// Returns an instance with the specified options and exceptions configured.
-    pub fn new(options: String, exceptions: Vec<String>) -> Self {
+    /// Returns an instance with the specified options configured.
+    pub fn new(options: String) -> Self {
         let mut allow_unimplemented = false;
         for option in options.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             match option {
@@ -166,7 +130,6 @@ impl SecurityServer {
             access_vector_cache: AccessVectorCache::default(),
             state: LockDepMutex::new(SecurityServerState::default()),
             portable_sids: LockDepMutex::new(PortableSidTable::default()),
-            exceptions,
             allow_unimplemented,
         }
     }
@@ -227,8 +190,6 @@ impl SecurityServer {
             validate_no_unsupported_policy_features_used(&policy)?;
         }
 
-        let exceptions = self.exceptions.iter().map(String::as_str).collect::<Vec<&str>>();
-        let exceptions = ExceptionsConfig::new(&policy, &exceptions)?;
         let parsed = PolicyIndex::new(policy)?;
 
         log_info!(
@@ -257,7 +218,6 @@ impl SecurityServer {
             self.read_mostly.active_policy.update(Some(Arc::new(ActivePolicy {
                 parsed,
                 sid_table,
-                exceptions,
                 binary_policy_size,
             })));
         });
@@ -376,12 +336,10 @@ impl SecurityServer {
 
             let portable_sids = self.portable_sids.lock();
             let sid_table = SidTable::new(&parsed, &portable_sids);
-            let exceptions = active_policy.exceptions.clone();
             let binary_policy_size = active_policy.binary_policy_size;
             self.read_mostly.active_policy.update(Some(Arc::new(ActivePolicy {
                 parsed,
                 sid_table,
-                exceptions,
                 binary_policy_size,
             })));
         });
@@ -795,12 +753,9 @@ impl SecurityServer {
             // All permissions are allowed when no policy is loaded, regardless of enforcing state.
             return AccessDecision::allow(AccessVector::ALL);
         };
-        active_policy.compute_access_decision_raw(
-            &scope,
-            source_sid,
-            target_sid,
-            target_class.into(),
-        )
+        let (source_context, target_context) =
+            active_policy.sid_table.sids_to_security_contexts(&scope, source_sid, target_sid);
+        active_policy.parsed.compute_access_decision(source_context, target_context, target_class)
     }
 }
 
@@ -817,10 +772,10 @@ impl Query for SecurityServer {
         };
         let (source_context, target_context) =
             active_policy.sid_table.sids_to_security_contexts(&scope, source_sid, target_sid);
-        let decision = active_policy.compute_access_decision_for_contexts(
+        let decision = active_policy.parsed.compute_access_decision(
             source_context,
             target_context,
-            target_class.into(),
+            target_class,
         );
         active_policy.parsed.access_decision_to_kernel_access_decision(
             source_context,
@@ -858,10 +813,10 @@ impl Query for SecurityServer {
         let target_class = permission.class();
 
         // Look up the decision for the base permission.
-        let base_decision_raw = active_policy.compute_access_decision_for_contexts(
+        let base_decision_raw = active_policy.parsed.compute_access_decision(
             source_context,
             target_context,
-            target_class.into(),
+            target_class,
         );
 
         let (base_permit, base_audit) =
@@ -925,10 +880,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::permission_check::PermissionCheckResult;
     use crate::{
-        CommonFsNodePermission, DirPermission, FileClass, FilePermission, ForClass, KernelClass,
-        ProcessPermission,
+        CommonFsNodePermission, DirPermission, FileClass, ForClass, KernelClass, ProcessPermission,
     };
-    use std::num::NonZeroU32;
 
     const TESTSUITE_BINARY_POLICY: &[u8] = include_bytes!("../testdata/policies/selinux_testsuite");
     const TESTS_BINARY_POLICY: &[u8] =
@@ -970,7 +923,7 @@ pub(crate) mod tests {
     #[test]
     fn test_unsupported_policy_features_check() {
         let default_server = SecurityServer::new_default();
-        let testsuite_server = SecurityServer::new("allow_unimplemented".into(), vec![]);
+        let testsuite_server = SecurityServer::new("allow_unimplemented".into());
 
         assert!(default_server.load_policy(MINIMAL_BINARY_POLICY.to_vec()).is_ok());
         assert!(testsuite_server.load_policy(MINIMAL_BINARY_POLICY.to_vec()).is_ok());
@@ -1812,247 +1765,6 @@ pub(crate) mod tests {
             }
         );
         assert!(!result.permit());
-    }
-
-    #[test]
-    fn access_checks_with_exceptions_config() {
-        // Pre-register with RCU so `RcuReadScope` takes the lock-free fast path instead of
-        // allocating in `fuchsia_rseq` (`free_list` growth on unregister in any build, or lock-cycle
-        // edge tracking while `insert_miss` holds the cache reset lock).
-        let _rcu_registration = fuchsia_rcu::register_thread();
-        const EXCEPTIONS_CONFIG: &[&str] = &[
-            // These statement should all be resolved.
-            "todo_deny b/001 test_exception_source_t test_exception_target_t file",
-            "todo_deny b/002 test_exception_other_t test_exception_target_t chr_file",
-            "todo_deny b/003 test_exception_source_t test_exception_other_t anon_inode",
-            "todo_deny b/004 test_exception_permissive_t test_exception_target_t file",
-            "todo_permissive b/005 test_exception_todo_permissive_t",
-            // These statements should not be resolved.
-            "todo_deny b/101 test_undefined_source_t test_exception_target_t file",
-            "todo_deny b/102 test_exception_source_t test_undefined_target_t file",
-            "todo_permissive b/103 test_undefined_source_t",
-        ];
-        let exceptions_config = EXCEPTIONS_CONFIG.iter().map(|x| String::from(*x)).collect();
-        let security_server = SecurityServer::new(String::new(), exceptions_config);
-        security_server.set_enforcing(true);
-
-        const EXCEPTIONS_POLICY: &[u8] =
-            include_bytes!("../testdata/policies/prebuilt/exceptions_config_policy");
-        assert!(security_server.load_policy(EXCEPTIONS_POLICY.into()).is_ok());
-
-        let source_sid = security_server
-            .security_context_to_sid("test_exception_u:object_r:test_exception_source_t:s0".into())
-            .unwrap();
-        let target_sid = security_server
-            .security_context_to_sid("test_exception_u:object_r:test_exception_target_t:s0".into())
-            .unwrap();
-        let other_sid = security_server
-            .security_context_to_sid("test_exception_u:object_r:test_exception_other_t:s0".into())
-            .unwrap();
-        let permissive_sid = security_server
-            .security_context_to_sid(
-                "test_exception_u:object_r:test_exception_permissive_t:s0".into(),
-            )
-            .unwrap();
-        let unmatched_sid = security_server
-            .security_context_to_sid(
-                "test_exception_u:object_r:test_exception_unmatched_t:s0".into(),
-            )
-            .unwrap();
-        let todo_permissive_sid = security_server
-            .security_context_to_sid(
-                "test_exception_u:object_r:test_exception_todo_permissive_t:s0".into(),
-            )
-            .unwrap();
-
-        let local_cache = Default::default();
-        let permission_check = security_server.as_permission_check(&local_cache);
-
-        // Source SID has no "process" permissions to target SID, and no exceptions.
-        let result = crate::assert_no_alloc(|| {
-            permission_check.has_permission(source_sid, target_sid, ProcessPermission::GetPgid)
-        });
-        assert_eq!(
-            result,
-            PermissionCheckResult {
-                granted: false,
-                audit: ProcessPermission::GetPgid.as_access_vector(),
-                permissive: false,
-                todo_bug: None
-            }
-        );
-        assert!(!result.permit());
-
-        // Source SID has no "file:entrypoint" permission to target SID, but there is an exception defined.
-        let result = crate::assert_no_alloc(|| {
-            permission_check.has_permission(source_sid, target_sid, FilePermission::Entrypoint)
-        });
-        assert_eq!(
-            result,
-            PermissionCheckResult {
-                granted: true,
-                audit: FilePermission::Entrypoint.as_access_vector(),
-                permissive: false,
-                todo_bug: Some(NonZeroU32::new(1).unwrap())
-            }
-        );
-        assert!(result.permit());
-
-        // Source SID has "file:execute_no_trans" permission to target SID.
-        let result = crate::assert_no_alloc(|| {
-            permission_check.has_permission(source_sid, target_sid, FilePermission::ExecuteNoTrans)
-        });
-        assert_eq!(
-            result,
-            PermissionCheckResult {
-                granted: true,
-                audit: AccessVector::NONE,
-                permissive: false,
-                todo_bug: None,
-            }
-        );
-        assert!(result.permit());
-
-        // Source SID has only one of the requested "file" permissions to target SID. The exception
-        // applies to the denied permission, which is the only one audited.
-        let result = permission_check.has_permissions(
-            source_sid,
-            target_sid,
-            FilePermission::Entrypoint | FilePermission::ExecuteNoTrans,
-        );
-        assert_eq!(
-            result,
-            PermissionCheckResult {
-                granted: true,
-                audit: FilePermission::Entrypoint.as_access_vector(),
-                permissive: false,
-                todo_bug: Some(NonZeroU32::new(1).unwrap())
-            }
-        );
-        assert!(result.permit());
-
-        // Other SID has no "file:entrypoint" permissions to target SID, and the exception does not match "file" class.
-        let result =
-            permission_check.has_permission(other_sid, target_sid, FilePermission::Entrypoint);
-        assert_eq!(
-            result,
-            PermissionCheckResult {
-                granted: false,
-                audit: FilePermission::Entrypoint.as_access_vector(),
-                permissive: false,
-                todo_bug: None
-            }
-        );
-        assert!(!result.permit());
-
-        // Other SID has no "chr_file" permissions to target SID, but there is an exception defined.
-        let result = permission_check.has_permission(
-            other_sid,
-            target_sid,
-            CommonFsNodePermission::Read.for_class(FileClass::ChrFile),
-        );
-        assert_eq!(
-            result,
-            PermissionCheckResult {
-                granted: true,
-                audit: CommonFsNodePermission::Read
-                    .for_class(FileClass::ChrFile)
-                    .as_access_vector(),
-                permissive: false,
-                todo_bug: Some(NonZeroU32::new(2).unwrap())
-            }
-        );
-        assert!(result.permit());
-
-        // Source SID has no "file:entrypoint" permissions to unmatched SID, and no exception is defined.
-        let result =
-            permission_check.has_permission(source_sid, unmatched_sid, FilePermission::Entrypoint);
-        assert_eq!(
-            result,
-            PermissionCheckResult {
-                granted: false,
-                audit: FilePermission::Entrypoint.as_access_vector(),
-                permissive: false,
-                todo_bug: None
-            }
-        );
-        assert!(!result.permit());
-
-        // Unmatched SID has no "file:entrypoint" permissions to target SID, and no exception is defined.
-        let result =
-            permission_check.has_permission(unmatched_sid, target_sid, FilePermission::Entrypoint);
-        assert_eq!(
-            result,
-            PermissionCheckResult {
-                granted: false,
-                audit: FilePermission::Entrypoint.as_access_vector(),
-                permissive: false,
-                todo_bug: None
-            }
-        );
-        assert!(!result.permit());
-
-        // Todo-deny exceptions are processed before the permissive bit is handled.
-        let result =
-            permission_check.has_permission(permissive_sid, target_sid, FilePermission::Entrypoint);
-        assert_eq!(
-            result,
-            PermissionCheckResult {
-                granted: true,
-                audit: FilePermission::Entrypoint.as_access_vector(),
-                permissive: true,
-                todo_bug: Some(NonZeroU32::new(4).unwrap())
-            }
-        );
-        assert!(result.permit());
-
-        // Todo-permissive SID is not granted any permissions, so all permissions should be granted,
-        // to all target domains and classes, and all grants should be associated with the bug.
-        let result = permission_check.has_permission(
-            todo_permissive_sid,
-            target_sid,
-            FilePermission::Entrypoint,
-        );
-        assert_eq!(
-            result,
-            PermissionCheckResult {
-                granted: true,
-                audit: FilePermission::Entrypoint.as_access_vector(),
-                permissive: false,
-                todo_bug: Some(NonZeroU32::new(5).unwrap())
-            }
-        );
-        assert!(result.permit());
-        let result = permission_check.has_permission(
-            todo_permissive_sid,
-            todo_permissive_sid,
-            FilePermission::Entrypoint,
-        );
-        assert_eq!(
-            result,
-            PermissionCheckResult {
-                granted: true,
-                audit: FilePermission::Entrypoint.as_access_vector(),
-                permissive: false,
-                todo_bug: Some(NonZeroU32::new(5).unwrap())
-            }
-        );
-        assert!(result.permit());
-        let result = permission_check.has_permission(
-            todo_permissive_sid,
-            target_sid,
-            FilePermission::Entrypoint,
-        );
-        assert_eq!(
-            result,
-            PermissionCheckResult {
-                granted: true,
-                audit: FilePermission::Entrypoint.as_access_vector(),
-                permissive: false,
-                todo_bug: Some(NonZeroU32::new(5).unwrap())
-            }
-        );
-        assert!(result.permit());
     }
 
     #[test]
