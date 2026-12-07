@@ -27,11 +27,6 @@ using LiveProcess = LiveHandle;
 
 constexpr size_t kMaxPropertySize = ZX_MAX_NAME_LEN;
 
-constexpr Error kTaskNotFound = {
-    .op_ = "task KOID not found",
-    .status_ = ZX_ERR_NOT_FOUND,
-};
-
 template <auto zx_info_handle_basic_t::* Member>
 auto GetHandleBasicInfo(const std::map<zx_object_info_topic_t, ByteView>& info) {
   // Only the superroot has no cached basic info.  It's a special case.
@@ -205,17 +200,6 @@ fit::result<Error, ByteView> Thread::read_state(zx_thread_state_topic_t topic,
   return result;
 }
 
-fit::result<Error, std::reference_wrapper<Object>> Object::get_child(zx_koid_t koid) {
-  switch (type()) {
-    case ZX_OBJ_TYPE_JOB:
-      return static_cast<Job*>(this)->get_child(koid);
-    case ZX_OBJ_TYPE_PROCESS:
-      return static_cast<Process*>(this)->get_child(koid);
-    default:
-      return fit::error{Error{"zx_object_get_child", ZX_ERR_NOT_FOUND}};
-  }
-}
-
 fit::result<Error, LiveHandle> Task::suspend() {
 #ifdef __Fuchsia__
   if (live()) {
@@ -228,19 +212,6 @@ fit::result<Error, LiveHandle> Task::suspend() {
   }
 #endif
   return fit::ok(LiveHandle{});
-}
-
-fit::result<Error, std::reference_wrapper<Object>> Object::find(zx_koid_t match) {
-  if (koid() == match) {
-    return fit::ok(std::ref(*this));
-  }
-  switch (this->type()) {
-    case ZX_OBJ_TYPE_JOB:
-      return static_cast<Job*>(this)->find(match);
-    case ZX_OBJ_TYPE_PROCESS:
-      return static_cast<Process*>(this)->find(match);
-  }
-  return fit::error{kTaskNotFound};
 }
 
 fit::result<Error, std::reference_wrapper<Task>> Process::find(zx_koid_t match) {

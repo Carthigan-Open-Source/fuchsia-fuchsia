@@ -11,10 +11,14 @@
 #include <zircon/syscalls/object.h>
 #include <zircon/syscalls/resource.h>
 
+#include <algorithm>
 #include <charconv>
 #include <forward_list>
+#include <map>
+#include <set>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 #include <rapidjson/document.h>
 
@@ -235,13 +239,14 @@ class TaskHolder::JobTree {
   }
 
   // This implements Job::children(), Job::processes(), and Process::threads().
-  // If the map is empty in a live task, fill it.
+  // In a live task, populate any children not yet enumerated (even if some
+  // live orphans were already adopted into the map by ReifyChildren).
   template <zx_object_info_topic_t KoidListTopic, auto KoidMapMember, class Parent>
   auto GetChildren(Parent& parent)
       -> fit::result<Error, decltype(std::ref(parent.*KoidMapMember))> {
     using Child = typename std::decay_t<decltype(parent.*KoidMapMember)>::mapped_type;
 
-    if ((parent.*KoidMapMember).empty() && parent.live()) {
+    if (parent.live() && !enumerated_children_.contains({parent.koid(), KoidListTopic})) {
       // The first time called on a live task (or on repeated calls iff the
       // first time there were no children), populate the whole list.
       // Start by fetching a fresh list of child KOIDs.
@@ -254,6 +259,10 @@ class TaskHolder::JobTree {
         if (koid == ZX_KOID_INVALID) {
           continue;
         }
+        if (auto it = (parent.*KoidMapMember).find(koid);
+            it != (parent.*KoidMapMember).end() && it->second.live()) {
+          continue;
+        }
 
         auto live_child = GetLiveChild(parent, koid, kGetChildRights<Child>);
         if (live_child.is_error()) {
@@ -264,10 +273,14 @@ class TaskHolder::JobTree {
           return live_child.take_error();
         }
 
-        auto result = PlaceLiveChild<KoidMapMember>(parent, *std::move(live_child));
+        auto result = PlaceLiveChild<KoidMapMember>(parent, *std::move(live_child), std::nullopt,
+                                                    /*adopt_live_orphan=*/true);
         if (result.is_error()) {
           return result.take_error();
         }
+      }
+      if (!(parent.*KoidMapMember).empty()) {
+        enumerated_children_.emplace(parent.koid(), KoidListTopic);
       }
     }
     return fit::ok(std::ref(parent.*KoidMapMember));
@@ -305,15 +318,29 @@ class TaskHolder::JobTree {
   }
 
   fit::result<Error, std::reference_wrapper<Task>> FindChild(Job& job, zx_koid_t koid) {
-    auto parent = parent_map_.find(koid);
-    if (parent != parent_map_.end() && &parent->second.get() != &superroot_) {
-      // This is a known KOID.  Go directly to its parent.
-      return job.get_child(koid);
+    if (auto parent = parent_map_.find(koid); parent != parent_map_.end()) {
+      // This is a known KOID.  Verify that its parent lies within this job's
+      // subtree (including superroot_, which confirms the parent is not
+      // detached) before asking its parent for it.
+      Task& parent_task = parent->second.get();
+      if (IsAncestor(job, parent_task)) {
+        auto found = parent_task.get_child(koid);
+        if (found.is_ok()) {
+          return fit::ok(std::ref(static_cast<Task&>(found->get())));
+        }
+        if (found.error_value().status_ != ZX_ERR_NOT_FOUND || parent_task.live()) {
+          return found.take_error();
+        }
+      }
+      // Fall through to search live subtrees if the recorded parent lies
+      // outside this job, or if it is a non-live dump whose child table does
+      // not contain `koid`.
     }
 
-    // The superroot might have live children.  Otherwise, if the job is from
-    // a dump, it's not going to have any new children to find.
-    if (&job != &superroot_ && !job.live()) {
+    // The superroot or a dumped parent job might have live descendants.
+    // Otherwise, if there are no live tasks in the holder, a dumped job will
+    // not have any new children to find.
+    if (!has_live_tasks_ && &job != &superroot_) {
       return kChildNotFound;
     }
 
@@ -324,14 +351,37 @@ class TaskHolder::JobTree {
       return result;
     }
 
-    auto check_children = [koid, &result](auto list) -> bool {
+    auto check_children = [koid, &result](auto list, std::vector<zx_koid_t>& visited) -> bool {
       if (list.is_error()) {
         result = list.take_error();
         return true;
       }
-      for (auto& [child_koid, child] : list->get()) {
-        ZX_DEBUG_ASSERT(child_koid != koid);
-        result = child.get_child(koid);
+      // Snapshot unvisited child KOIDs before recursing and re-verify map
+      // membership on each step: live discovery inside find(koid) may displace
+      // or re-parent siblings out of `map` (invalidating active iterators or
+      // detaching stale subtrees) or rescue live descendants into `superroot_`.
+      auto& map = list->get();
+      std::vector<zx_koid_t> pending;
+      for (auto& [child_koid, child] : map) {
+        if (child_koid == koid) {
+          result = fit::ok(std::ref(child));
+          return true;
+        }
+        if (!std::ranges::binary_search(visited, child_koid)) {
+          pending.push_back(child_koid);
+        }
+      }
+      if (pending.empty()) {
+        return false;
+      }
+      visited.insert(visited.end(), pending.begin(), pending.end());
+      std::ranges::sort(visited);
+      for (zx_koid_t child_koid : pending) {
+        auto it = map.find(child_koid);
+        if (it == map.end()) {
+          continue;
+        }
+        result = it->second.find(koid);
         if (result.is_ok() || result.error_value().status_ != ZX_ERR_NOT_FOUND) {
           return true;
         }
@@ -340,9 +390,20 @@ class TaskHolder::JobTree {
     };
 
     // Check all the processes first, in case this is a thread KOID.
-    // Finally, recurse on all child jobs.
-
-    check_children(job.processes()) || check_children(job.children());
+    // Finally, recurse on all child jobs.  When searching superroot_, repeat
+    // if live displacement rescued additional tasks into superroot_.
+    std::vector<zx_koid_t> visited_procs;
+    std::vector<zx_koid_t> visited_jobs;
+    for (;;) {
+      const size_t seen = visited_procs.size() + visited_jobs.size();
+      if (check_children(job.processes(), visited_procs) ||
+          check_children(job.children(), visited_jobs)) {
+        return result;
+      }
+      if (&job != &superroot_ || visited_procs.size() + visited_jobs.size() == seen) {
+        break;
+      }
+    }
 
     return result;
   }
@@ -358,14 +419,16 @@ class TaskHolder::JobTree {
       return live_child.take_error();
     }
 
-    return PlaceLiveChild<KoidMapMember...>(parent, *std::move(live_child));
+    return PlaceLiveChild<KoidMapMember...>(parent, *std::move(live_child), std::nullopt,
+                                            /*adopt_live_orphan=*/true);
   }
 
   // A parent has a new live child to consider.  Make sure the handle is kosher
   // for one of the parent's lists, and place the new child.
   template <auto... KoidMapMember, class Parent>
   GetChildResult<Parent> PlaceLiveChild(Parent& parent, LiveHandle live,
-                                        std::optional<zx_info_handle_basic_t> info = std::nullopt) {
+                                        std::optional<zx_info_handle_basic_t> info = std::nullopt,
+                                        bool adopt_live_orphan = false) {
     if (!info) {
       info.emplace();
       zx_status_t status =
@@ -377,46 +440,85 @@ class TaskHolder::JobTree {
 
     GetChildResult<Parent> result = kWrongType;
 
-    auto place = [&](auto& children) -> bool {
+    auto place = [&](auto member) -> bool {
+      auto& children = parent.*member;
       using Child = typename std::decay_t<decltype(children)>::mapped_type;
 
       if (info->type != kObjType<Child>) {
         return false;
       }
 
+      if constexpr (std::is_same_v<Parent, Job>) {
+        if (adopt_live_orphan && &parent != &superroot_) {
+          auto& superroot_children = superroot_.*member;
+          if (auto found = superroot_children.find(info->koid);
+              found != superroot_children.end() && found->second.live()) {
+            // If this live task was previously inserted as an orphan under
+            // superroot_ (for example spawned after its live parent was
+            // inserted), adopt it into its real parent while preserving the
+            // existing Task object and any references to it.
+            if (HasKoidAncestor(info->koid, parent)) {
+              result = fit::error{Error{
+                  .op_ = "live task KOID conflicts with ancestor; corrupted dump?",
+                  .status_ = ZX_ERR_IO_DATA_INTEGRITY,
+              }};
+              return true;
+            }
+            auto node = superroot_children.extract(found);
+            auto res = children.insert(std::move(node));
+            ZX_DEBUG_ASSERT(res.inserted);
+            parent_map_.insert_or_assign(info->koid, parent);
+            superroot_info_children_.reset();
+            superroot_info_processes_.reset();
+            Reroot();
+            result = fit::ok(std::ref(res.position->second));
+            return true;
+          }
+        }
+      }
+
+      if (auto displaced = DisplaceExisting(info->koid, parent); displaced.is_error()) {
+        result = displaced.take_error();
+        return true;
+      }
+
+      // Reject live children whose KOID still matches an ancestor in
+      // parent_map_ (for example a non-displaceable stale dumped ancestor) so
+      // parent_map_ stays complete and acyclic.
+      if (HasKoidAncestor(info->koid, parent)) {
+        result = fit::error{Error{
+            .op_ = "live task KOID conflicts with ancestor; corrupted dump?",
+            .status_ = ZX_ERR_IO_DATA_INTEGRITY,
+        }};
+        return true;
+      }
+
       auto [it, unique] = children.try_emplace(info->koid, *this);
+      ZX_DEBUG_ASSERT(unique);
       Child& child = it->second;
 
-      if (child.live() && !unique) {
-        result = fit::error{Error{
-            "same live task inserted twice",
-            ZX_ERR_ALREADY_EXISTS,
-        }};
-        return false;
-      }
+      // Keep parent_map_ complete for dynamically discovered live children so
+      // ancestry checks in FindChild work for their descendants too.
+      parent_map_.insert_or_assign(info->koid, parent);
 
       // Record the time of the first sample from this task.
-      // If the task was already inserted from a dump, keep its old stamp.
-      if (unique || child.date_ == 0) {
-        child.date_ = time(nullptr);
-      }
+      child.date_ = time(nullptr);
 
-      // Store the basic info we already collected.  If the task was already
-      // inserted from a dump, the new live info will override the past info.
-      // Other topics with old info from the dump remain, however.
+      // Store the basic info we already collected.
       auto buffer = GetBuffer(sizeof(*info));
       memcpy(buffer, &*info, sizeof(*info));
       ByteView data{buffer, sizeof(*info)};
       child.info_.insert_or_assign(ZX_INFO_HANDLE_BASIC, data);
 
       child.live_ = std::move(live);
+      has_live_tasks_ = true;
       ReifyTask(child, parent);
 
       result = fit::ok(std::ref(child));
       return true;
     };
 
-    (place(parent.*KoidMapMember) || ...);
+    (place(KoidMapMember) || ...);
 
     return result;
   }
@@ -506,13 +608,22 @@ class TaskHolder::JobTree {
     auto place = EnterChild(info.koid);
     auto& [is_new, parent] = place;
 
-    if (!is_new && parent.type() != ZX_OBJ_TYPE_JOB) {
-      // Some existing process expects this to be a thread KOID.  But we
-      // already know it's not a thread handle, so something is fishy.
-      return fit::error{Error{
-          "live handle matches dangling thread KOID; corrupted dump?",
-          ZX_ERR_IO_DATA_INTEGRITY,
-      }};
+    if (!is_new && &parent != &superroot_) {
+      if (parent.type() != ZX_OBJ_TYPE_JOB) {
+        if (parent.live()) {
+          // A live process already owns this KOID as a thread.
+          return fit::error{Error{
+              .op_ = "live handle matches dangling thread KOID; corrupted dump?",
+              .status_ = ZX_ERR_IO_DATA_INTEGRITY,
+          }};
+        }
+        // A stale dump listed this KOID as a thread; displace it and place the
+        // fresher live job or process under the superroot.
+        return PlaceLiveChild<&Job::children_, &Job::processes_>(superroot_, std::move(live), info);
+      }
+      if (HasKoidAncestor(info.koid, parent)) {
+        return PlaceLiveChild<&Job::children_, &Job::processes_>(superroot_, std::move(live), info);
+      }
     }
 
     Job& job = static_cast<Job&>(parent);
@@ -530,18 +641,42 @@ class TaskHolder::JobTree {
 
   template <auto KoidMapMember, class Child>
   fit::result<Error> PlaceDump(Child&& child) {
+    using ChildType = std::decay_t<Child>;
     zx_koid_t koid = child.koid();
 
     auto place = EnterChild(koid);
     auto& [new_child, parent_task] = place;
 
-    if (!new_child && parent_task.type() != ZX_INFO_JOB) {
+    if (!new_child && &parent_task != &superroot_ && parent_task.type() != ZX_OBJ_TYPE_JOB) {
       return fit::error{Error{
-          "dumped task KOID matches dangling thread KOID; corrupted dump?",
-          ZX_ERR_IO_DATA_INTEGRITY,
+          .op_ = "dumped task KOID matches dangling thread KOID; corrupted dump?",
+          .status_ = ZX_ERR_IO_DATA_INTEGRITY,
       }};
     }
     Job& parent_job = static_cast<Job&>(parent_task);
+
+    // Live tasks and live parents supersede stale dumps: ignore a dumped child
+    // whose parent is already live, or that collides with an already-live task
+    // under superroot_ or a dumped parent, rather than shadowing live state or
+    // failing with a duplicate error.  If this is a job archive, also discard
+    // any non-live embedded children that ReadArchive already placed under
+    // superroot_ before calling PlaceDump on the archive's job.
+    auto has_live_entry = [koid](const auto& map) {
+      auto it = map.find(koid);
+      return it != map.end() && it->second.is_live();
+    };
+    if (parent_job.live() || has_live_entry(parent_job.*KoidMapMember) ||
+        has_live_entry(parent_job.*kOtherMap<ChildType>)) {
+      if constexpr (std::is_same_v<ChildType, Job>) {
+        DiscardStaleDumpedChildren(child, parent_job);
+      }
+      return fit::ok();
+    }
+
+    // Reject duplicate KOIDs that already exist with a different task type.
+    if ((parent_job.*kOtherMap<ChildType>).contains(koid)) {
+      return kDuplicate<ChildType>;
+    }
 
     // Place the new Child into the parent's (children or processes) list.
     // This constructs a fresh Child in place because only that constructor is
@@ -550,7 +685,7 @@ class TaskHolder::JobTree {
     auto [it, unique] = (parent_job.*KoidMapMember).try_emplace(koid, *this);
     Child& placed_child = it->second;
     if (!unique) {
-      return kDuplicate<Child>;
+      return kDuplicate<ChildType>;
     }
     placed_child = std::forward<Child>(child);
 
@@ -560,7 +695,9 @@ class TaskHolder::JobTree {
     return fit::ok();
   }
 
-  void AssertIsSuperroot(Object& object) { ZX_DEBUG_ASSERT(&object == &superroot_); }
+  bool IsSuperroot(const Object& object) const { return &object == &superroot_; }
+
+  void AssertIsSuperroot(const Object& object) const { ZX_DEBUG_ASSERT(IsSuperroot(object)); }
 
   // Unlike generic get_info, the view is always fully aligned for casting.
   fit::result<Error, ByteView> GetSuperrootInfo(zx_object_info_topic_t topic) {
@@ -626,6 +763,15 @@ class TaskHolder::JobTree {
   using ParentMap = std::map<zx_koid_t, std::reference_wrapper<Task>>;
 
   template <class Child>
+  static constexpr auto kOtherMap = [] {
+    if constexpr (std::is_same_v<Child, Job>) {
+      return &Job::processes_;
+    } else {
+      return &Job::children_;
+    }
+  }();
+
+  template <class Child>
   static constexpr auto kDuplicate =
       fit::error(Error{"duplicate job KOID", ZX_ERR_IO_DATA_INTEGRITY});
 
@@ -686,57 +832,342 @@ class TaskHolder::JobTree {
     }
 
 #ifdef __Fuchsia__
-    process.dump_machine_ = elfldltl::ElfMachine::kNative;
+    if (process.live()) {
+      process.dump_machine_ = elfldltl::ElfMachine::kNative;
 
-    // Fix the proper page size even before any memory is actually read.
-    // The dumper relies on this to do layout alignment.  When reading
-    // from a previous dump to dump again, it's always set by observed
-    // PT_LOAD p_align fields or by a system note--and in a dump where
-    // neither system notes nor any PT_LOAD segments are present (i.e. a
-    // process with no memory at all, since they are present for all
-    // mappings whether or not that memory is in the dump) nobody cares
-    // what the value is since there is no memory to contemplate anyway.
-    process.dump_page_size_ = zx_system_get_page_size();
+      // Fix the proper page size even before any memory is actually read.
+      // The dumper relies on this to do layout alignment.  When reading
+      // from a previous dump to dump again, it's always set by observed
+      // PT_LOAD p_align fields or by a system note--and in a dump where
+      // neither system notes nor any PT_LOAD segments are present (i.e. a
+      // process with no memory at all, since they are present for all
+      // mappings whether or not that memory is in the dump) nobody cares
+      // what the value is since there is no memory to contemplate anyway.
+      process.dump_page_size_ = zx_system_get_page_size();
+    }
 #endif
+
+    if (&parent == &superroot_) {
+      superroot_info_processes_.reset();
+      Reroot();
+    }
+  }
+
+  // Returns true if `ancestor` is `descendant` or an ancestor of `descendant`
+  // according to `parent_map_`.  `parent_map_` is maintained as an acyclic
+  // forest rooted at `superroot_`; bound the walk by `parent_map_.size()` as a
+  // defense-in-depth guarantee of termination.
+  bool IsAncestor(const Task& ancestor, const Task& descendant) const {
+    const Task* current = &descendant;
+    size_t remaining = parent_map_.size();
+    while (current != &ancestor) {
+      if (current == &superroot_) {
+        return false;
+      }
+      auto it = parent_map_.find(current->koid());
+      if (it == parent_map_.end() || remaining-- == 0) {
+        return false;
+      }
+      current = &it->second.get();
+    }
+    return true;
+  }
+
+  // Returns true if `koid` appears on the ancestor chain of `descendant`
+  // (including `descendant` itself) in `parent_map_`.
+  bool HasKoidAncestor(zx_koid_t koid, const Task& descendant) const {
+    const Task* current = &descendant;
+    size_t remaining = parent_map_.size();
+    while (current != &superroot_) {
+      if (current->koid() == koid) {
+        return true;
+      }
+      auto it = parent_map_.find(current->koid());
+      if (it == parent_map_.end()) {
+        return false;
+      }
+      if (remaining-- == 0) {
+        return true;
+      }
+      current = &it->second.get();
+    }
+    return false;
   }
 
   void ReifyTask(Job& job, Job& parent) {
-    // Reify both lists.
-    ReifyChildren<ZX_INFO_JOB_CHILDREN, &Job::children_>(job);
-    ReifyChildren<ZX_INFO_JOB_PROCESSES, &Job::processes_>(job);
+    // Reify both lists.  Displacing a stale dumped orphan erases its subtree
+    // from parent_map_ and may rescue live descendants back to superroot_, so
+    // repeat whenever any orphan is displaced so earlier KOIDs in either list
+    // are re-recorded and re-parented.
+    bool displaced;
+    do {
+      displaced = ReifyChildren<ZX_INFO_JOB_CHILDREN, &Job::children_>(job);
+      displaced |= ReifyChildren<ZX_INFO_JOB_PROCESSES, &Job::processes_>(job);
+    } while (displaced);
 
     // That might have moved some child tasks out of the superroot if they were
     // inserted before the new job.  The new job might also be the sole child
     // of the superroot so it should become the new root.
+    if (&parent == &superroot_) {
+      superroot_info_children_.reset();
+    }
     Reroot();
   }
 
   template <zx_object_info_topic_t Topic, auto KoidMapMember, class Parent>
-  void ReifyChildren(Parent& parent) {
+  bool ReifyChildren(Parent& parent) {
     auto children = parent.template get_info<Topic>();
-    if (children.is_ok()) {
-      for (zx_koid_t koid : *children) {
-        // Put each child's KOID into the parent map so that it can be matched
-        // up when PlaceLiveChild or PlaceDump encounters the same task.
-        auto [it, unique] = parent_map_.try_emplace(koid, parent);
+    if (children.is_error()) {
+      return false;
+    }
 
-        // If it was already there, the child has already been seen.  If it's
-        // actually already reified in a different parent, that's a bogus
-        // situation but harmless enough to ignore.  More likely it was reified
-        // as child of the superroot when it was seen as an orphan.  Move it
-        // from the superroot's child list to the proper parent's list.
-        if constexpr (Topic != ZX_INFO_PROCESS_THREADS) {
-          if (!unique && &it->second.get() == &superroot_) {
-            auto& parent_children = parent.*KoidMapMember;
-            auto& superroot_children = superroot_.*KoidMapMember;
-            auto found = superroot_children.find(koid);
-            if (found != superroot_children.end()) {
-              parent_children.insert(superroot_children.extract(found));
-            }
+    bool displaced = false;
+    auto displace_node = [&](auto& displaced_map, auto node) {
+      DetachDisplacedSubtree(node.mapped());
+      displaced = true;
+      displaced_map.insert(std::move(node));
+    };
+
+    for (zx_koid_t koid : *children) {
+      if (koid == ZX_KOID_INVALID || HasKoidAncestor(koid, parent)) {
+        continue;
+      }
+      // Put each child's KOID into the parent map so that it can be matched
+      // up when PlaceLiveChild or PlaceDump encounters the same task.
+      auto [it, unique] = parent_map_.try_emplace(koid, parent);
+
+      // If it was already there, the child has already been seen.  If it's
+      // actually already reified in a different parent, that's a bogus
+      // situation but harmless enough to ignore.  More likely it was reified
+      // as child of the superroot when it was seen as an orphan.  Move it
+      // from the superroot's child list to the proper parent's list (or
+      // displace a stale non-live orphan when claimed by a live parent).
+      if constexpr (Topic == ZX_INFO_PROCESS_THREADS) {
+        continue;
+      } else {
+        if (unique || &it->second.get() != &superroot_) {
+          continue;
+        }
+        using Child = ChildType<Parent, KoidMapMember>;
+        auto& parent_children = parent.*KoidMapMember;
+        auto& superroot_children = superroot_.*KoidMapMember;
+        auto& same_displaced = [&] -> auto& {
+          if constexpr (Topic == ZX_INFO_JOB_CHILDREN) {
+            return displaced_jobs_;
+          } else {
+            return displaced_processes_;
+          }
+        }();
+        auto& other_displaced = [&] -> auto& {
+          if constexpr (Topic == ZX_INFO_JOB_CHILDREN) {
+            return displaced_processes_;
+          } else {
+            return displaced_jobs_;
+          }
+        }();
+
+        if (auto found = superroot_children.find(koid); found != superroot_children.end()) {
+          auto node = superroot_children.extract(found);
+          if (parent.live() && !node.mapped().live()) {
+            // Live parent supersedes a stale dumped orphan: splice the dumped
+            // node into the displaced multimap so existing references remain
+            // valid while keeping parent's child map clean for live
+            // enumeration.
+            displace_node(same_displaced, std::move(node));
+          } else if (auto res = parent_children.insert(std::move(node)); !res.inserted) {
+            // Defense in depth: retain any uninserted node in displaced_*_ so
+            // previously held references stay valid.
+            displace_node(same_displaced, std::move(res.node));
+          }
+          superroot_info_children_.reset();
+          superroot_info_processes_.reset();
+          parent_map_.insert_or_assign(koid, parent);
+        } else if (parent.live()) {
+          // If a stale dump held this KOID under superroot_ with the other
+          // task type (e.g. a dumped process colliding with a live child job),
+          // displace it too.
+          auto& superroot_other = superroot_.*kOtherMap<Child>;
+          if (auto other = superroot_other.find(koid);
+              other != superroot_other.end() && !other->second.live()) {
+            displace_node(other_displaced, superroot_other.extract(other));
+            superroot_info_children_.reset();
+            superroot_info_processes_.reset();
+            parent_map_.insert_or_assign(koid, parent);
           }
         }
       }
     }
+    return displaced;
+  }
+
+  // Displace any non-live orphan children of a discarded dumped job that
+  // ReadArchive placed under superroot_ before PlaceDump saw that the job's
+  // parent is already live.
+  void DiscardStaleDumpedChildren(Job& job, const Job& parent_job) {
+    bool changed = false;
+    auto discard_from = [this, &changed](zx_koid_t koid, auto& superroot_map, auto& displaced_map) {
+      auto found = superroot_map.find(koid);
+      if (found == superroot_map.end() || found->second.live()) {
+        return;
+      }
+      auto node = superroot_map.extract(found);
+      DetachDisplacedSubtree(node.mapped());
+      displaced_map.insert(std::move(node));
+      if (auto it = parent_map_.find(koid);
+          it != parent_map_.end() && &it->second.get() == &superroot_) {
+        parent_map_.erase(it);
+      }
+      changed = true;
+    };
+    auto discard_topic = [&]<zx_object_info_topic_t Topic> {
+      auto children = job.get_info<Topic>();
+      if (children.is_error()) {
+        return;
+      }
+      for (zx_koid_t koid : *children) {
+        if (koid == ZX_KOID_INVALID || HasKoidAncestor(koid, parent_job)) {
+          continue;
+        }
+        discard_from(koid, superroot_.children_, displaced_jobs_);
+        discard_from(koid, superroot_.processes_, displaced_processes_);
+      }
+    };
+    discard_topic.operator()<ZX_INFO_JOB_CHILDREN>();
+    discard_topic.operator()<ZX_INFO_JOB_PROCESSES>();
+    if (changed) {
+      superroot_info_children_.reset();
+      superroot_info_processes_.reset();
+      Reroot();
+    }
+  }
+
+  // Remove parent_map_ entries whose parent is `node` (or any non-live
+  // descendant of `node`) so a displaced subtree becomes unreachable via
+  // FindChild/root_job while its Task objects remain valid in memory inside
+  // displaced_*_.  Any live descendants previously placed under a displaced
+  // dumped job are rescued back to superroot_ so ReifyChildren can re-parent
+  // them onto their real live parent without losing or duplicating live tasks.
+  void DetachDisplacedSubtree(Thread&) {}
+
+  void DetachDisplacedSubtree(Process& process) {
+    std::erase_if(parent_map_,
+                  [&process](const auto& entry) { return &entry.second.get() == &process; });
+  }
+
+  void DetachDisplacedSubtree(Job& root_job) {
+    std::vector<const Task*> detached;
+    std::vector<Job*> stack = {&root_job};
+    bool rescued = false;
+    while (!stack.empty()) {
+      Job* job = stack.back();
+      stack.pop_back();
+      detached.push_back(job);
+      for (auto it = job->children_.begin(); it != job->children_.end();) {
+        if (it->second.live()) {
+          auto next = std::next(it);
+          auto node = job->children_.extract(it);
+          const zx_koid_t koid = node.key();
+          if (auto res = superroot_.children_.insert(std::move(node)); res.inserted) {
+            parent_map_.insert_or_assign(koid, superroot_);
+            rescued = true;
+          } else {
+            auto displaced = displaced_jobs_.insert(std::move(res.node));
+            stack.push_back(&displaced->second);
+          }
+          it = next;
+        } else {
+          stack.push_back(&it->second);
+          ++it;
+        }
+      }
+      for (auto it = job->processes_.begin(); it != job->processes_.end();) {
+        if (it->second.live()) {
+          auto next = std::next(it);
+          auto node = job->processes_.extract(it);
+          const zx_koid_t koid = node.key();
+          if (auto res = superroot_.processes_.insert(std::move(node)); res.inserted) {
+            parent_map_.insert_or_assign(koid, superroot_);
+            rescued = true;
+          } else {
+            auto displaced = displaced_processes_.insert(std::move(res.node));
+            detached.push_back(&displaced->second);
+          }
+          it = next;
+        } else {
+          detached.push_back(&it->second);
+          ++it;
+        }
+      }
+    }
+    std::ranges::sort(detached);
+    std::erase_if(parent_map_, [&detached](const auto& entry) {
+      return std::ranges::binary_search(detached, &entry.second.get());
+    });
+    if (rescued) {
+      superroot_info_children_.reset();
+      superroot_info_processes_.reset();
+      Reroot();
+    }
+  }
+
+  template <auto KoidMapMember, class Container, class DisplacedMap>
+  fit::result<Error> DisplaceFromMap(Container& container, DisplacedMap& displaced, zx_koid_t koid,
+                                     const Task& target_parent) {
+    auto& map = container.*KoidMapMember;
+    auto found = map.find(koid);
+    if (found == map.end()) {
+      return fit::ok();
+    }
+    if (found->second.live()) {
+      return fit::error{Error{
+          .op_ = "same live task inserted twice",
+          .status_ = ZX_ERR_ALREADY_EXISTS,
+      }};
+    }
+    if (IsAncestor(found->second, target_parent)) {
+      return fit::ok();
+    }
+    auto node = map.extract(found);
+    DetachDisplacedSubtree(node.mapped());
+    displaced.insert(std::move(node));
+    if constexpr (std::is_same_v<Container, Job>) {
+      if (&container == &superroot_) {
+        superroot_info_children_.reset();
+        superroot_info_processes_.reset();
+        Reroot();
+      }
+    }
+    return fit::ok();
+  }
+
+  fit::result<Error> DisplaceExisting(zx_koid_t koid, Task& target_parent) {
+    auto displace_from_task = [&](Task& container) -> fit::result<Error> {
+      if (&container != &superroot_ && container.type() == ZX_OBJ_TYPE_PROCESS) {
+        return DisplaceFromMap<&Process::threads_>(static_cast<Process&>(container),
+                                                   displaced_threads_, koid, target_parent);
+      }
+      Job& job = static_cast<Job&>(container);
+      if (auto res = DisplaceFromMap<&Job::children_>(job, displaced_jobs_, koid, target_parent);
+          res.is_error()) {
+        return res;
+      }
+      return DisplaceFromMap<&Job::processes_>(job, displaced_processes_, koid, target_parent);
+    };
+
+    if (auto it = parent_map_.find(koid); it != parent_map_.end()) {
+      if (auto res = displace_from_task(it->second.get()); res.is_error()) {
+        return res;
+      }
+    }
+    if (auto res = displace_from_task(target_parent); res.is_error()) {
+      return res;
+    }
+    if (&target_parent != &superroot_) {
+      if (auto res = displace_from_task(superroot_); res.is_error()) {
+        return res;
+      }
+    }
+    return fit::ok();
   }
 
   // Snap the root job pointer to the sole job or back to the superroot.
@@ -769,12 +1200,28 @@ class TaskHolder::JobTree {
   // claimed by a parent job.
   Job superroot_{*this};
 
+  // Non-live tasks displaced by fresher live tasks with the same KOID.  Nodes
+  // are spliced directly from parent std::map containers via extract() into
+  // the matching std::multimap so existing Task references remain valid in
+  // memory for the lifetime of the TaskHolder without extra wrapper
+  // allocations; displaced subtrees are detached from parent_map_, so lookups
+  // through displaced jobs are not supported.
+  std::multimap<zx_koid_t, Job> displaced_jobs_;
+  std::multimap<zx_koid_t, Process> displaced_processes_;
+  std::multimap<zx_koid_t, Thread> displaced_threads_;
+
   // This records task KOID ever encountered: either a task that's already in
   // the holder; or a task whose KOID was listed on its (presumed) parent's
   // children, processes, or threads list, but is not yet in the holder.  Each
   // KOID is associated with the parent Job or Process that has this KOID on
   // one of its lists.
   ParentMap parent_map_;
+
+  // Live (parent KOID, child-list topic) pairs whose full child list has
+  // already been enumerated by GetChildren.  Tracked separately from
+  // map.empty() so adopting a live orphan via ReifyChildren does not suppress
+  // enumeration of remaining live siblings.
+  std::set<std::pair<zx_koid_t, zx_object_info_topic_t>> enumerated_children_;
 
   // These are the buffers for the synthetic ZX_INFO_JOB_CHILDREN and
   // ZX_INFO_JOB_PROCESSES results returned by get_info calls on the superroot.
@@ -789,6 +1236,10 @@ class TaskHolder::JobTree {
 
   // Shared cache of pages read from process memory (see live-memory-cache.h).
   LiveMemoryCache live_memory_cache_;
+
+  // Set once any live task has been placed in the holder, so FindChild knows
+  // a non-live dumped job may still have live descendants to search.
+  bool has_live_tasks_ = false;
 };
 
 // JobTree is an incomplete type outside this translation unit.  Some methods
@@ -1574,6 +2025,37 @@ fit::result<Error, Buffer<>> Process::ReadLiveMemory(uint64_t vaddr, size_t size
     live_memory_ = std::make_unique<LiveMemory>(tree().live_memory_cache());
   }
   return live_memory_->ReadLiveMemory(vaddr, size, size_mode, live(), tree().live_memory_cache());
+}
+
+fit::result<Error, std::reference_wrapper<Object>> Object::get_child(zx_koid_t koid) {
+  if (tree().IsSuperroot(*this)) {
+    return static_cast<Job*>(this)->get_child(koid);
+  }
+  switch (type()) {
+    case ZX_OBJ_TYPE_JOB:
+      return static_cast<Job*>(this)->get_child(koid);
+    case ZX_OBJ_TYPE_PROCESS:
+      return static_cast<Process*>(this)->get_child(koid);
+    default:
+      return fit::error{Error{.op_ = "zx_object_get_child", .status_ = ZX_ERR_NOT_FOUND}};
+  }
+}
+
+fit::result<Error, std::reference_wrapper<Object>> Object::find(zx_koid_t match) {
+  if (koid() == match) {
+    return fit::ok(std::ref(*this));
+  }
+  if (tree().IsSuperroot(*this)) {
+    return static_cast<Job*>(this)->find(match);
+  }
+  switch (type()) {
+    case ZX_OBJ_TYPE_JOB:
+      return static_cast<Job*>(this)->find(match);
+    case ZX_OBJ_TYPE_PROCESS:
+      return static_cast<Process*>(this)->find(match);
+    default:
+      return fit::error{Error{.op_ = "task KOID not found", .status_ = ZX_ERR_NOT_FOUND}};
+  }
 }
 
 fit::result<Error, std::reference_wrapper<Task>> Job::get_child(zx_koid_t koid) {
