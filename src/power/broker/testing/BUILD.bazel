@@ -18,6 +18,7 @@ rustc_library(
         "src/lib.rs",
         "src/runner.rs",
         "src/status.rs",
+        "src/topology.rs",
     ],
     crate_name = "power_broker_testing",
     edition = "2024",

@@ -53,7 +53,7 @@ impl RecordedLevelDependency {
     /// level in requires_level_by_preference)`. Because standalone `FakeElementControl` has no
     /// visibility into other elements' `valid_levels`, this compares the first entry in
     /// `requires_level_by_preference` and ignores `remove_with_required_element`.
-    fn same_identity(&self, other: &Self) -> bool {
+    pub(crate) fn same_identity(&self, other: &Self) -> bool {
         self.dependent_level == other.dependent_level
             && self.requires_token_koid == other.requires_token_koid
             && self.requires_level_by_preference.first()
@@ -270,12 +270,19 @@ impl FakeElementControl {
     ///
     /// Panics if called outside the context of an active `fuchsia_async` executor.
     pub fn new() -> Self {
+        Self::with_initial_state(None, Vec::new())
+    }
+
+    pub(crate) fn with_initial_state(
+        initial_status_level: Option<fpb::PowerLevel>,
+        initial_dependencies: Vec<RecordedLevelDependency>,
+    ) -> Self {
         Self {
             state: Arc::new(fasync::condition::Condition::new(ElementControlState {
                 scope: fasync::Scope::new(),
-                initial_status_level: None,
+                initial_status_level,
                 registered_tokens: Vec::new(),
-                dependencies: Vec::new(),
+                dependencies: initial_dependencies,
                 added_dependencies: Vec::new(),
                 removed_dependencies: Vec::new(),
                 status_channels: Vec::new(),
