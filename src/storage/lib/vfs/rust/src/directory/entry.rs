@@ -325,8 +325,11 @@ impl<'a> OpenRequest<'a> {
     }
 }
 
-/// A sub-node of a directory.  This will work with types that implement Directory as well as
-/// RemoteDir.
+/// A directory entry that lazily forwards opens to a sub-path of `parent`.
+///
+/// Works with both local [`Directory`] implementations and [`crate::remote::remote_dir`]. When
+/// wrapping a remote directory, each `SubNode` forwards protocols, files, and nested directories
+/// (such as FIDL services) on demand without opening them up front.
 pub struct SubNode<T: ?Sized> {
     parent: Arc<T>,
     path: Path,
@@ -334,8 +337,11 @@ pub struct SubNode<T: ?Sized> {
 }
 
 impl<T: DirectoryEntry + ?Sized> SubNode<T> {
-    /// Returns a sub node of an existing entry.  The parent should be a directory (it accepts
-    /// DirectoryEntry so that it works for remotes).
+    /// Creates a sub-node at `path` under `parent`, reporting `entry_type` in `readdir`.
+    ///
+    /// Incoming opens prepend `path` to the request path and forward to `parent`, preserving
+    /// subpaths and flags. Panics if `parent` does not have `DirentType::Directory` (accepts
+    /// [`DirectoryEntry`] so it also works with remotes).
     pub fn new(parent: Arc<T>, path: Path, entry_type: fio::DirentType) -> SubNode<T> {
         assert_eq!(parent.entry_info().type_(), fio::DirentType::Directory);
         Self { parent, path, entry_type }
