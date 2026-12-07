@@ -4,20 +4,9 @@
 {
     offer: [
         {
-            protocol: [ "fuchsia.dash.Launcher" ],
-            from: "#debug-dash-launcher",
-            to: "#adb-services",
-        },
-        {
-            protocol: [ "fuchsia.sys2.LifecycleController.root" ],
+            protocol: [ "fuchsia.developer.console.Launcher" ],
             from: "parent",
             to: "#adb-services",
-        },
-        {
-            config: "fuchsia.adb.DashMoniker",
-            from: "void",
-            to: "#adb-services",
-            availability: "optional",
         },
     ],
 }

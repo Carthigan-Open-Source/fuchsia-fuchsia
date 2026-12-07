@@ -4,17 +4,14 @@
 
 #include "adb-shell.h"
 
-#include <fidl/fuchsia.dash/cpp/wire.h>
+#include <fidl/fuchsia.developer.console/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.adb/cpp/wire.h>
 #include <fidl/fuchsia.io/cpp/wire.h>
-#include <fidl/fuchsia.sys2/cpp/wire.h>
-#include <lib/async/cpp/task.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/syslog/cpp/macros.h>
-#include <stdio.h>
 #include <zircon/types.h>
 
-#include "src/developer/adb/bin/adb-shell/adb_shell_config.h"
+#include <vector>
 
 namespace adb_shell {
 
@@ -36,7 +33,7 @@ zx_status_t AdbShell::AddShell(std::optional<std::string> args, zx::socket serve
     shells_.emplace_back(std::move(impl));
   }
 
-  auto status = impl_ptr->Start(std::move(server), config_.dash_moniker(), args,
+  auto status = impl_ptr->Start(std::move(server), std::move(args),
                                 [this](AdbShellImpl* adb) { RemoveShell(adb); });
   if (status != ZX_OK) {
     FX_LOGS(ERROR) << "Failed to start adb shell instance -  " << status;
@@ -61,77 +58,69 @@ void AdbShell::RemoveShell(AdbShellImpl* impl) {
   }
 }
 
-zx_status_t AdbShellImpl::ResolveMoniker(std::string moniker) {
-  auto client_end = component::ConnectAt<fuchsia_sys2::LifecycleController>(
-      svc_, "fuchsia.sys2.LifecycleController.root");
+zx_status_t AdbShellImpl::Start(zx::socket shell_server, std::optional<std::string> args,
+                                fit::callback<void(AdbShellImpl*)> on_dead) {
+  auto client_end = component::ConnectAt<fuchsia_developer_console::Launcher>(svc_);
   if (client_end.is_error()) {
-    FX_LOGS(ERROR) << "Could not connect to dash launcher " << client_end.status_string();
+    FX_PLOGS(ERROR, client_end.status_value()) << "Could not connect to developer console launcher";
     return client_end.status_value();
   }
 
-  fidl::WireSyncClient<fuchsia_sys2::LifecycleController> lifecycle_controller(
-      std::move(*client_end));
-  auto result = lifecycle_controller->ResolveInstance(fidl::StringView::FromExternal(moniker));
-  if (!result.ok()) {
-    FX_LOGS(ERROR) << "FIDL call to resolve moniker failed" << result.status();
-    return result.status();
+  zx::eventpair remote_stopper;
+  if (zx_status_t status = zx::eventpair::create(0, &local_stopper_, &remote_stopper);
+      status != ZX_OK) {
+    FX_PLOGS(ERROR, status) << "Could not create stopper eventpair";
+    return status;
   }
-  if (result->is_error()) {
-    FX_LOGS(ERROR) << "Could not resolve moniker "
-                   << static_cast<uint32_t>(result.value().error_value());
-    return ZX_ERR_INTERNAL;
-  }
-  return ZX_OK;
-}
 
-zx_status_t AdbShellImpl::Start(zx::socket shell_server, std::string moniker,
-                                std::optional<std::string> args,
-                                fit::callback<void(AdbShellImpl*)> on_dead) {
-  auto resolve_result = ResolveMoniker(moniker);
-  if (resolve_result != ZX_OK) {
-    FX_LOGS(ERROR) << "Failed to resolve moniker " << moniker;
-    return resolve_result;
+  if (zx_status_t status = shell_server.duplicate(ZX_RIGHT_WAIT, &socket_wait_handle_);
+      status != ZX_OK) {
+    FX_PLOGS(ERROR, status) << "Could not duplicate shell socket";
+    return status;
+  }
+
+  socket_wait_.set_object(socket_wait_handle_.get());
+  socket_wait_.set_trigger(ZX_SOCKET_PEER_CLOSED);
+  if (zx_status_t status = socket_wait_.Begin(dispatcher_); status != ZX_OK) {
+    FX_PLOGS(ERROR, status) << "Could not wait on shell socket";
+    return status;
   }
 
   on_dead_ = std::move(on_dead);
+  launcher_client_.Bind(std::move(*client_end), dispatcher_);
 
-  auto client_end = component::ConnectAt<fuchsia_dash::Launcher>(svc_);
-  if (client_end.is_error()) {
-    FX_LOGS(ERROR) << "Could not connect to dash launcher " << client_end.status_string();
-    return client_end.status_value();
+  fuchsia_developer_console::LaunchOptions options{{
+      .name = "adb-shell",
+      .program = fuchsia_developer_console::Program::WithDefaultShell({}),
+      .io_handles = fuchsia_developer_console::IoHandles::WithPtySocket(std::move(shell_server)),
+      .stopper = std::move(remote_stopper),
+      .directories_fixup = true,
+  }};
+  if (args.has_value() && !args->empty()) {
+    options.args() = std::vector<std::string>{std::move(*args)};
   }
 
-  dash_client_.Bind(std::move(*client_end), dispatcher_, this);
-  fidl::StringView cmd = {};
-  if (args.has_value() && !args.value().empty()) {
-    cmd = fidl::StringView::FromExternal(args.value());
-  }
-
-  FX_LOGS(DEBUG) << "Calling Launch Socket with moniker " << moniker;
-
-  auto result = dash_client_.sync()->ExploreComponentOverSocket(
-      fidl::StringView::FromExternal(moniker), std::move(shell_server), {}, cmd,
-      fuchsia_dash::DashNamespaceLayout::kInstanceNamespaceIsRoot);
-
-  if (!result.ok()) {
-    FX_LOGS(ERROR) << "FIDL call to ExploreComponentOverSocket failed" << result.status();
-    return result.status();
-  }
-
-  if (result->is_error()) {
-    FX_LOGS(ERROR) << "ExploreComponentOverSocket failed "
-                   << static_cast<uint32_t>(result.value().error_value());
-    return static_cast<zx_status_t>(result->error_value());
-  }
+  FX_LOGS(DEBUG) << "Calling developer console Launch";
+  launcher_client_->Launch(std::move(options))
+      .Then([this](fidl::Result<fuchsia_developer_console::Launcher::Launch>& result) {
+        if (result.is_error()) {
+          FX_LOGS(ERROR) << "developer console Launch failed: "
+                         << result.error_value().FormatDescription();
+        } else {
+          FX_LOGS(DEBUG) << "Shell exited with code " << result.value().return_code();
+        }
+        if (auto on_dead = std::move(on_dead_)) {
+          on_dead(this);
+        }
+      });
 
   return ZX_OK;
 }
 
-void AdbShellImpl::OnTerminated(fidl::WireEvent<fuchsia_dash::Launcher::OnTerminated>* event) {
-  FX_LOGS(DEBUG) << "Got OnTerminate Event.";
-  if (on_dead_) {
-    async::PostTask(dispatcher_,
-                    [on_dead = std::move(on_dead_), impl = this]() mutable { on_dead(impl); });
+void AdbShellImpl::OnSocketPeerClosed(async_dispatcher_t* dispatcher, async::WaitBase* wait,
+                                      zx_status_t status, const zx_packet_signal_t* signal) {
+  if (status == ZX_OK) {
+    local_stopper_.reset();
   }
 }
 

@@ -6,13 +6,14 @@
 //! driver on a virtual USB bus, with a host-side ADB client on the other side of the bus.
 //!
 //! The adb service components (shell, file sync, reboot) are the real ones from this package. The
-//! system services they call into (dash, component introspection, power) are fakes in `fakes.rs`.
+//! system services they call into (developer console, component introspection, power) are fakes in
+//! `fakes.rs`.
 
 use anyhow::anyhow;
 use cm_rust::{CapabilityDecl, CollectionDecl, ConfigSingleValue, ConfigValue, ConfigurationDecl};
 use fidl_fuchsia_component as fcomponent;
 use fidl_fuchsia_component_decl as fdecl;
-use fidl_fuchsia_dash as fdash;
+use fidl_fuchsia_developer_console as fconsole;
 use fidl_fuchsia_hardware_adb as fadb;
 use fidl_fuchsia_hardware_power_statecontrol as fpower;
 use fidl_fuchsia_testing_adb as fadb_test;
@@ -27,10 +28,9 @@ mod fakes;
 
 const ADB_SERVICES_COLLECTION: &str = "adb-services";
 const IS_RECOVERY_CONFIG: &str = "fuchsia.adb.IsRecovery";
-const DASH_MONIKER_CONFIG: &str = "fuchsia.adb.DashMoniker";
 const FILE_SYNC_MONIKER_CONFIG: &str = "fuchsia.adb.FileSyncMoniker";
-/// Moniker that the shell and file sync services are configured to use. The fakes accept any
-/// moniker, so this only needs to be well formed.
+/// Moniker that the file sync service is configured to use. The fakes accept any moniker, so this
+/// only needs to be well formed.
 const FAKE_MONIKER: &str = "./fake";
 
 /// Hermetic realm containing:
@@ -130,7 +130,7 @@ impl AdbE2eHarness {
         builder
             .add_route(
                 Route::new()
-                    .capability(Capability::protocol::<fdash::LauncherMarker>())
+                    .capability(Capability::protocol::<fconsole::LauncherMarker>())
                     .capability(Capability::protocol_by_name(fakes::LIFECYCLE_CONTROLLER_ROOT))
                     .capability(Capability::protocol_by_name(fakes::REALM_QUERY_ROOT))
                     .capability(Capability::protocol::<fpower::AdminMarker>())
@@ -138,24 +138,22 @@ impl AdbE2eHarness {
                     .to(Ref::collection(ADB_SERVICES_COLLECTION)),
             )
             .await?;
-        // The shell and file sync services can't start unless their config is offered. The fakes
-        // accept any moniker.
-        for config in [DASH_MONIKER_CONFIG, FILE_SYNC_MONIKER_CONFIG] {
-            builder
-                .add_capability(CapabilityDecl::Config(ConfigurationDecl {
-                    name: config.parse()?,
-                    value: ConfigValue::Single(ConfigSingleValue::String(FAKE_MONIKER.into())),
-                }))
-                .await?;
-            builder
-                .add_route(
-                    Route::new()
-                        .capability(Capability::configuration(config))
-                        .from(Ref::self_())
-                        .to(Ref::collection(ADB_SERVICES_COLLECTION)),
-                )
-                .await?;
-        }
+        // The file sync service can't start unless its config is offered. The fakes accept any
+        // moniker.
+        builder
+            .add_capability(CapabilityDecl::Config(ConfigurationDecl {
+                name: FILE_SYNC_MONIKER_CONFIG.parse()?,
+                value: ConfigValue::Single(ConfigSingleValue::String(FAKE_MONIKER.into())),
+            }))
+            .await?;
+        builder
+            .add_route(
+                Route::new()
+                    .capability(Capability::configuration(FILE_SYNC_MONIKER_CONFIG))
+                    .from(Ref::self_())
+                    .to(Ref::collection(ADB_SERVICES_COLLECTION)),
+            )
+            .await?;
         builder
             .add_route(
                 Route::new()
@@ -229,8 +227,8 @@ async fn set_system_type_reconnects_host() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Verifies that `adb shell <command>` runs the command through adb-shell and dash, and returns
-/// its output to the host.
+/// Verifies that `adb shell <command>` runs the command through adb-shell and developer console,
+/// and returns its output to the host.
 #[fuchsia::test]
 async fn shell_command_returns_output() -> anyhow::Result<()> {
     let harness = AdbE2eHarness::setup().await?;

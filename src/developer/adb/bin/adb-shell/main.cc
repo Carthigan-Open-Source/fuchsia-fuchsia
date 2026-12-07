@@ -22,8 +22,6 @@ int main(int argc, char** argv) {
     return -1;
   }
 
-  auto config = adb_shell_config::Config::TakeFromStartupHandle();
-
   auto outgoing = component::OutgoingDirectory(loop.dispatcher());
 
   zx::result result = outgoing.ServeFromStartupInfo();
@@ -32,8 +30,7 @@ int main(int argc, char** argv) {
     return -1;
   }
 
-  auto adb_shell =
-      std::make_unique<adb_shell::AdbShell>(std::move(*svc), loop.dispatcher(), config);
+  auto adb_shell = std::make_unique<adb_shell::AdbShell>(std::move(*svc), loop.dispatcher());
   result = outgoing.AddProtocol<fuchsia_hardware_adb::Provider>(std::move(adb_shell));
   if (result.is_error()) {
     FX_LOGS(ERROR) << "Failed to serve outgoing directory: " << result.status_string();

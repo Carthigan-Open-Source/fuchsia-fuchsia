@@ -60,12 +60,9 @@ To get started with adb on Fuchsia -
 
 ### Using adb shell
 
-`adb shell` is built to share the same backend as `ffx component explore`. By default, it is
-configured to use `/bootstrap/console-launcher` moniker, meaning the `adb shell` will have same
-capabilities as serial console. You can update the structured configuration in
-[//src/developer/adb/bin/adb-shell/BUILD.gn](https://cs.opensource.google/fuchsia/fuchsia/+/main:src/developer/adb/bin/adb-shell/BUILD.gn;l=49)
-to change the moniker at build time. All of the Fuchsia CLI tools that can run on the serial console
-should work in the same fashion on `adb shell`.
+`adb shell` launches the default shell through `fuchsia.developer.console.Launcher` (the same
+backend as `ffx target shell`). It runs in the toolbox namespace with directory fixups enabled, so
+the Fuchsia CLI tools available there work over `adb shell`.
 
 ### Using adb file transfer
 

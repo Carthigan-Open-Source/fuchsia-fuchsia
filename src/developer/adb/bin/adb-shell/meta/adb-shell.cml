@@ -12,19 +12,7 @@
     ],
     use: [
         {
-            protocol: [
-                "fuchsia.dash.Launcher",
-                "fuchsia.sys2.LifecycleController.root",
-            ],
-        },
-        {
-            config: "fuchsia.adb.DashMoniker",
-            from: "parent",
-            key: "dash_moniker",
-            type: "string",
-            max_size: 256,
-            availability: "optional",
-            default: "./bootstrap/console-launcher",
+            protocol: [ "fuchsia.developer.console.Launcher" ],
         },
     ],
     expose: [

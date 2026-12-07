@@ -5,10 +5,10 @@
 //! Local components that stand in for the system services the adb service components use.
 
 use anyhow::Context as _;
-use fidl::endpoints::{RequestStream as _, ServerEnd};
+use fidl::endpoints::ServerEnd;
 use fidl_fuchsia_component as fcomponent;
 use fidl_fuchsia_component_runner as fcrunner;
-use fidl_fuchsia_dash as fdash;
+use fidl_fuchsia_developer_console as fconsole;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_sys2 as fsys;
 use fuchsia_async as fasync;
@@ -26,7 +26,8 @@ const ADB_PACKAGE_PREFIX: &str = "fuchsia-pkg://fuchsia.com/adb";
 /// Serves fakes for `adb` and the protocols that the adb shell, file sync and reboot services use:
 /// - `fuchsia.component.Realm` strips `fuchsia-pkg://fuchsia.com/adb` from child URLs so `adb`
 ///   resolves its service components from this test package, and forwards to the test realm.
-/// - `fuchsia.dash.Launcher` runs `echo <text>` by writing `<text>\n` to the shell socket.
+/// - `fuchsia.developer.console.Launcher` runs `echo <text>` by writing `<text>\n` to the shell
+///   socket.
 /// - `fuchsia.sys2.LifecycleController.root` resolves any moniker.
 /// - `fuchsia.sys2.RealmQuery.root` returns `file_sync_dir` as the `/data` directory of any
 ///   component.
@@ -40,7 +41,7 @@ pub async fn run_fake_services(
     let mut fs = ServiceFs::new();
     fs.dir("svc")
         .add_fidl_service(move |stream| serve_realm(stream, realm.clone()).boxed())
-        .add_fidl_service(|stream| serve_dash(stream).boxed())
+        .add_fidl_service(|stream| serve_console(stream).boxed())
         .add_fidl_service_at(LIFECYCLE_CONTROLLER_ROOT, |stream| serve_lifecycle(stream).boxed())
         .add_fidl_service_at(REALM_QUERY_ROOT, move |stream| {
             serve_realm_query(stream, file_sync_dir.clone()).boxed()
@@ -83,27 +84,28 @@ async fn serve_realm(
     Ok(())
 }
 
-async fn serve_dash(mut stream: fdash::LauncherRequestStream) -> anyhow::Result<()> {
+async fn serve_console(mut stream: fconsole::LauncherRequestStream) -> anyhow::Result<()> {
     while let Some(request) = stream.try_next().await? {
         match request {
-            fdash::LauncherRequest::ExploreComponentOverSocket {
-                socket,
-                command,
-                responder,
-                ..
-            } => {
-                responder.send(Ok(()))?;
-                let output = match command.as_deref().and_then(|c| c.strip_prefix("echo ")) {
+            fconsole::LauncherRequest::Launch { payload, responder } => {
+                let Some(fconsole::IoHandles::PtySocket(socket)) = payload.io_handles else {
+                    anyhow::bail!("Expected PtySocket, got {:?}", payload.io_handles);
+                };
+                let command = payload.args.as_deref().and_then(|args| match args {
+                    [cmd] => Some(cmd.as_str()),
+                    _ => None,
+                });
+                let output = match command.and_then(|c| c.strip_prefix("echo ")) {
                     Some(text) => format!("{text}\n"),
-                    None => format!("fake dash: unsupported command {command:?}\n"),
+                    None => format!("fake console: unsupported args {:?}\n", payload.args),
                 };
                 let mut socket = fasync::Socket::from_socket(socket);
                 socket.write_all(output.as_bytes()).await.context("write shell output")?;
-                // Closing the socket ends the adb shell stream.
+                // Closing the socket and replying to Launch ends the adb shell stream.
                 drop(socket);
-                stream.control_handle().send_on_terminated(0)?;
+                responder.send(Ok(0))?;
             }
-            other => anyhow::bail!("Unexpected dash Launcher request: {other:?}"),
+            other => anyhow::bail!("Unexpected console Launcher request: {other:?}"),
         }
     }
     Ok(())

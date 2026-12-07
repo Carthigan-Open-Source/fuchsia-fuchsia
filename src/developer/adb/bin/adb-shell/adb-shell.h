@@ -5,15 +5,16 @@
 #ifndef SRC_DEVELOPER_ADB_BIN_ADB_SHELL_ADB_SHELL_H_
 #define SRC_DEVELOPER_ADB_BIN_ADB_SHELL_ADB_SHELL_H_
 
-#include <fidl/fuchsia.dash/cpp/wire.h>
+#include <fidl/fuchsia.developer.console/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.adb/cpp/wire.h>
+#include <lib/async/cpp/wait.h>
+#include <lib/zx/eventpair.h>
+#include <lib/zx/socket.h>
 
 #include <optional>
 #include <string>
 
 #include <fbl/auto_lock.h>
-
-#include "src/developer/adb/bin/adb-shell/adb_shell_config.h"
 
 namespace adb_shell {
 
@@ -22,8 +23,7 @@ class AdbShellImpl;
 // Provides shell service to adb daemon.
 class AdbShell : public fidl::WireServer<fuchsia_hardware_adb::Provider> {
  public:
-  explicit AdbShell(fidl::ClientEnd<fuchsia_io::Directory> svc, async_dispatcher_t* dispatcher,
-                    adb_shell_config::Config config);
+  explicit AdbShell(fidl::ClientEnd<fuchsia_io::Directory> svc, async_dispatcher_t* dispatcher);
 
   // fuchsia_hardware_adb::Provider methods.
   void ConnectToService(ConnectToServiceRequestView request,
@@ -47,42 +47,38 @@ class AdbShell : public fidl::WireServer<fuchsia_hardware_adb::Provider> {
 
   fidl::ClientEnd<fuchsia_io::Directory> svc_;
   async_dispatcher_t* dispatcher_;
-  adb_shell_config::Config config_;
 };
 
 // Class containing context of each shell instance.
-class AdbShellImpl : public fidl::WireAsyncEventHandler<fuchsia_dash::Launcher> {
+class AdbShellImpl {
  public:
   explicit AdbShellImpl(fidl::UnownedClientEnd<fuchsia_io::Directory> svc,
                         async_dispatcher_t* dispatcher)
       : svc_(svc), dispatcher_(dispatcher) {}
 
-  // Starts a dash shell with the help of dash launcher service. |moniker| is configured during
-  // build time and is "./bootstrap/console-launcher" by default which provides a shell similar to
-  // serial console. When the |adb| socket closes or when the user exits the shell, the dash
-  // launcher will terminate the dash instance and sends an OnTerminate event which will eventually
-  // result in dtor of AdbShellImpl getting called.
-  zx_status_t Start(zx::socket adb, std::string moniker, std::optional<std::string> args,
+  // Starts a shell via fuchsia.developer.console.Launcher. Drops |local_stopper_| if the client
+  // closes |shell_server|, and invokes |on_dead| once Launch returns.
+  zx_status_t Start(zx::socket shell_server, std::optional<std::string> args,
                     fit::callback<void(AdbShellImpl*)> on_dead);
 
-  // fuchsia_dash::Launcher event.
-  void OnTerminated(fidl::WireEvent<fuchsia_dash::Launcher::OnTerminated>* event) override;
-
  private:
-  // Resolve component moniker so that it is in the right state to shell into it.
-  zx_status_t ResolveMoniker(std::string moniker);
+  void OnSocketPeerClosed(async_dispatcher_t* dispatcher, async::WaitBase* wait, zx_status_t status,
+                          const zx_packet_signal_t* signal);
 
   fit::callback<void(AdbShellImpl*)> on_dead_ = [](auto adb_shell) {};
 
   fidl::UnownedClientEnd<fuchsia_io::Directory> svc_;
-
-  fidl::WireSharedClient<fuchsia_dash::Launcher> dash_client_;
   async_dispatcher_t* dispatcher_;
+  fidl::Client<fuchsia_developer_console::Launcher> launcher_client_;
+  zx::eventpair local_stopper_;
+  zx::socket socket_wait_handle_;
+  // Declared after socket_wait_handle_ so the wait is canceled before the handle is closed.
+  async::WaitMethod<AdbShellImpl, &AdbShellImpl::OnSocketPeerClosed> socket_wait_{this};
 };
 
-inline AdbShell::AdbShell(fidl::ClientEnd<fuchsia_io::Directory> svc, async_dispatcher_t* dispatcher,
-                          adb_shell_config::Config config)
-    : svc_(std::move(svc)), dispatcher_(dispatcher), config_(std::move(config)) {}
+inline AdbShell::AdbShell(fidl::ClientEnd<fuchsia_io::Directory> svc,
+                          async_dispatcher_t* dispatcher)
+    : svc_(std::move(svc)), dispatcher_(dispatcher) {}
 
 }  // namespace adb_shell
 
