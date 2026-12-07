@@ -4,8 +4,9 @@
 
 use anyhow::{Context as _, Error, format_err};
 use async_utils::hanging_get::client::HangingGetStream;
-use bitfield::bitfield;
 use bt_a2dp::codec::MediaCodecConfig;
+use bt_a2dp::latm::AudioMuxElement;
+use bt_a2dp::media_types::SbcHeader;
 use bt_avdtp::{MediaCodecType, RtpHeader};
 use fidl::client::QueryResponseFut;
 use fidl_fuchsia_media::{
@@ -29,7 +30,6 @@ use std::io;
 use std::pin::Pin;
 
 use crate::DEFAULT_SAMPLE_RATE;
-use crate::latm::AudioMuxElement;
 
 // Max supported by AudioConsumer as defined in the FIDL interface
 const NUM_BUFFERS: usize = 16;
@@ -227,91 +227,6 @@ pub enum PlayerEvent {
     Status(AudioConsumerStatus),
 }
 
-#[derive(Debug, PartialEq)]
-enum ChannelMode {
-    Mono,
-    DualChannel,
-    Stereo,
-    JointStereo,
-}
-
-impl From<u8> for ChannelMode {
-    fn from(bits: u8) -> Self {
-        match bits {
-            0 => ChannelMode::Mono,
-            1 => ChannelMode::DualChannel,
-            2 => ChannelMode::Stereo,
-            3 => ChannelMode::JointStereo,
-            _ => panic!("invalid channel mode"),
-        }
-    }
-}
-
-bitfield! {
-    pub struct SbcHeader(u32);
-    impl Debug;
-    u8;
-    syncword, _: 7, 0;
-    subbands, _: 8;
-    allocation_method, _: 9;
-    into ChannelMode, channel_mode, _: 11, 10;
-    blocks_bits, _: 13, 12;
-    frequency_bits, _: 15, 14;
-    bitpool_bits, _: 23, 16;
-    crccheck, _: 31, 24;
-}
-
-impl SbcHeader {
-    /// The number of channels, based on the channel mode in the header.
-    /// From Table 12.18 in the A2DP Spec.
-    fn channels(&self) -> usize {
-        match self.channel_mode() {
-            ChannelMode::Mono => 1,
-            _ => 2,
-        }
-    }
-
-    fn has_syncword(&self) -> bool {
-        const SBC_SYNCWORD: u8 = 0x9c;
-        self.syncword() == SBC_SYNCWORD
-    }
-
-    /// The number of blocks, based on tbe bits in the header.
-    /// From Table 12.17 in the A2DP Spec.
-    fn blocks(&self) -> usize {
-        4 * (self.blocks_bits() + 1) as usize
-    }
-
-    fn bitpool(&self) -> usize {
-        self.bitpool_bits() as usize
-    }
-
-    /// Number of subbands based on the header bit.
-    /// From Table 12.20 in the A2DP Spec.
-    fn num_subbands(&self) -> usize {
-        if self.subbands() { 8 } else { 4 }
-    }
-
-    /// Calculates the frame length.
-    /// Formula from Section 12.9 of the A2DP Spec.
-    fn frame_length(&self) -> Result<usize, Error> {
-        if !self.has_syncword() {
-            return Err(format_err!("syncword does not match"));
-        }
-        let len = 4 + (4 * self.num_subbands() * self.channels()) / 8;
-        let rest = (match self.channel_mode() {
-            ChannelMode::Mono | ChannelMode::DualChannel => {
-                self.blocks() * self.channels() * self.bitpool()
-            }
-            ChannelMode::Stereo => self.blocks() * self.bitpool(),
-            ChannelMode::JointStereo => self.num_subbands() + (self.blocks() * self.bitpool()),
-        } as f64
-            / 8.0)
-            .ceil() as usize;
-        Ok(len + rest)
-    }
-}
-
 /// Players are configured and accept media frames, which are sent to the
 /// media subsystem.
 pub struct Player {
@@ -413,15 +328,6 @@ impl Player {
         }
     }
 
-    /// Given a buffer with an SBC frame at the start, find the length of the
-    /// SBC frame.
-    fn find_sbc_frame_len(buf: &[u8]) -> Result<usize, Error> {
-        if buf.len() < 4 {
-            return Err(format_err!("Buffer too short for header"));
-        }
-        SbcHeader(u32::from_le_bytes(buf[0..4].try_into()?)).frame_length()
-    }
-
     /// Accepts a payload which may contain multiple frames and breaks it into
     /// frames and sends it to media.
     pub async fn push_payload(&mut self, payload: &[u8]) -> Result<(), Error> {
@@ -445,7 +351,7 @@ impl Player {
         while offset < payload.len() {
             match self.codec_config.codec_type() {
                 &MediaCodecType::AUDIO_SBC => {
-                    let len = Player::find_sbc_frame_len(&payload[offset..]).or_else(|e| {
+                    let len = SbcHeader::find_frame_len(&payload[offset..]).or_else(|e| {
                         let _ = self.next_packet_flags.try_send(STREAM_PACKET_FLAG_DISCONTINUITY);
                         Err(e)
                     })?;
@@ -509,36 +415,6 @@ pub(crate) mod tests {
     use fuchsia_async as fasync;
     use futures_test::task::new_count_waker;
     use std::pin::pin;
-
-    #[test]
-    fn test_frame_length() {
-        // 44.1, 16 blocks, Joint Stereo, Loudness, 8 subbands, 53 bitpool (Android P)
-        let header1 = [0x9c, 0xBD, 0x35, 0xA2];
-        const HEADER1_FRAMELEN: usize = 119;
-        let head = SbcHeader(u32::from_le_bytes(header1));
-        assert!(head.has_syncword());
-        assert_eq!(16, head.blocks());
-        assert_eq!(ChannelMode::JointStereo, head.channel_mode());
-        assert_eq!(2, head.channels());
-        assert_eq!(53, head.bitpool());
-        assert_eq!(HEADER1_FRAMELEN, head.frame_length().unwrap());
-        assert_eq!(
-            HEADER1_FRAMELEN,
-            Player::find_sbc_frame_len(&[0x9c, 0xBD, 0x35, 0xA2]).unwrap()
-        );
-
-        // 44.1, 16 blocks, Stereo, Loudness, 8 subbands, 53 bitpool (OS X)
-        let header2 = [0x9c, 0xB9, 0x35, 0xA2];
-        const HEADER2_FRAMELEN: usize = 118;
-        let head = SbcHeader(u32::from_le_bytes(header2));
-        assert!(head.has_syncword());
-        assert_eq!(16, head.blocks());
-        assert_eq!(ChannelMode::Stereo, head.channel_mode());
-        assert_eq!(2, head.channels());
-        assert_eq!(53, head.bitpool());
-        assert_eq!(HEADER2_FRAMELEN, head.frame_length().unwrap());
-        assert_eq!(HEADER2_FRAMELEN, Player::find_sbc_frame_len(&header2).unwrap());
-    }
 
     pub fn expect_audio_consumer_sink_setup(
         exec: &mut fasync::TestExecutor,

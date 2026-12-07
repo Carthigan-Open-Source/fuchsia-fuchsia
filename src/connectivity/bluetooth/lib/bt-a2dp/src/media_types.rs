@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use anyhow::{Error, format_err};
 use bitfield::bitfield;
 use bitflags::bitflags;
 use bt_avdtp as avdtp;
@@ -328,6 +329,117 @@ impl From<SbcCodecInfo> for avdtp::ServiceCapability {
             codec_type: avdtp::MediaCodecType::AUDIO_SBC,
             codec_extra: codec_info.to_bytes().to_vec(),
         }
+    }
+}
+
+/// Channel mode encoded in the 2-bit channel_mode field of an SBC frame header (A2DP Sec. 12.5.1).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum SbcFrameChannelMode {
+    Mono,
+    DualChannel,
+    Stereo,
+    JointStereo,
+}
+
+bitfield! {
+    /// 4-byte SBC frame header (A2DP Sec. 12.5.1).
+    /// Packet structure:
+    ///     Octet0: Syncword (b24-31)
+    ///     Octet1: Sampling Frequency (b22-23), Blocks (b20-21), Channel Mode (b18-19),
+    ///             Allocation Method (b17), Subbands (b16)
+    ///     Octet2: Bitpool (b8-15)
+    ///     Octet3: CRC Check (b0-7)
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct SbcHeader(pub u32);
+    impl Debug;
+    u8;
+    pub crccheck, _: 7, 0;
+    pub bitpool_bits, _: 15, 8;
+    pub subbands, _: 16;
+    pub allocation_method, _: 17;
+    channel_mode_bits, _: 19, 18;
+    pub blocks_bits, _: 21, 20;
+    pub frequency_bits, _: 23, 22;
+    pub syncword, _: 31, 24;
+}
+
+impl SbcHeader {
+    /// Construct an `SbcHeader` from its 32-bit big-endian integer representation.
+    pub const fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// Channel mode decoded from the 2-bit channel_mode field.
+    pub fn channel_mode(&self) -> SbcFrameChannelMode {
+        match self.channel_mode_bits() {
+            0 => SbcFrameChannelMode::Mono,
+            1 => SbcFrameChannelMode::DualChannel,
+            2 => SbcFrameChannelMode::Stereo,
+            3 => SbcFrameChannelMode::JointStereo,
+            _ => unreachable!("2-bit channel_mode field only yields 0..=3"),
+        }
+    }
+
+    /// The number of channels, based on the channel mode in the header.
+    /// From Table 12.18 in the A2DP Spec.
+    pub fn channels(&self) -> usize {
+        match self.channel_mode() {
+            SbcFrameChannelMode::Mono => 1,
+            _ => 2,
+        }
+    }
+
+    pub fn has_syncword(&self) -> bool {
+        const SBC_SYNCWORD: u8 = 0x9c;
+        self.syncword() == SBC_SYNCWORD
+    }
+
+    /// The number of blocks, based on the bits in the header.
+    /// From Table 12.17 in the A2DP Spec.
+    pub fn blocks(&self) -> usize {
+        4 * (self.blocks_bits() + 1) as usize
+    }
+
+    pub fn bitpool(&self) -> usize {
+        self.bitpool_bits() as usize
+    }
+
+    /// Number of subbands based on the header bit.
+    /// From Table 12.20 in the A2DP Spec.
+    pub fn num_subbands(&self) -> usize {
+        if self.subbands() { 8 } else { 4 }
+    }
+
+    /// Calculates the frame length.
+    /// Formula from Section 12.9 of the A2DP Spec.
+    pub fn frame_length(&self) -> Result<usize, Error> {
+        if !self.has_syncword() {
+            return Err(format_err!("syncword does not match"));
+        }
+        let len = 4 + (4 * self.num_subbands() * self.channels()) / 8;
+        let rest = (match self.channel_mode() {
+            SbcFrameChannelMode::Mono | SbcFrameChannelMode::DualChannel => {
+                self.blocks() * self.channels() * self.bitpool()
+            }
+            SbcFrameChannelMode::Stereo => self.blocks() * self.bitpool(),
+            SbcFrameChannelMode::JointStereo => {
+                self.num_subbands() + (self.blocks() * self.bitpool())
+            }
+        } as f64
+            / 8.0)
+            .ceil() as usize;
+        Ok(len + rest)
+    }
+
+    /// Given a buffer with an SBC frame at the start, find the length of the SBC frame.
+    ///
+    /// Only inspects the 4-byte frame header; callers must verify `buf.len() >= len` before
+    /// slicing the frame out of `buf`.
+    pub fn find_frame_len(buf: &[u8]) -> Result<usize, Error> {
+        if buf.len() < 4 {
+            return Err(format_err!("Buffer too short for header"));
+        }
+        Self(u32::from_be_bytes(buf[0..4].try_into()?)).frame_length()
     }
 }
 
@@ -1152,5 +1264,46 @@ mod tests {
         .expect("Error creating aac media codec info.");
 
         assert!(aac_codec_bitrate_not_known.supports(&aac_codec_not_vbr));
+    }
+
+    #[test]
+    fn test_frame_length() {
+        // 44.1, 16 blocks, Joint Stereo, Loudness, 8 subbands, 53 bitpool (Android P)
+        let header1 = [0x9c, 0xBD, 0x35, 0xA2];
+        const HEADER1_FRAMELEN: usize = 119;
+        let head = SbcHeader(u32::from_be_bytes(header1));
+        assert!(head.has_syncword());
+        assert_eq!(16, head.blocks());
+        assert_eq!(SbcFrameChannelMode::JointStereo, head.channel_mode());
+        assert_eq!(2, head.channels());
+        assert_eq!(53, head.bitpool());
+        assert_eq!(HEADER1_FRAMELEN, head.frame_length().unwrap());
+        assert_eq!(HEADER1_FRAMELEN, SbcHeader::find_frame_len(&[0x9c, 0xBD, 0x35, 0xA2]).unwrap());
+
+        // 44.1, 16 blocks, Stereo, Loudness, 8 subbands, 53 bitpool (OS X)
+        let header2 = [0x9c, 0xB9, 0x35, 0xA2];
+        const HEADER2_FRAMELEN: usize = 118;
+        let head = SbcHeader(u32::from_be_bytes(header2));
+        assert!(head.has_syncword());
+        assert_eq!(16, head.blocks());
+        assert_eq!(SbcFrameChannelMode::Stereo, head.channel_mode());
+        assert_eq!(2, head.channels());
+        assert_eq!(53, head.bitpool());
+        assert_eq!(HEADER2_FRAMELEN, head.frame_length().unwrap());
+        assert_eq!(HEADER2_FRAMELEN, SbcHeader::find_frame_len(&header2).unwrap());
+    }
+
+    #[test]
+    fn test_sbc_header_channel_modes() {
+        let expected = [
+            (0u32, SbcFrameChannelMode::Mono),
+            (1, SbcFrameChannelMode::DualChannel),
+            (2, SbcFrameChannelMode::Stereo),
+            (3, SbcFrameChannelMode::JointStereo),
+        ];
+        for (bits, mode) in expected {
+            let head = SbcHeader::new(bits << 18);
+            assert_eq!(head.channel_mode(), mode);
+        }
     }
 }

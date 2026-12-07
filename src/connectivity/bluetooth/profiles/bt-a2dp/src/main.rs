@@ -38,7 +38,6 @@ use std::sync::Arc;
 mod avrcp_relay;
 mod config;
 mod encoding;
-mod latm;
 mod media;
 mod pcm_audio;
 mod stream_controller;

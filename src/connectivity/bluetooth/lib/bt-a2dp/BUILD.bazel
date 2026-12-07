@@ -13,6 +13,7 @@ rustc_library(
     srcs = [
         "src/codec.rs",
         "src/connected_peers.rs",
+        "src/latm.rs",
         "src/lib.rs",
         "src/media_task.rs",
         "src/media_types.rs",
@@ -53,6 +54,7 @@ rustc_library(
         "//third_party/rust_crates/vendor:dyn-clone",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:nom",
         "//third_party/rust_crates/vendor:slab",
         "//third_party/rust_crates/vendor:thiserror",
     ],

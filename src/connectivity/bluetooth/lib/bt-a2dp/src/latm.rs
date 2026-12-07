@@ -18,7 +18,7 @@ it's not used by A2DP.
 
 ```rust
 
-use crate::latm::AudioMuxElement;
+use bt_a2dp::latm::AudioMuxElement;
 
 let input : &[u8] = &[0; 100 /*some bytes*/];
 let audio_mux_element = AudioMuxElement::try_from_bytes(input)?;
