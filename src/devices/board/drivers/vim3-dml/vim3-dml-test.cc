@@ -69,16 +69,8 @@ class Vim3DmlTest : public testing::Test {
       return zx::error(result);
     }
 
-    int dev_fd;
-    result = fdio_fd_create(client_end.TakeChannel().release(), &dev_fd);
-    if (result != ZX_OK) {
-      return zx::error(result);
-    }
-
-    auto close_fd = fit::defer([&dev_fd]() { close(dev_fd); });
-
     for (const auto& path : device_paths) {
-      auto wait_result = device_watcher::RecursiveWaitForFile(dev_fd, path.c_str());
+      auto wait_result = device_watcher::RecursiveWaitForFile(client_end, path.c_str());
       if (wait_result.is_error()) {
         return wait_result.take_error();
       }

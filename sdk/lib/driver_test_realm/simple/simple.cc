@@ -36,13 +36,7 @@ int main() {
   // Wait until /dev/sys/test has been populated so we know the test realm has been set up.
   // Otherwise, tearing down the realm at the end of a test can race with asynchronous operations
   // that occur during setup (see b/316579125).
-  fbl::unique_fd dev(open("/dev", O_RDONLY));
-  if (!dev) {
-    FX_LOG_KV(ERROR, "Failed to open /dev");
-    return 1;
-  }
-  if (zx_status_t status =
-          device_watcher::RecursiveWaitForFile(dev.get(), "sys/test").status_value();
+  if (zx_status_t status = device_watcher::RecursiveWaitForFile("/dev/sys/test").status_value();
       status != ZX_OK) {
     FX_LOG_KV(ERROR, "Failed to open /dev/sys/test");
     return 1;

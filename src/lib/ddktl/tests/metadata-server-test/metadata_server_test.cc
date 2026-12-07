@@ -7,7 +7,6 @@
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/device-watcher/cpp/device-watcher.h>
 #include <lib/driver_test_realm/realm_builder/cpp/builder.h>
-#include <lib/fdio/fd.h>
 
 #include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 
@@ -36,7 +35,7 @@ class MetadataServerTest : public gtest::TestLoopFixture {
     ASSERT_EQ(realm_->component().exposed()->Open("dev-topological", fuchsia::io::PERM_READABLE, {},
                                                   server.TakeChannel()),
               ZX_OK);
-    ASSERT_EQ(fdio_fd_create(client.TakeChannel().release(), &dev_fd_), ZX_OK);
+    dev_dir_ = std::move(client);
   }
 
   void TearDown() override { driver_test_realm::ShutdownRealm(*realm_); }
@@ -112,14 +111,14 @@ class MetadataServerTest : public gtest::TestLoopFixture {
   // Connect to the |FidlProtocol| FIDL protocol found at |path| within devfs.
   template <typename FidlProtocol>
   fidl::SyncClient<FidlProtocol> ConnectToDevice(std::string_view path) const {
-    zx::result channel = device_watcher::RecursiveWaitForFile(dev_fd_, std::string{path}.c_str());
+    zx::result channel = device_watcher::RecursiveWaitForFile(dev_dir_, std::string{path}.c_str());
     EXPECT_EQ(channel.status_value(), ZX_OK) << path;
     return fidl::SyncClient{fidl::ClientEnd<FidlProtocol>{std::move(channel.value())}};
   }
 
   async::Loop loop_{&kAsyncLoopConfigNeverAttachToThread};
   std::optional<component_testing::RealmRoot> realm_;
-  int dev_fd_;
+  fidl::ClientEnd<fuchsia_io::Directory> dev_dir_;
 };
 
 // Verify that a driver can serve metadata with `ddk::MetadataServer` and that a child driver can

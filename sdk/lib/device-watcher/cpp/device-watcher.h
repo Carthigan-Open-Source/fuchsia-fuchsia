@@ -15,9 +15,19 @@
 
 namespace device_watcher {
 
+// Waits for the relative |path| starting in the directory |dir| to appear, and opens it.
+//
+// TODO(https://fxbug.dev/42068369): Remove `timeout`.
+zx::result<zx::channel> RecursiveWaitForFile(fidl::UnownedClientEnd<fuchsia_io::Directory> dir,
+                                             const char* path,
+                                             zx::duration timeout = zx::duration::infinite());
+
 // Waits for the relative |path| starting in the directory represented by |dir_fd| to appear,
 // and opens it.
 // This method does not take ownership of |dir_fd|.
+//
+// Prefer the overload that takes a `fuchsia.io/Directory` client end when the caller already
+// holds a channel to the directory.
 //
 // TODO(https://fxbug.dev/42068369): Remove `timeout`.
 zx::result<zx::channel> RecursiveWaitForFile(int dir_fd, const char* path,

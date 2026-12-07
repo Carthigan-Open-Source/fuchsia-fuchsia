@@ -47,10 +47,7 @@ TEST(DeviceWatcherTest, Smoke) {
 
   ASSERT_OK(loop.StartThread());
 
-  fbl::unique_fd dir;
-  ASSERT_OK(fdio_fd_create(client.TakeChannel().release(), dir.reset_and_get_address()));
-
-  ASSERT_OK(device_watcher::RecursiveWaitForFile(dir.get(), "second/third/file").status_value());
+  ASSERT_OK(device_watcher::RecursiveWaitForFile(client, "second/third/file").status_value());
 
   libsync::Completion shutdown_complete;
   vfs.Shutdown([&shutdown_complete](zx_status_t status) {
@@ -59,6 +56,46 @@ TEST(DeviceWatcherTest, Smoke) {
   });
 
   shutdown_complete.Wait();
+}
+
+TEST(DeviceWatcherTest, RecursiveWaitForFilePeerClosed) {
+  class CloseWatcherDir final : public fs::Vnode {
+   public:
+    ~CloseWatcherDir() override = default;
+    fuchsia_io::NodeProtocolKinds GetProtocols() const final {
+      return fuchsia_io::NodeProtocolKinds::kDirectory;
+    }
+    zx_status_t WatchDir(fs::FuchsiaVfs* vfs, fuchsia_io::wire::WatchMask mask, uint32_t options,
+                         fidl::ServerEnd<fuchsia_io::DirectoryWatcher> watcher) final {
+      // Reply ZX_OK to Directory.Watch and close `watcher` immediately.
+      return ZX_OK;
+    }
+  };
+
+  async::Loop loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+  auto dir = fbl::MakeRefCounted<CloseWatcherDir>();
+  auto [client, server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+
+  fs::ManagedVfs vfs(loop.dispatcher());
+  ASSERT_OK(vfs.ServeDirectory(dir, std::move(server)));
+  auto cleanup = fit::defer([&vfs] {
+    libsync::Completion shutdown_complete;
+    vfs.Shutdown([&shutdown_complete](zx_status_t status) {
+      EXPECT_OK(status);
+      shutdown_complete.Signal();
+    });
+    shutdown_complete.Wait();
+  });
+
+  ASSERT_OK(loop.StartThread());
+
+  ASSERT_STATUS(ZX_ERR_PEER_CLOSED,
+                device_watcher::RecursiveWaitForFile(client, "missing").status_value());
+}
+
+TEST(DeviceWatcherTest, RecursiveWaitForFileInvalidFd) {
+  ASSERT_STATUS(ZX_ERR_INVALID_ARGS,
+                device_watcher::RecursiveWaitForFile(-1, "missing").status_value());
 }
 
 TEST(DeviceWatcherTest, OpenInNamespace) {

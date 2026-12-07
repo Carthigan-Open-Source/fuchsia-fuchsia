@@ -31,9 +31,7 @@ TEST_F(DriverTestRealmTest, DriversExist) {
   auto boot_result = driver_test_realm::WaitForBootup(realm);
   ASSERT_EQ(ZX_OK, boot_result.status_value());
 
-  fbl::unique_fd fd;
-  auto exposed = realm.component().CloneExposedDir();
-  ASSERT_EQ(ZX_OK, fdio_fd_create(exposed.TakeChannel().release(), fd.reset_and_get_address()));
+  fidl::ClientEnd<fuchsia_io::Directory> exposed(realm.component().CloneExposedDir().TakeChannel());
 
   // Wait for driver.
   auto node = driver_test_realm::WaitForNode(realm, "dev.sys.test.sample_driver");
@@ -41,7 +39,7 @@ TEST_F(DriverTestRealmTest, DriversExist) {
 
   // TODO(https://fxbug.dev/377735979): Connect using a different mechanism.
   zx::result channel =
-      device_watcher::RecursiveWaitForFile(fd.get(), "dev-topological/sys/test/sample_driver");
+      device_watcher::RecursiveWaitForFile(exposed, "dev-topological/sys/test/sample_driver");
   ASSERT_EQ(channel.status_value(), ZX_OK);
 
   fidl::ClientEnd<fuchsia_hardware_sample::Echo> client(std::move(*channel));

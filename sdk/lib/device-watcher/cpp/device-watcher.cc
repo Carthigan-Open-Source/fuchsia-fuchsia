@@ -8,7 +8,6 @@
 #include <fidl/fuchsia.io/cpp/wire_types.h>
 #include <lib/fdio/directory.h>
 #include <lib/fdio/unsafe.h>
-#include <lib/fdio/watcher.h>
 #include <lib/fit/defer.h>
 #include <lib/zx/channel.h>
 #include <lib/zx/time.h>
@@ -101,73 +100,8 @@ zx_status_t DirWatcher::WaitForRemoval(std::string_view filename, zx::duration t
 
 namespace {
 
-zx::result<zx::channel> RecursiveWaitForFileHelper(const int dir_fd, std::string_view path,
-                                                   zx::time deadline) {
-  const size_t slash = path.find_first_of('/');
-  const std::string_view target = slash == std::string::npos ? path : path.substr(0, slash);
-
-  {
-    auto watch_func = [](int dirfd, int event, const char* fn, void* cookie) {
-      const std::string_view& target = *static_cast<std::string_view*>(cookie);
-      if (event != WATCH_EVENT_ADD_FILE) {
-        return ZX_OK;
-      }
-      if (std::string_view{fn} == target) {
-        return ZX_ERR_STOP;
-      }
-      return ZX_OK;
-    };
-    // Can't be const.
-    std::string_view name = target;
-    if (zx_status_t status = fdio_watch_directory(dir_fd, watch_func, deadline.get(), &name);
-        status != ZX_ERR_STOP) {
-      return zx::error(status);
-    }
-  }
-
-  zx::channel client, server;
-  if (zx_status_t status = zx::channel::create(0, &client, &server); status != ZX_OK) {
-    return zx::error(status);
-  }
-
-  fdio_t* const io = fdio_unsafe_fd_to_io(dir_fd);
-  const auto release = fit::defer([io]() { fdio_unsafe_release(io); });
-  const zx_handle_t channel = fdio_unsafe_borrow_channel(io);
-
-  if (slash == std::string::npos) {
-    if (zx_status_t status =
-            fdio_service_connect_at(channel, std::string(target).c_str(), server.release());
-        status != ZX_OK) {
-      return zx::error(status);
-    }
-    return zx::ok(std::move(client));
-  }
-  if (zx_status_t status = fdio_open3_at(
-          channel, std::string(target).c_str(),
-          uint64_t{fuchsia_io::wire::kPermReadable | fuchsia_io::wire::Flags::kProtocolDirectory},
-          server.release());
-      status != ZX_OK) {
-    return zx::error(status);
-  }
-
-  int subdir_fd;
-  if (zx_status_t status = fdio_fd_create(client.release(), &subdir_fd); status != ZX_OK) {
-    return zx::error(status);
-  }
-  const auto close_subdir = fit::defer([subdir_fd]() { close(subdir_fd); });
-  return RecursiveWaitForFileHelper(subdir_fd, path.substr(slash + 1), deadline);
-}
-
-zx::result<zx::channel> RecursiveWaitForFile(const int dir_fd, std::string_view target,
-                                             zx::duration timeout) {
-  if (target.length() > PATH_MAX - 1) {
-    return zx::error(ZX_ERR_INVALID_ARGS);
-  }
-  return RecursiveWaitForFileHelper(dir_fd, target, zx::deadline_after(timeout));
-}
-
 struct ParsedWatchEvent {
-  size_t event_size() { return 2 + name.size(); }
+  size_t event_size() const { return 2 + name.size(); }
 
   fuchsia_io::wire::WatchEvent event;
   std::string_view name;
@@ -196,13 +130,135 @@ zx::result<ParsedWatchEvent> ParseEvent(cpp20::span<uint8_t> buffer) {
   });
 }
 
+zx::result<> WatchDirectoryForItemsUntil(fidl::UnownedClientEnd<fuchsia_io::Directory> dir,
+                                         zx::time deadline, ItemCallback callback) {
+  auto [client, server] = fidl::Endpoints<fuchsia_io::DirectoryWatcher>::Create();
+
+  auto watch_mask = fuchsia_io::wire::WatchMask::kAdded | fuchsia_io::wire::WatchMask::kExisting;
+  const fidl::WireResult result = fidl::WireCall(dir)->Watch(watch_mask, 0, std::move(server));
+  if (!result.ok()) {
+    return zx::error(result.status());
+  }
+  const fidl::WireResponse response = result.value();
+  if (zx_status_t status = response.s; status != ZX_OK) {
+    return zx::error(status);
+  }
+
+  // Loop until our callback returns a value.
+  for (;;) {
+    zx_signals_t observed;
+    if (zx_status_t status = client.channel().wait_one(ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED,
+                                                       deadline, &observed);
+        status != ZX_OK) {
+      return zx::error(status);
+    }
+    if (!(observed & ZX_CHANNEL_READABLE)) {
+      return zx::error((observed & ZX_CHANNEL_PEER_CLOSED) ? ZX_ERR_PEER_CLOSED : ZX_ERR_IO);
+    }
+
+    uint8_t buf[fuchsia_io::wire::kMaxBuf];
+    uint32_t actual_len;
+    if (zx_status_t status =
+            client.channel().read(0, buf, nullptr, sizeof(buf), 0, &actual_len, nullptr);
+        status != ZX_OK) {
+      return zx::error(status);
+    }
+    cpp20::span<uint8_t> buf_span{buf, actual_len};
+    while (!buf_span.empty()) {
+      zx::result parsed_result = ParseEvent(buf_span);
+      if (parsed_result.is_error()) {
+        return parsed_result.take_error();
+      }
+      ParsedWatchEvent& parsed = parsed_result.value();
+      buf_span = buf_span.subspan(parsed.event_size());
+      if (parsed.event != fuchsia_io::wire::WatchEvent::kAdded &&
+          parsed.event != fuchsia_io::wire::WatchEvent::kExisting) {
+        continue;
+      }
+      if (std::optional should_return = callback(parsed.name); should_return.has_value()) {
+        return zx::ok();
+      }
+    }
+  }
+}
+
+zx::result<zx::channel> RecursiveWaitForFileHelper(
+    fidl::UnownedClientEnd<fuchsia_io::Directory> dir, std::string_view path, zx::time deadline) {
+  // Owns the intermediate subdirectory that `dir` borrows after the first path component.
+  fidl::ClientEnd<fuchsia_io::Directory> subdir;
+  for (;;) {
+    const size_t slash = path.find_first_of('/');
+    const std::string_view target = slash == std::string::npos ? path : path.substr(0, slash);
+
+    zx::result watch_result = WatchDirectoryForItemsUntil(
+        dir, deadline, [target](std::string_view name) -> std::optional<std::monostate> {
+          if (name == target) {
+            return std::monostate();
+          }
+          return std::nullopt;
+        });
+    if (watch_result.is_error()) {
+      return watch_result.take_error();
+    }
+
+    if (slash == std::string::npos) {
+      zx::channel client, server;
+      if (zx_status_t status = zx::channel::create(0, &client, &server); status != ZX_OK) {
+        return zx::error(status);
+      }
+      if (zx_status_t status = fdio_service_connect_at(
+              dir.channel()->get(), std::string(target).c_str(), server.release());
+          status != ZX_OK) {
+        return zx::error(status);
+      }
+      return zx::ok(std::move(client));
+    }
+
+    auto [client, server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+    if (zx_status_t status = fdio_open3_at(
+            dir.channel()->get(), std::string(target).c_str(),
+            uint64_t{fuchsia_io::wire::kPermReadable | fuchsia_io::wire::Flags::kProtocolDirectory},
+            server.TakeChannel().release());
+        status != ZX_OK) {
+      return zx::error(status);
+    }
+    subdir = std::move(client);
+    dir = subdir.borrow();
+    path = path.substr(slash + 1);
+  }
+}
+
+zx::result<zx::channel> RecursiveWaitForFile(fidl::UnownedClientEnd<fuchsia_io::Directory> dir,
+                                             std::string_view target, zx::duration timeout) {
+  if (target.length() > PATH_MAX - 1) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  return RecursiveWaitForFileHelper(dir, target, zx::deadline_after(timeout));
+}
+
 }  // namespace
+
+__EXPORT
+zx::result<zx::channel> RecursiveWaitForFile(fidl::UnownedClientEnd<fuchsia_io::Directory> dir,
+                                             const char* path, zx::duration timeout) {
+  std::string_view target{path};
+  return RecursiveWaitForFile(dir, target, timeout);
+}
 
 __EXPORT
 zx::result<zx::channel> RecursiveWaitForFile(const int dir_fd, const char* path,
                                              zx::duration timeout) {
-  std::string_view target{path};
-  return RecursiveWaitForFile(dir_fd, target, timeout);
+  fdio_t* const io = fdio_unsafe_fd_to_io(dir_fd);
+  if (io == nullptr) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  const auto release = fit::defer([io] { fdio_unsafe_release(io); });
+  const zx_handle_t channel = fdio_unsafe_borrow_channel(io);
+  if (channel == ZX_HANDLE_INVALID) {
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
+  }
+  return RecursiveWaitForFile(
+      fidl::UnownedClientEnd<fuchsia_io::Directory>(zx::unowned_channel(channel)), path, timeout);
 }
 
 __EXPORT
@@ -217,76 +273,28 @@ zx::result<zx::channel> RecursiveWaitForFile(const char* path, zx::duration time
   const std::string_view directory = target.substr(0, split_point);
   const std::string_view rest = target.substr(split_point);
 
-  zx::channel client, server;
-  if (zx_status_t status = zx::channel::create(0, &client, &server); status != ZX_OK) {
-    return zx::error(status);
-  }
-
+  auto [client, server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
   if (zx_status_t status = fdio_open3(
           std::string(directory).c_str(),
           uint64_t{fuchsia_io::wire::kPermReadable | fuchsia_io::wire::Flags::kProtocolDirectory},
-          server.release());
+          server.TakeChannel().release());
       status != ZX_OK) {
     return zx::error(status);
   }
 
-  int dir_fd;
-  if (zx_status_t status = fdio_fd_create(client.release(), &dir_fd); status != ZX_OK) {
-    return zx::error(status);
-  }
-  const auto close_dir = fit::defer([dir_fd]() { close(dir_fd); });
-  return RecursiveWaitForFile(dir_fd, rest, timeout);
+  return RecursiveWaitForFile(client, rest, timeout);
 }
 
 zx::result<> WatchDirectoryForItems(fidl::UnownedClientEnd<fuchsia_io::Directory> dir,
                                     ItemCallback callback) {
-  auto [client, server] = fidl::Endpoints<fuchsia_io::DirectoryWatcher>::Create();
-
-  auto watch_mask = fuchsia_io::wire::WatchMask::kAdded | fuchsia_io::wire::WatchMask::kExisting;
-  const fidl::WireResult result = fidl::WireCall(dir)->Watch(watch_mask, 0, std::move(server));
-  if (!result.ok()) {
-    return zx::error(result.status());
-  }
-  const fidl::WireResponse response = result.value();
-  if (zx_status_t status = response.s; status != ZX_OK) {
-    return zx::error(status);
-  }
-
-  // Loop until our callback returns an error.
-  for (;;) {
-    zx_signals_t observed;
-    if (zx_status_t status =
-            client.channel().wait_one(ZX_CHANNEL_READABLE, zx::time::infinite(), &observed);
-        status != ZX_OK) {
-      return zx::error(status);
-    }
-    if (!(observed & ZX_CHANNEL_READABLE)) {
-      return zx::error(ZX_ERR_IO);
-    }
-
-    uint8_t buf[fuchsia_io::wire::kMaxBuf];
-    uint32_t actual_len;
-    if (zx_status_t status =
-            client.channel().read(0, buf, nullptr, sizeof(buf), 0, &actual_len, nullptr);
-        status != ZX_OK) {
-      return zx::error(status);
-    }
-    cpp20::span<uint8_t> buf_span{buf, actual_len};
-    while (buf_span.size() != 0) {
-      zx::result parsed_result = ParseEvent(buf_span);
-      if (parsed_result.is_error()) {
-        return parsed_result.take_error();
-      }
-      ParsedWatchEvent& parsed = parsed_result.value();
-      buf_span = buf_span.subspan(parsed.event_size());
-      if (parsed.name == ".") {
-        continue;
-      }
-      if (std::optional should_return = callback(parsed.name); should_return.has_value()) {
-        return zx::ok();
-      }
-    }
-  }
+  return WatchDirectoryForItemsUntil(
+      dir, zx::time::infinite(),
+      [callback = std::move(callback)](std::string_view name) -> std::optional<std::monostate> {
+        if (name == ".") {
+          return std::nullopt;
+        }
+        return callback(name);
+      });
 }
 
 }  // namespace device_watcher

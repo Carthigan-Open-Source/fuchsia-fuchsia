@@ -40,18 +40,17 @@ class RuntimeTest : public gtest::TestLoopFixture {
     ASSERT_TRUE(node.is_ok());
 
     // TODO(https://fxbug.dev/377735979): Connect using a different mechanism.
-    fbl::unique_fd fd;
-    auto exposed = realm_->component().CloneExposedDir();
-    ASSERT_EQ(fdio_fd_create(exposed.TakeChannel().release(), fd.reset_and_get_address()), ZX_OK);
+    fidl::ClientEnd<fuchsia_io::Directory> exposed(
+        realm_->component().CloneExposedDir().TakeChannel());
     // Wait for parent device.
     zx::result parent_channel =
-        device_watcher::RecursiveWaitForFile(fd.get(), "dev-topological/sys/test/parent");
+        device_watcher::RecursiveWaitForFile(exposed, "dev-topological/sys/test/parent");
     ASSERT_EQ(parent_channel.status_value(), ZX_OK);
     parent_client = fidl::ClientEnd<TestDevice>(std::move(parent_channel.value()));
     ASSERT_TRUE(parent_client.is_valid());
     // Wait for child device.
     zx::result child_channel =
-        device_watcher::RecursiveWaitForFile(fd.get(), "dev-topological/sys/test/parent/child");
+        device_watcher::RecursiveWaitForFile(exposed, "dev-topological/sys/test/parent/child");
     ASSERT_EQ(child_channel.status_value(), ZX_OK);
     child_client = fidl::ClientEnd<TestDeviceChild>(std::move(child_channel.value()));
     ASSERT_TRUE(child_client.is_valid());
