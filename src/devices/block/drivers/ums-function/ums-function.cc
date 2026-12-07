@@ -24,7 +24,6 @@
 #include <zircon/types.h>
 
 #include <algorithm>
-#include <atomic>
 #include <optional>
 #include <vector>
 
@@ -157,19 +156,22 @@ void UmsFunction::SetInterface(SetInterfaceRequest& req, SetInterfaceCompleter::
 
 void UmsFunction::RequestQueue(usb::FidlRequest* req) {
   usb::EndpointClient<UmsFunction>* ep = nullptr;
+  int* pending_count = nullptr;
 
-  if (req == &cbw_req_.value()) {
+  if (req == &cbw_req_.value() || req == &data_out_req_.value()) {
     ep = &out_ep_;
+    pending_count = &out_ep_pending_;
   } else if (req == &csw_req_.value()) {
     ep = &in_ep_;
+    pending_count = &in_ep_pending_;
     csw_in_flight_ = true;
   } else if (req == &data_in_req_.value()) {
     ep = &in_ep_;
-  } else if (req == &data_out_req_.value()) {
-    ep = &out_ep_;
+    pending_count = &in_ep_pending_;
   }
 
-  atomic_fetch_add(&pending_request_count_, 1);
+  ZX_ASSERT(ep != nullptr);
+  (*pending_count)++;
   ZX_ASSERT(ep->QueueRequest(std::move(*req)).ok());
 }
 
@@ -179,14 +181,15 @@ void UmsFunction::InEpCallback(std::vector<fendpoint::Completion> completion) {
   ZX_ASSERT(completion[0].transfer_size().has_value());
   ZX_ASSERT(completion[0].request().has_value());
 
-  atomic_fetch_add(&pending_request_count_, -1);
+  ZX_ASSERT(in_ep_pending_ > 0);
+  in_ep_pending_--;
 
   // Identify if this is a CSW or Data IN completion by comparing the VMO ID.
   if (completion[0].request()->data()->at(0).buffer()->vmo_id().value() == csw_vmo_id_) {
     csw_req_.emplace(std::move(*completion[0].request()));
     csw_in_flight_ = false;
 
-    if (!csw_q_.empty()) {
+    if (active_ && !csw_q_.empty()) {
       QueueCsw(csw_q_.front(), false);
       csw_q_.pop();
     }
@@ -196,11 +199,7 @@ void UmsFunction::InEpCallback(std::vector<fendpoint::Completion> completion) {
     DataComplete(std::move(completion[0]));
   }
 
-  if (!active_ && pending_request_count_ == 0 && stop_completer_) {
-    dispatcher_.ShutdownAsync();
-    (*stop_completer_)(zx::ok());
-    stop_completer_.reset();
-  }
+  CheckStopComplete();
 }
 
 void UmsFunction::OutEpCallback(std::vector<fendpoint::Completion> completion) {
@@ -209,7 +208,8 @@ void UmsFunction::OutEpCallback(std::vector<fendpoint::Completion> completion) {
   ZX_ASSERT(completion[0].transfer_size().has_value());
   ZX_ASSERT(completion[0].request().has_value());
 
-  atomic_fetch_add(&pending_request_count_, -1);
+  ZX_ASSERT(out_ep_pending_ > 0);
+  out_ep_pending_--;
 
   // Identify if this is a CBW or Data OUT completion by comparing the VMO ID.
   if (completion[0].request()->data()->at(0).buffer()->vmo_id().value() == cbw_vmo_id_) {
@@ -220,11 +220,7 @@ void UmsFunction::OutEpCallback(std::vector<fendpoint::Completion> completion) {
     DataComplete(std::move(completion[0]));
   }
 
-  if (!active_ && pending_request_count_ == 0 && stop_completer_) {
-    dispatcher_.ShutdownAsync();
-    (*stop_completer_)(zx::ok());
-    stop_completer_.reset();
-  }
+  CheckStopComplete();
 }
 
 void UmsFunction::QueueData(usb::FidlRequest* req) {
@@ -635,7 +631,7 @@ void UmsFunction::HandleCbw(ums_cbw_t* cbw) {
 }
 
 void UmsFunction::CbwComplete(fendpoint::Completion completion) {
-  bool online = configured_ && active_.load();
+  bool online = configured_ && active_;
   if (!online) {
     fdf::error("UmsFunction: Not online, dropping CBW");
     return;
@@ -666,7 +662,7 @@ void UmsFunction::CbwComplete(fendpoint::Completion completion) {
 }
 
 void UmsFunction::DataComplete(fendpoint::Completion completion) {
-  bool online = configured_ && active_.load();
+  bool online = configured_ && active_;
   if (!online) {
     return;
   }
@@ -756,7 +752,40 @@ void UmsFunction::CswComplete(fendpoint::Completion completion) {
   }
 }
 
+UmsFunction::~UmsFunction() { UnmapStorage(); }
+
+void UmsFunction::UnmapStorage() {
+  if (storage_ != nullptr) {
+    zx_vmar_unmap(zx_vmar_root_self(), reinterpret_cast<uintptr_t>(storage_), kStorageSize);
+    storage_ = nullptr;
+  }
+}
+
+void UmsFunction::CheckStopComplete() {
+  if (active_ || in_ep_pending_ != 0 || out_ep_pending_ != 0 || !stop_completer_.has_value()) {
+    return;
+  }
+  in_ep_.SetOnUnbind(nullptr);
+  out_ep_.SetOnUnbind(nullptr);
+  if (in_ep_.client().is_valid()) {
+    in_ep_.Close();
+  }
+  if (out_ep_.client().is_valid()) {
+    out_ep_.Close();
+  }
+  UnmapStorage();
+  if (std::optional completer = std::exchange(stop_completer_, std::nullopt);
+      completer.has_value()) {
+    (*completer)(zx::ok());
+  }
+}
+
 void UmsFunction::Stop(fdf::StopCompleter completer) {
+  active_ = false;
+  bindings_.RemoveAll();
+  csw_q_ = {};
+  stop_completer_.emplace(std::move(completer));
+
   zx::result cancel = CancelAll(in_ep_);
   if (cancel.is_error()) {
     fdf::error("Error canceling existing in-type requests: {}", cancel);
@@ -767,19 +796,7 @@ void UmsFunction::Stop(fdf::StopCompleter completer) {
     fdf::error("Error canceling existing out-type requests: {}", cancel);
   }
 
-  active_ = false;
-
-  if (storage_) {
-    zx_vmar_unmap(zx_vmar_root_self(), (uintptr_t)storage_, kStorageSize);
-    storage_ = nullptr;
-  }
-
-  if (pending_request_count_ == 0) {
-    dispatcher_.ShutdownAsync();
-    completer(zx::ok());
-  } else {
-    stop_completer_.emplace(std::move(completer));
-  }
+  CheckStopComplete();
 }
 zx::vmo UmsFunction::vmo_ = zx::vmo();
 
@@ -789,10 +806,9 @@ zx::result<> UmsFunction::Start(fdf::DriverContext context) {
     return zx::error(status);
   }
 
-  ffdf::DevfsAddArgs devfs_args{};
   std::vector<ffdf::Offer> offers{};
 
-  zx::result start = AddChild(name(), devfs_args, {}, offers);
+  zx::result start = AddChild(name(), {}, offers);
   if (start.is_error()) {
     fdf::error("AddChild(): {}", start);
     return start.take_error();
@@ -812,7 +828,8 @@ zx_status_t UmsFunction::Init(fdf::DriverContext& context) {
 
   data_state_ = DATA_STATE_NONE;
   active_ = true;
-  pending_request_count_ = 0;
+  in_ep_pending_ = 0;
+  out_ep_pending_ = 0;
 
   // Server-end consumed by AllocResources(), client-end consumed by ep client Init().
   auto [in_client, in_server] = fidl::Endpoints<fendpoint::Endpoint>::Create();
@@ -849,26 +866,25 @@ zx_status_t UmsFunction::Init(fdf::DriverContext& context) {
   config_.in_ep.b_endpoint_address = alloc.value().endpoint_addrs()[0];
   config_.out_ep.b_endpoint_address = alloc.value().endpoint_addrs()[1];
 
-  auto dispatcher = fdf::SynchronizedDispatcher::Create(
-      fdf::SynchronizedDispatcher::Options::kAllowSyncCalls, "ums-fidl-dispatcher",
-      [](fdf_dispatcher_t*) {}, "");
-  if (dispatcher.is_error()) {
-    fdf::error("Failed to create dispatcher: {}", dispatcher.status_string());
-    return dispatcher.error_value();
-  }
-  dispatcher_ = std::move(*dispatcher);
-
-  zx_status_t status = in_ep_.Init(std::move(in_client), dispatcher_.async_dispatcher());
+  zx_status_t status = in_ep_.Init(std::move(in_client), dispatcher());
   if (status != ZX_OK) {
     fdf::error("Failed to init IN endpoint: {}", zx_status_get_string(status));
     return status;
   }
+  in_ep_.SetOnUnbind([this] {
+    in_ep_pending_ = 0;
+    CheckStopComplete();
+  });
 
-  status = out_ep_.Init(std::move(out_client), dispatcher_.async_dispatcher());
+  status = out_ep_.Init(std::move(out_client), dispatcher());
   if (status != ZX_OK) {
     fdf::error("Failed to init OUT endpoint: {}", zx_status_get_string(status));
     return status;
   }
+  out_ep_.SetOnUnbind([this] {
+    out_ep_pending_ = 0;
+    CheckStopComplete();
+  });
 
   size_t actual = out_ep_.AddRequests(1, kBulkMaxPacket, frequest::Buffer::Tag::kVmoId);
   if (actual != 1) {

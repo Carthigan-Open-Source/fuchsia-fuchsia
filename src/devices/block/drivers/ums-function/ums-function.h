@@ -13,7 +13,6 @@
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/zx/result.h>
 
-#include <atomic>
 #include <format>
 #include <optional>
 #include <queue>
@@ -39,7 +38,7 @@ class UmsFunction : public fdf::DriverBase2,
   static constexpr uint16_t kBulkMaxPacket = 512;
 
   explicit UmsFunction() : fdf::DriverBase2(kDriverName) {}
-  ~UmsFunction() = default;
+  ~UmsFunction() override;
 
   zx::result<> Start(fdf::DriverContext context) override;
   void Stop(fdf::StopCompleter completer) override;
@@ -99,6 +98,8 @@ class UmsFunction : public fdf::DriverBase2,
   void CbwComplete(fuchsia_hardware_usb_endpoint::Completion completion);
   void CswComplete(fuchsia_hardware_usb_endpoint::Completion completion);
   void DataComplete(fuchsia_hardware_usb_endpoint::Completion completion);
+  void CheckStopComplete();
+  void UnmapStorage();
 
   bool IsInData() const {
     return current_cbw_.bmCBWFlags & fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn);
@@ -128,49 +129,44 @@ class UmsFunction : public fdf::DriverBase2,
   usb::EndpointClient<UmsFunction> out_ep_{usb::EndpointType::BULK, this,
                                            std::mem_fn(&UmsFunction::OutEpCallback)};
 
-  fdf::SynchronizedDispatcher dispatcher_;
-
   struct Config {
     usb_interface_info_descriptor_t intf;
     usb_endpoint_info_descriptor_t out_ep;
     usb_endpoint_info_descriptor_t in_ep;
   };
   static inline Config config_ = {
-      .intf =
-          {
-              .b_length = sizeof(usb_interface_info_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-              //      .b_interface_number set later
-              .b_alternate_setting = 0,
-              .b_num_endpoints = 2,
-              .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kMsc),
-              .b_interface_sub_class = fidl::ToUnderlying(fdescriptor::MscSubclass::kScsi),
-              .b_interface_protocol = fidl::ToUnderlying(fdescriptor::MscProtocol::kBulkOnly),
-              .i_interface = 0,
-          },
-      .out_ep =
-          {
-              .b_length = sizeof(usb_endpoint_info_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              //      .b_endpoint_address set later
-              .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-              .w_max_packet_size = htole16(UmsFunction::kBulkMaxPacket),
-              .b_interval = 0,
-          },
-      .in_ep =
-          {
-              .b_length = sizeof(usb_endpoint_info_descriptor_t),
-              .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-              //      .b_endpoint_address set later
-              .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-              .w_max_packet_size = htole16(UmsFunction::kBulkMaxPacket),
-              .b_interval = 0,
-          },
+      .intf = {
+          .b_length = sizeof(usb_interface_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          //      .b_interface_number set later
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 2,
+          .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kMsc),
+          .b_interface_sub_class = fidl::ToUnderlying(fdescriptor::MscSubclass::kScsi),
+          .b_interface_protocol = fidl::ToUnderlying(fdescriptor::MscProtocol::kBulkOnly),
+          .i_interface = 0,
+      },
+      .out_ep = {
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          //      .b_endpoint_address set later
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = htole16(UmsFunction::kBulkMaxPacket),
+          .b_interval = 0,
+      },
+      .in_ep = {
+          .b_length = sizeof(usb_endpoint_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          //      .b_endpoint_address set later
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = htole16(UmsFunction::kBulkMaxPacket),
+          .b_interval = 0,
+      },
   };
 
   // vmo for backing storage
   static zx::vmo vmo_;
-  void* storage_;
+  void* storage_ = nullptr;
 
   // command we are currently handling
   ums_cbw_t current_cbw_ = {};
@@ -178,13 +174,14 @@ class UmsFunction : public fdf::DriverBase2,
   size_t data_length_ = 0;
 
   // state for data transfers
-  DataState data_state_;
+  DataState data_state_ = DATA_STATE_NONE;
   // state for reads and writes
   zx_off_t data_offset_ = 0;
   size_t data_remaining_ = 0;
 
-  std::atomic_bool active_;
-  std::atomic_int pending_request_count_ = 0;
+  bool active_ = false;
+  int in_ep_pending_ = 0;
+  int out_ep_pending_ = 0;
   std::optional<fdf::StopCompleter> stop_completer_;
 };
 

@@ -38,17 +38,14 @@ driver_bind_rules("usb_ums_bind") {
   deps = [ "//src/devices/bind/fuchsia.usb" ]
 }
 
-fuchsia_cc_driver("ums-function-driver") {
-  sources = [
-    "ums-function.cc",
-    "ums-function.h",
-  ]
+source_set("ums-function-common") {
+  sources = [ "ums-function.cc" ]
+  public = [ "ums-function.h" ]
   configs += [
     "//build/config:all_source",
     "//build/config/fuchsia:enable_zircon_asserts",
   ]
-  output_name = "ums-function"
-  deps = [
+  public_deps = [
     "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
@@ -65,6 +62,36 @@ fuchsia_cc_driver("ums-function-driver") {
     "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
     "//zircon/system/ulib/zx",
   ]
+}
+
+fuchsia_cc_driver("ums-function-driver") {
+  output_name = "ums-function"
+  deps = [ ":ums-function-common" ]
+}
+
+cc_test_executable("ums-function-test-bin") {
+  sources = [ "ums-function-test.cc" ]
+  deps = [
+    ":ums-function-common",
+    "//sdk/lib/driver/testing/cpp",
+    "//src/devices/usb/lib/usb-endpoint:fake-usb-endpoint-server",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/lib/testing/predicates",
+    "//zircon/system/ulib/sync:sync-cpp",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+fuchsia_unittest_package("ums-function-test") {
+  package_name = "ums-function-test-gn"
+  component_name = "ums-function-test"
+  deps = [ ":ums-function-test-bin" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }
 
 fuchsia_driver_component("ums-function") {

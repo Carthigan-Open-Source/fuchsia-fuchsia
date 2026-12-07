@@ -3,10 +3,13 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
 load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
 load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
 load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -26,17 +29,14 @@ driver_bind_bytecode(
     ],
 )
 
-cc_driver(
-    name = "ums-function-driver",
-    srcs = [
-        "ums-function.cc",
-        "ums-function.h",
-    ],
+fx_cc_library(
+    name = "ums-function-common",
+    srcs = ["ums-function.cc"],
+    hdrs = ["ums-function.h"],
     build_flags = [
         "//build/config:all_source",
         "//build/config/fuchsia:enable_zircon_asserts",
     ],
-    output_name = "ums-function",
     deps = [
         "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
         "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
@@ -56,6 +56,33 @@ cc_driver(
         "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
         "//zircon/system/ulib/zx",
     ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "ums-function-driver",
+    output_name = "ums-function",
+    deps = [":ums-function-common"],
+)
+
+fx_cc_test_binary(
+    name = "ums-function-test-bin",
+    srcs = ["ums-function-test.cc"],
+    tags = ["manual"],
+    deps = [
+        ":ums-function-common",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/usb/lib/usb-endpoint:fake-usb-endpoint-server",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
+)
+
+fx_unittest_package(
+    name = "ums-function-test",
+    max_log_severity = "ERROR",
+    unit_tests = [":ums-function-test-bin"],
 )
 
 driver_component(
