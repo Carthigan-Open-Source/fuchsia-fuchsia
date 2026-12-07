@@ -160,7 +160,7 @@ impl<DirectoryType: MutableDirectory> MutableConnection<DirectoryType> {
 
     async fn handle_unlink(&self, name: String, options: fio::UnlinkOptions) -> Result<(), Status> {
         if !self.base.options.rights.contains(fio::Rights::MODIFY_DIRECTORY) {
-            return Err(Status::BAD_HANDLE);
+            return Err(Status::ACCESS_DENIED);
         }
 
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {

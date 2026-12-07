@@ -353,7 +353,7 @@ void DirectoryConnection::Unlink(UnlinkRequestView request, UnlinkCompleter::Syn
   // TODO(https://fxbug.dev/346585458): This operation should require ENUMERATE and MODIFY_DIRECTORY
   // rights, instead of WRITE_BYTES.
   if (!(rights() & fuchsia_io::Rights::kWriteBytes)) {
-    completer.ReplyError(ZX_ERR_BAD_HANDLE);
+    completer.ReplyError(ZX_ERR_ACCESS_DENIED);
     return;
   }
   std::string_view name_str(request->name.data(), request->name.size());

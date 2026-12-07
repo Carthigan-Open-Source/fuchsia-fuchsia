@@ -72,7 +72,7 @@ async fn unlink_file_with_insufficient_rights() {
                 .await
                 .expect("unlink fidl failed")
                 .expect_err("unlink succeeded"),
-            zx::sys::ZX_ERR_BAD_HANDLE
+            zx::sys::ZX_ERR_ACCESS_DENIED
         );
 
         // Check file still exists.
@@ -115,7 +115,7 @@ async fn unlink_directory_with_insufficient_rights() {
                 .await
                 .expect("unlink fidl failed")
                 .expect_err("unlink succeeded"),
-            zx::sys::ZX_ERR_BAD_HANDLE
+            zx::sys::ZX_ERR_ACCESS_DENIED
         );
     }
 }
