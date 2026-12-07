@@ -4468,6 +4468,13 @@ impl MemoryManager {
         Ok(())
     }
 
+    /// Returns the number of private populated anonymous bytes (both uncompressed and compressed,
+    /// excluding pages shared across copy-on-write snapshot clones) via a single `ZX_INFO_VMO`
+    /// query on the backing private anonymous VMO.
+    pub fn populated_private_anonymous_bytes(&self) -> Result<u64, Errno> {
+        self.mapping_context.private_anonymous.populated_private_bytes()
+    }
+
     pub fn summarize(&self, summary: &mut crate::mm::MappingSummary) {
         let state = self.state.read();
         for (_, mapping) in state.mappings.iter() {
