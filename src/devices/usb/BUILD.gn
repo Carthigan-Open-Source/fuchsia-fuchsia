@@ -16,7 +16,6 @@ group("drivers") {
     "drivers/usb-zero-function",
     "drivers/xhci",
     "testing/usb-function-fidl-test/fake-usb-peripheral",
-    "tests/usb-hci-test:driver",
   ]
   if (target_cpu == "arm64") {
     deps += [ "drivers/aml-usb-phy:bazel_package" ]

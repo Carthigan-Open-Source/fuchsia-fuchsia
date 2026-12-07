@@ -181,7 +181,6 @@ DEPRECATED_LEGACY_DFV1_PACKAGES = [
     "//src/devices/usb/drivers/xhci",
     "//src/devices/usb/lib/usb-endpoint",
     "//src/devices/usb/lib/usb/tests",
-    "//src/devices/usb/tests/usb-hci-test",
     "//src/diagnostics/validator/logs/ddk/log-test-driver",
     "//src/firmware/drivers/usb-fastboot-function",
     "//src/graphics/drivers/aml-gpu",

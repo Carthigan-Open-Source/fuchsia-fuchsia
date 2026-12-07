@@ -153,7 +153,6 @@ inline constexpr std::string_view kCreateThreadSymbolsDriversAllowlist[] = {
     "#meta/usb-bus.cm",
     "#meta/usb-cdc-ecm.cm",
     "#meta/usb-cdc-function.cm",
-    "#meta/usb-hci-test-driver.cm",
     "#meta/usb-hid.cm",
     "#meta/usb-hub.cm",
     "#meta/usb-peripheral.cm",
