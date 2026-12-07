@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 
 use crate::eval::{
     ClosedReader, ClosedWriter, EXIT_FAILURE, EXIT_SUCCESS, EvalOutcome, ExecutionContext,
@@ -201,8 +201,8 @@ fn with_io(
         Some(f) => f,
         None => &mut default_in,
     };
-    let mut stdout_ref = ctx.stdout();
-    let out_file: &mut dyn Write = match &mut stdout_ref {
+    let mut stdout_buf = ctx.stdout().map(BufWriter::new);
+    let out_file: &mut dyn Write = match &mut stdout_buf {
         Some(f) => f,
         None => &mut default_out,
     };
@@ -211,7 +211,9 @@ fn with_io(
         Some(f) => f,
         None => &mut default_err,
     };
-    Ok(EvalOutcome::Code(f(args, state, in_file, out_file, err_file)))
+    let code = f(args, state, in_file, out_file, err_file);
+    let _ = out_file.flush();
+    Ok(EvalOutcome::Code(code))
 }
 
 /// Executes an internal shell builtin command with the provided argument list and execution
