@@ -94,7 +94,6 @@ class NinjaOutputsBase(object):
     def load_from_file(self, input_path: Path) -> bool:
         """Load the database saved to a file through a previous save_to_file() call."""
         raise NotImplementedError
-        return False
 
     def save_to_file(self, output_path: Path) -> None:
         """Save database to a given file."""

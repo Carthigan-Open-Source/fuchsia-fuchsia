@@ -89,7 +89,6 @@ class ScriptCommandBase(object):
     def run(self, args: argparse.Namespace) -> int:
         """Run the command. Derived classes *must* override this method."""
         raise NotImplementedError
-        return 0
 
 
 class ScriptCommandList(object):
