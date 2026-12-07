@@ -38,6 +38,9 @@ rustc_binary(
         "src/main.rs",
     ],
     binary_name = "usb-policy",
+    # Match GN's implicit crate_name derived from output_name = "usb-policy";
+    # skip in bazel2gn because bazel2gn maps both binary_name and crate_name to GN output_name.
+    crate_name = "usb_policy",  # @bazel2gn:skip
     edition = "2024",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     deps = [
@@ -105,6 +108,12 @@ fx_component(
     compiled_manifest = ":usb-policy-manifest",
     visibility = ["//vendor/google:__subpackages__"],
     deps = [":bin_packaged"],
+)
+
+fx_package(
+    name = "usb-policy",
+    components = [":service"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(

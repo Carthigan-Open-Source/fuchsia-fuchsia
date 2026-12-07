@@ -2,14 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
-# Kept in GN because `:bin` transitively links `rustc_dylib`
-# `//src/storage/lib/vfs/rust:vfs_dylib` via `//src/lib/fuchsia-component`.
-# `//bundles/assembly/bazel_inputs/src/devices/usb/usb-policy` and
-# `//src/devices/usb:packages` consume this package.
-fuchsia_package("usb-policy") {
-  deps = [ ":service" ]
+# Bridged in GN because `//src/devices/usb:packages` still consumes this
+# package.
+bazel_fuchsia_package("usb-policy") {
+  bazel_config = "fuchsia_platform"
 }
 
 group("tests") {

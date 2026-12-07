@@ -398,7 +398,7 @@ assembly_input_bundle(
         "utility::userdebug",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/devices/usb/usb-policy",
+        "//src/devices/usb/usb-policy",
         "//bundles/assembly/bazel_inputs/src/devices/usb/bin/usb-cli",
     ],
     core_shards = [

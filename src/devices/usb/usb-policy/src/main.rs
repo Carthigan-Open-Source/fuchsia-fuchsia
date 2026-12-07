@@ -4825,6 +4825,7 @@ mod tests {
 
         let (watcher_proxy, mut watcher_stream) =
             create_proxy_and_stream::<fpolicy::RoleWatcherMarker>();
+        #[allow(clippy::redundant_clone, reason = "Keep RAII PolicyInspect alive after task exit")]
         let mut monitor_task =
             fasync::Task::local(monitor_role_watcher(watcher_proxy, policy_inspect.clone()));
 
@@ -4934,6 +4935,7 @@ mod tests {
         let (svc1, mut rx1, _svc1_task) = make_role_service("inst1")?;
         let (svc2, mut rx2, _svc2_task) = make_role_service("inst2")?;
 
+        #[allow(clippy::redundant_clone, reason = "Keep RAII PolicyInspect alive after task drop")]
         let inspect_clone = policy_inspect.clone();
         let mut discovery_task = fasync::Task::local(async move {
             monitor_role_instance_stream(instance_rx, idle_rx, &inspect_clone).await
