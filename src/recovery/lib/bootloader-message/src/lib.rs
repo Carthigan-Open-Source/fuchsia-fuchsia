@@ -4,30 +4,10 @@
 
 use anyhow::{Error, anyhow};
 use bstr::ByteSlice as _;
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+use zerocopy::FromZeros as _;
 
-// See bootable/recovery/bootloader_message for the canonical format.
-#[repr(C)]
-#[derive(Copy, Clone, KnownLayout, FromBytes, IntoBytes, Immutable)]
-pub struct BootloaderMessageRaw {
-    command: [u8; 32],
-    status: [u8; 32],
-    recovery: [u8; 768],
-    _stage: [u8; 32],
-    _reserved: [u8; 1184],
-}
-
-impl Default for BootloaderMessageRaw {
-    fn default() -> Self {
-        Self {
-            command: [0; _],
-            status: [0; _],
-            recovery: [0; _],
-            _stage: [0; _],
-            _reserved: [0; _],
-        }
-    }
-}
+/// Raw on-disk bootloader message.
+pub use android_bootloader_message::android_bootloader_message_t as BootloaderMessageRaw;
 
 const REASON_PREFIX: &str = "--reason=";
 
@@ -92,7 +72,7 @@ impl TryFrom<BootloaderMessage> for BootloaderMessageRaw {
     type Error = Error;
 
     fn try_from(message: BootloaderMessage) -> Result<Self, Error> {
-        let mut raw = BootloaderMessageRaw::default();
+        let mut raw = BootloaderMessageRaw::new_zeroed();
 
         let BootloaderMessage { command, status, recovery } = message;
 

@@ -9,7 +9,7 @@ use anyhow::{Context as _, Error, anyhow};
 use block_client::{BlockClient as _, RemoteBlockClient};
 use bootloader_message::{BootloaderMessage, BootloaderMessageRaw};
 use fidl_fuchsia_storage_block::BlockMarker;
-use zerocopy::{FromBytes, IntoBytes};
+use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
 /// High level interface to operate on the bootloader message.
 pub struct BootloaderMessageStore {
@@ -55,7 +55,7 @@ impl BootloaderMessageStore {
     }
 
     pub async fn clear(&self) -> Result<(), Error> {
-        self.write_raw(&BootloaderMessageRaw::default()).await
+        self.write_raw(&BootloaderMessageRaw::new_zeroed()).await
     }
 
     // TODO(https://fxbug.dev/450627605): Remove when this is used.
@@ -88,7 +88,7 @@ mod tests {
         let cleared_msg = store.read().await.unwrap();
         assert_eq!(
             BootloaderMessageRaw::try_from(cleared_msg).unwrap().as_bytes(),
-            BootloaderMessageRaw::default().as_bytes()
+            BootloaderMessageRaw::new_zeroed().as_bytes()
         );
     }
 
@@ -109,7 +109,7 @@ mod tests {
         let cleared_msg = store.read().await.unwrap();
         assert_eq!(
             BootloaderMessageRaw::try_from(cleared_msg).unwrap().as_bytes(),
-            BootloaderMessageRaw::default().as_bytes()
+            BootloaderMessageRaw::new_zeroed().as_bytes()
         );
 
         let mut block = vec![0u8; 4096];
