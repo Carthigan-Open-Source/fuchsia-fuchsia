@@ -1059,29 +1059,11 @@ func TestPerfShards(t *testing.T) {
 	otherTest := hostTestSpec("other_test")
 	testSpecs := []build.TestSpec{perfTest, otherTest}
 
-	disabled := &proto.Params{DisableSeparatePerfShards: true}
-
 	// The name of the shard that the non-perf test is put in.
 	shardName := run(t, testCase{testSpecs: testSpecs})[otherTest.Name].Shard
 	perfShardName := testsharder.PerfShardPrefix + shardName
 
-	t.Run("disable_separate_perf_shards", func(t *testing.T) {
-		// Both tests are put in the same shard.
-		got := run(t, testCase{
-			params:    disabled,
-			testSpecs: testSpecs,
-			modifiers: []testsharder.TestModifier{defaultModifier},
-		})
-		want := map[string]testInfo{
-			perfTest.Name:  {Shard: shardName, Runs: 3},
-			otherTest.Name: {Shard: shardName, Runs: 3},
-		}
-		if diff := cmp.Diff(got, want); diff != "" {
-			t.Errorf("mismatch (-got +want):\n%s", diff)
-		}
-	})
-
-	t.Run("separate perf shards by default", func(t *testing.T) {
+	t.Run("separate perf shards", func(t *testing.T) {
 		got := run(t, testCase{
 			testSpecs: testSpecs,
 			modifiers: []testsharder.TestModifier{defaultModifier},
@@ -1128,15 +1110,6 @@ func TestPerfShards(t *testing.T) {
 		}
 		if diff := cmp.Diff(run(t, tc), want); diff != "" {
 			t.Errorf("mismatch (-got +want):\n%s", diff)
-		}
-		// With disable_separate_perf_shards, this test goes in an "affected:" shard.
-		tc.params = disabled
-		want = map[string]testInfo{
-			perfTest.Name:  {Shard: testsharder.AffectedShardPrefix + shardName, Runs: 1},
-			otherTest.Name: {Shard: shardName, Runs: 1},
-		}
-		if diff := cmp.Diff(run(t, tc), want); diff != "" {
-			t.Errorf("with disable_separate_perf_shards: mismatch (-got +want):\n%s", diff)
 		}
 	})
 
