@@ -968,14 +968,8 @@ TEST_F(BpfMapTest, FreezeMap) {
 
 TEST_F(BpfMapTest, FreezeMmapInteraction) {
   // Create a mappable array map.
-  bpf_attr attr = {
-      .map_type = BPF_MAP_TYPE_ARRAY,
-      .key_size = sizeof(int),
-      .value_size = static_cast<uint32_t>(getpagesize()),
-      .max_entries = 1,
-      .map_flags = BPF_F_MMAPABLE,
-  };
-  fbl::unique_fd mappable_map_fd(SAFE_SYSCALL_SKIP_ON_EPERM(bpf(BPF_MAP_CREATE, &attr)));
+  fbl::unique_fd mappable_map_fd = CreateMap(
+      BPF_MAP_TYPE_ARRAY, sizeof(int), static_cast<uint32_t>(getpagesize()), 1, BPF_F_MMAPABLE);
   ASSERT_TRUE(mappable_map_fd.is_valid());
 
   // 1. Mmap the map, then try to freeze it. Should fail with EBUSY.
@@ -983,13 +977,14 @@ TEST_F(BpfMapTest, FreezeMmapInteraction) {
     auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
         nullptr, getpagesize(), PROT_READ | PROT_WRITE, MAP_SHARED, mappable_map_fd.get(), 0));
 
-    attr = {.map_fd = static_cast<unsigned>(mappable_map_fd.get())};
-    EXPECT_EQ(bpf(BPF_MAP_FREEZE, &attr), -1);
-    EXPECT_EQ(errno, EBUSY);
+    EXPECT_THAT(MapFreeze(mappable_map_fd.get()), SyscallFailsWithErrno(EBUSY));
   }
 
   // 2. Now that it is unmapped, freezing should succeed.
-  EXPECT_EQ(bpf(BPF_MAP_FREEZE, &attr), 0) << strerror(errno);
+  EXPECT_THAT(MapFreeze(mappable_map_fd.get()), SyscallSucceeds());
+
+  // Freezing an already-frozen map should fail with EPERM.
+  EXPECT_THAT(MapFreeze(mappable_map_fd.get()), SyscallFailsWithErrno(EPERM));
 
   // 3. Try to mmap the frozen map. Should fail with EPERM.
   auto mmap_rw_result = test_helper::ScopedMMap::MMap(

@@ -7,11 +7,11 @@
 
 use crate::bpf::attachments::{BpfAttachAttr, bpf_prog_attach, bpf_prog_detach};
 use crate::bpf::check_cap_or_sys_admin;
-use crate::bpf::fs::{BpfFsDir, BpfHandle, get_bpf_object, resolve_pinned_bpf_object};
+use crate::bpf::fs::{BpfFsDir, BpfHandle, get_bpf_map, get_bpf_object, resolve_pinned_bpf_object};
 use crate::bpf::map::{self, BpfMap, BpfMapHandle};
 use crate::bpf::program::{Program, ProgramInfo, bpf_prog_run};
 use crate::mm::{MemoryAccessor, MemoryAccessorExt};
-use crate::security;
+use crate::security::{self, PermissionFlags};
 use crate::task::CurrentTask;
 use crate::vfs::socket::{Socket, ZxioBackedSocket};
 use crate::vfs::{Anon, FdFlags, FdNumber, LookupContext, OutputBuffer, UserBuffersOutputBuffer};
@@ -43,7 +43,8 @@ use starnix_uapi::{
     bpf_cmd_BPF_PROG_LOAD, bpf_cmd_BPF_PROG_QUERY, bpf_cmd_BPF_PROG_RUN,
     bpf_cmd_BPF_RAW_TRACEPOINT_OPEN, bpf_cmd_BPF_TASK_FD_QUERY, bpf_cmd_BPF_TOKEN_CREATE,
     bpf_map_info, bpf_map_type_BPF_MAP_TYPE_DEVMAP, bpf_map_type_BPF_MAP_TYPE_DEVMAP_HASH,
-    bpf_map_type_BPF_MAP_TYPE_SK_STORAGE, bpf_prog_info, errno, error,
+    bpf_map_type_BPF_MAP_TYPE_RINGBUF, bpf_map_type_BPF_MAP_TYPE_SK_STORAGE, bpf_prog_info, errno,
+    error,
 };
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -75,7 +76,18 @@ fn read_attr<Attr: FromBytes>(
     current_task.read_object_partial(UserRef::new(attr_addr), attr_size)
 }
 
-fn reopen_bpf_fd(
+/// Converts BPF FD access-mode flags (`BPF_F_RDONLY` / `BPF_F_WRONLY`) into `OpenFlags`,
+/// rejecting any other bits with `EINVAL`.
+fn open_flags_from_bpf_flags(file_flags: u32) -> Result<OpenFlags, Errno> {
+    match file_flags {
+        BPF_F_RDONLY => Ok(OpenFlags::RDONLY),
+        BPF_F_WRONLY => Ok(OpenFlags::WRONLY),
+        0 => Ok(OpenFlags::RDWR),
+        _ => error!(EINVAL),
+    }
+}
+
+fn create_bpf_fd(
     current_task: &CurrentTask,
     handle: BpfHandle,
     open_flags: OpenFlags,
@@ -95,19 +107,11 @@ fn reopen_bpf_fd(
 fn install_bpf_fd(
     current_task: &CurrentTask,
     obj: impl Into<BpfHandle>,
+    open_flags: OpenFlags,
 ) -> Result<SyscallResult, Errno> {
     let handle: BpfHandle = obj.into();
-    handle.security_check_open_fd(current_task, None)?;
-    let name = handle.type_name();
-
-    // All BPF FDs have the CLOEXEC flag turned on by default.
-    let file = Anon::new_private_file(
-        current_task,
-        Box::new(handle),
-        OpenFlags::RDWR | OpenFlags::CLOEXEC,
-        name,
-    );
-    Ok(current_task.add_file(file, FdFlags::CLOEXEC)?.into())
+    handle.security_check_open_fd(current_task, PermissionFlags::from(open_flags))?;
+    create_bpf_fd(current_task, handle, open_flags)
 }
 
 #[derive(Debug, Clone)]
@@ -170,8 +174,19 @@ pub fn sys_bpf(
             security::check_bpf_access(current_task, cmd, &map_attr, attr_size)?;
 
             let map_type = map_attr.map_type;
-            let mut flags =
+            let raw_flags =
                 MapFlags::from_bits(map_attr.map_flags).ok_or_else(|| errno!(EINVAL))?;
+            let open_flags = open_flags_from_bpf_flags(
+                (raw_flags & (MapFlags::SyscallReadOnly | MapFlags::SyscallWriteOnly)).bits(),
+            )?;
+            if open_flags != OpenFlags::RDWR
+                && (map_type == bpf_map_type_BPF_MAP_TYPE_RINGBUF
+                    || map_type == bpf_map_type_BPF_MAP_TYPE_SK_STORAGE)
+            {
+                return error!(EINVAL);
+            }
+            let mut flags =
+                raw_flags.difference(MapFlags::SyscallReadOnly | MapFlags::SyscallWriteOnly);
             // To quote
             // https://cs.android.com/android/platform/superproject/+/master:system/bpf/libbpf_android/Loader.cpp;l=670;drc=28e295395471b33e662b7116378d15f1e88f0864
             // "DEVMAPs are readonly from the bpf program side's point of view, as such the kernel
@@ -193,7 +208,7 @@ pub fn sys_bpf(
             let name = validate_bpf_name(map_attr.map_name.as_bytes())?;
             let map =
                 BpfMap::new(current_task, schema, name, security::bpf_map_alloc(current_task))?;
-            install_bpf_fd(current_task, map)
+            install_bpf_fd(current_task, map, open_flags)
         }
 
         bpf_cmd_BPF_MAP_LOOKUP_ELEM => {
@@ -201,14 +216,9 @@ pub fn sys_bpf(
             log_trace!("BPF_MAP_LOOKUP_ELEM");
             security::check_bpf_access(current_task, cmd, &elem_attr, attr_size)?;
             let map_fd = FdNumber::from_raw(elem_attr.map_fd as i32);
-            let map = get_bpf_object(current_task, map_fd)?;
-            let map = map.as_map()?;
+            let map = get_bpf_map(current_task, map_fd, PermissionFlags::READ)?;
 
-            if map.schema().flags.contains(MapFlags::SyscallWriteOnly) {
-                return error!(EPERM);
-            }
-
-            let key = read_map_key(current_task, UserAddress::from(elem_attr.key), map)?;
+            let key = read_map_key(current_task, UserAddress::from(elem_attr.key), &map)?;
 
             // SAFETY: this union object was created with FromBytes so it's safe to access any
             // variant because all variants must be valid with all bit patterns.
@@ -230,18 +240,17 @@ pub fn sys_bpf(
             log_trace!("BPF_MAP_UPDATE_ELEM");
             security::check_bpf_access(current_task, cmd, &elem_attr, attr_size)?;
             let map_fd = FdNumber::from_raw(elem_attr.map_fd as i32);
-            let map = get_bpf_object(current_task, map_fd)?;
-            let map = map.as_map()?;
+            let map = get_bpf_map(current_task, map_fd, PermissionFlags::WRITE)?;
 
             // Get the frozen state and keep the lock to prevent a race.
             let frozen = map.frozen();
 
-            if *frozen || map.schema().flags.contains(MapFlags::SyscallReadOnly) {
+            if *frozen {
                 return error!(EPERM);
             }
 
             let flags = elem_attr.flags;
-            let key = read_map_key(current_task, UserAddress::from(elem_attr.key), map)?;
+            let key = read_map_key(current_task, UserAddress::from(elem_attr.key), &map)?;
 
             // SAFETY: this union object was created with FromBytes so it's safe to access any
             // variant because all variants must be valid with all bit patterns.
@@ -263,17 +272,16 @@ pub fn sys_bpf(
             log_trace!("BPF_MAP_DELETE_ELEM");
             security::check_bpf_access(current_task, cmd, &elem_attr, attr_size)?;
             let map_fd = FdNumber::from_raw(elem_attr.map_fd as i32);
-            let map = get_bpf_object(current_task, map_fd)?;
-            let map = map.as_map()?;
+            let map = get_bpf_map(current_task, map_fd, PermissionFlags::WRITE)?;
 
             // Get the frozen state and keep the lock to prevent a race.
             let frozen = map.frozen();
 
-            if *frozen || map.schema().flags.contains(MapFlags::SyscallReadOnly) {
+            if *frozen {
                 return error!(EPERM);
             }
 
-            let key = read_map_key(current_task, UserAddress::from(elem_attr.key), map)?;
+            let key = read_map_key(current_task, UserAddress::from(elem_attr.key), &map)?;
 
             let suspend_lock =
                 current_task.kernel().suspend_resume_manager.acquire_ebpf_suspend_lock();
@@ -289,15 +297,10 @@ pub fn sys_bpf(
             log_trace!("BPF_MAP_GET_NEXT_KEY");
             security::check_bpf_access(current_task, cmd, &elem_attr, attr_size)?;
             let map_fd = FdNumber::from_raw(elem_attr.map_fd as i32);
-            let map = get_bpf_object(current_task, map_fd)?;
-            let map = map.as_map()?;
-
-            if map.schema().flags.contains(MapFlags::SyscallWriteOnly) {
-                return error!(EPERM);
-            }
+            let map = get_bpf_map(current_task, map_fd, PermissionFlags::READ)?;
 
             let key = if elem_attr.key != 0 {
-                Some(read_map_key(current_task, UserAddress::from(elem_attr.key), map)?)
+                Some(read_map_key(current_task, UserAddress::from(elem_attr.key), &map)?)
             } else {
                 None
             };
@@ -371,7 +374,7 @@ pub fn sys_bpf(
                     return Err(e.into());
                 }
             };
-            install_bpf_fd(current_task, program_or_stub)
+            install_bpf_fd(current_task, program_or_stub, OpenFlags::RDWR)
         }
 
         // Attach an eBPF program to a target_fd at the specified attach_type hook.
@@ -453,15 +456,10 @@ pub fn sys_bpf(
             log_trace!("BPF_OBJ_GET {:?}", path_attr);
             security::check_bpf_access(current_task, cmd, &path_attr, attr_size)?;
             let path_addr = UserCString::new(UserAddress::from(path_attr.pathname));
-            let open_flags = match path_attr.file_flags {
-                BPF_F_RDONLY => OpenFlags::RDONLY,
-                BPF_F_WRONLY => OpenFlags::WRONLY,
-                0 => OpenFlags::RDWR,
-                _ => return error!(EINVAL),
-            };
+            let open_flags = open_flags_from_bpf_flags(path_attr.file_flags)?;
             let pathname = current_task.read_path(path_addr)?;
             let handle = resolve_pinned_bpf_object(current_task, pathname.as_ref(), open_flags)?;
-            reopen_bpf_fd(current_task, handle, open_flags)
+            create_bpf_fd(current_task, handle, open_flags)
         }
 
         // Obtain information about the eBPF object corresponding to bpf_fd.
@@ -537,7 +535,7 @@ pub fn sys_bpf(
             check_cap_or_sys_admin(current_task, CAP_BPF)?;
             let data = current_task
                 .read_memory_to_vec(UserAddress::from(btf_attr.btf), btf_attr.btf_size as usize)?;
-            install_bpf_fd(current_task, BpfTypeFormat { data })
+            install_bpf_fd(current_task, BpfTypeFormat { data }, OpenFlags::RDWR)
         }
         bpf_cmd_BPF_PROG_DETACH => {
             let attach_attr: BpfAttachAttr = read_attr(current_task, attr_addr, attr_size)?;
@@ -596,12 +594,14 @@ pub fn sys_bpf(
                 .ebpf_state
                 .get_program_by_id(prog_id)
                 .ok_or_else(|| errno!(ENOENT))?;
-            install_bpf_fd(current_task, prog)
+            install_bpf_fd(current_task, prog, OpenFlags::RDWR)
         }
         bpf_cmd_BPF_MAP_GET_FD_BY_ID => {
             security::check_task_capable(current_task, CAP_SYS_ADMIN)?;
             let get_by_id_attr: bpf_attr__bindgen_ty_8 =
                 read_attr(current_task, attr_addr, attr_size)?;
+            security::check_bpf_access(current_task, cmd, &get_by_id_attr, attr_size)?;
+            let open_flags = open_flags_from_bpf_flags(get_by_id_attr.open_flags)?;
             // SAFETY: Reading u32 value from a union is safe.
             let map_id = unsafe { get_by_id_attr.__bindgen_anon_1.map_id };
             let map = current_task
@@ -609,7 +609,7 @@ pub fn sys_bpf(
                 .ebpf_state
                 .get_map_by_id(map_id)
                 .ok_or_else(|| errno!(ENOENT))?;
-            install_bpf_fd(current_task, map)
+            install_bpf_fd(current_task, map, open_flags)
         }
         bpf_cmd_BPF_RAW_TRACEPOINT_OPEN => {
             track_stub!(TODO("https://fxbug.dev/322874055"), "BPF_RAW_TRACEPOINT_OPEN");
@@ -630,9 +630,9 @@ pub fn sys_bpf(
         bpf_cmd_BPF_MAP_FREEZE => {
             let elem_attr: bpf_attr__bindgen_ty_2 = read_attr(current_task, attr_addr, attr_size)?;
             log_trace!("BPF_MAP_FREEZE");
+            security::check_bpf_access(current_task, cmd, &elem_attr, attr_size)?;
             let map_fd = FdNumber::from_raw(elem_attr.map_fd as i32);
-            let map = get_bpf_object(current_task, map_fd)?;
-            let map = map.as_map()?;
+            let map = get_bpf_map(current_task, map_fd, PermissionFlags::WRITE)?;
             map.freeze()?;
             Ok(SUCCESS)
         }

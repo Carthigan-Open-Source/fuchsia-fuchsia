@@ -81,14 +81,14 @@ int BpfGetMapId(const int fd) {
   return info.id;
 }
 
-fbl::unique_fd CreateArrayMap() {
+fbl::unique_fd CreateArrayMap(uint32_t extra_flags = 0) {
   bpf_attr attr;
   memset(&attr, 0, sizeof(attr));
   attr.map_type = BPF_MAP_TYPE_ARRAY;
   attr.key_size = sizeof(int);
   attr.value_size = static_cast<uint32_t>(getpagesize());
   attr.max_entries = 1;
-  attr.map_flags = BPF_F_MMAPABLE;
+  attr.map_flags = BPF_F_MMAPABLE | extra_flags;
 
   return fbl::unique_fd(bpf(BPF_MAP_CREATE, &attr));
 }
@@ -281,6 +281,28 @@ INSTANTIATE_TEST_SUITE_P(BpfMapTestSuite, BpfMapTest,
                            return std::string(info.param.short_domain) + "_" +
                                   ProtToString(info.param.map_flags);
                          });
+
+TEST(BpfMapReadOnlyFdTest, ReadOnlyMmapOnlyRequiresMapRead) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  const size_t page_size = static_cast<size_t>(getpagesize());
+
+  fbl::unique_fd ro_map_fd = CreateArrayMap(BPF_F_RDONLY);
+  ASSERT_THAT(ro_map_fd.get(), SyscallSucceeds());
+
+  // On Linux, mapping a BPF_F_RDONLY FD with PROT_READ checks only `bpf:map_read` (not
+  // `map_write`) before failing with EINVAL because read-only FDs cannot be shared-mapped.
+  EXPECT_TRUE(RunSubprocessAs(MakeLabel("read"), [&] {
+    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_SHARED,
+                                              ro_map_fd.get(), 0),
+                SyscallResultIsErrno(EINVAL));
+  }));
+
+  EXPECT_TRUE(RunSubprocessAs(MakeLabel("write"), [&] {
+    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_SHARED,
+                                              ro_map_fd.get(), 0),
+                SyscallResultIsErrno(EACCES));
+  }));
+}
 
 struct BpfPinTestParam {
   const char* short_domain;

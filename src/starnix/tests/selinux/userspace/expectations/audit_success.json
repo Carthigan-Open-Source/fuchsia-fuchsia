@@ -192,6 +192,12 @@
             ]
         },
         {
+            "name": "BpfMapReadOnlyFdTest.ReadOnlyMmapOnlyRequiresMapRead",
+            "audit_expectations": [
+                "avc:  denied  { map_read } for scontext=test_u:test_r:test_bpf_map_write_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=bpf permissive=0"
+            ]
+        },
+        {
             "name": "BpfMapTestSuite/BpfMapTest.Map/none_NONE",
             "audit_expectations": [
                 "avc:  denied  { map_read map_write } for scontext=test_u:test_r:test_bpf_map_none_t:s0 tcontext=system_u:unconfined_r:unconfined_t:s0 tclass=bpf permissive=0"

@@ -77,19 +77,18 @@ impl BpfHandle {
         }
     }
 
-    /// Performs security-related checks when opening a BPF map. If
-    /// `permission_flags` is `None`, then they are inferred from the map's
-    /// schema. `permission_flags` is ignored for programs.
+    /// Performs security-related checks when opening a BPF object. `permission_flags` is ignored
+    /// for programs.
     pub(super) fn security_check_open_fd(
         &self,
         current_task: &CurrentTask,
-        permission_flags: Option<PermissionFlags>,
+        permission_flags: PermissionFlags,
     ) -> Result<(), Errno> {
         match self {
             Self::Map(bpf_map) => security::check_bpf_map_access(
                 current_task,
                 &bpf_map.security_state,
-                permission_flags.unwrap_or_else(|| bpf_map.schema().flags.into()),
+                permission_flags,
             ),
             Self::Program(program) => {
                 security::check_bpf_prog_access(current_task, &program.security_state)
@@ -177,12 +176,11 @@ impl FileOps for BpfHandle {
         let BpfHandle::Map(bpf_map) = &self else {
             return error!(EINVAL);
         };
-        security::check_bpf_map_access(
-            current_task,
-            &bpf_map.security_state,
-            PermissionFlags::READ | PermissionFlags::WRITE,
-        )?;
-        if !options.contains(MappingOptions::SHARED) {
+        security::check_bpf_map_access(current_task, &bpf_map.security_state, file.flags().into())?;
+        // Linux rejects `MAP_PRIVATE` and read-only-FD `mmap()` calls on BPF maps with `EINVAL`
+        // (after checking SELinux map permissions and rejecting `PROT_WRITE` on read-only FDs
+        // with `EACCES`).
+        if !options.contains(MappingOptions::SHARED) || !file.can_write() {
             return error!(EINVAL);
         }
         let options = options | MappingOptions::DONT_EXPAND;
@@ -254,6 +252,24 @@ impl FileOps for BpfHandle {
 pub fn get_bpf_object(task: &Task, fd: FdNumber) -> Result<BpfHandle, Errno> {
     Ok((*task.files()?.get(fd)?.downcast_file::<BpfHandle>().ok_or_else(|| errno!(EBADF))?).clone())
 }
+
+pub(super) fn get_bpf_map(
+    task: &Task,
+    fd: FdNumber,
+    required_access: PermissionFlags,
+) -> Result<BpfMapHandle, Errno> {
+    let file = task.files()?.get(fd)?;
+    let obj = file.downcast_file::<BpfHandle>().ok_or_else(|| errno!(EBADF))?;
+    let map = obj.as_map()?;
+    if required_access.contains(PermissionFlags::READ) && !file.can_read() {
+        return error!(EPERM);
+    }
+    if required_access.contains(PermissionFlags::WRITE) && !file.can_write() {
+        return error!(EPERM);
+    }
+    Ok(map.clone())
+}
+
 pub struct BpfFs;
 impl BpfFs {
     pub fn new_fs(
@@ -427,7 +443,7 @@ pub fn resolve_pinned_bpf_object(
     node.check_access(current_task, AccessCheck::for_access(permission_flags))?;
 
     let object = node.entry.node.downcast_ops::<BpfFsObject>().ok_or_else(|| errno!(EPERM))?;
-    object.handle.security_check_open_fd(current_task, Some(permission_flags))?;
+    object.handle.security_check_open_fd(current_task, permission_flags)?;
 
     if !open_flags.contains(OpenFlags::NOATIME) {
         node.update_atime();

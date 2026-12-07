@@ -220,7 +220,7 @@ impl BpfMap {
     pub(crate) fn freeze(&self) -> Result<(), Errno> {
         let mut state = self.state.lock();
         if state.is_frozen {
-            return Ok(());
+            return error!(EPERM);
         }
         if let Some(memory) = state.memory_object.take() {
             // The memory has been computed, check whether it is still in use.

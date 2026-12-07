@@ -57,7 +57,6 @@ use crate::vfs::{
     FileSystemOps, FsNode, FsNodeAttrFlags, FsStr, FsString, Mount, NamespaceNode, ValueOrSize,
     XattrOp,
 };
-use ebpf::MapFlags;
 use linux_uapi::{
     perf_type_id, perf_type_id_PERF_TYPE_BREAKPOINT, perf_type_id_PERF_TYPE_HARDWARE,
     perf_type_id_PERF_TYPE_HW_CACHE, perf_type_id_PERF_TYPE_RAW, perf_type_id_PERF_TYPE_SOFTWARE,
@@ -169,18 +168,6 @@ impl From<OpenFlags> for PermissionFlags {
             }
         }
         permissions
-    }
-}
-
-impl From<MapFlags> for PermissionFlags {
-    fn from(bpf_flags: MapFlags) -> Self {
-        if bpf_flags.contains(MapFlags::SyscallReadOnly) {
-            PermissionFlags::READ
-        } else if bpf_flags.contains(MapFlags::SyscallWriteOnly) {
-            PermissionFlags::WRITE
-        } else {
-            PermissionFlags::READ | PermissionFlags::WRITE
-        }
     }
 }
 
