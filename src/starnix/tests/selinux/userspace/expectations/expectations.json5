@@ -31,13 +31,6 @@
                 // policy is loaded.
                 "MountTests/MountOptionValidationTest.RejectedBeforePolicyLoad/*",
 
-                // TODO: https://fxbug.dev/591938262 - Do not derive `execheap` and `execstack`
-                // checks in `file_mprotect` from mutable `MappingName`.
-                "MProtectTest/VmaRename.ExecHeapDenied/ClearName",
-                "MProtectTest/VmaRename.ExecHeapDenied/SetName",
-                "MProtectTest/VmaRename.ExecStackDenied/ClearName",
-                "MProtectTest/VmaRename.ExecStackDenied/SetName",
-
                 // TODO: https://fxbug.dev/501038871 - Make (SE)Starnix match the (SE)Linux behavior
                 // regarding perf_event_open with invalid tracepoint ID.
                 "PerfEventTest.InvalidTracepointIdAndNoPermission",

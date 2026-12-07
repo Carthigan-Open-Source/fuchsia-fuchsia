@@ -1308,6 +1308,12 @@
             ]
         },
         {
+            "name": "MProtectTest.ExecHeapUnalignedBrk",
+            "audit_expectations": [
+                "avc:  denied  { execheap } for scontext=test_u:test_r:test_mprotect_execmem_t:s0 tcontext=test_u:test_r:test_mprotect_execmem_t:s0 tclass=process permissive=0"
+            ]
+        },
+        {
             "name": "MProtectTest.ExecStackInSignal",
             "audit_expectations": [
                 "avc:  denied  { execstack } for scontext=test_u:test_r:test_mprotect_execmem_t:s0 tcontext=test_u:test_r:test_mprotect_execmem_t:s0 tclass=process permissive=0"

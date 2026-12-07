@@ -620,6 +620,72 @@ TEST(MProtectTest, ExecHeapDenied) {
 
 namespace {
 
+// Checks that `execheap` follows Linux's `selinux_file_mprotect()` containment check
+// (`vma->vm_start >= mm->start_brk && vma->vm_end <= mm->brk`): when `brk` is not page-aligned,
+// the VMA containing the trailing partial page extends past `mm->brk`, so `mprotect(...,
+// PROT_EXEC)` on that page succeeds without `execheap` (and splits the VMA), after which making an
+// earlier fully-contained heap page executable fails with `EACCES`.
+TEST(MProtectTest, ExecHeapUnalignedBrk) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_mprotect_execmem_t:s0", [&] {
+    const size_t pagesize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const uintptr_t cur_brk = static_cast<uintptr_t>(syscall(SYS_brk, 0));
+    const uintptr_t heap_page = (cur_brk + pagesize - 1) & ~(pagesize - 1);
+    const uintptr_t unaligned_brk = heap_page + pagesize + 16;
+    ASSERT_EQ(static_cast<uintptr_t>(syscall(SYS_brk, unaligned_brk)), unaligned_brk);
+
+    // The newly mapped heap VMA ends at `heap_page + 2 * pagesize > unaligned_brk`, so `mprotect`
+    // on the last page is not contained within `[start_brk, brk]` and succeeds with `execmem`
+    // (splitting the last page off into its own `rwx` VMA).
+    EXPECT_THAT(mprotect(reinterpret_cast<void *>(heap_page + pagesize), pagesize,
+                         PROT_READ | PROT_WRITE | PROT_EXEC),
+                SyscallSucceeds());
+
+    // After splitting off the last page, the VMA containing `heap_page` ends at
+    // `heap_page + pagesize <= unaligned_brk`, so `execheap` is enforced.
+    EXPECT_THAT(
+        mprotect(reinterpret_cast<void *>(heap_page), pagesize, PROT_READ | PROT_WRITE | PROT_EXEC),
+        SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+// Checks that renaming a `[heap]` mapping and merging it with an adjacent anonymous mapping past
+// `brk` (via matching `PR_SET_VMA_ANON_NAME`) causes the merged VMA to extend past `brk`, so
+// `mprotect(..., PROT_EXEC)` does not check `execheap`, matching Linux's `selinux_file_mprotect()`.
+TEST(MProtectTest, ExecHeapMergedAfterRename) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_mprotect_execmem_t:s0", [&] {
+    const size_t pagesize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const uintptr_t cur_brk = static_cast<uintptr_t>(syscall(SYS_brk, 0));
+    const uintptr_t heap_page = (cur_brk + pagesize - 1) & ~(pagesize - 1);
+    const uintptr_t brk_end = heap_page + pagesize;
+    ASSERT_EQ(static_cast<uintptr_t>(syscall(SYS_brk, brk_end)), brk_end);
+
+    ASSERT_THAT(prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, heap_page, pagesize, "merged"),
+                SyscallSucceeds());
+
+    void *const adj_addr = reinterpret_cast<void *>(brk_end);
+    void *mapped = mmap(adj_addr, pagesize, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    ASSERT_EQ(mapped, adj_addr) << strerror(errno);
+
+    ASSERT_THAT(prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, brk_end, pagesize, "merged"),
+                SyscallSucceeds());
+
+    std::string maps;
+    ASSERT_TRUE(files::ReadFileToString("/proc/self/maps", &maps));
+    auto merged_mapping = test_helper::find_memory_mapping(heap_page, maps);
+    ASSERT_TRUE(merged_mapping.has_value());
+    ASSERT_LE(merged_mapping->start, heap_page);
+    ASSERT_GE(merged_mapping->end, brk_end + pagesize);
+
+    // The merged VMA extends past `brk_end`, so `mprotect(..., PROT_EXEC)` succeeds with `execmem`.
+    EXPECT_THAT(mprotect(reinterpret_cast<void *>(heap_page), 2 * pagesize,
+                         PROT_READ | PROT_WRITE | PROT_EXEC),
+                SyscallSucceeds());
+  }));
+}
+
 struct VmaNameParam {
   const char *test_name;
   // Passed to `prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, ...)`; `nullptr` clears the VMA name.

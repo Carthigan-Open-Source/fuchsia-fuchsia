@@ -897,6 +897,11 @@ impl ForkedMemory {
 }
 
 impl MemoryManagerState {
+    /// Returns the `[start_brk, brk)` range, if `brk` has been initialized.
+    pub fn brk_range(&self) -> Option<Range<UserAddress>> {
+        self.brk.as_ref().map(|brk| brk.base..brk.current)
+    }
+
     /// Returns occupied address ranges that intersect with the given range.
     ///
     /// An address range is "occupied" if (a) there is already a mapping in that range or (b) there
@@ -2194,7 +2199,7 @@ impl MemoryManagerState {
                 return error!(EACCES);
             }
 
-            security::file_mprotect(current_task, &intersection, mapping, prot_flags)?;
+            security::file_mprotect(current_task, self, range, mapping, prot_flags)?;
 
             if mapping.flags().contains(MappingFlags::UFFD) {
                 track_stub!(

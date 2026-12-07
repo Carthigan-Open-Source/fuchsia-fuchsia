@@ -13,7 +13,7 @@ use super::{
     has_file_ioctl_permission, has_file_permissions, is_internal_operation,
 };
 use crate::bpf::fs::BpfHandle;
-use crate::mm::{Mapping, MappingNameRef, MappingOptions, ProtectionFlags};
+use crate::mm::{Mapping, MappingNameRef, MappingOptions, MemoryManagerState, ProtectionFlags};
 use crate::security::selinux_hooks::{
     ProcessPermission, check_self_permission, has_fs_node_permissions,
 };
@@ -325,37 +325,39 @@ pub(in crate::security) fn check_file_fcntl_access(
 pub(in crate::security) fn file_mprotect(
     security_server: &SecurityServer,
     current_task: &CurrentTask,
+    mm_state: &MemoryManagerState,
     mapping_range: &Range<UserAddress>,
     mapping: &Mapping,
     prot: ProtectionFlags,
 ) -> Result<(), Errno> {
     let mapping_options = mapping.flags().options();
+    // Mappings with anonymous memory may be named after a file (only `/dev/zero` does this). They
+    // are checked as anonymous mappings, rather than against the file's node: `ANONYMOUS` on a
+    // file mapping means that the memory is never the file's content.
+    let file_mapping = match mapping.name() {
+        MappingNameRef::File(file) if !mapping_options.contains(MappingOptions::ANONYMOUS) => {
+            Some(file)
+        }
+        _ => None,
+    };
     if !mapping.can_exec() && prot.contains(ProtectionFlags::EXEC) {
-        let permission = match mapping.name() {
-            MappingNameRef::Heap => Some(ProcessPermission::ExecHeap),
-            MappingNameRef::Stack => {
-                // `execstack` is checked when making executable the stack of the initial thread.
-                Some(ProcessPermission::ExecStack)
-            }
-            MappingNameRef::None
-            | MappingNameRef::Vdso
-            | MappingNameRef::Vvar
-            | MappingNameRef::Vma(_)
-            | MappingNameRef::File(_)
-            | MappingNameRef::AioContext(_)
-            | MappingNameRef::Ashmem(_) => {
-                // `execstack` is checked when making executable a mapping that contains
-                // the stackpointer.
-                let stack_pointer_register =
-                    current_task.thread_state.registers.stack_pointer_register();
-                if mapping_range.contains(&UserAddress::const_from(stack_pointer_register)) {
-                    Some(ProcessPermission::ExecStack)
-                } else {
-                    None
-                }
-            }
+        // `execheap` is checked when making executable a mapping contained within `[start_brk, brk]`.
+        let is_heap = mm_state
+            .brk_range()
+            .is_some_and(|brk| mapping_range.start >= brk.start && mapping_range.end <= brk.end);
+        // `execstack` is checked when making executable an anonymous mapping that is either the
+        // stack of the initial thread or contains the calling thread's stack pointer.
+        let is_stack = file_mapping.is_none() && {
+            let stack_pointer = UserAddress::const_from(
+                current_task.thread_state.registers.stack_pointer_register(),
+            );
+            let vma_range = mapping_range.start..=mapping_range.end;
+            vma_range.contains(&mm_state.stack_start) || vma_range.contains(&stack_pointer)
         };
-        if let Some(permission) = permission {
+
+        if is_heap || is_stack {
+            let permission =
+                if is_heap { ProcessPermission::ExecHeap } else { ProcessPermission::ExecStack };
             let subject_sid = current_task_state(current_task).current_sid;
             check_self_permission(
                 &build_permission_check(current_task, security_server),
@@ -367,11 +369,11 @@ pub(in crate::security) fn file_mprotect(
         }
 
         // `execmod` is checked when a private file mapping whose pages were modified via
-        // copy-on-write (e.g. by text relocations) is made executable. From the SELinux Notebook,
-        // "execmod: Make executable a file mapping that has been modified by copy-on-write. (Text
-        // relocation)".
+        // copy-on-write (e.g. by text relocations) is made executable. From the SELinux
+        // Notebook, "execmod: Make executable a file mapping that has been modified by
+        // copy-on-write. (Text relocation)".
         if mapping.has_cow_modifications()
-            && let MappingNameRef::File(file) = mapping.name()
+            && let Some(file) = file_mapping
             && let Some(node) = NonPrivateFsNode::new(file.node())
         {
             let FsNodeSidAndClass { sid: object_sid, class } =
@@ -391,15 +393,7 @@ pub(in crate::security) fn file_mprotect(
             }
         }
     }
-    // Mappings with anonymous memory may be named after a file (only `/dev/zero` does this). They
-    // are checked as anonymous mappings, rather than against the file's node: `ANONYMOUS` on a
-    // file mapping means that the memory is never the file's content.
-    let fs_node = match mapping.name() {
-        MappingNameRef::File(file) if !mapping_options.contains(MappingOptions::ANONYMOUS) => {
-            NonPrivateFsNode::new(file.node())
-        }
-        _ => None,
-    };
+    let fs_node = file_mapping.and_then(|file| NonPrivateFsNode::new(file.node()));
     file_map_prot_check(security_server, current_task, fs_node, prot, mapping_options)?;
     Ok(())
 }

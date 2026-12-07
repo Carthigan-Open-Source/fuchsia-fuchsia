@@ -41,7 +41,7 @@ use super::{
     NonPrivateDirEntry, NonPrivateFsNode, NonPrivateSocket, NonPrivateSocketFile, PerfEventState,
     SecurityContextToken, common_cap, selinux_hooks, yama,
 };
-use crate::mm::{Mapping, MappingOptions, ProtectionFlags};
+use crate::mm::{Mapping, MappingOptions, MemoryManagerState, ProtectionFlags};
 use crate::perf::PerfEventFile;
 use crate::security::selinux_hooks::current_task_state;
 use crate::task::container_namespace::NamespaceNodePurpose;
@@ -459,17 +459,25 @@ pub fn mmap_addr(current_task: &CurrentTask, addr: UserAddress) -> Result<(), Er
 }
 
 /// Checks whether `current_task` is allowed to request setting the memory protection of
-/// `mapping` to `prot`.
+/// `mapping` (spanning `range` in `mm_state`) to `prot`.
 /// Corresponds to the `file_mprotect` LSM hook.
 pub fn file_mprotect(
     current_task: &CurrentTask,
+    mm_state: &MemoryManagerState,
     range: &Range<UserAddress>,
     mapping: &Mapping,
     prot: ProtectionFlags,
 ) -> Result<(), Errno> {
     track_hook_duration!("security.hooks.file_mprotect");
     if_selinux_else_default_ok(current_task, |security_server| {
-        selinux_hooks::file::file_mprotect(security_server, current_task, range, mapping, prot)
+        selinux_hooks::file::file_mprotect(
+            security_server,
+            current_task,
+            mm_state,
+            range,
+            mapping,
+            prot,
+        )
     })
 }
 
