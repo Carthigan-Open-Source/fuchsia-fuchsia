@@ -613,7 +613,7 @@ _NORMAL_DEPENDENCIES = {
             "ttf-parser": Label("//third_party/rust_crates/vendor/ttf-parser-0.25.1:ttf_parser"),
             "unicode-normalization": Label("//third_party/rust_crates/vendor/unicode-normalization-0.1.26:unicode_normalization"),
             "vk-sys": Label("//third_party/rust_crates/vendor/vk-sys-0.7.0:vk_sys"),
-            "x509-cert": Label("//third_party/rust_crates/vendor/x509-cert-0.3.0:x509_cert"),
+            "x509-cert": Label("//third_party/rust_crates/vendor/x509-cert-0.3.1:x509_cert"),
             "x509_cert_0_2_5": Label("//third_party/rust_crates/vendor/x509-cert-0.2.5:x509_cert"),
             "zeroize": Label("//third_party/rust_crates/vendor/zeroize-1.9.1:zeroize"),
         },

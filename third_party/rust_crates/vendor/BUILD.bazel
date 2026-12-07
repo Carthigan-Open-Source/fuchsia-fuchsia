@@ -3650,14 +3650,14 @@ alias(
 )
 
 alias(
-    name = "x509-cert-0.3.0",
-    actual = "//third_party/rust_crates/vendor/x509-cert-0.3.0:x509_cert",
+    name = "x509-cert-0.3.1",
+    actual = "//third_party/rust_crates/vendor/x509-cert-0.3.1:x509_cert",
     tags = ["manual"],
 )
 
 alias(
     name = "x509-cert",
-    actual = "//third_party/rust_crates/vendor/x509-cert-0.3.0:x509_cert",
+    actual = "//third_party/rust_crates/vendor/x509-cert-0.3.1:x509_cert",
     tags = ["manual"],
 )
 
