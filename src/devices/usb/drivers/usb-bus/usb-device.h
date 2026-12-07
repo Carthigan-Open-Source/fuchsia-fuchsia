@@ -22,12 +22,16 @@
 #include <lib/driver/outgoing/cpp/outgoing_directory.h>
 #include <lib/fdf/cpp/dispatcher.h>
 #include <lib/fit/function.h>
+#include <lib/inspect/cpp/inspect.h>
 #include <lib/sync/completion.h>
+#include <lib/trace/event.h>
 
 #include <atomic>
+#include <format>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include <fbl/array.h>
 #include <fbl/macros.h>
@@ -108,14 +112,15 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
   UsbDevice(const ddk::UsbHciProtocolClient& hci,
             fidl::ClientEnd<fuchsia_hardware_usb_hci::UsbHci> hci_new, uint32_t device_id,
             uint32_t hub_id, usb_speed_t speed, fbl::RefPtr<UsbWaiterInterface> waiter,
-            async_dispatcher_t* dispatcher)
+            async_dispatcher_t* dispatcher, inspect::Node inspect_node = inspect::Node{})
       : device_id_(device_id),
         hub_id_(hub_id),
         speed_(speed),
         hci_(hci),
         waiter_(std::move(waiter)),
         usb_server_(this),
-        dispatcher_(dispatcher) {
+        dispatcher_(dispatcher),
+        inspect_node_(std::move(inspect_node)) {
     ZX_ASSERT(hci_new.is_valid());
     hci_new_.Bind(std::move(hci_new));
   }
@@ -125,10 +130,13 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
   static zx::result<fbl::RefPtr<UsbDevice>> Create(
       const ddk::UsbHciProtocolClient& hci,
       fidl::ClientEnd<fuchsia_hardware_usb_hci::UsbHci> hci_new, uint32_t device_id,
-      uint32_t hub_id, usb_speed_t speed, async_dispatcher_t* dispatcher);
+      uint32_t hub_id, usb_speed_t speed, async_dispatcher_t* dispatcher,
+      inspect::Node inspect_node = inspect::Node{},
+      inspect::UintProperty* descriptor_errors = nullptr);
 
   // Reads the device's descriptors, selects its configuration and creates the callback dispatcher.
-  zx_status_t Init() __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
+  zx_status_t Init(inspect::UintProperty* descriptor_errors = nullptr)
+      __TA_EXCLUDES(state_lock_, callback_lock_, ep0_cancel_lock_);
 
   // Serves this device's protocols in |outgoing| and adds a child node for it to |parent|.
   // |on_removed| is called once the node has been removed.
@@ -416,6 +424,10 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
   // list of requests that need to have client's completion callback called
   UnownedRequestQueue completed_reqs_ __TA_GUARDED(callback_lock_);
 
+  // Updated only while holding |callback_lock_|; read lock-free from |callback_queue_lazy_values_|.
+  std::atomic<size_t> callback_queue_depth_{0};
+  size_t max_callback_queue_depth_ __TA_GUARDED(callback_lock_) = 0;
+
   // mutex that protects the callback_* members above
   fbl::Mutex callback_lock_ __TA_ACQUIRED_AFTER(ep0_cancel_lock_);
 
@@ -452,8 +464,53 @@ class UsbDevice : public ddk::UsbProtocol<UsbDevice>,
   // Declared after |controller_| so the wait is cancelled before the channel is closed.
   async::WaitMethod<UsbDevice, &UsbDevice::OnControllerClosed> controller_wait_{this};
   bool node_removed_ = false;
+
+  inspect::Node inspect_node_;
+  inspect::UintProperty hub_id_property_;
+  inspect::StringProperty speed_property_;
+  inspect::UintProperty vid_property_;
+  inspect::UintProperty pid_property_;
+  inspect::UintProperty device_class_property_;
+  inspect::UintProperty device_subclass_property_;
+  inspect::UintProperty device_protocol_property_;
+  inspect::UintProperty current_config_property_;
+  inspect::UintProperty endpoint_resets_property_;
+  inspect::UintProperty control_transfer_errors_property_;
+  inspect::UintProperty reinit_without_reset_errors_property_;
+  inspect::UintProperty descriptor_retries_property_;
+  inspect::UintProperty max_callback_queue_depth_property_;
+  // Declared last so the lazy link is unregistered before |callback_queue_depth_| is destroyed.
+  inspect::LazyNode callback_queue_lazy_values_;
 };
 
 }  // namespace usb_bus
+
+template <>
+struct std::formatter<fuchsia_hardware_usb_descriptor::UsbSpeed>
+    : std::formatter<std::string_view> {
+  auto format(const fuchsia_hardware_usb_descriptor::UsbSpeed speed, format_context& ctx) const {
+    std::string_view fmt = "unknown";
+    switch (speed) {
+      case fuchsia_hardware_usb_descriptor::UsbSpeed::kFull:
+        fmt = "full";
+        break;
+      case fuchsia_hardware_usb_descriptor::UsbSpeed::kLow:
+        fmt = "low";
+        break;
+      case fuchsia_hardware_usb_descriptor::UsbSpeed::kHigh:
+        fmt = "high";
+        break;
+      case fuchsia_hardware_usb_descriptor::UsbSpeed::kSuper:
+        fmt = "super";
+        break;
+      case fuchsia_hardware_usb_descriptor::UsbSpeed::kEnhancedSuper:
+        fmt = "enhanced_super";
+        break;
+      default:
+        break;
+    }
+    return std::formatter<std::string_view>::format(fmt, ctx);
+  }
+};
 
 #endif  // SRC_DEVICES_USB_DRIVERS_USB_BUS_USB_DEVICE_H_

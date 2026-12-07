@@ -11,6 +11,9 @@
 #include <fuchsia/hardware/usb/hci/cpp/banjo.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/incoming/cpp/namespace.h>
+#include <lib/inspect/component/cpp/component.h>
+#include <lib/inspect/cpp/inspect.h>
+#include <lib/trace/event.h>
 
 #include <map>
 #include <memory>
@@ -56,6 +59,8 @@ class UsbBus : public fdf::DriverBase2,
   void ReinitializeDevice(ReinitializeDeviceRequest& request,
                           ReinitializeDeviceCompleter::Sync& completer) override;
 
+  const inspect::Inspector& inspector() const { return inspector_->inspector(); }
+
  private:
   friend class BusTest;
 
@@ -78,6 +83,18 @@ class UsbBus : public fdf::DriverBase2,
 
   // Our parent's HCI protocol.
   ddk::UsbHciProtocolClient hci_;
+
+  // Declared before |devices_| so child device Inspect nodes and lazy callbacks are destroyed
+  // before the bus's ComponentInspector.
+  std::optional<inspect::ComponentInspector> inspector_;
+  inspect::Node root_node_;
+  inspect::Node devices_node_;
+  inspect::UintProperty total_devices_;
+  inspect::UintProperty enumeration_failures_;
+  inspect::UintProperty descriptor_errors_;
+  inspect::UintProperty reinitialization_count_;
+  inspect::UintProperty hub_port_resets_;
+
   // Array of all our USB devices.
   fbl::Array<fbl::RefPtr<UsbDevice>> devices_;
 

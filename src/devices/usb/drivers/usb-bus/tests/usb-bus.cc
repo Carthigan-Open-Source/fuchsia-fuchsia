@@ -8,15 +8,21 @@
 #include <fidl/fuchsia.hardware.usb.hci/cpp/wire.h>
 #include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/testing/cpp/driver_test.h>
+#include <lib/fit/defer.h>
+#include <lib/fpromise/single_threaded_executor.h>
+#include <lib/inspect/cpp/hierarchy.h>
+#include <lib/inspect/cpp/reader.h>
 #include <lib/sync/cpp/completion.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/usb/cpp/bind.h>
+#include <usb/request-cpp.h>
 #include <zxtest/zxtest.h>
 
 #include "src/devices/usb/drivers/usb-bus/tests/common.h"
@@ -47,10 +53,10 @@ class Environment : public fdf_testing::Environment {
 
     return to_driver_vfs.AddService<fuchsia_hardware_usb_hci::UsbHciService>(
         fuchsia_hardware_usb_hci::UsbHciService::InstanceHandler({
-            .device =
-                [this, dispatcher](fidl::ServerEnd<fuchsia_hardware_usb_hci::UsbHci> server_end) {
-                  fidl::BindServer(dispatcher, std::move(server_end), hci_.get());
-                },
+            .device = [this,
+                       dispatcher](fidl::ServerEnd<fuchsia_hardware_usb_hci::UsbHci> server_end) {
+              fidl::BindServer(dispatcher, std::move(server_end), hci_.get());
+            },
         }));
   }
 
@@ -136,6 +142,38 @@ class BusTest : public zxtest::Test {
     auto result = CallHciInterface<fuchsia_hardware_usb_hci::UsbHciInterface::AddDevice>(
         [&](auto& client) { return client->AddDevice(device_id, hub_id, speed); });
     ASSERT_TRUE(result.is_ok());
+  }
+
+  inspect::Hierarchy ReadInspect() {
+    return driver_test_.RunInDriverContext<inspect::Hierarchy>([](UsbBus& bus) {
+      auto result = fpromise::run_single_threaded(inspect::ReadFromInspector(bus.inspector()));
+      ZX_ASSERT(result.is_ok());
+      return result.take_value();
+    });
+  }
+
+  uint64_t ReadBusUintProperty(const std::string& name) {
+    auto hierarchy = ReadInspect();
+    const auto* bus_node = hierarchy.GetByPath({"usb_bus"});
+    EXPECT_NOT_NULL(bus_node);
+    if (!bus_node) {
+      return UINT64_MAX;
+    }
+    const auto* prop = bus_node->node().get_property<inspect::UintPropertyValue>(name);
+    EXPECT_NOT_NULL(prop);
+    return prop ? prop->value() : UINT64_MAX;
+  }
+
+  uint64_t ReadDeviceUintProperty(uint32_t device_id, const std::string& name) {
+    auto hierarchy = ReadInspect();
+    const auto* dev_node = hierarchy.GetByPath({"usb_bus", "devices", std::to_string(device_id)});
+    EXPECT_NOT_NULL(dev_node);
+    if (!dev_node) {
+      return UINT64_MAX;
+    }
+    const auto* prop = dev_node->node().get_property<inspect::UintPropertyValue>(name);
+    EXPECT_NOT_NULL(prop);
+    return prop ? prop->value() : UINT64_MAX;
   }
 
   fdf_testing::BackgroundDriverTest<TestConfig> driver_test_;
@@ -337,6 +375,271 @@ TEST(BusStopTest, OperationsAfterStopRejected) {
     EXPECT_EQ(bus.UsbBusInterfaceRemoveDevice(1), ZX_ERR_BAD_STATE);
     EXPECT_EQ(bus.UsbBusInterfaceReinitializeDevice(1), ZX_ERR_BAD_STATE);
   });
+}
+
+TEST_F(BusTest, InspectDiagnostics) {
+  ddk::UsbBusInterfaceProtocolClient bus_intf = GetBusInterface();
+  ASSERT_TRUE(bus_intf.is_valid());
+
+  // 1. Add device 1 via Banjo.
+  ASSERT_OK(bus_intf.AddDevice(1, 0, USB_SPEED_FULL));
+
+  auto hierarchy = ReadInspect();
+
+  // Validate root/usb_bus properties.
+  const auto* bus_node = hierarchy.GetByPath({"usb_bus"});
+  ASSERT_NOT_NULL(bus_node);
+
+  const auto* total_devices =
+      bus_node->node().get_property<inspect::UintPropertyValue>("total_devices");
+  ASSERT_NOT_NULL(total_devices);
+  EXPECT_EQ(total_devices->value(), 1u);
+
+  const auto* enum_failures =
+      bus_node->node().get_property<inspect::UintPropertyValue>("enumeration_failures");
+  ASSERT_NOT_NULL(enum_failures);
+  EXPECT_EQ(enum_failures->value(), 0u);
+
+  const auto* descriptor_errors =
+      bus_node->node().get_property<inspect::UintPropertyValue>("descriptor_errors");
+  ASSERT_NOT_NULL(descriptor_errors);
+  EXPECT_EQ(descriptor_errors->value(), 0u);
+
+  const auto* hub_port_resets =
+      bus_node->node().get_property<inspect::UintPropertyValue>("hub_port_resets");
+  ASSERT_NOT_NULL(hub_port_resets);
+  EXPECT_EQ(hub_port_resets->value(), 0u);
+
+  const auto* reinit_count =
+      bus_node->node().get_property<inspect::UintPropertyValue>("reinitialization_count");
+  ASSERT_NOT_NULL(reinit_count);
+  EXPECT_EQ(reinit_count->value(), 0u);
+
+  // Validate device 1 node under usb_bus/devices/1.
+  const auto* dev_node = hierarchy.GetByPath({"usb_bus", "devices", "1"});
+  ASSERT_NOT_NULL(dev_node);
+
+  const auto* hub_id = dev_node->node().get_property<inspect::UintPropertyValue>("hub_id");
+  ASSERT_NOT_NULL(hub_id);
+  EXPECT_EQ(hub_id->value(), 0u);
+
+  const auto* speed = dev_node->node().get_property<inspect::StringPropertyValue>("speed");
+  ASSERT_NOT_NULL(speed);
+  EXPECT_EQ(speed->value(), "full");
+
+  const auto* vid = dev_node->node().get_property<inspect::UintPropertyValue>("vid");
+  ASSERT_NOT_NULL(vid);
+  EXPECT_EQ(vid->value(), kVendorId);
+
+  const auto* pid = dev_node->node().get_property<inspect::UintPropertyValue>("pid");
+  ASSERT_NOT_NULL(pid);
+  EXPECT_EQ(pid->value(), kProductId);
+
+  const auto* device_class =
+      dev_node->node().get_property<inspect::UintPropertyValue>("device_class");
+  ASSERT_NOT_NULL(device_class);
+  EXPECT_EQ(device_class->value(), kDeviceClass);
+
+  const auto* device_subclass =
+      dev_node->node().get_property<inspect::UintPropertyValue>("device_subclass");
+  ASSERT_NOT_NULL(device_subclass);
+  EXPECT_EQ(device_subclass->value(), kDeviceSubclass);
+
+  const auto* device_protocol =
+      dev_node->node().get_property<inspect::UintPropertyValue>("device_protocol");
+  ASSERT_NOT_NULL(device_protocol);
+  EXPECT_EQ(device_protocol->value(), kDeviceProtocol);
+
+  const auto* current_config =
+      dev_node->node().get_property<inspect::UintPropertyValue>("current_configuration");
+  ASSERT_NOT_NULL(current_config);
+  EXPECT_EQ(current_config->value(), 1u);
+
+  const auto* endpoint_resets =
+      dev_node->node().get_property<inspect::UintPropertyValue>("endpoint_resets");
+  ASSERT_NOT_NULL(endpoint_resets);
+  EXPECT_EQ(endpoint_resets->value(), 0u);
+
+  const auto* control_transfer_errors =
+      dev_node->node().get_property<inspect::UintPropertyValue>("control_transfer_errors");
+  ASSERT_NOT_NULL(control_transfer_errors);
+  EXPECT_EQ(control_transfer_errors->value(), 0u);
+
+  const auto* reinit_without_reset_errors =
+      dev_node->node().get_property<inspect::UintPropertyValue>("reinit_without_reset_errors");
+  ASSERT_NOT_NULL(reinit_without_reset_errors);
+  EXPECT_EQ(reinit_without_reset_errors->value(), 0u);
+
+  const auto* descriptor_retries =
+      dev_node->node().get_property<inspect::UintPropertyValue>("descriptor_retries");
+  ASSERT_NOT_NULL(descriptor_retries);
+  EXPECT_EQ(descriptor_retries->value(), 0u);
+  EXPECT_NULL(dev_node->node().get_property<inspect::UintPropertyValue>("descriptor_errors"));
+
+  const auto* max_queue_depth =
+      dev_node->node().get_property<inspect::UintPropertyValue>("max_callback_queue_depth");
+  ASSERT_NOT_NULL(max_queue_depth);
+  EXPECT_EQ(max_queue_depth->value(), 0u);
+
+  const auto* queue_depth =
+      dev_node->node().get_property<inspect::UintPropertyValue>("callback_queue_depth");
+  ASSERT_NOT_NULL(queue_depth);
+  EXPECT_EQ(queue_depth->value(), 0u);
+
+  // 2. Remove device 1 and verify node cleanup and total_devices decrement.
+  auto remove_result = CallHciInterface<fuchsia_hardware_usb_hci::UsbHciInterface::RemoveDevice>(
+      [](auto& client) { return client->RemoveDevice(1); });
+  ASSERT_TRUE(remove_result.is_ok());
+
+  auto hierarchy_after = ReadInspect();
+  const auto* bus_node_after = hierarchy_after.GetByPath({"usb_bus"});
+  ASSERT_NOT_NULL(bus_node_after);
+  const auto* total_devices_after =
+      bus_node_after->node().get_property<inspect::UintPropertyValue>("total_devices");
+  ASSERT_NOT_NULL(total_devices_after);
+  EXPECT_EQ(total_devices_after->value(), 0u);
+
+  EXPECT_NULL(hierarchy_after.GetByPath({"usb_bus", "devices", "1"}));
+}
+
+TEST_F(BusTest, InspectCountersValidation) {
+  ddk::UsbBusInterfaceProtocolClient bus_intf = GetBusInterface();
+  ASSERT_TRUE(bus_intf.is_valid());
+
+  // Add device 1 so we have a valid target for ResetPort and ReinitializeDevice.
+  ASSERT_OK(bus_intf.AddDevice(1, 0, USB_SPEED_FULL));
+
+  // 1. Invalid ResetPort calls must not increment hub_port_resets; valid calls must.
+  EXPECT_EQ(bus_intf.ResetPort(100, 0, true), ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(bus_intf.ResetPort(5, 0, true), ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(ReadBusUintProperty("hub_port_resets"), 0u);
+
+  // Device 1 exists (passes validation) and fails inside HubResetPort since it is not a hub.
+  EXPECT_EQ(bus_intf.ResetPort(1, 0, true), ZX_ERR_BAD_STATE);
+  EXPECT_EQ(ReadBusUintProperty("hub_port_resets"), 1u);
+
+  // 2. Invalid ReinitializeDevice calls must not increment reinitialization_count;
+  // off-dispatcher Banjo calls must increment once (not twice).
+  EXPECT_EQ(bus_intf.ReinitializeDevice(100), ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(bus_intf.ReinitializeDevice(5), ZX_ERR_INTERNAL);
+  EXPECT_EQ(ReadBusUintProperty("reinitialization_count"), 0u);
+
+  auto invalid_fidl_reinit =
+      CallHciInterface<fuchsia_hardware_usb_hci::UsbHciInterface::ReinitializeDevice>(
+          [](auto& client) { return client->ReinitializeDevice(100); });
+  ASSERT_TRUE(invalid_fidl_reinit.is_error());
+  EXPECT_EQ(invalid_fidl_reinit.error_value(), ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(ReadBusUintProperty("reinitialization_count"), 0u);
+
+  // Call Banjo ReinitializeDevice from the test thread (off the driver dispatcher) to verify
+  // RunOnDispatcher only increments once and records reinit_without_reset_errors.
+  EXPECT_EQ(bus_intf.ReinitializeDevice(1), ZX_ERR_BAD_STATE);
+  EXPECT_EQ(ReadBusUintProperty("reinitialization_count"), 1u);
+  EXPECT_EQ(ReadDeviceUintProperty(1, "reinit_without_reset_errors"), 1u);
+
+  // 3. FIDL ReinitializeDevice must also increment reinitialization_count and preserve
+  // total_devices.
+  auto fidl_reinit =
+      CallHciInterface<fuchsia_hardware_usb_hci::UsbHciInterface::ReinitializeDevice>(
+          [](auto& client) { return client->ReinitializeDevice(1); });
+  ASSERT_TRUE(fidl_reinit.is_ok());
+  EXPECT_EQ(ReadBusUintProperty("reinitialization_count"), 2u);
+  EXPECT_EQ(ReadBusUintProperty("total_devices"), 1u);
+
+  // 4. Fatal descriptor error during AddDevice must be tracked on root/usb_bus.
+  driver_test_.RunInEnvironmentTypeContext(
+      [](Environment& env) { env.hci().SetErrorState(ZX_ERR_IO); });
+  EXPECT_EQ(bus_intf.AddDevice(2, 0, USB_SPEED_FULL), ZX_ERR_IO);
+  driver_test_.RunInEnvironmentTypeContext(
+      [](Environment& env) { env.hci().SetErrorState(ZX_OK); });
+
+  EXPECT_EQ(ReadBusUintProperty("descriptor_errors"), 1u);
+  EXPECT_EQ(ReadBusUintProperty("enumeration_failures"), 1u);
+  EXPECT_NULL(ReadInspect().GetByPath({"usb_bus", "devices", "2"}));
+}
+
+TEST_F(BusTest, LazyCallbackQueueDepth) {
+  AddDeviceFidl(1, 0, fdescriptor::UsbSpeed::kFull);
+  fbl::RefPtr<UsbDevice> dev = GetDevice(1);
+  ASSERT_NOT_NULL(dev);
+  auto release_dev = fit::defer([&] { ReleaseDevice(std::move(dev)); });
+
+  const size_t parent_req_size = dev->UsbGetRequestSize();
+  std::optional<usb::Request<>> req1;
+  std::optional<usb::Request<>> req2;
+  std::optional<usb::Request<>> req3;
+  ASSERT_OK(usb::Request<>::Alloc(&req1, 0, 1, parent_req_size));
+  ASSERT_OK(usb::Request<>::Alloc(&req2, 0, 1, parent_req_size));
+  ASSERT_OK(usb::Request<>::Alloc(&req3, 0, 1, parent_req_size));
+
+  struct CallbackState {
+    size_t parent_req_size;
+    libsync::Completion cb1_entered;
+    libsync::Completion unblock_cb1;
+    libsync::Completion cb2_done;
+    libsync::Completion cb3_done;
+  } state{.parent_req_size = parent_req_size};
+
+  auto unblock_guard = fit::defer([&] { state.unblock_cb1.Signal(); });
+
+  usb_request_complete_callback_t cb1 = {
+      .callback = [](void* ctx, usb_request_t* req) {
+        auto* s = static_cast<CallbackState*>(ctx);
+        usb::Request<> owned(req, s->parent_req_size);
+        s->cb1_entered.Signal();
+        s->unblock_cb1.Wait();
+      },
+      .ctx = &state,
+  };
+  usb_request_complete_callback_t cb2 = {
+      .callback = [](void* ctx, usb_request_t* req) {
+        auto* s = static_cast<CallbackState*>(ctx);
+        usb::Request<> owned(req, s->parent_req_size);
+        s->cb2_done.Signal();
+      },
+      .ctx = &state,
+  };
+  usb_request_complete_callback_t cb3 = {
+      .callback = [](void* ctx, usb_request_t* req) {
+        auto* s = static_cast<CallbackState*>(ctx);
+        usb::Request<> owned(req, s->parent_req_size);
+        s->cb3_done.Signal();
+      },
+      .ctx = &state,
+  };
+
+  dev->UsbRequestQueue(req1->take(), &cb1);
+  dev->UsbRequestQueue(req2->take(), &cb2);
+  dev->UsbRequestQueue(req3->take(), &cb3);
+
+  auto pending = driver_test_.RunInEnvironmentTypeContext<usb::BorrowedRequestQueue<void>>(
+      [](Environment& env) { return env.hci().pending_requests(); });
+
+  auto p1 = pending.pop();
+  auto p2 = pending.pop();
+  auto p3 = pending.pop();
+  ASSERT_TRUE(p1.has_value());
+  ASSERT_TRUE(p2.has_value());
+  ASSERT_TRUE(p3.has_value());
+
+  // Complete request 1 and wait until the callback dispatcher is stalled inside cb1.
+  p1->Complete(ZX_OK, 0);
+  state.cb1_entered.Wait();
+
+  // Complete requests 2 and 3 while cb1 holds the callback dispatcher; both remain queued.
+  p2->Complete(ZX_OK, 0);
+  p3->Complete(ZX_OK, 0);
+
+  EXPECT_EQ(ReadDeviceUintProperty(1, "callback_queue_depth"), 2u);
+  EXPECT_EQ(ReadDeviceUintProperty(1, "max_callback_queue_depth"), 2u);
+
+  // Unblock cb1 and wait for the queued completions to drain.
+  state.unblock_cb1.Signal();
+  state.cb2_done.Wait();
+  state.cb3_done.Wait();
+
+  EXPECT_EQ(ReadDeviceUintProperty(1, "callback_queue_depth"), 0u);
+  EXPECT_EQ(ReadDeviceUintProperty(1, "max_callback_queue_depth"), 2u);
 }
 
 }  // namespace usb_bus

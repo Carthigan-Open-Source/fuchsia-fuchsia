@@ -12,12 +12,14 @@
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/fit/defer.h>
+#include <lib/fpromise/promise.h>
 #include <lib/zx/time.h>
 #include <stdio.h>
 #include <zircon/status.h>
 
 #include <algorithm>
 #include <atomic>
+#include <format>
 
 #include <bind/fuchsia/cpp/bind.h>
 #include <bind/fuchsia/usb/cpp/bind.h>
@@ -96,11 +98,13 @@ static const UsbConfigOverride config_overrides[] = {
 // dispatcher because it is unsafe to call out on our own completion callback, which is called on
 // the main thread of the USB HCI driver.
 void UsbDevice::CompleteQueuedRequests() {
+  TRACE_DURATION("usb-bus", "UsbDevice::ProcessCallbacks", "device_id", device_id_);
   UnownedRequestQueue temp_queue;
   {
     fbl::AutoLock lock(&callback_lock_);
     // Copy completed requests to a temp list so we can process them outside of our lock.
     temp_queue = std::move(completed_reqs_);
+    callback_queue_depth_.store(0, std::memory_order_relaxed);
   }
 
   // Call completion callbacks outside of the lock.
@@ -283,6 +287,14 @@ void UsbDevice::QueueCallback(usb_request_t* req) {
   // move original request to completed_reqs list so it can be completed on the
   // callback_dispatcher
   completed_reqs_.push(UnownedRequest(req, parent_req_size_));
+  const size_t depth = callback_queue_depth_.load(std::memory_order_relaxed) + 1;
+  callback_queue_depth_.store(depth, std::memory_order_relaxed);
+  if (depth > max_callback_queue_depth_) {
+    max_callback_queue_depth_ = depth;
+    if (inspect_node_) {
+      max_callback_queue_depth_property_.Set(max_callback_queue_depth_);
+    }
+  }
   if (callback_task_pending_) {
     return;
   }
@@ -694,6 +706,9 @@ zx_status_t UsbDevice::Control(uint8_t request_type, uint8_t request, uint16_t v
   const ControlCompletion::State final_state = control->state.load(std::memory_order_acquire);
   if (final_state == ControlCompletion::State::kAbandoned) {
     has_abandoned_control_.store(true, std::memory_order_release);
+    if (inspect_node_) {
+      control_transfer_errors_property_.Add(1);
+    }
     // The HCI still owns the request; `ControlComplete()` frees it if the HCI ever returns it.
     [[maybe_unused]] usb_request_t* abandoned = req_ref.take();
     cleanup.cancel();
@@ -753,6 +768,9 @@ zx_status_t UsbDevice::Control(uint8_t request_type, uint8_t request, uint16_t v
       status = reset_status;
     }
   }
+  if (status != ZX_OK && inspect_node_) {
+    control_transfer_errors_property_.Add(1);
+  }
   if (status == ZX_OK && !out) {
     size_t actual = req_ref.request()->response.actual;
     if (length > 0) {
@@ -794,6 +812,8 @@ zx_status_t UsbDevice::UsbControlIn(uint8_t request_type, uint8_t request, uint1
 
 void UsbDevice::UsbRequestQueue(usb_request_t* req,
                                 const usb_request_complete_callback_t* complete_cb) {
+  TRACE_DURATION("usb-bus", "UsbDevice::UsbRequestQueue", "device_id", device_id_, "ep",
+                 req->header.ep_address);
   req->header.device_id = device_id_;
   if (req->reset) {
     // Save client's callback in private storage.
@@ -870,8 +890,13 @@ zx_status_t UsbDevice::SetConfiguration(uint8_t configuration, zx_duration_t tim
           kStandardDeviceOut, fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
           configuration, 0, timeout, nullptr, 0, nullptr, 0, nullptr);
       if (status == ZX_OK) {
-        fbl::AutoLock state_lock(&state_lock_);
-        current_config_index_ = index;
+        {
+          fbl::AutoLock state_lock(&state_lock_);
+          current_config_index_ = index;
+        }
+        if (inspect_node_) {
+          current_config_property_.Set(configuration);
+        }
       }
       return status;
     }
@@ -891,6 +916,9 @@ zx_status_t UsbDevice::UsbEnableEndpoint(const usb_endpoint_descriptor_t* ep_des
 }
 
 zx_status_t UsbDevice::UsbResetEndpoint(uint8_t ep_address) {
+  if (inspect_node_) {
+    endpoint_resets_property_.Add(1);
+  }
   if (ep_address == 0) {
     // Serialize EP0 resets under `ep0_cancel_lock_` (see invariant in `usb-device.h`).
     fbl::AutoLock reset_op_lock(&ep0_cancel_lock_);
@@ -1456,24 +1484,53 @@ zx_status_t UsbDevice::HubResetPort(uint32_t port) {
 
 zx::result<fbl::RefPtr<UsbDevice>> UsbDevice::Create(
     const ddk::UsbHciProtocolClient& hci, fidl::ClientEnd<fuchsia_hardware_usb_hci::UsbHci> hci_new,
-    uint32_t device_id, uint32_t hub_id, usb_speed_t speed, async_dispatcher_t* dispatcher) {
+    uint32_t device_id, uint32_t hub_id, usb_speed_t speed, async_dispatcher_t* dispatcher,
+    inspect::Node inspect_node, inspect::UintProperty* descriptor_errors) {
   fbl::AllocChecker ac;
-  auto device =
-      fbl::MakeRefCountedChecked<UsbDevice>(&ac, hci, std::move(hci_new), device_id, hub_id, speed,
-                                            fbl::MakeRefCounted<UsbWaiterImpl>(), dispatcher);
+  auto device = fbl::MakeRefCountedChecked<UsbDevice>(
+      &ac, hci, std::move(hci_new), device_id, hub_id, speed, fbl::MakeRefCounted<UsbWaiterImpl>(),
+      dispatcher, std::move(inspect_node));
   if (!ac.check()) {
     return zx::error(ZX_ERR_NO_MEMORY);
   }
 
-  auto status = device->Init();
+  auto status = device->Init(descriptor_errors);
   if (status != ZX_OK) {
-    fdf::error("Failed to Init UsbDevice: {}", zx_status_get_string(status));
+    fdf::error("Device {} (hub {}, speed {}): Failed to Init UsbDevice: {}", device_id, hub_id,
+               speed, zx_status_get_string(status));
     return zx::error(status);
   }
   return zx::ok(std::move(device));
 }
 
-zx_status_t UsbDevice::Init() {
+zx_status_t UsbDevice::Init(inspect::UintProperty* descriptor_errors) {
+  TRACE_DURATION("usb-bus", "UsbDevice::Init", "device_id", device_id_, "speed", speed_);
+
+  auto record_descriptor_error = [&] {
+    if (descriptor_errors != nullptr) {
+      descriptor_errors->Add(1);
+    }
+  };
+
+  if (inspect_node_) {
+    hub_id_property_ = inspect_node_.CreateUint("hub_id", hub_id_);
+    speed_property_ = inspect_node_.CreateString(
+        "speed", std::format("{}", static_cast<fdescriptor::UsbSpeed>(speed_)));
+    endpoint_resets_property_ = inspect_node_.CreateUint("endpoint_resets", 0);
+    control_transfer_errors_property_ = inspect_node_.CreateUint("control_transfer_errors", 0);
+    reinit_without_reset_errors_property_ =
+        inspect_node_.CreateUint("reinit_without_reset_errors", 0);
+    descriptor_retries_property_ = inspect_node_.CreateUint("descriptor_retries", 0);
+    max_callback_queue_depth_property_ = inspect_node_.CreateUint("max_callback_queue_depth", 0);
+    callback_queue_lazy_values_ = inspect_node_.CreateLazyValues("callback_queue", [this] {
+      inspect::Inspector inspector;
+      inspector.GetRoot().CreateUint("callback_queue_depth",
+                                     callback_queue_depth_.load(std::memory_order_relaxed),
+                                     &inspector);
+      return fpromise::make_ok_promise(std::move(inspector));
+    });
+  }
+
   parent_req_size_ = hci_.GetRequestSize();
 
   // read device descriptor
@@ -1496,6 +1553,9 @@ zx_status_t UsbDevice::Init() {
         return desc_status;
       }
       if (attempt + 1 < kGetDescriptorMaxAttempts) {
+        if (inspect_node_) {
+          descriptor_retries_property_.Add(1);
+        }
         fdf::warn(
             "Init: GetDescriptor(type=0x{:02x}, index={}, len={}) failed ({}, actual={}, "
             "bDescriptorType=0x{:02x}) on attempt {}/{}; retrying",
@@ -1512,8 +1572,20 @@ zx_status_t UsbDevice::Init() {
   auto status = get_descriptor_with_retry(fdescriptor::DescriptorType::kDevice, 0, &device_desc_,
                                           sizeof(device_desc_), &actual);
   if (status != ZX_OK) {
-    fdf::error("{}: GetDescriptor(kDevice) failed", __func__);
+    record_descriptor_error();
+    fdf::error("Device {} (hub {}, speed {}): GetDescriptor(kDevice) failed: {}", device_id_,
+               hub_id_, speed_, zx_status_get_string(status));
     return status;
+  }
+
+  if (inspect_node_) {
+    vid_property_ = inspect_node_.CreateUint("vid", le16toh(device_desc_.id_vendor));
+    pid_property_ = inspect_node_.CreateUint("pid", le16toh(device_desc_.id_product));
+    device_class_property_ = inspect_node_.CreateUint("device_class", device_desc_.b_device_class);
+    device_subclass_property_ =
+        inspect_node_.CreateUint("device_subclass", device_desc_.b_device_sub_class);
+    device_protocol_property_ =
+        inspect_node_.CreateUint("device_protocol", device_desc_.b_device_protocol);
   }
 
   const uint8_t num_configurations = device_desc_.b_num_configurations;
@@ -1530,11 +1602,14 @@ zx_status_t UsbDevice::Init() {
     status = get_descriptor_with_retry(fdescriptor::DescriptorType::kConfiguration, config,
                                        &config_desc_header, sizeof(config_desc_header), &actual);
     if (status != ZX_OK) {
-      fdf::error("{}: GetDescriptor(kConfiguration) failed", __func__);
+      record_descriptor_error();
+      fdf::error("Device {}: GetDescriptor(kConfiguration) config {} failed: {}", device_id_,
+                 config, zx_status_get_string(status));
       return status;
     }
     uint16_t config_desc_size = letoh16(config_desc_header.w_total_length);
     if (config_desc_size < sizeof(config_desc_header)) {
+      record_descriptor_error();
       fdf::error(
           "{}: GetDescriptor(kConfiguration) gave length shorter than self: "
           "expected at least {}, got {}",
@@ -1551,7 +1626,9 @@ zx_status_t UsbDevice::Init() {
     status = get_descriptor_with_retry(fdescriptor::DescriptorType::kConfiguration, config,
                                        config_desc, config_desc_size, &actual);
     if (status != ZX_OK) {
-      fdf::error("{}: GetDescriptor(kConfiguration) failed", __func__);
+      record_descriptor_error();
+      fdf::error("Device {}: GetDescriptor(kConfiguration) config {} full read failed: {}",
+                 device_id_, config, zx_status_get_string(status));
       return status;
     }
 
@@ -1561,6 +1638,7 @@ zx_status_t UsbDevice::Init() {
     // match the number of bytes the descriptor said we should
     // expect when we first asked for the descriptor header, return an error.
     if (actual != config_desc_size) {
+      record_descriptor_error();
       fdf::error("{} GetDescriptor(kConfiguration) config {} expected {} bytes, got {}", __func__,
                  config, config_desc_size, actual);
       return ZX_ERR_IO;
@@ -1572,6 +1650,7 @@ zx_status_t UsbDevice::Init() {
     uint16_t config_desc_size_on_second_read =
         letoh16(reinterpret_cast<usb_configuration_descriptor_t*>(config_desc)->w_total_length);
     if (actual != config_desc_size_on_second_read) {
+      record_descriptor_error();
       fdf::error(
           "{} GetDescriptor(kConfiguration) config {} length changed between reads: "
           "was {} bytes, then became {}",
@@ -1615,8 +1694,12 @@ zx_status_t UsbDevice::Init() {
                          fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
                          config_value, 0, ZX_TIME_INFINITE, nullptr, 0);
   if (status != ZX_OK) {
-    fdf::error("{}: kSetConfiguration failed", __func__);
+    fdf::error("Device {}: kSetConfiguration to {} failed: {}", device_id_, config_value,
+               zx_status_get_string(status));
     return status;
+  }
+  if (inspect_node_) {
+    current_config_property_ = inspect_node_.CreateUint("current_configuration", config_value);
   }
   fdf::info("* found USB device (0x{:04x}:0x{:04x}, USB {:x}.{:x}) config {}",
             device_desc_.id_vendor, device_desc_.id_product, device_desc_.bcd_usb >> 8,
@@ -1629,16 +1712,23 @@ zx_status_t UsbDevice::Init() {
 
 zx_status_t UsbDevice::Reinitialize() {
   fbl::AutoLock config_lock(&set_config_lock_);
+  bool resetting = false;
   uint8_t config_value = 0;
   {
     fbl::AutoLock state_lock(&state_lock_);
-    if (!resetting_) {
-      fdf::error("{}: resetting_ not set", __func__);
-      return ZX_ERR_BAD_STATE;
+    resetting = resetting_;
+    if (resetting) {
+      auto* descriptor = reinterpret_cast<usb_configuration_descriptor_t*>(
+          config_descs_[current_config_index_].data());
+      config_value = descriptor->b_configuration_value;
     }
-    auto* descriptor = reinterpret_cast<usb_configuration_descriptor_t*>(
-        config_descs_[current_config_index_].data());
-    config_value = descriptor->b_configuration_value;
+  }
+  if (!resetting) {
+    if (inspect_node_) {
+      reinit_without_reset_errors_property_.Add(1);
+    }
+    fdf::error("{}: Device {}: reinitialize failed, resetting_ not set", __func__, device_id_);
+    return ZX_ERR_BAD_STATE;
   }
   // Keep `resetting_ = true` across the SET_CONFIGURATION EP0 transfer so a concurrent
   // `UsbResetDevice()` cannot start another reset while configuration restoration is in flight,

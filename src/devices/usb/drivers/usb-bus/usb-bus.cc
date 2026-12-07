@@ -12,6 +12,8 @@
 #include <lib/sync/completion.h>
 #include <string.h>
 
+#include <string>
+
 #include <fbl/alloc_checker.h>
 
 #include "src/devices/usb/drivers/usb-bus/usb-device.h"
@@ -25,7 +27,16 @@ UsbBus::UsbBus() : fdf::DriverBase2(kDriverName) {}
 UsbBus::~UsbBus() = default;
 
 zx::result<> UsbBus::Start(fdf::DriverContext context) {
+  inspector_.emplace(context.CreateInspector(this));
   incoming_ = std::shared_ptr<fdf::Namespace>(context.take_incoming());
+
+  root_node_ = inspector_->root().CreateChild("usb_bus");
+  total_devices_ = root_node_.CreateUint("total_devices", 0);
+  enumeration_failures_ = root_node_.CreateUint("enumeration_failures", 0);
+  descriptor_errors_ = root_node_.CreateUint("descriptor_errors", 0);
+  reinitialization_count_ = root_node_.CreateUint("reinitialization_count", 0);
+  hub_port_resets_ = root_node_.CreateUint("hub_port_resets", 0);
+  devices_node_ = root_node_.CreateChild("devices");
 
   // Parent must support HCI protocol.
   zx::result hci = compat::ConnectBanjo<ddk::UsbHciProtocolClient>(incoming_);
@@ -96,7 +107,10 @@ void UsbBus::Stop(fdf::StopCompleter completer) {
 
 void UsbBus::RemoveAllDevices() {
   for (auto& device : devices_) {
-    device.reset();
+    if (device != nullptr) {
+      device.reset();
+      total_devices_.Subtract(1);
+    }
   }
 }
 
@@ -120,28 +134,44 @@ zx_status_t UsbBus::RunOnDispatcher(fit::function<zx_status_t()> task) {
 
 zx_status_t UsbBus::UsbBusInterfaceAddDevice(uint32_t device_id, uint32_t hub_id,
                                              usb_speed_t speed) {
+  TRACE_DURATION("usb-bus", "UsbBus::AddDevice", "device_id", device_id, "hub_id", hub_id);
   return RunOnDispatcher([this, device_id, hub_id, speed]() -> zx_status_t {
     if (stopping_) {
       return ZX_ERR_BAD_STATE;
     }
     if (device_id >= devices_.size()) {
+      fdf::error("UsbBusInterfaceAddDevice: device_id {} out of range (max {})", device_id,
+                 devices_.size());
+      enumeration_failures_.Add(1);
       return ZX_ERR_INVALID_ARGS;
     }
     if (devices_[device_id] != nullptr) {
+      fdf::error("UsbBusInterfaceAddDevice: device_id {} already exists", device_id);
+      enumeration_failures_.Add(1);
       return ZX_ERR_BAD_STATE;
     }
 
     zx::result client = incoming_->Connect<fuchsia_hardware_usb_hci::UsbHciService::Device>();
     if (client.is_error()) {
-      fdf::error("Failed to connect fidl protocol");
+      fdf::error("Device {} (hub {}): failed to connect fidl protocol: {}", device_id, hub_id,
+                 client);
+      enumeration_failures_.Add(1);
       return client.error_value();
     }
 
-    zx::result device =
-        UsbDevice::Create(hci_, std::move(*client), device_id, hub_id, speed, dispatcher());
+    inspect::Node dev_node;
+    if (devices_node_) {
+      dev_node = devices_node_.CreateChild(std::to_string(device_id));
+    }
+
+    zx::result device = UsbDevice::Create(hci_, std::move(*client), device_id, hub_id, speed,
+                                          dispatcher(), std::move(dev_node), &descriptor_errors_);
     fdf::info("UsbBusInterfaceAddDevice device_id={} hub_id={} speed={} status={}", device_id,
               hub_id, speed, device.status_string());
     if (device.is_error()) {
+      fdf::error("Device {} (hub {}, speed {}): UsbDevice::Create failed: {}", device_id, hub_id,
+                 speed, device.status_string());
+      enumeration_failures_.Add(1);
       return device.error_value();
     }
 
@@ -153,8 +183,11 @@ zx_status_t UsbBus::UsbBusInterfaceAddDevice(uint32_t device_id, uint32_t hub_id
       fdf::error("Failed to add child node for device {}: {}", device_id,
                  zx_status_get_string(status));
       devices_[device_id].reset();
+      enumeration_failures_.Add(1);
+      return status;
     }
-    return status;
+    total_devices_.Add(1);
+    return ZX_OK;
   });
 }
 
@@ -169,12 +202,14 @@ void UsbBus::AddDevice(AddDeviceRequest& request, AddDeviceCompleter::Sync& comp
 }
 
 zx_status_t UsbBus::UsbBusInterfaceRemoveDevice(uint32_t device_id) {
+  TRACE_DURATION("usb-bus", "UsbBus::RemoveDevice", "device_id", device_id);
   return RunOnDispatcher([this, device_id]() -> zx_status_t {
     if (stopping_) {
       return ZX_ERR_BAD_STATE;
     }
     if (device_id >= devices_.size()) {
-      fdf::error("device_id ({}) out of range", device_id);
+      fdf::error("UsbBusInterfaceRemoveDevice: device_id {} out of range (max {})", device_id,
+                 devices_.size());
       return ZX_ERR_INVALID_ARGS;
     }
 
@@ -214,16 +249,19 @@ void UsbBus::RemoveDevice(RemoveDeviceRequest& request, RemoveDeviceCompleter::S
 }
 
 zx_status_t UsbBus::UsbBusInterfaceResetPort(uint32_t hub_id, uint32_t port, bool enumerating) {
+  TRACE_DURATION("usb-bus", "UsbBus::ResetPort", "hub_id", hub_id, "port", port, "enumerating",
+                 enumerating);
   if (hub_id >= devices_.size()) {
-    fdf::error("{}: hub_id out of range", __func__);
+    fdf::error("{}: hub_id {} out of range (max {})", __func__, hub_id, devices_.size());
     return ZX_ERR_INVALID_ARGS;
   }
   auto device = devices_[hub_id];
   if (device == nullptr) {
-    fdf::error("hub not found in {}", __func__);
+    fdf::error("{}: hub {} not found", __func__, hub_id);
     return ZX_ERR_INVALID_ARGS;
   }
 
+  hub_port_resets_.Add(1);
   auto status = device->HubResetPort(port);
 
   // If we are calling reset in the middle of enumerating,
@@ -245,20 +283,24 @@ void UsbBus::ResetPort(ResetPortRequest& request, ResetPortCompleter::Sync& comp
 }
 
 zx_status_t UsbBus::UsbBusInterfaceReinitializeDevice(uint32_t device_id) {
+  TRACE_DURATION("usb-bus", "UsbBus::ReinitializeDevice", "device_id", device_id);
   return RunOnDispatcher([this, device_id]() -> zx_status_t {
     if (stopping_) {
       return ZX_ERR_BAD_STATE;
     }
     if (device_id >= devices_.size()) {
-      fdf::error("UsbBusInterfaceReinitializeDevice: device_id out of range");
+      fdf::error("UsbBusInterfaceReinitializeDevice: device_id {} out of range (max {})", device_id,
+                 devices_.size());
       return ZX_ERR_INVALID_ARGS;
     }
 
     auto& device = devices_[device_id];
     if (device == nullptr) {
-      fdf::error("could not find device {}", device_id);
+      fdf::error("UsbBusInterfaceReinitializeDevice: could not find device {}", device_id);
       return ZX_ERR_INTERNAL;
     }
+
+    reinitialization_count_.Add(1);
 
     // Check if the USB device descriptor changed, in which case we need to force the device to
     // re-enumerate so we can load the uploaded device driver.
@@ -300,6 +342,7 @@ zx_status_t UsbBus::UsbBusInterfaceReinitializeDevice(uint32_t device_id) {
 void UsbBus::ReinitializeDevice(ReinitializeDeviceRequest& request,
                                 ReinitializeDeviceCompleter::Sync& completer) {
   uint32_t device_id = request.device_id();
+  TRACE_DURATION("usb-bus", "UsbBus::ReinitializeDevice", "device_id", device_id);
   if (device_id >= devices_.size()) {
     completer.Reply(zx::error(ZX_ERR_INVALID_ARGS));
     return;
@@ -323,6 +366,7 @@ void UsbBus::ReinitializeDevice(ReinitializeDeviceRequest& request,
                                                 .completer = completer.ToAsync(),
                                             });
 
+  reinitialization_count_.Add(1);
   device->AsyncRemove();
 }
 
@@ -337,7 +381,10 @@ void UsbBus::OnDeviceRemoved(UsbDevice* device) {
   }
 
   // This may destroy |device|.
-  devices_[device_id].reset();
+  if (devices_[device_id] != nullptr) {
+    devices_[device_id].reset();
+    total_devices_.Subtract(1);
+  }
 
   if (auto it = remove_completers_.find(device_id); it != remove_completers_.end()) {
     it->second.Reply(zx::ok());
