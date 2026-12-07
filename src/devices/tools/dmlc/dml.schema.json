@@ -259,7 +259,7 @@
                 },
                 "node_name": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "Explicit node name rule (fuchsia.NAME). Supports string or array for 'accept'."
+                    "description": "Explicit node name rule (fuchsia.NAME). Supports string or array for 'accept' in non-composite program.bind. On composite parents in 'use', only allowed as the sole bind constraint with a single string matching the parent's 'name'."
                 },
                 "pci": {
                     "$ref": "#/definitions/PciBind"

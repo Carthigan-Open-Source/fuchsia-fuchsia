@@ -62,6 +62,89 @@ pub fn validate_no_shorthand_rules(bind: &DmlBind) -> Result<(), anyhow::Error> 
     Ok(())
 }
 
+fn has_non_node_name_constraint(bind: &DmlBind) -> bool {
+    bind.protocol.is_some()
+        || bind.service.is_some()
+        || bind.compat.is_some()
+        || bind.pci.as_ref().is_some_and(|p| {
+            p.vid.is_some()
+                || p.did.is_some()
+                || p.class.is_some()
+                || p.subclass.is_some()
+                || p.interface.is_some()
+        })
+        || bind.usb.as_ref().is_some_and(|u| {
+            u.vid.is_some()
+                || u.pid.is_some()
+                || u.class.is_some()
+                || u.subclass.is_some()
+                || u.protocol.is_some()
+        })
+        || bind
+            .acpi
+            .as_ref()
+            .is_some_and(|a| a.hid.is_some() || a.first_cid.is_some() || a.bus_type.is_some())
+        || bind.rules.as_ref().is_some_and(|r| !r.is_empty())
+}
+
+fn validate_composite_node_name_value(
+    parent_name: &str,
+    node_name: &Value,
+    has_other_constraint: bool,
+) -> Result<(), anyhow::Error> {
+    match node_name {
+        Value::String(s) if s == parent_name => {
+            if has_other_constraint {
+                return Err(anyhow!(
+                    "Redundant 'node_name: \"{s}\"' on composite parent '{parent_name}': driver-index already enforces fuchsia.NAME parity with the parent name. Omit 'node_name' and ensure producers publish fuchsia.NAME."
+                ));
+            }
+            Ok(())
+        }
+        Value::Array(_) => Err(anyhow!(
+            "Invalid array 'node_name' on composite parent '{parent_name}': driver-index rejects any parent whose fuchsia.NAME != \"{parent_name}\" before running bind bytecode."
+        )),
+        other => Err(anyhow!(
+            "Unsatisfiable 'node_name: {other}' on composite parent '{parent_name}': driver-index rejects any parent whose fuchsia.NAME != \"{parent_name}\" before running bind bytecode."
+        )),
+    }
+}
+
+/// Validates `node_name` usage on a composite parent's `bind` block (and its `one_of` branches).
+///
+/// On composite parents:
+/// - `node_name` with a value `!= parent_name` or an array `[...]` is unsatisfiable in
+///   `driver-index` and rejected.
+/// - `node_name: <parent_name>` is redundant and rejected whenever the parent already has any
+///   other bind constraint (`service`, `protocol`, any other `bind:` field, or `one_of`).
+/// - `node_name: <parent_name>` is allowed only when it is the sole bind constraint on the parent.
+pub fn validate_composite_parent_node_name(
+    parent_name: &str,
+    has_parent_capability: bool,
+    bind: &DmlBind,
+) -> Result<(), anyhow::Error> {
+    let has_one_of = bind.one_of.as_ref().is_some_and(|v| !v.is_empty());
+    let has_outer_other = has_parent_capability || has_non_node_name_constraint(bind);
+
+    if let Some(node_name) = &bind.node_name {
+        validate_composite_node_name_value(parent_name, node_name, has_outer_other || has_one_of)?;
+    }
+
+    if let Some(alts) = &bind.one_of {
+        for alt in alts {
+            if let Some(node_name) = &alt.node_name {
+                let has_other = has_outer_other
+                    || bind.node_name.is_some()
+                    || has_non_node_name_constraint(alt)
+                    || alts.len() > 1;
+                validate_composite_node_name_value(parent_name, node_name, has_other)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct PrimaryParent {
     pub node: String,
@@ -599,10 +682,16 @@ pub fn generate_bind_file(
     validate_no_shorthand_rules(bind)?;
     if let Some(primary) = primary {
         validate_no_shorthand_rules(&primary.bind)?;
+        validate_composite_parent_node_name(&primary.node, false, &primary.bind)?;
     }
     for parent in additional_parents {
         if let Some(parent_bind) = &parent.bind {
             validate_no_shorthand_rules(parent_bind)?;
+            validate_composite_parent_node_name(
+                &parent.parent_name,
+                parent.service_name.is_some(),
+                parent_bind,
+            )?;
         }
     }
 
@@ -1577,5 +1666,190 @@ mod tests {
         assert!(content.contains(expected_primary), "Got:\n{content}");
         assert!(content.contains(expected_extra), "Got:\n{content}");
         assert!(!content.contains("if "), "Got:\n{content}");
+    }
+
+    #[test]
+    fn test_composite_parent_node_name_validation() {
+        let primary = PrimaryParent {
+            node: "pdev".to_string(),
+            bind: DmlBind {
+                compat: Some(Value::String("vendor,dev".to_string())),
+                ..Default::default()
+            },
+        };
+
+        // 1. Non-composite `program.bind` `node_name` is always allowed (including with other rules
+        //    or arrays).
+        let non_composite: DmlBind = serde_json::from_value(serde_json::json!({
+            "service": "fuchsia.hardware.i2c.Service",
+            "node_name": ["a", "b"],
+        }))
+        .unwrap();
+        assert!(generate_bind_file("non_comp", &non_composite, None, &[], "2026").is_ok());
+
+        // 2. Sole-property composite parent (`node_name == parent_name`, no service/protocol or
+        //    other bind fields) is allowed.
+        let sole_parent = vec![AdditionalParentInfo {
+            parent_name: "interrupt-controller-0".to_string(),
+            service_name: None,
+            optional: false,
+            bind: Some(DmlBind {
+                node_name: Some(Value::String("interrupt-controller-0".to_string())),
+                ..Default::default()
+            }),
+        }];
+        let content =
+            generate_bind_file("comp", &DmlBind::default(), Some(&primary), &sole_parent, "2026")
+                .unwrap();
+        assert!(content.contains(
+            "parent \"interrupt-controller-0\" {\n  fuchsia.NAME == \"interrupt-controller-0\";\n}"
+        ));
+
+        // 3. Composite parent with `service` + `node_name: "<same>"` is rejected.
+        let with_service = vec![AdditionalParentInfo {
+            parent_name: "register-reset".to_string(),
+            service_name: Some("fuchsia.hardware.registers.Service".to_string()),
+            optional: false,
+            bind: Some(DmlBind {
+                node_name: Some(Value::String("register-reset".to_string())),
+                ..Default::default()
+            }),
+        }];
+        let err =
+            generate_bind_file("comp", &DmlBind::default(), Some(&primary), &with_service, "2026")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("Redundant 'node_name: \"register-reset\"'"), "{err}");
+
+        // 4. Composite parent with `node_name: "<same>"` + another bind rule is rejected.
+        let with_rules = vec![AdditionalParentInfo {
+            parent_name: "adc-0".to_string(),
+            service_name: None,
+            optional: false,
+            bind: Some(
+                serde_json::from_value(serde_json::json!({
+                    "node_name": "adc-0",
+                    "rules": { "fuchsia.ID": 0 },
+                }))
+                .unwrap(),
+            ),
+        }];
+        let err =
+            generate_bind_file("comp", &DmlBind::default(), Some(&primary), &with_rules, "2026")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("Redundant 'node_name: \"adc-0\"'"), "{err}");
+
+        // 5. Composite parent with `node_name: "<different>"` is rejected.
+        let mismatched = vec![AdditionalParentInfo {
+            parent_name: "interrupt-controller-0".to_string(),
+            service_name: None,
+            optional: false,
+            bind: Some(DmlBind {
+                node_name: Some(Value::String("interrupt-controller-1".to_string())),
+                ..Default::default()
+            }),
+        }];
+        let err =
+            generate_bind_file("comp", &DmlBind::default(), Some(&primary), &mismatched, "2026")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("Unsatisfiable 'node_name:"), "{err}");
+
+        // 6. Composite parent with array `node_name` is rejected.
+        let array_name = vec![AdditionalParentInfo {
+            parent_name: "interrupt-controller-0".to_string(),
+            service_name: None,
+            optional: false,
+            bind: Some(
+                serde_json::from_value(serde_json::json!({
+                    "node_name": ["interrupt-controller-0", "interrupt-controller-1"],
+                }))
+                .unwrap(),
+            ),
+        }];
+        let err =
+            generate_bind_file("comp", &DmlBind::default(), Some(&primary), &array_name, "2026")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("Invalid array 'node_name'"), "{err}");
+
+        // 7. Composite parent with `one_of` branch containing redundant `node_name` is rejected.
+        let one_of_redundant = vec![AdditionalParentInfo {
+            parent_name: "adc-0".to_string(),
+            service_name: None,
+            optional: false,
+            bind: Some(
+                serde_json::from_value(serde_json::json!({
+                    "one_of": [
+                        { "node_name": "adc-0", "rules": { "fuchsia.ID": 0 } },
+                        { "node_name": "adc-0", "rules": { "fuchsia.ID": 1 } },
+                    ],
+                }))
+                .unwrap(),
+            ),
+        }];
+        let err = generate_bind_file(
+            "comp",
+            &DmlBind::default(),
+            Some(&primary),
+            &one_of_redundant,
+            "2026",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Redundant 'node_name: \"adc-0\"'"), "{err}");
+
+        // 8. 1-element array `node_name: ["x"]` on composite parent is rejected.
+        let single_elem_array = vec![AdditionalParentInfo {
+            parent_name: "x".to_string(),
+            service_name: None,
+            optional: false,
+            bind: Some(serde_json::from_value(serde_json::json!({ "node_name": ["x"] })).unwrap()),
+        }];
+        let err = generate_bind_file(
+            "comp",
+            &DmlBind::default(),
+            Some(&primary),
+            &single_elem_array,
+            "2026",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Invalid array 'node_name'"), "{err}");
+
+        // 9. Multi-branch `one_of: [{ node_name: "x" }, { compat: "vendor,a" }]` is rejected.
+        let one_of_mixed = vec![AdditionalParentInfo {
+            parent_name: "x".to_string(),
+            service_name: None,
+            optional: false,
+            bind: Some(
+                serde_json::from_value(serde_json::json!({
+                    "one_of": [
+                        { "node_name": "x" },
+                        { "compat": "vendor,a" },
+                    ],
+                }))
+                .unwrap(),
+            ),
+        }];
+        let err =
+            generate_bind_file("comp", &DmlBind::default(), Some(&primary), &one_of_mixed, "2026")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("Redundant 'node_name: \"x\"'"), "{err}");
+
+        // 10. Sole-property primary parent `{ node: "foo", bind: { node_name: "foo" } }` is allowed.
+        let sole_primary = PrimaryParent {
+            node: "foo".to_string(),
+            bind: DmlBind {
+                node_name: Some(Value::String("foo".to_string())),
+                ..Default::default()
+            },
+        };
+        let content =
+            generate_bind_file("comp", &DmlBind::default(), Some(&sole_primary), &[], "2026")
+                .unwrap();
+        assert!(content.contains("primary parent \"foo\" {\n  fuchsia.NAME == \"foo\";\n}"));
     }
 }

@@ -3,7 +3,8 @@
 // found in the LICENSE file.
 
 use crate::bind_generator::{
-    AdditionalParentInfo, PrimaryParent, generate_bind_file, validate_no_shorthand_rules,
+    AdditionalParentInfo, PrimaryParent, generate_bind_file, validate_composite_parent_node_name,
+    validate_no_shorthand_rules,
 };
 use crate::cml_generator::de_duplicate_use_entries;
 use crate::constants::{IncludeOptions, write_depfile};
@@ -169,6 +170,11 @@ pub fn compile_driver(args: &CompileDriverArgs, year: &str) -> Result<(), anyhow
 
                     if let Some(b) = &bind {
                         validate_no_shorthand_rules(b)?;
+                        validate_composite_parent_node_name(
+                            parent_name,
+                            service_name.is_some(),
+                            b,
+                        )?;
                     }
 
                     if primary {
@@ -1611,24 +1617,14 @@ mod tests {
             &dml_path,
             r#"{
                 name: "sample",
-                composite_name: "sample",
-                use: [
-                    {
-                        name: "pdev",
-                        primary: true,
-                        bind: { compat: "vendor,sample" },
+                program: {
+                    bind: {
+                        one_of: [
+                            { node_name: "adc-0", rules: { "fuchsia.ID": 0 } },
+                            { node_name: "adc-0", rules: { "fuchsia.ID": 1 } },
+                        ],
                     },
-                    {
-                        name: "adc-0",
-                        service: "fuchsia.hardware.adc.Service",
-                        bind: {
-                            one_of: [
-                                { node_name: "adc-0", rules: { "fuchsia.ID": 0 } },
-                                { node_name: "adc-0", rules: { "fuchsia.ID": 1 } },
-                            ],
-                        },
-                    },
-                ],
+                },
             }"#,
         )
         .unwrap();
@@ -1649,17 +1645,158 @@ mod tests {
         compile_driver(&args, "2026").unwrap();
         let bind_content = std::fs::read_to_string(&bind_path).unwrap();
         let expected = concat!(
-            "parent \"adc-0\" {\n",
-            "  fuchsia.Service == \"fuchsia.hardware.adc.Service\";\n",
-            "  if fuchsia.NAME == \"adc-0\" {\n",
-            "      fuchsia.ID == 0;\n",
-            "  } else {\n",
-            "      fuchsia.NAME == \"adc-0\";\n",
-            "      fuchsia.ID == 1;\n",
-            "  }\n",
+            "if fuchsia.NAME == \"adc-0\" {\n",
+            "    fuchsia.ID == 0;\n",
+            "} else {\n",
+            "    fuchsia.NAME == \"adc-0\";\n",
+            "    fuchsia.ID == 1;\n",
             "}\n",
         );
         assert!(bind_content.contains(expected), "Expected:\n{expected}\n\nGot:\n{bind_content}");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_compile_driver_composite_node_name_validation() {
+        let temp_dir = std::env::temp_dir().join("test_temp_composite_node_name_validation");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let dml_path = temp_dir.join("sample.dml");
+        let bind_path = temp_dir.join("sample.bind");
+        let cml_path = temp_dir.join("sample.cml");
+
+        let args = CompileDriverArgs {
+            input_file: dml_path.to_str().unwrap().to_string(),
+            h_output: None,
+            cc_output: None,
+            rs_output: None,
+            cml_output: Some(cml_path.to_str().unwrap().to_string()),
+            bind_output: Some(bind_path.to_str().unwrap().to_string()),
+            namespace: None,
+            includeroot: None,
+            includepath: vec![],
+            depfile: None,
+        };
+
+        // Allowed: sole-property composite parent (`node_name == name`, no service/protocol).
+        let allowed_dml = r#"{
+            name: "sample",
+            use: [
+                { name: "pdev", service: "fuchsia.hardware.platform.device.Service", primary: true, bind: { compat: "vendor,sample" } },
+                { name: "interrupt-controller-0", bind: { node_name: "interrupt-controller-0" } },
+                { name: "foo", protocol: ["fuchsia.foo.A", "fuchsia.foo.B"], bind: { node_name: "foo" } },
+            ],
+        }"#;
+        std::fs::write(&dml_path, allowed_dml).unwrap();
+        compile_driver(&args, "2026").unwrap();
+
+        // Allowed: sole-property primary parent (`node_name == name`, no service/protocol).
+        let sole_primary_dml = r#"{
+            name: "sample",
+            use: [
+                { name: "foo", primary: true, bind: { node_name: "foo" } },
+            ],
+        }"#;
+        std::fs::write(&dml_path, sole_primary_dml).unwrap();
+        compile_driver(&args, "2026").unwrap();
+
+        let rejected_cases = [
+            // Redundant with top-level `service`
+            (
+                r#"{
+                    name: "sample",
+                    use: [
+                        { name: "pdev", service: "fuchsia.hardware.platform.device.Service", primary: true, bind: { compat: "vendor,sample" } },
+                        { name: "register-reset", service: "fuchsia.hardware.registers.Service", bind: { node_name: "register-reset" } },
+                    ],
+                }"#,
+                "Redundant 'node_name: \"register-reset\"'",
+            ),
+            // Redundant with top-level `service` on primary pdev parent
+            (
+                r#"{
+                    name: "sample",
+                    use: [
+                        { name: "pdev", service: "fuchsia.hardware.platform.device.Service", primary: true, bind: { node_name: "pdev" } },
+                    ],
+                }"#,
+                "Redundant 'node_name: \"pdev\"'",
+            ),
+            // Redundant with another bind field
+            (
+                r#"{
+                    name: "sample",
+                    use: [
+                        { name: "pdev", primary: true, bind: { compat: "vendor,sample" } },
+                        { name: "adc-0", bind: { node_name: "adc-0", rules: { "fuchsia.ID": 0 } } },
+                    ],
+                }"#,
+                "Redundant 'node_name: \"adc-0\"'",
+            ),
+            // Mismatched node_name
+            (
+                r#"{
+                    name: "sample",
+                    use: [
+                        { name: "pdev", primary: true, bind: { compat: "vendor,sample" } },
+                        { name: "interrupt-controller-0", bind: { node_name: "other" } },
+                    ],
+                }"#,
+                "Unsatisfiable 'node_name:",
+            ),
+            // Array node_name (multi-element and 1-element)
+            (
+                r#"{
+                    name: "sample",
+                    use: [
+                        { name: "pdev", primary: true, bind: { compat: "vendor,sample" } },
+                        { name: "interrupt-controller-0", bind: { node_name: ["interrupt-controller-0", "other"] } },
+                    ],
+                }"#,
+                "Invalid array 'node_name'",
+            ),
+            (
+                r#"{
+                    name: "sample",
+                    use: [
+                        { name: "pdev", primary: true, bind: { compat: "vendor,sample" } },
+                        { name: "x", bind: { node_name: ["x"] } },
+                    ],
+                }"#,
+                "Invalid array 'node_name'",
+            ),
+            // Redundant inside one_of branch (with rules and with mixed branch)
+            (
+                r#"{
+                    name: "sample",
+                    use: [
+                        { name: "pdev", primary: true, bind: { compat: "vendor,sample" } },
+                        { name: "adc-0", service: "fuchsia.hardware.adc.Service", bind: { one_of: [ { node_name: "adc-0", rules: { "fuchsia.ID": 0 } }, { node_name: "adc-0", rules: { "fuchsia.ID": 1 } } ] } },
+                    ],
+                }"#,
+                "Redundant 'node_name: \"adc-0\"'",
+            ),
+            (
+                r#"{
+                    name: "sample",
+                    use: [
+                        { name: "pdev", primary: true, bind: { compat: "vendor,sample" } },
+                        { name: "x", bind: { one_of: [ { node_name: "x" }, { compat: "vendor,a" } ] } },
+                    ],
+                }"#,
+                "Redundant 'node_name: \"x\"'",
+            ),
+        ];
+
+        for (bad_dml, expected) in rejected_cases {
+            std::fs::write(&dml_path, bad_dml).unwrap();
+            let err = compile_driver(&args, "2026").unwrap_err().to_string();
+            assert!(
+                err.contains(expected),
+                "Expected '{expected}' in error for {bad_dml}, got: {err}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

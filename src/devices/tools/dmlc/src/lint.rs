@@ -1060,9 +1060,17 @@ impl<'a> Linter<'a> {
             }
 
             let is_primary = obj.get("primary").and_then(|v| v.as_bool()).unwrap_or(false);
-            let is_named = obj.get("name").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty())
-                || obj.get("instance_name").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty());
+            let parent_name =
+                obj.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).or_else(|| {
+                    obj.get("instance_name").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+                });
+            let is_named = parent_name.is_some();
             let top_service = obj.get("service").and_then(|v| v.as_str());
+            let has_parent_capability = obj
+                .get("service")
+                .or_else(|| obj.get("protocol"))
+                .and_then(|v| v.as_str())
+                .is_some();
             let has_bind = obj.contains_key("bind");
             let is_init_step =
                 top_service.is_some_and(crate::driver_compiler::is_init_step_service);
@@ -1241,7 +1249,124 @@ impl<'a> Linter<'a> {
                     }
                 }
 
+                if is_driver
+                    && let Some(parent_name) = parent_name
+                    && let Some(bind_obj) = bind_val.as_object()
+                {
+                    self.check_composite_parent_node_name(
+                        parent_name,
+                        has_parent_capability,
+                        bind_obj,
+                        &bind_path,
+                    );
+                }
+
                 self.lint_bind_container(bind_val, &bind_path);
+            }
+        }
+    }
+
+    fn bind_obj_has_non_node_name_constraint(bind_obj: &Map<String, Value>) -> bool {
+        bind_obj.get("protocol").is_some_and(|v| !v.is_null())
+            || bind_obj.get("service").is_some_and(|v| !v.is_null())
+            || bind_obj.get("compat").is_some_and(|v| !v.is_null())
+            || bind_obj
+                .get("pci")
+                .and_then(|v| v.as_object())
+                .is_some_and(|m| m.values().any(|v| !v.is_null()))
+            || bind_obj
+                .get("usb")
+                .and_then(|v| v.as_object())
+                .is_some_and(|m| m.values().any(|v| !v.is_null()))
+            || bind_obj
+                .get("acpi")
+                .and_then(|v| v.as_object())
+                .is_some_and(|m| m.values().any(|v| !v.is_null()))
+            || bind_obj.get("rules").and_then(|v| v.as_object()).is_some_and(|m| !m.is_empty())
+    }
+
+    fn check_composite_node_name_value(
+        &mut self,
+        parent_name: &str,
+        node_name: &Value,
+        has_other_constraint: bool,
+        node_name_path: &[PathSeg],
+    ) {
+        match node_name {
+            Value::String(s) if s == parent_name => {
+                if has_other_constraint {
+                    self.emit(
+                        "redundant-node-name",
+                        LintLevel::Error,
+                        format!(
+                            "Redundant 'node_name: \"{s}\"' on composite parent '{parent_name}': driver-index already enforces fuchsia.NAME parity with the parent name; omit 'node_name' and ensure producers publish fuchsia.NAME."
+                        ),
+                        self.spans.entry_span(node_name_path),
+                    );
+                }
+            }
+            Value::Array(_) => {
+                self.emit(
+                    "invalid-node-name",
+                    LintLevel::Error,
+                    format!(
+                        "Invalid array 'node_name' on composite parent '{parent_name}': driver-index rejects any parent whose fuchsia.NAME != \"{parent_name}\" before running bind bytecode."
+                    ),
+                    self.spans.entry_span(node_name_path),
+                );
+            }
+            other => {
+                self.emit(
+                    "invalid-node-name",
+                    LintLevel::Error,
+                    format!(
+                        "Unsatisfiable 'node_name: {other}' on composite parent '{parent_name}': driver-index rejects any parent whose fuchsia.NAME != \"{parent_name}\" before running bind bytecode."
+                    ),
+                    self.spans.entry_span(node_name_path),
+                );
+            }
+        }
+    }
+
+    fn check_composite_parent_node_name(
+        &mut self,
+        parent_name: &str,
+        has_parent_capability: bool,
+        bind_obj: &Map<String, Value>,
+        bind_path: &[PathSeg],
+    ) {
+        let one_of = bind_obj.get("one_of").and_then(|v| v.as_array());
+        let has_one_of = one_of.is_some_and(|v| !v.is_empty());
+        let has_outer_other =
+            has_parent_capability || Self::bind_obj_has_non_node_name_constraint(bind_obj);
+
+        if let Some(node_name) = bind_obj.get("node_name").filter(|v| !v.is_null()) {
+            let mut p = bind_path.to_vec();
+            p.push(PathSeg::Key("node_name".into()));
+            self.check_composite_node_name_value(
+                parent_name,
+                node_name,
+                has_outer_other || has_one_of,
+                &p,
+            );
+        }
+
+        if let Some(alts) = one_of {
+            let mut one_of_path = bind_path.to_vec();
+            one_of_path.push(PathSeg::Key("one_of".into()));
+            for (idx, alt) in alts.iter().enumerate() {
+                if let Some(alt_obj) = alt.as_object()
+                    && let Some(node_name) = alt_obj.get("node_name").filter(|v| !v.is_null())
+                {
+                    let mut p = one_of_path.clone();
+                    p.push(PathSeg::Index(idx));
+                    p.push(PathSeg::Key("node_name".into()));
+                    let has_other = has_outer_other
+                        || bind_obj.get("node_name").is_some_and(|v| !v.is_null())
+                        || Self::bind_obj_has_non_node_name_constraint(alt_obj)
+                        || alts.len() > 1;
+                    self.check_composite_node_name_value(parent_name, node_name, has_other, &p);
+                }
             }
         }
     }
@@ -3274,5 +3399,163 @@ mod tests {
         let compat_hits = find_by_rule(&compat_findings, "legacy-bind-property");
         assert_eq!(compat_hits.len(), 2, "Got: {compat_findings:?}");
         assert!(compat_hits.iter().all(|f| f.level == LintLevel::Error));
+    }
+
+    #[test]
+    fn test_composite_parent_node_name() {
+        // 1. Non-composite `program.bind` `node_name` is allowed (even alongside other rules or arrays).
+        let non_composite = r#"{
+    name: "d",
+    program: {
+        bind: {
+            service: "fuchsia.hardware.i2c.Service",
+            node_name: ["temp-0", "temp-1"],
+        },
+    },
+}"#;
+        assert!(lint_str("meta/d.dml", non_composite).is_empty());
+
+        // 2. Sole-property composite parent (`node_name == name`, no service/protocol/other fields)
+        //    is allowed.
+        let sole_parent = r#"{
+    name: "d",
+    use: [
+        { name: "pdev", service: "fuchsia.hardware.platform.device.Service", primary: true, bind: { compat: "vendor,d" } },
+        { name: "interrupt-controller-0", bind: { node_name: "interrupt-controller-0" } },
+    ],
+}"#;
+        assert!(lint_str("meta/d.dml", sole_parent).is_empty());
+
+        // 3. Composite parent with `service` + `bind: { node_name: "<same>" }` -> redundant-node-name.
+        let with_service = r#"{
+    name: "d",
+    use: [
+        { name: "pdev", service: "fuchsia.hardware.platform.device.Service", primary: true, bind: { compat: "vendor,d" } },
+        { name: "register-reset", service: "fuchsia.hardware.registers.Service", bind: { node_name: "register-reset" } },
+    ],
+}"#;
+        let findings = lint_str("meta/d.dml", with_service);
+        let hits = find_by_rule(&findings, "redundant-node-name");
+        assert_eq!(hits.len(), 1, "Got: {findings:?}");
+        assert_eq!(hits[0].level, LintLevel::Error);
+
+        // 4. Composite parent with `bind: { node_name: "<same>", rules: { "fuchsia.ID": 0 } }` -> redundant-node-name.
+        let with_rules = r#"{
+    name: "d",
+    use: [
+        { name: "pdev", primary: true, bind: { compat: "vendor,d" } },
+        { name: "adc-0", bind: { node_name: "adc-0", rules: { "fuchsia.ID": 0 } } },
+    ],
+}"#;
+        let findings = lint_str("meta/d.dml", with_rules);
+        let hits = find_by_rule(&findings, "redundant-node-name");
+        assert_eq!(hits.len(), 1, "Got: {findings:?}");
+        assert_eq!(hits[0].level, LintLevel::Error);
+
+        // 5. Composite parent with `bind: { node_name: "<different>" }` -> invalid-node-name.
+        let mismatched = r#"{
+    name: "d",
+    use: [
+        { name: "pdev", primary: true, bind: { compat: "vendor,d" } },
+        { name: "interrupt-controller-0", bind: { node_name: "other" } },
+    ],
+}"#;
+        let findings = lint_str("meta/d.dml", mismatched);
+        let hits = find_by_rule(&findings, "invalid-node-name");
+        assert_eq!(hits.len(), 1, "Got: {findings:?}");
+        assert_eq!(hits[0].level, LintLevel::Error);
+
+        // 6. Composite parent with array `node_name` -> invalid-node-name.
+        let array_name = r#"{
+    name: "d",
+    use: [
+        { name: "pdev", primary: true, bind: { compat: "vendor,d" } },
+        { name: "interrupt-controller-0", bind: { node_name: ["interrupt-controller-0", "other"] } },
+    ],
+}"#;
+        let findings = lint_str("meta/d.dml", array_name);
+        let hits = find_by_rule(&findings, "invalid-node-name");
+        assert_eq!(hits.len(), 1, "Got: {findings:?}");
+        assert_eq!(hits[0].level, LintLevel::Error);
+
+        // 7. Composite parent with `one_of` branch containing redundant `node_name` -> redundant-node-name.
+        let one_of_redundant = r#"{
+    name: "d",
+    use: [
+        { name: "pdev", primary: true, bind: { compat: "vendor,d" } },
+        {
+            name: "adc-0",
+            bind: {
+                one_of: [
+                    { node_name: "adc-0", rules: { "fuchsia.ID": 0 } },
+                    { node_name: "adc-0", rules: { "fuchsia.ID": 1 } },
+                ],
+            },
+        },
+    ],
+}"#;
+        let findings = lint_str("meta/d.dml", one_of_redundant);
+        let hits = find_by_rule(&findings, "redundant-node-name");
+        assert_eq!(hits.len(), 2, "Got: {findings:?}");
+        assert!(hits.iter().all(|f| f.level == LintLevel::Error));
+
+        // 8. Primary parent with `service` + `node_name` and parent with `protocol` + `node_name`.
+        let primary_and_proto = r#"{
+    name: "d",
+    use: [
+        { name: "pdev", service: "fuchsia.hardware.platform.device.Service", primary: true, bind: { node_name: "pdev" } },
+        { name: "proto-parent", protocol: "fuchsia.foo.Protocol", bind: { node_name: "proto-parent" } },
+    ],
+}"#;
+        let findings = lint_str("meta/d.dml", primary_and_proto);
+        let hits = find_by_rule(&findings, "redundant-node-name");
+        assert_eq!(hits.len(), 2, "Got: {findings:?}");
+        assert!(hits.iter().all(|f| f.level == LintLevel::Error));
+
+        // 9. Array `protocol` emits no `fuchsia.Service` bind rule in `driver_compiler`, so sole
+        //    `bind: { node_name: "foo" }` is allowed (parity with `driver_compiler`).
+        let array_proto_sole = r#"{
+    name: "d",
+    use: [
+        { name: "pdev", service: "fuchsia.hardware.platform.device.Service", primary: true, bind: { compat: "vendor,d" } },
+        { name: "foo", protocol: ["fuchsia.foo.A", "fuchsia.foo.B"], bind: { node_name: "foo" } },
+    ],
+}"#;
+        assert!(lint_str("meta/d.dml", array_proto_sole).is_empty());
+
+        // 10. 1-element array `node_name: ["x"]` on composite parent -> invalid-node-name.
+        let single_elem_array = r#"{
+    name: "d",
+    use: [
+        { name: "pdev", primary: true, bind: { compat: "vendor,d" } },
+        { name: "x", bind: { node_name: ["x"] } },
+    ],
+}"#;
+        let findings = lint_str("meta/d.dml", single_elem_array);
+        let hits = find_by_rule(&findings, "invalid-node-name");
+        assert_eq!(hits.len(), 1, "Got: {findings:?}");
+        assert_eq!(hits[0].level, LintLevel::Error);
+
+        // 11. Multi-branch `one_of: [{ node_name: "x" }, { compat: "vendor,a" }]` -> redundant-node-name.
+        let one_of_mixed = r#"{
+    name: "d",
+    use: [
+        { name: "pdev", primary: true, bind: { compat: "vendor,d" } },
+        { name: "x", bind: { one_of: [ { node_name: "x" }, { compat: "vendor,a" } ] } },
+    ],
+}"#;
+        let findings = lint_str("meta/d.dml", one_of_mixed);
+        let hits = find_by_rule(&findings, "redundant-node-name");
+        assert_eq!(hits.len(), 1, "Got: {findings:?}");
+        assert_eq!(hits[0].level, LintLevel::Error);
+
+        // 12. Sole-property primary parent `{ name: "foo", primary: true, bind: { node_name: "foo" } }` -> allowed.
+        let sole_primary = r#"{
+    name: "d",
+    use: [
+        { name: "foo", primary: true, bind: { node_name: "foo" } },
+    ],
+}"#;
+        assert!(lint_str("meta/d.dml", sole_primary).is_empty());
     }
 }

@@ -608,15 +608,14 @@ Note: If a driver is a composite driver, specifying bind rules under `program.bi
 
 ### 5.2 Explicit node name matching (node_name)
 
-When a parent must match a specific topological node name (`fuchsia.NAME`), set `node_name` inside the parent's `bind` block:
+`driver-index` automatically enforces `fuchsia.NAME` parity with a composite parent's `name` whenever the candidate parent publishes `fuchsia.NAME`. Therefore, on composite parents in `use`, `node_name` is only allowed when it is the **sole** bind constraint (no `service`, `protocol`, `one_of`, or other `bind` fields) and its value is a single string matching the parent's `name`, such as bare topological parents like interrupt controllers:
 
 ```json5
 use: [
   {
-    service: "fuchsia.hardware.gpio.Service",
-    name: "volume-up",
+    name: "interrupt-controller-0",
     bind: {
-      node_name: "volume-up"
+      node_name: "interrupt-controller-0"
     }
   }
 ]
@@ -625,11 +624,12 @@ use: [
 Generated bind rules:
 
 ```bind
-parent "volume-up" {
-  fuchsia.Service == "fuchsia.hardware.gpio.Service";
-  fuchsia.NAME == "volume-up";
+parent "interrupt-controller-0" {
+  fuchsia.NAME == "interrupt-controller-0";
 }
 ```
+
+`dmlc` rejects `node_name` on a composite parent if the parent already has any other constraint (`service`, `protocol`, or another `bind` field) or if `node_name` is an array or differs from the parent's `name`. For non-composite drivers (`program.bind`), `node_name` accepts any string or array of strings.
 
 ---
 
@@ -658,7 +658,7 @@ accept fuchsia.pci.DID {
 }
 ```
 
-Works for `protocol`, `compat`, `node_name`, PCI properties, USB properties, ACPI properties, and custom `rules`.
+Works for `protocol`, `compat`, `node_name` (in non-composite `program.bind`), PCI properties, USB properties, ACPI properties, and custom `rules`.
 
 ### 6.2 Conditional branching (one_of)
 
@@ -696,7 +696,7 @@ if fuchsia.pci.VID == fuchsia.pci.VID.INTEL {
 
 Supported trigger properties in `one_of` include:
 
-* `node_name` (`fuchsia.NAME`)
+* `node_name` (`fuchsia.NAME`, in non-composite `program.bind`)
 * `acpi.hid` and `acpi.bus_type`
 * `compat` (`fuchsia.COMPATIBLE`)
 * `protocol` (`fuchsia.BIND_PROTOCOL`)
@@ -899,10 +899,7 @@ optional parent "volume-up" {
     {
       service: "fuchsia.hardware.gpio.Service",
       name: "volume-up",
-      availability: "optional",
-      bind: {
-        node_name: "volume-up"
-      }
+      availability: "optional"
     }
   ],
   capabilities: [
@@ -921,7 +918,7 @@ Notice that:
 
 * `pdev` is explicitly the primary parent.
 * `fuchsia.gpio.Init` generates a `fuchsia.Service == "fuchsia.gpio.Init";` bind rule and is automatically filtered out of the generated CML.
-* `volume-up` with `node_name: "volume-up"` matches `fuchsia.NAME == "volume-up"`.
+* `volume-up` matches `fuchsia.Service == "fuchsia.hardware.gpio.Service";` (and `driver-index` enforces `fuchsia.NAME == "volume-up"` for parents that publish `fuchsia.NAME`).
 
 ---
 
