@@ -11,8 +11,10 @@ use crate::shared_memory::{SharedMemory, TransactionBuffers};
 use crate::thread::{Command, QueuedCommand, TransactionError};
 use crate::user_memory_cursor::UserMemoryCursor;
 use assert_matches::assert_matches;
+use fidl::endpoints::DiscoverableProtocolMarker as _;
 use fidl_fuchsia_starnix_binder as fbinder;
 use fidl_fuchsia_starnix_binder::FileFlags;
+use futures::StreamExt as _;
 use memoffset::offset_of;
 use starnix_core::device::mem::new_null_file;
 use starnix_core::mm::memory::MemoryObject;
@@ -1836,6 +1838,121 @@ async fn cleanup_refs_in_successful_transaction() {
             &sender.proc.lock().command_queue.front(),
             Some(QueuedCommand { command: Command::ReleaseRef(BINDER_OBJECT), .. })
         );
+    })
+    .await;
+}
+
+#[fuchsia::test]
+async fn copy_transaction_buffers_resolves_prefetched_files_without_shared_memory_lock() {
+    spawn_kernel_and_run(async |current_task| {
+        let device = BinderDevice::default();
+        let sender = BinderProcessFixture::new_current(current_task, &device);
+        let receiver = BinderProcessFixture::new(current_task, &device);
+
+        // Serve a `UnixDomainSocket` whose handler acquires `receiver.proc.shared_memory` before
+        // answering `Query` and `GetEvent`. If `copy_transaction_buffers` held
+        // `receiver.proc.shared_memory` across `new_remote_file`, this would ABBA deadlock
+        // (b/593131239).
+        let (client_end, server_end) =
+            fidl::endpoints::create_endpoints::<fbinder::UnixDomainSocketMarker>();
+        let receiver_proc = receiver.proc.weak_self.clone();
+        let server_thread = std::thread::spawn(move || {
+            let mut exec = fuchsia_async::LocalExecutor::default();
+            exec.run_singlethreaded(async move {
+                let mut stream = server_end.into_stream();
+                let (_local_event, remote_event) = zx::EventPair::create();
+                let mut saw_query = false;
+                let mut saw_get_event = false;
+                while let Some(Ok(req)) = stream.next().await {
+                    // Simulate a concurrent Binder transaction targeting `receiver.proc` that
+                    // acquires `target_proc.shared_memory`.
+                    let proc = receiver_proc.upgrade().expect("receiver proc still alive");
+                    let _guard = proc.shared_memory.lock();
+                    drop(_guard);
+                    match req {
+                        fbinder::UnixDomainSocketRequest::Query { responder } => {
+                            saw_query = true;
+                            let _ = responder
+                                .send(fbinder::UnixDomainSocketMarker::PROTOCOL_NAME.as_bytes());
+                        }
+                        fbinder::UnixDomainSocketRequest::GetEvent { responder, .. } => {
+                            saw_get_event = true;
+                            let event = remote_event
+                                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                                .expect("duplicate event");
+                            let _ = responder.send(Ok(fbinder::UnixDomainSocketGetEventResponse {
+                                event: Some(event),
+                                ..Default::default()
+                            }));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(saw_query, "expected Query request");
+                assert!(saw_get_event, "expected GetEvent request");
+            });
+        });
+
+        let data_addr = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+        let sender_fd = FdNumber::from_raw(42);
+        let transaction_data = struct_with_union_into_bytes!(binder_fd_object {
+            hdr.type_: BINDER_TYPE_FD,
+            pad_flags: 0,
+            cookie: 0,
+            __bindgen_anon_1.fd: sender_fd.raw() as u32,
+        });
+        let offsets_addr = (data_addr
+            + current_task
+                .write_memory(data_addr, &transaction_data)
+                .expect("write transaction data"))
+        .unwrap();
+        let offsets_data: u64 = 0;
+        current_task
+            .write_object(UserRef::new(offsets_addr), &offsets_data)
+            .expect("write offsets");
+
+        let transaction = binder_transaction_data_sg {
+            transaction_data: binder_transaction_data {
+                code: 1,
+                flags: 0,
+                sender_pid: sender.proc.key.id,
+                sender_euid: 0,
+                target: binder_transaction_data__bindgen_ty_1 { handle: 0 },
+                cookie: 0,
+                data_size: transaction_data.len() as u64,
+                offsets_size: std::mem::size_of::<u64>() as u64,
+                data: binder_transaction_data__bindgen_ty_2 {
+                    ptr: binder_transaction_data__bindgen_ty_2__bindgen_ty_1 {
+                        buffer: data_addr.ptr() as u64,
+                        offsets: offsets_addr.ptr() as u64,
+                    },
+                },
+            },
+            buffers_size: 0,
+        };
+
+        let mut source_files = vec![fbinder::FileHandle {
+            handle: Some(client_end.into_channel().into()),
+            flags: Some(FileFlags::RIGHT_READABLE | FileFlags::RIGHT_WRITABLE),
+            fd: Some(sender_fd.raw()),
+            ..Default::default()
+        }];
+
+        let (_buffers, transaction_state) = device
+            .copy_transaction_buffers(
+                &sender.context(current_task),
+                &mut source_files,
+                receiver.task(),
+                &receiver.proc,
+                &transaction,
+                None,
+            )
+            .expect("copy_transaction_buffers should not deadlock");
+
+        server_thread.join().expect("server thread panicked");
+        assert_eq!(receiver.task().files().get_all_fds().len(), 1);
+        transaction_state.into_state().release(&mut RefCountActions::default_released());
     })
     .await;
 }

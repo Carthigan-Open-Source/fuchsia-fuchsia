@@ -40,8 +40,8 @@ use starnix_core::task::Task;
 use starnix_core::task::{CurrentTask, EventHandler, Kernel, Pid, WaitCanceler, Waiter};
 use starnix_core::vfs::buffers::{InputBuffer, OutputBuffer};
 use starnix_core::vfs::{
-    FdFlags, FdNumber, FileObject, FileObjectState, FileOps, FsStr, FsString, NamespaceNode,
-    fileops_impl_nonseekable, fileops_impl_noop_sync,
+    FdFlags, FdNumber, FileHandle, FileObject, FileObjectState, FileOps, FsStr, FsString,
+    NamespaceNode, fileops_impl_nonseekable, fileops_impl_noop_sync,
 };
 use starnix_logging::{log_error, log_trace, log_warn, track_stub, with_zx_name};
 use starnix_sync::{
@@ -81,6 +81,7 @@ use starnix_uapi::{
     binder_transaction_data_sg, binder_uintptr_t, binder_version, binder_write_read, errno, error,
     flat_binder_object, transaction_flags_TF_DEFER_COMPLETE, transaction_flags_TF_ONE_WAY, uapi,
 };
+use std::borrow::BorrowMut;
 use std::cell::Cell;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
@@ -591,7 +592,7 @@ impl BinderDriver {
         remote_ioctl: Option<&RemoteIoctl>,
         request: u32,
         arg: SyscallArg,
-        mut files: Vec<fbinder::FileHandle>,
+        files: Vec<fbinder::FileHandle>,
     ) -> Result<SyscallResult, Errno> {
         fuchsia_trace::duration!(CATEGORY_STARNIX_BINDER, NAME_BINDER_IOCTL, "request" => request);
         let user_arg = UserAddress::from(arg);
@@ -937,6 +938,15 @@ impl BinderDriver {
                             // Skip already-consumed commands.
                             cursor.advance(input.write_consumed)?;
 
+                            // Resolve prefetched remote file handles before processing commands
+                            // and acquiring any target process locks (notably
+                            // `target_proc.shared_memory`). `new_remote_file` may perform
+                            // synchronous FIDL calls back to the sender's FIDL server; holding
+                            // `target_proc.shared_memory` across that call causes ABBA deadlocks
+                            // if the sender concurrently sends a transaction to `target_proc`.
+                            let mut resolved_files =
+                                ResolvedSourceFiles::resolve(current_task, files);
+
                             // Handle all the data the calling thread sent, which may include
                             // multiple commands. The reference count changes of all the commands
                             // are applied together once the write buffer is consumed, so that
@@ -949,7 +959,7 @@ impl BinderDriver {
                                 while cursor.bytes_read() < input.write_size as usize {
                                     let command = match self.handle_thread_write(
                                         &context,
-                                        &mut files,
+                                        &mut resolved_files,
                                         &mut cursor,
                                         &mut actions,
                                     ) {
@@ -1089,7 +1099,7 @@ impl BinderDriver {
     fn handle_thread_write(
         &self,
         context: &OperationContext<'_>,
-        files: &mut Vec<fbinder::FileHandle>,
+        files: &mut ResolvedSourceFiles,
         cursor: &mut UserMemoryCursor,
         actions: &mut RefCountActions,
     ) -> Result<binder_driver_command_protocol, Errno> {
@@ -1205,7 +1215,7 @@ impl BinderDriver {
     pub fn handle_transaction(
         &self,
         context: &OperationContext<'_>,
-        files: &mut Vec<fbinder::FileHandle>,
+        files: impl IntoResolvedSourceFiles,
         data: binder_transaction_data_sg,
     ) -> Result<(), TransactionError> {
         fuchsia_trace::duration!(
@@ -1481,7 +1491,7 @@ impl BinderDriver {
     pub fn handle_reply(
         &self,
         context: &OperationContext<'_>,
-        files: &mut Vec<fbinder::FileHandle>,
+        files: impl IntoResolvedSourceFiles,
         data: binder_transaction_data_sg,
     ) -> Result<(), TransactionError> {
         fuchsia_trace::duration!(
@@ -1503,7 +1513,7 @@ impl BinderDriver {
             context.binder_thread.lock().complete_reply(in_flight_reply, defer_complete);
             return Ok(());
         };
-        let mut send_reply = || -> Result<TransactionBuffers, TransactionError> {
+        let send_reply = || -> Result<TransactionBuffers, TransactionError> {
             let target_task = target_thread.get_task().ok_or(TransactionError::Dead(None))?;
 
             // Copy the transaction data to the target process.
@@ -2088,12 +2098,14 @@ impl BinderDriver {
     pub fn copy_transaction_buffers<'a>(
         &self,
         source: &OperationContext<'_>,
-        source_files: &mut Vec<fbinder::FileHandle>,
+        source_files: impl IntoResolvedSourceFiles,
         target_resource_accessor: &'a dyn ResourceAccessor,
         target_proc: &BinderProcess,
         data: &binder_transaction_data_sg,
         security_context: Option<&FsStr>,
     ) -> Result<(TransactionBuffers, TransientTransactionState<'a>), TransactionError> {
+        let mut source_files = source_files.into_resolved(source.current_task);
+
         // Get the shared memory of the target process.
         let mut shared_memory_lock = target_proc.shared_memory.lock();
         let shared_memory = shared_memory_lock.as_mut().ok_or_else(|| errno!(ENOMEM))?;
@@ -2137,7 +2149,7 @@ impl BinderDriver {
         // handle table.
         let transient_transaction_state = self.translate_objects(
             source,
-            source_files,
+            source_files.borrow_mut(),
             target_resource_accessor,
             target_proc,
             allocations.offsets_buffer.as_bytes(),
@@ -2151,7 +2163,7 @@ impl BinderDriver {
     /// Translates file descriptors from the sending process to the receiving process.
     fn translate_files<'a>(
         source: &OperationContext<'_>,
-        source_files: &mut Vec<fbinder::FileHandle>,
+        source_files: &mut ResolvedSourceFiles,
         target_resource_accessor: &'a dyn ResourceAccessor,
         target_proc: &BinderProcess,
         fds: Vec<FdNumber>,
@@ -2161,9 +2173,10 @@ impl BinderDriver {
         // file exists in `source_files`, allowing us to avoid fetching it via the
         // `source_resource_accessor`.
         let source_map = source_files
+            .0
             .iter()
             .enumerate()
-            .map(|(i, file)| (file.fd.unwrap(), i))
+            .filter_map(|(i, file)| Some((file.fd?, i)))
             .collect::<HashMap<_, _>>();
         // Create a vector of FDs to fetch via the `source_resource_accessor`.
         let fds_to_get = fds
@@ -2181,17 +2194,8 @@ impl BinderDriver {
         let mut target_files = Vec::with_capacity(fds.len());
         for fd in fds {
             let file = if let Some(pos) = source_map.get(&fd.raw()) {
-                let source_file = std::mem::replace(&mut source_files[*pos], Default::default());
-                let flags = source_file.flags.ok_or_else(|| errno!(ENOENT))?.into_fidl();
-                let new_file = if let Some(handle) = source_file.handle {
-                    new_remote_file(source.current_task, handle, flags)?
-                } else if let Some(_bag) = source_file.bag {
-                    // TODO(https://fxbug.dev/481167098): Support composite file descriptors.
-                    log_warn!("FileHandle::bag is not supported");
-                    return error!(EBADFD);
-                } else {
-                    new_null_file(source.current_task, flags)
-                };
+                let source_file = std::mem::take(&mut source_files.0[*pos]);
+                let new_file = source_file.file.ok_or_else(|| errno!(ENOENT))??;
                 (new_file, FdFlags::empty())
             } else if let Some(file) = drain.next() {
                 file
@@ -2227,7 +2231,7 @@ impl BinderDriver {
     pub fn translate_objects<'a>(
         &self,
         source: &OperationContext<'_>,
-        source_files: &mut Vec<fbinder::FileHandle>,
+        source_files: impl IntoResolvedSourceFiles,
         target_resource_accessor: &'a dyn ResourceAccessor,
         target_proc: &BinderProcess,
         offsets: &[binder_uintptr_t],
@@ -2237,6 +2241,8 @@ impl BinderDriver {
         if offsets.is_empty() {
             return Ok(TransientTransactionState::new(target_resource_accessor, target_proc));
         }
+        let mut source_files = source_files.into_resolved(source.current_task);
+        let source_files = source_files.borrow_mut();
 
         let mut transaction_state =
             TransientTransactionState::new(target_resource_accessor, target_proc);
@@ -2679,4 +2685,72 @@ struct TransientFile {
     /// A `BINDER_TYPE_FD` object. A file descriptor.
     fd: FdNumber,
     cookie: binder_uintptr_t,
+}
+
+#[derive(Default)]
+struct ResolvedSourceFile {
+    fd: Option<i32>,
+    file: Option<Result<FileHandle, Errno>>,
+}
+
+/// Prefetched remote file handles resolved before acquiring `target_proc.shared_memory`.
+///
+/// Converting a `fbinder::FileHandle` via `new_remote_file` may perform synchronous FIDL calls
+/// (such as `Queryable::Query` and `UnixDomainSocket::GetEvent`) back to the sender's FIDL
+/// server. Resolving these handles before locking `target_proc.shared_memory` avoids an ABBA
+/// deadlock when the sender concurrently issues a Binder transaction targeting `target_proc`.
+pub struct ResolvedSourceFiles(Vec<ResolvedSourceFile>);
+
+pub trait IntoResolvedSourceFiles {
+    type Resolved: BorrowMut<ResolvedSourceFiles>;
+
+    fn into_resolved(self, current_task: &CurrentTask) -> Self::Resolved;
+}
+
+impl<'a> IntoResolvedSourceFiles for &'a mut ResolvedSourceFiles {
+    type Resolved = &'a mut ResolvedSourceFiles;
+
+    fn into_resolved(self, _current_task: &CurrentTask) -> Self::Resolved {
+        self
+    }
+}
+
+#[cfg(test)]
+impl IntoResolvedSourceFiles for &mut Vec<fbinder::FileHandle> {
+    type Resolved = ResolvedSourceFiles;
+
+    fn into_resolved(self, current_task: &CurrentTask) -> Self::Resolved {
+        ResolvedSourceFiles::resolve(current_task, std::mem::take(self))
+    }
+}
+
+impl ResolvedSourceFiles {
+    fn resolve(current_task: &CurrentTask, source_files: Vec<fbinder::FileHandle>) -> Self {
+        if source_files.is_empty() {
+            return Self(Vec::new());
+        }
+        let mut files = Vec::with_capacity(source_files.len());
+        for source_file in source_files {
+            let fd = source_file.fd;
+            let file = resolve_fidl_file_handle(current_task, source_file);
+            files.push(ResolvedSourceFile { fd, file: Some(file) });
+        }
+        Self(files)
+    }
+}
+
+fn resolve_fidl_file_handle(
+    current_task: &CurrentTask,
+    source_file: fbinder::FileHandle,
+) -> Result<FileHandle, Errno> {
+    let flags = source_file.flags.ok_or_else(|| errno!(ENOENT))?.into_fidl();
+    if let Some(handle) = source_file.handle {
+        new_remote_file(current_task, handle, flags)
+    } else if source_file.bag.is_some() {
+        // TODO(https://fxbug.dev/481167098): Support composite file descriptors.
+        log_warn!("FileHandle::bag is not supported");
+        error!(EBADFD)
+    } else {
+        Ok(new_null_file(current_task, flags))
+    }
 }
