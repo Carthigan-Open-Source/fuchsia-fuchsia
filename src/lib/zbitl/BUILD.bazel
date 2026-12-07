@@ -126,7 +126,9 @@ fx_cc_library(
     # GN visibility remains unrestricted while unmigrated GN and kernel callers
     # exist; Bazel visibility is narrowed to migrated callers.
     # Includes //src/sys/early_boot_instrumentation.
+    # Includes //src/graphics/display/drivers/intel-display.
     visibility = [
+        "//src/graphics/display/drivers/intel-display:__pkg__",
         "//src/sys/early_boot_instrumentation:__pkg__",
         "//src/sys/early_boot_instrumentation/test:__pkg__",
         "//vendor/google:__subpackages__",

@@ -13,6 +13,7 @@ static_library("zbitl") {
   # GN visibility remains unrestricted while unmigrated GN and kernel callers
   # exist; Bazel visibility is narrowed to migrated callers.
   # Includes //src/sys/early_boot_instrumentation.
+  # Includes //src/graphics/display/drivers/intel-display.
   public_deps = [ ":headers" ]
   sources = [
     "checking.cc",
