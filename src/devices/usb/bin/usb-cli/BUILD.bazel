@@ -2,6 +2,11 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
@@ -21,6 +26,9 @@ rustc_binary(
         "src/main.rs",
     ],
     binary_name = "usb-cli",
+    # Match GN's implicit crate_name derived from output_name = "usb-cli";
+    # skip in bazel2gn because bazel2gn maps both binary_name and crate_name to GN output_name.
+    crate_name = "usb_cli",  # @bazel2gn:skip
     edition = "2024",
     deps = [
         "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_rust",
@@ -38,6 +46,18 @@ rustc_binary(
         "//third_party/rust_crates/vendor:serde",
         "//third_party/rust_crates/vendor:serde_json",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "usb-cli",
+)
+
+fx_package(
+    name = "usb-cli",
+    resources = [":bin_packaged"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 rustc_test(

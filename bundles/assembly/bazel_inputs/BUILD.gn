@@ -197,7 +197,7 @@ group("usb_zero_function_base") {
 }
 
 group("usb_policy") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/devices/usb/bin/usb-cli" ]
+  deps = []
 }
 
 group("usb_policy_starnix") {
