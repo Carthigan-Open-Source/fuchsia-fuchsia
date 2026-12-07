@@ -7,12 +7,7 @@
     program: {
         colocate: "true",
         default_dispatcher_opts: [ "allow_sync_calls" ],
-        bind: {
-            service: "fuchsia.hardware.serialimpl.Service",
-
-            // Don't bind to our own node.
-            node_name: { neq: "serial-impl" },
-        },
+        bind: { service: "fuchsia.hardware.serialimpl.Service" },
     },
     capabilities: [
         { service: "fuchsia.boot.metadata.MacAddressMetadata" },

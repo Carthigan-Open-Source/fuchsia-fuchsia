@@ -2,11 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-group("tests") {
-  testonly = true
-  deps = [ ":serial_bind_test" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -41,7 +36,6 @@ driver_bind_rules("serial_bind") {
   bind_output = "serial.bindbc"
   dml_label = ":serial-dml"
   deps = [ "//src/devices/bind/fuchsia" ]
-  tests = "tests/tests.json"
 }
 
 fuchsia_structured_config_cpp_elf_lib("serial_config") {

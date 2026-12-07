@@ -7,11 +7,6 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
-exports_files(
-    ["tests.json"],
-    visibility = ["//src/devices/serial/drivers/serial:__pkg__"],
-)
-
 fx_cc_test_binary(
     name = "serial-unittest-bin",
     srcs = ["serial-test.cc"],

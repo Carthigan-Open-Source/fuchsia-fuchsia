@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
-load("//build/bazel/rules/bind:driver_bind_bytecode_test.bzl", "driver_bind_bytecode_test")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load(
     "//build/bazel/rules/components:structured_config.bzl",
@@ -22,8 +21,6 @@ dml_outputs(
     driver_name = "serial",
 )
 
-# Preserve the GN bind host test copy while this package remains dual-built.
-# @bazel2gn:raw_attribute:tests = "tests/tests.json"
 driver_bind_bytecode(
     name = "serial_bind",
     bind_output = "serial.bindbc",
@@ -31,12 +28,6 @@ driver_bind_bytecode(
     deps = [
         "//src/devices/bind/fuchsia",
     ],
-)
-
-driver_bind_bytecode_test(
-    name = "serial_bind_test",
-    bytecode = ":serial_bind",
-    test_specification = "//src/devices/serial/drivers/serial/tests:tests.json",
 )
 
 fuchsia_structured_config_cpp_elf_lib(

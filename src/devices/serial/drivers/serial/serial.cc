@@ -11,7 +11,6 @@
 #include <zircon/status.h>
 #include <zircon/threads.h>
 
-#include <format>
 #include <memory>
 
 #include <bind/fuchsia/cpp/bind.h>
@@ -255,10 +254,9 @@ zx_status_t SerialDevice::Init() {
 zx_status_t SerialDevice::Bind(serial_config::Config config) {
   {
     fuchsia_hardware_serial::Service::InstanceHandler handler({
-        .device =
-            [this](fidl::ServerEnd<fuchsia_hardware_serial::Device> server) {
-              Bind(std::move(server));
-            },
+        .device = [this](fidl::ServerEnd<fuchsia_hardware_serial::Device> server) {
+          Bind(std::move(server));
+        },
     });
     zx::result<> result =
         outgoing()->AddService<fuchsia_hardware_serial::Service>(std::move(handler));
@@ -271,15 +269,13 @@ zx_status_t SerialDevice::Bind(serial_config::Config config) {
   {
     // Forward driver transport connection attempts to the parent.
     fuchsia_hardware_serialimpl::Service::InstanceHandler handler({
-        .device =
-            [this](fdf::ServerEnd<fuchsia_hardware_serialimpl::Device> server) {
-              zx::result<> result =
-                  incoming()->Connect<fuchsia_hardware_serialimpl::Service::Device>(
-                      std::move(server));
-              if (result.is_error()) {
-                logger().log(fdf::WARN, "Failed to connect to serialimpl service: {}", result);
-              }
-            },
+        .device = [this](fdf::ServerEnd<fuchsia_hardware_serialimpl::Device> server) {
+          zx::result<> result =
+              incoming()->Connect<fuchsia_hardware_serialimpl::Service::Device>(std::move(server));
+          if (result.is_error()) {
+            logger().log(fdf::WARN, "Failed to connect to serialimpl service: {}", result);
+          }
+        },
     });
     if (zx::result<> result =
             outgoing()->AddService<fuchsia_hardware_serialimpl::Service>(std::move(handler));
@@ -332,12 +328,12 @@ zx_status_t SerialDevice::Bind(serial_config::Config config) {
     serial_offers.push_back(mac_address_offer.value());
   }
 
-  std::vector<fuchsia_driver_framework::NodeProperty2> legacy_props{
+  std::vector<fuchsia_driver_framework::NodeProperty2> props{
       fdf::MakeProperty2(bind_fuchsia_serial::CLASS, serial_class_),
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.serial.Service"),
   };
 
-  // 1. Add the legacy serial node (offers serial::Service)
+  // Add the serial child node (offers serial::Service and serialimpl::Service).
   zx::result<fidl::ClientEnd<fuchsia_device_fs::Connector>> connector =
       devfs_connector_.Bind(fdf::Dispatcher::GetCurrent()->async_dispatcher());
   if (connector.is_error()) {
@@ -354,7 +350,7 @@ zx_status_t SerialDevice::Bind(serial_config::Config config) {
   }};
 
   zx::result<fidl::ClientEnd<fuchsia_driver_framework::NodeController>> controller =
-      fdf::AddChild(node(), logger(), name(), devfs, legacy_props, serial_offers);
+      fdf::AddChild(node(), logger(), name(), devfs, props, serial_offers);
   if (controller.is_error()) {
     logger().log(fdf::ERROR, "AddChild failed: {}", controller);
     return controller.error_value();
@@ -362,24 +358,6 @@ zx_status_t SerialDevice::Bind(serial_config::Config config) {
 
   logger().log(fdf::TRACE, "SerialDevice registered devfs node: {}", name());
   controller_ = *std::move(controller);
-
-  // 2. Add the new serial-impl node (offers serialimpl::Service)
-  std::vector<fuchsia_driver_framework::Offer> impl_offers{
-      fdf::MakeOffer2<fuchsia_hardware_serialimpl::Service>(),
-  };
-
-  std::vector<fuchsia_driver_framework::NodeProperty2> impl_props{
-      fdf::MakeProperty2(bind_fuchsia::NAME, "serial-impl"),
-      fdf::MakeProperty2(bind_fuchsia_serial::CLASS, serial_class_),
-  };
-
-  std::string impl_node_name = std::format("{}-impl", name());
-  auto impl_result = fdf::AddChild(node(), logger(), impl_node_name, impl_props, impl_offers);
-  if (impl_result.is_error()) {
-    logger().log(fdf::ERROR, "Failed to add serial-impl child node: {}", impl_result);
-    return impl_result.error_value();
-  }
-  impl_controller_ = std::move(impl_result.value());
 
   return ZX_OK;
 }

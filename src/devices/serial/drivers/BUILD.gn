@@ -8,7 +8,6 @@ group("tests") {
   deps = [
     "aml-uart:tests",
     "ftdi:tests",
-    "serial:tests",
     "uart16550:tests",
     "usb-cdc-acm:tests",
   ]
