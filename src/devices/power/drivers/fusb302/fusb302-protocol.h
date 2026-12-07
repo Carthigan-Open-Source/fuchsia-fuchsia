@@ -158,9 +158,16 @@ class Fusb302Protocol {
 
   // Reads any PD messages that may be pending in the Rx (receive) FIFO.
   //
-  // Returns an error if retrieving the PD message from the PHY layer encounters
-  // an I/O error. Otherwise, performs PD Protocol Layer processing (mostly
-  // MessageID validation), and updates (TBD: queue name).
+  // Unsupported chunked extended SOP messages are drained and ignored cleanly
+  // without flushing trailing packets while keeping MessageID tracking in sync.
+  // Stops draining and propagates any error returned by
+  // `Fusb302Fifos::ReadReceivedMessage()` (FIFO I/O errors, `ZX_ERR_INTERNAL`
+  // on undocumented tokens, or `ZX_ERR_NOT_SUPPORTED` on unchunked/malformed
+  // extended PD messages), clearing any `kPending` transmission state (in case
+  // its GoodCRC was flushed) and resynchronizing expected receive MessageID
+  // tracking when hardware auto-GoodCRC is enabled. Otherwise, performs PD
+  // Protocol Layer processing (mostly MessageID validation) and updates the
+  // unread message queue.
   zx::result<> DrainReceiveFifo();
 
   // Transmits a PD message.
@@ -219,6 +226,19 @@ class Fusb302Protocol {
   // The `good_crc_transmission_pending_` flag will be consumed. (Must be true,
   // will be set to false.)
   void StampGoodCrcTemplate();
+
+  // Transmits and clears `queued_transmission_` if a transmission was deferred
+  // while waiting for hardware-generated GoodCRC in `kTracked` mode.
+  void TransmitQueuedMessageIfNeeded();
+
+  // Validates and updates `next_expected_message_id_` against `message_id`.
+  // Returns false if the message is a duplicate or out of sequence and should
+  // be discarded.
+  bool ValidateReceivedMessageId(usb_pd::MessageId message_id);
+
+  // Handles an unsupported chunked extended SOP message without queueing it
+  // into `received_message_queue_`.
+  void ProcessExtendedMessage(const usb_pd::Message& message);
 
   // Reads a PD message out of the Rx (receive) FIFO.
   //

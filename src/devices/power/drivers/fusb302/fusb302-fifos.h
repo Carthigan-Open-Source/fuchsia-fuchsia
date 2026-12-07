@@ -53,19 +53,62 @@ class Fusb302Fifos {
   // while the CC wire is in use (the FUSB302 drops messages when it detects
   // collisions), and busy-looping while another transmission is in progress
   // (the FUSB302 is flaky if we attempt to fill the FIFO with more than one
-  // message).
+  // message). If a prior receive FIFO flush failed and is still pending, this
+  // method completes the flush before transmitting so the pending flush cannot
+  // later discard the peer's GoodCRC reply.
   zx::result<> TransmitMessage(const usb_pd::Message& message);
 
   // Reads a message from the PHY layer's receive FIFO.
   //
-  // Returns an error if an I/O error occurs while communicating with the
-  // FUSB302 over I2C. Returns a null option if the receive FIFO is empty.
+  // Returns a null option if the receive FIFO is empty or if a non-SOP message
+  // was discarded. Chunked extended SOP messages (`is_extended() == true`,
+  // non-zero `data_object_count()`, and Extended Header `Chunked == 1`) have
+  // exact wire framing (`data_object_count() * 4` bytes plus 4-byte CRC) and
+  // are drained and returned intact so `Fusb302Protocol` can discard them
+  // without flushing trailing RX FIFO packets. Flushes the receive FIFO (and
+  // waits for completion) and returns an error on FIFO I2C read failures,
+  // undocumented SOP tokens (`ZX_ERR_INTERNAL`), or unchunked/malformed
+  // extended PD messages (`ZX_ERR_NOT_SUPPORTED`) where byte boundaries are
+  // unknown. If a flush fails or times out, the flush is retried before reading
+  // or transmitting on the next call.
   //
   // Conceptually, this method handles the PHY layer concerns in the USB PD
   // spec. Callers are responsible for the PD protocol concerns.
   zx::result<std::optional<usb_pd::Message>> ReadReceivedMessage();
 
+  // Notifies this instance that the hardware receive FIFO was flushed or reset
+  // externally (for example, via ResetReg::sw_res or Control1Reg::rx_flush).
+  void DidFlushReceiveFifo() { rx_fifo_flush_state_ = RxFifoFlushState::kClean; }
+
+  // Notifies this instance that an external caller asserted
+  // Control1Reg::rx_flush in hardware and completion must be polled before
+  // reading or transmitting.
+  void DidStartReceiveFifoFlush() { rx_fifo_flush_state_ = RxFifoFlushState::kWaitForClear; }
+
+  // True if a hardware receive FIFO flush still needs to be written or polled
+  // to completion.
+  bool HasPendingReceiveFlush() const { return rx_fifo_flush_state_ != RxFifoFlushState::kClean; }
+
+  // Completes any pending receive FIFO flush without re-asserting rx_flush
+  // once Control1Reg::ReadModifyWrite has already succeeded.
+  zx::result<> CompletePendingReceiveFlush();
+
  private:
+  enum class RxFifoFlushState : uint8_t {
+    // No receive FIFO flush is pending.
+    kClean,
+    // A receive FIFO flush must still be initiated via Control1Reg::rx_flush.
+    kWritePending,
+    // Control1Reg::rx_flush was already written; wait for it to self-clear
+    // without re-asserting rx_flush on retries.
+    kWaitForClear,
+  };
+
+  // Initiates and waits for a hardware receive FIFO flush to recover from
+  // desynchronization. Any I2C error or poll timeout is logged and latched in
+  // `rx_fifo_flush_state_` for retry on the next read or transmit.
+  void FlushReceiveFifo();
+
   zx::result<> FifoI2cRead(cpp20::span<uint8_t> read_output);
 
   // Writes multiple bytes to the FIFO register.
@@ -81,6 +124,10 @@ class Fusb302Fifos {
   // Guaranteed to outlive this instance, because it's owned by this instance's
   // owner (Fusb302).
   fidl::ClientEnd<fuchsia_hardware_i2c::Device>& i2c_;
+
+  // Tracks whether an RX FIFO flush still needs to be written or polled to
+  // completion before consuming or transmitting packets.
+  RxFifoFlushState rx_fifo_flush_state_ = RxFifoFlushState::kClean;
 };
 
 }  // namespace fusb302

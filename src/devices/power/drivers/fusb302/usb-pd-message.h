@@ -131,8 +131,12 @@ class Header {
 
   // Determines the message's type, together with `data_object_count`.
   //
+  // Callers must check `!is_extended()` first; extended messages use a
+  // separate Message Type table (usbpd3.1 6.5 "Extended Messages").
+  //
   // usbpd3.1 6.2.1.1.8 "Message Type"
   MessageType message_type() const {
+    ZX_DEBUG_ASSERT(!is_extended());
     if (data_object_count() != 0) {
       const DataMessageType type = static_cast<DataMessageType>(message_type_bits());
       return MessageTypeFromDataMessageType(type);

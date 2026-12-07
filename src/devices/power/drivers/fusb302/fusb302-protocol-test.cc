@@ -11,6 +11,7 @@
 #include <lib/mock-i2c/mock-i2c-gtest.h>
 #include <lib/stdcompat/span.h>
 #include <lib/zx/result.h>
+#include <zircon/errors.h>
 
 #include <cstdint>
 #include <optional>
@@ -28,6 +29,7 @@ namespace {
 
 // Register addresses from Table 16 "Register Definitions" on page 18 of the
 // Rev 5 datasheet.
+constexpr int kControl1Address = 0x07;
 constexpr int kFifosAddress = 0x43;
 constexpr int kStatus0Address = 0x40;
 constexpr int kStatus1Address = 0x41;
@@ -48,6 +50,7 @@ const uint8_t kTxOffTxToken = 0xfe;
 // Tokens from Table 42 "Tokens used in RxFIFO" on page 29 of the Rev 5
 // datasheet.
 constexpr uint8_t kSopRxToken = 0b1110'0000;
+constexpr uint8_t kSopPrimeRxToken = 0b1100'0000;
 
 class Fusb302ProtocolTestBase : public ::testing::Test {
  public:
@@ -162,6 +165,22 @@ class Fusb302ProtocolTestBase : public ::testing::Test {
 
   void MockNoBmcTransmissionDetected() {
     mock_i2c_.ExpectWrite({kStatus0Address}).ExpectReadStop({0x80});
+  }
+
+  void MockFlushReceiveFifo(uint8_t control1_value = 0x00) {
+    mock_i2c_.ExpectWrite({kControl1Address}).ExpectReadStop({control1_value});
+    mock_i2c_.ExpectWriteStop({kControl1Address, static_cast<uint8_t>(control1_value | 0x04)});
+    mock_i2c_.ExpectWrite({kControl1Address}).ExpectReadStop({control1_value});
+  }
+
+  void MockReceiveChunkedExtendedMessage(usb_pd::MessageId message_id) {
+    // SOP chunked Source_Capabilities_Extended (is_extended=1, NDO=1, type=1)
+    // with Extended Header Chunked=1 (0x8002).
+    mock_i2c_.ExpectWrite({kFifosAddress})
+        .ExpectReadStop({kSopRxToken, 0xa1,
+                         static_cast<uint8_t>(0x91 | (static_cast<uint8_t>(message_id) << 1))});
+    mock_i2c_.ExpectWrite({kFifosAddress})
+        .ExpectReadStop({0x02, 0x80, 0xaa, 0xbb, 0xcd, 0xcd, 0xcd, 0xcd});
   }
 
   fdf_testing::ScopedGlobalLogger logger_;
@@ -709,6 +728,449 @@ TEST_F(Fusb302ProtocolTrackedGoodCrcTest, TransmitAfterDrainReceiveFifoWithMulti
                                usb_pd::DataRole::kUpstreamFacingPort,
                                MockSinkCapabilitiesDataObjects());
   EXPECT_OK(protocol_->Transmit(capabilities));
+  EXPECT_EQ(TransmissionState::kPending, protocol_->transmission_state());
+}
+
+TEST_F(Fusb302ProtocolSoftwareGoodCrcTest, DrainReceiveFifoStopsAndFlushesOnExtendedMessage) {
+  // Valid Source_Capabilities (MessageID 0) followed by SOP' extended message
+  // in the same DrainReceiveFifo() call.
+  MockReceiveFifoNotEmpty();
+  MockReceiveSourceCapabilities(usb_pd::MessageId(0));
+  MockReceiveFifoNotEmpty();
+  // SOP' extended message (bit 15 set, data_object_count == 0) triggers an RX FIFO
+  // flush and terminates DrainReceiveFifo() without reading trailing payload bytes.
+  mock_i2c_.ExpectWrite({kFifosAddress}).ExpectReadStop({kSopPrimeRxToken, 0x81, 0x80});
+  MockFlushReceiveFifo();
+
+  MockTransmitFifoEmpty();
+  MockNoBmcTransmissionDetected();
+  MockWriteGoodCrcToFifo(usb_pd::MessageId(0));
+
+  EXPECT_STATUS(protocol_->DrainReceiveFifo(), ZX_ERR_NOT_SUPPORTED);
+  ASSERT_TRUE(protocol_->HasUnreadMessage());
+  EXPECT_EQ(usb_pd::MessageType::kSourceCapabilities,
+            protocol_->FirstUnreadMessage().header().message_type());
+  EXPECT_EQ(usb_pd::MessageId(0), protocol_->FirstUnreadMessage().header().message_id());
+
+  // kSoftware mode must preserve GoodCRC tracking across the error so
+  // MarkMessageAsRead() sends GoodCRC rather than hitting ZX_DEBUG_ASSERT_MSG.
+  EXPECT_OK(protocol_->MarkMessageAsRead());
+  EXPECT_FALSE(protocol_->HasUnreadMessage());
+}
+
+TEST_F(Fusb302ProtocolSoftwareGoodCrcTest, DrainReceiveFifoStopsAndFlushesOnUndocumentedToken) {
+  MockReceiveFifoNotEmpty();
+  MockReceiveSourceCapabilities(usb_pd::MessageId(0));
+  MockReceiveFifoNotEmpty();
+  mock_i2c_.ExpectWrite({kFifosAddress}).ExpectReadStop({0x00, 0x61, 0x05});
+  MockFlushReceiveFifo();
+
+  MockTransmitFifoEmpty();
+  MockNoBmcTransmissionDetected();
+  MockWriteGoodCrcToFifo(usb_pd::MessageId(0));
+
+  EXPECT_STATUS(protocol_->DrainReceiveFifo(), ZX_ERR_INTERNAL);
+  ASSERT_TRUE(protocol_->HasUnreadMessage());
+  EXPECT_EQ(usb_pd::MessageType::kSourceCapabilities,
+            protocol_->FirstUnreadMessage().header().message_type());
+  EXPECT_EQ(usb_pd::MessageId(0), protocol_->FirstUnreadMessage().header().message_id());
+
+  EXPECT_OK(protocol_->MarkMessageAsRead());
+  EXPECT_FALSE(protocol_->HasUnreadMessage());
+}
+
+TEST_F(Fusb302ProtocolAssumedGoodCrcTest, DrainReceiveFifoResyncsMessageIdAfterExtendedMessage) {
+  // Establish MessageID tracking at 0 -> next expected is 1.
+  MockReceiveFifoNotEmpty();
+  MockReceiveSourceCapabilities(usb_pd::MessageId(0));
+  MockReceiveFifoEmpty();
+
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+  ASSERT_TRUE(protocol_->HasUnreadMessage());
+  ASSERT_OK(protocol_->MarkMessageAsRead());
+  EXPECT_FALSE(protocol_->HasUnreadMessage());
+
+  // Receive an SOP extended message with MessageID 1 (header 0x8281); hardware
+  // auto-GoodCRC acknowledges it so the peer advances to MessageID 2.
+  MockReceiveFifoNotEmpty();
+  mock_i2c_.ExpectWrite({kFifosAddress}).ExpectReadStop({kSopRxToken, 0x81, 0x82});
+  MockFlushReceiveFifo();
+
+  EXPECT_STATUS(protocol_->DrainReceiveFifo(), ZX_ERR_NOT_SUPPORTED);
+  EXPECT_FALSE(protocol_->HasUnreadMessage());
+
+  // The next valid SOP message with MessageID 2 must be accepted rather than
+  // discarded as a retransmission.
+  MockReceiveFifoNotEmpty();
+  MockReceiveGetSinkCapabilities(usb_pd::MessageId(2));
+  MockReceiveFifoEmpty();
+
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+  ASSERT_TRUE(protocol_->HasUnreadMessage());
+  EXPECT_EQ(usb_pd::MessageType::kGetSinkCapabilities,
+            protocol_->FirstUnreadMessage().header().message_type());
+  EXPECT_EQ(usb_pd::MessageId(2), protocol_->FirstUnreadMessage().header().message_id());
+}
+
+TEST_F(Fusb302ProtocolAssumedGoodCrcTest,
+       DrainReceiveFifoPreservesPriorMessageAndResyncsOnExtendedMessage) {
+  // Valid Source_Capabilities (MessageID 0) followed by SOP extended message
+  // (MessageID 1) in the same DrainReceiveFifo() call.
+  MockReceiveFifoNotEmpty();
+  MockReceiveSourceCapabilities(usb_pd::MessageId(0));
+  MockReceiveFifoNotEmpty();
+  mock_i2c_.ExpectWrite({kFifosAddress}).ExpectReadStop({kSopRxToken, 0x81, 0x82});
+  MockFlushReceiveFifo();
+
+  EXPECT_STATUS(protocol_->DrainReceiveFifo(), ZX_ERR_NOT_SUPPORTED);
+  ASSERT_TRUE(protocol_->HasUnreadMessage());
+  EXPECT_EQ(usb_pd::MessageType::kSourceCapabilities,
+            protocol_->FirstUnreadMessage().header().message_type());
+  EXPECT_EQ(usb_pd::MessageId(0), protocol_->FirstUnreadMessage().header().message_id());
+
+  // MarkMessageAsRead() must pop the prior valid message cleanly without
+  // asserting even though expected MessageID was cleared for resync.
+  ASSERT_OK(protocol_->MarkMessageAsRead());
+  EXPECT_FALSE(protocol_->HasUnreadMessage());
+
+  // Next valid message (MessageID 2) is accepted cleanly.
+  MockReceiveFifoNotEmpty();
+  MockReceiveGetSinkCapabilities(usb_pd::MessageId(2));
+  MockReceiveFifoEmpty();
+
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+  ASSERT_TRUE(protocol_->HasUnreadMessage());
+  EXPECT_EQ(usb_pd::MessageType::kGetSinkCapabilities,
+            protocol_->FirstUnreadMessage().header().message_type());
+  EXPECT_EQ(usb_pd::MessageId(2), protocol_->FirstUnreadMessage().header().message_id());
+}
+
+TEST_F(Fusb302ProtocolAssumedGoodCrcTest,
+       TransmitRetriesPendingRxFifoFlushBeforeSendingAndPreservesGoodCrc) {
+  // Valid Source_Capabilities (MessageID 0) followed by an extended message
+  // whose RX FIFO flush fails over I2C, leaving a pending RX FIFO flush.
+  MockReceiveFifoNotEmpty();
+  MockReceiveSourceCapabilities(usb_pd::MessageId(0));
+  MockReceiveFifoNotEmpty();
+  mock_i2c_.ExpectWrite({kFifosAddress}).ExpectReadStop({kSopRxToken, 0x81, 0x82});
+  mock_i2c_.ExpectWrite({kControl1Address}).ExpectReadStop({0x00}, ZX_ERR_IO);
+
+  EXPECT_STATUS(protocol_->DrainReceiveFifo(), ZX_ERR_NOT_SUPPORTED);
+  ASSERT_TRUE(protocol_->HasUnreadMessage());
+  ASSERT_OK(protocol_->MarkMessageAsRead());
+
+  usb_pd::Message request(usb_pd::MessageType::kRequestPower, usb_pd::MessageId(0),
+                          usb_pd::PowerRole::kSink, usb_pd::SpecRevision::kRev2,
+                          usb_pd::DataRole::kUpstreamFacingPort, MockPowerRequestDataObjects());
+
+  // If the pending RX FIFO flush still fails, Transmit() fails without leaving
+  // transmission_state_ wedged at kPending.
+  mock_i2c_.ExpectWrite({kControl1Address}).ExpectReadStop({0x00}, ZX_ERR_IO);
+  EXPECT_STATUS(protocol_->Transmit(request), ZX_ERR_IO);
+  EXPECT_EQ(TransmissionState::kSuccess, protocol_->transmission_state());
+
+  // Once I2C recovers, Transmit() flushes the RX FIFO before sending Request so
+  // the peer's subsequent GoodCRC reply is not flushed away.
+  MockFlushReceiveFifo();
+  MockTransmitFifoEmpty();
+  MockNoBmcTransmissionDetected();
+  MockWritePowerRequestToFifo(usb_pd::MessageId(0));
+  ASSERT_OK(protocol_->Transmit(request));
+  EXPECT_EQ(TransmissionState::kPending, protocol_->transmission_state());
+
+  MockReceiveFifoNotEmpty();
+  MockReceiveGoodCrc(usb_pd::MessageId(0));
+  MockReceiveFifoEmpty();
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+  EXPECT_EQ(TransmissionState::kSuccess, protocol_->transmission_state());
+  EXPECT_EQ(usb_pd::MessageId(1), protocol_->next_transmitted_message_id());
+}
+
+TEST_F(Fusb302ProtocolTrackedGoodCrcTest,
+       DidTransmitHardwareGeneratedGoodCrcAfterExtendedMessageFlush) {
+  // Establish MessageID tracking at 0 -> next expected is 1.
+  MockReceiveFifoNotEmpty();
+  MockReceiveSourceCapabilities(usb_pd::MessageId(0));
+  MockReceiveFifoEmpty();
+
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+  protocol_->DidTransmitHardwareGeneratedGoodCrc();
+  ASSERT_TRUE(protocol_->HasUnreadMessage());
+  ASSERT_OK(protocol_->MarkMessageAsRead());
+  EXPECT_FALSE(protocol_->HasUnreadMessage());
+
+  // Receive an SOP extended message with MessageID 1 (header 0x8281); hardware
+  // auto-GoodCRC acknowledges it so the peer advances to MessageID 2.
+  MockReceiveFifoNotEmpty();
+  mock_i2c_.ExpectWrite({kFifosAddress}).ExpectReadStop({kSopRxToken, 0x81, 0x82});
+  MockFlushReceiveFifo();
+
+  EXPECT_STATUS(protocol_->DrainReceiveFifo(), ZX_ERR_NOT_SUPPORTED);
+  EXPECT_FALSE(protocol_->HasUnreadMessage());
+
+  // Hardware GoodCRC notification for the flushed extended message must not
+  // assert or crash.
+  protocol_->DidTransmitHardwareGeneratedGoodCrc();
+
+  MockReceiveFifoNotEmpty();
+  MockReceiveGetSinkCapabilities(usb_pd::MessageId(2));
+  MockReceiveFifoEmpty();
+
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+  ASSERT_TRUE(protocol_->HasUnreadMessage());
+  EXPECT_EQ(usb_pd::MessageType::kGetSinkCapabilities,
+            protocol_->FirstUnreadMessage().header().message_type());
+  EXPECT_EQ(usb_pd::MessageId(2), protocol_->FirstUnreadMessage().header().message_id());
+}
+
+TEST_F(Fusb302ProtocolTrackedGoodCrcTest,
+       DrainReceiveFifoDrainsQueuedTransmissionOnExtendedMessageFlush) {
+  // Receive Source_Capabilities (MessageID 0) so good_crc_transmission_pending_
+  // is true, then queue a RequestPower transmission behind it.
+  MockReceiveFifoNotEmpty();
+  MockReceiveSourceCapabilities(usb_pd::MessageId(0));
+  MockReceiveFifoEmpty();
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+  ASSERT_TRUE(protocol_->HasUnreadMessage());
+
+  usb_pd::Message request(usb_pd::MessageType::kRequestPower, usb_pd::MessageId(0),
+                          usb_pd::PowerRole::kSink, usb_pd::SpecRevision::kRev2,
+                          usb_pd::DataRole::kUpstreamFacingPort, MockPowerRequestDataObjects());
+  ASSERT_OK(protocol_->Transmit(request));
+  EXPECT_EQ(TransmissionState::kSuccess, protocol_->transmission_state());
+
+  // An extended message error clears good_crc_transmission_pending_ and drains
+  // queued_transmission_ immediately.
+  MockReceiveFifoNotEmpty();
+  mock_i2c_.ExpectWrite({kFifosAddress}).ExpectReadStop({kSopRxToken, 0x81, 0x82});
+  MockFlushReceiveFifo();
+  MockTransmitFifoEmpty();
+  MockNoBmcTransmissionDetected();
+  MockWritePowerRequestToFifo(usb_pd::MessageId(0));
+
+  EXPECT_STATUS(protocol_->DrainReceiveFifo(), ZX_ERR_NOT_SUPPORTED);
+  EXPECT_EQ(TransmissionState::kPending, protocol_->transmission_state());
+
+  // A subsequent hardware GoodCRC notification must not attempt to re-transmit
+  // the already-drained queued message while transmission_state_ is kPending.
+  protocol_->DidTransmitHardwareGeneratedGoodCrc();
+  EXPECT_EQ(TransmissionState::kPending, protocol_->transmission_state());
+
+  MockReceiveFifoNotEmpty();
+  MockReceiveGoodCrc(usb_pd::MessageId(0));
+  MockReceiveFifoEmpty();
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+  EXPECT_EQ(TransmissionState::kSuccess, protocol_->transmission_state());
+  EXPECT_EQ(usb_pd::MessageId(1), protocol_->next_transmitted_message_id());
+}
+
+TEST_F(Fusb302ProtocolAssumedGoodCrcTest,
+       DrainReceiveFifoIgnoresChunkedExtendedMessageAndPreservesTrailingPackets) {
+  // Start an in-flight transmission so we also verify its trailing GoodCRC is
+  // preserved behind the chunked extended message.
+  MockTransmitFifoEmpty();
+  MockNoBmcTransmissionDetected();
+  MockWritePowerRequestToFifo(usb_pd::MessageId(0));
+  usb_pd::Message request(usb_pd::MessageType::kRequestPower, usb_pd::MessageId(0),
+                          usb_pd::PowerRole::kSink, usb_pd::SpecRevision::kRev2,
+                          usb_pd::DataRole::kUpstreamFacingPort, MockPowerRequestDataObjects());
+  ASSERT_OK(protocol_->Transmit(request));
+  EXPECT_EQ(TransmissionState::kPending, protocol_->transmission_state());
+
+  // Queue Source_Capabilities(0), chunked extended(1), Get_Sink_Capabilities(2),
+  // and GoodCRC(0) in the same RX FIFO drain.
+  MockReceiveFifoNotEmpty();
+  MockReceiveSourceCapabilities(usb_pd::MessageId(0));
+  MockReceiveFifoNotEmpty();
+  MockReceiveChunkedExtendedMessage(usb_pd::MessageId(1));
+  MockReceiveFifoNotEmpty();
+  MockReceiveGetSinkCapabilities(usb_pd::MessageId(2));
+  MockReceiveFifoNotEmpty();
+  MockReceiveGoodCrc(usb_pd::MessageId(0));
+  MockReceiveFifoEmpty();
+
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+  EXPECT_EQ(TransmissionState::kSuccess, protocol_->transmission_state());
+  EXPECT_EQ(usb_pd::MessageId(1), protocol_->next_transmitted_message_id());
+
+  // Chunked extended message was ignored (not mis-typed as Source_Capabilities);
+  // both surrounding valid messages were delivered in order.
+  ASSERT_TRUE(protocol_->HasUnreadMessage());
+  EXPECT_EQ(usb_pd::MessageType::kSourceCapabilities,
+            protocol_->FirstUnreadMessage().header().message_type());
+  EXPECT_EQ(usb_pd::MessageId(0), protocol_->FirstUnreadMessage().header().message_id());
+  ASSERT_OK(protocol_->MarkMessageAsRead());
+
+  ASSERT_TRUE(protocol_->HasUnreadMessage());
+  EXPECT_EQ(usb_pd::MessageType::kGetSinkCapabilities,
+            protocol_->FirstUnreadMessage().header().message_type());
+  EXPECT_EQ(usb_pd::MessageId(2), protocol_->FirstUnreadMessage().header().message_id());
+  ASSERT_OK(protocol_->MarkMessageAsRead());
+  EXPECT_FALSE(protocol_->HasUnreadMessage());
+
+  // Duplicate suppression remains intact: a retransmission of MessageID 2 and a
+  // stale out-of-order chunked extended MessageID 1 are both dropped without
+  // rewinding next_expected_message_id_ (still 3).
+  MockReceiveFifoNotEmpty();
+  MockReceiveGetSinkCapabilities(usb_pd::MessageId(2));
+  MockReceiveFifoNotEmpty();
+  MockReceiveChunkedExtendedMessage(usb_pd::MessageId(1));
+  MockReceiveFifoNotEmpty();
+  MockReceiveGetSinkCapabilities(usb_pd::MessageId(3));
+  MockReceiveFifoEmpty();
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+  ASSERT_TRUE(protocol_->HasUnreadMessage());
+  EXPECT_EQ(usb_pd::MessageType::kGetSinkCapabilities,
+            protocol_->FirstUnreadMessage().header().message_type());
+  EXPECT_EQ(usb_pd::MessageId(3), protocol_->FirstUnreadMessage().header().message_id());
+}
+
+TEST_F(Fusb302ProtocolTrackedGoodCrcTest, DrainReceiveFifoIgnoresChunkedExtendedMessage) {
+  MockReceiveFifoNotEmpty();
+  MockReceiveSourceCapabilities(usb_pd::MessageId(0));
+  MockReceiveFifoEmpty();
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+  protocol_->DidTransmitHardwareGeneratedGoodCrc();
+  ASSERT_OK(protocol_->MarkMessageAsRead());
+
+  // Chunked extended message (MessageID 1) is ignored without flushing, and
+  // DidTransmitHardwareGeneratedGoodCrc() advances next_expected_message_id_ to 2.
+  MockReceiveFifoNotEmpty();
+  MockReceiveChunkedExtendedMessage(usb_pd::MessageId(1));
+  MockReceiveFifoEmpty();
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+  EXPECT_FALSE(protocol_->HasUnreadMessage());
+  protocol_->DidTransmitHardwareGeneratedGoodCrc();
+
+  // Duplicate chunked extended MessageID 1 must be discarded without re-arming
+  // good_crc_transmission_pending_, so Transmit() sends immediately.
+  MockReceiveFifoNotEmpty();
+  MockReceiveChunkedExtendedMessage(usb_pd::MessageId(1));
+  MockReceiveFifoEmpty();
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+  EXPECT_FALSE(protocol_->HasUnreadMessage());
+
+  MockTransmitFifoEmpty();
+  MockNoBmcTransmissionDetected();
+  MockWritePowerRequestToFifo(usb_pd::MessageId(0));
+  usb_pd::Message request(usb_pd::MessageType::kRequestPower, usb_pd::MessageId(0),
+                          usb_pd::PowerRole::kSink, usb_pd::SpecRevision::kRev2,
+                          usb_pd::DataRole::kUpstreamFacingPort, MockPowerRequestDataObjects());
+  ASSERT_OK(protocol_->Transmit(request));
+  EXPECT_EQ(TransmissionState::kPending, protocol_->transmission_state());
+
+  // Retransmitted MessageID 1 is dropped; MessageID 2 is accepted.
+  MockReceiveFifoNotEmpty();
+  MockReceiveGetSinkCapabilities(usb_pd::MessageId(1));
+  MockReceiveFifoNotEmpty();
+  MockReceiveGetSinkCapabilities(usb_pd::MessageId(2));
+  MockReceiveFifoEmpty();
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+  ASSERT_TRUE(protocol_->HasUnreadMessage());
+  EXPECT_EQ(usb_pd::MessageType::kGetSinkCapabilities,
+            protocol_->FirstUnreadMessage().header().message_type());
+  EXPECT_EQ(usb_pd::MessageId(2), protocol_->FirstUnreadMessage().header().message_id());
+}
+
+TEST_F(Fusb302ProtocolTrackedGoodCrcTest, DrainReceiveFifoChunkedExtendedAsFirstMessage) {
+  // Chunked extended message arriving as the very first packet in the stream
+  // locks onto its MessageID (4) so DidTransmitHardwareGeneratedGoodCrc()
+  // advances next_expected_message_id_ to 5 without asserting.
+  MockReceiveFifoNotEmpty();
+  MockReceiveChunkedExtendedMessage(usb_pd::MessageId(4));
+  MockReceiveFifoEmpty();
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+  EXPECT_FALSE(protocol_->HasUnreadMessage());
+  protocol_->DidTransmitHardwareGeneratedGoodCrc();
+
+  MockReceiveFifoNotEmpty();
+  MockReceiveGetSinkCapabilities(usb_pd::MessageId(5));
+  MockReceiveFifoEmpty();
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+  ASSERT_TRUE(protocol_->HasUnreadMessage());
+  EXPECT_EQ(usb_pd::MessageType::kGetSinkCapabilities,
+            protocol_->FirstUnreadMessage().header().message_type());
+  EXPECT_EQ(usb_pd::MessageId(5), protocol_->FirstUnreadMessage().header().message_id());
+}
+
+TEST_F(Fusb302ProtocolTrackedGoodCrcTest, DrainReceiveFifoDropsQueuedTransmissionWhenFlushFails) {
+  MockReceiveFifoNotEmpty();
+  MockReceiveSourceCapabilities(usb_pd::MessageId(0));
+  MockReceiveFifoEmpty();
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+
+  usb_pd::Message request(usb_pd::MessageType::kRequestPower, usb_pd::MessageId(0),
+                          usb_pd::PowerRole::kSink, usb_pd::SpecRevision::kRev2,
+                          usb_pd::DataRole::kUpstreamFacingPort, MockPowerRequestDataObjects());
+  ASSERT_OK(protocol_->Transmit(request));
+  EXPECT_EQ(TransmissionState::kSuccess, protocol_->transmission_state());
+
+  // Unchunked extended message triggers RX flush, which fails over I2C and
+  // leaves HasPendingReceiveFlush() true. DrainReceiveFifo() must drop
+  // queued_transmission_ rather than retrying the failed flush immediately.
+  MockReceiveFifoNotEmpty();
+  mock_i2c_.ExpectWrite({kFifosAddress}).ExpectReadStop({kSopRxToken, 0x81, 0x82});
+  mock_i2c_.ExpectWrite({kControl1Address}).ExpectReadStop({0x00}, ZX_ERR_IO);
+
+  EXPECT_STATUS(protocol_->DrainReceiveFifo(), ZX_ERR_NOT_SUPPORTED);
+  EXPECT_EQ(TransmissionState::kSuccess, protocol_->transmission_state());
+
+  // A subsequent hardware GoodCRC notification must not re-attempt the dropped
+  // queued transmission or assert.
+  protocol_->DidTransmitHardwareGeneratedGoodCrc();
+  EXPECT_EQ(TransmissionState::kSuccess, protocol_->transmission_state());
+}
+
+TEST_F(Fusb302ProtocolSoftwareGoodCrcTest,
+       DrainReceiveFifoIgnoresChunkedExtendedMessagePreservingGoodCrc) {
+  MockReceiveFifoNotEmpty();
+  MockReceiveSourceCapabilities(usb_pd::MessageId(0));
+  MockReceiveFifoNotEmpty();
+  MockReceiveChunkedExtendedMessage(usb_pd::MessageId(1));
+  MockReceiveFifoEmpty();
+
+  MockTransmitFifoEmpty();
+  MockNoBmcTransmissionDetected();
+  MockWriteGoodCrcToFifo(usb_pd::MessageId(0));
+
+  ASSERT_OK(protocol_->DrainReceiveFifo());
+  ASSERT_TRUE(protocol_->HasUnreadMessage());
+  EXPECT_EQ(usb_pd::MessageType::kSourceCapabilities,
+            protocol_->FirstUnreadMessage().header().message_type());
+  EXPECT_OK(protocol_->MarkMessageAsRead());
+  EXPECT_FALSE(protocol_->HasUnreadMessage());
+}
+
+TEST_F(Fusb302ProtocolAssumedGoodCrcTest,
+       DrainReceiveFifoClearsPendingTransmissionStateOnFlushError) {
+  // Start an in-flight transmission (MessageID 0) -> transmission_state_ is kPending.
+  MockTransmitFifoEmpty();
+  MockNoBmcTransmissionDetected();
+  MockWritePowerRequestToFifo(usb_pd::MessageId(0));
+  usb_pd::Message request0(usb_pd::MessageType::kRequestPower, usb_pd::MessageId(0),
+                           usb_pd::PowerRole::kSink, usb_pd::SpecRevision::kRev2,
+                           usb_pd::DataRole::kUpstreamFacingPort, MockPowerRequestDataObjects());
+  ASSERT_OK(protocol_->Transmit(request0));
+  EXPECT_EQ(TransmissionState::kPending, protocol_->transmission_state());
+
+  // Unchunked extended message flushes the RX FIFO (potentially discarding
+  // GoodCRC(0) behind it). DrainReceiveFifo() clears kPending to kTimedOut and
+  // advances next_transmitted_message_id_ so subsequent transmissions do not
+  // trip ZX_DEBUG_ASSERT.
+  MockReceiveFifoNotEmpty();
+  mock_i2c_.ExpectWrite({kFifosAddress}).ExpectReadStop({kSopRxToken, 0x81, 0x82});
+  MockFlushReceiveFifo();
+  EXPECT_STATUS(protocol_->DrainReceiveFifo(), ZX_ERR_NOT_SUPPORTED);
+  EXPECT_EQ(TransmissionState::kTimedOut, protocol_->transmission_state());
+  EXPECT_EQ(usb_pd::MessageId(1), protocol_->next_transmitted_message_id());
+
+  MockTransmitFifoEmpty();
+  MockNoBmcTransmissionDetected();
+  MockWritePowerRequestToFifo(usb_pd::MessageId(1));
+  usb_pd::Message request1(usb_pd::MessageType::kRequestPower, usb_pd::MessageId(1),
+                           usb_pd::PowerRole::kSink, usb_pd::SpecRevision::kRev2,
+                           usb_pd::DataRole::kUpstreamFacingPort, MockPowerRequestDataObjects());
+  EXPECT_OK(protocol_->Transmit(request1));
   EXPECT_EQ(TransmissionState::kPending, protocol_->transmission_state());
 }
 

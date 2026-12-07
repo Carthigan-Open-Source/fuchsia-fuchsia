@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <utility>
 
+#include "src/devices/power/drivers/fusb302/fusb302-fifos.h"
 #include "src/devices/power/drivers/fusb302/fusb302-sensors.h"
 #include "src/devices/power/drivers/fusb302/registers.h"
 #include "src/devices/power/drivers/fusb302/usb-pd-defs.h"
@@ -20,9 +21,11 @@
 namespace fusb302 {
 
 Fusb302Controls::Fusb302Controls(fidl::ClientEnd<fuchsia_hardware_i2c::Device>& i2c_channel,
-                                 Fusb302Sensors& sensors, inspect::Node root_node)
+                                 Fusb302Sensors& sensors, Fusb302Fifos& fifos,
+                                 inspect::Node root_node)
     : i2c_(i2c_channel),
       sensors_(sensors),
+      fifos_(fifos),
       root_node_(std::move(root_node)),
       wired_cc_pin_(&root_node_, "WiredCCPin", usb_pd::ConfigChannelPinSwitch::kNone),
       power_role_(&root_node_, "PowerRole", usb_pd::PowerRole::kSink),
@@ -311,6 +314,9 @@ zx::result<> Fusb302Controls::PushStateToPdProtocolConfig() {
   if (result.is_error()) {
     return result;
   }
+  if (bmc_phy_enabled) {
+    fifos_.DidStartReceiveFifoFlush();
+  }
 
   // This register is not mentioned in Table 4. We use the reset configuration,
   // but enable re-transmission on GoodCRC timeout.
@@ -369,11 +375,19 @@ zx::result<> Fusb302Controls::PushStateToPdProtocolConfig() {
 }
 
 zx::result<> Fusb302Controls::WaitForTransmitQueueFlush() {
-  for (int retry_count = 0; retry_count < 10; ++retry_count) {
-    if (!Control0Reg::ReadFrom(i2c_).tx_flush()) {
+  constexpr int kMaxTxFlushPollAttempts = 10;
+  for (int retry_count = 0; retry_count < kMaxTxFlushPollAttempts; ++retry_count) {
+    zx::result<Control0Reg> control0 = Control0Reg::TryReadFrom(i2c_);
+    if (control0.is_error()) {
+      fdf::error("Failed to poll transmit queue flush completion: {}", control0.status_string());
+      return control0.take_error();
+    }
+    if (!control0->tx_flush()) {
       return zx::ok();
     }
-    zx::nanosleep(zx::deadline_after(zx::usec(10)));
+    if (retry_count + 1 < kMaxTxFlushPollAttempts) {
+      zx::nanosleep(zx::deadline_after(zx::usec(10)));
+    }
   }
 
   fdf::error("Timed out waiting for the transmit queue to flush");
@@ -381,15 +395,7 @@ zx::result<> Fusb302Controls::WaitForTransmitQueueFlush() {
 }
 
 zx::result<> Fusb302Controls::WaitForReceiveQueueFlush() {
-  for (int retry_count = 0; retry_count < 10; ++retry_count) {
-    if (!Control1Reg::ReadFrom(i2c_).rx_flush()) {
-      return zx::ok();
-    }
-    zx::nanosleep(zx::deadline_after(zx::usec(10)));
-  }
-
-  fdf::error("Timed out waiting for the receive queue to flush");
-  return zx::error(ZX_ERR_TIMED_OUT);
+  return fifos_.CompletePendingReceiveFlush();
 }
 
 }  // namespace fusb302

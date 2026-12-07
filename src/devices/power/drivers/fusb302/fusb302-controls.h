@@ -9,6 +9,7 @@
 #include <lib/inspect/cpp/vmo/types.h>
 #include <lib/zx/result.h>
 
+#include "src/devices/power/drivers/fusb302/fusb302-fifos.h"
 #include "src/devices/power/drivers/fusb302/fusb302-sensors.h"
 #include "src/devices/power/drivers/fusb302/inspectable-types.h"
 #include "src/devices/power/drivers/fusb302/usb-pd-defs.h"
@@ -18,13 +19,14 @@ namespace fusb302 {
 // Owns the device's Control* and Switch* registers.
 //
 // This class handles the FUSB302's entire configuration, with the exception of
-// interrupt masks.
+// interrupt masks. `Fusb302Fifos` also triggers the self-clearing `tx_flush`
+// and `rx_flush` bits in `Control0Reg`/`Control1Reg` via read-modify-write.
 class Fusb302Controls {
  public:
-  // `i2c_channel` and `sensors` must remain alive throughout the new instance's
-  // lifetime.
+  // `i2c_channel`, `sensors`, and `fifos` must remain alive throughout the new
+  // instance's lifetime.
   explicit Fusb302Controls(fidl::ClientEnd<fuchsia_hardware_i2c::Device>& i2c_channel,
-                           Fusb302Sensors& sensors, inspect::Node root_node);
+                           Fusb302Sensors& sensors, Fusb302Fifos& fifos, inspect::Node root_node);
 
   Fusb302Controls(const Fusb302Controls&) = delete;
   Fusb302Controls& operator=(const Fusb302Controls&) = delete;
@@ -67,6 +69,7 @@ class Fusb302Controls {
   // they're owned by this instance's owner (Fusb302).
   fidl::ClientEnd<fuchsia_hardware_i2c::Device>& i2c_;
   Fusb302Sensors& sensors_;
+  Fusb302Fifos& fifos_;
 
   inspect::Node root_node_;
   InspectableInt<usb_pd::ConfigChannelPinSwitch> wired_cc_pin_;

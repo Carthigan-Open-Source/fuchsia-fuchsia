@@ -74,6 +74,15 @@ class Fusb302Register : public hwreg::I2cRegisterBase<RegType, uint8_t, 1> {
     return reg;
   }
 
+  static zx::result<RegType> TryReadFrom(fidl::ClientEnd<fuchsia_hardware_i2c::Device>& i2c) {
+    auto reg = RegType::Get().FromValue(0);
+    const zx_status_t read_status = reg.I2cRegisterBase::ReadFrom(i2c);
+    if (read_status != ZX_OK) {
+      return zx::error_result(read_status);
+    }
+    return zx::ok(reg);
+  }
+
   // Only writes to the register if the mutation changes the value.
   //
   // Usage:

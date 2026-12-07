@@ -33,18 +33,19 @@ Fusb302Protocol::Fusb302Protocol(GoodCrcGenerationMode good_crc_generation_mode,
 
 zx::result<> Fusb302Protocol::MarkMessageAsRead() {
   ZX_DEBUG_ASSERT(HasUnreadMessage());
-  ZX_DEBUG_ASSERT_MSG(next_expected_message_id_.has_value(),
-                      "next_expected_message_id_ should be known after having received a message");
 
   const usb_pd::MessageId read_message_id = received_message_queue_.front().header().message_id();
   received_message_queue_.pop();
 
   if (!good_crc_transmission_pending_) {
-    // Hardware replied with GoodCRC.
+    // Hardware replied with GoodCRC (or RX FIFO was flushed).
     ZX_DEBUG_ASSERT_MSG(good_crc_generation_mode_ != GoodCrcGenerationMode::kSoftware,
                         "Software-generated GoodCRC is only done in MarkMessageAsRead()");
     return zx::ok();
   }
+
+  ZX_DEBUG_ASSERT_MSG(next_expected_message_id_.has_value(),
+                      "next_expected_message_id_ should be known after having received a message");
 
   if (read_message_id != next_expected_message_id_) {
     // There is an unacknowledged message, but it's not this one.
@@ -68,6 +69,36 @@ zx::result<> Fusb302Protocol::DrainReceiveFifo() {
   while (true) {
     zx::result<std::optional<usb_pd::Message>> result = fifos_.ReadReceivedMessage();
     if (result.is_error()) {
+      if (transmission_state_ == TransmissionState::kPending) {
+        // An RX FIFO flush may have discarded the peer's GoodCRC for our
+        // in-flight transmission. Clear kPending so subsequent Transmit() and
+        // next_transmitted_message_id() calls do not trip ZX_DEBUG_ASSERT, and
+        // advance the transmitted MessageID so the next message is not dropped
+        // as a duplicate if the peer already accepted the previous one.
+        fdf::warn("Clearing pending TX (MessageID {}) to timed out after RX FIFO error: {}",
+                  static_cast<uint8_t>(next_transmitted_message_id_), result.status_string());
+        next_transmitted_message_id_ = next_transmitted_message_id_.Next();
+        transmission_state_ = TransmissionState::kTimedOut;
+      }
+      if (good_crc_generation_mode_ != GoodCrcGenerationMode::kSoftware) {
+        // Hardware auto-GoodCRC may have already acknowledged the flushed
+        // message(s), advancing the port partner's MessageID counter. Clear our
+        // expected MessageID so the next valid message re-synchronizes instead
+        // of being discarded (trade-off: a legitimate retransmission of the
+        // previous message can be processed twice if its GoodCRC was lost), and
+        // drain any transmission queued behind the cleared GoodCRC flag.
+        next_expected_message_id_ = std::nullopt;
+        good_crc_transmission_pending_ = false;
+        if (fifos_.HasPendingReceiveFlush()) {
+          if (queued_transmission_.has_value()) {
+            fdf::warn("Dropping queued PD transmission (MessageID {}): RX FIFO flush still pending",
+                      static_cast<uint8_t>(queued_transmission_->header().message_id()));
+            queued_transmission_.reset();
+          }
+        } else {
+          TransmitQueuedMessageIfNeeded();
+        }
+      }
       return result.take_error();
     }
 
@@ -79,8 +110,101 @@ zx::result<> Fusb302Protocol::DrainReceiveFifo() {
   }
 }
 
+bool Fusb302Protocol::ValidateReceivedMessageId(usb_pd::MessageId message_id) {
+  // Discard repeated messages.
+  if (good_crc_transmission_pending_) {
+    ZX_DEBUG_ASSERT_MSG(
+        next_expected_message_id_.has_value(),
+        "next_expected_message_id_ should be known after having received a message");
+    if (message_id == next_expected_message_id_.value().Next()) {
+      fdf::warn(
+          "Received message with MessageID {} while expecting to have to send GoodCRC for Message ID {}. Fixing state, assuming GoodCRC was auto-generated.",
+          static_cast<uint8_t>(message_id),
+          static_cast<uint8_t>(next_expected_message_id_.value()));
+      next_expected_message_id_ = message_id;
+    } else {
+      fdf::warn(
+          "PD protocol de-synchronization: discarded message with MessageID {} because we still need to send GoodCRC for MessageID {}",
+          static_cast<uint8_t>(message_id),
+          static_cast<uint8_t>(next_expected_message_id_.value()));
+      return false;
+    }
+  } else {
+    if (next_expected_message_id_.has_value()) {
+      if (message_id != next_expected_message_id_.value()) {
+        fdf::warn(
+            "PD re-transmission: discarded message with MessageID {} because next expected MessageID is {}",
+            static_cast<uint8_t>(message_id),
+            static_cast<uint8_t>(next_expected_message_id_.value()));
+        return false;
+      }
+    } else {
+      next_expected_message_id_ = message_id;
+      fdf::info("PD protocol stream started at MessageID {}",
+                static_cast<uint8_t>(next_expected_message_id_.value()));
+    }
+  }
+  return true;
+}
+
+void Fusb302Protocol::ProcessExtendedMessage(const usb_pd::Message& message) {
+  const usb_pd::Header& header = message.header();
+  const auto [header_lo, header_hi] = header.bytes();
+  const uint16_t raw_header = static_cast<uint16_t>(header_lo | (header_hi << 8));
+  const uint16_t ext_header = message.data_objects().empty()
+                                  ? 0
+                                  : static_cast<uint16_t>(message.data_objects()[0] & 0xffffu);
+
+  // Only chunked SOP extended messages reach here; unchunked/malformed ones are
+  // flushed in Fusb302Fifos::ReadReceivedMessage(). This sink advertises PD
+  // Rev 2.0 only, so silently ignore unsupported extended messages instead of
+  // sending PD 3.x Not_Supported (and never push them into
+  // received_message_queue_, where header.message_type() would assert or
+  // ProcessUnexpectedMessage() could transmit while kPending).
+  if (good_crc_generation_mode_ == GoodCrcGenerationMode::kSoftware) {
+    // No hardware auto-GoodCRC was sent, so leave GoodCRC/MessageID state
+    // untouched for any prior unread message.
+    fdf::warn(
+        "Ignoring unsupported chunked extended PD message in kSoftware mode - "
+        "header: 0x{:04x}, {} data objects, ext_header: 0x{:04x}, MessageID {}",
+        raw_header, header.data_object_count(), ext_header,
+        static_cast<uint8_t>(header.message_id()));
+    return;
+  }
+
+  if (!ValidateReceivedMessageId(header.message_id())) {
+    return;
+  }
+
+  fdf::warn(
+      "Ignoring unsupported chunked extended PD message - "
+      "header: 0x{:04x}, {} data objects, ext_header: 0x{:04x}, MessageID {}",
+      raw_header, header.data_object_count(), ext_header,
+      static_cast<uint8_t>(header.message_id()));
+
+  switch (good_crc_generation_mode_) {
+    case GoodCrcGenerationMode::kAssumed:
+      next_expected_message_id_ = header.message_id().Next();
+      good_crc_transmission_pending_ = false;
+      return;
+    case GoodCrcGenerationMode::kTracked:
+      // Wait for DidTransmitHardwareGeneratedGoodCrc() to advance
+      // next_expected_message_id_ and drain any queued transmission.
+      good_crc_transmission_pending_ = true;
+      return;
+    case GoodCrcGenerationMode::kSoftware:
+      ZX_DEBUG_ASSERT_MSG(false, "kSoftware handled above");
+      return;
+  }
+}
+
 void Fusb302Protocol::ProcessReceivedMessage(const usb_pd::Message& message) {
   const usb_pd::Header& header = message.header();
+  if (header.is_extended()) {
+    ProcessExtendedMessage(message);
+    return;
+  }
+
   if (header.message_type() == usb_pd::MessageType::kGoodCrc) {
     // Discard repeated GoodCRCs.
     if (transmission_state_ != TransmissionState::kPending) {
@@ -135,38 +259,8 @@ void Fusb302Protocol::ProcessReceivedMessage(const usb_pd::Message& message) {
     return;
   }
 
-  // Discard repeated messages.
-  if (good_crc_transmission_pending_) {
-    ZX_DEBUG_ASSERT_MSG(
-        next_expected_message_id_.has_value(),
-        "next_expected_message_id_ should be known after having received a message");
-    if (header.message_id() == next_expected_message_id_.value().Next()) {
-      fdf::warn(
-          "Received message with MessageID {} while expecting to have to send GoodCRC for Message ID {}. Fixing state, assuming GoodCRC was auto-generated.",
-          static_cast<uint8_t>(header.message_id()),
-          static_cast<uint8_t>(next_expected_message_id_.value()));
-      next_expected_message_id_ = header.message_id();
-    } else {
-      fdf::warn(
-          "PD protocol de-synchronization: discarded message with MessageID {} because we still need to send GoodCRC for MessageID {}",
-          static_cast<uint8_t>(header.message_id()),
-          static_cast<uint8_t>(next_expected_message_id_.value()));
-      return;
-    }
-  } else {
-    if (next_expected_message_id_.has_value()) {
-      if (header.message_id() != next_expected_message_id_.value()) {
-        fdf::warn(
-            "PD re-transmission: discarded message with MessageID {} because next expected MessageID is {}",
-            static_cast<uint8_t>(header.message_id()),
-            static_cast<uint8_t>(next_expected_message_id_.value()));
-        return;
-      }
-    } else {
-      next_expected_message_id_ = header.message_id();
-      fdf::info("PD protocol stream started at MessageID {}",
-                static_cast<uint8_t>(next_expected_message_id_.value()));
-    }
+  if (!ValidateReceivedMessageId(header.message_id())) {
+    return;
   }
 
   good_crc_transmission_pending_ = true;
@@ -253,23 +347,29 @@ void Fusb302Protocol::DidTransmitHardwareGeneratedGoodCrc() {
       UsesHardwareAcceleratedGoodCrcNotifications(),
       "Received hardware-generated GoodCRC notification in a mode that does not require it.");
 
-  if (!good_crc_transmission_pending_) {
+  if (good_crc_transmission_pending_) {
+    // We will not be using the GoodCRC template, but stamping also performs all
+    // GoodCRC-related state updates.
+    StampGoodCrcTemplate();
+  } else {
     fdf::warn("Hardware PD layer reported transmitting a GoodCRC, but we didn't need to send one");
   }
 
-  // We will not be using the GoodCRC template, but stamping also performs all
-  // GoodCRC-related state updates.
-  StampGoodCrcTemplate();
+  TransmitQueuedMessageIfNeeded();
+}
 
-  if (queued_transmission_.has_value()) {
-    ZX_DEBUG_ASSERT_MSG(
-        good_crc_generation_mode_ == GoodCrcGenerationMode::kTracked,
-        "Transmitted message queueing is only needed when tracking hardware-generated GoodCRC");
-    zx::result<> transmit_result = Transmit(queued_transmission_.value());
-    queued_transmission_ = std::nullopt;
-    if (transmit_result.is_error()) {
-      fdf::warn("Failed to transmit queued PD message: {}", transmit_result);
-    }
+void Fusb302Protocol::TransmitQueuedMessageIfNeeded() {
+  if (!queued_transmission_.has_value()) {
+    return;
+  }
+  ZX_DEBUG_ASSERT_MSG(
+      good_crc_generation_mode_ == GoodCrcGenerationMode::kTracked,
+      "Transmitted message queueing is only needed when tracking hardware-generated GoodCRC");
+  const usb_pd::Message queued_message = queued_transmission_.value();
+  queued_transmission_.reset();
+  zx::result<> transmit_result = Transmit(queued_message);
+  if (transmit_result.is_error()) {
+    fdf::warn("Failed to transmit queued PD message: {}", transmit_result);
   }
 }
 

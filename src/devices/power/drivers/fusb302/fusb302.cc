@@ -83,6 +83,7 @@ zx_status_t Fusb302::ResetHardwareAndStartPowerRoleDetection() {
     fdf::error("Failed to write Reset register: {}", zx_status_get_string(status));
     return status;
   }
+  fifos_.DidFlushReceiveFifo();
 
   zx::result<> result = signals_.InitInterruptUnit();
   if (!result.is_ok()) {

@@ -11,8 +11,10 @@
 #include <lib/zx/result.h>
 #include <lib/zx/time.h>
 #include <zircon/assert.h>
+#include <zircon/errors.h>
 #include <zircon/status.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <type_traits>
@@ -27,13 +29,102 @@
 
 namespace fusb302 {
 
+namespace {
+
+// Validates that a PD 3.1 Extended Message Header describes a well-formed
+// chunked message whose wire framing matches `data_object_count` (per
+// usbpd3.1 6.2.1.2 "Extended Message Header").
+bool IsValidChunkedExtendedHeader(uint16_t ext_header, uint16_t data_object_count) {
+  constexpr uint16_t kExtendedHeaderChunkedBit = 1u << 15;
+  constexpr uint16_t kExtendedHeaderRequestChunkBit = 1u << 10;
+  constexpr uint16_t kMaxExtendedDataSize = 260;
+  constexpr uint16_t kMaxChunkDataBytes = 26;
+
+  if ((ext_header & kExtendedHeaderChunkedBit) == 0) {
+    return false;
+  }
+
+  const uint16_t chunk_number = static_cast<uint16_t>((ext_header >> 11) & 0xfu);
+  const bool request_chunk = (ext_header & kExtendedHeaderRequestChunkBit) != 0;
+  const uint16_t data_size = static_cast<uint16_t>(ext_header & 0x1ffu);
+
+  if (request_chunk) {
+    return data_size == 0 && data_object_count == 1;
+  }
+  if (data_size > kMaxExtendedDataSize) {
+    return false;
+  }
+  if (data_size == 0) {
+    return chunk_number == 0 && data_object_count == 1;
+  }
+  const uint16_t chunk_offset = static_cast<uint16_t>(chunk_number * kMaxChunkDataBytes);
+  if (chunk_offset >= data_size) {
+    return false;
+  }
+  const uint16_t chunk_bytes =
+      std::min<uint16_t>(kMaxChunkDataBytes, static_cast<uint16_t>(data_size - chunk_offset));
+  // 2-byte Extended Message Header + chunk payload bytes, padded to 4-byte DOs.
+  const uint8_t expected_data_objects = static_cast<uint8_t>((2 + chunk_bytes + 3) / 4);
+  return data_object_count == expected_data_objects;
+}
+
+}  // namespace
+
 Fusb302Fifos::Fusb302Fifos(fidl::ClientEnd<fuchsia_hardware_i2c::Device>& i2c_channel)
     : i2c_(i2c_channel) {}
 
 static_assert(std::is_trivially_destructible_v<Fusb302Fifos>,
               "Move non-trivial destructors outside the header");
 
+void Fusb302Fifos::FlushReceiveFifo() {
+  rx_fifo_flush_state_ = RxFifoFlushState::kWritePending;
+  [[maybe_unused]] zx::result<> flush_result = CompletePendingReceiveFlush();
+}
+
+zx::result<> Fusb302Fifos::CompletePendingReceiveFlush() {
+  if (rx_fifo_flush_state_ == RxFifoFlushState::kWritePending) {
+    zx::result<> flush_result = Control1Reg::ReadModifyWrite(
+        i2c_, [](Control1Reg& control1) { control1.set_rx_flush(true); });
+    if (flush_result.is_error()) {
+      fdf::error("Failed to flush Receiver FIFO: {}", flush_result);
+      return flush_result;
+    }
+    rx_fifo_flush_state_ = RxFifoFlushState::kWaitForClear;
+  }
+
+  if (rx_fifo_flush_state_ == RxFifoFlushState::kWaitForClear) {
+    // Wait for the self-clearing rx_flush bit to return to 0.
+    constexpr int kMaxRxFlushPollAttempts = 10;
+    for (int retry_count = 0; retry_count < kMaxRxFlushPollAttempts; ++retry_count) {
+      zx::result<Control1Reg> control1 = Control1Reg::TryReadFrom(i2c_);
+      if (control1.is_error()) {
+        fdf::error("Failed to poll Receiver FIFO flush completion: {}", control1.status_string());
+        return control1.take_error();
+      }
+      if (!control1->rx_flush()) {
+        rx_fifo_flush_state_ = RxFifoFlushState::kClean;
+        return zx::ok();
+      }
+      if (retry_count + 1 < kMaxRxFlushPollAttempts) {
+        zx::nanosleep(zx::deadline_after(zx::usec(10)));
+      }
+    }
+
+    fdf::error("Timed out waiting for Receiver FIFO flush");
+    return zx::error(ZX_ERR_TIMED_OUT);
+  }
+
+  return zx::ok();
+}
+
 zx::result<std::optional<usb_pd::Message>> Fusb302Fifos::ReadReceivedMessage() {
+  if (rx_fifo_flush_state_ != RxFifoFlushState::kClean) {
+    zx::result<> flush_result = CompletePendingReceiveFlush();
+    if (flush_result.is_error()) {
+      return flush_result.take_error();
+    }
+  }
+
   auto status1 = Status1Reg::ReadFrom(i2c_);
   if (status1.rx_empty()) {
     return zx::ok(std::nullopt);
@@ -43,7 +134,13 @@ zx::result<std::optional<usb_pd::Message>> Fusb302Fifos::ReadReceivedMessage() {
   uint8_t message_start_bytes[3];
   zx::result<> result = FifoI2cRead(message_start_bytes);
   if (result.is_error()) {
-    fdf::error("Failed to read packet start from Fifos register: {}", result);
+    // Deliberately flush on I2C read errors: once a FIFO read transaction fails,
+    // we cannot tell how many bytes the FUSB302 shifted out of the RX FIFO, so
+    // continuing risks misparsing mid-packet bytes as SOP tokens. This trades
+    // away potential recovery on a non-consuming glitch (and drops any trailing
+    // hardware-GoodCRC'd packets behind it) to guarantee FIFO alignment.
+    fdf::error("Failed to read packet start from Fifos register: {}; flushing RX FIFO", result);
+    FlushReceiveFifo();
     return result.take_error();
   }
   fdf::trace("Received SOP token and header bytes - 0x{:02x} 0x{:02x} 0x{:02x}",
@@ -51,17 +148,41 @@ zx::result<std::optional<usb_pd::Message>> Fusb302Fifos::ReadReceivedMessage() {
 
   const ReceiveTokenType token_type = FifosReg::AsReceiveTokenType(message_start_bytes[0]);
   if (token_type == ReceiveTokenType::kUndocumented) {
-    fdf::error("Receive FIFO produced undocumented SOP token: 0x{:02x}", message_start_bytes[0]);
-
-    // TODO(costan): Flush the RX queue?
+    fdf::error(
+        "Receive FIFO produced undocumented SOP token: 0x{:02x} "
+        "(header bytes: 0x{:02x} 0x{:02x}); flushing RX FIFO",
+        message_start_bytes[0], message_start_bytes[1], message_start_bytes[2]);
+    FlushReceiveFifo();
     return zx::error(ZX_ERR_INTERNAL);
   }
 
+  const uint16_t raw_header =
+      static_cast<uint16_t>(message_start_bytes[1] | (message_start_bytes[2] << 8));
   usb_pd::Header header =
       usb_pd::Header::CreateFromBytes(message_start_bytes[1], message_start_bytes[2]);
-  fdf::trace("Received header - {}, {} data objects, message ID: {}, extended: {} ",
-             usb_pd::MessageTypeToString(header.message_type()), header.data_object_count(),
-             static_cast<uint8_t>(header.message_id()), header.is_extended() ? "yes" : "no");
+  if (header.is_extended() && header.data_object_count() == 0) {
+    // Unchunked extended PD messages encode their byte length in the Extended
+    // Message Header rather than `data_object_count()` (and can overflow the
+    // 80-byte RX FIFO). Flush the RX FIFO because packet boundaries are
+    // unknown; this deliberately accepts losing any trailing hardware-GoodCRC'd
+    // packets in the RX FIFO to prevent spoofed packets from leftover bytes.
+    fdf::warn(
+        "Receive FIFO produced unchunked extended PD message - token: {}, header: 0x{:04x}, "
+        "0 data objects, message ID: {}; flushing RX FIFO",
+        ReceiveTokenTypeToString(token_type), raw_header,
+        static_cast<uint8_t>(header.message_id()));
+    FlushReceiveFifo();
+    return zx::error(ZX_ERR_NOT_SUPPORTED);
+  }
+
+  if (header.is_extended()) {
+    fdf::trace("Received extended header - 0x{:04x}, {} data objects, message ID: {}", raw_header,
+               header.data_object_count(), static_cast<uint8_t>(header.message_id()));
+  } else {
+    fdf::trace("Received header - {}, {} data objects, message ID: {}, extended: no",
+               usb_pd::MessageTypeToString(header.message_type()), header.data_object_count(),
+               static_cast<uint8_t>(header.message_id()));
+  }
 
   // Read the data objects and CRC.
   static constexpr int kCrcSize = 4;
@@ -74,8 +195,32 @@ zx::result<std::optional<usb_pd::Message>> Fusb302Fifos::ReadReceivedMessage() {
   result = FifoI2cRead(
       cpp20::span(reinterpret_cast<uint8_t*>(data_objects.data()), payload_plus_crc_size));
   if (result.is_error()) {
-    fdf::error("Failed to read packet data from Fifos register: {}", result);
+    // Deliberately flush on mid-packet I2C read errors because the FIFO read
+    // pointer position is unknown after a failed transfer.
+    fdf::error("Failed to read packet data from Fifos register: {}; flushing RX FIFO", result);
+    FlushReceiveFifo();
     return result.take_error();
+  }
+
+  if (header.is_extended()) {
+    // USB PD 3.1 6.2.1.2 "Extended Message Header": verify Chunked == 1 and
+    // that Request Chunk, Chunk Number, and Data Size match
+    // `data_object_count()`. Well-formed chunked extended messages carry
+    // exactly `data_object_count() * 4` payload bytes + 4-byte CRC, so we have
+    // drained this packet cleanly without disturbing trailing RX FIFO packets.
+    // Otherwise treat the packet as unchunked/malformed with unknown framing
+    // and flush the RX FIFO.
+    const uint16_t ext_header = static_cast<uint16_t>(data_objects[0] & 0xffffu);
+    if (!IsValidChunkedExtendedHeader(ext_header, header.data_object_count())) {
+      fdf::warn(
+          "Receive FIFO produced unchunked or malformed extended PD message - token: {}, "
+          "header: 0x{:04x}, {} data objects, ext_header: 0x{:04x}, message ID: {}; "
+          "flushing RX FIFO",
+          ReceiveTokenTypeToString(token_type), raw_header, header.data_object_count(), ext_header,
+          static_cast<uint8_t>(header.message_id()));
+      FlushReceiveFifo();
+      return zx::error(ZX_ERR_NOT_SUPPORTED);
+    }
   }
 
   if (fdf::Logger::GlobalInstance()->GetSeverity() <= FUCHSIA_LOG_TRACE) {
@@ -176,6 +321,20 @@ void SerializeMessage(const usb_pd::Message& message, cpp20::span<uint8_t> outpu
 }  // namespace
 
 zx::result<> Fusb302Fifos::TransmitMessage(const usb_pd::Message& main_message) {
+  if (rx_fifo_flush_state_ != RxFifoFlushState::kClean) {
+    // Even though the TX FIFO is independent hardware, complete any pending RX
+    // FIFO flush before transmitting: otherwise a deferred RX flush on the next
+    // ReadReceivedMessage() can discard the peer's GoodCRC reply for this
+    // transmission and wedge Fusb302Protocol::transmission_state_ at kPending.
+    zx::result<> flush_result = CompletePendingReceiveFlush();
+    if (flush_result.is_error()) {
+      fdf::error("Aborting TX of {} (MessageID {}): pending RX FIFO flush failed: {}",
+                 usb_pd::MessageTypeToString(main_message.header().message_type()),
+                 static_cast<uint8_t>(main_message.header().message_id()), flush_result);
+      return flush_result.take_error();
+    }
+  }
+
   static constexpr size_t kI2cHeaderSize = 1;
   static constexpr size_t kMaxMessageSerializedSize = 7 + usb_pd::Message::kMaxMessageBytes;
   static constexpr size_t kTransmitterOnOffSize = 2;

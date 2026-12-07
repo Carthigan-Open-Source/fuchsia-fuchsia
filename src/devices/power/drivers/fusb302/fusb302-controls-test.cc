@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include "src/devices/power/drivers/fusb302/fusb302-fifos.h"
 #include "src/devices/power/drivers/fusb302/fusb302-sensors.h"
 #include "src/devices/power/drivers/fusb302/usb-pd-defs.h"
 #include "src/lib/testing/predicates/status.h"
@@ -37,6 +38,10 @@ constexpr int kControl3Address = 0x09;
 constexpr int kPowerAddress = 0x0b;
 constexpr int kResetAddress = 0x0c;
 constexpr int kControl4Address = 0x10;
+constexpr int kStatus1Address = 0x41;
+constexpr int kFifosAddress = 0x43;
+
+constexpr uint8_t kSopRxToken = 0b1110'0000;
 
 class Fusb302ControlsTest : public ::testing::Test {
  public:
@@ -49,13 +54,49 @@ class Fusb302ControlsTest : public ::testing::Test {
                                                    &mock_i2c_);
 
     sensors_.emplace(mock_i2c_client_, inspect_.GetRoot().CreateChild("Sensors"));
-    controls_.emplace(mock_i2c_client_, sensors_.value(),
+    fifos_.emplace(mock_i2c_client_);
+    controls_.emplace(mock_i2c_client_, sensors_.value(), fifos_.value(),
                       inspect_.GetRoot().CreateChild("Controls"));
   }
 
   void TearDown() override { mock_i2c_.VerifyAndClear(); }
 
  protected:
+  // Puts `fifos_` into a pending RX flush state (kWritePending) via a failed
+  // I2C flush on an unchunked extended message.
+  void ExpectPendingFifoRxFlush() {
+    mock_i2c_.ExpectWrite({kStatus1Address}).ExpectReadStop({0x00});
+    mock_i2c_.ExpectWrite({kFifosAddress}).ExpectReadStop({kSopRxToken, 0x81, 0x80});
+    mock_i2c_.ExpectWrite({kControl1Address}).ExpectReadStop({0x00}, ZX_ERR_IO);
+    EXPECT_STATUS(fifos_->ReadReceivedMessage(), ZX_ERR_NOT_SUPPORTED);
+  }
+
+  // Expects the ConfigureAllRoles(CC1, Sink) register programming sequence up
+  // through WaitForTransmitQueueFlush(), leaving the caller to mock the
+  // Control1::rx_flush completion poll(s).
+  void ExpectConfigureAllRolesCc1SinkPrefix() {
+    mock_i2c_.ExpectWrite({kControl2Address}).ExpectReadStop({0xef});
+    mock_i2c_.ExpectWriteStop({kControl2Address, 0x22});
+    mock_i2c_.ExpectWriteStop({kResetAddress, 0x02});
+    mock_i2c_.ExpectWrite({kSwitches0Address}).ExpectReadStop({0xff});
+    mock_i2c_.ExpectWriteStop({kSwitches0Address, 0x07});
+    mock_i2c_.ExpectWrite({kSwitches1Address}).ExpectReadStop({0xf7});
+    mock_i2c_.ExpectWriteStop({kSwitches1Address, 0x25});
+    mock_i2c_.ExpectWrite({kPowerAddress}).ExpectReadStop({0x00});
+    mock_i2c_.ExpectWriteStop({kPowerAddress, 0x0f});
+    mock_i2c_.ExpectWrite({kControl0Address}).ExpectReadStop({0x6f});
+    mock_i2c_.ExpectWriteStop({kControl0Address, 0x40});
+    mock_i2c_.ExpectWrite({kControl1Address}).ExpectReadStop({0x77});
+    mock_i2c_.ExpectWriteStop({kControl1Address, 0x04});
+    mock_i2c_.ExpectWrite({kControl3Address}).ExpectReadStop({0x7f});
+    mock_i2c_.ExpectWriteStop({kControl3Address, 0x07});
+    mock_i2c_.ExpectWrite({kControl4Address}).ExpectReadStop({0x01});
+    mock_i2c_.ExpectWriteStop({kControl4Address, 0x00});
+    mock_i2c_.ExpectWrite({kMeasureAddress}).ExpectReadStop({0x7f});
+    mock_i2c_.ExpectWriteStop({kMeasureAddress, 0x30});
+    mock_i2c_.ExpectWrite({kControl0Address}).ExpectReadStop({0x2f});
+  }
+
   fdf_testing::ScopedGlobalLogger logger_;
   inspect::Inspector inspect_;
 
@@ -63,6 +104,7 @@ class Fusb302ControlsTest : public ::testing::Test {
   mock_i2c::MockI2cGtest mock_i2c_;
   fidl::ClientEnd<fuchsia_hardware_i2c::Device> mock_i2c_client_;
   std::optional<Fusb302Sensors> sensors_;
+  std::optional<Fusb302Fifos> fifos_;
   std::optional<Fusb302Controls> controls_;
 };
 
@@ -327,6 +369,74 @@ TEST_F(Fusb302ControlsTest, ConfigureAllRolesRxFlushFailed) {
       usb_pd::ConfigChannelPinSwitch::kCc1, usb_pd::PowerRole::kSink,
       usb_pd::DataRole::kUpstreamFacingPort, usb_pd::SpecRevision::kRev2);
   EXPECT_EQ(ZX_ERR_TIMED_OUT, result.status_value());
+}
+
+TEST_F(Fusb302ControlsTest, ConfigureAllRolesClearsPendingFifoRxFlush) {
+  ExpectPendingFifoRxFlush();
+
+  // ConfigureAllRoles() with BMC PHY enabled flushes RX FIFO and clears the
+  // pending flush state once WaitForReceiveQueueFlush() succeeds.
+  ExpectConfigureAllRolesCc1SinkPrefix();
+  mock_i2c_.ExpectWrite({kControl1Address}).ExpectReadStop({0x73});
+
+  ASSERT_OK(controls_->ConfigureAllRoles(
+      usb_pd::ConfigChannelPinSwitch::kCc1, usb_pd::PowerRole::kSink,
+      usb_pd::DataRole::kUpstreamFacingPort, usb_pd::SpecRevision::kRev2));
+
+  // Next ReadReceivedMessage() must read Status1 directly without issuing a
+  // redundant Control1 flush.
+  mock_i2c_.ExpectWrite({kStatus1Address}).ExpectReadStop({0x20});
+  zx::result<std::optional<usb_pd::Message>> read_result = fifos_->ReadReceivedMessage();
+  ASSERT_OK(read_result);
+  EXPECT_FALSE(read_result.value().has_value());
+}
+
+TEST_F(Fusb302ControlsTest, ConfigureAllRolesRxFlushFailureLeavesFifoWaitingForClear) {
+  ExpectPendingFifoRxFlush();
+
+  // ConfigureAllRoles() writes Control1::rx_flush = 1 (transitioning fifos_ to
+  // kWaitForClear), then times out waiting for rx_flush to clear.
+  ExpectConfigureAllRolesCc1SinkPrefix();
+  for (int retry_count = 0; retry_count < 10; ++retry_count) {
+    mock_i2c_.ExpectWrite({kControl1Address}).ExpectReadStop({0x77});
+  }
+  EXPECT_STATUS(controls_->ConfigureAllRoles(
+                    usb_pd::ConfigChannelPinSwitch::kCc1, usb_pd::PowerRole::kSink,
+                    usb_pd::DataRole::kUpstreamFacingPort, usb_pd::SpecRevision::kRev2),
+                ZX_ERR_TIMED_OUT);
+
+  // Next ReadReceivedMessage() must poll Control1 until rx_flush clears without
+  // re-asserting rx_flush, then read Status1.
+  mock_i2c_.ExpectWrite({kControl1Address}).ExpectReadStop({0x00});
+  mock_i2c_.ExpectWrite({kStatus1Address}).ExpectReadStop({0x20});
+  zx::result<std::optional<usb_pd::Message>> read_result = fifos_->ReadReceivedMessage();
+  ASSERT_OK(read_result);
+  EXPECT_FALSE(read_result.value().has_value());
+}
+
+TEST_F(Fusb302ControlsTest, ResetIntoPowerRoleDiscoveryDoesNotClearPendingFifoRxFlush) {
+  ExpectPendingFifoRxFlush();
+
+  // ResetIntoPowerRoleDiscovery() does not enable the BMC PHY or flush RX FIFO.
+  mock_i2c_.ExpectWrite({kSwitches0Address}).ExpectReadStop({0x03});
+  mock_i2c_.ExpectWrite({kSwitches1Address}).ExpectReadStop({0x20});
+  mock_i2c_.ExpectWrite({kPowerAddress}).ExpectReadStop({0x0f});
+  mock_i2c_.ExpectWrite({kControl0Address}).ExpectReadStop({0x04});
+  mock_i2c_.ExpectWrite({kControl1Address}).ExpectReadStop({0x00});
+  mock_i2c_.ExpectWrite({kControl3Address}).ExpectReadStop({0x07});
+  mock_i2c_.ExpectWrite({kControl4Address}).ExpectReadStop({0x00});
+  mock_i2c_.ExpectWrite({kMeasureAddress}).ExpectReadStop({0x30});
+  mock_i2c_.ExpectWrite({kControl2Address}).ExpectReadStop({0x23});
+  ASSERT_OK(controls_->ResetIntoPowerRoleDiscovery());
+
+  // Pending flush must still run on the next ReadReceivedMessage().
+  mock_i2c_.ExpectWrite({kControl1Address}).ExpectReadStop({0x00});
+  mock_i2c_.ExpectWriteStop({kControl1Address, 0x04});
+  mock_i2c_.ExpectWrite({kControl1Address}).ExpectReadStop({0x00});
+  mock_i2c_.ExpectWrite({kStatus1Address}).ExpectReadStop({0x20});
+  zx::result<std::optional<usb_pd::Message>> read_result = fifos_->ReadReceivedMessage();
+  ASSERT_OK(read_result);
+  EXPECT_FALSE(read_result.value().has_value());
 }
 
 }  // namespace

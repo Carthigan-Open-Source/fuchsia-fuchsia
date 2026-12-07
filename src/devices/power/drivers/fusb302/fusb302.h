@@ -51,7 +51,7 @@ class Fusb302 : public fidl::WireServer<fuchsia_hardware_powersource::Source> {
         // reaction time mandated by the USB PD specification.
         protocol_(GoodCrcGenerationMode::kAssumed, fifos_),
         signals_(i2c_, sensors_, protocol_),
-        controls_(i2c_, sensors_, inspect_.GetRoot().CreateChild("Controls")),
+        controls_(i2c_, sensors_, fifos_, inspect_.GetRoot().CreateChild("Controls")),
         sink_policy_({.min_voltage_mv = 5'000, .max_voltage_mv = 12'000, .max_power_mw = 24'000}),
         port_state_machine_(*this, inspect_.GetRoot().CreateChild("PortStateMachine")),
         pd_state_machine_(sink_policy_, *this,
