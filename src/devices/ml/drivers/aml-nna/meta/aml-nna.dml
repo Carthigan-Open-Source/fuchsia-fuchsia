@@ -21,23 +21,19 @@
         {
             name: "nna-reset",
             service: "fuchsia.hardware.registers.Service",
-            bind: { match_name: true },
         },
         {
             name: "register-memory-pd",
             service: "fuchsia.hardware.registers.Service",
             availability: "optional",
-            bind: { match_name: true },
         },
         {
             name: "clock-core",
             service: "fuchsia.hardware.clock.Service",
-            bind: { match_name: true },
         },
         {
             name: "clock-axi",
             service: "fuchsia.hardware.clock.Service",
-            bind: { match_name: true },
         },
     ],
     expose: [

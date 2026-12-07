@@ -51,7 +51,6 @@
         {
             name: "vdec-hiu",
             service: "fuchsia.hardware.registers.Service",
-            bind: { match_name: true },
         },
     ],
 }

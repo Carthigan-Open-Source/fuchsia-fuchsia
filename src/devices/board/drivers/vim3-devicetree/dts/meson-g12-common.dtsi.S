@@ -310,6 +310,7 @@
 			assigned-clock-rates = <0 0 100000000>;
 			pinctrl-0 = <&usb_power>;
 			registers = <&reset A311D_RESET1_REGISTER 4 0x0 0x10004>, <&reset A311D_RESET1_LEVEL 4 0x0 0x30000>;
+			register-names = "register-reset", "register-reset";
 			#phy-cells = <0>;
 		};
 

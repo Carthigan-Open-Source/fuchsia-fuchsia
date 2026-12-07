@@ -89,15 +89,11 @@
         {
             name: "register-reset",
             service: "fuchsia.hardware.registers.Service",
-            bind: {
-                node_name: { neq: "register-power" },
-            },
         },
         {
             name: "register-power",
             service: "fuchsia.hardware.registers.Service",
             availability: "optional",
-            bind: { match_name: true },
         },
         {
             name: "gpio-init-0",
