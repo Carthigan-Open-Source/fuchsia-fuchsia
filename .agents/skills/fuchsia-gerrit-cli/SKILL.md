@@ -46,7 +46,26 @@ key mappings and differences you need to know:
   Gerrit to link subsequent commits back to the same code review. Do not remove
   or alter it unless intentionally creating a new change.
 
-### 3. Command Specifics
+### 3. Gerrit Host Routing (Working Directory)
+
+- `fx gh` infers the Gerrit host from the Git remote (or Cog repository)
+  enclosing your current working directory. Running `fx gh` from the wrong
+  repository routes to the wrong Gerrit host and returns `404 Not Found` (for
+  example, running from `//` in a Jiri checkout hits
+  `fuchsia-review.googlesource.com` for `tqr/` CLs, while running from the
+  workspace root in a `fuchsia-cog-superproject` Cog workspace hits
+  `turquoise-internal-review.googlesource.com` for `fxr/` CLs).
+- Always run `fx gh` from the repository that owns the CL so both Gerrit host
+  routing and Git-local commands (`pr create`, `pr checkout`, `pr cherry-pick`)
+  work as expected (use relative `scripts/fx` paths if `fx` is not on `$PATH`):
+  - **`fxr/` (`fuchsia.git`)**: run from `//` in a Jiri checkout (`./scripts/fx
+    gh ...`), or from `fuchsia/` in a `fuchsia-cog-superproject` Cog workspace
+    (`./scripts/fx gh ...`).
+  - **`tqr/` (`vendor/google`)**: run from `vendor/google` (`../../scripts/fx gh
+    ...` in Jiri, or `../../fuchsia/scripts/fx gh ...` in Cog).
+  - **`tqr/` (`integration`)**: run from `integration` (`../scripts/fx gh ...`).
+
+### 4. Command Specifics
 
 #### `pr list`
 
@@ -106,6 +125,34 @@ key mappings and differences you need to know:
 
   If you need to post multiple comments, you must use the `--draft` flag for
   each comment, and then publish them all at once.
+
+- **Comment Scope & Flag Requirements (`--path` / `--line`)**:
+  - **Inline comments & thread replies**: Require **both** `--path <file>` and
+    `--line <N>` (`--line` without `--path` fails client-side). Sets `side:
+    REVISION`, enables automatic thread matching, and stages as a draft by
+    default unless `--publish` is passed.
+  - **File-level comments**: `--path <file>` without `--line` stages a
+    file-level draft by default (unless `--publish` is passed) and matches
+    existing file-level threads on that file.
+  - **Patchset-level comments & drafts**: Omitting **both** `--path` and
+    `--line` publishes a change-level comment immediately unless `--draft` is
+    passed. Passing `--draft` without `--path`/`--line` (or `--path
+    "/PATCHSET_LEVEL"` without `--line`) saves a patchset-level draft. Never
+    combine `--path "/PATCHSET_LEVEL"` with `--line` (Gerrit rejects this with
+    `400 Bad Request`).
+
+- **Debugging `400 Bad Request` Errors on Drafts**:
+  - `fx gh` prints Gerrit's HTTP error response body (up to 2 KiB) on failed
+    requests; check the returned message before retrying. Common causes on
+    `/revisions/<rev>/drafts` include:
+    - **Comment validation on public Gerrit**: `fuchsia-review.googlesource.com`
+      rejects draft bodies containing restricted internal terms. Run `fx
+      lint-terms --message-file <body_file>` (when available) before staging
+      drafts on `fxr/` CLs.
+    - **Invalid location**: Passing `--path "/PATCHSET_LEVEL"` with `--line` (or
+      `--line` without `--path`, which fails client-side).
+    - **Patchset mismatch**: Ensure `--patchset <N>` matches the thread's
+      patchset when replying.
 
 - **Draft Behavior & Accumulation**:
   - Gerrit treats each `fx gh pr comment ... --draft` invocation as creating a
@@ -202,7 +249,7 @@ key mappings and differences you need to know:
 - **Cherry-picking a CL**: To fetch and apply a Gerrit change to your current
   local Git branch, use `fx gh pr cherry-pick <id>`.
 
-### 4. Uploading Changes
+### 5. Uploading Changes
 
 - In Cog workspaces, use `fx gh pr create --title "[title]"` (optionally with
   `--reviewer-on-presubmit <email>` / `--autosubmit-on-presubmit`).
