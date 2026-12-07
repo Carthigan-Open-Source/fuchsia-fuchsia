@@ -63,15 +63,28 @@ ImagePipeSurfaceDisplay::ImagePipeSurfaceDisplay()
 ImagePipeSurfaceDisplay::~ImagePipeSurfaceDisplay() { listener_loop_.Shutdown(); }
 
 bool ImagePipeSurfaceDisplay::Init() {
-  {
-    zx::result client_end = component::Connect<fuchsia_sysmem2::Allocator>();
-    if (!client_end.is_ok()) {
-      fprintf(stderr, "%s: Couldn't conect to fuchsia.sysmem2.Allocator: %s\n", kTag,
-              client_end.status_string());
-      return false;
-    }
-    sysmem_allocator_.Bind(std::move(*client_end));
+  zx::result sysmem_client_end = component::Connect<fuchsia_sysmem2::Allocator>();
+  if (!sysmem_client_end.is_ok()) {
+    fprintf(stderr, "%s: Couldn't conect to fuchsia.sysmem2.Allocator: %s\n", kTag,
+            sysmem_client_end.status_string());
+    return false;
   }
+
+  zx::result<fidl::ClientEnd<fuchsia_hardware_display::Provider>> provider_result =
+      ConnectToDisplayProvider();
+  if (provider_result.is_error()) {
+    fprintf(stderr, "%s: Failed to create provider channel %d (%s)\n", kTag,
+            provider_result.error_value(), provider_result.status_string());
+    return false;
+  }
+
+  return InitWithProviders(std::move(*sysmem_client_end), std::move(*provider_result));
+}
+
+bool ImagePipeSurfaceDisplay::InitWithProviders(
+    fidl::ClientEnd<fuchsia_sysmem2::Allocator> sysmem_allocator,
+    fidl::ClientEnd<fuchsia_hardware_display::Provider> provider) {
+  sysmem_allocator_.Bind(std::move(sysmem_allocator));
 
   {
     OneWayResult result = sysmem_allocator_->SetDebugClientInfo(
@@ -84,14 +97,6 @@ bool ImagePipeSurfaceDisplay::Init() {
       return false;
     }
   }
-
-  zx::result<fidl::ClientEnd<fuchsia_hardware_display::Provider>> provider_result =
-      ConnectToDisplayProvider();
-  if (provider_result.is_error()) {
-    fprintf(stderr, "%s: Failed to create provider channel %d (%s)\n", kTag,
-            provider_result.error_value(), provider_result.status_string());
-  }
-  fidl::ClientEnd<fuchsia_hardware_display::Provider> provider = std::move(provider_result).value();
 
   auto [coordinator_client, coordinator_server] =
       fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();
@@ -125,12 +130,21 @@ bool ImagePipeSurfaceDisplay::Init() {
       std::move(listener_server),
       fit::bind_member(this, &ImagePipeSurfaceDisplay::ControllerOnDisplaysChanged),
       fit::bind_member(this, &ImagePipeSurfaceDisplay::ControllerOnVsync),
+      fit::bind_member(this, &ImagePipeSurfaceDisplay::ControllerOnVsync2),
+      fit::bind_member(this, &ImagePipeSurfaceDisplay::ControllerOnConfigLatched),
       /* on_client_ownership_change= */ nullptr, *listener_loop_.dispatcher());
 
   while (!have_display_) {
     listener_loop_.Run(zx::time::infinite(), true);
     if (display_connection_exited_)
       return false;
+  }
+  // Opt into split-event `OnConfigLatched` delivery without `OnVsync2` ticks.
+  OneWayResult set_vsync_status =
+      display_coordinator_->SetVsyncEnabled({{.display_id = display_id_, .enabled = false}});
+  if (set_vsync_status.is_error()) {
+    fprintf(stderr, "%s: SetVsyncEnabled failed: %s\n", kTag,
+            set_vsync_status.error_value().FormatDescription().c_str());
   }
   listener_loop_.StartThread("ImagePipeSurfaceDisplay-coordinator-listener", nullptr);
 
@@ -184,28 +198,8 @@ void ImagePipeSurfaceDisplay::ControllerOnDisplaysChanged(
   have_display_ = true;
 }
 
-void ImagePipeSurfaceDisplay::ControllerOnVsync(
-    fuchsia_hardware_display_types::DisplayId, zx::time timestamp,
-    fuchsia_hardware_display::ConfigStamp displayed_config_stamp,
+void ImagePipeSurfaceDisplay::AcknowledgeVsyncCookie(
     fuchsia_hardware_display::VsyncAckCookie cookie) {
-  // Minimize the time spent holding the mutex by gathering fences to signal, but not immediately
-  // signaling them.
-  std::vector<zx::event> events_to_signal;
-  {
-    std::scoped_lock lock(mutex_);
-
-    while (!pending_release_fences_.empty() &&
-           displayed_config_stamp.value() > pending_release_fences_.front().config_stamp.value()) {
-      events_to_signal.push_back(std::move(pending_release_fences_.front().release_fence));
-      pending_release_fences_.pop();
-    }
-  }
-
-  // Signal the events accumulated above.
-  for (auto& evt : events_to_signal) {
-    evt.signal(0, ZX_EVENT_SIGNALED);
-  }
-
   // Non-zero cookies must be acknowledged immediately, others need not be acknowledged.
   // See `coordinator.fidl`.
   if (cookie.value() != 0) {
@@ -214,6 +208,42 @@ void ImagePipeSurfaceDisplay::ControllerOnVsync(
       fprintf(stderr, "%s: AcknowledgeVsync failed: %s\n", kTag,
               result.error_value().FormatDescription().c_str());
     }
+  }
+}
+
+void ImagePipeSurfaceDisplay::ControllerOnVsync(
+    fuchsia_hardware_display_types::DisplayId, zx::time timestamp,
+    fuchsia_hardware_display::ConfigStamp displayed_config_stamp,
+    fuchsia_hardware_display::VsyncAckCookie cookie) {
+  // Remains only to acknowledge pre-switch buffered legacy `OnVsync` cookies.
+  AcknowledgeVsyncCookie(cookie);
+}
+
+void ImagePipeSurfaceDisplay::ControllerOnVsync2(fuchsia_hardware_display_types::DisplayId,
+                                                 zx::time timestamp,
+                                                 fuchsia_hardware_display::VsyncAckCookie cookie) {
+  AcknowledgeVsyncCookie(cookie);
+}
+
+void ImagePipeSurfaceDisplay::ControllerOnConfigLatched(
+    fuchsia_hardware_display_types::DisplayId, zx::time timestamp,
+    fuchsia_hardware_display::ConfigStamp latched_config_stamp) {
+  // Minimize the time spent holding the mutex by gathering fences to signal, but not immediately
+  // signaling them.
+  std::vector<zx::event> events_to_signal;
+  {
+    std::scoped_lock lock(mutex_);
+
+    while (!pending_release_fences_.empty() &&
+           latched_config_stamp.value() > pending_release_fences_.front().config_stamp.value()) {
+      events_to_signal.push_back(std::move(pending_release_fences_.front().release_fence));
+      pending_release_fences_.pop();
+    }
+  }
+
+  // Signal the events accumulated above.
+  for (auto& evt : events_to_signal) {
+    evt.signal(0, ZX_EVENT_SIGNALED);
   }
 }
 
@@ -387,16 +417,15 @@ bool ImagePipeSurfaceDisplay::CreateImage(VkDevice device, VkLayerDispatchTable*
       .pNext = nullptr,
       .formatConstraintsCount = 1,
       .pFormatConstraints = &format_info,
-      .bufferCollectionConstraints =
-          VkBufferCollectionConstraintsInfoFUCHSIA{
-              .sType = VK_STRUCTURE_TYPE_BUFFER_COLLECTION_CONSTRAINTS_INFO_FUCHSIA,
-              .pNext = nullptr,
-              .minBufferCount = 1,
-              .maxBufferCount = 0,
-              .minBufferCountForCamping = 0,
-              .minBufferCountForDedicatedSlack = 0,
-              .minBufferCountForSharedSlack = 0,
-          },
+      .bufferCollectionConstraints = VkBufferCollectionConstraintsInfoFUCHSIA{
+          .sType = VK_STRUCTURE_TYPE_BUFFER_COLLECTION_CONSTRAINTS_INFO_FUCHSIA,
+          .pNext = nullptr,
+          .minBufferCount = 1,
+          .maxBufferCount = 0,
+          .minBufferCountForCamping = 0,
+          .minBufferCountForDedicatedSlack = 0,
+          .minBufferCountForSharedSlack = 0,
+      },
       .flags = 0u,
   };
 
@@ -726,8 +755,9 @@ void ImagePipeSurfaceDisplay::PresentImage(
   {
     std::scoped_lock lock(mutex_);
 
-    // Apply the config while the mutex is locked.  This avoids a race condition where the vsync for
-    // this config could be received before we enqueue the pending release fences below.
+    // Apply the config while the mutex is locked.  This avoids a race condition where the
+    // `OnConfigLatched` event (`ControllerOnConfigLatched()`) for this config could be received
+    // before we enqueue the pending release fences below.
     fuchsia_hardware_display::CoordinatorCommitConfigRequest request;
     request.stamp(new_config_stamp);
     OneWayResult result = display_coordinator_->CommitConfig(std::move(request));

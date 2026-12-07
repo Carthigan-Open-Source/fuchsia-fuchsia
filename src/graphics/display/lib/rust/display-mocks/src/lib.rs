@@ -85,9 +85,49 @@ impl MockCoordinator {
         Ok(())
     }
 
-    /// Sends a single OnVsync event to the client. The vsync event will appear to be sent from the
-    /// given `display_id` even if a corresponding fake display has not been assigned by a call to
-    /// `assign_displays`.
+    /// Sends a single `OnConfigLatched` event to the client. The event will appear to be sent from
+    /// the given `display_id_value` even if a corresponding fake display has not been assigned by
+    /// a call to `assign_displays`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `stamp.value` is [`display::INVALID_CONFIG_STAMP_VALUE`], matching the
+    /// `CoordinatorListener.OnConfigLatched` contract.
+    pub fn emit_config_latched_event(
+        &self,
+        display_id_value: u64,
+        stamp: display::ConfigStamp,
+    ) -> Result<()> {
+        assert_ne!(
+            stamp.value,
+            display::INVALID_CONFIG_STAMP_VALUE,
+            "OnConfigLatched requires a valid (non-zero) config stamp"
+        );
+        self.listener_proxy
+            .on_config_latched(
+                &display_types::DisplayId { value: display_id_value },
+                zx::MonotonicInstant::get(),
+                &stamp,
+            )
+            .map_err(MockCoordinatorError::from)
+    }
+
+    /// Sends a single `OnVsync2` event to the client. The event will appear to be sent from the
+    /// given `display_id_value` even if a corresponding fake display has not been assigned by a
+    /// call to `assign_displays`.
+    pub fn emit_vsync2_event(&self, display_id_value: u64) -> Result<()> {
+        self.listener_proxy
+            .on_vsync2(
+                &display_types::DisplayId { value: display_id_value },
+                zx::MonotonicInstant::get(),
+                &VsyncAckCookie { value: INVALID_DISP_ID },
+            )
+            .map_err(MockCoordinatorError::from)
+    }
+
+    /// Sends a coinciding `OnConfigLatched` (when `stamp` is valid) and `OnVsync2` event to the
+    /// client. The events will appear to be sent from the given `display_id_value` even if a
+    /// corresponding fake display has not been assigned by a call to `assign_displays`.
     // TODO(https://fxbug.dev/42080268): Currently we cannot use display_utils::DisplayId
     // here due to circular dependency. Instead of passing a raw u64 value, we
     // should use a generic and strong-typed DisplayId.
@@ -96,13 +136,13 @@ impl MockCoordinator {
         display_id_value: u64,
         stamp: display::ConfigStamp,
     ) -> Result<()> {
+        let display_id = display_types::DisplayId { value: display_id_value };
+        let now = zx::MonotonicInstant::get();
+        if stamp.value != display::INVALID_CONFIG_STAMP_VALUE {
+            self.listener_proxy.on_config_latched(&display_id, now, &stamp)?;
+        }
         self.listener_proxy
-            .on_vsync(
-                &display_types::DisplayId { value: display_id_value },
-                zx::MonotonicInstant::get(),
-                &stamp,
-                &VsyncAckCookie { value: INVALID_DISP_ID },
-            )
+            .on_vsync2(&display_id, now, &VsyncAckCookie { value: INVALID_DISP_ID })
             .map_err(MockCoordinatorError::from)
     }
 }

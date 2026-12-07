@@ -32,6 +32,11 @@ TEST(FakeDisplayStackHost, ConnectToServiceMemberWithListener) {
   EXPECT_TRUE(open_coordinator_result.is_ok())
       << "Failed to open coordinator: "
       << open_coordinator_result.error_value().FormatDescription();
+
+  fidl::SyncClient<fuchsia_hardware_display::Coordinator> coordinator(
+      std::move(coordinator_client));
+  EXPECT_TRUE(
+      coordinator->SetVsyncEnabled({{.display_id = {{.value = 1}}, .enabled = false}}).is_ok());
 }
 
 }  // namespace

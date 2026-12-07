@@ -15,6 +15,7 @@ use fuchsia_component::client::Service;
 use fuchsia_sync::RwLock;
 use futures::channel::mpsc;
 use futures::{TryFutureExt, TryStreamExt, future};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -26,6 +27,11 @@ use crate::types::{
 };
 
 const TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(2);
+
+// Maximum number of `(timestamp, config_stamp)` entries retained per display from
+// `OnConfigLatched` so buffered `OnVsync2` events can be paired with the config latched at or
+// before each VSync timestamp without unbounded growth while VSync delivery is disabled.
+const MAX_LATCHED_CONFIG_HISTORY: usize = 64;
 
 /// Client abstraction for the `fuchsia.hardware.display.Coordinator` protocol. Instances can be
 /// safely cloned and passed across threads.
@@ -41,6 +47,10 @@ struct CoordinatorInner {
 
     // All subscribed vsync listeners and their optional ID filters.
     vsync_listeners: Vec<(mpsc::UnboundedSender<VsyncEvent>, Option<DisplayId>)>,
+
+    // Bounded history of `(latch_timestamp, config_stamp)` entries per display from
+    // `OnConfigLatched`, ordered by arrival (non-decreasing timestamps per display).
+    latched_configs: HashMap<DisplayId, VecDeque<(zx::MonotonicInstant, display::ConfigStamp)>>,
 
     // Simple counter to generate client-assigned integer identifiers.
     id_counter: u64,
@@ -58,7 +68,8 @@ pub struct VsyncEvent {
     /// The monotonic timestamp of the vsync event.
     pub timestamp: zx::MonotonicInstant,
 
-    /// The stamp of the latest fully applied display configuration.
+    /// The stamp of the latest display configuration latched at or before `timestamp`, or
+    /// `INVALID_CONFIG_STAMP_VALUE` before the first `OnConfigLatched` event for this display.
     pub config: display::ConfigStamp,
 }
 
@@ -136,12 +147,21 @@ impl Coordinator {
             .into_iter()
             .map(DisplayInfo)
             .collect::<Vec<_>>();
+        // The first `SetVsyncEnabled` call switches the connection into split-event mode with
+        // VSync disabled until `add_vsync_listener()` is called. Pass the first display ID when
+        // available to avoid logging an unknown-display warning for `INVALID_DISP_ID`.
+        let opt_in_display_id = displays
+            .first()
+            .map(|d| d.0.id)
+            .unwrap_or(display_types::DisplayId { value: display_types::INVALID_DISP_ID });
+        coordinator_proxy.set_vsync_enabled(&opt_in_display_id, false)?;
         Ok(Coordinator {
             inner: Arc::new(RwLock::new(CoordinatorInner {
                 proxy: coordinator_proxy,
                 listener_requests: Some(listener_requests),
                 displays,
                 vsync_listeners: Vec::new(),
+                latched_configs: HashMap::new(),
                 id_counter: 0,
                 stamp_counter: 0,
             })),
@@ -161,14 +181,29 @@ impl Coordinator {
         self.inner.read().proxy.clone()
     }
 
-    /// Registers a channel to listen to vsync events.
+    /// Registers a channel to listen to vsync events and sends `SetVsyncEnabled(..., true)` for
+    /// `id` (or for each display discovered at `init` when `id` is `None`).
+    ///
+    /// Returns a FIDL error if `SetVsyncEnabled` cannot be sent. Does not automatically enable
+    /// VSync for displays hotplugged after `init`.
     pub fn add_vsync_listener(
         &self,
         id: Option<DisplayId>,
     ) -> Result<mpsc::UnboundedReceiver<VsyncEvent>> {
         // TODO(armansito): Switch to a bounded channel instead.
         let (sender, receiver) = mpsc::unbounded::<VsyncEvent>();
-        self.inner.write().vsync_listeners.push((sender, id));
+        let mut inner = self.inner.write();
+        inner.vsync_listeners.push((sender, id));
+        match id {
+            Some(target_id) => {
+                inner.proxy.set_vsync_enabled(&target_id.into(), true)?;
+            }
+            None => {
+                for d in &inner.displays {
+                    inner.proxy.set_vsync_enabled(&d.0.id, true)?;
+                }
+            }
+        }
         Ok(receiver)
     }
 
@@ -191,19 +226,26 @@ impl Coordinator {
                         removed.into_iter().map(|id| id.into()).collect::<Vec<DisplayId>>();
                     inner.read().handle_displays_changed(added, removed);
                 }
-                CoordinatorListenerRequest::OnVsync {
+                CoordinatorListenerRequest::OnConfigLatched {
                     display_id,
                     timestamp,
-                    displayed_config_stamp,
-                    cookie,
-                    control_handle: _,
+                    latched_config_stamp,
+                    ..
                 } => {
-                    inner.write().handle_vsync(
+                    inner.write().handle_config_latched(
                         display_id.into(),
                         timestamp,
-                        displayed_config_stamp,
-                        cookie,
-                    )?;
+                        latched_config_stamp,
+                    );
+                }
+                CoordinatorListenerRequest::OnVsync2 { display_id, timestamp, cookie, .. } => {
+                    inner.write().handle_vsync2(display_id.into(), timestamp, cookie)?;
+                }
+                CoordinatorListenerRequest::OnVsync { cookie, .. } => {
+                    // Remains only to acknowledge pre-switch buffered legacy `OnVsync` cookies.
+                    if cookie.value != 0 {
+                        inner.read().proxy.acknowledge_vsync(cookie.value)?;
+                    }
                 }
                 _ => continue,
             }
@@ -230,8 +272,10 @@ impl Coordinator {
         Ok(Event::new(id, event))
     }
 
-    /// Apply a display configuration. The client is expected to receive a vsync event once the
-    /// configuration is successfully applied. Returns an error if the FIDL message cannot be sent.
+    /// Apply a display configuration. `init` disables `OnVsync2` delivery until
+    /// `add_vsync_listener()` is called, so a listener must be registered before expecting
+    /// `VsyncEvent` notifications after the configuration is applied. Returns an error if the FIDL
+    /// message cannot be sent.
     pub async fn commit_config(
         &self,
         configs: &[DisplayConfig],
@@ -382,24 +426,54 @@ impl CoordinatorInner {
         // that are attached to a removed display.
     }
 
-    fn handle_vsync(
+    fn handle_config_latched(
         &mut self,
         display_id: DisplayId,
         timestamp: zx::MonotonicInstant,
-        displayed_config_stamp: display::ConfigStamp,
+        latched_config_stamp: display::ConfigStamp,
+    ) {
+        let history = self.latched_configs.entry(display_id).or_default();
+        if history.len() == MAX_LATCHED_CONFIG_HISTORY {
+            history.pop_front();
+        }
+        history.push_back((timestamp, latched_config_stamp));
+    }
+
+    fn handle_vsync2(
+        &mut self,
+        display_id: DisplayId,
+        timestamp: zx::MonotonicInstant,
         cookie: display::VsyncAckCookie,
     ) -> Result<()> {
         if cookie.value != 0 {
             self.proxy.acknowledge_vsync(cookie.value)?;
         }
 
+        let config = if let Some(history) = self.latched_configs.get_mut(&display_id) {
+            let mut latest_idx = None;
+            for (idx, (latch_ts, _)) in history.iter().enumerate() {
+                if *latch_ts <= timestamp {
+                    latest_idx = Some(idx);
+                } else {
+                    break;
+                }
+            }
+            if let Some(idx) = latest_idx {
+                history.drain(..idx);
+                history.front().unwrap().1
+            } else {
+                display::ConfigStamp { value: display::INVALID_CONFIG_STAMP_VALUE }
+            }
+        } else {
+            display::ConfigStamp { value: display::INVALID_CONFIG_STAMP_VALUE }
+        };
         let mut listeners_to_remove = Vec::new();
         for (pos, (sender, filter)) in self.vsync_listeners.iter().enumerate() {
             // Skip the listener if it has a filter that does not match `display_id`.
             if filter.as_ref().map_or(false, |id| *id != display_id) {
                 continue;
             }
-            let payload = VsyncEvent { id: display_id, timestamp, config: displayed_config_stamp };
+            let payload = VsyncEvent { id: display_id, timestamp, config };
             if let Err(e) = sender.unbounded_send(payload) {
                 if e.is_disconnected() {
                     listeners_to_remove.push(pos);
@@ -409,10 +483,19 @@ impl CoordinatorInner {
             }
         }
 
-        // Clean up disconnected listeners.
-        listeners_to_remove.into_iter().for_each(|pos| {
-            self.vsync_listeners.swap_remove(pos);
-        });
+        // Clean up disconnected listeners in reverse order so `swap_remove` indices stay valid.
+        if !listeners_to_remove.is_empty() {
+            for pos in listeners_to_remove.into_iter().rev() {
+                self.vsync_listeners.swap_remove(pos);
+            }
+            let has_matching_listener = self
+                .vsync_listeners
+                .iter()
+                .any(|(_, filter)| filter.map_or(true, |id| id == display_id));
+            if !has_matching_listener {
+                self.proxy.set_vsync_enabled(&display_id.into(), false)?;
+            }
+        }
 
         Ok(())
     }
@@ -657,6 +740,403 @@ mod tests {
         let VsyncEvent { id, config, .. } = result.unwrap();
         expect_eq!(id, ID2);
         expect_eq!(config, STAMP);
+
+        Ok(())
+    }
+
+    #[gtest]
+    #[test]
+    fn test_vsync2_before_config_latched_reports_invalid_stamp() -> Result<()> {
+        let mut executor = TestExecutor::new();
+        let (coordinator, mock) = executor.run_singlethreaded(init_with_displays(&[]))?;
+        let mut vsync = coordinator.add_vsync_listener(None)?;
+
+        const ID: DisplayId = DisplayId(1);
+        let event_handlers = async {
+            select! {
+                event = vsync.next() => event.ok_or_else(|| format_err!("did not receive vsync event")),
+                result = coordinator.handle_events().fuse() => {
+                    result.context("FIDL event handler failed")?;
+                    Err(format_err!("FIDL event handler completed before client vsync event"))
+                },
+            }
+        };
+        pin_mut!(event_handlers);
+
+        mock.emit_vsync2_event(ID.0)?;
+        let vsync_event = executor.run_until_stalled(&mut event_handlers);
+        assert_that!(&vsync_event, matchers::matches_pattern!(Poll::Ready(matchers::anything())));
+        let Poll::Ready(result) = vsync_event else { unreachable!() };
+        let VsyncEvent { id, config, .. } = result.unwrap();
+        expect_eq!(id, ID);
+        expect_eq!(config.value, display::INVALID_CONFIG_STAMP_VALUE);
+
+        Ok(())
+    }
+
+    #[gtest]
+    #[test]
+    fn test_vsync2_and_legacy_vsync_ack_cookies() -> Result<()> {
+        let mut executor = TestExecutor::new();
+        let (coordinator_proxy, mut coordinator_requests) =
+            fidl::endpoints::create_proxy_and_stream::<display::CoordinatorMarker>();
+        let (listener_client, listener_requests) =
+            fidl::endpoints::create_request_stream::<display::CoordinatorListenerMarker>();
+        let listener_proxy = listener_client.into_proxy();
+
+        listener_proxy.on_displays_changed(&[], &[])?;
+        let coordinator = executor.run_singlethreaded(init_with_proxy_and_listener_requests(
+            coordinator_proxy,
+            listener_requests,
+        ))?;
+
+        // Initialization with no displays still opts into split mode via SetVsyncEnabled(false).
+        let init_req = executor.run_singlethreaded(coordinator_requests.next()).unwrap()?;
+        assert!(
+            matches!(
+                init_req,
+                display::CoordinatorRequest::SetVsyncEnabled {
+                    display_id: display_types::DisplayId { value: display_types::INVALID_DISP_ID },
+                    enabled: false,
+                    ..
+                }
+            ),
+            "unexpected request: {init_req:?}"
+        );
+
+        let fidl_server = coordinator.handle_events().fuse();
+        pin_mut!(fidl_server);
+
+        const DISPLAY_ID: display_types::DisplayId = display_types::DisplayId { value: 1 };
+        listener_proxy.on_vsync(
+            &DISPLAY_ID,
+            zx::MonotonicInstant::get(),
+            &display::ConfigStamp { value: 1 },
+            &display::VsyncAckCookie { value: 11 },
+        )?;
+        listener_proxy.on_vsync2(
+            &DISPLAY_ID,
+            zx::MonotonicInstant::get(),
+            &display::VsyncAckCookie { value: 22 },
+        )?;
+
+        let _ = executor.run_until_stalled(&mut fidl_server);
+
+        let ack1 = executor.run_singlethreaded(coordinator_requests.next()).unwrap()?;
+        assert!(
+            matches!(ack1, display::CoordinatorRequest::AcknowledgeVsync { cookie: 11, .. }),
+            "unexpected request: {ack1:?}"
+        );
+        let ack2 = executor.run_singlethreaded(coordinator_requests.next()).unwrap()?;
+        assert!(
+            matches!(ack2, display::CoordinatorRequest::AcknowledgeVsync { cookie: 22, .. }),
+            "unexpected request: {ack2:?}"
+        );
+
+        Ok(())
+    }
+
+    #[gtest]
+    #[test]
+    fn test_config_latched_per_display_isolation() -> Result<()> {
+        let mut executor = TestExecutor::new();
+        let (coordinator, mock) = executor.run_singlethreaded(init_with_displays(&[]))?;
+        let mut vsync = coordinator.add_vsync_listener(None)?;
+
+        let fidl_server = coordinator.handle_events().fuse();
+        pin_mut!(fidl_server);
+
+        const ID1: DisplayId = DisplayId(1);
+        const ID2: DisplayId = DisplayId(2);
+        const STAMP_A: display::ConfigStamp = display::ConfigStamp { value: 10 };
+        const STAMP_B: display::ConfigStamp = display::ConfigStamp { value: 20 };
+        const STAMP_C: display::ConfigStamp = display::ConfigStamp { value: 30 };
+
+        // `OnConfigLatched` alone produces no `VsyncEvent`.
+        mock.emit_config_latched_event(ID1.0, STAMP_A)?;
+        assert_that!(
+            executor.run_until_stalled(&mut fidl_server),
+            matchers::matches_pattern!(Poll::Pending)
+        );
+        assert_that!(
+            executor.run_until_stalled(&mut Box::pin(async { vsync.next().await })),
+            matchers::matches_pattern!(Poll::Pending)
+        );
+
+        // `OnConfigLatched` for `ID2` does not overwrite `ID1`, and multiple `OnVsync2` events for
+        // `ID1` continue reporting `STAMP_A`.
+        mock.emit_config_latched_event(ID2.0, STAMP_B)?;
+        mock.emit_vsync2_event(ID1.0)?;
+        mock.emit_vsync2_event(ID1.0)?;
+        assert_that!(
+            executor.run_until_stalled(&mut fidl_server),
+            matchers::matches_pattern!(Poll::Pending)
+        );
+
+        for _ in 0..2 {
+            let event = executor.run_until_stalled(&mut Box::pin(async { vsync.next().await }));
+            assert_that!(&event, matchers::matches_pattern!(Poll::Ready(matchers::anything())));
+            let Poll::Ready(Some(VsyncEvent { id, config, .. })) = event else { unreachable!() };
+            expect_eq!(id, ID1);
+            expect_eq!(config, STAMP_A);
+        }
+
+        // Subsequent `OnConfigLatched` for `ID1` updates `ID1` for later `OnVsync2` events.
+        mock.emit_config_latched_event(ID1.0, STAMP_C)?;
+        mock.emit_vsync2_event(ID1.0)?;
+        assert_that!(
+            executor.run_until_stalled(&mut fidl_server),
+            matchers::matches_pattern!(Poll::Pending)
+        );
+        let event = executor.run_until_stalled(&mut Box::pin(async { vsync.next().await }));
+        assert_that!(&event, matchers::matches_pattern!(Poll::Ready(matchers::anything())));
+        let Poll::Ready(Some(VsyncEvent { id, config, .. })) = event else { unreachable!() };
+        expect_eq!(id, ID1);
+        expect_eq!(config, STAMP_C);
+
+        // `ID2` still retains `STAMP_B`.
+        mock.emit_vsync2_event(ID2.0)?;
+        assert_that!(
+            executor.run_until_stalled(&mut fidl_server),
+            matchers::matches_pattern!(Poll::Pending)
+        );
+        let event = executor.run_until_stalled(&mut Box::pin(async { vsync.next().await }));
+        assert_that!(&event, matchers::matches_pattern!(Poll::Ready(matchers::anything())));
+        let Poll::Ready(Some(VsyncEvent { id, config, .. })) = event else { unreachable!() };
+        expect_eq!(id, ID2);
+        expect_eq!(config, STAMP_B);
+
+        Ok(())
+    }
+
+    #[gtest]
+    #[test]
+    fn test_buffered_vsync2_pairs_with_timestamp_matched_config_latched() -> Result<()> {
+        let mut executor = TestExecutor::new();
+        let (coordinator_proxy, _coordinator_requests) =
+            fidl::endpoints::create_proxy_and_stream::<display::CoordinatorMarker>();
+        let (listener_client, listener_requests) =
+            fidl::endpoints::create_request_stream::<display::CoordinatorListenerMarker>();
+        let listener_proxy = listener_client.into_proxy();
+
+        listener_proxy.on_displays_changed(&[], &[])?;
+        let coordinator = executor.run_singlethreaded(init_with_proxy_and_listener_requests(
+            coordinator_proxy,
+            listener_requests,
+        ))?;
+        let mut vsync = coordinator.add_vsync_listener(None)?;
+
+        let fidl_server = coordinator.handle_events().fuse();
+        pin_mut!(fidl_server);
+
+        const DISPLAY_ID: display_types::DisplayId = display_types::DisplayId { value: 1 };
+        const NO_ACK: display::VsyncAckCookie =
+            display::VsyncAckCookie { value: display_types::INVALID_DISP_ID };
+
+        // Two unthrottled `OnConfigLatched` events arrive ahead of two buffered `OnVsync2` events.
+        listener_proxy.on_config_latched(
+            &DISPLAY_ID,
+            zx::MonotonicInstant::from_nanos(50),
+            &display::ConfigStamp { value: 1 },
+        )?;
+        listener_proxy.on_config_latched(
+            &DISPLAY_ID,
+            zx::MonotonicInstant::from_nanos(200),
+            &display::ConfigStamp { value: 2 },
+        )?;
+        listener_proxy.on_vsync2(&DISPLAY_ID, zx::MonotonicInstant::from_nanos(100), &NO_ACK)?;
+        listener_proxy.on_vsync2(&DISPLAY_ID, zx::MonotonicInstant::from_nanos(200), &NO_ACK)?;
+
+        let _ = executor.run_until_stalled(&mut fidl_server);
+
+        let ev1 = executor.run_until_stalled(&mut Box::pin(async { vsync.next().await }));
+        let Poll::Ready(Some(VsyncEvent { id, timestamp, config })) = ev1 else {
+            panic!("expected first VsyncEvent, got {ev1:?}");
+        };
+        expect_eq!(id, DisplayId(1));
+        expect_eq!(timestamp, zx::MonotonicInstant::from_nanos(100));
+        expect_eq!(config, display::ConfigStamp { value: 1 });
+
+        let ev2 = executor.run_until_stalled(&mut Box::pin(async { vsync.next().await }));
+        let Poll::Ready(Some(VsyncEvent { id, timestamp, config })) = ev2 else {
+            panic!("expected second VsyncEvent, got {ev2:?}");
+        };
+        expect_eq!(id, DisplayId(1));
+        expect_eq!(timestamp, zx::MonotonicInstant::from_nanos(200));
+        expect_eq!(config, display::ConfigStamp { value: 2 });
+
+        Ok(())
+    }
+
+    #[gtest]
+    #[test]
+    fn test_set_vsync_enabled_on_init_and_add_listener() -> Result<()> {
+        let mut executor = TestExecutor::new();
+        let (coordinator_proxy, mut coordinator_requests) =
+            fidl::endpoints::create_proxy_and_stream::<display::CoordinatorMarker>();
+        let (listener_client, listener_requests) =
+            fidl::endpoints::create_request_stream::<display::CoordinatorListenerMarker>();
+        let listener_proxy = listener_client.into_proxy();
+
+        let make_info = |id: u64| display::Info {
+            id: display_types::DisplayId { value: id },
+            modes: Vec::new(),
+            mode_vrr_configs: Vec::new(),
+            pixel_format: Vec::new(),
+            manufacturer_name: String::new(),
+            monitor_name: String::new(),
+            monitor_serial: String::new(),
+            horizontal_size_mm: 0,
+            vertical_size_mm: 0,
+            using_fallback_size: false,
+            max_layer_count: 1,
+        };
+        listener_proxy.on_displays_changed(&[make_info(1), make_info(2)], &[])?;
+
+        let coordinator = executor.run_singlethreaded(init_with_proxy_and_listener_requests(
+            coordinator_proxy,
+            listener_requests,
+        ))?;
+
+        // Init sends a single `SetVsyncEnabled(first_display_id, false)` to enter split mode.
+        let req = executor.run_singlethreaded(coordinator_requests.next()).unwrap()?;
+        assert!(
+            matches!(
+                req,
+                display::CoordinatorRequest::SetVsyncEnabled {
+                    display_id: display_types::DisplayId { value: 1 },
+                    enabled: false,
+                    ..
+                }
+            ),
+            "unexpected request: {req:?}"
+        );
+        assert_that!(
+            executor.run_until_stalled(&mut coordinator_requests.next()),
+            matchers::matches_pattern!(Poll::Pending)
+        );
+
+        // `add_vsync_listener(Some(id))` enables VSync for that display.
+        let _listener_2 = coordinator.add_vsync_listener(Some(DisplayId(2)))?;
+        let req = executor.run_singlethreaded(coordinator_requests.next()).unwrap()?;
+        assert!(
+            matches!(
+                req,
+                display::CoordinatorRequest::SetVsyncEnabled {
+                    display_id: display_types::DisplayId { value: 2 },
+                    enabled: true,
+                    ..
+                }
+            ),
+            "unexpected request: {req:?}"
+        );
+        assert_that!(
+            executor.run_until_stalled(&mut coordinator_requests.next()),
+            matchers::matches_pattern!(Poll::Pending)
+        );
+
+        // `add_vsync_listener(None)` enables VSync for every initial display.
+        let _listener_all = coordinator.add_vsync_listener(None)?;
+        let req1 = executor.run_singlethreaded(coordinator_requests.next()).unwrap()?;
+        assert!(
+            matches!(
+                req1,
+                display::CoordinatorRequest::SetVsyncEnabled {
+                    display_id: display_types::DisplayId { value: 1 },
+                    enabled: true,
+                    ..
+                }
+            ),
+            "unexpected request: {req1:?}"
+        );
+        let req2 = executor.run_singlethreaded(coordinator_requests.next()).unwrap()?;
+        assert!(
+            matches!(
+                req2,
+                display::CoordinatorRequest::SetVsyncEnabled {
+                    display_id: display_types::DisplayId { value: 2 },
+                    enabled: true,
+                    ..
+                }
+            ),
+            "unexpected request: {req2:?}"
+        );
+
+        Ok(())
+    }
+
+    #[gtest]
+    #[test]
+    fn test_disables_vsync_when_last_matching_listener_dropped() -> Result<()> {
+        let mut executor = TestExecutor::new();
+        let (coordinator_proxy, mut coordinator_requests) =
+            fidl::endpoints::create_proxy_and_stream::<display::CoordinatorMarker>();
+        let (listener_client, listener_requests) =
+            fidl::endpoints::create_request_stream::<display::CoordinatorListenerMarker>();
+        let listener_proxy = listener_client.into_proxy();
+
+        const DISPLAY_ID: display_types::DisplayId = display_types::DisplayId { value: 1 };
+        listener_proxy.on_displays_changed(
+            &[display::Info {
+                id: DISPLAY_ID,
+                modes: Vec::new(),
+                mode_vrr_configs: Vec::new(),
+                pixel_format: Vec::new(),
+                manufacturer_name: String::new(),
+                monitor_name: String::new(),
+                monitor_serial: String::new(),
+                horizontal_size_mm: 0,
+                vertical_size_mm: 0,
+                using_fallback_size: false,
+                max_layer_count: 1,
+            }],
+            &[],
+        )?;
+
+        let coordinator = executor.run_singlethreaded(init_with_proxy_and_listener_requests(
+            coordinator_proxy,
+            listener_requests,
+        ))?;
+        // Drain init `SetVsyncEnabled(1, false)`.
+        let _ = executor.run_singlethreaded(coordinator_requests.next()).unwrap()?;
+
+        // Register and immediately drop the only listener for `DISPLAY_ID`.
+        let listener = coordinator.add_vsync_listener(Some(DisplayId(1)))?;
+        let enable_req = executor.run_singlethreaded(coordinator_requests.next()).unwrap()?;
+        assert!(
+            matches!(
+                enable_req,
+                display::CoordinatorRequest::SetVsyncEnabled {
+                    display_id: DISPLAY_ID,
+                    enabled: true,
+                    ..
+                }
+            ),
+            "unexpected request: {enable_req:?}"
+        );
+        drop(listener);
+
+        let fidl_server = coordinator.handle_events().fuse();
+        pin_mut!(fidl_server);
+        listener_proxy.on_vsync2(
+            &DISPLAY_ID,
+            zx::MonotonicInstant::get(),
+            &display::VsyncAckCookie { value: display_types::INVALID_DISP_ID },
+        )?;
+        let _ = executor.run_until_stalled(&mut fidl_server);
+
+        let disable_req = executor.run_singlethreaded(coordinator_requests.next()).unwrap()?;
+        assert!(
+            matches!(
+                disable_req,
+                display::CoordinatorRequest::SetVsyncEnabled {
+                    display_id: DISPLAY_ID,
+                    enabled: false,
+                    ..
+                }
+            ),
+            "unexpected request: {disable_req:?}"
+        );
 
         Ok(())
     }

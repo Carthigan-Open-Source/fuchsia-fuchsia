@@ -34,6 +34,11 @@ class ImagePipeSurfaceDisplay final
 
   bool Init() override;
 
+  // Initializes the surface using pre-connected Sysmem allocator and Display
+  // provider channels. Exposed for unit testing.
+  bool InitWithProviders(fidl::ClientEnd<fuchsia_sysmem2::Allocator> sysmem_allocator,
+                         fidl::ClientEnd<fuchsia_hardware_display::Provider> display_provider);
+
   bool CreateImage(VkDevice device, VkLayerDispatchTable* pDisp, VkFormat format,
                    VkImageUsageFlags usage, VkSwapchainCreateFlagsKHR swapchain_flags,
                    VkExtent2D extent, uint32_t image_count, VkCompositeAlphaFlagBitsKHR alpha_flags,
@@ -57,17 +62,23 @@ class ImagePipeSurfaceDisplay final
   void on_fidl_error(fidl::UnbindInfo error) override;
 
  private:
-  // `release_fence` will be signaled when a vsync is received with a larger/later config stamp.
+  // `release_fence` will be signaled when `ControllerOnConfigLatched()` receives a larger/later
+  // config stamp.
   struct ReleaseFenceEntry {
     fuchsia_hardware_display::ConfigStamp config_stamp;
     zx::event release_fence;
   };
 
+  void AcknowledgeVsyncCookie(fuchsia_hardware_display::VsyncAckCookie cookie);
   void ControllerOnDisplaysChanged(std::vector<fuchsia_hardware_display::Info>,
                                    std::vector<fuchsia_hardware_display_types::DisplayId>);
   void ControllerOnVsync(fuchsia_hardware_display_types::DisplayId, zx::time timestamp,
                          fuchsia_hardware_display::ConfigStamp displayed_config_stamp,
                          fuchsia_hardware_display::VsyncAckCookie cookie);
+  void ControllerOnVsync2(fuchsia_hardware_display_types::DisplayId, zx::time timestamp,
+                          fuchsia_hardware_display::VsyncAckCookie cookie);
+  void ControllerOnConfigLatched(fuchsia_hardware_display_types::DisplayId, zx::time timestamp,
+                                 fuchsia_hardware_display::ConfigStamp latched_config_stamp);
 
   // TODO(https://fxbug.dev/377322342): consider making `display_coordinator_` a sync client,
   // so that it isn't necessary to call `WaitForAsyncMessage()`.

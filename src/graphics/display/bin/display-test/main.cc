@@ -99,16 +99,22 @@ class CoordinatorListener final
       displays_.erase(display::DisplayId(display_id));
     }
   }
+  // Remains only to acknowledge pre-switch buffered legacy `OnVsync` cookies.
   void OnVsync(OnVsyncRequestView request, OnVsyncCompleter::Sync& completer) override {
-    vsync_count_++;
-    latest_config_stamp_ = display::ConfigStamp(request->displayed_config_stamp);
     if (display::VsyncAckCookie(request->cookie) != display::kInvalidVsyncAckCookie) {
       pending_vsync_cookie_ = display::VsyncAckCookie(request->cookie);
     }
   }
-  void OnVsync2(OnVsync2RequestView request, OnVsync2Completer::Sync& completer) override {}
+  void OnVsync2(OnVsync2RequestView request, OnVsync2Completer::Sync& completer) override {
+    vsync_count_++;
+    if (display::VsyncAckCookie(request->cookie) != display::kInvalidVsyncAckCookie) {
+      pending_vsync_cookie_ = display::VsyncAckCookie(request->cookie);
+    }
+  }
   void OnConfigLatched(OnConfigLatchedRequestView request,
-                       OnConfigLatchedCompleter::Sync& completer) override {}
+                       OnConfigLatchedCompleter::Sync& completer) override {
+    latest_config_stamp_ = display::ConfigStamp(request->latched_config_stamp);
+  }
   void OnClientOwnershipChange(OnClientOwnershipChangeRequestView request,
                                OnClientOwnershipChangeCompleter::Sync& completer) override {
     has_ownership_ = request->has_ownership;
@@ -218,6 +224,14 @@ bool BindDisplay(fidl::ClientEnd<fuchsia_hardware_display::Provider> provider,
   *displays = {};
   for (const auto& [id, display] : g_coordinator_listener.displays()) {
     displays->push_back(display);
+  }
+
+  for (const Display& display : *displays) {
+    fidl::OneWayStatus status = dc->SetVsyncEnabled(display.id().ToFidl(), /*enabled=*/true);
+    if (!status.ok()) {
+      printf("SetVsyncEnabled failed: %s\n", status.FormatDescription().c_str());
+      return false;
+    }
   }
 
   return true;

@@ -67,6 +67,7 @@ pub(crate) trait AppStrategy {
         _event: fidl_fuchsia_hardware_display::CoordinatorListenerRequest,
     ) {
     }
+    fn acknowledge_vsync(&mut self, _cookie: u64) {}
 
     fn handle_display_power_mode_changed(
         &mut self,

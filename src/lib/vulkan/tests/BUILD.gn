@@ -10,8 +10,35 @@ group("tests") {
   testonly = true
   deps = [
     ":flatland-view-unittests",
+    ":image-pipe-swapchain-display-unittests",
     ":image-pipe-swapchain-hermetic-tests",
     ":image-pipe-swapchain-tests",
+  ]
+}
+
+fuchsia_unittest_package("image-pipe-swapchain-display-unittests") {
+  deps = [ ":test_image_pipe_swapchain_display" ]
+}
+
+test("test_image_pipe_swapchain_display") {
+  output_name = "image-pipe-swapchain-display-unittests"
+  sources = [ "test_display_surface.cc" ]
+  deps = [
+    "//sdk/fidl/fuchsia.hardware.display:fuchsia.hardware.display_cpp",
+    "//sdk/fidl/fuchsia.hardware.display:fuchsia.hardware.display_cpp_testing",
+    "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
+    "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+    "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_testing",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//src/lib/fxl/test:gtest_main",
+    "//src/lib/vulkan:headers",
+    "//src/lib/vulkan/swapchain:display",
+    "//src/lib/vulkan/swapchain:layer_common",
+    "//src/lib/vulkan/swapchain:surface_header",
+    "//zircon/system/ulib/sync:sync-cpp",
   ]
 }
 

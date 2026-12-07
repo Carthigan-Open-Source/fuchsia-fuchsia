@@ -20,7 +20,7 @@ use display_utils::{
 use euclid::size2;
 use fidl_fuchsia_hardware_display::{
     ConfigStamp, CoordinatorCommitConfigRequest, CoordinatorListenerRequest, CoordinatorProxy,
-    INVALID_CONFIG_STAMP_VALUE,
+    INVALID_CONFIG_STAMP_VALUE, VsyncAckCookie,
 };
 use fidl_fuchsia_hardware_display_types::{
     INVALID_DISP_ID, ImageBufferUsage, ImageMetadata, PowerMode,
@@ -120,6 +120,19 @@ fn size_from_info(info: &fidl_fuchsia_hardware_display::Info, mode_idx: usize) -
     size2(mode.active_area.width, mode.active_area.height).to_i32()
 }
 
+fn vsync_interval_from_info(
+    info: &fidl_fuchsia_hardware_display::Info,
+    mode_idx: usize,
+) -> MonotonicDuration {
+    info.modes
+        .get(mode_idx)
+        .filter(|mode| mode.refresh_rate_millihertz > 0)
+        .map(|mode| {
+            MonotonicDuration::from_nanos(1_000_000_000_000 / mode.refresh_rate_millihertz as i64)
+        })
+        .unwrap_or_else(|| MonotonicDuration::from_millis(16))
+}
+
 #[derive(Debug, Clone)]
 pub struct Display {
     pub coordinator: CoordinatorProxyPtr,
@@ -203,7 +216,7 @@ pub(crate) struct DisplayDirectViewStrategy {
     power_mode: PowerMode,
 
     /// Armed when leaving `PowerMode::Off` so a `request_render()` arriving
-    /// before the next `OnVsync` triggers one immediate render.
+    /// before the next `OnVsync2` triggers one immediate render.
     wake_render_pending: bool,
 }
 
@@ -251,6 +264,8 @@ impl DisplayDirectViewStrategy {
         }
         app_sender.unbounded_send(MessageInternal::Focus(key, true)).expect("unbounded_send");
 
+        let vsync_interval = vsync_interval_from_info(&display.info, display.mode_idx);
+
         Ok(Box::new(Self {
             key,
             display,
@@ -260,7 +275,7 @@ impl DisplayDirectViewStrategy {
             drop_display_resources_task: None,
             display_resource_release_delay: app_config.display_resource_release_delay,
             vsync_phase: MonotonicInstant::get(),
-            vsync_interval: MonotonicDuration::from_millis(16),
+            vsync_interval,
             mouse_cursor_position: None,
             collection_id,
             render_frame_count,
@@ -523,13 +538,10 @@ impl DisplayDirectViewStrategy {
             .unwrap_or_else(|e| panic!("Update error: {:?}", e));
     }
 
-    fn handle_vsync_parameters_changed(
-        &mut self,
-        phase: MonotonicInstant,
-        interval: MonotonicDuration,
-    ) {
-        self.vsync_phase = phase;
-        self.vsync_interval = interval;
+    fn acknowledge_vsync(&self, cookie: VsyncAckCookie) {
+        if cookie.value != INVALID_DISP_ID {
+            self.display.coordinator.acknowledge_vsync(cookie.value).expect("acknowledge_vsync");
+        }
     }
 }
 
@@ -759,40 +771,21 @@ impl ViewStrategy for DisplayDirectViewStrategy {
         event: CoordinatorListenerRequest,
     ) {
         match event {
-            CoordinatorListenerRequest::OnVsync {
-                timestamp,
-                cookie,
-                displayed_config_stamp,
-                ..
-            } => {
-                duration!("gfx", "DisplayDirectViewStrategy::OnVsync");
-                let vsync_interval = MonotonicDuration::from_nanos(
-                    1_000_000_000_000 / self.display.info.modes[0].refresh_rate_millihertz as i64,
-                );
-                self.handle_vsync_parameters_changed(timestamp, vsync_interval);
-                if cookie.value != INVALID_DISP_ID {
-                    self.display
-                        .coordinator
-                        .acknowledge_vsync(cookie.value)
-                        .expect("acknowledge_vsync");
-                }
-
-                let signal_sender = self.app_sender.clone();
-
+            CoordinatorListenerRequest::OnConfigLatched { latched_config_stamp, .. } => {
                 // Busy images are stamped with monotonically increasing values (because the last
-                // stamp added to the deque is always greater than the previous).  So when we see a
-                // vsync stamp, all images with a *strictly-lesser* stamp are now available for
-                // reuse (images with an *equal* stamp are the ones currently displayed on-screen,
-                // so can't be reused yet).
+                // stamp added to the deque is always greater than the previous). So when we see a
+                // latched config stamp, all images with a *strictly-lesser* stamp are now
+                // available for reuse (images with an *equal* stamp are the ones currently
+                // displayed on-screen, so can't be reused yet).
                 if let Some(display_resources) = self.display_resources.as_mut() {
                     let busy_images = &mut display_resources.busy_images;
                     while !busy_images.is_empty() {
                         let front = &busy_images.front().unwrap();
-                        if displayed_config_stamp.value <= front.stamp.value {
+                        if latched_config_stamp.value <= front.stamp.value {
                             break;
                         }
 
-                        signal_sender
+                        self.app_sender
                             .unbounded_send(MessageInternal::ImageFreed(
                                 front.view_key,
                                 front.image_id.0,
@@ -803,16 +796,25 @@ impl ViewStrategy for DisplayDirectViewStrategy {
                         busy_images.pop_front();
                     }
                 }
+            }
+            CoordinatorListenerRequest::OnVsync2 { timestamp, cookie, .. } => {
+                duration!("gfx", "DisplayDirectViewStrategy::OnVsync");
+                self.vsync_phase = timestamp;
+                self.acknowledge_vsync(cookie);
 
                 // Stale VSyncs arriving while `PowerMode::Off` must still
-                // acknowledge cookies and retire `busy_images` above; only
-                // redraw scheduling is suppressed.
+                // acknowledge cookies above; only redraw scheduling is
+                // suppressed.
                 if self.power_mode != PowerMode::Off {
                     self.wake_render_pending = false;
-                    signal_sender
+                    self.app_sender
                         .unbounded_send(MessageInternal::Render(self.key))
                         .expect("unbounded_send");
                 }
+            }
+            CoordinatorListenerRequest::OnVsync { cookie, .. } => {
+                // Remains only to acknowledge pre-switch buffered legacy `OnVsync` cookies.
+                self.acknowledge_vsync(cookie);
             }
             CoordinatorListenerRequest::OnDisplaysChanged { .. } => {
                 eprintln!("Carnelian ignoring CoordinatorListenerRequest::OnDisplaysChanged");
@@ -878,12 +880,11 @@ mod tests {
     use fidl::endpoints::{RequestStream, create_proxy, create_proxy_and_stream};
     use fidl_fuchsia_hardware_display::{
         CoordinatorListenerMarker, CoordinatorMarker, CoordinatorRequest, CoordinatorRequestStream,
-        VsyncAckCookie,
     };
     use fidl_fuchsia_hardware_display_types::{Mode, ModeFlags};
     use fidl_fuchsia_math::SizeU;
-    use futures::StreamExt;
     use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+    use futures::{FutureExt, StreamExt};
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -948,6 +949,8 @@ mod tests {
                 busy_images: VecDeque::new(),
             };
 
+            let vsync_interval = vsync_interval_from_info(&display.info, display.mode_idx);
+
             Self {
                 key,
                 display,
@@ -957,7 +960,7 @@ mod tests {
                 drop_display_resources_task: None,
                 display_resource_release_delay: std::time::Duration::from_secs(5),
                 vsync_phase: MonotonicInstant::from_nanos(0),
-                vsync_interval: MonotonicDuration::from_millis(16),
+                vsync_interval,
                 mouse_cursor_position: None,
                 collection_id: TEST_COLLECTION_ID,
                 render_frame_count: RENDER_FRAME_COUNT,
@@ -1078,7 +1081,7 @@ mod tests {
         assert_eq!(render_count.get(), 0);
         assert!(strategy.prepared.is_none());
 
-        // Stale VSync events while off still acknowledge the cookie and free busy images,
+        // Stale latch/VSync events while off still free busy images and acknowledge the cookie,
         // but do not trigger MessageInternal::Render.
         strategy.display_resources().busy_images.push_back(BusyImage {
             stamp: ConfigStamp { value: 1 },
@@ -1088,14 +1091,20 @@ mod tests {
         });
         let (_listener_proxy, listener_stream) =
             create_proxy_and_stream::<CoordinatorListenerMarker>();
-        let on_vsync = CoordinatorListenerRequest::OnVsync {
+        let on_config_latched = CoordinatorListenerRequest::OnConfigLatched {
             display_id: TEST_DISPLAY_ID.into(),
             timestamp: MonotonicInstant::from_nanos(1_000_000),
-            displayed_config_stamp: ConfigStamp { value: 2 },
+            latched_config_stamp: ConfigStamp { value: 2 },
+            control_handle: listener_stream.control_handle(),
+        };
+        strategy.handle_display_coordinator_listener_request(on_config_latched).await;
+        let on_vsync2 = CoordinatorListenerRequest::OnVsync2 {
+            display_id: TEST_DISPLAY_ID.into(),
+            timestamp: MonotonicInstant::from_nanos(1_000_000),
             cookie: VsyncAckCookie { value: TEST_VSYNC_COOKIE },
             control_handle: listener_stream.control_handle(),
         };
-        strategy.handle_display_coordinator_listener_request(on_vsync).await;
+        strategy.handle_display_coordinator_listener_request(on_vsync2).await;
 
         match coordinator_stream
             .next()
@@ -1182,14 +1191,13 @@ mod tests {
         // Subsequent VSync events resume triggering MessageInternal::Render.
         let (_listener_proxy, listener_stream) =
             create_proxy_and_stream::<CoordinatorListenerMarker>();
-        let on_vsync = CoordinatorListenerRequest::OnVsync {
+        let on_vsync2 = CoordinatorListenerRequest::OnVsync2 {
             display_id: TEST_DISPLAY_ID.into(),
             timestamp: MonotonicInstant::from_nanos(2_000_000),
-            displayed_config_stamp: ConfigStamp { value: 2 },
             cookie: VsyncAckCookie { value: TEST_VSYNC_COOKIE },
             control_handle: listener_stream.control_handle(),
         };
-        strategy.handle_display_coordinator_listener_request(on_vsync).await;
+        strategy.handle_display_coordinator_listener_request(on_vsync2).await;
         assert!(matches!(
             coordinator_stream.next().await,
             Some(Ok(CoordinatorRequest::AcknowledgeVsync { cookie: TEST_VSYNC_COOKIE, .. }))
@@ -1253,7 +1261,7 @@ mod tests {
         assert_eq!(render_count.get(), 2);
         drain_present_requests(&mut coordinator_stream).await;
 
-        // Case 2: OnVsync arriving before request_render() clears the one-shot wake flag.
+        // Case 2: OnVsync2 arriving before request_render() clears the one-shot wake flag.
         let (result, ()) = futures::join!(
             view_controller.set_display_power_mode(PowerMode::Off),
             serve_set_power_mode(&mut coordinator_stream, PowerMode::Off, Ok(())),
@@ -1268,19 +1276,26 @@ mod tests {
 
         let (_listener_proxy, listener_stream) =
             create_proxy_and_stream::<CoordinatorListenerMarker>();
-        let on_vsync = CoordinatorListenerRequest::OnVsync {
+        let on_config_latched = CoordinatorListenerRequest::OnConfigLatched {
             display_id: TEST_DISPLAY_ID.into(),
             timestamp: MonotonicInstant::from_nanos(3_000_000),
-            displayed_config_stamp: ConfigStamp { value: 2 },
+            latched_config_stamp: ConfigStamp { value: 2 },
+            control_handle: listener_stream.control_handle(),
+        };
+        view_controller.handle_display_coordinator_listener_request(on_config_latched).await;
+        let on_vsync2 = CoordinatorListenerRequest::OnVsync2 {
+            display_id: TEST_DISPLAY_ID.into(),
+            timestamp: MonotonicInstant::from_nanos(3_000_000),
             cookie: VsyncAckCookie { value: TEST_VSYNC_COOKIE },
             control_handle: listener_stream.control_handle(),
         };
-        view_controller.handle_display_coordinator_listener_request(on_vsync).await;
+        view_controller.handle_display_coordinator_listener_request(on_vsync2).await;
         assert!(matches!(
             coordinator_stream.next().await,
             Some(Ok(CoordinatorRequest::AcknowledgeVsync { cookie: TEST_VSYNC_COOKIE, .. }))
         ));
-        // OnVsync with stamp 2 retires the stamp-1 busy image before scheduling Render.
+        // OnConfigLatched with stamp 2 retires the stamp-1 busy image before OnVsync2 schedules
+        // Render.
         assert!(matches!(
             app_receiver.try_recv(),
             Ok(MessageInternal::ImageFreed(TEST_VIEW_KEY, TEST_IMAGE_ID, _))
@@ -1323,14 +1338,13 @@ mod tests {
 
             let (_listener_proxy, listener_stream) =
                 create_proxy_and_stream::<CoordinatorListenerMarker>();
-            let on_vsync = CoordinatorListenerRequest::OnVsync {
+            let on_vsync2 = CoordinatorListenerRequest::OnVsync2 {
                 display_id: TEST_DISPLAY_ID.into(),
                 timestamp: MonotonicInstant::from_nanos(4_000_000),
-                displayed_config_stamp: ConfigStamp { value: 2 },
                 cookie: VsyncAckCookie { value: TEST_VSYNC_COOKIE },
                 control_handle: listener_stream.control_handle(),
             };
-            strategy.handle_display_coordinator_listener_request(on_vsync).await;
+            strategy.handle_display_coordinator_listener_request(on_vsync2).await;
             assert!(matches!(
                 coordinator_stream.next().await,
                 Some(Ok(CoordinatorRequest::AcknowledgeVsync { cookie: TEST_VSYNC_COOKIE, .. }))
@@ -1425,6 +1439,51 @@ mod tests {
         drop(server_channel);
         assert_eq!(result, Err(Status::INTERNAL));
         assert_eq!(strategy.power_mode, PowerMode::On);
+        assert!(app_receiver.try_recv().is_err());
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn test_legacy_on_vsync_only_acknowledges_nonzero_cookies() {
+        let (mut strategy, mut coordinator_stream, mut app_receiver) = make_test_strategy();
+        strategy.display_resources().busy_images.push_back(BusyImage {
+            stamp: ConfigStamp { value: 1 },
+            view_key: TEST_VIEW_KEY,
+            image_id: DisplayImageId(TEST_IMAGE_ID),
+            collection_id: TEST_COLLECTION_ID,
+        });
+
+        let (_listener_proxy, listener_stream) =
+            create_proxy_and_stream::<CoordinatorListenerMarker>();
+
+        // Non-zero cookie: acknowledges cookie, but neither frees busy_images nor schedules Render.
+        strategy
+            .handle_display_coordinator_listener_request(CoordinatorListenerRequest::OnVsync {
+                display_id: TEST_DISPLAY_ID.into(),
+                timestamp: MonotonicInstant::from_nanos(1_000_000),
+                displayed_config_stamp: ConfigStamp { value: 2 },
+                cookie: VsyncAckCookie { value: TEST_VSYNC_COOKIE },
+                control_handle: listener_stream.control_handle(),
+            })
+            .await;
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::AcknowledgeVsync { cookie: TEST_VSYNC_COOKIE, .. }))
+        ));
+        assert_eq!(strategy.display_resources().busy_images.len(), 1);
+        assert!(app_receiver.try_recv().is_err());
+
+        // `INVALID_DISP_ID` (0) cookie: sends no `AcknowledgeVsync`, leaves state untouched.
+        strategy
+            .handle_display_coordinator_listener_request(CoordinatorListenerRequest::OnVsync {
+                display_id: TEST_DISPLAY_ID.into(),
+                timestamp: MonotonicInstant::from_nanos(2_000_000),
+                displayed_config_stamp: ConfigStamp { value: 3 },
+                cookie: VsyncAckCookie { value: INVALID_DISP_ID },
+                control_handle: listener_stream.control_handle(),
+            })
+            .await;
+        assert!(coordinator_stream.next().now_or_never().is_none());
+        assert_eq!(strategy.display_resources().busy_images.len(), 1);
         assert!(app_receiver.try_recv().is_err());
     }
 }

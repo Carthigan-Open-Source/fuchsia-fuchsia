@@ -23,11 +23,21 @@ class DisplayCoordinatorListener final
       std::function<void(fuchsia_hardware_display_types::DisplayId display_id, zx::time timestamp,
                          fuchsia_hardware_display::ConfigStamp displayed_config_stamp,
                          fuchsia_hardware_display::VsyncAckCookie cookie)>;
+  using OnVsync2Callback =
+      std::function<void(fuchsia_hardware_display_types::DisplayId display_id, zx::time timestamp,
+                         fuchsia_hardware_display::VsyncAckCookie cookie)>;
+  using OnConfigLatchedCallback =
+      std::function<void(fuchsia_hardware_display_types::DisplayId display_id, zx::time timestamp,
+                         fuchsia_hardware_display::ConfigStamp latched_config_stamp)>;
 
-  // `coordinator_listener_server` must be valid.
+  // `server_end` must be valid.
+  //
+  // Any callback may be null, in which case the corresponding FIDL event is
+  // ignored. Non-null callbacks are invoked on `dispatcher`.
   DisplayCoordinatorListener(
       fidl::ServerEnd<fuchsia_hardware_display::CoordinatorListener> server_end,
       OnDisplaysChangedCallback on_displays_changed, OnVsyncCallback on_vsync,
+      OnVsync2Callback on_vsync2, OnConfigLatchedCallback on_config_latched,
       OnClientOwnershipChangeCallback on_client_ownership_change, async_dispatcher_t& dispatcher);
 
   ~DisplayCoordinatorListener() override;
@@ -41,9 +51,9 @@ class DisplayCoordinatorListener final
   void OnDisplaysChanged(OnDisplaysChangedRequest& request,
                          OnDisplaysChangedCompleter::Sync& completer) override;
   void OnVsync(OnVsyncRequest& request, OnVsyncCompleter::Sync& completer) override;
-  void OnVsync2(OnVsync2Request& request, OnVsync2Completer::Sync& completer) override {}
+  void OnVsync2(OnVsync2Request& request, OnVsync2Completer::Sync& completer) override;
   void OnConfigLatched(OnConfigLatchedRequest& request,
-                       OnConfigLatchedCompleter::Sync& completer) override {}
+                       OnConfigLatchedCompleter::Sync& completer) override;
   void OnClientOwnershipChange(OnClientOwnershipChangeRequest& request,
                                OnClientOwnershipChangeCompleter::Sync& completer) override;
   void handle_unknown_method(
@@ -54,6 +64,8 @@ class DisplayCoordinatorListener final
   const OnDisplaysChangedCallback on_displays_changed_;
   const OnVsyncCallback on_vsync_;
   const OnClientOwnershipChangeCallback on_client_ownership_change_;
+  const OnVsync2Callback on_vsync2_;
+  const OnConfigLatchedCallback on_config_latched_;
 
   fidl::ServerBindingRef<fuchsia_hardware_display::CoordinatorListener> binding_;
 };

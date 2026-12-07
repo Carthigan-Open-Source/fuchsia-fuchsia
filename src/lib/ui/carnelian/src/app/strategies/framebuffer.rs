@@ -256,6 +256,11 @@ impl<'a> DisplayDirectAppStrategy<'a> {
         self.input_listener_starter = starter;
     }
 
+    #[cfg(test)]
+    pub(crate) fn register_view_for_testing(&mut self, display_id: DisplayId, view_key: ViewKey) {
+        self.views.entry(display_id).or_default().push(view_key);
+    }
+
     pub(crate) fn power_mode_for_display(&self, display_id: DisplayId) -> PowerMode {
         self.display_power_modes.get(&display_id).copied().unwrap_or(PowerMode::On)
     }
@@ -276,6 +281,7 @@ impl<'a> DisplayDirectAppStrategy<'a> {
         }
 
         for info in added {
+            let _ = display_coordinator.coordinator.set_vsync_enabled(&info.id, true);
             // We use the preferred mode of the first display as the preferred size.
             // This makes it more likely that input events will translate across
             // different displays.
@@ -463,6 +469,12 @@ impl<'a> AppStrategy for DisplayDirectAppStrategy<'a> {
 
     fn handle_display_power_mode_changed(&mut self, display_id: DisplayId, power_mode: PowerMode) {
         self.display_power_modes.insert(display_id, power_mode);
+    }
+
+    fn acknowledge_vsync(&mut self, cookie: u64) {
+        if let Some(dc) = self.display_coordinator.as_ref() {
+            let _ = dc.coordinator.acknowledge_vsync(cookie);
+        }
     }
 
     fn get_focused_view_key(&self) -> Option<ViewKey> {

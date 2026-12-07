@@ -239,13 +239,13 @@ impl AppSender {
     /// `PowerMode::Off`, [`AppSender::request_render()`] stays pending without
     /// rendering; leaving `PowerMode::Off` for any non-`Off` mode queues a
     /// render and arms a one-shot wake render if `request_render()` arrives
-    /// before the next render or `OnVsync`.
+    /// before the next render or `OnVsync2`.
     ///
     /// Requests are **not** deduplicated, matching the non-idempotent
     /// `fuchsia.hardware.display.Coordinator.SetDisplayPowerMode` FIDL method.
     /// Execution is serialized FIFO inside [`App`]'s single-threaded message
     /// loop, awaiting the coordinator RPC inline (blocking other `App` message
-    /// handling, including `OnVsync`/`Render` on other displays, `InputReport`,
+    /// handling, including `OnVsync2`/`Render` on other displays, `InputReport`,
     /// and targeted messages such as suspend-blocker notifications, until the
     /// RPC completes).
     /// Dropping the returned receiver does **not** cancel the queued request.
@@ -572,7 +572,7 @@ impl App {
             MessageInternal::SetDisplayPowerMode(view_id, power_mode, responder) => {
                 // Intentionally await inline on `App`'s single-threaded loop so
                 // `SetDisplayPowerMode` is strictly serialized with `Render`,
-                // `OnVsync`, and targeted messages (such as suspend-blocker
+                // `OnVsync2`, and targeted messages (such as suspend-blocker
                 // notifications). See `AppSender::set_display_power_mode()`.
                 let (result, display_id) = if let Ok(view) = self.get_view(view_id) {
                     let display_id = view.display_id();
@@ -672,17 +672,29 @@ impl App {
                 self.strategy.handle_new_display_coordinator(provider).await;
             }
             MessageInternal::DisplayCoordinatorListenerRequest(request) => match request {
-                CoordinatorListenerRequest::OnVsync { display_id, .. } => {
+                CoordinatorListenerRequest::OnVsync { display_id, .. }
+                | CoordinatorListenerRequest::OnVsync2 { display_id, .. }
+                | CoordinatorListenerRequest::OnConfigLatched { display_id, .. } => {
                     if let Some(view_key) =
                         self.strategy.get_visible_view_key_for_display(display_id.into())
                     {
                         if let Ok(view) = self.get_view(view_key) {
                             view.handle_display_coordinator_listener_request(request).await;
-                        } else {
-                            // We seem to get two vsyncs after the display is removed.
-                            // Log it to help run down why that is.
-                            eprintln!("vsync for display {:?} with no view", display_id);
+                            return Ok(());
                         }
+                        // We seem to get two vsyncs after the display is removed.
+                        // Log it to help run down why that is.
+                        eprintln!("vsync for display {:?} with no view", display_id);
+                    }
+                    match request {
+                        CoordinatorListenerRequest::OnVsync { cookie, .. }
+                        | CoordinatorListenerRequest::OnVsync2 { cookie, .. }
+                            if cookie.value
+                                != fidl_fuchsia_hardware_display_types::INVALID_DISP_ID =>
+                        {
+                            self.strategy.acknowledge_vsync(cookie.value);
+                        }
+                        _ => {}
                     }
                 }
 
@@ -919,8 +931,9 @@ mod tests {
         ConfigStamp, CoordinatorListenerMarker, CoordinatorMarker, CoordinatorRequest,
         VsyncAckCookie,
     };
-    use fidl_fuchsia_hardware_display_types::{Mode, ModeFlags};
+    use fidl_fuchsia_hardware_display_types::{INVALID_DISP_ID, Mode, ModeFlags};
     use fidl_fuchsia_math::SizeU;
+    use futures::FutureExt;
     use keymaps::US_QWERTY;
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
@@ -1257,6 +1270,14 @@ mod tests {
                 DisplayDirectParams { power_mode: PowerMode::On, .. }
             )))
         ));
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::SetVsyncEnabled {
+                display_id,
+                enabled: true,
+                ..
+            })) if display_id == TEST_DISPLAY_ID.into()
+        ));
 
         // Insert two sibling views sharing TEST_DISPLAY_ID.
         let view1 = ViewController::new_with_strategy(
@@ -1327,10 +1348,9 @@ mod tests {
         assert_eq!(view2_renders.get(), 0);
         app.get_view(VIEW_2)
             .expect("view2")
-            .handle_display_coordinator_listener_request(CoordinatorListenerRequest::OnVsync {
+            .handle_display_coordinator_listener_request(CoordinatorListenerRequest::OnVsync2 {
                 display_id: TEST_DISPLAY_ID.into(),
                 timestamp: zx::MonotonicInstant::from_nanos(1_000_000),
-                displayed_config_stamp: ConfigStamp { value: 1 },
                 cookie: VsyncAckCookie { value: VSYNC_COOKIE },
                 control_handle: listener_stream.control_handle(),
             })
@@ -1438,5 +1458,180 @@ mod tests {
                 DisplayDirectParams { power_mode: PowerMode::On, .. }
             )))
         ));
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::SetVsyncEnabled {
+                display_id,
+                enabled: true,
+                ..
+            })) if display_id == TEST_DISPLAY_ID.into()
+        ));
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn test_handle_message_routes_split_events_to_visible_view() {
+        const TEST_DISPLAY_ID: DisplayId = DisplayId(42);
+        const VIEW_1: ViewKey = ViewKey(1);
+        const VSYNC_COOKIE: u64 = 77;
+
+        let (sender, mut receiver) = unbounded::<MessageInternal>();
+        let (coordinator, mut coordinator_stream) = create_proxy_and_stream::<CoordinatorMarker>();
+        let coordinator = Rc::new(coordinator);
+
+        let mut direct_strategy = DisplayDirectAppStrategy::new(
+            Some(DisplayCoordinator { coordinator: coordinator.clone() }),
+            &US_QWERTY,
+            sender.clone(),
+            &Config::default(),
+        );
+        direct_strategy.register_view_for_testing(TEST_DISPLAY_ID, VIEW_1);
+
+        let mut app =
+            App::new(sender.clone(), Box::new(direct_strategy), Box::new(FakeAppAssistant));
+        let view1_renders = Rc::new(Cell::new(0));
+        let view1 = ViewController::new_with_strategy(
+            VIEW_1,
+            Box::new(CountingViewAssistant { render_count: view1_renders }),
+            Box::new(DisplayDirectViewStrategy::new_for_testing(
+                VIEW_1,
+                TEST_DISPLAY_ID,
+                coordinator.clone(),
+                sender.clone(),
+                PowerMode::On,
+            )),
+            sender.clone(),
+        )
+        .await
+        .expect("view1");
+        app.view_controllers.insert(VIEW_1, view1);
+
+        // Render once so a busy image with config stamp 1 is queued on VIEW_1.
+        app.get_view(VIEW_1).expect("view1").render().await;
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::SetDisplayLayers { .. }))
+        ));
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::SetLayerImage2 { .. }))
+        ));
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::CommitConfig { .. }))
+        ));
+
+        let (_listener_proxy, listener_stream) =
+            create_proxy_and_stream::<CoordinatorListenerMarker>();
+
+        // `OnConfigLatched` routes to VIEW_1 and frees the stamp-1 busy image.
+        app.handle_message(MessageInternal::DisplayCoordinatorListenerRequest(
+            CoordinatorListenerRequest::OnConfigLatched {
+                display_id: TEST_DISPLAY_ID.into(),
+                timestamp: zx::MonotonicInstant::from_nanos(1_000_000),
+                latched_config_stamp: ConfigStamp { value: 2 },
+                control_handle: listener_stream.control_handle(),
+            },
+        ))
+        .await
+        .expect("handle OnConfigLatched");
+        assert!(matches!(receiver.try_recv(), Ok(MessageInternal::ImageFreed(VIEW_1, _, _))));
+        assert!(receiver.try_recv().is_err());
+
+        // `OnVsync2` routes to VIEW_1, acks its cookie, and schedules Render.
+        app.handle_message(MessageInternal::DisplayCoordinatorListenerRequest(
+            CoordinatorListenerRequest::OnVsync2 {
+                display_id: TEST_DISPLAY_ID.into(),
+                timestamp: zx::MonotonicInstant::from_nanos(2_000_000),
+                cookie: VsyncAckCookie { value: VSYNC_COOKIE },
+                control_handle: listener_stream.control_handle(),
+            },
+        ))
+        .await
+        .expect("handle OnVsync2");
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::AcknowledgeVsync { cookie: VSYNC_COOKIE, .. }))
+        ));
+        assert!(matches!(receiver.try_recv(), Ok(MessageInternal::Render(VIEW_1))));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[fasync::run_singlethreaded(test)]
+    async fn test_handle_message_no_visible_view_acks_only_nonzero_cookies() {
+        const TEST_DISPLAY_ID: DisplayId = DisplayId(42);
+        const LEGACY_COOKIE: u64 = 55;
+        const VSYNC2_COOKIE: u64 = 88;
+
+        let (sender, mut receiver) = unbounded::<MessageInternal>();
+        let (coordinator, mut coordinator_stream) = create_proxy_and_stream::<CoordinatorMarker>();
+        let coordinator = Rc::new(coordinator);
+
+        let direct_strategy = DisplayDirectAppStrategy::new(
+            Some(DisplayCoordinator { coordinator }),
+            &US_QWERTY,
+            sender.clone(),
+            &Config::default(),
+        );
+        let mut app = App::new(sender, Box::new(direct_strategy), Box::new(FakeAppAssistant));
+
+        let (_listener_proxy, listener_stream) =
+            create_proxy_and_stream::<CoordinatorListenerMarker>();
+
+        // Legacy `OnVsync` with a non-zero cookie is acknowledged even with no visible view.
+        app.handle_message(MessageInternal::DisplayCoordinatorListenerRequest(
+            CoordinatorListenerRequest::OnVsync {
+                display_id: TEST_DISPLAY_ID.into(),
+                timestamp: zx::MonotonicInstant::from_nanos(1_000_000),
+                displayed_config_stamp: ConfigStamp { value: 1 },
+                cookie: VsyncAckCookie { value: LEGACY_COOKIE },
+                control_handle: listener_stream.control_handle(),
+            },
+        ))
+        .await
+        .expect("handle OnVsync");
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::AcknowledgeVsync { cookie: LEGACY_COOKIE, .. }))
+        ));
+
+        // `OnVsync2` with `INVALID_DISP_ID` (0) and `OnConfigLatched` send no `AcknowledgeVsync`.
+        app.handle_message(MessageInternal::DisplayCoordinatorListenerRequest(
+            CoordinatorListenerRequest::OnVsync2 {
+                display_id: TEST_DISPLAY_ID.into(),
+                timestamp: zx::MonotonicInstant::from_nanos(2_000_000),
+                cookie: VsyncAckCookie { value: INVALID_DISP_ID },
+                control_handle: listener_stream.control_handle(),
+            },
+        ))
+        .await
+        .expect("handle OnVsync2 zero cookie");
+        app.handle_message(MessageInternal::DisplayCoordinatorListenerRequest(
+            CoordinatorListenerRequest::OnConfigLatched {
+                display_id: TEST_DISPLAY_ID.into(),
+                timestamp: zx::MonotonicInstant::from_nanos(3_000_000),
+                latched_config_stamp: ConfigStamp { value: 2 },
+                control_handle: listener_stream.control_handle(),
+            },
+        ))
+        .await
+        .expect("handle OnConfigLatched");
+        assert!(coordinator_stream.next().now_or_never().is_none());
+
+        // `OnVsync2` with a non-zero cookie is acknowledged.
+        app.handle_message(MessageInternal::DisplayCoordinatorListenerRequest(
+            CoordinatorListenerRequest::OnVsync2 {
+                display_id: TEST_DISPLAY_ID.into(),
+                timestamp: zx::MonotonicInstant::from_nanos(4_000_000),
+                cookie: VsyncAckCookie { value: VSYNC2_COOKIE },
+                control_handle: listener_stream.control_handle(),
+            },
+        ))
+        .await
+        .expect("handle OnVsync2 nonzero cookie");
+        assert!(matches!(
+            coordinator_stream.next().await,
+            Some(Ok(CoordinatorRequest::AcknowledgeVsync { cookie: VSYNC2_COOKIE, .. }))
+        ));
+        assert!(receiver.try_recv().is_err());
     }
 }

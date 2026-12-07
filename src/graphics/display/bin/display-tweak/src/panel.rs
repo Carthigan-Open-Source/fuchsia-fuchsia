@@ -142,6 +142,15 @@ impl DisplayCoordinatorClient {
 
     async fn into_display_client(mut self) -> Result<DisplayClient, Error> {
         let display_infos = self.wait_for_display_infos().await?;
+        // Opt into split mode with VSync disabled so the coordinator does not queue legacy
+        // `OnVsync` events to the dropped `listener_requests` channel before
+        // `SetDisplayPowerMode`. Skipping when `display_infos` is empty is intentional because
+        // `set_panel_power()` immediately returns an error without issuing Coordinator RPCs.
+        if let Some(info) = display_infos.first() {
+            self.coordinator
+                .set_vsync_enabled(&info.id, false)
+                .context("Failed to disable vsync")?;
+        }
 
         Ok(DisplayClient { coordinator: self.coordinator, display_infos: display_infos })
     }
@@ -243,6 +252,15 @@ mod tests {
             }];
             let coordinator_listener_proxy = coordinator_listener_client.into_proxy();
             coordinator_listener_proxy.on_displays_changed(added_displays, &[]).unwrap();
+
+            match coordinator_request_stream.next().await.unwrap() {
+                Ok(display::CoordinatorRequest::SetVsyncEnabled {
+                    display_id: display_types::DisplayId { value: 42 },
+                    enabled: false,
+                    ..
+                }) => {}
+                request => panic!("Unexpected request to Coordinator: {:?}", request),
+            }
 
             match coordinator_request_stream.next().await.unwrap() {
                 Ok(display::CoordinatorRequest::SetDisplayPowerMode {
