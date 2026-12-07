@@ -411,7 +411,7 @@ def _generate_sysroot_build_rules(
     # TODO(https://fxbug.dev/385408047): Prefer API level-specific "variants"
     # instances when available. Then use values from "versions" for "HEAD" only
     # when "variants" does not include "HEAD".
-    if not "versions" in meta:
+    if "versions" not in meta:
         fail("The Bazel SDK does not yet support versioned sysroots and thus requires 'versions'.")
 
     # TODO(https://fxbug.dev/385406226): Remove this block once the SDK always

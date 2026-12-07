@@ -43,7 +43,7 @@ def _fail(msg: str) -> NoReturn:
 
 
 def _assert_in(value: str, iterable: Container[str], msg: str) -> None:
-    if not value in iterable:
+    if value not in iterable:
         _fail(msg)
 
 

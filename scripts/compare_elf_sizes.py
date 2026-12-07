@@ -58,7 +58,7 @@ def main():
         header.extend(["%s %d" % (args.field, i + 1), "ratio %d" % (i + 1)])
 
     def compute_row(name, data, field):
-        if not field in data[0]:
+        if field not in data[0]:
             return [0] * len(data)
         baseline = data[0][field]
         row = [name, baseline]

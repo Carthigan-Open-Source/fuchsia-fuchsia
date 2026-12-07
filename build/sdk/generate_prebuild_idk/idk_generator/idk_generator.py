@@ -62,7 +62,7 @@ def get_unique_sequence(seq: T.Sequence[T.Any]) -> list[T.Any]:
     result = []
     visited = set()
     for item in seq:
-        if not item in visited:
+        if item not in visited:
             result.append(item)
             visited.add(item)
 

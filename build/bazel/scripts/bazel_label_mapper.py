@@ -442,7 +442,7 @@ def is_ignored_input_label(label: str) -> bool:
 def label_requires_content_hash(label: str) -> bool:
     """Return True if the label or source file belongs to a repository
     that requires a content hash file."""
-    return not (
+    return (
         workspace_utils.innermost_repository_name(label)
-        in _BAZEL_NO_CONTENT_HASH_REPOSITORIES
+        not in _BAZEL_NO_CONTENT_HASH_REPOSITORIES
     )

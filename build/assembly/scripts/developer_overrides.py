@@ -352,7 +352,7 @@ def main() -> int:
                 raise TypeError(
                     f"Expected dict for node {node_name}, got {type(current_node)}"
                 )
-            if not node_name in current_node:
+            if node_name not in current_node:
                 raise ValueError(
                     f"Unable to locate node {node_name} from {path_elements} in {starting_node_name}={starting_node}"
                 )

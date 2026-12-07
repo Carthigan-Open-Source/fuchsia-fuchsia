@@ -312,7 +312,7 @@ class ActionDiffer(object):
         ) in diff.input_diffs.value_diffs.items():
             # Determine whether or not path refers to an input or
             # some (possibly remotely produced) intermediate.
-            if not remote_working_dir in path.parents:
+            if remote_working_dir not in path.parents:
                 yield root_cause(
                     [
                         f"Input {path} does not come from a remote action.",

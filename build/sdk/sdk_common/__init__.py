@@ -130,7 +130,7 @@ CATEGORIES = [
 
 
 def _index_for_category(category: str) -> int:
-    if not category in CATEGORIES:
+    if category not in CATEGORIES:
         raise Exception('Unknown SDK category "%s"' % category)
     return CATEGORIES.index(category)
 

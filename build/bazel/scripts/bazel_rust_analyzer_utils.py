@@ -543,7 +543,7 @@ def get_crates_and_dependencies(
     crate_id_to_crate = {c["crate_id"]: c for c in crates}
 
     for crate in interest:
-        if not crate["crate_id"] in crate_id_to_crate:
+        if crate["crate_id"] not in crate_id_to_crate:
             raise ValueError(
                 f"Crate {crate['crate_id']} not found in crate list."
             )

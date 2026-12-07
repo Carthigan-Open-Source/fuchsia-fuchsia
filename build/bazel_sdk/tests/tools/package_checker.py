@@ -95,7 +95,7 @@ T = TypeVar("T")
 
 
 def _assert_in(value: T, iterable: Iterable[T], msg: str) -> None:
-    if not value in iterable:
+    if value not in iterable:
         print("{}, {} not found in {}".format(msg, value, iterable))
         sys.exit(1)
 

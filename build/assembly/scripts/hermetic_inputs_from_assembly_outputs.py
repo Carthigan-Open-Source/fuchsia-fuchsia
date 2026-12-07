@@ -49,7 +49,7 @@ def add_inputs_from_packages(
                     subpackage_path, str(manifest_path)
                 )
 
-            if not subpackage_path in all_manifest_paths:
+            if subpackage_path not in all_manifest_paths:
                 anonymous_subpackages.add(subpackage_path)
                 all_manifest_paths.add(subpackage_path)
 

@@ -416,7 +416,7 @@ def WriteCopy(out, target, project, sources, synthetic_dependencies):
 
 def WriteCompilerFlags(out, target, project, sources):
     # Hack, set linker language to c if no c or cxx files present.
-    if not "c" in sources and not "cxx" in sources:
+    if "c" not in sources and "cxx" not in sources:
         SetCurrentTargetProperty(out, "LINKER_LANGUAGE", ["C"])
 
     # Mark uncompiled sources as uncompiled.

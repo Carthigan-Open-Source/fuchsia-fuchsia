@@ -114,7 +114,7 @@ class LinuxRouteCommand(LinuxCommand):
         # fe80::/64 dev wlan0 proto static metric 1024
         for line_bytes in lines:
             line = line_bytes.decode("utf-8")
-            if not "dev" in line:
+            if "dev" not in line:
                 continue
 
             if line.startswith("default"):

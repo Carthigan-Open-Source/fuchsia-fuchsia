@@ -51,7 +51,7 @@ class Ffx:
 
     @staticmethod
     def get_target() -> str:
-        if not "FUCHSIA_DEVICE_ADDR" in os.environ.keys():
+        if "FUCHSIA_DEVICE_ADDR" not in os.environ.keys():
             raise RuntimeError("FUCHSIA_DEVICE_ADDR must be specified.")
 
         addr = ipaddress.ip_address(os.environ["FUCHSIA_DEVICE_ADDR"])

@@ -57,7 +57,7 @@ class Subnet(object):
         else:
             self.start = self.network[2]
 
-        if not self.start in self.network:
+        if self.start not in self.network:
             raise ValueError("The start range is not in the subnet.")
         if self.start.is_reserved:
             raise ValueError("The start of the range cannot be reserved.")
@@ -67,7 +67,7 @@ class Subnet(object):
         else:
             self.end = self.network[-2]
 
-        if not self.end in self.network:
+        if self.end not in self.network:
             raise ValueError("The end range is not in the subnet.")
         if self.end.is_reserved:
             raise ValueError("The end of the range cannot be reserved.")
@@ -79,7 +79,7 @@ class Subnet(object):
         if router:
             if router >= self.start and router <= self.end:
                 raise ValueError("Router must not be in pool range.")
-            if not router in self.network:
+            if router not in self.network:
                 raise ValueError("Router must be in the given subnet.")
 
             self.router = router

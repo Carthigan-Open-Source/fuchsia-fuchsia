@@ -359,7 +359,7 @@ class BazelRbeSettings(object):
             "": None,
         }
         # LINT.ThenChange(//tools/devshell/build:bazel_rbe_exec_strategy_map)
-        if not exec_strategy in exec_strategy_lookup_map:
+        if exec_strategy not in exec_strategy_lookup_map:
             raise ValueError(
                 f"'bazel_exec_strategy' was '{exec_strategy}', but must be empty or one of: {', '.join([key for key in exec_strategy_lookup_map.keys() if key != ''])}\n\n"
             )

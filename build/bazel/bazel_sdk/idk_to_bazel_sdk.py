@@ -114,7 +114,7 @@ class StarlarkStruct(object):
         return result
 
     def __getattr__(self, name: str) -> T.Any:
-        if not name in self._args:
+        if name not in self._args:
             raise AttributeError
         return self._args[name]
 

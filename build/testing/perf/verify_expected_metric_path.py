@@ -29,7 +29,7 @@ def main() -> int:
 
     for metric_names_filepath in args.expected_metric_names_filepath:
         dir_path = os.path.dirname(metric_names_filepath)
-        if not dir_path in ALLOWED_METRICS_DIR_PATHS:
+        if dir_path not in ALLOWED_METRICS_DIR_PATHS:
             raise Exception(
                 "Directory containing expected metric file must be one of: "
                 f'"{ALLOWED_METRICS_DIR_PATHS}": {metric_names_filepath}'
