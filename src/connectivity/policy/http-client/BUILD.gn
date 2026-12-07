@@ -8,10 +8,7 @@ import("//build/components.gni")
 group("tests") {
   testonly = true
 
-  deps = [
-    ":http-client-test",
-    "integration:tests",
-  ]
+  deps = [ ":http-client-test" ]
 }
 
 # TODO(https://fxbug.dev/570694755): Remove once remaining GN test consumers

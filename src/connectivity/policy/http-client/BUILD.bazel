@@ -132,7 +132,10 @@ fx_package(
     name = "package",
     package_name = "http-client",
     components = [":component"],
-    visibility = ["//bundles/assembly:__subpackages__"],
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/connectivity/policy/http-client/integration:__pkg__",
+    ],
 )
 
 # @bazel2gn:raw_attribute:visibility = [ ":*" ]

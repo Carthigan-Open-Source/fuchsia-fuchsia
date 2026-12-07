@@ -1,0 +1,129 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+rustc_test(
+    name = "http_client_integration_test",
+    srcs = [
+        "src/lib.rs",
+        "src/pkg.rs",
+    ],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    edition = "2024",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.net.http:fuchsia.net.http_rust",
+        "//sdk/fidl/fuchsia.pkg.http:fuchsia.pkg.http_rust",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component-test",
+        "//src/lib/fuchsia-hyper",
+        "//src/storage/fxfs/fidl/fuchsia.fxfs:fuchsia.fxfs_rust",
+        "//src/sys/lib/component-events",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:http-body-util",
+        "//third_party/rust_crates/vendor:hyper",
+        "//third_party/rust_crates/vendor:hyper-util",
+        "//third_party/rust_crates/vendor:test-case",
+    ],
+)
+
+fx_packaged_binary(
+    name = "http_client_integration_test_packaged_bin",
+    testonly = True,
+    binary = ":http_client_integration_test",
+    binary_name = "http_client_integration_test",
+)
+
+fx_component_manifest(
+    name = "component_manifest",
+    testonly = True,
+    component_name = "http-client-integration-test",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/http_client_integration_test.cml",
+)
+
+fx_test_component(
+    name = "component",
+    compiled_manifest = ":component_manifest",
+    deps = [":http_client_integration_test_packaged_bin"],
+)
+
+# fuchsia_hyper::new_https_client fails if there isn't a file at
+# /config/ssl/cert.pem, but the unit tests don't actually make https connections
+# and so don't need any certs so we can just give them an empty file instead of
+# making them a system test and giving them the system certs.
+resource(
+    name = "fake-ssl-certs",
+    testonly = True,
+    src = "fake_cert_for_test.pem",
+    dest = "fake-ssl-certs/cert.pem",
+)
+
+# A component providing configuration that the http client should never stop
+# itself on idle.
+fx_component_manifest(
+    name = "config_never_idle",
+    testonly = True,
+    component_name = "http-client-config-never-idle",
+    manifest = "meta/config_never_idle.cml",
+)
+
+# A component providing configuration that the http client should stop itself if
+# it did not receive requests for 1 milliseconds.
+fx_component_manifest(
+    name = "config_idle_1ms",
+    testonly = True,
+    component_name = "http-client-config-idle-1ms",
+    manifest = "meta/config_idle_1ms.cml",
+)
+
+fx_package(
+    name = "http-client-integration-tests-package",
+    package_name = "http-client-integration-tests",
+    components = [
+        # In GN, realm_builder_server_component is pulled in transitively via
+        # //src/lib/fuchsia-component-test.
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = [
+        ":config_idle_1ms",
+        ":config_never_idle",
+        ":fake-ssl-certs",
+    ],
+    subpackages = [
+        # The component under test.
+        "//src/connectivity/policy/http-client:package",
+        "//src/connectivity/network/netstack3:package-debug",
+    ],
+    test_components = [":component"],
+)
+
+fx_test(
+    name = "http-client-integration-tests",
+    package = ":http-client-integration-tests-package",
+)
