@@ -15,9 +15,11 @@
 #include <zircon/assert.h>
 
 #include <cstdint>
+#include <format>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -117,19 +119,18 @@ zx::result<> RegistersVisitor::Visit(fdf_devicetree::Node& node,
 }
 
 zx::result<> RegistersVisitor::AddChildNodeSpec(fdf_devicetree::Node& child,
-                                                std::optional<std::string> register_name) {
+                                                std::string_view internal_name,
+                                                const std::optional<std::string>& register_name) {
   std::vector bind_rules = {
       fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+      fdf::MakeAcceptBindRule(bind_fuchsia::NAME, internal_name),
   };
   std::vector bind_properties = {
       fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
   };
 
   if (register_name) {
-    bind_rules.emplace_back(fdf::MakeAcceptBindRule(bind_fuchsia::NAME, *register_name));
     bind_properties.emplace_back(fdf::MakeProperty2(bind_fuchsia::NAME, *register_name));
-  } else {
-    bind_rules.emplace_back(fdf::MakeAcceptBindRule(bind_fuchsia::NAME, child.fdf_name()));
   }
 
   auto register_node = fuchsia_driver_framework::ParentSpec2{{bind_rules, bind_properties}};
@@ -141,7 +142,7 @@ zx::result<> RegistersVisitor::AddChildNodeSpec(fdf_devicetree::Node& child,
 zx::result<> RegistersVisitor::ParseRegisterChild(fdf_devicetree::Node& child,
                                                   fdf_devicetree::ReferenceNode& parent,
                                                   fdf_devicetree::PropertyCells specifiers,
-                                                  std::optional<std::string> register_name) {
+                                                  const std::optional<std::string>& register_name) {
   auto controller_iter = register_controllers_.find(*parent.phandle());
   if (controller_iter == register_controllers_.end()) {
     register_controllers_[*parent.phandle()] = RegisterController();
@@ -162,15 +163,15 @@ zx::result<> RegistersVisitor::ParseRegisterChild(fdf_devicetree::Node& child,
   }
 
   if (!register_name) {
-    fdf::debug("Register reference '{}' does not have a register name, will be using child name.",
-               child.name());
+    fdf::debug("Register reference '{}' does not have a register name.", child.name());
   }
 
-  // Check if a register for the name already exists.
-  std::string name = register_name.value_or(child.fdf_name());
-  auto register_it = controller.registers.find(name);
+  // Check if a register for this (child, register_name) already exists.
+  RegisterKey key = {child.id(), register_name};
+  auto register_it = controller.registers.find(key);
+  const bool is_new_entry = (register_it == controller.registers.end());
   RegistersMetadataEntry register_entry =
-      register_it != controller.registers.end() ? register_it->second : RegistersMetadataEntry();
+      is_new_entry ? RegistersMetadataEntry() : register_it->second;
 
   auto cells = RegisterCells(specifiers);
   MaskEntry mask;
@@ -181,6 +182,16 @@ zx::result<> RegistersVisitor::ParseRegisterChild(fdf_devicetree::Node& child,
     return mask_value.take_error();
   }
 
+  std::string internal_name;
+  if (is_new_entry) {
+    internal_name = std::format("{}-{}", child.id(), child_register_counts_[child.id()]++);
+    ZX_ASSERT(internal_name.size() <= fuchsia_hardware_registers::kMaxNameLength);
+  } else {
+    const std::optional<std::string>& existing_name = register_entry.name();
+    ZX_ASSERT(existing_name.has_value());
+    internal_name = *existing_name;
+  }
+
   mask.mask(mask_value.value());
   mask.mmio_offset(cells.mmio_offset());
   mask.count(1);
@@ -188,22 +199,22 @@ zx::result<> RegistersVisitor::ParseRegisterChild(fdf_devicetree::Node& child,
 
   fdf::debug("Mask added to controller '{}'- mask {:#x}({}) offset {:#x} overlap {} bind name '{}'",
              parent.name(), cells.mask_as_u64(), cells.size(), *mask.mmio_offset(),
-             *mask.overlap_check_on(), name);
+             *mask.overlap_check_on(), internal_name);
 
   if (!register_entry.masks()) {
     register_entry.masks() = std::vector<MaskEntry>();
   }
 
   register_entry.masks()->push_back(std::move(mask));
-  register_entry.name(name);
+  register_entry.name(internal_name);
 
   // For now supporting only one mmio region per devicetree node.
   register_entry.mmio_id(0);
-  controller.registers[name] = register_entry;
+  controller.registers.insert_or_assign(std::move(key), std::move(register_entry));
 
-  // Add register bind rules only once per register name.
-  if (register_it == controller.registers.end()) {
-    return AddChildNodeSpec(child, register_name);
+  // Add register bind rules only once per (child, register_name).
+  if (is_new_entry) {
+    return AddChildNodeSpec(child, internal_name, register_name);
   }
 
   return zx::ok();

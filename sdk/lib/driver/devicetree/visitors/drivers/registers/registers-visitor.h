@@ -9,7 +9,13 @@
 #include <lib/driver/devicetree/visitors/driver-visitor.h>
 #include <lib/driver/devicetree/visitors/property-parser.h>
 
+#include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
 
 #include "lib/driver/devicetree/manager/node.h"
 
@@ -27,8 +33,8 @@ class RegistersVisitor : public fdf_devicetree::DriverVisitor {
   zx::result<> DriverFinalizeNode(fdf_devicetree::Node& node) override;
 
  private:
-  using RegisterNames = std::string;
-  using RegisterMap = std::map<RegisterNames, fuchsia_hardware_registers::RegistersMetadataEntry>;
+  using RegisterKey = std::pair<fdf_devicetree::NodeID, std::optional<std::string>>;
+  using RegisterMap = std::map<RegisterKey, fuchsia_hardware_registers::RegistersMetadataEntry>;
   struct RegisterController {
     std::optional<bool> overlap_check_on;
     RegisterMap registers;
@@ -37,12 +43,13 @@ class RegistersVisitor : public fdf_devicetree::DriverVisitor {
   zx::result<> ParseRegisterChild(fdf_devicetree::Node& child,
                                   fdf_devicetree::ReferenceNode& parent,
                                   fdf_devicetree::PropertyCells specifiers,
-                                  std::optional<std::string> register_name);
+                                  const std::optional<std::string>& register_name);
 
-  zx::result<> AddChildNodeSpec(fdf_devicetree::Node& child,
-                                std::optional<std::string> register_name);
+  zx::result<> AddChildNodeSpec(fdf_devicetree::Node& child, std::string_view internal_name,
+                                const std::optional<std::string>& register_name);
 
   std::map<fdf_devicetree::Phandle, RegisterController> register_controllers_;
+  std::map<fdf_devicetree::NodeID, uint32_t> child_register_counts_;
   std::unique_ptr<fdf_devicetree::PropertyParser> register_parser_;
 };
 
