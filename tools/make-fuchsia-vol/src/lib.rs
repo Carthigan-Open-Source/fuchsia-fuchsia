@@ -456,9 +456,11 @@ pub fn run(mut args: TopLevel) -> Result<(), Error> {
         disk.write_all_at(contents, partition.start)?;
     }
 
+    let preserve_holes = args.resize.is_some();
+
     if let Some(partitions) = abr_partitions {
-        copy_partition(&mut disk, partitions.zircon_a, &args.zircon_a.unwrap())?;
-        copy_partition(&mut disk, partitions.vbmeta_a, &args.vbmeta_a.unwrap())?;
+        copy_partition(&mut disk, partitions.zircon_a, &args.zircon_a.unwrap(), preserve_holes)?;
+        copy_partition(&mut disk, partitions.vbmeta_a, &args.vbmeta_a.unwrap(), preserve_holes)?;
         if args.no_dup_abr {
             if args.resize.is_none() {
                 // Clear stale data when reusing an untruncated existing disk/file;
@@ -474,10 +476,30 @@ pub fn run(mut args: TopLevel) -> Result<(), Error> {
                 }
             }
         } else {
-            copy_partition(&mut disk, partitions.zircon_b, &args.zircon_b.unwrap())?;
-            copy_partition(&mut disk, partitions.vbmeta_b, &args.vbmeta_b.unwrap())?;
-            copy_partition(&mut disk, partitions.zircon_r, &args.zircon_r.unwrap())?;
-            copy_partition(&mut disk, partitions.vbmeta_r, &args.vbmeta_r.unwrap())?;
+            copy_partition(
+                &mut disk,
+                partitions.zircon_b,
+                &args.zircon_b.unwrap(),
+                preserve_holes,
+            )?;
+            copy_partition(
+                &mut disk,
+                partitions.vbmeta_b,
+                &args.vbmeta_b.unwrap(),
+                preserve_holes,
+            )?;
+            copy_partition(
+                &mut disk,
+                partitions.zircon_r,
+                &args.zircon_r.unwrap(),
+                preserve_holes,
+            )?;
+            copy_partition(
+                &mut disk,
+                partitions.vbmeta_r,
+                &args.vbmeta_r.unwrap(),
+                preserve_holes,
+            )?;
         }
         write_abr(&mut disk, partitions.abr_meta.start, args.abr_boot, args.no_dup_abr)?;
     }
@@ -487,7 +509,7 @@ pub fn run(mut args: TopLevel) -> Result<(), Error> {
             println!("Populating FVM in GPT image");
         }
         if args.use_sparse_fvm {
-            copy_partition(&mut disk, fvm_part, &args.sparse_fvm.unwrap())?;
+            copy_partition(&mut disk, fvm_part, &args.sparse_fvm.unwrap(), preserve_holes)?;
         } else {
             let status = Command::new("fvm")
                 .arg(&args.disk_path)
@@ -509,7 +531,7 @@ pub fn run(mut args: TopLevel) -> Result<(), Error> {
     }
 
     if let Some(fxfs_part) = fxfs_part {
-        copy_partition(&mut disk, fxfs_part, &args.fxfs.unwrap())?;
+        copy_partition(&mut disk, fxfs_part, &args.fxfs.unwrap(), preserve_holes)?;
     }
 
     Ok(())
@@ -884,30 +906,214 @@ fn write_esp_content<TP: TimeProvider, OCC: OemCpConverter>(
     Ok(())
 }
 
+const COPY_BUF_SIZE: usize = 256 * 1024;
+const HOLE_BLOCK_SIZE: usize = 4096;
+
+// Compare word-sized 8-byte slices against `ZERO_CHUNK` (`size_of::<u64>()`, not a 4 KiB
+// buffer) so LLVM lowers the check to wide register/SIMD comparisons instead of a byte loop,
+// avoiding both heap allocation and `unsafe` alignment or `.unwrap()` panic sites.
+fn is_all_zero(buf: &[u8]) -> bool {
+    const ZERO_CHUNK: [u8; std::mem::size_of::<u64>()] = [0u8; std::mem::size_of::<u64>()];
+    let mut chunks = buf.chunks_exact(ZERO_CHUNK.len());
+    chunks.all(|c| c == ZERO_CHUNK) && chunks.remainder().iter().all(|&b| b == 0)
+}
+
+fn read_up_to_eof<R: Read>(mut reader: R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+fn write_partition_slice(
+    disk: &mut File,
+    disk_offset: u64,
+    data: &[u8],
+    preserve_holes: bool,
+) -> Result<(), Error> {
+    if !preserve_holes {
+        disk.write_all_at(data, disk_offset)?;
+        return Ok(());
+    }
+
+    // Align zero checks to 4 KiB boundaries of `disk_offset` so unwritten 4 KiB
+    // host filesystem blocks remain sparse holes even when `range.start` is
+    // only 512-byte sector-aligned. Adjacent non-zero sub-blocks are coalesced
+    // into a single `write_all_at` call.
+    let mut pending_start: Option<usize> = None;
+    let mut pos = 0;
+    while pos < data.len() {
+        let misalign = ((disk_offset + pos as u64) % HOLE_BLOCK_SIZE as u64) as usize;
+        let step = std::cmp::min(data.len() - pos, HOLE_BLOCK_SIZE - misalign);
+        let piece = &data[pos..pos + step];
+        if is_all_zero(piece) {
+            if let Some(start) = pending_start.take() {
+                disk.write_all_at(&data[start..pos], disk_offset + start as u64)?;
+            }
+        } else if pending_start.is_none() {
+            pending_start = Some(pos);
+        }
+        pos += step;
+    }
+    if let Some(start) = pending_start {
+        disk.write_all_at(&data[start..data.len()], disk_offset + start as u64)?;
+    }
+    Ok(())
+}
+
+fn write_repeated_u32(
+    disk: &mut File,
+    disk_offset: u64,
+    len: u64,
+    value: u32,
+    pattern_buf: &mut Vec<u8>,
+) -> Result<(), Error> {
+    if len == 0 {
+        return Ok(());
+    }
+    let buf_bytes = std::cmp::min(len, COPY_BUF_SIZE as u64) as usize;
+    let alloc_len = buf_bytes.next_multiple_of(4);
+    pattern_buf.resize(alloc_len, 0);
+    if value == 0 {
+        pattern_buf.fill(0);
+    } else {
+        let pattern = value.to_le_bytes();
+        for slot in pattern_buf.chunks_exact_mut(4) {
+            slot.copy_from_slice(&pattern);
+        }
+    }
+    let mut written = 0u64;
+    while written < len {
+        let to_write = std::cmp::min(len - written, buf_bytes as u64) as usize;
+        disk.write_all_at(&pattern_buf[..to_write], disk_offset + written)?;
+        written += to_write as u64;
+    }
+    Ok(())
+}
+
 // Copies the file at `source` path to the disk. `range` is the partition byte range.
-fn copy_partition(disk: &mut File, range: Range<u64>, source: &Utf8Path) -> Result<(), Error> {
+// When `preserve_holes` is true (output file was freshly truncated + resized), skip
+// `DontCare`, zero `Fill`, and 4 KiB-aligned all-zero sub-blocks so host sparse holes
+// are preserved without allocating blocks. When false, write explicit zeros across
+// `min(src_unsparsed_len, range_len)` so stale data on an existing disk/file is cleared.
+fn copy_partition(
+    disk: &mut File,
+    range: Range<u64>,
+    source: &Utf8Path,
+    preserve_holes: bool,
+) -> Result<(), Error> {
     let source_file = std::fs::File::open(source).context(format!("Failed to read {}", source))?;
     let mut reader = std::io::BufReader::new(source_file);
+    let max_len = range.end.saturating_sub(range.start);
 
-    let contents = if sparse::is_sparse_image(&mut reader) {
-        let mut writer = std::io::Cursor::new(Vec::new());
-        sparse::unsparse(&mut reader, &mut writer)
+    let is_sparse = sparse::is_sparse_image(&mut reader);
+    reader.seek(SeekFrom::Start(0)).context(format!("Failed to rewind {}", source))?;
+
+    if is_sparse {
+        let sparse_reader = sparse::reader::SparseReader::new(reader)
             .map_err(|e| anyhow!("cannot inflate sparse image: {e}"))?;
-        writer.into_inner()
-    } else {
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).map_err(|e| anyhow!("cannot read image: {e}"))?;
-        buf
-    };
+        let (reader, _offset, unsparsed_size, chunks, _block_size) = sparse_reader.destruct();
+        let source_file = reader.into_inner();
+        if unsparsed_size > max_len {
+            println!("{} too big", source);
+        }
 
-    let max_len = (range.end - range.start) as usize;
-    let contents = if contents.len() > max_len {
-        println!("{} too big", source);
-        &contents[..max_len]
+        let mut raw_buf = Vec::new();
+        let mut pattern_buf = Vec::new();
+        let write_fill = |disk: &mut File,
+                          pattern_buf: &mut Vec<u8>,
+                          start: u64,
+                          size: u64,
+                          value: u32|
+         -> Result<(), Error> {
+            if (preserve_holes && value == 0) || start >= max_len {
+                return Ok(());
+            }
+            let copy_len = std::cmp::min(size, max_len - start);
+            write_repeated_u32(disk, range.start + start, copy_len, value, pattern_buf)
+        };
+        for (chunk, data_offset) in chunks {
+            match chunk {
+                sparse::Chunk::Raw { start, size } => {
+                    if start >= max_len {
+                        continue;
+                    }
+                    let copy_len = std::cmp::min(size, max_len - start);
+                    if copy_len == 0 {
+                        continue;
+                    }
+                    let data_offset = data_offset
+                        .ok_or_else(|| anyhow!("missing data offset for sparse raw chunk"))?;
+                    let target_len = std::cmp::min(copy_len, COPY_BUF_SIZE as u64) as usize;
+                    if raw_buf.len() < target_len {
+                        raw_buf.resize(target_len, 0);
+                    }
+                    let mut copied = 0u64;
+                    while copied < copy_len {
+                        let to_read =
+                            std::cmp::min(copy_len - copied, COPY_BUF_SIZE as u64) as usize;
+                        let read_offset = data_offset
+                            .checked_add(copied)
+                            .ok_or_else(|| anyhow!("sparse raw chunk offset overflow"))?;
+                        source_file.read_exact_at(&mut raw_buf[..to_read], read_offset).map_err(
+                            |e| {
+                                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                                    anyhow!(
+                                        "unexpected EOF reading sparse raw chunk from {}",
+                                        source
+                                    )
+                                } else {
+                                    anyhow!("cannot read sparse raw chunk: {e}")
+                                }
+                            },
+                        )?;
+                        write_partition_slice(
+                            disk,
+                            range.start + start + copied,
+                            &raw_buf[..to_read],
+                            preserve_holes,
+                        )?;
+                        copied += to_read as u64;
+                    }
+                }
+                sparse::Chunk::Fill { start, size, value } => {
+                    write_fill(disk, &mut pattern_buf, start, size, value)?;
+                }
+                sparse::Chunk::DontCare { start, size } => {
+                    write_fill(disk, &mut pattern_buf, start, size, 0)?;
+                }
+                sparse::Chunk::Crc32 { .. } => {}
+            }
+        }
     } else {
-        &contents
-    };
-    disk.write_all_at(contents, range.start)?;
+        let mut buf = vec![0u8; std::cmp::min(max_len, COPY_BUF_SIZE as u64) as usize];
+        let mut written = 0u64;
+        while written < max_len {
+            let to_read = std::cmp::min(max_len - written, buf.len() as u64) as usize;
+            let n = read_up_to_eof(&mut reader, &mut buf[..to_read])
+                .map_err(|e| anyhow!("cannot read image: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            write_partition_slice(disk, range.start + written, &buf[..n], preserve_holes)?;
+            written += n as u64;
+        }
+        if written == max_len {
+            let mut probe = [0u8; 1];
+            if read_up_to_eof(&mut reader, &mut probe)
+                .map_err(|e| anyhow!("cannot read image: {e}"))?
+                > 0
+            {
+                println!("{} too big", source);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1059,6 +1265,7 @@ mod tests {
     use super::*;
     use argh::FromArgs;
     use gpt::disk::read_disk;
+    use std::os::unix::fs::MetadataExt;
     use std::str::from_utf8;
     use tempfile::TempDir;
 
@@ -1778,6 +1985,601 @@ mod tests {
         for name in ["vbmeta_a", "vbmeta_b", "vbmeta_r"] {
             let p = disk.partitions().values().find(|p| p.name == name).unwrap();
             assert_eq!(p.part_type_guid, GPT_VBMETA_ABR_TYPE_GUID, "wrong type GUID for {name}");
+        }
+    }
+
+    fn fs_supports_sparse_holes(dir: &Utf8Path) -> bool {
+        let sparse_probe_path = dir.join(".sparse_probe");
+        let sparse_file = File::create(&sparse_probe_path).unwrap();
+        sparse_file.set_len(1024 * 1024).unwrap();
+        sparse_file.sync_all().unwrap();
+        let sparse_alloc = sparse_file.metadata().unwrap().blocks() * 512;
+        let _ = std::fs::remove_file(&sparse_probe_path);
+
+        let dense_probe_path = dir.join(".dense_probe");
+        let mut dense_file = File::create(&dense_probe_path).unwrap();
+        dense_file.write_all(&vec![0u8; 1024 * 1024]).unwrap();
+        dense_file.sync_all().unwrap();
+        let dense_alloc = dense_file.metadata().unwrap().blocks() * 512;
+        let _ = std::fs::remove_file(&dense_probe_path);
+
+        sparse_alloc < 512 * 1024 && dense_alloc >= 512 * 1024
+    }
+
+    fn build_test_sparse_image(dir: &Utf8Path) -> (Utf8PathBuf, Vec<u8>) {
+        let raw1_len = 600 * 1024usize;
+        let mut raw_bytes = vec![0u8; raw1_len + 8192];
+        // Leading unaligned non-zero bytes, followed by >256 KiB zero run,
+        // non-zero span crossing COPY_BUF_SIZE (256 KiB), another zero run, and tail.
+        for (i, b) in raw_bytes[..100].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(3).wrapping_add(1);
+        }
+        for (i, b) in raw_bytes[260 * 1024..272 * 1024].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_add(0x41);
+        }
+        for (i, b) in raw_bytes[599 * 1024..raw1_len].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_add(0x80);
+        }
+        // Second Raw chunk: 4096 zero bytes followed by 4096 non-zero bytes.
+        raw_bytes[raw1_len + 4096..raw1_len + 8192].fill(0x5C);
+
+        let chunks = vec![
+            sparse::Chunk::DontCare { start: 0, size: 4 * 1024 * 1024 },
+            sparse::Chunk::Raw { start: 0, size: raw1_len as u64 },
+            sparse::Chunk::Fill { start: 0, size: 4 * 1024 * 1024, value: 0 },
+            sparse::Chunk::Crc32 { checksum: 0xDEAD_BEEF },
+            sparse::Chunk::Fill { start: 0, size: 600 * 1024, value: 0x1234_5678 },
+            sparse::Chunk::Raw { start: raw1_len as u64, size: 8192 },
+            sparse::Chunk::DontCare { start: 0, size: 4 * 1024 * 1024 },
+            sparse::Chunk::Crc32 { checksum: 0xCAFE_BABE },
+        ];
+
+        let sparse_path = dir.join("test.sparse.blk");
+        let mut sparse_out = File::create(&sparse_path).unwrap();
+        sparse::SparseFileWriter::new(chunks)
+            .write(&mut std::io::Cursor::new(&raw_bytes), &mut sparse_out)
+            .unwrap();
+        sparse_out.flush().unwrap();
+
+        let mut sparse_in = File::open(&sparse_path).unwrap();
+        let mut unsparsed = std::io::Cursor::new(Vec::new());
+        sparse::unsparse(&mut sparse_in, &mut unsparsed).unwrap();
+        (sparse_path, unsparsed.into_inner())
+    }
+
+    #[test]
+    fn test_copy_partition_sparse_matches_unsparse_and_preserves_holes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(tmp.path()).unwrap();
+        let supports_sparse = fs_supports_sparse_holes(dir);
+        let (sparse_path, expected) = build_test_sparse_image(dir);
+        let unsparsed_len = expected.len() as u64;
+
+        // Test both 4 KiB-aligned and 512-byte sector-aligned (non-4KiB-aligned) offsets.
+        for start_offset in [4096u64, 34 * 512] {
+            let disk_len = start_offset + unsparsed_len + 8192;
+            let range = start_offset..start_offset + unsparsed_len;
+
+            let sparse_disk_path = dir.join(format!("sparse_{start_offset}.raw"));
+            let mut sparse_disk = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .create(true)
+                .open(&sparse_disk_path)
+                .unwrap();
+            sparse_disk.set_len(disk_len).unwrap();
+            copy_partition(&mut sparse_disk, range.clone(), &sparse_path, true).unwrap();
+            sparse_disk.sync_all().unwrap();
+
+            let dense_disk_path = dir.join(format!("dense_{start_offset}.raw"));
+            let mut dense_disk = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .create(true)
+                .open(&dense_disk_path)
+                .unwrap();
+            dense_disk.set_len(disk_len).unwrap();
+            copy_partition(&mut dense_disk, range.clone(), &sparse_path, false).unwrap();
+            dense_disk.sync_all().unwrap();
+
+            let sparse_bytes = std::fs::read(&sparse_disk_path).unwrap();
+            let dense_bytes = std::fs::read(&dense_disk_path).unwrap();
+            assert_eq!(sparse_bytes, dense_bytes, "sparse vs dense mismatch at {start_offset}");
+            assert!(sparse_bytes[..start_offset as usize].iter().all(|&b| b == 0));
+            assert_eq!(
+                &sparse_bytes[start_offset as usize..(start_offset + unsparsed_len) as usize],
+                &expected[..]
+            );
+            assert!(
+                sparse_bytes[(start_offset + unsparsed_len) as usize..].iter().all(|&b| b == 0)
+            );
+
+            if supports_sparse {
+                let sparse_alloc = std::fs::metadata(&sparse_disk_path).unwrap().blocks() * 512;
+                let dense_alloc = std::fs::metadata(&dense_disk_path).unwrap().blocks() * 512;
+                assert!(
+                    sparse_alloc < dense_alloc / 4,
+                    "expected sparse holes to save blocks (sparse_alloc={sparse_alloc}, dense_alloc={dense_alloc}, unsparsed_len={unsparsed_len})"
+                );
+            }
+        }
+
+        // Verify strict `max_len` truncation across DontCare, Raw, and non-4B-aligned Fill.
+        let truncate_points = [
+            4 * 1024 * 1024 + 300_003, // mid-Raw (unaligned)
+            4 * 1024 * 1024 + 600 * 1024 + 4 * 1024 * 1024 + 300_003, // mid-Fill (non-4B aligned)
+            2 * 1024 * 1024 + 512,     // mid-DontCare
+        ];
+        for max_len in truncate_points {
+            for preserve_holes in [true, false] {
+                let start = 34 * 512u64;
+                let disk_len = start + max_len + 4096;
+                let trunc_path = dir.join(format!("trunc_{max_len}_{preserve_holes}.raw"));
+                let mut disk = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .truncate(true)
+                    .create(true)
+                    .open(&trunc_path)
+                    .unwrap();
+                disk.set_len(disk_len).unwrap();
+                // Sentinel bytes immediately after `range.end` must never be overwritten.
+                disk.write_all_at(&[0xBBu8; 4096], start + max_len).unwrap();
+
+                copy_partition(&mut disk, start..start + max_len, &sparse_path, preserve_holes)
+                    .unwrap();
+
+                let actual = std::fs::read(&trunc_path).unwrap();
+                assert_eq!(
+                    &actual[start as usize..(start + max_len) as usize],
+                    &expected[..max_len as usize],
+                    "truncated mismatch at max_len={max_len}, preserve_holes={preserve_holes}"
+                );
+                assert_eq!(&actual[(start + max_len) as usize..], &[0xBBu8; 4096]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_copy_partition_non_sparse_matches_full_read_and_preserves_holes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(tmp.path()).unwrap();
+        let supports_sparse = fs_supports_sparse_holes(dir);
+
+        // Build a 4 MiB raw file with small non-zero islands and large zero spans.
+        let src_len = 4 * 1024 * 1024usize;
+        let mut raw_data = vec![0u8; src_len];
+        for (i, b) in raw_data[..150].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_add(1);
+        }
+        // Cross COPY_BUF_SIZE (256 KiB) boundary at 2 MiB + 250 KiB .. + 270 KiB.
+        for (i, b) in raw_data[2 * 1024 * 1024 + 250 * 1024..2 * 1024 * 1024 + 270 * 1024]
+            .iter_mut()
+            .enumerate()
+        {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        let raw_path = dir.join("raw_with_zeros.bin");
+        std::fs::write(&raw_path, &raw_data).unwrap();
+
+        let start = 34 * 512u64;
+        let disk_len = start + src_len as u64 + 4096;
+        let range = start..start + src_len as u64;
+
+        let sparse_path = dir.join("raw_sparse.raw");
+        let mut sparse_disk = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .create(true)
+            .open(&sparse_path)
+            .unwrap();
+        sparse_disk.set_len(disk_len).unwrap();
+        copy_partition(&mut sparse_disk, range.clone(), &raw_path, true).unwrap();
+        sparse_disk.sync_all().unwrap();
+
+        let dense_path = dir.join("raw_dense.raw");
+        let mut dense_disk = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .create(true)
+            .open(&dense_path)
+            .unwrap();
+        dense_disk.set_len(disk_len).unwrap();
+        copy_partition(&mut dense_disk, range, &raw_path, false).unwrap();
+        dense_disk.sync_all().unwrap();
+
+        let sparse_bytes = std::fs::read(&sparse_path).unwrap();
+        let dense_bytes = std::fs::read(&dense_path).unwrap();
+        assert_eq!(sparse_bytes, dense_bytes);
+        assert_eq!(&sparse_bytes[start as usize..start as usize + src_len], &raw_data[..]);
+
+        if supports_sparse {
+            let sparse_alloc = std::fs::metadata(&sparse_path).unwrap().blocks() * 512;
+            let dense_alloc = std::fs::metadata(&dense_path).unwrap().blocks() * 512;
+            assert!(
+                sparse_alloc < dense_alloc / 4,
+                "expected sparse non-sparse copy to skip zero blocks (sparse_alloc={sparse_alloc}, dense_alloc={dense_alloc})"
+            );
+        }
+
+        // Verify truncation at unaligned max_len preserves sentinel past range.end.
+        let max_len = 2 * 1024 * 1024 + 260 * 1024 + 17;
+        for preserve_holes in [true, false] {
+            let trunc_path = dir.join(format!("raw_trunc_{preserve_holes}.raw"));
+            let mut disk = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .create(true)
+                .open(&trunc_path)
+                .unwrap();
+            disk.set_len(start + max_len + 512).unwrap();
+            disk.write_all_at(&[0xCCu8; 512], start + max_len).unwrap();
+            copy_partition(&mut disk, start..start + max_len, &raw_path, preserve_holes).unwrap();
+            let actual = std::fs::read(&trunc_path).unwrap();
+            assert_eq!(
+                &actual[start as usize..(start + max_len) as usize],
+                &raw_data[..max_len as usize]
+            );
+            assert_eq!(&actual[(start + max_len) as usize..], &[0xCCu8; 512]);
+        }
+
+        // Verify tiny (< 28-byte sparse header) non-sparse files are rewound and copied intact.
+        let tiny_path = dir.join("tiny.bin");
+        let tiny_bytes = b"hello-zbi-13!";
+        std::fs::write(&tiny_path, tiny_bytes).unwrap();
+        for preserve_holes in [true, false] {
+            let out_path = dir.join(format!("tiny_out_{preserve_holes}.raw"));
+            let mut disk = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .create(true)
+                .open(&out_path)
+                .unwrap();
+            disk.set_len(4096).unwrap();
+            copy_partition(&mut disk, 512..1024, &tiny_path, preserve_holes).unwrap();
+            let mut got = vec![0u8; tiny_bytes.len()];
+            disk.read_exact_at(&mut got, 512).unwrap();
+            assert_eq!(&got, tiny_bytes);
+        }
+    }
+
+    #[test]
+    fn test_copy_partition_preserve_holes_skips_zero_writes() {
+        // Filesystem-independent proof that `preserve_holes = true` issues zero writes
+        // to `DontCare`, `Fill(0)`, and 4 KiB-disk-aligned all-zero blocks: pre-fill
+        // the backing buffer with 0xDD and verify skipped regions remain 0xDD.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(tmp.path()).unwrap();
+        let (sparse_path, expected_sparse) = build_test_sparse_image(dir);
+
+        for start in [4096u64, 34 * 512] {
+            let end = start + expected_sparse.len() as u64;
+            let disk_len = end + 4096;
+            let probe_path = dir.join(format!("skip_probe_sparse_{start}.raw"));
+            std::fs::write(&probe_path, vec![0xDDu8; disk_len as usize]).unwrap();
+
+            let mut disk = OpenOptions::new().read(true).write(true).open(&probe_path).unwrap();
+            copy_partition(&mut disk, start..end, &sparse_path, true).unwrap();
+            let actual = std::fs::read(&probe_path).unwrap();
+
+            let sr = sparse::reader::SparseReader::new(File::open(&sparse_path).unwrap()).unwrap();
+            let mut skipped_blocks = 0usize;
+            let mut written_blocks = 0usize;
+            for (chunk, _) in sr.chunks() {
+                match *chunk {
+                    sparse::Chunk::DontCare { start: cs, size } => {
+                        let lo = (start + cs) as usize;
+                        let hi = lo + size as usize;
+                        assert!(
+                            actual[lo..hi].iter().all(|&b| b == 0xDD),
+                            "start={start}: DontCare [{lo}..{hi}) was unexpectedly written"
+                        );
+                        skipped_blocks += (size as usize) / HOLE_BLOCK_SIZE;
+                    }
+                    sparse::Chunk::Fill { start: cs, size, value: 0 } => {
+                        let lo = (start + cs) as usize;
+                        let hi = lo + size as usize;
+                        assert!(
+                            actual[lo..hi].iter().all(|&b| b == 0xDD),
+                            "start={start}: Fill(0) [{lo}..{hi}) was unexpectedly written"
+                        );
+                        skipped_blocks += (size as usize) / HOLE_BLOCK_SIZE;
+                    }
+                    sparse::Chunk::Fill { start: cs, size, .. } => {
+                        let lo = (start + cs) as usize;
+                        let hi = lo + size as usize;
+                        assert_eq!(
+                            &actual[lo..hi],
+                            &expected_sparse[cs as usize..cs as usize + size as usize]
+                        );
+                        written_blocks += (size as usize) / HOLE_BLOCK_SIZE;
+                    }
+                    sparse::Chunk::Raw { start: cs, size } => {
+                        let mut pos = 0usize;
+                        let len = size as usize;
+                        while pos < len {
+                            let disk_off = start + cs + pos as u64;
+                            let misalign = (disk_off % HOLE_BLOCK_SIZE as u64) as usize;
+                            let step = std::cmp::min(len - pos, HOLE_BLOCK_SIZE - misalign);
+                            let expected_piece =
+                                &expected_sparse[cs as usize + pos..cs as usize + pos + step];
+                            let actual_piece = &actual[disk_off as usize..disk_off as usize + step];
+                            if is_all_zero(expected_piece) {
+                                assert!(
+                                    actual_piece.iter().all(|&b| b == 0xDD),
+                                    "start={start}: zero Raw piece at {disk_off} was written"
+                                );
+                                skipped_blocks += 1;
+                            } else {
+                                assert_eq!(actual_piece, expected_piece);
+                                written_blocks += 1;
+                            }
+                            pos += step;
+                        }
+                    }
+                    sparse::Chunk::Crc32 { .. } => {}
+                }
+            }
+            assert!(skipped_blocks > 2000, "expected >2000 skipped blocks, got {skipped_blocks}");
+            assert!(written_blocks > 100, "expected >100 written blocks, got {written_blocks}");
+        }
+
+        let mut raw_data = vec![0u8; 700 * 1024];
+        raw_data[..100].fill(0x21);
+        raw_data[300 * 1024..310 * 1024].fill(0x43);
+        let raw_path = dir.join("raw_holes.bin");
+        std::fs::write(&raw_path, &raw_data).unwrap();
+
+        for start in [4096u64, 34 * 512] {
+            let end = start + raw_data.len() as u64;
+            let disk_len = end + 4096;
+            let probe_path = dir.join(format!("skip_probe_raw_{start}.raw"));
+            std::fs::write(&probe_path, vec![0xDDu8; disk_len as usize]).unwrap();
+
+            let mut disk = OpenOptions::new().read(true).write(true).open(&probe_path).unwrap();
+            copy_partition(&mut disk, start..end, &raw_path, true).unwrap();
+            let actual = std::fs::read(&probe_path).unwrap();
+
+            let mut skipped_4k_blocks = 0usize;
+            let mut written_4k_blocks = 0usize;
+            let first_page = (start as usize / HOLE_BLOCK_SIZE) * HOLE_BLOCK_SIZE;
+            let last_page_end = (end as usize).div_ceil(HOLE_BLOCK_SIZE) * HOLE_BLOCK_SIZE;
+            for page_start in (first_page..last_page_end).step_by(HOLE_BLOCK_SIZE) {
+                let page_end = page_start + HOLE_BLOCK_SIZE;
+                let overlap_start = std::cmp::max(page_start, start as usize);
+                let overlap_end = std::cmp::min(page_end, end as usize);
+                let src_slice =
+                    &raw_data[overlap_start - start as usize..overlap_end - start as usize];
+                if is_all_zero(src_slice) {
+                    assert!(
+                        actual[overlap_start..overlap_end].iter().all(|&b| b == 0xDD),
+                        "raw start={start}: zero block [{overlap_start}..{overlap_end}) was written"
+                    );
+                    skipped_4k_blocks += 1;
+                } else {
+                    assert_eq!(&actual[overlap_start..overlap_end], src_slice);
+                    written_4k_blocks += 1;
+                }
+            }
+            assert!(skipped_4k_blocks > 100, "expected many skipped 4K blocks for raw");
+            assert!(written_4k_blocks > 0, "expected written 4K blocks for raw");
+        }
+    }
+
+    #[test]
+    fn test_copy_partition_clears_stale_bytes_when_preserve_holes_false() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(tmp.path()).unwrap();
+        let (sparse_path, expected_sparse) = build_test_sparse_image(dir);
+
+        let start = 34 * 512u64;
+        let part_len = expected_sparse.len() as u64 + 8192;
+        let disk_path = dir.join("existing_sparse.raw");
+        {
+            let f = File::create(&disk_path).unwrap();
+            f.set_len(start + part_len + 4096).unwrap();
+            f.write_all_at(&vec![0xAAu8; part_len as usize + 4096], start).unwrap();
+        }
+        let mut disk = OpenOptions::new().read(true).write(true).open(&disk_path).unwrap();
+        copy_partition(&mut disk, start..start + part_len, &sparse_path, false).unwrap();
+
+        let mut got = vec![0u8; expected_sparse.len()];
+        disk.read_exact_at(&mut got, start).unwrap();
+        assert_eq!(got, expected_sparse, "stale bytes remained after preserve_holes=false copy");
+        // Bytes past min(src_unsparsed_len, max_len) are outside the source length and untouched.
+        let mut tail = vec![0u8; 4096];
+        disk.read_exact_at(&mut tail, start + expected_sparse.len() as u64).unwrap();
+        assert_eq!(tail, vec![0xAAu8; 4096]);
+
+        // Also test a non-sparse zero-filled source against pre-filled stale bytes.
+        let zero_raw = dir.join("zero_raw.bin");
+        let zero_len = 600 * 1024usize;
+        std::fs::write(&zero_raw, vec![0u8; zero_len]).unwrap();
+        let raw_disk_path = dir.join("existing_raw.raw");
+        {
+            let f = File::create(&raw_disk_path).unwrap();
+            f.set_len(start + zero_len as u64 + 4096).unwrap();
+            f.write_all_at(&vec![0x55u8; zero_len + 4096], start).unwrap();
+        }
+        let mut raw_disk = OpenOptions::new().read(true).write(true).open(&raw_disk_path).unwrap();
+        copy_partition(&mut raw_disk, start..start + zero_len as u64, &zero_raw, false).unwrap();
+        let mut got_zeros = vec![0xFFu8; zero_len];
+        raw_disk.read_exact_at(&mut got_zeros, start).unwrap();
+        assert_eq!(got_zeros, vec![0u8; zero_len], "stale bytes remained in raw copy");
+    }
+
+    #[test]
+    fn test_copy_partition_truncated_sparse_raw_chunk_returns_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(tmp.path()).unwrap();
+
+        let raw_len = 8192usize;
+        let raw_bytes = vec![0xABu8; raw_len];
+        let chunks = vec![
+            sparse::Chunk::DontCare { start: 0, size: 4096 },
+            sparse::Chunk::Raw { start: 0, size: raw_len as u64 },
+        ];
+        let unsparsed_len = 4096 + raw_len as u64;
+
+        let sparse_path = dir.join("truncated.sparse.blk");
+        {
+            let mut sparse_out = File::create(&sparse_path).unwrap();
+            sparse::SparseFileWriter::new(chunks)
+                .write(&mut std::io::Cursor::new(&raw_bytes), &mut sparse_out)
+                .unwrap();
+            sparse_out.flush().unwrap();
+            let full_len = sparse_out.metadata().unwrap().len();
+            // Trim 1 KiB off the trailing Chunk::Raw payload while keeping all sparse
+            // and chunk headers intact so SparseReader::new still succeeds via seek.
+            sparse_out.set_len(full_len - 1024).unwrap();
+            sparse_out.sync_all().unwrap();
+        }
+
+        assert!(
+            sparse::reader::SparseReader::new(File::open(&sparse_path).unwrap()).is_ok(),
+            "header and chunk headers should remain intact for SparseReader::new"
+        );
+
+        for preserve_holes in [true, false] {
+            let disk_path = dir.join(format!("disk_{preserve_holes}.raw"));
+            let mut disk = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .create(true)
+                .open(&disk_path)
+                .unwrap();
+            disk.set_len(unsparsed_len).unwrap();
+
+            let err = copy_partition(&mut disk, 0..unsparsed_len, &sparse_path, preserve_holes)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("unexpected EOF reading sparse raw chunk"),
+                "preserve_holes={preserve_holes}: unexpected error {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_run_resize_vs_no_resize_fxfs_sparse_holes_and_stale_zero_overwrite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(tmp.path()).unwrap();
+        let supports_sparse = fs_supports_sparse_holes(dir);
+        let test_data_dir = test_data_dir();
+
+        let (fxfs_sparse_path, expected_fxfs) = build_test_sparse_image(dir);
+        let bootloader = dir.join("bootloader.efi");
+        let zircon_a = dir.join("zircon_a.zbi");
+        let vbmeta_a = dir.join("vbmeta_a.vbmeta");
+        std::fs::write(&bootloader, vec![0x11u8; 4096]).unwrap();
+        // Give zircon_a leading data and a trailing 1 MiB zero block.
+        let mut zbi_bytes = vec![0u8; 1024 * 1024 + 4096];
+        zbi_bytes[..4096].fill(0x22);
+        std::fs::write(&zircon_a, &zbi_bytes).unwrap();
+        std::fs::write(&vbmeta_a, vec![0x33u8; 4096]).unwrap();
+
+        const IMAGE_SIZE: u64 = 64 * 1024 * 1024;
+        const EFI_SIZE: u64 = 40_000_000;
+        const ABR_SIZE: u64 = 2 * 1024 * 1024;
+        let resized_path = dir.join("resized_fxfs.raw");
+        run(TopLevel::from_args(
+            &["make-fuchsia-vol"],
+            &[
+                resized_path.as_str(),
+                "--no-dup-abr",
+                "--use-fxfs",
+                "--fxfs",
+                fxfs_sparse_path.as_str(),
+                "--efi-size",
+                &EFI_SIZE.to_string(),
+                "--abr-size",
+                &ABR_SIZE.to_string(),
+                "--resize",
+                &IMAGE_SIZE.to_string(),
+                "--seed",
+                "test_sparse_holes_run",
+                "--bootloader",
+                bootloader.as_str(),
+                "--zircon-a",
+                zircon_a.as_str(),
+                "--vbmeta-a",
+                vbmeta_a.as_str(),
+                "--mkfs-msdosfs",
+                test_data_dir.join("mkfs-msdosfs").as_str(),
+            ],
+        )
+        .unwrap())
+        .expect("run with --resize failed");
+
+        let gpt_disk = read_disk(&resized_path).unwrap();
+        let lbs = *gpt_disk.logical_block_size();
+        let fxfs_part = gpt_disk.partitions().values().find(|p| p.name == "fvm").unwrap();
+        let fxfs_start = fxfs_part.bytes_start(lbs).unwrap();
+        let fxfs_len = fxfs_part.bytes_len(lbs).unwrap();
+        assert!(fxfs_len >= expected_fxfs.len() as u64);
+
+        let resized_file = File::open(&resized_path).unwrap();
+        let mut actual_fxfs = vec![0u8; expected_fxfs.len()];
+        resized_file.read_exact_at(&mut actual_fxfs, fxfs_start).unwrap();
+        assert_eq!(actual_fxfs, expected_fxfs);
+
+        // Pre-fill an existing 64 MiB image with stale 0x55 bytes and run without `--resize`.
+        let existing_path = dir.join("existing_fxfs.raw");
+        {
+            let f = File::create(&existing_path).unwrap();
+            f.set_len(IMAGE_SIZE).unwrap();
+            f.write_all_at(&vec![0x55u8; expected_fxfs.len()], fxfs_start).unwrap();
+        }
+        run(TopLevel::from_args(
+            &["make-fuchsia-vol"],
+            &[
+                existing_path.as_str(),
+                "--no-dup-abr",
+                "--use-fxfs",
+                "--fxfs",
+                fxfs_sparse_path.as_str(),
+                "--efi-size",
+                &EFI_SIZE.to_string(),
+                "--abr-size",
+                &ABR_SIZE.to_string(),
+                "--seed",
+                "test_sparse_holes_run",
+                "--bootloader",
+                bootloader.as_str(),
+                "--zircon-a",
+                zircon_a.as_str(),
+                "--vbmeta-a",
+                vbmeta_a.as_str(),
+                "--mkfs-msdosfs",
+                test_data_dir.join("mkfs-msdosfs").as_str(),
+            ],
+        )
+        .unwrap())
+        .expect("run without --resize failed");
+
+        let existing_file = File::open(&existing_path).unwrap();
+        let mut existing_fxfs = vec![0xFFu8; expected_fxfs.len()];
+        existing_file.read_exact_at(&mut existing_fxfs, fxfs_start).unwrap();
+        assert_eq!(
+            existing_fxfs, expected_fxfs,
+            "run without --resize must overwrite stale bytes with zeros across sparse holes"
+        );
+
+        if supports_sparse {
+            resized_file.sync_all().unwrap();
+            existing_file.sync_all().unwrap();
+            let resized_alloc = resized_file.metadata().unwrap().blocks() * 512;
+            let existing_alloc = existing_file.metadata().unwrap().blocks() * 512;
+            assert!(
+                resized_alloc < existing_alloc / 2,
+                "expected --resize output to preserve sparse holes (resized_alloc={resized_alloc}, existing_alloc={existing_alloc})"
+            );
         }
     }
 }
