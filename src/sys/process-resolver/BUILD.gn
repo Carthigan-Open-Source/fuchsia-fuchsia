@@ -60,8 +60,10 @@ rustc_binary("bin") {
     "//sdk/fidl/fuchsia.pkg:fuchsia.pkg_rust",
     "//sdk/fidl/fuchsia.process:fuchsia.process_rust",
     "//sdk/rust/zx",
+    "//src/lib/detect-stall",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia",
+    "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
     "//src/lib/fuchsia-fs",
     "//src/lib/fuchsia-url",
@@ -90,21 +92,23 @@ if (is_fuchsia) {
     ]
     edition = "2024"
     deps = [
-             "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
-             "//sdk/fidl/fuchsia.ldsvc:fuchsia.ldsvc_rust",
-             "//sdk/fidl/fuchsia.pkg:fuchsia.pkg_rust",
-             "//sdk/fidl/fuchsia.process:fuchsia.process_rust",
-             "//sdk/rust/zx",
-             "//src/lib/fidl/rust/fidl",
-             "//src/lib/fuchsia",
-             "//src/lib/fuchsia-component",
-             "//src/lib/fuchsia-fs",
-             "//src/lib/fuchsia-url",
-             "//src/sys/lib/library_loader",
-             "//third_party/rust_crates:anyhow",
-             "//third_party/rust_crates:futures",
-             "//third_party/rust_crates:log",
-           ] + [ "//src/lib/fuchsia-async" ]
+      "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+      "//sdk/fidl/fuchsia.ldsvc:fuchsia.ldsvc_rust",
+      "//sdk/fidl/fuchsia.pkg:fuchsia.pkg_rust",
+      "//sdk/fidl/fuchsia.process:fuchsia.process_rust",
+      "//sdk/rust/zx",
+      "//src/lib/detect-stall",
+      "//src/lib/fidl/rust/fidl",
+      "//src/lib/fuchsia",
+      "//src/lib/fuchsia-async",
+      "//src/lib/fuchsia-component",
+      "//src/lib/fuchsia-fs",
+      "//src/lib/fuchsia-url",
+      "//src/sys/lib/library_loader",
+      "//third_party/rust_crates:anyhow",
+      "//third_party/rust_crates:futures",
+      "//third_party/rust_crates:log",
+    ]
     source_root = "src/main.rs"
     configs += [ "//build/config/rust:bootfs" ]
   }

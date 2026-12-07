@@ -5,20 +5,28 @@
 use crate::resolve::get_binary_and_loader_from_pkg_dir;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_pkg as fpkg;
-use fidl_fuchsia_process::{ResolverRequest, ResolverRequestStream};
-use fuchsia_component::client::connect_to_protocol_at_path;
+use fidl_fuchsia_process::{ResolverMarker, ResolverRequest, ResolverRequestStream};
+use fuchsia_async as fasync;
+use fuchsia_component::client::{connect_channel_to_protocol_at, connect_to_protocol_at_path};
 use fuchsia_url::fuchsia_pkg::AbsoluteComponentUrl;
 use futures::prelude::*;
 use log::warn;
 
-pub async fn serve(stream: ResolverRequestStream) {
+pub async fn serve(
+    stream: ResolverRequestStream,
+    idle_timeout: fasync::MonotonicDuration,
+    active_guard: fasync::scope::ScopeActiveGuard,
+) {
     let boot_resolver = connect_to_protocol_at_path::<fpkg::PackageResolverMarker>(
         "/svc/fuchsia.pkg.PackageResolver-boot",
     )
     .expect("Could not connect to fuchsia.pkg.PackageResolver-boot");
 
-    serve_stream(stream, boot_resolver, || {
-        match connect_to_protocol_at_path::<fpkg::PackageResolverMarker>(
+    let (stream, unbind_if_stalled) = detect_stall::until_stalled(stream, idle_timeout);
+    serve_stream(
+        stream,
+        boot_resolver,
+        || match connect_to_protocol_at_path::<fpkg::PackageResolverMarker>(
             "/svc/fuchsia.pkg.PackageResolver-pkg",
         ) {
             Ok(proxy) => Some(proxy),
@@ -26,24 +34,32 @@ pub async fn serve(stream: ResolverRequestStream) {
                 warn!("Could not connect to fuchsia.pkg.PackageResolver-pkg: {err:#}");
                 None
             }
-        }
-    })
+        },
+        Some(&active_guard),
+    )
     .await;
+    if let Ok(Some(server_end)) = unbind_if_stalled.await {
+        if let Err(err) = connect_channel_to_protocol_at::<ResolverMarker>(server_end, "/escrow") {
+            warn!("Failed to escrow fuchsia.process.Resolver: {err:#}");
+        }
+    }
 }
 
 async fn serve_stream(
-    mut stream: ResolverRequestStream,
+    stream: impl Stream<Item = Result<ResolverRequest, fidl::Error>>,
     boot_resolver: fpkg::PackageResolverProxy,
     mut connect_pkg_resolver: impl FnMut() -> Option<fpkg::PackageResolverProxy>,
+    active_guard: Option<&fasync::scope::ScopeActiveGuard>,
 ) {
     let mut pkg_resolver: Option<Option<fpkg::PackageResolverProxy>> = None;
+    let mut stream = std::pin::pin!(stream);
 
     while let Some(Ok(request)) = stream.next().await {
         match request {
             ResolverRequest::Resolve { name, responder } => {
                 let get_pkg_resolver =
                     || pkg_resolver.get_or_insert_with(&mut connect_pkg_resolver).clone();
-                match resolve(&boot_resolver, get_pkg_resolver, &name).await {
+                match resolve(&boot_resolver, get_pkg_resolver, &name, active_guard).await {
                     Ok((vmo, ldsvc)) => {
                         let _ = responder.send(zx::sys::ZX_OK, Some(vmo), ldsvc);
                     }
@@ -60,6 +76,7 @@ async fn resolve(
     boot_resolver: &fpkg::PackageResolverProxy,
     connect_pkg_resolver: impl FnOnce() -> Option<fpkg::PackageResolverProxy>,
     url: &str,
+    active_guard: Option<&fasync::scope::ScopeActiveGuard>,
 ) -> Result<
     (fidl::Vmo, Option<fidl::endpoints::ClientEnd<fidl_fuchsia_ldsvc::LoaderMarker>>),
     zx::Status,
@@ -122,7 +139,7 @@ async fn resolve(
             }
         })?;
 
-    get_binary_and_loader_from_pkg_dir(&pkg_dir, &bin_path, &pkg_url).await
+    get_binary_and_loader_from_pkg_dir(&pkg_dir, &bin_path, &pkg_url, active_guard).await
 }
 
 #[cfg(test)]
@@ -257,6 +274,7 @@ mod tests {
             &boot_pkg_resolver,
             || Some(pkg_resolver),
             "fuchsia-pkg://fuchsia.com/foo#bin/process_resolver_bin_test",
+            None,
         )
         .await
         .unwrap();
@@ -278,6 +296,7 @@ mod tests {
             &boot_pkg_resolver,
             || Some(pkg_resolver),
             " fuchsia-pkg://fuchsia.com/foo#bin/process_resolver_bin_test \r",
+            None,
         )
         .await
         .unwrap();
@@ -294,6 +313,7 @@ mod tests {
             &boot_pkg_resolver,
             || panic!("pkg_resolver should not be connected"),
             "fuchsia-boot:///foo#bin/process_resolver_bin_test",
+            None,
         )
         .await
         .unwrap();
@@ -312,6 +332,7 @@ mod tests {
             &boot_pkg_resolver,
             || panic!("pkg_resolver should not be connected"),
             "fuchsia-boot:///foo#bin/process_resolver_bin_test",
+            None,
         )
         .await
         .unwrap();
@@ -321,6 +342,7 @@ mod tests {
             &boot_pkg_resolver,
             || None,
             "fuchsia-boot:///foo#bin/process_resolver_bin_test",
+            None,
         )
         .await
         .unwrap();
@@ -333,9 +355,10 @@ mod tests {
         let boot_pkg_resolver = uncalled_pkg_resolver(&scope);
 
         // `pkg_resolver` is `None` (failed to connect).
-        let status = resolve(&boot_pkg_resolver, || None, "fuchsia-pkg://fuchsia.com/foo#bin/bar")
-            .await
-            .unwrap_err();
+        let status =
+            resolve(&boot_pkg_resolver, || None, "fuchsia-pkg://fuchsia.com/foo#bin/bar", None)
+                .await
+                .unwrap_err();
         assert_eq!(status, zx::Status::NOT_FOUND);
 
         // `pkg_resolver` closed with `ZX_ERR_NOT_FOUND` epitaph (routed `from: "void"`).
@@ -346,6 +369,7 @@ mod tests {
             &boot_pkg_resolver,
             || Some(void_pkg_resolver.clone()),
             "fuchsia-pkg://fuchsia.com/foo#bin/bar",
+            None,
         )
         .await
         .unwrap_err();
@@ -356,6 +380,7 @@ mod tests {
             &boot_pkg_resolver,
             || Some(void_pkg_resolver),
             "fuchsia-pkg://fuchsia.com/foo#bin/bar",
+            None,
         )
         .await
         .unwrap_err();
@@ -369,6 +394,7 @@ mod tests {
             &boot_pkg_resolver,
             || Some(peer_closed_pkg_resolver),
             "fuchsia-pkg://fuchsia.com/foo#bin/bar",
+            None,
         )
         .await
         .unwrap_err();
@@ -386,10 +412,15 @@ mod tests {
         let (resolver_proxy, stream) = fidl::endpoints::create_proxy_and_stream::<ResolverMarker>();
         let connect_count_clone = Arc::clone(&connect_count);
         scope.spawn(async move {
-            serve_stream(stream, boot_pkg_resolver, move || {
-                connect_count_clone.fetch_add(1, Ordering::SeqCst);
-                Some(pkg_resolver.clone())
-            })
+            serve_stream(
+                stream,
+                boot_pkg_resolver,
+                move || {
+                    connect_count_clone.fetch_add(1, Ordering::SeqCst);
+                    Some(pkg_resolver.clone())
+                },
+                None,
+            )
             .await;
         });
 
@@ -421,6 +452,57 @@ mod tests {
     }
 
     #[fuchsia::test]
+    async fn serve_stream_keeps_active_guard_until_loader_closes() {
+        let helper_scope = fasync::Scope::new();
+        let boot_pkg_resolver =
+            serve_multi_request_pkg_resolver(&helper_scope, "fuchsia-boot:///foo");
+
+        let service_scope = fasync::Scope::new();
+        let active_guard = service_scope.active_guard().expect("active_guard");
+        let (resolver_proxy, stream) = fidl::endpoints::create_proxy_and_stream::<ResolverMarker>();
+        let serve_task = helper_scope.compute(async move {
+            serve_stream(
+                stream,
+                boot_pkg_resolver,
+                || panic!("pkg_resolver should not be connected"),
+                Some(&active_guard),
+            )
+            .await;
+        });
+
+        let (status, vmo, ldsvc) = resolver_proxy
+            .resolve("fuchsia-boot:///foo#bin/process_resolver_bin_test")
+            .await
+            .unwrap();
+        assert_eq!(status, zx::sys::ZX_OK);
+        assert!(vmo.unwrap().get_content_size().unwrap() > 0);
+        let ldsvc = ldsvc.expect("expected Loader client end").into_proxy();
+
+        // Simulate `fdio_spawn` closing `fuchsia.process.Resolver` immediately after `Resolve`.
+        drop(resolver_proxy);
+        serve_task.await;
+
+        // Even after `serve_stream` returns, `service_scope` must remain active while `ldsvc` (or
+        // any cloned `Loader` connection) stays open.
+        assert!(service_scope.on_no_tasks_and_guards().now_or_never().is_none());
+
+        let (cloned_loader, cloned_server) =
+            fidl::endpoints::create_proxy::<fidl_fuchsia_ldsvc::LoaderMarker>();
+        assert_eq!(ldsvc.clone(cloned_server).await.unwrap(), zx::sys::ZX_OK);
+        drop(ldsvc);
+        assert!(service_scope.on_no_tasks_and_guards().now_or_never().is_none());
+
+        // Requests on the cloned loader continue to be served cleanly.
+        let (load_status, _) = cloned_loader.load_object("nonexistent.so").await.unwrap();
+        assert_eq!(load_status, zx::sys::ZX_ERR_NOT_FOUND);
+        assert!(service_scope.on_no_tasks_and_guards().now_or_never().is_none());
+
+        // Dropping the last `Loader` client releases the guard and finishes the loader task.
+        drop(cloned_loader);
+        service_scope.on_no_tasks_and_guards().await;
+    }
+
+    #[fuchsia::test]
     async fn malformed_url() {
         let scope = fasync::Scope::new();
         let boot_pkg_resolver = uncalled_pkg_resolver(&scope);
@@ -428,14 +510,19 @@ mod tests {
             &boot_pkg_resolver,
             || panic!("pkg_resolver should not be connected"),
             "fuchsia-pkg://fuchsia.com/foo",
+            None,
         )
         .await
         .unwrap_err();
         assert_eq!(status, zx::Status::INTERNAL);
-        let status =
-            resolve(&boot_pkg_resolver, || panic!("pkg_resolver should not be connected"), "abcd")
-                .await
-                .unwrap_err();
+        let status = resolve(
+            &boot_pkg_resolver,
+            || panic!("pkg_resolver should not be connected"),
+            "abcd",
+            None,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(status, zx::Status::INTERNAL);
     }
 
@@ -448,6 +535,7 @@ mod tests {
             &boot_pkg_resolver,
             || Some(pkg_resolver),
             "fuchsia-pkg://fuchsia.com/foo#bin/bar",
+            None,
         )
         .await
         .unwrap_err();
@@ -463,6 +551,7 @@ mod tests {
             &boot_pkg_resolver,
             || Some(pkg_resolver),
             "fuchsia-pkg://fuchsia.com/foo#bin/bar",
+            None,
         )
         .await
         .unwrap_err();
@@ -478,6 +567,7 @@ mod tests {
             &boot_pkg_resolver,
             || Some(pkg_resolver),
             "fuchsia-pkg://fuchsia.com/foo#bin/does_not_exist",
+            None,
         )
         .await
         .unwrap_err();

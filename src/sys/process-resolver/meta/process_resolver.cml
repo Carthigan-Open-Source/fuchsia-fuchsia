@@ -6,15 +6,24 @@
     program: {
         runner: "elf",
         binary: "bin/process_resolver",
+        lifecycle: { stop_event: "notify" },
     },
     capabilities: [
-        { protocol: "fuchsia.process.Resolver" },
+        {
+            protocol: "fuchsia.process.Resolver",
+            delivery: "on_readable",
+        },
     ],
     use: [
         { protocol: "fuchsia.pkg.PackageResolver-boot" },
         {
             protocol: "fuchsia.pkg.PackageResolver-pkg",
             availability: "optional",
+        },
+        {
+            protocol: "fuchsia.process.Resolver",
+            from: "self",
+            path: "/escrow/fuchsia.process.Resolver",
         },
     ],
     expose: [

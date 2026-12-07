@@ -30,6 +30,7 @@ rustc_library(
         "//src/sys/component_manager/tests/stop_with_escrow:__pkg__",
         "//src/sys/pkg/bin/null-update-checker:__pkg__",
         "//src/sys/pkg/bin/system-update-committer:__pkg__",
+        "//src/sys/process-resolver:__pkg__",
     ],
     with_unit_tests = True,
     deps = [

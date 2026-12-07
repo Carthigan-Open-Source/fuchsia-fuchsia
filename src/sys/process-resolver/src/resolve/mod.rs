@@ -2,8 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use fidl_fuchsia_io as fio;
+use fidl_fuchsia_ldsvc as fldsvc;
+use fuchsia_async as fasync;
 use log::warn;
-use {fidl_fuchsia_io as fio, fidl_fuchsia_ldsvc as fldsvc};
 
 mod serve;
 pub use serve::serve;
@@ -12,6 +14,7 @@ pub async fn get_binary_and_loader_from_pkg_dir(
     pkg_dir: &fio::DirectoryProxy,
     bin_path: &str,
     pkg_url: &str,
+    active_guard: Option<&fasync::scope::ScopeActiveGuard>,
 ) -> Result<
     (fidl::Vmo, Option<fidl::endpoints::ClientEnd<fidl_fuchsia_ldsvc::LoaderMarker>>),
     zx::Status,
@@ -51,7 +54,16 @@ pub async fn get_binary_and_loader_from_pkg_dir(
         Ok(lib_dir) => {
             let (ldsvc, server_end) = fidl::endpoints::create_endpoints::<fldsvc::LoaderMarker>();
             let server_end = server_end.into_channel();
-            library_loader::start(lib_dir, server_end);
+            match active_guard {
+                Some(guard) => {
+                    let owned_guard = guard.clone();
+                    guard.as_handle().spawn(async move {
+                        let _guard = owned_guard;
+                        library_loader::serve(lib_dir, server_end).await;
+                    });
+                }
+                None => library_loader::start(lib_dir, server_end),
+            }
             Some(ldsvc)
         }
         Err(e) => {

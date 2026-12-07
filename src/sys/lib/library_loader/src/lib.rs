@@ -46,9 +46,38 @@ pub fn start(lib_proxy: fio::DirectoryProxy, chan: zx::Channel) {
 /// Each library directory must have been opened with at minimum OPEN_RIGHT_READABLE and
 /// OPEN_RIGHT_EXECUTABLE rights.
 pub fn start_with_multiple_dirs(lib_dirs: Vec<fio::DirectoryProxy>, chan: zx::Channel) {
-    fasync::Scope::global().spawn(async move {
+    fasync::Scope::global().spawn(serve_with_multiple_dirs(lib_dirs, chan));
+}
+
+/// Exposes the `fuchsia.ldsvc.Loader` service over `chan`, returning a future that completes once
+/// `chan`, any cloned `Loader` channels, and all in-flight `LoadObject` requests have finished.
+///
+/// `lib_proxy` must have been opened with at minimum OPEN_RIGHT_READABLE and OPEN_RIGHT_EXECUTABLE
+/// rights.
+pub async fn serve(lib_proxy: fio::DirectoryProxy, chan: zx::Channel) {
+    serve_with_multiple_dirs(vec![lib_proxy], chan).await;
+}
+
+/// Exposes the `fuchsia.ldsvc.Loader` service over `chan` backed by `lib_dirs`, returning a future
+/// that completes once `chan`, any cloned `Loader` channels, and all in-flight `LoadObject`
+/// requests have finished.
+///
+/// Each library directory must have been opened with at minimum OPEN_RIGHT_READABLE and
+/// OPEN_RIGHT_EXECUTABLE rights.
+pub async fn serve_with_multiple_dirs(lib_dirs: Vec<fio::DirectoryProxy>, chan: zx::Channel) {
+    let scope = fasync::Scope::new();
+    spawn_loader_on_scope(lib_dirs, chan, scope.to_handle());
+    scope.join().await;
+}
+
+fn spawn_loader_on_scope(
+    lib_dirs: Vec<fio::DirectoryProxy>,
+    chan: zx::Channel,
+    scope: fasync::ScopeHandle,
+) {
+    let scope_clone = scope.clone();
+    scope.spawn(async move {
         let mut search_dirs = Arc::new(lib_dirs.clone());
-        let scope = fasync::Scope::new();
         let res: Result<(), Error> = async {
             // Wait for requests
             let mut stream = LoaderRequestStream::from_channel(fasync::Channel::from_channel(chan));
@@ -59,7 +88,7 @@ pub fn start_with_multiple_dirs(lib_dirs: Vec<fio::DirectoryProxy>, chan: zx::Ch
                     }
                     LoaderRequest::LoadObject { object_name, responder } => {
                         let search_dirs = Arc::clone(&search_dirs);
-                        scope.spawn(async move {
+                        scope_clone.spawn(async move {
                             let send_res = match load_object(&search_dirs, &object_name).await {
                                 Ok(vmo) => responder.send(zx::sys::ZX_OK, Some(vmo)),
                                 Err(e) => {
@@ -87,7 +116,11 @@ pub fn start_with_multiple_dirs(lib_dirs: Vec<fio::DirectoryProxy>, chan: zx::Ch
                         }
                     }
                     LoaderRequest::Clone { loader, responder } => {
-                        start_with_multiple_dirs(lib_dirs.clone(), loader.into_channel());
+                        spawn_loader_on_scope(
+                            lib_dirs.clone(),
+                            loader.into_channel(),
+                            scope_clone.clone(),
+                        );
                         responder.send(zx::sys::ZX_OK)?;
                     }
                 }
@@ -95,7 +128,6 @@ pub fn start_with_multiple_dirs(lib_dirs: Vec<fio::DirectoryProxy>, chan: zx::Ch
             Ok(())
         }
         .await;
-        scope.join().await;
         if let Err(e) = res {
             warn!("couldn't run library loader service: {}", e);
         }
@@ -406,6 +438,30 @@ mod tests {
         serve_vmo(slow_obj, b"slow").await;
         assert_loaded(slow_fut.await?, b"slow");
 
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn serve_waits_for_cloned_loaders() -> Result<(), Error> {
+        let pkg_lib = fuchsia_fs::directory::open_in_namespace(
+            "/pkg/lib/config_test/",
+            fuchsia_fs::PERM_READABLE | fuchsia_fs::PERM_EXECUTABLE,
+        )?;
+        let (loader_proxy, loader_service) = fidl::endpoints::create_proxy::<LoaderMarker>();
+        let mut serve_task = fasync::Task::local(serve(pkg_lib, loader_service.into_channel()));
+
+        let (cloned_proxy, cloned_server) = fidl::endpoints::create_proxy::<LoaderMarker>();
+        assert_eq!(loader_proxy.clone(cloned_server).await?, zx::sys::ZX_OK);
+
+        // Dropping the initial `Loader` channel must not finish `serve` while the clone is open.
+        drop(loader_proxy);
+        assert!((&mut serve_task).now_or_never().is_none());
+
+        assert_loaded(cloned_proxy.load_object("foo").await?, b"hippos");
+        assert!((&mut serve_task).now_or_never().is_none());
+
+        drop(cloned_proxy);
+        serve_task.await;
         Ok(())
     }
 }

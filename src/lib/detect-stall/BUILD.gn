@@ -53,6 +53,7 @@ rustc_library("detect-stall") {
     "//src/sys/component_manager/tests/stop_with_escrow:*",
     "//src/sys/pkg/bin/null-update-checker:*",
     "//src/sys/pkg/bin/system-update-committer:*",
+    "//src/sys/process-resolver:*",
   ]
   with_unit_tests = true
   deps = [
