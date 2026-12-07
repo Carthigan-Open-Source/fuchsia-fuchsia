@@ -10,7 +10,9 @@ import("//src/lib/icu/tools/static_icu_data.gni")
 # The resulting file is ASCII-encoded and contains a single unquoted string
 # without any line breaks. It is written to
 # `out/default/gen/src/lib/icu/tzdata/revision.txt`.
+# LINT.IfChange
 static_icu_data("revision") {
   command = "tz-version"
   output = "${target_gen_dir}/revision.txt"
 }
+# LINT.ThenChange(BUILD.bazel)

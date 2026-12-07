@@ -35,6 +35,7 @@ cc_binary_host_tool(
     # TODO(https://fxbug.dev/42136089): delete the below and fix compiler warnings
     copts = ["-Wno-conversion"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//build/bazel/rules/icu:__pkg__"],
     deps = [
         ":icu_headers",
         "//src/lib/files",

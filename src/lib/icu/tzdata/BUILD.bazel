@@ -1,0 +1,21 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/icu:static_icu_data.bzl", "static_icu_data")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Generates a text file containing the revision ID (e.g. "2019c") of the time
+# zone resource files.
+# LINT.IfChange
+static_icu_data(
+    name = "revision",
+    command = "tz-version",
+    output = "revision.txt",
+    visibility = [
+        "//build/bazel/rules/icu:__subpackages__",
+        "//bundles/assembly:__pkg__",
+    ],
+)
+# LINT.ThenChange(BUILD.gn)

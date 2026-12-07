@@ -25,6 +25,7 @@ load("//build/bazel/rules/icu:icu_rustc_binary.bzl", "icu_rustc_binary")
 load("//build/bazel/rules/icu:icu_rustc_library.bzl", "icu_rustc_library")
 load("//build/bazel/rules/icu:icu_rustc_staticlib.bzl", "icu_rustc_staticlib")
 load("//build/bazel/rules/icu:icu_source_set.bzl", "icu_source_set")
+load("//build/bazel/rules/icu:icu_tzdata_resource.bzl", "icu_tzdata_resource")
 load("//build/bazel/rules/icu:third_party_icu_headers.bzl", "third_party_icu_headers")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load(
@@ -299,6 +300,42 @@ icu_packaged_binary_info_test(
     for _flavor in icu_flavors
 ]
 
+icu_tzdata_resource(
+    name = "test_icu_tzdata_resource",
+    testonly = True,
+)
+
+icu_resource_info_test(
+    name = "icu_tzdata_resource_info_test",
+    expected_dests = [
+        "data/FUCHSIA_IN_TREE_TEST",
+        "data/tzdata/icu/44/le/metaZones.res",
+        "data/tzdata/icu/44/le/revision.txt",
+        "data/tzdata/icu/44/le/timezoneTypes.res",
+        "data/tzdata/icu/44/le/zoneinfo64.res",
+        "data/tzdata/icu/revision.txt",
+        "data/tzdata/revision.txt",
+    ],
+    target_under_test = ":test_icu_tzdata_resource",
+)
+
+icu_tzdata_resource(
+    name = "test_icu_tzdata_resource_default",
+)
+
+icu_resource_info_test(
+    name = "icu_tzdata_resource_for_tzdata_provider_info_test",
+    expected_dests = [
+        "data/tzdata/icu/44/le/metaZones.res",
+        "data/tzdata/icu/44/le/revision.txt",
+        "data/tzdata/icu/44/le/timezoneTypes.res",
+        "data/tzdata/icu/44/le/zoneinfo64.res",
+        "data/tzdata/icu/revision.txt",
+        "data/tzdata/revision.txt",
+    ],
+    target_under_test = ":test_icu_tzdata_resource_default_for_tzdata_provider",
+)
+
 test_suite(
     name = "analysis_tests",
     tests = [
@@ -308,6 +345,8 @@ test_suite(
         ":icu_header_default_analysis_test",
         ":icu_header_latest_analysis_test",
         ":icu_header_unflavored_analysis_test",
+        ":icu_tzdata_resource_for_tzdata_provider_info_test",
+        ":icu_tzdata_resource_info_test",
         ":icudtl_group_no_cc_info_test",
         ":lib_group_has_cc_info_test",
         ":renamed_cc_bin_latest_info_test",
@@ -327,6 +366,7 @@ filegroup(
         ":icu_rust_bin_unit_test",
         ":icu_rust_lib_test",
         ":test_icu_pkg",
+        "//src/lib/icu/tzdata:revision",
     ] + [
         ":%s" % icu_flavored_name("test_icu_pkg", _flavor)
         for _flavor in icu_flavors
