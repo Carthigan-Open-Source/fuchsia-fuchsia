@@ -1226,8 +1226,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compile_driver_new_bind_shorthands_and_neq() {
-        let temp_dir = std::env::temp_dir().join("test_temp_new_bind_shorthands_and_neq");
+    fn test_compile_driver_bind_rules_and_rejects_neq() {
+        let temp_dir = std::env::temp_dir().join("test_temp_bind_rules_and_rejects_neq");
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
 
@@ -1239,7 +1239,7 @@ mod tests {
                     name: "sdio-function-1",
                     primary: true,
                     bind: {
-                        protocol: { neq: "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
+                        protocol: "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
                         rules: {
                             "fuchsia.sdio.FUNCTION": 1,
                             "fuchsia.ID": "fuchsia.test.ID.PRIMARY",
@@ -1270,13 +1270,26 @@ mod tests {
         let bind_content = std::fs::read_to_string(&bind_path).unwrap();
         let expected = concat!(
             "primary parent \"sdio-function-1\" {\n",
-            "  fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;\n",
+            "  fuchsia.BIND_PROTOCOL == fuchsia.usb.BIND_PROTOCOL.INTERFACE;\n",
             "  fuchsia.Service == \"fuchsia.hardware.sdio.DriverService\";\n",
             "  fuchsia.ID == fuchsia.test.ID.PRIMARY;\n",
             "  fuchsia.sdio.FUNCTION == 1;\n",
             "}\n",
         );
         assert!(bind_content.contains(expected), "Expected:\n{expected}\n\nGot:\n{bind_content}");
+
+        // `{ neq: ... }` is rejected.
+        let neq_dml = r#"{
+            name: "sample_neq",
+            program: {
+                bind: {
+                    protocol: { neq: "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
+                },
+            },
+        }"#;
+        std::fs::write(&dml_path, neq_dml).unwrap();
+        let err = compile_driver(&args, "2026").unwrap_err().to_string();
+        assert!(err.contains("Invalid bind value type"), "Unexpected error: {err}");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

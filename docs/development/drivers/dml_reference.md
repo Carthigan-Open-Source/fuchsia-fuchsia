@@ -705,7 +705,7 @@ Supported trigger properties in `one_of` include:
 * `usb.vid`, `usb.pid`, `usb.class`
 * Custom `rules` keys without a first-class shorthand (e.g. `fuchsia.BIND_AUTOBIND`)
 
-When a `one_of` has at least two alternatives (no `!=`), every alternative constrains the exact same set of keys (each at most once) using only `==` / `accept`, all alternatives differ in exactly one key `K`, and every non-last alternative whose single-valued trigger is selected branches on `K` (rather than a shared key), `dmlc` folds the alternatives into a single `accept` list alongside the shared conditions instead of an `if`/`else` chain:
+When a `one_of` has at least two alternatives, every alternative constrains the exact same set of keys (each at most once) using only `==` / `accept`, all alternatives differ in exactly one key `K`, and every non-last alternative whose single-valued trigger is selected branches on `K` (rather than a shared key), `dmlc` folds the alternatives into a single `accept` list alongside the shared conditions instead of an `if`/`else` chain:
 
 ```json5
 bind: {
@@ -725,18 +725,16 @@ accept fuchsia.COMPATIBLE {
 }
 ```
 
-### 6.3 Inequality constraints and custom rules
+### 6.3 Custom rules
 
-To require that a property does *not* equal one or more values, specify `{ neq: <value> }` or `{ neq: [ <value1>, <value2>, ... ] }` on any first-class bind field (`protocol`, `compat`, `node_name`, `pci.*`, `usb.*`, `acpi.*`) or in `rules`. A non-empty list emits one `!=` constraint per value.
+Use `rules` to match bind properties that do not have a first-class shorthand. Each entry accepts a single value or an array (emitting `accept`).
 
 Note: `rules` is strictly for bind properties that do not have a first-class shorthand. `dmlc` rejects any key in `rules` that has a dedicated shorthand field (for example, `fuchsia.pci.VID` must use `pci: { vid: ... }` and `fuchsia.NAME` must use `node_name`).
 
 ```json5
 bind: {
-  protocol: { neq: "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
-  compat: { neq: [ "acme,legacy-a", "acme,legacy-b" ] },
   rules: {
-    "fuchsia.BIND_AUTOBIND": { neq: 0 }
+    "fuchsia.BIND_AUTOBIND": 0
   }
 }
 ```
@@ -744,10 +742,7 @@ bind: {
 Generated bind rules:
 
 ```bind
-fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;
-fuchsia.COMPATIBLE != "acme,legacy-a";
-fuchsia.COMPATIBLE != "acme,legacy-b";
-fuchsia.BIND_AUTOBIND != 0;
+fuchsia.BIND_AUTOBIND == 0;
 ```
 
 ---

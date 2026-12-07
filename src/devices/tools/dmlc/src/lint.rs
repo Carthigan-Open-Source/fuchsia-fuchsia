@@ -156,7 +156,7 @@ enum ShorthandValueKind {
 impl ShorthandValueKind {
     fn accepts(self, val: &Value) -> bool {
         match self {
-            Self::RuleValue => !val.is_null(),
+            Self::RuleValue => !val.is_null() && !val.is_object(),
             Self::ScalarString => val.is_string(),
             Self::StringRuleValue => is_string_rule_value(val),
         }
@@ -167,14 +167,6 @@ fn is_string_rule_value(val: &Value) -> bool {
     match val {
         Value::String(_) => true,
         Value::Array(items) => items.iter().all(Value::is_string),
-        Value::Object(map) => {
-            map.len() == 1
-                && map.get("neq").is_some_and(|neq_val| match neq_val {
-                    Value::String(_) => true,
-                    Value::Array(items) => !items.is_empty() && items.iter().all(Value::is_string),
-                    _ => false,
-                })
-        }
         _ => false,
     }
 }
@@ -1513,15 +1505,6 @@ impl<'a> Linter<'a> {
                 }
                 emitted
             }
-            Value::Object(map) => {
-                if let Some(neq_val) = map.get("neq") {
-                    let mut neq_path = path.to_vec();
-                    neq_path.push(PathSeg::Key("neq".into()));
-                    self.check_legacy_platform_bind_protocol_value(neq_val, &neq_path, has_compat)
-                } else {
-                    false
-                }
-            }
             _ => false,
         }
     }
@@ -1777,12 +1760,10 @@ mod tests {
 
     #[test]
     fn test_shorthand_in_rules_skips_unrepresentable_and_populated() {
-        // `rules["fuchsia.Service"]` with array, `{ neq: ... }`, or non-string cannot use
+        // `rules["fuchsia.Service"]` with array or non-string cannot use
         // `service: ...` (`Option<String>`).
         for unrepresentable in [
             r#"{ name: "d", program: { bind: { rules: { "fuchsia.Service": ["fuchsia.a.Service", "fuchsia.b.Service"] } } } }"#,
-            r#"{ name: "d", program: { bind: { rules: { "fuchsia.Service": { neq: "fuchsia.a.Service" } } } } }"#,
-            r#"{ name: "d", program: { bind: { rules: { "fuchsia.Service": { neq: ["fuchsia.a.Service", "fuchsia.b.Service"] } } } } }"#,
             r#"{ name: "d", program: { bind: { rules: { "fuchsia.Service": 1 } } } }"#,
         ] {
             let findings = lint_str("meta/d.dml", unrepresentable);
@@ -1833,12 +1814,10 @@ mod tests {
 }"#;
         assert!(lint_str("meta/fake_driver.dml", fake_driver_pattern).is_empty());
 
-        // `compat:` accepts string, string array, and `{ neq: ... }` of strings, but not numbers.
+        // `compat:` accepts string and string array, but not numbers or objects.
         for representable_compat in [
             r#"{ name: "d", program: { bind: { rules: { "fuchsia.COMPATIBLE": "vendor,a" } } } }"#,
             r#"{ name: "d", program: { bind: { rules: { "fuchsia.COMPATIBLE": ["vendor,a", "vendor,b"] } } } }"#,
-            r#"{ name: "d", program: { bind: { rules: { "fuchsia.COMPATIBLE": { neq: "vendor,a" } } } } }"#,
-            r#"{ name: "d", program: { bind: { rules: { "fuchsia.COMPATIBLE": { neq: ["vendor,a", "vendor,b"] } } } } }"#,
         ] {
             let findings = lint_str("meta/d.dml", representable_compat);
             assert_eq!(
@@ -1850,7 +1829,6 @@ mod tests {
         for unrepresentable_compat in [
             r#"{ name: "d", program: { bind: { rules: { "fuchsia.COMPATIBLE": 1 } } } }"#,
             r#"{ name: "d", program: { bind: { rules: { "fuchsia.COMPATIBLE": [1, 2] } } } }"#,
-            r#"{ name: "d", program: { bind: { rules: { "fuchsia.COMPATIBLE": { neq: 1 } } } } }"#,
             r#"{ name: "d", program: { bind: { compat: "vendor,a", rules: { "fuchsia.COMPATIBLE": "vendor,b" } } } }"#,
         ] {
             let findings = lint_str("meta/d.dml", unrepresentable_compat);
@@ -1868,7 +1846,7 @@ mod tests {
         bind: {
             pci: { vid: "0x8086" },
             rules: {
-                "fuchsia.pci.VID": { neq: "0x1234" },
+                "fuchsia.pci.VID": "0x1234",
                 "fuchsia.pci.DID": "0x5678",
             },
         },
@@ -1887,7 +1865,7 @@ mod tests {
         bind: {
             usb: { vid: "0x18d1" },
             rules: {
-                "fuchsia.usb.VID": { neq: "0x1234" },
+                "fuchsia.usb.VID": "0x1234",
             },
         },
     },
@@ -2006,7 +1984,7 @@ mod tests {
         assert_eq!(hits.len(), 1, "Got: {findings:?}");
         assert!(hits[0].message.contains("fuchsia.hardware.platform.device.Service"));
 
-        // protocol (in bind), rules["fuchsia.BIND_PROTOCOL"], array, neq, and one_of.
+        // protocol (in bind), rules["fuchsia.BIND_PROTOCOL"], array, and one_of.
         let complex = r#"{
     name: "drv",
     use: [
@@ -2033,15 +2011,7 @@ mod tests {
                         ],
                     },
                     {
-                        protocol: { neq: "fuchsia.platform.BIND_PROTOCOL.DEVICE" },
-                    },
-                    {
-                        protocol: {
-                            neq: [
-                                "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
-                                "fuchsia.platform.BIND_PROTOCOL.MISC",
-                            ],
-                        },
+                        protocol: "fuchsia.platform.BIND_PROTOCOL.MISC",
                     },
                 ],
             },
@@ -2050,7 +2020,7 @@ mod tests {
 }"#;
         let findings = lint_str("meta/drv.dml", complex);
         let hits = find_by_rule(&findings, "legacy-platform-bind-protocol");
-        assert_eq!(hits.len(), 6, "Expected 6 findings, got: {hits:?}");
+        assert_eq!(hits.len(), 5, "Expected 5 findings, got: {hits:?}");
         assert!(hits.iter().all(|f| f.level == LintLevel::Error));
 
         // Non-platform protocols must NOT trigger legacy-platform-bind-protocol.
@@ -2096,16 +2066,6 @@ mod tests {
                     "fuchsia.usb.BIND_PROTOCOL.INTERFACE",
                     "fuchsia.platform.BIND_PROTOCOL.DEVICE",
                 ],
-            },
-        },
-    },
-}"#,
-            r#"{
-    name: "drv",
-    program: {
-        bind: {
-            rules: {
-                "fuchsia.BIND_PROTOCOL": { neq: "fuchsia.platform.BIND_PROTOCOL.DEVICE" },
             },
         },
     },

@@ -149,7 +149,7 @@
             ]
         },
         "RuleValue": {
-            "description": "A bind rule match expression: exact value, accept array, or inequality constraint (e.g. {'neq': 1}).",
+            "description": "A bind rule match expression: exact value or accept array.",
             "oneOf": [
                 {
                     "type": "string"
@@ -165,30 +165,6 @@
                     "items": {
                         "$ref": "#/definitions/PropertyValue"
                     }
-                },
-                {
-                    "type": "object",
-                    "properties": {
-                        "neq": {
-                            "description": "Inequality value to match (generates '<key> != <value>;'). A list generates one inequality per value.",
-                            "oneOf": [
-                                {
-                                    "$ref": "#/definitions/PropertyValue"
-                                },
-                                {
-                                    "type": "array",
-                                    "items": {
-                                        "$ref": "#/definitions/PropertyValue"
-                                    },
-                                    "minItems": 1
-                                }
-                            ]
-                        }
-                    },
-                    "required": [
-                        "neq"
-                    ],
-                    "additionalProperties": false
                 }
             ]
         },
@@ -271,7 +247,7 @@
             "properties": {
                 "protocol": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "fuchsia.BIND_PROTOCOL match expression (e.g. 'fuchsia.usb.BIND_PROTOCOL.INTERFACE', 1, an accept array, or {'neq': ...})."
+                    "description": "fuchsia.BIND_PROTOCOL match expression (e.g. 'fuchsia.usb.BIND_PROTOCOL.INTERFACE', 1, or an accept array)."
                 },
                 "service": {
                     "type": "string",
@@ -279,11 +255,11 @@
                 },
                 "compat": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "Devicetree/OpenFirmware compatible string (fuchsia.COMPATIBLE). Supports string, array for 'accept', or {'neq': ...}."
+                    "description": "Devicetree/OpenFirmware compatible string (fuchsia.COMPATIBLE). Supports string or array for 'accept'."
                 },
                 "node_name": {
                     "$ref": "#/definitions/RuleValue",
-                    "description": "Explicit node name rule (fuchsia.NAME). Supports string, array for 'accept', or {'neq': ...}."
+                    "description": "Explicit node name rule (fuchsia.NAME). Supports string or array for 'accept'."
                 },
                 "pci": {
                     "$ref": "#/definitions/PciBind"
@@ -304,7 +280,7 @@
                 },
                 "rules": {
                     "type": "object",
-                    "description": "Arbitrary bind rules matching property names to values, accept arrays, or inequality constraints. Only valid for properties without a first-class shorthand field; dmlc rejects shorthand properties in 'rules'.",
+                    "description": "Arbitrary bind rules matching property names to values or accept arrays. Only valid for properties without a first-class shorthand field; dmlc rejects shorthand properties in 'rules'.",
                     "additionalProperties": {
                         "$ref": "#/definitions/RuleValue"
                     }

@@ -98,7 +98,7 @@ fn format_bind_val(val: &Value) -> Result<String, anyhow::Error> {
 }
 
 fn is_single_bind_value(val: &Value) -> bool {
-    !val.is_array() && !val.is_object()
+    matches!(val, Value::String(_) | Value::Number(_) | Value::Bool(_))
 }
 
 fn format_quoted_string_val(val: &Value) -> Result<String, anyhow::Error> {
@@ -115,23 +115,20 @@ enum Cond {
     Eq { key: String, value: String },
     /// `accept key { v1, v2, ... }`. Emitted for any JSON array, even a 1-element one.
     Accept { key: String, values: Vec<String> },
-    /// `key != v;` once per value.
-    Neq { key: String, values: Vec<String> },
 }
 
 impl Cond {
     fn key(&self) -> &str {
         match self {
-            Cond::Eq { key, .. } | Cond::Accept { key, .. } | Cond::Neq { key, .. } => key,
+            Cond::Eq { key, .. } | Cond::Accept { key, .. } => key,
         }
     }
 
-    /// Values this condition admits, or `None` for `!=`.
-    fn admitted(&self) -> Option<Vec<&str>> {
+    /// Values this condition admits.
+    fn admitted(&self) -> Vec<&str> {
         match self {
-            Cond::Eq { value, .. } => Some(vec![value.as_str()]),
-            Cond::Accept { values, .. } => Some(values.iter().map(String::as_str).collect()),
-            Cond::Neq { .. } => None,
+            Cond::Eq { value, .. } => vec![value.as_str()],
+            Cond::Accept { values, .. } => values.iter().map(String::as_str).collect(),
         }
     }
 
@@ -144,11 +141,6 @@ impl Cond {
                     out.push_str(&format!("  {v},\n"));
                 }
                 out.push_str("}\n");
-            }
-            Cond::Neq { key, values } => {
-                for v in values {
-                    out.push_str(&format!("{key} != {v};\n"));
-                }
             }
         }
     }
@@ -173,32 +165,6 @@ where
                 values.push(format_val(v)?);
             }
             Ok(Cond::Accept { key: key.to_string(), values })
-        }
-        Value::Object(map) => {
-            if map.len() != 1 || !map.contains_key("neq") {
-                return Err(anyhow!(
-                    "Unsupported rule object operator for '{}': {:?} (expected 'neq')",
-                    key,
-                    map
-                ));
-            }
-            match map.get("neq") {
-                // A list of values emits one inequality per value.
-                Some(Value::Array(neq_vals)) => {
-                    if neq_vals.is_empty() {
-                        return Err(anyhow!("Empty 'neq' list for rule '{}'", key));
-                    }
-                    let mut values = Vec::with_capacity(neq_vals.len());
-                    for neq_val in neq_vals {
-                        values.push(format_val(neq_val)?);
-                    }
-                    Ok(Cond::Neq { key: key.to_string(), values })
-                }
-                Some(neq_val) => {
-                    Ok(Cond::Neq { key: key.to_string(), values: vec![format_val(neq_val)?] })
-                }
-                None => unreachable!(),
-            }
         }
         _ => Ok(Cond::Eq { key: key.to_string(), value: format_val(val)? }),
     }
@@ -336,9 +302,7 @@ fn try_fold_one_of(alternatives: &[DmlBind]) -> Result<Option<Vec<Cond>>, anyhow
     let mut arms = Vec::with_capacity(alternatives.len());
     for alt in alternatives {
         let conds = collect_bind_conds(alt, None)?;
-        // `!=` is never folded: it is not trivial anyway, and leaving it out keeps the change
-        // minimal.
-        if conds.is_empty() || conds.iter().any(|c| matches!(c, Cond::Neq { .. })) {
+        if conds.is_empty() {
             return Ok(None);
         }
         // Each key at most once per arm, so "K's value set in this arm" is well defined.
@@ -353,8 +317,7 @@ fn try_fold_one_of(alternatives: &[DmlBind]) -> Result<Option<Vec<Cond>>, anyhow
     let set_of = |arm: &[Cond], key: &str| -> std::collections::BTreeSet<String> {
         arm.iter()
             .find(|c| c.key() == key)
-            .and_then(Cond::admitted)
-            .map(|v| v.into_iter().map(str::to_string).collect())
+            .map(|c| c.admitted().into_iter().map(str::to_string).collect())
             .unwrap_or_default()
     };
     // Same key set in every arm: an arm that leaves K unconstrained is NOT foldable
@@ -388,7 +351,7 @@ fn try_fold_one_of(alternatives: &[DmlBind]) -> Result<Option<Vec<Cond>>, anyhow
     // Union of K's values, in first-seen order, de-duplicated.
     let mut values: Vec<String> = Vec::new();
     for arm in &arms {
-        for v in arm.iter().find(|c| c.key() == fold_key).and_then(Cond::admitted).unwrap() {
+        for v in arm.iter().find(|c| c.key() == fold_key).unwrap().admitted() {
             if !values.iter().any(|x| x == v) {
                 values.push(v.to_string());
             }
@@ -487,17 +450,6 @@ fn get_trigger(alt: &DmlBind) -> Result<Option<TriggerKind>, anyhow::Error> {
                 "fuchsia.acpi.BUS_TYPE == {}",
                 format_bind_val(bus)?
             ))));
-        }
-    }
-    if let Some(rules) = &alt.rules {
-        if let Some(autobind_val) = rules.get("fuchsia.BIND_AUTOBIND")
-            && is_single_bind_value(autobind_val)
-        {
-            return Ok(Some(TriggerKind::Rule(
-                "fuchsia.BIND_AUTOBIND".to_string(),
-                autobind_val.clone(),
-                format!("fuchsia.BIND_AUTOBIND == {}", format_bind_val(autobind_val)?),
-            )));
         }
     }
     if let Some(Value::String(s)) = &alt.compat {
@@ -877,16 +829,42 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_bind_file_non_equality_rule() {
-        let mut rules = std::collections::HashMap::new();
-        let mut neq_map = serde_json::Map::new();
-        neq_map.insert("neq".to_string(), Value::Number(1.into()));
-        rules.insert("fuchsia.BIND_AUTOBIND".to_string(), Value::Object(neq_map));
+    fn test_generate_bind_file_autobind_flat_rule_and_trigger_priority() {
+        // Flat `rules: { "fuchsia.BIND_AUTOBIND": 0 }` still emits a normal equality rule.
+        let flat: DmlBind = serde_json::from_value(serde_json::json!({
+            "rules": { "fuchsia.BIND_AUTOBIND": 0 },
+        }))
+        .unwrap();
+        let flat_content = generate_bind_file("bind_fail_test", &flat, None, &[], "2026").unwrap();
+        assert!(flat_content.ends_with("fuchsia.BIND_AUTOBIND == 0;\n"), "{flat_content}");
 
-        let bind = DmlBind { rules: Some(rules), ..Default::default() };
-
-        let content = generate_bind_file("serial", &bind, None, &[], "2026").unwrap();
-        assert!(content.contains("fuchsia.BIND_AUTOBIND != 1;\n"));
+        // Inside `one_of`, `fuchsia.BIND_AUTOBIND` has no special priority over first-class
+        // triggers like `compat`.
+        let one_of: DmlBind = serde_json::from_value(serde_json::json!({
+            "one_of": [
+                {
+                    "compat": "vendor,dev",
+                    "rules": { "fuchsia.BIND_AUTOBIND": 1 },
+                },
+                {
+                    "compat": "vendor,other",
+                },
+            ],
+        }))
+        .unwrap();
+        let one_of_content =
+            generate_bind_file("one_of_autobind", &one_of, None, &[], "2026").unwrap();
+        let expected = concat!(
+            "if fuchsia.COMPATIBLE == \"vendor,dev\" {\n",
+            "    fuchsia.BIND_AUTOBIND == 1;\n",
+            "} else {\n",
+            "    fuchsia.COMPATIBLE == \"vendor,other\";\n",
+            "}\n",
+        );
+        assert!(
+            one_of_content.ends_with(expected),
+            "Expected:\n{expected}\n\nGot:\n{one_of_content}"
+        );
     }
 
     #[test]
@@ -1117,37 +1095,6 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_bind_file_non_equality_rule_list() {
-        let mut rules = std::collections::HashMap::new();
-        rules.insert(
-            "fuchsia.test.CUSTOM_PROP".to_string(),
-            serde_json::json!({ "neq": ["0x191b", "0x1912", 7] }),
-        );
-        let bind = DmlBind {
-            pci: Some(crate::parser::PciBind {
-                vid: Some(Value::String("fuchsia.pci.VID.INTEL".to_string())),
-                ..Default::default()
-            }),
-            rules: Some(rules),
-            ..Default::default()
-        };
-
-        let content = generate_bind_file("display", &bind, None, &[], "2026").unwrap();
-        let expected = "fuchsia.pci.VID == fuchsia.pci.VID.INTEL;\nfuchsia.test.CUSTOM_PROP != 0x191b;\nfuchsia.test.CUSTOM_PROP != 0x1912;\nfuchsia.test.CUSTOM_PROP != 7;\n";
-        assert!(content.ends_with(expected), "Expected:\n{}\n\nGot:\n{}", expected, content);
-    }
-
-    #[test]
-    fn test_generate_bind_file_non_equality_rule_empty_list_errors() {
-        let mut rules = std::collections::HashMap::new();
-        rules.insert("fuchsia.test.CUSTOM_PROP".to_string(), serde_json::json!({ "neq": [] }));
-        let bind = DmlBind { rules: Some(rules), ..Default::default() };
-
-        let err = generate_bind_file("display", &bind, None, &[], "2026").unwrap_err().to_string();
-        assert!(err.contains("Empty 'neq' list for rule 'fuchsia.test.CUSTOM_PROP'"), "{err}");
-    }
-
-    #[test]
     fn test_generate_bind_file_nested_and_single_arm_one_of_rejected() {
         let nested: DmlBind = serde_json::from_value(serde_json::json!({
             "one_of": [
@@ -1212,101 +1159,23 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_bind_file_neq_on_first_class_fields() {
-        let bind: DmlBind = serde_json::from_value(serde_json::json!({
-            "protocol": { "neq": "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
-            "compat": { "neq": ["vendor.a,dev", "vendor.b,dev"] },
-            "pci": {
-                "vid": "fuchsia.pci.VID.INTEL",
-                "did": { "neq": ["0x191b", "0x1912"] },
-            },
-            "node_name": { "neq": "excluded-node" },
-            "rules": {
-                "fuchsia.ID": { "neq": [0, 1] },
-            },
-        }))
-        .unwrap();
-        let content = generate_bind_file("neq_fields", &bind, None, &[], "2026").unwrap();
-        let expected = concat!(
-            "fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;\n",
-            "fuchsia.COMPATIBLE != \"vendor.a,dev\";\n",
-            "fuchsia.COMPATIBLE != \"vendor.b,dev\";\n",
-            "fuchsia.pci.VID == fuchsia.pci.VID.INTEL;\n",
-            "fuchsia.pci.DID != 0x191b;\n",
-            "fuchsia.pci.DID != 0x1912;\n",
-            "fuchsia.NAME != \"excluded-node\";\n",
-            "fuchsia.ID != 0;\n",
-            "fuchsia.ID != 1;\n",
-        );
-        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
-
-        // Single neq on compat with dot stays quoted.
-        let compat_bind: DmlBind = serde_json::from_value(serde_json::json!({
-            "compat": { "neq": "vendor.foo,bar" },
-        }))
-        .unwrap();
-        let compat_content =
-            generate_bind_file("neq_compat", &compat_bind, None, &[], "2026").unwrap();
-        assert!(
-            compat_content.ends_with("fuchsia.COMPATIBLE != \"vendor.foo,bar\";\n"),
-            "{compat_content}"
-        );
-    }
-
-    #[test]
-    fn test_generate_bind_file_neq_inside_one_of_not_used_as_trigger() {
-        // `{ neq: ... }` on a higher-priority field (protocol, node_name, compat, pci.vid)
-        // must NOT be used as a `==` trigger; get_trigger must fall through to a scalar field.
-        let bind: DmlBind = serde_json::from_value(serde_json::json!({
-            "one_of": [
-                {
-                    "node_name": { "neq": "skip" },
-                    "protocol": { "neq": "fuchsia.usb.BIND_PROTOCOL.INTERFACE" },
-                    "compat": { "neq": "vendor.skip,dev" },
-                    "pci": { "vid": { "neq": "0x1234" } },
-                    "rules": { "fuchsia.ID": 42 },
-                },
-                {
-                    "protocol": 1,
-                },
-            ]
-        }))
-        .unwrap();
-        let content = generate_bind_file("neq_one_of", &bind, None, &[], "2026").unwrap();
-        let expected = concat!(
-            "if fuchsia.ID == 42 {\n",
-            "    fuchsia.BIND_PROTOCOL != fuchsia.usb.BIND_PROTOCOL.INTERFACE;\n",
-            "    fuchsia.COMPATIBLE != \"vendor.skip,dev\";\n",
-            "    fuchsia.pci.VID != 0x1234;\n",
-            "    fuchsia.NAME != \"skip\";\n",
-            "} else {\n",
-            "    fuchsia.BIND_PROTOCOL == 1;\n",
-            "}\n",
-        );
-        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
-
-        // A non-last alternative with ONLY `{ neq: ... }` has no single-valued trigger and errors.
-        let no_trigger: DmlBind = serde_json::from_value(serde_json::json!({
-            "one_of": [
-                { "protocol": { "neq": 1 } },
-                { "protocol": 2 },
-            ]
-        }))
-        .unwrap();
-        let err = generate_bind_file("neq_only_one_of", &no_trigger, None, &[], "2026")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("has no single-valued property"), "Unexpected error: {err}");
-    }
-
-    #[test]
-    fn test_generate_bind_file_invalid_rule_object_errors() {
-        let bind: DmlBind = serde_json::from_value(serde_json::json!({
-            "protocol": { "neq": 1, "extra": 2 },
-        }))
-        .unwrap();
-        let err = generate_bind_file("bad_obj", &bind, None, &[], "2026").unwrap_err().to_string();
-        assert!(err.contains("Unsupported rule object operator"), "Unexpected error: {err}");
+    fn test_generate_bind_file_rejects_rule_objects_including_neq() {
+        for bad_json in [
+            serde_json::json!({ "protocol": { "neq": "fuchsia.usb.BIND_PROTOCOL.INTERFACE" } }),
+            serde_json::json!({ "compat": { "neq": "vendor,dev" } }),
+            serde_json::json!({ "pci": { "did": { "neq": ["0x191b", "0x1912"] } } }),
+            serde_json::json!({ "node_name": { "neq": "excluded-node" } }),
+            serde_json::json!({ "rules": { "fuchsia.BIND_AUTOBIND": { "neq": 0 } } }),
+            serde_json::json!({ "protocol": { "neq": 1, "extra": 2 } }),
+        ] {
+            let bind: DmlBind = serde_json::from_value(bad_json.clone()).unwrap();
+            let err =
+                generate_bind_file("bad_obj", &bind, None, &[], "2026").unwrap_err().to_string();
+            assert!(
+                err.contains("Invalid") && err.contains("bind value type"),
+                "Expected invalid bind value error for {bad_json}, got: {err}"
+            );
+        }
     }
 
     #[test]
@@ -1568,28 +1437,6 @@ mod tests {
             "      2,\n",
             "    }\n",
             "    fuchsia.usb.PROTOCOL == 0;\n",
-            "}\n",
-        );
-        assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
-    }
-
-    #[test]
-    fn test_one_of_no_fold_with_neq() {
-        let bind: DmlBind = serde_json::from_value(serde_json::json!({
-            "one_of": [
-                { "compat": "a", "rules": { "fuchsia.ID": { "neq": 1 } } },
-                { "compat": "b", "rules": { "fuchsia.ID": { "neq": 1 } } },
-            ]
-        }))
-        .unwrap();
-        let content = generate_bind_file("neq", &bind, None, &[], "2026").unwrap();
-        let expected = concat!(
-            "// WARNING: THIS FILE IS GENERATED BY dmlc. DO NOT EDIT.\n\n",
-            "if fuchsia.COMPATIBLE == \"a\" {\n",
-            "    fuchsia.ID != 1;\n",
-            "} else {\n",
-            "    fuchsia.COMPATIBLE == \"b\";\n",
-            "    fuchsia.ID != 1;\n",
             "}\n",
         );
         assert!(content.ends_with(expected), "Expected:\n{expected}\n\nGot:\n{content}");
