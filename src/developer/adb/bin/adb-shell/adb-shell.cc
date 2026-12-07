@@ -37,6 +37,7 @@ zx_status_t AdbShell::AddShell(std::optional<std::string> args, zx::socket serve
                                 [this](AdbShellImpl* adb) { RemoveShell(adb); });
   if (status != ZX_OK) {
     FX_LOGS(ERROR) << "Failed to start adb shell instance -  " << status;
+    RemoveShell(impl_ptr);
     return status;
   }
   return ZX_OK;
