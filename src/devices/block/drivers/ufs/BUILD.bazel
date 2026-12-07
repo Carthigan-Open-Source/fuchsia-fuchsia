@@ -250,6 +250,7 @@ fuchsia_prebuilt_package(
     drivers = [
         "meta/ufs-rust-pdev.cm",
     ],
+    visibility = ["//vendor/google:__subpackages__"],
 )
 
 fx_cc_test_binary(
