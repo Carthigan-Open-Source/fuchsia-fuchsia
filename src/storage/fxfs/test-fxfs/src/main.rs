@@ -10,10 +10,14 @@ use anyhow::{Context, Error, anyhow};
 use fidl::endpoints::{ClientEnd, DiscoverableProtocolMarker, Proxy, ServerEnd, create_proxy};
 use fidl_fuchsia_fs_startup::CreateOptions;
 use fidl_fuchsia_fshost::{
-    StarnixVolumeProviderMarker, StarnixVolumeProviderRequest, StarnixVolumeProviderRequestStream,
+    MountMode, StarnixVolumeProviderMarker, StarnixVolumeProviderRequest,
+    StarnixVolumeProviderRequestStream,
 };
-use fidl_fuchsia_fxfs::{CryptManagementMarker, CryptMarker, KeyPurpose};
+use fidl_fuchsia_fxfs::{
+    CryptManagementMarker, CryptMarker, KeyPurpose, LayerSet, RemoteVolumeMarker, VolumeInfo,
+};
 use fidl_fuchsia_io::{self as fio, DirectoryMarker};
+use fidl_fuchsia_storage_block::{BlockMarker, MapperMarker};
 use fidl_fuchsia_test_fxfs::{
     StarnixVolumeAdminMarker, StarnixVolumeAdminRequest, StarnixVolumeAdminRequestStream,
 };
@@ -22,10 +26,11 @@ use fuchsia_runtime::HandleType;
 use fuchsia_sync::Mutex;
 use futures::StreamExt;
 use fxfs::errors::FxfsError;
-use fxfs::filesystem::FxFilesystemBuilder;
+use fxfs::filesystem::{DriverPager, FxFilesystemBuilder};
 use fxfs::object_store::volume::root_volume;
 use fxfs_crypto::Crypt;
 use fxfs_platform::component::new_block_client;
+use fxfs_platform::driver_pager::DriverPagerImpl;
 use fxfs_platform::fuchsia::RemoteCrypt;
 use fxfs_platform::volume::MemoryPressureConfig;
 use fxfs_platform::volumes_directory::VolumesDirectory;
@@ -182,6 +187,50 @@ async fn create_user_volume(
     Ok(guid)
 }
 
+/// Mounts the user volume remotely, serving `fuchsia.fxfs.RemoteVolume` on `volume`. `mode` is
+/// handled the same way as for `Mount`.
+async fn mount_remote_user_volume(
+    crypt: ClientEnd<CryptMarker>,
+    mode: MountMode,
+    volume: ServerEnd<RemoteVolumeMarker>,
+    volumes_directory: &Arc<VolumesDirectory>,
+    mounted_volume: &Mutex<Option<MountedVolume>>,
+    device: Arc<dyn storage_device::Device>,
+) -> Result<(VolumeInfo, LayerSet, [u8; 16]), Error> {
+    let remote_crypt: Arc<dyn Crypt> = Arc::new(RemoteCrypt::new_with_device(crypt, device));
+    if mode == MountMode::AlwaysCreate {
+        let vol = mounted_volume.lock().take();
+        if let Some(vol) = vol {
+            match volumes_directory.lock().await.unmount(vol.store_id).await {
+                Ok(_) => {}
+                Err(e) if FxfsError::NotFound.matches(&e) => {}
+                Err(e) => return Err(e).context("unmount failed"),
+            }
+        }
+        match volumes_directory.remove_volume(USER_VOLUME_NAME).await {
+            Ok(()) => {}
+            Err(e) if FxfsError::NotFound.matches(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let result = if mode == MountMode::AlwaysCreate
+        || volumes_directory.directory_node().get_entry(USER_VOLUME_NAME).is_err()
+    {
+        volumes_directory
+            .create_and_mount_remote_volume(
+                USER_VOLUME_NAME,
+                Some(remote_crypt),
+                CreateOptions { restrict_inode_ids_to_32_bit: Some(true), ..Default::default() },
+                volume,
+            )
+            .await?
+    } else {
+        volumes_directory.mount_remote_volume(USER_VOLUME_NAME, Some(remote_crypt), volume).await?
+    };
+    *mounted_volume.lock() = None;
+    Ok(result)
+}
+
 async fn handle_starnix_volume_admin_requests(
     mut stream: StarnixVolumeAdminRequestStream,
     volumes_directory: Arc<VolumesDirectory>,
@@ -279,6 +328,30 @@ async fn handle_starnix_volume_provider_requests(
                     log::error!(error:?; "failed to send Mount response");
                 });
             }
+            StarnixVolumeProviderRequest::MountRemote { crypt, mode, volume, responder } => {
+                log::info!(mode:?; "volume provider mount remote");
+                let res = mount_remote_user_volume(
+                    crypt,
+                    mode,
+                    volume,
+                    &volumes_directory,
+                    &mounted_volume,
+                    device.clone(),
+                )
+                .await;
+                let send_result = match res {
+                    Ok((info, initial_layers, guid)) => {
+                        responder.send(Ok((info, initial_layers, &guid)))
+                    }
+                    Err(error) => {
+                        log::error!(error:?; "volume provider service: mount remote failed");
+                        responder.send(Err(zx::Status::INTERNAL.into_raw()))
+                    }
+                };
+                send_result.unwrap_or_else(|error| {
+                    log::error!(error:?; "failed to send MountRemote response");
+                });
+            }
         }
     }
 }
@@ -293,11 +366,31 @@ async fn main() -> Result<(), Error> {
         VmoBackedServer::new(393216, BLOCK_SIZE, &[]).expect("Failed to create VmoBackedServer"),
     );
 
+    // Serve `VmoBackedServer` on its own executor thread so page faults on `MappedVmo`s in
+    // `test-fxfs`'s single-threaded main executor can never deadlock waiting for the in-process
+    // block mapper to supply pages.
+    let (block_proxy, block_server_end) = create_proxy::<BlockMarker>();
+    let served_block_server = block_server.clone();
+    std::thread::spawn(move || {
+        fuchsia_async::LocalExecutor::default().run_singlethreaded(async move {
+            let _ = served_block_server.serve(block_server_end.into_stream()).await;
+        });
+    });
+    let (mapper_proxy, mapper_server_end) = create_proxy::<MapperMarker>();
+    block_proxy
+        .connect_mapper(mapper_server_end)
+        .await
+        .expect("FIDL error on ConnectMapper")
+        .expect("ConnectMapper failed");
+    let driver_pager: Arc<dyn DriverPager> =
+        Arc::new(DriverPagerImpl::new(&mapper_proxy).await.expect("failed to create driver pager"));
+
     let filesystem = FxFilesystemBuilder::new()
         .barriers_enabled(true)
+        .driver_pager(Some(driver_pager))
         .format(DeviceHolder::new(
             BlockDevice::new(
-                new_block_client(block_server.connect())
+                new_block_client(block_proxy.into_client_end().expect("block_proxy in use"))
                     .await
                     .expect("failed to create new block client"),
                 false,

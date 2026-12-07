@@ -143,4 +143,23 @@ closed protocol StarnixVolumeProvider {
     }) -> (struct {
         guid array<uint8, 16>;
     }) error zx.Status;
+
+    /// Mounts the main starnix volume using `crypt`, for the client to serve in-process instead of
+    /// through an exposed directory. Fxfs serves `fuchsia.fxfs.RemoteVolume` on `volume`, and the
+    /// volume stays mounted until that connection closes (call `RemoteVolume.Close` to unmount
+    /// synchronously before remounting).
+    ///
+    /// `mode` has the same meaning as for `Mount`.
+    ///
+    /// Returns the information the client needs to read the volume itself: the volume's object
+    /// IDs and block size, its initial persistent layers, and its GUID.
+    strict MountRemote(resource struct {
+        crypt client_end:fuchsia.fxfs.Crypt;
+        mode MountMode;
+        volume server_end:fuchsia.fxfs.RemoteVolume;
+    }) -> (resource struct {
+        info fuchsia.fxfs.VolumeInfo;
+        initial_layers fuchsia.fxfs.LayerSet;
+        guid array<uint8, 16>;
+    }) error zx.Status;
 };

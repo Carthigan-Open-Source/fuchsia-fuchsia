@@ -348,8 +348,9 @@ mod fxblob {
 
     use assert_matches::assert_matches;
     use fidl::endpoints::{DiscoverableProtocolMarker as _, Proxy};
-    use fidl_fuchsia_fshost::StarnixVolumeProviderProxy;
-    use fshost_test_fixture::STARNIX_VOLUME_NAME;
+    use fidl_fuchsia_fshost::{MountMode, StarnixVolumeProviderProxy};
+    use fidl_fuchsia_fxfs::{LayerSet, RemoteVolumeMarker, RemoteVolumeProxy, VolumeInfo};
+    use fshost_test_fixture::{STARNIX_VOLUME_NAME, TestFixture};
 
     async fn shutdown_starnix_volume(exposed_dir: fio::DirectoryProxy) {
         let (proxy, server_end) = fidl::endpoints::create_proxy::<fidl_fuchsia_fs::AdminMarker>();
@@ -667,6 +668,195 @@ mod fxblob {
                 ),
             fuchsia_fs::node::OpenError::OpenError(zx::Status::NOT_FOUND)
         );
+
+        fixture.tear_down().await;
+    }
+
+    const STARNIX_FILE_NAME: &str = "file";
+    const STARNIX_FILE_CONTENTS: &[u8] = b"file contents!";
+
+    /// Mounts the starnix volume with `mode`. Returns the volume's exposed directory, its root
+    /// directory, and its GUID.
+    async fn mount_starnix_volume(
+        fixture: &TestFixture,
+        volume_provider: &StarnixVolumeProviderProxy,
+        mode: MountMode,
+    ) -> (fio::DirectoryProxy, fio::DirectoryProxy, [u8; 16]) {
+        let (exposed_dir, exposed_dir_server) =
+            fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+        let guid = volume_provider
+            .mount(fixture.connect_to_crypt().into_client_end().unwrap(), mode, exposed_dir_server)
+            .await
+            .expect("fidl transport error")
+            .expect("mount failed");
+        let root = fuchsia_fs::directory::open_directory(
+            &exposed_dir,
+            "root",
+            fio::PERM_READABLE | fio::PERM_WRITABLE,
+        )
+        .await
+        .expect("Failed to open the root dir of the starnix volume");
+        (exposed_dir, root, guid)
+    }
+
+    /// Mounts the starnix volume remotely with `mode`.
+    async fn mount_remote_starnix_volume(
+        fixture: &TestFixture,
+        volume_provider: &StarnixVolumeProviderProxy,
+        mode: MountMode,
+    ) -> (RemoteVolumeProxy, VolumeInfo, LayerSet, [u8; 16]) {
+        let (remote_volume, remote_volume_server) =
+            fidl::endpoints::create_proxy::<RemoteVolumeMarker>();
+        let (info, initial_layers, guid) = volume_provider
+            .mount_remote(
+                fixture.connect_to_crypt().into_client_end().unwrap(),
+                mode,
+                remote_volume_server,
+            )
+            .await
+            .expect("fidl transport error")
+            .expect("mount_remote failed");
+        (remote_volume, info, initial_layers, guid)
+    }
+
+    async fn write_starnix_file(root: &fio::DirectoryProxy) {
+        let file = fuchsia_fs::directory::open_file(
+            root,
+            STARNIX_FILE_NAME,
+            fio::Flags::FLAG_MAYBE_CREATE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+        )
+        .await
+        .expect("Failed to create file in starnix volume");
+        fuchsia_fs::file::write(&file, STARNIX_FILE_CONTENTS).await.unwrap();
+    }
+
+    async fn setup_starnix_volume_fixture(
+        starnix_volume_name: Option<&str>,
+    ) -> (TestFixture, StarnixVolumeProviderProxy) {
+        let mut builder = new_builder();
+        let fshost = builder.fshost().create_starnix_volume_crypt();
+        if let Some(name) = starnix_volume_name {
+            fshost.set_config_value("starnix_volume_name", name);
+        }
+        builder.with_disk().format_volumes(volumes_spec());
+        let fixture = builder.build().await;
+        fixture.check_fs_type("blob", blob_fs_type()).await;
+        fixture.check_fs_type("data", data_fs_type()).await;
+        let volume_provider: StarnixVolumeProviderProxy =
+            fixture.realm.root.connect_to_protocol_at_exposed_dir().expect(
+                "connect_to_protocol_at_exposed_dir failed for the StarnixVolumeProvider protocol",
+            );
+        let (_crypt, _crypt_management) = fixture.setup_starnix_crypt().await;
+        (fixture, volume_provider)
+    }
+
+    #[fuchsia::test]
+    async fn mount_remote_existing_starnix_volume() {
+        let (fixture, volume_provider) =
+            setup_starnix_volume_fixture(Some(STARNIX_VOLUME_NAME)).await;
+
+        let (exposed_dir, root, guid) =
+            mount_starnix_volume(&fixture, &volume_provider, MountMode::AlwaysCreate).await;
+        write_starnix_file(&root).await;
+        shutdown_starnix_volume(exposed_dir).await;
+
+        let (remote_volume, info, initial_layers, remote_guid) =
+            mount_remote_starnix_volume(&fixture, &volume_provider, MountMode::MaybeCreate).await;
+        assert_eq!(remote_guid, guid);
+        assert_ne!(info.block_size, 0);
+        assert_ne!(info.root_directory_object_id, 0);
+        // The file written above must have been flushed to a persistent layer.
+        assert!(!initial_layers.layers.is_empty());
+
+        let fs_info = remote_volume
+            .query_filesystem()
+            .await
+            .expect("fidl transport error")
+            .expect("query_filesystem failed");
+        assert_eq!(u64::from(fs_info.block_size), info.block_size);
+
+        remote_volume.close().await.expect("fidl transport error").expect("close failed");
+
+        // Closing the remote volume unmounts it, and the remote mount left the contents intact.
+        let (_exposed_dir, root, guid) =
+            mount_starnix_volume(&fixture, &volume_provider, MountMode::MaybeCreate).await;
+        assert_eq!(guid, remote_guid);
+        let file = fuchsia_fs::directory::open_file(&root, STARNIX_FILE_NAME, fio::PERM_READABLE)
+            .await
+            .expect("Failed to open file in starnix volume");
+        assert_eq!(&fuchsia_fs::file::read(&file).await.unwrap()[..], STARNIX_FILE_CONTENTS);
+
+        fixture.tear_down().await;
+    }
+
+    #[fuchsia::test]
+    async fn mount_remote_creates_absent_starnix_volume() {
+        let (fixture, volume_provider) =
+            setup_starnix_volume_fixture(Some(STARNIX_VOLUME_NAME)).await;
+
+        let (remote_volume, info, initial_layers, remote_guid) =
+            mount_remote_starnix_volume(&fixture, &volume_provider, MountMode::MaybeCreate).await;
+        assert_ne!(info.block_size, 0);
+        assert_ne!(info.root_directory_object_id, 0);
+        assert!(!initial_layers.layers.is_empty());
+        remote_volume.close().await.expect("fidl transport error").expect("close failed");
+
+        // Remounting remotely with MaybeCreate reuses the same volume and GUID.
+        let (remote_volume, _info, _initial_layers, remount_guid) =
+            mount_remote_starnix_volume(&fixture, &volume_provider, MountMode::MaybeCreate).await;
+        assert_eq!(remount_guid, remote_guid);
+        remote_volume.close().await.expect("fidl transport error").expect("close failed");
+
+        // The volume was created with the caller's crypt, so a new crypt connection unlocks it.
+        let (_exposed_dir, _root, guid) =
+            mount_starnix_volume(&fixture, &volume_provider, MountMode::MaybeCreate).await;
+        assert_eq!(guid, remote_guid);
+
+        fixture.tear_down().await;
+    }
+
+    #[fuchsia::test]
+    async fn mount_remote_always_create_wipes_starnix_volume() {
+        let (fixture, volume_provider) =
+            setup_starnix_volume_fixture(Some(STARNIX_VOLUME_NAME)).await;
+
+        let (exposed_dir, root, guid) =
+            mount_starnix_volume(&fixture, &volume_provider, MountMode::AlwaysCreate).await;
+        write_starnix_file(&root).await;
+        shutdown_starnix_volume(exposed_dir).await;
+
+        let (remote_volume, _info, _initial_layers, remote_guid) =
+            mount_remote_starnix_volume(&fixture, &volume_provider, MountMode::AlwaysCreate).await;
+        assert_ne!(remote_guid, guid);
+        remote_volume.close().await.expect("fidl transport error").expect("close failed");
+
+        let (_exposed_dir, root, guid) =
+            mount_starnix_volume(&fixture, &volume_provider, MountMode::MaybeCreate).await;
+        assert_eq!(guid, remote_guid);
+        assert_matches!(
+            fuchsia_fs::directory::open_file(&root, STARNIX_FILE_NAME, fio::PERM_READABLE)
+                .await
+                .expect_err("MountRemote with ALWAYS_CREATE should wipe the starnix volume"),
+            fuchsia_fs::node::OpenError::OpenError(zx::Status::NOT_FOUND)
+        );
+
+        fixture.tear_down().await;
+    }
+
+    #[fuchsia::test]
+    async fn mount_remote_vends_fresh_starnix_test_volume_when_name_empty() {
+        let (fixture, volume_provider) = setup_starnix_volume_fixture(None).await;
+
+        let (remote_volume, _info, _initial_layers, first_guid) =
+            mount_remote_starnix_volume(&fixture, &volume_provider, MountMode::MaybeCreate).await;
+        remote_volume.close().await.expect("fidl transport error").expect("close failed");
+
+        // When starnix_volume_name is empty, fshost recreates the test volume on every mount even
+        // when MountMode::MaybeCreate is passed.
+        let (remote_volume, _info, _initial_layers, second_guid) =
+            mount_remote_starnix_volume(&fixture, &volume_provider, MountMode::MaybeCreate).await;
+        assert_ne!(second_guid, first_guid);
+        remote_volume.close().await.expect("fidl transport error").expect("close failed");
 
         fixture.tear_down().await;
     }

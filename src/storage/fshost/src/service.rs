@@ -83,6 +83,24 @@ async fn check_starnix_volume(
     }
 }
 
+/// Returns the name of the starnix volume to mount for `mode`, and whether to recreate it.
+///
+/// If no starnix volume is configured, a fresh test volume is vended on every mount.
+fn starnix_volume_to_mount(
+    config: &fshost_config::Config,
+    mode: fshost::MountMode,
+) -> (&str, bool) {
+    if config.starnix_volume_name.is_empty() {
+        (STARNIX_TEST_VOLUME_NAME, true)
+    } else {
+        (&config.starnix_volume_name, mode == fshost::MountMode::AlwaysCreate)
+    }
+}
+
+fn starnix_volume_create_options() -> CreateOptions {
+    CreateOptions { restrict_inode_ids_to_32_bit: Some(true), ..Default::default() }
+}
+
 async fn open_or_create_starnix_volume(
     environment: &Arc<Mutex<dyn Environment>>,
     volume_name: &str,
@@ -96,8 +114,7 @@ async fn open_or_create_starnix_volume(
         .ok_or_else(|| anyhow!("Tried to mount starnix volume without container set"))?;
 
     let mount_options = MountOptions { crypt: Some(crypt), ..MountOptions::default() };
-    let create_options =
-        CreateOptions { restrict_inode_ids_to_32_bit: Some(true), ..Default::default() };
+    let create_options = starnix_volume_create_options();
     let mounted_vol = if recreate {
         if multi_vol_fs.has_volume(volume_name).await? {
             log::info!(volume_name:%; "Recreating starnix volume");
@@ -119,6 +136,33 @@ async fn open_or_create_starnix_volume(
         .context("get_volume_info")?
         .guid
         .ok_or_else(|| anyhow!("No GUID returned"))
+}
+
+async fn open_or_create_remote_starnix_volume(
+    environment: &Arc<Mutex<dyn Environment>>,
+    volume_name: &str,
+    crypt: ClientEnd<ffxfs::CryptMarker>,
+    volume: ServerEnd<ffxfs::RemoteVolumeMarker>,
+    recreate: bool,
+) -> Result<(ffxfs::VolumeInfo, ffxfs::LayerSet, [u8; 16]), Error> {
+    let mut env = environment.lock().await;
+    let multi_vol_fs = env
+        .get_container()
+        .ok_or_else(|| anyhow!("Tried to mount starnix volume without container set"))?;
+
+    let mount_options = MountOptions { crypt: Some(crypt), ..MountOptions::default() };
+    let create_options = starnix_volume_create_options();
+    if recreate {
+        if multi_vol_fs.has_volume(volume_name).await? {
+            log::info!(volume_name:%; "Recreating starnix volume");
+            multi_vol_fs.remove_volume(volume_name).await?;
+        }
+        multi_vol_fs.create_remote_volume(volume_name, create_options, mount_options, volume).await
+    } else if multi_vol_fs.has_volume(volume_name).await? {
+        multi_vol_fs.mount_remote_volume(volume_name, mount_options, volume).await
+    } else {
+        multi_vol_fs.create_remote_volume(volume_name, create_options, mount_options, volume).await
+    }
 }
 
 pub fn fshost_volume_provider(
@@ -145,13 +189,7 @@ pub fn fshost_volume_provider(
                         responder,
                     }) => {
                         log::info!(mode:?; "volume provider mount");
-                        let volume_name = if config.starnix_volume_name.is_empty() {
-                            STARNIX_TEST_VOLUME_NAME
-                        } else {
-                            &config.starnix_volume_name
-                        };
-                        let recreate = mode == fshost::MountMode::AlwaysCreate
-                            || config.starnix_volume_name.is_empty();
+                        let (volume_name, recreate) = starnix_volume_to_mount(&config, mode);
                         let res = open_or_create_starnix_volume(
                             &env,
                             volume_name,
@@ -168,6 +206,38 @@ pub fn fshost_volume_provider(
                             }
                         };
                         responder.send(res.as_ref().map_err(|e| *e)).unwrap_or_else(|error| {
+                            log::error!(error:?; "failed to send fidl response");
+                        });
+                    }
+                    Ok(fshost::StarnixVolumeProviderRequest::MountRemote {
+                        crypt,
+                        mode,
+                        volume,
+                        responder,
+                    }) => {
+                        log::info!(mode:?; "volume provider mount remote");
+                        let (volume_name, recreate) = starnix_volume_to_mount(&config, mode);
+                        let res = open_or_create_remote_starnix_volume(
+                            &env,
+                            volume_name,
+                            crypt,
+                            volume,
+                            recreate,
+                        )
+                        .await;
+                        let send_result = match res {
+                            Ok((info, initial_layers, guid)) => {
+                                responder.send(Ok((info, initial_layers, &guid)))
+                            }
+                            Err(error) => {
+                                log::error!(
+                                    error:?;
+                                    "volume provider service: mount remote failed"
+                                );
+                                responder.send(Err(zx::Status::INTERNAL.into_raw()))
+                            }
+                        };
+                        send_result.unwrap_or_else(|error| {
                             log::error!(error:?; "failed to send fidl response");
                         });
                     }

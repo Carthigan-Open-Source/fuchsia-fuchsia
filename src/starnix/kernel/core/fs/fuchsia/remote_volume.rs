@@ -769,6 +769,10 @@ mod test {
                                         let _ = responder.send(Ok(&[0u8; 16]));
                                     }
                                 }
+                                StarnixVolumeProviderRequest::MountRemote { responder, .. } => {
+                                    let _ =
+                                        responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()));
+                                }
                             }
                         }
                     }
