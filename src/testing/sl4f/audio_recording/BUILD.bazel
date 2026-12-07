@@ -2,6 +2,15 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 
 package(default_applicable_licenses = ["//:license"])
@@ -34,4 +43,24 @@ rustc_binary(
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "audio_recording",
+)
+
+fx_component_manifest(
+    name = "audio_recording_comp_manifest",
+    component_name = "audio_recording",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/audio_recording.cml",
+)
+
+fx_component(
+    name = "audio_recording_comp",
+    compiled_manifest = ":audio_recording_comp_manifest",
+    visibility = ["//src/testing/sl4f:__pkg__"],
+    deps = [":bin_packaged"],
 )

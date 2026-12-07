@@ -58,3 +58,17 @@ rustc_binary("bin") {
     "//third_party/rust_crates:log",
   ]
 }
+
+fuchsia_component_manifest("audio_recording_comp_manifest") {
+  component_name = "audio_recording"
+  manifest = "meta/audio_recording.cml"
+}
+
+fuchsia_component("audio_recording_comp") {
+  cm_label = ":audio_recording_comp_manifest"
+  visibility = [
+    ":*",
+    "//src/testing/sl4f:*",
+  ]
+  deps = [ ":bin" ]
+}

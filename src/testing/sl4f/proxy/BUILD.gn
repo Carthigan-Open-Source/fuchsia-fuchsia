@@ -51,6 +51,20 @@ rustc_binary("bin") {
     "//third_party/rust_crates:log",
   ]
 }
+
+fuchsia_component_manifest("data_proxy_comp_manifest") {
+  component_name = "data_proxy"
+  manifest = "meta/data_proxy.cml"
+}
+
+fuchsia_component("data_proxy_comp") {
+  cm_label = ":data_proxy_comp_manifest"
+  visibility = [
+    ":*",
+    "//src/testing/sl4f:*",
+  ]
+  deps = [ ":bin" ]
+}
 if (is_fuchsia) {
   rustc_test("bin_test") {
     sources = [ "src/main.rs" ]

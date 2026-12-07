@@ -587,7 +587,7 @@ group("kernel_pmm_checker_enabled_auto") {
 }
 
 group("sl4f") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/testing/sl4f" ]
+  deps = []
 }
 
 group("clock_development_tools") {

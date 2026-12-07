@@ -4,6 +4,7 @@
 
 load(
     "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
     "fx_component_manifest",
     "fx_test_component",
 )
@@ -34,6 +35,26 @@ rustc_binary(
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "data_proxy",
+)
+
+fx_component_manifest(
+    name = "data_proxy_comp_manifest",
+    component_name = "data_proxy",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/data_proxy.cml",
+)
+
+fx_component(
+    name = "data_proxy_comp",
+    compiled_manifest = ":data_proxy_comp_manifest",
+    visibility = ["//src/testing/sl4f:__pkg__"],
+    deps = [":bin_packaged"],
 )
 
 rustc_test(

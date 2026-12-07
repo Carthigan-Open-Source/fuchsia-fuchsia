@@ -45,6 +45,7 @@ package_group(
         "//src/starnix/modules/ext4",
         "//src/starnix/modules/overlayfs",
         "//src/storage/ext4",
+        "//src/testing/sl4f",
         "//tools/shush",
 
         # Not enforced, matching visibility.gni.

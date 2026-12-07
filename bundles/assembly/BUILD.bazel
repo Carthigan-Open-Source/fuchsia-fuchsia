@@ -1358,7 +1358,7 @@ assembly_input_bundle(
         # We currently include SL4F in base to support E2E tests that
         # either do not download fuchsia packages or cannot start
         # package serving due to network limitations.
-        "//bundles/assembly/bazel_inputs/src/testing/sl4f",
+        "//src/testing/sl4f:sl4f",
         "//src/sys/bin/start_sl4f",
     ],
     shell_commands = [
