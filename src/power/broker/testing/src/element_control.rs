@@ -119,6 +119,13 @@ impl ElementControlState {
         if let Some(err) = self.register_token_error {
             return Err(err);
         }
+        self.register_token_direct(token)
+    }
+
+    fn register_token_direct(
+        &mut self,
+        token: fpb::DependencyToken,
+    ) -> Result<(), fpb::RegisterDependencyTokenError> {
         let Ok(koid) = token.koid() else {
             return Err(fpb::RegisterDependencyTokenError::Internal);
         };
@@ -421,6 +428,17 @@ impl FakeElementControl {
     /// Returns the koids of all currently registered dependency tokens.
     pub fn registered_token_koids(&self) -> Vec<zx::Koid> {
         self.state.lock().registered_tokens.iter().map(|(k, _)| *k).collect()
+    }
+
+    pub(crate) fn has_registered_token(&self, koid: zx::Koid) -> bool {
+        self.state.lock().registered_tokens.iter().any(|(k, _)| *k == koid)
+    }
+
+    pub(crate) fn register_token_direct(
+        &self,
+        token: fpb::DependencyToken,
+    ) -> Result<(), fpb::RegisterDependencyTokenError> {
+        self.state.lock().register_token_direct(token)
     }
 
     /// Returns snapshots of active, added, or removed dependencies.

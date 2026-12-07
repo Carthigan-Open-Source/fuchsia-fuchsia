@@ -7,8 +7,8 @@
 //! This crate provides in-process servers for testing components that interact with Fuchsia Power
 //! Broker without spinning up the full Power Broker component:
 //!
-//! - [`FakeTopology`] and [`FakeElement`]: serve `Topology::AddElement` with explicit
-//!   test-driven power level transitions.
+//! - [`FakeTopology`] and [`FakeElement`]: serve `Topology::AddElement` and `Topology::Lease` with
+//!   explicit test-driven power level transitions.
 //! - [`FakeElementControl`] and [`BasicElementRunner`]: serve `ElementControl` and `ElementRunner`.
 //! - [`FakeLessor`] and [`FakeLeaseControl`]: serve standalone or element-attached `Lessor` and
 //!   hanging-get `LeaseControl` channels.
@@ -60,4 +60,4 @@ pub use element_info_provider::FakeElementInfoProvider;
 pub use lessor::{FakeLeaseControl, FakeLessor};
 pub use runner::BasicElementRunner;
 pub use status::FakeStatus;
-pub use topology::{FakeElement, FakeTopology};
+pub use topology::{DirectLeaseRecord, FakeElement, FakeTopology, RecordedLeaseDependency};
