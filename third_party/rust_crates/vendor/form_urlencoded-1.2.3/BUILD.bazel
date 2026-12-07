@@ -20,9 +20,9 @@ package(
 
 package_info(
     name = "package_info",
-    package_name = "url",
+    package_name = "form_urlencoded",
     package_url = "https://github.com/servo/rust-url",
-    package_version = "2.5.8",
+    package_version = "1.2.3",
 )
 
 license(
@@ -35,7 +35,7 @@ license(
 )
 
 rust_library(
-    name = "url",
+    name = "form_urlencoded",
     srcs = glob(
         include = ["**/*.rs"],
         allow_empty = False,
@@ -53,21 +53,17 @@ rust_library(
         ],
     ),
     crate_features = [
-        "default",
-        "serde",
+        "alloc",
         "std",
     ],
     crate_root = "src/lib.rs",
     edition = "2018",
-    proc_macro_deps = [
-        "//third_party/rust_crates/vendor/serde_derive-1.0.229:serde_derive",
-    ],
     rustc_flags = [
         "--cap-lints=allow",
     ],
     tags = [
         "cargo-bazel",
-        "crate-name=url",
+        "crate-name=form_urlencoded",
         "manual",
         "noclippy",
         "norustfmt",
@@ -80,11 +76,8 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "2.5.8",
+    version = "1.2.3",
     deps = [
-        "//third_party/rust_crates/vendor/form_urlencoded-1.2.2:form_urlencoded",
-        "//third_party/rust_crates/vendor/idna-1.1.0:idna",
         "//third_party/rust_crates/vendor/percent-encoding-2.3.2:percent_encoding",
-        "//third_party/rust_crates/vendor/serde-1.0.229:serde",
     ],
 )

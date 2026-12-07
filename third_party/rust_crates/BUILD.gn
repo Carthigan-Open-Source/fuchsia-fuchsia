@@ -2736,11 +2736,11 @@ group("uom-0.38.0") {
 }
 
 group("url") {
-  public_deps = [ ":url-v2_5_8" ]
+  public_deps = [ ":url-v2_5_9" ]
 }
 
-group("url-2.5.8") {
-  public_deps = [ ":url-v2_5_8" ]
+group("url-2.5.9") {
+  public_deps = [ ":url-v2_5_9" ]
 }
 
 group("utf8parse") {
@@ -9596,19 +9596,19 @@ rustc_library("foreign-types-shared-v0_1_1") {
   applicable_licenses = [ ":foreign-types-shared-v0_1_1.license" ]
 }
 
-license("form_urlencoded-v1_2_2.license") {
+license("form_urlencoded-v1_2_3.license") {
   public_package_name = "form_urlencoded"
   license_files = [
-    "//third_party/rust_crates/vendor/form_urlencoded-1.2.2/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/form_urlencoded-1.2.2/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/form_urlencoded-1.2.3/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/form_urlencoded-1.2.3/LICENSE-MIT",
   ]
 }
 
-rustc_library("form_urlencoded-v1_2_2") {
+rustc_library("form_urlencoded-v1_2_3") {
   crate_name = "form_urlencoded"
   source_root =
-      "//third_party/rust_crates/vendor/form_urlencoded-1.2.2/src/lib.rs"
-  output_name = "form_urlencoded-e3550ceb1c13b3bb"
+      "//third_party/rust_crates/vendor/form_urlencoded-1.2.3/src/lib.rs"
+  output_name = "form_urlencoded-3d2f75de41f15d07"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
@@ -9621,15 +9621,15 @@ rustc_library("form_urlencoded-v1_2_2") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=e3550ceb1c13b3bb",
-    "-Cextra-filename=-e3550ceb1c13b3bb",
+    "-Cmetadata=3d2f75de41f15d07",
+    "-Cextra-filename=-3d2f75de41f15d07",
     "--cfg=feature=\"alloc\"",
     "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":form_urlencoded-v1_2_2.license" ]
+  applicable_licenses = [ ":form_urlencoded-v1_2_3.license" ]
 }
 
 license("fragile-v2_1_0.license") {
@@ -11045,7 +11045,7 @@ rustc_library("hickory-net-v0_26_3") {
   deps += [ ":thiserror-v2_0_21" ]
   deps += [ ":tinyvec-v1_13_3" ]
   deps += [ ":tracing-v0_1_44" ]
-  deps += [ ":url-v2_5_8" ]
+  deps += [ ":url-v2_5_9" ]
   if (false) {
     deps += [ ":jni-v0_22_4" ]
   }
@@ -11092,7 +11092,7 @@ rustc_library("hickory-proto-v0_26_3") {
   deps += [ ":thiserror-v2_0_21" ]
   deps += [ ":tinyvec-v1_13_3" ]
   deps += [ ":tracing-v0_1_44" ]
-  deps += [ ":url-v2_5_8" ]
+  deps += [ ":url-v2_5_9" ]
   if (false) {
     deps += [ ":jni-v0_22_4" ]
   }
@@ -13648,7 +13648,7 @@ rustc_binary("mock-omaha-server.mock-omaha-server-v0_5_0") {
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
   deps += [ ":sha2-v0_11_1" ]
-  deps += [ ":url-v2_5_8" ]
+  deps += [ ":url-v2_5_9" ]
   if (!(current_os == "fuchsia")) {
     deps += [ ":tokio-v1_54_1" ]
   }
@@ -13705,7 +13705,7 @@ rustc_test("mock-omaha-server.mock-omaha-server-v0_5_0.test") {
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
   deps += [ ":sha2-v0_11_1" ]
-  deps += [ ":url-v2_5_8" ]
+  deps += [ ":url-v2_5_9" ]
   if (!(current_os == "fuchsia")) {
     deps += [ ":tokio-v1_54_1" ]
   }
@@ -13762,7 +13762,7 @@ rustc_library("mock-omaha-server-v0_5_0") {
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
   deps += [ ":sha2-v0_11_1" ]
-  deps += [ ":url-v2_5_8" ]
+  deps += [ ":url-v2_5_9" ]
   if (!(current_os == "fuchsia")) {
     deps += [ ":tokio-v1_54_1" ]
   }
@@ -13823,7 +13823,7 @@ rustc_test("mock-omaha-server-v0_5_0.test") {
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
   deps += [ ":sha2-v0_11_1" ]
-  deps += [ ":url-v2_5_8" ]
+  deps += [ ":url-v2_5_9" ]
   if (!(current_os == "fuchsia")) {
     deps += [ ":tokio-v1_54_1" ]
   }
@@ -23874,7 +23874,7 @@ rustc_library("trust-dns-proto-v0_22_0") {
   deps += [ ":thiserror-v1_0_69" ]
   deps += [ ":tinyvec-v1_13_3" ]
   deps += [ ":tracing-v0_1_44" ]
-  deps += [ ":url-v2_5_8" ]
+  deps += [ ":url-v2_5_9" ]
 
   rustenv = []
 
@@ -24035,7 +24035,7 @@ rustc_library("tuf-v0_3_0-beta14") {
   deps += [ ":tempfile-v3_27_0" ]
   deps += [ ":thiserror-v2_0_21" ]
   deps += [ ":untrusted-v0_9_0" ]
-  deps += [ ":url-v2_5_8" ]
+  deps += [ ":url-v2_5_9" ]
 
   rustenv = []
 
@@ -24091,7 +24091,7 @@ rustc_test("tuf-v0_3_0-beta14.test") {
   deps += [ ":tempfile-v3_27_0" ]
   deps += [ ":thiserror-v2_0_21" ]
   deps += [ ":untrusted-v0_9_0" ]
-  deps += [ ":url-v2_5_8" ]
+  deps += [ ":url-v2_5_9" ]
 
   rustenv = []
 
@@ -24955,25 +24955,25 @@ rustc_library("uritemplate-next-v0_2_0") {
   applicable_licenses = [ ":uritemplate-next-v0_2_0.license" ]
 }
 
-license("url-v2_5_8.license") {
+license("url-v2_5_9.license") {
   public_package_name = "url"
   license_files = [
-    "//third_party/rust_crates/vendor/url-2.5.8/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/url-2.5.8/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/url-2.5.9/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/url-2.5.9/LICENSE-MIT",
   ]
 }
 
-rustc_library("url-v2_5_8") {
+rustc_library("url-v2_5_9") {
   crate_name = "url"
-  source_root = "//third_party/rust_crates/vendor/url-2.5.8/src/lib.rs"
-  output_name = "url-77112f65e75402ab"
+  source_root = "//third_party/rust_crates/vendor/url-2.5.9/src/lib.rs"
+  output_name = "url-73055249fe7b9fa1"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":form_urlencoded-v1_2_2" ]
+  deps += [ ":form_urlencoded-v1_2_3" ]
   deps += [ ":idna-v1_1_0" ]
   deps += [ ":percent-encoding-v2_3_2" ]
   deps += [ ":serde-v1_0_229" ]
@@ -24983,8 +24983,8 @@ rustc_library("url-v2_5_8") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=77112f65e75402ab",
-    "-Cextra-filename=-77112f65e75402ab",
+    "-Cmetadata=73055249fe7b9fa1",
+    "-Cextra-filename=-73055249fe7b9fa1",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"serde\"",
     "--cfg=feature=\"std\"",
@@ -24992,7 +24992,7 @@ rustc_library("url-v2_5_8") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":url-v2_5_8.license" ]
+  applicable_licenses = [ ":url-v2_5_9.license" ]
 }
 
 license("utf8_iter-v1_1_0.license") {
@@ -25171,7 +25171,7 @@ rustc_library("valico-v4_0_0") {
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
   deps += [ ":uritemplate-next-v0_2_0" ]
-  deps += [ ":url-v2_5_8" ]
+  deps += [ ":url-v2_5_9" ]
   deps += [ ":uuid-v1_29_3" ]
 
   rustenv = [ "OUT_DIR=../../../../compat/valico" ]

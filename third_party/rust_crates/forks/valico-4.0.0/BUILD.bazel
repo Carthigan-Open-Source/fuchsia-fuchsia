@@ -86,7 +86,7 @@ rust_library(
         "//third_party/rust_crates/vendor/serde-1.0.229:serde",
         "//third_party/rust_crates/vendor/serde_json-1.0.154:serde_json",
         "//third_party/rust_crates/vendor/uritemplate-next-0.2.0:uritemplate",
-        "//third_party/rust_crates/vendor/url-2.5.8:url",
+        "//third_party/rust_crates/vendor/url-2.5.9:url",
         "//third_party/rust_crates/vendor/uuid-1.29.3:uuid",
     ],
 )

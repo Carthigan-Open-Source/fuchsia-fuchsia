@@ -87,6 +87,6 @@ rust_library(
         "//third_party/rust_crates/vendor/thiserror-2.0.21:thiserror",
         "//third_party/rust_crates/vendor/tinyvec-1.13.3:tinyvec",
         "//third_party/rust_crates/vendor/tracing-0.1.44:tracing",
-        "//third_party/rust_crates/vendor/url-2.5.8:url",
+        "//third_party/rust_crates/vendor/url-2.5.9:url",
     ],
 )
