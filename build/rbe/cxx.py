@@ -526,6 +526,7 @@ def _linker_driver_arg_parser() -> argparse.ArgumentParser:
         description="Parse linker flags",
         argument_default=None,
         add_help=False,
+        allow_abbrev=False,
     )
     parser.add_argument(
         "-Map",  # single-dash
@@ -556,6 +557,13 @@ def _linker_driver_arg_parser() -> argparse.ArgumentParser:
         help="file that lists symbols to retain",
     )
     parser.add_argument(
+        "-symbol-ordering-file",
+        "--symbol-ordering-file",
+        dest="symbol_ordering_file",
+        type=Path,
+        help="file that lists symbol order for section layout",
+    )
+    parser.add_argument(
         "--version-script",
         type=Path,
         help="linking version script",
@@ -580,6 +588,7 @@ class _LinkerAttributes(argparse.Namespace):
     mapfile: Path | None
     just_symbols: Path | None
     retain_symbols_file: Path | None
+    symbol_ordering_file: Path | None
     version_script: Path | None
     linker_scripts: list[Path]
 
@@ -841,6 +850,8 @@ class CxxAction(object):
     def linker_inputs_from_flags(self) -> Iterable[Path]:
         if self.linker_retain_symbols_file:
             yield self.linker_retain_symbols_file
+        if (order_file := self.linker_symbol_ordering_file) is not None:
+            yield order_file
         if self.linker_version_script:
             yield self.linker_version_script
         if self.linker_just_symbols:
@@ -883,6 +894,10 @@ class CxxAction(object):
     @property
     def linker_retain_symbols_file(self) -> Path | None:
         return self._linker_attributes.retain_symbols_file
+
+    @property
+    def linker_symbol_ordering_file(self) -> Path | None:
+        return self._linker_attributes.symbol_ordering_file
 
     @property
     def linker_version_script(self) -> Path | None:

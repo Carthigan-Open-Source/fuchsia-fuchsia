@@ -258,6 +258,35 @@ class CxxLinkRemoteActionTests(unittest.TestCase):
         linker_invoc = c._linker_invocation()
         self.assertIn(script, linker_invoc.unscanned_direct_files)
 
+    def test_symbol_ordering_file_from_Wl_flags(self):
+        fake_root = Path("/home/project")
+        fake_builddir = Path("out/default")
+        fake_cwd = fake_root / fake_builddir
+        compiler = Path("clang++")
+        source = Path("hello.o")
+        order_file = Path("my_order.order")
+        output = Path("hello")
+        command = _strs(
+            (
+                compiler,
+                "--target=x86_64-fuchsia",
+                f"-Wl,--symbol-ordering-file={order_file}",
+                source,
+                "-o",
+                output,
+            )
+        )
+        c = cxx_link_remote_wrapper.CxxLinkRemoteAction(
+            ("--", *command),
+            env={},
+            exec_root=fake_root,
+            working_dir=fake_cwd,
+            host_platform=fuchsia.REMOTE_PLATFORM,
+            auto_reproxy=False,
+        )
+        linker_invoc = c._linker_invocation()
+        self.assertIn(order_file, linker_invoc.unscanned_direct_files)
+
     def test_remote_action_paths(self) -> None:
         fake_root = Path("/home/project")
         fake_builddir = Path("out/not-default")

@@ -1531,6 +1531,50 @@ class RustRemoteActionPrepareTests(unittest.TestCase):
         # script should be in remote_action inputs
         self.assertIn(script, r.remote_action.inputs_relative_to_working_dir)
 
+    @mock.patch.object(
+        rustc_remote_wrapper.RustRemoteAction,
+        "remote_ld_path",
+        new_callable=mock.PropertyMock,
+        return_value=None,
+    )
+    def test_prepare_linker_symbol_ordering_file(
+        self, _mock_remote_ld: mock.PropertyMock
+    ):
+        exec_root = Path("/home/project")
+        working_dir = exec_root / "build-here"
+        compiler = Path("../tools/bin/rustc")
+        source = Path("../foo/lib.rs")
+        output = Path("foo.rlib")
+        order_file = Path("../bar/my.order")
+        command = _strs(
+            (
+                compiler,
+                source,
+                f"-Clink-arg=--symbol-ordering-file={order_file}",
+                "-o",
+                output,
+            )
+        )
+        r = rustc_remote_wrapper.RustRemoteAction(
+            ("--", *command),
+            env={},
+            exec_root=exec_root,
+            working_dir=working_dir,
+            auto_reproxy=False,
+        )
+        with contextlib.ExitStack() as stack:
+            for m in self.generate_prepare_mocks(
+                source_files_path_contents=(source,),
+                compilation_deps_path_contents=(),
+                compiler_shlibs=(),
+            ):
+                stack.enter_context(m)
+            self.assertEqual(r.prepare(), 0)
+
+        self.assertIn(
+            order_file, r.remote_action.inputs_relative_to_working_dir
+        )
+
     def test_remote_compile_command_explicit_sysroot(self) -> None:
         exec_root = Path("/home/project")
         working_dir = exec_root / "build-here"

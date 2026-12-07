@@ -519,6 +519,23 @@ class RustActionTests(unittest.TestCase):
             )
             self.assertEqual(r.linker_scripts, [])
 
+    def test_linker_symbol_ordering_file(self):
+        order_file = Path("obj/foo/entry.order")
+        for opts in (
+            (f"-Clink-arg=--symbol-ordering-file={order_file}",),
+            (f"-Clink-arg=-symbol-ordering-file={order_file}",),
+            ("-Clink-arg=--symbol-ordering-file", f"-Clink-arg={order_file}"),
+            ("-Clink-arg=-symbol-ordering-file", f"-Clink-arg={order_file}"),
+            (f"-Clink-args=--symbol-ordering-file {order_file}",),
+            (f"-Clink-arg=-Wl,--symbol-ordering-file={order_file}",),
+            (f"-Clink-arg=-Wl,--symbol-ordering-file,{order_file}",),
+            (f"-Clink-arg=-Wl,-Tfoo.ld,--symbol-ordering-file={order_file}",),
+        ):
+            r = rustc.RustAction(
+                ("../tools/rustc", *opts, "../foo/lib.rs", "-o", "foo.rlib")
+            )
+            self.assertEqual(r.linker_symbol_ordering_file, order_file)
+
     def test_link_map_output(self) -> None:
         map_file = Path("obj/foo.rlib.map")
         for opts in (

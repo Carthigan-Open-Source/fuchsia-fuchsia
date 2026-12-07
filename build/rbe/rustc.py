@@ -190,6 +190,7 @@ class LinkerAttributes(object):
     want_sysroot_libgcc: bool = False
     link_arg_files: list[Path] = dataclasses.field(default_factory=list)
     linker_scripts: list[Path] = dataclasses.field(default_factory=list)
+    symbol_ordering_file: Path | None = None
 
 
 def _parse_link_args(link_args: Iterable[str]) -> LinkerAttributes:
@@ -219,6 +220,7 @@ def _parse_link_args(link_args: Iterable[str]) -> LinkerAttributes:
                     "reproduce",
                     "Map",
                     "script",
+                    "symbol-ordering-file",
                     "T",
                     "Ttext",
                     "Tdata",
@@ -257,6 +259,8 @@ def _parse_link_args(link_args: Iterable[str]) -> LinkerAttributes:
                 # Same logic as C++ wrapper.
                 if "=" not in value:
                     attrs.linker_scripts.append(Path(value))
+            elif name == "symbol-ordering-file":
+                attrs.symbol_ordering_file = Path(value)
             continue
 
         if is_linkable(arg):
@@ -704,6 +708,10 @@ class RustAction(object):
     @property
     def linker_scripts(self) -> Sequence[Path]:
         return [Path(p) for p in self._linker_attributes.linker_scripts]
+
+    @property
+    def linker_symbol_ordering_file(self) -> Path | None:
+        return self._linker_attributes.symbol_ordering_file
 
     @property
     def link_arg_files(self) -> Sequence[Path]:

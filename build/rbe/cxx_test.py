@@ -62,6 +62,7 @@ class CxxActionTests(unittest.TestCase):
         self.assertFalse(c.static_libstdcxx)
         self.assertEqual(c.linker_driver_flags, [])
         self.assertIsNone(c.linker_retain_symbols_file)
+        self.assertIsNone(c.linker_symbol_ordering_file)
         self.assertIsNone(c.linker_version_script)
         self.assertIsNone(c.linker_just_symbols)
         self.assertIsNone(c.depfile)
@@ -698,6 +699,48 @@ class CxxActionTests(unittest.TestCase):
         )
         self.assertEqual(c.linker_retain_symbols_file, retain_file)
         self.assertEqual(list(c.linker_inputs_from_flags()), [retain_file])
+
+    def test_linker_symbol_ordering_file(self):
+        source = Path("hello.o")
+        output = Path("hello")
+        order_file = Path("hello.order")
+        for flag in (
+            f"-Wl,--symbol-ordering-file={order_file}",
+            f"-Wl,--symbol-ordering-file,{order_file}",
+            f"-Wl,-symbol-ordering-file={order_file}",
+            f"-Wl,-symbol-ordering-file,{order_file}",
+        ):
+            c = cxx.CxxAction(_strs(("clang++", flag, source, "-o", output)))
+            self.assertEqual(c.linker_symbol_ordering_file, order_file)
+            self.assertSequenceEqual(
+                tuple(c.linker_inputs_from_flags()), (order_file,)
+            )
+
+        script = Path("hello.ld")
+        c = cxx.CxxAction(
+            _strs(
+                (
+                    "clang++",
+                    f"-Wl,-T{script},--symbol-ordering-file={order_file}",
+                    source,
+                    "-o",
+                    output,
+                )
+            )
+        )
+        self.assertEqual(c.linker_symbol_ordering_file, order_file)
+        self.assertSequenceEqual(c.linker_scripts, (script,))
+        self.assertSequenceEqual(
+            tuple(c.linker_inputs_from_flags()), (order_file, script)
+        )
+
+    def test_linker_strip_flag_not_abbreviated_as_symbol_ordering_file(self):
+        source = Path("hello.o")
+        output = Path("hello")
+        for flag in ("-Wl,-s", "-Wl,-s,-z,defs", "-Wl,-s,foo.o"):
+            c = cxx.CxxAction(_strs(("clang++", flag, source, "-o", output)))
+            self.assertIsNone(c.linker_symbol_ordering_file)
+            self.assertSequenceEqual(tuple(c.linker_inputs_from_flags()), ())
 
     def test_linker_version_script(self) -> None:
         source = Path("hello.o")
