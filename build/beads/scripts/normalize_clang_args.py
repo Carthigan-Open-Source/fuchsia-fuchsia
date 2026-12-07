@@ -435,11 +435,14 @@ def normalize_clang_arg(
         for lib_prefix in ("-L", "-Wl,-L"):
             if arg.startswith(lib_prefix):
                 val = _normalize_path(arg[len(lib_prefix) :], normalizer)
+                is_toolchain_gen = not val.startswith(
+                    ("{SOURCE_ROOT}/", "{OUT_ROOT}/", "{OUTPUT_BASE}/", "/")
+                ) and val.split("/", 2)[1:2] == ["gen"]
                 if action_type == ACTION_CPP_LINK and (
                     val.startswith("{BAZEL_OUT}")
                     or val == "gen"
                     or val.startswith("gen/")
-                    or val.split("/", 2)[1:2] == ["gen"]
+                    or is_toolchain_gen
                 ):
                     return ""
                 return f"-L{val}"

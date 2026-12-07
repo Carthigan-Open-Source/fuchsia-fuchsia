@@ -107,7 +107,10 @@ class NormalizeClangArgsTest(unittest.TestCase):
             "-Wl,-L../../other/lib "
             "-L../../src/foo/gen/lib "
             "-Wl,-L../../src/bar/gen/lib "
+            "-L{OUTPUT_BASE}/gen/lib "
+            "-Lgen "
             "-Lgen/src/zircon/lib/zircon/zircon.x86_64 "
+            "-Lx64-shared/gen "
             "-Lx64-shared/gen/src/foo "
             "-Wl,-Lx64-shared/gen/src/bar "
             "-lfoo -lbar "
@@ -122,12 +125,15 @@ class NormalizeClangArgsTest(unittest.TestCase):
         self.assertIn("-Lother/lib", normalized)
         self.assertIn("-Lsrc/foo/gen/lib", normalized)
         self.assertIn("-Lsrc/bar/gen/lib", normalized)
+        self.assertIn("-L{OUTPUT_BASE}/gen/lib", normalized)
         self.assertIn("-Wl,-zrel", normalized)
 
         # Object files, library inputs, generated IFS search paths, and map files should be omitted
+        self.assertNotIn("-Lgen", normalized)
         self.assertNotIn(
             "-Lgen/src/zircon/lib/zircon/zircon.x86_64", normalized
         )
+        self.assertNotIn("-Lx64-shared/gen", normalized)
         self.assertNotIn("-Lx64-shared/gen/src/foo", normalized)
         self.assertNotIn("-Lx64-shared/gen/src/bar", normalized)
         self.assertNotIn("obj/src/foo.o", normalized)
@@ -137,6 +143,34 @@ class NormalizeClangArgsTest(unittest.TestCase):
         self.assertNotIn("-lfoo", normalized)
         self.assertNotIn("-lbar", normalized)
         self.assertNotIn("-Wl,--start-group", normalized)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fuchsia_dir = pathlib.Path(tmp) / "fuchsia"
+            build_dir = fuchsia_dir / "out" / "default"
+            fuchsia_dir.mkdir(parents=True)
+            build_dir.mkdir(parents=True)
+            gn_norm = path_normalizer.GnPathNormalizer(fuchsia_dir, build_dir)
+            gn_cmd = (
+                "clang++ "
+                "-L../../gen/lib "
+                "-Wl,-L../../gen/other "
+                "-L../gen/out_lib "
+                "-L/gen/abs_lib "
+                "-Lx64-shared/gen "
+                "-Wl,-Lx64-shared/gen/foo "
+                "-o out/bin/my_bin"
+            )
+            gn_normalized = normalize_clang_args.normalize_clang_cmd(
+                gn_cmd,
+                gn_norm,
+                action_type=normalize_clang_args.ACTION_CPP_LINK,
+            )
+            self.assertIn("-L{SOURCE_ROOT}/gen/lib", gn_normalized)
+            self.assertIn("-L{SOURCE_ROOT}/gen/other", gn_normalized)
+            self.assertIn("-L{OUT_ROOT}/gen/out_lib", gn_normalized)
+            self.assertIn("-L/gen/abs_lib", gn_normalized)
+            self.assertNotIn("-Lx64-shared/gen", gn_normalized)
+            self.assertNotIn("-Lx64-shared/gen/foo", gn_normalized)
 
     def test_normalize_prefix_map_flags_with_gn_normalizer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
