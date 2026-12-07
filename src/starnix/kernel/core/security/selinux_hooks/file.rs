@@ -366,16 +366,16 @@ pub(in crate::security) fn file_mprotect(
                 permission,
                 current_task.into(),
             )?;
-        }
-
-        // `execmod` is checked when a private file mapping whose pages were modified via
-        // copy-on-write (e.g. by text relocations) is made executable. From the SELinux
-        // Notebook, "execmod: Make executable a file mapping that has been modified by
-        // copy-on-write. (Text relocation)".
-        if mapping.has_cow_modifications()
+        } else if mapping.has_cow_modifications()
             && let Some(file) = file_mapping
             && let Some(node) = NonPrivateFsNode::new(file.node())
         {
+            // `execmod` is checked when a private file mapping whose pages were modified via
+            // copy-on-write (e.g. by text relocations) is made executable, unless the mapping is
+            // within the heap, in which case only `execheap` is checked (the `execheap`,
+            // `execstack`, and `execmod` checks are mutually exclusive, and `is_stack` requires a
+            // non-file mapping). From the SELinux Notebook, "execmod: Make executable a file
+            // mapping that has been modified by copy-on-write. (Text relocation)".
             let FsNodeSidAndClass { sid: object_sid, class } =
                 fs_node_effective_sid_and_class(node);
             if let FsNodeClass::File(file_class) = class {

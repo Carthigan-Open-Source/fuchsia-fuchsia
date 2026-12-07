@@ -1332,6 +1332,12 @@
             ]
         },
         {
+            "name": "MProtectTest/ExecheapOverridesExecmod.CowFileMappingInBrk/ExecheapDenied",
+            "audit_expectations": [
+                "avc:  denied  { execheap } for scontext=test_u:test_r:test_mprotect_execmod_yes_t:s0 tcontext=test_u:test_r:test_mprotect_execmod_yes_t:s0 tclass=process permissive=0"
+            ]
+        },
+        {
             "name": "MProtectTest/VmaRename.ExecHeapDenied/ClearName",
             "audit_expectations": [
                 "avc:  denied  { execheap } for scontext=test_u:test_r:test_mprotect_execmem_t:s0 tcontext=test_u:test_r:test_mprotect_execmem_t:s0 tclass=process permissive=0"

@@ -760,4 +760,63 @@ INSTANTIATE_TEST_SUITE_P(MProtectTest, VmaRename,
                            return info.param.test_name;
                          });
 
+struct ExecheapVsExecmodParam {
+  const char *test_name;
+  const char *label;
+  bool expect_success;
+};
+
+void PrintTo(const ExecheapVsExecmodParam &param, std::ostream *os) {
+  *os << param.test_name << " (label=\"" << param.label
+      << "\", expect_success=" << (param.expect_success ? "true" : "false") << ")";
+}
+
+class ExecheapOverridesExecmod : public testing::TestWithParam<ExecheapVsExecmodParam> {};
+
+// Checks that making executable a CoW-modified private file mapping within `[start_brk, brk]`
+// checks `execheap` rather than `execmod` (so `execheap` alone suffices even without `execmod`,
+// and `execmod` alone is insufficient without `execheap`).
+TEST_P(ExecheapOverridesExecmod, CowFileMappingInBrk) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  const auto param = GetParam();
+  ASSERT_TRUE(RunSubprocessAs(param.label, [&] {
+    const size_t pagesize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    test_helper::ScopedTempDir temp_dir;
+    fbl::unique_fd fd = CreateExecmodTestFile(temp_dir, pagesize);
+    ASSERT_TRUE(fd.is_valid());
+
+    // Extend `brk` by one page and replace it with a private file mapping.
+    const uintptr_t cur_brk = static_cast<uintptr_t>(syscall(SYS_brk, 0));
+    const uintptr_t heap_page = (cur_brk + pagesize - 1) & ~(pagesize - 1);
+    ASSERT_GE(static_cast<uintptr_t>(syscall(SYS_brk, heap_page + pagesize)), heap_page + pagesize);
+
+    void *const heap_addr = reinterpret_cast<void *>(heap_page);
+    void *mapped =
+        mmap(heap_addr, pagesize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd.get(), 0);
+    ASSERT_EQ(mapped, heap_addr) << strerror(errno);
+
+    // Trigger copy-on-write modification on the private file mapping.
+    static_cast<char *>(mapped)[0] = 'j';
+
+    EXPECT_THAT(mprotect(mapped, pagesize, PROT_READ | PROT_EXEC),
+                SyscallSucceedsOrFailsWithErrno(param.expect_success, EACCES));
+  }));
+}
+
+INSTANTIATE_TEST_SUITE_P(MProtectTest, ExecheapOverridesExecmod,
+                         testing::Values(
+                             ExecheapVsExecmodParam{
+                                 "ExecheapAllowed",
+                                 "test_u:test_r:test_mprotect_execheap_no_execmod_t:s0",
+                                 true,
+                             },
+                             ExecheapVsExecmodParam{
+                                 "ExecheapDenied",
+                                 "test_u:test_r:test_mprotect_execmod_yes_t:s0",
+                                 false,
+                             }),
+                         [](const testing::TestParamInfo<ExecheapVsExecmodParam> &info) {
+                           return info.param.test_name;
+                         });
+
 }  // namespace
