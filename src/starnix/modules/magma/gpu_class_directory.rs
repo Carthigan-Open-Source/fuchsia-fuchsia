@@ -261,12 +261,12 @@ fn build_gpu_devfreq_directory(dir: &SimpleDirectoryMutator, domain: &Arc<GpuPow
     dir.entry("cur_freq", GpuCurFreqFile::new_node(domain.clone()), mode!(IFREG, 0o444));
     dir.entry(
         "min_freq",
-        GpuFreqVoteFile::<false>::new_node(domain.clone(), "min_freq"),
+        GpuFreqVoteFile::new_node(domain.clone(), FreqBound::Min, "min_freq"),
         mode!(IFREG, 0o644),
     );
     dir.entry(
         "max_freq",
-        GpuFreqVoteFile::<true>::new_node(domain.clone(), "max_freq"),
+        GpuFreqVoteFile::new_node(domain.clone(), FreqBound::Max, "max_freq"),
         mode!(IFREG, 0o644),
     );
     dir.entry(
@@ -280,14 +280,14 @@ fn build_gpu_devfreq_directory(dir: &SimpleDirectoryMutator, domain: &Arc<GpuPow
         for &voter in VOTE_MANAGER_MIN_FREQ_NODES {
             dir.entry(
                 voter,
-                GpuFreqVoteFile::<false>::new_node(domain.clone(), voter),
+                GpuFreqVoteFile::new_node(domain.clone(), FreqBound::Min, voter),
                 mode!(IFREG, 0o644),
             );
         }
         for &voter in VOTE_MANAGER_MAX_FREQ_NODES {
             dir.entry(
                 voter,
-                GpuFreqVoteFile::<true>::new_node(domain.clone(), voter),
+                GpuFreqVoteFile::new_node(domain.clone(), FreqBound::Max, voter),
                 mode!(IFREG, 0o644),
             );
         }
@@ -306,6 +306,89 @@ fn normalize_gpu_freq_to_hz(raw_value: u64) -> u64 {
     }
 }
 
+/// Direction of a GPU frequency constraint, used to share aggregation and FIDL sync logic
+/// between floor (`Min`) and ceiling (`Max`) voters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FreqBound {
+    /// Minimum GPU frequency floor (`GetClockSpeedLevel` + Power Broker lease).
+    Min,
+    /// Maximum GPU frequency ceiling (`SetClockLimit` handle).
+    Max,
+}
+
+impl FreqBound {
+    /// Aggregates a set of voter frequencies in Hz according to the bound direction (`max` for
+    /// floor, `min` for ceiling), or returns `None` when no votes are present.
+    fn aggregate(self, iter: impl Iterator<Item = u64>) -> Option<u64> {
+        match self {
+            Self::Min => iter.max(),
+            Self::Max => iter.min(),
+        }
+    }
+
+    /// Snaps `hz` to the device's supported OPP table according to the bound direction, returning
+    /// `None` when `hz == 0` (clearing the vote), or for `FreqBound::Max` when
+    /// `hz >= config.max_freq_hz()`.
+    fn snap(self, config: &GpuDeviceConfig, hz: u64) -> Option<u64> {
+        match self {
+            Self::Min => config.snap_min_freq_hz(hz),
+            Self::Max => config.snap_max_freq_hz(hz),
+        }
+    }
+
+    /// Returns the sysfs readback value in Hz when no voters are active (`0` for `min_freq`,
+    /// `max_freq_hz()` for `max_freq`).
+    fn default_freq_hz(self, config: &GpuDeviceConfig) -> u64 {
+        match self {
+            Self::Min => 0,
+            Self::Max => config.max_freq_hz(),
+        }
+    }
+
+    /// Returns the sysfs aggregate node name (`"min_freq"` or `"max_freq"`).
+    fn sysfs_node_name(self) -> &'static str {
+        match self {
+            Self::Min => "min_freq",
+            Self::Max => "max_freq",
+        }
+    }
+}
+
+/// Per-bound vote table, generation counter, and active driver/Power Broker handle.
+#[derive(Debug)]
+struct FreqBoundState {
+    votes: HashMap<&'static str, u64>,
+    generation: u64,
+    applied: Option<(u64, zx::EventPair)>,
+    supported: bool,
+}
+
+impl Default for FreqBoundState {
+    fn default() -> Self {
+        Self { votes: HashMap::new(), generation: 0, applied: None, supported: true }
+    }
+}
+
+impl FreqBoundState {
+    fn applied_hz(&self) -> Option<u64> {
+        self.applied.as_ref().map(|(hz, _)| *hz)
+    }
+
+    fn clear_applied(&mut self) -> Option<zx::EventPair> {
+        self.applied.take().map(|(_, handle)| handle)
+    }
+
+    fn replace_applied(&mut self, hz: u64, handle: zx::EventPair) -> Option<zx::EventPair> {
+        self.applied.replace((hz, handle)).map(|(_, prev)| prev)
+    }
+
+    fn reset_provider(&mut self) -> Option<zx::EventPair> {
+        self.supported = true;
+        self.generation = self.generation.wrapping_add(1);
+        self.clear_applied()
+    }
+}
+
 #[derive(Debug)]
 struct GpuPowerDomainState {
     /// Whether `GPUPowerOn` (`/sys/devices/genpd:0:34f00000.gpu0/power/control`) is set to `"on"`.
@@ -314,17 +397,9 @@ struct GpuPowerDomainState {
     /// Monotonic generation counter for `power_control_on` updates.
     power_generation: u64,
 
-    /// Active floor votes (`voter -> snapped_hz`). Effective floor is `max(min_votes.values())`.
-    min_votes: HashMap<&'static str, u64>,
-
-    /// Monotonic generation counter for `min_votes` updates.
-    min_freq_generation: u64,
-
-    /// Active ceiling votes (`voter -> snapped_hz`). Effective ceiling is `min(max_votes.values())`.
-    max_votes: HashMap<&'static str, u64>,
-
-    /// Monotonic generation counter for `max_votes` updates.
-    max_freq_generation: u64,
+    /// Active floor (`Min`) and ceiling (`Max`) frequency votes and handles.
+    min_bound: FreqBoundState,
+    max_bound: FreqBoundState,
 
     /// Configured devfreq polling interval in ms.
     polling_interval_ms: u64,
@@ -338,27 +413,6 @@ struct GpuPowerDomainState {
     /// Active Power Broker lease token keeping `gpu_power_on` at `GPU_POWER_LEVEL_ON`
     /// (`ON_READY_FOR_WORK`).
     active_power_lease: Option<zx::EventPair>,
-
-    /// Active Power Broker lease token holding `gpu_min_freq` at the highest active floor level.
-    min_freq_lease: Option<zx::EventPair>,
-
-    /// Last effective min-frequency floor (in Hz) synced to Power Broker.
-    applied_min_freq_hz: Option<u64>,
-
-    /// Active `PowerElementProvider::SetClockLimit` handle capping the GPU clock at the lowest
-    /// active ceiling vote.
-    max_freq_limit_handle: Option<zx::EventPair>,
-
-    /// Last effective max-frequency ceiling (in Hz) synced to `PowerElementProvider::SetClockLimit`.
-    applied_max_freq_hz: Option<u64>,
-
-    /// Whether the active `PowerElementProvider` supports `GetClockSpeedLevel`. Latched to `false`
-    /// once the driver returns `ZX_ERR_NOT_SUPPORTED` and reset when a new provider connects.
-    clock_speed_level_supported: bool,
-
-    /// Whether the active `PowerElementProvider` supports `SetClockLimit`. Latched to `false`
-    /// once the driver returns `ZX_ERR_NOT_SUPPORTED` and reset when a new provider connects.
-    clock_limit_supported: bool,
 }
 
 impl Default for GpuPowerDomainState {
@@ -366,25 +420,31 @@ impl Default for GpuPowerDomainState {
         Self {
             power_control_on: false,
             power_generation: 0,
-            min_votes: HashMap::new(),
-            min_freq_generation: 0,
-            max_votes: HashMap::new(),
-            max_freq_generation: 0,
+            min_bound: FreqBoundState::default(),
+            max_bound: FreqBoundState::default(),
             polling_interval_ms: DEFAULT_POLLING_INTERVAL_MS,
             provider: None,
             power_on_token: None,
             active_power_lease: None,
-            min_freq_lease: None,
-            applied_min_freq_hz: None,
-            max_freq_limit_handle: None,
-            applied_max_freq_hz: None,
-            clock_speed_level_supported: true,
-            clock_limit_supported: true,
         }
     }
 }
 
 impl GpuPowerDomainState {
+    fn freq_bound(&self, bound: FreqBound) -> &FreqBoundState {
+        match bound {
+            FreqBound::Min => &self.min_bound,
+            FreqBound::Max => &self.max_bound,
+        }
+    }
+
+    fn freq_bound_mut(&mut self, bound: FreqBound) -> &mut FreqBoundState {
+        match bound {
+            FreqBound::Min => &mut self.min_bound,
+            FreqBound::Max => &mut self.max_bound,
+        }
+    }
+
     /// Clears the active `PowerElementProvider` and all provider-bound state, returning any active
     /// power or clock handles so the caller can drop them after releasing the state lock.
     fn clear_provider(
@@ -392,17 +452,11 @@ impl GpuPowerDomainState {
     ) -> (Option<zx::EventPair>, Option<zx::EventPair>, Option<zx::EventPair>) {
         self.provider = None;
         self.power_on_token = None;
-        self.clock_speed_level_supported = true;
-        self.clock_limit_supported = true;
-        self.applied_min_freq_hz = None;
-        self.applied_max_freq_hz = None;
         self.power_generation = self.power_generation.wrapping_add(1);
-        self.min_freq_generation = self.min_freq_generation.wrapping_add(1);
-        self.max_freq_generation = self.max_freq_generation.wrapping_add(1);
         (
             self.active_power_lease.take(),
-            self.min_freq_lease.take(),
-            self.max_freq_limit_handle.take(),
+            self.min_bound.reset_provider(),
+            self.max_bound.reset_provider(),
         )
     }
 }
@@ -474,8 +528,8 @@ impl GpuPowerDomain {
             state.power_on_token = power_on_token;
             (
                 state.power_control_on,
-                !state.min_votes.is_empty(),
-                !state.max_votes.is_empty(),
+                !state.min_bound.votes.is_empty(),
+                !state.max_bound.votes.is_empty(),
                 dropped,
             )
         };
@@ -483,10 +537,10 @@ impl GpuPowerDomain {
             let _ = self.sync_power_control();
         }
         if reconcile_min_freq {
-            let _ = self.sync_min_freq();
+            let _ = self.sync_freq_bound(FreqBound::Min);
         }
         if reconcile_max_freq {
-            let _ = self.sync_max_freq();
+            let _ = self.sync_freq_bound(FreqBound::Max);
         }
     }
 
@@ -578,96 +632,146 @@ impl GpuPowerDomain {
         self.state.lock().power_control_on
     }
 
-    fn update_min_freq_vote(&self, voter: &'static str, raw_value: u64) -> Result<(), Errno> {
+    /// Records a voter's frequency write (in Hz or kHz, snapped to the OPP table) and synchronizes
+    /// the effective bound with the driver / Power Broker.
+    fn update_freq_vote(
+        &self,
+        bound: FreqBound,
+        voter: &'static str,
+        raw_value: u64,
+    ) -> Result<(), Errno> {
         let hz = normalize_gpu_freq_to_hz(raw_value);
-        let snapped = self.config.snap_min_freq_hz(hz);
+        let snapped = bound.snap(&self.config, hz);
 
         {
             let mut state = self.state.lock();
+            let b = state.freq_bound_mut(bound);
             match snapped {
                 Some(freq_hz) => {
-                    state.min_votes.insert(voter, freq_hz);
+                    b.votes.insert(voter, freq_hz);
                 }
                 None => {
-                    state.min_votes.remove(voter);
+                    b.votes.remove(voter);
                 }
             }
-            state.min_freq_generation = state.min_freq_generation.wrapping_add(1);
+            b.generation = b.generation.wrapping_add(1);
         }
-        self.sync_min_freq()
+        self.sync_freq_bound(bound)
     }
 
-    fn sync_min_freq(&self) -> Result<(), Errno> {
+    /// Synchronizes the aggregated `bound` vote with `PowerElementProvider` (and Power Broker
+    /// `Topology` for `FreqBound::Min`), dropping replaced handles outside `self.state.lock()`.
+    fn sync_freq_bound(&self, bound: FreqBound) -> Result<(), Errno> {
         let (generation, target_hz, provider) = {
             let mut state = self.state.lock();
-            if !state.clock_speed_level_supported {
+            let provider = state.provider.as_ref().cloned();
+            let has_topology = self.topology.is_some();
+            let b = state.freq_bound_mut(bound);
+            if !b.supported {
                 return Ok(());
             }
-            let effective_min_hz = state.min_votes.values().copied().max();
-            if state.applied_min_freq_hz == effective_min_hz {
+            let effective_hz = bound.aggregate(b.votes.values().copied());
+            if b.applied_hz() == effective_hz {
                 return Ok(());
             }
 
-            let Some(target_hz) = effective_min_hz else {
-                let dropped = state.min_freq_lease.take();
-                state.applied_min_freq_hz = None;
+            let Some(target_hz) = effective_hz else {
+                let dropped = b.clear_applied();
                 drop(state);
                 drop(dropped);
                 return Ok(());
             };
-            let (Some(provider), true) =
-                (state.provider.as_ref().cloned(), self.topology.is_some())
+            let Some(provider) = provider.filter(|_| bound != FreqBound::Min || has_topology)
             else {
-                let dropped = state.min_freq_lease.take();
-                state.applied_min_freq_hz = None;
+                let dropped = b.clear_applied();
                 drop(state);
                 drop(dropped);
                 return Ok(());
             };
-            (state.min_freq_generation, target_hz, provider)
+            (b.generation, target_hz, provider)
         };
 
-        let req = fmagma::PowerElementProviderGetClockSpeedLevelRequest {
-            hz: Some(target_hz),
-            allow_max: Some(true),
-            ..Default::default()
-        };
-        // Acquire the new lease outside `self.state.lock()` BEFORE replacing
-        // `state.min_freq_lease` so Power Broker transitions directly without a transient
-        // `GPU_POWER_LEVEL_OFF` dip and without holding the state lock across FIDL calls.
+        // Acquire the new handle outside `self.state.lock()` BEFORE replacing `b.applied` so
+        // Power Broker / driver transitions directly without a transient off/unthrottled dip and
+        // without holding the state lock across FIDL calls.
         let mut reset_provider = false;
         let mut not_supported = false;
         let mut sync_result = Ok(());
-        let new_lease = match provider.get_clock_speed_level(&req, fidl_deadline()) {
-            Ok(Ok(resp)) => {
-                if let (Some(token), Some(level)) = (resp.token, resp.level) {
-                    match self.acquire_lease(token, level, "starnix-gpu-min-freq") {
-                        Ok(lease) => Some(lease),
-                        Err(()) => {
+        let new_handle = match bound {
+            FreqBound::Min => {
+                let req = fmagma::PowerElementProviderGetClockSpeedLevelRequest {
+                    hz: Some(target_hz),
+                    allow_max: Some(true),
+                    ..Default::default()
+                };
+                match provider.get_clock_speed_level(&req, fidl_deadline()) {
+                    Ok(Ok(resp)) => {
+                        if let (Some(token), Some(level)) = (resp.token, resp.level) {
+                            match self.acquire_lease(token, level, "starnix-gpu-min-freq") {
+                                Ok(lease) => Some(lease),
+                                Err(()) => {
+                                    sync_result = error!(EIO);
+                                    None
+                                }
+                            }
+                        } else {
                             sync_result = error!(EIO);
                             None
                         }
                     }
-                } else {
-                    sync_result = error!(EIO);
-                    None
+                    Ok(Err(status)) => {
+                        let zx_status = zx::Status::err_from_raw(status);
+                        if zx_status == zx::Status::NOT_SUPPORTED {
+                            not_supported = true;
+                        } else {
+                            log_warn!(
+                                "GetClockSpeedLevel({}) returned status {}",
+                                target_hz,
+                                zx_status
+                            );
+                            sync_result = error!(EIO);
+                        }
+                        None
+                    }
+                    Err(err) => {
+                        log_warn!("GetClockSpeedLevel transport error: {:?}", err);
+                        reset_provider = true;
+                        sync_result = error!(EIO);
+                        None
+                    }
                 }
             }
-            Ok(Err(status)) => {
-                let zx_status = zx::Status::err_from_raw(status);
-                if zx_status == zx::Status::NOT_SUPPORTED {
-                    not_supported = true;
-                } else {
-                    log_warn!("GetClockSpeedLevel({}) returned status {}", target_hz, zx_status);
-                    sync_result = error!(EIO);
+            FreqBound::Max => {
+                let req = fmagma::PowerElementProviderSetClockLimitRequest {
+                    hz: Some(target_hz),
+                    ..Default::default()
+                };
+                match provider.set_clock_limit(&req, fidl_deadline()) {
+                    Ok(Ok(resp)) => {
+                        if let Some(handle) = resp.handle {
+                            Some(handle)
+                        } else {
+                            sync_result = error!(EIO);
+                            None
+                        }
+                    }
+                    Ok(Err(status)) => {
+                        let zx_status = zx::Status::err_from_raw(status);
+                        if zx_status == zx::Status::NOT_SUPPORTED {
+                            not_supported = true;
+                        } else {
+                            log_warn!("SetClockLimit({}) returned status {}", target_hz, zx_status);
+                            sync_result = error!(EIO);
+                        }
+                        None
+                    }
+                    Err(err) => {
+                        log_warn!("SetClockLimit transport error: {:?}", err);
+                        reset_provider = true;
+                        sync_result = error!(EIO);
+                        None
+                    }
                 }
-                None
-            }
-            Err(err) => {
-                log_warn!("GetClockSpeedLevel transport error: {:?}", err);
-                reset_provider = true;
-                sync_result = error!(EIO);
-                None
             }
         };
 
@@ -677,143 +781,19 @@ impl GpuPowerDomain {
             let dropped_existing = if reset_provider && same_provider {
                 state.clear_provider()
             } else if not_supported && same_provider {
-                state.clock_speed_level_supported = false;
-                state.applied_min_freq_hz = None;
-                (None, state.min_freq_lease.take(), None)
+                let b = state.freq_bound_mut(bound);
+                b.supported = false;
+                (None, b.clear_applied(), None)
             } else {
                 (None, None, None)
             };
-            let dropped_attempt = if !same_provider
-                || !state.clock_speed_level_supported
-                || state.min_freq_generation != generation
-            {
-                new_lease
-            } else if let Some(lease) = new_lease {
-                state.applied_min_freq_hz = Some(target_hz);
-                state.min_freq_lease.replace(lease)
-            } else if state.applied_min_freq_hz != Some(target_hz) {
-                state.applied_min_freq_hz = None;
-                state.min_freq_lease.take()
-            } else {
-                None
-            };
-            (dropped_existing, dropped_attempt)
-        };
-        sync_result
-    }
-
-    fn min_voter_freq_hz(&self, voter: &'static str) -> u64 {
-        let state = self.state.lock();
-        if voter == "min_freq" {
-            state.min_votes.values().copied().max().unwrap_or(0)
-        } else {
-            state.min_votes.get(voter).copied().unwrap_or(0)
-        }
-    }
-
-    fn update_max_freq_vote(&self, voter: &'static str, raw_value: u64) -> Result<(), Errno> {
-        let hz = normalize_gpu_freq_to_hz(raw_value);
-        let snapped = self.config.snap_max_freq_hz(hz);
-        {
-            let mut state = self.state.lock();
-            match snapped {
-                Some(freq_hz) => {
-                    state.max_votes.insert(voter, freq_hz);
-                }
-                None => {
-                    state.max_votes.remove(voter);
-                }
-            }
-            state.max_freq_generation = state.max_freq_generation.wrapping_add(1);
-        }
-        self.sync_max_freq()
-    }
-
-    fn sync_max_freq(&self) -> Result<(), Errno> {
-        let (generation, target_hz, provider) = {
-            let mut state = self.state.lock();
-            if !state.clock_limit_supported {
-                return Ok(());
-            }
-            let effective_max_hz = state.max_votes.values().copied().min();
-            if state.applied_max_freq_hz == effective_max_hz {
-                return Ok(());
-            }
-
-            let Some(target_hz) = effective_max_hz else {
-                let dropped = state.max_freq_limit_handle.take();
-                state.applied_max_freq_hz = None;
-                drop(state);
-                drop(dropped);
-                return Ok(());
-            };
-            let Some(provider) = state.provider.as_ref().cloned() else {
-                let dropped = state.max_freq_limit_handle.take();
-                state.applied_max_freq_hz = None;
-                drop(state);
-                drop(dropped);
-                return Ok(());
-            };
-            (state.max_freq_generation, target_hz, provider)
-        };
-
-        let req = fmagma::PowerElementProviderSetClockLimitRequest {
-            hz: Some(target_hz),
-            ..Default::default()
-        };
-        let mut reset_provider = false;
-        let mut not_supported = false;
-        let mut sync_result = Ok(());
-        let new_handle = match provider.set_clock_limit(&req, fidl_deadline()) {
-            Ok(Ok(resp)) => {
-                if let Some(handle) = resp.handle {
-                    Some(handle)
-                } else {
-                    sync_result = error!(EIO);
-                    None
-                }
-            }
-            Ok(Err(status)) => {
-                let zx_status = zx::Status::err_from_raw(status);
-                if zx_status == zx::Status::NOT_SUPPORTED {
-                    not_supported = true;
-                } else {
-                    log_warn!("SetClockLimit({}) returned status {}", target_hz, zx_status);
-                    sync_result = error!(EIO);
-                }
-                None
-            }
-            Err(err) => {
-                log_warn!("SetClockLimit transport error: {:?}", err);
-                reset_provider = true;
-                sync_result = error!(EIO);
-                None
-            }
-        };
-
-        let _dropped_handles = {
-            let mut state = self.state.lock();
-            let same_provider = state.provider.as_ref().is_some_and(|p| Arc::ptr_eq(p, &provider));
-            let dropped_existing = if reset_provider && same_provider {
-                state.clear_provider()
-            } else if not_supported && same_provider {
-                state.clock_limit_supported = false;
-                state.applied_max_freq_hz = None;
-                (None, None, state.max_freq_limit_handle.take())
-            } else {
-                (None, None, None)
-            };
-            let dropped_attempt = if !same_provider
-                || !state.clock_limit_supported
-                || state.max_freq_generation != generation
-            {
+            let b = state.freq_bound_mut(bound);
+            let dropped_attempt = if !same_provider || !b.supported || b.generation != generation {
                 new_handle
             } else if let Some(handle) = new_handle {
-                state.applied_max_freq_hz = Some(target_hz);
-                state.max_freq_limit_handle.replace(handle)
-            } else if state.applied_max_freq_hz != Some(target_hz) {
-                state.applied_max_freq_hz = None;
-                state.max_freq_limit_handle.take()
+                b.replace_applied(target_hz, handle)
+            } else if b.applied_hz() != Some(target_hz) {
+                b.clear_applied()
             } else {
                 None
             };
@@ -822,22 +802,27 @@ impl GpuPowerDomain {
         sync_result
     }
 
-    fn max_voter_freq_hz(&self, voter: &'static str) -> u64 {
-        let max_hz = self.config.max_freq_hz();
+    /// Returns the frequency in Hz reported by `voter` (either the aggregated bound for
+    /// `min_freq`/`max_freq` or an individual `vote_manager/*` voter's value).
+    fn voter_freq_hz(&self, bound: FreqBound, voter: &'static str) -> u64 {
+        let default_hz = bound.default_freq_hz(&self.config);
         let state = self.state.lock();
-        if voter == "max_freq" {
-            state.max_votes.values().copied().min().unwrap_or(max_hz)
+        let votes = &state.freq_bound(bound).votes;
+        if voter == bound.sysfs_node_name() {
+            bound.aggregate(votes.values().copied()).unwrap_or(default_hz)
         } else {
-            state.max_votes.get(voter).copied().unwrap_or(max_hz)
+            votes.get(voter).copied().unwrap_or(default_hz)
         }
     }
 
+    /// Returns the effective current GPU frequency in Hz (`max(min_votes, default)` clamped by
+    /// `min(max_votes, max_opp)`).
     fn cur_freq_hz(&self) -> u64 {
         let default_hz = self.config.default_freq_hz;
         let max_hz = self.config.max_freq_hz();
         let state = self.state.lock();
-        let floor = state.min_votes.values().copied().max().unwrap_or(default_hz);
-        let ceil = state.max_votes.values().copied().min().unwrap_or(max_hz);
+        let floor = state.min_bound.votes.values().copied().max().unwrap_or(default_hz);
+        let ceil = state.max_bound.votes.values().copied().min().unwrap_or(max_hz);
         floor.max(default_hz).min(ceil)
     }
 
@@ -893,34 +878,32 @@ impl BytesFileOps for GpuRuntimeStatusFile {
     }
 }
 
-struct GpuFreqVoteFile<const IS_MAX: bool> {
+/// Sysfs file backing `min_freq`, `max_freq`, and `vote_manager/*` frequency voter nodes.
+struct GpuFreqVoteFile {
     domain: Arc<GpuPowerDomain>,
+    bound: FreqBound,
     voter: &'static str,
 }
 
-impl<const IS_MAX: bool> GpuFreqVoteFile<IS_MAX> {
-    fn new_node(domain: Arc<GpuPowerDomain>, voter: &'static str) -> impl FsNodeOps {
-        BytesFile::new_node(Self { domain, voter })
+impl GpuFreqVoteFile {
+    fn new_node(
+        domain: Arc<GpuPowerDomain>,
+        bound: FreqBound,
+        voter: &'static str,
+    ) -> impl FsNodeOps {
+        BytesFile::new_node(Self { domain, bound, voter })
     }
 }
 
-impl<const IS_MAX: bool> BytesFileOps for GpuFreqVoteFile<IS_MAX> {
+impl BytesFileOps for GpuFreqVoteFile {
     fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
-        let freq_hz = if IS_MAX {
-            self.domain.max_voter_freq_hz(self.voter)
-        } else {
-            self.domain.min_voter_freq_hz(self.voter)
-        };
+        let freq_hz = self.domain.voter_freq_hz(self.bound, self.voter);
         Ok(format!("{freq_hz}\n").into_bytes().into())
     }
 
     fn write(&self, _current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
         let val = parse_unsigned_file::<u64>(&data)?;
-        if IS_MAX {
-            self.domain.update_max_freq_vote(self.voter, val)
-        } else {
-            self.domain.update_min_freq_vote(self.voter, val)
-        }
+        self.domain.update_freq_vote(self.bound, self.voter, val)
     }
 }
 
@@ -1209,19 +1192,27 @@ mod tests {
             // 1. Acquire `GPUPowerOn` ("on") and `GPUMinFreq` ("576000" kHz -> 576 MHz).
             domain.set_power_control(true).expect("set power control on");
             assert!(domain.power_control_is_on());
-            domain.update_min_freq_vote("powerhint_min_freq", 576_000).expect("vote 576000 kHz");
-            assert_eq!(domain.min_voter_freq_hz("min_freq"), 576_000_000);
+            domain
+                .update_freq_vote(FreqBound::Min, "powerhint_min_freq", 576_000)
+                .expect("vote 576000 kHz");
+            assert_eq!(domain.voter_freq_hz(FreqBound::Min, "min_freq"), 576_000_000);
             assert_eq!(domain.cur_freq_hz(), 576_000_000);
 
             // 2. Release votes ("auto" and "0").
-            domain.update_min_freq_vote("powerhint_min_freq", 0).expect("clear min_freq");
-            assert_eq!(domain.min_voter_freq_hz("min_freq"), 0);
+            domain
+                .update_freq_vote(FreqBound::Min, "powerhint_min_freq", 0)
+                .expect("clear min_freq");
+            assert_eq!(domain.voter_freq_hz(FreqBound::Min, "min_freq"), 0);
             assert_eq!(domain.cur_freq_hz(), 396_000_000);
-            domain.update_max_freq_vote("powerhint_max_freq", 300_000).expect("cap max_freq");
-            assert_eq!(domain.max_voter_freq_hz("max_freq"), 300_000_000);
+            domain
+                .update_freq_vote(FreqBound::Max, "powerhint_max_freq", 300_000)
+                .expect("cap max_freq");
+            assert_eq!(domain.voter_freq_hz(FreqBound::Max, "max_freq"), 300_000_000);
             assert_eq!(domain.cur_freq_hz(), 300_000_000);
-            domain.update_max_freq_vote("powerhint_max_freq", 0).expect("clear max_freq with 0");
-            assert_eq!(domain.max_voter_freq_hz("max_freq"), 1_094_000_000);
+            domain
+                .update_freq_vote(FreqBound::Max, "powerhint_max_freq", 0)
+                .expect("clear max_freq with 0");
+            assert_eq!(domain.voter_freq_hz(FreqBound::Max, "max_freq"), 1_094_000_000);
             assert_eq!(domain.cur_freq_hz(), 396_000_000);
             domain.set_power_control(false).expect("set power control auto");
             assert!(!domain.power_control_is_on());
@@ -1287,7 +1278,9 @@ mod tests {
 
         // Record power and min-frequency votes BEFORE any `PowerElementProvider` is connected.
         domain.set_power_control(true).expect("power control before provider");
-        domain.update_min_freq_vote("powerhint_min_freq", 576_000).expect("vote before provider");
+        domain
+            .update_freq_vote(FreqBound::Min, "powerhint_min_freq", 576_000)
+            .expect("vote before provider");
         assert_eq!(backend.leased_power_koid.load(Ordering::SeqCst), 0);
         assert_eq!(backend.leased_clock_koid.load(Ordering::SeqCst), 0);
 
@@ -1341,34 +1334,61 @@ mod tests {
             assert_eq!(domain.set_power_control(true), error!(EIO));
 
             // 2. Topology::Lease rejection on `GetClockSpeedLevel` returns EIO.
-            assert_eq!(domain.update_min_freq_vote("powerhint_min_freq", 396_000), error!(EIO));
+            assert_eq!(
+                domain.update_freq_vote(FreqBound::Min, "powerhint_min_freq", 396_000),
+                error!(EIO)
+            );
 
             // 3. `ZX_ERR_NOT_SUPPORTED` from `GetClockSpeedLevel` is gracefully ignored (Ok(()))
-            // and latches `clock_speed_level_supported = false` so subsequent votes (including
+            // and latches `min_bound.supported = false` so subsequent votes (including
             // after dropping to 0 Hz or switching target frequencies) do not make additional
             // FIDL calls.
-            assert_eq!(domain.update_min_freq_vote("powerhint_min_freq", 576_000), Ok(()));
-            assert_eq!(domain.update_min_freq_vote("soft_min_freq", 576_000), Ok(()));
-            assert_eq!(domain.update_min_freq_vote("soft_min_freq", 0), Ok(()));
-            assert_eq!(domain.update_min_freq_vote("powerhint_min_freq", 0), Ok(()));
-            assert_eq!(domain.update_min_freq_vote("powerhint_min_freq", 576_000), Ok(()));
-            assert_eq!(domain.update_min_freq_vote("powerhint_min_freq", 396_000), Ok(()));
+            assert_eq!(
+                domain.update_freq_vote(FreqBound::Min, "powerhint_min_freq", 576_000),
+                Ok(())
+            );
+            assert_eq!(domain.update_freq_vote(FreqBound::Min, "soft_min_freq", 576_000), Ok(()));
+            assert_eq!(domain.update_freq_vote(FreqBound::Min, "soft_min_freq", 0), Ok(()));
+            assert_eq!(domain.update_freq_vote(FreqBound::Min, "powerhint_min_freq", 0), Ok(()));
+            assert_eq!(
+                domain.update_freq_vote(FreqBound::Min, "powerhint_min_freq", 576_000),
+                Ok(())
+            );
+            assert_eq!(
+                domain.update_freq_vote(FreqBound::Min, "powerhint_min_freq", 396_000),
+                Ok(())
+            );
 
             // 4. Non-`NOT_SUPPORTED` errors from `SetClockLimit` propagate EIO, while
             // `ZX_ERR_NOT_SUPPORTED` is gracefully ignored (Ok(())) and latches
-            // `clock_limit_supported = false` across subsequent transitions (including dropping
-            // to 0 Hz so `max_votes` becomes empty).
-            assert_eq!(domain.update_max_freq_vote("powerhint_max_freq", 396_000), error!(EIO));
-            assert_eq!(domain.update_max_freq_vote("powerhint_max_freq", 576_000), Ok(()));
-            assert_eq!(domain.update_max_freq_vote("powerhint_max_freq", 0), Ok(()));
-            assert_eq!(domain.update_max_freq_vote("powerhint_max_freq", 972_000), Ok(()));
-            assert_eq!(domain.update_max_freq_vote("powerhint_max_freq", 576_000), Ok(()));
-            assert_eq!(domain.update_max_freq_vote("powerhint_max_freq", 396_000), Ok(()));
+            // `max_bound.supported = false` across subsequent transitions (including dropping
+            // to 0 Hz so `max_bound.votes` becomes empty).
+            assert_eq!(
+                domain.update_freq_vote(FreqBound::Max, "powerhint_max_freq", 396_000),
+                error!(EIO)
+            );
+            assert_eq!(
+                domain.update_freq_vote(FreqBound::Max, "powerhint_max_freq", 576_000),
+                Ok(())
+            );
+            assert_eq!(domain.update_freq_vote(FreqBound::Max, "powerhint_max_freq", 0), Ok(()));
+            assert_eq!(
+                domain.update_freq_vote(FreqBound::Max, "powerhint_max_freq", 972_000),
+                Ok(())
+            );
+            assert_eq!(
+                domain.update_freq_vote(FreqBound::Max, "powerhint_max_freq", 576_000),
+                Ok(())
+            );
+            assert_eq!(
+                domain.update_freq_vote(FreqBound::Max, "powerhint_max_freq", 396_000),
+                Ok(())
+            );
             domain
         })
         .await;
         // 396_000_000 was queried once and 576_000_000 was queried once on each method before
-        // latching `clock_speed_level_supported = false` and `clock_limit_supported = false`.
+        // latching `min_bound.supported = false` and `max_bound.supported = false`.
         assert_eq!(backend.clock_speed_calls.load(Ordering::SeqCst), 2);
         assert_eq!(backend.clock_limit_calls.load(Ordering::SeqCst), 2);
         assert_eq!(backend.capped_clock_hz.load(Ordering::SeqCst), 0);
@@ -1400,8 +1420,8 @@ mod tests {
         ));
 
         // 1. Concurrent `NOT_SUPPORTED` (older generation) + `Ok` (newer generation) must drop
-        // the newer lease/handle rather than installing it after `clock_*_supported` latches to
-        // `false`.
+        // the newer lease/handle rather than installing it after `min_bound.supported` /
+        // `max_bound.supported` latches to `false`.
         let (provider1_client, provider1_server) =
             create_endpoints::<fmagma::PowerElementProviderMarker>();
         let mut stream1 = provider1_server.into_stream();
@@ -1427,7 +1447,7 @@ mod tests {
         init_fut.await;
 
         let d1 = Arc::clone(&domain);
-        let min_v1 = fasync::unblock(move || d1.update_min_freq_vote("v1", 576_000));
+        let min_v1 = fasync::unblock(move || d1.update_freq_vote(FreqBound::Min, "v1", 576_000));
         let min_resp1 = match stream1.next().await.expect("min req1").expect("fidl") {
             fmagma::PowerElementProviderRequest::GetClockSpeedLevel { payload, responder } => {
                 assert_eq!(payload.hz, Some(576_000_000));
@@ -1437,7 +1457,7 @@ mod tests {
         };
 
         let d2 = Arc::clone(&domain);
-        let min_v2 = fasync::unblock(move || d2.update_min_freq_vote("v2", 921_000));
+        let min_v2 = fasync::unblock(move || d2.update_freq_vote(FreqBound::Min, "v2", 921_000));
         let min_resp2 = match stream1.next().await.expect("min req2").expect("fidl") {
             fmagma::PowerElementProviderRequest::GetClockSpeedLevel { payload, responder } => {
                 assert_eq!(payload.hz, Some(921_000_000));
@@ -1446,7 +1466,7 @@ mod tests {
             other => panic!("unexpected request: {other:?}"),
         };
 
-        // Older generation latches `clock_speed_level_supported = false` first; newer generation
+        // Older generation latches `min_bound.supported = false` first; newer generation
         // then succeeds in FIDL + Power Broker lease acquisition, and must drop `new_lease`.
         min_resp1.send(Err(zx::Status::NOT_SUPPORTED.into_raw())).expect("send NOT_SUPPORTED");
         assert_eq!(min_v1.await, Ok(()));
@@ -1462,9 +1482,8 @@ mod tests {
         assert_eq!(min_v2.await, Ok(()));
         {
             let state = domain.state.lock();
-            assert!(!state.clock_speed_level_supported);
-            assert!(state.min_freq_lease.is_none());
-            assert!(state.applied_min_freq_hz.is_none());
+            assert!(!state.min_bound.supported);
+            assert!(state.min_bound.applied.is_none());
         }
         {
             let broker_tokens = backend.active_broker_tokens.lock();
@@ -1481,7 +1500,7 @@ mod tests {
 
         // Same interleaving on `SetClockLimit`.
         let d1 = Arc::clone(&domain);
-        let max_v1 = fasync::unblock(move || d1.update_max_freq_vote("v1", 576_000));
+        let max_v1 = fasync::unblock(move || d1.update_freq_vote(FreqBound::Max, "v1", 576_000));
         let max_resp1 = match stream1.next().await.expect("max req1").expect("fidl") {
             fmagma::PowerElementProviderRequest::SetClockLimit { payload, responder } => {
                 assert_eq!(payload.hz, Some(576_000_000));
@@ -1491,7 +1510,7 @@ mod tests {
         };
 
         let d2 = Arc::clone(&domain);
-        let max_v2 = fasync::unblock(move || d2.update_max_freq_vote("v2", 396_000));
+        let max_v2 = fasync::unblock(move || d2.update_freq_vote(FreqBound::Max, "v2", 396_000));
         let max_resp2 = match stream1.next().await.expect("max req2").expect("fidl") {
             fmagma::PowerElementProviderRequest::SetClockLimit { payload, responder } => {
                 assert_eq!(payload.hz, Some(396_000_000));
@@ -1513,9 +1532,8 @@ mod tests {
         assert_eq!(max_v2.await, Ok(()));
         {
             let state = domain.state.lock();
-            assert!(!state.clock_limit_supported);
-            assert!(state.max_freq_limit_handle.is_none());
-            assert!(state.applied_max_freq_hz.is_none());
+            assert!(!state.max_bound.supported);
+            assert!(state.max_bound.applied.is_none());
         }
         assert!(
             limit_server_ep
@@ -1525,13 +1543,13 @@ mod tests {
         drop(stream1);
 
         // Reset votes before testing provider transport-error cleanup.
-        assert_eq!(domain.update_min_freq_vote("v1", 0), Ok(()));
-        assert_eq!(domain.update_min_freq_vote("v2", 0), Ok(()));
-        assert_eq!(domain.update_max_freq_vote("v1", 0), Ok(()));
-        assert_eq!(domain.update_max_freq_vote("v2", 0), Ok(()));
+        assert_eq!(domain.update_freq_vote(FreqBound::Min, "v1", 0), Ok(()));
+        assert_eq!(domain.update_freq_vote(FreqBound::Min, "v2", 0), Ok(()));
+        assert_eq!(domain.update_freq_vote(FreqBound::Max, "v1", 0), Ok(()));
+        assert_eq!(domain.update_freq_vote(FreqBound::Max, "v2", 0), Ok(()));
 
-        // 2. Transport error (`reset_provider`) when `min_freq_generation` advanced while the lock
-        // was dropped must still clear `provider`, `applied_*_freq_hz`, and all active provider
+        // 2. Transport error (`reset_provider`) when `min_bound.generation` advanced while the lock
+        // was dropped must still clear `provider`, `applied`, and all active provider
         // leases/handles.
         let (provider2_client, provider2_server) =
             create_endpoints::<fmagma::PowerElementProviderMarker>();
@@ -1548,8 +1566,8 @@ mod tests {
                 provider2_client.into_channel(),
             )));
             domain_setup.set_power_control(true).expect("power on");
-            domain_setup.update_min_freq_vote("base", 396_000).expect("min 396");
-            domain_setup.update_max_freq_vote("base", 972_000).expect("max 972");
+            domain_setup.update_freq_vote(FreqBound::Min, "base", 396_000).expect("min 396");
+            domain_setup.update_freq_vote(FreqBound::Max, "base", 972_000).expect("max 972");
         });
         match stream2.next().await.expect("GetPowerGoals").expect("fidl") {
             fmagma::PowerElementProviderRequest::GetPowerGoals { responder } => {
@@ -1592,15 +1610,16 @@ mod tests {
         {
             let state = domain.state.lock();
             assert!(state.active_power_lease.is_some());
-            assert!(state.min_freq_lease.is_some());
-            assert!(state.max_freq_limit_handle.is_some());
+            assert!(state.min_bound.applied.is_some());
+            assert!(state.max_bound.applied.is_some());
         }
 
-        // Start an in-flight `GetClockSpeedLevel(576 MHz)`, then advance `min_freq_generation`
+        // Start an in-flight `GetClockSpeedLevel(576 MHz)`, then advance `min_bound.generation`
         // back to the already-applied 396 MHz while the lock is dropped, then close the provider
         // channel so the in-flight call hits `PEER_CLOSED` (`reset_provider = true`).
         let d_err = Arc::clone(&domain);
-        let err_fut = fasync::unblock(move || d_err.update_min_freq_vote("boost", 576_000));
+        let err_fut =
+            fasync::unblock(move || d_err.update_freq_vote(FreqBound::Min, "boost", 576_000));
         let pending_resp = match stream2.next().await.expect("boost req").expect("fidl") {
             fmagma::PowerElementProviderRequest::GetClockSpeedLevel { payload, responder } => {
                 assert_eq!(payload.hz, Some(576_000_000));
@@ -1608,7 +1627,7 @@ mod tests {
             }
             other => panic!("unexpected request: {other:?}"),
         };
-        assert_eq!(domain.update_min_freq_vote("boost", 0), Ok(()));
+        assert_eq!(domain.update_freq_vote(FreqBound::Min, "boost", 0), Ok(()));
         drop(pending_resp);
         drop(stream2);
         assert_eq!(err_fut.await, error!(EIO));
@@ -1616,11 +1635,9 @@ mod tests {
         {
             let state = domain.state.lock();
             assert!(state.provider.is_none());
-            assert!(state.applied_min_freq_hz.is_none());
-            assert!(state.applied_max_freq_hz.is_none());
             assert!(state.active_power_lease.is_none());
-            assert!(state.min_freq_lease.is_none());
-            assert!(state.max_freq_limit_handle.is_none());
+            assert!(state.min_bound.applied.is_none());
+            assert!(state.max_bound.applied.is_none());
         }
         assert!(
             active_limit_server
