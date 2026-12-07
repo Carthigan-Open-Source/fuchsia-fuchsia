@@ -10,11 +10,6 @@ fuchsia_package("cpu_profiler") {
   subpackages = [ "//src/performance/profiler_session_manager" ]
 }
 
-group("tests") {
-  testonly = true
-  deps = [ "tests" ]
-}
-
 group("e2e_tests") {
   testonly = true
   deps = [ "tests:e2e_tests" ]

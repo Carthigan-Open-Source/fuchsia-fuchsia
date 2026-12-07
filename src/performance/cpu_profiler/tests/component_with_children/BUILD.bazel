@@ -91,6 +91,7 @@ fx_package(
         ":child",
         ":component_with_children_component",
     ],
+    visibility = ["//src/performance/cpu_profiler/tests:__pkg__"],
 )
 
 # LINT.ThenChange(BUILD.gn)

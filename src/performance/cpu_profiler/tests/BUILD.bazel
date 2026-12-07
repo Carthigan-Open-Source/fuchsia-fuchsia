@@ -1,0 +1,160 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "cpu_profiler_integration_test_bin",
+    testonly = True,
+    srcs = [
+        "component_controlling_test.cc",
+        "integration_test.cc",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.cpu.profiler:fuchsia.cpu.profiler_cpp",
+        "//sdk/fidl/fuchsia.sys2:fuchsia.sys2_cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/fdio",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fsl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/performance/lib/fxt",
+        "//zircon/system/ulib/trace-reader",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_packaged_binary(
+    name = "cpu_profiler_integration_test_packaged_bin",
+    testonly = True,
+    binary = ":cpu_profiler_integration_test_bin",
+    binary_name = "cpu_profiler_integration_test",
+)
+
+fx_component_manifest(
+    name = "cpu_profiler_integration_test_component-manifest",
+    testonly = True,
+    component_name = "cpu_profiler_integration_test_component",
+    includes = [
+        "//sdk/lib/inspect:offer.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/cpu_profiler_integration_test.cml",
+)
+
+fx_test_component(
+    name = "cpu_profiler_integration_test_component",
+    compiled_manifest = ":cpu_profiler_integration_test_component-manifest",
+    test_type = "system",
+    deps = [":cpu_profiler_integration_test_packaged_bin"],
+)
+
+fx_packaged_binary(
+    name = "demo_target_packaged_bin",
+    testonly = True,
+    binary = "//src/performance/cpu_profiler/tests/demo_target:bin",
+    binary_name = "demo_target",
+)
+
+fx_packaged_binary(
+    name = "thread_spawner_packaged_bin",
+    testonly = True,
+    binary = "//src/performance/cpu_profiler/tests/thread_spawner",
+    binary_name = "thread_spawner",
+)
+
+fx_package(
+    name = "cpu_profiler_integration_test_package",
+    package_name = "cpu_profiler_integration_test",
+    components = [
+        "//src/performance/cpu_profiler:cpu_profiler_component",
+        "//src/performance/cpu_profiler/tests/demo_target:demo_target_component",
+    ],
+    resources = [
+        # Include some executables for the tests to launch.
+        ":demo_target_packaged_bin",
+        ":thread_spawner_packaged_bin",
+    ],
+    subpackages = [
+        "//src/performance/cpu_profiler/tests/component_with_children",
+        "//src/performance/cpu_profiler/tests/demo_target",
+    ],
+    test_components = [":cpu_profiler_integration_test_component"],
+)
+
+fx_test(
+    name = "cpu_profiler_integration_test",
+    max_log_severity = "ERROR",
+    package = ":cpu_profiler_integration_test_package",
+    parallel = 1,
+)
+
+fx_cc_binary(
+    name = "cpu_profiler_unittest_bin",
+    testonly = True,
+    srcs = [
+        "fxt_writer_test.cc",
+        "job_watcher_test.cc",
+        "process_watcher_test.cc",
+        "sampler_test.cc",
+        "targets_test.cc",
+    ],
+    deps = [
+        "//src/lib/fxl/test:gtest_main",
+        "//src/performance/cpu_profiler:lib",
+        "//src/performance/lib/fxt",
+    ],
+)
+
+fx_unittest_package(
+    name = "cpu_profiler_unittests",
+    unit_tests = [":cpu_profiler_unittest_bin"],
+)
+
+fx_cc_binary(
+    name = "gtest_target_bin",
+    testonly = True,
+    srcs = ["gtest_target.cc"],
+    deps = [
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
+
+fx_unittest_component(
+    name = "gtest_target_component",
+    binary = ":gtest_target_bin",
+    component_name = "gtest_target",
+)
+
+# E2E fixture package launched by //src/performance/cpu_profiler/tests/end_to_end
+# at fuchsia-pkg://fuchsia.com/gtest_target#meta/gtest_target.cm. Intentionally
+# not wrapped in fx_test() because it is not a standalone test.
+fx_package(
+    name = "gtest_target",
+    test_components = [":gtest_target_component"],
+)

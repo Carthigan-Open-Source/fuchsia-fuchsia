@@ -11,5 +11,6 @@ bazel_fuchsia_package("component_with_children") {
   testonly = true
   bazel_config = "fuchsia_platform"
   package_name = "component_with_children"
+  visibility = [ "//src/performance/cpu_profiler/tests:*" ]
 }
 # LINT.ThenChange(BUILD.bazel)

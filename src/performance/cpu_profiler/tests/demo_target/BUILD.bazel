@@ -49,4 +49,5 @@ fx_package(
     name = "demo_target",
     testonly = True,
     components = [":demo_target_component"],
+    visibility = ["//src/performance/cpu_profiler/tests:__pkg__"],
 )
