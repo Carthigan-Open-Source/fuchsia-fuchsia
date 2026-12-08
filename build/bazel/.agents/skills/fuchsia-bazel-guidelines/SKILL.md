@@ -129,6 +129,23 @@ files][bazel-build], and [tests and test suites][bazel-tests]).
     `rust_*` from `@rules_rust//`.
   - **Go and Python:** Fuchsia has no custom wrappers; load directly from
     `@io_bazel_rules_go//go...` and `@rules_python//python...`.
+- **Python Pyrefly checks (`no-pyrefly` policy):** `pyrefly_aspect`
+  (`//build/bazel/aspects/pyrefly.bzl`) automatically type-checks first-party
+  Bazel Python targets against `//:pyproject.toml`. Declare direct Python
+  imports in `deps`; when updating `.py` files, follow
+  [fuchsia-python-best-practices](/.agents/skills/fuchsia-python-best-practices/SKILL.md).
+  Restrict `tags = ["no-pyrefly"]` as follows:
+  - **New targets:** Do not add `tags = ["no-pyrefly"]`, except for generated
+    untyped files (such as `*_pb2.py` paired with `.pyi` stubs) or third-party
+    prebuilt wheel targets under `//build/prebuilt/third_party/...`.
+  - **GN-to-Bazel migrations:** Fix Pyrefly errors directly when small. If
+    pre-existing errors (for example, from GN `enable_mypy = false`) would bloat
+    the migration CL, temporarily add `tags = ["no-pyrefly"]` with a tracking
+    bug comment (for example, `TODO(https://fxbug.dev/575968075)`), to be
+    removed in a follow-up CL. On dual-built `bazel2gn` `py_library()` and
+    `py_binary()` targets that previously ran mypy in GN, add `#
+    @bazel2gn:raw_attribute:enable_mypy = true` to avoid dropping type checking
+    in both builds ([Python mypy][bazel2gn-mypy]).
 - **Platform and CPU constraints (`target_compatible_with`):** See [BUILD.bazel
   files][bazel-target-compat] for full details:
   - **Host targets:** Host tools, host tests, and host-only libraries must set
@@ -220,6 +237,9 @@ and documented SHAC exemptions:
     subsystem LCA, removing redundant `visibility` on package-private targets),
     `BUILD.bazel` section ordering, string quoting, and `fuchsia_` naming
     cleanup on non-SDK platform targets.
+  - Non-exempt new targets tagged `no-pyrefly`, or temporary migration `tags =
+    ["no-pyrefly"]` opt-outs missing a tracking bug comment (for example,
+    `TODO(https://fxbug.dev/575968075)`).
 
 ## Verification and review workflow
 
@@ -251,7 +271,10 @@ fx build
   `exports_files()` set explicit visibility.
 - [ ] No `@fuchsia_sdk//`, `@internal_sdk//`, `@rules_fuchsia//`, or `fuchsia_*`
   definitions in platform packages.
-- [ ] Platform C/C++ and Rust targets use `fx_cc_*` and `rustc_*` wrappers.
+- [ ] Platform C/C++ and Rust targets use `fx_cc_*` and `rustc_*` wrappers;
+  Python targets declare direct imports in `deps`, omit `tags = ["no-pyrefly"]`
+  on non-exempt new targets, and document temporary migration opt-outs with a
+  tracking bug.
 - [ ] Host tools and host-only libraries use `HOST_OS_CONSTRAINTS` (not
   `HOST_CONSTRAINTS` or `@platforms//os:linux`), and `target_compatible_with`
   does not accidentally narrow multi-platform libraries.
@@ -267,3 +290,4 @@ fx build
 [bazel-target-compat]: /docs/development/languages/bazel/style/build_files.md#target-compatible-with
 [bazel-tests]: /docs/development/languages/bazel/style/tests.md
 [header-template]: /build/bazel/references/build_bazel_header_template.md
+[bazel2gn-mypy]: /build/tools/bazel2gn/README.md#python-mypy
