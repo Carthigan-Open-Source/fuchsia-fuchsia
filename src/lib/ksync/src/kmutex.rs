@@ -42,7 +42,7 @@ impl<Class: LockClass, M: RawLock> KMutex<Class, M> {
     }
 
     /// Acquires the lock, using the default policy, and registers the active loop node.
-    #[inline]
+    #[inline(always)]
     pub fn lock(&self) -> impl PinInit<KMutexGuard<'_, Class, M>, core::convert::Infallible>
     where
         <M as RawLock>::DefaultPolicy: ExclusiveLockPolicy<M, AcquireArgs = ()>,
@@ -52,7 +52,7 @@ impl<Class: LockClass, M: RawLock> KMutex<Class, M> {
 
     /// Acquires the lock with arguments, using the default policy, and registers the active loop
     /// node.
-    #[inline]
+    #[inline(always)]
     pub fn lock_with(
         &self,
         args: <<M as RawLock>::DefaultPolicy as LockPolicy<M>>::AcquireArgs,
@@ -61,7 +61,7 @@ impl<Class: LockClass, M: RawLock> KMutex<Class, M> {
     }
 
     /// Acquires the lock, using the specified policy, and registers the active loop node.
-    #[inline]
+    #[inline(always)]
     pub fn lock_policy<P: ExclusiveLockPolicy<M, AcquireArgs = ()>>(
         &self,
     ) -> impl PinInit<KMutexGuard<'_, Class, M, P>, core::convert::Infallible> {
@@ -70,7 +70,7 @@ impl<Class: LockClass, M: RawLock> KMutex<Class, M> {
 
     /// Acquires the lock with arguments, using the specified policy, and registers the active loop
     /// node.
-    #[inline]
+    #[inline(always)]
     pub fn lock_policy_with<P: ExclusiveLockPolicy<M>>(
         &self,
         args: P::AcquireArgs,
@@ -370,13 +370,14 @@ pub struct KMutexGuard<
     M: RawLock,
     P: ExclusiveLockPolicy<M> = <M as RawLock>::DefaultPolicy,
 > {
-    // Safety invariant: When `Some(ptr)`, `ptr` points to a valid, initialized `KMutex<Class, M>`
-    // currently held exclusively by the calling thread, whose `GuardState` is active in `state` at
-    // this pinned slot's address, and whose storage remains live for as long as `from_raw`
-    // requires (through the final `release()` / `Drop`, including across any `call_unlocked`
-    // window, subject to what the policy documents for `release_raw`). Stored as
-    // `NonNull` rather than `&'a KMutex` so `from_raw` / `*_unbounded` with `'a = 'static` do not
-    // fabricate a `'static` Rust reference to a shorter-lived allocation (such as a `RefPtr`).
+    // Safety invariant: When `Some(ptr)`, until `Drop::drop` invokes `P::release_raw`, `ptr`
+    // points to a valid, initialized `KMutex<Class, M>` currently held exclusively by the calling
+    // thread, whose `GuardState` is active and tracked in `state` at this pinned slot's address,
+    // and whose storage remains live for as long as `from_raw` requires (through the final
+    // `release()` / `Drop`, including across any `call_unlocked` window, subject to what the
+    // policy documents for `release_raw`). Stored as `NonNull` rather than `&'a KMutex` so
+    // `from_raw` / `*_unbounded` with `'a = 'static` do not fabricate a `'static` Rust reference to
+    // a shorter-lived allocation (such as a `RefPtr`).
     mutex: Option<NonNull<KMutex<Class, M>>>,
 
     // Safety invariant: Pinned in place whenever `mutex` is `Some` (and across `call_unlocked`
@@ -992,8 +993,25 @@ impl<'a, Class: LockClass, M: RawLock, P: ExclusiveLockPolicy<M>> Drop
 {
     #[inline(always)]
     fn drop(&mut self) {
-        // SAFETY: A guard is only created pinned, and `self` is not moved after it is dropped.
-        unsafe { Pin::new_unchecked(self) }.release();
+        if let Some(mutex_ptr) = self.mutex {
+            // SAFETY: By the `self.mutex` and `self.state` field invariants (preserved because
+            // `KMutexGuard` is `!Unpin`, constructed only via `PinInit`, and `!Send + !Sync`),
+            // `mutex_ptr` points to a valid, initialized `KMutex<Class, M>` satisfying
+            // `NonNull::as_ref` on entry and exclusively held by the calling thread, `self.state`
+            // holds its active, tracked `GuardState` at this pinned slot's address, and the lock
+            // storage meets `P::release_raw`'s liveness requirement. `KMutex<Class, M>` is
+            // `#[repr(transparent)]` over `M`, so `mutex_ptr.cast::<M>()` preserves offset (0),
+            // alignment, and provenance without forming a reference across the release (which may
+            // allow another thread to destroy a `from_raw` lock immediately). `self.mutex` is
+            // intentionally left as `Some(mutex_ptr)` to avoid a dead store of `None`: even if it
+            // dangles once `P::release_raw` publishes the release (or unwinds), `NonNull` permits
+            // dangling pointers, `Drop::drop` runs at most once per initialized guard, and field
+            // drop glue borrows each field disjointly without exposing `self` or reading
+            // `*mutex_ptr`.
+            unsafe {
+                P::release_raw(mutex_ptr.cast::<M>(), &mut self.state);
+            }
+        }
     }
 }
 

@@ -66,7 +66,7 @@ pub unsafe trait LockPolicy<L: RawLock> {
     /// Any state changes made by `pre_validate` (such as disabling interrupts) must be paired with
     /// a subsequent [`post_validate_acquire`](Self::post_validate_acquire) and
     /// [`release`](Self::release) on the same thread.
-    #[inline]
+    #[inline(always)]
     unsafe fn pre_validate(_lock: &L, _state: &mut Self::GuardState, _args: Self::AcquireArgs) {}
 
     /// Re-runs pre-validation on an existing `GuardState` before re-acquiring the lock (e.g. in
@@ -100,7 +100,7 @@ pub unsafe trait LockPolicy<L: RawLock> {
     ///
     /// Same safety requirements as [`acquire`](Self::acquire), after
     /// [`pre_validate`](Self::pre_validate) has run on `state`.
-    #[inline]
+    #[inline(always)]
     unsafe fn post_validate_acquire(
         lock: &L,
         state: &mut Self::GuardState,

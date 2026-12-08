@@ -265,7 +265,7 @@ unsafe impl<
     type GuardState = LockdepTrackedGuardState<P::GuardState>;
     const EXTERNAL_ORDER: bool = P::EXTERNAL_ORDER;
 
-    #[inline]
+    #[inline(always)]
     unsafe fn pre_validate(
         lock: &LockdepTracked<L, LP, LOCK_FLAGS>,
         state: &mut Self::GuardState,
@@ -288,7 +288,7 @@ unsafe impl<
         }
     }
 
-    #[inline]
+    #[inline(always)]
     unsafe fn acquire(
         lock: &LockdepTracked<L, LP, LOCK_FLAGS>,
         state: &mut Self::GuardState,
@@ -301,7 +301,7 @@ unsafe impl<
         }
     }
 
-    #[inline]
+    #[inline(always)]
     unsafe fn post_validate_acquire(
         lock: &LockdepTracked<L, LP, LOCK_FLAGS>,
         state: &mut Self::GuardState,
@@ -487,7 +487,7 @@ unsafe impl<
     type GuardState = OrderedGuardState<P::GuardState>;
     const EXTERNAL_ORDER: bool = true;
 
-    #[inline]
+    #[inline(always)]
     unsafe fn pre_validate(
         lock: &LockdepTracked<L, LP, LOCK_FLAGS>,
         state: &mut Self::GuardState,
@@ -510,7 +510,7 @@ unsafe impl<
         }
     }
 
-    #[inline]
+    #[inline(always)]
     unsafe fn acquire(
         lock: &LockdepTracked<L, LP, LOCK_FLAGS>,
         state: &mut Self::GuardState,
@@ -523,7 +523,7 @@ unsafe impl<
         }
     }
 
-    #[inline]
+    #[inline(always)]
     unsafe fn post_validate_acquire(
         lock: &LockdepTracked<L, LP, LOCK_FLAGS>,
         state: &mut Self::GuardState,
@@ -750,7 +750,7 @@ macro_rules! impl_lockdep_tracked_lock_policy {
                 $crate::LockdepTrackedGuardState<<$policy as $crate::LockPolicy<$l>>::GuardState>;
             const EXTERNAL_ORDER: bool = <$policy as $crate::LockPolicy<$l>>::EXTERNAL_ORDER;
 
-            #[inline]
+            #[inline(always)]
             unsafe fn pre_validate(
                 lock: &$crate::LockdepTracked<$l, $lp, LOCK_FLAGS>,
                 state: &mut Self::GuardState,
@@ -777,7 +777,7 @@ macro_rules! impl_lockdep_tracked_lock_policy {
                 }
             }
 
-            #[inline]
+            #[inline(always)]
             unsafe fn acquire(
                 lock: &$crate::LockdepTracked<$l, $lp, LOCK_FLAGS>,
                 state: &mut Self::GuardState,
@@ -791,7 +791,7 @@ macro_rules! impl_lockdep_tracked_lock_policy {
                 }
             }
 
-            #[inline]
+            #[inline(always)]
             unsafe fn post_validate_acquire(
                 lock: &$crate::LockdepTracked<$l, $lp, LOCK_FLAGS>,
                 state: &mut Self::GuardState,
