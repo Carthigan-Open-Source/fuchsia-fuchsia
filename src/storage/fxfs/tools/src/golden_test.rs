@@ -515,13 +515,19 @@ async fn check_image(path: &Path) -> Result<(), Error> {
 
         let mut blob_list = Vec::new();
 
+        let fsck_options = fsck::FsckOptions { fail_on_warning: true, ..Default::default() };
         for (vol_name, vol_crypt, is_blob) in volumes.clone() {
             let check_fscrypt = version >= FSCRYPT_VERSION_START && vol_crypt.is_some();
             let vol_and_dir = volumes_dir
                 .mount_volume(vol_name, vol_crypt.as_ref().map(|c| c.clone()), is_blob)
                 .await?;
-            fsck::fsck_volume(&fs, vol_and_dir.volume().store().store_object_id(), vol_crypt)
-                .await?;
+            fsck::fsck_volume_with_options(
+                &fs,
+                &fsck_options,
+                vol_and_dir.volume().store().store_object_id(),
+                vol_crypt,
+            )
+            .await?;
 
             if is_blob {
                 ensure!(
@@ -552,7 +558,7 @@ async fn check_image(path: &Path) -> Result<(), Error> {
             }
         }
 
-        fsck::fsck(fs.clone()).await?;
+        fsck::fsck_with_options(fs.clone(), &fsck_options).await?;
         volumes_dir.terminate().await;
     }
     fs.close().await?;
@@ -570,12 +576,18 @@ async fn check_image(path: &Path) -> Result<(), Error> {
         )
         .await
         .context("VolumesDirectory recreation")?;
+        let fsck_options = fsck::FsckOptions { fail_on_warning: true, ..Default::default() };
         for (vol_name, vol_crypt, is_blob) in volumes {
             let vol_and_dir = volumes_dir
                 .mount_volume(vol_name, vol_crypt.as_ref().map(|c| c.clone()), is_blob)
                 .await?;
-            fsck::fsck_volume(&fs, vol_and_dir.volume().store().store_object_id(), vol_crypt)
-                .await?;
+            fsck::fsck_volume_with_options(
+                &fs,
+                &fsck_options,
+                vol_and_dir.volume().store().store_object_id(),
+                vol_crypt,
+            )
+            .await?;
             if !is_blob {
                 let (dir, server_end) = create_proxy::<fio::DirectoryMarker>();
                 vol_and_dir
@@ -588,7 +600,7 @@ async fn check_image(path: &Path) -> Result<(), Error> {
                 );
             }
         }
-        fsck::fsck(fs.clone()).await?;
+        fsck::fsck_with_options(fs.clone(), &fsck_options).await?;
         volumes_dir.terminate().await;
     }
 

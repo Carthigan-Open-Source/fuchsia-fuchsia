@@ -1453,15 +1453,30 @@ impl VolumesDirectory {
         store_id: u64,
         options: CheckOptions,
     ) -> Result<(), Error> {
+        // Hold the volumes lock across fsck and repair to prevent concurrent Mount/Check races
+        // (fsck already takes commit locks).
+        let _guard = self.lock().await;
         let fs = self.root_volume.filesystem();
         let crypt = if let Some(crypt) = options.crypt {
             Some(Arc::new(RemoteCrypt::new_with_device(crypt, fs.device())) as Arc<dyn Crypt>)
         } else {
             None
         };
-        let result = self.run_volume_fsck(fs.as_ref(), name, store_id, crypt).await?;
+        let result = self.run_volume_fsck(fs.as_ref(), name, store_id, crypt.clone()).await?;
         // TODO(https://fxbug.dev/311550633): Stash result in inspect.
-        info!(store_id:%; "{result:?}");
+        info!(
+            store_id:%,
+            fragmentation:? = result.fragmentation,
+            warnings = result.warnings.len();
+            "Volume check complete"
+        );
+        if !result.warnings.is_empty() && !fs.options().read_only {
+            if let Some(store) = fs.object_manager().store(store_id) {
+                fsck::repair_warnings(&store, crypt, &result.warnings).await;
+            } else {
+                warn!(store_id; "Store missing during warning repair");
+            }
+        }
         Ok(())
     }
 
@@ -1711,11 +1726,11 @@ mod tests {
     use crate::testing::TestFixtureOptions;
     use fidl::endpoints::{DiscoverableProtocolMarker, create_proxy, create_request_stream};
     use fidl_fuchsia_fs::AdminMarker;
-    use fidl_fuchsia_fs_startup::{CreateOptions, MountOptions, VolumeProxy};
+    use fidl_fuchsia_fs_startup::{CheckOptions, CreateOptions, MountOptions, VolumeProxy};
     use fidl_fuchsia_fxfs as ffxfs;
     use fidl_fuchsia_fxfs::{
-        CryptRequest, DebugMarker, FxfsKey, KeyPurpose, ProfileIdentifier, ProfileManagerMarker,
-        WrappedKey,
+        CryptMarker, CryptRequest, DebugMarker, FxfsKey, KeyPurpose, ProfileIdentifier,
+        ProfileManagerMarker, WrappedKey,
     };
     use fidl_fuchsia_io as fio;
     use fuchsia_async as fasync;
@@ -1732,11 +1747,12 @@ mod tests {
     use fxfs::lock_keys;
     use fxfs::object_handle::{INVALID_OBJECT_ID, ObjectHandle};
     use fxfs::object_store::allocator::Allocator;
+    use fxfs::object_store::project_id::ProjectId;
     use fxfs::object_store::transaction::{LockKey, Options};
     use fxfs::object_store::volume::root_volume;
     use fxfs::object_store::{
-        AttributeId, AttributeKey, NewChildStoreOptions, ObjectDescriptor, ObjectKey, ObjectStore,
-        ObjectValue,
+        AttributeId, AttributeKey, BytesAndNodes, NewChildStoreOptions, ObjectDescriptor,
+        ObjectKey, ObjectStore, ObjectValue,
     };
     use fxfs_crypto::Crypt;
     use fxfs_insecure_crypto::new_insecure_crypt;
@@ -5736,5 +5752,149 @@ mod tests {
 
         volumes_directory.terminate().await;
         filesystem.close().await.expect("close failed");
+    }
+
+    // `VolumesDirectory::handle_check` takes a FIDL `ClientEnd<CryptMarker>` rather than an
+    // `Arc<dyn Crypt>`, so serve an in-process `CryptService` with the insecure test keys.
+    fn new_insecure_crypt_client() -> (fidl::endpoints::ClientEnd<CryptMarker>, fasync::Task<()>) {
+        let crypt_service = fxfs_crypt::CryptService::new();
+        crypt_service
+            .add_wrapping_key(0, fxfs_insecure_crypto::DATA_KEY.to_vec())
+            .expect("add_wrapping_key failed");
+        crypt_service
+            .add_wrapping_key(1, fxfs_insecure_crypto::METADATA_KEY.to_vec())
+            .expect("add_wrapping_key failed");
+        crypt_service.set_active_key(KeyPurpose::Data, 0).expect("set_active_key failed");
+        crypt_service.set_active_key(KeyPurpose::Metadata, 1).expect("set_active_key failed");
+        let (client, stream) = create_request_stream::<CryptMarker>();
+        let task = fasync::Task::spawn(async move {
+            let _ = crypt_service.handle_request(fxfs_crypt::Services::Crypt(stream)).await;
+        });
+        (client, task)
+    }
+
+    async fn create_encrypted_volume_with_warning(crypt: Arc<dyn Crypt>) -> (DeviceHolder, u64) {
+        let device = DeviceHolder::new(FakeDevice::new(8192, 512));
+        let filesystem = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let store_id = {
+            let volumes_directory = VolumesDirectory::new(
+                root_volume(filesystem.clone()).await.expect("root_volume failed"),
+                Weak::new(),
+                None,
+                Arc::new(PageFaultCounter::new().expect("PageFaultCounter::new failed")),
+                MemoryPressureConfig::default(),
+            )
+            .await
+            .expect("VolumesDirectory::new failed");
+
+            let vol = volumes_directory
+                .create_and_mount_volume("enc_vol", Some(crypt), false, CreateOptions::default())
+                .await
+                .expect("create_and_mount_volume failed");
+            let store = vol.volume().store();
+            let store_id = store.store_object_id();
+            let mut transaction =
+                store.new_transaction(lock_keys![], Options::default()).await.expect("new_txn");
+            transaction.merge_bytes_and_nodes(
+                store_id,
+                ObjectKey::project_usage(
+                    store.root_directory_object_id(),
+                    ProjectId::new(7).unwrap(),
+                ),
+                BytesAndNodes { bytes: 1024, nodes: 1 },
+            );
+            transaction.commit().await.expect("commit failed");
+            volumes_directory.terminate().await;
+            store_id
+        };
+        filesystem.close().await.expect("close failed");
+        (filesystem.take_device().await, store_id)
+    }
+
+    #[fuchsia::test]
+    async fn test_handle_check_skips_repair_when_read_only() {
+        let crypt: Arc<dyn Crypt> = Arc::new(new_insecure_crypt());
+        let (crypt_client, _crypt_task) = new_insecure_crypt_client();
+        let (device, store_id) = create_encrypted_volume_with_warning(crypt.clone()).await;
+
+        device.reopen(true);
+        let read_only_fs = FxFilesystemBuilder::new()
+            .read_only(true)
+            .open(device)
+            .await
+            .expect("open read_only_fs failed");
+        {
+            let read_only_volumes = VolumesDirectory::new(
+                root_volume(read_only_fs.clone()).await.expect("root_volume failed"),
+                Weak::new(),
+                None,
+                Arc::new(PageFaultCounter::new().expect("PageFaultCounter::new failed")),
+                MemoryPressureConfig::default(),
+            )
+            .await
+            .expect("VolumesDirectory::new failed");
+            read_only_volumes
+                .handle_check(
+                    "enc_vol",
+                    store_id,
+                    CheckOptions { crypt: Some(crypt_client), ..Default::default() },
+                )
+                .await
+                .expect("read-only handle_check failed");
+            read_only_volumes.terminate().await;
+        }
+        let fail_on_warning_options = FsckOptions { fail_on_warning: true, ..Default::default() };
+        fsck_volume_with_options(
+            read_only_fs.as_ref(),
+            &fail_on_warning_options,
+            store_id,
+            Some(crypt),
+        )
+        .await
+        .expect_err("read-only handle_check should not have repaired");
+        read_only_fs.close().await.expect("close read_only_fs failed");
+    }
+
+    #[fuchsia::test]
+    async fn test_handle_check_repairs_locked_encrypted_volume() {
+        let crypt: Arc<dyn Crypt> = Arc::new(new_insecure_crypt());
+        let (crypt_client, _crypt_task) = new_insecure_crypt_client();
+        let (device, store_id) = create_encrypted_volume_with_warning(crypt.clone()).await;
+
+        device.reopen(false);
+        let writable_fs = FxFilesystem::open(device).await.expect("open writable_fs failed");
+        {
+            let writable_volumes = VolumesDirectory::new(
+                root_volume(writable_fs.clone()).await.expect("root_volume failed"),
+                Weak::new(),
+                None,
+                Arc::new(PageFaultCounter::new().expect("PageFaultCounter::new failed")),
+                MemoryPressureConfig::default(),
+            )
+            .await
+            .expect("VolumesDirectory::new failed");
+            let store = writable_fs.object_manager().store(store_id).unwrap();
+            assert!(store.is_locked());
+            writable_volumes
+                .handle_check(
+                    "enc_vol",
+                    store_id,
+                    CheckOptions { crypt: Some(crypt_client), ..Default::default() },
+                )
+                .await
+                .expect("writable handle_check failed");
+            assert!(store.is_locked());
+            writable_volumes.terminate().await;
+        }
+        let fail_on_warning_options = FsckOptions { fail_on_warning: true, ..Default::default() };
+        fsck_volume_with_options(
+            writable_fs.as_ref(),
+            &fail_on_warning_options,
+            store_id,
+            Some(crypt),
+        )
+        .await
+        .expect("expected fsck to pass after handle_check repair");
+        writable_fs.close().await.expect("close writable_fs failed");
     }
 }

@@ -501,7 +501,12 @@ impl Component {
         .await;
         self.crash_reporter.report_result(FsckScope::Filesystem, &collector, &res);
         // TODO(https://fxbug.dev/311550633): Stash ok res in inspect.
-        info!("handle_check for fs: {:?}", res?);
+        let result = res?;
+        info!(
+            fragmentation:? = result.fragmentation,
+            warnings = result.warnings.len();
+            "handle_check for fs complete"
+        );
         Ok(())
     }
 

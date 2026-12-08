@@ -2230,7 +2230,16 @@ impl ObjectStore {
     /// Unlocks a store so that it is ready to be used.
     /// This is not thread-safe.
     pub async fn unlock(self: &Arc<Self>, crypt: Arc<dyn Crypt>) -> Result<(), Error> {
-        self.unlock_inner(crypt, /*read_only=*/ false).await
+        self.unlock_inner(crypt, /*read_only=*/ false, /*reap_graveyard=*/ true).await
+    }
+
+    /// Unlocks a store for writing without queueing an asynchronous graveyard reap. Must only be
+    /// used when opening with exclusive access until closed.
+    pub(crate) async fn unlock_without_reap(
+        self: &Arc<Self>,
+        crypt: Arc<dyn Crypt>,
+    ) -> Result<(), Error> {
+        self.unlock_inner(crypt, /*read_only=*/ false, /*reap_graveyard=*/ false).await
     }
 
     /// Unlocks a store so that it is ready to be read from.
@@ -2241,7 +2250,7 @@ impl ObjectStore {
     /// flush, although the store might still be flushed during other operations.
     /// This is not thread-safe.
     pub async fn unlock_read_only(self: &Arc<Self>, crypt: Arc<dyn Crypt>) -> Result<(), Error> {
-        self.unlock_inner(crypt, /*read_only=*/ true).await
+        self.unlock_inner(crypt, /*read_only=*/ true, /*reap_graveyard=*/ false).await
     }
 
     // This function is *not* thread-safe.  Callers must ensure mutual exclusion when unlocking.
@@ -2249,6 +2258,7 @@ impl ObjectStore {
         self: &Arc<Self>,
         crypt: Arc<dyn Crypt>,
         read_only: bool,
+        reap_graveyard: bool,
     ) -> Result<(), Error> {
         // To avoid blocking compactions while waiting for a stalled crypt service during store
         // unlock, we perform all crypt operations outside of the flush lock. `CryptFields` tracks
@@ -2551,7 +2561,9 @@ impl ObjectStore {
             self.flush_with_reason(FlushReason::EncryptedMutations).await?;
 
             // Reap purged files within this store.
-            let _ = self.filesystem().ensure_local().graveyard().initial_reap(&self).await?;
+            if reap_graveyard {
+                let _ = self.filesystem().ensure_local().graveyard().initial_reap(&self).await?;
+            }
         }
 
         // Return and cancel the clean up.
