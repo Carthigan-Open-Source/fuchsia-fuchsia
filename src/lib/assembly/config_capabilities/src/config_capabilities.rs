@@ -180,7 +180,7 @@ mod tests {
     use assert_matches::assert_matches;
     use cm_rust::{ComponentDecl, ExposeDecl, ExposeSource, ExposeTarget};
     use fidl::unpersist;
-    use fidl_fuchsia_component_decl::Component;
+    use fidl_fuchsia_component_decl_common::Component;
     use fuchsia_archive::Utf8Reader;
     use fuchsia_pkg::PackageName;
     use pretty_assertions::assert_eq;
