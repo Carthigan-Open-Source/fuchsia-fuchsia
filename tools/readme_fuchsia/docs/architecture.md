@@ -91,10 +91,11 @@ depends only on the Go standard library.
     and `ignored_files`) read by `//scripts/shac/readme_fuchsia.star`.
 -   **`README.fuchsia.template`**: Annotated starter template for authors
     creating new `README.fuchsia` files.
--   **`BUILD.bazel` & `BUILD.gn`**: Bazel definitions (`tests`,
-    `readme_fuchsia_lib`, `main`, `readme_fuchsia_bin`, `readme_fuchsia_test`,
-    `main_test`, and `docs_contract_test`, with `:tests` exported to
-    `//tools:host_tests`) plus the GN `bazel_host_tool` bridge.
+-   **`BUILD.bazel` & `BUILD.gn`**: Bazel definitions (`readme_fuchsia_lib`,
+    `main`, `readme_fuchsia_bin`, `readme_fuchsia_test`, `main_test`, and
+    `docs_contract_test`) plus the GN `bazel_host_tool` bridge. Host test
+    targets are package-private and discovered automatically by
+    `//tools:bazel_tests` (`//tools/...`).
 
 ## 3. Reflection-Driven Schema Mechanics
 
@@ -248,11 +249,17 @@ Validated `README.fuchsia` directives feed external consumers beyond
     zero unknown fields, all Markdown docs are indexed in `AGENTS.md` and free
     of Markdown tables, and every documented `fx readme_fuchsia` command and
     flag resolves against `commandSpecs()`).
--   **Suite registration**: All test targets are grouped in `:tests` and
-    registered in `//tools:host_tests`.
+-   **Test discovery**: All `host_go_test` targets are package-private and
+    discovered automatically by `bazel_test_suite("bazel_tests")` in
+    `//tools/BUILD.gn` (`tests = [ "//tools/..." ]`), which feeds
+    `//tools:tests_no_e2e` and `//tools:tests`. Do not add rollup
+    `test_suite()` targets.
 
-Run all tests with:
+Run all tests locally with:
 
 ```bash
-fx bazel test --config=host //tools/readme_fuchsia:tests
+fx bazel test --config=host //tools/readme_fuchsia/...
 ```
+
+When `//tools:tests` (or `//tools:tests_no_e2e`) is included in your build graph,
+these targets also appear in `tests.json` and can be run with `fx test --host`.

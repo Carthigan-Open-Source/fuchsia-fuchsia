@@ -57,9 +57,6 @@ host_go_test(
     ],
     embed = [":readme_fuchsia_lib"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = [
-        "//tools/check-licenses:__pkg__",
-    ],
 )
 
 host_go_test(

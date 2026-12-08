@@ -70,11 +70,16 @@ public `README.fuchsia` syntax reference see
 -   **Build source of truth**: [`BUILD.bazel`](BUILD.bazel) defines all Go
     libraries, the host binary, and host tests. [`BUILD.gn`](BUILD.gn) is a
     thin `bazel_host_tool` bridge exposing the host binary to GN and `fx`.
--   **Run unit tests**:
+-   **Run unit tests** (discovered automatically by `//tools:bazel_tests` via
+    `//tools/...`; do not add rollup `test_suite()` targets):
 
     ```bash
-    fx bazel test --config=host //tools/readme_fuchsia:tests
+    fx bazel test --config=host //tools/readme_fuchsia/...
     ```
+
+    When `//tools:tests` (or `//tools:tests_no_e2e`) is in your `fx set` graph
+    (matching infra's runner), you can also run via `fx test --host
+    //tools/readme_fuchsia/...`.
 
 -   **Build the standalone host binary**:
 
@@ -89,7 +94,7 @@ public `README.fuchsia` syntax reference see
     `Name` and repeated `License File` lines):
 
     ```bash
-    fx bazel test --config=host //tools/check-licenses:tests
+    fx bazel test --config=host //tools/check-licenses/...
     ```
 
 -   **Format and lint** before committing:
