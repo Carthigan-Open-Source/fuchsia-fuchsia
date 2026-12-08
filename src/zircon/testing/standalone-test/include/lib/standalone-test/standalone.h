@@ -11,13 +11,30 @@
 #include <lib/zx/vmo.h>
 #include <zircon/syscalls/resource.h>
 
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
-// Forward declaration for <lib/boot-options/boot-options.h>.
-struct BootOptions;
-
 namespace standalone {
+
+struct RamReservation {
+  std::optional<uint64_t> paddr;
+  uint64_t size = 0;
+};
+
+// The subset of kernel boot options inspected by standalone C++ tests,
+// populated by parsing `boot-options.txt` via the Rust `boot-options` crate.
+struct BootOptions {
+  bool always_use_next_vdso = false;
+  uint64_t lockup_detector_heartbeat_period_ms = 0;
+  uint64_t lockup_detector_fair_starvation_threshold_ms = 0;
+  bool lockup_detector_fair_starvation_exception = false;
+  uint64_t lockup_detector_fair_starvation_relief_ms = 0;
+  uint32_t lockup_detector_fair_starvation_relief_percent = 0;
+  uint64_t lockup_detector_fair_starvation_relief_window_ms = 0;
+  std::optional<RamReservation> test_ram_reserve;
+};
 
 struct Option {
   std::string_view prefix;

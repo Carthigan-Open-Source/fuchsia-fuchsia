@@ -11,7 +11,7 @@
 
 namespace maybe_standalone {
 
-const BootOptions* GetBootOptions() {
+const standalone::BootOptions* GetBootOptions() {
   if (!standalone::GetBootOptions) {
     return nullptr;
   }

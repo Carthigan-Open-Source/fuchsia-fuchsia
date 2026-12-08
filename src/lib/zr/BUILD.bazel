@@ -29,6 +29,7 @@ rustc_library(
     visibility = [
         "//src/lib/ksync:__pkg__",
         "//src/lib/lockdep/rust:__pkg__",
+        "//src/zircon:__subpackages__",
         "//zircon/kernel:__subpackages__",
         "//zircon/system:__subpackages__",
     ],

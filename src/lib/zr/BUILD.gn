@@ -47,6 +47,7 @@ rustc_library("zr") {
     ":*",
     "//src/lib/ksync:*",
     "//src/lib/lockdep/rust:*",
+    "//src/zircon/*",
     "//zircon/kernel/*",
     "//zircon/system/*",
   ]

@@ -5,6 +5,7 @@
 #ifndef SRC_ZIRCON_TESTING_MAYBE_STANDALONE_TEST_INCLUDE_LIB_MAYBE_STANDALONE_TEST_MAYBE_STANDALONE_H_
 #define SRC_ZIRCON_TESTING_MAYBE_STANDALONE_TEST_INCLUDE_LIB_MAYBE_STANDALONE_TEST_MAYBE_STANDALONE_H_
 
+#include <lib/standalone-test/standalone.h>
 #include <lib/zx/channel.h>
 #include <lib/zx/resource.h>
 #include <lib/zx/result.h>
@@ -13,9 +14,6 @@
 
 #include <optional>
 #include <string_view>
-
-// Forward declaration for <lib/boot-options/boot-options.h>.
-struct BootOptions;
 
 namespace maybe_standalone {
 
@@ -33,7 +31,7 @@ zx::unowned_vmo GetVmo(std::string_view name);
 zx::unowned_channel GetNsDir(std::string_view name);
 
 // This returns nullptr if not built standalone.
-const BootOptions* GetBootOptions();
+const standalone::BootOptions* GetBootOptions();
 
 }  // namespace maybe_standalone
 
