@@ -102,7 +102,8 @@ zx::result<void*> UsbEpServer::GetBuffer(RequestVariant& req, size_t min_size) {
 }
 
 std::vector<RequestVariant> UsbEpServer::DrainRequestsLocked() {
-  std::vector<RequestVariant> reqs;
+  std::vector<RequestVariant> reqs = std::move(halted_reqs_);
+  halted_reqs_.clear();
   if (current_req_) {
     reqs.push_back(std::move(current_req_->req));
     current_req_.reset();
@@ -149,10 +150,10 @@ zx_status_t UsbEpServer::Connect(
   }
   const uint64_t generation = ++connection_generation_;
   binding_ = std::make_shared<fidl::ServerBinding<fuchsia_hardware_usb_endpoint::Endpoint>>(
-      ep_->bus_->async_dispatcher(), std::move(server_end), this,
+      ep_->bus()->async_dispatcher(), std::move(server_end), this,
       [this, generation](fidl::UnbindInfo) {
         if (auto old_binding = RetireConnection(generation)) {
-          async::PostTask(ep_->bus_->async_dispatcher(),
+          async::PostTask(ep_->bus()->async_dispatcher(),
                           [old_binding = std::move(old_binding)] mutable { old_binding.reset(); });
         }
       });
@@ -166,8 +167,8 @@ void UsbEpServer::Disconnect() {
 }
 
 void UsbEpServer::QueueRequest(RequestVariant req) {
-  if (ep_->stalled_) {
-    // Do not process any requests if stalled.
+  if (is_host_ && ep_->is_stalled()) {
+    // Host transfers to a stalled endpoint immediately receive STALL (ZX_ERR_IO_REFUSED).
     RequestComplete(ZX_ERR_IO_REFUSED, 0, req);
     return;
   }
@@ -177,20 +178,39 @@ void UsbEpServer::QueueRequest(RequestVariant req) {
       fbl::AutoLock lock(&lock_);
       pending_reqs_.push(std::move(req));
     }
-    ep_->process_requests_.Post(ep_->bus_->async_dispatcher());
+    if (!ep_->is_stalled()) {
+      ep_->PostProcessRequests();
+    }
   } else {
     ep_->HandleControl(std::move(req));
   }
 }
 
-void UsbEpServer::CommonCancelAll() {
+void UsbEpServer::CommonCancelAll(zx_status_t status) {
   std::vector<RequestVariant> reqs_to_complete;
   {
     fbl::AutoLock lock(&lock_);
     reqs_to_complete = DrainRequestsLocked();
   }
   for (auto& req : reqs_to_complete) {
-    RequestComplete(ZX_ERR_IO_NOT_PRESENT, 0, req);
+    RequestComplete(status, 0, req);
+  }
+}
+
+void UsbEpServer::HoldPreHaltRequests() {
+  fbl::AutoLock lock(&lock_);
+  halted_reqs_ = DrainRequestsLocked();
+}
+
+void UsbEpServer::AbortPreHaltRequests(zx_status_t status) {
+  std::vector<RequestVariant> reqs_to_complete;
+  {
+    fbl::AutoLock lock(&lock_);
+    reqs_to_complete = std::move(halted_reqs_);
+    halted_reqs_.clear();
+  }
+  for (auto& req : reqs_to_complete) {
+    RequestComplete(status, 0, req);
   }
 }
 
@@ -320,7 +340,7 @@ void UsbEpServer::QueueRequests(QueueRequestsRequest& request,
 }
 
 void UsbEpServer::CancelAll(CancelAllCompleter::Sync& completer) {
-  CommonCancelAll();
+  CommonCancelAll(ZX_ERR_CANCELED);
   completer.Reply(zx::ok());
 }
 
@@ -370,7 +390,12 @@ void UsbVirtualEp::ProcessRequests() {
   if (bus_->connected_ != UsbVirtualBus::ConnectedState::kConnected &&
       bus_->connected_ != UsbVirtualBus::ConnectedState::kConnecting) {
     // Do not process any requests if not connected. Cancel all host requests.
-    host_.CommonCancelAll();
+    host_.CommonCancelAll(ZX_ERR_IO_NOT_PRESENT);
+    return;
+  }
+
+  if (stalled_) {
+    host_.CommonCancelAll(ZX_ERR_IO_REFUSED);
     return;
   }
 
@@ -598,24 +623,38 @@ void UsbVirtualEp::HandleControl(RequestVariant req) {
       });
 }
 
-zx::result<> UsbVirtualEp::SetStall(bool stall) {
-  stalled_ = stall;
+void UsbVirtualEp::PostProcessRequests() { process_requests_.Post(bus_->async_dispatcher()); }
 
+void UsbVirtualEp::SetStall(bool stall) {
   if (stall) {
-    std::vector<RequestVariant> reqs_to_complete;
-    {
-      fbl::AutoLock lock(&host_.lock());
-      while (!host_.pending_reqs_.empty()) {
-        reqs_to_complete.push_back(std::move(host_.pending_reqs_.front()));
-        host_.pending_reqs_.pop();
-      }
+    if (!stalled_) {
+      stalled_ = true;
+      device_.HoldPreHaltRequests();
     }
-    for (auto& req : reqs_to_complete) {
-      host_.RequestComplete(ZX_ERR_IO_REFUSED, 0, req);
-    }
+    host_.CommonCancelAll(ZX_ERR_IO_REFUSED);
+    return;
   }
 
-  return zx::ok();
+  if (!stalled_) {
+    return;
+  }
+
+  stalled_ = false;
+  device_.AbortPreHaltRequests(ZX_ERR_IO_REFUSED);
+  if (!is_control()) {
+    PostProcessRequests();
+  }
+}
+
+void UsbVirtualEp::Disable(zx_status_t status) {
+  stalled_ = false;
+  device_.CommonCancelAll(status);
+}
+
+void UsbVirtualEp::Disconnect(zx_status_t status) {
+  stalled_ = false;
+  host_.CommonCancelAll(status);
+  device_.CommonCancelAll(status);
 }
 
 }  // namespace usb_virtual_bus
