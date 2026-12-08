@@ -169,8 +169,21 @@ mod tests {
 
     #[fuchsia::test]
     fn custom_netlink_protocol_has_no_nlmsg_permissions() {
-        let protocol = SocketProtocol::from_raw(29);
-        assert_eq!(nlmsg_permission_for_netlink_protocol(protocol), None);
-        assert_eq!(legacy_permission_for_protocol_and_message_type(protocol, 0), None);
+        let route_protocol = SocketProtocol::from_raw(NETLINK_ROUTE);
+        assert_eq!(
+            nlmsg_permission_for_netlink_protocol(route_protocol),
+            Some(NetlinkRouteSocketPermission::Nlmsg.into())
+        );
+        assert_eq!(
+            legacy_permission_for_protocol_and_message_type(route_protocol, RTM_GETROUTE as u16),
+            Some(NetlinkRouteSocketPermission::NlmsgRead.into())
+        );
+
+        let custom_protocol = SocketProtocol::from_raw(29);
+        assert_eq!(nlmsg_permission_for_netlink_protocol(custom_protocol), None);
+        assert_eq!(
+            legacy_permission_for_protocol_and_message_type(custom_protocol, RTM_GETROUTE as u16),
+            None
+        );
     }
 }

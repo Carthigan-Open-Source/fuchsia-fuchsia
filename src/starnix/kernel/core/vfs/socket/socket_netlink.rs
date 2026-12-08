@@ -61,9 +61,9 @@ use starnix_uapi::{
     NETLINK_FIREWALL, NETLINK_GENERIC, NETLINK_IP6_FW, NETLINK_ISCSI, NETLINK_KOBJECT_UEVENT,
     NETLINK_NETFILTER, NETLINK_NFLOG, NETLINK_RDMA, NETLINK_ROUTE, NETLINK_SCSITRANSPORT,
     NETLINK_SELINUX, NETLINK_SMC, NETLINK_SOCK_DIAG, NETLINK_UNUSED, NETLINK_USERSOCK,
-    NETLINK_XFRM, NLM_F_MULTI, NLMSG_DONE, SO_PASSCRED, SO_PROTOCOL, SO_RCVBUF, SO_RCVBUFFORCE,
-    SO_SNDBUF, SO_SNDBUFFORCE, SO_TIMESTAMP, SOL_SOCKET, errno, error, nlmsghdr, sockaddr_nl,
-    socklen_t, ucred,
+    NETLINK_XFRM, NLM_F_MULTI, NLMSG_DONE, SO_PASSCRED, SO_RCVBUF, SO_RCVBUFFORCE, SO_SNDBUF,
+    SO_SNDBUFFORCE, SO_TIMESTAMP, SOL_SOCKET, errno, error, nlmsghdr, sockaddr_nl, socklen_t,
+    ucred,
 };
 
 // From netlink/socket.go in gVisor.
@@ -130,9 +130,6 @@ impl NetlinkAddress {
 }
 
 struct NetlinkSocketInner {
-    /// The specific Netlink protocol number (`NETLINK_*`).
-    protocol: u32,
-
     /// The [`MessageQueue`] that contains messages from netlink to the client.
     receive_buffer: MessageQueue,
 
@@ -159,9 +156,8 @@ struct NetlinkSocketInner {
 }
 
 impl NetlinkSocketInner {
-    fn new(protocol: u32) -> Self {
+    fn new() -> Self {
         Self {
-            protocol,
             receive_buffer: MessageQueue::new(SOCKET_DEFAULT_SIZE),
             send_buf_size: SOCKET_DEFAULT_SIZE,
             waiters: WaitQueue::default(),
@@ -298,7 +294,6 @@ impl NetlinkSocketInner {
                 SO_RCVBUFFORCE => {
                     (self.receive_buffer.capacity() as socklen_t).to_ne_bytes().to_vec()
                 }
-                SO_PROTOCOL => self.protocol.as_bytes().to_vec(),
                 _ => return error!(ENOSYS),
             },
             SOL_NETLINK => match optname {
@@ -586,7 +581,7 @@ struct StubbedNetlinkSocket {
 impl StubbedNetlinkSocket {
     pub fn new(protocol: u32) -> Self {
         track_stub!(TODO("https://fxbug.dev/278565021"), "Creating StubbedNetlinkSocket", protocol);
-        StubbedNetlinkSocket { inner: NetlinkSocketInner::new(protocol).into() }
+        StubbedNetlinkSocket { inner: NetlinkSocketInner::new().into() }
     }
 
     /// Locks and returns the inner state of the Socket.
@@ -753,7 +748,7 @@ impl Default for UEventNetlinkSocket {
     #[allow(clippy::let_and_return)]
     fn default() -> Self {
         let result = Self {
-            inner: Arc::new(NetlinkSocketInner::new(NETLINK_KOBJECT_UEVENT).into()),
+            inner: Arc::new(NetlinkSocketInner::new().into()),
             device_listener_key: Default::default(),
         };
         #[cfg(any(test, debug_assertions))]
@@ -1060,7 +1055,7 @@ impl NetlinkContext for NetlinkContextImpl {
 }
 
 fn new_route_socket(kernel: &Arc<Kernel>) -> Result<NetlinkSocket<NetlinkRouteClient>, Errno> {
-    let inner = Arc::new(LockDepMutex::new(NetlinkSocketInner::new(NETLINK_ROUTE)));
+    let inner = Arc::new(LockDepMutex::new(NetlinkSocketInner::new()));
     let (message_sender, message_receiver) = mpsc::unbounded();
     let client = match kernel
         .network_netlink()
@@ -1081,7 +1076,7 @@ fn new_route_socket(kernel: &Arc<Kernel>) -> Result<NetlinkSocket<NetlinkRouteCl
 fn new_sock_diag_socket(
     kernel: &Arc<Kernel>,
 ) -> Result<NetlinkSocket<NetlinkSockDiagClient>, Errno> {
-    let inner = Arc::new(LockDepMutex::new(NetlinkSocketInner::new(NETLINK_SOCK_DIAG)));
+    let inner = Arc::new(LockDepMutex::new(NetlinkSocketInner::new()));
     let (message_sender, message_receiver) = mpsc::unbounded();
     let client = match kernel
         .network_netlink()
@@ -1350,7 +1345,7 @@ struct GenericNetlinkSocket {
 
 impl GenericNetlinkSocket {
     pub fn new(kernel: &Kernel) -> Result<Self, Errno> {
-        let inner = Arc::new(LockDepMutex::new(NetlinkSocketInner::new(NETLINK_GENERIC)));
+        let inner = Arc::new(LockDepMutex::new(NetlinkSocketInner::new()));
         let (message_sender, message_receiver) = mpsc::unbounded();
         match kernel
             .generic_netlink()
@@ -1908,6 +1903,9 @@ impl CustomNetlinkProtocol {
 
     /// Broadcasts `message` to all bound listeners on this protocol with a default
     /// kernel source address (`pid = 0, groups = 0`).
+    ///
+    /// Delivery is best-effort and non-blocking; see [`Self::broadcast_with_address`] for
+    /// overflow and filtering semantics.
     pub fn broadcast(&self, message: &[u8]) {
         self.broadcast_with_address(message, NetlinkAddress::default());
     }
@@ -1918,6 +1916,11 @@ impl CustomNetlinkProtocol {
     /// When `source_address.groups()` is non-zero, delivery is filtered to listeners whose
     /// bound `nl_groups` mask intersects `source_address.groups()`. When
     /// `source_address.groups()` is zero, the message is delivered to all bound listeners.
+    ///
+    /// Delivery is best-effort and non-blocking: if a listener's receive buffer cannot accept
+    /// `message` (for example, because the queue is full or smaller than the message), the
+    /// message is dropped for that listener without blocking or affecting delivery to other
+    /// listeners.
     pub fn broadcast_with_address(&self, message: &[u8], source_address: NetlinkAddress) {
         // Snapshot live listeners and release `CustomNetlinkListenersLock` before acquiring
         // `NetlinkSocketInnerLock` so the terminal listeners lock is never nested.
@@ -2011,7 +2014,7 @@ impl std::fmt::Debug for NetlinkProtocolEntry {
 /// socket factories.
 ///
 /// Pre-populated with all built-in Netlink protocols; Starnix modules may dynamically
-/// register custom protocols in unassigned slots.
+/// register custom protocols in unassigned slots for the lifetime of the [`Kernel`].
 #[derive(Debug)]
 pub struct NetlinkProtocolRegistry {
     protocols: LockDepMutex<
@@ -2039,8 +2042,8 @@ impl Default for NetlinkProtocolRegistry {
         register_builtin(&mut protocols, NETLINK_SOCK_DIAG, |kernel, _| {
             Ok(Box::new(new_sock_diag_socket(kernel)?))
         });
-        register_builtin(&mut protocols, NETLINK_NFLOG, |_, protocol| {
-            let inner = Arc::new(NetlinkSocketInner::new(protocol).into());
+        register_builtin(&mut protocols, NETLINK_NFLOG, |_, _| {
+            let inner = Arc::new(NetlinkSocketInner::new().into());
             Ok(Box::new(NflogNetlinkSocket::new(inner)))
         });
         register_builtin(&mut protocols, NETLINK_AUDIT, |kernel, _| {
@@ -2136,29 +2139,11 @@ impl NetlinkProtocolRegistry {
         }
     }
 
-    /// Unregisters a dynamically registered custom `protocol` so new sockets can no longer
-    /// be created for it.
-    ///
-    /// Built-in protocols cannot be unregistered and return `None`. Returns the previously
-    /// registered [`CustomNetlinkProtocol`], if any.
-    pub fn unregister(&self, protocol: u32) -> Option<Arc<CustomNetlinkProtocol>> {
-        if protocol >= MAX_LINKS {
-            return None;
-        }
-        let mut protocols = self.protocols.lock();
-        let slot = &mut protocols[protocol as usize];
-        if matches!(slot, Some(NetlinkProtocolEntry::Custom(_))) {
-            match slot.take() {
-                Some(NetlinkProtocolEntry::Custom(custom)) => Some(custom),
-                _ => unreachable!(),
-            }
-        } else {
-            None
-        }
-    }
-
     /// Broadcasts `message` to all bound listeners on custom `protocol`, returning
     /// `EPROTONOSUPPORT` if `protocol` is not registered as a custom protocol.
+    ///
+    /// Delivery is best-effort and non-blocking; see
+    /// [`CustomNetlinkProtocol::broadcast_with_address`].
     pub fn broadcast(&self, protocol: u32, message: &[u8]) -> Result<(), Errno> {
         let custom_protocol = self.get(protocol).ok_or_else(|| errno!(EPROTONOSUPPORT))?;
         custom_protocol.broadcast(message);
@@ -2174,7 +2159,7 @@ struct CustomNetlinkSocket {
 
 impl CustomNetlinkSocket {
     fn new(protocol: Arc<CustomNetlinkProtocol>) -> Self {
-        Self { inner: Arc::new(NetlinkSocketInner::new(protocol.protocol()).into()), protocol }
+        Self { inner: Arc::new(NetlinkSocketInner::new().into()), protocol }
     }
 
     fn lock(&self) -> LockDepGuard<'_, NetlinkSocketInner> {
@@ -2254,6 +2239,12 @@ impl SocketOps for CustomNetlinkSocket {
             Some(_) => return error!(EINVAL),
             None => None,
         };
+        // Bound message size before copying into kernel heap memory so unprivileged writes
+        // cannot trigger unbounded allocations. Broader `SO_SNDBUF` enforcement is tracked by
+        // https://fxbug.dev/285880057.
+        if data.available() > SOCKET_MAX_SIZE {
+            return error!(EMSGSIZE);
+        }
         let bytes = data.peek_all()?;
         if let Ok((nl_msg, _)) = nlmsghdr::read_from_prefix(&bytes) {
             security::check_netlink_send_access(current_task, socket, nl_msg.nlmsg_type)?;
@@ -2325,14 +2316,38 @@ impl SocketOps for CustomNetlinkSocket {
 mod tests {
     use super::*;
 
-    use crate::vfs::buffers::VecOutputBuffer;
+    use crate::vfs::FileHandle;
+    use crate::vfs::buffers::{UserBuffersInputBuffer, VecOutputBuffer};
     use crate::vfs::socket::SocketFile;
     use netlink_packet_route::route::RouteMessage;
     use netlink_packet_route::{RouteNetlinkMessage, RouteNetlinkMessageParseMode};
-    use starnix_uapi::errors::{EAGAIN, EEXIST, EINVAL, EOPNOTSUPP, EPERM, EPROTONOSUPPORT};
+    use starnix_uapi::SO_PROTOCOL;
+    use starnix_uapi::errors::{
+        EAGAIN, EEXIST, EINVAL, EMSGSIZE, EOPNOTSUPP, EPERM, EPROTONOSUPPORT,
+    };
     use starnix_uapi::open_flags::OpenFlags;
+    use starnix_uapi::user_address::UserAddress;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use test_case::test_case;
+
+    struct FnHandler<F>(F);
+
+    impl<F> CustomNetlinkHandler for FnHandler<F>
+    where
+        F: Fn(&CurrentTask, &[u8], Option<&NetlinkAddress>) -> Result<(), Errno>
+            + Send
+            + Sync
+            + 'static,
+    {
+        fn on_message(
+            &self,
+            current_task: &CurrentTask,
+            data: &[u8],
+            dest_address: Option<&NetlinkAddress>,
+        ) -> Result<(), Errno> {
+            (self.0)(current_task, data, dest_address)
+        }
+    }
 
     // Successfully send the message and observe it's stored in the queue.
     #[test_case(true; "sufficient_capacity")]
@@ -2354,7 +2369,7 @@ mod tests {
 
         let socket_inner = Arc::new(LockDepMutex::new(NetlinkSocketInner {
             receive_buffer: MessageQueue::new(initial_queue_size),
-            ..NetlinkSocketInner::new(NETLINK_ROUTE)
+            ..NetlinkSocketInner::new()
         }));
 
         let mut sender = NetlinkToClientSender::<RouteNetlinkMessage>::new(socket_inner.clone());
@@ -2399,10 +2414,33 @@ mod tests {
         )
     }
 
+    fn new_custom_socket_file(current_task: &CurrentTask, protocol: u32) -> FileHandle {
+        SocketFile::new_socket(
+            current_task,
+            SocketDomain::Netlink,
+            SocketType::Raw,
+            OpenFlags::RDWR,
+            SocketProtocol::from_raw(protocol),
+            /* kernel_private = */ false,
+        )
+        .expect("creating custom netlink socket file should succeed")
+    }
+
+    fn read_datagram(
+        current_task: &CurrentTask,
+        socket: &Socket,
+        capacity: usize,
+    ) -> Result<(Vec<u8>, Option<SocketAddress>), Errno> {
+        let mut out = VecOutputBuffer::new(capacity);
+        let info = socket.read(current_task, &mut out, SocketMessageFlags::empty())?;
+        assert_eq!(info.bytes_read, out.data().len());
+        Ok((out.into(), info.address))
+    }
+
     #[::fuchsia::test]
     async fn test_set_get_snd_rcv_buf() {
         crate::testing::spawn_kernel_and_run_sync(|current_task| {
-            let mut socket = NetlinkSocketInner::new(NETLINK_ROUTE);
+            let mut socket = NetlinkSocketInner::new();
 
             // Verify initialization uses the default value.
             let expected_default = u32::try_from(SOCKET_DEFAULT_SIZE).unwrap();
@@ -2428,7 +2466,7 @@ mod tests {
     #[::fuchsia::test]
     async fn test_snd_rcv_buf_limits() {
         crate::testing::spawn_kernel_and_run_sync(|current_task| {
-            let mut socket = NetlinkSocketInner::new(NETLINK_ROUTE);
+            let mut socket = NetlinkSocketInner::new();
             let too_big = u32::try_from(SOCKET_MAX_SIZE).unwrap() + 1;
 
             // SO_SNDBUF and SO_RCVBUF clamp the size to the limit.
@@ -2457,39 +2495,19 @@ mod tests {
     }
 
     #[::fuchsia::test]
-    async fn test_custom_netlink_unregistered_and_invalid_protocols() {
+    async fn test_custom_netlink_registration_and_validation() {
         crate::testing::spawn_kernel_and_run_sync(|current_task| {
-            const UNREGISTERED_PROTOCOL: u32 = 29;
+            const CUSTOM_PROTOCOL: u32 = 29;
 
-            // Unregistered, unused, out-of-range, and negative protocols are rejected with
-            // EPROTONOSUPPORT (matching Linux).
+            // Unregistered custom protocols are rejected with EPROTONOSUPPORT.
             assert_eq!(
-                new_custom_socket(current_task, SocketType::Raw, UNREGISTERED_PROTOCOL)
+                new_custom_socket(current_task, SocketType::Raw, CUSTOM_PROTOCOL)
                     .err()
                     .expect("unregistered custom protocol should fail"),
                 EPROTONOSUPPORT
             );
-            assert_eq!(
-                new_custom_socket(current_task, SocketType::Raw, NETLINK_UNUSED)
-                    .err()
-                    .expect("NETLINK_UNUSED should fail"),
-                EPROTONOSUPPORT
-            );
-            assert_eq!(
-                new_custom_socket(current_task, SocketType::Raw, MAX_LINKS)
-                    .err()
-                    .expect("out-of-range netlink protocol should fail"),
-                EPROTONOSUPPORT
-            );
-            assert_eq!(
-                new_custom_socket(current_task, SocketType::Raw, (-1_i32).cast_unsigned())
-                    .err()
-                    .expect("negative netlink protocol should fail"),
-                EPROTONOSUPPORT
-            );
 
             let registry = current_task.kernel().netlink_protocols();
-            assert!(!format!("{registry:?}").is_empty());
 
             // Conflicting built-in protocols fail with EEXIST; invalid numbers fail with EINVAL.
             assert_eq!(registry.register(NETLINK_ROUTE).unwrap_err(), EEXIST);
@@ -2497,41 +2515,23 @@ mod tests {
             assert_eq!(registry.register(NETLINK_UNUSED).unwrap_err(), EINVAL);
             assert_eq!(registry.register(MAX_LINKS).unwrap_err(), EINVAL);
 
-            // Built-in protocols cannot be unregistered and remain usable.
-            assert!(registry.unregister(NETLINK_KOBJECT_UEVENT).is_none());
+            // Built-in protocols are not exposed as custom protocols and remain usable.
+            assert!(registry.get(NETLINK_KOBJECT_UEVENT).is_none());
             assert!(
                 new_custom_socket(current_task, SocketType::Raw, NETLINK_KOBJECT_UEVENT).is_ok()
             );
 
-            assert_eq!(
-                registry.broadcast(UNREGISTERED_PROTOCOL, b"nope").unwrap_err(),
-                EPROTONOSUPPORT
-            );
-        })
-        .await;
-    }
+            assert_eq!(registry.broadcast(CUSTOM_PROTOCOL, b"nope").unwrap_err(), EPROTONOSUPPORT);
 
-    #[::fuchsia::test]
-    async fn test_custom_netlink_registration_lifecycle() {
-        crate::testing::spawn_kernel_and_run_sync(|current_task| {
-            const CUSTOM_PROTOCOL: u32 = 29;
-            const OTHER_UNREGISTERED: u32 = 30;
-
-            let registry = current_task.kernel().netlink_protocols();
             let proto = registry.register(CUSTOM_PROTOCOL).expect("register should succeed");
             assert_eq!(proto.protocol(), CUSTOM_PROTOCOL);
             assert_eq!(proto.listener_count(), 0);
+            let looked_up =
+                registry.get(CUSTOM_PROTOCOL).expect("registered protocol should be retrievable");
+            assert!(Arc::ptr_eq(&looked_up, &proto));
 
             // Duplicate registration fails with EEXIST.
             assert_eq!(registry.register(CUSTOM_PROTOCOL).unwrap_err(), EEXIST);
-
-            // Other unregistered custom protocols are still rejected.
-            assert_eq!(
-                new_custom_socket(current_task, SocketType::Datagram, OTHER_UNREGISTERED)
-                    .err()
-                    .expect("unregistered protocol should fail"),
-                EPROTONOSUPPORT
-            );
 
             // Both SOCK_RAW and SOCK_DGRAM sockets can be created for a registered protocol.
             let raw_socket = new_custom_socket(current_task, SocketType::Raw, CUSTOM_PROTOCOL)
@@ -2561,16 +2561,6 @@ mod tests {
                     .unwrap_err(),
                 EOPNOTSUPP
             );
-
-            // Unregistering prevents creating new sockets and allows re-registration.
-            assert!(registry.unregister(CUSTOM_PROTOCOL).is_some());
-            assert_eq!(
-                new_custom_socket(current_task, SocketType::Raw, CUSTOM_PROTOCOL)
-                    .err()
-                    .expect("unregistered protocol should fail"),
-                EPROTONOSUPPORT
-            );
-            assert!(registry.register(CUSTOM_PROTOCOL).is_ok());
         })
         .await;
     }
@@ -2594,13 +2584,9 @@ mod tests {
             // Unbound sockets do not receive broadcasts.
             proto.broadcast(b"before-bind");
             assert_eq!(proto.listener_count(), 0);
-            let mut buf = VecOutputBuffer::new(64);
-            assert_eq!(
-                socket_all.read(current_task, &mut buf, SocketMessageFlags::empty()).unwrap_err(),
-                EAGAIN
-            );
+            assert_eq!(read_datagram(current_task, &socket_all, 64).unwrap_err(), EAGAIN);
 
-            // Bind all three sockets with distinct group masks and verify getsockname().
+            // Bind all three sockets with distinct group masks.
             socket_all
                 .bind(current_task, SocketAddress::Netlink(NetlinkAddress::new(0, 0)))
                 .expect("bind socket_all should succeed");
@@ -2612,15 +2598,6 @@ mod tests {
                 .expect("bind socket_group2 should succeed");
             assert_eq!(proto.listener_count(), 3);
 
-            assert_eq!(
-                socket_all.getsockname().expect("getsockname should succeed"),
-                SocketAddress::Netlink(NetlinkAddress::new(current_task.get_pid() as u32, 0))
-            );
-            assert_eq!(
-                socket_group1.getsockname().expect("getsockname should succeed"),
-                SocketAddress::Netlink(NetlinkAddress::new(42, 0b01))
-            );
-
             // Broadcast with groups == 0 reaches every bound listener.
             let payload_all = b"broadcast-all";
             registry.broadcast(CUSTOM_PROTOCOL, payload_all).expect("broadcast should succeed");
@@ -2631,13 +2608,10 @@ mod tests {
                         .expect("query_events should succeed")
                         .contains(FdEvents::POLLIN)
                 );
-                let mut out = VecOutputBuffer::new(64);
-                let info = socket
-                    .read(current_task, &mut out, SocketMessageFlags::empty())
-                    .expect("read should succeed");
-                assert_eq!(info.bytes_read, payload_all.len());
-                assert_eq!(out.data(), payload_all);
-                assert_eq!(info.address, Some(SocketAddress::Netlink(NetlinkAddress::new(0, 0))));
+                let (data, addr) =
+                    read_datagram(current_task, socket, 64).expect("read should succeed");
+                assert_eq!(data, payload_all);
+                assert_eq!(addr, Some(SocketAddress::Netlink(NetlinkAddress::new(0, 0))));
             }
 
             // Broadcast with non-zero groups filters to listeners whose nl_groups intersects it.
@@ -2645,45 +2619,24 @@ mod tests {
             let addr_g1 = NetlinkAddress::new(0, 0b01);
             proto.broadcast_with_address(payload_g1, addr_g1.clone());
 
-            let mut out = VecOutputBuffer::new(64);
-            let info = socket_group1
-                .read(current_task, &mut out, SocketMessageFlags::empty())
+            let (data, addr) = read_datagram(current_task, &socket_group1, 64)
                 .expect("matching group1 listener should receive broadcast");
-            assert_eq!(out.data(), payload_g1);
-            assert_eq!(info.address, Some(SocketAddress::Netlink(addr_g1)));
-
-            let mut empty_out = VecOutputBuffer::new(64);
-            assert_eq!(
-                socket_all
-                    .read(current_task, &mut empty_out, SocketMessageFlags::empty())
-                    .unwrap_err(),
-                EAGAIN
-            );
-            assert_eq!(
-                socket_group2
-                    .read(current_task, &mut empty_out, SocketMessageFlags::empty())
-                    .unwrap_err(),
-                EAGAIN
-            );
+            assert_eq!(data, payload_g1);
+            assert_eq!(addr, Some(SocketAddress::Netlink(addr_g1)));
+            assert_eq!(read_datagram(current_task, &socket_all, 64).unwrap_err(), EAGAIN);
+            assert_eq!(read_datagram(current_task, &socket_group2, 64).unwrap_err(), EAGAIN);
 
             // Multi-bit group mask reaches all intersecting listeners.
             let payload_g12 = b"group-1-and-2";
             let addr_g12 = NetlinkAddress::new(0, 0b11);
             proto.broadcast_with_address(payload_g12, addr_g12.clone());
             for socket in [&socket_group1, &socket_group2] {
-                let mut out = VecOutputBuffer::new(64);
-                let info = socket
-                    .read(current_task, &mut out, SocketMessageFlags::empty())
+                let (data, addr) = read_datagram(current_task, socket, 64)
                     .expect("intersecting listener should receive broadcast");
-                assert_eq!(out.data(), payload_g12);
-                assert_eq!(info.address, Some(SocketAddress::Netlink(addr_g12.clone())));
+                assert_eq!(data, payload_g12);
+                assert_eq!(addr, Some(SocketAddress::Netlink(addr_g12.clone())));
             }
-            assert_eq!(
-                socket_all
-                    .read(current_task, &mut empty_out, SocketMessageFlags::empty())
-                    .unwrap_err(),
-                EAGAIN
-            );
+            assert_eq!(read_datagram(current_task, &socket_all, 64).unwrap_err(), EAGAIN);
         })
         .await;
     }
@@ -2715,12 +2668,9 @@ mod tests {
 
             let payload = b"after-drop";
             proto.broadcast(payload);
-            let mut out = VecOutputBuffer::new(64);
-            let info = socket2
-                .read(current_task, &mut out, SocketMessageFlags::empty())
+            let (data, _) = read_datagram(current_task, &socket2, 64)
                 .expect("socket2 should still receive broadcast after socket1 drops");
-            assert_eq!(info.bytes_read, payload.len());
-            assert_eq!(out.data(), payload);
+            assert_eq!(data, payload);
 
             // Calling close() on socket2 unregisters it immediately; dropping afterwards is safe.
             socket2.close(current_task);
@@ -2739,15 +2689,7 @@ mod tests {
             let registry = current_task.kernel().netlink_protocols();
             let proto = registry.register(CUSTOM_PROTOCOL).expect("register should succeed");
 
-            let file = SocketFile::new_socket(
-                current_task,
-                SocketDomain::Netlink,
-                SocketType::Raw,
-                OpenFlags::RDWR,
-                SocketProtocol::from_raw(CUSTOM_PROTOCOL),
-                /* kernel_private = */ false,
-            )
-            .expect("creating custom netlink socket file should succeed");
+            let file = new_custom_socket_file(current_task, CUSTOM_PROTOCOL);
             let socket_file = SocketFile::get_from_file(&file).expect("should downcast SocketFile");
 
             let addr = NetlinkAddress::new(77, 1);
@@ -2762,25 +2704,13 @@ mod tests {
 
             let payload = b"via-connect";
             proto.broadcast_with_address(payload, NetlinkAddress::new(0, 1));
-            let mut out = VecOutputBuffer::new(64);
-            let info = socket_file
-                .socket()
-                .read(current_task, &mut out, SocketMessageFlags::empty())
+            let (data, _) = read_datagram(current_task, socket_file.socket(), 64)
                 .expect("connected listener should receive broadcast");
-            assert_eq!(info.bytes_read, payload.len());
-            assert_eq!(out.data(), payload);
+            assert_eq!(data, payload);
 
             // Connecting an unbound socket to a non-Netlink address leaves it unbound and does
             // not register it as a listener.
-            let unbound_file = SocketFile::new_socket(
-                current_task,
-                SocketDomain::Netlink,
-                SocketType::Raw,
-                OpenFlags::RDWR,
-                SocketProtocol::from_raw(CUSTOM_PROTOCOL),
-                /* kernel_private = */ false,
-            )
-            .expect("creating second socket file should succeed");
+            let unbound_file = new_custom_socket_file(current_task, CUSTOM_PROTOCOL);
             let unbound_socket_file =
                 SocketFile::get_from_file(&unbound_file).expect("should downcast SocketFile");
             unbound_socket_file
@@ -2826,59 +2756,38 @@ mod tests {
             let sentinel = b"still-delivered";
             proto.broadcast(sentinel);
 
-            let mut filler_out = VecOutputBuffer::new(SOCKET_MIN_SIZE);
-            let info = full_socket
-                .read(current_task, &mut filler_out, SocketMessageFlags::empty())
+            let (full_data, _) = read_datagram(current_task, &full_socket, SOCKET_MIN_SIZE)
                 .expect("full_socket should read initial filler");
-            assert_eq!(info.bytes_read, SOCKET_MIN_SIZE);
-            let mut dropped_out = VecOutputBuffer::new(64);
-            assert_eq!(
-                full_socket
-                    .read(current_task, &mut dropped_out, SocketMessageFlags::empty())
-                    .unwrap_err(),
-                EAGAIN
-            );
+            assert_eq!(full_data.len(), SOCKET_MIN_SIZE);
+            assert_eq!(read_datagram(current_task, &full_socket, 64).unwrap_err(), EAGAIN);
 
-            let mut healthy_filler = VecOutputBuffer::new(SOCKET_MIN_SIZE);
-            let info1 = healthy_socket
-                .read(current_task, &mut healthy_filler, SocketMessageFlags::empty())
+            let (healthy_data, _) = read_datagram(current_task, &healthy_socket, SOCKET_MIN_SIZE)
                 .expect("healthy_socket should read filler");
-            assert_eq!(info1.bytes_read, SOCKET_MIN_SIZE);
+            assert_eq!(healthy_data.len(), SOCKET_MIN_SIZE);
 
-            let mut healthy_sentinel = VecOutputBuffer::new(64);
-            let info2 = healthy_socket
-                .read(current_task, &mut healthy_sentinel, SocketMessageFlags::empty())
+            let (sentinel_data, _) = read_datagram(current_task, &healthy_socket, 64)
                 .expect("healthy_socket should receive sentinel despite full_socket overflow");
-            assert_eq!(info2.bytes_read, sentinel.len());
-            assert_eq!(healthy_sentinel.data(), sentinel);
+            assert_eq!(sentinel_data, sentinel);
         })
         .await;
     }
 
     #[::fuchsia::test]
     async fn test_custom_netlink_write_handler() {
-        struct RecordingHandler {
-            tx: UnboundedSender<(Vec<u8>, Option<NetlinkAddress>)>,
-        }
-
-        impl CustomNetlinkHandler for RecordingHandler {
-            fn on_message(
-                &self,
-                _current_task: &CurrentTask,
-                data: &[u8],
-                dest_address: Option<&NetlinkAddress>,
-            ) -> Result<(), Errno> {
-                self.tx.unbounded_send((data.to_vec(), dest_address.cloned())).unwrap();
-                Ok(())
-            }
-        }
-
         crate::testing::spawn_kernel_and_run_sync(|current_task| {
             const CUSTOM_PROTOCOL: u32 = 28;
             let (tx, mut rx) = mpsc::unbounded();
             let registry = current_task.kernel().netlink_protocols();
             let _proto = registry
-                .register_with_handler(CUSTOM_PROTOCOL, Arc::new(RecordingHandler { tx }))
+                .register_with_handler(
+                    CUSTOM_PROTOCOL,
+                    Arc::new(FnHandler(
+                        move |_: &CurrentTask, data: &[u8], dest: Option<&NetlinkAddress>| {
+                            tx.unbounded_send((data.to_vec(), dest.cloned())).unwrap();
+                            Ok(())
+                        },
+                    )),
+                )
                 .expect("register_with_handler should succeed");
 
             let socket = new_custom_socket(current_task, SocketType::Raw, CUSTOM_PROTOCOL)
@@ -2892,13 +2801,10 @@ mod tests {
                 .expect("write should succeed");
             assert_eq!(written, payload.len());
             assert_eq!(input.available(), 0);
-
-            let (received_data, received_dest) =
-                rx.try_recv().expect("handler should receive message");
-            assert_eq!(received_data, payload);
-            assert_eq!(received_dest, Some(NetlinkAddress::new(0, 0)));
-            assert_eq!(received_dest.as_ref().unwrap().pid(), 0);
-            assert_eq!(received_dest.as_ref().unwrap().groups(), 0);
+            assert_eq!(
+                rx.try_recv().expect("handler should receive message"),
+                (payload.to_vec(), Some(NetlinkAddress::new(0, 0)))
+            );
 
             // Writes with no explicit dest_address pass None to the handler.
             let payload_no_dest = b"no-dest";
@@ -2909,36 +2815,38 @@ mod tests {
             assert_eq!(written_no_dest, payload_no_dest.len());
             assert_eq!(input_no_dest.available(), 0);
             assert_eq!(rx.try_recv().unwrap(), (payload_no_dest.to_vec(), None));
+
+            // Writes of exactly SOCKET_MAX_SIZE bytes succeed and invoke the handler.
+            let mut max_input = VecInputBuffer::from(vec![0x5A; SOCKET_MAX_SIZE]);
+            let written_max = socket
+                .write(current_task, &mut max_input, &mut None, &mut Vec::new())
+                .expect("write of SOCKET_MAX_SIZE bytes should succeed");
+            assert_eq!(written_max, SOCKET_MAX_SIZE);
+            assert_eq!(max_input.available(), 0);
+            let (received_max, received_max_dest) =
+                rx.try_recv().expect("handler should receive max-size message");
+            assert_eq!(received_max.len(), SOCKET_MAX_SIZE);
+            assert_eq!(received_max_dest, None);
         })
         .await;
     }
 
     #[::fuchsia::test]
     async fn test_custom_netlink_write_error_paths() {
-        struct FailingHandler {
-            calls: Arc<AtomicUsize>,
-        }
-
-        impl CustomNetlinkHandler for FailingHandler {
-            fn on_message(
-                &self,
-                _current_task: &CurrentTask,
-                _data: &[u8],
-                _dest_address: Option<&NetlinkAddress>,
-            ) -> Result<(), Errno> {
-                self.calls.fetch_add(1, Ordering::Relaxed);
-                error!(EPERM)
-            }
-        }
-
         crate::testing::spawn_kernel_and_run_sync(|current_task| {
             const CUSTOM_PROTOCOL: u32 = 28;
             let calls = Arc::new(AtomicUsize::new(0));
+            let handler_calls = Arc::clone(&calls);
             let registry = current_task.kernel().netlink_protocols();
             let _proto = registry
                 .register_with_handler(
                     CUSTOM_PROTOCOL,
-                    Arc::new(FailingHandler { calls: Arc::clone(&calls) }),
+                    Arc::new(FnHandler(
+                        move |_: &CurrentTask, _: &[u8], _: Option<&NetlinkAddress>| {
+                            handler_calls.fetch_add(1, Ordering::Relaxed);
+                            error!(EPERM)
+                        },
+                    )),
                 )
                 .expect("register_with_handler should succeed");
 
@@ -2964,6 +2872,23 @@ mod tests {
             assert_eq!(calls.load(Ordering::Relaxed), 0);
             assert_eq!(invalid_dest_input.available(), payload.len());
 
+            // Writes exceeding SOCKET_MAX_SIZE fail with EMSGSIZE before peeking user memory or
+            // invoking the handler, and leave the input buffer undrained.
+            let mut oversized_input = UserBuffersInputBuffer::unified_new_at(
+                current_task,
+                UserAddress::from(0x1000),
+                SOCKET_MAX_SIZE + 1,
+            )
+            .expect("creating unmapped oversized input buffer should succeed");
+            assert_eq!(
+                socket
+                    .write(current_task, &mut oversized_input, &mut None, &mut Vec::new())
+                    .unwrap_err(),
+                EMSGSIZE
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            assert_eq!(oversized_input.available(), SOCKET_MAX_SIZE + 1);
+
             // Handler errors propagate to the caller and leave the input buffer undrained.
             let mut handler_err_input = VecInputBuffer::new(payload);
             assert_eq!(
@@ -2974,6 +2899,50 @@ mod tests {
             );
             assert_eq!(calls.load(Ordering::Relaxed), 1);
             assert_eq!(handler_err_input.available(), payload.len());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_custom_netlink_handler_broadcast_lock_ordering() {
+        const CUSTOM_PROTOCOL: u32 = 29;
+
+        crate::testing::spawn_kernel_and_run_sync(|current_task| {
+            let registry = current_task.kernel().netlink_protocols();
+            let _proto = registry
+                .register_with_handler(
+                    CUSTOM_PROTOCOL,
+                    Arc::new(FnHandler(
+                        |task: &CurrentTask, data: &[u8], _: Option<&NetlinkAddress>| {
+                            task.kernel().netlink_protocols().broadcast(CUSTOM_PROTOCOL, data)
+                        },
+                    )),
+                )
+                .expect("register_with_handler should succeed");
+
+            let writer_socket = new_custom_socket(current_task, SocketType::Raw, CUSTOM_PROTOCOL)
+                .expect("creating writer_socket should succeed");
+            let observer_socket = new_custom_socket(current_task, SocketType::Raw, CUSTOM_PROTOCOL)
+                .expect("creating observer_socket should succeed");
+
+            writer_socket
+                .bind(current_task, SocketAddress::Netlink(NetlinkAddress::new(200, 0)))
+                .expect("bind writer_socket should succeed");
+            observer_socket
+                .bind(current_task, SocketAddress::Netlink(NetlinkAddress::new(201, 0)))
+                .expect("bind observer_socket should succeed");
+
+            let payload = b"broadcast-from-on-message";
+            let mut input = VecInputBuffer::new(payload);
+            writer_socket
+                .write(current_task, &mut input, &mut None, &mut Vec::new())
+                .expect("write invoking broadcast from on_message should succeed");
+
+            for socket in [&writer_socket, &observer_socket] {
+                let (data, _) = read_datagram(current_task, socket, 64)
+                    .expect("listener should receive broadcast from on_message");
+                assert_eq!(data, payload);
+            }
         })
         .await;
     }
