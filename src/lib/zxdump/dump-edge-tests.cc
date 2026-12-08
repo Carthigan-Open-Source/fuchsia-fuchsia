@@ -23,6 +23,7 @@
 #include <gtest/gtest.h>
 
 #include "core.h"
+#include "job-archive.h"
 #include "test-file.h"
 
 #ifdef __Fuchsia__
@@ -300,6 +301,105 @@ TEST(ZxdumpTests, ProcessDumpHeadersLimitAndRemarkError) {
     });
     ASSERT_TRUE(res.is_error());
     EXPECT_EQ(res.error_value().dump_error_, std::optional<int>{99});
+  }
+}
+
+TEST(ZxdumpTests, JobDumpRemarksAndSizeAccounting) {
+  constexpr zx_koid_t kJobKoid = 7000;
+  constexpr std::string_view kAlphaName = "alpha.txt";
+  constexpr std::string_view kAlphaData = "hello job remark";
+  constexpr std::string_view kBetaName = "beta.bin";
+  constexpr std::string_view kBetaData = "odd";  // Odd size exercises 2-byte archive padding.
+
+  // Create a minimal synthetic standalone job archive with ZX_INFO_HANDLE_BASIC.
+  zxdump::testing::TestFile src_archive;
+  {
+    fbl::unique_fd fd{dup(fileno(src_archive.stdio()))};
+    ASSERT_TRUE(fd);
+    zxdump::FdWriter writer(std::move(fd));
+
+    auto hdr = zxdump::JobDump::DumpArchiveHeader(writer.WriteCallback());
+    ASSERT_TRUE(hdr.is_ok()) << hdr.error_value();
+
+    const zx_info_handle_basic_t basic = {
+        .koid = kJobKoid,
+        .type = ZX_OBJ_TYPE_JOB,
+    };
+    const std::string member_name =
+        std::string(zxdump::kJobInfoName) + "." + std::to_string(ZX_INFO_HANDLE_BASIC);
+    writer.ResetOffset();
+    auto mem_hdr = zxdump::JobDump::DumpMemberHeader(writer.WriteCallback(), 0, member_name,
+                                                     sizeof(basic), 12345);
+    ASSERT_TRUE(mem_hdr.is_ok()) << mem_hdr.error_value();
+    auto written = writer.WriteCallback()(*mem_hdr, std::as_bytes(std::span{&basic, 1}));
+    ASSERT_TRUE(written.is_ok()) << written.error_value();
+  }
+
+  zxdump::TaskHolder src_holder;
+  auto insert_src = src_holder.Insert(src_archive.RewoundFd(), /*read_memory=*/false);
+  ASSERT_TRUE(insert_src.is_ok()) << insert_src.error_value();
+  ASSERT_EQ(src_holder.root_job().koid(), kJobKoid);
+
+  // Dump the job with multiple remarks and verify CollectJob() size matches
+  // the actual bytes emitted by DumpHeaders().
+  zxdump::JobDump dump{src_holder.root_job()};
+  ASSERT_TRUE(dump.Remarks(kAlphaName, kAlphaData).is_ok());
+  ASSERT_TRUE(dump.Remarks(kBetaName, kBetaData).is_ok());
+
+  auto collected = dump.CollectJob();
+  ASSERT_TRUE(collected.is_ok()) << collected.error_value();
+
+  zxdump::testing::TestFile dst_archive;
+  {
+    fbl::unique_fd fd{dup(fileno(dst_archive.stdio()))};
+    ASSERT_TRUE(fd);
+    zxdump::FdWriter writer(std::move(fd));
+
+    auto dumped = dump.DumpHeaders(writer.AccumulateFragmentsCallback(), 12345);
+    ASSERT_TRUE(dumped.is_ok()) << dumped.error_value();
+    EXPECT_EQ(*dumped, *collected);
+
+    auto written = writer.WriteFragments();
+    ASSERT_TRUE(written.is_ok()) << written.error_value();
+    EXPECT_EQ(*written, *collected);
+  }
+
+  // Round-trip the dumped archive through TaskHolder and verify both remarks.
+  zxdump::TaskHolder dst_holder;
+  auto insert_dst = dst_holder.Insert(dst_archive.RewoundFd(), /*read_memory=*/false);
+  ASSERT_TRUE(insert_dst.is_ok()) << insert_dst.error_value();
+  EXPECT_EQ(dst_holder.root_job().koid(), kJobKoid);
+
+  const auto& remarks = dst_holder.root_job().remarks();
+  ASSERT_EQ(remarks.size(), 2u);
+  auto as_string = [](zxdump::ByteView v) {
+    return std::string_view(reinterpret_cast<const char*>(v.data()), v.size());
+  };
+  EXPECT_EQ(remarks[0].first, kAlphaName);
+  EXPECT_EQ(as_string(remarks[0].second), kAlphaData);
+  EXPECT_EQ(remarks[1].first, kBetaName);
+  EXPECT_EQ(as_string(remarks[1].second), kBetaData);
+
+  // Also verify callback error during remark name-table emission stops early.
+  {
+    zxdump::JobDump fail_dump{src_holder.root_job()};
+    ASSERT_TRUE(fail_dump.Remarks(kAlphaName, kAlphaData).is_ok());
+    ASSERT_TRUE(fail_dump.Remarks(kBetaName, kBetaData).is_ok());
+    ASSERT_TRUE(fail_dump.CollectJob().is_ok());
+
+    size_t call_count = 0;
+    auto res = fail_dump.DumpHeaders(
+        [&](size_t, zxdump::ByteView) -> fit::result<int> {
+          // Call 0 = archive magic, call 1 = "//" header, call 2 = first remark name.
+          if (call_count++ == 2) {
+            return fit::error(77);
+          }
+          return fit::ok();
+        },
+        12345);
+    ASSERT_TRUE(res.is_error());
+    EXPECT_EQ(res.error_value().dump_error_, std::optional<int>{77});
+    EXPECT_EQ(call_count, 3u);
   }
 }
 

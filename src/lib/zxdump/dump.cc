@@ -1488,7 +1488,8 @@ class JobDump::Collector : public CollectorBase<JobRemarkClass> {
     return fit::ok(kArchiveMagic.size() +        // Archive header +
                    name_table_.bytes().size() +  // name table member header +
                    name_table_size +             // name table contents +
-                   result.value());              // note members & headers.
+                   result.value() +              // note members & headers +
+                   remarks_size_bytes());        // remark members & headers.
   }
 
   auto CollectChildren() { return job_.get().children(); }
@@ -1534,7 +1535,8 @@ class JobDump::Collector : public CollectorBase<JobRemarkClass> {
       return append(name);
     };
 
-    if (!OnRemarkHeaders(finish_note_header)) {
+    if (!OnRemarkHeaders(
+            [&](ArchiveMemberHeader& header) { return !finish_note_header(header); })) {
       return fit::ok(offset);
     }
 
