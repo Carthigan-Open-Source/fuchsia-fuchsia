@@ -1424,18 +1424,18 @@ impl DirEntry {
         predicate: impl FnOnce(&DirEntryHandle) -> bool,
     ) {
         // Declare `child` before `children` so any last reference drops after releasing the lock.
-        let child;
+        let mut child = None;
         let mut children = self.children.write();
-        child = children.get(name).and_then(|weak| weak.upgrade());
-        if child.as_ref().is_none_or(predicate) {
-            children.remove(name);
-            if let Some(child) = &child {
-                child.clear_canonical_dir_entry();
-            }
+        let removed = children.remove_if(name, |entry| {
+            child = entry.upgrade();
+            child.as_ref().is_none_or(predicate)
+        });
+        if removed.is_some()
+            && let Some(child) = child
+        {
+            child.clear_canonical_dir_entry();
             std::mem::drop(children);
-            if let Some(child) = child {
-                child.destroy(mounts);
-            }
+            child.destroy(mounts);
         }
     }
 
@@ -1896,16 +1896,21 @@ impl DirEntryChildren {
         key
     }
 
+    /// Removes a child from the directory cache by name, returning the stored key and cached
+    /// entry if present.
+    fn remove_entry(&mut self, name: &FsStr) -> Option<(DirEntryChildKey, DirEntryChild)> {
+        if self.casefold {
+            let key = canonicalize_name(name);
+            self.entries.remove_entry(FsStr::new(&key))
+        } else {
+            self.entries.remove_entry(name)
+        }
+    }
+
     /// Removes a child from the directory cache by name, returning the weak reference
     /// previously stored under this name, if any.
     pub fn remove(&mut self, name: &FsStr) -> Option<Weak<DirEntry>> {
-        let removed = if self.casefold {
-            let key = canonicalize_name(name);
-            self.entries.remove(FsStr::new(&key))
-        } else {
-            self.entries.remove(name)
-        };
-        removed.and_then(DirEntryChild::into_positive)
+        self.remove_entry(name).and_then(|(_, child)| child.into_positive())
     }
 
     fn remove_negative(&mut self, key: &DirEntryChildKey) {
@@ -1914,16 +1919,42 @@ impl DirEntryChildren {
         }
     }
 
-    /// Removes a child entry if the cached weak reference matches `expected_child`.
+    /// Removes the cached entry for `name` if `predicate` returns `true`, returning the removed
+    /// entry.
+    ///
+    /// `predicate` runs while holding the parent's `children` write lock, so it must not drop an
+    /// upgraded [`DirEntryHandle`] (whose `Drop` re-acquires the parent's `children` write lock).
+    fn remove_if(
+        &mut self,
+        name: &FsStr,
+        predicate: impl FnOnce(&DirEntryChild) -> bool,
+    ) -> Option<DirEntryChild> {
+        // Optimistically remove by borrowed `&FsStr` and reinsert the existing key on `false`
+        // rather than using `BTreeMap::entry`, which requires constructing an owned
+        // `DirEntryChildKey` (`FlyByteStr`) up front and would lock the global flyweights cache
+        // for names longer than 7 bytes.
+        //
+        // TODO(https://github.com/rust-lang/rust/issues/107540): Switch to
+        // `BTreeMap::lower_bound_mut` (`peek_next` + `remove_next`) once `btree_cursors`
+        // stabilizes, to inspect and conditionally remove in place without reinserting on `false`.
+        let (key, child) = self.remove_entry(name)?;
+        if predicate(&child) {
+            Some(child)
+        } else {
+            self.entries.insert(key, child);
+            None
+        }
+    }
+
+    /// Removes a child entry if the cached positive weak reference matches `expected_child`.
     /// Returns `true` if the entry was found and removed.
     pub fn remove_if_child_matches(&mut self, name: &FsStr, expected_child: &DirEntry) -> bool {
-        if let Some(weak_child) = self.get(name) {
-            if std::ptr::eq(weak_child.as_ptr(), expected_child) {
-                let _ = self.remove(name);
-                return true;
-            }
-        }
-        false
+        self.remove_if(name, |child| {
+            child
+                .as_positive()
+                .is_some_and(|weak_child| std::ptr::eq(weak_child.as_ptr(), expected_child))
+        })
+        .is_some()
     }
 
     /// Removes and yields all cached weak child entries while preserving `casefold`.
@@ -2568,6 +2599,122 @@ mod tests {
         assert!(children.is_empty());
         children.set_casefold(true);
         assert!(children.is_casefold());
+    }
+
+    #[test]
+    fn test_dir_entry_children_remove_if() {
+        for casefold in [false, true] {
+            let mut children = DirEntryChildren::new(casefold);
+            children.insert("LongFileName.TXT".into(), Weak::new());
+
+            // Missing entry does not invoke the predicate.
+            assert!(
+                children
+                    .remove_if("missing_name".into(), |_| {
+                        panic!("predicate must not be called for missing entry")
+                    })
+                    .is_none()
+            );
+
+            let query: &FsStr =
+                if casefold { "longfilename.txt".into() } else { "LongFileName.TXT".into() };
+
+            // Returning `false` preserves the entry and its canonical key.
+            assert!(children.remove_if(query, |_| false).is_none());
+            assert!(children.get("LongFileName.TXT".into()).is_some());
+            assert_eq!(children.get("longfilename.txt".into()).is_some(), casefold);
+
+            // Returning `true` removes the entry.
+            assert!(children.remove_if(query, |_| true).is_some());
+            assert!(children.is_empty());
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_remove_child_if() {
+        spawn_kernel_and_run(async |current_task| {
+            let fs = TmpFs::new_fs(current_task.kernel());
+            let root = fs.root();
+            let mounts = &current_task.kernel().mounts;
+
+            // Missing entry does not invoke the predicate.
+            root.remove_child_if("missing".into(), mounts, |_| {
+                panic!("predicate must not be called for missing entry")
+            });
+
+            // Dead weak reference is removed without invoking the predicate.
+            root.children.write().insert("stale_entry".into(), Weak::new());
+            root.remove_child_if("stale_entry".into(), mounts, |_| {
+                panic!("predicate must not be called for dead weak entry")
+            });
+            assert!(root.children.read().get("stale_entry".into()).is_none());
+
+            // Negative entry is removed without invoking the predicate.
+            root.children.write().insert_negative("neg_entry".into());
+            root.remove_child_if("neg_entry".into(), mounts, |_| {
+                panic!("predicate must not be called for negative entry")
+            });
+            assert!(root.children.read().entry("neg_entry".into()).is_none());
+
+            // Live child is retained when predicate returns `false`, and removed when `true`.
+            let child = root.create_dir(current_task, "live_entry".into()).expect("create dir");
+            root.remove_child_if("live_entry".into(), mounts, |candidate| {
+                assert!(Arc::ptr_eq(candidate, &child));
+                false
+            });
+            assert!(!child.is_dead());
+            assert!(root.children.read().get("live_entry".into()).is_some());
+            assert!(child.node.canonical_dir_entry.lock().entry.upgrade().is_some());
+
+            root.remove_child_if("live_entry".into(), mounts, |candidate| {
+                assert!(Arc::ptr_eq(candidate, &child));
+                true
+            });
+            assert!(child.is_dead());
+            assert!(root.children.read().get("live_entry".into()).is_none());
+            assert!(child.node.canonical_dir_entry.lock().entry.upgrade().is_none());
+
+            // Dropping the last external reference inside a `false`-returning predicate must drop
+            // the local `DirEntryHandle` after releasing `children.write()` to avoid self-deadlock.
+            let uncached_node = SimpleDirectory::new().into_node(&fs, 0o755);
+            let uncached =
+                DirEntry::new_uncached(uncached_node, Some(root.clone()), "uncached_entry".into());
+            root.children.write().insert("uncached_entry".into(), Arc::downgrade(&uncached));
+            let mut external = Some(uncached);
+            root.remove_child_if("uncached_entry".into(), mounts, |candidate| {
+                assert!(Arc::ptr_eq(candidate, external.as_ref().unwrap()));
+                external.take();
+                assert_eq!(Arc::strong_count(candidate), 1);
+                false
+            });
+            assert!(root.children.read().get("uncached_entry".into()).is_none());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remove_if_child_matches() {
+        spawn_kernel_and_run(async |current_task| {
+            let fs = TmpFs::new_fs(current_task.kernel());
+            let root = fs.root();
+            let child = root.create_dir(current_task, "child".into()).expect("create dir");
+            let other = root.create_dir(current_task, "other".into()).expect("create dir");
+
+            assert!(!root.children.write().remove_if_child_matches("child".into(), &other));
+            assert!(root.children.read().get("child".into()).is_some());
+
+            // Negative entry is preserved and does not match any positive child.
+            root.children.write().insert_negative("neg_child".into());
+            assert!(!root.children.write().remove_if_child_matches("neg_child".into(), &child));
+            assert!(matches!(
+                root.children.read().entry("neg_child".into()),
+                Some(DirEntryChild::Negative)
+            ));
+
+            assert!(root.children.write().remove_if_child_matches("child".into(), &child));
+            assert!(root.children.read().get("child".into()).is_none());
+        })
+        .await;
     }
 
     #[derive(Default)]
