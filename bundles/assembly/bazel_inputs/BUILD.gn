@@ -228,7 +228,6 @@ group("usb_peripheral_drivers_base") {
 
 group("input_drivers") {
   deps = [
-    "//bundles/assembly/bazel_inputs/src/ui/input/drivers/buttons:package",
     "//bundles/assembly/bazel_inputs/src/ui/input/drivers/hid:package",
     "//bundles/assembly/bazel_inputs/src/ui/input/drivers/hid-input-report:package",
   ]

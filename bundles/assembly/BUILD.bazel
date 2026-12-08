@@ -489,7 +489,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/ui/input/drivers/buttons:package",
+            "package_target": "//src/ui/input/drivers/buttons:package",
             "driver_components": ["meta/buttons.cm"],
         },
         {

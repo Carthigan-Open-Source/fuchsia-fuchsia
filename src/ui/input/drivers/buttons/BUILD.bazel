@@ -1,0 +1,135 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:structured_config.bzl",
+    "fuchsia_structured_config_cpp_elf_lib",
+)
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:dml_parser_cc_library.bzl", "dml_parser_cc_library")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "buttons-dml",
+    dml = "meta/buttons.dml",
+    driver_name = "buttons",
+)
+
+dml_parser_cc_library(
+    name = "buttons-metadata",
+    dml = ":buttons-dml",
+)
+
+driver_bind_bytecode(
+    name = "buttons-bind",
+    bind_output = "buttons.bindbc",
+    dml = ":buttons-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fuchsia_structured_config_cpp_elf_lib(
+    name = "buttons-config",
+    cm_label = ":buttons-dml_manifest",
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "buttons.cc",
+        "buttons-device.cc",
+    ],
+    hdrs = [
+        "buttons.h",
+        "buttons-device.h",
+    ],
+    build_flags = ["//build/config:all_source"],
+    implementation_deps = [
+        ":buttons-metadata",
+        "//sdk/fidl/fuchsia.driver.compat:fuchsia.driver.compat_cpp",
+        "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_cpp",
+        "//src/lib/ddk:ddk-metadata-headers",
+        "//zircon/system/ulib/trace",
+    ],
+    deps = [
+        ":buttons-config",
+        "//sdk/fidl/fuchsia.buttons:fuchsia.buttons_cpp",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+        "//sdk/fidl/fuchsia.input.report:fuchsia.input.report_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/platform-device/cpp",
+        "//sdk/lib/driver/power/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk:ddk_metadata",
+        "//src/ui/input/lib/input-report-reader",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "buttons-driver",
+    output_name = "buttons",
+    deps = [":common"],
+)
+
+driver_component(
+    name = "buttons",
+    dml = ":buttons-dml",
+    visibility = ["//src/ui/input/drivers:__pkg__"],
+    deps = [
+        ":buttons-bind",
+        ":buttons-driver",
+    ],
+)
+
+fx_package(
+    name = "package",
+    package_name = "buttons",
+    components = [":buttons"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "buttons-test",
+    srcs = ["buttons-test.cc"],
+    build_flags = ["//build/config:all_source"],
+    tags = ["manual"],
+    deps = [
+        ":common",
+        "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp_testing",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/gpio/testing/fake-gpio",
+        "//src/lib/ddk:ddk_metadata",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_package(
+    name = "buttons-test-package",
+    package_name = "buttons-test",
+    # Thread termination test intentionally triggers GPIO error path
+    max_log_severity = "ERROR",
+    unit_tests = [":buttons-test"],
+)
