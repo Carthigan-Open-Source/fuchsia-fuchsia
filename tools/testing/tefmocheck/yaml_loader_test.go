@@ -1128,11 +1128,49 @@ func TestDriverHostPanicCheck(t *testing.T) {
 			wantName: "",
 		},
 		{
+			name:      "skips when task completed and all tests passed or exonerated",
+			serialLog: serialPanicLine + "\n",
+			syslog:    syslogPanicLine + "\n",
+			failure:   false,
+			testSummary: &runtests.TestSummary{
+				Tests: []runtests.TestDetails{
+					{
+						Name:   "fuchsia-pkg://fuchsia.com/passing-test#meta/passing-test.cm",
+						Status: runtests.TestSuccess,
+					},
+					{
+						Name:   "fuchsia-pkg://fuchsia.com/exonerated-test#meta/exonerated-test.cm",
+						Status: runtests.TestExonerated,
+					},
+				},
+			},
+			wantName: "",
+		},
+		{
 			name:      "matches on completed task when a test failed",
 			serialLog: serialPanicLine + "\n",
 			failure:   false,
 			testSummary: &runtests.TestSummary{
 				Tests: []runtests.TestDetails{
+					{
+						Name:   "fuchsia-pkg://fuchsia.com/driver-host-test#meta/driver-host-test.cm",
+						Status: runtests.TestFailure,
+					},
+				},
+			},
+			wantName:           serialCheckName,
+			wantFailureMessage: serialPanicLine,
+		},
+		{
+			name:      "matches on completed task when exonerated and failed tests exist",
+			serialLog: serialPanicLine + "\n",
+			failure:   false,
+			testSummary: &runtests.TestSummary{
+				Tests: []runtests.TestDetails{
+					{
+						Name:   "fuchsia-pkg://fuchsia.com/exonerated-test#meta/exonerated-test.cm",
+						Status: runtests.TestExonerated,
+					},
 					{
 						Name:   "fuchsia-pkg://fuchsia.com/driver-host-test#meta/driver-host-test.cm",
 						Status: runtests.TestFailure,

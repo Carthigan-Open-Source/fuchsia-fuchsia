@@ -191,6 +191,35 @@ lan" }] }]
 				},
 			},
 		},
+		{
+			name: "skip when all tests passed or exonerated",
+			log: []byte(`
+2026-03-30 16:37:05.323213 physboot: Finding kernel package zircon...
+2026-03-30 16:37:16.544647 [00006.605] 03977:03979> [driver] INFO: Found driver: fuchsia-pkg://fuchsia.com/usb-cdc-function#meta/usb-cdc-function.cm
+`),
+			expectFailure: false,
+			testSummary: &runtests.TestSummary{
+				Tests: []runtests.TestDetails{
+					{Name: "test1", Status: runtests.TestSuccess},
+					{Name: "test2", Status: runtests.TestExonerated},
+				},
+			},
+		},
+		{
+			name: "run when exonerated and failed tests exist",
+			log: []byte(`
+2026-03-30 16:37:05.323213 physboot: Finding kernel package zircon...
+2026-03-30 16:37:16.544647 [00006.605] 03977:03979> [driver] INFO: Found driver: fuchsia-pkg://fuchsia.com/usb-cdc-function#meta/usb-cdc-function.cm
+`),
+			expectFailure: true,
+			expectedErr:   "cdc ethernet interface never created",
+			testSummary: &runtests.TestSummary{
+				Tests: []runtests.TestDetails{
+					{Name: "test1", Status: runtests.TestExonerated},
+					{Name: "test2", Status: runtests.TestFailure},
+				},
+			},
+		},
 	}
 
 	for _, tc := range tests {

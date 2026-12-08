@@ -916,6 +916,107 @@ func TestCheck(t *testing.T) {
 			shouldMatch:     true,
 			wantName:        "string_in_log/serial_log.txt/KILLER_STRING",
 		},
+		{
+			name: "skip_all_passed_tests_exonerated_only",
+			testingOutputs: TestingOutputs{
+				TestSummary: &runtests.TestSummary{
+					Tests: []runtests.TestDetails{
+						{Name: "test1", Status: runtests.TestSuccess},
+						{Name: "test2", Status: runtests.TestExonerated},
+					},
+				},
+				SerialLogs: [][]byte{[]byte(killerString)},
+			},
+			skipAllPassedTests:  true,
+			swarmingResultState: "COMPLETED",
+			typeToCheck:         serialLogType,
+		},
+		{
+			name: "skip_all_passed_tests_always_flake_exonerated_only",
+			testingOutputs: TestingOutputs{
+				TestSummary: &runtests.TestSummary{
+					Tests: []runtests.TestDetails{
+						{Name: "test1", Status: runtests.TestExonerated},
+					},
+				},
+				SerialLogs: [][]byte{[]byte(killerString)},
+			},
+			skipAllPassedTests:  true,
+			alwaysFlake:         true,
+			swarmingResultState: "COMPLETED",
+			typeToCheck:         serialLogType,
+		},
+		{
+			name: "skip_all_passed_tests_exonerated_with_failure",
+			testingOutputs: TestingOutputs{
+				TestSummary: &runtests.TestSummary{
+					Tests: []runtests.TestDetails{
+						{Name: "test1", Status: runtests.TestExonerated},
+						{Name: "test2", Status: runtests.TestFailure},
+					},
+				},
+				SerialLogs: [][]byte{[]byte(killerString)},
+			},
+			shouldMatch:         true,
+			skipAllPassedTests:  true,
+			swarmingResultState: "COMPLETED",
+			typeToCheck:         serialLogType,
+		},
+		{
+			name: "skip_all_passed_tests_ignore_flakes_exonerated_recovery",
+			testingOutputs: TestingOutputs{
+				TestSummary: &runtests.TestSummary{
+					Tests: []runtests.TestDetails{
+						{Name: "test1", Status: runtests.TestFailure},
+						{Name: "test1", Status: runtests.TestExonerated},
+					},
+				},
+				SerialLogs: [][]byte{[]byte(killerString)},
+			},
+			skipAllPassedTests:  true,
+			ignoreFlakes:        true,
+			swarmingResultState: "COMPLETED",
+			typeToCheck:         serialLogType,
+		},
+		{
+			name: "skip_passed_test_exonerated",
+			testingOutputs: TestingOutputs{
+				TestSummary: &runtests.TestSummary{
+					Tests: []runtests.TestDetails{
+						{Name: "test1", Status: runtests.TestFailure},
+						{Name: "test2", Status: runtests.TestExonerated},
+					},
+				},
+				SwarmingOutput: []byte(killerString),
+				SwarmingOutputPerTest: []TestLog{
+					{TestName: "test1", Bytes: []byte{}, FilePath: "foo/log.txt", Index: 0},
+					{TestName: "test2", Bytes: []byte(killerString), FilePath: "foo/log.txt", Index: 0},
+				},
+			},
+			skipPassedTest: true,
+		},
+		{
+			name: "skip_passed_test_ignore_flakes_exonerated",
+			testingOutputs: TestingOutputs{
+				TestSummary: &runtests.TestSummary{
+					Tests: []runtests.TestDetails{
+						{Name: "test1", Status: runtests.TestFailure},
+						{Name: "test1", Status: runtests.TestExonerated},
+						{Name: "test2", Status: runtests.TestFailure},
+					},
+				},
+				SwarmingOutput: []byte(killerString + killerString),
+				SwarmingOutputPerTest: []TestLog{
+					{TestName: "test1", Bytes: []byte(killerString), FilePath: "foo/log.txt", Index: 0},
+					{TestName: "test1", Bytes: []byte(killerString), FilePath: "foo/log.txt", Index: len(killerString)},
+					{TestName: "test2", Bytes: []byte{}, FilePath: "foo/log.txt", Index: len(killerString) * 2},
+				},
+			},
+			shouldMatch:    true,
+			skipPassedTest: true,
+			ignoreFlakes:   true,
+			wantFlake:      true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := c // Make a copy to avoid modifying shared state.

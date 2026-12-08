@@ -284,6 +284,121 @@ func TestNearbyStringCheckWithSwarming(t *testing.T) {
 			expectedCheck:   true,
 			expectedIsFlake: true,
 		},
+		{
+			name: "SkipAllPassedTests returns false for passed and exonerated tests",
+			check: &NearbyStringCheck{
+				String1:            "string1",
+				String2:            "string2",
+				MaxDistanceLines:   20,
+				SkipAllPassedTests: true,
+				Type:               swarmingOutputType,
+			},
+			swarmingResult: &SwarmingRpcsTaskResult{State: "COMPLETED"},
+			testSummary: &runtests.TestSummary{
+				Tests: []runtests.TestDetails{
+					{Name: passedTest1, Status: runtests.TestSuccess},
+					{Name: failedTest1, Status: runtests.TestExonerated},
+				},
+			},
+			expectedCheck: false,
+		},
+		{
+			name: "SkipAllPassedTests returns true for exonerated and failed tests",
+			check: &NearbyStringCheck{
+				String1:            "string1",
+				String2:            "string2",
+				MaxDistanceLines:   20,
+				SkipAllPassedTests: true,
+				Type:               swarmingOutputType,
+			},
+			swarmingResult: &SwarmingRpcsTaskResult{State: "COMPLETED"},
+			testSummary: &runtests.TestSummary{
+				Tests: []runtests.TestDetails{
+					{Name: failedTest1, Status: runtests.TestExonerated},
+					{Name: failedTest2, Status: runtests.TestFailure},
+				},
+			},
+			expectedCheck: true,
+		},
+		{
+			name: "SkipAllPassedTests handles nil TestSummary",
+			check: &NearbyStringCheck{
+				String1:            "string1",
+				String2:            "string2",
+				MaxDistanceLines:   20,
+				SkipAllPassedTests: true,
+				Type:               swarmingOutputType,
+			},
+			swarmingResult: &SwarmingRpcsTaskResult{State: "COMPLETED"},
+			testSummary:    nil,
+			expectedCheck:  false,
+		},
+		{
+			name: "SkipAllPassedTests without IgnoreFlakes returns true on flake",
+			check: &NearbyStringCheck{
+				String1:            "string1",
+				String2:            "string2",
+				MaxDistanceLines:   20,
+				SkipAllPassedTests: true,
+				Type:               swarmingOutputType,
+			},
+			swarmingResult: &SwarmingRpcsTaskResult{State: "COMPLETED"},
+			testSummary: &runtests.TestSummary{
+				Tests: []runtests.TestDetails{
+					{Name: failedTest1, Status: runtests.TestFailure},
+					{Name: failedTest1, Status: runtests.TestSuccess},
+				},
+			},
+			expectedCheck: true,
+		},
+		{
+			name: "SkipPassedTest does not find in exonerated test",
+			check: &NearbyStringCheck{
+				String1:          "string1",
+				String2:          "string2",
+				MaxDistanceLines: 20,
+				SkipPassedTest:   true,
+				Type:             swarmingOutputType,
+			},
+			swarmingResult: &SwarmingRpcsTaskResult{State: "COMPLETED", Failure: true},
+			testSummary: &runtests.TestSummary{
+				Tests: []runtests.TestDetails{
+					{Name: failedTest1, Status: runtests.TestFailure},
+					{Name: failedTest2, Status: runtests.TestExonerated},
+				},
+			},
+			swarmingOutputPerTest: []TestLog{
+				{TestName: failedTest1, Bytes: []byte(passedTestLog)},
+				{TestName: failedTest2, Bytes: []byte(failedTestLog)},
+			},
+			expectedCheck: false,
+		},
+		{
+			name: "SkipPassedTest with IgnoreFlakes and exonerated test",
+			check: &NearbyStringCheck{
+				String1:          "string1",
+				String2:          "string2",
+				MaxDistanceLines: 20,
+				SkipPassedTest:   true,
+				IgnoreFlakes:     true,
+				Type:             swarmingOutputType,
+			},
+			swarmingResult: &SwarmingRpcsTaskResult{State: "COMPLETED", Failure: true},
+			testSummary: &runtests.TestSummary{
+				Tests: []runtests.TestDetails{
+					{Name: failedTest1, Status: runtests.TestFailure},
+					{Name: failedTest2, Status: runtests.TestFailure},
+					{Name: failedTest2, Status: runtests.TestExonerated},
+				},
+			},
+			swarmingOutputPerTest: []TestLog{
+				{TestName: failedTest1, Bytes: []byte(passedTestLog)},
+				{TestName: failedTest2, Bytes: []byte(failedTestLog)},
+				{TestName: failedTest2, Bytes: []byte(passedTestLog)},
+			},
+			expectedCheck:   true,
+			expectedIsFlake: true,
+		},
 	}
 
 	for _, tc := range testCases {

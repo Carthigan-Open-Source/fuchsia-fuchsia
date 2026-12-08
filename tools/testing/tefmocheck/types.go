@@ -183,3 +183,33 @@ func (c baseCheck) EmitTopLevelTest() bool {
 func (c baseCheck) TestName() string {
 	return ""
 }
+
+// isPassingOrExonerated reports whether a test outcome is recovered (either
+// passed outright or stability-exonerated by ApplyStabilityExoneration before
+// RunChecks runs).
+func isPassingOrExonerated(status runtests.TestStatus) bool {
+	return status == runtests.TestSuccess || status == runtests.TestExonerated
+}
+
+// allTestsPassedOrExonerated reports whether all tests passed or were
+// exonerated; when ignoreFlakes is true, an earlier failure cleared by a later
+// passing or exonerated run counts as recovered.
+func allTestsPassedOrExonerated(tests []runtests.TestDetails, ignoreFlakes bool) bool {
+	var failedTests map[string]struct{}
+	for _, test := range tests {
+		if !isPassingOrExonerated(test.Status) {
+			if !ignoreFlakes {
+				return false
+			}
+			if failedTests == nil {
+				failedTests = make(map[string]struct{})
+			}
+			failedTests[test.Name] = struct{}{}
+		} else if ignoreFlakes {
+			// If a later run of a failed test passed or was exonerated,
+			// remove it from the list of failed tests.
+			delete(failedTests, test.Name)
+		}
+	}
+	return len(failedTests) == 0
+}

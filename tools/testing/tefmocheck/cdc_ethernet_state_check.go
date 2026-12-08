@@ -104,14 +104,7 @@ func (s *ethernetState) setPrefix(lineBytes []byte) {
 
 func (c *CdcEthernetStateCheck) shouldRun(to *TestingOutputs) bool {
 	if to.TestSummary != nil && len(to.TestSummary.Tests) > 0 {
-		allPassed := true
-		for _, test := range to.TestSummary.Tests {
-			if test.Status != runtests.TestSuccess {
-				allPassed = false
-				break
-			}
-		}
-		if allPassed {
+		if allTestsPassedOrExonerated(to.TestSummary.Tests, false) {
 			return false
 		}
 	}

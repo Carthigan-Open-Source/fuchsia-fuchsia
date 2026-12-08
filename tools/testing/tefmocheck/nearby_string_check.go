@@ -25,17 +25,17 @@ type NearbyStringCheck struct {
 	// Swarming task succeeded.
 	SkipPassedTask bool
 	// SkipAllPassedTests will cause Check() to return false if all tests
-	// in the Swarming task passed.
+	// in the Swarming task passed or were exonerated.
 	SkipAllPassedTests bool
 	// SkipPassedTest will cause Check() to return true only if it finds the
-	// log in the per-test output (swarming or syslog) of a failed test.
+	// log in the per-test output (swarming or syslog) of a non-exonerated failed test.
 	SkipPassedTest bool
 	// IgnoreFlakes will cause Check() to behave in the following ways when
 	// combined with other options:
 	//   SkipAllPassedTests: Check() will ignore flakes when determining if all
-	//     tests passed.
+	//     tests passed or were exonerated.
 	//   SkipPassedTest: Check() will return the failure as a flake if the
-	//     associated test later passes.
+	//     associated test later passes or is exonerated.
 	IgnoreFlakes bool
 	// AlwaysFlake will always return the failure as a flake so that it doesn't
 	// fail the build, but will still be reported as a flake.
@@ -84,19 +84,11 @@ func (c *NearbyStringCheck) Check(outputs *TestingOutputs) bool {
 			return false
 		}
 		if c.SkipAllPassedTests {
-			failedTests := make(map[string]struct{})
-			for _, test := range outputs.TestSummary.Tests {
-				if test.Status != runtests.TestSuccess {
-					failedTests[test.Name] = struct{}{}
-				} else if c.IgnoreFlakes {
-					// If a later run of a failed test passed,
-					// remove it from the list of failed tests.
-					if _, ok := failedTests[test.Name]; ok {
-						delete(failedTests, test.Name)
-					}
-				}
+			var tests []runtests.TestDetails
+			if outputs.TestSummary != nil {
+				tests = outputs.TestSummary.Tests
 			}
-			if len(failedTests) == 0 {
+			if allTestsPassedOrExonerated(tests, c.IgnoreFlakes) {
 				return false
 			}
 		}
@@ -119,7 +111,7 @@ func (c *NearbyStringCheck) Check(outputs *TestingOutputs) bool {
 				if outputs.TestSummary != nil && i < len(outputs.TestSummary.Tests) {
 					testStatus = outputs.TestSummary.Tests[i].Status
 				}
-				if testStatus == runtests.TestSuccess {
+				if isPassingOrExonerated(testStatus) {
 					if c.IgnoreFlakes {
 						if test, ok := failedTestsMap[testLog.TestName]; ok {
 							test.isFlake = true
