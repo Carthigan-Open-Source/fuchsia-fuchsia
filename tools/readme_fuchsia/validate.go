@@ -228,6 +228,17 @@ func ResolveProjectRoot(projectRoot, readmePath string) string {
 	return resolveProjectRoot(projectRoot, readmePath, "")
 }
 
+func stripVirtualReadmePrefix(slashPath string) (string, bool) {
+	const virtualRoot = "tools/check-licenses/assets/readmes"
+	if idx := strings.Index(slashPath, virtualRoot+"/"); idx != -1 {
+		return slashPath[idx+len(virtualRoot)+1:], true
+	}
+	if slashPath == virtualRoot || strings.HasSuffix(slashPath, "/"+virtualRoot) {
+		return "", true
+	}
+	return slashPath, false
+}
+
 func resolveProjectRoot(projectRoot, readmePath, fuchsiaDir string) string {
 	if projectRoot != "" {
 		return projectRoot
@@ -236,15 +247,16 @@ func resolveProjectRoot(projectRoot, readmePath, fuchsiaDir string) string {
 		return ""
 	}
 	root := filepath.Dir(readmePath)
-	dir := filepath.ToSlash(root)
-	const virtualMarker = "tools/check-licenses/assets/readmes/"
-	if idx := strings.Index(dir, virtualMarker); idx != -1 {
-		root = filepath.FromSlash(dir[idx+len(virtualMarker):])
+	dir := filepath.ToSlash(filepath.Clean(root))
+	if rel, ok := stripVirtualReadmePrefix(dir); ok {
+		root = filepath.FromSlash(rel)
 		if fuchsiaDir == "" {
 			fuchsiaDir = FindFuchsiaDir(readmePath)
 		}
 		if fuchsiaDir != "" {
 			root = filepath.Join(fuchsiaDir, root)
+		} else if root == "" {
+			root = "."
 		}
 	}
 	return root
@@ -289,12 +301,7 @@ func formatProjectPath(currentDir, readmeFilePath, fuchsiaDir string) string {
 		return "<project_path>"
 	}
 	slash := filepath.ToSlash(filepath.Clean(candidate))
-	const virtualMarker = "tools/check-licenses/assets/readmes/"
-	isVirtual := false
-	if idx := strings.Index(slash, virtualMarker); idx != -1 {
-		slash = slash[idx+len(virtualMarker):]
-		isVirtual = true
-	}
+	slash, isVirtual := stripVirtualReadmePrefix(slash)
 	if !isVirtual {
 		absPath := slash
 		if !filepath.IsAbs(absPath) {
@@ -308,10 +315,7 @@ func formatProjectPath(currentDir, readmeFilePath, fuchsiaDir string) string {
 			}
 			if fuchsiaDir != "" {
 				if rel, err := filepath.Rel(fuchsiaDir, absPath); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-					slash = filepath.ToSlash(rel)
-					if idx := strings.Index(slash, virtualMarker); idx != -1 {
-						slash = slash[idx+len(virtualMarker):]
-					}
+					slash, _ = stripVirtualReadmePrefix(filepath.ToSlash(rel))
 				}
 			}
 		}

@@ -1,10 +1,11 @@
 Name: VP9 Decoder Performance Tests
 URL: https://www.webmproject.org/vp9/levels/
 Version: 1.0
+Revision: kK4-vXLTKnLwYk419u1BkZHTP2zTh8XSSSRK8Glx_5wC
 Security Critical: no
 
+License: BSD-3-Clause
 License File: LICENSE
-  License: BSD-3-Clause
 
 Description:
   These are VP9 decode conformance test files.

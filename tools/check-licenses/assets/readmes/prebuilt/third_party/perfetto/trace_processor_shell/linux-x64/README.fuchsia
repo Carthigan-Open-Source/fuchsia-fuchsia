@@ -1,3 +1,4 @@
 Name: perfetto trace_processor_shell
-License: Apache 2.0
-License File: ../../../../../third_party/perfetto/LICENSE
+URL: https://chrome-infra-packages.appspot.com/p/perfetto/trace_processor_shell/linux-amd64
+Revision: git_tag:v59.1
+Security Critical: no

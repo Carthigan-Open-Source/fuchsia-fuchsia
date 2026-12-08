@@ -315,6 +315,42 @@ func TestValidate_GeneratedNoticeFile_CoLocatedWithReadme(t *testing.T) {
 	}
 }
 
+func TestResolveProjectRoot_RootVirtualReadme(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(tmpDir, "tools", "check-licenses", "assets", "readmes"), 0755); err != nil {
+		t.Fatalf("failed to create virtual root dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "tools", "check-licenses", "config.json"), []byte("{}"), 0644); err != nil {
+		t.Fatalf("failed to write config.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "LICENSE"), []byte("BSD-2-Clause"), 0644); err != nil {
+		t.Fatalf("failed to write root LICENSE: %v", err)
+	}
+	t.Setenv("FUCHSIA_DIR", "")
+
+	readmePath := filepath.Join(tmpDir, "tools", "check-licenses", "assets", "readmes", "README.fuchsia")
+	if got := ResolveProjectRoot("", readmePath); got != tmpDir {
+		t.Fatalf("ResolveProjectRoot(%q) = %q, want %q", readmePath, got, tmpDir)
+	}
+	if got := formatProjectPath("", readmePath, tmpDir); got != "<project_path>" {
+		t.Fatalf("formatProjectPath(%q) = %q, want %q", readmePath, got, "<project_path>")
+	}
+
+	readme := Readme{
+		FilePath:         readmePath,
+		Name:             "Fuchsia",
+		URL:              "https://fuchsia.googlesource.com/fuchsia",
+		Revision:         "HEAD",
+		SecurityCritical: "yes",
+		FirstParty:       "yes",
+		Licenses:         []string{"BSD-2-Clause"},
+		LicenseFiles:     []string{"LICENSE"},
+	}
+	if errs := ValidateWithOptions([]*Readme{&readme}, ValidateOptions{FuchsiaDir: tmpDir}); len(errs) != 0 {
+		t.Fatalf("expected root virtual README with root-relative LICENSE to validate, got: %v", errs)
+	}
+}
+
 func TestValidate_SourceFileIgnored(t *testing.T) {
 	tmpDir := t.TempDir()
 	readmeContent := `Name: sample_lib

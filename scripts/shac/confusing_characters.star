@@ -16,7 +16,10 @@ _MISLEADING_CHARS_RE = "|".join(misleading_characters.keys())
 # and produce confusing failures when developers copy-paste them from
 # documentation.
 def confusing_characters(ctx):
-    for path, meta in ctx.scm.affected_files().items():
+    # Exclude generated NOTICE.fuchsia files, which reproduce upstream
+    # third-party license text verbatim and are verified byte-for-byte by
+    # check-licenses.
+    for path, meta in ctx.scm.affected_files(glob = ["!NOTICE.fuchsia"]).items():
         for num, line in meta.affected_lines():
             for match in ctx.re.allmatches(_MISLEADING_CHARS_RE, line):
                 c = match.groups[0]

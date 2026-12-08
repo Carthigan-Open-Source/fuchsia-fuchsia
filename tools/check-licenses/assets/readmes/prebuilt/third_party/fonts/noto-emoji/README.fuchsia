@@ -1,4 +1,12 @@
 Name: noto-emoji
+URL: https://chrome-infra-packages.appspot.com/p/fuchsia/third_party/fonts
+Original URL: https://github.com/googlefonts/noto-emoji
+Version: git_revision:53ce919947100ae0e8fbe90dc9c5137246d356d1
+Revision: 53ce919947100ae0e8fbe90dc9c5137246d356d1
+Security Critical: no
 
+License: OFL-1.1
 License File: LICENSE
-License File URL: https://source.corp.google.com/piper///depot/google3/third_party/notofonts/LICENSE
+
+Description:
+  Noto Color Emoji font family.

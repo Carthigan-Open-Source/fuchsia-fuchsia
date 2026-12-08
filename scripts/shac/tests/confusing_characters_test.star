@@ -51,3 +51,10 @@ def test_confusing_characters_ascii():
         "foo.md": "say \"hi\" - bye\n",
     })
     asserts.eq(res.findings, ())
+
+def test_confusing_characters_ignores_notice_fuchsia():
+    res = testing.run(confusing_characters, files = {
+        "NOTICE.fuchsia": "Copyright 2016%s2021\n" % _EN_DASH,
+        "third_party/foo/NOTICE.fuchsia": "say %shi%s\n" % (_LEFT_QUOTE, _RIGHT_QUOTE),
+    })
+    asserts.eq(res.findings, ())
