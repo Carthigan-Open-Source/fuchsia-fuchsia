@@ -88,6 +88,25 @@ def _parse_duration_sec(value: object, name: str) -> float:
     )
 
 
+def _parse_bool(value: object, name: str) -> bool:
+    """Parses a boolean parameter from bool, 0/1 int, or string values.
+
+    Raises:
+        signals.TestAbortClass: `value` is not a valid boolean.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ("true", "1", "yes", "on"):
+            return True
+        if normalized in ("false", "0", "no", "off"):
+            return False
+    raise signals.TestAbortClass(f"{name} must be a boolean, got {value!r}")
+
+
 def _format_duration_sec(seconds: float) -> str:
     """Formats a duration in seconds with an appropriate human-readable unit."""
     if seconds == 0 or seconds >= 1.0:
@@ -237,7 +256,7 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
         verify_no_irq_storm (bool, optional): Verify that no driver dispatcher
             spin-loop or unhandled IRQ storm occurred across each disconnect
             cycle (checked across all drivers on the DUT, not only USB
-            drivers). Defaults to False.
+            drivers). Defaults to True.
         verify_traffic (bool, optional): After every reconnect, move
             `traffic_size_mb` of data over each function in
             `traffic_functions` and then check that `usb-cli diag` shows no
@@ -312,7 +331,8 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
         )
         self._traffic_functions = self._parse_traffic_functions()
         self._traffic_size_bytes = self._parse_traffic_size_bytes()
-        if self.user_params.get("verify_traffic", False):
+        _ = self._parse_bool_param("verify_no_irq_storm", default=True)
+        if self._parse_bool_param("verify_traffic", default=False):
             if "adb" in self._traffic_functions:
                 if not isinstance(self.dut, android_device.AndroidDevice):
                     raise signals.TestAbortClass(
@@ -324,7 +344,7 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
             # Confirm traffic flows before any disconnect, so that a failure
             # in an iteration can be attributed to the hotplug.
             await asyncio.to_thread(self._verify_traffic, "baseline")
-        if self.user_params.get("verify_mdns", False):
+        if self._parse_bool_param("verify_mdns", default=False):
             # Confirm mDNS works before any disconnect, so that a failure in
             # an iteration can be attributed to the hotplug.
             self._verify_mdns_advertisement("baseline")
@@ -470,6 +490,12 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
             )
         return size_mb * 1024 * 1024
 
+    def _parse_bool_param(self, name: str, *, default: bool) -> bool:
+        value = self.user_params.get(name)
+        if value is None:
+            return default
+        return _parse_bool(value, name)
+
     def _verify_traffic(self, phase: str) -> None:
         """Moves data over each traffic function, then checks `usb-cli diag`.
 
@@ -602,8 +628,8 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
 
         pre_disconnect_boot_id = await self.dut.boot_id()
         _LOGGER.info("Pre-disconnect Boot ID: %s", pre_disconnect_boot_id)
-        verify_no_irq_storm = bool(
-            self.user_params.get("verify_no_irq_storm", False)
+        verify_no_irq_storm = self._parse_bool_param(
+            "verify_no_irq_storm", default=True
         )
         pre_disconnect_irq_snapshot: IrqStormSnapshot | None = None
         pre_disconnect_dwc3_metrics: dict[str, Dwc3IrqSnapshot] | None = None
@@ -698,7 +724,7 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
                 after_irq_snapshot=post_reconnect_irq_snapshot,
                 phase=f"iteration {iteration}",
             )
-        if self.user_params.get("verify_mdns", False):
+        if self._parse_bool_param("verify_mdns", default=False):
             self._verify_mdns_advertisement(f"iteration {iteration}")
         if expected_speed := self.user_params.get("expected_usb_link_speed"):
             assert_link_speed(
@@ -706,7 +732,7 @@ class UsbDisconnectTest(usb_lib.UsbPowerHubBaseTest):
                 expected=expected_speed,
                 phase=f"iteration {iteration}",
             )
-        if self.user_params.get("verify_traffic", False):
+        if self._parse_bool_param("verify_traffic", default=False):
             # Last, so that it runs on a link that passed every other check,
             # and so that the IRQ window above isn't skewed by the transfer.
             await asyncio.to_thread(
