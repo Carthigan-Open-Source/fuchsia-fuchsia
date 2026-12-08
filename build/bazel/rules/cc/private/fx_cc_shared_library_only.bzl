@@ -61,6 +61,7 @@ def _fx_cc_shared_library_only_impl(
     shared_lib_name, soname = get_shared_library_name_and_soname(
         target_name = name,
         shared_lib_name = shared_lib_name,
+        supports_shared_lib_name = True,
     )
 
     if transitive_features:

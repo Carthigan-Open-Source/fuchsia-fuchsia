@@ -186,6 +186,15 @@ func TestFxCcSharedLibraryConversion(t *testing.T) {
 }`,
 		},
 		{
+			name: "lib-prefixed name with shared_lib_name matching GN default",
+			bazel: `fx_cc_shared_library(
+	name = "libfoo",
+	shared_lib_name = "libfoo.so",
+)`,
+			wantGN: `shared_library("libfoo") {
+}`,
+		},
+		{
 			name: "raw output_name annotation",
 			bazel: `# @bazel2gn:raw_attribute:output_name = "bar"
 fx_cc_shared_library(
@@ -281,6 +290,21 @@ fx_cc_shared_library(
 	shared_lib_name = "libfoo.so",
 )`,
 			wantErr: "sets both shared_lib_name and a `# @bazel2gn:raw_attribute:output_name` annotation",
+		},
+		{
+			name: "lib-prefixed name without .so or shared_lib_name",
+			bazel: `fx_cc_shared_library(
+	name = "libfoo",
+)`,
+			wantErr: `target "libfoo" without shared_lib_name would produce "liblibfoo.so"`,
+		},
+		{
+			name: "liblib-prefixed shared_lib_name",
+			bazel: `fx_cc_shared_library(
+	name = "foo",
+	shared_lib_name = "liblibfoo.so",
+)`,
+			wantErr: `output file name "liblibfoo.so" starting with "liblib" is not supported by GN shared_library()`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

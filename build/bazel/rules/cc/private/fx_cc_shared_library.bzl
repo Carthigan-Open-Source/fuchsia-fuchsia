@@ -68,6 +68,7 @@ def _fx_cc_shared_library_common_impl(
     shared_lib_name, _ = get_shared_library_name_and_soname(
         target_name = name,
         shared_lib_name = shared_lib_name,
+        supports_shared_lib_name = True,
     )
 
     cc_library_name = name + ".cc_library"
@@ -171,10 +172,12 @@ _FX_CC_SHARED_LIBRARY_COMMON_ATTRS = {
     "shared_lib_name": attr.string(
         doc = """The name of the output shared library file (including extension) and default `DT_SONAME`.
 
-        Defaults to `name` if it ends with `.so` or contains `.so.`, and
-        `lib<name>.so` otherwise. Unlike `@rules_cc`'s `cc_shared_library()`,
-        `-Wl,-soname=<soname>` is automatically passed using the basename
-        of `shared_lib_name`.
+        Defaults to `name` verbatim (without prepending `lib`) if it ends
+        with `.so` or contains `.so.`, and `lib<name>.so` otherwise. When
+        omitted, `name` must not start with `lib` unless it ends with `.so` or
+        contains `.so.` (which would otherwise produce `liblib...`). Unlike
+        `@rules_cc`'s `cc_shared_library()`, `-Wl,-soname=<soname>` is
+        automatically passed using the basename of `shared_lib_name`.
 
         Warning: Any `-Wl,-soname=...` flag in `user_link_flags` or
         `build_flags` will override this default `DT_SONAME` without

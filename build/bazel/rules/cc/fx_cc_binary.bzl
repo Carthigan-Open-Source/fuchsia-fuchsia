@@ -138,6 +138,7 @@ def _fx_cc_binary_impl(
     shared_lib_name, soname = get_shared_library_name_and_soname(
         target_name = name,
         shared_lib_name = None,
+        supports_shared_lib_name = False,
     ) if linkshared else (None, None)
 
     use_transition = bool(transitive_features) or disable_instrumentation

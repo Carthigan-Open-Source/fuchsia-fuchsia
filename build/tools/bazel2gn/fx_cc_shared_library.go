@@ -72,6 +72,15 @@ func fxCcSharedLibraryOutputNameToGN(nameExpr, sharedLibNameExpr syntax.Expr, ra
 
 	var ret []string
 	if strings.HasPrefix(stem, "lib") {
+		if strings.HasPrefix(stem, "liblib") {
+			if sharedLibNameExpr == nil && strings.HasPrefix(name, "lib") && !strings.HasSuffix(name, ".so") && !strings.Contains(name, ".so.") {
+				return nil, fmt.Errorf("fx_cc_shared_library target %q without shared_lib_name would produce %q in Bazel; rename the target or set shared_lib_name", name, fileName)
+			}
+			// TODO(https://fxbug.dev/594384558): GN `_fuchsia_shared_library`
+			// strips only one leading `lib` and passes `lib...` to GN, which
+			// fails to build `liblib*.so`.
+			return nil, fmt.Errorf("fx_cc_shared_library output file name %q starting with \"liblib\" is not supported by GN shared_library() (https://fxbug.dev/594384558)", fileName)
+		}
 		gnDefaultStem := name
 		if !strings.HasPrefix(name, "lib") {
 			gnDefaultStem = "lib" + name
