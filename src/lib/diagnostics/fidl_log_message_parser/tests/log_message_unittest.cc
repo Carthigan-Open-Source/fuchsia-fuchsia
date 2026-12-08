@@ -640,6 +640,26 @@ const char MONIKER_TEMPLATE[] = R"JSON(
 ]
 )JSON";
 
+const char TAGS_TEMPLATE[] = R"JSON(
+[
+  {
+    "moniker": "%s",
+    "metadata": {
+      "timestamp": 1000,
+      "severity": "INFO",
+      "tags": %s
+    },
+    "payload": {
+      "root": {
+        "message": {
+          "value": ""
+        }
+      }
+    }
+  }
+]
+)JSON";
+
 TEST(LogMessage, MetadataValidation) {
   std::vector<ValidationTestCase> cases;
 
@@ -1008,6 +1028,33 @@ TEST(LogMessage, Tags) {
   cases.emplace_back(ValidationTestCase{
       .input = fxl::StringPrintf(MONIKER_TEMPLATE, "test"),
       .expected_tags = std::vector<std::string>{"test"},
+  });
+  cases.emplace_back(ValidationTestCase{
+      .input =
+          fxl::StringPrintf(TAGS_TEMPLATE, "bootstrap/driver_manager", R"(["driver_manager.cm"])"),
+      .expected_tags = std::vector<std::string>{"driver_manager"},
+  });
+  cases.emplace_back(ValidationTestCase{
+      .input = fxl::StringPrintf(TAGS_TEMPLATE, "bootstrap/driver_manager",
+                                 R"(["usb", "driver_manager.cm"])"),
+      .expected_tags = std::vector<std::string>{"driver_manager", "usb"},
+  });
+  cases.emplace_back(ValidationTestCase{
+      .input = fxl::StringPrintf(TAGS_TEMPLATE, "bootstrap/other", R"(["driver_manager.cm"])"),
+      .expected_tags = std::vector<std::string>{"other", "driver_manager.cm"},
+  });
+  cases.emplace_back(ValidationTestCase{
+      .input = fxl::StringPrintf(TAGS_TEMPLATE, "core/network/netstack",
+                                 R"(["netstack", "custom", "netstack", "custom"])"),
+      .expected_tags = std::vector<std::string>{"netstack", "custom"},
+  });
+  cases.emplace_back(ValidationTestCase{
+      .input = fxl::StringPrintf(TAGS_TEMPLATE, ".", R"(["..cm", "driver_manager.cm"])"),
+      .expected_tags = std::vector<std::string>{"..cm", "driver_manager.cm"},
+  });
+  cases.emplace_back(ValidationTestCase{
+      .input = fxl::StringPrintf(TAGS_TEMPLATE, "", R"([".cm"])"),
+      .expected_tags = std::vector<std::string>{".cm"},
   });
 
   RunValidationCases(std::move(cases));

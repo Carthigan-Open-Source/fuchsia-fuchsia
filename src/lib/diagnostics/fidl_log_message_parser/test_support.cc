@@ -10,6 +10,7 @@
 #include <cstring>
 #include <optional>
 #include <sstream>
+#include <string_view>
 
 #include <rapidjson/document.h>
 #include <rapidjson/error/en.h>
@@ -62,6 +63,15 @@ std::string GetComponentName(const std::string& moniker) {
     return moniker.substr(pos + 1);
   }
   return moniker;
+}
+
+constexpr std::string_view kComponentManifestSuffix = ".cm";
+
+// The rule ToFidlLogMessage applies to the moniker tag. Records built here carry no moniker, so
+// the decoder cannot apply it to them.
+bool IsCmVariantOfComponentName(std::string_view tag, std::string_view component_name) {
+  return tag.ends_with(kComponentManifestSuffix) &&
+         tag.substr(0, tag.size() - kComponentManifestSuffix.size()) == component_name;
 }
 
 struct ParsedJsonLog {
@@ -249,12 +259,12 @@ inline fpromise::result<ParsedJsonLog, std::string> ParseSingleJsonLog(rapidjson
   }
 
   auto component_name = GetComponentName(moniker_string);
-  if ((ret.tags.empty() && !component_name.empty()) ||
-      (!ret.tags.empty() &&
-       (std::find(ret.tags.begin(), ret.tags.end(), component_name) == ret.tags.end()) &&
-       !component_name.empty())) {
-    if (component_name != ".") {
-      ret.tags.emplace(ret.tags.begin(), component_name);
+  if (!component_name.empty() && component_name != ".") {
+    std::erase_if(ret.tags, [&component_name](const std::string& tag) {
+      return IsCmVariantOfComponentName(tag, component_name);
+    });
+    if (!std::ranges::contains(ret.tags, component_name)) {
+      ret.tags.insert(ret.tags.begin(), std::move(component_name));
     }
   }
 

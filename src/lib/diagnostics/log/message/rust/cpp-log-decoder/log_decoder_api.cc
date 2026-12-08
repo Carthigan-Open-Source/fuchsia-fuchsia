@@ -6,6 +6,7 @@
 
 #include <lib/zx/time.h>
 
+#include <algorithm>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -14,6 +15,15 @@
 namespace log_decoder {
 
 namespace {
+
+constexpr std::string_view kComponentManifestSuffix = ".cm";
+
+// True if `tag` is `moniker_tag` plus ".cm". A component that uses its process name as a tag
+// (driver_manager logs as "driver_manager.cm") would otherwise be listed under both names.
+bool IsCmVariantOfMoniker(std::string_view tag, std::string_view moniker_tag) {
+  return tag.ends_with(kComponentManifestSuffix) &&
+         tag.substr(0, tag.size() - kComponentManifestSuffix.size()) == moniker_tag;
+}
 
 void AppendEscaped(std::string* out, std::string_view input) {
   for (char ch : input) {
@@ -113,15 +123,22 @@ fpromise::result<fuchsia_logger::LogMessage, std::string> ToFidlLogMessage(
   std::vector<std::string> tags;
   tags.reserve(message.tags.len + 1);
   std::string_view moniker_tag = StringViewFromRustString(message.moniker_tag);
-  bool has_moniker_tag = false;
+  const bool has_valid_moniker_tag = !moniker_tag.empty() && moniker_tag != ".";
+  bool tags_contain_moniker_tag = false;
   for (size_t i = 0; i < message.tags.len; i++) {
     std::string_view tag_view = StringViewFromRustString(message.tags.ptr[i]);
-    if (tag_view == moniker_tag) {
-      has_moniker_tag = true;
+    if (has_valid_moniker_tag) {
+      if (tag_view == moniker_tag) {
+        tags_contain_moniker_tag = true;
+      } else if (IsCmVariantOfMoniker(tag_view, moniker_tag)) {
+        continue;
+      }
     }
-    tags.emplace_back(tag_view);
+    if (!std::ranges::contains(tags, tag_view)) {
+      tags.emplace_back(tag_view);
+    }
   }
-  if (!moniker_tag.empty() && moniker_tag != "." && !has_moniker_tag) {
+  if (has_valid_moniker_tag && !tags_contain_moniker_tag) {
     tags.insert(tags.begin(), std::string(moniker_tag));
   }
   fuchsia_logger::LogMessage ret{{

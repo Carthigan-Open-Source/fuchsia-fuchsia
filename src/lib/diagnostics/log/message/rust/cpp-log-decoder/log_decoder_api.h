@@ -19,6 +19,9 @@ namespace log_decoder {
 ///
 /// Converts timestamps, tags, severity, dropped log counts, and formats the message
 /// along with any key-value pairs (`"[file(line)] message key=value ..."`).
+///
+/// The moniker tag, if any, is the first tag unless the message already has it. A tag equal to
+/// the moniker tag plus ".cm" is dropped, and a repeated tag is reported once.
 fpromise::result<fuchsia_logger::LogMessage, std::string> ToFidlLogMessage(
     const LogMessage& message);
 

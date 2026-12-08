@@ -410,5 +410,215 @@ TEST(LogDecoderApi, MessageParserRootMonikerOmitsDotTag) {
   EXPECT_EQ(fidl_msg.tags()[0], "integration_test");
 }
 
+// Builds an INFO FXT log record containing `tags`, appends an extended-attribution trailer
+// (`[u32 moniker_len][u32 url_len][u64 rolled_out_logs][padded moniker][padded url]`, with
+// 8-byte-padded strings matching `ffi_from_extended_record`), decodes it via
+// `fuchsia_decode_log_messages_to_struct`, and converts the result with `ToFidlLogMessage`.
+fuchsia_logger::LogMessage DecodeWithExtendedAttribution(std::string_view moniker,
+                                                         std::string_view url,
+                                                         const std::vector<std::string>& tags) {
+  fuchsia_logging::LogBufferBuilder builder(fuchsia_logging::LogSeverity::Info);
+  auto buffer = builder.WithMsg("test message").Build();
+  for (const auto& tag : tags) {
+    buffer.WriteKeyValue("tag", tag);
+  }
+  std::span<const uint8_t> span = buffer.EndRecord();
+  const size_t moniker_padded = (moniker.size() + 7) & ~size_t{7};
+  const size_t url_padded = (url.size() + 7) & ~size_t{7};
+  std::vector<uint8_t> raw(span.size() + 4 + 4 + 8 + moniker_padded + url_padded);
+  memcpy(raw.data(), span.data(), span.size());
+  size_t offset = span.size();
+  uint32_t moniker_len = static_cast<uint32_t>(moniker.size());
+  uint32_t url_len = static_cast<uint32_t>(url.size());
+  uint64_t rolled_out_logs = 0;
+  memcpy(raw.data() + offset, &moniker_len, sizeof(moniker_len));
+  offset += sizeof(moniker_len);
+  memcpy(raw.data() + offset, &url_len, sizeof(url_len));
+  offset += sizeof(url_len);
+  memcpy(raw.data() + offset, &rolled_out_logs, sizeof(rolled_out_logs));
+  offset += sizeof(rolled_out_logs);
+  if (!moniker.empty()) {
+    memcpy(raw.data() + offset, moniker.data(), moniker.size());
+  }
+  offset += moniker_padded;
+  if (!url.empty()) {
+    memcpy(raw.data() + offset, url.data(), url.size());
+  }
+  offset += url_padded;
+
+  ScopedLogMessages decoded(fuchsia_decode_log_messages_to_struct(
+      raw.data(), offset, /*expect_extended_attribution=*/true, nullptr));
+  EXPECT_EQ(decoded.messages.error_str, nullptr);
+  EXPECT_EQ(decoded.messages.messages.len, 1u);
+  ZX_ASSERT(decoded.messages.error_str == nullptr && decoded.messages.messages.len == 1u);
+  auto fidl_res = ToFidlLogMessage(*decoded.messages.messages.ptr[0]);
+  EXPECT_TRUE(fidl_res.is_ok());
+  return fidl_res.take_value();
+}
+
+CppString MakeCppString(std::string_view s) {
+  return CppString{
+      .len = s.size(),
+      .ptr = reinterpret_cast<const uint8_t*>(s.data()),
+  };
+}
+
+TEST(LogDecoderApi, ToFidlLogMessageDeduplicatesMonikerCmTag) {
+  constexpr std::string_view kMoniker = "bootstrap/driver_manager";
+  constexpr std::string_view kUrl = "fuchsia-boot:///driver_manager#meta/driver_manager.cm";
+
+  EXPECT_EQ(DecodeWithExtendedAttribution(kMoniker, kUrl, {"driver_manager.cm"}).tags(),
+            (std::vector<std::string>{"driver_manager"}));
+  EXPECT_EQ(
+      DecodeWithExtendedAttribution(kMoniker, kUrl, {"driver_manager.cm", "usb", "hid"}).tags(),
+      (std::vector<std::string>{"driver_manager", "usb", "hid"}));
+  EXPECT_EQ(
+      DecodeWithExtendedAttribution(kMoniker, kUrl, {"usb", "driver_manager.cm", "hid"}).tags(),
+      (std::vector<std::string>{"driver_manager", "usb", "hid"}));
+  EXPECT_EQ(
+      DecodeWithExtendedAttribution(kMoniker, kUrl, {"driver_manager", "driver_manager.cm"}).tags(),
+      (std::vector<std::string>{"driver_manager"}));
+  EXPECT_EQ(
+      DecodeWithExtendedAttribution(kMoniker, kUrl, {"driver_manager.cm", "driver_manager"}).tags(),
+      (std::vector<std::string>{"driver_manager"}));
+  EXPECT_EQ(
+      DecodeWithExtendedAttribution(kMoniker, kUrl, {"usb", "driver_manager", "driver_manager.cm"})
+          .tags(),
+      (std::vector<std::string>{"usb", "driver_manager"}));
+}
+
+TEST(LogDecoderApi, ToFidlLogMessagePreservesNonMatchingCmTags) {
+  EXPECT_EQ(DecodeWithExtendedAttribution("bootstrap/other", "fuchsia-boot:///other#meta/other.cm",
+                                          {"driver_manager.cm"})
+                .tags(),
+            (std::vector<std::string>{"other", "driver_manager.cm"}));
+
+  EXPECT_EQ(DecodeWithExtendedAttribution(
+                "bootstrap/driver_manager", "fuchsia-boot:///driver_manager#meta/driver_manager.cm",
+                {"driver_manager.cm.cm", "my_driver_manager.cm", "driver_manager_v2.cm"})
+                .tags(),
+            (std::vector<std::string>{"driver_manager", "driver_manager.cm.cm",
+                                      "my_driver_manager.cm", "driver_manager_v2.cm"}));
+
+  EXPECT_EQ(DecodeWithExtendedAttribution(".", "fuchsia-pkg://fuchsia.com/root#meta/root.cm",
+                                          {"driver_manager.cm"})
+                .tags(),
+            (std::vector<std::string>{"driver_manager.cm"}));
+
+  {
+    fuchsia_logging::LogBufferBuilder builder(fuchsia_logging::LogSeverity::Info);
+    auto buffer = builder.WithMsg("unattributed").Build();
+    buffer.WriteKeyValue("tag", "driver_manager.cm");
+    EXPECT_EQ(DecodeBuffer(buffer).tags(), (std::vector<std::string>{"driver_manager.cm"}));
+  }
+
+  {
+    fuchsia_logging::LogBufferBuilder builder(fuchsia_logging::LogSeverity::Info);
+    auto buffer = builder.WithMsg("unattributed dot cm").Build();
+    buffer.WriteKeyValue("tag", ".cm");
+    EXPECT_EQ(DecodeBuffer(buffer).tags(), (std::vector<std::string>{".cm"}));
+  }
+
+  {
+    const CppString dot_tags[] = {MakeCppString("..cm"), MakeCppString("driver_manager.cm")};
+    LogMessage raw_dot_msg{
+        .severity = static_cast<uint8_t>(fuchsia_logging::LogSeverity::Info),
+        .tags = {.len = std::size(dot_tags), .ptr = dot_tags},
+        .pid = 0,
+        .tid = 0,
+        .dropped = 0,
+        .message = MakeCppString("root dot"),
+        .file = {.len = 0, .ptr = nullptr},
+        .line = 0,
+        .moniker_tag = MakeCppString("."),
+        .kvps = {.len = 0, .ptr = nullptr},
+        .timestamp = 0,
+    };
+    auto fidl_res = ToFidlLogMessage(raw_dot_msg);
+    ASSERT_TRUE(fidl_res.is_ok());
+    EXPECT_EQ(fidl_res.take_value().tags(),
+              (std::vector<std::string>{"..cm", "driver_manager.cm"}));
+  }
+}
+
+TEST(LogDecoderApi, ToFidlLogMessageDeduplicatesRepeatedTags) {
+  EXPECT_EQ(DecodeWithExtendedAttribution("core/network/netstack",
+                                          "fuchsia-pkg://fuchsia.com/netstack#meta/netstack.cm",
+                                          {"netstack", "custom", "netstack", "custom"})
+                .tags(),
+            (std::vector<std::string>{"netstack", "custom"}));
+
+  EXPECT_EQ(
+      DecodeWithExtendedAttribution("core/comp", "fuchsia-pkg://fuchsia.com/comp#meta/comp.cm",
+                                    {"alpha", "beta", "alpha"})
+          .tags(),
+      (std::vector<std::string>{"comp", "alpha", "beta"}));
+
+  fuchsia_logging::LogBufferBuilder builder(fuchsia_logging::LogSeverity::Info);
+  auto buffer = builder.WithMsg("unattributed duplicates").Build();
+  buffer.WriteKeyValue("tag", "dup");
+  buffer.WriteKeyValue("tag", "other");
+  buffer.WriteKeyValue("tag", "dup");
+  EXPECT_EQ(DecodeBuffer(buffer).tags(), (std::vector<std::string>{"dup", "other"}));
+}
+
+TEST(LogDecoderApi, MessageParserDeduplicatesMonikerCmTagAcrossMessages) {
+  ScopedMessageParser parser;
+  constexpr uint32_t kTagId = 9;
+
+  fuchsia_logging::LogBufferBuilder manifest_builder(fuchsia_logging::LogSeverity::Info);
+  auto manifest_buffer = manifest_builder.Build();
+  manifest_buffer.WriteKeyValue("moniker", "bootstrap/driver_manager");
+  manifest_buffer.WriteKeyValue("url", "fuchsia-boot:///driver_manager#meta/driver_manager.cm");
+  std::vector<uint8_t> manifest_raw =
+      WithHeaderTag(manifest_buffer.EndRecord(), kTagId, /*is_control=*/true);
+
+  {
+    ScopedLogMessages decoded(fuchsia_decode_log_messages_to_struct(
+        manifest_raw.data(), manifest_raw.size(), /*expect_extended_attribution=*/false,
+        parser.parser));
+    ASSERT_EQ(decoded.messages.error_str, nullptr);
+    ASSERT_EQ(decoded.messages.messages.len, 0u);
+  }
+
+  fuchsia_logging::LogBufferBuilder log_builder1(fuchsia_logging::LogSeverity::Info);
+  auto log_buffer1 = log_builder1.WithMsg("driver_manager log").Build();
+  log_buffer1.WriteKeyValue("tag", "driver_manager.cm");
+  std::vector<uint8_t> log_raw1 =
+      WithHeaderTag(log_buffer1.EndRecord(), kTagId, /*is_control=*/false);
+
+  {
+    ScopedLogMessages decoded(fuchsia_decode_log_messages_to_struct(
+        log_raw1.data(), log_raw1.size(), /*expect_extended_attribution=*/false, parser.parser));
+    ASSERT_EQ(decoded.messages.error_str, nullptr);
+    ASSERT_EQ(decoded.messages.messages.len, 1u);
+    const LogMessage* raw_msg = decoded.messages.messages.ptr[0];
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(raw_msg->moniker_tag.ptr),
+                               raw_msg->moniker_tag.len),
+              "driver_manager");
+    auto fidl_res = ToFidlLogMessage(*raw_msg);
+    ASSERT_TRUE(fidl_res.is_ok());
+    EXPECT_EQ(fidl_res.take_value().tags(), (std::vector<std::string>{"driver_manager"}));
+  }
+
+  fuchsia_logging::LogBufferBuilder log_builder2(fuchsia_logging::LogSeverity::Info);
+  auto log_buffer2 = log_builder2.WithMsg("driver_manager extra tags").Build();
+  log_buffer2.WriteKeyValue("tag", "driver_manager.cm");
+  log_buffer2.WriteKeyValue("tag", "usb");
+  log_buffer2.WriteKeyValue("tag", "usb");
+  std::vector<uint8_t> log_raw2 =
+      WithHeaderTag(log_buffer2.EndRecord(), kTagId, /*is_control=*/false);
+
+  {
+    ScopedLogMessages decoded(fuchsia_decode_log_messages_to_struct(
+        log_raw2.data(), log_raw2.size(), /*expect_extended_attribution=*/false, parser.parser));
+    ASSERT_EQ(decoded.messages.error_str, nullptr);
+    ASSERT_EQ(decoded.messages.messages.len, 1u);
+    auto fidl_res = ToFidlLogMessage(*decoded.messages.messages.ptr[0]);
+    ASSERT_TRUE(fidl_res.is_ok());
+    EXPECT_EQ(fidl_res.take_value().tags(), (std::vector<std::string>{"driver_manager", "usb"}));
+  }
+}
+
 }  // namespace
 }  // namespace log_decoder
