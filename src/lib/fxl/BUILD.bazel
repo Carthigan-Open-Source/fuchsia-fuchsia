@@ -86,7 +86,7 @@ cc_library(
     alwayslink = True,
 )
 
-cc_library(
+fx_cc_library(
     name = "string_printf",
     srcs = [
         "strings/string_printf.cc",
@@ -98,6 +98,7 @@ cc_library(
         ":__pkg__",
         "//src/lib/files:__pkg__",
         "//src/lib/uuid:__pkg__",
+        "//src/media/audio/audio_core/testing/integration:__pkg__",
     ],
     deps = [":common"],
     alwayslink = True,
