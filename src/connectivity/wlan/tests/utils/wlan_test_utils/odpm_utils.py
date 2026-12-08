@@ -165,9 +165,7 @@ def get_odpm_measurements(
     if not os.path.exists(trace_path):
         raise FileNotFoundError(f"Trace file does not exist: {trace_path}")
 
-    model = trace_importing.create_model_from_trace_file_path(
-        trace_path, without_json_conversion=True
-    )
+    model = trace_importing.create_model_from_trace_file_path(trace_path)
     processor = odpm_power.OdpmPowerMetricsProcessor(
         sum_rails={"wlan": [rail]},
     )
