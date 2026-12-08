@@ -878,6 +878,10 @@ func (c *Client) Pave(
 	return nil
 }
 
+func isValidFastbootSerial(s string) bool {
+	return s != "" && s != "<unknown>" && !strings.HasPrefix(s, "EM-")
+}
+
 // Flash the device to the specified product bundle. Does not reconnect to the device.
 func (c *Client) Flash(
 	ctx context.Context,
@@ -913,8 +917,12 @@ func (c *Client) Flash(
 		return fmt.Errorf("failed to list devices in Product state: %w", err)
 	}
 	if len(entries) > 0 {
-		serialNumber = entries[0].Serial
-		logger.Infof(ctx, "Found serial number %s in Product state", serialNumber)
+		if isValidFastbootSerial(entries[0].Serial) {
+			serialNumber = entries[0].Serial
+			logger.Infof(ctx, "Found serial number %s in Product state", serialNumber)
+		} else if entries[0].Serial != "" {
+			logger.Infof(ctx, "Ignoring non-fastboot serial number %q in Product state", entries[0].Serial)
+		}
 	}
 
 	logger.Infof(ctx, "rebooting device to bootloader before flashing in strict mode")
@@ -944,10 +952,21 @@ func (c *Client) Flash(
 					return fmt.Errorf("failed to list devices in Fastboot state: %w", err)
 				}
 				for _, entry := range entries {
-					if entry.NodeName == fastbootTarget && entry.TargetState == "Fastboot" && entry.Serial != "" {
-						fastbootTarget = entry.Serial
-						logger.Infof(ctx, "Found serial number %s for fastboot target", fastbootTarget)
-						break
+					if entry.NodeName == fastbootTarget && entry.TargetState == "Fastboot" {
+						if isValidFastbootSerial(entry.Serial) {
+							fastbootTarget = entry.Serial
+							logger.Infof(ctx, "Found serial number %s for fastboot target", fastbootTarget)
+							break
+						}
+						if len(entry.Addresses) > 0 {
+							addr := entry.Addresses[0].IP
+							if strings.Contains(addr, ":") && !strings.HasPrefix(addr, "[") {
+								addr = fmt.Sprintf("[%s]", addr)
+							}
+							fastbootTarget = addr
+							logger.Infof(ctx, "Found address %s for fastboot target", fastbootTarget)
+							break
+						}
 					}
 				}
 				if fastbootTarget != c.nodeName {

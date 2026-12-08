@@ -29,7 +29,7 @@ type fakeResolver struct {
 
 func (r fakeResolver) NodeName() string                                      { return r.nodeName }
 func (r fakeResolver) ResolveSshAddress(ctx context.Context) (string, error) { return "", nil }
-func (r fakeResolver) WaitToFindDeviceInFastboot(ctx context.Context) (string, error) {
+func (r fakeResolver) WaitToFindDeviceInFastboot(ctx context.Context, serialNumber string) (string, error) {
 	return r.nodeName, nil
 }
 func (r fakeResolver) WaitToFindDeviceInNetboot(ctx context.Context) (string, error) {
@@ -175,5 +175,77 @@ done
 	expectedErrorStr := "failed to list devices in Product state"
 	if !strings.Contains(err.Error(), expectedErrorStr) {
 		t.Fatalf("Expected error to contain %q, but got %v", expectedErrorStr, err)
+	}
+}
+
+func TestFlashIgnoresEmulatorSerialNumberInProductState(t *testing.T) {
+	nodeName := "fuchsia-5254-1234-1234"
+	emuSerial := "EM-13D3DB885"
+	fastbootIp := "fe80::5054:12ff:fe34:1234%qemu"
+
+	// Create a fake ffx script
+	ffxPath := filepath.Join(t.TempDir(), "ffx.sh")
+
+	argsFile := filepath.Join(t.TempDir(), "args.txt")
+	stateFile := filepath.Join(t.TempDir(), "call_count.txt")
+	contents := fmt.Sprintf(`#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "list" ]; then
+    count=0
+    if [ -f "%s" ]; then
+      count=$(cat "%s")
+    fi
+    count=$((count + 1))
+    echo "$count" > "%s"
+    if [ "$count" -eq 1 ]; then
+      # Product state call
+      echo '[{"nodename": "%s", "serial": "%s", "target_state": "Product"}]'
+    else
+      # Fastboot state call
+      echo '[{"nodename": "%s", "serial": "<unknown>", "target_state": "Fastboot", "addresses": [{"ip": "%s"}]}]'
+    fi
+    exit 0
+  fi
+done
+echo "$@" > "%s"
+`, stateFile, stateFile, stateFile, nodeName, emuSerial, nodeName, fastbootIp, argsFile)
+
+	if err := os.WriteFile(ffxPath, []byte(contents), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	tmpDir := t.TempDir()
+	ffxRunDir := ffx.NewRunDir(tmpDir)
+	ffxTool, err := ffx.NewFFXTool(ffxPath, ffxRunDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := &Client{
+		resolverMode:    "constant",
+		nodeName:        nodeName,
+		flashRetrySleep: 1 * time.Millisecond,
+	}
+
+	sshKey := generatePublicKey(t)
+	build := fakeBuild{}
+
+	err = client.Flash(context.Background(), ffxTool, build, sshKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	argsData, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	argsStr := string(argsData)
+
+	expectedTargetArg := "--target [" + fastbootIp + "]"
+	if !strings.Contains(argsStr, expectedTargetArg) {
+		t.Fatalf("Expected arguments to contain %q, but got %q", expectedTargetArg, argsStr)
+	}
+	if strings.Contains(argsStr, emuSerial) {
+		t.Fatalf("Expected arguments NOT to contain emulator serial %q, but got %q", emuSerial, argsStr)
 	}
 }
