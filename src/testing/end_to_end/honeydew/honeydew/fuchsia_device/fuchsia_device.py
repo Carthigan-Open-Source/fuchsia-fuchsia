@@ -32,6 +32,7 @@ from honeydew.affordances.connectivity.thread import thread
 from honeydew.affordances.connectivity.wlan.core import wlan_core
 from honeydew.affordances.connectivity.wlan.wlan_policy import wlan_policy
 from honeydew.affordances.connectivity.wlan.wlan_policy_ap import wlan_policy_ap
+from honeydew.affordances.cpu_load import cpu_load as cpu_load_affordance
 from honeydew.affordances.drivers.battery import battery as battery_affordance
 from honeydew.affordances.drivers.charger import charger as charger_affordance
 from honeydew.affordances.drivers.fake_battery import (
@@ -706,6 +707,26 @@ class FuchsiaDevice(
             component_affordance.Component object
         """
         return component_affordance.Component(
+            device_name=self.device_name,
+            ffx=self.ffx,
+        )
+
+    @properties.Affordance
+    def cpu_load(self) -> cpu_load_affordance.CpuLoad:
+        """Returns a cpu_load affordance object.
+
+        Supported on Fuchsia `eng` and `userdebug` builds that run
+        `/bootstrap/console-launcher` and ship `/boot/bin/loadgen` (via
+        `bootstrap_userdebug`); raises `errors.NotSupportedError` otherwise.
+
+        Returns:
+            cpu_load_affordance.CpuLoad object
+
+        Raises:
+            errors.NotSupportedError: If `/bootstrap/console-launcher` is not
+                running or `/boot/bin/loadgen` is unavailable on the device.
+        """
+        return cpu_load_affordance.CpuLoad(
             device_name=self.device_name,
             ffx=self.ffx,
         )

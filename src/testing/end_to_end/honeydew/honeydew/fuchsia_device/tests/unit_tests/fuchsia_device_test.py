@@ -27,6 +27,7 @@ from honeydew.affordances.connectivity.bluetooth.gap import gap
 from honeydew.affordances.connectivity.thread import thread
 from honeydew.affordances.connectivity.wlan.core import wlan_core
 from honeydew.affordances.connectivity.wlan.wlan_policy import wlan_policy
+from honeydew.affordances.cpu_load import cpu_load as cpu_load_affordance
 from honeydew.affordances.drivers.battery import battery as battery_affordance
 from honeydew.affordances.drivers.charger import charger as charger_affordance
 from honeydew.affordances.drivers.fake_battery import fake_battery
@@ -842,6 +843,23 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
             self.fd_fc_obj.component,
             charger_affordance.CHARGER_SERVICE,
         )
+
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        side_effect=[
+            json.dumps({"resolved": {"started": {"runtime": {}}}}),
+            "-    12304 /boot/bin/loadgen\n",
+        ],
+        autospec=True,
+    )
+    def test_cpu_load(self, mock_ffx_run: mock.Mock) -> None:
+        """Verifies that `fuchsia_device` exposes the `cpu_load` affordance."""
+        self.assertIsInstance(
+            self.fd_fc_obj.cpu_load,
+            cpu_load_affordance.CpuLoad,
+        )
+        self.assertEqual(mock_ffx_run.call_count, 2)
 
     @mock.patch.object(
         ffx_impl.FfxImpl,

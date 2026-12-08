@@ -7,7 +7,8 @@ import asyncio
 import contextlib
 import datetime
 import unittest
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
+from typing import Any
 from unittest import mock
 
 import fidl_fuchsia_hardware_power_battery as f_battery
@@ -26,6 +27,7 @@ from honeydew.affordances.drivers.battery.errors import (
     BatteryDeviceNotFoundError,
     BatteryDrainError,
     BatteryRequestError,
+    BatteryTemperatureError,
 )
 from honeydew.affordances.drivers.charger import charger as charger_affordance
 from honeydew.affordances.drivers.charger import errors as charger_errors
@@ -364,8 +366,13 @@ def _battery_status(
     level_percent: float | None,
     *,
     present: bool | None = None,
+    temp_celsius: float | None = None,
 ) -> BatteryStatus:
-    return BatteryStatus(level_percent=level_percent, present=present)
+    return BatteryStatus(
+        level_percent=level_percent,
+        present=present,
+        temp_celsius=temp_celsius,
+    )
 
 
 class BatteryDrainChargeTests(unittest.IsolatedAsyncioTestCase):
@@ -909,6 +916,859 @@ class BatteryDrainChargeTests(unittest.IsolatedAsyncioTestCase):
                 self.mock_charger.clear_overrides.call_count,
                 battery_affordance._CLEAR_OVERRIDE_ATTEMPTS,
             )
+
+    async def test_drain_workload_lifecycle_and_cleanup_order(self) -> None:
+        """Verifies drain starts workload after override and stops it first."""
+        poll_interval = datetime.timedelta(seconds=10)
+        for scenario, statuses, expected_exc in (
+            (
+                "stops_on_margin_and_success",
+                (
+                    _battery_status(85.0, temp_celsius=30.0),
+                    _battery_status(81.0, temp_celsius=31.0),
+                    _battery_status(80.0, temp_celsius=30.0),
+                ),
+                None,
+            ),
+            (
+                "cleans_up_on_timeout",
+                (_battery_status(85.0, temp_celsius=30.0),) * 3,
+                BatteryDrainError,
+            ),
+            (
+                "cleans_up_on_exception",
+                (
+                    _battery_status(85.0, temp_celsius=30.0),
+                    RuntimeError("boom"),
+                ),
+                RuntimeError,
+            ),
+        ):
+            with self.subTest(scenario=scenario):
+                events: list[str] = []
+
+                async def _set_override(
+                    _opts: charger_types.ControlOptions,
+                    *,
+                    ev: list[str] = events,
+                ) -> None:
+                    ev.append("set_override")
+
+                async def _clear_overrides(
+                    _opts: charger_types.ControlOptions | None = None,
+                    *,
+                    ev: list[str] = events,
+                ) -> None:
+                    ev.append("clear_overrides")
+
+                @contextlib.asynccontextmanager
+                async def _workload(
+                    *, ev: list[str] = events
+                ) -> AsyncIterator[None]:
+                    ev.append("enter")
+                    try:
+                        yield
+                    finally:
+                        ev.append("exit")
+
+                self.mock_charger.set_override.side_effect = _set_override
+                self.mock_charger.clear_overrides.side_effect = _clear_overrides
+                self.get_status_mock.side_effect = statuses
+                with _fake_clock():
+                    if expected_exc is None:
+                        final_soc = await self.battery.drain(
+                            target_soc_percent=80,
+                            poll_interval=poll_interval,
+                            timeout=datetime.timedelta(seconds=30),
+                            workload=_workload,
+                        )
+                        self.assertEqual(final_soc, 80)
+                    else:
+                        with self.assertRaises(expected_exc):
+                            await self.battery.drain(
+                                target_soc_percent=80,
+                                poll_interval=poll_interval,
+                                timeout=datetime.timedelta(seconds=20),
+                                workload=_workload,
+                            )
+                self.assertSequenceEqual(
+                    events, ("set_override", "enter", "exit", "clear_overrides")
+                )
+
+        with self.subTest(scenario="cleans_up_when_exit_raises"):
+            events = []
+
+            async def _set_override_exit(
+                _opts: charger_types.ControlOptions,
+            ) -> None:
+                events.append("set_override")
+
+            async def _clear_overrides_exit(
+                _opts: charger_types.ControlOptions | None = None,
+            ) -> None:
+                events.append("clear_overrides")
+
+            @contextlib.asynccontextmanager
+            async def _bad_exit_workload() -> AsyncIterator[None]:
+                events.append("enter")
+                try:
+                    yield
+                finally:
+                    events.append("exit")
+                    raise RuntimeError("exit boom")
+
+            self.mock_charger.set_override.side_effect = _set_override_exit
+            self.mock_charger.clear_overrides.side_effect = (
+                _clear_overrides_exit
+            )
+            self.get_status_mock.side_effect = (
+                _battery_status(85.0, temp_celsius=30.0),
+                _battery_status(85.0, temp_celsius=30.0),
+            )
+            with _fake_clock(), self.assertRaisesRegex(
+                RuntimeError, "exit boom"
+            ):
+                await self.battery.drain(
+                    target_soc_percent=80,
+                    poll_interval=poll_interval,
+                    timeout=poll_interval,
+                    workload=_bad_exit_workload,
+                )
+            self.assertSequenceEqual(
+                events, ("set_override", "enter", "exit", "clear_overrides")
+            )
+
+        with self.subTest(scenario="cleans_up_when_enter_raises"):
+            events = []
+
+            async def _set_override_enter(
+                _opts: charger_types.ControlOptions,
+            ) -> None:
+                events.append("set_override")
+
+            async def _clear_overrides_enter(
+                _opts: charger_types.ControlOptions | None = None,
+            ) -> None:
+                events.append("clear_overrides")
+
+            @contextlib.asynccontextmanager
+            async def _bad_enter_workload() -> AsyncIterator[None]:
+                events.append("enter")
+                raise RuntimeError("enter boom")
+                yield
+
+            self.mock_charger.set_override.side_effect = _set_override_enter
+            self.mock_charger.clear_overrides.side_effect = (
+                _clear_overrides_enter
+            )
+            self.get_status_mock.side_effect = (
+                _battery_status(85.0, temp_celsius=30.0),
+            )
+            with _fake_clock(), self.assertRaisesRegex(
+                RuntimeError, "enter boom"
+            ):
+                await self.battery.drain(
+                    target_soc_percent=80,
+                    poll_interval=poll_interval,
+                    workload=_bad_enter_workload,
+                )
+            self.assertSequenceEqual(
+                events, ("set_override", "enter", "clear_overrides")
+            )
+
+    async def test_drain_workload_thermal_hysteresis_and_initial_skip(
+        self,
+    ) -> None:
+        """Verifies drain skips/pauses workload when hot or within margin."""
+        poll_interval = datetime.timedelta(seconds=10)
+
+        def _make_workload(
+            events: list[str],
+        ) -> contextlib.AbstractAsyncContextManager[None]:
+            @contextlib.asynccontextmanager
+            async def _ctx() -> AsyncIterator[None]:
+                events.append("enter")
+                try:
+                    yield
+                finally:
+                    events.append("exit")
+
+            return _ctx()
+
+        with self.subTest(scenario="thermal_pause_hysteresis_and_resume"):
+            events: list[str] = []
+            self.get_status_mock.side_effect = (
+                _battery_status(90.0, temp_celsius=32.0),
+                _battery_status(87.0, temp_celsius=38.0),
+                _battery_status(86.0, temp_celsius=36.0),
+                _battery_status(84.0, temp_celsius=34.0),
+                _battery_status(81.0, temp_celsius=33.0),
+                _battery_status(80.0, temp_celsius=32.0),
+            )
+            with _fake_clock():
+                soc = await self.battery.drain(
+                    target_soc_percent=80,
+                    poll_interval=poll_interval,
+                    workload=lambda: _make_workload(events),
+                    max_temp_celsius=38.0,
+                )
+            self.assertEqual(soc, 80)
+            self.assertSequenceEqual(events, ("enter", "exit", "enter", "exit"))
+
+        with self.subTest(scenario="starts_cool_never_above_margin"):
+            events = []
+            self.get_status_mock.side_effect = (
+                _battery_status(81.0, temp_celsius=30.0),
+                _battery_status(80.0, temp_celsius=30.0),
+            )
+            with _fake_clock():
+                soc = await self.battery.drain(
+                    target_soc_percent=80,
+                    poll_interval=poll_interval,
+                    workload=lambda: _make_workload(events),
+                    max_temp_celsius=38.0,
+                    stop_load_margin_percent=1,
+                )
+            self.assertEqual(soc, 80)
+            self.assertSequenceEqual(events, ())
+
+        with self.subTest(scenario="skips_initially_hot_then_starts_on_cool"):
+            events = []
+            self.get_status_mock.side_effect = (
+                _battery_status(88.0, temp_celsius=39.0),
+                _battery_status(86.0, temp_celsius=36.0),
+                _battery_status(84.0, temp_celsius=34.0),
+                _battery_status(80.0, temp_celsius=35.0),
+            )
+            with _fake_clock():
+                soc = await self.battery.drain(
+                    target_soc_percent=80,
+                    poll_interval=poll_interval,
+                    workload=lambda: _make_workload(events),
+                    max_temp_celsius=38.0,
+                    resume_temp_celsius=34.0,
+                )
+            self.assertEqual(soc, 80)
+            self.assertSequenceEqual(events, ("enter", "exit"))
+
+    async def test_drain_workload_adaptive_poll_cap_and_unknown_temp(
+        self,
+    ) -> None:
+        """Verifies drain caps adaptive polling with ceiling and None temp."""
+
+        @contextlib.asynccontextmanager
+        async def _make_workload(events: list[str]) -> AsyncIterator[None]:
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("exit")
+
+        with self.subTest(scenario="caps_adaptive_delay_while_active"):
+            events: list[str] = []
+            self.get_status_mock.side_effect = (
+                _battery_status(95.0, temp_celsius=32.0),
+                _battery_status(90.0, temp_celsius=38.0),
+                _battery_status(80.0, temp_celsius=35.0),
+            )
+            with _fake_clock() as clock:
+                soc = await self.battery.drain(
+                    target_soc_percent=80,
+                    poll_interval=None,
+                    workload=lambda: _make_workload(events),
+                    max_temp_celsius=38.0,
+                )
+            self.assertEqual(soc, 80)
+            self.assertSequenceEqual(events, ("enter", "exit"))
+            self.assertSequenceEqual(
+                clock.sleeps,
+                (
+                    datetime.timedelta(seconds=30),
+                    datetime.timedelta(minutes=5),
+                ),
+            )
+
+        with self.subTest(scenario="fails_closed_on_unknown_temp"):
+            events = []
+            self.get_status_mock.side_effect = (
+                _battery_status(90.0, temp_celsius=None),
+                _battery_status(88.0, temp_celsius=32.0),
+                _battery_status(86.0, temp_celsius=None),
+                _battery_status(84.0, temp_celsius=32.0),
+                _battery_status(80.0, temp_celsius=32.0),
+            )
+            with _fake_clock(), self.assertLogs(
+                battery_affordance._LOGGER, level="WARNING"
+            ) as logs:
+                soc = await self.battery.drain(
+                    target_soc_percent=80,
+                    poll_interval=datetime.timedelta(seconds=10),
+                    workload=lambda: _make_workload(events),
+                    max_temp_celsius=38.0,
+                )
+            self.assertEqual(soc, 80)
+            self.assertSequenceEqual(events, ("enter", "exit", "enter", "exit"))
+            self.assertEqual(len(logs.output), 2)
+
+    async def test_drain_rejects_invalid_workload_and_temp_args(self) -> None:
+        """Verifies `drain` validates margin and thermal bounds."""
+
+        @contextlib.asynccontextmanager
+        async def _dummy_workload() -> AsyncIterator[None]:
+            yield
+
+        no_workload_cases: tuple[dict[str, Any], ...] = (
+            {"max_temp_celsius": 38.0},
+            {"resume_temp_celsius": 30.0},
+        )
+        for no_workload_kwargs in no_workload_cases:
+            with self.subTest(kwargs=no_workload_kwargs):
+                with self.assertRaisesRegex(ValueError, "workload"):
+                    await self.battery.drain(
+                        target_soc_percent=80,
+                        **no_workload_kwargs,
+                    )
+
+        cases: tuple[dict[str, Any], ...] = (
+            {"stop_load_margin_percent": -1},
+            {"workload": _dummy_workload, "max_temp_celsius": float("nan")},
+            {"workload": _dummy_workload, "resume_temp_celsius": 30.0},
+            {
+                "workload": _dummy_workload,
+                "max_temp_celsius": 38.0,
+                "resume_temp_celsius": float("inf"),
+            },
+            {
+                "workload": _dummy_workload,
+                "max_temp_celsius": 35.0,
+                "resume_temp_celsius": 36.0,
+            },
+        )
+        for thermal_kwargs in cases:
+            with self.subTest(kwargs=thermal_kwargs):
+                with self.assertRaises(ValueError):
+                    await self.battery.drain(
+                        target_soc_percent=80,
+                        **thermal_kwargs,
+                    )
+        self.get_status_mock.assert_not_called()
+
+    async def test_wait_for_temperature_scenarios(self) -> None:
+        """Verifies `wait_for_temperature` across cooldown, warmup, and pause."""
+        with self.subTest(scenario="already_in_range"):
+            self.get_status_mock.return_value = _battery_status(
+                80.0, temp_celsius=25.0
+            )
+            temp = await self.battery.wait_for_temperature(
+                min_temp_celsius=20.0, max_temp_celsius=35.0
+            )
+            self.assertEqual(temp, 25.0)
+
+        with self.subTest(scenario="cools_with_none_skipped"):
+            observed: list[float] = []
+            self.get_status_mock.side_effect = (
+                _battery_status(80.0, temp_celsius=41.0),
+                _battery_status(80.0, temp_celsius=None),
+                _battery_status(80.0, temp_celsius=39.0),
+                _battery_status(80.0, temp_celsius=35.0),
+            )
+            with _fake_clock() as clock:
+                temp = await self.battery.wait_for_temperature(
+                    max_temp_celsius=35.0,
+                    poll_interval=datetime.timedelta(seconds=20),
+                    timeout=datetime.timedelta(minutes=5),
+                    on_progress=observed.append,
+                )
+            self.assertEqual(temp, 35.0)
+            self.assertSequenceEqual(observed, (39.0, 35.0))
+            self.assertSequenceEqual(
+                clock.sleeps, (datetime.timedelta(seconds=20),) * 3
+            )
+
+        with self.subTest(scenario="warms_above_min"):
+            self.get_status_mock.side_effect = (
+                _battery_status(80.0, temp_celsius=5.0),
+                _battery_status(80.0, temp_celsius=10.5),
+            )
+            with _fake_clock():
+                temp = await self.battery.wait_for_temperature(
+                    min_temp_celsius=10.0,
+                    poll_interval=datetime.timedelta(seconds=15),
+                )
+            self.assertEqual(temp, 10.5)
+
+        with self.subTest(scenario="timeout"):
+            self.get_status_mock.side_effect = None
+            self.get_status_mock.return_value = _battery_status(
+                80.0, temp_celsius=42.0
+            )
+            with _fake_clock():
+                with self.assertRaisesRegex(BatteryTemperatureError, "42.0 C"):
+                    await self.battery.wait_for_temperature(
+                        max_temp_celsius=35.0,
+                        poll_interval=datetime.timedelta(seconds=30),
+                        timeout=datetime.timedelta(seconds=45),
+                    )
+
+        with self.subTest(scenario="pause_charging_already_in_range"):
+            self.mock_charger.set_override.reset_mock()
+            self.mock_charger.clear_overrides.reset_mock()
+            self.get_status_mock.side_effect = None
+            self.get_status_mock.return_value = _battery_status(
+                80.0, temp_celsius=25.0
+            )
+            temp = await self.battery.wait_for_temperature(
+                min_temp_celsius=20.0,
+                max_temp_celsius=35.0,
+                pause_charging=True,
+            )
+            self.assertEqual(temp, 25.0)
+            self.mock_charger.set_override.assert_not_awaited()
+            self.mock_charger.clear_overrides.assert_not_awaited()
+
+        with self.subTest(
+            scenario="pause_charging_holds_and_clears_passthrough"
+        ):
+            events: list[tuple[str, Any]] = []
+
+            async def _set_override(
+                opts: charger_types.ControlOptions,
+            ) -> None:
+                events.append(("set_override", opts))
+
+            async def _clear_overrides(
+                opts: charger_types.ControlOptions | None = None,
+            ) -> None:
+                events.append(("clear_overrides", opts))
+
+            self.mock_charger.set_override.side_effect = _set_override
+            self.mock_charger.clear_overrides.side_effect = _clear_overrides
+            self.get_status_mock.side_effect = (
+                _battery_status(80.0, temp_celsius=40.0),
+                _battery_status(80.0, temp_celsius=34.0),
+            )
+            with _fake_clock():
+                temp = await self.battery.wait_for_temperature(
+                    max_temp_celsius=35.0,
+                    poll_interval=datetime.timedelta(seconds=10),
+                    pause_charging=True,
+                )
+            self.assertEqual(temp, 34.0)
+            self.assertSequenceEqual(
+                events,
+                (
+                    ("set_override", battery_affordance._PASSTHROUGH_CONTROL),
+                    (
+                        "clear_overrides",
+                        battery_affordance._PASSTHROUGH_CONTROL,
+                    ),
+                ),
+            )
+
+        with self.subTest(scenario="pause_charging_clears_on_timeout"):
+            events = []
+
+            async def _set_override_timeout(
+                opts: charger_types.ControlOptions,
+            ) -> None:
+                events.append(("set_override", opts))
+
+            async def _clear_overrides_timeout(
+                opts: charger_types.ControlOptions | None = None,
+            ) -> None:
+                events.append(("clear_overrides", opts))
+
+            self.mock_charger.set_override.side_effect = _set_override_timeout
+            self.mock_charger.clear_overrides.side_effect = (
+                _clear_overrides_timeout
+            )
+            self.get_status_mock.side_effect = None
+            self.get_status_mock.return_value = _battery_status(
+                80.0, temp_celsius=42.0
+            )
+            with _fake_clock():
+                with self.assertRaises(BatteryTemperatureError):
+                    await self.battery.wait_for_temperature(
+                        max_temp_celsius=35.0,
+                        poll_interval=datetime.timedelta(seconds=30),
+                        timeout=datetime.timedelta(seconds=45),
+                        pause_charging=True,
+                    )
+            self.assertSequenceEqual(
+                events,
+                (
+                    ("set_override", battery_affordance._PASSTHROUGH_CONTROL),
+                    (
+                        "clear_overrides",
+                        battery_affordance._PASSTHROUGH_CONTROL,
+                    ),
+                ),
+            )
+
+        with self.subTest(scenario="pause_charging_requires_charger"):
+            battery_only = self._make_battery(charger=None)
+            status_mock = mock.AsyncMock(
+                return_value=_battery_status(80.0, temp_celsius=42.0)
+            )
+            setattr(battery_only, "get_status", status_mock)
+            with self.assertRaises(errors.NotSupportedError):
+                await battery_only.wait_for_temperature(
+                    max_temp_celsius=35.0, pause_charging=True
+                )
+
+    async def test_wait_for_temperature_errors_and_validation(self) -> None:
+        """Verifies `wait_for_temperature` errors on missing battery/temp."""
+        bad_cases: tuple[dict[str, Any], ...] = (
+            {},
+            {"min_temp_celsius": float("nan")},
+            {"max_temp_celsius": float("inf")},
+            {"min_temp_celsius": 30.0, "max_temp_celsius": 20.0},
+            {"max_temp_celsius": 35.0, "poll_interval": datetime.timedelta(0)},
+            {
+                "max_temp_celsius": 35.0,
+                "timeout": datetime.timedelta(seconds=-1),
+            },
+        )
+        for bad_kwargs in bad_cases:
+            with self.subTest(bad_kwargs=bad_kwargs):
+                with self.assertRaises(ValueError):
+                    await self.battery.wait_for_temperature(**bad_kwargs)
+        self.get_status_mock.assert_not_called()
+
+        self.get_status_mock.return_value = _battery_status(
+            80.0, present=False, temp_celsius=25.0
+        )
+        with self.assertRaisesRegex(BatteryTemperatureError, "present"):
+            await self.battery.wait_for_temperature(max_temp_celsius=35.0)
+
+        self.get_status_mock.return_value = _battery_status(
+            80.0, present=True, temp_celsius=None
+        )
+        with self.assertRaisesRegex(BatteryTemperatureError, "unknown"):
+            await self.battery.wait_for_temperature(max_temp_celsius=35.0)
+
+    async def test_drain_workload_stops_and_clears_override_on_cancellation(
+        self,
+    ) -> None:
+        """Verifies drain stops workload before clearing override on cancel."""
+        events: list[str] = []
+
+        async def _set_override(_opts: charger_types.ControlOptions) -> None:
+            events.append("set_override")
+
+        async def _clear_overrides(
+            _opts: charger_types.ControlOptions | None = None,
+        ) -> None:
+            events.append("clear_overrides")
+
+        @contextlib.asynccontextmanager
+        async def _workload() -> AsyncIterator[None]:
+            events.append("enter")
+            try:
+                yield
+            finally:
+                events.append("exit")
+
+        self.mock_charger.set_override.side_effect = _set_override
+        self.mock_charger.clear_overrides.side_effect = _clear_overrides
+        self.get_status_mock.return_value = _battery_status(
+            85.0, temp_celsius=30.0
+        )
+
+        with (
+            _fake_clock(),
+            mock.patch.object(
+                control_flows,
+                "sleep_until_deadline",
+                side_effect=asyncio.CancelledError,
+            ),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.battery.drain(
+                    target_soc_percent=80,
+                    poll_interval=datetime.timedelta(seconds=10),
+                    workload=_workload,
+                )
+
+        self.assertSequenceEqual(
+            events, ("set_override", "enter", "exit", "clear_overrides")
+        )
+
+    async def test_wait_for_temperature_clears_override_on_get_status_error(
+        self,
+    ) -> None:
+        """Verifies `wait_for_temperature` clears `PASSTHROUGH` on status error."""
+        self.get_status_mock.side_effect = (
+            _battery_status(80.0, temp_celsius=41.0),
+            RuntimeError("boom"),
+        )
+        with _fake_clock():
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                await self.battery.wait_for_temperature(
+                    max_temp_celsius=35.0,
+                    poll_interval=datetime.timedelta(seconds=10),
+                    pause_charging=True,
+                )
+
+        self.mock_charger.clear_overrides.assert_awaited_once_with(
+            charger_types.ControlOptions(
+                operating_mode=charger_types.OperatingMode.PASSTHROUGH
+            )
+        )
+
+    async def test_wait_for_temperature_clears_override_on_cancellation(
+        self,
+    ) -> None:
+        """Verifies `wait_for_temperature` clears `PASSTHROUGH` on cancel."""
+        self.get_status_mock.return_value = _battery_status(
+            80.0, temp_celsius=41.0
+        )
+        with (
+            _fake_clock(),
+            mock.patch.object(
+                control_flows,
+                "sleep_until_deadline",
+                side_effect=asyncio.CancelledError,
+            ),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.battery.wait_for_temperature(
+                    max_temp_celsius=35.0,
+                    poll_interval=datetime.timedelta(seconds=10),
+                    pause_charging=True,
+                )
+
+        self.mock_charger.clear_overrides.assert_awaited_once_with(
+            charger_types.ControlOptions(
+                operating_mode=charger_types.OperatingMode.PASSTHROUGH
+            )
+        )
+
+    async def test_drain_workload_receives_unwinding_exception(self) -> None:
+        """Verifies drain forwards unwinding errors into workload cleanup."""
+
+        @contextlib.asynccontextmanager
+        async def _raise_on_normal_exit() -> AsyncIterator[None]:
+            unwinding = False
+            try:
+                yield
+            except BaseException:
+                unwinding = True
+                raise
+            finally:
+                if not unwinding:
+                    raise RuntimeError("only on normal exit")
+
+        expected_control = charger_types.ControlOptions(
+            operating_mode=charger_types.OperatingMode.DISCHARGING
+        )
+
+        with self.subTest(scenario="timeout"):
+            self.mock_charger.clear_overrides.reset_mock()
+            self.get_status_mock.side_effect = None
+            self.get_status_mock.return_value = _battery_status(
+                85.0, temp_celsius=30.0
+            )
+            with (
+                _fake_clock(),
+                self.assertRaisesRegex(BatteryDrainError, "85%"),
+            ):
+                await self.battery.drain(
+                    target_soc_percent=80,
+                    poll_interval=datetime.timedelta(seconds=10),
+                    timeout=datetime.timedelta(seconds=10),
+                    workload=_raise_on_normal_exit,
+                )
+            self.mock_charger.clear_overrides.assert_awaited_once_with(
+                expected_control
+            )
+
+        with self.subTest(scenario="cancelled"):
+            self.mock_charger.clear_overrides.reset_mock()
+            self.get_status_mock.side_effect = None
+            self.get_status_mock.return_value = _battery_status(
+                85.0, temp_celsius=30.0
+            )
+            with (
+                _fake_clock(),
+                mock.patch.object(
+                    control_flows,
+                    "sleep_until_deadline",
+                    side_effect=asyncio.CancelledError,
+                ),
+            ):
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.battery.drain(
+                        target_soc_percent=80,
+                        poll_interval=datetime.timedelta(seconds=10),
+                        workload=_raise_on_normal_exit,
+                    )
+            self.mock_charger.clear_overrides.assert_awaited_once_with(
+                expected_control
+            )
+
+    async def test_drain_workload_honeydew_error_falls_back_to_passive_drain(
+        self,
+    ) -> None:
+        """Verifies fallback on start/margin failure and propagation on thermal/transport errors."""
+        with self.subTest(scenario="factory_raises_not_supported"):
+            calls = 0
+
+            def _bad_factory() -> contextlib.AbstractAsyncContextManager[None]:
+                nonlocal calls
+                calls += 1
+                raise errors.NotSupportedError("no loadgen")
+
+            self.get_status_mock.side_effect = (
+                _battery_status(85.0, temp_celsius=30.0),
+                _battery_status(80.0, temp_celsius=30.0),
+            )
+            with (
+                _fake_clock(),
+                self.assertLogs(
+                    battery_affordance._LOGGER, level="WARNING"
+                ) as logs,
+            ):
+                soc = await self.battery.drain(
+                    target_soc_percent=80,
+                    poll_interval=datetime.timedelta(seconds=10),
+                    workload=_bad_factory,
+                )
+            self.assertEqual(soc, 80)
+            self.assertEqual(calls, 1)
+            self.assertTrue(
+                any("no loadgen" in line for line in logs.output), logs.output
+            )
+
+        with self.subTest(scenario="start_fails"):
+            starts = 0
+
+            @contextlib.asynccontextmanager
+            async def _bad_start() -> AsyncIterator[None]:
+                nonlocal starts
+                starts += 1
+                raise errors.AffordanceError("no loadgen")
+                yield
+
+            self.get_status_mock.side_effect = (
+                _battery_status(85.0, temp_celsius=30.0),
+                _battery_status(82.0, temp_celsius=30.0),
+                _battery_status(80.0, temp_celsius=30.0),
+            )
+            with (
+                _fake_clock(),
+                self.assertLogs(
+                    battery_affordance._LOGGER, level="WARNING"
+                ) as logs,
+            ):
+                soc = await self.battery.drain(
+                    target_soc_percent=80,
+                    poll_interval=datetime.timedelta(seconds=10),
+                    workload=_bad_start,
+                )
+            self.assertEqual(soc, 80)
+            self.assertEqual(starts, 1)
+            self.assertTrue(
+                any("no loadgen" in line for line in logs.output), logs.output
+            )
+
+        with self.subTest(scenario="margin_stop_fails_falls_back"):
+            starts = 0
+
+            @contextlib.asynccontextmanager
+            async def _bad_stop() -> AsyncIterator[None]:
+                nonlocal starts
+                starts += 1
+                try:
+                    yield
+                finally:
+                    raise errors.AffordanceError("loadgen died")
+
+            # Initial 85%@30C starts workload; poll 1 hits 81%@31C (<= 81% stop
+            # margin) triggering stop(propagate_errors=False); poll 2 hits 80%.
+            self.get_status_mock.side_effect = (
+                _battery_status(85.0, temp_celsius=30.0),
+                _battery_status(81.0, temp_celsius=31.0),
+                _battery_status(80.0, temp_celsius=31.0),
+            )
+            with (
+                _fake_clock(),
+                self.assertLogs(
+                    battery_affordance._LOGGER, level="WARNING"
+                ) as logs,
+            ):
+                soc = await self.battery.drain(
+                    target_soc_percent=80,
+                    poll_interval=datetime.timedelta(seconds=10),
+                    workload=_bad_stop,
+                    stop_load_margin_percent=1,
+                )
+            self.assertEqual(soc, 80)
+            self.assertEqual(starts, 1)
+            self.assertTrue(
+                any("loadgen died" in line for line in logs.output),
+                logs.output,
+            )
+
+        for pause_reason, pause_status in (
+            ("thermal_pause_hot", _battery_status(83.0, temp_celsius=39.0)),
+            ("thermal_pause_unknown", _battery_status(83.0, temp_celsius=None)),
+        ):
+            with self.subTest(scenario=f"{pause_reason}_stop_propagates"):
+                self.mock_charger.clear_overrides.reset_mock()
+
+                @contextlib.asynccontextmanager
+                async def _bad_pause_stop() -> AsyncIterator[None]:
+                    try:
+                        yield
+                    finally:
+                        raise errors.AffordanceError("killall failed")
+
+                self.get_status_mock.side_effect = (
+                    _battery_status(85.0, temp_celsius=30.0),
+                    pause_status,
+                )
+                with _fake_clock(), self.assertRaisesRegex(
+                    errors.AffordanceError, "killall failed"
+                ):
+                    await self.battery.drain(
+                        target_soc_percent=80,
+                        poll_interval=datetime.timedelta(seconds=10),
+                        workload=_bad_pause_stop,
+                        max_temp_celsius=38.0,
+                    )
+                self.mock_charger.clear_overrides.assert_awaited_once()
+
+        for phase in ("start", "stop"):
+            with self.subTest(scenario=f"device_disconnected_on_{phase}"):
+                self.mock_charger.clear_overrides.reset_mock()
+
+                @contextlib.asynccontextmanager
+                async def _disconnect_workload(
+                    fail_on: str = phase,
+                ) -> AsyncIterator[None]:
+                    if fail_on == "start":
+                        raise errors.DeviceNotConnectedError("lost target")
+                    try:
+                        yield
+                    finally:
+                        if fail_on == "stop":
+                            raise errors.DeviceNotConnectedError("lost target")
+
+                self.get_status_mock.side_effect = (
+                    _battery_status(85.0, temp_celsius=30.0),
+                    _battery_status(81.0, temp_celsius=31.0),
+                )
+                with _fake_clock(), self.assertRaises(
+                    errors.DeviceNotConnectedError
+                ):
+                    await self.battery.drain(
+                        target_soc_percent=80,
+                        poll_interval=datetime.timedelta(seconds=10),
+                        workload=_disconnect_workload,
+                        stop_load_margin_percent=1,
+                    )
+                self.mock_charger.clear_overrides.assert_awaited_once()
 
 
 if __name__ == "__main__":

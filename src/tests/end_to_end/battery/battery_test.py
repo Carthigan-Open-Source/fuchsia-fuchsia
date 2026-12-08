@@ -10,6 +10,7 @@ from datetime import timedelta
 import fuchsia_base_test
 import utils
 from honeydew import errors as honeydew_errors
+from honeydew.affordances.drivers.battery import errors as battery_errors
 from honeydew.affordances.drivers.battery import types as battery_types
 from honeydew.affordances.drivers.charger import types as charger_types
 from honeydew.utils import control_flows
@@ -25,6 +26,10 @@ _DISCHARGE_MIN_LEVEL_PERCENT: float = 10.0
 _MAX_FULL_CAP_REBOOT_DRIFT_RATIO: float = 0.02
 _MAX_REMAINING_CAP_REBOOT_DRIFT_RATIO: float = 0.05
 _MAX_LEVEL_PERCENT_REBOOT_DRIFT: float = 5.0
+_TEMP_POLL_INTERVAL: timedelta = timedelta(milliseconds=100)
+_TEMP_POLL_TIMEOUT: timedelta = timedelta(milliseconds=250)
+_TEMP_IN_RANGE_MARGIN_C: float = 5.0
+_TEMP_UNREACHABLE_OFFSET_C: float = 10.0
 
 
 class BatteryTest(fuchsia_base_test.FuchsiaBaseTest):
@@ -213,6 +218,29 @@ class BatteryTest(fuchsia_base_test.FuchsiaBaseTest):
             )
         finally:
             await self.dut.charger.clear_overrides()
+
+    async def test_wait_for_temperature(self) -> None:
+        """Verify wait_for_temperature immediate-return and polling timeout paths."""
+        status = await self.battery.get_status()
+        if status.temp_celsius is None:
+            asserts.skip("Battery driver does not report temperature_mc.")
+        assert status.temp_celsius is not None
+
+        min_temp = status.temp_celsius - _TEMP_IN_RANGE_MARGIN_C
+        max_temp = status.temp_celsius + _TEMP_IN_RANGE_MARGIN_C
+        temp = await self.battery.wait_for_temperature(
+            min_temp_celsius=min_temp, max_temp_celsius=max_temp
+        )
+        asserts.assert_greater_equal(temp, min_temp)
+        asserts.assert_less_equal(temp, max_temp)
+
+        with asserts.assert_raises(battery_errors.BatteryTemperatureError):
+            await self.battery.wait_for_temperature(
+                max_temp_celsius=status.temp_celsius
+                - _TEMP_UNREACHABLE_OFFSET_C,
+                poll_interval=_TEMP_POLL_INTERVAL,
+                timeout=_TEMP_POLL_TIMEOUT,
+            )
 
     async def test_battery_status_across_reboot(self) -> None:
         """Verify battery spec and persistent status fields across a reboot."""

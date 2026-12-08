@@ -37,3 +37,7 @@ class BatteryDrainError(HoneydewBatteryError):
 
 class BatteryChargeError(HoneydewBatteryError):
     """Raised when charging the battery fails."""
+
+
+class BatteryTemperatureError(HoneydewBatteryError):
+    """Raised when waiting for battery temperature fails."""
