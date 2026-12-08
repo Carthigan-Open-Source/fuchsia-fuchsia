@@ -19,7 +19,6 @@
 //! - [`NonZeroU64`] is encoded as a `u64` varint and rejects `0` during deserialization with
 //!   [`DeserializeError::InvalidNonZero`].
 
-use crate::FxfsSerialization;
 use crate::error::{DeserializeError, SerializeError};
 use crate::reader::Reader;
 use crate::varint::{
@@ -30,9 +29,12 @@ use crate::varint::{
     zigzag_encode_i128,
 };
 use crate::writer::Writer;
+use crate::{FxfsSerialization, SerializedSizeBounds};
 use std::num::NonZeroU64;
 
 impl FxfsSerialization for bool {
+    const SERIALIZED_SIZE_BOUNDS: SerializedSizeBounds = SerializedSizeBounds::fixed(1);
+
     #[inline(always)]
     fn serialize_into<W: Writer>(&self, writer: &mut W) -> Result<(), SerializeError> {
         u8::from(*self).serialize_into(writer)
@@ -58,6 +60,8 @@ impl FxfsSerialization for bool {
 }
 
 impl FxfsSerialization for u8 {
+    const SERIALIZED_SIZE_BOUNDS: SerializedSizeBounds = SerializedSizeBounds::fixed(1);
+
     #[inline(always)]
     fn serialize_into<W: Writer>(&self, writer: &mut W) -> Result<(), SerializeError> {
         writer.write_bytes(&[*self])
@@ -78,24 +82,26 @@ impl FxfsSerialization for u8 {
     }
 
     #[inline(always)]
-    fn serialize_slice<W: Writer>(slice: &[Self], writer: &mut W) -> Result<(), SerializeError> {
-        slice.len().serialize_into(writer)?;
+    fn serialize_slice<const MIN_LEN: usize, const MAX_LEN: usize, W: Writer>(
+        slice: &[Self],
+        writer: &mut W,
+    ) -> Result<(), SerializeError> {
+        crate::bounded::write_len::<MIN_LEN, MAX_LEN, _>(slice.len(), writer)?;
         writer.write_bytes(slice)
     }
 
     #[inline(always)]
-    fn deserialize_vec<R: Reader>(reader: &mut R) -> Result<Vec<Self>, DeserializeError> {
-        let len = usize::deserialize_from(reader)?;
+    fn deserialize_vec<const MIN_LEN: usize, const MAX_LEN: usize, R: Reader>(
+        reader: &mut R,
+    ) -> Result<Vec<Self>, DeserializeError> {
+        let len = crate::bounded::read_len::<MIN_LEN, MAX_LEN, _>(reader)?;
         reader.read_bytes(len)
-    }
-
-    #[inline(always)]
-    fn slice_serialized_size(slice: &[Self]) -> u64 {
-        slice.len().serialized_size() + slice.len() as u64
     }
 }
 
 impl FxfsSerialization for i8 {
+    const SERIALIZED_SIZE_BOUNDS: SerializedSizeBounds = SerializedSizeBounds::fixed(1);
+
     #[inline(always)]
     fn serialize_into<W: Writer>(&self, writer: &mut W) -> Result<(), SerializeError> {
         (*self as u8).serialize_into(writer)
@@ -122,6 +128,9 @@ macro_rules! impl_unsigned_varint {
     ($(($t:ty, $write:ident, $read:ident, $size:ident)),* $(,)?) => {
         $(
             impl FxfsSerialization for $t {
+                const SERIALIZED_SIZE_BOUNDS: SerializedSizeBounds =
+                    SerializedSizeBounds::bounded(1, 1 + std::mem::size_of::<$t>());
+
                 #[inline(always)]
                 fn serialize_into<W: Writer>(&self, writer: &mut W) -> Result<(), SerializeError> {
                     $write(writer, *self)
@@ -160,6 +169,9 @@ macro_rules! impl_signed_varint {
     ($(($t:ty, $write:ident, $read:ident, $size:ident, $enc:ident, $dec:ident)),* $(,)?) => {
         $(
             impl FxfsSerialization for $t {
+                const SERIALIZED_SIZE_BOUNDS: SerializedSizeBounds =
+                    SerializedSizeBounds::bounded(1, 1 + std::mem::size_of::<$t>());
+
                 #[inline(always)]
                 fn serialize_into<W: Writer>(&self, writer: &mut W) -> Result<(), SerializeError> {
                     $write(writer, $enc(*self))
@@ -202,6 +214,8 @@ impl_signed_varint!(
 // `usize` is always serialized as a 64-bit unsigned varint (matching `bincode`) so that the wire
 // format does not depend on the target architecture's pointer width.
 impl FxfsSerialization for usize {
+    const SERIALIZED_SIZE_BOUNDS: SerializedSizeBounds = u64::SERIALIZED_SIZE_BOUNDS;
+
     #[inline(always)]
     fn serialize_into<W: Writer>(&self, writer: &mut W) -> Result<(), SerializeError> {
         (*self as u64).serialize_into(writer)
@@ -226,6 +240,8 @@ impl FxfsSerialization for usize {
 // `isize` is always serialized as a 64-bit zigzag-encoded varint (matching `bincode`) so that the
 // wire format does not depend on the target architecture's pointer width.
 impl FxfsSerialization for isize {
+    const SERIALIZED_SIZE_BOUNDS: SerializedSizeBounds = i64::SERIALIZED_SIZE_BOUNDS;
+
     #[inline(always)]
     fn serialize_into<W: Writer>(&self, writer: &mut W) -> Result<(), SerializeError> {
         (*self as i64).serialize_into(writer)
@@ -253,6 +269,9 @@ macro_rules! impl_float {
     ($($t:ty),* $(,)?) => {
         $(
             impl FxfsSerialization for $t {
+                const SERIALIZED_SIZE_BOUNDS: SerializedSizeBounds =
+                    SerializedSizeBounds::fixed(std::mem::size_of::<$t>());
+
                 #[inline(always)]
                 fn serialize_into<W: Writer>(&self, writer: &mut W) -> Result<(), SerializeError> {
                     writer.write_bytes(&self.to_le_bytes())
@@ -282,6 +301,7 @@ macro_rules! impl_float {
 impl_float!(f32, f64);
 
 impl FxfsSerialization for NonZeroU64 {
+    const SERIALIZED_SIZE_BOUNDS: SerializedSizeBounds = u64::SERIALIZED_SIZE_BOUNDS;
     #[inline(always)]
     fn serialize_into<W: Writer>(&self, writer: &mut W) -> Result<(), SerializeError> {
         self.get().serialize_into(writer)
@@ -535,5 +555,30 @@ mod tests {
             deserialize_from::<NonZeroU64, _>(&mut [0u8].as_slice()),
             Err(DeserializeError::InvalidNonZero)
         );
+    }
+
+    #[test]
+    fn test_primitive_size_bounds() {
+        assert_eq!(bool::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(1));
+        assert_eq!(u8::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(1));
+        assert_eq!(i8::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(1));
+
+        assert_eq!(u16::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(1, 3));
+        assert_eq!(i16::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(1, 3));
+
+        assert_eq!(u32::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(1, 5));
+        assert_eq!(i32::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(1, 5));
+
+        assert_eq!(u64::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(1, 9));
+        assert_eq!(i64::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(1, 9));
+        assert_eq!(usize::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(1, 9));
+        assert_eq!(isize::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(1, 9));
+        assert_eq!(NonZeroU64::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(1, 9));
+
+        assert_eq!(u128::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(1, 17));
+        assert_eq!(i128::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(1, 17));
+
+        assert_eq!(f32::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(4));
+        assert_eq!(f64::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(8));
     }
 }

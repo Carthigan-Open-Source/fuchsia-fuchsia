@@ -6,12 +6,14 @@
 //!
 //! Tuples are serialized sequentially by element without a length prefix, matching `bincode`.
 
-use crate::FxfsSerialization;
 use crate::error::{DeserializeError, SerializeError};
 use crate::reader::Reader;
 use crate::writer::Writer;
+use crate::{FxfsSerialization, SerializedSizeBounds};
 
 impl FxfsSerialization for () {
+    const SERIALIZED_SIZE_BOUNDS: SerializedSizeBounds = SerializedSizeBounds::ZERO;
+
     #[inline(always)]
     fn serialize_into<W: Writer>(&self, _writer: &mut W) -> Result<(), SerializeError> {
         Ok(())
@@ -37,6 +39,9 @@ impl FxfsSerialization for () {
 macro_rules! impl_tuple {
     ($($idx:tt: $name:ident),*) => {
         impl<$($name: FxfsSerialization),*> FxfsSerialization for ($($name,)*) {
+            const SERIALIZED_SIZE_BOUNDS: SerializedSizeBounds =
+                SerializedSizeBounds::ZERO $(.add($name::SERIALIZED_SIZE_BOUNDS))*;
+
             fn serialize_into<W: Writer>(&self, writer: &mut W) -> Result<(), SerializeError> {
                 $(self.$idx.serialize_into(writer)?;)*
                 Ok(())
@@ -47,7 +52,11 @@ macro_rules! impl_tuple {
             }
 
             fn serialized_size(&self) -> u64 {
-                0 $(+ self.$idx.serialized_size())*
+                if let Some(fixed) = Self::SERIALIZED_SIZE_BOUNDS.fixed_size() {
+                    fixed as u64
+                } else {
+                    0 $(+ self.$idx.serialized_size())*
+                }
             }
 
             fn fingerprint() -> String {
@@ -70,11 +79,12 @@ impl_tuple!(0: A, 1: B, 2: C, 3: D, 4: E, 5: F, 6: G, 7: H, 8: I);
 
 #[cfg(test)]
 mod tests {
-    use crate::deserialize_from;
     use crate::tests::assert_roundtrip;
+    use crate::{FxfsSerialization, SerializedSizeBounds, deserialize_from};
 
     #[test]
     fn test_unit() {
+        assert_eq!(<()>::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::ZERO);
         assert_roundtrip(&(), "()");
         let mut slice = [0xaa, 0xbb].as_slice();
         let () = deserialize_from(&mut slice).unwrap();
@@ -83,6 +93,9 @@ mod tests {
 
     #[test]
     fn test_tuples_all_arities() {
+        assert_eq!(<(u8, bool, [u8; 4])>::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(6));
+        assert_eq!(<(u8, u64)>::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(2, 10));
+        assert_eq!(<(u8, String)>::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::unbounded(2));
         assert_roundtrip(&(42u32,), "(u32)");
         assert_roundtrip(&(10u8, -20i64), "(u8,i64)");
         assert_roundtrip(&(true, "abc".to_owned(), Some(999u64)), "(bool,String,Option<u64>)");

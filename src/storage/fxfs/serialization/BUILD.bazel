@@ -12,6 +12,7 @@ package(default_applicable_licenses = ["//:license"])
 rustc_library(
     name = "serialization",
     srcs = [
+        "src/bounded.rs",
         "src/collections.rs",
         "src/error.rs",
         "src/fixed.rs",
@@ -81,6 +82,7 @@ rustc_proc_macro(
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
+        "//third_party/rust_crates/vendor:heck",
         "//third_party/rust_crates/vendor:proc-macro2",
         "//third_party/rust_crates/vendor:quote",
         "//third_party/rust_crates/vendor:syn",

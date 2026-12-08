@@ -8,7 +8,8 @@
 //! `::fxfs_serialization::...` paths only reference public items and work for downstream callers.
 
 use fxfs_serialization::{
-    DeserializeError, FxfsSerialization, Reader, SerializeError, Writer, deserialize_from,
+    DeserializeError, FxfsSerialization, Reader, SerializeError, SerializedSizeBounds, Writer,
+    deserialize_from,
 };
 
 /// Serializes `val`, checks `serialized_size` and `T::fingerprint()`, verifies roundtrip
@@ -21,6 +22,15 @@ fn assert_roundtrip<T: FxfsSerialization + PartialEq + std::fmt::Debug>(
     let mut buf = Vec::new();
     val.serialize_into(&mut buf).unwrap();
     assert_eq!(val.serialized_size(), buf.len() as u64);
+    assert!(
+        buf.len() >= T::SERIALIZED_SIZE_BOUNDS.min(),
+        "serialized len {} < min bound {} for {val:?}",
+        buf.len(),
+        T::SERIALIZED_SIZE_BOUNDS.min()
+    );
+    if let Some(max) = T::SERIALIZED_SIZE_BOUNDS.max() {
+        assert!(buf.len() <= max, "serialized len {} > max bound {max} for {val:?}", buf.len(),);
+    }
     assert_eq!(T::fingerprint(), expected_fp);
 
     let mut slice = buf.as_slice();
@@ -336,7 +346,7 @@ fn test_single_variant_unit_enum_in_collections() {
 #[deny(unreachable_code, unused_variables)]
 mod uninhabited_and_skipped_tests {
     use fxfs_serialization::{
-        DeserializeError, FxfsSerialization, SerializeError, deserialize_from,
+        DeserializeError, FxfsSerialization, SerializeError, SerializedSizeBounds, deserialize_from,
     };
 
     #[derive(Debug, PartialEq, Eq, FxfsSerialization)]
@@ -352,6 +362,7 @@ mod uninhabited_and_skipped_tests {
 
     #[test]
     fn test_empty_and_all_skipped_enums() {
+        assert_eq!(Empty::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::unbounded(1));
         assert_eq!(Empty::fingerprint(), "enum {}");
         assert_eq!(
             deserialize_from::<Empty, _>([0u8].as_slice()),
@@ -362,6 +373,7 @@ mod uninhabited_and_skipped_tests {
             Err(DeserializeError::UnexpectedEof)
         );
 
+        assert_eq!(AllSkipped::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::unbounded(1));
         assert_eq!(AllSkipped::fingerprint(), "enum {}");
         let mut buf = Vec::new();
         assert_eq!(AllSkipped::First.serialize_into(&mut buf), Err(SerializeError::SkippedVariant));
@@ -449,8 +461,9 @@ fn test_const_generics_where_clauses_and_name_collisions() {
 }
 
 mod prelude_shadowing_hygiene {
-    // Shadow prelude items (`Result` with 1 type parameter, `Ok`, `Err`, `String`, `ToOwned`,
-    // `From`) to ensure the derive macro emits fully-qualified paths everywhere.
+    // Shadow prelude items (`Result` with 1 type parameter, `Ok`, `Err`, `Option`, `Some`, `None`,
+    // `String`, `ToOwned`, `From`) to ensure the derive macro emits fully-qualified paths
+    // everywhere.
     #[expect(dead_code)]
     type Result<T> = ::core::result::Result<T, ()>;
     #[expect(dead_code)]
@@ -460,6 +473,15 @@ mod prelude_shadowing_hygiene {
     }
     #[expect(unused_imports)]
     use FakeResult::{Err, Ok};
+    #[expect(dead_code)]
+    struct Option;
+    #[expect(dead_code)]
+    enum FakeOption {
+        Some,
+        None,
+    }
+    #[expect(unused_imports)]
+    use FakeOption::{None, Some};
     #[expect(dead_code)]
     struct String;
     #[expect(dead_code)]
@@ -473,6 +495,11 @@ mod prelude_shadowing_hygiene {
         b: ::std::string::String,
     }
 
+    impl HygieneStruct {
+        #[expect(dead_code)]
+        const SERIALIZED_SIZE_BOUNDS: usize = 999;
+    }
+
     #[derive(Debug, PartialEq, Eq, ::fxfs_serialization::FxfsSerialization)]
     enum HygieneEnum {
         First(u32),
@@ -484,11 +511,17 @@ mod prelude_shadowing_hygiene {
         },
     }
 
+    impl HygieneEnum {
+        #[expect(dead_code)]
+        const SERIALIZED_SIZE_BOUNDS: usize = 999;
+    }
+
     #[test]
     fn test_derive_under_shadowed_prelude() {
         let s = HygieneStruct { a: 123, b: ::std::string::String::from("clean") };
         let mut buf = ::std::vec::Vec::new();
         ::fxfs_serialization::FxfsSerialization::serialize_into(&s, &mut buf).unwrap();
+        assert_eq!(::fxfs_serialization::FxfsSerialization::serialized_size(&s), buf.len() as u64);
         let decoded: HygieneStruct =
             ::fxfs_serialization::deserialize_from(buf.as_slice()).unwrap();
         assert_eq!(decoded, s);
@@ -500,6 +533,7 @@ mod prelude_shadowing_hygiene {
         let f = HygieneEnum::First(99);
         let mut fbuf = ::std::vec::Vec::new();
         ::fxfs_serialization::FxfsSerialization::serialize_into(&f, &mut fbuf).unwrap();
+        assert_eq!(::fxfs_serialization::FxfsSerialization::serialized_size(&f), fbuf.len() as u64);
         assert_eq!(
             ::fxfs_serialization::deserialize_from::<HygieneEnum, _>(fbuf.as_slice()).unwrap(),
             f
@@ -533,6 +567,10 @@ mod prelude_shadowing_hygiene {
 
 mod custom_fixed_u32 {
     use super::*;
+
+    pub const fn serialized_size_bounds<T>() -> SerializedSizeBounds {
+        SerializedSizeBounds::fixed(4)
+    }
 
     pub fn serialize_into<W: Writer>(val: &u32, writer: &mut W) -> Result<(), SerializeError> {
         writer.write_bytes(&val.to_le_bytes())
@@ -742,7 +780,13 @@ impl ForeignCodec for NonSerializablePair {
 
 mod foreign_codec_adapter {
     use super::ForeignCodec;
-    use fxfs_serialization::{DeserializeError, FxfsSerialization, Reader, SerializeError, Writer};
+    use fxfs_serialization::{
+        DeserializeError, FxfsSerialization, Reader, SerializeError, SerializedSizeBounds, Writer,
+    };
+
+    pub const fn serialized_size_bounds<T>() -> SerializedSizeBounds {
+        u32::SERIALIZED_SIZE_BOUNDS.mul(2)
+    }
 
     pub fn serialize_into<T: ForeignCodec, W: Writer>(
         val: &T,
@@ -859,5 +903,319 @@ fn test_generic_with_attribute_bounds() {
     assert_eq!(
         GenericWithEnum::<[u32; 2], [u16; 2], NonSerializablePair>::fingerprint(),
         "enum {Fixed(Fixed<[u32;2]>),Slice(Fixed<Vec<[u16;2]>>),Custom(ForeignCodec)}",
+    );
+}
+
+#[derive(Debug, PartialEq, Eq, FxfsSerialization)]
+enum BoundedEnum {
+    Small(u8),
+    Medium(u32),
+    Pair(u64, bool),
+}
+
+#[derive(Debug, PartialEq, Eq, FxfsSerialization)]
+enum FixedPayloadEnum {
+    Byte(u8),
+    Flag(bool),
+}
+
+#[derive(Debug, PartialEq, Eq, FxfsSerialization)]
+enum UnitWithSkipped {
+    Live,
+    #[fxfs_serialize(skip)]
+    Legacy,
+}
+
+#[test]
+fn test_derived_size_bounds() {
+    // Unit and empty structs have fixed size 0.
+    assert_eq!(UnitStruct::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::ZERO);
+    assert_eq!(EmptyNamed::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::ZERO);
+    assert_eq!(EmptyTuple::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::ZERO);
+
+    // Fixed-width struct has fixed size 18 and O(1) slice_serialized_size.
+    assert_eq!(FixedFieldStruct::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(18));
+    assert_eq!(FixedFieldStruct::SERIALIZED_SIZE_BOUNDS.fixed_size(), Some(18));
+    let fixed_items = [
+        FixedFieldStruct { id: 1, short: 2, arr: [3, 4] },
+        FixedFieldStruct { id: 5, short: 6, arr: [7, 8] },
+    ];
+    assert_eq!(FixedFieldStruct::slice_serialized_size(&fixed_items), 1 + 2 * 18);
+
+    // Struct with custom fixed adapter and varint field is bounded but not fixed.
+    assert_eq!(CustomWithStruct::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(5, 9));
+    assert_eq!(CustomWithTuple::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(4));
+
+    // Structs containing String or fixed_slice are unbounded.
+    assert_eq!(NamedStruct::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::unbounded(3));
+    assert_eq!(FixedSliceStruct::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::unbounded(10));
+
+    // Unit-only and uniform-payload enums have fixed size.
+    assert_eq!(ExplicitDiscriminant::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(1));
+    assert_eq!(SingleVariantUnit::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(1));
+    assert_eq!(FixedPayloadEnum::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(2));
+    assert_eq!(
+        FixedPayloadEnum::slice_serialized_size(&[
+            FixedPayloadEnum::Byte(1),
+            FixedPayloadEnum::Flag(true),
+        ]),
+        1 + 2 * 2
+    );
+    assert_eq!(CustomWithEnum::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(5));
+
+    // Multi-variant bounded enums use min/max across live variants, and expose per-variant bounds.
+    assert_eq!(FixedEnum::ONE_SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(9));
+    assert_eq!(FixedEnum::ARRAY_SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(5));
+    assert_eq!(FixedEnum::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(5, 9));
+    assert_eq!(BoundedEnum::SMALL_SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(2));
+    assert_eq!(BoundedEnum::MEDIUM_SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(2, 6));
+    assert_eq!(BoundedEnum::PAIR_SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(3, 11));
+    assert_eq!(BoundedEnum::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(2, 11));
+
+    // Enum with any unbounded live variant is unbounded, while bounded variants stay bounded.
+    assert_eq!(SampleEnum::UNIT_SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(1));
+    assert_eq!(SampleEnum::TUPLE_SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::unbounded(3));
+    assert_eq!(SampleEnum::NAMED_SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(3, 11));
+    assert_eq!(SampleEnum::EMPTY_TUPLE_SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(1));
+    assert_eq!(SampleEnum::EMPTY_NAMED_SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(1));
+    assert_eq!(SampleEnum::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::unbounded(1));
+    assert_eq!(EnumWithSkip::FIRST_SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(2, 10));
+    assert_eq!(EnumWithSkip::AFTER_SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::unbounded(3));
+    assert_eq!(EnumWithSkip::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::unbounded(2));
+
+    // Skipped variants do not affect `SERIALIZED_SIZE_BOUNDS` computed from live variants.
+    assert_eq!(UnitWithSkipped::LIVE_SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(1));
+    assert_eq!(UnitWithSkipped::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(1));
+    assert_eq!(UnitWithSkipped::Live.serialized_size(), 1);
+    assert_eq!(
+        UnitWithSkipped::Legacy.serialize_into(&mut Vec::new()),
+        Err(SerializeError::SkippedVariant)
+    );
+
+    // Generic `with` structs and enums propagate field bounds accurately.
+    assert_eq!(GenericFixed::<[u32; 2]>::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(8));
+    assert_eq!(
+        GenericFixedSlice::<[u16; 2]>::SERIALIZED_SIZE_BOUNDS,
+        SerializedSizeBounds::unbounded(1)
+    );
+    assert_eq!(
+        GenericCustom::<NonSerializablePair>::SERIALIZED_SIZE_BOUNDS,
+        SerializedSizeBounds::bounded(2, 10)
+    );
+    assert_eq!(
+        GenericWithEnum::<[u32; 2], [u16; 2], NonSerializablePair>::FIXED_SERIALIZED_SIZE_BOUNDS,
+        SerializedSizeBounds::fixed(9)
+    );
+    assert_eq!(
+        GenericWithEnum::<[u32; 2], [u16; 2], NonSerializablePair>::SLICE_SERIALIZED_SIZE_BOUNDS,
+        SerializedSizeBounds::unbounded(2)
+    );
+    assert_eq!(
+        GenericWithEnum::<[u32; 2], [u16; 2], NonSerializablePair>::CUSTOM_SERIALIZED_SIZE_BOUNDS,
+        SerializedSizeBounds::bounded(3, 11)
+    );
+    assert_eq!(
+        GenericWithEnum::<[u32; 2], [u16; 2], NonSerializablePair>::SERIALIZED_SIZE_BOUNDS,
+        SerializedSizeBounds::unbounded(2)
+    );
+}
+
+#[test]
+fn test_length_bounds_derive_struct_enum_and_generic() {
+    const MAX_NAME: usize = 255;
+    const MAX_TAG_U32: u32 = 8;
+
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, FxfsSerialization)]
+    struct UnboundedPair {
+        name: String,
+        tail: u32,
+    }
+
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, FxfsSerialization)]
+    struct BoundedPair {
+        #[fxfs_serialize(min_length = 1, max_length = MAX_NAME)]
+        name: String,
+        tail: u32,
+    }
+
+    #[derive(Debug, PartialEq, Eq, FxfsSerialization)]
+    enum BoundedEnum {
+        Bytes(#[fxfs_serialize(min_length = 1, max_length = 4)] Vec<u8>),
+        Boxed {
+            #[fxfs_serialize(max_length = MAX_TAG_U32 as usize)]
+            data: Box<[u8]>,
+        },
+        NonEmpty(#[fxfs_serialize(min_length = 2)] Vec<u8>),
+    }
+
+    #[derive(Debug, PartialEq, Eq, FxfsSerialization)]
+    struct GenericBounded<T> {
+        #[fxfs_serialize(min_length = 1, max_length = 3)]
+        items: Vec<T>,
+    }
+
+    // Fingerprint records the length bounds, distinguishing bounded fields from unbounded ones.
+    assert_eq!(UnboundedPair::fingerprint(), "struct {name:String,tail:u32}");
+    assert_eq!(BoundedPair::fingerprint(), "struct {name:Bounded<String,1..=255>,tail:u32}");
+    assert_ne!(BoundedPair::fingerprint(), UnboundedPair::fingerprint());
+
+    // Bounds tighten on both ends.
+    assert_eq!(BoundedPair::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::bounded(2 + 1, 258 + 5));
+    // `BoundedEnum::NonEmpty` has no `max_length`, so the enum's max is unbounded while its min is
+    // 1 (tag) + 1 (Boxed empty len) = 2.
+    assert_eq!(BoundedEnum::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::unbounded(2));
+    assert_eq!(
+        GenericBounded::<u64>::SERIALIZED_SIZE_BOUNDS,
+        SerializedSizeBounds::bounded(1 + 1, 1 + 27)
+    );
+
+    // Valid values roundtrip and match unbounded wire bytes identically.
+    for len in [1usize, 5, 250, 251, 255] {
+        let name = "a".repeat(len);
+        let bounded = BoundedPair { name: name.clone(), tail: 42 };
+        let unbounded = UnboundedPair { name, tail: 42 };
+
+        let mut b_buf = Vec::new();
+        bounded.serialize_into(&mut b_buf).unwrap();
+        let mut u_buf = Vec::new();
+        unbounded.serialize_into(&mut u_buf).unwrap();
+        assert_eq!(b_buf, u_buf);
+        assert_eq!(bounded.serialized_size(), b_buf.len() as u64);
+
+        let decoded = BoundedPair::deserialize_from(&mut b_buf.as_slice()).unwrap();
+        assert_eq!(decoded, bounded);
+    }
+
+    // Empty and oversized values fail serialize with InvalidLength.
+    assert_eq!(
+        BoundedPair { name: String::new(), tail: 1 }.serialize_into(&mut Vec::new()),
+        Err(SerializeError::InvalidLength)
+    );
+    assert_eq!(
+        BoundedPair { name: "x".repeat(256), tail: 1 }.serialize_into(&mut Vec::new()),
+        Err(SerializeError::InvalidLength)
+    );
+
+    // Empty and oversized wire payloads fail deserialize with InvalidLength.
+    let mut empty_buf = Vec::new();
+    UnboundedPair { name: String::new(), tail: 1 }.serialize_into(&mut empty_buf).unwrap();
+    assert_eq!(
+        BoundedPair::deserialize_from(&mut empty_buf.as_slice()),
+        Err(DeserializeError::InvalidLength)
+    );
+
+    let mut over_buf = Vec::new();
+    UnboundedPair { name: "x".repeat(256), tail: 1 }.serialize_into(&mut over_buf).unwrap();
+    assert_eq!(
+        BoundedPair::deserialize_from(&mut over_buf.as_slice()),
+        Err(DeserializeError::InvalidLength)
+    );
+
+    // Enum variants and generic struct enforce min and max bounds too.
+    let enum_fp = concat!(
+        "enum {Bytes(Bounded<Vec<u8>,1..=4>),",
+        "Boxed(data:Bounded<Box<[u8]>,..=8>),",
+        "NonEmpty(Bounded<Vec<u8>,2..>)}",
+    );
+    assert_roundtrip(&BoundedEnum::Bytes(vec![1, 2, 3, 4]), enum_fp);
+    assert_roundtrip(&BoundedEnum::Boxed { data: Box::new([]) }, enum_fp);
+    assert_roundtrip(&BoundedEnum::Boxed { data: vec![7; 8].into_boxed_slice() }, enum_fp);
+    assert_roundtrip(&BoundedEnum::NonEmpty(vec![1, 2]), enum_fp);
+    assert_eq!(
+        BoundedEnum::Bytes(vec![]).serialize_into(&mut Vec::new()),
+        Err(SerializeError::InvalidLength)
+    );
+    assert_eq!(
+        BoundedEnum::Bytes(vec![0; 5]).serialize_into(&mut Vec::new()),
+        Err(SerializeError::InvalidLength)
+    );
+    assert_eq!(
+        BoundedEnum::Boxed { data: vec![0; 9].into_boxed_slice() }.serialize_into(&mut Vec::new()),
+        Err(SerializeError::InvalidLength)
+    );
+    assert_eq!(
+        BoundedEnum::NonEmpty(vec![1]).serialize_into(&mut Vec::new()),
+        Err(SerializeError::InvalidLength)
+    );
+
+    assert_roundtrip(
+        &GenericBounded { items: vec![1u64, 2, 3] },
+        "struct {items:Bounded<Vec<u64>,1..=3>}",
+    );
+    assert_eq!(
+        GenericBounded::<u64> { items: vec![] }.serialize_into(&mut Vec::new()),
+        Err(SerializeError::InvalidLength)
+    );
+    assert_eq!(
+        GenericBounded { items: vec![1u64, 2, 3, 4] }.serialize_into(&mut Vec::new()),
+        Err(SerializeError::InvalidLength)
+    );
+}
+
+#[test]
+fn test_enum_variant_size_bounds_and_bounded_fixed_slice() {
+    #[derive(Debug, PartialEq, Eq, FxfsSerialization)]
+    enum MixedEnum<T> {
+        None,
+        #[fxfs_serialize(skip)]
+        Legacy(u128),
+        FixedPair {
+            #[fxfs_serialize(with = "fixed")]
+            id: u64,
+            flag: bool,
+        },
+        DataChecksums(#[fxfs_serialize(with = "fixed_slice", max_length = 4)] Vec<u64>),
+        GenericItem(T),
+    }
+
+    // Per-variant constants include the 1-byte enum discriminant.
+    assert_eq!(MixedEnum::<u32>::NONE_SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::fixed(1));
+    assert_eq!(
+        MixedEnum::<u32>::FIXED_PAIR_SERIALIZED_SIZE_BOUNDS,
+        SerializedSizeBounds::fixed(1 + 8 + 1)
+    );
+    assert_eq!(
+        MixedEnum::<u32>::DATA_CHECKSUMS_SERIALIZED_SIZE_BOUNDS,
+        SerializedSizeBounds::bounded(1 + 1, 1 + 1 + 4 * 8)
+    );
+    assert_eq!(
+        MixedEnum::<u32>::GENERIC_ITEM_SERIALIZED_SIZE_BOUNDS,
+        SerializedSizeBounds::bounded(1 + 1, 1 + 5)
+    );
+    assert_eq!(
+        MixedEnum::<String>::GENERIC_ITEM_SERIALIZED_SIZE_BOUNDS,
+        SerializedSizeBounds::unbounded(1 + 1)
+    );
+    // Whole-enum SERIALIZED_SIZE_BOUNDS equals the union of non-skipped variant constants.
+    assert_eq!(
+        MixedEnum::<u32>::SERIALIZED_SIZE_BOUNDS,
+        SerializedSizeBounds::bounded(1, 1 + 1 + 4 * 8)
+    );
+    assert_eq!(MixedEnum::<String>::SERIALIZED_SIZE_BOUNDS, SerializedSizeBounds::unbounded(1));
+
+    // Bounded fixed_slice variant roundtrips up to max_length and rejects longer slices.
+    let fp = concat!(
+        "enum {None,<skipped>,",
+        "FixedPair(id:Fixed<u64>,flag:bool),",
+        "DataChecksums(Bounded<Fixed<Vec<u64>>,..=4>),",
+        "GenericItem(u32)}",
+    );
+    assert_eq!(
+        MixedEnum::<u32>::Legacy(0).serialize_into(&mut Vec::new()),
+        Err(SerializeError::SkippedVariant)
+    );
+    assert_roundtrip(&MixedEnum::<u32>::DataChecksums(vec![]), fp);
+    assert_roundtrip(&MixedEnum::<u32>::DataChecksums(vec![1, 2, 3, 4]), fp);
+    assert_eq!(
+        MixedEnum::<u32>::DataChecksums(vec![1, 2, 3, 4, 5]).serialize_into(&mut Vec::new()),
+        Err(SerializeError::InvalidLength)
+    );
+    let mut over_wire = Vec::new();
+    3u8.serialize_into(&mut over_wire).unwrap(); // DataChecksums discriminant
+    fxfs_serialization::fixed_slice::serialize_into(&vec![1u64, 2, 3, 4, 5], &mut over_wire)
+        .unwrap();
+    assert_eq!(
+        MixedEnum::<u32>::deserialize_from(&mut over_wire.as_slice()),
+        Err(DeserializeError::InvalidLength)
     );
 }

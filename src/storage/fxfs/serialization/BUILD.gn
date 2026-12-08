@@ -39,6 +39,7 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 rustc_library("serialization") {
   sources = [
+    "src/bounded.rs",
     "src/collections.rs",
     "src/error.rs",
     "src/fixed.rs",
@@ -69,6 +70,7 @@ rustc_library("serialization") {
 if (is_host) {
   rustc_test("fxfs_serialization_test") {
     sources = [
+      "src/bounded.rs",
       "src/collections.rs",
       "src/error.rs",
       "src/fixed.rs",
@@ -125,6 +127,7 @@ if (is_host) {
     source_root = "macros/src/lib.rs"
     edition = "2024"
     deps = [
+      "//third_party/rust_crates:heck",
       "//third_party/rust_crates:proc-macro2",
       "//third_party/rust_crates:quote",
       "//third_party/rust_crates:syn",
@@ -137,6 +140,7 @@ if (is_host) {
     source_root = "macros/src/lib.rs"
     edition = "2024"
     deps = [
+      "//third_party/rust_crates:heck",
       "//third_party/rust_crates:proc-macro2",
       "//third_party/rust_crates:quote",
       "//third_party/rust_crates:syn",
