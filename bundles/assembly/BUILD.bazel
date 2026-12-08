@@ -4128,7 +4128,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/media/audio/drivers/virtual-audio:virtual-audio",
+            "package_target": "//src/media/audio/drivers/virtual-audio",
             "driver_components": ["meta/virtual-audio-driver.cm"],
         },
     ],

@@ -1,0 +1,111 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "virtual-audio_dml",
+    dml = "meta/virtual-audio.dml",
+    driver_name = "virtual-audio-driver",
+)
+
+driver_bind_bytecode(
+    name = "virtual-audio-driver-bind",
+    bind_output = "virtual-audio-driver.bindbc",
+    dml = ":virtual-audio_dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "virtual-audio.cc",
+        "virtual-audio-composite.cc",
+        "virtual-audio-packet-stream.cc",
+        "virtual-audio-ring-buffer.cc",
+    ],
+    hdrs = [
+        "virtual-audio.h",
+        "virtual-audio-composite.h",
+        "virtual-audio-packet-stream.h",
+        "virtual-audio-ring-buffer.h",
+    ],
+    implementation_deps = [
+        "//src/media/audio/drivers/lib/audio-proto-utils",
+        "//zircon/system/ulib/fbl",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.virtualaudio:fuchsia.virtualaudio_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/devfs/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//zircon/system/ulib/fzl",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "virtual-audio-driver",
+    deps = [":common"],
+)
+
+driver_component(
+    name = "virtual-audio-driver-component",
+    cm_label = ":virtual-audio_dml_manifest",
+    visibility = ["//src/media/audio/drivers/tests:__pkg__"],
+    deps = [
+        ":virtual-audio-driver",
+        ":virtual-audio-driver-bind",
+    ],
+)
+
+fx_package(
+    name = "virtual-audio",
+    components = [":virtual-audio-driver-component"],
+    package_repository_name = "fuchsia.com",
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_cc_test_binary(
+    name = "virtual-audio-test-bin",
+    srcs = ["virtual-audio-test.cc"],
+    deps = [
+        ":common",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_component(
+    name = "virtual-audio-test-component",
+    binary = ":virtual-audio-test-bin",
+    component_name = "virtual-audio-test",
+)
+
+fx_package(
+    name = "virtual-audio-test",
+    test_components = [":virtual-audio-test-component"],
+)
+
+fx_test(
+    name = "virtual-audio-test_test",
+    environments = ["//build/testing/environments:emu_env"],
+    max_log_severity = "ERROR",
+    package = ":virtual-audio-test",
+    parallel = 4,
+)

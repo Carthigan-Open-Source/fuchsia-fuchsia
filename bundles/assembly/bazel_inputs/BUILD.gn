@@ -1260,9 +1260,7 @@ group("audio_development_support") {
 }
 
 group("virtual_audio_driver") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/media/audio/drivers/virtual-audio",
-  ]
+  deps = []
 }
 
 group("virtual_audio_legacy_driver") {
