@@ -3,8 +3,10 @@
 // found in the LICENSE file.
 
 use fidl::AsHandleRef;
+#[cfg(target_os = "fuchsia")]
 use fidl::endpoints::ClientEnd;
 use fidl_fuchsia_fdomain_common as proto;
+#[cfg(target_os = "fuchsia")]
 use fidl_fuchsia_io as fio;
 #[cfg(target_os = "fuchsia")]
 use fuchsia_async as fasync;
@@ -824,9 +826,11 @@ impl CloseAction {
 }
 
 enum Namespace {
+    #[cfg(target_os = "fuchsia")]
     Native(Box<dyn Fn() -> Result<ClientEnd<fio::DirectoryMarker>, fidl::Status> + Send>),
     RawChannel(Box<dyn Fn(RawChannel) + Send>),
     Channel(Box<dyn Fn(proto::HandleId) + Send>),
+    Empty,
 }
 
 /// This is a container of handles that is manipulable via the FDomain protocol.
@@ -846,10 +850,17 @@ impl FDomain {
     /// Create a new FDomain. The new FDomain is empty and ready to be connected
     /// to by a client.
     pub fn new_empty() -> Self {
-        Self::new(|| Err(fidl::Status::NOT_FOUND))
+        FDomain {
+            namespace: Namespace::Empty,
+            handles: HashMap::new(),
+            closing_handles: Vec::new(),
+            event_queue: VecDeque::new(),
+            waker: Waker::noop().clone(),
+        }
     }
 
     /// Create a new FDomain populated with the given namespace entries.
+    #[cfg(target_os = "fuchsia")]
     pub fn new(
         namespace: impl Fn() -> Result<ClientEnd<fio::DirectoryMarker>, fidl::Status> + Send + 'static,
     ) -> Self {
@@ -885,6 +896,12 @@ impl FDomain {
             event_queue: VecDeque::new(),
             waker: Waker::noop().clone(),
         }
+    }
+
+    /// Create a new FDomain with a callback that receives a channel handle ID to serve.
+    #[cfg(not(target_os = "fuchsia"))]
+    pub fn new(namespace: impl Fn(proto::HandleId) + Send + 'static) -> Self {
+        Self::new_with_namespace_channel(namespace)
     }
 
     /// Add an event to be emitted by this FDomain.
@@ -1018,6 +1035,7 @@ impl FDomain {
 
     pub fn get_namespace(&mut self, request: proto::FDomainGetNamespaceRequest) -> Result<()> {
         match &self.namespace {
+            #[cfg(target_os = "fuchsia")]
             Namespace::Native(namespace) => {
                 let endpoint = namespace();
                 match endpoint {
@@ -1045,6 +1063,7 @@ impl FDomain {
                 }
                 Ok(())
             }
+            Namespace::Empty => Err(proto::Error::TargetError(fidl::Status::NOT_FOUND.into_raw())),
         }
     }
 
