@@ -1,0 +1,122 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "virtio_netdevice-dml",
+    component_name = "virtio_netdevice",
+    dml = "meta/virtio.dml",
+    driver_name = "virtio",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "virtio_ethernet_bind",
+    dml = ":virtio_netdevice-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "virtio-netdevice-test",
+    srcs = [
+        "netdevice_test.cc",
+        "virtio_net_driver.cc",
+    ],
+    deps = [
+        ":virtio_netdevice_lib",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/fake-bti/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//sdk/lib/driver/testing/cpp:minimal_compat_environment",
+        "//src/devices/bus/lib/virtio",
+        "//src/devices/pci/testing:pci-protocol-fake",
+        "//src/lib/fxl",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "virtio-netdevice-test-package",
+    package_name = "virtio-netdevice-test",
+    unit_tests = [":virtio-netdevice-test"],
+)
+
+fx_cc_library(
+    name = "virtio_netdevice_lib",
+    srcs = ["netdevice.cc"],
+    hdrs = [
+        "netdevice.h",
+        "virtio_net_driver.h",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/lib/fit",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.network.driver:fuchsia.hardware.network.driver_cpp",
+        "//sdk/fidl/fuchsia.hardware.network:fuchsia.hardware.network_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/connectivity/network/drivers/network-device/device:shared_lock",
+        "//src/devices/bus/lib/virtio",
+        "//src/devices/lib/dev-operation:dev-operation-dfv2-compat-logging",
+        "//src/lib/vmo_store",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/public",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync:sync-cpp",
+        "//zircon/system/ulib/virtio",
+        "//zircon/system/ulib/zircon-internal:headers",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "virtio_netdevice-driver",
+    srcs = [
+        "virtio_net_driver.cc",
+        "virtio_net_driver_export.cc",
+    ],
+    output_name = "virtio_netdevice",
+    deps = [
+        ":virtio_netdevice_lib",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/bus/lib/virtio",
+        "//src/devices/lib/driver:driver_runtime",
+    ],
+)
+
+driver_component(
+    name = "virtio_netdevice",
+    component_name = "virtio_netdevice",
+    dml = ":virtio_netdevice-dml",
+    visibility = [
+        "//bundles/drivers/pci:__pkg__",
+        "//src/connectivity/ethernet:__pkg__",
+    ],
+    deps = [
+        ":virtio_ethernet_bind",
+        ":virtio_netdevice-driver",
+    ],
+)
