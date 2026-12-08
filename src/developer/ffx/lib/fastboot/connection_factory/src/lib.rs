@@ -13,6 +13,7 @@ use ffx_fastboot_transport_factory::usb::UsbFactory;
 use ffx_fastboot_transport_interface::tcp::TcpNetworkInterface;
 use ffx_fastboot_transport_interface::udp::UdpNetworkInterface;
 use netext::MultithreadedTokioAsyncWrapper;
+use safe_string::TermSafe;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -21,6 +22,10 @@ use thiserror::Error;
 use tokio::net::TcpStream;
 use usb_fastboot_discovery::Interface as AsyncInterface;
 
+/// Errors returned while constructing a Fastboot connection factory.
+///
+/// [`std::fmt::Display`] escapes terminal control characters in device serial numbers via
+/// [`TermSafe::from_str_escaped`].
 #[derive(Error, Debug)]
 pub enum ConnectionFactoryError {
     #[error("Could not get a valid TCP address for target")]
@@ -29,7 +34,10 @@ pub enum ConnectionFactoryError {
     #[error("Could not get a valid UDP address for target")]
     NoUdpAddress,
 
-    #[error("USB Interface creation error for serial {serial}: {source}")]
+    #[error(
+        "USB Interface creation error for serial {}: {source}",
+        TermSafe::from_str_escaped(serial)
+    )]
     UsbInterfaceCreation {
         serial: String,
         source: ffx_fastboot_interface::interface_factory::InterfaceFactoryError,
@@ -665,6 +673,20 @@ mod tests {
         assert_eq!(
             ConnectionFactory::new(&strict_ctx).usb_write_timeout(),
             Some(Duration::from_secs(60))
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_usb_interface_creation_error_escapes_serial() {
+        let err = ConnectionFactoryError::UsbInterfaceCreation {
+            serial: "ser\x1b[31m\nfake".to_string(),
+            source: ffx_fastboot_interface::interface_factory::InterfaceFactoryError::RediscoverTargetError(
+                "boom\x1b[2J".to_string(),
+            ),
+        };
+        assert_eq!(
+            err.to_string(),
+            "USB Interface creation error for serial ser\\u{1b}[31m\\nfake: boom\\u{1b}[2J"
         );
     }
 }

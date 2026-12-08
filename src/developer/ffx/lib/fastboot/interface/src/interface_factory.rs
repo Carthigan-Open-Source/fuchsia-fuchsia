@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 use futures::io::{AsyncRead, AsyncWrite};
+use safe_string::TermSafe;
 use std::future::Future;
 use std::net::SocketAddr;
 use thiserror::Error;
@@ -12,21 +13,46 @@ use thiserror::Error;
 // Factory
 //
 
+/// Errors produced while opening or rediscovering a Fastboot transport interface.
+///
+/// [`std::fmt::Display`] escapes terminal control characters in target- and transport-derived
+/// strings via [`TermSafe::from_str_escaped`]. [`Self::InterfaceOpenError`] intentionally omits
+/// `Error::source` so error-chain formatters cannot surface unescaped inner error text.
 #[derive(Debug, Error)]
 pub enum InterfaceFactoryError {
     #[error("USB discovery error: {0}")]
     Usb(#[from] usb_fastboot_discovery::UsbDiscoveryError),
 
-    #[error("{}", .0)]
-    InterfaceOpenError(#[from] anyhow::Error),
-    #[error("{}", .0)]
+    #[error("{}", TermSafe::from_str_escaped(.0.to_string()))]
+    InterfaceOpenError(anyhow::Error),
+    #[error("{}", TermSafe::from_str_escaped(.0))]
     RediscoverTargetError(String),
-    #[error("When rediscovering target: {}, expected target to be rediscovered in Fastboot mode. Got: {}", .0, .1)]
+    #[error(
+        "When rediscovering target: {}, expected target to be rediscovered in Fastboot mode. Got: {}",
+        TermSafe::from_str_escaped(.0),
+        TermSafe::from_str_escaped(.1)
+    )]
     RediscoverTargetNotInFastboot(String, String),
-    #[error("When rediscovering target: {}, expected target to be rediscovered in Fastboot over {} mode. Got: {}", .0, .1, .2)]
+    #[error(
+        "When rediscovering target: {}, expected target to be rediscovered in Fastboot over {} mode. Got: {}",
+        TermSafe::from_str_escaped(.0),
+        TermSafe::from_str_escaped(.1),
+        TermSafe::from_str_escaped(.2)
+    )]
     RediscoverTargetNotInCorrectTransport(String, String, String),
-    #[error("Could not connect via {} to fastboot address: {} after {} tries", .0, .1, .2)]
+    #[error(
+        "Could not connect via {} to fastboot address: {} after {} tries",
+        TermSafe::from_str_escaped(.0),
+        .1,
+        .2
+    )]
     ConnectionError(String, SocketAddr, u64),
+}
+
+impl From<anyhow::Error> for InterfaceFactoryError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::InterfaceOpenError(err)
+    }
 }
 
 pub trait InterfaceFactoryBase<T: AsyncRead + AsyncWrite + Unpin + Send> {
@@ -55,4 +81,52 @@ pub trait InterfaceFactoryBase<T: AsyncRead + AsyncWrite + Unpin + Send> {
 pub trait InterfaceFactory<T: AsyncRead + AsyncWrite + Unpin + Send>:
     std::fmt::Debug + InterfaceFactoryBase<T> + Send
 {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[fuchsia::test]
+    fn test_interface_factory_errors_escape_control_characters() {
+        let not_fb = InterfaceFactoryError::RediscoverTargetNotInFastboot(
+            "node\x1b[31m".into(),
+            "state\nfake".into(),
+        );
+        assert_eq!(
+            not_fb.to_string(),
+            "When rediscovering target: node\\u{1b}[31m, expected target to be rediscovered in Fastboot mode. Got: state\\nfake"
+        );
+
+        let wrong_transport = InterfaceFactoryError::RediscoverTargetNotInCorrectTransport(
+            "node\r".into(),
+            "TCP\x07".into(),
+            "UDP\u{009b}H".into(),
+        );
+        assert_eq!(
+            wrong_transport.to_string(),
+            "When rediscovering target: node\\r, expected target to be rediscovered in Fastboot over TCP\\u{7} mode. Got: UDP\\u{9b}H"
+        );
+
+        let conn_err = InterfaceFactoryError::ConnectionError(
+            "TCP\x1b[2J".into(),
+            "127.0.0.1:5554".parse().unwrap(),
+            3,
+        );
+        assert_eq!(
+            conn_err.to_string(),
+            "Could not connect via TCP\\u{1b}[2J to fastboot address: 127.0.0.1:5554 after 3 tries"
+        );
+
+        let rediscover_err =
+            InterfaceFactoryError::RediscoverTargetError("bad\x1b[31m\nforged".into());
+        assert_eq!(rediscover_err.to_string(), "bad\\u{1b}[31m\\nforged");
+
+        let open_err = InterfaceFactoryError::from(anyhow::anyhow!("open\x1b[2J\u{009b}H"));
+        assert_eq!(open_err.to_string(), "open\\u{1b}[2J\\u{9b}H");
+        assert!(
+            std::error::Error::source(&open_err).is_none(),
+            "InterfaceOpenError must not expose unescaped inner source"
+        );
+    }
 }

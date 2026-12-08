@@ -440,7 +440,8 @@ async fn get_hex_int<T: FromHexStr>(
     T::from_hex_str(value.as_str())
         .inspect_err(|_| {
             log::error!(
-                "Fastboot {variable} var was not a valid {}: {}",
+                "Fastboot {} var was not a valid {}: {}",
+                TermSafe::from_str_escaped(variable),
                 std::any::type_name::<T>(),
                 TermSafe::from_str_escaped(&value),
             )
@@ -913,8 +914,9 @@ async fn try_enable_gbl_async_tasks<T: FastbootInterface>(
         }
         Err(FastbootError::OemCommandFailed { message, .. }) => {
             log::debug!(
-                "GBL target rejected `oem {GBL_ENABLE_ASYNC_TASK_COMMAND}` ({message}); \
-                 continuing synchronously"
+                "GBL target rejected `oem {GBL_ENABLE_ASYNC_TASK_COMMAND}` ({}); \
+                 continuing synchronously",
+                TermSafe::from_str_escaped(&message),
             );
             Ok(false)
         }

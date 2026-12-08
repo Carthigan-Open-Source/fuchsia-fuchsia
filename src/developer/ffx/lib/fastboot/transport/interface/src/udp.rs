@@ -6,6 +6,7 @@ use byteorder::{BigEndian, ByteOrder};
 use futures::Future;
 use futures::io::{AsyncRead, AsyncWrite};
 use futures::task::{Context, Poll};
+use safe_string::TermSafe;
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::Wrapping;
@@ -20,6 +21,11 @@ use zerocopy::{FromBytes, Immutable, KnownLayout, Ref, SplitByteSlice, Unaligned
 const HOST_PORT: u16 = 5554;
 const REPLY_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_SIZE: u16 = 2048; // Maybe handle larger?
+
+fn device_error(data: &[u8]) -> std::io::Error {
+    let msg = TermSafe::from_str_escaped(String::from_utf8_lossy(data));
+    std::io::Error::other(format!("Device returned error: {msg}"))
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum PacketType {
@@ -143,10 +149,7 @@ impl AsyncRead for UdpNetworkInterface {
                         buf_inner.extend(packet.data);
                         Ok((size, buf_inner))
                     }
-                    Ok(PacketType::Error) => {
-                        let msg = String::from_utf8_lossy(&packet.data);
-                        Err(std::io::Error::other(format!("Device returned error: {msg}")))
-                    }
+                    Ok(PacketType::Error) => Err(device_error(&packet.data)),
                     _ => Err(std::io::Error::other(format!("Unexpected reply from device"))),
                 }
             }));
@@ -206,10 +209,7 @@ impl AsyncWrite for UdpNetworkInterface {
                     match response.packet_type() {
                         Ok(PacketType::Fastboot) => (),
                         Ok(PacketType::Error) => {
-                            let msg = String::from_utf8_lossy(&response.data);
-                            return Err(std::io::Error::other(format!(
-                                "Device returned error: {msg}"
-                            )));
+                            return Err(device_error(&response.data));
                         }
                         _ => {
                             return Err(std::io::Error::other(format!(
@@ -268,10 +268,7 @@ pub async fn open(addr: SocketAddr) -> Result<UdpNetworkInterface, crate::Fastbo
             BigEndian::read_u16(&packet.data)
         }
         Ok(PacketType::Error) => {
-            let msg = String::from_utf8_lossy(&packet.data);
-            return Err(crate::FastbootTransportError::Io(std::io::Error::other(format!(
-                "Device returned error: {msg}"
-            ))));
+            return Err(crate::FastbootTransportError::Io(device_error(&packet.data)));
         }
         _ => return Err(crate::FastbootTransportError::ParseError),
     };
@@ -285,10 +282,7 @@ pub async fn open(addr: SocketAddr) -> Result<UdpNetworkInterface, crate::Fastbo
             (BigEndian::read_u16(&packet.data[..2]), BigEndian::read_u16(&packet.data[2..4]))
         }
         Ok(PacketType::Error) => {
-            let msg = String::from_utf8_lossy(&packet.data);
-            return Err(crate::FastbootTransportError::Io(std::io::Error::other(format!(
-                "Device returned error: {msg}"
-            ))));
+            return Err(crate::FastbootTransportError::Io(device_error(&packet.data)));
         }
         _ => return Err(crate::FastbootTransportError::ParseError),
     };
@@ -674,5 +668,17 @@ mod test {
         assert_eq!(interface.sequence.0, 0x002B);
         server_task.await?;
         Ok(())
+    }
+
+    #[fuchsia::test]
+    fn test_device_error_escapes_control_characters() {
+        let err = device_error(b"fail\x1b[2J\nforged\r\xc2\x9bH\x7f");
+        assert_eq!(
+            err.to_string(),
+            "Device returned error: fail\\u{1b}[2J\\nforged\\r\\u{9b}H\\u{7f}"
+        );
+
+        let invalid_utf8 = device_error(b"bad\xff\x1b[31m\n");
+        assert_eq!(invalid_utf8.to_string(), "Device returned error: bad\u{fffd}\\u{1b}[31m\\n");
     }
 }

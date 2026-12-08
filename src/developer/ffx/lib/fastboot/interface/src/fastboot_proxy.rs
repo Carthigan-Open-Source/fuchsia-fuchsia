@@ -20,6 +20,7 @@ use fastboot::{
 };
 use ffx_futures::BoxFuture;
 use futures::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use safe_string::TermSafe;
 use std::fmt::Debug;
 use std::fs::File;
 use tokio::sync::mpsc::Sender;
@@ -67,7 +68,7 @@ impl VariableListener {
 impl fastboot::InfoListener for VariableListener {
     async fn on_info(&self, info: String) -> Result<(), fastboot::ReadError> {
         if let Some((name, val)) = info.split_once(':') {
-            log::debug!("Got a variable string: {}", info);
+            log::debug!("Got a variable string: {:?}", info);
             self.0
                 .send(Variable { name: name.to_string(), value: val.to_string() })
                 .await
@@ -75,7 +76,7 @@ impl fastboot::InfoListener for VariableListener {
                     fastboot::ReadError::Io(std::io::Error::new(std::io::ErrorKind::Other, e))
                 })?;
         } else {
-            log::warn!("Expected to get a variable string. Got: {}", info);
+            log::warn!("Expected to get a variable string. Got: {:?}", info);
         }
         Ok(())
     }
@@ -115,14 +116,13 @@ impl fastboot::UploadProgressListener for ProgressListener<'_> {
         Ok(())
     }
     async fn on_error(&self, error: &fastboot::UploadError) -> Result<(), fastboot::UploadError> {
-        self.0.send(UploadProgress::OnError { error: anyhow!(error.to_string()) }).await.map_err(
-            |e| {
-                fastboot::UploadError::CouldNotWriteToInterface(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    e,
-                ))
-            },
-        )?;
+        let escaped = TermSafe::from_str_escaped(error.to_string()).into_inner();
+        self.0.send(UploadProgress::OnError { error: anyhow!(escaped) }).await.map_err(|e| {
+            fastboot::UploadError::CouldNotWriteToInterface(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                e,
+            ))
+        })?;
         Ok(())
     }
     async fn on_finished(&self) -> Result<(), fastboot::UploadError> {
@@ -283,7 +283,7 @@ async fn report_upload_err_if_any(
     progress_listener: &ProgressListener<'_>,
 ) -> Result<(), FastbootError> {
     if let FastbootError::Fastboot(fastboot::FastbootError::Upload(upload_err)) = err {
-        log::error!("{upload_err}");
+        log::error!("{}", TermSafe::from_str_escaped(upload_err.to_string()));
         progress_listener.on_error(upload_err).await.map_err(fastboot::FastbootError::from)?;
     }
     Ok(())
@@ -419,7 +419,7 @@ where
             .map_err(FastbootError::from);
             let upload_reply = self.invalidate_on_transport_error(upload_res)?;
             match upload_reply {
-                Reply::Okay(s) => log::debug!("Received response from download command: {}", s),
+                Reply::Okay(s) => log::debug!("Received response from download command: {:?}", s),
                 Reply::Fail(s) => {
                     return Err(FastbootError::StageError(StageError::UploadFailed {
                         path: partition_name.to_string(),
@@ -459,7 +459,7 @@ where
             .map_err(FastbootError::from);
             let upload_reply = self.invalidate_on_transport_error(upload_res)?;
             match upload_reply {
-                Reply::Okay(s) => log::debug!("Received response from download command: {}", s),
+                Reply::Okay(s) => log::debug!("Received response from download command: {:?}", s),
                 Reply::Fail(s) => {
                     return Err(FastbootError::StageError(StageError::UploadFailed {
                         path: partition_name.to_string(),
@@ -672,7 +672,7 @@ where
             .map_err(FastbootError::from);
             match self.invalidate_on_transport_error(res)? {
                 Reply::Okay(s) => {
-                    log::debug!("Received response from download command: {}", s);
+                    log::debug!("Received response from download command: {:?}", s);
                     Ok(())
                 }
                 Reply::Fail(s) => {

@@ -6,6 +6,33 @@ use safe_string::TermSafe;
 use std::path::PathBuf;
 use thiserror::Error;
 
+/// Formats [`FfxFastbootError::HardwareMismatch`] with terminal control characters escaped.
+///
+/// `expected` and `found` use [`TermSafe::from_str_escaped`]; `attempted_products` and
+/// `found_product` rely on `str::Debug` escaping (`{:?}`).
+fn format_hardware_mismatch(
+    expected: &str,
+    found: &str,
+    attempted_products: &[String],
+    found_product: &Option<String>,
+) -> String {
+    let safe_expected = TermSafe::from_str_escaped(expected);
+    let safe_found = TermSafe::from_str_escaped(found);
+    if attempted_products.is_empty() {
+        format!(
+            "Hardware mismatch! Trying to flash images built for '{safe_expected}' but found '{safe_found}'"
+        )
+    } else {
+        format!(
+            "Hardware mismatch! Trying to flash images built for 'hw-revision {safe_expected} / product {attempted_products:?}' but found 'hw-revision {safe_found} / product {found_product:?}'"
+        )
+    }
+}
+
+/// Errors returned by high-level `ffx_fastboot` operations.
+///
+/// Device-supplied strings inside [`Self::HardwareMismatch`] retain raw values in struct fields
+/// and are escaped during [`std::fmt::Display`].
 #[derive(Error, Debug)]
 pub enum FfxFastbootError {
     #[error("Fastboot interface error: {0}")]
@@ -32,20 +59,7 @@ pub enum FfxFastbootError {
     #[error("Async task join error: {0}")]
     JoinError(#[from] tokio::task::JoinError),
 
-    #[error(
-        "Hardware mismatch! Trying to flash images built for '{}' but found '{}'",
-        match attempted_products.is_empty() {
-            true => expected.to_string(),
-            false => format!("hw-revision {expected} / product {attempted_products:?}")
-        },
-        match attempted_products.is_empty() {
-            true => TermSafe::from_str_escaped(found).into_inner(),
-            false => format!(
-                "hw-revision {} / product {found_product:?}",
-                TermSafe::from_str_escaped(found),
-            ),
-        }
-    )]
+    #[error("{}", format_hardware_mismatch(expected, found, attempted_products, found_product))]
     HardwareMismatch {
         expected: String,
         found: String,
@@ -202,4 +216,34 @@ pub enum FfxFastbootError {
 
     #[error("File path '{path}' is outside the allowed directory '{root}'")]
     PathOutsideDirectory { path: PathBuf, root: PathBuf },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[fuchsia::test]
+    fn test_hardware_mismatch_escapes_control_characters() {
+        let err = FfxFastbootError::HardwareMismatch {
+            expected: "rev\x1b[31m-a".to_string(),
+            found: "rev\x1b[2J\nforged\u{009b}H".to_string(),
+            attempted_products: vec![],
+            found_product: None,
+        };
+        assert_eq!(
+            err.to_string(),
+            "Hardware mismatch! Trying to flash images built for 'rev\\u{1b}[31m-a' but found 'rev\\u{1b}[2J\\nforged\\u{9b}H'"
+        );
+
+        let with_products = FfxFastbootError::HardwareMismatch {
+            expected: "rev\n1".to_string(),
+            found: "rev\r2\x7f".to_string(),
+            attempted_products: vec!["prod\x1b[31m".to_string()],
+            found_product: Some("other\x07".to_string()),
+        };
+        assert_eq!(
+            with_products.to_string(),
+            "Hardware mismatch! Trying to flash images built for 'hw-revision rev\\n1 / product [\"prod\\u{1b}[31m\"]' but found 'hw-revision rev\\r2\\u{7f} / product Some(\"other\\u{7}\")'"
+        );
+    }
 }

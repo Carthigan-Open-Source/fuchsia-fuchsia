@@ -35,6 +35,7 @@ rustc_library(
     with_host_unit_tests = True,
     deps = [
         "//src/developer/ffx/lib/netext:lib",
+        "//src/developer/ffx/lib/safe_string:lib",
         "//src/developer/ffx/lib/timeout:lib",
         "//third_party/rust_crates/vendor:byteorder",
         "//third_party/rust_crates/vendor:futures",

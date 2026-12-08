@@ -69,6 +69,7 @@ if (is_host) {
     with_unit_tests = true
     deps = [
       "//src/developer/ffx/lib/netext:lib",
+      "//src/developer/ffx/lib/safe_string:lib",
       "//src/developer/ffx/lib/timeout:lib",
       "//third_party/rust_crates:byteorder",
       "//third_party/rust_crates:futures",

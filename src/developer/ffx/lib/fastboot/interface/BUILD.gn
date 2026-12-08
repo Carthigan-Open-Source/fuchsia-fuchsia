@@ -63,6 +63,7 @@ if (is_host) {
     deps = [
       "//src/developer/fastboot:lib",
       "//src/developer/ffx/lib/futures:lib",
+      "//src/developer/ffx/lib/safe_string:lib",
       "//src/developer/ffx/lib/usb_fastboot_discovery:lib",
       "//src/storage/lib/sparse/rust:lib",
       "//third_party/rust_crates:anyhow",
