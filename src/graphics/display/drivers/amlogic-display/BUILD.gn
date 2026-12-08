@@ -125,6 +125,7 @@ source_set("common_srcs") {
     "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/sysmem-version",
     "//zircon/system/ulib/zx",
+    "//zircon/third_party/ulib/safemath",
   ]
 
   # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
@@ -195,6 +196,7 @@ test("amlogic-display-test") {
     "//sdk/lib/async_patterns/testing/cpp",
     "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/driver/fake-bti/cpp",
     "//sdk/lib/driver/fake-platform-device/cpp",
     "//sdk/lib/driver/incoming/cpp",
     "//sdk/lib/driver/logging/cpp",

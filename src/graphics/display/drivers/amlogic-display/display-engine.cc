@@ -45,6 +45,7 @@
 #include <fbl/algorithm.h>
 #include <fbl/alloc_checker.h>
 #include <fbl/auto_lock.h>
+#include <safemath/checked_math.h>
 
 #include "src/graphics/display/drivers/amlogic-display/board-resources.h"
 #include "src/graphics/display/drivers/amlogic-display/capture-image-info.h"
@@ -281,6 +282,9 @@ zx::result<display::DriverImageId> DisplayEngine::ImportImage(
   if (image_metadata.tiling_type() != display::ImageTilingType::kLinear) {
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
+  if (image_metadata.dimensions().IsEmpty()) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
 
   const fidl::WireSyncClient<fuchsia_sysmem2::BufferCollection>& collection =
       buffer_collections_.at(buffer_collection_id);
@@ -343,29 +347,78 @@ zx::result<display::DriverImageId> DisplayEngine::ImportImage(
 
   import_info->pixel_format = PixelFormatAndModifier(fidl_pixel_format, format_modifier);
 
+  fuchsia_sysmem2::wire::VmoBuffer& buffer_info = collection_info.buffers().at(buffer_index);
+  if (!buffer_info.has_vmo()) {
+    fdf::error("Failed to import image: buffer {} missing VMO", buffer_index);
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  if (!buffer_info.vmo().is_valid()) {
+    fdf::error("Failed to import image: buffer {} has invalid VMO", buffer_index);
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+  if (!buffer_info.has_vmo_usable_start()) {
+    fdf::error("Failed to import image: buffer {} missing usable start offset", buffer_index);
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+
   switch (format_modifier) {
     case fuchsia_images2::wire::PixelFormatModifier::kArmAfbc16X16SplitBlockSparseYuv:
     case fuchsia_images2::wire::PixelFormatModifier::kArmAfbc16X16SplitBlockSparseYuvTe: {
-      fidl::Arena arena;
       // AFBC does not use canvas.
-      uint64_t offset = collection_info.buffers().at(buffer_index).vmo_usable_start();
+      fidl::Arena arena;
+      fpromise::result<fuchsia_images2::wire::ImageFormat> image_format_result =
+          ImageConstraintsToFormat(arena, collection_info.settings().image_format_constraints(),
+                                   image_metadata.dimensions().width(),
+                                   image_metadata.dimensions().height());
+      if (image_format_result.is_error()) {
+        fdf::error("Failed to get image format for {}x{} AFBC image",
+                   image_metadata.dimensions().width(), image_metadata.dimensions().height());
+        return zx::error(ZX_ERR_INVALID_ARGS);
+      }
+
+      uint64_t image_bytes = 0;
+      if (!ImageFormatImageSizeChecked(image_format_result.value()).AssignIfValid(&image_bytes)) {
+        fdf::error("AFBC image size overflow for {}x{} image", image_metadata.dimensions().width(),
+                   image_metadata.dimensions().height());
+        return zx::error(ZX_ERR_OUT_OF_RANGE);
+      }
+
+      const uint64_t offset = buffer_info.vmo_usable_start();
       const uint64_t kPageSize = zx_system_get_page_size();
-      size_t size = fbl::round_up(
-          ImageFormatImageSize(
-              ImageConstraintsToFormat(arena, collection_info.settings().image_format_constraints(),
-                                       image_metadata.dimensions().width(),
-                                       image_metadata.dimensions().height())
-                  .value()),
-          kPageSize);
+      const uint64_t pin_offset = fbl::round_down(offset, kPageSize);
+      const uint64_t subpage_offset = offset % kPageSize;
+
+      uint64_t unaligned_end = 0;
+      if (!safemath::CheckAdd(subpage_offset, image_bytes).AssignIfValid(&unaligned_end) ||
+          !safemath::CheckAdd(unaligned_end, kPageSize - 1).IsValid()) {
+        fdf::error("AFBC pin size overflow: subpage_offset={} image_bytes={}", subpage_offset,
+                   image_bytes);
+        return zx::error(ZX_ERR_OUT_OF_RANGE);
+      }
+      const uint64_t pin_size = fbl::round_up(unaligned_end, kPageSize);
+
+      if (!safemath::CheckAdd(pin_offset, pin_size).IsValid()) {
+        fdf::error("AFBC pin range overflow: pin_offset={} pin_size={}", pin_offset, pin_size);
+        return zx::error(ZX_ERR_OUT_OF_RANGE);
+      }
+
       zx_paddr_t paddr;
-      zx::result<> pin_result = zx::make_result(bti_.pin(
-          ZX_BTI_PERM_READ | ZX_BTI_CONTIGUOUS, collection_info.buffers().at(buffer_index).vmo(),
-          offset & ~(kPageSize - 1), size, &paddr, 1, &import_info->pmt));
+      zx::result<> pin_result =
+          zx::make_result(bti_.pin(ZX_BTI_PERM_READ | ZX_BTI_CONTIGUOUS, buffer_info.vmo(),
+                                   pin_offset, pin_size, &paddr, 1, &import_info->pmt));
       if (pin_result.is_error()) {
         fdf::error("Failed to pin BTI: {}", pin_result);
         return pin_result.take_error();
       }
-      import_info->paddr = paddr;
+
+      zx_paddr_t image_paddr = 0;
+      if (!safemath::CheckAdd(paddr, subpage_offset).AssignIfValid(&image_paddr)) {
+        fdf::error("AFBC physical address overflow: paddr={} subpage_offset={}", paddr,
+                   subpage_offset);
+        return zx::error(ZX_ERR_OUT_OF_RANGE);
+      }
+
+      import_info->paddr = image_paddr;
       import_info->image_height = image_metadata.dimensions().height();
       import_info->image_width = image_metadata.dimensions().width();
       import_info->is_afbc = true;
@@ -386,9 +439,8 @@ zx::result<display::DriverImageId> DisplayEngine::ImportImage(
       canvas_info.endianness = fuchsia_hardware_amlogiccanvas::CanvasEndianness();
       canvas_info.flags = fuchsia_hardware_amlogiccanvas::CanvasFlags::kRead;
 
-      fidl::WireResult result = canvas_->Config(
-          std::move(collection_info.buffers().at(buffer_index).vmo()),
-          collection_info.buffers().at(buffer_index).vmo_usable_start(), canvas_info);
+      fidl::WireResult result = canvas_->Config(std::move(buffer_info.vmo()),
+                                                buffer_info.vmo_usable_start(), canvas_info);
       if (!result.ok()) {
         fdf::error("Failed to configure canvas: {}", result.error().FormatDescription());
         return zx::error(ZX_ERR_NO_RESOURCES);

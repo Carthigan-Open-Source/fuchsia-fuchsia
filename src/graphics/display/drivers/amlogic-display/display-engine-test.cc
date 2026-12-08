@@ -11,6 +11,7 @@
 #include <lib/async-loop/default.h>
 #include <lib/async/default.h>
 #include <lib/async_patterns/testing/cpp/dispatcher_bound.h>
+#include <lib/driver/fake-bti/cpp/fake-bti.h>
 #include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
 #include <lib/driver/incoming/cpp/namespace.h>
 #include <lib/driver/testing/cpp/driver_test.h>
@@ -18,6 +19,7 @@
 #include <lib/fake-registers/fake-registers.h>
 #include <lib/fdf/cpp/dispatcher.h>
 #include <lib/fdf/dispatcher.h>
+#include <lib/image-format/image_format.h>
 #include <lib/inspect/cpp/inspect.h>
 #include <lib/registers/registers-io.h>
 #include <lib/sync/cpp/completion.h>
@@ -26,7 +28,9 @@
 #include <lib/zx/resource.h>
 #include <lib/zx/vmo.h>
 #include <zircon/syscalls.h>
+#include <zircon/syscalls/object.h>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -106,13 +110,17 @@ class FakeBufferCollectionBase
   }
 
   void WaitForAllBuffersAllocated(WaitForAllBuffersAllocatedCompleter::Sync& completer) override {
-    zx::vmo vmo;
-    EXPECT_OK(zx::vmo::create(zx_system_get_page_size(), 0u, &vmo));
+    auto buffer_builder = fuchsia_sysmem2::wire::VmoBuffer::Builder(arena_);
+    if (!omit_vmo_) {
+      zx::vmo vmo;
+      EXPECT_OK(zx::vmo::create(vmo_size_, 0u, &vmo));
+      buffer_builder.vmo(std::move(vmo));
+    }
+    if (!omit_vmo_usable_start_) {
+      buffer_builder.vmo_usable_start(vmo_usable_start_);
+    }
     auto collection = fuchsia_sysmem2::wire::BufferCollectionInfo::Builder(arena_)
-                          .buffers(std::vector{fuchsia_sysmem2::wire::VmoBuffer::Builder(arena_)
-                                                   .vmo(std::move(vmo))
-                                                   .vmo_usable_start(0)
-                                                   .Build()})
+                          .buffers(std::vector{buffer_builder.Build()})
                           .settings(fuchsia_sysmem2::wire::SingleBufferSettings::Builder(arena_)
                                         .image_format_constraints(image_format_constraints_)
                                         .Build())
@@ -132,6 +140,12 @@ class FakeBufferCollectionBase
       const fuchsia_sysmem2::wire::ImageFormatConstraints& image_format_constraints) {
     image_format_constraints_ = image_format_constraints;
   }
+  void set_vmo_size(uint64_t vmo_size) { vmo_size_ = vmo_size; }
+  void set_vmo_usable_start(uint64_t vmo_usable_start) { vmo_usable_start_ = vmo_usable_start; }
+  void set_omit_vmo(bool omit_vmo) { omit_vmo_ = omit_vmo; }
+  void set_omit_vmo_usable_start(bool omit_vmo_usable_start) {
+    omit_vmo_usable_start_ = omit_vmo_usable_start;
+  }
   bool set_constraints_called() const { return set_constraints_called_; }
   bool set_name_called() const { return set_name_called_; }
 
@@ -139,6 +153,10 @@ class FakeBufferCollectionBase
   fidl::Arena<fidl::kDefaultArenaInitialCapacity> arena_;
   bool set_constraints_called_ = false;
   bool set_name_called_ = false;
+  bool omit_vmo_ = false;
+  bool omit_vmo_usable_start_ = false;
+  uint64_t vmo_size_ = zx_system_get_page_size();
+  uint64_t vmo_usable_start_ = 0;
   fuchsia_sysmem2::wire::ImageFormatConstraints image_format_constraints_;
 };
 
@@ -251,6 +269,34 @@ class FakeBufferCollectionForCapture : public FakeBufferCollectionBase {
   }
 
   void VerifyName(const std::string& name) override { EXPECT_EQ(name, "Display capture"); }
+
+ private:
+  fidl::Arena<fidl::kDefaultArenaInitialCapacity> arena_;
+};
+
+class FakeBufferCollectionForAfbc : public FakeBufferCollectionBase {
+ public:
+  FakeBufferCollectionForAfbc(fuchsia_images2::wire::PixelFormatModifier format_modifier,
+                              uint64_t vmo_size, uint64_t vmo_usable_start) {
+    set_vmo_size(vmo_size);
+    set_vmo_usable_start(vmo_usable_start);
+    set_allocated_image_format_constraints(
+        fuchsia_sysmem2::wire::ImageFormatConstraints::Builder(arena_)
+            .pixel_format(fuchsia_images2::wire::PixelFormat::kR8G8B8A8)
+            .pixel_format_modifier(format_modifier)
+            .bytes_per_row_divisor(64)
+            .start_offset_divisor(64)
+            .Build());
+  }
+  ~FakeBufferCollectionForAfbc() override = default;
+
+  void VerifyBufferCollectionConstraints(
+      const fuchsia_sysmem2::wire::BufferCollectionConstraints& constraints) override {
+    EXPECT_TRUE(constraints.buffer_memory_constraints().inaccessible_domain_supported());
+    EXPECT_FALSE(constraints.buffer_memory_constraints().cpu_domain_supported());
+  }
+
+  void VerifyName(const std::string& name) override { EXPECT_EQ(name, "Display"); }
 
  private:
   fidl::Arena<fidl::kDefaultArenaInitialCapacity> arena_;
@@ -424,9 +470,19 @@ class AmlogicDisplayTestEnvironment : public fdf_testing::Environment {
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
     async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
 
-    // 1. Configure and serve FakePDev
+    // 1. Configure and serve FakePDev with an inspectable fake BTI
+    zx::result<zx::bti> fake_bti_result = fake_bti::CreateFakeBti();
+    if (fake_bti_result.is_error()) {
+      return fake_bti_result.take_error();
+    }
+    zx_status_t dup_status = fake_bti_result->duplicate(ZX_RIGHT_SAME_RIGHTS, &bti_);
+    if (dup_status != ZX_OK) {
+      return zx::error(dup_status);
+    }
+
     fdf_fake::FakePDev::Config config;
     config.use_fake_bti = true;
+    config.btis[static_cast<uint32_t>(BtiResourceIndex::kDma)] = std::move(fake_bti_result).value();
     fake_pdev_.SetConfig(std::move(config));
 
     auto pdev_handler = fake_pdev_.GetInstanceHandler(dispatcher);
@@ -438,10 +494,10 @@ class AmlogicDisplayTestEnvironment : public fdf_testing::Environment {
 
     // 2. Serve FakeCanvas under service name "canvas" using Bind()
     fuchsia_hardware_amlogiccanvas::Service::InstanceHandler canvas_handler({
-        .device =
-            [this, dispatcher](fidl::ServerEnd<fuchsia_hardware_amlogiccanvas::Device> server_end) {
-              canvas_.Bind(dispatcher, std::move(server_end));
-            },
+        .device = [this,
+                   dispatcher](fidl::ServerEnd<fuchsia_hardware_amlogiccanvas::Device> server_end) {
+          canvas_.Bind(dispatcher, std::move(server_end));
+        },
     });
     status = to_driver_vfs.AddService<fuchsia_hardware_amlogiccanvas::Service>(
         std::move(canvas_handler), "canvas");
@@ -463,8 +519,10 @@ class AmlogicDisplayTestEnvironment : public fdf_testing::Environment {
 
   FakeAllocator& allocator() { return allocator_; }
   FakeCanvas& canvas() { return canvas_; }
+  zx::unowned_bti bti() const { return bti_.borrow(); }
 
  private:
+  zx::bti bti_;
   fdf_fake::FakePDev fake_pdev_;
   FakeAllocator allocator_;
   FakeCanvas canvas_;
@@ -659,6 +717,16 @@ TEST_F(FakeSysmemTest, ImportImage) {
   EXPECT_STATUS(display_engine_->ImportImage(kInvalidTilingMetadata, kBufferCollectionId,
                                              /*buffer_index=*/0),
                 zx::error(ZX_ERR_INVALID_ARGS));
+
+  // Invalid import: Empty image dimensions.
+  static constexpr display::ImageMetadata kEmptyImageMetadata({
+      .width = 0,
+      .height = 0,
+      .tiling_type = display::ImageTilingType::kLinear,
+  });
+  EXPECT_STATUS(
+      display_engine_->ImportImage(kEmptyImageMetadata, kBufferCollectionId, /*buffer_index=*/0),
+      zx::error(ZX_ERR_INVALID_ARGS));
 
   // Invalid import: Invalid collection ID.
   static constexpr display::ImageMetadata kDisplayImageMetadata({
@@ -1031,9 +1099,9 @@ class AfbcAndCaptureEngineTest : public FakeSysmemTest {
     ASSERT_OK(hhi_client);
     zx::result hhi_regs = registers::Registers::Create(std::move(*hhi_client));
     ASSERT_OK(hhi_regs);
-    display_engine_->SetVpuForTesting(std::make_unique<Vpu>(
-        vpu_mmio_.GetMmioBuffer(), std::move(*hhi_regs), aobus_mmio_.GetMmioBuffer(),
-        reset_mmio_.GetMmioBuffer()));
+    display_engine_->SetVpuForTesting(
+        std::make_unique<Vpu>(vpu_mmio_.GetMmioBuffer(), std::move(*hhi_regs),
+                              aobus_mmio_.GetMmioBuffer(), reset_mmio_.GetMmioBuffer()));
 
     zx::bti dma_bti;
     ASSERT_OK(display_engine_->bti_for_testing().duplicate(ZX_RIGHT_SAME_RIGHTS, &dma_bti));
@@ -1219,6 +1287,212 @@ TEST_F(AfbcAndCaptureEngineTest, AfbcConfigRejectedWhileCaptureActive) {
             display::ConfigCheckResult::kOk);
 
   ReleaseAfbcAndCaptureImages();
+}
+
+TEST_F(FakeSysmemTest, ImportAfbcImageSubpageOffsetCrossesPageBoundary) {
+  const uint64_t kPageSize = zx_system_get_page_size();
+  // A 16x16 RGBA8 AFBC image occupies 2048 bytes (< kPageSize). With a sub-page
+  // offset of kPageSize - 1024 (64-byte aligned), subpage_offset + image_bytes
+  // equals kPageSize + 1024, which crosses into a second page even though
+  // round_up(image_bytes, kPageSize) alone is only 1 page.
+  const uint64_t kSubpageOffset = kPageSize - 1024;
+  const uint64_t kPinOffset = 2 * kPageSize;
+  const uint64_t kVmoUsableStart = kPinOffset + kSubpageOffset;
+  const uint64_t kVmoSize = 4 * kPageSize;
+  constexpr zx_paddr_t kFakeBasePaddr = 0x1'2345'0000;
+
+  driver_test_.RunInEnvironmentTypeContext([](AmlogicDisplayTestEnvironment& env) {
+    static constexpr std::array<zx_paddr_t, 1> kFakePaddrs = {kFakeBasePaddr};
+    ASSERT_OK(fake_bti::SetPaddrs(env.bti(), cpp20::span<const zx_paddr_t>(kFakePaddrs)));
+  });
+
+  SetBufferCollectionBuilder([kVmoSize, kVmoUsableStart] {
+    return std::make_unique<FakeBufferCollectionForAfbc>(
+        fuchsia_images2::wire::PixelFormatModifier::kArmAfbc16X16SplitBlockSparseYuv, kVmoSize,
+        kVmoUsableStart);
+  });
+
+  constexpr display::DriverBufferCollectionId kBufferCollectionId(1);
+  fidl::ServerEnd<fuchsia_sysmem2::BufferCollectionToken> token_server =
+      ImportBufferCollection(kBufferCollectionId);
+
+  static constexpr display::ImageMetadata kAfbcImageMetadata({
+      .width = 16,
+      .height = 16,
+      .tiling_type = display::ImageTilingType::kLinear,
+  });
+
+  zx::result<display::DriverImageId> import_result =
+      display_engine_->ImportImage(kAfbcImageMetadata, kBufferCollectionId, /*buffer_index=*/0);
+  ASSERT_OK(import_result);
+  const display::DriverImageId driver_image_id = import_result.value();
+  ASSERT_NE(driver_image_id, display::kInvalidDriverImageId);
+
+  // Verify BTI pinned [kPinOffset, kPinOffset + 2 * kPageSize), covering the
+  // extra page crossed due to kSubpageOffset.
+  driver_test_.RunInEnvironmentTypeContext(
+      [kPinOffset, kPageSize](AmlogicDisplayTestEnvironment& env) {
+        zx::result<std::vector<fake_bti::FakeBtiPinnedVmoInfo>> pinned_vmos =
+            fake_bti::GetPinnedVmo(env.bti());
+        ASSERT_OK(pinned_vmos);
+        ASSERT_EQ(pinned_vmos->size(), 1u);
+        EXPECT_EQ(pinned_vmos->at(0).offset, kPinOffset);
+        EXPECT_EQ(pinned_vmos->at(0).size, 2 * kPageSize);
+
+        zx_info_bti_t bti_info{};
+        ASSERT_OK(env.bti()->get_info(ZX_INFO_BTI, &bti_info, sizeof(bti_info), nullptr, nullptr));
+        EXPECT_EQ(bti_info.pmo_count, 1u);
+      });
+
+  // Verify ImageInfo records paddr + kSubpageOffset so the VPU MAFBC decoder
+  // reads the AFBC header starting at vmo_usable_start rather than the page
+  // boundary.
+  const ImageInfo* image_info = display_engine_->FindImportedImageForTesting(driver_image_id);
+  ASSERT_NE(image_info, nullptr);
+  EXPECT_TRUE(image_info->is_afbc);
+  EXPECT_EQ(image_info->image_width, 16u);
+  EXPECT_EQ(image_info->image_height, 16u);
+  EXPECT_EQ(image_info->paddr, kFakeBasePaddr + kSubpageOffset);
+
+  display_engine_->ReleaseImage(driver_image_id);
+
+  driver_test_.RunInEnvironmentTypeContext([](AmlogicDisplayTestEnvironment& env) {
+    zx::result<std::vector<fake_bti::FakeBtiPinnedVmoInfo>> pinned_vmos =
+        fake_bti::GetPinnedVmo(env.bti());
+    ASSERT_OK(pinned_vmos);
+    EXPECT_TRUE(pinned_vmos->empty());
+
+    zx_info_bti_t bti_info{};
+    ASSERT_OK(env.bti()->get_info(ZX_INFO_BTI, &bti_info, sizeof(bti_info), nullptr, nullptr));
+    EXPECT_EQ(bti_info.pmo_count, 0u);
+  });
+
+  EXPECT_OK(display_engine_->ReleaseBufferCollection(kBufferCollectionId));
+}
+
+TEST_F(FakeSysmemTest, ImportImageMissingVmo) {
+  std::atomic<FakeBufferCollectionBase*> collection = nullptr;
+  SetBufferCollectionBuilder([&collection] {
+    auto new_buffer_collection = std::make_unique<FakeBufferCollection>();
+    new_buffer_collection->set_omit_vmo(true);
+    collection.store(new_buffer_collection.get());
+    return new_buffer_collection;
+  });
+
+  constexpr display::DriverBufferCollectionId kBufferCollectionId(1);
+  fidl::ServerEnd<fuchsia_sysmem2::BufferCollectionToken> token_server =
+      ImportBufferCollection(kBufferCollectionId);
+
+  static constexpr display::ImageMetadata kDisplayImageMetadata({
+      .width = 1024,
+      .height = 768,
+      .tiling_type = display::ImageTilingType::kLinear,
+  });
+  EXPECT_STATUS(display_engine_->ImportImage(kDisplayImageMetadata, kBufferCollectionId,
+                                             /*buffer_index=*/0),
+                zx::error(ZX_ERR_INVALID_ARGS));
+
+  EXPECT_OK(display_engine_->ReleaseBufferCollection(kBufferCollectionId));
+}
+
+TEST_F(FakeSysmemTest, ImportImageMissingVmoUsableStart) {
+  std::atomic<FakeBufferCollectionBase*> collection = nullptr;
+  SetBufferCollectionBuilder([&collection] {
+    auto new_buffer_collection = std::make_unique<FakeBufferCollection>();
+    new_buffer_collection->set_omit_vmo_usable_start(true);
+    collection.store(new_buffer_collection.get());
+    return new_buffer_collection;
+  });
+
+  constexpr display::DriverBufferCollectionId kBufferCollectionId(1);
+  fidl::ServerEnd<fuchsia_sysmem2::BufferCollectionToken> token_server =
+      ImportBufferCollection(kBufferCollectionId);
+
+  static constexpr display::ImageMetadata kDisplayImageMetadata({
+      .width = 1024,
+      .height = 768,
+      .tiling_type = display::ImageTilingType::kLinear,
+  });
+  EXPECT_STATUS(display_engine_->ImportImage(kDisplayImageMetadata, kBufferCollectionId,
+                                             /*buffer_index=*/0),
+                zx::error(ZX_ERR_INVALID_ARGS));
+
+  EXPECT_OK(display_engine_->ReleaseBufferCollection(kBufferCollectionId));
+}
+
+TEST_F(FakeSysmemTest, ImportAfbcImagePageAlignedOffset) {
+  const uint64_t kPageSize = zx_system_get_page_size();
+  // A 16x16 RGBA8 AFBC image occupies 2048 bytes (< kPageSize). With a page-aligned
+  // offset (kSubpageOffset = 0), only 1 page needs to be pinned, and ImageInfo::paddr
+  // matches kFakeBasePaddr directly without any sub-page adjustment.
+  const uint64_t kPinOffset = 2 * kPageSize;
+  const uint64_t kVmoUsableStart = kPinOffset;
+  const uint64_t kVmoSize = 4 * kPageSize;
+  constexpr zx_paddr_t kFakeBasePaddr = 0x1'2345'0000;
+
+  driver_test_.RunInEnvironmentTypeContext([](AmlogicDisplayTestEnvironment& env) {
+    static constexpr std::array<zx_paddr_t, 1> kFakePaddrs = {kFakeBasePaddr};
+    ASSERT_OK(fake_bti::SetPaddrs(env.bti(), cpp20::span<const zx_paddr_t>(kFakePaddrs)));
+  });
+
+  SetBufferCollectionBuilder([kVmoSize, kVmoUsableStart] {
+    return std::make_unique<FakeBufferCollectionForAfbc>(
+        fuchsia_images2::wire::PixelFormatModifier::kArmAfbc16X16SplitBlockSparseYuv, kVmoSize,
+        kVmoUsableStart);
+  });
+
+  constexpr display::DriverBufferCollectionId kBufferCollectionId(1);
+  fidl::ServerEnd<fuchsia_sysmem2::BufferCollectionToken> token_server =
+      ImportBufferCollection(kBufferCollectionId);
+
+  static constexpr display::ImageMetadata kAfbcImageMetadata({
+      .width = 16,
+      .height = 16,
+      .tiling_type = display::ImageTilingType::kLinear,
+  });
+
+  zx::result<display::DriverImageId> import_result =
+      display_engine_->ImportImage(kAfbcImageMetadata, kBufferCollectionId, /*buffer_index=*/0);
+  ASSERT_OK(import_result);
+  const display::DriverImageId driver_image_id = import_result.value();
+  ASSERT_NE(driver_image_id, display::kInvalidDriverImageId);
+
+  // Verify BTI pinned exactly [kPinOffset, kPinOffset + 1 * kPageSize).
+  driver_test_.RunInEnvironmentTypeContext(
+      [kPinOffset, kPageSize](AmlogicDisplayTestEnvironment& env) {
+        zx::result<std::vector<fake_bti::FakeBtiPinnedVmoInfo>> pinned_vmos =
+            fake_bti::GetPinnedVmo(env.bti());
+        ASSERT_OK(pinned_vmos);
+        ASSERT_EQ(pinned_vmos->size(), 1u);
+        EXPECT_EQ(pinned_vmos->at(0).offset, kPinOffset);
+        EXPECT_EQ(pinned_vmos->at(0).size, 1 * kPageSize);
+
+        zx_info_bti_t bti_info{};
+        ASSERT_OK(env.bti()->get_info(ZX_INFO_BTI, &bti_info, sizeof(bti_info), nullptr, nullptr));
+        EXPECT_EQ(bti_info.pmo_count, 1u);
+      });
+
+  const ImageInfo* image_info = display_engine_->FindImportedImageForTesting(driver_image_id);
+  ASSERT_NE(image_info, nullptr);
+  EXPECT_TRUE(image_info->is_afbc);
+  EXPECT_EQ(image_info->image_width, 16u);
+  EXPECT_EQ(image_info->image_height, 16u);
+  EXPECT_EQ(image_info->paddr, kFakeBasePaddr);
+
+  display_engine_->ReleaseImage(driver_image_id);
+
+  driver_test_.RunInEnvironmentTypeContext([](AmlogicDisplayTestEnvironment& env) {
+    zx::result<std::vector<fake_bti::FakeBtiPinnedVmoInfo>> pinned_vmos =
+        fake_bti::GetPinnedVmo(env.bti());
+    ASSERT_OK(pinned_vmos);
+    EXPECT_TRUE(pinned_vmos->empty());
+
+    zx_info_bti_t bti_info{};
+    ASSERT_OK(env.bti()->get_info(ZX_INFO_BTI, &bti_info, sizeof(bti_info), nullptr, nullptr));
+    EXPECT_EQ(bti_info.pmo_count, 0u);
+  });
+
+  EXPECT_OK(display_engine_->ReleaseBufferCollection(kBufferCollectionId));
 }
 
 }  // namespace
