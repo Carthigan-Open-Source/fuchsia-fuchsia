@@ -138,6 +138,51 @@ class TestBazelLabelsMissingFromTests(unittest.TestCase):
             },
         )
 
+    def test_iter_positional_selection_args(self) -> None:
+        self.assertSequenceEqual(
+            list(
+                bazel_tests.iter_positional_selection_args(
+                    [
+                        "a",
+                        "--and",
+                        "b",
+                        "--package",
+                        "pkg",
+                        "c",
+                        "--component",
+                        "comp",
+                        "--package",
+                    ]
+                )
+            ),
+            ["a", "b", "c"],
+        )
+
+    def test_root_package_and_malformed_labels(self) -> None:
+        with open(os.path.join(self.fuchsia_dir, "BUILD.bazel"), "w"):
+            pass
+        self.assertEqual(
+            bazel_tests.bazel_labels_missing_from_tests(
+                [
+                    "//:root_test",
+                    "//",
+                    "///",
+                    "///:foo",
+                    "///tmp:foo",
+                    "//src/bazel/:foo",
+                    "//src/bazel:new_test\n",
+                    "//src/bazel//",
+                    "//src//bazel:foo",
+                    "//../outside:foo",
+                    "//src/../bazel:foo",
+                    "//./src/bazel:foo",
+                ],
+                [],
+                self.fuchsia_dir,
+            ),
+            {"//:root_test": "//:root_test"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

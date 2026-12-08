@@ -11,9 +11,9 @@ from collections.abc import Collection, Iterator, Sequence
 import bazel_labels
 
 # Bazel labels, allowing a trailing slash from tab completion (`//src/foo/`).
-_BAZEL_LABEL_ARG = re.compile(r"^@{0,2}//([^:()]*?)/?(?::([^:()]+))?$")
-_GN_TOOLCHAIN_SUFFIX = re.compile(r"\([^)]*\)$")
-_SELECTION_VALUE_FLAGS = ("--package", "--component")
+_BAZEL_LABEL_ARG = re.compile(r"^@{0,2}//([^:()\r\n]*?)(?:/|:([^:()\r\n]+))?\Z")
+_GN_TOOLCHAIN_SUFFIX = re.compile(r"\([^)]*\)\Z")
+_SELECTION_VALUE_FLAGS = frozenset({"--package", "--component"})
 
 
 def iter_positional_selection_args(
@@ -89,6 +89,11 @@ def bazel_labels_missing_from_tests(
         match = _BAZEL_LABEL_ARG.match(arg)
         if not match or (not match.group(1) and not match.group(2)):
             continue
+        pkg_path = match.group(1)
+        if pkg_path and any(
+            seg in ("", ".", "..") for seg in pkg_path.split("/")
+        ):
+            continue
         label = bazel_labels.expand_shorthand_label(arg)
         # Explicit `@//` or `@@//` requests the Bazel target even if a GN twin
         # with the same normalized label is already in tests.json.
@@ -100,7 +105,7 @@ def bazel_labels_missing_from_tests(
         # `//pkg:pkg` and fail if no target has the directory's name. A
         # trailing slash (`//pkg/`) only substring-matches strict descendants,
         # not `//pkg:target`.
-        pkg_prefix = f"//{match.group(1)}"
+        pkg_prefix = f"//{pkg_path}"
         if ":" not in arg and not arg.startswith("@"):
             if arg.endswith("/"):
                 if pkg_prefix in known_strict_ancestors:
@@ -110,7 +115,7 @@ def bazel_labels_missing_from_tests(
                 or pkg_prefix in known_strict_ancestors
             ):
                 continue
-        package_dir = os.path.join(fuchsia_dir, match.group(1))
+        package_dir = os.path.join(fuchsia_dir, pkg_path)
         if not os.path.isfile(os.path.join(package_dir, "BUILD.bazel")):
             continue
         missing_args[arg] = label
