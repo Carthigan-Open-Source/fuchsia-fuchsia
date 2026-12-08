@@ -13,6 +13,7 @@ use futures::io::{AsyncReadExt as _, AsyncWrite};
 use futures::task::AtomicWaker;
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::io::{self, Write as _, stdin, stdout};
 use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
@@ -20,6 +21,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthChar as _;
 
 use crate::strict_mutex::StrictMutex;
 use crate::term_util::printed_length;
@@ -76,7 +78,8 @@ struct ReplInner {
     /// Terminal size. TODO(https://fxbug.dev/331656990): This should update on SIGWINCH
     terminal_size: (u16, u16),
 
-    /// Character width of the prompt, and the value of cursor_pos at the last time of repaint.
+    /// Display column width of the prompt, and the rendered cursor column offset at the last
+    /// repaint (after escaping control characters and accounting for wide/zero-width Unicode).
     cursor_pos_info: Cell<Option<(usize, usize)>>,
 }
 
@@ -86,24 +89,28 @@ impl ReplInner {
     fn repaint(&self) {
         let mut stdout = stdout();
         if let Some(prompt) = self.prompt.as_ref() {
+            let rendered = render_cmd_buf(&self.cmd_buf, self.cursor_pos);
+            let rendered_cmd = rendered.text;
+            let display_cursor = rendered.cursor_col;
+            let display_len = rendered.display_width;
             if let Some((prompt_len, last_cursor_pos)) = self.cursor_pos_info.get() {
                 let cursor_line = (prompt_len + last_cursor_pos) / (self.terminal_size.0 as usize);
                 let _ = stdout.queue(MoveUp(cursor_line.try_into().expect("command too large!")));
-                print!("\r\x1b[J{prompt} {}", String::from_iter(self.cmd_buf.iter()));
-                self.cursor_pos_info.set(Some((prompt_len, self.cursor_pos)));
+                print!("\r\x1b[J{prompt} {rendered_cmd}");
+                self.cursor_pos_info.set(Some((prompt_len, display_cursor)));
             } else {
                 print!("\r\x1b[J{prompt} ");
                 let _ = stdout.flush();
                 if let Ok((col, _)) = crossterm::cursor::position() {
-                    self.cursor_pos_info.set(Some((col as usize, self.cursor_pos)));
+                    self.cursor_pos_info.set(Some((col as usize, display_cursor)));
                 }
-                print!("{}", String::from_iter(self.cmd_buf.iter()));
+                print!("{rendered_cmd}");
             };
 
             let (prompt_size, _) = self.cursor_pos_info.get().unwrap();
-            if self.cmd_buf.len() != self.cursor_pos {
-                let eol_pos = prompt_size + self.cmd_buf.len();
-                let cursor_pos = prompt_size + self.cursor_pos;
+            if display_len != display_cursor {
+                let eol_pos = prompt_size + display_len;
+                let cursor_pos = prompt_size + display_cursor;
                 let eol_line = eol_pos / (self.terminal_size.0 as usize);
                 let eol_col = eol_pos % (self.terminal_size.0 as usize);
                 let cursor_line = cursor_pos / (self.terminal_size.0 as usize);
@@ -119,7 +126,7 @@ impl ReplInner {
                     let _ =
                         stdout.queue(MoveRight(move_right.try_into().expect("command too large!")));
                 }
-            } else if (prompt_size + self.cursor_pos) % (self.terminal_size.0 as usize) == 0 {
+            } else if (prompt_size + display_cursor) % (self.terminal_size.0 as usize) == 0 {
                 print!("\r\n");
             }
         }
@@ -392,12 +399,15 @@ impl Repl {
                         if double_tab && completions.len() > 1 {
                             print!(
                                 "\r\n{}\r\n",
-                                completions
-                                    .into_iter()
-                                    .map(|x| x.0.trim().escape_default().to_string())
-                                    .collect::<Vec<_>>()
-                                    .join("  ")
+                                format_completion_candidates(
+                                    completions.iter().map(|(text, _)| text.as_str())
+                                )
                             );
+                            // The candidate list ended with `\r\n`, so the next repaint starts on
+                            // a fresh line rather than moving up into the printed candidates.
+                            if let Some((prompt_len, _)) = inner.cursor_pos_info.get() {
+                                inner.cursor_pos_info.set(Some((prompt_len, 0)));
+                            }
                         } else {
                             set_tab_time = Some(Instant::now());
 
@@ -415,9 +425,12 @@ impl Repl {
                             if let Some((completion, start)) = singular {
                                 let start = got[..start].chars().count();
                                 let cursor_pos = inner.cursor_pos;
-                                assert!(start <= cursor_pos, "Completion starts after cursor!");
-                                inner.cmd_buf.splice(start..cursor_pos, completion.chars());
-                                inner.cursor_pos = start + completion.chars().count();
+                                inner.cursor_pos = apply_completion(
+                                    &mut inner.cmd_buf,
+                                    start,
+                                    cursor_pos,
+                                    &completion,
+                                );
                             }
                         }
                     } else if byte <= 0x7f {
@@ -502,6 +515,87 @@ impl<'a> AsyncWrite for ReplWriter<'a> {
     }
 }
 
+/// Display-escaped command line text alongside its terminal column offsets.
+struct RenderedCmd {
+    text: String,
+    cursor_col: usize,
+    display_width: usize,
+}
+
+/// Renders `cmd_buf` for terminal display with control characters escaped via
+/// `char::escape_default` (matching `safe_string::TermSafe::from_str_escaped`), keeping `cmd_buf`
+/// itself raw for execution and subsequent completion.
+///
+/// `cursor_col` and `display_width` are measured in terminal display columns via
+/// [`unicode_width::UnicodeWidthChar::width`]. Escaped sequences from `char::escape_default` are
+/// printable ASCII (1 column per char).
+///
+/// Panics if `cursor_pos > cmd_buf.len()`.
+fn render_cmd_buf(cmd_buf: &[char], cursor_pos: usize) -> RenderedCmd {
+    assert!(cursor_pos <= cmd_buf.len(), "Cursor position out of bounds!");
+    let mut text = String::with_capacity(cmd_buf.len());
+    let mut display_width = 0usize;
+    let mut cursor_col = 0usize;
+    for (idx, &ch) in cmd_buf.iter().enumerate() {
+        if idx == cursor_pos {
+            cursor_col = display_width;
+        }
+        if safe_string::is_control_character(ch) {
+            for esc in ch.escape_default() {
+                text.push(esc);
+                display_width += 1;
+            }
+        } else {
+            text.push(ch);
+            display_width += ch.width().unwrap_or(0);
+        }
+    }
+    if cursor_pos == cmd_buf.len() {
+        cursor_col = display_width;
+    }
+    RenderedCmd { text, cursor_col, display_width }
+}
+
+/// Formats double-Tab completion candidates for terminal display, stripping only the single
+/// trailing ASCII space delimiter added by the completer so trailing control whitespace stays
+/// visible and escaped (matching `safe_string::TermSafe::from_str_escaped`).
+fn format_completion_candidates<'a>(candidates: impl IntoIterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    for (idx, text) in candidates.into_iter().enumerate() {
+        if idx > 0 {
+            out.push_str("  ");
+        }
+        let trimmed = text.strip_suffix(' ').unwrap_or(text);
+        for ch in trimmed.chars() {
+            if safe_string::is_control_character(ch) {
+                let _ = write!(out, "{}", ch.escape_default());
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
+/// Splices a raw `completion` into `cmd_buf` over the `char` index range `start..cursor_pos`
+/// (preserving the raw buffer for execution and repeat completion; [`render_cmd_buf`] escapes
+/// control characters during terminal repaint).
+///
+/// Panics if `start > cursor_pos` or `cursor_pos > cmd_buf.len()`. Returns the new cursor `char`
+/// index immediately after the inserted completion.
+fn apply_completion(
+    cmd_buf: &mut Vec<char>,
+    start: usize,
+    cursor_pos: usize,
+    completion: &str,
+) -> usize {
+    assert!(start <= cursor_pos, "Completion starts after cursor!");
+    assert!(cursor_pos <= cmd_buf.len(), "Cursor position out of bounds!");
+    let tail_len = cmd_buf.len() - cursor_pos;
+    cmd_buf.splice(start..cursor_pos, completion.chars());
+    cmd_buf.len() - tail_len
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -529,5 +623,80 @@ mod test {
     #[test]
     fn common_prefix_test_none() {
         assert_eq!("", common_prefix("abc", "def"));
+    }
+
+    #[fuchsia::test]
+    fn render_cmd_buf_escapes_controls_and_maps_cursor() {
+        let empty = render_cmd_buf(&[], 0);
+        assert_eq!(empty.text, "");
+        assert_eq!(empty.cursor_col, 0);
+        assert_eq!(empty.display_width, 0);
+
+        let mut buf: Vec<char> = "ls fo | cat".chars().collect();
+        let new_cursor = apply_completion(&mut buf, 3, 5, "foo\x1b[2J\n日本語\u{009b}H");
+        // Raw buffer stays untouched for execution and repeat completion.
+        let raw: String = buf.iter().collect();
+        assert_eq!(raw, "ls foo\x1b[2J\n日本語\u{009b}H | cat");
+        assert_eq!(new_cursor, "ls foo\x1b[2J\n日本語\u{009b}H".chars().count());
+
+        let rendered = render_cmd_buf(&buf, new_cursor);
+        assert_eq!(rendered.text, "ls foo\\u{1b}[2J\\n日本語\\u{9b}H | cat");
+        // Each CJK character occupies 2 terminal columns (3 chars = 6 cols).
+        assert_eq!(rendered.cursor_col, 30);
+        assert_eq!(rendered.display_width, 36);
+
+        // Cursor stepping before, onto, and immediately after an escaped control character.
+        let step_buf: Vec<char> = "a\x1bb".chars().collect();
+        assert_eq!(render_cmd_buf(&step_buf, 0).cursor_col, 0);
+        assert_eq!(render_cmd_buf(&step_buf, 1).cursor_col, 1);
+        assert_eq!(render_cmd_buf(&step_buf, 2).cursor_col, 7);
+        assert_eq!(render_cmd_buf(&step_buf, 3).cursor_col, 8);
+
+        // Wide CJK and zero-width combining accent column accounting.
+        let clean_buf: Vec<char> = "ls 日本語e\u{0301}".chars().collect();
+        let clean = render_cmd_buf(&clean_buf, clean_buf.len());
+        assert_eq!(clean.text, "ls 日本語e\u{0301}");
+        assert_eq!(clean.cursor_col, 10);
+        assert_eq!(clean.display_width, 10);
+    }
+
+    #[fuchsia::test]
+    #[should_panic(expected = "Cursor position out of bounds!")]
+    fn render_cmd_buf_panics_on_out_of_bounds_cursor() {
+        let _ = render_cmd_buf(&['a'], 2);
+    }
+
+    #[fuchsia::test]
+    fn apply_completion_edge_cases() {
+        let mut buf: Vec<char> = "ab".chars().collect();
+        assert_eq!(apply_completion(&mut buf, 0, 0, "xy"), 2);
+        assert_eq!(buf.iter().collect::<String>(), "xyab");
+        assert_eq!(apply_completion(&mut buf, 2, 4, ""), 2);
+        assert_eq!(buf.iter().collect::<String>(), "xy");
+    }
+
+    #[fuchsia::test]
+    #[should_panic(expected = "Completion starts after cursor!")]
+    fn apply_completion_panics_when_start_after_cursor() {
+        let mut buf: Vec<char> = "ab".chars().collect();
+        let _ = apply_completion(&mut buf, 2, 1, "x");
+    }
+
+    #[fuchsia::test]
+    #[should_panic(expected = "Cursor position out of bounds!")]
+    fn apply_completion_panics_when_cursor_out_of_bounds() {
+        let mut buf: Vec<char> = "ab".chars().collect();
+        let _ = apply_completion(&mut buf, 0, 3, "x");
+    }
+
+    #[fuchsia::test]
+    fn format_completion_candidates_preserves_trailing_control_whitespace() {
+        assert_eq!(format_completion_candidates(std::iter::empty()), "");
+        let candidates =
+            ["foo\n ", "bar\r ", "baz\x1b[31m日本語 ", "dir/", "two  ", "\tlead ", "trail\t"];
+        assert_eq!(
+            format_completion_candidates(candidates),
+            "foo\\n  bar\\r  baz\\u{1b}[31m日本語  dir/  two   \\tlead  trail\\t"
+        );
     }
 }

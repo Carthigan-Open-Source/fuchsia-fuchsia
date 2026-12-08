@@ -20,6 +20,7 @@ use futures::future::{Either, FutureExt, select};
 use futures::io::AllowStdIo;
 use playground::interpreter::Interpreter;
 use playground::value::Value;
+use safe_string::TermSafe;
 use std::fs::File;
 use std::io::{self, BufReader, stdin};
 use std::sync::{Arc, Mutex};
@@ -185,7 +186,7 @@ pub async fn exec_playground(
             .map_err(|e| anyhow!("Could not identify host: {:?}", e))?
             .nodename
             .unwrap_or_else(|| "<unknown>".to_owned());
-        let node_name = node_name.escape_default().to_string();
+        let node_name = TermSafe::from_str_escaped(&node_name);
         let repl = Arc::new(repl::Repl::new()?);
         let interpreter = Arc::new(interpreter);
 
