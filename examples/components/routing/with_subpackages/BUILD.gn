@@ -26,11 +26,3 @@ bazel_fuchsia_package("subpackaged_echo_realm_cpp") {
   bazel_config = "fuchsia_platform"
   testonly = true
 }
-
-group("hermetic_tests") {
-  testonly = true
-  deps = [
-    "../integration_tests/cpp:subpackaged_echo_integration_test_cpp",
-    "../integration_tests/rust:subpackaged_echo_integration_test_rust",
-  ]
-}

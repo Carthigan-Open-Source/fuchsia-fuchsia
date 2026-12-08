@@ -31,13 +31,10 @@ fuchsia_package("components-routing-example-cpp") {
   ]
 }
 
+# Intentionally empty: //examples/components:hermetic_tests still references
+# this target in GN while the integration tests only run in Bazel.
 group("hermetic_tests") {
   testonly = true
-  deps = [
-    "integration_tests/cpp:echo_integration_test_cpp",
-    "integration_tests/rust:echo_integration_test_rust",
-    "with_subpackages:hermetic_tests",
-  ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##

@@ -17,7 +17,6 @@ load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# LINT.IfChange(echo_integration_test_cpp)
 # [START example_snippet]
 # [START executable]
 fx_cc_test_binary(
@@ -80,7 +79,6 @@ fx_test(
 
 # [END test_package]
 # [END example_snippet]
-# LINT.ThenChange(BUILD.gn:echo_integration_test_cpp)
 
 # LINT.IfChange(subpackaged_echo_integration_test_cpp)
 fx_component_manifest(
