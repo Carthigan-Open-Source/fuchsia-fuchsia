@@ -11,9 +11,11 @@
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
+#include <lib/sync/completion.h>
 #include <lib/zx/clock.h>
 #include <lib/zx/thread.h>
 #include <lib/zx/time.h>
+#include <zircon/compiler.h>
 
 #include <string>
 #include <string_view>
@@ -22,6 +24,7 @@
 #include <vector>
 
 #include <fbl/auto_lock.h>
+#include <fbl/mutex.h>
 #include <fbl/ref_counted.h>
 #include <usb/descriptors.h>
 #include <usb/request-cpp.h>
@@ -3796,6 +3799,124 @@ TEST_F(DeviceTest, StopCallbackDispatcherSerializesEp0CancelUnderEp0CancelLock) 
   EXPECT_EQ(GetEndpointPendingCount(0), 0u);
   EXPECT_TRUE(get_pending_requests().is_empty());
   EXPECT_FALSE(callback_called.load());
+}
+
+TEST_F(DeviceTest, UsbRequestQueueRejectsInvalidEndpointAddress) {
+  auto usb = get_usb_protocol();
+  const std::thread::id caller_thread = std::this_thread::get_id();
+
+  struct CallbackState {
+    sync_completion_t done;
+    fbl::Mutex lock;
+    zx_status_t status __TA_GUARDED(lock) = ZX_OK;
+    zx_off_t actual __TA_GUARDED(lock) = 0;
+    uint64_t silent_completions_count __TA_GUARDED(lock) = 0;
+    std::thread::id cb_thread __TA_GUARDED(lock);
+  };
+
+  auto make_complete_cb = [](CallbackState* state) -> usb_request_complete_callback_t {
+    return {
+        .callback = [](void* ctx, usb_request_t* completed) {
+          auto* s = static_cast<CallbackState*>(ctx);
+          {
+            fbl::AutoLock guard(&s->lock);
+            s->status = completed->response.status;
+            s->actual = completed->response.actual;
+            s->silent_completions_count = completed->response.silent_completions_count;
+            s->cb_thread = std::this_thread::get_id();
+          }
+          sync_completion_signal(&s->done);
+        },
+        .ctx = state,
+    };
+  };
+
+  constexpr uint8_t kBadEndpoints[] = {
+      0x10, 0x11, 0x21, 0x41, 0x7f, 0x80, 0x90, 0x91, 0xa1, 0xc1, 0xff,
+  };
+  const size_t initial_hci_queues = hci().request_queue_count();
+  for (uint8_t bad_ep : kBadEndpoints) {
+    std::optional<usb::Request<>> req;
+    ASSERT_OK(usb::Request<>::Alloc(&req, 0, bad_ep, get_parent_request_size()));
+    ASSERT_TRUE(req.has_value());
+    if (!req.has_value()) {
+      return;
+    }
+    // Seed non-error response fields so omitting the status/actual/silent-count
+    // overwrite fails the assertions below, and exercise cb_on_error_only = true
+    // to ensure error rejections still invoke the callback.
+    req->request()->cb_on_error_only = (bad_ep == 0x80);
+    req->request()->response.status = ZX_OK;
+    req->request()->response.actual = 42;
+    req->request()->response.silent_completions_count = 9;
+
+    CallbackState state;
+    // If an assertion fails before the callback completes, complete any queued
+    // HCI requests and stop callback_dispatcher_ before |req| and |state|
+    // leave scope.
+    auto stop_on_unwind = fit::defer([&] {
+      hci().pending_requests().CompleteAll(ZX_ERR_CANCELED, 0);
+      StopCallbackDispatcher();
+    });
+    usb_request_complete_callback_t complete_cb = make_complete_cb(&state);
+
+    usb.RequestQueue(req->request(), &complete_cb);
+    ASSERT_OK(sync_completion_wait(&state.done, kTestTimeout.get()));
+    stop_on_unwind.cancel();
+
+    {
+      fbl::AutoLock guard(&state.lock);
+      EXPECT_EQ(state.status, ZX_ERR_INVALID_ARGS);
+      EXPECT_EQ(state.actual, 0u);
+      EXPECT_EQ(state.silent_completions_count, 0u);
+      // Non-direct rejections must still complete on callback_dispatcher_, not
+      // synchronously inline on the caller's stack.
+      EXPECT_NE(state.cb_thread, caller_thread);
+    }
+    EXPECT_EQ(hci().request_queue_count(), initial_hci_queues);
+    EXPECT_TRUE(get_pending_requests().is_empty());
+    EXPECT_EQ(GetEndpointPendingCount(0x00), 0u);
+  }
+
+  // Verify valid boundary endpoint addresses (EP0, EP1 OUT/IN, EP15 OUT/IN)
+  // still enqueue and complete normally.
+  constexpr uint8_t kGoodEndpoints[] = {0x00, 0x01, 0x81, 0x0f, 0x8f};
+  for (uint8_t good_ep : kGoodEndpoints) {
+    std::optional<usb::Request<>> req;
+    ASSERT_OK(usb::Request<>::Alloc(&req, 0, good_ep, get_parent_request_size()));
+    ASSERT_TRUE(req.has_value());
+    if (!req.has_value()) {
+      return;
+    }
+
+    CallbackState state;
+    auto stop_on_unwind = fit::defer([&] {
+      hci().pending_requests().CompleteAll(ZX_ERR_CANCELED, 0);
+      StopCallbackDispatcher();
+    });
+    ScopedControlMock mock(hci(), timer());
+    usb_request_complete_callback_t complete_cb = make_complete_cb(&state);
+
+    usb.RequestQueue(req->request(), &complete_cb);
+    ASSERT_EQ(GetEndpointPendingCount(good_ep), 1u);
+
+    auto hci_reqs = get_pending_requests();
+    auto hci_req = hci_reqs.pop();
+    ASSERT_TRUE(hci_req.has_value());
+    if (!hci_req.has_value()) {
+      return;
+    }
+    hci_req->Complete(ZX_OK, 7);
+
+    ASSERT_OK(sync_completion_wait(&state.done, kTestTimeout.get()));
+    stop_on_unwind.cancel();
+    {
+      fbl::AutoLock guard(&state.lock);
+      EXPECT_OK(state.status);
+      EXPECT_EQ(state.actual, 7u);
+    }
+    EXPECT_EQ(GetEndpointPendingCount(good_ep), 0u);
+  }
 }
 
 }  // namespace

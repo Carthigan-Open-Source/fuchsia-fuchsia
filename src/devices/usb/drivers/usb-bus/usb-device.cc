@@ -64,6 +64,19 @@ uint8_t IndexToEndpointAddress(uint8_t index) {
                               fidl::ToUnderlying(fdescriptor::EndpointDirection::kIn));
 }
 
+// Per USB 2.0 section 9.6.6 (Table 9-13), bEndpointAddress bits [6:4] are
+// reserved and must be zero; bit 7 is ignored for control endpoints, and
+// matching xhci we require EP0 to be addressed as 0x00 (0x80 is rejected).
+bool IsValidEndpointAddress(uint8_t ep_address) {
+  constexpr uint8_t kReservedMask = static_cast<uint8_t>(
+      ~(uint32_t{fdescriptor::kEndpointDirectionMask} | fdescriptor::kEndpointNumberMask));
+  const uint8_t ep_num = ep_address & fdescriptor::kEndpointNumberMask;
+  return (ep_address & kReservedMask) == 0 && (ep_num != 0 || ep_address == 0);
+}
+
+static_assert(2 * fdescriptor::kEndpointNumberMask < USB_MAX_EPS,
+              "Max GetEndpoint() index must fit in UsbDevice::eps_");
+
 }  // namespace
 
 class UsbWaiterImpl : public UsbWaiterInterface {
@@ -189,15 +202,18 @@ void UsbDevice::StopCallbackDispatcher() {
 }
 
 UsbDevice::Endpoint* UsbDevice::GetEndpoint(uint8_t ep_address) {
+  if (!IsValidEndpointAddress(ep_address)) {
+    return nullptr;
+  }
   uint8_t index = 0;
   if (ep_address > 0) {
-    index = static_cast<uint8_t>(2 * (ep_address & ~fdescriptor::kEndpointDirectionMask));
+    index = static_cast<uint8_t>(2 * (ep_address & fdescriptor::kEndpointNumberMask));
     if ((ep_address & fdescriptor::kEndpointDirectionMask) ==
         fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut)) {
       index--;
     }
   }
-  return index < USB_MAX_EPS ? &eps_[index] : nullptr;
+  return &eps_[index];
 }
 
 bool UsbDevice::UpdateEndpoint(Endpoint* ep, usb_request_t* completed_req) {
@@ -846,7 +862,11 @@ void UsbDevice::UsbRequestQueue(usb_request_t* req,
 
   auto* ep = GetEndpoint(req->header.ep_address);
   if (!ep) {
-    fdf::error("could not find endpoint with address {:#x}", req->header.ep_address);
+    fdf::warn("could not find endpoint with address {:#x}", req->header.ep_address);
+    req->response.status = ZX_ERR_INVALID_ARGS;
+    req->response.actual = 0;
+    QueueCallback(request.take());
+    return;
   }
 
   {
@@ -1379,11 +1399,7 @@ void UsbDevice::UsbProtocolServer::EnableEndpoint(EnableEndpointRequest& request
 
 void UsbDevice::UsbProtocolServer::ResetEndpoint(ResetEndpointRequest& request,
                                                  ResetEndpointCompleter::Sync& completer) {
-  constexpr uint32_t kMask = 0x7FU;
-  constexpr uint32_t kReservedMask = 0x70U;
-  const uint32_t ep_addr = request.ep_address();
-  const uint32_t ep_num = ep_addr & kMask;
-  if ((ep_num == 0 && ep_addr != 0) || ep_num > 15 || (ep_addr & kReservedMask) != 0) {
+  if (!IsValidEndpointAddress(request.ep_address())) {
     completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
     return;
   }
