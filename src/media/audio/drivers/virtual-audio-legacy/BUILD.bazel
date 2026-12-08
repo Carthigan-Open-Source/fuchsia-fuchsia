@@ -1,0 +1,119 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "virtual-audio-legacy_dml",
+    dml = "meta/virtual-audio-legacy.dml",
+    driver_name = "virtual-audio-legacy-driver",
+)
+
+driver_bind_bytecode(
+    name = "virtual-audio-legacy-driver-bind",
+    bind_output = "virtual-audio-legacy-driver.bindbc",
+    dml = ":virtual-audio-legacy_dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "common",
+    srcs = [
+        "virtual-audio-codec.cc",
+        "virtual-audio-dai.cc",
+        "virtual-audio-device.cc",
+        "virtual-audio-legacy.cc",
+        "virtual-audio-stream.cc",
+    ],
+    hdrs = [
+        "virtual-audio-codec.h",
+        "virtual-audio-dai.h",
+        "virtual-audio-device.h",
+        "virtual-audio-driver.h",
+        "virtual-audio-legacy.h",
+        "virtual-audio-stream.h",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+        "//sdk/fidl/fuchsia.virtualaudio:fuchsia.virtualaudio_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//src/media/audio/drivers/lib/audio-driver-proto",
+        "//src/media/audio/drivers/lib/audio-proto-utils",
+        "//src/media/audio/lib/simple-audio-stream",
+        "//zircon/system/ulib/affine",
+        "//zircon/system/ulib/fzl",
+    ],
+    alwayslink = True,
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "virtual-audio-legacy-driver",
+    deps = [":common"],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "virtual-audio-legacy-driver-component",
+    component_name = "virtual-audio-legacy-driver",
+    dml = ":virtual-audio-legacy_dml",
+    visibility = [
+        "//src/media/audio/audio_core:__subpackages__",
+        "//src/media/audio/drivers/tests:__pkg__",
+        "//src/virtualization/tests:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":virtual-audio-legacy-driver",
+        ":virtual-audio-legacy-driver-bind",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "virtual-audio-legacy-test-bin",
+    srcs = ["virtual-audio-dai-test.cc"],
+    deps = [
+        ":common",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/testing/mock-ddk",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_component(
+    name = "virtual-audio-legacy-test-component",
+    binary = ":virtual-audio-legacy-test-bin",
+    component_name = "virtual-audio-legacy-test",
+)
+
+fx_package(
+    name = "virtual-audio-legacy-test-package",
+    package_name = "virtual-audio-legacy-test",
+    test_components = [":virtual-audio-legacy-test-component"],
+)
+
+fx_test(
+    name = "virtual-audio-legacy-test",
+    environments = ["//build/testing/environments:emu_env"],
+    max_log_severity = "INFO",
+    package = ":virtual-audio-legacy-test-package",
+    parallel = 4,
+)
