@@ -50,6 +50,14 @@ zx_status_t fdio_service_connect_by_name(const char* name, ZX_HANDLE_RELEASE zx_
 
 // Opens an object at `path` relative to the root of the namespace for the current process with
 // `flags` asynchronously. `flags` corresponds to `fuchsia.io/Flags`. Always consumes `request`.
+//
+// Passing `flags = 0` on a file or directory opens it with no rights or permissions, so
+// operations requiring rights (such as reading, writing, getting attributes, enumerating,
+// traversing child paths, or connecting to services) will fail. On a service node or symlink,
+// `flags = 0` fails (`ZX_ERR_WRONG_TYPE` or `ZX_ERR_INVALID_ARGS`). Most callers should specify
+// permissions such as `fuchsia.io/PERM_READABLE` or `fuchsia.io/PERM_WRITABLE`, or use
+// `fdio_service_connect` when connecting to a service.
+//
 // See `fdio_ns_open3` for details.
 // TODO(https://fxbug.dev/400787296): Rename this to fdio_open when possible.
 zx_status_t fdio_open3(const char* path, uint64_t flags, ZX_HANDLE_RELEASE zx_handle_t request)
@@ -57,6 +65,13 @@ zx_status_t fdio_open3(const char* path, uint64_t flags, ZX_HANDLE_RELEASE zx_ha
 
 // Opens an object at `path` with `flags` relative to `directory`. `flags` corresponds to
 // `fuchsia.io/Flags`. Always consumes `request`.
+//
+// Passing `flags = 0` on a file or directory opens it with no rights or permissions, so
+// operations requiring rights (such as reading, writing, getting attributes, enumerating,
+// traversing child paths, or connecting to services) will fail. On a service node or symlink,
+// `flags = 0` fails (`ZX_ERR_WRONG_TYPE` or `ZX_ERR_INVALID_ARGS`). Most callers should specify
+// permissions such as `fuchsia.io/PERM_READABLE` or `fuchsia.io/PERM_WRITABLE`, or use
+// `fdio_service_connect_at` when connecting to a service.
 //
 // # Errors
 //
@@ -71,14 +86,16 @@ zx_status_t fdio_open3_at(zx_handle_t directory, const char* path, uint64_t flag
 // Unlike `fdio_open` this function is synchronous, as creating a file descriptor requires waiting
 // for a response indicating the open result.
 //
-// `flags` corresponds to `fuchsia.io/Flags`. See `fdio_open3` for details.
+// `flags` corresponds to `fuchsia.io/Flags`. Passing `flags = 0` opens a file or directory with no
+// rights or permissions, and fails on service nodes and symlinks. See `fdio_open3` for details.
 // TODO(https://fxbug.dev/400787296): Rename this to fdio_open_fd when possible.
 zx_status_t fdio_open3_fd(const char* path, uint64_t flags, int* out_fd) ZX_AVAILABLE_SINCE(16);
 
 // Opens an object at `path` relative to `dir_fd` with `flags` synchronously, and on success, binds
 // that channel to a file descriptor, returned via `out_fd`.
 //
-// `flags` corresponds to `fuchsia.io/Flags`. See `fdio_open3_at` for details.
+// `flags` corresponds to `fuchsia.io/Flags`. Passing `flags = 0` opens a file or directory with no
+// rights or permissions, and fails on service nodes and symlinks. See `fdio_open3_at` for details.
 // TODO(https://fxbug.dev/400787296): Rename this to fdio_open_fd_at when possible.
 zx_status_t fdio_open3_fd_at(int dir_fd, const char* path, uint64_t flags, int* out_fd)
     ZX_AVAILABLE_SINCE(16);

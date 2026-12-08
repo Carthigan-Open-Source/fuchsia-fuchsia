@@ -184,7 +184,12 @@ zx_status_t fdio_ns_open(fdio_ns_t* ns, const char* path, uint32_t flags, zx_han
 //
 // `path` must be absolute.
 //
-// `flags` is a `fuchsia.io/Flags`.
+// `flags` is a `fuchsia.io/Flags`. Passing `flags = 0` on a file or directory opens it with no
+// rights or permissions, so operations requiring rights (such as reading, writing, getting
+// attributes, enumerating, traversing child paths, or connecting to services) will fail. On a
+// service node or symlink, `flags = 0` fails (`ZX_ERR_WRONG_TYPE` or `ZX_ERR_INVALID_ARGS`). Most
+// callers should specify permissions such as `fuchsia.io/PERM_READABLE` or
+// `fuchsia.io/PERM_WRITABLE`, or use `fdio_ns_service_connect` when connecting to a service.
 //
 // `request` must be a channel and it is always consumed by this function.
 //

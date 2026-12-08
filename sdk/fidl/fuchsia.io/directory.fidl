@@ -21,6 +21,19 @@ const DIRECTORY_PROTOCOL_NAME string = "fuchsia.io/Directory";
 ///  * Bits  1-16: Permission flags `PERM_*` (e.g. [`Flags.PERM_READ_BYTES`]).
 ///  * Bits 17-32: POSIX compatibile `O_*` flags (e.g. [`Flags.FILE_TRUNCATE`] or `O_TRUNC`).
 ///  * Bits 33-64: Fuchsia-specific flags.
+///
+/// When opening a file or directory, passing empty `Flags` (`0`) or omitting all `PERM_*` flags
+/// opens the node with no rights or permissions, so operations that require rights (such as
+/// reading, writing, getting attributes, enumerating, traversing child paths, or connecting to
+/// services) will fail. Most callers opening a file or directory should specify permission flags
+/// such as [`PERM_READABLE`] or [`PERM_WRITABLE`].
+///
+/// Passing empty `Flags` fails on other node types:
+///  * Service nodes fail with `ZX_ERR_WRONG_TYPE`. Pass [`Flags.PROTOCOL_SERVICE`] alone to
+///    connect to the service, or [`Flags.PROTOCOL_NODE`] for a limited [`Node`] connection.
+///  * Symlinks fail with `ZX_ERR_INVALID_ARGS`. Pass [`Flags.PERM_GET_ATTRIBUTES`] (or
+///    [`PERM_READABLE`]) to open the symlink, or [`Flags.PROTOCOL_NODE`] for a limited [`Node`]
+///    connection.
 type Flags = flexible bits : uint64 {
     //
     // Permissions
