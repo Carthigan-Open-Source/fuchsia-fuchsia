@@ -90,7 +90,7 @@ class NodeConnection final : public Connection, public fidl::WireServer<fuchsia_
   void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_io::Node>,
                              fidl::UnknownMethodCompleter::Sync&) final {}
 
-  std::optional<fidl::ServerBindingRef<fuchsia_io::Node>> binding_;
+  LockedServerBinding<fuchsia_io::Node> binding_;
 };
 
 }  // namespace fs::internal

@@ -117,20 +117,20 @@ DirectoryConnection::DirectoryConnection(fs::FuchsiaVfs* vfs, fbl::RefPtr<fs::Vn
 }
 
 void DirectoryConnection::BindImpl(zx::channel channel, OnUnbound on_unbound) {
-  ZX_DEBUG_ASSERT(!binding_);
-  binding_.emplace(fidl::BindServer(
-      vfs()->dispatcher(), fidl::ServerEnd<fuchsia_io::Directory>{std::move(channel)}, this,
-      [on_unbound = std::move(on_unbound)](DirectoryConnection* self, fidl::UnbindInfo,
-                                           fidl::ServerEnd<fuchsia_io::Directory>) {
-        [[maybe_unused]] zx::result<> result = self->CloseVnode(self->koid_);
-        on_unbound(self);
-      }));
+  binding_.Bind([&] {
+    return fidl::BindServer(
+        vfs()->dispatcher(), fidl::ServerEnd<fuchsia_io::Directory>{std::move(channel)}, this,
+        [on_unbound = std::move(on_unbound)](DirectoryConnection* self, fidl::UnbindInfo,
+                                             fidl::ServerEnd<fuchsia_io::Directory>) {
+          [[maybe_unused]] zx::result<> result = self->CloseVnode(self->koid_);
+          on_unbound(self);
+        });
+  });
 }
 
 void DirectoryConnection::Unbind() {
   // NOTE: This needs to be thread-safe!
-  if (binding_)
-    binding_->Unbind();
+  binding_.Unbind();
 }
 
 void DirectoryConnection::Clone(CloneRequestView request, CloneCompleter::Sync& completer) {

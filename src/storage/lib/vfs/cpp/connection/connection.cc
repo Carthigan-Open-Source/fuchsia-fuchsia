@@ -40,7 +40,7 @@ static_assert(NAME_MAX == fio::wire::kMaxNameLength,
 namespace fs::internal {
 
 Connection::Connection(FuchsiaVfs* vfs, fbl::RefPtr<Vnode> vnode, fuchsia_io::Rights rights)
-    : vfs_(vfs), vnode_(std::move(vnode)), rights_(rights) {
+    : vfs_(vfs), vnode_(std::move(vnode)), vnode_ptr_(vnode_.get()), rights_(rights) {
   ZX_DEBUG_ASSERT(vfs);
   ZX_DEBUG_ASSERT(vnode_);
 }

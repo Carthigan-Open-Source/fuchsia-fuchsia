@@ -70,7 +70,7 @@ void ManagedVfs::CloseAllConnectionsForVnode(const Vnode& node,
         });  // Must go before |lock|.
     std::lock_guard lock(lock_);
     for (internal::Connection& connection : connections_) {
-      if (connection.vnode().get() == &node) {
+      if (connection.IsForVnode(node)) {
         connection.Unbind();
         closing_connections_.emplace(&connection, closer);
       }

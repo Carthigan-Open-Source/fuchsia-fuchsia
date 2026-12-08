@@ -4,6 +4,7 @@
 
 #include <fidl/fuchsia.io/cpp/common_types.h>
 #include <fidl/fuchsia.io/cpp/markers.h>
+#include <fidl/fuchsia.io/cpp/wire.h>
 #include <fidl/fuchsia.io/cpp/wire_messaging.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
@@ -16,18 +17,21 @@
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include <fbl/ref_ptr.h>
 #include <gtest/gtest.h>
 
 #include "src/storage/lib/background_loop/background_loop.h"
 #include "src/storage/lib/vfs/cpp/managed_vfs.h"
+#include "src/storage/lib/vfs/cpp/pseudo_dir.h"
 #include "src/storage/lib/vfs/cpp/synchronous_vfs.h"
 #include "src/storage/lib/vfs/cpp/vnode.h"
 
@@ -229,6 +233,123 @@ TEST(Teardown, SynchronousTeardown) {
     // Tear down the VFS with no active connections.
     auto vfs = std::make_unique<fs::SynchronousVfs>(loop.dispatcher());
   }
+}
+
+TEST(Teardown, SynchronousVfsServeWithPipelinedCloseAndRequest) {
+  auto file = fbl::MakeRefCounted<FdCountVnode>();
+  auto dir = fbl::MakeRefCounted<fs::PseudoDir>();
+
+  struct Case {
+    fbl::RefPtr<fs::Vnode> vnode;
+    fuchsia_io::Flags flags;
+  };
+  const Case cases[] = {
+      {
+          .vnode = dir,
+          .flags = fuchsia_io::Flags::kProtocolDirectory | fuchsia_io::Flags::kPermGetAttributes,
+      },
+      {
+          .vnode = file,
+          .flags = fuchsia_io::Flags::kProtocolFile | fuchsia_io::Flags::kPermGetAttributes,
+      },
+      {
+          .vnode = dir,
+          .flags = fuchsia_io::Flags::kProtocolNode | fuchsia_io::Flags::kPermGetAttributes,
+      },
+  };
+
+  {
+    storage::BackgroundLoop server_loop;
+    fs::SynchronousVfs vfs(server_loop.dispatcher());
+
+    constexpr int kIterations = 100;
+    for (const auto& test_case : cases) {
+      for (int i = 0; i < kIterations; ++i) {
+        bool close_done = false;
+        bool close_ok = false;
+        bool get_attrs_done = false;
+        bool get_attrs_failed = false;
+
+        async::Loop client_loop(&kAsyncLoopConfigNoAttachToCurrentThread);
+        auto [client_end, server_end] = fidl::Endpoints<fuchsia_io::Node>::Create();
+        fidl::WireClient client(std::move(client_end), client_loop.dispatcher());
+
+        // Write Close() followed by GetAttributes() before Serve() so the dispatcher immediately
+        // wakes and handles Close() concurrently with BindImpl() publishing binding_.
+        client->Close().ThenExactlyOnce([&](fidl::WireUnownedResult<fuchsia_io::Node::Close>& res) {
+          close_ok = res.ok() && res->is_ok();
+          close_done = true;
+        });
+        client->GetAttributes(fuchsia_io::NodeAttributesQuery::kProtocols)
+            .ThenExactlyOnce([&](fidl::WireUnownedResult<fuchsia_io::Node::GetAttributes>& res) {
+              get_attrs_failed = !res.ok();
+              get_attrs_done = true;
+            });
+
+        ASSERT_EQ(vfs.Serve(test_case.vnode, server_end.TakeChannel(), test_case.flags), ZX_OK);
+
+        const zx::time deadline = zx::deadline_after(zx::sec(10));
+        while (!close_done || !get_attrs_done) {
+          ASSERT_EQ(client_loop.Run(deadline, /*once=*/true), ZX_OK);
+        }
+        EXPECT_TRUE(close_ok);
+        EXPECT_TRUE(get_attrs_failed);
+      }
+    }
+  }
+
+  EXPECT_EQ(file->fds(), 0u);
+}
+
+TEST(Teardown, SynchronousVfsCloseAllConnectionsForVnodeConcurrentWithClose) {
+  auto file = fbl::MakeRefCounted<FdCountVnode>();
+  {
+    storage::BackgroundLoop server_loop;
+    fs::SynchronousVfs vfs(server_loop.dispatcher());
+
+    constexpr int kIterations = 100;
+    constexpr int kConnectionsPerIteration = 4;
+    for (int i = 0; i < kIterations; ++i) {
+      std::vector<fidl::ClientEnd<fuchsia_io::Node>> clients;
+      clients.reserve(kConnectionsPerIteration);
+      for (int j = 0; j < kConnectionsPerIteration; ++j) {
+        auto [client_end, server_end] = fidl::Endpoints<fuchsia_io::Node>::Create();
+        ASSERT_EQ(vfs.Serve(file, server_end.TakeChannel(), fuchsia_io::Flags::kProtocolFile),
+                  ZX_OK);
+        clients.push_back(std::move(client_end));
+      }
+
+      libsync::Completion closer_ready;
+      std::atomic<bool> start{false};
+      std::thread closer([&] {
+        closer_ready.Signal();
+        while (!start.load(std::memory_order_acquire)) {
+        }
+        for (auto& client : clients) {
+          // Triggers CloseVnode() on the dispatcher thread concurrently with
+          // CloseAllConnectionsForVnode().
+          (void)fidl::WireCall(client)->Close();
+        }
+      });
+
+      closer_ready.Wait();
+      bool callback_called = false;
+      start.store(true, std::memory_order_release);
+      vfs.CloseAllConnectionsForVnode(*file, [&callback_called] { callback_called = true; });
+      closer.join();
+
+      EXPECT_TRUE(callback_called);
+      for (const auto& client : clients) {
+        zx_signals_t signals = ZX_SIGNAL_NONE;
+        ASSERT_EQ(client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::deadline_after(zx::sec(10)),
+                                            &signals),
+                  ZX_OK);
+        EXPECT_TRUE(signals & ZX_CHANNEL_PEER_CLOSED);
+      }
+    }
+  }
+
+  EXPECT_EQ(file->fds(), 0u);
 }
 
 }  // namespace

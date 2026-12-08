@@ -45,7 +45,7 @@ void SynchronousVfs::CloseAllConnectionsForVnode(const Vnode& node,
   {
     std::lock_guard lock(vfs_lock_);
     for (internal::Connection& connection : connections_) {
-      if (connection.vnode().get() == &node) {
+      if (connection.IsForVnode(node)) {
         connection.Unbind();
       }
     }

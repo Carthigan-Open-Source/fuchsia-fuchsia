@@ -121,7 +121,7 @@ class DirectoryConnection final : public Connection,
 
   void AdvisoryLock(AdvisoryLockRequestView request, AdvisoryLockCompleter::Sync& _completer) final;
 
-  std::optional<fidl::ServerBindingRef<fuchsia_io::Directory>> binding_;
+  LockedServerBinding<fuchsia_io::Directory> binding_;
 
   // Directory cookie for readdir operations.
   fs::VdirCookie dircookie_;

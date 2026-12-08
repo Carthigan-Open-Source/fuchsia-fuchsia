@@ -136,7 +136,7 @@ class FileConnection : public Connection, public fidl::WireServer<fuchsia_io::Fi
   zx_status_t GetBackingMemoryInternal(fuchsia_io::wire::VmoFlags flags, zx::vmo* out_vmo);
 
  private:
-  std::optional<fidl::ServerBindingRef<fuchsia_io::File>> binding_;
+  LockedServerBinding<fuchsia_io::File> binding_;
   const zx_koid_t koid_;
 };
 

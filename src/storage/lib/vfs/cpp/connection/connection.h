@@ -19,8 +19,11 @@
 #include <lib/zx/result.h>
 #include <zircon/assert.h>
 #include <zircon/availability.h>
+#include <zircon/compiler.h>
 #include <zircon/types.h>
 
+#include <atomic>
+#include <mutex>
 #include <optional>
 #include <utility>
 
@@ -77,6 +80,12 @@ class Connection : public fbl::DoublyLinkedListable<Connection*> {
   // Implementations *must* be thread-safe.
   virtual void Unbind() = 0;
 
+  // Returns true if this connection is associated with |node| and has not yet closed the vnode.
+  // Thread-safe.
+  bool IsForVnode(const fs::Vnode& node) const {
+    return vnode_ptr_.load(std::memory_order_acquire) == &node;
+  }
+
   // Invokes |handler| with the Representation event for this connection. |query| specifies which
   // attributes, if any, should be included with the event. Returns the result of |handler| once
   // the given |query| is satisfied.
@@ -90,11 +99,37 @@ class Connection : public fbl::DoublyLinkedListable<Connection*> {
       fit::callback<zx_status_t(fuchsia_io::wire::NodeInfoDeprecated)> handler) const = 0;
 #endif
 
-  const fbl::RefPtr<fs::Vnode>& vnode() const { return vnode_; }
-
   FuchsiaVfs::SharedPtr vfs() const { return vfs_.Upgrade(); }
 
  protected:
+  // Guards |fidl::ServerBindingRef| publication against concurrent |Unbind()| calls from the
+  // dispatcher thread while |fidl::BindServer()| has already armed the initial channel wait.
+  template <typename Protocol>
+  class LockedServerBinding {
+   public:
+    template <typename Fn>
+    void Bind(Fn&& bind_fn) __TA_EXCLUDES(mutex_) {
+      std::scoped_lock lock(mutex_);
+      ZX_DEBUG_ASSERT(!binding_);
+      binding_.emplace(std::forward<Fn>(bind_fn)());
+    }
+
+    void Unbind() __TA_EXCLUDES(mutex_) {
+      std::optional<fidl::ServerBindingRef<Protocol>> binding;
+      {
+        std::scoped_lock lock(mutex_);
+        binding = binding_;
+      }
+      if (binding) {
+        binding->Unbind();
+      }
+    }
+
+   private:
+    std::mutex mutex_;
+    std::optional<fidl::ServerBindingRef<Protocol>> binding_ __TA_GUARDED(mutex_);
+  };
+
   // Create a connection bound to a particular vnode.
   //
   // The VFS will be notified when remote side closes the connection.
@@ -103,6 +138,8 @@ class Connection : public fbl::DoublyLinkedListable<Connection*> {
   // |vnode| is the vnode which will handle I/O requests.
   // |rights| are the resulting rights for this connection.
   Connection(fs::FuchsiaVfs* vfs, fbl::RefPtr<fs::Vnode> vnode, fuchsia_io::Rights rights);
+
+  const fbl::RefPtr<fs::Vnode>& vnode() const { return vnode_; }
 
   const fuchsia_io::Rights& rights() const { return rights_; }
 
@@ -127,6 +164,9 @@ class Connection : public fbl::DoublyLinkedListable<Connection*> {
     if (vnode_) {
       vnode_->DeleteFileLockInConnectionTeardown(file_lock_koid);
       result = zx::make_result(vnode_->Close());
+      // Clear |vnode_ptr_| before releasing |vnode_| so concurrent |IsForVnode()| calls cannot
+      // observe a newly allocated vnode at the same address.
+      vnode_ptr_.store(nullptr, std::memory_order_release);
       vnode_ = nullptr;
     }
     return result;
@@ -137,6 +177,7 @@ class Connection : public fbl::DoublyLinkedListable<Connection*> {
   FuchsiaVfs::WeakPtr vfs_;
 
   fbl::RefPtr<fs::Vnode> vnode_;
+  std::atomic<const fs::Vnode*> vnode_ptr_;
 
   // Rights are hierarchical over Open/Clone. It is never allowed to derive a Connection with more
   // rights than the originating connection.

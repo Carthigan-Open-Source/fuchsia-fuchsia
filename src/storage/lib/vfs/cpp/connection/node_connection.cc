@@ -42,18 +42,18 @@ NodeConnection::NodeConnection(fs::FuchsiaVfs* vfs, fbl::RefPtr<fs::Vnode> vnode
 }
 
 void NodeConnection::BindImpl(zx::channel channel, OnUnbound on_unbound) {
-  ZX_DEBUG_ASSERT(!binding_);
-  binding_.emplace(fidl::BindServer(vfs()->dispatcher(),
-                                    fidl::ServerEnd<fuchsia_io::Node>{std::move(channel)}, this,
-                                    [on_unbound = std::move(on_unbound)](
-                                        NodeConnection* self, fidl::UnbindInfo,
-                                        fidl::ServerEnd<fuchsia_io::Node>) { on_unbound(self); }));
+  binding_.Bind([&] {
+    return fidl::BindServer(vfs()->dispatcher(),
+                            fidl::ServerEnd<fuchsia_io::Node>{std::move(channel)}, this,
+                            [on_unbound = std::move(on_unbound)](
+                                NodeConnection* self, fidl::UnbindInfo,
+                                fidl::ServerEnd<fuchsia_io::Node>) { on_unbound(self); });
+  });
 }
 
 void NodeConnection::Unbind() {
   // NOTE: This needs to be thread-safe!
-  if (binding_)
-    binding_->Unbind();
+  binding_.Unbind();
 }
 
 void NodeConnection::Clone(CloneRequestView request, CloneCompleter::Sync& completer) {
