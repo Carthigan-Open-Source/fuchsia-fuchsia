@@ -1,0 +1,93 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "hidctl-dml",
+    dml = "meta/hidctl.dml",
+    driver_name = "hidctl",
+)
+
+driver_bind_bytecode(
+    name = "hidctl_bind",
+    bind_output = "hidctl.bindbc",
+    dml = ":hidctl-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "hidctl-driver",
+    srcs = [
+        "hidctl.cc",
+        "hidctl.h",
+    ],
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config/fuchsia:enable_zircon_asserts",
+    ],
+    output_name = "hidctl",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.hidbus:fuchsia.hardware.hidbus_cpp",
+        "//sdk/fidl/fuchsia.hardware.hidctl:fuchsia.hardware.hidctl_cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/pretty",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "hidctl",
+    component_name = "hidctl",
+    dml = ":hidctl-dml",
+    visibility = [
+        "//src/ui/input/drivers:__pkg__",
+        "//src/ui/input/tests/hid:__pkg__",
+    ],
+    deps = [
+        ":hidctl-driver",
+        ":hidctl_bind",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "hidctl-test",
+    srcs = [
+        "hidctl.cc",
+        "hidctl.h",
+        "hidctl-test.cc",
+    ],
+    build_flags = ["//build/config:all_source"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.hidbus:fuchsia.hardware.hidbus_cpp",
+        "//sdk/fidl/fuchsia.hardware.hidctl:fuchsia.hardware.hidctl_cpp",
+        "//src/devices/testing/mock-ddk",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/pretty",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "hidctl-test-package",
+    unit_tests = [":hidctl-test"],
+)
