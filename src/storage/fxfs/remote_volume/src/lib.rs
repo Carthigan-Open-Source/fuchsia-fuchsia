@@ -317,13 +317,12 @@ impl RemoteObjectStore {
     /// Acquires a read lock on `object_id` in this store, blocking the calling thread until the
     /// lock is acquired.
     ///
-    /// Panics if called from within `futures::executor::block_on`, and will deadlock if the lock
-    /// is held by another task on the same single-threaded executor.
-    #[track_caller]
+    /// Will deadlock if the lock is held by another task on the same single-threaded executor.
+    #[cfg_attr(debug_assertions, track_caller)]
     pub(crate) fn read_lock(&self, object_id: u64) -> ReadGuard<'_> {
         self.filesystem
             .lock_manager()
-            .blocking_read_lock(lock_keys![LockKey::object(self.store_object_id, object_id)])
+            .read_lock_sync(lock_keys![LockKey::object(self.store_object_id, object_id)])
     }
 
     /// Looks up an extended attribute on `handle`, assuming the caller already holds a read lock on
@@ -3098,7 +3097,7 @@ mod tests {
         let store_id = volume.store.store_object_id();
         let lock_manager = volume.store.filesystem.lock_manager();
         let write_guard =
-            lock_manager.blocking_write_lock(lock_keys![LockKey::object(store_id, object_id)]);
+            lock_manager.write_lock_sync(lock_keys![LockKey::object(store_id, object_id)]);
         let (started_tx, started_rx) = channel();
         let (done_tx, done_rx) = channel();
         scope(|scope| {
@@ -3173,10 +3172,9 @@ mod tests {
 
         // Once the cursor is at the end, `readdir` returns `Ok(None)` without taking the read lock.
         {
-            let _write_guard =
-                volume.store.filesystem.lock_manager().blocking_write_lock(lock_keys![
-                    LockKey::object(volume.store.store_object_id(), test_volume.subdir_object_id()),
-                ]);
+            let _write_guard = volume.store.filesystem.lock_manager().write_lock_sync(lock_keys![
+                LockKey::object(volume.store.store_object_id(), test_volume.subdir_object_id()),
+            ]);
             assert_eq!(dir_iter.readdir(|_, _, _| ControlFlow::Break(())), Ok(None));
         }
 
@@ -3318,7 +3316,7 @@ mod tests {
         let mut all = Vec::new();
         let result = dir.readdir(|ino, entry_type, name| {
             let _write_guard =
-                lock_manager.blocking_write_lock(lock_keys![LockKey::object(store_id, dir_id)]);
+                lock_manager.write_lock_sync(lock_keys![LockKey::object(store_id, dir_id)]);
             all.push((ino, entry_type, name.to_vec()));
             ControlFlow::<()>::Continue(())
         });
@@ -3349,7 +3347,7 @@ mod tests {
 
         // All read operations share read locks without blocking while read locks are held on the
         // same objects.
-        let _read_guard = lock_manager.blocking_read_lock(lock_keys![
+        let _read_guard = lock_manager.read_lock_sync(lock_keys![
             LockKey::object(store_id, test_volume.root_directory_object_id()),
             LockKey::object(store_id, test_volume.subdir_object_id()),
             LockKey::object(store_id, test_volume.file_object_id()),

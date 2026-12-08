@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 use crate::checksum::Checksum;
+#[cfg(debug_assertions)]
+use crate::debug_assert_not_too_long::{self, ASSERT_NOT_TOO_LONG_TIMEOUT};
 use crate::errors::FxfsError;
 use crate::filesystem::Filesystem;
 use crate::log::*;
@@ -21,7 +23,7 @@ use async_trait::async_trait;
 use either::{Either, Left, Right};
 use event_listener::Event;
 use fprint::TypeFingerprint;
-use fuchsia_sync::Mutex;
+use fuchsia_sync::{Condvar, Mutex, MutexGuard};
 use futures::future::poll_fn;
 use futures::pin_mut;
 use rustc_hash::FxHashMap as HashMap;
@@ -34,10 +36,15 @@ use std::collections::{BTreeSet, btree_set};
 use std::iter::Peekable;
 use std::marker::PhantomPinned;
 use std::ops::{Deref, DerefMut, Range};
+#[cfg(debug_assertions)]
+use std::panic::Location;
+use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::task::{Poll, Waker};
-use std::{fmt, mem};
+#[cfg(any(debug_assertions, test))]
+use std::time::{Duration, Instant};
+use std::{fmt, mem, slice};
 
 /// How metadata and allocator reservations should be handled for a transaction.
 ///
@@ -756,6 +763,14 @@ impl LockKeys {
         match self {
             Self::Vec(vec) => vec.dedup(),
             _ => {}
+        }
+    }
+
+    fn as_slice(&self) -> &[LockKey] {
+        match self {
+            Self::None => &[],
+            Self::Inline(key) => slice::from_ref(key),
+            Self::Vec(vec) => vec.as_slice(),
         }
     }
 
@@ -1631,6 +1646,11 @@ impl<T> From<T> for BorrowedOrOwned<'_, T> {
 /// +-------------------------+-----------------+----------------+------------------+
 /// | Can acquire write_lock? | false           | false          | false            |
 /// +-------------------------+-----------------+----------------+------------------+
+///
+/// The `*_sync` methods provide synchronous equivalents that block the calling thread without
+/// requiring an active async executor.  Callers must not invoke them when a conflicting lock is
+/// held by another task on the same single-threaded executor (blocking the thread would prevent
+/// that task from running and releasing the lock).
 #[derive(Default)]
 pub struct LockManager {
     locks: Mutex<Locks>,
@@ -1693,6 +1713,83 @@ impl Locks {
             }
         }
     }
+
+    // Attempts to acquire `key` in `target_state` immediately.  Returns `None` if acquired, or
+    // `Some(entry)` if the caller must enqueue a `LockWaiter` on the entry.
+    fn try_lock(&mut self, key: LockKey, target_state: LockState) -> Option<&mut LockEntry> {
+        match self.keys.entry(key) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(LockEntry {
+                    read_count: if target_state == LockState::ReadLock { 1 } else { 0 },
+                    state: target_state,
+                    head: ptr::null(),
+                    tail: ptr::null(),
+                });
+                None
+            }
+            Entry::Occupied(occupied) => {
+                let entry = occupied.into_mut();
+
+                // SAFETY: We hold `LockManager::locks`.
+                if unsafe { entry.is_allowed(target_state, entry.head.is_null()) } {
+                    if target_state == LockState::ReadLock {
+                        entry.read_count += 1;
+                    } else {
+                        entry.state = target_state;
+                    }
+                    None
+                } else {
+                    Some(entry)
+                }
+            }
+        }
+    }
+
+    // Attempts to upgrade `key` from `Locked` to `WriteLock` immediately (or returns `None` if
+    // already `WriteLock`).  Returns `Some(entry)` if active readers remain and the caller must
+    // enqueue an upgrade `LockWaiter` at the head of the entry.
+    fn try_upgrade(&mut self, key: LockKey) -> Option<&mut LockEntry> {
+        let entry = self.keys.get_mut(&key).unwrap();
+
+        // Callers may invoke `Transaction::commit_prepare` explicitly before committing (e.g. to
+        // upgrade locks and verify invariants after disk I/O has finished).  Skipping keys already
+        // in `LockState::WriteLock` makes `commit_prepare` idempotent when called again during
+        // `commit_transaction`.
+        if entry.state == LockState::WriteLock {
+            return None;
+        }
+        assert_eq!(entry.state, LockState::Locked);
+
+        if entry.read_count == 0 {
+            entry.state = LockState::WriteLock;
+            None
+        } else {
+            Some(entry)
+        }
+    }
+
+    // Cleans up a `LockWaiter` that was cancelled or aborted before returning the lock to its
+    // caller.
+    //
+    // # Safety
+    //
+    // `waiter` must have been enqueued on its entry and not yet cleaned up.
+    unsafe fn cleanup_waiter(&mut self, waiter: &LockWaiter) {
+        // SAFETY: We hold `LockManager::locks`.
+        unsafe {
+            if (*waiter.state.get()).is_acquired() {
+                // We acquired the lock, but didn't actually run, so we must drop the lock.
+                if waiter.is_upgrade {
+                    self.keys.get_mut(&waiter.key).unwrap().downgrade_lock();
+                } else {
+                    self.drop_lock(waiter.key, waiter.target_state);
+                }
+            } else {
+                // We haven't acquired the lock yet, so remove ourself from the waiter list.
+                self.keys.get_mut(&waiter.key).unwrap().remove_waiter(waiter);
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1704,31 +1801,31 @@ struct LockEntry {
     // The state of the lock (see below).
     state: LockState,
 
-    // A doubly-linked list of wakers that should be woken when they have been granted the lock.
-    // New wakers are usually chained on to tail, with the exception being the case where a lock in
-    // state Locked is to be upgraded to WriteLock, but can't because there are readers.  It might
-    // be possible to use intrusive-collections in the future.
-    head: *const LockWaker,
-    tail: *const LockWaker,
+    // A doubly-linked list of waiters that should be woken when they have been granted the lock.
+    // New waiters are usually chained on to tail, with the exception being the case where a lock
+    // in state Locked is to be upgraded to WriteLock, but can't because there are readers.  It
+    // might be possible to use intrusive-collections in the future.
+    head: *const LockWaiter,
+    tail: *const LockWaiter,
 }
 
 unsafe impl Send for LockEntry {}
 
-// Represents a node in the waker list.  It is only safe to access the members wrapped by UnsafeCell
-// when LockManager's `locks` member is locked.
-struct LockWaker {
+// Represents a node in the waiter list.  It is only safe to access the members wrapped by
+// UnsafeCell when LockManager's `locks` member is locked.
+struct LockWaiter {
     // The next and previous pointers in the doubly-linked list.
-    next: UnsafeCell<*const LockWaker>,
-    prev: UnsafeCell<*const LockWaker>,
+    next: UnsafeCell<*const LockWaiter>,
+    prev: UnsafeCell<*const LockWaiter>,
 
-    // Holds the lock key for this waker.  This is required so that we can find the associated
+    // Holds the lock key for this waiter.  This is required so that we can find the associated
     // `LockEntry`.
     key: LockKey,
 
-    // The underlying waker that should be used to wake the task.
-    waker: UnsafeCell<WakerState>,
+    // The state of this waiter and how to wake it once the lock is acquired.
+    state: UnsafeCell<WaiterState>,
 
-    // The target state for this waker.
+    // The target state for this waiter.
     target_state: LockState,
 
     // True if this is an upgrade.
@@ -1738,64 +1835,201 @@ struct LockWaker {
     _pin: PhantomPinned,
 }
 
-enum WakerState {
-    // This is the initial state before the waker has been first polled.
+enum WaiterState {
+    // This is the initial state before an async waiter has been first polled.
     Pending,
 
-    // Once polled, this contains the actual waker.
-    Registered(Waker),
+    // Once polled, this contains the async task's `Waker`.
+    Async(Waker),
 
-    // The waker has been woken and has been granted the lock.
-    Woken,
+    // A synchronous waiter blocked on a stack-local `Condvar`.  The pointer remains valid until
+    // the waiter observes `WaiterState::Acquired` (or unlinks itself via `cleanup_waiter`) while
+    // holding `LockManager::locks`.
+    Sync(NonNull<Condvar>),
+
+    // The lock has been granted to this waiter (and the task/thread has been woken).
+    Acquired,
 }
 
-impl WakerState {
-    fn is_woken(&self) -> bool {
-        matches!(self, WakerState::Woken)
+impl WaiterState {
+    fn is_acquired(&self) -> bool {
+        matches!(self, WaiterState::Acquired)
     }
 }
 
-unsafe impl Send for LockWaker {}
-unsafe impl Sync for LockWaker {}
+unsafe impl Send for LockWaiter {}
+unsafe impl Sync for LockWaiter {}
 
-impl LockWaker {
-    // Waits for the waker to be woken.
-    async fn wait(&self, manager: &LockManager) {
+impl LockWaiter {
+    fn new_lock(key: LockKey, target_state: LockState, state: WaiterState) -> Self {
+        Self {
+            next: UnsafeCell::new(ptr::null()),
+            prev: UnsafeCell::new(ptr::null()),
+            key,
+            state: UnsafeCell::new(state),
+            target_state,
+            is_upgrade: false,
+            _pin: PhantomPinned,
+        }
+    }
+
+    fn new_upgrade(key: LockKey, state: WaiterState) -> Self {
+        Self {
+            next: UnsafeCell::new(ptr::null()),
+            prev: UnsafeCell::new(ptr::null()),
+            key,
+            state: UnsafeCell::new(state),
+            target_state: LockState::WriteLock,
+            is_upgrade: true,
+            _pin: PhantomPinned,
+        }
+    }
+
+    // Waits asynchronously until the lock is acquired.
+    //
+    // # Safety
+    //
+    // `self` must be enqueued on `manager` and not yet cleaned up.
+    async unsafe fn wait(&self, manager: &LockManager) {
         // We must guard against the future being dropped.
-        let waker_guard = scopeguard::guard((), |_| {
+        let waiter_guard = scopeguard::guard((), |_| {
             let mut locks = manager.locks.lock();
-            // SAFETY: We've acquired the lock.
-            unsafe {
-                if (*self.waker.get()).is_woken() {
-                    // We were woken, but didn't actually run, so we must drop the lock.
-                    if self.is_upgrade {
-                        locks.keys.get_mut(&self.key).unwrap().downgrade_lock();
-                    } else {
-                        locks.drop_lock(self.key, self.target_state);
-                    }
-                } else {
-                    // We haven't been woken but we've been dropped so we must remove ourself from
-                    // the waker list.
-                    locks.keys.get_mut(&self.key).unwrap().remove_waker(self);
-                }
-            }
+
+            // SAFETY: We've acquired `manager.locks`, and the caller guarantees `self` is
+            // enqueued on `manager`.
+            unsafe { locks.cleanup_waiter(self) };
         });
 
         poll_fn(|cx| {
             let _locks = manager.locks.lock();
-            // SAFETY: We've acquired the lock.
+
+            // SAFETY: We've acquired `manager.locks`.
             unsafe {
-                if (*self.waker.get()).is_woken() {
+                if (*self.state.get()).is_acquired() {
                     Poll::Ready(())
                 } else {
-                    *self.waker.get() = WakerState::Registered(cx.waker().clone());
+                    *self.state.get() = WaiterState::Async(cx.waker().clone());
                     Poll::Pending
                 }
             }
         })
         .await;
 
-        ScopeGuard::into_inner(waker_guard);
+        ScopeGuard::into_inner(waiter_guard);
+    }
+
+    // Enqueues a synchronous waiter on `locks` for `key` and drives `step` until acquired.
+    fn enqueue_and_wait_sync_loop(
+        locks: &mut MutexGuard<'_, Locks>,
+        key: LockKey,
+        target_state: LockState,
+        is_upgrade: bool,
+        mut step: impl FnMut(&mut MutexGuard<'_, Locks>, &Condvar),
+    ) {
+        let condvar = Condvar::new();
+        let waiter_state = WaiterState::Sync(NonNull::from(&condvar));
+        let waiter = if is_upgrade {
+            LockWaiter::new_upgrade(key, waiter_state)
+        } else {
+            LockWaiter::new_lock(key, target_state, waiter_state)
+        };
+        let entry = locks.keys.get_mut(&key).unwrap();
+
+        // SAFETY: `locks` is held, `waiter` is newly created, and both `waiter` and `condvar`
+        // remain pinned on this stack frame until either `WaiterState::Acquired` is observed under
+        // `locks` or the `ScopeGuard` below removes `waiter` on unwind.
+        unsafe {
+            if is_upgrade {
+                entry.enqueue_head(&waiter);
+            } else {
+                entry.enqueue_tail(&waiter);
+            }
+        }
+
+        // Guard against unwinds (e.g. host timeout panic or `on_timeout` panic).
+        // `MutexGuard::unlocked` re-acquires the mutex even on unwind, so `locks` is guaranteed
+        // held when this drop closure runs.
+        let mut locks = scopeguard::guard(locks, |locks| {
+            // SAFETY: `locks` is held and `waiter` was enqueued above.
+            unsafe { locks.cleanup_waiter(&waiter) };
+        });
+
+        // SAFETY: We hold `locks`.
+        while unsafe { !(*waiter.state.get()).is_acquired() } {
+            step(*locks, &condvar);
+        }
+
+        ScopeGuard::into_inner(locks);
+    }
+
+    // Enqueues a synchronous waiter on `locks` and waits until acquired, calling `on_timeout`
+    // (with `locks` unlocked) whenever `timeout` elapses without acquiring the lock.
+    #[cfg(any(debug_assertions, test))]
+    fn enqueue_and_wait_sync_with_timeout(
+        locks: &mut MutexGuard<'_, Locks>,
+        key: LockKey,
+        target_state: LockState,
+        is_upgrade: bool,
+        timeout: Duration,
+        on_timeout: &mut impl FnMut(),
+    ) {
+        let mut deadline: Option<Instant> = None;
+        let mut timed_out = false;
+        Self::enqueue_and_wait_sync_loop(locks, key, target_state, is_upgrade, |locks, condvar| {
+            if timed_out {
+                MutexGuard::unlocked(locks, &mut *on_timeout);
+                timed_out = false;
+                deadline = None;
+                return;
+            }
+            let remaining = match deadline {
+                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                None => {
+                    if timeout.is_zero() {
+                        MutexGuard::unlocked(locks, &mut *on_timeout);
+                        return;
+                    }
+                    deadline = Some(Instant::now() + timeout);
+                    timeout
+                }
+            };
+            if remaining.is_zero() {
+                MutexGuard::unlocked(locks, &mut *on_timeout);
+                deadline = None;
+            } else if condvar.wait_for(locks, remaining).timed_out() {
+                // Defer `on_timeout` to the next loop iteration so `is_acquired()` is re-checked
+                // first in case the lock was granted while timing out.
+                timed_out = true;
+            }
+        });
+    }
+
+    // Enqueues a synchronous waiter and blocks until acquired.  Outlined as cold so the
+    // uncontended fast path keeps a minimal stack frame.
+    #[cold]
+    #[inline(never)]
+    fn enqueue_and_wait_sync(
+        locks: &mut MutexGuard<'_, Locks>,
+        key: LockKey,
+        target_state: LockState,
+        is_upgrade: bool,
+        #[cfg(debug_assertions)] location: &Location<'_>,
+    ) {
+        #[cfg(debug_assertions)]
+        Self::enqueue_and_wait_sync_with_timeout(
+            locks,
+            key,
+            target_state,
+            is_upgrade,
+            ASSERT_NOT_TOO_LONG_TIMEOUT,
+            &mut || {
+                debug_assert_not_too_long::on_timeout(location, "LockManager sync lock timed out");
+            },
+        );
+        #[cfg(not(debug_assertions))]
+        Self::enqueue_and_wait_sync_loop(locks, key, target_state, is_upgrade, |locks, condvar| {
+            condvar.wait(locks);
+        });
     }
 }
 
@@ -1822,14 +2056,27 @@ impl LockManager {
         )
     }
 
-    // `state` indicates the kind of lock required.  ReadLock means acquire a read lock.  Locked
-    // means lock other writers, but still allow readers.  WriteLock means acquire a write lock.
+    /// Synchronous equivalent of [`LockManager::txn_lock`] that blocks the calling thread until
+    /// the transaction locks are acquired.  See [`LockManager`] for executor caveats.
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn txn_lock_sync<'a>(&'a self, lock_keys: LockKeys) -> TransactionLocks<'a> {
+        TransactionLocks(WriteGuard {
+            manager: self.into(),
+            lock_keys: self.lock_sync(lock_keys, LockState::Locked),
+        })
+    }
+
+    // `target_state` indicates the kind of lock required.  ReadLock means acquire a read lock.
+    // Locked means lock other writers, but still allow readers.  WriteLock means acquire a write
+    // lock.
     async fn lock<'a>(
         &'a self,
         mut lock_keys: LockKeys,
         target_state: LockState,
     ) -> Either<ReadGuard<'a>, WriteGuard<'a>> {
-        let mut guard = match &target_state {
+        lock_keys.sort_unstable();
+        lock_keys.dedup();
+        let mut guard = match target_state {
             LockState::ReadLock => Left(ReadGuard {
                 manager: self.into(),
                 lock_keys: LockKeys::with_capacity(lock_keys.len()),
@@ -1843,73 +2090,88 @@ impl LockManager {
             Left(g) => &mut g.lock_keys,
             Right(g) => &mut g.lock_keys,
         };
-        lock_keys.sort_unstable();
-        lock_keys.dedup();
         for lock in lock_keys.iter() {
-            let lock_waker = None;
-            pin_mut!(lock_waker);
+            let lock_waiter = None;
+            pin_mut!(lock_waiter);
             {
                 let mut locks = self.locks.lock();
-                match locks.keys.entry(*lock) {
-                    Entry::Vacant(vacant) => {
-                        vacant.insert(LockEntry {
-                            read_count: if let LockState::ReadLock = target_state {
-                                guard_keys.push(*lock);
-                                1
-                            } else {
-                                guard_keys.push(*lock);
-                                0
-                            },
-                            state: target_state,
-                            head: std::ptr::null(),
-                            tail: std::ptr::null(),
-                        });
+                if let Some(entry) = locks.try_lock(*lock, target_state) {
+                    // Initialise a waiter and push it on the tail of the list.
+                    // SAFETY: `lock_waiter` isn't used prior to this point.
+                    unsafe {
+                        *lock_waiter.as_mut().get_unchecked_mut() =
+                            Some(LockWaiter::new_lock(*lock, target_state, WaiterState::Pending));
                     }
-                    Entry::Occupied(mut occupied) => {
-                        let entry = occupied.get_mut();
-                        // SAFETY: We've acquired the lock.
-                        if unsafe { entry.is_allowed(target_state, entry.head.is_null()) } {
-                            if let LockState::ReadLock = target_state {
-                                entry.read_count += 1;
-                                guard_keys.push(*lock);
-                            } else {
-                                entry.state = target_state;
-                                guard_keys.push(*lock);
-                            }
-                        } else {
-                            // Initialise a waker and push it on the tail of the list.
-                            // SAFETY: `lock_waker` isn't used prior to this point.
-                            unsafe {
-                                *lock_waker.as_mut().get_unchecked_mut() = Some(LockWaker {
-                                    next: UnsafeCell::new(std::ptr::null()),
-                                    prev: UnsafeCell::new(entry.tail),
-                                    key: *lock,
-                                    waker: UnsafeCell::new(WakerState::Pending),
-                                    target_state: target_state,
-                                    is_upgrade: false,
-                                    _pin: PhantomPinned,
-                                });
-                            }
-                            let waker = (*lock_waker).as_ref().unwrap();
-                            if entry.tail.is_null() {
-                                entry.head = waker;
-                            } else {
-                                // SAFETY: We've acquired the lock.
-                                unsafe {
-                                    *(*entry.tail).next.get() = waker;
-                                }
-                            }
-                            entry.tail = waker;
-                        }
-                    }
+                    let waiter = (*lock_waiter).as_ref().unwrap();
+
+                    // SAFETY: `self.locks` is held, `lock_waiter` is newly created, and it stays
+                    // pinned until `waiter.wait(self)` completes or cleans it up on drop.
+                    unsafe { entry.enqueue_tail(waiter) };
                 }
             }
-            if let Some(waker) = &*lock_waker {
-                waker.wait(self).await;
-                guard_keys.push(*lock);
+            if let Some(waiter) = &*lock_waiter {
+                // SAFETY: `waiter` was enqueued on `self` above and has not been cleaned up.
+                unsafe { waiter.wait(self).await };
             }
+            guard_keys.push(*lock);
         }
         guard
+    }
+
+    // Synchronously acquires `lock_keys` in `target_state` (sorted and deduplicated) and returns
+    // the acquired keys.  For any contended key, invokes `on_contend`, which must block until
+    // `key` has been granted in `target_state` (returning with `locks` held) or unwind.  If
+    // `on_contend` unwinds, any keys already acquired are automatically released.
+    fn lock_sync_with(
+        &self,
+        mut lock_keys: LockKeys,
+        target_state: LockState,
+        mut on_contend: impl FnMut(&mut MutexGuard<'_, Locks>, LockKey),
+    ) -> LockKeys {
+        if lock_keys.len() == 0 {
+            return lock_keys;
+        }
+        lock_keys.sort_unstable();
+        lock_keys.dedup();
+
+        // Reuse `lock_keys` in place (avoiding a second `Vec` allocation) while guarding against
+        // unwinds so any keys already acquired before a panic are released.  Declare `acquired`
+        // *before* `locks` so `locks` drops first on unwind before the guard re-acquires
+        // `self.locks`.
+        let mut acquired = scopeguard::guard((lock_keys, 0usize), |(mut lock_keys, count)| {
+            lock_keys.truncate(count);
+            let mut locks = self.locks.lock();
+            match target_state {
+                LockState::ReadLock => locks.drop_read_locks(lock_keys),
+                LockState::Locked | LockState::WriteLock => locks.drop_write_locks(lock_keys),
+            }
+        });
+        let mut locks = self.locks.lock();
+        let count = acquired.0.len();
+        for i in 0..count {
+            let lock = acquired.0.as_slice()[i];
+            if locks.try_lock(lock, target_state).is_some() {
+                on_contend(&mut locks, lock);
+            }
+            acquired.1 += 1;
+        }
+        ScopeGuard::into_inner(acquired).0
+    }
+
+    #[cfg_attr(debug_assertions, track_caller)]
+    fn lock_sync(&self, lock_keys: LockKeys, target_state: LockState) -> LockKeys {
+        #[cfg(debug_assertions)]
+        let location = Location::caller();
+        self.lock_sync_with(lock_keys, target_state, |locks, key| {
+            LockWaiter::enqueue_and_wait_sync(
+                locks,
+                key,
+                target_state,
+                false,
+                #[cfg(debug_assertions)]
+                location,
+            );
+        })
     }
 
     /// This should be called by the filesystem's drop_transaction implementation.
@@ -1923,53 +2185,60 @@ impl LockManager {
         self.commit_prepare_keys(&transaction.txn_locks).await;
     }
 
+    /// Synchronous equivalent of [`LockManager::commit_prepare`] that blocks the calling thread
+    /// until all readers on the transaction's locks have finished.  See [`LockManager`] for
+    /// executor caveats.
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn commit_prepare_sync(&self, transaction: &Transaction<'_>) {
+        self.commit_prepare_keys_sync(&transaction.txn_locks);
+    }
+
     async fn commit_prepare_keys(&self, lock_keys: &LockKeys) {
         for lock in lock_keys.iter() {
-            let lock_waker = None;
-            pin_mut!(lock_waker);
+            let lock_waiter = None;
+            pin_mut!(lock_waiter);
             {
                 let mut locks = self.locks.lock();
-                let entry = locks.keys.get_mut(lock).unwrap();
-                // Callers may invoke `Transaction::commit_prepare` explicitly before committing
-                // (e.g. to upgrade locks and verify invariants after disk I/O has finished).
-                // Skipping keys already in `LockState::WriteLock` makes `commit_prepare`
-                // idempotent when called again during `commit_transaction`.
-                if entry.state == LockState::WriteLock {
-                    continue;
-                }
-                assert_eq!(entry.state, LockState::Locked);
-
-                if entry.read_count == 0 {
-                    entry.state = LockState::WriteLock;
-                } else {
-                    // Initialise a waker and push it on the head of the list.
-                    // SAFETY: `lock_waker` isn't used prior to this point.
+                if let Some(entry) = locks.try_upgrade(*lock) {
+                    // Initialise a waiter and push it on the head of the list.
+                    // SAFETY: `lock_waiter` isn't used prior to this point.
                     unsafe {
-                        *lock_waker.as_mut().get_unchecked_mut() = Some(LockWaker {
-                            next: UnsafeCell::new(entry.head),
-                            prev: UnsafeCell::new(std::ptr::null()),
-                            key: *lock,
-                            waker: UnsafeCell::new(WakerState::Pending),
-                            target_state: LockState::WriteLock,
-                            is_upgrade: true,
-                            _pin: PhantomPinned,
-                        });
+                        *lock_waiter.as_mut().get_unchecked_mut() =
+                            Some(LockWaiter::new_upgrade(*lock, WaiterState::Pending));
                     }
-                    let waker = (*lock_waker).as_ref().unwrap();
-                    if entry.head.is_null() {
-                        entry.tail = (*lock_waker).as_ref().unwrap();
-                    } else {
-                        // SAFETY: We've acquired the lock.
-                        unsafe {
-                            *(*entry.head).prev.get() = waker;
-                        }
-                    }
-                    entry.head = waker;
+                    let waiter = (*lock_waiter).as_ref().unwrap();
+
+                    // SAFETY: `self.locks` is held, `lock_waiter` is newly created, and it stays
+                    // pinned until `waiter.wait(self)` completes or cleans it up on drop.
+                    unsafe { entry.enqueue_head(waiter) };
                 }
             }
 
-            if let Some(waker) = &*lock_waker {
-                waker.wait(self).await;
+            if let Some(waiter) = &*lock_waiter {
+                // SAFETY: `waiter` was enqueued on `self` above and has not been cleaned up.
+                unsafe { waiter.wait(self).await };
+            }
+        }
+    }
+
+    #[cfg_attr(debug_assertions, track_caller)]
+    fn commit_prepare_keys_sync(&self, lock_keys: &LockKeys) {
+        if lock_keys.len() == 0 {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        let location = Location::caller();
+        let mut locks = self.locks.lock();
+        for lock in lock_keys.iter() {
+            if locks.try_upgrade(*lock).is_some() {
+                LockWaiter::enqueue_and_wait_sync(
+                    &mut locks,
+                    *lock,
+                    LockState::WriteLock,
+                    true,
+                    #[cfg(debug_assertions)]
+                    location,
+                );
             }
         }
     }
@@ -1990,31 +2259,23 @@ impl LockManager {
     }
 
     /// Synchronous equivalent of [`LockManager::read_lock`] that blocks the calling thread until
-    /// the read lock is acquired.
-    ///
-    /// Does not require an active `fuchsia_async` executor. Callers must not invoke this from
-    /// within `futures::executor::block_on` (which will panic), or when the lock is held by
-    /// another task on the same single-threaded executor (which would deadlock because blocking
-    /// the thread prevents that task from running and releasing the lock).
-    #[track_caller]
-    pub fn blocking_read_lock<'a>(&'a self, lock_keys: LockKeys) -> ReadGuard<'a> {
-        debug_assert_not_too_long_blocking!(self.lock(lock_keys, LockState::ReadLock))
-            .left()
-            .unwrap()
+    /// the read lock is acquired.  See [`LockManager`] for executor caveats.
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn read_lock_sync<'a>(&'a self, lock_keys: LockKeys) -> ReadGuard<'a> {
+        ReadGuard {
+            manager: self.into(),
+            lock_keys: self.lock_sync(lock_keys, LockState::ReadLock),
+        }
     }
 
     /// Synchronous equivalent of [`LockManager::write_lock`] that blocks the calling thread until
-    /// the write lock is acquired.
-    ///
-    /// Does not require an active `fuchsia_async` executor. Callers must not invoke this from
-    /// within `futures::executor::block_on` (which will panic), or when the lock is held by
-    /// another task on the same single-threaded executor (which would deadlock because blocking
-    /// the thread prevents that task from running and releasing the lock).
-    #[track_caller]
-    pub fn blocking_write_lock<'a>(&'a self, lock_keys: LockKeys) -> WriteGuard<'a> {
-        debug_assert_not_too_long_blocking!(self.lock(lock_keys, LockState::WriteLock))
-            .right()
-            .unwrap()
+    /// the write lock is acquired.  See [`LockManager`] for executor caveats.
+    #[cfg_attr(debug_assertions, track_caller)]
+    pub fn write_lock_sync<'a>(&'a self, lock_keys: LockKeys) -> WriteGuard<'a> {
+        WriteGuard {
+            manager: self.into(),
+            lock_keys: self.lock_sync(lock_keys, LockState::WriteLock),
+        }
     }
 
     /// Downgrades locks from the WriteLock state to Locked state.  This will panic if the locks are
@@ -2026,27 +2287,77 @@ impl LockManager {
 
 // These unsafe functions require that `locks` in LockManager is locked.
 impl LockEntry {
+    // Pushes `waiter` onto the tail of this entry's waiter list.
+    //
+    // # Safety
+    //
+    // - `LockManager::locks` must be held.
+    // - `waiter` must not already be enqueued on any entry.
+    // - `waiter` must remain pinned at its current memory address until it has acquired the lock
+    //   (observed `WaiterState::Acquired` under `LockManager::locks`) or been removed via
+    //   `Locks::cleanup_waiter`.
+    // - If `waiter.state` is `WaiterState::Sync(condvar)`, the pointed-to `Condvar` must remain
+    //   alive and valid for shared access for the same duration.
+    unsafe fn enqueue_tail(&mut self, waiter: &LockWaiter) {
+        // SAFETY: The caller holds `LockManager::locks` and upholds the pinning invariant.
+        unsafe {
+            *waiter.prev.get() = self.tail;
+            *waiter.next.get() = ptr::null();
+            if self.tail.is_null() {
+                self.head = waiter;
+            } else {
+                *(*self.tail).next.get() = waiter;
+            }
+            self.tail = waiter;
+        }
+    }
+
+    // Pushes `waiter` onto the head of this entry's waiter list (used for upgrades).
+    //
+    // # Safety
+    //
+    // - `LockManager::locks` must be held.
+    // - `waiter` must not already be enqueued on any entry.
+    // - `waiter` must remain pinned at its current memory address until it has acquired the lock
+    //   (observed `WaiterState::Acquired` under `LockManager::locks`) or been removed via
+    //   `Locks::cleanup_waiter`.
+    // - If `waiter.state` is `WaiterState::Sync(condvar)`, the pointed-to `Condvar` must remain
+    //   alive and valid for shared access for the same duration.
+    unsafe fn enqueue_head(&mut self, waiter: &LockWaiter) {
+        // SAFETY: The caller holds `LockManager::locks` and upholds the pinning invariant.
+        unsafe {
+            *waiter.next.get() = self.head;
+            *waiter.prev.get() = ptr::null();
+            if self.head.is_null() {
+                self.tail = waiter;
+            } else {
+                *(*self.head).prev.get() = waiter;
+            }
+            self.head = waiter;
+        }
+    }
+
     unsafe fn wake(&mut self) {
         // If the lock's state is WriteLock, or there's nothing waiting, return early.
         if self.head.is_null() || self.state == LockState::WriteLock {
             return;
         }
 
-        let waker = unsafe { &*self.head };
+        let waiter = unsafe { &*self.head };
 
-        if waker.is_upgrade {
+        if waiter.is_upgrade {
             if self.read_count > 0 {
                 return;
             }
-        } else if !unsafe { self.is_allowed(waker.target_state, true) } {
+        } else if !unsafe { self.is_allowed(waiter.target_state, true) } {
             return;
         }
 
         unsafe { self.pop_and_wake() };
 
-        // If the waker was a write lock, we can't wake any more up, but otherwise, we can keep
+        // If the waiter was a write lock, we can't wake any more up, but otherwise, we can keep
         // waking up readers.
-        if waker.target_state == LockState::WriteLock {
+        if waiter.target_state == LockState::WriteLock {
             return;
         }
 
@@ -2056,28 +2367,33 @@ impl LockEntry {
     }
 
     unsafe fn pop_and_wake(&mut self) {
-        let waker = unsafe { &*self.head };
+        let waiter = unsafe { &*self.head };
 
-        // Pop the waker.
-        self.head = unsafe { *waker.next.get() };
+        // Pop the waiter.
+        self.head = unsafe { *waiter.next.get() };
         if self.head.is_null() {
-            self.tail = std::ptr::null()
+            self.tail = ptr::null()
         } else {
-            unsafe { *(*self.head).prev.get() = std::ptr::null() };
+            unsafe { *(*self.head).prev.get() = ptr::null() };
         }
 
         // Adjust our state accordingly.
-        if waker.target_state == LockState::ReadLock {
+        if waiter.target_state == LockState::ReadLock {
             self.read_count += 1;
         } else {
-            self.state = waker.target_state;
+            self.state = waiter.target_state;
         }
 
-        // Now wake the task.
-        if let WakerState::Registered(waker) =
-            std::mem::replace(unsafe { &mut *waker.waker.get() }, WakerState::Woken)
-        {
-            waker.wake();
+        // Now wake the task or thread.
+        match mem::replace(unsafe { &mut *waiter.state.get() }, WaiterState::Acquired) {
+            WaiterState::Async(waker) => waker.wake(),
+            WaiterState::Sync(condvar) => {
+                // SAFETY: Sync waiters keep `condvar` alive on their stack until they observe
+                // `WaiterState::Acquired` under `LockManager::locks`, which we currently hold.
+                unsafe { condvar.as_ref().notify_one() };
+            }
+            WaiterState::Pending => {}
+            WaiterState::Acquired => unreachable!(),
         }
     }
 
@@ -2085,18 +2401,18 @@ impl LockEntry {
         self.state == LockState::ReadLock && self.read_count == 0
     }
 
-    unsafe fn remove_waker(&mut self, waker: &LockWaker) {
+    unsafe fn remove_waiter(&mut self, waiter: &LockWaiter) {
         unsafe {
-            let is_first = (*waker.prev.get()).is_null();
+            let is_first = (*waiter.prev.get()).is_null();
             if is_first {
-                self.head = *waker.next.get();
+                self.head = *waiter.next.get();
             } else {
-                *(**waker.prev.get()).next.get() = *waker.next.get();
+                *(**waiter.prev.get()).next.get() = *waiter.next.get();
             }
-            if (*waker.next.get()).is_null() {
-                self.tail = *waker.prev.get();
+            if (*waiter.next.get()).is_null() {
+                self.tail = *waiter.prev.get();
             } else {
-                *(**waker.next.get()).prev.get() = *waker.prev.get();
+                *(**waiter.next.get()).prev.get() = *waiter.prev.get();
             }
             if is_first {
                 // We must call wake in case we erased a pending write lock and readers can now
@@ -2107,8 +2423,8 @@ impl LockEntry {
     }
 
     // Returns whether or not a lock with given `target_state` can proceed.  `is_head` should be
-    // true if this is something at the head of the waker list (or the waker list is empty) and
-    // false if there are other items on the waker list that are prior.
+    // true if this is something at the head of the waiter list (or the waiter list is empty) and
+    // false if there are other items on the waiter list that are prior.
     unsafe fn is_allowed(&self, target_state: LockState, is_head: bool) -> bool {
         match self.state {
             LockState::ReadLock => {
@@ -2227,9 +2543,9 @@ impl<'a> From<&'a LockManager> for LockManagerRef<'a> {
 mod tests {
     use super::{
         AssocObj, AssociatedObject, AttributeId, LockKey, LockKeys, LockManager, LockState,
-        Mutation, ObjectItem, ObjectManager, ObjectMutationIterator, ObjectStoreMutation, Options,
-        ReservationOptions, Transaction, TransactionConcurrencyLimiter, TransactionSink,
-        TxnMutation, WakerState,
+        LockWaiter, Mutation, ObjectItem, ObjectManager, ObjectMutationIterator,
+        ObjectStoreMutation, Options, ReservationOptions, Transaction,
+        TransactionConcurrencyLimiter, TransactionSink, TxnMutation, WaiterState,
     };
     use crate::filesystem::FxFilesystem;
     use crate::object_store::allocator::{Reservation, ReservationOwner};
@@ -2246,10 +2562,13 @@ mod tests {
     use futures::stream::FuturesUnordered;
     use futures::{StreamExt, join, pin_mut};
     use std::collections::BTreeSet;
+    #[cfg(panic = "unwind")]
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, mpsc};
     use std::task::Poll;
-    use std::time::Duration;
+    use std::thread;
+    use std::time::{Duration, Instant};
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
 
@@ -2572,93 +2891,759 @@ mod tests {
         assert!(futures::poll!(read2).is_ready());
     }
 
-    #[test]
-    fn test_blocking_locks_uncontended_and_shared_reads() {
-        let manager = LockManager::default();
-        let keys = lock_keys![LockKey::object(1, 2)];
+    fn count_waiters(manager: &LockManager, key: LockKey) -> usize {
+        let locks = manager.locks.lock();
+        let Some(entry) = locks.keys.get(&key) else {
+            return 0;
+        };
+        let mut count = 0;
+        let mut cursor = entry.head;
+        while !cursor.is_null() {
+            count += 1;
 
-        {
-            let _write = manager.blocking_write_lock(keys.clone());
+            // SAFETY: We hold `manager.locks`, which guards the waiter list.
+            cursor = unsafe { *(*cursor).next.get() };
         }
-
-        let _read1 = manager.blocking_read_lock(keys.clone());
-        let _read2 = manager.blocking_read_lock(keys.clone());
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let _read3 = manager.blocking_read_lock(keys.clone());
-            });
-        });
+        count
     }
 
-    fn wait_for_registered_waiter(
+    fn wait_for_waiters(
         manager: &LockManager,
         key: LockKey,
-        acquired_rx: &mpsc::Receiver<()>,
+        expected: usize,
+        unexpected_rxs: &[&mpsc::Receiver<()>],
     ) {
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            assert_eq!(
-                acquired_rx.try_recv(),
-                Err(mpsc::TryRecvError::Empty),
-                "lock acquired while conflicting lock was held",
-            );
-            {
-                let locks = manager.locks.lock();
-                if let Some(entry) = locks.keys.get(&key) {
-                    // SAFETY: We hold `manager.locks`, which guards `LockWaker::waker`.
-                    if !entry.head.is_null()
-                        && unsafe {
-                            matches!(*(*entry.head).waker.get(), WakerState::Registered(_))
-                        }
-                    {
-                        break;
-                    }
-                }
+            for rx in unexpected_rxs {
+                assert_eq!(
+                    rx.try_recv(),
+                    Err(mpsc::TryRecvError::Empty),
+                    "lock acquired while conflicting lock was held",
+                );
             }
-            std::thread::yield_now();
+            if count_waiters(manager, key) >= expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {expected} waiters on {key:?}",
+            );
+            thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(
-            acquired_rx.try_recv(),
-            Err(mpsc::TryRecvError::Empty),
-            "lock acquired while conflicting lock was held",
-        );
+    }
+
+    fn assert_locks_empty(manager: &LockManager) {
+        assert!(manager.locks.lock().keys.is_empty());
     }
 
     #[test]
-    fn test_blocking_read_lock_blocks_on_write_lock() {
+    fn test_sync_locks_uncontended_and_shared_reads() {
+        let manager = LockManager::default();
+
+        // Empty key sets should succeed without inserting entries.
+        {
+            let _read = manager.read_lock_sync(lock_keys![]);
+            let _write = manager.write_lock_sync(lock_keys![]);
+            let _txn = manager.txn_lock_sync(lock_keys![]);
+            assert_locks_empty(&manager);
+        }
+
+        // Non-adjacent duplicate keys exercise sorting before deduplication.
+        let keys = lock_keys![LockKey::object(1, 3), LockKey::object(1, 2), LockKey::object(1, 3)];
+
+        {
+            let _write = manager.write_lock_sync(keys.clone());
+        }
+        assert_locks_empty(&manager);
+
+        {
+            let _read1 = manager.read_lock_sync(keys.clone());
+            let _read2 = manager.read_lock_sync(keys.clone());
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _read3 = manager.read_lock_sync(keys.clone());
+                });
+            });
+        }
+        assert_locks_empty(&manager);
+    }
+
+    #[test]
+    fn test_read_lock_sync_blocks_on_write_lock() {
         let manager = LockManager::default();
         let key = LockKey::object(1, 2);
         let keys = lock_keys![key];
-        let write_guard = manager.blocking_write_lock(keys.clone());
+        let write_guard = manager.write_lock_sync(keys.clone());
         let (acquired_tx, acquired_rx) = mpsc::channel();
 
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             scope.spawn(|| {
-                let _read_guard = manager.blocking_read_lock(keys.clone());
+                let _read_guard = manager.read_lock_sync(keys.clone());
                 acquired_tx.send(()).unwrap();
             });
-            wait_for_registered_waiter(&manager, key, &acquired_rx);
+            wait_for_waiters(&manager, key, 1, &[&acquired_rx]);
             drop(write_guard);
             acquired_rx.recv().unwrap();
         });
+        assert_locks_empty(&manager);
     }
 
     #[test]
-    fn test_blocking_write_lock_blocks_on_read_lock() {
+    fn test_write_lock_sync_blocks_on_read_lock() {
         let manager = LockManager::default();
         let key = LockKey::object(1, 2);
         let keys = lock_keys![key];
-        let read_guard = manager.blocking_read_lock(keys.clone());
+        let read1 = manager.read_lock_sync(keys.clone());
+        let read2 = manager.read_lock_sync(keys.clone());
         let (acquired_tx, acquired_rx) = mpsc::channel();
 
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             scope.spawn(|| {
-                let _write_guard = manager.blocking_write_lock(keys.clone());
+                let _write_guard = manager.write_lock_sync(keys.clone());
                 acquired_tx.send(()).unwrap();
             });
-            wait_for_registered_waiter(&manager, key, &acquired_rx);
-            drop(read_guard);
+            wait_for_waiters(&manager, key, 1, &[&acquired_rx]);
+
+            // Dropping only one of two readers must keep the write lock blocked.
+            drop(read1);
+            {
+                let locks = manager.locks.lock();
+                let entry = locks.keys.get(&key).unwrap();
+                assert_eq!(entry.state, LockState::ReadLock);
+                assert_eq!(entry.read_count, 1);
+                assert!(!entry.head.is_null());
+            }
+
+            drop(read2);
             acquired_rx.recv().unwrap();
         });
+        assert_locks_empty(&manager);
+    }
+
+    #[test]
+    fn test_sync_contention_matrix() {
+        let manager = LockManager::default();
+        let key = LockKey::object(1, 3);
+        let keys = lock_keys![key];
+
+        // A transaction lock can be acquired immediately while a read lock is held.
+        let read1 = manager.read_lock_sync(keys.clone());
+        let txn1 = manager.txn_lock_sync(keys.clone());
+        drop(read1);
+
+        let (txn2_tx, txn2_rx) = mpsc::channel();
+        let (txn2_drop_tx, txn2_drop_rx) = mpsc::channel();
+        let (write_tx, write_rx) = mpsc::channel();
+
+        let manager_ref = &manager;
+        let keys_ref = &keys;
+
+        thread::scope(|scope| {
+            // A second transaction lock must block behind `txn1`.
+            scope.spawn(move || {
+                let _txn2 = manager_ref.txn_lock_sync(keys_ref.clone());
+                txn2_tx.send(()).unwrap();
+                txn2_drop_rx.recv().unwrap();
+            });
+            wait_for_waiters(&manager, key, 1, &[&txn2_rx]);
+
+            // A write lock must also block behind `txn1` and `txn2`.
+            scope.spawn(|| {
+                let _write = manager.write_lock_sync(keys.clone());
+                write_tx.send(()).unwrap();
+            });
+            wait_for_waiters(&manager, key, 2, &[&txn2_rx, &write_rx]);
+
+            // Re-entrant reads are still allowed while `txn1` is held even with conflicting
+            // non-upgrade waiters queued.
+            {
+                let _reentrant_read = manager.read_lock_sync(keys.clone());
+            }
+
+            // Dropping `txn1` wakes `txn2` while keeping `write` blocked.
+            drop(txn1);
+            txn2_rx.recv().unwrap();
+            {
+                let locks = manager.locks.lock();
+                let entry = locks.keys.get(&key).unwrap();
+                assert_eq!(entry.state, LockState::Locked);
+                assert!(!entry.head.is_null());
+            }
+
+            // Dropping `txn2` wakes `write`.
+            txn2_drop_tx.send(()).unwrap();
+            write_rx.recv().unwrap();
+        });
+        assert_locks_empty(&manager);
+
+        // Write lock blocks both another write lock and a transaction lock.
+        let write1 = manager.write_lock_sync(keys.clone());
+        let (write2_tx, write2_rx) = mpsc::channel();
+        let (write2_drop_tx, write2_drop_rx) = mpsc::channel();
+        let (txn_after_tx, txn_after_rx) = mpsc::channel();
+
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let _write2 = manager_ref.write_lock_sync(keys_ref.clone());
+                write2_tx.send(()).unwrap();
+                write2_drop_rx.recv().unwrap();
+            });
+            wait_for_waiters(&manager, key, 1, &[&write2_rx]);
+
+            scope.spawn(|| {
+                let _txn = manager.txn_lock_sync(keys.clone());
+                txn_after_tx.send(()).unwrap();
+            });
+            wait_for_waiters(&manager, key, 2, &[&write2_rx, &txn_after_rx]);
+
+            drop(write1);
+            write2_rx.recv().unwrap();
+            assert_eq!(count_waiters(&manager, key), 1);
+
+            write2_drop_tx.send(()).unwrap();
+            txn_after_rx.recv().unwrap();
+        });
+        assert_locks_empty(&manager);
+    }
+
+    #[test]
+    fn test_multi_key_lock_sync_contends_on_second_key() {
+        let manager = LockManager::default();
+        let key1 = LockKey::object(1, 1);
+        let key2 = LockKey::object(1, 2);
+        let write_guard = manager.write_lock_sync(lock_keys![key2]);
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let _read_guard = manager.read_lock_sync(lock_keys![key2, key1]);
+                acquired_tx.send(()).unwrap();
+            });
+            wait_for_waiters(&manager, key2, 1, &[&acquired_rx]);
+
+            // Because keys are sorted before locking, `key1` must already be acquired while
+            // blocked on `key2`.
+            {
+                let locks = manager.locks.lock();
+                let entry = locks.keys.get(&key1).unwrap();
+                assert_eq!(entry.state, LockState::ReadLock);
+                assert_eq!(entry.read_count, 1);
+            }
+
+            drop(write_guard);
+            acquired_rx.recv().unwrap();
+        });
+        assert_locks_empty(&manager);
+
+        // Inverted key order across concurrent threads must not deadlock.
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..50 {
+                    let _guard = manager.write_lock_sync(lock_keys![key1, key2]);
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..50 {
+                    let _guard = manager.write_lock_sync(lock_keys![key2, key1]);
+                }
+            });
+        });
+        assert_locks_empty(&manager);
+    }
+
+    #[test]
+    fn test_txn_lock_sync_commit_prepare_and_downgrade() {
+        let manager = LockManager::default();
+        let key = LockKey::object(1, 1);
+        let keys = lock_keys![key];
+        let txn_guard = manager.txn_lock_sync(keys.clone());
+
+        // Readers are allowed while a transaction lock is held.
+        let read1 = manager.read_lock_sync(keys.clone());
+        let (upgraded_tx, upgraded_rx) = mpsc::channel();
+        let (read2_tx, read2_rx) = mpsc::channel();
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                manager.commit_prepare_keys_sync(&keys);
+                upgraded_tx.send(()).unwrap();
+            });
+            wait_for_waiters(&manager, key, 1, &[&upgraded_rx]);
+
+            // A second reader queued behind the pending upgrade must also block.
+            scope.spawn(|| {
+                let _read2 = manager.read_lock_sync(keys.clone());
+                read2_tx.send(()).unwrap();
+            });
+            wait_for_waiters(&manager, key, 2, &[&upgraded_rx, &read2_rx]);
+
+            // Dropping the first reader lets the upgrade finish, while `read2` stays blocked.
+            drop(read1);
+            upgraded_rx.recv().unwrap();
+            {
+                let locks = manager.locks.lock();
+                let entry = locks.keys.get(&key).unwrap();
+                assert_eq!(entry.state, LockState::WriteLock);
+                assert_eq!(entry.read_count, 0);
+                assert!(!entry.head.is_null());
+            }
+
+            // `commit_prepare_keys_sync` is idempotent once upgraded.
+            manager.commit_prepare_keys_sync(&keys);
+
+            // Downgrading unblocks `read2`.
+            manager.downgrade_locks(&keys);
+            read2_rx.recv().unwrap();
+        });
+
+        drop(txn_guard);
+        assert_locks_empty(&manager);
+    }
+
+    #[fuchsia::test]
+    async fn test_commit_prepare_sync() {
+        let sink = Arc::new(MockSink::default());
+
+        // Empty-key transaction commit_prepare should be a no-op.
+        let empty_txn =
+            sink.clone().new_transaction(lock_keys![], Options::default()).await.unwrap();
+        sink.lock_manager().commit_prepare_sync(&empty_txn);
+        drop(empty_txn);
+        assert_locks_empty(sink.lock_manager());
+
+        // Multi-key transaction: `key1` upgrades immediately while `key2` contends on a reader.
+        let key1 = LockKey::object(1, 1);
+        let key2 = LockKey::object(1, 2);
+        let txn =
+            sink.clone().new_transaction(lock_keys![key2, key1], Options::default()).await.unwrap();
+        let read2 = sink.lock_manager().read_lock_sync(lock_keys![key2]);
+        let (upgraded_tx, upgraded_rx) = mpsc::channel();
+
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                sink.lock_manager().commit_prepare_sync(&txn);
+                upgraded_tx.send(()).unwrap();
+            });
+            wait_for_waiters(sink.lock_manager(), key2, 1, &[&upgraded_rx]);
+
+            {
+                let locks = sink.lock_manager().locks.lock();
+                assert_eq!(locks.keys.get(&key1).unwrap().state, LockState::WriteLock);
+                assert_eq!(locks.keys.get(&key2).unwrap().state, LockState::Locked);
+            }
+
+            drop(read2);
+            upgraded_rx.recv().unwrap();
+        });
+
+        // Calling `commit_prepare_sync` again once upgraded must be idempotent.
+        sink.lock_manager().commit_prepare_sync(&txn);
+        {
+            let locks = sink.lock_manager().locks.lock();
+            assert_eq!(locks.keys.get(&key1).unwrap().state, LockState::WriteLock);
+            assert_eq!(locks.keys.get(&key2).unwrap().state, LockState::WriteLock);
+        }
+
+        drop(txn);
+        assert_locks_empty(sink.lock_manager());
+    }
+
+    #[fuchsia::test]
+    async fn test_sync_and_async_locks_interop() {
+        let manager = Arc::new(LockManager::default());
+        let key = LockKey::object(1, 5);
+        let keys = lock_keys![key];
+
+        // Async write lock blocks a sync read lock, then wakes it on drop.
+        let async_write = manager.write_lock(keys.clone()).await;
+        let (acquired_tx, acquired_rx) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let _sync_read = manager.read_lock_sync(keys.clone());
+                acquired_tx.send(()).unwrap();
+            });
+            wait_for_waiters(&manager, key, 1, &[&acquired_rx]);
+            drop(async_write);
+            acquired_rx.recv().unwrap();
+        });
+        assert_locks_empty(&manager);
+
+        // Sync write lock blocks an async read lock, then wakes it on drop.
+        let sync_write = manager.write_lock_sync(keys.clone());
+        let mut async_read = FuturesUnordered::new();
+        async_read.push(manager.read_lock(keys.clone()));
+        assert!(futures::poll!(async_read.next()).is_pending());
+        drop(sync_write);
+        assert!(futures::poll!(async_read.next()).is_ready());
+        assert_locks_empty(&manager);
+
+        // Mixed FIFO queue: [SyncRead1, AsyncRead1, SyncRead2, SyncWrite, AsyncRead2].
+        // Dropping the initial write lock wakes all leading readers together while keeping
+        // `SyncWrite` and the trailing `AsyncRead2` blocked.
+        let initial_write = manager.write_lock_sync(keys.clone());
+        let (r1_tx, r1_rx) = mpsc::channel();
+        let (r1_drop_tx, r1_drop_rx) = mpsc::channel();
+        let (r2_tx, r2_rx) = mpsc::channel();
+        let (r2_drop_tx, r2_drop_rx) = mpsc::channel();
+        let (w_tx, w_rx) = mpsc::channel();
+        let (w_drop_tx, w_drop_rx) = mpsc::channel();
+
+        let r1_thread = {
+            let manager = manager.clone();
+            let keys = keys.clone();
+            thread::spawn(move || {
+                let _r1 = manager.read_lock_sync(keys);
+                r1_tx.send(()).unwrap();
+                r1_drop_rx.recv().unwrap();
+            })
+        };
+        wait_for_waiters(&manager, key, 1, &[&r1_rx]);
+
+        let mut async_read1 = FuturesUnordered::new();
+        async_read1.push(manager.read_lock(keys.clone()));
+        assert!(futures::poll!(async_read1.next()).is_pending());
+        assert_eq!(count_waiters(&manager, key), 2);
+
+        let r2_thread = {
+            let manager = manager.clone();
+            let keys = keys.clone();
+            thread::spawn(move || {
+                let _r2 = manager.read_lock_sync(keys);
+                r2_tx.send(()).unwrap();
+                r2_drop_rx.recv().unwrap();
+            })
+        };
+        wait_for_waiters(&manager, key, 3, &[&r1_rx, &r2_rx]);
+
+        let w_thread = {
+            let manager = manager.clone();
+            let keys = keys.clone();
+            thread::spawn(move || {
+                let _w = manager.write_lock_sync(keys);
+                w_tx.send(()).unwrap();
+                w_drop_rx.recv().unwrap();
+            })
+        };
+        wait_for_waiters(&manager, key, 4, &[&r1_rx, &r2_rx, &w_rx]);
+
+        let mut async_read2 = FuturesUnordered::new();
+        async_read2.push(manager.read_lock(keys.clone()));
+        assert!(futures::poll!(async_read2.next()).is_pending());
+        assert_eq!(count_waiters(&manager, key), 5);
+
+        // Drop initial write: all 3 leading readers wake; `SyncWrite` and `AsyncRead2` wait.
+        drop(initial_write);
+        r1_rx.recv().unwrap();
+        r2_rx.recv().unwrap();
+        let async_read1_guard = match futures::poll!(async_read1.next()) {
+            Poll::Ready(Some(guard)) => guard,
+            _ => panic!("expected leading async reader to wake"),
+        };
+        assert!(futures::poll!(async_read2.next()).is_pending());
+        {
+            let locks = manager.locks.lock();
+            let entry = locks.keys.get(&key).unwrap();
+            assert_eq!(entry.state, LockState::ReadLock);
+            assert_eq!(entry.read_count, 3);
+        }
+        assert_eq!(count_waiters(&manager, key), 2);
+
+        // Drop all 3 readers: `SyncWrite` wakes while `AsyncRead2` remains blocked.
+        r1_drop_tx.send(()).unwrap();
+        r2_drop_tx.send(()).unwrap();
+        drop(async_read1_guard);
+        r1_thread.join().unwrap();
+        r2_thread.join().unwrap();
+        w_rx.recv().unwrap();
+        assert!(futures::poll!(async_read2.next()).is_pending());
+        assert_eq!(count_waiters(&manager, key), 1);
+
+        // Drop `SyncWrite`: trailing `AsyncRead2` wakes.
+        w_drop_tx.send(()).unwrap();
+        w_thread.join().unwrap();
+        assert!(futures::poll!(async_read2.next()).is_ready());
+        assert_locks_empty(&manager);
+
+        // Cancelling a queued async writer ahead of a sync reader must wake the sync reader while
+        // the initial read lock is still held.
+        let read1 = manager.read_lock_sync(keys.clone());
+        let (sync_read_tx, sync_read_rx) = mpsc::channel();
+        let mut async_write = FuturesUnordered::new();
+        async_write.push(manager.write_lock(keys.clone()));
+        assert!(futures::poll!(async_write.next()).is_pending());
+
+        let sync_read_thread = {
+            let manager = manager.clone();
+            let keys = keys.clone();
+            thread::spawn(move || {
+                let _sync_read = manager.read_lock_sync(keys);
+                sync_read_tx.send(()).unwrap();
+            })
+        };
+        wait_for_waiters(&manager, key, 2, &[&sync_read_rx]);
+
+        drop(async_write);
+        sync_read_rx.recv().unwrap();
+        sync_read_thread.join().unwrap();
+        drop(read1);
+        assert_locks_empty(&manager);
+    }
+
+    #[test]
+    fn test_wait_sync_with_timeout_fires_repeatedly_and_continues() {
+        let manager = LockManager::default();
+        let key = LockKey::object(1, 7);
+        let keys = lock_keys![key];
+        let write_guard = manager.write_lock_sync(keys);
+        let (timed_out_tx, timed_out_rx) = mpsc::channel();
+
+        let timeouts = thread::scope(|scope| {
+            scope.spawn(move || {
+                timed_out_rx.recv().unwrap();
+                drop(write_guard);
+            });
+
+            let mut locks = manager.locks.lock();
+            let mut timeouts = 0u32;
+            LockWaiter::enqueue_and_wait_sync_with_timeout(
+                &mut locks,
+                key,
+                LockState::ReadLock,
+                false,
+                Duration::from_millis(10),
+                &mut || {
+                    // `manager.locks` must not be held by this thread while `on_timeout` runs.
+                    // Before signaling the dropper thread, no other thread touches `manager.locks`.
+                    if timeouts < 2 {
+                        assert!(manager.locks.try_lock().is_some());
+                    } else {
+                        let _guard = manager.locks.lock();
+                    }
+                    timeouts += 1;
+                    if timeouts == 2 {
+                        let _ = timed_out_tx.send(());
+                    }
+                },
+            );
+            locks.drop_lock(key, LockState::ReadLock);
+            timeouts
+        });
+
+        assert!(timeouts >= 2);
+        assert_locks_empty(&manager);
+    }
+
+    #[test]
+    fn test_wait_sync_with_timeout_ignores_spurious_wakeup() {
+        let manager = LockManager::default();
+        let key = LockKey::object(1, 11);
+        let keys = lock_keys![key];
+        let write_guard = manager.write_lock_sync(keys);
+        let mut timeouts = 0u32;
+
+        let manager_ref = &manager;
+
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                wait_for_waiters(manager_ref, key, 1, &[]);
+
+                // Send a spurious condvar notification without marking the waiter as acquired.
+                {
+                    let locks = manager_ref.locks.lock();
+                    let entry = locks.keys.get(&key).unwrap();
+
+                    // SAFETY: We hold `manager.locks` and verified a waiter is at `entry.head`.
+                    match unsafe { &*(*entry.head).state.get() } {
+                        WaiterState::Sync(condvar) => unsafe { condvar.as_ref().notify_one() },
+                        _ => panic!("expected sync waiter"),
+                    }
+                }
+
+                // Wait briefly, then release the lock well before the 5s timeout.
+                thread::sleep(Duration::from_millis(20));
+                drop(write_guard);
+            });
+
+            let mut locks = manager.locks.lock();
+            LockWaiter::enqueue_and_wait_sync_with_timeout(
+                &mut locks,
+                key,
+                LockState::ReadLock,
+                false,
+                Duration::from_secs(5),
+                &mut || {
+                    timeouts += 1;
+                },
+            );
+            locks.drop_lock(key, LockState::ReadLock);
+        });
+
+        assert_eq!(timeouts, 0);
+        assert_locks_empty(&manager);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn test_wait_sync_with_timeout_unwind_cleans_up_unacquired_waiters() {
+        let manager = LockManager::default();
+        let key = LockKey::object(1, 8);
+        let keys = lock_keys![key];
+
+        // 1. Unacquired write waiter unwinds -> `remove_waiter` must unblock a queued reader while
+        // `read1` is still held.
+        let read1 = manager.read_lock_sync(keys.clone());
+        let (read2_tx, read2_rx) = mpsc::channel();
+
+        thread::scope(|scope| {
+            let unwind = catch_unwind(AssertUnwindSafe(|| {
+                let mut locks = manager.locks.lock();
+                LockWaiter::enqueue_and_wait_sync_with_timeout(
+                    &mut locks,
+                    key,
+                    LockState::WriteLock,
+                    false,
+                    Duration::ZERO,
+                    &mut || {
+                        // Spawn `read2` while our write waiter is enqueued and `locks` is unlocked,
+                        // wait deterministically for it to queue behind us, then panic.
+                        scope.spawn(|| {
+                            let _read2 = manager.read_lock_sync(keys.clone());
+                            read2_tx.send(()).unwrap();
+                        });
+                        wait_for_waiters(&manager, key, 2, &[&read2_rx]);
+                        panic!("simulated unacquired write timeout panic");
+                    },
+                );
+            }));
+            assert!(unwind.is_err());
+
+            read2_rx.recv().unwrap();
+        });
+        drop(read1);
+        assert_locks_empty(&manager);
+
+        // 2. Unacquired upgrade waiter unwinds -> `remove_waiter` must unblock a queued reader
+        // while `txn_guard` and `read1` are still held.
+        let txn_guard = manager.txn_lock_sync(keys.clone());
+        let read1 = manager.read_lock_sync(keys.clone());
+        let (read2_tx, read2_rx) = mpsc::channel();
+
+        thread::scope(|scope| {
+            let unwind = catch_unwind(AssertUnwindSafe(|| {
+                let mut locks = manager.locks.lock();
+                LockWaiter::enqueue_and_wait_sync_with_timeout(
+                    &mut locks,
+                    key,
+                    LockState::WriteLock,
+                    true,
+                    Duration::ZERO,
+                    &mut || {
+                        scope.spawn(|| {
+                            let _read2 = manager.read_lock_sync(keys.clone());
+                            read2_tx.send(()).unwrap();
+                        });
+                        wait_for_waiters(&manager, key, 2, &[&read2_rx]);
+                        panic!("simulated unacquired upgrade timeout panic");
+                    },
+                );
+            }));
+            assert!(unwind.is_err());
+
+            read2_rx.recv().unwrap();
+        });
+        drop(read1);
+        drop(txn_guard);
+        assert_locks_empty(&manager);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn test_wait_sync_with_timeout_unwind_cleans_up_acquired_waiters() {
+        let manager = LockManager::default();
+        let key = LockKey::object(1, 9);
+        let keys = lock_keys![key];
+
+        // 1. Acquired normal lock unwinds -> `cleanup_waiter` must drop the already-granted lock.
+        let mut write_guard = Some(manager.write_lock_sync(keys.clone()));
+        let unwind = catch_unwind(AssertUnwindSafe(|| {
+            let mut locks = manager.locks.lock();
+            LockWaiter::enqueue_and_wait_sync_with_timeout(
+                &mut locks,
+                key,
+                LockState::ReadLock,
+                false,
+                Duration::ZERO,
+                &mut || {
+                    // Dropping `write_guard` grants the lock to our waiter
+                    // (`WaiterState::Acquired`) right before we panic.
+                    drop(write_guard.take());
+                    panic!("simulated panic after lock was granted");
+                },
+            );
+        }));
+        assert!(unwind.is_err());
+        assert_locks_empty(&manager);
+        drop(manager.write_lock_sync(keys.clone()));
+
+        // 2. Acquired upgrade unwinds -> `cleanup_waiter` must downgrade back to `Locked`.
+        let txn_guard = manager.txn_lock_sync(keys.clone());
+        let mut read1 = Some(manager.read_lock_sync(keys.clone()));
+        let unwind = catch_unwind(AssertUnwindSafe(|| {
+            let mut locks = manager.locks.lock();
+            LockWaiter::enqueue_and_wait_sync_with_timeout(
+                &mut locks,
+                key,
+                LockState::WriteLock,
+                true,
+                Duration::ZERO,
+                &mut || {
+                    // Dropping `read1` completes the upgrade (`WaiterState::Acquired`,
+                    // `WriteLock`) right before we panic.
+                    drop(read1.take());
+                    panic!("simulated panic after upgrade was granted");
+                },
+            );
+        }));
+        assert!(unwind.is_err());
+
+        // The lock must have been downgraded back to `Locked`, allowing new readers immediately.
+        {
+            let locks = manager.locks.lock();
+            assert_eq!(locks.keys.get(&key).unwrap().state, LockState::Locked);
+        }
+        drop(manager.read_lock_sync(keys));
+        drop(txn_guard);
+        assert_locks_empty(&manager);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn test_lock_sync_multi_key_unwind_releases_acquired_keys() {
+        let manager = LockManager::default();
+        let key1 = LockKey::object(1, 10);
+        let key2 = LockKey::object(1, 12);
+        let write_guard = manager.write_lock_sync(lock_keys![key2]);
+
+        let unwind = catch_unwind(AssertUnwindSafe(|| {
+            manager.lock_sync_with(lock_keys![key2, key1], LockState::ReadLock, |locks, key| {
+                assert_eq!(key, key2);
+                LockWaiter::enqueue_and_wait_sync_with_timeout(
+                    locks,
+                    key,
+                    LockState::ReadLock,
+                    false,
+                    Duration::ZERO,
+                    &mut || panic!("simulated timeout panic on second key"),
+                );
+            });
+        }));
+        assert!(unwind.is_err());
+
+        // `key1` was acquired before contending on `key2` and must have been released on unwind.
+        drop(manager.write_lock_sync(lock_keys![key1]));
+        drop(write_guard);
+        assert_locks_empty(&manager);
     }
 
     static LOCK_KEY_1: LockKey = LockKey::flush(1);

@@ -6,16 +6,12 @@
 use crate::log::warn;
 #[cfg(any(all(debug_assertions, target_os = "fuchsia", not(doc)), test))]
 use fuchsia_sync::Mutex;
-#[cfg(any(all(debug_assertions, target_os = "fuchsia", not(doc)), test))]
+#[cfg(any(debug_assertions, test))]
 use std::panic::Location;
 #[cfg(any(debug_assertions, test))]
-use std::sync::Arc;
-#[cfg(any(debug_assertions, test))]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(any(debug_assertions, test))]
-use std::task::{Context, Poll, Wake, Waker};
-#[cfg(any(debug_assertions, test))]
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(all(debug_assertions, target_os = "fuchsia", not(doc)), test))]
+use std::time::Instant;
 
 #[cfg(any(debug_assertions, test))]
 pub(crate) const ASSERT_NOT_TOO_LONG_TIMEOUT: Duration = Duration::from_secs(60);
@@ -25,7 +21,7 @@ static BACKTRACE_RATE_LIMITER: BacktraceRateLimiter =
     BacktraceRateLimiter::new(ASSERT_NOT_TOO_LONG_TIMEOUT);
 
 #[cfg(all(debug_assertions, target_os = "fuchsia", not(doc)))]
-pub(crate) fn request_backtrace_at(location: &Location<'_>) {
+fn request_backtrace_at(location: &Location<'_>) {
     BACKTRACE_RATE_LIMITER.request_backtrace_with(
         location,
         Instant::now,
@@ -37,6 +33,19 @@ pub(crate) fn request_backtrace_at(location: &Location<'_>) {
 #[track_caller]
 pub(crate) fn request_backtrace() {
     request_backtrace_at(Location::caller());
+}
+
+#[cfg(debug_assertions)]
+pub fn on_timeout(location: &Location<'_>, message: &str) {
+    #[cfg(all(target_os = "fuchsia", not(doc)))]
+    {
+        let _ = message;
+        request_backtrace_at(location);
+    }
+    #[cfg(not(target_os = "fuchsia"))]
+    panic!("{message} at {}:{}", location.file(), location.line());
+    #[cfg(all(target_os = "fuchsia", doc))]
+    let _ = (location, message);
 }
 
 #[cfg(any(all(debug_assertions, target_os = "fuchsia", not(doc)), test))]
@@ -151,75 +160,6 @@ impl BacktraceRateLimiter {
     }
 }
 
-#[cfg(any(debug_assertions, test))]
-struct ThreadWaker {
-    thread: std::thread::Thread,
-    unparked: AtomicBool,
-}
-
-#[cfg(any(debug_assertions, test))]
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        if !self.unparked.swap(true, Ordering::Release) {
-            self.thread.unpark();
-        }
-    }
-}
-
-/// Polls `fut` to completion by blocking the current thread, invoking `on_timeout` whenever the
-/// future has not completed within `timeout`.
-///
-/// Enforces the same `futures::executor::enter()` re-entrancy guard as
-/// `futures::executor::block_on` so debug and release builds have identical nesting rules.
-#[cfg(any(debug_assertions, test))]
-pub(crate) fn block_on_with_timeout<F: Future>(
-    fut: F,
-    timeout: Duration,
-    mut on_timeout: impl FnMut(),
-) -> F::Output {
-    let _enter = futures::executor::enter()
-        .expect("cannot execute blocking future from within another executor");
-
-    thread_local! {
-        static WAKER: Arc<ThreadWaker> = Arc::new(ThreadWaker {
-            thread: std::thread::current(),
-            unparked: AtomicBool::new(false),
-        });
-    }
-
-    WAKER.with(|thread_waker| {
-        thread_waker.unparked.store(false, Ordering::Relaxed);
-        let waker = Waker::from(Arc::clone(thread_waker));
-        let mut cx = Context::from_waker(&waker);
-        let mut fut = std::pin::pin!(fut);
-        let mut deadline: Option<Instant> = None;
-
-        loop {
-            if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-                return out;
-            }
-            while !thread_waker.unparked.swap(false, Ordering::Acquire) {
-                let now = Instant::now();
-                let current_deadline = *deadline.get_or_insert_with(|| now + timeout);
-                match current_deadline.checked_duration_since(now) {
-                    Some(remaining) if !remaining.is_zero() => {
-                        std::thread::park_timeout(remaining);
-                    }
-                    _ => {
-                        on_timeout();
-                        deadline = None;
-                        break;
-                    }
-                }
-            }
-        }
-    })
-}
-
 macro_rules! debug_assert_not_too_long {
     ($future:expr $(, $arg:tt)*) => {{
         #[cfg(debug_assertions)]
@@ -247,128 +187,16 @@ macro_rules! debug_assert_not_too_long {
     }};
 }
 
-macro_rules! debug_assert_not_too_long_blocking {
-    ($future:expr $(, $arg:tt)*) => {{
-        #[cfg(debug_assertions)]
-        {
-            #[cfg(all(target_os = "fuchsia", not(doc)))]
-            let location = std::panic::Location::caller();
-            $crate::debug_assert_not_too_long::block_on_with_timeout(
-                $future,
-                $crate::debug_assert_not_too_long::ASSERT_NOT_TOO_LONG_TIMEOUT,
-                || {
-                    #[cfg(all(target_os = "fuchsia", not(doc)))]
-                    $crate::debug_assert_not_too_long::request_backtrace_at(location);
-                    #[cfg(not(target_os = "fuchsia"))]
-                    panic!($($arg),*);
-                },
-            )
-        }
-        #[cfg(not(debug_assertions))]
-        futures::executor::block_on($future)
-    }};
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        ASSERT_NOT_TOO_LONG_TIMEOUT, BacktraceRateLimiter, RateLimitState, block_on_with_timeout,
-    };
-    use futures::channel::oneshot;
+    #[cfg(all(debug_assertions, not(target_os = "fuchsia"), panic = "unwind"))]
+    use super::on_timeout;
+    use super::{ASSERT_NOT_TOO_LONG_TIMEOUT, BacktraceRateLimiter, RateLimitState};
     use std::cell::Cell;
     use std::panic::Location;
-    use std::pin::Pin;
-    use std::sync::mpsc;
+    #[cfg(panic = "unwind")]
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::time::{Duration, Instant};
-
-    fn oneshot_with_poll_signal<T>()
-    -> (impl Future<Output = T>, mpsc::Receiver<()>, oneshot::Sender<T>) {
-        let (tx, mut rx) = oneshot::channel();
-        let (polled_tx, polled_rx) = mpsc::channel();
-        let mut polled_tx = Some(polled_tx);
-        let fut = std::future::poll_fn(move |cx| {
-            let res = Pin::new(&mut rx).poll(cx).map(Result::unwrap);
-            if let Some(polled_tx) = polled_tx.take() {
-                let _ = polled_tx.send(());
-            }
-            res
-        });
-        (fut, polled_rx, tx)
-    }
-
-    #[fuchsia::test]
-    fn test_block_on_with_timeout_ready_immediately() {
-        let result = block_on_with_timeout(std::future::ready(42), Duration::from_secs(60), || {
-            panic!("immediately-ready future must not time out");
-        });
-        assert_eq!(result, 42);
-    }
-
-    #[fuchsia::test]
-    fn test_block_on_with_timeout_cross_thread_wakeup() {
-        let (fut, polled_rx, tx) = oneshot_with_poll_signal();
-        let result = std::thread::scope(|scope| {
-            scope.spawn(move || {
-                polled_rx.recv().unwrap();
-                tx.send(99).unwrap();
-            });
-            block_on_with_timeout(fut, Duration::from_secs(60), || {
-                panic!("future woken from another thread must not time out");
-            })
-        });
-        assert_eq!(result, 99);
-    }
-
-    #[fuchsia::test]
-    fn test_block_on_with_timeout_fires_and_continues() {
-        let (fut, polled_rx, tx) = oneshot_with_poll_signal();
-        let (timed_out_tx, timed_out_rx) = mpsc::channel();
-        let mut timeouts = 0u32;
-        let result = std::thread::scope(|scope| {
-            scope.spawn(move || {
-                polled_rx.recv().unwrap();
-                timed_out_rx.recv().unwrap();
-                tx.send(123).unwrap();
-            });
-            block_on_with_timeout(fut, Duration::from_millis(20), || {
-                timeouts += 1;
-                if timeouts == 1 {
-                    let _ = timed_out_tx.send(());
-                }
-            })
-        });
-        assert_eq!(result, 123);
-        assert!(timeouts >= 1);
-    }
-
-    #[fuchsia::test]
-    #[should_panic(expected = "cannot execute blocking future from within another executor")]
-    fn test_block_on_with_timeout_panics_inside_futures_block_on() {
-        futures::executor::block_on(async {
-            block_on_with_timeout(std::future::ready(()), Duration::from_secs(60), || {});
-        });
-    }
-
-    #[fuchsia::test]
-    #[should_panic(expected = "cannot execute blocking future from within another executor")]
-    fn test_block_on_with_timeout_panics_when_nested() {
-        block_on_with_timeout(
-            async {
-                block_on_with_timeout(std::future::ready(()), Duration::from_secs(60), || {});
-            },
-            Duration::from_secs(60),
-            || {},
-        );
-    }
-
-    #[fuchsia::test]
-    fn test_debug_assert_not_too_long_blocking_macro() {
-        assert_eq!(debug_assert_not_too_long_blocking!(std::future::ready(1)), 1);
-        assert_eq!(
-            debug_assert_not_too_long_blocking!(std::future::ready(2), "timed out: {}", 2),
-            2
-        );
-    }
 
     #[fuchsia::test]
     fn test_rate_limiter_coalesces_in_progress_and_enforces_post_completion_cooldown() {
@@ -437,8 +265,6 @@ mod tests {
     #[cfg(panic = "unwind")]
     #[fuchsia::test]
     fn test_rate_limiter_recovers_after_unwind() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
-
         let limiter = BacktraceRateLimiter::new(ASSERT_NOT_TOO_LONG_TIMEOUT);
         let base = Instant::now();
         let offset_secs = Cell::new(0u64);
@@ -465,5 +291,19 @@ mod tests {
             dumped.set(true);
         }));
         assert!(dumped.get());
+    }
+
+    #[cfg(all(debug_assertions, not(target_os = "fuchsia"), panic = "unwind"))]
+    #[fuchsia::test]
+    fn test_on_timeout_includes_caller_location() {
+        let location = Location::caller();
+        let err = catch_unwind(|| on_timeout(location, "lock timed out")).unwrap_err();
+        let message = err.downcast_ref::<String>().expect("expected formatted panic message");
+        assert!(
+            message.contains("lock timed out")
+                && message.contains(location.file())
+                && message.contains(&location.line().to_string()),
+            "unexpected panic message: {message}",
+        );
     }
 }
