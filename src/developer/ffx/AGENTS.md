@@ -89,6 +89,7 @@ When creating a new subtool, always prefer supporting **both** structured machin
 Use `VerifiedMachineWriter<T>` by default and emit both formats from your `FfxMain::main` implementation:
 
 ```rust
+use safe_string::TermSafe;
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -102,8 +103,12 @@ pub enum ExampleOutput {
 impl std::fmt::Display for ExampleOutput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Success { device_name } => write!(f, "Device: {device_name}"),
-            Self::Error { message } => write!(f, "Error: {message}"),
+            Self::Success { device_name } => {
+                write!(f, "Device: {}", TermSafe::from_str_escaped(device_name))
+            }
+            Self::Error { message } => {
+                write!(f, "Error: {}", TermSafe::from_str_escaped(message))
+            }
         }
     }
 }
@@ -139,6 +144,7 @@ While supporting both machine and human-readable output is the default expectati
 * **Never call *only* `writer.machine(&output)` for data-reporting tools**: `writer.machine()` is a no-op when `--machine` is not set. Unless the command is intentionally silent on success (like `ffx target reboot`), calling only `writer.machine()` leaves interactive CLI users with unexpected blank output.
 * **Never call *only* `writer.line(...)` or `writeln!(writer, ...)` on `VerifiedMachineWriter`**: Standard `Write` and `line()` calls on `VerifiedMachineWriter` are ignored in `--machine` mode, producing empty stdout for machine consumers.
 * **Do not abuse `MachineWriter<String>` or `MachineWriter<serde_json::Value>`**: If a command genuinely has no structured output use case, use `SimpleWriter`. Using `MachineWriter<String>` creates an untyped contract.
+* **Never print unsanitized untrusted strings to human output**: Always escape control characters at the terminal display boundary via `safe_string::TermSafe::from_str_escaped` while keeping `--machine` JSON structs raw (see [Section 9](#9-terminal-output-security-srcdeveloperffxlibsafe_string)).
 * **Golden Checks (`cli-goldens` & `mw-goldens`)**:
   * CLI flags (`ArgsInfo`) are verified against `//src/developer/ffx/tests/cli-goldens`.
   * Machine output schemas (`JsonSchema`) are verified against `//src/developer/ffx/tests/mw-goldens`.
@@ -302,4 +308,28 @@ While supporting both machine and human-readable output is the default expectati
 * **Why**: With Rust 2024 and modern editions, native `async fn in trait` is supported directly by the compiler. Using native async traits avoids macro overhead, improves compilation times, and eliminates unnecessary heap allocations (`Box<dyn Future>`) per invocation.
 * **Do NOT add `//third_party/rust_crates:async-trait` to `BUILD.gn` dependencies**.
 * **Dynamic Dispatch (`dyn Trait`) Pattern**: If a trait strictly requires dynamic dispatch (e.g., `Box<dyn MyTrait>`) where native RPITIT is not yet dyn-compatible, return an explicit boxed future (e.g., `Pin<Box<dyn Future<Output = ...> + ...>>` or `LocalBoxFuture` / `BoxFuture`) instead of using `#[async_trait]`. In all other cases (including `FfxMain`, `TryFromEnv`, and static dispatch traits), native async traits must be used.
+
+---
+
+## 9. Terminal Output Security (`//src/developer/ffx/lib/safe_string`)
+
+All untrusted or externally sourced strings **must** be escaped before being rendered to human-readable terminal output, `stderr` error messages, or log files. Printing raw control characters allows ANSI/CSI/OSC escape sequence injection (C0 `U+0000..=U+001F`, DEL `U+007F`, and C1 `U+0080..=U+009F`), terminal state manipulation, and multi-line output forgery.
+
+### Treat Target, Network, and External Strings as Untrusted
+Assume any value not originating from a static literal can contain control characters, including:
+* **Target-reported values**: nodenames, serial numbers, process/task/VMO names, component monikers, Inspect payloads, trace provider/category names and descriptions, test case names, window/surface titles, and decoded FIDL values.
+* **Network and transport data**: mDNS/DNS labels, Fastboot replies and `getvar` values, USB descriptors, remote SSH banners and `stderr`, and HTTP response bodies.
+* **External metadata**: untrusted config/environment values, target specifiers, and IPv6 scope IDs echoed in diagnostics or errors.
+
+### Standardize on `safe_string::TermSafe` at the Display Boundary
+Depend on `//src/developer/ffx/lib/safe_string:lib` and escape at formatting time using `safe_string::TermSafe::from_str_escaped(...)` (which escapes control characters via `char::escape_default` while preserving printable UTF-8):
+* **Keep domain state and `--machine json` lossless**: Retain raw, unescaped strings in struct fields, `Serialize` outputs, equality checks, and target-matching/connection APIs. Escape only inside `std::fmt::Display`, `#[error(...)]`, or non-machine `writer.line(...)` branches. Return `TermSafe` (rather than `.into_inner()`) from display helpers when practical so the type system prevents passing escaped text back to target lookup or execution APIs.
+* **Pretty-printed JSON written to a terminal**: `serde_json` escapes C0 (`U+0000..=U+001F`) but emits DEL (`U+007F`) and C1 (`U+0080..=U+009F`) verbatim per RFC 8259. Do **not** pass JSON text through `TermSafe::from_str_escaped` (Rust's `\u{...}` syntax is invalid JSON); encode control characters as valid RFC 8259 `\uXXXX` UTF-16 code units instead.
+* **Avoid per-packet allocations and quote breakout in hot logs**: `ffx` sets `log::max_level()` to `Trace` globally and filters lazily inside `FfxLog::log`. Inside `log::debug!` / `log::trace!`, prefer Rust `{:?}` formatting (which is zero-allocation and also escapes `"` and `\` to prevent quote breakout) or a lazy `std::fmt::Display` wrapper rather than calling `TermSafe::from_str_escaped` eagerly on every packet.
+* **Watch out for non-escaping `Debug` and `Error::source()` chains**:
+  * `anyhow::Error` and `fho::Error` `Debug` delegate to `Display` without escaping, and some protocol types implement `Debug` manually without escaping (e.g., `mdns::protocol::Domain`, `fastboot::reply::Reply`).
+  * Using `thiserror`'s `#[from]` on an unescaped inner error exposes it via `Error::source()`, which `fho::Error`'s error-chain printers emit directly (bypassing the outer `Display`). Escape at the origin when possible, or use a manual `From` impl that omits the unescaped `source()`.
+* **Multi-line errors**: When preserving intentional host-authored newlines (e.g., remediation instructions), indent continuation lines (e.g., `\n\t`) where appropriate so untrusted lines cannot forge column-0 status markers.
+* **Test escaping explicitly**: Include `#[fuchsia::test]` coverage with C0, ESC (`\x1b[31m`), `\r`, `\n`, DEL (`\x7f`), and C1 (`\u{009b}`) verifying that human output contains no unexpected raw control characters, printable UTF-8 stays intact, and `--machine json` remains lossless.
+
 
