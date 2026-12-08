@@ -1443,15 +1443,14 @@ impl FsNodeOps for FuseNode {
                 );
             }
             CheckAccessReason::ChangeTimestamps { now } => {
-                // Without `default_permissions`, `fuse_setattr()` skips `setattr_prepare()` and
-                // delegates discretionary ownership checks for explicit timestamps (`!now`) to the
-                // FUSE daemon after `FsNode::update_attributes` enforces `setattr`. For `UTIME_NOW`
-                // (`now`), match Linux's `utimes_common()` (and `FsNode::default_check_access_impl`):
-                // skip `inode_permission(MAY_WRITE)` when the caller is the owner or holds
-                // `CAP_FOWNER` (on Linux, `notify_change()` -> `selinux_inode_setattr()`
-                // subsequently enforces `file { write }` for `ATTR_TOUCH`, whereas Starnix's
-                // `FsNode::update_attributes` currently checks `setattr` for
-                // `TIME_ACCESS | TIME_MODIFY`), and enforce `write` MAC permission otherwise.
+                // Without `default_permissions`, discretionary ownership checks for explicit
+                // timestamp updates (`!now`) are delegated to the FUSE daemon after
+                // `FsNode::update_attributes_with_flags` enforces `setattr`. When setting both
+                // timestamps to the current time (`now`), match
+                // `FsNode::default_check_access_impl`: skip the write access check here when the
+                // caller is the owner or holds `CAP_FOWNER` (`FsNode::update_attributes_with_flags`
+                // subsequently enforces `write` via `security::check_fs_node_setattr_access`), and
+                // enforce `write` MAC permission otherwise.
                 if !now || security::is_task_capable_noaudit(current_task, CAP_FOWNER) {
                     return Ok(());
                 }

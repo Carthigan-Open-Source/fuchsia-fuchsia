@@ -1050,8 +1050,11 @@ pub(in crate::security) fn path_notify(
 
 /// Checks whether `current_task` can set attributes on `fs_node`.
 ///
-/// Changing `SIZE` without an open file handle (`file.is_none()`) requires `open` in addition to
-/// `write` on file-like classes when the `open_perms` policy capability is enabled.
+/// Updates to `MODE`, `UID`, `GID`, `CASEFOLD`, or timestamps without
+/// `TIME_ACCESS | TIME_MODIFY | TIMES_NOW` require `setattr`. Current-time touch updates
+/// (`TIME_ACCESS | TIME_MODIFY | TIMES_NOW`) and `SIZE` updates require `write`; changing `SIZE`
+/// without an open file handle (`file.is_none()`) also requires `open` on file-like classes when
+/// the `open_perms` policy capability is enabled.
 pub(in crate::security) fn check_fs_node_setattr_access(
     security_server: &SecurityServer,
     current_task: &CurrentTask,
@@ -1060,17 +1063,22 @@ pub(in crate::security) fn check_fs_node_setattr_access(
     file: Option<&FileObject>,
     audit_context: Auditable<'_>,
 ) -> Result<(), Errno> {
+    const CURRENT_TIME_TOUCH: FsNodeAttrFlags = FsNodeAttrFlags::TIME_ACCESS
+        .union(FsNodeAttrFlags::TIME_MODIFY)
+        .union(FsNodeAttrFlags::TIMES_NOW);
     let current_sid = current_task_state(current_task).current_sid;
     let FsNodeSidAndClass { sid, class } = fs_node_effective_sid_and_class(fs_node);
 
+    let has_explicit_time_update = attributes
+        .intersects(FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY)
+        && !attributes.contains(CURRENT_TIME_TOUCH);
     let permissions = if attributes.intersects(
         FsNodeAttrFlags::MODE
             | FsNodeAttrFlags::UID
             | FsNodeAttrFlags::GID
-            | FsNodeAttrFlags::TIME_ACCESS
-            | FsNodeAttrFlags::TIME_MODIFY
             | FsNodeAttrFlags::CASEFOLD,
-    ) {
+    ) || has_explicit_time_update
+    {
         CommonFsNodePermission::SetAttr.for_class(class).into()
     } else if attributes.contains(FsNodeAttrFlags::SIZE)
         && file.is_none()

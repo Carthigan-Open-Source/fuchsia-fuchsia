@@ -571,6 +571,52 @@ TEST_P(FuseAccessTest, UtimensatNowOwnerAllowedWithoutSetattr) {
   EXPECT_EQ(fuse.state().setattr_count.load(), 1);
 }
 
+// Verify that setting timestamps to `UTIME_NOW` (`times == nullptr`) as the file owner without
+// `CAP_FOWNER` requires `file { write }` even when `file { setattr }` is granted.
+TEST_P(FuseAccessTest, UtimensatNowOwnerDeniedWithoutWrite) {
+  const bool default_permissions = GetParam();
+  ScopedFuseMount fuse({
+      .default_permissions = default_permissions,
+      .context_label = kFuseFileContext,
+  });
+  ASSERT_TRUE(fuse.is_valid());
+
+  std::string file_path = fuse.path() + "/file";
+
+  test_helper::UnsetCapability(CAP_FOWNER);
+  auto restore_cap = fit::defer([] { test_helper::SetCapabilityEffective(CAP_FOWNER); });
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+  EXPECT_TRUE(RunSubprocessAs(kNoWriteWithSetattrDomain, [&] {
+    EXPECT_THAT(utimensat(AT_FDCWD, file_path.c_str(), nullptr, 0), SyscallFailsWithErrno(EACCES));
+  }));
+
+  EXPECT_EQ(fuse.state().setattr_count.load(), 0);
+}
+
+// Verify that setting timestamps to `UTIME_NOW` (`times == nullptr`) as a non-owner with write
+// access (without `CAP_FOWNER` or `file { setattr }`) succeeds.
+TEST_P(FuseAccessTest, UtimensatNowNonOwnerAllowedWithWrite) {
+  const bool default_permissions = GetParam();
+  ScopedFuseMount fuse({
+      .default_permissions = default_permissions,
+      .context_label = kFuseFileContext,
+  });
+  ASSERT_TRUE(fuse.is_valid());
+
+  std::string file_path = fuse.path() + "/other_owner_file";
+
+  test_helper::UnsetCapability(CAP_FOWNER);
+  auto restore_cap = fit::defer([] { test_helper::SetCapabilityEffective(CAP_FOWNER); });
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+  EXPECT_TRUE(RunSubprocessAs(kCallerDomain, [&] {
+    EXPECT_THAT(utimensat(AT_FDCWD, file_path.c_str(), nullptr, 0), SyscallSucceeds());
+  }));
+
+  EXPECT_EQ(fuse.state().setattr_count.load(), 1);
+}
+
 // Verify that setting timestamps to `UTIME_NOW` (`times == nullptr`) as a non-owner without
 // `CAP_FOWNER` requires `file { write }` even when `file { setattr }` is granted and
 // `default_permissions` is not set.

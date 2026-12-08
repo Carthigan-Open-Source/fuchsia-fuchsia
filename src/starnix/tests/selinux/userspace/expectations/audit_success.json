@@ -791,6 +791,29 @@
             ]
         },
         {
+            "name": "FsTest.UtimensatExplicitAndSingleNowRequiresSetattrNotWrite",
+            "audit_expectations": [
+                "avc:  denied  { setattr } for name=\"proc_test_file_kscLcQ\" dev=\"tmpfs\" ino=19 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"proc_test_file_kscLcQ\" dev=\"tmpfs\" ino=19 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"proc_test_file_kscLcQ\" dev=\"tmpfs\" ino=19 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"proc_test_file_kscLcQ\" dev=\"tmpfs\" ino=19 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"proc_test_file_kscLcQ\" dev=\"tmpfs\" ino=19 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"proc_test_file_kscLcQ\" dev=\"tmpfs\" ino=19 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"proc_test_file_kscLcQ\" dev=\"tmpfs\" ino=19 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"proc_test_file_kscLcQ\" dev=\"tmpfs\" ino=19 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { setattr } for name=\"proc_test_file_kscLcQ\" dev=\"tmpfs\" ino=19 scontext=test_u:test_r:test_fs_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "FsTest.UtimensatNowRequiresWriteNotSetattr",
+            "audit_expectations": [
+                "avc:  denied  { write } for name=\"proc_test_file_CvBxCN\" dev=\"tmpfs\" ino=18 scontext=test_u:test_r:test_fs_test_setattr_only_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { write } for name=\"proc_test_file_CvBxCN\" dev=\"tmpfs\" ino=18 scontext=test_u:test_r:test_fs_test_setattr_only_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { write } for name=\"proc_test_file_CvBxCN\" dev=\"tmpfs\" ino=18 scontext=test_u:test_r:test_fs_test_setattr_only_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { write } for name=\"proc_test_file_CvBxCN\" dev=\"tmpfs\" ino=18 scontext=test_u:test_r:test_fs_test_setattr_only_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
             "name": "FsTest.WriteDeniedPreservesSuid",
             "audit_expectations": [
                 "avc:  denied  { write } for path=\"/tmp/proc_test_file_MdJDk7\" dev=\"tmpfs\" ino=5 scontext=test_u:test_r:test_fs_no_write_t:s0 tcontext=test_u:object_r:test_fs_fallocate_file_t:s0 tclass=file permissive=0"
@@ -852,6 +875,18 @@
             "name": "FuseAccessTests/FuseAccessTest.UtimensatNowNonOwnerDeniedWithoutWrite/WithoutDefaultPermissions",
             "audit_expectations": [
                 "avc:  denied  { write } for name=\"other_owner_file\" dev=\"fuse\" ino=3 scontext=test_u:test_r:test_fuse_no_write_with_setattr_t:s0 tcontext=test_u:object_r:test_fuse_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "FuseAccessTests/FuseAccessTest.UtimensatNowOwnerDeniedWithoutWrite/WithDefaultPermissions",
+            "audit_expectations": [
+                "avc:  denied  { write } for name=\"file\" dev=\"fuse\" ino=2 scontext=test_u:test_r:test_fuse_no_write_with_setattr_t:s0 tcontext=test_u:object_r:test_fuse_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "FuseAccessTests/FuseAccessTest.UtimensatNowOwnerDeniedWithoutWrite/WithoutDefaultPermissions",
+            "audit_expectations": [
+                "avc:  denied  { write } for name=\"file\" dev=\"fuse\" ino=2 scontext=test_u:test_r:test_fuse_no_write_with_setattr_t:s0 tcontext=test_u:object_r:test_fuse_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
@@ -1805,6 +1840,13 @@
             "name": "OverlayFsTest.UpperSetattrChecksRespectForce",
             "audit_expectations": [
                 "avc:  denied  { setattr } for name=\"file\" dev=\"tmpfs\" ino=196 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "OverlayFsTest.UtimensatNowChecksMounterWriteNotSetattr",
+            "audit_expectations": [
+                "avc:  denied  { setattr } for name=\"no_setattr\" dev=\"tmpfs\" ino=319 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0 tclass=file permissive=0",
+                "avc:  denied  { write } for name=\"no_write\" dev=\"tmpfs\" ino=320 scontext=test_u:test_r:test_overlayfs_mounter_t:s0 tcontext=test_u:object_r:test_overlayfs_mounter_append_only_file_t:s0 tclass=file permissive=0"
             ]
         },
         {

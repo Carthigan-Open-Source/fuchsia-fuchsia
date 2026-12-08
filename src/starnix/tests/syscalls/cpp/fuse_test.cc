@@ -3987,6 +3987,56 @@ TEST_F(FuseServerTest, TruncateNonRegularFileFailsWithoutSetAttr) {
   EXPECT_EQ(server->SetAttrCount(), 0u);
 }
 
+TEST_F(FuseServerTest, UtimensatRepeatedTimestampsDeliverSetAttr) {
+  class SetAttrCountingServer : public FuseServer {
+   public:
+    uint64_t SetAttrCount() const { return setattr_count_.load(std::memory_order_relaxed); }
+
+   protected:
+    testing::AssertionResult HandleSetAttr(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_setattr_in* setattr_in) override {
+      setattr_count_.fetch_add(1, std::memory_order_relaxed);
+      return FuseServer::HandleSetAttr(node, in_header, setattr_in);
+    }
+
+   private:
+    std::atomic_uint64_t setattr_count_ = 0;
+  };
+
+  auto server = std::make_shared<SetAttrCountingServer>();
+  server->fs().AddFileAtRoot("file");
+  ASSERT_TRUE(Mount(server));
+
+  std::string file_path = GetMountDir() + "/file";
+  const struct timespec explicit_both[2] = {
+      {.tv_sec = 2000, .tv_nsec = 0},
+      {.tv_sec = 3000, .tv_nsec = 0},
+  };
+  const struct timespec explicit_atime[2] = {
+      {.tv_sec = 2000, .tv_nsec = 0},
+      {.tv_sec = 0, .tv_nsec = UTIME_OMIT},
+  };
+  const struct timespec omit_both[2] = {
+      {.tv_sec = 0, .tv_nsec = UTIME_OMIT},
+      {.tv_sec = 0, .tv_nsec = UTIME_OMIT},
+  };
+
+  ASSERT_THAT(utimensat(AT_FDCWD, file_path.c_str(), explicit_both, 0), SyscallSucceeds());
+  EXPECT_EQ(server->SetAttrCount(), 1u);
+
+  // Repeating identical timestamps must still deliver FUSE_SETATTR.
+  ASSERT_THAT(utimensat(AT_FDCWD, file_path.c_str(), explicit_both, 0), SyscallSucceeds());
+  EXPECT_EQ(server->SetAttrCount(), 2u);
+
+  ASSERT_THAT(utimensat(AT_FDCWD, file_path.c_str(), explicit_atime, 0), SyscallSucceeds());
+  EXPECT_EQ(server->SetAttrCount(), 3u);
+
+  // [UTIME_OMIT, UTIME_OMIT] must not deliver FUSE_SETATTR.
+  ASSERT_THAT(utimensat(AT_FDCWD, file_path.c_str(), omit_both, 0), SyscallSucceeds());
+  EXPECT_EQ(server->SetAttrCount(), 3u);
+}
+
 TEST_F(FuseServerTest, PassthroughFallocate) {
   class PassthroughFallocateServer : public PassthroughMmapServer {
    public:

@@ -264,6 +264,10 @@ bitflags! {
         const FORCE = 1 << 8;
         /// File size change (used for access checks on truncation).
         const SIZE = 1 << 9;
+        /// Current-time timestamp update (`utimensat(2)` with `NULL` or `[UTIME_NOW, UTIME_NOW]`),
+        /// requiring `write` rather than `setattr` permission when paired with
+        /// `TIME_ACCESS | TIME_MODIFY`.
+        const TIMES_NOW = 1 << 10;
     }
 }
 
@@ -2452,6 +2456,39 @@ impl FsNode {
     where
         F: FnOnce(&mut FsNodeInfo) -> Result<(), Errno>,
     {
+        let flags = if force { FsNodeAttrFlags::FORCE } else { FsNodeAttrFlags::empty() };
+        self.update_attributes_with_flags(current_task, flags, mutator)
+    }
+
+    /// Updates node attributes with explicit [`FsNodeAttrFlags`] intent and persists changes via
+    /// [`FsNodeOps::update_attributes`].
+    ///
+    /// `requested` may include [`FsNodeAttrFlags::FORCE`] to bypass
+    /// [`security::check_fs_node_setattr_access`], as well as attribute flags (such as
+    /// `TIME_ACCESS`, `TIME_MODIFY`, and `TIMES_NOW`) that must be preserved even when the mutated
+    /// field matches the cached [`FsNodeInfo`].
+    ///
+    /// Preconditions on `requested`:
+    /// - [`FsNodeAttrFlags::SIZE`] is disallowed.
+    /// - [`FsNodeAttrFlags::TIMES_NOW`] requires both [`FsNodeAttrFlags::TIME_ACCESS`] and
+    ///   [`FsNodeAttrFlags::TIME_MODIFY`]; timestamp updates without `TIMES_NOW` are treated as
+    ///   explicit updates requiring `setattr`.
+    pub fn update_attributes_with_flags<F>(
+        &self,
+        current_task: &CurrentTask,
+        requested: FsNodeAttrFlags,
+        mutator: F,
+    ) -> Result<(), Errno>
+    where
+        F: FnOnce(&mut FsNodeInfo) -> Result<(), Errno>,
+    {
+        const BOTH_TIMES: FsNodeAttrFlags =
+            FsNodeAttrFlags::TIME_ACCESS.union(FsNodeAttrFlags::TIME_MODIFY);
+        debug_assert!(!requested.contains(FsNodeAttrFlags::SIZE));
+        debug_assert!(
+            !requested.contains(FsNodeAttrFlags::TIMES_NOW) || requested.contains(BOTH_TIMES),
+            "TIMES_NOW requires both TIME_ACCESS and TIME_MODIFY"
+        );
         let mut info = self.info.write();
         self.ops().validate_update_attributes()?;
         let mut new_info = info.clone();
@@ -2469,7 +2506,8 @@ impl FsNode {
 
         // `mutator`s should not update the attribute change time, which is managed by this API.
         assert_eq!(info.time_status_change, new_info.time_status_change);
-        if *info == new_info {
+        let requested_attrs = requested.difference(FsNodeAttrFlags::FORCE);
+        if *info == new_info && requested_attrs.is_empty() {
             return Ok(());
         }
         new_info.time_status_change = utc::utc_now();
@@ -2486,10 +2524,12 @@ impl FsNode {
             FsNodeAttrFlags::ENCRYPTION_POLICY,
             info.encryption_policy != new_info.encryption_policy,
         );
+        has |= requested_attrs;
 
         if has.contains(FsNodeAttrFlags::CASEFOLD) && !self.fs().has_casefold_support() {
             return error!(ENOTSUP);
         }
+        let force = requested.contains(FsNodeAttrFlags::FORCE);
         if !force {
             security::check_fs_node_setattr_access(
                 current_task,
@@ -3116,10 +3156,15 @@ impl FsNode {
         )?;
 
         if !matches!((atime, mtime), (TimeUpdateType::Omit, TimeUpdateType::Omit)) {
-            // This function is called by `utimes(..)` which will update the access and
-            // modification time. We need to call `update_attributes()` to update the mtime of
-            // filesystems that manages file timestamps.
-            self.update_attributes(current_task, /* force = */ false, |info| {
+            let mut flags = FsNodeAttrFlags::empty();
+            flags.set(FsNodeAttrFlags::TIME_ACCESS, atime != TimeUpdateType::Omit);
+            flags.set(FsNodeAttrFlags::TIME_MODIFY, mtime != TimeUpdateType::Omit);
+            flags.set(FsNodeAttrFlags::TIMES_NOW, now);
+            // This function is called by `utimensat(2)` to update the access and modification
+            // times. Use `update_attributes_with_flags()` to forward updates to filesystems that
+            // manage timestamps, preserve attribute checks and `st_ctime` updates when timestamps
+            // match cached values, and distinguish current-time updates from explicit updates.
+            self.update_attributes_with_flags(current_task, flags, |info| {
                 let now = utc::utc_now();
                 let get_time = |time: TimeUpdateType| match time {
                     TimeUpdateType::Now => Some(now),

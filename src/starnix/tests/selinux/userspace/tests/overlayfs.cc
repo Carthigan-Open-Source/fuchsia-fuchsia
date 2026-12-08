@@ -685,4 +685,36 @@ TEST_F(OverlayFsTest, KillprivFallocateDeniedIfMounterLacksSetattr) {
               SyscallSucceeds());
 }
 
+// Verify that `utimensat(..., nullptr, 0)` on an upper file checks the mounter's `file { write }`
+// permission rather than `file { setattr }`, while explicit timestamps still check the mounter's
+// `file { setattr }` permission.
+// Regression test for https://fxbug.dev/592579999.
+TEST_F(OverlayFsTest, UtimensatNowChecksMounterWriteNotSetattr) {
+  ASSERT_TRUE(files::WriteFile(upper_ + "/no_setattr", "upper_data"));
+  ASSERT_THAT(SetLabel(upper_ + "/no_setattr",
+                       "test_u:object_r:test_overlayfs_mounter_no_setattr_file_t:s0"),
+              SyscallResultIsOk());
+  ASSERT_TRUE(files::WriteFile(upper_ + "/no_write", "upper_data"));
+  ASSERT_THAT(SetLabel(upper_ + "/no_write",
+                       "test_u:object_r:test_overlayfs_mounter_append_only_file_t:s0"),
+              SyscallResultIsOk());
+
+  const struct timespec explicit_times[2] = {
+      {.tv_sec = 2000, .tv_nsec = 0},
+      {.tv_sec = 2000, .tv_nsec = 0},
+  };
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_overlayfs_caller_t:s0", [&] {
+    EXPECT_THAT(utimensat(AT_FDCWD, (overlay_ + "/no_setattr").c_str(), nullptr, 0),
+                SyscallSucceeds());
+    EXPECT_THAT(utimensat(AT_FDCWD, (overlay_ + "/no_setattr").c_str(), explicit_times, 0),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(utimensat(AT_FDCWD, (overlay_ + "/no_write").c_str(), nullptr, 0),
+                SyscallFailsWithErrno(EACCES));
+  }));
+}
+
 }  // namespace

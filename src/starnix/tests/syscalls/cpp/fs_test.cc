@@ -1607,6 +1607,67 @@ TEST_P(FsMountTest, NoOpChownAndChmodUpdateCtime) {
       [&] { return fchmod(fd.get(), prev.st_mode & static_cast<mode_t>(07777)); }));
 }
 
+// Verify that repeating identical explicit timestamps via `utimensat()` still advances `st_ctim`,
+// while `[UTIME_OMIT, UTIME_OMIT]` does not.
+TEST_P(FsMountTest, UtimensatRepeatedTimestampsUpdateCtime) {
+  std::string path = files::JoinPath(mount_path_, "utimensat_ctime_file");
+  fbl::unique_fd fd(open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0644));
+  ASSERT_TRUE(fd.is_valid()) << "open: " << std::strerror(errno);
+
+  auto wait_for_ctime_tick = [](const struct timespec &prev) {
+    struct timespec now{};
+    for (int i = 0; i < 1000; ++i) {
+      ASSERT_THAT(clock_gettime(CLOCK_REALTIME_COARSE, &now), SyscallSucceeds());
+      if (std::tie(now.tv_sec, now.tv_nsec) > std::tie(prev.tv_sec, prev.tv_nsec)) {
+        return;
+      }
+      struct timespec req = {.tv_sec = 0, .tv_nsec = 1'000'000};
+      struct timespec rem{};
+      while (nanosleep(&req, &rem) == -1) {
+        ASSERT_EQ(errno, EINTR);
+        req = rem;
+      }
+    }
+    FAIL() << "CLOCK_REALTIME_COARSE did not advance past previous ctime";
+  };
+
+  const struct timespec explicit_both[2] = {
+      {.tv_sec = 2000, .tv_nsec = 0},
+      {.tv_sec = 3000, .tv_nsec = 0},
+  };
+  ASSERT_THAT(utimensat(AT_FDCWD, path.c_str(), explicit_both, 0), SyscallSucceeds());
+
+  struct stat prev{};
+  ASSERT_THAT(fstat(fd.get(), &prev), SyscallSucceeds());
+
+  const struct timespec repeated_cases[][2] = {
+      {{.tv_sec = 2000, .tv_nsec = 0}, {.tv_sec = 3000, .tv_nsec = 0}},
+      {{.tv_sec = 2000, .tv_nsec = 0}, {.tv_sec = 0, .tv_nsec = UTIME_OMIT}},
+      {{.tv_sec = 0, .tv_nsec = UTIME_OMIT}, {.tv_sec = 3000, .tv_nsec = 0}},
+  };
+  for (const auto &times : repeated_cases) {
+    ASSERT_NO_FATAL_FAILURE(wait_for_ctime_tick(prev.st_ctim));
+    ASSERT_THAT(utimensat(AT_FDCWD, path.c_str(), times, 0), SyscallSucceeds());
+    struct stat after{};
+    ASSERT_THAT(fstat(fd.get(), &after), SyscallSucceeds());
+    EXPECT_GT(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+              std::tie(prev.st_ctim.tv_sec, prev.st_ctim.tv_nsec));
+    prev = after;
+  }
+
+  // `[UTIME_OMIT, UTIME_OMIT]` is a no-op and must not advance `st_ctim`.
+  const struct timespec omit_both[2] = {
+      {.tv_sec = 0, .tv_nsec = UTIME_OMIT},
+      {.tv_sec = 0, .tv_nsec = UTIME_OMIT},
+  };
+  ASSERT_NO_FATAL_FAILURE(wait_for_ctime_tick(prev.st_ctim));
+  ASSERT_THAT(utimensat(AT_FDCWD, path.c_str(), omit_both, 0), SyscallSucceeds());
+  struct stat after{};
+  ASSERT_THAT(fstat(fd.get(), &after), SyscallSucceeds());
+  EXPECT_EQ(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+            std::tie(prev.st_ctim.tv_sec, prev.st_ctim.tv_nsec));
+}
+
 TEST_P(FsMountTest, OpenWithTruncAndCreatOnReadOnlyFsReturnsEROFS) {
   std::string lock_file = mount_path_ + "/lock";
   int fd = SAFE_SYSCALL(open(lock_file.c_str(), O_CREAT | O_RDWR, 0600));

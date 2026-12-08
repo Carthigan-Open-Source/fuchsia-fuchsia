@@ -419,6 +419,81 @@ TEST(FsTest, ChmodSameModeRequiresSetattr) {
   }));
 }
 
+// Verify that setting both timestamps to the current time (`times == nullptr` or
+// `[UTIME_NOW, UTIME_NOW]`) via `utimensat()` or `futimens()` requires `file { write }` rather
+// than `file { setattr }` even when the caller owns the file.
+// Regression test for https://fxbug.dev/592579999.
+TEST(FsTest, UtimensatNowRequiresWriteNotSetattr) {
+  auto test_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(test_file.is_valid());
+  const struct timespec now_times[2] = {
+      {.tv_sec = 0, .tv_nsec = UTIME_NOW},
+      {.tv_sec = 0, .tv_nsec = UTIME_NOW},
+  };
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&] {
+    EXPECT_THAT(utimensat(AT_FDCWD, test_file.name().c_str(), nullptr, 0), SyscallSucceeds());
+    EXPECT_THAT(utimensat(AT_FDCWD, test_file.name().c_str(), now_times, 0), SyscallSucceeds());
+    EXPECT_THAT(futimens(test_file.fd(), nullptr), SyscallSucceeds());
+    EXPECT_THAT(futimens(test_file.fd(), now_times), SyscallSucceeds());
+  }));
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_test_setattr_only_t:s0", [&] {
+    EXPECT_THAT(utimensat(AT_FDCWD, test_file.name().c_str(), nullptr, 0),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(utimensat(AT_FDCWD, test_file.name().c_str(), now_times, 0),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(futimens(test_file.fd(), nullptr), SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(futimens(test_file.fd(), now_times), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+// Verify that setting explicit timestamps or setting only one of `atime`/`mtime` to `UTIME_NOW`
+// (while omitting the other) requires `file { setattr }` rather than `file { write }`, including
+// when repeating the file's existing timestamps.
+TEST(FsTest, UtimensatExplicitAndSingleNowRequiresSetattrNotWrite) {
+  auto test_file = ScopedTempFDWithLabel(kFallocateFileLabel);
+  ASSERT_TRUE(test_file.is_valid());
+  const struct timespec kTestCases[][2] = {
+      {{.tv_sec = 3000, .tv_nsec = 0}, {.tv_sec = 0, .tv_nsec = UTIME_OMIT}},
+      {{.tv_sec = 0, .tv_nsec = UTIME_OMIT}, {.tv_sec = 3000, .tv_nsec = 0}},
+      {{.tv_sec = 0, .tv_nsec = UTIME_NOW}, {.tv_sec = 0, .tv_nsec = UTIME_OMIT}},
+      {{.tv_sec = 0, .tv_nsec = UTIME_OMIT}, {.tv_sec = 0, .tv_nsec = UTIME_NOW}},
+      {{.tv_sec = 4000, .tv_nsec = 0}, {.tv_sec = 0, .tv_nsec = UTIME_NOW}},
+      {{.tv_sec = 0, .tv_nsec = UTIME_NOW}, {.tv_sec = 4000, .tv_nsec = 0}},
+      // Leave both timestamps at `(2000, 2000)` at the end of the allowed pass so the denied
+      // domain below genuinely exercises unchanged-timestamp calls (`{2000, 2000}`,
+      // `{2000, UTIME_OMIT}`, and `{UTIME_OMIT, 2000}`).
+      {{.tv_sec = 2000, .tv_nsec = 0}, {.tv_sec = 2000, .tv_nsec = 0}},
+      {{.tv_sec = 2000, .tv_nsec = 0}, {.tv_sec = 0, .tv_nsec = UTIME_OMIT}},
+      {{.tv_sec = 0, .tv_nsec = UTIME_OMIT}, {.tv_sec = 2000, .tv_nsec = 0}},
+  };
+
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_test_setattr_only_t:s0", [&] {
+    for (const auto& times : kTestCases) {
+      EXPECT_THAT(utimensat(AT_FDCWD, test_file.name().c_str(), times, 0), SyscallSucceeds());
+    }
+  }));
+
+  struct stat st{};
+  ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
+  ASSERT_EQ(st.st_atim.tv_sec, 2000);
+  ASSERT_EQ(st.st_atim.tv_nsec, 0);
+  ASSERT_EQ(st.st_mtim.tv_sec, 2000);
+  ASSERT_EQ(st.st_mtim.tv_nsec, 0);
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_t:s0", [&] {
+    for (const auto& times : kTestCases) {
+      EXPECT_THAT(utimensat(AT_FDCWD, test_file.name().c_str(), times, 0),
+                  SyscallFailsWithErrno(EACCES));
+    }
+  }));
+}
+
 // Verify that renaming a directory across parent directories checks `reparent` on the moving
 // directory before checking `add_name` on the target parent directory.
 TEST(FsTest, RenameChecksReparentBeforeAddName) {
