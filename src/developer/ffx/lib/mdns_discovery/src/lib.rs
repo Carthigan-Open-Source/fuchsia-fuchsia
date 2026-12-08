@@ -711,9 +711,13 @@ fn make_target<B: SplitByteSlice + Copy>(
                             port: ssh_port,
                         }));
                     }
-                    log::debug!("emulator mdns txt {:?} {:?}", txt_lines, record.domain);
+                    log::debug!(
+                        "emulator mdns txt {:?} {}",
+                        txt_lines,
+                        EscapedDomain(&record.domain)
+                    );
                 } else {
-                    log::debug!("no data in txt record {:?}", record.domain);
+                    log::debug!("no data in txt record {}", EscapedDomain(&record.domain));
                 }
             }
             dns::Type::A => {
@@ -764,11 +768,13 @@ fn make_target<B: SplitByteSlice + Copy>(
     }
 
     log::debug!(
-        "Making target from message. nodename: {} address: {:#?} fastboot_interface: {:#?} serial: {:#?}",
-        nodename,
-        discovered_addresses,
-        fastboot_interface,
-        serial,
+        "{}",
+        MakeTargetLog {
+            nodename: &nodename,
+            discovered_addresses: &discovered_addresses,
+            fastboot_interface,
+            serial: serial.as_deref(),
+        }
     );
 
     if nodename.is_empty() || ttl == 0 {
@@ -784,6 +790,57 @@ fn make_target<B: SplitByteSlice + Copy>(
         },
         ttl,
     ))
+}
+
+// TODO(https://fxbug.dev/594466507): Generalize and extract this lazy escaping
+// `Display` wrapper (and/or fix `dns::Domain`'s manual `Debug` impl) for reuse
+// outside this crate.
+/// Lazy, zero-allocation `Display` wrapper that formats a `dns::Domain` using
+/// Rust `str::Debug`-style escaping and surrounding double quotes.
+///
+/// `dns::Domain`'s manual `Debug`/`Display` writes raw wire bytes via `as char`
+/// without escaping; formatting lazily inside `Display::fmt` avoids heap
+/// allocations when debug logging is filtered out.
+struct EscapedDomain<'a, B: SplitByteSlice>(&'a dns::Domain<B>);
+
+impl<B: SplitByteSlice + Copy> std::fmt::Display for EscapedDomain<'_, B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct EscapeDebugWriter<'a, 'b>(&'a mut std::fmt::Formatter<'b>);
+        impl std::fmt::Write for EscapeDebugWriter<'_, '_> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                for c in s.chars() {
+                    if c == '\'' {
+                        self.0.write_char('\'')?;
+                    } else {
+                        write!(self.0, "{}", c.escape_debug())?;
+                    }
+                }
+                Ok(())
+            }
+        }
+        f.write_char('"')?;
+        write!(EscapeDebugWriter(f), "{}", self.0)?;
+        f.write_char('"')
+    }
+}
+
+/// Lazy `Display` wrapper for `make_target` debug logs so formatting work is
+/// skipped when debug logging is filtered out.
+struct MakeTargetLog<'a> {
+    nodename: &'a str,
+    discovered_addresses: &'a [TargetAddrInfo],
+    fastboot_interface: Option<FastbootInterface>,
+    serial: Option<&'a str>,
+}
+
+impl std::fmt::Display for MakeTargetLog<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Making target from message. nodename: {:?} address: {:?} fastboot_interface: {:?} serial: {:?}",
+            self.nodename, self.discovered_addresses, self.fastboot_interface, self.serial,
+        )
+    }
 }
 
 /// Read the bytes from the txt record. These are encoded
@@ -876,7 +933,7 @@ async fn recv_loop(
         if let Some(mdns_protocol) = mdns_protocol.upgrade() {
             if let Some((t, ttl)) = make_target(addr, msg) {
                 log::trace!(
-                    "packet from {} ({}) on {}",
+                    "packet from {} ({:?}) on {}",
                     addr,
                     t.nodename.as_deref().unwrap_or(target_errors::UNKNOWN_TARGET_NAME),
                     sock.local_addr().unwrap()
@@ -1585,5 +1642,46 @@ mod tests {
         let filtered = filter_interfaces(interfaces, Some(&allowed));
         let names: Vec<String> = filtered.into_iter().map(|i| i.name).collect();
         assert_eq!(names, vec!["qemu".to_string(), "tap0".to_string()]);
+    }
+
+    #[fuchsia::test]
+    fn test_mdns_log_helpers_escape_control_characters() {
+        let label = b"node\x1b[31m\nfake\r\x7f\x9b\"\\";
+        let mut wire = Vec::with_capacity(1 + label.len() + 1 + 5 + 1);
+        wire.push(label.len() as u8);
+        wire.extend_from_slice(label);
+        wire.push(5);
+        wire.extend_from_slice(b"local");
+        wire.push(0);
+        let mut slice = &wire[..];
+        let mut view = &mut slice;
+        let domain = dns::Domain::parse(&mut view, None).expect("parse wire domain");
+        assert_eq!(
+            EscapedDomain(&domain).to_string(),
+            "\"node\\u{1b}[31m\\nfake\\r\\u{7f}\\u{9b}\\\"\\\\.local\""
+        );
+
+        let clean_wire = b"\x04node\x05local\x00";
+        let mut clean_slice = &clean_wire[..];
+        let mut clean_view = &mut clean_slice;
+        let clean_domain =
+            dns::Domain::parse(&mut clean_view, None).expect("parse clean wire domain");
+        assert_eq!(EscapedDomain(&clean_domain).to_string(), "\"node.local\"");
+
+        let addrs =
+            vec![TargetAddrInfo::Ip(TargetIp { ip: IpAddr::V4(Ipv4Addr::LOCALHOST), scope_id: 0 })];
+        let log_line = MakeTargetLog {
+            nodename: "bad\x1b[2J\n\"address: \\spoof",
+            discovered_addresses: &addrs,
+            fastboot_interface: Some(FastbootInterface::Tcp),
+            serial: Some("ser\x1b[31m\n\"x"),
+        }
+        .to_string();
+        assert!(
+            !log_line.chars().any(char::is_control),
+            "unexpected control character in log line: {log_line:?}"
+        );
+        assert!(log_line.contains("nodename: \"bad\\u{1b}[2J\\n\\\"address: \\\\spoof\""));
+        assert!(log_line.contains("serial: Some(\"ser\\u{1b}[31m\\n\\\"x\")"));
     }
 }
