@@ -1,11 +1,11 @@
 // Copyright 2025 The Fuchsia Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
-use crate::accessor::{BatchIterator, BatchRetrievalTimeout};
+use crate::accessor::{BatchIterator, BatchRetrievalTimeout, PerformanceConfig};
 use crate::diagnostics::AccessorStats;
 use crate::error::AccessorError;
+use crate::inspect::ReaderServer;
 use crate::inspect::repository::InspectRepository;
-use crate::inspect::{PerformanceConfig, ReaderServer};
 use crate::pipeline::StaticHierarchyAllowlist;
 use diagnostics_data::{InspectData, InspectHandleName};
 use diagnostics_hierarchy::{
