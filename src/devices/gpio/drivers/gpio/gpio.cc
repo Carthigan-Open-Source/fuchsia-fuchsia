@@ -13,6 +13,7 @@
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/metadata/cpp/metadata.h>
 #include <lib/driver/node/cpp/add_child.h>
+#include <lib/fdf/dispatcher.h>
 #include <lib/fit/defer.h>
 #include <zircon/types.h>
 
@@ -259,12 +260,11 @@ zx::result<> GpioDevice::AddServices(const std::shared_ptr<fdf::Namespace>& inco
                                      const std::shared_ptr<fdf::OutgoingDirectory>& outgoing,
                                      gpio_config::Config config) {
   fuchsia_hardware_gpio::Service::InstanceHandler gpio_handler({
-      .device =
-          [&](fidl::ServerEnd<fuchsia_hardware_gpio::Gpio> server) {
-            async::PostTask(fidl_dispatcher_, [this, server = std::move(server)]() mutable {
-              ConnectGpio(std::move(server));
-            });
-          },
+      .device = [&](fidl::ServerEnd<fuchsia_hardware_gpio::Gpio> server) {
+        async::PostTask(fidl_dispatcher_, [this, server = std::move(server)]() mutable {
+          ConnectGpio(std::move(server));
+        });
+      },
   });
   zx::result<> service_result =
       outgoing->AddService<fuchsia_hardware_gpio::Service>(std::move(gpio_handler), pin_name());
@@ -274,13 +274,12 @@ zx::result<> GpioDevice::AddServices(const std::shared_ptr<fdf::Namespace>& inco
   }
 
   fuchsia_hardware_pin::Service::InstanceHandler pin_handler({
-      .device =
-          [&](fidl::ServerEnd<fuchsia_hardware_pin::Pin> server) {
-            async::PostTask(fidl_dispatcher_, [this, server = std::move(server)]() mutable {
-              pin_bindings_.AddBinding(fidl_dispatcher_, std::move(server), this,
-                                       fidl::kIgnoreBindingClosure);
-            });
-          },
+      .device = [&](fidl::ServerEnd<fuchsia_hardware_pin::Pin> server) {
+        async::PostTask(fidl_dispatcher_, [this, server = std::move(server)]() mutable {
+          pin_bindings_.AddBinding(fidl_dispatcher_, std::move(server), this,
+                                   fidl::kIgnoreBindingClosure);
+        });
+      },
   });
   service_result =
       outgoing->AddService<fuchsia_hardware_pin::Service>(std::move(pin_handler), pin_name());
@@ -292,16 +291,15 @@ zx::result<> GpioDevice::AddServices(const std::shared_ptr<fdf::Namespace>& inco
   if (config.enable_suspend()) {
     // Forward PowerTokenService to our parent if suspend is enabled.
     fuchsia_hardware_power::PowerTokenService::InstanceHandler handler({
-        .token_provider =
-            [this, incoming = incoming](
-                fidl::ServerEnd<fuchsia_hardware_power::PowerTokenProvider> server) {
-              zx::result<> result =
-                  incoming->Connect<fuchsia_hardware_power::PowerTokenService::TokenProvider>(
-                      std::move(server));
-              if (result.is_error()) {
-                logger().log(fdf::WARN, "Failed to connect to power token service: {}", result);
-              }
-            },
+        .token_provider = [this, incoming = incoming](
+                              fidl::ServerEnd<fuchsia_hardware_power::PowerTokenProvider> server) {
+          zx::result<> result =
+              incoming->Connect<fuchsia_hardware_power::PowerTokenService::TokenProvider>(
+                  std::move(server));
+          if (result.is_error()) {
+            logger().log(fdf::WARN, "Failed to connect to power token service: {}", result);
+          }
+        },
     });
 
     zx::result result = outgoing->AddService<fuchsia_hardware_power::PowerTokenService>(
@@ -392,13 +390,12 @@ void GpioDevice::DevfsConnect(fidl::ServerEnd<fuchsia_hardware_pin::Debug> serve
 zx::result<> PinStatesDevice::AddServices(const std::shared_ptr<fdf::Namespace>& incoming,
                                           const std::shared_ptr<fdf::OutgoingDirectory>& outgoing) {
   fuchsia_hardware_pin::PinStatesService::InstanceHandler pin_handler({
-      .device =
-          [&](fidl::ServerEnd<fuchsia_hardware_pin::PinStates> server) {
-            async::PostTask(fidl_dispatcher_, [this, server = std::move(server)]() mutable {
-              bindings_.AddBinding(fidl_dispatcher_, std::move(server), this,
-                                   fidl::kIgnoreBindingClosure);
-            });
-          },
+      .device = [&](fidl::ServerEnd<fuchsia_hardware_pin::PinStates> server) {
+        async::PostTask(fidl_dispatcher_, [this, server = std::move(server)]() mutable {
+          bindings_.AddBinding(fidl_dispatcher_, std::move(server), this,
+                               fidl::kIgnoreBindingClosure);
+        });
+      },
   });
   zx::result<> service_result = outgoing->AddService<fuchsia_hardware_pin::PinStatesService>(
       std::move(pin_handler), pin_states_.name());
@@ -904,7 +901,7 @@ void GpioRootDevice::Start(fdf::DriverContext context, fdf::StartCompleter compl
 
   if (!has_pins && !has_states) {
     logger().log(fdf::INFO, "No gpio pins or pin-states provided");
-    completer(zx::ok());
+    SealAndCompleteStart(std::move(completer));
     return;
   }
 
@@ -1075,6 +1072,29 @@ void GpioRootDevice::AddPinDevices(gpio_config::Config config, fdf::StartComplet
   }
 
   logger().log(fdf::INFO, "All pin/pin-states devices added successfully");
+  if (fidl_dispatcher_) {
+    auto shared_completer = std::make_shared<fdf::StartCompleter>(std::move(completer));
+    zx_status_t status = async::PostTask(dispatcher(), [this, shared_completer]() {
+      SealAndCompleteStart(std::move(*shared_completer));
+    });
+    if (status != ZX_OK) {
+      logger().log(fdf::ERROR, "Failed to post dispatcher seal task: {}",
+                   zx_status_get_string(status));
+      (*shared_completer)(zx::error(status));
+    }
+    return;
+  }
+  SealAndCompleteStart(std::move(completer));
+}
+
+void GpioRootDevice::SealAndCompleteStart(fdf::StartCompleter completer) {
+  zx_status_t status =
+      fdf_dispatcher_seal(driver_dispatcher()->get(), FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS);
+  if (status != ZX_OK) {
+    logger().log(fdf::ERROR, "Failed to sync seal dispatcher: {}", zx_status_get_string(status));
+    completer(zx::error(status));
+    return;
+  }
   completer(zx::ok());
 }
 

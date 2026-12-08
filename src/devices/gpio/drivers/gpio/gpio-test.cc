@@ -324,6 +324,17 @@ class GpioTest : public ::testing::Test {
         });
   }
 
+  void ExpectDriverDispatcherSealed() {
+    std::optional<zx_status_t> seal_status;
+    ASSERT_OK(async::PostTask(driver_test().driver()->dispatcher(), [&]() {
+      seal_status = fdf_dispatcher_seal(driver_test().driver()->driver_dispatcher()->get(),
+                                        FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS);
+    }));
+    driver_test().runtime().RunUntilIdle();
+    ASSERT_TRUE(seal_status.has_value());
+    EXPECT_EQ(*seal_status, ZX_ERR_ALREADY_EXISTS);
+  }
+
  private:
   fdf_testing::ForegroundDriverTest<FixtureConfig> driver_test_;
 };
@@ -341,6 +352,7 @@ TEST_F(GpioTest, TestGpioAll) {
                     args.config(config.ToVmo());
                   })
                   .is_ok());
+  ExpectDriverDispatcherSealed();
 
   zx::result client_end = driver_test().Connect<fuchsia_hardware_gpio::Service::Device>("gpio-1");
   EXPECT_TRUE(client_end.is_ok());
@@ -731,6 +743,7 @@ TEST_F(GpioTest, InitWithoutPins) {
                     args.config(config.ToVmo());
                   })
                   .is_ok());
+  ExpectDriverDispatcherSealed();
 
   EXPECT_EQ(pin_state(1).pull, fuchsia_hardware_pin::Pull::kDown);
 
@@ -926,6 +939,7 @@ TEST_F(GpioTest, SchedulerRole) {
                     args.config(config.ToVmo());
                   })
                   .is_ok());
+  ExpectDriverDispatcherSealed();
 
   // Wait for children to be added.
   bool node_added = false;
@@ -1127,6 +1141,7 @@ TEST_F(GpioTest, MultipleClientsGetInterrupts) {
                     args.config(config.ToVmo());
                   })
                   .is_ok());
+  ExpectDriverDispatcherSealed();
 
   zx::result client_end = driver_test().Connect<fuchsia_hardware_gpio::Service::Device>("gpio-1");
   EXPECT_TRUE(client_end.is_ok());
@@ -1570,6 +1585,7 @@ TEST_F(GpioTest, PinStatesWithSchedulerRole) {
                     args.config(config.ToVmo());
                   })
                   .is_ok());
+  ExpectDriverDispatcherSealed();
 
   EXPECT_EQ(pin_state(1).pull, fuchsia_hardware_pin::Pull::kUp);
   EXPECT_EQ(pin_state(2).mode, MockPinImpl::PinState::Mode::kOut);
