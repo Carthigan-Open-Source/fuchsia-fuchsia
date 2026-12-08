@@ -6,6 +6,7 @@
 
 use ffx_target::{RegisteredTarget, TargetInfoQuery};
 use fho::FfxError;
+use safe_string::TermSafe;
 use schemars::JsonSchema;
 use serde::Serialize;
 use std::fmt;
@@ -28,12 +29,17 @@ pub enum RegistryError {
     MissingSshPrivKey,
 
     #[user]
-    #[error("Invalid query '{query}': {reason}")]
+    #[error(
+        "Invalid query '{}': {}",
+        TermSafe::from_str_escaped(query),
+        TermSafe::from_str_escaped(reason)
+    )]
     InvalidQuery { query: String, reason: String },
 
     #[user]
     #[error(
-        "'{0}' is an address, which `watch` can't keep current. Register it with `ffx target registry set`."
+        "'{}' is an address, which `watch` can't keep current. Register it with `ffx target registry set`.",
+        TermSafe::from_str_escaped(.0)
     )]
     AddressQuery(String),
 
@@ -42,25 +48,37 @@ pub enum RegistryError {
     DiscoveryEnded,
 
     #[user]
-    #[error("No target found for '{0}'. The registry was not changed.")]
+    #[error("No target found for '{}'. The registry was not changed.", TermSafe::from_str_escaped(.0))]
     NotFound(String),
 
     #[user]
-    #[error("Could not identify the target at '{query}': {reason}. The registry was not changed.")]
+    #[error(
+        "Could not identify the target at '{}': {}. The registry was not changed.",
+        TermSafe::from_str_escaped(query),
+        TermSafe::from_str_escaped(reason)
+    )]
     Unidentified { query: String, reason: String },
 
     #[user]
-    #[error("'{query}' matches {count} targets. The registry was not changed.")]
+    #[error(
+        "'{}' matches {count} targets. The registry was not changed.",
+        TermSafe::from_str_escaped(query)
+    )]
     Ambiguous { query: String, count: usize },
 
     #[user]
     #[error(
-        "The target matching '{0}' has no address to register; it may be in the bootloader. The registry was not changed."
+        "The target matching '{}' has no address to register; it may be in the bootloader. The registry was not changed.",
+        TermSafe::from_str_escaped(.0)
     )]
     NotRegistrable(String),
 
     #[user]
-    #[error("'{first}' and '{second}' match the same target. The registry was not changed.")]
+    #[error(
+        "'{}' and '{}' match the same target. The registry was not changed.",
+        TermSafe::from_str_escaped(first),
+        TermSafe::from_str_escaped(second)
+    )]
     Duplicate { first: String, second: String },
 
     #[user]
@@ -97,14 +115,19 @@ impl From<&RegisteredTarget> for RegistryEntry {
     }
 }
 
+/// Formats a [`RegistryEntry`] for human-readable display, escaping terminal control characters
+/// via [`TermSafe::from_str_escaped`]. The struct fields and [`Serialize`] output retain the raw,
+/// unescaped values.
 impl fmt::Display for RegistryEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let nodename = self.nodename.as_deref().map(TermSafe::from_str_escaped);
+        let id = self.id.as_deref().map(TermSafe::from_str_escaped);
         write!(
             f,
             "{} (id: {}) at {}",
-            self.nodename.as_deref().unwrap_or("<unknown>"),
-            self.id.as_deref().unwrap_or("<unknown>"),
-            self.address
+            nodename.as_deref().unwrap_or("<unknown>"),
+            id.as_deref().unwrap_or("<unknown>"),
+            TermSafe::from_str_escaped(&self.address),
         )
     }
 }

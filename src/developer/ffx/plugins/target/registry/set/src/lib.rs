@@ -397,4 +397,37 @@ mod test {
         VerifiedMachineWriter::<SetOutput>::verify_schema(&serde_json::to_value(&output).unwrap())
             .expect("machine output must match its schema");
     }
+
+    #[fuchsia::test]
+    fn test_output_escapes_control_characters() {
+        let output = SetOutput {
+            path: PathBuf::from("/tmp/session/targets.json"),
+            targets: vec![RegistryEntry {
+                nodename: Some("emu\x1b[31m\nfake".to_string()),
+                id: Some("id\r\u{009b}H".to_string()),
+                address: "uart:/dev/tty\x07\x7f".to_string(),
+            }],
+        };
+        assert_eq!(
+            output.to_string(),
+            "Registered 1 target(s) in /tmp/session/targets.json\n  \
+             emu\\u{1b}[31m\\nfake (id: id\\r\\u{9b}H) at uart:/dev/tty\\u{7}\\u{7f}"
+        );
+
+        let json_val = serde_json::to_value(&output).expect("serialize SetOutput");
+        VerifiedMachineWriter::<SetOutput>::verify_schema(&json_val)
+            .expect("machine output must match its schema");
+        assert_eq!(json_val["targets"][0]["nodename"], "emu\x1b[31m\nfake");
+        assert_eq!(json_val["targets"][0]["id"], "id\r\u{009b}H");
+        assert_eq!(json_val["targets"][0]["address"], "uart:/dev/tty\x07\x7f");
+
+        let err = ffx_target_registry_common::RegistryError::Unidentified {
+            query: "q\x1b[31m".into(),
+            reason: "bad\nline".into(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "Could not identify the target at 'q\\u{1b}[31m': bad\\nline. The registry was not changed."
+        );
+    }
 }
