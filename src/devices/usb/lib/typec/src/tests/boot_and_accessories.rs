@@ -202,7 +202,7 @@ fn test_default_debounce_durations() {
     let snk_exit_debounce =
         fasync::MonotonicDuration::from_nanos(DEFAULT_T_PD_DEBOUNCE.into_nanos());
 
-    let tcpc = FakeTcpc::new_with_port(
+    let tcpc = FakeTcpc::new_drp_with_port(
         TypecPort::new(scope.to_handle()).with_discharge_timeout(zx::BootDuration::INFINITE),
         open,
     );
@@ -278,7 +278,7 @@ fn test_default_debounce_durations() {
     assert!(exec.wake_expired_timers());
     assert_matches!(exec.run_until_stalled(&mut wait_fut), Poll::Ready(()));
     assert!(!tcpc.is_connected());
-    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSrc);
 
     // 3. Attach Source (`Attached.SRC`) and verify `DEFAULT_T_SRC_DISCONNECT` = 0ms
     // detaches immediately without waiting `tPDDebounce`. Even at cold boot a Sink partner is
@@ -319,7 +319,7 @@ async fn test_opt_in_sink_debug_and_unsupported_accessories() {
     let src_dbg = CcStatus::new(CcPinState::SrcRd, CcPinState::SrcRd);
     let audio_ra_ra = CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRa);
 
-    let default_tcpc = FakeTcpc::new_with_port(
+    let default_tcpc = FakeTcpc::new_drp_with_port(
         TypecPort::new(scope.to_handle())
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO)
@@ -553,7 +553,7 @@ fn test_custom_debounce_durations_select_by_phase() {
     let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
     let snk_cc1_3a0 = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open);
     let src_cc1 = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
-    let tcpc = FakeTcpc::new_with_port(
+    let tcpc = FakeTcpc::new_drp_with_port(
         TypecPort::new(scope.to_handle())
             .with_cc_debounce(ATTACH)
             .with_pd_debounce(SNK_EXIT)
@@ -592,7 +592,7 @@ fn test_custom_debounce_durations_select_by_phase() {
         assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(())));
     }
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSnk);
-    step(&mut exec, open, SNK_EXIT, TypecState::AttachWaitSnk, TypecState::UnattachedSnk);
+    step(&mut exec, open, SNK_EXIT, TypecState::AttachWaitSnk, TypecState::UnattachedSrc);
 
     step(&mut exec, snk_cc1, ATTACH, TypecState::AttachWaitSnk, TypecState::AttachedSnk);
     step(&mut exec, snk_cc1_3a0, RP_CHANGE, TypecState::AttachedSnk, TypecState::AttachedSnk);

@@ -16,6 +16,7 @@ const INSPECTOR_PROP_ATTACH_COUNT: &str = "attach_count";
 const INSPECTOR_PROP_DISCONNECT_COUNT: &str = "disconnect_count";
 const INSPECTOR_PROP_DEBOUNCE_CANCELLED_COUNT: &str = "debounce_cancelled_count";
 const INSPECTOR_PROP_SINK_RP_LEVEL: &str = "sink_rp_level";
+const INSPECTOR_PROP_PORT_TYPE: &str = "port_type";
 const INSPECTOR_PROP_VBUS_DISCHARGE_ARMED: &str = "vbus_discharge_armed";
 const INSPECTOR_PROP_VBUS_SINK_ENABLED: &str = "vbus_sink_enabled";
 const INSPECTOR_PROP_ROLE_CONTROL_SYNCED: &str = "role_control_synced";
@@ -48,6 +49,7 @@ pub(crate) fn record(port: &TypecPort, node: &fuchsia_inspect::Node) {
     if let Some(rp) = machine.sink_rp_level() {
         node.record_string(INSPECTOR_PROP_SINK_RP_LEVEL, rp.as_str());
     }
+    node.record_string(INSPECTOR_PROP_PORT_TYPE, machine.port_type.as_str());
     node.record_bool(
         INSPECTOR_PROP_VBUS_DISCHARGE_ARMED,
         state.runner.hw.vbus_discharge.is_enabled(),

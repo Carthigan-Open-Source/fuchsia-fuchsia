@@ -4,22 +4,9 @@
 
 use super::*;
 
-const SNK_CC1: CcStatus = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
-const SRC_CC1: CcStatus = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
-const OPEN: CcStatus = CcStatus::new(CcPinState::Open, CcPinState::Open);
-
-/// Creates a zero-debounce [`FakeTcpc`] entered into `Unattached`.
-async fn unattached_tcpc(scope: &fasync::Scope) -> Arc<FakeTcpc> {
-    let tcpc = FakeTcpc::new(scope, OPEN);
-    tcpc.sync_initial_state(None).await.unwrap();
-    tcpc
-}
-
-/// Drives a CC change to `cc` and waits for any debounce to finish.
-async fn settle_cc(tcpc: &Arc<FakeTcpc>, cc: CcStatus) {
-    tcpc.set_cc(cc);
-    tcpc.handle_cc_status(None).await.unwrap();
-    tcpc.wait_for_debounce().await;
+/// Creates a zero-debounce DRP [`FakeTcpc`] entered into `Unattached`.
+async fn unattached_drp(scope: &fasync::Scope) -> Arc<FakeTcpc> {
+    unattached_tcpc(scope, PortType::Drp).await
 }
 
 /// Returns the number of recorded events starting with `prefix`.
@@ -32,7 +19,7 @@ fn count_events(tcpc: &FakeTcpc, prefix: &str) -> usize {
 #[fuchsia::test]
 async fn test_disable_tears_down_sink_session() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     settle_cc(&tcpc, SNK_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
 
@@ -70,7 +57,7 @@ async fn test_disable_tears_down_sink_session() {
 #[fuchsia::test]
 async fn test_enable_restores_role_control_and_redetects() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     tcpc.set_enabled(false, None).await.unwrap();
     assert_eq!(
         *tcpc.events.lock(),
@@ -107,7 +94,7 @@ async fn test_enable_restores_role_control_and_redetects() {
 #[fuchsia::test(logging = false)]
 async fn test_disable_failure_preserves_sink_session() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     settle_cc(&tcpc, SNK_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
     assert_eq!(*tcpc.sink_writes.lock(), vec![false, true]);
@@ -136,7 +123,7 @@ async fn test_disable_failure_preserves_sink_session() {
 #[fuchsia::test(logging = false)]
 async fn test_source_disable_failure_holds_partner_without_cc_resample() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     settle_cc(&tcpc, SRC_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
     let unattached = tcpc.unattached_count.load(Ordering::SeqCst);
@@ -170,7 +157,7 @@ async fn test_source_disable_failure_holds_partner_without_cc_resample() {
 #[fuchsia::test(logging = false)]
 async fn test_enable_failure_stays_disabled() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     settle_cc(&tcpc, SRC_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
     tcpc.set_cc(OPEN);
@@ -229,7 +216,7 @@ async fn test_enable_failure_stays_disabled() {
 #[fuchsia::test(logging = false)]
 async fn test_enable_failure_clears_role_control_synced_and_resyncs() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     tcpc.set_enabled(false, None).await.unwrap();
     assert!(tcpc.is_role_control_synced());
 
@@ -338,7 +325,7 @@ fn test_enable_holds_cc_open_for_error_recovery() {
     let one_ms = fasync::MonotonicDuration::from_millis(1);
     let error_recovery =
         fasync::MonotonicDuration::from_nanos(DEFAULT_T_ERROR_RECOVERY.into_nanos());
-    let tcpc = FakeTcpc::new_with_port(
+    let tcpc = FakeTcpc::new_drp_with_port(
         TypecPort::new(scope.to_handle())
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO)
@@ -388,7 +375,7 @@ fn test_enable_holds_cc_open_for_error_recovery() {
 #[fuchsia::test(logging = false)]
 async fn test_recover_from_reset_during_sink_session() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     settle_cc(&tcpc, SNK_CC1).await;
     let role_writes = tcpc.role_writes.lock().len();
 
@@ -505,7 +492,7 @@ async fn test_disabled_state_and_reenable() {
 #[fuchsia::test(logging = false)]
 async fn test_disable_failure_in_attach_wait_preserves_debounce() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
 
     let gate = tcpc.port.debounce_gate().lock().await;
     tcpc.set_cc(SNK_CC1);
@@ -529,7 +516,7 @@ async fn test_disable_failure_in_attach_wait_preserves_debounce() {
 #[fuchsia::test]
 async fn test_disable_allows_armed_discharge_to_finish_at_vsafe0v() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     settle_cc(&tcpc, SRC_CC1).await;
     tcpc.set_vsafe0v(false);
     settle_cc(&tcpc, OPEN).await;
@@ -603,7 +590,7 @@ fn test_disable_failure_preserves_vsafe0v_timer_when_discharge_armed() {
 #[fuchsia::test(logging = false)]
 async fn test_disable_failure_on_sink_unplug_waits_for_vbus_loss_detach() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     settle_cc(&tcpc, SNK_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
     assert_eq!(
@@ -631,7 +618,7 @@ async fn test_disable_failure_on_sink_unplug_waits_for_vbus_loss_detach() {
 #[fuchsia::test(logging = false)]
 async fn test_disable_failure_preserves_held_sink_open_path_on_live_vbus() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     tcpc.fail_attach.store(true, Ordering::SeqCst);
     settle_cc(&tcpc, SNK_CC1).await;
     tcpc.fail_attach.store(false, Ordering::SeqCst);
@@ -691,7 +678,7 @@ fn test_disable_from_attached_source_discharges_residual_vbus() {
 #[fuchsia::test(logging = false)]
 async fn test_disable_failure_from_attached_source_holds_partner_without_resourcing() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     settle_cc(&tcpc, SRC_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
     tcpc.discharge_writes.lock().clear();
@@ -740,7 +727,7 @@ async fn test_disable_failure_from_attached_source_holds_partner_without_resourc
 #[fuchsia::test(logging = false)]
 async fn test_recover_from_reset_from_attached_source_discharges_residual_vbus() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     settle_cc(&tcpc, SRC_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
     tcpc.discharge_writes.lock().clear();
@@ -981,7 +968,7 @@ fn test_vbus_alert_queued_during_error_recovery_runs_after_hold() {
 #[fuchsia::test(logging = false)]
 async fn test_recover_from_reset_retries_transient_role_write_and_caller_retry() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     settle_cc(&tcpc, SNK_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
 
@@ -1049,7 +1036,7 @@ fn test_recover_from_reset_failed_force_open_refreshes_error_recovery_hold() {
 #[fuchsia::test(logging = false)]
 async fn test_disable_sink_close_retries_and_recovers_on_vbus_alert() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     settle_cc(&tcpc, SNK_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
 
@@ -1211,7 +1198,7 @@ fn test_lifecycle_transitions_preserve_active_vsafe0v_countdown_and_wake_lease()
 #[fuchsia::test]
 async fn test_disable_sink_under_external_supply_closes_sink_without_force_discharge() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     settle_cc(&tcpc, SNK_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
 
@@ -1232,7 +1219,7 @@ async fn test_disable_sink_under_external_supply_closes_sink_without_force_disch
 #[fuchsia::test(logging = false)]
 async fn test_recover_from_reset_runs_on_port_reset_before_power_writes() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     settle_cc(&tcpc, SNK_CC1).await;
 
     tcpc.fail_discharge_until_port_reset.store(true, Ordering::SeqCst);
@@ -1270,7 +1257,7 @@ async fn test_recover_from_reset_runs_on_port_reset_before_power_writes() {
 #[fuchsia::test]
 async fn test_drp_reapplies_toggle_role_in_on_unattached_across_enable_and_reset() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     tcpc.reapply_drp_in_unattached.store(true, Ordering::SeqCst);
 
     // 1. `set_enabled(true)` writes `STATIC_RD`, then `on_unattached` restores `DRP_RD`, and a
@@ -1302,7 +1289,7 @@ async fn test_drp_reapplies_toggle_role_in_on_unattached_across_enable_and_reset
 #[fuchsia::test(logging = false)]
 async fn test_recover_from_reset_unsynced_role_blocks_cc_decode_and_self_heals() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     settle_cc(&tcpc, SRC_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
 
@@ -1618,7 +1605,7 @@ fn test_recover_from_reset_forwards_wake_lease_to_callbacks() {
 #[fuchsia::test(logging = false)]
 async fn test_disabled_retry_closes_sink_even_when_role_sync_fails() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope).await;
+    let tcpc = unattached_drp(&scope).await;
     settle_cc(&tcpc, SNK_CC1).await;
     tcpc.set_enabled(false, None).await.unwrap();
 

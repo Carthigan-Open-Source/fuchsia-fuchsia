@@ -4,27 +4,18 @@
 
 //! Tests for behavior the USB Type-C (R2.5) spec requires.
 
-use super::*;
+use super::{settle_cc as settle, *};
 use CcPinState::{SnkDefault, SnkPower1_5, SnkPower3_0};
 
-const SNK_CC1: CcStatus = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
 const SNK_CC1_3A0: CcStatus = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open);
-const SRC_CC1: CcStatus = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
-const OPEN: CcStatus = CcStatus::new(CcPinState::Open, CcPinState::Open);
 /// A DTS Source advertising Default USB Power (R2.5 Table B-2: `Rp` for 3 A and 1.5 A).
 const DTS_DEFAULT: CcStatus = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::SnkPower1_5);
+
 /// Creates a zero-debounce fake entered into `Unattached`.
 async fn unattached(scope: &fasync::Scope) -> Arc<FakeTcpc> {
     let tcpc = FakeTcpc::new(scope, OPEN);
     tcpc.sync_initial_state(None).await.unwrap();
     tcpc
-}
-
-/// Drives a CC change to `cc` and waits for any debounce to finish.
-async fn settle(tcpc: &Arc<FakeTcpc>, cc: CcStatus) {
-    tcpc.set_cc(cc);
-    tcpc.handle_cc_status(None).await.unwrap();
-    tcpc.wait_for_debounce().await;
 }
 
 /// Verifies that a DTS Source's current is decoded from its pair of `Rp` values (R2.5 §B.2.4.2.1
@@ -155,7 +146,7 @@ fn test_rp_change_during_cc_debounce_honors_rp_value_change() {
 
     let mut exec = fasync::TestExecutor::new_with_fake_time();
     let scope = fasync::Scope::new();
-    let tcpc = FakeTcpc::new_with_port(
+    let tcpc = FakeTcpc::new_drp_with_port(
         TypecPort::new(scope.to_handle())
             .with_cc_debounce(CC_DEBOUNCE)
             .with_pd_debounce(zx::BootDuration::ZERO)
@@ -315,7 +306,7 @@ fn test_rp_fall_chatter_and_vbus_loss_cancellation() {
     exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
     let scope = fasync::Scope::new();
     let rp_window = fasync::MonotonicDuration::from_nanos(DEFAULT_T_RP_VALUE_CHANGE.into_nanos());
-    let tcpc = FakeTcpc::new_with_port(
+    let tcpc = FakeTcpc::new_drp_with_port(
         TypecPort::new(scope.to_handle())
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO),
@@ -389,7 +380,7 @@ fn test_default_rp_value_change() {
     let scope = fasync::Scope::new();
     let rp_debounce = fasync::MonotonicDuration::from_nanos(DEFAULT_T_RP_VALUE_CHANGE.into_nanos());
 
-    let tcpc = FakeTcpc::new_with_port(
+    let tcpc = FakeTcpc::new_drp_with_port(
         TypecPort::new(scope.to_handle())
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO),
@@ -431,7 +422,7 @@ fn test_rp_fall_commits_on_expiry_read_error() {
     let scope = fasync::Scope::new();
     let rp_debounce = fasync::MonotonicDuration::from_nanos(DEFAULT_T_RP_VALUE_CHANGE.into_nanos());
 
-    let tcpc = FakeTcpc::new_with_port(
+    let tcpc = FakeTcpc::new_drp_with_port(
         TypecPort::new(scope.to_handle())
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO),
@@ -477,7 +468,7 @@ fn test_rp_rise_expiry_read_error_retries_once() {
     let scope = fasync::Scope::new();
     let rp_debounce = fasync::MonotonicDuration::from_nanos(DEFAULT_T_RP_VALUE_CHANGE.into_nanos());
 
-    let tcpc = FakeTcpc::new_with_port(
+    let tcpc = FakeTcpc::new_drp_with_port(
         TypecPort::new(scope.to_handle())
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO),
@@ -782,4 +773,39 @@ fn test_disabled_state_spec_obligations_per_4_5_2_2_1() {
     assert_eq!(*h.tcpc.hw_role.lock(), Some(RoleControl::STATIC_RD));
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
     h.cancel_scope();
+}
+
+/// Verifies that a DRP leaving `AttachWait.SNK` on `SNK.Open` enters `Unattached.SRC` (R2.5
+/// §4.5.2.2.4.2), while a Sink-only port returns to `Unattached.SNK`.
+#[fuchsia::test]
+async fn test_attach_wait_snk_exit_enters_unattached_src_for_drp() {
+    let scope = fasync::Scope::new();
+    for (port_type, state) in
+        [(PortType::Drp, TypecState::UnattachedSrc), (PortType::Sink, TypecState::UnattachedSnk)]
+    {
+        let tcpc = unattached_tcpc(&scope, port_type).await;
+        let gate = tcpc.port.debounce_gate().lock().await;
+        tcpc.set_cc(SNK_CC1);
+        tcpc.handle_cc_status(None).await.unwrap();
+        tcpc.set_cc(OPEN);
+        tcpc.handle_cc_status(None).await.unwrap();
+        drop(gate);
+        tcpc.wait_for_debounce().await;
+        assert_eq!(tcpc.typec_state(), state);
+    }
+}
+
+/// Verifies that a `PortType::Sink` port ignores partners it would have to source (`SRC.Rd`) in
+/// `sample_attachable_role` and `handle_cc_status` (R2.5 §4.5.1.4).
+#[fuchsia::test]
+async fn test_sink_port_ignores_sink_partners() {
+    let scope = fasync::Scope::new();
+    let sink = unattached_tcpc(&scope, PortType::Sink).await;
+    assert_eq!(sink.port_type(), PortType::Sink);
+
+    sink.set_cc(SRC_CC1);
+    assert_eq!(sink.sample_attachable_role().await.unwrap(), None);
+    settle(&sink, SRC_CC1).await;
+    assert_eq!(sink.typec_state(), TypecState::UnattachedSnk);
+    assert!(sink.events.lock().is_empty());
 }

@@ -12,7 +12,7 @@
 
 use crate::actor::{Action, CcSampleMode, run_command};
 use crate::cc::{Accessory, CcStatus, PowerRole, RoleControl, RpValue};
-use crate::port::{DebounceDirection, TypecPort, TypecState};
+use crate::port::{DebounceDirection, PortType, TypecPort, TypecState};
 use anyhow::Result;
 use fidl_next_fuchsia_hardware_usb_connector as fconnector;
 use log::debug;
@@ -400,6 +400,11 @@ pub trait TypecExt: Typec {
     /// [`PortController::write_vbus_discharge`] failed.
     fn is_vbus_discharge_armed(&self) -> bool {
         self.typec().state.lock().runner.hw.vbus_discharge.is_enabled()
+    }
+
+    /// Returns the configured [`PortType`].
+    fn port_type(&self) -> PortType {
+        self.typec().state.lock().machine.port_type
     }
 
     /// Disables (`false`) or re-enables (`true`) CC terminations; a no-op if already in that

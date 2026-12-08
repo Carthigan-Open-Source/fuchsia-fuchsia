@@ -79,7 +79,7 @@ impl Machine {
             // `Unattached.SNK`, a still-asserted `Rp` re-enters `AttachWait.SNK` and `tCCDebounce`.
             Event::VbusChanged { .. } => {
                 self.telemetry.disconnect_count += 1;
-                self.enter_unattached(Some(PowerRole::Sink))
+                self.enter_unattached(PowerRole::Sink, Some(PowerRole::Sink))
             }
             // Partner still present on the same CC pin(s): debounce `Rp` rises strictly by
             // pin-pair (`tRpValueChange`, R2.5 §4.5.2.3, §B.2.4.2.2.2, §B.2.4.2.4.2) and `Rp`

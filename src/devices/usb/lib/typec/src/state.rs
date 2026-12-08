@@ -8,15 +8,15 @@ mod sink;
 
 use self::sink::{SinkAttachSample, SinkStage};
 use crate::cc::{Accessory, CcPinState, CcStatus, PowerRole, RpValue};
-use crate::port::{DebounceDirection, TypecState};
+use crate::port::{DebounceDirection, PortType, TypecState};
 use fidl_next_fuchsia_hardware_usb_connector as fconnector;
 
 /// Connection phase of [`Machine`]; projected onto [`TypecState`] by [`Machine::typec_state`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    /// Port is unattached or actively DRP-toggling (`Looking4Connection`).
-    #[default]
-    Unattached,
+    /// Port is unattached or actively DRP-toggling (`Looking4Connection`), seeded for the given
+    /// [`PowerRole`] (`Unattached.SNK` or `Unattached.SRC`).
+    Unattached(PowerRole),
     /// `AttachWait.{SNK,SRC}`: qualifying a partner termination before committing `Attached`.
     AttachWait { role: PowerRole, stage: AttachWaitStage },
     /// `Attached.SNK` or `DebugAccessory.SNK`: `cc_status` fixes the attach-time CC pins
@@ -75,6 +75,9 @@ pub(crate) struct Machine {
     phase: Phase,
     /// Whether an `Rp/Rp` Sink Debug Accessory (e.g. SuzyQ) may enter `Attached.SNK`.
     pub(crate) sink_debug_accessory_mode: bool,
+    /// Port type; a [`PortType::Sink`] port ignores partners it would have to source (`Rd`,
+    /// `Ra/Ra`, `Rd/Rd`; R2.5 §4.5.1.4).
+    pub(crate) port_type: PortType,
     /// In `AttachWait.SNK`, the earliest sample at the lowest `Rp` level seen since `tCCDebounce`
     /// started; [`Self::commit_attached`] commits both its CC pins and `Rp` when `Rp` rose during
     /// attach qualification and debounces the higher sample for `tRpValueChange` (R2.5 §4.5.2.3).
@@ -88,8 +91,9 @@ impl Machine {
         Self {
             cc_status: CcStatus::new(CcPinState::Open, CcPinState::Open),
             disabled: false,
-            phase: Phase::Unattached,
+            phase: Phase::Unattached(PowerRole::Sink),
             sink_debug_accessory_mode: false,
+            port_type: PortType::Sink,
             sink_attach_base: None,
             telemetry: Telemetry::new(),
         }
@@ -101,7 +105,8 @@ impl Machine {
             return TypecState::Disabled;
         }
         match self.phase {
-            Phase::Unattached => TypecState::UnattachedSnk,
+            Phase::Unattached(PowerRole::Source) => TypecState::UnattachedSrc,
+            Phase::Unattached(PowerRole::Sink) => TypecState::UnattachedSnk,
             Phase::AttachWait { role: PowerRole::Sink, .. } => TypecState::AttachWaitSnk,
             Phase::AttachWait { role: PowerRole::Source, .. } => TypecState::AttachWaitSrc,
             Phase::AttachedSnk { cc_status, .. } if self.is_debug_accessory(cc_status) => {
@@ -186,7 +191,7 @@ impl Machine {
                 stage: AttachWaitStage::DebouncingCc | AttachWaitStage::WaitingForVbus,
                 ..
             } => Some(self.cc_status),
-            Phase::Unattached
+            Phase::Unattached(_)
             | Phase::AttachWait {
                 stage: AttachWaitStage::DebouncingSnkExit | AttachWaitStage::Held,
                 ..
@@ -254,20 +259,20 @@ impl Machine {
         self.set_phase(Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held });
     }
 
-    /// Enters `Phase::Unattached`, clearing any pre-`Unattached` partner termination from
+    /// Enters `Phase::Unattached(role)`, clearing any pre-`Unattached` partner termination from
     /// [`Self::cc_status`] and reporting whether one was present (`resample_cc`).
-    fn enter_unattached(&mut self, detached_from: Option<PowerRole>) -> Step {
+    fn enter_unattached(&mut self, role: PowerRole, detached_from: Option<PowerRole>) -> Step {
         let resample_cc = self.classify(self.cc_status).is_some();
         if resample_cc {
             self.cc_status = CcStatus::default();
         }
-        self.set_phase(Phase::Unattached);
+        self.set_phase(Phase::Unattached(role));
         Step::Advanced(Some(Effect::EnterUnattached { detached_from, resample_cc }))
     }
 
     /// Settles `phase` when cancelling an uncommitted debounce (`AttachedSrc { disconnecting: true
     /// }` or `SinkStage::DebouncingRp*` returns to steady attachment while keeping the committed
-    /// `Rp` level; `Unattached` and `AttachWait` clear `cc_status` in `Unattached`).
+    /// `Rp` level; `Unattached` preserves its seed while `AttachWait` resets to `Unattached.SNK`).
     pub(crate) fn cancel_debounce(&mut self) {
         if self.uncommitted_debounce_direction().is_some() {
             self.telemetry.debounce_cancelled_count += 1;
@@ -285,9 +290,12 @@ impl Machine {
                 self.set_sink_stage(cc_status, rp, SinkStage::Steady);
             }
             Phase::AttachedSnk { stage: SinkStage::Steady, .. } => {}
-            Phase::Unattached | Phase::AttachWait { .. } => {
+            Phase::Unattached(_) => {
                 self.cc_status = CcStatus::default();
-                self.set_phase(Phase::Unattached);
+            }
+            Phase::AttachWait { .. } => {
+                self.cc_status = CcStatus::default();
+                self.set_phase(Phase::Unattached(PowerRole::Sink));
             }
         }
     }
@@ -311,7 +319,7 @@ impl Machine {
             self.telemetry.debounce_cancelled_count += 1;
         }
         self.cc_status = CcStatus::default();
-        self.set_phase(Phase::Unattached);
+        self.set_phase(Phase::Unattached(PowerRole::Sink));
     }
 
     /// Advances the state machine on `event` by dispatching on the current [`Phase`].
@@ -323,7 +331,7 @@ impl Machine {
         let prev_cc = std::mem::replace(&mut self.cc_status, cc);
 
         match self.phase {
-            Phase::Unattached => self.enter_attach_wait(None, cc),
+            Phase::Unattached(role) => self.enter_attach_wait(WaitOrigin::Unattached(role), cc),
             Phase::AttachWait { role, stage } => {
                 self.attach_wait_transition(role, stage, event, prev_cc)
             }
@@ -351,7 +359,7 @@ impl Machine {
             // Ignore intermediate hardware DRP toggle samples (`Looking4Connection == 1`) while
             // `Unattached`.
             Event::CcChanged(cc) => {
-                matches!(self.phase, Phase::Unattached) && cc.looking4connection
+                matches!(self.phase, Phase::Unattached(_)) && cc.looking4connection
             }
         }
     }
@@ -370,11 +378,16 @@ impl Machine {
             {
                 Step::Absorbed
             }
-            // `tPDDebounce` elapsed with CC still Open (USB Type-C R2.5 §4.5.2.2.4.2).
+            // `tPDDebounce` elapsed with CC still Open (USB Type-C R2.5 §4.5.2.2.4.2): a DRP
+            // enters `Unattached.SRC` rather than `Unattached.SNK`.
             (AttachWaitStage::DebouncingSnkExit, Event::DebounceExpired { cc, .. })
                 if self.classify(cc).is_none() =>
             {
-                self.enter_unattached(None)
+                let unattached_role = match self.port_type {
+                    PortType::Drp => PowerRole::Source,
+                    PortType::Sink => PowerRole::Sink,
+                };
+                self.enter_unattached(unattached_role, None)
             }
             // A held partner stays held until its terminations change.
             (AttachWaitStage::Held, Event::CcChanged(cc))
@@ -428,7 +441,7 @@ impl Machine {
                 if self.uncommitted_debounce_direction().is_some() {
                     self.telemetry.debounce_cancelled_count += 1;
                 }
-                self.enter_attach_wait(Some(role), cc)
+                self.enter_attach_wait(WaitOrigin::AttachWait(role), cc)
             }
         }
     }
@@ -467,15 +480,14 @@ impl Machine {
             // `tSRCDisconnect` elapsed without `Rd` returning: commit detach.
             Event::DebounceExpired { .. } if disconnecting => {
                 self.telemetry.disconnect_count += 1;
-                self.enter_unattached(Some(PowerRole::Source))
+                self.enter_unattached(PowerRole::Sink, Some(PowerRole::Source))
             }
             _ => Step::Absorbed,
         }
     }
 
-    /// Transitions from `current_wait_role` (`None` when in `Unattached`) into `AttachWait` or the
-    /// appropriate `Open` exit path for `cc`.
-    fn enter_attach_wait(&mut self, current_wait_role: Option<PowerRole>, cc: CcStatus) -> Step {
+    /// Transitions from `origin` into `AttachWait` or the appropriate `Open` exit path for `cc`.
+    fn enter_attach_wait(&mut self, origin: WaitOrigin, cc: CcStatus) -> Step {
         match self.classify(cc) {
             Some(ClassifiedPartner { role, attachable }) => {
                 let stage =
@@ -483,15 +495,16 @@ impl Machine {
                 self.set_phase(Phase::AttachWait { role, stage });
                 // A new `tCCDebounce` starts, so an `Rp` change seen before it is already settled.
                 self.sink_attach_base = None;
-                if current_wait_role == Some(role) {
+                if matches!(origin, WaitOrigin::AttachWait(r) if r == role) {
                     Step::Advanced(None)
                 } else {
                     Step::Advanced(Some(Effect::EnterAttachWait(role)))
                 }
             }
-            None => match current_wait_role {
-                // `AttachWait.SNK -> Unattached.SNK` requires `tPDDebounce` (R2.5 §4.5.2.2.4.2).
-                Some(PowerRole::Sink) => {
+            None => match origin {
+                // `AttachWait.SNK -> Unattached.{SNK,SRC}` requires `tPDDebounce` (R2.5
+                // §4.5.2.2.4.2).
+                WaitOrigin::AttachWait(PowerRole::Sink) => {
                     self.set_phase(Phase::AttachWait {
                         role: PowerRole::Sink,
                         stage: AttachWaitStage::DebouncingSnkExit,
@@ -499,9 +512,14 @@ impl Machine {
                     Step::Advanced(None)
                 }
                 // `AttachWait.SRC` exits immediately on `SRC.Open`, a DRP to `Unattached.SNK` (R2.5
-                // §4.5.2.2.8.2). In `Unattached`, `Looking4Connection == 0` with `Open` or lone
-                // `SRC.Ra` means autonomous DRP toggling halted and must be re-armed.
-                Some(PowerRole::Source) | None => self.enter_unattached(None),
+                // §4.5.2.2.8.2).
+                WaitOrigin::AttachWait(PowerRole::Source) => {
+                    self.enter_unattached(PowerRole::Sink, None)
+                }
+                // Already in `Unattached`: preserve `Phase::Unattached(role)` (`Unattached.SRC` vs
+                // `Unattached.SNK`, R2.5 §4.5.2.2.7.2) while re-arming connection detection when
+                // `Looking4Connection == 0` reported `Open` or lone `SRC.Ra`.
+                WaitOrigin::Unattached(role) => self.enter_unattached(role, None),
             },
         }
     }
@@ -518,7 +536,7 @@ impl Machine {
             PowerRole::Sink => {
                 let Some(cc_rp) = cc.sink_rp_level() else {
                     debug_assert!(false, "attachable Sink CC must have an Rp level: {cc:?}");
-                    return self.enter_attach_wait(Some(PowerRole::Sink), cc);
+                    return self.enter_attach_wait(WaitOrigin::AttachWait(PowerRole::Sink), cc);
                 };
                 let (cc_status, rp, stage) = match sink_base {
                     Some(base) if base.rp < cc_rp => {
@@ -560,8 +578,17 @@ impl Machine {
     }
 
     /// Returns the [`PowerRole`] `cc` may attach as on this port.
+    /// A [`PortType::Sink`] port ignores partners it would have to source (`Rd`, `Ra/Ra`,
+    /// `Rd/Rd`).
     pub(crate) fn attachable_role(&self, cc: CcStatus) -> Option<PowerRole> {
-        cc.attachable_role(self.sink_debug_accessory_mode)
+        cc.attachable_role(self.sink_debug_accessory_mode).filter(|role| self.allows_role(*role))
+    }
+
+    const fn allows_role(&self, role: PowerRole) -> bool {
+        match self.port_type {
+            PortType::Drp => true,
+            PortType::Sink => matches!(role, PowerRole::Sink),
+        }
     }
 
     /// Classifies `cc` into an attachable or held [`ClassifiedPartner`], or `None` when open or
@@ -583,7 +610,9 @@ impl Machine {
                 None => None,
             }
         };
-        unattachable_role.map(|role| ClassifiedPartner { role, attachable: false })
+        unattachable_role
+            .filter(|role| self.allows_role(*role))
+            .map(|role| ClassifiedPartner { role, attachable: false })
     }
 
     /// Advances the state machine on initial hardware sync (`sync_initial_state`): commits
@@ -597,7 +626,7 @@ impl Machine {
             return Step::Absorbed;
         }
         if vbus_ready
-            && self.phase == Phase::Unattached
+            && matches!(self.phase, Phase::Unattached(_))
             && !cc.looking4connection
             && self.attachable_role(cc) == Some(PowerRole::Sink)
         {
@@ -622,9 +651,11 @@ impl Machine {
                 step = self.transition(Event::VbusChanged { cc, vbus_ready });
             }
         }
-        if self.phase == Phase::Unattached && step == Step::Absorbed {
+        if let Phase::Unattached(role) = self.phase
+            && step == Step::Absorbed
+        {
             self.cc_status = cc;
-            step = self.enter_unattached(None);
+            step = self.enter_unattached(role, None);
         }
         step
     }
@@ -668,7 +699,7 @@ impl Machine {
     /// `vSafe0V` is debounced (`Unattached`, including while `Disabled`, or `AttachWait.SRC`,
     /// where residual VBUS from a prior session may still be decaying toward `vSafe0V`).
     pub(crate) const fn allows_vsafe0v_disarm(&self) -> bool {
-        matches!(self.phase, Phase::Unattached)
+        matches!(self.phase, Phase::Unattached(_))
             || (!self.disabled
                 && matches!(self.phase, Phase::AttachWait { role: PowerRole::Source, .. }))
     }
@@ -684,8 +715,15 @@ impl Machine {
     /// Returns `true` if the current phase permits invoking [`crate::Typec::on_vsafe0v`]
     /// (`Unattached`, including while `Disabled`).
     pub(crate) const fn allows_on_vsafe0v(&self) -> bool {
-        matches!(self.phase, Phase::Unattached)
+        matches!(self.phase, Phase::Unattached(_))
     }
+}
+
+/// Prior phase passed to [`Machine::enter_attach_wait`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitOrigin {
+    Unattached(PowerRole),
+    AttachWait(PowerRole),
 }
 
 /// Partner role and whether its terminations can reach `Attached.*` rather than staying `Held`.
@@ -736,7 +774,7 @@ impl Event {
 pub(crate) enum DebounceTimer {
     /// `tCCDebounce` before `AttachWait.* -> Attached.*`.
     CcAttach,
-    /// `tPDDebounce` before `AttachWait.SNK -> Unattached.SNK`.
+    /// `tPDDebounce` before `AttachWait.SNK -> Unattached.{SNK,SRC}`.
     SnkExit,
     /// `tSRCDisconnect` before `Attached.SRC -> Unattached`.
     SrcDisconnect,

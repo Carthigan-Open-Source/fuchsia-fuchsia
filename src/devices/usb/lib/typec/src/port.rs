@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Type-C port state container ([`TypecPort`]), public state enums ([`TypecState`],
+//! Type-C port state container ([`TypecPort`]), public state enums ([`TypecState`], [`PortType`],
 //! [`DebounceDirection`]), and debounce timing configuration.
 
 use crate::cc::PowerRole;
@@ -52,10 +52,13 @@ pub(crate) const DEFAULT_VSAFE0V_DEBOUNCE: zx::BootDuration = zx::BootDuration::
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum TypecState {
-    /// `Unattached.SNK`: presenting `Rd` (static, or as the autonomous DRP toggle seed;
-    /// controller-managed DRP toggling is also reported here while searching).
+    /// `Unattached.SNK`: unattached Sink state (also reported while a DRP searches from
+    /// `Unattached.SNK`).
     #[default]
     UnattachedSnk,
+    /// `Unattached.SRC`: unattached state entered when a [`PortType::Drp`] port exits
+    /// `AttachWait.SNK` on `SNK.Open` (R2.5 §4.5.2.2.4.2).
+    UnattachedSrc,
     /// `AttachWait.SNK`: debouncing a Source's `Rp` (`tCCDebounce`) and waiting for VBUS. Also
     /// holds an `Rp/Rp` Debug Accessory when Sink Debug Accessory Mode is disabled. A Source whose
     /// attach failed is held the same way.
@@ -82,6 +85,7 @@ impl TypecState {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::UnattachedSnk => "Unattached.SNK",
+            Self::UnattachedSrc => "Unattached.SRC",
             Self::AttachWaitSnk => "AttachWait.SNK",
             Self::AttachedSnk => "Attached.SNK",
             Self::DebugAccessorySnk => "DebugAccessory.SNK",
@@ -94,7 +98,7 @@ impl TypecState {
     /// Returns `true` in an `Unattached` state.
     pub const fn is_unattached(self) -> bool {
         match self {
-            Self::UnattachedSnk => true,
+            Self::UnattachedSnk | Self::UnattachedSrc => true,
             Self::AttachWaitSnk
             | Self::AttachedSnk
             | Self::DebugAccessorySnk
@@ -115,6 +119,7 @@ impl TypecState {
         match self {
             Self::AttachedSrc => true,
             Self::UnattachedSnk
+            | Self::UnattachedSrc
             | Self::AttachWaitSnk
             | Self::AttachedSnk
             | Self::DebugAccessorySnk
@@ -128,9 +133,37 @@ impl TypecState {
         match self {
             Self::AttachedSnk | Self::DebugAccessorySnk => Some(PowerRole::Sink),
             Self::AttachedSrc => Some(PowerRole::Source),
-            Self::UnattachedSnk | Self::AttachWaitSnk | Self::AttachWaitSrc | Self::Disabled => {
-                None
-            }
+            Self::UnattachedSnk
+            | Self::UnattachedSrc
+            | Self::AttachWaitSnk
+            | Self::AttachWaitSrc
+            | Self::Disabled => None,
+        }
+    }
+}
+
+/// Type-C port type (USB Type-C R2.5, Section 4.5.1.4).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PortType {
+    /// Sink-only port; ignores partner terminations it would have to source (`SRC.Rd`,
+    /// `SRC.Ra/SRC.Ra`, `SRC.Rd/SRC.Rd`).
+    #[default]
+    Sink,
+    /// Dual-Role Power port; attaches as Source or Sink and transitions to
+    /// [`TypecState::UnattachedSrc`] when leaving `AttachWait.SNK` on `SNK.Open`.
+    ///
+    /// Without `Try.SNK` (USB Type-C R2.5 §4.5.1.4.1), a DRP-to-DRP connection resolves roles at
+    /// random, so a battery-powered device may attach as Source.
+    Drp,
+}
+
+impl PortType {
+    /// Inspect label.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sink => "sink",
+            Self::Drp => "drp",
         }
     }
 }
@@ -204,6 +237,7 @@ impl fmt::Debug for TypecPort {
                 .field("vbus_sink_enabled", &state.runner.hw.vbus_sink.is_enabled())
                 .field("role_control_synced", &state.runner.hw.role_control_synced)
                 .field("is_disabled", &state.machine.is_disabled())
+                .field("port_type", &state.machine.port_type)
                 .field("sink_debug_accessory_mode", &state.machine.sink_debug_accessory_mode);
             Some(state.machine.telemetry.last_updated_time)
         } else {
@@ -226,9 +260,9 @@ impl fmt::Debug for TypecPort {
 }
 
 impl TypecPort {
-    /// Creates a new [`TypecPort`] with USB Type-C timing (`tCCDebounce` 170ms, `tPDDebounce`
-    /// 20ms, `tSRCDisconnect` 0ms, `tRpValueChange` 15ms, `tErrorRecovery` 100ms), a 650ms
-    /// discharge bound, no `vSafe0V` debounce, and `DebugAccessory.SNK` disabled.
+    /// Creates a new [`PortType::Sink`] [`TypecPort`] with USB Type-C timing (`tCCDebounce`
+    /// 170ms, `tPDDebounce` 20ms, `tSRCDisconnect` 0ms, `tRpValueChange` 15ms, `tErrorRecovery`
+    /// 100ms), a 650ms discharge bound, no `vSafe0V` debounce, and `DebugAccessory.SNK` disabled.
     ///
     /// Cancelling `scope` aborts in-flight runner tasks and timers without invoking detach
     /// callbacks (whereas closing `scope` blocks new actor spawns and timers while letting an
@@ -328,6 +362,12 @@ impl TypecPort {
     /// armed without a real-time timer.
     pub const fn with_discharge_timeout(mut self, discharge_timeout: zx::BootDuration) -> Self {
         self.config.discharge_timeout = discharge_timeout;
+        self
+    }
+
+    /// Configures the [`PortType`] (defaults to [`PortType::Sink`]).
+    pub fn with_port_type(self, port_type: PortType) -> Self {
+        self.state.lock().machine.port_type = port_type;
         self
     }
 

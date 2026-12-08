@@ -691,7 +691,7 @@ async fn test_unattached_without_detach_preserves_live_vbus() {
     drop(gate);
     tcpc.wait_for_debounce().await;
 
-    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSrc);
     assert!(!tcpc.is_vbus_discharge_armed());
     assert_eq!(*tcpc.discharge_writes.lock(), vec![false]);
     assert!(tcpc.sink_writes.lock().is_empty());
@@ -792,7 +792,7 @@ async fn test_power_path_write_error_invalidates_cache() {
     tcpc.handle_cc_status(None).await.unwrap();
     drop(gate);
     tcpc.wait_for_debounce().await;
-    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSrc);
     assert!(tcpc.is_vbus_discharge_armed());
     assert_eq!(*tcpc.discharge_writes.lock(), vec![true]);
 
@@ -900,7 +900,7 @@ fn test_held_sink_open_path_preserved_on_live_vbus_cc_dropout() {
     h.cc_alert(OPEN, None).unwrap();
     assert!(h.advance(DEFAULT_T_PD_DEBOUNCE));
 
-    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert_eq!(h.tcpc.typec_state(), TypecState::UnattachedSrc);
     assert_eq!(*h.tcpc.sink_writes.lock(), vec![true]);
     assert!(!h.tcpc.is_vbus_discharge_armed());
     assert_eq!(*h.tcpc.discharge_writes.lock(), vec![false]);
@@ -1155,7 +1155,7 @@ async fn test_unattached_vbus_read_error_fallbacks() {
         tcpc.set_vbus_present_err_once("transient vbus_present read error on cc dropout");
         tcpc.handle_cc_status(None).await.unwrap();
         tcpc.wait_for_debounce().await;
-        assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+        assert_eq!(tcpc.typec_state(), TypecState::UnattachedSrc);
         assert!(!tcpc.is_vbus_discharge_armed());
         assert!(tcpc.sink_writes.lock().is_empty());
         assert!(tcpc.discharge_writes.lock().is_empty());
@@ -1285,7 +1285,7 @@ async fn test_persistent_discharge_disarm_failure_on_attach() {
 #[fuchsia::test]
 async fn test_unsupported_vbus_discharge_stays_disarmed_without_holding_lease() {
     let scope = fasync::Scope::new();
-    let tcpc = FakeTcpc::new_with_port(
+    let tcpc = FakeTcpc::new_drp_with_port(
         TypecPort::new(scope.to_handle())
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_vsafe0v_debounce(zx::BootDuration::ZERO),

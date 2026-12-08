@@ -7,11 +7,21 @@ use crate::cc::{Accessory, CcPinState, CcStatus, PowerRole, RpValue};
 use crate::port::*;
 use fidl_next_fuchsia_hardware_usb_connector::Orientation;
 
+/// Returns a [`Machine`] for a [`PortType::Drp`] port, which accepts Sink and Source partners.
+fn drp_machine() -> Machine {
+    let mut machine = Machine::new();
+    machine.port_type = PortType::Drp;
+    machine
+}
+
 /// Verifies that `TypecState`, `DebounceDirection`, `DebounceTimer`, and `Phase::debounce_timer`
 /// format labels and report state predicates.
 #[fuchsia::test]
 fn test_typec_state_predicates() {
     assert!(!TypecState::UnattachedSnk.is_attached());
+    assert!(TypecState::UnattachedSnk.is_unattached());
+    assert!(!TypecState::UnattachedSrc.is_attached());
+    assert!(TypecState::UnattachedSrc.is_unattached());
     assert!(!TypecState::AttachWaitSnk.is_attached());
     assert!(TypecState::AttachedSnk.is_attached());
     assert!(TypecState::DebugAccessorySnk.is_attached());
@@ -29,6 +39,7 @@ fn test_typec_state_predicates() {
     assert_eq!(TypecState::AttachedSrc.power_role(), Some(PowerRole::Source));
     assert_eq!(TypecState::AttachWaitSnk.power_role(), None);
     assert_eq!(TypecState::UnattachedSnk.power_role(), None);
+    assert_eq!(TypecState::UnattachedSrc.power_role(), None);
 
     assert_eq!(DebounceDirection::Attach.as_str(), "attach");
     assert_eq!(DebounceDirection::Disconnect.as_str(), "disconnect");
@@ -39,7 +50,7 @@ fn test_typec_state_predicates() {
     assert_eq!(DebounceTimer::RpValueChange.as_str(), "rp_value_change");
 
     let cc = CcStatus::default();
-    assert_eq!(Phase::Unattached.debounce_timer(), None);
+    assert_eq!(Phase::Unattached(PowerRole::Sink).debounce_timer(), None);
     assert_eq!(
         Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc }
             .debounce_timer(),
@@ -91,6 +102,7 @@ fn test_typec_state_predicates() {
 
     for (state, label) in [
         (TypecState::UnattachedSnk, "Unattached.SNK"),
+        (TypecState::UnattachedSrc, "Unattached.SRC"),
         (TypecState::AttachWaitSnk, "AttachWait.SNK"),
         (TypecState::AttachWaitSrc, "AttachWait.SRC"),
         (TypecState::AttachedSnk, "Attached.SNK"),
@@ -107,7 +119,7 @@ fn test_typec_state_predicates() {
 /// `cancel_debounce`, `set_disabled`, and `reset_to_disconnected`.
 #[fuchsia::test]
 fn test_machine_phase_projections_and_lifecycle_controls() {
-    let mut machine = Machine::new();
+    let mut machine = drp_machine();
     let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
     let src_cc2 = CcStatus::new(CcPinState::Open, CcPinState::SrcRd);
     let snk_dbg = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::SnkDefault);
@@ -144,7 +156,7 @@ fn test_machine_phase_projections_and_lifecycle_controls() {
     assert_eq!(machine.typec_state(), TypecState::AttachWaitSrc);
     assert_eq!(machine.orientation(), Some(Orientation::Reverse));
     machine.cancel_debounce();
-    assert_eq!(machine.phase, Phase::Unattached);
+    assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
     assert_eq!(machine.typec_state(), TypecState::UnattachedSnk);
     assert_eq!(machine.uncommitted_debounce_direction(), None);
     assert_eq!(machine.telemetry.debounce_cancelled_count, 1);
@@ -155,7 +167,7 @@ fn test_machine_phase_projections_and_lifecycle_controls() {
         stage: AttachWaitStage::DebouncingCc,
     });
     machine.reset_to_disconnected();
-    assert_eq!(machine.phase, Phase::Unattached);
+    assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
     assert_eq!(machine.typec_state(), TypecState::UnattachedSnk);
     assert_eq!(machine.uncommitted_debounce_direction(), None);
     assert_eq!(machine.telemetry.debounce_cancelled_count, 2);
@@ -187,7 +199,7 @@ fn test_machine_phase_projections_and_lifecycle_controls() {
     assert!(!machine.set_disabled(false));
 
     machine.reset_to_disconnected();
-    assert_eq!(machine.phase, Phase::Unattached);
+    assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
     assert_eq!(machine.typec_state(), TypecState::UnattachedSnk);
     assert!(machine.typec_state().is_unattached());
     assert!(!machine.typec_state().is_attached());
@@ -291,20 +303,20 @@ fn test_transition_table_arms() {
     }
 
     let cases = [
-        // --- Phase::Unattached ---
+        // --- Phase::Unattached(PowerRole::Sink) ---
         Case {
-            initial: Phase::Unattached,
+            initial: Phase::Unattached(PowerRole::Sink),
             sink_debug: false,
             event: Event::CcChanged(searching),
-            next: Phase::Unattached,
+            next: Phase::Unattached(PowerRole::Sink),
             step: Step::Absorbed,
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::Unattached,
+            initial: Phase::Unattached(PowerRole::Sink),
             sink_debug: false,
             event: Event::CcChanged(open),
-            next: Phase::Unattached,
+            next: Phase::Unattached(PowerRole::Sink),
             step: Step::Advanced(Some(Effect::EnterUnattached {
                 detached_from: None,
                 resample_cc: false,
@@ -312,7 +324,7 @@ fn test_transition_table_arms() {
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::Unattached,
+            initial: Phase::Unattached(PowerRole::Sink),
             sink_debug: false,
             event: Event::CcChanged(snk_cc1),
             next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc },
@@ -320,10 +332,10 @@ fn test_transition_table_arms() {
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::Unattached,
+            initial: Phase::Unattached(PowerRole::Sink),
             sink_debug: false,
             event: Event::CcChanged(ra_cc1),
-            next: Phase::Unattached,
+            next: Phase::Unattached(PowerRole::Sink),
             step: Step::Advanced(Some(Effect::EnterUnattached {
                 detached_from: None,
                 resample_cc: false,
@@ -331,7 +343,7 @@ fn test_transition_table_arms() {
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::Unattached,
+            initial: Phase::Unattached(PowerRole::Sink),
             sink_debug: false,
             event: Event::CcChanged(ra_ra),
             next: Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held },
@@ -339,7 +351,7 @@ fn test_transition_table_arms() {
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::Unattached,
+            initial: Phase::Unattached(PowerRole::Sink),
             sink_debug: false,
             event: Event::CcChanged(src_dbg),
             next: Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held },
@@ -347,7 +359,7 @@ fn test_transition_table_arms() {
             deltas: Deltas::NONE,
         },
         Case {
-            initial: Phase::Unattached,
+            initial: Phase::Unattached(PowerRole::Sink),
             sink_debug: true,
             event: Event::CcChanged(snk_dbg),
             next: Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc },
@@ -409,7 +421,7 @@ fn test_transition_table_arms() {
             },
             sink_debug: false,
             event: Event::CcChanged(open),
-            next: Phase::Unattached,
+            next: Phase::Unattached(PowerRole::Sink),
             step: Step::Advanced(Some(Effect::EnterUnattached {
                 detached_from: None,
                 resample_cc: false,
@@ -423,7 +435,7 @@ fn test_transition_table_arms() {
             },
             sink_debug: false,
             event: Event::CcChanged(ra_cc1),
-            next: Phase::Unattached,
+            next: Phase::Unattached(PowerRole::Sink),
             step: Step::Advanced(Some(Effect::EnterUnattached {
                 detached_from: None,
                 resample_cc: false,
@@ -491,7 +503,7 @@ fn test_transition_table_arms() {
             },
             sink_debug: false,
             event: Event::CcChanged(searching),
-            next: Phase::Unattached,
+            next: Phase::Unattached(PowerRole::Sink),
             step: Step::Advanced(Some(Effect::EnterUnattached {
                 detached_from: None,
                 resample_cc: false,
@@ -548,7 +560,7 @@ fn test_transition_table_arms() {
             },
             sink_debug: false,
             event: Event::CcChanged(open),
-            next: Phase::Unattached,
+            next: Phase::Unattached(PowerRole::Sink),
             step: Step::Advanced(Some(Effect::EnterUnattached {
                 detached_from: None,
                 resample_cc: false,
@@ -653,7 +665,7 @@ fn test_transition_table_arms() {
             },
             sink_debug: false,
             event: Event::DebounceExpired { cc: open, vbus_ready: false },
-            next: Phase::Unattached,
+            next: Phase::Unattached(PowerRole::Source),
             step: Step::Advanced(Some(Effect::EnterUnattached {
                 detached_from: None,
                 resample_cc: false,
@@ -721,7 +733,7 @@ fn test_transition_table_arms() {
             initial: Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::Held },
             sink_debug: false,
             event: Event::CcChanged(open),
-            next: Phase::Unattached,
+            next: Phase::Unattached(PowerRole::Sink),
             step: Step::Advanced(Some(Effect::EnterUnattached {
                 detached_from: None,
                 resample_cc: false,
@@ -785,7 +797,7 @@ fn test_transition_table_arms() {
             },
             sink_debug: false,
             event: Event::VbusChanged { cc: snk_cc1, vbus_ready: false },
-            next: Phase::Unattached,
+            next: Phase::Unattached(PowerRole::Sink),
             step: Step::Advanced(Some(Effect::EnterUnattached {
                 detached_from: Some(PowerRole::Sink),
                 resample_cc: true,
@@ -800,7 +812,7 @@ fn test_transition_table_arms() {
             },
             sink_debug: false,
             event: Event::VbusChanged { cc: open, vbus_ready: false },
-            next: Phase::Unattached,
+            next: Phase::Unattached(PowerRole::Sink),
             step: Step::Advanced(Some(Effect::EnterUnattached {
                 detached_from: Some(PowerRole::Sink),
                 resample_cc: false,
@@ -907,7 +919,7 @@ fn test_transition_table_arms() {
             initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
             sink_debug: false,
             event: Event::DebounceExpired { cc: open, vbus_ready: false },
-            next: Phase::Unattached,
+            next: Phase::Unattached(PowerRole::Sink),
             step: Step::Advanced(Some(Effect::EnterUnattached {
                 detached_from: Some(PowerRole::Source),
                 resample_cc: false,
@@ -918,7 +930,7 @@ fn test_transition_table_arms() {
             initial: Phase::AttachedSrc { cc_status: src_cc2, disconnecting: true },
             sink_debug: false,
             event: Event::DebounceExpired { cc: src_cc1, vbus_ready: false },
-            next: Phase::Unattached,
+            next: Phase::Unattached(PowerRole::Sink),
             step: Step::Advanced(Some(Effect::EnterUnattached {
                 detached_from: Some(PowerRole::Source),
                 resample_cc: true,
@@ -936,7 +948,7 @@ fn test_transition_table_arms() {
     ];
 
     for (idx, case) in cases.iter().enumerate() {
-        let mut machine = Machine::new();
+        let mut machine = drp_machine();
         machine.phase = case.initial;
         machine.cc_status = match case.initial {
             Phase::AttachWait {
@@ -999,7 +1011,7 @@ fn test_vbus_loss_and_commit_lifecycle() {
             resample_cc: true,
         }))
     );
-    assert_eq!(machine.phase, Phase::Unattached);
+    assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
     assert_eq!(machine.cc_status, CcStatus::default());
     assert_eq!(
         machine.transition(Event::CcChanged(snk_cc1_3a0)),
@@ -1010,7 +1022,7 @@ fn test_vbus_loss_and_commit_lifecycle() {
         Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc }
     );
 
-    let mut machine = Machine::new();
+    let mut machine = drp_machine();
     assert_eq!(
         machine.transition(Event::CcChanged(src_cc1)),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Source)))
@@ -1058,7 +1070,7 @@ fn test_debug_accessory_snk_exits_only_on_vbus_loss() {
             resample_cc: false,
         }))
     );
-    assert_eq!(machine.phase, Phase::Unattached);
+    assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
 }
 
 /// Verifies that an event the current phase ignores leaves `phase`, `cc_status`, and telemetry
@@ -1084,7 +1096,7 @@ fn test_ignored_event_keeps_cc_status() {
         Step::Absorbed
     );
     assert_eq!(disabled.transition_initial(snk_cc1, true), Step::Absorbed);
-    assert_eq!(disabled.phase, Phase::Unattached);
+    assert_eq!(disabled.phase, Phase::Unattached(PowerRole::Sink));
     assert_eq!(disabled.cc_status, open);
     assert_eq!(disabled.telemetry.attach_count, 0);
 
@@ -1166,7 +1178,7 @@ fn test_ignored_event_keeps_cc_status() {
     assert_eq!(machine.transition(Event::CcChanged(snk_dbg)), Step::Absorbed);
     assert_eq!(machine.phase, held);
 
-    let mut machine = Machine::new();
+    let mut machine = drp_machine();
     assert_eq!(
         machine.transition(Event::CcChanged(src_cc1)),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Source)))
@@ -1252,7 +1264,7 @@ fn test_transition_initial() {
 
     // 3. Initial-sync Source partner still debounces `tCCDebounce` first, then qualifies `vSafe0V`
     // once in `WaitingForVbus`.
-    let mut machine = Machine::new();
+    let mut machine = drp_machine();
     assert_eq!(machine.initial_vbus_role(src_cc1), None);
     assert_eq!(
         machine.transition_initial(src_cc1, false),
@@ -1281,12 +1293,12 @@ fn test_transition_initial() {
         machine.transition_initial(searching, false),
         Step::Advanced(Some(Effect::EnterUnattached { detached_from: None, resample_cc: false }))
     );
-    assert_eq!(machine.phase, Phase::Unattached);
+    assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
     assert_eq!(machine.cc_status, searching);
 
     // 5. Switching from `AttachWait.SRC` to a Source partner with VBUS present enters
     // `AttachWait.SNK` and debounces `tCCDebounce` rather than bypassing `enter_attach_wait`.
-    let mut machine = Machine::new();
+    let mut machine = drp_machine();
     assert_eq!(
         machine.transition(Event::CcChanged(src_cc1)),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Source)))
@@ -1342,7 +1354,7 @@ fn test_hold_failed_attach_and_unattached_resample() {
     machine.record_attached();
     assert_eq!(machine.telemetry.attach_count, 1);
 
-    let mut machine = Machine::new();
+    let mut machine = drp_machine();
     assert_eq!(
         machine.transition(Event::CcChanged(src_cc1)),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Source)))
@@ -1360,7 +1372,7 @@ fn test_hold_failed_attach_and_unattached_resample() {
         machine.transition(Event::CcChanged(open)),
         Step::Advanced(Some(Effect::EnterUnattached { detached_from: None, resample_cc: false }))
     );
-    assert_eq!(machine.phase, Phase::Unattached);
+    assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
 
     // Lone `SRC.Ra` enters `Unattached` with `resample_cc: false` and preserves `ra_cc1`.
     assert_eq!(
@@ -1387,6 +1399,105 @@ fn test_hold_failed_attach_and_unattached_resample() {
             resample_cc: true,
         }))
     );
-    assert_eq!(machine.phase, Phase::Unattached);
+    assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
     assert_eq!(machine.cc_status, open);
+}
+
+/// Verifies that settled non-partner CC samples (`Open` or single-pin `SRC.Ra`), initial sync
+/// toggling, and `cancel_debounce` in `Unattached.SRC` keep `TypecState::UnattachedSrc` (R2.5
+/// §4.5.2.2.7.2).
+#[fuchsia::test]
+fn test_unattached_src_preserves_role_across_settled_non_partner_cc() {
+    let open = CcStatus::default();
+    let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
+    let ra_cc1 = CcStatus::new(CcPinState::SrcRa, CcPinState::Open);
+
+    let mut machine = drp_machine();
+    assert_eq!(
+        machine.transition(Event::CcChanged(snk_cc1)),
+        Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
+    );
+    assert_eq!(machine.transition(Event::CcChanged(open)), Step::Advanced(None));
+    assert_eq!(
+        machine.transition(Event::DebounceExpired { cc: open, vbus_ready: false }),
+        Step::Advanced(Some(Effect::EnterUnattached { detached_from: None, resample_cc: false }))
+    );
+    assert_eq!(machine.typec_state(), TypecState::UnattachedSrc);
+    assert_eq!(machine.phase, Phase::Unattached(PowerRole::Source));
+
+    for non_partner in [open, ra_cc1] {
+        assert_eq!(
+            machine.transition(Event::CcChanged(non_partner)),
+            Step::Advanced(Some(Effect::EnterUnattached {
+                detached_from: None,
+                resample_cc: false
+            }))
+        );
+        assert_eq!(machine.typec_state(), TypecState::UnattachedSrc);
+        assert_eq!(machine.phase, Phase::Unattached(PowerRole::Source));
+    }
+
+    assert_eq!(
+        machine.transition_initial(CcStatus::LOOKING4CONNECTION, false),
+        Step::Advanced(Some(Effect::EnterUnattached { detached_from: None, resample_cc: false }))
+    );
+    assert_eq!(machine.typec_state(), TypecState::UnattachedSrc);
+    assert_eq!(machine.phase, Phase::Unattached(PowerRole::Source));
+
+    machine.cancel_debounce();
+    assert_eq!(machine.typec_state(), TypecState::UnattachedSrc);
+    assert_eq!(machine.phase, Phase::Unattached(PowerRole::Source));
+}
+
+/// Verifies that a default `PortType::Sink` machine ignores Source and Source-accessory
+/// terminations (R2.5 §4.5.1.4) while still attaching Sink partners.
+#[fuchsia::test]
+fn test_sink_port_ignores_source_and_source_accessories() {
+    let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
+    let src_cc1 = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
+    let ra_ra = CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRa);
+    let src_dbg = CcStatus::new(CcPinState::SrcRd, CcPinState::SrcRd);
+
+    let mut machine = Machine::new();
+    assert_eq!(machine.attachable_role(src_cc1), None);
+    assert_eq!(machine.attachable_role(ra_ra), None);
+    assert_eq!(machine.attachable_role(src_dbg), None);
+    assert_eq!(machine.attachable_role(snk_cc1), Some(PowerRole::Sink));
+
+    for cc in [src_cc1, ra_ra, src_dbg] {
+        assert_eq!(
+            machine.transition(Event::CcChanged(cc)),
+            Step::Advanced(Some(Effect::EnterUnattached {
+                detached_from: None,
+                resample_cc: false
+            }))
+        );
+        assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
+        assert_eq!(machine.typec_state(), TypecState::UnattachedSnk);
+
+        assert_eq!(
+            machine.transition_initial(cc, true),
+            Step::Advanced(Some(Effect::EnterUnattached {
+                detached_from: None,
+                resample_cc: false
+            }))
+        );
+        assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
+        assert_eq!(machine.typec_state(), TypecState::UnattachedSnk);
+    }
+
+    assert_eq!(
+        machine.transition(Event::CcChanged(snk_cc1)),
+        Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
+    );
+    assert_eq!(machine.transition(Event::CcChanged(src_cc1)), Step::Advanced(None));
+    assert_eq!(
+        machine.phase,
+        Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingSnkExit }
+    );
+    assert_eq!(
+        machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: false }),
+        Step::Advanced(Some(Effect::EnterUnattached { detached_from: None, resample_cc: false }))
+    );
+    assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
 }

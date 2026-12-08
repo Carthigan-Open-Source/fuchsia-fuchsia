@@ -56,6 +56,7 @@ async fn test_inspect_sink_rp_level() {
         attach_count: 3u64,
         disconnect_count: 2u64,
         debounce_cancelled_count: 0u64,
+        port_type: "drp",
         vbus_discharge_armed: false,
         vbus_sink_enabled: false,
         role_control_synced: true,
@@ -122,6 +123,7 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert_eq!(default_port.config.discharge_timeout, DEFAULT_DISCHARGE_TIMEOUT);
     assert_eq!(default_port.config.rp_value_change, DEFAULT_T_RP_VALUE_CHANGE);
     assert!(!default_port.state.lock().machine.sink_debug_accessory_mode);
+    assert_eq!(default_port.state.lock().machine.port_type, PortType::Sink);
 
     const CUSTOM_SRC_DISCONNECT_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(5);
     const CUSTOM_VSAFE0V_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(15);
@@ -144,6 +146,7 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert_eq!(custom_port.config.rp_value_change, zx::BootDuration::ZERO);
     assert!(custom_port.state.lock().machine.sink_debug_accessory_mode);
     assert!(format!("{default_port:?}").contains("TypecPort"));
+    assert!(format!("{default_port:?}").contains("port_type"));
     {
         // Format from another thread: a same-thread `try_lock` while holding the lock is reported
         // as a lock cycle when `fuchsia_sync` lock-cycle detection is enabled (debug builds).
@@ -168,6 +171,7 @@ async fn test_port_config_and_minimal_trait_impl() {
         attach_count: 0u64,
         disconnect_count: 0u64,
         debounce_cancelled_count: 0u64,
+        port_type: "drp",
         vbus_discharge_armed: false,
         vbus_sink_enabled: false,
         role_control_synced: true,
@@ -214,6 +218,10 @@ async fn test_port_config_and_minimal_trait_impl() {
     assert!(minimal.write_role_control(RoleControl::FORCE_OPEN).await.is_err());
     minimal.refresh_role_control().await.unwrap();
     assert_eq!(minimal.role_control(), None);
+    assert_eq!(minimal.port_type(), PortType::Sink);
+    let minimal_inspector = fuchsia_inspect::Inspector::default();
+    minimal.record_typec_inspect(minimal_inspector.root());
+    assert_data_tree!(minimal_inspector, root: contains { port_type: "sink" });
     assert!(!minimal.write_vbus_discharge(true).await.unwrap());
     assert!(!minimal.write_vbus_sink(true).await.unwrap());
     assert!(!minimal.is_vbus_discharge_armed());

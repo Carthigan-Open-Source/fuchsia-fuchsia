@@ -47,6 +47,7 @@ impl FakeTimeHarness {
         let scope = fasync::Scope::new();
         let port = configure(
             TypecPort::new(scope.to_handle())
+                .with_port_type(PortType::Drp)
                 .with_cc_debounce(zx::BootDuration::ZERO)
                 .with_pd_debounce(zx::BootDuration::ZERO)
                 .with_error_recovery(zx::BootDuration::ZERO)
@@ -55,7 +56,7 @@ impl FakeTimeHarness {
                 .with_discharge_timeout(zx::BootDuration::INFINITE)
                 .with_sink_debug_accessory_mode(true),
         );
-        let tcpc = FakeTcpc::new_with_port(port, initial_cc);
+        let tcpc = FakeTcpc::new_with_port_type(port, initial_cc);
         Self { tcpc, scope: Some(scope), exec }
     }
 
@@ -215,6 +216,39 @@ impl FakeVbus {
     }
 }
 
+pub(in crate::tests) const SNK_CC1: CcStatus =
+    CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
+pub(in crate::tests) const SRC_CC1: CcStatus = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
+pub(in crate::tests) const OPEN: CcStatus = CcStatus::new(CcPinState::Open, CcPinState::Open);
+
+/// Creates a zero-debounce [`FakeTcpc`] with `port_type`, entered into `Unattached`.
+pub(in crate::tests) async fn unattached_tcpc(
+    scope: &fasync::Scope,
+    port_type: PortType,
+) -> Arc<FakeTcpc> {
+    let tcpc = FakeTcpc::new_with_port_type(
+        TypecPort::new(scope.to_handle())
+            .with_cc_debounce(zx::BootDuration::ZERO)
+            .with_pd_debounce(zx::BootDuration::ZERO)
+            .with_error_recovery(zx::BootDuration::ZERO)
+            .with_rp_value_change(zx::BootDuration::ZERO)
+            .with_vsafe0v_debounce(zx::BootDuration::ZERO)
+            .with_discharge_timeout(zx::BootDuration::INFINITE)
+            .with_sink_debug_accessory_mode(true)
+            .with_port_type(port_type),
+        OPEN,
+    );
+    tcpc.sync_initial_state(None).await.unwrap();
+    tcpc
+}
+
+/// Drives a CC change to `cc` and waits for any debounce to finish.
+pub(in crate::tests) async fn settle_cc(tcpc: &Arc<FakeTcpc>, cc: CcStatus) {
+    tcpc.set_cc(cc);
+    tcpc.handle_cc_status(None).await.unwrap();
+    tcpc.wait_for_debounce().await;
+}
+
 pub(in crate::tests) const fn has_partner_rp(cc: CcStatus) -> bool {
     cc.cc1.is_sink_rp() || cc.cc2.is_sink_rp()
 }
@@ -285,7 +319,7 @@ impl FakeTcpc {
     }
 
     pub(in crate::tests) fn new(scope: &fasync::Scope, initial_cc: CcStatus) -> Arc<Self> {
-        Self::new_with_port(
+        Self::new_drp_with_port(
             TypecPort::new(scope.to_handle())
                 .with_cc_debounce(zx::BootDuration::ZERO)
                 .with_pd_debounce(zx::BootDuration::ZERO)
@@ -298,7 +332,14 @@ impl FakeTcpc {
         )
     }
 
-    pub(in crate::tests) fn new_with_port(port: TypecPort, initial_cc: CcStatus) -> Arc<Self> {
+    /// Creates a [`FakeTcpc`] on `port` as a [`PortType::Drp`] port, so it accepts Sink and Source
+    /// partners.
+    pub(in crate::tests) fn new_drp_with_port(port: TypecPort, initial_cc: CcStatus) -> Arc<Self> {
+        Self::new_with_port_type(port.with_port_type(PortType::Drp), initial_cc)
+    }
+
+    /// Creates a [`FakeTcpc`] on `port`, keeping its configured [`PortType`].
+    pub(in crate::tests) fn new_with_port_type(port: TypecPort, initial_cc: CcStatus) -> Arc<Self> {
         Arc::new(Self {
             port,
             raw_cc: Mutex::new(initial_cc),

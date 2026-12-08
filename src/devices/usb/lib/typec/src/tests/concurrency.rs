@@ -489,7 +489,7 @@ async fn test_randomized_state_machine_invariants() {
             .with_error_recovery(zx::BootDuration::ZERO)
             .with_discharge_timeout(zx::BootDuration::INFINITE)
             .with_sink_debug_accessory_mode(cfg_idx & 1 != 0);
-        let tcpc = FakeTcpc::new_with_port(port, CcStatus::LOOKING4CONNECTION);
+        let tcpc = FakeTcpc::new_drp_with_port(port, CcStatus::LOOKING4CONNECTION);
         tcpc.yield_in_callbacks.store(true, Ordering::SeqCst);
 
         for step in 0..RANDOM_STEPS_PER_CONFIG {
@@ -525,7 +525,7 @@ async fn test_randomized_state_machine_invariants() {
                     let _ = tcpc.handle_vbus_change(None).await;
                 }
                 6 => {
-                    if tcpc.typec_state() == TypecState::UnattachedSnk && !tcpc.is_busy() {
+                    if tcpc.typec_state().is_unattached() && !tcpc.is_busy() {
                         let _ = tcpc.sync_initial_state(None).await;
                     } else {
                         let _ = tcpc.handle_cc_status(None).await;
@@ -544,12 +544,13 @@ async fn test_randomized_state_machine_invariants() {
             }
 
             tcpc.assert_tcpci_invariants();
+            let state = tcpc.typec_state();
             if tcpc.is_connected() {
                 assert!(tcpc.attached_power_role().is_some());
                 assert!(tcpc.orientation().is_some());
             } else {
                 assert_eq!(tcpc.attached_power_role(), None);
-                if matches!(tcpc.typec_state(), TypecState::UnattachedSnk | TypecState::Disabled) {
+                if state.is_unattached() || state == TypecState::Disabled {
                     assert_eq!(tcpc.orientation(), None);
                     assert_eq!(tcpc.accessory(), None);
                 }
