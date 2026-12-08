@@ -74,15 +74,17 @@ rule implementations, Jiri snapshot metadata, and build platform constraints.
     toolchains (such as `host_x64` or shared-library toolchains), it emits a
     `group()` with `public_deps = [ ":$target_name($default_toolchain)" ]` so
     each package is fetched and staged once per build.
--   **Cache invalidation**: Actions declare `//.jiri_root/bin/jiri` and
+-   **Cache invalidation**: Actions declare `//prebuilt/tools/jiri/jiri` and
     `build_info_files.jiri_snapshot` as `inputs` so any Jiri manifest roll
     re-triggers staging.
--   **Fresh-mtime copy for Ninja convergence**: `fetch_cipd_prebuilt.sh` copies
+-   **Out-of-source staging and fresh-mtime copy for Ninja convergence**:
+    `fetch_cipd_prebuilt.sh` invokes `jiri fetch-package -output-dir` into a
+    per-invocation temporary directory (leaving `//prebuilt/` untouched), copies
     fetched paths (`cp -RfL`, without `-p`/`-a`) to
-    `${cipd_prebuilt_root}/prebuilt/...` rather than symlinking into
-    `//prebuilt/`. Because unrolled CIPD files can carry timestamps older than
-    the latest Jiri snapshot, symlinks or hardlinks would appear stale to Ninja
-    on every incremental build (violating
+    `${cipd_prebuilt_root}/prebuilt/...`, and strips `.jiri_cache_hash` stamps
+    from staged directories. Because unrolled CIPD files can carry timestamps
+    older than the latest Jiri snapshot, symlinks or hardlinks would appear
+    stale to Ninja on every incremental build (violating
     [`//docs/development/build/ninja_no_op.md`](/docs/development/build/ninja_no_op.md)).
 -   **Metadata**: Each target attaches `metadata.cipd_prebuilts` recording its
     label and checkout-relative `paths`, and disables `check_for_output_dir_leaks`
@@ -92,10 +94,12 @@ rule implementations, Jiri snapshot metadata, and build platform constraints.
 
 -   **Action execution requirements**: `cipd_prebuilt_file()` and
     `cipd_prebuilt_directory()` execute `//build/bazel/scripts:fetch_cipd_prebuilt.py`
-    with local-only and `"no-sandbox": "1"` execution requirements so
-    `jiri fetch-package` can access the checkout's `.jiri_root` state and
-    hardlink fetched files into `bazel-out/` without hitting cross-mount
-    `EXDEV` copies.
+    with local-only, `"no-sandbox": "1"`, and `"requires-network": "1"`
+    execution requirements so `jiri fetch-package -output-dir` can access
+    `.jiri_root`, download uncached CIPD packages, stage into a per-invocation
+    temporary directory without touching `//prebuilt/`, strip `.jiri_cache_hash`
+    stamps, and hardlink fetched files into `bazel-out/` without hitting
+    cross-mount `EXDEV` copies.
 -   **Outputs and providers**:
     -   `cipd_prebuilt_file` declares a single output file (defaulting to the
         checkout-relative path, or overridden via `out = "..."`).

@@ -6,12 +6,19 @@
 """Unit-tests for fetch_cipd_prebuilt.py."""
 
 import contextlib
+import os
+import signal
 import stat
+import subprocess
 import tempfile
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
+from unittest import mock
 
 from build.bazel.scripts import fetch_cipd_prebuilt
+
+_REAL_RMTREE_READONLY = fetch_cipd_prebuilt._rmtree_readonly
 
 
 class FetchCipdPrebuiltTest(unittest.TestCase):
@@ -31,13 +38,39 @@ class FetchCipdPrebuiltTest(unittest.TestCase):
         self._temp_dir.cleanup()
 
     def _write_fake_jiri(
-        self, exit_code: int = 0, target: Path | None = None
+        self,
+        exit_code: int = 0,
+        fixture_root: Path | None = None,
+        target: Path | None = None,
     ) -> None:
+        fixture = str(fixture_root) if fixture_root is not None else ""
         jiri_path = target if target is not None else self.jiri_bin
         jiri_path.parent.mkdir(parents=True, exist_ok=True)
         script = f"""#!/bin/sh
-echo "$@" > "{self.args_log}"
-exit {exit_code}
+printf '%s\\n' "$@" > "{self.args_log}"
+out_dir=""
+path=""
+if [ "$1" = "fetch-package" ]; then
+  shift
+  if [ "$1" = "-output-dir" ]; then
+    out_dir="$2"
+    shift 2
+  fi
+  path="$1"
+fi
+if [ "{exit_code}" -ne 0 ]; then
+  exit {exit_code}
+fi
+if [ -n "{fixture}" ] && [ -n "$out_dir" ] && [ -n "$path" ]; then
+  if [ -d "{fixture}/.cipd" ]; then
+    cp -a "{fixture}/.cipd" "$out_dir/.cipd"
+  fi
+  src="{fixture}/$path"
+  dst="$out_dir/$path"
+  mkdir -p "$(dirname "$dst")"
+  cp -a "$src" "$dst"
+fi
+exit 0
 """
         jiri_path.write_text(script)
         jiri_path.chmod(
@@ -48,9 +81,12 @@ exit {exit_code}
         )
 
     def test_single_file_output(self) -> None:
-        prebuilt_file = self.fuchsia_dir / "prebuilt" / "foo" / "bar.bin"
+        fixture_root = self.root / "fixtures"
+        prebuilt_file = fixture_root / "prebuilt" / "foo" / "bar.bin"
         prebuilt_file.parent.mkdir(parents=True, exist_ok=True)
         prebuilt_file.write_text("binary-content")
+        prebuilt_file.chmod(0o444)
+        self._write_fake_jiri(fixture_root=fixture_root)
 
         out_file = self.root / "bazel-out" / "bar.bin"
         rc = fetch_cipd_prebuilt.main(
@@ -65,17 +101,24 @@ exit {exit_code}
             {},
         )
         self.assertEqual(rc, 0)
+        recorded = self.args_log.read_text().splitlines()
+        self.assertEqual(recorded[:2], ["fetch-package", "-output-dir"])
         self.assertEqual(
-            self.args_log.read_text().strip(),
-            "fetch-package prebuilt/foo/bar.bin",
+            recorded[3:], [str(Path("prebuilt") / "foo" / "bar.bin")]
         )
+        self.assertFalse(Path(recorded[2]).exists())
+        self.assertEqual(Path(recorded[2]).parent, out_file.parent)
+        self.assertFalse((self.fuchsia_dir / "prebuilt" / "foo").exists())
         self.assertTrue(out_file.is_file())
         self.assertEqual(out_file.read_text(), "binary-content")
+        self.assertEqual(stat.S_IMODE(out_file.stat().st_mode), 0o444)
 
     def test_fuchsia_dir_from_env(self) -> None:
-        prebuilt_file = self.fuchsia_dir / "prebuilt" / "foo" / "bar.bin"
+        fixture_root = self.root / "fixtures"
+        prebuilt_file = fixture_root / "prebuilt" / "foo" / "bar.bin"
         prebuilt_file.parent.mkdir(parents=True, exist_ok=True)
         prebuilt_file.write_text("binary-content")
+        self._write_fake_jiri(fixture_root=fixture_root)
 
         out_file = self.root / "bazel-out" / "bar.bin"
         rc = fetch_cipd_prebuilt.main(
@@ -92,11 +135,15 @@ exit {exit_code}
         self.assertEqual(out_file.read_text(), "binary-content")
 
     def test_directory_output(self) -> None:
-        prebuilt_dir = self.fuchsia_dir / "prebuilt" / "drivers" / "bundle"
+        fixture_root = self.root / "fixtures"
+        prebuilt_dir = fixture_root / "prebuilt" / "drivers" / "bundle"
         (prebuilt_dir / "sub").mkdir(parents=True, exist_ok=True)
+        (prebuilt_dir / ".jiri_cache_hash").write_text("root-hash")
         (prebuilt_dir / "config.json").write_text('{"name": "bundle"}')
+        (prebuilt_dir / "sub" / ".jiri_cache_hash").write_text("sub-hash")
         (prebuilt_dir / "sub" / "driver.far").write_text("far-data")
         (prebuilt_dir / "sub" / "driver_link.far").symlink_to("driver.far")
+        self._write_fake_jiri(fixture_root=fixture_root)
 
         out_dir = self.root / "bazel-out" / "bundle"
         rc = fetch_cipd_prebuilt.main(
@@ -111,10 +158,14 @@ exit {exit_code}
             {},
         )
         self.assertEqual(rc, 0)
+        recorded = self.args_log.read_text().splitlines()
+        self.assertEqual(recorded[:2], ["fetch-package", "-output-dir"])
         self.assertEqual(
-            self.args_log.read_text().strip(),
-            "fetch-package prebuilt/drivers/bundle",
+            recorded[3:], [str(Path("prebuilt") / "drivers" / "bundle")]
         )
+        self.assertFalse(Path(recorded[2]).exists())
+        self.assertFalse((out_dir / ".jiri_cache_hash").exists())
+        self.assertFalse((out_dir / "sub" / ".jiri_cache_hash").exists())
         self.assertTrue((out_dir / "config.json").is_file())
         self.assertEqual(
             (out_dir / "config.json").read_text(), '{"name": "bundle"}'
@@ -130,17 +181,16 @@ exit {exit_code}
 
     def test_directory_output_dereferences_external_symlinks(self) -> None:
         # Simulate CIPD `install_mode=symlink` where entries under `prebuilt/`
-        # are relative symlinks pointing into `<fuchsia_dir>/.cipd/pkgs/...`.
-        cipd_pkg_dir = self.fuchsia_dir / ".cipd" / "pkgs" / "0" / "abc123"
+        # are relative symlinks pointing into `<stage_dir>/.cipd/pkgs/...`.
+        fixture_root = self.root / "fixtures"
+        cipd_pkg_dir = fixture_root / ".cipd" / "pkgs" / "0" / "abc123"
         (cipd_pkg_dir / "nested").mkdir(parents=True, exist_ok=True)
         wheel_target = cipd_pkg_dir / "pkg-1.0.whl"
         wheel_target.write_text("wheel-bytes")
         (cipd_pkg_dir / "nested" / "data.txt").write_text("nested-data")
         (cipd_pkg_dir / "nested" / "data_link.txt").symlink_to("data.txt")
 
-        prebuilt_dir = (
-            self.fuchsia_dir / "prebuilt" / "third_party" / "wheel-pkg"
-        )
+        prebuilt_dir = fixture_root / "prebuilt" / "third_party" / "wheel-pkg"
         prebuilt_dir.mkdir(parents=True, exist_ok=True)
         (prebuilt_dir / "pkg-1.0.whl").symlink_to(
             "../../../.cipd/pkgs/0/abc123/pkg-1.0.whl"
@@ -148,6 +198,7 @@ exit {exit_code}
         (prebuilt_dir / "nested").symlink_to(
             "../../../.cipd/pkgs/0/abc123/nested"
         )
+        self._write_fake_jiri(fixture_root=fixture_root)
 
         out_dir = self.root / "bazel-out" / "deep" / "path" / "wheel-pkg"
         rc = fetch_cipd_prebuilt.main(
@@ -191,11 +242,11 @@ exit {exit_code}
         cipd_target.parent.mkdir(parents=True, exist_ok=True)
         cipd_target.write_text("img-bytes")
 
-        prebuilt_file = self.fuchsia_dir / "prebuilt" / "starnix" / "system.img"
+        fixture_root = self.root / "fixtures"
+        prebuilt_file = fixture_root / "prebuilt" / "starnix" / "system.img"
         prebuilt_file.parent.mkdir(parents=True, exist_ok=True)
-        prebuilt_file.symlink_to(
-            "../../.jiri_root/packages/.cipd/pkgs/222/abc123/system.img"
-        )
+        prebuilt_file.symlink_to(cipd_target)
+        self._write_fake_jiri(fixture_root=fixture_root)
 
         out_file = self.root / "bazel-out" / "system.img"
         rc = fetch_cipd_prebuilt.main(
@@ -219,11 +270,13 @@ exit {exit_code}
         secret_file = self.root / "outside_secret.txt"
         secret_file.write_text("do-not-exfiltrate")
 
+        fixture_root = self.root / "fixtures"
         prebuilt_dir = (
-            self.fuchsia_dir / "prebuilt" / "third_party" / "malicious-pkg"
+            fixture_root / "prebuilt" / "third_party" / "malicious-pkg"
         )
         prebuilt_dir.mkdir(parents=True, exist_ok=True)
         (prebuilt_dir / "escape.txt").symlink_to(secret_file)
+        self._write_fake_jiri(fixture_root=fixture_root)
 
         out_dir = self.root / "bazel-out" / "malicious-pkg"
         rc = fetch_cipd_prebuilt.main(
@@ -249,11 +302,11 @@ exit {exit_code}
         (dir_a / "to_b").symlink_to("../dir_b")
         (dir_b / "to_a").symlink_to("../dir_a")
 
-        prebuilt_dir = (
-            self.fuchsia_dir / "prebuilt" / "third_party" / "cycle-pkg"
-        )
+        fixture_root = self.root / "fixtures"
+        prebuilt_dir = fixture_root / "prebuilt" / "third_party" / "cycle-pkg"
         prebuilt_dir.mkdir(parents=True, exist_ok=True)
-        (prebuilt_dir / "entry").symlink_to("../../../.cipd/pkgs/0/dir_a")
+        (prebuilt_dir / "entry").symlink_to(dir_a)
+        self._write_fake_jiri(fixture_root=fixture_root)
 
         out_dir = self.root / "bazel-out" / "cycle-pkg"
         rc = fetch_cipd_prebuilt.main(
@@ -275,9 +328,11 @@ exit {exit_code}
         secret_file = self.root / "outside_secret.txt"
         secret_file.write_text("do-not-exfiltrate")
 
-        prebuilt_file = self.fuchsia_dir / "prebuilt" / "foo" / "escape.bin"
+        fixture_root = self.root / "fixtures"
+        prebuilt_file = fixture_root / "prebuilt" / "foo" / "escape.bin"
         prebuilt_file.parent.mkdir(parents=True, exist_ok=True)
         prebuilt_file.symlink_to(secret_file)
+        self._write_fake_jiri(fixture_root=fixture_root)
 
         out_file = self.root / "bazel-out" / "escape.bin"
         rc = fetch_cipd_prebuilt.main(
@@ -310,6 +365,22 @@ exit {exit_code}
         self.assertNotEqual(rc, 0)
         self.assertFalse(self.args_log.exists())
 
+    def test_parent_traversal_path_rejected(self) -> None:
+        out_file = self.root / "bazel-out" / "bar.bin"
+        rc = fetch_cipd_prebuilt.main(
+            [
+                "--fuchsia-dir",
+                str(self.fuchsia_dir),
+                "--path",
+                str(Path("prebuilt") / "foo" / ".." / ".." / "etc" / "passwd"),
+                "--output-file",
+                str(out_file),
+            ],
+            {},
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(self.args_log.exists())
+
     def test_jiri_failure_propagated(self) -> None:
         self._write_fake_jiri(exit_code=2)
         out_file = self.root / "bazel-out" / "bar.bin"
@@ -326,6 +397,91 @@ exit {exit_code}
         )
         self.assertEqual(rc, 2)
         self.assertFalse(out_file.exists())
+        recorded = self.args_log.read_text().splitlines()
+        self.assertEqual(recorded[:2], ["fetch-package", "-output-dir"])
+        self.assertFalse(Path(recorded[2]).exists())
+
+    def test_rmtree_readonly_preserves_modes_and_symlink_targets(self) -> None:
+        external_file = self.root / "external.txt"
+        external_file.write_text("keep-readonly")
+        external_file.chmod(0o444)
+
+        external_dir = self.root / "external_dir"
+        external_dir.mkdir()
+        external_dir_file = external_dir / "keep.txt"
+        external_dir_file.write_text("keep-dir-content")
+        external_dir_file.chmod(0o444)
+
+        hardlinked_output = self.root / "hardlinked_out.txt"
+        tree = self.root / "readonly_tree"
+        dir_555 = tree / "d555"
+        dir_400 = dir_555 / "d400"
+        dir_000 = dir_555 / "d000"
+        dir_400.mkdir(parents=True)
+        dir_000.mkdir(parents=True)
+
+        src_file = dir_555 / "item.bin"
+        src_file.write_text("data")
+        src_file.chmod(0o444)
+        hardlinked_output.hardlink_to(src_file)
+
+        (dir_400 / "inner.txt").write_text("inner")
+        (dir_000 / "deep.txt").write_text("deep")
+        (dir_555 / "ext_link").symlink_to(external_file)
+        (dir_555 / "ext_dir_link").symlink_to(external_dir)
+
+        external_dir.chmod(0o555)
+        try:
+            dir_000.chmod(0o000)
+            dir_400.chmod(0o400)
+            dir_555.chmod(0o555)
+            tree.chmod(0o555)
+
+            fetch_cipd_prebuilt._rmtree_readonly(tree)
+            self.assertFalse(tree.exists())
+            self.assertEqual(
+                stat.S_IMODE(hardlinked_output.stat().st_mode), 0o444
+            )
+            self.assertEqual(stat.S_IMODE(external_file.stat().st_mode), 0o444)
+            self.assertEqual(stat.S_IMODE(external_dir.stat().st_mode), 0o555)
+            self.assertEqual(
+                stat.S_IMODE(external_dir_file.stat().st_mode), 0o444
+            )
+            self.assertEqual(external_dir_file.read_text(), "keep-dir-content")
+        finally:
+            external_dir.chmod(0o755)
+
+    def test_readonly_stage_dir_cleanup(self) -> None:
+        rel_dir = Path("prebuilt") / "foo"
+        script = f"""#!/bin/sh
+printf '%s\\n' "$@" > "{self.args_log}"
+out_dir="$3"
+target_dir="$out_dir/{rel_dir}"
+mkdir -p "$target_dir"
+printf 'payload' > "$target_dir/bar.bin"
+chmod 0444 "$target_dir/bar.bin"
+chmod 0555 "$target_dir"
+"""
+        self.jiri_bin.write_text(script)
+        self.jiri_bin.chmod(0o755)
+
+        out_file = self.root / "bazel-out" / "bar.bin"
+        rc = fetch_cipd_prebuilt.main(
+            [
+                "--fuchsia-dir",
+                str(self.fuchsia_dir),
+                "--path",
+                str(rel_dir / "bar.bin"),
+                "--output-file",
+                str(out_file),
+            ],
+            {},
+        )
+        self.assertEqual(rc, 0)
+        recorded = self.args_log.read_text().splitlines()
+        self.assertFalse(Path(recorded[2]).exists())
+        self.assertEqual(out_file.read_text(), "payload")
+        self.assertEqual(stat.S_IMODE(out_file.stat().st_mode), 0o444)
 
     def test_missing_jiri_root(self) -> None:
         empty_dir = self.root / "empty"
@@ -347,11 +503,13 @@ exit {exit_code}
     def test_explicit_jiri_bin(self) -> None:
         self.jiri_bin.unlink()
         custom_jiri = self.root / "execroot" / "jiri"
-        self._write_fake_jiri(exit_code=0, target=custom_jiri)
-
-        prebuilt_file = self.fuchsia_dir / "prebuilt" / "foo" / "bar.bin"
+        fixture_root = self.root / "fixtures"
+        prebuilt_file = fixture_root / "prebuilt" / "foo" / "bar.bin"
         prebuilt_file.parent.mkdir(parents=True, exist_ok=True)
         prebuilt_file.write_text("binary-content")
+        self._write_fake_jiri(
+            exit_code=0, fixture_root=fixture_root, target=custom_jiri
+        )
 
         out_file = self.root / "bazel-out" / "bar.bin"
         rc = fetch_cipd_prebuilt.main(
@@ -368,21 +526,25 @@ exit {exit_code}
             {},
         )
         self.assertEqual(rc, 0)
+        recorded = self.args_log.read_text().splitlines()
+        self.assertEqual(recorded[:2], ["fetch-package", "-output-dir"])
         self.assertEqual(
-            self.args_log.read_text().strip(),
-            "fetch-package prebuilt/foo/bar.bin",
+            recorded[3:], [str(Path("prebuilt") / "foo" / "bar.bin")]
         )
+        self.assertFalse(Path(recorded[2]).exists())
         self.assertEqual(out_file.read_text(), "binary-content")
 
     def test_explicit_relative_jiri_bin(self) -> None:
         self.jiri_bin.unlink()
         execroot = self.root / "execroot"
         custom_jiri = execroot / "tools" / "jiri"
-        self._write_fake_jiri(exit_code=0, target=custom_jiri)
-
-        prebuilt_file = self.fuchsia_dir / "prebuilt" / "foo" / "bar.bin"
+        fixture_root = self.root / "fixtures"
+        prebuilt_file = fixture_root / "prebuilt" / "foo" / "bar.bin"
         prebuilt_file.parent.mkdir(parents=True, exist_ok=True)
         prebuilt_file.write_text("binary-content")
+        self._write_fake_jiri(
+            exit_code=0, fixture_root=fixture_root, target=custom_jiri
+        )
 
         out_file = self.root / "bazel-out" / "bar.bin"
         with contextlib.chdir(execroot):
@@ -400,10 +562,12 @@ exit {exit_code}
                 {},
             )
         self.assertEqual(rc, 0)
+        recorded = self.args_log.read_text().splitlines()
+        self.assertEqual(recorded[:2], ["fetch-package", "-output-dir"])
         self.assertEqual(
-            self.args_log.read_text().strip(),
-            "fetch-package prebuilt/foo/bar.bin",
+            recorded[3:], [str(Path("prebuilt") / "foo" / "bar.bin")]
         )
+        self.assertFalse(Path(recorded[2]).exists())
         self.assertEqual(out_file.read_text(), "binary-content")
 
     def test_missing_jiri_bin(self) -> None:
@@ -424,6 +588,125 @@ exit {exit_code}
         )
         self.assertEqual(rc, 1)
         self.assertFalse(self.args_log.exists())
+
+    @mock.patch.object(subprocess, "Popen", autospec=True)
+    @mock.patch.object(fetch_cipd_prebuilt, "_rmtree_readonly", autospec=True)
+    def test_sigterm_masks_during_cleanup_and_restores_handler(
+        self,
+        mock_rmtree: mock.MagicMock,
+        mock_popen: mock.MagicMock,
+    ) -> None:
+        if not hasattr(signal, "SIGTERM"):
+            self.skipTest("SIGTERM unavailable on this platform")
+
+        captured_stage_dir: list[Path] = []
+        handler_during_wait: list[object] = []
+        handler_during_rmtree: list[object] = []
+        fake_proc = mock.MagicMock()
+
+        def fake_popen(cmd: Sequence[str], **kwargs: object) -> mock.MagicMock:
+            stage_dir = Path(cmd[3])
+            captured_stage_dir.append(stage_dir)
+            (stage_dir / "marker").write_text("partial")
+
+            def fake_communicate() -> tuple[str, str]:
+                os.kill(os.getpid(), signal.SIGTERM)
+                return ("", "")
+
+            def fake_wait(timeout: float | None = None) -> int:
+                handler_during_wait.append(signal.getsignal(signal.SIGTERM))
+                return -signal.SIGTERM
+
+            fake_proc.__enter__.return_value = fake_proc
+            fake_proc.__exit__.return_value = False
+            fake_proc.communicate.side_effect = fake_communicate
+            fake_proc.wait.side_effect = fake_wait
+            return fake_proc
+
+        def spy_rmtree(path: Path) -> None:
+            handler_during_rmtree.append(signal.getsignal(signal.SIGTERM))
+            _REAL_RMTREE_READONLY(path)
+
+        mock_popen.side_effect = fake_popen
+        mock_rmtree.side_effect = spy_rmtree
+
+        prev_handler = signal.getsignal(signal.SIGTERM)
+        out_file = self.root / "bazel-out" / "bar.bin"
+        with self.assertRaises(SystemExit) as ctx:
+            fetch_cipd_prebuilt.main(
+                (
+                    "--fuchsia-dir",
+                    str(self.fuchsia_dir),
+                    "--path",
+                    str(Path("prebuilt") / "foo" / "bar.bin"),
+                    "--output-file",
+                    str(out_file),
+                ),
+                {},
+            )
+
+        self.assertEqual(ctx.exception.code, 143)
+        self.assertEqual(len(captured_stage_dir), 1)
+        self.assertFalse(captured_stage_dir[0].exists())
+        fake_proc.stdout.close.assert_called_once()
+        fake_proc.stderr.close.assert_called_once()
+        fake_proc.terminate.assert_called_once()
+        fake_proc.kill.assert_not_called()
+        self.assertSequenceEqual(handler_during_wait, (signal.SIG_IGN,))
+        self.assertSequenceEqual(handler_during_rmtree, (signal.SIG_IGN,))
+        self.assertEqual(signal.getsignal(signal.SIGTERM), prev_handler)
+
+    @mock.patch.object(subprocess, "Popen", autospec=True)
+    def test_sigterm_escalates_to_sigkill_on_timeout(
+        self,
+        mock_popen: mock.MagicMock,
+    ) -> None:
+        if not hasattr(signal, "SIGTERM"):
+            self.skipTest("SIGTERM unavailable on this platform")
+
+        captured_stage_dir: list[Path] = []
+        fake_proc = mock.MagicMock()
+
+        def fake_popen(cmd: Sequence[str], **kwargs: object) -> mock.MagicMock:
+            stage_dir = Path(cmd[3])
+            captured_stage_dir.append(stage_dir)
+
+            def fake_communicate() -> tuple[str, str]:
+                os.kill(os.getpid(), signal.SIGTERM)
+                return ("", "")
+
+            fake_proc.__enter__.return_value = fake_proc
+            fake_proc.__exit__.return_value = False
+            fake_proc.communicate.side_effect = fake_communicate
+            fake_proc.wait.side_effect = (
+                subprocess.TimeoutExpired(cmd=cmd, timeout=5.0),
+                -signal.SIGKILL,
+            )
+            return fake_proc
+
+        mock_popen.side_effect = fake_popen
+        prev_handler = signal.getsignal(signal.SIGTERM)
+        out_file = self.root / "bazel-out" / "bar.bin"
+        with self.assertRaises(SystemExit) as ctx:
+            fetch_cipd_prebuilt.main(
+                (
+                    "--fuchsia-dir",
+                    str(self.fuchsia_dir),
+                    "--path",
+                    str(Path("prebuilt") / "foo" / "bar.bin"),
+                    "--output-file",
+                    str(out_file),
+                ),
+                {},
+            )
+
+        self.assertEqual(ctx.exception.code, 143)
+        self.assertEqual(len(captured_stage_dir), 1)
+        self.assertFalse(captured_stage_dir[0].exists())
+        fake_proc.terminate.assert_called_once()
+        fake_proc.kill.assert_called_once()
+        self.assertEqual(fake_proc.wait.call_count, 2)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), prev_handler)
 
 
 if __name__ == "__main__":

@@ -7,11 +7,15 @@
 load("@fuchsia_build_config//:defs.bzl", "build_config")
 load("@fuchsia_rules_common//:local_actions.bzl", "LOCAL_ONLY_ACTION_KWARGS")
 
-# Run unsandboxed alongside local-only requirements so `fetch_cipd_prebuilt.py`
-# can hardlink fetched files from `$FUCHSIA_DIR/prebuilt/` into `bazel-out/`
-# instead of hitting EXDEV across linux-sandbox mount points and copying them.
+# Run unsandboxed alongside local-only requirements so `jiri fetch-package`
+# can read `$FUCHSIA_DIR/.jiri_root` and `fetch_cipd_prebuilt.py` can hardlink
+# fetched files from the temp staging dir (or resolved symlink targets under
+# the allowed checkout/CIPD cache roots) into `bazel-out/` instead of hitting
+# EXDEV across linux-sandbox mount points, and allow network access when
+# `jiri fetch-package` fetches uncached CIPD packages.
 _FETCH_EXECUTION_REQUIREMENTS = LOCAL_ONLY_ACTION_KWARGS["execution_requirements"] | {
     "no-sandbox": "1",
+    "requires-network": "1",
 }
 
 CipdPrebuiltInfo = provider(

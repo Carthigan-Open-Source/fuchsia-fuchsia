@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import("//build/prebuilt/cipd_prebuilt.gni")
+import("//build/python/python_host_test.gni")
 import("//build/testing/host_test_data.gni")
 
 cipd_prebuilt("cipd_prebuilt_test") {
@@ -64,11 +65,25 @@ if (is_host) {
       rebase_path(inputs[0], root_build_dir),
     ]
   }
+
+  host_test_data("fetch_cipd_prebuilt_script_data") {
+    testonly = true
+    visibility = [ ":*" ]
+    sources = [ "fetch_cipd_prebuilt.sh" ]
+    outputs =
+        [ "${target_out_dir}/fetch_cipd_prebuilt_sh_test/{{source_file_part}}" ]
+  }
+
+  python_host_test("fetch_cipd_prebuilt_sh_test") {
+    main_source = "fetch_cipd_prebuilt_sh_test.py"
+    test_data_deps = [ ":fetch_cipd_prebuilt_script_data" ]
+  }
 }
 
 group("tests") {
   testonly = true
   deps = [
+    ":fetch_cipd_prebuilt_sh_test($host_toolchain)",
     ":verify_cipd_prebuilt_host_test_data_test($host_toolchain)",
     ":verify_cipd_prebuilt_test($default_toolchain)",
     ":verify_cipd_prebuilt_test($host_toolchain)",

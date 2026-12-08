@@ -11,13 +11,13 @@ cipd_prebuilt_root =
 
 # Template for declaring on-demand CIPD prebuilt dependencies in GN.
 #
-# Invokes `prebuilt/tools/jiri/jiri fetch-package <paths>...` to ensure the CIPD
-# package(s) backing the given `//prebuilt/...` paths are downloaded into
-# `//prebuilt/`, and stages them to `${cipd_prebuilt_root}/prebuilt/...` in
-# `default_toolchain`. In non-default toolchains, this template generates a
-# `group()` that redirects to `:$target_name($default_toolchain)` via
-# `public_deps` so each prebuilt target is fetched and staged at most once per
-# build.
+# Invokes `prebuilt/tools/jiri/jiri fetch-package -output-dir <stage>
+# <paths>...` to stage the CIPD package(s) backing the given `//prebuilt/...`
+# paths outside the source tree, and copies them to
+# `${cipd_prebuilt_root}/prebuilt/...` in `default_toolchain`. In non-default
+# toolchains, this template generates a `group()` that redirects to
+# `:$target_name($default_toolchain)` via `public_deps` so each prebuilt target
+# is fetched and staged at most once per build.
 #
 # Because GN forbids declaring outputs outside `root_build_dir` and Ninja
 # requires any file listed in `inputs`/`sources` that may not exist prior to the
@@ -26,10 +26,6 @@ cipd_prebuilt_root =
 # (`deps = [ "//path/to:target" ]`) and reference its mirrored staged output
 # path(s) `${cipd_prebuilt_root}/prebuilt/...` in their `inputs` and `args`
 # instead of referencing raw `//prebuilt/...` paths directly.
-#
-# When `on-demand-packages=false` (the current default), `jiri fetch-package`
-# validates its arguments and exits 0 immediately as a no-op before the outputs
-# are staged.
 #
 # Parameters
 #

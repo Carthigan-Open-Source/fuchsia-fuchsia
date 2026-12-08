@@ -8,13 +8,59 @@
 import argparse
 import os
 import shutil
+import signal
+import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _DEFAULT_FUCHSIA_DIR = _SCRIPT_DIR.parent.parent.parent
+
+
+_TERMINATE_GRACE_SECONDS = 5.0
+
+
+def _run_jiri(
+    cmd: Sequence[str], cwd: Path, has_sigterm_handler: bool
+) -> subprocess.CompletedProcess[str]:
+    """Run `jiri`, terminating it gracefully before escalating to SIGKILL."""
+    with subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            stdout, stderr = proc.communicate()
+        except BaseException:
+            prev_handler = None
+            if has_sigterm_handler:
+                prev_handler = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
+                proc.terminate()
+                try:
+                    proc.wait(timeout=_TERMINATE_GRACE_SECONDS)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            finally:
+                if prev_handler is not None:
+                    signal.signal(signal.SIGTERM, prev_handler)
+            raise
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=proc.returncode,
+            stdout=stdout,
+            stderr=stderr,
+        )
 
 
 def _validate_allowed_path(
@@ -42,6 +88,44 @@ def _link_or_copy_file(src: str | Path, dst: str | Path) -> None:
         shutil.copy2(src_path, dst_path)
 
 
+def _make_dirs_writable(root: Path) -> None:
+    """Ensure all real directories under `root` are user-accessible for deletion.
+
+    Only directories (never symlinks or regular files) are chmod'd so cleanup
+    does not mutate the mode of hardlinked outputs/cache files or dereference
+    symlinks outside `root`.
+    """
+    stack: list[Path] = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            mode = current.stat(follow_symlinks=False).st_mode
+            if not stat.S_ISDIR(mode):
+                continue
+            if (mode & stat.S_IRWXU) != stat.S_IRWXU:
+                current.chmod(stat.S_IMODE(mode) | stat.S_IRWXU)
+        except OSError:
+            continue
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+        except OSError:
+            continue
+
+
+def _rmtree_readonly(path: Path) -> None:
+    """Remove a directory tree that may contain read-only CIPD directories."""
+    if path.is_symlink():
+        path.unlink()
+        return
+    if not path.exists():
+        return
+    _make_dirs_writable(path)
+    shutil.rmtree(path)
+
+
 def _materialize_tree(
     src_root: Path,
     src_dir: Path,
@@ -55,12 +139,15 @@ def _materialize_tree(
     preserved as symlinks. Symlinks pointing outside `src_root` (such as CIPD
     `install_mode=symlink` installs pointing into `../../../.cipd/pkgs/...`)
     are validated to remain within `allowed_roots` (`<fuchsia_dir>/.cipd`,
-    `<fuchsia_dir>/.jiri_root/packages`, or `<fuchsia_dir>/prebuilt`), checked
-    for cycles via `active_dirs`, and dereferenced via hardlink or copy so they
-    remain valid inside `bazel-out/`.
+    `<fuchsia_dir>/.jiri_root/packages`, `<fuchsia_dir>/prebuilt`, or the
+    staging directory), checked for cycles via `active_dirs`, and dereferenced
+    via hardlink or copy so they remain valid inside `bazel-out/`. Strips
+    `.jiri_cache_hash` stamps.
     """
     dst_dir.mkdir(parents=True, exist_ok=True)
     for entry in src_dir.iterdir():
+        if entry.name == ".jiri_cache_hash":
+            continue
         dst_entry = dst_dir / entry.name
         if entry.is_symlink():
             link_target = os.readlink(entry)
@@ -110,7 +197,7 @@ def _materialize_directory(
     _validate_allowed_path(src_dir_resolved, allowed_roots)
     if dst_dir.exists() or dst_dir.is_symlink():
         if dst_dir.is_dir() and not dst_dir.is_symlink():
-            shutil.rmtree(dst_dir)
+            _rmtree_readonly(dst_dir)
         else:
             dst_dir.unlink()
     try:
@@ -121,7 +208,7 @@ def _materialize_directory(
             allowed_roots,
             frozenset({src_dir_resolved}),
         )
-    except Exception:
+    except BaseException:
         shutil.rmtree(dst_dir, ignore_errors=True)
         raise
 
@@ -173,9 +260,9 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
         return 1
 
     norm_path = args.path.removeprefix("//").strip("/")
-    if not norm_path.startswith("prebuilt/"):
+    if not norm_path.startswith("prebuilt/") or ".." in Path(norm_path).parts:
         print(
-            f"ERROR: Prebuilt path must start with 'prebuilt/', got: {args.path}",
+            f"ERROR: Prebuilt path must stay under 'prebuilt/', got: {args.path}",
             file=sys.stderr,
         )
         return 1
@@ -191,59 +278,96 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
         )
         return 1
 
-    cmd = [str(jiri_bin), "fetch-package", norm_path]
-    result = subprocess.run(
-        cmd,
-        cwd=fuchsia_dir,
-        capture_output=True,
-        text=True,
+    output_target = (
+        args.output_file if args.output_file is not None else args.output_dir
     )
-    if result.returncode != 0:
-        print(
-            f"ERROR: Command {cmd} failed with exit code {result.returncode}:\n"
-            f"stdout:\n{result.stdout}\n"
-            f"stderr:\n{result.stderr}",
-            file=sys.stderr,
-        )
-        return result.returncode
-
-    src_path = fuchsia_dir / norm_path
-    if not src_path.exists():
-        print(
-            f"ERROR: Expected prebuilt path does not exist after fetching: {src_path}",
-            file=sys.stderr,
-        )
-        return 1
-
-    allowed_roots = (
-        (fuchsia_dir / ".cipd").resolve(),
-        (fuchsia_dir / ".jiri_root" / "packages").resolve(),
-        (fuchsia_dir / "prebuilt").resolve(),
+    assert output_target is not None
+    output_parent = Path(os.path.abspath(output_target)).parent
+    output_parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(
+        tempfile.mkdtemp(prefix=".cipd_stage_", dir=str(output_parent))
     )
-
+    prev_sigterm = None
     try:
-        if args.output_file is not None:
-            if not src_path.is_file():
-                print(
-                    f"ERROR: Expected a file at {src_path}, but found a directory. "
-                    "Use `cipd_prebuilt_directory` instead of `cipd_prebuilt_file`.",
-                    file=sys.stderr,
-                )
-                return 1
-            _validate_allowed_path(src_path.resolve(), allowed_roots)
-            _link_or_copy_file(src_path, args.output_file)
-        elif args.output_dir is not None:
-            if not src_path.is_dir():
-                print(
-                    f"ERROR: Expected a directory at {src_path}, but found a file. "
-                    "Use `cipd_prebuilt_file` instead of `cipd_prebuilt_directory`.",
-                    file=sys.stderr,
-                )
-                return 1
-            _materialize_directory(src_path, args.output_dir, allowed_roots)
-    except ValueError as err:
-        print(f"ERROR: {err}", file=sys.stderr)
-        return 1
+        if hasattr(signal, "SIGTERM"):
+            try:
+
+                def _handle_sigterm(_signum: int, _frame: object) -> None:
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    raise SystemExit(143)
+
+                prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+            except ValueError:
+                # signal.signal() can only be registered from the main thread.
+                pass
+
+        cmd = [
+            str(jiri_bin),
+            "fetch-package",
+            "-output-dir",
+            str(stage_dir),
+            norm_path,
+        ]
+        result = _run_jiri(
+            cmd,
+            cwd=fuchsia_dir,
+            has_sigterm_handler=prev_sigterm is not None,
+        )
+        if result.returncode != 0:
+            print(
+                f"ERROR: Command {cmd} failed with exit code {result.returncode}:\n"
+                f"stdout:\n{result.stdout}\n"
+                f"stderr:\n{result.stderr}",
+                file=sys.stderr,
+            )
+            return result.returncode
+
+        src_path = stage_dir / norm_path
+        if not src_path.exists():
+            print(
+                f"ERROR: Expected prebuilt path does not exist after fetching: {src_path}",
+                file=sys.stderr,
+            )
+            return 1
+
+        allowed_roots = (
+            (fuchsia_dir / ".cipd").resolve(),
+            (fuchsia_dir / ".jiri_root" / "packages").resolve(),
+            (fuchsia_dir / "prebuilt").resolve(),
+            stage_dir.resolve(),
+        )
+
+        try:
+            if args.output_file is not None:
+                if not src_path.is_file():
+                    print(
+                        f"ERROR: Expected a file at {src_path}, but found a directory. "
+                        "Use `cipd_prebuilt_directory` instead of `cipd_prebuilt_file`.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                _validate_allowed_path(src_path.resolve(), allowed_roots)
+                _link_or_copy_file(src_path, args.output_file)
+            elif args.output_dir is not None:
+                if not src_path.is_dir():
+                    print(
+                        f"ERROR: Expected a directory at {src_path}, but found a file. "
+                        "Use `cipd_prebuilt_file` instead of `cipd_prebuilt_directory`.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                _materialize_directory(src_path, args.output_dir, allowed_roots)
+        except ValueError as err:
+            print(f"ERROR: {err}", file=sys.stderr)
+            return 1
+    finally:
+        try:
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            _rmtree_readonly(stage_dir)
+        finally:
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
 
     return 0
 
