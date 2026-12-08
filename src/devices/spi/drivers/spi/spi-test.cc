@@ -469,6 +469,14 @@ class SpiDeviceTest : public ::testing::Test {
     });
   }
 
+  void ExpectDriverDispatcherSealed() {
+    zx_status_t seal_status = driver_test().RunInDriverContext<zx_status_t>([](SpiDriver& driver) {
+      return fdf_dispatcher_seal(driver.driver_dispatcher()->get(),
+                                 FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS);
+    });
+    EXPECT_EQ(seal_status, ZX_ERR_ALREADY_EXISTS);
+  }
+
   void TearDown() override {
     zx::result<> result = driver_test().StopDriver();
     ASSERT_EQ(ZX_OK, result.status_value());
@@ -487,6 +495,7 @@ TEST_F(SpiDeviceTest, SpiTest) {
   constexpr std::array<const char*, 2> kExpectedNodeNames{"spi-0-0", "spi-0-1"};
 
   CreateSpiDevice(kExpectedNodeNames.size());
+  ExpectDriverDispatcherSealed();
 
   // test it
   uint8_t txbuf[] = {0, 1, 2, 3, 4, 5, 6};
@@ -818,6 +827,7 @@ TEST_F(SpiDeviceTest, OneClient) {
   fidl::WireSyncClient<fuchsia_hardware_spi::Device> cs0_client;
 
   CreateSpiDevice(kExpectedNodeNames.size());
+  ExpectDriverDispatcherSealed();
 
   // Establish a FIDL connection and verify that it works.
   {
@@ -967,6 +977,7 @@ TEST_F(SpiDeviceTest, SchedulerRoleName) {
   fidl::WireSyncClient<fuchsia_hardware_spi::Device> cs0_client;
 
   CreateSpiDevice(kExpectedNodeNames.size());
+  ExpectDriverDispatcherSealed();
 
   {
     zx::result client =

@@ -259,22 +259,29 @@ void SpiChild::Bind(fidl::ServerEnd<fuchsia_hardware_spi::Device> server_end) {
           server_end.Close(ZX_ERR_ALREADY_BOUND);
           return;
         }
-        binding_.emplace(fidl_dispatcher_->async_dispatcher(), std::move(server_end), this,
-                         [](SpiChild* self, fidl::UnbindInfo info) {
-                           self->binding_.reset();
+        binding_.emplace(
+            fidl_dispatcher_->async_dispatcher(), std::move(server_end), this,
+            [](SpiChild* self, fidl::UnbindInfo info) {
+              self->binding_.reset();
+              if (info.is_dispatcher_shutdown()) {
+                return;
+              }
 
-                           fdf::Arena arena('SPI_');
-                           (void)self->spi_.sync().buffer(arena)->ReleaseRegisteredVmos(self->cs_);
-                         });
+              fdf::Arena arena('SPI_');
+              if (auto result = self->spi_.buffer(arena)->ReleaseRegisteredVmos(self->cs_);
+                  !result.ok() && !result.error().is_dispatcher_shutdown()) {
+                fdf::error("Failed to release registered VMOs: {}",
+                           result.error().FormatDescription());
+              }
+            });
       });
 }
 
 fuchsia_hardware_spi::Service::InstanceHandler SpiChild::CreateInstanceHandler() {
   return fuchsia_hardware_spi::Service::InstanceHandler({
-      .device =
-          [this](fidl::ServerEnd<fuchsia_hardware_spi::Device> server_end) {
-            Bind(std::move(server_end));
-          },
+      .device = [this](fidl::ServerEnd<fuchsia_hardware_spi::Device> server_end) {
+        Bind(std::move(server_end));
+      },
   });
 }
 
