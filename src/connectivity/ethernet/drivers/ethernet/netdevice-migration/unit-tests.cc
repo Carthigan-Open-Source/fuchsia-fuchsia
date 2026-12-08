@@ -2,14 +2,17 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#include <lib/driver/compat/cpp/banjo_client.h>
+#include <lib/driver/compat/cpp/banjo_server.h>
 #include <lib/driver/compat/cpp/device_server.h>
 #include <lib/driver/testing/cpp/driver_test.h>
 #include <lib/fake-bti/bti.h>
+#include <lib/zx/time.h>
+#include <zircon/assert.h>
 
 #include <algorithm>
 #include <array>
 #include <latch>
+#include <memory>
 
 #include <fbl/auto_lock.h>
 #include <gmock/gmock.h>
@@ -50,7 +53,7 @@ class NetdeviceMigrationTestHelper {
   T WithRxSpaces(F fn) __TA_EXCLUDES(netdev_.rx_lock_) {
     std::lock_guard<std::mutex> rx_lock(netdev_.rx_lock_);
     std::queue<netdev::wire::RxSpaceBuffer>& rx_spaces = netdev_.rx_spaces_;
-    fn(rx_spaces);
+    return fn(rx_spaces);
   }
   template <typename T, typename F>
   T WithVmoStore(F fn) __TA_EXCLUDES(netdev_.vmo_lock_) {
@@ -80,12 +83,30 @@ constexpr size_t kNetbufSz = sizeof(ethernet_netbuf_t) + 40;
 
 class MockNetworkDeviceIfc : public fdf::WireServer<netdev::NetworkDeviceIfc> {
  public:
+  ~MockNetworkDeviceIfc() override {
+    ZX_ASSERT_MSG(dispatcher_->get() == nullptr,
+                  "MockNetworkDeviceIfc::Shutdown() must be called before destruction");
+  }
+
   fdf::ClientEnd<netdev::NetworkDeviceIfc> Serve() {
-    dispatcher_ = fdf_testing::DriverRuntime::GetInstance()->StartBackgroundDispatcher();
+    ZX_ASSERT_MSG(dispatcher_->get() == nullptr,
+                  "MockNetworkDeviceIfc::Serve() must not be called again before Shutdown()");
+    fdf_testing::DriverRuntime* runtime = fdf_testing::DriverRuntime::GetInstance();
+    ZX_ASSERT_MSG(runtime != nullptr, "DriverRuntime must be active to serve mock");
+    dispatcher_ = runtime->StartBackgroundDispatcher();
 
     auto [client, server] = fdf::Endpoints<netdev::NetworkDeviceIfc>::Create();
     fdf::BindServer(dispatcher_->get(), std::move(server), this);
     return std::move(client);
+  }
+
+  void Shutdown() {
+    if (fdf_dispatcher_t* dispatcher = dispatcher_->get(); dispatcher != nullptr) {
+      dispatcher_ = {};
+      fdf_testing::DriverRuntime* runtime = fdf_testing::DriverRuntime::GetInstance();
+      ZX_ASSERT_MSG(runtime != nullptr, "DriverRuntime must be active to shut down mock");
+      runtime->ShutdownBackgroundDispatcher(dispatcher, [] {});
+    }
   }
 
   MOCK_METHOD(void, PortStatusChanged,
@@ -120,12 +141,6 @@ class MockNetworkDeviceIfc : public fdf::WireServer<netdev::NetworkDeviceIfc> {
               (netdev::wire::NetworkDeviceIfcRequestRxSpaceRequest * request, fdf::Arena& arena,
                RequestRxSpaceCompleter::Sync& completer),
               (override));
-
-  void WaitForDispatcher() {
-    libsync::Completion completion;
-    async::PostTask(dispatcher_->async_dispatcher(), [&] { completion.Signal(); });
-    completion.Wait();
-  }
 
  private:
   fdf::UnownedSynchronizedDispatcher dispatcher_;
@@ -180,7 +195,10 @@ class TestConfig final {
 
 class NetdeviceMigrationTest : public ::testing::Test {
  protected:
-  void TearDown() override { StopDriver(); }
+  void TearDown() override {
+    StopDriver();
+    mock_network_device_ifc_.Shutdown();
+  }
 
   zx::result<> StartDriver() {
     zx::result<> result = driver_test_.StartDriver();
@@ -210,7 +228,7 @@ class NetdeviceMigrationTest : public ::testing::Test {
       if (!IsDriverRunning()) {
         return;
       }
-      zx_nanosleep(ZX_MSEC(1));
+      zx::nanosleep(zx::deadline_after(zx::msec(1)));
     }
     FAIL() << "Driver did not stop running within the timeout";
   }
@@ -362,50 +380,52 @@ class NetdeviceMigrationTest : public ::testing::Test {
       return std::ranges::find(expectations, expectation) != expectations.end();
     };
 
-    libsync::Completion ethernet_impl_start_done;
+    auto ethernet_impl_start_done = std::make_shared<libsync::Completion>();
     if (!queued_rx_space_ && has_expectation(QueueRxBehavior::kExpectEthernetStart)) {
       // The call to Ethernet.Start is deferred to the first call to QueueRxSpace to ensure there
       // are receive buffers available as soon as Start is called. After the first call it is not
       // expected to be called again.
       RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
         EXPECT_CALL(mock_ethernet, EthernetImplStart)
-            .WillOnce([&](const ethernet_ifc_protocol_t* ifc) {
+            .WillOnce([this, ethernet_impl_start_done](const ethernet_ifc_protocol_t* ifc) {
               ethernet_ifc_client_ = ddk::EthernetIfcProtocolClient(ifc);
-              ethernet_impl_start_done.Signal();
+              ethernet_impl_start_done->Signal();
               return ZX_OK;
             });
       });
       queued_rx_space_ = true;
     } else {
       // Not actually done but any wait on this completion should immediately succeed.
-      ethernet_impl_start_done.Signal();
+      ethernet_impl_start_done->Signal();
     }
     size_t rx_space_before = 0;
     if (has_expectation(QueueRxBehavior::kExpectQueueSuccess)) {
       RunWithHelper([&](netdevice_migration::NetdeviceMigrationTestHelper& helper) {
-        helper.WithRxSpaces<void>([&](auto& rx_spaces) { rx_space_before = rx_spaces.size(); });
+        rx_space_before =
+            helper.WithRxSpaces<size_t>([](const auto& rx_spaces) { return rx_spaces.size(); });
       });
     }
     fdf::Arena arena(0u);
-    EXPECT_TRUE(netdevice_client_.buffer(arena)
-                    ->QueueRxSpace(fidl::VectorView<netdev::wire::RxSpaceBuffer>::FromExternal(
-                        buffers, buffers_count))
-                    .ok());
+    ASSERT_OK(netdevice_client_.buffer(arena)
+                  ->QueueRxSpace(fidl::VectorView<netdev::wire::RxSpaceBuffer>::FromExternal(
+                      buffers, buffers_count))
+                  .status());
     if (has_expectation(QueueRxBehavior::kExpectQueueSuccess)) {
-      bool success = false;
-      for (size_t i = 0; !success && i < 20'000; ++i) {
+      size_t rx_space = rx_space_before;
+      for (size_t i = 0; i < 20'000; ++i) {
         RunWithHelper([&](netdevice_migration::NetdeviceMigrationTestHelper& helper) {
-          size_t rx_space = 0;
-          helper.WithRxSpaces<void>([&](auto& rx_spaces) { rx_space = rx_spaces.size(); });
-          success = rx_space == rx_space_before + buffers_count;
+          rx_space =
+              helper.WithRxSpaces<size_t>([](const auto& rx_spaces) { return rx_spaces.size(); });
         });
-        if (!success) {
-          zx_nanosleep(ZX_MSEC(1));
+        if (rx_space == rx_space_before + buffers_count) {
+          break;
         }
+        zx::nanosleep(zx::deadline_after(zx::msec(1)));
       }
-      EXPECT_TRUE(success) << "Never reached expected amount of rx space";
+      ASSERT_EQ(rx_space, rx_space_before + buffers_count)
+          << "Never reached expected amount of rx space";
     }
-    ethernet_impl_start_done.Wait();
+    ASSERT_OK(ethernet_impl_start_done->Wait(zx::deadline_after(zx::sec(10))));
   }
 
   void RunWithDriver(fit::callback<void(netdevice_migration::NetdeviceMigration&)> callback) {
@@ -448,8 +468,6 @@ class NetdeviceMigrationTest : public ::testing::Test {
   }
 
   fdf_testing::BackgroundDriverTest<TestConfig> driver_test_;
-  fdf::UnownedSynchronizedDispatcher netdevice_dispatcher_ =
-      driver_test_.runtime().StartBackgroundDispatcher();
 
   testing::StrictMock<MockNetworkDeviceIfc> mock_network_device_ifc_;
   fdf::WireSyncClient<netdev::NetworkDeviceImpl> netdevice_client_;
@@ -657,7 +675,7 @@ TEST_F(NetdeviceMigrationDefaultSetupTest, EthernetIfcStatusCalledFromEthernetIm
   // We don't need to provide any buffers. Just calling QueueRxSpace will trigger Ethernet start.
   // Provide an empty list of expectations so that the QueueRxSpace method doesn't overwrite our
   // expectation above.
-  QueueRxSpace({}, 0, {});
+  ASSERT_NO_FATAL_FAILURE(QueueRxSpace({}, 0, {}));
 
   eth_started.Wait();
   port_status_changed.Wait();
@@ -779,14 +797,14 @@ TEST_F(NetdeviceMigrationDefaultSetupTest, NetworkDeviceImplQueueRxSpace) {
 
   // Do not expect anything from QueueRxSpace here, it shouldn't do anything other than returns the
   // buffers before Start is called.
-  QueueRxSpace(spaces, std::size(spaces), {});
+  ASSERT_NO_FATAL_FAILURE(QueueRxSpace(spaces, std::size(spaces), {}));
   completed_rx.wait();
 
   ASSERT_NO_FATAL_FAILURE(NetdevImplStart(ZX_OK));
   RunWithHelper([&](netdevice_migration::NetdeviceMigrationTestHelper& helper) {
     helper.WithRxSpaces<void>([](auto& rx_spaces) { EXPECT_TRUE(rx_spaces.empty()); });
   });
-  QueueRxSpace(spaces, std::size(spaces));
+  ASSERT_NO_FATAL_FAILURE(QueueRxSpace(spaces, std::size(spaces)));
   RunWithHelper([&](netdevice_migration::NetdeviceMigrationTestHelper& helper) {
     helper.WithRxSpaces<void>([&spaces](auto& rx_spaces) {
       ASSERT_EQ(rx_spaces.size(), std::size(spaces));
@@ -816,7 +834,7 @@ TEST_P(QueueRxSpaceFailedPreconditionTest, RemovesDriver) {
   ASSERT_NO_FATAL_FAILURE(NetdevImplStart(ZX_OK));
   // CompleteRx will not be called so set no call expectations. Also don't set any expectations for
   // the QueueRxSpace helper method since nothing should be called when the input is not valid.
-  QueueRxSpace(spaces, std::size(spaces), {});
+  ASSERT_NO_FATAL_FAILURE(QueueRxSpace(spaces, std::size(spaces), {}));
   WaitUntilDriverIsNotRunning();
 }
 
@@ -846,7 +864,7 @@ TEST_F(NetdeviceMigrationDefaultSetupTest, EthernetIfcRecv) {
           },
       },
   };
-  QueueRxSpace(spaces, std::size(spaces));
+  ASSERT_NO_FATAL_FAILURE(QueueRxSpace(spaces, std::size(spaces)));
   constexpr uint8_t rcvd[] = {0, 1, 2, 3, 4, 5, 6, 7};
   libsync::Completion completed_rx;
   EXPECT_CALL(MockNetworkDevice(), CompleteRx)
@@ -912,7 +930,7 @@ TEST_P(RecvFailedPreconditionTest, RemovesDriver) {
           },
       },
   };
-  QueueRxSpace(spaces, std::size(spaces));
+  ASSERT_NO_FATAL_FAILURE(QueueRxSpace(spaces, std::size(spaces)));
   uint8_t bytes[input.buf_len];
   AssertDriverIsRunning();
   // CompleteRx will not be called so do not set mock expectation.
@@ -1351,7 +1369,7 @@ TEST_F(NetdeviceMigrationDefaultSetupTest, ReturnsRxBuffersOnStop) {
   RunWithHelper([&](netdevice_migration::NetdeviceMigrationTestHelper& helper) {
     helper.WithRxSpaces<void>([](auto& rx_spaces) { EXPECT_TRUE(rx_spaces.empty()); });
   });
-  QueueRxSpace(spaces, std::size(spaces));
+  ASSERT_NO_FATAL_FAILURE(QueueRxSpace(spaces, std::size(spaces)));
   RunWithMockEthernet([&](MockEthernetImpl& mock_ethernet) {
     EXPECT_CALL(mock_ethernet, EthernetImplStop()).Times(1);
   });
