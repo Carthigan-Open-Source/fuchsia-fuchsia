@@ -6,9 +6,11 @@ use super::signals::Collector;
 use super::{
     IO, IntoProxied, Message, Proxyable, ProxyableRW, ReadValue, RouterHolder, Serializer,
 };
+use crate::handle::{
+    AsHandleRef, AsyncSocket, NullableHandle, Peered, Signals, Socket as HandleSocket,
+};
 use crate::peer::PeerConnRef;
 use anyhow::Error;
-use fidl::{AsHandleRef, AsyncSocket, Peered, Signals};
 use futures::io::{AsyncRead, AsyncWrite};
 use futures::ready;
 use std::pin::Pin;
@@ -29,11 +31,11 @@ impl std::fmt::Debug for Socket {
 impl Proxyable for Socket {
     type Message = SocketMessage;
 
-    fn from_fidl_handle(hdl: fidl::NullableHandle) -> Result<Self, Error> {
-        Ok(fidl::Socket::from(hdl).into_proxied()?)
+    fn from_fidl_handle(hdl: NullableHandle) -> Result<Self, Error> {
+        Ok(HandleSocket::from(hdl).into_proxied()?)
     }
 
-    fn into_fidl_handle(self) -> Result<fidl::NullableHandle, Error> {
+    fn into_fidl_handle(self) -> Result<NullableHandle, Error> {
         Ok(self.socket.into_zx_socket().into_handle())
     }
 
@@ -48,7 +50,7 @@ impl<'a> ProxyableRW<'a> for Socket {
     type Writer = SocketWriter;
 }
 
-impl IntoProxied for fidl::Socket {
+impl IntoProxied for HandleSocket {
     type Proxied = Socket;
     fn into_proxied(self) -> Result<Socket, Error> {
         // TODO(https://fxbug.dev/418249087): Handle socket disposition changes
@@ -159,7 +161,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn stream_socket_partial_write() {
-        let (tx, rx) = fidl::Socket::create_stream();
+        let (tx, rx) = HandleSocket::create_stream();
         let socket = tx.into_proxied().expect("create proxied socket");
 
         const KERNEL_BUF_SIZE: usize = 257024;
@@ -179,7 +181,7 @@ mod tests {
         .detach();
 
         let mut data = vec![0u8; EXPECTED_LEN];
-        let mut rx = fidl::AsyncSocket::from_socket(rx);
+        let mut rx = AsyncSocket::from_socket(rx);
         rx.read_exact(&mut data).await.expect("read from socket");
         assert_eq!(data, vec![EXPECTED_DATA; EXPECTED_LEN]);
     }

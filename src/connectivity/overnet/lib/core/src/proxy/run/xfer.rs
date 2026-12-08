@@ -5,6 +5,7 @@
 use super::super::handle::{Message, ProxyableHandle, ProxyableRW, ReadValue};
 use super::super::stream::{Frame, StreamReader, StreamWriter, StreamWriterBinder};
 use super::super::{Proxy, ProxyTransferInitiationReceiver, StreamRefSender};
+use crate::handle::NullableHandle;
 use crate::labels::{Endpoint, NodeId, TransferKey, generate_transfer_key};
 use crate::peer::{FramedStreamReader, FramedStreamWriter};
 use crate::router::OpenedTransfer;
@@ -78,7 +79,7 @@ fn make_boxed_main_loop<Hdl: 'static + for<'a> ProxyableRW<'a>>(
 // new endpoint.
 pub(crate) async fn initiate<Hdl: 'static + for<'a> ProxyableRW<'a>>(
     proxy: Proxy<Hdl>,
-    pair: fidl::NullableHandle,
+    pair: NullableHandle,
     mut stream_writer: StreamWriter<Hdl::Message>,
     mut stream_reader: StreamReader<Hdl::Message>,
     drain_stream: FramedStreamWriter,

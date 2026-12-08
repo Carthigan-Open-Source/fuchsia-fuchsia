@@ -60,6 +60,7 @@ rustc_library(
     ],
     with_host_unit_tests = True,
     deps = [
+        "//src/connectivity/overnet/lib/core",
         "//src/developer/ffx/command/error:lib",
         "//src/developer/ffx/config:lib",
         "//src/developer/ffx/lib/addr:lib",
@@ -72,7 +73,6 @@ rustc_library(
         "//src/lib/agents:lib",
         "//src/lib/analytics/rust:lib",
         "//src/lib/fuchsia-async",
-        "//src/lib/fuchsia-emulated-handle",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:argh",
         "//third_party/rust_crates/vendor:camino",

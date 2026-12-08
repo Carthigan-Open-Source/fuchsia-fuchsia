@@ -3,11 +3,11 @@
 // found in the LICENSE file.
 
 use crate::future_help::{Observable, Observer};
+use crate::handle::Channel;
 use crate::labels::NodeId;
-use anyhow::{bail, format_err, Error};
-use fidl::Channel;
+use anyhow::{Error, bail, format_err};
 use futures::lock::Mutex;
-use std::collections::{btree_map, BTreeMap};
+use std::collections::{BTreeMap, btree_map};
 
 /// A type that can be converted into a super::Peer
 #[derive(Debug, Clone, PartialEq)]
@@ -37,7 +37,7 @@ impl ListablePeerSet {
 }
 
 pub struct ServiceMapInner {
-    local_services: BTreeMap<String, Box<dyn Fn(fidl::Channel) -> Result<(), Error> + Send>>,
+    local_services: BTreeMap<String, Box<dyn Fn(Channel) -> Result<(), Error> + Send>>,
     local_service_list: Observable<Vec<String>>,
     list_peers: Observable<Vec<ListablePeer>>,
     listable_peer_set: ListablePeerSet,
@@ -80,7 +80,7 @@ impl ServiceMap {
     pub async fn register_service(
         &self,
         service_name: String,
-        provider: impl Fn(fidl::Channel) -> Result<(), Error> + Send + 'static,
+        provider: impl Fn(Channel) -> Result<(), Error> + Send + 'static,
     ) {
         log::trace!("Request register_service '{}'", service_name);
         let mut inner = self.inner.lock().await;

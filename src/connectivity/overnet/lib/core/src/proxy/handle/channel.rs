@@ -6,9 +6,11 @@ use super::{
     IO, IntoProxied, Message, Proxyable, ProxyableRW, ReadValue, RouterHolder, Serializer,
 };
 use crate::coding::{decode_fidl, encode_fidl};
+use crate::handle::{
+    AsHandleRef, AsyncChannel, Channel as HandleChannel, NullableHandle, Peered, Signals,
+};
 use crate::peer::PeerConnRef;
 use anyhow::{Context as _, Error};
-use fidl::{AsHandleRef, AsyncChannel, Peered, Signals};
 use fidl_fuchsia_overnet_protocol::{ZirconChannelMessage, ZirconHandle};
 use futures::prelude::*;
 use futures::ready;
@@ -29,16 +31,16 @@ impl std::fmt::Debug for Channel {
 impl Proxyable for Channel {
     type Message = ChannelMessage;
 
-    fn from_fidl_handle(hdl: fidl::NullableHandle) -> Result<Self, Error> {
-        Ok(fidl::Channel::from(hdl).into_proxied()?)
+    fn from_fidl_handle(hdl: NullableHandle) -> Result<Self, Error> {
+        Ok(HandleChannel::from(hdl).into_proxied()?)
     }
 
-    fn into_fidl_handle(self) -> Result<fidl::NullableHandle, Error> {
+    fn into_fidl_handle(self) -> Result<NullableHandle, Error> {
         Ok(self.chan.into_zx_channel().into_handle())
     }
 
     fn signal_peer(&self, clear: Signals, set: Signals) -> Result<(), Error> {
-        let chan: &fidl::Channel = self.chan.as_ref();
+        let chan: &HandleChannel = self.chan.as_ref();
         chan.signal_peer(clear, set)?;
         Ok(())
     }
@@ -54,7 +56,7 @@ impl<'a> ProxyableRW<'a> for Channel {
     type Writer = ChannelWriter;
 }
 
-impl IntoProxied for fidl::Channel {
+impl IntoProxied for HandleChannel {
     type Proxied = Channel;
     fn into_proxied(self) -> Result<Channel, Error> {
         Ok(Channel { chan: AsyncChannel::from_channel(self) })
@@ -103,7 +105,7 @@ impl IO<'_> for ChannelWriter {
 #[derive(Default, Debug)]
 pub(crate) struct ChannelMessage {
     bytes: Vec<u8>,
-    handles: Vec<fidl::NullableHandle>,
+    handles: Vec<NullableHandle>,
 }
 
 impl Message for ChannelMessage {
@@ -127,9 +129,7 @@ pub(crate) enum ChannelMessageParser {
     New,
     Pending {
         bytes: Vec<u8>,
-        handles: Pin<
-            Box<dyn 'static + Send + Future<Output = Result<Vec<fidl::NullableHandle>, Error>>>,
-        >,
+        handles: Pin<Box<dyn 'static + Send + Future<Output = Result<Vec<NullableHandle>, Error>>>>,
     },
     Done,
 }

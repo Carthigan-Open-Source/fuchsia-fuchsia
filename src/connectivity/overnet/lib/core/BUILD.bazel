@@ -15,6 +15,7 @@ rustc_library(
     srcs = [
         "src/coding.rs",
         "src/future_help.rs",
+        "src/handle.rs",
         "src/handle_info.rs",
         "src/labels.rs",
         "src/lib.rs",
@@ -39,11 +40,13 @@ rustc_library(
     edition = "2024",
     visibility = [
         "//src/connectivity/overnet:__subpackages__",
+        "//src/developer/ffx/command:__pkg__",
         "//src/developer/ffx/lib/target:__pkg__",
         "//src/developer/remote-control:__pkg__",
     ],
     deps = [
         "//sdk/fidl/fuchsia.overnet.protocol:fuchsia.overnet.protocol_rust",
+        "//sdk/rust/zx",
         "//sdk/rust/zx-status",
         "//sdk/rust/zx-status-ext",
         "//src/connectivity/overnet/lib/circuit",
@@ -59,8 +62,10 @@ rustc_library(
         "//third_party/rust_crates/vendor:log",
         "//third_party/rust_crates/vendor:rand",
     ] + select({
-        "@platforms//os:fuchsia": ["//sdk/rust/zx"],
-        "//conditions:default": [],
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": [
+            "//src/lib/fuchsia-emulated-handle",
+        ],
     }),
 )
 

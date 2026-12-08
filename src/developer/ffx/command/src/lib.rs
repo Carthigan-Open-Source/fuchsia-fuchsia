@@ -467,10 +467,7 @@ pub async fn exit(
         Ok(_) | Err(Error::ExitWithCode(_)) => (),
     }
 
-    if timeout::timeout(SHUTDOWN_TIMEOUT, fuchsia_emulated_handle::shut_down_handles())
-        .await
-        .is_err()
-    {
+    if timeout::timeout(SHUTDOWN_TIMEOUT, overnet_core::shut_down_handles()).await.is_err() {
         log::warn!("Timed out shutting down handles");
     };
 

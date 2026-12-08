@@ -36,6 +36,7 @@ rustc_library("fuchsia-emulated-handle") {
   edition = "2024"
   visibility = [
     ":*",
+    "//src/connectivity/overnet/lib/core:*",
     "//src/developer/ffx/command:*",
     "//src/lib/fidl/rust/fidl:*",
   ]

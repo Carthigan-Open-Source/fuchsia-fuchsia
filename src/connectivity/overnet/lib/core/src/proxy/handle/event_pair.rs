@@ -6,14 +6,14 @@ use super::signals::Collector;
 use super::{
     IO, IntoProxied, Message, Proxyable, ProxyableRW, ReadValue, RouterHolder, Serializer,
 };
+use crate::handle::{EventPair as HandleEventPair, NullableHandle, Peered, Signals};
 use crate::peer::PeerConnRef;
 use anyhow::{Error, format_err};
-use fidl::{Peered, Signals};
 use std::task::{Context, Poll};
 use zx_status;
 
 pub(crate) struct EventPair {
-    event_pair: fidl::EventPair,
+    event_pair: HandleEventPair,
 }
 
 impl std::fmt::Debug for EventPair {
@@ -25,11 +25,11 @@ impl std::fmt::Debug for EventPair {
 impl Proxyable for EventPair {
     type Message = EventPairMessage;
 
-    fn from_fidl_handle(hdl: fidl::NullableHandle) -> Result<Self, Error> {
-        Ok(fidl::EventPair::from(hdl).into_proxied()?)
+    fn from_fidl_handle(hdl: NullableHandle) -> Result<Self, Error> {
+        Ok(HandleEventPair::from(hdl).into_proxied()?)
     }
 
-    fn into_fidl_handle(self) -> Result<fidl::NullableHandle, Error> {
+    fn into_fidl_handle(self) -> Result<NullableHandle, Error> {
         Ok(self.event_pair.into_handle())
     }
 
@@ -43,7 +43,7 @@ impl<'a> ProxyableRW<'a> for EventPair {
     type Writer = EventPairWriter;
 }
 
-impl IntoProxied for fidl::EventPair {
+impl IntoProxied for HandleEventPair {
     type Proxied = EventPair;
     fn into_proxied(self) -> Result<EventPair, Error> {
         Ok(EventPair { event_pair: self })

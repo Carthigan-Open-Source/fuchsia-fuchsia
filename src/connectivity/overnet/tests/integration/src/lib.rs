@@ -11,9 +11,6 @@ mod drop;
 mod echo;
 mod triangle;
 
-#[cfg(not(target_os = "fuchsia"))]
-mod error_propagation;
-
 use anyhow::Error;
 use circuit::multi_stream::{multi_stream_node_connection, multi_stream_node_connection_to_async};
 use circuit::stream as cs;
@@ -21,9 +18,9 @@ use fuchsia_async::Task;
 use fuchsia_sync::Mutex;
 use futures::channel::mpsc::unbounded;
 use futures::prelude::*;
-use overnet_core::{log_errors, ListablePeer, NodeId, NodeIdGenerator, Router};
-use std::sync::atomic::{AtomicU64, Ordering};
+use overnet_core::{ListablePeer, NodeId, NodeIdGenerator, Router, log_errors};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 // Overnet <-> API bindings

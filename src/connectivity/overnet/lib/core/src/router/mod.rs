@@ -22,6 +22,7 @@ mod service_map;
 
 use self::service_map::ServiceMap;
 use crate::future_help::{Observer, log_errors};
+use crate::handle::{Channel, EventPair, NullableHandle, Socket};
 use crate::handle_info::{HandleKey, HandleType, handle_info};
 use crate::labels::{NodeId, TransferKey};
 use crate::peer::{FramedStreamReader, FramedStreamWriter, Peer, PeerConnRef};
@@ -30,7 +31,6 @@ use crate::proxy::{
 };
 use anyhow::{Context as _, Error, bail, format_err};
 use async_utils::mutex_ticket::MutexTicket;
-use fidl::{Channel, EventPair, NullableHandle, Socket};
 use fidl_fuchsia_overnet_protocol::{
     ChannelHandle, EventPairHandle, EventPairRights, SocketHandle, SocketType, StreamId, StreamRef,
     ZirconHandle,
@@ -286,7 +286,7 @@ impl Router {
     pub async fn register_service(
         &self,
         service_name: String,
-        provider: impl Fn(fidl::Channel) -> Result<(), Error> + Send + 'static,
+        provider: impl Fn(Channel) -> Result<(), Error> + Send + 'static,
     ) -> Result<(), Error> {
         self.service_map().register_service(service_name, provider).await;
         Ok(())
@@ -491,7 +491,7 @@ impl Router {
         }
     }
 
-    // Take a received handle description and construct a fidl::NullableHandle that represents it
+    // Take a received handle description and construct a NullableHandle that represents it
     // whilst establishing proxies as required
     pub(crate) async fn recv_proxied(
         self: &Arc<Self>,
@@ -534,7 +534,7 @@ impl Router {
     where
         Hdl: 'static + for<'a> crate::proxy::ProxyableRW<'a>,
         CreateType: 'static
-            + Into<fidl::NullableHandle>
+            + Into<NullableHandle>
             + IntoProxied<Proxied = Hdl>
             + std::fmt::Debug
             + crate::handle_info::WithRights,
@@ -748,6 +748,7 @@ async fn run_circuits(
 mod tests {
 
     use super::*;
+    use crate::handle::{AsyncChannel, MessageBufEtc};
     use crate::test_util::*;
     use circuit::Quality;
     use circuit::multi_stream::multi_stream_node_connection;
@@ -854,7 +855,7 @@ mod tests {
     #[fuchsia::test]
     async fn create_stream(run: usize) -> Result<(), Error> {
         run_two_node("create_stream", run, |router1, router2| async move {
-            let (_, p) = fidl::Channel::create();
+            let (_, p) = Channel::create();
             println!("create_stream: register service");
             let s = register_test_service(router2.clone(), router1.clone(), "create_stream").await;
             println!("create_stream: connect to service");
@@ -869,7 +870,7 @@ mod tests {
     #[fuchsia::test]
     async fn send_datagram_immediately(run: usize) -> Result<(), Error> {
         run_two_node("send_datagram_immediately", run, |router1, router2| async move {
-            let (c, p) = fidl::Channel::create();
+            let (c, p) = Channel::create();
             println!("send_datagram_immediately: register service");
             let s = register_test_service(
                 router2.clone(),
@@ -881,10 +882,10 @@ mod tests {
             router1.connect_to_service(router2.node_id, "send_datagram_immediately", p).await?;
             println!("send_datagram_immediately: wait for connection");
             let s = s.await?;
-            let c = fidl::AsyncChannel::from_channel(c);
-            let s = fidl::AsyncChannel::from_channel(s);
+            let c = AsyncChannel::from_channel(c);
+            let s = AsyncChannel::from_channel(s);
             c.write(&[1, 2, 3, 4, 5], &mut Vec::new())?;
-            let mut buf = fidl::MessageBufEtc::new();
+            let mut buf = MessageBufEtc::new();
             println!("send_datagram_immediately: wait for datagram");
             s.recv_etc_msg(&mut buf).await?;
             assert_eq!(buf.n_handle_infos(), 0);
@@ -897,26 +898,26 @@ mod tests {
     #[fuchsia::test]
     async fn ping_pong(run: usize) -> Result<(), Error> {
         run_two_node("ping_pong", run, |router1, router2| async move {
-            let (c, p) = fidl::Channel::create();
+            let (c, p) = Channel::create();
             println!("ping_pong: register service");
             let s = register_test_service(router2.clone(), router1.clone(), "ping_pong").await;
             println!("ping_pong: connect to service");
             router1.connect_to_service(router2.node_id, "ping_pong", p).await?;
             println!("ping_pong: wait for connection");
             let s = s.await?;
-            let c = fidl::AsyncChannel::from_channel(c);
-            let s = fidl::AsyncChannel::from_channel(s);
+            let c = AsyncChannel::from_channel(c);
+            let s = AsyncChannel::from_channel(s);
             println!("ping_pong: send ping");
             c.write(&[1, 2, 3, 4, 5], &mut Vec::new())?;
             println!("ping_pong: receive ping");
-            let mut buf = fidl::MessageBufEtc::new();
+            let mut buf = MessageBufEtc::new();
             s.recv_etc_msg(&mut buf).await?;
             assert_eq!(buf.n_handle_infos(), 0);
             assert_eq!(buf.bytes(), &[1, 2, 3, 4, 5]);
             println!("ping_pong: send pong");
             s.write(&[9, 8, 7, 6, 5, 4, 3, 2, 1], &mut Vec::new())?;
             println!("ping_pong: receive pong");
-            let mut buf = fidl::MessageBufEtc::new();
+            let mut buf = MessageBufEtc::new();
             c.recv_etc_msg(&mut buf).await?;
             assert_eq!(buf.n_handle_infos(), 0);
             assert_eq!(buf.bytes(), &[9, 8, 7, 6, 5, 4, 3, 2, 1]);

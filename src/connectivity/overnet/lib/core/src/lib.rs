@@ -8,6 +8,8 @@
 
 mod coding;
 mod future_help;
+#[allow(missing_docs)]
+pub mod handle;
 mod handle_info;
 mod labels;
 mod peer;
@@ -18,6 +20,7 @@ mod test_util;
 // Export selected types from modules.
 pub use coding::{decode_fidl, encode_fidl};
 pub use future_help::log_errors;
+pub use handle::shut_down_handles;
 pub use labels::{Endpoint, NodeId, NodeLinkId};
 pub use proxy::set_proxy_drop_event_handler;
 pub use router::{AscenddClientRouting, ListPeersContext, ListablePeer, Router};
@@ -42,11 +45,7 @@ pub(crate) trait Trace {
     where
         Self: Sized,
     {
-        if trace {
-            self.trace(msg, ctx)
-        } else {
-            self
-        }
+        if trace { self.trace(msg, ctx) } else { self }
     }
 }
 

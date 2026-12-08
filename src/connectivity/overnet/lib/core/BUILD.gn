@@ -39,6 +39,7 @@ rustc_library("core") {
   sources = [
     "src/coding.rs",
     "src/future_help.rs",
+    "src/handle.rs",
     "src/handle_info.rs",
     "src/labels.rs",
     "src/lib.rs",
@@ -64,12 +65,14 @@ rustc_library("core") {
   visibility = [
     ":*",
     "//src/connectivity/overnet/*",
+    "//src/developer/ffx/command:*",
     "//src/developer/ffx/lib/target:*",
     "//src/developer/remote-control:*",
   ]
   deps = []
   deps += [
     "//sdk/fidl/fuchsia.overnet.protocol:fuchsia.overnet.protocol_rust",
+    "//sdk/rust/zx",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-status-ext",
     "//src/connectivity/overnet/lib/circuit",
@@ -86,7 +89,9 @@ rustc_library("core") {
     "//third_party/rust_crates:rand",
   ]
   if (is_fuchsia) {
-    deps += [ "//sdk/rust/zx" ]
+    deps += []
+  } else {
+    deps += [ "//src/lib/fuchsia-emulated-handle" ]
   }
 }
 
@@ -94,6 +99,7 @@ rustc_test("core_test") {
   sources = [
     "src/coding.rs",
     "src/future_help.rs",
+    "src/handle.rs",
     "src/handle_info.rs",
     "src/labels.rs",
     "src/lib.rs",
@@ -118,6 +124,7 @@ rustc_test("core_test") {
   deps = []
   deps += [
     "//sdk/fidl/fuchsia.overnet.protocol:fuchsia.overnet.protocol_rust",
+    "//sdk/rust/zx",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-status-ext",
     "//src/connectivity/overnet/lib/circuit",
@@ -134,7 +141,9 @@ rustc_test("core_test") {
     "//third_party/rust_crates:rand",
   ]
   if (is_fuchsia) {
-    deps += [ "//sdk/rust/zx" ]
+    deps += []
+  } else {
+    deps += [ "//src/lib/fuchsia-emulated-handle" ]
   }
   deps += [
     ":test.coding_rust",

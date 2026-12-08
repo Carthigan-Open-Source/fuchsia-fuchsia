@@ -8,10 +8,10 @@ mod signals;
 mod socket;
 
 use super::stream::{Frame, StreamReaderBinder, StreamWriter};
+use crate::handle::{NullableHandle, Signals};
 use crate::peer::{FramedStreamReader, PeerConnRef};
 use crate::router::Router;
 use anyhow::{Error, bail, format_err};
-use fidl::Signals;
 use fidl_fuchsia_overnet_protocol::SignalUpdate;
 use futures::future::poll_fn;
 use futures::prelude::*;
@@ -106,9 +106,9 @@ pub(crate) trait Proxyable: Send + Sync + Sized + std::fmt::Debug {
     type Message: Message;
 
     /// Convert a FIDL handle into a proxyable instance (or fail).
-    fn from_fidl_handle(hdl: fidl::NullableHandle) -> Result<Self, Error>;
+    fn from_fidl_handle(hdl: NullableHandle) -> Result<Self, Error>;
     /// Collapse this Proxyable instance back to the underlying FIDL handle (or fail).
-    fn into_fidl_handle(self) -> Result<fidl::NullableHandle, Error>;
+    fn into_fidl_handle(self) -> Result<NullableHandle, Error>;
     /// Clear/set signals on this handle's peer.
     fn signal_peer(&self, clear: Signals, set: Signals) -> Result<(), Error>;
     /// Set a reason for this handle to close.
@@ -144,7 +144,7 @@ impl<Hdl: Proxyable> ProxyableHandle<Hdl> {
         Self { hdl, router }
     }
 
-    pub(crate) fn into_fidl_handle(self) -> Result<fidl::NullableHandle, Error> {
+    pub(crate) fn into_fidl_handle(self) -> Result<NullableHandle, Error> {
         self.hdl.into_fidl_handle()
     }
 
@@ -229,7 +229,7 @@ impl<Hdl: Proxyable> ProxyableHandle<Hdl> {
     pub(crate) async fn drain_stream_to_handle(
         self,
         drain_stream: FramedStreamReader,
-    ) -> Result<fidl::NullableHandle, Error>
+    ) -> Result<NullableHandle, Error>
     where
         Hdl: for<'a> ProxyableRW<'a>,
     {

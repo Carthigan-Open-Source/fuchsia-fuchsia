@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use super::ReadValue;
-use fidl::{HandleRef, OnSignalsRef, Signals};
+use crate::handle::{HandleRef, OnSignalsRef, Signals};
 use fidl_fuchsia_overnet_protocol::{SignalUpdate, Signals as WireSignals};
 use futures::FutureExt;
 use std::pin::Pin;

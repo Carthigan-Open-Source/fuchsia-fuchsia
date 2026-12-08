@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
-load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
@@ -16,16 +15,10 @@ rustc_test(
         "src/echo.rs",
         "src/lib.rs",
         "src/triangle.rs",
-    ] + select({
-        "//build/bazel/platforms:is_host_os": ["src/error_propagation.rs"],
-        "//conditions:default": [],
-    }),
+    ],
     crate_name = "overnet_integration_tests",
     edition = "2024",
-    env = select({
-        "//build/bazel/platforms:is_host_os": {"RUST_LIB_BACKTRACE": "0"},
-        "//conditions:default": {},
-    }),
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         ":echo_rust",
         ":triangle_rust",
@@ -40,12 +33,6 @@ rustc_test(
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
     ],
-)
-
-wrap_host_rust_test(
-    name = "integration_host_test",
-    binary_name = "integration",
-    test_args = ["env RUST_LIB_BACKTRACE=0"],
 )
 
 fidl_library(
